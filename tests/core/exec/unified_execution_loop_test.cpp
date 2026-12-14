@@ -3509,9 +3509,42 @@ void test_r6_home_key_reads_rates_through_version_band() {
   CHECK(!solved());
 }
 
+void test_decode_bucket_transitions() {
+  WorkBatch w;
+  w.is_decode_round = true;
+  w.rows = 1;
+  w.max_ctx = 10000;
+  for (int widest : {1, 16, 32, 64}) {
+    w.widest_round_rows = widest;
+    w.pos_begin = 3900;
+    const int64_t first = widest == 64 ? 3968 : 4032;
+    CHECK(w.decode_replan_at() == first);
+    w.pos_begin = first - 1;
+    CHECK(w.decode_bucket_end(w.post_ctx(), w.max_ctx) == 4096);
+    CHECK(w.decode_replan_at() == first);
+    ++w.pos_begin;
+    CHECK(w.decode_bucket_end(w.post_ctx(), w.max_ctx) == 8192);
+    CHECK(w.decode_replan_at() == first + 4096);
+    w.pos_begin = first + 4096;
+    CHECK(w.decode_bucket_end(w.post_ctx(), w.max_ctx) == w.max_ctx);
+    CHECK(w.decode_replan_at() == w.max_ctx);
+  }
+  w.max_ctx = 5000;
+  w.widest_round_rows = 0;
+  w.round_width = 63;
+  w.rows = 4;
+  w.pos_begin = 3964;
+  CHECK(w.decode_replan_at() == 3965);
+  ++w.pos_begin;
+  CHECK(w.decode_bucket_end(w.post_ctx(), w.max_ctx) == 5000);
+  CHECK(w.decode_demand_end(INT64_MAX) == INT64_MAX);
+  CHECK(w.decode_bucket_end(INT64_MAX, INT64_MAX) == INT64_MAX);
+}
+
 }  // namespace
 
 int main() {
+  test_decode_bucket_transitions();
   test_scope_and_session_binding();
   test_2d_decode_layout_prioritizes_high_density_layers();
   test_unified_loop_prefill_to_steady_decode_no_horizon();

@@ -385,7 +385,7 @@ class Generation {
   int unified_prefill_pass_rows_ = 0;
   int64_t unified_prefill_pass_pos_ = 0;
   bool unified_prefill_timing_pending_ = false;
-  int64_t unified_decode_ctx_bucket_ = -1;
+  int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
   bool unified_heat_rebalance_pending_ = false;

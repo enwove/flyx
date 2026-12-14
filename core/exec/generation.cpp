@@ -26,10 +26,6 @@ int output_limit(const Engine& engine, const GenerateRequest& request) {
   const int limit = request.max_new_tokens > 0 ? request.max_new_tokens : engine.default_max_new_tokens();
   return limit > 0 ? limit : engine.options().max_ctx;
 }
-
-int64_t unified_ctx_bucket(int64_t ctx) {
-  return ctx <= 4096 ? 4096 : ((ctx + 4095) / 4096) * 4096;
-}
 }
 
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
@@ -1225,10 +1221,7 @@ bool Generation::round(bool wait, bool* busy) {
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
   if (unified_active_ && launching_) {
     const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
-    const int64_t headroom = std::max<int64_t>(2 * FLYX_MAX_WIDE_ROWS, 64);
-    const int64_t cap_ctx = std::max<int64_t>(e_->options().max_ctx, 1);
-    const int64_t next_bucket = std::min(cap_ctx, unified_ctx_bucket(live_pos + headroom));
-    if (unified_decode_ctx_bucket_ > 0 && next_bucket != unified_decode_ctx_bucket_) {
+    if (unified_decode_replan_at_ > 0 && live_pos >= unified_decode_replan_at_) {
       unified_replan_due_ = true;
     } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
       unified_next_heat_check_tok_ = emitted_ + std::clamp((emitted_ * 2) / 5, 64, 256);
@@ -1372,7 +1365,7 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_prefill_schedule_.clear();
   unified_prefill_handle_ = nullptr;
   unified_prefill_timing_pending_ = false;
-  unified_decode_ctx_bucket_ = -1;
+  unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
 }
@@ -1391,9 +1384,7 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
   }
   e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
   unified_decode_bucket_pos_ = live_pos;
-  const int64_t headroom = std::max<int64_t>(2 * FLYX_MAX_WIDE_ROWS, 64);
-  const int64_t cap_ctx = std::max<int64_t>(e_->options().max_ctx, 1);
-  unified_decode_ctx_bucket_ = std::min(cap_ctx, unified_ctx_bucket(live_pos + headroom));
+  unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
   if (e_->options().verbose && !prep.allocated.already_active) {
     int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;

@@ -170,10 +170,7 @@ interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const p
     mr.context = std::max(ctx, p.manifest_req.context);
   } else if (decode) {
     const int dec_rows = std::max(1, 1 + req.work.round_width);
-    const int64_t growth = std::max<int64_t>(2 * std::max<int64_t>(dec_rows, req.work.widest_round_rows), 64);
-    const int64_t active = std::clamp<int64_t>(std::max<int64_t>(pos0, 1), 1, ctx);
-    const int64_t b = (active + growth <= 4096) ? 4096 : (((active + growth + 4095) / 4096) * 4096);
-    const int64_t bucket_end = std::min<int64_t>(ctx, b);
+    const int64_t bucket_end = req.work.decode_bucket_end(req.work.post_ctx(), ctx);
     mr.pos_begin = (bucket_end < ctx) ? std::max<int64_t>(bucket_end - dec_rows, 1)
                                       : std::max<int64_t>(ctx - dec_rows, 0);
     mr.context = ctx;

@@ -36,13 +36,6 @@ uint64_t object_key_of(const ResourceObject& o) {
   return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
 }
 
-int64_t ctx_bucket_of(int64_t ctx) {
-  if (ctx <= 4096) return 4096;
-  // Quantize context buckets to 4K increments so token-by-token growth during decode hits decode layout cache cleanly
-  // while 64K -> 96K jumps recompute decode layout accurately.
-  return ((ctx + 4095) / 4096) * 4096;
-}
-
 bool is_weight_kind(ObjectKind k) {
   return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
          k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
@@ -781,7 +774,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   const int dec_rows = std::max(1, 1 + req.work.round_width);
   // Reserve physical KV granules through the current 4K context bucket (including in-flight speculative decode
   // headroom) so steady decode runs ~4K tokens per granule step with zero mid-bucket VMM churn or replans.
-  const int64_t bucket_end = std::min(alloc_ctx, ctx_bucket_of(req.work.decode_demand_end(active_ctx)));
+  const int64_t bucket_end = req.work.decode_bucket_end(active_ctx, alloc_ctx);
   // The budgets the solve was given; home_b is what a candidate's residency packs against, short of the pageable
   // expert stage a first solve found its rounds need (solve_staged).
   const PrefillBudgets home_given = req.state.decode_budgets.value_or(req.state.budgets);

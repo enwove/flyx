@@ -9,6 +9,7 @@
 //   - Pure C++ in core/plan: knows no model family, no backend internals, and no wall clock.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -70,10 +71,30 @@ struct WorkBatch {
 
   int64_t post_ctx() const { return std::max<int64_t>(pos_begin + std::max(rows, 0), 1); }
 
-  // Both the manifest and linear VMM buffers must cover in-flight verification rows.
+  // Two rounds may be in flight. Include the widest lowered verification plan even on a plain step.
+  int64_t decode_guard_rows() const {
+    constexpr int64_t min_guard = 64;
+    return std::max(min_guard, 2 * std::max<int64_t>(1LL + round_width, widest_round_rows));
+  }
+
   int64_t decode_demand_end(int64_t end) const {
-    const int64_t guard = std::max<int64_t>(2 * std::max(1 + round_width, widest_round_rows), 64);
-    return std::max<int64_t>(1, end) + guard;
+    const int64_t guard = decode_guard_rows();
+    return std::clamp<int64_t>(end, 1, INT64_MAX - guard) + guard;
+  }
+
+  // The cache key, allocator and generation must cross the same boundary, measured after this step.
+  int64_t decode_bucket_end(int64_t end, int64_t capacity) const {
+    constexpr int64_t bucket_rows = 4096;
+    const int64_t demand = decode_demand_end(end);
+    const int64_t start = ((demand - 1) / bucket_rows) * bucket_rows;
+    return capacity - start < bucket_rows ? capacity : start + bucket_rows;
+  }
+
+  // First live position whose next step would leave the current bucket. Cache this outside the token loop.
+  int64_t decode_replan_at() const {
+    const int64_t capacity = std::max(max_ctx, post_ctx());
+    const int64_t limit = decode_bucket_end(post_ctx(), capacity);
+    return limit == capacity ? capacity : limit - decode_guard_rows() - std::max(rows, 0) + 1;
   }
 };
 
