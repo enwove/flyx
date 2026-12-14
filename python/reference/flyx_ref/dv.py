@@ -325,7 +325,7 @@ def pool_tree(table, cand, ok, width, R, mask_token):
     every rank is worth 0 at candidate index = rank, plus POOL_DEAD, and drafts MASK.  The drafts are the T best by
     value - 1e-6 * depth (ties: the lower pool index, so a parent before its children), in pool order.
     Returns drafts [T], parents [T] (-1: the anchor), depths [T]."""
-    D, K = table.shape[0], table.shape[-1]
+    D = table.shape[0]
     depth, parent, lastr, off = pool_layout(D, R)
     if off[-1] < width:
         raise ValueError(f"a pool of {off[-1]} tuples cannot give {width} drafts")
@@ -516,7 +516,7 @@ class Dv:
         """One DV forward: the anchor and the tree, and the canvas.  choose(logits_fn, rows_pos) gives the target's
         choice after each of the 1 + T rows.  Commits the anchor and the accepted path to the cache.
         Returns (path, choice, canvas stats, canvas final hidden)."""
-        dv, c = self.dv, self.cfg
+        dv = self.dv
         T, N, p = len(drafts), dv.slots, cache.n
         par = [int(x) for x in parents]
         # ancestor-or-self among the target's rows (row 0 the anchor, row t + 1 draft t)

@@ -90,7 +90,7 @@ def main() -> int:
             step = Wg.abs().amax(2, keepdim=True).clamp(min=1e-30) / 1.5
             Wq = (torch.clamp(torch.floor(Wg / step), -2, 1) + 0.5) * step
         Wq = Wq.view(V, d)
-        report(f"{bits}-bit, a scale per {group}", lambda c: h[c] @ Wq.T)
+        report(f"{bits}-bit, a scale per {group}", lambda c, weights=Wq: h[c] @ weights.T)
         del Wq
 
     def cut(c):

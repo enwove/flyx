@@ -1,10 +1,9 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """The plan chooser's calibration (core/plan/chooser.h) from forced-path runs.
 
-Each `flyx bench --prompts ... --json FILE` record of a load whose plan shadow ran (FLYX_PLAN_SHADOW, the default)
-carries, per prompt, the plan that ran, what it measured, the model's inputs and every candidate's forecast on its
-own layout.  Run every cold-expert path (`--backend-opt expert_path=mapped|hybrid|cpu`), plain and with the drafter,
-at each context on one machine; then:
+This offline tool reads historical bench records with non-null shadow forecasts.
+Current unified loading emits null in that field and rejects calibration files.
+Use `flyx solve-plan MODEL --rows N -v` to inspect the active planner.
 
   plan_calibrate.py check  RECORD...            the Python model reproduces each record's C++ forecasts
   plan_calibrate.py fit    RECORD... -o FILE    fit the machine's calibration (a "flyx plan calibration 1" file)

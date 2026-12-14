@@ -263,6 +263,7 @@ def openai_checks(cl: Client, model: str):
         "model": model, "stream": True, "max_tokens": 2000, "temperature": 0,
         "messages": [{"role": "user", "content": "Write a very long story about a lighthouse keeper."}]},
         stop_after=5))
+    check(n == 5, "the client receives five stream events before disconnecting")
     st, r = cl.post("/v1/chat/completions", {
         "model": model, "messages": [{"role": "user", "content": "Say hi."}], "max_tokens": 16,
         "chat_template_kwargs": {"enable_thinking": False}})

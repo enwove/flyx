@@ -78,6 +78,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check(ps[1]["prompt_ids"] == rendered, "messages: rendered as written")
     check(ps[2]["prompt_ids"] == [1, 5, 6, 7], "token ids: the prompt as given")
     check(rec["max_new_tokens"] == 64 and rec["kv"] in ("16", "fp8") and rec["eos_ids"], "what the run used")
+    check(all("plan" in p and p["plan"] is None for p in rec["prompts"]),
+          "retired plan field stays null on every prompt")
     check(rec.get("load_adjustments") == [], "the load's adjustments in the record: none here",
           rec.get("load_adjustments"))
     # and whether the per-request plans run, the moves they made during each prompt (a prompt after a move runs on

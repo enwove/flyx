@@ -91,7 +91,7 @@ class Tensor:
 
 
 def tensors(cfg, quant):
-    H, L = cfg["hidden"], cfg["layers"]
+    H = cfg["hidden"]
     nh, nkv, hd = cfg["nh"], cfg["nkv"], cfg["hd"]
     gk, gv, gd = cfg["gk"], cfg["gv"], cfg["gd"]
     wide, rank, streams = 4 * H, cfg["hc_rank"], 4

@@ -575,9 +575,7 @@ int main() {
     // borrow-then-session across open/admit/end/settle paths. No timing, no
     // stress: the order is recorded into bounded thread-local storage and
     // asserted exactly.
-    // Note: Engine lives on the heap here (it is far too large for the
-    // default 1 MB stack; elastic_load_test links /STACK:8MB for the same
-    // reason).
+    // Keep the engine off the default 1 MiB Windows stack.
     auto e = std::make_unique<Engine>();  // fresh, unloaded: mutexes usable with no backend
     {
       auto locks = e->acquire_borrow_session_locks(true);
