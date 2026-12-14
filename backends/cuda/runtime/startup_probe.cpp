@@ -715,7 +715,7 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
         // stream-spinning gate because CUDA's driver synchronizes on the CPU inside cudaMemcpyAsync.
         GateOpen opener{gate->host};
         *gate->host = 0;
-        strata_probe_gate(gate->dev, st);
+        probe_gate(gate->dev, st);
         CK(cudaGetLastError());
         CK(cudaEventRecord(t0, st));
         CK(cudaMemcpyAsync(dst, src, size_t(bytes), kind, st));
@@ -1206,7 +1206,7 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
         collector.reset();
         GateOpen opener{gate.host};
         *gate.host = 0;
-        strata_probe_gate(gate.dev, s.st);
+        probe_gate(gate.dev, s.st);
         CK(cudaGetLastError());
         run_block(true);
         *gate.host = 1;
@@ -1279,7 +1279,7 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
         collector.reset();
         GateOpen opener{gate.host};
         *gate.host = 0;
-        strata_probe_gate(gate.dev, s.st);
+        probe_gate(gate.dev, s.st);
         CK(cudaGetLastError());
         run_block(true);
         *gate.host = 1;

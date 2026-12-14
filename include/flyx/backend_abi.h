@@ -150,7 +150,10 @@ extern "C" {
  * for the model, so a quote made before the open places the switch the open will. */
 /* ABI 120: flyx_resource_plan::device_budget_bytes (core's live VRAM ceiling for shared-pool retention) and
  * out_object_host_pageable (post-publish live host backing tier per object: 0 = pinned, 1 = pageable, 2 = none). */
-#define FLYX_BACKEND_ABI_VERSION 120u
+/* ABI 121: flyx_backend_api::prepare_strata_advice (ABI 60) and measure_attention (ABI 73) removed with
+ * flyx_strata_request, flyx_strata_report, FLYX_STRATA_WIDTHS, the FLYX_STRATA_DEFAULT/MEASURED/CACHED/PINNED
+ * sources and flyx_attention_point: FLYX_STRATA_ADVISE reports the backend's rule alone, nothing measured at load. */
+#define FLYX_BACKEND_ABI_VERSION 121u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1923,46 +1926,6 @@ typedef struct {
   uint64_t demand_device;
 } flyx_seq_size;
 
-/* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
- * backend that measures its attention once to recommend the switch FLYX_STRATA_ADVISE reports. */
-#define FLYX_STRATA_WIDTHS 4
-typedef struct {
-  int32_t n_widths;                       /* rounds in rows[]: rows[0] is plain decoding's (1), then the primary ones */
-  int32_t rows[FLYX_STRATA_WIDTHS];       /* a round's rows: 1 + its drafts */
-  double round_ms[FLYX_STRATA_WIDTHS];    /* the whole round timed at load at round_at positions; 0: not timed (the
-                                           * backend then measures nothing) */
-  int32_t round_at;                       /* the context the rounds were timed at */
-  uint64_t plan_id;    /* the engine's identity of the model's files and drafters (from their names, sizes and times) */
-  const char* cache_dir; /* where measured advice is kept between loads of this user; NULL or "": nowhere */
-  double spent_ms;       /* the engine's clock: the time this load's earlier calls took (retries and reopens of the
-                          * model included), their reports' warm_ms apart; the backend's time for measuring is the
-                          * load's, less this */
-} flyx_strata_request;
-
-/* Where the advice for a prepared layout comes from (flyx_strata_report::source). */
-#define FLYX_STRATA_DEFAULT 0  /* the backend's rule without measurements (nothing measured, or nothing decided) */
-#define FLYX_STRATA_MEASURED 1 /* measured by this call */
-#define FLYX_STRATA_CACHED 2   /* measured by an earlier load of the same machine, model and placement */
-#define FLYX_STRATA_PINNED 3   /* a backend option sets the switch: nothing measured */
-typedef struct {
-  int32_t source;      /* FLYX_STRATA_* above */
-  int32_t strata_from; /* what FLYX_STRATA_ADVISE now reports for the layout prepared (max_ctx or more: no copy) */
-  int32_t points;      /* depths measured (0: none) */
-  double wall_ms;      /* the host time the call took */
-  double warm_ms;      /* of wall_ms: the first launches of the kernels it measures (their modules loaded, as CUDA's
-                        * lazy loading does at first use), a cost of the load's once and no part of the time the load
-                        * gives measuring (flyx_strata_request::spent_ms counts the rest) */
-  char note[160];      /* why, for the load's log (NUL-terminated) */
-} flyx_strata_report;
-
-/* A decode round's attention at one depth (ABI 73, flyx_backend_api::measure_attention): its rows at positions
- * [depth, depth + rows), every attention visit that reads a copy, the keys on the device. */
-typedef struct {
-  int32_t depth, rows;
-  double exact_ms;   /* every key read exactly */
-  double strata_ms;  /* through the low-bit copy from position 0, the positions each row attends to most exactly */
-} flyx_attention_point;
-
 /* A sequence's round graphs (ABI 35; measurement and tests): the device bytes counted for the graphs it holds (its
  * own and its shares of rounds of several sequences') and for its room, which seq_bytes counts; its rounds launched
  * from a graph and without one, and the graphs captured for it (its own and the batch graphs it is in); the largest
@@ -2562,18 +2525,6 @@ typedef struct flyx_backend_api {
    * 1 when no valid saved pre-head vector matches the current position (leaving sequence state untouched),
    * or negative on error. NULL when the backend does not implement head replay. */
   int (*replay_head)(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
-  /* Prepare FLYX_KV_AUTO's advice for layouts like `layout` (ABI 60): measure, once for the load (or find what an
-   * earlier load measured), what the backend needs to recommend a switch, given the rounds `req` describes.  It may
-   * run kernels and allocate briefly; it creates no sequence and leaves the memory it found.  seq_size's
-   * FLYX_STRATA_ADVISE then reports the measured switch for any layout of this context (and stays free of device
-   * work).  Measurements answer for the placement they were made on alone (C, the device part as far as they read
-   * it, the hosted copies), and only move the switch earlier than the advice without them.  Every call first forgets
-   * what an earlier one prepared; `req` NULL only forgets (the engine froze another placement), its report's source
-   * FLYX_STRATA_PINNED where a backend option sets the switch (at or past the context too: no copy then, as for a
-   * model the backend keeps none for, whose report says FLYX_STRATA_DEFAULT).  Returns 0 with `out` filled, non-zero
-   * on error (the advice then as without measurements).  NULL: the advice needs no preparation. */
-  int (*prepare_strata_advice)(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
-                               flyx_strata_report* out);
   /* ABI 62: optional request lifetime notification. A successful begin (1) is paired with an end (0) after the
    * reply, including on cancellation or error. Concurrent requests can use different sequences.
    * Prefill quiescence barrier (begin = 2, ABI 75): when this request is the sole open request and its
@@ -2638,15 +2589,6 @@ typedef struct flyx_backend_api {
    * the backend has no applicable routing profile. Reads only and requires no open model. */
   int32_t (*estimate_cold_routes)(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows,
                                   double* out, int32_t n_out);
-  /* ABI 73: optional.  What a decode round's attention takes at each of `n` depths on the open model, read exactly
-   * and through the low-bit copy (FLYX_KV_AUTO's two ways), every attention visit of a round that reads a copy, its
-   * keys on the device: out[i] for depths[i] (ascending), rows 1, measured once each (CUDA: the eager one-layer probe
-   * prepare_strata_advice runs, runtime/strata_probe.cpp).  What the copy saves or costs against exact attention at a
-   * depth, which a load's choice of its switch prices; reads over the link (positions in host memory, hosted copies)
-   * are not in it.  budget_ms: the time it may take, its kernels' first launches apart.  Returns the depths measured
-   * (a prefix of `depths`; 0 where none: the model keeps no copy, no memory for the shortest depth, the budget). */
-  int32_t (*measure_attention)(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
-                               flyx_attention_point* out);
   /* ABI 74: optional, before any open.  The rate, in bytes of host K/V a millisecond, at which a prompt pass that does
    * not stage its QSA layers' host K/V fetches a scoring tile's selected groups (flyx_load_estimate::qsa_tile_rows) from
    * page-locked host memory, under these options' store (qsa_host_store, --kv): measured with the fetch's own access

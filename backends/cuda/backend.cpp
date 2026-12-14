@@ -520,7 +520,6 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("checkpoint_ahead", &BackendOptions::checkpoint_ahead),
-      whole_opt("strata_warm", &BackendOptions::strata_warm),
       whole_opt("gpu_layers", &BackendOptions::gpu_layers),
       whole_opt("gpu_experts", &BackendOptions::gpu_experts),
       whole_opt("expert_prefill_min", &BackendOptions::expert_prefill_min),
@@ -1092,12 +1091,11 @@ const std::vector<OptionSpec>& option_specs() {
       {"strata_profile",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "off", "nocache"}, err)) return false;
-         return strata_profile::parse_mode(val, &o->strata_profile);
+         o->strata_profile = val;
+         return true;
        },
        [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.strata_profile == def.strata_profile
-                    ? ""
-                    : std::string("strata_profile=") + strata_profile::mode_name(o.strata_profile);
+         return o.strata_profile == def.strata_profile ? "" : "strata_profile=" + o.strata_profile;
        }},
       {"pinned_host_mb",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
@@ -2522,9 +2520,9 @@ const flyx_backend_api kApi = {
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size,
     nullptr,  // The paged loader never builds optional head copies. KV pool reclamation is independent.
     graph_stats, prefill_snapshot,
-    encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
+    encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
-    expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,
+    expert_cold_routes, host_copy_rate, estimate_cold_routes, qsa_fetch_rate, seq_limits,
     keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
     free_pinned_ram_bytes,
     layer_ready,

@@ -50,7 +50,6 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
-#include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -209,10 +208,9 @@ inline void destroy_side(SideStream& s) {
 //                         sets in each layout and the open's)
 //   kv_full_precision_rows=N  new name for strata_from (same semantics and storage; last value wins
 //                         across both spellings; strata_from stays as the compatibility alias)
-//   strata_profile=auto|off|nocache  --kv-method auto: the switch from one layer's attention measured at load
-//                         (prepare_strata_advice, runtime/strata_probe.cpp) and kept in the user's cache for the next
-//                         load of this machine, model and placement (auto); off: the placement's switch alone (Phase
-//                         1's rule); nocache: measured at every load, nothing read from or written to the cache
+//   strata_profile=auto|off|nocache  the core's per-machine disk caches under FLYX_STRATA_PROFILE_DIR (host-keep
+//                         records, plan caches: interfaces::strata_cache_enabled) read and written (auto) or neither
+//                         (off, nocache); the backend keeps no cache of its own there
 //   act_group=64|128|256  measurement: 8-bit inputs with one scale this many values (bench/quality/kld.cpp; with
 //                         fusion=0 and round_glu=0, whose producers round their own outputs per 32)
 //   act_fp4=1|2           measurement: inputs first rounded as NVFP4 (1) or MXFP8 (2) activations would be
@@ -399,11 +397,7 @@ struct BackendOptions {
   int qsa_trace = 0;  // qsa_trace=N: each QSA layer's last N tiles' selections written to qsa-trace-kvK.bin at the end
   int qsa_host_store = kQsaStoreAuto;  // qsa_host_store=auto|exact|sym4|q4_0|k8v4|nvfp4 (auto: qsa_store_resolve)
   bool qsa_reuse = true;  // qsa_reuse=0: no reuse distances counted (their cost measured; qsa_round_bytes as if none)
-  strata_profile::Mode strata_profile = strata_profile::Mode::automatic;  // strata_profile=auto|off|nocache
-  // Where the load's strata advice has nothing to measure (the switch at its floor, or no depth worth measuring) but
-  // rounds past the switch read the copy: 1 launches the probe's kernels once at load all the same (the unpriced
-  // warm-up), so their modules load there and not in a request's first round past the switch.
-  int strata_warm = 1;
+  std::string strata_profile = "auto";  // strata_profile=auto|off|nocache: the core's disk caches read; none here
 };
 // The core's placement trial is authoritative over a backend default.
 inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* out) {
@@ -1191,10 +1185,6 @@ struct flyx_bmodel : ModelAllocations {
   // one (strata_from 0) and the latest the advice recommends (take_method).  -1: none.  A backend option's
   // strata_from (KernelOptions) is the user's and outranks it.
   int auto_from = -1;
-  // FLYX_KV_AUTO's measurements (prepare_strata_advice), for the context they were measured at: advise_switch decides
-  // from them (strata_profile::decide) for any layout of it.  Null: none (Phase 1's rule).
-  std::shared_ptr<const flyx::cuda::strata_profile::Evidence> strata_evidence;
-  std::string strata_evidence_geometry;  // the placement it was measured on (ResolvedPlacement::geometry)
 
   // The model as blocks (blocks.h), built by bind() at open: blocks[i] is the
   // description's block i, so program nodes name them by the same index.
@@ -2596,9 +2586,6 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
 int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int group_rows, int groups,
                       double* bytes_per_ms);
-// runtime/state.cpp: a round's attention at depths, exact and through the copy (ABI 73).
-int32_t measure_attention(flyx_bmodel* m, const int32_t* depths, int32_t n, double budget_ms,
-                          flyx_attention_point* out);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);
@@ -2643,7 +2630,7 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price);
 // loads a kernel's module at its first launch or at the instantiation of a graph that holds it (lazy module loading),
 // which is a request's first rounds unless the load does it.  Asks each kernel's attributes once a process; nothing is
 // instantiated or run.  The load's warm-up of the kernels its rounds will run: the round graphs it captures to size
-// them (round_graph_size) and the copy's attention kernels (prepare_strata_advice).
+// them (round_graph_size).
 void load_graph_kernels(cudaGraph_t g);
 // Whether CUDA loads a kernel's module at its first launch (lazy module loading, the driver's default) rather than
 // every module with the context (CUDA_MODULE_LOADING=EAGER): false only where the driver says eager
@@ -2698,8 +2685,6 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
 int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
-int prepare_strata_advice(flyx_bmodel* m, const flyx_seq_layout* layout, const flyx_strata_request* req,
-                          flyx_strata_report* out);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
 // runtime/startup_probe.cpp (ABI 90 startup measurement probes)

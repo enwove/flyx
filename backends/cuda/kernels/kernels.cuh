@@ -392,7 +392,7 @@ struct Launch {
   // deterministic, not a row's bits alone.
   bool draft = false;
   // A gate|up GEMM's epilogue activation (gemm_glu_staged), as swiglu's.  The last member: a braced Launch names the
-  // ones before it by place (strata_probe.cpp's sixth is round_rows).
+  // ones before it by place.
   int glu_act = FLYX_MOE_SWIGLU;
 };
 // The launch's options (the defaults when it has none).
@@ -1619,14 +1619,9 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& scratch, in
 bool strata_supported(int nh, int nkv, int hd, int bits);
 int strata_words(int hd, int bits);  // 32-bit words of codes a position and head (StrataLayout)
 
-// Synthetic inputs for the eager probe. dst starts at element first in its plane, so a separately
-// allocated host suffix can reproduce the exact device history at the same positions.
-enum class ProbeValues { f16, e4m3, scale, codes, grid, f32 };
-void strata_probe_fill(void* dst, size_t count, ProbeValues type, uint32_t seed, size_t first, cudaStream_t st,
-                       int bits = 2);
-// The probe's timing gate: `st` waits until the host writes nonzero to *open (mapped host memory), 2 s at most, so
-// the work queued behind it runs back to back once the host has queued all of it.
-void strata_probe_gate(const int* open, cudaStream_t st);
+// A timed probe's gate (runtime/startup_probe.cpp): `st` waits until the host writes nonzero to *open (mapped host
+// memory), 2 s at most, so the work queued behind it runs back to back once the host has queued all of it.
+void probe_gate(const int* open, cudaStream_t st);
 
 // out = act(a) * b, a and b are column blocks of the same rows (act: an MLP block's, flyx_moe_act FLYX_MOE_SWIGLU
 // for SiLU or FLYX_MOE_GELU_TANH for GELU's tanh form; device.cuh glu_act).

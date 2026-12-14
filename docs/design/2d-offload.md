@@ -616,7 +616,7 @@ anti-jitter tests except "same input gives the same split", which relaxes
 to "the same KL-equivalent split". `cpu_gate_up_test.cpp` is deleted with
 its code (ISA coverage for the kept fastest kernel moves to
 `cold_dot_test.cpp`); `prefill_resources_test.cpp` stays;
-`strata_profile_test.cpp` is re-homed to the new decision point.
+`strata_profile_test.cpp` is deleted with its code (ABI 121).
 
 ---
 
@@ -833,7 +833,7 @@ telemetry JSON stay 100% identical with the flag off.
 | `kernels/hybrid_mailbox.h` + `kernels/hybrid.cu` | in-graph handoff | kept and simplified as the single handoff; fallback kernels delete only after the coverage premise in section 9 item 15 |
 | `offload/expert_order.h` | routing heat order | slimmed to ranking only |
 | `runtime/plan_facts.cpp` | chooser/shadow/hybrid facts | deleted with its consumers; `plan_facts` ABI entry kept |
-| `runtime/strata_probe.h` + `strata_probe.cpp` + `strata_profile.h` + `strata_profile.cpp` | switch probing + `.strata` cache | folded into L1 probes + versioned record |
+| `runtime/strata_probe.h` + `strata_probe.cpp` + `strata_profile.h` + `strata_profile.cpp` | switch probing + `.strata` cache | deleted (ABI 121): the switch is the backend's rule, nothing probed |
 
 Third Gate layer (G3): the freeze (`budget.cpp:926-1070` region,
 `engine.cpp:1321,1327`), hybrid seeding/restart/mode-prior
@@ -868,7 +868,7 @@ hybrid op test replaced by a small single-executor test;
 inkling2, and golden suites shrink by invariant migration. Kept:
 `budget_test`, `packed_rows_test`, `cold_dot_test` (plus the kept
 kernel's ISA coverage), `prefill_resources_test`. `strata_profile_test`
-re-homed. `qwen4exp_test` and `file_fit_test` migrate with their includes;
+deleted with its code (ABI 121). `qwen4exp_test` and `file_fit_test` migrate with their includes;
 `tests/CMakeLists.txt` entries move in the same PRs.
 
 ---

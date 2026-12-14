@@ -469,30 +469,6 @@ std::string format_host_oom_error(const TierPlacer& placer, int max_ctx, uint64_
 
 int32_t literal_switch(int position) { return position > 0 ? position : FLYX_STRATA_AT_ZERO; }
 
-struct PairFit {
-  bool two = false;
-  int device_positions = 0;
-  uint64_t host = 0;
-};
-PairFit dry_pair(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const ResourceLedger& ledger,
-                 const flyx_seq_layout& l, const flyx_seq_size& size, uint64_t host_budget,
-                 uint64_t host_pageable_budget, bool preserve) {
-  Budget b;
-  b.layout = l;
-  b.session_bytes = size.device;
-  b.session_host_bytes = size.host;
-  b.session_host_mapped = size.host_mapped;
-  b.host_budget = host_budget;
-  b.host_pageable_budget = host_pageable_budget;
-  fit_second_session(api, bm, tiers, ledger, &b, preserve);
-  const uint64_t device = ledger.budget() ? ledger.available() / 2 : UINT64_MAX;
-  const uint64_t host_pg = host_pageable_budget == UINT64_MAX ? UINT64_MAX : host_pageable_budget / 2;
-  const uint64_t unmapped =
-      b.session_host_bytes > b.session_host_mapped ? b.session_host_bytes - b.session_host_mapped : 0;
-  return {b.session_bytes <= device && b.session_host_bytes <= host_budget / 2 && unmapped <= host_pg,
-          b.layout.device_positions, b.session_host_bytes};
-}
-
 }  // namespace
 
 bool refit_workspace(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, uint64_t sessions,
@@ -695,128 +671,60 @@ bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& 
   return placer.place(max_ctx > 0 ? max_ctx : budget.layout.max_ctx, layout, size, &note, false);
 }
 
-void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,
-                        const flyx_strata_request* measure, const ResourceLedger* ledger, int session_limit) {
-  budget->switch_measured = false;
-  budget->switch_report = flyx_strata_report{};
+void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget) {
   flyx_seq_layout& kept = budget->layout;
-  bool pinned = false;
-  if (api->prepare_strata_advice) {
-    flyx_strata_report forgot{};
-    pinned = api->prepare_strata_advice(bm, &kept, nullptr, &forgot) == 0 && forgot.source == FLYX_STRATA_PINNED;
-  }
   if (kept.method != FLYX_KV_AUTO) return;
   const int ctx = kept.max_ctx;
   flyx_seq_size now{};
   if (api->seq_size(bm, &kept, &now) != 0) return;
-  bool prepared = false;
-  auto freeze = [&](const flyx_seq_layout& l, const flyx_seq_size& size, const char* why, bool candidate = false) {
-    const int at = std::min(size.strata_from, ctx);
+  auto freeze = [&](const flyx_seq_layout& l, const flyx_seq_size& size, const char* why) {
     budget->layout = l;
-    budget->layout.strata_from = literal_switch(at);
+    budget->layout.strata_from = literal_switch(std::min(size.strata_from, ctx));
     budget->session_bytes = size.device;
     budget->session_host_bytes = size.host;
     budget->session_host_mapped = size.host_mapped;
     budget->switch_note = why;
     tiers->strata_from = budget->layout.strata_from;
-    if (!prepared) return;
-    flyx_strata_report& r = budget->switch_report;
-    const bool from_measurements = r.source == FLYX_STRATA_MEASURED || r.source == FLYX_STRATA_CACHED;
-    if (candidate && from_measurements && at != std::min(r.strata_from, ctx)) {
-      candidate = false;
-      why = "the backend's for this placement (not the measured one)";
-      budget->switch_note = why;
-    }
-    if (!candidate) {
-      flyx_strata_report forgot{};
-      api->prepare_strata_advice(bm, &budget->layout, nullptr, &forgot);
-      if (r.source != FLYX_STRATA_DEFAULT) {
-        const std::string note = std::string("not used: ") + why + "; " + r.note;
-        std::snprintf(r.note, sizeof(r.note), "%s", note.c_str());
-      }
-      r.source = FLYX_STRATA_DEFAULT;
-    }
-    r.strata_from = at;
   };
-  const bool whole = std::min(now.device_positions, ctx) >= ctx;
   flyx_seq_layout one = kept;
   one.strata_from = 1;
-  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1) {
-    if (measure && api->prepare_strata_advice && pinned && at_one.strata_from < ctx) {
-      budget->switch_measured = api->prepare_strata_advice(bm, &kept, measure, &budget->switch_report) == 0;
-      budget->switch_report.note[sizeof(budget->switch_report.note) - 1] = '\0';
-      if (!budget->switch_measured) budget->switch_report = flyx_strata_report{};
-    }
-    return freeze(kept, now,
-                  at_one.strata_from < ctx || pinned ? "a backend option" : "the backend keeps no copy for this model");
-  }
+  // A layout's own switch the backend does not take: a backend option sets it before the context, or no copy is kept
+  // (a model the backend keeps none for, or a backend option at or past the context).
+  if (flyx_seq_size at_one{}; ctx > 1 && api->seq_size(bm, &one, &at_one) == 0 && at_one.strata_from != 1)
+    return freeze(kept, now, at_one.strata_from < ctx ? "a backend option" : "no copy kept");
   if (tiers->gpu >= 0) return freeze(kept, now, "--kv-gpu");
   if (tiers->ram == 0 || budget->host_budget == 0) return freeze(kept, now, "no host memory for K/V");
-  const bool measures = measure && api->prepare_strata_advice;
-  const bool resident = whole && now.strata_from >= ctx;
-  constexpr const char* kExact = "every position on the GPU, read exactly";
-  if (resident && !measures) return freeze(kept, now, kExact);
+  if (std::min(now.device_positions, ctx) >= ctx && now.strata_from >= ctx)
+    return freeze(kept, now, "every position on the GPU, read exactly");
   const uint64_t room = budget->sessions_room ? budget->sessions_room : UINT64_MAX;
   KvTiers t = *tiers;
   t.strata_from = FLYX_STRATA_AT_ZERO;
   flyx_seq_layout probe{};
   flyx_seq_size probed{};
   std::string why;
-  PairFit exact_pair;
-  const bool pairs = resident && ledger && session_limit != 1;
-  if (pairs) {
-    flyx_seq_layout exact = kept;
-    exact.strata_from = literal_switch(std::min(now.strata_from, ctx));
-    exact_pair = dry_pair(api, bm, *tiers, *ledger, exact, now, budget->host_budget, budget->host_pageable_budget,
-                          session_limit == 0);
-  }
-  const auto leaves = [&](const flyx_seq_layout& l, const flyx_seq_size& size) {
-    if (std::min(l.device_positions, ctx) < ctx) return true;
-    if (!pairs || !exact_pair.two) return false;
-    const PairFit copied = dry_pair(api, bm, *tiers, *ledger, l, size, budget->host_budget,
-                                    budget->host_pageable_budget, session_limit == 0);
-    return !copied.two || std::min(copied.device_positions, ctx) < std::min(exact_pair.device_positions, ctx) ||
-           copied.host > exact_pair.host;
-  };
   if (!tiered(api, bm, ctx, t, room, &probe, &probed, &why) ||
       !session_fits_host(probed, budget->host_budget, budget->host_pageable_budget, budget->pinned_counted))
-    return freeze(kept, now, resident ? kExact : "the load's estimate (no placement with the copy fits)");
-  if (resident) {
-    flyx_seq_layout at_zero = probe;
-    at_zero.strata_from = FLYX_STRATA_AT_ZERO;
-    if (leaves(at_zero, probed)) return freeze(kept, now, kExact);
-  }
-  if (measures) {
-    prepared = true;
-    budget->switch_measured = api->prepare_strata_advice(bm, &probe, measure, &budget->switch_report) == 0;
-    budget->switch_report.note[sizeof(budget->switch_report.note) - 1] = '\0';
-    if (!budget->switch_measured) budget->switch_report = flyx_strata_report{};
-  }
-  const char* placed_why = budget->switch_measured && budget->switch_report.source != FLYX_STRATA_DEFAULT
-                               ? "measured for this placement"
-                               : "the backend's for this placement";
+    return freeze(kept, now, "the load's estimate (no placement with the copy fits)");
   for (int tries = 0; tries < 2; ++tries) {
     flyx_seq_layout ask = probe;
     ask.strata_from = FLYX_STRATA_ADVISE;
     flyx_seq_size advice{};
     if (api->seq_size(bm, &ask, &advice) != 0) break;
-    if (resident && advice.strata_from >= ctx) return freeze(kept, now, kExact);
     t.strata_from = literal_switch(std::min(advice.strata_from, ctx));
     flyx_seq_layout placed{};
     flyx_seq_size size{};
     if (!tiered(api, bm, ctx, t, room, &placed, &size, &why) ||
         !session_fits_host(size, budget->host_budget, budget->host_pageable_budget, budget->pinned_counted))
       break;
-    if (resident && leaves(placed, size)) break;
     flyx_seq_layout again = placed;
     again.strata_from = FLYX_STRATA_ADVISE;
     flyx_seq_size check{};
     if (api->seq_size(bm, &again, &check) != 0) break;
     if (std::min(check.strata_from, ctx) == std::min(advice.strata_from, ctx))
-      return freeze(placed, size, placed_why, true);
+      return freeze(placed, size, "the backend's for this placement");
     probe = placed;
   }
-  freeze(kept, now, resident ? kExact : "the load's estimate (the advice did not hold its placement)");
+  freeze(kept, now, "the load's estimate (the advice did not hold its placement)");
 }
 
 bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
@@ -859,25 +767,6 @@ void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   std::string why;
   if (!tiered(api, bm, ctx, pair, device, &layout, &size, &why)) return;
   if (!session_fits_host(size, host, host_pg, budget->pinned_counted)) return;
-  const flyx_strata_report& report = budget->switch_report;
-  const bool measured = budget->switch_measured &&
-                        (report.source == FLYX_STRATA_MEASURED || report.source == FLYX_STRATA_CACHED);
-  bool unmeasured = false;
-  if (measured && api->prepare_strata_advice &&
-      (std::min(layout.device_positions, ctx) != std::min(budget->layout.device_positions, ctx) ||
-       layout.copy_host != budget->layout.copy_host)) {
-    flyx_strata_report forgot{};
-    api->prepare_strata_advice(bm, &budget->layout, nullptr, &forgot);
-    flyx_seq_layout ask = budget->layout;
-    ask.strata_from = FLYX_STRATA_ADVISE;
-    flyx_seq_size advice{};
-    if (api->seq_size(bm, &ask, &advice) != 0) return;
-    pair.strata_from = literal_switch(std::min(advice.strata_from, ctx));
-    if (!tiered(api, bm, ctx, pair, device, &layout, &size, &why) ||
-        !session_fits_host(size, host, host_pg, budget->pinned_counted))
-      return;
-    unmeasured = true;
-  }
   if (preserve_placement) {
     if (pair.method == FLYX_KV_AUTO) {
       const int one = std::max(0, std::min(original.strata_from, ctx) - std::min(original.device_positions, ctx));
@@ -893,14 +782,6 @@ void fit_second_session(const flyx_backend_api* api, flyx_bmodel* bm, const KvTi
   budget->session_host_bytes = size.host;
   budget->session_host_mapped = size.host_mapped;
   budget->tier_note.clear();
-  if (unmeasured) {
-    flyx_strata_report& r = budget->switch_report;
-    const std::string note = std::string("not used: the pair is placed otherwise; ") + r.note;
-    std::snprintf(r.note, sizeof(r.note), "%s", note.c_str());
-    r.source = FLYX_STRATA_DEFAULT;
-    r.strata_from = std::min(size.strata_from, ctx);
-    budget->switch_note = "the backend's for the one session's placement (the pair is not the one measured)";
-  }
 }
 
 }  // namespace flyx::plan

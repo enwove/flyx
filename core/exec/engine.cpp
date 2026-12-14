@@ -1040,36 +1040,6 @@ int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
   return end;
 }
 
-flyx_strata_request Engine::strata_request(std::string* dir) const {
-  flyx_strata_request r{};
-  r.round_at = round_ms_at_;
-  r.plan_id = files_id_;
-  r.spent_ms = strata_spent_ms_;
-  // Plain decoding's round and a drafter's widest chain (the most rows its verify rounds take), as timed at load; none
-  // timed (one plan, no lookup: nothing chooses among them) leaves the backend nothing to price the switch against.
-  size_t plain = plans_.widths.size(), wide = plans_.widths.size();
-  for (size_t i = 0; i < plans_.widths.size(); ++i) {
-    if (plans_.widths[i] == 0 && plans_.drafters[i] < 0) plain = i;
-    else if (plans_.drafters[i] >= 0 && !plans_.drafter_trees[i] && plans_.widths[i] > 0 &&
-             plans_.widths[i] + 1 <= FLYX_MAX_ROWS && (wide == plans_.widths.size() || plans_.widths[i] > plans_.widths[wide]))
-      wide = i;
-  }
-  const auto timed = [&](size_t i) {
-    return costs_chosen_ && i < round_ms_.size() && i < round_timed_.size() && round_timed_[i] ? round_ms_[i] : 0.0;
-  };
-  if (plain < plans_.widths.size()) {
-    r.rows[r.n_widths] = 1;
-    r.round_ms[r.n_widths++] = timed(plain);
-    if (wide < plans_.widths.size()) {
-      r.rows[r.n_widths] = plans_.widths[wide] + 1;
-      r.round_ms[r.n_widths++] = timed(wide);
-    }
-  }
-  *dir = os::strata_profile_dir();
-  r.cache_dir = dir->c_str();
-  return r;
-}
-
 // None where the options fix the hosting (qsa_host) or an exact store, the context stays within the sink, there is no
 // device, or --kv-ram 0 keeps every position on the GPU.  Else the store the backend sizes for the hosted positions:
 // none (no QSA cache it would host) never rounds, and an automatic store rounds where the backend sizes it otherwise
@@ -1160,7 +1130,6 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   joint_lowered_ = false;
   link_bytes_per_ms_ = 0;
   link_rate_probed_ = false;
-  strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
   unmerged_chunk_ = prefill_cap_ = 0;
   wide_prefill_ = {};
   qsa_auto_rounded_sink_ = 0;

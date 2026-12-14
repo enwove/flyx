@@ -478,300 +478,29 @@ void check_frozen_switch() {
   }
 }
 
-// A backend that measures (ABI 60 prepare_strata_advice): called once, for the placement with the copy, before the
-// advice is asked; its answer then the advice for any layout.  rc: what it returns; answer: the switch it measured
-// (-1: none, the placement's rule stays).  Called without rounds (req NULL), it forgets them (forgets counts those),
-// its report FLYX_STRATA_PINNED where a backend option (user) sets the switch, as CUDA's is.
-struct Measures {
-  int calls = 0, forgets = 0, rc = 0, answer = -1;
-  // The backend turning its measurements down after preparing them (as CUDA's placement check can): only the first
-  // advice asked after the preparation is the measured one, every later one the placement's rule.
-  bool withdraw = false;
-  int advised = 0;
-  flyx_seq_layout seen{};
-  flyx_strata_request req{};
-} g_m;
-int prepare_b(flyx_bmodel*, const flyx_seq_layout* l, const flyx_strata_request* r, flyx_strata_report* out) {
-  if (!r) {
-    ++g_m.forgets;
-    g_b.advise = advise_part;
-    *out = {};
-    out->source = g_b.user >= 0 ? FLYX_STRATA_PINNED : FLYX_STRATA_DEFAULT;
-    return 0;
-  }
-  ++g_m.calls;
-  g_m.seen = *l;
-  g_m.req = *r;
-  if (g_m.rc) return g_m.rc;
-  *out = {};
-  out->source = g_m.answer >= 0 ? FLYX_STRATA_MEASURED : FLYX_STRATA_DEFAULT;
-  out->points = 4;
-  out->wall_ms = 87;
-  std::snprintf(out->note, sizeof(out->note), "fake measurements");
-  if (g_m.answer >= 0)
-    g_b.advise = [](const flyx_seq_layout& l) {
-      if (g_m.withdraw && g_m.advised++ > 0) return advise_part(l);
-      return std::min(g_m.answer, l.max_ctx);
-    };
-  out->strata_from = std::min(g_b.advise(*l), l->max_ctx);
-  return 0;
-}
-// The rounds the engine would pass: plain decoding's (10 ms) and an 8-row verify round's (20 ms), timed at 64.
-flyx_strata_request rounds() {
-  flyx_strata_request r{};
-  r.n_widths = 2;
-  r.rows[0] = 1, r.rows[1] = 8;
-  r.round_ms[0] = 10, r.round_ms[1] = 20;
-  r.round_at = 64;
-  r.plan_id = 42;
-  r.cache_dir = "";
-  return r;
-}
-// load_b with a backend that measures (or not: `measures` false leaves the entry null) and the load's rounds.
-// session_limit: as Engine::load's (1 one session, 0 the engine decides on a second, 2 two asked for).
-void load_m(uint64_t room, int ctx, Loaded* l, bool measures = true, int session_limit = 1,
-            const char* method = "auto", int gpu = -1, int64_t ram = 64 * kGiB, bool given = true) {
-  flyx_backend_api api = api_b();
-  if (measures) api.prepare_strata_advice = prepare_b;
-  g_b.free = room + plan::device_reserve(16 * kGiB, false);
-  l->tiers = plan::KvTiers{gpu, ram};
-  l->tiers.method = std::string(method) == "exact" ? FLYX_KV_READ_ALL : std::string(method) == "strata" ? FLYX_KV_STRATA
-                                                                                                        : FLYX_KV_AUTO;
-  l->tiers.allow_auto_exact = false;
-  std::string err;
-  l->ctx = ctx;
-  l->ok = plan::account(&api, nullptr, false, false, &l->ctx, 0, l->tiers, &l->ledger, &l->budget, &err);
-  l->used_before = l->ledger.used();
-  const flyx_strata_request r = rounds();
-  if (l->ok)
-    plan::freeze_auto_switch(&api, nullptr, &l->tiers, &l->budget, given ? &r : nullptr, &l->ledger, session_limit);
-}
-void reset_m() {
-  reset_b();
-  g_m = Measures{};
-}
-
-void check_measured_switch() {
+// No copy kept: a backend option at or past the context, or a model the backend keeps no copy for; seq_size alone
+// answers the same for both.
+void check_no_copy() {
   constexpr int kCtx = 16384;
-  {  // no entry (a backend that leaves it null, as cpu_ref does): Phase 1's rule, whatever the engine passes
-    reset_m();
+  for (const int user : {kCtx, 2 * kCtx}) {
+    reset_b();
     g_b.lock = 9000;
-    Loaded l;
-    load_m(10000000, kCtx, &l, false);
-    const int dev = l.budget.layout.device_positions;
-    check(l.ok && !l.budget.switch_measured && l.budget.layout.strata_from == dev &&
-              l.budget.switch_note == "the backend's for this placement" && billed(l),
-          "no prepare_strata_advice: the GPU part " + std::to_string(dev) + " as before");
-    reset_m();
-    Loaded whole;
-    load_m(20000000, kCtx, &whole, false);
-    check(whole.ok && !whole.budget.switch_measured && whole.budget.layout.strata_from == kCtx &&
-              g_b.advice_calls == 0 && billed(whole),
-          "no prepare_strata_advice: a whole exact context stays exact, no copy tried");
-  }
-  {  // spilled: measured once, for the placement with the copy, the rounds passed through; the measured switch placed
-     // as a literal and frozen
-    reset_m();
-    g_b.lock = 9000;
-    g_m.answer = 3000;
-    Loaded l;
-    load_m(10000000, kCtx, &l);
-    check(g_m.calls == 1 && g_m.seen.method == FLYX_KV_AUTO && g_m.seen.strata_from == FLYX_STRATA_AT_ZERO &&
-              g_m.seen.max_ctx == kCtx && g_m.req.n_widths == 2 && g_m.req.rows[1] == 8 && g_m.req.round_ms[1] == 20 &&
-              g_m.req.round_at == 64 && g_m.req.plan_id == 42,
-          "prepared once, for the copied placement, with the load's rounds");
-    check(l.ok && l.budget.switch_measured && l.budget.switch_report.source == FLYX_STRATA_MEASURED &&
-              l.budget.layout.strata_from == 3000 && effective(l.budget.layout) == 3000 &&
-              l.budget.switch_note == "measured for this placement" && billed(l),
-          "spilled: the measured switch 3,000 frozen, priced at it (" + l.budget.switch_note + ")");
-  }
-  {  // --sessions 2 after a measured switch: the pair placed otherwise takes the switch without the measurements
-    reset_m();
-    g_b.lock = 9000;
-    g_m.answer = 3000;
-    Loaded l;
-    load_m(10000000, kCtx, &l, true, 2);
-    const int one = l.budget.layout.device_positions;
-    check(l.ok && l.budget.layout.strata_from == 3000 && l.budget.switch_report.source == FLYX_STRATA_MEASURED,
-          "spilled, --sessions 2: the one session's measured 3,000");
-    flyx_backend_api api = api_b();
-    api.prepare_strata_advice = prepare_b;
-    plan::fit_second_session(&api, nullptr, l.tiers, l.ledger, &l.budget, false);
-    const int two = l.budget.layout.device_positions, fallback = std::min(g_b.lock, one);
-    flyx_seq_size pair{};
-    seq_size_b(nullptr, &l.budget.layout, &pair);
-    check(two < one && l.budget.layout.strata_from == fallback && effective(l.budget.layout) == fallback &&
-              l.budget.switch_report.source == FLYX_STRATA_DEFAULT && l.budget.switch_report.strata_from == fallback &&
-              pair.device == l.budget.session_bytes && pair.host == l.budget.session_host_bytes,
-          "the pair at " + std::to_string(two) + " positions (the session's " + std::to_string(one) +
-              "): the switch without the measurements, " + std::to_string(fallback) + ", billed as sized (" +
-              l.budget.switch_note + ")");
-  }
-  {  // measurements prepared (3,000) and then turned down by the backend for the placement it is asked about: the
-     // switch frozen is the placement's rule (its GPU part), and the report never says measured
-    reset_m();
-    g_b.lock = 9000;
-    g_m.answer = 3000;
-    g_m.withdraw = true;
-    Loaded l;
-    load_m(10000000, kCtx, &l);
-    const int dev = l.budget.layout.device_positions;
-    check(l.ok && g_m.calls == 1 && l.budget.layout.strata_from == dev && dev != 3000 &&
-              effective(l.budget.layout) == dev && l.budget.switch_report.source == FLYX_STRATA_DEFAULT &&
-              l.budget.switch_report.strata_from == dev && l.budget.switch_note.find("not the measured") !=
-              std::string::npos && billed(l),
-          "measured 3,000 then withdrawn: frozen at the rule's " + std::to_string(dev) + ", reported " +
-              std::string(l.budget.switch_report.source == FLYX_STRATA_DEFAULT ? "as the rule's" : "MEASURED") +
-              " (" + l.budget.switch_note + ")");
-  }
-  {  // the preparation failing, or measuring nothing: the placement's rule
-    reset_m();
-    g_b.lock = 9000;
-    g_m.rc = -1;
-    Loaded l;
-    load_m(10000000, kCtx, &l);
-    const int dev = l.budget.layout.device_positions;
-    check(l.ok && g_m.calls == 1 && !l.budget.switch_measured && l.budget.layout.strata_from == dev &&
-              l.budget.switch_note == "the backend's for this placement" && billed(l),
-          "a preparation that fails: the GPU part " + std::to_string(dev));
-    reset_m();
-    g_b.lock = 9000;
-    Loaded none;
-    load_m(10000000, kCtx, &none);
-    check(none.ok && g_m.calls == 1 && none.budget.switch_measured &&
-              none.budget.switch_report.source == FLYX_STRATA_DEFAULT &&
-              none.budget.switch_note == "the backend's for this placement" && billed(none),
-          "a preparation that measured nothing: the rule's switch, said so");
-  }
-  {  // a whole exact context: tried with the copy where the backend measures
-    reset_m();
-    g_m.answer = 8000;
-    Loaded l;
-    load_m(30000000, kCtx, &l);  // room for every position and every copy on the GPU
-    check(l.ok && g_m.calls == 1 && l.budget.layout.strata_from == 8000 && effective(l.budget.layout) == 8000 &&
-              l.budget.layout.device_positions == INT32_MAX && l.budget.layout.copy_host == 0 && billed(l),
-          "resident: the copy measured faster from 8,000, taken with every position still on the GPU (" +
-              l.budget.switch_note + ")");
-    reset_m();
-    g_m.answer = kCtx;
-    Loaded exact;
-    load_m(30000000, kCtx, &exact);
-    check(exact.ok && g_m.calls == 1 && exact.budget.layout.strata_from == kCtx && effective(exact.budget.layout) == kCtx &&
-              exact.budget.switch_note == "every position on the GPU, read exactly" && billed(exact),
-          "resident: exact measured faster to the end: kept exact, no copy");
-    check(g_m.forgets == 2 && exact.budget.switch_report.source == FLYX_STRATA_DEFAULT &&
-              exact.budget.switch_report.strata_from == kCtx,
-          "... the measurements forgotten, the report the frozen layout's (" +
-              std::string(exact.budget.switch_report.note) + ")");
-    reset_m();
-    g_m.answer = 8000;
-    Loaded tight;
-    load_m(20000000, kCtx, &tight);  // every position fits, not beside every copy
-    check(tight.ok && g_m.calls == 0 && tight.budget.layout.strata_from == kCtx &&
-              tight.budget.layout.device_positions == INT32_MAX && billed(tight),
-          "resident: copies that would move positions to host memory: kept exact, nothing measured");
-    // The second session, as fit_second_session would seat it for each layout.  Room for the sessions 40 MB (a
-    // session's share 20): two exact sessions fit as placed (16.4 MB), two copied ones (22.9 MB) not.
-    for (int limit : {0, 2}) {
-      reset_m();
-      g_m.answer = 8000;
-      Loaded pair;
-      load_m(40000000, kCtx, &pair, true, limit);
-      check(pair.ok && g_m.calls == 0 && pair.budget.layout.strata_from == kCtx && billed(pair),
-            "resident, session limit " + std::to_string(limit) +
-                ": copies that would cost a second session that fits exact: kept exact, nothing measured");
-    }
-    // Room 30 MB (a share of 15): --sessions 2 re-places the exact pair with 14,336 of its positions on the GPU and the
-    // copied pair with 8,192 (the copies take 6.5 MB of each share): kept exact.  The engine deciding (limit 0)
-    // declines that exact pair anyway (positions read over the bus a single session did not): the copy taken.
-    reset_m();
-    g_m.answer = 8000;
-    Loaded asked;
-    load_m(30000000, kCtx, &asked, true, 2);
-    check(asked.ok && g_m.calls == 0 && asked.budget.layout.strata_from == kCtx && billed(asked),
-          "resident, --sessions 2: a copied pair with fewer positions on the GPU than the exact pair: kept exact");
-    reset_m();
-    g_m.answer = 8000;
-    Loaded decided;
-    load_m(30000000, kCtx, &decided, true, 0);
-    check(decided.ok && g_m.calls == 1 && decided.budget.layout.strata_from == 8000 && billed(decided),
-          "resident, the engine deciding: the exact pair declined anyway, the copy taken");
-    // ... and the second session the engine then seats (Engine::plan_memory: fit_second_session after the freeze):
-    // the measured switch stays only with the placement it was measured on.  The copied pair would move to 8,192
-    // positions on the GPU; with the switch the one session's placement has without the measurements (every position
-    // exact) the pair reads positions over the bus a single session did not: declined, the measured session kept.
-    {
-      flyx_backend_api api = api_b();
-      api.prepare_strata_advice = prepare_b;
-      const int forgets = g_m.forgets;
-      plan::fit_second_session(&api, nullptr, decided.tiers, decided.ledger, &decided.budget, true);
-      check(decided.budget.layout.device_positions == INT32_MAX && decided.budget.layout.strata_from == 8000 &&
-                effective(decided.budget.layout) == 8000 &&
-                decided.budget.switch_report.source == FLYX_STRATA_MEASURED && g_m.forgets == forgets + 1 &&
-                billed(decided),
-            "after the second session's fit: the session placed as measured, its measured 8,000 (D " +
-                std::to_string(decided.budget.layout.device_positions) + ")");
-    }
-    reset_m();
-    g_m.answer = 8000;
-    Loaded alone;
-    load_m(30000000, kCtx, &alone, true, 1, "auto", -1, 64 * kGiB, false);
-    check(alone.ok && g_m.calls == 0 && alone.budget.layout.strata_from == kCtx,
-          "no rounds from the engine: nothing measured, a whole exact context stays exact");
-  }
-  {  // set or fixed switches: nothing measured
-    reset_m();
-    g_b.lock = 9000;
-    g_b.user = 5000;
-    g_m.answer = 3000;
+    g_b.user = user;
     Loaded opt;
-    load_m(10000000, kCtx, &opt);
-    // Asked once all the same (the backend loads what reads past the switch: CUDA's probe kernels), the switch the
-    // option's whatever it answers.
-    check(opt.ok && g_m.calls == 1 && opt.budget.layout.strata_from == 5000,
-          "a backend option's switch: the backend asked once, the option's switch kept");
-    reset_m();
-    g_b.lock = 3072;
-    g_m.answer = 3000;
-    Loaded gpu;
-    load_m(10000000, kCtx, &gpu, true, 1, "auto", 3072);
-    check(gpu.ok && g_m.calls == 0 && gpu.budget.layout.strata_from == 3072, "--kv-gpu: not measured");
-    reset_m();
-    g_b.lock = 9000;
-    g_m.answer = 3000;
-    Loaded no_host;
-    load_m(30000000, kCtx, &no_host, true, 1, "auto", -1, 0);
-    check(no_host.ok && g_m.calls == 0, "--kv-ram 0: not measured");
-    for (const char* m : {"exact", "strata"}) {
-      reset_m();
-      g_m.answer = 3000;
-      Loaded e;
-      load_m(10000000, kCtx, &e, true, 1, m);
-      check(e.ok && g_m.calls == 0, std::string("--kv-method ") + m + ": not measured");
-    }
+    load_b(10000000, kCtx, &opt);
+    check(opt.ok && effective(opt.budget.layout) == kCtx && opt.budget.switch_note == "no copy kept" &&
+              g_b.advice_calls == 0,
+          "strata_from=" + std::to_string(user) + " (the context " + std::to_string(kCtx) + "): no copy (" +
+              opt.budget.switch_note + ")");
   }
-  {  // no copy kept: a backend option at or past the context names the switch (the log's "(the switch: a backend
-     // option)"), a model the backend keeps no copy for is the backend's; seq_size alone answers the same for both
-    for (const int user : {kCtx, 2 * kCtx}) {
-      reset_m();
-      g_b.lock = 9000;
-      g_b.user = user;
-      Loaded opt;
-      load_m(10000000, kCtx, &opt);
-      check(opt.ok && g_m.calls == 0 && effective(opt.budget.layout) == kCtx &&
-                opt.budget.switch_note == "a backend option",
-            "strata_from=" + std::to_string(user) + " (the context " + std::to_string(kCtx) + "): no copy, " +
-                "the switch a backend option's (" + opt.budget.switch_note + ")");
-    }
-    reset_m();
-    g_b.lock = 9000;
-    g_b.keeps_copy = false;
-    Loaded none;
-    load_m(10000000, kCtx, &none);
-    check(none.ok && g_m.calls == 0 && effective(none.budget.layout) == kCtx &&
-              none.budget.switch_note == "the backend keeps no copy for this model",
-          "a model the backend keeps no copy for: said so (" + none.budget.switch_note + ")");
-  }
+  reset_b();
+  g_b.lock = 9000;
+  g_b.keeps_copy = false;
+  Loaded none;
+  load_b(10000000, kCtx, &none);
+  check(none.ok && effective(none.budget.layout) == kCtx && none.budget.switch_note == "no copy kept" &&
+            g_b.advice_calls == 0,
+        "a model the backend keeps no copy for: said so (" + none.budget.switch_note + ")");
 }
 
 // A context that fits whole with the copy and a switch before its end (v0.2.3's RTX 4090 at --ctx 262144): the load
@@ -784,7 +513,7 @@ void check_whole_layout() {
   constexpr uint64_t kPooled = 2000000;
   const uint64_t whole = uint64_t(kCtx) * 1000 + 4 * 100 * uint64_t(kCtx);  // its K/V and every copy: 22.9 MB
   const auto setup = [] {
-    reset_m();
+    reset_b();
     g_b.slack = 64;
     g_b.pooled = kPooled;
   };
@@ -798,16 +527,6 @@ void check_whole_layout() {
               l.budget.session_bytes == whole && l.budget.session_host_bytes == 0 && billed(l),
           "a context that fits whole with the copy: frozen whole at the open's 8,000, its " +
               std::to_string(l.budget.session_bytes) + " bytes all on the GPU (" + l.budget.switch_note + ")");
-  }
-  {  // measured: the placement prepared is the whole one too, and the measured switch frozen with it
-    setup();
-    g_m.answer = 6000;
-    Loaded l;
-    load_m(30000000, kCtx, &l);
-    check(l.ok && g_m.calls == 1 && g_m.seen.device_positions == INT32_MAX && l.budget.switch_measured &&
-              l.budget.layout.device_positions == INT32_MAX && l.budget.layout.strata_from == 6000 &&
-              l.budget.session_bytes == whole && l.budget.switch_note == "measured for this placement" && billed(l),
-          "resident, measured: prepared and frozen whole at the measured 6,000 (" + l.budget.switch_note + ")");
   }
   {  // room for the layout in tiers alone: that one, the load placed and billed as sized
     setup();
@@ -890,7 +609,7 @@ int main() {
   check_request_plans();
   check_copy_bytes();
   check_frozen_switch();
-  check_measured_switch();
+  check_no_copy();
   check_whole_layout();
   const flyx_backend_api api = fake();
   // The budget: 16 GiB less the reserve (16 GiB / 40) = 15.6 GiB; 5.1 GiB after weights and workspace, so a context

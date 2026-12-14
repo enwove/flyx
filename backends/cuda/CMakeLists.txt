@@ -47,7 +47,7 @@ set(FLYX_CUDA_KERNEL_SOURCES
     kernels/common/launch.cu runtime/offload/ddr_scan.cu
     kernels/gemm.cu kernels/gemm_decode.cu kernels/gemm_prefill.cu
     kernels/gemm_blocks.cu kernels/gemm_blocks_decode_once.cu kernels/gemm_blocks_round.cu kernels/gemm_blocks_tables.cu kernels/gemm_q8_0_pass.cu
-    kernels/attention.cu kernels/attention_flash.cu kernels/attention_rows.cu kernels/strata_probe.cu kernels/tree.cu
+    kernels/attention.cu kernels/attention_flash.cu kernels/attention_rows.cu kernels/probe_gate.cu kernels/tree.cu
     kernels/gdn_chunk.cu kernels/rows.cu kernels/sampling.cu kernels/draft.cu kernels/draft_head.cu kernels/eagle4.cu
     kernels/dv.cu kernels/head_cert.cu kernels/stop_decide.cu kernels/vision.cu kernels/inkling2.cu kernels/hyper_connection.cu kernels/indexed_attention.cu kernels/qsa_cache.cu kernels/ple.cu
     kernels/moe.cu kernels/moe_lora.cu kernels/moe_sum_norm.cu kernels/moe_mxfp4_bf16.cu kernels/moe_mxfp4_q8.cu kernels/hybrid.cu
@@ -128,7 +128,7 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/offload/hybrid_pool.cpp runtime/offload/ddr_envelope.cpp
   runtime/cpu_execution.cpp runtime/offload/cold_work_executor.cpp
   runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
-  runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp runtime/host_link.cpp
+  runtime/vision_disk.cpp runtime/host_link.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/paged_row_banks.cpp regions/plan.cpp)
 # The CPU path's ggml dots give their scalar form's bits only with their roundings as
 # written: GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements

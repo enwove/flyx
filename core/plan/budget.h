@@ -48,8 +48,6 @@ struct Budget {
   int declined_pair_host_rows = 0;
   int declined_pair_copies = 0;
   std::string switch_note;
-  bool switch_measured = false;
-  flyx_strata_report switch_report{};
   bool oom = false;
   bool pinned_counted = false;
   bool pinned_limited = false;

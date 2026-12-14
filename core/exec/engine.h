@@ -881,9 +881,6 @@ class Engine {
   // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
   // memory a session's strata pool maps), read at each request plan's estimate and move.
   mutable uint64_t ws_kept_ = 0;
-  // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
-  // record directory's name alive for the call.
-  flyx_strata_request strata_request(std::string* dir) const;
 
   EngineOptions opt_;
   ModelFile file_;
@@ -924,7 +921,7 @@ class Engine {
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
-  uint64_t files_id_ = 0;  // the model's files by name, size and time (flyx_strata_request::plan_id)
+  uint64_t files_id_ = 0;  // the model's files by name, size and time (request plans' disk cache keys)
   // The backend library's file by path, size and time (a backend linked into the core: "built in" and the core's), and
   // the core's own file (the executable, or the library a binding loaded).
   std::string backend_build_, core_build_;
@@ -953,7 +950,6 @@ class Engine {
     backend_weight_bytes_by_key_.clear();
     load_kv_geometry_.clear();  // the closed or replaced model's: a reopen asks its own
   }
-  double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   std::vector<int> round_trunks_;
   std::vector<int32_t> eos_;

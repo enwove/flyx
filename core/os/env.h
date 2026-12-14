@@ -24,8 +24,8 @@ inline constexpr const char* kDraftTrees = "FLYX_DRAFT_TREES";
 inline constexpr const char* kAdaptive = "FLYX_ADAPTIVE";
 inline constexpr const char* kLearnCosts = "FLYX_LEARN_COSTS";
 inline constexpr const char* kSpecTrace = "FLYX_SPEC_TRACE";
-// --kv-method auto's measured switches: the directory their records are kept in ("" or unset: the user's cache's
-// flyx/strata_profile_cache; "off": none kept or read).
+// The per-machine load measurements (host-keep records, plan caches): the directory they are kept in ("" or unset:
+// the user's cache's flyx/strata_profile_cache; "off": none kept or read).
 inline constexpr const char* kStrataProfileDir = "FLYX_STRATA_PROFILE_DIR";
 inline constexpr const char* kPlan = "FLYX_PLAN";
 inline constexpr const char* kPlanCalibration = "FLYX_PLAN_CALIBRATION";
@@ -125,7 +125,7 @@ inline std::string cache_home() {
 #endif
 }
 
-// Where --kv-method auto's measured switches are kept between loads (FLYX_STRATA_PROFILE_DIR; "": nowhere).
+// Where per-machine load measurements are kept between loads (FLYX_STRATA_PROFILE_DIR; "": nowhere).
 inline std::string strata_profile_dir() {
   const std::string given = getenv_str(env::kStrataProfileDir);
   if (given == "off") return "";

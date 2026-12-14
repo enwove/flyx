@@ -6,7 +6,7 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The public backend ABI is version 120. See the [ABI history](architecture.md#backend-abi-history).
+The public backend ABI is version 121. See the [ABI history](architecture.md#backend-abi-history).
 The CUDA backend runs exclusively through the unified paged weight and execution runtime
 (`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
 `MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
@@ -134,7 +134,7 @@ and prefetched objects. Use dense-weight rules in a plan for explicit placement.
 ## Disk caches
 
 The runtime can reuse measurements and planner data across loads. `FLYX_STRATA_PROFILE_DIR` selects
-the profile directory. The automatic planner uses its `plan_cache` subdirectory. A saved prefill plan
+the profile directory (backend option `strata_profile=off` or `nocache`: none read or written). The automatic planner uses its `plan_cache` subdirectory. A saved prefill plan
 is a separate, explicit input. A cache hit cannot override the request's shape and budget checks.
 
 ## Earlier loader
