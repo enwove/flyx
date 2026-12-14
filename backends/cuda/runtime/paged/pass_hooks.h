@@ -132,6 +132,7 @@ class PagedPassScope {
   int pass_rows_ = 0;
   bool active_ = false;
   bool release_on_exit_ = false;
+  bool return_to_decode_ = false;
   bool plan_active_ = false;
   bool strict_steps_ = false;
   bool direct_kv_ = false;  // bound caches mapped whole (no matching plan); held by the runtime

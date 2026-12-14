@@ -76,6 +76,7 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.carried_prefill_bytes_ = 0;
   rt.pool_valid_va_base_ = 0;
   rt.clear_pool_valid_contents();
+  rt.last_promoted_tids_.clear();
   rt.runtime_populated_.clear();
   rt.shared_phase_pool_enabled_ = false;
   rt.has_seen_phase2_ = false;
@@ -1425,6 +1426,16 @@ void PhaseSwitch::commit_bindings() {
     }
     for (int tid : dropped_d2d_tids_) rt_.erase_pool_valid_tid(tid);
     for (const auto& slot : inplace_valid_pool_slots_) rt_.mark_pool_contents_valid(slot.tid, slot.offset, slot.bytes);
+    if (plan_.phase == 1u && !rt_.last_promoted_tids_.empty()) {
+      for (int tid : rt_.last_promoted_tids_) {
+        const auto vit = rt_.pool_valid_contents_.find(tid);
+        if (vit != rt_.pool_valid_contents_.end()) {
+          ++rt_.last_load_diag_.promoted_in_place_count;
+          rt_.last_load_diag_.promoted_in_place_bytes += vit->second.bytes;
+        }
+      }
+    }
+    rt_.last_promoted_tids_.clear();
     if (plan_.phase == 0u && !tp_.high_zone_surviving.empty()) {
       std::unordered_map<int, StepExecutor::HighZoneSource> hz_sources;
       hz_sources.reserve(tp_.high_zone_surviving.size());

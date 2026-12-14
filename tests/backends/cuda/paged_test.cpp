@@ -7813,6 +7813,224 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
   run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/true, 10 * g);
 }
 
+// Cut 3d: final-pass in-place promotion (FLYX_RES_PIECE_PROMOTE).
+// Verifies:
+//  1) plan_stream_arena(..., decode_layout) + flatten_resource_plan(..., emit_promotions=true) tags promoted pulls;
+//  2) non-final pass finish_pass(false) and abort_pass() NEVER promote slots prematurely;
+//  3) final pass finish_pass(true) promotes landed pulls directly into pool_valid_contents_ so enter_decode skips
+//     Step C H2D for promoted weights, releases their single-copy host backing, and preserves bit-exact CRC32.
+void test_final_pass_inplace_promotion() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+
+  auto fill_pattern = [](uint8_t* dst, size_t n, uint32_t seed) {
+    uint32_t* p = reinterpret_cast<uint32_t*>(dst);
+    for (size_t i = 0; i < n / 4; ++i) p[i] = seed ^ uint32_t(i * 2654435761u);
+  };
+  auto crc32_buf = [](const uint8_t* data, size_t n) -> uint32_t {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+      crc ^= data[i];
+      for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+  };
+
+  struct RunOutcome {
+    size_t promoted_count = 0;
+    uint64_t promoted_bytes = 0;
+    size_t stepc_count = 0;
+    uint64_t stepc_bytes = 0;
+    size_t n_plan_promoted = 0;
+    size_t w_bytes = 0;
+  };
+
+  auto run_mode = [&](int mode) -> RunOutcome {
+    // mode 0 = non-final finish_pass(false), mode 1 = abort_pass(), mode 2 = final finish_pass(true)
+    PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+    const size_t g = rt.device_pool().granule();
+    const size_t w_bytes = 2 * g;  // 4 MiB per weight
+
+    ResourceManifest m;
+    auto add_obj = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {ok, idx};
+      o.part = 0;
+      o.bytes = w_bytes;
+      o.key = default_object_key(kind, o.owner, 0);
+      return m.add_object(std::move(o));
+    };
+    const int o_head = add_obj("head", ObjectKind::head_weights, OwnerKind::model, 0);
+    const int o_l0 = add_obj("L0_dense", ObjectKind::dense_weights, OwnerKind::layer, 0);
+    const int o_l1 = add_obj("L1_dense", ObjectKind::dense_weights, OwnerKind::layer, 1);
+    const int o_l2 = add_obj("L2_dense", ObjectKind::dense_weights, OwnerKind::layer, 2);
+    const int o_l3 = add_obj("L3_dense", ObjectKind::dense_weights, OwnerKind::layer, 3);
+
+    // 5 prefill steps: L0 -> L1 -> L2 -> L3 -> head, with workspace on early layers only so late pulls land in place.
+    for (int l = 0; l < 4; ++l) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.name = "L" + std::to_string(l);
+      st.visit = l;
+      st.physical_layer = l;
+      st.rows = 8;
+      if (l < 2) st.workspace_ops.push_back({"ws", w_bytes / 2, {}});
+      st.uses.push_back({o_l0 + l, 0, w_bytes, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(std::move(st));
+    }
+    {
+      ResourceStep st;
+      st.kind = StepKind::head;
+      st.name = "head";
+      st.rows = 8;
+      st.uses.push_back({o_head, 0, w_bytes, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(std::move(st));
+    }
+    m.visits = 4;
+
+    // Decode pool layout: reverse order head (offset 0) < L3 < L2 < L1 < L0; all single-copy so every
+    // clobbered object exercises eviction + promotion (or Step C H2D when not promoted).
+    PoolLayoutRequest dreq;
+    for (int i = 0; i < 5; ++i) dreq.objects.push_back(i);
+    dreq.fixed_va.assign(m.objects.size(), 0);
+    PoolLayout dlay = build_pool_layout(m, dreq);
+    EXPECT(dlay.valid);
+    tag_dual_copy(dlay, 0);  // all single-copy
+
+    WalkPlan wp_dec = floor_plan(m);
+    wp_dec.keep.assign(m.objects.size(), Keep::resident);
+    wp_dec.ownership.assign(m.objects.size(), OwnershipPolicy::single_copy);
+    wp_dec.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_NONE));
+    const WalkResult wr_dec = walk(m, wp_dec);
+    EXPECT(wr_dec.valid);
+    ManifestRequest req_dec;
+    req_dec.phase = ManifestPhase::decode;
+    req_dec.rows = 1;
+    req_dec.pass_rows = 1;
+    auto flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
+    flat_dec.header.stream_arena_bytes = dlay.end_bytes;
+    publish_flat(rt, flat_dec);
+
+    std::vector<int> tids(5, -1);
+    std::vector<uint32_t> want_crc(5, 0);
+    for (int i = 0; i < 5; ++i) {
+      tids[size_t(i)] = rt.find_object_by_key(flat_dec.objects[size_t(i)].key);
+      EXPECT(tids[size_t(i)] >= 0);
+      std::vector<uint8_t> buf(w_bytes);
+      fill_pattern(buf.data(), w_bytes, 0xD1000000u + uint32_t(i << 16));
+      want_crc[size_t(i)] = crc32_buf(buf.data(), w_bytes);
+      const PoolSlotLayout* ds = dlay.find(i);
+      EXPECT(ds != nullptr);
+      CK(cudaMemcpy(rt.objects().stream_arena_ptr() + ds->offset, buf.data(), w_bytes, cudaMemcpyHostToDevice));
+      rt.mark_pool_contents_valid(tids[size_t(i)], ds->offset, w_bytes);
+      EXPECT(!rt.objects().get(tids[size_t(i)]).has_host_backing());
+    }
+
+    // Prefill plan with decode_layout hint and emit_promotions=true.
+    WalkPlan wp_pre = floor_plan(m);
+    wp_pre.keep.assign(m.objects.size(), Keep::streamed);
+    wp_pre.host_pageable.assign(m.objects.size(), 0);
+    wp_pre.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    wp_pre.pull_ahead = 1;
+    const WalkResult wr_pre = walk(m, wp_pre);
+    EXPECT(wr_pre.valid);
+    StreamArenaOptions aopt;
+    aopt.alignment_bytes = 256;
+    aopt.include_workspace = true;
+    aopt.decode_layout = &dlay;
+    const StreamArenaPlan aplan = plan_stream_arena(m, wp_pre, wr_pre, aopt);
+    EXPECT(aplan.valid && aplan.arena_bytes < dlay.end_bytes);
+
+    ManifestRequest req_pre;
+    req_pre.phase = ManifestPhase::prefill;
+    req_pre.rows = 8;
+    req_pre.pass_rows = 8;
+    auto flat_pre =
+        flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &aplan, nullptr, &dlay, /*emit_promotions=*/true);
+
+    size_t n_plan_promoted = 0;
+    std::unordered_set<int> promoted_oids;
+    for (const auto& fp : flat_pre.pull_before_first) {
+      if ((fp.flags & FLYX_RES_PIECE_PROMOTE) != 0u) {
+        ++n_plan_promoted;
+        promoted_oids.insert(fp.object);
+      }
+    }
+    for (const auto& fp : flat_pre.pieces) {
+      if ((fp.flags & FLYX_RES_PIECE_PROMOTE) != 0u) {
+        ++n_plan_promoted;
+        promoted_oids.insert(fp.object);
+      }
+    }
+    EXPECT(n_plan_promoted >= 1);
+
+    publish_flat(rt, flat_pre);
+
+    // Confirm plan_translate propagated promote_in_place onto StepLists.
+    size_t translated_promoted = 0;
+    for (const auto& p : rt.lists().pull_before_first)
+      if (p.promote_in_place) ++translated_promoted;
+    for (const auto& st : rt.lists().steps)
+      for (const auto& p : st.pull_for_next)
+        if (p.promote_in_place) ++translated_promoted;
+    EXPECT(translated_promoted == n_plan_promoted);
+
+    CudaStream comp;
+    comp.create();
+    StepExecutor& exec = rt.executor();
+    exec.start_pass(rt.lists(), comp);
+    for (size_t si = 0; si < rt.lists().steps.size(); ++si) {
+      exec.begin_step(si);
+      const auto& st = rt.lists().steps[si];
+      if (st.workspace_bytes > 0 && st.workspace_arena_offset != kNoArenaOffset) {
+        CK(cudaMemsetAsync(rt.objects().stream_arena_ptr() + st.workspace_arena_offset, 0x55, st.workspace_bytes, comp));
+      }
+      if (mode == 1 && si == 1) {
+        exec.abort_pass();
+        break;
+      }
+      exec.end_step(si);
+    }
+    if (mode == 0) exec.finish_pass(/*return_to_decode=*/false);
+    else if (mode == 2) exec.finish_pass(/*return_to_decode=*/true);
+
+    // Re-enter decode and inspect diagnostics + bit-exact GPU contents!
+    publish_flat(rt, flat_dec);
+    const auto& dec_diag = rt.last_load_diag();
+    for (int i = 0; i < 5; ++i) {
+      const PoolSlotLayout* ds = dlay.find(i);
+      EXPECT(ds != nullptr);
+      EXPECT(rt.is_pool_contents_valid(tids[size_t(i)], w_bytes));
+      EXPECT(!rt.objects().get(tids[size_t(i)]).has_host_backing());
+      std::vector<uint8_t> gpu_rb(w_bytes, 0);
+      CK(cudaMemcpy(gpu_rb.data(), rt.objects().stream_arena_ptr() + ds->offset, w_bytes, cudaMemcpyDeviceToHost));
+      EXPECT(crc32_buf(gpu_rb.data(), w_bytes) == want_crc[size_t(i)]);
+    }
+
+    RunOutcome out;
+    out.promoted_count = dec_diag.promoted_in_place_count;
+    out.promoted_bytes = dec_diag.promoted_in_place_bytes;
+    out.stepc_count = dec_diag.stepc_count;
+    out.stepc_bytes = dec_diag.stepc_bytes;
+    out.n_plan_promoted = n_plan_promoted;
+    out.w_bytes = w_bytes;
+    return out;
+  };
+
+  const RunOutcome non_final = run_mode(0);
+  const RunOutcome aborted = run_mode(1);
+  const RunOutcome final_pass = run_mode(2);
+
+  EXPECT(non_final.promoted_count == 0 && non_final.promoted_bytes == 0);
+  EXPECT(aborted.promoted_count == 0 && aborted.promoted_bytes == 0);
+  EXPECT(final_pass.promoted_count == final_pass.n_plan_promoted);
+  EXPECT(final_pass.promoted_bytes == uint64_t(final_pass.n_plan_promoted) * uint64_t(final_pass.w_bytes));
+  EXPECT(final_pass.stepc_count + final_pass.promoted_count == non_final.stepc_count);
+  EXPECT(final_pass.stepc_bytes + final_pass.promoted_bytes == non_final.stepc_bytes);
+}
+
 void test_hybrid_pool_quiesce_sleeps_immediately() {
   using flyx::cuda::HybridPool;
 
@@ -7944,6 +8162,7 @@ int main() {
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_resident_slot_validation", test_resident_slot_validation);
   run("test_async_reverse_layer_eviction_and_pageable_ring", test_async_reverse_layer_eviction_and_pageable_ring);
+  run("test_final_pass_inplace_promotion", test_final_pass_inplace_promotion);
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);

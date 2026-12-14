@@ -33,6 +33,7 @@ struct StepPiece {
   size_t offset = 0;
   size_t arena_offset = kNoArenaOffset;  // byte offset inside streaming arena, or kNoArenaOffset (lent/fixed-VA)
   int copy_group = -1;                   // >= 0: consecutive pull pieces sharing copy_group form one CoalescedCopy
+  bool promote_in_place = false;         // FLYX_RES_PIECE_PROMOTE: lands at its decode slot and survives to pass end
 };
 
 struct StepEntry {
@@ -62,7 +63,14 @@ struct StepLists {
   std::vector<StepEntry> steps;
 };
 
-// Optional async eviction fence bridge owned by PagedRuntime (zero overhead when null).
+// A streamed pull piece promoted in-place into its decode pool slot on a clean final-pass finish (Cut 3d).
+struct PromotedArenaSlot {
+  int object = -1;
+  size_t offset = 0;
+  size_t bytes = 0;
+};
+
+// Optional async eviction fence & promotion bridge owned by PagedRuntime (zero overhead when null).
 struct EvictFenceBridge {
   virtual ~EvictFenceBridge() = default;
   virtual bool has_pending_eviction_for_object(int object) const noexcept = 0;
@@ -71,6 +79,7 @@ struct EvictFenceBridge {
   virtual bool poll_evict_object_ready(int object) = 0;
   virtual void poll_evictions() = 0;
   virtual void drain_evictions() = 0;
+  virtual void record_promoted_slots(const std::vector<PromotedArenaSlot>& slots) = 0;
 };
 // Resident objects are not executor lists: PagedRuntime pins them at load_plan time (see paged_runtime.h) and the
 // executor never acquires or releases them.
@@ -150,9 +159,11 @@ class StepExecutor {
   void end_step(size_t step_index);
 
   // Complete the pass, drain streams, finalize deferred timings and pending write-backs, and unmap workspace.
+  // When `return_to_decode` is true and the pass completes cleanly with zero unconsumed stages or unreleased
+  // acquisitions, promotes any FLYX_RES_PIECE_PROMOTE pull slots in-place so enter_decode skips re-copying them.
   // Throws std::logic_error (after retiring them and resetting to Idle) if the pass acquired ranges its steps
   // never released: on the success path that list is non-empty only when the walk forgot a release (M-2).
-  void finish_pass();
+  void finish_pass(bool return_to_decode = false);
 
   // Deterministically abort a pass from any state without throwing (drains streams and unmaps workspace).
   void abort_pass() noexcept;
@@ -314,6 +325,7 @@ class StepExecutor {
   // pieces subtract from these entries; abort_pass() releases whatever remains (quietly), finish_pass() refuses
   // loudly if anything remains (M-2).
   std::vector<PassAcquisition> pass_acquisitions_;
+  std::vector<PromotedArenaSlot> pass_promoted_;
   int tracking_step_ = -1;  // issuing step stamped onto acquisitions made right now (begin_step/start_pass set it)
 
   struct StageScheduleItem {

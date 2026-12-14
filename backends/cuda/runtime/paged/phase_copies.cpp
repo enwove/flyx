@@ -322,14 +322,28 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       touches.push_back({p.arena_offset, p.arena_offset + p.bytes, step_idx});
       live_arena.erase(lk);
     };
-    for (const auto& p : active_lists.pull_before_first) note_acquire(p);
+    // Any piece tagged FLYX_RES_PIECE_PROMOTE lands directly in its decode slot during this pass and is never
+    // overwritten later in the pass, so tail_preload must skip it (and never overwrite its span).
+    std::vector<std::pair<size_t, size_t>> promoted_ranges;
+    auto note_promoted = [&](const StepPiece& p) {
+      if (p.promote_in_place && p.offset == 0 && p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
+        promoted_ranges.push_back({p.arena_offset, p.arena_offset + p.bytes});
+      }
+    };
+    for (const auto& p : active_lists.pull_before_first) {
+      note_acquire(p);
+      note_promoted(p);
+    }
     for (int si = 0; si < n_steps; ++si) {
       const auto& step = active_lists.steps[size_t(si)];
       if (step.workspace_bytes > 0 && step.workspace_arena_offset != kNoArenaOffset) {
         touches.push_back({step.workspace_arena_offset, step.workspace_arena_offset + step.workspace_bytes, si});
       }
       for (const auto& p : step.allocate) note_acquire(p);
-      for (const auto& p : step.pull_for_next) note_acquire(p);
+      for (const auto& p : step.pull_for_next) {
+        note_acquire(p);
+        note_promoted(p);
+      }
       for (const auto& p : step.write_back) note_wb(p, si);
       for (const auto& p : step.release) note_release(p, si);
     }
@@ -355,6 +369,14 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       auto hit = host_by_tid.find(slot.tid);
       if (hit == host_by_tid.end() || !hit->second.ptr) continue;
       const size_t slo = slot.offset, shi = slot.offset + slot.bytes;
+      bool promoted_in_pass = false;
+      for (const auto& [plo, phi] : promoted_ranges) {
+        if (slo < phi && plo < shi) {
+          promoted_in_pass = true;
+          break;
+        }
+      }
+      if (promoted_in_pass) continue;
       bool collides_other_res = false;
       for (const auto& pr : phase0_res) {
         if (pr.tid == slot.tid && pr.offset == slot.offset) continue;

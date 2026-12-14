@@ -1391,6 +1391,9 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     entry.step = tracking_step_;
     entry.target_step = tracking_step_ < 0 ? 0 : tracking_step_ + pull_ahead_;
     pass_acquisitions_.push_back(entry);
+    if (p.promote_in_place && p.offset == 0 && p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
+      pass_promoted_.push_back({p.object, p.arena_offset, p.bytes});
+    }
   }
 }
 
@@ -1583,6 +1586,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   arena_release_log_.clear();
   next_pull_pending_ = false;
   pass_acquisitions_.clear();  // tracking starts fresh; ranges from between passes are the caller's to release
+  pass_promoted_.clear();
   tracking_step_ = -1;
 
   const size_t pf_slot = slot_for_issuer(-1);
@@ -1617,6 +1621,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
     }
     release_stage_ring();
     release_pass_acquisitions();
+    pass_promoted_.clear();
     tracking_step_ = -1;
     lists_ = nullptr;
     compute_stream_ = nullptr;
@@ -2258,7 +2263,7 @@ void StepExecutor::write_step_trace() {
   ++trace_pass_index_;
 }
 
-void StepExecutor::finish_pass() {
+void StepExecutor::finish_pass(bool return_to_decode) {
   if (state_ == PassState::Idle) return;
   if (state_ == PassState::InStep) {
     throw std::logic_error("paged StepExecutor::finish_pass: cannot finish inside a step (call end_step or abort_pass)");
@@ -2352,6 +2357,8 @@ void StepExecutor::finish_pass() {
   // runtime-owned and not tracked here.
   std::vector<PassAcquisition> leftover = pass_acquisitions_;
   pass_acquisitions_.clear();
+  std::vector<PromotedArenaSlot> promoted = std::move(pass_promoted_);
+  pass_promoted_.clear();
   uint64_t leftover_bytes = 0;
   for (auto it = leftover.rbegin(); it != leftover.rend(); ++it) {
     leftover_bytes += it->piece.bytes;
@@ -2411,6 +2418,9 @@ void StepExecutor::finish_pass() {
                            std::to_string(first.step) + " for step " + std::to_string(first.target_step) +
                            "; the walk must release every pulled/allocated range");
   }
+  if (return_to_decode && !promoted.empty() && evict_bridge_) {
+    evict_bridge_->record_promoted_slots(promoted);
+  }
 }
 
 void StepExecutor::abort_pass() noexcept {
@@ -2437,6 +2447,7 @@ void StepExecutor::abort_pass() noexcept {
   // leaks no device references. Ranges held before the pass (e.g. PagedRuntime's resident pins) are untouched.
   // Unlike finish_pass this stays silent (M-2): an abort is already an error path.
   release_pass_acquisitions();
+  pass_promoted_.clear();
   tracking_step_ = -1;
   if (lists_ && lists_->workspace_object >= 0) {
     try {

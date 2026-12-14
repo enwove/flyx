@@ -118,6 +118,7 @@ class PagedRuntime {
   std::vector<cudaEvent_t> collect_evict_events_for_range(size_t lo, size_t hi);
   std::vector<cudaEvent_t> collect_evict_events_for_object(int tid);
   void drain_evictions();
+  void record_promoted_slots(const std::vector<PromotedArenaSlot>& slots);
 
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
   // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
@@ -188,12 +189,14 @@ class PagedRuntime {
     size_t async_evict_pinned_count = 0;
     size_t async_evict_pageable_count = 0;
     size_t async_evict_segments = 0;
+    size_t promoted_in_place_count = 0;
     uint64_t reloc_bytes = 0;
     uint64_t stepc_bytes = 0;
     uint64_t high_zone_surviving_bytes = 0;
     uint64_t async_evict_bytes = 0;
     uint64_t async_evict_pinned_bytes = 0;
     uint64_t async_evict_pageable_bytes = 0;
+    uint64_t promoted_in_place_bytes = 0;
     double async_evict_arm_ms = 0.0;
   };
   const LoadDiag& last_load_diag() const { return last_load_diag_; }
@@ -293,6 +296,9 @@ class PagedRuntime {
     bool poll_evict_object_ready(int object) override { return owner->poll_evict_object_ready(object); }
     void poll_evictions() override { owner->poll_evictions(); }
     void drain_evictions() override { owner->drain_evictions(); }
+    void record_promoted_slots(const std::vector<PromotedArenaSlot>& slots) override {
+      owner->record_promoted_slots(slots);
+    }
   };
   EvictBridgeImpl evict_bridge_;
   StepExecutor executor_;
@@ -368,6 +374,7 @@ class PagedRuntime {
   uintptr_t pool_valid_va_base_ = 0;
   std::unordered_map<int, PoolSlot> pool_valid_contents_;   // pool-resident objects whose GPU bytes are currently valid
   std::map<size_t, PoolSlot> pool_valid_spans_;             // pairwise-disjoint offset index for pool_valid_contents_
+  std::unordered_set<int> last_promoted_tids_;              // objects promoted in-place by the last clean final prefill pass
   void clear_pool_valid_contents() noexcept;
   void erase_pool_valid_tid(int tid) noexcept;
   std::unordered_map<int, PoolSlot>::iterator erase_pool_valid_it(

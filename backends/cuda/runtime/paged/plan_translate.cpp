@@ -322,6 +322,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     sp.offset = size_t(fp.offset);
     sp.arena_offset = (fp.arena_offset == FLYX_RES_NO_ARENA_OFFSET) ? kNoArenaOffset : size_t(fp.arena_offset);
     sp.copy_group = fp.copy_group;
+    sp.promote_in_place = is_pull && ((fp.flags & FLYX_RES_PIECE_PROMOTE) != 0u);
     if (!is_load_va_phase && is_active(tid) && sp.bytes > 0) {
       const auto kit = tid_keep.find(tid);
       const bool obj_streamed = (kit != tid_keep.end() && kit->second == FLYX_RES_KEEP_STREAMED);

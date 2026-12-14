@@ -1112,6 +1112,17 @@ void PagedRuntime::drain_evictions() {
   evict_pending_tids_.clear();
 }
 
+void PagedRuntime::record_promoted_slots(const std::vector<PromotedArenaSlot>& slots) {
+  if (slots.empty() || !table_.stream_arena_ptr()) return;
+  const size_t mapped = table_.stream_arena_mapped_bytes();
+  for (const PromotedArenaSlot& s : slots) {
+    if (s.object < 0 || size_t(s.object) >= table_.size() || s.bytes == 0) continue;
+    if (s.offset > mapped || s.bytes > mapped - s.offset) continue;
+    mark_pool_contents_valid(s.object, s.offset, s.bytes);
+    last_promoted_tids_.insert(s.object);
+  }
+}
+
 void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const {
   if (!out_tier || !objects || n_objects == 0) return;
   for (uint32_t i = 0; i < n_objects; ++i) {
