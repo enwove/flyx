@@ -2482,8 +2482,9 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
 // The ABI's prefill_workspace_minimum (113): pure host. A floor only where a choice of the backend's own outgrows
 // the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit
 // staging the load made (RowNeeds::load_q8: hyper-connection projections made Q8_0, or a drafter's 8-bit inputs
-// beside a target without any), and decode-once weight staging from the width the tuning table first takes it
-// (RowNeeds::decode_once_from). Each step kind then names the carve of the ops it runs (runtime/state.cpp);
+// beside a target without any), decode-once weight staging from the width the tuning table first takes it
+// (RowNeeds::decode_once_from), and NVFP4 experts' inputs staged as bf16 rows of the whole pass where moe_w4a4 does not
+// take them (nvfp4_pass_stage_bf16). Each step kind then names the carve of the ops it runs (runtime/state.cpp);
 // otherwise 0, the manifest stands.
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes);

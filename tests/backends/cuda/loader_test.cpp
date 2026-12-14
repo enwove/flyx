@@ -4824,6 +4824,66 @@ void prefill_floor_staging() {
   }
 }
 
+// prefill_workspace_minimum's floor for NVFP4 experts whose inputs a prompt pass stages as bf16 rows of the whole pass
+// (moe_nvfp4=1, or the default 2 where moe_w4a4 does not run: every GPU but sm_120a), which the models' sizing does
+// not see: it quotes sm_120a's FP4 planes beside 256-row chunks (op_sizing::moe_stage_bytes).  Without it Inkling-2-Mini
+// prompts of 6K tokens and more were refused at the pass on an RTX 3090, 4090 and 4070 Ti ("carves ... of workspace,
+// past the ... its plan packed in the arena"), 5,760 bytes a row short.  A host-described layer of NVFP4 experts (no
+// device memory, no kernel) names its real carve past 16 rows under mode 1, none under mode 0, and under mode 2 none
+// exactly where moe_w4a4 runs.
+void prefill_floor_nvfp4_pass_stage() {
+  static const uint8_t planes[16] = {};
+  auto describe = [](flyx_bmodel& m) {
+    auto experts = [](int N) {
+      ExpertMat w;
+      w.n_experts = 8;
+      w.N = N;
+      w.q = planes;  // NVFP4 planes (row_needs: moe_nvfp4)
+      return w;
+    };
+    MoeBlock f;
+    f.hidden = 64;
+    f.inter = 256;
+    f.n_experts = 8;
+    f.top_k = 8;
+    f.gate_up = experts(2 * f.inter);
+    f.down = experts(f.hidden);
+    m.hidden = 64;
+    m.blocks = {f};
+    m.need = row_needs(&m);
+  };
+  auto floor_of = [](flyx_bmodel& m, int rows, int kind) {
+    uint64_t bytes = 12345;
+    require(prefill_workspace_minimum(&m, rows, 0, kind, &bytes) == 0, "the floor is quoted");
+    return bytes;
+  };
+  BackendOptions o0, o1, o2;
+  o0.kernels.moe_nvfp4 = 0;
+  o1.kernels.moe_nvfp4 = 1;
+  o2.kernels.moe_nvfp4 = 2;
+  flyx_bmodel chunks(o0), whole(o1), fp4(o2);
+  describe(chunks);
+  describe(whole);
+  describe(fp4);
+  require(whole.need.moe_nvfp4 && !whole.need.load_q8, "NVFP4 experts, no load-made staging");
+  for (const int w : {1, 16}) {
+    for (flyx_bmodel* m : {&chunks, &whole, &fp4})
+      require(floor_of(*m, w, FLYX_RES_STEP_LAYER) == 0, "16 rows or fewer are a round's: no floor");
+  }
+  for (const int w : {17, 256, 1024, 4096}) {
+    const uint64_t layer = floor_of(whole, w, FLYX_RES_STEP_LAYER);
+    require(layer == prefill_max_workspace_bytes(&whole, w, 0) && floor_of(whole, w, -1) == layer,
+            "moe_nvfp4=1: a layer step's floor is the real carve, any-kind the same");
+    require(layer >= uint64_t(w) * 8 * 256 * sizeof(bf16), "the carve holds the pass's top-k inputs in bf16");
+    for (const int kind : {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT})
+      require(floor_of(whole, w, kind) == 0, "no hyper-connections, no drafter: the other step kinds name none");
+    require(floor_of(chunks, w, FLYX_RES_STEP_LAYER) == 0, "moe_nvfp4=0 keeps 256-row chunks: no floor");
+    require(floor_of(fp4, w, FLYX_RES_STEP_LAYER) ==
+                (moe_w4a4_supported() ? 0 : prefill_max_workspace_bytes(&fp4, w, 0)),
+            "moe_nvfp4=2: FP4 planes where moe_w4a4 runs (no floor), else mode 1's whole-pass bf16 (its carve)");
+  }
+}
+
 // The same layer as the load estimate sees it: gate and up as two weights of N = 17,408, which bind packs into one
 // N = 34,816 matrix (stack_run_end), as a model description, with `lora_rank` on its three linears (0: none).
 struct DecodeOnceDesc {
@@ -8054,6 +8114,7 @@ int main(int argc, char** argv) {
       prefill_quote_dry_sizing();
       decode_once_quote_dry_sizing();
       prefill_floor_staging();
+      prefill_floor_nvfp4_pass_stage();
       decode_once_estimate_quote();
       lora_decode_once_estimate_quote();
       stack_runs();
@@ -8131,6 +8192,7 @@ int main(int argc, char** argv) {
     decode_once_workspace_conditional();
     decode_once_quote_dry_sizing();
     prefill_floor_staging();
+    prefill_floor_nvfp4_pass_stage();
     decode_once_estimate_quote();
     lora_decode_once_estimate_quote();
     stack_runs();

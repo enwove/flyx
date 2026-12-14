@@ -507,6 +507,13 @@ void bind_moe_stage(MoeScratch& sc, const MoeStage& stage, uint8_t* base, const 
   sc.max_experts = m->need.moe_experts;
   sc.max_top_k = m->need.moe_topk;
 }
+// Whether a prompt pass of R rows stages its NVFP4 experts' inputs as bf16 rows of the whole pass: moe_nvfp4=1, or 2
+// where moe_w4a4 does not run (any GPU but sm_120a, or a build without its FP4 tensor cores).  On sm_120a mode 2 stages
+// FP4 planes beside 256-row chunks instead, and mode 0 the chunks alone.
+bool nvfp4_pass_stage_bf16(const flyx_bmodel* m, int R) {
+  const int mode = m->opt.kernels.moe_nvfp4;
+  return m->need.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1 && !(mode == 2 && moe_w4a4_supported());
+}
 MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   const RowNeeds& n = m->need;
   const size_t H = size_t(m->hidden), I = size_t(n.moe_inter), K = size_t(n.moe_topk);
@@ -523,10 +530,10 @@ MoeStage moe_stage_size(const flyx_bmodel* m, int R, bool prefill) {
   size_t a4_bytes = 0;
   const int mode = m->opt.kernels.moe_nvfp4;
   if (prefill && n.moe_nvfp4 && R > FLYX_MAX_ROWS && mode >= 1) {
-    if (mode == 2 && moe_w4a4_supported())
-      a4_bytes = std::max(moe_a4_bytes(R, int(H)), moe_a4_bytes(R * n.moe_topk, int(I)));
-    else
+    if (nvfp4_pass_stage_bf16(m, R))
       st.elems = std::max({st.elems, size_t(R) * H, size_t(R) * K * I});
+    else
+      a4_bytes = std::max(moe_a4_bytes(R, int(H)), moe_a4_bytes(R * n.moe_topk, int(I)));
   }
   // The 8-bit views hold a chunk's rows, and a prompt pass's packed MMQ inputs, without a bf16 array of that size.
   st.q8_elems = std::max({st.elems, chunk * H, chunk * K * I,
@@ -1509,7 +1516,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
   if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
     return fail("prefill_workspace_minimum: unknown step kind");
-  // Three of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
+  // Four of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
   // other mode, model and width names 0 (the manifest stands).  Whether one applies is read from what the load
   // settled (RowNeeds::load_q8, decode_once_from) in O(1); how much is the real carve of the step's ops at its rows
   // (carve_prefill_workspace, the function the pass carves by), never an estimate.
@@ -1531,11 +1538,15 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   for one of the model's matrices: every op's scratch at these rows holds it, so the same kinds as load_q8 name
   //   their carve, the head's own one-row GEMM aside (decode-once never takes a round's rows).  Below that width,
   //   on a GPU without such a rule, or under tuning=defaults, nothing.
+  // * NVFP4 experts' inputs staged as bf16 rows of the whole pass (nvfp4_pass_stage_bf16: moe_nvfp4=1, or 2 on a GPU
+  //   without sm_120a's FP4 tensor cores), where the models' sizing, which cannot see the GPU, quotes the FP4
+  //   planes and 256-row chunks of sm_120a (op_sizing::moe_stage_bytes): the stage lands in the carve of every op
+  //   that takes the MoE's scratch, so the same kinds as decode-once name their carve.
   // -1 (any step) names the largest of its kinds' floors.
   const bool split = m->opt.kernels.attention == kAttnSplit;
   const bool load_q8 = m->need.load_q8;
   const bool decode_once = rows > FLYX_MAX_ROWS && rows >= m->need.decode_once_from;
-  const bool staging = load_q8 || decode_once;
+  const bool staging = load_q8 || decode_once || nvfp4_pass_stage_bf16(m, rows);
   uint64_t floor_bytes = 0;
   if (split || staging) {
     const bool any = step_kind == -1;
