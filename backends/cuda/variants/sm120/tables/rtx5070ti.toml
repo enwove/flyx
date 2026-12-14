@@ -117,6 +117,34 @@ n = 2304
 k = 3072
 rows = [768, 1048576]
 
+# Qwen4-35B-A3B NVFP4's wide Q8_0 projections on gemm_q8_0_pass's 128 x 128 tiles instead of the TMA kernel
+# (`cuda_bench qwen4 --ops q8_prefill`, RTX 5070 Ti, driver 610.88, CUDA 13.0.88, 10 samples, bit-identical FNV-1a).
+# TMA / tiles (us median):
+# - gdn_in (12288 x 2048, x30): 256 rows 104.9 / 83.8, 1024 350.6 / 281.3, 4096 1328.1 / 1083.6, 8192 2645.7 / 2147.1, 16384 5320.1 / 4282.1.
+# - attn_q (8192 x 2048, x10): 256 rows 71.2 / 56.2, 1024 235.2 / 197.0, 4096 890.9 / 715.9, 8192 1764.4 / 1405.7, 16384 3517.1 / 2793.7.
+# - hc_up (8192 x 256, x80): 256 rows 18.7 / 15.1, 1024 54.5 / 40.2, 4096 198.4 / 173.7, 8192 389.0 / 345.7, 16384 761.2 / 686.4.
+# - out_proj (2048 x 4096, x40): 4096 rows 422.5 / 422.4 (tie), 8192 846.8 / 768.4, 16384 1653.4 / 1489.5 (below 8192 TMA matches or wins).
+# shexp_gu (1024 x 2048) and shexp_dn (2048 x 512) stay on the TMA kernel (1.55x-2.75x faster at every row count).
+[[q8_0_tiles]]
+n = 12288
+k = 2048
+rows = [256, 1048576]
+
+[[q8_0_tiles]]
+n = 8192
+k = 2048
+rows = [256, 1048576]
+
+[[q8_0_tiles]]
+n = 8192
+k = 256
+rows = [256, 1048576]
+
+[[q8_0_tiles]]
+n = 2048
+k = 4096
+rows = [8192, 1048576]
+
 # cuda_bench tune strata_placement (309K host-copy decode).
 [[strata_placement]]
 copies = 16
