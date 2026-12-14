@@ -2258,6 +2258,192 @@ void test_moe_dp4a_variants() {
     CK(cudaFree(p));
 }
 
+// The down projection's original tile where K <= 512 on Q8_0 and NVFP4 planes (moe_blocks_impl.cuh
+// k_moe_blocks_q8_dp4a_half: half a warp a column group, the tree 1, 2, 4, 8 then + 0.f), K = 512 (Qwen4-35B-A3B's I),
+// 256 and 128, over H of 2048, 27 and 131 (a warp's two column groups cut by H): in rounds of 1, 2, 4, 8 and 16 rows
+// each pair's down row the bits it has alone (R = 1), those of every forced full-warp configuration and those of the
+// experts in groups (ExpertGroupTable), nothing written past the pairs' rows; against float64 on the 8-bit inputs.
+void test_moe_down_half_warp() {
+  constexpr int R = 16, E = 8, top_k = 2, G = 2, kMaxK = 512, kPad = 64;
+  constexpr int M = R * top_k;
+  seed("moe_down_half_warp");
+  std::vector<int> ids(M);
+  for (int r = 0; r < R; ++r) {  // expert 0 in every row (tasks of 4 rows), expert 1 once (nb 1), the rest in threes
+    ids[r * top_k + r % 2] = 0;
+    ids[r * top_k + 1 - r % 2] = r == 0 ? 1 : 2 + (r - 1) / 3;
+  }
+  int* eidx = dev<int>(ids.size());
+  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* ew = up(randv(ids.size(), 0.5));
+  const Vec rs_h = {0.75, 0.125, 0.625, 1.5, 0.5, 0.25, 1.25, 0.875};
+  float* rs = up(rs_h);
+  MoeScratch sc{};
+  sc.chunk_rows = R;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(ids.size());
+  sc.tasks = dev<MoeTask>(ids.size());
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = size_t(M) * kMaxK;
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.q8_s = dev<float>(sc.stage_elems / 16);
+  auto align256 = [](size_t n) { return (n + 255) / 256 * 256; };
+
+  for (const bool nvfp4 : {false, true}) {
+    const int dtype = nvfp4 ? FLYX_DT_GGML_NVFP4 : FLYX_DT_GGML_Q8_0;
+    const char* name = nvfp4 ? "NVFP4" : "Q8_0";
+    KernelOptions base_opts = opts(TL);
+    if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
+    for (const int K : {512, 256, 128}) {
+      for (const int H : {2048, 27, 131}) {
+        seed("moe_down_half_warp_weights", dtype, K, H);
+        const int ld_act = K + 3;
+        const size_t n_w = size_t(E) * H * K;
+        Vec w_f64(n_w);
+        ExpertMat dn{};
+        dn.n_experts = E;
+        dn.N = H;
+        dn.rs = rs;
+        size_t data_stride = 0, scales_stride = 0;  // an expert's bytes in each plane
+        if (nvfp4) {
+          std::vector<uint8_t> hq(n_w / 2), hs(n_w / 16);
+          for (auto& b : hq) b = uint8_t(rng() & 0xFFu);
+          for (auto& b : hs) {  // every e4m3 byte (subnormals too) but the NaNs
+            do b = uint8_t(rng() & 0xFFu);
+            while ((b & 0x7Fu) == 0x7Fu);
+          }
+          static constexpr double kE2m1[8] = {0, 0.5, 1, 1.5, 2, 3, 4, 6};
+          for (size_t i = 0; i < n_w; ++i) {
+            const uint32_t code = (hq[i / 2] >> (4 * (i & 1))) & 0xFu;
+            w_f64[i] = (code & 8u ? -1 : 1) * kE2m1[code & 7u] * ops::e4m3_to_double(hs[i / 16]);
+          }
+          uint8_t* dq = dev<uint8_t>(hq.size());
+          uint8_t* ds = dev<uint8_t>(hs.size());
+          CK(cudaMemcpy(dq, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(ds, hs.data(), hs.size(), cudaMemcpyHostToDevice));
+          dn.q = dq;
+          dn.s = ds;
+          data_stride = size_t(H) * K / 2;
+          scales_stride = size_t(H) * K / 16;
+        } else {
+          const BlockType& bt = block_type(dtype);
+          const std::vector<uint8_t> raw = random_blocks(bt, n_w / 32);
+          for (size_t i = 0; i < n_w; ++i) w_f64[i] = ops::ggml::value(dtype, raw.data(), i);
+          dn.blk = up_blocks(dtype, raw, E * H);
+          dn.blk.q8 = true;
+          const BlockLayout l = blocks_layout(dtype);
+          data_stride = size_t(H) * K / l.values * l.stride;
+          scales_stride = size_t(H) * K / l.values * l.scales * sizeof(uint16_t);
+        }
+        // The experts in E / G groups of G, each group a buffer of its own (data, scales, gains).
+        const uint8_t* w_data = nvfp4 ? dn.q : dn.blk.data;
+        const uint8_t* w_scales = nvfp4 ? dn.s : reinterpret_cast<const uint8_t*>(dn.blk.scales);
+        const size_t scales_off = align256(G * data_stride), rs_off = align256(scales_off + G * scales_stride);
+        const size_t group_bytes = align256(rs_off + G * sizeof(float));
+        std::vector<const uint8_t*> bases(E / G);
+        for (int g = 0; g < E / G; ++g) {
+          uint8_t* b = dev<uint8_t>(group_bytes);
+          CK(cudaMemcpy(b, w_data + size_t(g) * G * data_stride, G * data_stride, cudaMemcpyDeviceToDevice));
+          CK(cudaMemcpy(b + scales_off, w_scales + size_t(g) * G * scales_stride, G * scales_stride,
+                        cudaMemcpyDeviceToDevice));
+          CK(cudaMemcpy(b + rs_off, rs + g * G, G * sizeof(float), cudaMemcpyDeviceToDevice));
+          bases[size_t(g)] = b;
+        }
+        const uint8_t** d_bases = dev<const uint8_t*>(bases.size());
+        CK(cudaMemcpy(d_bases, bases.data(), bases.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        const ExpertGroupTable gt{d_bases, 0, scales_off, rs_off, G, 1};
+
+        const Vec act_h = randv(size_t(M) * ld_act, 0.125);
+        float* act = up(act_h);
+        const size_t words = size_t(M) * H;
+        float* pairs_out = dev<float>(words + kPad);
+        float* sum_out = dev<float>(size_t(R) * H);
+        // Each pair's down row (down_buf) from rows [r0, r0 + rows), the weighted sum aside; kPad words past them.
+        auto run = [&](int r0, int rows, int cfg, bool grouped) {
+          KernelOptions o = base_opts;
+          o.moe_dp4a = cfg;
+          Launch l = TL;
+          l.opt = &o;
+          MoeScratch s = sc;
+          s.down_buf = pairs_out;
+          const size_t n = size_t(rows) * top_k * H;
+          CK(cudaMemset(pairs_out, 0xff, (n + kPad) * sizeof(float)));
+          const size_t p0 = size_t(r0) * top_k;
+          if (grouped) {
+            if (!moe_grouped_dp4a_takes(dn, rows, top_k, K, &s, l)) return Vec{};
+            moe_bank_down_grouped(act + p0 * ld_act, ld_act, dn, gt, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H,
+                                  false, &s, l);
+          } else {
+            moe_down(act + p0 * ld_act, ld_act, dn, eidx + p0, ew + p0, rows, top_k, H, K, sum_out, H, false, &s, l);
+          }
+          return down(pairs_out, n + kPad);
+        };
+        std::vector<Vec> alone(R);
+        for (int r = 0; r < R; ++r) alone[size_t(r)] = run(r, 1, -1, false);
+        // float64 on the 8-bit inputs: rs[e] sum_k w[e, n, k] x8[k].
+        Vec want(words);
+        for (int p = 0; p < M; ++p) {
+          Vec x(static_cast<size_t>(K));
+          for (int k = 0; k < K; ++k) x[size_t(k)] = double(float(act_h[size_t(p) * ld_act + k]));
+          round_q8_inplace(x.data(), K);
+          const int e = ids[size_t(p)];
+          for (int n = 0; n < H; ++n) {
+            const double* w = w_f64.data() + (size_t(e) * H + n) * K;
+            double acc = 0;
+            for (int k = 0; k < K; ++k) acc += w[k] * x[size_t(k)];
+            want[size_t(p) * H + n] = double(float(rs_h[size_t(e)])) * acc;
+          }
+        }
+        const std::string tag = std::string("moe_down half-warp ") + name + " K=" + std::to_string(K) +
+                                " H=" + std::to_string(H);
+        for (const int rows : {1, 2, 4, 8, R}) {
+          const size_t n = size_t(rows) * top_k * H;
+          Vec each;
+          for (int r = 0; r < rows; ++r)
+            each.insert(each.end(), alone[size_t(r)].begin(), alone[size_t(r)].begin() + ptrdiff_t(top_k) * H);
+          const Vec got = run(0, rows, -1, false);
+          const std::string rt = tag + " R=" + std::to_string(rows);
+          // Nothing past the pairs' rows: the padding keeps its 0xff bytes.
+          bool tail = got.size() == n + kPad;
+          for (size_t i = n; tail && i < got.size(); ++i) tail = std::isnan(got[i]);
+          std::printf("  %-4s %-48s\n", tail ? "ok" : "FAIL", (rt + ": nothing past the rows").c_str());
+          if (!tail) ++g_fail;
+          const Vec rows_got(got.begin(), got.begin() + ptrdiff_t(n));
+          expect_bits(rt + " == each row alone", rows_got, each);
+          expect(rt + " vs float64", rows_got, Vec(want.begin(), want.begin() + ptrdiff_t(n)), 5e-5);
+          // The forced configurations keep the full-warp tile (moe_dp4a_tile): the same bits.
+          for (int v = 0; v < kMoeDp4aConfigCount; ++v) {
+            if (v == tables::kMoeDp4aOriginal || !moe_dp4a_compiled(dtype, v, false, rows, true)) continue;
+            const Vec forced = run(0, rows, v, false);
+            expect_bits(rt + " == full warp " + moe_dp4a_name(v), rows_got,
+                        Vec(forced.begin(), forced.begin() + ptrdiff_t(n)));
+          }
+          const Vec grp = run(0, rows, -1, true);
+          if (grp.empty()) {
+            std::printf("  FAIL %-48s\n", (rt + ": grouped experts not taken").c_str());
+            ++g_fail;
+          } else {
+            expect_bits(rt + " grouped (G=" + std::to_string(G) + ") == unified",
+                        Vec(grp.begin(), grp.begin() + ptrdiff_t(n)), rows_got);
+          }
+        }
+        for (const uint8_t* b : bases) CK(cudaFree(const_cast<uint8_t*>(b)));
+        for (void* p : std::initializer_list<void*>{d_bases, act, pairs_out, sum_out}) CK(cudaFree(p));
+        if (nvfp4) {
+          CK(cudaFree(const_cast<uint8_t*>(dn.q)));
+          CK(cudaFree(const_cast<uint8_t*>(dn.s)));
+        } else {
+          CK(cudaFree(const_cast<uint8_t*>(dn.blk.data)));
+          CK(cudaFree(const_cast<uint16_t*>(dn.blk.scales)));
+        }
+      }
+    }
+  }
+  for (void* p : std::initializer_list<void*>{eidx, ew, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s})
+    CK(cudaFree(p));
+}
+
 // BF16 experts whose rows do not all start on 16 bytes and whose widths end inside a load (K of 100 and 52): the
 // one-value loads sum as the 16-byte ones do; a round of 5 rows and a prefill pass of 37 (whose widths keep it off the
 // tensor cores, moe_bf16_pass_takes, though its scratch holds the bf16 rows they would take) against float64, and
@@ -2586,6 +2772,7 @@ void test_inkling2_moe() {
   test_inkling2_moe_norm();
   test_moe_gate_up_rules();
   test_moe_dp4a_variants();
+  test_moe_down_half_warp();
   test_moe_bf16_unaligned();
   std::printf("inkling2 moe (route, situ, gate_up, down)\n");
   {
