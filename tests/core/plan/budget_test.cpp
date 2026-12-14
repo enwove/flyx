@@ -1369,26 +1369,6 @@ int main() {
           "a copy the GPU does not hold: the fewest layers' copies in host memory (" +
               std::to_string(b.layout.copy_host) + ", want 4), the GPU's room left to K/V positions (" +
               std::to_string(b.layout.device_positions) + ", want 1024)");
-    // The head's copies kept for speed against those 4 in host memory (Engine::plan_memory gives them back first):
-    // 1 GiB more room holds every copy on the GPU, 100 MiB not one more (a copy is 293 MiB).
-    const uint64_t round = plan::kCopyRoundFloor;
-    check(plan::speed_frees_copies(&api_copy, nullptr, tiers, b, kGiB, round) &&
-              plan::speed_frees_copies(&api_copy, nullptr, tiers, b, 300 * kMiB, round) &&
-              !plan::speed_frees_copies(&api_copy, nullptr, tiers, b, 100 * kMiB, round),
-          "a copy kept for speed goes where its room keeps another low-bit copy on the GPU, and only there");
-    check(!plan::speed_frees_copies(&api_copy, nullptr, tiers, b, kGiB, round - 1) &&
-              !plan::speed_frees_copies(&api_copy, nullptr, tiers, b, 0, round),
-          "not for a copy that costs a round less than the head's copies save, nor with nothing to give");
-    plan::KvTiers users = tiers;
-    users.copy_gpu = 12;
-    plan::KvTiers capped = tiers;
-    capped.gpu = 1024;
-    const bool kept = !plan::speed_frees_copies(&api_copy, nullptr, users, b, kGiB, round) &&
-                      !plan::speed_frees_copies(&api_copy, nullptr, capped, b, kGiB, round);
-    b.layout.method = FLYX_KV_READ_ALL;
-    const bool exact = !plan::speed_frees_copies(&api_copy, nullptr, tiers, b, kGiB, round);
-    b.layout.method = FLYX_KV_STRATA;
-    check(kept && exact, "--kv-copy-gpu and --kv-gpu keep the user's placement; an exact layout has no copy to keep");
     {
       // copy_position_bytes: the first full-attention target cache (a drafter's and a sliding window's skipped), K's
       // and V's codes in StrataLayout's words (copy_words: 3 bits pad to 4's 16 words at head dim 128) and two

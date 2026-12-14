@@ -1405,9 +1405,8 @@ class Engine {
   spec::ScratchTimes calib_times_;
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
-  bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
   // Times every round plan on the lowered plans (spec::time_rounds) and seeds the chooser's costs (RoundCosts): the
-  // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, for both load paths.
+  // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, during calibration.
   bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
   bool time_bound_load_rounds(std::string* err);
   // Seeds RoundCosts directly from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, zero dummy
@@ -1418,7 +1417,7 @@ class Engine {
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
-  // The prompt the load's rounds are timed on (build_and_calibrate_plans) and its prefill warm-up runs on, its last 64
+  // The prompt the load's rounds are timed on and its prefill warm-up runs on, its last 64
   // tokens at most.
   std::vector<int32_t> calibration_prompt() const;
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
@@ -1430,36 +1429,6 @@ class Engine {
   // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
   // memory a session's strata pool maps), read at each request plan's estimate and move.
   mutable uint64_t ws_kept_ = 0;
-  // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
-  // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
-  // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and
-  // timed_ms_.
-  bool lower_and_time(std::string* err);
-  // One step of what the backend keeps for speed given back (flyx_backend_api::trim, counted in given_back_), the
-  // plans freed to be lowered again; false when nothing is left to give.
-  bool give_back();
-  bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
-  // What widen_prefill prices passes the ladder shortened by, where they would take room the session's placement
-  // holds: the model's shape (plan::request_cost), the split's resident experts a layer, the bytes every prefill pass
-  // streams over the link whole (the dense layers left in host memory) and the rows the passes had before the cut.
-  struct PassPrice {
-    plan::MemorySizeCalculator shape;
-    int experts = 0;
-    double streamed_bytes = 0;
-    int rows = 0;
-    uint64_t prefill_row_bytes = 0;
-    uint64_t session_row_bytes = 0;
-    plan::LinkModel link;
-    plan::PassCompute compute;
-  };
-  bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
-                     const PassPrice* restore = nullptr);
-  // What this load's attempts saw passes of so many rows take: the shared workspace (memory(), once their plans were
-  // lowered) and a whole session at the load's context beside them (account()'s), the least seen for each (a plan
-  // lowered after a wider one in the same open reports the wider's buffers).  widen_prefill prices wider passes by
-  // them rather than by scaling the workspace it has.
-  std::map<int, uint64_t> whole_session_at_;
-  void log_memory_plan(int asked_ctx) const;
   // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
   // record directory's name alive for the call.
   flyx_strata_request strata_request(std::string* dir) const;
@@ -1499,7 +1468,7 @@ class Engine {
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
-  bool costs_chosen_ = false;                       // ... learned (build_and_calibrate_plans)
+  bool costs_chosen_ = false;                       // ... learned
   mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
@@ -1561,7 +1530,6 @@ class Engine {
   std::atomic<uint64_t> shadow_version_{0};
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
-  uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)
   std::vector<int> round_trunks_;
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
