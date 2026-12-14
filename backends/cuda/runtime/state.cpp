@@ -1167,8 +1167,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   }
 
   if (kind == WorkspaceOpKind::drafter_context) {
-    // DSpark/DFlash2 prefill context reads only scratch, cx (R x n.cx), ckv (R x n.ckv), and (for DFlash2)
-    // a small chunked tap staging buffer (<= 256 rows).
+    // DFlash2 and DSpine both pack the paged taps before the context projection.
     carve_scratch_k(scratch_rows, n.k_max);
     float* cx = n.cx ? f(size_t(R) * size_t(n.cx)) : nullptr;
     float* ckv = n.ckv ? f(size_t(R) * size_t(n.ckv)) : nullptr;
@@ -1176,7 +1175,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     float* tap_stage = nullptr;
     if (m->dflash_block >= 0) {
       const auto& df = block<DFlashBlock>(m, m->dflash_block);
-      if (!df.dspine && df.n_taps > 0 && df.target_hidden > 0) {
+      if (df.n_taps > 0 && df.target_hidden > 0) {
         tap_stage = f(size_t(std::min(R, 256)) * size_t(df.n_taps) * size_t(df.target_hidden));
       }
     }
