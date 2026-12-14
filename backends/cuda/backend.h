@@ -417,9 +417,10 @@ inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* 
 
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
-// ledger's threads but its lead's, at most HybridPool::kDefaultMaxThreads), and a RowPool's (RowPool::default_threads,
-// within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
+// ledger's threads less the lead's, at most HybridPool::kDefaultMaxThreads), and a RowPool's
+// (RowPool::default_threads, within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
 int hybrid_pool_threads(const BackendOptions& o);
+int effective_hybrid_threads(const BackendOptions& o);
 size_t row_pool_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
@@ -1179,6 +1180,7 @@ struct flyx_bmodel : ModelAllocations {
   bool skeleton_mode = false;
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
+  bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
   bool allows_graphs() const { return opt.graphs; }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)

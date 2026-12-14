@@ -7381,6 +7381,36 @@ static void test_high_zone_single_copy_d2d_pull_and_lifecycle() {
   rt.load_plan(nullptr);
 }
 
+void test_hybrid_pool_quiesce_sleeps_immediately() {
+  using flyx::cuda::HybridPool;
+
+  // HybridPool::quiesce() clears awake_until_ immediately so workers enter CV wait instead of spinning kAwakeMs,
+  // and wake() while paused keeps workers asleep.
+  HybridPool pool(3, flyx::cuda::CpuIsa::scalar);
+  auto wait_sleeping = [&](bool want, int limit_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(limit_ms);
+    while (pool.all_sleeping() != want && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return pool.all_sleeping() == want;
+  };
+  EXPECT(wait_sleeping(true, 200));
+  pool.wake(true);
+  EXPECT(wait_sleeping(false, 200));
+  pool.quiesce();
+  EXPECT(pool.paused());
+  EXPECT(wait_sleeping(true, 25));  // much faster than kAwakeMs (50 ms)
+  pool.wake(true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  EXPECT(pool.all_sleeping());
+  pool.resume();
+  EXPECT(!pool.paused());
+  pool.wake(true);
+  EXPECT(wait_sleeping(false, 200));
+  pool.quiesce();
+  EXPECT(wait_sleeping(true, 25));
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -7479,6 +7509,7 @@ int main() {
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
+  run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

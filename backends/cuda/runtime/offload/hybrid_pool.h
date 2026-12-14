@@ -247,6 +247,11 @@ class HybridPool {
   // not yet answered is refused; resume() lets the workers take visits again.
   void quiesce();
   void resume();
+  bool paused() const { return paused_.load(std::memory_order_acquire); }
+  bool all_sleeping() const {
+    return sleeping_.load(std::memory_order_acquire) >= 1 &&
+           helpers_waiting_.load(std::memory_order_acquire) >= int(workers_.size()) - 1;
+  }
   int threads() const { return int(workers_.size()); }
   CpuIsa isa() const { return isa_; }
   // Seconds the workers take for one visit's jobs (as a mailbox carries them), timed `repeat` times: the calibration
