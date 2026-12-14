@@ -1022,12 +1022,12 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
       // Always query decode layout with canonical decode rows=1 so speculative width changes (DSpark 1..7, lookup 3..15)
       // hit decode_layout_cache_ + PlanAllocator already_active in microseconds with zero weight moves or Gate 4 drift.
       const plan::WorkBatch dec_work = unified_work_batch(1, dec_pos, true);
-      const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
+      const exec::PreparedExecution prep = unified_loop_.prepare_decode_launch(dec_work);
       if (!prep.ok) {
         fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
         return false;
       }
-      e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
+      e_->note_resource_phase(prep.phase, s_->plan_session_id());
     } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
       fail(dec_err.empty() ? "decode resource plan is not active before round launch" : dec_err, false);
       return false;
@@ -1504,12 +1504,12 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
   plan::PrefillPassSchedule& sched = unified_prefill_schedule_;
 
   // Records the bound state's epoch and lowers the pass's prefill plan with the shape it was bound with.
-  auto adopt = [&](const exec::PreparedStep& prep) -> bool {
-    e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
+  auto adopt = [&](const exec::PreparedExecution& prep) -> bool {
+    e_->note_resource_phase(prep.phase, s_->plan_session_id());
     sched.epoch = live_epoch();
-    unified_prefill_pass_shape_ = prep.bound_shape;
+    unified_prefill_pass_shape_ = prep.shape;
     std::string low_err;
-    unified_prefill_handle_ = e_->acquire_unified_prefill_plan(prep.bound_shape, &low_err);
+    unified_prefill_handle_ = e_->acquire_unified_prefill_plan(prep.shape, &low_err);
     if (!unified_prefill_handle_) {
       return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, false);
     }
@@ -1529,9 +1529,8 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
   for (;;) {
     if (sched.split) {
       if (!sched.next(&pass)) return fail("unified prefill pass schedule exhausted", false);
-      const exec::PreparedStep prep =
-          unified_loop_.prepare_with_plan(unified_work_batch(pass.rows, pos_, false),
-                                          plan::project_prefill_pass(unified_prefill_plan_, pass));
+      const auto prep = unified_loop_.prepare_prefill_pass(unified_work_batch(pass.rows, pos_, false),
+                                                           unified_prefill_plan_, pass);
       if (prep.ok) {
         if (!adopt(prep)) return false;
         break;
@@ -1555,7 +1554,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
         (e_->options().verbose && !unified_prefill_plan_.ok) ? unified_loop_.context().planner : nullptr;
     const uint64_t home_hits_before = home_planner ? home_planner->decode_layout_cache_hits() : 0;
     const uint64_t home_misses_before = home_planner ? home_planner->decode_layout_cache_misses() : 0;
-    const exec::PreparedStep prep = plan_remaining_prefill(align);
+    auto prep = plan_remaining_prefill(align);
     result_.plan_ms += prep.plan_ms;
     if (!prep.ok) {
       // Only a narrowed first pass's bind refused before the backend is solved again (once, the whole remaining
@@ -1566,7 +1565,6 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
       continue;
     }
     if (!prep.passes) return fail("unified prefill: the solve came back without its passes", false);
-    unified_prefill_plan_ = prep.plan;
     if (e_->options().verbose) {
       const auto& sh = prep.plan.shape;
       const std::string home_tail =
@@ -1590,9 +1588,10 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
                 prep.plan.prefill_depth_probe_truncated ? 1 : 0, prep.plan.prefill_depth_probe_won ? 1 : 0,
                 home_tail.c_str());
     }
+    unified_prefill_plan_ = std::move(prep.plan);
     sched.begin(*prep.passes);
     if (!sched.next(&pass)) return fail("unified prefill pass schedule exhausted", false);
-    if (!adopt(prep)) return false;
+    if (!adopt(prep.allocated)) return false;
     break;
   }
 

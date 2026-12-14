@@ -5,12 +5,12 @@
 // behind an embed step of `embed_ms`, so a streamed X hides embed_ms of its pull in every pass:
 //   * the fence flips the winner: on one 2048-row pass streaming X wins (12.148 vs 16.148 ms with the move-in), over
 //     the work's two passes keeping it resident wins (22.296 vs 24.296 ms), with the move-in in the total once; the
-//     same flip decides between shapes, and the knapsack finds it too;
+//     same flip decides between shapes, and the allocation finds it too;
 //   * a 904-row tail under a tight pinned budget refuses streaming where streaming is faster; a narrow first pass is
 //     solved against each pass's own budget, never pruned on the planned shape's tighter one; when no pass layout fits,
 //     the refusal is exact and names the pass;
 //   * one pass is the one-walk solve to the bit (decisions, all five keys, walks: the candidate's walk is reused), for
-//     the member search and the knapsack;
+//     subset certification and analytical placement;
 //   * a pricing callback answering nothing, throwing or not ok refuses the shape, never falls back; a joint search
 //     with a shape unbudgeted or unpriced claims no proof, one whose every shape was searched exactly does;
 //   * the ring-depth search is bounded by U = the minimum over the source and every actual pass of
@@ -18,7 +18,7 @@
 //     refuse (never substituted by depth 1), and the {1, 2} defaults filter by the same bound;
 //   * a quote refused for every candidate (its pass manifest cannot be projected onto) leaves its leaves
 //     unquoted: the failure is no exact proof that none fits;
-//   * max_walks (default unlimited) charges every real walk once across shapes, depths, leaves, seeds and
+//   * max_walks (default unlimited) charges every real walk once across shapes, depths, placements and
 //     repairs: a reused one-pass walk is not charged again, a mid-quote refusal counts only the walks made, a
 //     partial quote is never feasible, a complete winner survives truncation, and exactly-enough stays exact;
 //   * a refused manifest (carrying data or only its refusal) is refused at the single and joint entries before
@@ -38,6 +38,7 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/prefill_passes.h"
+#include "core/plan/prefill_equations.h"
 #include "core/plan/prefill_pricing.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
@@ -69,10 +70,28 @@ constexpr uint64_t kRowBytes = 256;   // the rows' bytes per row
 
 bool near(double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(1.0, std::abs(b)); }
 
+void test_prefill_equations() {
+  const auto c = prefill::compute_ms(24, 8, 6, 6, 12, 4, 1);
+  check(near(c, 5) && near(prefill::compute_ms(24, 8, 6, 6, 24, 4, 1), 7), "compute and HBM limits");
+  const auto io = prefill::transfer_ms(24, 12, 12, 4);
+  check(near(io, 3) && near(prefill::transfer_ms(24, 12, 0, 0), 2), "stage and link limits");
+  check(near(prefill::execution_ms(c, io, 0.8), 5), "compute hides the transfer");
+  check(near(prefill::execution_ms(c, io, 0.6), 5), "the curves meet");
+  check(near(prefill::execution_ms(c, io, 0.4), 6), "only the uncovered millisecond delays the pass");
+  check(prefill::displaced_bytes(10, 8, 16) == 2 && prefill::displaced_bytes(10, 20, 16) == 10 &&
+            prefill::displaced_bytes(10, 8, 0) == 0, "migration is capped by the source layout");
+  const double wait[] = {2, 0, 0, 1};
+  const int pulls[] = {0, 2, 3};
+  check(near(prefill::gain_ms(pulls, 3, wait, 2, 2, 4), 2), "merged startup charged once, migration paid once");
+  const double prefix[] = {0, 1, 1, 4};
+  check(prefill::cover(prefix, 3, 3) == 1 && prefill::cover(prefix, 3, 4) == 3 &&
+            prefill::cover(prefix, 3, 6) == 3, "inverse curve skips plateaus and clips at startup");
+}
+
 struct Fixture {
   double embed_ms = 4.0;          // the embed step's compute, which X's pull hides behind
   uint64_t x_bytes = 100 * kMiB;  // X, read by the first layer step
-  int extra_weights = 0;          // more weights, one layer step each, sizes 8, 9, ... MiB (one class each)
+  int extra_weights = 0;          // more weights, one layer step each, sizes 8, 9, ... MiB
 };
 
 // embed (writes the rows), a layer reading X, one layer per extra weight, the head; every step at the pass's position.
@@ -305,6 +324,29 @@ ResidencySolverInput joint_input(const Fixture& f, const HardwareSpeeds& hw, Man
   return in;
 }
 
+// Each use can save at most the uncovered part of a 10 ms copy. Compare both sides
+// of the two-pass crossover (5 ms overlap) and the exact tie against every subset.
+void test_analytical_crossover() {
+  for (double overlap : {1.0, 4.99, 5.0, 5.01, 10.0, 12.0}) {
+    Fixture f;
+    f.embed_ms = overlap;
+    const HardwareSpeeds hw = speeds();
+    const HandPlanShape shape{4096, ManifestOrder::pass_by_pass, 0, 2048};
+    const ResourceManifest m = pass_manifest(f, 0, 2048);
+    ResidencySolverInput in = solver_input(f, hw, m, shape, generous());
+    PricingFactory fac{f, &hw, 0, 4096};
+    in.build_prefill_pricing = fac.callback();
+    const auto oracle = solve_prefill_residency(in);
+    in.certify_small_domain = false;
+    const auto direct = solve_prefill_residency(in);
+    check(oracle.ok && oracle.exact && direct.ok && !direct.exact, "independent reference and direct placement");
+    if (!direct.ok || !oracle.ok) continue;
+    check(same_walk_plan(oracle.walk_plan, direct.walk_plan) && near(oracle.timing.total_ms, direct.timing.total_ms),
+          "analytical crossover matches the subset certificate");
+    check(direct.walks_evaluated == (overlap <= 5 ? 6 : 3), "no alternative mask once migration costs more");
+  }
+}
+
 // One 2048-row pass: streaming X wins; the work's two fenced passes: resident X wins, the move-in counted once.
 void test_fence_flips_winner_and_move_in_once() {
   const Fixture f;
@@ -325,7 +367,7 @@ void test_fence_flips_winner_and_move_in_once() {
   const ResidencySolverResult two = solve_prefill_residency(in);
   check(two.ok && two.walk_plan.keep[size_t(x)] == Keep::resident, "two fenced passes: X resident");
   check(fac.calls == 1, "the pricing is asked once for the solved shape");
-  check(two.search_method == "exact_branch_and_bound" && two.exact, "the member search stays exact");
+  check(two.search_method == "exact_subsets" && two.exact, "the subset certificate stays exact");
   const PrefillQuote* q = two.prefill_quote.get();
   check(q && q->feasible && q->passes.size() == 2, "the winner's quote covers both passes");
   if (!q || q->passes.size() != 2) return;
@@ -433,7 +475,7 @@ void test_narrow_first_pass_not_pruned_on_planned_budget() {
 void test_single_pass_equals_one_walk() {
   for (int extra : {0, 12}) {
     Fixture f;
-    f.extra_weights = extra;  // 12 more classes: 2^13 class states send the solve to the knapsack
+    f.extra_weights = extra;  // 13 weights exceed the small certificate limit
     const HardwareSpeeds hw = speeds();
     const HandPlanShape plan{2048, ManifestOrder::pass_by_pass, 0, 2048};
     const ResourceManifest m = pass_manifest(f, 0, 2048);
@@ -445,10 +487,10 @@ void test_single_pass_equals_one_walk() {
     fac.budgets = b;
     in.build_prefill_pricing = fac.callback();
     const ResidencySolverResult two = solve_prefill_residency(in);
-    const std::string what = extra ? " (knapsack)" : " (member search)";
+    const std::string what = extra ? " (allocation)" : " (subset certificate)";
     check(one.ok && two.ok, "both solve" + what);
     check(two.search_method == one.search_method && two.exact == one.exact &&
-              two.search_method == (extra ? "marginal_gain_knapsack" : "exact_branch_and_bound"),
+              two.search_method == (extra ? "analytical" : "exact_subsets"),
           "the same search" + what);
     check(same_walk_plan(one.walk_plan, two.walk_plan), "the same decisions" + what);
     check(two.prefill_quote && two.prefill_quote->passes.size() == 1 &&
@@ -464,20 +506,24 @@ void test_single_pass_equals_one_walk() {
   }
 }
 
-// The knapsack over the work's two passes finds the fence's winner too, and counts every pass walk.
-void test_knapsack_over_passes() {
+// The allocation over the work's two passes finds the fence's winner too, and counts every pass walk.
+void check_allocation_over_passes(int extra) {
   Fixture f;
-  f.extra_weights = 12;
+  f.extra_weights = extra;
   const HardwareSpeeds hw = speeds();
   const HandPlanShape plan{4096, ManifestOrder::pass_by_pass, 0, 2048};
   const ResourceManifest m = pass_manifest(f, 0, 2048);
-  ResidencySolverInput in = solver_input(f, hw, m, plan, generous());
+  // Keep the host tier fixed across sizes so this isolates residency decisions from ring repair.
+  const PrefillBudgets capacity{8 * kGiB, 8 * kGiB, 16 * kGiB};
+  ResidencySolverInput in = solver_input(f, hw, m, plan, capacity);
+  in.certify_small_domain = false;
   PricingFactory fac{f, &hw, 0, 4096};
+  fac.budgets = capacity;
   in.build_prefill_pricing = fac.callback();
   const ResidencySolverResult r = solve_prefill_residency(in);
-  check(r.ok && r.search_method == "marginal_gain_knapsack" && !r.exact, "the knapsack, not exact");
+  check(r.ok && r.search_method == "analytical" && !r.exact, "the analytical allocation makes no claim of exactness");
   check(r.ok && r.walk_plan.keep[size_t(id_of(m, "x"))] == Keep::resident, "X resident over two passes");
-  check(r.walks_evaluated > 0 && r.walks_evaluated % 3 == 0, "each candidate: its walk and two pass walks");
+  check(r.walks_evaluated == 6, "one streamed plan and one placement, each with two actual pass walks");
   if (!r.ok || !r.prefill_quote) return;
   const PrefillQuote q = quote_of(fac, plan, m, r.walk_plan);
   check(q.feasible && same_keys(q.keys, r.prefill_quote->keys) && r.timing.total_ms == q.keys.total_ms,
@@ -933,9 +979,9 @@ void test_walk_budget_rejection_midway_counts_walks() {
 }
 
 // One budget across shapes (the 2048-row shape costs 6 quoted walks, the 4096-row shape 2 reusing ones) and
-// across the knapsack's seeds and repairs (every candidate there costs 3): exactly the unlimited count finishes
+// across the streamed plan and placement (every candidate there costs 3): exactly the unlimited count finishes
 // the same search unexhausted; one short truncates its final candidate and keeps the winner already complete.
-void test_walk_budget_shared_across_shapes_and_knapsack() {
+void test_walk_budget_shared_across_shapes_and_allocation() {
   const Fixture f;
   const HardwareSpeeds hw = speeds();
   auto solve_shapes = [&](size_t max_walks) {
@@ -988,34 +1034,34 @@ void test_walk_budget_shared_across_shapes_and_knapsack() {
   const HandPlanShape plan{4096, ManifestOrder::pass_by_pass, 0, 2048};
   const ResourceManifest km = pass_manifest(kf, 0, 2048);
   const int kx = id_of(km, "x");
-  auto solve_knap = [&](size_t max_walks) {
+  auto solve_allocation = [&](size_t max_walks) {
     ResidencySolverInput in = solver_input(kf, hw, km, plan, generous());
     PricingFactory fac{kf, &hw, 0, 4096};
     in.build_prefill_pricing = fac.callback();
     in.max_walks = max_walks;
     return solve_prefill_residency(in);
   };
-  const ResidencySolverResult kun = solve_knap(0);
+  const ResidencySolverResult kun = solve_allocation(0);
   check(kun.ok && kun.walk_plan.keep[size_t(kx)] == Keep::resident && kun.walks_evaluated % 3 == 0,
-        "knapsack unlimited: X resident over two passes, every candidate 3 walks");
+        "allocation unlimited: X resident over two passes, every candidate 3 walks");
   const size_t kw = kun.walks_evaluated;
-  const ResidencySolverResult kjust = solve_knap(kw);
+  const ResidencySolverResult kjust = solve_allocation(kw);
   check(kjust.ok && !kjust.exact && !kjust.budget_exhausted && kjust.walks_evaluated == kw &&
             kjust.walk_plan.keep[size_t(kx)] == Keep::resident && kjust.timing.total_ms == kun.timing.total_ms,
-        "knapsack with exactly its unlimited walks: same winner, not exact (knapsack), not exhausted");
-  const ResidencySolverResult kcut = solve_knap(kw - 1);
+        "allocation with exactly its unlimited walks: same winner, not exact (allocation), not exhausted");
+  const ResidencySolverResult kcut = solve_allocation(kw - 1);
   check(kcut.walks_evaluated == kw - 1 && kcut.budget_exhausted && !kcut.exact,
-        "knapsack one walk short: the cap is never crossed and the search reports truncation");
+        "allocation one walk short: the cap is never crossed and the search reports truncation");
   if (kcut.ok && kcut.prefill_quote) {
     PricingFactory fac{kf, &hw, 0, 4096};
     const PrefillQuote q = quote_of(fac, plan, km, kcut.walk_plan);
     check(q.feasible && same_keys(q.keys, kcut.prefill_quote->keys),
-          "knapsack truncated winner is still a complete candidate's own quote");
+          "allocation truncated winner is still a complete candidate's own quote");
   }
-  const ResidencySolverResult kfirst = solve_knap(3);
+  const ResidencySolverResult kfirst = solve_allocation(3);
   check(kfirst.ok && kfirst.budget_exhausted && !kfirst.exact && kfirst.walks_evaluated == 3 &&
             kfirst.walk_plan.keep[size_t(kx)] == Keep::streamed,
-        "knapsack with one candidate's walks: seed A's first complete candidate stands, X streamed");
+        "allocation with one candidate's walks: the complete streamed plan stands, X streamed");
 }
 
 // A refused manifest -- carrying data or only its refusal -- refuses the single-shape solve before any walk or
@@ -1204,11 +1250,13 @@ void test_joint_refused_shapes() {
 }  // namespace
 
 int main() {
+  test_prefill_equations();
+  test_analytical_crossover();
   test_fence_flips_winner_and_move_in_once();
   test_tail_budget_refuses_streaming();
   test_narrow_first_pass_not_pruned_on_planned_budget();
   test_single_pass_equals_one_walk();
-  test_knapsack_over_passes();
+  for (int extra : {0, 12, 96}) check_allocation_over_passes(extra);
   test_shapes_compare_by_quotes();
   test_bad_callbacks_refuse();
   test_joint_failure_claims();
@@ -1218,7 +1266,7 @@ int main() {
   test_walk_budget_reuses_single_pass_walk();
   test_walk_budget_direct_quote_charges_each_pass();
   test_walk_budget_rejection_midway_counts_walks();
-  test_walk_budget_shared_across_shapes_and_knapsack();
+  test_walk_budget_shared_across_shapes_and_allocation();
   test_refused_manifests_no_walk_no_publish();
   test_joint_refused_shapes();
   return flyx::test::finish("residency_pricing_test");

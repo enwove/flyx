@@ -99,6 +99,20 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
 PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
                                                 const plan::PrefillPassLimitsReader& read_limits,
                                                 PrefillPreview* preview) {
+  return prepare(work, read_limits, preview, false);
+}
+
+PreparedExecution UnifiedExecutionLoop::prepare_decode_launch(const plan::WorkBatch& work) {
+  auto step = prepare(work, {}, nullptr, true);
+  if (!step.ok) {
+    step.allocated.failure = step.failure;
+    step.allocated.error = std::move(step.error);
+  }
+  return std::move(step.allocated);
+}
+
+PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
+                                           PrefillPreview* preview, bool launch_only) {
   PreparedStep out;
   if (!bound()) {
     out.error = "UnifiedExecutionLoop::prepare_step: loop is not bound";
@@ -134,13 +148,41 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
     if (!in.limits && read_limits && split_may_read_limits(in)) in.limits = read_limits();
   }
   preq.bound_model = &bound_model_;
-  preq.state = snapshot_runtime_state(ctx_, work);
+  if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
   const plan::RuntimeStateSnapshot& state = preq.state;
   preq.speeds = ctx_.speeds;
   preq.expert_heat = ctx_.expert_heat;
+  // Borrow only for a launch. Preview, metrics and general callers require a complete owning result.
+  if (launch_only && work.is_decode_round && ctx_.allocator->active_phase() == 1) {
+    ctx_.allocator->fill_decode_identity(&preq.state);
+    if (auto active = ctx_.planner->active_decode(preq, ctx_.allocator->last_decode_resident_hash())) {
+      ++steps_planned_;
+      ++borrowed_decode_launches_;
+      out.allocated = ctx_.allocator->prepare(
+          allocate_request(ctx_, &bound_model_, active.get(), work, state, build_manifest));
+      if (out.allocated.already_active) ++steady_fast_path_hits_;
+      out.ok = out.allocated.ok;
+      out.error = out.allocated.error;
+      out.failure = out.allocated.failure;
+      return out;
+    }
+  }
+  ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/!work.is_decode_round);
   preq.build_manifest = build_manifest;
+  preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
   preq.estimate_step_work = ctx_.estimate_step_work;
   preq.budget_for_shape = ctx_.budget_for_shape;
+  // A solve prices a given shape against one reading. The allocator retains the original live callback
+  // and rechecks each bound pass. No observation is kept for the next request.
+  std::vector<std::pair<plan::HandPlanShape, std::optional<plan::PrefillBudgets>>> seen;
+  if (!work.is_decode_round && preq.budget_for_shape) {
+    preq.budget_for_shape = [read = std::move(preq.budget_for_shape), &seen](const plan::HandPlanShape& sh) {
+      for (const auto& [s, budget] : seen)
+        if (s.rows == sh.rows && s.order == sh.order && s.pass_rows == sh.pass_rows && s.sub_rows == sh.sub_rows)
+          return budget;
+      return seen.emplace_back(sh, read(sh)).second;
+    };
+  }
   preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
   preq.model_name = ctx_.model_name;
 
@@ -177,10 +219,7 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
   // Stage 2b: a prompt's passes (the split Generation executes): the real first pass binds, checked with the whole
   // cover first; a first pass narrower than the plan's binds alone, never the plan's width to be republished.
   // The work bound is the work solved (preq.work: the frozen limits included).
-  const plan::UnifiedPlan* bind_plan = &out.plan;
-  const plan::WorkBatch* bind_work = &preq.work;
-  std::optional<plan::UnifiedPlan> pass_plan;  // built only for a narrowed first pass (never on a decode round)
-  std::optional<plan::WorkBatch> pass_work;
+  out.bound_shape = out.plan.shape;
   if (prompt_passes) {
     const plan::PrefillPassInputs& in = *preq.work.prefill_passes;
     plan::PrefillPassSplit split;
@@ -196,24 +235,21 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
     }
     const plan::PrefillPass first = split.first();
     if (first.narrowed) {
-      pass_plan.emplace(plan::project_prefill_pass(out.plan, first));
-      pass_work.emplace(preq.work);
-      pass_work->rows = first.rows;
-      pass_work->prefill_passes.reset();
-      sync_session(*pass_work, &bound_model_.session);
-      bind_plan = &*pass_plan;
-      bind_work = &*pass_work;
+      out.bound_shape = plan::prefill_pass_shape(first);
+      preq.work.rows = first.rows;
+      preq.work.prefill_passes.reset();
+      sync_session(preq.work, &bound_model_.session);
     }
     out.passes = std::move(split);
   }
-  out.bound_shape = bind_plan->shape;
   if (preview) {
     out.ok = true;
     return out;
   }
 
   // Stage 3: PlanAllocator — resident delta migration + cached walk/StreamArena compilation (0 VMM in-pass).
-  const AllocateRequest areq = allocate_request(ctx_, &bound_model_, bind_plan, *bind_work, state, build_manifest);
+  auto areq = allocate_request(ctx_, &bound_model_, &out.plan, preq.work, state, build_manifest);
+  areq.pass_shape = out.bound_shape;
   const double t_alloc0 = os::now_ms();
   out.allocated = ctx_.allocator->prepare(areq);
   out.allocate_ms = std::max(0.0, os::now_ms() - t_alloc0);
@@ -229,38 +265,24 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
   return out;
 }
 
-PreparedStep UnifiedExecutionLoop::prepare_with_plan(const plan::WorkBatch& work, plan::UnifiedPlan fixed_plan) {
-  PreparedStep out;
-  if (!bound()) {
-    out.error = "UnifiedExecutionLoop::prepare_with_plan: loop is not bound";
-    return out;
-  }
-  if (!fixed_plan.ok) {
+PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBatch& work,
+                                                             const plan::UnifiedPlan& solved,
+                                                             const plan::PrefillPass& pass) {
+  if (!bound() || !solved.ok || solved.phase != 0 || work.is_decode_round || pass.rows != work.rows ||
+      pass.pos != work.pos_begin) {
+    PreparedExecution out;
     out.failure = PrepareFailure::rejected;
-    out.error = fixed_plan.error.empty() ? "UnifiedExecutionLoop::prepare_with_plan: invalid plan" : fixed_plan.error;
+    out.error = "prefill pass does not match its bound work or plan";
     return out;
   }
-
   sync_session(work, &bound_model_.session);
-  const plan::RuntimeStateSnapshot state = snapshot_runtime_state(ctx_, work);
-
-  out.plan = std::move(fixed_plan);
-  out.plan.cache_hit = false;  // no planner ran for this step
-  out.plan_ms = 0.0;
-  out.bound_shape = out.plan.shape;
-
-  const AllocateRequest areq = allocate_request(ctx_, &bound_model_, &out.plan, work, state,
-                                                manifest_builder(ctx_, bound_model_.session.kv_geometry));
-  const double t_alloc0 = os::now_ms();
-  out.allocated = ctx_.allocator->prepare(areq);
-  out.allocate_ms = std::max(0.0, os::now_ms() - t_alloc0);
-  if (!out.allocated.ok) {
-    out.failure = out.allocated.failure;
-    out.error = out.allocated.error;
-    return out;
-  }
-  out.ok = true;
-  return out;
+  // The allocator has its own live tier facts. Only the engine's masks and granule size enter a bind.
+  plan::RuntimeStateSnapshot state;
+  if (ctx_.snapshot_state) state = ctx_.snapshot_state(work);
+  auto req = allocate_request(ctx_, &bound_model_, &solved, work, state,
+                              manifest_builder(ctx_, bound_model_.session.kv_geometry));
+  req.pass_shape = plan::prefill_pass_shape(pass);
+  return ctx_.allocator->prepare(req);
 }
 
 plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const plan::WorkBatch& work,
@@ -281,6 +303,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const pl
   preq.expert_heat = &preview_heat;
   preq.work = work;
   preq.build_manifest = build_manifest;
+  preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
   preq.estimate_step_work = ctx_.estimate_step_work;
   preq.budget_for_shape = ctx_.budget_for_shape;
   preq.model_name = ctx_.model_name;

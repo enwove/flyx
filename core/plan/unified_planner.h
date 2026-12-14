@@ -201,28 +201,13 @@ struct UnifiedPlan {
   // (steady decode layout, stay-at-home, a solver winner).  Never inferred from `hand_plan`'s content: an automatic winner
   // may carry an exported hand_plan (rules, default_keep) that is a serialization of its walk, not a manual plan.
   bool manual_origin = false;
-  // Automatic wide-solver search statistics for this plan's request (PrefillSearchPolicy below). Scope: only
-  // solve_prefill_residency walks of the automatic wide candidates in plan() -- never the analytical shape ranker,
-  // stay-at-home walks/quotes, the steady decode layout solve, or a hand plan (all three keep their defaults on the steady,
-  // manual and short-prompt early exits, which never consult the policy). prefill_solver_walks_evaluated counts
-  // every solver walk spent by this call (the main search and, when it runs, the depth probe below). A wide cache
-  // hit spent none, so it reports 0 here and 0 probe walks (cache_hit distinguishes it); every other statistic
-  // below is retained from the stored plan on a hit and still describes the search that produced that result.
-  // prefill_solver_budget_exhausted reports only the main search's shared walk budget (PrefillSearchPolicy::
-  // max_walks, over every main batch): the probe's own internal cap is reported separately as
-  // prefill_depth_probe_truncated and never sets this flag. prefill_solver_exact aggregates both searches and is
-  // stricter: exact is true only when every shape this planner offered completed in an exact, untruncated solver
-  // batch and, when a probe ran, the probe was exact and untruncated too (a truncated probe, won or not, is
-  // never exact), so a trimmed top-shape pick never claims exactness over the full shape domain and a
-  // truncated search (or a stay-at-home winner) is never exact.
+  // Real source and pass walks during this request, including depth verification.
+  // Cache hits spend zero. Decode, manual and stay-at-home walks are excluded.
+  // Only an untruncated explicit domain can be exact.
   size_t prefill_solver_walks_evaluated = 0;
   bool prefill_solver_budget_exhausted = false;
   bool prefill_solver_exact = false;
-  // The production-default ring-depth probe (PrefillSearchPolicy below): the (pull, stage) it re-solved the first
-  // search's winning shape at (pull 0: no probe ran), its walks (also inside prefill_solver_walks_evaluated; 0 on a
-  // cache hit), whether its own cap of the first search's walks cut it, and whether its winner replaced the first.
-  // A truncated probe may still replace it when it produced a complete feasible quote strictly better by
-  // better_keys; a partial (infeasible) quote from a truncated, refused or failed probe never does.
+  // A zero pull means no depth proposal. Its own cap is separate from the main walk budget.
   int prefill_depth_probe_pull = 0;
   int prefill_depth_probe_stage = 0;
   size_t prefill_depth_probe_walks = 0;
@@ -253,31 +238,15 @@ struct DecodeLayoutAmortization {
   bool operator==(const DecodeLayoutAmortization&) const = default;
 };
 
-// The automatic wide (prefill) solver's search domain and walk budgets for one plan() call: value semantics, carried
-// at PlanRequest's tail. Empty candidate lists keep the production search ({1} pull x {2} stage); a non-empty list
-// is handed to solve_prefill_residency as given (its normalization/refusals apply: illegal explicit depths are
-// dropped or refuse the shape, never substituted), so the configured depths are searched jointly with residency
-// and shape by the solver -- no winner-only depth refinement and no depth pruning in the planner. max_seed_walks
-// is the solver's per-seed knapsack cap (production 14; 0 reads as the solver default). max_walks is one budget
-// shared by every solver batch of the call (first batch, ranked retry, min_shape_rows rounds): 0 = unlimited.
-// The steady decode layout solve, hand plans and the short-prompt stay-at-home exit never read this policy.
-// Only the default policy (== PrefillSearchPolicy{}) with no PlanRequest::candidate_shapes adds one heuristic probe
-// after that search, which runs whole and unchanged first: when its winner's quote exposes transfer time and
-// propose_deeper_prefill_depth (residency_solver.h) replays a deeper (pull, stage) faster on that winner's walk, one
-// more solver batch searches residency at exactly that depth on the winner's shape only, capped at the walks the first
-// search spent (never 0 = unlimited) and counted with them. The pull it searches is bounded by the first winner's
-// quote pull_ahead_limit -- the minimum over its source manifest and every actual pass -- never by the source
-// manifest alone, so a short tail caps the depth even when the source admits more. Its winner replaces the first
-// one only when it holds a complete feasible quote strictly better by better_keys: a truncated probe may
-// therefore still win on such a quote, while a partial quote (truncated, refused or failed) never does, and
-// without a complete strictly-better quote the first winner stands untouched.
-// Not a proof over deeper depths (other shapes and depths stay unsearched); exact also needs the probe exact and
-// untruncated. An explicit {1} x {2} policy is the same first search without the probe (the A/B control).
+// Default prefill uses one pull/stage pair and may verify one deeper pair derived from
+// measured stalls. Explicit lists override the defaults. All initial shapes share max_walks.
+// The optional depth verification gets at most the number of initial walks. It must improve
+// the complete quote without increasing predicted pass time.
 struct PrefillSearchPolicy {
   std::vector<int> candidate_pull_ahead;   // empty = production {1}
   std::vector<int> candidate_stage_ahead;  // empty = production {2}
   size_t max_walks = 0;                    // 0 = unlimited (the solver's meaning, across all batches of the call)
-  size_t max_seed_walks = 14;              // production per-seed cap (0 = the solver default, passed through)
+  bool allow_depth_proposal = true;        // false keeps the supplied ring depths unchanged
   bool operator==(const PrefillSearchPolicy&) const = default;
 };
 
@@ -300,6 +269,9 @@ struct PlanRequest {
   PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets
   // Optional diagnostics for this call only. Never part of a cached plan.
   std::vector<ShapeCandidateSummary>* evaluated_shapes = nullptr;
+  // Opt in only for an immutable tree and builder for which session_id only stamps object keys.
+  // The owner clears planner caches when backend sizes or the model change.
+  bool reusable_tree_manifest = false;
 };
 
 // Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask (+ kv_indexed) for fast cache lookup.
@@ -329,6 +301,8 @@ RebalanceEval evaluate_mid_decode_rebalance(
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
     double graph_recapture_ms = 5.0);
 
+uint64_t resident_key_hash(const std::unordered_set<uint64_t>& keys);
+
 class UnifiedPlanner {
  public:
   // Solve (or hit cache for) the canonical steady-state 2D decode layout at `post_ctx`.
@@ -343,6 +317,9 @@ class UnifiedPlanner {
   // Returns cached decode layout in microseconds on steady decode rounds when state already matches decode layout.
   UnifiedPlan plan(const PlanRequest& req);
 
+  // The allocator must still check the complete binding (position, tier inputs, epoch and live budget).
+  std::shared_ptr<const UnifiedPlan> active_decode(const PlanRequest& req, uint64_t previous_hash);
+
   // Drop cached decode layout and solved wide plans (e.g., after model reload or option change).
   void clear_cache();
 
@@ -354,6 +331,18 @@ class UnifiedPlanner {
   uint64_t kv_geometry_resolutions() const { return kv_geometries_.resolutions(); }
 
  private:
+  struct ManifestAnchor {
+    const interfaces::ModuleNode* tree = nullptr;
+    interfaces::ManifestRequest request;
+    std::shared_ptr<const interfaces::ResourceManifest> manifest;
+    bool canonical_sessions = false;
+  };
+  std::array<ManifestAnchor, 5> anchors_;  // exact/indexed decode, one row, width estimate, short pass
+  std::shared_ptr<const UnifiedPlan> last_decode_;
+  std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
+      const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);
+  UnifiedPlan plan_request(const PlanRequest& req, const UnifiedPlan* home);
+
   struct DecodeLayoutCacheKey {
     int64_t ctx_bucket = 0;
     int64_t max_ctx = 0;
@@ -400,6 +389,7 @@ class UnifiedPlanner {
     uint64_t prev_decode_resident_hash = 0;
     bool operator==(const DecodeLayoutCacheKey&) const = default;
   };
+  DecodeLayoutCacheKey decode_key(const PlanRequest& req, int64_t post_ctx, uint64_t previous_hash);
   struct DecodeLayoutCacheKeyHash {
     size_t operator()(const DecodeLayoutCacheKey& k) const noexcept;
   };
@@ -469,7 +459,8 @@ class UnifiedPlanner {
   };
   static constexpr size_t kWideCacheCap = 64;  // exact positions make entries per request: bound the memory they hold
 
-  std::unordered_map<DecodeLayoutCacheKey, UnifiedPlan, DecodeLayoutCacheKeyHash> decode_layout_cache_;
+  std::unordered_map<DecodeLayoutCacheKey, std::shared_ptr<const UnifiedPlan>, DecodeLayoutCacheKeyHash>
+      decode_layout_cache_;
   std::unordered_map<WideCacheKey, WideCacheEntry, WideCacheKeyHash> wide_cache_;
   uint64_t decode_layout_cache_hits_ = 0;
   uint64_t decode_layout_cache_misses_ = 0;

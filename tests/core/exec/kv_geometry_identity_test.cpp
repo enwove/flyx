@@ -951,8 +951,8 @@ void test_short_session_loop_prefill_decode_rebalance() {
 
   // The separate-pass path (generation's later passes): a fixed projected plan bound under a helper batch.
   if (pf.passes) {
-    const PreparedStep pass = loop.prepare_with_plan(short_batch(pf.passes->first().rows, 0, false, geo, kShortCtx),
-                                                     project_prefill_pass(pf.plan, pf.passes->first()));
+    const auto first = pf.passes->first();
+    const auto pass = loop.prepare_prefill_pass(short_batch(first.rows, 0, false, geo, kShortCtx), pf.plan, first);
     CHECK(pass.ok);
   }
 

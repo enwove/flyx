@@ -11,6 +11,63 @@ namespace {
 
 uint64_t align256(uint64_t b) { return (b + 255ull) & ~255ull; }
 
+// One equal-size slot per expert. Diminishing marginal gains mean that the largest N gains
+// already form legal prefixes. Require exact agreement with the capacity grid used to price KV.
+bool fill_uniform_prefixes(const std::vector<KnapsackGroup>& groups, SteadyKnapsackResult& res) {
+  struct Marginal {
+    double gain;
+    size_t layer;
+  };
+  if (groups.front().object_bytes.empty()) return false;
+  const uint64_t bytes = groups.front().object_bytes.front();
+  if (!bytes || bytes % 256) return false;
+  const uint64_t slots = 1 + (bytes - 1) / res.step_bytes;
+  if (res.capacity_bytes / bytes != uint64_t(res.buckets) / slots) return false;
+
+  std::vector<Marginal> gains;
+  double total = 0;
+  for (size_t i = 0; i < groups.size(); ++i) {
+    const auto& g = groups[i];
+    const size_t n = g.object_ids.size();
+    if (!g.is_moe || g.object_bytes.size() != n || g.choices.size() != n + 1 ||
+        g.full_gain_curve.size() != n + 1 || g.full_gain_curve.front() != 0 ||
+        g.choices[0].bytes || g.choices[0].prefix_count || g.choices[0].gain_ms != 0) return false;
+    double previous = std::numeric_limits<double>::infinity();
+    for (size_t m = 1; m <= n; ++m) {
+      const auto& c = g.choices[m];
+      const double gain = c.gain_ms - g.full_gain_curve[m - 1];
+      if (g.object_bytes[m - 1] != bytes || c.bytes != m * bytes || c.prefix_count != int(m) ||
+          1 + (c.bytes - 1) / res.step_bytes != m * slots || c.gain_ms != g.full_gain_curve[m] ||
+          !(gain > 2e-12 && gain <= previous)) return false;
+      gains.push_back({gain, i});
+      previous = gain;
+    }
+    total += g.full_gain_curve.back();
+  }
+  // The general solver prefers the earlier layer on ties within 1e-12. Leave near ties and
+  // sums large enough to change that comparison to the original recurrence.
+  if (4 * std::numeric_limits<double>::epsilon() * double(groups.size() + 1) * total >= 1e-12) return false;
+  std::stable_sort(gains.begin(), gains.end(), [](const auto& a, const auto& b) { return a.gain > b.gain; });
+  for (size_t i = 1; i < gains.size(); ++i)
+    if (gains[i - 1].gain != gains[i].gain && gains[i - 1].gain - gains[i].gain <= 2e-12) return false;
+
+  res.chosen_prefix.assign(groups.size(), 0);
+  res.dp_curve_ms.assign(size_t(res.buckets) + 1, 0);
+  double saved = 0;
+  size_t selected = 0;
+  for (size_t b = 1; b < res.dp_curve_ms.size(); ++b) {
+    if (selected < gains.size() && selected < b / slots) {
+      ++res.chosen_prefix[gains[selected++].layer];
+      // Preserve the original order of floating-point addition for every shadow price.
+      saved = 0;
+      for (size_t i = 0; i < groups.size(); ++i) saved += groups[i].full_gain_curve[size_t(res.chosen_prefix[i])];
+    }
+    res.dp_curve_ms[b] = saved;
+  }
+  res.total_gain_ms = saved;
+  return true;
+}
+
 }  // namespace
 
 double SteadyKnapsackResult::gain_at_bytes(uint64_t vram_bytes) const {
@@ -220,14 +277,14 @@ SteadyKnapsackResult solve_steady_knapsack_dp(const std::vector<KnapsackGroup>& 
   const int n_buckets = int(capacity_bytes / step);
   res.step_bytes = step;
   res.buckets = n_buckets;
+  if (fill_uniform_prefixes(groups, res)) return res;
 
   if (all_bytes <= capacity_bytes) {
     for (size_t i = 0; i < groups.size(); ++i) {
       if (!groups[i].choices.empty()) res.chosen_prefix[i] = groups[i].choices.back().prefix_count;
     }
     res.total_gain_ms = all_gain;
-    // Still compute the DP curve only if needed for shadow prices; actually running the tiny DP (<0.3ms) gives exact
-    // dp_curve_ms at every capacity point [0..B] even when all weights fit (e.g., to price KV vs experts)!
+    // The KV decision still needs the curve at smaller budgets.
   }
 
   const size_t G = groups.size();

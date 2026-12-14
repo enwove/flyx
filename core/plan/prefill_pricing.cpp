@@ -11,15 +11,10 @@ namespace flyx::plan {
 namespace {
 
 using interfaces::ResourceManifest;
-using interfaces::ResourceObject;
 using interfaces::ResourceStep;
 using interfaces::SessionKvGeometry;
 
 constexpr double kMsEps = 1e-9;  // better_plan's tie band
-
-uint64_t key_of(const ResourceObject& o) {
-  return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
-}
 
 // What check_hand_plan_fit compares with the device budget.
 uint64_t device_need_of(const WalkResult& w) {
@@ -317,7 +312,8 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
     const ResourceManifest& last = *passes_.back().manifest;
     decode_resident_.assign(last.objects.size(), 0);
     for (size_t i = 0; i < last.objects.size(); ++i) {
-      decode_resident_[i] = in.decode_resident_keys->count(key_of(last.objects[i])) != 0 ? 1 : 0;
+      const auto key = decode_placement_key(last.objects[i], in.decode_placement_session);
+      decode_resident_[i] = in.decode_resident_keys->count(key) != 0;
     }
   }
 

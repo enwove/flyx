@@ -218,7 +218,7 @@ void test_exact_solver_and_json_roundtrip() {
   in.held_granule_bytes = 1;
 
   const auto res = plan::solve_prefill_residency(in);
-  check(res.ok && res.search_method == "exact_branch_and_bound", "exact branch-and-bound used on small manifest");
+  check(res.ok && res.search_method == "exact_subsets", "exact subsets used on small manifest");
   check(res.walk_plan.keep[size_t(emb)] == Keep::resident && res.walk_plan.keep[size_t(l0)] == Keep::resident,
         "exact solver keeps embed + L0 resident to eliminate both startup and step-0 stalls");
   check(near(res.timing.total_ms, 81.0) && near(res.timing.exposed_transfer_total_ms, 0.0),
@@ -1334,11 +1334,8 @@ void test_real_inkling_model(const std::string& plans_dir) {
   }
   // Simulate the CLI/engine solve (core/exec/engine.cpp): decode_resident_in_other_phase is built from the decode
   // plan's resident keys -- visit kv_exact/recurrent_state are forced resident in decode, alongside the resident
-  // weights of the decode layout above (decode_off_gpu == 0). Unlike the 8 GiB case, this case's precondition is
-  // constructed, not luck: the manifest must carry a visit KV/recurrent object, and the device budget is raised
-  // when needed to the solver's promotion bound (resident KV bytes <= 2/3 of it, residency_solver.cpp), which
-  // keeps every such object resident single_copy in every candidate. The result is checked for at least one such
-  // object and independently re-read (three budgets on the JSON-rebuilt walk, flattened release flags).
+  // weights of the decode layout above (decode_off_gpu == 0). Reserve a generous budget for
+  // the working set next to the KV and check the independently reconstructed plan.
   {
     std::vector<uint8_t> decode_resident(m.objects.size(), 0);
     uint64_t visit_kv_bytes = 0;
@@ -1960,7 +1957,7 @@ void test_r2_ddr_cap_pull_ahead2_overlaps_later_stage() {
 }
 
 void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
-  // 16 layers x 1 expert_group (10 MiB each = 160 MiB total; 2^16 = 65536 states -> knapsack path).
+  // 16 layers with one 10 MiB expert group each. Use the ordinary analytical path.
   // Layers 0..9 stay resident in decode (moves_off = 0); layers 10..15 move off GPU in decode (moves_off = 1).
   // Pinned budget = 100 MiB (floor r=0 spills ~60+ MiB to pageable), RAM = 300 MiB (ram_fits == true at r=0!),
   // VRAM = 140 MiB, decode_held_peak_bytes = 140 MiB, compute = 100 ms/step (hides all H2D + staging -> gain == 0).
@@ -2002,6 +1999,26 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
         "pre-Phase-2 load solve promotes decode-resident single-copy experts into spare VRAM");
   check(res.walk_result.held_peak_bytes <= in.decode_held_peak_bytes,
         "promoted pre-Phase-2 load solve stays within decode_held_peak_bytes");
+
+  // Isolate the zero-gain case. Pricing a reload of 100 MiB into a 70 MiB decode
+  // pool would assign positive savings to every resident instead.
+  auto tight = in;
+  tight.decode_resident_in_other_phase.clear();
+  tight.decode_held_peak_bytes = 70 * MiB;
+  const auto partial = plan::solve_prefill_residency(tight);
+  check(partial.ok && partial.walk_result.held_peak_bytes <= tight.decode_held_peak_bytes,
+        "tie promotions respect the smaller decode peak even with spare device memory");
+  check(partial.walk_result.pageable_bytes > 0 && partial.resident_weight_bytes == 40 * MiB,
+        "a tight decode pool leaves some weights in pageable memory");
+
+  // A published tier assignment cannot be repacked to use the space a promotion would free.
+  in.fixed_host_pageable.assign(16, 0);
+  for (int l = 8; l < 16; ++l) in.fixed_host_pageable[size_t(l)] = 1;
+  const auto fixed = plan::solve_prefill_residency(in);
+  check(fixed.ok && fixed.walk_result.pageable_bytes == 80 * MiB,
+        "fixed pageable backing stays in place when all staging is hidden");
+  check(fixed.resident_weight_bytes < res.resident_weight_bytes,
+        "fixed host tiers do not promote extra pinned weights to relieve spill");
 }
 
 }  // namespace

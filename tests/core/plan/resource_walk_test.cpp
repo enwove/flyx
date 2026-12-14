@@ -54,6 +54,65 @@ ResourceManifest three_layers() {
   return m;
 }
 
+// Detailed walks retain all intervals. Compare their exact transfer ordering,
+// including the startup job and stage-ring wrap, to the compact whole-weight path.
+void whole_weight_runs_match_intervals() {
+  ResourceManifest m;
+  for (int i = 0; i < 8; ++i) add(m, "w", ObjectKind::dense_weights, OwnerKind::layer, i, 512);
+  for (int i = 0; i < 6; ++i) {
+    auto st = step("visit", 32, {{0, 0, 512}, {1, 0, 512}, {2, 0, 512}, {3, 0, 512}});
+    st.uses[1].read_in_place_bytes = 7 + i;
+    if (i >= 2 && i < 5) st.uses.push_back({4, 0, 512});
+    if (i == 0 || i == 5) st.uses.push_back({5, 0, 512});
+    if (i == 3) st.uses.push_back({6, 0, 512, Access::write});
+    if (i == 5) {
+      st.uses.push_back({6, 0, 512});
+      st.uses.push_back({7, 0, 64});
+      st.uses.push_back({7, 0, 64});
+      st.uses.back().offset = 256;
+    }
+    m.steps.push_back(std::move(st));
+  }
+  auto same = [](const std::vector<plan::Piece>& a, const std::vector<plan::Piece>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const auto& x, const auto& y) {
+      return x.object == y.object && x.slice == y.slice && x.offset == y.offset && x.bytes == y.bytes;
+    });
+  };
+  for (int depth : {1, 2, 4, 5}) {
+    auto wp = plan::floor_plan(m);
+    wp.pull_ahead = depth;
+    wp.keep[0] = plan::Keep::resident;
+    wp.keep[1] = plan::Keep::host_read;
+    wp.hold_between_uses.assign(m.objects.size(), 0);
+    wp.hold_between_uses[5] = depth == 2;
+    wp.host_pageable = {0, 0, 0, 1, 1, 1, 0, 0};
+    plan::WalkOptions opt;
+    opt.vmm = plan::VmmCostModel{128, 0.01, 0.02, 0.03};
+    opt.stage_bw_bytes_per_ms = 512.0;
+    const auto a = plan::walk(m, wp, opt);
+    opt.detail = true;
+    const auto b = plan::walk(m, wp, opt);
+    check(a.valid && b.valid && a.host_read_total == 57 && a.steps.size() == m.steps.size() &&
+              a.steps.size() == b.steps.size(), "whole weights keep each step's mapped read and valid schedule");
+    if (!a.valid || !b.valid || a.steps.size() != b.steps.size()) continue;
+    check(a.held_peak_bytes == b.held_peak_bytes && a.host_peak_bytes == b.host_peak_bytes &&
+              a.pageable_bytes == b.pageable_bytes && a.stage_ring_bytes == b.stage_ring_bytes &&
+              a.h2d_total == b.h2d_total && a.d2h_total == b.d2h_total && a.gaps.size() == b.gaps.size() &&
+              same(a.pull_before_first, b.pull_before_first) && same(a.stage_before_first, b.stage_before_first),
+          "whole weight peaks, host copies and startup match interval accounting");
+    for (size_t i = 0; i < a.steps.size(); ++i) {
+      const auto& x = a.steps[i];
+      const auto& y = b.steps[i];
+      check(x.live_bytes == y.live_bytes && x.held_bytes == y.held_bytes &&
+                x.host_read_bytes == y.host_read_bytes && x.stage_ms == y.stage_ms &&
+                x.vmm_overhead_ms == y.vmm_overhead_ms && same(x.stage, y.stage) &&
+                same(x.pull_for_next, y.pull_for_next) && same(x.allocate, y.allocate) &&
+                same(x.release, y.release) && same(x.write_back, y.write_back),
+            "whole weight events match interval accounting in object order");
+    }
+  }
+}
+
 void resident_is_the_sum() {
   const auto m = three_layers();
   const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::resident));
@@ -876,6 +935,7 @@ void deep_depths_stay_defined() {
 }  // namespace
 
 int main() {
+  whole_weight_runs_match_intervals();
   resident_is_the_sum();
   streamed_holds_this_and_the_next();
   sub_batches_share_the_weights();

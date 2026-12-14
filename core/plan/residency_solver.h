@@ -260,19 +260,10 @@ PassTiming price_walk_pass(const interfaces::ResourceManifest& manifest, const W
 // publish map price_walk_pass subtracts (each resident object rounded to granules on its own, plus the streaming
 // arena), so a startup pull is never hidden behind publish time the pricer does not count.
 //
-// Depths are not swept exhaustively. For a sweep from lo to hi the candidates are lo+1, lo+2, lo+4, ... (geometric
-// spacing, the neighbour first), the coverage estimate below when it lies inside, and hi itself, deduplicated:
-// O(log n) depths, each replayed in O(n), O(n log n) overall, with no monotonicity assumed and the strict minimum
-// kept (the smallest depth within the tie band). The coverage estimate for a pull is the fewest steps of compute
-// right before its use that cover its pull time, max over uses (for a stage: right before its pull's issue step, at
-// the pull depth just chosen); it ignores work ahead of it on its lane (write-backs on the FIFO), so it is a
-// candidate only -- neither a strict upper bound (lane waits can need more) nor ever the search limit. The pull
-// sweep runs deeper than the source pull at the source stage, bounded by pull_limit and the step count; the stage
-// sweep then runs deeper than the source stage at that pull, to at most the step count, and only when something is
-// staged at a measurable stage rate. The replay is price_walk_pass's three lanes at their nominal issue points
-// (GPU, copy FIFO, CPU stage; the startup is one merged pull every step below the pull depth waits for in full),
-// with no prev write-back stage clamp, no host DDR cap, and in-place reads (Keep::host_read and the hosted caches'
-// fetch, speeds.hosted_read_bytes) priced additively off the link.
+// For a copy of t ms due at step u, use the shortest preceding compute interval covering t.
+// Take the maximum across deadlines, accounting for earlier write-backs and the startup mapping.
+// Replay that pull depth once, then apply the same equation to staging before each pull.
+// Replays omit the host DDR cap and write-back clamps. Only a fully priced plan may replace the source.
 // nullopt: nothing deeper replays faster, no transfer to hide, or inputs it cannot read (no steps, speeds of
 // another length -- hosted_read_bytes included --, a non-finite or negative step time, no H2D rate, a pull past the
 // last step).
@@ -391,12 +382,9 @@ struct ResidencySolverInput {
   std::vector<uint8_t> must_be_resident;
   // Optional per-object code for where the object's valid copy starts this pass (empty = unknown, every object alike):
   // 0 = no valid device copy, 1 = a valid device copy is already resident (RuntimeStateSnapshot::active_weights);
-  // other values name further sources (kMoveIn*). Priced only under price_move_in; objects with different codes never
-  // share an equivalence class, so move-in pricing by source keeps the class search exact.
+  // Other codes are kMoveIn* constants. Only price_move_in enables the migration term.
   std::vector<uint8_t> move_in_source;
-  // When true, every candidate's PassTiming::total_ms adds its move from move_in_source (count_move_in with
-  // move_in_outside, packed as pack_resident_weights_in_pool, priced by price_move_in_ms) before any comparison: exact,
-  // knapsack, ring depth and shape alike. False: codes only split classes.
+  // Charge the initial copy and retirement once, including residents absent from the manifest.
   bool price_move_in = false;
   // Residents of the source the manifest does not name, retired by every candidate of it (count_move_in's `outside`).
   MoveInCost move_in_outside;
@@ -407,6 +395,8 @@ struct ResidencySolverInput {
   // searches over candidate_shapes (or default_candidate_shapes(shape.rows, min_shape_rows) when empty) jointly with
   // weight residency, host tier, and ring depth.
   ManifestBuilderFn build_manifest;
+  // The planner already owns a per-shape manifest. Standalone builders can still return a value.
+  std::function<std::shared_ptr<const interfaces::ResourceManifest>(const HandPlanShape&)> shared_manifest;
   SpeedBuilderFn build_speeds;
   OtherPhaseMaskFn build_other_phase_mask;
   OtherPhaseMaskFn build_pinned_in_other_phase_mask;
@@ -419,16 +409,11 @@ struct ResidencySolverInput {
   std::vector<HandPlanShape> candidate_shapes;
   int min_shape_rows = 512;
   int max_shape_rows = 0;  // 0 = uncapped (up to shape.rows); >0 caps sub-pass rows (e.g. CUDA kMaxPrefillRows=16384)
-  size_t max_seed_walks = 120;  // per-seed walk cap for marginal-gain knapsack (0 = default 120)
-  // Optional deterministic budget over every real walk() of this one solve (0 = unlimited, the default: the search
-  // below is then exactly as before).  When positive, all shapes of a joint search, every normalized ring depth,
-  // every member/row-hold leaf, both knapsack seeds and every repair share this one cap: each candidate's walk over
-  // the solved manifest and each pass walk of its quote are charged at the call site (a refused walk counts, a
-  // reused one-pass walk is counted once).  The budget is never crossed: the walk that would cross it is not made,
-  // the search stops there (a candidate whose quote stops mid-way is never feasible, a complete feasible winner
-  // already found is kept), and the result reports budget_exhausted with exact = false.  A search whose last walk
-  // exactly spends the budget but which otherwise traverses its whole domain is not truncated: budget_exhausted
-  // stays false and exact keeps its meaning.
+  // Explicit diagnostic solves may certify an indivisible, coupled domain of at most 12 decisions.
+  // Automatic requests disable certification, including on small models.
+  bool certify_small_domain = true;
+  // Shared cap on real source and pass walks. Zero means unlimited. Reused walks count once.
+  // A refused walk sets budget_exhausted and clears exact. Only complete quotes can win.
   size_t max_walks = 0;
   // Candidate ring depths to search. Empty defaults to {1, 2} for pull_ahead and {1, 2} for stage_ahead.
   // Pull candidates outside [1, U] (U: the minimum over the source manifest and every actual pass of
@@ -469,7 +454,7 @@ struct ResidencySolverInput {
   //   - the device prune is a pass's (resident bytes plus that pass's largest step workspace over its device budget,
   //     on passes that hold every searched weight at its bytes), so `exact` keeps its meaning over every pass.
   // Each candidate costs its walk plus one projection, walk and price per pass (a one-pass split reusing its walk);
-  // walks_evaluated counts them all, so max_seed_walks bounds the knapsack's walks, not its candidates.
+  // walks_evaluated counts them all, including the verification of the computed mask.
   std::function<std::shared_ptr<const PrefillPricing>(const HandPlanShape&, const interfaces::ResourceManifest&)>
       build_prefill_pricing;
 };
@@ -478,32 +463,11 @@ struct ResidencySolverResult {
   bool ok = false;
   ResidencyFailKind fail_kind = ResidencyFailKind::none;
   std::string error;
-  // One of:
-  //   "exact_branch_and_bound": every subset of the searched weight objects (each one's keep chosen on its own);
-  //   "restricted_class_count_branch_and_bound": one resident count per weight equivalence class, its first members in
-  //     part order resident. Equal class keys leave position apart (expert range, object order): which members stay
-  //     streamed decides which neighbours coalesce in the stream arena, so other member choices can be faster, fit
-  //     where none of these do, or tie on time with less held VRAM;
-  //   "marginal_gain_knapsack": a bounded greedy over class counts and row_result holds.
-  // The member search runs when its subsets (each class's resident count capped by the device prune) times the
-  // row_result holds number at most 4096, those points times the searched objects at most 4096 x 12 (what a 12-object
-  // domain prices), and the class counts would number at most 4096 too; else the class search when its counts do;
-  // else the knapsack. Either branch and bound prices at most 4096 points per ring depth.
+  // "analytical" for a direct allocation, "exact_subsets" for a small discrete certificate.
   std::string search_method;
-  // True when no feasible plan in the searched domain beats the returned one on every key of the plan order (on
-  // failure: the domain holds no feasible plan). Only the member search can claim it. The domain: every resident
-  // subset of the weight objects with uses (must_be_resident ones always resident), every row_result hold, the
-  // normalized ring depths (candidate_pull_ahead x candidate_stage_ahead after the [1, U] filter, the stage-0
-  // reading and dedup above; no other depth), and every candidate shape of a joint search. Host tiers come from
-  // fixed_host_pageable, else all pinned; ownership and KV placement follow the fixed policy. Pruning drops only
-  // points whose resident bytes plus the largest step workspace exceed device_bytes. A point whose domain
-  // placement misses a budget may return a fallback (HostTierAllocator split, single-copy ownership, smaller
-  // stage ring, pageable or resident KV); fallbacks are not searched exhaustively. False for the class-count
-  // search and the knapsack (their failures only say none was found), when any leaf was invalid or unpriced
-  // (its walk did not price over the source manifest, or its quote was refused or unpriced on a fitting pass,
-  // so it was proven neither feasible nor infeasible), or when a candidate shape could not be built or priced.
-  // False whenever max_walks truncated the search (budget_exhausted below); a budget spent exactly by the final
-  // candidate of a traversal that otherwise completes does not truncate it and exact may still hold.
+  // Only complete small-domain certification can prove optimality (or infeasibility) across
+  // the requested shapes, depths, weight subsets and row holds. Host placement and ownership
+  // follow their fixed policies. A refused quote or truncated traversal cannot supply a proof.
   bool exact = false;
   // True when max_walks stopped this solve before its search had evaluated everything it would otherwise evaluate
   // (a walk at the cap was refused).  walks_evaluated then holds the walks actually made (never more than
@@ -542,7 +506,7 @@ struct ResidencySolverResult {
 };
 
 // Solves per-weight-object residency (resident vs streamed), host tier (pinned vs pageable), and ring depth
-// (pull_ahead, stage_ahead) for the fastest prefill pass that fits all three real budgets.
+// (pull_ahead, stage_ahead). An accepted plan fits all three budgets in every actual pass.
 ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input);
 
 }  // namespace flyx::plan

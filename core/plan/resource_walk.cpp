@@ -1,15 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/resource_walk.h"
 
+#include "core/plan/manifest_keys.h"
 #include "core/plan/stream_arena.h"
 
 #include <algorithm>
-#include <deque>
+#include <span>
 #include <map>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 
 namespace flyx::plan {
@@ -86,13 +86,6 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     return int(s < 0 ? s + ring_slots : s);
   };
 
-  enum class OpKind : uint8_t { alloc, tag, reclaim };
-  struct Op {
-    OpKind kind;
-    int id = 0;
-    uint64_t len = 0;
-    int slot = -1;
-  };
   struct StageKey {
     int object = -1;
     int slice = 0;
@@ -110,10 +103,15 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     }
   };
 
-  std::vector<Op> ops;
-  std::unordered_map<StageKey, std::deque<int>, StageKeyHash> pending;
-  std::unordered_set<int> staged_objs;
-  std::vector<uint64_t> alloc_len;
+  // Link identical pieces by their allocation index. A separate deque per expert
+  // would allocate several blocks just to hold a single pending pull.
+  struct Queue { int first = -1, last = -1; };
+  std::unordered_map<StageKey, Queue, StageKeyHash> pending;
+  std::vector<int> next;
+  // Reclamation depends only on the event order. Record the oldest live
+  // allocation at each insertion once, independently of the ring capacity.
+  struct Allocation { uint64_t bytes; size_t front; };
+  std::vector<Allocation> allocs;
   std::vector<int> alloc_slot;
   std::vector<uint8_t> alloc_released;
 
@@ -125,13 +123,15 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     for (const Piece& p : pieces) {
       if (p.bytes == 0) continue;
       const uint64_t len = align_up(p.bytes);
-      const int id = int(alloc_len.size());
-      alloc_len.push_back(len);
+      const int id = int(allocs.size());
+      allocs.push_back({len, front_idx});
       alloc_slot.push_back(-1);
       alloc_released.push_back(0);
-      staged_objs.insert(p.object);
-      pending[{p.object, p.slice, p.offset, p.bytes}].push_back(id);
-      ops.push_back({OpKind::alloc, id, len, -1});
+      auto& q = pending[{p.object, p.slice, p.offset, p.bytes}];
+      next.push_back(-1);
+      if (q.last >= 0) next[size_t(q.last)] = id;
+      else q.first = id;
+      q.last = id;
       live_now += len;
       peak_live = std::max(peak_live, live_now);
     }
@@ -139,24 +139,22 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
   auto emit_pull = [&](const std::vector<Piece>& pieces, int slot) {
     if (pending.empty()) return;
     for (const Piece& p : pieces) {
-      if (p.bytes == 0 || staged_objs.count(p.object) == 0) continue;
+      if (p.bytes == 0) continue;
       auto it = pending.find({p.object, p.slice, p.offset, p.bytes});
-      if (it != pending.end() && !it->second.empty()) {
-        const int aid = it->second.front();
-        it->second.pop_front();
-        if (it->second.empty()) pending.erase(it);
+      if (it != pending.end()) {
+        const int aid = it->second.first;
+        it->second.first = next[size_t(aid)];
+        if (it->second.first < 0) pending.erase(it);
         alloc_slot[size_t(aid)] = slot;
-        ops.push_back({OpKind::tag, aid, 0, slot});
       }
     }
   };
   auto emit_reclaim = [&](int slot) {
-    ops.push_back({OpKind::reclaim, 0, 0, slot});
-    for (size_t i = front_idx; i < alloc_len.size(); ++i) {
+    for (size_t i = front_idx; i < allocs.size(); ++i) {
       if (alloc_slot[i] == slot) alloc_released[i] = 1;
     }
-    while (front_idx < alloc_len.size() && alloc_released[front_idx] != 0) {
-      live_now -= alloc_len[front_idx];
+    while (front_idx < allocs.size() && alloc_released[front_idx] != 0) {
+      live_now -= allocs[front_idx].bytes;
       ++front_idx;
     }
   };
@@ -177,57 +175,21 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
   const uint64_t lo = std::max(uint64_t(ring_slots) * max_piece_aligned, peak_live);
   uint64_t hi = std::max(lo, peak_live + 2 * max_piece_aligned);
 
-  struct LiveSpan {
-    uint64_t off = 0;
-    int slot = -1;
-    bool released = false;
-  };
+  std::vector<uint64_t> offsets(allocs.size());
   auto fits = [&](uint64_t cap) -> bool {
-    std::vector<LiveSpan> spans(alloc_len.size());
-    size_t f = 0, n_alloc = 0;
-    uint64_t head = 0, tail = 0;
-    for (const Op& op : ops) {
-      if (op.kind == OpKind::alloc) {
-        const uint64_t len = op.len;
-        if (f == n_alloc) {
-          head = 0;
-          tail = 0;
-        }
-        uint64_t off = 0;
-        if (tail >= head) {
-          if (cap - tail >= len) {
-            off = tail;
-            tail += len;
-          } else if (head >= len) {
-            off = 0;
-            tail = len;
-          } else {
-            return false;
-          }
-        } else {
-          if (head - tail >= len) {
-            off = tail;
-            tail += len;
-          } else {
-            return false;
-          }
-        }
-        spans[size_t(op.id)] = {off, -1, false};
-        ++n_alloc;
-      } else if (op.kind == OpKind::tag) {
-        spans[size_t(op.id)].slot = op.slot;
-      } else {
-        for (size_t i = f; i < n_alloc; ++i) {
-          if (spans[i].slot == op.slot) spans[i].released = true;
-        }
-        while (f < n_alloc && spans[f].released) ++f;
-        if (f == n_alloc) {
-          head = 0;
-          tail = 0;
-        } else {
-          head = spans[f].off;
-        }
+    uint64_t tail = 0;
+    for (size_t i = 0; i < allocs.size(); ++i) {
+      const auto [len, front] = allocs[i];
+      if (front == i) tail = 0;
+      const uint64_t head = front == i ? 0 : offsets[front];
+      if (tail < head) {
+        if (head - tail < len) return false;
+      } else if (cap - tail < len) {
+        if (head < len) return false;
+        tail = 0;
       }
+      offsets[i] = tail;
+      tail += len;
     }
     return true;
   };
@@ -299,13 +261,53 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   if (options.vmm.has_value() && !options.vmm->valid())
     return invalid("VMM cost model requires positive granule_bytes and per-granule timings");
 
-  // Verify every object has a unique stable identity key.
   {
-    std::unordered_set<uint64_t> seen_keys;
-    seen_keys.reserve(m.objects.size());
+    ManifestKeys seen(m.objects.size());
     for (const ResourceObject& o : m.objects) {
       const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-      if (!seen_keys.insert(k).second) return invalid("two objects share the same identity key");
+      if (!seen.insert(k)) return invalid("two objects share the same identity key");
+    }
+  }
+
+  WalkResult r;
+  r.steps.resize(n);
+  auto is_weight_kind = [](ObjectKind k) {
+    return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
+           k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
+  };
+  // Whole read-only weights need only the first and last step plus gaps.
+  // Partial, repeated in-step, sliced and diagnostic uses retain full intervals.
+  struct WeightRun {
+    int first = -1, last = -1;
+    int first_gap = -1, last_gap = -1;
+  };
+  struct Gap { int from, to, next; };
+  std::vector<Gap> gaps;
+  std::vector<WeightRun> weights(m.objects.size());
+  if (!options.detail) {
+    for (size_t s = 0; s < n; ++s) {
+      for (const auto& u : m.steps[s].uses) {
+        if (u.object < 0 || size_t(u.object) >= m.objects.size()) return invalid("a use names no object");
+        const size_t id = size_t(u.object);
+        auto& run = weights[id];
+        if (run.first == -2) continue;
+        const auto& o = m.objects[id];
+        if (!is_weight_kind(o.kind) || plan.keep[id] == Keep::lent || !o.bytes || u.slice != 0 ||
+            u.offset != 0 || u.bytes != o.bytes || u.access != Access::read ||
+            run.last == int(s)) {
+          run.first = -2;
+          continue;
+        }
+        if (run.first < 0) run.first = int(s);
+        if (run.last >= 0 && run.last + 1 < int(s) && plan.keep[id] == Keep::streamed) {
+          const int idx = int(gaps.size());
+          gaps.push_back({run.last, int(s), -1});
+          if (run.last_gap < 0) run.first_gap = idx;
+          else gaps[size_t(run.last_gap)].next = idx;
+          run.last_gap = idx;
+        }
+        run.last = int(s);
+      }
     }
   }
 
@@ -317,6 +319,14 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     for (const auto& u : m.steps[s].uses) {
       if (u.object < 0 || size_t(u.object) >= m.objects.size()) return invalid("a use names no object");
       const ResourceObject& o = m.objects[size_t(u.object)];
+      if (weights[size_t(u.object)].first >= 0) {
+        if (plan.keep[size_t(u.object)] == Keep::host_read) {
+          const uint64_t bytes = u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes;
+          r.steps[s].host_read_bytes += bytes;
+          r.host_read_total += bytes;
+        }
+        continue;
+      }
       if (u.slice < 0 || u.slice >= std::max(o.slices, 1)) return invalid("a use names a slice the object lacks");
       if (u.offset > o.bytes || u.bytes > o.bytes - u.offset)
         return invalid("a use range exceeds the object's bytes");
@@ -376,8 +386,6 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   }
 
-  WalkResult r;
-  r.steps.resize(n);
   // live bytes by category, as difference arrays over the steps
   std::vector<int64_t> lent(n + 1, 0), streamed(n + 1, 0), prefetch(n + 1, 0);
   auto add = [&](std::vector<int64_t>& d, int from, int to, uint64_t bytes) {  // steps from..to inclusive
@@ -407,10 +415,6 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   std::vector<int> host_first_pull(m.objects.size(), kNoStep), host_last_pull(m.objects.size(), -1);
   std::vector<int> host_first_use(m.objects.size(), kNoStep), host_last_use(m.objects.size(), -1);
   uint64_t max_stage_piece_bytes = 0;
-  auto is_weight_kind = [](ObjectKind k) {
-    return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-           k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
-  };
   auto is_obj_pageable = [&](size_t id) -> bool {
     if (!plan.host_tier.empty() && plan.host_tier[id] != int8_t(FLYX_RES_HOST_UNSPECIFIED)) {
       return plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE);
@@ -494,7 +498,9 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         }
       }
       r.resident_bytes += res_b;
-      for (size_t s = 0; s < n; ++s) item(int(s), o.id, 0, Keep::resident, false, res_b);
+      if (options.detail) {
+        for (size_t s = 0; s < n; ++s) item(int(s), o.id, 0, Keep::resident, false, res_b);
+      }
       // True single-copy ownership: a Keep::resident object with OwnershipPolicy::single_copy occupies 0 bytes in
       // host RAM during this phase (moved back to host via D2H only on phase-boundary eviction). Legacy double-copy
       // plans without OwnershipPolicy::single_copy still charge moves_off_device_in_other_phase.
@@ -515,6 +521,60 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   }
   std::vector<std::vector<Interval>> host_touched_intervals(m.objects.size());
+
+  auto emit_pull = [&](std::pair<int, int> key, int first, int prev_wb_step,
+                       std::span<const Interval> pull_intervals) {
+    uint64_t pull_bytes = 0;
+    for (const Interval& p : pull_intervals) pull_bytes += p.second - p.first;
+    if (pull_bytes > 0) {
+      needs_host[size_t(key.first)] = 1;
+      host_first_pull[size_t(key.first)] = std::min(host_first_pull[size_t(key.first)], first);
+      host_last_pull[size_t(key.first)] = std::max(host_last_pull[size_t(key.first)], first);
+      r.steps[size_t(first)].h2d_before += pull_bytes;
+      r.h2d_total += pull_bytes;
+      const int pull_step = first - plan.pull_ahead;
+      const bool pageable = is_obj_pageable(size_t(key.first));
+      // 64-bit: a legal stage depth goes up to INT_MAX while pull_step goes down to 1 - INT_MAX.
+      const int64_t stage_ahead_eff = plan.stage_ahead > 0 ? plan.stage_ahead : plan.pull_ahead;
+      for (const Interval& p : pull_intervals) {
+        const uint64_t plen = p.second - p.first;
+        if (pageable) {
+          // Stage into the pinned ring stage_ahead steps before the pull is issued (before the pass when
+          // there is no earlier step, however deep); the pull then reads the ring slot, never pageable memory.
+          // A pull whose bytes an earlier run wrote back may not be staged before that write-back step has
+          // ended (staging snapshots pageable host memory), so clamp to the step after it; that step can
+          // coincide with the pull step.  The ring is sized from the emitted stage/pull lists, so the later
+          // stage is accounted there.
+          const int64_t stage_from = int64_t(pull_step) - stage_ahead_eff;
+          const int64_t stage_step =
+              prev_wb_step >= 0 ? std::max<int64_t>(stage_from, int64_t(prev_wb_step) + 1) : stage_from;
+          max_stage_piece_bytes = std::max(max_stage_piece_bytes, plen);
+          const double sms = options.stage_bw_bytes_per_ms > 0.0
+                                 ? double(plen) / options.stage_bw_bytes_per_ms
+                                 : 0.0;
+          r.stage_ms_total += sms;
+          if (stage_step < 0) {
+            r.stage_before_first.push_back({key.first, key.second, plen, p.first});
+            if (n > 0) r.steps[0].stage_ms += sms;
+          } else {
+            r.steps[size_t(stage_step)].stage.push_back({key.first, key.second, plen, p.first});
+            r.steps[size_t(stage_step)].stage_ms += sms;
+          }
+        }
+        if (pull_step < 0) {
+          r.pull_before_first.push_back({key.first, key.second, plen, p.first});
+          if (first > 0) {
+            add(prefetch, 0, first - 1, plen);
+            for (int ps = 0; ps < first; ++ps) item(ps, key.first, key.second, Keep::streamed, true, plen);
+          }
+        } else {
+          r.steps[size_t(pull_step)].pull_for_next.push_back({key.first, key.second, plen, p.first});
+          add(prefetch, pull_step, first - 1, plen);
+          for (int ps = pull_step; ps < first; ++ps) item(ps, key.first, key.second, Keep::streamed, true, plen);
+        }
+      }
+    }
+  };
 
   auto process_piece = [&](std::pair<int, int> key, const std::vector<PieceUse>& uses) {
     const ResourceObject& o = m.objects[size_t(key.first)];
@@ -908,56 +968,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         }
       }
 
-      uint64_t pull_bytes = 0;
-      for (const Interval& p : pull_intervals) pull_bytes += p.second - p.first;
-      if (pull_bytes > 0) {
-        needs_host[size_t(key.first)] = 1;
-        host_first_pull[size_t(key.first)] = std::min(host_first_pull[size_t(key.first)], run.a);
-        host_last_pull[size_t(key.first)] = std::max(host_last_pull[size_t(key.first)], run.a);
-        r.steps[size_t(run.a)].h2d_before += pull_bytes;
-        r.h2d_total += pull_bytes;
-        const int pull_step = run.a - plan.pull_ahead;
-        const bool pageable = is_obj_pageable(size_t(key.first));
-        // 64-bit: a legal stage depth goes up to INT_MAX while pull_step goes down to 1 - INT_MAX.
-        const int64_t stage_ahead_eff = plan.stage_ahead > 0 ? plan.stage_ahead : plan.pull_ahead;
-        for (const Interval& p : pull_intervals) {
-          const uint64_t plen = p.second - p.first;
-          if (pageable) {
-            // Stage into the pinned ring stage_ahead steps before the pull is issued (before the pass when
-            // there is no earlier step, however deep); the pull then reads the ring slot, never pageable memory.
-            // A pull whose bytes an earlier run wrote back may not be staged before that write-back step has
-            // ended (staging snapshots pageable host memory), so clamp to the step after it; that step can
-            // coincide with the pull step.  The ring is sized from the emitted stage/pull lists, so the later
-            // stage is accounted there.
-            const int64_t stage_from = int64_t(pull_step) - stage_ahead_eff;
-            const int64_t stage_step =
-                prev_wb_step >= 0 ? std::max<int64_t>(stage_from, int64_t(prev_wb_step) + 1) : stage_from;
-            max_stage_piece_bytes = std::max(max_stage_piece_bytes, plen);
-            const double sms = options.stage_bw_bytes_per_ms > 0.0
-                                   ? double(plen) / options.stage_bw_bytes_per_ms
-                                   : 0.0;
-            r.stage_ms_total += sms;
-            if (stage_step < 0) {
-              r.stage_before_first.push_back({key.first, key.second, plen, p.first});
-              if (n > 0) r.steps[0].stage_ms += sms;
-            } else {
-              r.steps[size_t(stage_step)].stage.push_back({key.first, key.second, plen, p.first});
-              r.steps[size_t(stage_step)].stage_ms += sms;
-            }
-          }
-          if (pull_step < 0) {
-            r.pull_before_first.push_back({key.first, key.second, plen, p.first});
-            if (run.a > 0) {
-              add(prefetch, 0, run.a - 1, plen);
-              for (int ps = 0; ps < run.a; ++ps) item(ps, key.first, key.second, Keep::streamed, true, plen);
-            }
-          } else {
-            r.steps[size_t(pull_step)].pull_for_next.push_back({key.first, key.second, plen, p.first});
-            add(prefetch, pull_step, run.a - 1, plen);
-            for (int ps = pull_step; ps < run.a; ++ps) item(ps, key.first, key.second, Keep::streamed, true, plen);
-          }
-        }
-      }
+      emit_pull(key, run.a, prev_wb_step, pull_intervals);
       for (const Interval& a : allocate_intervals)
         r.steps[size_t(run.a)].allocate.push_back({key.first, key.second, a.second - a.first, a.first});
       if (!pull_intervals.empty() || !allocate_intervals.empty()) {
@@ -1015,6 +1026,32 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   };
   for (int oid = 0; oid < int(m.objects.size()); ++oid) {
+    const WeightRun run = weights[size_t(oid)];
+    if (run.first >= 0) {
+      if (plan.keep[size_t(oid)] == Keep::streamed) {
+        const uint64_t bytes = m.objects[size_t(oid)].bytes;
+        const bool hold = !plan.hold_between_uses.empty() && plan.hold_between_uses[size_t(oid)];
+        int first = run.first;
+        auto finish = [&](int last) {
+          add(streamed, first, last, bytes);
+          const Interval whole{0, bytes};
+          emit_pull({oid, 0}, first, -1, std::span{&whole, 1});
+          r.steps[size_t(last)].release.push_back({oid, 0, bytes, 0});
+        };
+        for (int i = run.first_gap; i >= 0; i = gaps[size_t(i)].next) {
+          const auto& gap = gaps[size_t(i)];
+          r.gaps.push_back({{oid, 0, bytes, 0}, gap.from, gap.to,
+                            bytes * uint64_t(gap.to - gap.from - 1), bytes, 0});
+          // A new pull may only issue after the preceding binding is released.
+          if (!hold && gap.to - plan.pull_ahead > gap.from) {
+            finish(gap.from);
+            first = gap.to;
+          }
+        }
+        finish(run.last);
+      }
+      continue;
+    }
     if (!slice0_pieces[size_t(oid)].empty()) {
       process_piece({oid, 0}, slice0_pieces[size_t(oid)]);
     }
@@ -1138,11 +1175,10 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   arena_opt.include_lent = options.include_lent_in_arena;
   arena_opt.optimize_wb_overlap = false;
   arena_opt.compute_legacy_vmm = false;
-  const StreamArenaPlan arena = plan_stream_arena(m, plan, r, arena_opt);
+  const StreamArenaSize arena = measure_stream_arena(m, plan, r, arena_opt);
   // An empty or fully filtered arena is a valid 0-byte plan.  On the inputs checked above, the planner fails only when
   // the walk's own piece lists break their open/release pairing; such a walk has no arena size, so it is refused rather
-  // than priced as a 0-byte arena that every device budget would accept.  arena.error names an object but dies with
-  // `arena`: the walk's error stays a literal.
+  // than priced as a 0-byte arena that every device budget would accept.
   if (!arena.valid) return invalid("the walk's streamed pieces do not pair into a transient arena");
   r.stream_arena_bytes = arena.arena_bytes;
   r.peak_streamed_bytes = arena.peak_streamed_bytes;
@@ -1218,7 +1254,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
           held_add(o.id, iv.first, iv.second - iv.first);
         }
       } else {
-        held_add(o.id, 0, o.bytes);
+        // A whole resident allocation lives to the end. No per-page reference counts are needed.
+        if (kind_active(o.kind)) held_cur_dev += ceil_granules(o.bytes, round_gran) * round_gran;
       }
     }
   }
@@ -1321,7 +1358,13 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         // unmapped during the pass, so their maps are priced here, at step 0, exactly once.
         for (const auto& o : m.objects) {
           if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
-            sim_acquire(Piece{o.id, 0, o.bytes, 0}, w);
+            // A resident is acquired once, as one contiguous range. Only lent
+            // ranges below can overlap another acquisition of the same object.
+            const auto count = uint32_t(ceil_granules(o.bytes, gran));
+            w.vmm_map_calls += count;
+            w.vmm_mapped_granules += count;
+            ++w.vmm_access_calls;
+            w.vmm_access_granules += count;
           }
         }
         if (r.stream_arena_bytes > 0) {
@@ -1521,34 +1564,42 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   }
 
   // Index StreamArenaPlan lifetimes for O(log N) lookup of allocate, release, and write-back arena offsets.
-  using LifetimeKey = std::tuple<int, int, int, uint64_t, uint64_t>;  // (step, object, slice, offset, bytes)
-  std::map<LifetimeKey, std::deque<uint64_t>> alloc_offsets;
-  std::map<LifetimeKey, std::deque<uint64_t>> release_offsets;
-  std::vector<std::vector<int>> lifetimes_by_object(manifest.objects.size());
+  // Index lifetimes once in acquire order. Whole weights usually have one lifetime.
+  // Repeated pieces consume independent allocation/release FIFOs, including equal slices.
+  struct Link {
+    int next;
+    bool allocated, released;
+  };
+  std::vector<int> head(manifest.objects.size(), -1);
+  std::vector<Link> links;
   if (arena && arena->valid) {
-    for (const StreamLifetime& lt : arena->lifetimes) {
-      if (!lt.from_pull) {
-        alloc_offsets[{lt.acquire_step, lt.object, lt.slice, lt.piece_offset, lt.bytes}].push_back(lt.arena_offset);
-      }
-      release_offsets[{lt.release_step, lt.object, lt.slice, lt.piece_offset, lt.bytes}].push_back(lt.arena_offset);
-      if (lt.object >= 0 && size_t(lt.object) < lifetimes_by_object.size()) {
-        lifetimes_by_object[size_t(lt.object)].push_back(lt.id);
-      }
+    links.resize(arena->lifetimes.size());
+    for (size_t i = links.size(); i-- > 0;) {
+      const auto& lt = arena->lifetimes[i];
+      if (size_t(lt.object) >= head.size()) continue;
+      auto& first = head[size_t(lt.object)];
+      links[i] = {first, lt.from_pull, false};
+      first = int(i);
     }
   }
-
-  auto pop_offset = [](std::map<LifetimeKey, std::deque<uint64_t>>& table, int step, const Piece& p) -> uint64_t {
-    const auto it = table.find({step, p.object, p.slice, p.offset, p.bytes});
-    if (it == table.end() || it->second.empty()) return FLYX_RES_NO_ARENA_OFFSET;
-    const uint64_t off = it->second.front();
-    it->second.pop_front();
-    return off;
+  auto pop_offset = [&](bool release, int step, const Piece& p) -> uint64_t {
+    if (size_t(p.object) >= head.size()) return FLYX_RES_NO_ARENA_OFFSET;
+    for (int i = head[size_t(p.object)]; i >= 0; i = links[size_t(i)].next) {
+      auto& link = links[size_t(i)];
+      bool& used = release ? link.released : link.allocated;
+      const auto& lt = arena->lifetimes[size_t(i)];
+      if (used || step != (release ? lt.release_step : lt.acquire_step) || p.slice != lt.slice ||
+          p.offset != lt.piece_offset || p.bytes != lt.bytes) continue;
+      used = true;
+      return lt.arena_offset;
+    }
+    return FLYX_RES_NO_ARENA_OFFSET;
   };
 
   auto find_wb_offset = [&](int step, const Piece& p) -> uint64_t {
-    if (!arena || !arena->valid || p.object < 0 || size_t(p.object) >= lifetimes_by_object.size() || p.bytes == 0)
+    if (!arena || !arena->valid || p.object < 0 || size_t(p.object) >= head.size() || p.bytes == 0)
       return FLYX_RES_NO_ARENA_OFFSET;
-    for (int lid : lifetimes_by_object[size_t(p.object)]) {
+    for (int lid = head[size_t(p.object)]; lid >= 0; lid = links[size_t(lid)].next) {
       const StreamLifetime& lt = arena->lifetimes[size_t(lid)];
       if (lt.slice == p.slice && lt.first_live_step <= step && step <= lt.release_step &&
           p.offset >= lt.piece_offset && p.offset < lt.piece_offset + lt.bytes) {
@@ -1634,7 +1685,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       fs.alloc_offset = uint32_t(out.pieces.size());
       fs.alloc_count = uint32_t(ws.allocate.size());
       for (const Piece& p : ws.allocate) {
-        out.pieces.push_back(make_plain_piece(p, pop_offset(alloc_offsets, int(i), p)));
+        out.pieces.push_back(make_plain_piece(p, pop_offset(false, int(i), p)));
       }
 
       fs.write_back_offset = uint32_t(out.pieces.size());
@@ -1646,7 +1697,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       fs.release_offset = uint32_t(out.pieces.size());
       fs.release_count = uint32_t(ws.release.size());
       for (const Piece& p : ws.release) {
-        out.pieces.push_back(make_plain_piece(p, pop_offset(release_offsets, int(i), p)));
+        out.pieces.push_back(make_plain_piece(p, pop_offset(true, int(i), p)));
       }
 
       fs.host_release_offset = uint32_t(out.pieces.size());

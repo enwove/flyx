@@ -483,8 +483,20 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   std::map<int, int> dense_combined_obj;
   std::map<int, int> attn_dense_obj;
   std::map<int, int> ffn_dense_obj;
-  std::map<int, std::vector<int>> expert_objs;
-  std::map<int, std::vector<WeightBlock>> expert_meta;
+  // A group's effective bytes are already in the manifest. Borrow the layer's immutable
+  // routing parameters instead of copying each weight block and its name into every pass.
+  struct ExpertUse {
+    int id;
+    const WeightBlock* block;
+  };
+  std::map<int, std::vector<ExpertUse>> experts;
+  size_t estimate = m.objects.size() + unfolded.phys_layer_nodes.size() * 2 + visits.size() * 4;
+  for (const auto& [p, layer] : unfolded.phys_layer_nodes) {
+    if (const auto* moe = find_child(*layer, ModuleKind::moe))
+      estimate += (moe->children.size() + expert_group - 1) / expert_group;
+  }
+  m.objects.reserve(estimate);
+  gen.provenance.reserve(estimate);
 
   for (const auto& [p, layer_node] : unfolded.phys_layer_nodes) {
     const auto& layer_anc = unfolded.phys_layer_ancestors.at(p);
@@ -536,11 +548,15 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     // Group any child ModuleKind::expert leaves by `expert_group`.
     std::vector<const ModuleNode*> exp_leaves;
     if (ffn_node && ffn_node->kind == ModuleKind::moe) {
+      exp_leaves.reserve(ffn_node->children.size());
       for (const auto& c : ffn_node->children) {
         if (c.kind == ModuleKind::expert && !c.weights.empty()) exp_leaves.push_back(&c);
       }
     }
     const int E = int(exp_leaves.size());
+    auto& layer_experts = experts[p];
+    layer_experts.reserve((exp_leaves.size() + expert_group - 1) / expert_group);
+    const std::string prefix = "L" + std::to_string(p) + (expert_group == 1 ? " expert " : " experts ");
     for (int first = 0, part = 0; first < E; first += expert_group, ++part) {
       const int n = std::min(expert_group, E - first);
       const int first_expert =
@@ -554,18 +570,14 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       const uint64_t packed_off = exp_leaves[size_t(first)]->weights[0].packed_offset;
       const int packed_gid = exp_leaves[size_t(first)]->weights[0].packed_group_id;
 
-      std::string ename;
-      if (n == 1 && expert_group == 1) {
-        ename = "L" + std::to_string(p) + " expert " + std::to_string(first_expert);
-      } else {
-        ename = "L" + std::to_string(p) + " experts " + std::to_string(first_expert) + "-" +
-                std::to_string(first_expert + n - 1);
-      }
+      std::string ename = prefix + std::to_string(first_expert);
+      if (expert_group != 1) ename += "-" + std::to_string(first_expert + n - 1);
       ObjectProvenance eprov;
       if (n == 1) {
         eprov.node_id = exp_leaves[size_t(first)]->id;
         eprov.node_kind = ModuleKind::expert;
-        eprov.ancestor_node_ids = ffn_anc;
+        eprov.ancestor_node_ids.reserve(ffn_anc.size() + 1);
+        eprov.ancestor_node_ids.assign(ffn_anc.begin(), ffn_anc.end());
         eprov.ancestor_node_ids.push_back(exp_leaves[size_t(first)]->id);
       } else {
         eprov.node_id = ffn_node ? ffn_node->id : layer_node->id;
@@ -578,17 +590,10 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       eprov.packed_group_id = packed_gid;
       eprov.packed_offset = packed_off;
 
-      WeightBlock meta = exp_leaves[size_t(first)]->weights[0];
-      meta.name = ename;
-      meta.bytes = gbytes;
-      meta.part = part;
-      meta.packed_offset = packed_off;
-
       const int eid = add_obj(ename, ObjectKind::expert_group, {OwnerKind::layer, p}, gbytes, 1, false, part,
                               std::move(eprov));
       m.objects[size_t(eid)].prior_heat = gprior;
-      expert_objs[p].push_back(eid);
-      expert_meta[p].push_back(meta);
+      layer_experts.push_back({eid, &exp_leaves[size_t(first)]->weights[0]});
     }
   }
 
@@ -812,6 +817,25 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     if (is_weight_obj) split.gpu_objects.push_back(use.object);
   };
 
+  auto add_experts = [&](ResourceStep& st, StepComputeSplit& split, int layer, const StepContext& ctx) {
+    const auto& uses = experts[layer];
+    if (uses.empty()) return;
+    st.uses.reserve(st.uses.size() + uses.size() + 8);
+    split.gpu_objects.reserve(split.gpu_objects.size() + uses.size());
+    WeightBlock last;
+    uint64_t read = 0;
+    for (const auto& [id, block] : uses) {
+      const uint64_t bytes = m.objects[size_t(id)].bytes;
+      if (last.bytes != bytes || last.kind != block->kind || last.top_k != block->top_k ||
+          last.n_experts != block->n_experts || last.vocab_rows != block->vocab_rows) {
+        last = *block;
+        last.bytes = bytes;
+        read = last.read_in_place_bytes(ctx);
+      }
+      add_use_or_cpu(st, split, {id, 0, bytes, Access::read, 0, read, 0, 0}, true);
+    }
+  };
+
   // A step that reads the embedding table beside its own weights (a tied head, a drafter's gather or pick) names the
   // same embed object as the embedding step: the table is the model's one copy, so no object and no bytes are added.
   // token_rows reads in place the rows of `rows` tokens, as the embedding step; whole_table states every byte read in
@@ -1029,12 +1053,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       const int d_obj = dense_combined_obj[p];
       add_use_or_cpu(st, split, {d_obj, 0, m.objects[size_t(d_obj)].bytes, Access::read, 0, 0, 0, 0}, true);
 
-      const auto& eobjs = expert_objs[p];
-      const auto& emeta = expert_meta[p];
-      for (size_t i = 0; i < eobjs.size(); ++i) {
-        StepUse eu{eobjs[i], 0, emeta[i].bytes, Access::read, 0, emeta[i].read_in_place_bytes(ctx), 0, 0};
-        add_use_or_cpu(st, split, eu, true);
-      }
+      add_experts(st, split, p, ctx);
 
       add_kv_and_sc_uses(st, v, ctx);
 
@@ -1133,12 +1152,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         add_use_or_cpu(st, split, {d_obj, 0, m.objects[size_t(d_obj)].bytes, Access::read, 0, 0, 0, 0}, true);
       }
 
-      const auto& eobjs = expert_objs[p];
-      const auto& emeta = expert_meta[p];
-      for (size_t i = 0; i < eobjs.size(); ++i) {
-        StepUse eu{eobjs[i], 0, emeta[i].bytes, Access::read, 0, emeta[i].read_in_place_bytes(ctx), 0, 0};
-        add_use_or_cpu(st, split, eu, true);
-      }
+      add_experts(st, split, p, ctx);
 
       if (edges.ffn_updates_recurrent_state && uv.has_recurrent && sc_obj[size_t(v)] >= 0) {
         for (const ValidSpan& sp : uv.recurrent_spec.valid_spans(req, ctx)) {

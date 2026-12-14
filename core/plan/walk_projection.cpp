@@ -1,11 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/walk_projection.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include <unordered_map>
 #include <vector>
 
+#include "core/plan/manifest_keys.h"
 #include "core/plan/unified_planner.h"
 
 namespace flyx::plan {
@@ -350,8 +352,7 @@ PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManif
   const size_t N = target.objects.size();
   std::vector<uint64_t> tkeys(N);
   {
-    std::unordered_set<uint64_t> seen;
-    seen.reserve(N);
+    ManifestKeys seen(N);
     for (size_t i = 0; i < N; ++i) {
       const ResourceObject& o = target.objects[i];
       if (o.id != int(i)) {
@@ -359,7 +360,7 @@ PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManif
         return out;
       }
       tkeys[i] = key_of(o);
-      if (!seen.insert(tkeys[i]).second) {
+      if (!seen.insert(tkeys[i])) {
         out.error = "walk projection: two target objects share one stable key (" + o.name + ")";
         return out;
       }
@@ -371,7 +372,22 @@ PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManif
 
   const char* bad = nullptr;
   if (src.manifest) {
-    if (!project_by_manifest(src, target, tkeys, target_kv_indexed, &out)) return out;
+    // The target above has unique keys and positional ids. Equal ordered keys
+    // prove the same for the source without building a second hash table.
+    const auto& objects = src.manifest->objects;
+    const bool aligned = objects.size() == N && N && sw.keep.size() == N && arrays_sized(sw, N, &bad) &&
+                         (src.manifest == &target ||
+                          std::equal(objects.begin(), objects.end(), target.objects.begin(),
+                                     [](const auto& a, const auto& b) {
+                                       return a.id == b.id && key_of(a) == key_of(b);
+                                     }));
+    if (aligned) {
+      out.source = ProjectionSource::own;
+      out.wp = sw;
+      out.per_id_adopted = true;
+    } else if (!project_by_manifest(src, target, tkeys, target_kv_indexed, &out)) {
+      return out;
+    }
   } else if (sw.keep.size() == N && N > 0 && arrays_sized(sw, N, &bad) &&
              compute_plan_layout_hash(target, sw, src.shape, src.phase, src.hashed_classes_mask, src.kv_indexed) ==
                  src.layout_hash) {

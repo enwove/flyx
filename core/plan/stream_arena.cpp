@@ -91,9 +91,10 @@ std::vector<int> compute_expert_slab_ranks(const ResourceManifest& m, const Walk
     }
   }
   for (auto& [tkey, oids] : tier_order) {
-    std::sort(oids.begin(), oids.end(), [&](int a, int b) {
+    auto before = [&](int a, int b) {
       return expert_sort_key(m.objects[size_t(a)]) < expert_sort_key(m.objects[size_t(b)]);
-    });
+    };
+    if (!std::is_sorted(oids.begin(), oids.end(), before)) std::sort(oids.begin(), oids.end(), before);
     for (size_t idx = 0; idx < oids.size(); ++idx) slab_rank[size_t(oids[idx])] = int(idx);
   }
   return slab_rank;
@@ -162,10 +163,8 @@ void count_legacy_vmm_granules(const ResourceManifest& m, const WalkPlan& wp, co
   }
 }
 
-}  // namespace
-
-StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,
-                                  const StreamArenaOptions& options) {
+StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,
+                                  const StreamArenaOptions& options, bool emit) {
   if (!walk.valid) return fail_plan(std::string("walk is invalid: ") + (walk.error ? walk.error : "unknown"));
   if (wp.keep.size() != m.objects.size()) return fail_plan("WalkPlan::keep size does not match manifest objects");
   if (walk.steps.size() != m.steps.size()) return fail_plan("WalkResult::steps size does not match manifest steps");
@@ -179,10 +178,12 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   plan.include_workspace = pack_workspace;
   plan.include_lent = options.include_lent;
   const int n_steps = int(walk.steps.size());
-  plan.step_pull_copies.resize(size_t(n_steps));
-  plan.step_workspace_offsets.assign(size_t(n_steps), ~uint64_t(0));
+  if (emit) {
+    plan.step_pull_copies.resize(size_t(n_steps));
+    plan.step_workspace_offsets.assign(size_t(n_steps), ~uint64_t(0));
+  }
 
-  if (options.compute_legacy_vmm) {
+  if (emit && options.compute_legacy_vmm) {
     count_legacy_vmm_granules(m, wp, walk, options.legacy_vmm_granule_bytes, options.object_kind_mask,
                               &plan.legacy_vmm_mapped_granules, &plan.legacy_vmm_unmapped_granules);
   }
@@ -324,9 +325,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   std::map<CoalesceBucketKey, std::vector<int>> expert_buckets;
   std::vector<uint8_t> grouped(plan.lifetimes.size(), 0);
 
-  if (options.coalesce_adjacent_experts) {
-    const std::vector<int> slab_rank = compute_expert_slab_ranks(m, wp);
-
+  if (options.coalesce_adjacent_experts && !plan.lifetimes.empty()) {
     for (const StreamLifetime& lt : plan.lifetimes) {
       const ResourceObject& obj = m.objects[size_t(lt.object)];
       if (is_coalescable_expert(obj, lt)) {
@@ -335,12 +334,14 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         grouped[size_t(lt.id)] = 1;
       }
     }
+    // Decode with mapped expert reads has no expert slab to pack.
+    const auto slab_rank = expert_buckets.empty() ? std::vector<int>{} : compute_expert_slab_ranks(m, wp);
     for (auto& [bkey, ids] : expert_buckets) {
-      std::sort(ids.begin(), ids.end(), [&](int a, int b) {
-        const ResourceObject& oa = m.objects[size_t(plan.lifetimes[size_t(a)].object)];
-        const ResourceObject& ob = m.objects[size_t(plan.lifetimes[size_t(b)].object)];
-        return expert_sort_key(oa) < expert_sort_key(ob);
-      });
+      auto before = [&](int a, int b) {
+        return slab_rank[size_t(plan.lifetimes[size_t(a)].object)] <
+               slab_rank[size_t(plan.lifetimes[size_t(b)].object)];
+      };
+      if (!std::is_sorted(ids.begin(), ids.end(), before)) std::sort(ids.begin(), ids.end(), before);
       size_t i = 0;
       while (i < ids.size()) {
         AllocationBlock blk;
@@ -616,7 +617,11 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     const uint64_t end_size = pack_order(/*duration_primary=*/false, /*avoid_wb_overlap=*/false, 0, &off_size, wb_ptr_size);
     const uint64_t end_dur = pack_order(/*duration_primary=*/true, /*avoid_wb_overlap=*/false, 0, &off_dur, wb_ptr_dur);
     const uint64_t cap_end = std::min(end_size, end_dur);
-    std::vector<uint64_t> best_off = (end_dur < end_size) ? off_dur : off_size;
+    if (!emit && !options.optimize_wb_overlap) {
+      plan.arena_bytes = align_up(cap_end, align);
+      return plan;
+    }
+    std::vector<uint64_t> best_off = (end_dur < end_size) ? std::move(off_dur) : std::move(off_size);
     size_t best_wb_ov = (end_dur < end_size) ? wb_ov_dur : wb_ov_size;
     max_end = cap_end;
 
@@ -638,6 +643,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   }
 
   plan.arena_bytes = align_up(max_end, align);
+  if (!emit) return plan;
 
   // ---- 5. Propagate offsets to member lifetimes (back-to-back inside coalesced/contiguous blocks) and emit copies
   for (const AllocationBlock& blk : blocks) {
@@ -710,6 +716,19 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   for (auto& cs : plan.step_pull_copies) sort_copies(cs);
 
   return plan;
+}
+
+}  // namespace
+
+StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,
+                                  const StreamArenaOptions& options) {
+  return pack_stream_arena(m, wp, walk, options, true);
+}
+
+StreamArenaSize measure_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,
+                                     const StreamArenaOptions& options) {
+  const auto p = pack_stream_arena(m, wp, walk, options, false);
+  return {p.valid, p.arena_bytes, p.peak_streamed_bytes, p.peak_transient_bytes};
 }
 
 bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk,

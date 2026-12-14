@@ -827,6 +827,100 @@ void test_unfrozen_limits_priced_not_cached() {
 }
 
 // A short prompt stays at decode layout: the plan carries its manifest, request and walk contract, priced like any other.
+void test_short_active_layout() {
+  Rig rig(0, 2);
+  auto& req = rig.req;
+  interfaces::ModuleNode tree;
+  interfaces::SessionBinding session;
+  session.session_id = kSession;
+  session.context_cap = kMaxCtx;
+  auto bound = interfaces::bind_model_tree(tree, session);
+  req.bound_model = &bound;
+  req.reusable_tree_manifest = true;
+  UnifiedPlanner planner;
+  const auto prev = planner.solve_decode_layout(req, req.work.post_ctx());
+  check(prev.ok && prev.manifest, "the initial decode layout fits");
+  if (!prev.ok || !prev.manifest) return;
+  req.state.active_phase = 1;
+  req.state.active_layout_hash = prev.layout_hash;
+  req.state.active_kv_indexed = prev.kv_indexed;
+  req.state.prev_decode_resident_keys = prev.resident_keys;
+  auto owns_kv = [](const UnifiedPlan& p, uint64_t session_id) {
+    int states = 0;
+    if (!p.ok || !p.manifest || p.manifest_req.session_id != session_id) return false;
+    for (const auto& o : p.manifest->objects) {
+      if (o.kind != ObjectKind::kv_exact) continue;
+      ++states;
+      if (o.session_id != session_id ||
+          o.key != interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, session_id)) return false;
+    }
+    return states == 2;
+  };
+  const auto misses = planner.decode_layout_cache_misses();
+  const auto hits = planner.decode_layout_cache_hits();
+  const size_t builds = rig.built.size();
+  req.work.session_id = ++bound.session.session_id;
+  const auto p = planner.plan(req);
+  check(owns_kv(p, kSession + 1) && owns_kv(prev, kSession), "short prefill keeps both sessions' KV identities");
+  check(planner.decode_layout_cache_misses() == misses && planner.decode_layout_cache_hits() == hits &&
+            rig.built.size() == builds + 1 && rig.built.back().phase == ManifestPhase::prefill,
+        "a new session can borrow active placement without rebuilding or solving decode");
+  UnifiedPlanner fresh;
+  auto independent = req;
+  independent.reusable_tree_manifest = false;
+  independent.build_manifest = model_manifest;
+  const auto rebuilt = fresh.plan(independent);
+  check(rebuilt.ok && rebuilt.resident_keys == p.resident_keys && rebuilt.walk_plan.keep == p.walk_plan.keep &&
+            rebuilt.layout_hash == p.layout_hash && rebuilt.move_to_decode_ms == p.move_to_decode_ms,
+        "borrowing a placement preserves the new session's full rebuild and return cost");
+  const auto again = planner.plan(req);
+  check(again.cache_hit && owns_kv(again, kSession + 1) && again.layout_hash == p.layout_hash &&
+            again.resident_keys == p.resident_keys && planner.decode_layout_cache_misses() == misses &&
+            rig.built.size() == builds + 1,
+        "replaying the same short prefill retains its rebound layout without another decode solve");
+  req.work.is_decode_round = true;
+  const auto round = planner.plan(req);
+  check(owns_kv(round, kSession + 1) && owns_kv(prev, kSession) &&
+            planner.decode_layout_cache_misses() == misses + 1,
+        "the first actual round solves with current session inputs");
+  req.state.active_layout_hash = round.layout_hash;
+  req.state.prev_decode_resident_keys = round.resident_keys;
+  req.state.active_kv_indexed = round.kv_indexed;
+  req.work.is_decode_round = false;
+  req.work.pos_begin = bound.session.pos_begin = 4096;
+  const auto next = planner.plan(req);
+  check(owns_kv(next, kSession + 1) && planner.decode_layout_cache_misses() == misses + 2,
+        "crossing the KV bucket invalidates the borrowed placement");
+}
+
+void test_noncanonical_session_key_rebuilt() {
+  Rig rig(0, 2);
+  auto& req = rig.req;
+  interfaces::ModuleNode tree;
+  interfaces::SessionBinding session;
+  session.session_id = kSession;
+  session.context_cap = kMaxCtx;
+  auto bound = interfaces::bind_model_tree(tree, session);
+  req.bound_model = &bound;
+  req.reusable_tree_manifest = true;
+  req.build_manifest = [](const ManifestRequest& mr) {
+    auto m = model_manifest(mr);
+    for (auto& o : m.objects)
+      if (o.kind == ObjectKind::kv_exact) o.key ^= 0xf00d;
+    return m;
+  };
+  UnifiedPlanner planner;
+  const auto first = planner.solve_decode_layout(req, req.work.post_ctx());
+  req.state.active_phase = 1;
+  req.state.active_layout_hash = first.layout_hash;
+  req.state.active_kv_indexed = first.kv_indexed;
+  req.state.prev_decode_resident_keys = first.resident_keys;
+  req.work.session_id = ++bound.session.session_id;
+  const auto second = planner.plan(req);
+  check(first.ok && second.ok && planner.decode_layout_cache_misses() == 2,
+        "private keys from a custom builder require a new session solve");
+}
+
 void test_stay_carries_manifest() {
   Rig rig(512, 200);
   UnifiedPlanner planner;
@@ -1354,7 +1448,7 @@ void test_prefill_policy_depth_domains() {
   // The production-default depth probe: the flip fixture with no explicit shapes (the planner's own candidates). The
   // first search is the explicit {1} x {2} one (depth 1, 5.5 ms pass, 1.5 ms exposed); the probe re-solves its shape
   // at depth 2 jointly with residency and wins at the oracle's 4 ms. Explicit {1} x {2}, a finite walk budget and a
-  // changed seed cap never probe.
+  // disabled depth proposal never probe.
   auto auto_req = [&](uint64_t device_bytes, const PrefillSearchPolicy& pol) {
     PlanRequest rq = make_custom_req(flip_manifest, flip_work, device_bytes, pol);
     rq.candidate_shapes.clear();
@@ -1363,6 +1457,11 @@ void test_prefill_policy_depth_domains() {
   UnifiedPlanner ad_planner;
   const UnifiedPlan ad = ad_planner.plan(auto_req(4 * kMiB, PrefillSearchPolicy{}));
   const UnifiedPlan ax = UnifiedPlanner().plan(auto_req(4 * kMiB, production));
+  auto startup = auto_req(4 * kMiB, PrefillSearchPolicy{});
+  startup.state.weights_on_disk = true;
+  const UnifiedPlan cold = UnifiedPlanner().plan(startup);
+  check(cold.ok && cold.prefill_depth_probe_walks == 0 && cold.walk_plan.pull_ahead == 1,
+        "initial disk placement reserves the base ring until a real request supplies the work");
   check(ad.ok && ax.ok, "the flip fixture plans automatically (errors: " + ad.error + " / " + ax.error + ")");
   if (ad.ok && ax.ok) {
     check(ax.prefill_depth_probe_pull == 0 && ax.prefill_depth_probe_walks == 0 && !ax.prefill_depth_probe_won,
@@ -1407,9 +1506,9 @@ void test_prefill_policy_depth_domains() {
             near(af.total_cost_ms, ax.total_cost_ms),
         "a finite walk budget never probes: the explicit production search, walk for walk");
   PrefillSearchPolicy seeded;
-  seeded.max_seed_walks = 120;
+  seeded.allow_depth_proposal = false;
   const UnifiedPlan as = UnifiedPlanner().plan(auto_req(4 * kMiB, seeded));
-  check(as.ok && as.prefill_depth_probe_pull == 0, "a changed seed cap never probes");
+  check(as.ok && as.prefill_depth_probe_pull == 0, "disabling the depth proposal never probes");
   // Ample device memory: both weights resident (or the stay-at-home exit), nothing to hide: no probe, no extra walk.
   const UnifiedPlan bd = UnifiedPlanner().plan(auto_req(64 * kMiB, PrefillSearchPolicy{}));
   const UnifiedPlan bx = UnifiedPlanner().plan(auto_req(64 * kMiB, production));
@@ -1797,7 +1896,7 @@ void test_prefill_policy_walk_budget_exact_and_cut() {
 }
 
 // Cross-batch sharing: with one walk for the whole call, the first automatic batch (multi-pass quotes) cannot
-// complete a candidate, the ranked retry and the min_shape_rows rounds are attempted past the spent budget and
+// complete a candidate, any remaining widths
 // spend nothing -- a zero remainder is never passed on as unlimited -- and the stay fallback's own walks stay
 // out of the solver statistics. The returned stay plan keeps the truncation and claims no solver exactness.
 void test_prefill_policy_shared_budget_across_batches() {
@@ -1807,7 +1906,7 @@ void test_prefill_policy_shared_budget_across_batches() {
   const UnifiedPlan p = planner.plan(rig.req);
   check(p.ok, "the budget-1 automatic plan still returns (the stay fallback, whose walks are not counted)");
   check(p.prefill_solver_walks_evaluated == 1,
-        "one shared walk across first, ranked-retry and min_shape_rows batches");
+        "one shared walk across every automatic width");
   check(p.prefill_solver_budget_exhausted && !p.prefill_solver_exact,
         "attempted batches past the spent budget: truncated, and no proof is claimed");
 }
@@ -1841,7 +1940,7 @@ void test_prefill_policy_truncated_failure_not_proven() {
 
 // The wide cache keys the whole supplied policy: the same request hits (spending no solver walks this call),
 // while a changed walk budget -- even one funding exactly the same traversal -- a changed depth domain, or a
-// changed seed cap each miss and re-solve. An automatic top-shape plan is trimmed, so it never claims solver
+// disabled depth proposal each miss and re-solve. An automatic top-shape plan is trimmed, so it never claims solver
 // exactness over the full shape domain.
 void test_prefill_policy_wide_cache_keys() {
   Rig rig(0, 3000);
@@ -1897,9 +1996,9 @@ void test_prefill_policy_wide_cache_keys() {
   const UnifiedPlan p5 = planner.plan(rig.req);
   check(p5.ok && p5.cache_hit && planner.wide_cache_hits() == 2, "the same depth policy hits again");
 
-  rig.req.prefill_policy.max_seed_walks = 120;
+  rig.req.prefill_policy.allow_depth_proposal = false;
   const UnifiedPlan p6 = planner.plan(rig.req);
-  check(p6.ok && !p6.cache_hit && planner.wide_cache_hits() == 2, "a changed seed cap misses");
+  check(p6.ok && !p6.cache_hit && planner.wide_cache_hits() == 2, "disabling the depth proposal misses");
 }
 
 // Tier 0 (Disk) cold load: when RuntimeStateSnapshot::weights_on_disk is true, every weight object is priced as
@@ -2100,6 +2199,8 @@ int main(int argc, char**) {
   test_wide_cache_keys_host_facts();
   test_wide_cache_checks_every_pass();
   test_unfrozen_limits_priced_not_cached();
+  test_short_active_layout();
+  test_noncanonical_session_key_rebuilt();
   test_stay_carries_manifest();
   test_stay_trim_pinned_limit();
   test_manual_moves_off_with_manifest();

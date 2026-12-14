@@ -64,6 +64,9 @@ struct AllocateRequest {
   // Optional extra ceiling on the published plan's device_budget_bytes (0 = unset; e.g. steady decode device budget
   // at load time so speculative high-zone retention never overshoots committed session VRAM).
   uint64_t device_budget_ceiling_bytes = 0;
+  // Only the bound shape changes between passes. All decisions belong to the original immutable solve.
+  std::optional<plan::HandPlanShape> pass_shape;
+  const plan::HandPlanShape& shape() const { return pass_shape ? *pass_shape : plan->shape; }
 };
 
 // How a prepare() that did not succeed left the backend.
@@ -129,6 +132,9 @@ class PlanAllocator {
   // the session's pinned and other-phase off-GPU keys (the HostTierFacts prepare projects a pass with) by value, for a
   // prompt's solve; otherwise they are left empty, never copied (a decode round).
   void fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts = false) const;
+
+  void fill_decode_identity(plan::RuntimeStateSnapshot* st) const;
+  uint64_t last_decode_resident_hash() const { return last_decode_resident_hash_; }
 
   int active_phase() const { return active_phase_; }
   bool active_kv_indexed() const { return active_kv_indexed_; }
@@ -235,6 +241,7 @@ class PlanAllocator {
   std::vector<plan::LayerResidency2D> active_layers_;
   std::shared_ptr<const plan::ActiveWeightLayout> active_weights_;
   std::unordered_set<uint64_t> last_decode_resident_keys_;
+  uint64_t last_decode_resident_hash_ = 0;
 
   // Compile inputs owned by the allocator.
   std::unordered_set<uint64_t> session_pinned_keys_;

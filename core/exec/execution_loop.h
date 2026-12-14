@@ -52,6 +52,7 @@ struct LoopContext {
   plan::EstimateWorkForStepFn estimate_step_work;
   const plan::HandPlan* hand_plan_override = nullptr;
   std::string model_name;
+  bool reusable_tree_manifest = false;
 };
 
 // The single producer of a RuntimeStateSnapshot: the engine-owned facts (ctx.snapshot_state: budgets, masks, session
@@ -116,10 +117,10 @@ class UnifiedExecutionLoop {
   PreparedStep prepare_step(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits = {},
                             PrefillPreview* preview = nullptr);
 
-  // Stage 3 only: reuse a previously solved UnifiedPlan (e.g. subsequent chunks of an already-planned multi-pass
-  // prefill), compiling walk/StreamArena for `work`'s exact chunk width and `pos_begin` without re-solving shapes.
-  // The result's plan.cache_hit is false (no planner ran); a projection over its pass's budget comes back rejected.
-  PreparedStep prepare_with_plan(const plan::WorkBatch& work, plan::UnifiedPlan fixed_plan);
+  // Bind an existing solve without copying its key sets or step lists.
+  PreparedExecution prepare_decode_launch(const plan::WorkBatch& work);
+  PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
+                                         const plan::PrefillPass& pass);
 
   // Read-only competitive Ski-Rental evaluation for mid-decode expert rebalancing under a preview ExpertHeatTable.
   // Never mutates planner caches, allocator active state, or backend residency.
@@ -152,9 +153,12 @@ class UnifiedExecutionLoop {
 
   uint64_t steps_planned() const { return steps_planned_; }
   uint64_t steady_fast_path_hits() const { return steady_fast_path_hits_; }
+  uint64_t borrowed_decode_launches() const { return borrowed_decode_launches_; }
   uint64_t metrics_ingested() const { return metrics_ingested_; }
 
  private:
+  PreparedStep prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
+                       PrefillPreview* preview, bool launch_only);
   LoopContext ctx_;
   interfaces::BoundModelTree bound_model_;
   DecodeCadenceController decode_cadence_;
@@ -162,6 +166,7 @@ class UnifiedExecutionLoop {
   bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
   uint64_t steps_planned_ = 0;
   uint64_t steady_fast_path_hits_ = 0;
+  uint64_t borrowed_decode_launches_ = 0;
   uint64_t metrics_ingested_ = 0;
 };
 

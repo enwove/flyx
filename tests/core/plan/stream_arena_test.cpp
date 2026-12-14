@@ -119,6 +119,14 @@ void test_looped_lifetimes_and_alignment() {
       plan::StreamArenaOptions aopt;
       aopt.strategy = strat;
       const plan::StreamArenaPlan ap = plan::plan_stream_arena(gen.manifest, wp, wr, aopt);
+      auto pricing = aopt;
+      pricing.optimize_wb_overlap = false;
+      const auto sized_plan = plan::plan_stream_arena(gen.manifest, wp, wr, pricing);
+      const auto size = plan::measure_stream_arena(gen.manifest, wp, wr, pricing);
+      check(size.valid == sized_plan.valid && size.arena_bytes == sized_plan.arena_bytes &&
+                size.peak_streamed_bytes == sized_plan.peak_streamed_bytes &&
+                size.peak_transient_bytes == sized_plan.peak_transient_bytes,
+            "pricing and executable arena have identical capacity");
       std::string err;
       const bool valid = ap.valid && plan::validate_stream_arena(gen.manifest, wp, wr, ap, &err);
       check(valid,

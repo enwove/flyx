@@ -253,10 +253,13 @@ void test_narrow_first_pass_binds_once() {
   sched.epoch = f.alloc.epoch();
   CHECK(sched.serves(100, f.alloc.epoch()));
   CHECK(sched.next(&p) && p.pos == 100);
-  const PreparedStep second =
-      f.loop.prepare_with_plan(f.prompt(100, 100 + p.rows), project_prefill_pass(prep.plan, p));
-  CHECK(second.ok && second.bound_shape.rows == p.rows);
-  CHECK(!second.passes.has_value());
+  const auto* storage = prep.plan.walk_plan.keep.data();
+  const auto calls = f.mock.calls;
+  CHECK(!f.loop.prepare_prefill_pass(f.prompt(101, 101 + p.rows), prep.plan, p).ok);
+  CHECK(f.mock.calls == calls);
+  const auto second = f.loop.prepare_prefill_pass(f.prompt(100, 100 + p.rows), prep.plan, p);
+  CHECK(second.ok && second.shape.rows == p.rows);
+  CHECK(prep.plan.walk_plan.keep.data() == storage && prep.plan.shape.rows == 6000);
 
   // Without the pass list the same solve binds its own shape: the old flow then published the narrowed pass again.
   Fixture g;

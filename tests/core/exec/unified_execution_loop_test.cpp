@@ -351,12 +351,11 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   lctx.speeds = &speeds;
   lctx.feedback_queue = &feedback_q;
   lctx.model_name = "synthetic_moe";
+  uint64_t device_bytes = 1900ull << 20;
   lctx.snapshot_state = [&](const WorkBatch&) {
     RuntimeStateSnapshot st;
-    st.active_phase = allocator.active_phase();
-    st.active_layout_hash = allocator.active_layout_hash();
-    st.current_layers = allocator.active_layers();
-    st.budgets.device_bytes = 1900ull << 20;
+    // As in the engine, the allocator alone supplies the active layout.
+    st.budgets.device_bytes = device_bytes;
     st.budgets.pinned_bytes = 4096ull << 20;
     st.budgets.ram_bytes = 8192ull << 20;
     st.max_prefill_rows = 8192;
@@ -445,6 +444,33 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   CHECK(loop.steady_fast_path_hits() >= 9);
   CHECK(allocator.fast_path_skips() >= 9);
   CHECK(mock_bm.set_plan_calls == 2);  // exactly 1 prefill publish + 1 return-to-decode layout publish!
+  WorkBatch dec = init;
+  dec.is_decode_round = true;
+  dec.rows = 1;
+  dec.pos_begin = 4106;
+  CHECK(allocator.last_decode_resident_hash() == flyx::plan::resident_key_hash(allocator.last_decode_resident_keys()));
+  const auto launch = loop.prepare_decode_launch(dec);
+  CHECK(launch.ok && launch.already_active && launch.phase == 1);
+  CHECK(loop.borrowed_decode_launches() == 1);
+  CHECK(mock_bm.set_plan_calls == 2);
+
+  planner.clear_cache();
+  CHECK(loop.prepare_decode_launch(dec).ok);
+  CHECK(loop.borrowed_decode_launches() == 1);
+  dec.pos_begin = 8192;
+  CHECK(loop.prepare_decode_launch(dec).ok);
+  CHECK(loop.borrowed_decode_launches() == 1);
+  const auto misses = planner.decode_layout_cache_misses();
+  --device_bytes;
+  CHECK(loop.prepare_decode_launch(dec).ok);
+  CHECK(planner.decode_layout_cache_misses() == misses + 1);
+  CHECK(loop.borrowed_decode_launches() == 1);
+  allocator.invalidate();
+  const auto publishes = mock_bm.set_plan_calls;
+  CHECK(loop.prepare_decode_launch(dec).ok && mock_bm.set_plan_calls == publishes + 1);
+  CHECK(loop.borrowed_decode_launches() == 1);
+  allocator.clear();
+  CHECK(allocator.last_decode_resident_hash() == 0);
   CHECK(feedback_q.pending() >= 1);    // async feedback queued without mutating speeds mid-decode!
   CHECK(feedback_q.drain_into(&speeds) >= 1);
   CHECK(speeds.online_samples >= 1);   // async feedback queue refined HardwareSpeeds for next request!
@@ -2395,6 +2421,31 @@ void test_p2_unified_transition_and_huber_telemetry() {
   CHECK(sp.pcie_h2d_bytes_per_ms < h2d_before);
 }
 
+void test_uniform_expert_prefixes() {
+  auto layer = [](std::vector<double> gain) {
+    KnapsackGroup g;
+    g.is_moe = true;
+    g.object_ids = {0, 1, 2};
+    g.object_bytes = {512, 512, 512};
+    g.full_gain_curve = gain;
+    for (int m = 0; m <= 3; ++m) g.choices.push_back({m, uint64_t(m) * 512, gain[size_t(m)]});
+    return g;
+  };
+  std::vector<KnapsackGroup> groups{layer({0, 6, 10, 11}), layer({0, 5, 9, 12})};
+  // Keep the coarse choices unchanged and omit the optional polish curve to force the general recurrence.
+  auto reference = groups;
+  for (auto& g : reference) g.full_gain_curve.clear();
+  for (uint64_t bytes = 1; bytes <= 4096; bytes += 1) {
+    const auto a = solve_steady_knapsack_dp(groups, bytes);
+    const auto b = solve_steady_knapsack_dp(reference, bytes);
+    CHECK(a.chosen_prefix == b.chosen_prefix && a.dp_curve_ms == b.dp_curve_ms);
+    CHECK(a.total_gain_ms == b.dp_curve_ms.back());
+    CHECK(a.shadow_price_ms_per_byte(512) == b.shadow_price_ms_per_byte(512));
+  }
+  const auto tie = solve_steady_knapsack_dp(groups, 1536);
+  CHECK(tie.chosen_prefix[0] == 2 && tie.chosen_prefix[1] == 1);
+}
+
 void test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price() {
   // 1. Non-convex Gather cliff polarization:
   //    2 identical MoE layers (16 experts x 16 MiB = 256 MiB each, uniform routing) under 256 MiB budget.
@@ -2652,6 +2703,34 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   const RebalanceEval ev_go = evaluate_mid_decode_rebalance(
       cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
   CHECK(ev_go.worth_swapping);
+
+  // The engine supplies budgets only. A preview must read resident experts from the allocator,
+  // even immediately after a launch that needed only its identity.
+  SyntheticModel model;
+  PlanAllocator allocator;
+  MockBackendState backend{};
+  flyx_backend_api api{};
+  api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  api.struct_size = sizeof(api);
+  api.set_resource_plan = mock_set_resource_plan;
+  LoopContext ctx;
+  ctx.model = &model;
+  ctx.allocator = &allocator;
+  ctx.planner = &planner;
+  ctx.api = &api;
+  ctx.bmodel = reinterpret_cast<flyx_bmodel*>(&backend);
+  ctx.speeds = &sp;
+  ctx.expert_heat = &heat_prompt;
+  ctx.build_manifest = build_moe;
+  ctx.snapshot_state = [&](const WorkBatch&) { return req_cur.state; };
+  UnifiedExecutionLoop loop;
+  loop.bind(ctx, {});
+  CHECK(loop.prepare_decode_launch(req_cur.work).ok);
+  CHECK(loop.prepare_decode_launch(req_cur.work).already_active);
+  const auto swap = loop.evaluate_mid_decode_rebalance(req_cur.work, preview, 100.0, 200.0);
+  CHECK(swap.added_experts == 8 && swap.evicted_experts == 8);
+  CHECK(swap.worth_swapping);
+  CHECK(backend.set_plan_calls == 1);
 }
 
 constexpr uint32_t kR4WeightClasses =
@@ -3565,6 +3644,7 @@ int main() {
   test_a3_decode_sampling_cadence();
   test_p2_cold_roofline_multistrategy_and_gate4();
   test_p2_unified_transition_and_huber_telemetry();
+  test_uniform_expert_prefixes();
   test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price();
   test_p3_drafter_weights_dynamic_2d_offload();
   test_p4c_active_decode_heat_and_ski_rental();

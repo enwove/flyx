@@ -111,11 +111,11 @@ bool solved_pass_shape(const plan::UnifiedPlan& p, const interfaces::ManifestReq
 // walk plan and manifest and changes only its shape.  The explicit origin is part of it: a manual plan and an
 // automatic twin with identical content project differently (moves_off completion), so the compile cache must
 // never serve one's bound walk for the other.
-uint64_t source_signature(const plan::UnifiedPlan& p) {
+uint64_t source_signature(const plan::UnifiedPlan& p, const plan::HandPlanShape& shape) {
   uint64_t h = mix(0x51ed27cbe1f00d5ull, p.walk_plan.keep.size());
   h = mix(h, uint64_t(p.manual_origin ? 1 : 0));
-  h = mix(h, uint64_t(uint32_t(p.shape.rows)) | (uint64_t(uint32_t(p.shape.pass_rows)) << 32));
-  h = mix(h, uint64_t(uint32_t(p.shape.sub_rows)) | (uint64_t(p.shape.order) << 32));
+  h = mix(h, uint64_t(uint32_t(shape.rows)) | (uint64_t(uint32_t(shape.pass_rows)) << 32));
+  h = mix(h, uint64_t(uint32_t(shape.sub_rows)) | (uint64_t(shape.order) << 32));
   if (p.manifest) {
     const interfaces::ManifestRequest& r = p.manifest_req;
     h = mix(h, 1 + p.manifest->objects.size());
@@ -132,14 +132,15 @@ uint64_t source_signature(const plan::UnifiedPlan& p) {
 }
 
 interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::UnifiedPlan& p) {
+  const auto& shape = req.shape();
   const bool decode = p.phase == 1;
-  const int pass_rows = (p.shape.pass_rows > 0 && p.shape.pass_rows < p.shape.rows) ? p.shape.pass_rows : p.shape.rows;
-  const int sub_rows = (p.shape.order == interfaces::ManifestOrder::layer_by_layer && p.shape.sub_rows > 0 &&
-                        p.shape.sub_rows < pass_rows)
-                           ? p.shape.sub_rows
+  const int pass_rows = (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;
+  const int sub_rows = (shape.order == interfaces::ManifestOrder::layer_by_layer && shape.sub_rows > 0 &&
+                        shape.sub_rows < pass_rows)
+                           ? shape.sub_rows
                            : 0;
   const int rows = decode ? 1 : pass_rows;
-  const interfaces::ManifestOrder order = decode ? interfaces::ManifestOrder::pass_by_pass : p.shape.order;
+  const interfaces::ManifestOrder order = decode ? interfaces::ManifestOrder::pass_by_pass : shape.order;
   const int sub = decode ? 0 : sub_rows;
   const int64_t pos0 = std::max<int64_t>(req.work.pos_begin, 0);
   const int64_t ctx = std::max<int64_t>(req.work.max_ctx, pos0 + std::max(req.work.rows, 1));
@@ -222,7 +223,7 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
   CompileKey k;
   k.bm = req.bmodel;
   k.layout_hash = p.layout_hash;
-  k.source_sig = source_signature(p);
+  k.source_sig = source_signature(p, req.shape());
   k.phase = mr.phase;
   k.order = mr.order;
   k.rows = mr.rows;
@@ -278,6 +279,7 @@ void PlanAllocator::clear() {
   invalidate();
   kv_geometries_.clear();
   last_decode_resident_keys_.clear();
+  last_decode_resident_hash_ = 0;
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
@@ -323,6 +325,14 @@ void PlanAllocator::seed_bound_weights(const interfaces::ResourceManifest& manif
   }
 }
 
+void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st) const {
+  st->active_phase = active_phase_;
+  st->active_kv_indexed = active_kv_indexed_;
+  st->active_layout_hash = active_layout_hash_;
+  st->host_tiers_fixed = has_fixed_host_tiers_;
+  st->single_copy_experts = single_copy_experts_;
+}
+
 void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts) const {
   if (!st) return;
   // Copies, not pointers: a publish swaps these sets (prepare's commit), so a snapshot that pointed at them would see
@@ -334,12 +344,8 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
     st->session_pinned_keys.clear();
     st->other_phase_off_gpu_keys.clear();
   }
-  st->active_phase = active_phase_;
-  st->active_kv_indexed = active_kv_indexed_;
-  st->active_layout_hash = active_layout_hash_;
+  fill_decode_identity(st);
   st->current_layers = active_layers_;
-  st->host_tiers_fixed = has_fixed_host_tiers_;
-  st->single_copy_experts = single_copy_experts_;
   if (has_fixed_host_tiers_) {
     st->fixed_host_pageable_keys = host_pageable_keys_;
   } else {
@@ -386,7 +392,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   const plan::UnifiedPlan& p = *req.plan;
   out.phase = p.phase;
   out.layout_hash = p.layout_hash;
-  out.shape = p.shape;
+  out.shape = req.shape();
 
   // Backend without set_resource_plan: a logical no-op (nothing is bound, so nothing becomes known).
   if (!req.api || !req.bmodel || !flyx_backend_has_resource_plan(req.api)) {
@@ -402,7 +408,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // A prefill pass's budgets move with other sessions between passes: its bound peaks are checked again (one query a
   // pass). A decode round's never are: the steady fast path makes no query.
   if (!req.seed_only && matches_active(ckey)) {
-    if (active_recheck_ && !check_live_budget(req, p.shape, active_peaks_, &out)) return out;
+    if (active_recheck_ && !check_live_budget(req, req.shape(), active_peaks_, &out)) return out;
     ++fast_path_skips_;
     out.ok = true;
     out.already_active = true;
@@ -451,7 +457,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     src.walk_plan = &p.walk_plan;
     src.manifest = p.manifest.get();
     src.layout_hash = p.layout_hash;
-    src.shape = p.shape;
+    src.shape = req.shape();
     src.hashed_classes_mask = req.active_classes_mask;
     src.kv_indexed = p.kv_indexed;
     src.resident_keys = &p.resident_keys;
@@ -530,7 +536,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     compiled.retiered = proj.retiered;
     compiled.source = proj.source;
     compiled.missing = proj.missing;
-    compiled.pass_shape = p.shape;
+    compiled.pass_shape = req.shape();
     // A walk plan or shape the planner did not hash is named by its own layout.
     compiled.layout_hash =
         planners_layout ? p.layout_hash
@@ -670,7 +676,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   }
 
   // Commit (no allocation below).
-  if (sets_last_decode) last_decode_resident_keys_.swap(next_last_decode);
+  if (sets_last_decode) {
+    last_decode_resident_keys_.swap(next_last_decode);
+    last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
+  }
   if (!req.seed_only) {
     session_pinned_keys_.swap(next_pinned);
     host_pageable_keys_.swap(next_pageable);

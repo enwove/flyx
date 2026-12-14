@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/residency_solver.h"
+#include "core/plan/prefill_equations.h"
 
 #include <algorithm>
 #include <cmath>
@@ -123,9 +124,7 @@ uint64_t private_ram_of(const WalkResult& wr) { return wr.host_peak_bytes + wr.p
 // each pass against its own shape's budgets: peaks are the largest pass's, shortfalls the worst pass's, device room the
 // tightest bounded pass's.
 struct CandidateMeasure {
-  bool from_quote = false;
   bool walked = false;  // peaks are whole: the walk is valid (one walk) / every pass walked (quote)
-  bool usable = false;  // may be weighed by a repair: the walk priced (one walk) / walked (quote; time_gain decides)
   bool priced = false;  // keys hold a price: the walk priced (one walk) / the quote feasible
   PrefillQuoteKeys keys;  // better_keys order: time (move-in and return home once each), traffic, RAM, held, pinned
   bool device_fits = true;
@@ -145,7 +144,6 @@ struct CandidateMeasure {
 CandidateMeasure measure_walk(const WalkResult& wr, const PassTiming& t, const PrefillBudgets& b) {
   CandidateMeasure c;
   c.walked = wr.valid;
-  c.usable = wr.valid && t.valid;
   c.priced = t.valid;
   c.keys = keys_of(t, wr);
   c.held_vram_bytes = held_vram_of(wr);
@@ -165,9 +163,7 @@ CandidateMeasure measure_walk(const WalkResult& wr, const PassTiming& t, const P
 
 CandidateMeasure measure_quote(const PrefillQuote& q, const PrefillPricing& pricing) {
   CandidateMeasure c;
-  c.from_quote = true;
   c.walked = q.valid;
-  c.usable = q.valid;
   c.priced = q.feasible;
   c.keys = q.keys;
   c.device_fits = q.device_fits;
@@ -198,17 +194,6 @@ CandidateMeasure measure_quote(const PrefillQuote& q, const PrefillPricing& pric
   return c;
 }
 
-// The time a candidate saves over `cur`. The one-walk rule subtracts the two walks' totals as it always did (callers
-// gate cand.priced). A quote prices only feasible candidates: a priced one gains everything over an unpriced `cur`,
-// and an unpriced one gains nothing.
-constexpr double kUnpricedGainMs = 1e30;
-double time_gain(const CandidateMeasure& cur, const CandidateMeasure& cand) {
-  if (!cand.priced) return -kUnpricedGainMs;
-  if (!cand.from_quote) return cur.keys.total_ms - cand.keys.total_ms;
-  if (!cur.priced) return kUnpricedGainMs;
-  return cur.keys.total_ms - cand.keys.total_ms;
-}
-
 // a before b (better_keys): every comparison of candidates, ring depths and shapes.
 bool better_measure(const CandidateMeasure& a, const CandidateMeasure& b) {
   if (!a.priced) return false;
@@ -216,190 +201,23 @@ bool better_measure(const CandidateMeasure& a, const CandidateMeasure& b) {
   return better_keys(a.keys, b.keys);
 }
 
+// Each weight is charged once per disjoint run, including repeated visits to the same physical layer.
 struct ObjectMeta {
-  int id = -1;
-  uint64_t bytes = 0;
-  int pull_count = 0;      // number of distinct non-consecutive runs (pulls) when streamed
-  int first_use_step = -1; // earliest step using this object
-  int last_use_step = -1;
-  bool moves_off_other_phase = false;
-  std::vector<int> run_start_steps;
+  int last_use = -1;
+  std::vector<int> pulls;
 };
 
-struct EquivalenceClass {
-  ObjectKind kind = ObjectKind::dense_weights;
-  int owner_index = 0;
-  uint64_t bytes = 0;
-  int pull_count = 0;
-  int first_use_step = -1;
-  bool moves_off_other_phase = false;
-  std::vector<int> run_start_steps;
-  std::vector<int> object_ids;  // sorted ascending by part / id
-};
-
-std::vector<ObjectMeta> analyze_weight_objects(const ResourceManifest& m,
-                                               const std::vector<uint8_t>& moves_off_other) {
+std::vector<ObjectMeta> analyze_weight_objects(const ResourceManifest& m) {
   std::vector<ObjectMeta> meta(m.objects.size());
-  std::vector<std::vector<int>> use_steps(m.objects.size());
-  for (size_t s = 0; s < m.steps.size(); ++s) {
-    for (const StepUse& u : m.steps[s].uses) {
-      if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
-      auto& vec = use_steps[size_t(u.object)];
-      if (vec.empty() || vec.back() != int(s)) vec.push_back(int(s));
-    }
-  }
-  for (size_t i = 0; i < m.objects.size(); ++i) {
-    meta[i].id = int(i);
-    meta[i].bytes = m.objects[i].bytes;
-    meta[i].moves_off_other_phase = (i < moves_off_other.size() && moves_off_other[i] != 0);
-    const auto& steps = use_steps[i];
-    if (!steps.empty()) {
-      meta[i].first_use_step = steps.front();
-      meta[i].last_use_step = steps.back();
-      for (size_t k = 0; k < steps.size(); ++k) {
-        if (k == 0 || steps[k] != steps[k - 1] + 1) {
-          meta[i].run_start_steps.push_back(steps[k]);
-        }
-      }
-      meta[i].pull_count = int(meta[i].run_start_steps.size());
+  for (size_t step = 0; step < m.steps.size(); ++step) {
+    for (const auto& u : m.steps[step].uses) {
+      if (u.object < 0 || size_t(u.object) >= meta.size()) continue;
+      auto& w = meta[size_t(u.object)];
+      if (w.last_use < 0 || int(step) - w.last_use > 1) w.pulls.push_back(int(step));
+      w.last_use = int(step);
     }
   }
   return meta;
-}
-
-// Every field of every use walk() reads: step, slice, read span, access, write span, in-place read bytes.
-using UseSignature = std::vector<std::tuple<int, int, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t>>;
-
-// Every value of one weight object that walk(), price_walk_pass() and evaluate_residency() read, apart from identity
-// and position (id, part, key, name, prior heat, and the expert range, which decides how streamed neighbours coalesce
-// in the stream arena). Equal keys do not make members interchangeable: coalescing, and object order where arena
-// packing and the lane FIFOs break ties, can price two choices of r residents apart. So the member search enumerates
-// every subset of a class, and the class-count search (first r members in part order) is not exact (see
-// ResidencySolverResult::search_method). Each field takes one or two values across a layer's identical expert groups,
-// so they stay one class rather than thousands.
-struct WeightClassKey {
-  uint8_t kind = 0;
-  uint8_t owner_kind = 0;
-  int owner_index = 0;
-  uint64_t bytes = 0;
-  int slices = 1;
-  uint8_t persistent = 0;
-  uint64_t prior_host_valid_bytes = 0;
-  uint8_t moves_off_other_phase = 0;
-  uint8_t decode_resident = 0;        // priced as decode copy-back / tail preload when not resident in prefill
-  int8_t fixed_tier = -1;             // live host tier (0 pinned, 1 pageable); -1 while the solver picks tiers
-  uint8_t pinned_in_other_phase = 0;  // must-pin input of the tier split, read only while the solver picks tiers
-  uint8_t move_in_source = 0;         // where the valid copy starts (ResidencySolverInput::move_in_source)
-  int tail_run = -1;                  // run inside a mixed-size tail-preload bucket (see build_weight_classes)
-  UseSignature uses;
-
-  auto fields() const {
-    return std::tie(kind, owner_kind, owner_index, bytes, slices, persistent, prior_host_valid_bytes,
-                    moves_off_other_phase, decode_resident, fixed_tier, pinned_in_other_phase, move_in_source,
-                    tail_run, uses);
-  }
-  friend bool operator<(const WeightClassKey& a, const WeightClassKey& b) { return a.fields() < b.fields(); }
-  friend bool operator==(const WeightClassKey& a, const WeightClassKey& b) { return a.fields() == b.fields(); }
-};
-
-std::vector<EquivalenceClass> build_weight_classes(const ResourceManifest& m, const std::vector<ObjectMeta>& meta,
-                                                   const ResidencySolverInput& input) {
-  const size_t n = m.objects.size();
-  auto flag = [](const std::vector<uint8_t>& mask, size_t id) -> uint8_t {
-    return id < mask.size() && mask[id] != 0 ? 1 : 0;
-  };
-  const bool tiers_fixed = input.fixed_host_pageable.size() == n;
-  std::vector<std::optional<WeightClassKey>> keys(n);
-  for (const ResourceObject& o : m.objects) {
-    const size_t id = size_t(o.id);
-    if (!is_weight_object_kind(o.kind) || o.bytes == 0) continue;
-    if (flag(input.must_be_resident, id)) continue;  // always resident: nothing to search
-    if (meta[id].pull_count == 0) continue;          // unused weight object in this pass
-    WeightClassKey k;
-    k.kind = uint8_t(o.kind);
-    k.owner_kind = uint8_t(o.owner.kind);
-    k.owner_index = o.owner.index;
-    k.bytes = o.bytes;
-    k.slices = o.slices;
-    k.persistent = o.persistent ? 1 : 0;
-    k.prior_host_valid_bytes = o.prior_host_valid_bytes;
-    k.moves_off_other_phase = meta[id].moves_off_other_phase ? 1 : 0;
-    k.decode_resident = flag(input.decode_resident_in_other_phase, id);
-    k.fixed_tier = tiers_fixed ? int8_t(flag(input.fixed_host_pageable, id)) : int8_t(-1);
-    k.pinned_in_other_phase = tiers_fixed ? 0 : flag(input.pinned_in_other_phase, id);
-    k.move_in_source = id < input.move_in_source.size() ? input.move_in_source[id] : 0;
-    keys[id] = std::move(k);
-  }
-  for (size_t s = 0; s < m.steps.size(); ++s) {
-    for (const StepUse& u : m.steps[s].uses) {
-      if (u.object < 0 || size_t(u.object) >= n || !keys[size_t(u.object)]) continue;
-      keys[size_t(u.object)]->uses.push_back({int(s), u.slice, u.offset, u.bytes, uint8_t(u.access), u.write_bytes,
-                                              u.write_offset, u.read_in_place_bytes});
-    }
-  }
-  // price_walk_pass overlaps decode-only weights into idle VRAM first-fit, in (pageable, non-expert, last use step, id)
-  // order. Inside a bucket that mixes sizes, which members of a class stay streamed changes the size sequence
-  // first-fit sees, so members are exchangeable only along a run that no other bucket member interrupts in id order.
-  // The bucket ignores the tier while the solver picks tiers (a coarser bucket only splits more). Buckets of one size,
-  // such as a layer's equal expert groups, stay whole.
-  if (!input.decode_resident_in_other_phase.empty()) {
-    using TailBucket = std::tuple<uint8_t, int, int8_t>;  // (non-expert, last use step, fixed tier or -1)
-    std::map<TailBucket, std::vector<size_t>> buckets;    // ids ascending
-    for (size_t id = 0; id < n; ++id) {
-      if (!keys[id] || keys[id]->decode_resident == 0) continue;
-      const ObjectKind kind = m.objects[id].kind;
-      const uint8_t non_expert = (kind != ObjectKind::expert_group && kind != ObjectKind::drafter_weights) ? 1 : 0;
-      buckets[{non_expert, meta[id].last_use_step, keys[id]->fixed_tier}].push_back(id);
-    }
-    for (const auto& [bucket, ids] : buckets) {
-      const uint64_t b0 = m.objects[ids.front()].bytes;
-      if (std::all_of(ids.begin(), ids.end(), [&](size_t id) { return m.objects[id].bytes == b0; })) continue;
-      std::vector<int> runs(ids.size(), 0);
-      for (size_t i = 1; i < ids.size(); ++i) {
-        runs[i] = runs[i - 1] + (*keys[ids[i]] == *keys[ids[i - 1]] ? 0 : 1);
-      }
-      for (size_t i = 0; i < ids.size(); ++i) keys[ids[i]]->tail_run = runs[i];
-    }
-  }
-  std::map<WeightClassKey, size_t> class_map;
-  std::vector<EquivalenceClass> classes;
-  for (const ResourceObject& o : m.objects) {
-    if (!keys[size_t(o.id)]) continue;
-    const ObjectMeta& om = meta[size_t(o.id)];
-    const int owner_idx = (o.owner.kind == OwnerKind::layer) ? o.owner.index : -1;
-    WeightClassKey& key = *keys[size_t(o.id)];
-    auto it = class_map.find(key);
-    if (it == class_map.end()) {
-      EquivalenceClass c;
-      c.kind = o.kind;
-      c.owner_index = owner_idx;
-      c.bytes = o.bytes;
-      c.pull_count = om.pull_count;
-      c.first_use_step = om.first_use_step;
-      c.moves_off_other_phase = om.moves_off_other_phase;
-      c.run_start_steps = om.run_start_steps;
-      c.object_ids.push_back(o.id);
-      class_map.emplace(std::move(key), classes.size());
-      classes.push_back(std::move(c));
-    } else {
-      classes[it->second].object_ids.push_back(o.id);
-    }
-  }
-  for (auto& c : classes) {
-    std::sort(c.object_ids.begin(), c.object_ids.end(), [&](int a, int b) {
-      if (m.objects[size_t(a)].part != m.objects[size_t(b)].part)
-        return m.objects[size_t(a)].part < m.objects[size_t(b)].part;
-      return a < b;
-    });
-  }
-  // Deterministic class ordering: first use step, kind, owner_index, first object id.
-  std::sort(classes.begin(), classes.end(), [](const EquivalenceClass& a, const EquivalenceClass& b) {
-    if (a.first_use_step != b.first_use_step) return a.first_use_step < b.first_use_step;
-    if (a.kind != b.kind) return int(a.kind) < int(b.kind);
-    if (a.owner_index != b.owner_index) return a.owner_index < b.owner_index;
-    return a.object_ids.front() < b.object_ids.front();
-  });
-  return classes;
 }
 
 struct RowResultMeta {
@@ -470,7 +288,7 @@ std::vector<RowResultMeta> analyze_row_result_objects(const ResourceManifest& m)
 struct EvaluatedPlan {
   WalkPlan wp;
   WalkResult wr;       // wp walked over the solved manifest: the decisions' own walk, what an allocator projects from
-  PassTiming timing;   // wr priced alone: what is compared without a pricing; with one, only the knapsack's stall map
+  PassTiming timing;   // wr priced alone: what is compared without a pricing; with one, only the uncovered wait per step
   bool feasible = false;
   // The walk budget refused a walk this candidate needed (its source walk, a fallback walk, or a pass walk of its
   // quote): the candidate was not fully evaluated, so it is neither feasible nor proven infeasible, and the caller
@@ -485,23 +303,17 @@ struct CandidatePricer {
   WalkOptions wopt;                         // the pricing's walk_options() when set, else the solver's own
   PrefillWalkBudget* budget = nullptr;      // the solve's one shared walk budget (nullptr: unlimited, uncounted here)
   const PrefillPricing* pricing = nullptr;  // nullptr: the one-walk rule against input.budgets
-  bool source_timing = true;                // price wr alone too (always without a pricing; the knapsack with one)
-  uint64_t policy_device_bytes = 0;         // the device budget the KV placement policy reads (the tightest pass's)
+  bool source_timing = true;                // price wr alone too (the analytical rule reads its exposed waits)
+  uint64_t resident_limit = UINT64_MAX;     // min over passes of device budget minus peak workspace
+  uint64_t kv_limit = UINT64_MAX;           // also reserve the largest weight working set and mandatory residents
 };
 
-// Given resident counts `res_counts` per equivalence class, per-object `hold_flags` (hold_between_uses for
-// row_result), and a fixed (pull_ahead, stage_ahead), picks the optimal pinned vs pageable assignment for the
-// remaining streamed weight objects under budgets.pinned_bytes. A class's residents are its first res_counts[g]
-// members in part order, unless `resident_members` (one flag per object, the member search) names them exactly.
-EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<EquivalenceClass>& classes,
-                                 const std::vector<ObjectMeta>& meta, const std::vector<int>& res_counts,
+// Materialize one placement. Host tiers, ownership, KV and every actual pass must still be checked.
+EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<int>& weights,
+                                 const std::vector<ObjectMeta>& meta, const std::vector<uint8_t>& resident,
                                  const std::vector<uint8_t>& hold_flags, int pull_ahead, int stage_ahead,
-                                 const ResidencySolverInput& input, const CandidatePricer& pricer,
-                                 const std::vector<uint8_t>* resident_members = nullptr) {
+                                 const ResidencySolverInput& input, const CandidatePricer& pricer) {
   const WalkOptions& base_wopt = pricer.wopt;
-  auto is_resident_member = [&](const EquivalenceClass& c, int k, int r) {
-    return resident_members ? (*resident_members)[size_t(c.object_ids[size_t(k)])] != 0 : k < r;
-  };
   WalkPlan wp = floor_plan(m);
   wp.pull_ahead = pull_ahead;
   wp.stage_ahead = stage_ahead;
@@ -535,8 +347,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
         kv_res_bytes += active_state_committed_bytes(m, o.id, kv_gran);
       }
     }
-    if (kv_res_bytes > 0 &&
-        (pricer.policy_device_bytes == 0 || kv_res_bytes <= (pricer.policy_device_bytes * 2u) / 3u)) {
+    if (kv_res_bytes > 0 && kv_res_bytes <= pricer.kv_limit) {
       for (const auto& o : m.objects) {
         if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) &&
             input.decode_resident_in_other_phase[size_t(o.id)] != 0) {
@@ -548,49 +359,47 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   }
 
   std::vector<int> streamed_weights;
-  for (size_t g = 0; g < classes.size(); ++g) {
-    const auto& c = classes[g];
-    const int r = res_counts[g];
-    for (int k = 0; k < int(c.object_ids.size()); ++k) {
-      const int id = c.object_ids[size_t(k)];
-      if (is_resident_member(c, k, r)) {
-        wp.keep[size_t(id)] = Keep::resident;
-        // Single-copy when not explicitly pinned to legacy double-copy moves_off_device_in_other_phase. Under the
-        // shared phase pool (decode_held_peak_bytes > 0), keep host copies on phase=0 resident weights first so
-        // width/phase changes never pay D2H eviction + VMM churn, falling back to single_copy below only if host
-        // RAM or pinned budgets actually require freeing their host backing (e.g. 384K-1M contexts).
-        if ((input.single_copy_experts && c.kind == ObjectKind::expert_group) ||
-            (input.moves_off_device_in_other_phase.empty() && input.decode_held_peak_bytes == 0)) {
-          wp.ownership[size_t(id)] = OwnershipPolicy::single_copy;
-        }
-      } else {
-        // Pinned embed_weights reads only the prompt's looked-up rows in-place (read_in_place_bytes << full vocab
-        // table), eliminating a ~490 MiB pull_before_first cold-start stall on step 0 without consuming stream_arena.
-        bool use_host_read_embed = false;
-        if (c.kind == ObjectKind::embed_weights && input.fixed_host_pageable.size() == m.objects.size() &&
-            input.fixed_host_pageable[size_t(id)] == 0 && m.objects[size_t(id)].bytes > 0) {
-          uint64_t ip_bytes = 0;
-          bool has_ip = false;
-          for (const auto& st : m.steps) {
-            for (const auto& u : st.uses) {
-              if (u.object == id && u.read_in_place_bytes > 0) {
-                ip_bytes += u.read_in_place_bytes;
-                has_ip = true;
-              }
+  for (int id : weights) {
+    const auto& object = m.objects[size_t(id)];
+    if (resident[size_t(id)]) {
+      wp.keep[size_t(id)] = Keep::resident;
+      // Single-copy when not explicitly pinned to legacy double-copy moves_off_device_in_other_phase. Under the
+      // shared phase pool (decode_held_peak_bytes > 0), keep host copies on phase=0 resident weights first so
+      // width/phase changes never pay D2H eviction + VMM churn, falling back to single_copy below only if host
+      // RAM or pinned budgets actually require freeing their host backing (e.g. 384K-1M contexts).
+      if ((input.single_copy_experts && object.kind == ObjectKind::expert_group) ||
+          (input.moves_off_device_in_other_phase.empty() && input.decode_held_peak_bytes == 0)) {
+        wp.ownership[size_t(id)] = OwnershipPolicy::single_copy;
+      }
+    } else {
+      // Pinned embed_weights reads only the prompt's looked-up rows in-place (read_in_place_bytes << full vocab
+      // table), eliminating a ~490 MiB pull_before_first cold-start stall on step 0 without consuming stream_arena.
+      bool use_host_read_embed = false;
+      if (object.kind == ObjectKind::embed_weights && input.fixed_host_pageable.size() == m.objects.size() &&
+          input.fixed_host_pageable[size_t(id)] == 0 && m.objects[size_t(id)].bytes > 0) {
+        uint64_t ip_bytes = 0;
+        bool has_ip = false;
+        for (const auto& st : m.steps) {
+          for (const auto& u : st.uses) {
+            if (u.object == id && u.read_in_place_bytes > 0) {
+              ip_bytes += u.read_in_place_bytes;
+              has_ip = true;
             }
           }
-          if (has_ip && ip_bytes < m.objects[size_t(id)].bytes / 2u) {
-            use_host_read_embed = true;
-          }
         }
-        if (use_host_read_embed) {
-          wp.keep[size_t(id)] = Keep::host_read;
-          wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
-        } else {
-          wp.keep[size_t(id)] = Keep::streamed;
-          wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
-          streamed_weights.push_back(id);
-        }
+        const auto& rates = input.speeds;
+        const double h2d = rates.pcie_h2d_bytes_per_ms;
+        const double mapped = rates.pcie_mapped_bytes_per_ms > 0 ? rates.pcie_mapped_bytes_per_ms : h2d;
+        use_host_read_embed = has_ip && mapped > 0 && h2d > 0 &&
+                              double(ip_bytes) / mapped < double(object.bytes) / h2d;
+      }
+      if (use_host_read_embed) {
+        wp.keep[size_t(id)] = Keep::host_read;
+        wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
+      } else {
+        wp.keep[size_t(id)] = Keep::streamed;
+        wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
+        streamed_weights.push_back(id);
       }
     }
   }
@@ -634,7 +443,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     }
     // Quoted over every pass before anything compares it. A one-pass split whose manifest is `m` reuses ev.wr (walked
     // under the pricing's own options); only the numbers and each pass's price are kept.
-    if (!ev.wr.valid) return ev;  // unmeasured: walked, usable and priced all false
+    if (!ev.wr.valid) return ev;  // unmeasured: walked and priced all false
     WalkSource src;
     src.phase = 0;
     src.walk_plan = &ev.wp;
@@ -679,16 +488,10 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
         input.decode_held_peak_bytes > 0 && ev.meas.device_fits) {
       WalkPlan wp_sc = wp;
       bool any_flipped = false;
-      for (size_t g = 0; g < classes.size(); ++g) {
-        const auto& c = classes[g];
-        const int r = res_counts[g];
-        for (int k = 0; k < int(c.object_ids.size()); ++k) {
-          if (!is_resident_member(c, k, r)) continue;
-          const int id = c.object_ids[size_t(k)];
-          if (wp_sc.ownership[size_t(id)] != OwnershipPolicy::single_copy) {
-            wp_sc.ownership[size_t(id)] = OwnershipPolicy::single_copy;
-            any_flipped = true;
-          }
+      for (int id : weights) {
+        if (resident[size_t(id)] && wp_sc.ownership[size_t(id)] != OwnershipPolicy::single_copy) {
+          wp_sc.ownership[size_t(id)] = OwnershipPolicy::single_copy;
+          any_flipped = true;
         }
       }
       if (any_flipped) {
@@ -754,7 +557,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       // Only promote kv_exact to VRAM-resident in prefill if decode also keeps it resident (or no decode layout
       // was provided), avoiding fixed-VA KV pins colliding with a Strata decode shared pool at 384K-1M.
       if (any_non_res_kv && (input.decode_resident_in_other_phase.empty() || all_kv_decode_resident) &&
-          (pricer.policy_device_bytes == 0 || all_kv_bytes <= (pricer.policy_device_bytes * 2u) / 3u)) {
+          all_kv_bytes <= pricer.kv_limit) {
         WalkPlan wp_kv = wp;
         for (const auto& o : m.objects) {
           if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
@@ -842,11 +645,11 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     c.id = id;
     c.logical_bytes = b;
     c.aligned_granule_bytes = HostTierAllocator::round_up_granule(b, tier_req.granule_bytes);
-    c.access_bytes_per_pass = b * uint64_t(std::max(om.pull_count, 1));
+    c.access_bytes_per_pass = b * uint64_t(om.pulls.size());
     c.pinned_benefit_ms = double(c.access_bytes_per_pass) * per_byte_stage_benefit;
     c.must_be_pinned = must_pin;
-    c.startup_critical = om.first_use_step >= 0 && int64_t(om.first_use_step) < startup_cutoff;
-    c.first_use_step = om.first_use_step;
+    c.startup_critical = om.pulls.front() >= 0 && int64_t(om.pulls.front()) < startup_cutoff;
+    c.first_use_step = om.pulls.front();
     c.tie_key = id;
     tier_req.candidates.push_back(c);
   }
@@ -892,44 +695,22 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       }
     }
     if (ev.meas.walked) {
-      // Guard against any minor peak shift when pinned weights interact with transient row_results:
-      // if host_peak_bytes still exceeds pinned_bytes, binary-search the smallest suffix of lowest-priority
-      // pinned streamed weights to demote to pageable (O(log N) walks instead of O(N)).
-      if (!ev.meas.pinned_fits) {
-        std::vector<int> demote_ids;
-        for (auto it = tier_res.priority_order.rbegin(); it != tier_res.priority_order.rend(); ++it) {
-          const int id = *it;
-          if (cand_wp.host_pageable[size_t(id)] == 0 &&
-              m.objects[size_t(id)].bytes <= tier_res.chosen_max_pageable_piece) {
-            demote_ids.push_back(id);
-          }
+      // Demote the lowest-priority prefix covering the measured deficit. Only a change of
+      // ring size can leave a residual after this subtraction; never retry an object.
+      auto next = tier_res.priority_order.rbegin();
+      while (ev.meas.walked && !ev.meas.pinned_fits) {
+        const uint64_t deficit = ev.meas.pinned_deficit_bytes;
+        uint64_t freed = 0;
+        while (next != tier_res.priority_order.rend() && freed < deficit) {
+          const size_t id = size_t(*next++);
+          if (cand_wp.host_pageable[id] || m.objects[id].bytes > tier_res.chosen_max_pageable_piece) continue;
+          cand_wp.host_pageable[id] = 1;
+          freed += m.objects[id].bytes;
         }
-        if (!demote_ids.empty()) {
-          auto eval_demote = [&](size_t k) {
-            WalkPlan twp = cand_wp;
-            for (size_t i = 0; i < k; ++i) twp.host_pageable[size_t(demote_ids[i])] = 1;
-            return eval_wp(twp);
-          };
-          EvaluatedPlan all_demoted = eval_demote(demote_ids.size());
-          if (!all_demoted.meas.walked || !all_demoted.meas.pinned_fits) {
-            ev = std::move(all_demoted);
-          } else {
-            size_t lo = 1, hi = demote_ids.size();
-            ev = std::move(all_demoted);
-            while (lo < hi && !(pricer.budget && pricer.budget->exhausted)) {
-              const size_t mid = lo + (hi - lo) / 2;
-              EvaluatedPlan cand_d = eval_demote(mid);
-              if (cand_d.meas.walked && cand_d.meas.pinned_fits) {
-                hi = mid;
-                ev = std::move(cand_d);
-              } else {
-                lo = mid + 1;
-              }
-            }
-          }
-        }
+        if (!freed) break;
+        ev = eval_wp(cand_wp);
       }
-      if (ev.meas.pinned_fits) {
+      if (ev.meas.walked && ev.meas.pinned_fits) {
         latch_truncation(ev);
         return ev;
       }
@@ -2146,8 +1927,136 @@ std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_ro
 
 namespace {
 
-// `pricing` (nullable, borrowed for this call): the work's passes every candidate is quoted over (see
-// ResidencySolverInput::build_prefill_pricing); nullptr keeps the one-walk rule against input.budgets.
+// The floor streams every optional weight. Its real FIFO schedule gives the uncovered milliseconds at
+// each deadline; its tightest pass gives the device bytes left. Produce one mask, never a sequence of swaps.
+bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& weights,
+                        const std::vector<ObjectMeta>& meta, const std::vector<RowResultMeta>& rows, int passes,
+                        uint64_t weight_limit, const EvaluatedPlan& base, std::vector<uint8_t>& resident,
+                        std::vector<uint8_t>& hold, bool& relieved_spill) {
+  const auto& m = *in.manifest;
+  const auto& cap = base.meas;
+  uint64_t room = cap.device_bounded ? cap.device_spare_bytes : UINT64_MAX;
+  uint64_t pin = cap.pinned_deficit_bytes, ram = cap.ram_deficit_bytes;
+  const double link = in.speeds.pcie_h2d_bytes_per_ms;
+  if (!(link > 0.0)) return false;
+  // A promoted weight no longer needs a slot in the stream arena. Even at zero spare bytes the first
+  // pull can trade its slot for a resident of the same size. A full walk verifies actual coalescing.
+  if (cap.device_bounded && !base.wr.pull_before_first.empty()) {
+    uint64_t startup = 0;
+    for (const auto& piece : base.wr.pull_before_first) startup += piece.bytes;
+    room = std::min(room, weight_limit);
+    room += std::min({startup, base.wr.stream_arena_bytes, weight_limit - room});
+  }
+  if (!room) return false;
+
+  // A held row saves a write and its later reads. Reuse the same bytes for disjoint lifetimes.
+  std::vector<uint64_t> live(m.steps.size());
+  uint64_t peak = 0;
+  bool changed = false;
+  for (const auto& row : rows) {
+    auto first = live.begin() + row.first_use_step, end = live.begin() + row.last_use_step + 1;
+    const uint64_t occupied = *std::max_element(first, end);
+    if (row.bytes > room - occupied) continue;
+    for (auto it = first; it != end; ++it) *it += row.bytes;
+    peak = std::max(peak, occupied + row.bytes);
+    hold[size_t(row.id)] = 1;
+    changed = true;
+  }
+  room -= peak;
+
+  // Before host tiers are fixed, a resident that needs no host copy also frees pinned
+  // space for a spilled weight. Spend only the unused part of the decode pool on ties.
+  uint64_t spill = base.feasible && in.fixed_host_pageable.empty() ? cap.pageable_bytes : 0;
+  const uint64_t pool = in.decode_held_peak_bytes ? in.decode_held_peak_bytes : UINT64_MAX;
+  uint64_t slack = pool - std::min(pool, cap.held_vram_bytes);
+  slack -= std::min(slack, peak);
+
+  // W_i = max(0, ready_i - deadline_i), in ms. Startup is one merged job. Charge its wait only once.
+  std::vector<double> wait(m.steps.size());
+  const auto deadline = [&](int step) { return prefill::deadline(step, base.wp.pull_ahead); };
+  for (const auto& step : base.timing.steps) wait[deadline(step.step_index)] += step.exposed_transfer_ms;
+  struct Item {
+    size_t id;
+    double rate, delta_move_ms, saved_per_byte;
+    bool releases_host, pageable, spill_only;
+  };
+  std::vector<Item> order;
+  order.reserve(weights.size());
+  auto savings = [&](size_t id, double rate, double delta_move_ms) {
+    return prefill::gain_ms(meta[id].pulls, base.wp.pull_ahead, wait, double(m.objects[id].bytes) / rate,
+                            passes, delta_move_ms);
+  };
+  for (int object : weights) {
+    const size_t id = size_t(object);
+    // An in-place embedding lookup has no pull to remove.
+    if (base.wp.keep[id] == Keep::host_read) continue;
+    const bool pageable = id < base.wp.host_pageable.size() && base.wp.host_pageable[id];
+    const double stage = in.speeds.stage_bytes_per_ms;
+    const double rate = pageable && stage > 0 ? std::min(link, stage) : link;
+    const auto src = in.move_in_source.empty() ? kMoveInUnknown : in.move_in_source[id];
+    const bool load = in.price_move_in && (src == kMoveInNoDeviceCopy || src == kMoveInUnknown);
+    const double bytes = double(m.objects[id].bytes);
+    // Delta M = new H2D - avoided D2H - uncovered reload. A preload that fits in the idle tail is free.
+    const bool home = !in.decode_resident_in_other_phase.empty() && in.decode_resident_in_other_phase[id];
+    const double d2h = in.speeds.pcie_d2h_bytes_per_ms;
+    const double retire = in.price_move_in && src == kMoveInDeviceOnly ? bytes / (d2h > 0 ? d2h : link) : 0.0;
+    const auto& t = base.timing;
+    const double back = home && t.decode_only_weight_bytes > 0
+        ? bytes * t.decode_copy_back_ms / double(t.decode_only_weight_bytes) : 0.0;
+    const double delta_move = (load ? bytes / rate : 0.0) - retire - back;
+    const bool releases = in.moves_off_device_in_other_phase.empty() || !in.moves_off_device_in_other_phase[id];
+    const double gain = savings(id, rate, delta_move);
+    const bool useful = gain > kMsEps || (gain >= -kMsEps && delta_move > 0) ||
+                        (releases && (ram || (pin && !pageable)));
+    if (useful || (spill && releases && gain >= -kMsEps && m.objects[id].bytes <= slack))
+      order.push_back({id, rate, delta_move, gain / bytes, releases, pageable, !useful});
+  }
+  // Satisfy hard host deficits first. Then keep the highest uncovered ms per device byte. Stable ties
+  // keep neighbouring experts together. One shared wait per deadline prevents spending the same stall twice.
+  std::stable_sort(order.begin(), order.end(), [&](const Item& a, const Item& b) {
+    auto priority = [&](const Item& x) { return x.releases_host ? (pin && !x.pageable ? 2 : ram ? 1 : 0) : 0; };
+    if (priority(a) != priority(b)) return priority(a) > priority(b);
+    if (a.saved_per_byte != b.saved_per_byte) return a.saved_per_byte > b.saved_per_byte;
+    // For an equal time saving the quote prefers fewer transferred bytes. One byte of a weight
+    // avoids one copy per pull, so the tie-break per byte is just the number of pull jobs.
+    return meta[a.id].pulls.size() > meta[b.id].pulls.size();
+  });
+  // Only an object live at the streamed peak can displace that peak. Charge all other residents
+  // against the measured spare alone. The final walk checks the other steps and actual packing.
+  const auto peak_step = std::max_element(base.wr.steps.begin(), base.wr.steps.end(), [](const auto& a, const auto& b) {
+    return a.streamed_bytes + a.prefetch_bytes + a.workspace_bytes <
+           b.streamed_bytes + b.prefetch_bytes + b.workspace_bytes;
+  }) - base.wr.steps.begin();
+  uint64_t spare = cap.device_bounded ? cap.device_spare_bytes - std::min(peak, cap.device_spare_bytes) : room;
+  for (const auto& w : order) {
+    const uint64_t bytes = m.objects[w.id].bytes;
+    if (w.spill_only && (!spill || bytes > slack)) continue;
+    if (bytes > room) continue;
+    if (bytes > spare && (meta[w.id].pulls.front() - base.wp.pull_ahead > peak_step ||
+                          meta[w.id].last_use < peak_step)) continue;
+    const bool required = w.releases_host && (ram || (pin && !w.pageable));
+    const double gain = savings(w.id, w.rate, w.delta_move_ms);
+    if (!required && gain < -kMsEps) continue;
+    if (!required && gain <= kMsEps && w.delta_move_ms <= 0 && bytes > spare) continue;
+    resident[w.id] = 1;
+    relieved_spill |= w.spill_only;
+    changed = true;
+    room -= bytes;
+    slack -= std::min(slack, bytes);
+    spare -= std::min(spare, bytes);
+    if (w.releases_host) {
+      spill -= std::min(spill, bytes);
+      ram -= std::min(ram, bytes);
+      if (!w.pageable) pin -= std::min(pin, bytes);
+    }
+    for (int use : meta[w.id].pulls) {
+      double& ms = wait[deadline(use)];
+      ms = std::max(0.0, ms - double(bytes) / w.rate);
+    }
+  }
+  return changed;
+}
+
 ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, const PrefillPricing* pricing,
                                          PrefillWalkBudget* budget) {
   // The budget is the solve's one shared counter (created by solve_prefill_residency, shared across shapes); a
@@ -2203,112 +2112,30 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   }
   out.speed_stats = input.speeds.stats;
 
-  const std::vector<ObjectMeta> meta = analyze_weight_objects(m, input.moves_off_device_in_other_phase);
-  const std::vector<EquivalenceClass> classes = build_weight_classes(m, meta, input);
-  const std::vector<RowResultMeta> row_gap_objs =
-      input.optimize_row_result_hold ? analyze_row_result_objects(m) : std::vector<RowResultMeta>{};
-
-  // Lower bound on non-weight VRAM peak (workspace + lent objects) for branch-and-bound pruning.
-  uint64_t max_ws_bytes = 0;
-  for (const auto& st : m.steps) max_ws_bytes = std::max(max_ws_bytes, st.workspace_bytes());
-  // The device budget and workspace the prune reads: input.budgets' with m's largest step workspace; with a pricing,
-  // the pass with the least room (its device budget minus its own largest step workspace) among the bounded passes
-  // that hold every searched weight at its bytes. Every pass must fit, so that pass's room bounds every candidate; a
-  // pass missing a searched weight gives no bound, and none at all leaves the search unpruned. input.budgets is not
-  // read: the solved shape's budget is no pass's.
-  uint64_t prune_device_bytes = input.budgets.device_bytes;
-  uint64_t prune_ws_bytes = max_ws_bytes;
-  if (pricing) {
-    prune_device_bytes = 0;
-    prune_ws_bytes = 0;
-    auto key_of = [](const ResourceObject& o) {
-      return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
-    };
-    for (int k = 0; k < pricing->passes(); ++k) {
-      const uint64_t dev = pricing->budgets(k).device_bytes;
-      const ResourceManifest& pm = *pricing->manifest(k);
-      if (dev == 0) continue;
-      std::unordered_map<uint64_t, uint64_t> bytes_by_key;
-      bytes_by_key.reserve(pm.objects.size());
-      for (const ResourceObject& o : pm.objects) bytes_by_key.emplace(key_of(o), o.bytes);
-      bool holds_all = true;
-      for (const EquivalenceClass& c : classes) {
-        for (int id : c.object_ids) {
-          const auto it = bytes_by_key.find(key_of(m.objects[size_t(id)]));
-          holds_all = holds_all && it != bytes_by_key.end() && it->second == m.objects[size_t(id)].bytes;
-        }
-      }
-      if (!holds_all) continue;
-      uint64_t ws = 0;
-      for (const auto& st : pm.steps) ws = std::max(ws, st.workspace_bytes());
-      // dev - ws < prune_device_bytes - prune_ws_bytes, compared without wrapping.
-      if (prune_device_bytes == 0 || dev + prune_ws_bytes < prune_device_bytes + ws) {
-        prune_device_bytes = dev;
-        prune_ws_bytes = ws;
-      }
-    }
+  const auto meta = analyze_weight_objects(m);
+  std::vector<int> weights;
+  for (const auto& o : m.objects) {
+    if (!is_weight_object_kind(o.kind) || o.bytes == 0 || meta[size_t(o.id)].pulls.empty()) continue;
+    if (input.must_be_resident.empty() || !input.must_be_resident[size_t(o.id)]) weights.push_back(o.id);
   }
+  const auto rows = input.optimize_row_result_hold ? analyze_row_result_objects(m) : std::vector<RowResultMeta>{};
+  // A caller requesting an exact certificate for a small discrete problem must also cover non-contiguous
+  // subsets: adjacent experts coalesce, and arena packing and FIFO stalls are not additive. Never automatic.
+  const size_t bits = weights.size() + rows.size();
+  const size_t walks = pricing && pricing->passes() > 1 ? size_t(pricing->passes()) + 1 : 1;
+  const bool certify = input.certify_small_domain && bits <= 12 && (size_t(1) << bits) <= 4096 / walks;
 
-  // Search choice: at most kExactStateLimit leaves per ring depth for either branch and bound, else the knapsack.
-  //   class states  = prod_g (n_g + 1) x 2^rows: one resident count per class, its first members in part order;
-  //   member states = prod_g sum_{r <= rmax_g} C(n_g, r) x 2^rows: every subset of every class's members, r capped
-  //                   by the same device prune the branch and bound applies (r * bytes + max workspace <= device).
-  // Equal class keys do not make members interchangeable: which experts stay streamed decides which neighbours
-  // coalesce in the stream arena, and object order breaks ties in arena packing and the lane FIFOs. Only the member
-  // search is exact; it runs only where the class search would (class states within the limit), so no manifest
-  // leaves the knapsack and no search walks more leaves than kExactStateLimit per depth. A walk costs about its
-  // manifest's size, so the member search also keeps member states x searched objects (class members plus row holds)
-  // within kMemberWorkLimit, the most a plain 2^n domain of kExactStateLimit points (12 objects) prices: a class of
-  // tens or hundreds of experts expands only while the device prune keeps its subsets few, else the class search
-  // keeps its cost. Counts saturate at kExactStateLimit + 1 (no shift, no product past it).
-  constexpr uint64_t kExactStateLimit = 4096;
-  constexpr uint64_t kMemberWorkLimit = kExactStateLimit * 12;  // 12 = log2(kExactStateLimit)
-  auto capped_product = [&](uint64_t a, uint64_t b) -> uint64_t {
-    if (a == 0 || b == 0) return 0;
-    return a > kExactStateLimit / b ? kExactStateLimit + 1 : a * b;
-  };
-  const uint64_t device_room = prune_device_bytes == 0             ? 0
-                               : prune_device_bytes > prune_ws_bytes ? prune_device_bytes - prune_ws_bytes
-                                                                     : 0;
-  // Largest resident count of one class the device prune admits on its own (class bytes are never 0).
-  auto prune_cap = [&](const EquivalenceClass& c) -> uint64_t {
-    const uint64_t n = c.object_ids.size();
-    return prune_device_bytes == 0 ? n : std::min<uint64_t>(n, device_room / c.bytes);
-  };
-  uint64_t class_states = 1;
-  uint64_t member_states = 1;
-  uint64_t searched_objects = row_gap_objs.size();
-  for (const auto& c : classes) {
-    searched_objects += c.object_ids.size();
-    class_states = capped_product(class_states, uint64_t(c.object_ids.size()) + 1);
-    const uint64_t n = c.object_ids.size();
-    const uint64_t r_max = prune_cap(c);
-    uint64_t subsets = 0;
-    uint64_t binom = 1;  // C(n, r); <= kExactStateLimit while summed, so binom * (n - r) stays far below 2^64
-    for (uint64_t r = 0; r <= r_max; ++r) {
-      subsets += binom;
-      if (subsets > kExactStateLimit || r == r_max) break;
-      binom = binom * (n - r) / (r + 1);
-    }
-    member_states = capped_product(member_states, std::min(subsets, kExactStateLimit + 1));
+  // Resident bytes plus the largest step workspace must fit together. A pass missing a source
+  // weight cannot exclude that subset, so only use this hard bound for the source's own budget.
+  if (certify) std::stable_sort(weights.begin(), weights.end(), [&](int a, int b) {
+    return meta[size_t(a)].pulls.front() < meta[size_t(b)].pulls.front();
+  });
+  uint64_t weight_limit = UINT64_MAX;
+  if (!pricing && input.budgets.device_bytes) {
+    uint64_t ws = 0;
+    for (const auto& st : m.steps) ws = std::max(ws, st.workspace_bytes());
+    weight_limit = input.budgets.device_bytes - std::min(input.budgets.device_bytes, ws);
   }
-  for (size_t i = 0; i < row_gap_objs.size(); ++i) {
-    class_states = capped_product(class_states, 2);
-    member_states = capped_product(member_states, 2);
-  }
-  // Each branch-and-bound leaf evaluates 1 source walk plus pricing->passes() pass walks when multi-pass.
-  // Budget total walks per depth against kExactStateLimit / kMemberWorkLimit rather than raw leaf count so
-  // narrow-chunk multi-pass splits (e.g. 512..1023 passes) never explode into 10^6+ walks; single-pass and
-  // small multi-pass domains remain exact as before.
-  const uint64_t walks_per_leaf = (pricing && pricing->passes() > 1) ? uint64_t(pricing->passes()) + 1 : 1;
-  const uint64_t exact_leaf_limit = std::max<uint64_t>(1, kExactStateLimit / walks_per_leaf);
-  const bool use_branch_and_bound = class_states <= exact_leaf_limit;
-  // member_states <= kExactStateLimit + 1 and searched_objects < 2^32: check without wrapping.
-  const uint64_t member_work =
-      (member_states > kMemberWorkLimit / walks_per_leaf) ? kMemberWorkLimit + 1 : member_states * walks_per_leaf;
-  const bool member_search = use_branch_and_bound && member_states <= exact_leaf_limit &&
-                             member_work <= kMemberWorkLimit / std::max<uint64_t>(searched_objects, 1);
-
   std::vector<int> pull_aheads =
       input.candidate_pull_ahead.empty() ? std::vector<int>{1, 2} : input.candidate_pull_ahead;
   std::vector<int> stage_aheads =
@@ -2394,22 +2221,31 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   wopt.held_granule_bytes = input.held_granule_bytes;
   wopt.stage_bw_bytes_per_ms = input.speeds.stage_bytes_per_ms;
 
-  // With a pricing every candidate walks under the bind's contract (so a one-pass split reuses that walk) and the KV
-  // placement policy reads the tightest pass's device budget; the source timing is priced only for the knapsack's
-  // stall map (the branch and bound compares quotes alone).
+  // Apply the same memory contract to every pass, including a narrower tail.
   CandidatePricer pricer;
   pricer.wopt = pricing ? pricing->walk_options() : wopt;
   pricer.budget = budget;
   pricer.pricing = pricing;
-  pricer.source_timing = !pricing || !use_branch_and_bound;
-  pricer.policy_device_bytes = input.budgets.device_bytes;
-  if (pricing) {
-    pricer.policy_device_bytes = 0;
-    for (int k = 0; k < pricing->passes(); ++k) {
-      const uint64_t dev = pricing->budgets(k).device_bytes;
-      if (dev > 0 && (pricer.policy_device_bytes == 0 || dev < pricer.policy_device_bytes)) {
-        pricer.policy_device_bytes = dev;
+  pricer.source_timing = !pricing || !certify;
+  // KV room is V - workspace - max(permanent weights, weights in use). Both sets can overlap.
+  // The actual walk charges their union, the prefetch buffers and their packing.
+  uint64_t permanent = 0;
+  for (const auto& o : m.objects)
+    if (!input.must_be_resident.empty() && input.must_be_resident[size_t(o.id)] && is_weight_object_kind(o.kind))
+      permanent += o.bytes;
+  for (int k = 0; k < (pricing ? pricing->passes() : 1); ++k) {
+    const auto budget = pricing ? pricing->budgets(k).device_bytes : input.budgets.device_bytes;
+    if (!budget) continue;
+    const auto& pass = pricing ? *pricing->manifest(k) : m;
+    for (const auto& step : pass.steps) {
+      const uint64_t room = budget - std::min(budget, step.workspace_bytes());
+      pricer.resident_limit = std::min(pricer.resident_limit, room);
+      uint64_t active = 0;
+      for (const auto& u : step.uses) {
+        if (u.object < 0 || size_t(u.object) >= pass.objects.size()) continue;
+        if (is_weight_object_kind(pass.objects[size_t(u.object)].kind)) active += u.bytes;
       }
+      pricer.kv_limit = std::min(pricer.kv_limit, room - std::min(room, std::max(permanent, active)));
     }
   }
 
@@ -2428,12 +2264,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     return ResidencyFailKind::other;
   };
 
-  // Every normalized (pull, stage) pair is searched. A winner that stages nothing at one stage proves nothing
-  // about the other leaves at another stage: a different residency leaf may stage pageable pieces there and win
-  // there (or only fit there), so the remaining stages are never skipped on a zero-pageable winner. The only
-  // stage dedup is of identical effective depths, done per pull above the loop (0 reads as the pull).
-  // A leaf whose walk is invalid, whose timing is refused, or whose quote is refused (or unpriced on a fitting
-  // pass) is proven neither feasible nor budget-infeasible, so it bars the exact claim below.
+  // Only an explicit policy can request multiple depths. Stage zero means the pull depth.
   bool saw_unproven_leaf = false;
   for (int pull_ahead : pull_aheads) {
     if (budget->exhausted) break;  // a refused walk truncates every remaining depth too: stop, winner kept
@@ -2444,773 +2275,70 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
         stage_depths.push_back(eff);
     }
     for (int stage_ahead : stage_depths) {
-      EvaluatedPlan depth_best;
-      bool have_depth_best = false;
-
-      if (use_branch_and_bound) {
-        std::vector<int> res_counts(classes.size(), 0);
-        std::vector<uint8_t> hold_flags(m.objects.size(), 0);
-        // The member search flags each resident object; the class search keeps each class's first members.
-        std::vector<uint8_t> resident_members(member_search ? m.objects.size() : 0, 0);
-        size_t leaves_priced = 0;
-        std::string last_leaf_error;  // with a pricing: the last refused leaf's quote (which pass, which budget)
-        auto dfs = [&](auto& self, size_t idx, uint64_t cur_res_bytes) -> void {
-          if (prune_device_bytes > 0 && cur_res_bytes + prune_ws_bytes > prune_device_bytes) return;
-          // The prune comes first: a budget spent exactly by the previous leaf still proves pruned branches
-          // walk-free.  `exhausted` latches only on a refused walk, so returning here stops the enumeration at
-          // once without marking a traversal that merely finished on the cap as truncated.
-          if (budget->exhausted) return;
-          if (idx == classes.size() + row_gap_objs.size()) {
-            ++leaves_priced;
-            EvaluatedPlan ev = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead, stage_ahead,
-                                                  input, pricer,
-                                                  member_search ? &resident_members : nullptr);
-            if (!ev.feasible && pricing) {
-              last_leaf_error = ev.budget_truncated
-                                    ? "walk budget exhausted at " + std::to_string(budget->walks_used) + " walks"
-                                    : ev.quote ? ev.quote->error : (ev.wr.error ? ev.wr.error : "walk failed");
-            }
-            // Proven only when the leaf was actually priced over its domain: one walk priced (its fit then
-            // decides), or a valid quote that is feasible or names a pass outside its own budgets. An invalid
-            // walk, a refused timing, a refused quote, or an unpriced fitting pass proves neither.
-            const bool proven =
-                !ev.budget_truncated &&
-                (pricing ? (ev.quote && ev.quote->valid &&
-                           (ev.feasible ||
-                            std::any_of(ev.quote->passes.begin(), ev.quote->passes.end(),
-                                        [](const PrefillPassPrice& pp) { return !pp.fits; })))
-                         : (ev.meas.walked && ev.meas.priced));
-            if (!proven) saw_unproven_leaf = true;
-            if (ev.feasible && (!have_depth_best || better_measure(ev.meas, depth_best.meas))) {
-              depth_best = std::move(ev);
-              have_depth_best = true;
-            }
-            return;
-          }
-          if (idx < classes.size()) {
-            const EquivalenceClass& c = classes[idx];
-            const int cnt = int(c.object_ids.size());
-            // Counts past the device prune would return at once; stopping there also keeps the byte sum exact.
-            const bool capped = prune_device_bytes > 0;
-            const uint64_t room = capped ? device_room - std::min(device_room, cur_res_bytes) : 0;
-            const int r_max = capped ? int(std::min<uint64_t>(uint64_t(cnt), room / c.bytes)) : cnt;
-            for (int r = 0; r <= r_max; ++r) {
-              if (budget->exhausted) break;
-              res_counts[idx] = r;
-              const uint64_t bytes = capped ? cur_res_bytes + uint64_t(r) * c.bytes : 0;
-              if (!member_search) {
-                self(self, idx + 1, bytes);
-                continue;
-              }
-              // Every r-subset of the members, in lexicographic order of their positions.
-              std::vector<int> pick(static_cast<size_t>(r));
-              std::iota(pick.begin(), pick.end(), 0);
-              for (;;) {
-                for (int k : pick) resident_members[size_t(c.object_ids[size_t(k)])] = 1;
-                self(self, idx + 1, bytes);
-                for (int k : pick) resident_members[size_t(c.object_ids[size_t(k)])] = 0;
-                if (budget->exhausted) break;
-                int i = r - 1;
-                while (i >= 0 && pick[size_t(i)] == cnt - r + i) --i;
-                if (i < 0) break;
-                ++pick[size_t(i)];
-                for (int j = i + 1; j < r; ++j) pick[size_t(j)] = pick[size_t(j - 1)] + 1;
-              }
-            }
-            res_counts[idx] = 0;
-          } else {
-            const int rr_id = row_gap_objs[idx - classes.size()].id;
-            hold_flags[size_t(rr_id)] = 0;
-            self(self, idx + 1, cur_res_bytes);
-            if (budget->exhausted) return;
-            hold_flags[size_t(rr_id)] = 1;
-            self(self, idx + 1, cur_res_bytes);
-            hold_flags[size_t(rr_id)] = 0;
-          }
-        };
-        dfs(dfs, 0, 0);
-        if (!have_depth_best) {
-          std::ostringstream ss;
-          ss << "pull_ahead=" << pull_ahead << " stage_ahead=" << stage_ahead << ": none of " << leaves_priced
-             << " priced " << (member_search ? "member subsets" : "class counts") << " fits";
-          if (!last_leaf_error.empty()) ss << " (last: " << last_leaf_error << ")";
-          last_infeasible_reason = ss.str();
-        }
-      } else {
-        // Stage B: Exact-evaluated Marginal-Gain Knapsack + Local 1-Swap Refinement (weights + row_result holds).
-        // Every budget reading below is the candidate's measure: its one walk against input.budgets, or with a
-        // pricing its quote (each pass against its own budgets; peaks the largest pass's, shortfalls the worst's).
-        auto ram_ok_or_improved = [&](const EvaluatedPlan& cand, const EvaluatedPlan& base) {
-          if (base.meas.ram_fits) return cand.meas.ram_fits;
-          return cand.meas.private_ram_bytes <= base.meas.private_ram_bytes;
-        };
-        auto dev_fits = [&](const EvaluatedPlan& cand) { return cand.meas.device_fits; };
-        auto pinned_fits = [&](const EvaluatedPlan& cand) { return cand.meas.pinned_fits; };
-
-        std::vector<int> obj_to_class(m.objects.size(), -1);
-        for (size_t g = 0; g < classes.size(); ++g) {
-          for (int id : classes[g].object_ids) obj_to_class[size_t(id)] = int(g);
-        }
-        std::vector<int> obj_to_row(m.objects.size(), -1);
-        for (size_t r = 0; r < row_gap_objs.size(); ++r) {
-          obj_to_row[size_t(row_gap_objs[r].id)] = int(r);
-        }
-
-        auto run_knapsack_seed = [&](std::vector<uint8_t> hold_flags) -> EvaluatedPlan {
-          std::vector<int> res_counts(classes.size(), 0);
-          EvaluatedPlan cur = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead, stage_ahead,
-                                                 input, pricer);
-          if (cur.budget_truncated || !cur.meas.walked) {
-            last_infeasible_reason = cur.budget_truncated
-                                         ? "walk budget exhausted at " + std::to_string(budget->walks_used) + " walks"
-                                         : !cur.wr.valid ? (cur.wr.error ? cur.wr.error : "walk failed")
-                                                         : cur.quote ? cur.quote->error : "prefill quote missing";
-            return cur;
-          }
-          // Multi-pass fast-path: after Seed A's floor candidate (r=0), when every weight class fits inside
-          // device_room, test all-resident once. If it fits with zero transfer traffic, zero exposed stalls, and
-          // zero move-home, it hits the exact compute lower bound and no subset can improve on it (avoids
-          // O(classes * passes) knapsack steps on narrow-chunk prompts that easily fit VRAM).
-          EvaluatedPlan all_res_seed;
-          if (walks_per_leaf > 1 && !classes.empty() && !budget->exhausted) {
-            uint64_t total_class_bytes = 0;
-            bool overflow = false;
-            for (const auto& c : classes) {
-              const uint64_t cb = c.bytes * uint64_t(c.object_ids.size());
-              if (total_class_bytes > UINT64_MAX - cb) {
-                overflow = true;
-                break;
-              }
-              total_class_bytes += cb;
-            }
-            if (!overflow && (prune_device_bytes == 0 || total_class_bytes <= device_room)) {
-              std::vector<int> full_res(classes.size(), 0);
-              for (size_t g = 0; g < classes.size(); ++g) full_res[g] = int(classes[g].object_ids.size());
-              EvaluatedPlan trial = evaluate_residency(m, classes, meta, full_res, hold_flags, pull_ahead, stage_ahead,
-                                                       input, pricer);
-              if (trial.feasible) {
-                const double home_ms = trial.quote ? trial.quote->home_ms()
-                                                   : (trial.timing.decode_copy_back_ms + trial.timing.kv_reload_ms +
-                                                      trial.timing.transition_vmm_ms);
-                const double exp_ms =
-                    trial.quote ? trial.quote->exposed_transfer_ms : trial.timing.exposed_transfer_total_ms;
-                if (trial.meas.keys.traffic_bytes == 0 && home_ms <= kMsEps && exp_ms <= kMsEps &&
-                    (!cur.feasible || better_measure(trial.meas, cur.meas))) {
-                  return trial;
-                }
-                all_res_seed = std::move(trial);
-              }
-            }
-          }
-          // Fast floor refusal when even emptying the entire streaming arena cannot fit device_bytes (one walk only:
-          // a quote keeps no pass's arena, and the solved shape's budget is no pass's).
-          if (!pricing && input.budgets.device_bytes > 0 &&
-              held_vram_of(cur.wr) > input.budgets.device_bytes + cur.wr.stream_arena_bytes) {
-            std::ostringstream ss;
-            ss << "pull_ahead=" << pull_ahead << " floor non-arena VRAM ("
-               << (held_vram_of(cur.wr) - cur.wr.stream_arena_bytes) << " B, held=" << held_vram_of(cur.wr)
-               << " B) exceeds device budget (" << input.budgets.device_bytes << " B)";
-            last_infeasible_reason = ss.str();
-            return cur;
-          }
-          // If this seed starts with held row_results that overflow device_bytes, binary-search the longest
-          // highest-density prefix [0, k) of row_gap_objs whose held VRAM fits device_bytes.
-          if (!dev_fits(cur) && !row_gap_objs.empty()) {
-            size_t lo = 0;
-            size_t hi = row_gap_objs.size();
-            for (const auto& rm : row_gap_objs) hold_flags[size_t(rm.id)] = 0;
-            EvaluatedPlan best_prefix = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
-                                                           stage_ahead, input, pricer);
-            if (best_prefix.meas.walked && dev_fits(best_prefix)) {
-              while (lo + 1 < hi && !budget->exhausted) {
-                const size_t mid = lo + (hi - lo) / 2;
-                for (size_t r = 0; r < row_gap_objs.size(); ++r) {
-                  hold_flags[size_t(row_gap_objs[r].id)] = (r < mid) ? 1 : 0;
-                }
-                EvaluatedPlan probe = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
-                                                         stage_ahead, input, pricer);
-                if (probe.meas.walked && dev_fits(probe)) {
-                  lo = mid;
-                  best_prefix = std::move(probe);
-                } else {
-                  hi = mid;
-                }
-              }
-              for (size_t r = 0; r < row_gap_objs.size(); ++r) {
-                hold_flags[size_t(row_gap_objs[r].id)] = (r < lo) ? 1 : 0;
-              }
-              cur = std::move(best_prefix);
-            } else {
-              cur = std::move(best_prefix);
-            }
-          }
-          if (!dev_fits(cur)) {
-            last_fail_kind = ResidencyFailKind::vram;
-            return cur;
-          }
-          // Fast-fail on irreducible host pinned or total RAM overflow (e.g., 384K contexts where fixed
-          // pinned weights + session KV + staging ring already exceed budgets.pinned_bytes): Phase 1/2/3 only
-          // accepts candidates satisfying pinned_fits(), so spinning through kMaxSeedWalks cannot repair it.
-          if (!pinned_fits(cur)) {
-            uint64_t non_other_pinned_w = 0;
-            uint64_t streamed_pg_w = 0;
-            uint64_t max_pg_piece = 0;
-            for (const auto& c : classes) {
-              for (int id : c.object_ids) {
-                const bool is_pg = size_t(id) < cur.wp.host_pageable.size() && cur.wp.host_pageable[size_t(id)] != 0;
-                if (is_pg) {
-                  streamed_pg_w += m.objects[size_t(id)].bytes;
-                  max_pg_piece = std::max(max_pg_piece, m.objects[size_t(id)].bytes);
-                } else if (!c.moves_off_other_phase) {
-                  non_other_pinned_w += m.objects[size_t(id)].bytes;
-                }
-              }
-            }
-            // Weights made resident sit in every pass, so the tightest pass's room bounds what any pass can shed.
-            const uint64_t dev_spare = cur.meas.device_spare_bytes;
-            const uint64_t ring = cur.meas.stage_ring_bytes;
-            // Even if every byte of dev_spare were used to make weights resident, pinned peak can decrease by at
-            // most min(non_other_pinned_w, dev_spare) plus stage_ring_bytes (only if all pageable weights fit).
-            const uint64_t max_ring_save =
-                (streamed_pg_w <= dev_spare)
-                    ? ring
-                    : (ring > uint64_t(pull_ahead + 1) * max_pg_piece ? (ring - uint64_t(pull_ahead + 1) * max_pg_piece)
-                                                                      : 0);
-            const uint64_t max_weight_pinned_save = std::min(non_other_pinned_w, dev_spare) + max_ring_save;
-            if (cur.meas.pinned_deficit_bytes > max_weight_pinned_save) {
-              last_fail_kind = ResidencyFailKind::pinned;
-              return cur;
-            }
-          }
-          if (!cur.meas.ram_fits) {
-            uint64_t non_other_w = 0;
-            for (const auto& c : classes) {
-              if (!c.moves_off_other_phase) {
-                non_other_w += c.bytes * uint64_t(c.object_ids.size());
-              }
-            }
-            const uint64_t dev_spare = cur.meas.device_spare_bytes;
-            const uint64_t max_ram_save = std::min(non_other_w, dev_spare) + cur.meas.stage_ring_bytes;
-            if (cur.meas.ram_deficit_bytes > max_ram_save) {
-              last_fail_kind = ResidencyFailKind::ram;
-              return cur;
-            }
-          }
-
-          // M3 O(1) bulk single-copy RAM / pinned repair + pre-Phase-2 load pageable-spill relief:
-          // when floor residency (r=0) fits VRAM with spare room but either (a) overflows host RAM or pinned budget
-          // (e.g. 384K-1M contexts), or (b) is deciding permanent host tiers before Phase 2 (fixed_host_pageable empty)
-          // and silently spilled streamed weights to host_pageable despite idle VRAM, promote a bulk batch of
-          // !moves_off_other_phase (decode-resident) single-copy weights into spare VRAM in ONE walk instead of
-          // leaving gigabytes spilled to pageable RAM and copying them back to VRAM for decode anyway.
-          const bool bulk_pg_relief = input.fixed_host_pageable.empty() && cur.meas.pageable_bytes > 0;
-          if (cur.meas.walked && !budget->exhausted && dev_fits(cur) &&
-              (!pinned_fits(cur) || !cur.meas.ram_fits || bulk_pg_relief)) {
-            const uint64_t ram_def = cur.meas.ram_deficit_bytes;
-            const uint64_t pin_def = cur.meas.pinned_deficit_bytes;
-            const uint64_t pg_def = bulk_pg_relief ? cur.meas.pageable_bytes : 0;
-            const uint64_t need_save = std::max({ram_def, pin_def, pg_def});
-            uint64_t dev_spare = cur.meas.device_spare_bytes;
-            if (bulk_pg_relief && ram_def == 0 && pin_def == 0 && input.decode_held_peak_bytes > 0) {
-              const uint64_t dec_spare = input.decode_held_peak_bytes > cur.meas.held_vram_bytes
-                                             ? (input.decode_held_peak_bytes - cur.meas.held_vram_bytes)
-                                             : 0;
-              dev_spare = std::min(dev_spare, dec_spare);
-            }
-            if (need_save > 0 && dev_spare > 0) {
-              std::vector<size_t> order;
-              order.reserve(classes.size());
-              for (size_t g = 0; g < classes.size(); ++g) {
-                if (!classes[g].moves_off_other_phase && res_counts[g] < int(classes[g].object_ids.size())) {
-                  order.push_back(g);
-                }
-              }
-              std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                const bool apg = size_t(classes[a].object_ids[0]) < cur.wp.host_pageable.size() &&
-                                 cur.wp.host_pageable[size_t(classes[a].object_ids[0])] != 0;
-                const bool bpg = size_t(classes[b].object_ids[0]) < cur.wp.host_pageable.size() &&
-                                 cur.wp.host_pageable[size_t(classes[b].object_ids[0])] != 0;
-                // If repairing pinned (not RAM), prefer pinned weights first; otherwise prefer highest pull_count.
-                if (pin_def > 0 && ram_def == 0 && apg != bpg) return !apg;
-                if (classes[a].pull_count != classes[b].pull_count) return classes[a].pull_count > classes[b].pull_count;
-                if (apg != bpg) return apg > bpg;
-                return a < b;
-              });
-              // Reserve 2 VMM granules of slack so bulk promotion clears granule rounding cleanly without a 92% magic ratio.
-              const uint64_t bulk_gran = std::max<uint64_t>(input.held_granule_bytes, 2ull << 20);
-              const uint64_t vram_cap = dev_spare > 2 * bulk_gran ? (dev_spare - 2 * bulk_gran) : dev_spare;
-              const uint64_t target_bytes = std::min<uint64_t>(vram_cap, need_save + (need_save / 10u) + (64ull << 20));
-              auto build_bulk = [&](uint64_t byte_lim) {
-                std::vector<int> trial_res = res_counts;
-                uint64_t acc = 0;
-                for (size_t g : order) {
-                  if (acc >= byte_lim) break;
-                  const uint64_t cb = std::max<uint64_t>(classes[g].bytes, 1);
-                  const int rem = int(classes[g].object_ids.size()) - trial_res[g];
-                  const int take = std::min(rem, int((byte_lim - acc + cb - 1) / cb));
-                  if (take > 0) {
-                    trial_res[g] += take;
-                    acc += uint64_t(take) * cb;
-                  }
-                }
-                return trial_res;
-              };
-              const uint64_t min_lim = std::min<uint64_t>(target_bytes, 64ull << 20);
-              for (uint64_t lim = target_bytes; lim >= min_lim && lim > 0; lim = (lim * 3u) / 4u) {
-                std::vector<int> trial_res = build_bulk(lim);
-                EvaluatedPlan cand = evaluate_residency(m, classes, meta, trial_res, hold_flags, pull_ahead,
-                                                        stage_ahead, input, pricer);
-                if (cand.budget_truncated) break;
-                const bool accepted =
-                    !cur.feasible
-                        ? (cand.feasible || cand.meas.private_ram_bytes < cur.meas.private_ram_bytes ||
-                           cand.meas.pinned_peak_bytes < cur.meas.pinned_peak_bytes)
-                        : (cand.feasible && cand.meas.pageable_bytes < cur.meas.pageable_bytes &&
-                           time_gain(cur.meas, cand.meas) >= -kMsEps &&
-                           (input.decode_held_peak_bytes == 0 ||
-                            cand.meas.held_vram_bytes <= input.decode_held_peak_bytes));
-                if (cand.meas.walked && dev_fits(cand) && accepted) {
-                  res_counts = std::move(trial_res);
-                  cur = std::move(cand);
-                  break;
-                }
-                if (lim == min_lim || (!cur.feasible && lim < need_save)) break;
-              }
-            }
-          }
-
-          // Phase 1: Stall-Elimination Marginal-Gain Loop (weights and row_result holds compete on dt / dv).
-          const size_t seed_walk_start = budget->walks_used;
-          const size_t default_seed_walks =
-              walks_per_leaf > 1 ? std::max<size_t>(size_t(16) * size_t(walks_per_leaf), 4096) : 120;
-          const size_t kMaxSeedWalks = input.max_seed_walks > 0 ? input.max_seed_walks : default_seed_walks;
-          int phase1_iters = 0;
-          while (cur.timing.valid && cur.timing.exposed_transfer_total_ms > kMsEps && phase1_iters < 32 &&
-                 !budget->exhausted && (budget->walks_used - seed_walk_start) < kMaxSeedWalks) {
-            ++phase1_iters;
-            std::vector<double> class_stall_weight(classes.size(), 0.0);
-            std::vector<double> row_stall_weight(row_gap_objs.size(), 0.0);
-            auto credit_pieces = [&](const std::vector<Piece>& pieces, double exp_ms) {
-              for (const Piece& p : pieces) {
-                if (p.object < 0 || size_t(p.object) >= m.objects.size()) continue;
-                const int g = obj_to_class[size_t(p.object)];
-                if (g >= 0 && res_counts[size_t(g)] < int(classes[size_t(g)].object_ids.size())) {
-                  class_stall_weight[size_t(g)] += exp_ms;
-                }
-                const int rr = obj_to_row[size_t(p.object)];
-                if (rr >= 0 && !hold_flags[size_t(p.object)]) {
-                  row_stall_weight[size_t(rr)] += exp_ms;
-                }
-              }
-            };
-            for (const auto& st : cur.timing.steps) {
-              if (st.exposed_transfer_ms <= kMsEps) continue;
-              if (st.step_index < pull_ahead) {
-                credit_pieces(cur.wr.pull_before_first, st.exposed_transfer_ms);
-                credit_pieces(cur.wr.stage_before_first, st.exposed_transfer_ms);
-              } else {
-                const int issuer = st.step_index - pull_ahead;
-                credit_pieces(cur.wr.steps[size_t(issuer)].pull_for_next, st.exposed_transfer_ms);
-                if (issuer > 0) credit_pieces(cur.wr.steps[size_t(issuer - 1)].write_back, st.exposed_transfer_ms);
-                const int stager = issuer - (stage_ahead > 0 ? stage_ahead : pull_ahead);
-                if (stager >= 0) credit_pieces(cur.wr.steps[size_t(stager)].stage, st.exposed_transfer_ms);
-                else credit_pieces(cur.wr.stage_before_first, st.exposed_transfer_ms);
-              }
-            }
-
-            std::vector<size_t> cand_classes;
-            for (size_t g = 0; g < classes.size(); ++g) {
-              if (class_stall_weight[g] > 0.0) cand_classes.push_back(g);
-            }
-            std::sort(cand_classes.begin(), cand_classes.end(), [&](size_t a, size_t b) {
-              const double da = class_stall_weight[a] / double(std::max<uint64_t>(classes[a].bytes, 1));
-              const double db = class_stall_weight[b] / double(std::max<uint64_t>(classes[b].bytes, 1));
-              return da != db ? da > db : a < b;
-            });
-            if (cand_classes.size() > 4) cand_classes.resize(4);
-
-            std::vector<size_t> cand_rows;
-            for (size_t r = 0; r < row_gap_objs.size(); ++r) {
-              if (row_stall_weight[r] > 0.0) cand_rows.push_back(r);
-            }
-            std::sort(cand_rows.begin(), cand_rows.end(), [&](size_t a, size_t b) {
-              const double da = row_stall_weight[a] / double(std::max<uint64_t>(row_gap_objs[a].bytes, 1));
-              const double db = row_stall_weight[b] / double(std::max<uint64_t>(row_gap_objs[b].bytes, 1));
-              return da != db ? da > db : a < b;
-            });
-            if (cand_rows.size() > 3) cand_rows.resize(3);
-
-            if (cand_classes.empty() && cand_rows.empty()) break;
-
-            int best_g = -1;
-            int best_rr = -1;
-            double best_density = -1.0;
-            EvaluatedPlan best_cand;
-
-            auto consider = [&](int g, int rr, EvaluatedPlan&& cand) {
-              if (!cand.meas.usable || !dev_fits(cand) || !pinned_fits(cand) || !ram_ok_or_improved(cand, cur)) return;
-              const double dt = time_gain(cur.meas, cand.meas);
-              if (dt <= kMsEps) return;
-              const uint64_t cand_held = cand.meas.held_vram_bytes, cur_held = cur.meas.held_vram_bytes;
-              const uint64_t dv = cand_held > cur_held ? cand_held - cur_held : 0;
-              const double density = (dv == 0) ? (1e30 + dt) : (dt / double(dv));
-              if (density > best_density + 1e-18 ||
-                  (std::abs(density - best_density) <= 1e-18 && (best_g >= 0 || best_rr >= 0) &&
-                   better_measure(cand.meas, best_cand.meas))) {
-                best_density = density;
-                best_g = g;
-                best_rr = rr;
-                best_cand = std::move(cand);
-              }
-            };
-
-            for (size_t g : cand_classes) {
-              if ((budget->exhausted || (budget->walks_used - seed_walk_start) >= kMaxSeedWalks)) break;
-              res_counts[g] += 1;
-              EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead, stage_ahead,
-                                                      input, pricer);
-              res_counts[g] -= 1;
-              consider(int(g), -1, std::move(cand));
-            }
-            for (size_t rr : cand_rows) {
-              if ((budget->exhausted || (budget->walks_used - seed_walk_start) >= kMaxSeedWalks)) break;
-              const int id = row_gap_objs[rr].id;
-              hold_flags[size_t(id)] = 1;
-              EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead, stage_ahead,
-                                                      input, pricer);
-              hold_flags[size_t(id)] = 0;
-              consider(-1, int(rr), std::move(cand));
-            }
-
-            if (best_g < 0 && best_rr < 0) break;
-            if (best_rr >= 0) {
-              hold_flags[size_t(row_gap_objs[size_t(best_rr)].id)] = 1;
-              cur = std::move(best_cand);
-            } else {
-              res_counts[size_t(best_g)] += 1;
-              cur = std::move(best_cand);
-              const int rem_after = int(classes[size_t(best_g)].object_ids.size()) - res_counts[size_t(best_g)];
-              if (rem_after > 0 && cur.timing.exposed_transfer_total_ms > kMsEps) {
-                int step = 1;
-                while (res_counts[size_t(best_g)] < int(classes[size_t(best_g)].object_ids.size()) &&
-                       cur.timing.exposed_transfer_total_ms > kMsEps &&
-                       !budget->exhausted && (budget->walks_used - seed_walk_start) < kMaxSeedWalks) {
-                  const int try_k =
-                      std::min(step, int(classes[size_t(best_g)].object_ids.size()) - res_counts[size_t(best_g)]);
-                  res_counts[size_t(best_g)] += try_k;
-                  EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
-                                                          stage_ahead, input, pricer);
-                  if (cand.meas.usable && dev_fits(cand) && pinned_fits(cand) && ram_ok_or_improved(cand, cur) &&
-                      time_gain(cur.meas, cand.meas) > kMsEps) {
-                    cur = std::move(cand);
-                    step = std::min(step * 2, 8);
-                  } else {
-                    res_counts[size_t(best_g)] -= try_k;
-                    if (step > 1) step /= 2;
-                    else break;
-                  }
-                }
-              }
-            }
-          }
-
-          // Phase 2: Unified Value-Density Packing (weights + unheld row_result objects ranked by traffic saved / byte).
-          struct PackItem {
-            bool is_row = false;
-            size_t idx = 0;
-            double density = 0.0;
-            bool saves_ram = true;
-            bool is_pageable = false;
-            int first_use = 0;
-            int tie_id = 0;
-          };
-          std::vector<uint8_t> row_rejected(row_gap_objs.size(), 0);
-          std::vector<uint8_t> class_rejected(classes.size(), 0);
-          for (;;) {
-            if ((budget->exhausted || (budget->walks_used - seed_walk_start) >= kMaxSeedWalks)) break;
-            const bool need_ram_repair = !cur.meas.ram_fits;
-            std::vector<PackItem> items;
-            for (size_t g = 0; g < classes.size(); ++g) {
-              if (res_counts[g] >= int(classes[g].object_ids.size()) || class_rejected[g]) continue;
-              const int next_id = classes[g].object_ids[size_t(res_counts[g])];
-              const bool pg = size_t(next_id) < cur.wp.host_pageable.size() && cur.wp.host_pageable[size_t(next_id)] != 0;
-              items.push_back({false, g, double(classes[g].pull_count) * (pg ? 2.0 : 1.0),
-                               !classes[g].moves_off_other_phase, pg, classes[g].first_use_step,
-                               classes[g].object_ids.front()});
-            }
-            for (size_t r = 0; r < row_gap_objs.size(); ++r) {
-              if (hold_flags[size_t(row_gap_objs[r].id)] || row_rejected[r]) continue;
-              items.push_back({true, r, row_gap_objs[r].traffic_density, true, false, row_gap_objs[r].first_use_step,
-                               row_gap_objs[r].id});
-            }
-            if (items.empty()) break;
-
-            std::sort(items.begin(), items.end(), [&](const PackItem& a, const PackItem& b) {
-              if (need_ram_repair && a.saves_ram != b.saves_ram) return a.saves_ram > b.saves_ram;
-              if (std::abs(a.density - b.density) > 1e-12) return a.density > b.density;
-              if (a.is_pageable != b.is_pageable) return a.is_pageable > b.is_pageable;
-              if (a.saves_ram != b.saves_ram) return a.saves_ram > b.saves_ram;
-              if (a.first_use != b.first_use) return a.first_use < b.first_use;
-              return a.tie_id < b.tie_id;
-            });
-
-            bool added_any = false;
-            const uint64_t prev_held = cur.meas.held_vram_bytes;
-            for (const PackItem& item : items) {
-              if ((budget->exhausted || (budget->walks_used - seed_walk_start) >= kMaxSeedWalks)) break;
-              if (item.is_row) {
-                const int id = row_gap_objs[item.idx].id;
-                hold_flags[size_t(id)] = 1;
-                EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
-                                                        stage_ahead, input, pricer);
-                if (cand.budget_truncated) {
-                  hold_flags[size_t(id)] = 0;
-                  break;
-                }
-                const bool repairs_ram =
-                    need_ram_repair && cand.meas.private_ram_bytes < cur.meas.private_ram_bytes;
-                if (cand.meas.usable && dev_fits(cand) && pinned_fits(cand) && ram_ok_or_improved(cand, cur) &&
-                    (repairs_ram || time_gain(cur.meas, cand.meas) >= -kMsEps)) {
-                  cur = std::move(cand);
-                  if (cur.meas.held_vram_bytes < prev_held) {
-                    std::fill(row_rejected.begin(), row_rejected.end(), 0);
-                    std::fill(class_rejected.begin(), class_rejected.end(), 0);
-                  }
-                  added_any = true;
-                  break;
-                }
-                hold_flags[size_t(id)] = 0;
-                row_rejected[item.idx] = 1;
-                continue;
-              }
-              const size_t g = item.idx;
-              const int rem = int(classes[g].object_ids.size()) - res_counts[g];
-              if (rem <= 0) continue;
-
-              auto try_add = [&](int k, EvaluatedPlan* ev_out) -> bool {
-                res_counts[g] += k;
-                EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
-                                                        stage_ahead, input, pricer);
-                res_counts[g] -= k;
-                if (!cand.meas.usable || !dev_fits(cand) || !pinned_fits(cand)) return false;
-                if (!ram_ok_or_improved(cand, cur)) return false;
-                const bool repairs_ram =
-                    need_ram_repair && cand.meas.private_ram_bytes < cur.meas.private_ram_bytes;
-                if (!repairs_ram) {
-                  // Under the shared phase pool (decode_held_peak_bytes > 0), decode-resident weights above
-                  // stream_arena_bytes already survive prefill untouched in high_zone at 0 ms cost; promoting
-                  // zero-gain single-copy weights into phase=0 resident_holds_ adds D2H retirement churn when pass
-                  // width changes without improving prefill or decode copy-back time. Exception: before Phase 2
-                  // (fixed_host_pageable empty), eliminating residual pageable spill into spare VRAM within
-                  // decode_held_peak_bytes saves host RAM and eliminates staging without worsening pass time.
-                  const bool relieves_load_pageable =
-                      input.fixed_host_pageable.empty() && cand.meas.pageable_bytes < cur.meas.pageable_bytes &&
-                      (input.decode_held_peak_bytes == 0 ||
-                       cand.meas.held_vram_bytes <= input.decode_held_peak_bytes);
-                  const double gain = time_gain(cur.meas, cand.meas);
-                  if (input.decode_held_peak_bytes > 0 && cur.feasible && !relieves_load_pageable) {
-                    if (gain <= kMsEps) return false;
-                  } else if (gain < -kMsEps) {
-                    return false;
-                  }
-                }
-                *ev_out = std::move(cand);
-                return true;
-              };
-
-              EvaluatedPlan cand_all;
-              if (try_add(rem, &cand_all)) {
-                res_counts[g] += rem;
-                cur = std::move(cand_all);
-                if (cur.meas.held_vram_bytes < prev_held) {
-                  std::fill(row_rejected.begin(), row_rejected.end(), 0);
-                  std::fill(class_rejected.begin(), class_rejected.end(), 0);
-                }
-                added_any = true;
-                break;
-              }
-              if (budget->exhausted) break;
-              if (rem == 1) {
-                class_rejected[g] = 1;
-                continue;
-              }
-
-              EvaluatedPlan cand_one;
-              if (!try_add(1, &cand_one)) {
-                class_rejected[g] = 1;
-                continue;
-              }
-              int lo = 1, hi = rem - 1;
-              EvaluatedPlan best_k = std::move(cand_one);
-              while (lo < hi && !budget->exhausted && (budget->walks_used - seed_walk_start) < kMaxSeedWalks) {
-                const int mid = lo + (hi - lo + 1) / 2;
-                EvaluatedPlan cand_mid;
-                if (try_add(mid, &cand_mid)) {
-                  lo = mid;
-                  best_k = std::move(cand_mid);
-                } else {
-                  hi = mid - 1;
-                }
-              }
-              res_counts[g] += lo;
-              cur = std::move(best_k);
-              if (cur.meas.held_vram_bytes < prev_held) {
-                std::fill(row_rejected.begin(), row_rejected.end(), 0);
-                std::fill(class_rejected.begin(), class_rejected.end(), 0);
-              }
-              added_any = true;
-              break;
-            }
-            if (!added_any) break;
-          }
-
-          // Phase 3: Local 1-Swap Refinement at the VRAM boundary (bounded top-6 candidates).
-          bool improved_swap = true;
-          int swap_rounds = 0;
-          while (improved_swap && swap_rounds < 2 && !budget->exhausted &&
-                 (budget->walks_used - seed_walk_start) < kMaxSeedWalks) {
-            improved_swap = false;
-            ++swap_rounds;
-            const bool stalled = cur.timing.exposed_transfer_total_ms > kMsEps;
-            std::vector<double> class_stall_ms(classes.size(), 0.0);
-            if (stalled) {
-              for (const auto& st : cur.timing.steps) {
-                if (st.exposed_transfer_ms <= kMsEps) continue;
-                const auto& pieces = (st.step_index < pull_ahead)
-                                         ? cur.wr.pull_before_first
-                                         : cur.wr.steps[size_t(st.step_index - pull_ahead)].pull_for_next;
-                for (const Piece& p : pieces) {
-                  if (p.object >= 0 && size_t(p.object) < obj_to_class.size()) {
-                    const int g = obj_to_class[size_t(p.object)];
-                    if (g >= 0) class_stall_ms[size_t(g)] += st.exposed_transfer_ms;
-                  }
-                }
-              }
-            }
-            const uint64_t dev_spare = cur.meas.device_spare_bytes;
-
-            std::vector<size_t> out_cands, in_cands;
-            for (size_t g = 0; g < classes.size(); ++g) {
-              if (res_counts[g] > 0) out_cands.push_back(g);
-              if (res_counts[g] < int(classes[g].object_ids.size())) in_cands.push_back(g);
-            }
-            std::sort(out_cands.begin(), out_cands.end(), [&](size_t a, size_t b) {
-              const bool as = class_stall_ms[a] > kMsEps, bs = class_stall_ms[b] > kMsEps;
-              if (as != bs) return as < bs;
-              if (classes[a].pull_count != classes[b].pull_count) return classes[a].pull_count < classes[b].pull_count;
-              if (classes[a].moves_off_other_phase != classes[b].moves_off_other_phase)
-                return classes[a].moves_off_other_phase > classes[b].moves_off_other_phase;
-              return classes[a].bytes > classes[b].bytes;
-            });
-            std::sort(in_cands.begin(), in_cands.end(), [&](size_t a, size_t b) {
-              if (std::abs(class_stall_ms[a] - class_stall_ms[b]) > kMsEps) return class_stall_ms[a] > class_stall_ms[b];
-              if (classes[a].pull_count != classes[b].pull_count) return classes[a].pull_count > classes[b].pull_count;
-              if (classes[a].moves_off_other_phase != classes[b].moves_off_other_phase)
-                return classes[a].moves_off_other_phase < classes[b].moves_off_other_phase;
-              return classes[a].bytes < classes[b].bytes;
-            });
-            constexpr size_t kMaxPhase3Cands = 6;
-            if (out_cands.size() > kMaxPhase3Cands) out_cands.resize(kMaxPhase3Cands);
-            if (in_cands.size() > kMaxPhase3Cands) in_cands.resize(kMaxPhase3Cands);
-
-            for (size_t out_g : out_cands) {
-              if (improved_swap || budget->exhausted ||
-                  (budget->walks_used - seed_walk_start) >= kMaxSeedWalks)
-                break;
-              for (size_t in_g : in_cands) {
-                if ((budget->exhausted || (budget->walks_used - seed_walk_start) >= kMaxSeedWalks)) break;
-                if (in_g == out_g) continue;
-                if (cur.meas.device_bounded &&
-                    classes[in_g].bytes > classes[out_g].bytes + dev_spare + pricer.wopt.held_granule_bytes) {
-                  continue;
-                }
-                const bool stall_swap = stalled && class_stall_ms[in_g] > kMsEps && class_stall_ms[out_g] <= kMsEps;
-                const bool better_density = classes[in_g].pull_count > classes[out_g].pull_count;
-                const bool equal_density_better_ram =
-                    (classes[in_g].pull_count == classes[out_g].pull_count) &&
-                    (!classes[in_g].moves_off_other_phase && classes[out_g].moves_off_other_phase);
-                if (!stall_swap && !better_density && !equal_density_better_ram) continue;
-                res_counts[out_g] -= 1;
-                res_counts[in_g] += 1;
-                EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
-                                                        stage_ahead, input, pricer);
-                if (cand.feasible && (!cur.feasible || better_measure(cand.meas, cur.meas))) {
-                  cur = std::move(cand);
-                  improved_swap = true;
-                  break;
-                }
-                res_counts[in_g] -= 1;
-                res_counts[out_g] += 1;
-              }
-            }
-          }
-          if (all_res_seed.feasible && (!cur.feasible || better_measure(all_res_seed.meas, cur.meas))) {
-            return all_res_seed;
-          }
-          return cur;
-        };
-
-        std::vector<uint8_t> hold_none(m.objects.size(), 0);
-        EvaluatedPlan cur = run_knapsack_seed(hold_none);
-        bool skip_seed_b = false;
-        // Seed B is skipped only on the one-walk rule: a quote keeps no pass's row_result pinned bytes.
-        if (!pricing && !cur.feasible && cur.wr.valid) {
-          const uint64_t rr_pin = cur.wr.host_peak_by_kind[size_t(ObjectKind::row_result)];
-          if (input.budgets.pinned_bytes > 0 && cur.wr.host_peak_bytes > input.budgets.pinned_bytes + rr_pin) {
-            skip_seed_b = true;
-          }
-          if (input.budgets.ram_bytes > 0 && private_ram_of(cur.wr) > input.budgets.ram_bytes + rr_pin) {
-            skip_seed_b = true;
-          }
-        }
-        if (!skip_seed_b && !budget->exhausted && !row_gap_objs.empty() &&
-            (!cur.feasible || cur.timing.exposed_transfer_total_ms > kMsEps)) {
-          // Seed B: start with all gap row_result objects held in shared stream_arena slots (capturing time-multiplexed
-          // lifetime sharing across sequential hidden vectors), then pack remaining VRAM with weights.
-          std::vector<uint8_t> hold_all(m.objects.size(), 0);
-          for (const auto& rm : row_gap_objs) hold_all[size_t(rm.id)] = 1;
-          EvaluatedPlan cur_all = run_knapsack_seed(hold_all);
-          if (cur_all.feasible && (!cur.feasible || better_measure(cur_all.meas, cur.meas))) {
-            cur = std::move(cur_all);
-          }
-        }
-
-        if (cur.feasible) {
-          depth_best = std::move(cur);
-          have_depth_best = true;
-        } else {
-          last_fail_kind = classify_fail(cur);
-          std::ostringstream ss;
-          ss << "pull_ahead=" << pull_ahead << " stage_ahead=" << stage_ahead << " infeasible: ";
-          if (!pricing) {
-            ss << "held_vram=" << held_vram_of(cur.wr) << "/" << input.budgets.device_bytes
-               << " pinned=" << cur.wr.host_peak_bytes << "/" << input.budgets.pinned_bytes
-               << " ram=" << private_ram_of(cur.wr) << "/" << input.budgets.ram_bytes;
-          } else {
-            ss << "over " << pricing->passes() << " passes, largest held_vram=" << cur.meas.held_vram_bytes
-               << " pinned=" << cur.meas.pinned_peak_bytes << " ram=" << cur.meas.private_ram_bytes << ": "
-               << (cur.budget_truncated ? "walk budget exhausted" : cur.quote ? cur.quote->error
-                                          : (cur.wr.error ? cur.wr.error : "walk failed"));
-          }
-          last_infeasible_reason = ss.str();
-        }
-      }
-
-      if (have_depth_best) {
-        if (!have_global_best || better_measure(depth_best.meas, global_best.meas)) {
-          global_best = std::move(depth_best);
+      std::vector<uint8_t> resident(m.objects.size()), hold(m.objects.size());
+      auto evaluate = [&] {
+        return evaluate_residency(m, weights, meta, resident, hold, pull_ahead, stage_ahead, input, pricer);
+      };
+      auto accept = [&](EvaluatedPlan&& ev) {
+        if (!ev.feasible) {
+          last_fail_kind = classify_fail(ev);
+          last_infeasible_reason = ev.quote ? ev.quote->error : ev.wr.error ? ev.wr.error : "outside budgets";
+        } else if (!have_global_best || better_measure(ev.meas, global_best.meas)) {
+          global_best = std::move(ev);
           have_global_best = true;
         }
+      };
+      if (certify) {
+        for (size_t mask = 0; mask < (size_t(1) << bits) && !budget->exhausted; ++mask) {
+          size_t bit = bits;
+          uint64_t left = weight_limit;
+          bool fits = true;
+          for (int id : weights) {
+            resident[size_t(id)] = uint8_t((mask >> --bit) & 1);
+            if (!resident[size_t(id)]) continue;
+            const auto bytes = m.objects[size_t(id)].bytes;
+            if (bytes > left) { fits = false; break; }
+            left -= bytes;
+          }
+          if (!fits) continue;
+          for (const auto& row : rows) hold[size_t(row.id)] = uint8_t((mask >> --bit) & 1);
+          auto ev = evaluate();
+          const bool proven = pricing ? ev.quote && ev.quote->valid &&
+              (ev.feasible || std::any_of(ev.quote->passes.begin(), ev.quote->passes.end(),
+                                         [](const auto& pass) { return !pass.fits; }))
+                                      : ev.meas.walked && ev.meas.priced;
+          saw_unproven_leaf |= !proven || ev.budget_truncated;
+          accept(std::move(ev));
+        }
+      } else {
+        auto base = evaluate();
+        bool relieved_spill = false;
+        if (!base.budget_truncated && base.meas.walked &&
+            allocate_residency(input, weights, meta, rows, pricing ? pricing->passes() : 1,
+                               pricer.resident_limit, base, resident, hold, relieved_spill)) {
+          auto placed = evaluate();
+          // The equations estimate overlap. Only the full schedule knows the actual arena, FIFO and return cost.
+          const auto execution_ms = [](const EvaluatedPlan& v) {
+            return v.quote ? v.quote->pass_ms : v.timing.pass_ms;
+          };
+          const bool spill_ok = !relieved_spill ||
+              (placed.meas.pageable_bytes < base.meas.pageable_bytes &&
+               (!input.decode_held_peak_bytes || placed.meas.held_vram_bytes <= input.decode_held_peak_bytes));
+          const bool improves = !base.feasible || (execution_ms(placed) <= execution_ms(base) + kMsEps &&
+                                                    better_measure(placed.meas, base.meas));
+          if (placed.feasible && spill_ok && improves) {
+            base = std::move(placed);
+          }
+        }
+        accept(std::move(base));
       }
-      if (budget->exhausted) break;  // depth_best above is complete and kept; no further depth is walked
+      if (budget->exhausted) break;
     }
   }
 
-  out.search_method = member_search          ? "exact_branch_and_bound"
-                      : use_branch_and_bound ? "restricted_class_count_branch_and_bound"
-                                             : "marginal_gain_knapsack";
+  out.search_method = certify ? "exact_subsets" : "analytical";
   sync_walks();
-  out.exact = member_search && !saw_unproven_leaf && !budget->exhausted;
+  out.exact = certify && !saw_unproven_leaf && !budget->exhausted;
   if (!have_global_best) {
     // Only an exact search proves its domain empty; the others only failed to find a plan.
     const std::string budgets_of = pricing ? "the budgets of every one of the work's " +
@@ -3343,7 +2471,12 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
   // One budget for the whole solve: every shape, depth, leaf, seed and repair charges it at its walk call sites.
   PrefillWalkBudget budget;
   budget.max_walks = input.max_walks;
-  if (!input.build_manifest || !input.build_speeds) {
+  auto manifest_for = [&](const HandPlanShape& sh) {
+    auto manifest = input.shared_manifest ? input.shared_manifest(sh) : nullptr;
+    if (manifest) return manifest;
+    return std::make_shared<const ResourceManifest>(input.build_manifest ? input.build_manifest(sh) : ResourceManifest{});
+  };
+  if ((!input.shared_manifest && !input.build_manifest) || !input.build_speeds) {
     if (!input.build_prefill_pricing) return solve_single_shape(input, nullptr, &budget);
     if (!input.manifest || !input.manifest->refusal.empty())  // refuses the null/refused manifest before any call
       return solve_single_shape(input, nullptr, &budget);
@@ -3416,9 +2549,8 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
       continue;
     }
 
-    const ResourceManifest m = input.build_manifest(sh);
-    // A refused shape (data or none) is refused here, before speeds, masks, pricing or any walk: its summary keeps
-    // the shape and the reason, the shape's part of the domain stays unsearched (no proof), and other shapes go on.
+    const auto manifest = manifest_for(sh);
+    const ResourceManifest& m = *manifest;
     if (!m.refusal.empty()) {
       sum.feasible = false;
       sum.fail_kind = ResidencyFailKind::other;
@@ -3451,6 +2583,7 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
 
     ResidencySolverInput sub = input;
     sub.build_manifest = {};
+    sub.shared_manifest = {};
     sub.build_speeds = {};
     sub.build_other_phase_mask = {};
     sub.build_pinned_in_other_phase_mask = {};
@@ -3466,37 +2599,13 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
     sub.shape = sh;
     sub.budgets = *shape_b;
     sub.speeds = std::move(sp);
-    if (input.build_other_phase_mask) {
-      sub.moves_off_device_in_other_phase = input.build_other_phase_mask(m);
-    } else {
-      sub.moves_off_device_in_other_phase.clear();
-    }
-    if (input.build_pinned_in_other_phase_mask) {
-      sub.pinned_in_other_phase = input.build_pinned_in_other_phase_mask(m);
-    } else {
-      sub.pinned_in_other_phase.clear();
-    }
-    if (input.build_decode_resident_mask) {
-      sub.decode_resident_in_other_phase = input.build_decode_resident_mask(m);
-    } else {
-      sub.decode_resident_in_other_phase.clear();
-    }
-    if (input.build_fixed_host_pageable_mask) {
-      sub.fixed_host_pageable = input.build_fixed_host_pageable_mask(m);
-    } else {
-      sub.fixed_host_pageable.clear();
-    }
-    if (input.build_must_be_resident_mask) {
-      sub.must_be_resident = input.build_must_be_resident_mask(m);
-    } else {
-      sub.must_be_resident.clear();
-    }
-    if (input.build_move_in_source_mask) {
-      sub.move_in_source = input.build_move_in_source_mask(m);
-    } else {
-      sub.move_in_source.clear();
-    }
-    // Each shape's manifest names its own objects, so what lies outside it (and leaves anyway) is per shape too.
+    const auto mask = [&](const OtherPhaseMaskFn& get) { return get ? get(m) : std::vector<uint8_t>{}; };
+    sub.moves_off_device_in_other_phase = mask(input.build_other_phase_mask);
+    sub.pinned_in_other_phase = mask(input.build_pinned_in_other_phase_mask);
+    sub.decode_resident_in_other_phase = mask(input.build_decode_resident_mask);
+    sub.fixed_host_pageable = mask(input.build_fixed_host_pageable_mask);
+    sub.must_be_resident = mask(input.build_must_be_resident_mask);
+    sub.move_in_source = mask(input.build_move_in_source_mask);
     if (input.build_move_in_outside) sub.move_in_outside = input.build_move_in_outside(m);
 
     // The shape's pricing, asked once and held only while this shape solves (it may alias m).
@@ -3587,7 +2696,7 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
   if (best.ok && input.emit_hand_plan_json) {
     // The winner's own manifest again (the shape's build is deterministic; the read-back refuses any other).
     const HandPlanShape win = best.hand_plan.shape;
-    emit_hand_plan(input.build_manifest(win), input, win, &best);
+    emit_hand_plan(*manifest_for(win), input, win, &best);
   }
   best.evaluated_shapes = std::move(summaries);
   return best;
@@ -3676,14 +2785,6 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
   // Fewest steps of compute right before `end` covering `need` ms; `end` when even all of them do not (0 at step 0).
   std::vector<double> prefix(n + 1, 0.0);
   for (size_t s = 0; s < n; ++s) prefix[s + 1] = prefix[s] + comp[s];
-  const auto cover = [&](size_t end, double need) -> size_t {
-    if (end == 0 || need <= 0.0) return 0;
-    const double target = prefix[end] - need;
-    const auto it = std::upper_bound(prefix.begin(), prefix.begin() + std::ptrdiff_t(end), target);
-    if (it == prefix.begin()) return end;
-    return end - size_t(it - prefix.begin() - 1);
-  };
-
   // Three lanes at price_walk_pass's nominal issue points. start_pass(): the stages of every use below P + S on the CPU
   // lane at 0 (in use order), then ONE startup pull job holding every use below P (copy FIFO at 0, after all its
   // stages); every step below P waits for that whole job, as the pricer's reads_first_pull does. begin_step(s) at
@@ -3737,53 +2838,47 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
     return std::max({gpu, link, cpu});
   };
 
-  // Candidate depths in (lo, hi]: the neighbour lo + 1, geometric steps lo + 2^k, the bound read off the walk (when
-  // inside), and hi itself; ascending, deduplicated. O(log n) replays of O(n) each, whatever the shape of the replay
-  // curve over depth (no monotonicity assumed: each candidate is replayed, the strict minimum kept).
-  const auto candidates = [](int64_t lo, int64_t hi, int64_t bound) {
-    std::vector<int64_t> out;
-    if (hi <= lo) return out;
-    for (int64_t step = 1; step > 0 && step <= hi - lo; step *= 2) out.push_back(lo + step);
-    if (bound > lo && bound <= hi) out.push_back(bound);
-    out.push_back(hi);
-    std::sort(out.begin(), out.end());
-    out.erase(std::unique(out.begin(), out.end()), out.end());
-    return out;
-  };
-
-  // The pull bound: per use u >= p0, the fewest steps of compute right before u that cover its pull (ignores the
-  // write-backs sharing the FIFO, hence one candidate, never the search limit).
-  size_t p_need = size_t(std::min(p0, n64));
-  for (size_t u = size_t(std::min(p0, n64)); u < n; ++u) {
-    if (has_pull[u]) p_need = std::max(p_need, cover(u, pull[u]));
+  // D(u,t) = u - max{j <= u : C[u] - C[j] >= t}. A transfer of t ms due at u
+  // needs D preceding steps. If a write-back overlaps that latest start, issue before it enters the FIFO.
+  int64_t p_need = p0;
+  int64_t write = -1;
+  double write_end = 0;
+  for (size_t u = 0; u < n; ++u) {
+    if (has_pull[u]) {
+      p_need = std::max(p_need, int64_t(prefill::cover(prefix, u, pull[u])));
+      // Only a startup pull (P > u) can overlap the mapping before step zero.
+      if (vmm[0] > 0.0 && pull[u] > prefix[u]) p_need = std::max(p_need, int64_t(u + 1));
+      if (write >= 0 && write_end > prefix[u] - pull[u]) p_need = std::max(p_need, int64_t(u) - write);
+    }
+    if (has_wb[u]) {
+      write = int64_t(u);
+      write_end = std::max(write_end, prefix[u + 1]) + wb[u];
+    }
   }
 
+  // Check each derived depth once against the actual startup merge and lane ordering. A deeper
+  // depth can make the first pull larger, so coverage alone does not imply a shorter pass.
   DeeperDepthProposal best;
-  int64_t best_p = p0;
-  int64_t best_s = s0;
+  int64_t best_p = p0, best_s = s0;
   best.source_replay_ms = best.replay_ms = replay(p0, s0);
   const double tie = 1e-9 * std::max(1.0, best.source_replay_ms);
-  for (const int64_t p : candidates(p0, p_limit, int64_t(p_need))) {
-    const double ms = replay(p, s0);
+  auto verify = [&](int64_t p, int64_t st) {
+    const double ms = replay(p, st);
     if (ms < best.replay_ms - tie) {
       best.replay_ms = ms;
       best_p = p;
+      best_s = st;
     }
-  }
+  };
+  if (p_need > p0 && p_limit > p0) verify(std::min(p_need, p_limit), s0);
   if (any_stage && stage_rate > 0.0) {
-    // A stage for use u is issued stage_ahead steps before its pull's issue step u - pull_ahead.
+    // A pageable stage must finish at the pull issue step u - P.
     const size_t at = size_t(std::min(best_p, n64));
-    size_t s_need = size_t(std::min(s0, n64));
+    int64_t s_need = s0;
     for (size_t u = at; u < n; ++u) {
-      if (stage[u] > 0.0) s_need = std::max(s_need, cover(u - at, stage[u]));
+      if (stage[u] > 0.0) s_need = std::max(s_need, int64_t(prefill::cover(prefix, u - at, stage[u])));
     }
-    for (const int64_t st : candidates(s0, n64, int64_t(s_need))) {
-      const double ms = replay(best_p, st);
-      if (ms < best.replay_ms - tie) {
-        best.replay_ms = ms;
-        best_s = st;
-      }
-    }
+    if (s_need > s0) verify(best_p, s_need);
   }
   if (best_p == p0 && best_s == s0) return std::nullopt;
   // A changed depth is at most p_limit (pull) or the step count (stage), both within int.

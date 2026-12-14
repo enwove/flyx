@@ -50,6 +50,16 @@
 
 namespace flyx::plan {
 
+// Only the placement lookup may refer to a previous session. Execution, KV contents,
+// source residency and the manifest always use the current session's actual key.
+inline uint64_t decode_placement_key(const interfaces::ResourceObject& o, std::optional<uint64_t> session) {
+  if (o.scope == interfaces::ObjectScope::session && session) {
+    const auto key = [&](uint64_t id) { return interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, id); };
+    if (!o.key || o.key == key(o.session_id)) return key(*session);
+  }
+  return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
+}
+
 // Everything one (work, shape) is priced against, read once.
 struct PrefillPricingInputs {
   // The work's passes under the shape (PrefillPassSplit::make with the shape as planned).  Read here only.
@@ -70,6 +80,7 @@ struct PrefillPricingInputs {
   // The decode layout resumed after the prompt's last pass (decode layout's resident keys) and its held peak.  nullptr or
   // empty: decode does not resume here, no return home is priced.
   const std::unordered_set<uint64_t>* decode_resident_keys = nullptr;
+  std::optional<uint64_t> decode_placement_session;
   uint64_t decode_held_peak_bytes = 0;
   // The move from the bound layout (R4: ResidencySolverInput's build_move_in_source_mask, build_must_be_resident_mask
   // and build_move_in_outside), each read once on the first pass's manifest.  move_in_source unset: no move priced.

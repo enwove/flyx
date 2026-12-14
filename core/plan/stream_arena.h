@@ -118,6 +118,14 @@ struct StreamArenaPlan {
   std::string error;
 };
 
+// Pricing needs the exact packed capacity, but no address table or DMA commands.
+struct StreamArenaSize {
+  bool valid;
+  uint64_t arena_bytes, peak_streamed_bytes, peak_transient_bytes;
+};
+StreamArenaSize measure_stream_arena(const interfaces::ResourceManifest& manifest, const WalkPlan& walk_plan,
+                                     const WalkResult& walk, const StreamArenaOptions& options);
+
 // Compute static non-overlapping arena offsets and coalesced H2D copy lists for every streamed piece in `walk`.
 StreamArenaPlan plan_stream_arena(const interfaces::ResourceManifest& manifest, const WalkPlan& walk_plan,
                                   const WalkResult& walk, const StreamArenaOptions& options = {});
