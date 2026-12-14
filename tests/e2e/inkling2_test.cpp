@@ -2238,7 +2238,6 @@ void test_chat_and_format(const std::string& model_path) {
 // ---- Prefill borrow execution & multi-session between-pass yield tests (mock GPU over cpu_ref) ----
 
 using namespace flyx::test::fake_borrow;
-using namespace flyx::test::fake_backend;
 
 void test_prefill_borrows_exec(const std::string& model_path) {
   std::printf("\n-- Prefill borrows execution & multi-session yield tests --\n");

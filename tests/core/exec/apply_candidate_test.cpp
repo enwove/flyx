@@ -8,7 +8,6 @@
 #include "core/plan/plan_prices.h"
 #include "core/plan/memory_table.h"
 #include "tests/common/check.h"
-#include "tests/common/borrow_test_helpers.h"
 #include "tests/common/memory_table_test_adapter.h"
 
 using namespace flyx;
@@ -282,13 +281,6 @@ plan::ApplyBackend ok_backend(const plan::ChosenCandidate& before, const plan::C
 
 int main() {
   flyx::test::print_passes = true;
-  (void)sizeof(flyx::test::fake_backend::g_free_vram);
-  {
-    flyx::test::fake_backend::ScopedFakeClock clock;
-    (void)clock;
-    check(true, "borrow_test_helpers links: shared fake-backend fault hooks available");
-  }
-
   {  // Applied publishes backend-confirmed candidate, epoch, and budgets together.
     const auto cur = candidate("L8/E4/D2048/H0/S1024/R1024", 12ull << 30);
     const auto want = candidate("L8/E2/D2048/H0/S1024/R1024", 10ull << 30);

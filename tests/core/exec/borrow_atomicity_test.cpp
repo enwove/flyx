@@ -16,22 +16,10 @@
 #include "core/plan/memory_table.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
-#include "tests/common/borrow_test_helpers.h"
 #include "tests/common/memory_table_test_adapter.h"
 
 using namespace flyx;
 using flyx::test::check;
-
-// Links the shared CPU fake-backend fault hooks into this binary (same union
-// the pre-rewrite borrow tests drove: fake_backend + fake_borrow).
-namespace {
-bool link_fake_backend_hooks() {
-  flyx::test::fake_backend::ScopedFakeClock clock;
-  (void)clock;
-  (void)sizeof(flyx::test::fake_backend::g_free_vram);
-  return true;
-}
-}  // namespace
 
 namespace {
 
@@ -238,7 +226,6 @@ struct BorrowRig {
 
 int main() {
   flyx::test::print_passes = true;
-  check(link_fake_backend_hooks(), "borrow fault matrix links the shared CPU fake-backend hooks");
 
   {  // T-applied-borrow: full borrow + in-place return at the sole barrier.
     BorrowRig rig;
