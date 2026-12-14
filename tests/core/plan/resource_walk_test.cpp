@@ -3,6 +3,7 @@
 // pull, release and write-back lists, the peak step, and the gaps between uses.
 #include <algorithm>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1761,6 +1762,139 @@ int main() {
     check(wr_hr.valid && wr_hr.resident_bytes == 0 && wr_hr.host_peak_bytes == 18ull << 20 &&
               wr_hr.resident_spans.size() == 2,
           "demand-paged Keep::host_read FP8 kv_exact bills only active pinned host granules (18 MiB)");
+  }
+  {
+    // Decode held-peak parity: a decode plan's row_result, feature_tap and non-visit kv_exact / recurrent_state sit in
+    // the sequence's unpaged allocation whatever their Keep, so walk() and simulate_flat_plan_held_peak leave out the
+    // resident drafter K/V and feature tap as well as the lent model-owned state and rows, and agree byte for byte.
+    // Visit-owned (session) K/V and state stay in the paged pool.
+    ResourceManifest m;
+    const uint64_t g = 2ull << 20;
+    const int w0 = add(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 3ull << 20);
+    const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 5ull << 20, 1, true);
+    const int dkv = add(m, "drafter K/V", ObjectKind::kv_exact, OwnerKind::model, 0, 4ull << 20, 1, true);
+    const int vst = add(m, "visit state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 1ull << 20, 1, true);
+    const int mst = add(m, "drafter state", ObjectKind::recurrent_state, OwnerKind::model, 0, 1ull << 20, 1, true);
+    const int row = add(m, "rows", ObjectKind::row_result, OwnerKind::visit, 1, 1ull << 20);
+    const int tap = add(m, "tap", ObjectKind::feature_tap, OwnerKind::model, 0, 1ull << 20);
+    auto rw = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read_write, b, 0, 0, 0}; };
+    m.steps.push_back(step("layer0", 1ull << 20,
+                           {{w0, 0, 3ull << 20, Access::read}, rw(kv, 5ull << 20), rw(dkv, 4ull << 20),
+                            rw(vst, 1ull << 20), {tap, 0, 1ull << 20, Access::write, 1ull << 20}}));
+    m.steps.push_back(step("drafter", 1ull << 20,
+                           {{w0, 0, 3ull << 20, Access::read}, rw(kv, 5ull << 20), rw(mst, 1ull << 20),
+                            {row, 0, 1ull << 20, Access::write, 1ull << 20}, {tap, 0, 1ull << 20, Access::read}}));
+    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::resident);
+    wp.keep[size_t(vst)] = plan::Keep::lent;
+    wp.keep[size_t(mst)] = plan::Keep::lent;
+    wp.keep[size_t(row)] = plan::Keep::lent;
+    plan::WalkOptions opt;
+    opt.held_granule_bytes = g;
+    opt.include_workspace_in_arena = false;
+    opt.exclude_decode_lent_rows = true;
+    const auto wr = plan::walk(m, wp, opt);
+    // w0 2 granules + kv 3 + the visit state 1 (step 0 only) + workspace 1 outside the arena.
+    check(wr.valid && wr.held_peak_bytes == 7 * g && wr.held_peak_step == 0 && wr.steps[1].held_bytes == 6 * g,
+          "decode walk holds only the paged objects: weights, visit K/V and visit state");
+    interfaces::ManifestRequest req;
+    req.rows = 1;
+    req.phase = interfaces::ManifestPhase::decode;
+    const auto flat = plan::flatten_resource_plan(m, wr, req, 1ull << 20, nullptr, &wp);
+    int sim_step = -1;
+    const uint64_t sim = plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, g, 0, &sim_step);
+    check(sim == wr.held_peak_bytes && sim_step == wr.held_peak_step,
+          "decode publish sim leaves out resident drafter K/V and taps too, matching walk byte for byte");
+
+    // The same manifest as a prefill: every object is paged, in both the walk and the sim.
+    plan::WalkOptions popt = opt;
+    popt.exclude_decode_lent_rows = false;
+    popt.include_workspace_in_arena = true;  // as flatten packs a prefill's workspace
+    const auto pwr = plan::walk(m, wp, popt);
+    req.phase = interfaces::ManifestPhase::prefill;
+    const auto pflat = plan::flatten_resource_plan(m, pwr, req, 1ull << 20, nullptr, &wp);
+    check(pwr.valid && pwr.held_peak_bytes > wr.held_peak_bytes &&
+              plan::simulate_flat_plan_held_peak(*pflat.c_plan(), ~0u, g) == pwr.held_peak_bytes,
+          "a prefill plan holds the drafter K/V, state, rows and tap and still matches its sim");
+    check(plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::model) &&
+              plan::lives_in_decode_seq_allocation(ObjectKind::recurrent_state, OwnerKind::layer) &&
+              !plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::visit) &&
+              !plan::lives_in_decode_seq_allocation(ObjectKind::kv_draft, OwnerKind::model) &&
+              !plan::lives_in_decode_seq_allocation(ObjectKind::dense_weights, OwnerKind::model),
+          "the decode sequence allocation holds rows, taps and non-visit K/V and state only");
+  }
+  {
+    // Transition host deltas between an outgoing and an incoming plan, term by term (PagedRuntime::load_plan Phase 4a).
+    ResourceManifest m;
+    const int a = add(m, "a", ObjectKind::expert_group, OwnerKind::layer, 0, 100);    // pinned -> resident single
+    const int b = add(m, "b", ObjectKind::expert_group, OwnerKind::layer, 0, 200);    // pageable -> resident single
+    const int c = add(m, "c", ObjectKind::dense_weights, OwnerKind::layer, 1, 400);   // resident single -> pinned
+    const int d = add(m, "d", ObjectKind::dense_weights, OwnerKind::layer, 2, 800);   // resident single -> pageable
+    const int e = add(m, "e", ObjectKind::expert_group, OwnerKind::layer, 3, 1600);   // pinned -> pageable
+    const int f = add(m, "f", ObjectKind::head_weights, OwnerKind::model, 0, 3200);   // pinned -> resident keep_host
+    const int fb = add(m, "fb", ObjectKind::expert_group, OwnerKind::layer, 4, 6400);  // file-backed: never moves
+    const int h = add(m, "h", ObjectKind::drafter_weights, OwnerKind::model, 0, 12800);  // resident single both
+    const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 25600, 1, true);  // not a weight
+    const size_t n = m.objects.size();
+    plan::WalkPlan out, in;
+    out.keep.assign(n, plan::Keep::streamed);
+    in.keep.assign(n, plan::Keep::streamed);
+    out.ownership.assign(n, plan::OwnershipPolicy::keep_host_for_streaming);
+    in.ownership.assign(n, plan::OwnershipPolicy::keep_host_for_streaming);
+    out.host_pageable.assign(n, 0);
+    in.host_pageable.assign(n, 0);
+    out.host_file_backed.assign(n, 0);
+    out.host_pageable[size_t(b)] = 1;
+    for (int id : {c, d, h}) {
+      out.keep[size_t(id)] = plan::Keep::resident;
+      out.ownership[size_t(id)] = plan::OwnershipPolicy::single_copy;
+    }
+    for (int id : {a, b, fb, h, kv}) {
+      in.keep[size_t(id)] = plan::Keep::resident;
+      in.ownership[size_t(id)] = plan::OwnershipPolicy::single_copy;
+    }
+    in.keep[size_t(f)] = plan::Keep::resident;
+    in.host_pageable[size_t(d)] = 1;
+    in.host_pageable[size_t(e)] = 1;
+    out.host_pageable[size_t(fb)] = 1;
+    out.host_file_backed[size_t(fb)] = 1;
+    check(plan::resolved_host_tier(out, c) == FLYX_RES_HOST_NONE &&
+              plan::resolved_host_tier(out, b) == FLYX_RES_HOST_PAGEABLE &&
+              plan::resolved_host_tier(in, f) == FLYX_RES_HOST_PINNED,
+          "resolved host tiers: single-copy resident none, else pageable or pinned");
+    const auto td = plan::transition_host_deltas(m, out, in);
+    check(td.releasing_weight_pinned == 100 && td.releasing_weight_pageable == 200 &&
+              td.retiring_weight_pinned == 400 && td.retiring_weight_pageable == 800 &&
+              td.demoting_weight_pinned == 1600,
+          "each weight lands in exactly its transition term; keep_host, file-backed, unchanged and K/V add nothing");
+    // Before: pinned holds a, e, f (4900); pageable holds b (200).
+    check(td.weight_pinned_after(4900) == 4900 - 100 - 1600 + 400 &&
+              td.weight_pageable_after(200) == 0 + 1600 + 800 && td.weight_pinned_after(0) == 400,
+          "post-transition weight host bytes follow the backend's formula, saturating at zero");
+    auto in_explicit = in;
+    in_explicit.host_tier.assign(n, int8_t(FLYX_RES_HOST_UNSPECIFIED));
+    in_explicit.host_tier[size_t(c)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+    const auto td2 = plan::transition_host_deltas(m, out, in_explicit);
+    check(td2.retiring_weight_pinned == 0 && td2.retiring_weight_pageable == 1200,
+          "an explicit incoming host tier decides where a retiring weight's copy goes");
+    bool refused = false;
+    try {
+      auto bad = in;
+      bad.host_pageable.pop_back();
+      (void)plan::transition_host_deltas(m, out, bad);
+    } catch (const std::invalid_argument&) {
+      refused = true;
+    }
+    check(refused, "mis-sized per-object vectors are refused");
+  }
+  {
+    // stage_ring_bytes rides on WalkResult and is charged in the pinned host peak under staging.
+    const auto m = three_layers();
+    auto wp = plan::floor_plan(m);
+    wp.host_pageable.assign(m.objects.size(), 1);
+    const auto wr = plan::walk(m, wp);
+    check(wr.valid && wr.stage_ring_bytes >= 100 &&
+              wr.host_peak_by_kind[size_t(ObjectKind::staging)] == wr.stage_ring_bytes,
+          "the walk exposes its staging ring and counts it in the pinned peak");
   }
   return test::finish("resource_walk_test");
 }

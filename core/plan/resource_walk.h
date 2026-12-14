@@ -147,9 +147,10 @@ struct WalkOptions {
   bool include_lent_in_arena = false;
   // Granule size for computing granule-rounded held_peak_bytes when `vmm` is nullopt (default 2 MiB CUDA VMM granule).
   uint64_t held_granule_bytes = 2ull << 20;
-  // Decode plans keep row_result, feature_tap, and non-visit drafter K/V buffers in the unpaged sequence allocation
-  // (already deducted via seq_size.unpaged_device; never mapped through ObjectTable); exclude those Keep::lent pieces
-  // from held_peak_bytes so walk matches the backend publish sim.
+  // A decode plan: objects lives_in_decode_seq_allocation() names (row_result, feature_tap, non-visit kv_exact and
+  // recurrent_state) sit in the sequence's unpaged allocation (already deducted via seq_size.unpaged_device; fixed
+  // addresses for CUDA graphs, never mapped through ObjectTable), so held_peak_bytes leaves them out whatever their
+  // Keep (resident spans and lent pieces alike), as simulate_flat_plan_held_peak and PagedRuntime::load_plan do.
   bool exclude_decode_lent_rows = false;
   // Pack Keep::resident weight objects 256B-aligned inside the shared phase pool alongside stream_arena_bytes (rounded
   // once to held_granule_bytes, matching PagedRuntime::build_decode_pool_layout) instead of charging one 2 MiB VMM
@@ -206,6 +207,48 @@ struct WalkResult {
 };
 
 WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
+
+// True for an object a decode plan keeps in the sequence's unpaged allocation rather than the paged device pool:
+// row_result, feature_tap, and kv_exact / recurrent_state not owned by a visit (drafter K/V, session state).  The one
+// rule walk() (WalkOptions::exclude_decode_lent_rows), simulate_flat_plan_held_peak (phase 1) and the backend's
+// publish simulation share.
+bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner);
+
+// The host tier an object's copy sits in under `plan` (flyx_res_host_tier, never UNSPECIFIED): the plan's explicit
+// host_tier when it names one, else none for a single_copy Keep::resident object (its host copy is released after
+// H2D), else pageable or pinned from host_pageable.  flatten_resource_plan derives the same tier.
+int8_t resolved_host_tier(const WalkPlan& plan, int object_id);
+
+// Weight host bytes that move between pinned and pageable RAM when the backend swaps the outgoing plan for the
+// incoming one (PagedRuntime::load_plan Phase 4a, before the new plan's host scratch is sized).  Mirrors the
+// backend's terms so core can hand it a transition-aware pinned / pageable peak:
+//   releasing_*  weights resident in `incoming` with single_copy ownership whose host copy exists under `outgoing`
+//                (in the outgoing tier): freed after their H2D.
+//   demoting_weight_pinned  weights not resident in `incoming`, pinned under `outgoing`, pageable under `incoming`.
+//   retiring_*   weights resident single_copy under `outgoing` (no host copy) and not resident in `incoming`: a new
+//                host copy in the incoming tier.
+// File-backed host copies (WalkPlan::host_file_backed under `outgoing`) never move and are left out.
+struct TransitionHostDeltas {
+  uint64_t releasing_weight_pinned = 0;
+  uint64_t releasing_weight_pageable = 0;
+  uint64_t demoting_weight_pinned = 0;
+  uint64_t retiring_weight_pinned = 0;
+  uint64_t retiring_weight_pageable = 0;
+
+  // The backend's post-transition weight host bytes from the pre-transition ones (saturating at zero).
+  uint64_t weight_pinned_after(uint64_t pinned_before) const {
+    const uint64_t out = releasing_weight_pinned + demoting_weight_pinned;
+    return (pinned_before > out ? pinned_before - out : 0) + retiring_weight_pinned;
+  }
+  uint64_t weight_pageable_after(uint64_t pageable_before) const {
+    return (pageable_before > releasing_weight_pageable ? pageable_before - releasing_weight_pageable : 0) +
+           demoting_weight_pinned + retiring_weight_pageable;
+  }
+};
+
+// Refuses (std::invalid_argument) plans whose per-object vectors do not match the manifest's objects.
+TransitionHostDeltas transition_host_deltas(const interfaces::ResourceManifest& manifest, const WalkPlan& outgoing,
+                                            const WalkPlan& incoming);
 
 // Sorted, merged union of read/write byte intervals touched by manifest.steps for object `obj_id` (clamped to
 // [0, o.bytes)). Empty when the object is not persistent non-weight state or has no uses in manifest.steps.
@@ -316,6 +359,7 @@ FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manif
 
 // Pure-CPU mirror of PagedRuntime::load_plan Phase 4a device-pool simulation: returns the exact granule-rounded
 // device VRAM peak (resident pins + single pre-mapped transient arena + active lent pieces + any unarena'd workspace).
+// A decode plan (phase 1) leaves out every piece of an object lives_in_decode_seq_allocation() names.
 uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t active_classes_mask,
                                       uint64_t granule_bytes, uint64_t existing_arena_mapped_bytes = 0,
                                       int* peak_step_out = nullptr);

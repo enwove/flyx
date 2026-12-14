@@ -1231,11 +1231,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     if (p.bytes == 0 || p.object < 0 || size_t(p.object) >= m.objects.size()) return false;
     if (plan.keep[size_t(p.object)] != Keep::lent) return false;
     const auto& obj = m.objects[size_t(p.object)];
-    if (options.exclude_decode_lent_rows &&
-        (obj.kind == interfaces::ObjectKind::row_result || obj.kind == interfaces::ObjectKind::feature_tap ||
-         ((obj.kind == interfaces::ObjectKind::kv_exact || obj.kind == interfaces::ObjectKind::recurrent_state) &&
-          obj.owner.kind != interfaces::OwnerKind::visit)))
-      return false;
+    if (options.exclude_decode_lent_rows && lives_in_decode_seq_allocation(obj.kind, obj.owner.kind)) return false;
     return kind_active(obj.kind);
   };
   auto is_packed_pool_weight = [&](const ResourceObject& o) -> bool {
@@ -1247,6 +1243,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   uint64_t packed_res_weights_bytes = 0;
   for (const auto& o : m.objects) {
     if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
+      if (options.exclude_decode_lent_rows && lives_in_decode_seq_allocation(o.kind, o.owner.kind)) continue;
       if (is_packed_pool_weight(o)) {
         packed_res_weights_bytes = ((packed_res_weights_bytes + 255ull) & ~255ull) + o.bytes;
       } else if (active_state_partial[size_t(o.id)]) {
@@ -1742,6 +1739,70 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   return out;
 }
 
+bool lives_in_decode_seq_allocation(interfaces::ObjectKind kind, interfaces::OwnerKind owner) {
+  using interfaces::ObjectKind;
+  if (kind == ObjectKind::row_result || kind == ObjectKind::feature_tap) return true;
+  return (kind == ObjectKind::kv_exact || kind == ObjectKind::recurrent_state) &&
+         owner != interfaces::OwnerKind::visit;
+}
+
+int8_t resolved_host_tier(const WalkPlan& plan, int object_id) {
+  const size_t id = size_t(object_id);
+  if (id < plan.host_tier.size() && plan.host_tier[id] != int8_t(FLYX_RES_HOST_UNSPECIFIED)) return plan.host_tier[id];
+  const bool resident = id < plan.keep.size() && plan.keep[id] == Keep::resident;
+  const bool single_copy = id < plan.ownership.size() && plan.ownership[id] == OwnershipPolicy::single_copy;
+  if (resident && single_copy) return int8_t(FLYX_RES_HOST_NONE);
+  const bool pageable = id < plan.host_pageable.size() && plan.host_pageable[id] != 0;
+  return int8_t(pageable ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED);
+}
+
+TransitionHostDeltas transition_host_deltas(const interfaces::ResourceManifest& manifest, const WalkPlan& outgoing,
+                                            const WalkPlan& incoming) {
+  const size_t n = manifest.objects.size();
+  auto check_plan = [&](const WalkPlan& p, const char* which) {
+    auto bad = [&](size_t sz) { return sz != 0 && sz != n; };
+    if (p.keep.size() != n || bad(p.ownership.size()) || bad(p.host_tier.size()) || bad(p.host_pageable.size()) ||
+        bad(p.host_file_backed.size()))
+      throw std::invalid_argument(std::string("transition_host_deltas: the ") + which +
+                                  " plan's per-object vectors do not match the manifest's objects");
+  };
+  check_plan(outgoing, "outgoing");
+  check_plan(incoming, "incoming");
+  auto is_weight = [](interfaces::ObjectKind k) {
+    using interfaces::ObjectKind;
+    return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
+           k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
+  };
+  TransitionHostDeltas d;
+  for (const ResourceObject& o : manifest.objects) {
+    const size_t id = size_t(o.id);
+    if (o.bytes == 0 || !is_weight(o.kind)) continue;
+    if (id < outgoing.host_file_backed.size() && outgoing.host_file_backed[id] != 0) continue;
+    const int8_t tier_out = resolved_host_tier(outgoing, o.id);
+    const int8_t tier_in = resolved_host_tier(incoming, o.id);
+    const bool res_out = outgoing.keep[id] == Keep::resident;
+    const bool res_in = incoming.keep[id] == Keep::resident;
+    const bool single_copy_in = id < incoming.ownership.size() && incoming.ownership[id] == OwnershipPolicy::single_copy;
+    if (res_in) {
+      if (!single_copy_in) continue;
+      if (tier_out == int8_t(FLYX_RES_HOST_PINNED)) d.releasing_weight_pinned += o.bytes;
+      else if (tier_out == int8_t(FLYX_RES_HOST_PAGEABLE)) d.releasing_weight_pageable += o.bytes;
+      continue;
+    }
+    if (res_out && tier_out == int8_t(FLYX_RES_HOST_NONE)) {
+      // A host copy is made again; an incoming plan that names no host tier keeps the outgoing pageable flag.
+      const bool dst_pageable =
+          tier_in == int8_t(FLYX_RES_HOST_PAGEABLE) ||
+          (tier_in == int8_t(FLYX_RES_HOST_NONE) && id < outgoing.host_pageable.size() && outgoing.host_pageable[id]);
+      (dst_pageable ? d.retiring_weight_pageable : d.retiring_weight_pinned) += o.bytes;
+      continue;
+    }
+    if (tier_out == int8_t(FLYX_RES_HOST_PINNED) && tier_in == int8_t(FLYX_RES_HOST_PAGEABLE))
+      d.demoting_weight_pinned += o.bytes;
+  }
+  return d;
+}
+
 uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t active_classes_mask,
                                       uint64_t granule_bytes, uint64_t existing_arena_mapped_bytes,
                                       int* peak_step_out) {
@@ -1784,14 +1845,15 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
   uint64_t peak_dev_bytes = 0;
   int peak_step = 0;
   std::unordered_map<int32_t, std::vector<uint32_t>> sim_refs;
-  auto skip_decode_lent_row = [&](int32_t obj_idx, bool is_resident) {
-    return plan.phase == 1u && !is_resident && obj_idx >= 0 && uint32_t(obj_idx) < plan.n_objects &&
-           (plan.objects[obj_idx].kind == int32_t(interfaces::ObjectKind::row_result) ||
-            plan.objects[obj_idx].kind == int32_t(interfaces::ObjectKind::feature_tap));
+  // PagedRuntime::load_plan skips these for every piece of a decode plan, resident pins included.
+  auto skip_decode_seq_object = [&](int32_t obj_idx) {
+    if (plan.phase != 1u || obj_idx < 0 || uint32_t(obj_idx) >= plan.n_objects) return false;
+    const flyx_res_object& fo = plan.objects[obj_idx];
+    return lives_in_decode_seq_allocation(interfaces::ObjectKind(fo.kind), interfaces::OwnerKind(fo.owner_kind));
   };
-  auto sim_add = [&](int32_t obj_idx, uint64_t offset, uint64_t bytes, uint64_t arena_off, bool is_resident) {
+  auto sim_add = [&](int32_t obj_idx, uint64_t offset, uint64_t bytes, uint64_t arena_off) {
     if (bytes == 0 || !obj_active(obj_idx) || arena_off != FLYX_RES_NO_ARENA_OFFSET) return;
-    if (skip_decode_lent_row(obj_idx, is_resident)) return;
+    if (skip_decode_seq_object(obj_idx)) return;
     auto& refs = sim_refs[obj_idx];
     const uint64_t g0 = offset / gran;
     const uint64_t g1 = (offset + bytes + gran - 1) / gran;
@@ -1802,7 +1864,7 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
   };
   auto sim_sub = [&](int32_t obj_idx, uint64_t offset, uint64_t bytes, uint64_t arena_off) {
     if (bytes == 0 || !obj_active(obj_idx) || arena_off != FLYX_RES_NO_ARENA_OFFSET) return;
-    if (skip_decode_lent_row(obj_idx, false)) return;
+    if (skip_decode_seq_object(obj_idx)) return;
     auto& refs = sim_refs[obj_idx];
     const uint64_t g0 = offset / gran;
     const uint64_t g1 = (offset + bytes + gran - 1) / gran;
@@ -1830,15 +1892,15 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
     if (fo.resident != 0 && fo.bytes > 0) {
       const auto it = res_spans_by_obj.find(int32_t(i));
       if (it != res_spans_by_obj.end()) {
-        for (const auto& sp : it->second) sim_add(int32_t(i), sp.offset, sp.bytes, FLYX_RES_NO_ARENA_OFFSET, true);
+        for (const auto& sp : it->second) sim_add(int32_t(i), sp.offset, sp.bytes, FLYX_RES_NO_ARENA_OFFSET);
       } else {
-        sim_add(int32_t(i), 0, fo.bytes, FLYX_RES_NO_ARENA_OFFSET, true);
+        sim_add(int32_t(i), 0, fo.bytes, FLYX_RES_NO_ARENA_OFFSET);
       }
     }
   }
   for (uint32_t i = 0; i < plan.n_pull_before_first; ++i) {
     const auto& p = plan.pull_before_first[i];
-    sim_add(p.object, p.offset, p.bytes, p.arena_offset, false);
+    sim_add(p.object, p.offset, p.bytes, p.arena_offset);
   }
   consider_peak(0, 0);
   for (uint32_t si = 0; si < plan.n_steps; ++si) {
@@ -1849,11 +1911,11 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
             : 0;
     for (uint32_t k = 0; k < st.alloc_count; ++k) {
       const auto& p = plan.pieces[st.alloc_offset + k];
-      sim_add(p.object, p.offset, p.bytes, p.arena_offset, false);
+      sim_add(p.object, p.offset, p.bytes, p.arena_offset);
     }
     for (uint32_t k = 0; k < st.pull_count; ++k) {
       const auto& p = plan.pieces[st.pull_offset + k];
-      sim_add(p.object, p.offset, p.bytes, p.arena_offset, false);
+      sim_add(p.object, p.offset, p.bytes, p.arena_offset);
     }
     consider_peak(int(si), cur_ws_bytes);
     for (uint32_t k = 0; k < st.release_count; ++k) {
