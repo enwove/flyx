@@ -2145,8 +2145,10 @@ void test_hc() {
     };
 
     // Tiny (H=32, C=4, rank=32, R=3) + multi-CTA-Y (R=5 & R=16, exercising blockIdx.y > 0) + real Flash-Next
-    // (H=2560, C=4, rank=320, R=1 & R=4) + real qwen4exp (H=2048, C=4, rank=512, R=1 & R=4) + multi-pass streams
-    // (C=8) + H > 5120 tail (H=5632).
+    // (H=2560, C=4, rank=320, R=1 & R=4) + real qwen4exp (H=2048, C=4, rank=512, R=1 & R=4) + real Qwen4-35B-A3B
+    // (H=2048, C=4, rank=256: every row count the Q8_0 kernels pick a tile for, R=1, 2, 4, 8, 15 (two y blocks, the
+    // second partial) and 16, each against float64, the unfused path and, row by row, R=1) + multi-pass streams (C=8)
+    // + H > 5120 tail (H=5632).
     run_hc_shape(R, C, H, 32, true, "hc tiny(R=3,H=32)");
     run_hc_shape(5, 4, 256, 64, true, "hc multi-y(R=5,H=256)");
     run_hc_shape(16, 4, 256, 64, true, "hc multi-y(R=16,H=256)");
@@ -2156,8 +2158,8 @@ void test_hc() {
     run_hc_shape(4, 4, 2048, 512, true, "hc qwen4(R=4,H=2048)");
     run_hc_shape(2, 8, 64, 96, true, "hc streams8(R=2,C=8,H=64)");
     run_hc_shape(11, 8, 64, 96, true, "hc streams8(R=11,C=8,H=64)");
-    run_hc_shape(8, 4, 2048, 256, false, "hc qwen4(R=8,H=2048,rk=256)");
-    run_hc_shape(16, 4, 2048, 256, false, "hc qwen4(R=16,H=2048,rk=256)");
+    for (int r_rows : {1, 2, 4, 8, 15, 16})
+      run_hc_shape(r_rows, 4, 2048, 256, true, "hc qwen4(R=" + std::to_string(r_rows) + ",H=2048,rk=256)");
     run_hc_shape(2, 2, 5632, 0, false, "hc wide(R=2,H=5632)");
 
     // hc_scatter_rmsnorm R=16 (spread) vs R=17 (non-spread) boundary bit-identity.

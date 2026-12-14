@@ -196,33 +196,82 @@ __global__ void __launch_bounds__(512, 2)
   if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xval * inv, offset + wval));
 }
 
+// Sums v[q] (q < N, N a power of two) over each aligned group of 2 M lanes by the butterfly pairs of __shfl_xor at
+// masks M, M / 2, ..., 1 (warp_sum's tree for M = 16), halving the values a lane carries at every mask while it carries
+// more than one: lane l ends with the sum of q = hc_tree_index<N, M>(l) in v[0], which the lanes with
+// hc_tree_owner<N, M>(l) hold alone.  Every pair sum is a + b of the same two partials whatever N is (float addition
+// commutes), so q's bits are those of warp_sum over its own partials: a row's result never depends on how many rows
+// or columns share the reduction (Gate 4).
+template <int S, int N, int M>
+__device__ __forceinline__ void hc_tree_sum(float (&v)[S], int lane) {
+  if constexpr (M > 0) {
+    if constexpr (N >= 2) {
+      constexpr int H = N / 2;
+      const bool upper = (lane & M) != 0;
+#pragma unroll
+      for (int k = 0; k < H; ++k) {
+        const float send = upper ? v[k] : v[k + H];
+        const float keep = upper ? v[k + H] : v[k];
+        v[k] = keep + __shfl_xor_sync(0xffffffffu, send, M);
+      }
+      hc_tree_sum<S, H, M / 2>(v, lane);
+    } else {
+      v[0] += __shfl_xor_sync(0xffffffffu, v[0], M);
+      hc_tree_sum<S, 1, M / 2>(v, lane);
+    }
+  }
+}
+template <int N, int M>
+__device__ __forceinline__ int hc_tree_index(int lane) {
+  int q = 0, n = N;
+#pragma unroll
+  for (int m = M; m > 0; m >>= 1)
+    if (n >= 2) {
+      n >>= 1;
+      if (lane & m) q += n;
+    }
+  return q;
+}
+template <int N, int M>
+__device__ __forceinline__ bool hc_tree_owner(int lane) {
+  return (lane & (2 * M / N - 1)) == 0;
+}
+
 // Fused HC Q8_0 down projection + silu(v / streams) + optional inject projection (stacked Q8_0, separate Q8_0,
-// or separate BF16 reading hc_norm). One 256-thread (8-warp) CTA per output column (and up to RB rows),
-// saturating SMs on narrow-N decode with coalesced 16-byte loads, 2-deep weight prefetch, and a fixed
-// 8-warp balanced tree reduction (strictly R-independent, Gate 4).
-template <int RB>
-__global__ void __launch_bounds__(256)
+// or separate BF16 reading hc_norm).  A 256-thread (8-warp) CTA computes NC output columns for up to RB rows: blocks
+// [0, act_ctas) the down projection's columns, the rest the inject columns (NC per block in Q8_0, one in BF16).  Thread
+// (g0, h) = (tid / 2, tid % 2) takes half h of the groups g0, g0 + 128, ... of each column in that order; each 16-byte
+// load of a row's staged Q8 inputs feeds all NC columns (an NC-th of the L2 reads of one column per block), and every
+// weight of a thread's first two groups is in flight before pdl_wait.  A column's sum per row: the thread's sequential
+// partial, warp_sum's tree over the warp (hc_tree_sum), then ((w0 + w1) + (w2 + w3)) + ((w4 + w5) + (w6 + w7)) over
+// the warps: the same for every RB and NC (strictly R-independent, Gate 4).
+template <int RB, int NC>
+__global__ void __launch_bounds__(256, 2)
     k_hc_down_silu_q8(const int8_t* q8_a, const float* q8_d, const float* hc_norm,
                       const uint8_t* __restrict__ down_data, const uint16_t* __restrict__ down_scales,
                       const uint8_t* __restrict__ inj_data, const uint16_t* __restrict__ inj_scales,
                       const bf16* __restrict__ inj_bf16, float* __restrict__ act_out, float* __restrict__ inj_out,
-                      int rows, int streams, int W, int rank) {
+                      int rows, int streams, int W, int rank, int act_ctas) {
+  static_assert((NC * RB & (NC * RB - 1)) == 0 && NC * RB <= 32, "NC * RB: a power of two up to 32");
+  constexpr int NV = NC * RB;
   pdl_trigger();
-  const int col = int(blockIdx.x);
   const int r0 = int(blockIdx.y) * RB;
   const int nb = min(RB, rows - r0);
   const int tid = threadIdx.x;
   const int lane = tid & 31, warp = tid >> 5;
-  const bool is_inj = col >= rank;
-  const bool use_bf16_inj = is_inj && inj_bf16 != nullptr;
+  const bool inj_cta = int(blockIdx.x) >= act_ctas;
+  const bool use_bf16_inj = inj_cta && inj_bf16 != nullptr;
+  // first: the block's first column among the down projection's (or the inject's) columns; ncols of them are real.
+  const int first = inj_cta ? (int(blockIdx.x) - act_ctas) * (use_bf16_inj ? 1 : NC) : int(blockIdx.x) * NC;
+  const int ncols = use_bf16_inj ? 1 : min(NC, (inj_cta ? streams : rank) - first);
 
-  float acc[RB];
+  float acc[NV];
 #pragma unroll
-  for (int b = 0; b < RB; ++b) acc[b] = 0.f;
+  for (int v = 0; v < NV; ++v) acc[v] = 0.f;
 
   if (use_bf16_inj) {
     const int n8 = W >> 3;
-    const uint4* w16 = reinterpret_cast<const uint4*>(inj_bf16 + size_t(col - rank) * W);
+    const uint4* w16 = reinterpret_cast<const uint4*>(inj_bf16 + size_t(first) * W);
     uint4 w_cur = tid < n8 ? w16[tid] : make_uint4(0u, 0u, 0u, 0u);
     pdl_wait();
     for (int k8 = tid; k8 < n8; k8 += 256) {
@@ -234,67 +283,102 @@ __global__ void __launch_bounds__(256)
       const float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w_cur.w));
 #pragma unroll
       for (int b = 0; b < RB; ++b) {
-        if (b >= nb) break;
-        const float4* xr4 = reinterpret_cast<const float4*>(hc_norm + size_t(r0 + b) * W);
-        const float4 x0 = xr4[2 * k8];
-        const float4 x1 = xr4[2 * k8 + 1];
-        acc[b] = __fmaf_rn(x0.x, f0.x, acc[b]);
-        acc[b] = __fmaf_rn(x0.y, f0.y, acc[b]);
-        acc[b] = __fmaf_rn(x0.z, f1.x, acc[b]);
-        acc[b] = __fmaf_rn(x0.w, f1.y, acc[b]);
-        acc[b] = __fmaf_rn(x1.x, f2.x, acc[b]);
-        acc[b] = __fmaf_rn(x1.y, f2.y, acc[b]);
-        acc[b] = __fmaf_rn(x1.z, f3.x, acc[b]);
-        acc[b] = __fmaf_rn(x1.w, f3.y, acc[b]);
+        if (b < nb) {
+          const float4* xr4 = reinterpret_cast<const float4*>(hc_norm + size_t(r0 + b) * W);
+          const float4 x0 = xr4[2 * k8];
+          const float4 x1 = xr4[2 * k8 + 1];
+          float a = acc[b];
+          a = __fmaf_rn(x0.x, f0.x, a);
+          a = __fmaf_rn(x0.y, f0.y, a);
+          a = __fmaf_rn(x0.z, f1.x, a);
+          a = __fmaf_rn(x0.w, f1.y, a);
+          a = __fmaf_rn(x1.x, f2.x, a);
+          a = __fmaf_rn(x1.y, f2.y, a);
+          a = __fmaf_rn(x1.z, f3.x, a);
+          a = __fmaf_rn(x1.w, f3.y, a);
+          acc[b] = a;  // column 0's row b: acc[0 * RB + b]
+        }
       }
       w_cur = w_next;
     }
   } else {
     const int nblk = W >> 5;
-    const bool sep_q8_inj = is_inj && inj_data != nullptr;
-    const size_t w_row = sep_q8_inj ? size_t(col - rank) : size_t(col);
-    const uint4* w16 = reinterpret_cast<const uint4*>((sep_q8_inj ? inj_data : down_data) + w_row * W);
-    const uint16_t* wsc = (sep_q8_inj ? inj_scales : down_scales) + w_row * nblk;
-    const int g0 = tid >> 1, h = tid & 1;
-    uint4 w_cur = g0 < nblk ? w16[2 * g0 + h] : make_uint4(0u, 0u, 0u, 0u);
-    uint16_t ws_cur = g0 < nblk ? wsc[g0] : 0;
-    pdl_wait();
-    for (int g = g0; g < nblk; g += 128) {
-      const int g_next = g + 128;
-      const uint4 w_next = g_next < nblk ? w16[2 * g_next + h] : make_uint4(0u, 0u, 0u, 0u);
-      const uint16_t ws_next = g_next < nblk ? wsc[g_next] : 0;
-      const float ws = __half2float(__ushort_as_half(ws_cur));
-      const int q8_off = round_q8_at(g, nblk, h);
+    const uint4* w16[NC];
+    const uint16_t* wsc[NC];
 #pragma unroll
-      for (int b = 0; b < RB; ++b) {
-        if (b >= nb) break;
-        const uint4 xv = *reinterpret_cast<const uint4*>(q8_a + size_t(r0 + b) * W + q8_off);
-        int dp = 0;
-        dp = __dp4a(int(w_cur.x), int(xv.x), dp);
-        dp = __dp4a(int(w_cur.y), int(xv.y), dp);
-        dp = __dp4a(int(w_cur.z), int(xv.z), dp);
-        dp = __dp4a(int(w_cur.w), int(xv.w), dp);
-        acc[b] = __fmaf_rn(float(dp), ws * q8_d[size_t(r0 + b) * nblk + g], acc[b]);
+    for (int n = 0; n < NC; ++n) {
+      // Columns past the block's last real one read its weights again (L1 hits): their sums are never stored.
+      const size_t row = size_t(first + min(n, ncols - 1));
+      const bool sep = inj_cta && inj_data != nullptr;
+      const size_t w_row = inj_cta && !sep ? size_t(rank) + row : row;
+      w16[n] = reinterpret_cast<const uint4*>((sep ? inj_data : down_data) + w_row * W);
+      wsc[n] = (sep ? inj_scales : down_scales) + w_row * nblk;
+    }
+    const int g0 = tid >> 1, h = tid & 1;
+    uint4 wa[NC], wb[NC];
+    float sa[NC], sb[NC];
+    auto load = [&](uint4 (&w)[NC], float (&s)[NC], int g) {
+#pragma unroll
+      for (int n = 0; n < NC; ++n) {
+        w[n] = g < nblk ? w16[n][2 * g + h] : make_uint4(0u, 0u, 0u, 0u);
+        s[n] = g < nblk ? __half2float(__ushort_as_half(wsc[n][g])) : 0.f;
       }
-      w_cur = w_next;
-      ws_cur = ws_next;
+    };
+    load(wa, sa, g0);
+    load(wb, sb, g0 + 128);
+    pdl_wait();
+    for (int g = g0; g < nblk; g += 256) {
+      const int g1 = g + 128;
+      const bool has1 = g1 < nblk;
+      const int offa = round_q8_at(g, nblk, h), offb = has1 ? round_q8_at(g1, nblk, h) : 0;
+#pragma unroll
+      for (int rb = 0; rb < RB; ++rb) {
+        if (rb < nb) {
+          const int8_t* xr = q8_a + size_t(r0 + rb) * W;
+          const float* dr = q8_d + size_t(r0 + rb) * nblk;
+          const uint4 xa = *reinterpret_cast<const uint4*>(xr + offa);
+          const float da = dr[g];
+          const uint4 xb = has1 ? *reinterpret_cast<const uint4*>(xr + offb) : make_uint4(0u, 0u, 0u, 0u);
+          const float db = has1 ? dr[g1] : 0.f;
+#pragma unroll
+          for (int n = 0; n < NC; ++n) {
+            int dp = 0;
+            dp = __dp4a(int(wa[n].x), int(xa.x), dp);
+            dp = __dp4a(int(wa[n].y), int(xa.y), dp);
+            dp = __dp4a(int(wa[n].z), int(xa.z), dp);
+            dp = __dp4a(int(wa[n].w), int(xa.w), dp);
+            float a = __fmaf_rn(float(dp), sa[n] * da, acc[n * RB + rb]);
+            if (has1) {
+              int dq = 0;
+              dq = __dp4a(int(wb[n].x), int(xb.x), dq);
+              dq = __dp4a(int(wb[n].y), int(xb.y), dq);
+              dq = __dp4a(int(wb[n].z), int(xb.z), dq);
+              dq = __dp4a(int(wb[n].w), int(xb.w), dq);
+              a = __fmaf_rn(float(dq), sb[n] * db, a);
+            }
+            acc[n * RB + rb] = a;
+          }
+        }
+      }
+      load(wa, sa, g + 256);
+      load(wb, sb, g + 384);
     }
   }
 
-  __shared__ float sh[RB][8];
-#pragma unroll
-  for (int b = 0; b < RB; ++b) {
-    const float ws = warp_sum(acc[b]);
-    if (lane == 0) sh[b][warp] = ws;
-  }
+  __shared__ float sh[NV][8];
+  hc_tree_sum<NV, NV, 16>(acc, lane);
+  if (hc_tree_owner<NV, 16>(lane)) sh[hc_tree_index<NV, 16>(lane)][warp] = acc[0];
   __syncthreads();
-  if (tid < nb) {
-    const float s0 = (sh[tid][0] + sh[tid][1]) + (sh[tid][2] + sh[tid][3]);
-    const float s1 = (sh[tid][4] + sh[tid][5]) + (sh[tid][6] + sh[tid][7]);
-    const float sum = s0 + s1;
-    const int r = r0 + tid;
-    if (is_inj) inj_out[size_t(r) * streams + (col - rank)] = sum;
-    else act_out[size_t(r) * rank + col] = silu(sum / float(streams));
+  if (tid < NV) {
+    const int n = tid / RB, rb = tid % RB;
+    if (n < ncols && rb < nb) {
+      const float s0 = (sh[tid][0] + sh[tid][1]) + (sh[tid][2] + sh[tid][3]);
+      const float s1 = (sh[tid][4] + sh[tid][5]) + (sh[tid][6] + sh[tid][7]);
+      const float sum = s0 + s1;
+      const int r = r0 + rb;
+      if (inj_cta) inj_out[size_t(r) * streams + first + n] = sum;
+      else act_out[size_t(r) * rank + first + n] = silu(sum / float(streams));
+    }
   }
 }
 
@@ -363,7 +447,7 @@ __global__ void __launch_bounds__(256)
 // 1024 threads (32 warps), 1 warp per output column i = blockIdx.x * 32 + warp, up to RB rows per blockIdx.y.
 // Within each warp, 4 8-lane sub-warps cover up to 4 streams simultaneously with coalesced 128-byte
 // uint4 loads, preloading the first 128 bytes of static weights before pdl_wait() and reusing each loaded
-// weight block across all RB rows in registers (up to 16x less DRAM traffic in speculative rounds).
+// weight block across all RB rows in registers (up to 8x less DRAM traffic in speculative rounds).
 // Warps 0..nb-1 write x plus optional linear/MoE Q8 staging in parallel (strictly R-independent, Gate 4).
 template <int RB, bool SINGLE_C = false>
 __global__ void __launch_bounds__(1024, 1)
@@ -674,17 +758,21 @@ void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const b
   } else if (down_q8.rows < rank) {
     throw std::runtime_error("hc_down_silu_q8: down weights have fewer than rank rows");
   }
-  const int total_n = inject_out ? (rank + streams) : rank;
-  auto run = [&](auto rb_tag) {
+  // RB rows and NC columns a block: NC * RB accumulators a thread (at most 32 there, no spills), each row's Q8 inputs
+  // read once for NC columns; rounds past 8 rows take more blocks in y (the weights then come from L2).
+  auto run = [&](auto rb_tag, auto nc_tag) {
     constexpr int RB = decltype(rb_tag)::value;
-    launch_dependent(k_hc_down_silu_q8<RB>, dim3(total_n, ceil_div(rows, RB)), dim3(256), L, L.scratch->q8,
-                     L.scratch->q8_scale, hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales,
-                     inject_out ? inject_bf16 : nullptr, act, inject_out, rows, streams, W, rank);
+    constexpr int NC = decltype(nc_tag)::value;
+    const int act_ctas = ceil_div(rank, NC);
+    const int inj_ctas = !inject_out ? 0 : inject_bf16 ? streams : ceil_div(streams, NC);
+    launch_dependent(k_hc_down_silu_q8<RB, NC>, dim3(act_ctas + inj_ctas, ceil_div(rows, RB)), dim3(256), L,
+                     L.scratch->q8, L.scratch->q8_scale, hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales,
+                     inject_out ? inject_bf16 : nullptr, act, inject_out, rows, streams, W, rank, act_ctas);
   };
-  if (rows == 1) run(std::integral_constant<int, 1>{});
-  else if (rows <= 4) run(std::integral_constant<int, 4>{});
-  else if (rows <= 8) run(std::integral_constant<int, 8>{});
-  else run(std::integral_constant<int, 16>{});
+  if (rows == 1) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+  else if (rows == 2) run(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
+  else if (rows <= 4) run(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
+  else run(std::integral_constant<int, 8>{}, std::integral_constant<int, 4>{});
 }
 
 void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* x, int rows, int streams, int hidden,
@@ -724,6 +812,7 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
     moe_o.q8_sums = moe_mins ? moe_sc->q8_s : nullptr;
     moe_o.q8_k = hidden;
   }
+  // A row's shared memory: its Q8 inputs, their scales and its 32 outputs.
   const size_t row_smem = size_t(rank) + (size_t(rank / 32) + 32u) * sizeof(float);
   constexpr size_t kMaxStaticSmem = 48u * 1024u;
   auto run = [&](auto rb_tag, auto sc_tag) {
@@ -733,22 +822,22 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
                           size_t(RB) * row_smem, L, act, up_q8.data, up_q8.scales, hc_norm, x, rows, streams, hidden,
                           rank, o, moe_o);
   };
+  // Up to 8 rows a block (zero register spills; rounds past 8 rows take more blocks in y, the weights from L2).
   if (rows == 1) {
-    run(std::integral_constant<int, 1>{}, std::false_type{});
+    if (streams <= 4) run(std::integral_constant<int, 1>{}, std::true_type{});
+    else run(std::integral_constant<int, 1>{}, std::false_type{});
   } else if (rows <= 4 && 4u * row_smem <= kMaxStaticSmem) {
     if (streams <= 4) run(std::integral_constant<int, 4>{}, std::true_type{});
     else run(std::integral_constant<int, 4>{}, std::false_type{});
-  } else if (rows <= 8 && 8u * row_smem <= kMaxStaticSmem) {
+  } else if (8u * row_smem <= kMaxStaticSmem) {
     if (streams <= 4) run(std::integral_constant<int, 8>{}, std::true_type{});
     else run(std::integral_constant<int, 8>{}, std::false_type{});
-  } else if (streams <= 4 && 16u * row_smem <= kMaxStaticSmem) {
-    run(std::integral_constant<int, 16>{}, std::true_type{});
-  } else if (8u * row_smem <= kMaxStaticSmem) {
-    run(std::integral_constant<int, 8>{}, std::false_type{});
   } else if (4u * row_smem <= kMaxStaticSmem) {
-    run(std::integral_constant<int, 4>{}, std::false_type{});
+    if (streams <= 4) run(std::integral_constant<int, 4>{}, std::true_type{});
+    else run(std::integral_constant<int, 4>{}, std::false_type{});
   } else {
-    run(std::integral_constant<int, 1>{}, std::false_type{});
+    if (streams <= 4) run(std::integral_constant<int, 1>{}, std::true_type{});
+    else run(std::integral_constant<int, 1>{}, std::false_type{});
   }
 }
 
