@@ -38,7 +38,8 @@ struct PackedRowsOptions {
   size_t io_threads = 4;
   // Page reads a batch may have in flight at once, the pool growing to the readers that takes (one a page, or one a
   // kBatchPages of them with read_batch), so that a miss costs one read's latency, not one per io_threads of them;
-  // 0: io_threads readers only.  The caller derives it from the pages one decode round can read.
+  // 0: io_threads readers (with read_batch io_threads x kBatchPages pages, a batch still waking one reader per
+  // kBatchPages of its pages).  PackedRows::max_readers_for gives the pool it takes.
   size_t io_depth = 0;
   // Opt-in only (default off so idle servers never defeat NVMe APST sleep or poll network storage).
   bool keepalive = false;
@@ -71,6 +72,21 @@ class PackedRows {
     size_t unique_bytes() const { return unique_ids.size() * stride; }
   };
   using Options = PackedRowsOptions;
+
+  // The readers a disk store's pool may grow to: none at io_threads 0; through read_batch one per kBatchPages of
+  // io_depth's pages, at most io_threads (io_depth 0: io_threads, so a long prompt's batch is read by them all at once
+  // while a decode round of at most kBatchPages pages wakes one); else one a page, io_depth of them, io_threads at
+  // least.  bind.cpp counts the pool's pages at load from it (pool_pages_for).
+  static size_t max_readers_for(bool has_read_batch, const Options& opts) {
+    if (opts.io_threads == 0) return 0;
+    if (!has_read_batch) return std::max(opts.io_depth, opts.io_threads);
+    if (opts.io_depth == 0) return opts.io_threads;
+    return std::clamp<size_t>((opts.io_depth + kBatchPages - 1) / kBatchPages, 1, opts.io_threads);
+  }
+  // The page buffers that pool may come to hold: worker_pool_pages() of a disk store given these options.
+  static size_t pool_pages_for(bool has_read_batch, const Options& opts) {
+    return max_readers_for(has_read_batch, opts) * (has_read_batch ? kBatchPages : 1);
+  }
 
   struct Stats {
     uint64_t hits = 0;             // row cache hits
@@ -166,6 +182,9 @@ class PackedRows {
     std::vector<PageSlice> slices;
     std::vector<PageTask> pages;
     size_t chunk = 1;  // pages a reader takes at once
+    // Whether the rows read go to the row cache: not where the batch misses more rows than the cache holds (a long
+    // prompt's), which would sweep the rows decode rounds keep hitting out of it for rows read once.
+    bool cache_insert = true;
     std::atomic<size_t> next_page{0};
     std::atomic<size_t> done_pages{0};
     std::atomic<bool> failed{false};
@@ -235,14 +254,7 @@ class PackedRows {
     try {
       io_threads_ = opts.io_threads;
       chunk_pages_ = table.read_batch ? kBatchPages : 1;
-      // One reader a page in flight, up to io_depth of them; through read_batch one reader keeps kBatchPages in flight,
-      // so a pool of io_threads at most, as few as io_depth's pages take.
-      if (opts.io_threads == 0)
-        max_readers_ = 0;
-      else if (table.read_batch)
-        max_readers_ = std::clamp<size_t>((opts.io_depth + kBatchPages - 1) / kBatchPages, 1, opts.io_threads);
-      else
-        max_readers_ = std::max(opts.io_depth, opts.io_threads);
+      max_readers_ = max_readers_for(table.read_batch != nullptr, opts);
       if (max_readers_ > 0) {
         std::lock_guard<std::mutex> lk(queue_mu_);
         grow_readers(std::min(io_threads_, max_readers_));
@@ -353,13 +365,23 @@ class PackedRows {
     if (n == 0) return plan;
     for (size_t i = 0; i < n; ++i)
       if (ids[i] < 0 || ids[i] >= table_.shape[0]) throw std::runtime_error("PLE: row outside table");
-    plan.unique_ids.assign(ids, ids + n);
-    std::sort(plan.unique_ids.begin(), plan.unique_ids.end());
-    plan.unique_ids.erase(std::unique(plan.unique_ids.begin(), plan.unique_ids.end()), plan.unique_ids.end());
     plan.local_ids.resize(n);
-    for (size_t i = 0; i < n; ++i)
-      plan.local_ids[i] = int32_t(std::lower_bound(plan.unique_ids.begin(), plan.unique_ids.end(), ids[i]) -
-                                  plan.unique_ids.begin());
+    // One sort of (row, slot) pairs, then one pass: each new row joins unique_ids and every slot learns its index.
+    const auto add = [&plan](int32_t id, size_t slot) {
+      if (plan.unique_ids.empty() || plan.unique_ids.back() != id) plan.unique_ids.push_back(id);
+      plan.local_ids[slot] = int32_t(plan.unique_ids.size() - 1);
+    };
+    if (n <= UINT32_MAX) {  // the row (non-negative) in the high half, the slot in the low half
+      std::vector<uint64_t> keys(n);
+      for (size_t i = 0; i < n; ++i) keys[i] = uint64_t(uint32_t(ids[i])) << 32 | uint64_t(i);
+      std::sort(keys.begin(), keys.end());
+      for (const uint64_t key : keys) add(int32_t(key >> 32), size_t(key & 0xFFFFFFFFu));
+    } else {
+      std::vector<std::pair<int32_t, size_t>> keys(n);
+      for (size_t i = 0; i < n; ++i) keys[i] = {ids[i], i};
+      std::sort(keys.begin(), keys.end());
+      for (const auto& [id, slot] : keys) add(id, slot);
+    }
     return plan;
   }
 
@@ -385,49 +407,62 @@ class PackedRows {
       return {};
     }
 
-    std::vector<size_t> order(n);
-    std::iota(order.begin(), order.end(), 0);
-    if (!ascending)
-      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });
-
     auto state = std::make_shared<BatchState>();
     state->dst = dst;
+    if (sets_ == 0) state->rows.reserve(n);  // with no row cache every row is a miss
 
+    // The rows in ascending order (slot_of(i): the slot of the i-th), each once: a hit copied to its slots now, a miss
+    // kept with the slots it fills.
     uint64_t batch_hits = 0;
-    for (size_t i = 0; i < n;) {
-      const int32_t id = rows[order[i]];
-      if (id < 0 || id >= table_.shape[0]) throw std::runtime_error("PLE: row outside table");
-      const size_t first_slot = order[i++];
-      const size_t dup_begin = i;
-      while (i < n && rows[order[i]] == id) ++i;
+    const auto take_rows = [&](const auto& slot_of) {
+      for (size_t i = 0; i < n;) {
+        const int32_t id = rows[slot_of(i)];
+        if (id < 0 || id >= table_.shape[0]) throw std::runtime_error("PLE: row outside table");
+        const size_t first_slot = slot_of(i++);
+        const size_t dup_begin = i;
+        while (i < n && rows[slot_of(i)] == id) ++i;
 
-      uint8_t* first_dst = dst + first_slot * stride_;
-      if (lookup(id, first_dst)) {
-        for (size_t k = dup_begin; k < i; ++k) std::memcpy(dst + order[k] * stride_, first_dst, stride_);
-        batch_hits += uint64_t(1 + (i - dup_begin));
-      } else {
-        MissRow mr;
-        mr.id = id;
-        mr.first_slot = first_slot;
-        if (i > dup_begin) {
-          mr.dup_slots.reserve(i - dup_begin);
-          for (size_t k = dup_begin; k < i; ++k) mr.dup_slots.push_back(order[k]);
+        uint8_t* first_dst = dst + first_slot * stride_;
+        if (lookup(id, first_dst)) {
+          for (size_t k = dup_begin; k < i; ++k) std::memcpy(dst + slot_of(k) * stride_, first_dst, stride_);
+          batch_hits += uint64_t(1 + (i - dup_begin));
+        } else {
+          MissRow mr;
+          mr.id = id;
+          mr.first_slot = first_slot;
+          if (i > dup_begin) {
+            mr.dup_slots.reserve(i - dup_begin);
+            for (size_t k = dup_begin; k < i; ++k) mr.dup_slots.push_back(slot_of(k));
+          }
+          state->rows.push_back(std::move(mr));
         }
-        state->rows.push_back(std::move(mr));
       }
+    };
+    if (ascending) {
+      take_rows([](size_t i) { return i; });
+    } else {
+      std::vector<size_t> order(n);
+      std::iota(order.begin(), order.end(), 0);
+      std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return rows[a] < rows[b]; });
+      take_rows([&order](size_t i) { return order[i]; });
     }
     if (batch_hits) hits_.fetch_add(batch_hits, std::memory_order_relaxed);
     if (state->rows.empty()) return {};
 
     misses_.fetch_add(uint64_t(state->rows.size()), std::memory_order_relaxed);
+    state->cache_insert = sets_ > 0 && state->rows.size() <= cache_capacity_rows();
     state->remaining = std::make_unique<std::atomic<size_t>[]>(state->rows.size());
     state->slices.reserve(state->rows.size() * 2);
 
+    // The misses ascend by row, so their slices ascend by page (a row's last page is at most the next row's first);
+    // the sort below runs only if that ever failed.
+    bool slices_in_order = true;
     for (size_t m = 0; m < state->rows.size(); ++m) {
       const uint64_t byte_off = table_.file_offset + uint64_t(state->rows[m].id) * stride_;
       const uint64_t first_page = byte_off / kPageSize;
       const uint64_t last_page = (byte_off + stride_ - 1) / kPageSize;
       state->remaining[m].store(size_t(last_page - first_page + 1), std::memory_order_relaxed);
+      if (!state->slices.empty() && state->slices.back().page_index > first_page) slices_in_order = false;
       for (uint64_t p = first_page; p <= last_page; ++p) {
         const uint64_t page_start = p * kPageSize;
         const uint64_t seg_start = std::max(byte_off, page_start);
@@ -437,8 +472,9 @@ class PackedRows {
       }
     }
 
-    std::sort(state->slices.begin(), state->slices.end(),
-              [](const PageSlice& a, const PageSlice& b) { return a.page_index < b.page_index; });
+    if (!slices_in_order)
+      std::sort(state->slices.begin(), state->slices.end(),
+                [](const PageSlice& a, const PageSlice& b) { return a.page_index < b.page_index; });
 
     state->pages.reserve(state->slices.size());
     for (size_t s = 0; s < state->slices.size();) {
@@ -578,7 +614,7 @@ class PackedRows {
             std::memcpy(row_dst + sl.dst_off, page + sl.src_off, sl.len);
             if (batch.remaining[sl.miss_index].fetch_sub(1, std::memory_order_acq_rel) == 1) {
               for (size_t dup : mr.dup_slots) std::memcpy(batch.dst + dup * stride_, row_dst, stride_);
-              insert(mr.id, row_dst);
+              if (batch.cache_insert) insert(mr.id, row_dst);
             }
           }
         }

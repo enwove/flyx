@@ -734,12 +734,40 @@ void batched_reads(const std::filesystem::path& path) {
   pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
   check(pages.size() > 300, "the batch reads more pages than one read_batch window: " + std::to_string(pages.size()));
 
+  // The pool's pages the load counts (pool_pages_for) are the store's, with read_batch and without, inline or not.
+  {
+    auto single = table;
+    single.read_batch = nullptr;
+    for (const bool batch : {false, true}) {
+      for (const size_t threads : {size_t(0), size_t(4)}) {
+        for (const size_t depth : {size_t(0), size_t(256), size_t(1024)}) {
+          PackedRows::Options opts;
+          opts.io_threads = threads;
+          opts.io_depth = depth;
+          PackedRows store(batch ? table : single, FLYX_PLE_DISK, 0, 0, opts);
+          const size_t want_readers = threads == 0 ? 0
+                                      : !batch     ? std::max(depth, threads)
+                                      : depth == 0 ? threads
+                                                   : std::min(threads, (depth + 255) / 256);
+          const std::string at = std::string(batch ? " (read_batch" : " (read_at") + ", io_threads " +
+                                 std::to_string(threads) + ", io_depth " + std::to_string(depth) + ")";
+          check(PackedRows::max_readers_for(batch, opts) == want_readers, "max_readers_for" + at);
+          check(PackedRows::pool_pages_for(batch, opts) == store.worker_pool_pages() &&
+                    store.worker_pool_pages() == want_readers * (batch ? PackedRows::kBatchPages : 1) &&
+                    store.storage_bytes() == store.worker_pool_pages() * PackedRows::kPageSize,
+                "pool_pages_for gives the store's pool pages" + at);
+        }
+      }
+    }
+  }
+
   for (const uint64_t hot : {uint64_t(0), uint64_t(1) << 20}) {
-    for (const size_t depth : {size_t(0), size_t(1024)}) {
+    for (const size_t depth : {size_t(0), size_t(256), size_t(1024)}) {
       PackedRows::Options opts;
       opts.io_depth = depth;
       PackedRows store(table, FLYX_PLE_DISK, hot, 0, opts);
-      const size_t readers = depth ? 4 : 1;  // depth / kBatchPages, at most io_threads, at least one
+      // io_depth 0: io_threads readers; else depth / kBatchPages of them, at most io_threads, at least one.
+      const size_t readers = depth == 256 ? 1 : 4;
       check(store.pages_per_reader() == PackedRows::kBatchPages &&
                 store.worker_pool_pages() == readers * PackedRows::kBatchPages,
             "a batch reader holds kBatchPages pages, the pool as many readers as io_depth's pages take");
@@ -822,6 +850,181 @@ void batched_reads(const std::filesystem::path& path) {
   }
 }
 
+// The default pool through read_batch (io_depth 0, four readers of kBatchPages pages): a batch of at most kBatchPages
+// pages (a decode round's) is one read_batch call by one reader, a larger one (a long prompt's) splits evenly over as
+// many readers as its kBatchPages-page chunks, all reading at once.  The gate holds each call until as many are reading
+// as the batch should have at once, or every call of the batch has started: no check waits on a clock.
+void batch_readers_split(const std::filesystem::path& path) {
+  constexpr size_t kOffset = 137, kStride = 170;
+  constexpr int kRows = 16000;  // 665 pages
+  std::vector<uint8_t> content(kOffset + size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = uint8_t((i * 37 + 11) & 0xFF);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+  struct Gate {
+    flyx::os::MappedFile mapping;
+    std::mutex mu;
+    std::condition_variable cv;
+    int calls = 0, reading = 0, most = 0, together = 1, expected_calls = 1;
+    bool timed_out = false;
+    void expect(int at_once, int n_calls) {
+      std::lock_guard<std::mutex> lk(mu);
+      calls = reading = most = 0;
+      together = at_once;
+      expected_calls = n_calls;
+      timed_out = false;
+    }
+    static int read(const void* ctx, uint64_t at, void* dst, size_t n) {
+      return static_cast<const Gate*>(ctx)->mapping.read_direct(at, dst, n) ? 0 : -1;
+    }
+    static int read_batch(const void* ctx, const flyx_page_read* reqs, size_t count) {
+      auto& g = *const_cast<Gate*>(static_cast<const Gate*>(ctx));
+      {
+        std::unique_lock<std::mutex> lk(g.mu);
+        ++g.calls;
+        g.most = std::max(g.most, ++g.reading);
+        g.cv.notify_all();
+        // A hang guard, not a bound: a passing run never waits on this clock.
+        if (!g.cv.wait_for(lk, std::chrono::seconds(30),
+                           [&] { return g.reading >= g.together || g.calls >= g.expected_calls; }))
+          g.timed_out = true;
+      }
+      std::vector<flyx::os::DirectFile::PageRead> page_reads(count);
+      for (size_t i = 0; i < count; ++i) page_reads[i] = {reqs[i].offset, reqs[i].dst, reqs[i].bytes};
+      const bool ok = g.mapping.read_direct_batch(page_reads.data(), count);
+      std::lock_guard<std::mutex> lk(g.mu);
+      --g.reading;
+      return ok ? 0 : -1;
+    }
+  } gate;
+  std::string err;
+  if (!gate.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+  flyx_tensor_view table{};
+  table.file = &gate;
+  table.read_at = Gate::read;
+  table.read_batch = Gate::read_batch;
+  table.file_offset = kOffset;
+  table.ndim = 2;
+  table.shape[0] = kRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = uint64_t(kRows) * kStride;
+  const auto pages_of = [&](int32_t first, int32_t end) {
+    const uint64_t lo = (kOffset + uint64_t(first) * kStride) / PackedRows::kPageSize;
+    const uint64_t hi = (kOffset + uint64_t(end) * kStride - 1) / PackedRows::kPageSize;
+    return size_t(hi - lo + 1);
+  };
+
+  PackedRows store(table, FLYX_PLE_DISK, 0, 0);  // io_depth 0: four readers of kBatchPages pages
+  check(store.stats().readers == 4 && store.worker_pool_pages() == 4 * PackedRows::kBatchPages,
+        "the default read_batch pool keeps four readers");
+  for (const int32_t end : {int32_t(40), int32_t(4000), kRows}) {
+    const size_t n_pages = pages_of(0, end);
+    const size_t wake = std::min<size_t>(4, (n_pages + PackedRows::kBatchPages - 1) / PackedRows::kBatchPages);
+    const size_t chunk = (n_pages + wake - 1) / wake;
+    const size_t calls = (n_pages + chunk - 1) / chunk;
+    gate.expect(int(calls), int(calls));
+    std::vector<int32_t> ids(static_cast<size_t>(end));
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<uint8_t> out(ids.size() * kStride, 0);
+    store.gather(ids.data(), ids.size(), out.data());
+    const std::string at = " (" + std::to_string(n_pages) + " pages)";
+    check(std::equal(out.begin(), out.end(), content.begin() + kOffset), "a gather gives its rows" + at);
+    std::lock_guard<std::mutex> lk(gate.mu);
+    check(!gate.timed_out && gate.calls == int(calls) && gate.most == int(calls),
+          "the batch is " + std::to_string(calls) + " read_batch calls, read at once" + at + ": " +
+              std::to_string(gate.calls) + " calls, " + std::to_string(gate.most) + " at once");
+    if (n_pages <= PackedRows::kBatchPages)
+      check(gate.calls == 1, "a batch of at most kBatchPages pages wakes one reader" + at);
+    else
+      check(gate.calls > 1 && gate.most > 1, "a batch past kBatchPages pages splits over readers" + at);
+  }
+}
+
+// A batch that misses more rows than the row cache holds (a long prompt's) leaves the cache as it was: the rows a
+// decode round keeps hitting stay hits, read from no page, while each row of the batch still has its bytes.
+void scan_resistance(const std::filesystem::path& path) {
+  constexpr size_t kStride = 96;
+  constexpr int kRows = 8192;
+  std::vector<uint8_t> content(size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = uint8_t((i * 89 + 41) & 0xFF);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+  for (const bool batch : {false, true}) {
+    BatchSource src;
+    std::string err;
+    if (!src.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+    flyx_tensor_view table{};
+    table.file = &src;
+    table.read_at = BatchSource::read;
+    table.read_batch = batch ? BatchSource::read_batch : nullptr;
+    table.ndim = 2;
+    table.shape[0] = kRows;
+    table.shape[1] = kStride;
+    table.dtype = FLYX_DT_U8;
+    table.nbytes = content.size();
+    const std::string how = batch ? " (read_batch)" : " (read_at)";
+    // Four sets of eight ways (a set takes its ways' rows and its tags, under 256 bytes of them).
+    PackedRows store(table, FLYX_PLE_DISK, 4 * (8 * kStride + 256), 0);
+    const size_t capacity = store.cache_capacity_rows();
+    check(store.cache_ways() == 8 && capacity >= 16, "the store keeps a small row cache" + how);
+    const auto same = [&](const std::vector<int32_t>& ids, const std::vector<uint8_t>& out) {
+      for (size_t i = 0; i < ids.size(); ++i)
+        if (std::memcmp(out.data() + i * kStride, content.data() + size_t(ids[i]) * kStride, kStride)) return false;
+      return true;
+    };
+    // The hot rows: half the cache, every set alike.
+    std::vector<int32_t> hot(capacity / 2);
+    std::iota(hot.begin(), hot.end(), 0);
+    std::vector<uint8_t> hot_out(hot.size() * kStride);
+    store.gather(hot.data(), hot.size(), hot_out.data());
+    store.reset_stats();
+    store.gather(hot.data(), hot.size(), hot_out.data());
+    check(same(hot, hot_out) && store.stats().hits == hot.size() && store.stats().pages_read == 0,
+          "the hot rows are cached" + how);
+    // One batch of more misses than the cache holds, its rows out of order and some given twice.
+    std::vector<int32_t> scan;
+    for (int32_t id = kRows - 1; id >= int32_t(hot.size()); id -= 3) scan.push_back(id);
+    for (size_t i = 0; i < 32; ++i) scan.push_back(scan[i * 5]);
+    check(scan.size() > 2 * capacity, "the scan misses more rows than the cache holds" + how);
+    std::vector<uint8_t> scan_out(scan.size() * kStride, 0xEE);
+    store.reset_stats();
+    store.gather(scan.data(), scan.size(), scan_out.data());
+    check(same(scan, scan_out), "an oversized batch gives every row's bytes in batch order" + how);
+    check(store.stats().misses > capacity && store.stats().hits == 0, "the scan's rows are all misses" + how);
+    store.reset_stats();
+    store.gather(hot.data(), hot.size(), hot_out.data());
+    check(same(hot, hot_out) && store.stats().hits == hot.size() && store.stats().pages_read == 0,
+          "the hot rows stay cached through an oversized batch" + how);
+    // The same scan's rows were not kept: read again.
+    store.reset_stats();
+    store.gather(scan.data(), 8, scan_out.data());
+    check(store.stats().hits == 0 && store.stats().pages_read > 0, "an oversized batch's rows are not cached" + how);
+    // A batch the cache holds is kept as before.
+    store.reset_stats();
+    store.gather(scan.data(), 8, scan_out.data());
+    check(store.stats().hits == 8 && store.stats().pages_read == 0, "a batch within the cache is cached" + how);
+    // The same through issue_unique (a prompt's compact plan): an oversized plan leaves the hot rows cached.
+    const auto plan = store.plan_compact(scan.data(), scan.size());
+    std::vector<uint8_t> unique(plan.unique_bytes(), 0);
+    auto pending = store.issue_unique(plan.unique_ids.data(), plan.unique_ids.size(), unique.data());
+    store.collect(pending);
+    bool mapped = true;
+    for (size_t i = 0; i < scan.size(); ++i)
+      mapped = mapped && !std::memcmp(unique.data() + size_t(plan.local_ids[i]) * kStride,
+                                      content.data() + size_t(scan[i]) * kStride, kStride);
+    check(mapped, "an oversized issue_unique gives every row" + how);
+    store.reset_stats();
+    store.gather(hot.data(), hot.size(), hot_out.data());
+    check(store.stats().hits == hot.size() && store.stats().pages_read == 0,
+          "the hot rows stay cached through an oversized issue_unique" + how);
+  }
+}
+
 // plan_compact and issue_unique: a batch's rows once each, read in one batch, the slots mapped onto them.
 void compact_batches(const std::filesystem::path& path) {
   constexpr size_t kStride = 96;
@@ -885,6 +1088,18 @@ void compact_batches(const std::filesystem::path& path) {
         check(store.stats().misses == 2 && !std::memcmp(out.data(), content.data() + 3000 * kStride, kStride) &&
                   !std::memcmp(out.data() + 3 * kStride, content.data() + 12 * kStride, kStride),
               "issue_unique reads a repeated row once and fills every slot" + how);
+        // Ascending with rows given twice in a row: each read once, every slot filled.
+        const int32_t sorted_dups[] = {7, 7, 300, 301, 301, 301, 3500};
+        std::vector<uint8_t> dups(std::size(sorted_dups) * kStride, 0);
+        store.reset_stats();
+        auto d = store.issue_unique(sorted_dups, std::size(sorted_dups), dups.data());
+        store.collect(d);
+        bool dups_same = true;
+        for (size_t i = 0; i < std::size(sorted_dups); ++i)
+          dups_same = dups_same && !std::memcmp(dups.data() + i * kStride,
+                                                content.data() + size_t(sorted_dups[i]) * kStride, kStride);
+        check(dups_same && store.stats().misses == 4 && store.stats().hits == 0,
+              "ascending rows given twice in a row are read once and fill every slot" + how);
       }
       bool threw = false;
       const int32_t bad[] = {1, kRows};
@@ -895,6 +1110,36 @@ void compact_batches(const std::filesystem::path& path) {
       }
       check(threw, "plan_compact refuses a row outside the table" + how);
       check(store.plan_compact(ids, 0).unique_ids.empty(), "an empty batch plans nothing" + how);
+      // A large random batch (many repeats) against sort, unique and binary search.
+      std::vector<int32_t> random(5000);
+      uint32_t rng = 0xA5A5F00Du;
+      for (auto& id : random) {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        id = int32_t(rng % 1500u);
+      }
+      std::vector<int32_t> want = random;
+      std::sort(want.begin(), want.end());
+      want.erase(std::unique(want.begin(), want.end()), want.end());
+      const auto big = store.plan_compact(random.data(), random.size());
+      bool big_ok = big.unique_ids == want && big.local_ids.size() == random.size();
+      for (size_t i = 0; big_ok && i < random.size(); ++i)
+        big_ok = big.local_ids[i] ==
+                 int32_t(std::lower_bound(want.begin(), want.end(), random[i]) - want.begin());
+      check(big_ok, "plan_compact of a large batch matches sort, unique and binary search" + how);
+      const int32_t single[] = {42};
+      const auto one = store.plan_compact(single, 1);
+      check(one.unique_ids == std::vector<int32_t>({42}) && one.local_ids == std::vector<int32_t>({0}),
+            "plan_compact of one row" + how);
+      threw = false;
+      const int32_t negative[] = {3, -1};
+      try {
+        (void)store.plan_compact(negative, 2);
+      } catch (const std::runtime_error& e) {
+        threw = std::string(e.what()) == "PLE: row outside table";
+      }
+      check(threw, "plan_compact refuses a negative row" + how);
     }
   }
 }
@@ -914,6 +1159,8 @@ int main() {
   all_misses_in_flight(file);
   readers_that_cannot_start(file);
   batched_reads(file);
+  batch_readers_split(file);
+  scan_resistance(file);
   compact_batches(file);
   std::filesystem::remove(file);
   std::filesystem::remove(big_file);

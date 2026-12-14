@@ -43,13 +43,24 @@ void expect(bool ok, const std::string& what) {
   if (!ok) throw std::runtime_error(what);
 }
 
-// The readers a PLE store off the device may grow to: every page one decode round's rows can miss read at once
-// (ple_io_depth=N: at most N, for measurement).  Each holds a page of host memory (PackedRows::storage_bytes), which
-// the load and its estimate both count.
-size_t ple_io_depth(const flyx_ple_block& ple, size_t stride, const BackendOptions& opt) {
+// The page reads a PLE store off the device keeps in flight (PackedRows::Options::io_depth): ple_io_depth=N at most N,
+// for measurement; else, through read_batch, 0 (the default pool: a long prompt's batch read by every reader at once, a
+// decode round of at most kBatchPages pages waking one); else every page one decode round's rows can miss read at once.
+size_t ple_io_depth(const flyx_ple_block& ple, size_t stride, bool has_read_batch, const BackendOptions& opt) {
   if (opt.ple_io_depth > 0) return size_t(opt.ple_io_depth);
+  if (has_read_batch) return 0;
   const size_t pages_per_row = (stride + backends::PackedRows::kPageSize - 1) / backends::PackedRows::kPageSize + 1;
   return size_t(FLYX_MAX_ROWS) * size_t((ple.ngram - 1) * ple.heads_per_order) * pages_per_row;
+}
+
+// The reader options of a PLE store read from its file.  Its readers each hold their pages of host memory
+// (PackedRows::storage_bytes), which the load and its estimate both count (PackedRows::pool_pages_for).
+backends::PackedRows::Options ple_io_options(const flyx_ple_block& ple, size_t stride, bool has_read_batch,
+                                             const BackendOptions& opt) {
+  backends::PackedRows::Options io;
+  io.io_depth = ple_io_depth(ple, stride, has_read_batch, opt);
+  if (io.io_depth > 0) io.io_threads = std::min(io.io_threads, io.io_depth);
+  return io;
 }
 
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
@@ -3538,9 +3549,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       if (!p.table) {
         if ((placement == FLYX_PLE_HOST || placement == FLYX_PLE_AUTO) && m->ple_auto)
           placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
-        backends::PackedRows::Options io;
-        io.io_depth = ple_io_depth(pb, p.stride, m->opt);
-        io.io_threads = std::min(io.io_threads, io.io_depth);
+        const backends::PackedRows::Options io = ple_io_options(pb, p.stride, t.read_batch != nullptr, m->opt);
         p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0, io);
         m->ple_stores.push_back(p.store);
         m->host_bytes += p.store->storage_bytes();
@@ -3993,7 +4002,10 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
       mark(is_host_embed, b.ple.table);
       const auto& table = *desc->weights[b.ple.table].t;
       ple_tables = size_add(ple_tables, table.nbytes);
-      ple_reader_pages += ple_io_depth(b.ple, size_t(table.nbytes / uint64_t(std::max<int64_t>(1, table.shape[0]))), bo);
+      const bool has_read_batch = table.read_batch != nullptr;
+      const size_t stride = size_t(table.nbytes / uint64_t(std::max<int64_t>(1, table.shape[0])));
+      ple_reader_pages +=
+          backends::PackedRows::pool_pages_for(has_read_batch, ple_io_options(b.ple, stride, has_read_batch, bo));
       file_backed = file_backed && table.read_at;
       ple_bytes += sizeof(uint64_t) * (b.ple.ngram + 2ull * (b.ple.ngram - 1) * b.ple.heads_per_order);
     } else if (b.kind == FLYX_BLOCK_MTP) {
@@ -4386,7 +4398,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
     // And beside them, it is host storage the load needs: the caller's host check counts both.
     out->offload_pageable_bytes = size_add(out->offload_pageable_bytes,
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
-    // A table read from its file: its readers' pages (ple_io_depth), as the load counts them.
+    // A table read from its file: its readers' pages (PackedRows::pool_pages_for), as the load counts them.
     if (out->ple_placement == FLYX_PLE_DISK)
       out->offload_pageable_bytes =
           size_add(out->offload_pageable_bytes, ple_reader_pages * backends::PackedRows::kPageSize);
