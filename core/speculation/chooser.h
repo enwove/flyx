@@ -121,6 +121,8 @@ class RoundChooser {
   // The same, its checkpoints' costs and plain decoding's first taken at a context of `context` tokens (the engine's
   // learned costs, RoundCosts, where it has them): the policy an adaptive round launched there runs by.
   const flyx_stop_policy* stop_policy_at(int drafter, int context);
+  // Forget per-bucket adaptive timing observations on every stopper (called after a mid-decode layout rebalance).
+  void clear_stopper_costs();
   // Rounds that may be in flight together: FLYX_MAX_IN_FLIGHT (two), so
   // the device runs round k + 1 while the host handles round k; one while the
   // next round's drafts are to be looked up from where the round ahead ends.

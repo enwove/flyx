@@ -122,6 +122,10 @@ const flyx_stop_policy* RoundChooser::stop_policy_at(int drafter, int context) {
   return &st.policy();
 }
 
+void RoundChooser::clear_stopper_costs() {
+  for (auto& st : stoppers_) st.clear_cost_observations();
+}
+
 double RoundChooser::lookup_rate(size_t k) const {
   const double p = std::clamp(1.0 - miss_ / look_, 0.0, 1.0 - 1e-9);
   const int w = (*lookup_widths_)[k];
@@ -375,7 +379,8 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
           stoppers_[size_t(round.drafter)].ready()) {
         const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
         const double cost = ms > 0 ? ms : round.adaptive ? 0.0 : priced_.unscaled(round.index, ran_at);
-        stoppers_[size_t(round.drafter)].observe(eff_w, accepted, draft_prob, draft_margin, cost);
+        stoppers_[size_t(round.drafter)].observe(eff_w, accepted, draft_prob, draft_margin, cost,
+                                                 round.adaptive && ms > 0);
       }
     }
     // The runs are a model drafter's chains (DFlash2's block): no tree's, and none of DV, whose canvas follows its

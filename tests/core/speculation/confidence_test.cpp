@@ -71,24 +71,45 @@ void update_refuses_other_lengths() {
   check(!one.ready() && one.policy().costs[0] == 0.f, "update_costs: a stopper not configured changes nothing");
 }
 
-void observe_takes_the_real_time() {
-  ConfidenceStopper measured = trained(), priced = trained();
-  const float lambda = measured.policy().lambda;
-  measured.observe(3, 2, nullptr, nullptr, 12.0);
-  priced.observe(3, 2, nullptr, nullptr, 0.0);
-  const float want = 0.9f * lambda + 0.1f * float(3.0 / 12.0);
-  check(std::fabs(measured.policy().lambda - want) < 1e-6f,
-        "observe: lambda moves toward tokens over the round's real time (" +
-            std::to_string(measured.policy().lambda) + " against " + std::to_string(want) + ")");
-  const float want_bucket = 0.9f * lambda + 0.1f * float(3.0 / 2.5);
-  check(std::fabs(priced.policy().lambda - want_bucket) < 1e-6f,
-        "observe: without a time, its bucket's cost (" + std::to_string(priced.policy().lambda) + ")");
-}
-
 // Qwen4-35B at 32K with DFlash2: plain decoding 7.24 ms, 1, 2, 3 drafts 9.15, 10.53, 11.46 ms; the block about 0.95 ms.
 const std::vector<int> kBlockWidths = {0, 1, 2, 3, 5, 7, 15};
 const std::vector<double> kBlockCosts = {7.24, 9.15, 10.53, 11.46, 13.1, 14.9, 21.0};
 constexpr double kPlain = 7.24;
+
+void observe_takes_the_real_time() {
+  ConfidenceStopper measured = trained(), priced = trained();
+  const float before = measured.policy().lambda;
+  measured.observe(3, 2, nullptr, nullptr, 12.0);
+  priced.observe(3, 2, nullptr, nullptr, 0.0);
+  // Real time (12 ms, 3/12 = 0.25 tok/ms < before) pulls lambda down; bucket price (2.5 ms, 3/2.5 = 1.2 tok/ms >
+  // before) pulls lambda up.
+  check(measured.policy().lambda < before && priced.policy().lambda > before,
+        "observe: lambda moves toward tokens over the round's real time (" +
+            std::to_string(measured.policy().lambda) + " vs bucket " + std::to_string(priced.policy().lambda) +
+            " from " + std::to_string(before) + ")");
+  // Renewal-reward E[N]/E[T] avoids Jensen bias when long rounds have higher token/ms than short rounds:
+  // half rounds (1 tok, 8 ms -> 0.125 tok/ms) and half rounds (8 tok, 16 ms -> 0.500 tok/ms) have
+  // arithmetic mean rate 0.3125 but true throughput (1 + 8) / (8 + 16) = 0.375 tok/ms.
+  ConfidenceStopper rr;
+  rr.configure(kBlockWidths, kBlockCosts, kPlain);
+  for (int i = 0; i < 80; ++i) {
+    rr.observe(0, 0, nullptr, nullptr, 8.0);
+    rr.observe(7, 7, nullptr, nullptr, 16.0);
+  }
+  check(std::fabs(rr.policy().lambda - 0.375f) < 0.01f,
+        "renewal-reward lambda converges to E[N]/E[T] = 0.375, not E[N/T] = 0.3125 (" +
+            std::to_string(rr.policy().lambda) + ")");
+  // Scale invariance persists after observations (10x faster model -> 10x lambda).
+  ConfidenceStopper slow, fast;
+  slow.configure({1, 3, 7}, {20.0, 25.0, 35.0}, 18.0);
+  fast.configure({1, 3, 7}, {2.0, 2.5, 3.5}, 1.8);
+  for (int i = 0; i < 10; ++i) {
+    slow.observe(3, i % 4, nullptr, nullptr, 24.0 + i);
+    fast.observe(3, i % 4, nullptr, nullptr, 2.4 + 0.1 * i);
+  }
+  check(std::fabs(fast.policy().lambda - 10.f * slow.policy().lambda) < 1e-4f,
+        "renewal-reward lambda preserves exact scale invariance across observations");
+}
 
 void block_none_priced_with_its_block() {
   ConfidenceStopper s;
@@ -134,19 +155,19 @@ void none_verified_moves_lambda_only() {
   const flyx_stop_policy before = s.policy();
   s.observe(0, 0, prob, margin, 8.5);
   const flyx_stop_policy& after = s.policy();
-  const float want = 0.9f * before.lambda + 0.1f * float(1.0 / 8.5);
-  check(std::fabs(after.lambda - want) < 1e-6f,
+  check(after.lambda < before.lambda && after.lambda > float(1.0 / 8.5),
         "a round of no drafts: lambda moves toward one token over its real time (" + std::to_string(after.lambda) +
-            ")");
+            " from " + std::to_string(before.lambda) + ")");
   check(std::memcmp(before.p_pos, after.p_pos, sizeof before.p_pos) == 0 && before.w_bias == after.w_bias &&
             before.w_margin == after.w_margin && before.w_logit_p == after.w_logit_p,
         "a round of no drafts: acceptance by position and the head's calibration unchanged (no draft tested)");
-  ConfidenceStopper priced;
+  ConfidenceStopper priced, timed;
   priced.configure(kBlockWidths, kBlockCosts, kPlain);
-  const float lam = priced.policy().lambda;
+  timed.configure(kBlockWidths, kBlockCosts, kPlain);
   priced.observe(0, 0, nullptr, nullptr, 0.0);
-  check(std::fabs(priced.policy().lambda - (0.9f * lam + 0.1f * float(1.0 / priced.bucket_cost(0)))) < 1e-6f,
-        "a round of no drafts without a time: checkpoint 0's price");
+  timed.observe(0, 0, nullptr, nullptr, priced.bucket_cost(0));
+  check(std::fabs(priced.policy().lambda - timed.policy().lambda) < 1e-6f,
+        "a round of no drafts without a time: checkpoint 0's price (" + std::to_string(priced.policy().lambda) + ")");
 
   ConfidenceStopper steps = trained();  // no checkpoint 0: a round of no drafts is none of its rounds
   const flyx_stop_policy steps_before = steps.policy();
@@ -159,6 +180,8 @@ void block_stops_at_none_when_unsure() {
   ConfidenceStopper s;
   s.configure(kBlockWidths, kBlockCosts, kPlain);
   flyx_stop_policy p = s.policy();
+  check(p.w_bias == 0.f && p.w_margin == 0.f && p.w_logit_p == 1.f,
+        "Platt calibrator starts at exact identity (sigmoid(logit(p)) == p on round 0)");
   p.lambda = 0.25f;  // tokens a millisecond, fixed so the decisions below do not hang on the prior's value
   double prob[FLYX_MAX_ROWS], margin[FLYX_MAX_ROWS];
   auto all = [&](double pr, double mg) {
@@ -168,14 +191,68 @@ void block_stops_at_none_when_unsure() {
   check(ops::stop_decide_block_ref(prob, margin, p) == 0, "drafts the head doubts: verify none of the block");
   all(0.99, 10.0);
   check(p.widths[ops::stop_decide_block_ref(prob, margin, p)] >= 3, "drafts the head is sure of: verify many");
-  // Where one draft just pays against the block's price, plain decoding's price would have stopped at none: the draft
-  // it counts as saved was paid before the stop.
-  all(0.05, 0.0);
+  // Where one draft just pays against the block's price (break-even 0.25 * (9.15 - 8.00) = 0.288), plain decoding's
+  // price (break-even 0.25 * (9.15 - 7.24) = 0.478) would have stopped at none: the sunk draft counted as saved.
+  all(0.35, 0.0);
   check(ops::stop_decide_block_ref(prob, margin, p) == 1, "a draft that pays beside the drafted block: verify it");
   flyx_stop_policy raw = p;
   raw.costs[0] = float(kPlain);
   check(ops::stop_decide_block_ref(prob, margin, raw) == 0,
         "priced at plain decoding's cost the same draft would be dropped (the sunk block counted as saved)");
+}
+
+void adaptive_bucket_ewma_eliminates_cost_cliff() {
+  // Block drafter whose early stops never teach RoundCosts: stale prior shows a +4.89 ms cliff between w=3 (10.52)
+  // and w=5 (15.41), whereas real adaptive buckets run at 9.2, 10.4, 11.5, 13.5 ms.
+  ConfidenceStopper s;
+  const std::vector<int> ws = {0, 1, 2, 3, 5, 7};
+  const std::vector<double> cliff = {6.80, 8.55, 9.55, 10.52, 15.41, 16.21};
+  s.configure(ws, cliff, 6.80);
+  for (int i = 0; i < 8; ++i) {
+    s.observe(1, 0, nullptr, nullptr, 9.2, true);
+    s.observe(2, 1, nullptr, nullptr, 10.4, true);
+    s.observe(3, 2, nullptr, nullptr, 11.5, true);
+    s.observe(5, 4, nullptr, nullptr, 13.5, true);
+  }
+  // Even when update_costs re-supplies the stale fixed-plan cliff, observed adaptive times dominate.
+  s.update_costs(cliff, 6.80);
+  const float gap_3_to_5 = float(s.bucket_cost(5) - s.bucket_cost(3));
+  check(std::fabs(s.bucket_cost(3) - 11.5) < 0.3 && std::fabs(s.bucket_cost(5) - 13.5) < 0.4 && gap_3_to_5 < 2.6f,
+        "adaptive per-bucket EWMA tracks real timings and removes stale cliff (w3=" +
+            std::to_string(s.bucket_cost(3)) + ", w5=" + std::to_string(s.bucket_cost(5)) + ")");
+  // Mid-decode rebalance drops stale bucket timings so the new layout starts cleanly from updated priors.
+  s.clear_cost_observations();
+  s.update_costs({7.0, 9.0, 10.0, 11.0, 13.0, 15.0}, 7.0);
+  check(std::fabs(s.bucket_cost(3) - 11.0) < 1e-3 && std::fabs(s.bucket_cost(5) - 13.0) < 1e-3,
+        "clear_cost_observations resets per-bucket EWMA cleanly after rebalance");
+}
+
+void platt_calibrator_converges_and_falls_back() {
+  // Overconfident head (raw 0.90 accepted 50% of the time): Platt scaling shifts bias down and slope < 1.
+  ConfidenceStopper over;
+  over.configure(kBlockWidths, kBlockCosts, kPlain);
+  const float p_hi[FLYX_MAX_ROWS] = {0.90f, 0.90f, 0.90f};
+  const float p_lo[FLYX_MAX_ROWS] = {0.30f, 0.30f, 0.30f};
+  for (int i = 0; i < 40; ++i) {
+    over.observe(1, i % 2, p_hi, nullptr, 9.15);
+    over.observe(1, i % 5 == 0 ? 1 : 0, p_lo, nullptr, 9.15);
+  }
+  const double cal_hi = ops::stop_draft_prob_ref(0.90, 0.0, 0, over.policy());
+  const double cal_lo = ops::stop_draft_prob_ref(0.30, 0.0, 0, over.policy());
+  check(cal_hi > 0.35 && cal_hi < 0.65 && cal_lo > 0.10 && cal_lo < 0.35,
+        "2x2 Newton Platt calibrates overconfident head (0.90->" + std::to_string(cal_hi) + ", 0.30->" +
+            std::to_string(cal_lo) + ")");
+  // Inverted/uncalibrated head: projected Newton clamps w_logit_p to 0 and settles w_bias near empirical base rate.
+  ConfidenceStopper inv;
+  inv.configure(kBlockWidths, kBlockCosts, kPlain);
+  for (int i = 0; i < 60; ++i) {
+    inv.observe(3, 0, p_hi, nullptr, 11.46);
+    inv.observe(3, 3, p_lo, nullptr, 11.46);
+  }
+  const double inv_hi = ops::stop_draft_prob_ref(0.90, 0.0, 0, inv.policy());
+  const double inv_lo = ops::stop_draft_prob_ref(0.30, 0.0, 0, inv.policy());
+  check(inv.policy().w_logit_p == 0.f && std::fabs(inv_hi - inv_lo) < 1e-6 && inv_hi > 0.65 && inv_hi < 0.85,
+        "projected Newton clamps inverted head slope to 0 and tracks 0.75 base rate (" + std::to_string(inv_hi) + ")");
 }
 
 }  // namespace
@@ -189,5 +266,7 @@ int main() {
   block_none_priced_with_its_block();
   none_verified_moves_lambda_only();
   block_stops_at_none_when_unsure();
+  adaptive_bucket_ewma_eliminates_cost_cliff();
+  platt_calibrator_converges_and_falls_back();
   return flyx::test::finish("confidence_test");
 }

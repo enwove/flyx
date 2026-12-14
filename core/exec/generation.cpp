@@ -1387,6 +1387,7 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
     if (e_->generations() <= 1 && result_.usage.rounds > 0) {
       if (RoundCosts* costs = e_->round_costs()) costs->clear_observations();
       if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->clear_observations();
+      s_->rounds().clear_stopper_costs();
     }
   }
   if (e_->options().verbose && !prep.allocated.already_active) {

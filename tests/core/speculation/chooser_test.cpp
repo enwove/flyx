@@ -976,13 +976,18 @@ int main() {
     check(adaptive_first && prefers_7 && three && cands.front().choice.width == 3 &&
               cands.front().expected_tokens == three->expected_tokens && cands.front().solo_ms == three->solo_ms,
           "a preferred 7 past adaptive checkpoints up to 3: the adaptive round, scored as the plan of 3");
-    // A fixed round of 7 accepted whole, through the chooser: lambda moves toward 8 tokens over 7's own cost.
-    const float lam0 = rc.stop_policy(0)->lambda;
+    // A fixed round of 7 accepted whole, through the chooser: lambda moves toward 8 tokens over 7's own cost (10.2 ms),
+    // not checkpoint 3's (10.1 ms).
+    ConfidenceStopper ref_own, ref_three;
+    ref_own.configure({1, 3}, {10.05, 10.1}, 10.0);
+    ref_three.configure({1, 3}, {10.05, 10.1}, 10.0);
+    ref_own.observe(7, 7, nullptr, nullptr, 10.2);
+    ref_three.observe(7, 7, nullptr, nullptr, 10.1);
     const RoundChoice seven{false, 3, 7, 0, false};
     rc.commit(seven, 0);
     rc.result(seven, true, 7, std::vector<int32_t>(8, 1), 0, true);
-    const double want = 0.9 * double(lam0) + 0.1 * 8.0 / 10.2;
-    check(std::fabs(double(rc.stop_policy(0)->lambda) - want) < 1e-6,
+    check(std::fabs(rc.stop_policy(0)->lambda - ref_own.policy().lambda) < 1e-6f &&
+              rc.stop_policy(0)->lambda < ref_three.policy().lambda,
           "a fixed round of 7 past checkpoints up to 3 trains the stopper at its own cost (10.2 ms), not 3's (10.1)");
   }
 
@@ -1010,19 +1015,19 @@ int main() {
     check(jitter.policy().costs[1] > jitter.policy().costs[0] && jitter.policy().costs[2] > jitter.policy().costs[1],
           "ConfidenceStopper enforces strictly increasing bucket costs under jitter");
 
-    // Cross-model logit scale adaptation (4x smaller margins) and uncalibrated noise fallback.
+    // Cross-model logit scale adaptation (sharp separation from flat logits) and uncalibrated noise fallback.
     ConfidenceStopper small_m;
     small_m.configure({1, 3, 5, 7}, {17.5, 20.7, 23.8, 26.8}, 15.6);
     const float lo_p[FLYX_MAX_ROWS] = {0.55f, 0.55f, 0.55f};
     const float lo_m[FLYX_MAX_ROWS] = {0.2f, 0.2f, 0.2f};
     const float hi_p[FLYX_MAX_ROWS] = {0.92f, 0.92f, 0.92f};
     const float hi_m[FLYX_MAX_ROWS] = {1.5f, 1.5f, 1.5f};
-    const float w1_init = small_m.policy().w_margin;
+    const float wl_init = small_m.policy().w_logit_p;
     for (int i = 0; i < 30; ++i) {
       small_m.observe(3, 3, hi_p, hi_m);
       small_m.observe(3, 0, lo_p, lo_m);
     }
-    check(small_m.policy().w_margin > w1_init, "diagonal-Newton adapts w_margin up for flat-logit model families");
+    check(small_m.policy().w_logit_p > wl_init, "2x2 Newton Platt adapts w_logit_p up for flat-logit model families");
 
     ConfidenceStopper noisy;
     noisy.configure({1, 3, 5, 7}, {17.5, 20.7, 23.8, 26.8}, 15.6);
@@ -1030,8 +1035,8 @@ int main() {
       noisy.observe(3, 0, hi_p, hi_m);  // high confidence rejected, low confidence accepted -> zero signal
       noisy.observe(3, 3, lo_p, lo_m);
     }
-    check(noisy.policy().w_margin < w1_init && noisy.policy().w_margin >= 0.f,
-          "uncalibrated drafter decays w_margin cleanly toward zero");
+    check(noisy.policy().w_logit_p < wl_init && noisy.policy().w_logit_p >= 0.f,
+          "uncalibrated drafter decays w_logit_p cleanly toward zero");
 
     std::vector<RoundCandidate> cands;
     rc.candidates({}, 0, &cands);
@@ -1511,8 +1516,8 @@ int main() {
     const RoundChoice ad = rc.next(range(1, 64), 0);
     const float lam = rc.stop_policy(0)->lambda;
     rc.result(ad, true, 3, range(1, 68), 0, true, 0, 3, nullptr, nullptr, 25.0, true);
-    check(ad.adaptive && std::fabs(rc.stop_policy(0)->lambda - (0.9f * lam + 0.1f * float(4.0 / 25.0))) < 1e-6f,
-          "  an adaptive round's real time (25 ms) moves its lambda");
+    check(ad.adaptive && rc.stop_policy(0)->lambda < lam && rc.stop_policy(0)->lambda > float(4.0 / 25.0),
+          "  an adaptive round's real time (25 ms) pulls lambda toward 4/25 tok/ms");
   }
 
   // An adaptive round whose time taught the engine's costs (costs_learned: a sequential drafter's, or a full-width
@@ -1580,9 +1585,9 @@ int main() {
     grown.push_back(7);
     rc.result(ch, true, 0, grown, 0, true, 0, 0, hp, hm, 8.4);
     const flyx_stop_policy& now = *rc.stop_policy(0);
-    check(std::fabs(now.lambda - (0.9f * lam + 0.1f * float(1.0 / 8.4))) < 1e-6f,
+    check(now.lambda < lam && now.lambda > float(1.0 / 8.4),
           "a stop at 0: the stopper's lambda learns one token over the round's real time (" +
-              std::to_string(now.lambda) + ")");
+              std::to_string(now.lambda) + " from " + std::to_string(lam) + ")");
     check(std::memcmp(pol.p_pos, now.p_pos, sizeof pol.p_pos) == 0 && pol.w_bias == now.w_bias &&
               pol.w_margin == now.w_margin && pol.w_logit_p == now.w_logit_p,
           "a stop at 0: no draft's acceptance or the head's calibration learned");
