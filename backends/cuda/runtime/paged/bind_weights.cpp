@@ -1591,7 +1591,7 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
       r.side = gs;
       r.copied = gather_gate;
       if (use_gather) run_paged_separate_gather(sep, r);
-      else run_paged_separate_direct(sep, r);
+      else run_paged_separate_direct(sep, r, fused);
     };
 
     auto time_pair = [&](int R, int n_cold, double* d_med, double* g_med, double* diff_med) {

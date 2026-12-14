@@ -2105,9 +2105,14 @@ void test_hc() {
         }
         if (r_rows > 1) {
           auto* d_mix_r1 = dev<float>(size_t(hidden));
-          hc_up_mix_q8(d_sact, up_q8, d_srms, d_mix_r1, 1, streams, hidden, rank, L, false, false, nullptr, false);
-          check_flag(same_f32_bits(d_mix_r1, d_mix_q8, size_t(hidden)),
-                     tag + " hc_up_mix_q8 Gate 4 R=1 == R=" + std::to_string(r_rows) + " bit-exact");
+          bool all_rows_exact = true;
+          for (int r = 0; r < r_rows; ++r) {
+            hc_up_mix_q8(d_sact + size_t(r) * rank, up_q8, d_srms + size_t(r) * wide, d_mix_r1, 1, streams, hidden,
+                         rank, L, false, false, nullptr, false);
+            all_rows_exact = all_rows_exact && same_f32_bits(d_mix_r1, d_mix_q8 + size_t(r) * hidden, size_t(hidden));
+          }
+          check_flag(all_rows_exact,
+                     tag + " hc_up_mix_q8 Gate 4 every row == R=1 bit-exact (R=" + std::to_string(r_rows) + ")");
           CK(cudaFree(d_mix_r1));
         }
 
@@ -2150,6 +2155,9 @@ void test_hc() {
     run_hc_shape(1, 4, 2048, 512, true, "hc qwen4(R=1,H=2048)");
     run_hc_shape(4, 4, 2048, 512, true, "hc qwen4(R=4,H=2048)");
     run_hc_shape(2, 8, 64, 96, true, "hc streams8(R=2,C=8,H=64)");
+    run_hc_shape(11, 8, 64, 96, true, "hc streams8(R=11,C=8,H=64)");
+    run_hc_shape(8, 4, 2048, 256, false, "hc qwen4(R=8,H=2048,rk=256)");
+    run_hc_shape(16, 4, 2048, 256, false, "hc qwen4(R=16,H=2048,rk=256)");
     run_hc_shape(2, 2, 5632, 0, false, "hc wide(R=2,H=5632)");
 
     // hc_scatter_rmsnorm R=16 (spread) vs R=17 (non-spread) boundary bit-identity.
