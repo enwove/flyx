@@ -1659,93 +1659,99 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
                        double kl_limit, double cpu_kl_limit, const std::string& extra = "", bool exact = false) {
   std::vector<int32_t> want;
   std::vector<float> resident_logits, generic_logits;
-  for (const std::string fusion : {"fusion=0", "fusion=1", "fusion=0,expert_hybrid=0", "fusion=1,expert_hybrid=0"}) {
-    auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true,
-                         .backend_opts = "head_cert=0,blocks=packed," + extra + fusion});
-    if (e->lookup_widths().empty() || e->lookup_widths().front() != 3 || e->widths().front() != 0)
-      throw std::runtime_error("missing plain or three-draft test plan");
-    const int vocab = e->model().desc().vocab;
-    if (want.empty()) want = fresh_gen(*e, prompt, 5);
-    if (want.size() != 5) throw std::runtime_error("missing reference continuation");
+  const int prefix = int(prompt.size());
+  for (const bool host : {false, true}) {
+    json rules = json::array();
+    if (host) rules.push_back({{"kind", "expert_group"}, {"keep", "host_read"}});
+    test::PlacementPlan plan(prefix, rules);
+    for (const std::string fusion : {"fusion=0", "fusion=1"}) {
+      auto e = load_engine(path.string(), "cuda", {.speculative = true, .lookup = true, .prefill_chunk = prefix,
+                           .backend_opts = "head_cert=0,blocks=packed," + extra + fusion, .plan_file = plan.path()});
+      if (e->lookup_widths().empty() || e->lookup_widths().front() != 3 || e->widths().front() != 0)
+        throw std::runtime_error("missing plain or three-draft test plan");
+      const int vocab = e->model().desc().vocab;
+      if (want.empty()) want = fresh_gen(*e, prompt, 5);
+      if (want.size() != 5) throw std::runtime_error("missing reference continuation");
 
-    Session s(e.get());
-    std::string err;
-    if (!s.init(&err)) throw std::runtime_error("session init: " + err);
-    if (!e->ensure_decode_resource_plan(&err, &s)) throw std::runtime_error(err);
-    const auto* api = e->api();
-    const int prefix = int(prompt.size());
-    flyx_gen_params plain{};
-    plain.top_p = 1.f;
-    flyx_round_result r{};
-    if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
-      throw std::runtime_error(api->last_error());
-    bool matches = r.n_tokens == 1 && r.tokens[0] == want[0];
-    std::vector<float> logits;
-    auto round = [&](flyx_plan* p, const flyx_gen_params& g, int rows) {
-      if (api->launch(p, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
-      for (int row = 0; row < rows; ++row) {
-        const size_t at = logits.size();
-        logits.resize(at + vocab);
-        if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+      Session s(e.get());
+      std::string err;
+      if (!s.init(&err)) throw std::runtime_error("session init: " + err);
+      if (!e->publish_prefill_resource_plan(s, prefix, 0, nullptr, &err)) throw std::runtime_error(err);
+      const auto* api = e->api();
+      flyx_gen_params plain{};
+      plain.top_p = 1.f;
+      flyx_round_result r{};
+      if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
+        throw std::runtime_error(api->last_error());
+      if (!e->ensure_decode_resource_plan(&err, &s)) throw std::runtime_error(err);
+      bool matches = r.n_tokens == 1 && r.tokens[0] == want[0];
+      std::vector<float> logits;
+      auto round = [&](flyx_plan* p, const flyx_gen_params& g, int rows) {
+        if (api->launch(p, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
+        for (int row = 0; row < rows; ++row) {
+          const size_t at = logits.size();
+          logits.resize(at + vocab);
+          if (api->logits(s.seq(), row, logits.data() + at)) throw std::runtime_error(api->last_error());
+        }
+      };
+
+      // Force rejection of only the last draft, then read the history folded from
+      // the three accepted inputs.
+      const int32_t drafts[] = {want[1], want[2], (want[3] + 1) % vocab};
+      flyx_gen_params given = plain;
+      given.drafts = drafts;
+      given.n_drafts = 3;
+      given.drafts_at = prefix + 1;
+      round(e->lookup_plan(0), given, 4);
+      matches = matches && r.n_accepted == 2 && r.n_tokens == 3 && std::equal(r.tokens, r.tokens + 3, want.begin() + 1);
+      round(e->round_plan(0), plain, 1);
+      matches = matches && r.n_tokens == 1 && r.tokens[0] == want[4];
+      if (api->rewind(s.seq(), prefix + 1, want[1]) != 1) throw std::runtime_error("rewinding inside the round");
+      round(e->round_plan(0), plain, 1);
+      matches = matches && r.n_tokens == 1 && r.tokens[0] == want[2] &&
+                std::memcmp(logits.data() + vocab, logits.data() + 5 * vocab, vocab * sizeof(float)) == 0;
+      if (resident_logits.empty()) resident_logits = logits;
+      if (fusion == "fusion=0") generic_logits = logits;
+      check(matches && logits == generic_logits, model +
+                                                     ": greedy tokens, rewind and all six rows of fused logits match "
+                                                     "generic at this placement (" +
+                                                     fusion + ")");
+
+      // A one-ulp change in an expert sum can cross a quantization boundary in a
+      // later layer. Compare every token probability across placements, including
+      // the rejected row, and require each top-1.
+      double worst_kl = 0;
+      bool same_top1 = true;
+      for (size_t row = 0; row < logits.size(); row += vocab) {
+        const float* a = resident_logits.data() + row;
+        const float* b = logits.data() + row;
+        const auto ia = std::max_element(a, a + vocab) - a;
+        const auto ib = std::max_element(b, b + vocab) - b;
+        same_top1 &= ia == ib;
+        double za = 0, zb = 0, delta = 0;
+        for (int i = 0; i < vocab; ++i) {
+          const double x = double(a[i]) - a[ia], y = double(b[i]) - b[ib];
+          const double p = std::exp(x);
+          za += p;
+          zb += std::exp(y);
+          delta += p * (x - y);
+        }
+        const double kl = delta / za + std::log(zb / za);
+        worst_kl = std::isfinite(kl) ? std::max(worst_kl, kl) : INFINITY;
       }
-    };
-
-    // Force rejection of only the last draft, then read the history folded from
-    // the three accepted inputs.
-    const int32_t drafts[] = {want[1], want[2], (want[3] + 1) % vocab};
-    flyx_gen_params given = plain;
-    given.drafts = drafts;
-    given.n_drafts = 3;
-    given.drafts_at = prefix + 1;
-    round(e->lookup_plan(0), given, 4);
-    matches = matches && r.n_accepted == 2 && r.n_tokens == 3 && std::equal(r.tokens, r.tokens + 3, want.begin() + 1);
-    round(e->round_plan(0), plain, 1);
-    matches = matches && r.n_tokens == 1 && r.tokens[0] == want[4];
-    if (api->rewind(s.seq(), prefix + 1, want[1]) != 1) throw std::runtime_error("rewinding inside the round");
-    round(e->round_plan(0), plain, 1);
-    matches = matches && r.n_tokens == 1 && r.tokens[0] == want[2] &&
-              std::memcmp(logits.data() + vocab, logits.data() + 5 * vocab, vocab * sizeof(float)) == 0;
-    if (resident_logits.empty()) resident_logits = logits;
-    if (fusion.compare(0, 8, "fusion=0") == 0) generic_logits = logits;
-    check(matches && logits == generic_logits, model +
-                                                   ": greedy tokens, rewind and all six rows of fused logits match "
-                                                   "generic at this placement (" +
-                                                   fusion + ")");
-
-    // A one-ulp change in an expert sum can cross a quantization boundary in a
-    // later layer. Compare every token probability across placements, including
-    // the rejected row, and require each top-1.
-    double worst_kl = 0;
-    bool same_top1 = true;
-    for (size_t row = 0; row < logits.size(); row += vocab) {
-      const float* a = resident_logits.data() + row;
-      const float* b = logits.data() + row;
-      const auto ia = std::max_element(a, a + vocab) - a;
-      const auto ib = std::max_element(b, b + vocab) - b;
-      same_top1 &= ia == ib;
-      double za = 0, zb = 0, delta = 0;
-      for (int i = 0; i < vocab; ++i) {
-        const double x = double(a[i]) - a[ia], y = double(b[i]) - b[ib];
-        const double p = std::exp(x);
-        za += p;
-        zb += std::exp(y);
-        delta += p * (x - y);
-      }
-      const double kl = delta / za + std::log(zb / za);
-      worst_kl = std::isfinite(kl) ? std::max(worst_kl, kl) : INFINITY;
+      const double limit = host && extra.find("expert_hybrid=1") != std::string::npos ? cpu_kl_limit : kl_limit;
+      check(same_top1, model + ": every row matches resident top-1 (" + fusion + ")");
+      if (exact)
+        check(logits == resident_logits, model + ": every row's logits the resident ones bit for bit (" + extra + fusion +
+                                             ")");
+      else
+        check(worst_kl <= limit, model + ": maximum KL " + std::to_string(worst_kl) + " against resident, at most " +
+                                     std::to_string(limit) + " (" + fusion + ")");
     }
-    const double limit = extra.find("expert_hybrid=1") == std::string::npos ? kl_limit : cpu_kl_limit;
-    check(same_top1, model + ": every row matches resident top-1 (" + fusion + ")");
-    if (exact)
-      check(logits == resident_logits, model + ": every row's logits the resident ones bit for bit (" + extra + fusion +
-                                           ")");
-    else
-      check(worst_kl <= limit, model + ": maximum KL " + std::to_string(worst_kl) + " against resident, at most " +
-                                   std::to_string(limit) + " (" + fusion + ")");
   }
 }
 
-void test_unresolved_layer_major_limit(const std::filesystem::path& dir) {
+void test_prefill_row_limit(const std::filesystem::path& dir) {
   TinySpec spec;
   spec.H = 256;
   spec.inter = 512;
@@ -1757,14 +1763,14 @@ void test_unresolved_layer_major_limit(const std::filesystem::path& dir) {
   const auto* api = e->api();
   const int rc = plan::lower_prefill(api, e->bmodel(), e->model(), 65536, &pass);
   check(rc != 0 && std::string(api->last_error()).find("prefill passes of 65536 rows") != std::string::npos,
-        "unresolved auto layer-major refuses an oversized pass before allocating its buffers");
+        "plain prefill refuses an oversized pass before allocating its buffers");
   if (pass) api->plan_free(pass);
 }
 
 // Class K across pass orders, expert groups and draft taps. Every pass, including the
 // final partial pass, has more than 16 rows.
 void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& base) {
-  TinySpec wide = base;  // the mapped path's planes span VMM pages (test_mapped_experts)
+  TinySpec wide = base;
   wide.H = 256;
   wide.inter = 512;
   wide.n_experts = 8;
@@ -1800,9 +1806,8 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
   }
 }
 
-
 // A block drafter's weights as one manifest object per part (its shared weights, then each layer's) on the CUDA paged
-// weights path (cold experts mapped: the load's weights are movable objects): DSpark (3 layers), DFlash2 (2 layers)
+// weights path: DSpark (3 layers), DFlash2 (2 layers)
 // and both together (--drafter all) each publish 1 + layers parts with distinct keys and backend-packed bytes, the
 // shared target embedding and head no more than without a drafter, and the drafted tokens are plain decoding's,
 // greedy and seeded sampling (Gate 4).
@@ -1852,7 +1857,7 @@ void test_drafter_parts(const std::filesystem::path& dir, const TinySpec& base) 
                          {.speculative = true, .prefill_chunk = 64, .drafter = c.drafter, .drafter_files = c.files,
                           .backend_opts = opts});
     const std::string what = std::string(" (") + c.what + ")";
-    check(e->has_paged_resource_plan(), "the paged weights path is taken (cold experts mapped)" + what);
+    check(e->has_paged_resource_plan(), "the paged weights path is taken" + what);
     const auto m = manifest_of(*e, true);
     std::vector<const interfaces::ResourceObject*> parts;
     for (const auto& o : m.objects)
@@ -4179,7 +4184,7 @@ int main(int argc, char** argv) {
   const auto run_section = [&](const char* name) { return section.empty() || section == name; };
   try {
     if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--layer-major-limit") {
-      test_unresolved_layer_major_limit(dir);
+      test_prefill_row_limit(dir);
       return flyx::test::finish("inkling2_layer_major_limit");
     }
     const TinySpec spec;
@@ -4555,9 +4560,8 @@ int main(int argc, char** argv) {
                           "expert_hybrid=1,moe_nvfp4_rounds=q8,moe_situ=exact,", false);
         // The defaults (auto, resolve_nvfp4_decode): the q8exact bundle on this NVFP4 expert file, its Q8_0 experts
         // too; the options before it on files of other experts beside NVFP4 (Q8_0, MXFP4 and Q2_0; Q8_0 gate|up beside
-        // NVFP4 down, as UD-Q2_K_XL's Q2_K beside its NVFP4 downs): bit for bit what those options pinned give, all
-        // experts on the GPU and two of them (auto takes the mapped path here), and on the NVFP4 file not what the
-        // tensor cores give.  expert_cpu_order still parses (a deprecated no-op) and pins nothing.
+        // NVFP4 down, as UD-Q2_K_XL's Q2_K beside its NVFP4 downs): bit for bit what those options pinned give, with
+        // both automatic routing and GPU-only execution.
         const std::string q8exact = "moe_nvfp4_rounds=q8,moe_situ=exact,",
                           before = "moe_nvfp4_rounds=mma,moe_situ=fast,";
         for (const auto& [file, pins, what] :
@@ -4579,7 +4583,7 @@ int main(int argc, char** argv) {
         test_rewind_unread_rounds(bf16_gguf, prompt);
       }  // experts_mapped
       if (run_section("layer_major")) {
-        test_unresolved_layer_major_limit(dir);
+        test_prefill_row_limit(dir);
         test_layer_major_prefill(dir, spec);
         test_drafter_parts(dir, spec);
       }

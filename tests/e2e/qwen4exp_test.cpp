@@ -2865,8 +2865,16 @@ void test_qsa_host(const std::string& dir, bool fused) {
     check(aliased_greedy == fresh_generate(ref_logits, greedy) &&
               aliased_sampled == fresh_generate(ref_logits, sampled),
           "QSA host + cold experts + MTP: same-split greedy and sampled tokens");
-      check(aliased_greedy == want && aliased_sampled == want_sampled,
-            "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
+    // The automatic 32-row reference ends in a 13-row decode-kernel tail. Compare the
+    // two placements at the same pass width so both execute the 45-row prompt kernel.
+    test::PlacementPlan resident_plan(fo.prefill_chunk, Json::array());
+    auto resident_opts = fo;
+    resident_opts.resource_plan_file = resident_plan.path();
+    Engine resident;
+    load_or_throw(resident, moe, resident_opts, "qwen4_moe, resident 64-row plan");
+    check(aliased_greedy == fresh_generate(resident, greedy) &&
+              aliased_sampled == fresh_generate(resident, sampled),
+          "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
     check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
     Session sr(&ref_logits), sa(&aliased);
     start(ref_logits, sr);
@@ -3491,7 +3499,7 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
     bool operator==(const Trace&) const = default;
   };
   for (const bool sampled : {false, true}) {
-    auto run = [&](bool draft, bool graphs, bool adapt) {
+    auto run = [&](bool draft, bool graphs, bool hybrid) {
       auto options = base_opts(backend, fused);
       options.drafter = draft ? "mtp" : "none";
       options.width = draft ? 3 : 0;
@@ -3500,7 +3508,7 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       options.lookup_given = options.adaptive_given = true;
       if (backend == "cuda") {
         options.backend_options += ",expert_profile=0,qsa_host=0";
-        options.backend_options += adapt ? ",expert_hybrid=1" : ",expert_path=mapped";
+        options.backend_options += hybrid ? ",expert_hybrid=1" : ",expert_path=mapped";
         if (!graphs) options.backend_options += ",graphs=0";
       }
       Engine engine;
@@ -3539,14 +3547,14 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       return trace;
     };
     const auto plain = run(false, false, false).tokens;
-    for (bool adapt : {false, true}) {
-      if (adapt && backend != "cuda") continue;
-      const auto eager = run(true, false, adapt);
+    for (bool hybrid : {false, true}) {
+      if (hybrid && backend != "cuda") continue;
+      const auto eager = run(true, false, hybrid);
       check(plain.size() >= eager.tokens.size() && std::equal(eager.tokens.begin(), eager.tokens.end(), plain.begin()),
             "official Qwen4 MoE MTP reproduces plain decoding");
       if (backend == "cuda")
-        check(run(true, true, adapt) == eager,
-              adapt ? "MTP hybrid graphs reproduce eager drafts, acceptance and output"
+        check(run(true, true, hybrid) == eager,
+              hybrid ? "MTP hybrid graphs reproduce eager drafts, acceptance and output"
                     : "MTP mapped graphs reproduce eager drafts, acceptance and output");
     }
   }

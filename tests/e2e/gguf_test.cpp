@@ -208,6 +208,7 @@ std::vector<uint8_t> pass_state(Engine& e, const std::vector<int32_t>& prompt, c
   Session s(&e);
   std::string error;
   if (!s.init(&error)) throw std::runtime_error(error);
+  if (!publish_session_decode_home(s, &error)) throw std::runtime_error(error);
   const auto* api = e.api();
   flyx_prefill_input in{};
   in.tokens = prompt.data();
