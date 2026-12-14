@@ -933,13 +933,6 @@ int cmd_bench_prompts(const Args& a) {
       const int at = u.prompt_tokens + u.new_tokens;
       for (size_t k = 0; k < e->widths().size(); ++k) learned.push_back(costs->cost(k, at));
     }
-    // The plan chooser's shadow record of this prompt (null: none, or not this prompt's).
-    nlohmann::json plan = nullptr;
-    if (const PlanShadow* sh = e->plan_shadow()) {
-      const PlanRecord r = sh->last();
-      if (r.present && r.outputs == u.new_tokens && r.prompt_start + r.prompt_rows == u.prompt_tokens)
-        plan = nlohmann::json::parse(plan_record_json(r), nullptr, false);
-    }
     lines.push_back(nlohmann::json{{"i", i},
                                    {"request_started_unix_s", request_started_s},
                                    {"request_finished_unix_s", request_finished_s},
@@ -960,7 +953,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"round_accepted", res.round_accepted},
                                    {"lookup_rounds", res.lookup_rounds},
                                    {"round_ms_learned", learned},
-                                   {"plan", plan},
+                                   {"plan", nullptr},
                                    {"plan_changes", plan_changes_since(*e, epoch)},
                                    {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
                                    {"forced_shape", nullptr},  // Keep the bench JSON schema stable.

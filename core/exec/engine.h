@@ -228,10 +228,7 @@ struct EngineOptions {
   // is the same either way.
   bool warm_prefill = true;
   bool warm_prefill_given = false;
-  // The per-request plan chooser in shadow mode (core/exec/plan_shadow.h): forecasts logged beside the plan that runs.
-  bool plan_shadow = true;
-  // FLYX_PLAN=live: between requests, apply what the loaded representation takes of the chooser's pick (PlanShadow::
-  // apply_live: the hybrid's online take restarted from the forecast's share).  Off by default.
+  // Reject retired live planning and calibration requests before opening the model.
   bool plan_live = false;
   std::string plan_calibration;  // a per-machine calibration file (core/plan/chooser.h); "" none
   // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
@@ -421,7 +418,6 @@ class Engine {
   // Effective drafter weight precision ("nvfp4", "q8", "exact"; empty when no neural drafter is active).
   const std::string& draft_weights() const { return active_draft_weights_; }
   // Automatic VRAM-saving adjustments applied during load() (empty when requested settings fit as-is).
-  const std::vector<LoadAdjustment>& load_adjustments() const { return load_adjustments_; }
   // Widths of a drafter the backend did not lower, each with why ("dv 31: ..."); empty: none.
   const std::string& refused() const { return plans_.refused; }
   const EngineOptions& options() const { return opt_; }
@@ -470,9 +466,7 @@ class Engine {
     generation_epoch_.fetch_add(1);
   }
   // Runs f where the caller's generation is the engine's only one, and no other begins until f returns (one that
-  // begins on another thread waits for it): FLYX_PLAN=live's plan between requests (Generation::shadow_begin), which
-  // the C API's threads would otherwise apply under another generation's rounds.  False, f not run, where another
-  // generation is under way.
+  // begins on another thread waits for it). Skip f when another generation is active.
   template <class F>
   bool while_sole_generation(F&& f) const {
     std::lock_guard lock(generations_mu_);
@@ -553,10 +547,6 @@ class Engine {
   // Restores the load's width after a per-request override, through the same lowering.  False with *err where the
   // backend refuses; the flag is cleared regardless so the next request is not forced.
   bool restore_prefill_chunk(int saved_rows, std::string* err);
-  // True where the per-request width is only held (per_request_forced_rows) and lowered by the request's own plan
-  // (FLYX_USE_NEW_PLANNER=1 with the new planner loaded: after its moves_before, never eagerly); false: the default
-  // planner's set_pass_rows lowering at apply and restore.
-  bool per_request_width_deferred() const;
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
@@ -659,14 +649,6 @@ class Engine {
   bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
-  // Captures submission-time pass identity/epoch before prefill runs and
-  // finalizes it on completion only when generation and epoch stayed unchanged
-  // (telemetry only, behind FLYX_USE_NEW_PLANNER).
-  std::optional<ShadowPassStart> begin_shadow_pass_timing(const Session& s, int pass_pos, int rows, bool borrowed,
-                                                               uint64_t expected_generation) const;
-  std::optional<ShadowPassTiming> finish_shadow_pass_timing(const ShadowPassStart& sub, double ms) const;
-  void advance_shadow_version(bool invalidate_placement = false);
-  void note_live_plan_applied();
   // Ends `s`'s borrow (nothing for any other session's): frees the wide plan and returns the borrowed experts.  Inside its
   // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
   // open), the experts stay borrowed and settle_borrow_return() finishes the return later.
@@ -836,7 +818,6 @@ class Engine {
   void observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before);
   void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
-  PlanShadow* plan_shadow() const { return plan_shadow_.get(); }
   exec::PlanTraceWriter* plan_trace_writer() const { return step4_plan_trace_.get(); }
   exec::LiveMeasurementSink* measurement_sink() const { return step4_sink_.get(); }
   exec::PlanPricesManager* plan_prices_manager() const { return step4_prices_mgr_.get(); }
@@ -1425,7 +1406,6 @@ class Engine {
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
-  std::vector<LoadAdjustment> load_adjustments_;  // empty for compatibility with previous telemetry
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
@@ -1463,7 +1443,6 @@ class Engine {
   // Opt-in shadow wall samples (FLYX_USE_NEW_PLANNER only): scoped whole-pass
   // timings recorded in the probe loop with their real timed identity.
   // Generation-checked via shadow_version_ (bumped on retry/reopen).
-  // Generation-checked via shadow_version_ (bumped on retry/reopen).
   struct NewPlannerWallSample {
     uint64_t load_attempt_id = 0;
     int rows = 0;
@@ -1481,7 +1460,6 @@ class Engine {
     shadow_snapshot_.valid = false;
     shadow_snapshot_.gpu_layers = -1;
     shadow_snapshot_.gpu_experts_per_layer = -1;
-    if (plan::use_new_planner() && plan_shadow_) plan_shadow_->advance_shadow_version(true);
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;
     backend_weight_bytes_by_key_.clear();
@@ -1566,7 +1544,6 @@ class Engine {
   std::atomic<uint64_t> host_mapped_{0};
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   LoadReads::Record load_reads_;    // load_reads()
-  std::unique_ptr<PlanShadow> plan_shadow_;
   // Step 4 planner components (initialized ONLY when FLYX_USE_NEW_PLANNER is ON).
   std::unique_ptr<exec::PlanTraceWriter> step4_plan_trace_;
   std::unique_ptr<exec::LiveMeasurementSink> step4_sink_;

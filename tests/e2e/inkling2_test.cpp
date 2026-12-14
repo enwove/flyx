@@ -4486,8 +4486,8 @@ int main(int argc, char** argv) {
           const std::string tag(c.tag);
           check(plain->unified_manifest_load() && plain->unified_loop_available(),
                 "inkling2 zero-legacy guard (" + tag + " plain): unified load & loop");
-          check(plain->plan_shadow() == nullptr && !plain->new_planner_active() && !plain->forced_shape_active(),
-                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy shadow/planner/forced_shape");
+          check(!plain->new_planner_active() && !plain->forced_shape_active(),
+                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy planner/forced_shape");
           check(!plain->api()->legacy_migratable_host_bytes,
                 "inkling2 zero-legacy guard (" + tag + " plain): no legacy migration callback");
           flyx_memory_info mi{};

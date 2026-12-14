@@ -2075,7 +2075,6 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
   eo.max_ctx = 128;
   eo.prefill_chunk = 32;
   eo.speculative = false;
-  eo.plan_shadow = false;
 
   Engine engine;
   std::string err;
@@ -2217,7 +2216,6 @@ void test_return_to_decode_last_pass_only(const char* model, const flyx_backend_
   eo.max_ctx = 256;
   eo.prefill_chunk = 32;
   eo.speculative = false;
-  eo.plan_shadow = false;
 
   Engine engine;
   std::string err;
@@ -2384,7 +2382,6 @@ void test_replay_binds_own_decode_plan(const char* model, const flyx_backend_api
   eo.max_ctx = 256;
   eo.prefill_chunk = 32;
   eo.speculative = false;
-  eo.plan_shadow = false;
   Engine engine;
   std::string err;
   if (!engine.load(model, eo, &err)) {

@@ -72,8 +72,7 @@ int fixed_load_tests(const std::string& model, EngineOptions options) {
       check(false, err);
       return 1;
     }
-    check(engine.drafter() == options.drafter && engine.options().max_ctx == 128 &&
-              engine.load_adjustments().empty(), "the requested model and context are unchanged");
+    check(engine.drafter() == options.drafter && engine.options().max_ctx == 128, "the requested model and context are unchanged");
     auto g = tokens(engine);
     auto s = tokens(engine, 0, true);
     check(g.size() == 12 && s.size() == 12, "the selected model generates both sequences");
@@ -152,8 +151,7 @@ int request_layout_tests(const std::string& path, EngineOptions options, bool mo
       check(false, "load at width " + std::to_string(width) + ": " + err);
       return test::finish("request layouts");
     }
-    check(engine.options().max_ctx == 512 && engine.prefill_chunk() == width &&
-              engine.load_adjustments().empty(), "load keeps explicit context and prefill width");
+    check(engine.options().max_ctx == 512 && engine.prefill_chunk() == width, "load keeps explicit context and prefill width");
     if (qsa) {
       const auto& d = engine.model().desc();
       int indexers = 0;

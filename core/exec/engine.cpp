@@ -650,11 +650,7 @@ void apply_environment(EngineOptions* o) {
     if (const auto v = os::env_bool(env::kAdaptive)) o->adaptive = *v;
   if (!o->learn_costs_given)
     if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
-  if (const auto v = os::env_bool(env::kPlanShadow)) o->plan_shadow = *v;
-  if (const std::string plan = os::getenv_str(env::kPlan); plan == "live")
-    o->plan_live = o->plan_shadow = true;
-  else if (plan == "off")
-    o->plan_shadow = o->plan_live = false;
+  if (const auto mode = os::getenv_str(env::kPlan); mode == "live" || mode == "off") o->plan_live = mode == "live";
   if (const std::string v = os::getenv_str(env::kWidePrefill); v == "all") o->wide_prefill_cpu = true;
   else if (v == "mapped") o->wide_prefill_cpu = false;
   if (const std::string v = os::getenv_str(env::kLoadReads); v == "off") o->load_reads = -1;
@@ -1400,13 +1396,6 @@ int Engine::auto_prefill_chunk() const {
 }
 
 int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
-  if (plan::use_new_planner()) {
-    plan::PassRules rules;
-    rules.align = prefill_align_;
-    rules.base_chunk = unmerged_chunk_;
-    if (most > 0) rules.max_rows = most;
-    return plan::base_prefill_end(pos, tokens, prefill_chunk_, next_cut, rules);
-  }
   const int start = pos / prefill_align_ * prefill_align_;
   const int limit = start + std::min(most > 0 ? std::min(most, prefill_chunk_) : prefill_chunk_, tokens - start);
   if (!unmerged_chunk_) return limit;
@@ -1541,7 +1530,6 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   link_bytes_per_ms_ = 0;
   link_rate_probed_ = false;
   strata_spent_ms_ = 0;  // one probe budget for the whole load, its retries and reopens included
-  load_adjustments_.clear();
   unmerged_chunk_ = prefill_cap_ = 0;
   wide_prefill_ = {};
   qsa_auto_rounded_sink_ = 0;
@@ -3219,10 +3207,6 @@ void Engine::step4_flush_round_distribution() {
   }
 }
 
-// Step A straight-line new-planner load (FLYX_USE_NEW_PLANNER=1 only).
-// Default path never calls these. Old reopen loop, old disk caches,
-// old fit orchestration, and plan_shadow stay untouched as the baseline.
-
 std::string fit_refusal_reason(const std::string& resource, const std::string& detail) {
   const std::string res = resource.empty() ? "unknown_room" : resource;
   if (detail.empty()) return res + ": no further detail";
@@ -3982,7 +3966,6 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   step4_runtime_baked_.reset();
   step4_layout_facts_.reset();
   step4_loan_facts_.reset();
-  plan_shadow_.reset();
   load_reads_ = LoadReads::Record{};
   active_draft_weights_.clear();
   pre_load_ram_available_ = os::host_memory().available;
@@ -5186,7 +5169,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // 2. Publish the validated hand prefill plan (phase 0) right at load so host_pool_, host_scratch_arena_,
     //    persistent KV backing, pinned stage ring, and the streaming arena are all allocated and warm before
     //    request 0 starts (eliminating the cold request-0 setup stall and PCIe Gen1 drop).
-    if (unified_loop_available() && !plan::use_new_planner() && load_decode_plan.ok) {
+    if (unified_loop_available() && load_decode_plan.ok) {
       default_resource_layers_.clear();
       default_resource_layers_.reserve(load_decode_plan.layers.size());
       for (const auto& lr : load_decode_plan.layers) {
@@ -5704,7 +5687,7 @@ bool Engine::ensure_decode_resource_plan(std::string* err, const Session* sessio
                             : std::span<const LayerShape>(default_resource_layers_);
     return publish_decode_resource_plan(target, err, /*seed_only=*/false, sid, kv_geom, sess_cap);
   }
-  if (unified_loop_available() && !plan::use_new_planner()) {
+  if (unified_loop_available()) {
     if (!session && plan_allocator_.active_phase() == 1) {
       active_resource_phase_ = 1;
       active_prefill_res_rows_ = 0;

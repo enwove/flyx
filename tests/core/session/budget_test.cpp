@@ -347,7 +347,6 @@ int main(int argc, char** argv) {
     opt.backend = "test-host-kv";
     opt.max_ctx = 64;
     opt.speculative = false;
-    opt.plan_shadow = false;
     Engine paged_engine;
     if (!paged_engine.load(argv[1], opt, &err)) return 1;
     AllocationMockScope allocation_mock;

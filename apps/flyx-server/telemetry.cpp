@@ -17,9 +17,7 @@
 // without a GPU), process (CPU seconds, resident bytes, its RAM in all), system (RAM, CPUs),
 // totals, recent (finished requests, newest first, each with the plan it ran on), load (the model being fetched or
 // loaded, state none | fetching | loading | ready | failed, progress, error; model is null while none is served),
-// plan (per-request plans: dynamic, why off, epoch, recent changes; null without a model), plan_chooser (the
-// per-request plan chooser's shadow record of the last request that ran alone: the plan that ran, its measurements,
-// every candidate's forecast, the path per owner and the epoch; null without one).
+// plan (per-request placement and recent changes), plan_chooser (always null for compatibility).
 #include <algorithm>
 #include <optional>
 
@@ -303,7 +301,7 @@ ojson snapshot_json(const Server& s, int recent) {
                       {"host_mapped", t.host_mapped},
                       {"sessions", sessions}}},
           {"device", device},
-          {"plan_chooser", t.plan_json.empty() ? ojson(nullptr) : ojson::parse(t.plan_json, nullptr, false)},
+          {"plan_chooser", nullptr},
           {"process", {{"cpu_s", pu.cpu_seconds}, {"rss", pu.rss_bytes},
                        {"ram", process_ram(pu.rss_bytes, t.host_mapped, device_ok ? d.process_host : 0)}}},
           {"system", {{"ram_total", sm.total}, {"ram_available", sm.available}, {"cpus", os::cpu_count()},

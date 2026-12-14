@@ -48,15 +48,6 @@ struct RequestRecord {
   std::string plan_note;
 };
 
-// One automatic VRAM-saving adjustment made during Engine::load() when the requested configuration
-// did not fit comfortably in available GPU memory. Never changes target model output tokens.
-struct LoadAdjustment {
-  std::string kind;    // "vision_device" | "draft_weights" | "drafter"
-  std::string from;    // requested value
-  std::string to;      // active value
-  std::string detail;  // clear human-readable explanation
-};
-
 // The loaded model, as of its load.
 struct ModelInfo {
   std::string device, backend, drafter, draft_weights, chat_format, memory;  // memory: Engine::memory_report()
@@ -70,7 +61,6 @@ struct ModelInfo {
   uint64_t device_reserve = 0;    // effective device VRAM reserve held back outside the ledger
   plan::HostKeepProfile host_keep_profile;  // the load's measured host keep profile (what the next load's room reads)
   double load_s = 0;
-  std::vector<LoadAdjustment> load_adjustments;
   // Why the load reserved no session for the first request (Scheduler::reserve_session; empty: it did, or held its
   // GPU memory): that request makes its own, and is refused where the memory is still refused then.
   std::string unreserved;
@@ -137,9 +127,6 @@ struct TelemetrySnapshot {
     // history they continue, on any other slot (a new one, one of no key, or one reclaimed from another key).
     int64_t keyed = 0, keyed_own = 0, keyed_adopted = 0, keyed_other = 0;
   } totals;
-  // The plan chooser's shadow record of the last request that completed alone (PlanShadow, plan_record_json); ""
-  // without one.
-  std::string plan_json;
   double started_at = 0;          // unix seconds the server started
   double loaded_at = 0;           // unix seconds the served model finished loading (0: none served)
 };

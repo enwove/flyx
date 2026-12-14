@@ -313,21 +313,6 @@ class Generation {
   std::vector<float> held_embeds_;
   size_t held_from_ = SIZE_MAX;  // the first held image encoded (SIZE_MAX: none)
   bool request_started_ = false;
-  // The plan chooser's shadow (Engine::plan_shadow): its counters at the request's start, the prompt's passes.
-  PlanShadow::Begin shadow_;
-  bool shadowed_ = false;
-  uint64_t shadow_epoch_ = 0;
-  int shadow_passes_ = 0;
-  struct PendingShadowPass {
-    ShadowPassStart sub;
-    double submitted_ms = 0;
-    bool active = false;
-  };
-  PendingShadowPass pending_shadow_pass_;
-  void complete_pending_shadow_pass();
-  void clear_pending_shadow_pass() { pending_shadow_pass_ = {}; }
-  void shadow_begin(int reused);
-  void shadow_end();
   ReplyText reply_;
   GenerateResult result_;
   std::string error_;
@@ -387,34 +372,6 @@ class Generation {
   double read_ms_ = 0;
   bool alone_ = true;
 
-  // Step 4 new-planner runtime state (active ONLY when FLYX_USE_NEW_PLANNER=1 && e_->new_planner_active()).
-  struct Step4DecodeWidthEntry {
-    int rows = 0;  // 1 + round.width
-    bool plain_decode_graph = false;
-    uint64_t prices_generation = 0;
-    uint64_t first_lookup_unit_id = 0;
-    plan::OffloadPlan plan{};
-    double priced_total_ms = 0.0;
-    uint64_t reuse_count = 0;
-    double actual_ms_sum = 0.0;
-    double actual_min_ms = 0.0;
-    double actual_max_ms = 0.0;
-  };
-  bool step4_prepare_prefill_once(int align, const flyx_seq_limits& lim);
-  void step4_trace_prefill_pick();
-  void step4_complete_pending_last_pass();
-  bool step4_finish_prefill_return(bool publish_now = true);
-  void step4_publish_prefill_result(bool observe);
-  void step4_write_prefill_trace();
-  void step4_flush_decode_cache();
-  bool step4_pick_decode_plan(const RoundChoice& round, bool plain_decode_graph, plan::OffloadPlan* out_plan,
-                              exec::UnitTraceRecord* trace_out = nullptr, bool* has_trace_out = nullptr);
-
-  uint64_t step4_gen_id_ = 0;
-  bool step4_prefill_picked_ = false;
-  bool step4_prefill_explicit_ = false;
-  bool step4_planned_decode_ = false;
-  std::array<uint64_t, FLYX_MAX_WIDE_ROWS + 1> step4_round_widths_{};
   // Unified execution loop state (core/exec/execution_loop.h):
   // Runs every prompt pass and decode/speculative round through UnifiedPlanner -> PlanAllocator -> async feedback.
   exec::UnifiedExecutionLoop unified_loop_;
@@ -438,8 +395,7 @@ class Generation {
   // else the engine's global: every unified step of this generation (prefill, continuation, decode, rebalance) asks
   // through here, so the session's layout is the one place its manifests are sized for.
   plan::WorkBatch unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const;
-  // Whether this request's steps run through the unified loop (the engine's, not a forced shape's or the new
-  // planner's), and binding it to the session's own SessionBinding (its K/V geometry and capacity) from pos_begin.
+  // Bind the unified loop to this session's K/V geometry and capacity from pos_begin.
   // Every request that reaches a pass, a replayed head or a round binds before it: the backend's bound plan may be
   // another session's, even when its geometry and capacity are identical.
   bool unified_bindable() const;
@@ -452,39 +408,6 @@ class Generation {
   exec::PreparedStep plan_remaining_prefill(int align, exec::PrefillPreview* preview = nullptr);
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
-  bool step4_prefill_moved_ = false;
-  bool step4_prefill_loan_ = false;
-  bool step4_prefill_owns_handle_ = false;
-  int step4_prefill_r0_experts_ = 0;
-  int step4_prefill_r0_rows_ = 0;
-  plan::OffloadPlan step4_prefill_plan_{};
-  std::vector<int> step4_prefill_passes_;
-  size_t step4_prefill_pass_idx_ = 0;
-  flyx_plan* step4_prefill_handle_ = nullptr;
-  bool step4_prefill_trace_active_ = false;
-  exec::UnitTraceRecord step4_prefill_trace_{};
-  struct PrefillTracePick {
-    exec::PlanPricesManager::PickUnitResult result;
-    plan::WorkKey key;
-    plan::SessionKv kv;
-    plan::SplitInput split;
-  };
-  std::optional<PrefillTracePick> step4_prefill_trace_pick_;
-  bool step4_last_pass_pending_ = false;
-  double step4_last_pass_start_ms_ = 0.0;
-  int step4_last_pass_pos_ = 0;
-  int step4_last_pass_rows_ = 0;
-  double step4_last_pass_priced_ms_ = 0.0;
-  const char* step4_last_pass_call_ = "prefill";
-  plan::PickScratch step4_pick_scratch_;
-  std::vector<Step4DecodeWidthEntry> step4_decode_cache_;
-  uint64_t step4_decode_cache_gen_ = 0;
-  plan::OffloadPlan step4_launched_plan_[FLYX_MAX_IN_FLIGHT]{};
-  bool step4_launched_valid_[FLYX_MAX_IN_FLIGHT]{};
-  bool step4_launched_plain_graph_[FLYX_MAX_IN_FLIGHT]{};
-  bool step4_launched_has_trace_[FLYX_MAX_IN_FLIGHT]{};
-  exec::UnitTraceRecord step4_launched_trace_[FLYX_MAX_IN_FLIGHT]{};
-  double step4_launched_at_ms_[FLYX_MAX_IN_FLIGHT]{};
 };
 
 // Runs a request to its end on the calling thread (the C API, the command

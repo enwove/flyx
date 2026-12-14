@@ -225,8 +225,8 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     if (backend == "cuda" && engine.model().model_tree() != nullptr) {
       check(engine.unified_manifest_load() && engine.unified_loop_available(),
             "qwen4exp zero-legacy guard: unified load & loop");
-      check(engine.plan_shadow() == nullptr && !engine.new_planner_active() && !engine.forced_shape_active(),
-            "qwen4exp zero-legacy guard: zero legacy shadow/planner/forced_shape");
+      check(!engine.new_planner_active() && !engine.forced_shape_active(),
+            "qwen4exp zero-legacy guard: zero legacy planner/forced_shape");
       check(!engine.api()->legacy_migratable_host_bytes, "qwen4exp zero-legacy guard: no legacy migration callback");
       flyx_memory_info mi{};
       check(engine.api()->memory && engine.api()->memory(engine.bmodel(), &mi) == 0 && !mi.reclaimable_device &&

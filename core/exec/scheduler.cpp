@@ -347,7 +347,6 @@ void Scheduler::publish_model() {
   m.device_reserve = engine_->budget().device_reserve;
   m.host_keep_profile = engine_->host_keep_profile();
   m.load_s = load_s_;
-  m.load_adjustments = engine_->load_adjustments();
   m.unreserved = unreserved_;
   m.ctx_limit = engine_->budget().ctx_limit;
   m.wanted_ctx = engine_->wanted_ctx();
@@ -382,7 +381,6 @@ void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, boo
   out->queued = queued();
   std::shared_lock<std::shared_mutex> lock(engine_mu_);
   *device_ok = engine_ && engine_->device_stats(device);
-  if (engine_ && engine_->plan_shadow()) out->plan_json = plan_record_json(engine_->plan_shadow()->last(), /*compact=*/true);
 }
 
 bool Scheduler::plan_state(PlanState* out) const {
@@ -930,22 +928,6 @@ bool Scheduler::launch_rounds() {
     r->gen->set_batched(true);
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
   }
-  const bool new_planner = plan::use_new_planner();
-  std::shared_ptr<const plan::PlanPrices> fused_prices;
-  if (new_planner && engine_ && engine_->plan_prices_manager()) {
-    fused_prices = engine_->plan_prices_manager()->current_prices(plan::BatchKind::fused_decode);
-  }
-  batch_cost_.set_require_fused_plan_prices(new_planner);
-  if (fused_prices && fused_prices->valid) {
-    batch_cost_.attach_fused_plan_prices(fused_prices);
-    if (fused_prices.get() != last_fused_prices_ptr_) {
-      fused_prices->init_scratch(batch_pick_scratch_);
-      last_fused_prices_ptr_ = fused_prices.get();
-    }
-  } else {
-    batch_cost_.clear_fused_plan_prices();
-    last_fused_prices_ptr_ = nullptr;
-  }
   batch_ready_.clear();
   size_t idx = 0;
   for (auto& r : running_) {
@@ -955,11 +937,10 @@ bool Scheduler::launch_rounds() {
     if (r->gen->round_candidates(&batch_cands_[idx])) {
       const Session* session = r->gen->session();
       const int ctx_pos = session ? static_cast<int>(session->resident_tokens()) : 0;
-      const uint64_t sess_idx = (fused_prices && fused_prices->baked.has_session_kv_layout(idx)) ? uint64_t(idx) : 0ull;
       for (auto& cand : batch_cands_[idx]) {
         cand.context_length = ctx_pos;
         cand.session = session ? session->plan_session_id() : 0;
-        cand.session_kv_layout = sess_idx;
+        cand.session_kv_layout = 0;
       }
       batch_ready_.push_back(r->gen.get());
       ++idx;
@@ -967,17 +948,6 @@ bool Scheduler::launch_rounds() {
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
-  if (new_planner && (!fused_prices || !fused_prices->valid)) {
-    const std::string detail = "fused_decode PlanPrices missing (no_table)";
-    log::error("flyx: fused batch plan refused: %s", detail.c_str());
-    if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
-      tw->write_refusal("fused_batch", detail, "");
-    }
-    for (Generation* g : batch_ready_) {
-      if (g) g->launch_failed("fused batch plan refused: " + detail);
-    }
-    return false;
-  }
   plan::NoPlanReason batch_refusal = plan::NoPlanReason::none;
   const auto batches = plan_batches(batch_cost_, batch_cands_, &batch_pick_scratch_, &batch_refusal);
   if (batch_refusal != plan::NoPlanReason::none) {
@@ -1000,69 +970,17 @@ bool Scheduler::launch_rounds() {
   const auto* api = engine_->api();
   for (const auto& b : batches) {
     const size_t n = b.items.size();
-    if (new_planner) {
-      if (!b.picked_plan.has_value()) {
-        const std::string detail = "missing picked OffloadPlan for fused batch";
-        log::error("flyx: fused batch plan refused: %s", detail.c_str());
-        if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
-          tw->write_refusal("fused_batch", detail, "");
-        }
-        for (size_t i = 0; i < n; ++i) {
-          if (Generation* g = batch_ready_[b.items[i].session]) {
-            g->launch_failed("fused batch plan refused: " + detail);
-          }
-        }
-        continue;
-      }
-      if (!b.picked_plan->moves_before.steps.empty()) {
-        const std::string detail =
-            "picked plan requires moves_before during concurrent fused batch";
-        log::error("flyx: fused batch plan refused: %s", detail.c_str());
-        if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
-          tw->write_refusal("fused_batch", detail, "");
-        }
-        for (size_t i = 0; i < n; ++i) {
-          if (Generation* g = batch_ready_[b.items[i].session]) {
-            g->launch_failed("fused batch plan refused: " + detail);
-          }
-        }
-        continue;
-      }
-    }
     batch_nr_.resize(n);
     batch_plans_.resize(n);
     batch_seqs_.resize(n);
     batch_gens_.resize(n);
-    bool lower_failed = false;
     for (size_t i = 0; i < n; ++i) {
       Generation* g = batch_ready_[b.items[i].session];
       g->commit_round(b.items[i].choice, &batch_nr_[i]);
-      if (new_planner && b.picked_plan.has_value()) {
-        const RoundChoice& rc = b.items[i].choice;
-        const bool is_adaptive = (batch_nr_[i].g.stop_policy != nullptr);
-        const bool is_tree = !rc.lookup && !is_adaptive && rc.index < engine_->round_trees().size() &&
-                             engine_->round_trees()[rc.index];
-        std::string low_err;
-        flyx_plan* explicit_plan = engine_->step4_get_or_lower_round_plan(
-            rc.width, rc.drafter, rc.lookup, is_tree, is_adaptive, plan::plan_cold_path(*b.picked_plan),
-            batch_nr_[i].plan, &low_err);
-        if (!explicit_plan) {
-          const std::string detail = low_err.empty() ? "fused batch round lowering failed" : low_err;
-          for (size_t j = 0; j < n; ++j) {
-            if (Generation* gj = batch_ready_[b.items[j].session]) gj->launch_failed(detail);
-          }
-          lower_failed = true;
-          break;
-        }
-        batch_nr_[i].plan = explicit_plan;
-      }
       batch_plans_[i] = batch_nr_[i].plan;
       batch_seqs_[i] = g->session()->seq();
       batch_gens_[i] = &batch_nr_[i].g;
     }
-    if (lower_failed) continue;
-    // A batch the backend refuses (it checks before it runs anything): each round on its own
-    // (still using the explicitly lowered batch_plans_[i] honoring picked_plan->cold_path).
     // Hold engine_->resource_plan_mu() across decode-phase publication and launch_batch so another
     // session's prefill cannot switch the active resource plan to phase 0 mid-submission.
     std::string dec_err;
@@ -1077,7 +995,6 @@ bool Scheduler::launch_rounds() {
           [&] {
             const bool all = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
                                                static_cast<int32_t>(n)) == 0;
-            if (all && new_planner && b.picked_plan.has_value()) engine_->step4_record_captured_graph(*b.picked_plan);
             return all;
           },
           [&](size_t i) { return api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0; },
