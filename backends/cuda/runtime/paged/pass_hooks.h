@@ -69,6 +69,11 @@ class PagedPassScope {
   static PassAdmission admit(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
                              flyx_seq* seq, bool aligned_slices, const std::vector<StepNeed>& needs,
                              const std::vector<char>& opens = {});
+  // The chunk of the published plan a pass of this shape runs under (admit()'s decision, from host reads alone: the
+  // plan's first step's chunk), or -1 where no published plan matches it.  For what a pass's steps depend on before
+  // its admission (the rows its feature taps hold, regions/paged_row_banks.h paged_tap_window).
+  static int matching_plan_chunk(const flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
+                                 bool aligned_slices);
   // Starts the pass `admission` admitted: with a plan, the tail preload and the first pulls (undone when either throws:
   // a constructor that throws runs no destructor); without one, the sequence's K/V on their direct mappings.
   // `return_to_decode` (Pass::return_to_decode): the plan returns to the decode layout after this pass, which alone
@@ -119,6 +124,9 @@ class PagedPassScope {
   const StepPreflight& preflight_result() const { return preflight_; }
 
  private:
+  // Whether the published plan matches a pass of this shape (decide()'s test).
+  static bool plan_matches(const flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
+                           bool aligned_slices);
   // admit()'s decision without its check.
   static PassAdmission decide(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
                               flyx_seq* seq, bool aligned_slices);

@@ -439,6 +439,31 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     }
   }
 
+  // A drafter whose context keeps only a prefill pass's last ring of rows (every block a sliding-window DFlash2,
+  // drafters::paged_drafter_node's dims.sliding_window): each row's context is its own taps' (fc, hidden norm, its K
+  // and V), and the ring's later rows overwrite every earlier one's slots within the pass, so the pass's taps hold its
+  // last tap_ring_rows rows alone and its context steps read only those (the cache the same bit for bit).  The ring is
+  // the larger of the bound cache sizing's and the backend's block drafter ring (op_sizing::block_drafter_ring_slots,
+  // which CUDA's dflash_ring_slots takes), never fewer rows than the cache keeps; a cache either sizing leaves flat (a
+  // slot a position), or an unbound request, keeps every row (0).
+  int64_t tap_ring_rows = 0;
+  if (prefill && req.speculation && unfolded.drafter_node && unfolded.drafter_node->dims.sliding_window > 0 &&
+      !drafter_kv_specs.empty()) {
+    if (const interfaces::SessionKvGeometry* g = interfaces::bound_kv_geometry(req)) {
+      const int block = unfolded.drafter_node->dims.top_k;
+      for (const KvCache& dkv : drafter_kv_specs) {
+        const int64_t cache_ring = dkv.ring_slots(req);
+        const int64_t drafter_ring =
+            op_sizing::block_drafter_ring_slots(dkv.window, block, g->rows_cap, g->wide_rows, g->kv_cap);
+        if (cache_ring <= 0 || drafter_ring <= 0) {
+          tap_ring_rows = 0;
+          break;
+        }
+        tap_ring_rows = std::max({tap_ring_rows, cache_ring, drafter_ring});
+      }
+    }
+  }
+
   int gather = -1, ring = -1;
   if (!opts.target_weights_only && req.gather_rows > 0) {
     uint64_t largest = 0;
@@ -699,6 +724,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     std::vector<int> attn_out;      // [V], Mode B Attention -> FFN/MoE edge
     std::vector<int> loop_msg_ffn;  // [V], Mode B Attention -> FFN/MoE loop message edge
     std::vector<int> taps;
+    // The chunk's rows the taps hold: [tap_start, chunk_rows), tap_rows of them (every row without a ring to trim to).
+    int tap_rows = 0;
+    int tap_start = 0;
   };
   std::vector<ChunkObjects> chunk_objs(static_cast<size_t>(chunks));
   const HiddenVector hv_hidden{H, FLYX_DT_F32};
@@ -711,6 +739,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     const int S = int(co.rows.size());
     const std::string cn = chunks > 1 ? " chunk " + std::to_string(c) : "";
     const uint64_t chunk_hv_bytes = hv_hidden.capacity_bytes(req, co.chunk_rows);
+    co.tap_rows = tap_ring_rows > 0 ? int(std::min<int64_t>(co.chunk_rows, tap_ring_rows)) : co.chunk_rows;
+    co.tap_start = co.chunk_rows - co.tap_rows;
 
     co.hidden.assign(size_t(V) + 1, -1);
     co.pending.assign(size_t(V), -1);
@@ -782,7 +812,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           tprov.pass = tv.pass;
         }
         co.taps.push_back(add_obj("feature tap " + std::to_string(t) + cn, ObjectKind::feature_tap,
-                                  {OwnerKind::visit, owner_visit}, chunk_hv_bytes, S, false,
+                                  {OwnerKind::visit, owner_visit}, uint64_t(co.tap_rows) * hv_hidden.row_bytes(), S,
+                                  false,
                                   c * int(taps_spec.size()) + int(t), std::move(tprov)));
       }
     }
@@ -914,10 +945,28 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.uses.push_back({obj, sp.slice, sp.bytes, acc, sp.write_bytes, 0, sp.offset, sp.write_offset});
       }
     };
+    // The slice's rows the chunk's taps hold, [lo, hi) of the chunk (empty where the slice ends before tap_start),
+    // and where they sit in a tap: (lo - tap_start) rows in.
+    struct TapRows {
+      int lo = 0, hi = 0;
+      bool empty() const { return lo >= hi; }
+      int rows() const { return hi - lo; }
+    };
+    auto tap_rows_of = [&](const StepContext& ctx) {
+      return TapRows{std::max(ctx.slice_row_begin, co.tap_start), ctx.slice_row_begin + ctx.rows};
+    };
+    auto add_tap_use = [&](ResourceStep& st, int obj, const StepContext& ctx, Access acc) {
+      const TapRows tr = tap_rows_of(ctx);
+      if (tr.empty()) return;
+      const uint64_t off = uint64_t(tr.lo - co.tap_start) * hv_hidden.row_bytes();
+      const uint64_t bytes = uint64_t(tr.rows()) * hv_hidden.row_bytes();
+      const bool write = acc != Access::read;
+      st.uses.push_back({obj, ctx.slice, bytes, acc, write ? bytes : 0, 0, off, write ? off : 0});
+    };
     auto add_tap_uses = [&](ResourceStep& st, int after_visits, bool normed, const StepContext& ctx) {
       for (size_t t = 0; t < taps_spec.size() && t < co.taps.size(); ++t) {
         if (taps_spec[t].after_visits == after_visits && taps_spec[t].normed == normed) {
-          add_hv_use(st, co.taps[t], hv_hidden, ctx, Access::write);
+          add_tap_use(st, co.taps[t], ctx, Access::write);
         }
       }
     };
@@ -1245,7 +1294,13 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       const int dnkv = dd.n_kv;
       const int dhd = dd.head_dim;
       for (int s = 0; s < S; ++s) {
-        const StepContext ctx = make_step_ctx(s, -1, 0);
+        StepContext ctx = make_step_ctx(s, -1, 0);
+        // A slice before the rows the taps hold runs no context (the ring keeps none of its rows); one across their
+        // start runs it on the held rows alone, from the first of them.
+        const TapRows tr = tap_rows_of(ctx);
+        if (tr.empty()) continue;
+        ctx.pos_begin += tr.lo - ctx.slice_row_begin;
+        ctx.rows = tr.rows();
         ResourceStep st;
         StepComputeSplit split;
         st.kind = StepKind::drafter_context;
@@ -1269,7 +1324,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           const uint64_t d_wb = std::min<uint64_t>(u(ctx.rows) * d_row, d_seen);
           st.uses.push_back({drafter_kv[ki], 0, d_seen, Access::read_write, d_wb, 0, 0, d_seen - d_wb});
         }
-        for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx, Access::read);
+        for (int t : co.taps) add_tap_use(st, t, make_step_ctx(s, -1, 0), Access::read);
         if (hooks && hooks->drafter_context_workspace_ops) {
           st.workspace_ops = hooks->drafter_context_workspace_ops(tree, *unfolded.drafter_node, ctx.rows);
         } else if (unfolded.drafter_node->scratch_fn) {

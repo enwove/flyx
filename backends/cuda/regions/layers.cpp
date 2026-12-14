@@ -4049,35 +4049,42 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
   const int H = b.hidden, R = ps.rows, F = b.n_taps * b.target_hidden;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
-  if (!ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty()) {
-    const auto taps = ps.res->paged_rows->taps_for_block(s->m->dflash_block);
+  const PagedRowState* paged =
+      !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty() ? ps.res->paged_rows : nullptr;
+  // The pass's rows the context runs on, [first, R): a paged tap window's (the taps hold none before it), and of a
+  // prefill past its ring the last ring rows alone -- every earlier row's slot (pos % ring) a later row of the same
+  // pass overwrites, and each row's K and V its own taps' alone, so the ring holds the same bits either way.
+  int first = paged ? paged->tap_skip_rows : 0;
+  if (paged && (paged->tap_rows <= 0 || first + paged->tap_rows != R))
+    throw std::logic_error("draft_context: a paged context step over rows its taps do not hold");
+  if (!ps.round && kv.ring > 0 && R - first > kv.ring) first = R - kv.ring;
+  const int n = R - first;
+  if (paged) {
+    const auto taps = paged->taps_for_block(s->m->dflash_block);
     if (int(taps.size()) != b.n_taps) {
       throw std::logic_error("draft_context: paged tap pointer count mismatch");
     }
     if (!rv.b.tap_stage) {
       throw std::logic_error("draft_context: tap_stage workspace buffer is null on paged feature_tap path");
     }
-    for (int r0 = 0; r0 < R; r0 += 256) {
-      const int chunk = std::min(256, R - r0);
-      tap_pack_rows(taps.data(), b.n_taps, r0, chunk, b.target_hidden, rv.b.tap_stage, F, st);
+    const int tap_row0 = first - paged->tap_skip_rows;  // the taps' row of pass row `first`
+    for (int r0 = 0; r0 < n; r0 += 256) {
+      const int chunk = std::min(256, n - r0);
+      tap_pack_rows(taps.data(), b.n_taps, tap_row0 + r0, chunk, b.target_hidden, rv.b.tap_stage, F, st);
       gemm(rv.b.tap_stage, F, b.fc, H, F, rv.b.cx + size_t(r0) * H, H, chunk, false, L);
     }
   } else {
-    gemm(rv.b.feats + b.feats_offset, rv.ld_feats, b.fc, H, F, rv.b.cx, H, R, false, L);
+    gemm(rv.b.feats + b.feats_offset + size_t(first) * size_t(rv.ld_feats), rv.ld_feats, b.fc, H, F, rv.b.cx, H, n,
+         false, L);
   }
-  norm_project(rv.b.cx, rv.b.h, rv.b.ckv, rv.ld_ckv, R, b.hidden_norm, b.ctx, b.ctx_width(), H, L, fused);
-  if (!ps.round && kv.ring > 0 && R > kv.ring) {
-    for (int r0 = 0; r0 < R; r0 += kv.ring) {
-      const int cnt = std::min(kv.ring, R - r0);
-      shift_params(s->P, s->P_shift, r0, st);
-      draft_ctx_kv(rv.b.ckv + size_t(r0) * rv.ld_ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(),
-                   b.nkv, b.hd, cnt, s->P_shift, kPosPosition, false, kv.k16(), kv.v16(), kv.layer_stride, st,
-                   kv.ring);
-    }
-  } else {
-    draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, R, s->P,
-                 ps.round ? kPosStart : kPosPosition, ps.round, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
+  norm_project(rv.b.cx, rv.b.h, rv.b.ckv, rv.ld_ckv, n, b.hidden_norm, b.ctx, b.ctx_width(), H, L, fused);
+  const DevParams* P = s->P;
+  if (first > 0) {
+    shift_params(s->P, s->P_shift, first, st);  // row 0 of the context at pass row `first`
+    P = s->P_shift;
   }
+  draft_ctx_kv(rv.b.ckv, rv.ld_ckv, b.k_norms.w, b.k_norms.eps, b.theta, b.layers(), b.nkv, b.hd, n, P,
+               ps.round ? kPosStart : kPosPosition, ps.round, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
 }
 
 // The selector's table over the slots the tree reaches (slots - 1 at most: the last slot never has candidates after

@@ -1594,6 +1594,171 @@ void test_shared_embed_reads() {
   check(named == 2, "shared embed, no speculation: the embedding and the tied head alone");
 }
 
+// A sliding-window DFlash2-like drafter (drafters::paged_drafter_node's dims.sliding_window): a prompt pass's feature
+// taps hold its last ring of rows alone and its context steps read only those -- Qwen4-35B's 32K pass of four 8K
+// sub-passes, a window of 2048 and a ring of 2304 -- while a drafter without a window, an unbound request, a pass no
+// longer than the ring and decoding keep every row as before.
+void test_window_drafter_tail_taps() {
+  constexpr int kH = 64, kVocab = 1000, kBlock = 16, kWindow = 2048, kRows = 32768, kSub = 8192;
+  const uint64_t row_bytes = uint64_t(kH) * sizeof(float);
+  const auto no_ws = [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; };
+  const auto build = [&](int sliding_window) {
+    flyx::models::common::ModelTreeBuilder tb;
+    ModuleNode root = tb.make_node("window_taps", ModuleKind::model);
+    root.dims.hidden = kH;
+    root.children.push_back(tb.make_embed(kH, kVocab, uint64_t(kVocab) * kH * 2, FLYX_DT_BF16, no_ws));
+    ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
+    for (int p = 0; p < 2; ++p) {
+      ModuleNode layer = tb.make_node("L" + std::to_string(p), ModuleKind::layer, p);
+      ModuleNode mlp = tb.make_node("L" + std::to_string(p) + ".mlp", ModuleKind::mlp, p);
+      mlp.dims.hidden = kH;
+      mlp.dims.inter = 128;
+      WeightBlock w;
+      w.name = "L" + std::to_string(p) + " mlp dense";
+      w.kind = ObjectKind::dense_weights;
+      w.bytes = 4096;
+      mlp.weights.push_back(std::move(w));
+      mlp.scratch_fn = no_ws;
+      layer.children.push_back(std::move(mlp));
+      body.children.push_back(std::move(layer));
+    }
+    root.children.push_back(std::move(body));
+    ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
+    dr.dims.hidden = kH, dr.dims.n_heads = 2, dr.dims.n_kv = 1, dr.dims.head_dim = 32, dr.dims.inter = 128;
+    dr.dims.top_k = kBlock, dr.dims.lora_rank = 2, dr.dims.sliding_window = sliding_window;
+    WeightBlock w;
+    w.name = "drafter part 0";
+    w.kind = ObjectKind::drafter_weights;
+    w.bytes = 8192;
+    w.part = 0;
+    w.read_by_context = true;
+    dr.weights.push_back(std::move(w));
+    KvCache kv{};
+    kv.n_kv = 1, kv.head_dim = 32, kv.window = kWindow, kv.allow_fp8 = false;
+    dr.states.push_back({"drafter K/V 0", kv, ObjectKind::kv_exact, true, 0});
+    for (int t = 1; t <= 2; ++t)  // after the first layer and after the last
+      dr.inputs.push_back({"tap_" + std::to_string(t), HiddenVector{kH, FLYX_DT_F32}, ObjectKind::feature_tap, false,
+                           t * 2});
+    dr.scratch_fn = [](int rows, bool) -> std::vector<interfaces::WorkspaceOp> {
+      return {{"context", uint64_t(rows) * 1024, {}}};
+    };
+    root.children.push_back(std::move(dr));
+    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false, 0, false, FLYX_DT_BF16, no_ws));
+    return root;
+  };
+  auto geometry = std::make_shared<interfaces::SessionKvGeometry>();
+  geometry->kv_cap = kRows + 256;
+  geometry->rows_cap = 256;  // the CUDA session's: a ring of 2048 + 256
+  geometry->wide_rows = FLYX_MAX_ROWS;
+  const int64_t ring = op_sizing::block_drafter_ring_slots(kWindow, kBlock, geometry->rows_cap, geometry->wide_rows,
+                                                           geometry->kv_cap);
+  KvCache probe{};
+  probe.window = kWindow;
+  ManifestRequest bound_probe;
+  bound_probe.kv_geometry = geometry;
+  check(ring == 2304 && probe.ring_slots(bound_probe) == ring,
+        "window taps: the backend's block drafter ring and the bound cache's ring agree (2048 + 256)");
+  const auto request = [&](int pass_rows, int sub_rows, bool bound) {
+    ManifestRequest r;
+    r.phase = ManifestPhase::prefill;
+    r.order = sub_rows > 0 ? ManifestOrder::layer_by_layer : ManifestOrder::pass_by_pass;
+    r.rows = kRows, r.pass_rows = pass_rows, r.sub_rows = sub_rows, r.context = kRows, r.speculation = true;
+    if (bound) r.kv_geometry = geometry;
+    return r;
+  };
+  const auto gen = [](const ModuleNode& t, const ManifestRequest& r) {
+    const GeneratedManifest g = flyx::models::common::generate_tree_manifest(t, r, {}, nullptr, nullptr);
+    check(g.manifest.refusal.empty(), "window taps: the manifest is made (" + g.manifest.refusal + ")");
+    return g.manifest;
+  };
+  struct TapView {
+    std::vector<int> taps;
+    std::vector<uint64_t> tap_bytes;
+    // per step with a tap use: (kind, slice, rows, offset, bytes, write)
+    struct Use {
+      StepKind kind;
+      int slice, rows;
+      uint64_t offset, bytes;
+      bool write;
+    };
+    std::vector<Use> uses;
+    std::vector<const ResourceStep*> contexts;
+  };
+  const auto view = [](const ResourceManifest& m) {
+    TapView v;
+    for (const auto& o : m.objects)
+      if (o.kind == ObjectKind::feature_tap) v.taps.push_back(o.id), v.tap_bytes.push_back(o.bytes);
+    for (const auto& st : m.steps) {
+      if (st.kind == StepKind::drafter_context) v.contexts.push_back(&st);
+      for (const auto& u : st.uses)
+        if (std::find(v.taps.begin(), v.taps.end(), u.object) != v.taps.end())
+          v.uses.push_back({st.kind, st.slice, st.rows, u.offset, u.bytes, u.access != Access::read});
+    }
+    return v;
+  };
+
+  // 32K in four 8K sub-passes: the taps hold the last 2304 rows, all of them in sub-pass 3, from 6144 rows in.
+  const ModuleNode windowed = build(kWindow);
+  const ResourceManifest lbl = gen(windowed, request(kRows, kSub, true));
+  const TapView w = view(lbl);
+  bool sized = w.taps.size() == 2;
+  for (uint64_t b : w.tap_bytes) sized = sized && b == uint64_t(ring) * row_bytes;
+  check(sized, "window taps: each tap holds the ring's rows (2304 x hidden x 4 bytes), not the pass's 32768");
+  bool tail_only = !w.uses.empty();
+  int writes = 0, reads = 0;
+  for (const auto& u : w.uses) {
+    tail_only = tail_only && u.slice == 3 && u.offset == 0 && u.bytes == uint64_t(ring) * row_bytes;
+    (u.write ? writes : reads) += 1;
+  }
+  check(tail_only && writes == 2 && reads == 2,
+        "window taps: sub-passes 0..2 name no tap; sub-pass 3 writes and reads each tap's 2304 rows at its start");
+  bool ctx_ok = w.contexts.size() == 1;
+  if (ctx_ok) {
+    const ResourceStep& st = *w.contexts[0];
+    ctx_ok = st.slice == 3 && st.rows == ring && st.pos_begin == kRows - ring;
+    for (const auto& op : st.workspace_ops) ctx_ok = ctx_ok && op.bytes == uint64_t(ring) * 1024;
+  }
+  check(ctx_ok, "window taps: one context step, sub-pass 3's last 2304 rows from position 30464, carved for them");
+
+  // A pass by pass prompt past the ring: the same tail; one no longer than the ring keeps every row.
+  const ResourceManifest pbp_m = gen(windowed, request(4096, 0, true));  // (view points into it)
+  const TapView pbp = view(pbp_m);
+  bool pbp_ok = pbp.contexts.size() == 8 && !pbp.tap_bytes.empty();
+  for (uint64_t b : pbp.tap_bytes) pbp_ok = pbp_ok && b == uint64_t(ring) * row_bytes;
+  for (const ResourceStep* st : pbp.contexts) pbp_ok = pbp_ok && st->rows == ring && st->pos_begin % 4096 == 4096 - ring;
+  check(pbp_ok, "window taps, pass by pass: each 4096-row pass taps and contexts its last 2304 rows");
+  const ResourceManifest short_m = gen(windowed, request(2048, 0, true));
+  const TapView short_pass = view(short_m);
+  bool short_ok = short_pass.contexts.size() == 16;
+  for (uint64_t b : short_pass.tap_bytes) short_ok = short_ok && b == 2048 * row_bytes;
+  for (const ResourceStep* st : short_pass.contexts) short_ok = short_ok && st->rows == 2048;
+  check(short_ok, "window taps: a pass no longer than the ring keeps every row");
+
+  // No window, or no bound geometry: every row of every sub-pass, as before.
+  const auto untrimmed = [&](const ResourceManifest& m) {
+    const TapView v = view(m);
+    bool ok = v.taps.size() == 2 && v.contexts.size() == 4;
+    for (uint64_t b : v.tap_bytes) ok = ok && b == uint64_t(kRows) * row_bytes;
+    for (const auto& u : v.uses) ok = ok && u.offset == uint64_t(u.slice) * kSub * row_bytes && u.bytes == kSub * row_bytes;
+    for (size_t s = 0; s < v.contexts.size(); ++s)
+      ok = ok && v.contexts[s]->slice == int(s) && v.contexts[s]->rows == kSub &&
+           v.contexts[s]->pos_begin == int64_t(s) * kSub;
+    return ok && v.uses.size() == 4 * 2 + 4 * 2;
+  };
+  check(untrimmed(gen(build(0), request(kRows, kSub, true))), "window taps: a drafter without a window taps every row");
+  check(untrimmed(gen(windowed, request(kRows, kSub, false))), "window taps: an unbound request taps every row");
+
+  // The same objects and steps but the taps' bytes and the trimmed slices' uses: decoding is untouched.
+  ManifestRequest dec;
+  dec.phase = ManifestPhase::decode, dec.round_rows = FLYX_MAX_ROWS, dec.context = kRows, dec.speculation = true;
+  dec.kv_geometry = geometry;
+  const ResourceManifest d0 = gen(build(0), dec), d1 = gen(windowed, dec);
+  bool dec_same = d0.objects.size() == d1.objects.size() && d0.steps.size() == d1.steps.size();
+  for (size_t i = 0; dec_same && i < d0.objects.size(); ++i)
+    dec_same = d0.objects[i].bytes == d1.objects[i].bytes && d0.objects[i].name == d1.objects[i].name;
+  check(dec_same, "window taps: a round's manifest is the same with or without the window");
+}
+
 // Routed MoE blocks in the generic workspace (gpt-oss-20b's shapes: hidden 2880, 32 experts of 2880, top 4): the parts
 // backends/cuda/runtime/state.cpp's generic carve takes for them, each 256-aligned.
 void test_generic_moe_workspace() {
@@ -1659,6 +1824,7 @@ int main(int argc, char** argv) {
   test_mode_b_and_group1_synthetic(plans_dir);
   test_generic_hybrid_gdn_attn_tree_and_op_sizing();
   test_shared_embed_reads();
+  test_window_drafter_tail_taps();
   test_generic_moe_workspace();
 
   if (argc > 2 && argv[2][0] != '\0') {

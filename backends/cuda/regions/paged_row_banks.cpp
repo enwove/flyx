@@ -20,6 +20,41 @@ void push_unique_tid(std::vector<int>& list, int tid) {
   if (tid >= 0 && !contains_tid(list, tid)) list.push_back(tid);
 }
 
+// The prefill program's taps: (block, slot) -> manifest tap index (the order of the program's distinct taps, each the
+// count of MoE/MLP blocks run before it and its flag: the manifest's after_visits and normed), and how many.
+int tap_slot_table(const flyx_plan* p, std::unordered_map<int, std::vector<int>>* block_tap_slots) {
+  if (block_tap_slots) block_tap_slots->clear();
+  if (!p) return 0;
+  int moe_done = 0;
+  std::vector<std::pair<int, int>> unique_taps;
+  for (size_t i = 0; i < p->nodes.size(); ++i) {
+    const flyx_node& nd = p->nodes[i];
+    const Block* blk = p->block[i];
+    if (nd.kind == FLYX_NODE_RUN && blk &&
+        (std::holds_alternative<MoeBlock>(*blk) || std::holds_alternative<MlpBlock>(*blk)))
+      ++moe_done;
+    if (nd.kind != FLYX_NODE_TAP) continue;
+    const std::pair<int, int> key{moe_done, nd.arg1};
+    int manifest_idx = -1;
+    for (size_t t = 0; t < unique_taps.size(); ++t) {
+      if (unique_taps[t] == key) {
+        manifest_idx = int(t);
+        break;
+      }
+    }
+    if (manifest_idx < 0) {
+      manifest_idx = int(unique_taps.size());
+      unique_taps.push_back(key);
+    }
+    if (block_tap_slots) {
+      auto& slots = (*block_tap_slots)[nd.block];
+      if (nd.arg0 >= int(slots.size())) slots.resize(size_t(nd.arg0 + 1), -1);
+      slots[size_t(nd.arg0)] = manifest_idx;
+    }
+  }
+  return int(unique_taps.size());
+}
+
 // Collect every ObjectTable ID currently reachable from `res` / `pr` for future steps on this slice.
 // Any direct-mapped slice NOT in this root set can never be read again by RelAttn, Moe, LOOP_PRELUDE, LOOP_NEXT,
 // RES_MIX, HEAD, or TAP, so releasing it after end_step() is exact.
@@ -151,10 +186,12 @@ void rebind_step_row_pointers(const flyx_bmodel* m, int step_kind, int visit, st
   }
 
   if (step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT || step_kind == FLYX_RES_STEP_DRAFTER_ROUND) {
-    pr->tap_ptrs.resize(pr->tap_obj_ids.size(), nullptr);
+    // The slice's rows the taps hold (a slice before them opens no context step: its tap_bytes 0, no pointer).
+    pr->tap_ptrs.assign(pr->tap_obj_ids.size(), nullptr);
+    if (pr->tap_bytes == 0) return;
     for (size_t t = 0; t < pr->tap_obj_ids.size(); ++t) {
-      pr->tap_ptrs[t] =
-          paged::resolve_live_row_ptr(objs, pr->tap_obj_ids[t], slice_offset_bytes, slice_bytes, "feature_tap_read");
+      pr->tap_ptrs[t] = paged::resolve_live_row_ptr(objs, pr->tap_obj_ids[t], pr->tap_offset_bytes, pr->tap_bytes,
+                                                    "feature_tap_read");
     }
   }
 }
@@ -178,7 +215,7 @@ void restore_fixed_row_pointers(const flyx_bmodel* m, ResState* res, size_t slic
     pr->loop_ptrs.ptr[k] = paged::fixed_row_ptr(objs, pr->loop_objs[k], slice_offset_bytes);
   }
   for (size_t t = 0; t < pr->tap_ptrs.size() && t < pr->tap_obj_ids.size(); ++t) {
-    pr->tap_ptrs[t] = paged::fixed_row_ptr(objs, pr->tap_obj_ids[t], slice_offset_bytes);
+    pr->tap_ptrs[t] = pr->tap_bytes ? paged::fixed_row_ptr(objs, pr->tap_obj_ids[t], pr->tap_offset_bytes) : nullptr;
   }
 }
 
@@ -199,10 +236,89 @@ std::vector<const float*> PagedRowState::taps_for_block(int block_idx) const {
   return out;
 }
 
-float* resolve_paged_tap_write(const flyx_bmodel* m, const Pass& ps, int block, int slot) {
-  if (!m || !m->paged || ps.round || !ps.res || !ps.res->paged_rows) return nullptr;
+PagedTapWindow paged_tap_window(const flyx_bmodel* m, const flyx_seq* s, const flyx_plan* p, int pass_rows,
+                                int plan_chunk) {
+  PagedTapWindow w;
+  w.rows = pass_rows;
+  if (!m || !m->paged || !p || pass_rows <= 0 || !paged::has_paged_feature_taps(m)) return w;
+  const int taps = tap_slot_table(p, nullptr);
+  if (taps <= 0) return w;
+  const int chunk = plan_chunk >= 0 ? plan_chunk : 0;
+  const auto& objs = m->paged->objects();
+  std::vector<int> ids(size_t(taps), -1);
+  const int part_lo = chunk * taps, part_hi = part_lo + taps;
+  for (size_t id = 0; id < objs.size(); ++id) {
+    const auto& rec = objs.get(int(id));
+    if (!rec.active || rec.kind != paged::ObjectClass::feature_tap) continue;
+    if (rec.part >= part_lo && rec.part < part_hi) ids[size_t(rec.part - part_lo)] = int(id);
+  }
+  for (int t = 0; t < taps; ++t)
+    if (ids[size_t(t)] < 0)
+      throw std::logic_error("paged_tap_window: missing feature_tap slot " + std::to_string(t) + " for chunk " +
+                             std::to_string(chunk));
+  // The rows each tap holds: under a published plan, what its manifest declared (every tap the same); without one,
+  // as many as its reserved VA holds.
+  const size_t row_bytes = size_t(m->hidden) * sizeof(float);
+  size_t held = 0;
+  for (int t = 0; t < taps; ++t) {
+    const auto& rec = objs.get(ids[size_t(t)]);
+    size_t rows = 0;
+    if (plan_chunk >= 0) {
+      if (row_bytes == 0 || rec.logical_bytes % row_bytes != 0)
+        throw std::logic_error("paged_tap_window: '" + rec.name + "' declares " + std::to_string(rec.logical_bytes) +
+                               " bytes, not whole rows of " + std::to_string(row_bytes));
+      rows = rec.logical_bytes / row_bytes;
+      if (t > 0 && rows != held)
+        throw std::logic_error("paged_tap_window: the plan's taps hold different rows (" + std::to_string(held) +
+                               " and " + std::to_string(rows) + " in '" + rec.name + "')");
+    } else {
+      rows = row_bytes ? rec.va_bytes / row_bytes : 0;
+      if (t > 0) rows = std::min(rows, held);
+    }
+    held = rows;
+  }
+  const int kept = int(std::min<size_t>(size_t(pass_rows), held));
+  if (kept <= 0)
+    throw std::logic_error("paged_tap_window: the feature taps of chunk " + std::to_string(chunk) +
+                           " hold no row of a pass of " + std::to_string(pass_rows));
+  w.ids = std::move(ids);
+  w.chunk = chunk;
+  w.start = pass_rows - kept;
+  w.rows = kept;
+  if (w.start == 0) return w;
+  // Only the last `kept` rows tapped: right only where one reader alone reads the taps, a block drafter's context,
+  // whose cache's ring keeps no more rows than that (the rows before them it would overwrite within the pass).
+  if (m->dflash_block < 0 || m->dspark_block >= 0 || m->eagle4_block >= 0)
+    throw std::logic_error("paged_tap_window: feature taps of " + std::to_string(kept) + " rows for a pass of " +
+                           std::to_string(pass_rows) + ", beside a drafter that reads every row's taps");
+  const DFlashBlock& b = block<DFlashBlock>(m, m->dflash_block);
+  const int ring = s && b.kv >= 0 && size_t(b.kv) < s->kv.size() ? s->kv[size_t(b.kv)].ring : 0;
+  if (b.window <= 0 || ring <= 0 || kept < ring)
+    throw std::logic_error(
+        "paged_tap_window: feature taps of the last " + std::to_string(kept) + " rows of a pass of " +
+        std::to_string(pass_rows) + ", but the drafter's context cache keeps " +
+        (ring > 0 ? "a ring of " + std::to_string(ring) + " slots" : std::string("every position (no ring")) +
+        (ring > 0 ? "" : b.window > 0 ? ": dflash_ring=0?)" : ": no window)") +
+        ": the taps hold too few rows for this cache (its manifest sized them by the ring it was made for)");
+  return w;
+}
+
+TapSliceRows tap_slice_rows(const PagedTapWindow& w, int slice_first, int slice_rows, size_t row_bytes) {
+  TapSliceRows r;
+  const int lo = std::max(slice_first, w.start), hi = slice_first + slice_rows;
+  if (lo >= hi) return r;
+  r.skip = lo - slice_first;
+  r.rows = hi - lo;
+  r.offset_bytes = size_t(lo - w.start) * row_bytes;
+  r.bytes = size_t(r.rows) * row_bytes;
+  return r;
+}
+
+PagedTapWrite resolve_paged_tap_write(const flyx_bmodel* m, const Pass& ps, int block, int slot) {
+  PagedTapWrite out;
+  if (!m || !m->paged || ps.round || !ps.res || !ps.res->paged_rows) return out;
   PagedRowState* pr = ps.res->paged_rows;
-  if (pr->tap_obj_ids.empty()) return nullptr;
+  if (pr->tap_obj_ids.empty()) return out;
   if (!pr->block_tap_slots) {
     throw std::logic_error("paged_row_banks: block_tap_slots not initialized for active feature_tap pass");
   }
@@ -217,41 +333,18 @@ float* resolve_paged_tap_write(const flyx_bmodel* m, const Pass& ps, int block, 
                             std::to_string(pr->tap_obj_ids.size()) + ")");
   }
   const int tid = pr->tap_obj_ids[size_t(manifest_idx)];
-  if (pr->scope && !pr->scope->plan_active()) pr->scope->ensure_direct_slice(pr->slice_index, tid);
-  return paged::resolve_live_row_ptr(m->paged->objects(), tid, pr->slice_offset_bytes, pr->slice_bytes,
-                                     "feature_tap_write");
+  out.paged = true;
+  out.skip_rows = pr->tap_skip_rows;
+  out.rows = pr->tap_rows;
+  if (pr->tap_rows <= 0) return out;  // the taps hold none of this slice's rows
+  if (pr->scope && !pr->scope->plan_active()) pr->scope->ensure_direct_tap(pr->slice_index, tid);
+  out.dst = paged::resolve_live_row_ptr(m->paged->objects(), tid, pr->tap_offset_bytes, pr->tap_bytes,
+                                        "feature_tap_write");
+  return out;
 }
 
 void PagedRowPassScope::set_tap_program(const flyx_plan* p) {
-  block_tap_slots_.clear();
-  total_manifest_taps_ = 0;
-  if (!p) return;
-  int moe_done = 0;
-  std::vector<std::pair<int, int>> unique_taps;
-  for (size_t i = 0; i < p->nodes.size(); ++i) {
-    const flyx_node& nd = p->nodes[i];
-    const Block* blk = p->block[i];
-    if (nd.kind == FLYX_NODE_RUN && blk &&
-        (std::holds_alternative<MoeBlock>(*blk) || std::holds_alternative<MlpBlock>(*blk)))
-      ++moe_done;
-    if (nd.kind != FLYX_NODE_TAP) continue;
-    const std::pair<int, int> key{moe_done, nd.arg1};
-    int manifest_idx = -1;
-    for (size_t t = 0; t < unique_taps.size(); ++t) {
-      if (unique_taps[t] == key) {
-        manifest_idx = int(t);
-        break;
-      }
-    }
-    if (manifest_idx < 0) {
-      manifest_idx = int(unique_taps.size());
-      unique_taps.push_back(key);
-    }
-    auto& slots = block_tap_slots_[nd.block];
-    if (nd.arg0 >= int(slots.size())) slots.resize(size_t(nd.arg0 + 1), -1);
-    slots[size_t(nd.arg0)] = manifest_idx;
-  }
-  total_manifest_taps_ = int(unique_taps.size());
+  total_manifest_taps_ = tap_slot_table(p, &block_tap_slots_);
 }
 
 bool PagedRowPassScope::plan_active() const { return pass_ && pass_->plan_active(); }
@@ -260,7 +353,8 @@ PagedRowPassScope::PagedRowPassScope(flyx_bmodel* m, paged::PagedPassScope* pass
 
 PagedRowPassScope::~PagedRowPassScope() { restore_and_release(); }
 
-void PagedRowPassScope::attach(ResState* states, const int* slice_first_rows, const int* slice_rows, int count) {
+void PagedRowPassScope::attach(ResState* states, const int* slice_first_rows, const int* slice_rows, int count,
+                               const PagedTapWindow& taps) {
   if (!m_ || !pass_ || !pass_->active() || !states || !slice_first_rows || !slice_rows || count <= 0) return;
   const bool want_rows = paged::has_paged_row_results(m_);
   const bool want_taps = paged::has_paged_feature_taps(m_) && total_manifest_taps_ > 0;
@@ -292,22 +386,13 @@ void PagedRowPassScope::attach(ResState* states, const int* slice_first_rows, co
   tap_ids_.clear();
   active_step_is_drafter_ctx_ = false;
   if (want_taps) {
-    const int expected_taps = total_manifest_taps_;
-    tap_ids_.assign(size_t(expected_taps), -1);
-    const auto& objs = m_->paged->objects();
-    const int part_lo = chunk * expected_taps;
-    const int part_hi = part_lo + expected_taps;
-    for (size_t id = 0; id < objs.size(); ++id) {
-      const auto& rec = objs.get(int(id));
-      if (!rec.active || rec.kind != paged::ObjectClass::feature_tap) continue;
-      if (rec.part >= part_lo && rec.part < part_hi) tap_ids_[size_t(rec.part - part_lo)] = int(id);
-    }
-    for (int t = 0; t < expected_taps; ++t) {
-      if (tap_ids_[size_t(t)] < 0) {
-        throw std::logic_error("PagedRowPassScope::attach: missing feature_tap slot " + std::to_string(t) +
-                               " for chunk " + std::to_string(chunk));
-      }
-    }
+    // paged_tap_window resolved the chunk's taps and the rows they hold before the pass planned its steps.
+    if (!taps.active() || taps.chunk != chunk || int(taps.ids.size()) != total_manifest_taps_)
+      throw std::logic_error("PagedRowPassScope::attach: the pass's feature tap window (chunk " +
+                             std::to_string(taps.chunk) + ", " + std::to_string(taps.ids.size()) +
+                             " taps) is not the chunk " + std::to_string(chunk) + " it runs (" +
+                             std::to_string(total_manifest_taps_) + " taps)");
+    tap_ids_ = taps.ids;
   }
   if (hidden_ids_.empty() && tap_ids_.empty()) return;
 
@@ -317,6 +402,7 @@ void PagedRowPassScope::attach(ResState* states, const int* slice_first_rows, co
   slice_offsets_.resize(size_t(count), 0);
   slice_bytes_.resize(size_t(count), 0);
   direct_mapped_tids_.assign(size_t(count), {});
+  direct_tap_tids_.assign(size_t(count), {});
   for (int j = 0; j < count; ++j) {
     attached_states_[size_t(j)] = &states[j];
     slice_offsets_[size_t(j)] = size_t(slice_first_rows[j]) * row_bytes;
@@ -328,6 +414,13 @@ void PagedRowPassScope::attach(ResState* states, const int* slice_first_rows, co
     st.slice_index = j;
     st.slice_offset_bytes = slice_offsets_[size_t(j)];
     st.slice_bytes = slice_bytes_[size_t(j)];
+    if (!tap_ids_.empty()) {
+      const TapSliceRows tr = tap_slice_rows(taps, slice_first_rows[j], slice_rows[j], row_bytes);
+      st.tap_skip_rows = tr.skip;
+      st.tap_rows = tr.rows;
+      st.tap_offset_bytes = tr.offset_bytes;
+      st.tap_bytes = tr.bytes;
+    }
     states[j].paged_rows = &st;
   }
   // B1: on !plan_active_ passes, NEVER map whole-segment hidden[0..V] upfront; bind_step() acquires only the
@@ -343,6 +436,18 @@ void PagedRowPassScope::ensure_direct_slice(int slice, int tid) {
   m_->paged->objects().acquire_device_range(tid, slice_offsets_[size_t(slice)], bytes, pass_->direct_vmm_stats());
   mapped.push_back(tid);
   direct_live_bytes_ += bytes;
+  if (direct_live_bytes_ > direct_peak_bytes_) direct_peak_bytes_ = direct_live_bytes_;
+}
+
+void PagedRowPassScope::ensure_direct_tap(int slice, int tid) {
+  if (tid < 0 || slice < 0 || size_t(slice) >= direct_tap_tids_.size()) return;
+  const PagedRowState& pr = row_states_[size_t(slice)];
+  if (pr.tap_bytes == 0) return;
+  auto& mapped = direct_tap_tids_[size_t(slice)];
+  if (contains_tid(mapped, tid)) return;
+  m_->paged->objects().acquire_device_range(tid, pr.tap_offset_bytes, pr.tap_bytes, pass_->direct_vmm_stats());
+  mapped.push_back(tid);
+  direct_live_bytes_ += pr.tap_bytes;
   if (direct_live_bytes_ > direct_peak_bytes_) direct_peak_bytes_ = direct_live_bytes_;
 }
 
@@ -380,7 +485,7 @@ void PagedRowPassScope::bind_step(int kind, int visit, int slice, bool need_loop
       }
     }
     if (kind == FLYX_RES_STEP_DRAFTER_CONTEXT || kind == FLYX_RES_STEP_DRAFTER_ROUND) {
-      for (int tid : tap_ids_) ensure_direct_slice(slice, tid);
+      for (int tid : tap_ids_) ensure_direct_tap(slice, tid);
     }
   }
   rebind_step_row_pointers(m_, kind, visit, hidden_ids_, slice_offsets_[size_t(slice)], slice_bytes_[size_t(slice)],
@@ -395,6 +500,18 @@ void PagedRowPassScope::on_step_end(int slice) {
   }
   if (pass_->plan_active()) return;
   if (slice < 0 || size_t(slice) >= direct_mapped_tids_.size()) return;
+  // The slice's taps, once its context read them: nothing reads them again.
+  auto& taps = direct_tap_tids_[size_t(slice)];
+  if (!taps.empty() && row_states_[size_t(slice)].taps_consumed) {
+    if (pass_->stream()) CK(cudaStreamSynchronize(pass_->stream()));
+    const PagedRowState& pr = row_states_[size_t(slice)];
+    auto& objs = m_->paged->objects();
+    for (int tid : taps) {
+      objs.release_device_range(tid, pr.tap_offset_bytes, pr.tap_bytes, pass_->direct_vmm_stats());
+      direct_live_bytes_ = direct_live_bytes_ >= pr.tap_bytes ? (direct_live_bytes_ - pr.tap_bytes) : 0;
+    }
+    taps.clear();
+  }
   auto& mapped = direct_mapped_tids_[size_t(slice)];
   if (mapped.empty()) return;
 
@@ -424,14 +541,10 @@ void PagedRowPassScope::on_step_end(int slice) {
 }
 
 void PagedRowPassScope::release_all_direct_slices() noexcept {
-  if (!m_ || !m_->paged || direct_mapped_tids_.empty()) return;
+  if (!m_ || !m_->paged || (direct_mapped_tids_.empty() && direct_tap_tids_.empty())) return;
   bool any = false;
-  for (const auto& mapped : direct_mapped_tids_) {
-    if (!mapped.empty()) {
-      any = true;
-      break;
-    }
-  }
+  for (const auto& mapped : direct_mapped_tids_) any = any || !mapped.empty();
+  for (const auto& mapped : direct_tap_tids_) any = any || !mapped.empty();
   if (!any) return;
   if (pass_ && pass_->stream()) (void)cudaStreamSynchronize(pass_->stream());
   auto& objs = m_->paged->objects();
@@ -443,6 +556,17 @@ void PagedRowPassScope::release_all_direct_slices() noexcept {
     for (auto it = mapped.rbegin(); it != mapped.rend(); ++it) {
       try {
         objs.release_device_range(*it, off, bytes, stats);
+      } catch (...) {
+      }
+    }
+    mapped.clear();
+  }
+  for (size_t j = direct_tap_tids_.size(); j-- > 0;) {
+    auto& mapped = direct_tap_tids_[j];
+    const PagedRowState& pr = row_states_[j];
+    for (auto it = mapped.rbegin(); it != mapped.rend(); ++it) {
+      try {
+        objs.release_device_range(*it, pr.tap_offset_bytes, pr.tap_bytes, stats);
       } catch (...) {
       }
     }

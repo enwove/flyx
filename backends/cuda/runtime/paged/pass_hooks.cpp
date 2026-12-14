@@ -172,6 +172,25 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   return out;
 }
 
+bool PagedPassScope::plan_matches(const flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
+                                  bool aligned_slices) {
+  if (!active || !m || !m->paged) return false;
+  const PagedRuntime& rt = *m->paged;
+  const bool matches =
+      aligned_slices && rt.has_plan() && rt.plan_phase() == 0u && !rt.lists().steps.empty() &&
+      rt.plan_rows() == pass_rows &&
+      ((layer_major && rt.plan_order() == 1 && rt.plan_sub_rows() == sub_rows) ||
+       (layer_major && sub_rows >= pass_rows && rt.plan_order() == 0) ||
+       (!layer_major && (rt.plan_order() == 0 || (rt.plan_order() == 1 && rt.plan_sub_rows() >= pass_rows))));
+  return matches && !rt.executor().in_pass();
+}
+
+int PagedPassScope::matching_plan_chunk(const flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major,
+                                        bool active, bool aligned_slices) {
+  if (!plan_matches(m, pass_rows, sub_rows, layer_major, active, aligned_slices)) return -1;
+  return m->paged->lists().steps.front().chunk;  // active_lists() keeps every step: plan_chunk()'s
+}
+
 PassAdmission PagedPassScope::decide(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
                                      flyx_seq* seq, bool aligned_slices) {
   PassAdmission a;
@@ -179,18 +198,9 @@ PassAdmission PagedPassScope::decide(flyx_bmodel* m, int pass_rows, int sub_rows
   a.seq_ = seq;
   a.pass_rows_ = pass_rows;
   a.active_ = active;
-  if (!active || !m || !m->paged) return a;
-  const bool plan_matches =
-      aligned_slices && m->paged->has_plan() && m->paged->plan_phase() == 0u && !m->paged->lists().steps.empty() &&
-      m->paged->plan_rows() == pass_rows &&
-      ((layer_major && m->paged->plan_order() == 1 && m->paged->plan_sub_rows() == sub_rows) ||
-       (layer_major && sub_rows >= pass_rows && m->paged->plan_order() == 0) ||
-       (!layer_major && (m->paged->plan_order() == 0 ||
-                         (m->paged->plan_order() == 1 && m->paged->plan_sub_rows() >= pass_rows))));
-  if (plan_matches && !m->paged->executor().in_pass()) {
-    a.lists_ = active_lists(m, seq);
-    a.plan_ = true;
-  }
+  if (!plan_matches(m, pass_rows, sub_rows, layer_major, active, aligned_slices)) return a;
+  a.lists_ = active_lists(m, seq);
+  a.plan_ = true;
   return a;
 }
 

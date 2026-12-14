@@ -609,6 +609,19 @@ inline int64_t window_ring_slots(int64_t window, int64_t sink, int64_t rows_cap,
   return ring < cap ? ring : 0;
 }
 
+// Ring slot count for a sliding-window block drafter's context K/V (DFlash2; the CUDA backend's dflash_ring_slots in
+// backends/cuda/runtime/draft_ring.h is this with its option on): the window, plus the rows a prefill pass writes at once
+// (rows_cap) or the rounds a rewind reaches back across (FLYX_ROUND_SLOTS rounds of a block's or a wide round's rows),
+// in whole 64s.  0 (a slot a position) without a window or where the ring would not be fewer slots than `cap`.
+inline int64_t block_drafter_ring_slots(int64_t window, int64_t block, int64_t rows_cap, int64_t wide_rows,
+                                        int64_t cap) {
+  if (window <= 0 || cap <= 0) return 0;
+  const int64_t rows = std::max<int64_t>(block, FLYX_MAX_ROWS);
+  const int64_t extra = std::max<int64_t>(rows_cap, int64_t(FLYX_ROUND_SLOTS) * std::max<int64_t>(rows, wide_rows));
+  const int64_t ring = (window + extra + 63) / 64 * 64;
+  return ring < cap ? ring : 0;
+}
+
 // Physical slot index of sequence position `pos` in a ring K/V cache (mirrors KvRef::slot_of, kernels.cuh:955-959).
 inline int64_t kv_ring_slot_of(int64_t pos, int64_t ring_slots, int64_t sink = 0, int64_t ring_pad = 0) {
   if (ring_slots <= 0 || pos < sink) return pos;

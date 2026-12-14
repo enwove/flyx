@@ -3402,7 +3402,7 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
                          /*release_on_exit=*/false);
     PagedRowPassScope row_scope(&bm, &scope);
     EXPECT(scope.plan_active());
-    row_scope.attach(&res_state, &zero_first, &rows, 1);
+    row_scope.attach(&res_state, &zero_first, &rows, 1, PagedTapWindow{});
     EXPECT(row_scope.rows_active() && res_state.paged_rows != nullptr);
     auto* pr = res_state.paged_rows;
 
@@ -3653,7 +3653,7 @@ void test_stream_arena_row_multislice_and_host_release_sync() {
                          /*release_on_exit=*/false);
     PagedRowPassScope row_scope(&bm, &scope);
     EXPECT(scope.plan_active());
-    row_scope.attach(res, first_rows, row_cnts, 2);
+    row_scope.attach(res, first_rows, row_cnts, 2, PagedTapWindow{});
     for (int j = 0; j < 2; ++j) {
       scope.begin_step(FLYX_RES_STEP_EMBED, -1, j, 0);
       row_scope.bind_step(FLYX_RES_STEP_EMBED, -1, j, false, &sub[j]);
@@ -3810,7 +3810,7 @@ void test_direct_unaligned_row_pass_bounded_by_live_roots() {
     PagedRowPassScope row_scope(&bm, &scope);
     ResState rs{};
     int f0 = 0, r0 = 64;
-    EXPECT(throws_type<std::logic_error>([&] { row_scope.attach(&rs, &f0, &r0, 1); }));
+    EXPECT(throws_type<std::logic_error>([&] { row_scope.attach(&rs, &f0, &r0, 1, PagedTapWindow{}); }));
   }
 
   // Register 13 hidden objects (embed + 12 visits) across 3 unaligned slices [16, 32, 16] = 64 rows.
@@ -3872,7 +3872,7 @@ void test_direct_unaligned_row_pass_bounded_by_live_roots() {
                          /*release_on_exit=*/false, nullptr, /*aligned_slices=*/false);
     PagedRowPassScope row_scope(&bm, &scope);
     EXPECT(!scope.plan_active());
-    row_scope.attach(res, slice_first, slice_rows, 3);
+    row_scope.attach(res, slice_first, slice_rows, 3, PagedTapWindow{});
     EXPECT(row_scope.rows_active());
     // Must map ZERO bytes upfront at attach() (no whole-segment 13 * seg_bytes blowup).
     EXPECT(row_scope.direct_live_bytes() == 0);
