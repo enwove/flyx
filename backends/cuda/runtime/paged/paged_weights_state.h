@@ -161,6 +161,7 @@ struct TailCopyJob {
   bool low_zone = false;
   cudaEvent_t wait_event = nullptr;
   cudaEvent_t wait_wb_event = nullptr;
+  std::vector<cudaEvent_t> wait_evict_events;
 };
 
 struct TailCompleted {

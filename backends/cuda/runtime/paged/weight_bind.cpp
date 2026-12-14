@@ -200,6 +200,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         const bool streamed = !resident && is_streamed(ge.tid);
         if (!resident && !streamed && rec.planned_host_pageable == 1 && rec.host_tier == HostTier::pinned &&
             !rec.external_host) {
+          rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
           tbl.retier_host_backing(ge.tid, HostTier::pageable);
           const auto& updated = tbl.get(ge.tid);
           ge.host_ptr = updated.host_ptr();
@@ -231,6 +232,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         }
         const size_t copy_bytes = rec.logical_bytes;
         check_pinned_room(m, rt, vmm::round_up(copy_bytes, st.host_granule));
+        rt.wait_evict_for_object(obj.tid, nullptr, /*host_cpu_read=*/true);
         tbl.retier_host_backing(obj.tid, HostTier::pinned);
         st.last_retier_bytes += copy_bytes;
         ++st.last_retier_moves;
@@ -262,6 +264,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       check_pinned_room(m, rt, vmm::round_up(layer_need_bytes, st.host_granule));
       for (int gi : retier_idxs) {
         auto& ge = el.groups[size_t(gi)];
+        rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
         tbl.retier_host_backing(ge.tid, HostTier::pinned);
         const auto& rec = tbl.get(ge.tid);
         ge.host_ptr = rec.host_ptr();
@@ -308,6 +311,12 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       if (!host_ptr) {
         throw std::logic_error("paged bind_weights: resident object " + rec.name +
                                " has no host copy (cannot repopulate after eviction)");
+      }
+      if (rec.is_pool_resident()) {
+        rt.wait_evict_fences_for_range(st.copy_stream, rec.resident_pool_offset, rec.resident_pool_offset + n);
+      }
+      if (rt.has_pending_eviction_for_object(tid)) {
+        rt.wait_evict_for_object(tid, st.copy_stream, /*host_cpu_read=*/!host_gpu_accessible);
       }
       if (host_gpu_accessible) {
         copy_resident_object(rt, tid, host_ptr, n, true, st.copy_stream);
@@ -572,6 +581,10 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
         const auto hit = host_by_tid.find(slot.tid);
         if (hit == host_by_tid.end() || !hit->second.ptr) continue;
+        rt.wait_evict_fences_for_range(st.copy_stream, slot.offset, slot.offset + slot.bytes);
+        if (rt.has_pending_eviction_for_object(slot.tid)) {
+          rt.wait_evict_for_object(slot.tid, st.copy_stream, /*host_cpu_read=*/!hit->second.gpu_accessible);
+        }
         copy_resident_bytes(dev_ptr, hit->second.ptr, slot.bytes, hit->second.gpu_accessible, rt.transfer_engine(),
                             st.copy_stream);
         rt.mark_pool_contents_valid(slot.tid, slot.offset, slot.bytes);

@@ -7584,6 +7584,235 @@ void test_resident_slot_validation() {
   }
 }
 
+void test_async_reverse_layer_eviction_and_pageable_ring() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  const size_t g = vmm::granularity(/*host=*/false, 0);
+  const uint32_t mask = object_class_bit(ObjectClass::dense_weights) | object_class_bit(ObjectClass::head_weights) |
+                        object_class_bit(ObjectClass::workspace);
+
+  auto run_scenario = [&](bool force_pageable, bool abort_mid_pass, size_t w_bytes) {
+    PagedRuntime rt(/*device=*/-1, mask, {}, {}, /*register_audit=*/false);
+    const size_t ws_bytes = g;
+    rt.device_pool().set_cap_bytes(64 * g);
+    rt.host_pool().set_cap_bytes(128 * g);
+    rt.pageable_pool().set_cap_bytes(128 * g);
+
+    ResourceManifest m;
+    auto add_w = [&](const char* name, ObjectKind kind, OwnerKind owner, int idx, size_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {owner, idx};
+      o.part = 0;
+      o.bytes = bytes;
+      o.key = default_object_key(kind, o.owner, 0);
+      return m.add_object(o);
+    };
+    const int o_head = add_w("head", ObjectKind::head_weights, OwnerKind::model, 0, w_bytes);
+    const int o_l0 = add_w("L0", ObjectKind::dense_weights, OwnerKind::layer, 0, w_bytes);
+    const int o_l1 = add_w("L1", ObjectKind::dense_weights, OwnerKind::layer, 1, w_bytes);
+    const int o_l2 = add_w("L2", ObjectKind::dense_weights, OwnerKind::layer, 2, w_bytes);
+    const int o_l3 = add_w("L3", ObjectKind::dense_weights, OwnerKind::layer, 3, w_bytes);
+    m.visits = 4;
+    for (int l = 0; l < 4; ++l) {
+      ResourceStep s;
+      s.kind = StepKind::layer;
+      s.visit = l;
+      s.physical_layer = l;
+      s.rows = 8;
+      s.workspace_ops.push_back({"ws", ws_bytes, {}});
+      s.uses.push_back({o_l0 + l, 0, w_bytes, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(std::move(s));
+    }
+    {
+      ResourceStep sh;
+      sh.kind = StepKind::head;
+      sh.rows = 8;
+      sh.workspace_ops.push_back({"ws", ws_bytes, {}});
+      sh.uses.push_back({o_head, 0, w_bytes, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(std::move(sh));
+    }
+
+    // 1. Place decode layout in reverse-layer order: head (dual-copy) < L3 < L2 < L1 < L0 (all single-copy).
+    PoolLayoutRequest dreq;
+    dreq.objects = {o_head, o_l0, o_l1, o_l2, o_l3};
+    dreq.fixed_va.assign(m.objects.size(), 0);
+    PoolLayout dlay = build_pool_layout(m, dreq);
+    EXPECT(dlay.valid);
+    tag_dual_copy(dlay, w_bytes);  // only `head` at offset 0 is dual-copy; L3..L0 are single-copy!
+    EXPECT(dlay.find(o_head)->dual_copy);
+    EXPECT(!dlay.find(o_l3)->dual_copy);
+    EXPECT(!dlay.find(o_l0)->dual_copy);
+
+    auto fill_pattern = [](uint8_t* p, size_t n, uint32_t seed) {
+      uint32_t s = seed ? seed : 1u;
+      for (size_t i = 0; i < n; ++i) {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        p[i] = uint8_t(s & 0xFFu);
+      }
+    };
+    auto crc32_buf = [](const uint8_t* p, size_t n) -> uint32_t {
+      uint32_t c = 0xFFFFFFFFu;
+      for (size_t i = 0; i < n; ++i) {
+        c ^= p[i];
+        for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+      }
+      return ~c;
+    };
+
+    WalkPlan wp_dec = floor_plan(m);
+    wp_dec.keep.assign(m.objects.size(), Keep::resident);
+    wp_dec.ownership.assign(m.objects.size(), OwnershipPolicy::single_copy);
+    wp_dec.ownership[size_t(o_head)] = OwnershipPolicy::keep_host_for_streaming;
+    wp_dec.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_NONE));
+    wp_dec.host_tier[size_t(o_head)] = int8_t(FLYX_RES_HOST_PINNED);
+    const WalkResult wr_dec = walk(m, wp_dec);
+    EXPECT(wr_dec.valid);
+
+    ManifestRequest req_dec;
+    req_dec.phase = ManifestPhase::decode;
+    req_dec.rows = 1;
+    req_dec.pass_rows = 1;
+    auto flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dlay);
+    flat_dec.header.stream_arena_bytes = dlay.end_bytes;
+    flat_dec.rebind_pointers();
+    place_flat(rt, flat_dec);
+    publish_flat(rt, flat_dec);
+
+    // Seed unique CRC32 byte patterns into every weight on GPU (and pinned host mirror for dual-copy `head`).
+    std::vector<uint32_t> want_crc(5, 0);
+    std::vector<int> tids(5, -1);
+    for (int i = 0; i < 5; ++i) {
+      tids[size_t(i)] = rt.find_object_by_key(m.objects[size_t(i)].key);
+      EXPECT(tids[size_t(i)] >= 0 && rt.is_resident_object(tids[size_t(i)]));
+      std::vector<uint8_t> buf(w_bytes);
+      fill_pattern(buf.data(), w_bytes, uint32_t(1000 + i * 137));
+      want_crc[size_t(i)] = crc32_buf(buf.data(), w_bytes);
+      const auto& rec = rt.objects().get(tids[size_t(i)]);
+      CK(cudaMemcpy(const_cast<uint8_t*>(rt.resident_device_ptr(tids[size_t(i)])), buf.data(), w_bytes,
+                    cudaMemcpyHostToDevice));
+      rt.mark_pool_contents_valid(tids[size_t(i)], rec.resident_pool_offset, w_bytes);
+      if (i == o_head) {
+        rt.objects().ensure_host_backing_range(tids[size_t(i)], 0, w_bytes, HostTier::pinned);
+        std::memcpy(rt.objects().get(tids[size_t(i)]).host_ptr(), buf.data(), w_bytes);
+        rt.objects().add_host_valid_range(tids[size_t(i)], 0, w_bytes);
+        rt.mark_dual_copy_host(tids[size_t(i)]);
+      } else {
+        EXPECT(!rt.objects().get(tids[size_t(i)]).has_host_backing());
+      }
+    }
+
+    // 2. Compile prefill plan that streams all 5 weights into arena [0, arena_bytes) < dlay.end_bytes,
+    //    clobbering head (DROP), L3, L2 (and possibly L1) while L0 survives in the high zone!
+    WalkPlan wp_pre = floor_plan(m);
+    wp_pre.keep.assign(m.objects.size(), Keep::streamed);
+    wp_pre.host_pageable.assign(m.objects.size(), force_pageable ? 1 : 0);
+    wp_pre.host_pageable[size_t(o_head)] = 0;
+    wp_pre.host_tier.assign(m.objects.size(), int8_t(force_pageable ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED));
+    wp_pre.host_tier[size_t(o_head)] = int8_t(FLYX_RES_HOST_PINNED);
+    wp_pre.pull_ahead = 1;
+    wp_pre.stage_ahead = force_pageable ? 1 : 0;
+    const WalkResult wr_pre = walk(m, wp_pre);
+    EXPECT(wr_pre.valid);
+    StreamArenaOptions aopt;
+    aopt.alignment_bytes = 256;
+    aopt.include_workspace = true;
+    const StreamArenaPlan aplan = plan_stream_arena(m, wp_pre, wr_pre, aopt);
+    EXPECT(aplan.valid && aplan.arena_bytes < dlay.end_bytes);
+
+    ManifestRequest req_pre;
+    req_pre.phase = ManifestPhase::prefill;
+    req_pre.rows = 8;
+    req_pre.pass_rows = 8;
+    auto flat_pre =
+        flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &aplan, nullptr, &dlay, /*emit_promotions=*/false);
+    EXPECT(!flat_pre.clobbers.empty());
+
+    // Enter prefill: async eviction must arm without upfront sync!
+    publish_flat(rt, flat_pre);
+    const auto& diag = rt.last_load_diag();
+    EXPECT(diag.async_evict_count >= 1);
+    EXPECT(diag.async_evict_segments >= 1);
+    if (force_pageable) {
+      EXPECT(diag.async_evict_pageable_count == diag.async_evict_count);
+      EXPECT(rt.transfer_engine().d2h_ring_bytes() ==
+             size_t(HostTransferEngine::kD2hRingSlots) * HostTransferEngine::kD2hRingChunkBytes);
+    } else {
+      EXPECT(diag.async_evict_pinned_count == diag.async_evict_count);
+    }
+    EXPECT(diag.high_zone_surviving_count >= 1);
+
+    // Collect which objects were evicted vs high-zone survivors.
+    std::vector<int> evicted_objs;
+    std::vector<int> survivor_objs;
+    for (int i = 1; i < 5; ++i) {
+      if (rt.objects().get(tids[size_t(i)]).has_host_backing()) evicted_objs.push_back(i);
+      else survivor_objs.push_back(i);
+    }
+    EXPECT(!evicted_objs.empty());
+    EXPECT(!survivor_objs.empty());
+
+    // 3. Execute prefill pass (or abort mid-pass): overwrite every step's workspace slice with 0xAA on compute_stream
+    //    to prove GPU-side eviction fences prevent premature clobber, AND verify every pulled weight matches CRC32!
+    CudaStream comp;
+    comp.create();
+    StepExecutor& exec = rt.executor();
+    exec.start_pass(rt.lists(), comp);
+    for (size_t si = 0; si < rt.lists().steps.size(); ++si) {
+      exec.begin_step(si);
+      const auto& st = rt.lists().steps[si];
+      if (st.workspace_bytes > 0 && st.workspace_arena_offset != kNoArenaOffset) {
+        CK(cudaMemsetAsync(rt.objects().stream_arena_ptr() + st.workspace_arena_offset, 0xAA, st.workspace_bytes, comp));
+      }
+      // Verify the weight pulled for this step has exact CRC32 on GPU!
+      const int obj_idx = (si < 4) ? (o_l0 + int(si)) : o_head;
+      const int tid = tids[size_t(obj_idx)];
+      const uint8_t* dev_p = rt.objects().current_device_ptr(tid, 0, w_bytes);
+      EXPECT(dev_p != nullptr);
+      std::vector<uint8_t> gpu_rb(w_bytes, 0);
+      CK(cudaStreamSynchronize(comp));
+      CK(cudaMemcpy(gpu_rb.data(), dev_p, w_bytes, cudaMemcpyDeviceToHost));
+      EXPECT(crc32_buf(gpu_rb.data(), w_bytes) == want_crc[size_t(obj_idx)]);
+      if (abort_mid_pass && si == 0) {
+        exec.abort_pass();
+        break;
+      }
+      exec.end_step(si);
+    }
+    if (!abort_mid_pass) exec.finish_pass();
+
+    // 4. After finish_pass OR abort_pass: zero pending evictions, EVERY evicted single-copy weight is host_valid
+    //    with 100% bit-exact CRC32 (never corrupted by 0xAA and never discarded on abort!).
+    EXPECT(!rt.has_pending_evictions());
+    for (int idx : evicted_objs) {
+      const int tid = tids[size_t(idx)];
+      const auto& rec = rt.objects().get(tid);
+      EXPECT(rec.has_host_backing() && rec.host_range_valid(0, w_bytes));
+      EXPECT(rec.host_tier == (force_pageable ? HostTier::pageable : HostTier::pinned));
+      EXPECT(crc32_buf(rec.host_ptr(), w_bytes) == want_crc[size_t(idx)]);
+    }
+    for (int idx : survivor_objs) {
+      const int tid = tids[size_t(idx)];
+      const PoolSlotLayout* ds = dlay.find(idx);
+      EXPECT(ds != nullptr);
+      std::vector<uint8_t> hz_rb(w_bytes, 0);
+      CK(cudaMemcpy(hz_rb.data(), rt.objects().stream_arena_ptr() + ds->offset, w_bytes, cudaMemcpyDeviceToHost));
+      EXPECT(crc32_buf(hz_rb.data(), w_bytes) == want_crc[size_t(idx)]);
+    }
+  };
+
+  // Part 1: Pinned async eviction (2 x 2 MiB weights) + full pass.
+  run_scenario(/*force_pageable=*/false, /*abort_mid_pass=*/false, 2 * g);
+  // Part 2: Pageable 4 x 16 MiB cached D2H ring (multi-chunk 20 MiB weights!) + staging pull + full pass.
+  run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/false, 10 * g);
+  // Part 3: abort_pass() drains single-copy evictions losslessly (both pinned and pageable!).
+  run_scenario(/*force_pageable=*/false, /*abort_mid_pass=*/true, 2 * g);
+  run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/true, 10 * g);
+}
+
 void test_hybrid_pool_quiesce_sleeps_immediately() {
   using flyx::cuda::HybridPool;
 
@@ -7714,6 +7943,7 @@ int main() {
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_resident_slot_validation", test_resident_slot_validation);
+  run("test_async_reverse_layer_eviction_and_pageable_ring", test_async_reverse_layer_eviction_and_pageable_ring);
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);

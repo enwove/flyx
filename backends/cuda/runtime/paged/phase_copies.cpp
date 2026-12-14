@@ -87,6 +87,9 @@ void ensure_tail_worker(flyx_bmodel* m, PagedWeightsState& st) {
               if (job.wait_wb_event) {
                 CK(cudaStreamWaitEvent(st.copy_stream, job.wait_wb_event, 0));
               }
+              for (cudaEvent_t ev : job.wait_evict_events) {
+                if (ev) CK(cudaStreamWaitEvent(st.copy_stream, ev, 0));
+              }
               if (job.gpu_accessible) {
                 CK(cudaMemcpyAsync(job.dev_dst, job.host_src, job.bytes, cudaMemcpyHostToDevice, st.copy_stream));
               } else {
@@ -612,14 +615,27 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t t
       }
       if (item.wait_compute_step >= 0 && !wait_ev) continue;  // never write low-zone without its compute-step fence
       if (item.wait_wb_step >= 0 && !wait_wb_ev) continue;    // never overwrite an in-flight write-back D2H span
+      std::vector<cudaEvent_t> wait_evict_evs =
+          rt.collect_evict_events_for_range(item.pool_offset, item.pool_offset + item.bytes);
+      if (rt.has_pending_eviction_for_object(item.tid)) {
+        if (item.gpu_accessible) {
+          auto obj_evs = rt.collect_evict_events_for_object(item.tid);
+          wait_evict_evs.insert(wait_evict_evs.end(), obj_evs.begin(), obj_evs.end());
+        } else {
+          rt.wait_evict_for_object(item.tid, nullptr, /*host_cpu_read=*/true);
+        }
+      }
       st.tail_preloaded_bytes += item.bytes;
       batch.push_back({item.tid, arena_base + item.pool_offset, item.host_src, item.bytes, item.pool_offset,
-                       item.gpu_accessible, item.low_zone, wait_ev, wait_wb_ev});
+                       item.gpu_accessible, item.low_zone, wait_ev, wait_wb_ev, std::move(wait_evict_evs)});
       continue;
     }
     const auto& rec = tbl.get(item.tid);
     if (rec.is_arena_bound() || rec.mapped_bytes > 0 || is_object_resident(rt, item.tid)) continue;
     if (rt.device_pool().free_bytes() < item.gran_bytes) continue;
+    if (rt.has_pending_eviction_for_object(item.tid)) {
+      rt.wait_evict_for_object(item.tid, nullptr, /*host_cpu_read=*/true);
+    }
     rt.pin_resident_object(item.tid, item.bytes);
     uint8_t* dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(item.tid));
     if (!dev_dst) continue;

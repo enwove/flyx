@@ -43,6 +43,7 @@ class PhaseSwitch {
   std::vector<int> dropped_d2d_tids_;
   std::vector<std::pair<size_t, size_t>> inplace_scratch_ranges_;
   std::unordered_set<int> retired_fixed_tids_;
+  std::vector<EvictSegment> pending_async_evict_segments_;
 };
 
 }  // namespace flyx::cuda::paged

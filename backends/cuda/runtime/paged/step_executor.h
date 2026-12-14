@@ -56,9 +56,21 @@ struct StepLists {
   int workspace_object = -1;  // ObjectTable id for the shared fixed-VA step workspace (-1 if none)
   int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
   int stage_ahead = 0;        // steps before the pull issue a stage is emitted (informational; lists carry timing)
+  size_t carried_prefill_bytes = 0;  // [0, carried_prefill_bytes) written by prefill compute from step 0
   std::vector<StepPiece> pull_before_first;
   std::vector<StepPiece> stage_before_first;
   std::vector<StepEntry> steps;
+};
+
+// Optional async eviction fence bridge owned by PagedRuntime (zero overhead when null).
+struct EvictFenceBridge {
+  virtual ~EvictFenceBridge() = default;
+  virtual bool has_pending_eviction_for_object(int object) const noexcept = 0;
+  virtual void wait_evict_fences_for_range(cudaStream_t stream, size_t lo, size_t hi) = 0;
+  virtual void wait_evict_for_object(int object, cudaStream_t stream, bool host_cpu_read) = 0;
+  virtual bool poll_evict_object_ready(int object) = 0;
+  virtual void poll_evictions() = 0;
+  virtual void drain_evictions() = 0;
 };
 // Resident objects are not executor lists: PagedRuntime pins them at load_plan time (see paged_runtime.h) and the
 // executor never acquires or releases them.
@@ -188,6 +200,7 @@ class StepExecutor {
   void set_stage_bytes_callback(StageBytesCallback cb) {
     if (owned_transfer_engine_) owned_transfer_engine_->set_pinned_bytes_callback(std::move(cb));
   }
+  void set_evict_fence_bridge(EvictFenceBridge* bridge) noexcept { evict_bridge_ = bridge; }
 
  private:
   struct PendingWriteBack {
@@ -259,6 +272,7 @@ class StepExecutor {
   ObjectTable& table_;
   std::unique_ptr<HostTransferEngine> owned_transfer_engine_;
   HostTransferEngine* transfer_engine_ = nullptr;
+  EvictFenceBridge* evict_bridge_ = nullptr;
   CudaStream copy_stream_;
   // Event ring, pull_ahead + 1 slots each, indexed by issuing step (see slot_for_issuer).
   std::vector<CudaEvent> pull_done_;

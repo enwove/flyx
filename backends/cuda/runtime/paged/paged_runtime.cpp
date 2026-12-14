@@ -44,6 +44,8 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
       transfer_engine_(std::move(on_host_bytes)),
       executor_(table_, &transfer_engine_),
       active_classes_mask_(active_classes_mask) {
+  evict_bridge_.owner = this;
+  executor_.set_evict_fence_bridge(&evict_bridge_);
   host_pool_.set_reclaim_callback([this](size_t need_bytes, VmmStats* stats) {
     table_.reclaim_host_span_pool(HostTier::pinned, need_bytes, stats);
   });
@@ -56,8 +58,12 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
 PagedRuntime::~PagedRuntime() {
   host_pool_.set_reclaim_callback({});
   pageable_pool_.set_reclaim_callback({});
-  // Drain every stream owned by the executor BEFORE unmapping any VMM VA ranges (F-04).
+  // Drain every stream owned by the executor and any in-flight async evictions BEFORE unmapping any VMM VA ranges.
   executor_.drain();
+  try {
+    drain_evictions();
+  } catch (...) {
+  }
   release_transition_resources();
   retire_resident_holds();
   release_direct_kv_holds();
@@ -839,6 +845,7 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::load_plan: cannot replace plan while a pass is active");
   }
+  drain_evictions();
   note_backing_change();
   preserve_and_release_direct_holds(*this, preserve_resident_kv);
   if (!plan) {
@@ -848,6 +855,261 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
   TranslatedPlan tp = translate_plan(*this, *plan, phase0_pool_ceiling);
   PhaseSwitch sw(*this, *plan, tp, preserve_resident_kv, live_pinned_ceiling);
   sw.execute();
+}
+
+PagedRuntime::ActiveEvictSegment* PagedRuntime::find_active_evict_seg(EvictSegmentRef ref) const noexcept {
+  for (const auto& seg : active_evict_segs_) {
+    if (seg->epoch == ref.epoch && seg->seg_idx == ref.index) return seg.get();
+  }
+  return nullptr;
+}
+
+void PagedRuntime::wait_segment_d2h_recorded(ActiveEvictSegment* seg) {
+  if (!seg || seg->spec.dst_tier == EvictTier::pinned) return;
+  std::unique_lock<std::mutex> lk(evict_mu_);
+  evict_cv_.wait(lk, [&] { return seg->d2h_recorded || evict_ring_err_ != nullptr; });
+  if (evict_ring_err_) {
+    std::exception_ptr ep = evict_ring_err_;
+    evict_ring_err_ = nullptr;
+    lk.unlock();
+    std::rethrow_exception(ep);
+  }
+}
+
+void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
+  if (segments.empty()) return;
+  ensure_transition_streams();
+  uint8_t* const arena_base = table_.stream_arena_ptr();
+  if (!arena_base) {
+    throw std::logic_error("paged PagedRuntime::arm_async_evictions: null stream_arena_ptr");
+  }
+  const uint64_t epoch = evict_tracker_.arm(segments);
+  std::vector<HostTransferEngine::PageableD2hJob> ring_jobs;
+  for (size_t s = 0; s < segments.size(); ++s) {
+    auto seg = std::make_unique<ActiveEvictSegment>();
+    seg->epoch = epoch;
+    seg->seg_idx = s;
+    seg->spec = std::move(segments[s]);
+    CK(cudaEventCreateWithFlags(&seg->d2h_event, cudaEventDisableTiming));
+    ActiveEvictSegment* seg_ptr = seg.get();
+    for (const EvictClobber& item : seg->spec.items) {
+      evict_pending_tids_.insert(item.object_id);
+      runtime_populated_.erase(item.object_id);
+    }
+    if (seg->spec.dst_tier == EvictTier::pinned) {
+      for (const EvictClobber& item : seg->spec.items) {
+        const ObjectRecord& rec = table_.get(item.object_id);
+        CK(cudaMemcpyAsync(rec.host_ptr(), arena_base + item.slot_offset, item.slot_bytes, cudaMemcpyDeviceToHost,
+                           d2h_stream_));
+      }
+      CK(cudaEventRecord(seg->d2h_event, d2h_stream_));
+      seg->d2h_recorded = true;
+    } else {
+      for (size_t ii = 0; ii < seg->spec.items.size(); ++ii) {
+        const EvictClobber& item = seg->spec.items[ii];
+        const ObjectRecord& rec = table_.get(item.object_id);
+        HostTransferEngine::PageableD2hJob job;
+        job.object_id = item.object_id;
+        job.seg_idx = s;
+        job.dev_src = arena_base + item.slot_offset;
+        job.pageable_dst = rec.host_ptr();
+        job.bytes = item.slot_bytes;
+        job.seg_last = (ii + 1 == seg->spec.items.size());
+        job.seg_d2h_event = seg->d2h_event;
+        if (job.seg_last) {
+          job.on_seg_d2h_recorded = [this, seg_ptr](size_t) {
+            {
+              std::lock_guard<std::mutex> lk(evict_mu_);
+              seg_ptr->d2h_recorded = true;
+            }
+            evict_cv_.notify_all();
+          };
+        }
+        job.on_job_host_done = [this, epoch](int tid, size_t) {
+          {
+            std::lock_guard<std::mutex> lk(evict_mu_);
+            evict_pageable_done_items_.emplace_back(epoch, tid);
+          }
+          evict_cv_.notify_all();
+        };
+        ring_jobs.push_back(std::move(job));
+      }
+    }
+    active_evict_segs_.push_back(std::move(seg));
+  }
+  if (!ring_jobs.empty()) {
+    transfer_engine_.submit_pageable_d2h_batch(
+        dev_pool_.device(), std::move(ring_jobs), [this](std::exception_ptr ep) {
+          {
+            std::lock_guard<std::mutex> lk(evict_mu_);
+            if (!evict_ring_err_) evict_ring_err_ = ep;
+          }
+          evict_cv_.notify_all();
+        });
+  }
+}
+
+void PagedRuntime::poll_evictions() {
+  if (evict_tracker_.pending_count() == 0 && evict_pending_tids_.empty()) return;
+  std::vector<std::pair<uint64_t, int>> pg_done;
+  std::exception_ptr err;
+  {
+    std::lock_guard<std::mutex> lk(evict_mu_);
+    pg_done.swap(evict_pageable_done_items_);
+    err = evict_ring_err_;
+    evict_ring_err_ = nullptr;
+  }
+  if (err) std::rethrow_exception(err);
+
+  for (const auto& [ep, tid] : pg_done) {
+    for (auto& seg : active_evict_segs_) {
+      if (seg->epoch != ep || seg->spec.dst_tier != EvictTier::pageable || seg->host_done) continue;
+      for (const EvictClobber& item : seg->spec.items) {
+        if (item.object_id != tid) continue;
+        if (seg->host_valid_applied.insert(tid).second) {
+          table_.add_host_valid_range(tid, 0, item.slot_bytes);
+        }
+        if (seg->host_valid_applied.size() >= seg->spec.items.size()) {
+          seg->d2h_done = true;
+          seg->host_done = true;
+          evict_tracker_.complete({seg->epoch, seg->seg_idx});
+        }
+        break;
+      }
+    }
+  }
+  for (auto& seg : active_evict_segs_) {
+    if (seg->host_done || seg->spec.dst_tier != EvictTier::pinned) continue;
+    const cudaError_t q = cudaEventQuery(seg->d2h_event);
+    if (q == cudaSuccess) {
+      for (const EvictClobber& item : seg->spec.items) {
+        if (seg->host_valid_applied.insert(item.object_id).second) {
+          table_.add_host_valid_range(item.object_id, 0, item.slot_bytes);
+        }
+      }
+      seg->d2h_done = true;
+      seg->host_done = true;
+      evict_tracker_.complete({seg->epoch, seg->seg_idx});
+    } else if (q != cudaErrorNotReady) {
+      CK(q);
+    }
+  }
+  // Recompute pending object set whenever anything progressed.
+  evict_pending_tids_.clear();
+  for (const auto& seg : active_evict_segs_) {
+    if (seg->host_done) continue;
+    for (const EvictClobber& item : seg->spec.items) {
+      if (seg->host_valid_applied.count(item.object_id) == 0) {
+        evict_pending_tids_.insert(item.object_id);
+      }
+    }
+  }
+}
+
+void PagedRuntime::wait_evict_fences_for_range(cudaStream_t stream, size_t lo, size_t hi) {
+  if (!stream || lo >= hi || evict_tracker_.pending_count() == 0) return;
+  poll_evictions();
+  if (evict_tracker_.pending_count() == 0) return;
+  for (const EvictSegmentRef ref : evict_tracker_.pending_overlapping(lo, hi)) {
+    ActiveEvictSegment* seg = find_active_evict_seg(ref);
+    if (!seg || seg->d2h_done) continue;
+    wait_segment_d2h_recorded(seg);
+    CK(cudaStreamWaitEvent(stream, seg->d2h_event, 0));
+  }
+}
+
+void PagedRuntime::wait_evict_for_object(int tid, cudaStream_t stream, bool host_cpu_read) {
+  if (evict_pending_tids_.count(tid) == 0) return;
+  poll_evictions();
+  if (evict_pending_tids_.count(tid) == 0) return;
+  for (const EvictSegmentRef ref : evict_tracker_.pending_for_object(tid)) {
+    ActiveEvictSegment* seg = find_active_evict_seg(ref);
+    if (!seg || seg->host_done || seg->host_valid_applied.count(tid) != 0) continue;
+    if (!host_cpu_read && stream && seg->spec.dst_tier == EvictTier::pinned) {
+      CK(cudaStreamWaitEvent(stream, seg->d2h_event, 0));
+    } else if (seg->spec.dst_tier == EvictTier::pinned) {
+      CK(cudaEventSynchronize(seg->d2h_event));
+      poll_evictions();
+    } else {
+      for (;;) {
+        poll_evictions();
+        if (seg->host_done || seg->host_valid_applied.count(tid) != 0) break;
+        std::unique_lock<std::mutex> lk(evict_mu_);
+        evict_cv_.wait(lk, [&] {
+          if (evict_ring_err_ != nullptr) return true;
+          for (const auto& [ep, done_tid] : evict_pageable_done_items_) {
+            if (ep == seg->epoch && done_tid == tid) return true;
+          }
+          return false;
+        });
+      }
+    }
+  }
+}
+
+bool PagedRuntime::poll_evict_object_ready(int tid) {
+  if (evict_pending_tids_.count(tid) == 0) return true;
+  poll_evictions();
+  return evict_pending_tids_.count(tid) == 0;
+}
+
+std::vector<cudaEvent_t> PagedRuntime::collect_evict_events_for_range(size_t lo, size_t hi) {
+  std::vector<cudaEvent_t> out;
+  if (lo >= hi || evict_tracker_.pending_count() == 0) return out;
+  poll_evictions();
+  if (evict_tracker_.pending_count() == 0) return out;
+  for (const EvictSegmentRef ref : evict_tracker_.pending_overlapping(lo, hi)) {
+    ActiveEvictSegment* seg = find_active_evict_seg(ref);
+    if (!seg || seg->d2h_done) continue;
+    wait_segment_d2h_recorded(seg);
+    out.push_back(seg->d2h_event);
+  }
+  return out;
+}
+
+std::vector<cudaEvent_t> PagedRuntime::collect_evict_events_for_object(int tid) {
+  std::vector<cudaEvent_t> out;
+  if (evict_pending_tids_.count(tid) == 0) return out;
+  poll_evictions();
+  if (evict_pending_tids_.count(tid) == 0) return out;
+  for (const EvictSegmentRef ref : evict_tracker_.pending_for_object(tid)) {
+    ActiveEvictSegment* seg = find_active_evict_seg(ref);
+    if (!seg || seg->host_done || seg->host_valid_applied.count(tid) != 0) continue;
+    if (seg->spec.dst_tier == EvictTier::pinned) {
+      out.push_back(seg->d2h_event);
+    }
+  }
+  return out;
+}
+
+void PagedRuntime::drain_evictions() {
+  if (active_evict_segs_.empty()) return;
+  bool any_pinned = false;
+  for (const auto& seg : active_evict_segs_) {
+    if (!seg->host_done && seg->spec.dst_tier == EvictTier::pinned) {
+      any_pinned = true;
+      break;
+    }
+  }
+  if (any_pinned && d2h_stream_) {
+    CK(cudaStreamSynchronize(d2h_stream_));
+  }
+  transfer_engine_.drain_d2h_ring();
+  poll_evictions();
+  for (auto& seg : active_evict_segs_) {
+    if (!seg->host_done) {
+      for (const EvictClobber& item : seg->spec.items) {
+        if (seg->host_valid_applied.insert(item.object_id).second) {
+          table_.add_host_valid_range(item.object_id, 0, item.slot_bytes);
+        }
+      }
+      seg->d2h_done = true;
+      seg->host_done = true;
+      evict_tracker_.complete({seg->epoch, seg->seg_idx});
+    }
+  }
+  active_evict_segs_.clear();
+  evict_pending_tids_.clear();
 }
 
 void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const {

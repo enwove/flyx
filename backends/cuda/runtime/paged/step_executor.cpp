@@ -452,6 +452,7 @@ size_t StepExecutor::coalesce_stage_run(size_t start_pos, size_t max_end, size_t
     if (next.piece.bytes != al || total + al > max_run_bytes) break;
     const auto& nrec = table_.get(next.piece.object);
     if (!nrec.host_ptr() || (nrec.host_ptr() + next.piece.offset) != base_src + total) break;
+    if (evict_bridge_ && !evict_bridge_->poll_evict_object_ready(next.piece.object)) break;
     total += al;
     ++count;
   }
@@ -567,6 +568,7 @@ void StepExecutor::pump_stage_queue(int cur_step) {
   while (stage_schedule_pos_ < stage_schedule_.size()) {
     const auto& item = stage_schedule_[stage_schedule_pos_];
     if (item.min_step > cur_step) break;
+    if (evict_bridge_ && !evict_bridge_->poll_evict_object_ready(item.piece.object)) break;
     size_t run_bytes = 0;
     size_t count = coalesce_stage_run(stage_schedule_pos_, stage_schedule_.size(), &run_bytes);
     size_t ring_off = 0;
@@ -610,6 +612,7 @@ void StepExecutor::issue_stage(const std::vector<StepPiece>& pieces) {
       throw std::out_of_range("paged StepExecutor::issue_stage: range exceeds VA for " + rec.name);
     if (!rec.host_ptr())
       throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
+    if (evict_bridge_) evict_bridge_->wait_evict_for_object(p.object, nullptr, /*host_cpu_read=*/true);
     const size_t aligned_len = stage_align_ == 1 ? p.bytes : ((p.bytes + stage_align_ - 1) & ~(stage_align_ - 1));
     const size_t ring_off = alloc_stage_space(aligned_len);
     enqueue_stage_piece(p, ring_off, aligned_len);
@@ -870,6 +873,10 @@ bool StepExecutor::host_range_valid_or_pending_wb(int object, size_t offset, siz
   if (offset > rec.va_bytes || bytes > rec.va_bytes - offset) return false;
   if (rec.external_host && rec.external_host_bytes > 0 && offset + bytes > rec.external_host_bytes) return false;
   if (rec.host_span_ptr && offset + bytes > rec.host_span.bytes) return false;
+  if (evict_bridge_ && evict_bridge_->has_pending_eviction_for_object(object)) {
+    const size_t lim = rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes;
+    if (offset <= lim && bytes <= lim - offset) return true;
+  }
 
   // Check whether [offset, offset + bytes) is covered by the union of already-committed host_valid ranges and
   // already-enqueued D2H write-backs on copy_stream_ (CUDA's FIFO copy_stream_ orders the pending D2H strictly
@@ -1133,6 +1140,15 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     if (any_overlap && max_overlap_step < compute_done_step_.size()) {
       CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[max_overlap_step], 0));
     }
+    if (evict_bridge_) {
+      for (const auto& r : resolved) {
+        evict_bridge_->wait_evict_fences_for_range(copy_stream_, r.piece->arena_offset,
+                                                   r.piece->arena_offset + r.piece->bytes);
+        if (!r.staged && !r.is_d2d) {
+          evict_bridge_->wait_evict_for_object(r.piece->object, copy_stream_, /*host_cpu_read=*/false);
+        }
+      }
+    }
     // Record h2d_span->start AFTER wait_stage so h2d_ms measures pure PCIe DMA, not host stage-wait idle.
     if (h2d_span && !h2d_span_started) {
       CK(cudaEventRecord(h2d_span->start, copy_stream_));
@@ -1279,6 +1295,12 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
               std::vector<StepPiece> one{item.piece};
               sync_and_commit_wb_for(one);
             }
+            if (evict_bridge_) {
+              for (size_t k = 0; k < count; ++k) {
+                evict_bridge_->wait_evict_for_object(stage_schedule_[stage_schedule_pos_ + k].piece.object, nullptr,
+                                                     /*host_cpu_read=*/true);
+              }
+            }
             enqueue_stage_run(stage_schedule_pos_, count, ring_off, run_bytes);
             stage_schedule_pos_ += count;
           }
@@ -1408,6 +1430,13 @@ void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
         if (overlaps) break;
       }
       if (overlaps) CK(cudaStreamWaitEvent(compute_stream_, wb_done_[slot], 0));
+    }
+    if (evict_bridge_) {
+      for (const auto& p : pieces) {
+        if (p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
+          evict_bridge_->wait_evict_fences_for_range(compute_stream_, p.arena_offset, p.arena_offset + p.bytes);
+        }
+      }
     }
   }
 
@@ -1558,6 +1587,9 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
 
   const size_t pf_slot = slot_for_issuer(-1);
   try {
+    if (lists.carried_prefill_bytes > 0 && compute_stream_ && evict_bridge_) {
+      evict_bridge_->wait_evict_fences_for_range(compute_stream_, 0, lists.carried_prefill_bytes);
+    }
     ensure_stage_pool();
     build_stage_schedule(lists);
     // Saturate the staging ring immediately with stage_before_first + as many upcoming read-only weight pieces
@@ -1669,6 +1701,9 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
             }
           }
           if (overlaps) CK(cudaStreamWaitEvent(compute_stream_, wb_done_[slot], 0));
+        }
+        if (evict_bridge_) {
+          evict_bridge_->wait_evict_fences_for_range(compute_stream_, ws_lo, ws_hi);
         }
       }
       table_.bind_arena_range(ws_id, 0, step.workspace_bytes, step.workspace_arena_offset);
@@ -2057,7 +2092,8 @@ void StepExecutor::end_step(size_t step_index) {
       }
     }
 
-    // Reclaim any newly completed pulls and refill the staging ring ahead of the GPU.
+    // Reclaim any newly completed pulls and evictions, and refill the staging ring ahead of the GPU.
+    if (evict_bridge_) evict_bridge_->poll_evictions();
     pump_stage_queue(int(step_index));
 
     if (trace_enabled_) {
@@ -2236,6 +2272,7 @@ void StepExecutor::finish_pass() {
   if (trace_enabled_ && compute_stream_) CK(cudaEventRecord(trace_pass_end_ev_, compute_stream_));
   if (streams_ready_) CK(cudaStreamSynchronize(copy_stream_));
   if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
+  if (evict_bridge_) evict_bridge_->drain_evictions();
   transfer_engine_->set_async_concurrency_limit(0);
   if (trace_enabled_) {
     trace_finish_drain_ms_ =
@@ -2380,6 +2417,14 @@ void StepExecutor::abort_pass() noexcept {
   if (state_ == PassState::Idle) return;
   transfer_engine_->set_async_concurrency_limit(0);
   drain();
+  // NEVER discard in-flight single-copy evictions on pass abort: VRAM slots may already be clobbered,
+  // so drain them cleanly to host validity for lossless recovery on the next publish.
+  if (evict_bridge_) {
+    try {
+      evict_bridge_->drain_evictions();
+    } catch (...) {
+    }
+  }
   try {
     commit_all_pull_clears();
   } catch (...) {

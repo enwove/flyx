@@ -12,6 +12,8 @@
 //     and synchronous `parallel_memcpy` calls, eliminating duplicate thread pools and supporting per-task stripe caps.
 #pragma once
 
+#include "backends/cuda/runtime/paged/evict_schedule.h"
+
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -19,6 +21,8 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -34,7 +38,22 @@ class HostTransferEngine {
 
   static constexpr int kWcRingSlots = 4;
   static constexpr size_t kWcRingChunkBytes = size_t(16) << 20;
+  static constexpr int kD2hRingSlots = 4;
+  static constexpr size_t kD2hRingChunkBytes = size_t(16) << 20;
   static constexpr size_t kParallelThreshold = size_t(4) << 20;
+
+  // One asynchronous pageable D2H eviction job driven through the 4 x 16 MiB cached D2H ring.
+  struct PageableD2hJob {
+    int object_id = -1;
+    size_t seg_idx = 0;
+    const uint8_t* dev_src = nullptr;
+    uint8_t* pageable_dst = nullptr;
+    size_t bytes = 0;
+    bool seg_last = false;
+    cudaEvent_t seg_d2h_event = nullptr;
+    std::function<void(size_t seg_idx)> on_seg_d2h_recorded;
+    std::function<void(int object_id, size_t bytes)> on_job_host_done;
+  };
 
   // Async striped copy descriptor submitted by StepExecutor's pageable staging queue.
   // The engine splits [0, bytes) into `n_stripes` 4 KiB-aligned slices across its worker pool and invokes
@@ -125,6 +144,14 @@ class HostTransferEngine {
   }
   void release_wb_bounce() noexcept;
 
+  // 3) Async 4 x 16 MiB cached D2H ring for direct eviction to PageablePool (Decision 3, cudaHostAllocDefault).
+  void submit_pageable_d2h_batch(int device, std::vector<PageableD2hJob> jobs,
+                                 std::function<void(std::exception_ptr)> on_error = {});
+  void drain_d2h_ring();
+  bool d2h_ring_busy() const noexcept { return d2h_ring_outstanding_atomic_.load(std::memory_order_acquire) > 0; }
+  size_t d2h_ring_bytes() const noexcept { return d2h_ring_alloc_bytes_; }
+  void release_d2h_ring() noexcept;
+
   // Release transient H2D/D2H bounce buffers (does not touch pass_stage_buf_ or wc_ring_).
   void release_transient_bounces() noexcept;
   size_t transient_bounce_bytes() const noexcept { return h2d_wc_bounce_bytes_ + d2h_cached_bounce_bytes_; }
@@ -156,6 +183,7 @@ class HostTransferEngine {
   }
   void account_pinned(int64_t delta) noexcept;
   void worker_loop();
+  void d2h_ring_worker_loop();
   static void run_stripe_copy(uint8_t* dst, const uint8_t* src, size_t bytes, size_t stripe, size_t n_stripes,
                               bool dst_write_combined) noexcept;
 
@@ -195,6 +223,24 @@ class HostTransferEngine {
   // Per-slot cached write-back bounce buffers (StepExecutor).
   std::vector<uint8_t*> wb_bounce_slots_;
   std::vector<size_t> wb_bounce_slot_cap_;
+
+  // Async 4 x 16 MiB cached D2H ring (cudaHostAllocDefault, NEVER WC).
+  std::mutex d2h_ring_mu_;
+  std::condition_variable d2h_ring_cv_;
+  std::condition_variable d2h_ring_done_cv_;
+  uint8_t* d2h_ring_buf_[kD2hRingSlots] = {nullptr, nullptr, nullptr, nullptr};
+  cudaEvent_t d2h_ring_ev_[kD2hRingSlots] = {nullptr, nullptr, nullptr, nullptr};
+  cudaStream_t d2h_ring_stream_ = nullptr;
+  int d2h_ring_device_ = 0;
+  size_t d2h_ring_alloc_bytes_ = 0;
+  std::deque<PageableD2hJob> d2h_ring_pending_jobs_;
+  std::function<void(std::exception_ptr)> d2h_ring_on_error_;
+  size_t d2h_ring_outstanding_ = 0;
+  std::atomic<size_t> d2h_ring_outstanding_atomic_{0};
+  std::exception_ptr d2h_ring_err_;
+  bool d2h_ring_running_ = false;
+  bool d2h_ring_stop_ = false;
+  std::thread d2h_ring_thread_;
 };
 
 }  // namespace flyx::cuda::paged

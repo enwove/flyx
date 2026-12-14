@@ -146,6 +146,7 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   StepLists out;
   out.pull_ahead = src.pull_ahead;  // the executor ring must match the walk's emission depth (M-1/fixes)
   out.stage_ahead = src.stage_ahead;
+  out.carried_prefill_bytes = src.carried_prefill_bytes;
   out.workspace_object = (mask & object_class_bit(ObjectClass::workspace)) != 0 ? src.workspace_object : -1;
   filter(src.pull_before_first, &out.pull_before_first);
   filter(src.stage_before_first, &out.stage_before_first);

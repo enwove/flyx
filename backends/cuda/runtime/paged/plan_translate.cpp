@@ -360,6 +360,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   tp.lists.workspace_object = rt.workspace_id_;
   tp.lists.pull_ahead = pull_ahead;
   tp.lists.stage_ahead = plan.stage_ahead;
+  tp.lists.carried_prefill_bytes = tp.carried_bytes;
   tp.lists.pull_before_first.reserve(plan.n_pull_before_first);
   for (uint32_t i = 0; i < plan.n_pull_before_first; ++i) {
     tp.lists.pull_before_first.push_back(translate_piece(plan.pull_before_first[i], /*is_pull=*/true, /*is_dev=*/true));

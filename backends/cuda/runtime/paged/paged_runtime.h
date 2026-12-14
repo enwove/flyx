@@ -3,6 +3,7 @@
 // StepExecutor. Receives flat ABI 100 resource plans from core and makes zero placement decisions of its own.
 #pragma once
 
+#include "backends/cuda/runtime/paged/evict_schedule.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
@@ -13,8 +14,12 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <exception>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -102,6 +107,18 @@ class PagedRuntime {
 
   cudaStream_t d2h_stream() const { return d2h_stream_; }
 
+  // Async reverse-layer eviction fences (Cut 3b/3c): owned by PagedRuntime so they span across
+  // enter_prefill -> bind_paged_weights -> tail_preload -> StepExecutor steps -> finish/abort/enter_decode.
+  bool has_pending_evictions() const noexcept { return evict_tracker_.pending_count() > 0; }
+  bool has_pending_eviction_for_object(int tid) const noexcept { return evict_pending_tids_.count(tid) != 0; }
+  void poll_evictions();
+  void wait_evict_fences_for_range(cudaStream_t stream, size_t lo, size_t hi);
+  void wait_evict_for_object(int tid, cudaStream_t stream, bool host_cpu_read);
+  bool poll_evict_object_ready(int tid);
+  std::vector<cudaEvent_t> collect_evict_events_for_range(size_t lo, size_t hi);
+  std::vector<cudaEvent_t> collect_evict_events_for_object(int tid);
+  void drain_evictions();
+
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
   // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
   // placed at offset >= prefill_pool_end survive prefill untouched and need zero re-copy on warm requests.
@@ -167,9 +184,17 @@ class PagedRuntime {
     size_t reloc_count = 0;
     size_t stepc_count = 0;
     size_t high_zone_surviving_count = 0;
+    size_t async_evict_count = 0;
+    size_t async_evict_pinned_count = 0;
+    size_t async_evict_pageable_count = 0;
+    size_t async_evict_segments = 0;
     uint64_t reloc_bytes = 0;
     uint64_t stepc_bytes = 0;
     uint64_t high_zone_surviving_bytes = 0;
+    uint64_t async_evict_bytes = 0;
+    uint64_t async_evict_pinned_bytes = 0;
+    uint64_t async_evict_pageable_bytes = 0;
+    double async_evict_arm_ms = 0.0;
   };
   const LoadDiag& last_load_diag() const { return last_load_diag_; }
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
@@ -235,6 +260,7 @@ class PagedRuntime {
 
   void apply_plan(const PlanInput* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
                   size_t live_pinned_ceiling);
+  void arm_async_evictions(std::vector<EvictSegment> segments);
   void probe_vmm_cost();
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
   void ensure_transition_streams();
@@ -253,10 +279,49 @@ class PagedRuntime {
   ObjectTable table_;
   // Declared before executor_ so ~StepExecutor drains and releases stage/wb buffers before ~HostTransferEngine.
   HostTransferEngine transfer_engine_;
+  struct EvictBridgeImpl final : EvictFenceBridge {
+    PagedRuntime* owner = nullptr;
+    bool has_pending_eviction_for_object(int object) const noexcept override {
+      return owner->has_pending_eviction_for_object(object);
+    }
+    void wait_evict_fences_for_range(cudaStream_t stream, size_t lo, size_t hi) override {
+      owner->wait_evict_fences_for_range(stream, lo, hi);
+    }
+    void wait_evict_for_object(int object, cudaStream_t stream, bool host_cpu_read) override {
+      owner->wait_evict_for_object(object, stream, host_cpu_read);
+    }
+    bool poll_evict_object_ready(int object) override { return owner->poll_evict_object_ready(object); }
+    void poll_evictions() override { owner->poll_evictions(); }
+    void drain_evictions() override { owner->drain_evictions(); }
+  };
+  EvictBridgeImpl evict_bridge_;
   StepExecutor executor_;
   StepLists lists_;
   cudaStream_t d2h_stream_ = nullptr;
   cudaStream_t h2d_stream_ = nullptr;
+
+  struct ActiveEvictSegment {
+    uint64_t epoch = 0;
+    size_t seg_idx = 0;
+    EvictSegment spec;
+    cudaEvent_t d2h_event = nullptr;
+    bool d2h_recorded = false;
+    bool d2h_done = false;
+    bool host_done = false;
+    std::unordered_set<int> host_valid_applied;
+    ~ActiveEvictSegment() {
+      if (d2h_event) (void)cudaEventDestroy(d2h_event);
+    }
+  };
+  ActiveEvictSegment* find_active_evict_seg(EvictSegmentRef ref) const noexcept;
+  void wait_segment_d2h_recorded(ActiveEvictSegment* seg);
+  mutable std::mutex evict_mu_;
+  std::condition_variable evict_cv_;
+  std::exception_ptr evict_ring_err_;
+  std::vector<std::pair<uint64_t, int>> evict_pageable_done_items_;
+  EvictFenceTracker evict_tracker_;
+  std::vector<std::unique_ptr<ActiveEvictSegment>> active_evict_segs_;
+  std::unordered_set<int> evict_pending_tids_;
 
   uint32_t active_classes_mask_ = kAllObjectClasses;
   flyx_res_vmm_cost vmm_cost_{};
