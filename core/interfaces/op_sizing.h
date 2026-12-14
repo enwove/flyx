@@ -382,48 +382,63 @@ inline int scratch_rows(int rows, const GenericWorkspaceDims& d) {
   return d.has_mtp && d.hc_streams > 0 ? std::max(rows, d.hc_streams) : rows;
 }
 
-inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d, bool prefill) {
-  if (rows <= 0 || d.hidden <= 0) return 0;
+// The generic carve's pieces at a pass's rows, each a sum of 256-aligned buffers (so they add exactly).  In a prefill
+// pass the MoE execution buffers (gate|up then down rows, activations, pairs, tasks, the input stage) overlay slots
+// p, a and b without h (state.cpp's generic carve: moe_layer runs its experts strictly between its routing and its
+// shared expert, and no other block touches them), h then taken apart; a round keeps every piece in sequence.
+struct GenericWorkspaceParts {
+  uint64_t prefix = 0;    // GEMM staging, decode-once staging, adapters' products
+  uint64_t moe_kept = 0;  // the experts' summed rows (post_raw), the routes' ids, adapters' ids and weights
+  uint64_t moe_exec = 0;  // gate|up then down rows, activations, pairs, tasks, task classes, input stage
+  uint64_t h = 0;         // the normed rows, apart from slot b where the experts overlay the slots
+  uint64_t slots = 0;     // slots p, a and b (b without h where the experts overlay them)
+  bool overlay = false;   // moe_exec and slots share their bytes
+  uint64_t total() const { return prefix + moe_kept + h + (overlay ? std::max(moe_exec, slots) : moe_exec + slots); }
+};
+
+// The MoE execution buffers of the generic carve at `rows` rows (branch A of a prefill pass's overlay).
+inline uint64_t generic_moe_exec_bytes(int rows, const GenericWorkspaceDims& d) {
+  if (rows <= 0 || d.moe_experts <= 0) return 0;
+  const uint64_t pairs = uint64_t(rows) * uint64_t(d.moe_topk), inter = uint64_t(d.moe_inter);
+  const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
+  return a(pairs * std::max(2 * inter, uint64_t(d.hidden)) * sizeof(float)) +  // gate|up's rows, then down's
+         a(pairs * inter * sizeof(float)) +                                     // the activation's
+         a(pairs * sizeof(int32_t)) +                                           // pairs
+         a(moe_task_room_bound(int(pairs), d.moe_experts) * kMoeTaskBytes) +    // tasks
+         a(uint64_t(kMoeTaskClasses) * sizeof(int32_t)) +                       // their classes' counts
+         a(generic_moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
+}
+
+inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWorkspaceDims& d, bool prefill) {
+  GenericWorkspaceParts out;
+  if (rows <= 0 || d.hidden <= 0) return out;
   const uint64_t r = uint64_t(rows);
   const auto af = [](uint64_t n) { return align_up(n, kFloatAlignElems); };
+  const auto a = [](uint64_t bytes) { return align_up(bytes, kBufferAlignBytes); };
   // GEMM staging and the concatenated MTP input take the staged width; every other slot the pass's rows.
   const int scratch_rows = op_sizing::scratch_rows(rows, d);
-  uint64_t off = gemm_scratch_bytes(scratch_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
-  if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0) {
-    off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
-          align_up(d.decode_once_scales_bytes, kBufferAlignBytes);
-  }
-  auto take = [&](uint64_t bytes) {
-    if (bytes == 0) return;
-    off = align_up(off, kBufferAlignBytes) + bytes;
-  };
-  auto take_f = [&](uint64_t floats) { take(floats * sizeof(float)); };
-  if (d.lora > 0) take_f(r * uint64_t(d.lora));
-  if (d.lora_part > 0) take_f(uint64_t(std::min(rows, 256)) * uint64_t(d.lora_part));
+  out.prefix = a(gemm_scratch_bytes(scratch_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows));
+  if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0)
+    out.prefix += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
+  if (d.lora > 0) out.prefix += a(r * uint64_t(d.lora) * sizeof(float));
+  if (d.lora_part > 0) out.prefix += a(uint64_t(std::min(rows, 256)) * uint64_t(d.lora_part) * sizeof(float));
   if (d.moe_experts > 0) {
-    const uint64_t pairs = r * uint64_t(d.moe_topk), inter = uint64_t(d.moe_inter);
-    take_f(r * uint64_t(d.hidden));  // the experts' summed rows (post_raw)
-    take(pairs * sizeof(int32_t));   // the routed experts' ids
-    if (d.moe_lora) take(pairs * sizeof(int32_t));
-    take_f(pairs);                                                // their weights
-    take_f(pairs * std::max(2 * inter, uint64_t(d.hidden)));      // gate|up's rows, then down's
-    take_f(pairs * inter);                                        // the activation's
-    take(pairs * sizeof(int32_t));                                // pairs
-    take(moe_task_room_bound(int(pairs), d.moe_experts) * kMoeTaskBytes);
-    take(uint64_t(kMoeTaskClasses) * sizeof(int32_t));
-    take(generic_moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
+    const uint64_t pairs = r * uint64_t(d.moe_topk);
+    out.moe_kept = a(r * uint64_t(d.hidden) * sizeof(float)) +  // the experts' summed rows (post_raw)
+                   a(pairs * sizeof(int32_t)) +                  // the routed experts' ids
+                   (d.moe_lora ? a(pairs * sizeof(int32_t)) : 0) + a(pairs * sizeof(float));  // adapters' ids, weights
+    out.moe_exec = generic_moe_exec_bytes(rows, d);
+    out.overlay = prefill;
   }
 
   uint64_t slot_p = r * uint64_t(d.proj);
   if (d.has_mtp) slot_p = std::max(slot_p, af(uint64_t(scratch_rows) * 2 * d.hidden) + r * uint64_t(d.hidden));
   if (d.has_feats) slot_p = std::max(slot_p, r * uint64_t(d.ckv));
-  take_f(slot_p);
 
   const uint64_t pre_floats = gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv);
   uint64_t slot_a = std::max(r * uint64_t(d.act), pre_floats);
   if (d.has_mtp) slot_a = std::max(slot_a, r * uint64_t(d.hidden));
   if (d.has_feats) slot_a = std::max(slot_a, r * uint64_t(d.cx));
-  take_f(slot_a);
 
   uint64_t part = attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.n_heads, d.head_dim,
                                            prefill ? kPrefillAttentionSplits : kRoundAttentionSplits);
@@ -444,9 +459,19 @@ inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d,
                             uint64_t(d.n_heads) * split_state_floats(d.head_dim);
   const uint64_t state_floats = r * uint64_t(d.n_heads) * flash_state_floats(d.head_dim);
   const uint64_t attn_aux = std::max(state_floats, part_span + split_st);
-  const uint64_t slot_b = std::max({r * uint64_t(d.hidden), r * uint64_t(d.gdn_o), q_off + attn_aux});
-  take_f(slot_b);
-  return align_up(off, kBufferAlignBytes);
+  const uint64_t slot_b_non_h = std::max(r * uint64_t(d.gdn_o), q_off + attn_aux);
+  if (out.overlay) {
+    out.h = a(r * uint64_t(d.hidden) * sizeof(float));
+    out.slots = a(slot_p * sizeof(float)) + a(slot_a * sizeof(float)) + a(slot_b_non_h * sizeof(float));
+  } else {
+    const uint64_t slot_b = std::max(r * uint64_t(d.hidden), slot_b_non_h);
+    out.slots = a(slot_p * sizeof(float)) + a(slot_a * sizeof(float)) + a(slot_b * sizeof(float));
+  }
+  return out;
+}
+
+inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d, bool prefill) {
+  return generic_workspace_parts(rows, d, prefill).total();
 }
 
 // Exact workspace bytes for WorkspaceOpKind::drafter_context (mirrors state.cpp:982-1005).

@@ -197,28 +197,40 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
   op.name = name;
   if (rows <= 0 || n.hidden <= 0) return op;
   const uint64_t r = u(rows);
-  const auto g = workspace_dims(n);
+  auto g = workspace_dims(n);
+  g.moe_experts = n.moe_experts;
+  g.moe_topk = n.moe_topk;
+  g.moe_inter = n.moe_inter;
   auto add = [&](const char* what, uint64_t b) {
     if (b == 0) return;
     op.items.push_back({what, b});
     op.bytes += b;
   };
-  add("scratch and slots p/a/b (op_sizing::generic_workspace_bytes)",
-      op_sizing::generic_workspace_bytes(rows, g, prefill));
+  // The generic carve's pieces (op_sizing::generic_workspace_parts), the experts' execution buffers by this model's
+  // estimates (moe_task_room as moe_pairs_and_tasks_bytes, moe_stage_size as moe_stage_bytes): in a prefill pass they
+  // overlay slots p, a and b, h apart (the backend's generic carve).
+  op_sizing::GenericWorkspaceParts parts = op_sizing::generic_workspace_parts(rows, g, prefill);
+  if (n.moe_experts > 0) {
+    const uint64_t tk = u(n.moe_topk);
+    parts.moe_exec =
+        a256(r * tk * std::max<uint64_t>(2 * u(n.moe_inter), u(n.hidden)) * sizeof(float)) +  // gate|up or down
+        a256(r * tk * u(n.moe_inter) * sizeof(float)) +                                       // activations
+        op_sizing::moe_pairs_and_tasks_bytes(rows, n.moe_topk) +
+        a256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype));
+  }
+  add("GEMM scratch and adapters (op_sizing::generic_workspace_parts)", parts.prefix);
+  add("post_raw, MoE indices and weights", parts.moe_kept);
+  add("h (apart from slot b beside the MoE overlay)", parts.h);
+  if (parts.overlay) {
+    add("MoE gate|up, activations, pairs, tasks and input stage over slots p/a/b",
+        std::max(parts.moe_exec, parts.slots));
+  } else {
+    add("MoE gate|up, activations, pairs, tasks and input stage (estimates)", parts.moe_exec);
+    add("slots p/a/b", parts.slots);
+  }
   add("PLE embedded rows", a256(r * u(n.ple_embed) * sizeof(float)));
   add("PLE input rows", a256(r * u(n.ple_input) * sizeof(float)));
   add("index projection", a256(r * u(n.index_proj) * sizeof(float)));
-  if (n.moe_experts > 0) {
-    const uint64_t tk = u(n.moe_topk);
-    add("post_raw", a256(r * u(n.hidden) * sizeof(float)));
-    add("MoE indices", a256(r * tk * sizeof(int32_t)));
-    add("MoE weights", a256(r * tk * sizeof(float)));
-    add("MoE gate|up or down", a256(r * tk * std::max<uint64_t>(2 * u(n.moe_inter), u(n.hidden)) * sizeof(float)));
-    add("MoE activations", a256(r * tk * u(n.moe_inter) * sizeof(float)));
-    add("MoE pairs and tasks (moe_task_room estimate)", op_sizing::moe_pairs_and_tasks_bytes(rows, n.moe_topk));
-    add("MoE input stage (moe_stage_size estimate)",
-        a256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype)));
-  }
   return op;
 }
 

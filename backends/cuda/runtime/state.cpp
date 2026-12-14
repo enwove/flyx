@@ -1256,6 +1256,122 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     float* pr = f(size_t(R) * size_t(H));
     if (b) b->post_raw = pr;
   }
+  // Slots p (projections, MTP's mcat|mhn, a context's ckv), a (activations, GDN's chunk scratch, MTP's mx, a context's
+  // cx) and b (h, GDN's output, attention queries and partials), every block's own.
+  size_t pre_floats = 0;
+  const int Rg = std::max(R, gdn_chunk_rows());
+  if (!m->states.gdn.empty())
+    for (const GdnDims& gd : m->states.gdn) pre_floats = std::max(pre_floats, GdnBufs::prefill(Rg, gd).floats());
+  const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
+  size_t slot_p = size_t(R) * size_t(n.proj);
+  if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(mcat_rows) * 2 * size_t(H)) + size_t(R) * size_t(H));
+  if (n.feats) slot_p = std::max(slot_p, size_t(R) * size_t(n.ckv));
+  size_t slot_a = std::max(size_t(R) * size_t(n.act), pre_floats);
+  if (n.mtp) slot_a = std::max(slot_a, size_t(R) * size_t(H));
+  if (n.feats) slot_a = std::max(slot_a, size_t(R) * size_t(n.cx));
+  const size_t q_off = align_f(size_t(R) * size_t(n.q));
+  const size_t part_span = align_f(part);
+  const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
+  const bool separate_state = n.max_rel_extent > 0 && n.attn_state > 0;
+  const size_t state_floats = size_t(R) * size_t(n.attn_state);
+  const size_t attn_aux =
+      separate_state ? part_span + std::max(split_st, state_floats) : std::max(state_floats, part_span + split_st);
+  const size_t slot_b_non_h = std::max(size_t(R) * size_t(n.gdn_o), q_off + attn_aux);
+  const size_t slot_b = std::max(size_t(R) * size_t(H), slot_b_non_h);
+
+  // A prefill pass's MoE execution buffers (gate|up then down rows, activations, pairs, tasks, the input stage) live
+  // only inside moe_layer's expert GEMMs, which run strictly between its routing (the router's logits in proj, an
+  // own router input in act, Gemma 4's MLP beside the experts in h, proj and act) and its shared expert (proj, act):
+  // in a pass no expert launch overlaps either (a round alone overlaps the shared expert, can_overlap_shared), and
+  // no other block touches them.  So they overlay slots p, a and b; what lives across the experts stays outside: h
+  // (their input, or Gemma 4's down output), post_raw, the routes' ids, adapters' ids and weights.  Not where the
+  // attention's rel_q / sink / kv_conv / kv_dyn sit in moe_act (rel_q: live beside proj, act, qbuf and part) or the
+  // loop controllers' ctrl_cat / ctrl_gf in moe_gu (loops beside a bank): there the sequential layout stays.
+  const bool ctrl_in_gu = n.max_bank > 0 && n.max_loop_rank > 0;
+  const bool moe_overlay = n.moe_experts > 0 && n.rel_q == 0 && !ctrl_in_gu;
+  if (moe_overlay) {
+    float* hp = f(size_t(R) * size_t(H));
+    int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
+    int* lids = n.lora_moe ? static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int))) : nullptr;
+    float* mw = f(size_t(R) * size_t(n.moe_topk));
+    // Branch A (the experts), each piece 256-aligned from the overlay's base.
+    const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
+    const size_t gu_bytes = align256(size_t(R) * size_t(n.moe_topk) * gu_or_down * sizeof(float));
+    const size_t act_bytes = align256(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter) * sizeof(float));
+    const size_t pairs_bytes = align256(size_t(R) * size_t(n.moe_topk) * sizeof(int));
+    const size_t tasks_bytes =
+        align256(size_t(moe_task_room(m->opt.kernels.tuning, R * n.moe_topk, n.moe_experts, R)) * sizeof(MoeTask));
+    const size_t ntasks_bytes = align256(kMoeTaskClasses * sizeof(int));
+    const MoeStage stage = moe_stage_size(m, R, true);
+    const size_t stage_bytes = align256(stage.bytes);
+    const size_t moe_exec_bytes = gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes + stage_bytes;
+    // Branch B (slots p, a and b without h), each 256-aligned from the overlay's base.
+    const size_t p_bytes = align256(slot_p * sizeof(float));
+    const size_t a_bytes = align256(slot_a * sizeof(float));
+    const size_t b_bytes = align256(slot_b_non_h * sizeof(float));
+    const size_t non_moe_bytes = p_bytes + a_bytes + b_bytes;
+    auto* overlay = static_cast<uint8_t*>(take(std::max(moe_exec_bytes, non_moe_bytes)));
+    if (b) {
+      auto at = [&](size_t off, size_t bytes) -> uint8_t* { return bytes ? overlay + off : nullptr; };
+      uint8_t* stage_base = at(gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes, stage.bytes);
+      b->h = hp;
+      b->moe_idx = midx;
+      b->lora_ids = lids;
+      b->moe_w = mw;
+      b->moe_gu = reinterpret_cast<float*>(at(0, gu_bytes));
+      b->moe_act = reinterpret_cast<float*>(at(gu_bytes, act_bytes));
+      b->moe_sc.pairs = reinterpret_cast<int*>(at(gu_bytes + act_bytes, pairs_bytes));
+      b->moe_sc.tasks = reinterpret_cast<MoeTask*>(at(gu_bytes + act_bytes + pairs_bytes, tasks_bytes));
+      b->moe_sc.n_tasks = reinterpret_cast<int*>(at(gu_bytes + act_bytes + pairs_bytes + tasks_bytes, ntasks_bytes));
+      b->moe_sc.down_buf = b->moe_gu;
+      b->moe_sc.q8_a = reinterpret_cast<int8_t*>(stage_base);
+      b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + stage.q8_d_at);
+      b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
+      b->moe_sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(stage_base) : nullptr;
+      b->moe_sc.stage_elems = stage.elems;
+      b->moe_sc.prompt_q8_elems = stage.q8_elems;
+      b->moe_sc.chunk_rows = moe_chunk_rows(m, R);
+      b->moe_sc.mxfp4_passes = m->need.moe_mxfp4;
+      b->moe_sc.group_rows = R;
+      if (stage.a4) {
+        b->moe_sc.a4 = stage_base;
+        b->moe_sc.a4_bytes = stage.bytes;
+      }
+      b->moe_sc.max_experts = n.moe_experts;
+      b->moe_sc.max_top_k = n.moe_topk;
+
+      float* base_p = reinterpret_cast<float*>(at(0, p_bytes));
+      float* base_a = reinterpret_cast<float*>(at(p_bytes, a_bytes));
+      float* base_b = reinterpret_cast<float*>(at(p_bytes + a_bytes, b_bytes));
+      b->proj = base_p;
+      if (n.mtp) {
+        b->mcat = base_p;
+        b->mhn = base_p + align_f(size_t(mcat_rows) * 2 * size_t(H));
+      }
+      if (n.feats) b->ckv = base_p;
+      b->act = base_a;
+      if (!m->states.gdn.empty()) {
+        b->pre = GdnBufs::prefill(Rg, m->states.gdn[0]);
+        b->pre.base = base_a;
+      }
+      if (n.mtp) b->mx = base_a;
+      if (n.feats) b->cx = base_a;
+      if (base_b) {
+        b->gdn_o = base_b;
+        b->qbuf = base_b;
+        b->part = base_b + q_off;
+        if (n.attn_state > 0) b->attn_state = separate_state ? b->part + part_span : base_b + q_off;
+        if (n.split_state > 0) b->split_state = b->part + part_span;
+      } else {  // no GDN output, queries or partials: nothing reads them
+        b->gdn_o = hp;
+        b->qbuf = hp;
+        b->part = nullptr;
+      }
+      b->part_cap_floats = part;
+    }
+    return off;
+  }
+
   if (n.moe_experts > 0) {
     int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
     int* lids = n.lora_moe ? static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int))) : nullptr;
@@ -1263,7 +1379,6 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
     const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
     const size_t ctrl_rows = align_f(size_t(R) * 2 * size_t(H));
-    const bool ctrl_in_gu = n.max_bank > 0 && n.max_loop_rank > 0;
     float* gu = f(std::max(gu_floats, ctrl_in_gu ? 2 * ctrl_rows : size_t(0)));
     const size_t act_floats = size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter);
     const size_t rel_q_floats = align_f(size_t(R) * size_t(n.rel_q)), sink_floats = align_f(size_t(R) * size_t(n.sink)),
@@ -1315,27 +1430,8 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       b->moe_sc.max_top_k = n.moe_topk;
     }
   }
-  size_t pre_floats = 0;
-  const int Rg = std::max(R, gdn_chunk_rows());
-  if (!m->states.gdn.empty())
-    for (const GdnDims& gd : m->states.gdn) pre_floats = std::max(pre_floats, GdnBufs::prefill(Rg, gd).floats());
-  const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
-  size_t slot_p = size_t(R) * size_t(n.proj);
-  if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(mcat_rows) * 2 * size_t(H)) + size_t(R) * size_t(H));
-  if (n.feats) slot_p = std::max(slot_p, size_t(R) * size_t(n.ckv));
   float* base_p = f(slot_p);
-  size_t slot_a = std::max(size_t(R) * size_t(n.act), pre_floats);
-  if (n.mtp) slot_a = std::max(slot_a, size_t(R) * size_t(H));
-  if (n.feats) slot_a = std::max(slot_a, size_t(R) * size_t(n.cx));
   float* base_a = f(slot_a);
-  const size_t q_off = align_f(size_t(R) * size_t(n.q));
-  const size_t part_span = align_f(part);
-  const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
-  const bool separate_state = n.max_rel_extent > 0 && n.attn_state > 0;
-  const size_t state_floats = size_t(R) * size_t(n.attn_state);
-  const size_t attn_aux =
-      separate_state ? part_span + std::max(split_st, state_floats) : std::max(state_floats, part_span + split_st);
-  const size_t slot_b = std::max({size_t(R) * size_t(H), size_t(R) * size_t(n.gdn_o), q_off + attn_aux});
   float* base_b = f(slot_b);
   if (b) {
     b->proj = base_p;

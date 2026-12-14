@@ -4148,6 +4148,138 @@ void moe_stage_views() {
           "one projection in bf16 keeps the bf16 view of the pass");
 }
 
+// A prefill pass's generic carve of a MoE model (carve_prefill_workspace): the experts' execution buffers (gate|up then
+// down rows, activations, pairs, tasks, task classes, input stage) overlay slots p, a and b, h taken apart from slot b,
+// and what lives across the experts (h, post_raw, the routes' ids and weights) stays outside the overlay.  On a
+// hybrid attention + GDN model described on the host (no device memory, no kernel): addresses are offsets (no base).
+// Wide experts (top 8 of 128, inter 768) outgrow the slots, narrow ones (top 1 of 8, inter 64) do not.  A model whose
+// attention keeps rel_q in moe_act, or whose loops keep their controllers in moe_gu, keeps the sequential layout.
+void generic_prefill_moe_overlay() {
+  static const uint8_t payload[16] = {};
+  constexpr int H = 2048, R = 4096;
+  auto describe = [&](flyx_bmodel& m, int experts, int top_k, int inter) {
+    auto mat = [](int n_experts, int N) {
+      ExpertMat w;
+      w.n_experts = n_experts;
+      w.N = N;
+      w.blk.data = payload;
+      w.blk.dtype = FLYX_DT_GGML_Q8_0;
+      w.blk.q8 = true;
+      return w;
+    };
+    AttnBlock a;
+    a.hidden = H;
+    a.nh = 32;
+    a.nkv = 4;
+    a.hd = 128;
+    a.kv = 0;
+    KvSpec kv;
+    kv.nkv = 4;
+    kv.hd = 128;
+    m.states.kv = {kv};
+    m.states.gdn = {GdnDims{16, 32, 128, 128, 4}};
+    MoeBlock f;
+    f.hidden = H;
+    f.inter = inter;
+    f.n_experts = experts;
+    f.top_k = top_k;
+    f.gate_up = mat(experts, 2 * inter);
+    f.down = mat(experts, H);
+    m.hidden = H;
+    m.max_ctx = 8192;
+    m.blocks = {a, f};
+    m.need = row_needs(&m);
+    m.need.gdn_o = std::max(m.need.gdn_o, 32 * 128);  // the GDN layer's output rows (its state above)
+  };
+  auto u = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  struct Span {
+    uintptr_t at, end;
+  };
+  auto disjoint = [](std::vector<Span> v) {
+    std::sort(v.begin(), v.end(), [](const Span& x, const Span& y) { return x.at < y.at; });
+    for (size_t i = 1; i < v.size(); ++i)
+      if (v[i].at < v[i - 1].end) return false;
+    return true;
+  };
+  auto check_overlay = [&](const char* what, int experts, int top_k, int inter, bool experts_wider) {
+    flyx_bmodel m;
+    describe(m, experts, top_k, inter);
+    const RowNeeds& n = m.need;
+    RowBufs b{};
+    const size_t total = carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts,
+                                                 nullptr, &b);
+    require(total == carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr,
+                                             nullptr),
+            (std::string(what) + ": the same bytes with and without the views").c_str());
+    const uintptr_t end = 256 + total;  // the carve's addresses without a base start at 256
+    const size_t pairs = size_t(R) * size_t(n.moe_topk);
+    // Outside the overlay: h, post_raw, ids and weights, below its base.
+    const std::vector<Span> kept = {{u(b.h), u(b.h) + size_t(R) * H * 4},
+                                    {u(b.post_raw), u(b.post_raw) + size_t(R) * H * 4},
+                                    {u(b.moe_idx), u(b.moe_idx) + pairs * 4},
+                                    {u(b.moe_w), u(b.moe_w) + pairs * 4}};
+    const uintptr_t base = u(b.moe_gu);
+    require(b.h && b.post_raw && b.moe_idx && b.moe_w && disjoint(kept), (std::string(what) + ": the kept rows apart").c_str());
+    for (const Span& s : kept)
+      require(s.end <= base, (std::string(what) + ": the kept rows below the overlay").c_str());
+    // Branch A: the experts' buffers in order from the base, each its own bytes.
+    // The stage's end: its 8-bit rows, their block scales and sums (q8_a, q8_d, q8_s) the widest of its views here.
+    const uintptr_t a_end = u(b.moe_sc.q8_s) + (b.moe_sc.prompt_q8_elems + 15) / 16 * sizeof(float);
+    const std::vector<Span> a_branch = {
+        {u(b.moe_gu), u(b.moe_gu) + pairs * std::max<size_t>(2 * size_t(n.moe_inter), H) * 4},
+        {u(b.moe_act), u(b.moe_act) + pairs * size_t(n.moe_inter) * 4},
+        {u(b.moe_sc.pairs), u(b.moe_sc.pairs) + pairs * 4},
+        {u(b.moe_sc.tasks), u(b.moe_sc.tasks) + pairs * sizeof(MoeTask)},
+        {u(b.moe_sc.n_tasks), u(b.moe_sc.n_tasks) + kMoeTaskClasses * 4},
+        {u(b.moe_sc.q8_a), a_end}};
+    require(b.moe_sc.down_buf == b.moe_gu && disjoint(a_branch) && a_end <= end,
+            (std::string(what) + ": the experts' buffers apart from each other, inside the carve").c_str());
+    // Branch B: slots p, a and b (without h) in order from the same base.
+    const uintptr_t q_end = u(b.qbuf) + size_t(R) * size_t(n.q) * 4;
+    const std::vector<Span> b_branch = {
+        {u(b.proj), u(b.proj) + size_t(R) * size_t(n.proj) * 4},
+        {u(b.act), u(b.act) + std::max(size_t(R) * size_t(n.act), b.pre.floats()) * 4},
+        {u(b.qbuf), std::max({q_end, u(b.part) + b.part_cap_floats * 4,
+                              u(b.attn_state) + size_t(R) * size_t(n.attn_state) * 4,
+                              u(b.split_state) + 2 * size_t(FLYX_MAX_ROWS) * size_t(n.split_state) * 4,
+                              u(b.gdn_o) + size_t(R) * size_t(n.gdn_o) * 4})}};
+    require(u(b.proj) == base && b.pre.base == b.act && b.gdn_o == b.qbuf && u(b.part) >= q_end &&
+                disjoint(b_branch) && b_branch.back().end <= end,
+            (std::string(what) + ": slots p, a and b apart from each other, from the overlay's base").c_str());
+    // The overlay: one take of the wider branch, the bytes the narrower one would have added saved.
+    const uintptr_t a_top = a_end, b_top = b_branch.back().end;
+    require(end - std::max(a_top, b_top) < 4096 && (a_top > b_top) == experts_wider,
+            (std::string(what) + ": the carve ends with the wider branch").c_str());
+    require(end - base < (a_top - base) + (b_top - base),
+            (std::string(what) + ": the overlay is narrower than both branches in sequence").c_str());
+  };
+  check_overlay("wide experts", 128, 8, 768, true);
+  check_overlay("narrow experts", 8, 1, 64, false);
+
+  // The guards: rel_q's rows in moe_act, or loop controllers in moe_gu beside a bank: the sequential layout (the
+  // experts' buffers apart from slots p, a and b, h inside slot b).
+  for (const char* guard : {"rel_q", "loops beside a bank"}) {
+    flyx_bmodel m;
+    describe(m, 128, 8, 768);
+    if (std::string_view(guard) == "rel_q") {
+      m.need.rel_q = 64;
+      m.need.sink = 32;
+      m.need.kv_dim = 512;
+    } else {
+      m.need.max_bank = 4;
+      m.need.max_loop_rank = 16;
+    }
+    RowBufs b{};
+    const size_t total = carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false,
+                                                 m.need.moe_experts, nullptr, &b);
+    require(u(b.moe_gu) < u(b.moe_act) && u(b.moe_act) < u(b.moe_sc.q8_a) && u(b.moe_sc.q8_a) < u(b.proj) &&
+                u(b.proj) < u(b.act) && u(b.act) < u(b.h) && b.h == b.qbuf && u(b.h) < 256 + total,
+            (std::string(guard) + ": the experts' buffers before the slots, h in slot b").c_str());
+    if (std::string_view(guard) == "rel_q") require(b.rel_q == b.moe_act, "rel_q: its rows in moe_act");
+    else require(b.ctrl_cat == b.moe_gu, "loops beside a bank: their controllers in moe_gu");
+  }
+}
+
 // prefill_rows_quote against the real dry sizing (prefill_rows_bytes: alloc_rows' carve of the prefill set, scratch_bytes'
 // staging with its bend at 8 rows, each buffer's 256-byte alignment, the VMM granularity) at every width, on an FP8
 // 24:4 head-256 attention layer with a GDN state and 8-bit staging, on a GPU whose table has split-KV rules.  The
@@ -7684,6 +7816,7 @@ int main(int argc, char** argv) {
       decode_once_estimate_quote();
       lora_decode_once_estimate_quote();
       stack_runs();
+      generic_prefill_moe_overlay();
       std::printf("cuda_loader_test prefill-quote: ok\n");
       return 0;
     }
@@ -7734,6 +7867,7 @@ int main(int argc, char** argv) {
     q8_0_pass_rules();
     mxfp4_pass_needs();
     moe_stage_views();
+    generic_prefill_moe_overlay();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();

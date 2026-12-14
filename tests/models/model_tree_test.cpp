@@ -1800,15 +1800,81 @@ void test_generic_moe_workspace() {
   moe.moe_stage = mxfp4;
   const auto a = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   const uint64_t pairs = uint64_t(R) * K;
-  const uint64_t parts = a(R * uint64_t(H) * 4) + a(pairs * 4) + a(pairs * 4) + a(pairs * std::max(2 * I, H) * 4) +
-                         a(pairs * I * 4) + a(pairs * 4) + a(op_sizing::moe_task_room_bound(int(pairs), E) * 12) +
-                         a(op_sizing::kMoeTaskClasses * 4) + a(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4));
-  check(op_sizing::generic_workspace_bytes(R, moe, true) == op_sizing::generic_workspace_bytes(R, dense, true) + parts,
-        "generic workspace: a MoE model's experts' rows, ids, weights, pairs, tasks and stage on top of the layer's");
+  const uint64_t kept = a(R * uint64_t(H) * 4) + a(pairs * 4) + a(pairs * 4);  // post_raw, ids, weights
+  const uint64_t exec = a(pairs * std::max(2 * I, H) * 4) + a(pairs * I * 4) + a(pairs * 4) +
+                        a(op_sizing::moe_task_room_bound(int(pairs), E) * 12) + a(op_sizing::kMoeTaskClasses * 4) +
+                        a(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4));
+  check(op_sizing::generic_moe_exec_bytes(R, moe) == exec,
+        "MoE execution buffers: gate|up rows, activations, pairs, tasks, task classes and stage, each 256-aligned");
+
+  // A round (and a decode row): every piece in sequence, the experts' on top of the layer's.
+  for (const int rows : {1, 16, R}) {
+    const uint64_t p = uint64_t(rows) * K;
+    const uint64_t seq = a(rows * uint64_t(H) * 4) + a(p * 4) + a(p * 4) + op_sizing::generic_moe_exec_bytes(rows, moe);
+    check(op_sizing::generic_workspace_bytes(rows, moe, false) ==
+              op_sizing::generic_workspace_bytes(rows, dense, false) + seq,
+          "generic round workspace: a MoE model's experts' rows, ids, weights, pairs, tasks and stage on top of the "
+          "layer's (no overlay at " + std::to_string(rows) + " rows)");
+  }
+
+  // A prefill pass: the experts' execution buffers overlay slots p, a and b, h taken apart from slot b.
+  const op_sizing::GenericWorkspaceParts dp = op_sizing::generic_workspace_parts(R, dense, true);
+  const op_sizing::GenericWorkspaceParts mp = op_sizing::generic_workspace_parts(R, moe, true);
+  check(!dp.overlay && dp.h == 0 && dp.moe_kept == 0 && dp.moe_exec == 0 &&
+            dp.total() == op_sizing::generic_workspace_bytes(R, dense, true),
+        "a dense prefill pass: no experts, no overlay, h inside slot b");
+  check(mp.overlay && mp.prefix == dp.prefix && mp.moe_kept == kept && mp.moe_exec == exec &&
+            mp.h == a(uint64_t(R) * H * 4),
+        "a MoE prefill pass: post_raw, ids and weights kept, h apart, the experts' buffers overlaid");
+  // This layer's slot b is its queries and attention partials (wider than h): slot b without h is all of it.
+  check(mp.slots == dp.slots, "slot b without h: the layer's queries and partials, as wide as slot b here");
+  check(exec > mp.slots && op_sizing::generic_workspace_bytes(R, moe, true) == dp.prefix + kept + mp.h + exec,
+        "experts wider than the slots (gpt-oss's shapes): the overlay takes the experts' bytes");
+  const uint64_t sequential = op_sizing::generic_workspace_bytes(R, dense, true) + kept + exec;
+  check(op_sizing::generic_workspace_bytes(R, moe, true) == sequential - mp.slots + mp.h &&
+            op_sizing::generic_workspace_bytes(R, moe, true) < sequential,
+        "the overlay saves the slots' bytes less h's against the sequential layout");
+
+  // Narrow experts (8 of 64 columns, top 1): the slots wider than the experts' buffers, the overlay takes theirs.
+  op_sizing::GenericWorkspaceDims narrow = dense;
+  narrow.moe_experts = 8;
+  narrow.moe_topk = 1;
+  narrow.moe_inter = 64;
+  narrow.moe_stage = blocks;
+  const op_sizing::GenericWorkspaceParts np = op_sizing::generic_workspace_parts(R, narrow, true);
+  const uint64_t narrow_exec = op_sizing::generic_moe_exec_bytes(R, narrow);
+  check(np.overlay && narrow_exec < np.slots &&
+            op_sizing::generic_workspace_bytes(R, narrow, true) ==
+                dp.prefix + a(uint64_t(R) * H * 4) + a(uint64_t(R) * 4) + a(uint64_t(R) * 4) + np.h + np.slots,
+        "slots wider than the experts' buffers: the overlay takes the slots' bytes, the experts add none");
+  check(op_sizing::generic_workspace_bytes(R, narrow, false) ==
+            op_sizing::generic_workspace_bytes(R, dense, false) + a(uint64_t(R) * H * 4) + a(uint64_t(R) * 4) +
+                a(uint64_t(R) * 4) + narrow_exec,
+        "a round of narrow experts keeps them in sequence");
+
+  // A layer without attention partials wider than h (GDN outputs narrower than the hidden rows, no queries): slot b
+  // was h, so h apart leaves slot b with the GDN output alone.
+  op_sizing::GenericWorkspaceDims gdn = dense;
+  gdn.q = gdn.n_heads = gdn.head_dim = 0;
+  gdn.has_global_attn = false;
+  gdn.gdn_o = 1024;
+  op_sizing::GenericWorkspaceDims gdn_moe = gdn;
+  gdn_moe.moe_experts = E;
+  gdn_moe.moe_topk = K;
+  gdn_moe.moe_inter = I;
+  gdn_moe.moe_stage = mxfp4;
+  const op_sizing::GenericWorkspaceParts gp = op_sizing::generic_workspace_parts(R, gdn, true);
+  const op_sizing::GenericWorkspaceParts gmp = op_sizing::generic_workspace_parts(R, gdn_moe, true);
+  check(gp.slots - gmp.slots == a(uint64_t(R) * H * 4) - a(uint64_t(R) * 1024 * 4) && gmp.h == a(uint64_t(R) * H * 4),
+        "slot b without h: the GDN output's rows alone");
+
   moe.moe_lora = true;
   check(op_sizing::generic_workspace_bytes(R, moe, true) ==
-            op_sizing::generic_workspace_bytes(R, dense, true) + parts + a(pairs * 4),
-        "generic workspace: expert adapters' ids");
+                dp.prefix + kept + a(pairs * 4) + mp.h + std::max(exec, mp.slots) &&
+            op_sizing::generic_workspace_bytes(R, moe, false) ==
+                op_sizing::generic_workspace_bytes(R, dense, false) + kept + a(pairs * 4) +
+                    op_sizing::generic_moe_exec_bytes(R, moe),
+        "generic workspace: expert adapters' ids, kept outside the overlay");
 }
 
 }  // namespace
