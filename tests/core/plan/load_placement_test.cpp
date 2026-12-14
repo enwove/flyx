@@ -49,15 +49,15 @@ struct Fixture {
 };
 
 void test_load_reservation() {
-  flyx_resource_plan flat{};
-  flat.host_peak_bytes = 100;
-  flat.stream_arena_bytes = 16;
+  flyx_res_layout flat{};
+  flat.pinned_peak_bytes = 100;
+  flat.device_pool_va_bytes = 16;
   plan::set_load_reservation(flat, nullptr, 64);
-  check(flat.phase == 2 && flat.host_peak_bytes == 100 && flat.stream_arena_bytes == 64,
+  check(flat.pinned_peak_bytes == 100 && flat.device_pool_va_bytes == 64,
         "reserve VA to cover the decode pool");
   const plan::LoadReservation hand{0, 12, 128};
   plan::set_load_reservation(flat, &hand, 64);
-  check(!flat.host_peak_bytes && flat.stream_arena_bytes == 128, "hand plan overrides even with zero pinned bytes");
+  check(!flat.pinned_peak_bytes && flat.device_pool_va_bytes == 128, "hand plan overrides even with zero pinned bytes");
 }
 
 void test_decode_keys() {

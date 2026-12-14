@@ -276,10 +276,10 @@ struct MockBackend {
   uint64_t kv_bytes = 0;   // their bytes
 };
 
-int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   auto* mock = reinterpret_cast<MockBackend*>(bm);
   ++mock->calls;
-  mock->last_phase = plan->phase;
+  mock->last_phase = phase;
   mock->kv_objects = 0;
   mock->kv_bytes = 0;
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
@@ -290,6 +290,11 @@ int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
   }
   return 0;
 }
+int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 0u); }
+int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 1u); }
+int mock_clear(flyx_bmodel*) { return 0; }
 
 // The engine-owned parts every session's loop shares: one planner, one allocator, one backend (as Engine has).
 struct Harness {
@@ -304,7 +309,11 @@ struct Harness {
   explicit Harness(bool with_tree = true) : model(with_tree) {
     api.abi_version = FLYX_BACKEND_ABI_VERSION;
     api.struct_size = sizeof(flyx_backend_api);
-    api.set_resource_plan = mock_set_resource_plan;
+    api.reserve_resources = mock_reserve;
+    api.place_weights = mock_place;
+    api.enter_prefill = mock_enter_prefill;
+    api.enter_decode = mock_enter_decode;
+    api.clear_resources = mock_clear;
   }
   LoopContext ctx() {
     LoopContext c;
@@ -648,25 +657,24 @@ void test_seed_keys_by_geometry() {
   CHECK(home.ok && home.manifest_req.kv_geometry == owner);
   if (!home.ok) return;
 
-  auto areq = [&](const BoundModelTree* bm, bool seed) {
+  auto areq = [&](const BoundModelTree* bm) {
     AllocateRequest r;
     r.api = &h.api;
     r.bmodel = reinterpret_cast<flyx_bmodel*>(&h.mock);
     r.bound_model = bm;
     r.plan = &home;
     r.work = round_at(kPrompt);
-    r.seed_only = seed;
     r.build_manifest = preq.build_manifest;
     return r;
   };
-  const PreparedExecution seed = h.alloc.prepare(areq(&bound_owner, true));
-  CHECK(seed.ok && h.mock.last_phase == 4 && h.mock.kv_objects == 2 && h.alloc.compile_cache_misses() == 1);
-  const PreparedExecution other = h.alloc.prepare(areq(&bound_off, false));
+  const PreparedExecution first = h.alloc.prepare(areq(&bound_owner));
+  CHECK(first.ok && h.mock.last_phase == 1 && h.mock.kv_objects == 2 && h.alloc.compile_cache_misses() == 1);
+  const PreparedExecution other = h.alloc.prepare(areq(&bound_off));
   CHECK(other.ok && !other.cache_hit && h.alloc.compile_cache_misses() == 2 && h.mock.kv_objects == 0);
-  const PreparedExecution own = h.alloc.prepare(areq(&bound_owner, false));
+  const PreparedExecution own = h.alloc.prepare(areq(&bound_owner));
   CHECK(own.ok && own.cache_hit && !own.already_active && h.mock.kv_objects == 2);
-  CHECK(h.alloc.prepare(areq(&bound_owner, false)).already_active);
-  CHECK(!h.alloc.prepare(areq(&bound_off, false)).already_active);
+  CHECK(h.alloc.prepare(areq(&bound_owner)).already_active);
+  CHECK(!h.alloc.prepare(areq(&bound_off)).already_active);
 }
 
 // The session's geometry is what every request carries, exactly (never a canonical twin, never the plan's): an equal
@@ -1141,36 +1149,35 @@ void test_treeless_load_seeds_owner_caches() {
     CHECK(!tiny.cache_hit && h.planner.wide_cache_misses() == wm0 + 1);
   }
 
-  // Load publishes (make_base_areq, tree-less): the phase=4 seed compiles under the load geometry, the owner
-  // session binds that entry from the compile cache; OFF and short sessions compile their own.
-  const auto areq = [&](const BoundModelTree* bm, const plan::UnifiedPlan* p, const WorkBatch& w, bool seed) {
+  // Load publishes (make_base_areq, tree-less): the load decode publish compiles under the load geometry, and the
+  // owner session reuses that entry from the compile cache; OFF and short sessions compile their own.
+  const auto areq = [&](const BoundModelTree* bm, const plan::UnifiedPlan* p, const WorkBatch& w) {
     AllocateRequest r;
     r.api = &h.api;
     r.bmodel = reinterpret_cast<flyx_bmodel*>(&h.mock);
     r.bound_model = bm;
     r.plan = p;
     r.work = w;
-    r.seed_only = seed;
     r.build_manifest = build;
     return r;
   };
   const uint64_t owner_kv = 2 * uint64_t(kLoadOwnerCap) * kKvRowBytes;
   const uint64_t cmiss0 = h.alloc.compile_cache_misses(), chit0 = h.alloc.compile_cache_hits();
-  const PreparedExecution seed = h.alloc.prepare(areq(&load_bound, &home_load, dec_work, true));
-  CHECK(seed.ok && h.mock.last_phase == 4 && h.mock.kv_objects == 2 && h.mock.kv_bytes == owner_kv &&
+  const PreparedExecution load_dec = h.alloc.prepare(areq(&load_bound, &home_load, dec_work));
+  CHECK(load_dec.ok && h.mock.last_phase == 1 && h.mock.kv_objects == 2 && h.mock.kv_bytes == owner_kv &&
         h.alloc.compile_cache_misses() == cmiss0 + 1);
-  const PreparedExecution own = h.alloc.prepare(areq(&owner_bound, &home_load, dec_work, false));
+  const PreparedExecution off = h.alloc.prepare(areq(&off_bound, &home_load, dec_work));
+  CHECK(off.ok && !off.cache_hit && h.mock.kv_objects == 0);
+  const PreparedExecution own = h.alloc.prepare(areq(&owner_bound, &home_load, dec_work));
   CHECK(own.ok && own.cache_hit && !own.already_active && h.mock.kv_objects == 2 && h.mock.kv_bytes == owner_kv &&
         h.alloc.compile_cache_hits() == chit0 + 1);
-  const PreparedExecution off = h.alloc.prepare(areq(&off_bound, &home_load, dec_work, false));
-  CHECK(off.ok && !off.cache_hit && h.mock.kv_objects == 0);
-  const PreparedExecution shrt = h.alloc.prepare(areq(&short_bound, &home_load, dec_work, false));
+  const PreparedExecution shrt = h.alloc.prepare(areq(&short_bound, &home_load, dec_work));
   CHECK(shrt.ok && !shrt.cache_hit && h.mock.kv_bytes == 2 * uint64_t(kShortKvCap) * kKvRowBytes);
 
   // The same bound-plan budget rule at the bind: a phase=0 prefill whose live budgets are under its peaks is
   // refused before the backend is touched, never bound unchecked.
   {
-    AllocateRequest r = areq(&owner_bound, &pf_load, pf_work, false);
+    AllocateRequest r = areq(&owner_bound, &pf_load, pf_work);
     r.budget_for_shape = [](const HandPlanShape&) -> std::optional<PrefillBudgets> {
       PrefillBudgets b;
       b.device_bytes = 1;

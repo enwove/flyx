@@ -317,7 +317,7 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
       }
       if (strat == plan::StreamArenaStrategy::largest_first) {
         const auto flat = plan::flatten_resource_plan(m, wr, ring_req, 0, nullptr, &wp, &ap);
-        const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, gran);
+        const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, gran);
         check(wr.held_peak_bytes == sim_peak,
               std::string("walk held_peak_bytes matches backend publish sim byte-for-byte on ") + label);
       }
@@ -552,7 +552,7 @@ void test_walk_masked_arena_parity() {
   check(wr_masked.stream_arena_bytes == flat.header.stream_arena_bytes,
         "walk stream_arena_bytes equals flattened plan header stream_arena_bytes under restrictive mask");
   check(wr_masked.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_plan(), mask, plan::kLegacyVmmGranuleBytes),
+            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, mask, plan::kLegacyVmmGranuleBytes),
         "walk held_peak_bytes equals backend publish sim under restrictive mask");
 }
 
@@ -611,7 +611,7 @@ void test_workspace_in_arena_reclaims_temporal_slack() {
   req.pass_rows = 16;
   const auto flat = plan::flatten_resource_plan(m, wr_uni, req, 0, nullptr, &wp, &ap_uni);
   check(wr_uni.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes),
+            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
         "unified temporal-slack held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
@@ -689,7 +689,7 @@ void test_lent_rows_packed_in_prefill_arena() {
   req.pass_rows = 16;
   const auto flat = plan::flatten_resource_plan(m, wr_lent, req, 0, nullptr, &wp, &ap);
   check(wr_lent.held_peak_bytes ==
-            plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes),
+            plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes),
         "lent-in-arena held_peak_bytes matches backend publish sim byte-for-byte");
 }
 

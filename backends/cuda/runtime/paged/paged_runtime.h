@@ -37,19 +37,23 @@ class PagedRuntime {
   PagedRuntime& operator=(const PagedRuntime&) = delete;
   ~PagedRuntime();
 
-  // Load or update the resource object table and step lists from ABI 100 flat structs.
-  // Existing objects keep their fixed VA ranges; oversize objects or workspace throw std::out_of_range.
-  // Refuses to replace lists while StepExecutor::in_pass() is true. Resident pins are acquired (and size deltas
-  // grown) before the lists commit, so a pin failure leaves the previous plan live (M-7); dropped pins and shrink
-  // deltas are retired right after the commit. When `preserve_resident_kv` is true, any resident persistent
-  // kv_exact / recurrent_state object being retired is saved to pinned host backing before its fixed VA is unmapped.
-  void load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv = false,
-                 size_t phase0_pool_ceiling = std::numeric_limits<size_t>::max(),
-                 size_t live_pinned_ceiling = std::numeric_limits<size_t>::max());
+  // Explicit ABI 124 operations (replaces phase-multiplexed load_plan):
+  //   reserve:       early load VA reservation + VMM cost probe (no weight copies, no pool prewarm)
+  //   place:         load-time weight placement + DevicePool VA reservation
+  //   enter_prefill: publish a prefill pass plan (transient arena + optional carried prefill prefix)
+  //   enter_decode:  publish a steady decode plan (graph-fixed slots)
+  //   clear:         drop active plan, pins, and pool scratch
+  void reserve(const flyx_res_layout& layout);
+  void place(const flyx_res_layout& layout, size_t live_pinned_ceiling = std::numeric_limits<size_t>::max());
+  void enter_prefill(const flyx_res_pass_plan& plan, bool preserve_resident_kv = false,
+                     size_t phase0_pool_ceiling = std::numeric_limits<size_t>::max(),
+                     size_t live_pinned_ceiling = std::numeric_limits<size_t>::max());
+  void enter_decode(const flyx_res_pass_plan& plan, bool preserve_resident_kv = false,
+                    size_t live_pinned_ceiling = std::numeric_limits<size_t>::max());
+  void clear();
 
-  // ABI 120: populate plan->out_object_host_pageable (0 = pinned, 1 = pageable, 2 = no host backing) from the live
-  // ObjectTable state. No-op when plan or out_object_host_pageable is null.
-  void fill_live_host_pageable(const flyx_resource_plan* plan) const;
+  // Populate out_tier[0..n_objects) (0 = pinned, 1 = pageable, 2 = no host backing) from live ObjectTable state.
+  void fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const;
 
   // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
   // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.
@@ -217,6 +221,11 @@ class PagedRuntime {
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
 
  private:
+  struct PlanInput;
+  static PlanInput layout_to_input(const flyx_res_layout& lay, uint32_t phase, const char* op);
+  static PlanInput pass_to_input(const flyx_res_pass_plan& p, uint32_t phase, const char* op);
+  void apply_plan(const PlanInput* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
+                  size_t live_pinned_ceiling);
   void probe_vmm_cost();
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
   void ensure_transition_streams();

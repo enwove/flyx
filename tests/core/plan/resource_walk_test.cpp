@@ -980,12 +980,12 @@ int main() {
     req.rows = 128;
     req.pass_rows = 128;
     const auto flat = plan::flatten_resource_plan(m, r, req);
-    const flyx_resource_plan* cp = flat.c_plan();
-    check(cp->struct_size == sizeof(flyx_resource_plan), "flat resource plan struct_size matches");
+    const flyx_res_pass_plan* cp = flat.c_pass();
+    check(cp->struct_size == sizeof(flyx_res_pass_plan), "flat resource plan struct_size matches");
     check(cp->n_objects == m.objects.size(), "flat resource plan carries all objects");
     check(cp->n_steps == m.steps.size(), "flat resource plan carries all steps");
     check(cp->n_pull_before_first == r.pull_before_first.size(), "flat resource plan carries pull_before_first");
-    check(cp->peak_bytes == r.peak_bytes, "flat resource plan carries peak_bytes");
+    check(cp->held_peak_bytes == r.held_peak_bytes, "flat resource plan carries held_peak_bytes");
     check(cp->stream_arena_bytes == r.stream_arena_bytes && cp->stream_arena_bytes > 0,
           "flat resource plan carries stream_arena_bytes");
     check(cp->pull_before_first[0].arena_offset != FLYX_RES_NO_ARENA_OFFSET,
@@ -994,7 +994,7 @@ int main() {
               cp->steps[1].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET &&
               cp->steps[2].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET,
           "flat resource plan stamps workspace_arena_offset onto every workspace step");
-    check(r.held_peak_bytes == plan::simulate_flat_plan_held_peak(*cp, ~0u, vm.granule_bytes),
+    check(r.held_peak_bytes == plan::simulate_flat_plan_held_peak(*cp, flat.is_decode, ~0u, vm.granule_bytes),
           "walk held_peak_bytes matches backend publish sim byte-for-byte");
 
     // Decode / non-arena workspace mode: workspace stays outside the arena and delta-resizes (10->20->30->0 = 2g).
@@ -1431,7 +1431,7 @@ int main() {
             "M3 ABI 110: single-copy resident emits FLYX_RES_HOST_NONE + release_source_on_move=1");
       check(flat.objects[1].host_tier == FLYX_RES_HOST_PINNED && flat.objects[2].host_tier == FLYX_RES_HOST_PAGEABLE,
             "M3 ABI 110: host_tier round-trips pinned and pageable");
-      check(flat.header.host_pageable_peak_bytes == 800, "M3 ABI 110: header carries host_pageable_peak_bytes");
+      check(flat.header.pageable_peak_bytes == 800, "M3 ABI 124: header carries pageable_peak_bytes");
     }
   }
   {
@@ -1495,7 +1495,7 @@ int main() {
     const auto ap = plan::plan_stream_arena(m, wp, wr, aopt);
     const auto flat = plan::flatten_resource_plan(m, wr, dreq, 0, nullptr, &wp, &ap);
     const uint64_t sim_peak =
-        plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes);
+        plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
     check(wr.valid && wr.held_peak_bytes == plan::kLegacyVmmGranuleBytes && sim_peak == wr.held_peak_bytes,
           "S2: decode held_peak_bytes and publish sim count only resident weights (0 phantom lent row granules)");
   }
@@ -1753,7 +1753,7 @@ int main() {
     req.rows = 1;
     req.phase = interfaces::ManifestPhase::decode;
     const auto flat = plan::flatten_resource_plan(m, wr_res, req, 1, nullptr, &wp_res);
-    const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, g);
+    const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, g);
     check(flat.header.n_resident_spans == 2 && sim_peak == 18ull << 20,
           "flattened ABI 115 plan carries 2 resident_spans and simulates exact 18 MiB held peak");
 
@@ -1801,7 +1801,7 @@ int main() {
     req.phase = interfaces::ManifestPhase::decode;
     const auto flat = plan::flatten_resource_plan(m, wr, req, 1ull << 20, nullptr, &wp);
     int sim_step = -1;
-    const uint64_t sim = plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, g, 0, &sim_step);
+    const uint64_t sim = plan::simulate_flat_plan_held_peak(*flat.c_pass(), flat.is_decode, ~0u, g, 0, &sim_step);
     check(sim == wr.held_peak_bytes && sim_step == wr.held_peak_step,
           "decode publish sim leaves out resident drafter K/V and taps too, matching walk byte for byte");
 
@@ -1813,7 +1813,7 @@ int main() {
     req.phase = interfaces::ManifestPhase::prefill;
     const auto pflat = plan::flatten_resource_plan(m, pwr, req, 1ull << 20, nullptr, &wp);
     check(pwr.valid && pwr.held_peak_bytes > wr.held_peak_bytes &&
-              plan::simulate_flat_plan_held_peak(*pflat.c_plan(), ~0u, g) == pwr.held_peak_bytes,
+              plan::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, g) == pwr.held_peak_bytes,
           "a prefill plan holds the drafter K/V, state, rows and tap and still matches its sim");
     check(plan::lives_in_decode_seq_allocation(ObjectKind::kv_exact, OwnerKind::model) &&
               plan::lives_in_decode_seq_allocation(ObjectKind::recurrent_state, OwnerKind::layer) &&

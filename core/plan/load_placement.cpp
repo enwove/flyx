@@ -12,15 +12,14 @@ using interfaces::OwnerKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 
-void set_load_reservation(flyx_resource_plan& result, const LoadReservation* hand, uint64_t decode_estimate) {
-  result.phase = 2u;
+void set_load_reservation(flyx_res_layout& result, const LoadReservation* hand, uint64_t decode_estimate) {
   // The shared VA range covers both streaming and packed residents. Reserving VA does not map device pages.
   if (hand) {
-    result.host_peak_bytes = hand->host_peak_bytes;
-    result.stream_arena_bytes =
-        std::max({result.stream_arena_bytes, hand->stream_arena_bytes, hand->held_peak_bytes, decode_estimate});
+    result.pinned_peak_bytes = hand->host_peak_bytes;
+    result.device_pool_va_bytes =
+        std::max({result.device_pool_va_bytes, hand->stream_arena_bytes, hand->held_peak_bytes, decode_estimate});
   } else {
-    result.stream_arena_bytes = std::max(result.stream_arena_bytes, decode_estimate);
+    result.device_pool_va_bytes = std::max(result.device_pool_va_bytes, decode_estimate);
   }
 }
 

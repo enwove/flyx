@@ -223,7 +223,11 @@ int main(int argc, char** argv) {
   }
   flyx_backend_api delegated = *backend;
   delegated.name = "test_gpu";
-  delegated.set_resource_plan = nullptr;
+  delegated.reserve_resources = nullptr;
+  delegated.place_weights = nullptr;
+  delegated.enter_prefill = nullptr;
+  delegated.enter_decode = nullptr;
+  delegated.clear_resources = nullptr;
   delegated.open = refuse_dflash;
   delegated.last_error = [] { return "Not enough VRAM for DFlash2"; };
   flyx_test_delegate(&delegated);

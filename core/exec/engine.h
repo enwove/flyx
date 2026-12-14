@@ -587,7 +587,7 @@ class Engine {
       std::string* err = nullptr, int64_t pos_begin = 0, int request_rows = 0, uint64_t session_id = 0,
       std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr, int64_t session_capacity = 0);
   bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr,
-                                    bool seed_only = false, uint64_t session_id = 0,
+                                    uint64_t session_id = 0,
                                     std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
                                     int64_t session_capacity = 0);
   bool ensure_decode_resource_plan(std::string* err = nullptr, const Session* session = nullptr);

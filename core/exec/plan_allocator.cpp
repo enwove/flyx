@@ -328,6 +328,11 @@ void PlanAllocator::seed_bound_weights(const interfaces::ResourceManifest& manif
   }
 }
 
+void PlanAllocator::seed_last_decode_keys(const std::unordered_set<uint64_t>& resident_keys) {
+  last_decode_resident_keys_ = resident_keys;
+  last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
+}
+
 void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st) const {
   st->active_phase = active_phase_;
   st->active_kv_indexed = active_kv_indexed_;
@@ -399,7 +404,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   out.layout_hash = p.layout_hash;
   out.shape = req.shape();
 
-  // Backend without set_resource_plan: a logical no-op (nothing is bound, so nothing becomes known).
+  // Backend without ABI 124 resource-plan hooks: a logical no-op (nothing is bound, so nothing becomes known).
   if (!req.api || !req.bmodel || !flyx_backend_has_resource_plan(req.api)) {
     out.ok = true;
     out.already_active = true;
@@ -408,7 +413,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
 
   // Query live prefill budgets once up front so carried_prefill_bytes enters both CompileKey and stream_arena
   // packing without calling budget_for_shape twice (decode rounds never query on the fast path).
-  const bool prefetch_budget = (!req.seed_only && p.phase == 0 && req.budget_for_shape);
+  const bool prefetch_budget = (p.phase == 0 && req.budget_for_shape);
   std::optional<plan::PrefillBudgets> prefetched_budget;
   if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
   const uint64_t carried_bytes = (p.phase == 0 && prefetched_budget) ? prefetched_budget->carried_prefill_bytes : 0;
@@ -419,7 +424,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
   // A prefill pass's budgets move with other sessions between passes: its bound peaks are checked again (one query a
   // pass). A decode round's never are: the steady fast path makes no query.
-  if (!req.seed_only && matches_active(ckey)) {
+  if (matches_active(ckey)) {
     if (active_recheck_ &&
         !check_live_budget(req, req.shape(), active_peaks_, &out, nullptr,
                            prefetch_budget ? &prefetched_budget : nullptr))
@@ -595,9 +600,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
 
   // Check the walk about to be bound against this pass's live budgets (they move with other sessions), whoever chose
   // it: a cached, reused, projected or re-tiered walk alike, and the planner's own too (its verdict excuses nothing).
-  // A seed moves nothing.
   uint64_t live_device_budget = 0;
-  if (!req.seed_only && entry->recheck_peaks &&
+  if (entry->recheck_peaks &&
       !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget,
                          prefetch_budget ? &prefetched_budget : nullptr)) {
     return out;
@@ -606,32 +610,27 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // Everything the commit needs is allocated before the backend is called, so a successful call commits without
   // throwing; a failed or throwing call leaves the state unknown (the guard), never the previous phase.
   std::shared_ptr<const plan::ActiveWeightLayout> next_weights =
-      req.seed_only ? nullptr : restrict_weights(entry->weights, entry->flat, req.active_classes_mask);
-  std::vector<plan::LayerResidency2D> next_layers;
-  std::unordered_set<uint64_t> next_pinned;
-  std::unordered_set<uint64_t> next_pageable;
+      restrict_weights(entry->weights, entry->flat, req.active_classes_mask);
+  std::vector<plan::LayerResidency2D> next_layers = p.layers;
+  std::unordered_set<uint64_t> next_pinned = session_pinned_keys_;
+  std::unordered_set<uint64_t> next_pageable = host_pageable_keys_;
   bool inputs_changed = false;
-  if (!req.seed_only) {
-    next_layers = p.layers;
-    next_pinned = session_pinned_keys_;
-    next_pageable = host_pageable_keys_;
-    for (uint64_t k : entry->host_read_keys) {
-      inputs_changed |= next_pinned.insert(k).second;
-      if (has_fixed_host_tiers_) inputs_changed |= next_pageable.erase(k) > 0;
-    }
-    for (uint64_t k : entry->pageable_host_keys) {
-      inputs_changed |= next_pinned.erase(k) > 0;
-      if (has_fixed_host_tiers_) inputs_changed |= next_pageable.insert(k).second;
-    }
+  for (uint64_t k : entry->host_read_keys) {
+    inputs_changed |= next_pinned.insert(k).second;
+    if (has_fixed_host_tiers_) inputs_changed |= next_pageable.erase(k) > 0;
   }
-  plan::WalkResult next_peaks = req.seed_only ? plan::WalkResult{} : entry->peaks;  // scalars: no allocation
-  const bool sets_last_decode = req.seed_only || p.phase == 1;
+  for (uint64_t k : entry->pageable_host_keys) {
+    inputs_changed |= next_pinned.erase(k) > 0;
+    if (has_fixed_host_tiers_) inputs_changed |= next_pageable.insert(k).second;
+  }
+  plan::WalkResult next_peaks = entry->peaks;  // scalars: no allocation
+  const bool sets_last_decode = (p.phase == 1);
   std::unordered_set<uint64_t> next_last_decode;
   if (sets_last_decode) next_last_decode = p.resident_keys;
   out.host_read_keys = entry->host_read_keys;
 
   uint32_t out_mask = req.active_classes_mask;
-  flyx_resource_plan cplan = *entry->flat.c_plan();
+  flyx_res_pass_plan cplan = *entry->flat.c_pass();
   cplan.session_id = mr.session_id;
   cplan.out_active_classes_mask = &out_mask;
   uint64_t dev_budget = live_device_budget;
@@ -640,14 +639,13 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
                                   : req.device_budget_ceiling_bytes;
   }
   cplan.device_budget_bytes = dev_budget;
-  std::vector<uint8_t> live_host_pageable;
-  if (!req.seed_only && cplan.n_objects > 0) {
-    live_host_pageable.assign(cplan.n_objects, uint8_t(0xFFu));
-    cplan.out_object_host_pageable = live_host_pageable.data();
+  std::vector<uint8_t> live_host_tier;
+  if (cplan.n_objects > 0) {
+    live_host_tier.assign(cplan.n_objects, uint8_t(0xFFu));
+    cplan.out_object_host_tier = live_host_tier.data();
   } else {
-    cplan.out_object_host_pageable = nullptr;
+    cplan.out_object_host_tier = nullptr;
   }
-  if (req.seed_only) cplan.phase = 4u;
 
   struct InvalidateUnlessCommitted {
     PlanAllocator* allocator;
@@ -656,18 +654,21 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       if (!committed) allocator->invalidate();
     }
   } guard{this};
-  if (req.api->set_resource_plan(req.bmodel, &cplan) != 0) {
+  const int rc = (p.phase == 1) ? req.api->enter_decode(req.bmodel, &cplan)
+                                : req.api->enter_prefill(req.bmodel, &cplan);
+  if (rc != 0) {
     out.failure = PrepareFailure::backend_unknown;
-    const char* berr = req.api->last_error ? req.api->last_error() : "set_resource_plan failed";
-    out.error = std::string("PlanAllocator::prepare set_resource_plan failed: ") + (berr ? berr : "unknown error");
+    const char* op = (p.phase == 1) ? "enter_decode" : "enter_prefill";
+    const char* berr = req.api->last_error ? req.api->last_error() : "resource publish failed";
+    out.error = std::string("PlanAllocator::prepare ") + op + " failed: " + (berr ? berr : "unknown error");
     return out;
   }
 
   // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)
   // whenever the backend reports them (mock backends leave sentinel 0xFF and keep intent-based updates above).
-  if (!req.seed_only && !live_host_pageable.empty()) {
+  if (!live_host_tier.empty()) {
     bool reported_any = false;
-    for (uint8_t v : live_host_pageable) {
+    for (uint8_t v : live_host_tier) {
       if (v != uint8_t(0xFFu)) {
         reported_any = true;
         break;
@@ -677,7 +678,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       next_pinned = session_pinned_keys_;
       next_pageable = host_pageable_keys_;
       for (uint32_t i = 0; i < cplan.n_objects; ++i) {
-        const uint8_t live = live_host_pageable[i];
+        const uint8_t live = live_host_tier[i];
         if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
         const flyx_res_object& fo = entry->flat.objects[i];
         if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
@@ -699,27 +700,25 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     last_decode_resident_keys_.swap(next_last_decode);
     last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
   }
-  if (!req.seed_only) {
-    session_pinned_keys_.swap(next_pinned);
-    host_pageable_keys_.swap(next_pageable);
-    if (inputs_changed) mark_inputs_changed();
-    // The backend's own active classes bound what is known.
-    if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
-    active_valid_ = true;
-    active_key_ = ckey;
-    if (entry->pos_invariant) active_key_.pos_begin = kAnyPos;
-    // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
-    // same request again would bind the same tiers, so the bound key carries the post-publish version.
-    active_key_.inputs_version = inputs_version_;
-    active_phase_ = p.phase;
-    if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
-    active_layout_hash_ = entry->layout_hash;
-    active_recheck_ = p.phase == 0;
-    active_peaks_ = std::move(next_peaks);
-    active_layers_.swap(next_layers);
-    active_weights_ = std::move(next_weights);
-    ++epoch_;
-  }
+  session_pinned_keys_.swap(next_pinned);
+  host_pageable_keys_.swap(next_pageable);
+  if (inputs_changed) mark_inputs_changed();
+  // The backend's own active classes bound what is known.
+  if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
+  active_valid_ = true;
+  active_key_ = ckey;
+  if (entry->pos_invariant) active_key_.pos_begin = kAnyPos;
+  // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
+  // same request again would bind the same tiers, so the bound key carries the post-publish version.
+  active_key_.inputs_version = inputs_version_;
+  active_phase_ = p.phase;
+  if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
+  active_layout_hash_ = entry->layout_hash;
+  active_recheck_ = p.phase == 0;
+  active_peaks_ = std::move(next_peaks);
+  active_layers_.swap(next_layers);
+  active_weights_ = std::move(next_weights);
+  ++epoch_;
   guard.committed = true;
   out.out_active_classes_mask = out_mask;
   out.ok = true;

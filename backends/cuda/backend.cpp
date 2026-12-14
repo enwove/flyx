@@ -2175,45 +2175,180 @@ static void drain_model_weight_streams(flyx_bmodel* m) {
   }
 }
 
-static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
-  if (!m) return fail("set_resource_plan: null model");
+static size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
+  uint64_t pin_use = 0, pin_cap = 0;
+  if (host_pinned(&pin_use, &pin_cap) != 0 || pin_cap == 0) return std::numeric_limits<size_t>::max();
+  const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
+  // Reserve 256 MiB below live OS pinned headroom for stage_ring / bounce allocations outside host_pool_
+  // so retiring single-copy weights spill cleanly to PageablePool instead of tripping WDDM pinned OOM.
+  const uint64_t pin_margin = uint64_t(256) << 20;
+  const uint64_t pin_room = pin_cap > pin_use + pin_margin ? (pin_cap - pin_use - pin_margin) : 0;
+  const size_t cur_host_created = m->paged->host_pool().created_bytes() +
+                                  m->paged->executor().stage_ring_bytes() +
+                                  m->paged->transfer_engine().transient_bounce_bytes();
+  const size_t pool_ceiling =
+      cur_host_created > std::numeric_limits<size_t>::max() - size_t(pin_room)
+          ? std::numeric_limits<size_t>::max()
+          : (cur_host_created + size_t(pin_room));
+  return (pool_ceiling / gran) * gran;
+}
+
+static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
+                                 std::vector<flyx_res_object>* probed_objects,
+                                 std::vector<flyx_res_piece>* probed_resident_spans,
+                                 flyx_res_layout* effective) {
+  *effective = layout;
+  if (!layout.objects || layout.n_objects == 0) return false;
+  probed_objects->assign(layout.objects, layout.objects + layout.n_objects);
+  paged::probe_packed_weight_bytes(m, probed_objects);
+  effective->objects = probed_objects->data();
+  std::unordered_map<int32_t, uint64_t> shrunk_bytes;
+  for (uint32_t i = 0; i < layout.n_objects; ++i) {
+    if ((*probed_objects)[i].bytes < layout.objects[i].bytes) {
+      shrunk_bytes.emplace((*probed_objects)[i].id, (*probed_objects)[i].bytes);
+    }
+  }
+  if (!shrunk_bytes.empty() && layout.resident_spans && layout.n_resident_spans > 0) {
+    probed_resident_spans->assign(layout.resident_spans, layout.resident_spans + layout.n_resident_spans);
+    for (flyx_res_piece& fp : *probed_resident_spans) {
+      const auto it = shrunk_bytes.find(fp.object);
+      if (it == shrunk_bytes.end()) continue;
+      const uint64_t new_b = it->second;
+      if (fp.offset >= new_b) {
+        fp.offset = 0;
+        fp.bytes = 0;
+      } else if (fp.bytes > new_b - fp.offset) {
+        fp.bytes = new_b - fp.offset;
+      }
+    }
+    effective->resident_spans = probed_resident_spans->data();
+  }
+  return true;
+}
+
+static int clear_resources(flyx_bmodel* m) {
+  if (!m) return fail("clear_resources: null model");
   if (device_lost()) return fail_device_lost();
-  if (!vmm_supported()) return fail("set_resource_plan: CUDA VMM is not supported on this device");
+  if (!vmm_supported()) return fail("clear_resources: CUDA VMM is not supported on this device");
   try {
     std::unique_lock<std::shared_mutex> residency(m->residency_mu);
     std::lock_guard<std::mutex> lock(m->prefill_mu);
-    if (!plan) {
-      if (auto* pool = m->cpu_workers()) pool->quiesce();
-      if (paged::has_paged_weights(m)) drain_model_weight_streams(m);
-      if (m->paged) m->paged->load_plan(nullptr);
-      paged::on_paged_plan_cleared(m);
-      return 0;
+    if (auto* pool = m->cpu_workers()) pool->quiesce();
+    if (paged::has_paged_weights(m)) drain_model_weight_streams(m);
+    if (m->paged) m->paged->clear();
+    paged::on_paged_plan_cleared(m);
+    return 0;
+  } catch (const std::exception& e) {
+    return fail_exception(e, "clear_resources: ");
+  }
+}
+
+static int reserve_resources(flyx_bmodel* m, const flyx_res_layout* layout) {
+  if (!m) return fail("reserve_resources: null model");
+  if (!layout) return fail("reserve_resources: null layout");
+  if (device_lost()) return fail_device_lost();
+  if (!vmm_supported()) return fail("reserve_resources: CUDA VMM is not supported on this device");
+  try {
+    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    paged::ensure_runtime(m);
+    if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 3u) {
+      drain_model_weight_streams(m);
     }
-    // ABI 114: the core's reads of the file for this call's packing of deferred experts (phase 2's alone), gone
-    // with it, refused or thrown: bind_weights' packer, the only reader, is a local of the migration inside it.
+    const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
+    std::vector<flyx_res_object> probed_objects;
+    std::vector<flyx_res_piece> probed_resident_spans;
+    flyx_res_layout effective{};
+    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &effective);
+    m->paged->reserve(effective);
+    const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
+    if (arena_va_before != 0 && arena_va_after != arena_va_before) {
+      throw std::logic_error("reserve_resources: fixed DevicePool VA unexpectedly relocated");
+    }
+    if (layout->out_object_bytes && !probed_objects.empty()) {
+      for (uint32_t i = 0; i < layout->n_objects; ++i) layout->out_object_bytes[i] = probed_objects[i].bytes;
+    }
+    if (layout->out_active_classes_mask) *layout->out_active_classes_mask = m->paged->active_classes_mask();
+    return 0;
+  } catch (const std::exception& e) {
+    if (m && m->paged && !paged::has_paged_weights(m)) {
+      m->paged->clear();
+      paged::on_paged_plan_cleared(m);
+    }
+    return fail_exception(e, "reserve_resources: ");
+  }
+}
+
+static int place_weights(flyx_bmodel* m, const flyx_res_layout* layout) {
+  if (!m) return fail("place_weights: null model");
+  if (!layout) return fail("place_weights: null layout");
+  if (device_lost()) return fail_device_lost();
+  if (!vmm_supported()) return fail("place_weights: CUDA VMM is not supported on this device");
+  try {
+    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    // ABI 114: core's reader for deferred expert packing, scoped strictly to this call.
     struct PackReads {
       flyx_bmodel* m;
       ~PackReads() { m->file_reads = nullptr; }
     } pack_reads{m};
-    m->file_reads = plan->phase == 2u ? plan->file_reads : nullptr;
+    m->file_reads = layout->file_reads;
     paged::ensure_runtime(m);
-    if (plan->phase == 4u) {
-      m->paged->load_plan(plan, false);
-      if (plan->out_active_classes_mask) {
-        *plan->out_active_classes_mask = m->paged->active_classes_mask();
-      }
-      return 0;
+    if (paged::has_paged_weights(m) && m->paged->has_plan() && m->paged->plan_phase() != 2u) {
+      drain_model_weight_streams(m);
     }
+    try {
+      paged::prepare_cpu_cold_experts(m, layout->objects, layout->n_objects, layout->n_cold_splits, "place_weights");
+    } catch (const std::exception& e) {
+      return fail_exception(e, "place_weights: ");
+    }
+    if (auto* pool = m->cpu_workers()) pool->quiesce();
+    const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
+    std::vector<flyx_res_object> probed_objects;
+    std::vector<flyx_res_piece> probed_resident_spans;
+    flyx_res_layout effective{};
+    probe_layout_objects(m, *layout, &probed_objects, &probed_resident_spans, &effective);
+    m->paged->place(effective);
+    const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
+    if (arena_va_before != 0 && arena_va_after != arena_va_before) {
+      throw std::logic_error("place_weights: fixed DevicePool VA unexpectedly relocated");
+    }
+    paged::bind_active_class_objects(m, effective.cold_splits, effective.n_cold_splits);
+    m->paged->fill_live_host_tier(effective.objects, effective.n_objects, effective.out_object_host_tier);
+    if (layout->out_object_bytes && !probed_objects.empty()) {
+      for (uint32_t i = 0; i < layout->n_objects; ++i) layout->out_object_bytes[i] = probed_objects[i].bytes;
+    }
+    if (layout->out_active_classes_mask) *layout->out_active_classes_mask = m->paged->active_classes_mask();
+    return 0;
+  } catch (const std::exception& e) {
+    if (m && m->paged && !paged::has_paged_weights(m)) {
+      m->paged->clear();
+      paged::on_paged_plan_cleared(m);
+    }
+    return fail_exception(e, "place_weights: ");
+  }
+}
+
+static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool is_decode) {
+  const char* op = is_decode ? "enter_decode" : "enter_prefill";
+  const uint32_t phase = is_decode ? 1u : 0u;
+  if (!m) return fail(std::string(op) + ": null model");
+  if (!plan) return fail(std::string(op) + ": null pass plan");
+  if (device_lost()) return fail_device_lost();
+  if (!vmm_supported()) return fail(std::string(op) + ": CUDA VMM is not supported on this device");
+  try {
+    std::unique_lock<std::shared_mutex> residency(m->residency_mu);
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    paged::ensure_runtime(m);
     const auto pub_t0 = std::chrono::steady_clock::now();
     // Drain only the streams on this model that can access migrating weight objects, and only when the resident
     // pin set or bound weight base pointers actually change (B3: never cudaDeviceSynchronize).
     if (paged::has_paged_weights(m) &&
-        (paged::plan_changes_paged_weights(m, plan) ||
-         (m->paged->has_plan() && m->paged->plan_phase() != plan->phase))) {
+        (paged::plan_changes_paged_weights(m, plan, phase) ||
+         (m->paged->has_plan() && m->paged->plan_phase() != phase))) {
       drain_model_weight_streams(m);
     }
-    if (m->prefill_ev && (plan->phase == 0u || plan->phase == 1u) && m->paged->has_plan() &&
-        m->paged->plan_phase() != plan->phase) {
+    if (m->prefill_ev && m->paged->has_plan() && m->paged->plan_phase() != phase) {
       CK(cudaEventSynchronize(m->prefill_ev));
     }
     const auto pub_t1 = std::chrono::steady_clock::now();
@@ -2228,74 +2363,17 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         preserve_resident_kv = true;
       }
     }
-    // A plan handing cold experts to the CPU is checked, and the CPU workers started, before load_plan changes
-    // anything bound; refused here, the bound plan stays as it was (no clearing as in the catch below).
-    if (plan->phase != 3u) {
-      try {
-        paged::prepare_cpu_cold_experts(m, plan);
-      } catch (const std::exception& e) {
-        return fail_exception(e, "set_resource_plan: ");
-      }
-      // Keep HybridPool workers asleep across publish, prefill (phase 0), load (phase 2), and mapped-only decode;
-      // only phase-1 decode plans that bind CPU cold experts resume them after binding completes.
-      if (auto* pool = m->cpu_workers()) pool->quiesce();
+    try {
+      paged::prepare_cpu_cold_experts(m, plan->objects, plan->n_objects, plan->n_cold_splits, op);
+    } catch (const std::exception& e) {
+      return fail_exception(e, std::string(op) + ": ");
     }
-    // The pageable expert stage goes before the plan maps: its budget counted these bytes as its own to place (the
-    // paged pool's, memory()), and a decode plan's bind sizes the stage again for its own rounds.
-    if (plan->phase == 0u || plan->phase == 1u) paged::release_pageable_stage(m);
+    if (auto* pool = m->cpu_workers()) pool->quiesce();
+    paged::release_pageable_stage(m);
     const paged::VmmStats vmm_before = m->paged->load_vmm_stats();
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
-    std::vector<flyx_res_object> probed_objects;
-    std::vector<flyx_res_piece> probed_pieces;
-    std::vector<flyx_res_piece> probed_pull_before;
-    std::vector<flyx_res_piece> probed_stage_before;
-    std::vector<flyx_res_piece> probed_resident_spans;
-    flyx_resource_plan effective_plan = *plan;
-    if ((plan->phase == 2u || plan->phase == 3u) && plan->objects && plan->n_objects > 0) {
-      probed_objects.assign(plan->objects, plan->objects + plan->n_objects);
-      paged::probe_packed_weight_bytes(m, &probed_objects);
-      effective_plan.objects = probed_objects.data();
-      std::unordered_map<int32_t, uint64_t> shrunk_bytes;
-      for (uint32_t i = 0; i < plan->n_objects; ++i) {
-        if (probed_objects[i].bytes < plan->objects[i].bytes) {
-          shrunk_bytes.emplace(probed_objects[i].id, probed_objects[i].bytes);
-        }
-      }
-      if (!shrunk_bytes.empty()) {
-        // Only clamp pieces when probe shrank an object's VA below the pre-probe estimate (e.g., Q8_0/Q4_K
-        // drafter weights). Never expand piece bytes inside an already-packed stream_arena layout.
-        auto clamp_pieces = [&](const flyx_res_piece* src, uint32_t n, std::vector<flyx_res_piece>& dst,
-                                const flyx_res_piece*& out_ptr) {
-          if (!src || n == 0) return;
-          dst.assign(src, src + n);
-          for (flyx_res_piece& fp : dst) {
-            const auto it = shrunk_bytes.find(fp.object);
-            if (it == shrunk_bytes.end()) continue;
-            const uint64_t new_b = it->second;
-            if (fp.offset >= new_b) {
-              fp.offset = 0;
-              fp.bytes = 0;
-            } else if (fp.bytes > new_b - fp.offset) {
-              fp.bytes = new_b - fp.offset;
-            }
-          }
-          out_ptr = dst.data();
-        };
-        clamp_pieces(plan->pieces, plan->n_pieces, probed_pieces, effective_plan.pieces);
-        clamp_pieces(plan->pull_before_first, plan->n_pull_before_first, probed_pull_before,
-                     effective_plan.pull_before_first);
-        clamp_pieces(plan->stage_before_first, plan->n_stage_before_first, probed_stage_before,
-                     effective_plan.stage_before_first);
-        clamp_pieces(plan->resident_spans, plan->n_resident_spans, probed_resident_spans,
-                     effective_plan.resident_spans);
-      }
-    }
-    // On prefill (phase 0), bound speculative decode high-zone retention to live VRAM headroom so wide prefill passes
-    // that intentionally shed resident experts stay within WDDM VRAM limits. When ABI 123 carried_prefill_bytes > 0,
-    // carried prefill row buffers live inside stream_arena [0, carried_prefill_bytes) — 0 external carried VRAM needed!
     size_t phase0_pool_ceiling = std::numeric_limits<size_t>::max();
-    size_t phase0_need_outside = 0;
-    if (plan->phase == 0u && plan->rows > 0) {
+    if (!is_decode && plan->rows > 0) {
       const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
       size_t extra_carried_ws = 0;
       const bool carried_in_arena = (plan->carried_prefill_bytes > 0);
@@ -2309,16 +2387,13 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
           lm = prefill_layout(m, pass_r, plan->sub_rows, lm);
         }
         const size_t carried_ws = (prefill_carried_bytes(m, pass_r, lm, nullptr) + gran - 1) / gran * gran;
-        // m->prefill_mu is already held by set_resource_plan above.
         size_t reusable_carried = 0;
-        {
-          const size_t owned = m->owned_prefill_bytes.load(std::memory_order_relaxed);
-          const bool want_lm = (lm.sub_rows > 0);
-          if (owned > 0) {
-            reusable_carried = owned;
-          } else if (pass_r <= m->prefill_rows && want_lm == m->prefill_lm_active) {
-            reusable_carried = m->prefill_bytes;
-          }
+        const size_t owned = m->owned_prefill_bytes.load(std::memory_order_relaxed);
+        const bool want_lm = (lm.sub_rows > 0);
+        if (owned > 0) {
+          reusable_carried = owned;
+        } else if (pass_r <= m->prefill_rows && want_lm == m->prefill_lm_active) {
+          reusable_carried = m->prefill_bytes;
         }
         extra_carried_ws = carried_ws > reusable_carried ? (carried_ws - reusable_carried) : 0;
       }
@@ -2327,10 +2402,9 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         size_t reserve = device_reserve_floor();
         if (m->opt.wddm_budget || m->skeleton_mode || !m->opt.layer_residency.empty() || m->paged)
           reserve = wddm_budget_reserve(fr_before, reserve);
-        // Match core's paged_prefill_device_reserve floor (max(384 MiB, 2.5% of total VRAM) on paged GPUs).
         const size_t core_res_floor = (std::max<size_t>(size_t(384) << 20, tot_before / 40) + gran - 1) / gran * gran;
         reserve = std::max(reserve, core_res_floor);
-        phase0_need_outside = reserve + extra_carried_ws + (carried_in_arena ? size_t(0) : (size_t(256) << 20));
+        const size_t phase0_need_outside = reserve + extra_carried_ws + (carried_in_arena ? size_t(0) : (size_t(256) << 20));
         const size_t cur_created = m->paged->device_pool().created_bytes();
         const size_t ext_dev = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
                                m->prefill_vmm_bytes.load(std::memory_order_relaxed) +
@@ -2340,65 +2414,38 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
             (fr_before + cur_plan_pool > phase0_need_outside) ? (fr_before + cur_plan_pool - phase0_need_outside) : 0;
       }
     }
-    if (plan->phase == 0u && plan->device_budget_bytes > 0) {
+    if (!is_decode && plan->device_budget_bytes > 0) {
       const size_t core_cap =
           size_t(std::min<uint64_t>(plan->device_budget_bytes, std::numeric_limits<size_t>::max()));
       phase0_pool_ceiling = std::min(phase0_pool_ceiling, core_cap);
     }
-    size_t live_pinned_ceiling = std::numeric_limits<size_t>::max();
-    if (plan->phase == 0u || plan->phase == 1u) {
-      uint64_t pin_use = 0, pin_cap = 0;
-      if (host_pinned(&pin_use, &pin_cap) == 0 && pin_cap > 0) {
-        const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
-        // Reserve 256 MiB below live OS pinned headroom for stage_ring / bounce allocations outside host_pool_
-        // so retiring single-copy weights spill cleanly to PageablePool instead of tripping WDDM pinned OOM.
-        // Include live stage_ring and transient bounce bytes (matching memory()'s paged_pinned) so reusable
-        // pinned allocations are not double-subtracted against core's prefill_budgets.pinned_bytes.
-        const uint64_t pin_margin = uint64_t(256) << 20;
-        const uint64_t pin_room = pin_cap > pin_use + pin_margin ? (pin_cap - pin_use - pin_margin) : 0;
-        const size_t cur_host_created = m->paged->host_pool().created_bytes() +
-                                        m->paged->executor().stage_ring_bytes() +
-                                        m->paged->transfer_engine().transient_bounce_bytes();
-        const size_t pool_ceiling =
-            cur_host_created > std::numeric_limits<size_t>::max() - size_t(pin_room)
-                ? std::numeric_limits<size_t>::max()
-                : (cur_host_created + size_t(pin_room));
-        live_pinned_ceiling = (pool_ceiling / gran) * gran;
-      }
+    const size_t live_pinned_ceiling = compute_live_pinned_ceiling(m);
+    if (is_decode) {
+      m->paged->enter_decode(*plan, preserve_resident_kv, live_pinned_ceiling);
+    } else {
+      m->paged->enter_prefill(*plan, preserve_resident_kv, phase0_pool_ceiling, live_pinned_ceiling);
     }
-    m->paged->load_plan(&effective_plan, preserve_resident_kv, phase0_pool_ceiling, live_pinned_ceiling);
     const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {
-      throw std::logic_error("set_resource_plan: fixed DevicePool VA unexpectedly relocated");
+      throw std::logic_error(std::string(op) + ": fixed DevicePool VA unexpectedly relocated");
     }
     const paged::VmmStats vmm_after = m->paged->load_vmm_stats();
     const auto pub_t2 = std::chrono::steady_clock::now();
-    if (plan->phase != 3u) {
-      paged::bind_active_class_objects(m, &effective_plan);
-      if (plan->phase == 1u && m->paged_any_cpu_decode) {
-        if (auto* pool = m->cpu_workers()) pool->resume();
-      }
+    paged::bind_active_class_objects(m, plan->cold_splits, plan->n_cold_splits);
+    if (is_decode && m->paged_any_cpu_decode) {
+      if (auto* pool = m->cpu_workers()) pool->resume();
     }
-    m->paged->fill_live_host_pageable(&effective_plan);
-    if (plan->out_object_bytes && !probed_objects.empty()) {
-      for (uint32_t i = 0; i < plan->n_objects; ++i) {
-        plan->out_object_bytes[i] = probed_objects[i].bytes;
-      }
-    }
+    m->paged->fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);
     const auto pub_t3 = std::chrono::steady_clock::now();
-    if (plan->out_active_classes_mask) {
-      *plan->out_active_classes_mask = m->paged->active_classes_mask();
-    }
-    // In decode (phase 1), take the pageable expert stage directly from DevicePool (no trim-before-borrow churn).
-    // In prefill (phase 0), only trim idle pages if carried prefill buffers still allocate outside DevicePool.
-    if (plan->phase == 1u && m->paged) {
+    if (plan->out_active_classes_mask) *plan->out_active_classes_mask = m->paged->active_classes_mask();
+    if (is_decode && m->paged) {
       paged::take_pageable_stage(m);
-    } else if (plan->phase == 0u && plan->carried_prefill_bytes == 0 && m->paged &&
+    } else if (!is_decode && plan->carried_prefill_bytes == 0 && m->paged &&
                m->paged->device_pool().free_bytes() > 0) {
       m->paged->device_pool().trim(0);
     }
     const auto pub_t4 = std::chrono::steady_clock::now();
-    if (m->verbose && (plan->phase == 0u || plan->phase == 1u)) {
+    if (m->verbose) {
       const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
       const uint64_t map_g = vmm_after.map_granules - vmm_before.map_granules;
       const uint64_t unmap_g = vmm_after.unmap_granules - vmm_before.unmap_granules;
@@ -2414,7 +2461,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
                    "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f rel=%.2f | "
                    "lay=%.1f hz=%zu(%.0fM) ret=%zu/%.1f reloc=%zu(%.0fM)/%.1f stepC=%zu(%.0fM)/%.1f "
                    "retier=%.1f swb=%.1f] bind=%.2f trim=%.2f)\n",
-                   plan->phase, ms(pub_t0, pub_t4), ms(pub_t0, pub_t1), ms(pub_t1, pub_t2),
+                   phase, ms(pub_t0, pub_t4), ms(pub_t0, pub_t1), ms(pub_t1, pub_t2),
                    (unsigned long long)map_g, map_ms, (unsigned long long)unmap_g, unmap_ms,
                    (unsigned long long)acc_g, acc_ms, create_ms, release_ms,
                    ld.layout_ms, ld.high_zone_surviving_count,
@@ -2428,11 +2475,19 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     return 0;
   } catch (const std::exception& e) {
     if (m && m->paged && !paged::has_paged_weights(m)) {
-      m->paged->load_plan(nullptr);
+      m->paged->clear();
       paged::on_paged_plan_cleared(m);
     }
-    return fail_exception(e, "set_resource_plan: ");
+    return fail_exception(e, std::string(op) + ": ");
   }
+}
+
+static int enter_prefill(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+  return enter_pass_plan(m, plan, /*is_decode=*/false);
+}
+
+static int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+  return enter_pass_plan(m, plan, /*is_decode=*/true);
 }
 
 int measure_layer_move(flyx_bmodel* m, uint32_t /*layer*/, flyx_layer_residency_cost* cost) {
@@ -2581,7 +2636,11 @@ const flyx_backend_api kApi = {
     expert_prefill_copy,
     startup_measure_clocked_stages,
     expert_move_room,
-    set_resource_plan,
+    reserve_resources,
+    place_weights,
+    enter_prefill,
+    enter_decode,
+    clear_resources,
     nullptr,
     prefill_carried_workspace,
     last_pass_telemetry,

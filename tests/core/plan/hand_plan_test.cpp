@@ -520,7 +520,7 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
             "pageable ring-2 walk stages and prices its pulls");
       const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
       const uint64_t sim_peak =
-          plan::simulate_flat_plan_held_peak(*pflat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes);
+          plan::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
       check(pwr.held_peak_bytes == sim_peak,
             "synthetic ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
       std::string fit_err;
@@ -569,7 +569,7 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         check(pwr.valid, "pageable ring-2 walk is valid on the real manifest");
         const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
         const uint64_t sim_peak =
-            plan::simulate_flat_plan_held_peak(*pflat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes);
+            plan::simulate_flat_plan_held_peak(*pflat.c_pass(), pflat.is_decode, ~0u, plan::kLegacyVmmGranuleBytes);
         check(pwr.held_peak_bytes == sim_peak,
               "real ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable (all pageable): logical peak %llu B (step %d), "

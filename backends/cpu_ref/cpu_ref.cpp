@@ -3879,59 +3879,100 @@ int opened_placement(flyx_bmodel* bm, flyx_opened_placement* out) {
   return 0;
 }
 
-int set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+int clear_resources(flyx_bmodel* bm) {
   auto* m = reinterpret_cast<RefModel*>(bm);
-  if (!m) return fail("set_resource_plan: null model");
-  if (!plan) {
-    m->resource_plan_active = false;
-    m->resource_plan_phase = 0;
-    m->resource_plan_objects = 0;
-    m->resource_plan_steps = 0;
-    return 0;
-  }
-  if (plan->struct_size < sizeof(flyx_resource_plan)) {
-    return fail("set_resource_plan: struct_size mismatch");
-  }
-  if (plan->n_objects > 0 && !plan->objects) return fail("set_resource_plan: null objects array");
-  if (plan->n_steps > 0 && !plan->steps) return fail("set_resource_plan: null steps array");
-  if (plan->n_pieces > 0 && !plan->pieces) return fail("set_resource_plan: null pieces array");
+  if (!m) return fail("clear_resources: null model");
+  m->resource_plan_active = false;
+  m->resource_plan_phase = 0;
+  m->resource_plan_objects = 0;
+  m->resource_plan_steps = 0;
+  return 0;
+}
+
+int check_cpu_ref_objects(const flyx_res_object* objects, uint32_t n_objects, const char* op) {
+  if (n_objects > 0 && !objects) return fail(std::string(op) + ": null objects array");
   // cold_layer_caps reports no layer whose experts split between devices, so no plan may hand experts to the CPU.
-  for (uint32_t i = 0; i < plan->n_objects; ++i) {
-    if (plan->objects[i].compute_target == FLYX_RES_COMPUTE_CPU) {
-      const char* name = plan->objects[i].name ? plan->objects[i].name : "?";
-      return fail(std::string("set_resource_plan: object ") + name +
+  for (uint32_t i = 0; i < n_objects; ++i) {
+    if (objects[i].compute_target == FLYX_RES_COMPUTE_CPU) {
+      const char* name = objects[i].name ? objects[i].name : "?";
+      return fail(std::string(op) + ": object " + name +
                   " asks for CPU cold experts, which the CPU reference reports for no layer");
     }
   }
+  return 0;
+}
+
+void fill_cpu_ref_outputs(flyx_res_vmm_cost* out_vmm_cost, uint32_t* out_active_classes_mask) {
+  if (out_vmm_cost) {
+    out_vmm_cost->granule_bytes = 2ull << 20;
+    out_vmm_cost->map_ms_per_granule = 0.0;
+    out_vmm_cost->unmap_ms_per_granule = 0.0;
+    out_vmm_cost->access_ms_per_granule = 0.0;
+  }
+  if (out_active_classes_mask) {
+    *out_active_classes_mask = 0xFFFu;
+  }
+}
+
+int apply_layout(flyx_bmodel* bm, const flyx_res_layout* layout, uint32_t phase, const char* op) {
+  auto* m = reinterpret_cast<RefModel*>(bm);
+  if (!m) return fail(std::string(op) + ": null model");
+  if (!layout) return fail(std::string(op) + ": null layout");
+  if (layout->struct_size < sizeof(flyx_res_layout)) return fail(std::string(op) + ": struct_size mismatch");
+  if (check_cpu_ref_objects(layout->objects, layout->n_objects, op) != 0) return -1;
+  m->resource_plan_active = true;
+  m->resource_plan_phase = phase;
+  m->resource_plan_objects = layout->n_objects;
+  m->resource_plan_steps = 0;
+  fill_cpu_ref_outputs(layout->out_vmm_cost, layout->out_active_classes_mask);
+  return 0;
+}
+
+int reserve_resources(flyx_bmodel* bm, const flyx_res_layout* layout) {
+  return apply_layout(bm, layout, 3u, "reserve_resources");
+}
+
+int place_weights(flyx_bmodel* bm, const flyx_res_layout* layout) {
+  return apply_layout(bm, layout, 2u, "place_weights");
+}
+
+int apply_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase, const char* op) {
+  auto* m = reinterpret_cast<RefModel*>(bm);
+  if (!m) return fail(std::string(op) + ": null model");
+  if (!plan) return fail(std::string(op) + ": null pass plan");
+  if (plan->struct_size < sizeof(flyx_res_pass_plan)) return fail(std::string(op) + ": struct_size mismatch");
+  if (check_cpu_ref_objects(plan->objects, plan->n_objects, op) != 0) return -1;
+  if (plan->n_steps > 0 && !plan->steps) return fail(std::string(op) + ": null steps array");
+  if (plan->n_pieces > 0 && !plan->pieces) return fail(std::string(op) + ": null pieces array");
   auto check_piece = [&](const flyx_res_piece& pc, const char* where) -> bool {
     if (pc.object < 0 || uint32_t(pc.object) >= plan->n_objects) {
-      fail(std::string("set_resource_plan: ") + where + " references out-of-range object " + std::to_string(pc.object));
+      fail(std::string(op) + ": " + where + " references out-of-range object " + std::to_string(pc.object));
       return false;
     }
     const flyx_res_object& obj = plan->objects[pc.object];
     if (pc.bytes > 0 && (pc.offset > obj.bytes || pc.bytes > obj.bytes - pc.offset)) {
-      fail(std::string("set_resource_plan: ") + where + " piece exceeds object bytes");
+      fail(std::string(op) + ": " + where + " piece exceeds object bytes");
       return false;
     }
     return true;
   };
   for (uint32_t i = 0; i < plan->n_pull_before_first; ++i) {
-    if (!plan->pull_before_first) return fail("set_resource_plan: null pull_before_first");
+    if (!plan->pull_before_first) return fail(std::string(op) + ": null pull_before_first");
     if (!check_piece(plan->pull_before_first[i], "pull_before_first")) return -1;
   }
   for (uint32_t i = 0; i < plan->n_stage_before_first; ++i) {
-    if (!plan->stage_before_first) return fail("set_resource_plan: null stage_before_first");
+    if (!plan->stage_before_first) return fail(std::string(op) + ": null stage_before_first");
     if (!check_piece(plan->stage_before_first[i], "stage_before_first")) return -1;
   }
   for (uint32_t i = 0; i < plan->n_steps; ++i) {
     const flyx_res_step& st = plan->steps[i];
     if (st.workspace_bytes > plan->max_workspace_bytes) {
-      return fail("set_resource_plan: step workspace_bytes exceeds max_workspace_bytes");
+      return fail(std::string(op) + ": step workspace_bytes exceeds max_workspace_bytes");
     }
     auto check_range = [&](uint32_t off, uint32_t cnt, const char* label) -> bool {
       if (cnt == 0) return true;
       if (off > plan->n_pieces || cnt > plan->n_pieces - off) {
-        fail(std::string("set_resource_plan: ") + label + " slice out of range");
+        fail(std::string(op) + ": " + label + " slice out of range");
         return false;
       }
       for (uint32_t k = 0; k < cnt; ++k) {
@@ -3949,19 +3990,19 @@ int set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
     }
   }
   m->resource_plan_active = true;
-  m->resource_plan_phase = plan->phase;
+  m->resource_plan_phase = phase;
   m->resource_plan_objects = plan->n_objects;
   m->resource_plan_steps = plan->n_steps;
-  if (plan->out_vmm_cost) {
-    plan->out_vmm_cost->granule_bytes = 2ull << 20;
-    plan->out_vmm_cost->map_ms_per_granule = 0.0;
-    plan->out_vmm_cost->unmap_ms_per_granule = 0.0;
-    plan->out_vmm_cost->access_ms_per_granule = 0.0;
-  }
-  if (plan->out_active_classes_mask) {
-    *plan->out_active_classes_mask = 0xFFFu;
-  }
+  fill_cpu_ref_outputs(plan->out_vmm_cost, plan->out_active_classes_mask);
   return 0;
+}
+
+int enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
+  return apply_pass(bm, plan, 0u, "enter_prefill");
+}
+
+int enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
+  return apply_pass(bm, plan, 1u, "enter_decode");
 }
 
 // It lowers no adaptive plan (lower refuses n_checkpoints), so nothing it runs stops on a device.
@@ -4032,7 +4073,11 @@ const flyx_backend_api kApi = {
     nullptr,  // expert_prefill_copy
     nullptr,  // startup_measure_clocked_stages
     nullptr,  // expert_move_room
-    set_resource_plan,
+    reserve_resources,
+    place_weights,
+    enter_prefill,
+    enter_decode,
+    clear_resources,
     nullptr,  // legacy_migratable_host_bytes
     nullptr,  // prefill_carried_workspace
     nullptr,  // last_pass_telemetry

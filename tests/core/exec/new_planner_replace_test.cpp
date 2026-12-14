@@ -23,15 +23,25 @@ int opens = 0;
 int prefill_calls = 0;
 bool rejected = false;
 
-int publish(flyx_bmodel* m, const flyx_resource_plan* plan) {
+int publish_prefill(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
   if (plan) {
-    phases.push_back(int(plan->phase));
-    if (int(plan->phase) == reject_phase) {
+    phases.push_back(0);
+    if (reject_phase == 0) {
       rejected = true;
       return -1;
     }
   }
-  return cpu->set_resource_plan(m, plan);
+  return cpu->enter_prefill(m, plan);
+}
+int publish_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+  if (plan) {
+    phases.push_back(1);
+    if (reject_phase == 1) {
+      rejected = true;
+      return -1;
+    }
+  }
+  return cpu->enter_decode(m, plan);
 }
 
 void run(const char* path, const EngineOptions& options, int refuse) {
@@ -104,7 +114,8 @@ int main(int argc, char** argv) {
     ++opens;
     return cpu->open(desc, opts, out);
   };
-  probe.set_resource_plan = publish;
+  probe.enter_prefill = publish_prefill;
+  probe.enter_decode = publish_decode;
   probe.last_error = []() { return rejected ? "injected plan rejection" : cpu->last_error(); };
   probe.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
     ++prefill_calls;

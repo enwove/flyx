@@ -184,7 +184,7 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
       // Put the residency back where it was before refusing, so the refusal leaves nothing moved.
       if (has_paged_resource_plan()) {
         std::string back_err;
-        if (!publish_decode_resource_plan(facts.current, &back_err, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
+        if (!publish_decode_resource_plan(facts.current, &back_err, sid, kv_geom, sess_cap)) {
           err += "; restoring the initial decode resource plan failed: " + back_err;
         }
       } else if (out_move.moved) {
@@ -217,7 +217,7 @@ bool Engine::settle_forced_return_locked(std::string* note, uint64_t session_id,
   ShapeMoveReport back;
   if (has_paged_resource_plan()) {
     const double t0 = os::now_ms();
-    if (!publish_decode_resource_plan(forced_.default_layers, &err, /*seed_only=*/false, session_id,
+    if (!publish_decode_resource_plan(forced_.default_layers, &err, session_id,
                                       std::move(kv_geometry), session_capacity)) {
       forced_.report.refused = "return to the default decode resource plan refused: " + err;
       if (note) *note = forced_.report.refused;
@@ -281,7 +281,7 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
     std::string stay_err;
     const auto target = forced_.shape.layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
                                                      : std::span<const LayerShape>(forced_.shape.layers);
-    if (!publish_decode_resource_plan(target, &stay_err, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
+    if (!publish_decode_resource_plan(target, &stay_err, sid, kv_geom, sess_cap)) {
       forced_.report.refused = "decode resource plan (stay_in_prefill) refused: " + stay_err;
       ok = false;
     }

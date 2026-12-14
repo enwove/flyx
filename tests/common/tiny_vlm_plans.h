@@ -69,27 +69,25 @@ inline TinyVlmPlans materialize_tiny_vlm(const flyx_backend_api* api, flyx_bmode
   const auto wr0 = flyx::plan::walk(m0, wp0);
   std::vector<uint64_t> probed(m0.objects.size(), 0);
   auto flat3 = flyx::plan::flatten_resource_plan(m0, wr0, req, ws.workspace_bytes, nullptr, &wp0, nullptr);
-  flat3.mutable_c_plan()->phase = 3u;
-  flat3.mutable_c_plan()->out_object_bytes = probed.data();
-  check(api->set_resource_plan(bm, flat3.c_plan()) == 0,
-        name + ": phase-3 reserve: " + std::string(api->last_error()));
+  flyx_res_layout reserve_layout = flat3.make_layout();
+  reserve_layout.out_object_bytes = probed.data();
+  check(api->reserve_resources(bm, &reserve_layout) == 0,
+        name + ": reserve_resources: " + std::string(api->last_error()));
   ResourceManifest m = make_manifest(&probed);
   flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
   wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
   const auto wr = flyx::plan::walk(m, wp);
   TinyVlmPlans out;
   out.prefill = flyx::plan::flatten_resource_plan(m, wr, req, ws.workspace_bytes, nullptr, &wp, nullptr);
-  out.prefill.mutable_c_plan()->phase = 2u;
-  check(api->set_resource_plan(bm, out.prefill.c_plan()) == 0,
-        name + ": phase-2 materialize: " + std::string(api->last_error()));
-  out.prefill.mutable_c_plan()->phase = 0u;
-  check(api->set_resource_plan(bm, out.prefill.c_plan()) == 0,
-        name + ": phase-0 publish: " + std::string(api->last_error()));
+  const flyx_res_layout place_layout = out.prefill.make_layout();
+  check(api->place_weights(bm, &place_layout) == 0,
+        name + ": place_weights: " + std::string(api->last_error()));
+  check(api->enter_prefill(bm, out.prefill.c_pass()) == 0,
+        name + ": enter_prefill: " + std::string(api->last_error()));
   ManifestRequest dreq = req;
   dreq.phase = ManifestPhase::decode;
   dreq.rows = dreq.pass_rows = dreq.round_rows = 1;
   out.decode = flyx::plan::flatten_resource_plan(m, wr, dreq, 0, nullptr, &wp, nullptr);
-  out.decode.mutable_c_plan()->phase = 1u;
   return out;
 }
 

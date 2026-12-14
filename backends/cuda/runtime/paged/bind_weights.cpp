@@ -2677,13 +2677,12 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
 
 }
 
-static flyx_cold_split split_for(const flyx_resource_plan* plan, int physical_layer) {
-  if (plan && plan->cold_splits && uint32_t(physical_layer) < plan->n_cold_splits)
-    return plan->cold_splits[physical_layer];
+static flyx_cold_split split_for(const flyx_cold_split* cold_splits, uint32_t n_cold_splits, int physical_layer) {
+  if (cold_splits && uint32_t(physical_layer) < n_cold_splits) return cold_splits[physical_layer];
   return {};
 }
 
-void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
+void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint32_t n_cold_splits) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
   ObjectTable& tbl = rt.objects();
@@ -3121,7 +3120,8 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
       // The graph captures these coefficients by value. Keep them across prefill; a changed
       // decode policy must invalidate the graph even when every weight address stays put.
       if (rt.plan_phase() == 1u) {
-        const auto next = effective_cpu ? split_for(plan, el.physical_layer) : flyx_cold_split{};
+        const auto next =
+            effective_cpu ? split_for(cold_splits, n_cold_splits, el.physical_layer) : flyx_cold_split{};
         if (std::memcmp(&moe.paged_split, &next, sizeof(next)) != 0) {
           moe.paged_split = next;
           split_changed = true;
@@ -3636,11 +3636,12 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
   return 0;
 }
 
-void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan) {
-  if (!m || !plan || plan->n_objects == 0 || !plan->objects) return;
+void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, uint32_t n_objects,
+                              uint32_t n_cold_splits, const char* op_name) {
+  if (!m || n_objects == 0 || !objects) return;
   std::vector<int> layers;
-  for (uint32_t i = 0; i < plan->n_objects; ++i) {
-    const flyx_res_object& o = plan->objects[i];
+  for (uint32_t i = 0; i < n_objects; ++i) {
+    const flyx_res_object& o = objects[i];
     if (o.compute_target != FLYX_RES_COMPUTE_CPU) continue;
     if (o.kind != FLYX_RES_OBJ_EXPERT_GROUP || o.owner_kind != FLYX_RES_OWNER_LAYER || o.owner_index < 0) {
       throw std::invalid_argument(std::string("object ") + (o.name ? o.name : "?") +
@@ -3668,8 +3669,9 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan) {
                                fit.why);
     }
   }
-  if (m->verbose && plan->n_cold_splits)
-    std::fprintf(stderr, "flyx-cuda: routed CPU split for %zu cold layers (phase %u)\n", layers.size(), plan->phase);
+  if (m->verbose && n_cold_splits)
+    std::fprintf(stderr, "flyx-cuda: routed CPU split for %zu cold layers (%s)\n", layers.size(),
+                 op_name ? op_name : "?");
   const bool started = !st->workers();
   std::string why;
   if (!ensure_paged_hybrid_pool(m, *st, &why)) {
@@ -3686,10 +3688,9 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan) {
   }
 }
 
-bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* plan) {
+bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* plan, uint32_t phase) {
   if (!has_paged_weights(m) || !m->paged) return false;
   if (!plan) return true;
-  if (plan->phase == 2u || plan->phase == 3u) return false;  // VA reservation only: keeps resident pins and bound bases untouched.
   const PagedRuntime& rt = *m->paged;
   const ObjectTable& tbl = rt.objects();
   const PagedWeightsState& st = *m->paged_weights;
@@ -3724,7 +3725,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
     }
   }
 
-  if (rt.has_shared_phase_pool() && plan->phase != rt.plan_phase()) return true;
+  if (rt.has_shared_phase_pool() && phase != rt.plan_phase()) return true;
   for (const auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
     const bool gpu_acc = st.from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
@@ -3739,9 +3740,9 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
     if (will_base != obj.last_bound_base) return true;
   }
   for (const auto& el : st.expert_layers) {
-    if (plan->phase == 1u && !el.moe_blocks.empty()) {
+    if (phase == 1u && !el.moe_blocks.empty()) {
       const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
-      const auto next = split_for(plan, el.physical_layer);
+      const auto next = split_for(plan->cold_splits, plan->n_cold_splits, el.physical_layer);
       if (std::memcmp(&moe.paged_split, &next, sizeof(next))) return true;
     }
     const int n_groups = int(el.groups.size());

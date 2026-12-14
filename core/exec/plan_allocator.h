@@ -53,7 +53,6 @@ struct AllocateRequest {
   std::optional<plan::VmmCostModel> vmm_cost;
   uint64_t held_granule_bytes = 2ull << 20;
   bool include_lent_in_arena = true;
-  bool seed_only = false;  // true: ABI 107 phase=4 load-time seed of decode layout without moving weights yet
   plan::BuildManifestForRequestFn build_manifest;
   // Live budgets of a pass shape (device / pinned / RAM, each counting what the bound plan holds as reclaimable, so a
   // walk's whole peak is compared once: compute_prefill_budgets). Every prefill bind and every decode bind whose walk
@@ -126,6 +125,7 @@ class PlanAllocator {
   // treating already-packed single-copy experts as kMoveInUnknown.
   void seed_bound_weights(const interfaces::ResourceManifest& manifest, const plan::FlatResourcePlan& flat,
                           uint32_t active_classes_mask, const std::vector<uint64_t>* actual_obj_bytes = nullptr);
+  void seed_last_decode_keys(const std::unordered_set<uint64_t>& resident_keys);
 
   // The single producer of every allocator-owned RuntimeStateSnapshot field (active phase/layout/layers, host tiers,
   // previous decode keys, active_weights). active_weights is shared, never copied.  include_prefill_facts: also copy

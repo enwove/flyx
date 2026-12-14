@@ -938,8 +938,142 @@ void PagedRuntime::detach_session(uint64_t id) {
   note_backing_change();
 }
 
-void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
-                             size_t live_pinned_ceiling) {
+struct PagedRuntime::PlanInput {
+  uint32_t phase = 0;  // 0 = prefill, 1 = decode, 2 = place_weights, 3 = reserve_resources
+  int32_t rows = 0;
+  int32_t pass_rows = 0;
+  int32_t sub_rows = 0;
+  int32_t order = 0;
+  int32_t pull_ahead = 0;
+  int32_t stage_ahead = 0;
+  uint64_t session_id = 0;
+  const flyx_res_object* objects = nullptr;
+  uint32_t n_objects = 0;
+  const flyx_res_step* steps = nullptr;
+  uint32_t n_steps = 0;
+  const flyx_res_piece* pieces = nullptr;
+  uint32_t n_pieces = 0;
+  const flyx_res_piece* pull_before_first = nullptr;
+  uint32_t n_pull_before_first = 0;
+  const flyx_res_piece* stage_before_first = nullptr;
+  uint32_t n_stage_before_first = 0;
+  const flyx_res_slot* resident = nullptr;
+  uint32_t n_resident = 0;
+  const flyx_res_clobber* clobbers = nullptr;
+  uint32_t n_clobbers = 0;
+  const flyx_res_piece* resident_spans = nullptr;
+  uint32_t n_resident_spans = 0;
+  uint64_t stream_arena_bytes = 0;
+  uint64_t carried_prefill_bytes = 0;
+  uint64_t max_workspace_bytes = 0;
+  uint64_t peak_bytes = 0;
+  uint64_t host_peak_bytes = 0;
+  uint64_t host_pageable_peak_bytes = 0;
+  uint64_t stage_ring_bytes = 0;
+  uint64_t device_budget_bytes = 0;
+  flyx_res_vmm_cost* out_vmm_cost = nullptr;
+  uint32_t* out_active_classes_mask = nullptr;
+  uint8_t* out_object_host_tier = nullptr;
+};
+
+PagedRuntime::PlanInput PagedRuntime::layout_to_input(const flyx_res_layout& lay, uint32_t phase, const char* op) {
+  if (lay.struct_size != sizeof(flyx_res_layout)) {
+    throw std::invalid_argument(std::string("paged PagedRuntime::") + op + ": unexpected flyx_res_layout struct_size");
+  }
+  PlanInput in;
+  in.phase = phase;
+  in.session_id = lay.session_id;
+  in.objects = lay.objects;
+  in.n_objects = lay.n_objects;
+  in.resident = lay.resident;
+  in.n_resident = lay.n_resident;
+  in.resident_spans = lay.resident_spans;
+  in.n_resident_spans = lay.n_resident_spans;
+  in.stream_arena_bytes = lay.device_pool_va_bytes;
+  in.max_workspace_bytes = lay.max_workspace_bytes;
+  in.peak_bytes = lay.held_peak_bytes;
+  in.host_peak_bytes = lay.pinned_peak_bytes;
+  in.host_pageable_peak_bytes = lay.pageable_peak_bytes;
+  in.device_budget_bytes = lay.device_budget_bytes;
+  in.out_vmm_cost = lay.out_vmm_cost;
+  in.out_active_classes_mask = lay.out_active_classes_mask;
+  in.out_object_host_tier = lay.out_object_host_tier;
+  return in;
+}
+
+PagedRuntime::PlanInput PagedRuntime::pass_to_input(const flyx_res_pass_plan& p, uint32_t phase, const char* op) {
+  if (p.struct_size != sizeof(flyx_res_pass_plan)) {
+    throw std::invalid_argument(std::string("paged PagedRuntime::") + op +
+                                ": unexpected flyx_res_pass_plan struct_size");
+  }
+  PlanInput in;
+  in.phase = phase;
+  in.rows = p.rows;
+  in.pass_rows = p.pass_rows;
+  in.sub_rows = p.sub_rows;
+  in.order = p.order;
+  in.pull_ahead = p.pull_ahead;
+  in.stage_ahead = p.stage_ahead;
+  in.session_id = p.session_id;
+  in.objects = p.objects;
+  in.n_objects = p.n_objects;
+  in.steps = p.steps;
+  in.n_steps = p.n_steps;
+  in.pieces = p.pieces;
+  in.n_pieces = p.n_pieces;
+  in.pull_before_first = p.pull_before_first;
+  in.n_pull_before_first = p.n_pull_before_first;
+  in.stage_before_first = p.stage_before_first;
+  in.n_stage_before_first = p.n_stage_before_first;
+  in.resident = p.resident;
+  in.n_resident = p.n_resident;
+  in.clobbers = p.clobbers;
+  in.n_clobbers = p.n_clobbers;
+  in.resident_spans = p.resident_spans;
+  in.n_resident_spans = p.n_resident_spans;
+  in.stream_arena_bytes = p.stream_arena_bytes;
+  in.carried_prefill_bytes = p.carried_prefill_bytes;
+  in.max_workspace_bytes = p.max_workspace_bytes;
+  in.peak_bytes = p.held_peak_bytes;
+  in.host_peak_bytes = p.pinned_peak_bytes;
+  in.host_pageable_peak_bytes = p.pageable_peak_bytes;
+  in.stage_ring_bytes = p.stage_ring_bytes;
+  in.device_budget_bytes = p.device_budget_bytes;
+  in.out_vmm_cost = p.out_vmm_cost;
+  in.out_active_classes_mask = p.out_active_classes_mask;
+  in.out_object_host_tier = p.out_object_host_tier;
+  return in;
+}
+
+void PagedRuntime::reserve(const flyx_res_layout& layout) {
+  const PlanInput in = layout_to_input(layout, 3u, "reserve");
+  apply_plan(&in, /*preserve_resident_kv=*/false, std::numeric_limits<size_t>::max(),
+             std::numeric_limits<size_t>::max());
+}
+
+void PagedRuntime::place(const flyx_res_layout& layout, size_t live_pinned_ceiling) {
+  const PlanInput in = layout_to_input(layout, 2u, "place");
+  apply_plan(&in, /*preserve_resident_kv=*/false, std::numeric_limits<size_t>::max(), live_pinned_ceiling);
+}
+
+void PagedRuntime::enter_prefill(const flyx_res_pass_plan& plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
+                                 size_t live_pinned_ceiling) {
+  const PlanInput in = pass_to_input(plan, 0u, "enter_prefill");
+  apply_plan(&in, preserve_resident_kv, phase0_pool_ceiling, live_pinned_ceiling);
+}
+
+void PagedRuntime::enter_decode(const flyx_res_pass_plan& plan, bool preserve_resident_kv, size_t live_pinned_ceiling) {
+  const PlanInput in = pass_to_input(plan, 1u, "enter_decode");
+  apply_plan(&in, preserve_resident_kv, std::numeric_limits<size_t>::max(), live_pinned_ceiling);
+}
+
+void PagedRuntime::clear() {
+  apply_plan(nullptr, /*preserve_resident_kv=*/false, std::numeric_limits<size_t>::max(),
+             std::numeric_limits<size_t>::max());
+}
+
+void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
+                              size_t live_pinned_ceiling) {
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::load_plan: cannot replace plan while a pass is active");
   }
@@ -1012,15 +1146,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     has_plan_ = false;
     return;
   }
-  // pull_ahead rides in the old ABI 100 pad: 0 is the legacy default written by plans built before the field
-  // existed, so it means 1. Anything else must be a real lookahead depth.
   int pull_ahead = plan->pull_ahead;
   if (pull_ahead == 0) pull_ahead = 1;
   if (pull_ahead < 1) {
     throw std::invalid_argument("paged PagedRuntime::load_plan: pull_ahead must be at least 1");
-  }
-  if (plan->struct_size != sizeof(flyx_resource_plan)) {
-    throw std::invalid_argument("paged PagedRuntime::load_plan: unexpected flyx_resource_plan struct_size");
   }
   if (plan->n_objects > 0 && !plan->objects) {
     throw std::invalid_argument("paged PagedRuntime::load_plan: null objects array with n_objects > 0");
@@ -1061,65 +1190,6 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           ? size_t(std::min<uint64_t>(plan->device_budget_bytes, std::numeric_limits<size_t>::max()))
           : std::numeric_limits<size_t>::max();
   const size_t eff_phase0_ceiling = std::min(phase0_pool_ceiling, plan_dev_cap);
-
-  // Phase 4 (ABI 107): decode-layout prewarm & shared-pool layout seed at load (no device mapping or active-plan
-  // mutation). Records decode's resident objects (KV/SC + weights), builds the deterministic shared-pool layout for
-  // non-session-resident decode objects, and prewarms dev_pool_ to decode's exact VRAM footprint.
-  if (plan->phase == 4u) {
-    adopt_first_pack_candidates();  // undecided by any weight binding: the fixed-VA session residency they had
-    const size_t gran = dev_pool_.granule();
-    auto is_active_tid = [&](int tid) {
-      return (active_classes_mask_ & object_class_bit(table_.get(tid).kind)) != 0;
-    };
-    std::vector<StepPiece> decode_all;
-    std::vector<StepPiece> decode_weights;
-    std::unordered_set<int> decode_tids;
-    size_t fixed_dev_bytes = 0;
-    for (uint32_t i = 0; i < plan->n_objects; ++i) {
-      const flyx_res_object& fo = plan->objects[i];
-      if (fo.resident == 0 || fo.bytes == 0) continue;
-      const uint64_t key = fo.key ? fo.key : fallback_key(fo);
-      const auto it = key_to_id_.find(key);
-      if (it == key_to_id_.end()) continue;
-      const int tid = it->second;
-      if (!is_active_tid(tid)) continue;
-      const StepPiece sp{tid, 0, size_t(fo.bytes), 0};
-      decode_all.push_back(sp);
-      decode_tids.insert(tid);
-      if (session_resident_tids_.count(tid) != 0 || table_.get(tid).mapped_bytes > 0) {
-        fixed_dev_bytes += vmm::round_up(size_t(fo.bytes), gran);
-      }
-      if (is_weight_class(table_.get(tid).kind)) {
-        decode_weights.push_back(sp);
-      }
-    }
-    shared_phase_pool_enabled_ = true;
-    decode_resident_specs_ = std::move(decode_all);
-    decode_resident_tids_ = std::move(decode_tids);
-    last_decode_resident_holds_ = std::move(decode_weights);
-    std::unordered_set<int> perm_fixed = session_resident_tids_;
-    for (const auto& sp : fixed_resident_holds_) perm_fixed.insert(sp.object);
-    // A first-packed group holding its only copy in a valid pool slot seeds the decode layout there, so the decode
-    // plans that follow find it in place (no relocation of bytes no host holds).
-    std::unordered_map<int, PoolSlot> first_pack_slots;
-    for (int tid : first_pack_pool_tids_) {
-      const auto& rec = table_.get(tid);
-      if (rec.is_pool_resident() && is_pool_contents_valid(tid, rec.resident_pool_bytes)) {
-        first_pack_slots[tid] = PoolSlot{tid, rec.resident_pool_offset, rec.resident_pool_bytes};
-      }
-    }
-    build_decode_pool_layout(decode_resident_specs_, perm_fixed, &decode_pool_layout_, &decode_pool_end_bytes_,
-                             first_pack_slots.empty() ? nullptr : &first_pack_slots);
-    const size_t decode_dev_bytes = fixed_dev_bytes + vmm::round_up(decode_pool_end_bytes_, gran);
-    if (active_classes_mask_ != 0 && decode_dev_bytes > dev_pool_.created_bytes()) {
-      const size_t dev_cap = std::min(dev_pool_.cap_bytes(), plan_dev_cap);
-      const size_t target = (dev_cap < std::numeric_limits<size_t>::max())
-                                ? std::min(decode_dev_bytes, dev_cap)
-                                : decode_dev_bytes;
-      if (target > dev_pool_.created_bytes()) dev_pool_.prewarm(target);
-    }
-    return;
-  }
 
   // Phase 1: validate every object and step header BEFORE mutating ObjectTable or active lists.
   const bool is_load_va_phase = (plan->phase == 2u || plan->phase == 3u);
@@ -1528,7 +1598,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   //    ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end) so prefill <-> decode switches
   //    perform zero cuMemMap / cuMemUnmap / cuMemSetAccess).
   const bool next_shared_pool_enabled =
-      shared_phase_pool_enabled_ || (plan->phase == 2u) || (plan->phase == 4u) ||
+      shared_phase_pool_enabled_ || (plan->phase == 2u) ||
       (plan->phase == 0u && (needed_arena_bytes > 0 || plan_phase_ == 1u || table_.stream_arena_mapped_bytes() > 0)) ||
       (plan->phase == 1u && (plan_phase_ == 0u || table_.stream_arena_mapped_bytes() > 0));
   std::vector<StepPiece> next_fixed_resident;
@@ -3693,25 +3763,25 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       throw;
     }
   }
-  fill_live_host_pageable(plan);
+  fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);
 }
 
-void PagedRuntime::fill_live_host_pageable(const flyx_resource_plan* plan) const {
-  if (!plan || !plan->out_object_host_pageable || !plan->objects || plan->n_objects == 0) return;
-  for (uint32_t i = 0; i < plan->n_objects; ++i) {
-    const flyx_res_object& fo = plan->objects[i];
+void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t n_objects, uint8_t* out_tier) const {
+  if (!out_tier || !objects || n_objects == 0) return;
+  for (uint32_t i = 0; i < n_objects; ++i) {
+    const flyx_res_object& fo = objects[i];
     const uint64_t key = fo.key ? fo.key : fallback_key(fo);
     const auto it = key_to_id_.find(key);
     if (it == key_to_id_.end()) {
-      plan->out_object_host_pageable[i] = 2u;
+      out_tier[i] = 2u;
       continue;
     }
     const ObjectRecord& rec = table_.get(it->second);
     if (!rec.has_host_backing()) {
-      plan->out_object_host_pageable[i] = 2u;
+      out_tier[i] = 2u;
     } else {
       const bool is_pg = rec.external_host ? rec.host_pageable : (rec.host_tier == HostTier::pageable);
-      plan->out_object_host_pageable[i] = is_pg ? 1u : 0u;
+      out_tier[i] = is_pg ? 1u : 0u;
     }
   }
 }

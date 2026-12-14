@@ -2455,7 +2455,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   if (const auto why = unsupported_load_option(opt_); !why.empty()) return fail_load(why);
   const bool cuda = backend_name_ == "cuda";
   if (cuda && (!flyx_backend_has_resource_plan(api_) || !api_->seq_kv_geometry))
-    return fail_load("unified CUDA loading requires set_resource_plan and seq_kv_geometry. Use a matching CUDA backend.");
+    return fail_load("unified CUDA loading requires resource plan entry points and seq_kv_geometry. Use a matching CUDA backend.");
   // Only device slots need a bound VA geometry. Host caches have exactly max_ctx entries and
   // no device round headroom. The reference backend validates the same manifests with static sizes.
   unified_manifest_load_ = cuda;
@@ -2958,19 +2958,19 @@ bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const
 
   plan::FlatResourcePlan flat =
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &floor_wp);
-  flat.mutable_c_plan()->phase = 3u;  // early VA reservation + VMM cost probe only (no pool prewarm, no weight migration)
+  flyx_res_layout res_layout = flat.make_layout();
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
   std::vector<uint64_t> actual_obj_bytes(flat.objects.size(), 0);
-  flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
-  flat.mutable_c_plan()->out_active_classes_mask = &active_mask;
-  flat.mutable_c_plan()->out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
+  res_layout.out_vmm_cost = &measured_vmm;
+  res_layout.out_active_classes_mask = &active_mask;
+  res_layout.out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
   plan_allocator_.invalidate();  // an external publish: whatever the allocator bound no longer holds
-  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
-    const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-    resource_plan_error_ = berr ? berr : "set_resource_plan failed";
-    log::warn("flyx: set_resource_plan (VA reserve): %s", resource_plan_error_.c_str());
-    if (err) *err = "set_resource_plan (VA reserve): " + resource_plan_error_;
+  if (api_->reserve_resources(bm_, &res_layout) != 0) {
+    const char* berr = api_->last_error ? api_->last_error() : "reserve_resources failed";
+    resource_plan_error_ = berr ? berr : "reserve_resources failed";
+    log::warn("flyx: reserve_resources: %s", resource_plan_error_.c_str());
+    if (err) *err = "reserve_resources: " + resource_plan_error_;
     return false;
   }
   record_backend_object_bytes(flat, actual_obj_bytes);
@@ -3377,27 +3377,27 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
               double(placement.walk.host_peak_bytes) / (1ull << 20));
   plan::FlatResourcePlan flat = plan::flatten_resource_plan(
       manifest, placement.walk, primary_req, max_ws_bytes, &max_obj_bytes, &placement.plan);
-  plan::set_load_reservation(*flat.mutable_c_plan(), hand_plan_ ? &hand_reservation : nullptr, pre_decode_held_peak);
+  flyx_res_layout layout = flat.make_layout();
+  plan::set_load_reservation(layout, hand_plan_ ? &hand_reservation : nullptr, pre_decode_held_peak);
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
   std::vector<uint64_t> actual_obj_bytes(flat.objects.size(), 0);
   std::vector<uint8_t> actual_host_pageable(flat.objects.size(), uint8_t(0xFFu));
-  flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
-  flat.mutable_c_plan()->out_active_classes_mask = &active_mask;
-  flat.mutable_c_plan()->out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
-  flat.mutable_c_plan()->out_object_host_pageable =
-      actual_host_pageable.empty() ? nullptr : actual_host_pageable.data();
+  layout.out_vmm_cost = &measured_vmm;
+  layout.out_active_classes_mask = &active_mask;
+  layout.out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
+  layout.out_object_host_tier = actual_host_pageable.empty() ? nullptr : actual_host_pageable.data();
   // ABI 114: the reads the open was given, for this call's packing of the experts it deferred alone.
-  flat.mutable_c_plan()->file_reads = calibrate_after_pack ? pack_reads : nullptr;
+  layout.file_reads = calibrate_after_pack ? pack_reads : nullptr;
   plan_allocator_.invalidate();
-  const int published = api_->set_resource_plan(bm_, flat.c_plan());
-  flat.mutable_c_plan()->file_reads = nullptr;
-  flat.mutable_c_plan()->out_object_host_pageable = nullptr;
+  const int published = api_->place_weights(bm_, &layout);
+  layout.file_reads = nullptr;
+  layout.out_object_host_tier = nullptr;
   if (published != 0) {
-    const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-    resource_plan_error_ = berr ? berr : "set_resource_plan failed";
-    log::warn("flyx: set_resource_plan (load): %s", resource_plan_error_.c_str());
-    if (err) *err = "set_resource_plan (load): " + resource_plan_error_;
+    const char* berr = api_->last_error ? api_->last_error() : "place_weights failed";
+    resource_plan_error_ = berr ? berr : "place_weights failed";
+    log::warn("flyx: place_weights: %s", resource_plan_error_.c_str());
+    if (err) *err = "place_weights: " + resource_plan_error_;
     return false;
   }
   (void)record_backend_object_bytes(flat, actual_obj_bytes);
@@ -3529,7 +3529,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     has_full_width_sample_ = true;
   }
   plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
-  auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool seed_only, bool include_lent,
+  auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool include_lent,
                             const plan::BudgetForShapeQueryFn& budget_for_shape = {}) {
     exec::AllocateRequest areq;
     areq.api = api_;
@@ -3537,13 +3537,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     areq.bound_model = load_bound_model_ptr;
     areq.plan = &up;
     areq.work = wb;
-    areq.seed_only = seed_only;
     areq.include_lent_in_arena = include_lent;
-    // Only a real (non-seed) prefill bind carries the live-budget query: prepare() checks its actual pass shape
-    // before touching the backend. The phase=4 seed and a steady decode round are never handed the query, so
-    // neither is budget-checked here (prepare also skips both: a seed moves nothing, a planner decode round was
-    // solved against the steady budgets and its fast path makes no query).
-    if (!seed_only && up.phase == 0) areq.budget_for_shape = budget_for_shape;
+    // Only a prefill bind carries the live-budget query: prepare() checks its actual pass shape before touching the
+    // backend. A steady decode round was solved against the steady budgets and its fast path makes no query.
+    if (up.phase == 0) areq.budget_for_shape = budget_for_shape;
     if (steady_decode_budgets_ && steady_decode_budgets_->device_bytes > 0) {
       areq.device_budget_ceiling_bytes = steady_decode_budgets_->device_bytes;
     }
@@ -3557,24 +3554,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   };
   if (hand_plan_) {
     // Load-time prefill preparation: when a hand plan is active, request 0 runs that prefill plan first.
-    // 1. Seed decode's cached plan, dev_pool_ peak, and resident weight hold list (phase 4: zero decode mapping or
-    //    weight copy at load) so request 0 gets full tail-of-pass decode preload and zero mid-session cuMemCreate.
-    // 2. Publish the validated hand prefill plan (phase 0) right at load so host_pool_, host_scratch_arena_,
-    //    persistent KV backing, pinned stage ring, and the streaming arena are all allocated and warm before
-    //    request 0 starts (eliminating the cold request-0 setup stall and PCIe Gen1 drop).
     if (unified_loop_available() && load_decode_plan.ok) {
       default_resource_layers_.clear();
       default_resource_layers_.reserve(load_decode_plan.layers.size());
       for (const auto& lr : load_decode_plan.layers) {
         default_resource_layers_.push_back({lr.dense_on_device, lr.resident_experts});
       }
-      const exec::PreparedExecution seed_prep = plan_allocator_.prepare(
-          make_base_areq(load_decode_plan, load_dec_work, /*seed_only=*/true, /*include_lent=*/false));
-      if (!seed_prep.ok) {
-        resource_plan_error_ = std::string("decode resource plan seed failed: ") + seed_prep.error;
-        if (err) *err = resource_plan_error_;
-        return false;
-      }
+      plan_allocator_.seed_last_decode_keys(load_decode_plan.resident_keys);
       const plan::WorkBatch hp_work =
           make_unified_work_batch(hand_plan_->shape.rows, /*pos_begin=*/0, /*is_decode_round=*/false);
       const exec::LoopContext lctx = make_unified_loop_context();
@@ -3586,7 +3572,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         return false;
       }
       const exec::PreparedExecution pf_prep = plan_allocator_.prepare(
-          make_base_areq(hp_plan, hp_work, /*seed_only=*/false, /*include_lent=*/true, lctx.budget_for_shape));
+          make_base_areq(hp_plan, hp_work, /*include_lent=*/true, lctx.budget_for_shape));
       if (!pf_prep.ok) {
         resource_plan_error_ = std::string("initial hand prefill resource plan failed: ") + pf_prep.error;
         if (err) *err = resource_plan_error_;
@@ -3603,14 +3589,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                                       : interfaces::PrefillOrder::pass_by_pass;
       active_prefill_res_sub_ = hp_plan.shape.sub_rows;
     } else {
-      if (!default_resource_layers_.empty()) {
-        std::string dec_err;
-        if (!publish_decode_resource_plan(default_resource_layers_, &dec_err, /*seed_only=*/true)) {
-          resource_plan_error_ = std::string("decode resource plan seed failed: ") + dec_err;
-          if (err) *err = resource_plan_error_;
-          return false;
-        }
-      }
       const int hp_width = (hand_plan_->shape.pass_rows > 0 && hand_plan_->shape.pass_rows < hand_plan_->shape.rows)
                                ? hand_plan_->shape.pass_rows
                                : hand_plan_->shape.rows;
@@ -3628,7 +3606,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
   } else if (publish_initial_decode && load_decode_plan.ok) {
     // Stage 1 lands directly in the steady decode layout whose weights were already placed in monotonic
-    // shared-pool slots during phase=2 (dual-copy prefix [0..D_dual) + single-copy suffix): zero default-prefill
+    // shared-pool slots during place_weights (dual-copy prefix [0..D_dual) + single-copy suffix): zero default-prefill
     // relocation churn. The first real request slides the prefill watermark [0..W) on demand.
     default_resource_layers_.clear();
     default_resource_layers_.reserve(load_decode_plan.layers.size());
@@ -3640,7 +3618,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                                  &load_decode_plan.walk_plan);
     }
     const exec::PreparedExecution prep = plan_allocator_.prepare(
-        make_base_areq(load_decode_plan, load_dec_work, /*seed_only=*/false, /*include_lent=*/false));
+        make_base_areq(load_decode_plan, load_dec_work, /*include_lent=*/false));
     if (!prep.ok) {
       resource_plan_error_ = std::string("initial unified decode layout failed: ") + prep.error;
       if (err) *err = resource_plan_error_;
@@ -3801,13 +3779,13 @@ bool layer_shapes_equal(std::span<const LayerShape> a, std::span<const LayerShap
 }
 }  // namespace
 
-bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err, bool seed_only,
+bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err,
                                           uint64_t session_id,
                                           std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry,
                                           int64_t session_capacity) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
-  if (!seed_only && !hand_plan_ && !resource_plan_error_.empty() &&
+  if (!hand_plan_ && !resource_plan_error_.empty() &&
       (active_resource_phase_ < 0 || active_resource_phase_ == 3))
     return true;
   const auto geom = kv_geometry ? std::move(kv_geometry)
@@ -3829,7 +3807,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   const uint64_t vmm_gran = (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
                                 ? resource_vmm_cost_->granule_bytes
                                 : 0;
-  const bool cache_hit = !seed_only && cached_decode_plan_.valid && active_resource_phase_ != 2 &&
+  const bool cache_hit = cached_decode_plan_.valid && active_resource_phase_ != 2 &&
                          cached_decode_plan_.bm == bm_ && cached_decode_plan_.session_id == req.session_id &&
                          cached_decode_plan_.kv_geometry == req.kv_geometry &&
                          cached_decode_plan_.context == req.context &&
@@ -3843,9 +3821,9 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
         active_resource_session_ == req.session_id && active_resource_kv_geometry_ == req.kv_geometry)
       return true;
     plan_allocator_.invalidate();
-    if (api_->set_resource_plan(bm_, cached_decode_plan_.flat.c_plan()) != 0) {
-      const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-      resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+    if (api_->enter_decode(bm_, cached_decode_plan_.flat.c_pass()) != 0) {
+      const char* berr = api_->last_error ? api_->last_error() : "enter_decode failed";
+      resource_plan_error_ = berr ? berr : "enter_decode failed";
       if (err) *err = resource_plan_error_;
       return false;
     }
@@ -3917,18 +3895,9 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   }
   plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
   plan_allocator_.invalidate();
-  if (seed_only) {
-    flyx_resource_plan seed_plan = *flat.c_plan();
-    seed_plan.phase = 4u;
-    if (api_->set_resource_plan(bm_, &seed_plan) != 0) {
-      const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-      resource_plan_error_ = berr ? berr : "set_resource_plan failed";
-      if (err) *err = resource_plan_error_;
-      return false;
-    }
-  } else if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
-    const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-    resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+  if (api_->enter_decode(bm_, flat.c_pass()) != 0) {
+    const char* berr = api_->last_error ? api_->last_error() : "enter_decode failed";
+    resource_plan_error_ = berr ? berr : "enter_decode failed";
     if (err) *err = resource_plan_error_;
     return false;
   }
@@ -3940,7 +3909,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
       host_read_keys.push_back(k);
     }
   }
-  if (seed_only || active_resource_phase_ != 2) {
+  if (active_resource_phase_ != 2) {
     cached_decode_plan_.valid = true;
     cached_decode_plan_.bm = bm_;
     cached_decode_plan_.session_id = req.session_id;
@@ -3955,13 +3924,11 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     cached_decode_plan_.flat = std::move(flat);
     cached_decode_plan_.host_read_keys = std::move(host_read_keys);
   }
-  if (!seed_only) {
-    active_resource_phase_ = 1;
-    active_resource_session_ = req.session_id;
-    active_resource_kv_geometry_ = req.kv_geometry;
-    active_prefill_res_rows_ = 0;
-    active_prefill_res_layers_.clear();
-  }
+  active_resource_phase_ = 1;
+  active_resource_session_ = req.session_id;
+  active_resource_kv_geometry_ = req.kv_geometry;
+  active_prefill_res_rows_ = 0;
+  active_prefill_res_layers_.clear();
   return true;
 }
 
@@ -3992,7 +3959,7 @@ bool Engine::ensure_decode_resource_plan(std::string* err, const Session* sessio
     const auto target = (forced_.shape.decode == DecodeLayout::stay_in_prefill && !forced_.shape.layers.empty())
                             ? std::span<const LayerShape>(forced_.shape.layers)
                             : std::span<const LayerShape>(default_resource_layers_);
-    return publish_decode_resource_plan(target, err, /*seed_only=*/false, sid, kv_geom, sess_cap);
+    return publish_decode_resource_plan(target, err, sid, kv_geom, sess_cap);
   }
   if (unified_loop_available()) {
     if (!session && plan_allocator_.active_phase() == 1) {
@@ -4039,7 +4006,6 @@ bool Engine::ensure_decode_resource_plan(std::string* err, const Session* sessio
     areq.bound_model = binding_ptr;
     areq.plan = &home;
     areq.work = dec_work;
-    areq.seed_only = false;
     areq.include_lent_in_arena = false;
     areq.active_classes_mask = resource_active_classes_mask_;
     areq.vmm_cost = resource_vmm_cost_;
@@ -4063,7 +4029,7 @@ bool Engine::ensure_decode_resource_plan(std::string* err, const Session* sessio
       active_resource_session_ == sid && active_resource_kv_geometry_ == kv_geom)
     return true;
   if (active_resource_phase_ < 0 && default_resource_layers_.empty()) return true;
-  return publish_decode_resource_plan(default_resource_layers_, err, /*seed_only=*/false, sid, kv_geom, sess_cap);
+  return publish_decode_resource_plan(default_resource_layers_, err, sid, kv_geom, sess_cap);
 }
 
 bool Engine::publish_prefill_resource_plan_for_shape(
@@ -4145,10 +4111,10 @@ bool Engine::publish_prefill_resource_plan_for_shape(
       return true;
     }
     plan_allocator_.invalidate();
-    if (api_->set_resource_plan(bm_, cached_prefill_plan_.flat.c_plan()) != 0) {
-      const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-      resource_plan_error_ = berr ? berr : "set_resource_plan failed";
-      if (err) *err = std::string("set_resource_plan (prefill): ") + resource_plan_error_;
+    if (api_->enter_prefill(bm_, cached_prefill_plan_.flat.c_pass()) != 0) {
+      const char* berr = api_->last_error ? api_->last_error() : "enter_prefill failed";
+      resource_plan_error_ = berr ? berr : "enter_prefill failed";
+      if (err) *err = std::string("enter_prefill: ") + resource_plan_error_;
       return false;
     }
     active_resource_phase_ = 0;
@@ -4287,10 +4253,10 @@ bool Engine::publish_prefill_resource_plan_for_shape(
   }
   plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
   plan_allocator_.invalidate();
-  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
-    const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
-    resource_plan_error_ = berr ? berr : "set_resource_plan failed";
-    if (err) *err = std::string("set_resource_plan (prefill): ") + resource_plan_error_;
+  if (api_->enter_prefill(bm_, flat.c_pass()) != 0) {
+    const char* berr = api_->last_error ? api_->last_error() : "enter_prefill failed";
+    resource_plan_error_ = berr ? berr : "enter_prefill failed";
+    if (err) *err = std::string("enter_prefill: ") + resource_plan_error_;
     return false;
   }
   // A pass manifest is position-invariant across chunks when all stateful objects (KV and recurrent_state)

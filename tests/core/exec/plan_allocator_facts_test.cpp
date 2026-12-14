@@ -265,14 +265,17 @@ struct MockBackend {
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
 };
 
-int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_clear(flyx_bmodel*) { return 0; }
+int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   auto* mock = reinterpret_cast<MockBackend*>(bm);
   ++mock->calls;
   if (mock->fail_next > 0) {
     --mock->fail_next;
     return -1;
   }
-  mock->last_phase = plan->phase;
+  mock->last_phase = phase;
   mock->last_pull_ahead = plan->pull_ahead;
   mock->last_stage_ahead = plan->stage_ahead;
   mock->last_device_budget_bytes = plan->device_budget_bytes;
@@ -280,21 +283,21 @@ int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
     mock->bound[o.key] = BoundObject{o.keep, o.host_tier, o.compute_target, o.release_source_on_move};
-    if (plan->out_object_host_pageable && !mock->live_host_tiers.empty()) {
+    if (plan->out_object_host_tier && !mock->live_host_tiers.empty()) {
       const auto it = mock->live_host_tiers.find(o.key);
-      plan->out_object_host_pageable[i] = (it != mock->live_host_tiers.end()) ? it->second : uint8_t(2u);
+      plan->out_object_host_tier[i] = (it != mock->live_host_tiers.end()) ? it->second : uint8_t(2u);
     }
   }
-  if (plan->phase != 4u) {
-    mock->bound_resident_weights.clear();
-    for (uint32_t i = 0; i < plan->n_objects; ++i) {
-      const flyx_res_object& o = plan->objects[i];
-      if (o.resident && (kWeightBits & (1u << uint32_t(o.kind))) != 0) mock->bound_resident_weights.insert(o.key);
-    }
+  mock->bound_resident_weights.clear();
+  for (uint32_t i = 0; i < plan->n_objects; ++i) {
+    const flyx_res_object& o = plan->objects[i];
+    if (o.resident && (kWeightBits & (1u << uint32_t(o.kind))) != 0) mock->bound_resident_weights.insert(o.key);
   }
   if (mock->write_mask && plan->out_active_classes_mask) *plan->out_active_classes_mask = mock->mask_to_write;
   return 0;
 }
+int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 0u); }
+int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 1u); }
 
 const char* mock_last_error() { return "mock refused the plan"; }
 
@@ -305,7 +308,11 @@ struct Fixture {
   Fixture() {
     api.abi_version = FLYX_BACKEND_ABI_VERSION;
     api.struct_size = sizeof(flyx_backend_api);
-    api.set_resource_plan = mock_set_resource_plan;
+    api.reserve_resources = mock_reserve;
+    api.place_weights = mock_place;
+    api.enter_prefill = mock_enter_prefill;
+    api.enter_decode = mock_enter_decode;
+    api.clear_resources = mock_clear;
     api.last_error = mock_last_error;
   }
   AllocateRequest req(const UnifiedPlan* p, int64_t pos = 0) {
@@ -409,16 +416,13 @@ void test_backend_failure_then_same_plan() {
   CHECK(w && w->resident.count(key_at(tiny_ids().exp[2])) == 1 && w->resident.count(key_at(tiny_ids().exp[0])) == 0);
 }
 
-// A seed (phase 4) moves nothing: it is never the active layout, and it does not change the epoch.
+// Seeding last_decode_resident_keys in core touches nothing on the backend: never active layout, never bumps epoch.
 void test_seed_is_not_bound_state() {
   Fixture f;
   const UnifiedPlan home = make_plan(1, 1, {0, 1}, true, 0x5E);
-  AllocateRequest seed = f.req(&home);
-  seed.seed_only = true;
   const uint64_t e0 = f.alloc.epoch();
-  const PreparedExecution s = f.alloc.prepare(seed);
-  CHECK(s.ok);
-  CHECK(f.mock.last_phase == 4u);
+  f.alloc.seed_last_decode_keys(home.resident_keys);
+  CHECK(f.mock.calls == 0);
   CHECK(f.alloc.active_weights() == nullptr);
   CHECK(f.alloc.active_phase() == -1);
   CHECK(f.alloc.epoch() == e0);
@@ -429,15 +433,10 @@ void test_seed_is_not_bound_state() {
   const auto w = f.alloc.active_weights();
   const uint64_t e1 = f.alloc.epoch();
   CHECK(w != nullptr);
-  CHECK(f.alloc.prepare(seed).ok);  // seeding again keeps the bound prefill layout
+  f.alloc.seed_last_decode_keys(home.resident_keys);  // seeding again keeps the bound prefill layout
   CHECK(f.alloc.active_weights().get() == w.get());
   CHECK(f.alloc.active_phase() == 0);
   CHECK(f.alloc.epoch() == e1);
-
-  f.mock.fail_next = 1;
-  const PreparedExecution sf = f.alloc.prepare(seed);
-  CHECK(!sf.ok && sf.failure == PrepareFailure::backend_unknown);
-  CHECK(f.alloc.active_weights() == nullptr);  // the backend's state after a failed seed is unknown
 }
 
 // Known-empty vs unknown: an all-streamed bind is known to hold no weight; classes the backend or the manifest cannot

@@ -14,7 +14,7 @@ struct LoadReservation {
   uint64_t stream_arena_bytes = 0;
   uint64_t held_peak_bytes = 0;
 };
-void set_load_reservation(flyx_resource_plan& result, const LoadReservation* hand, uint64_t decode_estimate);
+void set_load_reservation(flyx_res_layout& result, const LoadReservation* hand, uint64_t decode_estimate);
 
 // A positive model limit can only tighten a system quote. Zero forces pageable weights separately.
 uint64_t pinned_budget_limit(uint64_t available, int64_t explicit_mb);

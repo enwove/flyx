@@ -164,7 +164,11 @@ extern "C" {
 /* ABI 123: flyx_resource_plan::carried_prefill_bytes (appended): optional [0, carried_prefill_bytes) prefix reserved
  * inside the pre-mapped streaming arena for a prefill pass's carried row buffers so wide prefills allocate 0 bytes
  * outside DevicePool and never chop high-zone pool weights at phase=0. */
-#define FLYX_BACKEND_ABI_VERSION 123u
+/* ABI 124: explicit resource-plan operations replace phase-multiplexed set_resource_plan & flyx_resource_plan (and
+ * remove phase=4 seed): reserve_resources, place_weights (taking flyx_res_layout), enter_prefill, enter_decode (taking
+ * flyx_res_pass_plan), and clear_resources; adds flyx_res_slot, flyx_res_clobber, FLYX_RES_PIECE_PROMOTE on
+ * flyx_res_piece::flags, and core-supplied held_peak_bytes / stage_ring_bytes. */
+#define FLYX_BACKEND_ABI_VERSION 124u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2292,6 +2296,9 @@ typedef struct {
   uint8_t pad_abi110[3];
 } flyx_res_object;
 
+/* Piece flags on flyx_res_piece::flags (ABI 124). */
+#define FLYX_RES_PIECE_PROMOTE (1u << 0)  /* final-pass pull landing in its decode slot: adopt in place */
+
 typedef struct {
   int32_t object;
   int32_t slice;
@@ -2299,8 +2306,34 @@ typedef struct {
   uint64_t offset;
   uint64_t arena_offset;  /* ABI 103: byte offset in the streaming arena, or FLYX_RES_NO_ARENA_OFFSET */
   int32_t copy_group;     /* ABI 103: >= 0 groups consecutive pull pieces into one CoalescedCopy block; -1 = none */
-  int32_t pad_copy;
+  uint32_t flags;         /* ABI 124: FLYX_RES_PIECE_* */
 } flyx_res_piece;
+
+/* Sentinel for flyx_res_slot::pool_offset when a resident object keeps its own fixed VA (never pool-packed). */
+#define FLYX_RES_FIXED_VA (~(uint64_t)0)
+
+/* Slot flags on flyx_res_slot::flags (ABI 124). */
+#define FLYX_RES_SLOT_DUAL_COPY (1u << 0)  /* host mirror kept; prefill clobber is drop */
+
+/* Core-assigned slot inside the shared DevicePool (or FLYX_RES_FIXED_VA for persistent KV/state). */
+typedef struct {
+  int32_t object;
+  uint32_t flags;       /* FLYX_RES_SLOT_* */
+  uint64_t pool_offset; /* 256B-aligned offset from DevicePool base, or FLYX_RES_FIXED_VA */
+  uint64_t bytes;       /* logical slot bytes */
+} flyx_res_slot;
+
+typedef enum {
+  FLYX_RES_CLOBBER_DROP = 0,  /* host mirror valid: invalidate device slot */
+  FLYX_RES_CLOBBER_EVICT = 1  /* single copy: async D2H before first_write_step */
+} flyx_res_clobber_action;
+
+typedef struct {
+  int32_t object;
+  int32_t first_write_step;
+  uint8_t action; /* flyx_res_clobber_action */
+  uint8_t pad[7];
+} flyx_res_clobber;
 
 typedef struct {
   int32_t kind;  /* flyx_res_step_kind */
@@ -2336,58 +2369,74 @@ typedef struct {
   uint32_t wake_ns, row_transfer_ns, serial_ns;
 } flyx_cold_split;
 
+/* ABI 124: load-time VA reservation (reserve_resources) and initial weight placement (place_weights). */
 typedef struct {
   uint32_t struct_size;
-  uint32_t phase;  /* 0 = prefill, 1 = decode, 2 = load VA reservation + weight migration, 3 = early VA reservation only, 4 = decode prewarm + resident-hold seed */
+  uint32_t n_objects;
+  uint64_t session_id;
+  const flyx_res_object* objects;
+  const flyx_res_slot* resident;
+  uint32_t n_resident;
+  uint32_t n_resident_spans;
+  const flyx_res_piece* resident_spans;
+  const flyx_cold_split* cold_splits;
+  uint32_t n_cold_splits;
+  uint32_t pad0;
+  uint64_t device_pool_va_bytes;      /* VA ceiling reserved once for DevicePool, never relocated */
+  uint64_t max_workspace_bytes;
+  uint64_t held_peak_bytes;
+  uint64_t pinned_peak_bytes;
+  uint64_t pageable_peak_bytes;
+  uint64_t device_budget_bytes;       /* 0 = unspecified; >0 = core's live device VRAM ceiling */
+  /* ABI 114: place_weights only (NULL on reserve_resources): core's reader for deferred expert packing. */
+  const flyx_file_reads* file_reads;
+  uint64_t* out_object_bytes;         /* optional (length n_objects): exact backend-packed bytes */
+  flyx_res_vmm_cost* out_vmm_cost;
+  uint32_t* out_active_classes_mask;
+  uint8_t* out_object_host_tier;      /* optional (length n_objects): 0=pinned, 1=pageable, 2=none */
+} flyx_res_layout;
+
+/* ABI 124: executable pass publication for enter_prefill and enter_decode. */
+typedef struct {
+  uint32_t struct_size;
+  uint32_t n_objects;
+  uint64_t session_id;
   int32_t rows;
   int32_t pass_rows;
   int32_t sub_rows;
-  int32_t order;   /* 0 = pass_by_pass, 1 = layer_by_layer */
-  uint64_t peak_bytes;
-  uint64_t max_workspace_bytes;
+  int32_t order;        /* 0 = pass_by_pass, 1 = layer_by_layer */
+  int32_t pull_ahead;   /* steps ahead to issue H2D pulls (>= 1); 0 = default 1 */
+  int32_t stage_ahead;
   const flyx_res_object* objects;
-  uint32_t n_objects;
-  int32_t pull_ahead;  /* steps ahead to issue H2D pulls (>= 1); 0 = legacy default 1 (reuses ABI 100 pad, size unchanged) */
   const flyx_res_step* steps;
   uint32_t n_steps;
-  uint32_t pad1;
+  uint32_t n_pieces;
+  const flyx_res_piece* pieces;
   const flyx_res_piece* pull_before_first;
   uint32_t n_pull_before_first;
-  uint32_t pad2;
-  const flyx_res_piece* pieces;
-  uint32_t n_pieces;
-  uint32_t pad3;
-  flyx_res_vmm_cost* out_vmm_cost;  /* optional: if non-NULL, backend fills measured per-granule VMM costs */
-  const flyx_res_piece* stage_before_first;  /* ABI 102: pageable pieces staged before the first pull */
   uint32_t n_stage_before_first;
-  int32_t stage_ahead;  /* ABI 102: steps before the pull issue a stage is emitted (informational; lists carry it) */
-  int32_t pad_stage;
-  uint64_t stream_arena_bytes;        /* ABI 103: pre-mapped streaming arena size from plan_stream_arena */
-  uint64_t stream_arena_align;        /* ABI 103: base alignment of arena offsets (256 B) */
-  uint32_t* out_active_classes_mask;  /* ABI 103: optional; if non-NULL, backend writes its active ObjectClass bitmask */
-  uint64_t host_peak_bytes;           /* ABI 105: walk's pinned host pool peak (KV/row write-backs + pageable stage ring) */
-  uint64_t* out_object_bytes;         /* ABI 109: optional; if non-NULL on phase 2/3, backend writes actual packed bytes per object (length n_objects) */
-  uint64_t host_pageable_peak_bytes;  /* ABI 110: walk's simultaneous pageable host pool peak (weights + pageable KV) */
-  /* ABI 114: phase 2 only (NULL on every other phase, which ignores it): the reads of the model file the core gave the
-   * open (flyx_open_options::file_reads, the same object, kept by the core from that open to this call), for the
-   * experts that open deferred (expert_pack=publish) and this publish packs; NULL: the backend reads the mapping.
-   * Valid only while set_resource_plan runs: every ticket begun is ended before it returns, refused or not, and the
-   * backend keeps neither the pointer nor a ticket past it.  The ABI 84 rules otherwise. */
-  const flyx_file_reads* file_reads;
-  /* ABI 115: optional sparse active byte ranges for Keep::resident and Keep::host_read persistent state objects.
-   * When an object has one or more entries here, the backend maps/commits only those byte ranges (granule-rounded)
-   * onto its full max_bytes VA reservation instead of the whole [0, bytes) capacity. NULL/0 keeps whole-object. */
+  const flyx_res_piece* stage_before_first;
+  const flyx_res_slot* resident;      /* core-assigned pool slots & fixed-VA markers */
+  uint32_t n_resident;
+  uint32_t n_clobbers;
+  const flyx_res_clobber* clobbers;   /* enter_prefill: decode slots overwritten by the pass */
   const flyx_res_piece* resident_spans;
   uint32_t n_resident_spans;
-  uint32_t pad_abi115;
-  uint64_t session_id; /* session whose mutable objects this publication may replace */
-  const flyx_cold_split* cold_splits; /* ABI 118: indexed by physical layer, borrowed during set_resource_plan */
   uint32_t n_cold_splits;
-  uint32_t pad_abi120;
-  uint64_t device_budget_bytes;       /* ABI 120: 0 = unspecified; >0 = core's live device VRAM ceiling for this publication */
-  uint8_t* out_object_host_pageable;  /* ABI 120: optional (length n_objects); post-publish live host backing tier: 0 = pinned, 1 = pageable, 2 = no host backing */
-  uint64_t carried_prefill_bytes;     /* ABI 123: optional [0, carried_prefill_bytes) streaming-arena prefix reserved for carried prefill row buffers (phase 0 only) */
-} flyx_resource_plan;
+  const flyx_cold_split* cold_splits;
+  uint64_t stream_arena_bytes;
+  uint64_t stream_arena_align;
+  uint64_t carried_prefill_bytes;     /* [0, carried_prefill_bytes) arena prefix for carried prefill buffers */
+  uint64_t max_workspace_bytes;
+  uint64_t held_peak_bytes;           /* core's walk device held peak */
+  uint64_t pinned_peak_bytes;         /* core's walk pinned host peak */
+  uint64_t pageable_peak_bytes;       /* core's walk pageable host peak */
+  uint64_t stage_ring_bytes;          /* core's pinned staging ring capacity */
+  uint64_t device_budget_bytes;       /* 0 = unspecified; >0 = core's live device VRAM ceiling */
+  flyx_res_vmm_cost* out_vmm_cost;
+  uint32_t* out_active_classes_mask;
+  uint8_t* out_object_host_tier;      /* optional (length n_objects): 0=pinned, 1=pageable, 2=none */
+} flyx_res_pass_plan;
 
 /* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */
 typedef struct {
@@ -2773,10 +2822,13 @@ typedef struct flyx_backend_api {
   /* Optional read-only limit on expert backing bytes that can become host-resident in one shrink.
    * Counts the pool already allocated, including mirrors of resident pages, before any new host allocation. */
   int (*expert_move_room)(flyx_bmodel* m, flyx_expert_move_room* room);
-  /* ABI 100: optional. Supply the model's resource object table and walk step lists (pull, write-back, release, and
-   * per-step workspace bytes) so the backend executes directly from the manifest without making placement decisions.
-   * plan == NULL clears the active step plan. Returns 0 on success, negative on error. */
-  int (*set_resource_plan)(flyx_bmodel* m, const flyx_resource_plan* plan);
+  /* ABI 124: explicit resource-plan operations (replaces phase-multiplexed set_resource_plan). All five are set
+   * together (or all NULL on backends without manifest execution). Returns 0 on success, negative on error. */
+  int (*reserve_resources)(flyx_bmodel* m, const flyx_res_layout* layout);
+  int (*place_weights)(flyx_bmodel* m, const flyx_res_layout* layout);
+  int (*enter_prefill)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+  int (*enter_decode)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+  int (*clear_resources)(flyx_bmodel* m);
   /* ABI 105: optional. Return the legacy host weight bytes currently held by `m` that paged migration will free
    * layer-by-layer (0 if unoffloaded or already migrated). */
   int (*legacy_migratable_host_bytes)(flyx_bmodel* m, uint64_t* out_bytes);
@@ -2913,9 +2965,11 @@ static inline int flyx_backend_has_prefill_workspace_budget(const flyx_backend_a
 }
 
 static inline int flyx_backend_has_resource_plan(const flyx_backend_api* api) {
-  return api && api->abi_version >= 100u &&
-         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, set_resource_plan) + sizeof(api->set_resource_plan)) &&
-         api->set_resource_plan != 0;
+  return api && api->abi_version >= 124u &&
+         api->struct_size >=
+             (uint32_t)(offsetof(flyx_backend_api, clear_resources) + sizeof(api->clear_resources)) &&
+         api->reserve_resources != 0 && api->place_weights != 0 && api->enter_prefill != 0 &&
+         api->enter_decode != 0 && api->clear_resources != 0;
 }
 static inline int flyx_backend_has_prefill_workspace_minimum(const flyx_backend_api* api) {
   return api && api->abi_version >= 113u &&

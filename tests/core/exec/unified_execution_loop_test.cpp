@@ -243,10 +243,19 @@ struct MockBackendState {
   int last_phase = -1;
 };
 
-int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_clear(flyx_bmodel*) { return 0; }
+int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
   auto* st = reinterpret_cast<MockBackendState*>(bm);
   ++st->set_plan_calls;
-  st->last_phase = plan ? int(plan->phase) : -1;
+  st->last_phase = plan ? 0 : -1;
+  return 0;
+}
+int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
+  auto* st = reinterpret_cast<MockBackendState*>(bm);
+  ++st->set_plan_calls;
+  st->last_phase = plan ? 1 : -1;
   return 0;
 }
 
@@ -340,7 +349,11 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   flyx_backend_api mock_api{};
   mock_api.abi_version = FLYX_BACKEND_ABI_VERSION;
   mock_api.struct_size = sizeof(flyx_backend_api);
-  mock_api.set_resource_plan = mock_set_resource_plan;
+  mock_api.reserve_resources = mock_reserve;
+  mock_api.place_weights = mock_place;
+  mock_api.enter_prefill = mock_enter_prefill;
+  mock_api.enter_decode = mock_enter_decode;
+  mock_api.clear_resources = mock_clear;
 
   LoopContext lctx;
   lctx.api = &mock_api;
@@ -2712,7 +2725,11 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   flyx_backend_api api{};
   api.abi_version = FLYX_BACKEND_ABI_VERSION;
   api.struct_size = sizeof(api);
-  api.set_resource_plan = mock_set_resource_plan;
+  api.reserve_resources = mock_reserve;
+  api.place_weights = mock_place;
+  api.enter_prefill = mock_enter_prefill;
+  api.enter_decode = mock_enter_decode;
+  api.clear_resources = mock_clear;
   LoopContext ctx;
   ctx.model = &model;
   ctx.allocator = &allocator;

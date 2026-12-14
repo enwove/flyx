@@ -264,16 +264,16 @@ void borrow_keeps_session() {
       flyx_gen_params g{};
       g.limit = 64;
       flyx_round_result rr{};
-      check(api->set_resource_plan(v.bm, vlm_plans.prefill.c_plan()) == 0,
-            v.name + ": phase-0 before prefill: " + api->last_error());
+      check(api->enter_prefill(v.bm, vlm_plans.prefill.c_pass()) == 0,
+            v.name + ": enter_prefill before prefill: " + api->last_error());
       if (api->prefill(v.prefill, seq, prompt.data(), int32_t(prompt.size()), &g) != 0 || api->read(seq, &rr) != 0) {
         check(false, v.name + ": prefill: " + api->last_error());
         api->seq_free(seq);
         return out;
       }
       out.push_back(rr.tokens[0]);
-      check(api->set_resource_plan(v.bm, vlm_plans.decode.c_plan()) == 0,
-            v.name + ": phase-1 before decode: " + api->last_error());
+      check(api->enter_decode(v.bm, vlm_plans.decode.c_pass()) == 0,
+            v.name + ": enter_decode before decode: " + api->last_error());
       bool encoded = false;
       while (out.size() < 24) {
         if (api->launch(round, seq, &g) != 0 || api->read(seq, &rr) != 0) {

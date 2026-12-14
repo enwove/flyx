@@ -1712,17 +1712,28 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     }
     out.steps.push_back(fs);
   }
-  out.header.struct_size = uint32_t(sizeof(flyx_resource_plan));
-  out.header.phase = req.phase == interfaces::ManifestPhase::decode ? 1u : 0u;
+  out.is_decode = (req.phase == interfaces::ManifestPhase::decode);
+  out.header.struct_size = uint32_t(sizeof(flyx_res_pass_plan));
   out.header.session_id = req.session_id;
   out.header.rows = req.rows;
   out.header.pass_rows = req.pass_rows;
   out.header.sub_rows = req.sub_rows;
   out.header.order = req.order == interfaces::ManifestOrder::layer_by_layer ? 1 : 0;
-  out.header.peak_bytes = walk_result.peak_bytes;
   out.header.pull_ahead = walk_plan ? walk_plan->pull_ahead : 0;
+  out.header.stage_ahead = walk_plan ? walk_plan->stage_ahead : 0;
   out.header.max_workspace_bytes = max_ws;
+  out.header.held_peak_bytes = walk_result.held_peak_bytes;
+  out.header.pinned_peak_bytes = walk_result.host_peak_bytes;
+  out.header.pageable_peak_bytes = walk_result.host_pageable_peak_bytes;
+  out.header.stage_ring_bytes = walk_result.stage_ring_bytes;
+  out.header.stream_arena_bytes = (arena && arena->valid) ? arena->arena_bytes : 0;
+  out.header.stream_arena_align = (arena && arena->valid) ? arena->alignment_bytes : kStreamArenaAlignBytes;
+  out.header.carried_prefill_bytes =
+      (arena && arena->valid) ? arena->carried_prefill_bytes : walk_result.carried_prefill_bytes;
+  out.header.device_budget_bytes = 0;
   out.header.out_vmm_cost = nullptr;
+  out.header.out_active_classes_mask = nullptr;
+  out.header.out_object_host_tier = nullptr;
   for (const auto& p : walk_result.stage_before_first) {
     out.stage_before_first.push_back(make_plain_piece(p));
   }
@@ -1731,18 +1742,6 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   }
   out.cold_splits = wp.cold_splits;
   out.rebind_pointers();
-  out.header.pad_abi115 = 0;
-  out.header.stage_ahead = walk_plan ? walk_plan->stage_ahead : 0;
-  out.header.stream_arena_bytes = (arena && arena->valid) ? arena->arena_bytes : 0;
-  out.header.stream_arena_align = (arena && arena->valid) ? arena->alignment_bytes : kStreamArenaAlignBytes;
-  out.header.out_active_classes_mask = nullptr;
-  out.header.host_peak_bytes = walk_result.host_peak_bytes;
-  out.header.host_pageable_peak_bytes = walk_result.host_pageable_peak_bytes;
-  out.header.pad_abi120 = 0;
-  out.header.device_budget_bytes = 0;
-  out.header.out_object_host_pageable = nullptr;
-  out.header.carried_prefill_bytes =
-      (arena && arena->valid) ? arena->carried_prefill_bytes : walk_result.carried_prefill_bytes;
   return out;
 }
 
@@ -1810,11 +1809,11 @@ TransitionHostDeltas transition_host_deltas(const interfaces::ResourceManifest& 
   return d;
 }
 
-uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t active_classes_mask,
+uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, bool is_decode, uint32_t active_classes_mask,
                                       uint64_t granule_bytes, uint64_t existing_arena_mapped_bytes,
                                       int* peak_step_out) {
   if (peak_step_out) *peak_step_out = 0;
-  if (active_classes_mask == 0 || plan.phase == 2u) return 0;
+  if (active_classes_mask == 0) return 0;
   const uint64_t gran = granule_bytes > 0 ? granule_bytes : kLegacyVmmGranuleBytes;
   auto round_up_g = [&](uint64_t b) { return ceil_granules(b, gran) * gran; };
   auto obj_active = [&](int32_t obj_idx) -> bool {
@@ -1824,7 +1823,7 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
   };
   const bool ws_active = (active_classes_mask & kWorkspaceClassBit) != 0u;
 
-  uint64_t active_arena_end = (plan.phase == 0u) ? plan.carried_prefill_bytes : 0;
+  uint64_t active_arena_end = !is_decode ? plan.carried_prefill_bytes : 0;
   auto scan_piece = [&](const flyx_res_piece& p) {
     if (p.bytes > 0 && obj_active(p.object) && p.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
       active_arena_end = std::max(active_arena_end, p.arena_offset + p.bytes);
@@ -1841,7 +1840,7 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
     for (uint32_t k = 0; k < st.release_count; ++k) scan_piece(plan.pieces[st.release_offset + k]);
   }
   const uint64_t needed_arena_bytes = active_arena_end > 0 ? plan.stream_arena_bytes : 0;
-  const bool release_arena_for_decode = (plan.phase == 1u && needed_arena_bytes == 0);
+  const bool release_arena_for_decode = (is_decode && needed_arena_bytes == 0);
   const uint64_t arena_mapped_target =
       release_arena_for_decode
           ? 0
@@ -1852,9 +1851,9 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
   uint64_t peak_dev_bytes = 0;
   int peak_step = 0;
   std::unordered_map<int32_t, std::vector<uint32_t>> sim_refs;
-  // PagedRuntime::load_plan skips these for every piece of a decode plan, resident pins included.
+  // PagedRuntime skips these for every piece of a decode plan, resident pins included.
   auto skip_decode_seq_object = [&](int32_t obj_idx) {
-    if (plan.phase != 1u || obj_idx < 0 || uint32_t(obj_idx) >= plan.n_objects) return false;
+    if (!is_decode || obj_idx < 0 || uint32_t(obj_idx) >= plan.n_objects) return false;
     const flyx_res_object& fo = plan.objects[obj_idx];
     return lives_in_decode_seq_allocation(interfaces::ObjectKind(fo.kind), interfaces::OwnerKind(fo.owner_kind));
   };

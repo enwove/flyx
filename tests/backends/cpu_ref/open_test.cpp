@@ -313,16 +313,15 @@ int main() {
       experts.compute_target = FLYX_RES_COMPUTE_CPU;
       experts.name = "L0.experts";
       experts.bytes = experts.max_bytes = 4096;
-      flyx_resource_plan plan{};
+      flyx_res_pass_plan plan{};
       plan.struct_size = uint32_t(sizeof(plan));
-      plan.phase = 1;
       plan.objects = &experts;
       plan.n_objects = 1;
-      check(api->set_resource_plan(bm, &plan) != 0 &&
+      check(api->enter_decode(bm, &plan) != 0 &&
                 std::string(api->last_error()).find("CPU cold experts") != std::string::npos,
             what + ": a plan handing the CPU cold experts is refused");
       experts.compute_target = FLYX_RES_COMPUTE_GPU_HOST_READ;
-      check(api->set_resource_plan(bm, &plan) == 0, what + ": the same plan on the GPU's path is taken");
+      check(api->enter_decode(bm, &plan) == 0, what + ": the same plan on the GPU's path is taken");
       api->close(bm);
     }
   }

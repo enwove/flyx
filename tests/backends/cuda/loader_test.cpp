@@ -3075,10 +3075,10 @@ void qsa_free_refused(const char* path) {
     std::vector<uint64_t> probed(man.objects.size(), 0);
     {
       auto flat3 = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
-      flat3.mutable_c_plan()->phase = 3u;
-      flat3.mutable_c_plan()->out_object_bytes = probed.data();
-      require(api->set_resource_plan(m, flat3.c_plan()) == 0,
-              (std::string("materialize QSA model (phase 3): ") + (api->last_error() ? api->last_error() : "")).c_str());
+      flyx_res_layout res_layout = flat3.make_layout();
+      res_layout.out_object_bytes = probed.data();
+      require(api->reserve_resources(m, &res_layout) == 0,
+              (std::string("materialize QSA model (reserve): ") + (api->last_error() ? api->last_error() : "")).c_str());
     }
     for (size_t i = 0; i < man.objects.size(); ++i)
       if (probed[i] > 0) man.objects[i].bytes = probed[i];
@@ -3089,9 +3089,9 @@ void qsa_free_refused(const char* path) {
     const auto wr2 = flyx::plan::walk(man, wp);
     const auto arena2 = flyx::plan::plan_stream_arena(man, wp, wr2);
     auto flat2 = flyx::plan::flatten_resource_plan(man, wr2, mreq, 0, nullptr, &wp, &arena2);
-    flat2.mutable_c_plan()->phase = 2u;
-    require(api->set_resource_plan(m, flat2.c_plan()) == 0,
-            (std::string("materialize QSA model (phase 2): ") + (api->last_error() ? api->last_error() : "")).c_str());
+    const flyx_res_layout place_layout = flat2.make_layout();
+    require(api->place_weights(m, &place_layout) == 0,
+            (std::string("materialize QSA model (place): ") + (api->last_error() ? api->last_error() : "")).c_str());
   }
   flyx_seq* seq = nullptr;
   require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),
@@ -5166,11 +5166,11 @@ void resource_oom_and_retry() {
     const auto wr = flyx::plan::walk(man, wp);
     ManifestRequest req{};
     req.phase = ManifestPhase::decode, req.rows = 1, req.pass_rows = 1, req.round_rows = 1;
-    for (uint32_t ph : {3u, 2u, 1u}) {
-      auto flat = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, nullptr);
-      flat.mutable_c_plan()->phase = ph;
-      require(api->set_resource_plan(m, flat.c_plan()) == 0, "materialize tiny model for resource_oom_and_retry");
-    }
+    auto flat = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, nullptr);
+    const flyx_res_layout lay = flat.make_layout();
+    require(api->reserve_resources(m, &lay) == 0 && api->place_weights(m, &lay) == 0 &&
+                api->enter_decode(m, flat.c_pass()) == 0,
+            "materialize tiny model for resource_oom_and_retry");
   }
 
   // Baseline seq_new_in: count stream and event creations during sequence construction.
@@ -5406,11 +5406,13 @@ void host_arena_hosted(const char* path) {
       const auto wr = flyx::plan::walk(man, wp);
       const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
       prefill_plan = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
-      for (uint32_t ph : {3u, 2u, 0u}) {
-        prefill_plan.mutable_c_plan()->phase = ph;
-        require(api->set_resource_plan(m, prefill_plan.c_plan()) == 0,
-                (label + ": set_resource_plan: " + api->last_error()).c_str());
-      }
+      const flyx_res_layout pf_layout = prefill_plan.make_layout();
+      require(api->reserve_resources(m, &pf_layout) == 0,
+              (label + ": reserve_resources: " + api->last_error()).c_str());
+      require(api->place_weights(m, &pf_layout) == 0,
+              (label + ": place_weights: " + api->last_error()).c_str());
+      require(api->enter_prefill(m, prefill_plan.c_pass()) == 0,
+              (label + ": enter_prefill: " + api->last_error()).c_str());
       ManifestRequest dreq = mreq;
       dreq.phase = ManifestPhase::decode;
       dreq.rows = dreq.pass_rows = dreq.round_rows = 1;
@@ -5419,7 +5421,6 @@ void host_arena_hosted(const char* path) {
       dwp.keep.assign(dgm.manifest.objects.size(), flyx::plan::Keep::resident);
       const auto dwr = flyx::plan::walk(dgm.manifest, dwp);
       decode_plan = flyx::plan::flatten_resource_plan(dgm.manifest, dwr, dreq, 0, nullptr, &dwp, nullptr);
-      decode_plan.mutable_c_plan()->phase = 1u;
     }
     flyx_seq_size size{};
     require(api->seq_size(m, &layout, &size) == 0 && size.copies > 0 && size.device_positions == 0 && size.host > 0,
@@ -5440,14 +5441,14 @@ void host_arena_hosted(const char* path) {
       gen.limit = kCtx;
       std::vector<int32_t> out;
       flyx_round_result r{};
-      bool ok = api->set_resource_plan(m, prefill_plan.c_plan()) == 0;
+      bool ok = api->enter_prefill(m, prefill_plan.c_pass()) == 0;
       for (int at = 0; ok && at < kPrompt; at += kRows) {
         const int len = std::min(kRows, kPrompt - at);
         ok = api->prefill(pf, seq, prompt.data() + at, len, at + len == kPrompt ? &gen : nullptr) == 0;
       }
       ok = ok && api->read(seq, &r) == 0 && r.n_tokens == 1;
       if (ok) out.push_back(r.tokens[0]);
-      ok = ok && api->set_resource_plan(m, decode_plan.c_plan()) == 0;
+      ok = ok && api->enter_decode(m, decode_plan.c_pass()) == 0;
       for (int i = 0; ok && i < kRounds; ++i) {
         ok = api->launch(rd, seq, &gen) == 0 && api->read(seq, &r) == 0 && r.n_tokens == 1;
         if (ok) out.push_back(r.tokens[0]);
