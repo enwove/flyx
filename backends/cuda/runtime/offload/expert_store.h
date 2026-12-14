@@ -156,23 +156,14 @@ struct ColdMatrix {
   void resolve(int simd, bool integer, bool fast = false, bool exact = false);
   std::vector<uint8_t> data;
   std::vector<float> scales;
-  ExpertBankLayout bank{};
-  std::vector<uint8_t> archive;
-  uint8_t* archive_pinned = nullptr;
-  size_t archive_size_ = 0;
-  uint8_t* archive_data() { return archive_pinned ? archive_pinned : archive.data(); }
-  const uint8_t* archive_data() const { return archive_pinned ? archive_pinned : archive.data(); }
-  size_t archive_bytes() const { return archive_size_; }
   struct DevicePlanes {
     void* payload = nullptr;
     void* scale = nullptr;
     float* gains = nullptr;
   } resident;
   void exchange(int hot_slot, int cold_slot, int total, uint8_t* bounce);
-  void pack_banks(const flyx_weight& w, const ExpertLayout& layout, size_t all, uint8_t* pinned = nullptr,
-                  size_t most = 0);
   ColdMatrix(const flyx_weight& w, int hot, const ExpertLayout& layout, bool keep_data = true);
-  size_t bytes() const { return data.size() + scales.size() * sizeof(float) + archive.size(); }
+  size_t bytes() const { return data.size() + scales.size() * sizeof(float); }
   void prepare(float* input, bool vector_nvfp4) const;
   // The 8-bit inputs of quant_dot: ggml's Q8_0 blocks (ggml) or the GPU's q8 groups (prepare_cold_q8).
   void quantize(const float* input, ColdQ8* out) const;
@@ -218,16 +209,5 @@ void cold_visit(ColdPool& pool, const ColdVisit& visit);
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa max_isa);
 float cold_dot(int dtype, const uint8_t* row, const float* input, int cols);
 float cold_dot_scalar(int dtype, const uint8_t* row, const float* input, int cols);
-// A decode round's visit whose sum waits on the GPU for the host's word leaves its host side to the driver
-// (cold_driver.h) and returns.
-void hybrid_experts(const Pass& ps, const MoeBlock& f, const MoeScratch* sc, float* out, bool accumulate, bool fused);
-// A layer-major pass's MoE node on the CPU path (plan.cpp, LayerMajor): the layer's cold gate|up experts and its down
-// experts each staged as one bank (every bank's payloads, then scales, then gains, from the archive), once for all
-// its sub-passes, whose hybrid_experts calls launch each projection once over them (the bits of a launch a bank: a
-// pair's sums do not depend on the experts beside it); false where the staging's slots do not hold them or stage
-// through a bounce buffer (then each sub-pass stages its banks).  release: after the node, the slots the last sub-pass
-// did not release.
-bool hybrid_hold_prefill(const Pass& ps, const MoeBlock& f);
-void hybrid_release_prefill(const Pass& ps, const MoeBlock& f);
 
 }  // namespace flyx::cuda

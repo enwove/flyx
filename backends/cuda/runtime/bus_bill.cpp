@@ -211,8 +211,7 @@ std::vector<BusBill::Visit> BusBill::visits(const Pass& ps, size_t begin, size_t
     const auto& node = ps.p->nodes[i];
     const auto* block = ps.p->block[i];
     if (node.kind != FLYX_NODE_RUN || !block) return FLYX_BUS_OTHER;
-    if (ps.s->m->offload && ps.s->m->offload->wraps_node(size_t(node.block))) return FLYX_BUS_STAGING;
-    if (const auto* m = std::get_if<MoeBlock>(block); m && (m->mapped || m->cold_gu || !m->paged_groups.empty()))
+    if (const auto* m = std::get_if<MoeBlock>(block); m && !m->paged_groups.empty())
       return FLYX_BUS_COLD_EXPERTS;
     const auto* a = std::get_if<AttnBlock>(block);
     const auto* r = std::get_if<RelAttnBlock>(block);
@@ -275,23 +274,8 @@ void BusBill::charge(flyx_seq* s, flyx_bus_class kind, int represents) {
   bill_.classes[kind].seconds += v.seconds * represents;
   phase_ = stamp;
 }
-BusBill::OpenMaintenance BusBill::open_session(flyx_bmodel* m, flyx_seq* s) {
-  // Opening the first live session can promote pages observed by the preceding session.
-  // Keep only its interval while idle, so a parked session never polls or counts as an active request.
-  BusBill meter(m, 1, 0, 0);
-  meter.mark(s);
-  m->offload->on_session_open(m, s->st);
-  fence(s);
-  const auto end = meter.read();
-  OpenMaintenance out;
-  add(out.traffic, meter.phase_, end);
-  out.start_s = std::chrono::duration<double>(meter.phase_.time.time_since_epoch()).count();
-  std::lock_guard guard(meter.mutex_);
-  std::lock_guard lock(requests_mu);
-  out.present = true;
-  out.valid = meter.valid_;
-  out.shared = meter.generation_ != overlap;
-  return out;
+BusBill::OpenMaintenance BusBill::open_session(flyx_bmodel* /*m*/, flyx_seq* /*s*/) {
+  return {};
 }
 
 void BusBill::take_open_maintenance(OpenMaintenance& open) {

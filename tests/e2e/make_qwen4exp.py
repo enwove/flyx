@@ -799,7 +799,7 @@ def _add_plain_mtp_block(t, p, H, D, I, heads, kv_heads, rng):
 
 def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=True, hc_rank=32, ple=False, mtp=False,
                      qsa=True, gdn=True, gdn_dim=32, variant=None, norm_topk=True, extra=(), layer_types=None,
-                     idx_heads=4, idx_dim=32, pre="qwen35", shared_gate_2d=False):
+                     idx_heads=4, idx_dim=32, pre="qwen35", shared_gate_2d=False, qsa_group=4, qsa_budget=8):
     """A Qwen4 release's network scaled down, read as qwen4exp under another architecture name, against Transformers
     (Qwen4ExpForCausalLM, with dense: Qwen4ExpTextMLP in place of each layer's routed experts, as the dense Qwen4 sizes
     have; tied: lm_head the embedding's table, no output.weight) where it has hyper-connections, else against the
@@ -923,9 +923,9 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
         keys += [("u32", k, v) for k, v in ssm_keys.items()]
     if qsa:
         keys += [("u32", "attention.indexer.head_count", idx_heads), ("u32", "attention.indexer.key_length", DI),
-                 ("u32", "attention.indexer.top_k", 8)]
+                 ("u32", "attention.indexer.top_k", qsa_budget)]
         keys.append(("arr", "attention.compress_ratios",
-                     [4 if model.model.layers[i].layer_type != "linear_attention" else 0 for i in range(layers)] +
+                     [qsa_group if model.model.layers[i].layer_type != "linear_attention" else 0 for i in range(layers)] +
                      ([4 if hc and dense else 0] if mtp else [])))
     if dense:
         keys.append(("u32", "feed_forward_length", dense))
@@ -1129,6 +1129,8 @@ def write_qwen4_family(out):
                 [x for x in merged if x[0].startswith("blk.4.")] + [table, ("output.weight",) + tuple(table[1:])])
     write_qwen4_size(out, "qwen4_attn", "qwen4", dense=128, hc=False, qsa=False, gdn=False)
     write_qwen4_size(out, "qwen4_qsa_snapshot", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128)
+    write_qwen4_size(out, "qwen4_qsa_window24", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128, qsa_budget=24)
+    write_qwen4_size(out, "qwen4_qsa_large_group", "qwen4_dense", dense=128, tied=True, hc=False, gdn_dim=128, qsa_group=128, qsa_budget=256)
     write_qwen4_size(out, "qwen4_plain_moe", "qwen4moe", experts=16, hc=False, qsa=False, gdn=False)
     write_qwen4_size(out, "qwen4_bad_hc_rank", "qwen4", dense=128, hc=True, hc_rank=12)
     write_qwen4_size(out, "qwen4_unnormed", "qwen4moe", experts=16, norm_topk=False,

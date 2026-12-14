@@ -28,22 +28,9 @@ void size_cpu_mailbox(flyx_bmodel* m);
 // backend-packed byte size (e.g. GGML K-quant/IQ repacking or blocks=bf16) before VA reservation and migration.
 void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* objects);
 
-#ifdef FLYX_TEST_LEGACY_BIND
-// Migrates legacy WeightPages/LayerRing weights out of VRAM into packed host slabs before the first
-// executable plan (phase 0/1) pins resident weights into ObjectTable, so legacy and paged VRAM never coexist.
-void migrate_paged_weights_if_needed(flyx_bmodel* m);
-
-#endif
 // Called right after PagedRuntime::load_plan(plan).
 void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan = nullptr);
 
-#ifdef FLYX_TEST_LEGACY_BIND
-// Legacy weight bytes currently held on `m` that migrate_weights() frees (0 once migrated or unoffloaded).
-uint64_t legacy_migratable_host_bytes(const flyx_bmodel* m);
-uint64_t legacy_migratable_device_bytes(const flyx_bmodel* m);
-uint64_t legacy_migratable_pinned_bytes(const flyx_bmodel* m);
-
-#endif
 // True if `m` has migrated its weights onto PagedRuntime.
 bool has_paged_weights(const flyx_bmodel* m);
 

@@ -24,9 +24,12 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "core/interfaces/resource_manifest.h"
+#include "core/plan/resource_walk.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 #include "tests/common/tiny_vlm.h"
+#include "tests/common/tiny_vlm_plans.h"
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
 
@@ -138,6 +141,9 @@ struct Vlm {
   }
 };
 
+using flyx::test::TinyVlmPlans;
+using flyx::test::materialize_tiny_vlm;
+
 void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm = false) {
   TinyVlm vlm;
   Vlm v;
@@ -148,7 +154,7 @@ void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm 
   oo.kv_fp8 = 0;
   oo.vision_device = vision_device;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
-  if (paged_vmm) oo.options = "paged_skeleton=1";
+  oo.options = "paged_skeleton=1";
   if (v.api->open(&vlm.desc, &oo, &v.bm) != 0) {
     check(false, v.name + ": open: " + v.api->last_error());
     return;
@@ -224,10 +230,12 @@ void borrow_keeps_session() {
   oo.kv_fp8 = 0;
   oo.vision_device = FLYX_VISION_DEV_GPU;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
+  oo.options = "paged_skeleton=1";
   if (api->open(&vlm.desc, &oo, &v.bm) != 0) {
     check(false, v.name + ": open: " + api->last_error());
     return;
   }
+  const TinyVlmPlans vlm_plans = materialize_tiny_vlm(api, v.bm, /*second_attn=*/true, v.name);
   const int attn2 = vlm.attn2;
   std::vector<flyx_node> vision_nodes = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0},
                                          {FLYX_NODE_RUN, 9, 0, 0}, {FLYX_NODE_RUN, 10, 0, 0}};
@@ -326,12 +334,16 @@ void borrow_keeps_session() {
       flyx_gen_params g{};
       g.limit = 64;
       flyx_round_result rr{};
+      check(api->set_resource_plan(v.bm, vlm_plans.prefill.c_plan()) == 0,
+            v.name + ": phase-0 before prefill: " + api->last_error());
       if (api->prefill(v.prefill, seq, prompt.data(), int32_t(prompt.size()), &g) != 0 || api->read(seq, &rr) != 0) {
         check(false, v.name + ": prefill: " + api->last_error());
         api->seq_free(seq);
         return out;
       }
       out.push_back(rr.tokens[0]);
+      check(api->set_resource_plan(v.bm, vlm_plans.decode.c_plan()) == 0,
+            v.name + ": phase-1 before decode: " + api->last_error());
       std::vector<uint8_t> held;  // the copy's whole 16s of positions in the workspace before the image
       bool back = false;
       while (out.size() < 24) {
@@ -387,11 +399,13 @@ void inputs_in_row_buffers() {
       oo.vision_device = FLYX_VISION_DEV_GPU;
       oo.vision_quant = FLYX_VISION_QUANT_EXACT;
     }
+    oo.options = "paged_skeleton=1";
     flyx_bmodel* bm = nullptr;
     if (api->open(&vlm.desc, &oo, &bm) != 0) {
       check(false, name + ": open: " + api->last_error());
       continue;
     }
+    materialize_tiny_vlm(api, bm, /*second_attn=*/false, name);
     std::vector<flyx_node> nodes = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
                                     {FLYX_NODE_CONTEXT, 6, 0, 0}, {FLYX_NODE_RUN, 3, 1, 0}};
     flyx_program pp{FLYX_PHASE_PREFILL, 0, kPass, int32_t(nodes.size()), nodes.data()};

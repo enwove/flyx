@@ -12,6 +12,8 @@
 #include <string>
 #include <tuple>
 
+#include "backends/cuda/loader/layout.h"
+#include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/offload/exact_expert_split.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
@@ -19,6 +21,152 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 namespace flyx::cuda {
+
+std::vector<char> streamed_blocks(const flyx_model_desc& d, const std::vector<char>& draft, int resident) {
+  if (resident == INT_MAX || stream_refusal(d)) return {};
+  std::vector<char> result(size_t(d.n_blocks), 0);
+  int layer = -1;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (draft[size_t(i)]) continue;
+    const auto kind = d.blocks[i].kind;
+    if (kind == FLYX_BLOCK_ATTN || kind == FLYX_BLOCK_GDN)
+      ++layer;
+    else if (kind != FLYX_BLOCK_MLP && kind != FLYX_BLOCK_MOE)
+      continue;
+    if (layer < resident) continue;
+    if (kind != FLYX_BLOCK_MOE) result[size_t(i)] = 1;
+    if (i > 0 && !draft[size_t(i - 1)]) {
+      const auto& prev = d.blocks[i - 1];
+      if (prev.kind == FLYX_BLOCK_HC && prev.hc.phase == FLYX_HC_MIX) result[size_t(i - 1)] = 1;
+    }
+  }
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    if (b.kind != FLYX_BLOCK_DV_LAYER) continue;
+    for (int base : {b.dv_layer.attn, b.dv_layer.mlp}) result.at(size_t(base)) = 0;
+  }
+  if (std::none_of(result.begin(), result.end(), [](char streamed) { return streamed; })) result.clear();
+  return result;
+}
+
+StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>& draft,
+                               const BackendOptions& options) {
+  StreamEstimate out;
+  const auto& stream = out.blocks = streamed_blocks(d, draft, options.gpu_layers);
+  if (stream.empty()) return out;
+  out.host_weight.resize(size_t(d.n_weights));
+  std::vector<char> resident(size_t(d.n_weights), 0);
+  const DraftQuant hc_quant = resolve_hc_quant(d, draft, options);
+  auto weight = [&](int w) -> const flyx_weight& {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) throw std::runtime_error("invalid streamed linear weight");
+    return d.weights[w];
+  };
+  size_t next = 0, slot[2]{};
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    size_t image = 0;
+    auto plane = [&](size_t bytes) {
+      if (bytes) image = size_add(checkpoint_align(image), bytes);
+    };
+    auto stack = [&](std::initializer_list<int> weights, size_t expected_rows, size_t expected_cols,
+                     DraftQuant quant = DraftQuant::kNone) {
+      size_t nrows = 0, cols = 0;
+      for (int w : weights) {
+        const auto& source = weight(w);
+        check_linear_payload(source);
+        const auto& t = *source.t;
+        if (t.ndim != 2 || t.shape[0] <= 0 || t.shape[1] <= 0 || (cols && cols != size_t(t.shape[1])))
+          throw std::runtime_error("invalid streamed linear dimensions");
+        (stream[size_t(i)] ? out.host_weight : resident)[size_t(w)] = 1;
+        cols = size_t(t.shape[1]);
+        nrows = size_add(nrows, size_t(t.shape[0]));
+        if (nrows > INT_MAX) throw std::runtime_error("streamed stack exceeds row limit");
+      }
+      if (nrows != expected_rows || cols != expected_cols || expected_rows > INT_MAX || expected_cols > INT_MAX)
+        throw std::runtime_error("streamed projection does not match block");
+      if (!stream[size_t(i)]) return;
+      enum Form { kBlocks, kFp4, kDense };
+      auto form = [&](int w) {
+        const int type = d.weights[w].t->dtype;
+        return options.packed_blocks && blocks_supported(type, int(cols)) ? kBlocks
+               : type == FLYX_DT_NVFP4 || type == FLYX_DT_GGML_NVFP4      ? kFp4
+                                                                           : kDense;
+      };
+      size_t weights_of[3] = {};
+      for (int w : weights)
+        weights_of[form(w)] = size_add(weights_of[form(w)], size_mul(size_t(d.weights[w].t->shape[0]), cols));
+      const size_t values = size_mul(nrows, cols);
+      if (quant == DraftQuant::kQ8 && cols % 32 == 0 && weights_of[kDense] == values) {
+        plane(values);
+        plane(size_mul(values / 32, sizeof(uint16_t)));
+        return;
+      }
+      const StackForm held = stack_majority(weights_of[kBlocks], weights_of[kFp4], weights_of[kDense]);
+      const Form major = held == StackForm::blocks ? kBlocks : held == StackForm::fp4 ? kFp4 : kDense;
+      if (major == kFp4) {
+        plane(values / 2);
+        plane(values / 16);
+        plane(nrows * sizeof(float));
+        return;
+      }
+      if (major == kDense) {
+        plane(size_mul(values, sizeof(bf16)));
+        return;
+      }
+      for (auto it = weights.begin(); it != weights.end();) {
+        const bool kept = form(*it) == kBlocks;
+        const int dtype = kept ? d.weights[*it].t->dtype : FLYX_DT_GGML_Q8_0;
+        const auto fmt = blocks_layout(dtype);
+        size_t rows = 0;
+        do {
+          rows = size_add(rows, size_t(d.weights[*it++].t->shape[0]));
+        } while (it != weights.end() && (kept ? d.weights[*it].t->dtype == dtype : form(*it) != kBlocks));
+        const size_t blocks = size_mul(rows, cols / size_t(fmt.values));
+        plane(size_mul(blocks, fmt.stride));
+        plane(size_mul(blocks, fmt.scales * sizeof(uint16_t)));
+      }
+    };
+    if (b.kind == FLYX_BLOCK_ATTN) {
+      const auto& a = b.attn;
+      const size_t q = size_mul(size_t(a.n_heads), size_t(a.head_dim));
+      const size_t kv = size_mul(size_t(a.n_kv), size_t(a.head_dim));
+      stack({a.q, a.k, a.v}, size_add(size_mul(a.gate == FLYX_GATE_NONE ? 1 : 2, q), size_mul(2, kv)), a.hidden);
+      stack({a.o}, a.hidden, q);
+      if (a.has_indexer)
+        stack({a.index_q, a.index_k}, size_mul(size_add(size_t(a.index_heads), 1), size_t(a.index_dim)), a.hidden);
+    } else if (b.kind == FLYX_BLOCK_GDN) {
+      const auto& g = b.gdn;
+      const size_t k = size_mul(size_t(g.nk), size_t(g.dk)), v = size_mul(size_t(g.nv), size_t(g.dv));
+      stack({g.qkv, g.z, g.b, g.a}, size_mul(2, size_add(k, size_add(v, size_t(g.nv)))), g.hidden);
+      stack({g.out}, g.hidden, v);
+    } else if (b.kind == FLYX_BLOCK_MLP) {
+      stack({b.mlp.gate, b.mlp.up}, size_mul(2, size_t(b.mlp.inter)), b.mlp.hidden);
+      stack({b.mlp.down}, b.mlp.hidden, b.mlp.inter);
+    } else if (b.kind == FLYX_BLOCK_HC && (b.hc.phase == FLYX_HC_MIX || b.hc.phase == FLYX_HC_COLLAPSE)) {
+      const auto& hc = b.hc;
+      const size_t wide = size_mul(size_t(hc.hidden), size_t(hc.streams));
+      if (hc.phase == FLYX_HC_MIX && linear_stack_compatible(weight(hc.down), weight(hc.inject), options.packed_blocks)) {
+        stack({hc.down, hc.inject}, size_add(size_t(hc.rank), size_t(hc.streams)), wide, hc_quant);
+      } else {
+        stack({hc.down}, hc.rank, wide, hc_quant);
+        if (hc.phase == FLYX_HC_MIX) stack({hc.inject}, hc.streams, wide, hc_quant);
+      }
+      stack({hc.up}, wide, hc.rank, hc_quant);
+    } else if (b.kind == FLYX_BLOCK_EMBED)
+      resident.at(size_t(b.embed.table)) = 1;
+    else if (b.kind == FLYX_BLOCK_HEAD)
+      resident.at(size_t(b.head.w)) = 1;
+    if (image) {
+      auto& peak = slot[next++ % 2];
+      peak = std::max(peak, image);
+      out.host_bytes = size_add(out.host_bytes, image);
+    }
+  }
+  for (size_t w = 0; w < resident.size(); ++w)
+    if (resident[w]) out.host_weight[w] = 0;
+  out.ring_bytes = size_add(slot[0], slot[1]);
+  return out;
+}
 
 void LoadLayout::bounce_stream() {
   if (!stream.host_bytes || bounce_layers) return;

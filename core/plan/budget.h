@@ -147,6 +147,4 @@ int copy_words(int head_dim, int bits);
 uint64_t copy_position_bytes(const flyx_model_desc& model, int bits);
 int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room);
 
-constexpr uint64_t kCopyRoundFloor = 128ull << 20;
-
 }  // namespace flyx::plan

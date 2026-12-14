@@ -11,6 +11,8 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "core/modelfile/modelfile.h"
+#include "core/plan/resource_walk.h"
+#include "core/plan/stream_arena.h"
 #include "models/model.h"
 #include "tests/common/check.h"
 
@@ -64,6 +66,7 @@ int main(int argc, char** argv) {
   const flyx_model_desc& d = model->desc();
   flyx_open_options opts{};
   opts.max_ctx = 1024;
+  opts.options = "paged_skeleton=1";
   flyx_bmodel* m = nullptr;
   if (api->open(&d, &opts, &m) != 0) return std::fprintf(stderr, "open: %s\n", api->last_error()), 2;
   check(api->seq_kv_geometry != nullptr, "the CUDA backend offers seq_kv_geometry");
@@ -93,7 +96,7 @@ int main(int argc, char** argv) {
     }
     flyx_open_options split_opts{};
     split_opts.max_ctx = 1024;
-    split_opts.options = "attention=split";
+    split_opts.options = "paged_skeleton=1,attention=split";
     flyx_bmodel* split_m = nullptr;
     check(api->open(&d, &split_opts, &split_m) == 0 && split_m, "a split-attention model opens");
     if (split_m) {
@@ -139,7 +142,7 @@ int main(int argc, char** argv) {
     // rows) included (tests/e2e/qwen4exp_test.cpp asks the floor of a model that has them).
     flyx_open_options hcq_opts{};
     hcq_opts.max_ctx = 1024;
-    hcq_opts.options = "hc_quant=1";
+    hcq_opts.options = "paged_skeleton=1,hc_quant=1";
     flyx_bmodel* hcq_m = nullptr;
     check(api->open(&d, &hcq_opts, &hcq_m) == 0 && hcq_m, "an hc_quant=1 model opens");
     if (hcq_m) {
@@ -162,8 +165,8 @@ int main(int argc, char** argv) {
     with_dflash.drafter = "dflash2";
     const auto draft_model = flyx::models::open(file, with_dflash, &err);
     if (!draft_model) return std::fprintf(stderr, "open DFlash2: %s\n", err.c_str()), 2;
-    for (const char* dw : {"draft_weights=q8", "draft_weights=nvfp4"}) {
-      const bool q8 = std::string_view(dw) == "draft_weights=q8";
+    for (const char* dw : {"paged_skeleton=1,draft_weights=q8", "paged_skeleton=1,draft_weights=nvfp4"}) {
+      const bool q8 = std::string_view(dw).find("draft_weights=q8") != std::string_view::npos;
       flyx_open_options dw_opts{};
       dw_opts.max_ctx = 1024;
       dw_opts.options = dw;
@@ -242,6 +245,51 @@ int main(int argc, char** argv) {
   std::printf("tiny: %d target caches, %d PAGED under OWNER, kv_cap %lld rows_cap %d wide_rows %d\n", targets, priced,
               (long long)live.size.kv_cap, live.size.rows_cap, live.size.wide_rows);
 
+  // Materialize weights-only (no paged KV objects) so seq_new_in can build sessions while KV objects remain absent.
+  {
+    using namespace flyx::interfaces;
+    auto geom = std::make_shared<SessionKvGeometry>();
+    geom->kv_cap = live.size.kv_cap;
+    geom->rows_cap = live.size.rows_cap;
+    geom->wide_rows = live.size.wide_rows;
+    geom->paged_kv_mode = PagedKvMode::off;
+    geom->cache_home.assign(size_t(targets), KvHome::arena);
+    ManifestRequest mreq{};
+    mreq.phase = ManifestPhase::decode;
+    mreq.rows = mreq.pass_rows = mreq.round_rows = 1;
+    mreq.context = 1024;
+    mreq.speculation = true;
+    mreq.expert_group = 1;
+    mreq.kv_geometry = geom;
+    auto gm = model->generate_tree_manifest(mreq, {}, {});
+    auto& man = gm.manifest;
+    check(!man.objects.empty(), "tiny manifest non-empty");
+    auto wp = flyx::plan::floor_plan(man);
+    wp.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
+    const auto wr = flyx::plan::walk(man, wp);
+    const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
+    std::vector<uint64_t> probed(man.objects.size(), 0);
+    {
+      auto flat3 = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
+      flat3.mutable_c_plan()->phase = 3u;
+      flat3.mutable_c_plan()->out_object_bytes = probed.data();
+      check(api->set_resource_plan(m, flat3.c_plan()) == 0,
+            std::string("materialize tiny weights (phase 3): ") + api->last_error());
+    }
+    for (size_t i = 0; i < man.objects.size(); ++i)
+      if (probed[i] > 0) man.objects[i].bytes = probed[i];
+    for (auto& st : man.steps)
+      for (auto& u : st.uses)
+        if (u.object >= 0 && size_t(u.object) < probed.size() && probed[size_t(u.object)] > 0)
+          u.bytes = probed[size_t(u.object)];
+    const auto wr2 = flyx::plan::walk(man, wp);
+    const auto arena2 = flyx::plan::plan_stream_arena(man, wp, wr2);
+    auto flat2 = flyx::plan::flatten_resource_plan(man, wr2, mreq, 0, nullptr, &wp, &arena2);
+    flat2.mutable_c_plan()->phase = 2u;
+    check(api->set_resource_plan(m, flat2.c_plan()) == 0,
+          std::string("materialize tiny weights (phase 2): ") + api->last_error());
+  }
+
   {
     flyx_seq_layout layout = device;
     flyx_seq* s = nullptr;
@@ -266,8 +314,8 @@ int main(int argc, char** argv) {
   }
   std::printf("tiny, every position in host memory: %d target caches in tiers\n", tiered);
 
-  // A paged runtime with no objects, and the slots held as a build in flight holds them, then as an owner does.
-  m->paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  // A paged runtime with no KV objects (weights-only manifest above), and the slots held as a build in flight holds
+  // them, then as an owner does.
   flyx_seq stand_in;
   for (int held = 0; held < 2; ++held) {
     const std::string as = held == 0 ? "beside a build in flight" : "beside an owner";

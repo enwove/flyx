@@ -33,6 +33,7 @@
 #include "core/plan/plans.h"
 #include "core/session/session.h"
 #include "models/qwen4exp/qwen4exp.h"
+#include "tests/common/placement_plan.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
@@ -40,6 +41,20 @@
 using namespace flyx;
 using flyx::test::check;
 namespace {
+using Json = nlohmann::json;
+
+Json placement(bool dense, bool experts, int first_host = 0, int groups = 0) {
+  Json rules = Json::array();
+  if (dense) rules.push_back({{"kind", "dense_weights"}, {"keep", "streamed"}});
+  if (experts) {
+    Json rule = {{"kind", "expert_group"}, {"keep", "host_read"}};
+    if (first_host)
+      for (int i = first_host; i < groups; ++i) rule["parts"].push_back(i);
+    rules.push_back(rule);
+  }
+  return rules;
+}
+
 void require(bool ok, const std::string& message, std::source_location where = std::source_location::current()) {
   if (!ok)
     throw std::runtime_error(std::string(flyx::test::repo_path(where.file_name())) + ":" +
@@ -169,7 +184,8 @@ std::vector<float> reference_trace(const std::string& stem, const std::vector<in
   flyx_gen_params gen{};
   for (size_t i = 0; i < prompt.size(); ++i) {
     flyx_round_result result{};
-    require(api->prefill(engine.prefill_plan(), session.seq(), &prompt[i], 1, &gen) == 0, api->last_error());
+    if (api->prefill(engine.prefill_plan(), session.seq(), &prompt[i], 1, &gen))
+      throw std::runtime_error(std::string("reference trace: ") + api->last_error());
     require(api->read(session.seq(), &result) == 0, api->last_error());
     require(api->logits(session.seq(), 0, trace.data() + i * vocab) == 0, api->last_error());
   }
@@ -545,13 +561,14 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
                               Placed{"dflash2_gguf", "dflash2", dir + "/qwen4exp_dflash2.gguf"},
                               Placed{"dspark_gguf", "dspark", dir + "/qwen4exp_dspark.gguf"},
                               Placed{"eagle4_chain", "eagle4", dir + "/qwen4exp_eagle4_hf"}})
-        for (const std::string placement : {"gpu_experts=2", "gpu_layers=1"}) {
+        for (const std::string place : {"host experts", "streamed dense"}) {
           auto opt = base_opts(backend, fused);
           opt.drafter = p.drafter;
           opt.drafter_files = {p.file};
-          opt.backend_options += "," + placement + ",expert_profile=0";
+          test::PlacementPlan plan(opt.prefill_chunk, placement(place == "streamed dense", place == "host experts"));
+          opt.resource_plan_file = plan.path();
           Engine eng;
-          const std::string what = tag + "/" + p.name + " beside " + placement;
+          const std::string what = tag + "/" + p.name + " beside " + place;
           load_or_throw(eng, model_path, opt, what + " load");
           check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy &&
                     fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
@@ -832,6 +849,7 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
                 api->last_error());
         flyx_round_result r0{}, r1{};
         require(api->read(s_src.seq(), &r0) == 0, api->last_error());
+        require(publish_session_decode_home(s_src, &serr), serr);
         require(api->launch(eng.round_plan(0), s_src.seq(), &g) == 0, api->last_error());
         require(api->read(s_src.seq(), &r1) == 0, api->last_error());
         require(r1.n_accepted == 7 && r1.n_tokens == 8, mname + " oracle round accepted 7 drafts");
@@ -849,8 +867,10 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
         require(api->snapshot_load(s_dst.seq(), &hp, snap_n, r1.tokens[r1.n_tokens - 1]) == snap_pos, api->last_error());
 
         flyx_round_result rs{}, rd{};
+        require(publish_session_decode_home(s_src, &serr), serr);
         require(api->launch(eng.round_plan(0), s_src.seq(), &g) == 0, api->last_error());
         require(api->read(s_src.seq(), &rs) == 0, api->last_error());
+        require(publish_session_decode_home(s_dst, &serr), serr);
         require(api->launch(eng.round_plan(0), s_dst.seq(), &g) == 0, api->last_error());
         require(api->read(s_dst.seq(), &rd) == 0, api->last_error());
         check(rs.n_tokens == rd.n_tokens && std::equal(rs.tokens, rs.tokens + rs.n_tokens, rd.tokens) &&
@@ -1278,15 +1298,14 @@ void test_vision(const std::string& dir, const std::string& backend, bool fused)
   }
 }
 
-// The same prompt on both sides of the load transition. The paged tests separately
+// Compare explicit and default packing, including refusal of the retired packer.
 // require direct packing and compare each destination plane, including the short tail.
 void test_expert_publish(const std::string& dir) {
   std::vector<int32_t> prompt;
   for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
   for (const std::string stem : {"qwen4exp_wide", "qwen4exp_nvfp4"}) {
     std::vector<int32_t> greedy, sampled;
-    for (const std::string pack : {"legacy", "publish", "auto"}) {
-      const bool publish = pack != "legacy";
+    for (const std::string pack : {"publish", "auto", "legacy"}) {
       Engine e;
       EngineOptions opt;
       opt.backend = "cuda";
@@ -1295,25 +1314,29 @@ void test_expert_publish(const std::string& dir) {
       opt.max_ctx = 128;
       opt.prefill_chunk = 32;
       opt.verbose = 1;
+      if (pack == "legacy") {
+        std::string err;
+        require(!e.load(dir + "/" + stem + ".gguf", opt, &err) && err.find("expert_pack") != std::string::npos,
+                stem + ": legacy packing must be refused");
+        continue;
+      }
       load_or_throw(e, dir + "/" + stem + ".gguf", opt, stem + " " + opt.backend_options);
       require(e.unified_manifest_load() && e.unified_loop_available(), stem + ": automatic tree load");
-      require(e.packed_experts_at_publish() == publish, stem + ": exercised the requested expert loading path");
+      require(e.packed_experts_at_publish(), stem + ": exercised the requested expert loading path");
       auto g = fresh_generate(e, make_text_req(prompt, 24, false));
       auto s = fresh_generate(e, make_text_req(prompt, 24, true));
       require(!g.empty() && !s.empty(), stem + ": both requests generated tokens");
-      if (!publish) {
+      if (pack == "publish") {
         greedy = std::move(g);
         sampled = std::move(s);
       } else {
-        check(g == greedy, stem + ": greedy across expert packing at open and publish");
-        check(s == sampled, stem + ": sampled across expert packing at open and publish");
+        check(g == greedy, stem + ": greedy with default and explicit expert publish");
+        check(s == sampled, stem + ": sampled with default and explicit expert publish");
       }
     }
     // ABI 114: the core's reads of the file (EngineOptions::load_reads = 1, every range from the disk) kept from the
     // open that deferred the experts to the publish that packs them, the open's and the packing's reads one record:
-    // every expert byte from them, none read twice, every range begun taken, and the mapping's tokens.  The legacy
-    // load's reads (the experts copied at open) and a publish without them (load_reads = -1: the mapping) stay as
-    // they were.  Where the file does not open unbuffered: skipped.
+    // every expert byte from them, none read twice, every range begun taken, and the mapping's tokens.
     {
       os::MappedFile f;
       std::string err;
@@ -1323,18 +1346,17 @@ void test_expert_publish(const std::string& dir) {
         continue;
       }
     }
-    for (const auto& [publish, reads] : {std::pair{true, 1}, std::pair{false, 1}, std::pair{true, -1}}) {
-      const std::string what =
-          stem + (publish ? " publish" : " legacy") + (reads > 0 ? ", the core's reads" : ", the mapping");
+    for (int reads : {1, -1}) {
+      const std::string what = stem + (reads > 0 ? " publish, core reads" : " publish, mapping");
       Engine e;
       EngineOptions opt;
       opt.backend = "cuda";
-      opt.backend_options = std::string("head_cert=0,expert_profile=0,expert_pack=") + (publish ? "publish" : "legacy");
+      opt.backend_options = "head_cert=0,expert_profile=0,expert_pack=publish";
       opt.max_ctx = 128;
       opt.prefill_chunk = 32;
       opt.load_reads = reads;
       load_or_throw(e, dir + "/" + stem + ".gguf", opt, what);
-      require(e.packed_experts_at_publish() == publish, what + ": exercised the requested expert loading path");
+      require(e.packed_experts_at_publish(), what + ": exercised the requested expert loading path");
       const LoadReads::Record& rec = e.load_reads();
       if (reads < 0) {
         check(!rec.offered, what + ": load_reads=-1 offers no reads to the open or the publish");
@@ -1370,11 +1392,7 @@ void test_expert_publish(const std::string& dir) {
   }
 }
 
-// Gate and up stored apart on mapped expert pages (qwen4exp_wide: two layers of 32 experts, top 4, whose gate, up
-// and down planes each pass the driver's 2 MiB mapping granularity, layer 0's up in Q4_0 beside a Q8_0 gate): at every
-// split, with prompt passes staged or read in place, verification rounds gathered or not, and residency moved at
-// quiescence, the tokens of full residency, greedy and sampled.  Off the mapped path (expert_direct=0) those layers
-// keep every expert on the device, the CPU path's kernels taking only stacked gate|up.
+// Compare automatic placement with partial and full host reads for separate gate and up.
 void test_mapped_separate(const std::string& dir, bool fused) {
   const std::string path = dir + "/qwen4exp_wide.gguf";
   const std::string base = std::string(fused ? "head_cert=0" : "head_cert=0,fusion=0") + ",expert_profile=0";
@@ -1397,14 +1415,8 @@ void test_mapped_separate(const std::string& dir, bool fused) {
             "estimate_load (" + options + ")");
     return est;
   };
-  auto weights = [](Engine& e) {
-    flyx_memory_info info{};
-    require(e.api()->memory(e.bmodel(), &info) == 0, "memory()");
-    return info.weights;
-  };
   const auto greedy = make_text_req(prompt, 24, false), sampled = make_text_req(prompt, 24, true);
   std::vector<int32_t> want, want_sampled;
-  uint64_t full_weights = 0;
   {
     Engine full;
     load(full, "");
@@ -1425,7 +1437,8 @@ void test_mapped_separate(const std::string& dir, bool fused) {
         full.api()->seq_size(full.bmodel(), &l1m, &sz1m) != 0)
       throw std::runtime_error(std::string("seq_size (qwen4exp_wide, 4K vs 1M): ") + full.api()->last_error());
     const uint64_t oracle_delta = (1048576ull - 4096ull) * sizeof(int32_t);
-    const uint64_t kv_1m_aligned = 128ull << 20;
+    // Allow one extra VMM page of alignment for the private sequence arena.
+    const uint64_t kv_1m_aligned = (128ull + 2) << 20;
     check(sz1m.device >= sz4.device && (sz1m.device - sz4.device) <= kv_1m_aligned &&
               sz1m.host >= sz4.host + oracle_delta,
           "s->oracle in mapped host memory: 1M-4K device delta " +
@@ -1461,240 +1474,43 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     check(!same_bits(full_logits, f16_logits) && f16_logits.size() == full_logits.size(),
           "qwen4exp_wide (Q8_0-down MoE): explicit moe_pairs_f16=1 exercises binary16 down pairs");
   }
-  // memory().weights excludes the paged pool. Compare explicit splits with an explicit all-resident
-  // load on the same allocation path. Keep the automatic load above as the independent token reference.
-  {
-    Engine resident;
-    load(resident, ",gpu_experts=32");
-    full_weights = weights(resident);
-    check(fresh_generate(resident, greedy) == want && fresh_generate(resident, sampled) == want_sampled,
-          "qwen4exp_wide: all 32 resident experts match automatic placement");
-  }
-  // At up to 8 of 32 resident the cold experts' pages outweigh the prompt staging slots the split adds (two of 6 and
-  // 4 MiB); at 16 and 24 they come to about as much.
-  for (const auto& [split, smaller] : std::vector<std::pair<std::string, bool>>{
-           {",gpu_experts=0", true}, {",gpu_experts=0,expert_adapt=0", true}, {",gpu_experts=8", true},
-           {",gpu_experts=16,expert_prefill_min=2", false}, {",gpu_experts=24,expert_gather=0", false},
-           {",gpu_experts=4,expert_overlap=0", true}}) {
-    Engine e;
-    load(e, split);
-    const auto est = estimate(e, split);
-    check(est.experts_per_layer == 32 && !est.cpu_experts, "mapped pages, not the CPU path (" + split + ")");
-    if (smaller) check(weights(e) < full_weights, "cold experts leave the device (" + split + ")");
-    check(fresh_generate(e, greedy) == want, "full residency's greedy tokens (" + split + ")");
-    check(fresh_generate(e, sampled) == want_sampled, "full residency's sampled tokens (" + split + ")");
-    // Given-draft chain and tree rounds of 3 to 15 rows, accepted and rejected, against this engine's plain rounds
-    // (check_rounds prefills its prompt in one call: one prefill chunk of it).
-    check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
-  }
-  {  // residency moved at quiescence: every count, full residency's tokens; a count and back, the bytes exactly.  At
-     // 16 a layer's Q8_0 gate and down keep a page each (2 MiB of their 4.5 MB), and its Q4_0 up keeps its page too so
-     // all 16 resident slots are complete across every plane.
-    Engine e;
-    load(e, ",gpu_experts=16");
-    const auto* api = e.api();
-    require(api->set_expert_residency, "the CUDA backend moves mapped residency (set_expert_residency)");
-    const uint64_t at_load = weights(e);
-    int from = 16;
-    for (int n : {0, 32, 8, 16}) {
-      const uint64_t before = weights(e);
-      flyx_residency_cost cost{};
-      const int rc = api->set_expert_residency(e.bmodel(), n, &cost);
-      const int64_t moved = int64_t(weights(e)) - int64_t(before);
-      check(rc == 0 && cost.pages > 0 && uint64_t(std::llabs(moved)) == cost.bytes && (n > from) == (moved > 0),
-            "from " + std::to_string(from) + " to " + std::to_string(n) + " resident: rc " + std::to_string(rc) + ", " +
-                std::to_string(cost.pages) + " pages, the device bytes moved by " + std::to_string(moved));
-      check(fresh_generate(e, greedy) == want, std::to_string(n) + " of 32 resident: full residency's tokens");
-      from = n;
-    }
-    check(weights(e) == at_load, "a count and back returns the load's device bytes exactly");
-  }
-  // Hybrid cold experts on qwen4exp_wide (layer 0: Q8_0 gate + Q4_0 up; layer 1: Q8_0 gate + Q8_0 up + Q8_0 down):
-  // layer 1 takes hybrid=1 (and hybrid=2 under moe_situ=exact).  In-time takes use the fast float sums (Gate 4:
-  // KL-close, not bits); with no wait the GPU computes everything, bit for bit.
-  for (const std::string& hopt : std::vector<std::string>{
-           ",gpu_experts=8,expert_hybrid=1,expert_hybrid_share=100",
-           ",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0",
-           ",gpu_experts=8,expert_hybrid=2,expert_hybrid_share=100,moe_situ=exact"}) {
-    Engine e;
-    load(e, hopt);
-    check(weights(e) < full_weights, "hybrid offloads separate gate/up (" + hopt + ")");
-    if (hopt.find("expert_hybrid_wait_us=0") != std::string::npos) {
-      check(fresh_generate(e, greedy) == want, "hybrid with no wait greedy == full residency (" + hopt + ")");
-      check(fresh_generate(e, sampled) == want_sampled,
-            "hybrid with no wait sampled == full residency (" + hopt + ")");
-    }
-    check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
-  }
-  // CPU cold-expert path on qwen4exp_wide (mixed Q8_0+Q4_0 and Q8_0+Q8_0): cold experts actually offload,
-  // AVX-512 == AVX2, and spec == plain (Gate 4).
-  {
-    std::vector<int32_t> cpu8_512;
-    for (const std::string& copt : std::vector<std::string>{
-             ",gpu_experts=8,expert_direct=0,expert_simd=512",
-             ",gpu_experts=8,expert_direct=0,expert_simd=256",
-             ",gpu_experts=8,expert_direct=0,expert_cpu_driver=0",
-             ",gpu_experts=0,expert_direct=0"}) {
+  for (const std::string stem : {"qwen4exp_wide", "qwen4exp_nvfp4"}) {
+    const int groups = stem == "qwen4exp_wide" ? 4 : 8;
+    auto run = [&](const Json& rules, const std::string& mode) {
       Engine e;
-      load(e, copt);
-      const auto est = estimate(e, copt);
-      check(est.experts_per_layer == 32 && est.cpu_experts > 0, "CPU path offloads separate gate/up (" + copt + ")");
-      check(weights(e) < full_weights, "CPU path reduces device weights (" + copt + ")");
-      const auto tok = fresh_generate(e, greedy);
-      if (copt == ",gpu_experts=8,expert_direct=0,expert_simd=512") cpu8_512 = tok;
-      if (copt == ",gpu_experts=8,expert_direct=0,expert_simd=256")
-        check(tok == cpu8_512, "qwen4exp_wide CPU path: AVX-512 == AVX2");
-      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
-    }
-  }
-  // NVFP4 + Q8_0 separate gate/up (qwen4exp_nvfp4): resolves to the q8exact bundle automatically.  Full residency ==
-  // mapped == hybrid with no wait (the GPU computes everything) bit for bit; the hybrid's in-time fast sums and the
-  // CPU path's own arithmetic are their own per split (Gate 4), deterministic across the deprecated no-op options,
-  // and spec == plain per engine.
-  {
-    const std::string nv_path = dir + "/qwen4exp_nvfp4.gguf";
-    auto load_nv = [&](Engine& e, const std::string& options) {
-      EngineOptions opt;
-      opt.backend = "cuda";
-      opt.backend_options = base + options;
-      opt.prefill_chunk = 32;
+      auto opt = base_opts("cuda", fused);
+      opt.backend_options = base + mode;
       opt.max_ctx = 128;
-      load_or_throw(e, nv_path, opt, "qwen4exp_nvfp4" + options);
+      test::PlacementPlan plan(opt.prefill_chunk, rules);
+      opt.resource_plan_file = plan.path();
+      load_or_throw(e, dir + "/" + stem + ".gguf", opt, stem + mode + rules.dump());
+      auto result = std::pair{fresh_generate(e, greedy), fresh_generate(e, sampled)};
+      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+      return result;
     };
-    auto est_nv = [&](Engine& e, const std::string& options) {
-      const std::string all = base + options;
-      flyx_open_options oo{};
-      oo.options = all.c_str();
-      flyx_load_estimate est{};
-      require(e.api()->estimate_load && e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0,
-              "estimate_load nvfp4 (" + options + ")");
-      return est;
-    };
-    std::vector<int32_t> nv_want, nv_want_sampled;
-    uint64_t nv_full_weights = 0;
-    {
-      Engine full;
-      load_nv(full, "");
-      nv_want = fresh_generate(full, greedy);
-      nv_want_sampled = fresh_generate(full, sampled);
-      const auto est = est_nv(full, "");
-      check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4: 64 separate experts per layer");
-    }
-    {
-      Engine resident;
-      load_nv(resident, ",gpu_experts=64");
-      nv_full_weights = weights(resident);
-      check(fresh_generate(resident, greedy) == nv_want && fresh_generate(resident, sampled) == nv_want_sampled,
-            "qwen4exp_nvfp4: all 64 resident experts match automatic placement");
-    }
-    // Bit-exact family: mapped splits, and hybrid loads the GPU computes itself (no wait).
-    for (const auto& [opt, smaller] : std::vector<std::pair<std::string, bool>>{
-             {",gpu_experts=0,expert_path=mapped", true},
-             {",gpu_experts=16,expert_path=mapped", true},
-             {",gpu_experts=32,expert_path=mapped,expert_gather=0", false},
-             {",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100,expert_hybrid_wait_us=0", false},
-             {",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100,expert_hybrid_wait_us=0", false}}) {
-      Engine e;
-      load_nv(e, opt);
-      const auto est = est_nv(e, opt);
-      check(est.experts_per_layer == 64 && !est.cpu_experts,
-            "qwen4exp_nvfp4 mapped/hybrid split stays off CPU path (" + opt + ")");
-      if (smaller) check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 cold experts leave device (" + opt + ")");
-      check(fresh_generate(e, greedy) == nv_want, "qwen4exp_nvfp4 bit-exact greedy == full residency (" + opt + ")");
-      check(fresh_generate(e, sampled) == nv_want_sampled,
-            "qwen4exp_nvfp4 bit-exact sampled == full residency (" + opt + ")");
-      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
-    }
-    // Timing-dependent family: hybrid shares the CPU takes in time (Gate 4: spec == plain per engine).
-    for (const auto& [opt, smaller] : std::vector<std::pair<std::string, bool>>{
-             {",gpu_experts=0,expert_hybrid=1,expert_hybrid_share=100", true},
-             {",gpu_experts=32,expert_hybrid=1,expert_hybrid_share=100", false},
-             {",gpu_experts=0,expert_hybrid=2,expert_hybrid_share=100", true},
-             {",gpu_experts=32,expert_hybrid=2,expert_hybrid_share=100", false}}) {
-      Engine e;
-      load_nv(e, opt);
-      if (smaller) check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 hybrid cold experts leave device (" + opt + ")");
-      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
-    }
-    // Deterministic-arithmetic family: the CPU path takes its own arithmetic, the same bits for one split across
-    // the deprecated planes no-op, the SIMD widths and the driver setting; spec == plain per engine (Gate 4).
-    for (const std::vector<std::string>& family : std::vector<std::vector<std::string>>{
-             {"gpu_experts=0,expert_direct=0,expert_cpu_planes=0,expert_simd=512",
-              "gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
-              "gpu_experts=0,expert_direct=0,expert_cpu_planes=1,expert_simd=256"},
-             {"gpu_experts=16,expert_direct=0,expert_cpu_planes=0,expert_simd=512",
-              "gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
-              "gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_simd=256",
-              "gpu_experts=16,expert_direct=0,expert_cpu_planes=1,expert_cpu_driver=0"},
-             {"gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=512",
-              "gpu_experts=32,expert_direct=0,expert_cpu_planes=1,expert_simd=256"}}) {
-      std::vector<int32_t> ref, refs;
-      for (const std::string& tail : family) {
-        const std::string opt = "," + tail;
-        Engine e;
-        load_nv(e, opt);
-        const auto est = est_nv(e, opt);
-        check(est.experts_per_layer == 64 && est.cpu_experts,
-              "qwen4exp_nvfp4 CPU split leaves cold pairs (" + opt + ")");
-        check(weights(e) < nv_full_weights, "qwen4exp_nvfp4 CPU cold experts leave device (" + opt + ")");
-        const auto tok = fresh_generate(e, greedy);
-        const auto toks = fresh_generate(e, sampled);
-        if (ref.empty()) {
-          ref = tok;
-          refs = toks;
-        } else {
-          check(tok == ref, "qwen4exp_nvfp4 CPU path greedy deterministic at one split (" + opt + ")");
-          check(toks == refs, "qwen4exp_nvfp4 CPU path sampled deterministic at one split (" + opt + ")");
-        }
-        check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
-      }
-    }
-    // The deprecated order option still parses (ggml is the resolved order everywhere now): AVX-512 == AVX2 and
-    // spec == plain on the CPU path.
-    std::vector<int32_t> ggml_512;
-    for (const std::string& opt : std::vector<std::string>{
-             ",gpu_experts=16,expert_direct=0,expert_cpu_order=ggml,expert_simd=512",
-             ",gpu_experts=16,expert_direct=0,expert_cpu_order=ggml,expert_simd=256"}) {
-      Engine e;
-      load_nv(e, opt);
-      const auto est = est_nv(e, opt);
-      check(est.cpu_experts > 0, "qwen4exp_nvfp4 ggml order reports cpu_experts > 0 (" + opt + ")");
-      const auto tok = fresh_generate(e, greedy);
-      if (ggml_512.empty())
-        ggml_512 = tok;
-      else
-        check(tok == ggml_512, "qwen4exp_nvfp4 CPU ggml order: AVX-512 == AVX2");
-      check_rounds(e, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
+    const auto reference = run(Json::array(), "");
+    if (stem == "qwen4exp_wide")
+      check(reference == std::pair{want, want_sampled}, stem + ": automatic and resident match");
+    for (int first : {0, 1, groups / 2, groups - 1}) {
+      const auto rules = placement(false, true, first, groups);
+      for (const std::string mode : {",expert_path=mapped", ",expert_hybrid=1", ",expert_hybrid=2"})
+        check(run(rules, mode) == reference, stem + mode + rules.dump() + ": greedy and sampled match resident");
     }
   }
 }
 // Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).
 std::vector<float> trace_of(const std::string& file, const std::vector<std::string>& shards, const std::string& backend,
                             bool fused, int tier, const std::vector<int32_t>& prompt, const std::string& extra = "",
-                            uint64_t* weights = nullptr, flyx_load_estimate* out_est = nullptr) {
+                            const std::string& plan = "") {
   EngineOptions opt = base_opts(backend, fused);
   if (!extra.empty()) opt.backend_options += "," + extra;
+  opt.resource_plan_file = plan;
+  if (!plan.empty()) opt.prefill_chunk = 1;
   opt.ple_placement = tier;
   opt.ple_hot_bytes = 1024;
   opt.shards = shards;
   Engine engine;
   load_or_throw(engine, file, opt, file);
-  if (weights || out_est) {  // the device bytes the load keeps (memory().weights) and its load estimate
-    flyx_memory_info info{};
-    require(engine.api()->memory(engine.bmodel(), &info) == 0, "memory()");
-    if (weights) *weights = info.weights;
-    if (out_est) {
-      flyx_device_info di{};
-      flyx_open_options oo{};
-      oo.max_ctx = opt.max_ctx;
-      oo.options = opt.backend_options.c_str();
-      oo.ple_placement = tier;
-      oo.ple_hot_bytes = 1024;
-      require(engine.api()->probe(&di) == 0 && engine.api()->estimate_load &&
-                  engine.api()->estimate_load(&engine.model().desc(), &oo, di.mem_free, di.mem_total, out_est) == 0,
-              "estimate_load()");
-    }
-  }
   Session session(&engine);
   std::string error;
   require(session.init(&error), error);
@@ -1704,7 +1520,10 @@ std::vector<float> trace_of(const std::string& file, const std::vector<std::stri
   flyx_gen_params gen{};
   for (size_t i = 0; i < prompt.size(); ++i) {
     flyx_round_result result{};
-    require(api->prefill(engine.prefill_plan(), session.seq(), &prompt[i], 1, &gen) == 0, api->last_error());
+    if (!plan.empty() && !engine.publish_prefill_resource_plan(session, 1, int(i), nullptr, &error))
+      throw std::runtime_error(error);
+    if (api->prefill(engine.prefill_plan(), session.seq(), &prompt[i], 1, &gen))
+      throw std::runtime_error(file + " " + extra + " trace: " + api->last_error());
     require(api->read(session.seq(), &result) == 0, api->last_error());
     require(api->logits(session.seq(), 0, trace.data() + i * vocab) == 0, api->last_error());
   }
@@ -1863,44 +1682,14 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
                   trace_of(dir + "/qwen4_q8_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt)),
         "Q8_0 merged matrices == Q8_0 parts, bit for bit (" + backend + ")");
 
-  // The offload paths over the merged matrices' views.  gpu_layers=1 streams the attention and GDN layers past the
-  // first through VRAM, including the GDN layers' qkv|gate and beta|alpha views and HC down|inject views, keeping
-  // the whole model's bits.  gpu_experts=2 asks experts off the device;
-  // when the fixture's small expert planes (<= 64 KiB) are below the driver's VMM mapping granularity they fall back
-  // to the CPU cold-expert path (est.gather_row_bytes == 0, est.cpu_experts != 0, logits match within CPU-order
-  // tolerance), whereas on a driver with granularity <= plane size they map directly (est.gather_row_bytes > 0,
-  // est.cpu_experts == 0, exact bits).
+  // Exercise dense streaming and mapped experts independently and together over the merged views.
   if (backend == "cuda")
     for (const std::string& file : {moe + ".gguf", dir + "/qwen4_q8.gguf"}) {
-      uint64_t whole = 0;
-      flyx_load_estimate whole_est{};
-      const auto at = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, "", &whole, &whole_est);
-      check(whole >= whole_est.weights_bytes && whole - whole_est.weights_bytes < (1ull << 20),
-            file + ": resident weight bytes " + std::to_string(whole) + " match estimate " +
-                std::to_string(whole_est.weights_bytes));
-      for (const auto& [place, expert_offload] : std::vector<std::pair<std::string, bool>>{
-               {"gpu_layers=1", false}, {"gpu_experts=2", true}, {"gpu_layers=1,gpu_experts=2", true}}) {
-        uint64_t weights = 0;
-        flyx_load_estimate est{};
-        const auto got = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, place, &weights, &est);
-        const bool mapped_planes = expert_offload && est.gather_row_bytes > 0;
-        if (!expert_offload || mapped_planes) {
-          check(same_bits(got, at) && est.cpu_experts == 0, file + " with " + place + ": the whole model's bits");
-        } else {
-          double max_diff = 0.0;
-          require(got.size() == at.size(), file + " with " + place + ": trace size");
-          for (size_t i = 0; i < got.size(); ++i) {
-            require(std::isfinite(got[i]), file + " with " + place + ": finite logits");
-            max_diff = std::max(max_diff, std::abs(double(got[i]) - double(at[i])));
-          }
-          check(max_diff < 0.05 && est.cpu_experts != 0,
-                file + " with " + place + ": CPU cold-expert offload max diff " + std::to_string(max_diff));
-        }
-        const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
-        check(weights >= est.weights_bytes && weights - est.weights_bytes < (1ull << 20) && offloaded > 0,
-              file + " with " + place + ": the device keeps " + std::to_string(weights) +
-                  " weight bytes against the whole model's " + std::to_string(whole) + " (estimated " +
-                  std::to_string(est.weights_bytes) + ", host offload " + std::to_string(offloaded) + ")");
+      const auto at = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt);
+      for (const auto& rules : {placement(true, false), placement(false, true), placement(true, true)}) {
+        test::PlacementPlan plan(1, rules);
+        auto got = trace_of(file, {}, backend, fused, FLYX_PLE_GPU, prompt, "expert_path=mapped", plan.path());
+        check(same_bits(got, at), file + ": same logits with " + rules.dump());
       }
     }
   if (backend == "cuda") {
@@ -2041,8 +1830,9 @@ void test_qwen4_family(const std::string& dir, const std::string& backend, bool 
       load_or_throw(resident, stem + ".gguf", resident_opts, tag + " resident");
       Engine streamed;
       auto stream_opts = resident_opts;
-      stream_opts.gpu_layers = 0;
-      load_or_throw(streamed, stem + ".gguf", stream_opts, tag + " gpu_layers=0");
+      test::PlacementPlan plan(stream_opts.prefill_chunk, placement(true, false));
+      stream_opts.resource_plan_file = plan.path();
+      load_or_throw(streamed, stem + ".gguf", stream_opts, tag + " streamed dense");
       check(fresh_generate(streamed, req) == fresh_generate(resident, req),
             tag + ": streaming HC and QSA projections preserves greedy tokens");
     }
@@ -2368,7 +2158,8 @@ void test_joint_cache_bills(const flyx_backend_api* api, const flyx_model_desc& 
   const auto open = [&](const std::string& options, flyx_load_estimate* est) {
     flyx_open_options oo{};
     oo.max_ctx = 128;
-    oo.options = options.c_str();
+    const auto skeleton = "paged_skeleton=1," + options;
+    oo.options = skeleton.c_str();
     if (est) require(api->estimate_load(&desc, &oo, 0, 0, est) == 0, api->last_error());
     flyx_bmodel* model = nullptr;
     require(api->open(&desc, &oo, &model) == 0, api->last_error());
@@ -2544,25 +2335,11 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
     Session same(&emulated);
     require(same.init(&err) && api->snapshot_load(same.seq(), &pieces, bytes, 0) == at,
             "the sym4 snapshot loads with the same exact window");
-    auto desc = emulated.model().desc();
-    std::vector<flyx_block> blocks(desc.blocks, desc.blocks + desc.n_blocks);
-    for (auto& b : blocks) {
-      if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer) {
-        require(b.attn.group_size == 4 && b.attn.token_budget == 8, "an 8-position QSA exact window");
-        b.attn.token_budget = 24;  // both windows produced the same legacy hash tag
-      }
-    }
-    desc.blocks = blocks.data();
-    flyx_open_options oo{};
-    oo.max_ctx = from.capacity();
-    oo.options = "qsa_host=1,qsa_host_store=sym4,index_prec=fp32";
-    flyx_bmodel* wide_window = nullptr;
-    require(api->open(&desc, &oo, &wide_window) == 0, api->last_error());
-    const std::unique_ptr<flyx_bmodel, decltype(api->close)> owner(wide_window, api->close);
-    flyx_seq* seq = nullptr;
-    require(api->seq_new_in(wide_window, &from.plan().layout, &seq) == 0, api->last_error());
-    const std::unique_ptr<flyx_seq, decltype(api->seq_free)> destination(seq, api->seq_free);
-    check(api->snapshot_load(seq, &pieces, bytes, 0) < 0,
+    Engine wide_window;
+    load_or_throw(wide_window, dir + "/qwen4_qsa_window24.gguf", rounded, "QSA: 24-position exact window");
+    Session destination(&wide_window);
+    require(destination.init(&err), err);
+    check(api->snapshot_load(destination.seq(), &pieces, bytes, 0) < 0,
           "sym4 snapshots with exact windows of 8 and 24 are incompatible");
 
     // f9098dec used the same binary16 payload for sym4 and exact. Its layout hash for this fixture omitted
@@ -2577,7 +2354,8 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
     auto host_at_sink = [&](const char* options) {
       flyx_open_options sizing{};
       sizing.max_ctx = at_sink.max_ctx;
-      sizing.options = options;
+      const auto skeleton = std::string("paged_skeleton=1,") + options;
+      sizing.options = skeleton.c_str();
       flyx_bmodel* model = nullptr;
       require(api->open(&emulated.model().desc(), &sizing, &model) == 0, api->last_error());
       const std::unique_ptr<flyx_bmodel, decltype(api->close)> cleanup(model, api->close);
@@ -2589,32 +2367,25 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
           "forced QSA at the logical sink needs no host arena");
   }
 
-  // Give the existing model an index group larger than GDN's alignment. Group size changes no weight shapes.
+  // Load the large-index-group fixture through the normal weight and workspace publisher.
   const auto* api = plain.api();
-  Engine chunked;
-  load_or_throw(chunked, dir + "/qwen4_qsa_snapshot.gguf", base_opts("cuda", fused), "QSA: chunked GDN fixture");
-  auto desc = chunked.model().desc();
-  std::vector<flyx_block> blocks(desc.blocks, desc.blocks + desc.n_blocks);
   constexpr int group = 128, base_rows = 256, wide_rows = 1024, capacity = 2048;
-  for (auto& b : blocks) {
-    if (b.kind != FLYX_BLOCK_ATTN || !b.attn.has_indexer) continue;
-    b.attn.group_size = group;
-    b.attn.token_budget = 2 * group;
-  }
-  desc.blocks = blocks.data();
-  flyx_open_options oo{};
-  oo.max_ctx = capacity;
-  oo.options = "qsa_host=0,head_cert=0,graphs=0";
-  flyx_bmodel* bm = nullptr;
-  require(api->open(&desc, &oo, &bm) == 0, api->last_error());
-  const std::unique_ptr<flyx_bmodel, decltype(api->close)> model(bm, api->close);
+  Engine chunked;
+  auto chunk_opts = base_opts("cuda", fused);
+  chunk_opts.backend_options += ",qsa_host=0,graphs=0";
+  chunk_opts.max_ctx = capacity;
+  chunk_opts.prefill_chunk = base_rows;
+  load_or_throw(chunked, dir + "/qwen4_qsa_large_group.gguf", chunk_opts, "QSA: chunked GDN fixture");
+  const auto& desc = chunked.model().desc();
+  auto* bm = chunked.bmodel();
   auto lower = [&](int rows, bool temporary) {
     flyx_plan* p = nullptr;
     require(plan::lower_prefill(api, bm, chunked.model(), rows, &p, temporary) == 0, api->last_error());
     return std::unique_ptr<flyx_plan, decltype(api->plan_free)>(p, api->plan_free);
   };
   const auto base = lower(base_rows, false), wide = lower(wide_rows, true);
-  const flyx_seq_layout layout{capacity, capacity, FLYX_KV_READ_ALL};
+  flyx_seq_layout layout{capacity, capacity, FLYX_KV_READ_ALL};
+  layout.paged_kv = FLYX_PAGED_KV_OFF;
   auto make_seq = [&] {
     flyx_seq* s = nullptr;
     require(api->seq_new_in(bm, &layout, &s) == 0, api->last_error());
@@ -2688,7 +2459,8 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   auto size = [&](const std::string& options) {
     flyx_open_options open{};
     open.max_ctx = 32768;
-    open.options = options.c_str();
+    const auto skeleton = "paged_skeleton=1," + options;
+    open.options = skeleton.c_str();
     flyx_bmodel* m = nullptr;
     require(api->open(&mixed, &open, &m) == 0, api->last_error());
     const std::unique_ptr<flyx_bmodel, decltype(api->close)> owned(m, api->close);
@@ -2789,6 +2561,8 @@ void test_qsa_host(const std::string& dir, bool fused) {
   };
   auto decode = [&](Engine& e, Session& s, int n) {
     std::vector<int32_t> out;
+    std::string error;
+    require(publish_session_decode_home(s, &error), error);
     auto plan = e.round_plan(0);
     for (int i = 0; i < n; ++i) {
       require(e.api()->launch(plan, s.seq(), &g) == 0, e.api()->last_error());
@@ -2856,6 +2630,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
       given.drafts = ta.data();
       given.n_drafts = width;
       given.drafts_at = int(prompt.size()) + 1;
+      { std::string why; require(publish_session_decode_home(s, &why), why); }
       require(e.api()->launch(e.lookup_plan(widest), s.seq(), &given) == 0, e.api()->last_error());
       const auto r = read(e, s);
       require(r.n_accepted == width && r.n_tokens == width + 1, "every given draft accepted");
@@ -2983,6 +2758,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
       given.drafts = plain_toks.data();
       given.n_drafts = width;
       given.drafts_at = int(prompt.size()) + 1;
+      { std::string why; require(publish_session_decode_home(s_w, &why), why); }
       require(st_wide.api()->launch(st_wide.lookup_plan(widest), s_w.seq(), &given) == 0,
               st_wide.api()->last_error());
       const auto r = read(st_wide, s_w);
@@ -3076,47 +2852,36 @@ void test_qsa_host(const std::string& dir, bool fused) {
               std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
   }
   {
-    // qwen4_moe's separate gate/up BF16 expert planes are 64 KiB (0.06 MiB): when the driver's VMM mapping granularity
-    // exceeds 64 KiB (e.g. 2 MiB), expert_path=mapped falls back to the CPU cold-expert path (split-dependent BF16 CPU
-    // dots: est.gather_row_bytes == 0, est.cpu_experts != 0); on a driver with granularity <= 64 KiB the planes map
-    // directly (est.gather_row_bytes > 0, est.cpu_experts == 0) and match full residency.  Pin expert_path=mapped on
-    // both aliased (MTP) and ref_logits (plain) so drafter-aware auto cannot split their paths on small-granularity
-    // drivers, and keep expert_adapt=0 so check_rounds does not promote a different hot expert between sessions.
-    EngineOptions mo = opts(small + ",head_cert=0,expert_adapt=0,expert_path=mapped", "mtp");
-    mo.gpu_experts = 1;
-    Engine aliased;
+    auto mo = opts(small + ",head_cert=0,expert_path=mapped", "mtp");
+    auto fo = opts(",qsa_host=0,head_cert=0,expert_path=mapped");
+    mo.prefill_chunk = fo.prefill_chunk = 64;
+    test::PlacementPlan plan(mo.prefill_chunk, placement(false, true));
+    mo.resource_plan_file = fo.resource_plan_file = plan.path();
+    Engine aliased, ref_logits;
     load_or_throw(aliased, moe, mo, "qwen4_moe, QSA host + cold experts + MTP");
-    EngineOptions fo = opts(",qsa_host=0,head_cert=0,expert_adapt=0,expert_path=mapped");
-    fo.gpu_experts = 1;
-    Engine ref_logits;
-    load_or_throw(ref_logits, moe, fo, "qwen4_moe, cold experts head_cert=0");
-    bool mapped_planes = false;
-    {
-      flyx_open_options oo{};
-      oo.max_ctx = mo.max_ctx;
-      oo.gpu_experts_plus_one = 2;
-      oo.options = mo.backend_options.c_str();
-      flyx_load_estimate est{};
-      require(aliased.api()->estimate_load(&aliased.model().desc(), &oo, 0, 0, &est) == 0, aliased.api()->last_error());
-      const uint64_t offloaded = est.offload_pinned_bytes + est.offload_pageable_bytes;
-      mapped_planes = est.gather_row_bytes > 0;
-      check(offloaded > 0 && (mapped_planes ? est.cpu_experts == 0 : est.cpu_experts != 0),
-            std::string("QSA host + cold experts + MTP: estimate matches driver granularity (") +
-                (mapped_planes ? "mapped" : "CPU fallback") + ")");
-    }
+    load_or_throw(ref_logits, moe, fo, "qwen4_moe, cold experts");
     const auto aliased_greedy = fresh_generate(aliased, greedy);
     const auto aliased_sampled = fresh_generate(aliased, sampled);
     check(aliased_greedy == fresh_generate(ref_logits, greedy) &&
               aliased_sampled == fresh_generate(ref_logits, sampled),
           "QSA host + cold experts + MTP: same-split greedy and sampled tokens");
-    if (mapped_planes)
-      check(aliased_greedy == want && aliased_sampled == want_sampled,
-            "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
+    // The automatic 32-row reference ends in a 13-row decode-kernel tail. Compare the
+    // two placements at the same pass width so both execute the 45-row prompt kernel.
+    test::PlacementPlan resident_plan(fo.prefill_chunk, Json::array());
+    auto resident_opts = fo;
+    resident_opts.resource_plan_file = resident_plan.path();
+    Engine resident;
+    load_or_throw(resident, moe, resident_opts, "qwen4_moe, resident 64-row plan");
+    check(aliased_greedy == fresh_generate(resident, greedy) &&
+              aliased_sampled == fresh_generate(resident, sampled),
+          "QSA host + mapped cold experts + MTP: full residency's greedy and sampled tokens");
     check_rounds(aliased, std::vector<int32_t>(prompt.begin(), prompt.begin() + 24), false, nullptr);
     Session sr(&ref_logits), sa(&aliased);
     start(ref_logits, sr);
     start(aliased, sa);
+    { std::string why; require(publish_session_decode_home(sr, &why), why); }
     require(ref_logits.api()->launch(ref_logits.round_plan(0), sr.seq(), &g) == 0, ref_logits.api()->last_error());
+    { std::string why; require(publish_session_decode_home(sa, &why), why); }
     require(aliased.api()->launch(aliased.round_plan(0), sa.seq(), &g) == 0, aliased.api()->last_error());
     read(ref_logits, sr);
     read(aliased, sa);
@@ -3734,7 +3499,7 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
     bool operator==(const Trace&) const = default;
   };
   for (const bool sampled : {false, true}) {
-    auto run = [&](bool draft, bool graphs, bool adapt) {
+    auto run = [&](bool draft, bool graphs, bool hybrid) {
       auto options = base_opts(backend, fused);
       options.drafter = draft ? "mtp" : "none";
       options.width = draft ? 3 : 0;
@@ -3742,9 +3507,8 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       options.lookup = options.adaptive = false;
       options.lookup_given = options.adaptive_given = true;
       if (backend == "cuda") {
-        options.gpu_experts = 128;
-        options.backend_options += ",expert_path=cpu,expert_profile=0,qsa_host=0";
-        if (!adapt) options.backend_options += ",expert_adapt=0";
+        options.backend_options += ",expert_profile=0,qsa_host=0";
+        options.backend_options += hybrid ? ",expert_hybrid=1" : ",expert_path=mapped";
         if (!graphs) options.backend_options += ",graphs=0";
       }
       Engine engine;
@@ -3763,6 +3527,7 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       require(api->read(session.seq(), &result) == 0 && result.n_tokens == 1, "read the MoE prompt anchor");
       Trace trace;
       trace.tokens.push_back(result.tokens[0]);
+      require(publish_session_decode_home(session, &error), error);
       for (int i = 0, rounds = draft ? 6 : 24; i < rounds; ++i) {
         require(api->launch(engine.round_plan(0), session.seq(), &gen) == 0, api->last_error());
         require(api->read(session.seq(), &result) == 0, api->last_error());
@@ -3775,22 +3540,22 @@ void test_official_moe(const std::string& dir, const std::string& backend, bool 
       }
       if (backend == "cuda" && draft && graphs) {
         flyx_graph_stats stats{};
-        require(api->graph_stats && api->graph_stats(session.seq(), &stats) == 0, "read SplitRound statistics");
+        require(api->graph_stats && api->graph_stats(session.seq(), &stats) == 0, "read round graph statistics");
         check(stats.captured > 0 && stats.from_graph == 6 && stats.without_graph == 0,
-              "CPU cold experts in the Qwen4 MTP draft capture and replay split graphs");
+              "Qwen4 MTP captures and replays round graphs");
       }
       return trace;
     };
     const auto plain = run(false, false, false).tokens;
-    for (bool adapt : {false, true}) {
-      if (adapt && backend != "cuda") continue;
-      const auto eager = run(true, false, adapt);
+    for (bool hybrid : {false, true}) {
+      if (hybrid && backend != "cuda") continue;
+      const auto eager = run(true, false, hybrid);
       check(plain.size() >= eager.tokens.size() && std::equal(eager.tokens.begin(), eager.tokens.end(), plain.begin()),
             "official Qwen4 MoE MTP reproduces plain decoding");
       if (backend == "cuda")
-        check(run(true, true, adapt) == eager,
-              adapt ? "MTP split graphs with adaptation reproduce eager drafts, acceptance and output"
-                    : "MTP split graphs without adaptation reproduce eager drafts, acceptance and output");
+        check(run(true, true, hybrid) == eager,
+              hybrid ? "MTP hybrid graphs reproduce eager drafts, acceptance and output"
+                    : "MTP mapped graphs reproduce eager drafts, acceptance and output");
     }
   }
 }
@@ -3853,8 +3618,8 @@ void test_load_reads(const std::string& dir) {
     bool mapped;  // the split leaves experts on mapped host pages
   };
   const std::vector<Case> cases = {{"qwen4exp_wide", "", false},
-                                   {"qwen4exp_wide", ",gpu_experts=8", true},
-                                   {"qwen4exp_wide", ",gpu_experts=0", true},
+                                   {"qwen4exp_wide", "partial host", true},
+                                   {"qwen4exp_wide", "all host", true},
                                    {"qwen4exp_nvfp4", "", false}};
   std::string want_file;
   std::vector<int32_t> want;
@@ -3872,7 +3637,9 @@ void test_load_reads(const std::string& dir) {
     auto load = [&](Engine& e, int reads) {
       EngineOptions opt;
       opt.backend = "cuda";
-      opt.backend_options = "head_cert=0,expert_profile=0" + c.options;
+      opt.backend_options = "head_cert=0,expert_profile=0,expert_path=mapped";
+      test::PlacementPlan plan(32, placement(false, c.mapped, c.options == "partial host" ? 1 : 0, 4));
+      opt.resource_plan_file = plan.path();
       opt.prefill_chunk = 32;
       opt.max_ctx = 128;
       opt.load_reads = reads;
@@ -3888,16 +3655,7 @@ void test_load_reads(const std::string& dir) {
     Engine e;
     load(e, 1);
     const std::string what = c.file + (c.options.empty() ? " at full residency" : c.options);
-    if (c.mapped) {
-      flyx_open_options oo{};
-      const std::string all = "head_cert=0,expert_profile=0" + c.options;
-      oo.options = all.c_str();
-      flyx_load_estimate est{};
-      require(e.api()->estimate_load && e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30,
-                                                               &est) == 0,
-              "estimate_load (" + what + ")");
-      check(est.experts_per_layer > 0 && !est.cpu_experts, what + ": mapped pages, not the CPU path");
-    }
+    require(e.unified_manifest_load() && e.packed_experts_at_publish(), what + ": unified expert publish");
     const LoadReads::Record& rec = e.load_reads();
     const flyx_model_desc& d = e.model().desc();
     std::set<int> experts;

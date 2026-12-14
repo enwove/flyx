@@ -13,10 +13,8 @@
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
-#include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "ops/dtype/ref.h"
@@ -1095,90 +1093,6 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-#ifdef FLYX_TEST_LEGACY_BIND
-void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan, MoeBlock* block,
-                     std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
-  // Gate and up apart (gate_up -1): run apart (separate_gate_up) or stacked at load (gpt-oss's), the gate naming the
-  // layer's mapped planes either way.
-  const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
-  if (!plan.mapped_experts[size_t(gate)]) return;
-  const int up = b.separate_gate_up ? b.up : -1;
-  const int hot = plan.hot[gate];
-  auto& mapped = L.model()->offload->mapped_experts();
-  const std::array views{L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr, L.t(gate), L.t(b.down)};
-  const auto* up_view = b.gate_up < 0 ? L.t(b.up) : nullptr;
-  if (block) {
-    mapped.attach(L.model(), *block, gate, b.down, hot, views, up, up_view, b.expert_prior, std::move(deferred));
-    return;
-  }
-  for (int weight : {gate, up, b.down})
-    if (weight >= 0)
-      L.describe_mapped_expert(weight, plan.hot[weight], plan.layer_max_stride[size_t(weight)]);
-  mapped.describe_layer(L.model(), gate, b.down, hot, size_t(b.n_experts), views, up, up_view, b.expert_prior);
-}
-
-// expert_pack=publish: the layer bind registers and leaves to the first phase-2 resource plan to pack from the file
-// into its expert_group objects (bind_weights), or null with *why where it loads as ever.  The one choice: moe_ahead
-// queues no read for such a layer, moe binds templates in place of its expert_mat calls, and the packer reads what
-// flyx_bmodel::deferred_expert_weights keeps of it.  Taken: a target layer (Pass 1) whose gate|up (or gate), up and
-// down are all on movable mapped pages (so the paged runtime migrates the layer), in the file's expert order (no
-// expert_hybrid, no profile-ordered load), every expert of them copied (no CPU cold experts: mapped), gate|up stored
-// as one matrix or gate and up run apart, without biases, of NVFP4 or GGML blocks with no MXFP8 exponents (the
-// planes an expert_group carries, paged_group_geometry), and a geometry the description alone gives.  `globally`: why
-// no layer of this load is taken (empty: some may be).
-std::shared_ptr<const PagedExpertLayer> deferred_moe_layer(const flyx_bmodel* m, const flyx_model_desc& d,
-                                                           const flyx_moe_block& b, const LoadLayout& plan,
-                                                           const std::string& globally, std::string* why) {
-  auto no = [&](const char* reason) {
-    *why = reason;
-    return std::shared_ptr<const PagedExpertLayer>{};
-  };
-  if (!globally.empty()) return no(globally.c_str());
-  if ((b.gate_up >= 0) == (b.gate >= 0) || (b.gate >= 0) != (b.up >= 0)) return no("gate and up named both ways");
-  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
-  if (b.gate_up < 0 && !b.separate_gate_up) return no("gate and up stacked at load");
-  if (b.gate_b >= 0 || b.up_b >= 0 || b.down_b >= 0) return no("expert biases");
-  for (const int w : {gate, b.separate_gate_up ? b.up : -1, b.down}) {
-    if (w < 0) continue;
-    if (w >= d.n_weights || size_t(w) >= plan.mapped_experts.size() || size_t(w) >= plan.movable_experts.size())
-      return no("a weight outside the load's plan");
-    if (!plan.mapped_experts[size_t(w)]) return no("experts not on mapped pages");
-    if (!plan.movable_experts[size_t(w)]) return no("experts not movable");
-    if (!m->offload->mapped_experts().load_order(w).empty()) return no("experts in a profile's order");
-  }
-  std::shared_ptr<PagedExpertLayer> layer;
-  try {
-    layer = std::make_shared<PagedExpertLayer>(paged_expert_layer(d.weights, d.n_weights, b, m->opt.packed_blocks));
-    layer->group(1);  // the geometry's refusals, which every group count shares
-    layer->group(b.n_experts);
-  } catch (const std::exception&) {
-    return no("a geometry the description alone does not give");
-  }
-  if (layer->biased || layer->stacked) return no("expert biases or gate and up stacked at load");
-  for (const PagedExpertProjection* p : {&layer->gate_up, &layer->down, layer->separate ? &layer->up : &layer->down}) {
-    if (p->layout.format != ExpertLayout::nvfp4 && p->layout.format != ExpertLayout::ggml_blocks)
-      return no("experts neither NVFP4 nor GGML blocks");
-    if (p->shape.e8) return no("MXFP4 experts with MXFP8 exponents");
-  }
-  why->clear();
-  return layer;
-}
-
-// Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
-void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan) {
-  const bool mapped = plan.mapped_experts[size_t(b.gate_up >= 0 ? b.gate_up : b.gate)];
-  if (b.separate_gate_up) {
-    for (const int w : {b.gate, b.up, b.down}) L.expert_ahead(w, plan.hot[b.gate], mapped);
-  } else if (b.gate_up >= 0) {
-    L.expert_ahead(b.gate_up, plan.hot[b.gate_up], mapped);
-    L.expert_ahead(b.down, plan.hot[b.down], mapped);
-  } else {  // gate and up stored apart, stacked at load (gpt-oss's)
-    L.expert_ahead({b.gate, b.up}, plan.hot[b.gate], mapped);
-    L.expert_ahead(b.down, plan.hot[b.gate], mapped);
-  }
-}
-
-#endif
 // A fixed projection packs all experts. A paged projection describes its planes until materialization.
 // Only the old binder supplies partial residency or a pre-existing mapping.
 struct MoePacking {
@@ -1254,44 +1168,16 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     expect(L.t(b.down_b)->ndim == 2 && size_t(L.t(b.down_b)->shape[0]) == E && size_t(L.t(b.down_b)->shape[1]) == H,
            "an MoE block's down biases are not [E, H]");
   }
-  // The experts' biases on the device, the GEMMs reading them by the slot a route maps to: where the layer maps
-  // experts, beside its pages as rows that move with their experts' slots (ExpertAddressSpace::rows, named by the
-  // projection they follow: gate_rows for the gate|up biases, the down for the down's); else in model memory.
-  auto biases = [&](int gate_rows) {
-    auto beside = [&](const std::vector<float>& v, int weight) {
-      const size_t bytes = v.size() * sizeof(float), row = v.size() / E;
-      auto& mapped_experts = L.model()->offload->mapped_experts();
-      auto* rows = static_cast<float*>(mapped_experts.rows(L.model(), weight, bytes, E));
-      // A load that puts the experts in their placement's slots at once (load_order, as expert_mat uploads the
-      // planes) puts each expert's row at its slot too.
-      std::vector<float> placed;
-      if (const auto order = mapped_experts.load_order(weight); !order.empty()) {
-        placed.resize(v.size());
-        for (size_t slot = 0; slot < E; ++slot)
-          std::copy_n(v.data() + size_t(order[slot]) * row, row, placed.data() + slot * row);
-      }
-      L.copy_to_dst(rows, placed.empty() ? v.data() : placed.data(), bytes);
-      return rows;
-    };
+  auto biases = [&]() {
     if (b.gate_b >= 0 || b.up_b >= 0) {
       if (measure_only) f.act.bias = L.model()->alloc<float>(E * 2 * I);
-      else if (!gu_b.empty()) f.act.bias = mapped ? beside(gu_b, gate_rows) : L.put(gu_b);
+      else if (!gu_b.empty()) f.act.bias = L.put(gu_b);
     }
-    if (b.down_b >= 0) f.down_b = mapped ? beside(L.host_f32(b.down_b), b.down) : L.vec(b.down_b);
+    if (b.down_b >= 0) f.down_b = L.vec(b.down_b);
   };
   f.separate_gate_up = b.separate_gate_up != 0;
-  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
-  if (mapped && pack.movable) {
-    auto& pages = L.model()->offload->mapped_experts();
-    pages.describe_move_step(gate, b.expert_residency_step);
-    pages.describe_move_step(b.down, b.expert_residency_step);
-    if (f.separate_gate_up) pages.describe_move_step(b.up, b.expert_residency_step);
-  }
   if (deferred) {
-    // expert_pack=publish (deferred_moe_layer) or paged_skeleton (SlabSink): the matrices expert_mat would make,
-    // holding nothing; their weights noted as the block's (t(): asked, and trimmed from the working set as read ones
-    // are, though none is read here).
-    if (!slab) expect(mapped && pack.movable, "a deferred MoE layer off movable mapped pages");
+    if (!slab) expect(false, "a deferred MoE layer requires paged slab binding");
     if (f.separate_gate_up)
       expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU),
              "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -1303,38 +1189,27 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     if (f.separate_gate_up) f.up = describe(deferred->up);
     f.down = describe(deferred->down);
     if (slab) f.described_experts = deferred;
-    biases(gate);  // in the block's own memory, in expert order (a deferred layer maps no pages): gpt-oss's
+    biases();
   } else if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
-    const int hot = resident(b.gate);
-    if (hot < b.n_experts && (resident(b.up) != hot || resident(b.down) != hot))
-      throw std::logic_error("separately stored gate, up and down must share one expert split");
-    f.gate_up = L.expert_mat(b.gate, hot, mapped, f.cold_gu, pack.pin_archive, stride(b.gate));
-    f.up = L.expert_mat(b.up, hot, mapped, f.cold_up, pack.pin_archive, stride(b.up));
-    f.down = L.expert_mat(b.down, hot, mapped, f.cold_down, pack.pin_archive, stride(b.down));
-    biases(b.gate);
+    std::shared_ptr<ColdMatrix> unused_cold;
+    f.gate_up = L.expert_mat(b.gate, b.n_experts, false, unused_cold, false, stride(b.gate));
+    f.up = L.expert_mat(b.up, b.n_experts, false, unused_cold, false, stride(b.up));
+    f.down = L.expert_mat(b.down, b.n_experts, false, unused_cold, false, stride(b.down));
+    biases();
   } else if (b.gate_up >= 0) {
-    f.gate_up = L.expert_mat(b.gate_up, resident(b.gate_up), mapped, f.cold_gu, pack.pin_archive,
-                             stride(b.gate_up));
-    f.down = L.expert_mat(b.down, resident(b.down), mapped, f.cold_down, pack.pin_archive,
-                          stride(b.down));
-    biases(b.gate_up);
+    std::shared_ptr<ColdMatrix> unused_cold;
+    f.gate_up = L.expert_mat(b.gate_up, b.n_experts, false, unused_cold, false, stride(b.gate_up));
+    f.down = L.expert_mat(b.down, b.n_experts, false, unused_cold, false, stride(b.down));
+    biases();
   } else {
-    // Gate and up stored apart, stacked here as one gate|up matrix (the gate naming its planes): its cold experts take
-    // mapped pages as a stored gate|up's do; off the mapped path the layer stays whole on the device
-    // (LoadLayout::kept_whole: the CPU path computes no stack made at load).
-    const int hot = resident(b.gate);
-    if (hot < b.n_experts && (!mapped || resident(b.up) != hot || resident(b.down) != hot))
-      throw std::logic_error("gate and up stacked at load take cold experts only on mapped pages, all at one split");
-    // Their per-expert scales may differ: the stack takes gate's (first_scales), the routed weights up's over them
-    // (up_over_gate above).
+    // Gate and up stored apart, stacked here as one gate|up matrix (all experts resident).
     std::shared_ptr<ColdMatrix> gate_cold, down_cold;
-    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, mapped, gate_cold, pack.pin_archive,
+    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, b.n_experts, false, gate_cold, false,
                              stride(b.gate), true);
-    f.down = L.expert_mat(b.down, hot, mapped, down_cold, pack.pin_archive,
-                          stride(b.down));
-    biases(b.gate);
+    f.down = L.expert_mat(b.down, b.n_experts, false, down_cold, false, stride(b.down));
+    biases();
   }
   // NVFP4 rounds on Q8 inputs use the block kernels even when every weight in the file is
   // stored in native planes. Their first call may be inside adaptive graph capture, where
@@ -1435,25 +1310,12 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   }
   f.lora = moe_lora(L, b, carve);
   // Its adapters read the gate|up rows the GPU's expert GEMMs write: the CPU computes none of its experts
-  expect(!f.lora || !f.cold_gu, "an MoE layer with adapters whose cold experts the CPU computes");
+  // LoRA on MoE blocks runs on the GPU path.
   // nor stacks gate and up under gate's scale (up_over_gate): up's delta would come out times up's over gate's
   expect(!f.lora || up_over_gate.empty(), "an MoE layer with adapters whose gate and up have scales apart");
   return f;
 }
 
-#ifdef FLYX_TEST_LEGACY_BIND
-MoeBlock legacy_moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const LoadLayout& plan,
-                    AdapterCarve& carve, const flyx_model_desc& d,
-                    std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
-  const size_t gate = size_t(b.gate_up >= 0 ? b.gate_up : b.gate);
-  const bool mapped = !L.model()->slab_sink && gate < plan.mapped_experts.size() && plan.mapped_experts[gate];
-  const bool movable = gate < plan.movable_experts.size() && plan.movable_experts[gate];
-  auto block = moe(L, b, sm, carve, d, deferred, {plan.hot, plan.layer_max_stride, mapped, movable, !plan.cold.bounce});
-  if (mapped) bind_mapped_moe(L, b, plan, &block, std::move(deferred));
-  return block;
-}
-
-#endif
 // A DSpark layer; its linears stream-quantized to `dq` as DFlash2's are (a file in GGML blocks keeps them unless
 // nvfp4 is asked for and smaller).  Its block's Markov head and joint projection stay as stored: the head's 1-bit
 // copy is made of them (make_draft_weights).
@@ -2730,754 +2592,6 @@ DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& d
                                        : TargetQuant::kFloat);
 }
 
-#ifdef FLYX_TEST_LEGACY_BIND
-void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optional<uint64_t> free_pinned_ram_bytes) {
-  m->hidden = d.hidden;
-  m->vocab = d.vocab;
-  WeightLoader L(m, d);
-  const StateMap sm = bind_states(m, d);
-  m->blocks.resize(size_t(d.n_blocks));
-  // The weights the blocks keep for the model's life are carved from one arena (ModelAllocations::packing): each takes
-  // what it asks, not cudaMalloc's whole pages.  Not a streamed layer's (its planes go to host memory and are released
-  // after), nor what the load makes after bind.
-  struct Packing {
-    flyx_bmodel* m;
-    ~Packing() { m->packing = false; }
-  } packing{m};
-  m->packing = true;
-
-  // Identify drafter blocks up front so Pass 1 binds all target, vision, and DV blocks first.
-  // That establishes target precision and remaining GPU VRAM before Pass 2 stream-quantizes drafter weights.
-  const std::vector<char> is_draft = drafter_blocks(d).draft;
-  const bool movable_weights = !m->opt.layer_residency.empty();
-  auto move_layers = movable_weights ? weight_layers(d, is_draft) : std::vector<WeightLayer>{};
-  std::vector<int> move_layer(size_t(d.n_blocks), -1);
-  if (movable_weights) {
-    expect(move_layers.size() == m->opt.layer_residency.size(), "wrong exact weight layer count");
-    for (size_t l = 0; l < move_layers.size(); ++l) {
-      const auto& layer = move_layers[l];
-      expect(m->opt.layer_residency[l].dense_on_device || !layer.blocks.empty(), "no weights in this layer");
-      for (const int block : layer.blocks) move_layer[size_t(block)] = int(l);
-    }
-  }
-  auto keep = [&](int block) { if (block >= 0) move_layer.at(size_t(block)) = -1; };
-  for (int i = 0; movable_weights && i < d.n_blocks; ++i) {
-    const auto& b = d.blocks[i];
-    // These references execute inside another node, without a staging lease
-    // of their own. A layer containing one cannot be staged independently.
-    switch (b.kind) {
-      case FLYX_BLOCK_MOE: if (b.moe.has_mlp) keep(b.moe.mlp); break;
-      case FLYX_BLOCK_MTP: keep(b.mtp.embed); keep(b.mtp.head); break;
-      case FLYX_BLOCK_DFLASH2: keep(b.dflash2.embed); keep(b.dflash2.head); break;
-      case FLYX_BLOCK_DSPINE: keep(b.dspine.embed); keep(b.dspine.head); break;
-      // DSpark's token gather can read the embedding's stable pinned alias.
-      case FLYX_BLOCK_DSPARK: keep(b.dspark.head); break;
-      case FLYX_BLOCK_EAGLE4: keep(b.eagle4.embed); break;
-      case FLYX_BLOCK_KV_SHARED_MTP: keep(b.kv_shared_mtp.embed); keep(b.kv_shared_mtp.head);
-        keep(b.kv_shared_mtp.target_head); break;
-      case FLYX_BLOCK_DV: keep(b.dv.embed); keep(b.dv.head); break;
-      case FLYX_BLOCK_DV_LAYER: keep(b.dv_layer.attn); keep(b.dv_layer.mlp); break;
-      case FLYX_BLOCK_HEAD: if (m->opt.kernels.head_fp8) keep(i); break;
-      default: break;
-    }
-  }
-  auto ref = [&](int owner, int j, int kind, const char* what) {
-    expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
-           "block " + std::to_string(owner) + " names no " + what + " block");
-    return j;
-  };
-  const TargetQuant tq = target_quant(d, is_draft, m->opt.packed_blocks);
-  const DraftQuant hc_dq = resolve_hc_quant(m->opt, tq);
-
-  auto offload = plan_offload(d, m->opt, 0, 0, free_pinned_ram_bytes);
-  m->layer_major_model_refusal = offload.layer_major_refusal;
-  m->can_place_dense_layers = !streamed_blocks(d, is_draft, 0).empty();
-  m->can_place_experts = offload.can_place_experts;
-  m->cpu_expert_arithmetic = offload.cold.pairs && cpu_path_moves_tokens(d, m->opt, offload);
-  if (m->cpu_expert_arithmetic) say_cpu_path(offload.cpu_why);
-  for (const auto& [refusal, layers] : offload.kept_whole_why) say_kept_whole(layers, refusal, offload.cpu_why);
-  for (const auto& [refusal, layers] : offload.resident_only_why)
-    say_whole(std::to_string(layers) + " MoE layers keep every expert on the GPU (" + refusal +
-              "): no cold-expert path, mapped expert pages or the CPU's kernels, takes such a layer");
-  if (offload.stream_refusal)
-    say_whole(std::string("every layer stays on the GPU where gpu_layers asks for fewer: layer streaming does not "
-                          "take ") + offload.stream_refusal);
-  // Pre-grow the page file once for the load's planned page-locked bytes (offload plan, the token tables in host
-  // memory: an embedding's, the per-layer inputs'; and any pinned PLE table) before the first page-locked allocation,
-  // matching the growth-inclusive budget they were planned against so WDDM does not refuse an allocation mid-load
-  // before Windows extends the page file.
-  size_t embed_pins = 0;
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const int kind = d.blocks[i].kind;
-    if (is_draft[size_t(i)] || (kind != FLYX_BLOCK_EMBED && kind != FLYX_BLOCK_PER_LAYER_INPUT)) continue;
-    const int w = kind == FLYX_BLOCK_EMBED ? d.blocks[i].embed.table : d.blocks[i].per_layer_input.table;
-    const int movable = move_layer[size_t(i)];
-    const bool exact_embed = kind == FLYX_BLOCK_EMBED && movable_weights;
-    const bool host = exact_embed ? movable >= 0 && !m->opt.layer_residency[size_t(movable)].dense_on_device
-                                  : token_table_on_host(d, w, m->opt.embed);
-    if (!host) continue;
-    const auto* t = L.t(w);
-    if (L.packable(w)) {
-      const BlockLayout lo = blocks_layout(t->dtype);
-      const size_t per_row = size_t(t->shape[1]) / size_t(lo.values);
-      embed_pins = size_add(embed_pins,
-                            size_mul(size_mul(size_t(t->shape[0]), per_row),
-                                     size_t(lo.stride) + size_t(lo.scales) * sizeof(uint16_t)));
-    } else {
-      size_t nel = 1;
-      for (int dim = 0; dim < t->ndim; ++dim) nel = size_mul(nel, size_t(std::max<int64_t>(0, t->shape[dim])));
-      embed_pins = size_add(embed_pins, size_mul(nel, sizeof(bf16)));
-    }
-  }
-  const size_t required_pinned = size_add(offload.pinned_bytes, embed_pins);
-  size_t ple_pins = 0;
-  if (m->ple_placement == FLYX_PLE_HOST) {
-    uint64_t ple_room = ple_pinned_room(query_pinned_budget(m->opt), 0, required_pinned);
-    for (int i = 0; i < d.n_blocks; ++i) {
-      if (is_draft[size_t(i)] || d.blocks[i].kind != FLYX_BLOCK_PLE) continue;
-      const uint64_t nb = L.t(d.blocks[i].ple.table)->nbytes;
-      if (nb <= ple_room) {
-        ple_pins = size_add(ple_pins, size_t(nb));
-        if (ple_room != UINT64_MAX) ple_room -= nb;
-      }
-    }
-  }
-  const size_t planned_pinned = size_add(required_pinned, ple_pins);
-  bool ple_commit_ok = true;
-  if (planned_pinned > 0 && !ensure_commit_headroom(planned_pinned)) {
-    if (ple_pins > 0 && (required_pinned == 0 || ensure_commit_headroom(required_pinned))) {
-      ple_commit_ok = false;
-    } else {
-      char size[32];
-      std::snprintf(size, sizeof(size), "%.2f GB", double(required_pinned) / 1e9);
-      throw OutOfHostMemory(std::string("out of host memory: ") + size +
-                            " of page-locked host memory for this model could not be committed (system commit limit "
-                            "reached). Close other programs to free commit memory, or use a smaller quantization");
-    }
-  }
-  const auto& streamed = offload.stream.blocks;
-  if (movable_weights || !streamed.empty() || offload.cold.pairs || offload.direct)
-    m->offload = std::make_unique<OffloadRuntime>();
-  // A wholly deferred load never allocates legacy planes. Set the slot policy before attaching any layers
-  // so the planner owns the profile blend and the load does not rank or reorder its experts independently.
-  if (offload.direct) m->offload->mapped_experts().set_movable(movable_weights);
-  bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
-  bool preordered = movable_weights && m->opt.expert_hybrid;
-#ifdef _WIN32
-  preordered |= !movable_weights && m->opt.expert_load_order;
-#endif
-  if (preordered && offload.direct && m->opt.expert_adapt &&
-      m->opt.expert_profile != "0") {
-    experts_reordered = true;
-    // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
-    for (bool draft : {false, true})
-      for (int i = 0; i < d.n_blocks; ++i)
-        if (bool(is_draft[size_t(i)]) == draft && d.blocks[i].kind == FLYX_BLOCK_MOE)
-          bind_mapped_moe(L, d.blocks[i].moe, offload, nullptr);
-    m->offload->mapped_experts().prepare_load();
-    L.forget_read();  // the routers' fingerprints: their blocks read them again (moe)
-  }
-  std::unique_ptr<WeightLoader> streaming;
-  if (movable_weights || !streamed.empty()) {
-    auto& ring = m->offload->init_layers(size_t(d.n_blocks), !movable_weights && offload.bounce_layers);
-    ring.set_weight_layers(move_layers);
-    streaming = std::make_unique<WeightLoader>(m, d);
-  }
-  AdapterCarve carve;
-  for (int i = 0; i < d.n_blocks; ++i) {
-    const flyx_block& b = d.blocks[i];
-    std::vector<AdapterPiece> pieces;
-    int in[kRelLoras], out[kRelLoras];
-    if (b.kind == FLYX_BLOCK_DV_LAYER) pieces = dv_adapters(L, b.dv_layer);
-    if (b.kind == FLYX_BLOCK_ATTN) attn_dims(b.attn, in, out), pieces = block_adapters(L, b.attn.lora, 4, in, out);
-    if (b.kind == FLYX_BLOCK_MLP) mlp_dims(b.mlp, in, out), pieces = block_adapters(L, b.mlp.lora, 3, in, out);
-    if (b.kind == FLYX_BLOCK_GDN) gdn_dims(b.gdn, in, out), pieces = block_adapters(L, b.gdn.lora, 5, in, out);
-    if (b.kind == FLYX_BLOCK_REL_ATTN)
-      rel_dims(b.rel_attn, in, out), pieces = block_adapters(L, rel_lora_order(b.rel_attn).data(), kRelLoras, in, out);
-    if (b.kind == FLYX_BLOCK_MOE) pieces = moe_adapters(b.moe);
-    if (b.kind == FLYX_BLOCK_HEAD) {
-      in[0] = b.head.hidden, out[0] = b.head.vocab;
-      pieces = block_adapters(L, &b.head.lora, 1, in, out);
-    }
-    // The loader carves all adapters into shared allocations, including ones
-    // used by another layer. A layer cannot release a slice independently.
-    if (!pieces.empty()) keep(i);
-    for (const auto& p : pieces) carve.size(p);
-  }
-  // The load estimate, the models' trees and the core's opening entries size adapters by adapter_sizing: the carve
-  // these pieces make is the one they bill.
-  expect(carve.left == interfaces::adapter_sizing::carve_elems(d),
-         "adapters: the carve differs from adapter_sizing's (" + std::to_string(carve.left) + " vs " +
-             std::to_string(interfaces::adapter_sizing::carve_elems(d)) + " elements)");
-  for (size_t l = 0; l < move_layers.size(); ++l)
-    if (!m->opt.layer_residency[l].dense_on_device)
-      for (const int block : move_layers[l].blocks)
-        expect(move_layer[size_t(block)] >= 0, "layer has weights used outside a staging lease");
-  if (carve.left) carve.next = m->alloc<bf16>(carve.left);
-
-  std::vector<int> host_ple;                            // PLE blocks whose table stays off the GPU
-  const uint64_t pinned_before_bind = m->pinned_bytes;  // what the plan's pinned pages add from here
-  uint64_t unplanned_pins = 0;                          // and pins the plan leaves out (a token table in host memory)
-  // Where the core reads the file (flyx_file_reads), the target's experts, most of a MoE model's bytes, are queued in
-  // the order pass 1 copies them, on the loader that copies them, so that the disk reads them while it binds
-  // everything else: the core reads them in turn, as far ahead of their copies as its few buffers allow, and a read
-  // the loader waits for goes first.  Not where experts are copied in another order: those come from the mapping,
-  // whose page reads wait behind unbuffered reads of the same file in flight (NTFS: core/modelfile/load_reads.h), so
-  // nothing is queued across tensors then.
-  // expert_pack=publish: the target's MoE layers open registers only (deferred_moe_layer), by block; a layer's visits
-  // share one description.  Their reads are not queued: the packer reads them after open.
-  std::vector<std::shared_ptr<const PagedExpertLayer>> deferred_moe(size_t(d.n_blocks));
-  if (m->opt.expert_pack_publish) {
-    std::string globally;
-    if (!movable_weights) globally = "no paged weight layers (layer_residency)";
-    else if (!m->offload || !offload.direct) globally = "experts not on mapped pages";
-    else if (m->opt.expert_hybrid) globally = "expert_hybrid";
-    else if (experts_reordered) globally = "experts in a profile's order";
-    std::map<std::pair<int, int>, std::shared_ptr<const PagedExpertLayer>> by_weights;
-    std::map<std::string, int> legacy;  // why the others load as ever, and how many
-    for (int i = 0; i < d.n_blocks; ++i) {
-      if (is_draft[size_t(i)] || d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
-      const flyx_moe_block& b = d.blocks[i].moe;
-      const std::pair key{b.gate_up >= 0 ? b.gate_up : b.gate, b.down};
-      if (const auto it = by_weights.find(key); it != by_weights.end()) {
-        deferred_moe[size_t(i)] = it->second;
-        if (!it->second) ++legacy["a visit of a layer loaded as ever"];
-        continue;
-      }
-      std::string why;
-      deferred_moe[size_t(i)] = by_weights[key] = deferred_moe_layer(m, d, b, offload, globally, &why);
-      if (!deferred_moe[size_t(i)]) ++legacy[why];
-    }
-    if (m->verbose) {
-      size_t layers = 0;
-      for (const auto& [key, layer] : by_weights) layers += layer != nullptr;
-      std::string others;
-      for (const auto& [why, n] : legacy) others += (others.empty() ? "" : "; ") + why + " (" + std::to_string(n) + ")";
-      std::fprintf(stderr, "flyx-cuda: expert_pack=publish: %zu MoE layers' experts left to their paged groups%s%s\n",
-                   layers, others.empty() ? "" : ", the others loaded as legacy: ", others.c_str());
-    }
-  }
-  if (L.reads_file() && !experts_reordered)
-    for (int i = 0; i < d.n_blocks; ++i)
-      if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE && !deferred_moe[size_t(i)])
-        moe_ahead(move_layer[size_t(i)] >= 0 ? *streaming : L, d.blocks[i].moe, offload);
-  // Pass 1: target, DV, and vision blocks.
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (is_draft[size_t(i)]) continue;
-    const flyx_block& b = d.blocks[i];
-    const bool archive = !streamed.empty() && streamed[size_t(i)];
-    const int movable = move_layer[size_t(i)];
-    const bool resident = movable < 0 || m->opt.layer_residency[size_t(movable)].dense_on_device;
-    const bool host_embed = b.kind == FLYX_BLOCK_EMBED && !resident;
-    WeightLoader& layers = archive || movable >= 0 ? *streaming : L;
-    if (archive || movable >= 0) layers.select_resident_cache(!archive && resident);
-    // A drafter can share either end of the target. Keep these planes independently
-    // releasable so the paged binder can transfer ownership without keeping an arena copy.
-    const bool separate = movable_weights && (b.kind == FLYX_BLOCK_HEAD || b.kind == FLYX_BLOCK_EMBED);
-    m->packing = !archive && movable < 0 && !separate;
-    switch (b.kind) {
-      case FLYX_BLOCK_EMBED: {
-        EmbedBlock e;
-        e.hidden = b.embed.hidden;
-        e.vocab = b.embed.vocab;
-        e.has_norm = b.embed.has_norm != 0;
-        if (e.has_norm) e.norm = norm(layers, b.embed.norm);
-        if (b.embed.scale > 0.f) e.scale = b.embed.scale;
-        expect(e.scale == 1.f || !e.has_norm, "an embedding scaled and normed");
-        e.host = !movable_weights && token_table_on_host(d, b.embed.table, m->opt.embed);
-        const uint64_t pinned_before = m->pinned_bytes;
-        // Host placement installs a directly readable pinned alias for row gathers.
-        if (!host_embed) place_token_table(layers, d, b.embed.table, e, "the embedding", movable_weights);
-        put_block(m, i, std::move(e));
-        if (host_embed)
-          m->offload->layers()->bind_host_embed(m, i, layers, b.embed.table, d.weights[b.embed.table].activations);
-        unplanned_pins += m->pinned_bytes - pinned_before;
-        break;
-      }
-      case FLYX_BLOCK_PLE: {
-        // The table and its hash constants are the model's whatever the layer's placement: packed into the model's
-        // arena as before (or the store off the card).  Only the layer's own weights below (key, value, norms, conv)
-        // are its weight layer's (weight_layers(): the PLE leads its mixer), bound by that layer's loader.
-        m->packing = !archive;
-        PleBlock p;
-        p.dims = b.ple;
-        p.state = state_of(sm.sconv, b.ple.state, "PLE");
-        const auto& t = *L.t(b.ple.table);
-        p.dtype = t.dtype;
-        p.scale = t.dtype == FLYX_DT_F8E4M3 ? float(L.scale_of(b.ple.table)) : 1.f;
-        p.stride = size_t(t.nbytes / t.shape[0]);
-        expect(t.dtype == FLYX_DT_F32 || t.dtype == FLYX_DT_BF16 || t.dtype == FLYX_DT_F16 ||
-                   t.dtype == FLYX_DT_F8E4M3 || t.dtype == FLYX_DT_GGML_Q4_0 || t.dtype == FLYX_DT_GGML_Q5_0 ||
-                   t.dtype == FLYX_DT_GGML_Q8_0 || t.dtype == FLYX_DT_GGML_IQ4_NL ||
-                   t.dtype == FLYX_DT_GGML_Q5_1 || t.dtype == FLYX_DT_GGML_Q4_1,
-               "unsupported packed PLE table dtype");
-        auto upload = [&](const uint64_t* src, int count) {
-          auto* dst = m->alloc<uint64_t>(count);
-          L.upload_staged(dst, src, size_t(count) * sizeof(uint64_t));
-          return dst;
-        };
-        p.dims.multipliers = upload(b.ple.multipliers, b.ple.ngram);
-        p.dims.moduli = upload(b.ple.moduli, p.heads());
-        p.dims.offsets = upload(b.ple.offsets, p.heads());
-        if (m->ple_placement == FLYX_PLE_GPU) {
-          auto* data = m->alloc<uint8_t>(t.nbytes);
-          L.upload_staged(data, t.data, t.nbytes);
-          p.table = data;
-        } else {
-          host_ple.push_back(i);  // its storage once the target's expert pages hold their pinned memory (below)
-        }
-        m->packing = !archive && movable < 0;
-        p.key = layers.lin(b.ple.key);
-        p.value = layers.lin(b.ple.value);
-        p.nk = norm(layers, b.ple.norm_key);
-        p.nq = norm(layers, b.ple.norm_query);
-        p.nc = norm(layers, b.ple.norm_conv);
-        p.conv = layers.vec(b.ple.conv_w);
-        put_block(m, i, std::move(p));
-        break;
-      }
-      case FLYX_BLOCK_HC:
-        put_block(m, i, bind_hc(layers, b.hc, hc_dq));
-        break;
-      case FLYX_BLOCK_HEAD: {
-        HeadBlock h;
-        h.hidden = b.head.hidden;
-        // replay_head's pre-head vector is the target head's input, the model's width.  The one head of another
-        // width is the kv-shared MTP drafter's own (Gemma 4's assistant's), bound here beside the target's; its block
-        // checks it in Pass 2.
-        bool drafters_own = false;
-        for (int j = 0; j < d.n_blocks && !drafters_own; ++j)
-          drafters_own = d.blocks[j].kind == FLYX_BLOCK_KV_SHARED_MTP && d.blocks[j].kv_shared_mtp.head == i &&
-                         d.blocks[j].kv_shared_mtp.target_head != i;
-        expect(h.hidden == m->hidden || drafters_own, "head hidden width does not match model hidden width");
-        h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
-        h.softcap = b.head.softcap;
-        h.norm = head_norm(layers, b.head.norm);
-        if (layers.packable(b.head.w)) {
-          h.wb = layers.pack(b.head.w);  // a tied head: the embedding's blocks
-          h.wb.rows = h.vocab;      // truncate padded output rows to vocab_out
-        } else {
-          h.w = layers.mat(b.head.w);
-        }
-        const int in = b.head.hidden, out = b.head.vocab;  // its adapter's b: every row of w's
-        h.lora = block_lora(L, &b.head.lora, 1, &in, &out, carve);
-        put_block(m, i, std::move(h));
-        break;
-      }
-      case FLYX_BLOCK_ATTN: {
-        auto a = attention(layers, b.attn, sm, carve);
-        m->states.kv.at(a.kv).sparse = a.index_state >= 0;
-        put_block(m, i, std::move(a));
-        break;
-      }
-      case FLYX_BLOCK_GDN: put_block(m, i, gdn(layers, b.gdn, sm, carve)); break;
-      case FLYX_BLOCK_MLP: put_block(m, i, mlp(layers, b.mlp, carve, DraftQuant::kNone, &d)); break;
-      case FLYX_BLOCK_PER_LAYER_INPUT: {  // Gemma 4's E2B / E4B
-        const auto& q = b.per_layer_input;
-        PerLayerInputBlock p;
-        p.layers = q.layers;
-        p.dim = q.dim;
-        p.table.hidden = q.layers * q.dim;
-        p.table.vocab = q.vocab;
-        const uint64_t pinned_before = m->pinned_bytes;
-        place_token_table(L, d, q.table, p.table, "the per-layer input table");  // its rows gathered as an embedding's
-        unplanned_pins += m->pinned_bytes - pinned_before;
-        p.w_proj = L.lin(q.proj);
-        p.norm = norm(L, q.norm);
-        p.table_scale = q.table_scale;
-        p.proj_scale = q.proj_scale;
-        p.mix = q.mix;
-        expect(q.dim > 0 && q.layers > 0 && q.hidden == d.hidden && q.norm.w >= 0,
-               "a per-layer input block's dimensions, or its norm without a weight");
-        put_block(m, i, std::move(p));
-        break;
-      }
-      case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(layers, b.rel_attn, sm, carve)); break;
-      case FLYX_BLOCK_MOE:
-        put_block(m, i, legacy_moe(layers, b.moe, sm, offload, carve, d, deferred_moe[size_t(i)]));
-        break;
-      case FLYX_BLOCK_DV: {
-        const int e = ref(i, b.dv.embed, FLYX_BLOCK_EMBED, "embedding");
-        const int head = ref(i, b.dv.head, FLYX_BLOCK_HEAD, "head");
-        expect(block<EmbedBlock>(m, e).table && block<HeadBlock>(m, head).w,
-               "the DV drafter reads a bf16 embedding and head");
-        expect(m->dv_block < 0, "more than one DV drafter");
-        expect(m->head_block < 0 || m->head_block == head, "drafters that read different heads");
-        m->dv_block = i;
-        m->head_block = head;
-        put_block(m, i, dv(L, d, b.dv, sm));
-        break;
-      }
-      case FLYX_BLOCK_DV_LAYER: put_block(m, i, dv_layer(L, d, b.dv_layer, carve)); break;
-      case FLYX_BLOCK_VISION_STEM: put_block(m, i, vision_stem(L, b.vision_stem)); break;
-      case FLYX_BLOCK_VIT_ATTN: put_block(m, i, vit_attn(L, b.vit_attn)); break;
-      case FLYX_BLOCK_VIT_MLP: put_block(m, i, vit_mlp(L, b.vit_mlp)); break;
-      case FLYX_BLOCK_VISION_MERGE: put_block(m, i, vision_merge(L, b.vision_merge)); break;
-      default: throw std::runtime_error("block kind " + std::to_string(b.kind) + ": not implemented by this backend");
-    }
-    if (archive) {
-      streaming->finish_stream_block();
-      m->offload->layers()->archive(m, i);
-    }
-    if (movable >= 0) {
-      if (!resident) streaming->finish_stream_block(true);
-      if (!host_embed) m->offload->layers()->bind_movable(m, i, resident);
-    }
-    L.trim_read();
-    if (streaming) streaming->trim_read();
-  }
-  m->packing = true;
-  if (streaming) {
-    streaming->finish();
-    m->offload->layers()->allocate(m);
-  }
-  // A PLE table off the GPU.  Whole on the host it is pinned for the kernels to read its rows in place, out of the
-  // page-locked memory the plan's pinned pages leave (ple_pinned_room, as the estimate chose): the experts' are taken
-  // above, a drafter's still owed.  Short of that, auto's table is read from its file on demand (host_ple_placement:
-  // rather than a pageable copy of its size); one the options keep on the host, or with no file, is copied whole.
-  for (const int i : host_ple) {
-    auto& p = block<PleBlock>(m, i);
-    const auto& t = *L.t(d.blocks[i].ple.table);
-    const uint64_t pinned_since = m->pinned_bytes - std::min<uint64_t>(m->pinned_bytes, pinned_before_bind);
-    const uint64_t taken = pinned_since - std::min(pinned_since, unplanned_pins);
-    const uint64_t owed = offload.pinned_bytes - std::min<uint64_t>(offload.pinned_bytes, taken);
-    // A budget the options fix (pinned_host_mb) is not net of what this model pinned; the live one is.
-    const uint64_t pinned_room = ple_pinned_room(
-        query_pinned_budget(m->opt), 0, m->opt.pinned_host_mb >= 0 ? size_add(m->pinned_bytes, owed) : owed);
-    int placement = m->ple_placement;
-    if (placement == FLYX_PLE_HOST && ple_commit_ok && t.nbytes <= pinned_room) {
-      void* host = nullptr;
-      if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
-        m->host_allocs.push_back(host);
-        void* mapped = nullptr;
-        CK(cudaHostGetDevicePointer(&mapped, host, 0));
-        std::memcpy(host, t.data, t.nbytes);
-        p.table = static_cast<uint8_t*>(mapped);
-        m->host_bytes += t.nbytes;
-        m->pinned_bytes += t.nbytes;
-      } else {
-        cudaGetLastError();
-      }
-    }
-    if (!p.table) {
-      if (placement == FLYX_PLE_HOST && m->ple_auto)
-        placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
-      backends::PackedRows::Options io;
-      io.io_depth = ple_io_depth(d.blocks[i].ple, p.stride, m->opt);
-      io.io_threads = std::min(io.io_threads, io.io_depth);
-      p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0, io);
-      m->ple_stores.push_back(p.store);
-      m->host_bytes += p.store->storage_bytes();
-    }
-    if (m->verbose) {
-      const char* where = p.table                         ? "pinned host memory, its rows read in place"
-                          : placement == FLYX_PLE_HOST    ? "a pageable copy in host memory"
-                          : placement == FLYX_PLE_HYBRID ? "its file, rows read on demand through a row cache"
-                                                          : "its file, rows read on demand";
-      const std::string room = pinned_room == UINT64_MAX ? "unbounded" : std::to_string(pinned_room / 1000000) + " MB";
-      std::fprintf(stderr, "flyx-cuda: n-gram table %.2f GB in %s (%.2f GB of host memory; pinned room left %s)\n",
-                   double(t.nbytes) / 1e9, where, double(p.table ? t.nbytes : p.store->storage_bytes()) / 1e9,
-                   room.c_str());
-    }
-  }
-  L.trim_read();  // a table copied whole (read on demand through its file otherwise)
-
-  // Decide drafter quantization for Pass 2 from draft_weights policy, target precision, and remaining VRAM.
-  const DraftQuants q = resolve_draft_quant(d, m->opt.draft_weights, tq);
-
-  // Pass 2: MTP and block drafters, stream-quantized directly into final VRAM allocations. The
-  // embedding and head they read were bound in Pass 1.
-  const size_t pre_draft_bytes = m->bytes;
-  const std::vector<char> mtp_part_block = movable_weights ? mtp_part_blocks_of(d) : std::vector<char>{};
-  m->mtp_part_allocs.clear();
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (!is_draft[size_t(i)]) continue;
-    const flyx_block& b = d.blocks[i];
-    // On the paged path, bind Inkling-2 drafters with individual m->allocs entries so bind_paged_weights migrates them
-    // into the drafter_weights ObjectTable object (rather than permanently packing them in m->arena).  So too the
-    // blocks of an MTP layer's drafter parts, whose new allocations are recorded as the MTP layer's own.
-    const bool unpack_mtp = !mtp_part_block.empty() && mtp_part_block[size_t(i)];
-    const bool unpack_drafter =
-        unpack_mtp || (movable_weights && (b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPARK_LAYER ||
-                                           b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER));
-    std::set<const void*> allocs_before;
-    if (unpack_mtp)
-      for (const auto& entry : m->allocs) allocs_before.insert(entry.first);
-    if (unpack_drafter) m->packing = false;
-    switch (b.kind) {
-      case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
-      case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, legacy_moe(L, b.moe, sm, offload, carve, d)); break;  // the plan's, as the target's
-      case FLYX_BLOCK_HC: put_block(m, i, bind_hc(L, b.hc, hc_dq)); break;
-      case FLYX_BLOCK_MTP: {
-        MtpBlock t;
-        t.embed = ref(i, b.mtp.embed, FLYX_BLOCK_EMBED, "embedding");
-        t.head = ref(i, b.mtp.head, FLYX_BLOCK_HEAD, "head");
-        t.attn = ref(i, b.mtp.attn, FLYX_BLOCK_ATTN, "attention");
-        expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
-                   (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
-               "block " + std::to_string(i) + " names no MLP or MoE block");
-        t.mlp = b.mtp.mlp;
-        expect(!block_rank(d.blocks[t.attn].attn.lora, 4) &&
-                   (d.blocks[t.mlp].kind != FLYX_BLOCK_MLP || !block_rank(d.blocks[t.mlp].mlp.lora, 3)) &&
-                   (d.blocks[t.mlp].kind != FLYX_BLOCK_MOE || !block_rank(d.blocks[t.mlp].moe.lora, 3)),
-               "an MTP layer with adapters (its draft steps run its blocks without them)");
-        if (b.mtp.has_hc) {
-          t.has_hc = true;
-          t.hc_attn = ref(i, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn");
-          t.hc_ffn = ref(i, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn");
-          t.hc_head = ref(i, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head");
-          const auto& ha = d.blocks[t.hc_attn].hc;
-          const auto& hf = d.blocks[t.hc_ffn].hc;
-          const auto& hh = d.blocks[t.hc_head].hc;
-          expect(ha.phase == FLYX_HC_MIX && hf.phase == FLYX_HC_MIX && hh.phase == FLYX_HC_COLLAPSE &&
-                     ha.streams >= 2 && ha.streams <= FLYX_MAX_ROWS && ha.streams == hf.streams &&
-                     ha.streams == hh.streams && ha.hidden == m->hidden && hf.hidden == m->hidden &&
-                     hh.hidden == m->hidden,
-                 "invalid HC blocks on MTP drafter");
-        }
-        expect(t.has_hc || (b.mtp.norm.w >= 0 && d.blocks[t.mlp].kind == FLYX_BLOCK_MLP),
-               "non-HC MTP block requires an MLP block and output norm");
-        // mtp_draft runs an HC layer's MLP as a body (no norm) and a plain layer's with its norm and residual add.
-        if (d.blocks[t.mlp].kind == FLYX_BLOCK_MLP)
-          expect(bool(d.blocks[t.mlp].mlp.body_only) == t.has_hc,
-                 "an MTP layer's MLP is a body (body_only) exactly when the layer has hyper-connections");
-        else
-          expect(d.blocks[t.mlp].moe.body_only != 0, "an HC MTP layer's MoE block must be body_only");
-        t.norm_emb = norm(L, b.mtp.norm_emb);
-        t.norm_hidden = norm(L, b.mtp.norm_hidden);
-        t.norm = b.mtp.norm.w >= 0 ? norm(L, b.mtp.norm) : Norm{nullptr, 0.f, float(b.mtp.norm.eps)};
-        t.fc = L.lin_quant(b.mtp.fc, q.mtp);
-        expect(b.mtp.ring >= 0 && b.mtp.ring < d.n_states && sm.ring[size_t(b.mtp.ring)], "MTP block names no ring");
-        expect(m->mtp_block < 0, "more than one MTP drafter");
-        m->mtp_block = i;
-        if (m->head_block < 0) m->head_block = t.head;
-        put_block(m, i, std::move(t));
-        break;
-      }
-      case FLYX_BLOCK_DFLASH2:
-      case FLYX_BLOCK_DSPINE: {  // the block drafter (m->dflash_block): DFlash2's block, or DSpine's with its bridge
-        const bool spine = b.kind == FLYX_BLOCK_DSPINE;
-        const int e = ref(i, spine ? b.dspine.embed : b.dflash2.embed, FLYX_BLOCK_EMBED, "embedding");
-        const int head = ref(i, spine ? b.dspine.head : b.dflash2.head, FLYX_BLOCK_HEAD, "head");
-        const auto& E = block<EmbedBlock>(m, e);
-        const auto& Hd = block<HeadBlock>(m, head);
-        expect((E.table || E.blk.data) && (Hd.w || Hd.wb.data),
-               std::string("the ") + (spine ? "DSpine" : "DFlash2") +
-                   " drafter reads an embedding and a head of bf16 or packed GGML blocks");
-        expect(m->dflash_block < 0, "more than one block drafter");
-        m->dflash_block = i;
-        if (m->head_block < 0) m->head_block = head;
-        put_block(m, i, spine ? dspine(L, d, b.dspine, sm, q.dspine) : dflash(L, d, b.dflash2, sm, q.dflash));
-        break;
-      }
-      case FLYX_BLOCK_DFLASH2_LAYER: put_block(m, i, dflash_layer(L, b.dflash2_layer, q.dflash)); break;
-      case FLYX_BLOCK_DSPARK: {
-        const int e = ref(i, b.dspark.embed, FLYX_BLOCK_EMBED, "embedding");
-        const int head = ref(i, b.dspark.head, FLYX_BLOCK_HEAD, "head");
-        const auto& E = block<EmbedBlock>(m, e);
-        const auto& Hd = block<HeadBlock>(m, head);
-        expect((E.table || E.blk.data) && (Hd.w || Hd.wb.data),
-               "the DSpark drafter reads an embedding and a head of bf16 or packed GGML blocks");
-        expect(m->dspark_block < 0, "more than one DSpark drafter");
-        m->dspark_block = i;
-        if (m->head_block < 0) m->head_block = head;
-        put_block(m, i, dspark(L, d, b.dspark, sm));
-        break;
-      }
-      case FLYX_BLOCK_DSPARK_LAYER: put_block(m, i, dspark_layer(L, b.dspark_layer, sm, q.dspark)); break;
-      case FLYX_BLOCK_DSPINE_LAYER: put_block(m, i, dspine_layer(L, b.dspine_layer, q.dspine)); break;
-      case FLYX_BLOCK_EAGLE4: {
-        ref(i, b.eagle4.embed, FLYX_BLOCK_EMBED, "embedding");
-        expect(m->eagle4_block < 0 && m->dflash_block < 0, "more than one drafter of the target's taps");
-        expect(b.eagle4.ring >= 0 && b.eagle4.ring < d.n_states && sm.ring[size_t(b.eagle4.ring)],
-               "EAGLE-4 block names no ring");
-        m->eagle4_block = i;
-        put_block(m, i, eagle4(L, d, b.eagle4, sm, q.eagle4));
-        break;
-      }
-      case FLYX_BLOCK_KV_SHARED_MTP: {
-        const auto& g = b.kv_shared_mtp;
-        KvSharedMtpBlock t;
-        t.hidden = g.hidden;
-        t.target_hidden = g.target_hidden;
-        t.vocab = g.vocab;
-        t.embed = ref(i, g.embed, FLYX_BLOCK_EMBED, "embedding");
-        t.head = ref(i, g.head, FLYX_BLOCK_HEAD, "head");
-        t.target_head = ref(i, g.target_head, FLYX_BLOCK_HEAD, "head");
-        t.first_layer = g.first_layer;
-        t.layers = g.layers;
-        if (g.centroids >= 0) {  // its clustered head (E2B / E4B)
-          const int V = g.vocab;
-          expect(g.n_centroids > 0 && V % g.n_centroids == 0 && g.top_k > 0 &&
-                     g.top_k <= std::min(g.n_centroids, kWalkMax) &&
-                     cluster_pick_room(g.n_centroids, g.top_k, V / g.n_centroids, ops::kMtpCands).end <=
-                         std::max(V, kDraftPickFloats),
-                 "the kv-shared MTP drafter: clusters that do not split its vocabulary, or more than its pick's room");
-          t.centroids = L.lin(g.centroids);
-          t.n_centroids = g.n_centroids;
-          t.top_k = g.top_k;
-          const flyx_tensor_view* o = L.t(g.token_order);
-          expect(o && (o->dtype == FLYX_DT_I32 || o->dtype == FLYX_DT_I64) && WeightLoader::numel(o) == size_t(V),
-                 "the kv-shared MTP drafter: its token order is not one int32 or int64 a token");
-          std::vector<int> order(static_cast<size_t>(V));
-          for (size_t j = 0; j < order.size(); ++j) {
-            int64_t v = 0;
-            if (o->dtype == FLYX_DT_I32) v = static_cast<const int32_t*>(o->data)[j];
-            else std::memcpy(&v, static_cast<const uint8_t*>(o->data) + 8 * j, 8);
-            expect(v >= 0 && v < V,
-                   "the kv-shared MTP drafter: its token order names a token outside its vocabulary");
-            order[j] = int(v);
-          }
-          t.token_order = m->alloc<int>(order.size());
-          L.copy_to_dst(t.token_order, order.data(), order.size() * sizeof(int));
-        }
-        expect(g.target_hidden == d.hidden && d.blocks[t.head].head.hidden == g.hidden &&
-                   d.blocks[t.head].head.vocab == g.vocab,
-               "the kv-shared MTP drafter: its widths are not its head's and its target's");
-        for (int j = 0; j < g.layers; ++j) {
-          const flyx_attn_block& a = d.blocks[g.first_layer + 2 * j].attn;
-          const flyx_mlp_block& f = d.blocks[g.first_layer + 2 * j + 1].mlp;
-          expect(a.kv_shared && a.hidden == g.hidden && f.hidden == g.hidden,
-                 "the kv-shared MTP drafter: a layer of another width, or one with K/V of its own");
-          // Its draft steps (regions/layers.cpp kv_shared_mtp_draft) run q, its norms, rotary and window, o, the norm
-          // after o and mlp_body; kv_shared refused an output gate, q's bias, sinks and the attention's adapters.
-          expect(a.o_b < 0 && a.mrope_section[0] == 0 && a.mrope_section[1] == 0 && a.mrope_section[2] == 0 &&
-                     !a.has_indexer && !a.body_only && a.has_post_norm && !block_rank(f.lora, 3) && !f.has_per_layer,
-                 "the kv-shared MTP drafter: a layer with what its draft steps do not run (o's bias, 3D rotary, an "
-                 "indexer, adapters, a per-layer stage), or without its norm after o");
-        }
-        expect(g.float_weights == FLYX_DRAFT_WEIGHTS_AUTO || g.float_weights == FLYX_DRAFT_WEIGHTS_EXACT ||
-                   g.float_weights == FLYX_DRAFT_WEIGHTS_Q8 || g.float_weights == FLYX_DRAFT_WEIGHTS_NVFP4,
-               "the kv-shared MTP drafter's float linears: the backend's own, as stored, Q8_0 or NVFP4");
-        t.pre_proj = L.lin_quant(g.pre_proj, q.mtp);
-        t.post_proj = L.lin_quant(g.post_proj, q.mtp);
-        expect(g.ring >= 0 && g.ring < d.n_states && sm.ring[size_t(g.ring)] &&
-                   d.states[g.ring].width == g.target_hidden,
-               "the kv-shared MTP drafter names no ring of its target's width");
-        expect(m->mtp_block < 0 && m->eagle4_block < 0 && m->kv_shared_mtp_block < 0,
-               "the kv-shared MTP drafter beside another drafter of its kind (MTP's, EAGLE-4's)");
-        m->kv_shared_mtp_block = i;
-        put_block(m, i, std::move(t));
-        break;
-      }
-      default: throw std::runtime_error("unexpected draft block kind " + std::to_string(b.kind));
-    }
-    if (unpack_drafter) m->packing = true;
-    if (unpack_mtp)
-      for (const auto& entry : m->allocs)
-        if (!allocs_before.count(entry.first)) m->mtp_part_allocs.insert(entry.first);
-    L.trim_read();
-  }
-  // EAGLE-4 keeps its state where MTP keeps its own (the sequence's ring, its draft tokens and candidates): never both
-  // (models/model.cpp leaves an MTP layer out beside EAGLE-4)
-  expect(m->eagle4_block < 0 || m->mtp_block < 0, "an EAGLE-4 drafter beside an MTP layer");
-  // The precision the drafts run at, as their linears hold it (not the policy asked: a packed file can stay as it is):
-  // a block drafter's when there is one (DFlash2's before DSpark's), else MTP's.
-  const std::string mtp_held = held_precision(drafter_lins(m, m->mtp_block));
-  const std::string dflash_held = held_precision(drafter_lins(m, m->dflash_block));
-  const std::string dspark_held = held_precision(drafter_lins(m, m->dspark_block));
-  const std::string eagle4_held = held_precision(drafter_lins(m, m->eagle4_block));
-  const std::string kv_shared_mtp_held = held_precision(drafter_lins(m, m->kv_shared_mtp_block));
-  if (m->kv_shared_mtp_block >= 0) m->active_draft_weights = kv_shared_mtp_held;
-  else if (m->eagle4_block >= 0) m->active_draft_weights = eagle4_held;
-  else if (m->dflash_block >= 0) m->active_draft_weights = dflash_held;
-  else if (m->dspark_block >= 0) m->active_draft_weights = dspark_held;
-  else if (m->mtp_block >= 0) m->active_draft_weights = mtp_held;
-  else if (m->dv_block >= 0) m->active_draft_weights = "exact";
-  if (m->verbose && (m->mtp_block >= 0 || m->dflash_block >= 0 || m->dspark_block >= 0 || m->eagle4_block >= 0 ||
-                     m->kv_shared_mtp_block >= 0)) {
-    std::string what;
-    auto say = [&](const char* name, const std::string& held) {
-      what += (what.empty() ? "" : ", ") + std::string(name) + "=" + held;
-    };
-    if (m->mtp_block >= 0) say("mtp", mtp_held);
-    if (m->dflash_block >= 0) say(block<DFlashBlock>(m, m->dflash_block).name(), dflash_held);
-    if (m->dspark_block >= 0) say("dspark", dspark_held);
-    if (m->eagle4_block >= 0) say("eagle4", eagle4_held);
-    if (m->kv_shared_mtp_block >= 0) say("kv-shared mtp", kv_shared_mtp_held);
-    std::fprintf(stderr, "flyx-cuda: drafter weights %s (%.2f GB on GPU)\n", what.c_str(),
-                 double(m->bytes - pre_draft_bytes) / 1e9);
-  }
-  // Assign disjoint per-row tap offsets so multiple tap-consuming drafters (e.g. DSpark + DFlash2) can coexist.
-  int64_t tap_off = 0;  // kernel_limits checked the total before binding
-  for (Block& blk : m->blocks) {
-    if (auto* df = std::get_if<DFlashBlock>(&blk)) {
-      df->feats_offset = int(tap_off);
-      tap_off += int64_t(df->n_taps) * df->target_hidden;
-    } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
-      ds->feats_offset = int(tap_off);
-      tap_off += int64_t(ds->n_taps) * m->hidden;
-    } else if (auto* e = std::get_if<Eagle4Block>(&blk)) {
-      e->feats_offset = int(tap_off);
-      tap_off += int64_t(e->n_taps) * e->target_hidden;
-    }
-  }
-  // FLYX_NODE_RES_MIX names a [hidden] vector by its weight index (Inkling-2's output_res_query), and no block
-  // owns it: the vectors of that shape that no block's binding read go on the device for it.  A block's own vectors
-  // stay where the block put them (a vision block's in host memory or on disk when the options say so, a drafter's
-  // in the layout its kernels read), so a model without such a node holds nothing more for it.
-  for (int w = 0; w < d.n_weights; ++w) {
-    const flyx_tensor_view* v = d.weights[w].t;
-    if (v && v->ndim == 1 && v->shape[0] == d.hidden && WeightLoader::numbers(v) && !L.asked(w) &&
-        (!streaming || !streaming->asked(w)))
-      m->vec_weights[w] = L.vec(w);
-  }
-  // What the packer of the deferred layers reads (flyx_bmodel::deferred_expert_weights): every weight's description,
-  // index for index, copied; the bytes of those the deferred layers name, none of the others'.
-  m->clear_deferred_expert_weights();
-  if (std::any_of(deferred_moe.begin(), deferred_moe.end(), [](const auto& l) { return l != nullptr; })) {
-    std::vector<char> named(size_t(std::max(d.n_weights, 0)), 0);
-    for (const auto& layer : deferred_moe)
-      if (layer)
-        for (const PagedExpertProjection* p : {&layer->gate_up, &layer->up, &layer->down})
-          for (const int w : p->weights) named.at(size_t(w)) = 1;
-    auto copy = [&](const flyx_tensor_view* v, bool bytes) -> const flyx_tensor_view* {
-      if (!v) return nullptr;
-      auto& [view, name] = m->deferred_expert_views.emplace_back(*v, v->name ? std::string(v->name) : std::string());
-      if (v->name) view.name = name.c_str();
-      if (!bytes) {
-        view.data = nullptr;
-        view.file = nullptr;
-        view.file_offset = 0;
-        view.read_at = nullptr;
-      }
-      return &view;
-    };
-    m->deferred_expert_weights.resize(named.size());
-    for (size_t w = 0; w < named.size(); ++w) {
-      const flyx_weight& from = d.weights[w];
-      flyx_weight& to = m->deferred_expert_weights[w];
-      to = from;
-      to.t = copy(from.t, named[w]);
-      to.scale = copy(from.scale, named[w]);
-      to.scale2 = copy(from.scale2, named[w]);
-    }
-  }
-  m->vision_disk.flush_clean();
-  m->packing = false;
-  L.finish();
-  if (offload.cold.pairs) m->offload->init_experts(m, offload);
-  if (offload.prefill_slots[0]) m->offload->mapped_experts().init_prefill(m, offload.prefill_slots);
-  if (m->offload && m->offload->maps_experts()) {
-    m->offload->mapped_experts().set_split(std::move(offload.groups));
-    m->offload->mapped_experts().load_profile();
-    m->offload->mapped_experts().start_hybrid(m);
-    m->offload->mapped_experts().measure_reads(m);
-  }
-  if (m->offload) m->offload->init_cold_executor(m);
-  if (times) {
-    *times = L.times();
-    if (streaming) {
-      times->pack_s += streaming->times().pack_s;
-      times->copy_s += streaming->times().copy_s;
-      times->read_s += streaming->times().read_s;
-      times->file_bytes += streaming->times().file_bytes;
-    }
-  }
-}
-
-#endif
 void SkeletonDataDeleter::operator()(SkeletonData* p) const noexcept { delete p; }
 
 Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
@@ -3932,7 +3046,6 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
 
 size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
   if (!m || pairs <= 0) return 0;
-  if (m->offload && m->offload->maps_experts()) return m->offload->mapped_experts().gather_bytes(pairs);
   size_t most = 0;
   auto proj_bytes = [&](const PagedExpertProjection& p) -> size_t {
     if (p.experts <= 0) return 0;
@@ -3958,8 +3071,8 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
 // prior alone, and no request adds to the file.
 static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, const SkeletonData& sk) {
   if (sk.expert_layers.empty()) return;
-  m->skeleton_profile = std::make_shared<ExpertAddressSpace>();
-  ExpertAddressSpace& profile = *m->skeleton_profile;
+  m->skeleton_profile = std::make_unique<DecodeExpertProfile>();
+  DecodeExpertProfile& profile = *m->skeleton_profile;
   auto t = [&](int w) { return w >= 0 && w < d.n_weights ? d.weights[w].t : nullptr; };
   for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
     if (!sk.expert_layers.count(int(p))) continue;
@@ -3972,10 +3085,9 @@ static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, 
     const flyx_moe_block& b = *moe;
     const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
     const std::array views{t(b.router), b.router_bias >= 0 ? t(b.router_bias) : nullptr, t(gate), t(b.down)};
-    profile.describe_layer(m, gate, b.down, /*resident=*/0, size_t(b.n_experts), views,
-                           b.separate_gate_up ? b.up : -1, b.gate_up < 0 ? t(b.up) : nullptr, b.expert_prior);
+    profile.describe_layer(m->opt.expert_adapt, m->opt.expert_profile, m->verbose != 0, m->opt.profile, gate, b.down,
+                           size_t(b.n_experts), views, b.gate_up < 0 ? t(b.up) : nullptr, b.expert_prior);
   }
-  profile.set_movable(true);  // the planner ranks: load_profile reads the file's blend for it alone
   profile.load_profile();
 }
 

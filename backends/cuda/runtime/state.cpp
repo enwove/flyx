@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Sequence state and row buffers, sized from the blocks and the state table.
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/prefill_width.h"
 #include "backends/cuda/runtime/strata_probe.h"
@@ -9,7 +10,6 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
@@ -92,7 +92,7 @@ namespace {
 // Before the first group bind, a missing address is not a format. Use the same projection
 // descriptions the loader will pack. The usual path (including shape-only estimates) is unchanged.
 const PagedExpertLayer* described_layer(const MoeBlock& f) {
-  return f.mapped ? f.mapped->deferred.get() : f.described_experts.get();
+  return f.described_experts.get();
 }
 
 bool mxfp4_pass_block(const MoeBlock& f) {
@@ -109,10 +109,8 @@ bool mxfp4_pass_block(const MoeBlock& f) {
 // bound model then size one stage.
 bool stage_pass_block(const MoeBlock& f) {
   if (described_layer(f)) return mxfp4_pass_block(f);  // group packing excludes bf16 rows
-  auto bf16 = [](const ExpertMat& w, const std::shared_ptr<ColdMatrix>& cold) {
-    return w.n_experts > 0 ? !w.packed() && !w.q : cold && !cold->nvfp4 && !cold->q8 && !cold->a16h;
-  };
-  return mxfp4_pass_block(f) || bf16(f.gate_up, f.cold_gu) || bf16(f.down, f.cold_down) || bf16(f.up, f.cold_up);
+  auto bf16 = [](const ExpertMat& w) { return w.n_experts > 0 && !w.packed() && !w.q; };
+  return mxfp4_pass_block(f) || bf16(f.gate_up) || bf16(f.down) || bf16(f.up);
 }
 
 // Calls fn(matrix, K) for every GGML block matrix of the model that takes its inputs in 8 bits, where decode-once's
@@ -231,9 +229,7 @@ bool hc_made_q8(const flyx_bmodel* m, const RowNeeds& n) {
 bool experts_take_q8(const Block& blk) {
   const auto* e = std::get_if<MoeBlock>(&blk);
   if (!e) return false;
-  auto cold = [](const auto& c) { return c && c->q8; };
-  return e->gate_up.blk.q8 || e->up.blk.q8 || e->down.blk.q8 || cold(e->cold_gu) || cold(e->cold_up) ||
-         cold(e->cold_down);
+  return e->gate_up.blk.q8 || e->up.blk.q8 || e->down.blk.q8;
 }
 }  // namespace
 
@@ -347,34 +343,24 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.moe_experts = std::max(n.moe_experts, e->n_experts);
       n.moe_topk = std::max(n.moe_topk, e->top_k);
       n.moe_inter = std::max(n.moe_inter, e->inter);
-      // Option moe_stage_once: a CPU path's staged pass groups and stages its cold banks over the whole pass, so the
-      // stage buffer counts their inputs too (NVFP4 banks of a layer with no resident NVFP4 expert, and 8-bit MMQ
-      // inputs, which otherwise fit the bf16 view only where moe_nvfp4=1 widens it).  Without it the cold banks'
-      // staging takes chunks of what the resident experts size, the same bits.
-      const bool stage_cold = m->opt.kernels.moe_stage_once;
-      auto cold_nvfp4 = [](const auto& c) { return c && c->nvfp4; };
       const auto* described = described_layer(*e);
       const bool has_nvfp4 = described ? described->gate_up.layout.format == ExpertLayout::nvfp4 ||
                                              described->down.layout.format == ExpertLayout::nvfp4 ||
                                              (described->separate && described->up.layout.format == ExpertLayout::nvfp4)
                                        : e->gate_up.q || e->down.q || e->up.q;
-      n.moe_nvfp4 |= has_nvfp4 ||
-                     (stage_cold && (cold_nvfp4(e->cold_gu) || cold_nvfp4(e->cold_up) || cold_nvfp4(e->cold_down)));
+      n.moe_nvfp4 |= has_nvfp4;
       n.moe_bf16 |= e->gate_up.blk.bf16 || e->up.blk.bf16 || e->down.blk.bf16;
-      // Directly mapped and resident projections group a whole pass when their GGML inputs use the prompt MMQ kernel.
-      if (m->opt.kernels.moe_mmq && (!e->cold_gu || stage_cold)) {
+      if (m->opt.kernels.moe_mmq) {
         auto mmq = [described](const ExpertMat& w) {
           return (described || w.packed()) && w.blk.q8 && moe_mmq_type(w.blk.dtype);
         };
-        auto cold_mmq = [&](const auto& c) { return stage_cold && c && c->q8 && moe_mmq_type(c->dtype); };
-        if (mmq(e->gate_up) || mmq(e->up) || cold_mmq(e->cold_gu) || cold_mmq(e->cold_up))
+        if (mmq(e->gate_up) || mmq(e->up))
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
-        if (mmq(e->down) || cold_mmq(e->cold_down))
+        if (mmq(e->down))
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
       }
       (mxfp4_pass_block(*e) ? mxfp4_moe : other_moe) = true;
-      if (has_nvfp4 || cold_nvfp4(e->cold_gu) || cold_nvfp4(e->cold_up) || cold_nvfp4(e->cold_down))
-        nvfp4_moe = true;
+      if (has_nvfp4) nvfp4_moe = true;
       if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
       n.lora = std::max(n.lora, 2 * e->lora.rank);  // gate|up's; down's weighted first product after
@@ -1181,8 +1167,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   }
 
   if (kind == WorkspaceOpKind::drafter_context) {
-    // DSpark/DFlash2 prefill context reads only scratch, cx (R x n.cx), ckv (R x n.ckv), and (for DFlash2)
-    // a small chunked tap staging buffer (<= 256 rows).
+    // DFlash2 and DSpine both pack the paged taps before the context projection.
     carve_scratch_k(scratch_rows, n.k_max);
     float* cx = n.cx ? f(size_t(R) * size_t(n.cx)) : nullptr;
     float* ckv = n.ckv ? f(size_t(R) * size_t(n.ckv)) : nullptr;
@@ -1190,7 +1175,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     float* tap_stage = nullptr;
     if (m->dflash_block >= 0) {
       const auto& df = block<DFlashBlock>(m, m->dflash_block);
-      if (!df.dspine && df.n_taps > 0 && df.target_hidden > 0) {
+      if (df.n_taps > 0 && df.target_hidden > 0) {
         tap_stage = f(size_t(std::min(R, 256)) * size_t(df.n_taps) * size_t(df.target_hidden));
       }
     }
@@ -2757,17 +2742,6 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     });
     if (m->cpu_execution && !capture_only) {
       if (auto* pool = m->cpu_workers(); pool && s->own.hybrid_box) pool->add(s->own.hybrid_box);
-    } else if (m->offload && !capture_only) {
-      if (m->opt.bus_bill) s->open_maintenance = BusBill::open_session(m, s.get());
-      else m->offload->on_session_open(m, s->st);
-      try {
-        if (auto* pool = m->offload->hybrid(); pool && s->own.hybrid_box) pool->add(s->own.hybrid_box);
-      } catch (...) {
-        // The open counted the session (the placement's "sole session" rule reads the count): a session that fails
-        // here is freed without seq_free's close, so its count goes back now.
-        m->offload->on_session_close(m, s.get());
-        throw;
-      }
     }
   } catch (const std::exception& e) {
     if (s->session_id) {
@@ -3000,12 +2974,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
                                   uint64_t(m->paged->transfer_engine().transient_bounce_bytes()))
                                : m->pinned_weight_bytes.load(std::memory_order_relaxed);
   out->paged_pageable = m->pageable_weight_bytes.load(std::memory_order_relaxed);
-#ifdef FLYX_TEST_LEGACY_BIND
-  out->reclaimable_device = paged::legacy_migratable_device_bytes(m);
-  out->reclaimable_pinned = paged::legacy_migratable_pinned_bytes(m);
-#else
   out->reclaimable_device = out->reclaimable_pinned = 0;
-#endif
   return 0;
 }
 
@@ -4402,8 +4371,8 @@ void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
 }
 
 static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
-  const int k = m->cpu_execution ? m->cpu_execution->max_k() : m->offload->hybrid_K();
-  const int n = m->cpu_execution ? m->cpu_execution->max_n() : m->offload->hybrid_N();
+  const int k = m->cpu_execution ? m->cpu_execution->max_k() : 0;
+  const int n = m->cpu_execution ? m->cpu_execution->max_n() : 0;
   HybridMailbox layout{};
   const size_t bytes = hybrid_mailbox_layout(k, n, &layout);
   auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
@@ -4456,7 +4425,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       create_side(&s->expert_side);
       CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
-    if ((m->offload && m->offload->maps_experts()) || paged_gather_bytes(m, 1) > 0) {
+    if (paged_gather_bytes(m, 1) > 0) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
     }
@@ -4512,27 +4481,15 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   if (s->own.gather_rows < 0) {
     int g_rows = 0;
     if (m->opt.expert_gather && paged_gather_bytes(m, 1) > 0) {
-      const int planned = (m->offload && m->offload->maps_experts())
-                              ? m->offload->mapped_experts().planned_rows()
-                              : std::min(FLYX_MAX_ROWS, std::max(1, m->round_rows));
+      const int planned = std::min(FLYX_MAX_ROWS, std::max(1, m->round_rows));
       if (paged::has_paged_weights(m) || m->skeleton_mode) {
         g_rows = paged::max_paged_gather_rows(m, planned);
-      } else {
-        bool any_r1 = false, any_multi = false;
-        for (const auto& blk : m->blocks) {
-          const auto* moe = std::get_if<MoeBlock>(&blk);
-          if (!moe || !moe->mapped) continue;
-          if (moe->mapped->gather_for(2)) any_multi = true;
-          if (moe->mapped->gather_for(1)) any_r1 = true;
-        }
-        g_rows = any_multi ? planned : (any_r1 ? 1 : 0);
       }
     }
     s->own.gather_rows = g_rows;
   }
   alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   s->P = s->alloc<DevParams>(1);
-  if (m->offload && m->offload->experts()) s->route_error = s->alloc<int>(1);
   s->G = s->alloc<DevGen>(1);
   s->mask_words = (m->vocab + 31) / 32;
   s->mask = s->alloc<uint32_t>(size_t(s->mask_words));
@@ -4849,7 +4806,6 @@ void seq_free(flyx_seq* s) {
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->cpu_execution) detach_cpu_session(m, s);
-  else if (m && m->offload) m->offload->on_session_close(m, s);
   delete s;
 }
 

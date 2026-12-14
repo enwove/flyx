@@ -695,24 +695,6 @@ bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& 
   return placer.place(max_ctx > 0 ? max_ctx : budget.layout.max_ctx, layout, size, &note, false);
 }
 
-bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
-                        uint64_t speed, uint64_t copy_round) {
-  const flyx_seq_layout& l = budget.layout;
-  if (speed == 0 || copy_round < kCopyRoundFloor || l.copy_host <= 0 || l.method == FLYX_KV_READ_ALL ||
-      tiers.gpu >= 0 || tiers.copy_gpu >= 0 || budget.sessions_room == 0)
-    return false;
-  KvTiers t = tiers;
-  t.method = l.method;
-  t.method_arg = l.method_arg;
-  t.strata_from = l.strata_from;
-  const uint64_t room = budget.sessions_room > UINT64_MAX - speed ? UINT64_MAX : budget.sessions_room + speed;
-  flyx_seq_layout more{};
-  flyx_seq_size size{};
-  std::string why;
-  return tiered(api, bm, l.max_ctx, t, room, &more, &size, &why) && more.copy_host < l.copy_host &&
-         session_fits_host(size, budget.host_budget, budget.host_pageable_budget, budget.pinned_counted);
-}
-
 void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,
                         const flyx_strata_request* measure, const ResourceLedger* ledger, int session_limit) {
   budget->switch_measured = false;

@@ -208,6 +208,7 @@ std::vector<uint8_t> pass_state(Engine& e, const std::vector<int32_t>& prompt, c
   Session s(&e);
   std::string error;
   if (!s.init(&error)) throw std::runtime_error(error);
+  if (!publish_session_decode_home(s, &error)) throw std::runtime_error(error);
   const auto* api = e.api();
   flyx_prefill_input in{};
   in.tokens = prompt.data();
@@ -2409,15 +2410,25 @@ int main(int argc, char** argv) {
     gpt_oss_passes(dir, backend);
     gpt_oss_thinking_budget(dir, backend);
     if (backend == "cuda") gpt_oss_placed(dir);
-    gemma4_dense(dir, backend);
-    gemma4_moe(dir, backend);
-    gemma4_moe_nvfp4(dir, backend);
-    gemma4_assistant(dir, backend);
-    gemma4_flyx(dir, backend);
-    gemma4_e(dir, backend);
-    gemma4_e_head_dim_512(dir, backend);
-    gemma4_kept_whole(dir, backend);
-    gemma4_passes(dir, backend);
+    // Run every numerical case on cpu_ref and as soon as this architecture
+    // provides a tree. Until then CUDA must refuse every variant at the loader.
+    if (backend == "cuda" && !engine(dir + "/tiny_gemma4.gguf", "cpu_ref")->model().model_tree()) {
+      for (const std::string stem : {"gemma4", "gemma4_moe", "gemma4_e"}) {
+        const auto why = refusal(dir + "/tiny_" + stem + ".gguf", backend, {});
+        check(why.find("unified CUDA loading requires a ModelTree for gemma4") != std::string::npos,
+              stem + ": no legacy CUDA fallback without a tree (" + why + ")");
+      }
+    } else {
+      gemma4_dense(dir, backend);
+      gemma4_moe(dir, backend);
+      gemma4_moe_nvfp4(dir, backend);
+      gemma4_assistant(dir, backend);
+      gemma4_flyx(dir, backend);
+      gemma4_e(dir, backend);
+      gemma4_e_head_dim_512(dir, backend);
+      gemma4_kept_whole(dir, backend);
+      gemma4_passes(dir, backend);
+    }
     if (backend != "cpu_ref") packed(dir, backend);
     if (backend != "cpu_ref") packed_lora(dir, backend);
     if (backend != "cpu_ref") nvfp4_inputs(dir, backend);

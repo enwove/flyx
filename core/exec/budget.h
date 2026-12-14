@@ -32,9 +32,6 @@ bool place_in_room(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& 
                    int32_t strata_from = FLYX_STRATA_ADVISE,
                    std::optional<uint64_t> host_pageable_budget = std::nullopt);
 
-bool speed_frees_copies(const flyx_backend_api* api, flyx_bmodel* bm, const KvTiers& tiers, const Budget& budget,
-                        uint64_t speed, uint64_t copy_round);
-
 void freeze_auto_switch(const flyx_backend_api* api, flyx_bmodel* bm, KvTiers* tiers, Budget* budget,
                         const flyx_strata_request* measure = nullptr, const ResourceLedger* ledger = nullptr,
                         int session_limit = 1);

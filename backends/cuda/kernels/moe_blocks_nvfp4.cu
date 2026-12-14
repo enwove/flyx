@@ -70,7 +70,7 @@ using F = FNvfp4Planes;
 void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                  MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
                  int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up,
-                 const ExpertGroupTable* gt) {
+                 const ExpertGroupTable* gt, const ExpertGroupTable* gt_up) {
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || sc->q8_capacity() < size_t(rows) * size_t(K) ||
       (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
@@ -81,7 +81,7 @@ void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int row
   const Tables T = block_tables();
   if (fuse_act)
     launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, act_bf16,
-                                   exact_situ, bank, W_up, gt);
+                                   exact_situ, bank, W_up, gt, gt_up);
   else
     launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, nullptr,
                                     false, bank, nullptr, gt);

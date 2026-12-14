@@ -295,8 +295,6 @@ flyx_add_unit_test(plan_runtime_test core/exec/plan_runtime_test.cpp)
 flyx_add_unit_test(step4_plan_trace_test core/exec/step4_plan_trace_test.cpp)
 flyx_add_unit_test(step4_startup_probe e2e/step4_startup_probe.cpp)
 flyx_add_unit_test(step4_offline_optimum e2e/step4_offline_optimum.cpp)
-flyx_add_unit_test(new_planner_load_test core/exec/new_planner_load_test.cpp)
-add_dependencies(new_planner_load_test flyx-cpu_ref)
 flyx_add_unit_test(new_planner_replace_test core/exec/new_planner_replace_test.cpp)
 add_dependencies(new_planner_replace_test flyx-cpu_ref)
 if (MSVC)
@@ -306,7 +304,6 @@ flyx_add_unit_test(exec_plan_trace_test core/exec/plan_trace_test.cpp)
 add_dependencies(exec_plan_trace_test flyx-cpu_ref)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
-flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_borrow_test core/plan/prefill_borrow_test.cpp)
 flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
@@ -365,10 +362,6 @@ flyx_add_unit_test(prefill_resources_test backends/cuda/prefill_resources_test.c
 flyx_register_test(prefill_resources prefill_resources_test)
 flyx_add_unit_test(core_ledger_test core/resources/core_ledger_test.cpp)
 flyx_register_test(core_ledger core_ledger_test)
-flyx_add_unit_test(hybrid_cache_test backends/cuda/hybrid_cache_test.cpp)
-target_sources(hybrid_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
-                                         ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
-flyx_register_test(hybrid_cache hybrid_cache_test)
 flyx_add_unit_test(commit_room_test backends/cuda/commit_room_test.cpp)
 target_sources(commit_room_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/commit_room.cpp)
 flyx_register_test(commit_room commit_room_test)
@@ -776,9 +769,6 @@ add_test(NAME measurement_sink COMMAND measurement_sink_test)
 add_test(NAME plan_runtime COMMAND plan_runtime_test)
 add_test(NAME step4_plan_trace COMMAND step4_plan_trace_test)
 add_test(NAME step4_offline_optimum COMMAND step4_offline_optimum)
-# Quote helper units and real unified CPU loads with request-specific widths.
-add_test(NAME new_planner_load COMMAND new_planner_load_test ${ASSETS}/tiny.flyx)
-set_tests_properties(new_planner_load PROPERTIES FIXTURES_REQUIRED assets)
 # Observe actual backend publications and reject a failed transition without retry.
 add_test(NAME new_planner_replace COMMAND new_planner_replace_test ${ASSETS}/tiny.flyx)
 set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
@@ -791,9 +781,6 @@ add_test(NAME request_plan COMMAND request_plan_test)
 # Prefill passes against resident experts: the reference requests (a turn's fresh prompt and reply) priced on each split
 # and pass width the load can take, the cheapest kept (no model, no GPU).
 add_test(NAME pass_width COMMAND pass_width_test)
-# The load's cost fit where cold experts run on the CPU path: the split and pass rows a request of the context runs
-# fastest on, a short request's decode and prompt kept within the bar (no model, no GPU).
-add_test(NAME load_fit COMMAND load_fit_test)
 # The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
@@ -1018,7 +1005,7 @@ if(TARGET flyx-cuda)
   set_tests_properties(gpu_preflight PROPERTIES FIXTURES_SETUP gpu_preflight SKIP_RETURN_CODE 77)
   add_executable(cuda_loader_test backends/cuda/loader_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
-  target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_legacy_test flyx_core)
+  target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   add_dependencies(unified_load_test flyx-cuda)
   flyx_register_test(cuda_unified_load unified_load_test --cuda ${ASSETS}/tiny.flyx)
@@ -1030,8 +1017,6 @@ if(TARGET flyx-cuda)
   # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
   flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_host_arena_hosted PROPERTIES FIXTURES_REQUIRED assets)
-  flyx_register_test(cuda_whole_layer_moves cuda_loader_test whole-layer-moves ${ASSETS}/tiny.flyx)
-  set_tests_properties(cuda_whole_layer_moves PROPERTIES FIXTURES_REQUIRED assets)
   # The page-locked room is the smaller of DXGI's borrow and the machine's remaining commit: a session the commit room
   # cannot hold is short of it, so the load places a shorter context instead of reserving one the driver refuses.
   flyx_register_test(cuda_pinned_commit_bound cuda_loader_test pinned-commit)
@@ -1043,23 +1028,23 @@ if(TARGET flyx-cuda)
   # at its ceiling, no capture, the plan left to the first count after the pack; sequences, rounds and passes refused.
   add_executable(cuda_graph_pending_test backends/cuda/graph_pending_test.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(cuda_graph_pending_test PRIVATE flyx_cuda_legacy_test flyx_core)
+  target_link_libraries(cuda_graph_pending_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_graph_pending cuda_graph_pending_test)
   # Paged VMM pool, fixed-VA object table, and walk-driven step executor.
   add_executable(paged_test backends/cuda/paged_test.cpp backends/cuda/paged_test.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(paged_test PRIVATE flyx_cuda_legacy_test flyx_core)
+  target_link_libraries(paged_test PRIVATE flyx_cuda_host flyx_core)
   set_target_properties(paged_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_paged paged_test)
   # The per-sequence paged slots' one owner on a real PagedRuntime: which passes map them.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(slot_owner_cuda_test PRIVATE flyx_cuda_legacy_test flyx_core)
+  target_link_libraries(slot_owner_cuda_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_slot_owner slot_owner_cuda_test)
   # ABI 113 on the tiny model: seq_kv_geometry against the real build, paged_kv modes, FLYX_ERR_BUSY.
   add_executable(cuda_seq_geometry_test backends/cuda/seq_geometry_cuda_test.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(cuda_seq_geometry_test PRIVATE flyx_cuda_legacy_test flyx_core)
+  target_link_libraries(cuda_seq_geometry_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_seq_geometry cuda_seq_geometry_test ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_seq_geometry PROPERTIES FIXTURES_REQUIRED assets)
   # ABI 113's claims raced: seq_new_in from threads one barrier releases, on the tiny model with its own manifest
@@ -1069,7 +1054,7 @@ if(TARGET flyx-cuda)
   # The second file, the tiny Inkling-2 inkling2_cpu_ref writes, has ShortConv layers: an OWNER's rewind under an OFF
   # session's plan (its windows folded in their host copies) is tested on it.
   add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_legacy_test flyx_core Threads::Threads)
+  target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_host flyx_core Threads::Threads)
   flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx
                      ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
   set_tests_properties(cuda_seq_claim PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models" SKIP_RETURN_CODE 77
@@ -1079,19 +1064,13 @@ if(TARGET flyx-cuda)
   # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).
   add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_vision_room_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
-  target_link_libraries(cuda_vision_room_test PRIVATE flyx_cuda_legacy_test flyx_core)
+  target_link_libraries(cuda_vision_room_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_vision_room cuda_vision_room_test)
   set_tests_properties(cuda_vision_room PROPERTIES SKIP_RETURN_CODE 77)
-  flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)
-  set_tests_properties(cuda_stream_qwen4_bind PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   # A session with QSA caches freed while the device refuses its reuse counts' copy: let go, not thrown through
   # seq_free (a destructor's call), and the next session made.
   flyx_register_test(cuda_qsa_free_refused cuda_loader_test qsa-free ${qwen4exp_assets}/qwen4_moe.gguf)
   set_tests_properties(cuda_qsa_free_refused PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
-  flyx_register_test(cuda_cpu_profile_identity cuda_loader_test cpu-profile)
-  flyx_register_test(cuda_official_moe_hold cuda_loader_test official-moe-plan
-                     ${qwen4exp_assets}/qwen4exp_official_moe.gguf gpu-hold)
-  set_tests_properties(cuda_official_moe_hold PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
   # A sticky CUDA error told by the device and latched (FLYX_ERR_DEVICE): a process of its own, its context broken.
   # Run serially so the deliberate sticky device fault cannot disrupt concurrent GPU tests under parallel ctest.
   flyx_register_test(cuda_sticky_error cuda_loader_test sticky)
@@ -1310,15 +1289,7 @@ if(TARGET flyx-cuda)
   get_property(flyx_gpu_tests DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
   set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)
-  flyx_register_test(cuda_cpu_profile_plans cuda_loader_test cpu-profile-plans)
-  foreach(check IN ITEMS hold prior local)
-    flyx_register_test(cuda_official_moe_${check}_plan cuda_loader_test official-moe-plan
-                       ${qwen4exp_assets}/qwen4exp_official_moe.gguf ${check})
-    set_tests_properties(cuda_official_moe_${check}_plan PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
-  endforeach()
   flyx_register_test(cuda_prefill_quote cuda_loader_test prefill-quote)
-  flyx_register_test(cuda_stream_hc_plan cuda_loader_test stream-hc)
-  flyx_register_test(cuda_stream_indexer_plan cuda_loader_test stream-indexer)
   add_executable(tuning_workspace_test backends/cuda/tuning_workspace_test.cpp)
   target_include_directories(tuning_workspace_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                              ${CMAKE_BINARY_DIR}/generated)
@@ -1372,7 +1343,7 @@ if(TARGET flyx-cuda)
   set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid
                     golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
                     golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda_core inkling2_cuda_strata
-                    cuda_loader cuda_speed_copies elastic_load_cuda vision residual_decision cuda_cpu_profile_identity
+                    cuda_loader cuda_speed_copies elastic_load_cuda vision residual_decision
                     APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()

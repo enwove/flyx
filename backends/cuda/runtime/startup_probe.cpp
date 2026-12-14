@@ -32,11 +32,8 @@
 
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
-#include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
-#include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/probe_routes.h"
 #include "backends/cuda/runtime/startup_clock.h"
 #include "backends/cuda/variants/gdn_tuning.h"
@@ -50,16 +47,8 @@ void copy_err(char (&dst)[192], const std::string& msg) {
   std::snprintf(dst, sizeof(dst), "%s", msg.c_str());
 }
 
-int query_moe_switch_rows(const flyx_bmodel* m) {
-  int sw = 0;
-  for (const Block& b : m->blocks) {
-    if (const auto* f = std::get_if<MoeBlock>(&b)) {
-      if (f->mapped && f->mapped->stage_min_rows > 0) {
-        sw = (sw == 0) ? f->mapped->stage_min_rows : std::min(sw, f->mapped->stage_min_rows);
-      }
-    }
-  }
-  return sw;
+int query_moe_switch_rows(const flyx_bmodel* /*m*/) {
+  return 0;
 }
 
 int default_cpu_moe_threads(const flyx_bmodel* m) {
@@ -375,11 +364,8 @@ std::vector<flyx_node> build_full_round_nodes_from_blocks(const flyx_bmodel* m) 
 
 }  // namespace
 
-int loaded_cold_path(const flyx_bmodel* m) {
-  const OffloadRuntime* o = m->offload.get();
-  if (!o) return FLYX_PROGRAM_COLD_AUTO;
-  if (o->maps_experts()) return o->hybrid() ? FLYX_PROGRAM_COLD_GPU_AND_CPU : FLYX_PROGRAM_COLD_GPU_READS_RAM;
-  return o->experts() ? FLYX_PROGRAM_COLD_CPU : FLYX_PROGRAM_COLD_AUTO;
+int loaded_cold_path(const flyx_bmodel* /*m*/) {
+  return FLYX_PROGRAM_COLD_AUTO;
 }
 
 namespace {
@@ -444,23 +430,6 @@ int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out) try {
   if (cold == FLYX_PROGRAM_COLD_GPU_READS_RAM) out->routed_expert.nonresident_paths = FLYX_PATH_GPU_READS_RAM;
   if (cold == FLYX_PROGRAM_COLD_GPU_AND_CPU) out->routed_expert.nonresident_paths = FLYX_PATH_GPU_AND_CPU;
   if (cold == FLYX_PROGRAM_COLD_CPU) out->routed_expert.nonresident_paths = FLYX_PATH_CPU;
-  if (m->offload && m->offload->maps_experts()) {
-    flyx_residency_cost cost{};
-    // A busy request can defer the change (1), while 2 means this load can never make it.
-    const int rc = m->offload->set_expert_residency(m, -1, &cost);
-    if (rc == 0 || rc == 1) {
-      out->routed_expert.can_move_at_runtime = 1;
-      out->routed_expert.move_granularity = FLYX_PLACEMENT_EXPERT_PAGE;
-      out->routed_expert_page_bytes = vmm_granularity();
-      out->per_layer_expert_counts = 1;  // set_expert_residency_layers: each layer's own count
-      for (const auto& layer : collect_target_layers(m)) {
-        for (int block : layer) {
-          const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(block)]);
-          if (moe && !moe->mapped) out->whole_layer_experts_fixed = 1;
-        }
-      }
-    }
-  }
   report_prefill_widths(m, *out);
   report_graph_widths(m, *out);
   report_measurement_widths(m, *out);
@@ -843,7 +812,6 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
     s.ld_ckv = m->need.ckv;
     s.P = s.alloc<DevParams>(1);
     s.P_shift = s.alloc<DevParams>(1);
-    if (m->offload && m->offload->experts()) s.route_error = s.alloc<int>(1);
     DevParams hp{};
     hp.position = ctx;
     hp.anchor = 0;
@@ -1044,48 +1012,8 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
     CK(create_event_flags(&stage_end, cudaEventDefault));
     CK(create_event_flags(&block_end, cudaEventDefault));
 
-    struct HeldProbeProjections {
-      ExpertAddressSpace* owner = nullptr;
-      ~HeldProbeProjections() {
-        try {
-          if (owner) owner->release_prefill();
-        } catch (...) {
-        }
-      }
-    } held_probe;
-    // A staged prompt copies each host plane into device slots once. Keep those same slots across the probe's
-    // samples so the GPU stage measures the prompt's staged GEMMs. The plan bills the copies independently.
     const int* device_routes = nullptr;
     const int probe_k = req->bypass_cold_cpu >= 10 ? req->bypass_cold_cpu - 10 : 0;
-    if (req->bypass_cold_cpu == 1 || probe_k > 0) {
-      const auto* mf = std::get_if<MoeBlock>(&blk);
-      if (mf && mf->mapped && mf->mapped->resident && mf->top_k > 0 && mf->n_experts > 0) {
-        std::vector<uint8_t> on_device(size_t(mf->n_experts));
-        CK(cudaMemcpy(on_device.data(), mf->mapped->resident, on_device.size(), cudaMemcpyDeviceToHost));
-        const bool no_resident = std::none_of(on_device.begin(), on_device.end(), [](uint8_t hot) { return hot; });
-        if (!is_round && probe_k == 0 && mf->mapped->stage_min_rows < INT_MAX &&
-            (R >= mf->mapped->stage_min_rows || no_resident) && m->offload) {
-          const int staged_rows = std::max(R, mf->mapped->stage_min_rows);
-          const auto plan = m->offload->cold_executor().plan_work({CpuWorkKind::cold_expert, mf, staged_rows, true});
-          if (plan.supported && plan.read_mapped_pages && plan.stage_mapped_prefill &&
-              mf->mapped->owner->hold_prefill(*mf, s.st)) {
-            held_probe.owner = mf->mapped->owner;
-          }
-        }
-        const int top_k = probe_k > 0 ? std::min(probe_k, mf->top_k) : mf->top_k;
-        const std::vector<int> routes = probe_routes(on_device, R, top_k, held_probe.owner != nullptr);
-        if (routes.empty() && !is_round && probe_k == 0) {
-          copy_err(out->error, "startup_measure_stages: no device-backed expert operands for the GPU probe");
-          return 0;
-        }
-        if (!routes.empty()) {
-          int* dev_routes = s.alloc<int>(routes.size());
-          CK(cudaMemcpyAsync(dev_routes, routes.data(), routes.size() * sizeof(int), cudaMemcpyHostToDevice, s.st));
-          CK(cudaStreamSynchronize(s.st));
-          device_routes = dev_routes;
-        }
-      }
-    }
 
     auto run_block = [&](bool with_probe) {
       if (req->bypass_cold_cpu == 2) {
@@ -1177,38 +1105,19 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
       ps.round = is_round;
       ps.v = rv;
       ps.res = &res_state;
-      ps.bypass_cold_cpu = (req->bypass_cold_cpu != 0) && !held_probe.owner;
+      ps.bypass_cold_cpu = (req->bypass_cold_cpu != 0);
       ps.probe_moe_router_only = req->bypass_cold_cpu == 4;
-      if (held_probe.owner) {
-        ps.sub = 0;
-        ps.subs = 2;  // hold the view until the probe object releases it
-      }
       ps.moe_probe_k = probe_k;
       ps.probe_routes = device_routes;
       if (with_probe) ps.stage_probe = {&StageCollector::on_enter, &collector};
 
-      const bool wrapped = m->offload && m->offload->wraps_node(size_t(req->block_index));
-      if (wrapped) {
-        auto lease = m->offload->lease_node(req->block_index, is_round, s.st);
-        lease.wait();
-        if (with_probe) collector.record(block_begin, s.st);
-        impl->fn(ps, node, &blk);
-        flush_pending_hc_scatter(ps);
-        flush_pending_post_conv(ps, false);
-        if (with_probe) {
-          collector.record(stage_end, s.st);
-          collector.record(block_end, s.st);
-        }
-        lease.release();
-      } else {
-        if (with_probe) collector.record(block_begin, s.st);
-        impl->fn(ps, node, &blk);
-        flush_pending_hc_scatter(ps);
-        flush_pending_post_conv(ps, false);
-        if (with_probe) {
-          collector.record(stage_end, s.st);
-          collector.record(block_end, s.st);
-        }
+      if (with_probe) collector.record(block_begin, s.st);
+      impl->fn(ps, node, &blk);
+      flush_pending_hc_scatter(ps);
+      flush_pending_post_conv(ps, false);
+      if (with_probe) {
+        collector.record(stage_end, s.st);
+        collector.record(block_end, s.st);
       }
     };
 
@@ -1290,7 +1199,7 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
       if (!has_reference) clocks->steady = current;
       return current;
     };
-    const int n_warm = (R <= 64 || held_probe.owner) ? 2 : 1;
+    const int n_warm = (R <= 64) ? 2 : 1;
     for (int w = 0; w < n_warm; ++w) {
       if (w + 1 == n_warm || (record && R <= FLYX_MAX_ROWS)) {
         const auto before = read_clocks();
@@ -1322,8 +1231,7 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
     // Use the round's graph launch path when measuring a resident block. Stage
     // events are external nodes, so replay updates the same timing markers
     // without host launch gaps between the block's kernels.
-    if (m->startup_cold_probes && req->force_round == 1 &&
-        (!m->offload || !m->offload->wraps_node(size_t(req->block_index)))) {
+    if (m->startup_cold_probes && req->force_round == 1) {
       collector.reset();
       if (cudaStreamBeginCapture(s.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
         collector.capturing = true;
@@ -1501,11 +1409,10 @@ int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, i
     const float beta = moe_situ_beta(f->act);
     const float linear_beta = moe_situ_linear_beta(f->act);
 
-    // Real model ColdMatrix path (used directly when CPU offload is open, or via a dtype-exact
-    // temporary ColdMatrix when ColdPool split-plane kernels don't cover e.g. IQ4_XS).
-    const ColdMatrix* gu_ptr = (f->cold_gu && f->cold_down && f->cold_gu->cold_count > 0) ? f->cold_gu.get() : nullptr;
-    const ColdMatrix* dn_ptr = (gu_ptr && f->cold_down) ? f->cold_down.get() : nullptr;
-    const ColdMatrix* up_ptr = (gu_ptr && f->separate_gate_up) ? f->cold_up.get() : nullptr;
+    // Dtype-exact temporary ColdMatrix when ColdPool split-plane kernels don't cover e.g. IQ4_XS.
+    const ColdMatrix* gu_ptr = nullptr;
+    const ColdMatrix* dn_ptr = nullptr;
+    const ColdMatrix* up_ptr = nullptr;
 
     const bool vec_rounds = (m->opt.kernels.moe_nvfp4_rounds == kNvfp4RoundsVec);
     const int gu_dtype = f->gate_up.packed() ? f->gate_up.blk.dtype
@@ -1874,14 +1781,6 @@ int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_
     for (int rep = 0; rep < n; ++rep) {
       flyx_seq* seq = nullptr;
       int rc = seq_new(m, probe_ctx, &seq);
-#ifdef FLYX_TEST_LEGACY_BIND
-      if (rc == FLYX_ERR_HOST_OOM && !seq && !m->skeleton_mode && m->offload && m->offload->maps_experts()) {
-        // Prior residency-ladder probes may have populated host caches for experts that are now back resident on GPU,
-        // exhausting Windows' page-locked room before seq_new's tiny checkpoint allocation. Release only those idle caches.
-        m->offload->mapped_experts().release_resident_host_caches(m);
-        rc = seq_new(m, probe_ctx, &seq);
-      }
-#endif
       if (rc == FLYX_ERR_OOM || !seq) {
         out->vram_skipped = 1;
         copy_err(out->error, g_error.empty() ? "seq_new_in OOM for graph capture probe" : g_error);

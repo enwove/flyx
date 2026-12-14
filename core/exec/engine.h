@@ -1347,55 +1347,14 @@ class Engine {
   void append_prefill_workspaces(plan::PlanFacts& facts, int width) const;
   Session* planned_shape_owner_ = nullptr;  // guarded by borrow-then-session locks
   std::vector<LayerShape> planned_shape_return_;
-  bool movable_open_layout(const flyx_open_options& oo, std::vector<flyx_layer_residency>* layers,
-                           std::vector<int32_t>* experts, std::span<const NewPlannerLayerMeta> meta = {}) const;
-  struct ExpertArithmetic {
-    int experts;
-    bool cpu_arithmetic;
-    bool matches(const ExpertArithmetic& other) const {
-      return cpu_arithmetic == other.cpu_arithmetic && (!cpu_arithmetic || experts == other.experts);
-    }
-  };
-  // The free GPU and host memory a loaded drafter-free load's answer holds at (engine.cpp's PlainProbeRecord), from its
-  // own placement; ram_now: the available host memory the caller measured before the load.  pin_need: the page-locked
-  // memory that load takes beside what the process held before it opened (its own pins and its session's), which the
-  // process's cap must leave room for (flyx_backend_api::host_pinned); 0 where nothing capped it.  runtime: the GPU
-  // memory that load held past its weights and workspace (the device's free memory and the process's, less the free
-  // figure the GPU bounds are on), so that another load's figures give plain decoding's; UINT64_MAX: not known.
-  struct MemoryBounds {
-    uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0, pin_need = 0, runtime = UINT64_MAX;
-  };
-  struct PlainLoad {
-    bool probed = false, rounded_qsa = false;
-    std::optional<ExpertArithmetic> experts;
-    // The answer came from an earlier load's record (cache_dir, cache_key), not from a drafter-free load this time;
-    // no_cache: load the target alone whatever the records hold (a load that took a record and failed).
-    bool cached = false, no_cache = false;
-    std::string cache_dir, cache_key;
-    // The drafter-free load's answer as its record holds it, kept once the load it was taken for opens (a load that
-    // fails leaves no record to fail with again).
-    std::string record;
-    // A cached answer's bounds, and the page-locked memory the process held before this load opened: checked again
-    // once the drafted load has opened (Engine::plain_record_holds_open).
-    MemoryBounds bounds;
-    uint64_t pinned_before = 0;
-  };
-  // pinned_before: the page-locked memory the process held before the load opened (host_pinned's usage).
-  MemoryBounds plain_probe_bounds(uint64_t ram_now, int session_limit, uint64_t pinned_before) const;
   // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
   // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
-  // keeps in host memory, else 0.  Both load paths ask it: the legacy load of its drafter-free target before plain
-  // decoding's probe, the unified load of the model it finally opened.
+  // keeps in host memory, else 0.
   int qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_options opened,
                              const std::string& backend_options, int ctx) const;
   // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
   // known (the backend failed to tell).
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
-  // Whether a cached answer still holds at the memory this opened load measures: the free GPU memory plain decoding's
-  // load would place at now (the device's free memory and the process's, less what that load held past its weights and
-  // workspace) and the page-locked cap now beside what the process held before this load opened.  *why: what does not
-  // hold, or with -v what does.
-  bool plain_record_holds_open(const PlainLoad& plain_load, std::string* why) const;
   void initialize_load_prices();
   bool fit_load_context(const flyx_memory_info& memory, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
@@ -1410,9 +1369,8 @@ class Engine {
   spec::ScratchTimes calib_times_;
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
-  bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
   // Times every round plan on the lowered plans (spec::time_rounds) and seeds the chooser's costs (RoundCosts): the
-  // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, for both load paths.
+  // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, during calibration.
   bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
   bool time_bound_load_rounds(std::string* err);
   // Seeds RoundCosts directly from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, zero dummy
@@ -1423,7 +1381,7 @@ class Engine {
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
-  // The prompt the load's rounds are timed on (build_and_calibrate_plans) and its prefill warm-up runs on, its last 64
+  // The prompt the load's rounds are timed on and its prefill warm-up runs on, its last 64
   // tokens at most.
   std::vector<int32_t> calibration_prompt() const;
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
@@ -1435,36 +1393,6 @@ class Engine {
   // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
   // memory a session's strata pool maps), read at each request plan's estimate and move.
   mutable uint64_t ws_kept_ = 0;
-  // The plans lowered and their rounds timed (build_and_calibrate_plans), again after each step of what the backend
-  // keeps only to run faster (a second copy of the head: the same output, slower; e.g. an 8 GB card beside a desktop)
-  // is given back, where lowering finds no room for the prefill buffers; the time over every pass in lower_ms_ and
-  // timed_ms_.
-  bool lower_and_time(std::string* err);
-  // One step of what the backend keeps for speed given back (flyx_backend_api::trim, counted in given_back_), the
-  // plans freed to be lowered again; false when nothing is left to give.
-  bool give_back();
-  bool plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx, std::string* err);
-  // What widen_prefill prices passes the ladder shortened by, where they would take room the session's placement
-  // holds: the model's shape (plan::request_cost), the split's resident experts a layer, the bytes every prefill pass
-  // streams over the link whole (the dense layers left in host memory) and the rows the passes had before the cut.
-  struct PassPrice {
-    plan::MemorySizeCalculator shape;
-    int experts = 0;
-    double streamed_bytes = 0;
-    int rows = 0;
-    uint64_t prefill_row_bytes = 0;
-    uint64_t session_row_bytes = 0;
-    plan::LinkModel link;
-    plan::PassCompute compute;
-  };
-  bool widen_prefill(const plan::KvTiers& tiers, int keep_sessions, int& retry_rows, int most_rows,
-                     const PassPrice* restore = nullptr);
-  // What this load's attempts saw passes of so many rows take: the shared workspace (memory(), once their plans were
-  // lowered) and a whole session at the load's context beside them (account()'s), the least seen for each (a plan
-  // lowered after a wider one in the same open reports the wider's buffers).  widen_prefill prices wider passes by
-  // them rather than by scaling the workspace it has.
-  std::map<int, uint64_t> whole_session_at_;
-  void log_memory_plan(int asked_ctx) const;
   // FLYX_KV_AUTO's measured switch (prepare_strata_advice): the rounds as the load timed them; `dir` keeps the
   // record directory's name alive for the call.
   flyx_strata_request strata_request(std::string* dir) const;
@@ -1504,7 +1432,7 @@ class Engine {
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
-  bool costs_chosen_ = false;                       // ... learned (build_and_calibrate_plans)
+  bool costs_chosen_ = false;                       // ... learned
   mutable std::mutex generations_mu_;               // a generation's beginning and end, while_sole_generation
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
@@ -1566,7 +1494,6 @@ class Engine {
   std::atomic<uint64_t> shadow_version_{0};
   double strata_spent_ms_ = 0;  // the load's time measuring AUTO's switch so far (flyx_strata_request::spent_ms)
   double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
-  uint64_t given_back_ = 0;                 // bytes the backend gave back at load (trim)
   std::vector<int> round_trunks_;
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
@@ -1861,95 +1788,6 @@ class Engine {
 void register_builtin_backend(const char* name, flyx_backend_entry_fn entry);
 
 std::string fit_refusal_reason(const std::string& resource, const std::string& detail);
-
-bool open_from_quote(const plan::MemoryNeeded::CandidateQuote& winner,
-                     const std::function<int()>& open_once, std::string* refuse_reason);
-
-struct NewPlannerOpenedState {
-  flyx_seq_size session{};
-  uint64_t model_device_weights = 0;
-  uint64_t model_device_workspace = 0;
-  std::optional<uint64_t> device_total_room;
-  std::optional<uint64_t> device_free;
-  std::optional<uint64_t> host_pinned_free;
-  std::optional<uint64_t> host_pageable_free;
-  std::optional<uint64_t> host_total_free;
-  int prefill_align = 1;
-  int observed_gpu_layers = -1;
-  std::optional<plan::ChosenCandidate> active_candidate;
-  std::string applied_quote_id;
-  uint64_t applied_epoch = 0;
-};
-
-struct NewPlannerLoadRequest {
-  const plan::MemoryTable* table = nullptr;
-  plan::MemoryTable::CandidatesToQuote candidates;
-  flyx_seq_layout base_layout{};
-  plan::SpeedTable speed;
-  plan::LayerWorkFn layer_work;
-  plan::LayerWorkIntoFn layer_work_into;
-  std::vector<std::pair<std::string, std::string>> stage_kernels;
-  std::optional<int> buffer_count;
-  plan::PassDtypes dtypes;
-  std::vector<plan::LayerStatic> layer_static;
-  std::vector<bool> layer_has_kv;
-  std::optional<plan::LayerWorkBranchPointsFn> branch_points;
-  plan::PassRules split_rules;
-  int workload_rows = 0;             // <= 0 defaults to min(base_rows, ctx_max)
-  int workload_context_length = 0;   // context position for initial unit lookup
-  // Cold-boot hardware startup probe mode (real backend with ABI 90 startup probe, no cached
-  // kernel series yet): open R0 from choose_residency first, then measure missing scopes on the
-  // open backend and build PlanPrices immediately after open.
-  bool defer_pricing_until_post_open = false;
-  // Canonical identifier of the active model-level drafter choice (e.g.
-  // "dflash2", "mtp", "none"). Combined with MemoryTable active/demoted
-  // drafters to require a demonstrably different drafter choice on OOM.
-  std::string drafter_choice;
-  // One open attempt for the winning admission; called exactly once per
-  // drafter choice tried (never retries a narrower placement on the same
-  // drafter set, and never retries terminal non-OOM backend errors).
-  std::function<int(const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t> pinned_room)> open_once;
-  // Required teardown invoked whenever post-open readiness, alignment, or
-  // real opened bill verification fails after open_once returned success.
-  std::function<void()> teardown_open;
-  // Required post-open observation hook: queries the real opened backend for
-  // its alignment, session bill, device memory, live post-open room, and
-  // active placement/epoch.
-  std::function<std::optional<NewPlannerOpenedState>(const plan::MemoryNeeded::CandidateQuote& winner,
-                                                     std::string* reason)>
-      observe_opened;
-  // Live resource snapshot queried directly in core/exec (never via core/plan forwarding).
-  std::function<std::optional<plan::MemoryTable::AvailableMemory>()> live_snapshot;
-  // Fresh sizing of the issued request, collected under the load admission barrier.
-  std::function<plan::MemoryTable::ObservedCandidateSizing(const plan::QuoteRequest&,
-                                                           const plan::MemoryTable::SizingInputs&)>
-      observe_sizing;
-  // Per-layer readiness facts queried directly in core/exec via api_->layer_ready.
-  std::function<bool(int layer, std::string* reason)> check_layer;
-  // Optional model-level drafter-ladder advancement on genuine OOM only.
-  std::function<bool(NewPlannerLoadRequest* next, std::string* refused_label)> advance_drafter;
-  // Borrow targets validated against check_borrow_target_for_step_b.
-  std::optional<std::string> borrow_target;
-  // Plan trace file (offload-plan.md Section 8, JSONL, off by default).
-  std::string plan_trace_path;
-  // Capability & budget flags bound by Engine::load_with_new_planner.
-  bool pinned_open_capable = true;
-  bool has_device_budget = false;
-};
-struct NewPlannerLoadResult {
-  bool ok = false;
-  std::string quote_id;
-  std::string candidate_id;
-  std::string refuse_reason;
-  plan::MemoryNeeded::CandidateQuote winner;
-  std::optional<plan::OffloadPlan> picked_plan;
-  std::optional<plan::PlanPrices> built_prices;
-  std::optional<NewPlannerOpenedState> observed_after_open;
-  // Drafter ladder record: refused drafters with their named reasons.
-  std::vector<std::pair<std::string, std::string>> refused_drafters;
-  int open_calls = 0;
-};
-NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req);
 
 uint64_t estimate_borrow_cold_expert_bytes(const flyx_model_desc& d, int gpu_experts_per_layer,
                                           uint64_t offload_total);

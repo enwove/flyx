@@ -1,5 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
+#include <type_traits>
+
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -358,22 +360,27 @@ __global__ void __launch_bounds__(256)
 }
 
 // Q8_0 up-projection fused with sigmoid stream mix + optional next-layer staging (rank % 32 == 0).
-// 1024 threads (32 warps), 1 warp per output column i = blockIdx.x * 32 + warp, 1 row per blockIdx.y.
+// 1024 threads (32 warps), 1 warp per output column i = blockIdx.x * 32 + warp, up to RB rows per blockIdx.y.
 // Within each warp, 4 8-lane sub-warps cover up to 4 streams simultaneously with coalesced 128-byte
-// uint4 loads, preloading the first 128 bytes of static weights before pdl_wait(). Warp 0 writes x
-// plus optional linear/MoE Q8 staging in the same kernel (zero extra launch, strictly R-independent, Gate 4).
+// uint4 loads, preloading the first 128 bytes of static weights before pdl_wait() and reusing each loaded
+// weight block across all RB rows in registers (up to 16x less DRAM traffic in speculative rounds).
+// Warps 0..nb-1 write x plus optional linear/MoE Q8 staging in parallel (strictly R-independent, Gate 4).
+template <int RB, bool SINGLE_C = false>
 __global__ void __launch_bounds__(1024, 1)
     k_hc_up_mix_q8(const float* act, const uint8_t* __restrict__ up_data, const uint16_t* __restrict__ up_scales,
-                   const float* hc_norm, float* __restrict__ x, int streams, int hidden, int rank, Out o, Out moe_o) {
+                   const float* hc_norm, float* __restrict__ x, int rows, int streams, int hidden, int rank, Out o,
+                   Out moe_o) {
   pdl_trigger();
   extern __shared__ uint4 smem_u4[];
   const int nblk = rank >> 5;
+  const int row_u4 = rank >> 4;
   uint4* s_q16 = smem_u4;
   int8_t* s_q = reinterpret_cast<int8_t*>(s_q16);
-  float* s_d = reinterpret_cast<float*>(smem_u4 + (rank >> 4));
-  float* s_out = s_d + nblk;  // 32 output floats for warp 0 staging
+  float* s_d = reinterpret_cast<float*>(smem_u4 + size_t(RB) * row_u4);
+  float* s_out = s_d + size_t(RB) * nblk;  // RB * 32 output floats for warps 0..nb-1 staging
 
-  const int r = int(blockIdx.y);
+  const int r0 = int(blockIdx.y) * RB;
+  const int nb = min(RB, rows - r0);
   const int i0 = int(blockIdx.x) * 32;
   const int warp = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -394,25 +401,27 @@ __global__ void __launch_bounds__(1024, 1)
   }
   pdl_wait();
 
-  const float* ar = act + size_t(r) * rank;
-  for (int g = warp; g < nblk; g += 32) {
-    const float v = ar[32 * g + lane];
+  const int total_blks = nb * nblk;
+  for (int idx = warp; idx < total_blks; idx += 32) {
+    const int rb = idx / nblk;
+    const int g = idx - rb * nblk;
+    const float v = act[size_t(r0 + rb) * rank + 32 * g + lane];
     float m = fabsf(v);
 #pragma unroll
     for (int s = 16; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
     const float dg = m / 127.f;
-    s_q[32 * g + lane] = int8_t(q8_of(v, dg));
-    if (lane == 0) s_d[g] = dg;
+    s_q[size_t(rb) * rank + 32 * g + lane] = int8_t(q8_of(v, dg));
+    if (lane == 0) s_d[rb * nblk + g] = dg;
   }
   __syncthreads();
 
   const int W = streams * hidden;
-  const float* nr = hc_norm + size_t(r) * W;
-  float part = 0.f;
-  for (int c_base = 0; c_base < streams; c_base += 4) {
-    const int c = c_base + c0;
+  if constexpr (SINGLE_C) {
+    const int c = c0;
     const bool active = valid && c < streams;
-    float acc = 0.f;
+    float acc[RB];
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
     if (active) {
       const size_t row = size_t(c) * hidden + i;
       const uint4* w16 = reinterpret_cast<const uint4*>(up_data + row * rank);
@@ -421,34 +430,99 @@ __global__ void __launch_bounds__(1024, 1)
       for (int b = 0; b < nblk; b += 4) {
         const int g = b + g0;
         if (g < nblk) {
-          const uint4 wv = (c_base == 0 && b == 0) ? w0 : w16[2 * g + h];
-          const uint16_t wsu = (c_base == 0 && b == 0) ? ws0 : sc[g];
-          const uint4 xv = s_q16[2 * g + h];
-          int dp = 0;
-          dp = __dp4a(int(wv.x), int(xv.x), dp);
-          dp = __dp4a(int(wv.y), int(xv.y), dp);
-          dp = __dp4a(int(wv.z), int(xv.z), dp);
-          dp = __dp4a(int(wv.w), int(xv.w), dp);
-          acc = __fmaf_rn(float(dp), __half2float(__ushort_as_half(wsu)) * s_d[g], acc);
+          const uint4 wv = (b == 0) ? w0 : w16[2 * g + h];
+          const float ws = __half2float(__ushort_as_half((b == 0) ? ws0 : sc[g]));
+#pragma unroll
+          for (int rb = 0; rb < RB; ++rb) {
+            if (rb >= nb) break;
+            const uint4 xv = s_q16[size_t(rb) * row_u4 + 2 * g + h];
+            int dp = 0;
+            dp = __dp4a(int(wv.x), int(xv.x), dp);
+            dp = __dp4a(int(wv.y), int(xv.y), dp);
+            dp = __dp4a(int(wv.z), int(xv.z), dp);
+            dp = __dp4a(int(wv.w), int(xv.w), dp);
+            acc[rb] = __fmaf_rn(float(dp), ws * s_d[rb * nblk + g], acc[rb]);
+          }
         }
       }
     }
-    acc += __shfl_xor_sync(0xffffffffu, acc, 1);
-    acc += __shfl_xor_sync(0xffffffffu, acc, 2);
-    acc += __shfl_xor_sync(0xffffffffu, acc, 4);
-    if (sub == 0 && active) part += nr[size_t(c) * hidden + i] / (1.f + expf(-acc));
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb) {
+      if (rb >= nb) break;
+      float a = acc[rb];
+      a += __shfl_xor_sync(0xffffffffu, a, 1);
+      a += __shfl_xor_sync(0xffffffffu, a, 2);
+      a += __shfl_xor_sync(0xffffffffu, a, 4);
+      const float p = (sub == 0 && active)
+                          ? (hc_norm[size_t(r0 + rb) * W + size_t(c) * hidden + i] / (1.f + expf(-a)))
+                          : 0.f;
+      const float p0 = __shfl_sync(0xffffffffu, p, 0);
+      const float p1 = __shfl_sync(0xffffffffu, p, 8);
+      const float p2 = __shfl_sync(0xffffffffu, p, 16);
+      const float p3 = __shfl_sync(0xffffffffu, p, 24);
+      if (lane == 0) s_out[rb * 32 + warp] = valid ? (((p0 + p1) + (p2 + p3)) / float(streams)) : 0.f;
+    }
+  } else {
+    float part[RB];
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb) part[rb] = 0.f;
+    for (int c_base = 0; c_base < streams; c_base += 4) {
+      const int c = c_base + c0;
+      const bool active = valid && c < streams;
+      float acc[RB];
+#pragma unroll
+      for (int rb = 0; rb < RB; ++rb) acc[rb] = 0.f;
+      if (active) {
+        const size_t row = size_t(c) * hidden + i;
+        const uint4* w16 = reinterpret_cast<const uint4*>(up_data + row * rank);
+        const uint16_t* sc = up_scales + row * nblk;
+#pragma unroll 4
+        for (int b = 0; b < nblk; b += 4) {
+          const int g = b + g0;
+          if (g < nblk) {
+            const uint4 wv = (c_base == 0 && b == 0) ? w0 : w16[2 * g + h];
+            const float ws = __half2float(__ushort_as_half((c_base == 0 && b == 0) ? ws0 : sc[g]));
+#pragma unroll
+            for (int rb = 0; rb < RB; ++rb) {
+              if (rb >= nb) break;
+              const uint4 xv = s_q16[size_t(rb) * row_u4 + 2 * g + h];
+              int dp = 0;
+              dp = __dp4a(int(wv.x), int(xv.x), dp);
+              dp = __dp4a(int(wv.y), int(xv.y), dp);
+              dp = __dp4a(int(wv.z), int(xv.z), dp);
+              dp = __dp4a(int(wv.w), int(xv.w), dp);
+              acc[rb] = __fmaf_rn(float(dp), ws * s_d[rb * nblk + g], acc[rb]);
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (int rb = 0; rb < RB; ++rb) {
+        if (rb >= nb) break;
+        float a = acc[rb];
+        a += __shfl_xor_sync(0xffffffffu, a, 1);
+        a += __shfl_xor_sync(0xffffffffu, a, 2);
+        a += __shfl_xor_sync(0xffffffffu, a, 4);
+        if (sub == 0 && active)
+          part[rb] += hc_norm[size_t(r0 + rb) * W + size_t(c) * hidden + i] / (1.f + expf(-a));
+      }
+    }
+#pragma unroll
+    for (int rb = 0; rb < RB; ++rb) {
+      if (rb >= nb) break;
+      const float p0 = __shfl_sync(0xffffffffu, part[rb], 0);
+      const float p1 = __shfl_sync(0xffffffffu, part[rb], 8);
+      const float p2 = __shfl_sync(0xffffffffu, part[rb], 16);
+      const float p3 = __shfl_sync(0xffffffffu, part[rb], 24);
+      if (lane == 0) s_out[rb * 32 + warp] = valid ? (((p0 + p1) + (p2 + p3)) / float(streams)) : 0.f;
+    }
   }
-
-  const float p0 = __shfl_sync(0xffffffffu, part, 0);
-  const float p1 = __shfl_sync(0xffffffffu, part, 8);
-  const float p2 = __shfl_sync(0xffffffffu, part, 16);
-  const float p3 = __shfl_sync(0xffffffffu, part, 24);
-  if (lane == 0) s_out[warp] = valid ? (((p0 + p1) + (p2 + p3)) / float(streams)) : 0.f;
   __syncthreads();
 
-  if (warp == 0) {
+  if (warp < nb) {
+    const int r = r0 + warp;
     const int out_i = i0 + lane;
-    const float v = s_out[lane];
+    const float v = s_out[warp * 32 + lane];
     if (out_i < hidden) {
       const size_t at = size_t(r) * hidden + out_i;
       x[at] = v;
@@ -601,15 +675,16 @@ void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const b
     throw std::runtime_error("hc_down_silu_q8: down weights have fewer than rank rows");
   }
   const int total_n = inject_out ? (rank + streams) : rank;
-  if (rows == 1) {
-    launch_dependent(k_hc_down_silu_q8<1>, dim3(total_n, 1), dim3(256), L, L.scratch->q8, L.scratch->q8_scale,
-                     hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales, inject_out ? inject_bf16 : nullptr,
-                     act, inject_out, rows, streams, W, rank);
-  } else {
-    launch_dependent(k_hc_down_silu_q8<4>, dim3(total_n, ceil_div(rows, 4)), dim3(256), L, L.scratch->q8,
+  auto run = [&](auto rb_tag) {
+    constexpr int RB = decltype(rb_tag)::value;
+    launch_dependent(k_hc_down_silu_q8<RB>, dim3(total_n, ceil_div(rows, RB)), dim3(256), L, L.scratch->q8,
                      L.scratch->q8_scale, hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales,
                      inject_out ? inject_bf16 : nullptr, act, inject_out, rows, streams, W, rank);
-  }
+  };
+  if (rows == 1) run(std::integral_constant<int, 1>{});
+  else if (rows <= 4) run(std::integral_constant<int, 4>{});
+  else if (rows <= 8) run(std::integral_constant<int, 8>{});
+  else run(std::integral_constant<int, 16>{});
 }
 
 void hc_up_mix(const float* act, const bf16* up_w, const float* hc_norm, float* x, int rows, int streams, int hidden,
@@ -649,9 +724,32 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
     moe_o.q8_sums = moe_mins ? moe_sc->q8_s : nullptr;
     moe_o.q8_k = hidden;
   }
-  const size_t smem = size_t(rank) + (size_t(rank / 32) + 32) * sizeof(float);
-  launch_dependent_smem(k_hc_up_mix_q8, dim3(ceil_div(hidden, 32), rows), dim3(1024), smem, L, act, up_q8.data,
-                        up_q8.scales, hc_norm, x, streams, hidden, rank, o, moe_o);
+  const size_t row_smem = size_t(rank) + (size_t(rank / 32) + 32u) * sizeof(float);
+  constexpr size_t kMaxStaticSmem = 48u * 1024u;
+  auto run = [&](auto rb_tag, auto sc_tag) {
+    constexpr int RB = decltype(rb_tag)::value;
+    constexpr bool SINGLE_C = decltype(sc_tag)::value;
+    launch_dependent_smem(k_hc_up_mix_q8<RB, SINGLE_C>, dim3(ceil_div(hidden, 32), ceil_div(rows, RB)), dim3(1024),
+                          size_t(RB) * row_smem, L, act, up_q8.data, up_q8.scales, hc_norm, x, rows, streams, hidden,
+                          rank, o, moe_o);
+  };
+  if (rows == 1) {
+    run(std::integral_constant<int, 1>{}, std::false_type{});
+  } else if (rows <= 4 && 4u * row_smem <= kMaxStaticSmem) {
+    if (streams <= 4) run(std::integral_constant<int, 4>{}, std::true_type{});
+    else run(std::integral_constant<int, 4>{}, std::false_type{});
+  } else if (rows <= 8 && 8u * row_smem <= kMaxStaticSmem) {
+    if (streams <= 4) run(std::integral_constant<int, 8>{}, std::true_type{});
+    else run(std::integral_constant<int, 8>{}, std::false_type{});
+  } else if (streams <= 4 && 16u * row_smem <= kMaxStaticSmem) {
+    run(std::integral_constant<int, 16>{}, std::true_type{});
+  } else if (8u * row_smem <= kMaxStaticSmem) {
+    run(std::integral_constant<int, 8>{}, std::false_type{});
+  } else if (4u * row_smem <= kMaxStaticSmem) {
+    run(std::integral_constant<int, 4>{}, std::false_type{});
+  } else {
+    run(std::integral_constant<int, 1>{}, std::false_type{});
+  }
 }
 
 void shared_expert_add(float* x, const float* input, const float* router, const float* expert, int rows, int hidden,

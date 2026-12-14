@@ -228,7 +228,6 @@ add_library(flyx_core STATIC
   core/plan/memory_table.cpp
   core/plan/prefill_borrow.cpp
   core/plan/request_plan.cpp
-  core/plan/load_fit.cpp
   core/plan/file_fit.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
