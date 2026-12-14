@@ -259,6 +259,8 @@ struct MockBackend {
   uint32_t mask_to_write = 0;
   uint32_t last_phase = 99;
   int32_t last_pull_ahead = -1, last_stage_ahead = -1;
+  uint64_t last_device_budget_bytes = 0;
+  std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
   std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
 };
@@ -273,10 +275,15 @@ int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
   mock->last_phase = plan->phase;
   mock->last_pull_ahead = plan->pull_ahead;
   mock->last_stage_ahead = plan->stage_ahead;
+  mock->last_device_budget_bytes = plan->device_budget_bytes;
   mock->bound.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
     mock->bound[o.key] = BoundObject{o.keep, o.host_tier, o.compute_target, o.release_source_on_move};
+    if (plan->out_object_host_pageable && !mock->live_host_tiers.empty()) {
+      const auto it = mock->live_host_tiers.find(o.key);
+      plan->out_object_host_pageable[i] = (it != mock->live_host_tiers.end()) ? it->second : uint8_t(2u);
+    }
   }
   if (plan->phase != 4u) {
     mock->bound_resident_weights.clear();
@@ -1493,6 +1500,75 @@ void test_bound_layout_hash() {
   }
 }
 
+// ABI 120 post-publish host-tier feedback: when the backend leaves a planned-pinned host_read expert in pageable
+// RAM (e.g. live_pinned_ceiling cap), PlanAllocator keeps that key in host_pageable_keys_ so the next phase=0 pass
+// emits FLYX_RES_HOST_PAGEABLE instead of triggering a bind_weights tier mismatch; when promotion succeeds (0), it
+// drops the key from host_pageable_keys_; single-copy GPU residents (2) preserve their seeded spill tier.
+void test_live_host_tier_feedback_prevents_tier_mismatch() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const uint64_t k_exp0 = key_at(ids.exp[0]);
+  const uint64_t k_exp3 = key_at(ids.exp[3]);
+  // Load placed exp0 single-copy on GPU (seeded pageable spill home) and exp3 in pageable RAM.
+  f.alloc.seed_host_pageable_keys({k_exp0, k_exp3}, /*single_copy_experts=*/true);
+
+  // Decode plan keeps exp0 resident (single_copy) and requests exp3 as pinned host_read.
+  UnifiedPlan dec = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xD120, true, /*single_copy_expert=*/0);
+  dec.walk_plan.keep[size_t(ids.exp[3])] = Keep::host_read;
+  dec.walk_plan.host_tier.assign(dec.manifest->objects.size(), int8_t(FLYX_RES_HOST_UNSPECIFIED));
+  dec.walk_plan.host_tier[size_t(ids.exp[3])] = int8_t(FLYX_RES_HOST_PINNED);
+  const ResourceManifest dm = *dec.manifest;
+  const ManifestRequest dmr = dec.manifest_req;
+  attach_solved(&dec, dm, dmr);
+
+  // Backend refuses promotion of exp3 under live_pinned_ceiling (reports 1 = still pageable), and exp0 has no host
+  // copy (2 = unchanged).
+  f.mock.live_host_tiers[k_exp0] = 2u;
+  f.mock.live_host_tiers[k_exp3] = 1u;
+  const PreparedExecution r_dec = f.alloc.prepare(f.req(&dec));
+  CHECK(r_dec.ok);
+  CHECK(f.alloc.host_pageable_keys().count(k_exp3) == 1);
+  CHECK(f.alloc.host_pageable_keys().count(k_exp0) == 1);
+  CHECK(f.alloc.session_pinned_keys().count(k_exp3) == 0);
+
+  // Next prefill pass streams exp3: allocator must emit FLYX_RES_HOST_PAGEABLE, never pinned.
+  const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xF120);
+  const PreparedExecution r_pf1 = f.alloc.prepare(f.req(&pf));
+  CHECK(r_pf1.ok);
+  CHECK(f.mock.bound[k_exp3].host_tier == FLYX_RES_HOST_PAGEABLE);
+
+  // Now backend actually promotes exp3 to pinned on decode (reports 0 = pinned).
+  f.mock.live_host_tiers[k_exp3] = 0u;
+  const PreparedExecution r_dec2 = f.alloc.prepare(f.req(&dec));
+  CHECK(r_dec2.ok);
+  CHECK(f.alloc.host_pageable_keys().count(k_exp3) == 0);
+  CHECK(f.alloc.host_pageable_keys().count(k_exp0) == 1);
+  CHECK(f.alloc.session_pinned_keys().count(k_exp3) == 1);
+
+  // Subsequent prefill pass now sees exp3 promoted to pinned and emits FLYX_RES_HOST_PINNED.
+  const PreparedExecution r_pf2 = f.alloc.prepare(f.req(&pf));
+  CHECK(r_pf2.ok);
+  CHECK(f.mock.bound[k_exp3].host_tier == FLYX_RES_HOST_PINNED);
+}
+
+// ABI 120 device_budget_bytes: PlanAllocator stamps the live device budget (clamped by device_budget_ceiling_bytes)
+// onto flyx_resource_plan so phase=0 shared-pool retention respects --vram-reserve and steady decode headroom.
+void test_device_budget_bytes_forwarded_to_backend() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xB120);
+  BudgetProbe probe;
+  probe.answer = device_budget(100 * kMiB);
+  AllocateRequest r = f.req(&pf);
+  r.budget_for_shape = probe.fn();
+  const PreparedExecution r1 = f.alloc.prepare(r);
+  CHECK(r1.ok && f.mock.last_device_budget_bytes == 100 * kMiB);
+
+  f.alloc.invalidate();
+  r.device_budget_ceiling_bytes = 80 * kMiB;
+  const PreparedExecution r2 = f.alloc.prepare(r);
+  CHECK(r2.ok && f.mock.last_device_budget_bytes == 80 * kMiB);
+}
+
 }  // namespace
 
 int main() {
@@ -1528,6 +1604,8 @@ int main() {
   test_manual_mixed_ownership_moves_off();
   test_no_manifest_sources();
   test_bound_layout_hash();
+  test_live_host_tier_feedback_prevents_tier_mismatch();
+  test_device_budget_bytes_forwarded_to_backend();
   std::printf("plan_allocator_facts_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

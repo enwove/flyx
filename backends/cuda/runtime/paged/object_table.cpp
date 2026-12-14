@@ -1096,224 +1096,312 @@ void ObjectTable::ensure_host_backing_batch(const std::vector<std::pair<int, siz
 
   const size_t gran = device_pool_.granule();
   auto& segs = (tier == HostTier::pinned) ? pinned_arena_ : pageable_arena_;
-  int chosen_seg = -1;
-  size_t chosen_off = 0;
-  size_t best_need_g = std::numeric_limits<size_t>::max();
-  for (size_t si = 0; si < segs.size(); ++si) {
-    const auto& seg = segs[si];
-    for (const auto& sp : seg.free_spans) {
-      if (sp.second < sp.first || sp.second - sp.first < total_aligned) continue;
-      if (tier != HostTier::pinned) {
-        chosen_seg = int(si);
-        chosen_off = sp.first;
-        best_need_g = 0;
-        break;
-      }
-      const size_t fg = sp.first / gran;
-      const size_t eg = (sp.first + total_aligned + gran - 1) / gran;
-      size_t unmapped = 0;
-      for (size_t g = fg; g < eg; ++g) {
-        if (!seg.pinned_handles[g]) ++unmapped;
-      }
-      if (unmapped < best_need_g) {
-        chosen_seg = int(si);
-        chosen_off = sp.first;
-        best_need_g = unmapped;
-        if (best_need_g == 0) break;
-      }
-    }
-    if (chosen_seg >= 0 && best_need_g == 0) break;
-  }
 
-  if (chosen_seg < 0) {
-    size_t hint = 0;
-    for (const auto& o : objects_) {
-      if (!o.active || o.kind != ObjectClass::expert_group) continue;
-      const size_t ob = o.logical_bytes > 0 ? o.logical_bytes : o.va_bytes;
-      hint += vmm::round_up(ob, size_t(256));
-    }
-    size_t seg_va = vmm::round_up(std::max({total_aligned, hint, size_t(256) << 20}), gran);
-    HostArenaSegment seg;
-    seg.tier = tier;
-    seg.granule = gran;
+  auto place_contiguous_chunk = [&](int seg_idx, size_t off, const std::vector<BatchItem>& chunk,
+                                    size_t chunk_aligned) {
+    auto& seg = segs[size_t(seg_idx)];
+    subtract_interval(seg.free_spans, off, off + chunk_aligned);
+    const size_t batch_first_g = off / gran;
+    const size_t batch_end_g = (off + chunk_aligned + gran - 1) / gran;
+
     if (tier == HostTier::pinned) {
-      try {
-        seg.va_base = vmm::reserve(seg_va);
-      } catch (...) {
-        const size_t fallback_va = vmm::round_up(std::max(total_aligned, size_t(1) << 30), gran);
-        if (fallback_va >= seg_va) {
-          for (const auto& bi : batch) ensure_host_backing(bi.id, bi.want_bytes, tier, stats);
-          return;
-        }
-        seg_va = fallback_va;
-        seg.va_base = vmm::reserve(seg_va);
-      }
-      seg.va_bytes = seg_va;
-      const size_t ng = seg_va / gran;
-      seg.granule_refs.assign(ng, 0);
-      seg.pinned_handles.assign(ng, 0);
-    } else {
-      seg.va_base = reinterpret_cast<uintptr_t>(PageablePool::reserve_va(seg_va));
-      seg.va_bytes = seg_va;
-      const size_t ng = seg_va / gran;
-      seg.granule_refs.assign(ng, 0);
-      seg.pageable_committed.assign(ng, 0);
-      seg.pageable_ws_locked.assign(ng, 0);
-    }
-    seg.free_spans.push_back({0, seg_va});
-    chosen_seg = int(segs.size());
-    chosen_off = 0;
-    segs.push_back(std::move(seg));
-  }
-
-  auto& seg = segs[size_t(chosen_seg)];
-  subtract_interval(seg.free_spans, chosen_off, chosen_off + total_aligned);
-  const size_t batch_first_g = chosen_off / gran;
-  const size_t batch_end_g = (chosen_off + total_aligned + gran - 1) / gran;
-
-  if (tier == HostTier::pinned) {
-    size_t need_g = 0;
-    size_t reused_idle_g = 0;
-    for (const auto& bi : batch) {
-      const size_t fg = (chosen_off + bi.off) / gran;
-      const size_t eg = (chosen_off + bi.off + bi.aligned + gran - 1) / gran;
-      for (size_t g = fg; g < eg; ++g) {
-        if (seg.granule_refs[g] == 0) {
-          if (seg.pinned_handles[g]) ++reused_idle_g;
-          else ++need_g;
-        }
-        seg.granule_refs[g] += 1;
-      }
-    }
-    pinned_arena_idle_bytes_ =
-        pinned_arena_idle_bytes_ >= reused_idle_g * gran ? (pinned_arena_idle_bytes_ - reused_idle_g * gran) : 0;
-    auto rollback_refs = [&]() noexcept {
-      for (const auto& bi : batch) {
-        const size_t fg = (chosen_off + bi.off) / gran;
-        const size_t eg = (chosen_off + bi.off + bi.aligned + gran - 1) / gran;
+      size_t need_g = 0;
+      size_t reused_idle_g = 0;
+      for (const auto& bi : chunk) {
+        const size_t fg = (off + bi.off) / gran;
+        const size_t eg = (off + bi.off + bi.aligned + gran - 1) / gran;
         for (size_t g = fg; g < eg; ++g) {
-          if (seg.granule_refs[g] > 0) --seg.granule_refs[g];
-          if (seg.granule_refs[g] == 0 && seg.pinned_handles[g]) pinned_arena_idle_bytes_ += gran;
+          if (seg.granule_refs[g] == 0) {
+            if (seg.pinned_handles[g]) ++reused_idle_g;
+            else ++need_g;
+          }
+          seg.granule_refs[g] += 1;
         }
       }
-      add_interval(seg.free_spans, chosen_off, chosen_off + total_aligned);
-    };
-    if (need_g > 0) {
-      std::vector<uint64_t> fresh;
-      try {
-        acquire_host_granules_reclaiming(need_g, &fresh, stats);
-      } catch (...) {
-        rollback_refs();
-        throw;
+      pinned_arena_idle_bytes_ =
+          pinned_arena_idle_bytes_ >= reused_idle_g * gran ? (pinned_arena_idle_bytes_ - reused_idle_g * gran) : 0;
+      auto rollback_refs = [&]() noexcept {
+        for (const auto& bi : chunk) {
+          const size_t fg = (off + bi.off) / gran;
+          const size_t eg = (off + bi.off + bi.aligned + gran - 1) / gran;
+          for (size_t g = fg; g < eg; ++g) {
+            if (seg.granule_refs[g] > 0) --seg.granule_refs[g];
+            if (seg.granule_refs[g] == 0 && seg.pinned_handles[g]) pinned_arena_idle_bytes_ += gran;
+          }
+        }
+        add_interval(seg.free_spans, off, off + chunk_aligned);
+      };
+      if (need_g > 0) {
+        std::vector<uint64_t> fresh;
+        try {
+          acquire_host_granules_reclaiming(need_g, &fresh, stats);
+        } catch (...) {
+          rollback_refs();
+          throw;
+        }
+        const auto& api = vmm::driver();
+        const int dev = host_pool_.device();
+        std::vector<size_t> mapped_slots;
+        mapped_slots.reserve(need_g);
+        try {
+          size_t f_idx = 0;
+          size_t g = batch_first_g;
+          while (g < batch_end_g) {
+            if (seg.pinned_handles[g]) {
+              ++g;
+              continue;
+            }
+            const size_t run_start = g;
+            while (g < batch_end_g && !seg.pinned_handles[g]) {
+              const uint64_t h = fresh[f_idx++];
+              const auto t0 = vmm::Clock::now();
+              vmm::check(api.map(seg.va_base + g * gran, gran, 0, h, 0), "mapping pinned host arena batch");
+              if (stats) {
+                stats->map_calls += 1;
+                stats->map_granules += 1;
+                stats->map_ms += vmm::elapsed_ms(t0);
+              }
+              seg.pinned_handles[g] = h;
+              mapped_slots.push_back(g);
+              ++g;
+            }
+            const size_t run_g = g - run_start;
+            if (out_deferred_access) {
+              out_deferred_access->push_back({seg_idx, run_start, g});
+            } else {
+              const auto t0 = vmm::Clock::now();
+              vmm::access(seg.va_base + run_start * gran, run_g * gran, dev, /*cpu=*/true);
+              if (stats) {
+                stats->access_calls += 1;
+                stats->access_granules += run_g;
+                stats->access_ms += vmm::elapsed_ms(t0);
+              }
+            }
+          }
+        } catch (...) {
+          for (size_t slot : mapped_slots) {
+            (void)api.unmap(seg.va_base + slot * gran, gran);
+            seg.pinned_handles[slot] = 0;
+          }
+          host_pool_.give_back(fresh);
+          rollback_refs();
+          throw;
+        }
+        seg.backed_bytes += need_g * gran;
       }
-      const auto& api = vmm::driver();
-      const int dev = host_pool_.device();
-      std::vector<size_t> mapped_slots;
-      mapped_slots.reserve(need_g);
+    } else {
+      size_t reused_idle_g = 0;
+      for (const auto& bi : chunk) {
+        const size_t fg = (off + bi.off) / gran;
+        const size_t eg = (off + bi.off + bi.aligned + gran - 1) / gran;
+        for (size_t g = fg; g < eg; ++g) {
+          if (seg.granule_refs[g] == 0 && seg.pageable_committed[g]) ++reused_idle_g;
+          seg.granule_refs[g] += 1;
+        }
+      }
+      pageable_arena_idle_bytes_ =
+          pageable_arena_idle_bytes_ >= reused_idle_g * gran ? (pageable_arena_idle_bytes_ - reused_idle_g * gran) : 0;
+      std::vector<std::pair<size_t, size_t>> committed_runs;
       try {
-        size_t f_idx = 0;
         size_t g = batch_first_g;
         while (g < batch_end_g) {
-          if (seg.pinned_handles[g]) {
+          if (seg.pageable_committed[g]) {
             ++g;
             continue;
           }
           const size_t run_start = g;
-          while (g < batch_end_g && !seg.pinned_handles[g]) {
-            const uint64_t h = fresh[f_idx++];
-            const auto t0 = vmm::Clock::now();
-            vmm::check(api.map(seg.va_base + g * gran, gran, 0, h, 0), "mapping pinned host arena batch");
-            if (stats) {
-              stats->map_calls += 1;
-              stats->map_granules += 1;
-              stats->map_ms += vmm::elapsed_ms(t0);
-            }
-            seg.pinned_handles[g] = h;
-            mapped_slots.push_back(g);
-            ++g;
-          }
+          while (g < batch_end_g && !seg.pageable_committed[g]) ++g;
           const size_t run_g = g - run_start;
-          if (out_deferred_access) {
-            out_deferred_access->push_back({chosen_seg, run_start, g});
-          } else {
-            const auto t0 = vmm::Clock::now();
-            vmm::access(seg.va_base + run_start * gran, run_g * gran, dev, /*cpu=*/true);
-            if (stats) {
-              stats->access_calls += 1;
-              stats->access_granules += run_g;
-              stats->access_ms += vmm::elapsed_ms(t0);
-            }
-          }
+          commit_pageable_range_reclaiming(reinterpret_cast<uint8_t*>(seg.va_base), run_start * gran, run_g * gran);
+          for (size_t s = run_start; s < g; ++s) seg.pageable_committed[s] = 1;
+          committed_runs.push_back({run_start, run_g});
+          seg.backed_bytes += run_g * gran;
         }
       } catch (...) {
-        for (size_t slot : mapped_slots) {
-          (void)api.unmap(seg.va_base + slot * gran, gran);
-          seg.pinned_handles[slot] = 0;
+        for (const auto& [rs, rg] : committed_runs) {
+          pageable_pool_->decommit_range(reinterpret_cast<uint8_t*>(seg.va_base), rs * gran, rg * gran);
+          for (size_t s = rs; s < rs + rg; ++s) seg.pageable_committed[s] = 0;
+          seg.backed_bytes = seg.backed_bytes >= rg * gran ? (seg.backed_bytes - rg * gran) : 0;
         }
-        host_pool_.give_back(fresh);
-        rollback_refs();
+        for (const auto& bi : chunk) {
+          const size_t fg = (off + bi.off) / gran;
+          const size_t eg = (off + bi.off + bi.aligned + gran - 1) / gran;
+          for (size_t g = fg; g < eg; ++g) {
+            if (seg.granule_refs[g] > 0) --seg.granule_refs[g];
+            if (seg.granule_refs[g] == 0 && seg.pageable_committed[g]) pageable_arena_idle_bytes_ += gran;
+          }
+        }
+        add_interval(seg.free_spans, off, off + chunk_aligned);
         throw;
       }
-      seg.backed_bytes += need_g * gran;
     }
-  } else {
-    size_t reused_idle_g = 0;
-    for (const auto& bi : batch) {
-      const size_t fg = (chosen_off + bi.off) / gran;
-      const size_t eg = (chosen_off + bi.off + bi.aligned + gran - 1) / gran;
-      for (size_t g = fg; g < eg; ++g) {
-        if (seg.granule_refs[g] == 0 && seg.pageable_committed[g]) ++reused_idle_g;
-        seg.granule_refs[g] += 1;
-      }
+
+    for (const auto& bi : chunk) {
+      auto& rec = get(bi.id);
+      const size_t obj_off = off + bi.off;
+      rec.tier_arena_seg = seg_idx;
+      rec.tier_arena_off = obj_off;
+      rec.tier_arena_bytes = bi.aligned;
+      rec.tier_arena_ptr = reinterpret_cast<uint8_t*>(seg.va_base + obj_off);
+      rec.tier_arena_base = reinterpret_cast<const uint8_t*>(seg.va_base);
+      rec.host_tier = tier;
+      rec.host_pageable = (tier == HostTier::pageable);
     }
-    pageable_arena_idle_bytes_ =
-        pageable_arena_idle_bytes_ >= reused_idle_g * gran ? (pageable_arena_idle_bytes_ - reused_idle_g * gran) : 0;
-    std::vector<std::pair<size_t, size_t>> committed_runs;
-    try {
-      size_t g = batch_first_g;
-      while (g < batch_end_g) {
-        if (seg.pageable_committed[g]) {
-          ++g;
-          continue;
-        }
-        const size_t run_start = g;
-        while (g < batch_end_g && !seg.pageable_committed[g]) ++g;
-        const size_t run_g = g - run_start;
-        commit_pageable_range_reclaiming(reinterpret_cast<uint8_t*>(seg.va_base), run_start * gran, run_g * gran);
-        for (size_t s = run_start; s < g; ++s) seg.pageable_committed[s] = 1;
-        committed_runs.push_back({run_start, run_g});
-        seg.backed_bytes += run_g * gran;
-      }
-    } catch (...) {
-      for (const auto& [rs, rg] : committed_runs) {
-        pageable_pool_->decommit_range(reinterpret_cast<uint8_t*>(seg.va_base), rs * gran, rg * gran);
-        for (size_t s = rs; s < rs + rg; ++s) seg.pageable_committed[s] = 0;
-        seg.backed_bytes = seg.backed_bytes >= rg * gran ? (seg.backed_bytes - rg * gran) : 0;
-      }
-      for (const auto& bi : batch) {
-        const size_t fg = (chosen_off + bi.off) / gran;
-        const size_t eg = (chosen_off + bi.off + bi.aligned + gran - 1) / gran;
+  };
+
+  int chosen_seg = -1;
+  size_t chosen_off = 0;
+  size_t best_need_g = std::numeric_limits<size_t>::max();
+  auto find_single_span = [&](size_t want_bytes, int* out_seg, size_t* out_off, size_t* out_need_g) {
+    *out_seg = -1;
+    *out_off = 0;
+    *out_need_g = std::numeric_limits<size_t>::max();
+    for (size_t si = 0; si < segs.size(); ++si) {
+      const auto& seg = segs[si];
+      for (const auto& sp : seg.free_spans) {
+        if (sp.second < sp.first || sp.second - sp.first < want_bytes) continue;
+        const size_t fg = sp.first / gran;
+        const size_t eg = (sp.first + want_bytes + gran - 1) / gran;
+        size_t unmapped = 0;
         for (size_t g = fg; g < eg; ++g) {
-          if (seg.granule_refs[g] > 0) --seg.granule_refs[g];
-          if (seg.granule_refs[g] == 0 && seg.pageable_committed[g]) pageable_arena_idle_bytes_ += gran;
+          const bool backed = (tier == HostTier::pinned)
+                                  ? (g < seg.pinned_handles.size() && seg.pinned_handles[g] != 0)
+                                  : (g < seg.pageable_committed.size() && seg.pageable_committed[g] != 0);
+          if (!backed) ++unmapped;
+        }
+        if (unmapped < *out_need_g) {
+          *out_seg = int(si);
+          *out_off = sp.first;
+          *out_need_g = unmapped;
+          if (*out_need_g == 0) return;
         }
       }
-      add_interval(seg.free_spans, chosen_off, chosen_off + total_aligned);
-      throw;
     }
+  };
+  find_single_span(total_aligned, &chosen_seg, &chosen_off, &best_need_g);
+
+  // Take the single-span fast path immediately when it reuses already-backed granules with zero new allocations.
+  if (chosen_seg >= 0 && best_need_g == 0) {
+    place_contiguous_chunk(chosen_seg, chosen_off, batch, total_aligned);
+    return;
   }
 
-  for (const auto& bi : batch) {
-    auto& rec = get(bi.id);
-    const size_t obj_off = chosen_off + bi.off;
-    rec.tier_arena_seg = chosen_seg;
-    rec.tier_arena_off = obj_off;
-    rec.tier_arena_bytes = bi.aligned;
-    rec.tier_arena_ptr = reinterpret_cast<uint8_t*>(seg.va_base + obj_off);
-    rec.tier_arena_base = reinterpret_cast<const uint8_t*>(seg.va_base);
-    rec.host_tier = tier;
-    rec.host_pageable = (tier == HostTier::pageable);
+  // Before committing new granules from an unmapped segment tail (or opening a new segment), greedily pack
+  // contiguous sub-batches into existing free_spans that already hold backed granules, preventing trapped-hole
+  // pinned/pageable bloat across decode -> prefill retirement waves.
+  size_t cursor = 0;
+  if (!segs.empty()) {
+    size_t min_aligned = std::numeric_limits<size_t>::max();
+    for (const auto& bi : batch) min_aligned = std::min(min_aligned, bi.aligned);
+    struct CandidateSpan {
+      int seg_idx = 0;
+      size_t lo = 0;
+      size_t len = 0;
+      size_t backed_bytes = 0;
+    };
+    std::vector<CandidateSpan> spans;
+    for (size_t si = 0; si < segs.size(); ++si) {
+      const auto& seg = segs[si];
+      for (const auto& sp : seg.free_spans) {
+        if (sp.second <= sp.first || sp.second - sp.first < min_aligned) continue;
+        size_t backed = 0;
+        const size_t g0 = sp.first / gran;
+        const size_t g1 = (sp.second + gran - 1) / gran;
+        for (size_t g = g0; g < g1; ++g) {
+          const bool has_back = (tier == HostTier::pinned)
+                                    ? (g < seg.pinned_handles.size() && seg.pinned_handles[g] != 0)
+                                    : (g < seg.pageable_committed.size() && seg.pageable_committed[g] != 0);
+          if (has_back) {
+            const size_t glo = std::max(sp.first, g * gran);
+            const size_t ghi = std::min(sp.second, (g + 1) * gran);
+            backed += ghi - glo;
+          }
+        }
+        if (backed > 0) {
+          spans.push_back({int(si), sp.first, sp.second - sp.first, backed});
+        }
+      }
+    }
+    std::sort(spans.begin(), spans.end(), [](const CandidateSpan& a, const CandidateSpan& b) {
+      if (a.backed_bytes != b.backed_bytes) return a.backed_bytes > b.backed_bytes;
+      if (a.len != b.len) return a.len > b.len;
+      return a.seg_idx != b.seg_idx ? a.seg_idx < b.seg_idx : a.lo < b.lo;
+    });
+    for (const auto& sp : spans) {
+      if (cursor >= batch.size()) break;
+      std::vector<BatchItem> chunk;
+      size_t chunk_bytes = 0;
+      while (cursor < batch.size() && chunk_bytes + batch[cursor].aligned <= sp.len) {
+        BatchItem bi = batch[cursor++];
+        bi.off = chunk_bytes;
+        chunk_bytes += bi.aligned;
+        chunk.push_back(bi);
+      }
+      if (!chunk.empty()) {
+        place_contiguous_chunk(sp.seg_idx, sp.lo, chunk, chunk_bytes);
+      }
+    }
+    if (cursor >= batch.size()) return;
   }
+
+  std::vector<BatchItem> remaining;
+  remaining.reserve(batch.size() - cursor);
+  size_t rem_aligned = 0;
+  for (size_t i = cursor; i < batch.size(); ++i) {
+    BatchItem bi = batch[i];
+    bi.off = rem_aligned;
+    rem_aligned += bi.aligned;
+    remaining.push_back(bi);
+  }
+
+  // Prefer an existing segment's unmapped tail span for the remainder before reserving a new VA segment.
+  int rem_seg = -1;
+  size_t rem_off = 0;
+  size_t rem_need_g = 0;
+  find_single_span(rem_aligned, &rem_seg, &rem_off, &rem_need_g);
+  if (rem_seg >= 0) {
+    place_contiguous_chunk(rem_seg, rem_off, remaining, rem_aligned);
+    return;
+  }
+
+  size_t hint = 0;
+  for (const auto& o : objects_) {
+    if (!o.active || o.kind != ObjectClass::expert_group) continue;
+    const size_t ob = o.logical_bytes > 0 ? o.logical_bytes : o.va_bytes;
+    hint += vmm::round_up(ob, size_t(256));
+  }
+  size_t seg_va = vmm::round_up(std::max({rem_aligned, hint, size_t(256) << 20}), gran);
+  HostArenaSegment seg;
+  seg.tier = tier;
+  seg.granule = gran;
+  if (tier == HostTier::pinned) {
+    try {
+      seg.va_base = vmm::reserve(seg_va);
+    } catch (...) {
+      const size_t fallback_va = vmm::round_up(std::max(rem_aligned, size_t(1) << 30), gran);
+      if (fallback_va >= seg_va) {
+        for (const auto& bi : remaining) ensure_host_backing(bi.id, bi.want_bytes, tier, stats);
+        return;
+      }
+      seg_va = fallback_va;
+      seg.va_base = vmm::reserve(seg_va);
+    }
+    seg.va_bytes = seg_va;
+    const size_t ng = seg_va / gran;
+    seg.granule_refs.assign(ng, 0);
+    seg.pinned_handles.assign(ng, 0);
+  } else {
+    seg.va_base = reinterpret_cast<uintptr_t>(PageablePool::reserve_va(seg_va));
+    seg.va_bytes = seg_va;
+    const size_t ng = seg_va / gran;
+    seg.granule_refs.assign(ng, 0);
+    seg.pageable_committed.assign(ng, 0);
+    seg.pageable_ws_locked.assign(ng, 0);
+  }
+  seg.free_spans.push_back({0, seg_va});
+  const int new_seg_idx = int(segs.size());
+  segs.push_back(std::move(seg));
+  place_contiguous_chunk(new_seg_idx, 0, remaining, rem_aligned);
 }
 
 void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes, HostTier tier, VmmStats* stats) {
@@ -1988,6 +2076,27 @@ size_t ObjectTable::weight_pinned_host_bytes() const {
     }
   }
   return total;
+}
+
+size_t ObjectTable::pinned_arena_free_backed_bytes() const noexcept {
+  size_t free_backed = 0;
+  for (const auto& seg : pinned_arena_) {
+    const size_t gran = seg.granule;
+    if (!gran) continue;
+    for (const auto& [lo, hi] : seg.free_spans) {
+      if (hi <= lo) continue;
+      const size_t g0 = lo / gran;
+      const size_t g1 = (hi + gran - 1) / gran;
+      for (size_t g = g0; g < g1 && g < seg.pinned_handles.size(); ++g) {
+        if (seg.pinned_handles[g] != 0 && seg.granule_refs[g] > 0) {
+          const size_t glo = std::max(lo, g * gran);
+          const size_t ghi = std::min(hi, (g + 1) * gran);
+          free_backed += ghi - glo;
+        }
+      }
+    }
+  }
+  return free_backed;
 }
 
 size_t ObjectTable::weight_pageable_host_bytes() const {

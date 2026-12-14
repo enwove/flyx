@@ -2313,6 +2313,11 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         phase0_pool_ceiling = (fr_before + cur_pool > phase0_need_outside) ? (fr_before + cur_pool - phase0_need_outside) : 0;
       }
     }
+    if (plan->phase == 0u && plan->device_budget_bytes > 0) {
+      const size_t core_cap =
+          size_t(std::min<uint64_t>(plan->device_budget_bytes, std::numeric_limits<size_t>::max()));
+      phase0_pool_ceiling = std::min(phase0_pool_ceiling, core_cap);
+    }
     size_t live_pinned_ceiling = std::numeric_limits<size_t>::max();
     if (plan->phase == 0u || plan->phase == 1u) {
       uint64_t pin_use = 0, pin_cap = 0;
@@ -2320,9 +2325,13 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
         // Reserve 256 MiB below live OS pinned headroom for stage_ring / bounce allocations outside host_pool_
         // so retiring single-copy weights spill cleanly to PageablePool instead of tripping WDDM pinned OOM.
+        // Include live stage_ring and transient bounce bytes (matching memory()'s paged_pinned) so reusable
+        // pinned allocations are not double-subtracted against core's prefill_budgets.pinned_bytes.
         const uint64_t pin_margin = uint64_t(256) << 20;
         const uint64_t pin_room = pin_cap > pin_use + pin_margin ? (pin_cap - pin_use - pin_margin) : 0;
-        const size_t cur_host_created = m->paged->host_pool().created_bytes();
+        const size_t cur_host_created = m->paged->host_pool().created_bytes() +
+                                        m->paged->executor().stage_ring_bytes() +
+                                        m->paged->transfer_engine().transient_bounce_bytes();
         const size_t pool_ceiling =
             cur_host_created > std::numeric_limits<size_t>::max() - size_t(pin_room)
                 ? std::numeric_limits<size_t>::max()
@@ -2341,6 +2350,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (plan->phase != 3u) {
       paged::bind_active_class_objects(m, &effective_plan);
     }
+    m->paged->fill_live_host_pageable(&effective_plan);
     if (plan->out_object_bytes && !probed_objects.empty()) {
       for (uint32_t i = 0; i < plan->n_objects; ++i) {
         plan->out_object_bytes[i] = probed_objects[i].bytes;

@@ -61,6 +61,9 @@ struct AllocateRequest {
   // is an error (the budgets are unknown): the bind is refused. Unset: the caller has no live budgets (a mock or a
   // backend without memory facts): unchecked, and PreparedExecution::budget_checked says so.
   plan::BudgetForShapeQueryFn budget_for_shape;
+  // Optional extra ceiling on the published plan's device_budget_bytes (0 = unset; e.g. steady decode device budget
+  // at load time so speculative high-zone retention never overshoots committed session VRAM).
+  uint64_t device_budget_ceiling_bytes = 0;
 };
 
 // How a prepare() that did not succeed left the backend.
@@ -214,7 +217,8 @@ class PlanAllocator {
   void mark_inputs_changed() { ++inputs_version_; }
   // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
   static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
-                                const plan::WalkResult& peaks, PreparedExecution* out);
+                                const plan::WalkResult& peaks, PreparedExecution* out,
+                                uint64_t* out_device_budget = nullptr);
 
   std::unordered_map<CompileKey, CompiledEntry, CompileKeyHash> cache_;
   // make_key's geometry identities (make_key is const; the interner only memoizes).

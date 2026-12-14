@@ -283,6 +283,9 @@ class ObjectTable {
   // churn across prefill <-> decode transitions.
   void set_lazy_pinned_arena_unmap(bool on) noexcept { lazy_pinned_arena_unmap_ = on; }
   size_t pinned_arena_idle_bytes() const noexcept { return pinned_arena_idle_bytes_; }
+  // Free-span bytes in pinned_arena_ already backed by live mapped granules (granule_refs > 0); reusable by
+  // ensure_host_backing_batch without allocating new host_pool_ granules.
+  size_t pinned_arena_free_backed_bytes() const noexcept;
   size_t reclaim_idle_pinned_arena(size_t need_bytes, VmmStats* stats = nullptr) noexcept;
 
   void set_lazy_pageable_arena_decommit(bool on) noexcept { lazy_pageable_arena_decommit_ = on; }

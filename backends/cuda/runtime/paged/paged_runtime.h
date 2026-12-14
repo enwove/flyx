@@ -47,6 +47,10 @@ class PagedRuntime {
                  size_t phase0_pool_ceiling = std::numeric_limits<size_t>::max(),
                  size_t live_pinned_ceiling = std::numeric_limits<size_t>::max());
 
+  // ABI 120: populate plan->out_object_host_pageable (0 = pinned, 1 = pageable, 2 = no host backing) from the live
+  // ObjectTable state. No-op when plan or out_object_host_pageable is null.
+  void fill_live_host_pageable(const flyx_resource_plan* plan) const;
+
   // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
   // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.
   bool is_resident_object(int tid) const;

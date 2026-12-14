@@ -3670,14 +3670,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
   std::vector<uint64_t> actual_obj_bytes(flat.objects.size(), 0);
+  std::vector<uint8_t> actual_host_pageable(flat.objects.size(), uint8_t(0xFFu));
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
   flat.mutable_c_plan()->out_active_classes_mask = &active_mask;
   flat.mutable_c_plan()->out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
+  flat.mutable_c_plan()->out_object_host_pageable =
+      actual_host_pageable.empty() ? nullptr : actual_host_pageable.data();
   // ABI 114: the reads the open was given, for this call's packing of the experts it deferred alone.
   flat.mutable_c_plan()->file_reads = calibrate_after_pack ? pack_reads : nullptr;
   plan_allocator_.invalidate();
   const int published = api_->set_resource_plan(bm_, flat.c_plan());
   flat.mutable_c_plan()->file_reads = nullptr;
+  flat.mutable_c_plan()->out_object_host_pageable = nullptr;
   if (published != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
@@ -3686,6 +3690,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     return false;
   }
   const bool phase2_bytes_changed = record_backend_object_bytes(flat, actual_obj_bytes);
+  for (size_t i = 0; i < flat.objects.size(); ++i) {
+    const uint8_t live = actual_host_pageable[i];
+    if (live > 1u) continue;
+    const flyx_res_object& fo = flat.objects[i];
+    if (!plan::is_weight_object_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
+    if (live == 1u) {
+      placement.pinned.erase(fo.key);
+      placement.pageable.insert(fo.key);
+    } else {
+      placement.pageable.erase(fo.key);
+    }
+  }
   resource_active_classes_mask_ = active_mask;
   resource_plan_bm_ = bm_;
   active_resource_phase_ = 2;
@@ -3814,6 +3830,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // neither is budget-checked here (prepare also skips both: a seed moves nothing, a planner decode round was
     // solved against the steady budgets and its fast path makes no query).
     if (!seed_only && up.phase == 0) areq.budget_for_shape = budget_for_shape;
+    if (steady_decode_budgets_ && steady_decode_budgets_->device_bytes > 0) {
+      areq.device_budget_ceiling_bytes = steady_decode_budgets_->device_bytes;
+    }
     areq.active_classes_mask = resource_active_classes_mask_;
     areq.vmm_cost = resource_vmm_cost_;
     if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {

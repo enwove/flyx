@@ -1685,6 +1685,9 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.out_active_classes_mask = nullptr;
   out.header.host_peak_bytes = walk_result.host_peak_bytes;
   out.header.host_pageable_peak_bytes = walk_result.host_pageable_peak_bytes;
+  out.header.pad_abi120 = 0;
+  out.header.device_budget_bytes = 0;
+  out.header.out_object_host_pageable = nullptr;
   return out;
 }
 

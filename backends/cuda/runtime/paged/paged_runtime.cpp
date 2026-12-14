@@ -1594,6 +1594,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   if (plan->out_active_classes_mask) {
     *plan->out_active_classes_mask = active_classes_mask_;
   }
+  const size_t plan_dev_cap =
+      (plan->device_budget_bytes > 0)
+          ? size_t(std::min<uint64_t>(plan->device_budget_bytes, std::numeric_limits<size_t>::max()))
+          : std::numeric_limits<size_t>::max();
+  const size_t eff_phase0_ceiling = std::min(phase0_pool_ceiling, plan_dev_cap);
 
   // Phase 4 (ABI 107): decode-layout prewarm & shared-pool layout seed at load (no device mapping or active-plan
   // mutation). Records decode's resident objects (KV/SC + weights), builds the deterministic shared-pool layout for
@@ -1645,7 +1650,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                              first_pack_slots.empty() ? nullptr : &first_pack_slots);
     const size_t decode_dev_bytes = fixed_dev_bytes + vmm::round_up(decode_pool_end_bytes_, gran);
     if (active_classes_mask_ != 0 && decode_dev_bytes > dev_pool_.created_bytes()) {
-      const size_t dev_cap = dev_pool_.cap_bytes();
+      const size_t dev_cap = std::min(dev_pool_.cap_bytes(), plan_dev_cap);
       const size_t target = (dev_cap < std::numeric_limits<size_t>::max())
                                 ? std::min(decode_dev_bytes, dev_cap)
                                 : decode_dev_bytes;
@@ -2115,7 +2120,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         }
         size_t phase0_ceiling_hint = next_decode_pool_end;
         size_t phase0_soft_cap = std::numeric_limits<size_t>::max();
-        if (phase0_pool_ceiling < std::numeric_limits<size_t>::max()) {
+        if (eff_phase0_ceiling < std::numeric_limits<size_t>::max()) {
           size_t fixed_dev = 0;
           std::unordered_map<int, std::vector<uint8_t>> fg;
           for (const auto& sp : next_fixed_resident) {
@@ -2132,7 +2137,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             }
           }
           const size_t avail_arena =
-              phase0_pool_ceiling > fixed_dev ? ((phase0_pool_ceiling - fixed_dev) / gran) * gran : 0;
+              eff_phase0_ceiling > fixed_dev ? ((eff_phase0_ceiling - fixed_dev) / gran) * gran : 0;
           if (avail_arena >= needed_arena_bytes) {
             phase0_ceiling_hint = std::min(phase0_ceiling_hint, avail_arena);
             phase0_soft_cap = avail_arena;
@@ -2325,7 +2330,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     // carried prefill buffers outside the paged pool) against the FULL simulated non-arena peak across steps
     // (including pull_before_first and per-step lent/KV allocations), so wide prefill trims the high-zone tail cleanly.
     const size_t dev_cap = dev_pool_.cap_bytes();
-    const size_t eff_dev_cap = (plan->phase == 0u) ? std::min(dev_cap, phase0_pool_ceiling) : dev_cap;
+    const size_t eff_dev_cap =
+        (plan->phase == 0u) ? std::min(dev_cap, eff_phase0_ceiling) : std::min(dev_cap, plan_dev_cap);
     size_t peak_non_arena_dev = 0;
     auto consider_peak = [&](int step, size_t ws_bytes) {
       const size_t total = cur_dev_bytes + ws_bytes;
@@ -2723,14 +2729,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     const bool has_pinned_promote = !wave_promote.empty();
     std::vector<PoolWaveEvict> wave_evict;
     std::vector<PoolD2dReloc> d2d_reloc;
-
-    // Before retiring any resident persistent object (fixed-VA OR pool-resident, e.g. decode KV/ShortConv when
-    // switching back to a continuation prefill pass with pos_begin > 0, or while another live session owns the paged
-    // KV slots), save ranges back to pinned host backing so tokens written on-device during decode or loaded via
-    // snapshot_load survive. Fresh single-session prefill passes (pos_begin == 0, preserve_resident_kv == false)
-    // emit zero KV/ShortConv pulls, so this copies 0 bytes on fresh prompts.
+    std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> incoming_pulls;
     {
-      std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> incoming_pulls;
       auto record_pulls = [&](const std::vector<StepPiece>& ps) {
         for (const auto& p : ps) {
           if (p.bytes > 0 && p.object >= 0) incoming_pulls[p.object].push_back({p.offset, p.offset + p.bytes});
@@ -2738,6 +2738,27 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       };
       record_pulls(next_lists.pull_before_first);
       for (const auto& st : next_lists.steps) record_pulls(st.pull_for_next);
+    }
+    bool has_stepc_pinned_release = false;
+    for (const auto& sp : planned_resident_holds) {
+      if (sp.object < 0 || sp.bytes == 0) continue;
+      const auto& srec = table_.get(sp.object);
+      if (is_weight_class(srec.kind) && srec.release_host_on_move && !srec.external_host &&
+          srec.host_tier == HostTier::pinned && srec.has_host_backing()) {
+        has_stepc_pinned_release = true;
+        break;
+      }
+    }
+    auto is_streamed_pinned_retire = [&](int tid, const ObjectRecord& rec) -> bool {
+      return plan->phase == 0u && incoming_pulls.count(tid) != 0 && rec.planned_host_pageable == 0;
+    };
+
+    // Before retiring any resident persistent object (fixed-VA OR pool-resident, e.g. decode KV/ShortConv when
+    // switching back to a continuation prefill pass with pos_begin > 0, or while another live session owns the paged
+    // KV slots), save ranges back to pinned host backing so tokens written on-device during decode or loaded via
+    // snapshot_load survive. Fresh single-session prefill passes (pos_begin == 0, preserve_resident_kv == false)
+    // emit zero KV/ShortConv pulls, so this copies 0 bytes on fresh prompts.
+    {
 
       // Before allocating pinned host backing for KV/state demoted from GPU to host_read in decode,
       // release prefill-only host scratch arena (and stage ring / idle pool when pinned host KV is needed).
@@ -2793,38 +2814,50 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         std::vector<std::pair<int, size_t>> pinned_batch;
         std::vector<std::pair<int, size_t>> pageable_batch;
         const size_t est_pinned_base = active_host_lent_bytes();
+        const size_t free_backed = table_.pinned_arena_free_backed_bytes();
         size_t batch_pinned_raw = 0;
-        for (const auto& old : retired_from_residency) {
-          if (old.offset != 0 || old.bytes == 0) continue;
-          const ObjectRecord& rec = table_.get(old.object);
-          if (rec.kind != ObjectClass::expert_group || rec.has_host_copy() || rec.external_host ||
-              rec.has_host_backing() || rec.tier_arena_ptr)
-            continue;
-          if (!table_.device_range_resident_or_bound(old.object, 0, old.bytes)) continue;
-          const bool demoting_to_host_read = (next_host_read_tids.count(old.object) != 0);
-          HostTier t =
-              demoting_to_host_read
-                  ? (rec.planned_host_pageable == 1 ? HostTier::pageable : HostTier::pinned)
-                  : (rec.planned_host_pageable == 1
-                         ? HostTier::pageable
-                         : (rec.planned_host_pageable == 0 ? HostTier::pinned
-                                                           : (rec.host_pageable ? HostTier::pageable : HostTier::pinned)));
-          if (can_use_arena_inplace && has_pinned_promote && t == HostTier::pinned) {
-            const auto pit = prev_pool_by_tid.find(old.object);
-            if (pit != prev_pool_by_tid.end() && old.bytes <= pit->second.bytes) continue;  // deferred to wave_evict
+        // Pass 0 allocates pinned slots for phase=0 streamed weights whose StepLists require pinned backing (no
+        // stage ops exist for them); pass 1 handles all remaining retiring experts (e.g. decode host_read).
+        for (int pass = 0; pass < 2; ++pass) {
+          for (const auto& old : retired_from_residency) {
+            if (old.offset != 0 || old.bytes == 0) continue;
+            const ObjectRecord& rec = table_.get(old.object);
+            if (rec.kind != ObjectClass::expert_group || rec.has_host_copy() || rec.external_host ||
+                rec.has_host_backing() || rec.tier_arena_ptr)
+              continue;
+            if (!table_.device_range_resident_or_bound(old.object, 0, old.bytes)) continue;
+            const bool streamed_pin = is_streamed_pinned_retire(old.object, rec);
+            if ((pass == 0) != streamed_pin) continue;
+            const bool demoting_to_host_read = (next_host_read_tids.count(old.object) != 0);
+            HostTier t =
+                demoting_to_host_read
+                    ? (rec.planned_host_pageable == 1 ? HostTier::pageable : HostTier::pinned)
+                    : (rec.planned_host_pageable == 1
+                           ? HostTier::pageable
+                           : (rec.planned_host_pageable == 0 ? HostTier::pinned
+                                                             : (rec.host_pageable ? HostTier::pageable : HostTier::pinned)));
+            if (can_use_arena_inplace && has_pinned_promote && t == HostTier::pinned) {
+              const auto pit = prev_pool_by_tid.find(old.object);
+              if (pit != prev_pool_by_tid.end() && old.bytes <= pit->second.bytes) continue;  // deferred to wave_evict
+            }
+            const size_t aligned = vmm::round_up(std::max<size_t>(rec.logical_bytes, old.bytes), size_t(256));
+            const size_t next_raw = batch_pinned_raw + aligned;
+            const size_t net_new = next_raw > free_backed ? (next_raw - free_backed) : 0;
+            // Never silently downgrade a phase=0 streamed planned-pinned weight to pageable when Step C has no
+            // incoming pinned releases to promote it back (its StepLists has no stage ops; bind_weights would throw).
+            const bool may_spill_pageable = !streamed_pin || has_stepc_pinned_release;
+            if (t == HostTier::pinned && may_spill_pageable && eff_host_cap < std::numeric_limits<size_t>::max() &&
+                est_pinned_base + vmm::round_up(net_new, gran) > eff_host_cap) {
+              t = HostTier::pageable;
+            }
+            if (t == HostTier::pinned) {
+              pinned_batch.emplace_back(old.object, old.bytes);
+              batch_pinned_raw = next_raw;
+            } else {
+              pageable_batch.emplace_back(old.object, old.bytes);
+            }
+            batched_retire_tier[old.object] = t;
           }
-          const size_t aligned = vmm::round_up(std::max<size_t>(rec.logical_bytes, old.bytes), size_t(256));
-          if (t == HostTier::pinned && eff_host_cap < std::numeric_limits<size_t>::max() &&
-              est_pinned_base + vmm::round_up(batch_pinned_raw + aligned, gran) > eff_host_cap) {
-            t = HostTier::pageable;
-          }
-          if (t == HostTier::pinned) {
-            pinned_batch.emplace_back(old.object, old.bytes);
-            batch_pinned_raw += aligned;
-          } else {
-            pageable_batch.emplace_back(old.object, old.bytes);
-          }
-          batched_retire_tier[old.object] = t;
         }
         if (pinned_batch.size() > 1) {
           table_.ensure_host_backing_batch(pinned_batch, HostTier::pinned, &load_vmm_stats_);
@@ -2877,9 +2910,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         // Zero-spike single-copy seesaw: when host_pool_ is tight during Step A (before Step C releases incoming
         // resident weights' pinned granules), land retiring single-copy weights in PageablePool first; Step C will
         // retier any planned-pinned host_read weights into the exact pinned granules freed by incoming H2D moves.
-        if (single_copy_weight && !rec.has_host_backing() && target_tier == HostTier::pinned &&
+        const bool may_spill_unbatched = !is_streamed_pinned_retire(old.object, rec) || has_stepc_pinned_release;
+        const size_t unbatched_free_backed = table_.pinned_arena_free_backed_bytes();
+        const size_t unbatched_net = old.bytes > unbatched_free_backed ? (old.bytes - unbatched_free_backed) : 0;
+        if (single_copy_weight && !rec.has_host_backing() && target_tier == HostTier::pinned && may_spill_unbatched &&
             eff_host_cap < std::numeric_limits<size_t>::max() &&
-            active_host_lent_bytes() + vmm::round_up(old.bytes, gran) > eff_host_cap) {
+            active_host_lent_bytes() + vmm::round_up(unbatched_net, gran) > eff_host_cap) {
           target_tier = HostTier::pageable;
         }
         // A fixed-VA demand-paged KV/recurrent object's granules hold every token decode rounds wrote inside those
@@ -3345,9 +3381,13 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             bool any_d2h = false;
             for (const auto& ev : cur_evicts) {
               HostTier dst_tier = HostTier::pinned;
+              const auto& erec = table_.get(ev.tid);
+              const bool may_spill_wave = !is_streamed_pinned_retire(ev.tid, erec) || has_stepc_pinned_release;
               const size_t wave_host_cap = std::min(host_pool_.cap_bytes(), live_pinned_ceiling);
-              if (wave_host_cap < std::numeric_limits<size_t>::max() &&
-                  active_host_lent_bytes() + vmm::round_up(ev.bytes, gran) > wave_host_cap) {
+              const size_t wave_free_backed = table_.pinned_arena_free_backed_bytes();
+              const size_t wave_net = ev.bytes > wave_free_backed ? (ev.bytes - wave_free_backed) : 0;
+              if (may_spill_wave && wave_host_cap < std::numeric_limits<size_t>::max() &&
+                  active_host_lent_bytes() + vmm::round_up(wave_net, gran) > wave_host_cap) {
                 dst_tier = HostTier::pageable;
               }
               table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, dst_tier, &load_vmm_stats_);
@@ -3856,22 +3896,44 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             table_.retier_host_backing_batch(demote_ids, HostTier::pageable, &load_vmm_stats_, batch_copy);
           }
           std::vector<int> promote_ids;
-          const size_t eff_promote_cap = std::min(host_pool_.cap_bytes(), live_pinned_ceiling);
+          std::unordered_set<int> seen_promote;
+          const size_t hard_promote_cap = host_pool_.cap_bytes();
+          const size_t eff_promote_cap = std::min(hard_promote_cap, live_pinned_ceiling);
           const size_t promote_base_lent = active_host_lent_bytes();
+          const size_t promote_free_backed = table_.pinned_arena_free_backed_bytes();
           size_t promote_raw = 0;
-          for (int tid : host_read_tids_) {
-            if (cur_res_tids.count(tid) != 0) continue;
+          auto consider_promote = [&](int tid, bool required_streamed_pinned) {
+            if (tid < 0 || !seen_promote.insert(tid).second) return;
+            if (cur_res_tids.count(tid) != 0) return;
             const auto& rec = table_.get(tid);
-            if (!is_weight_class(rec.kind) || rec.external_host) continue;
+            if (!is_weight_class(rec.kind) || rec.external_host) return;
             if (rec.host_tier == HostTier::pageable && rec.planned_host_pageable == 0) {
               const size_t aligned = vmm::round_up(rec.logical_bytes, size_t(256));
-              if (rec.kind == ObjectClass::expert_group && eff_promote_cap < std::numeric_limits<size_t>::max() &&
-                  promote_base_lent + vmm::round_up(promote_raw + aligned, gran) > eff_promote_cap) {
-                continue;
+              const size_t next_raw = promote_raw + aligned;
+              const size_t net_new = next_raw > promote_free_backed ? (next_raw - promote_free_backed) : 0;
+              const size_t cap = required_streamed_pinned ? hard_promote_cap : eff_promote_cap;
+              if (rec.kind == ObjectClass::expert_group && cap < std::numeric_limits<size_t>::max() &&
+                  promote_base_lent + vmm::round_up(net_new, gran) > cap) {
+                return;
               }
-              promote_raw += aligned;
+              promote_raw = next_raw;
               promote_ids.push_back(tid);
             }
+          };
+          // Restore any phase=0 streamed planned-pinned weights that Step A temporarily spilled to PageablePool
+          // FIRST so their backing matches StepLists (no stage ops) before optional host_read promotions.
+          if (plan->phase == 0u) {
+            for (const auto& p : lists_.pull_before_first) {
+              if (p.bytes > 0) consider_promote(p.object, /*required_streamed_pinned=*/true);
+            }
+            for (const auto& st : lists_.steps) {
+              for (const auto& p : st.pull_for_next) {
+                if (p.bytes > 0) consider_promote(p.object, /*required_streamed_pinned=*/true);
+              }
+            }
+          }
+          for (int tid : host_read_tids_) {
+            consider_promote(tid, /*required_streamed_pinned=*/false);
           }
           if (!promote_ids.empty()) {
             table_.retier_host_backing_batch(promote_ids, HostTier::pinned, &load_vmm_stats_, batch_copy);
@@ -4044,6 +4106,27 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       } catch (...) {
       }
       throw;
+    }
+  }
+  fill_live_host_pageable(plan);
+}
+
+void PagedRuntime::fill_live_host_pageable(const flyx_resource_plan* plan) const {
+  if (!plan || !plan->out_object_host_pageable || !plan->objects || plan->n_objects == 0) return;
+  for (uint32_t i = 0; i < plan->n_objects; ++i) {
+    const flyx_res_object& fo = plan->objects[i];
+    const uint64_t key = fo.key ? fo.key : fallback_key(fo);
+    const auto it = key_to_id_.find(key);
+    if (it == key_to_id_.end()) {
+      plan->out_object_host_pageable[i] = 2u;
+      continue;
+    }
+    const ObjectRecord& rec = table_.get(it->second);
+    if (!rec.has_host_backing()) {
+      plan->out_object_host_pageable[i] = 2u;
+    } else {
+      const bool is_pg = rec.external_host ? rec.host_pageable : (rec.host_tier == HostTier::pageable);
+      plan->out_object_host_pageable[i] = is_pg ? 1u : 0u;
     }
   }
 }

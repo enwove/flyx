@@ -148,7 +148,9 @@ extern "C" {
 /* ABI 118: optional per-layer cold expert costs for post-routing work assignment. */
 /* ABI 119: flyx_load_estimate::strata_copy (the former wide_prefill_pad): whether FLYX_KV_AUTO keeps a low-bit copy
  * for the model, so a quote made before the open places the switch the open will. */
-#define FLYX_BACKEND_ABI_VERSION 119u
+/* ABI 120: flyx_resource_plan::device_budget_bytes (core's live VRAM ceiling for shared-pool retention) and
+ * out_object_host_pageable (post-publish live host backing tier per object: 0 = pinned, 1 = pageable, 2 = none). */
+#define FLYX_BACKEND_ABI_VERSION 120u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2380,6 +2382,9 @@ typedef struct {
   uint64_t session_id; /* session whose mutable objects this publication may replace */
   const flyx_cold_split* cold_splits; /* ABI 118: indexed by physical layer, borrowed during set_resource_plan */
   uint32_t n_cold_splits;
+  uint32_t pad_abi120;
+  uint64_t device_budget_bytes;       /* ABI 120: 0 = unspecified; >0 = core's live device VRAM ceiling for this publication */
+  uint8_t* out_object_host_pageable;  /* ABI 120: optional (length n_objects); post-publish live host backing tier: 0 = pinned, 1 = pageable, 2 = no host backing */
 } flyx_resource_plan;
 
 /* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */

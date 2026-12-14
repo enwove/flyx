@@ -7212,6 +7212,144 @@ static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
   rt.load_plan(nullptr);
 }
 
+// ABI 120 regressions:
+//   1) flyx_resource_plan::device_budget_bytes clamps phase=0 shared-pool high-zone retention so load/prefill
+//      never overshoots core's VRAM budget (e.g. --vram-reserve 1.5);
+//   2) ObjectTable::ensure_host_backing_batch reuses fragmented free_spans in existing pinned_arena_ segments
+//      instead of leaking a fresh segment across decode -> prefill retirement waves;
+//   3) PagedRuntime::load_plan reports exact post-publish live host tiers via out_object_host_pageable (0=pinned,
+//      1=pageable, 2=no host backing).
+void test_abi120_device_budget_and_live_host_tier_feedback() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+  using namespace flyx::interfaces;
+
+  // Build 6 expert_group objects of 1.5 * g bytes (non-granule-aligned like Qwen4 1.69 MiB experts) so releasing
+  // alternating objects leaves fragmented free_spans inside seg 0 while neighbors keep granules alive.
+  const size_t obj_b = g + g / 2;
+  ResourceManifest m;
+  for (int i = 0; i < 6; ++i) {
+    ResourceObject o;
+    o.name = "L0_eg" + std::to_string(i);
+    o.kind = ObjectKind::expert_group;
+    o.owner = {OwnerKind::layer, 0};
+    o.part = i;
+    o.expert_first = uint32_t(i);
+    o.expert_count = 1;
+    o.bytes = obj_b;
+    m.add_object(std::move(o));
+  }
+  ResourceStep st;
+  st.kind = StepKind::layer;
+  st.name = "L0";
+  st.visit = 0;
+  st.physical_layer = 0;
+  st.rows = 16;
+  for (int i = 0; i < 6; ++i) st.uses.push_back({i, 0, obj_b, Access::read, 0, 0, 0, 0});
+  m.steps.push_back(std::move(st));
+  m.visits = 1;
+
+  // Phase 2 VA reservation (shared pool enabled).
+  flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
+  const auto wr_load = flyx::plan::walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  ManifestRequest req_load;
+  req_load.phase = ManifestPhase::prefill;
+  req_load.rows = 16;
+  req_load.pass_rows = 16;
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_load, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+
+  std::vector<int> tids(6, -1);
+  for (int i = 0; i < 6; ++i) {
+    tids[size_t(i)] = rt.find_object_by_key(flat_load.objects[size_t(i)].key);
+    EXPECT(tids[size_t(i)] >= 0);
+  }
+
+  // Test 2: ensure_host_backing_batch packs all 6 in pinned seg 0, releases alternating (0, 2, 4), verifies
+  // pinned_arena_free_backed_bytes() > 0, then re-allocates (0, 2, 4) into seg 0 without growing host_pool_.
+  std::vector<std::pair<int, size_t>> all_six;
+  for (int i = 0; i < 6; ++i) all_six.push_back({tids[size_t(i)], obj_b});
+  rt.objects().ensure_host_backing_batch(all_six, HostTier::pinned);
+  const size_t initial_lent = rt.host_pool().lent_bytes();
+  EXPECT(initial_lent == vmm::round_up(6 * obj_b, g));
+
+  rt.objects().release_host_backing(tids[0]);
+  rt.objects().release_host_backing(tids[2]);
+  rt.objects().release_host_backing(tids[4]);
+  EXPECT(rt.objects().pinned_arena_free_backed_bytes() > 0);
+
+  std::vector<std::pair<int, size_t>> alt_three = {{tids[0], obj_b}, {tids[2], obj_b}, {tids[4], obj_b}};
+  rt.objects().ensure_host_backing_batch(alt_three, HostTier::pinned);
+  EXPECT(rt.host_pool().lent_bytes() == initial_lent);  // reused seg 0 backed free_spans with zero new granules!
+
+  // Put tids[5] in pageable RAM and leave tids[0] hostless (single_copy resident) to verify ABI 120 reporting.
+  rt.objects().retier_host_backing(tids[5], HostTier::pageable);
+  rt.objects().release_host_backing(tids[0]);
+
+  // Test 1: Phase 4 decode seed has all 6 objects resident (~9 * g pool). Phase 0 prefill only needs 2 * g
+  // (tids[0] resident + 0 streamed arena for non-resident? Here keep tids[0] resident and stream tids[1] in 2 * g)
+  // with device_budget_bytes = 4 * g -> shared pool MUST clamp to <= 4 * g instead of retaining all 9 * g!
+  flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
+  for (int i = 0; i < 6; ++i) wp_dec.keep[size_t(i)] = flyx::plan::Keep::resident;
+  const auto wr_dec = flyx::plan::walk(m, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  flat_dec.mutable_c_plan()->phase = 4u;
+  rt.load_plan(flat_dec.c_plan());
+
+  // Phase 0 plan: tids[0] single_copy resident, tids[1..4] pinned streamed, tids[5] pageable streamed;
+  // single-step uses only tids[0] and tids[1] in stream arena, with device_budget_bytes = 5 * g (< 9 * g decode).
+  ResourceManifest m_pf;
+  m_pf.objects = m.objects;
+  ResourceStep spf;
+  spf.kind = StepKind::layer;
+  spf.name = "L0";
+  spf.visit = 0;
+  spf.physical_layer = 0;
+  spf.rows = 16;
+  spf.uses.push_back({0, 0, obj_b, Access::read, 0, 0, 0, 0});
+  spf.uses.push_back({1, 0, obj_b, Access::read, 0, 0, 0, 0});
+  m_pf.steps.push_back(std::move(spf));
+  m_pf.visits = 1;
+
+  flyx::plan::WalkPlan wp_pf = flyx::plan::floor_plan(m_pf);
+  wp_pf.keep[0] = flyx::plan::Keep::resident;
+  wp_pf.ownership.assign(6, flyx::plan::OwnershipPolicy::keep_host_for_streaming);
+  wp_pf.ownership[0] = flyx::plan::OwnershipPolicy::single_copy;
+  wp_pf.host_pageable.assign(6, 0);
+  wp_pf.host_pageable[5] = 1;
+  flyx::plan::WalkOptions wopt;
+  wopt.held_granule_bytes = g;
+  wopt.pack_resident_weights_in_pool = true;
+  const auto wr_pf = flyx::plan::walk(m_pf, wp_pf, wopt);
+  EXPECT(wr_pf.valid);
+  flyx::plan::StreamArenaOptions aopt;
+  aopt.object_kind_mask = kAllObjectClasses;
+  aopt.include_workspace = true;
+  aopt.compute_legacy_vmm = false;
+  const auto arena_pf = flyx::plan::plan_stream_arena(m_pf, wp_pf, wr_pf, aopt);
+  EXPECT(arena_pf.valid);
+  auto flat_pf = flyx::plan::flatten_resource_plan(m_pf, wr_pf, req_load, 0, nullptr, &wp_pf, &arena_pf);
+  std::vector<uint8_t> live_tiers(flat_pf.objects.size(), uint8_t(0xFFu));
+  flat_pf.mutable_c_plan()->device_budget_bytes = 5 * g;
+  flat_pf.mutable_c_plan()->out_object_host_pageable = live_tiers.data();
+  rt.load_plan(flat_pf.c_plan());
+
+  // Device mappings must stay within device_budget_bytes (5 * g), NOT expand to 9 * g decode pool.
+  EXPECT(rt.objects().total_mapped_device_bytes() <= 5 * g);
+  // Test 3: out_object_host_pageable reports 2 (no host backing) for single_copy tids[0], 0 (pinned) for
+  // tids[1..4], and 1 (pageable) for tids[5].
+  EXPECT(live_tiers[0] == 2u);
+  EXPECT(live_tiers[1] == 0u && live_tiers[2] == 0u && live_tiers[3] == 0u && live_tiers[4] == 0u);
+  EXPECT(live_tiers[5] == 1u);
+  rt.load_plan(nullptr);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -7305,6 +7443,8 @@ int main() {
   run("test_fixed_va_retire_clears_runtime_populated", test_fixed_va_retire_clears_runtime_populated);
   run("test_tight_host_peak_caps_stage_ring_and_trims_idle_pool",
       test_tight_host_peak_caps_stage_ring_and_trims_idle_pool);
+  run("test_abi120_device_budget_and_live_host_tier_feedback",
+      test_abi120_device_budget_and_live_host_tier_feedback);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

@@ -350,7 +350,8 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
 }
 
 bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
-                                      const plan::WalkResult& peaks, PreparedExecution* out) {
+                                      const plan::WalkResult& peaks, PreparedExecution* out,
+                                      uint64_t* out_device_budget) {
   // No live budgets supplied (a mock, or a backend without memory facts): unchecked, and budget_checked says so.
   if (!req.budget_for_shape) return true;
   const std::optional<plan::PrefillBudgets> b = req.budget_for_shape(shape);
@@ -361,6 +362,7 @@ bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::Ha
     return false;
   }
   out->budget_checked = true;
+  if (out_device_budget) *out_device_budget = b->device_bytes;
   // The budgets count what the bound plan holds (paged pool, pinned and host slabs) as usable, so the whole peak of the
   // walk to bind (or the one already bound, on the fast path) is compared once: nothing it holds is charged twice.
   if (fits(peaks, *b)) return true;
@@ -570,7 +572,9 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // Check the walk about to be bound against this pass's live budgets (they move with other sessions), whoever chose
   // it: a cached, reused, projected or re-tiered walk alike, and the planner's own too (its verdict excuses nothing).
   // A seed moves nothing.
-  if (!req.seed_only && entry->recheck_peaks && !check_live_budget(req, entry->pass_shape, entry->peaks, &out)) {
+  uint64_t live_device_budget = 0;
+  if (!req.seed_only && entry->recheck_peaks &&
+      !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget)) {
     return out;
   }
 
@@ -605,6 +609,19 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   flyx_resource_plan cplan = *entry->flat.c_plan();
   cplan.session_id = mr.session_id;
   cplan.out_active_classes_mask = &out_mask;
+  uint64_t dev_budget = live_device_budget;
+  if (req.device_budget_ceiling_bytes > 0) {
+    dev_budget = (dev_budget > 0) ? std::min(dev_budget, req.device_budget_ceiling_bytes)
+                                  : req.device_budget_ceiling_bytes;
+  }
+  cplan.device_budget_bytes = dev_budget;
+  std::vector<uint8_t> live_host_pageable;
+  if (!req.seed_only && cplan.n_objects > 0) {
+    live_host_pageable.assign(cplan.n_objects, uint8_t(0xFFu));
+    cplan.out_object_host_pageable = live_host_pageable.data();
+  } else {
+    cplan.out_object_host_pageable = nullptr;
+  }
   if (req.seed_only) cplan.phase = 4u;
 
   struct InvalidateUnlessCommitted {
@@ -619,6 +636,37 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     const char* berr = req.api->last_error ? req.api->last_error() : "set_resource_plan failed";
     out.error = std::string("PlanAllocator::prepare set_resource_plan failed: ") + (berr ? berr : "unknown error");
     return out;
+  }
+
+  // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)
+  // whenever the backend reports them (mock backends leave sentinel 0xFF and keep intent-based updates above).
+  if (!req.seed_only && !live_host_pageable.empty()) {
+    bool reported_any = false;
+    for (uint8_t v : live_host_pageable) {
+      if (v != uint8_t(0xFFu)) {
+        reported_any = true;
+        break;
+      }
+    }
+    if (reported_any) {
+      next_pinned = session_pinned_keys_;
+      next_pageable = host_pageable_keys_;
+      for (uint32_t i = 0; i < cplan.n_objects; ++i) {
+        const uint8_t live = live_host_pageable[i];
+        if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
+        const flyx_res_object& fo = entry->flat.objects[i];
+        if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
+        const uint64_t k = fo.key;
+        if (live == 1u) {
+          next_pinned.erase(k);
+          if (has_fixed_host_tiers_) next_pageable.insert(k);
+        } else {
+          if (has_fixed_host_tiers_) next_pageable.erase(k);
+          if (fo.keep == FLYX_RES_KEEP_HOST_READ) next_pinned.insert(k);
+        }
+      }
+      inputs_changed = (next_pinned != session_pinned_keys_) || (next_pageable != host_pageable_keys_);
+    }
   }
 
   // Commit (no allocation below).
