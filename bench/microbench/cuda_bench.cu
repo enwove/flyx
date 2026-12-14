@@ -3,6 +3,8 @@
 //
 //   cuda_bench gemm        weight bandwidth of each GEMM path by row count
 //   cuda_bench inkling     Inkling-2-Mini NVFP4's prompt-pass ops over 1..32768 rows (inkling_prefill.cu)
+//   cuda_bench qwen4       Qwen4-35B-A3B NVFP4's Q8_0 prefill projections, HC decode kernels, 256-expert router
+//                          (qwen4_bench.cu)
 //   cuda_bench skinny      every compiled skinny configuration, per shape and row count
 //   cuda_bench fp4         the same for NVFP4 weights
 //   cuda_bench tune [FAMILIES] [FILE...]  measure every family, print this GPU's tuning table (TOML; tune.cu)
@@ -91,6 +93,7 @@ using namespace flyx::cuda;
 using namespace flyx::bench;
 
 int bench_inkling(int argc, char** argv, const KernelOptions& base);  // inkling_prefill.cu
+int bench_qwen4(int argc, char** argv, const KernelOptions& base);    // qwen4_bench.cu
 
 namespace flyx::bench {
 Scratch g_bench_scratch;
@@ -3793,6 +3796,7 @@ int main(int argc, char** argv) {
   }
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
   if (what == "inkling") return bench_inkling(argc, argv, g_bench_opts);  // its own buffers, for passes to 32K rows
+  if (what == "qwen4") return bench_qwen4(argc, argv, g_bench_opts);      // the same
   {
     void* mem = nullptr;
     // K up to Gemma 4 31B's MLP down projection (21504; Qwen3.8-27B's is 17408).
@@ -3838,7 +3842,8 @@ int main(int argc, char** argv) {
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
     std::printf("usage: cuda_bench "
-                "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|w12|place|pick|dots|"
+                "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|w12|place|pick|"
+                "dots|"
                 "blocks|q8runs|rounds|"
                 "round|moe|moepf|cold_dot|moe_pass|route|moe_prefill|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;
