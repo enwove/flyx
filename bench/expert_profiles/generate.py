@@ -141,9 +141,12 @@ def main():
         def environment(root):
             return dict(os.environ, FLYX_BACKEND_OPTIONS="", XDG_CACHE_HOME=str(root), LOCALAPPDATA=str(root))
 
-        probe = subprocess.run([*cmd, "--limit", "1", "-n", "1", "--backend-opt", "profile=1"],
-                               env=environment(work / "probe"), check=True, stderr=subprocess.PIPE,
-                               text=True, encoding="utf-8", errors="replace")
+        try:
+            probe = subprocess.run([*cmd, "--limit", "1", "-n", "1", "--backend-opt", "profile=1"],
+                                   env=environment(work / "probe"), check=True, stderr=subprocess.PIPE,
+                                   text=True, encoding="utf-8", errors="replace")
+        except subprocess.CalledProcessError as exc:
+            parser.error(f"router probe failed (exit {exc.returncode})\n{exc.stderr}")
         cache = work / "training"
         subprocess.run([*cmd, "-n", "128"], env=environment(cache), check=True)
         profiles = list((cache / "flyx" / "expert_profiles").glob("v2-*.bin"))

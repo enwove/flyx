@@ -1,6 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """Exercise the benchmark input paths without a model, server or persistent cache."""
 
+import io
 import sys
 import tempfile
 import unittest
@@ -26,6 +27,17 @@ class BenchInputs(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     at_once.main()
                 self.assertEqual(run.call_count, 2)
+
+    def test_profile_probe_error(self):
+        args = ["generate", "--flyx", "flyx", "--model", "model", "--drafter", "drafter", "--output", "unused"]
+        failure = generate.subprocess.CalledProcessError(1, "flyx", stderr="cannot open drafter")
+        with (patch.object(sys, "argv", args), patch.object(sys, "stderr", new_callable=io.StringIO) as log,
+              patch.object(generate, "file_hash", side_effect=[generate.MODEL_SHA, generate.DRAFT_SHA]),
+              patch.object(generate.subprocess, "run", side_effect=failure) as run):
+            with self.assertRaises(SystemExit):
+                generate.main()
+            run.assert_called_once()
+            self.assertIn("cannot open drafter", log.getvalue())
 
     def test_profile_collection(self):
         roots = []
