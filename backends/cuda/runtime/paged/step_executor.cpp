@@ -869,7 +869,7 @@ bool StepExecutor::host_range_valid_or_pending_wb(int object, size_t offset, siz
   if (!rec.host_ptr()) return false;
   if (offset > rec.va_bytes || bytes > rec.va_bytes - offset) return false;
   if (rec.external_host && rec.external_host_bytes > 0 && offset + bytes > rec.external_host_bytes) return false;
-  if (rec.host_arena_ptr && offset + bytes > rec.host_arena_bytes) return false;
+  if (rec.host_span_ptr && offset + bytes > rec.host_span.bytes) return false;
 
   // Check whether [offset, offset + bytes) is covered by the union of already-committed host_valid ranges and
   // already-enqueued D2H write-backs on copy_stream_ (CUDA's FIFO copy_stream_ orders the pending D2H strictly
@@ -2034,7 +2034,9 @@ void StepExecutor::end_step(size_t step_index) {
       for (const auto& p : step.release_host) {
         if (p.bytes == 0) continue;
         const auto& rec = table_.get(p.object);
-        if (!rec.external_host && !rec.is_host_arena_backed()) unmap_hrel.push_back(p);
+        if (!rec.external_host && !(rec.is_transient_host_span() && rec.host_tier == HostTier::pinned)) {
+          unmap_hrel.push_back(p);
+        }
       }
       if (!unmap_hrel.empty()) {
         sync_and_commit_wb_for(unmap_hrel);

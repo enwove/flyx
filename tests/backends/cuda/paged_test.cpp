@@ -3469,7 +3469,7 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
   EXPECT(rt.stream_arena_live_bytes() == 0);
   EXPECT(rt.objects().get(tid_of(h2)).host_mapped_bytes == 0);
   EXPECT(rt.objects().get(tid_of(h2)).host_ptr() == nullptr);
-  EXPECT(rt.host_pool().lent_bytes() == rt.objects().host_scratch_arena_mapped_bytes());
+  EXPECT(rt.host_pool().lent_bytes() == rt.objects().pinned_span_mapped_bytes());
   EXPECT(res_state.paged_rows == nullptr);
   EXPECT(res_state.x_cur == h4_fixed);
 
@@ -3636,7 +3636,7 @@ void test_stream_arena_row_multislice_and_host_release_sync() {
   EXPECT(rt.stream_arena_live_bytes() == 0);
   EXPECT(rt.objects().get(rt.find_object_by_key(m.objects[size_t(h0)].key)).host_ptr() == nullptr);
   EXPECT(rt.objects().get(rt.find_object_by_key(m.objects[size_t(h1)].key)).host_ptr() == nullptr);
-  EXPECT(rt.host_pool().lent_bytes() == rt.objects().host_scratch_arena_mapped_bytes());  // h0/h1 scratch slices freed; arena stays pre-mapped
+  EXPECT(rt.host_pool().lent_bytes() == rt.objects().pinned_span_mapped_bytes());  // h0/h1 scratch slices freed; arena stays pre-mapped
   EXPECT(res[0].paged_rows == nullptr && res[1].paged_rows == nullptr);
 }
 
@@ -4490,7 +4490,7 @@ void test_m1_pageable_pool_and_packed_tier_arenas() {
     for (int e = 0; e < 8; ++e) {
       table.ensure_host_backing(exp_ids[size_t(e)], exp_bytes, HostTier::pinned);
       auto& rec = table.get(exp_ids[size_t(e)]);
-      EXPECT(rec.host_tier == HostTier::pinned && rec.is_tier_arena_backed());
+      EXPECT(rec.host_tier == HostTier::pinned && rec.is_host_span_backed());
       std::memset(rec.host_ptr(), int(0xA0 + e), exp_bytes);
       table.add_host_valid_range(exp_ids[size_t(e)], 0, exp_bytes);
     }
@@ -4527,7 +4527,7 @@ void test_m1_pageable_pool_and_packed_tier_arenas() {
     }
     table.clear_all_arena_bindings();
 
-    // Retier experts 0..3 pinned -> pageable and verify byte-exact copy + pinned granules reclaimed!
+    // Retier experts 0..3 pinned -> pageable and verify byte-exact copy + live pinned drops + explicit trim reclaims!
     const size_t pinned_before = host_pool.lent_bytes();
     for (int e = 0; e < 4; ++e) {
       table.retier_host_backing(exp_ids[size_t(e)], HostTier::pageable);
@@ -4536,6 +4536,8 @@ void test_m1_pageable_pool_and_packed_tier_arenas() {
       EXPECT(rec.host_range_valid(0, exp_bytes));
       EXPECT(rec.host_ptr()[0] == uint8_t(0xA0 + e) && rec.host_ptr()[exp_bytes - 1] == uint8_t(0xA0 + e));
     }
+    EXPECT(table.pinned_span_live_bytes() < pinned_before);
+    EXPECT(table.trim_host_span_pool(HostTier::pinned, 0) > 0);
     EXPECT(host_pool.lent_bytes() < pinned_before);
     EXPECT(pageable_pool.lent_bytes() == ((4 * exp_bytes + gran - 1) / gran) * gran);
 
@@ -4544,8 +4546,12 @@ void test_m1_pageable_pool_and_packed_tier_arenas() {
     EXPECT(table.get(exp_ids[0]).host_tier == HostTier::pinned);
     EXPECT(table.get(exp_ids[0]).host_ptr()[0] == 0xA0 && table.get(exp_ids[0]).host_ptr()[exp_bytes - 1] == 0xA0);
 
-    // Release all host backing and verify both pools return to 0 lent bytes.
+    // Release all host backing: live drops to 0 immediately; explicit trim returns every granule to pools.
     for (int id : exp_ids) table.release_host_backing(id);
+    EXPECT(table.pinned_span_live_bytes() == 0);
+    EXPECT(table.pageable_span_live_bytes() == 0);
+    (void)table.trim_host_span_pool(HostTier::pinned, 0);
+    (void)table.trim_host_span_pool(HostTier::pageable, 0);
     EXPECT(host_pool.lent_bytes() == 0);
     EXPECT(pageable_pool.lent_bytes() == 0);
     EXPECT(pageable_pool.created_bytes() == 0);
@@ -7047,7 +7053,7 @@ void test_abi120_device_budget_and_live_host_tier_feedback() {
   rt.objects().release_host_backing(tids[0]);
   rt.objects().release_host_backing(tids[2]);
   rt.objects().release_host_backing(tids[4]);
-  EXPECT(rt.objects().pinned_arena_free_backed_bytes() > 0);
+  EXPECT(rt.objects().pinned_span_free_bytes() > 0);
 
   std::vector<std::pair<int, size_t>> alt_three = {{tids[0], obj_b}, {tids[2], obj_b}, {tids[4], obj_b}};
   rt.objects().ensure_host_backing_batch(alt_three, HostTier::pinned);

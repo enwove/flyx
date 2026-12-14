@@ -681,7 +681,7 @@ void append_draft_active_spans(const KvBuf& kb, int64_t active_slots, std::vecto
 bool trim_host_outside_spans(ObjectTable& table, int tid, const std::vector<std::pair<size_t, size_t>>& keep_spans,
                              bool release_whole_if_unpinned, bool keep_pinned) {
   const ObjectRecord& rec = table.get(tid);
-  if (!rec.has_host_backing() || rec.external_host || rec.host_arena_ptr || rec.tier_arena_ptr) return false;
+  if (!rec.has_host_backing() || rec.external_host || rec.is_host_span_backed()) return false;
   if (release_whole_if_unpinned && !keep_pinned) {
     table.release_host_backing(tid);
     return true;
