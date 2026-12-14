@@ -1143,6 +1143,369 @@ void compact_batches(const std::filesystem::path& path) {
     }
   }
 }
+
+// plan_compact_slices' invariants for a batch `ids` cut at `ends` (slot ends): each row once, in the first slice that
+// uses it, a slice's rows ascending, every slot onto its row among its slice's and the earlier slices' rows.
+bool sliced_plan_holds(const std::vector<int32_t>& ids, const std::vector<size_t>& ends,
+                       const PackedRows::SlicedCompactPlan& plan) {
+  const size_t S = ends.size();
+  if (plan.slices() != S || plan.slice_offsets.front() != 0 || plan.slice_offsets.back() != plan.unique_ids.size() ||
+      plan.local_ids.size() != ids.size())
+    return false;
+  std::vector<int32_t> want = ids, got = plan.unique_ids;
+  std::sort(want.begin(), want.end());
+  want.erase(std::unique(want.begin(), want.end()), want.end());
+  std::sort(got.begin(), got.end());
+  if (got != want) return false;  // every row, once
+  std::vector<size_t> first_slice(want.size(), SIZE_MAX);
+  for (size_t s = 0, i = 0; s < S; ++s)
+    for (; i < ends[s]; ++i) {
+      const size_t r = size_t(std::lower_bound(want.begin(), want.end(), ids[i]) - want.begin());
+      first_slice[r] = std::min(first_slice[r], s);
+      const int32_t local = plan.local_ids[i];
+      if (local < 0 || size_t(local) >= plan.slice_offsets[s + 1] || plan.unique_ids[size_t(local)] != ids[i])
+        return false;  // the slot onto its row, among slices 0 .. s
+    }
+  for (size_t s = 0; s < S; ++s) {
+    const auto lo = plan.unique_ids.begin() + std::ptrdiff_t(plan.slice_offsets[s]);
+    const auto hi = plan.unique_ids.begin() + std::ptrdiff_t(plan.slice_offsets[s + 1]);
+    if (!std::is_sorted(lo, hi) || std::adjacent_find(lo, hi) != hi) return false;
+    for (auto it = lo; it != hi; ++it)
+      if (first_slice[size_t(std::lower_bound(want.begin(), want.end(), *it) - want.begin())] != s) return false;
+  }
+  return true;
+}
+
+// A table whose reads of pages outside `open_pages` wait until `opened` (a later slice's, held back while the first
+// is collected), counting every read.
+struct GateSource {
+  flyx::os::MappedFile mapping;
+  std::mutex mu;
+  std::condition_variable cv;
+  bool opened = false;
+  std::vector<uint64_t> open_pages;  // sorted page offsets read at once
+  std::atomic<size_t> reads{0};
+
+  bool wait_for(uint64_t at) {
+    reads.fetch_add(1);
+    if (std::binary_search(open_pages.begin(), open_pages.end(), at)) return true;
+    std::unique_lock<std::mutex> lk(mu);
+    return cv.wait_for(lk, std::chrono::seconds(30), [&] { return opened; });
+  }
+  void open() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      opened = true;
+    }
+    cv.notify_all();
+  }
+  static int read(const void* ctx, uint64_t at, void* dst, size_t n) {
+    auto& self = *const_cast<GateSource*>(static_cast<const GateSource*>(ctx));
+    if (!self.wait_for(at)) return -1;
+    return self.mapping.read_direct(at, dst, n) ? 0 : -1;
+  }
+  static int read_batch(const void* ctx, const flyx_page_read* reqs, size_t count) {
+    auto& self = *const_cast<GateSource*>(static_cast<const GateSource*>(ctx));
+    for (size_t i = 0; i < count; ++i)
+      for (uint64_t at = reqs[i].offset; at < reqs[i].offset + reqs[i].bytes; at += PackedRows::kPageSize)
+        if (!self.wait_for(at)) return -1;
+    std::vector<flyx::os::DirectFile::PageRead> page_reads(count);
+    for (size_t i = 0; i < count; ++i) page_reads[i] = {reqs[i].offset, reqs[i].dst, reqs[i].bytes};
+    return self.mapping.read_direct_batch(page_reads.data(), count) ? 0 : -1;
+  }
+};
+
+// plan_compact_slices and issue_unique_slices: a batch cut into slices (a layer-major pass's sub-passes), each row
+// read once, slice by slice, a slice's rows there once it and the slices before it are collected (collect_slices).
+void sliced_batches(const std::filesystem::path& path) {
+  constexpr size_t kStride = 96;  // 42 rows a page: rows of different slices share pages
+  constexpr int kRows = 20000;
+  std::vector<uint8_t> content(size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = uint8_t((i * 167 + 11) & 0xFF);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+  uint32_t rng = 0x1234ABCDu;
+  const auto next = [&rng] {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+  };
+  // 4 slices of a 6-head pass of 2,048 rows: the second empty; rows reused across slices (a range shared by all,
+  // rows first seen in slice 0 and used again in 1..3, rows anywhere in the table only past slice 0).
+  constexpr size_t kHeads = 6, kPassRows = 2048, n = kHeads * kPassRows;
+  const std::vector<size_t> ends = {kHeads * 512, kHeads * 512, kHeads * 1536, n};
+  std::vector<int32_t> ids(n);
+  for (size_t i = 0; i < n; ++i) {
+    const uint32_t r = next();
+    ids[i] = r % 4 == 0                    ? int32_t(r % 300u)
+             : r % 4 == 1 && i >= ends[0] ? int32_t(r % uint32_t(kRows))
+                                           : int32_t(5000 + i % 7000);
+  }
+
+  BatchSource src;  // for the table view's geometry and mapped data
+  std::string err;
+  if (!src.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+  flyx_tensor_view table{};
+  table.file = &src;
+  table.read_at = BatchSource::read;
+  table.data = src.mapping.data();
+  table.ndim = 2;
+  table.shape[0] = kRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = content.size();
+  const auto row_of = [&](size_t id) { return content.data() + id * kStride; };
+
+  {  // the plan
+    PackedRows store(table, FLYX_PLE_DISK, 0, 0);
+    const auto plan = store.plan_compact_slices(ids.data(), n, ends.data(), ends.size());
+    check(sliced_plan_holds(ids, ends, plan), "plan_compact_slices: each row once, in its first slice, ascending");
+    check(plan.slice_offsets[1] == plan.slice_offsets[2], "an empty slice holds no row");
+    check(plan.stride == kStride && plan.unique_bytes() == plan.unique_ids.size() * kStride,
+          "a sliced plan's stride is the table's");
+    const auto whole = store.plan_compact(ids.data(), n);
+    check(plan.unique_ids.size() == whole.unique_ids.size(), "slicing reads no row twice: as many rows as one batch");
+    const size_t all = n;
+    const auto one = store.plan_compact_slices(ids.data(), n, &all, 1);
+    check(one.unique_ids == whole.unique_ids && one.local_ids == whole.local_ids &&
+              one.slice_offsets == std::vector<size_t>({0, whole.unique_ids.size()}),
+          "one slice is plan_compact's plan");
+    const auto none = store.plan_compact_slices(ids.data(), 0, nullptr, 0);
+    check(none.unique_ids.empty() && none.slice_offsets == std::vector<size_t>({0, 0}), "an empty batch plans nothing");
+    const std::vector<size_t> zeros = {0, 0, 0};
+    const auto empty = store.plan_compact_slices(ids.data(), 0, zeros.data(), zeros.size());
+    check(empty.unique_ids.empty() && empty.slice_offsets == std::vector<size_t>({0, 0, 0, 0}),
+          "an empty batch of empty slices plans nothing");
+    // Every slot in the last slice (the earlier ones empty), and every slot in the first.
+    const std::vector<size_t> last = {0, 0, n}, first = {n, n, n};
+    check(sliced_plan_holds(ids, last, store.plan_compact_slices(ids.data(), n, last.data(), 3)) &&
+              sliced_plan_holds(ids, first, store.plan_compact_slices(ids.data(), n, first.data(), 3)),
+          "slices of all and nothing");
+    bool threw = false;
+    const std::vector<size_t> descending = {n / 2, n / 4, n};
+    try {
+      (void)store.plan_compact_slices(ids.data(), n, descending.data(), 3);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    check(threw, "plan_compact_slices refuses ends that descend");
+    threw = false;
+    const std::vector<size_t> short_ends = {n / 2, n - 1};
+    try {
+      (void)store.plan_compact_slices(ids.data(), n, short_ends.data(), 2);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    check(threw, "plan_compact_slices refuses slices that do not end the batch");
+    threw = false;
+    std::vector<int32_t> bad = ids;
+    bad[n - 1] = kRows;
+    try {
+      (void)store.plan_compact_slices(bad.data(), n, ends.data(), ends.size());
+    } catch (const std::runtime_error& e) {
+      threw = std::string(e.what()) == "PLE: row outside table";
+    }
+    check(threw, "plan_compact_slices refuses a row outside the table");
+    // A large batch: 65,536 slots in 8 slices of a table's every row.
+    std::vector<int32_t> big(65536);
+    for (auto& id : big) id = int32_t(next() % uint32_t(kRows));
+    std::vector<size_t> big_ends;
+    for (size_t s = 1; s <= 8; ++s) big_ends.push_back(big.size() * s / 8);
+    check(sliced_plan_holds(big, big_ends, store.plan_compact_slices(big.data(), big.size(), big_ends.data(), 8)),
+          "plan_compact_slices of 65,536 slots in 8 slices");
+    const auto big_whole = store.plan_compact(big.data(), big.size());
+    const auto big_one = store.plan_compact_slices(big.data(), big.size(), nullptr, 0);
+    check(big_one.unique_ids == big_whole.unique_ids && big_one.local_ids == big_whole.local_ids,
+          "no slices: plan_compact's plan of the whole batch");
+  }
+
+  // The rows read slice by slice match one batch's, byte for byte, with every page read once, on every tier.
+  for (const bool batch : {false, true}) {
+    table.read_batch = batch ? BatchSource::read_batch : nullptr;
+    const std::string how = batch ? " (read_batch)" : " (read_at)";
+    for (const auto [tier, hot] :
+         {std::pair{int(FLYX_PLE_HOST), uint64_t(0)}, std::pair{int(FLYX_PLE_DISK), uint64_t(0)},
+          std::pair{int(FLYX_PLE_DISK), uint64_t(64 * 1024)},
+          std::pair{int(FLYX_PLE_DISK), uint64_t(16 * 1024 * 1024)}}) {
+      for (const size_t io_threads : {size_t(0), size_t(4)}) {
+        PackedRows::Options opts;
+        opts.io_threads = io_threads;
+        const std::string what = how + " tier " + std::to_string(tier) + " hot " + std::to_string(hot) + " readers " +
+                                 std::to_string(io_threads);
+        PackedRows whole_store(table, tier, hot, 0, opts);
+        const auto whole = whole_store.plan_compact(ids.data(), n);
+        std::vector<uint8_t> whole_rows(whole.unique_bytes());
+        auto wb = whole_store.issue_unique(whole.unique_ids.data(), whole.unique_ids.size(), whole_rows.data());
+        whole_store.collect(wb);
+
+        PackedRows store(table, tier, hot, 0, opts);
+        const auto plan = store.plan_compact_slices(ids.data(), n, ends.data(), ends.size());
+        std::vector<uint8_t> rows(plan.unique_bytes(), 0xCD);
+        auto b = store.issue_unique_slices(plan, rows.data());
+        bool same = true;
+        for (size_t k = 1; k <= ends.size(); ++k) {
+          store.collect_slices(b, k);
+          for (size_t i = k == 1 ? 0 : ends[k - 2]; i < ends[k - 1]; ++i)
+            same = same && !std::memcmp(rows.data() + size_t(plan.local_ids[i]) * kStride, row_of(size_t(ids[i])),
+                                        kStride) &&
+                   !std::memcmp(rows.data() + size_t(plan.local_ids[i]) * kStride,
+                                whole_rows.data() + size_t(whole.local_ids[i]) * kStride, kStride);
+        }
+        check(same, "each slice's rows are there once it is collected, as one batch's" + what);
+        check(!b.pending(), "the last slice collected ends the batch" + what);
+        if (tier == FLYX_PLE_DISK) {
+          const auto ws = whole_store.stats(), ss = store.stats();
+          check(ss.pages_read == ws.pages_read && ss.misses == ws.misses && ss.hits == ws.hits && ss.batches == 1,
+                "a sliced batch reads the pages of one batch, each once: " + std::to_string(ss.pages_read) + " vs " +
+                    std::to_string(ws.pages_read) + what);
+          if (hot > 0) {  // the row cache took the rows one batch's would (all, or none past its capacity)
+            store.reset_stats();
+            whole_store.reset_stats();
+            std::vector<uint8_t> again(whole.unique_bytes()), again_whole(whole.unique_bytes());
+            auto a = store.issue_unique(whole.unique_ids.data(), whole.unique_ids.size(), again.data());
+            store.collect(a);
+            auto aw = whole_store.issue_unique(whole.unique_ids.data(), whole.unique_ids.size(), again_whole.data());
+            whole_store.collect(aw);
+            check(store.stats().hits == whole_store.stats().hits &&
+                      (hot < 1024 * 1024 || store.stats().hits == whole.unique_ids.size()),
+                  "a sliced batch fills the row cache as one batch does: " + std::to_string(store.stats().hits) +
+                      " hits" + what);
+            check(again == again_whole && again == whole_rows, "rows from the row cache match the rows read" + what);
+          }
+        }
+      }
+    }
+  }
+  table.read_batch = nullptr;
+
+  // Slice 0 is collected while the later slices' reads are held back, and a batch dropped then gives up the pages no
+  // reader has started.
+  for (const bool batch : {false, true}) {
+    const std::string how = batch ? " (read_batch)" : " (read_at)";
+    GateSource gate;
+    if (!gate.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+    flyx_tensor_view gated = table;
+    gated.file = &gate;
+    gated.read_at = GateSource::read;
+    gated.read_batch = batch ? GateSource::read_batch : nullptr;
+    PackedRows::Options opts;
+    opts.io_threads = 4;
+    PackedRows store(gated, FLYX_PLE_DISK, 0, 0, opts);
+    const auto plan = store.plan_compact_slices(ids.data(), n, ends.data(), ends.size());
+    for (size_t u = 0; u < plan.slice_offsets[1]; ++u) {
+      const uint64_t at = uint64_t(plan.unique_ids[u]) * kStride;
+      for (uint64_t p = at / PackedRows::kPageSize; p <= (at + kStride - 1) / PackedRows::kPageSize; ++p)
+        gate.open_pages.push_back(p * PackedRows::kPageSize);
+    }
+    std::sort(gate.open_pages.begin(), gate.open_pages.end());
+    gate.open_pages.erase(std::unique(gate.open_pages.begin(), gate.open_pages.end()), gate.open_pages.end());
+    size_t all_pages = 0;
+    {
+      std::vector<uint64_t> pages;
+      for (const int32_t id : plan.unique_ids) {
+        const uint64_t at = uint64_t(id) * kStride;
+        for (uint64_t p = at / PackedRows::kPageSize; p <= (at + kStride - 1) / PackedRows::kPageSize; ++p)
+          pages.push_back(p);
+      }
+      std::sort(pages.begin(), pages.end());
+      all_pages = size_t(std::unique(pages.begin(), pages.end()) - pages.begin());
+    }
+    check(all_pages > gate.open_pages.size() + 64, "the later slices hold pages of their own" + how);
+
+    auto rows = std::make_unique<std::vector<uint8_t>>(plan.unique_bytes(), 0xCD);
+    auto b = store.issue_unique_slices(plan, rows->data());
+    auto first = std::async(std::launch::async, [&] { store.collect_slices(b, 1); });
+    if (first.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+      check(false, "slice 0 is collected while the later slices' reads are held back (it waited 20 s)" + how);
+      std::fflush(nullptr);
+      std::_Exit(1);  // readers held in the gate: nothing to join
+    }
+    first.get();
+    bool same = true;
+    for (size_t i = 0; i < ends[0]; ++i)
+      same = same &&
+             !std::memcmp(rows->data() + size_t(plan.local_ids[i]) * kStride, row_of(size_t(ids[i])), kStride);
+    check(same && b.pending(), "slice 0's rows are there before any later slice is read" + how);
+    // Dropping the batch: the readers held in the gate finish their reads; no page is read after.
+    const size_t held = batch ? 4 * PackedRows::kBatchPages : 4;  // at most a unit a reader in flight
+    auto drop = std::async(std::launch::async, [&] { b = {}; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    gate.open();
+    if (drop.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+      check(false, "a dropped batch returns once the reads in flight do (it waited 20 s)" + how);
+      std::fflush(nullptr);
+      std::_Exit(1);
+    }
+    drop.get();
+    rows.reset();  // the destination freed once the drop returned: no reader writes it after
+    check(gate.reads.load() <= gate.open_pages.size() + held && gate.reads.load() < all_pages,
+          "a dropped batch reads no page no reader had started: " + std::to_string(gate.reads.load()) + " of " +
+              std::to_string(all_pages) + how);
+    // The store reads on after a dropped batch.
+    std::vector<uint8_t> again(plan.unique_bytes());
+    auto a = store.issue_unique_slices(plan, again.data());
+    store.collect(a);
+    bool all_same = true;
+    for (size_t i = 0; i < n; ++i)
+      all_same = all_same && !std::memcmp(again.data() + size_t(plan.local_ids[i]) * kStride, row_of(size_t(ids[i])),
+                                          kStride);
+    check(all_same, "the store reads a sliced batch whole after one was dropped" + how);
+  }
+
+  {  // A failed read fails the batch: its collect throws, and it is dropped cleanly.
+    BatchSource failing;
+    if (!failing.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+    flyx_tensor_view t = table;
+    t.file = &failing;
+    t.read_at = BatchSource::read;
+    t.read_batch = BatchSource::read_batch;
+    PackedRows store(t, FLYX_PLE_DISK, 0, 0);
+    const auto plan = store.plan_compact_slices(ids.data(), n, ends.data(), ends.size());
+    std::vector<uint8_t> rows(plan.unique_bytes());
+    failing.fail.store(true);
+    auto b = store.issue_unique_slices(plan, rows.data());
+    bool threw = false;
+    try {
+      store.collect_slices(b, 1);
+      store.collect(b);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    check(threw, "a failed read fails a sliced batch's collect");
+  }
+
+  {  // A prompt's batch: 196,608 slots (32,768 rows of 6 heads) of a 2^24-row table in 4 slices, planned in time.
+    flyx_tensor_view huge{};
+    huge.file = &src;
+    huge.read_at = BatchSource::read;
+    huge.ndim = 2;
+    huge.shape[0] = int64_t(1) << 24;
+    huge.shape[1] = 72;
+    huge.dtype = FLYX_DT_U8;
+    huge.nbytes = uint64_t(huge.shape[0]) * 72;
+    PackedRows store(huge, FLYX_PLE_DISK, 0, 0);
+    std::vector<int32_t> prompt(196608);
+    for (auto& id : prompt) id = int32_t(next() & ((1u << 24) - 1));
+    const std::vector<size_t> quarters = {49152, 98304, 147456, 196608};
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto plan = store.plan_compact_slices(prompt.data(), prompt.size(), quarters.data(), 4);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const auto t1 = std::chrono::steady_clock::now();
+    const auto whole = store.plan_compact(prompt.data(), prompt.size());
+    const double whole_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+    std::printf("packed_rows: plan_compact_slices of 196,608 slots in 4 slices %.2f ms (plan_compact %.2f ms)\n", ms,
+                whole_ms);
+    check(sliced_plan_holds(prompt, quarters, plan) && plan.unique_ids.size() == whole.unique_ids.size(),
+          "plan_compact_slices of a 32K prompt's 196,608 slots");
+    const size_t all = prompt.size();
+    const auto one = store.plan_compact_slices(prompt.data(), prompt.size(), &all, 1);
+    check(one.unique_ids == whole.unique_ids && one.local_ids == whole.local_ids,
+          "one slice of a 32K prompt: plan_compact's plan");
+  }
+}
 }  // namespace
 
 int main() {
@@ -1162,6 +1525,7 @@ int main() {
   batch_readers_split(file);
   scan_resistance(file);
   compact_batches(file);
+  sliced_batches(file);
   std::filesystem::remove(file);
   std::filesystem::remove(big_file);
   return flyx::test::finish("packed_rows");

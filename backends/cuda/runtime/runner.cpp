@@ -580,10 +580,22 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       flyx_seq* s;
       ~PleRows() { s->ple_prefetch.end_prefill(); }
     } ple_rows{s};
-    s->ple_prefetch.begin_prefill(s->m, s->position, in->tokens, n, in->prev_tokens, in->n_prev_tokens);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
     auto* m = const_cast<flyx_bmodel*>(s->m);
-    std::unique_lock<std::mutex> lock(m->prefill_mu);
+    // A layer-major pass's PLE rows are read sub-pass by sub-pass, cut where its sub-passes are: the plan's own layout
+    // (fixed with the plan), or the shared buffers' (another session's plan may lay them out again, under prefill_mu),
+    // read under the lock where it is free.  A pass that would wait for the lock begins its reads as one batch before
+    // it waits, so that they run beside the wait.
+    std::unique_lock<std::mutex> lock(m->prefill_mu, std::defer_lock);
+    if (!p->owned_prefill_alloc) (void)lock.try_lock();
+    const bool layout_known = p->owned_prefill_alloc || lock.owns_lock();
+    std::vector<int> boundaries;
+    if (layout_known && layer_major_rows_of(p) > 0 && n > layer_major_rows_of(p))
+      boundaries = layer_major_boundaries(n, layer_major_of(p), s->position);
+    s->ple_prefetch.begin_prefill(s->m, s->position, in->tokens, n, in->prev_tokens, in->n_prev_tokens,
+                                  boundaries.empty() ? nullptr : boundaries.data(),
+                                  boundaries.empty() ? 0 : int(boundaries.size()) - 1);
+    if (!lock.owns_lock()) lock.lock();
     if (device_lost()) return fail_device_lost();  // A slab resize may have failed while we waited.
     const int sub_rows = layer_major_rows_of(p);
     if ((!p->owned_prefill_alloc && n > s->pass_cap) ||
@@ -669,7 +681,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         if (in->embed_rows[i] < 0 || in->embed_rows[i] >= n) return fail("prefill_ex: embed_row out of range");
       const int32_t* rows = in->embed_rows;
       if (split) {
-        const auto boundaries = layer_major_boundaries(n, layer_major_of(p), s->position);
+        if (boundaries.empty()) boundaries = layer_major_boundaries(n, layer_major_of(p), s->position);
         const int subs = int(boundaries.size()) - 1;
         for (int i = 1; i < in->n_embeds; ++i)
           if (in->embed_rows[i] <= in->embed_rows[i - 1])

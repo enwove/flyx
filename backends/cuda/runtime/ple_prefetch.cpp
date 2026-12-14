@@ -56,11 +56,37 @@ PleWindow window_of(const flyx_seq* s, const PleBlock& b) {
 }  // namespace
 
 void PlePrefetcher::PassRows::reset() noexcept {
-  batch = {};  // waits for a read still in flight into `unique`
+  // First the batch: dropping it gives up the pages no reader has started (a pass that threw before its last slice)
+  // and waits for the reads in flight into `unique`, which is freed only after.
+  batch = {};
   plan = {};
+  std::vector<int64_t>().swap(slice_ends);
   std::vector<uint8_t>().swap(unique);
-  active = collected = false;
+  active = false;
+  collected = 0;
   pos0 = rows = 0;
+}
+
+void PlePrefetcher::issue_pass(Lane& lane, const std::vector<int32_t>& ids, int32_t pos0, int32_t rows,
+                               const int* ends, int n_ends) {
+  PassRows& pass = lane.pass;
+  const size_t heads = size_t(lane.heads);
+  std::vector<size_t> slot_ends;
+  if (n_ends > 1) {
+    slot_ends.reserve(size_t(n_ends));
+    for (int k = 0; k < n_ends; ++k) slot_ends.push_back(size_t(ends[k]) * heads);
+  } else {
+    slot_ends.push_back(ids.size());
+  }
+  pass.plan = lane.store->plan_compact_slices(ids.data(), ids.size(), slot_ends.data(), slot_ends.size());
+  pass.slice_ends.clear();
+  for (const size_t end : slot_ends) pass.slice_ends.push_back(int64_t(pos0) + int64_t(end / heads));
+  pass.unique.resize(pass.plan.unique_bytes());
+  pass.batch = lane.store->issue_unique_slices(pass.plan, pass.unique.data());
+  pass.collected = 0;
+  pass.pos0 = pos0;
+  pass.rows = rows;
+  pass.active = true;
 }
 
 void PlePrefetcher::allocate(flyx_seq* s, const flyx_bmodel* m, std::atomic<bool>* failed) {
@@ -138,8 +164,13 @@ PlePrefetcher::Lane& PlePrefetcher::lane_of(const PleBlock& b) {
 // ---- prefill ----------------------------------------------------------------------------------
 
 void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
-                                  const int32_t* prev_tokens, int32_t n_prev) {
+                                  const int32_t* prev_tokens, int32_t n_prev, const int* sub_bounds, int n_subs) {
   if (lanes_.empty() || !tokens || n <= 0) return;
+  // The sub-passes' row ends (sub_bounds[1 ..]) where they cut the pass in ascending slices; else one slice.
+  bool sliced = sub_bounds && n_subs > 1 && sub_bounds[0] == 0 && sub_bounds[n_subs] == n;
+  for (int k = 0; sliced && k < n_subs; ++k) sliced = sub_bounds[k] <= sub_bounds[k + 1];
+  const int* ends = sliced ? sub_bounds + 1 : nullptr;
+  const int n_ends = sliced ? n_subs : 0;
   for (auto& lp : lanes_) {
     Lane& lane = *lp;
     lane.pass.reset();
@@ -154,14 +185,7 @@ void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int3
       ids_.resize(size_mul(size_t(n), size_t(lane.heads)));
       ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), pos0, tokens,
                           n, prev_tokens, given, ids_.data());
-      PassRows& pass = lane.pass;
-      pass.plan = lane.store->plan_compact(ids_.data(), ids_.size());
-      pass.unique.resize(pass.plan.unique_bytes());
-      pass.batch = lane.store->issue_unique(pass.plan.unique_ids.data(), pass.plan.unique_ids.size(),
-                                            pass.unique.data());
-      pass.pos0 = pos0;
-      pass.rows = n;
-      pass.active = true;
+      issue_pass(lane, ids_, pos0, n, ends, n_ends);
     } catch (...) {
       lane.pass.reset();  // the block fetches its rows itself (materialize), and reports a failure there
     }
@@ -191,18 +215,12 @@ bool PlePrefetcher::fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& 
   PassRows& pass = lane.pass;
   pass.reset();
   try {
-    pass.plan = lane.store->plan_compact(ids_.data(), ids_.size());
-    pass.unique.resize(pass.plan.unique_bytes());
-    pass.batch =
-        lane.store->issue_unique(pass.plan.unique_ids.data(), pass.plan.unique_ids.size(), pass.unique.data());
+    issue_pass(lane, ids_, s->position, R, nullptr, 0);
   } catch (...) {
     pass.reset();
     failed_->store(true, std::memory_order_release);
     return false;
   }
-  pass.pos0 = s->position;
-  pass.rows = R;
-  pass.active = true;
   return true;
 }
 
@@ -235,11 +253,17 @@ void PlePrefetcher::materialize(const Pass& ps, const PleBlock& b) {
   const bool covered = pass.active && s->position >= pass.pos0 &&
                        int64_t(s->position) + ps.rows <= int64_t(pass.pos0) + pass.rows;
   if (!covered && !fetch_on_device(ps, lane, b)) return;
-  if (!pass.collected) {  // the first (sub-)pass at the block waits for the whole pass's read, once
-    pass.collected = true;
+  // The (sub-)pass waits for the slices up to the one its last row is in: every row it reads is a row of one of them
+  // (a row is in the first slice that uses it).  Each slice is waited for once, by the first sub-pass to need it.
+  const int64_t end = int64_t(s->position) + ps.rows;
+  size_t need = 1;
+  while (need < pass.slice_ends.size() && pass.slice_ends[need - 1] < end) ++need;
+  if (pass.collected < need) {
+    pass.collected = need;
     try {
-      lane.store->collect(pass.batch);
+      lane.store->collect_slices(pass.batch, need);
     } catch (...) {
+      pass.collected = pass.slice_ends.size();
       failed_->store(true, std::memory_order_release);
     }
   }

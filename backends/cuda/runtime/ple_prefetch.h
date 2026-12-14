@@ -36,11 +36,14 @@ static_assert(kPleRoundRows <= kPleStageRows, "a round's rows stage in the first
 //
 // A prefill pass (begin_prefill .. end_prefill, around the pass) hashes its rows on the host before any of its work,
 // from the tokens and the n-gram history the caller gives (flyx_prefill_input::prev_tokens), and reads each distinct
-// table row the whole pass needs once, in one batch, while the embedding and the layers before the PLE block run.  At
-// the block (materialize), the pass's or a layer-major sub-pass's rows are gathered on the host from those distinct
-// rows into the staging slots and copied and decoded on the pass's stream: no host function on the stream, no read
-// after the pass starts.  A pass whose history the host does not have (a position past 0 without prev_tokens) or that
-// began no fetch (a probe) hashes on the device and reads its rows at the block, waiting for them there.
+// table row the whole pass needs once, in one batch, while the embedding and the layers before the PLE block run.  A
+// layer-major pass's batch is read sub-pass by sub-pass (PackedRows::issue_unique_slices: a row in the first sub-pass
+// that uses it): at the block, a sub-pass waits only for the rows of the sub-passes up to its own, the later ones'
+// still read beside it.  At the block (materialize), the pass's or a layer-major sub-pass's rows are gathered on the
+// host from those distinct rows into the staging slots and copied and decoded on the pass's stream: no host function
+// on the stream, no read after the pass starts.  A pass whose history the host does not have (a position past 0
+// without prev_tokens) or that began no fetch (a probe) hashes on the device and reads its rows at the block, waiting
+// for them there.
 //
 // A round (begin_round at the embedding, materialize_round at the block, end_pass at the pass's end) hashes its rows on
 // the device and reads them on a side stream through host functions, a capture of the round included: the read runs
@@ -71,9 +74,11 @@ class PlePrefetcher {
 
   // A prefill pass of n rows at pos0: tokens[0 .. n), prev_tokens the n_prev tokens right before pos0 (the last at
   // pos0 - 1; may be null).  A lane whose rows the host cannot hash (pos0 > 0 with fewer than its n-gram history) is
-  // left to materialize's device hash.
+  // left to materialize's device hash.  sub_bounds: a layer-major pass's sub-passes, n_subs + 1 row offsets from 0 to n
+  // (layer_major_boundaries), its rows then read sub-pass by sub-pass; null (or bounds that are not) reads them as one.
+  // Where the reads are cut changes only when a sub-pass waits for its rows, never which rows it gets.
   void begin_prefill(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
-                     int32_t n_prev);
+                     int32_t n_prev, const int* sub_bounds = nullptr, int n_subs = 0);
   // The PLE rows of a prefill pass or sub-pass (ps.rows at the session's position) into ps.v.b.ple_embed.  A failed
   // read sets the session's latch and leaves the rows as they were: the pass's caller reports it.
   void materialize(const Pass& ps, const PleBlock& b);
@@ -124,12 +129,16 @@ class PlePrefetcher {
     uint8_t* device = nullptr;  // the same on the device
     cudaEvent_t copied = nullptr;  // the copy from `host` has been made (the host may write it again)
   };
-  // A pass's distinct rows: the ids of positions [pos0, pos0 + rows), compacted, and the rows read for them.
+  // A pass's distinct rows: the ids of positions [pos0, pos0 + rows), compacted by slice (a layer-major pass's
+  // sub-passes; one slice otherwise), and the rows read for them.
   struct PassRows {
-    bool active = false, collected = false;
+    bool active = false;
     int32_t pos0 = 0, rows = 0;
-    backends::PackedRows::CompactPlan plan;
+    backends::PackedRows::SlicedCompactPlan plan;
+    std::vector<int64_t> slice_ends;  // the position each slice ends at
+    size_t collected = 0;             // slices waited for (collect_slices), from the first
     std::vector<uint8_t> unique;
+    // After `unique`, so that it is destroyed first: dropping a batch waits for its reads in flight into `unique`.
     backends::PackedRows::AsyncBatch batch;
     void reset() noexcept;
   };
@@ -153,6 +162,10 @@ class PlePrefetcher {
   void issue_round(const Pass& ps, Lane& lane, const PleBlock& b);
   void close_round(Lane& lane, cudaStream_t st);
   bool fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& b);
+  // ids_ (rows rows at pos0) compacted by the slices that end at the rows `ends` gives (n_ends of them, the last
+  // `rows`; one slice where none), and their read issued.
+  static void issue_pass(Lane& lane, const std::vector<int32_t>& ids, int32_t pos0, int32_t rows, const int* ends,
+                         int n_ends);
   void stream_rows(const Pass& ps, Lane& lane, const PleBlock& b);
 
   std::vector<std::unique_ptr<Lane>> lanes_;  // stable addresses: the ops point into them
