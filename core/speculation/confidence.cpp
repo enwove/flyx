@@ -55,6 +55,28 @@ void ConfidenceStopper::set_costs(const std::vector<double>& costs_ms, int n) {
     if (i > 0 && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
     policy_.costs[i] = c;
   }
+  if (n >= 2 && policy_.widths[0] == 0) policy_.costs[0] = static_cast<float>(block_none_cost(n));
+}
+
+double ConfidenceStopper::block_none_cost(int n) const {
+  // A stop that verifies none of a block (FLYX_STOP_BLOCK's checkpoint 0) has drafted that block already: its round
+  // costs plain decoding's (costs[0] as given: a fixed round of no drafts) plus the draft, and the stop weighs it
+  // against the other checkpoints, which paid the same draft.  Priced as the first positive checkpoint's round less
+  // the verify rows it adds, by the slope of the verify cost over the positive checkpoints (the first and the third
+  // where there is one, smoothing a step's noise): on Qwen4-35B at 32K (plain 7.24 ms, 1/2/3 drafts 9.15/10.53/11.46
+  // ms) 8.00 ms, where the block costs about 0.95 ms (8.19 ms).  Plain decoding's price would count that sunk draft
+  // as saved by stopping at 0 and stop there far too often.
+  const double plain = double(policy_.costs[0]);
+  const double w1 = double(policy_.widths[1]), c1 = double(policy_.costs[1]);
+  double c0 = -1.0;
+  if (n >= 3) {
+    const int j = std::min(3, n - 1);
+    const double slope = (double(policy_.costs[j]) - c1) / (double(policy_.widths[j]) - w1);
+    if (slope > 0 && std::isfinite(slope)) c0 = c1 - slope * w1;
+  }
+  if (c0 < 0) c0 = c1 - 0.5 * std::max(0.0, c1 - plain);  // one positive checkpoint: half the way to plain decoding
+  const double hi = c1 - 1e-3;
+  return std::clamp(c0, std::min(plain, hi), hi);
 }
 
 void ConfidenceStopper::update_costs(const std::vector<double>& costs_ms, double plain_ms) {
@@ -107,7 +129,10 @@ double ConfidenceStopper::bucket_cost(int width) const {
 
 void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob, const float* draft_margin,
                                 double cost_ms) {
-  if (!ready() || width <= 0) return;
+  // A round of no drafts counts only where a stop may verify none (FLYX_STOP_BLOCK's checkpoint 0): its throughput
+  // moves lambda, and it puts no draft to the test, so neither the acceptance by position nor the head's calibration
+  // learns from it (obs is 0).
+  if (!ready() || width < 0 || (width == 0 && policy_.widths[0] != 0)) return;
   const double c = cost_ms > 0 ? cost_ms : bucket_cost(width);
   const float rate = static_cast<float>((accepted + 1) / c);
   policy_.lambda = kLamDecay * policy_.lambda + (1.f - kLamDecay) * rate;

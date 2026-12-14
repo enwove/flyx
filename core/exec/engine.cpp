@@ -2183,10 +2183,11 @@ bool lower_plans_explicit(const flyx_backend_api* api, flyx_bmodel* bm, const in
     out->adaptive_checkpoints.resize(size_t(model.drafters()));
     for (int d = 0; d < model.drafters(); ++d) {
       const std::vector<int> cps = model.adaptive_checkpoints(d);
-      if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS) continue;
+      const flyx_stop_mode mode = model.stop_mode(d);
+      if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS || mode == FLYX_STOP_NONE) continue;
       auto rnd = model.round_program(cps.back(), d, false);
       flyx_program rp{FLYX_PHASE_ROUND, cps.back(), cps.back() + 1, static_cast<int32_t>(rnd.size()), rnd.data(),
-                      static_cast<int32_t>(cps.size()), cps.data(), model.draft_steps_cheap(d) ? 1 : 0};
+                      static_cast<int32_t>(cps.size()), cps.data(), mode};
       rp.cold_path = explicit_cold;
       rp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
       flyx_plan* plan = nullptr;

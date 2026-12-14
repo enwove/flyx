@@ -1545,5 +1545,83 @@ int main() {
                                std::to_string(adaptive) + " of 400)");
   }
 
+  // A block drafter's adaptive rounds (FLYX_STOP_BLOCK) whose first checkpoint is 0, Qwen4-35B at 32K with DFlash2
+  // (plain decoding 7.24 ms, 1, 2, 3 drafts 9.15, 10.53, 11.46 ms): checkpoint 0 is plain decoding's round with the
+  // block drafted before the stop, priced at the load's costs and at the context's alike; a round that verified none
+  // moves the stopper's throughput by the clock's time and teaches neither the controller's acceptance nor Priced.
+  {
+    const std::vector<int> widths = {0, 1, 2, 3, 5, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0};
+    const std::vector<double> costs = {7.24, 9.15, 10.53, 11.46, 13.1, 14.9};
+    const std::vector<int> lk_widths = {};
+    const std::vector<std::vector<int>> cps = {{0, 1, 2, 3, 5, 7}};
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps);
+    rc.begin(false, true, true);
+    const flyx_stop_policy* sp = rc.stop_policy(0);
+    const double want = 9.15 - (11.46 - 9.15) / 2;
+    check(sp && sp->n_buckets == 6 && sp->widths[0] == 0 && std::fabs(sp->costs[0] - want) < 1e-3 &&
+              sp->costs[0] > 7.24f && sp->costs[0] < sp->costs[1],
+          "checkpoint 0 priced with the drafted block, above plain decoding and below one draft (" +
+              std::to_string(sp ? sp->costs[0] : 0.f) + ")");
+    const flyx_stop_policy* at = rc.stop_policy_at(0, 32768);
+    check(at && std::fabs(at->costs[0] - want) < 1e-3, "stop_policy_at: checkpoint 0 priced the same way");
+
+    std::vector<int32_t> text = range(1, 32768);
+    const RoundChoice ch = rc.next(text, 0);
+    check(ch.adaptive && ch.drafter == 0, "the block drafter's adaptive round");
+    std::vector<RoundCandidate> before, after;
+    rc.candidates(text, 0, &before);
+    const float lam = rc.stop_policy(0)->lambda;
+    const flyx_stop_policy pol = *rc.stop_policy(0);
+    const float hp[FLYX_MAX_ROWS] = {0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f};
+    const float hm[FLYX_MAX_ROWS] = {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+    std::vector<int32_t> grown = text;
+    grown.push_back(7);
+    rc.result(ch, true, 0, grown, 0, true, 0, 0, hp, hm, 8.4);
+    const flyx_stop_policy& now = *rc.stop_policy(0);
+    check(std::fabs(now.lambda - (0.9f * lam + 0.1f * float(1.0 / 8.4))) < 1e-6f,
+          "a stop at 0: the stopper's lambda learns one token over the round's real time (" +
+              std::to_string(now.lambda) + ")");
+    check(std::memcmp(pol.p_pos, now.p_pos, sizeof pol.p_pos) == 0 && pol.w_bias == now.w_bias &&
+              pol.w_margin == now.w_margin && pol.w_logit_p == now.w_logit_p,
+          "a stop at 0: no draft's acceptance or the head's calibration learned");
+    for (int i = 0; i < 20; ++i) rc.result(ch, true, 0, grown, 0, true, 0, 0, hp, hm, 8.4);
+    rc.candidates(text, 0, &after);
+    bool same = before.size() == after.size();
+    for (size_t i = 0; same && i < before.size(); ++i)
+      same = before[i].choice.index == after[i].choice.index && before[i].expected_tokens == after[i].expected_tokens &&
+             before[i].solo_ms == after[i].solo_ms;
+    check(same, "stops at 0: the controller's expected tokens and prices unchanged (no draft tested, no plan's work)");
+    // A stop that verified one draft and had it rejected does teach the controller, so the check above has teeth.
+    for (int i = 0; i < 20; ++i) rc.result(ch, true, 0, grown, 0, true, 0, 1, hp, hm, 9.3);
+    rc.candidates(text, 0, &after);
+    bool moved = false;
+    for (size_t i = 0; i < before.size() && i < after.size(); ++i)
+      moved |= before[i].expected_tokens != after[i].expected_tokens;
+    check(moved, "stops at 1 rejected: the controller learns the drafter's acceptance");
+    // Nor do the engine's costs learn a fixed plan's from a block drafter's adaptive round short of its full width (it
+    // paid its whole block): at 0 or 3 drafts of 7 no plan's cost, at 7 the plan of 7's.
+    const RoundChoice zero{false, 5, 7, 0, true};
+    struct BlockModel final : interfaces::Model {
+      flyx_model_desc d{};
+      const flyx_model_desc& desc() const override { return d; }
+      int drafters() const override { return 1; }
+      const char* drafter_name(int) const override { return "dflash2"; }
+      const char* drafter() const override { return "dflash2"; }
+      std::vector<int> draft_widths(int) const override { return {1, 2, 3, 5, 7}; }
+      std::vector<int> adaptive_checkpoints(int) const override { return {0, 1, 2, 3, 5, 7}; }
+      flyx_stop_mode stop_mode(int) const override { return FLYX_STOP_BLOCK; }
+      int block_drafts(int) const override { return 7; }
+      int trained_ctx() const override { return 0; }
+      bool kv_fp8_by_default() const override { return false; }
+      std::vector<flyx_node> prefill_program() const override { return {}; }
+      std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+    } block_model;
+    check(!zero.measures_fixed_cost(block_model, 0) && !zero.measures_fixed_cost(block_model, 3) &&
+              zero.measures_fixed_cost(block_model, 7),
+          "a block drafter's adaptive round measures a fixed plan only at its full width");
+  }
+
   return flyx::test::finish("chooser_test");
 }

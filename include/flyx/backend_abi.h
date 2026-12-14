@@ -158,7 +158,9 @@ extern "C" {
  * flyx_prefill_input::prev_tokens / n_prev_tokens (appended): the tokens just before a pass that starts past 0; and
  * flyx_backend_api::seq_stops_on_device (appended): whether a sequence runs an adaptive round plan with its stopping
  * on the device, so the core chooses fixed widths itself where it does not (no flat checkpoint is chosen in the
- * backend any more). */
+ * backend any more); flyx_program::stop_mode (flyx_stop_mode, in place of earlier_checkpoints): how an adaptive round
+ * stops, the drafter's word, and a parallel block drafter's first checkpoint may be 0 (a round that verifies none of
+ * its drafts). */
 #define FLYX_BACKEND_ABI_VERSION 122u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -1230,6 +1232,15 @@ typedef struct { int32_t kind, block, arg0, arg1; } flyx_node;
 
 typedef enum { FLYX_PHASE_PREFILL = 0, FLYX_PHASE_ROUND = 1, FLYX_PHASE_VISION = 2 } flyx_phase;
 
+/* Intra-round adaptive stopping mode (ABI 122, flyx_program::stop_mode): declared by the drafter, not guessed by the
+ * backend from block types. */
+typedef enum {
+  FLYX_STOP_NONE = 0,         /* fixed width (n_checkpoints == 0) */
+  FLYX_STOP_BLOCK = 1,        /* parallel block drafted once, then stop_decide_block picks verify checkpoint (may start at 0) */
+  FLYX_STOP_STEP = 2,         /* sequential step-wise drafting; stopping verifies the checkpoint drafted to (checkpoints >= 1) */
+  FLYX_STOP_STEP_EARLIER = 3, /* sequential with cheap refinement steps; stopping may verify any earlier checkpoint up to drafted */
+} flyx_stop_mode;
+
 typedef struct {
   int32_t phase;                /* flyx_phase */
   int32_t width;                /* round: drafts verified per round (0 = plain decode) */
@@ -1237,14 +1248,16 @@ typedef struct {
   int32_t n_nodes;
   const flyx_node* nodes;
   /* Optional intra-round stopping checkpoints (ABI 41; 0 = fixed width): n_checkpoints sorted verify widths
-   * w_0 < ... < w_{n-1} == width.  Backends that do not lower adaptive plans may refuse n_checkpoints > 0. */
+   * 0 <= w_0 < ... < w_{n-1} == width.  Only FLYX_STOP_BLOCK may start at checkpoints[0] == 0 (its block is drafted
+   * before the stop, which may then verify none of it); FLYX_STOP_STEP and FLYX_STOP_STEP_EARLIER require w_0 >= 1.
+   * Backends that do not lower adaptive plans may refuse n_checkpoints > 0. */
   int32_t n_checkpoints;
   const int32_t* checkpoints;
-  /* With checkpoints (ABI 47): nonzero where a round that stops drafting may verify any checkpoint up to the one it
-   * drafted to, the one that pays by the stop policy.  The policy's costs are whole rounds', draft steps and verify
-   * rows, and a stop has paid its steps: an earlier checkpoint is priced right only where a step costs little beside
-   * a verify row, which is the model's to say (interfaces/model.h: draft_steps_cheap).  0: the checkpoint it is at. */
-  int32_t earlier_checkpoints;
+  /* With checkpoints: how the round stops (flyx_stop_mode, ABI 122), the drafter's word (interfaces/model.h:
+   * stop_mode).  The policy's costs are whole rounds', draft steps and verify rows, and a stop has paid its steps: an
+   * earlier checkpoint than the one drafted to (FLYX_STOP_STEP_EARLIER) is priced right only where a step costs little
+   * beside a verify row. */
+  int32_t stop_mode; /* flyx_stop_mode (ABI 122) */
   /* ABI 75: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
    * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
    * as they are (the sessions keep reading them). 0: a pass-by-pass or auto plan borrows the load's buffers,

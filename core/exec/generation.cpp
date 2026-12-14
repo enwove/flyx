@@ -1033,8 +1033,9 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   return true;
 }
 
-// The plan whose work a round's result is: its own; an adaptive round's, its drafter's chain of the drafts it drafted
-// before it stopped (-1: none such, or none drafted).
+// The plan whose work a round's result is: its own; an adaptive round's, its drafter's chain of the drafts it verified
+// (-1: none such, or none verified: a block drafter's stop at checkpoint 0 paid its block as well as plain decoding's
+// round, so it teaches neither plan's cost).
 long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) const {
   if (!was.adaptive) return long(was.index);
   const auto& ws = e_->widths();
@@ -1173,7 +1174,7 @@ bool Generation::round(bool wait, bool* busy) {
     flyx_usage& u = result_.usage;
     ++u.rounds;
     u.accepted_drafts += r.n_accepted;
-    const int drafted = was.adaptive && r.n_drafts > 0 ? r.n_drafts : was.width;
+    const int drafted = was.adaptive ? std::max(0, r.n_drafts) : was.width;  // an adaptive round's: its checkpoint
     u.drafted += drafted;
     const int obs_rows = 1 + std::max(0, drafted);
     if (unified_active_ && took > 0.0) {

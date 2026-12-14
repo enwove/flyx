@@ -54,6 +54,15 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
       std::vector<double> cs;
       std::vector<size_t> rs;
       for (int cp : cps) {
+        if (cp == 0) {  // a block drafter's stop that verifies none of its block (FLYX_STOP_BLOCK): plain decoding's
+          // round, to which the stopper adds the block drafted before the stop (ConfidenceStopper::set_costs)
+          if (plain_ != SIZE_MAX) {
+            ws.push_back(0);
+            cs.push_back((*cost_ms)[plain_]);
+            rs.push_back(plain_);
+          }
+          continue;
+        }
         for (size_t i = 0; i < widths->size(); ++i) {
           if ((*drafters)[i] == int(d) && (*widths)[i] == cp && !spec_.is_tree(i)) {
             ws.push_back(cp);
@@ -331,17 +340,22 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
         lookup_mode_ = false;
       }
     } else if (learn) {
+      // An adaptive round is read as the plan of the drafts it verified.  One that verified none (a block drafter's
+      // stop at checkpoint 0) tells nothing of its drafts' acceptance (none was put to the test) and is no drafter
+      // plan's work: only its stopper's throughput learns from it.
+      const bool stopped = round.adaptive && actual_width >= 0;
+      const int eff_w = stopped ? actual_width : round.width;
       size_t obs_index = round.index;
-      const int eff_w = actual_width > 0 ? actual_width : round.width;
-      if (round.adaptive && actual_width > 0) {
+      if (stopped && actual_width > 0) {
         for (size_t i = 0; i < widths_->size(); ++i)
           if ((*drafters_)[i] == round.drafter && (*widths_)[i] == actual_width && !spec_.is_tree(i)) {
             obs_index = i;
             break;
           }
       }
-      spec_.observe(obs_index, accepted, trunk_accepted);  // the drafter's acceptance only
-      if (round.adaptive && ms > 0 && !costs_learned && round.drafter >= 0 &&
+      const bool none_verified = stopped && actual_width == 0;
+      if (!none_verified) spec_.observe(obs_index, accepted, trunk_accepted);  // the drafter's acceptance only
+      if (!none_verified && round.adaptive && ms > 0 && !costs_learned && round.drafter >= 0 &&
           size_t(round.drafter) < priced_.scale.size()) {
         // What the clock measured against the price of the plan of the drafts it verified, where it ran (Priced).
         const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
@@ -368,7 +382,7 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
     // own rounds.  An adaptive round whose chosen checkpoint reaches kRunWidth can also trigger run widening.
     const bool chains = !round.lookup && !spec_.is_tree(round.index) && round.drafter >= 0 &&
                         !spec_.keeps_state(round.index);
-    const int eff_w = round.adaptive && actual_width > 0 ? actual_width : round.width;
+    const int eff_w = round.adaptive && actual_width >= 0 ? actual_width : round.width;
     const int at = static_cast<int>(tokens.size());
     if (chains && !round.adaptive && round.width > kRunWidth) {  // a wider round against the narrow one
       double alt_cost = 0;
@@ -428,7 +442,7 @@ void RoundChooser::trace_choice(const RoundChoice& choice, int context, int in_f
 void RoundChooser::trace_result(const RoundChoice& choice, bool emitted, int accepted, size_t context, int in_flight,
                                bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
                                const float* draft_margin, double ms) const {
-  const int width = std::clamp(actual_width > 0 ? actual_width : choice.width, 0, FLYX_MAX_ROWS);
+  const int width = std::clamp(choice.adaptive && actual_width >= 0 ? actual_width : choice.width, 0, FLYX_MAX_ROWS);
   nlohmann::json event = {{"event", "spec_result"}, {"session", reinterpret_cast<uintptr_t>(this)},
                           {"context", context}, {"in_flight", in_flight}, {"round", choice.index},
                           {"width", choice.width}, {"drafter", choice.drafter}, {"lookup", choice.lookup},

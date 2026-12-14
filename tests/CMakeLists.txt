@@ -387,6 +387,7 @@ flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
+flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(dv_models_test models/dv_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp)
 flyx_add_unit_test(layer_work_test models/layer_work_test.cpp)
@@ -686,6 +687,8 @@ add_test(NAME round_costs_plausible COMMAND calibrate_test)
 add_test(NAME round_costs_learned COMMAND round_costs_test)
 # A drafter's stopping policy: live round costs in, what it learned kept, a round's real time its throughput (no model).
 add_test(NAME confidence_stopper COMMAND confidence_test)
+# How each drafter kind's adaptive rounds stop and their checkpoints, a block drafter's from 0 (no model file).
+add_test(NAME drafter_stop COMMAND drafter_stop_test)
 # A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
 # on the CPU beside the GPU's, a native indexer's sparse K/V (no model, no GPU).
 add_test(NAME decode_round_cost COMMAND decode_round_cost_test)

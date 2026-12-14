@@ -55,10 +55,12 @@ struct RoundChoice {
   int drafter = -1;       // the drafter that drafts them (-1: none, or looked up)
   bool adaptive = false;  // run the drafter's intra-round adaptive stopping plan
 
-  // A parallel adaptive round pays for its full backbone even when it verifies a shorter chain, so it measures a
-  // fixed plan's cost only when it verified its full width (no early stop).
+  // An adaptive round's work is the fixed plan's of the drafts it verified where it drafted those only: a step
+  // drafter's (FLYX_STOP_STEP).  A block drafter's pays for its whole block whatever it verifies (none of it
+  // included), and DSpark's may verify fewer drafts than it drafted (FLYX_STOP_STEP_EARLIER), so theirs measure a
+  // fixed plan's cost only when they verified their full width (no early stop).
   bool measures_fixed_cost(const interfaces::Model& model, int actual_drafts = -1) const {
-    return !adaptive || model.drafts_sequentially(drafter) || (actual_drafts > 0 && actual_drafts == width);
+    return !adaptive || model.stop_mode(drafter) == FLYX_STOP_STEP || (actual_drafts > 0 && actual_drafts == width);
   }
 };
 
@@ -151,8 +153,10 @@ class RoundChooser {
   // (a round launched past the end of the reply does not).  tokens: the
   // sequence after it; in_flight: rounds still not read.  learn: the reply
   // goes on (false for rounds read after it ended).  trunk_accepted: a tree's
-  // drafts its trunk accepted (SpecController::observe).  ms: what the round took where the clock tells it (the
-  // session's rounds alone on the device: RoundCosts::observe's), else 0.  costs_learned: that time taught the
+  // drafts its trunk accepted (SpecController::observe).  actual_width: the drafts an adaptive round verified (its
+  // checkpoint, 0 included: a block drafter's stop that verified none of its block; -1: a fixed round's width).
+  // ms: what the round took where the clock tells it (the session's rounds alone on the device:
+  // RoundCosts::observe's), else 0.  costs_learned: that time taught the
   // engine's costs (configure's `costs`) the round's plan (RoundChoice::measures_fixed_cost), so Priced need not.
   void result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens, int in_flight,
               bool learn, int trunk_accepted = 0, int actual_width = -1, const float* draft_prob = nullptr,

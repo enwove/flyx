@@ -88,6 +88,7 @@ class FakeModel final : public interfaces::Model {
     return sole_ ? widths_ : std::vector<int>{3, 7, 15};
   }
   std::vector<int> adaptive_checkpoints(int) const override { return sole_ ? std::vector<int>{} : std::vector<int>{3, 7}; }
+  flyx_stop_mode stop_mode(int) const override { return sole_ ? FLYX_STOP_NONE : FLYX_STOP_STEP; }
   int trained_ctx() const override { return 0; }
   int block_drafts(int) const override { return sole_ ? 0 : 15; }  // one pass: its widest chain; trees only: none
   bool drafts_trees(int) const override { return sole_; }

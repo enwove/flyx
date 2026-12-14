@@ -19,8 +19,8 @@
 namespace flyx::models {
 
 namespace {
-// Structural properties of a drafter kind; policy functions (draft_widths, adaptive_checkpoints, block_drafts)
-// decide from these traits plus target properties (verify_scales_with_width) rather than per-drafter branches.
+// Structural properties of a drafter kind; policy functions (draft_widths, drafter_stop, block_drafts) decide from
+// these traits plus target properties (verify_scales_with_width) rather than per-drafter branches.
 struct DrafterTraits {
   bool sequential;        // drafts one token per step; stopping early saves both draft and verify work
   bool tree_only;         // drafts trees over a persistent canvas (DV)
@@ -29,12 +29,18 @@ struct DrafterTraits {
   bool trees_by_default;  // its trees beside its chains pay on attention-only targets (drafts_trees_by_default)
   bool trees_beside_recurrence;  // ... on a gated delta net's too, whose tree recurrence a tree's rows run
   bool widest_trees;      // its trees are of FLYX_MAX_ROWS - 1 drafts only (EAGLE-4's: its chain and the branches)
-  // A block drafted at once whose drafts a small head then refines one at a time: a step costs little beside the
-  // verify row its draft adds, so a round that stops may verify fewer drafts than it has (draft_steps_cheap).  Not a
-  // sequential drafter's, whose step is a pass of a layer: with earlier checkpoints allowed Qwen3.8-27B's MTP rounds
-  // gave up drafts that paid (RTX 5070 Ti, 24 chat prompts of 256 tokens: 3.06 -> 2.99 tokens a round, 144.4 ->
-  // 142.4 tok/s), the checkpoints' costs counting as saved the draft steps a stop has paid.
-  bool refines_by_step;
+  // How its adaptive rounds stop (flyx_program::stop_mode; drafter_stop says where they pay):
+  // - FLYX_STOP_STEP: a step a draft, each a pass of a layer (MTP, EAGLE-4), and what is drafted is verified.  With
+  //   earlier checkpoints allowed Qwen3.8-27B's MTP rounds gave up drafts that paid (RTX 5070 Ti, 24 chat prompts of
+  //   256 tokens: 3.06 -> 2.99 tokens a round, 144.4 -> 142.4 tok/s), the checkpoints' costs counting as saved the
+  //   draft steps a stop has paid.
+  // - FLYX_STOP_STEP_EARLIER: a block drafted at once whose drafts a small head then refines one at a time (DSpark): a
+  //   step costs little beside the verify row its draft adds, so a round that stops may verify fewer drafts than it
+  //   has.
+  // - FLYX_STOP_BLOCK: a block drafted in one pass (DFlash2, DFlash, DSpine): the stop chooses how much of it to
+  //   verify, none of it included (its first checkpoint 0).
+  // - FLYX_STOP_NONE: trees over a canvas (DV), no chain to stop.
+  flyx_stop_mode stop;
 };
 
 // Every drafter kind: the --drafter mode naming it (its word: interfaces::kDrafterModes), its name in messages, its
@@ -46,21 +52,20 @@ struct DrafterInfo {
   DrafterTraits traits;
 };
 constexpr DrafterInfo kDrafters[] = {
-    {Drafter::kMtp, interfaces::DrafterMode::kMtp, "MTP", {.sequential = true}},
-    {Drafter::kDFlash2, interfaces::DrafterMode::kDFlash2, "DFlash2", {.block = true}},
-    {Drafter::kDFlash, interfaces::DrafterMode::kDFlash, "DFlash",
-     {.block = true}},
+    {Drafter::kMtp, interfaces::DrafterMode::kMtp, "MTP", {.sequential = true, .stop = FLYX_STOP_STEP}},
+    {Drafter::kDFlash2, interfaces::DrafterMode::kDFlash2, "DFlash2", {.block = true, .stop = FLYX_STOP_BLOCK}},
+    {Drafter::kDFlash, interfaces::DrafterMode::kDFlash, "DFlash", {.block = true, .stop = FLYX_STOP_BLOCK}},
     {Drafter::kDSpark, interfaces::DrafterMode::kDSpark, "DSpark",
-     {.block = true, .trees_by_default = true, .refines_by_step = true}},
-    {Drafter::kDSpine, interfaces::DrafterMode::kDSpine, "DSpine",
-     {.block = true}},
+     {.block = true, .trees_by_default = true, .stop = FLYX_STOP_STEP_EARLIER}},
+    {Drafter::kDSpine, interfaces::DrafterMode::kDSpine, "DSpine", {.block = true, .stop = FLYX_STOP_BLOCK}},
     {Drafter::kEagle4, interfaces::DrafterMode::kEagle4, "EAGLE-4",
      {.sequential = true,
       .tapped = true,
       .trees_by_default = true,
       .trees_beside_recurrence = true,
-      .widest_trees = true}},
-    {Drafter::kDv, interfaces::DrafterMode::kDv, "DV", {.tree_only = true}},
+      .widest_trees = true,
+      .stop = FLYX_STOP_STEP}},
+    {Drafter::kDv, interfaces::DrafterMode::kDv, "DV", {.tree_only = true, .stop = FLYX_STOP_NONE}},
 };
 
 const DrafterInfo* info(Drafter d) {
@@ -104,7 +109,7 @@ bool drafts_trees_by_default(Drafter d, bool recurrent) {
   return t.trees_by_default && (!recurrent || t.trees_beside_recurrence);
 }
 
-// Width ladder and intra-round adaptive stopping, driven by drafter traits + target structure:
+// Width ladder, driven by drafter traits + target structure (drafter_stop: the checkpoints of its adaptive rounds):
 // - Sequential drafters (MTP, EAGLE-4): tensor-core aligned 1, 3, 5, 7, ..., max_drafts (<= 15).
 // - Parallel block drafters: {1, 2, 3, 5, 7} when target verify cost scales steeply with width (e.g. sparse MoE, where
 //   each draft row reads its own experts: one or two drafts often pay where three do not), {3, 7} on dense targets,
@@ -131,28 +136,43 @@ std::vector<int> Model::draft_widths(int d) const {
   return widths;
 }
 
-std::vector<int> Model::adaptive_checkpoints(int d) const {
-  const DrafterBlock& b = drafters_.at(size_t(d));
-  const DrafterTraits tr = drafter_traits(b.kind);
-  if (b.max_drafts <= 0 || tr.tree_only) return {};  // tree-only drafters (DV): no intra-round chain stop
+DrafterStop drafter_stop(Drafter d, const std::vector<int>& widths, int max_drafts, bool verify_scales_with_width) {
+  const flyx_stop_mode mode = drafter_traits(d).stop;
   // Intra-round GPU confidence stopping (stop_decide_step / stop_decide_block) pays whenever cutting verify width
   // saves substantial work:
-  // - sequential drafters save both remaining draft steps and verify rows;
-  // - targets with steep verify-cost scaling (e.g. sparse MoE active-expert fan-out) benefit on any block drafter.
+  // - step drafters (FLYX_STOP_STEP) save both remaining draft steps and verify rows, on any target;
+  // - targets with steep verify-cost scaling (e.g. sparse MoE active-expert fan-out) benefit on any drafter.
   // Dense targets paired with block drafters have nearly flat verify cost across widths (RTX PRO 6000, QUASAR NVFP4
-  // 27B + DFlash2: adaptive 425-439 vs fixed 443-494 tok/s on code) and avoid extra verify subgraphs in VRAM.
-  if (!tr.sequential && !verify_scales_with_width_) return {};
-  // Keep a drafter's adaptive graph within its trained block (b.max_drafts); stretching every adaptive round past the
+  // 27B + DFlash2: adaptive 425-439 vs fixed 443-494 tok/s on code) and avoid extra verify subgraphs in VRAM; DSpark's
+  // refinement steps cost little beside a verify row, so the same holds for it.
+  if (mode == FLYX_STOP_NONE || max_drafts <= 0) return {};
+  if (mode != FLYX_STOP_STEP && !verify_scales_with_width) return {};
+  // Keep a drafter's adaptive graph within its trained block (max_drafts); stretching every adaptive round past the
   // trained block degrades bidirectional draft quality and adds draft/verify work (stretched widths stay in
   // draft_widths for explicit --width or widened high-acceptance runs).
-  std::vector<int> cps;
-  for (int w : draft_widths(d))
-    if (w <= b.max_drafts) cps.push_back(w);
-  return cps.size() > 1 ? cps : std::vector<int>{};
+  int widest = 0;
+  for (int w : widths)
+    if (w <= max_drafts) widest = std::max(widest, w);
+  // Of its widths up to the widest: a step drafter's tensor-core aligned 1, 3, 5, 7; a block drafter's 1, 2, 3, 5, 7
+  // (one or two drafts often pay on a sparse MoE where three do not), after 0: its block is drafted before the stop,
+  // which may verify none of it where its confidence says none pays.
+  const std::vector<int> ladder =
+      mode == FLYX_STOP_BLOCK ? std::vector<int>{1, 2, 3, 5, 7} : std::vector<int>{1, 3, 5, 7};
+  DrafterStop out{mode, {}};
+  if (mode == FLYX_STOP_BLOCK) out.checkpoints.push_back(0);
+  for (int w : widths)
+    if (w > 0 && w <= widest && (w == widest || std::find(ladder.begin(), ladder.end(), w) != ladder.end()))
+      out.checkpoints.push_back(w);
+  if (out.checkpoints.size() < 2 || out.checkpoints.size() > size_t(FLYX_MAX_STOP_BUCKETS)) return {};
+  return out;
+}
+
+DrafterStop Model::stop(int d) const {
+  const DrafterBlock& b = drafters_.at(size_t(d));
+  return drafter_stop(b.kind, draft_widths(d), b.max_drafts, verify_scales_with_width_);
 }
 
 bool Model::drafts_sequentially(int d) const { return drafter_traits(drafters_.at(size_t(d)).kind).sequential; }
-bool Model::draft_steps_cheap(int d) const { return drafter_traits(drafters_.at(size_t(d)).kind).refines_by_step; }
 
 int Model::block_drafts(int d) const {
   const DrafterBlock& b = drafters_.at(size_t(d));

@@ -92,10 +92,11 @@ int lower_round_with_cold_path(const flyx_backend_api* api, flyx_bmodel* bm, con
                                flyx_plan** out, bool adaptive) {
   if (adaptive && drafter >= 0) {
     const std::vector<int> cps = model.adaptive_checkpoints(drafter);
-    if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS) return -1;
+    const flyx_stop_mode mode = model.stop_mode(drafter);
+    if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS || mode == FLYX_STOP_NONE) return -1;
     auto rnd = model.round_program(cps.back(), drafter, false);
     flyx_program rp{FLYX_PHASE_ROUND, cps.back(), cps.back() + 1, static_cast<int32_t>(rnd.size()), rnd.data(),
-                    static_cast<int32_t>(cps.size()), cps.data(), model.draft_steps_cheap(drafter) ? 1 : 0};
+                    static_cast<int32_t>(cps.size()), cps.data(), mode};
     rp.cold_path = to_abi_cold_path(cold_path);
     rp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
     return api->lower(bm, &rp, out);
@@ -292,10 +293,11 @@ bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model
     out->adaptive_checkpoints.resize(size_t(model.drafters()));
     for (int d = 0; d < model.drafters(); ++d) {
       const std::vector<int> cps = model.adaptive_checkpoints(d);
-      if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS) continue;
+      const flyx_stop_mode mode = model.stop_mode(d);
+      if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS || mode == FLYX_STOP_NONE) continue;
       auto rnd = model.round_program(cps.back(), d, false);
       flyx_program rp{FLYX_PHASE_ROUND, cps.back(), cps.back() + 1, static_cast<int32_t>(rnd.size()), rnd.data(),
-                      static_cast<int32_t>(cps.size()), cps.data(), model.draft_steps_cheap(d) ? 1 : 0};
+                      static_cast<int32_t>(cps.size()), cps.data(), mode};
       flyx_plan* plan = nullptr;
       const int rc = api->lower(bm, &rp, &plan);
       if (rc == FLYX_ERR_OOM) return out->oom = true, *err = std::string("lower adaptive: ") + api->last_error(), false;

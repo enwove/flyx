@@ -2,13 +2,16 @@
 // ConfidenceStopper (core/speculation/confidence.h): the costs a stopper prices its checkpoints by follow the engine's
 // learned round costs (update_costs) without losing what it learned (acceptance by position, the head's calibration,
 // the throughput lambda); costs are sanitized as configure() sanitizes them; a round's real time is what moves lambda.
-// No model.
+// A block drafter's checkpoint 0 (FLYX_STOP_BLOCK: a stop that verifies none of the block it drafted) is priced with
+// that block, its rounds move lambda alone, and the device's decision (ops::stop_decide_block_ref) verifies none where
+// the drafts' confidence is low.  No model.
 #include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "core/speculation/confidence.h"
+#include "ops/speculation/ref.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -82,6 +85,99 @@ void observe_takes_the_real_time() {
         "observe: without a time, its bucket's cost (" + std::to_string(priced.policy().lambda) + ")");
 }
 
+// Qwen4-35B at 32K with DFlash2: plain decoding 7.24 ms, 1, 2, 3 drafts 9.15, 10.53, 11.46 ms; the block about 0.95 ms.
+const std::vector<int> kBlockWidths = {0, 1, 2, 3, 5, 7, 15};
+const std::vector<double> kBlockCosts = {7.24, 9.15, 10.53, 11.46, 13.1, 14.9, 21.0};
+constexpr double kPlain = 7.24;
+
+void block_none_priced_with_its_block() {
+  ConfidenceStopper s;
+  s.configure(kBlockWidths, kBlockCosts, kPlain);
+  const flyx_stop_policy& p = s.policy();
+  const double want = 9.15 - (11.46 - 9.15) / 2;  // the first checkpoint less a verify row, by the slope to the third
+  check(s.ready() && p.widths[0] == 0 && std::fabs(p.costs[0] - want) < 1e-3 && p.costs[0] > kPlain &&
+            p.costs[0] < p.costs[1],
+        "checkpoint 0: plain decoding's cost plus the block drafted before the stop (" + std::to_string(p.costs[0]) +
+            ", want " + std::to_string(want) + ")");
+  check(std::fabs(s.bucket_cost(0) - want) < 1e-3, "bucket_cost(0) reads the block's price");
+  for (int i = 1; i < 7; ++i)
+    check(p.costs[i] == float(kBlockCosts[size_t(i)]), "the positive checkpoints keep their costs");
+
+  ConfidenceStopper two;  // 0, 1, 2: the slope from the first to the second
+  two.configure({0, 1, 2}, {7.24, 9.15, 10.53}, kPlain);
+  check(std::fabs(two.policy().costs[0] - (9.15 - 1.38)) < 1e-3,
+        "three checkpoints: the slope from the first positive to the second (" +
+            std::to_string(two.policy().costs[0]) + ")");
+  ConfidenceStopper one;  // 0 and one positive: half the way to plain decoding
+  one.configure({0, 3}, {7.24, 11.46}, kPlain);
+  check(std::fabs(one.policy().costs[0] - (11.46 - 0.5 * (11.46 - 7.24))) < 1e-3,
+        "one positive checkpoint: half the way from it to plain decoding (" + std::to_string(one.policy().costs[0]) +
+            ")");
+  ConfidenceStopper steep;  // a slope that would go below plain decoding: plain decoding's
+  steep.configure({0, 2, 3}, {7.24, 9.0, 12.0}, kPlain);
+  check(std::fabs(steep.policy().costs[0] - kPlain) < 1e-3, "never below plain decoding's cost");
+
+  // The live costs are priced the same way.
+  s.update_costs({8.0, 10.0, 11.5, 12.5, 14.0, 16.0, 22.0}, 8.0);
+  const double live = 10.0 - (12.5 - 10.0) / 2;
+  check(std::fabs(s.policy().costs[0] - live) < 1e-3 && s.policy().costs[0] > 8.f,
+        "update_costs: checkpoint 0 priced with the block at the live costs (" + std::to_string(s.policy().costs[0]) +
+            ")");
+}
+
+void none_verified_moves_lambda_only() {
+  ConfidenceStopper s;
+  s.configure(kBlockWidths, kBlockCosts, kPlain);
+  const float prob[15] = {0.9f, 0.8f, 0.7f, 0.4f, 0.3f, 0.2f, 0.1f};
+  const float margin[15] = {5.f, 4.f, 3.f, 1.f, 0.5f, 0.2f, 0.1f};
+  for (int k = 0; k < 8; ++k) s.observe(7, k % 4, prob, margin, 15.0);
+  const flyx_stop_policy before = s.policy();
+  s.observe(0, 0, prob, margin, 8.5);
+  const flyx_stop_policy& after = s.policy();
+  const float want = 0.9f * before.lambda + 0.1f * float(1.0 / 8.5);
+  check(std::fabs(after.lambda - want) < 1e-6f,
+        "a round of no drafts: lambda moves toward one token over its real time (" + std::to_string(after.lambda) +
+            ")");
+  check(std::memcmp(before.p_pos, after.p_pos, sizeof before.p_pos) == 0 && before.w_bias == after.w_bias &&
+            before.w_margin == after.w_margin && before.w_logit_p == after.w_logit_p,
+        "a round of no drafts: acceptance by position and the head's calibration unchanged (no draft tested)");
+  ConfidenceStopper priced;
+  priced.configure(kBlockWidths, kBlockCosts, kPlain);
+  const float lam = priced.policy().lambda;
+  priced.observe(0, 0, nullptr, nullptr, 0.0);
+  check(std::fabs(priced.policy().lambda - (0.9f * lam + 0.1f * float(1.0 / priced.bucket_cost(0)))) < 1e-6f,
+        "a round of no drafts without a time: checkpoint 0's price");
+
+  ConfidenceStopper steps = trained();  // no checkpoint 0: a round of no drafts is none of its rounds
+  const flyx_stop_policy steps_before = steps.policy();
+  steps.observe(0, 0, nullptr, nullptr, 5.0);
+  check(std::memcmp(&steps_before, &steps.policy(), sizeof steps_before) == 0,
+        "a stopper without checkpoint 0 ignores a round of no drafts");
+}
+
+void block_stops_at_none_when_unsure() {
+  ConfidenceStopper s;
+  s.configure(kBlockWidths, kBlockCosts, kPlain);
+  flyx_stop_policy p = s.policy();
+  p.lambda = 0.25f;  // tokens a millisecond, fixed so the decisions below do not hang on the prior's value
+  double prob[FLYX_MAX_ROWS], margin[FLYX_MAX_ROWS];
+  auto all = [&](double pr, double mg) {
+    for (int k = 0; k < FLYX_MAX_ROWS; ++k) prob[k] = pr, margin[k] = mg;
+  };
+  all(0.01, 0.0);
+  check(ops::stop_decide_block_ref(prob, margin, p) == 0, "drafts the head doubts: verify none of the block");
+  all(0.99, 10.0);
+  check(p.widths[ops::stop_decide_block_ref(prob, margin, p)] >= 3, "drafts the head is sure of: verify many");
+  // Where one draft just pays against the block's price, plain decoding's price would have stopped at none: the draft
+  // it counts as saved was paid before the stop.
+  all(0.05, 0.0);
+  check(ops::stop_decide_block_ref(prob, margin, p) == 1, "a draft that pays beside the drafted block: verify it");
+  flyx_stop_policy raw = p;
+  raw.costs[0] = float(kPlain);
+  check(ops::stop_decide_block_ref(prob, margin, raw) == 0,
+        "priced at plain decoding's cost the same draft would be dropped (the sunk block counted as saved)");
+}
+
 }  // namespace
 
 int main() {
@@ -90,5 +186,8 @@ int main() {
   update_sanitizes();
   update_refuses_other_lengths();
   observe_takes_the_real_time();
+  block_none_priced_with_its_block();
+  none_verified_moves_lambda_only();
+  block_stops_at_none_when_unsure();
   return flyx::test::finish("confidence_test");
 }
