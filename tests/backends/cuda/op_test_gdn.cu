@@ -2,6 +2,7 @@
 // Kernel tests: gated delta nets: the round kernel, the chunked prefill recurrence, the grouped conv.
 #include "tests/backends/cuda/op_test.cuh"
 #include "ops/attention/ref.h"
+#include "ops/dtype/ref.h"
 #include "ops/ple/ref.h"
 #include "ops/qsa/ref.h"
 #include "ops/qsa/store.h"
@@ -640,6 +641,187 @@ void test_sparse_index_rollback_and_prec() {
     const bool exact = down_i(sel1, size_t(R2) * k2) == down_i(sel2, size_t(R2) * k2);
     std::printf("  %-4s 2-stage chunked select == 1-stage (20000 groups, cutoff ties)\n", exact ? "ok" : "FAIL");
     if (!exact) ++g_fail;
+  }
+}
+
+// qsa_select_groups against the canonical top groups (the larger score first, ties to the earlier group, kept in
+// ascending group order; a score at or below zero, or NaN, counts as zero as the select's keys do) on scores built to
+// reach each way the select ends: distinct scores (the kth key's bin whole at some pass), ties at the cut (all three
+// radix passes), all zeros and zeros at the cut (bin 0 of equal keys), denormals beside the zeros at the cut (bin 0 of
+// unequal keys), a bin taken whole at the first pass and at the second.  Rows of 8192 groups keeping 2048 and 512
+// (Qwen4's 32K), short rows and rows that keep every group (n <= keep), 16384 (the most registers), 20000 without
+// scratch (the select reading its scores again a sweep) and with it (2-stage), 40000 keeping 1024 (2-stage, the
+// merge past its registers).  Every row's groups, bit for bit.
+void test_qsa_select() {
+  std::printf("qsa select\n");
+  struct Config {
+    int n_max, keep, rows;
+    bool scratch;
+  };
+  const Config configs[] = {
+      {8192, 2048, 4, false}, {8192, 512, 4, false}, {3000, 64, 3, false},  {66, 64, 4, false},
+      {16384, 512, 2, false}, {20000, 300, 2, false}, {20000, 300, 3, true}, {40000, 1024, 2, true},
+  };
+  enum Pattern { kDistinct, kTies, kZeros, kZerosAtCut, kDenormalsAtCut, kBinWhole0, kBinWhole1, kPatterns };
+  const char* names[kPatterns] = {"distinct", "ties at the cut",       "all zeros",         "zeros at the cut",
+                                  "denormals at the cut", "bin whole at pass 0", "bin whole at pass 1"};
+  auto key_of = [](float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    return v > 0.f ? u : 0u;
+  };
+  for (const Config& c : configs) {
+    const int stride = c.n_max + 1, position = c.n_max - c.rows;  // groups of 1: row r sees position + r + 1
+    float* d_scores = dev<float>(size_t(c.rows) * stride);
+    int* d_selected = dev<int>(size_t(c.rows) * c.keep);
+    void* scratch = c.scratch ? dev<uint8_t>(qsa_select_scratch_bytes(c.rows, c.keep)) : nullptr;
+    SparseIndex ix{};
+    ix.group = 1;
+    ix.keep = c.keep;
+    const DevParams* p = params(position);
+    for (int pattern = 0; pattern < kPatterns; ++pattern) {
+      seed("qsa select", c.n_max, c.keep, pattern);
+      std::uniform_real_distribution<float> u01(0.f, 1.f);
+      std::uniform_int_distribution<int> pick(0, c.n_max - 1);
+      std::vector<float> scores(size_t(c.rows) * stride, 0.f);
+      for (int r = 0; r < c.rows; ++r) {
+        float* s = &scores[size_t(r) * stride];
+        const int n = position + r + 1;
+        // Set `count` distinct groups of the row's first n to value(k), k = 0 .. count - 1.
+        auto scatter = [&](int count, auto value) {
+          std::vector<int> ids(n);
+          std::iota(ids.begin(), ids.end(), 0);
+          std::shuffle(ids.begin(), ids.end(), rng);
+          for (int k = 0; k < std::min(count, n); ++k) s[ids[k]] = value(k);
+        };
+        switch (pattern) {
+          case kDistinct:  // half below zero; the rest over 20 octaves
+            for (int i = 0; i < n; ++i) s[i] = u01(rng) < 0.5f ? -u01(rng) : std::exp2(20.f * u01(rng) - 10.f);
+            break;
+          case kTies:  // five values (zero among them) and a NaN or minus zero here and there
+            for (int i = 0; i < n; ++i) s[i] = 0.5f * float(pick(rng) % 5);
+            for (int k = 0; k < 8; ++k) s[pick(rng) % n] = k & 1 ? std::nanf("") : -0.f;
+            break;
+          case kZeros:
+            for (int i = 0; i < n; ++i) s[i] = i % 3 ? -1.f : 0.f;
+            break;
+          case kZerosAtCut:  // fewer positives than kept
+            for (int i = 0; i < n; ++i) s[i] = -u01(rng);
+            scatter(c.keep / 2, [&](int) { return 0.25f + u01(rng); });
+            break;
+          case kDenormalsAtCut:  // fewer positives than kept, then denormals (bin 0 of the first pass), then zeros
+            scatter(c.keep / 2 + c.keep / 4, [&](int k) {
+              return k < c.keep / 2 ? 1.f + u01(rng) : std::ldexp(float(1 + k % 7), -140);
+            });
+            break;
+          case kBinWhole0:  // keep - 3 large, then three in one first-pass bin (1, 1 + 2^-5, 1 + 2^-6), the rest small
+            for (int i = 0; i < n; ++i) s[i] = 0.01f * u01(rng);
+            scatter(c.keep, [&](int k) {
+              return k < c.keep - 3 ? 1000.f + float(k) : 1.f + std::ldexp(1.f, -(4 + c.keep - k));
+            });
+            break;
+          case kBinWhole1:  // keep - 3 large, then five in one first-pass bin differing in the second pass's bits
+            for (int i = 0; i < n; ++i) s[i] = 0.01f * u01(rng);
+            scatter(c.keep + 2, [&](int k) {
+              return k < c.keep - 3 ? 1000.f + float(k) : 1.f + std::ldexp(float(k - c.keep + 4), -8);
+            });
+            break;
+        }
+      }
+      CK(cudaMemcpy(d_scores, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+      CK(cudaMemset(d_selected, 0xff, size_t(c.rows) * c.keep * sizeof(int)));
+      qsa_select_groups(ix, d_scores, stride, d_selected, 0, c.rows, p, nullptr, 0, scratch);
+      const auto got = down_i(d_selected, size_t(c.rows) * c.keep);
+      std::vector<int> want(size_t(c.rows) * c.keep, -1);
+      for (int r = 0; r < c.rows; ++r) {
+        const int n = position + r + 1;
+        const float* s = &scores[size_t(r) * stride];
+        std::vector<int> order(n);
+        std::iota(order.begin(), order.end(), 0);
+        if (n > c.keep) {
+          std::partial_sort(order.begin(), order.begin() + c.keep, order.end(), [&](int a, int b) {
+            const uint32_t ka = key_of(s[a]), kb = key_of(s[b]);
+            return ka != kb ? ka > kb : a < b;
+          });
+          order.resize(c.keep);
+          std::sort(order.begin(), order.end());
+        }
+        std::copy(order.begin(), order.end(), want.begin() + size_t(r) * c.keep);
+      }
+      const bool ok = got == want;
+      std::printf("  %-4s select %5d groups keep %4d%s: %s\n", ok ? "ok" : "FAIL", c.n_max, c.keep,
+                  c.scratch ? " (2-stage)" : "", names[pattern]);
+      if (!ok) ++g_fail;
+    }
+  }
+}
+
+// The wide pass's tensor-core scores of FP8 group keys (k_score_groups_tc: a CTA's next tile read into registers
+// during its MMAs) against float64 (binary16 queries, e4m3 keys, the float32 scale a group, ReLU a head, the heads'
+// sum over sqrt(dim)), and bit for bit across tiles: the keys repeat every 256 tiles, so a CTA's second and third
+// tiles (read during the MMAs before them) score exactly what its first (read before any) does.  Indexer widths
+// 4 x 128 (Qwen4), 2 x 256 and 8 x 64, 20000 groups.
+void test_qsa_score_tc_fp8() {
+  std::printf("qsa score TC FP8\n");
+  struct Shape {
+    int dim, heads;
+  };
+  for (const Shape sh : {Shape{128, 4}, Shape{256, 2}, Shape{64, 8}}) {
+    const int D = sh.dim, Q = sh.heads, G = 4, R = 16, ng = 20000, keep = 16;
+    const int bn = D == 256 ? 32 : 64, period = 256 * bn;  // k_score_groups_tc's FP8 tile and its 256 CTAs a row
+    seed("qsa score tc fp8", D, Q);
+    std::uniform_int_distribution<int> byte(0, 253);
+    std::uniform_real_distribution<float> scale(0.5f, 2.f);
+    std::vector<uint8_t> keys(size_t(ng) * D);
+    std::vector<float> scales(ng);
+    for (int g = 0; g < ng; ++g) {
+      if (g >= period) {
+        std::copy_n(&keys[size_t(g - period) * D], D, &keys[size_t(g) * D]);
+        scales[g] = scales[g - period];
+        continue;
+      }
+      for (int d = 0; d < D; ++d) {
+        const int b = byte(rng);
+        keys[size_t(g) * D + d] = uint8_t(b == 0x7f ? 0xfe : b);  // no NaN code
+      }
+      scales[g] = scale(rng);
+    }
+    IndexCache cache = make_index_cache(ng + 2, 64, D, kIndexFp8);
+    CK(cudaMemcpy(cache.groups, keys.data(), keys.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(cache.group_scales, scales.data(), scales.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const Vec proj = randv(size_t(R) * (Q + 1) * D);
+    SparseIndex ix{};
+    ix.dim = D;
+    ix.heads = Q;
+    ix.group = G;
+    ix.keep = keep;
+    const int position = ng * G - R, stride = ng + 1;
+    float* scores = dev<float>(size_t(R) * stride);
+    qsa_score_groups(ix, up(proj), cache, 0, R, scores, stride, params(position), nullptr, 0, true);
+    const Vec got = down(scores, size_t(R) * stride);
+    Vec want(got.size(), 0.0), got_seen(got.size(), 0.0);
+    bool periodic = true;
+    for (int r = 0; r < R; ++r) {
+      const int n = (position + r + 1) / G;
+      for (int g = 0; g < n; ++g) {
+        double total = 0;
+        for (int h = 0; h < Q; ++h) {
+          double dot = 0;
+          for (int d = 0; d < D; ++d) {
+            const double q = from_f16(to_f16(float(proj[(size_t(r) * (Q + 1) + h) * D + d])));
+            dot += q * ops::e4m3_to_double(keys[size_t(g) * D + d]);
+          }
+          total += std::max(0.0, dot * scales[g]);
+        }
+        want[size_t(r) * stride + g] = total / std::sqrt(double(D));
+        got_seen[size_t(r) * stride + g] = got[size_t(r) * stride + g];
+        if (g >= period && got[size_t(r) * stride + g] != got[size_t(r) * stride + g - period]) periodic = false;
+      }
+    }
+    const std::string tag = std::to_string(Q) + " x " + std::to_string(D);
+    expect("score TC FP8 vs float64 (" + tag + ")", got_seen, want, 2e-6);
+    std::printf("  %-4s score TC FP8 pipelined tiles == first tiles (%s)\n", periodic ? "ok" : "FAIL", tag.c_str());
+    if (!periodic) ++g_fail;
   }
 }
 

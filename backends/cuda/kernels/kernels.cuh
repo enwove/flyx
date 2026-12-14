@@ -1397,7 +1397,14 @@ void qsa_stage_decode(const QsaCache& c, const KvRef& dst, const void* src_k, co
 void qsa_write_index(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p,
                      const TreeRows* tree, cudaStream_t st);
 // Stage 2: score materialized `cache.groups` (and tree-crossing groups from `cache.raw`) for rows [first, first + n)
-// and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order.
+// and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order: the scores
+// (qsa_score_groups: `scores[n, score_stride]`, a row's groups 0 .. its count - 1), then the select
+// (qsa_select_groups, past kQsaSelectSplitMin groups in chunks where `select_scratch` takes them).
+void qsa_score_groups(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
+                      int score_stride, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                      bool prefill_tc = false);
+void qsa_select_groups(SparseIndex index, const float* scores, int score_stride, int* selected, int first, int n,
+                       const DevParams* p, const TreeRows* tree, cudaStream_t st, void* select_scratch = nullptr);
 void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int score_stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                           bool prefill_tc = false, void* select_scratch = nullptr);

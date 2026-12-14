@@ -40,6 +40,8 @@ void test_qsa_all() {
   test_sparse_index_indirection();
   test_sparse_index_prefill_tc();
   test_sparse_index_rollback_and_prec();
+  test_qsa_select();
+  test_qsa_score_tc_fp8();
   test_qsa_store_bits();
   test_qsa_fetch_probe();
   for (bool overflow : {false, true}) {

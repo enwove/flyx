@@ -18,8 +18,7 @@ namespace {
 constexpr int kScoreWarps = 8;
 constexpr int kMatWarps = 8;
 constexpr int kQsaDecWarps = 4;
-constexpr int kSelectThreads = 1024;
-constexpr int kSelectStage1Threads = 512;
+constexpr int kSelectThreads = 512;
 constexpr float kQsaPScale = 16384.f;
 constexpr int kQsaQueryTop = 14;
 
@@ -515,25 +514,6 @@ __global__ void __launch_bounds__(128)
         cp_async16(&Ks[buf][0][r][c], src_base + size_t(ok ? g : 0) * D + c, ok);
       }
       cp_async_commit();
-    } else if constexpr (PREC == kIndexFp8) {
-      const uint8_t* src_base = static_cast<const uint8_t*>(cache.groups);
-      for (int i = tid; i < BN * (D / 8); i += 128) {
-        const int r = i / (D / 8), c = 8 * (i % (D / 8));
-        const int g = g0 + r;
-        uint4 out_h = make_uint4(0, 0, 0, 0);
-        if (g < seen) {
-          const uint2 bytes = *reinterpret_cast<const uint2*>(src_base + size_t(g) * D + c);
-          uint32_t hw[4];
-          e4m3x4_to_f16bits(bytes.x, hw);
-          e4m3x4_to_f16bits(bytes.y, hw + 2);
-          out_h = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-        }
-        *reinterpret_cast<uint4*>(&Ks[buf][0][r][c]) = out_h;
-      }
-      if (tid < BN) {
-        const int g = g0 + tid;
-        Sc[buf][tid] = g < seen ? cache.group_scales[g] : 0.f;
-      }
     } else {
       const float* src_base = static_cast<const float*>(cache.groups);
       for (int i = tid; i < BN * (D / 4); i += 128) {
@@ -554,12 +534,49 @@ __global__ void __launch_bounds__(128)
     }
   };
 
+  // FP8 keys: a tile's e4m3 bytes and scales are read into registers (fetch_fp8) before the MMAs of the tile ahead of
+  // it and written to the other buffer as binary16 (store_fp8) after them, so the reads overlap the MMAs and a tile
+  // takes one barrier.  The same e4m3x4_to_f16bits conversion and zeros past `seen` as a synchronous load.
+  constexpr int kFp8Loads = PREC == kIndexFp8 ? BN * (D / 8) / 128 : 1;
+  static_assert(PREC != kIndexFp8 || BN * (D / 8) % 128 == 0);
+  uint2 fp8_raw[kFp8Loads];
+  float fp8_scale = 0.f;
+  auto fetch_fp8 = [&](int g0) {
+    const uint8_t* src_base = static_cast<const uint8_t*>(cache.groups);
+#pragma unroll
+    for (int v = 0; v < kFp8Loads; ++v) {
+      const int i = tid + 128 * v, r = i / (D / 8), c = 8 * (i % (D / 8)), g = g0 + r;
+      fp8_raw[v] = g < seen ? *reinterpret_cast<const uint2*>(src_base + size_t(g) * D + c) : make_uint2(0u, 0u);
+    }
+    if (tid < BN) fp8_scale = g0 + tid < seen ? cache.group_scales[g0 + tid] : 0.f;
+  };
+  auto store_fp8 = [&](int g0, int buf) {
+#pragma unroll
+    for (int v = 0; v < kFp8Loads; ++v) {
+      const int i = tid + 128 * v, r = i / (D / 8), c = 8 * (i % (D / 8));
+      uint4 out_h = make_uint4(0, 0, 0, 0);
+      if (g0 + r < seen) {
+        uint32_t hw[4];
+        e4m3x4_to_f16bits(fp8_raw[v].x, hw);
+        e4m3x4_to_f16bits(fp8_raw[v].y, hw + 2);
+        out_h = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+      }
+      *reinterpret_cast<uint4*>(&Ks[buf][0][r][c]) = out_h;
+    }
+    if (tid < BN) Sc[buf][tid] = fp8_scale;
+  };
+
   const int total_tiles = (seen + BN - 1) / BN;
   const int tile_start = blockIdx.x;
   if (tile_start >= total_tiles) return;
 
   int buf = 0;
-  load_k_tile(tile_start * BN, 0);
+  if constexpr (PREC == kIndexFp8) {
+    fetch_fp8(tile_start * BN);
+    store_fp8(tile_start * BN, 0);
+  } else {
+    load_k_tile(tile_start * BN, 0);
+  }
   for (int tile = tile_start; tile < total_tiles; tile += gridDim.x) {
     const int next_tile = tile + gridDim.x;
     const bool has_next = next_tile < total_tiles;
@@ -572,6 +589,9 @@ __global__ void __launch_bounds__(128)
       }
     }
     __syncthreads();
+    if constexpr (PREC == kIndexFp8) {
+      if (has_next) fetch_fp8(next_tile * BN);
+    }
 
     float c_hi[NT][4];
     float c_lo[PARTS == 2 ? NT : 1][4];
@@ -661,7 +681,11 @@ __global__ void __launch_bounds__(128)
       }
     }
 
-    if constexpr (PREC != kIndexFp16) {
+    if constexpr (PREC == kIndexFp8) {
+      // buf ^ 1 was last read by the previous tile's MMAs and epilogue, which every thread finished before this
+      // tile's barrier; the next tile's barrier publishes it.
+      if (has_next) store_fp8(next_tile * BN, buf ^ 1);
+    } else if constexpr (PREC == kIndexFp32) {
       __syncthreads();
       if (has_next) load_k_tile(next_tile * BN, buf ^ 1);
     } else {
@@ -671,138 +695,190 @@ __global__ void __launch_bounds__(128)
   }
 }
 
-// ---- Stage 2B: Fast 3-pass (11+10+10 bit) radix select (1-stage + 2-stage chunked for long decode) ---
+// ---- Stage 2B: top-keep select (1-stage, and 2-stage chunked past kQsaSelectSplitMin groups) ----------------------
 
 __device__ __forceinline__ unsigned score_key(float v) { return v > 0.f ? __float_as_uint(v) : 0u; }
 
-// Find the `want`-th largest non-negative key among `n` scores (3 passes: 11 + 10 + 10 bits = 31 bits),
-// using warp-level zero aggregation to eliminate atomic contention on bin 0 (ReLU zeros).
-template <int THREADS, class FetchKey>
-__device__ void radix_kth_3pass(int n, int want, FetchKey fetch, unsigned* hist, unsigned* out_prefix,
-                                unsigned* out_ties) {
-  __shared__ unsigned s_prefix, s_mask, s_rank;
+// A lane's key slot past the row's end: bit 31, which no score key sets (score_key gives a non-negative float's bits),
+// so it never matches a radix prefix and, compared as a signed int, is below every key.
+constexpr unsigned kNoKey = 0x80000000u;
+
+// Select the `want` largest of `n` keys (fetch(i): key i), ties to the earliest index, and emit them in ascending
+// index order: emit(out_i, i) for the out_i-th kept index i.
+//
+// Warp w of the block takes the contiguous run of 32 * steps keys from w * 32 * steps (steps = ceil(n / THREADS)),
+// its lanes reading 32 consecutive keys at a time: every read is coalesced, and a warp's ballots rank its keys in the
+// block's ascending order without shared memory.  Where steps <= MAXJ each lane reads its keys once into registers
+// and every sweep after that runs out of them; otherwise every sweep reads them again.
+//
+// The kth key comes from a radix select over bits 30..20, 19..10 and 9..0 on shared-memory histograms (the bins
+// scanned by every thread, descending).  It stops early once the keys left in the chosen bin are either all kept
+// (the bin's count is the rank still wanted) or all equal (bin 0 with no key setting a lower bit): every key outside
+// the kept set is then below every key in the bin, so the compare on the bits chosen so far keeps exactly the keys a
+// full 31-bit select keeps (the keys above the kth and its earliest equals).
+template <int THREADS, int MAXJ, class FetchKey, class Emit>
+__device__ void select_top_ordered(int n, int want, FetchKey fetch, Emit emit) {
+  static_assert(THREADS % 32 == 0 && 1024 % THREADS == 0 && 2048 % THREADS == 0 && THREADS >= 64);
+  constexpr int NW = THREADS / 32;
+  constexpr unsigned kAll = 0xffffffffu;
+  __shared__ unsigned hist0[2048], hist1[1024], warp_a[NW], warp_b[NW];
+  __shared__ unsigned s_prefix, s_mask, s_rank, s_done, s_low[3];
   const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int steps = (n + THREADS - 1) / THREADS;
+  const int first_i = warp * 32 * steps + lane;
+  const bool in_regs = steps <= MAXJ;
+  unsigned keys[MAXJ];
+  if (in_regs) {
+#pragma unroll
+    for (int j = 0; j < MAXJ; ++j) {
+      const int i = first_i + 32 * j;
+      keys[j] = j < steps && i < n ? fetch(i) : kNoKey;
+    }
+  }
+  // body(i, key) for each of the lane's keys in ascending order; warp-uniform (every lane takes every step).
+  auto sweep = [&](auto&& body) {
+    if (in_regs) {
+#pragma unroll
+      for (int j = 0; j < MAXJ; ++j)
+        if (j < steps) body(first_i + 32 * j, keys[j]);
+    } else {
+      for (int j = 0; j < steps; ++j) {
+        const int i = first_i + 32 * j;
+        body(i, i < n ? fetch(i) : kNoKey);
+      }
+    }
+  };
+
+  for (int i = t; i < 2048; i += THREADS) hist0[i] = 0u;
+  for (int i = t; i < 1024; i += THREADS) hist1[i] = 0u;
   if (!t) {
-    s_prefix = 0;
-    s_mask = 0;
+    s_prefix = 0u;
+    s_mask = kNoKey;
     s_rank = unsigned(want);
+    s_done = 0u;
+    s_low[0] = s_low[1] = s_low[2] = 0u;
   }
   __syncthreads();
 
-  constexpr int kShifts[3] = {20, 10, 0};
-  constexpr int kBins[3] = {2048, 1024, 1024};
-  constexpr unsigned kMasks[3] = {2047u, 1023u, 1023u};
-
-#pragma unroll
-  for (int pass = 0; pass < 3; ++pass) {
-    const int shift = kShifts[pass], nbins = kBins[pass];
-    const unsigned bmask = kMasks[pass];
-    const unsigned prefix = s_prefix, mask = s_mask;
-    for (int i = t; i < nbins; i += THREADS) hist[i] = 0u;
-    __syncthreads();
-
-    unsigned zero_cnt = 0;
-    for (int i = t; i < n; i += THREADS) {
-      const unsigned k = fetch(i);
-      if ((k & mask) == prefix) {
-        const unsigned b = (k >> shift) & bmask;
-        if (b == 0u) ++zero_cnt;
-        else atomicAdd(hist + b, 1u);
-      }
-    }
-    // Warp-aggregate zero bin count to avoid 1024-thread atomic storm on hist[0].
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) zero_cnt += __shfl_xor_sync(0xffffffffu, zero_cnt, o);
-    if (!lane && zero_cnt) atomicAdd(hist, zero_cnt);
-    __syncthreads();
-
-    // Parallel bin scan on warp 0 (32 lanes x nbins/32 bins, descending from nbins - 1 down to 0).
-    if (warp == 0) {
-      const int per_lane = nbins >> 5;  // 64 for pass 0, 32 for passes 1-2
-      unsigned lsum = 0;
-      const int top_bin = nbins - 1 - lane * per_lane;
-      for (int j = 0; j < per_lane; ++j) lsum += hist[top_bin - j];
-      unsigned incl = lsum;
-#pragma unroll
-      for (int o = 1; o < 32; o <<= 1) {
-        const unsigned u = __shfl_up_sync(0xffffffffu, incl, o);
-        if (lane >= o) incl += u;
-      }
-      const unsigned need = s_rank, excl = incl - lsum;
-      const unsigned hit = __ballot_sync(0xffffffffu, excl < need && incl >= need);
-      if (hit && lane == __ffs(hit) - 1) {
-        unsigned left = need - excl;
-        int chosen = top_bin;
-        for (int j = 0; j < per_lane; ++j) {
-          const unsigned c = hist[top_bin - j];
-          if (left > c) {
-            left -= c;
-          } else {
-            chosen = top_bin - j;
-            break;
-          }
+  // Pass 0 counts into hist0, pass 1 into hist1 (clearing hist0 for pass 2: pass 0's scan is over), pass 2 into hist0.
+  auto radix_pass = [&](auto pass_tag) {
+    constexpr int PASS = decltype(pass_tag)::value;
+    constexpr int SHIFT = PASS == 0 ? 20 : PASS == 1 ? 10 : 0;
+    constexpr int NBINS = PASS == 0 ? 2048 : 1024;
+    constexpr int PER = NBINS / THREADS;
+    constexpr unsigned BMASK = unsigned(NBINS - 1), LOW = (1u << SHIFT) - 1u;
+    unsigned* hist = PASS == 1 ? hist1 : hist0;
+    const unsigned prefix = s_prefix, mask = s_mask, need = s_rank;
+    if (PASS == 1)
+      for (int i = t; i < 1024; i += THREADS) hist0[i] = 0u;
+    unsigned zeros = 0;
+    bool low = false;
+    sweep([&](int, unsigned key) {
+      if ((key & mask) == prefix) {
+        const unsigned b = (key >> SHIFT) & BMASK;
+        if (b) {
+          atomicAdd(hist + b, 1u);
+        } else {
+          ++zeros;
+          low |= (key & LOW) != 0u;
         }
-        s_prefix = prefix | (unsigned(chosen) << shift);
-        s_mask = mask | (bmask << shift);
-        s_rank = left;
       }
-    }
-    __syncthreads();
-  }
-  *out_prefix = s_prefix;
-  *out_ties = s_rank;
-}
-
-template <int THREADS, class FetchKey, class Emit>
-__device__ void select_emit_ordered(int n, unsigned prefix, unsigned ties_kept_u, FetchKey fetch, Emit emit) {
-  __shared__ int above_warps[THREADS / 32], ties_warps[THREADS / 32];
-  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
-  const int run = (n + THREADS - 1) / THREADS;
-  const int lo = min(n, t * run), hi = min(n, lo + run);
-  int above = 0, ties = 0;
-  for (int i = lo; i < hi; ++i) {
-    const unsigned key = fetch(i);
-    above += key > prefix;
-    ties += key == prefix;
-  }
-  int above_in = above, ties_in = ties;
+    });
+    // Bin 0 (ReLU's zeros) a warp at a time: no atomic storm on one address.
 #pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int a = __shfl_up_sync(0xffffffffu, above_in, o);
-    const int b = __shfl_up_sync(0xffffffffu, ties_in, o);
-    if (lane >= o) above_in += a, ties_in += b;
-  }
-  if (lane == 31) above_warps[warp] = above_in, ties_warps[warp] = ties_in;
-  __syncthreads();
-  if (warp == 0) {
-    constexpr int nw = THREADS / 32;
-    int a = lane < nw ? above_warps[lane] : 0;
-    int b = lane < nw ? ties_warps[lane] : 0;
+    for (int o = 16; o > 0; o >>= 1) zeros += __shfl_xor_sync(kAll, zeros, o);
+    if (!lane && zeros) atomicAdd(hist, zeros);
+    if (__any_sync(kAll, low) && !lane) s_low[PASS] = 1u;
+    __syncthreads();
+
+    // Thread t holds bins top .. top - PER + 1 (top = NBINS - 1 - t * PER): a block scan from the highest bin.
+    const int top = NBINS - 1 - t * PER;
+    unsigned c[PER], lsum = 0;
+#pragma unroll
+    for (int k = 0; k < PER; ++k) lsum += c[k] = hist[top - k];
+    unsigned incl = lsum;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-      const int x = __shfl_up_sync(0xffffffffu, a, o);
-      const int y = __shfl_up_sync(0xffffffffu, b, o);
-      if (lane >= o) a += x, b += y;
+      const unsigned u = __shfl_up_sync(kAll, incl, o);
+      if (lane >= o) incl += u;
     }
-    if (lane < nw) above_warps[lane] = a, ties_warps[lane] = b;
-  }
+    if (lane == 31) warp_a[warp] = incl;
+    __syncthreads();
+    unsigned w = lane < NW ? warp_a[lane] : 0u;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const unsigned u = __shfl_up_sync(kAll, w, o);
+      if (lane >= o) w += u;
+    }
+    const unsigned before = __shfl_sync(kAll, w, (warp + 31) & 31);
+    const unsigned excl = (warp ? before : 0u) + incl - lsum;
+    if (excl < need && excl + lsum >= need) {  // exactly one thread: its bins hold the need-th key
+      unsigned left = need - excl, count = 0;
+      int chosen = top;
+      bool found = false;
+#pragma unroll
+      for (int k = 0; k < PER; ++k) {
+        if (!found) {
+          if (left > c[k]) {
+            left -= c[k];
+          } else {
+            found = true;
+            chosen = top - k;
+            count = c[k];
+          }
+        }
+      }
+      unsigned next_mask = mask | (BMASK << SHIFT);
+      bool done = PASS == 2 || left == count;
+      if (chosen == 0 && !s_low[PASS]) {  // every key left is the prefix itself
+        next_mask = kAll;
+        done = true;
+      }
+      s_prefix = prefix | (unsigned(chosen) << SHIFT);
+      s_mask = next_mask;
+      s_rank = left;
+      s_done = done;
+    }
+    __syncthreads();
+  };
+  radix_pass(std::integral_constant<int, 0>{});
+  if (!s_done) radix_pass(std::integral_constant<int, 1>{});
+  if (!s_done) radix_pass(std::integral_constant<int, 2>{});
+
+  // Emit: a key is kept when its chosen bits are above the prefix, or equal and among the first ties_kept such.
+  const int prefix = int(s_prefix), ties_kept = int(s_rank);
+  const unsigned mask = s_mask;
+  unsigned above = 0, ties = 0;
+  sweep([&](int, unsigned key) {
+    const int k = int(key & mask);
+    above += __popc(__ballot_sync(kAll, k > prefix));
+    ties += __popc(__ballot_sync(kAll, k == prefix));
+  });
+  if (!lane) warp_a[warp] = above, warp_b[warp] = ties;
   __syncthreads();
-  int above_before = above_in - above + (warp ? above_warps[warp - 1] : 0);
-  int ties_before = ties_in - ties + (warp ? ties_warps[warp - 1] : 0);
-  const int ties_kept = int(ties_kept_u);
-  for (int i = lo; i < hi; ++i) {
-    const unsigned key = fetch(i);
-    if (key > prefix) {
-      emit(above_before + min(ties_before, ties_kept), i);
-      ++above_before;
-    } else if (key == prefix) {
-      if (ties_before < ties_kept) emit(above_before + ties_before, i);
-      ++ties_before;
-    }
+  unsigned a = lane < NW ? warp_a[lane] : 0u, b = lane < NW ? warp_b[lane] : 0u;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const unsigned x = __shfl_up_sync(kAll, a, o), y = __shfl_up_sync(kAll, b, o);
+    if (lane >= o) a += x, b += y;
   }
+  const unsigned a_prev = __shfl_sync(kAll, a, (warp + 31) & 31), b_prev = __shfl_sync(kAll, b, (warp + 31) & 31);
+  int above_before = warp ? int(a_prev) : 0, ties_before = warp ? int(b_prev) : 0;
+  const unsigned lower = (1u << lane) - 1u;
+  sweep([&](int i, unsigned key) {
+    const int k = int(key & mask);
+    const bool gt = k > prefix, eq = k == prefix;
+    const unsigned bg = __ballot_sync(kAll, gt), be = __ballot_sync(kAll, eq);
+    const int a_at = above_before + __popc(bg & lower), t_at = ties_before + __popc(be & lower);
+    if (gt) emit(a_at + min(t_at, ties_kept), i);
+    else if (eq && t_at < ties_kept) emit(a_at + t_at, i);
+    above_before += __popc(bg);
+    ties_before += __popc(be);
+  });
 }
 
-__global__ void __launch_bounds__(kSelectThreads)
+template <int MAXJ>
+__global__ void __launch_bounds__(kSelectThreads, 2)
     k_select_groups_1stage(SparseIndex ix, const float* __restrict__ scores, int stride, int* __restrict__ selected,
                            int first, const DevParams* p, const TreeRows* tree) {
   const int r = first + blockIdx.x, n = (p->position + tree_depth(tree, r) + 1) / ix.group;
@@ -812,14 +888,12 @@ __global__ void __launch_bounds__(kSelectThreads)
     return;
   }
   scores += size_t(blockIdx.x) * stride;
-  __shared__ unsigned hist[2048];
-  unsigned prefix = 0, ties_kept = 0;
-  auto fetch = [&](int i) { return score_key(scores[i]); };
-  radix_kth_3pass<kSelectThreads>(n, ix.keep, fetch, hist, &prefix, &ties_kept);
-  select_emit_ordered<kSelectThreads>(n, prefix, ties_kept, fetch, [&](int out_i, int i) { selected[out_i] = i; });
+  select_top_ordered<kSelectThreads, MAXJ>(
+      n, ix.keep, [&](int i) { return score_key(scores[i]); }, [&](int out_i, int i) { selected[out_i] = i; });
 }
 
-__global__ void __launch_bounds__(kSelectStage1Threads)
+template <int MAXJ>
+__global__ void __launch_bounds__(kSelectThreads, 2)
     k_select_groups_stage1(SparseIndex ix, const float* __restrict__ scores, int stride, float* __restrict__ cand_scores,
                            int* __restrict__ cand_ids, int* __restrict__ cand_counts, int first, const DevParams* p,
                            const TreeRows* tree) {
@@ -832,25 +906,24 @@ __global__ void __launch_bounds__(kSelectStage1Threads)
   int* ci = cand_ids + (size_t(lr) * kQsaSelectChunks + c) * ix.keep;
   const float* row_scores = scores + size_t(lr) * stride + lo;
   if (len <= ix.keep) {
-    for (int i = threadIdx.x; i < len; i += kSelectStage1Threads) {
+    for (int i = threadIdx.x; i < len; i += kSelectThreads) {
       cs[i] = row_scores[i];
       ci[i] = lo + i;
     }
     if (!threadIdx.x) cand_counts[lr * kQsaSelectChunks + c] = len;
     return;
   }
-  __shared__ unsigned hist[2048];
-  unsigned prefix = 0, ties_kept = 0;
-  auto fetch = [&](int i) { return score_key(row_scores[i]); };
-  radix_kth_3pass<kSelectStage1Threads>(len, ix.keep, fetch, hist, &prefix, &ties_kept);
-  select_emit_ordered<kSelectStage1Threads>(len, prefix, ties_kept, fetch, [&](int out_i, int i) {
-    cs[out_i] = row_scores[i];
-    ci[out_i] = lo + i;
-  });
+  select_top_ordered<kSelectThreads, MAXJ>(
+      len, ix.keep, [&](int i) { return score_key(row_scores[i]); },
+      [&](int out_i, int i) {
+        cs[out_i] = row_scores[i];
+        ci[out_i] = lo + i;
+      });
   if (!threadIdx.x) cand_counts[lr * kQsaSelectChunks + c] = ix.keep;
 }
 
-__global__ void __launch_bounds__(kSelectThreads)
+template <int MAXJ>
+__global__ void __launch_bounds__(kSelectThreads, 2)
     k_select_groups_stage2(SparseIndex ix, const float* __restrict__ cand_scores, const int* __restrict__ cand_ids,
                            const int* __restrict__ cand_counts, int* __restrict__ selected, int first,
                            const DevParams* p, const TreeRows* tree) {
@@ -888,12 +961,9 @@ __global__ void __launch_bounds__(kSelectThreads)
     }
     return size_t(lo) * ix.keep + (i - c_off[lo]);
   };
-  __shared__ unsigned hist[2048];
-  unsigned prefix = 0, ties_kept = 0;
-  auto fetch = [&](int i) { return score_key(row_cs[locate(i)]); };
-  radix_kth_3pass<kSelectThreads>(total, ix.keep, fetch, hist, &prefix, &ties_kept);
-  select_emit_ordered<kSelectThreads>(total, prefix, ties_kept, fetch,
-                                      [&](int out_i, int i) { selected[out_i] = row_ci[locate(i)]; });
+  select_top_ordered<kSelectThreads, MAXJ>(
+      total, ix.keep, [&](int i) { return score_key(row_cs[locate(i)]); },
+      [&](int out_i, int i) { selected[out_i] = row_ci[locate(i)]; });
 }
 
 // ---- Stage 3: selected_attention (Decode/Narrow GQA Split-K + Prefill/Wide GQA Tensor Core) ----------
@@ -2075,6 +2145,15 @@ void launch_decode_gqa_hd(int hd, SparseIndex ix, const int* selected, const flo
   else run(std::integral_constant<int, 256>{});
 }
 
+// The register slots a select lane takes for a row of up to `keys` keys (kSelectThreads * slots of them): the fewest
+// that hold them, at most 32 (past that the select reads its keys again each sweep).
+template <class Launch>
+void with_select_slots(int keys, Launch launch) {
+  if (keys <= kSelectThreads * 8) launch(std::integral_constant<int, 8>{});
+  else if (keys <= kSelectThreads * 16) launch(std::integral_constant<int, 16>{});
+  else launch(std::integral_constant<int, 32>{});
+}
+
 }  // namespace
 
 bool index_fits(int heads, int dim) {
@@ -2107,9 +2186,8 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
   else run_write(std::integral_constant<int, 8>{});
 }
 
-void qsa_score_and_select(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
-                          int stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
-                          bool prefill_tc, void* select_scratch) {
+void qsa_score_groups(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
+                      const DevParams* p, const TreeRows* tree, cudaStream_t st, bool prefill_tc) {
   if (n <= 0) return;
   const bool use_tc = prefill_tc && tree == nullptr &&
                       (ix.dim == 32 || ix.dim == 64 || ix.dim == 128 || ix.dim == 256) &&
@@ -2125,19 +2203,41 @@ void qsa_score_and_select(SparseIndex ix, const float* proj, IndexCache cache, i
     else if (ix.dim <= 128) launch_score_vec_prec<4>(ix, proj, cache, first, n, scores, stride, p, tree, st);
     else launch_score_vec_prec<8>(ix, proj, cache, first, n, scores, stride, p, tree, st);
   }
+}
 
+void qsa_select_groups(SparseIndex ix, const float* scores, int stride, int* selected, int first, int n,
+                       const DevParams* p, const TreeRows* tree, cudaStream_t st, void* select_scratch) {
+  if (n <= 0) return;
+  // A row scores at most stride - 1 groups (its score row holds one past them): the stride sizes the select's
+  // registers (a row past them still selects the same groups, reading its scores again a sweep).
+  const int max_groups = std::max(1, stride - 1);
   if (stride > kQsaSelectSplitMin && n <= FLYX_MAX_ROWS && select_scratch != nullptr) {
     const size_t cand_elems = size_t(n) * kQsaSelectChunks * ix.keep;
     float* cand_scores = static_cast<float*>(select_scratch);
     int* cand_ids = reinterpret_cast<int*>(cand_scores + cand_elems);
     int* cand_counts = cand_ids + cand_elems;
-    k_select_groups_stage1<<<dim3(kQsaSelectChunks, n), kSelectStage1Threads, 0, st>>>(
-        ix, scores, stride, cand_scores, cand_ids, cand_counts, first, p, tree);
-    k_select_groups_stage2<<<n, kSelectThreads, 0, st>>>(ix, cand_scores, cand_ids, cand_counts, selected, first, p,
-                                                         tree);
+    with_select_slots((max_groups + kQsaSelectChunks - 1) / kQsaSelectChunks, [&](auto slots) {
+      k_select_groups_stage1<decltype(slots)::value><<<dim3(kQsaSelectChunks, n), kSelectThreads, 0, st>>>(
+          ix, scores, stride, cand_scores, cand_ids, cand_counts, first, p, tree);
+    });
+    with_select_slots(kQsaSelectChunks * ix.keep, [&](auto slots) {
+      k_select_groups_stage2<decltype(slots)::value><<<n, kSelectThreads, 0, st>>>(ix, cand_scores, cand_ids,
+                                                                                   cand_counts, selected, first, p,
+                                                                                   tree);
+    });
   } else {
-    k_select_groups_1stage<<<n, kSelectThreads, 0, st>>>(ix, scores, stride, selected, first, p, tree);
+    with_select_slots(max_groups, [&](auto slots) {
+      k_select_groups_1stage<decltype(slots)::value><<<n, kSelectThreads, 0, st>>>(ix, scores, stride, selected,
+                                                                                   first, p, tree);
+    });
   }
+}
+
+void qsa_score_and_select(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
+                          int stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                          bool prefill_tc, void* select_scratch) {
+  qsa_score_groups(ix, proj, cache, first, n, scores, stride, p, tree, st, prefill_tc);
+  qsa_select_groups(ix, scores, stride, selected, first, n, p, tree, st, select_scratch);
 }
 
 void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,

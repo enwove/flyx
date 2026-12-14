@@ -2077,6 +2077,22 @@ void bench_qsa(int argc, char** argv) {
                                                P, nullptr, st, prefill_tc, sel_scratch);
                       },
                       iters);
+        // The scores and the select alone (sel: every tile selects over the scores the last scored tile left, whose
+        // rows score as many groups give or take a tile's).
+        const double sc_us = 1e3 * time_ms(
+                                       [&] {
+                                         for (int f = 0; f < rows; f += tile)
+                                           qsa_score_groups(ix, proj, cache, f, std::min(tile, rows - f), scores,
+                                                            stride, P, nullptr, st, prefill_tc);
+                                       },
+                                       iters);
+        const double sel_us = 1e3 * time_ms(
+                                        [&] {
+                                          for (int f = 0; f < rows; f += tile)
+                                            qsa_select_groups(ix, scores, stride, selected, f,
+                                                              std::min(tile, rows - f), P, nullptr, st, sel_scratch);
+                                        },
+                                        iters);
         QsaExactWindow ew{};
         if (qsa_ptr && qsa_ptr->host_store) {
           ew.sink = qsa_ptr->sink;
@@ -2105,7 +2121,7 @@ void bench_qsa(int argc, char** argv) {
                         }
                       },
                       iters);
-        std::printf(" [w=%.1f ss=%.1f att=%.1f] |", w_us, ss_us, a_us);
+        std::printf(" [w=%.1f ss=%.1f (sc=%.1f sel=%.1f) att=%.1f] |", w_us, ss_us, sc_us, sel_us, a_us);
       }
     }
     std::printf("\n");
