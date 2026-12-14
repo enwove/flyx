@@ -8,7 +8,6 @@
 #pragma once
 
 #include "backends/cuda/runtime/paged/bind_kv.h"
-#include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
@@ -40,7 +39,6 @@ inline void bind_active_class_objects(flyx_bmodel* m, const flyx_resource_plan* 
   bind_paged_kv(m, &kv_stream);
   bind_paged_weights(m, plan);
   if (kv_stream) CK(cudaStreamSynchronize(kv_stream));
-  bind_paged_rows(m);
 }
 
 }  // namespace flyx::cuda::paged

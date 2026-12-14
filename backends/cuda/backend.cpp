@@ -2300,6 +2300,22 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       }
       const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
       const size_t carried_ws = (prefill_carried_bytes(m, pass_r, lm, nullptr) + gran - 1) / gran * gran;
+      // Subtract carried prefill buffers already held in VRAM (already deducted from fr_before) only when this pass
+      // reuses them: either an active temporary plan's owned_prefill_bytes (multi-pass Pass 2+) or the shared
+      // prefill_slab when pass width and layer-major mode match it. Never subtract shared prefill_bytes when a new
+      // temporary wide plan may allocate owned_prefill_alloc beside it.
+      // m->prefill_mu is already held by set_resource_plan above.
+      size_t reusable_carried = 0;
+      {
+        const size_t owned = m->owned_prefill_bytes.load(std::memory_order_relaxed);
+        const bool want_lm = (lm.sub_rows > 0);
+        if (owned > 0) {
+          reusable_carried = owned;
+        } else if (pass_r <= m->prefill_rows && want_lm == m->prefill_lm_active) {
+          reusable_carried = m->prefill_bytes;
+        }
+      }
+      const size_t extra_carried_ws = carried_ws > reusable_carried ? (carried_ws - reusable_carried) : 0;
       size_t fr_before = 0, tot_before = 0;
       if (gpu_memory(&fr_before, &tot_before)) {
         size_t reserve = device_reserve_floor();
@@ -2309,7 +2325,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         // phase0_pool_ceiling leaves enough physical free VRAM for ShapeExecutor::lower_prefill's workspace check.
         const size_t core_res_floor = (std::max<size_t>(size_t(384) << 20, tot_before / 40) + gran - 1) / gran * gran;
         reserve = std::max(reserve, core_res_floor);
-        phase0_need_outside = reserve + carried_ws + (size_t(256) << 20);
+        phase0_need_outside = reserve + extra_carried_ws + (size_t(256) << 20);
         const size_t cur_pool = m->paged->device_pool().created_bytes();
         phase0_pool_ceiling = (fr_before + cur_pool > phase0_need_outside) ? (fr_before + cur_pool - phase0_need_outside) : 0;
       }
@@ -2379,16 +2395,19 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       const double unmap_ms = vmm_after.unmap_ms - vmm_before.unmap_ms;
       const double acc_ms = vmm_after.access_ms - vmm_before.access_ms;
       const double create_ms = vmm_after.create_ms - vmm_before.create_ms;
+      const double release_ms = vmm_after.release_ms - vmm_before.release_ms;
       const auto& ld = m->paged->last_load_diag();
       std::fprintf(stderr,
                    "flyx-cuda: paged publish (phase=%u): total=%.2f ms (drain=%.2f load=%.2f "
-                   "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f | "
-                   "lay=%.1f ret=%zu/%.1f reloc=%zu(%.0fM)/%.1f stepC=%zu(%.0fM)/%.1f retier=%.1f swb=%.1f] "
-                   "bind=%.2f trim=%.2f)\n",
+                   "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f rel=%.2f | "
+                   "lay=%.1f hz=%zu(%.0fM) ret=%zu/%.1f reloc=%zu(%.0fM)/%.1f stepC=%zu(%.0fM)/%.1f "
+                   "retier=%.1f swb=%.1f] bind=%.2f trim=%.2f)\n",
                    plan->phase, ms(pub_t0, pub_t4), ms(pub_t0, pub_t1), ms(pub_t1, pub_t2),
                    (unsigned long long)map_g, map_ms, (unsigned long long)unmap_g, unmap_ms,
-                   (unsigned long long)acc_g, acc_ms, create_ms,
-                   ld.layout_ms, ld.retire_count, ld.retire_d2h_ms,
+                   (unsigned long long)acc_g, acc_ms, create_ms, release_ms,
+                   ld.layout_ms, ld.high_zone_surviving_count,
+                   double(ld.high_zone_surviving_bytes) / double(1ull << 20),
+                   ld.retire_count, ld.retire_d2h_ms,
                    ld.reloc_count, double(ld.reloc_bytes) / double(1ull << 20), ld.reloc_d2h_ms,
                    ld.stepc_count, double(ld.stepc_bytes) / double(1ull << 20), ld.stepc_h2d_ms,
                    ld.retier_ms, ld.scratch_wb_ms,

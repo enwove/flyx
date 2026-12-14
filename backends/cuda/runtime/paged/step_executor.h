@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -66,6 +67,7 @@ struct StepExecStats {
   VmmStats vmm;       // device VMM operations (matches walk()'s VMM pricing 1-to-1)
   VmmStats host_vmm;  // pinned host pool VMM operations (ensure_host_backing)
   uint64_t h2d_bytes = 0;
+  uint64_t d2d_bytes = 0;
   uint64_t d2h_bytes = 0;
   uint64_t pull_ops = 0;     // H2D cudaMemcpyAsync transfers issued (1 per contiguous CoalescedCopy run)
   uint64_t pull_pieces = 0;  // raw pull pieces transferred across those copies
@@ -145,6 +147,21 @@ class StepExecutor {
 
   // Non-throwing stream drain for teardown ordering (~PagedRuntime calls this before release_all_device).
   void drain() noexcept;
+
+  // High-zone VRAM-resident single-copy sources surviving above prefill's streaming arena: issue_pull copies them
+  // via 800 GB/s cudaMemcpyDeviceToDevice into their arena_offset without D2H retire or host staging.
+  struct HighZoneSource {
+    size_t offset = 0;
+    size_t bytes = 0;
+  };
+  void set_high_zone_sources(std::unordered_map<int, HighZoneSource> sources) {
+    high_zone_sources_ = std::move(sources);
+  }
+  void clear_high_zone_sources() noexcept { high_zone_sources_.clear(); }
+  const HighZoneSource* find_high_zone_source(int tid) const noexcept {
+    const auto it = high_zone_sources_.find(tid);
+    return it != high_zone_sources_.end() ? &it->second : nullptr;
+  }
 
   // Two-phase streamed pull helper: validates every piece (valid host range + arena offset inside the pre-mapped
   // streaming arena), binds every piece in ObjectTable with zero VMM calls, coalesces adjacent members of each
@@ -395,6 +412,7 @@ class StepExecutor {
   StepExecStats stats_;
   StepExecStats pass_start_stats_;
   StepExecStats last_pass_stats_;
+  std::unordered_map<int, HighZoneSource> high_zone_sources_;
 };
 
 // Simulates the contiguous pinned staging ring FIFO and cursor wrap across `lists` to compute the minimum ring
