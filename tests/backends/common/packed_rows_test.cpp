@@ -1394,7 +1394,12 @@ void sliced_batches(const std::filesystem::path& path) {
     PackedRows::Options opts;
     opts.io_threads = 4;
     PackedRows store(gated, FLYX_PLE_DISK, 0, 0, opts);
-    const auto plan = store.plan_compact_slices(ids.data(), n, ends.data(), ends.size());
+    // More later-slice units than the 4 readers can hold in flight at once: under read_batch each non-empty slice
+    // splits into 2 units here, so 4 non-empty later slices give 8 units > 4 readers, leaving unstarted pages even
+    // when all 4 newly started readers enter worker_loop and claim a unit before sleeping.
+    const std::vector<size_t> gate_ends = {kHeads * 512,  kHeads * 512,  kHeads * 896,
+                                           kHeads * 1280, kHeads * 1664, n};
+    const auto plan = store.plan_compact_slices(ids.data(), n, gate_ends.data(), gate_ends.size());
     for (size_t u = 0; u < plan.slice_offsets[1]; ++u) {
       const uint64_t at = uint64_t(plan.unique_ids[u]) * kStride;
       for (uint64_t p = at / PackedRows::kPageSize; p <= (at + kStride - 1) / PackedRows::kPageSize; ++p)
