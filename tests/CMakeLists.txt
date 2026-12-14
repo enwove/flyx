@@ -370,6 +370,14 @@ flyx_register_test(kv_slot_policy kv_slot_policy_test)
 # Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
 flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
 flyx_register_test(paged_home paged_home_test)
+# One span allocator for the pinned and pageable host pools over mock chunk backing: coalescing, budget-bounded
+# growth, all-or-nothing batches, trim of empty top chunks, transient vs persistent spans (pure CPU, no CUDA).
+flyx_add_unit_test(host_span_pool_test backends/cuda/runtime/paged/host_span_pool_test.cpp)
+target_sources(host_span_pool_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/host_span_pool.cpp)
+flyx_register_test(host_span_pool host_span_pool_test)
+# A pass's eviction segments, their fences checked at translation, and the 4 x 16 MiB pageable D2H ring (pure CPU).
+flyx_add_unit_test(evict_schedule_test backends/cuda/runtime/paged/evict_schedule_test.cpp)
+flyx_register_test(evict_schedule evict_schedule_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
