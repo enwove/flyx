@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/object_table.h"
+#include "backends/cuda/runtime/working_set.h"
 
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/paged/vmm.h"
@@ -888,10 +889,17 @@ void ObjectTable::end_host_arena_reuse(VmmStats* stats) noexcept {
   if (!lazy_pageable_arena_decommit_) {
     reclaim_idle_pageable_arena(std::numeric_limits<size_t>::max());
   } else if (pageable_arena_idle_bytes_ > 0) {
-    // Keep idle committed pageable cache bounded at 6 GiB (or 1 GiB when active pageable > 8 GiB on 1M-ctx)
-    // so OS physical RAM stays bounded across long contexts while keeping phase 0 <-> 1 transitions zero-syscall.
-    const size_t active_pg = weight_pageable_host_bytes();
-    const size_t keep_lim = (active_pg > (size_t(8) << 30)) ? (size_t(1) << 30) : (size_t(6) << 30);
+    // Scale idle committed pageable cache to live physical RAM so low-RAM hosts reclaim aggressively while
+    // keeping phase 0 <-> 1 transitions zero-syscall when ample physical RAM is free.
+    const ProcessMemorySample pm = sample_process_memory();
+    size_t keep_lim = size_t(6) << 30;
+    if (pm.total_phys_bytes > 0) {
+      const size_t avail = size_t(pm.avail_phys_bytes);
+      const size_t total = size_t(pm.total_phys_bytes);
+      keep_lim = std::min(avail / 2u, total / 4u);
+    } else if (weight_pageable_host_bytes() > (size_t(8) << 30)) {
+      keep_lim = size_t(1) << 30;
+    }
     if (pageable_arena_idle_bytes_ > keep_lim) {
       reclaim_idle_pageable_arena(pageable_arena_idle_bytes_ - keep_lim);
     }

@@ -1677,6 +1677,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     std::vector<int> wls;
     std::vector<int> blocks;
     size_t slab_bytes = 0;
+    bool is_pool = false;
+    bool dual_copy = false;
     bool is_device = false;
     bool is_pageable = false;
     bool is_pinned = false;
@@ -1696,7 +1698,10 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     if (pd.blocks.empty()) return;
     const auto& rec = tbl.get(tid);
     pd.slab_bytes = rec.logical_bytes;
-    pd.is_device = rt.is_session_resident_object(tid);
+    const bool first_pack = pd.slab_bytes > 0 && rt.is_first_pack_candidate(tid);
+    pd.is_pool = first_pack;
+    pd.dual_copy = first_pack && !rec.release_host_on_move;
+    pd.is_device = rt.is_session_resident_object(tid) || (first_pack && rec.release_host_on_move);
     pd.is_pageable = !pd.is_device && rec.host_pageable;
     pd.is_pinned = !pd.is_device && !rec.host_pageable;
     dense_list.push_back(std::move(pd));
@@ -1734,7 +1739,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     std::shared_ptr<const PagedExpertLayer> layer;
     const std::vector<int>* tids = nullptr;
     ExpertLayer el;
-    std::vector<int> pinned_gis, pageable_gis, no_host_gis, pool_gis;
+    std::vector<int> pinned_gis, pageable_gis, no_host_gis, pool_gis, dual_pool_gis;
     std::vector<uint8_t*> resident_dst;
     std::vector<ObjectTable::PinnedAccessRange> deferred_access;
   };
@@ -1819,6 +1824,9 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::pair<int, size_t>> first_pack;
+    for (const PendingDense& pd : dense_list) {
+      if (pd.is_pool && pd.slab_bytes > 0) first_pack.push_back({pd.tid, pd.slab_bytes});
+    }
     for (const PendingSkelExpert& pe : exp_list) {
       for (int tid : *pe.tids) {
         if (rt.is_first_pack_candidate(tid)) first_pack.push_back({tid, tbl.get(tid).logical_bytes});
@@ -1843,7 +1851,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     for (PendingDense& pd : dense_list) {
       if (pd.slab_bytes == 0) continue;
       if (pd.is_device) {
-        rt.pin_resident_object(pd.tid, pd.slab_bytes);
+        if (!pd.is_pool) rt.pin_resident_object(pd.tid, pd.slab_bytes);
       } else if (pd.is_pageable) {
         dense_pageable_batch.push_back({pd.tid, pd.slab_bytes});
       } else {
@@ -1886,7 +1894,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         entry.layout = lo;
         entry.packed_bytes = lo.group_bytes;
         entry.slab_bytes = slab_bytes;
-        if (rt.is_first_pack_pool_object(tid)) {
+        if (rt.is_first_pack_pool_object(tid) && rec.release_host_on_move) {
           if (!rec.is_pool_resident() || rec.resident_pool_bytes < slab_bytes || rec.has_host_backing())
             throw std::logic_error("paged bind_weights: first-pack group " + rec.name + " has no pool slot");
           entry.gpu_accessible = false;
@@ -1900,6 +1908,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         } else {
           entry.gpu_accessible = true;
           pe.pinned_gis.push_back(gi);
+          if (rt.is_first_pack_pool_object(tid)) pe.dual_pool_gis.push_back(gi);
           layer_pinned += vmm::round_up(slab_bytes, size_t(256));
         }
       }
@@ -2018,10 +2027,9 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     const auto d0 = std::chrono::steady_clock::now();
     host_wait_s += std::chrono::duration<double>(d0 - w0).count();
     for (const PendingDense& pd : dense_list) {
-      uint8_t* const dst =
-          pd.slab_bytes == 0 ? nullptr
-                             : (pd.is_device ? const_cast<uint8_t*>(rt.resident_device_ptr(pd.tid))
-                                             : tbl.get(pd.tid).host_ptr());
+      uint8_t* const dst = pd.slab_bytes == 0
+                               ? nullptr
+                               : (pd.is_device ? tbl.current_device_base_ptr(pd.tid) : tbl.get(pd.tid).host_ptr());
       SlabSink sink{};
       sink.base = dst;
       sink.capacity = pd.slab_bytes;
@@ -2102,6 +2110,14 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         device_packed_tids.push_back({pd.tid, pd.slab_bytes});
       } else if (pd.slab_bytes > 0) {
         tbl.add_host_valid_range(pd.tid, 0, pd.slab_bytes);
+        if (pd.dual_copy && !pd.is_pageable && dst) {
+          uint8_t* const gpu_dst = tbl.current_device_base_ptr(pd.tid);
+          if (gpu_dst && tbl.get(pd.tid).is_host_gpu_accessible()) {
+            CK(cudaMemcpyAsync(gpu_dst, dst, pd.slab_bytes, cudaMemcpyHostToDevice, st.copy_stream));
+            device_packed_tids.push_back({pd.tid, pd.slab_bytes});
+            rt.mark_dual_copy_host(pd.tid);
+          }
+        }
       }
       L.trim_read();
 
@@ -2215,6 +2231,40 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       }
       expert_bytes_total += entry.packed_bytes;
     }
+    if (!pe.dual_pool_gis.empty()) {
+      // Async-H2D dual-copy hot experts from Host Pinned into their monotonic shared-pool slots while NVMe reads the
+      // next layer; coalesce contiguous (host, device) runs to minimize WDDM DMA submissions.
+      uint8_t* run_dst = nullptr;
+      const uint8_t* run_src = nullptr;
+      const uint8_t* run_alloc_base = nullptr;
+      size_t run_bytes = 0;
+      auto flush_run = [&]() {
+        if (run_bytes > 0) {
+          CK(cudaMemcpyAsync(run_dst, run_src, run_bytes, cudaMemcpyHostToDevice, st.copy_stream));
+          run_bytes = 0;
+        }
+      };
+      for (int gi : pe.dual_pool_gis) {
+        const auto& entry = pe.el.groups[size_t(gi)];
+        const auto& rec = tbl.get(entry.tid);
+        uint8_t* const gpu_dst = tbl.current_device_ptr(entry.tid, 0, entry.slab_bytes);
+        if (!gpu_dst || !entry.host_ptr || !entry.gpu_accessible) continue;
+        const uint8_t* const abase = rec.host_alloc_base();
+        if (run_bytes > 0 && run_dst + run_bytes == gpu_dst && run_src + run_bytes == entry.host_ptr &&
+            run_alloc_base == abase) {
+          run_bytes += entry.slab_bytes;
+        } else {
+          flush_run();
+          run_dst = gpu_dst;
+          run_src = entry.host_ptr;
+          run_alloc_base = abase;
+          run_bytes = entry.slab_bytes;
+        }
+        device_packed_tids.push_back({entry.tid, entry.slab_bytes});
+        rt.mark_dual_copy_host(entry.tid);
+      }
+      flush_run();
+    }
     const auto f0 = std::chrono::steady_clock::now();
     expert_s += std::chrono::duration<double>(f0 - e0).count();
 
@@ -2302,10 +2352,10 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       dv_obj = &st.dense_objs[it->second];
     if (dv_obj && v.vocab > 0 && v.sel_rank > 0) {
       const auto& rec = tbl.get(dv_obj->tid);
-      const bool on_device = rt.is_session_resident_object(dv_obj->tid);
-      uint8_t* const base =
-          on_device ? const_cast<uint8_t*>(rt.resident_device_ptr(dv_obj->tid)) : rec.host_ptr();
+      const bool on_device = rt.is_resident_object(dv_obj->tid);
+      uint8_t* const base = on_device ? tbl.current_device_base_ptr(dv_obj->tid) : rec.host_ptr();
       const size_t slab_bytes = rec.logical_bytes;
+      const size_t orig_tail = dv_obj->packed_bytes;
       const size_t needed_end = advance_paged_dv_tables_tail(m, dv_obj->packed_bytes);
       if (base && needed_end <= slab_bytes) {
         auto align256 = [](size_t x) -> size_t { return (x + 255) & ~size_t(255); };
@@ -2322,6 +2372,11 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
           dv_obj->fixups.push_back({tb_off, [vp](uint8_t* p) { vp->sel_tb = reinterpret_cast<float*>(p); }});
           dv_obj->packed_bytes = tb_off + one_bytes;
           dense_bytes_total += 2 * one_bytes;
+          if (on_device && rec.has_host_backing() && rec.host_ptr() && dv_obj->packed_bytes > orig_tail) {
+            CK(cudaMemcpyAsync(rec.host_ptr() + orig_tail, base + orig_tail, dv_obj->packed_bytes - orig_tail,
+                               cudaMemcpyDeviceToHost, st.copy_stream));
+            CK(cudaStreamSynchronize(st.copy_stream));
+          }
         }
       }
     }
@@ -2351,10 +2406,10 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       }
       if (target_obj) {
         const auto& rec = tbl.get(target_obj->tid);
-        const bool on_device = rt.is_session_resident_object(target_obj->tid);
-        uint8_t* const base =
-            on_device ? const_cast<uint8_t*>(rt.resident_device_ptr(target_obj->tid)) : rec.host_ptr();
+        const bool on_device = rt.is_resident_object(target_obj->tid);
+        uint8_t* const base = on_device ? tbl.current_device_base_ptr(target_obj->tid) : rec.host_ptr();
         const size_t slab_bytes = rec.logical_bytes;
+        const size_t orig_tail = target_obj->packed_bytes;
         const size_t needed_end = advance_paged_sign_head_tail(m, target_obj->packed_bytes, sh_plan);
         if (base && needed_end <= slab_bytes) {
           auto align256 = [](size_t v) -> size_t { return (v + 255) & ~size_t(255); };
@@ -2406,6 +2461,11 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
               target_obj->packed_bytes = cursor;
               dense_bytes_total += b_bytes + s_bytes;
             }
+          }
+          if (on_device && rec.has_host_backing() && rec.host_ptr() && target_obj->packed_bytes > orig_tail) {
+            CK(cudaMemcpyAsync(rec.host_ptr() + orig_tail, base + orig_tail, target_obj->packed_bytes - orig_tail,
+                               cudaMemcpyDeviceToHost, st.copy_stream));
+            CK(cudaStreamSynchronize(st.copy_stream));
           }
         }
       }
@@ -2906,8 +2966,9 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
       resident_copied_bytes += n;
     }
     // Single-copy ownership (M2/M3): once this resident object is populated on GPU, release its host backing
-    // right after st.copy_stream synchronizes (returning host granules to host_pool_ / pageable_pool_).
-    if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() && !rec.external_host) {
+    // right after st.copy_stream synchronizes — except low-prefix dual-copy pool weights kept for 0-D2H prefill.
+    if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() && !rec.external_host &&
+        !rt.is_dual_copy_host(tid)) {
       release_host_after_copy.push_back(tid);
     }
     return true;
