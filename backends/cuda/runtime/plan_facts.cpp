@@ -36,7 +36,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   }
   if (!has_paged_moe) return 0;  // nothing offloaded: no choice to report
   try {
-    out->cold_worker_threads = m->opt.expert_hybrid_threads > 0 ? m->opt.expert_hybrid_threads : hybrid_pool_threads(m->opt);
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
     // Split-plane CPU cold kernels (cold_q8.cpp) reproduce GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP, 32-stream
@@ -81,6 +80,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       }
       r = m->plan_rates;
       machine = m->plan_machine;
+      out->cold_worker_threads = effective_hybrid_threads(m->opt);
     }
     out->machine = machine;
     out->link = r.link * 1e9;

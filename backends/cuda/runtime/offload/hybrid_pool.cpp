@@ -225,6 +225,7 @@ void HybridPool::awake_at_least(int64_t until) {
 }
 
 void HybridPool::wake(bool hands_off) {
+  if (paused_.load(std::memory_order_acquire)) hands_off = false;
   // Rounds launch back to back while a sequence decodes, so the time between launches is a round's.  The workers
   // watch for twice the rounds' recent length past this launch: a narrow link's rounds outlast kAwakeMs (PCIe 3.0 x4:
   // 104 ms plain, over 200 ms at width 3), and a visit late in one found the lead asleep, the GPU waiting its whole
@@ -250,9 +251,10 @@ void HybridPool::wake(bool hands_off) {
 }
 
 void HybridPool::quiesce() {
-  paused_.store(true);
+  paused_.store(true, std::memory_order_release);
   std::lock_guard lead(lead_mu_);
   wait_current();
+  awake_until_.store(0, std::memory_order_release);
   std::lock_guard lock(boxes_mu_);
   for (Box& b : boxes_) {
     const uint32_t bell = b.box->doorbell;
@@ -262,7 +264,7 @@ void HybridPool::quiesce() {
   }
 }
 
-void HybridPool::resume() { paused_.store(false); }
+void HybridPool::resume() { paused_.store(false, std::memory_order_release); }
 
 bool HybridPool::current_done() const {
   return visit_id_ == 0 || visits_[visit_id_ & 1].answered.load(std::memory_order_acquire);

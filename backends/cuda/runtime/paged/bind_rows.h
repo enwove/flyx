@@ -20,9 +20,6 @@ bool has_paged_row_results(const flyx_bmodel* m);
 // active feature_tap objects. Non-manifest models return false.
 bool has_paged_feature_taps(const flyx_bmodel* m);
 
-// Called by bind_active_class_objects() after PagedRuntime::load_plan(plan).
-void bind_paged_rows(flyx_bmodel* m);
-
 // Resolves a live device pointer for `tid` over [slice_offset_bytes, slice_offset_bytes + slice_bytes) from
 // ObjectTable (streaming-arena address when arena-bound, fixed VA when resident or direct-mapped). Throws if
 // `tid < 0` or the range is neither arena-bound nor device-mapped.

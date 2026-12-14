@@ -902,8 +902,7 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
       }
     }
     if (hybrid_scratch.max_K > 0) {
-      const int hybrid_threads =
-          o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
+      const int hybrid_threads = effective_hybrid_threads(o);
       plan.pageable_bytes =
           size_add(plan.pageable_bytes, hybrid_scratch_bytes(hybrid_scratch, hybrid_threads));
     }

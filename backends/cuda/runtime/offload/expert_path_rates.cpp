@@ -737,6 +737,10 @@ int hybrid_pool_threads(const BackendOptions& o) {
   return std::clamp(cpu_static_threads(o.cpu_quota_milli) - 1, 1, HybridPool::kDefaultMaxThreads);
 }
 
+int effective_hybrid_threads(const BackendOptions& o) {
+  return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
+}
+
 size_t row_pool_threads(const BackendOptions& o) {
   const size_t n = RowPool::default_threads();
   return o.cpu_quota_milli > 0 ? std::min(n, size_t(cpu_static_threads(o.cpu_quota_milli))) : n;
@@ -751,9 +755,6 @@ int cpu_path_threads(const BackendOptions& o) {
     return std::clamp(o.expert_threads, 1, cap);
   }
   return o.expert_cpu_pool ? cpu_static_threads(o.cpu_quota_milli) : int(row_pool_threads(o));
-}
-int hybrid_threads(const BackendOptions& o) {
-  return o.expert_hybrid_threads > 0 ? std::min(o.expert_hybrid_threads, 64) : hybrid_pool_threads(o);
 }
 CpuIsa hybrid_isa(const BackendOptions& o) {
   const CpuIsa widest = cold_fast_isa();
@@ -824,7 +825,7 @@ std::string path_machine_v3(const BackendOptions& o) {
   std::string s = path_machine_prefix(o);
   if (s.empty()) return s;
   char part[128];
-  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", legacy_cpu_threads(o), hybrid_threads(o), o.expert_simd,
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d", legacy_cpu_threads(o), effective_hybrid_threads(o), o.expert_simd,
                 int(o.expert_cpu_kernels), int(hybrid_isa(o)));
   if (o.expert_cpu_planes) s += "|planes";
   return s + part;
@@ -837,7 +838,7 @@ std::string path_rates_machine(const BackendOptions& o) {
   if (s.empty()) return s;
   char part[128];
   // Every choice's rates are measured together, so the order and the rounds pick among them and stay out of the key.
-  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|%d|%d|%d", cpu_path_threads(o), hybrid_threads(o), o.expert_simd,
+  std::snprintf(part, sizeof(part), "|%d|%d|%d|%d|%d|%d|%d|%d", cpu_path_threads(o), effective_hybrid_threads(o), o.expert_simd,
                 int(o.expert_cpu_kernels), int(hybrid_isa(o)), int(o.expert_cpu_pool),
                 o.expert_cpu_pool ? std::max(0, o.expert_cpu_spin_us) : 0, int(effective_ticket_handoff(o)));
   if (effective_cpu_planes(o)) s += "|planes";
@@ -884,7 +885,7 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
   PathRates r;
   r.link = measure_link();
   r.cpu_threads = cpu_path_threads(o);
-  r.hybrid_threads = hybrid_threads(o);
+  r.hybrid_threads = effective_hybrid_threads(o);
   const std::optional<bool> can_map = known_can_map.has_value() ? known_can_map : query_can_map_host_memory();
   const bool use_ticket_handoff = effective_ticket_handoff(o);
   std::vector<uint8_t> plane;

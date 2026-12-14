@@ -410,6 +410,8 @@ class ObjectTable {
   void free_tier_arena_slice(ObjectRecord& rec, VmmStats* stats) noexcept;
   void release_all_tier_arenas() noexcept;
   void acquire_host_granules_reclaiming(size_t need_g, std::vector<uint64_t>* out, VmmStats* stats);
+  void map_host_granule_slots(ObjectRecord& rec, const std::vector<size_t>& slots, VmmStats* stats);
+  void unmap_all_host_granules(ObjectRecord& rec, VmmStats* stats);
   void commit_pageable_range_reclaiming(uint8_t* base, size_t offset, size_t bytes);
   void ensure_pageable_backing_range(ObjectRecord& rec, size_t offset, size_t bytes);
   void release_pageable_backing(ObjectRecord& rec) noexcept;
