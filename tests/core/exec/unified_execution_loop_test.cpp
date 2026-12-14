@@ -1,12 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unit tests for UnifiedExecutionLoop, UnifiedPlanner (2D offload without horizon), PlanAllocator,
 // HardwareSpeeds + SpeedFeedbackQueue, and ObjectScope + BoundModelTree session binding.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -2750,6 +2752,194 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(backend.set_plan_calls == 1);
 }
 
+// Seeded multinomial counts: n draws from p by inverse CDF on mt19937_64's fully specified stream (no
+// implementation-defined std:: distribution), so every standard library draws the same counts.
+std::vector<uint64_t> heat_multinomial(const std::vector<double>& p, int n, uint64_t seed) {
+  std::vector<double> cdf(p.size());
+  double acc = 0.0;
+  for (size_t i = 0; i < p.size(); ++i) cdf[i] = (acc += p[i]);
+  std::mt19937_64 rng(seed);
+  std::vector<uint64_t> counts(p.size(), 0);
+  for (int k = 0; k < n; ++k) {
+    const double u = double(rng() >> 11) * (1.0 / 9007199254740992.0) * acc;
+    const size_t i = size_t(std::upper_bound(cdf.begin(), cdf.end(), u) - cdf.begin());
+    ++counts[std::min(i, p.size() - 1)];
+  }
+  return counts;
+}
+
+std::vector<double> heat_shares(const ExpertHeatTable& heat, int layer, int n) {
+  std::vector<double> v(static_cast<size_t>(n));
+  for (int e = 0; e < n; ++e) v[size_t(e)] = heat.expert_share(layer, e, n);
+  return v;
+}
+
+// Routing mass p_true puts on the k experts `share` ranks highest (a decode layout holding k experts).
+double heat_hit_rate(const std::vector<double>& share, const std::vector<double>& p_true, int k) {
+  std::vector<int> idx(share.size());
+  for (size_t i = 0; i < idx.size(); ++i) idx[i] = int(i);
+  std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return share[size_t(a)] > share[size_t(b)]; });
+  double hit = 0.0;
+  for (int j = 0; j < k; ++j) hit += p_true[size_t(idx[size_t(j)])];
+  return hit;
+}
+
+// 256 experts routed ~1/rank, ranks scattered over expert ids by a seeded Fisher-Yates (a skewed MoE layer).
+std::vector<double> heat_zipf_profile(int n) {
+  std::vector<double> p(static_cast<size_t>(n));
+  double sum = 0.0;
+  for (int r = 0; r < n; ++r) sum += (p[size_t(r)] = 1.0 / double(r + 1));
+  for (double& x : p) x /= sum;
+  std::mt19937_64 rng(7);
+  for (int i = n - 1; i > 0; --i) std::swap(p[size_t(i)], p[size_t(rng() % uint64_t(i + 1))]);
+  return p;
+}
+
+void test_expert_heat_empirical_prior_and_james_stein() {
+  // a) A measured decode profile (set_layer_prior(..., /*empirical_decode=*/true), Engine's expert_prior_scores) is
+  //    not overwritten by a long prompt's prefill routing before a finished reply fits prompt_mix: 32K tokens at top-8
+  //    routed only to experts the profile holds cold move at most 5% of the layer's mass, where a declared prior
+  //    (default false) still moves ~30%.  A finished reply that follows the prompt then lifts prompt_mix by MLE.
+  {
+    constexpr int kE = 64;
+    std::vector<double> profile(kE, 1.0);
+    for (int e = 32; e < kE; ++e) profile[size_t(e)] = 1e-4;
+    std::vector<uint64_t> prompt(kE, 0);
+    for (int e = 32; e < kE; ++e) prompt[size_t(e)] = 32768ull * 8 / 32;
+    auto cold_mass = [&](const ExpertHeatTable& h) {
+      double m = 0.0;
+      for (int e = 32; e < kE; ++e) m += h.expert_share(0, e, kE);
+      return m;
+    };
+    ExpertHeatTable empirical;
+    empirical.set_layer_prior(0, profile, /*empirical_decode=*/true);
+    CHECK(empirical.layer_stats(0).empirical_prior);
+    const uint64_t v_seed = empirical.version();
+    empirical.set_layer_prior(0, profile, /*empirical_decode=*/true);  // republished on the same load: no change
+    CHECK(empirical.version() == v_seed);
+    CHECK(empirical.layer_stats(0).empirical_prior);
+    ExpertHeatTable declared;
+    declared.set_layer_prior(0, profile);
+    CHECK(!declared.layer_stats(0).empirical_prior);
+
+    const double before = cold_mass(empirical);
+    CHECK(before < 1e-3);
+    (void)empirical.observe_prompt(0, prompt);
+    (void)declared.observe_prompt(0, prompt);
+    const double moved_empirical = cold_mass(empirical) - before;
+    const double moved_declared = cold_mass(declared) - before;
+    CHECK(moved_empirical > 0.03 && moved_empirical <= 0.05);
+    CHECK(moved_declared > 0.25 && moved_declared <= 0.30);
+
+    // The reply follows the prompt: prompt_mix is fitted from it, and the prompt then leads the layer.
+    std::vector<uint64_t> reply(kE, 0);
+    for (int e = 32; e < kE; ++e) reply[size_t(e)] = 32;
+    (void)empirical.observe_decode(0, reply);
+    CHECK(empirical.layer_stats(0).prompt_mix > 0.50);
+    CHECK(cold_mass(empirical) > 0.50);
+
+    // A model-tree seed replacing the prior makes it a declared one again.
+    ModuleNode root;
+    root.kind = ModuleKind::model;
+    for (int e = 0; e < kE; ++e) {
+      ModuleNode en;
+      en.kind = ModuleKind::expert;
+      en.physical_layer = 0;
+      en.expert_index = e;
+      WeightBlock wb;
+      wb.kind = ObjectKind::expert_group;
+      wb.n_experts = kE;
+      wb.prior_heat = double(e + 1);
+      en.weights.push_back(wb);
+      root.children.push_back(std::move(en));
+    }
+    ExpertHeatTable reseeded;
+    reseeded.set_layer_prior(0, profile, /*empirical_decode=*/true);
+    reseeded.seed_from_model_tree(root);
+    CHECK(!reseeded.layer_stats(0).empirical_prior);
+  }
+
+  constexpr int kE = 256;
+  constexpr int kRoutes = 768;   // ~96 tokens at top-8
+  constexpr int kResident = 128;
+  const std::vector<double> profile = heat_zipf_profile(kE);
+  ExpertHeatTable base;
+  base.set_layer_prior(0, profile);
+  const std::vector<double> p0 = heat_shares(base, 0, kE);
+  const double hit_planned = heat_hit_rate(p0, p0, kResident);
+
+  // b) Stationary null: the reply routes exactly as the blend predicts.  Its counts differ from p0 by sampling noise
+  //    only, so the James-Stein weight stays near zero and the blend barely moves; the fixed N / (N + 512) weight this
+  //    replaced (0.60 here) chased that noise and lost hit rate out of sample.
+  {
+    constexpr int kTrials = 16;
+    double sum_w = 0.0, sum_l1 = 0.0, max_l1 = 0.0, sum_hit = 0.0, sum_hit_fixed = 0.0;
+    for (int t = 0; t < kTrials; ++t) {
+      const std::vector<uint64_t> counts = heat_multinomial(p0, kRoutes, 1000 + uint64_t(t));
+      ExpertHeatTable heat = base;
+      (void)heat.observe_active_decode(0, counts);
+      const std::vector<double> after = heat_shares(heat, 0, kE);
+      double l1 = 0.0;
+      for (int e = 0; e < kE; ++e) l1 += std::fabs(after[size_t(e)] - p0[size_t(e)]);
+      const double w = heat.layer_stats(0).active_decode_weight;
+      CHECK(w == ExpertHeatTable::active_decode_weight(counts, p0));
+      sum_w += w;
+      sum_l1 += l1;
+      max_l1 = std::max(max_l1, l1);
+      sum_hit += heat_hit_rate(after, p0, kResident) - hit_planned;
+      const double w_fixed = double(kRoutes) / double(kRoutes + 512);
+      std::vector<double> fixed_blend(static_cast<size_t>(kE));
+      for (int e = 0; e < kE; ++e)
+        fixed_blend[size_t(e)] = w_fixed * double(counts[size_t(e)]) / kRoutes + (1.0 - w_fixed) * p0[size_t(e)];
+      sum_hit_fixed += heat_hit_rate(fixed_blend, p0, kResident) - hit_planned;
+    }
+    CHECK(sum_w / kTrials < 0.06);
+    CHECK(sum_l1 / kTrials < 0.02);
+    CHECK(max_l1 < 0.08);
+    CHECK(sum_hit / kTrials > -0.002);
+    CHECK(sum_hit_fixed / kTrials < -0.01);  // the noise the fixed weight followed cost over 1% hit rate
+  }
+
+  // c) A real regime shift: the 40 experts just outside the planned resident set route 5x as often.  The shift is far
+  //    above the sampling noise, so the weight is large, version() moves, and the blend's top 128 catch the new set.
+  {
+    std::vector<int> rank(kE);
+    for (int e = 0; e < kE; ++e) rank[size_t(e)] = e;
+    std::stable_sort(rank.begin(), rank.end(), [&](int a, int b) { return p0[size_t(a)] > p0[size_t(b)]; });
+    std::vector<double> p_true = p0;
+    for (int j = kResident; j < kResident + 40; ++j) p_true[size_t(rank[size_t(j)])] *= 5.0;
+    double norm = 0.0;
+    for (double x : p_true) norm += x;
+    for (double& x : p_true) x /= norm;
+    const double hit_stale = heat_hit_rate(p0, p_true, kResident);
+    const double hit_best = heat_hit_rate(p_true, p_true, kResident);
+    CHECK(hit_best > hit_stale + 0.10);
+    constexpr int kTrials = 8;
+    double min_w = 1.0, sum_gain = 0.0;
+    for (int t = 0; t < kTrials; ++t) {
+      const std::vector<uint64_t> counts = heat_multinomial(p_true, kRoutes, 2000 + uint64_t(t));
+      ExpertHeatTable heat = base;
+      const uint64_t v0 = heat.version();
+      CHECK(heat.observe_active_decode(0, counts));
+      CHECK(heat.version() > v0);
+      min_w = std::min(min_w, heat.layer_stats(0).active_decode_weight);
+      sum_gain += heat_hit_rate(heat_shares(heat, 0, kE), p_true, kResident) - hit_stale;
+    }
+    CHECK(min_w > 0.40);
+    CHECK(sum_gain / kTrials > 0.6 * (hit_best - hit_stale));
+  }
+
+  // Small samples: one token's routes (8) never move the blend, and the weight never exceeds N / (N + 64).
+  {
+    std::vector<uint64_t> one_token(kE, 0);
+    for (int j = 0; j < 8; ++j) one_token[size_t(j * 31 % kE)] = 1;
+    CHECK(ExpertHeatTable::active_decode_weight(one_token, p0) <= 8.0 / 72.0);
+    std::vector<uint64_t> single(kE, 0);
+    single[3] = 1;
+    CHECK(ExpertHeatTable::active_decode_weight(single, p0) == 0.0);
+  }
+}
+
 constexpr uint32_t kR4WeightClasses =
     (1u << uint32_t(ObjectKind::dense_weights)) | (1u << uint32_t(ObjectKind::expert_group)) |
     (1u << uint32_t(ObjectKind::embed_weights)) | (1u << uint32_t(ObjectKind::head_weights)) |
@@ -3665,6 +3855,7 @@ int main() {
   test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price();
   test_p3_drafter_weights_dynamic_2d_offload();
   test_p4c_active_decode_heat_and_ski_rental();
+  test_expert_heat_empirical_prior_and_james_stein();
   test_r4_move_in_flips_solver_optimum();
   test_r4_move_in_from_bound_layout_by_key();
   test_r4_wide_cache_binds_position_session_and_source();

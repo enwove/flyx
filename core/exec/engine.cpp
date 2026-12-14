@@ -3145,7 +3145,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         sum += p;
       }
       if (!valid || !(sum > 0.0)) continue;
-      expert_heat_.set_layer_prior(phys, scores);
+      expert_heat_.set_layer_prior(phys, scores, /*empirical_decode=*/true);
       ++applied;
     }
     if (opt_.verbose)

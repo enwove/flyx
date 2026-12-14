@@ -14,10 +14,15 @@ constexpr double kEps = 1e-12;
 constexpr double kPriorPseudoHits = 16384.0;
 // Conservative initial prompt-mixture weight before decode observations fit prompt_mix via MLE.
 constexpr double kInitialPromptMixCap = 0.30;
-// Empirical-Bayes Dirichlet shrinkage scale (in expert route visits) for the current in-flight reply's live decode
-// distribution: reaches 50% weight after 512 route visits (~64 tokens at top-8) and ~67% at 1024 visits (~128 tokens),
-// letting long structured/code replies quickly specialize beyond a short English prompt without overfitting tiny bursts.
-constexpr double kActiveDecodeShrinkHits = 512.0;
+// The same before the first fit when the layer's prior is this machine's measured decode profile: that profile already
+// is decode routing, while a long prompt's prefill routing can spread over a layer very differently, so before a
+// finished reply shows the two agree the prompt only breaks near-ties in the profile.
+constexpr double kEmpiricalInitialPromptMixCap = 0.05;
+// Sample-size cap on the in-flight reply's weight, N / (N + kActiveDecodeMinHits): a reply's first few tokens never
+// take more than their own size can carry even when they look far from the blend.
+constexpr double kActiveDecodeMinHits = 64.0;
+// Largest weight the in-flight reply's routes take in the planning blend.
+constexpr double kActiveDecodeMaxWeight = 0.90;
 // Minimum L1 probability-mass shift across a layer before bumping version() to trigger a decode layout update.
 constexpr double kMinReplanL1Shift = 0.015;
 
@@ -107,6 +112,46 @@ double ExpertHeatTable::fit_mixture(std::span<const uint64_t> counts, std::span<
   return ll(mid) >= best_ll ? mid : best_a;
 }
 
+// Positive-part James-Stein shrinkage of the reply's empirical routing frequencies p_hat = counts / N toward the
+// pre-reply distribution p0 (Fienberg & Holland 1973; Hausser & Strimmer 2009, see docs/prior-art.md).  The shift is
+// measured in the metric of the multinomial null covariance, Pearson's X = sum_i (p_hat_i - p0_i)^2 / q_i with
+// q_i = max(p0_i, 1 / (4E)), whose null mean is V0 = sum_i p0_i (1 - p0_i) / q_i / N.  The same weight from the plain
+// squared distance lets a layer's few hottest experts, whose counts are the noisiest, decide it: on a skewed 256-expert
+// layer it reaches 0.3-0.4 one draw in twenty with nothing changed.  Whitened, every expert counts in units of its own
+// noise and the null weight stays near what a uniform layer gives (about 0.03 on average).  The floor on q keeps one
+// route to an expert the blend thought never used from dominating X.  V is the larger of V0 and the same expectation
+// under p_hat (N - 1 in the denominator), so a reply whose own spread is wider than the blend's is not mistaken for a
+// shift.  Weight: 0 when X <= V (indistinguishable from sampling noise), else (X - V) / X, capped by the sample size
+// N / (N + kActiveDecodeMinHits) and kActiveDecodeMaxWeight.
+double ExpertHeatTable::active_decode_weight(std::span<const uint64_t> counts, std::span<const double> base_p) {
+  const size_t n = counts.size();
+  if (n == 0 || base_p.size() != n) return 0.0;
+  uint64_t total = 0;
+  for (uint64_t c : counts) total += c;
+  if (total <= 1) return 0.0;
+  const double N = double(total);
+  const double q_floor = 0.25 / double(n);
+  double x = 0.0;
+  double v_null = 0.0;
+  double v_hat = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const double p0 = std::clamp(std::isfinite(base_p[i]) ? base_p[i] : 0.0, 0.0, 1.0);
+    const double ph = double(counts[i]) / N;
+    const double q = std::max(p0, q_floor);
+    const double d = ph - p0;
+    x += d * d / q;
+    v_null += p0 * (1.0 - p0) / q;
+    v_hat += ph * (1.0 - ph) / q;
+  }
+  v_null /= N;
+  v_hat /= (N - 1.0);
+  const double v = std::max(v_null, v_hat);
+  if (!(x > v)) return 0.0;
+  const double w_js = (x - v) / x;
+  const double w_sample = N / (N + kActiveDecodeMinHits);
+  return std::clamp(std::min(w_js, w_sample), 0.0, kActiveDecodeMaxWeight);
+}
+
 ExpertHeatTable::LayerState& ExpertHeatTable::ensure_layer(int phys_layer, int n_experts) {
   auto& ls = layers_[phys_layer];
   if (n_experts > 0 && ls.n_experts != n_experts) {
@@ -149,7 +194,8 @@ double ExpertHeatTable::recompute_blended(LayerState& ls) {
   } else {
     // Shrinkage factor for short prompts so noisy 16-token prompts never thrash the cache while 1K+ prompts engage.
     const double n_scale = double(ls.prompt_hits) / (double(ls.prompt_hits) + 2048.0);
-    const double alpha_raw = ls.prompt_mix_obs > 0.0 ? ls.prompt_mix : kInitialPromptMixCap;
+    const double initial_cap = ls.empirical_prior ? kEmpiricalInitialPromptMixCap : kInitialPromptMixCap;
+    const double alpha_raw = ls.prompt_mix_obs > 0.0 ? ls.prompt_mix : initial_cap;
     const double alpha = std::clamp(alpha_raw * n_scale, 0.0, 0.85);
     const double beta = 1.0 - alpha;
     ls.blended_share.resize(n);
@@ -162,21 +208,25 @@ double ExpertHeatTable::recompute_blended(LayerState& ls) {
       for (double& x : ls.blended_share) x /= sum;
     }
   }
+  ls.active_weight = 0.0;
   if (ls.active_decode_hits > 0 && ls.active_decode_counts.size() == n) {
-    std::vector<double> raw_active(n, 0.0);
-    for (size_t i = 0; i < n; ++i) raw_active[i] = double(ls.active_decode_counts[i]);
-    std::vector<double> active_p;
-    normalize_probs(active_p, raw_active);
-    const double w_act =
-        std::clamp(double(ls.active_decode_hits) / (double(ls.active_decode_hits) + kActiveDecodeShrinkHits), 0.0, 0.90);
-    const double w_prior = 1.0 - w_act;
-    double sum = 0.0;
-    for (size_t i = 0; i < n; ++i) {
-      ls.blended_share[i] = w_act * active_p[i] + w_prior * ls.blended_share[i];
-      sum += ls.blended_share[i];
-    }
-    if (sum > 0.0) {
-      for (double& x : ls.blended_share) x /= sum;
+    // ls.blended_share is the pre-reply blend (prior + decode EMA + prompt) here.
+    const double w_act = active_decode_weight(ls.active_decode_counts, ls.blended_share);
+    ls.active_weight = w_act;
+    if (w_act > 0.0) {
+      std::vector<double> raw_active(n, 0.0);
+      for (size_t i = 0; i < n; ++i) raw_active[i] = double(ls.active_decode_counts[i]);
+      std::vector<double> active_p;
+      normalize_probs(active_p, raw_active);
+      const double w_prior = 1.0 - w_act;
+      double sum = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        ls.blended_share[i] = w_act * active_p[i] + w_prior * ls.blended_share[i];
+        sum += ls.blended_share[i];
+      }
+      if (sum > 0.0) {
+        for (double& x : ls.blended_share) x /= sum;
+      }
     }
   }
   return l1_distance(prev, ls.blended_share);
@@ -210,6 +260,7 @@ void ExpertHeatTable::seed_from_model_tree(const interfaces::ModuleNode& root) {
       if (!ls.has_prior || l1_distance(ls.prior, norm) > 1e-6) {
         ls.prior = std::move(norm);
         ls.has_prior = true;
+        ls.empirical_prior = false;
         any_signal_ = true;
         recompute_base(ls);
         if (recompute_blended(ls) > 1e-6) changed = true;
@@ -244,6 +295,7 @@ void ExpertHeatTable::seed_from_manifest(const interfaces::ResourceManifest& man
       if (!ls.has_prior || l1_distance(ls.prior, norm) > 1e-6) {
         ls.prior = std::move(norm);
         ls.has_prior = true;
+        ls.empirical_prior = false;
         any_signal_ = true;
         recompute_base(ls);
         if (recompute_blended(ls) > 1e-6) changed = true;
@@ -253,11 +305,12 @@ void ExpertHeatTable::seed_from_manifest(const interfaces::ResourceManifest& man
   if (changed) ++version_;
 }
 
-void ExpertHeatTable::set_layer_prior(int phys_layer, std::span<const double> prior_weights) {
+void ExpertHeatTable::set_layer_prior(int phys_layer, std::span<const double> prior_weights, bool empirical_decode) {
   if (prior_weights.empty()) return;
   auto& ls = ensure_layer(phys_layer, int(prior_weights.size()));
   std::vector<double> raw(prior_weights.begin(), prior_weights.end());
   ls.has_prior = is_non_uniform(raw);
+  ls.empirical_prior = empirical_decode;
   normalize_probs(ls.prior, raw);
   if (ls.has_prior) any_signal_ = true;
   recompute_base(ls);
@@ -446,7 +499,9 @@ ExpertHeatTable::LayerStats ExpertHeatTable::layer_stats(int phys_layer) const {
   if (it == layers_.end()) return s;
   s.n_experts = it->second.n_experts;
   s.has_prior = it->second.has_prior;
+  s.empirical_prior = it->second.empirical_prior;
   s.prompt_mix = it->second.prompt_mix;
+  s.active_decode_weight = it->second.active_weight;
   s.prompt_hits = it->second.prompt_hits;
   s.decode_hits = it->second.decode_hits;
   return s;
