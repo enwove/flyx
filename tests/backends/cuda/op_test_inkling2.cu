@@ -4351,6 +4351,242 @@ void test_inkling2_moe() {
         check_grouped_prefill("nvfp4 mma", 1, false);
         check_grouped_prefill("nvfp4 w4a4", 2, false);
         check_grouped_prefill("nvfp4 w4a4 down16", 2, true);
+
+        // Gate and up stored apart ([E, n, H] each, Qwen4's NVFP4 experts: ffn_gate_exps / ffn_up_exps with expert
+        // scales of their own), grouped through gt_gu / gt_up as the paged layers read them: the fused call (moe_nvfp4=2:
+        // one W4A4 launch reading both planes, the activation in registers; moe_nvfp4=1: the BF16-MMA kernel) == the
+        // gate and up calls apart then moe_act_rows, bit for bit, at G = E/4 (gate and up planes in one object a group,
+        // one base table) and G = 1 (a table each); SwiGLU, SiTU and the instances of their own (GELU (tanh), gpt-oss's
+        // clamped SwiGLU); up's scales the gate's and their own.  With the same scales: == the stacked gate|up
+        // (unified moe_gate_up), raw and fused.  n = I and n = 192 (a block's 128 columns past n), passes of 37 rows
+        // (64-row tasks) and of 300 (128-row tasks), and the down GEMM after the fused call on its tasks == unified.
+        auto check_separate_prefill = [&](const char* kind_tag, int nvfp4_mode) {
+          KernelOptions ko = mma_opts;
+          ko.moe_nvfp4 = nvfp4_mode;
+          Launch lm = TL;
+          lm.opt = &ko;
+          if (nvfp4_mode == 2 && (!moe_w4a4_supported() || H % 128 != 0)) return;
+          const size_t RB = size_t(H) / 2, KS = size_t(H) / 16;
+          std::vector<float> rs_h(size_t(E), 1.f);
+          if (w_gu.rs) CK(cudaMemcpy(rs_h.data(), w_gu.rs, size_t(E) * sizeof(float), cudaMemcpyDeviceToHost));
+          // A pass's rows: the section's 37, or 300 of their own (more than 64 an expert: the W4A4 128-row tasks),
+          // drawn without moving the section's sequence.
+          struct Pass {
+            int rows;
+            const float* x;
+            const int* eidx;
+            const float* ew;
+          };
+          const int R_wide = 300;
+          const std::mt19937 saved_rng = rng;
+          seed("inkling2_moe_separate_wide", R_wide, E, top_k, H);
+          const Vec x_w = randv(size_t(R_wide) * H, 1.0), logits_w = randv(size_t(R_wide) * E, 1.0);
+          rng = saved_rng;
+          std::vector<int> eidx_w(size_t(R_wide) * top_k);
+          Vec ew_w(size_t(R_wide) * top_k);
+          for (int r = 0; r < R_wide; ++r)
+            ops::moe_route(&logits_w[size_t(r) * E], nullptr, E, top_k, true, true, 1e-20, 1.0,
+                           &eidx_w[size_t(r) * top_k], &ew_w[size_t(r) * top_k]);
+          float* d_x_w = up(x_w);
+          int* d_eidx_w = dev<int>(eidx_w.size());
+          CK(cudaMemcpy(d_eidx_w, eidx_w.data(), eidx_w.size() * 4, cudaMemcpyHostToDevice));
+          float* d_ew_w = up(ew_w);
+          std::vector<Pass> passes = {Pass{R, d_x, d_eidx, d_ew}};
+          if (nvfp4_mode == 2) passes.push_back(Pass{R_wide, d_x_w, d_eidx_w, d_ew_w});
+          const MoeAct acts[] = {MoeAct{FLYX_MOE_SWIGLU, 0.f, 0.f}, MoeAct{FLYX_MOE_SITU, beta, lb},
+                                 MoeAct{FLYX_MOE_GELU_TANH, 0.f, 0.f}, MoeAct{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f}};
+          const char* act_names[] = {"SwiGLU", "SiTU", "GELU", "OAI"};
+          constexpr size_t kActs = 4;
+          for (const Pass& ps : passes) {
+            const size_t M = size_t(ps.rows) * top_k;
+            // The pass's scratch: the section's for its 37 rows, one of its own for more.
+            MoeScratch sc = msc;
+            sc.down16 = nullptr;
+            std::vector<void*> sc_own;
+            if (ps.rows > msc.chunk_rows) {
+              sc.pairs = dev<int>(M);
+              sc.tasks = dev<MoeTask>(M + size_t(E));
+              sc.n_tasks = dev<int>(1);
+              sc.down_buf = dev<float>(M * size_t(std::max(H, 2 * I)));
+              sc.bf16_a = nullptr;
+              sc.stage_elems = 0;
+              sc.q8_a = nullptr;
+              sc.q8_d = sc.q8_s = nullptr;
+              sc.chunk_rows = ps.rows;
+              sc.group_rows = 0;
+              sc_own = {sc.pairs, sc.tasks, sc.n_tasks, sc.down_buf};
+            }
+            if (nvfp4_mode == 2) {
+              const size_t need_a4 = std::max(moe_a4_bytes(ps.rows, H), moe_a4_bytes(int(M), I));
+              if (!sc.a4 || sc.a4_bytes < need_a4) {
+                sc.a4 = dev<uint8_t>(need_a4);
+                sc.a4_bytes = need_a4;
+                sc_own.push_back(sc.a4);
+              }
+            }
+            for (const int n : {I, 192}) {
+              if (!moe_grouped_nvfp4_takes(w_gu, ps.rows, top_k, H, &sc, lm)) break;
+              // Gate rows [0, n) and up rows [I, I + n) of each stacked expert: apart, and stacked again ([E, 2n, H]).
+              uint8_t* gq = dev<uint8_t>(size_t(E) * n * RB);
+              uint8_t* gs = dev<uint8_t>(size_t(E) * n * KS);
+              uint8_t* uq = dev<uint8_t>(size_t(E) * n * RB);
+              uint8_t* us = dev<uint8_t>(size_t(E) * n * KS);
+              uint8_t* pq = dev<uint8_t>(size_t(E) * 2 * n * RB);
+              uint8_t* ps_s = dev<uint8_t>(size_t(E) * 2 * n * KS);
+              for (int e = 0; e < E; ++e) {
+                const size_t src_g = size_t(e) * w_gu.N, src_u = src_g + size_t(I);
+                CK(cudaMemcpy(gq + size_t(e) * n * RB, w_gu.q + src_g * RB, size_t(n) * RB, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(gs + size_t(e) * n * KS, w_gu.s + src_g * KS, size_t(n) * KS, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(uq + size_t(e) * n * RB, w_gu.q + src_u * RB, size_t(n) * RB, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(us + size_t(e) * n * KS, w_gu.s + src_u * KS, size_t(n) * KS, cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(pq + size_t(e) * 2 * n * RB, gq + size_t(e) * n * RB, size_t(n) * RB,
+                              cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(pq + (size_t(e) * 2 * n + n) * RB, uq + size_t(e) * n * RB, size_t(n) * RB,
+                              cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(ps_s + size_t(e) * 2 * n * KS, gs + size_t(e) * n * KS, size_t(n) * KS,
+                              cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(ps_s + (size_t(e) * 2 * n + n) * KS, us + size_t(e) * n * KS, size_t(n) * KS,
+                              cudaMemcpyDeviceToDevice));
+              }
+              std::vector<float> rs_up_own(static_cast<size_t>(E));
+              for (int e = 0; e < E; ++e) rs_up_own[size_t(e)] = rs_h[size_t(e)] * (1.375f + 0.25f * float(e));
+              float* d_rs_g = dev<float>(size_t(E));
+              CK(cudaMemcpy(d_rs_g, rs_h.data(), size_t(E) * sizeof(float), cudaMemcpyHostToDevice));
+              for (const bool own_rs : {false, true}) {
+                float* d_rs_u = dev<float>(size_t(E));
+                CK(cudaMemcpy(d_rs_u, own_rs ? rs_up_own.data() : rs_h.data(), size_t(E) * sizeof(float),
+                              cudaMemcpyHostToDevice));
+                ExpertMat wg{}, wu{}, wp{};
+                wg.n_experts = wu.n_experts = wp.n_experts = E;
+                wg.N = wu.N = n;
+                wp.N = 2 * n;
+                wg.q = gq, wg.s = gs, wg.rs = d_rs_g;
+                wu.q = uq, wu.s = us, wu.rs = d_rs_u;
+                wp.q = pq, wp.s = ps_s, wp.rs = d_rs_g;
+                // The stacked reference (same scales alone): raw and each activation fused.
+                float* raw_p = nullptr;
+                std::vector<float*> act_p;
+                if (!own_rs) {
+                  raw_p = dev<float>(M * 2 * n);
+                  moe_gate_up(ps.x, H, wp, ps.eidx, ps.rows, top_k, n, H, acts[0], false, raw_p, 2 * n, &sc, lm);
+                  for (const MoeAct& a : acts) {
+                    act_p.push_back(dev<float>(M * n));
+                    moe_gate_up(ps.x, H, wp, ps.eidx, ps.rows, top_k, n, H, a, true, act_p.back(), n, &sc, lm);
+                  }
+                }
+                for (int G : {E / 4, 1}) {
+                  const int n_groups = E / G;
+                  const bool one_object = G != 1;  // gate and up planes in one group object, one base table
+                  const size_t q_g = size_t(G) * n * RB, s_g = size_t(G) * n * KS;
+                  const size_t g_d = 0, g_s = align256(q_g), g_rs = align256(g_s + s_g);
+                  const size_t u_d = one_object ? align256(g_rs + size_t(G) * sizeof(float)) : 0;
+                  const size_t u_s = align256(u_d + q_g), u_rs = align256(u_s + s_g);
+                  const size_t obj_g = align256(g_rs + size_t(G) * sizeof(float));
+                  const size_t obj_u = align256(u_rs + size_t(G) * sizeof(float));
+                  std::vector<uint8_t*> objs;
+                  std::vector<const uint8_t*> hb_g(n_groups), hb_u(n_groups);
+                  for (int g = 0; g < n_groups; ++g) {
+                    const size_t e0 = size_t(g) * G;
+                    uint8_t* og = dev<uint8_t>(one_object ? obj_u : obj_g);
+                    uint8_t* ou = one_object ? og : dev<uint8_t>(obj_u);
+                    objs.push_back(og);
+                    if (!one_object) objs.push_back(ou);
+                    hb_g[size_t(g)] = og;
+                    hb_u[size_t(g)] = ou;
+                    CK(cudaMemcpy(og + g_d, gq + e0 * n * RB, q_g, cudaMemcpyDeviceToDevice));
+                    CK(cudaMemcpy(og + g_s, gs + e0 * n * KS, s_g, cudaMemcpyDeviceToDevice));
+                    CK(cudaMemcpy(og + g_rs, d_rs_g + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
+                    CK(cudaMemcpy(ou + u_d, uq + e0 * n * RB, q_g, cudaMemcpyDeviceToDevice));
+                    CK(cudaMemcpy(ou + u_s, us + e0 * n * KS, s_g, cudaMemcpyDeviceToDevice));
+                    CK(cudaMemcpy(ou + u_rs, d_rs_u + e0, size_t(G) * sizeof(float), cudaMemcpyDeviceToDevice));
+                  }
+                  const uint8_t** tb_g = dev<const uint8_t*>(size_t(n_groups));
+                  CK(cudaMemcpy(tb_g, hb_g.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                  const uint8_t** tb_u = tb_g;
+                  if (!one_object) {
+                    tb_u = dev<const uint8_t*>(size_t(n_groups));
+                    CK(cudaMemcpy(tb_u, hb_u.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                  }
+                  const ExpertGroupTable gt_g{tb_g, g_d, g_s, g_rs, G, 1};
+                  const ExpertGroupTable gt_u{tb_u, u_d, u_s, u_rs, G, 1};
+                  const std::string tag = std::string(kind_tag) + " separate R=" + std::to_string(ps.rows) +
+                                          " n=" + std::to_string(n) + " G=" + std::to_string(G) +
+                                          (own_rs ? " own up scales" : "");
+                  // Apart: gate and up raw into one [M, 2n] (shared staging and tasks, as layers.cpp runs them).
+                  float* raw_s = dev<float>(M * 2 * n);
+                  MoeStaged staged = MoeStaged::none;
+                  const int g_gu = moe_bank_gate_up_grouped_nvfp4(ps.x, H, wg, gt_g, ps.eidx, ps.rows, top_k, n, H,
+                                                                  acts[0], false, raw_s, 2 * n, &sc, lm, nullptr,
+                                                                  &staged, 0);
+                  moe_bank_gate_up_grouped_nvfp4(ps.x, H, wu, gt_u, ps.eidx, ps.rows, top_k, n, H, acts[0], false,
+                                                 raw_s + n, 2 * n, &sc, lm, nullptr, &staged, g_gu);
+                  const Vec raw_apart = down(raw_s, M * 2 * n);
+                  if (!own_rs) expect_bits("raw apart == stacked " + tag, raw_apart, down(raw_p, M * 2 * n));
+                  for (size_t ai = 0; ai < kActs; ++ai) {
+                    const MoeAct& a = acts[ai];
+                    float* act_apart = dev<float>(M * n);
+                    float* act_fused = dev<float>(M * n);
+                    moe_act_rows(raw_s, 2 * n, n, a, ps.eidx, act_apart, n, int(M), lm.st, false);
+                    // The down GEMM's reference before the fused call, whose tasks the grouped down GEMM then reads.
+                    const bool down_check = n == I && ai == 1;
+                    float* y_u = down_check ? dev<float>(size_t(ps.rows) * H) : nullptr;
+                    if (down_check)
+                      moe_down(act_apart, I, nvfp4_down, ps.eidx, ps.ew, ps.rows, top_k, H, I, y_u, H, false, &sc,
+                               lm);
+                    const int gtok = moe_bank_gate_up_grouped_nvfp4(ps.x, H, wg, gt_g, ps.eidx, ps.rows, top_k, n, H,
+                                                                    a, true, act_fused, n, &sc, lm, &gt_u);
+                    const Vec fused = down(act_fused, M * n);
+                    const std::string at = tag + " " + act_names[ai];
+                    expect_bits("fused == apart + moe_act_rows " + at, fused, down(act_apart, M * n));
+                    if (!own_rs) expect_bits("fused == stacked fused " + at, fused, down(act_p[ai], M * n));
+                    // The down GEMM on the fused call's tasks (grouped_blocks, as layers.cpp passes them on).
+                    if (down_check) {
+                      float* y_f = dev<float>(size_t(ps.rows) * H);
+                      // nvfp4_down as G = E groups of one expert (each its own object).
+                      const size_t dq = size_t(H) * I / 2, ds = size_t(H) * I / 16;
+                      const size_t d_s_off = align256(dq), d_rs_off = align256(d_s_off + ds);
+                      std::vector<const uint8_t*> hb_d(static_cast<size_t>(E));
+                      std::vector<uint8_t*> d_objs;
+                      for (int e = 0; e < E; ++e) {
+                        uint8_t* o = dev<uint8_t>(align256(d_rs_off + sizeof(float)));
+                        d_objs.push_back(o);
+                        hb_d[size_t(e)] = o;
+                        CK(cudaMemcpy(o, nvfp4_down.q + size_t(e) * dq, dq, cudaMemcpyDeviceToDevice));
+                        CK(cudaMemcpy(o + d_s_off, nvfp4_down.s + size_t(e) * ds, ds, cudaMemcpyDeviceToDevice));
+                        if (nvfp4_down.rs)
+                          CK(cudaMemcpy(o + d_rs_off, nvfp4_down.rs + e, sizeof(float), cudaMemcpyDeviceToDevice));
+                      }
+                      const uint8_t** tb_d = dev<const uint8_t*>(size_t(E));
+                      CK(cudaMemcpy(tb_d, hb_d.data(), size_t(E) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+                      const ExpertGroupTable gt_d{tb_d, 0, d_s_off, d_rs_off, 1, nvfp4_down.rs ? 1 : 0};
+                      moe_bank_down_grouped_nvfp4(act_fused, I, nvfp4_down, gt_d, ps.eidx, ps.ew, ps.rows, top_k, H,
+                                                  I, y_f, H, false, &sc, lm, gtok);
+                      expect_bits("down after fused == unified " + at, down(y_f, size_t(ps.rows) * H),
+                                  down(y_u, size_t(ps.rows) * H));
+                      for (uint8_t* o : d_objs) cudaFree(o);
+                      for (void* q : {(void*)y_f, (void*)y_u, (void*)tb_d}) cudaFree(q);
+                    }
+                    cudaFree(act_apart);
+                    cudaFree(act_fused);
+                  }
+                  cudaFree(raw_s);
+                  for (uint8_t* o : objs) cudaFree(o);
+                  cudaFree(tb_g);
+                  if (!one_object) cudaFree(tb_u);
+                }
+                if (raw_p) cudaFree(raw_p);
+                for (float* p : act_p) cudaFree(p);
+                cudaFree(d_rs_u);
+              }
+              for (void* q : {(void*)gq, (void*)gs, (void*)uq, (void*)us, (void*)pq, (void*)ps_s, (void*)d_rs_g})
+                cudaFree(q);
+            }
+            for (void* q : sc_own) cudaFree(q);
+          }
+          for (void* q : {(void*)d_x_w, (void*)d_eidx_w, (void*)d_ew_w}) cudaFree(q);
+        };
+        check_separate_prefill("nvfp4 mma", 1);
+        check_separate_prefill("nvfp4 w4a4", 2);
       }
 
       // The CPU path's fast dots (Gate 4) on the same rows: its quantizer gives the staged rows; its dots over

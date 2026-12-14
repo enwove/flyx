@@ -3557,8 +3557,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           // Separately stored gate and up (each group's object holds planes of both):
           //   - Fused dp4a rounds via gt_up (1 launch instead of 3, bit-identical to unfused + moe_act_rows).
           //   - Fused 64-row MMQ prompt passes via gt_up (1 launch instead of 2 + swiglu, 50% less q8_a traffic).
-          //   - Grouped NVFP4 prefill/rounds via gt_gu/gt_up (1 fused BF16-MMA launch, or 2 grouped W4A4/unfused
-          //     launches sharing staged inputs and grouped tasks, instead of the per-group E-launch loop).
+          //   - Grouped NVFP4 prefill/rounds via gt_gu/gt_up (1 fused launch: BF16-MMA, or W4A4 reading both planes
+          //     with the activation in registers; unfused: 2 grouped launches sharing staged inputs and grouped tasks,
+          //     instead of the per-group E-launch loop).
           //   - Other separate packed GGML prefill/unfused: share MoeStaged and grouped tasks across gate -> up -> down,
           //     and fuse SwiGLU + down Q8 staging (swiglu_moe_q8) when eligible.
           const bool same_q8_fmt = f.gate_up.packed() == f.up.packed() &&
@@ -3590,8 +3591,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                               L, /*q8_ready=*/false, nullptr, BankRange{}, nullptr, &f.up, &gt_gu,
                                               &gt_up);
           } else if (sep_nvfp4) {
-            const bool sep_nvfp4_fuse = fused && f.gate_up.N == I && f.up.N == I &&
-                                        !moe_grouped_nvfp4_uses_a4(f.gate_up, rc, K, H, msc, L);
+            const bool sep_nvfp4_fuse = fused && f.gate_up.N == I && f.up.N == I;
             if (sep_nvfp4_fuse) {
               grouped_blocks = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act,
                                                               true, rv.b.moe_act, I, msc, L, &gt_up);
