@@ -1,0 +1,137 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The decode phase pool's layout, decided in core: where each pool-resident decode object sits in the shared
+// pre-mapped phase pool, which of them keep a host mirror across a prefill, and what a prefill pass does to them.
+//
+// The prefill's transient arena grows from offset 0 of the same pool, so a decode slot low in the pool is the first a
+// prefill overwrites.  The layout is a reverse-layer watermark (offset 0 -> top):
+//   drafter_weights   never used by a prefill: lowest
+//   head_weights      used only at a prefill's last step (with any dense / expert weights no layer owns)
+//   layer L_{N-1} .. L_0   descending layer: within a layer its expert groups (coldest first when heat is given,
+//                     else descending first expert id) then its dense weights, so L_0, which a prefill needs first,
+//                     sits highest and is the last a growing arena reaches
+//   embed_weights     used before L_0: highest
+// Persistent per-sequence state (kv_exact, kv_draft, recurrent_state) keeps its fixed VA: never packed here, its
+// address must not move while kernels write it.  Weights a session keeps on a fixed VA are left out the same way.
+//
+// Strategy A (dual copy): D_dual = min(safe_free_pinned_bytes, max_prefill_arena_bytes).  A slot wholly below D_dual
+// keeps its host copy (keep_host_for_streaming): a prefill that clobbers it simply drops the device copy.  A slot
+// reaching above D_dual is single-copy: only a prefill arena that grows past D_dual reaches it, and it is saved by D2H
+// first (evict).  D_dual is bounded by the pinned room, so the dual-copy host mirrors always fit in pinned RAM, and
+// it is kept apart from the device span the decode pool may occupy (device_room - fixed - arena).
+//
+// Plain C++: no backend, model or kernel knowledge; deterministic for equal inputs.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/interfaces/resource_manifest.h"
+
+namespace flyx::plan {
+
+inline constexpr uint64_t kPoolSlotAlignment = 256;
+
+struct PoolSlotLayout {
+  int object_id = -1;
+  uint64_t offset = 0;  // from the phase pool's base, kPoolSlotAlignment-aligned (or PoolLayoutRequest::alignment)
+  uint64_t bytes = 0;   // the object's bytes (unpadded)
+  bool dual_copy = false;
+};
+
+struct PoolLayoutRequest {
+  std::vector<int> objects;              // manifest ids the decode plan keeps resident in the phase pool
+  std::vector<double> heat;              // per object id (empty: no heat): expert groups pack coldest lowest
+  std::vector<uint8_t> fixed_va;         // per object id (empty: none): kept on its own fixed VA (session-resident)
+  uint64_t alignment = kPoolSlotAlignment;  // a power of two
+};
+
+struct PoolLayout {
+  bool valid = true;
+  std::string error;
+  std::vector<PoolSlotLayout> slots;  // ascending offset, disjoint
+  std::vector<int> fixed_objects;     // requested objects kept on a fixed VA (persistent state, fixed_va), ascending id
+  uint64_t end_bytes = 0;             // end of the last slot (not rounded to a granule)
+  uint64_t dual_copy_boundary = 0;    // the boundary tag_dual_copy applied (D_dual); 0 when none was applied
+  uint64_t dual_copy_bytes = 0;       // sum of dual_copy slots' bytes (<= dual_copy_boundary)
+
+  const PoolSlotLayout* find(int object_id) const;
+};
+
+// True for kinds that hold mutable per-sequence state and so never move with the phase pool.
+bool pool_layout_fixed_kind(interfaces::ObjectKind kind);
+
+// Lays out `request.objects` in reverse-layer watermark order.  Refuses (valid = false) out-of-range or duplicate
+// ids, mis-sized per-object vectors, a non-power-of-two alignment, and kinds that never sit in a decode pool
+// (row_result, feature_tap, staging, graph).  Zero-byte objects get no slot.  No slot is dual_copy until tag_dual_copy.
+PoolLayout build_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request);
+
+// Checks a layout against its manifest: sorted, aligned, disjoint slots of pool-packable kinds whose bytes match the
+// objects, end_bytes the last slot's end, dual_copy only below the boundary.  Returns an empty string when it holds.
+std::string validate_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayout& layout,
+                                 uint64_t alignment = kPoolSlotAlignment);
+
+struct DualCopyBudget {
+  uint64_t safe_free_pinned_bytes = 0;   // pinned host RAM free for host mirrors after every other pinned need
+  uint64_t max_prefill_arena_bytes = 0;  // the largest prefill arena a pass of this session may map from offset 0
+  uint64_t device_room_bytes = 0;        // device bytes for the phase pool plus fixed objects
+  uint64_t fixed_bytes = 0;              // device bytes of fixed-VA objects (persistent state, session weights)
+
+  // D_dual: the host-mirror bound.  Never derived from the device room.
+  uint64_t dual_copy_watermark() const {
+    return safe_free_pinned_bytes < max_prefill_arena_bytes ? safe_free_pinned_bytes : max_prefill_arena_bytes;
+  }
+  // The device span the decode pool may hold above the widest prefill arena (saturating at zero).
+  uint64_t device_resident_span() const {
+    const uint64_t taken = fixed_bytes + max_prefill_arena_bytes;
+    return device_room_bytes > taken ? device_room_bytes - taken : 0;
+  }
+};
+
+// Tags every slot with offset + bytes <= boundary dual_copy (and clears the rest); records the boundary.
+void tag_dual_copy(PoolLayout& layout, uint64_t boundary);
+inline void tag_dual_copy(PoolLayout& layout, const DualCopyBudget& budget) {
+  tag_dual_copy(layout, budget.dual_copy_watermark());
+}
+
+// One prefill step's write into the pool: [lo, hi) from the pool base.  object_id names the arena piece written
+// (-1: workspace or unknown).
+struct StepArenaWrite {
+  int step = 0;
+  uint64_t lo = 0, hi = 0;
+  int object_id = -1;
+};
+
+enum class ClobberAction : uint8_t {
+  drop,   // the slot has a host mirror: forget the device copy
+  evict,  // the slot's only copy is on the device: D2H it before the step writes
+};
+
+struct ClobberEntry {
+  int object_id = -1;
+  int first_write_step = 0;
+  ClobberAction action = ClobberAction::drop;
+};
+
+// Every decode slot a prefill pass's arena writes intersect, at the first step that does, ordered by that step then
+// slot offset.  Slots no write reaches are left out: they stay warm for the next decode.  Writes with hi <= lo are
+// ignored; a negative step refuses the list (std::invalid_argument).
+std::vector<ClobberEntry> clobber_list(const PoolLayout& decode_layout, const std::vector<StepArenaWrite>& writes);
+
+// A final-pass streamed pull of one object's piece into the arena.
+struct StreamedPull {
+  int object_id = -1;
+  int step = 0;               // the step whose arena write this pull is
+  uint64_t arena_offset = 0;  // destination in the pool
+  uint64_t piece_offset = 0;  // offset within the object
+  uint64_t bytes = 0;
+  bool promote_in_place = false;
+};
+
+// Marks pulls the next decode can adopt in place (no copy): (a) the object is decode-resident at slot S, (b) the pull
+// lands at S.offset and covers all of S (piece_offset 0, bytes >= S.bytes), and (c) no later step of the pass writes
+// [S.offset, S.offset + S.bytes) and no other piece writes it at the pull's own step.  Every other pull is cleared.
+void compute_in_place_promotions(const PoolLayout& decode_layout, const std::vector<StepArenaWrite>& writes,
+                                 std::vector<StreamedPull>& pulls);
+
+}  // namespace flyx::plan

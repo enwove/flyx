@@ -1,0 +1,331 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// plan::build_pool_layout and its watermark helpers (core/plan/pool_layout.h) on synthetic manifests: the
+// reverse-layer order, Strategy A's dual-copy watermark on small, medium and large RAM, a prefill pass's clobber list,
+// and which final-pass pulls the next decode adopts in place.
+#include <algorithm>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "core/plan/pool_layout.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using interfaces::ObjectKind;
+using interfaces::OwnerKind;
+using interfaces::ResourceManifest;
+using interfaces::ResourceObject;
+using plan::ClobberAction;
+using plan::PoolLayout;
+using plan::PoolLayoutRequest;
+using plan::StepArenaWrite;
+using plan::StreamedPull;
+using test::check;
+
+namespace {
+
+constexpr uint64_t kMiB = 1ull << 20;
+
+int add(ResourceManifest& m, const std::string& name, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes,
+        uint32_t expert_first = 0, bool persistent = false) {
+  ResourceObject o;
+  o.name = name;
+  o.kind = kind;
+  o.owner = {owner, index};
+  o.bytes = bytes;
+  o.expert_first = expert_first;
+  o.expert_count = kind == ObjectKind::expert_group ? 8 : 0;
+  o.persistent = persistent;
+  return m.add_object(o);
+}
+
+std::vector<int> all_ids(const ResourceManifest& m) {
+  std::vector<int> ids;
+  for (const auto& o : m.objects) ids.push_back(o.id);
+  return ids;
+}
+
+bool same_layout(const PoolLayout& a, const PoolLayout& b) {
+  if (a.slots.size() != b.slots.size() || a.end_bytes != b.end_bytes || a.fixed_objects != b.fixed_objects)
+    return false;
+  for (size_t i = 0; i < a.slots.size(); ++i) {
+    const auto &x = a.slots[i], &y = b.slots[i];
+    if (x.object_id != y.object_id || x.offset != y.offset || x.bytes != y.bytes || x.dual_copy != y.dual_copy)
+      return false;
+  }
+  return true;
+}
+
+// A 40-layer model: each layer a dense object and two expert groups (first experts 0 and 8), with odd byte sizes so
+// the 256-byte alignment shows; plus a DFlash2 drafter, the head, the embedding and per-sequence state.
+struct Model40 {
+  ResourceManifest m;
+  int drafter = -1, head = -1, embed = -1, kv = -1, kv_draft = -1, state = -1;
+  int dense[40], e0[40], e8[40];
+};
+
+Model40 model40() {
+  Model40 x;
+  x.embed = add(x.m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 5000);
+  for (int l = 0; l < 40; ++l) {
+    x.dense[l] = add(x.m, "L" + std::to_string(l) + ".dense", ObjectKind::dense_weights, OwnerKind::layer, l, 1001);
+    x.e0[l] = add(x.m, "L" + std::to_string(l) + ".e0", ObjectKind::expert_group, OwnerKind::layer, l, 3001, 0);
+    x.e8[l] = add(x.m, "L" + std::to_string(l) + ".e8", ObjectKind::expert_group, OwnerKind::layer, l, 3001, 8);
+  }
+  x.head = add(x.m, "head", ObjectKind::head_weights, OwnerKind::model, 0, 7000);
+  x.drafter = add(x.m, "DF2", ObjectKind::drafter_weights, OwnerKind::model, 0, 9000);
+  x.kv = add(x.m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 4096, 0, true);
+  x.kv_draft = add(x.m, "kv draft", ObjectKind::kv_draft, OwnerKind::visit, 0, 1024, 0, true);
+  x.state = add(x.m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 0, true);
+  return x;
+}
+
+// Ten 1 MiB dense objects on layers 9..0, so slot i (offset i MiB) holds layer 9 - i.
+ResourceManifest ten_slots() {
+  ResourceManifest m;
+  for (int l = 9; l >= 0; --l)
+    add(m, "L" + std::to_string(l), ObjectKind::dense_weights, OwnerKind::layer, l, kMiB);
+  return m;
+}
+
+int slot_object(const PoolLayout& l, uint64_t offset) {
+  for (const auto& s : l.slots)
+    if (s.offset == offset) return s.object_id;
+  return -1;
+}
+
+void reverse_layer_order() {
+  const Model40 x = model40();
+  PoolLayoutRequest req;
+  req.objects = all_ids(x.m);
+  const PoolLayout l = plan::build_pool_layout(x.m, req);
+  check(l.valid && plan::validate_pool_layout(x.m, l).empty(), "the 40-layer layout is valid");
+  if (!l.valid) return;
+  auto off = [&](int id) {
+    const auto* s = l.find(id);
+    return s ? s->offset : ~0ull;
+  };
+  check(off(x.drafter) == 0 && off(x.drafter) < off(x.head) && off(x.head) < off(x.e8[39]),
+        "DF2 sits at offset 0, then the head, then layer 39");
+  bool descending = true;
+  for (int lay = 39; lay > 0; --lay) {
+    // Within a layer: expert groups (higher first expert lower) then dense; the next layer down sits above.
+    descending = descending && off(x.e8[lay]) < off(x.e0[lay]) && off(x.e0[lay]) < off(x.dense[lay]) &&
+                 off(x.dense[lay]) < off(x.e8[lay - 1]);
+  }
+  check(descending, "layers pack L39 < L38 < ... < L0, experts by descending first expert below the layer's dense");
+  check(off(x.dense[0]) < off(x.embed) && l.slots.back().object_id == x.embed,
+        "L0 sits highest among the layers, the embedding above it");
+  check(l.find(x.kv) == nullptr && l.find(x.kv_draft) == nullptr && l.find(x.state) == nullptr &&
+            l.fixed_objects == std::vector<int>({x.kv, x.kv_draft, x.state}),
+        "persistent K/V, K/V draft and recurrent state keep their fixed VAs, out of the pool");
+  bool aligned = true;
+  for (const auto& s : l.slots) aligned = aligned && s.offset % plan::kPoolSlotAlignment == 0 && !s.dual_copy;
+  check(aligned && l.slots.size() == 123 && l.end_bytes == l.slots.back().offset + 5000,
+        "every slot is 256-byte aligned, none dual-copy before tagging, end_bytes is the last slot's end");
+
+  // Deterministic: any request order gives the same layout.
+  PoolLayoutRequest rev = req;
+  std::reverse(rev.objects.begin(), rev.objects.end());
+  check(same_layout(l, plan::build_pool_layout(x.m, rev)), "request order does not change the layout");
+
+  // A session-resident dense weight keeps its fixed VA.
+  PoolLayoutRequest fixed = req;
+  fixed.fixed_va.assign(x.m.objects.size(), 0);
+  fixed.fixed_va[size_t(x.dense[5])] = 1;
+  const PoolLayout lf = plan::build_pool_layout(x.m, fixed);
+  check(lf.valid && lf.find(x.dense[5]) == nullptr &&
+            std::find(lf.fixed_objects.begin(), lf.fixed_objects.end(), x.dense[5]) != lf.fixed_objects.end() &&
+            plan::validate_pool_layout(x.m, lf).empty(),
+        "a fixed_va (session-resident) dense weight is left out of the pool");
+
+  // A hand-built layout that packs persistent state fails validation.
+  PoolLayout bad = l;
+  bad.slots.push_back({x.kv, bad.end_bytes + 256 - bad.end_bytes % 256, 4096, false});
+  bad.end_bytes = bad.slots.back().offset + 4096;
+  check(!plan::validate_pool_layout(x.m, bad).empty(), "validation refuses persistent state packed into the pool");
+  PoolLayout misaligned = l;
+  misaligned.slots[1].offset += 8;
+  check(!plan::validate_pool_layout(x.m, misaligned).empty(), "validation refuses a misaligned slot");
+}
+
+void heat_orders_experts() {
+  ResourceManifest m;
+  const int a = add(m, "e0", ObjectKind::expert_group, OwnerKind::layer, 0, 1000, 0);
+  const int b = add(m, "e8", ObjectKind::expert_group, OwnerKind::layer, 0, 1000, 8);
+  const int c = add(m, "e16", ObjectKind::expert_group, OwnerKind::layer, 0, 1000, 16);
+  const int d = add(m, "dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 1000);
+  PoolLayoutRequest req;
+  req.objects = {a, b, c, d};
+  req.heat = {5.0, 1.0, 3.0, 100.0};
+  const PoolLayout l = plan::build_pool_layout(m, req);
+  check(l.valid && l.slots.size() == 4 && l.slots[0].object_id == b && l.slots[1].object_id == c &&
+            l.slots[2].object_id == a && l.slots[3].object_id == d,
+        "with heat, a layer's expert groups pack coldest lowest, its dense weights above them");
+  req.heat.clear();
+  const PoolLayout nh = plan::build_pool_layout(m, req);
+  check(nh.valid && nh.slots[0].object_id == c && nh.slots[1].object_id == b && nh.slots[2].object_id == a,
+        "without heat, expert groups pack by descending first expert");
+}
+
+void refusals() {
+  ResourceManifest m;
+  const int w = add(m, "w", ObjectKind::dense_weights, OwnerKind::layer, 0, 100);
+  const int row = add(m, "rows", ObjectKind::row_result, OwnerKind::visit, 0, 100);
+  const int zero = add(m, "empty", ObjectKind::dense_weights, OwnerKind::layer, 1, 0);
+  auto build = [&](std::vector<int> ids, uint64_t align = plan::kPoolSlotAlignment) {
+    PoolLayoutRequest r;
+    r.objects = std::move(ids);
+    r.alignment = align;
+    return plan::build_pool_layout(m, r);
+  };
+  check(!build({w, row}).valid, "a row result is not a decode pool object");
+  check(!build({w, w}).valid, "a duplicate request is refused");
+  check(!build({w, 7}).valid && !build({-1}).valid, "an id outside the manifest is refused");
+  check(!build({w}, 0).valid && !build({w}, 384).valid, "a non-power-of-two alignment is refused");
+  PoolLayoutRequest h;
+  h.objects = {w};
+  h.heat = {1.0};
+  check(!plan::build_pool_layout(m, h).valid, "heat must cover every manifest object");
+  const PoolLayout z = build({w, zero});
+  check(z.valid && z.slots.size() == 1 && z.find(zero) == nullptr, "a zero-byte object gets no slot");
+}
+
+void dual_copy_watermark() {
+  const ResourceManifest m = ten_slots();
+  PoolLayoutRequest req;
+  req.objects = all_ids(m);
+  const PoolLayout base = plan::build_pool_layout(m, req);
+  check(base.valid && base.end_bytes == 10 * kMiB && slot_object(base, 0) == 0, "ten 1 MiB slots, L9 at offset 0");
+  struct Machine {
+    const char* name;
+    uint64_t pinned;
+    uint64_t want_dual_slots;
+    uint64_t want_watermark;
+  };
+  const uint64_t arena = 6 * kMiB;
+  const Machine machines[] = {
+      {"small RAM", 2 * kMiB + kMiB / 2, 2, 2 * kMiB + kMiB / 2},  // the pinned room bounds D_dual
+      {"medium RAM", 6 * kMiB, 6, 6 * kMiB},                        // both bounds meet
+      {"large RAM", 64ull << 30, 6, 6 * kMiB},                      // the widest prefill arena bounds D_dual
+      {"no pinned room", 0, 0, 0},
+  };
+  for (const Machine& mc : machines) {
+    const std::string tag = std::string(mc.name) + ": ";
+    plan::DualCopyBudget budget;
+    budget.safe_free_pinned_bytes = mc.pinned;
+    budget.max_prefill_arena_bytes = arena;
+    budget.device_room_bytes = 16 * kMiB;
+    budget.fixed_bytes = 3 * kMiB;
+    check(budget.dual_copy_watermark() == mc.want_watermark, tag + "D_dual = min(pinned room, widest arena)");
+    check(budget.device_resident_span() == 7 * kMiB,
+          tag + "the device span is device room - fixed - arena, whatever the pinned room");
+    PoolLayout l = base;
+    plan::tag_dual_copy(l, budget);
+    uint64_t dual = 0;
+    bool prefix = true;  // dual-copy slots form the low prefix of the pool
+    for (size_t i = 0; i < l.slots.size(); ++i) {
+      if (l.slots[i].dual_copy) ++dual;
+      prefix = prefix && l.slots[i].dual_copy == (i < mc.want_dual_slots);
+    }
+    check(dual == mc.want_dual_slots && prefix && l.dual_copy_boundary == mc.want_watermark,
+          tag + "the slots wholly below D_dual are dual-copy, the rest single-copy");
+    check(l.dual_copy_bytes == mc.want_dual_slots * kMiB && l.dual_copy_bytes <= budget.safe_free_pinned_bytes,
+          tag + "the host mirrors fit the pinned room");
+    check(plan::validate_pool_layout(m, l).empty(), tag + "the tagged layout validates");
+  }
+  plan::DualCopyBudget tight;
+  tight.device_room_bytes = 4 * kMiB;
+  tight.fixed_bytes = 3 * kMiB;
+  tight.max_prefill_arena_bytes = 6 * kMiB;
+  check(tight.device_resident_span() == 0, "a device room the fixed objects and arena exceed leaves no span");
+  PoolLayout retag = base;
+  plan::tag_dual_copy(retag, 6 * kMiB);
+  plan::tag_dual_copy(retag, 1 * kMiB);
+  check(retag.dual_copy_bytes == kMiB && retag.slots[0].dual_copy && !retag.slots[1].dual_copy,
+        "tagging again replaces the earlier tags");
+}
+
+void clobbers() {
+  const ResourceManifest m = ten_slots();
+  PoolLayoutRequest req;
+  req.objects = all_ids(m);
+  PoolLayout l = plan::build_pool_layout(m, req);
+  plan::tag_dual_copy(l, 4 * kMiB);  // slots 0..3 dual-copy
+  const std::vector<StepArenaWrite> writes = {
+      {0, 0, kMiB + kMiB / 2},                       // slots 0 and 1 at step 0
+      {3, 5 * kMiB, 5 * kMiB + 1},                   // slot 5 at step 3 ...
+      {1, 0, 3 * kMiB},                              // slots 0..2: slot 2 first at step 1
+      {2, 5 * kMiB + kMiB / 2, 5 * kMiB + kMiB / 2 + 256},  // ... but first at step 2 (listed later)
+      {4, 7 * kMiB - 256, 7 * kMiB},                 // the top of slot 6 only, not slot 7
+      {5, 4 * kMiB, 4 * kMiB},                       // empty: ignored
+  };
+  const auto c = plan::clobber_list(l, writes);
+  auto obj = [&](uint64_t mib) { return slot_object(l, mib * kMiB); };
+  check(c.size() == 5, "exactly the five slots the arena reaches are listed");
+  if (c.size() == 5) {
+    check(c[0].object_id == obj(0) && c[0].first_write_step == 0 && c[0].action == ClobberAction::drop &&
+              c[1].object_id == obj(1) && c[1].first_write_step == 0 && c[1].action == ClobberAction::drop &&
+              c[2].object_id == obj(2) && c[2].first_write_step == 1 && c[2].action == ClobberAction::drop,
+          "dual-copy slots below D_dual are dropped at their first write step");
+    check(c[3].object_id == obj(5) && c[3].first_write_step == 2 && c[3].action == ClobberAction::evict &&
+              c[4].object_id == obj(6) && c[4].first_write_step == 4 && c[4].action == ClobberAction::evict,
+          "single-copy slots above D_dual are evicted; the earliest step wins whatever the list order");
+  }
+  bool survivors = true;
+  for (uint64_t mib : {3, 4, 7, 8, 9})
+    for (const auto& e : c) survivors = survivors && e.object_id != obj(mib);
+  check(survivors, "slots no write reaches stay warm and are not listed");
+  check(plan::clobber_list(l, {}).empty(), "a pass without arena writes clobbers nothing");
+  bool threw = false;
+  try {
+    (void)plan::clobber_list(l, {{-1, 0, 1}});
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  check(threw, "a negative step is refused");
+}
+
+void promotions() {
+  const ResourceManifest m = ten_slots();
+  PoolLayoutRequest req;
+  req.objects = all_ids(m);
+  const PoolLayout l = plan::build_pool_layout(m, req);
+  auto obj = [&](uint64_t mib) { return slot_object(l, mib * kMiB); };
+  // The final pass: pulls of slots 9, 8, 7, 6, 5, 4 at their decode offsets (or not), plus other arena writes.
+  std::vector<StreamedPull> pulls = {
+      {obj(9), 3, 9 * kMiB, 0, kMiB},             // promoted: only earlier steps overlap slot 9
+      {obj(8), 1, 8 * kMiB, 0, kMiB},             // a later workspace write overlaps slot 8
+      {obj(7), 0, 7 * kMiB, 0, kMiB},             // promoted: nothing later touches slot 7
+      {obj(6), 0, 6 * kMiB, 0, kMiB},             // another piece writes slot 6 at the same step
+      {obj(5), 2, 5 * kMiB + 256, 0, kMiB},       // lands off its decode slot
+      {obj(4), 2, 4 * kMiB, 0, kMiB / 2, true},   // covers half its slot (and a stale tag is cleared)
+      {obj(3), 2, 3 * kMiB, 256, kMiB - 256},     // a piece that does not start at the object's start
+      {77, 0, 2 * kMiB, 0, kMiB},                 // not decode-resident
+  };
+  std::vector<StepArenaWrite> writes;
+  for (const auto& p : pulls) writes.push_back({p.step, p.arena_offset, p.arena_offset + p.bytes, p.object_id});
+  writes.push_back({0, 9 * kMiB, 9 * kMiB + kMiB / 2, -1});         // before slot 9's pull: harmless
+  writes.push_back({2, 8 * kMiB + kMiB / 2, 8 * kMiB + kMiB, -1});  // after slot 8's pull
+  writes.push_back({0, 6 * kMiB + kMiB / 2, 6 * kMiB + kMiB / 2 + 256, obj(1)});  // same step, other piece
+  plan::compute_in_place_promotions(l, writes, pulls);
+  check(pulls[0].promote_in_place, "a pull covering its decode slot with no later overlap is promoted");
+  check(pulls[2].promote_in_place, "a pull at the pass's first step that nothing later overwrites is promoted");
+  check(!pulls[1].promote_in_place, "a later step overlapping the slot rejects promotion");
+  check(!pulls[3].promote_in_place, "another piece writing the slot at the pull's own step rejects promotion");
+  check(!pulls[4].promote_in_place && !pulls[5].promote_in_place && !pulls[6].promote_in_place,
+        "a pull off its slot, covering part of it, or not starting at the object's start is not promoted");
+  check(!pulls[7].promote_in_place, "an object the decode does not keep resident is not promoted");
+}
+
+}  // namespace
+
+int main() {
+  reverse_layer_order();
+  heat_orders_experts();
+  refusals();
+  dual_copy_watermark();
+  clobbers();
+  promotions();
+  return test::finish("pool_layout_test");
+}
