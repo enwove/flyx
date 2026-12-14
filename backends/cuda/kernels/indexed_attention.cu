@@ -9,6 +9,7 @@
 #include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/qsa_store.cuh"
 
@@ -341,39 +342,175 @@ __device__ __forceinline__ void load_materialized_key(const IndexCache& cache, i
   }
 }
 
-template <int E>
-__device__ __forceinline__ float score_dot_vec(const SparseIndex& ix, const float* q, const float (&k)[E]) {
-  const int lane = threadIdx.x & 31;
-  const bool contiguous = (ix.dim == 32 * E);
-  float score = 0.f;
-  for (int h = 0; h < ix.heads; ++h) {
-    float dot = 0.f;
-    const float* qh = q + h * ix.dim;
-    if (contiguous) {
-      if constexpr (E == 4) {
-        const float4 qv = *reinterpret_cast<const float4*>(qh + lane * 4);
-        dot = k[0] * qv.x + k[1] * qv.y + k[2] * qv.z + k[3] * qv.w;
-      } else if constexpr (E == 8) {
-        const float4 q0 = *reinterpret_cast<const float4*>(qh + lane * 8);
-        const float4 q1 = *reinterpret_cast<const float4*>(qh + lane * 8 + 4);
-        dot = k[0] * q0.x + k[1] * q0.y + k[2] * q0.z + k[3] * q0.w + k[4] * q1.x + k[5] * q1.y + k[6] * q1.z +
-              k[7] * q1.w;
-      } else {
-#pragma unroll
-        for (int e = 0; e < E; ++e) dot += k[e] * qh[lane * E + e];
-      }
+// A lane's query values of one head for its key dims, read from the block's query rows as k_score_groups_vec stores
+// them (qs_store): contiguous dims (d = lane * E + e) in float4 / float2 words, E = 8 as two halves of 128 floats so
+// that each float4 read covers consecutive words; other dims (d = lane + 32 * e) as the row holds them, 0 past `dim`.
+template <int E, bool CONTIG>
+__device__ __forceinline__ void load_query_lane(const float* qh, int dim, int lane, float (&q)[E]) {
+  if constexpr (CONTIG) {
+    if constexpr (E == 8) {
+      const float4 q0 = *reinterpret_cast<const float4*>(qh + lane * 4);
+      const float4 q1 = *reinterpret_cast<const float4*>(qh + 128 + lane * 4);
+      q[0] = q0.x, q[1] = q0.y, q[2] = q0.z, q[3] = q0.w;
+      q[4] = q1.x, q[5] = q1.y, q[6] = q1.z, q[7] = q1.w;
+    } else if constexpr (E == 4) {
+      const float4 v = *reinterpret_cast<const float4*>(qh + lane * 4);
+      q[0] = v.x, q[1] = v.y, q[2] = v.z, q[3] = v.w;
+    } else if constexpr (E == 2) {
+      const float2 v = *reinterpret_cast<const float2*>(qh + lane * 2);
+      q[0] = v.x, q[1] = v.y;
     } else {
-#pragma unroll
-      for (int e = 0; e < E; ++e)
-        if (lane + 32 * e < ix.dim) dot += k[e] * qh[lane + 32 * e];
+      q[0] = qh[lane];
     }
-    score += fmaxf(0.f, warp_sum(dot));
+  } else {
+#pragma unroll
+    for (int e = 0; e < E; ++e) q[e] = lane + 32 * e < dim ? qh[lane + 32 * e] : 0.f;
   }
-  return score * rsqrtf(float(ix.dim));
 }
 
+// Where element d of a head's query sits in the block's copy (load_query_lane reads it back).
+template <int E, bool CONTIG>
+__device__ __forceinline__ int qs_store(int d) {
+  if constexpr (CONTIG && E == 8) return (d & 4) * 32 + (d >> 3) * 4 + (d & 3);
+  else return d;
+}
+
+// A lane's part of one head's dot product: its dims' products summed in this expression's order, which nvcc contracts
+// to the same fused multiply-adds wherever it is written, so that every group and row scores the same bits.
+template <int E, bool CONTIG>
+__device__ __forceinline__ float lane_dot(const float (&k)[E], const float (&q)[E], int dim, int lane) {
+  float dot = 0.f;
+  if constexpr (CONTIG) {
+    if constexpr (E == 4) {
+      dot = k[0] * q[0] + k[1] * q[1] + k[2] * q[2] + k[3] * q[3];
+    } else if constexpr (E == 8) {
+      dot = k[0] * q[0] + k[1] * q[1] + k[2] * q[2] + k[3] * q[3] + k[4] * q[4] + k[5] * q[5] + k[6] * q[6] +
+            k[7] * q[7];
+    } else {
+#pragma unroll
+      for (int e = 0; e < E; ++e) dot += k[e] * q[e];
+    }
+  } else {
+#pragma unroll
+    for (int e = 0; e < E; ++e)
+      if (lane + 32 * e < dim) dot += k[e] * q[e];
+  }
+  return dot;
+}
+
+// warp_sum of four values at once: every addition warp_sum makes for one value (the pair of partial sums at lanes
+// l and l ^ o, for o = 16, 8, 4, 2, 1), the same bits, in 6 shuffles instead of 20.  The first two levels trade
+// values between halves (lanes with bit 4 keep values 2, 3; then bit 3 picks the odd one), so lane l ends with the
+// sum of value l >> 3.
+__device__ __forceinline__ float warp_sum4(const float (&v)[4], int lane) {
+  const bool hi16 = lane & 16;
+  float a0 = hi16 ? v[2] : v[0], a1 = hi16 ? v[3] : v[1];
+  const float s0 = hi16 ? v[0] : v[2], s1 = hi16 ? v[1] : v[3];
+  a0 += __shfl_xor_sync(0xffffffffu, s0, 16);
+  a1 += __shfl_xor_sync(0xffffffffu, s1, 16);
+  const bool hi8 = lane & 8;
+  float b = hi8 ? a1 : a0;
+  b += __shfl_xor_sync(0xffffffffu, hi8 ? a0 : a1, 8);
+#pragma unroll
+  for (int o = 4; o > 0; o >>= 1) b += __shfl_xor_sync(0xffffffffu, b, o);
+  return b;
+}
+
+// One group's score of one row, a warp: ReLU of each head's dot product (lane parts, then warp_sum), the heads' sum
+// in head order, over sqrt(dim).
+template <int E, bool CONTIG>
+__device__ __forceinline__ float score_one_vec(const SparseIndex& ix, const float* q_row, const float (&k)[E], int lane,
+                                               float inv_sqrt_dim) {
+  float score = 0.f;
+  for (int h = 0; h < ix.heads; ++h) {
+    float q[E];
+    load_query_lane<E, CONTIG>(q_row + h * ix.dim, ix.dim, lane, q);
+    score += fmaxf(0.f, warp_sum(lane_dot<E, CONTIG>(k, q, ix.dim, lane)));
+  }
+  return score * inv_sqrt_dim;
+}
+
+// Groups a warp of k_score_groups_vec scores together (its keys loaded at once, each query read once for all of
+// them, their sums reduced together by warp_sum4).
+constexpr int kScoreUnroll = 4;
+constexpr int kScoreBlockGroups = kScoreWarps * kScoreUnroll;
+
+template <int E, int PREC, bool CONTIG>
+__device__ __forceinline__ void score_groups_vec_body(const SparseIndex& ix, const float* qs, IndexCache cache,
+                                                      int first, int rows, float* scores, int stride, int base,
+                                                      const TreeRows* tree, int seen, float* wb, float inv_sqrt_dim) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, width = ix.heads * ix.dim;
+  const bool in_tree = tree_on(tree);
+  const int committed = in_tree ? (base / ix.group) : seen;
+  for (int g0 = blockIdx.x * kScoreBlockGroups; g0 < seen; g0 += gridDim.x * kScoreBlockGroups) {
+    // The warp's groups g0 + warp + kScoreWarps * u: at each u, the block's warps take consecutive groups.
+    const int g_lo = g0 + warp;
+    float k[kScoreUnroll][E];
+#pragma unroll
+    for (int u = 0; u < kScoreUnroll; ++u) {
+      const int g = g_lo + kScoreWarps * u;
+      if (g < committed && g < seen) {
+        load_materialized_key<E, PREC>(cache, g, ix.dim, k[u]);
+      } else {
+#pragma unroll
+        for (int e = 0; e < E; ++e) k[u][e] = 0.f;
+      }
+    }
+    // Lane l holds (after warp_sum4) the sum of group u = l >> 3; lanes 0, 8, 16, 24 write a group each.
+    const int g_mine = g_lo + kScoreWarps * (lane >> 3);
+    for (int rr = 0; rr < rows; ++rr) {
+      const int n = (base + tree_depth(tree, first + rr) + 1) / ix.group;
+      if (n <= ix.keep || g_lo >= n) continue;
+      const float* q_row = qs + size_t(rr) * width;
+      float score = 0.f;
+#pragma unroll 2
+      for (int h = 0; h < ix.heads; ++h) {
+        float q[E];
+        load_query_lane<E, CONTIG>(q_row + h * ix.dim, ix.dim, lane, q);
+        float dot[kScoreUnroll];
+#pragma unroll
+        for (int u = 0; u < kScoreUnroll; ++u) dot[u] = lane_dot<E, CONTIG>(k[u], q, ix.dim, lane);
+        score += fmaxf(0.f, warp_sum4(dot, lane));
+      }
+      if (!(lane & 7) && g_mine < n && g_mine < committed) scores[size_t(rr) * stride + g_mine] = score * inv_sqrt_dim;
+    }
+    if (!in_tree) continue;
+    // A tree's groups past those materialized: each row's key from its own path (compute_group_key_warp), rounded as
+    // the cache would hold it.
+#pragma unroll 1
+    for (int u = 0; u < kScoreUnroll; ++u) {
+      const int g = g_lo + kScoreWarps * u;
+      if (g < committed || g >= seen) continue;
+      for (int rr = 0; rr < rows; ++rr) {
+        const int r = first + rr, n = (base + tree_depth(tree, r) + 1) / ix.group;
+        if (n <= ix.keep || g >= n) continue;
+        float kt[E], kr[E];
+        compute_group_key_warp<E, true>(ix, cache, tree, r, base, g, wb, kt);
+        round_group_key_warp<E, PREC>(ix.dim, kt);
+        if constexpr (CONTIG) {
+#pragma unroll
+          for (int e = 0; e < E; ++e) wb[lane + 32 * e] = kt[e];
+          __syncwarp();
+#pragma unroll
+          for (int e = 0; e < E; ++e) kr[e] = wb[lane * E + e];
+          __syncwarp();
+        } else {
+#pragma unroll
+          for (int e = 0; e < E; ++e) kr[e] = kt[e];
+        }
+        const float score = score_one_vec<E, CONTIG>(ix, qs + size_t(rr) * width, kr, lane, inv_sqrt_dim);
+        if (!lane) scores[size_t(rr) * stride + g] = score;
+      }
+    }
+  }
+}
+
+// Narrow passes and rounds: a warp scores kScoreUnroll groups for every row at once against the block's copy of the
+// rows' queries (each lane its dims' float32 products, warp_sum4's sums: the same bits for any row count, grid or
+// tree).  The grid strides over runs of kScoreBlockGroups groups; a block with none returns before reading queries.
+// Three blocks an SM without spills, two at E = 8 (its four keys take 32 registers a lane).
 template <int E, int PREC>
-__global__ void __launch_bounds__(kScoreWarps * 32)
+__global__ void __launch_bounds__(kScoreWarps * 32, E == 8 ? 2 : 3)
     k_score_groups_vec(SparseIndex ix, const float* proj, IndexCache cache, int first, int rows, float* scores,
                        int stride, const DevParams* p, const TreeRows* tree) {
   extern __shared__ float sh[];
@@ -383,43 +520,23 @@ __global__ void __launch_bounds__(kScoreWarps * 32)
     const int n = (base + tree_depth(tree, first + rr) + 1) / ix.group;
     if (n > ix.keep) seen = max(seen, n);
   }
-  if (!seen) return;
+  if (int(blockIdx.x) * kScoreBlockGroups >= seen) return;
+  const float inv_sqrt_dim = rsqrtf(float(ix.dim));
+  const bool contiguous = (ix.dim == 32 * E);
   float* qs = sh;
   float* wb = sh + size_t(rows) * width + size_t(threadIdx.x >> 5) * ix.dim;
-  for (int i = threadIdx.x; i < rows * width; i += blockDim.x)
-    qs[i] = proj[size_t(first + i / width) * (ix.heads + 1) * ix.dim + i % width];
-  __syncthreads();
-  const int lane = threadIdx.x & 31, warps = blockDim.x >> 5;
-  const bool in_tree = tree_on(tree);
-  const int committed = in_tree ? (base / ix.group) : seen;
-  const bool contiguous = (ix.dim == 32 * E);
-  for (int g = blockIdx.x * warps + (threadIdx.x >> 5); g < seen; g += gridDim.x * warps) {
-    const bool materialized = g < committed;
-    float k[E];
-    if (materialized) load_materialized_key<E, PREC>(cache, g, ix.dim, k);
-    for (int rr = 0; rr < rows; ++rr) {
-      const int r = first + rr, n = (base + tree_depth(tree, r) + 1) / ix.group;
-      if (n <= ix.keep || g >= n) continue;
-      if (!materialized) {
-        float kt[E];
-        compute_group_key_warp<E, true>(ix, cache, tree, r, base, g, wb, kt);
-        round_group_key_warp<E, PREC>(ix.dim, kt);
-        if (contiguous) {
-#pragma unroll
-          for (int e = 0; e < E; ++e) wb[lane + 32 * e] = kt[e];
-          __syncwarp();
-#pragma unroll
-          for (int e = 0; e < E; ++e) k[e] = wb[lane * E + e];
-          __syncwarp();
-        } else {
-#pragma unroll
-          for (int e = 0; e < E; ++e) k[e] = kt[e];
-        }
-      }
-      const float score = score_dot_vec<E>(ix, qs + size_t(rr) * width, k);
-      if (!lane) scores[size_t(rr) * stride + g] = score;
-    }
+  for (int i = threadIdx.x; i < rows * width; i += blockDim.x) {
+    const int rr = i / width, c = i - rr * width, h = c / ix.dim, d = c - h * ix.dim;
+    const int at = h * ix.dim + (contiguous ? qs_store<E, true>(d) : d);
+    qs[size_t(rr) * width + at] = proj[size_t(first + rr) * (ix.heads + 1) * ix.dim + c];
   }
+  __syncthreads();
+  if (contiguous)
+    score_groups_vec_body<E, PREC, true>(ix, qs, cache, first, rows, scores, stride, base, tree, seen, wb,
+                                         inv_sqrt_dim);
+  else
+    score_groups_vec_body<E, PREC, false>(ix, qs, cache, first, rows, scores, stride, base, tree, seen, wb,
+                                          inv_sqrt_dim);
 }
 
 // Tensor Core MMA score_groups for wide prefill (!tree, D in {32, 64, 128, 256}, H in {1, 2, 4, 8}).
@@ -2035,28 +2152,36 @@ void launch_score_tc_heads(SparseIndex ix, const float* proj, IndexCache cache, 
   else launch_score_tc_prec<D, 8>(ix, proj, cache, first, n, scores, stride, p, st);
 }
 
-template <int E>
-void launch_score_vec_prec(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
-                           int stride, const DevParams* p, const TreeRows* tree, cudaStream_t st) {
+template <int E, int PREC>
+void launch_score_vec(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores, int stride,
+                      const DevParams* p, const TreeRows* tree, cudaStream_t st) {
   constexpr size_t kVecSharedCap = 48 << 10;
+  static ResidentCache resident;
   const size_t row_bytes = size_t(ix.heads) * ix.dim * sizeof(float);
-  const size_t wb_bytes = size_t(kScoreWarps) * ix.dim * sizeof(float);
+  // A tree's groups past those materialized need a warp's key exchange (compute_group_key_warp); a chain's none.
+  const size_t wb_bytes = tree ? size_t(kScoreWarps) * ix.dim * sizeof(float) : 0;
   const int max_sub = std::max(1, int((kVecSharedCap - wb_bytes) / row_bytes));
-  const int blocks = std::min((stride + kScoreWarps - 1) / kScoreWarps, 2048);
   for (int off = 0; off < n; off += max_sub) {
     const int sub = std::min(max_sub, n - off);
     const size_t shared = size_t(sub) * row_bytes + wb_bytes;
-    float* s_ptr = scores + size_t(off) * stride;
-    if (cache.prec == kIndexFp32)
-      k_score_groups_vec<E, kIndexFp32><<<blocks, kScoreWarps * 32, shared, st>>>(ix, proj, cache, first + off, sub,
-                                                                                  s_ptr, stride, p, tree);
-    else if (cache.prec == kIndexFp16)
-      k_score_groups_vec<E, kIndexFp16><<<blocks, kScoreWarps * 32, shared, st>>>(ix, proj, cache, first + off, sub,
-                                                                                  s_ptr, stride, p, tree);
-    else
-      k_score_groups_vec<E, kIndexFp8><<<blocks, kScoreWarps * 32, shared, st>>>(ix, proj, cache, first + off, sub,
-                                                                                 s_ptr, stride, p, tree);
+    // Every block resident (each copies the rows' queries once), at most one a run of kScoreBlockGroups groups.
+    const int blocks = std::max(1, std::min(ceil_div(stride, kScoreBlockGroups),
+                                            resident.get(k_score_groups_vec<E, PREC>, kScoreWarps * 32, shared)));
+    k_score_groups_vec<E, PREC><<<blocks, kScoreWarps * 32, shared, st>>>(ix, proj, cache, first + off, sub,
+                                                                          scores + size_t(off) * stride, stride, p,
+                                                                          tree);
   }
+}
+
+template <int E>
+void launch_score_vec_prec(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
+                           int stride, const DevParams* p, const TreeRows* tree, cudaStream_t st) {
+  if (cache.prec == kIndexFp32)
+    launch_score_vec<E, kIndexFp32>(ix, proj, cache, first, n, scores, stride, p, tree, st);
+  else if (cache.prec == kIndexFp16)
+    launch_score_vec<E, kIndexFp16>(ix, proj, cache, first, n, scores, stride, p, tree, st);
+  else
+    launch_score_vec<E, kIndexFp8>(ix, proj, cache, first, n, scores, stride, p, tree, st);
 }
 
 template <int HD, bool FP8>

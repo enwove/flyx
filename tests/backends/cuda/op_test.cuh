@@ -400,6 +400,7 @@ void test_sparse_index_prefill_tc();
 void test_sparse_index_rollback_and_prec();
 void test_qsa_select();
 void test_qsa_score_tc_fp8();
+void test_qsa_score_vec();
 void test_qsa_cache(bool fp8, bool overflow);
 void test_qsa_store_bits();
 void test_qsa_fetch_probe();

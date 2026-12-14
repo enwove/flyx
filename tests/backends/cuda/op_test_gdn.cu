@@ -825,6 +825,288 @@ void test_qsa_score_tc_fp8() {
   }
 }
 
+// The vector path's scoring as it stood before kScoreUnroll (a warp a group and a row at a time, warp_sum a head),
+// kept here as the bits k_score_groups_vec must give: a group's materialized key as each lane reads it (contiguous
+// dims d = lane * E + e, else d = lane + 32 * e), its products in the same expressions, ReLU a head, the heads in
+// order, over sqrt(dim).
+template <int E, int PREC>
+__device__ void ref_load_group_key(const IndexCache& cache, int g, int dim, float (&k)[E]) {
+  const int lane = threadIdx.x & 31;
+  if (dim == 32 * E) {
+    if constexpr (PREC == kIndexFp32) {
+      const float* kp = static_cast<const float*>(cache.groups) + size_t(g) * dim + lane * E;
+#pragma unroll
+      for (int e = 0; e < E; ++e) k[e] = kp[e];
+    } else if constexpr (PREC == kIndexFp16) {
+      const kv16* kp = static_cast<const kv16*>(cache.groups) + size_t(g) * dim + lane * E;
+#pragma unroll
+      for (int e = 0; e < E; ++e) k[e] = __half2float(kp[e]);
+    } else {
+      const uint8_t* kp = static_cast<const uint8_t*>(cache.groups) + size_t(g) * dim + lane * E;
+      const float sc = cache.group_scales[g];
+#pragma unroll
+      for (int e = 0; e < E; ++e) k[e] = e4m3_to_float(kp[e]) * sc;
+    }
+  } else {
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      const int d = lane + 32 * e;
+      if (d >= dim) {
+        k[e] = 0.f;
+      } else if constexpr (PREC == kIndexFp32) {
+        k[e] = static_cast<const float*>(cache.groups)[size_t(g) * dim + d];
+      } else if constexpr (PREC == kIndexFp16) {
+        k[e] = __half2float(static_cast<const kv16*>(cache.groups)[size_t(g) * dim + d]);
+      } else {
+        k[e] = e4m3_to_float(static_cast<const uint8_t*>(cache.groups)[size_t(g) * dim + d]) * cache.group_scales[g];
+      }
+    }
+  }
+}
+
+template <int E>
+__device__ float ref_score_dot(const SparseIndex& ix, const float* q, const float (&k)[E]) {
+  const int lane = threadIdx.x & 31;
+  const bool contiguous = (ix.dim == 32 * E);
+  float score = 0.f;
+  for (int h = 0; h < ix.heads; ++h) {
+    float dot = 0.f;
+    const float* qh = q + h * ix.dim;
+    if (contiguous) {
+      if constexpr (E == 4) {
+        const float4 qv = *reinterpret_cast<const float4*>(qh + lane * 4);
+        dot = k[0] * qv.x + k[1] * qv.y + k[2] * qv.z + k[3] * qv.w;
+      } else if constexpr (E == 8) {
+        const float4 q0 = *reinterpret_cast<const float4*>(qh + lane * 8);
+        const float4 q1 = *reinterpret_cast<const float4*>(qh + lane * 8 + 4);
+        dot = k[0] * q0.x + k[1] * q0.y + k[2] * q0.z + k[3] * q0.w + k[4] * q1.x + k[5] * q1.y + k[6] * q1.z +
+              k[7] * q1.w;
+      } else {
+#pragma unroll
+        for (int e = 0; e < E; ++e) dot += k[e] * qh[lane * E + e];
+      }
+    } else {
+#pragma unroll
+      for (int e = 0; e < E; ++e)
+        if (lane + 32 * e < ix.dim) dot += k[e] * qh[lane + 32 * e];
+    }
+    score += fmaxf(0.f, warp_sum(dot));
+  }
+  return score * rsqrtf(float(ix.dim));
+}
+
+// A warp a (row, group): rows [first, first + rows) at anchor `base`, a chain, every group materialized.
+template <int E, int PREC>
+__global__ void k_ref_score_vec(SparseIndex ix, const float* proj, IndexCache cache, int first, int rows,
+                                float* scores, int stride, int base, int max_n) {
+  const int lane = threadIdx.x & 31;
+  const int item = int(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+  if (item >= rows * max_n) return;
+  const int rr = item / max_n, g = item % max_n, n = (base + first + rr + 1) / ix.group;
+  if (n <= ix.keep || g >= n) return;
+  float k[E];
+  ref_load_group_key<E, PREC>(cache, g, ix.dim, k);
+  const float score = ref_score_dot<E>(ix, proj + size_t(first + rr) * (ix.heads + 1) * ix.dim, k);
+  if (!lane) scores[size_t(rr) * stride + g] = score;
+}
+
+template <int E>
+static void ref_score_vec(int prec, SparseIndex ix, const float* proj, IndexCache cache, int rows, float* scores,
+                          int stride, int base, int max_n) {
+  const int blocks = (rows * max_n + 7) / 8;
+  if (prec == kIndexFp32)
+    k_ref_score_vec<E, kIndexFp32><<<blocks, 256>>>(ix, proj, cache, 0, rows, scores, stride, base, max_n);
+  else if (prec == kIndexFp16)
+    k_ref_score_vec<E, kIndexFp16><<<blocks, 256>>>(ix, proj, cache, 0, rows, scores, stride, base, max_n);
+  else
+    k_ref_score_vec<E, kIndexFp8><<<blocks, 256>>>(ix, proj, cache, 0, rows, scores, stride, base, max_n);
+  CK(cudaGetLastError());
+}
+
+static std::vector<uint32_t> down_bits(const float* p, size_t n) {
+  std::vector<uint32_t> b(n);
+  CK(cudaMemcpy(b.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+  return b;
+}
+
+static void fill_sentinel(float* p, size_t n) {
+  const std::vector<uint32_t> nan(n, 0x7fc0abcdu);  // a NaN no score is: a cell no row scores stays it
+  CK(cudaMemcpy(p, nan.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+}
+
+// Cells of `got` whose bits differ from `want`'s; the first noted in `first` (where none was yet).
+static size_t count_bit_diffs(const std::vector<uint32_t>& got, const std::vector<uint32_t>& want, std::string* first,
+                              const std::string& where) {
+  size_t bad = 0;
+  for (size_t i = 0; i < got.size(); ++i)
+    if (got[i] != want[i] && !bad++ && first->empty()) {
+      char cell[64];
+      std::snprintf(cell, sizeof(cell), " cell %zu: %08x vs %08x", i, got[i], want[i]);
+      *first = where + cell;
+    }
+  return bad;
+}
+
+// qsa_score_groups on its vector path (rounds and narrow passes) bit for bit (0 ULP) against the scoring it replaced
+// (k_ref_score_vec above), and so a row's scores the same at any row count (Gate 4): FP32, binary16 and FP8 keys;
+// indexer widths of every E (dims 16, 32, 48, 64, 96, 128, 200 and 256: contiguous and not), 1 to 8 heads; 513, 1025,
+// 8192 and 8195 groups (runs of the block's 32 groups not whole), 1 to 20 rows (20 rows of 8 x 128 or 4 x 256: in
+// two launches),
+// rows that see no more groups than kept (none scored), a score stride far past the groups, and a chain's TreeRows
+// (n = 0) as no tree.  Then a draft tree's rows (16 rows of a random tree, the groups their paths complete not
+// materialized: each row's key from its own path) bit for bit as each path's rows run as a chain.
+void test_qsa_score_vec() {
+  std::printf("qsa score vec\n");
+  struct Shape {
+    int dim, heads;
+  };
+  const Shape shapes[] = {{16, 4}, {32, 1}, {32, 8}, {48, 2}, {64, 2}, {64, 8}, {96, 4},
+                          {128, 1}, {128, 4}, {128, 8}, {200, 2}, {256, 2}, {256, 4}};
+  const int group_counts[] = {513, 1025, 8192, 8195};
+  const int row_counts[] = {1, 2, 4, 8, 16, 20};
+  const char* pnames[3] = {"fp32", "fp16", "fp8"};
+  TreeRows chain{};
+  TreeRows* d_chain = upload_values(&chain, 1);
+  int which = 0;
+  for (int prec = 0; prec < 3; ++prec)
+    for (const Shape sh : shapes) {
+      const int D = sh.dim, Q = sh.heads, G = 4, ng = group_counts[which % 4];
+      const bool wide_stride = which % 5 == 0, skip_rows = which % 3 == 1;
+      ++which;
+      seed("qsa score vec", prec, D, Q, ng);
+      IndexCache cache = make_index_cache(ng + 2, 64, D, prec);
+      const size_t nk = size_t(ng) * D;
+      if (prec == kIndexFp32) {
+        const std::vector<float> keys = as_f32(randv(nk));
+        CK(cudaMemcpy(cache.groups, keys.data(), nk * sizeof(float), cudaMemcpyHostToDevice));
+      } else if (prec == kIndexFp16) {
+        const Vec v = randv(nk);
+        std::vector<uint16_t> keys(nk);
+        for (size_t i = 0; i < nk; ++i) keys[i] = to_f16(v[i]);
+        CK(cudaMemcpy(cache.groups, keys.data(), nk * sizeof(uint16_t), cudaMemcpyHostToDevice));
+      } else {
+        std::uniform_int_distribution<int> byte(0, 253);
+        std::uniform_real_distribution<float> scale(0.5f, 2.f);
+        std::vector<uint8_t> keys(nk);
+        std::vector<float> scales(ng);
+        for (size_t i = 0; i < nk; ++i) {
+          const int b = byte(rng);
+          keys[i] = uint8_t(b == 0x7f ? 0xfe : b);  // no NaN code
+        }
+        for (float& s : scales) s = scale(rng);
+        CK(cudaMemcpy(cache.groups, keys.data(), nk, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(cache.group_scales, scales.data(), ng * sizeof(float), cudaMemcpyHostToDevice));
+      }
+      size_t bad = 0, checked = 0;
+      std::string first_bad;
+      for (const int R : row_counts) {
+        const int position = ng * G - R, stride = wide_stride ? 4 * ng + 7 : ng + 1;
+        SparseIndex ix{};
+        ix.dim = D;
+        ix.heads = Q;
+        ix.group = G;
+        ix.keep = skip_rows && R > 2 ? (position + R / 2) / G : 16;
+        float* proj = up(randv(size_t(R) * (Q + 1) * D));
+        const size_t cells = size_t(R) * stride;
+        float *got = dev<float>(cells), *want = dev<float>(cells);
+        fill_sentinel(got, cells);
+        fill_sentinel(want, cells);
+        DevParams* p = params(position);
+        qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, nullptr, 0, false);
+        if (D <= 32) ref_score_vec<1>(prec, ix, proj, cache, R, want, stride, position, ng);
+        else if (D <= 64) ref_score_vec<2>(prec, ix, proj, cache, R, want, stride, position, ng);
+        else if (D <= 128) ref_score_vec<4>(prec, ix, proj, cache, R, want, stride, position, ng);
+        else ref_score_vec<8>(prec, ix, proj, cache, R, want, stride, position, ng);
+        const auto want_bits = down_bits(want, cells);
+        bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows");
+        checked += cells;
+        if (R > 1 && R <= 8) {
+          fill_sentinel(got, cells);
+          qsa_score_groups(ix, proj, cache, 0, R, got, stride, p, d_chain, 0, false);
+          bad += count_bit_diffs(down_bits(got, cells), want_bits, &first_bad, std::to_string(R) + " rows, chain");
+          checked += cells;
+        }
+        CK(cudaFree(proj));
+        CK(cudaFree(got));
+        CK(cudaFree(want));
+        CK(cudaFree(p));
+      }
+      std::printf("  %-4s score vec == before (%s %d x %d, %d groups, 1 to 20 rows%s%s, chain TreeRows)",
+                  bad ? "FAIL" : "ok", pnames[prec], Q, D, ng, wide_stride ? ", stride 4x" : "",
+                  skip_rows ? ", rows within keep" : "");
+      if (bad) std::printf(": %zu of %zu differ, first at %s", bad, checked, first_bad.c_str());
+      std::printf("\n");
+      if (bad) ++g_fail;
+      CK(cudaFree(cache.groups));
+      if (cache.group_scales) CK(cudaFree(cache.group_scales));
+      CK(cudaFree(cache.raw));
+    }
+
+  // A draft tree: 16 rows from anchor 202 (groups 0 .. 49 materialized, group 50 holding two positions before the
+  // round), each row's parent one of the three rows before it, so that paths complete groups 50 .. 53 of their own.
+  for (int prec = 0; prec < 3; ++prec)
+    for (const Shape sh : {Shape{128, 4}, Shape{96, 2}, Shape{256, 2}, Shape{64, 8}, Shape{32, 1}}) {
+      const int D = sh.dim, Q = sh.heads, G = 4, base = 202, R = 16, keep = 8, raw_ring = 512;
+      seed("qsa score vec tree", prec, D, Q);
+      auto* ones = up(Vec(D, 1));
+      SparseIndex ix{D, Q, G, keep, std::min(D, 32), 10000.0, {}, ones, ones, 1e-6f, 0.f};
+      TreeRows tree{};
+      tree.n = R;
+      tree.depth[0] = 0;
+      tree.path[0][0] = 0;
+      for (int r = 1; r < R; ++r) {
+        std::uniform_int_distribution<int> parent_of(std::max(0, r - 3), r - 1);
+        const int parent = parent_of(rng);
+        tree.depth[r] = tree.depth[parent] + 1;
+        for (int d = 0; d < tree.depth[parent] + 1; ++d) tree.path[r][d] = tree.path[parent][d];
+        tree.path[r][tree.depth[r]] = (unsigned char)r;
+      }
+      TreeRows* d_tree = upload_values(&tree, 1);
+      const std::vector<float> raw_keys = as_f32(randv(size_t(base) * D));
+      const Vec rows = randv(size_t(R) * (Q + 1) * D);
+      const int max_groups = (base + R) / G + 2, stride = max_groups + 1;
+      IndexCache tcache = make_index_cache(max_groups, raw_ring, D, prec);
+      upload_index_prefix(ix, tcache, raw_keys, base);
+      float* tproj = up(rows);
+      DevParams* p = params(base);
+      qsa_write_index(ix, tproj, tcache, R, p, d_tree, 0);
+      float* tscores = dev<float>(size_t(R) * stride);
+      fill_sentinel(tscores, size_t(R) * stride);
+      qsa_score_groups(ix, tproj, tcache, 0, R, tscores, stride, p, d_tree, 0, false);
+      const auto tree_bits = down_bits(tscores, size_t(R) * stride);
+      size_t bad = 0, checked = 0;
+      int deepest = 0;
+      for (int r = 0; r < R; ++r) {
+        const int depth = tree.depth[r];
+        deepest = std::max(deepest, depth);
+        IndexCache lcache = make_index_cache(max_groups, raw_ring, D, prec);
+        upload_index_prefix(ix, lcache, raw_keys, base);
+        Vec path_rows(size_t(depth + 1) * (Q + 1) * D);
+        for (int d = 0; d <= depth; ++d)
+          std::copy_n(&rows[size_t(tree.path[r][d]) * (Q + 1) * D], (Q + 1) * D, &path_rows[size_t(d) * (Q + 1) * D]);
+        float* lproj = up(path_rows);
+        qsa_write_index(ix, lproj, lcache, depth + 1, p, nullptr, 0);
+        float* lscores = dev<float>(stride);
+        fill_sentinel(lscores, stride);
+        qsa_score_groups(ix, lproj, lcache, depth, 1, lscores, stride, p, nullptr, 0, false);
+        const auto chain_bits = down_bits(lscores, stride);
+        for (int g = 0; g < stride; ++g, ++checked)
+          if (tree_bits[size_t(r) * stride + g] != chain_bits[size_t(g)]) ++bad;
+        CK(cudaFree(lproj));
+        CK(cudaFree(lscores));
+        CK(cudaFree(lcache.groups));
+        if (lcache.group_scales) CK(cudaFree(lcache.group_scales));
+        CK(cudaFree(lcache.raw));
+      }
+      const std::string tag = std::string(pnames[prec]) + " " + std::to_string(Q) + " x " + std::to_string(D) +
+                              ", 16 rows to depth " + std::to_string(deepest);
+      std::printf("  %-4s score vec, tree rows == their paths as chains (%s)", bad ? "FAIL" : "ok", tag.c_str());
+      if (bad) std::printf(": %zu of %zu differ", bad, checked);
+      std::printf("\n");
+      if (bad) ++g_fail;
+    }
+}
+
 // A QSA layer's K/V in host memory, read through the device's cache (qsa_cache.cu): at Qwen4's widths (16 groups of 4
 // kept), 24 steps of 3 rows from position 3000, each step's queries random so that its rows keep other groups, every
 // other step a wide pass's tensor cores.  The outputs with the cache (positions below sink in place, 128 slots taken
