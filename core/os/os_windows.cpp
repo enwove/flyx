@@ -26,12 +26,15 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <malloc.h>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -180,6 +183,10 @@ bool DirectRead::pending() const { return s_->begun; }
 DirectFile::~DirectFile() { close(); }
 
 void DirectFile::close() {
+  {
+    std::lock_guard<std::mutex> lk(batch_mu_);
+    batch_ports_.clear();
+  }
   if (handle_ != -1) CloseHandle(reinterpret_cast<HANDLE>(handle_));
   handle_ = -1;
   size_ = 0;
@@ -395,117 +402,164 @@ bool DirectFile::end_read(DirectRead* r, std::string* err) const {
   return true;
 }
 
+namespace {
+
+// One page read of read_pages_batch in flight; ov first, so that a completion's OVERLAPPED is its read.
+struct BatchOp {
+  OVERLAPPED ov{};
+  size_t req = 0;   // its index in the batch
+  size_t want = 0;  // the file's bytes in the page span
+  size_t done = 0;
+};
+static_assert(offsetof(BatchOp, ov) == 0, "a completion's OVERLAPPED is its BatchOp");
+
+// Reads in flight per batch: deep enough to keep an NVMe queue full of 4 KiB reads, few enough that the ops a port
+// keeps stay small.
+constexpr size_t kBatchInFlight = 256;
+
+}  // namespace
+
+struct DirectFile::BatchPort {
+  HANDLE file = INVALID_HANDLE_VALUE;
+  HANDLE iocp = nullptr;
+  // As long as the port: a read in flight writes its OVERLAPPED, so a port whose reads could not be drained is never
+  // freed (read_pages_batch leaks it).
+  std::vector<BatchOp> ops = std::vector<BatchOp>(kBatchInFlight);
+  ~BatchPort() {
+    if (iocp) CloseHandle(iocp);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+  }
+};
+
+bool DirectFile::batch_reads_in_flight() { return true; }
+
 bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::string* err) const {
   if (count == 0) return true;
   if (handle_ == -1 || !reqs) {
     set_err(err, path_ + ": invalid direct batch arguments");
     return false;
   }
-  // Heuristic Win32 overlapped window: matches MAXIMUM_WAIT_OBJECTS and bounds per-thread EventPool handles
-  // while keeping NVMe queues saturated across batched 4 KiB page reads.
-  static constexpr size_t kMaxInFlight = 64;
-  thread_local EventPool pool;
-  const size_t max_chunk = (size_t(1) << 30) / alignment_ * alignment_;
-  HANDLE h = reinterpret_cast<HANDLE>(handle_);
+  std::shared_ptr<BatchPort> port;
+  {
+    std::lock_guard<std::mutex> lk(batch_mu_);
+    if (!batch_ports_.empty()) {
+      port = std::move(batch_ports_.back());
+      batch_ports_.pop_back();
+    }
+  }
+  if (!port) {
+    // ReOpenFile, not the path: the same file whatever was renamed into its place since.
+    auto fresh = std::make_shared<BatchPort>();
+    fresh->file = ReOpenFile(reinterpret_cast<HANDLE>(handle_), GENERIC_READ,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             FILE_FLAG_OVERLAPPED | (direct_ ? FILE_FLAG_NO_BUFFERING : 0));
+    if (fresh->file != INVALID_HANDLE_VALUE) {
+      fresh->iocp = CreateIoCompletionPort(fresh->file, nullptr, 0, 1);
+      SetFileCompletionNotificationModes(fresh->file, FILE_SKIP_SET_EVENT_ON_HANDLE);
+    }
+    if (fresh->file != INVALID_HANDLE_VALUE && fresh->iocp) port = std::move(fresh);
+  }
+  if (!port) {  // no second handle or port: one read after another through handle_
+    for (size_t i = 0; i < count; ++i)
+      if (!read_pages(reqs[i].offset, reqs[i].dst, reqs[i].bytes, nullptr, err)) return false;
+    return true;
+  }
 
-  for (size_t base = 0; base < count; base += kMaxInFlight) {
-    const size_t n = std::min(count - base, kMaxInFlight);
-    if (!pool.ensure(n)) {
-      set_err(err, path_ + ": CreateEvent failed: " + last_error());
+  const size_t max_chunk = (size_t(1) << 30) / alignment_ * alignment_;
+  std::vector<BatchOp*> idle;
+  idle.reserve(port->ops.size());
+  for (BatchOp& op : port->ops) idle.push_back(&op);
+  size_t next = 0, active = 0;
+  bool failed = false;
+  std::string first_err;
+  auto fail = [&](std::string why) {
+    if (failed) return;
+    failed = true;
+    first_err = std::move(why);
+    if (active) CancelIoEx(port->file, nullptr);  // only this batch reads through the port's handle
+  };
+  // Starts (or continues, past a short read) op's read; false: refused, nothing in flight for it.
+  auto issue = [&](BatchOp* op) {
+    const PageRead& r = reqs[op->req];
+    const size_t left = op->want - op->done;
+    const size_t req = std::min(direct_ ? (left + alignment_ - 1) / alignment_ * alignment_ : left, max_chunk);
+    const uint64_t off = r.offset + op->done;
+    op->ov = OVERLAPPED{};
+    op->ov.Offset = DWORD(off);
+    op->ov.OffsetHigh = DWORD(off >> 32);
+    const BOOL ok = ReadFile(port->file, static_cast<uint8_t*>(r.dst) + op->done, DWORD(req), nullptr, &op->ov);
+    const DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+    if (!ok && code != ERROR_IO_PENDING) {
+      fail(path_ + ": " + last_error(code));
       return false;
     }
-    std::vector<OVERLAPPED> ovs(n);
-    std::vector<size_t> wants(n, 0);
-    std::vector<uint8_t> active(n, 0);
-    bool failed = false;
-    std::string first_err;
+    ++active;  // a completion packet follows, synchronous success included (no FILE_SKIP_COMPLETION_PORT_ON_SUCCESS)
+    return true;
+  };
 
-    for (size_t i = 0; i < n; ++i) {
-      const PageRead& r = reqs[base + i];
+  OVERLAPPED_ENTRY done_reads[64];
+  for (;;) {
+    while (!failed && next < count && !idle.empty()) {
+      const PageRead& r = reqs[next];
       if (!r.dst || r.bytes == 0 || r.offset >= size_ || (r.offset % alignment_) != 0 ||
           (r.bytes % alignment_) != 0 || (reinterpret_cast<uintptr_t>(r.dst) % alignment_) != 0) {
-        failed = true;
-        first_err = path_ + ": invalid or unaligned batch page read";
+        fail(path_ + ": invalid or unaligned batch page read");
         break;
       }
-      const size_t want = static_cast<size_t>(std::min<uint64_t>(r.bytes, size_ - r.offset));
-      wants[i] = want;
-      const size_t req_raw = direct_ ? ((want + alignment_ - 1) / alignment_) * alignment_ : want;
-      const size_t req_bytes = std::min(req_raw, max_chunk);
-      ResetEvent(pool.events[i]);
-      ovs[i] = {};
-      ovs[i].Offset = DWORD(r.offset);
-      ovs[i].OffsetHigh = DWORD(r.offset >> 32);
-      ovs[i].hEvent = pool.events[i];
-      BOOL ok = ReadFile(h, r.dst, DWORD(req_bytes), nullptr, &ovs[i]);
-      DWORD code = ok ? ERROR_SUCCESS : GetLastError();
-      if (ok || code == ERROR_IO_PENDING) {
-        active[i] = 1;
-      } else {
-        failed = true;
-        first_err = path_ + ": " + last_error(code);
-        break;
-      }
+      BatchOp* op = idle.back();
+      idle.pop_back();
+      op->req = next++;
+      op->want = static_cast<size_t>(std::min<uint64_t>(r.bytes, size_ - r.offset));
+      op->done = 0;
+      if (!issue(op)) idle.push_back(op);
     }
-
-    if (failed) {
-      for (size_t i = 0; i < n; ++i) {
-        if (active[i]) CancelIoEx(h, &ovs[i]);
-      }
-    }
-
-    for (size_t i = 0; i < n; ++i) {
-      if (!active[i]) continue;
-      DWORD got = 0;
-      BOOL ok = GetOverlappedResult(h, &ovs[i], &got, TRUE);
-      if (failed) continue;
-      const PageRead& r = reqs[base + i];
-      if (!ok || got == 0) {
-        const DWORD code = ok ? ERROR_SUCCESS : GetLastError();
-        failed = true;
-        first_err = path_ + ": " + (ok || code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(code));
-        continue;
-      }
-      size_t done = static_cast<size_t>(got);
-      const size_t want = wants[i];
-      auto* p = static_cast<uint8_t*>(r.dst);
-      while (done < want) {
-        if (direct_ && (done % alignment_) != 0) {
-          failed = true;
-          first_err = path_ + ": short unaligned direct read";
-          break;
-        }
-        const size_t left = want - done;
-        const size_t req_raw = direct_ ? ((left + alignment_ - 1) / alignment_) * alignment_ : left;
-        const size_t req = std::min(req_raw, max_chunk);
-        const uint64_t off = r.offset + done;
-        ResetEvent(pool.events[i]);
-        OVERLAPPED rem_ov{};
-        rem_ov.Offset = DWORD(off);
-        rem_ov.OffsetHigh = DWORD(off >> 32);
-        rem_ov.hEvent = pool.events[i];
-        DWORD rem_got = 0;
-        BOOL rem_ok = ReadFile(h, p + done, DWORD(req), nullptr, &rem_ov);
-        DWORD rem_code = rem_ok ? ERROR_SUCCESS : GetLastError();
-        if (rem_ok || rem_code == ERROR_IO_PENDING) {
-          rem_ok = GetOverlappedResult(h, &rem_ov, &rem_got, TRUE);
-          rem_code = rem_ok ? ERROR_SUCCESS : GetLastError();
-        }
-        if (!rem_ok || rem_got == 0) {
-          failed = true;
-          first_err =
-              path_ + ": " + (rem_ok || rem_code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(rem_code));
-          break;
-        }
-        done += static_cast<size_t>(rem_got);
-      }
-      if (!failed && want < r.bytes) std::memset(p + want, 0, r.bytes - want);
-    }
-
-    if (failed) {
-      set_err(err, first_err);
+    if (active == 0) break;
+    ULONG removed = 0;
+    if (!GetQueuedCompletionStatusEx(port->iocp, done_reads, ULONG(std::size(done_reads)), &removed, INFINITE,
+                                     FALSE)) {
+      // Reads still in flight write the port's ops: neither reuse nor free it.
+      set_err(err, path_ + ": GetQueuedCompletionStatusEx failed: " + last_error());
+      if (!failed) CancelIoEx(port->file, nullptr);
+      new std::shared_ptr<BatchPort>(std::move(port));
       return false;
     }
+    for (ULONG k = 0; k < removed; ++k) {
+      BatchOp* op = reinterpret_cast<BatchOp*>(done_reads[k].lpOverlapped);
+      --active;
+      DWORD got = 0;
+      const BOOL ok = GetOverlappedResult(port->file, &op->ov, &got, FALSE);
+      const DWORD code = ok ? ERROR_SUCCESS : GetLastError();
+      if (failed) {
+        idle.push_back(op);
+        continue;
+      }
+      if (!ok || got == 0) {
+        fail(path_ + ": " + (ok || code == ERROR_HANDLE_EOF ? "shorter than expected" : last_error(code)));
+        idle.push_back(op);
+        continue;
+      }
+      op->done = std::min(op->want, op->done + size_t(got));
+      if (op->done < op->want) {
+        if (direct_ && (op->done % alignment_) != 0) {
+          fail(path_ + ": short unaligned direct read");
+          idle.push_back(op);
+        } else if (!issue(op)) {
+          idle.push_back(op);
+        }
+        continue;
+      }
+      const PageRead& r = reqs[op->req];
+      if (op->want < r.bytes) std::memset(static_cast<uint8_t*>(r.dst) + op->want, 0, r.bytes - op->want);
+      idle.push_back(op);
+    }
+  }
+  {  // drained: nothing of this batch in flight
+    std::lock_guard<std::mutex> lk(batch_mu_);
+    batch_ports_.push_back(std::move(port));
+  }
+  if (failed) {
+    set_err(err, first_err);
+    return false;
   }
   return true;
 }

@@ -85,7 +85,10 @@ struct Bundled {
 bool is_flyx(const uint8_t* data, size_t size);
 // The largest header a .flyx file has: what its reader, its peek (peek_flyx_header) and flyx pack take and write.
 inline constexpr uint64_t kMaxFlyxHeaderBytes = uint64_t(64) << 20;
-// The views read through `file` too (file, file_offset, read_at), as the GGUF reader's: a table placed on disk.
+// A view's positioned reads of `file` (file, file_offset, read_at and read_batch) at the tensor's offset in it, for a
+// table placed on disk: MappedFile::read_direct and read_direct_batch.
+void bind_file_reads(flyx_tensor_view* v, const os::MappedFile* file, uint64_t file_offset);
+// The views read through `file` too (bind_file_reads), as the GGUF reader's: a table placed on disk.
 bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::Contents* out, std::string* err,
                std::vector<Bundled>* bundled = nullptr);
 // The dtype's name in a .flyx header ("bf16", "ggml_q4_k", ...); null for one a file never holds.

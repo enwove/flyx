@@ -218,6 +218,8 @@ bool DirectFile::read_pages(uint64_t aligned_offset, void* aligned_buf, size_t a
   return true;
 }
 
+bool DirectFile::batch_reads_in_flight() { return false; }
+
 bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::string* err) const {
   for (size_t i = 0; i < count; ++i) {
     if (!read_pages(reqs[i].offset, reqs[i].dst, reqs[i].bytes, nullptr, err)) return false;

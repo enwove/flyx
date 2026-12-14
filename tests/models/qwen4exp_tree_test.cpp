@@ -959,14 +959,17 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
     check(sums && groups > 0, m + ": each expert group carries its experts' prior");
   }
 
-  // Hybrid PLE keeps its row cache on the host; GPU puts the table in the fixed set.
+  // Disk PLE keeps its row cache on the host (none at 0 hot bytes); GPU puts the table in the fixed set.
   if (t.ple_table >= 0) {
     Qwen4LedgerFacts f = ple_disk();
-    f.ple_placement = FLYX_PLE_HYBRID;
+    f.ple_placement = FLYX_PLE_DISK;
     f.ple_hot_bytes = 4096;
     const Qwen4Ledger h = reconcile_qwen4_manifest(q, t, req, f);
     check(h.ok && h.ple_table_host_bytes == std::min<uint64_t>(4096, t.ple_table_bytes),
-          m + ": hybrid PLE: its row cache");
+          m + ": disk PLE: its row cache");
+    f.ple_hot_bytes = 0;
+    const Qwen4Ledger d = reconcile_qwen4_manifest(q, t, req, f);
+    check(d.ok && d.ple_table_host_bytes == 0, m + ": disk PLE without a row cache: nothing on the host");
     f.ple_placement = FLYX_PLE_GPU;
     const Qwen4Ledger g = reconcile_qwen4_manifest(q, t, req, f);
     check(g.ok && g.fixed_device_bytes == t.ple_table_bytes, m + ": PLE on the GPU: its table alone is fixed");

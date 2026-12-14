@@ -72,7 +72,7 @@ plan::FitRoom machine(uint64_t vram_mib, uint64_t ram_gb, uint64_t available_gb)
   mem.total = mem.host_total = ram_gb * 1000000000ull;
   mem.available = mem.host_available = available_gb * 1000000000ull;
   room.host = plan::ResidencyFitter::ple_host_room(mem, /*reserved=*/0, /*ram_reserve=*/-1);
-  room.ple_hot_bytes = uint64_t(64) << 20;  // EngineOptions' default
+  room.ple_hot_bytes = uint64_t(96) << 20;  // EngineOptions' default
   return room;
 }
 
@@ -113,12 +113,12 @@ int main() {
   // host memory), in host memory at 64.
   const plan::FileFit q8_32 = fit(kQ8, ram32), q8_64 = fit(kQ8, ram64);
   check(q8_64.kind == plan::FileFitKind::kHost && q8_64.ple_placement == FLYX_PLE_HOST, "Q8_0 on 64 GB");
-  check(q8_32.kind == plan::FileFitKind::kHost && q8_32.ple_placement == FLYX_PLE_HYBRID, "Q8_0 on 32 GB");
+  check(q8_32.kind == plan::FileFitKind::kHost && q8_32.ple_placement == FLYX_PLE_DISK, "Q8_0 on 32 GB");
   // BF16 does not fit beside 32 GB: 72 GB of weights, 56 GB of them past a 16 GB GPU.  Beside 64 GB they take most
   // of host memory, and its table (41 GB) is mapped from the disk.
   check(fit(kBf16, ram32).kind == plan::FileFitKind::kTooBig, "BF16 on 16 + 32 GB does not fit");
   const plan::FileFit bf16_64 = fit(kBf16, ram64);
-  check(bf16_64.kind == plan::FileFitKind::kHost && bf16_64.ple_placement == FLYX_PLE_HYBRID, "BF16 on 16 + 64 GB");
+  check(bf16_64.kind == plan::FileFitKind::kHost && bf16_64.ple_placement == FLYX_PLE_DISK, "BF16 on 16 + 64 GB");
 
   // A card holding the weights (24 GB): they fit the GPU, the table beside them in host memory; the whole file only
   // on a card that holds it all.
@@ -162,9 +162,16 @@ int main() {
   plan::FitRoom tight = ram32;
   tight.host = 2 * kGiB;
   const plan::FileFit iq3_tight = fit(kIq3Xxs, tight);
-  check(iq3_tight.kind == plan::FileFitKind::kHost && iq3_tight.ple_placement == FLYX_PLE_HYBRID &&
+  check(iq3_tight.kind == plan::FileFitKind::kHost && iq3_tight.ple_placement == FLYX_PLE_DISK &&
             iq3_tight.disk_bytes == table_of(kIq3Xxs) - tight.ple_hot_bytes,
         "the table mapped from the disk, its hot rows in host memory");
+  // --ple-hot-mb 0: the same placement with no row cache, every byte of the table on the disk.
+  plan::FitRoom uncached = tight;
+  uncached.ple_hot_bytes = 0;
+  const plan::FileFit iq3_uncached = fit(kIq3Xxs, uncached);
+  check(iq3_uncached.ple_placement == FLYX_PLE_DISK && iq3_uncached.disk_bytes == table_of(kIq3Xxs) &&
+            iq3_uncached.host_bytes + tight.ple_hot_bytes == iq3_tight.host_bytes,
+        "no row cache: the table all on the disk, none of it in host memory");
 
   // With a model served, its host memory is the next load's: a 16 GB + 31 GB desktop serving UD-IQ4_XS holds its
   // table (11.5 GB) and about 6 GB of offloaded experts there, and has 6 GB available.  Counted as taken, the room
@@ -210,7 +217,7 @@ int main() {
     check(q5.kind == plan::FileFitKind::kHost && q5.host_bytes - interfaces::ple_host_bytes(q5.ple_placement,
                                                      table_of(kQ5kXl), desktop.ple_hot_bytes) <= desktop.pinned,
           "UD-Q5_K_XL: its offloaded experts fit the page-locked memory");
-    check(q5.ple_placement == FLYX_PLE_HYBRID, "... and its table, past what they leave, is read from its file");
+    check(q5.ple_placement == FLYX_PLE_DISK, "... and its table, past what they leave, is read from its file");
     check(q6.kind == plan::FileFitKind::kTooBig && q6.past_pinned, "UD-Q6_K: past the page-locked memory");
     // Without the cap (Linux), the same machine takes UD-Q6_K with RAM.
     plan::FitRoom linux_room = desktop;

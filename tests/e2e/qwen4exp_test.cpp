@@ -42,6 +42,12 @@ using flyx::test::check;
 namespace {
 using Json = nlohmann::json;
 
+// The n-gram table placements the tests run: FLYX_PLE_DISK twice, with no row cache (kPleDiskUncached) and through a
+// row cache of 1 KiB (a few rows, so that hits, misses and evictions all happen).
+constexpr flyx_ple_placement kPleDiskUncached = flyx_ple_placement(100);  // not an ABI value: the tests' own
+int ple_place(int tier) { return tier == kPleDiskUncached ? FLYX_PLE_DISK : tier; }
+uint64_t ple_hot(int tier) { return tier == kPleDiskUncached ? 0 : 1024; }
+
 Json placement(bool dense, bool experts, int first_host = 0, int groups = 0) {
   Json rules = Json::array();
   if (dense) rules.push_back({{"kind", "dense_weights"}, {"keep", "streamed"}});
@@ -205,7 +211,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
       golden.at("reference64").get<std::vector<std::vector<double>>>();
   const auto cpu_logits = backend == "cuda" ? reference_trace(stem, prompt) : std::vector<float>();
   std::vector<float> baseline, decode_baseline;
-  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
     if (!parent && tier != FLYX_PLE_GPU) continue;
     EngineOptions opt;
     opt.backend = backend;
@@ -214,8 +220,8 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
           std::string(fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0") + extra;
     opt.prefill_chunk = 32;
     opt.max_ctx = 128;
-    opt.ple_placement = tier;
-    opt.ple_hot_bytes = 1024;
+    opt.ple_placement = ple_place(tier);
+    opt.ple_hot_bytes = ple_hot(tier);
     opt.shards = shards;
     opt.drafter = drafter;
     Engine engine;
@@ -577,12 +583,12 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
 
     // Verify all 4 PLE tiers produce identical drafted tokens with standalone MTP.
     if (parent) {
-      for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+      for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
         auto opt = base_opts(backend, fused);
         opt.drafter = "mtp";
         opt.drafter_files = {dir + "/qwen4exp_mtp_full.gguf"};
-        opt.ple_placement = tier;
-        opt.ple_hot_bytes = 1024;
+        opt.ple_placement = ple_place(tier);
+        opt.ple_hot_bytes = ple_hot(tier);
         Engine eng;
         load_or_throw(eng, model_path, opt, "mtp PLE tier " + std::to_string(tier));
         check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
@@ -590,7 +596,7 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
       }
 
       // An adaptive MTP round beside a PLE table off the GPU verifies the checkpoint its policy rates best.  Where the
-      // table is a store (disk, hybrid), host calls gather its rows, and no conditional graph body may hold one: the
+      // table is a store (disk), host calls gather its rows, and no conditional graph body may hold one: the
       // round runs flat at the checkpoint the policy picks before any draft.  Before, such a round drafted and verified
       // the widest checkpoint every time (Qwen4-35B-A3B UD-IQ4_XS on an RTX 5070 Ti 16 GB under Windows, its table a
       // store: 16 rows a round for 2.2 tokens, 45 tok/s against plain's 124).  A policy whose lambda prices every draft
@@ -599,12 +605,12 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
       if (backend == "cuda") {
         const auto want48 = fresh_generate(plain, make_text_req(prompt, 48, false));
         require(want48.size() == 48, "plain 48-token reference");
-        for (int tier : {FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+        for (int tier : {FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
           auto opt = base_opts(backend, fused);
           opt.drafter = "mtp";
           opt.drafter_files = {dir + "/qwen4exp_mtp_full.gguf"};
-          opt.ple_placement = tier;
-          opt.ple_hot_bytes = 1024;
+          opt.ple_placement = ple_place(tier);
+          opt.ple_hot_bytes = ple_hot(tier);
           opt.lookup = false;
           opt.lookup_given = true;
           opt.adaptive = true;
@@ -1242,10 +1248,10 @@ void test_vision(const std::string& dir, const std::string& backend, bool fused)
             tag + " vision chunk=" + std::to_string(chunk) + " matches chunk=32");
     }
     if (parent) {
-      for (int tier : {FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+      for (int tier : {FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
         auto topt = opt;
-        topt.ple_placement = tier;
-        topt.ple_hot_bytes = 1024;
+        topt.ple_placement = ple_place(tier);
+        topt.ple_hot_bytes = ple_hot(tier);
         Engine te;
         load_or_throw(te, model_path, topt, "parent vision PLE tier " + std::to_string(tier));
         check(fresh_generate(te, req_greedy) == want_greedy,
@@ -1505,8 +1511,8 @@ std::vector<float> trace_of(const std::string& file, const std::vector<std::stri
   if (!extra.empty()) opt.backend_options += "," + extra;
   opt.resource_plan_file = plan;
   if (!plan.empty()) opt.prefill_chunk = 1;
-  opt.ple_placement = tier;
-  opt.ple_hot_bytes = 1024;
+  opt.ple_placement = ple_place(tier);
+  opt.ple_hot_bytes = ple_hot(tier);
   opt.shards = shards;
   Engine engine;
   load_or_throw(engine, file, opt, file);
@@ -1570,7 +1576,7 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
         "rope.scaling.yarn_truncate=false changes the logits relative to truncated YaRN (" + backend + ")");
   check(same_bits(trace_of(dir + "/qwen4_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt), whole),
         "qwen4moe with merged matrices == qwen4exp with them apart, bit for bit (" + backend + ")");
-  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
     const std::string at = " (" + backend + ", PLE placement " + std::to_string(tier) + ")";
     check(same_bits(trace_of(moe + "-no-ple.gguf", {table}, backend, fused, tier, prompt), whole),
           "the PLE-less file with the PLE-only one beside it (--shard) == the whole file" + at);
@@ -2023,7 +2029,7 @@ flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const
   return lowered;
 }
 
-// Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, hybrid), their rows go
+// Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, with and without a row cache), their rows go
 // through the side stream's two staging buffers in turn, each chunk read while the one before it decodes.  The same
 // last logits, bit for bit, as from the table on the device, for each way of passing the prompt (passes that split
 // chunks too).
@@ -2032,14 +2038,14 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
   std::vector<int32_t> prompt(320);
   const std::vector<std::vector<int>> splits{{320}, {200, 120}, {97, 223}};
   std::vector<std::vector<float>> want(splits.size());
-  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+  for (int tier : {FLYX_PLE_GPU, kPleDiskUncached, FLYX_PLE_DISK}) {
     EngineOptions opt;
     opt.backend = "cuda";
     opt.backend_options = fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0";
     opt.prefill_chunk = int(prompt.size());
     opt.max_ctx = 512;
-    opt.ple_placement = tier;
-    opt.ple_hot_bytes = 1024;
+    opt.ple_placement = ple_place(tier);
+    opt.ple_hot_bytes = ple_hot(tier);
     opt.drafter = "none";
     Engine engine;
     load_or_throw(engine, file, opt, "qwen4exp_parent, PLE tier " + std::to_string(tier));

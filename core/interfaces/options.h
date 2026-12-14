@@ -111,27 +111,27 @@ inline uint64_t pinned_left(uint64_t budget, uint64_t usage) {
 // demand, through a row cache of `hot_bytes` where there is one.  A table with no file to read stays whole on the host.
 inline int host_ple_placement(uint64_t bytes, bool file_backed, uint64_t room, uint64_t hot_bytes,
                               uint64_t pinned_room = UINT64_MAX) {
+  (void)hot_bytes;  // disk keeps a row cache of hot_bytes where there is one, none at 0
   if (!file_backed || (bytes <= room && bytes <= pinned_room)) return FLYX_PLE_HOST;
-  return hot_bytes ? FLYX_PLE_HYBRID : FLYX_PLE_DISK;
+  return FLYX_PLE_DISK;
 }
 
-// Host memory a PLE table of `bytes` takes at a placement: all of it on the host, at most its row cache in hybrid.
+// Host memory a PLE table of `bytes` takes at a placement: all of it on the host, at most its row cache on disk.
 inline uint64_t ple_host_bytes(int placement, uint64_t bytes, uint64_t hot_bytes) {
-  return placement == FLYX_PLE_HOST ? bytes : placement == FLYX_PLE_HYBRID ? std::min(bytes, hot_bytes) : 0;
+  return placement == FLYX_PLE_HOST ? bytes : placement == FLYX_PLE_DISK ? std::min(bytes, hot_bytes) : 0;
 }
 
 inline bool parse_ple_placement(std::string_view value, int* out, std::string* err) {
   constexpr std::pair<std::string_view, int> modes[] = {{"auto", FLYX_PLE_AUTO},
                                                         {"gpu", FLYX_PLE_GPU},
                                                         {"host", FLYX_PLE_HOST},
-                                                        {"disk", FLYX_PLE_DISK},
-                                                        {"hybrid", FLYX_PLE_HYBRID}};
+                                                        {"disk", FLYX_PLE_DISK}};
   for (const auto& [name, mode] : modes)
     if (value == name) {
       *out = mode;
       return true;
     }
-  if (err) *err = "unknown PLE placement '" + std::string(value) + "' (auto, gpu, host, disk, or hybrid)";
+  if (err) *err = "unknown PLE placement '" + std::string(value) + "' (auto, gpu, host, or disk)";
   return false;
 }
 

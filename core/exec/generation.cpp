@@ -592,16 +592,26 @@ bool Generation::prefill(bool wait) {
   // prefill pass, or by none where the request is cancelled before it; a pass on a forced plan gives that plan back
   // first (end_forced_shape).
   const bool return_to_decode = last && !e_->owns_forced_shape(*s_);
+  // ABI 122: the tokens just before a pass that starts past 0, so that a backend knows every n-gram row (PLE) the pass
+  // reads before it runs and can fetch the ones on disk ahead of it.  kMaxPrev covers the n-gram orders models use.
+  constexpr int kMaxPrev = 8;
+  const int n_prev = std::min(pos_, kMaxPrev);
+  auto set_prev = [&](flyx_prefill_input* in) {
+    if (n_prev <= 0) return;
+    in->prev_tokens = prompt.data() + pos_ - n_prev;
+    in->n_prev_tokens = n_prev;
+  };
   if (!multimodal) {
-    // The unified path's text passes say it through prefill_ex; other text passes keep prefill() (no preload), as on a
-    // text-only backend (no prefill_ex).
-    const bool text_ex = use_unified_prefill && api_->prefill_ex;
+    // The unified path's text passes say it through prefill_ex, and so does a pass past 0 (its prev_tokens); other text
+    // passes keep prefill() (no preload), as on a text-only backend (no prefill_ex).
+    const bool text_ex = api_->prefill_ex && (use_unified_prefill || n_prev > 0);
     int prefill_rc = 0;
     if (text_ex) {
       flyx_prefill_input in{};
       in.tokens = prompt.data() + pos_;
       in.n = end - pos_;
-      in.return_to_decode = return_to_decode ? 1 : 0;
+      in.return_to_decode = use_unified_prefill && return_to_decode ? 1 : 0;
+      set_prev(&in);
       prefill_rc = api_->prefill_ex(active_pf_plan, s_->seq(), &in, sample ? &g_ : nullptr);
     } else {
       prefill_rc =
@@ -615,6 +625,7 @@ bool Generation::prefill(bool wait) {
     flyx_prefill_input in{};
     in.tokens = prompt.data() + pos_;
     in.n = end - pos_;
+    set_prev(&in);
     std::vector<int32_t> local_rows;
     const auto& embed_rows = held_from_ == SIZE_MAX ? req_.prompt_embed_rows : held_rows_;
     const auto& embeds = held_from_ == SIZE_MAX ? req_.prompt_embeds : held_embeds_;

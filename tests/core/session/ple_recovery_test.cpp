@@ -19,8 +19,9 @@ namespace {
 const flyx_backend_api* backend;
 flyx_tensor_view table;
 decltype(table.read_at) read_row;
+decltype(table.read_batch) read_rows;  // ABI 122: where the file reads pages in batches (Windows)
 std::atomic<bool> fail_next{false};
-std::atomic<int> reads{0};
+std::atomic<int> reads{0};  // read_at and read_batch calls, a batch one
 std::atomic<int> fail_after{-1};  // the reads to let through before one fails (negative: none fails)
 bool observed_reset = false;
 std::atomic<bool> read_failed{false};
@@ -38,6 +39,7 @@ int with_table_reader(const flyx_model_desc* d, const flyx_open_options* opts, O
     if (weight.t == &table) continue;  // shared table, wrap its file reader only once
     table = *weight.t;
     read_row = table.read_at;
+    read_rows = table.read_batch;
     table.read_at = [](const void* file, uint64_t at, void* dst, size_t bytes) {
       ++reads;
       if (fail_next.exchange(false) || fail_after.fetch_sub(1) == 0) {
@@ -46,6 +48,15 @@ int with_table_reader(const flyx_model_desc* d, const flyx_open_options* opts, O
       }
       return read_row(file, at, dst, bytes);
     };
+    if (read_rows)
+      table.read_batch = [](const void* file, const flyx_page_read* reqs, size_t count) {
+        ++reads;
+        if (fail_next.exchange(false) || fail_after.fetch_sub(1) == 0) {
+          read_failed = true;
+          return -1;
+        }
+        return read_rows(file, reqs, count);
+      };
     weight.t = &table;
   }
   desc.weights = weights.data();
@@ -113,10 +124,14 @@ void budget_boundaries() {
   const uint64_t table = 11520 * (gb / 1000), experts = 6630 * (gb / 1000), budget = 14920 * (gb / 1000);
   const uint64_t room = cuda::ple_pinned_room(budget, 0, experts);
   check(room == budget - experts, "the experts' pinned pages come out of the table's pinned room");
-  check(interfaces::host_ple_placement(table, true, 12400 * (gb / 1000), 64 * mib, room) == FLYX_PLE_HYBRID,
+  check(interfaces::host_ple_placement(table, true, 12400 * (gb / 1000), 96 * mib, room) == FLYX_PLE_DISK &&
+            interfaces::ple_host_bytes(FLYX_PLE_DISK, table, 96 * mib) == 96 * mib,
         "a table past the pinned room is read from its file, through its row cache");
-  check(interfaces::host_ple_placement(table, true, 12400 * (gb / 1000), 0, room) == FLYX_PLE_DISK,
+  check(interfaces::host_ple_placement(table, true, 12400 * (gb / 1000), 0, room) == FLYX_PLE_DISK &&
+            interfaces::ple_host_bytes(FLYX_PLE_DISK, table, 0) == 0,
         "and without a row cache, from its file alone");
+  check(interfaces::ple_host_bytes(FLYX_PLE_DISK, 4 * mib, 96 * mib) == 4 * mib,
+        "a row cache is never counted past the table it caches");
   check(interfaces::host_ple_placement(table, false, 12400 * (gb / 1000), 64 * mib, room) == FLYX_PLE_HOST,
         "a table with no file to read stays whole on the host");
   check(interfaces::host_ple_placement(table, true, table, 0, cuda::ple_pinned_room(budget, 0, 0)) == FLYX_PLE_HOST,
@@ -267,6 +282,7 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   options.max_ctx = 128;
   options.speculative = false;
   options.ple_placement = FLYX_PLE_DISK;
+  options.ple_hot_bytes = 0;  // no row cache: every row a read of the file, so each injected fault meets one
   Engine engine;
   if (!engine.load(file, options, err)) return false;
   Session session(&engine), fresh(&engine);

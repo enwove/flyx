@@ -176,12 +176,12 @@ class Engine:
         vision_device: "disk" (default, 0 VRAM / 0 locked RAM), "host", "gpu", or "auto".
         vision_quant: "q8" (default), "exact", or "nvfp4" for float vision linears.
         vision_max_tokens: per-image merged visual token cap (0 = auto).
-        ple: placement of packed n-gram rows ("auto", "gpu", "host", "disk" or "hybrid").
-        ple_hot_mb: hybrid cache budget in MiB, including row directory overhead.
+        ple: placement of packed n-gram rows ("auto", "gpu", "host" or "disk").
+        ple_hot_mb: row cache budget in MiB of a table read from disk (0: none), including row directory overhead.
         shard_file: more files of a GGUF model, one path or a list (--shard): one of its split's files from another
         directory, or an extra shard such as llama.cpp's PLE-only GGUF beside its PLE-less one."""
         if ple is not None:
-            if ple not in {"auto", "gpu", "host", "disk", "hybrid"}:
+            if ple not in {"auto", "gpu", "host", "disk"}:
                 raise ValueError(f"unknown PLE placement {ple!r}")
             backend_options = ",".join(filter(None, (backend_options, f"ple={ple}")))
         if ple_hot_mb is not None:

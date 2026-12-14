@@ -1170,7 +1170,7 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
     refuse("fixed objects: PLE table count or bytes differ from the description");
   if (t.ple_table >= 0) {
     if (!f.ple_placement || *f.ple_placement == FLYX_PLE_AUTO) {
-      need("ple_placement: the PLE table's resolved placement (gpu, host, disk or hybrid)");
+      need("ple_placement: the PLE table's resolved placement (gpu, host or disk)");
     } else {
       const int p = *f.ple_placement;
       if (p == FLYX_PLE_GPU) out.fixed_device_bytes += table_bytes;
@@ -1178,9 +1178,9 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
       add("PLE table", p == FLYX_PLE_GPU ? table_bytes : out.ple_table_host_bytes, true,
           p == FLYX_PLE_GPU    ? "the device, in the load's fixed store: the plan adds it as fixed bytes"
           : p == FLYX_PLE_HOST ? "host memory (the whole table)"
-          : p == FLYX_PLE_HYBRID
-              ? "host memory (the hot row cache); the rest read from the file"
-              : "none: read from the file (disk)");
+          : out.ple_table_host_bytes > 0
+              ? "host memory (the hot row cache); the rest read from the file (disk)"
+              : "none: read from the file (disk, no row cache)");
       if (p != FLYX_PLE_GPU)
         add("PLE staging buffers", 0, false, "flyx_seq_size.unpaged_device and .host (the store's stages)");
     }

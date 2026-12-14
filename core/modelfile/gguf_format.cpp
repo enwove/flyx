@@ -695,13 +695,7 @@ void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h
     if (e.offset > size - base || v.nbytes > size - base - e.offset)
       invalid("GGUF tensor outside the file: " + result->names[e.tensor]);
     v.data = data + base + size_t(e.offset);
-    if (file) {
-      v.file = file;
-      v.file_offset = base + e.offset;
-      v.read_at = [](const void* f, uint64_t at, void* dst, size_t bytes) {
-        return static_cast<const os::MappedFile*>(f)->read_direct(at, dst, bytes) ? 0 : -1;
-      };
-    }
+    if (file) bind_file_reads(&v, file, base + e.offset);
     ranges.push_back({e.offset, e.offset + v.nbytes});
   }
   std::sort(ranges.begin(), ranges.end());

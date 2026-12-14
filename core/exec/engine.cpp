@@ -2555,6 +2555,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.ple_hot_bytes = opt_.ple_hot_bytes;
   open_oo.ple_host_room = plan::ResidencyFitter::ple_host_room(
       os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+  // Auto reads a file-backed table's rows on demand through its row cache (ple_hot_bytes, kept as given: DISK caches
+  // where it is above 0), so the load's host memory is the cache rather than the whole table; a table with no file
+  // to read stays whole on the host.
   if (ple && open_oo.ple_placement == FLYX_PLE_AUTO)
     open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
   open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
@@ -2750,8 +2753,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     const bool unbuffered = os::load_reads_unbuffered();
     uint64_t copied = 0;
     if (opt_.load_reads == 0 && unbuffered && !ahead_started) {
-      const bool table_on_demand = ple && (open_oo.ple_placement == FLYX_PLE_DISK ||
-                                           open_oo.ple_placement == FLYX_PLE_HYBRID);
+      const bool table_on_demand = ple && open_oo.ple_placement == FLYX_PLE_DISK;
       copied = open_file_bytes(model_->desc(), file_.mapped_files(), table_on_demand ? ple : nullptr);
     }
     const uint64_t host_est = copied > device_.mem_free ? copied - device_.mem_free : 0;

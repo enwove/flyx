@@ -153,7 +153,10 @@ extern "C" {
 /* ABI 121: flyx_backend_api::prepare_strata_advice (ABI 60) and measure_attention (ABI 73) removed with
  * flyx_strata_request, flyx_strata_report, FLYX_STRATA_WIDTHS, the FLYX_STRATA_DEFAULT/MEASURED/CACHED/PINNED
  * sources and flyx_attention_point: FLYX_STRATA_ADVISE reports the backend's rule alone, nothing measured at load. */
-#define FLYX_BACKEND_ABI_VERSION 121u
+/* ABI 122: flyx_tensor_view::read_batch (appended, with flyx_page_read): several aligned page reads of the shard in
+ * flight at once; FLYX_PLE_HYBRID removed (FLYX_PLE_DISK keeps a row cache of ple_hot_bytes, none at 0); and
+ * flyx_prefill_input::prev_tokens / n_prev_tokens (appended): the tokens just before a pass that starts past 0. */
+#define FLYX_BACKEND_ABI_VERSION 122u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -269,6 +272,14 @@ static inline int32_t flyx_block_bytes(int32_t dtype) {
 FLYX_ABI_INLINE uint32_t flyx_encode_cap(int32_t cap) { return cap < 0 ? 0u : (uint32_t)cap + 1u; }
 FLYX_ABI_INLINE int32_t flyx_decode_cap(uint32_t value) { return value ? (int32_t)(value - 1u) : -1; }
 
+/* One aligned page read of flyx_tensor_view::read_batch (ABI 122): offset, dst and bytes multiples of 4096; bytes past
+ * the end of the file read as zeros. */
+typedef struct {
+  uint64_t offset;
+  void* dst;
+  size_t bytes;
+} flyx_page_read;
+
 /* A tensor of the model file (host memory, read-only). */
 typedef struct {
   const char* name;            /* the file's name for it, e.g. "target.L3.attn.q" */
@@ -281,6 +292,9 @@ typedef struct {
   const void* file;
   uint64_t file_offset;          /* base GGUF tensor offset in this shard, unadjusted for sliced views */
   int (*read_at)(const void* file, uint64_t offset, void* dst, size_t bytes);
+  /* ABI 122: optional; reads `count` pages of the same shard with many in flight at once.  Returns zero only after
+   * reading every page; NULL where the shard reads one range at a time (read_at). */
+  int (*read_batch)(const void* file, const flyx_page_read* reqs, size_t count);
 } flyx_tensor_view;
 
 /* ---- The model: weights, state, blocks ----------------------
@@ -1523,7 +1537,8 @@ typedef enum {
 } flyx_draft_weights;
 
 typedef enum {
-  FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID
+  FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST,
+  FLYX_PLE_DISK /* rows read from the file on demand, through a row cache of ple_hot_bytes (none at 0) */
 } flyx_ple_placement;
 
 /* ABI 84: reads of the model file's bytes for open() (flyx_open_options::file_reads), from the disk past the file
@@ -1967,6 +1982,10 @@ typedef struct {
   /* ABI 112: 1 = the plan returns to the decode layout after this pass (the backend may preload it); 0 = no preload
    * (another pass follows, or a timing probe). Independent of whether the pass samples. */
   int32_t return_to_decode;
+  /* ABI 122: up to ngram - 1 tokens immediately preceding tokens[0] when pos > 0, in chronological
+   * order (prev_tokens[n_prev_tokens - 1] is position pos - 1). NULL / 0 at pos == 0 or unknown. */
+  const int32_t* prev_tokens;
+  int32_t n_prev_tokens;
 } flyx_prefill_input;
 
 /* All functions return 0 on success unless stated otherwise; on failure
