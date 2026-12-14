@@ -1959,6 +1959,51 @@ void test_r2_ddr_cap_pull_ahead2_overlaps_later_stage() {
   r2_check_bounds(p, b6, 6.0 * kR2MiB, "R2 pull_ahead=2 B=6");
 }
 
+void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
+  // 16 layers x 1 expert_group (10 MiB each = 160 MiB total; 2^16 = 65536 states -> knapsack path).
+  // Layers 0..9 stay resident in decode (moves_off = 0); layers 10..15 move off GPU in decode (moves_off = 1).
+  // Pinned budget = 100 MiB (floor r=0 spills ~60+ MiB to pageable), RAM = 300 MiB (ram_fits == true at r=0!),
+  // VRAM = 140 MiB, decode_held_peak_bytes = 140 MiB, compute = 100 ms/step (hides all H2D + staging -> gain == 0).
+  // Before Phase 2 (fixed_host_pageable empty), bulk single-copy promotion must eliminate pageable spill using
+  // spare VRAM within decode_held_peak_bytes instead of dumping 60+ MiB into pageable RAM.
+  constexpr uint64_t MiB = 1ull << 20;
+  ResourceManifest m;
+  for (int l = 0; l < 16; ++l) {
+    const int id = add_obj(m, "eg", ObjectKind::expert_group, OwnerKind::layer, l, 10 * MiB);
+    m.steps.push_back(make_step(("L" + std::to_string(l)).c_str(), StepKind::layer, l, l, 4096, 10 * MiB,
+                                {{id, 0, 10 * MiB, Access::read}}));
+  }
+  ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape = {4096, ManifestOrder::pass_by_pass, 0, 4096};
+  in.budgets.device_bytes = 140 * MiB;
+  in.budgets.pinned_bytes = 100 * MiB;
+  in.budgets.ram_bytes = 300 * MiB;
+  in.held_granule_bytes = 2 * MiB;
+  in.pack_resident_weights_in_pool = true;
+  in.decode_held_peak_bytes = 140 * MiB;
+  in.moves_off_device_in_other_phase.assign(16, 0);
+  in.decode_resident_in_other_phase.assign(16, 0);
+  for (int l = 0; l < 10; ++l) in.decode_resident_in_other_phase[size_t(l)] = 1;
+  for (int l = 10; l < 16; ++l) in.moves_off_device_in_other_phase[size_t(l)] = 1;
+  in.speeds.step_compute_ms.assign(16, 100.0);
+  in.speeds.pcie_h2d_bytes_per_ms = double(50 * MiB);
+  in.speeds.pcie_d2h_bytes_per_ms = double(50 * MiB);
+  in.speeds.stage_bytes_per_ms = double(20 * MiB);
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+  in.emit_hand_plan_json = false;
+
+  const auto res = plan::solve_prefill_residency(in);
+  check(res.ok, "pre-Phase-2 load solve with pageable spill feasible");
+  check(res.walk_result.pageable_bytes == 0,
+        "pre-Phase-2 load solve eliminates pageable spill via single-copy GPU residency");
+  check(res.resident_weight_bytes >= 60 * MiB,
+        "pre-Phase-2 load solve promotes decode-resident single-copy experts into spare VRAM");
+  check(res.walk_result.held_peak_bytes <= in.decode_held_peak_bytes,
+        "promoted pre-Phase-2 load solve stays within decode_held_peak_bytes");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1978,5 +2023,6 @@ int main(int argc, char** argv) {
   test_r2_ddr_cap_limits_one_lane_alone();
   test_r2_ddr_cap_shares_write_back_with_stage();
   test_r2_ddr_cap_pull_ahead2_overlaps_later_stage();
+  test_pre_phase2_load_relieves_pageable_spill_via_single_copy();
   return test::finish("residency_solver_test");
 }

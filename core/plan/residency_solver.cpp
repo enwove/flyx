@@ -2697,15 +2697,26 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
             }
           }
 
-          // M3 O(1) bulk single-copy RAM / pinned repair: when floor residency (r=0) fits VRAM with spare room
-          // but overflows host RAM or pinned budget (e.g. 384K-1M contexts where all-streamed weights + KV exceed
-          // RAM), promote a bulk batch of highest-density single-copy weights into spare VRAM in ONE walk instead
-          // of spending kMaxSeedWalks promoting one class at a time.
-          if (cur.meas.walked && !budget->exhausted && dev_fits(cur) && (!pinned_fits(cur) || !cur.meas.ram_fits)) {
+          // M3 O(1) bulk single-copy RAM / pinned repair + pre-Phase-2 load pageable-spill relief:
+          // when floor residency (r=0) fits VRAM with spare room but either (a) overflows host RAM or pinned budget
+          // (e.g. 384K-1M contexts), or (b) is deciding permanent host tiers before Phase 2 (fixed_host_pageable empty)
+          // and silently spilled streamed weights to host_pageable despite idle VRAM, promote a bulk batch of
+          // !moves_off_other_phase (decode-resident) single-copy weights into spare VRAM in ONE walk instead of
+          // leaving gigabytes spilled to pageable RAM and copying them back to VRAM for decode anyway.
+          const bool bulk_pg_relief = input.fixed_host_pageable.empty() && cur.meas.pageable_bytes > 0;
+          if (cur.meas.walked && !budget->exhausted && dev_fits(cur) &&
+              (!pinned_fits(cur) || !cur.meas.ram_fits || bulk_pg_relief)) {
             const uint64_t ram_def = cur.meas.ram_deficit_bytes;
             const uint64_t pin_def = cur.meas.pinned_deficit_bytes;
-            const uint64_t need_save = std::max(ram_def, pin_def);
-            const uint64_t dev_spare = cur.meas.device_spare_bytes;
+            const uint64_t pg_def = bulk_pg_relief ? cur.meas.pageable_bytes : 0;
+            const uint64_t need_save = std::max({ram_def, pin_def, pg_def});
+            uint64_t dev_spare = cur.meas.device_spare_bytes;
+            if (bulk_pg_relief && ram_def == 0 && pin_def == 0 && input.decode_held_peak_bytes > 0) {
+              const uint64_t dec_spare = input.decode_held_peak_bytes > cur.meas.held_vram_bytes
+                                             ? (input.decode_held_peak_bytes - cur.meas.held_vram_bytes)
+                                             : 0;
+              dev_spare = std::min(dev_spare, dec_spare);
+            }
             if (need_save > 0 && dev_spare > 0) {
               std::vector<size_t> order;
               order.reserve(classes.size());
@@ -2744,19 +2755,26 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
                 }
                 return trial_res;
               };
-              for (uint64_t lim = target_bytes; lim >= (64ull << 20); lim = (lim * 3u) / 4u) {
+              const uint64_t min_lim = std::min<uint64_t>(target_bytes, 64ull << 20);
+              for (uint64_t lim = target_bytes; lim >= min_lim && lim > 0; lim = (lim * 3u) / 4u) {
                 std::vector<int> trial_res = build_bulk(lim);
                 EvaluatedPlan cand = evaluate_residency(m, classes, meta, trial_res, hold_flags, pull_ahead,
                                                         stage_ahead, input, pricer);
                 if (cand.budget_truncated) break;
-                if (cand.meas.walked && dev_fits(cand) &&
-                    (cand.feasible || cand.meas.private_ram_bytes < cur.meas.private_ram_bytes ||
-                     cand.meas.pinned_peak_bytes < cur.meas.pinned_peak_bytes)) {
+                const bool accepted =
+                    !cur.feasible
+                        ? (cand.feasible || cand.meas.private_ram_bytes < cur.meas.private_ram_bytes ||
+                           cand.meas.pinned_peak_bytes < cur.meas.pinned_peak_bytes)
+                        : (cand.feasible && cand.meas.pageable_bytes < cur.meas.pageable_bytes &&
+                           time_gain(cur.meas, cand.meas) >= -kMsEps &&
+                           (input.decode_held_peak_bytes == 0 ||
+                            cand.meas.held_vram_bytes <= input.decode_held_peak_bytes));
+                if (cand.meas.walked && dev_fits(cand) && accepted) {
                   res_counts = std::move(trial_res);
                   cur = std::move(cand);
                   break;
                 }
-                if (lim < need_save) break;
+                if (lim == min_lim || (!cur.feasible && lim < need_save)) break;
               }
             }
           }
@@ -2982,9 +3000,15 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
                   // Under the shared phase pool (decode_held_peak_bytes > 0), decode-resident weights above
                   // stream_arena_bytes already survive prefill untouched in high_zone at 0 ms cost; promoting
                   // zero-gain single-copy weights into phase=0 resident_holds_ adds D2H retirement churn when pass
-                  // width changes without improving prefill or decode copy-back time.
+                  // width changes without improving prefill or decode copy-back time. Exception: before Phase 2
+                  // (fixed_host_pageable empty), eliminating residual pageable spill into spare VRAM within
+                  // decode_held_peak_bytes saves host RAM and eliminates staging without worsening pass time.
+                  const bool relieves_load_pageable =
+                      input.fixed_host_pageable.empty() && cand.meas.pageable_bytes < cur.meas.pageable_bytes &&
+                      (input.decode_held_peak_bytes == 0 ||
+                       cand.meas.held_vram_bytes <= input.decode_held_peak_bytes);
                   const double gain = time_gain(cur.meas, cand.meas);
-                  if (input.decode_held_peak_bytes > 0 && cur.feasible) {
+                  if (input.decode_held_peak_bytes > 0 && cur.feasible && !relieves_load_pageable) {
                     if (gain <= kMsEps) return false;
                   } else if (gain < -kMsEps) {
                     return false;
