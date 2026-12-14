@@ -485,10 +485,6 @@ int emit_attention_tail(WorkContext& ctx, int front, int index, const AttnTraffi
   return merge >= 0 ? merge : gpu >= 0 ? gpu : front;
 }
 
-double overlap_len(int a_lo, int a_hi, int b_lo, int b_hi) {
-  return double(std::max(0, std::min(a_hi, b_hi) - std::max(a_lo, b_lo)));
-}
-
 double overlap_len64(int64_t a_lo, int64_t a_hi, int64_t b_lo, int64_t b_hi) {
   return double(std::max<int64_t>(0, std::min(a_hi, b_hi) - std::max(a_lo, b_lo)));
 }

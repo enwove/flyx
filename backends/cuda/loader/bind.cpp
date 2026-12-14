@@ -52,52 +52,6 @@ size_t ple_io_depth(const flyx_ple_block& ple, size_t stride, const BackendOptio
   return size_t(FLYX_MAX_ROWS) * size_t((ple.ngram - 1) * ple.heads_per_order) * pages_per_row;
 }
 
-// Whether cold experts on the CPU make the tokens depend on the split: always, now that the GPU-bits reproduction
-// kernels are gone in Gate 4 (the CPU path always uses its own arithmetic). expert_split_strict is a deprecated
-// no-op (it used to restore the report before q8x); the load says so whatever -v, once a process for each reason.
-bool cpu_path_moves_tokens(const flyx_model_desc& d, const BackendOptions& bo, const LoadLayout& plan) {
-  (void)d;
-  (void)bo;
-  (void)plan;
-  return true;
-}
-
-// Cold experts on the CPU compute with its own arithmetic, so the tokens depend on the split (mapped experts give
-// every split the same): the load says so whatever -v, once a process for each reason.
-void say_cpu_path(const std::string& why) {
-  static std::mutex mu;
-  static std::set<std::string> said;
-  std::lock_guard<std::mutex> lock(mu);
-  if (!said.insert(why).second) return;
-  std::fprintf(stderr, "flyx-cuda: cold experts on the CPU path, its arithmetic: the tokens depend on the split (%s)\n",
-               why.empty() ? "mapped expert pages unavailable" : why.c_str());
-}
-
-// MoE layers kept whole: every expert on the device (LoadLayout::kept_whole), `layers` of them for `refusal`
-// (cpu_refusal: what the CPU path's kernels do not compute).
-void say_kept_whole(int layers, const std::string& refusal, const std::string& why) {
-  static std::mutex mu;
-  static std::set<std::string> said;
-  std::lock_guard<std::mutex> lock(mu);
-  if (!said.insert(std::to_string(layers) + refusal + why).second) return;
-  std::fprintf(stderr,
-               "flyx-cuda: %d MoE layers keep every expert on the GPU (%s): their cold experts take mapped expert "
-               "pages only, the CPU path's kernels computing a stored gate|up, or gate and up run apart, of SiTU or "
-               "SwiGLU with no expert bias, on its format's or 8-bit inputs (%s)\n",
-               layers, refusal.c_str(), why.empty() ? "mapped expert pages unavailable" : why.c_str());
-}
-
-// What a load keeps whole on the GPU where its split asked for less, no offload path taking it (LoadLayout::
-// resident_only_why, ::stream_refusal): said whatever -v, as the two above, once a process for each text.
-void say_whole(const std::string& text) {
-  static std::mutex mu;
-  static std::set<std::string> said;
-  std::lock_guard<std::mutex> lock(mu);
-  if (said.insert(text).second) std::fprintf(stderr, "flyx-cuda: %s\n", text.c_str());
-}
-
-// StateMap is declared in loader.h.
-
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
   StateMap sm;
   // The caches block drafters keep their context in (DFlash2's, DSpine's): their kernels write and read binary16, one
@@ -4378,7 +4332,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
   out->offload_pageable_bytes = offload.pageable_bytes;
   // ColdShape::include: a layer's cold experts on the CPU, whose own arithmetic makes the tokens depend on the split
   // (Gate 4: the GPU-bits reproduction is gone, so the estimate always reports them).
-  out->cpu_experts = offload.cold.pairs != 0 && cpu_path_moves_tokens(*desc, bo, offload);
+  out->cpu_experts = offload.cold.pairs != 0;
   // DeviceArena maps physical VRAM in weight_arena_piece() chunks for weights carved while m->packing is true;
   // mapped expert pages and post-packing allocations bypass the arena.
   const uint64_t arena_base = size_add(

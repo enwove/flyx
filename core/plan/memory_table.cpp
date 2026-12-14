@@ -790,13 +790,6 @@ int target_max_experts(const std::vector<MemoryEntry>& entries) {
   return top;
 }
 uint64_t sat_add_u64(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
-bool checked_add3_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t* out) {
-  if (a > UINT64_MAX - b) return false;
-  const uint64_t ab = a + b;
-  if (ab > UINT64_MAX - c) return false;
-  *out = ab + c;
-  return true;
-}
 std::vector<int> compute_active_drafters(const std::vector<MemoryEntry>& entries,
                                          const std::vector<int>& demoted) {
   std::vector<int> active;
