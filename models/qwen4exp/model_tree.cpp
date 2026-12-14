@@ -744,13 +744,13 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
   root.children.push_back(std::move(seq));
 
   // The head: with hyper-connections output_hc's collapse first (generic workspace), then the head's GEMM on the
-  // pass's last row (prefill's arg0 = 1).  head_bytes already leaves a tied table out (the embedding holds it) and
-  // keeps the head's own norm, so the node is built untied; its one weight block is the head object, so it holds
-  // output_hc's COLLAPSE weights too (head_object_bytes).
+  // pass's last row (prefill's arg0 = 1).  head_bytes already leaves a tied table out (the embedding holds it, the
+  // head's step reads it whole: make_head) and keeps the head's own norm; its one weight block is the head object, so
+  // it holds output_hc's COLLAPSE weights too (head_object_bytes).
   const bool q8 = needs.q8;
   const int H = t.hidden;
   root.children.push_back(b.make_head(
-      t.hidden, t.vocab, t.head_object_bytes(), /*tied=*/false, 0, q8, t.head_dtype,
+      t.hidden, t.vocab, t.head_object_bytes(), t.head_tied, 0, q8, t.head_dtype,
       [needs, q8, H](int rows, bool prefill) -> std::vector<WorkspaceOp> {
         const int head_rows = prefill ? 1 : rows;
         const uint64_t gemm = op_sizing::gemm_scratch_bytes(head_rows, H, q8);
@@ -760,9 +760,6 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
         return {std::move(collapse),
                 {"head (estimate)", gemm + mixed, {{"GEMM staging", gemm}, {"mixed rows", mixed}}}};
       }));
-  // A tied head's GEMM reads the embedding's table, every row: its step names the one embed object (whose bytes hold
-  // the table) rather than a copy in the head object.
-  if (t.head_tied) root.children.back().weights[0].embed_read = interfaces::EmbedRead::whole_table;
   if (desc && t.has_drafter) {
     ModuleNode dr;
     if (drafters::paged_drafter_node(*desc, workspace_dims(needs), t.vocab, t.embed_dtype, b, &dr)) {

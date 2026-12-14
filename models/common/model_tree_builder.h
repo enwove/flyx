@@ -106,6 +106,8 @@ class ModelTreeBuilder {
                                     flyx_dtype dtype = FLYX_DT_GGML_Q8_0,
                                     interfaces::ScratchSizingFn scratch_fn = {});
 
+  // bytes: the head object's own (a tied head's leave the embedding's table out); tied: its step reads that table
+  // whole, through the one embed object.
   interfaces::ModuleNode make_head(int hidden, int vocab_unpadded, uint64_t bytes, bool tied, int lora_rank,
                                    bool has_q8_gemm, flyx_dtype dtype = FLYX_DT_GGML_Q8_0,
                                    interfaces::ScratchSizingFn scratch_fn = {});

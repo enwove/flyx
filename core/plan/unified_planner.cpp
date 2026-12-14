@@ -1359,12 +1359,19 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           const double gain = req.work.speculation ? (spec_reads * double(o.bytes) * per_byte_save) : 0.0;
           dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
         }
-        // 4. Embedding table (1-row lookup per token: tiny read bytes -> naturally dead last in DP!).
+        // 4. Embedding table: its own step gathers a row a token (tiny read bytes -> naturally dead last in DP),
+        // but a tied head, or a drafter's tied pick, reads the table in place beside it (EmbedRead::whole_table: every
+        // row a round), and each such read counts as a head of its own would.
         for (int id : embed_ids) {
           if (wp.keep[size_t(id)] == Keep::resident) continue;
           const ResourceObject& o = m.objects[size_t(id)];
-          const uint64_t row_read = std::min<uint64_t>(o.bytes, uint64_t(dec_rows) * 4096ull);
-          const double gain = double(row_read) * per_byte_save;
+          uint64_t read = std::min<uint64_t>(o.bytes, uint64_t(dec_rows) * 4096ull);
+          for (const auto& st : m.steps) {
+            if (st.kind == interfaces::StepKind::embed) continue;
+            for (const auto& u : st.uses)
+              if (u.object == id) read += u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes;
+          }
+          const double gain = double(read) * per_byte_save;
           dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
         }
         // 5. MoE layers: exact probabilistic expectation f_l(m) = E[T_l(D_l, T_l, R)] as Multiple-Choice groups!

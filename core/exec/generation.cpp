@@ -1417,12 +1417,15 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
       max_exp = std::max(max_exp, prep.plan.layers[li].resident_experts);
     }
     if (min_exp == INT32_MAX) min_exp = 0;
-    log::info("flyx: unified decode layout (pos=%lld, kv=%s, cold=%s): %d/%d dense, experts/layer %d..%d, "
-              "held=%.1f MiB, plan=%.1f ms, alloc=%.1f ms",
+    const auto& lays = prep.plan.layers;
+    log::info("flyx: unified decode layout (pos=%lld, kv=%s, cold=%s): %d/%d dense, embed %s, head %s, "
+              "experts/layer %d..%d, held=%.1f MiB, plan=%.1f ms, alloc=%.1f ms",
               (long long)live_pos,
               unified_decode_kv_label(prep.plan.kv_indexed,
                                       unified_loop_.bound_model().session.kv_geometry.get()),
-              cpu_cold_layers > 0 ? "cpu" : "gpu_host_read", dense_gpu, n_layers, min_exp, max_exp,
+              cpu_cold_layers > 0 ? "cpu" : "gpu_host_read", dense_gpu, n_layers,
+              lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
+              lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
               double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.plan_ms, prep.allocate_ms);
   }
   return true;

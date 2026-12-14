@@ -372,13 +372,16 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
   if (drafters::paged_drafter_node(d, ws, vocab_out, embed_dt, tb, &drafter))
     root.children.push_back(std::move(drafter));
 
-  // Even when the head reads the embedding's table, it holds the output norm and a device copy of the table when the
-  // embedding lives in host memory, so its bytes stay; ABI 109 reports the exact packed bytes from the head block.
-  // The head's own adapter (none a decoder builds today) is carved and pinned with it.
+  // The head holds the output norm and its own matrix (ABI 109 reports the exact packed bytes from the head block);
+  // a tied head holds the norm alone and reads the embedding's table where it lives (the binder points it at the
+  // embed object's slab), so the table is one object whose placement counts the head's every-row read.  The head's
+  // own adapter (none a decoder builds today) is carved and pinned with it.
+  const bool tied = has_head && spec.pass.tied;
   const uint64_t head_adapter_bytes = has_head ? interfaces::adapter_sizing::block_bytes(d, head) : 0;
   root.children.push_back(tb.make_head(d.hidden, vocab_out,
-                                       align256(spec.pass.head_bytes) + head_norm_bytes + head_adapter_bytes,
-                                       /*tied=*/false, head_lora_rank, ws.q8_parts, head_dt, head_ws));
+                                       (tied ? 0 : align256(spec.pass.head_bytes)) + head_norm_bytes +
+                                           head_adapter_bytes,
+                                       tied, head_lora_rank, ws.q8_parts, head_dt, head_ws));
   return root;
 }
 

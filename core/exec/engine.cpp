@@ -3066,10 +3066,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       }
       if (min_exp == INT32_MAX) min_exp = 0;
       const uint64_t solve_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
-      log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, experts/layer %d..%d, "
-                "held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB)",
+      const auto& lays = load_decode_plan.layers;
+      log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, embed %s, head %s, "
+                "experts/layer %d..%d, held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB)",
                 load_decode_plan.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
-                dense_gpu, n_layers, min_exp, max_exp, double(load_decode_plan.held_peak_bytes) / double(1ull << 20),
+                dense_gpu, n_layers, lays.size() > 1 && lays.front().dense_on_device ? "GPU" : "host",
+                lays.size() > 1 && lays.back().dense_on_device ? "GPU" : "host", min_exp, max_exp,
+                double(load_decode_plan.held_peak_bytes) / double(1ull << 20),
                 double(solve_budget) / double(1ull << 20),
                 double(solve_budget > load_decode_plan.held_peak_bytes ? solve_budget - load_decode_plan.held_peak_bytes : 0) /
                     double(1ull << 20));

@@ -357,8 +357,10 @@ int main() {
   check(tl.children[1].children[1].children[1].weights.at(0).bytes == t.children[1].children[1].children[1].weights.at(0).bytes &&
             tl.children[2].weights.at(0).bytes == t.children[2].weights.at(0).bytes,
         "an adapter in the attention block: the MLP's and the head's bytes unchanged");
-  check(t.children[0].weights.at(0).bytes == 2ull * V * H && t.children[2].weights.at(0).bytes == 2ull * V * H + 4 * H,
-        "embedding and head bytes from the pass layers, the head's with its norm");
+  check(t.children[0].weights.at(0).bytes == 2ull * V * H && t.children[2].weights.at(0).bytes == 4ull * H &&
+            t.children[0].weights.at(0).embed_read == EmbedRead::none &&
+            t.children[2].weights.at(0).embed_read == EmbedRead::whole_table,
+        "the embedding's bytes from the pass layers; a tied head holds its norm alone and reads the table whole");
 
   // K/V.
   const auto& global = layers[1].children[0].states;
@@ -1062,8 +1064,12 @@ int main() {
               tmt.children[2].weights[0].embed_read == EmbedRead::whole_table &&
               tmt.children[2].weights[0].context_embed_read == EmbedRead::token_rows &&
               tmt.children[2].weights[1].embed_read == EmbedRead::none &&
-              tmt.children[3].weights[0].embed_read == EmbedRead::none,
-          "the drafter node's weight blocks carry the parts' reads; the decoder's head states none (unchanged)");
+              tmt.children[3].weights[0].embed_read == EmbedRead::whole_table,
+          "the drafter node's weight blocks carry the parts' reads; the decoder's tied head reads the whole table");
+    const ModuleNode tmu = tree(mtp_untied);
+    check(tmu.children.size() == 4 && tmu.children[3].weights[0].embed_read == EmbedRead::none &&
+              tmu.children[3].weights[0].bytes == 2ull * V * H + 4 * H,
+          "a head of its own holds its matrix and norm and reads no table");
 
     // Through the generator: DFlash2 and an MTP layer under an untied head, then tied.
     for (const Model* mm : {&both_untied, &mtp_tied}) {
@@ -1083,6 +1089,12 @@ int main() {
           if (u.object == e) us.push_back(u);
         return us;
       };
+      // A tied head's step reads the whole table, once, where it computes logits.
+      int head_reads = 0;
+      const auto head_ok = [&](const std::vector<StepUse>& us) {
+        head_reads += int(us.size());
+        return us.empty() || (tied && us.size() == 1 && us[0].bytes == eb && us[0].read_in_place_bytes == eb);
+      };
       int round_steps = 0;
       bool round_ok = true;
       for (const auto& st : rm.steps) {
@@ -1091,26 +1103,33 @@ int main() {
           ++round_steps;
           const uint64_t want = tied ? eb : std::min(eb, row * uint64_t(std::max(st.rows, round.round_rows)));
           round_ok = round_ok && us.size() == 1 && us[0].bytes == eb && us[0].read_in_place_bytes == want;
+        } else if (st.kind == StepKind::head) {
+          round_ok = round_ok && head_ok(us);
         } else if (st.kind != StepKind::embed) {
           round_ok = round_ok && us.empty();
         }
       }
-      check(round_steps == 1 && round_ok, at + "the round names the table once (" +
-                                              std::string(tied ? "whole" : "its rows") + "), no other step but the "
-                                              "embedding's");
+      check(round_steps == 1 && round_ok && head_reads == (tied ? 1 : 0),
+            at + "the round names the table once (" + std::string(tied ? "whole" : "its rows") +
+                "), no other step but the embedding's" + (tied ? " and the tied head's (whole)" : ""));
       int context_steps = 0;
       bool context_ok = true;
+      head_reads = 0;
       for (const auto& st : prm.steps) {
         const auto us = named(st);
         if (st.kind == StepKind::drafter_context) {
           ++context_steps;
           // rows past the table's own count read it no more than whole
           context_ok = context_ok && us.size() == 1 && us[0].read_in_place_bytes == std::min(eb, row * uint64_t(st.rows));
+        } else if (st.kind == StepKind::head) {
+          context_ok = context_ok && head_ok(us);
         } else if (st.kind != StepKind::embed) {
           context_ok = context_ok && us.empty();
         }
       }
-      check(context_steps > 0 && context_ok, at + "each prompt context step gathers its rows' tokens, once");
+      check(context_steps > 0 && context_ok && (head_reads > 0) == tied,
+            at + "each prompt context step gathers its rows' tokens, once" +
+                (tied ? "; the tied head's step reads the whole table" : ""));
     }
   }
 

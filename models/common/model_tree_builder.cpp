@@ -110,7 +110,10 @@ ModuleNode ModelTreeBuilder::make_head(int hidden, int vocab_unpadded, uint64_t 
   WeightBlock hw;
   hw.name = "head";
   hw.kind = ObjectKind::head_weights;
-  hw.bytes = tied ? 0 : bytes;
+  hw.bytes = bytes;
+  // A tied head's GEMM reads the embedding's table, every row: its step names the one embed object (whose bytes hold
+  // the table), and `bytes` is the head's own (its norm, an adapter), never a copy of the table.
+  hw.embed_read = tied ? interfaces::EmbedRead::whole_table : interfaces::EmbedRead::none;
   hw.dtype = dtype;
   head.weights.push_back(std::move(hw));
   head.inputs.push_back({"hidden_in", HiddenVector{hidden, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
