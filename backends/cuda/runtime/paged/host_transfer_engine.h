@@ -12,8 +12,6 @@
 //     and synchronous `parallel_memcpy` calls, eliminating duplicate thread pools and supporting per-task stripe caps.
 #pragma once
 
-#include "backends/cuda/runtime/paged/evict_schedule.h"
-
 #include <cuda_runtime.h>
 
 #include <atomic>

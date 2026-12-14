@@ -7806,7 +7806,8 @@ void test_async_reverse_layer_eviction_and_pageable_ring() {
 
   // Part 1: Pinned async eviction (2 x 2 MiB weights) + full pass.
   run_scenario(/*force_pageable=*/false, /*abort_mid_pass=*/false, 2 * g);
-  // Part 2: Pageable 4 x 16 MiB cached D2H ring (multi-chunk 20 MiB weights!) + staging pull + full pass.
+  // Part 2: Pageable 4 x 16 MiB cached D2H ring — both packed small objects (< 16 MiB) and multi-chunk (20 MiB).
+  run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/false, g);
   run_scenario(/*force_pageable=*/true, /*abort_mid_pass=*/false, 10 * g);
   // Part 3: abort_pass() drains single-copy evictions losslessly (both pinned and pageable!).
   run_scenario(/*force_pageable=*/false, /*abort_mid_pass=*/true, 2 * g);

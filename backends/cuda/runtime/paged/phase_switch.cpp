@@ -531,6 +531,19 @@ void PhaseSwitch::reserve_and_evict() {
           }
         }
         rt_.last_load_diag_.async_evict_segments = segs.size();
+        // Pack host backing in forward (layer, part, expert_first) order so StepExecutor's forward-layer pulls
+        // coalesce adjacent experts into large striped staging runs instead of fragmenting by reverse evict order.
+        auto forward_order = [this](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
+          const auto& ra = rt_.table_.get(a.first);
+          const auto& rb = rt_.table_.get(b.first);
+          if (ra.owner_kind != rb.owner_kind) return ra.owner_kind < rb.owner_kind;
+          if (ra.owner_index != rb.owner_index) return ra.owner_index < rb.owner_index;
+          if (ra.part != rb.part) return ra.part < rb.part;
+          if (ra.expert_first != rb.expert_first) return ra.expert_first < rb.expert_first;
+          return a.first < b.first;
+        };
+        std::sort(pinned_async_batch.begin(), pinned_async_batch.end(), forward_order);
+        std::sort(pageable_async_batch.begin(), pageable_async_batch.end(), forward_order);
         try {
           if (pinned_async_batch.size() > 1) {
             rt_.table_.ensure_host_backing_batch(pinned_async_batch, HostTier::pinned, &rt_.load_vmm_stats_);

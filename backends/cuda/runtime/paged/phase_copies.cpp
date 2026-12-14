@@ -369,6 +369,9 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       auto hit = host_by_tid.find(slot.tid);
       if (hit == host_by_tid.end() || !hit->second.ptr) continue;
       const size_t slo = slot.offset, shi = slot.offset + slot.bytes;
+      // [0, carried_prefill_bytes) holds live carried prefill buffers (tokens, x, taps, choice) for the entire pass
+      // and is still read by prefill_done() right after ~PagedPassScope(), so tail_preload must never overwrite it.
+      if (slo < active_lists.carried_prefill_bytes) continue;
       bool promoted_in_pass = false;
       for (const auto& [plo, phi] : promoted_ranges) {
         if (slo < phi && plo < shi) {

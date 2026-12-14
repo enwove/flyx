@@ -615,6 +615,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         return fail("prefill_ex: pool-backed carried prefill plan does not match active phase-0 streaming arena");
       }
       if (p->owned_prefill_pool_bytes > 0) {
+        m->paged->wait_evict_fences_for_range(s->st, 0, p->owned_prefill_pool_bytes);
         CK(cudaMemsetAsync(p->owned_prefill_alloc, 0, p->owned_prefill_pool_bytes, s->st));
       }
     } else if (!p->owned_prefill_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
