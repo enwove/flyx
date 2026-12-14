@@ -559,6 +559,301 @@ void test_sparse_index_prefill_tc() {
   }
 }
 
+// The positions a QSA row at q_pos reads, in the kernels' key order (resolve_qsa_cell): its `keep` selected groups'
+// in turn, then the trailing partial group's; every position up to its own where it sees no more groups than kept.
+static std::vector<int> qsa_row_keys(int q_pos, int group, int keep, const int* sel) {
+  const int visible = q_pos + 1, groups = visible / group;
+  std::vector<int> keys;
+  if (groups > keep) {
+    for (int i = 0; i < keep; ++i)
+      for (int j = 0; j < group; ++j) keys.push_back(sel[i] * group + j);
+    for (int p = groups * group; p < visible; ++p) keys.push_back(p);
+  } else {
+    for (int p = 0; p < visible; ++p) keys.push_back(p);
+  }
+  return keys;
+}
+
+// `keep` distinct groups of [0, groups) in ascending order, `must` among them; zeros where a row keeps every group.
+static std::vector<int> random_groups(int groups, int keep, int must) {
+  if (groups <= keep) return std::vector<int>(static_cast<size_t>(keep), 0);
+  std::vector<int> all(static_cast<size_t>(groups));
+  for (int g = 0; g < groups; ++g) all[size_t(g)] = g;
+  std::shuffle(all.begin(), all.end(), rng);
+  all.resize(static_cast<size_t>(keep));
+  if (std::find(all.begin(), all.end(), must) == all.end()) all[0] = must;
+  std::sort(all.begin(), all.end());
+  return all;
+}
+
+// Float64 attention of each row over its keys (tkv's values: binary16, or e4m3 times its scale), times sigmoid(gate)
+// where given: [row][head][dim].
+static Vec qsa_attend_ref(const TestKv& tkv, int nh, int nkv, int hd, const Vec& q, const Vec* gate,
+                          const std::vector<std::vector<int>>& keys) {
+  const int R = int(keys.size()), G = nh / nkv;
+  Vec out(size_t(R) * nh * hd);
+  for (int r = 0; r < R; ++r)
+    for (int h = 0; h < nh; ++h) {
+      const int c = h / G;
+      const std::vector<int>& pos = keys[size_t(r)];
+      Vec z(pos.size());
+      double top = -1e300, total = 0;
+      for (size_t i = 0; i < pos.size(); ++i) {
+        double dot = 0;
+        for (int d = 0; d < hd; ++d)
+          dot += double(float(q[(size_t(r) * nh + h) * hd + d])) * tkv.kvals[(size_t(pos[i]) * nkv + c) * hd + d];
+        z[i] = dot / std::sqrt(double(hd));
+        top = std::max(top, z[i]);
+      }
+      for (size_t i = 0; i < pos.size(); ++i) total += std::exp(z[i] - top);
+      for (int d = 0; d < hd; ++d) {
+        double o = 0;
+        for (size_t i = 0; i < pos.size(); ++i)
+          o += std::exp(z[i] - top) * tkv.vvals[(size_t(pos[i]) * nkv + c) * hd + d];
+        const size_t at = (size_t(r) * nh + h) * hd + d;
+        out[at] = o / total / (gate ? 1 + std::exp(-double(float((*gate)[at]))) : 1.0);
+      }
+    }
+  return out;
+}
+
+static void free_kv(KvRef& kv) {
+  CK(cudaFree(kv.k));
+  CK(cudaFree(kv.v));
+  CK(cudaFree(kv.ks));
+  CK(cudaFree(kv.vs));
+  kv = KvRef{};
+}
+
+// The decode / narrow selected attention on the tensor cores (k_qsa_attend_decode_tc_cols: qsa_selected_attention's
+// decode_tc_parts, as rows_attention=mma has it): against float64 with q and p in one binary16 part (3e-3, the wide
+// pass's), two (2e-5) and three (2e-6, the float32 kernel's) at G = 1, 2, 4, 6 and 8 over 2 KV heads, head dim 128 and
+// 256, binary16 and FP8 K/V, with and without a gate, one split and kQsaDecodeSplits, rows of up to 33 keys (most of
+// the 32 splits empty) and of 2048 to 2050; bit for bit through a QSA cache's cells (slots, spill cells, ring); a
+// row's bits at 16 rows, 8 and alone (Gate 4); a draft tree's rows as their paths decoded alone.
+void test_qsa_decode_tc() {
+  std::printf("QSA decode / narrow attention on tensor cores (split-K, binary16 parts)\n");
+  constexpr int D = 128, Q = 4, GR = 4;
+  auto* ones = up(Vec(D, 1));
+  auto make_ix = [&](int keep) {
+    return SparseIndex{D, Q, GR, keep, 64, 10000000.0, MRoPE{{11, 11, 10}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  };
+  {
+    const bool ok = qsa_decode_tc_parts(-1, 16, 2, 256) == 3 && qsa_decode_tc_parts(-1, 8, 2, 256) == 3 &&
+                    qsa_decode_tc_parts(-1, 16, 2, 128) == 3 && qsa_decode_tc_parts(-1, 2, 2, 128) == 3 &&
+                    qsa_decode_tc_parts(-1, 24, 2, 256) == 0 && qsa_decode_tc_parts(-1, 16, 2, 64) == 0 &&
+                    qsa_decode_tc_parts(0, 16, 2, 256) == 0 && qsa_decode_tc_parts(1, 16, 2, 256) == 1 &&
+                    qsa_decode_tc_parts(2, 16, 2, 256) == 2 && qsa_decode_tc_parts(3, 16, 2, 256) == 3;
+    std::printf("  %-4s parts: three by default at G <= 8 and head dim 128/256, 1-3 on request, none past G 8 or at head dim 64\n",
+                ok ? "ok" : "FAIL");
+    if (!ok) ++g_fail;
+  }
+
+  // Against float64, and through a cache's cells.
+  {
+    constexpr int keep = 512, R = 3, nkv = 2;
+    for (int hd : {128, 256})
+      for (int G : {1, 2, 4, 6, 8})
+        for (bool fp8 : {false, true})
+          for (int base : {30, 8191}) {
+            seed("qsa decode tc", hd, G, fp8, base);
+            const int nh = G * nkv;
+            const SparseIndex ix = make_ix(keep);
+            TestKv tkv = make_test_kv(base + R, nkv, hd, fp8);
+            std::vector<int> sel(size_t(R) * keep);
+            std::vector<std::vector<int>> keys(R);
+            for (int r = 0; r < R; ++r) {
+              const int q_pos = base + r, groups = (q_pos + 1) / GR;
+              const std::vector<int> g = random_groups(groups, keep, groups - 1);
+              std::copy(g.begin(), g.end(), sel.begin() + ptrdiff_t(r) * keep);
+              keys[size_t(r)] = qsa_row_keys(q_pos, GR, keep, &sel[size_t(r) * keep]);
+            }
+            const size_t n = size_t(R) * nh * hd;
+            const Vec q = randv(n), gate = randv(n);
+            const Vec want = qsa_attend_ref(tkv, nh, nkv, hd, q, nullptr, keys);
+            const Vec want_g = qsa_attend_ref(tkv, nh, nkv, hd, q, &gate, keys);
+            float *dq = up(q), *dg = up(gate), *out = dev<float>(n);
+            int* dsel = upload_values(sel.data(), sel.size());
+            float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
+            DevParams* p = params(base);
+            const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) +
+                                    (fp8 ? " FP8" : " FP16") + ", " + std::to_string(keys[0].size()) + "+ keys";
+            auto run = [&](const KvRef& kv, const int* map, const KvRef& far, bool split, bool gated, int np) {
+              qsa_selected_attention(ix, dsel, dq, kv, nh, nkv, hd, gated ? dg : nullptr, nh * hd, out, 0, R, p,
+                                     nullptr, 0, split ? part : nullptr, kQsaDecodeSplits, false, map, far, {}, np);
+              return down(out, n);
+            };
+            for (int np : {1, 2, 3}) {
+              Vec got, ref;
+              for (bool split : {false, true})
+                for (bool gated : {false, true}) {
+                  const Vec o = run(tkv.ref, nullptr, {}, split, gated, np);
+                  got.insert(got.end(), o.begin(), o.end());
+                  ref.insert(ref.end(), (gated ? want_g : want).begin(), (gated ? want_g : want).end());
+                }
+              const double tol = np == 1 ? 3e-3 : np == 2 ? (base > 1000 ? 1e-4 : 2e-5) : (base > 1000 ? 2e-5 : 2e-6);
+              expect("decode TC " + std::to_string(np) + " part" + (np > 1 ? "s" : "") + " vs float64 (" + tag + ")",
+                     got, ref, tol);
+            }
+            if (base > (keep + 1) * GR) {
+              QsaCells cells = qsa_cells(tkv, nkv, hd, GR, (keep + 1) * GR, 2 * GR, base, R, sel);
+              for (int np : {1, 3}) {
+                Vec in_place, via_cells;
+                for (bool split : {false, true}) {
+                  const Vec a = run(tkv.ref, nullptr, {}, split, split, np);
+                  const Vec b = run(cells.kv, cells.map, cells.far, split, split, np);
+                  in_place.insert(in_place.end(), a.begin(), a.end());
+                  via_cells.insert(via_cells.end(), b.begin(), b.end());
+                }
+                expect("decode TC " + std::to_string(np) + " part" + (np > 1 ? "s" : "") + " QSA cache cells (" + tag +
+                           ": " + std::to_string(cells.slotted) + " slots " + std::to_string(cells.spilled) +
+                           " spill " + std::to_string(cells.ringed) + " ring)",
+                       via_cells, in_place, 0);
+              }
+              free_kv(cells.kv);
+              free_kv(cells.far);
+              CK(cudaFree(cells.map));
+            }
+            free_kv(tkv.ref);
+            CK(cudaFree(dq));
+            CK(cudaFree(dg));
+            CK(cudaFree(out));
+            CK(cudaFree(dsel));
+            CK(cudaFree(part));
+          }
+  }
+
+  // Gate 4: 16 rows in one launch, their first 8, and each alone (at its own position) the same bits.
+  {
+    constexpr int keep = 512, RR = 16, nkv = 2, base = 8190;
+    struct Shape {
+      int G, hd;
+      bool fp8;
+    };
+    for (const Shape& s : {Shape{8, 256, false}, Shape{8, 256, true}, Shape{4, 256, true}, Shape{2, 128, false},
+                           Shape{6, 128, true}})
+      for (int np : {1, 3}) {
+        seed("qsa decode tc gate 4", s.G, s.hd, s.fp8, np);
+        const int nh = s.G * nkv, hd = s.hd;
+        const SparseIndex ix = make_ix(keep);
+        TestKv tkv = make_test_kv(base + RR, nkv, hd, s.fp8);
+        std::vector<int> sel(size_t(RR) * keep);
+        for (int r = 0; r < RR; ++r) {
+          const int groups = (base + r + 1) / GR;
+          const std::vector<int> g = random_groups(groups, keep, groups - 1);
+          std::copy(g.begin(), g.end(), sel.begin() + ptrdiff_t(r) * keep);
+        }
+        const size_t row = size_t(nh) * hd, n = RR * row;
+        float *dq = up(randv(n)), *dg = up(randv(n));
+        float *out16 = dev<float>(n), *out8 = dev<float>(n), *out1 = dev<float>(n);
+        int* dsel = upload_values(sel.data(), sel.size());
+        float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
+        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out16, 0, RR, params(base), nullptr, 0,
+                               part, kQsaDecodeSplits, false, nullptr, {}, {}, np);
+        qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out8, 0, 8, params(base), nullptr, 0,
+                               part, kQsaDecodeSplits, false, nullptr, {}, {}, np);
+        for (int r = 0; r < RR; ++r)
+          qsa_selected_attention(ix, dsel + size_t(r) * keep, dq + r * row, tkv.ref, nh, nkv, hd, dg + r * row,
+                                 nh * hd, out1 + r * row, 0, 1, params(base + r), nullptr, 0, part, kQsaDecodeSplits,
+                                 false, nullptr, {}, {}, np);
+        const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) +
+                                (s.fp8 ? " FP8" : " FP16") + ", " + std::to_string(np) + " part" + (np > 1 ? "s" : "");
+        const Vec all = down(out16, n);
+        expect("decode TC Gate 4 R=16 vs R=1 (" + tag + ")", all, down(out1, n), 0);
+        expect("decode TC Gate 4 R=8 vs R=16 (" + tag + ")", down(out8, 8 * row),
+               Vec(all.begin(), all.begin() + ptrdiff_t(8 * row)), 0);
+        free_kv(tkv.ref);
+        for (float* b : {dq, dg, out16, out8, out1, part}) CK(cudaFree(b));
+        CK(cudaFree(dsel));
+      }
+  }
+
+  // A draft tree of 16 rows (each a child of a random row before it) in one launch: each row the bits of its path
+  // decoded alone as a chain (its ancestors' K/V at the positions after the anchor).
+  {
+    constexpr int keep = 128, N = 16, nkv = 2, base = 1001;
+    seed("qsa decode tc tree");
+    TreeRows tr{};
+    tr.n = N;
+    tr.depth[0] = 0;
+    tr.path[0][0] = 0;
+    for (int i = 1; i < N; ++i) {
+      const int parent = int(rng() % unsigned(i));
+      tr.depth[i] = tr.depth[parent] + 1;
+      for (int d = 0; d <= tr.depth[parent]; ++d) tr.path[i][d] = tr.path[parent][d];
+      tr.path[i][tr.depth[i]] = static_cast<unsigned char>(i);
+    }
+    TreeRows* dtree = upload_values(&tr, 1);
+    struct Shape {
+      int G, hd;
+    };
+    for (const Shape& s : {Shape{4, 256}, Shape{8, 256}, Shape{2, 128}})
+      for (bool fp8 : {false, true}) {
+        seed("qsa decode tc tree", s.G, s.hd, fp8);
+        const int nh = s.G * nkv, hd = s.hd;
+        const SparseIndex ix = make_ix(keep);
+        TestKv tkv = make_test_kv(base + N, nkv, hd, fp8);
+        // The chain's cache: the tree's, its positions after the anchor rewritten a row at a time.
+        const size_t kv_row = size_t(nkv) * hd * (fp8 ? 1 : 2), cells = size_t(base + N);
+        KvRef chain{};
+        chain.k = dev<uint8_t>(cells * kv_row);
+        chain.v = dev<uint8_t>(cells * kv_row);
+        CK(cudaMemcpy(chain.k, tkv.ref.k, cells * kv_row, cudaMemcpyDeviceToDevice));
+        CK(cudaMemcpy(chain.v, tkv.ref.v, cells * kv_row, cudaMemcpyDeviceToDevice));
+        if (fp8) {
+          chain.ks = dev<float>(cells * nkv);
+          chain.vs = dev<float>(cells * nkv);
+          CK(cudaMemcpy(chain.ks, tkv.ref.ks, cells * nkv * 4, cudaMemcpyDeviceToDevice));
+          CK(cudaMemcpy(chain.vs, tkv.ref.vs, cells * nkv * 4, cudaMemcpyDeviceToDevice));
+        }
+        std::vector<int> sel(size_t(N) * keep);
+        for (int r = 0; r < N; ++r) {
+          const int groups = (base + tr.depth[r] + 1) / GR;  // the last group past the anchor: tree slots
+          const std::vector<int> g = random_groups(groups, keep, groups - 1);
+          std::copy(g.begin(), g.end(), sel.begin() + ptrdiff_t(r) * keep);
+        }
+        const size_t row = size_t(nh) * hd, n = N * row;
+        float *dq = up(randv(n)), *dg = up(randv(n)), *out_tree = dev<float>(n), *out_chain = dev<float>(n);
+        int* dsel = upload_values(sel.data(), sel.size());
+        float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
+        for (int np : {1, 3})
+          for (bool split : {false, true}) {
+            float* pt = split ? part : nullptr;
+            qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, nh * hd, out_tree, 0, N, params(base),
+                                   dtree, 0, pt, kQsaDecodeSplits, false, nullptr, {}, {}, np);
+            for (int r = 0; r < N; ++r) {
+              for (int d = 0; d <= tr.depth[r]; ++d) {
+                const size_t to = size_t(base + d), from = size_t(base + tr.path[r][d]);
+                const auto* sk = static_cast<const uint8_t*>(tkv.ref.k);
+                const auto* sv = static_cast<const uint8_t*>(tkv.ref.v);
+                CK(cudaMemcpy(static_cast<uint8_t*>(chain.k) + to * kv_row, sk + from * kv_row, kv_row,
+                              cudaMemcpyDeviceToDevice));
+                CK(cudaMemcpy(static_cast<uint8_t*>(chain.v) + to * kv_row, sv + from * kv_row, kv_row,
+                              cudaMemcpyDeviceToDevice));
+                if (fp8) {
+                  CK(cudaMemcpy(chain.ks + to * nkv, tkv.ref.ks + from * nkv, nkv * 4, cudaMemcpyDeviceToDevice));
+                  CK(cudaMemcpy(chain.vs + to * nkv, tkv.ref.vs + from * nkv, nkv * 4, cudaMemcpyDeviceToDevice));
+                }
+              }
+              qsa_selected_attention(ix, dsel + size_t(r) * keep, dq + r * row, chain, nh, nkv, hd, dg + r * row,
+                                     nh * hd, out_chain + r * row, 0, 1, params(base + tr.depth[r]), nullptr, 0, pt,
+                                     kQsaDecodeSplits, false, nullptr, {}, {}, np);
+            }
+            const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + " x " + std::to_string(hd) +
+                                    (fp8 ? " FP8" : " FP16") + ", " + std::to_string(np) + " part" +
+                                    (np > 1 ? "s" : "") + (split ? ", split-K" : ", one split");
+            expect("decode TC tree vs paths alone (" + tag + ")", down(out_tree, n), down(out_chain, n), 0);
+          }
+        free_kv(tkv.ref);
+        free_kv(chain);
+        for (float* b : {dq, dg, out_tree, out_chain, part}) CK(cudaFree(b));
+        CK(cudaFree(dsel));
+      }
+    CK(cudaFree(dtree));
+  }
+  CK(cudaFree(ones));
+}
+
 // Partial-group rollback/re-materialization across FP32, FP16, and FP8 group_keys + 2-stage chunked select (n > 16384
 // with cutoff ties) bit-identical to 1-stage select.
 void test_sparse_index_rollback_and_prec() {

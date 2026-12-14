@@ -1459,6 +1459,11 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       const size_t q_row = size_t(nh) * hd;
       const bool prefill_tc = wide && opts(L).attention != kAttnSplit;
       const int max_splits = prefill_tc ? 1 : kQsaDecodeSplits;
+      // Rounds and narrow passes on the tensor cores as a dense layer's (rows_mma, rows_attention=cores; its part
+      // count, rows_attention_parts, or qsa_decode_tc_parts's default of 3).
+      const int decode_tc = !prefill_tc && opts(L).rows_mma && opts(L).attention != kAttnPerHead
+                                ? (opts(L).rows_mma_parts ? opts(L).rows_mma_parts : -1)
+                                : 0;
       if (dense == 0 && qsa && !tree && s->qsa_stage_matches(a.kv)) {
         const int score_stride = s->cap / s->m->need.index_group + 1;
         const int slot = s->qsa_stage_slot();
@@ -1487,7 +1492,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
           qsa_selected_attention(ix, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
                                  a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, first, n, P, nullptr,
                                  st, rv.b.part, max_splits, prefill_tc, s->m->qsa_stage_map,
-                                 s->m->qsa_stage_kv[slot], ew);
+                                 s->m->qsa_stage_kv[slot], ew, decode_tc);
         }
         s->qsa_stage_after(st);
       } else {
@@ -1496,7 +1501,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                           s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
                           nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
                           rv.b.act + dense * q_row, R - dense, P, tree, st, s->index_tile, rv.b.part, max_splits,
-                          prefill_tc, s->index_select_scratch, qsa);
+                          prefill_tc, s->index_select_scratch, qsa, decode_tc);
       }
     }
     probe_stage(ps, "attn_o", st);

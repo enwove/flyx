@@ -1417,12 +1417,19 @@ void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache
 // positions sink <= p < q - exact_win.window read store-rounded values from group_to_slot/far (or on-the-fly fallback).
 // Which cells hold a position changes no bit of the output.  `part` (float32 split-K partials, `max_splits` at most)
 // takes the decode / narrow kernel's splits for FLYX_MAX_ROWS rows; prefill_tc: the wide prompt pass's tensor-core
-// kernel (no tree).
+// kernel (no tree).  decode_tc_parts: the decode / narrow kernel on the tensor cores (KernelOptions::rows_mma) where
+// qsa_decode_tc_parts takes the shape and exact_win.host_store is 0 (a rounded host store keeps the float32 kernel at
+// every row count, its on-the-fly rounding the float32 kernel's alone), q and p in that many binary16 parts:
+// 0 the float32 kernel, -1 the default (three parts, 33-bit precision), 1 to 3 that many (rows_attention_parts).
 void qsa_selected_attention(SparseIndex index, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
                             const float* gate, int gate_stride, float* out, int first, int n, const DevParams* p,
                             const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
                             bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
-                            QsaExactWindow exact_win = {});
+                            QsaExactWindow exact_win = {}, int decode_tc_parts = 0);
+// The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
+// qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
+// head, head dims other than 128 and 256).
+int qsa_decode_tc_parts(int decode_tc_parts, int nh, int nkv, int hd);
 // Stages 1-3 in tiles of `tile` rows.  With `cache` (a QSA layer's K/V in host memory): `kv` is the cache's cells,
 // each tile's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time, its groups found through cache->map
 // and cache->spill.
@@ -1430,7 +1437,7 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                        int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
-                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr);
+                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr, int decode_tc_parts = 0);
 // Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.

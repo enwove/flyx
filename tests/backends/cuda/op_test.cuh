@@ -398,6 +398,7 @@ void test_sparse_index_wide(bool fp8, bool rotary, bool yarn = false);
 void test_sparse_index_indirection();
 void test_sparse_index_prefill_tc();
 void test_sparse_index_rollback_and_prec();
+void test_qsa_decode_tc();
 void test_qsa_select();
 void test_qsa_score_tc_fp8();
 void test_qsa_score_vec();

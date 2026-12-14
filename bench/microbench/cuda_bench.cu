@@ -1923,12 +1923,16 @@ __global__ void k_fill_index_raw(float* raw, int raw_ring, int dim, uint32_t see
 }
 
 // cuda_bench qsa [ROWS...] [prec=fp32|fp16|fp8] [kv=fp16|fp8] [stages=1] [host=1] [slots=N]
-//   [store=exact|sym4|q4_0|k8v4|nvfp4] [nh=16] [nkv=2] [hd=256] [keep=512]:
-// QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.
+//   [store=exact|sym4|q4_0|k8v4|nvfp4] [nh=16] [nkv=2] [hd=256] [keep=512] [decode_tc=-1|0|1|2|3]:
+// QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.  decode_tc: a round's attention
+// (16 rows or fewer) as qsa_selected_attention's decode_tc_parts (-1, the default, the backend's under
+// rows_attention=mma: one binary16 part or three by the shape; 0 the float32 kernel; a rounded store always the float32
+// kernel).  stages=1 also times a round's attention alone on each: att (the float32 kernel), att_tc1 (one part),
+// att_tc3 (three parts).
 void bench_qsa(int argc, char** argv) {
   header();
   int nh = 16, nkv = 2, hd = 256, dim = 128, heads = 4, group = 4, keep = 2048 / group;
-  int prec = kIndexFp32, store = 0, slots_opt = 0;
+  int prec = kIndexFp32, store = 0, slots_opt = 0, decode_tc = -1;
   bool kv_fp8 = false, stages = false, use_host = false;
   std::vector<int> row_counts, ctxs;
   for (int i = 2; i < argc; ++i) {
@@ -1950,6 +1954,7 @@ void bench_qsa(int argc, char** argv) {
     else if (arg.rfind("nkv=", 0) == 0) nkv = std::atoi(arg.c_str() + 4);
     else if (arg.rfind("hd=", 0) == 0) hd = std::atoi(arg.c_str() + 3);
     else if (arg.rfind("keep=", 0) == 0) keep = std::atoi(arg.c_str() + 5);
+    else if (arg.rfind("decode_tc=", 0) == 0) decode_tc = std::atoi(arg.c_str() + 10);
     else if (arg.rfind("ctx=", 0) == 0) {
       size_t p = 4;
       while (p < arg.size()) {
@@ -1984,11 +1989,15 @@ void bench_qsa(int argc, char** argv) {
                            : prec == kIndexFp16 ? size_t(dim) * 2
                                                 : size_t(dim) + sizeof(float);
   const double index_bpt = double(grp_bytes) / double(group);
-  std::printf("QSA layer (%d x %d heads over %d, indexer %d x %d, groups of %d, top %d, kv=%s, index_prec=%s%s%s): "
-              "us a layer; a position keeps %.1f B (K/V %zu, group_keys %.2f)\n",
+  std::printf("QSA layer (%d x %d heads over %d, indexer %d x %d, groups of %d, top %d, kv=%s, index_prec=%s%s%s, "
+              "rounds' attention %s): us a layer; a position keeps %.1f B (K/V %zu, group_keys %.2f)\n",
               nh, hd, nkv, heads, dim, group, keep * group, kv_fp8 ? "fp8" : "fp16", pnames[prec],
-              use_host ? ", host=1, store=" : "", use_host ? snames[store] : "", double(kv_bytes) + index_bpt,
-              kv_bytes, index_bpt);
+              use_host ? ", host=1, store=" : "", use_host ? snames[store] : "",
+              qsa_decode_tc_parts(decode_tc, nh, nkv, hd) == 0 || store ? "float32"
+              : qsa_decode_tc_parts(decode_tc, nh, nkv, hd) == 1 ? "tensor cores, 1 part"
+              : qsa_decode_tc_parts(decode_tc, nh, nkv, hd) == 2 ? "tensor cores, 2 parts"
+                                                                 : "tensor cores, 3 parts",
+              double(kv_bytes) + index_bpt, kv_bytes, index_bpt);
   const int raw_ring = ((max_rows + 128 + group - 1) / group) * group;
   for (int ctx : ctxs) {
     const int max_groups = ctx / group + 2;
@@ -2119,7 +2128,8 @@ void bench_qsa(int argc, char** argv) {
                                     k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
                                     indexed_attention(ix, proj, cache, scores, stride, selected, q, kv, nh, nkv, hd,
                                                       gate, nh * hd, out, rows, P, nullptr, st, tile, part,
-                                                      kQsaDecodeSplits, prefill_tc, sel_scratch, qsa_ptr);
+                                                      kQsaDecodeSplits, prefill_tc, sel_scratch, qsa_ptr,
+                                                      prefill_tc ? 0 : decode_tc);
                                   },
                                   iters);
       std::printf(" rows %4d %10.1f us |", rows, us - fill);
@@ -2163,28 +2173,35 @@ void bench_qsa(int argc, char** argv) {
           ew.host_store = qsa_ptr->host_store;
           ew.round_fallback = rows > qsa_ptr->exact_window - ix.group + 1;
         }
-        const double a_us =
-            1e3 * time_ms(
-                      [&] {
-                        for (int f = 0; f < rows; f += tile) {
-                          const int n = std::min(tile, rows - f);
-                          if (!qsa_ptr) {
-                            qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
-                                                   nullptr, st, part, kQsaDecodeSplits, prefill_tc);
-                          } else {
-                            for (int at = 0; at < n; at += kQsaCacheTile) {
-                              const int m = std::min(kQsaCacheTile, n - at);
-                              const int* rsel = selected + size_t(at) * ix.keep;
-                              qsa_prepare(*qsa_ptr, rsel, f + at, m, rows, kv, P, nullptr, st);
-                              qsa_selected_attention(ix, rsel, q, kv, nh, nkv, hd, gate, nh * hd, out, f + at, m, P,
-                                                     nullptr, st, part, kQsaDecodeSplits, prefill_tc, qsa_ptr->map,
-                                                     qsa_ptr->spill, ew);
-                            }
-                          }
-                        }
-                      },
-                      iters);
-        std::printf(" [w=%.1f ss=%.1f (sc=%.1f sel=%.1f) att=%.1f] |", w_us, ss_us, sc_us, sel_us, a_us);
+        // The selected attention alone, a round's on the float32 kernel (tc_parts 0) or the tensor cores.
+        auto att_us = [&](int tc_parts) {
+          return 1e3 * time_ms(
+                           [&] {
+                             for (int f = 0; f < rows; f += tile) {
+                               const int n = std::min(tile, rows - f);
+                               if (!qsa_ptr) {
+                                 qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
+                                                        nullptr, st, part, kQsaDecodeSplits, prefill_tc, nullptr, {},
+                                                        {}, tc_parts);
+                               } else {
+                                 for (int at = 0; at < n; at += kQsaCacheTile) {
+                                   const int m = std::min(kQsaCacheTile, n - at);
+                                   const int* rsel = selected + size_t(at) * ix.keep;
+                                   qsa_prepare(*qsa_ptr, rsel, f + at, m, rows, kv, P, nullptr, st);
+                                   qsa_selected_attention(ix, rsel, q, kv, nh, nkv, hd, gate, nh * hd, out, f + at, m,
+                                                          P, nullptr, st, part, kQsaDecodeSplits, prefill_tc,
+                                                          qsa_ptr->map, qsa_ptr->spill, ew, tc_parts);
+                                 }
+                               }
+                             }
+                           },
+                           iters);
+        };
+        const double a_us = att_us(0);
+        std::printf(" [w=%.1f ss=%.1f (sc=%.1f sel=%.1f) att=%.1f", w_us, ss_us, sc_us, sel_us, a_us);
+        if (!prefill_tc && rows <= FLYX_MAX_ROWS && !ew.host_store && qsa_decode_tc_parts(1, nh, nkv, hd))
+          std::printf(" att_tc1=%.1f att_tc3=%.1f", att_us(1), att_us(3));
+        std::printf("] |");
       }
     }
     std::printf("\n");
