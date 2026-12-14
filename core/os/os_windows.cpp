@@ -414,9 +414,9 @@ bool DirectFile::read_pages_batch(const PageRead* reqs, size_t count, std::strin
       set_err(err, path_ + ": CreateEvent failed: " + last_error());
       return false;
     }
-    std::vector<OVERLAPPED> ovs(n);
-    std::vector<size_t> wants(n, 0);
-    std::vector<uint8_t> active(n, 0);
+    OVERLAPPED ovs[kMaxInFlight]{};
+    size_t wants[kMaxInFlight]{};
+    uint8_t active[kMaxInFlight]{};
     bool failed = false;
     std::string first_err;
 
@@ -633,8 +633,20 @@ bool MappedFile::read_direct(uint64_t offset, void* dst, size_t bytes) const {
 }
 
 bool MappedFile::read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const {
-  if (const DirectFile* df = ensure_direct()) return df->read_pages_batch(reqs, count);
-  if (count > 0 && !reqs) return false;
+  if (count == 0) return true;
+  if (!reqs) return false;
+  if (const DirectFile* df = ensure_direct()) {
+    const size_t align = df->alignment();
+    bool aligned = true;
+    for (size_t i = 0; i < count; ++i) {
+      if ((reqs[i].offset % align) != 0 || (reqs[i].bytes % align) != 0 ||
+          (reinterpret_cast<uintptr_t>(reqs[i].dst) % align) != 0) {
+        aligned = false;
+        break;
+      }
+    }
+    if (aligned) return df->read_pages_batch(reqs, count);
+  }
   for (size_t i = 0; i < count; ++i) {
     if (!reqs[i].dst || reqs[i].bytes == 0 || reqs[i].offset >= size_) return false;
     const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, size_ - reqs[i].offset));

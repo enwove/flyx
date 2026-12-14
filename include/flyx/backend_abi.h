@@ -150,7 +150,9 @@ extern "C" {
  * for the model, so a quote made before the open places the switch the open will. */
 /* ABI 120: flyx_resource_plan::device_budget_bytes (core's live VRAM ceiling for shared-pool retention) and
  * out_object_host_pageable (post-publish live host backing tier per object: 0 = pinned, 1 = pageable, 2 = none). */
-#define FLYX_BACKEND_ABI_VERSION 120u
+/* ABI 121: flyx_page_read and flyx_tensor_view::read_batch (optional aligned batch page reader so PackedRows issues
+ * overlapped concurrent page reads from a bounded worker pool instead of one OS thread per in-flight page). */
+#define FLYX_BACKEND_ABI_VERSION 121u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -266,6 +268,13 @@ static inline int32_t flyx_block_bytes(int32_t dtype) {
 FLYX_ABI_INLINE uint32_t flyx_encode_cap(int32_t cap) { return cap < 0 ? 0u : (uint32_t)cap + 1u; }
 FLYX_ABI_INLINE int32_t flyx_decode_cap(uint32_t value) { return value ? (int32_t)(value - 1u) : -1; }
 
+/* One aligned page read for flyx_tensor_view::read_batch (ABI 121). */
+typedef struct {
+  uint64_t offset;
+  void* dst;
+  size_t bytes;
+} flyx_page_read;
+
 /* A tensor of the model file (host memory, read-only). */
 typedef struct {
   const char* name;            /* the file's name for it, e.g. "target.L3.attn.q" */
@@ -278,6 +287,8 @@ typedef struct {
   const void* file;
   uint64_t file_offset;          /* base GGUF tensor offset in this shard, unadjusted for sliced views */
   int (*read_at)(const void* file, uint64_t offset, void* dst, size_t bytes);
+  /* Optional aligned batch reader (ABI 121): issues up to count concurrent page reads; NULL falls back to read_at. */
+  int (*read_batch)(const void* file, const flyx_page_read* reqs, size_t count);
 } flyx_tensor_view;
 
 /* ---- The model: weights, state, blocks ----------------------
