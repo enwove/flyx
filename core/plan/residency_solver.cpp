@@ -2367,6 +2367,7 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
       input.candidate_shapes.empty()
           ? default_candidate_shapes(input.shape.rows, input.min_shape_rows, input.max_shape_rows)
           : input.candidate_shapes;
+  const size_t offered = shapes.size();
   if (input.max_shape_rows > 0) {
     shapes.erase(std::remove_if(shapes.begin(), shapes.end(),
                                 [&](const HandPlanShape& sh) {
@@ -2381,7 +2382,9 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
   }
   if (shapes.empty()) {
     best.ok = false;
-    best.error = "solve_prefill_residency: no candidate shapes to evaluate";
+    best.error = offered > 0 ? "solve_prefill_residency: every candidate shape steps more than " +
+                                   std::to_string(input.max_shape_rows) + " rows at once, the most a step may take"
+                             : "solve_prefill_residency: no candidate shapes to evaluate";
     return best;
   }
 

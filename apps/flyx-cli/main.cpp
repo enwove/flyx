@@ -49,6 +49,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
+#include "core/plan/residency_solver.h"
 #include "core/session/session.h"
 #include "core/render/chat.h"
 #include "core/render/chat_json.h"
@@ -1103,12 +1104,26 @@ int cmd_solve_plan(const Args& a) {
                         (a.solve_order.empty() && a.solve_sub_rows > 0 && a.solve_sub_rows < pr);
     sh.order = is_lbl ? interfaces::ManifestOrder::layer_by_layer : interfaces::ManifestOrder::pass_by_pass;
     sh.sub_rows = is_lbl ? (a.solve_sub_rows > 0 ? a.solve_sub_rows : pr) : 0;
-    if (pr > sh.rows || sh.sub_rows > pr || (!is_lbl && a.solve_sub_rows > 0) ||
-        (preview.max_sub_rows > 0 && (is_lbl ? sh.sub_rows : pr) > preview.max_sub_rows)) {
+    if (a.solve_pass_rows == 0 && a.solve_sub_rows == 0) {
+      // --solve-order alone: the automatic search's widths in that order, not one step of every row (past the
+      // backend's widest pass on a long prompt, which left the solver nothing to evaluate).
+      const int narrowest = preview.max_sub_rows > 0 ? std::min(512, preview.max_sub_rows) : 512;
+      for (const plan::HandPlanShape& c : plan::default_candidate_shapes(sh.rows, narrowest, preview.max_sub_rows)) {
+        const int pass = c.pass_rows > 0 ? c.pass_rows : c.rows;
+        if (c.order == sh.order && (!is_lbl || pass <= c.sub_rows * 8)) preview.candidates.push_back(c);
+      }
+      if (preview.candidates.empty()) {  // none would leave the automatic search, of either order
+        std::fprintf(stderr, "error: no %s shape splits %d rows\n", is_lbl ? "layer-by-layer" : "pass-by-pass",
+                     sh.rows);
+        return 1;
+      }
+    } else if (pr > sh.rows || sh.sub_rows > pr || (!is_lbl && a.solve_sub_rows > 0) ||
+               (preview.max_sub_rows > 0 && (is_lbl ? sh.sub_rows : pr) > preview.max_sub_rows)) {
       std::fprintf(stderr, "error: incompatible solve-plan pass, order or sub-row constraints\n");
       return 1;
+    } else {
+      preview.candidates.push_back(sh);
     }
-    preview.candidates.push_back(sh);
   }
   const auto step = Generation::preview_prefill(*e, a.solve_rows, preview);
   const auto& solved = step.plan;
