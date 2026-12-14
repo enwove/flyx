@@ -3273,6 +3273,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       }
     }
     hand_placement = plan::hand_load_placement(check_m, wp, !default_resource_layers_.empty(), decode_off_gpu_keys_);
+    plan::PrefillBudgets hand_budgets;
+    if (!prefill_budgets(hand_plan_->shape, &hand_budgets, &why)) {
+      resource_plan_error_ = why;
+      if (err) *err = why;
+      return false;
+    }
     plan::WalkOptions detail;
     detail.detail = true;
     detail.vmm = resource_vmm_cost_;
@@ -3283,6 +3289,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     detail.include_workspace_in_arena = true;
     detail.include_lent_in_arena = true;
     detail.pack_resident_weights_in_pool = true;
+    detail.carried_prefill_bytes = hand_budgets.carried_prefill_bytes;
     const plan::WalkResult check_wr = plan::walk(check_m, wp, detail);
     if (!check_wr.valid) {
       why = std::string("hand plan walk failed: ") + (check_wr.error ? check_wr.error : "invalid manifest");
@@ -3290,9 +3297,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       if (err) *err = why;
       return false;
     }
-    plan::PrefillBudgets hand_budgets;
-    if (!prefill_budgets(hand_plan_->shape, &hand_budgets, &why) ||
-        !plan::check_hand_plan_fit(check_wr, check_m, hand_budgets, &why)) {
+    if (!plan::check_hand_plan_fit(check_wr, check_m, hand_budgets, &why)) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
@@ -4215,6 +4220,24 @@ bool Engine::publish_prefill_resource_plan_for_shape(
       wp.stage_ahead = any_streamed_pageable ? std::max(wp.stage_ahead, 2) : 0;
     }
   }
+  plan::PrefillBudgets hand_budgets;
+  bool have_hand_budgets = false;
+  if (hand_plan_) {
+    // The manual walk binds only inside the live budgets of its actual pass shape: a budget the backend
+    // refuses to quote (prefill_budgets false) is a refused publish, never an unchecked one.
+    plan::HandPlanShape budget_shape;
+    budget_shape.rows = request_rows > 0 ? request_rows : width;
+    budget_shape.pass_rows = width;
+    budget_shape.order = req.order;
+    budget_shape.sub_rows = req.sub_rows;
+    std::string why;
+    if (!prefill_budgets(budget_shape, &hand_budgets, &why)) {
+      resource_plan_error_ = why;
+      if (err) *err = why;
+      return false;
+    }
+    have_hand_budgets = true;
+  }
   plan::WalkOptions wopt;
   if (hand_plan_) {
     // The pass contract every unified prefill bind walks under (pack resident weights in the pool): the walk
@@ -4225,6 +4248,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(
     contract.vmm = resource_vmm_cost_;
     contract.held_granule_bytes = vmm_gran > 0 ? vmm_gran : (2ull << 20);
     contract.include_lent_in_arena = true;
+    contract.carried_prefill_bytes = hand_budgets.carried_prefill_bytes;
     wopt = plan::pass_walk_options(contract);
   } else {
     wopt.vmm = resource_vmm_cost_;
@@ -4239,18 +4263,9 @@ bool Engine::publish_prefill_resource_plan_for_shape(
     if (err) *err = std::string("prefill resource walk failed: ") + resource_plan_error_;
     return false;
   }
-  if (hand_plan_) {
-    // The manual walk binds only inside the live budgets of its actual pass shape: a budget the backend
-    // refuses to quote (prefill_budgets false) is a refused publish, never an unchecked one.
-    plan::HandPlanShape budget_shape;
-    budget_shape.rows = request_rows > 0 ? request_rows : width;
-    budget_shape.pass_rows = width;
-    budget_shape.order = req.order;
-    budget_shape.sub_rows = req.sub_rows;
-    plan::PrefillBudgets budgets;
+  if (have_hand_budgets) {
     std::string why;
-    if (!prefill_budgets(budget_shape, &budgets, &why) ||
-        !plan::check_hand_plan_fit(wr, manifest, budgets, &why)) {
+    if (!plan::check_hand_plan_fit(wr, manifest, hand_budgets, &why)) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
@@ -4260,6 +4275,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(
   arena_opt.object_kind_mask = resource_active_classes_mask_;
   arena_opt.include_workspace = true;
   arena_opt.include_lent = true;
+  arena_opt.carried_prefill_bytes = wopt.carried_prefill_bytes;
   const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
   std::string arena_why;
   if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
@@ -4435,6 +4451,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
                 double(pending.device) / double(1ull << 20), double(pad) / double(1ull << 20));
   }
 
+  uint64_t carried_in_arena_bytes = 0;
   if (shape.rows > 0 && (api_->prefill_carried_workspace || api_->prefill_workspace) && model_) {
     const int pass_rows =
         (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;
@@ -4477,7 +4494,15 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     const std::tuple<int, int, int> plan_key{pass_rows, int(ord), eff_sub_rows};
     const bool already_lowered =
         fits_perm || (unified_prefill_plans_.find(plan_key) != unified_prefill_plans_.end());
-    if (already_lowered) {
+    // When the paged runtime owns prefill workspace in the streaming arena (ABI 123), wide temporary prefill plans
+    // carve their carried row buffers directly from stream_arena [0, carried_prefill_bytes) — 0 bytes allocated
+    // outside DevicePool and no kPrefillRemapPad tax.
+    const bool carried_in_arena = flyx_backend_has_resource_plan(api_) && api_->prefill_carried_workspace != nullptr &&
+                                  (resource_active_classes_mask_ & plan::kWorkspaceClassBit) != 0u && !fits_perm;
+    if (carried_in_arena) {
+      in.pending_prefill_carried_device_bytes = 0;
+      carried_in_arena_bytes = ws_bytes;
+    } else if (already_lowered) {
       // The carried workspace for this exact prefill shape is already live in VRAM (already deducted from mi.free);
       // do not subtract its quote a second time on subsequent passes of a multi-pass prefill.
       in.pending_prefill_carried_device_bytes = 0;
@@ -4518,6 +4543,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   }
   *out = plan::compute_prefill_budgets(in);
   out->pinned_bytes = plan::pinned_budget_limit(out->pinned_bytes, explicit_pinned_mb(opt_));
+  out->carried_prefill_bytes = carried_in_arena_bytes;
   return true;
 }
 
@@ -4923,7 +4949,7 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
                                                                    : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
     prog.sub_rows = sub_rows > 0 ? sub_rows : (order == interfaces::PrefillOrder::layer_by_layer ? width : 0);
     uint64_t ws_q = 0, cpr = 0;
-    const auto qfn = api_->prefill_carried_workspace ? api_->prefill_carried_workspace : api_->prefill_workspace;
+    const auto qfn = api_->prefill_workspace ? api_->prefill_workspace : api_->prefill_carried_workspace;
     if (qfn(bm_, &prog, &ws_q, &cpr) == 0) unified_prefill_plan_ws_bytes_ = ws_q;
   }
   return lowered;

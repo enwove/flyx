@@ -1632,6 +1632,14 @@ int prefill_workspace_quote(flyx_bmodel* m, const flyx_program* prog, bool assum
   try {
     LayerMajor lm;
     if (const int rc = explicit_prefill_layout(m, *prog, &lm); rc != 0) return rc;
+    // When the active prefill PagedRuntime reserves carried prefill buffers inside stream_arena [0, carried),
+    // lower_prefill allocates 0 bytes outside DevicePool (prefill_workspace returns *bytes = 0 while
+    // prefill_carried_workspace still reports the real carried size so core can size the arena prefix).
+    if (!assume_ws_in_arena && m->paged && m->paged->owns_carried_prefill_in_arena(prog->max_rows, lm.sub_rows)) {
+      (void)prefill_carried_bytes(m, prog->max_rows, lm, carried_bytes_per_row);
+      *bytes = 0;
+      return 0;
+    }
     // When the active prefill PagedRuntime places per-step workspace inside the streaming arena, that arena
     // already holds carve_prefill_workspace; lower_prefill only allocates the carried buffers.
     const bool ws_in_arena =

@@ -62,6 +62,9 @@ struct StreamArenaOptions {
   // legacy VMM granule stats that never change arena_bytes or peak_*_bytes.
   bool optimize_wb_overlap = true;
   bool compute_legacy_vmm = true;
+  // Optional carried prefill row-buffer prefix [0, align_up(carried_prefill_bytes, alignment_bytes)) reserved at the
+  // base of the streaming arena so wide prefills allocate 0 bytes outside DevicePool.
+  uint64_t carried_prefill_bytes = 0;
 };
 
 // One live span of a streamed piece (object, slice, piece_offset, bytes) inside the streaming arena.
@@ -94,6 +97,7 @@ struct CoalescedCopy {
 
 struct StreamArenaPlan {
   uint64_t arena_bytes = 0;           // total pre-mapped transient arena size (aligned up to alignment_bytes)
+  uint64_t carried_prefill_bytes = 0; // reserved [0, carried_prefill_bytes) prefix for carried prefill buffers
   uint64_t peak_streamed_bytes = 0;   // streamed-only lower bound: max_s (streamed_bytes + prefetch_bytes)
   int peak_streamed_step = -1;
   uint64_t peak_transient_bytes = 0;  // combined lower bound: max_s (streamed + prefetch + workspace_in_arena)

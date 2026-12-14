@@ -123,9 +123,10 @@ bool check_hand_plan_shape(const HandPlan& plan, const interfaces::ManifestReque
 
 // Real load-time memory budgets for the prefill pass (0 = unchecked).
 struct PrefillBudgets {
-  uint64_t device_bytes = 0;  // held VRAM limit (resident + lent + stream_arena + workspace)
-  uint64_t pinned_bytes = 0;  // live pinned host limit (non-weight pinned + pinned weights + staging ring)
-  uint64_t ram_bytes = 0;     // available private host RAM (pinned peak + private pageable weights)
+  uint64_t device_bytes = 0;           // held VRAM limit (resident + lent + stream_arena + workspace)
+  uint64_t pinned_bytes = 0;           // live pinned host limit (non-weight pinned + pinned weights + staging ring)
+  uint64_t ram_bytes = 0;              // available private host RAM (pinned peak + private pageable weights)
+  uint64_t carried_prefill_bytes = 0;  // carried prefill row buffers reserved inside stream_arena [0, carried)
 };
 
 // Runtime state inputs to compute_prefill_budgets (the single source of truth shared by load fit and solver).

@@ -637,17 +637,9 @@ void PagedRuntime::place_first_pack_in_pool(const std::vector<std::pair<int, siz
   const size_t gran = dev_pool_.granule();
   const size_t target = vmm::round_up(end, gran);
   if (table_.stream_arena_mapped_bytes() == 0) {
-    // Nothing mapped yet: reserve VA for the phase-2 plan's arena on top of these slots (and the device cap, as
-    // ensure_stream_arena pads a relocation), so a first prefill growing the pool maps in place instead of moving it.
-    const size_t cap = dev_pool_.cap_bytes();
-    const size_t cap_hint = (cap < std::numeric_limits<size_t>::max()) ? cap : size_t(0);
-    const size_t pad = std::min<size_t>(std::max<size_t>(target / 4u, size_t(64) << 20), size_t(4) << 30);
-    table_.reserve_stream_arena_va(std::max({target + load_arena_bytes_, target + pad, cap_hint}));
+    table_.reserve_stream_arena_va(target + load_arena_bytes_);
   }
-  const uintptr_t va_before = uintptr_t(table_.stream_arena_ptr());
-  const size_t mapped_before = table_.stream_arena_mapped_bytes();
   table_.ensure_stream_arena(target, &load_vmm_stats_);
-  rebase_single_copy_pool_validity(va_before, mapped_before);
   note_backing_change();
   std::vector<int> bound;
   try {
@@ -667,24 +659,6 @@ void PagedRuntime::place_first_pack_in_pool(const std::vector<std::pair<int, siz
     first_pack_pool_tids_.insert(sp.object);
     // No stale validity (a slot is valid only once its packer marks it).
     erase_pool_valid_tid(sp.object);
-  }
-}
-
-void PagedRuntime::rebase_single_copy_pool_validity(uintptr_t old_va, size_t preserved_bytes) noexcept {
-  const uintptr_t cur_va = uintptr_t(table_.stream_arena_ptr());
-  if (old_va == 0 || cur_va == 0 || cur_va == old_va || pool_valid_va_base_ != old_va) return;
-  std::vector<PoolSlot> kept;
-  for (const auto& [tid, slot] : pool_valid_contents_) {
-    if (slot.offset + slot.bytes > preserved_bytes) continue;
-    const ObjectRecord& rec = table_.get(tid);
-    if (!is_weight_class(rec.kind) || rec.has_host_copy() || rec.external_host) continue;
-    kept.push_back(slot);
-  }
-  clear_pool_valid_contents();
-  pool_valid_va_base_ = cur_va;
-  for (const PoolSlot& s : kept) {
-    pool_valid_contents_[s.tid] = s;
-    pool_valid_spans_[s.offset] = s;
   }
 }
 
@@ -1021,6 +995,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     decode_pool_end_bytes_ = 0;
     prefill_pool_end_bytes_ = 0;
     prefill_arena_end_bytes_ = 0;
+    carried_prefill_bytes_ = 0;
     pool_valid_va_base_ = 0;
     clear_pool_valid_contents();
     runtime_populated_.clear();
@@ -1300,7 +1275,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   };
 
   // Phase 3: validate and translate every piece into next_lists before swapping lists_.
-  size_t active_arena_end = 0;
+  const size_t carried_bytes = (plan->phase == 0u) ? size_t(plan->carried_prefill_bytes) : 0;
+  if (carried_bytes > plan->stream_arena_bytes) {
+    throw std::out_of_range("paged PagedRuntime::load_plan: carried_prefill_bytes (" + std::to_string(carried_bytes) +
+                            ") exceeds stream_arena_bytes (" + std::to_string(plan->stream_arena_bytes) + ")");
+  }
+  size_t active_arena_end = carried_bytes;
   auto translate = [&](const flyx_res_piece& fp, bool is_pull, bool is_device_lifecycle) -> StepPiece {
     if (fp.object < 0 || size_t(fp.object) >= next_manifest_to_table.size() ||
         next_manifest_to_table[size_t(fp.object)] < 0) {
@@ -1328,6 +1308,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         if (plan->phase == 1u) {
           throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan uses streaming-arena offset on '" +
                                       rec.name + "' (captured CUDA graphs hold fixed pointers)");
+        }
+        if (sp.arena_offset < carried_bytes) {
+          throw std::out_of_range("paged PagedRuntime::load_plan: piece arena offset (" +
+                                  std::to_string(sp.arena_offset) + ") overlaps carried_prefill_bytes (" +
+                                  std::to_string(carried_bytes) + ") for " + rec.name);
         }
         if (sp.arena_offset > plan->stream_arena_bytes || sp.bytes > plan->stream_arena_bytes - sp.arena_offset) {
           throw std::out_of_range("paged PagedRuntime::load_plan: piece arena range [" +
@@ -1384,6 +1369,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       if (plan->phase == 1u) {
         throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan places workspace in streaming arena "
                                     "(captured CUDA graphs hold fixed pointers)");
+      }
+      if (e.workspace_arena_offset < carried_bytes) {
+        throw std::out_of_range("paged PagedRuntime::load_plan: step " + std::to_string(i) +
+                                " workspace arena offset (" + std::to_string(e.workspace_arena_offset) +
+                                ") overlaps carried_prefill_bytes (" + std::to_string(carried_bytes) + " B)");
       }
       if (e.workspace_arena_offset > plan->stream_arena_bytes ||
           e.workspace_bytes > plan->stream_arena_bytes - e.workspace_arena_offset) {
@@ -2660,11 +2650,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         table_.unmap_stream_arena_tail(0, &load_vmm_stats_);
         arena_mapped_floor = std::min(arena_mapped_floor, table_.stream_arena_mapped_bytes());
       } else if (simulate_pools && arena_mapped_target > prev_arena_mapped) {
-        const uintptr_t va_before_grow = uintptr_t(table_.stream_arena_ptr());
         table_.ensure_stream_arena(arena_mapped_target, &load_vmm_stats_);
-        // A grow past the reserved VA moves the arena to a new VA with every mapped granule in its place: a slot that
-        // stays where it was and holds a weight's only copy is still valid there.
-        rebase_single_copy_pool_validity(va_before_grow, prev_arena_mapped);
       } else if (simulate_pools && arena_mapped_target < prev_arena_mapped && !run_inplace_pool_ops) {
         table_.unmap_stream_arena_tail(arena_mapped_target, &load_vmm_stats_);
         arena_mapped_floor = std::min(arena_mapped_floor, table_.stream_arena_mapped_bytes());
@@ -3181,10 +3167,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         if (table_.stream_arena_mapped_bytes() > prev_arena_mapped) {
           table_.unmap_stream_arena_tail(prev_arena_mapped);
         } else if (table_.stream_arena_mapped_bytes() < prev_arena_mapped) {
-          const uintptr_t va_before_regrow = uintptr_t(table_.stream_arena_ptr());
-          const size_t mapped_before_regrow = table_.stream_arena_mapped_bytes();
           table_.ensure_stream_arena(prev_arena_mapped, nullptr);
-          rebase_single_copy_pool_validity(va_before_regrow, mapped_before_regrow);
         }
       } catch (...) {
       }
@@ -3229,6 +3212,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   workspace_in_arena_ =
       (!is_load_va_phase && ws_active && saw_ws_in_arena && !saw_ws_outside_arena && workspace_id_ >= 0 &&
        needed_arena_bytes > 0);
+  carried_prefill_bytes_ = (!is_load_va_phase && plan->phase == 0u) ? carried_bytes : 0;
   has_plan_ = true;
   active_session_ = plan->session_id;
   if (!keep_resident_holds) {
@@ -3372,11 +3356,20 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   const bool rows_paged = (active_classes_mask_ & object_class_bit(ObjectClass::row_result)) != 0u;
   const bool keep_warm_in_prefill = rows_paged || (ws_active && next_shared_pool_enabled);
   if (simulate_pools) {
-    if (peak_dev_bytes > dev_pool_.created_bytes()) {
-      dev_pool_.prewarm(peak_dev_bytes);
-    } else if (dev_pool_.created_bytes() > peak_dev_bytes && (plan->phase != 0u || !keep_warm_in_prefill)) {
-      const size_t lent = dev_pool_.lent_bytes();
-      dev_pool_.trim(peak_dev_bytes > lent ? (peak_dev_bytes - lent) : 0);
+    // External PoolVmmBuf borrowers (e.g. session Strata scratch / SparseKvFetcher / qsa_stage) hold handles from
+    // dev_pool_ outside ObjectTable's mapped total; add them to the pool prewarm/trim target without changing
+    // plan-only peak_dev_bytes.
+    const size_t lent_now = dev_pool_.lent_bytes();
+    const size_t table_dev_now = table_.total_mapped_device_bytes();
+    const size_t ext_dev_lent = lent_now > table_dev_now ? (lent_now - table_dev_now) : 0;
+    const size_t total_dev_target =
+        peak_dev_bytes > std::numeric_limits<size_t>::max() - ext_dev_lent
+            ? std::numeric_limits<size_t>::max()
+            : (peak_dev_bytes + ext_dev_lent);
+    if (total_dev_target > dev_pool_.created_bytes()) {
+      dev_pool_.prewarm(total_dev_target);
+    } else if (dev_pool_.created_bytes() > total_dev_target && (plan->phase != 0u || !keep_warm_in_prefill)) {
+      dev_pool_.trim(total_dev_target > lent_now ? (total_dev_target - lent_now) : 0);
     }
     const size_t host_cap = host_pool_.cap_bytes();
     const size_t host_pool_cap_after_stage =

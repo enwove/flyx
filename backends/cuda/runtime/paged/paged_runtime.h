@@ -170,8 +170,15 @@ class PagedRuntime {
   int plan_sub_rows() const { return plan_sub_rows_; }
   int plan_order() const { return plan_order_; }
   bool workspace_in_arena() const { return workspace_in_arena_; }
+  size_t carried_prefill_bytes() const { return carried_prefill_bytes_; }
   bool owns_prefill_workspace_in_arena(int rows, int sub_rows) const {
     if (!has_plan_ || plan_phase_ != 0u || !workspace_in_arena_ || rows != plan_rows_) return false;
+    const int eff_sub = (sub_rows > 0 && sub_rows < rows) ? sub_rows : rows;
+    const int plan_eff_sub = (plan_sub_rows_ > 0 && plan_sub_rows_ < plan_rows_) ? plan_sub_rows_ : plan_rows_;
+    return eff_sub == plan_eff_sub;
+  }
+  bool owns_carried_prefill_in_arena(int rows, int sub_rows) const {
+    if (!has_plan_ || plan_phase_ != 0u || carried_prefill_bytes_ == 0 || rows != plan_rows_) return false;
     const int eff_sub = (sub_rows > 0 && sub_rows < rows) ? sub_rows : rows;
     const int plan_eff_sub = (plan_sub_rows_ > 0 && plan_sub_rows_ < plan_rows_) ? plan_sub_rows_ : plan_rows_;
     return eff_sub == plan_eff_sub;
@@ -219,10 +226,6 @@ class PagedRuntime {
   void trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* stats = nullptr) noexcept;
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
-  // The streaming arena moved to a new VA with its first `preserved_bytes` mapped to the same handles in the same order
-  // (ObjectTable::ensure_stream_arena): a weight whose only copy is a valid pool slot inside them keeps that validity
-  // at the new base (its bytes did not move); every other entry is dropped, as a VA change always dropped it.
-  void rebase_single_copy_pool_validity(uintptr_t old_va, size_t preserved_bytes) noexcept;
   // Pool contents past `mapped_bytes` were unmapped: no entry there is valid any more.
   void drop_pool_validity_past(size_t mapped_bytes) noexcept;
   void build_decode_pool_layout(const std::vector<StepPiece>& specs,
@@ -285,6 +288,7 @@ class PagedRuntime {
   size_t decode_pool_end_bytes_ = 0;
   size_t prefill_pool_end_bytes_ = 0;                       // high-water end of [0, prefill_pool_end) touched by prefill
   size_t prefill_arena_end_bytes_ = 0;                      // streaming arena end [0, needed_arena_bytes) clobbered by prefill
+  size_t carried_prefill_bytes_ = 0;                        // [0, carried_prefill_bytes_) reserved inside stream_arena for carried prefill bufs
   uintptr_t pool_valid_va_base_ = 0;
   std::unordered_map<int, PoolSlot> pool_valid_contents_;   // pool-resident objects whose GPU bytes are currently valid
   std::map<size_t, PoolSlot> pool_valid_spans_;             // pairwise-disjoint offset index for pool_valid_contents_

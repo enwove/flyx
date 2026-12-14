@@ -161,7 +161,10 @@ extern "C" {
  * backend any more); flyx_program::stop_mode (flyx_stop_mode, in place of earlier_checkpoints): how an adaptive round
  * stops, the drafter's word, and a parallel block drafter's first checkpoint may be 0 (a round that verifies none of
  * its drafts). */
-#define FLYX_BACKEND_ABI_VERSION 122u
+/* ABI 123: flyx_resource_plan::carried_prefill_bytes (appended): optional [0, carried_prefill_bytes) prefix reserved
+ * inside the pre-mapped streaming arena for a prefill pass's carried row buffers so wide prefills allocate 0 bytes
+ * outside DevicePool and never chop high-zone pool weights at phase=0. */
+#define FLYX_BACKEND_ABI_VERSION 123u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2383,6 +2386,7 @@ typedef struct {
   uint32_t pad_abi120;
   uint64_t device_budget_bytes;       /* ABI 120: 0 = unspecified; >0 = core's live device VRAM ceiling for this publication */
   uint8_t* out_object_host_pageable;  /* ABI 120: optional (length n_objects); post-publish live host backing tier: 0 = pinned, 1 = pageable, 2 = no host backing */
+  uint64_t carried_prefill_bytes;     /* ABI 123: optional [0, carried_prefill_bytes) streaming-arena prefix reserved for carried prefill row buffers (phase 0 only) */
 } flyx_resource_plan;
 
 /* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */

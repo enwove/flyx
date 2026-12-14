@@ -2044,6 +2044,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   wopt.pack_resident_weights_in_pool = input.pack_resident_weights_in_pool;
   wopt.held_granule_bytes = input.held_granule_bytes;
   wopt.stage_bw_bytes_per_ms = input.speeds.stage_bytes_per_ms;
+  wopt.carried_prefill_bytes = input.budgets.carried_prefill_bytes;
 
   // Apply the same memory contract to every pass, including a narrower tail.
   CandidatePricer pricer;
@@ -2058,11 +2059,13 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     if (!input.must_be_resident.empty() && input.must_be_resident[size_t(o.id)] && is_weight_object_kind(o.kind))
       permanent += o.bytes;
   for (int k = 0; k < (pricing ? pricing->passes() : 1); ++k) {
-    const auto budget = pricing ? pricing->budgets(k).device_bytes : input.budgets.device_bytes;
+    const auto pass_b = pricing ? pricing->budgets(k) : input.budgets;
+    const auto budget = pass_b.device_bytes;
     if (!budget) continue;
     const auto& pass = pricing ? *pricing->manifest(k) : m;
     for (const auto& step : pass.steps) {
-      const uint64_t room = budget - std::min(budget, step.workspace_bytes());
+      const uint64_t step_ws = step.workspace_bytes() + pass_b.carried_prefill_bytes;
+      const uint64_t room = budget - std::min(budget, step_ws);
       pricer.resident_limit = std::min(pricer.resident_limit, room);
       uint64_t active = 0;
       for (const auto& u : step.uses) {

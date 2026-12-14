@@ -622,7 +622,17 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       m->prefill_owner = nullptr;
     }
     CK(cudaStreamWaitEvent(s->st, m->prefill_ev, 0));
-    if (!p->owned_prefill_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
+    if (p->owned_prefill_in_pool) {
+      if (!m->paged || !m->paged->owns_carried_prefill_in_arena(p->max_rows, p->owned_layer_major.sub_rows) ||
+          p->owned_prefill_alloc != m->paged->objects().stream_arena_ptr() ||
+          p->owned_prefill_pool_bytes > m->paged->carried_prefill_bytes() ||
+          m->paged->objects().stream_arena_mapped_bytes() < p->owned_prefill_pool_bytes) {
+        return fail("prefill_ex: pool-backed carried prefill plan does not match active phase-0 streaming arena");
+      }
+      if (p->owned_prefill_pool_bytes > 0) {
+        CK(cudaMemsetAsync(p->owned_prefill_alloc, 0, p->owned_prefill_pool_bytes, s->st));
+      }
+    } else if (!p->owned_prefill_alloc && m->prefill_dirty && m->prefill_zero_ptr && m->prefill_zero_bytes > 0) {
       CK(cudaMemsetAsync(m->prefill_zero_ptr, 0, m->prefill_zero_bytes, s->st));
       m->prefill_dirty = false;
     }

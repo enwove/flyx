@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/working_set.h"
 
@@ -570,9 +571,11 @@ struct PagedWeightsState {
   // update_paged_gather_flags has priced the layers for a decode plan: their paged_gather_r1/multi flags are the
   // decision a later session's reserve takes (max_paged_gather_rows), not the measured rates again.
   bool gather_flags_published = false;
-  // Decode rounds' staging of routed pageable expert groups (pageable_stage.h): sized by the decode publish that
-  // binds them (hold_pageable_stage) and given back before every executable publish (release_pageable_stage), so it is
-  // held only while a plan that priced it is bound.  flyx_bmodel::pageable_stage_bytes mirrors its size.
+  // Decode rounds' staging of routed pageable expert groups (pageable_stage.h): backed by PagedRuntime's single
+  // DevicePool (pageable_decode_vmm) when VMM is active so granules recycle with zero driver alloc churn, falling
+  // back to device_malloc (pageable_decode_raw) otherwise.
+  PoolVmmBuf pageable_decode_vmm;
+  void* pageable_decode_raw = nullptr;
   uint8_t* pageable_decode_buf = nullptr;
   size_t pageable_decode_buf_bytes = 0;
   size_t pageable_stage_planned = 0;  // what the bound plan's rounds take: take_pageable_stage holds it
@@ -645,11 +648,13 @@ struct PagedWeightsState {
       pool->clear_planes();
       if (owner_model->cpu_execution) owner_model->cpu_execution->stop();
     }
-    if (pageable_decode_buf) {
-      (void)cudaFree(pageable_decode_buf);
-      pageable_decode_buf = nullptr;
-      pageable_decode_buf_bytes = 0;
+    pageable_decode_vmm.release();
+    if (pageable_decode_raw) {
+      (void)cudaFree(pageable_decode_raw);
+      pageable_decode_raw = nullptr;
     }
+    pageable_decode_buf = nullptr;
+    pageable_decode_buf_bytes = 0;
     if (copy_stream) {
       (void)cudaStreamSynchronize(copy_stream);
       (void)cudaStreamDestroy(copy_stream);
@@ -680,18 +685,26 @@ namespace {
 // The old buffer goes first, so a refused allocation leaves none (a round then grows it again or fails as before).
 void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes) {
   if (st.pageable_decode_buf_bytes == bytes && (bytes == 0 || st.pageable_decode_buf)) return;
-  if (st.pageable_decode_buf) {
-    CK(cudaFree(st.pageable_decode_buf));
-    st.pageable_decode_buf = nullptr;
+  st.pageable_decode_vmm.release();
+  if (st.pageable_decode_raw) {
+    CK(cudaFree(st.pageable_decode_raw));
+    st.pageable_decode_raw = nullptr;
   }
+  st.pageable_decode_buf = nullptr;
   st.pageable_decode_buf_bytes = 0;
   m->pageable_stage_bytes.store(0, std::memory_order_relaxed);
   if (bytes == 0) return;
-  // device_malloc: never past the free memory less its floor (on Windows the driver would place it in host memory),
-  // a refusal throws OutOfDeviceMemory like any other device allocation the plan did not fit.
-  st.pageable_decode_buf = static_cast<uint8_t*>(device_malloc(bytes));
-  st.pageable_decode_buf_bytes = bytes;
-  m->pageable_stage_bytes.store(bytes, std::memory_order_relaxed);
+  if (m->paged && vmm_supported()) {
+    st.pageable_decode_vmm.allocate(&m->paged->device_pool(), bytes);
+    st.pageable_decode_buf = st.pageable_decode_vmm.bytes_ptr();
+    st.pageable_decode_buf_bytes = bytes;
+    // Accounted inside m->paged_dev_bytes via PagePool; keep pageable_stage_bytes at 0 to avoid double-counting.
+  } else {
+    st.pageable_decode_raw = device_malloc(bytes);
+    st.pageable_decode_buf = static_cast<uint8_t*>(st.pageable_decode_raw);
+    st.pageable_decode_buf_bytes = bytes;
+    m->pageable_stage_bytes.store(bytes, std::memory_order_relaxed);
+  }
 }
 
 void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) {

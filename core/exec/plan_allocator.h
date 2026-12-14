@@ -191,6 +191,7 @@ class PlanAllocator {
     uint64_t vmm_map_bits = 0;
     uint64_t vmm_unmap_bits = 0;
     uint64_t vmm_access_bits = 0;
+    uint64_t carried_prefill_bytes = 0;
     uint64_t inputs_version = 0;
     bool operator==(const CompileKey&) const = default;
   };
@@ -218,13 +219,14 @@ class PlanAllocator {
   static constexpr int64_t kAnyPos = std::numeric_limits<int64_t>::min();
 
   CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
-                      const interfaces::ManifestRequest& mr) const;
+                      const interfaces::ManifestRequest& mr, uint64_t carried_prefill_bytes = 0) const;
   bool matches_active(const CompileKey& k) const;
   void mark_inputs_changed() { ++inputs_version_; }
   // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
   static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
                                 const plan::WalkResult& peaks, PreparedExecution* out,
-                                uint64_t* out_device_budget = nullptr);
+                                uint64_t* out_device_budget = nullptr,
+                                const std::optional<plan::PrefillBudgets>* prefetched = nullptr);
 
   std::unordered_map<CompileKey, CompiledEntry, CompileKeyHash> cache_;
   // make_key's geometry identities (make_key is const; the interner only memoizes).

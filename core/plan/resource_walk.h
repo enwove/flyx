@@ -160,6 +160,9 @@ struct WalkOptions {
   // 27,700,000 B/ms = 27.7 GB/s measured on the home DDR5-6000 box). 0 = stage time unpriced; < 0 refused.
   // Callers pass a load-time measurement or per-machine table entry, never a hard-coded constant in core.
   double stage_bw_bytes_per_ms = 0.0;
+  // Carried prefill row buffers packed at [0, align_up(carried_prefill_bytes, 256)) inside the pre-mapped streaming
+  // arena (0 for decode plans or backends that keep carried prefill outside DevicePool).
+  uint64_t carried_prefill_bytes = 0;
 };
 
 struct WalkResult {
@@ -177,7 +180,8 @@ struct WalkResult {
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
-  uint64_t stream_arena_bytes = 0;         // pre-mapped transient arena size (streamed + workspace when packed)
+  uint64_t stream_arena_bytes = 0;         // pre-mapped transient arena size (carried + streamed + workspace when packed)
+  uint64_t carried_prefill_bytes = 0;      // reserved [0, carried_prefill_bytes) prefix in stream_arena_bytes
   uint64_t peak_streamed_bytes = 0;        // streamed-only lower bound: max_s (streamed_bytes + prefetch_bytes)
   uint64_t peak_transient_bytes = 0;       // combined transient lower bound: max_s (streamed + prefetch + workspace_in_arena)
   uint64_t arena_packing_waste_bytes = 0;  // stream_arena_bytes - peak_transient_bytes

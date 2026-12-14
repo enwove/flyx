@@ -1960,12 +1960,21 @@ void ObjectTable::ensure_stream_arena_audit() {
 void ObjectTable::reserve_stream_arena_va(size_t va_bytes) {
   if (va_bytes == 0) return;
   const size_t gran = device_pool_.granule();
-  const size_t rounded = vmm::round_up(va_bytes, gran);
+  size_t fr = 0, tot = 0;
+  if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+    (void)cudaGetLastError();
+    tot = 0;
+  }
+  const size_t cap = device_pool_.cap_bytes();
+  const size_t cap_hint = (cap < std::numeric_limits<size_t>::max()) ? cap : size_t(0);
+  // Virtual address space costs zero physical VRAM; reserving at least the full device VRAM once fixes the
+  // DevicePool base VA permanently so pools grow/shrink in place without ever relocating live pointers.
+  const size_t rounded = vmm::round_up(std::max<size_t>({va_bytes, cap_hint, tot, size_t(4) << 30}), gran);
   if (rounded <= stream_arena_va_bytes_) return;
   if (stream_arena_mapped_bytes_ > 0) {
-    throw std::logic_error(
-        "paged ObjectTable::reserve_stream_arena_va: streaming arena already has mapped pages (use "
-        "ensure_stream_arena between passes to grow)");
+    throw std::out_of_range(
+        "paged ObjectTable::reserve_stream_arena_va: DevicePool VA is fixed once mapped (" +
+        std::to_string(stream_arena_va_bytes_) + " B < requested " + std::to_string(rounded) + " B)");
   }
   if (stream_arena_va_ && stream_arena_va_bytes_ > 0) {
     vmm::driver().free_va(stream_arena_va_, stream_arena_va_bytes_);
@@ -1982,127 +1991,56 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
   ensure_stream_arena_audit();
   if (target <= stream_arena_mapped_bytes_) return;  // already mapped large enough: 0 VMM calls
 
+  if (!stream_arena_va_) {
+    reserve_stream_arena_va(target);
+  }
+  if (target > stream_arena_va_bytes_) {
+    throw std::out_of_range("paged ObjectTable::ensure_stream_arena: requested " + std::to_string(target) +
+                            " B exceeds fixed DevicePool VA reservation (" + std::to_string(stream_arena_va_bytes_) +
+                            " B)");
+  }
+
   const size_t cur_g = stream_arena_mapped_bytes_ / gran;
   const size_t target_g = target / gran;
   const size_t need = target_g - cur_g;
   const auto& api = vmm::driver();
   const int dev = device_pool_.device();
 
-  if (target <= stream_arena_va_bytes_) {
-    // Fast grow-in-place: map strictly [cur_g, target_g) with zero unmaps.
-    std::vector<uint64_t> fresh;
-    device_pool_.acquire_granules(need, &fresh, stats);
-    std::vector<size_t> mapped_slots;
-    mapped_slots.reserve(need);
-    try {
-      size_t f_idx = 0;
-      for (size_t g = cur_g; g < target_g; ++g) {
-        const uint64_t h = fresh[f_idx++];
-        const auto t0 = vmm::Clock::now();
-        vmm::check(api.map(stream_arena_va_ + g * gran, gran, 0, h, 0), "mapping streaming arena");
-        if (stats) {
-          stats->map_calls += 1;
-          stats->map_granules += 1;
-          stats->map_ms += vmm::elapsed_ms(t0);
-        }
-        stream_arena_granules_[g] = h;
-        mapped_slots.push_back(g);
-      }
-      const auto t0 = vmm::Clock::now();
-      vmm::access(stream_arena_va_ + cur_g * gran, need * gran, dev, /*cpu=*/false);
-      if (stats) {
-        stats->access_calls += 1;
-        stats->access_granules += need;
-        stats->access_ms += vmm::elapsed_ms(t0);
-      }
-    } catch (...) {
-      for (size_t slot : mapped_slots) {
-        api.unmap(stream_arena_va_ + slot * gran, gran);
-        stream_arena_granules_[slot] = 0;
-      }
-      device_pool_.give_back(fresh);
-      throw;
-    }
-    stream_arena_mapped_bytes_ = target;
-    return;
-  }
-
-  // Grow VA reservation between passes (requires zero active streamed bindings). Reserve generous VA headroom
-  // (virtual address space costs zero physical VRAM) so small pool growth (+12 MiB) maps only the new tail
-  // granules in place instead of tearing down and remapping the entire multi-GiB pool.
-  if (stream_arena_live_bytes_ > 0) {
-    throw std::logic_error(
-        "paged ObjectTable::ensure_stream_arena: cannot grow arena VA while streamed lifetimes are bound");
-  }
-  const size_t cap = device_pool_.cap_bytes();
-  const size_t cap_hint = (cap < std::numeric_limits<size_t>::max() && cap > 0) ? cap : size_t(0);
-  const size_t pad = std::min<size_t>(std::max<size_t>(target / 4u, size_t(64) << 20), size_t(4) << 30);
-  const size_t padded = (target <= std::numeric_limits<size_t>::max() - pad) ? (target + pad) : target;
-  const size_t reserve_target = vmm::round_up(std::max<size_t>({target, cap_hint, padded}), gran);
-  uintptr_t new_va = vmm::reserve(reserve_target);
+  // Fast grow-in-place: map strictly [cur_g, target_g) with zero unmaps and a permanently fixed VA base.
   std::vector<uint64_t> fresh;
-  try {
-    device_pool_.acquire_granules(need, &fresh, stats);
-  } catch (...) {
-    api.free_va(new_va, reserve_target);
-    throw;
-  }
-
-  // Keep existing handles alive while relocating VA from old reservation to new_va.
-  std::vector<uint64_t> all_handles;
-  all_handles.reserve(target_g);
-  for (size_t g = 0; g < cur_g; ++g) all_handles.push_back(stream_arena_granules_[g]);
-  for (uint64_t h : fresh) all_handles.push_back(h);
-
-  if (stream_arena_va_ && cur_g > 0) {
-    const auto t0 = vmm::Clock::now();
-    vmm::check(api.unmap(stream_arena_va_, cur_g * gran), "relocating streaming arena VA");
-    if (stats) {
-      stats->unmap_calls += 1;
-      stats->unmap_granules += cur_g;
-      stats->unmap_ms += vmm::elapsed_ms(t0);
-    }
-  }
-  if (stream_arena_va_ && stream_arena_va_bytes_ > 0) {
-    api.free_va(stream_arena_va_, stream_arena_va_bytes_);
-    stream_arena_va_ = 0;
-    stream_arena_va_bytes_ = 0;
-    stream_arena_mapped_bytes_ = 0;
-    stream_arena_granules_.clear();
-  }
-
+  device_pool_.acquire_granules(need, &fresh, stats);
   std::vector<size_t> mapped_slots;
-  mapped_slots.reserve(target_g);
+  mapped_slots.reserve(need);
   try {
-    for (size_t g = 0; g < target_g; ++g) {
+    size_t f_idx = 0;
+    for (size_t g = cur_g; g < target_g; ++g) {
+      const uint64_t h = fresh[f_idx++];
       const auto t0 = vmm::Clock::now();
-      vmm::check(api.map(new_va + g * gran, gran, 0, all_handles[g], 0), "mapping streaming arena");
+      vmm::check(api.map(stream_arena_va_ + g * gran, gran, 0, h, 0), "mapping streaming arena");
       if (stats) {
         stats->map_calls += 1;
         stats->map_granules += 1;
         stats->map_ms += vmm::elapsed_ms(t0);
       }
+      stream_arena_granules_[g] = h;
       mapped_slots.push_back(g);
     }
     const auto t0 = vmm::Clock::now();
-    vmm::access(new_va, target, dev, /*cpu=*/false);
+    vmm::access(stream_arena_va_ + cur_g * gran, need * gran, dev, /*cpu=*/false);
     if (stats) {
       stats->access_calls += 1;
-      stats->access_granules += target_g;
+      stats->access_granules += need;
       stats->access_ms += vmm::elapsed_ms(t0);
     }
   } catch (...) {
-    for (size_t slot : mapped_slots) api.unmap(new_va + slot * gran, gran);
-    api.free_va(new_va, reserve_target);
-    device_pool_.give_back(all_handles);
+    for (size_t slot : mapped_slots) {
+      api.unmap(stream_arena_va_ + slot * gran, gran);
+      stream_arena_granules_[slot] = 0;
+    }
+    device_pool_.give_back(fresh);
     throw;
   }
-
-  stream_arena_va_ = new_va;
-  stream_arena_va_bytes_ = reserve_target;
   stream_arena_mapped_bytes_ = target;
-  all_handles.resize(reserve_target / gran, 0);
-  stream_arena_granules_ = std::move(all_handles);
 }
 
 void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* stats) noexcept {

@@ -1053,6 +1053,10 @@ class SparseKvFetcher;
 struct SparseKvFetcherDeleter {
   void operator()(SparseKvFetcher* p) const noexcept;
 };
+class PoolVmmBuf;
+struct PoolVmmBufDeleter {
+  void operator()(PoolVmmBuf* p) const noexcept;
+};
 }  // namespace paged
 class VmmDemandBuf;
 void ensure_seq_demand_buffers(flyx_seq* s, int64_t active_end, cudaStream_t stream);
@@ -1103,8 +1107,11 @@ struct ModelAllocations {
   std::atomic<size_t> pinned_bytes{0};
   // Device bytes held by the model's paged VRAM PagePool (updated by PagePool's accounting callback).
   std::atomic<size_t> paged_dev_bytes{0};
-  // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): sized by a decode publish,
-  // given back before every executable publish, read with the pool above by memory() (flyx_memory_info::paged_device).
+  // Subset of paged_dev_bytes borrowed by live session-owned buffers (Strata scratch, SparseKvFetcher) that
+  // stay live across plan publishes and must NOT be credited as free/reclaimable pool VRAM in memory().
+  mutable std::atomic<size_t> paged_session_ext_dev_bytes{0};
+  // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): backed by DevicePool
+  // when VMM is active; mirrored here for diagnostics.
   std::atomic<size_t> pageable_stage_bytes{0};
   // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
   std::atomic<size_t> pinned_weight_bytes{0};
@@ -1262,7 +1269,7 @@ struct flyx_bmodel : ModelAllocations {
   bool qsa_stage_fp8 = false;
   size_t qsa_stage_cap_bytes = 0;
   std::atomic<size_t> qsa_stage_held{0};
-  flyx::cuda::DevicePieces qsa_stage_pieces;
+  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> qsa_stage_vmm;
   void* qsa_stage_raw = nullptr;
   flyx::cuda::KvRef qsa_stage_kv[2]{};
   void *qsa_stage_enc_k[2]{}, *qsa_stage_enc_v[2]{};
@@ -1335,6 +1342,7 @@ struct flyx_bmodel : ModelAllocations {
     if (prefill_embeds) cudaFree(prefill_embeds);
     if (prefill_embed_rows) cudaFree(prefill_embed_rows);
     if (prefill_pos3d) cudaFree(prefill_pos3d);
+    qsa_stage_vmm.reset();
     if (qsa_stage_raw) cudaFree(qsa_stage_raw);
     flyx::cuda::prefill_vmm_free(this);
     for (void* p : prefill_allocs) cudaFree(p);
@@ -1465,6 +1473,8 @@ struct flyx_plan {
   bool temporary = false;
   void* owned_prefill_alloc = nullptr;
   size_t owned_prefill_bytes = 0;
+  bool owned_prefill_in_pool = false;
+  size_t owned_prefill_pool_bytes = 0;
   std::unique_ptr<flyx::cuda::DevicePieces> owned_prefill_pieces;
   flyx::cuda::RowBufs owned_prefill_bufs{};
 };
@@ -1814,7 +1824,15 @@ struct flyx_seq {
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
-    if (paged_strata_buf) cudaFree(paged_strata_buf);
+    if (paged_strata_vmm) {
+      if (m) m->paged_session_ext_dev_bytes.fetch_sub(paged_strata_vmm_bytes, std::memory_order_relaxed);
+      paged_strata_vmm.reset();
+      paged_strata_vmm_bytes = 0;
+      paged_strata_buf = nullptr;
+    } else if (paged_strata_buf) {
+      cudaFree(paged_strata_buf);
+      paged_strata_buf = nullptr;
+    }
     sparse_kv_fetcher.reset();
     demand_bufs.clear();
     release_mapped();
@@ -1910,6 +1928,8 @@ struct flyx_seq {
   // activation of ObjectClass::kv_draft in sync_paged_kv_pointers and freed in ~flyx_seq).
   uint8_t* paged_strata_buf = nullptr;
   size_t paged_strata_buf_bytes = 0;
+  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> paged_strata_vmm;
+  size_t paged_strata_vmm_bytes = 0;
   int paged_strata_nh = 0, paged_strata_nkv = 0, paged_strata_hd = 0, paged_strata_g_hd = 0;
   std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
   // Per-sequence demand-paged VMM buffers for kv_cap-scaled unpaged device state (QSA IndexBuf::groups /

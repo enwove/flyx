@@ -176,6 +176,7 @@ struct UnifiedPlan {
   uint32_t walk_arena_mask = 0;
   bool walk_include_lent = false;
   uint64_t walk_granule_bytes = 0;
+  uint64_t walk_carried_prefill_bytes = 0;
   // A decode plan's rounds its pageable expert stage covers (walk_result.pageable_stage_bytes): what PlanAllocator
   // prices a walk plan of its own for this plan with (decode_pageable_stage_bytes); none for a prefill plan.
   PageableStageRounds pageable_stage_rounds;

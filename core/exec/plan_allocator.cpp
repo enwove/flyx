@@ -214,12 +214,14 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, k.vmm_map_bits);
   h = mix(h, k.vmm_unmap_bits);
   h = mix(h, k.vmm_access_bits);
+  h = mix(h, k.carried_prefill_bytes);
   h = mix(h, k.inputs_version);
   return size_t(h);
 }
 
 PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
-                                                  const interfaces::ManifestRequest& mr) const {
+                                                  const interfaces::ManifestRequest& mr,
+                                                  uint64_t carried_prefill_bytes) const {
   CompileKey k;
   k.bm = req.bmodel;
   k.layout_hash = p.layout_hash;
@@ -249,6 +251,7 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
     k.vmm_unmap_bits = std::bit_cast<uint64_t>(req.vmm_cost->unmap_ms_per_granule);
     k.vmm_access_bits = std::bit_cast<uint64_t>(req.vmm_cost->access_ms_per_granule);
   }
+  k.carried_prefill_bytes = carried_prefill_bytes;
   k.inputs_version = inputs_version_;
   return k;
 }
@@ -357,10 +360,12 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
 
 bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
                                       const plan::WalkResult& peaks, PreparedExecution* out,
-                                      uint64_t* out_device_budget) {
+                                      uint64_t* out_device_budget,
+                                      const std::optional<plan::PrefillBudgets>* prefetched) {
   // No live budgets supplied (a mock, or a backend without memory facts): unchecked, and budget_checked says so.
-  if (!req.budget_for_shape) return true;
-  const std::optional<plan::PrefillBudgets> b = req.budget_for_shape(shape);
+  if (!req.budget_for_shape && !prefetched) return true;
+  const std::optional<plan::PrefillBudgets> queried = prefetched ? std::nullopt : req.budget_for_shape(shape);
+  const std::optional<plan::PrefillBudgets>& b = prefetched ? *prefetched : queried;
   if (!b) {
     out->failure = PrepareFailure::rejected;
     out->error = "PlanAllocator::prepare: the live budgets of the pass (rows=" + std::to_string(shape.rows) +
@@ -401,14 +406,24 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     return out;
   }
 
+  // Query live prefill budgets once up front so carried_prefill_bytes enters both CompileKey and stream_arena
+  // packing without calling budget_for_shape twice (decode rounds never query on the fast path).
+  const bool prefetch_budget = (!req.seed_only && p.phase == 0 && req.budget_for_shape);
+  std::optional<plan::PrefillBudgets> prefetched_budget;
+  if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
+  const uint64_t carried_bytes = (p.phase == 0 && prefetched_budget) ? prefetched_budget->carried_prefill_bytes : 0;
+
   const interfaces::ManifestRequest mr = manifest_request(req, p);
-  const CompileKey ckey = make_key(req, p, mr);
+  const CompileKey ckey = make_key(req, p, mr, carried_bytes);
 
   // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
   // A prefill pass's budgets move with other sessions between passes: its bound peaks are checked again (one query a
   // pass). A decode round's never are: the steady fast path makes no query.
   if (!req.seed_only && matches_active(ckey)) {
-    if (active_recheck_ && !check_live_budget(req, req.shape(), active_peaks_, &out)) return out;
+    if (active_recheck_ &&
+        !check_live_budget(req, req.shape(), active_peaks_, &out, nullptr,
+                           prefetch_budget ? &prefetched_budget : nullptr))
+      return out;
     ++fast_path_skips_;
     out.ok = true;
     out.already_active = true;
@@ -494,12 +509,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     contract.vmm = req.vmm_cost;
     contract.held_granule_bytes = req.held_granule_bytes;
     contract.include_lent_in_arena = req.include_lent_in_arena;
+    contract.carried_prefill_bytes = carried_bytes;
     const plan::WalkOptions wopt = plan::pass_walk_options(contract);
 
     const bool reuse_walk = reuse_manifest && planners_walk && p.walk_result.valid &&
                             p.walk_arena_mask == wopt.stream_arena_kind_mask &&
                             p.walk_include_lent == wopt.include_lent_in_arena &&
-                            p.walk_granule_bytes == wopt.held_granule_bytes;
+                            p.walk_granule_bytes == wopt.held_granule_bytes &&
+                            p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes;
     plan::WalkResult computed_wr;
     if (!reuse_walk) {
       computed_wr = plan::walk(manifest, wp, wopt);
@@ -520,6 +537,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     arena_opt.include_workspace = (p.phase == 0);
     arena_opt.include_lent = ckey.include_lent;
     arena_opt.compute_legacy_vmm = false;
+    arena_opt.carried_prefill_bytes = carried_bytes;
     const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
     std::string arena_why;
     if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
@@ -580,7 +598,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // A seed moves nothing.
   uint64_t live_device_budget = 0;
   if (!req.seed_only && entry->recheck_peaks &&
-      !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget)) {
+      !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget,
+                         prefetch_budget ? &prefetched_budget : nullptr)) {
     return out;
   }
 

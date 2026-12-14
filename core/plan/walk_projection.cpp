@@ -300,6 +300,7 @@ WalkOptions pass_walk_options(const PassWalkContract& c) {
   o.include_lent_in_arena = c.phase == 0 && c.include_lent_in_arena;
   o.exclude_decode_lent_rows = c.phase == 1;
   o.pack_resident_weights_in_pool = true;
+  o.carried_prefill_bytes = c.phase == 0 ? c.carried_prefill_bytes : 0;
   return o;
 }
 

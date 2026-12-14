@@ -2330,6 +2330,16 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     decode_plan.update_pinned_reads(decode_pins);
     apply_pinned_object_keys(m, decode_pins, &wp);
 
+    // A hand plan names its shape: one without a budget is refused, never fitted against the global budgets.
+    const std::optional<PrefillBudgets> b = shape_budgets(req, hp.shape);
+    if (!b) {
+      out.error = "UnifiedPlanner::plan: the hand plan's shape (rows=" + std::to_string(hp.shape.rows) +
+                  " pass_rows=" + std::to_string(hp.shape.pass_rows) + " sub_rows=" + std::to_string(hp.shape.sub_rows) +
+                  (hp.shape.order == ManifestOrder::layer_by_layer ? " layer_by_layer" : " pass_by_pass") +
+                  ") has no budget";
+      return out;
+    }
+
     WalkOptions wopt;
     wopt.vmm = req.state.vmm_cost;
     wopt.held_granule_bytes =
@@ -2339,18 +2349,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     wopt.include_workspace_in_arena = true;
     wopt.include_lent_in_arena = req.state.include_lent_in_arena;
     wopt.pack_resident_weights_in_pool = true;
+    wopt.carried_prefill_bytes = b->carried_prefill_bytes;
     WalkResult wr = walk(m, wp, wopt);
     if (!wr.valid) {
       out.error = wr.error ? wr.error : "hand plan walk failed";
-      return out;
-    }
-    // A hand plan names its shape: one without a budget is refused, never fitted against the global budgets.
-    const std::optional<PrefillBudgets> b = shape_budgets(req, hp.shape);
-    if (!b) {
-      out.error = "UnifiedPlanner::plan: the hand plan's shape (rows=" + std::to_string(hp.shape.rows) +
-                  " pass_rows=" + std::to_string(hp.shape.pass_rows) + " sub_rows=" + std::to_string(hp.shape.sub_rows) +
-                  (hp.shape.order == ManifestOrder::layer_by_layer ? " layer_by_layer" : " pass_by_pass") +
-                  ") has no budget";
       return out;
     }
     if (!check_hand_plan_fit(wr, m, *b, &why)) {
@@ -2597,6 +2599,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     swopt.include_workspace_in_arena = true;
     swopt.include_lent_in_arena = req.state.include_lent_in_arena;
     swopt.pack_resident_weights_in_pool = true;
+    swopt.carried_prefill_bytes = stay_b->carried_prefill_bytes;
     PrefillBudgets sb = *stay_b;
     if (req.state.decode_budgets && req.state.decode_budgets->device_bytes > 0) {
       sb.device_bytes = (sb.device_bytes == 0)
@@ -2754,6 +2757,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     cand.walk_arena_mask = swopt.stream_arena_kind_mask;
     cand.walk_include_lent = swopt.include_lent_in_arena;
     cand.walk_granule_bytes = swopt.held_granule_bytes;
+    cand.walk_carried_prefill_bytes = swopt.carried_prefill_bytes;
     // The one-pass walk above only picks the layout.  Its price is its quote over the passes the work runs (each pass
     // at its own position, every one inside its own shape's budgets, the move-in and the return home once): a pass
     // that does not fit makes this width no candidate.
@@ -2999,10 +3003,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       const PrefillBudgets sb = *sbq;
       const double v_budget = double(sb.device_bytes);
 
-      // Eq 1: Low-zone streamed working footprint (exact consecutive-step pair + workspace + row_result + KV).
+      // Eq 1: Low-zone streamed working footprint (exact consecutive-step pair + carried + workspace + row_result + KV).
       const double ws_need = g_ws_base + g_ws_slope * double(w_kern);
       const double act_need = g_act_base + g_act_slope * double(pass_r);
-      const double v_low = double(g_w_pair_max) + ws_need + act_need +
+      const double v_low = double(sb.carried_prefill_bytes) + double(g_w_pair_max) + ws_need + act_need +
                            double(std::max(g_kv_step_max, g_kv_all_bytes - g_kv_non_res_bytes));
       const bool vram_ok = (sb.device_bytes == 0) || (v_low <= v_budget);
 
@@ -3352,6 +3356,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   out.walk_granule_bytes = (req.state.vmm_cost && req.state.vmm_cost->granule_bytes > 0)
                                ? req.state.vmm_cost->granule_bytes
                                : req.state.held_granule_bytes;
+  out.walk_carried_prefill_bytes = out.walk_result.carried_prefill_bytes;
   out.hand_plan = std::move(solved.hand_plan);
   out.manual_origin = false;  // a solver winner: its exported hand_plan above is a serialization, not a manual plan
   out.object_locations.resize(win_m.objects.size(), ObjectLocation::streamed);

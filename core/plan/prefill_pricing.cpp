@@ -41,7 +41,8 @@ bool same_walk_options(const WalkOptions& a, const WalkOptions& b) {
          a.include_lent_in_arena == b.include_lent_in_arena && a.held_granule_bytes == b.held_granule_bytes &&
          a.exclude_decode_lent_rows == b.exclude_decode_lent_rows &&
          a.pack_resident_weights_in_pool == b.pack_resident_weights_in_pool &&
-         a.stage_bw_bytes_per_ms == b.stage_bw_bytes_per_ms;
+         a.stage_bw_bytes_per_ms == b.stage_bw_bytes_per_ms &&
+         a.carried_prefill_bytes == b.carried_prefill_bytes;
 }
 
 std::string pass_name(const PrefillPass& p) {
@@ -306,6 +307,7 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   if (int(passes_.size()) != in.split->passes() || !passes_.back().pass.last) {
     return (void)refuse("the split's passes do not reach the prompt's end");
   }
+  wopt_.carried_prefill_bytes = passes_.front().budgets.carried_prefill_bytes;
 
   // The decode layout by stable key on the last pass's manifest.
   if (in.decode_resident_keys && !in.decode_resident_keys->empty()) {
@@ -387,8 +389,10 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
       return refused(std::move(q), int(k),
                      pass_name(pf.pass) + ": " + pull_ahead_refusal(proj.wp.pull_ahead, m));
     }
+    WalkOptions pass_wopt = wopt_;
+    pass_wopt.carried_prefill_bytes = pf.budgets.carried_prefill_bytes;
     const bool reuse = passes_.size() == 1 && walked && walked_with && walked->valid && src.manifest == &m &&
-                       proj.same_as_source && same_walk_options(*walked_with, wopt_);
+                       proj.same_as_source && same_walk_options(*walked_with, pass_wopt);
     WalkResult own;
     if (!reuse) {
       // Charge before the walk, at the call site: a walk() that refuses still counts (its cost was paid), and at
@@ -402,7 +406,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         return stopped;
       }
       ++q.walks_evaluated;
-      own = walk(m, proj.wp, wopt_);
+      own = walk(m, proj.wp, pass_wopt);
     }
     const WalkResult& wr = reuse ? *walked : own;
     if (!wr.valid) {

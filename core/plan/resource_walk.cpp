@@ -1175,12 +1175,17 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   arena_opt.include_lent = options.include_lent_in_arena;
   arena_opt.optimize_wb_overlap = false;
   arena_opt.compute_legacy_vmm = false;
+  arena_opt.carried_prefill_bytes = options.carried_prefill_bytes;
   const StreamArenaSize arena = measure_stream_arena(m, plan, r, arena_opt);
   // An empty or fully filtered arena is a valid 0-byte plan.  On the inputs checked above, the planner fails only when
   // the walk's own piece lists break their open/release pairing; such a walk has no arena size, so it is refused rather
   // than priced as a 0-byte arena that every device budget would accept.
   if (!arena.valid) return invalid("the walk's streamed pieces do not pair into a transient arena");
   r.stream_arena_bytes = arena.arena_bytes;
+  r.carried_prefill_bytes = options.carried_prefill_bytes > 0
+                                ? ((options.carried_prefill_bytes + kStreamArenaAlignBytes - 1) /
+                                   kStreamArenaAlignBytes * kStreamArenaAlignBytes)
+                                : 0;
   r.peak_streamed_bytes = arena.peak_streamed_bytes;
   r.peak_transient_bytes = arena.peak_transient_bytes;
   r.arena_packing_waste_bytes =
@@ -1736,6 +1741,8 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.pad_abi120 = 0;
   out.header.device_budget_bytes = 0;
   out.header.out_object_host_pageable = nullptr;
+  out.header.carried_prefill_bytes =
+      (arena && arena->valid) ? arena->carried_prefill_bytes : walk_result.carried_prefill_bytes;
   return out;
 }
 
@@ -1817,7 +1824,7 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
   };
   const bool ws_active = (active_classes_mask & kWorkspaceClassBit) != 0u;
 
-  uint64_t active_arena_end = 0;
+  uint64_t active_arena_end = (plan.phase == 0u) ? plan.carried_prefill_bytes : 0;
   auto scan_piece = [&](const flyx_res_piece& p) {
     if (p.bytes > 0 && obj_active(p.object) && p.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
       active_arena_end = std::max(active_arena_end, p.arena_offset + p.bytes);

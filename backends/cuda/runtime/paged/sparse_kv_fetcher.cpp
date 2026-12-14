@@ -3,6 +3,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 
 #include <algorithm>
 #include <atomic>
@@ -75,33 +76,40 @@ uint64_t home_moves_for_test(interfaces::SparseKvTier tier) {
 
 void SparseKvFetcherDeleter::operator()(SparseKvFetcher* p) const noexcept { delete p; }
 
+void SparseKvFetcher::PoolBufDeleter::operator()(PoolVmmBuf* p) const noexcept { delete p; }
+
 SparseKvFetcher::~SparseKvFetcher() { release(); }
 
+void SparseKvFetcher::set_session_ext_bytes(std::atomic<size_t>* counter, size_t& slot, size_t next) noexcept {
+  if (counter) {
+    if (next >= slot) counter->fetch_add(next - slot, std::memory_order_relaxed);
+    else counter->fetch_sub(slot - next, std::memory_order_relaxed);
+  }
+  slot = next;
+}
+
 void SparseKvFetcher::release() noexcept {
-  for (TailRing& tr : rings_) {
-    if (tr.buf) {
-      (void)cudaFree(tr.buf);
-      tr.buf = tr.k = tr.v = nullptr;
-      tr.ks = tr.vs = nullptr;
-      tr.bytes = 0;
-    }
+  if (fetcher_vmm_) fetcher_vmm_->release();
+  set_session_ext_bytes(session_ext_bytes_, fetcher_ext_bytes_, 0);
+  if (fetcher_raw_) {
+    (void)cudaFree(fetcher_raw_);
+    fetcher_raw_ = nullptr;
   }
+  fetcher_bytes_ = 0;
+  rings_total_bytes_ = 0;
   rings_.clear();
-  if (miss_map_dev_) {
-    (void)cudaFree(miss_map_dev_);
-    miss_map_dev_ = nullptr;
-    miss_map_cap_ = 0;
+  miss_map_dev_ = nullptr;
+  miss_map_cap_ = 0;
+  drain_dev_ = nullptr;
+  drain_dev_cap_ = 0;
+  if (mat_vmm_) mat_vmm_->release();
+  set_session_ext_bytes(session_ext_bytes_, mat_ext_bytes_, 0);
+  if (mat_raw_) {
+    (void)cudaFree(mat_raw_);
+    mat_raw_ = nullptr;
   }
-  if (drain_dev_) {
-    (void)cudaFree(drain_dev_);
-    drain_dev_ = nullptr;
-    drain_dev_cap_ = 0;
-  }
-  if (mat_buf_) {
-    (void)cudaFree(mat_buf_);
-    mat_buf_ = nullptr;
-    mat_bytes_ = 0;
-  }
+  mat_buf_ = nullptr;
+  mat_bytes_ = 0;
   if (pinned_host_) {
     (void)cudaFreeHost(pinned_host_);
     pinned_host_ = nullptr;
@@ -160,71 +168,9 @@ size_t SparseKvFetcher::estimate_pinned_bytes(int n_global_layers, int nkv_most,
   return head.drains_at + size_t(n_global_layers) * drain.total();
 }
 
-SparseKvFetcher::TailRing& SparseKvFetcher::ensure_tail_ring(int kv_idx, size_t row, int nkv, bool fp8) {
-  if (size_t(kv_idx) >= rings_.size()) rings_.resize(size_t(kv_idx) + 1);
-  TailRing& tr = rings_[size_t(kv_idx)];
-  if (tr.buf && tr.row == row && tr.nkv == nkv && tr.fp8 == fp8 && tr.ring_slots == kDefaultRingSlots) {
-    return tr;
-  }
-  if (tr.buf) {
-    dev_bytes_ = dev_bytes_ >= tr.bytes ? (dev_bytes_ - tr.bytes) : 0;
-    (void)cudaFree(tr.buf);
-    tr = {};
-  }
-  // The estimate's count (estimate_vram_bytes) of this layer's ring, at its own dims.
-  const TailRingBytes ring = tail_ring_bytes(kDefaultRingSlots, row, nkv, fp8);
-  const size_t kv_sz = ring.kv;
-  const size_t sc_sz = ring.scale;
-  const size_t total = ring.total();
-  CK(cudaMalloc(&tr.buf, total));
-  CK(cudaMemset(tr.buf, 0, total));
-  auto* base = static_cast<uint8_t*>(tr.buf);
-  tr.k = base;
-  tr.v = base + kv_sz;
-  if (fp8) {
-    tr.ks = reinterpret_cast<float*>(base + 2 * kv_sz);
-    tr.vs = reinterpret_cast<float*>(base + 2 * kv_sz + sc_sz);
-  } else {
-    tr.ks = tr.vs = nullptr;
-  }
-  tr.bytes = total;
-  tr.row = row;
-  tr.nkv = nkv;
-  tr.ring_slots = kDefaultRingSlots;
-  tr.fp8 = fp8;
-  dev_bytes_ += total;
-  return tr;
-}
-
-void SparseKvFetcher::ensure_gather_buffers(size_t max_misses, int hd_most, int elem_most,
-                                            const std::vector<PageDrainBytes>& drains) {
+void SparseKvFetcher::ensure_gather_pinned(size_t max_misses, int hd_most, int elem_most,
+                                           const std::vector<PageDrainBytes>& drains) {
   const size_t n_layers = drains.size();
-  if (max_misses + 1 > miss_map_cap_) {
-    if (miss_map_dev_) {
-      dev_bytes_ = dev_bytes_ >= miss_map_cap_ * sizeof(int32_t) ? (dev_bytes_ - miss_map_cap_ * sizeof(int32_t)) : 0;
-      (void)cudaFree(miss_map_dev_);
-      miss_map_dev_ = nullptr;
-      miss_map_cap_ = 0;
-    }
-    const size_t cap = max_misses + 1;
-    CK(cudaMalloc(&miss_map_dev_, cap * sizeof(int32_t)));
-    CK(cudaMemset(miss_map_dev_, 0, cap * sizeof(int32_t)));
-    miss_map_cap_ = cap;
-    dev_bytes_ += cap * sizeof(int32_t);
-  }
-  if (n_layers > drain_dev_cap_) {
-    if (drain_dev_) {
-      dev_bytes_ =
-          dev_bytes_ >= drain_dev_cap_ * sizeof(PageDrainLayer) ? (dev_bytes_ - drain_dev_cap_ * sizeof(PageDrainLayer)) : 0;
-      (void)cudaFree(drain_dev_);
-      drain_dev_ = nullptr;
-      drain_dev_cap_ = 0;
-    }
-    CK(cudaMalloc(&drain_dev_, n_layers * sizeof(PageDrainLayer)));
-    drain_dev_cap_ = n_layers;
-    dev_bytes_ += n_layers * sizeof(PageDrainLayer);
-  }
-
   // The estimate's layout (estimate_pinned_bytes): the gather's head, then each layer's drain.
   const PageGatherLayout head = page_gather_layout(max_misses, hd_most, elem_most);
   const size_t req_off = head.req;
@@ -398,7 +344,84 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
     drains[li] = page_drain_bytes(kRing, wide_rows, kb.row, kb.nkv, kb.paged_k_scale_off > 0);
   }
 
-  ensure_gather_buffers(std::max(need_misses, max_misses_), hd_most, elem_most, drains);
+  session_ext_bytes_ = &m->paged_session_ext_dev_bytes;
+  const size_t target_misses = std::max(need_misses, max_misses_);
+  ensure_gather_pinned(target_misses, hd_most, elem_most, drains);
+
+  // Pack all bound layers' tail rings at [0, rings_total) and growable gather/drain metadata at [rings_total,
+  // total_dev) inside one DevicePool buffer (reserving generous VA so metadata growth extends in place without
+  // moving or zeroing live tail rings when same_binding == true).
+  const size_t miss_cap = target_misses + 1;
+  const size_t miss_bytes = align256(miss_cap * sizeof(int32_t));
+  const size_t drain_bytes = align256(n_layers * sizeof(PageDrainLayer));
+  size_t rings_bytes = 0;
+  std::vector<TailRingBytes> ring_layouts(n_layers);
+  std::vector<size_t> ring_offs(n_layers, 0);
+  for (size_t li = 0; li < n_layers; ++li) {
+    const KvBuf& kb = s->kv[size_t(want_layers[li])];
+    const bool fp8 = (kb.paged_k_scale_off > 0);
+    ring_layouts[li] = tail_ring_bytes(kDefaultRingSlots, kb.row, kb.nkv, fp8);
+    ring_offs[li] = rings_bytes;
+    rings_bytes += ring_layouts[li].total();
+  }
+  const size_t total_dev = rings_bytes + drain_bytes + miss_bytes;
+  const bool preserve_rings = same_binding && (rings_bytes == rings_total_bytes_);
+  uint8_t* dev_base = nullptr;
+  if (m->paged && vmm_supported()) {
+    if (!fetcher_vmm_) fetcher_vmm_.reset(new PoolVmmBuf());
+    if (total_dev > fetcher_vmm_->mapped_bytes()) {
+      const size_t va_hint = std::max(total_dev, rings_bytes + (size_t(64) << 20));
+      fetcher_vmm_->allocate(&m->paged->device_pool(), total_dev, /*check_wddm_room=*/true, va_hint);
+      set_session_ext_bytes(session_ext_bytes_, fetcher_ext_bytes_, fetcher_vmm_->mapped_bytes());
+    }
+    dev_base = fetcher_vmm_->bytes_ptr();
+    fetcher_bytes_ = fetcher_vmm_->mapped_bytes();
+  } else {
+    if (total_dev > fetcher_bytes_) {
+      void* next_raw = nullptr;
+      CK(cudaMalloc(&next_raw, total_dev));
+      if (preserve_rings && fetcher_raw_ && rings_bytes > 0) {
+        CK(cudaMemcpy(next_raw, fetcher_raw_, rings_bytes, cudaMemcpyDeviceToDevice));
+      }
+      if (fetcher_raw_) (void)cudaFree(fetcher_raw_);
+      fetcher_raw_ = next_raw;
+      fetcher_bytes_ = total_dev;
+    }
+    dev_base = static_cast<uint8_t*>(fetcher_raw_);
+  }
+  if (preserve_rings) {
+    CK(cudaMemset(dev_base + rings_bytes, 0, drain_bytes + miss_bytes));
+  } else {
+    CK(cudaMemset(dev_base, 0, total_dev));
+  }
+  rings_total_bytes_ = rings_bytes;
+  drain_dev_ = reinterpret_cast<PageDrainLayer*>(dev_base + rings_bytes);
+  drain_dev_cap_ = n_layers;
+  miss_map_dev_ = reinterpret_cast<int32_t*>(dev_base + rings_bytes + drain_bytes);
+  miss_map_cap_ = miss_cap;
+  rings_.assign(s->kv.size(), TailRing{});
+  for (size_t li = 0; li < n_layers; ++li) {
+    const int idx = want_layers[li];
+    const KvBuf& kb = s->kv[size_t(idx)];
+    const bool fp8 = (kb.paged_k_scale_off > 0);
+    const TailRingBytes& rl = ring_layouts[li];
+    uint8_t* rbase = dev_base + ring_offs[li];
+    TailRing& tr = rings_[size_t(idx)];
+    tr.k = rbase;
+    tr.v = rbase + rl.kv;
+    if (fp8) {
+      tr.ks = reinterpret_cast<float*>(rbase + 2 * rl.kv);
+      tr.vs = reinterpret_cast<float*>(rbase + 2 * rl.kv + rl.scale);
+    } else {
+      tr.ks = tr.vs = nullptr;
+    }
+    tr.bytes = rl.total();
+    tr.row = kb.row;
+    tr.nkv = kb.nkv;
+    tr.ring_slots = kDefaultRingSlots;
+    tr.fp8 = fp8;
+  }
+  dev_bytes_ = fetcher_bytes_ + mat_bytes_;
 
   auto* hbase = static_cast<uint8_t*>(pinned_host_);
   auto* dbase = static_cast<uint8_t*>(pinned_dev_);
@@ -426,7 +449,7 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
       throw std::runtime_error("SparseKvFetcher::sync_bindings: missing pageable host backing for K/V layer " +
                                std::to_string(idx));
     }
-    TailRing& tr = ensure_tail_ring(idx, kb.row, kb.nkv, fp8);
+    const TailRing& tr = rings_[size_t(idx)];
 
     kb.pageable = true;
     kb.device_positions = 0;
@@ -520,17 +543,27 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
   // same dims regrows it; a span past the capacity (none in a built session) still gets its own chunk's room.
   const size_t need = std::max(
       materialize_staging_bytes(materialize_chunk_positions(s->cap), row, kb.nkv, fp8).total(), chunk.total());
+  session_ext_bytes_ = &m->paged_session_ext_dev_bytes;
   if (need > mat_bytes_) {
     if (mat_buf_) {
       CK(cudaStreamSynchronize(s->st));  // an earlier layer's copies may still read the old buffer
-      dev_bytes_ = dev_bytes_ >= mat_bytes_ ? dev_bytes_ - mat_bytes_ : 0;
-      (void)cudaFree(mat_buf_);
-      mat_buf_ = nullptr;
-      mat_bytes_ = 0;
     }
-    CK(cudaMalloc(&mat_buf_, need));
-    mat_bytes_ = need;
-    dev_bytes_ += need;
+    if (m->paged && vmm_supported()) {
+      if (!mat_vmm_) mat_vmm_.reset(new PoolVmmBuf());
+      mat_vmm_->allocate(&m->paged->device_pool(), need);
+      set_session_ext_bytes(session_ext_bytes_, mat_ext_bytes_, mat_vmm_->mapped_bytes());
+      mat_buf_ = mat_vmm_->data();
+      mat_bytes_ = mat_vmm_->mapped_bytes();
+    } else {
+      if (mat_raw_) {
+        (void)cudaFree(mat_raw_);
+        mat_raw_ = nullptr;
+      }
+      CK(cudaMalloc(&mat_raw_, need));
+      mat_buf_ = mat_raw_;
+      mat_bytes_ = need;
+    }
+    dev_bytes_ = fetcher_bytes_ + mat_bytes_;
   }
   const size_t kv_sz = chunk.kv;
   const size_t sc_sz = chunk.scale;

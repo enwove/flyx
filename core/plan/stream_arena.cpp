@@ -177,6 +177,9 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   const bool pack_workspace = options.include_workspace && ((options.object_kind_mask & kWorkspaceClassBit) != 0u);
   plan.include_workspace = pack_workspace;
   plan.include_lent = options.include_lent;
+  const uint64_t carried_prefix = align_up(options.carried_prefill_bytes, options.alignment_bytes);
+  plan.carried_prefill_bytes = carried_prefix;
+  plan.peak_transient_bytes = carried_prefix;
   const int n_steps = int(walk.steps.size());
   if (emit) {
     plan.step_pull_copies.resize(size_t(n_steps));
@@ -306,7 +309,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         plan.peak_streamed_bytes = st_b;
         plan.peak_streamed_step = s;
       }
-      const uint64_t tr_b = st_b + (pack_workspace ? walk.steps[size_t(s)].workspace_bytes : 0);
+      const uint64_t tr_b = carried_prefix + st_b + (pack_workspace ? walk.steps[size_t(s)].workspace_bytes : 0);
       if (tr_b > plan.peak_transient_bytes || plan.peak_transient_step < 0) {
         plan.peak_transient_bytes = tr_b;
         plan.peak_transient_step = s;
@@ -618,7 +621,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     const uint64_t end_dur = pack_order(/*duration_primary=*/true, /*avoid_wb_overlap=*/false, 0, &off_dur, wb_ptr_dur);
     const uint64_t cap_end = std::min(end_size, end_dur);
     if (!emit && !options.optimize_wb_overlap) {
-      plan.arena_bytes = align_up(cap_end, align);
+      plan.arena_bytes = carried_prefix + align_up(cap_end, align);
       return plan;
     }
     std::vector<uint64_t> best_off = (end_dur < end_size) ? std::move(off_dur) : std::move(off_size);
@@ -642,7 +645,10 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     for (size_t i = 0; i < blocks.size(); ++i) blocks[i].arena_offset = best_off[i];
   }
 
-  plan.arena_bytes = align_up(max_end, align);
+  if (carried_prefix > 0) {
+    for (AllocationBlock& blk : blocks) blk.arena_offset += carried_prefix;
+  }
+  plan.arena_bytes = carried_prefix + align_up(max_end, align);
   if (!emit) return plan;
 
   // ---- 5. Propagate offsets to member lifetimes (back-to-back inside coalesced/contiguous blocks) and emit copies
@@ -741,6 +747,12 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
   if (!walk.valid) return fail("walk marked invalid");
   if (wp.keep.size() != m.objects.size()) return fail("WalkPlan::keep mismatch");
   if (!is_power_of_two(plan.alignment_bytes)) return fail("alignment_bytes is not a power of two");
+  if (plan.carried_prefill_bytes % plan.alignment_bytes != 0)
+    return fail("carried_prefill_bytes is not aligned to alignment_bytes");
+  if (plan.arena_bytes < plan.carried_prefill_bytes) {
+    return fail("arena_bytes (" + std::to_string(plan.arena_bytes) + ") < carried_prefill_bytes (" +
+                std::to_string(plan.carried_prefill_bytes) + ")");
+  }
   if (plan.arena_bytes < plan.peak_streamed_bytes) {
     return fail("arena_bytes (" + std::to_string(plan.arena_bytes) + ") < peak_streamed_bytes (" +
                 std::to_string(plan.peak_streamed_bytes) + ")");
@@ -768,6 +780,10 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
     if (lt.first_live_step < 0 || lt.release_step < lt.first_live_step || lt.release_step >= n_steps) {
       return fail("lifetime step range out of bounds on object " + m.objects[size_t(lt.object)].name);
     }
+    if (lt.arena_offset < plan.carried_prefill_bytes) {
+      return fail("lifetime offset overlaps carried_prefill_bytes prefix on object " +
+                  m.objects[size_t(lt.object)].name);
+    }
     if (lt.arena_offset > plan.arena_bytes || lt.bytes > plan.arena_bytes - lt.arena_offset) {
       return fail("lifetime range exceeds arena_bytes on object " + m.objects[size_t(lt.object)].name);
     }
@@ -793,6 +809,8 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
       if (ws_off == ~uint64_t(0)) return fail("step " + std::to_string(s) + " missing workspace arena offset");
       if (ws_off % plan.alignment_bytes != 0)
         return fail("step " + std::to_string(s) + " workspace arena offset is not aligned");
+      if (ws_off < plan.carried_prefill_bytes)
+        return fail("step " + std::to_string(s) + " workspace arena offset overlaps carried_prefill_bytes prefix");
       if (ws_off > plan.arena_bytes || ws_b > plan.arena_bytes - ws_off)
         return fail("step " + std::to_string(s) + " workspace range exceeds arena_bytes");
       step_sum[size_t(s)] += ws_b;
