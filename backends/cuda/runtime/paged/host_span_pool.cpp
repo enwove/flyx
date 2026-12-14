@@ -143,7 +143,7 @@ HostSpanStatus HostSpanPool::alloc_one(const HostSpanRequest& request, HostSpan*
   return HostSpanStatus::ok;
 }
 
-void HostSpanPool::release(const HostSpan& span) {
+void HostSpanPool::release(HostSpan span) {
   live_.erase(span.offset);
   live_bytes_ -= span.bytes;
   requested_live_bytes_ -= span.requested;

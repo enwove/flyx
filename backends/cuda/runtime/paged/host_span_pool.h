@@ -132,7 +132,7 @@ class HostSpanPool {
   void unmap_top_to(size_t target, bool swallow);
   void insert_free(size_t offset, size_t bytes);
   void take_free(size_t offset, size_t bytes);  // carves [offset, offset+bytes) out of the free span holding it
-  void release(const HostSpan& span);
+  void release(HostSpan span);
   void note_marks();
 
   size_t granule_;

@@ -304,7 +304,8 @@ void test_random() {
       for (const HostSpan& s : pool.alloc_batch(batch)) live.push_back(s);
     } else if (r < 9 && !live.empty()) {
       const size_t k = size_t(rnd() % live.size());
-      ok = ok && pool.free(live[k]);
+      const bool freed = pool.free(live[k]);
+      ok = ok && freed;
       live.erase(live.begin() + std::ptrdiff_t(k));
     } else {
       pool.trim_to(rnd() % 2 ? 48 * MiB : 16 * MiB);
