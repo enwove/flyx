@@ -2332,8 +2332,10 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         reserve = std::max(reserve, core_res_floor);
         phase0_need_outside = reserve + extra_carried_ws + (carried_in_arena ? size_t(0) : (size_t(256) << 20));
         const size_t cur_created = m->paged->device_pool().created_bytes();
-        const size_t session_ext = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed);
-        const size_t cur_plan_pool = cur_created > session_ext ? (cur_created - session_ext) : 0;
+        const size_t ext_dev = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
+                               m->prefill_vmm_bytes.load(std::memory_order_relaxed) +
+                               m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed);
+        const size_t cur_plan_pool = cur_created > ext_dev ? (cur_created - ext_dev) : 0;
         phase0_pool_ceiling =
             (fr_before + cur_plan_pool > phase0_need_outside) ? (fr_before + cur_plan_pool - phase0_need_outside) : 0;
       }

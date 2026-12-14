@@ -29,6 +29,7 @@
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -947,73 +948,60 @@ int probe_retry_main() {
   return 0;
 }
 
-// A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
-// addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
-// mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
-// another slab's memory.
-void prefill_slab_zero_refused() {
+// PoolVmmBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
+// cuMemRelease, growing within va_reserve_hint reuses them in place preserving existing contents, growing past
+// va_reserve_hint relocates cleanly, and release returns every granule to the pool.
+void pool_vmm_buf_lifecycle() {
   if (!vmm_supported()) {
-    std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
+    std::printf("  skip pool_vmm_buf_lifecycle: the driver maps no memory\n");
     return;
   }
-  constexpr size_t bytes = size_t(64) << 20;
-  constexpr int tries = 4;
-  flyx_bmodel m;
-  size_t before = 0, after = 0, total = 0;
-  CK(cudaDeviceSynchronize());
-  CK(cudaMemGetInfo(&before, &total));
-  for (int i = 0; i < tries; ++i) {
-    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
-    bool threw = false;
-    try {
-      prefill_vmm_alloc(&m, bytes, nullptr, 2 * bytes);
-    } catch (const std::exception&) {
-      threw = true;
-    }
-    require(threw && !m.prefill_va && !m.prefill_slab, "a slab whose zeroing is refused: the call throws, none kept");
-  }
-  prefill_zero_fault_for_test(0);
-  CK(cudaMemGetInfo(&after, &total));
-  // One slab's bytes of slack for other programs' allocations meanwhile; the leak was all four.
-  require(after + bytes >= before,
-          ("refused slabs give their device memory back (free before " + std::to_string(before >> 20) + " MiB, after " +
-           std::to_string(after >> 20) + " MiB, " + std::to_string(tries) + " slabs of " +
-           std::to_string(bytes >> 20) + " MiB)")
-              .c_str());
+  paged::PagePool pool(/*host=*/false, /*device=*/0);
+  const size_t gran = pool.granule();
+  require(gran > 0, "PagePool reports positive VMM granule");
+  {
+    paged::PoolVmmBuf buf;
+    buf.allocate(&pool, 2 * gran, /*check_wddm_room=*/true, 4 * gran);
+    void* const base = buf.data();
+    require(base != nullptr && buf.mapped_bytes() == 2 * gran && pool.lent_bytes() == 2 * gran &&
+                pool.free_bytes() == 0,
+            "PoolVmmBuf maps 2 granules from PagePool");
+    // Stamp first granule so in-place grow/shrink/relocate preserve live bytes.
+    std::vector<uint8_t> pat(4096, 0x5Au), got(4096, 0);
+    CK(cudaMemcpy(base, pat.data(), pat.size(), cudaMemcpyHostToDevice));
+    CK(cudaDeviceSynchronize());
 
-  // A slab widened (prefill_vmm_resize) whose new pieces' zeroing the device refuses: the slab as it was, the new
-  // pieces unmapped and released.  Before, they were the slab's before the zeroing, mapped past prefill_va_bytes,
-  // which prefill_vmm_free unmaps to: the next widening found them there (no throw), and the slab's free left them
-  // mapped.
-  flyx_bmodel wide;
-  CK(cudaDeviceSynchronize());
-  CK(cudaMemGetInfo(&before, &total));
-  require(prefill_vmm_alloc(&wide, bytes, nullptr, 4 * bytes) != nullptr, "a slab of 64 MiB, 256 reserved");
-  const size_t pieces = wide.prefill_slab->handles.size(), held = wide.prefill_va_bytes;
-  for (int i = 0; i < tries; ++i) {
-    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
-    bool threw = false;
-    try {
-      prefill_vmm_resize(&wide, 3 * bytes, nullptr);
-    } catch (const std::exception&) {
-      threw = true;
-    }
-    require(threw && wide.prefill_slab->handles.size() == pieces && wide.prefill_va_bytes == held,
-            ("a wider slab whose zeroing is refused: the call throws, the slab as it was (" +
-             std::to_string(wide.prefill_slab->handles.size()) + " pieces, " + std::to_string(pieces) + " before)")
-                .c_str());
+    // Grow in place within 4*gran VA reservation: pointer stays fixed, contents preserved.
+    buf.allocate(&pool, 4 * gran, /*check_wddm_room=*/true, 4 * gran);
+    require(buf.data() == base && buf.mapped_bytes() == 4 * gran && pool.lent_bytes() == 4 * gran,
+            "PoolVmmBuf grows in place within reserved VA");
+    CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
+    require(got == pat, "in-place grow preserves existing bytes");
+
+    // Shrink to 1 granule: 3 granules return to PagePool's free list without driver release.
+    CK(cudaDeviceSynchronize());
+    buf.allocate(&pool, gran, /*check_wddm_room=*/true, 4 * gran);
+    require(buf.data() == base && buf.mapped_bytes() == gran && pool.lent_bytes() == gran &&
+                pool.free_bytes() == 3 * gran && pool.created_bytes() == 4 * gran,
+            "shrink returns excess granules to PagePool free list");
+
+    // Grow past 4*gran reservation: relocates VA, reuses 3 free granules + creates 1 new, preserves granule 0.
+    CK(cudaDeviceSynchronize());
+    buf.allocate(&pool, 5 * gran, /*check_wddm_room=*/true, 5 * gran);
+    require(buf.data() != nullptr && buf.mapped_bytes() == 5 * gran && pool.lent_bytes() == 5 * gran &&
+                pool.free_bytes() == 0 && pool.created_bytes() == 5 * gran,
+            "grow past reservation relocates cleanly and reuses free pool granules");
+    CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
+    require(got == pat, "relocated grow preserves existing granule bytes");
+
+    // Release returns all 5 granules to pool.free_bytes().
+    CK(cudaDeviceSynchronize());
+    buf.release();
+    require(buf.empty() && buf.data() == nullptr && pool.lent_bytes() == 0 && pool.free_bytes() == 5 * gran,
+            "release returns all granules to PagePool");
   }
-  prefill_zero_fault_for_test(0);
-  size_t fresh = 0;
-  require(prefill_vmm_resize(&wide, 3 * bytes, &fresh) && fresh == held && wide.prefill_va_bytes == 3 * bytes,
-          "unrefused, the slab widens, its new bytes zeroed from where it ended");
-  prefill_vmm_free(&wide);
-  CK(cudaDeviceSynchronize());
-  CK(cudaMemGetInfo(&after, &total));
-  require(after + bytes >= before,
-          ("refused widenings give their device memory back (free before " + std::to_string(before >> 20) +
-           " MiB, after " + std::to_string(after >> 20) + " MiB)")
-              .c_str());
+  pool.trim(0);
+  require(pool.created_bytes() == 0 && pool.free_bytes() == 0, "pool.trim(0) releases idle granules cleanly");
 }
 
 // A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
@@ -1800,10 +1788,9 @@ void copy_ring_auto() {
   require(wddm_budget_reserve(1200 * mb, 1000 * mb, 900 * mb, 256 * mb) == 1100 * mb &&
               wddm_budget_reserve(1700 * mb, 1000 * mb, 400 * mb, 256 * mb) == 1100 * mb,
           "a reserve tracks DXGI unbudgeted + overcommit deficit without stacking allocator_floor on DXGI available");
-  require(pool_owned(10 * mb, 64 * mb, 0, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 0, 1) == 100 * mb &&
-              pool_owned(100 * mb, 64 * mb, 20 * mb, 1) == 80 * mb &&
-              pool_owned(100 * mb, 64 * mb, 50 * mb, 1) == 64 * mb,
-          "a pool's own bytes past its stagings and the prefill slab it overlays");
+  require(pool_owned(10 * mb, 64 * mb, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 1) == 100 * mb &&
+              pool_owned(size_t(65) << 20, size_t(64) << 20, 2 << 20) == (size_t(66) << 20),
+          "a pool's own bytes past its stagings");
   const int cap = (1 << 20) + 64;
   flyx_bmodel m;
   flyx_seq s;
@@ -5538,74 +5525,6 @@ void plan_apply_validation() {
   g_error.clear();
 }
 
-void prefill_slab_reclaim_on_close() {
-  if (!vmm_supported()) {
-    std::printf("  skip prefill_slab_reclaim_on_close: the driver maps no memory\n");
-    return;
-  }
-  flyx_bmodel m;
-  size_t gran = 0;
-  // On a device that maps memory a one-piece slab must come: a refusal here is a failure, not a skip.
-  require(prefill_vmm_alloc(&m, 1, &gran, 1) && m.prefill_slab && gran > 0,
-          "prefill_vmm_alloc gives a one-piece VMM slab where the driver maps memory");
-  gran = m.prefill_slab->gran;
-  prefill_vmm_free(&m);
-  size_t actual = 0;
-  void* va = prefill_vmm_alloc(&m, 4 * gran, &actual, 4 * gran);
-  require(va != nullptr && m.prefill_slab && m.prefill_slab->handles.size() == 4,
-          "prefill_vmm_alloc creates 4-piece VMM slab");
-  m.prefill_bytes = actual;
-
-  // Simulate two strata sessions holding 4 and 2 pieces of the shared prefill slab.
-  flyx_seq s_big, s_small;
-  s_big.m = &m;
-  s_big.shared_prefill = m.prefill_slab;
-  s_big.prefill_shared = 4 * gran;
-  s_big.staging.push_back({});  // mark mapped/staging non-empty as build_mapped does
-  m.prefill_slab->hold(4);
-
-  s_small.m = &m;
-  s_small.shared_prefill = m.prefill_slab;
-  s_small.prefill_shared = 2 * gran;
-  s_small.staging.push_back({});
-  m.prefill_slab->hold(2);
-
-  // Shrink prefill slab to 1 piece: 3 pieces must stay in kept while s_big holds 4.
-  size_t fresh = 0;
-  require(prefill_vmm_resize(&m, gran, &fresh), "prefill_vmm_resize shrinks to 1 piece");
-  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
-  require(m.prefill_slab->handles.size() == 1 && m.prefill_slab->kept.size() == 3,
-          "shrunk slab keeps 3 pieces while 4-piece holder is open");
-  flyx_memory_info mem{};
-  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == 4 * gran && mem.workspace_kept == 4 * gran,
-          "memory() reports 4-piece workspace and workspace_kept before close");
-
-  // Closing s_big drops max holder from 4 to 2: pieces [2, 4) must be reclaimed immediately.
-  s_big.release_mapped();
-  require(m.prefill_slab->kept.size() == 1, "closing 4-piece session reclaims pieces above remaining 2-piece holder");
-  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == 2 * gran && mem.workspace_kept == 2 * gran,
-          "memory() drops workspace and workspace_kept to 2 pieces");
-
-  // Closing s_small drops max holder to 0: remaining kept piece is reclaimed and workspace == 1 piece.
-  s_small.release_mapped();
-  require(m.prefill_slab->kept.empty(), "closing last session reclaims all kept pieces");
-  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == gran && mem.workspace_kept == 0,
-          "memory() drops workspace to 1 piece and workspace_kept to 0");
-
-  // Grow back to 4 pieces (launching default-stream cudaMemset on the new tail) and immediately shrink + reclaim:
-  // prefill_vmm_resize() must synchronize before unmapping the newly zeroed tail pages.
-  require(prefill_vmm_resize(&m, 4 * gran, &fresh), "prefill_vmm_resize grows back to 4 pieces");
-  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
-  require(prefill_vmm_resize(&m, gran, &fresh), "prefill_vmm_resize immediately shrinks grown slab to 1 piece");
-  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
-  require(m.prefill_slab->handles.size() == 1 && m.prefill_slab->kept.empty(),
-          "immediate shrink after grow releases unheld tail pieces cleanly");
-  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == gran && mem.workspace_kept == 0,
-          "memory() succeeds after grow-then-shrink with no async VMM page fault");
-
-  prefill_vmm_free(&m);
-}
-
 void resolve_expert_path_guards() {
   // Build a minimal synthetic NVFP4 MoE model desc whose cold CPU offload exceeds any realistic host/commit room
   // (or triggers plan_offload refusal when pinned budget is tight), and verify:
@@ -7805,7 +7724,7 @@ int main(int argc, char** argv) {
     new_kinds_in_descriptor_checks();
     mlp_body_stages();
     new_kinds_session_estimates();
-    prefill_slab_zero_refused();
+    pool_vmm_buf_lifecycle();
     expert_staging();
     expert_group_delivery();
     mxfp4_pass_limits();
@@ -7861,7 +7780,6 @@ int main(int argc, char** argv) {
     env_aliases();
     plan_facts_static_key_and_cache();
     plan_apply_validation();
-    prefill_slab_reclaim_on_close();
     resolve_expert_path_guards();
     separate_gate_up_cold_visit();
     ddr_handoff_bounded_cancel();

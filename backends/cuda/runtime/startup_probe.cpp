@@ -841,12 +841,11 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
         }
       }
       shared_prefill.lock();
-      if (m->prefill_rows >= R && !m->prefill_lm_active && !m->prefill_owner && !m->prefill_dirty) {
+      if (m->prefill_rows >= R && !m->prefill_lm_active && !m->prefill_dirty) {
         if (m->prefill_ev) CK(cudaStreamWaitEvent(s.st, m->prefill_ev, 0));
         use_bufs = &m->prefill_bufs;
       } else {
         shared_prefill.unlock();
-        // Never resize the live slab: a sequence can own its backing pages.
         const int rc = alloc_prefill_buffers(m, &dummy_plan, R);
         if (rc != 0) {
           out->vram_skipped = rc == FLYX_ERR_OOM;

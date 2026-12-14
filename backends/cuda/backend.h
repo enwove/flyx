@@ -800,37 +800,6 @@ inline double load_clock() {
 // tensor's blocks at load is the CPU's work, and the threads' reads of the file keep the disk busy.
 void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
-// Physical VMM pieces backing the model's prefill workspace, shared with sessions' strata copy pools.
-// Ref-counted so existing sessions keep valid mappings if a wider plan grows the slab past its addresses.  At one range
-// of addresses reserved for wider ones (prefill_vmm_resize): handles back [0, bytes) of it; kept, the pieces after
-// them a narrowing unmapped that a pool still maps (the device keeps them while it does), mapped again first when it
-// widens; holders, the pieces each pool maps from the start (hold, unhold).
-struct VmmSlab {
-  std::vector<unsigned long long> handles, kept;
-  size_t gran = 0, bytes = 0;
-  std::mutex mu;
-  std::multiset<size_t> holders;
-  void hold(size_t pieces);
-  void unhold(size_t pieces);
-  size_t held();  // the most pieces a pool maps
-  ~VmmSlab();  // runtime/tiers.cpp
-};
-
-// reserve: the addresses to reserve for the slab and the wider ones it may become (at least `bytes`).
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0,
-                        const std::source_location& where = std::source_location::current());
-void prefill_vmm_free(flyx_bmodel* m);
-// Testing: the next prefill_vmm_alloc's zeroing of its fresh slab fails with `error` (a cudaError_t) instead of
-// reaching the device; 0 disarms.
-void prefill_zero_fault_for_test(int error);
-// The slab made `bytes` (rounded to pieces) at its own addresses: narrower, the pieces past it unmapped and released
-// but those a pool still maps (kept); wider, kept pieces mapped again and new ones made, those zeroed.  false where it
-// cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider
-// pieces find no room, the slab then as it was.  *fresh: the first byte of the pieces made new (bytes where none).
-bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
-// Release any kept physical pieces above the current max holder count (called under m->prefill_mu after unhold).
-void prefill_vmm_reclaim(flyx_bmodel* m);
-
 // keep_lent_pages (ABI 75): the device pages a prefill loan's lend frees (relocate_expert_page), kept while on for
 // its temporary plan's buffers (lent_pages_range) and, once that plan is freed, for the grow that returns them, so a
 // loan neither frees nor takes device memory.  Windows gave back as free memory about half of what a lend freed (NVML's
@@ -992,9 +961,9 @@ size_t copy_chunk_span(const KvBuf& b, int positions);
 // strata_copy_chunks=0 (auto): a copy at the full context in this many chunks where the ring is used.
 constexpr int kCopyChunksAuto = 16;
 // The device bytes a session's pool takes of its own (flyx_seq::pool_finish) for `need` bytes of copies on the device
-// and the copy ring past them: they overlay the K/V stagings, idle while rounds read only the copies, and past them
-// the model's prefill slab (`prefill_avail` bytes, the model's: 0 without one); only past both their own.
-size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_t gran);
+// and the copy ring past them: they overlay the K/V stagings, idle while rounds read only the copies; only past them
+// does the pool take more of its own.
+size_t pool_owned(size_t need, size_t staging_bytes, size_t gran);
 struct CopyRingTiming {
   double bytes_per_ms = 0;
   double extra_node_ms = 0;
@@ -1215,7 +1184,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::RowNeeds need;
 
   // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
-  // them; with VMM (prefill_slab) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
+  // them; with VMM (prefill_vmm) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
   int prefill_rows = 0;
   bool startup_cold_probes = false;  // enabled by the measured pass planner
   std::multiset<int> prefill_plans;  // shared prefill widths (lower, plan_free; under prefill_mu)
@@ -1247,14 +1216,13 @@ struct flyx_bmodel : ModelAllocations {
   bool prefill_lm_active = false;  // true when shared prefill_bufs currently hold layer-major banks
   const char* layer_major_model_refusal = nullptr;  // the offload planner's descriptor check
   std::vector<void*> prefill_allocs;
-  std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
-  unsigned long long prefill_va = 0;
-  size_t prefill_va_bytes = 0;     // mapped at prefill_va (prefill_slab's bytes)
-  size_t prefill_va_reserved = 0;  // the addresses reserved there: prefill_vmm_resize widens within them
-  void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after a strata session borrowed the slab
+  // Shared carried prefill workspace backed by DevicePool granules when VMM is available (unified with PagedRuntime).
+  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> prefill_vmm;
+  void* prefill_vmm_ptr = nullptr;      // cached prefill_vmm->data() (under prefill_mu)
+  std::atomic<size_t> prefill_vmm_bytes{0};
+  void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after vision borrows the workspace
   size_t prefill_zero_bytes = 0;
-  flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
-  bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
+  bool prefill_dirty = false;           // true when prefill workspace was written by vision or resized since last prefill
   size_t prefill_bytes = 0;
   std::atomic<size_t> owned_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
   flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
@@ -1269,6 +1237,7 @@ struct flyx_bmodel : ModelAllocations {
   bool qsa_stage_fp8 = false;
   size_t qsa_stage_cap_bytes = 0;
   std::atomic<size_t> qsa_stage_held{0};
+  std::atomic<size_t> qsa_stage_vmm_bytes{0};
   std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> qsa_stage_vmm;
   void* qsa_stage_raw = nullptr;
   flyx::cuda::KvRef qsa_stage_kv[2]{};
@@ -1343,8 +1312,11 @@ struct flyx_bmodel : ModelAllocations {
     if (prefill_embed_rows) cudaFree(prefill_embed_rows);
     if (prefill_pos3d) cudaFree(prefill_pos3d);
     qsa_stage_vmm.reset();
+    qsa_stage_vmm_bytes.store(0, std::memory_order_relaxed);
     if (qsa_stage_raw) cudaFree(qsa_stage_raw);
-    flyx::cuda::prefill_vmm_free(this);
+    prefill_vmm.reset();
+    prefill_vmm_ptr = nullptr;
+    prefill_vmm_bytes.store(0, std::memory_order_relaxed);
     for (void* p : prefill_allocs) cudaFree(p);
     if (vision_disk_stage) cudaFreeHost(vision_disk_stage);
   }
@@ -1798,7 +1770,6 @@ struct flyx_seq {
   void print_profile();
 
   void release_mapped();  // runtime/tiers.cpp
-  void release_prefill_pool();  // runtime/tiers.cpp
   ~flyx_seq() {
     if (st) cudaStreamSynchronize(st);
     if (stage_side.st) cudaStreamSynchronize(stage_side.st);
@@ -1808,7 +1779,6 @@ struct flyx_seq {
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
     if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
-    release_prefill_pool();
     if (profile) print_profile();
     for (auto e : prof_ev)
       if (e) cudaEventDestroy(e);
@@ -1988,9 +1958,8 @@ struct flyx_seq {
   // sequence's stream: to the pool (dev), the 16s of positions written since the copy last moved (copy_dirty_from on)
   // and what the stagings wrote over (their rows up to staged_to); to host memory, the positions written.
   std::vector<unsigned long long> pool_pieces;  // the pool's own memory, a piece of the granularity each
-  std::shared_ptr<flyx::cuda::VmmSlab> shared_prefill;  // model's prefill VMM slab mapped at [owned_pool_bytes, pool_bytes)
   unsigned long long pool_va = 0;
-  size_t pool_bytes = 0, owned_pool_bytes = 0, prefill_shared = 0, staging_bytes = 0, copy_bytes = 0;
+  size_t pool_bytes = 0, owned_pool_bytes = 0, staging_bytes = 0, copy_bytes = 0;
   // The copies in host memory: copy_host of the copies (flyx_seq_layout), spread over the layers. A round that reads
   // only the copy scans each a chunk of its splits at a time (CopyPlan) through the copy ring: copy_ring buffers of
   // copy_chunk_bytes in the pool from copy_stage_off, after the copies on the device, each holding copy_chunk_positions
@@ -2019,8 +1988,7 @@ struct flyx_seq {
   flyx::cuda::StrataChunks::View copy_view(const flyx::cuda::KvBuf& kb, int slot, int first) const;
   void copy_chunks(const flyx::cuda::KvBuf& kb, const flyx::cuda::DevParams* P, int rows, cudaStream_t st,
                    flyx::cuda::StrataChunks* out);
-  bool copy_pooled = false, copy_dev = false, prefill_clobbered = true;
-  bool uses_shared_prefill() const { return prefill_shared > 0 && shared_prefill && m && shared_prefill == m->prefill_slab; }
+  bool copy_pooled = false, copy_dev = false;
   int copy_dirty_from = 0, staged_to = 0;
   void pool_finish();
   void copy_home(bool dev);

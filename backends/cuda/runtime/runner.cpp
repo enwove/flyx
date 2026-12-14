@@ -274,17 +274,6 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     move(s->head_ckp[c], s->head_h, size_t(s->m->hidden) * sizeof(float));
 }
 
-// Before the shared prefill slab goes to another borrower: its owner's copy goes home, and prefill_ev marks the
-// end of that copy on the owner's stream for the borrower to wait on.  Under prefill_mu.
-void save_prefill_owner(flyx_bmodel* m) {
-  flyx_seq* prev = m->prefill_owner;
-  if (prev && prev->uses_shared_prefill()) {
-    prev->copy_home(false);
-    prev->prefill_clobbered = true;
-    CK(cudaEventRecord(m->prefill_ev, prev->st));
-  }
-}
-
 }  // namespace
 
 
@@ -617,10 +606,6 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       paged::ensure_active_paged_kv(m, s, prefill_end, s->st, /*lock_prefill=*/false);
     }
     RowBufs* bufs = p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
-    if (!p->owned_prefill_alloc) {
-      save_prefill_owner(m);
-      m->prefill_owner = nullptr;
-    }
     CK(cudaStreamWaitEvent(s->st, m->prefill_ev, 0));
     if (p->owned_prefill_in_pool) {
       if (!m->paged || !m->paged->owns_carried_prefill_in_arena(p->max_rows, p->owned_layer_major.sub_rows) ||
@@ -1253,11 +1238,10 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
     unsigned char* stage_base = nullptr;
     int n_slots = 0;
     bool borrowed = false;
-    void* prefill_base = m->prefill_va ? reinterpret_cast<void*>(m->prefill_va)
-                                       : (!m->prefill_allocs.empty() ? m->prefill_allocs[0] : nullptr);
+    void* prefill_base = m->prefill_vmm_ptr
+                             ? m->prefill_vmm_ptr
+                             : (!m->prefill_allocs.empty() ? m->prefill_allocs[0] : nullptr);
     auto claim_prefill = [&]() {
-      save_prefill_owner(m);
-      m->prefill_owner = nullptr;
       if (m->prefill_ev) CK(cudaStreamWaitEvent(sg.st, m->prefill_ev, 0));
       if (dma_sg.st && m->prefill_ev) CK(cudaStreamWaitEvent(dma_sg.st, m->prefill_ev, 0));
       m->prefill_dirty = true;
@@ -1796,7 +1780,7 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
     size_t workspace = 0;
     {
       std::lock_guard<std::mutex> lock(m->prefill_mu);
-      if (m->prefill_va || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
+      if (m->prefill_vmm_ptr || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
     }
     const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
     const size_t gran = use_paged_vmm ? m->paged->device_pool().granule() : vmm_granularity();
@@ -1884,13 +1868,10 @@ int flyx_seq::strata_phase(int rows) const {
 
 namespace flyx::cuda {
 
-// Where a round's copy is: in the pool for a round that reads only the copy, else at home in host
-// memory, the stagings free for the caches; and what the round writes, and stages.  When the session shares the
-// model's VMM prefill slab, coordinate ownership under prefill_mu (at most one session holds it at a time).
-// Callers holding prefill_mu across submission pass prefill_locked = true.  A round reading only the copy, with copies
+// Where a round's copy is: in the pool for a round that reads only the copy, else at home in host memory, the
+// stagings free for the caches; and what the round writes, and stages.  A round reading only the copy, with copies
 // in host memory: their chunks planned for launches at committed prefix `anchor` (flyx_seq::plan_copies).
-void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_pool = true,
-              bool prefill_locked = false) {
+void copy_for(flyx_seq* s, int strata, int rows, int anchor) {
   const bool copy_only = strata == kStrataAll;
   if (copy_only && s->copy_ring > 0) s->plan_copies(anchor);
   const long long reach = (long long)s->position + s->in_flight_rows() + rows;
@@ -1900,34 +1881,10 @@ void copy_for(flyx_seq* s, int strata, int rows, int anchor, bool allow_prefill_
     for (const KvBuf& b : s->kv)
       if (b.vk && reach > b.staged_cap())
         throw std::logic_error("cuda: a round would read a cache past its staging");
-  const bool shared = s->uses_shared_prefill();
-  const bool want_dev = copy_only && (allow_prefill_pool || !shared);
   // A pooled copy can move once on entry to decode. Sampling ordinary layer visits misses that transfer.
-  const bool meter = s->bus_bill && s->bus_bill->decoding() && s->copy_pooled && s->copy_dev != want_dev;
+  const bool meter = s->bus_bill && s->bus_bill->decoding() && s->copy_pooled && s->copy_dev != copy_only;
   if (meter) s->bus_bill->mark(s);
-  if (shared) {
-    auto* m = const_cast<flyx_bmodel*>(s->m);
-    std::unique_lock<std::mutex> lock(m->prefill_mu, std::defer_lock);
-    if (!prefill_locked) lock.lock();
-    if (want_dev) {
-      if (m->prefill_owner != s) {
-        save_prefill_owner(m);
-        CK(cudaStreamWaitEvent(s->st, m->prefill_ev, 0));
-        m->prefill_owner = s;
-      }
-      m->prefill_dirty = true;
-      s->copy_home(true);
-    } else {
-      s->copy_home(false);
-      if (m->prefill_owner == s) {
-        s->prefill_clobbered = true;
-        CK(cudaEventRecord(m->prefill_ev, s->st));
-        m->prefill_owner = nullptr;
-      }
-    }
-  } else {
-    s->copy_home(want_dev);
-  }
+  s->copy_home(copy_only);
   if (meter) s->bus_bill->finish_copy_transition(s);
   s->copy_written(s->position);
   if (!copy_only) s->staged(int(std::min<long long>(reach, s->cap)));
@@ -1956,7 +1913,7 @@ const flyx_stop_policy* set_stop_policy(flyx_seq* s, const flyx_plan* p, const f
 
 // Round r's parts that follow its rows (r->ps.rows): the strata phase, its copies, its graph's key and the per-token
 // hybrid's row classes, both of them where the device picks the rows an adaptive round verifies.
-void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
+void shape_round(RoundPass* r, flyx_seq* s) {
   Pass& ps = r->ps;
   const flyx_plan* p = ps.p;
   const int rows = ps.rows;
@@ -1966,7 +1923,7 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
   // memory are read in chunks planned at the prefix: its graph is captured again as the prefix moves on.
   const bool hosted = s->copy_ring > 0 && ps.strata == kStrataAll;
   r->prefix = hosted ? s->position / 16 * 16 : 0;
-  copy_for(s, ps.strata, rows, r->prefix, true, prefill_locked);
+  copy_for(s, ps.strata, rows, r->prefix);
   r->key = std::make_pair(p, (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
   if (p->adaptive() && !r->device_stops) r->key.second |= 1 << 10;  // its graph is a whole round's, not the conditional
   if (s->m->cpu_workers()) {
@@ -1994,7 +1951,7 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
 }
 
 // A round of plan p on s, its parameters uploaded.
-RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool prefill_locked = false) {
+RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   set_gen(s, g);  // the same for every width: switching widths uploads nothing
   set_drafts(s, g);
   if (p->tree) set_tree(s, p, g);
@@ -2003,7 +1960,7 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
   r.policy = policy;
   r.device_stops = adaptive_graph::can_stop(s, p);
   r.ps.relaxed = p->width > 0 && relaxed(g);
-  shape_round(&r, s, prefill_locked);
+  shape_round(&r, s);
   r.ps.v = rows_of(s);
   return r;
 }
@@ -2135,28 +2092,22 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
         }
       }
     }
-    // Hold prefill_mu across submission when sharing the VMM prefill slab so another session cannot evict
-    // prefill_owner before this round's work is queued on s->st (lock order: prefill_mu before batch->mu).
-    const bool shared = s->uses_shared_prefill();
-    std::unique_lock<std::mutex> prefill_lock(s->m->prefill_mu, std::defer_lock);
-    if (shared) prefill_lock.lock();
     if (!s->qsa_layers.empty()) {
       s->qsa_round_dirty = true;
       if (s->m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
-        if (!prefill_lock.owns_lock()) prefill_lock.lock();
+        std::lock_guard<std::mutex> prefill_lock(s->m->prefill_mu);
         release_qsa_stage(s->m);
-        if (!shared) prefill_lock.unlock();
       }
     }
     const bool audit = s->bus_bill && s->bus_bill->launch(!p->adaptive());
-    RoundPass r = round_pass(p, s, g, shared);
+    RoundPass r = round_pass(p, s, g);
     const bool device_stops = r.device_stops;
     if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
     const int64_t exact_round_end = int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(ps.rows);
     ensure_seq_demand_buffers(s, exact_round_end, s->st);
     if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
-      paged::ensure_active_paged_kv(s->m, s, exact_round_end, s->st, /*lock_prefill=*/!shared);
+      paged::ensure_active_paged_kv(s->m, s, exact_round_end, s->st, /*lock_prefill=*/true);
     }
     flyx::cuda::audit::step("round", 0, ps.rows);
     const int row_class = ps.rows >= kHybridTakeWideRows;
@@ -2743,22 +2694,15 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       return rc;
   }
   BatchRounds& B = *m->batch;
-  bool any_shared = false, any_qsa = false;
-  for (int i = 0; i < n; ++i) {
-    any_shared = any_shared || seqs[ord[i]]->uses_shared_prefill();
-    any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
-  }
+  bool any_qsa = false;
+  for (int i = 0; i < n; ++i) any_qsa = any_qsa || !seqs[ord[i]]->qsa_layers.empty();
   return guarded([&] {
-    // Lock order: prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may hold prefill_mu).
-    std::unique_lock<std::mutex> prefill_lock(m->prefill_mu, std::defer_lock);
-    if (any_shared) prefill_lock.lock();
     if (any_qsa) {
       for (int i = 0; i < n; ++i)
         if (!seqs[ord[i]]->qsa_layers.empty()) seqs[ord[i]]->qsa_round_dirty = true;
       if (m->qsa_stage_held.load(std::memory_order_acquire) > 0) {
-        if (!prefill_lock.owns_lock()) prefill_lock.lock();
+        std::lock_guard<std::mutex> prefill_lock(m->prefill_mu);
         release_qsa_stage(m);
-        if (!any_shared) prefill_lock.unlock();
       }
     }
     std::lock_guard<std::mutex> lock(B.mu);
@@ -2775,7 +2719,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     bp.v.L = Launch{B.st, &lead->own.scratch, &m->opt.kernels, nullptr, &B.side};
     BatchKey key;
     key.n = n;
-    bool prefill_claimed = false;
     bool any_page_exact = false;
     for (int i = 0, at = 0; i < n; ++i) {
       const int idx = ord[i];
@@ -2788,13 +2731,10 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       s->snap_pos = -1;  // rounds write the round slots
       set_gen(s, gens[idx]);
       set_drafts(s, gens[idx]);
-      const bool allow_shared = (strata == kStrataAll) && s->uses_shared_prefill() && !prefill_claimed;
-      if (allow_shared) prefill_claimed = true;
       // A batch's graph is the same for every launch of its key: its copy chunks are planned at the start of the
       // sequence's span of positions, which the key holds (copy_epoch below).
       const int copy_epoch = s->copy_ring > 0 && strata == kStrataAll ? s->position / kCopyPrefixSpan : -1;
-      copy_for(s, strata, seq_rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan, allow_shared,
-               any_shared);  // on the sequence's stream, before the batch's waits
+      copy_for(s, strata, seq_rows, copy_epoch < 0 ? 0 : copy_epoch * kCopyPrefixSpan);  // on the sequence's stream, before the batch's waits
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
