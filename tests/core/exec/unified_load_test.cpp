@@ -156,8 +156,10 @@ int main(int argc, char** argv) {
   bool without_tree = false;
   for (const auto path : {argv[1], argv[2]}) {
     auto e = std::make_unique<Engine>();
+    err.clear();
     const bool ok = e->load(path, o, &err);
-    check(ok && !e->new_planner_active(), "host materialization through unified load: " + err);
+    check(ok && e->bmodel() && e->backend_name() == o.backend && !e->unified_manifest_load(),
+          "host materialization through unified load: " + err);
     if (ok && path == argv[2]) without_tree = !e->model().model_tree();
   }
 

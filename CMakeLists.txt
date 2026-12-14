@@ -247,7 +247,6 @@ add_library(flyx_core STATIC
   core/exec/scheduler.cpp
   core/exec/startup_measurement.cpp
   core/exec/telemetry.cpp
-  core/exec/plan_shadow.cpp
   core/exec/apply_candidate.cpp
   core/exec/shape_executor.cpp
   core/exec/forced_shape.cpp

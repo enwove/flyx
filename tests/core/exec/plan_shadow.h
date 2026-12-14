@@ -1,9 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The per-request plan chooser in shadow mode (unified planner, migration step 3): at load, every candidate plan's
-// session layout as the load's own placement would make it (core/plan/chooser.h's candidates on their own rooms);
-// at each request, the forecast of every candidate beside the plan that ran, and what that plan measured.  It moves
-// nothing: the plan that runs is the load's.  The verbose log, GET /v1/telemetry ("plan_chooser") and bench records
-// ("plan") show it.
+// Historical chooser and wire-format fixtures. Production telemetry no longer constructs these records.
 #pragma once
 
 #include <cstdint>
@@ -24,15 +20,6 @@
 
 namespace flyx {
 
-// Per-request old-vs-new shadow comparison (behind FLYX_USE_NEW_PLANNER;
-// default path leaves it inactive and omits it from JSON so the default
-// telemetry stays unchanged). old_choice is the old chooser's pick (chosen);
-// new_choice stays empty until an old-vs-new comparison exists (the picked
-// plan itself logs in picked_plan below); agrees is nullopt until a real
-// comparison exists, status is "unknown" (or "unavailable" with a reason)
-// until then, and active marks where the new planner ran. Never copies
-// old_choice into new_choice and never reports agrees true without a real
-// comparison.
 struct PlannerComparison {
   std::string old_choice;
   std::string new_choice;
@@ -100,10 +87,6 @@ struct PlanRecord {
   // from Step 4 (Commit 6 wires the PlanTable pick). Empty arrays stay out of
   // default JSON so default telemetry is unchanged.
   std::vector<plan::MeasuredTimeDiff> measured_time_diff;
-  // Per-request old-vs-new shadow comparison (see PlannerComparison above).
-  // Inactive (active=false) by default and omitted from JSON; active with
-  // old/new/agrees when FLYX_USE_NEW_PLANNER wires the new selector in
-  // shadow beside the old chooser.
   PlannerComparison planner_comparison;
   // The prompt's other execution orders, priced (not candidates: nothing runs them yet): passes of other rows on each
   // path, static (the load's workspace grown) or borrowed (scratch from the unwritten reservation for the prompt), and
@@ -263,19 +246,12 @@ class PlanShadow {
   };
   bool init(const LoadState& s);
   bool active() const { return active_; }
-  // Records ONE owned, generation-checked snapshot for request-boundary
-  // shadow. Called by the engine behind FLYX_USE_NEW_PLANNER only; default
-  // path never calls it and shadow stays inactive.
   void set_shadow_snapshot(ShadowSnapshot snap);
   uint64_t shadow_version() const;
   // Bumps the shadow generation (borrow/return, residency change, live
   // apply, retry/reopen): stale wall timings never bind to a new placement.
   // Only invalidates the snapshot when placement must be re-resolved.
   void advance_shadow_version(bool invalidate_placement = false);
-  // Test hook invoked outside mu_ immediately after the shadow L2 quote and before
-  // re-locking mu_ to check generation and publish (no-op when unset).
-  void run_before_saving_for_test(std::function<void()> hook);
-
   // A request's bracket: counters at its start; the record at its end (after the backend's request boundary).
   struct Begin {
     flyx_plan_facts facts{};
@@ -340,7 +316,6 @@ class PlanShadow {
   // invalid and request-boundary shadow stays unavailable.
   ShadowSnapshot shadow_snapshot_;
   uint64_t shadow_version_ = 0;
-  std::function<void()> before_publish_hook_;
 };
 
 // Canonical old-vs-new placement comparison (telemetry only, never a decision).

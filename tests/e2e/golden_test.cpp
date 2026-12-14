@@ -5932,7 +5932,6 @@ int main(int argc, char** argv) {
     auto check_zero_legacy = [&](const Engine& e, const std::string& label) {
       check(e.unified_manifest_load(), label + ": took unified manifest load");
       check(e.unified_loop_available(), label + ": runs unified execution loop");
-      check(!e.new_planner_active(), label + ": zero legacy new_planner");
       check(!e.forced_shape_active(), label + ": zero legacy ForcedShape");
       check(!e.api()->legacy_migratable_host_bytes, label + ": no legacy migration callback");
       flyx_memory_info mi{};

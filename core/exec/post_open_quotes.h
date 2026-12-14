@@ -1,8 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Shared post-open L2 quote-issuing helper (2D offload Section 3: "Two kinds of
-// candidate, two admission rules"). Callable by both Engine and
-// tests/e2e/step4_startup_probe so stay and loan quotes are built identically
-// against live free VRAM from MemoryTable's snapshot.
+// Build post-open stay and loan quotes against live free VRAM from the MemoryTable snapshot.
 #pragma once
 
 #include <cstdint>

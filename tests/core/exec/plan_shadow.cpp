@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/exec/budget.h"
-#include "core/exec/plan_shadow.h"
+#include "tests/core/exec/plan_shadow.h"
 
 #include <algorithm>
 #include <array>
@@ -57,18 +57,6 @@ ShadowSnapshot::PlacementSource classify_placement_source(const ShadowSnapshot& 
     return ShadowSnapshot::PlacementSource::estimated;
   }
   return ShadowSnapshot::PlacementSource::unknown;
-}
-
-const char* placement_source_name(ShadowSnapshot::PlacementSource src) {
-  switch (src) {
-    case ShadowSnapshot::PlacementSource::observed:
-      return "observed";
-    case ShadowSnapshot::PlacementSource::estimated:
-      return "estimated";
-    case ShadowSnapshot::PlacementSource::unknown:
-      return "unknown";
-  }
-  return "unknown";
 }
 
 // The exact target bytes per position include indexed attention. Only ordinary global K/V scans that whole suffix.
@@ -484,11 +472,6 @@ void PlanShadow::advance_shadow_version(bool invalidate_placement) {
   std::lock_guard lock(mu_);
   ++shadow_version_;
   if (invalidate_placement) shadow_snapshot_.valid = false;
-}
-
-void PlanShadow::run_before_saving_for_test(std::function<void()> hook) {
-  std::lock_guard lock(mu_);
-  before_publish_hook_ = std::move(hook);
 }
 
 ShadowSnapshot capture_live_shadow_snapshot(
@@ -1192,158 +1175,6 @@ void PlanShadow::apply_live(const flyx_backend_api* api, flyx_bmodel* bm, Begin*
               static_cast<unsigned long long>(epoch_), b->applied.c_str(), a.hybrid_start);
 }
 
-namespace {
-
-// Baked state for the shadow pick attempt: per-layer residency and static
-// expert shapes from the live snapshot and L2 matrix. Candidate-specific L2
-// overlays, KV write-back, and directional move bytes stay on each L2-issued
-// QuotedCandidate (never merged by experts_per_layer, never blanket-applied).
-plan::BakedState shadow_baked_state(const ShadowSnapshot& snap, const std::vector<plan::MemoryEntry>& entries,
-                                    int top_k) {
-  plan::BakedState b;
-  int layers = 0;
-  for (const auto& e : entries) layers = std::max(layers, e.layer + 1);
-  b.residency.assign(size_t(std::max(0, layers)), plan::LayerResidency{});
-  b.layer_static.assign(size_t(std::max(0, layers)), plan::LayerStatic{});
-  std::vector<int> experts(size_t(std::max(0, layers)), 0);
-  for (const auto& e : entries) {
-    if (e.kind == plan::MemoryEntry::Kind::moe_expert && e.drafter_id < 0 && e.layer >= 0)
-      experts[size_t(e.layer)] = std::max(experts[size_t(e.layer)], e.expert + 1);
-  }
-  const bool hosted_active =
-      snap.seq_layout && snap.seq_size && snap.seq_layout->method != FLYX_KV_READ_ALL &&
-      std::min(snap.seq_layout->copy_host, snap.seq_size->copies) > 0;
-  for (int l = 0; l < layers; ++l) {
-    b.residency[size_t(l)].dense_on_device = l < snap.gpu_layers;
-    b.residency[size_t(l)].resident_experts = std::max(0, snap.gpu_experts_per_layer);
-    b.residency[size_t(l)].kv_device_positions = snap.seq_size ? snap.seq_size->device_positions : 0;
-    b.layer_static[size_t(l)].experts = experts[size_t(l)];
-    b.layer_static[size_t(l)].top_k = top_k;
-    if (hosted_active && size_t(l) < snap.layer_host_kv_copy_bytes_per_pos.size() &&
-        snap.layer_host_kv_copy_bytes_per_pos[size_t(l)] > 0.0) {
-      b.layer_static[size_t(l)].has_host_kv_copy = true;
-      b.layer_static[size_t(l)].host_kv_copy_bytes_per_pos = snap.layer_host_kv_copy_bytes_per_pos[size_t(l)];
-    }
-  }
-  b.cpu_threads = 1;  // the real CPU pool width lands with Step 4 measurement
-  b.shared_row_buffers = std::max(1, snap.rows_per_pass);
-  const int fallback_strata = snap.seq_layout ? snap.seq_layout->strata_from : 0;
-  b.start_candidate_id = make_shadow_quote_request(snap, fallback_strata).current_candidate_id;
-  b.end_candidate_id = b.start_candidate_id;
-  return b;
-}
-
-// One shadow pick attempt (telemetry-only, never applied): enumerate ONE
-// L2-issued QuotedCandidate list, thread it straight into PlanTable::build,
-// and pick the representative unit. Until Step 4 measures, the build refuses
-// naming the missing scopes.
-PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTable& table, int prompt_rows,
-                               int prompt_start, int new_tokens, const plan::Observed& o) {
-  (void)table;
-  PickedPlanLog log;
-  log.attempted = true;
-  auto seam_names = [] {
-    plan::PlanSeamNames s;
-    s.work_key = plan::work_key_implementation_name();
-    s.layout_generator = plan::LayoutGenerator::implementation_name();
-    s.layer_inputs = plan::layer_inputs_implementation_name();
-    s.split_passes = plan::split_passes_implementation_name();
-    s.pricer = plan::PassPricer::implementation_name();
-    s.time_source = plan::TimeSource::implementation_name();
-    s.expert_touch = plan::ExpertTouchSource::implementation_name();
-    s.move_cost = plan::MoveCost::implementation_name();
-    s.choose = plan::choose_implementation_name();
-    s.prices = plan::PlanPrices::implementation_name();
-    return s;
-  };
-  log.seams = seam_names();
-  const plan::MemorySizeCalculator shape = shadow_memory_size_calculator(snap);
-  const plan::BakedState baked = shadow_baked_state(snap, shadow_memory_entries(snap), std::max(0, shape.topk));
-  std::vector<plan::OffloadPlan> candidate_plans;
-  {
-    const int r0_exp =
-        baked.residency.empty() ? 0 : baked.residency.front().resident_experts;
-    const bool dense_ok =
-        baked.residency.empty() ? (snap.gpu_layers > 0) : baked.residency.front().dense_on_device;
-    std::vector<int> widths;
-    if (snap.rows_per_pass > 0) widths.push_back(snap.rows_per_pass);
-    if (baked.shared_row_buffers > 0) widths.push_back(baked.shared_row_buffers);
-    if (widths.empty()) widths.push_back(1);
-    std::sort(widths.begin(), widths.end());
-    widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
-    for (int w : widths) {
-      candidate_plans.push_back(plan::make_uniform_plan(baked.layer_count(), dense_ok, r0_exp, w));
-    }
-  }
-  if (candidate_plans.empty()) {
-    log.refusal = "no unit candidates generated";
-    return log;
-  }
-  plan::SpeedTable speed;  // the shadow holds no measured series yet (Step 4 measures)
-  speed.version = snap.generation;
-  plan::TimeSource time(speed, plan::BatchKind::single);
-  const interfaces::Model* quote_model = snap.model;
-  plan::LayerWorkIntoFn layer_work =
-      [quote_model](int layer, const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
-                    std::vector<interfaces::WorkStage>* stage_pool) -> bool {
-    if (!quote_model) return false;
-    interfaces::LayerWorkInput full = in;
-    full.layer_index = layer;
-    if (!quote_model->layer_work_into(full, out, stage_pool)) {
-      out = quote_model->layer_work(full);
-    }
-    return out.valid;
-  };
-  plan::PassPricer pricer(baked, speed, plan::BatchKind::single, std::move(layer_work));
-  if (quote_model) {
-    pricer.set_branch_points_fn([quote_model](int layer, const interfaces::LayerPlacementInput& placement,
-                                              int rows_max, int64_t ctx_max) {
-      return quote_model->layer_work_branch_points(layer, placement, rows_max, ctx_max);
-    });
-  }
-  plan::MoveCost moves(time);
-  plan::PlanDomain domain;
-  domain.kind = plan::BatchKind::single;
-  domain.rows_max = std::max({1, prompt_rows, o.rows});
-  domain.ctx_max = std::max({1, domain.rows_max, prompt_start + prompt_rows + new_tokens, o.length});
-  domain.collect_trace = false;
-  std::string build_missing;
-  auto built = plan::PlanPrices::build(domain, candidate_plans, pricer, moves, plan::choose, &build_missing, "shadow");
-  if (!built || !built->valid) {
-    log.refusal = build_missing.empty() ? "prices build failed" : build_missing;
-    return log;
-  }
-  const int rows = prompt_rows > 0 ? prompt_rows : std::max(1, o.rows);
-  const plan::WorkKey key = plan::make_single_key(rows);
-  const plan::SessionKv kv[] = {{key.session, prompt_rows > 0 ? prompt_start : std::max(0, o.length - rows)}};
-  plan::PickScratch scratch;
-  built->init_scratch(scratch);
-  const plan::PickedPlan picked = plan::pick_offload_plan(*built, key, scratch, {kv});
-  if (!picked.plan) {
-    log.refusal = std::string("lookup refused: ") + plan::no_plan_reason_name(picked.no_plan);
-    return log;
-  }
-  log.picked = true;
-  log.plan = *picked.plan;
-  log.total_ms = scratch.picked_total_ms;
-  log.move_out_ms = scratch.picked_move_out_ms;
-  log.pass_ms = scratch.picked_pass_ms;
-  log.move_back_ms = scratch.picked_move_back_ms;
-  double best_other = -1.0;
-  for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
-    if (int(i) == scratch.picked_merged_index || !scratch.evaluated[i].ok) continue;
-    if (best_other < 0.0 || scratch.evaluated[i].total_ms < best_other) {
-      best_other = scratch.evaluated[i].total_ms;
-    }
-  }
-  log.runner_up_hi = best_other;
-  log.runner_up_lo = best_other;
-  log.seams = built->seams;
-  return log;
-}
-
-}  // namespace
-
 PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const Begin& b, int prompt_start,
                            int prompt_rows, int passes, double prefill_ms, int rounds, int new_tokens, int rows_sum,
                            double decode_ms) {
@@ -1405,7 +1236,7 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
   r.at_start = b.at_start;
   r.choice_at_start = b.choice_at_start;
   if (b.choice_at_start >= 0) r.chosen_at_start = plan::candidate_name(b.at_start[size_t(b.choice_at_start)].plan);
-  std::unique_lock lock(mu_);
+  std::lock_guard lock(mu_);
   r.epoch = epoch_;
   r.ran = plan::candidate_name(candidates_[size_t(applied_ >= 0 ? applied_ : current_)]);
   if (o.round_ms > 0) {
@@ -1465,89 +1296,6 @@ PlanRecord PlanShadow::end(const flyx_backend_api* api, flyx_bmodel* bm, const B
       }
     const int pc = plan::choose(&plain, plain_current);
     if (pc >= 0) r.chosen_plain = plan::candidate_name(plain[size_t(pc)].plan);
-  }
-  if (plan::use_new_planner()) {
-    r.planner_comparison.active = true;
-    r.planner_comparison.old_choice = r.chosen;
-    r.planner_comparison.new_choice = "";
-    r.planner_comparison.new_quote_version = 0;
-    r.planner_comparison.new_quote_id = "";
-    r.planner_comparison.placement_source = "unknown";
-    r.planner_comparison.has_full_width_sample = true;
-    r.planner_comparison.agrees = std::nullopt;
-    r.planner_comparison.status = "unavailable";
-    // Bind ONE generation from input capture under mu_ all the way to
-    // publication under mu_; backend calls and ranking run without mu_.
-    const uint64_t bound_gen = b.shadow_version;
-    const ShadowSnapshot snap_base = shadow_snapshot_;
-    if (snap_base.valid) r.planner_comparison.has_full_width_sample = snap_base.has_full_width_sample;
-    const int snap_chunk = chunk_;
-    const uint64_t snap_workspace = workspace_;
-    const int snap_current = current_;
-    const std::vector<flyx_seq_layout> snap_placements = placements_;
-    const bool gen_match_before = !b.prefill_borrowed && snap_base.valid && (shadow_version_ == bound_gen);
-    const std::function<void()> before_publish = before_publish_hook_;
-    lock.unlock();
-
-    const bool have_layout_idx =
-        snap_current >= 0 && size_t(snap_current) < snap_placements.size() && size_t(snap_current) < b.layouts.size();
-    ShadowSnapshot live_snap;
-    if (gen_match_before && have_layout_idx) {
-      flyx_seq_layout snap_seq_layout = snap_placements[size_t(snap_current)];
-      snap_seq_layout.max_ctx = b.layouts[size_t(snap_current)].ctx;
-      live_snap = capture_live_shadow_snapshot(
-          snap_base, api, bm, snap_seq_layout, snap_base.gpu_experts_per_layer, snap_base.rows_per_pass,
-          snap_workspace, &f, std::nullopt, [this]() { return shadow_version(); });
-    }
-    const bool snap_ok = gen_match_before && have_layout_idx && live_snap.valid && !b.prefill_borrowed &&
-                         live_snap.generation == bound_gen && snap_chunk > 0 && live_snap.seq_layout.has_value();
-
-    std::vector<plan::MeasuredTimeDiff> shadow_diffs;
-    std::string shadow_reason;
-    bool gen_stale = !snap_ok;
-    if (snap_ok) {
-      // Single L2 boundary: the concrete MemoryTable plus the snapshot's own
-      // matrix and real shape (no side adapter).
-      plan::MemoryTable shadow_table(make_shadow_observed_sizing(live_snap),
-                                     shadow_memory_entries(live_snap),
-                                     shadow_memory_size_calculator(live_snap), {},
-                                     /*shadow_only=*/true);
-      const plan::QuoteRequest normal_req =
-          make_shadow_quote_request(live_snap, b.layouts[size_t(snap_current)].strata_from);
-      const auto shadow_needed =
-          shadow_table.memory_needed(normal_req, make_shadow_available_memory(live_snap), &shadow_reason);
-      if (shadow_version() != bound_gen) {
-        gen_stale = true;
-      } else if (shadow_needed && !shadow_needed->candidates.empty()) {
-        // New-planner shadow pick (telemetry-only): enumerate unit candidates
-        // from the L2 bills, build the unit table, and pick. Until Step 4
-        // measures, the build refuses naming the missing scopes; the refusal
-        // (or pick) is logged, never applied.
-        // Real steady-decode count excludes the prefill-chosen first token (new_tokens - 1).
-        const int steady_decode_tokens = std::max(0, new_tokens - 1);
-        r.picked_plan = shadow_pick_plan(live_snap, shadow_table, prompt_rows, prompt_start, steady_decode_tokens, o);
-      }
-    }
-    if (before_publish) before_publish();
-    lock.lock();
-    const bool gen_still_bound = !gen_stale && (shadow_version_ == bound_gen);
-    if (!gen_still_bound) {
-      r.measured_time_diff.clear();
-      r.picked_plan = PickedPlanLog{};
-    } else {
-      r.measured_time_diff = std::move(shadow_diffs);
-    }
-    r.planner_comparison.new_choice = "";
-    r.planner_comparison.new_quote_version = 0;
-    r.planner_comparison.new_quote_id = "";
-    r.planner_comparison.placement_source =
-        (gen_still_bound && snap_ok) ? placement_source_name(live_snap.placement_source) : "unknown";
-    r.planner_comparison.has_full_width_sample =
-        (gen_still_bound && snap_ok)
-            ? live_snap.has_full_width_sample
-            : (snap_base.valid ? snap_base.has_full_width_sample : true);
-    r.planner_comparison.agrees = std::nullopt;
-    r.planner_comparison.status = "unavailable";
   }
   outputs_ewma_ = outputs_ewma_ > 0 ? 0.8 * outputs_ewma_ + 0.2 * new_tokens : new_tokens;
   last_ = r;

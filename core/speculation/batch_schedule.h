@@ -25,7 +25,7 @@
 namespace flyx {
 
 // Calibrated cost of a shared batch: target_ms(total_rows) + extra_sessions + shared_draft_ms(items),
-// or under FLYX_USE_NEW_PLANNER the attached fused_decode PlanPrices keyed on real RequestShape geometry.
+// or, when supplied, the attached fused_decode PlanPrices keyed on real RequestShape geometry.
 class BatchCostModel {
  public:
   // Marginal fraction of a session's solo draft cost paid by additional sessions sharing the same drafter
@@ -53,7 +53,7 @@ class BatchCostModel {
   // Total shared-batch time (ms) for `n_sessions` sharing `rows` rows plus their `draft_ms`:
   // includes per-session mixer/state overhead beyond the single session already in target_ms().
   double batch_ms(int rows, int n_sessions, double draft_ms) const;
-  // When fused_prices_ is attached or required (FLYX_USE_NEW_PLANNER), queries pick_offload_plan using
+  // When fused_prices_ is attached or required, queries pick_offload_plan using
   // real per-request RequestShape geometry and outputs the picked OffloadPlan.
   // Returns < 0 with *refusal_out set on explicit refusal (zero clamping, zero fallback).
   double fused_batch_ms(std::span<const RoundCandidate* const> items, double draft_ms, plan::PickScratch& scratch,

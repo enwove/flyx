@@ -1,15 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Bench --prompts per-request width and prefix-reuse (Commander msg_ef27a153df7a, CPU-only side lane):
-//   (b) per-request "prefill_chunk" goes through the single forced-width path shared with --prefill-chunk
-//       (Engine::apply_per_request_prefill_chunk -> set_pass_rows -> plan::lower_prefill, plan_widths() single),
-//       and is restored after so nothing leaks to the next request;
-//   (c) "prefix_reuse": false prefills from token 0 on a repeated prompt (Session::prepare allow_reuse=false),
-//       while true reuses the prefix.
-//   Under FLYX_USE_NEW_PLANNER=1 the width is held, never lowered ahead of the plan (the pick is held to it, a width
-//       with no candidate is refused, nothing leaks): tests/core/exec/new_planner_load_test.cpp
-//       (per_request_forced_width_new_planner) and tests/core/plan/plan_prices_test.cpp (SplitInput::only_rows_per_pass).
-//   (a) JSONL parsing itself is covered by the CLI test (bench_per_request_width_test.py); here the Request and
-//       GenerateRequest defaults and prepare_request plumbing are checked (omitted -> defaults).
+// Bench per-request width and prefix reuse. The width override shares the --prefill-chunk lowering
+// path and must be restored before the next request. Disabling reuse starts a repeated prompt at row zero.
+// JSONL parsing itself is covered by the CLI test (bench_per_request_width_test.py); here the Request and
+// GenerateRequest defaults and prepare_request plumbing are checked (omitted -> defaults).
 //
 //   bench_per_request_width_test MODEL.flyx   (the tiny model, cpu_ref backend)
 #include <climits>

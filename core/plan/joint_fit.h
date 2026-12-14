@@ -1,18 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The default-path joint fit (unified planner RFC,
-// sections 3.4 and 3.5): of the splits whose weights fit, the one whose
-// rounds move the fewest bytes over the link at the requested context.
-//
-// What this file guarantees today: the default-path decision code (elastic
-// fit beside the runtime, account()'s session placement, decode-round link
-// bytes at the start/middle/end of the context, kJointGain/kJointTie
-// selection with deterministic ties) keeps running unchanged for the old
-// load path while FLYX_USE_NEW_PLANNER stays OFF. The byte-model math it
-// prices with (cold experts, hosted copies, exact host positions, QSA
-// arenas) is first-principles link bytes over the same mapped path, priced
-// without rates in the choice. The pure shape lives in
-// core/plan/memory_size_calculator.h (MemorySizeCalculator); the hysteresis
-// and selection below stay here with the default-path decision code.
+// Legacy split cost model used by the joint-fit tests. It compares estimated
+// link traffic at the start, middle and end of the requested context.
+// Active load placement is solved by the unified planner.
 #pragma once
 
 #include <functional>

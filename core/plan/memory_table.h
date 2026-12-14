@@ -43,10 +43,6 @@ struct PlanShadowTableAccess;
 
 namespace flyx::plan {
 
-// Track A is retired. Changing the environment after load must never switch
-// a live engine's scheduler or generation to a different planner.
-inline constexpr bool use_new_planner() { return false; }
-
 // Where a cell lives. Pinned RAM is page-locked host memory the GPU reads
 // over the bus (same bits, slower past the device part); pageable RAM is the
 // host K/V the staging path copies through; disk is the PLE lookup-table tier

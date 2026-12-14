@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Step 4 Section 12b standalone CPU-only offline brute-force search optimum
 // verification tool (zero serving-path code, zero GPU needed).
-// Reads SpeedTable from startup cache + model facts JSON produced by
-// step4_startup_probe --dryrun, runs exhaustive uniform search over all
+// Reads archived startup caches and model facts from the retired startup probe.
+// Runs exhaustive uniform search over all
 // (experts_per_layer in 0..n_experts step 1) x (legal aligned widths 1..w_max)
 // x (supported cold_paths) x (supported orders) fitting VRAM + per-layer
 // greedy refinement, and reports exact gaps vs PlanTableManager's live picks.

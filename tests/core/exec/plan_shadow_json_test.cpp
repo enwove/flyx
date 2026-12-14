@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-#include "core/exec/plan_shadow.h"
+#include "tests/core/exec/plan_shadow.h"
 #include "core/os/env.h"
 #include "core/plan/layout_generator.h"
 #include "core/plan/memory_table.h"

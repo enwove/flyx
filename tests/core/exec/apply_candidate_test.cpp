@@ -4320,10 +4320,6 @@ int main() {
           "Round 2 Blocking 1B: 60 new pins passes before(80) but REFUSES on confirm(50) (0 moves)");
   }
 
-  {  // Zero default behavior change.
-    check(!plan::use_new_planner(), "default path: FLYX_USE_NEW_PLANNER off, entry not entered");
-  }
-
   {  // The final headroom read changes after initial fresh sizing.
     constexpr uint64_t mib = 1ull << 20;
     test::FakeSizingProvider provider;

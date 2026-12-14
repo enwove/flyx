@@ -959,9 +959,6 @@ bool Scheduler::launch_rounds() {
       }
     }
     log::error("flyx: fused batch plan refused: %s", detail.c_str());
-    if (auto* tw = engine_->plan_trace_writer(); tw && tw->enabled()) {
-      tw->write_refusal("fused_batch", detail, "");
-    }
     for (Generation* g : batch_ready_) {
       if (g) g->launch_failed("fused batch plan refused: " + detail);
     }

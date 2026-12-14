@@ -225,8 +225,8 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     if (backend == "cuda" && engine.model().model_tree() != nullptr) {
       check(engine.unified_manifest_load() && engine.unified_loop_available(),
             "qwen4exp zero-legacy guard: unified load & loop");
-      check(!engine.new_planner_active() && !engine.forced_shape_active(),
-            "qwen4exp zero-legacy guard: zero legacy planner/forced_shape");
+      check(!engine.forced_shape_active(),
+            "qwen4exp zero-legacy guard: zero legacy forced_shape");
       check(!engine.api()->legacy_migratable_host_bytes, "qwen4exp zero-legacy guard: no legacy migration callback");
       flyx_memory_info mi{};
       check(engine.api()->memory && engine.api()->memory(engine.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
@@ -1986,7 +1986,7 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
 // engine.resource_plan_mu() from this call through the pass's submission, as Generation::prefill does.
 flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const std::string& where) {
   const std::string pass = where + ", pass of " + std::to_string(n) + " rows at " + std::to_string(at);
-  require(engine.unified_loop_available() && !engine.owns_forced_shape(s) && !plan::use_new_planner(),
+  require(engine.unified_loop_available() && !engine.owns_forced_shape(s),
           pass + ": the session's prompt passes run through the unified loop (Generation::unified_bindable)");
   exec::UnifiedExecutionLoop loop;
   loop.bind(engine.make_unified_loop_context(s.plan_session_id(), int64_t(at) + n),

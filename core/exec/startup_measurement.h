@@ -9,8 +9,7 @@
 // Persists startup measurements keyed by GPU + driver + build (and the
 // fill-as-run (round_width, accepted_tokens) distribution keyed by GPU + driver
 // + build + model + drafter), reloading on subsequent runs and measuring only
-// missing scopes. Strictly refuses (naming exact missing scopes or
-// contradictions) when FLYX_USE_NEW_PLANNER is ON — zero fallback!
+// missing scopes. Incomplete or contradictory measurements carry the affected scope.
 #pragma once
 
 #include <cstdint>

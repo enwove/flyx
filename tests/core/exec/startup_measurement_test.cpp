@@ -411,9 +411,6 @@ void test_refusals_vram_skip_and_contradiction() {
     check(!rep.contradictions.empty() && !rep.measured_time_diffs.empty(),
           "SeriesContradiction and MeasuredTimeDiff recorded");
   }
-
-  // 3. Default-OFF check: use_new_planner() defaults to false.
-  check(!plan::use_new_planner(), "FLYX_USE_NEW_PLANNER defaults OFF");
 }
 
 void test_section_11b_rules() {

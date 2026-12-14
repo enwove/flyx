@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "core/exec/plan_shadow.h"
+#include "tests/core/exec/plan_shadow.h"
 #include "core/os/path.h"
 #include "core/plan/chooser.h"
 #include "core/plan/plans.h"

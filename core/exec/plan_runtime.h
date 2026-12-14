@@ -167,7 +167,7 @@ class PlanPricesManager {
   PlanPricesManager(const PlanPricesManager&) = delete;
   PlanPricesManager& operator=(const PlanPricesManager&) = delete;
 
-  // Starts the background rebuild worker (called ONLY when FLYX_USE_NEW_PLANNER is ON).
+  // Starts the background rebuild worker.
   void start(BuildFn build_fn, int debounce_ms = 25);
   void stop();
   bool running() const { return started_.load(std::memory_order_acquire); }
