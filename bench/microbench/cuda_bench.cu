@@ -972,7 +972,7 @@ void bench_fp4() {
   }
 }
 
-void bench_gdn_prefill();
+void bench_gdn_prefill(int rows, int layers, bool bf16_rows);
 
 // One GDN layer's round path between the projections (Qwen3.5-4B shapes): the
 // four kernels against the one-kernel path, replayed as CUDA graphs of 24
@@ -1061,27 +1061,41 @@ void bench_gdn(bool big) {
       std::printf("  r%-2d | %6.2f | %6.2f |\n", rows, a, b);
     }
   }
-  if (!big) bench_gdn_prefill();
+  if (!big) {
+    bench_gdn_prefill(1024, 24, false);
+    bench_gdn_prefill(8192, 4, false);
+    bench_gdn_prefill(8192, 4, true);
+  }
 }
 
-// A GDN layer's prefill pass between its projections, 1024 rows, kernel by
-// kernel (graphs of 24 layers, states and buffers per layer).
-void bench_gdn_prefill() {
+// A GDN layer's prefill pass between its projections, kernel by kernel (graphs of `layers` layers, states and buffers
+// per layer).  `bf16_rows` times the BF16 in-projection path used by Q8/NVFP4 prefill passes.
+void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
   const GdnDims d{16, 32, 128, 128, 4};
-  const int rows = 1024, C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv, layers = 24;
+  const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv;
   const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
   GdnBufs bf = GdnBufs::prefill(rows, d);
   std::vector<float*> S(layers), W(layers), B(layers), proj(layers);
+  std::vector<bf16*> proj16(layers);
   for (int i = 0; i < layers; ++i) {
     CK(cudaMalloc(&S[i], 4 * s_stride * 4));
     CK(cudaMemset(S[i], 0, 4 * s_stride * 4));
     CK(cudaMalloc(&W[i], 4 * w_stride * 4));
     CK(cudaMemset(W[i], 0, 4 * w_stride * 4));
     CK(cudaMalloc(&B[i], bf.floats() * 4));
-    CK(cudaMalloc(&proj[i], size_t(rows) * ld * 4));
-    CK(cudaMemset(proj[i], 0, size_t(rows) * ld * 4));
+    if (bf16_rows) {
+      CK(cudaMalloc(&proj16[i], size_t(rows) * ld * sizeof(bf16)));
+      CK(cudaMemset(proj16[i], 0, size_t(rows) * ld * sizeof(bf16)));
+    } else {
+      CK(cudaMalloc(&proj[i], size_t(rows) * ld * 4));
+      CK(cudaMemset(proj[i], 0, size_t(rows) * ld * 4));
+    }
   }
-  float *cw, *al, *dt, *gw, *o, *yv;
+  float *cw, *al, *dt, *gw, *o, *yv, *z_f32 = nullptr;
+  if (bf16_rows) {
+    CK(cudaMalloc(&z_f32, size_t(rows) * vd * 4));
+    CK(cudaMemset(z_f32, 0, size_t(rows) * vd * 4));
+  }
   CK(cudaMalloc(&cw, size_t(C) * d.ck * 4));
   CK(cudaMemset(cw, 0, size_t(C) * d.ck * 4));
   CK(cudaMalloc(&al, d.nv * 4));
@@ -1114,34 +1128,83 @@ void bench_gdn_prefill() {
     b.base = B[i];
     return b;
   };
-  const double conv = graph_us([&](int i) {
-    gdn_conv(proj[i], ld, cw, W[i], w_stride, kSlotCur, kSlotCur, kSkipNever, bufs(i), kSlotCur, P, rows, st);
-  });
-  const double prep = graph_us([&](int i) {
-    gdn_prep(bufs(i), kSlotCur, proj[i] + C + vd, proj[i] + C + vd + d.nv, ld, al, dt, P, rows, st);
-  });
-  const double recur = graph_us([&](int i) {
-    gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st);
-  });
-  const double gnorm = graph_us([&](int i) { gdn_gated_norm(o, proj[i] + C, ld, gw, 1e-6f, yv, rows, d, st); });
+  auto run_conv = [&](int i) {
+    if (bf16_rows) gdn_conv(proj16[i], ld, cw, W[i], w_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, rows, st);
+    else gdn_conv(proj[i], ld, cw, W[i], w_stride, kSlotCur, kSlotCur, kSkipNever, bufs(i), kSlotCur, P, rows, st);
+  };
+  auto run_prep = [&](int i) {
+    if (bf16_rows) gdn_prep(bufs(i), kSlotCur, proj16[i] + C + vd, proj16[i] + C + vd + d.nv, ld, al, dt, P, rows, st);
+    else gdn_prep(bufs(i), kSlotCur, proj[i] + C + vd, proj[i] + C + vd + d.nv, ld, al, dt, P, rows, st);
+  };
+  auto run_gnorm = [&](int i) {
+    if (bf16_rows) gdn_gated_norm(o, z_f32, vd, gw, 1e-6f, yv, rows, d, st);
+    else gdn_gated_norm(o, proj[i] + C, ld, gw, 1e-6f, yv, rows, d, st);
+  };
+  const double conv = graph_us(run_conv);
+  const double prep = graph_us(run_prep);
+  const double recur =
+      rows <= 1024 ? graph_us([&](int i) { gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st); }) : 0.0;
+  const double gnorm = graph_us(run_gnorm);
   bool chunk_ok = true;
   const double chunked =
       graph_us([&](int i) { chunk_ok &= gdn_chunk(S[i], s_stride, kSlotCur, bufs(i), P, 0, o, rows, st); });
-  std::printf("prefill, %d rows, us per layer: conv %.1f | prep %.1f | recurrence %.1f | gated norm %.1f | total %.1f\n",
-              rows, conv, prep, recur, gnorm, conv + prep + recur + gnorm);
-  if (chunk_ok)
-    std::printf("  chunked recurrence (gdn_chunk) %.1f | total with it %.1f\n", chunked, conv + prep + chunked + gnorm);
+  std::printf("prefill, %d rows (%s), us per layer: conv %.1f | prep %.1f |", rows, bf16_rows ? "bf16" : "fp32", conv,
+              prep);
+  if (rows <= 1024) std::printf(" recurrence %.1f |", recur);
+  std::printf(" gated norm %.1f | chunked %.1f\n", gnorm, chunked);
+  // conv and prep in one kernel (gdn_conv_prep, what a prefill pass runs): the launcher's rows a block, then others
+  // (the same bits at any).
+  auto conv_prep = [&](int i, int r_step) {
+    if (bf16_rows)
+      return gdn_conv_prep(proj16[i], ld, proj16[i] + C + vd, proj16[i] + C + vd + d.nv, ld, cw, W[i], w_stride,
+                           kSlotCur, kSlotCur, bufs(i), kSlotCur, al, dt, P, rows, st, -1, -1, r_step);
+    return gdn_conv_prep(proj[i], ld, proj[i] + C + vd, proj[i] + C + vd + d.nv, ld, cw, W[i], w_stride, kSlotCur,
+                         kSlotCur, bufs(i), kSlotCur, al, dt, P, rows, st, -1, -1, r_step);
+  };
+  bool fused_ok = true;
+  const double fused = graph_us([&](int i) { fused_ok &= conv_prep(i, 0); });
+  if (fused_ok) {
+    std::printf("  conv+prep fused %.1f (conv + prep %.1f) | rows a block:", fused, conv + prep);
+    for (const int r_step : {16, 32, 64, 128})
+      std::printf(" %d %.1f", r_step, graph_us([&](int i) { conv_prep(i, r_step); }));
+    std::printf("\n");
+  }
   // The layer as a prefill pass runs it (each kernel reads what the one before wrote).
-  auto layer = [&](int i, bool chunk) {
-    gdn_conv(proj[i], ld, cw, W[i], w_stride, kSlotCur, kSlotCur, kSkipNever, bufs(i), kSlotCur, P, rows, st);
-    gdn_prep(bufs(i), kSlotCur, proj[i] + C + vd, proj[i] + C + vd + d.nv, ld, al, dt, P, rows, st);
+  auto layer = [&](int i, bool chunk, bool fuse) {
+    if (!fuse || !conv_prep(i, 0)) {
+      run_conv(i);
+      run_prep(i);
+    }
     if (!chunk || !gdn_chunk(S[i], s_stride, kSlotCur, bufs(i), P, 0, o, rows, st))
       gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st);
-    gdn_gated_norm(o, proj[i] + C, ld, gw, 1e-6f, yv, rows, d, st);
+    run_gnorm(i);
   };
-  const double seq_layer = graph_us([&](int i) { layer(i, false); });
-  const double chunk_layer = graph_us([&](int i) { layer(i, true); });
-  std::printf("  layer in order, us: row by row %.1f | chunked %.1f\n", seq_layer, chunk_layer);
+  const double chunk_layer = graph_us([&](int i) { layer(i, true, false); });
+  const double fused_layer = graph_us([&](int i) { layer(i, true, true); });
+  if (rows <= 1024) {
+    const double seq_layer = graph_us([&](int i) { layer(i, false, false); });
+    std::printf("  layer in order, us: row by row %.1f | chunked %.1f | chunked, conv+prep fused %.1f\n", seq_layer,
+                chunk_layer, fused_layer);
+  } else {
+    std::printf("  layer in order, us: chunked %.1f | chunked, conv+prep fused %.1f (%.1f us saved)\n", chunk_layer,
+                fused_layer, chunk_layer - fused_layer);
+  }
+  for (int i = 0; i < layers; ++i) {
+    cudaFree(S[i]);
+    cudaFree(W[i]);
+    cudaFree(B[i]);
+    if (bf16_rows) cudaFree(proj16[i]);
+    else cudaFree(proj[i]);
+  }
+  cudaFree(cw);
+  cudaFree(al);
+  cudaFree(dt);
+  cudaFree(gw);
+  cudaFree(o);
+  cudaFree(yv);
+  if (z_f32) cudaFree(z_f32);
+  cudaFree(P);
+  cudaStreamDestroy(st);
 }
 
 // The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS,

@@ -998,10 +998,14 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
       const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
       probe_stage(ps, "gdn_conv", st);
-      gdn_conv(p16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, R, st, snap_sel,
-               snap_row);
-      gdn_prep(bf, kSlotCur, p16 + C + vd, p16 + C + vd + gd.nv, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st,
-               opts(L).tuning);
+      const bf16 *b16 = p16 + C + vd, *a16 = b16 + gd.nv;
+      if (!(fused_mixer && R > FLYX_MAX_ROWS &&
+            gdn_conv_prep(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf,
+                          kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))) {
+        gdn_conv(p16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, R, st,
+                 snap_sel, snap_row);
+        gdn_prep(bf, kSlotCur, b16, a16, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+      }
       probe_stage(ps, "gdn_recur", st);
       if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
         gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
@@ -1067,9 +1071,14 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
     probe_stage(ps, "gdn_conv", st);
-    gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur, s->P,
-             R, st, snap_sel, snap_row);
-    gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+    // conv and prep in one kernel (the same bits) where it takes the pass; fusion=0 keeps the two.
+    if (!(fused_mixer && R > FLYX_MAX_ROWS &&
+          gdn_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf,
+                        kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))) {
+      gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur,
+               s->P, R, st, snap_sel, snap_row);
+      gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+    }
     probe_stage(ps, "gdn_recur", st);
     // Chunks on tensor cores where the shapes allow (numerics.md: P, K); s->position is the pass's first row.
     if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))

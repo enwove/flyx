@@ -2734,6 +2734,139 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
          Vec(Wdev.begin() + w_stride, Wdev.begin() + 2 * w_stride), 0);
 }
 
+// gdn_conv_prep (a prefill pass's conv and prep in one kernel) against gdn_conv then gdn_prep: the same bits in
+// every buffer they write (v, normalised q and k, beta, g), the advanced window and a snapshot's window (before the
+// first row, inside a block, at a block's end, after the last row), float32 and bf16 rows; against float64 too; and
+// a row's bits do not depend on the rows after it or on the rows a block takes (Gate 4).
+void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows) {
+  std::printf("gdn conv + prep in one kernel (nk %d, nv %d, dk %d, dv %d, ck %d, %s rows)\n", d.nk, d.nv, d.dk, d.dv,
+              d.ck, bf16_rows ? "bf16" : "float32");
+  seed("gdn conv prep", d.nk, d.nv, d.dk, d.dv, d.ck, int(bf16_rows));
+  const int C = d.C(), vd = d.nv * d.dv, kd = d.nk * d.dk, ld = C + vd + 2 * d.nv, cap = 1024;
+  Vec proj = randv(size_t(cap) * ld), convw = randv(size_t(C) * d.ck, 0.5), alog = randv(d.nv, 0.5),
+      dtb = randv(d.nv, 0.5), W0 = randv(size_t(d.ck - 1) * C);
+  if (bf16_rows) round_bf16(proj);
+  float* dproj = bf16_rows ? nullptr : up(proj);
+  bf16* dproj16 = bf16_rows ? up_bf16(proj) : nullptr;
+  float *dcw = up(convw), *dal = up(alog), *ddt = up(dtb);
+  const size_t w_stride = W0.size();
+  Vec W4(4 * w_stride, 0.0);  // slot 1 holds the window (round 1: kSlotCur); a snapshot goes to slot 2
+  std::copy(W0.begin(), W0.end(), W4.begin() + w_stride);
+  DevParams* P = params(0, 1);
+  GdnBufs bf = GdnBufs::prefill(cap, d);  // one layout for every row count: rows compare at the same offsets
+  bf.base = dev<float>(bf.floats());
+  float* dW = dev<float>(W4.size());
+  const std::vector<float> W4f = as_f32(W4);
+  struct Run {
+    std::vector<float> bufs, win;
+  };
+  auto run = [&](int rows, int snap_row, bool fused, int r_step = 0) {
+    CK(cudaMemset(bf.base, 0xff, bf.floats() * 4));  // NaN: what is not written stays so in both
+    CK(cudaMemcpy(dW, W4f.data(), W4f.size() * 4, cudaMemcpyHostToDevice));
+    const int snap_sel = snap_row >= 0 ? kSlotExplicit + 2 : -1;
+    if (fused) {
+      const bool took =
+          bf16_rows ? gdn_conv_prep(dproj16, ld, dproj16 + C + vd, dproj16 + C + vd + d.nv, ld, dcw, dW, w_stride,
+                                    kSlotCur, kSlotCur, bf, kSlotCur, dal, ddt, P, rows, 0, snap_sel, snap_row, r_step)
+                    : gdn_conv_prep(dproj, ld, dproj + C + vd, dproj + C + vd + d.nv, ld, dcw, dW, w_stride, kSlotCur,
+                                    kSlotCur, bf, kSlotCur, dal, ddt, P, rows, 0, snap_sel, snap_row, r_step);
+      if (!took) {
+        std::printf("  FAIL gdn_conv_prep does not take these shapes\n");
+        ++g_fail;
+      }
+    } else if (bf16_rows) {
+      gdn_conv(dproj16, ld, dcw, dW, w_stride, kSlotCur, kSlotCur, bf, kSlotCur, P, rows, 0, snap_sel, snap_row);
+      gdn_prep(bf, kSlotCur, dproj16 + C + vd, dproj16 + C + vd + d.nv, ld, dal, ddt, P, rows, 0);
+    } else {
+      gdn_conv(dproj, ld, dcw, dW, w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur, P, rows, 0, snap_sel,
+               snap_row);
+      gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, rows, 0);
+    }
+    CK(cudaDeviceSynchronize());
+    Run r{std::vector<float>(bf.floats()), std::vector<float>(W4.size())};
+    CK(cudaMemcpy(r.bufs.data(), bf.base, r.bufs.size() * 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(r.win.data(), dW, r.win.size() * 4, cudaMemcpyDeviceToHost));
+    return r;
+  };
+  auto same = [](const float* a, const float* b, size_t n) { return std::memcmp(a, b, n * sizeof(float)) == 0; };
+  auto check = [&](bool ok, const std::string& what) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+    g_fail += !ok;
+  };
+  // The per-row regions of the prefill set: (offset, floats a row).
+  const std::pair<size_t, int> regions[] = {
+      {bf.o_v(), vd}, {bf.o_qn(), kd}, {bf.o_kn(), kd}, {bf.o_beta(), d.nv}, {bf.o_g(), d.nv}};
+  for (const int rows : {17, 64, 65, 257, 1024}) {
+    const Run plain = run(rows, -1, false), one = run(rows, -1, true);
+    check(same(one.bufs.data(), plain.bufs.data(), one.bufs.size()) &&
+              same(one.win.data(), plain.win.data(), one.win.size()),
+          std::to_string(rows) + " rows: the bits of conv then prep (rows, advanced window)");
+    for (const int snap : {0, rows / 2 + 1, 64, rows}) {
+      if (snap > rows) continue;
+      const Run ps = run(rows, snap, false), fs = run(rows, snap, true);
+      check(same(fs.bufs.data(), ps.bufs.data(), fs.bufs.size()) && same(fs.win.data(), ps.win.data(), fs.win.size()),
+            std::to_string(rows) + " rows, snapshot before row " + std::to_string(snap) + ": the same bits");
+    }
+  }
+  // Rows a block takes: the same bits at any (8, the least the launcher takes, to 256).
+  const Run base = run(257, 100, true);
+  for (const int r_step : {8, 16, 128, 256}) {
+    const Run o = run(257, 100, true, r_step);
+    check(same(o.bufs.data(), base.bufs.data(), o.bufs.size()) && same(o.win.data(), base.win.data(), o.win.size()),
+          "257 rows, " + std::to_string(r_step) + " rows a block: the bits of the launcher's choice");
+  }
+  // A row's bits do not depend on the rows after it (65 rows: blocks of 32; 257: of 64), and the window after 65
+  // rows is the snapshot before row 65 of a longer pass.
+  {
+    const Run shorter = run(65, -1, true), longer = run(257, 65, true);
+    bool prefix = true;
+    for (const auto& [off, width] : regions)
+      prefix &= same(shorter.bufs.data() + off, longer.bufs.data() + off, size_t(65) * width);
+    check(prefix, "the first 65 rows of 257: the bits of 65 rows alone");
+    check(same(shorter.win.data() + w_stride, longer.win.data() + 2 * w_stride, w_stride),
+          "the window after 65 rows: the snapshot before row 65 of 257");
+  }
+  // Against float64: v, normalised q (with 1/sqrt(dk)) and k, beta, g of 257 rows; the advanced window.
+  {
+    const int rows = 257;
+    const Run o = run(rows, -1, true);
+    Vec win = W0, got_v, want_v, got_qk, want_qk, got_bg, want_bg;
+    for (int r = 0; r < rows; ++r) {
+      const double* mixed = &proj[size_t(r) * ld];
+      Vec conv(C);
+      ops::conv_row(win.data(), mixed, convw.data(), C, d.ck, conv.data());
+      ops::conv_push(win.data(), mixed, C, d.ck);
+      for (int kh = 0; kh < d.nk; ++kh) {
+        ops::l2norm(&conv[kh * d.dk], d.dk, 1e-6);
+        ops::l2norm(&conv[kd + kh * d.dk], d.dk, 1e-6);
+        for (int i = 0; i < d.dk; ++i) conv[kh * d.dk + i] /= std::sqrt(double(d.dk));
+      }
+      for (int i = 0; i < kd; ++i) {
+        want_qk.push_back(conv[i]);
+        got_qk.push_back(o.bufs[bf.o_qn() + size_t(r) * kd + i]);
+        want_qk.push_back(conv[kd + i]);
+        got_qk.push_back(o.bufs[bf.o_kn() + size_t(r) * kd + i]);
+      }
+      for (int i = 0; i < vd; ++i) {
+        want_v.push_back(conv[2 * kd + i]);
+        got_v.push_back(o.bufs[bf.o_v() + size_t(r) * vd + i]);
+      }
+      for (int h = 0; h < d.nv; ++h) {
+        want_bg.push_back(ops::sigmoid(mixed[C + vd + h]));
+        got_bg.push_back(o.bufs[bf.o_beta() + size_t(r) * d.nv + h]);
+        want_bg.push_back(-std::exp(alog[h]) * ops::softplus(mixed[C + vd + d.nv + h] + dtb[h]));
+        got_bg.push_back(o.bufs[bf.o_g() + size_t(r) * d.nv + h]);
+      }
+    }
+    expect("v vs float64", got_v, want_v, 1e-5);
+    expect("q, k normalised vs float64", got_qk, want_qk, 1e-5);
+    expect("beta, g vs float64", got_bg, want_bg, 1e-5);
+    expect("advanced window vs float64", Vec(o.win.begin() + w_stride, o.win.begin() + 2 * w_stride), win, 1e-6);
+  }
+  CK(cudaFree(bf.base));
+  CK(cudaFree(dW));
+}
+
 // The chunked prefill recurrence (gdn_chunk) against the float64 rows, and the
 // bits it promises: a pass that starts at a multiple of the alignment gives the
 // bits of one pass over the same positions, and a row's output does not depend

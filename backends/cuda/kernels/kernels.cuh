@@ -1766,6 +1766,17 @@ void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);
 void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_ba, const float* A_log,
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);  // bf16 rows (gdn_conv's)
+// gdn_conv then gdn_prep in one kernel for a prefill pass (bufs.slot_stride 0, dk <= 128, ck <= 8; else false and
+// nothing launched): the bits of the two, without the raw q and k rows in memory.  r_step: rows a block takes (0 =
+// the launcher's choice; any value gives the same bits).
+bool gdn_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel = -1, int snap_row = -1, int r_step = 0);
+bool gdn_conv_prep(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel = -1, int snap_row = -1, int r_step = 0);
 // Recurrence over rows.  S: [4][nv][dv][dk].  Reads slot in_sel, writes slot out_sel (skip if < 0).
 // out [rows, nv*dv] may be null (fold).  rows = rows_dev ? *rows_dev + 1 : rows.
 // skip: a SkipWhen (true = kSkipIfNoop).

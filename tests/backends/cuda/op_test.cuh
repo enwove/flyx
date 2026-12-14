@@ -406,6 +406,7 @@ void test_qsa_fetch_probe();
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);
+void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows);
 void test_gemm_glu(int M, int I, int K);
 void test_gemm_w4a4(int M, int N, int K);
 void test_head_cert(int V, int K);
