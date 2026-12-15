@@ -18,7 +18,7 @@
 #include "core/os/path.h"
 #include "core/exec/budget.h"
 #include "core/plan/budget.h"
-#include "core/plan/residency_fitter.h"
+#include "core/plan/host_keep.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -593,18 +593,6 @@ int main() {
     weights.release();
     session.release();
     check(ledger.used() == 0, "released after resizing: nothing held");
-  }
-  {
-    plan::ResidencyFitter fitter;
-    using Caps = plan::ResidencyFitter::Caps;
-    auto chosen = fitter.fit({8, 8}, {8, 8}, false, [](Caps c) { return c[0] == 5 && c[1] == 3; });
-    check(chosen && *chosen == Caps{5, 3}, "joint fit across non-monotonic cap costs");
-    Caps current{8, 0};
-    for (int expected : {7, 5, 1, 0}) {
-      chosen = fitter.fit(current, {8, 0}, true, [](Caps) { return true; });
-      check(chosen && (*chosen)[0] == expected, "allocator backoff doubles on repeated refusals");
-      current = *chosen;
-    }
   }
   check_request_plans();
   check_copy_bytes();
@@ -1385,6 +1373,8 @@ int main() {
     check(plan::host_pinnable_available(m_cma, cold) == m32.host_available - 3 * kGiB &&
               plan::host_budget(roomy_tiers, m_cma) == m32.host_available - 3 * kGiB - expected_cold,
           "CmaFree is excluded from pinnable host memory");
+    check(plan::ple_host_room(m_cma, 0, -1, cold) == m32.host_available - 3 * kGiB - expected_cold,
+          "the pinnable ceiling also limits PLE tables");
 
     // Nested cgroup v2: child 16 GiB (2 GiB used, 1 GiB kernel) under parent 64 GiB (60 GiB used, 12 GiB kernel)
     // has 4 GiB headroom; host_pinnable_available must return 4 GiB, NEVER 0 from mixing child limit with parent current.
@@ -1445,28 +1435,11 @@ int main() {
       const uint64_t keep = plan::host_keep(warm, p_warm);
       check(plan::host_pinnable_available(warm, p_warm) == 24 * kGiB,
             "warm driver pool: host_pinnable_available exposes reusable pool headroom (24 GiB)");
-      const auto rooms = plan::ResidencyFitter::host_rooms(warm, 0, -1, p_warm);
-      check(rooms.pinned == 24 * kGiB - keep && rooms.pageable == 6 * kGiB - keep,
-            "warm driver pool: host_rooms separates pinned (24 GiB - keep) from pageable (6 GiB - keep)");
-      check(rooms.fits(16 * kGiB, 0),
-            "warm driver pool: 16 GiB pinned cuMemCreate(HOST) offload fits via idle pool");
-      check(rooms.fits(16 * kGiB, 2 * kGiB),
-            "warm driver pool: 16 GiB pinned + 2 GiB pageable fits within both ceilings");
-      check(!rooms.fits(0, 8 * kGiB),
-            "warm driver pool: 8 GiB pageable malloc offload is rejected to prevent cgroup OOM");
-      check(!rooms.fits(22 * kGiB, 2 * kGiB),
-            "warm driver pool: combined pinned + pageable past pinned ceiling is rejected");
-      check(rooms.limiting(0, 8 * kGiB) == rooms.pageable && rooms.limiting(25 * kGiB, 0) == rooms.pinned,
-            "warm driver pool: HostRoom::limiting reports the ceiling that actually rejected the split");
-      const auto after_mapped_8 = rooms.minus_mapped(8 * kGiB);
-      check(after_mapped_8.pinned == 16 * kGiB - keep && after_mapped_8.pageable == 6 * kGiB - keep &&
-                after_mapped_8.fits(8 * kGiB, 1 * kGiB),
-            "warm driver pool: HostRoom::minus_mapped(8 GiB) preserves pageable room for small pageable offload");
-      const auto after_mapped_20 = rooms.minus_mapped(20 * kGiB);
-      check(after_mapped_20.pinned == 4 * kGiB - keep && after_mapped_20.pageable == after_mapped_20.pinned,
-            "warm driver pool: HostRoom::minus_mapped(20 GiB) clamps pageable <= pinned");
-      check(plan::ResidencyFitter::ple_host_room(warm, 0, -1, p_warm) == rooms.pageable,
+      check(plan::ple_host_room(warm, 0, -1, p_warm) == 6 * kGiB - keep,
             "warm driver pool: pageable PLE host room stays capped by pageable headroom");
+      check(plan::ple_host_room(warm, kGiB, 0, p_warm) == 5 * kGiB,
+            "an explicit zero reserve still leaves previously reserved bytes untouched");
+      check(plan::ple_host_room({}, 0, -1) == 0, "unknown host memory cannot admit a PLE table");
 
       // Reusing 6 GiB from an 18 GiB warm driver pool keeps cgroup_kernel flat while reducing cgroup_kernel_reclaimable
       // by 6 GiB (live kernel grows by 6 GiB); observe_open still detects cgroup_kernel_accounted.
@@ -1561,109 +1534,18 @@ int main() {
         }
       }
 
-      // ResidencyFitter::classify_offload & fit_weights: only cuMemCreate(HOST) mapped experts may use warm driver pool;
-      // streamed dense layers (cudaHostAlloc) and CPU cold experts (cudaHostAlloc + malloc) are bounded by pageable room.
+      // A fresh placement may use pageable room released since the original session budget was computed.
       {
-        using Fitter = plan::ResidencyFitter;
-        const Fitter::HostRoom hr{24 * kGiB, 6 * kGiB};
-        const auto after_reopen = Fitter::host_after_reopen({4 * kGiB, kGiB}, {0, 3 * kGiB}, {7 * kGiB, 0});
-        check(after_reopen && after_reopen->pinned == 0 && after_reopen->pageable == 0,
-              "reopen: releasing 3 GiB of CPU archives leaves room for 7 GiB of mapped pages");
-        check(!Fitter::host_after_reopen({7 * kGiB, kGiB}, {7 * kGiB, 0}, {0, 3 * kGiB}),
-              "reopen: releasing mapped pages cannot fund ordinary host allocations");
-        const auto capped = Fitter::host_after_reopen({0, 0}, {0, 3 * kGiB}, {}, /*kv_ram=*/0);
-        check(capped && capped->pinned == 0 && capped->pageable == 0,
-              "reopen: released archives do not increase a fixed K/V host budget");
-        const Fitter::HostRoom before{4 * kGiB, kGiB / 2};
-        const auto released = Fitter::host_after_reopen(before, {0, 3 * kGiB}, {2 * kGiB, 0});
         const auto api = fake();
         plan::Budget b;
         b.layout = {32768, 0, FLYX_KV_READ_ALL};
-        b.host_budget = before.pinned;
-        b.host_pageable_budget = before.pageable;
+        b.host_budget = 4 * kGiB;
+        b.host_pageable_budget = kGiB / 2;
         flyx_seq_layout layout{};
         flyx_seq_size size{};
-        check(released && plan::place_in_room(&api, nullptr, {}, b, kGiB, released->pinned, &layout, &size, 0,
-                                               FLYX_STRATA_ADVISE, released->pageable) && size.host == 2 * kGiB,
-              "reopen: the session can use the ordinary room released by closing the old archive");
-        flyx_load_estimate e_stream{};
-        e_stream.experts_per_layer = 8;
-        e_stream.dense_layers = 8;
-        e_stream.offload_pinned_bytes = 9 * kGiB;  // cudaHostAlloc streamed dense layers
-        const auto cs = Fitter::classify_offload(e_stream, {8, 2}, {8, 8});
-        check(cs.pool_pinned == 0 && cs.non_pool == 9 * kGiB && !hr.fits(cs.pool_pinned, cs.non_pool),
-              "classify_offload: streamed dense layers (cudaHostAlloc) are non_pool and rejected past 6 GiB pageable");
-
-        flyx_load_estimate e_cpu{};
-        e_cpu.experts_per_layer = 8;
-        e_cpu.dense_layers = 8;
-        e_cpu.cpu_experts = 1;
-        e_cpu.offload_pinned_bytes = 9 * kGiB;  // cold.pinned_bytes() via cudaHostAlloc
-        const auto cc = Fitter::classify_offload(e_cpu, {2, 8}, {8, 8});
-        check(cc.pool_pinned == 0 && cc.non_pool == 9 * kGiB && !hr.fits(cc.pool_pinned, cc.non_pool),
-              "classify_offload: CPU cold experts' pinned bytes are non_pool and rejected past 6 GiB pageable");
-
-        // q8x CPU experts use the GPU's arithmetic, but their pinned archive still needs ordinary host room.
-        flyx_load_estimate e_q8x = e_cpu;
-        e_q8x.cpu_experts = 0;
-        e_q8x.cold_path = plan::kCpuPath;
-        e_q8x.offload_pinned_bytes = 4 * kGiB;
-        Fitter f_q8x;
-        const auto res_q8x = f_q8x.fit_weights(
-            {8, 8}, {8, 8}, false,
-            [&](Fitter::Caps c) -> std::optional<flyx_load_estimate> {
-              if (c == Fitter::Caps{2, 8}) return e_q8x;
-              return std::nullopt;
-            },
-            [] { return Fitter::HostRoom{8 * kGiB, 2 * kGiB}; }, [] {});
-        check(!res_q8x && f_q8x.host_limited() && f_q8x.last_host_room() == 2 * kGiB,
-              "fit_weights: q8x CPU archives cannot reuse warm driver pool pages");
-
-        flyx_load_estimate e_map{};
-        e_map.experts_per_layer = 8;
-        e_map.dense_layers = 8;
-        e_map.cold_path = plan::kMapped;
-        e_map.offload_pinned_bytes = 9 * kGiB;  // mapped experts via cuMemCreate(HOST)
-        const auto cm = Fitter::classify_offload(e_map, {2, 8}, {8, 8});
-        check(cm.pool_pinned == 9 * kGiB && cm.non_pool == 0 && hr.fits(cm.pool_pinned, cm.non_pool),
-              "classify_offload: mapped experts (cuMemCreate(HOST)) are pool_pinned and fit in 24 GiB warm pool");
-
-
-        // Dual-axis (mapped experts + streamed dense layers): split via mapped_only_pinned.
-        flyx_load_estimate e_both{};
-        e_both.experts_per_layer = 8;
-        e_both.dense_layers = 8;
-        e_both.cold_path = plan::kHybrid;
-        e_both.offload_pinned_bytes = 12 * kGiB;
-        const auto cb_bad = Fitter::classify_offload(e_both, {2, 4}, {8, 8}, 5 * kGiB);   // 7 GiB streamed > 6 GiB
-        const auto cb_ok = Fitter::classify_offload(e_both, {2, 4}, {8, 8}, 8 * kGiB);    // 4 GiB streamed <= 6 GiB
-        check(cb_bad.pool_pinned == 5 * kGiB && cb_bad.non_pool == 7 * kGiB && !hr.fits(cb_bad.pool_pinned, cb_bad.non_pool) &&
-                  cb_ok.pool_pinned == 8 * kGiB && cb_ok.non_pool == 4 * kGiB && hr.fits(cb_ok.pool_pinned, cb_ok.non_pool),
-              "classify_offload: dual-axis separates mapped experts (pool_pinned) from streamed layers (non_pool)");
-
-        // End-to-end ResidencyFitter::fit_weights rejects 9 GiB streamed dense layers under warm pool.
-        Fitter f_stream;
-        const auto res_stream = f_stream.fit_weights(
-            {8, 8}, {8, 8}, false,
-            [&](Fitter::Caps c) -> std::optional<flyx_load_estimate> {
-              if (c == Fitter::Caps{8, 2}) return e_stream;
-              return std::nullopt;
-            },
-            [&] { return hr; }, [] {});
-        check(!res_stream.has_value() && f_stream.host_limited() && f_stream.last_host_room() == 6 * kGiB,
-              "fit_weights: rejects 9 GiB cudaHostAlloc streamed dense layers past 6 GiB pageable room");
-
-        // End-to-end ResidencyFitter::fit_weights accepts 9 GiB mapped experts under the same warm pool.
-        Fitter f_map;
-        const auto res_map = f_map.fit_weights(
-            {8, 8}, {8, 8}, false,
-            [&](Fitter::Caps c) -> std::optional<flyx_load_estimate> {
-              if (c == Fitter::Caps{2, 8}) return e_map;
-              return std::nullopt;
-            },
-            [&] { return hr; }, [] {});
-        check(res_map.has_value() && *res_map == Fitter::Caps{2, 8},
-              "fit_weights: accepts 9 GiB cuMemCreate(HOST) mapped experts inside 24 GiB warm pool");
+        check(plan::place_in_room(&api, nullptr, {}, b, kGiB, 5 * kGiB, &layout, &size, 0,
+                                  FLYX_STRATA_ADVISE, 3 * kGiB + kGiB / 2) && size.host == 2 * kGiB,
+              "the session can use the updated pageable budget");
       }
     }
 

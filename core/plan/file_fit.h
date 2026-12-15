@@ -35,7 +35,7 @@ struct FileBytes {
 
 struct FitRoom {
   uint64_t gpu = 0;   // the GPU memory a model may take (the planner's budget; 0: no GPU)
-  uint64_t host = 0;  // the host memory a load may take (ResidencyFitter::ple_host_room)
+  uint64_t host = 0;  // the host memory a load may take (ple_host_room)
   uint64_t ple_hot_bytes = 0;  // EngineOptions::ple_hot_bytes: a table too large for the host keeps these rows there
   uint64_t pinned = UINT64_MAX;  // the page-locked memory a load may pin (interfaces::pinned_left; UINT64_MAX: no cap)
 };
@@ -58,7 +58,7 @@ struct FileFit {
 
 FileFit fit_file(const FileBytes& file, const FitRoom& room);
 
-// The host memory the next load may take (ResidencyFitter::ple_host_room on `mem`), with what the model served holds
+// The host memory the next load may take (ple_host_room on `mem`), with what the model served holds
 // there and a switch gives back (`served_host`: its offloaded weights, its table, its sessions' host leases) counted as
 // available: a switch retires the served model before the next one opens, as the GPU's ledger budget counts it gone.
 uint64_t host_room_after_switch(os::HostMemory mem, uint64_t served_host, uint64_t reserved, int64_t ram_reserve,

@@ -176,6 +176,13 @@ uint64_t host_room_for(const os::HostMemory& mem, uint64_t reserved, int64_t ram
   return spare;
 }
 
+uint64_t ple_host_room(const os::HostMemory& mem, uint64_t reserved, int64_t ram_reserve,
+                       const HostKeepProfile& profile) {
+  if (!mem.total || !mem.available) return 0;
+  return std::min(host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/true),
+                  host_room_for(mem, reserved, ram_reserve, profile, /*for_pinned=*/false));
+}
+
 bool observe_open(HostKeepProfile* profile, const os::HostMemory& before_open, const os::HostMemory& after_open,
                   uint64_t offloaded_pinned_bytes, uint64_t offloaded_pageable_bytes) {
   if (!profile) return false;

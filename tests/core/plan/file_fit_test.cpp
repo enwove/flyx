@@ -13,7 +13,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/file_fit.h"
-#include "core/plan/residency_fitter.h"
+#include "core/plan/host_keep.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -71,7 +71,7 @@ plan::FitRoom machine(uint64_t vram_mib, uint64_t ram_gb, uint64_t available_gb)
   os::HostMemory mem;
   mem.total = mem.host_total = ram_gb * 1000000000ull;
   mem.available = mem.host_available = available_gb * 1000000000ull;
-  room.host = plan::ResidencyFitter::ple_host_room(mem, /*reserved=*/0, /*ram_reserve=*/-1);
+  room.host = plan::ple_host_room(mem, /*reserved=*/0, /*ram_reserve=*/-1);
   room.ple_hot_bytes = uint64_t(96) << 20;  // EngineOptions' default
   return room;
 }
@@ -184,9 +184,9 @@ int main() {
     os::HostMemory unloaded = serving;
     unloaded.available = unloaded.host_available = serving.available + held;
     plan::FitRoom now = ram32, after = ram32;
-    now.host = plan::ResidencyFitter::ple_host_room(serving, 0, -1);
+    now.host = plan::ple_host_room(serving, 0, -1);
     after.host = plan::host_room_after_switch(serving, held, 0, -1, {});
-    check(after.host == plan::ResidencyFitter::ple_host_room(unloaded, 0, -1), "the room of the machine unloaded");
+    check(after.host == plan::ple_host_room(unloaded, 0, -1), "the room of the machine unloaded");
     check(fit(kQ4kXl, now).kind == plan::FileFitKind::kTooBig, "the served model's memory counted as taken");
     const plan::FileFit q4_after = fit(kQ4kXl, after);
     check(q4_after.kind == plan::FileFitKind::kHost && q4_after.ple_placement == FLYX_PLE_HOST,

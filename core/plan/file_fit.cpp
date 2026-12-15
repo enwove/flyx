@@ -4,7 +4,6 @@
 #include <algorithm>
 
 #include "core/interfaces/options.h"
-#include "core/plan/residency_fitter.h"
 
 namespace flyx::plan {
 
@@ -64,7 +63,7 @@ uint64_t host_room_after_switch(os::HostMemory mem, uint64_t served_host, uint64
     give_back(&mem.cgroup_non_file_available, mem.cgroup_limit);
     give_back(&mem.cgroup_pinnable_available, mem.cgroup_limit);
   }
-  return ResidencyFitter::ple_host_room(mem, reserved, ram_reserve, profile);
+  return ple_host_room(mem, reserved, ram_reserve, profile);
 }
 
 const char* fit_name(FileFitKind kind) {

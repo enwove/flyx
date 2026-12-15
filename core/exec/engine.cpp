@@ -44,8 +44,8 @@
 #include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/decode_round_cost.h"
+#include "core/plan/host_keep.h"
 #include "core/plan/pageable_stage.h"
-#include "core/plan/residency_fitter.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/walk_projection.h"
@@ -2155,7 +2155,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.verbose = opt_.verbose;
   open_oo.ple_placement = opt_.ple_placement;
   open_oo.ple_hot_bytes = opt_.ple_hot_bytes;
-  open_oo.ple_host_room = plan::ResidencyFitter::ple_host_room(
+  open_oo.ple_host_room = plan::ple_host_room(
       os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
   // Auto reads a file-backed table's rows on demand through its row cache (ple_hot_bytes, kept as given: DISK caches
   // where it is above 0), so the load's host memory is the cache rather than the whole table; a table with no file

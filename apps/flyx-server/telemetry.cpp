@@ -30,7 +30,7 @@
 #include "core/interfaces/options.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
-#include "core/plan/residency_fitter.h"
+#include "core/plan/host_keep.h"
 
 namespace flyx::server {
 
@@ -358,7 +358,7 @@ plan::FitRoom fit_room(const Server& s) {
     const os::HostMemory mem = os::host_memory();
     plan::HostKeepProfile profile;
     profile.exec_working_set = plan::sample_exec_working_set(mem);
-    room.host = plan::ResidencyFitter::ple_host_room(mem, s.base.host_reserved, s.base.ram_reserve, profile);
+    room.host = plan::ple_host_room(mem, s.base.host_reserved, s.base.ram_reserve, profile);
   }
   // No model: the device's free memory less the planner's reserve, from NVML alone as snapshot_json reads it.
   uint64_t total = 0, used = 0;
