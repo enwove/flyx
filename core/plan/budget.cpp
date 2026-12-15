@@ -33,8 +33,7 @@ int64_t signed_device_room(uint64_t free, uint64_t reserve) {
   return free >= reserve ? int64_t(std::min(free - reserve, kMax)) : -int64_t(std::min(reserve - free, kMax));
 }
 
-uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool has_live_floor, bool decode_shape) {
-  if (!gpu_paged && !has_live_floor) return 0;
+uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool decode_shape) {
   const uint64_t floor_gap = (gpu_paged && kept_reserve < kWddmMallocFloor) ? (kWddmMallocFloor - kept_reserve) : 0;
   const uint64_t dynamic_headroom = decode_shape ? (512ull << 20) : (256ull << 20);
   return floor_gap > UINT64_MAX - dynamic_headroom ? UINT64_MAX : floor_gap + dynamic_headroom;

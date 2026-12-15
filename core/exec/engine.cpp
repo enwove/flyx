@@ -4446,21 +4446,22 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   // The pinned part comes off the RAM in compute_prefill_budgets; the rest of the sessions' host bytes (pageable) is
   // RAM too, taken off the RAM pool below: their host bytes once, never pinned and host both.
   const uint64_t pending_pageable_host = pending.host > pending.pinned ? pending.host - pending.pinned : 0;
-  // On WDDM / paged GPU memory, always keep steady headroom whatever the sessions: once a session opens,
-  // its unpaged device allocation is already subtracted from mi.free, so dropping the WDDM pad lets post-prefill
-  // decode layout expand into the DXGI local-segment cliff (causing silent WDDM page-out thrashing and OOM on the
-  // next prompt's seq_new / cuMemSetAccess). The pad is priced as a gap over what the reserve already keeps
-  // (plan::steady_headroom_pad): the reserve stays the larger of --vram-reserve and the device floor, an explicit
-  // reserve above the 768 MiB WDDM allocation floor owes no floor gap, and the dynamic part covers allocations
-  // between this budget and the next session/graph allocation, which no reserve source removes. Gating the pad on
-  // an automatic reserve priced the explicit-reserve budget with no cushion at all, so the walk held peak filled
-  // it exactly while the physical pool (created handles, retained prefill mappings) ran past it and the load's
-  // tail session-room check refused a load its own budgets had admitted.
-  if (in.gpu_memory_paged || mi.reserve_floor > 0) {
+  // Always keep steady headroom whatever the platform and the sessions. On WDDM / paged GPU memory, once a session
+  // opens its unpaged device allocation is already subtracted from mi.free, so dropping the pad lets post-prefill
+  // decode layout expand into the DXGI local-segment cliff (silent WDDM page-out thrashing and OOM on the next
+  // prompt's seq_new / cuMemSetAccess). On every platform the pad's dynamic part covers allocations between this
+  // budget and the next session/graph allocation (gather scratch, graphs, retained prefill mappings), which no
+  // reserve source removes: without it the walk held peak filled the budget exactly while the physical pool ran past
+  // it, and the load's tail session-room check refused a load its own budgets had admitted (seen with an explicit
+  // reserve on Windows, and on a headless Linux GPU, which has neither paged memory nor a live reserve floor). The pad
+  // is priced as a gap over what the reserve already keeps (plan::steady_headroom_pad): the reserve stays the larger
+  // of --vram-reserve and the device floor, and an explicit reserve above the 768 MiB WDDM allocation floor owes no
+  // floor gap.
+  {
     const uint64_t kept = exec::session_device_reserve(mi.total, in.gpu_memory_paged, opt_.vram_reserve,
                                                        mi.reserve_floor, device_.reserve_floor, mi.granularity);
     const uint64_t pad =
-        plan::steady_headroom_pad(kept, in.gpu_memory_paged, mi.reserve_floor > 0, shape.rows == 0);
+        plan::steady_headroom_pad(kept, in.gpu_memory_paged, shape.rows == 0);
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
     if (opt_.verbose && shape.rows == 0)

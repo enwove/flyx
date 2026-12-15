@@ -110,25 +110,27 @@ void check_steady_headroom_pad() {
   // The pad is a gap over what the reserve already keeps, whatever the reserve's source: an automatic reserve
   // kept at the 256 MiB live floor owes the 768 MiB WDDM allocation floor's gap (512 MiB) plus the dynamic part;
   // an explicit 1.5 GiB reserve owes no floor gap, only the dynamic part -- never the whole default pad again.
-  check(plan::steady_headroom_pad(256 * kMiB, true, true, true) == 1024 * kMiB,
+  check(plan::steady_headroom_pad(256 * kMiB, true, true) == 1024 * kMiB,
         "auto floor kept: decode pad is the 768 MiB floor gap plus 512 MiB dynamic");
-  check(plan::steady_headroom_pad(256 * kMiB, true, true, false) == 768 * kMiB,
+  check(plan::steady_headroom_pad(256 * kMiB, true, false) == 768 * kMiB,
         "auto floor kept: prefill pad is the floor gap plus 256 MiB dynamic");
-  check(plan::steady_headroom_pad(1536 * kMiB, true, true, true) == 512 * kMiB,
+  check(plan::steady_headroom_pad(1536 * kMiB, true, true) == 512 * kMiB,
         "explicit 1.5 GiB kept: decode pad is the dynamic part only, the floor gap already covered");
-  check(plan::steady_headroom_pad(1536 * kMiB, true, true, false) == 256 * kMiB,
+  check(plan::steady_headroom_pad(1536 * kMiB, true, false) == 256 * kMiB,
         "explicit 1.5 GiB kept: prefill pad is its dynamic part only");
-  check(plan::steady_headroom_pad(512 * kMiB, true, true, true) == 768 * kMiB,
+  check(plan::steady_headroom_pad(512 * kMiB, true, true) == 768 * kMiB,
         "a kept reserve under the WDDM floor: only the missing floor bytes plus dynamic");
-  check(plan::steady_headroom_pad(768 * kMiB, true, true, true) == 512 * kMiB,
+  check(plan::steady_headroom_pad(768 * kMiB, true, true) == 512 * kMiB,
         "a kept reserve at the WDDM floor: dynamic only");
-  check(plan::steady_headroom_pad(0, true, true, true) == 1280 * kMiB,
+  check(plan::steady_headroom_pad(0, true, true) == 1280 * kMiB,
         "nothing kept: the whole floor gap plus dynamic");
-  check(plan::steady_headroom_pad(1024 * kMiB, false, true, true) == 512 * kMiB,
-        "a live floor without paged memory: no floor gap, dynamic still kept");
-  check(plan::steady_headroom_pad(256 * kMiB, false, false, true) == 0 &&
-            plan::steady_headroom_pad(0, false, false, false) == 0,
-        "neither paged memory nor a live floor: no pad");
+  // A headless Linux GPU has neither paged memory nor a live reserve floor: the dynamic part is still kept, since the
+  // allocations between a budget and the next session/graph allocation happen there too.
+  check(plan::steady_headroom_pad(1024 * kMiB, false, true) == 512 * kMiB &&
+            plan::steady_headroom_pad(0, false, true) == 512 * kMiB,
+        "unpaged memory: no floor gap, decode dynamic part kept whatever the reserve");
+  check(plan::steady_headroom_pad(0, false, false) == 256 * kMiB,
+        "unpaged memory: prefill dynamic part kept");
   check(plan::prefill_workspace_growth(300, 100, false, false) == 200 &&
             plan::prefill_workspace_growth(100, 300, false, false) == 0,
         "new workspace pays only incremental bytes");
@@ -136,7 +138,7 @@ void check_steady_headroom_pad() {
             plan::prefill_workspace_growth(100, 300, false, true) == 128 * kMiB &&
             plan::prefill_workspace_growth(UINT64_MAX, 0, true, true) == UINT64_MAX,
         "remapping pad applies once and cannot wrap");
-  check(plan::steady_headroom_pad(UINT64_MAX, true, true, true) == 512 * kMiB,
+  check(plan::steady_headroom_pad(UINT64_MAX, true, true) == 512 * kMiB,
         "a kept reserve at the saturating top: dynamic only, never wraps");
 }
 

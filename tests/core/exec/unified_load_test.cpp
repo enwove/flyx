@@ -478,7 +478,7 @@ int main(int argc, char** argv) {
       };
 
       s_zero_demand = true;
-      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), false, true);
+      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), /*decode_shape=*/true);
       // Keep device room below all-weights + 4K KV so strata:2 keeps kv_exact on host RAM.
       s_free_vram = 256ull * kMiB + pad + 1024ull * 1024;
       s_drop_vram = 0;

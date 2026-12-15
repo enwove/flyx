@@ -84,15 +84,16 @@ uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t o
 // release that many backed bytes before any of its releases is room, as each released byte adds one to free memory.
 int64_t signed_device_room(uint64_t free, uint64_t reserve);
 
-// Steady-state headroom kept beside the pending sessions on paged/WDDM GPU memory, as a gap over what the reserve
-// already keeps: on Windows WDDM cudaMalloc enforces a 768 MiB floor on every allocation (hybrid_visit, CUDA
-// graphs, seq_new) while the reported reserve floor can be the 256 MiB VMM pieces floor, so only what `kept_reserve`
-// lacks of that floor is added there; the dynamic part (512 MiB for a decode shape, 256 MiB for a prefill shape)
-// covers the allocations between a budget and the next session/graph allocation, which the reserve's source
-// (--vram-reserve or automatic) does not change. 0 where neither paged memory nor a live reserve floor applies.
-// Saturates, never wraps. The reserve itself stays the larger of --vram-reserve and the device floor
+// Steady-state headroom kept beside the pending sessions, as a gap over what the reserve already keeps. The dynamic
+// part (512 MiB for a decode shape, 256 MiB for a prefill shape) covers the allocations between a budget and the next
+// session/graph allocation (gather scratch, CUDA graphs, retained prefill mappings, a session's arena), which the
+// reserve's source (--vram-reserve or automatic) does not change and which happen on every platform: a headless
+// Linux GPU without it let the load's decode walk fill its budget exactly, and the tail session-room check then
+// refused the load. On paged/WDDM GPU memory cudaMalloc also enforces a 768 MiB floor on every allocation while the
+// reported reserve floor can be the 256 MiB VMM pieces floor, so only what `kept_reserve` lacks of that floor is added
+// there. Saturates, never wraps. The reserve itself stays the larger of --vram-reserve and the device floor
 // (effective_device_reserve): this pad is priced beside the sessions, never inside that bound.
-uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool has_live_floor, bool decode_shape);
+uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool decode_shape);
 
 // Additional device room for a new prefill plan, after releasing the previous temporary workspace.
 // A plan already live in device memory needs no reservation, including the remapping pad.
