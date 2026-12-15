@@ -30,7 +30,6 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
-#include "core/plan/offload_plan.h"
 #include "core/plan/speed_table.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"

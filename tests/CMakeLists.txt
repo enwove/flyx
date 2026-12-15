@@ -243,8 +243,6 @@ flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
-flyx_add_unit_test(work_key_test core/plan/work_key_test.cpp)
-flyx_add_unit_test(split_passes_test core/plan/split_passes_test.cpp)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
 flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
 flyx_add_unit_test(unified_prefill_pricing_test core/plan/unified_prefill_pricing_test.cpp)
@@ -691,9 +689,6 @@ add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
-# Work key and pass splitting (pure CPU, no CUDA).
-add_test(NAME work_key COMMAND work_key_test)
-add_test(NAME split_passes COMMAND split_passes_test)
 # The unified prefill pass list (positions, cuts, limits, first-pass bind once, epoch recompute; pure CPU, no CUDA).
 add_test(NAME prefill_passes COMMAND prefill_passes_test)
 # Prefill candidate pricing over a work's real passes (fenced peaks, summed flows, one move-in; pure CPU, no CUDA).

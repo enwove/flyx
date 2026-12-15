@@ -8,8 +8,7 @@
 // there (an alignment above 1, the cut on the pass's last aligned row or a lone cut with prefill_snapshot, no further
 // back than seq_limits' max_snap_lag), then the pass crosses it; past a fresh prefill's last cut every pass is longer
 // than a round's rows (FreshPasses, Session::first_long_pass); a pass narrower than a layer-major sub-batch is
-// pass-major.  Positions are absolute (a continuation's passes start at its state's position).  It is not
-// core/plan/split_passes.h's next_prefill_pass: no Class-K base-grid joining, no aligned pass starts.
+// pass-major. Positions are absolute. A continuation begins at its state's position without rounding down.
 //
 // Plain owned data in and out: no backend calls, clocks, spans or references, so a WorkBatch may carry the inputs and
 // be copied or cached.  seq_limits are read through a caller's reader only where a pass needs them.

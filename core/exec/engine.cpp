@@ -47,7 +47,6 @@
 #include "core/plan/pageable_stage.h"
 #include "core/plan/residency_fitter.h"
 #include "core/plan/resource_walk.h"
-#include "core/plan/split_passes.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/walk_projection.h"
 #include "core/resources/core_ledger.h"

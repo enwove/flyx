@@ -82,6 +82,17 @@ void check_single_forced_width_path(Engine& e) {
     check(e.per_request_forced_rows() == 0, "forced flag cleared after restore");
     check(e.prefill_chunk() == load_chunk, "engine width back at the load's");
   }
+  // Widening may join whole base chunks but must preserve a short tail, including one made by a checkpoint.
+  {
+    check(e.apply_per_request_prefill_chunk(192, &err), "widen the 64-row base " + err);
+    check(e.prefill_end(0, 129, 129, 0) == 128 && e.prefill_end(0, 144, 144, 0) == 128 &&
+              e.prefill_end(0, 145, 145, 0) == 145,
+          "preserve tails up to a round and join the first longer tail");
+    check(e.prefill_end(0, 192, 72, 0) == 64 && e.prefill_end(0, 192, 120, 0) == 128,
+          "a checkpoint can make a short tail in the next chunk");
+    check(e.prefill_end(0, 192, 192, 180) == 128, "a pass limit cannot split a base chunk");
+    check(e.restore_prefill_chunk(load_chunk, &err), "restore after widening " + err);
+  }
   // Generation with an override runs and restores: same tokens as the load width, engine back after.
   {
     Session s(&e);

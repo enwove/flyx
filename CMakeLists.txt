@@ -191,7 +191,6 @@ add_library(flyx_core STATIC
   core/plan/plans.cpp
   core/plan/budget.cpp
   core/plan/host_keep.cpp
-  core/plan/offload_plan.cpp
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
   core/plan/host_tier_allocator.cpp
@@ -207,7 +206,6 @@ add_library(flyx_core STATIC
   core/plan/unified_planner.cpp
   core/plan/load_placement.cpp
   core/plan/series_bound.cpp
-  core/plan/split_passes.cpp
   core/plan/prefill_passes.cpp
   core/plan/prefill_pricing.cpp
   core/plan/speed_table.cpp

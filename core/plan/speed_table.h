@@ -1,22 +1,15 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// L1 SpeedTable (2D offload): the uniformly measured transfer rates, fixed
-// costs, and staged kernel/stage samples collected while running. It records
-// only what the hardware measured (bytes/ms, launch/sync/capture costs, one
-// step's measured time); per-layer work comes from each layer kind's model
-// code (core/interfaces/layer_work.h), bytes/fit/switch from L2, and pricing
-// from L3 (core/plan/rank_candidates.h). Time comes ONLY from measurement:
-// peak hardware rates live separately in DiagnosticPeakRates and never
-// participate in ranking, gates, or authorization.
+// Measured transfer rates, fixed costs and kernel samples. Hardware peaks are diagnostic only.
 #pragma once
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
-#include "core/plan/work_key.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {
@@ -37,6 +30,9 @@ struct SpeedTableValue {
 
 // Host memory class for PCIe and host staging transfers: pinned vs pageable.
 enum class HostMemoryClass { pinned = 0, pageable = 1 };
+
+// Keep measurements of a single request separate from fused launches.
+enum class BatchKind { single = 0, fused_decode = 1 };
 
 // Which phase a staged sample was observed in (prefill passes or decode
 // rounds). Recorded as observational data only: a series point is keyed by
