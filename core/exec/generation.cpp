@@ -877,7 +877,6 @@ bool Generation::finish_prefill() {
       s_->discard_after_isolation(iso_why);
       return fail(iso_why, false);
     }
-    result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   }
   {
     std::string dec_err;
@@ -893,7 +892,6 @@ bool Generation::finish_prefill() {
       return fail(dec_err, false);
     }
   }
-  result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   // The first token goes out before the checkpoint: nothing is in flight until the rounds below, so the checkpoint
   // takes the same state after it, and its copies (and a slot's first use: pinning its host memory, ~30 ms on the

@@ -382,16 +382,6 @@ void Scheduler::telemetry(TelemetrySnapshot* out, flyx_device_stats* device, boo
   *device_ok = engine_ && engine_->device_stats(device);
 }
 
-bool Scheduler::plan_state(PlanState* out) const {
-  std::shared_lock<std::shared_mutex> lock(engine_mu_);
-  if (!engine_) return false;
-  out->dynamic = engine_->plan_dynamic();
-  out->off = engine_->plan_dynamic_off();
-  out->epoch = engine_->plan_epoch();
-  out->changes = engine_->plan_changes();
-  return true;
-}
-
 void Scheduler::cancel_all_locked(bool closing) {
   for (auto& j : queue_) {
     if (!j->cancelled_.exchange(true) && closing) j->closed_.store(true);
@@ -1039,8 +1029,6 @@ void Scheduler::finish(Running& r) {
   rec.grammar_fixes = res.grammar_fixes;
   rec.images = r.prepared.images;
   rec.superseded = u.finish_reason == FLYX_FINISH_CANCEL && r.job->superseded_.load();
-  rec.plan_epoch = res.plan.epoch;
-  rec.plan_experts = res.plan.experts;
   rec.plan_device_positions = std::min(res.plan.layout.device_positions, res.plan.layout.max_ctx);
   rec.plan_prefill_rows = res.plan.rows;
   rec.plan_copies_host = std::min(res.plan.layout.copy_host, res.plan.copies);

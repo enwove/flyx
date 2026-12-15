@@ -2198,7 +2198,6 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
-    plan_off_why_ = "unified paged resource planner";
     load_pass_rows_ = prefill_chunk_;
     room_at_load_ = budget_.sessions_room;
   }

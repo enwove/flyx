@@ -685,37 +685,12 @@ class Engine {
   void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
   // ---- a request's plan (core/exec/request_plans.cpp) -------------
-  // The per-request plan switch is retired: every load keeps its unified plan, so a request's facts carry epoch 0 and
-  // no expert split of their own (-1), and no plan changes are recorded.  The facts and the empty change list stay
-  // for the CLI's and server's records.
-  // What a request ran on: the plan's epoch, resident experts a layer (-1: no expert axis) and its session's layout.
+  static constexpr const char* kPlannerName = "unified paged resource planner";
   struct PlanFacts {
-    uint64_t epoch = 0;
-    int experts = -1;
     flyx_seq_layout layout{};
-    int copies = 0;       // the session's caches with a low-bit copy (flyx_seq_size::copies)
-    int strata_from = 0;  // the first position its rounds read through the copy (flyx_seq_size::strata_from)
-    int rows = 0;          // the rows a prefill pass took at most
-    double qsa_round = 0;  // a round's reads into its QSA caches (flyx_seq_size::qsa_round_bytes)
-    double qsa_prompt = 0;  // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
+    int copies = 0;
+    int rows = 0;
   };
-  // One change at a request's boundary: "layout" (expert residency and the session's placement), from and to, its
-  // measured time and bytes (pages moved, the session's state out and back), the pages moved and why.
-  struct PlanChange {
-    uint64_t epoch = 0;
-    std::string type, from, to, why;
-    double seconds = 0;
-    uint64_t bytes = 0;
-    uint32_t pages = 0;
-  };
-  bool plan_dynamic() const { return false; }
-  // Why the per-request plans are off (empty before a load).
-  std::string plan_dynamic_off() const {
-    std::lock_guard lock(plan_mu_);
-    return plan_off_why_;
-  }
-  uint64_t plan_epoch() const { return 0; }
-  std::vector<PlanChange> plan_changes() const { return {}; }
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
 
   // The forced shape's lock, then admission's (session_mu_): the order open_request, end_forced_shape and
@@ -738,8 +713,7 @@ class Engine {
   // they were.
   bool set_pass_rows(int rows, std::string* err);
   std::map<int, uint64_t> workspace_at_;  // the workspace measured with prefill passes of so many rows
-  mutable std::mutex plan_mu_;  // plan_off_why_, load_pass_rows_ and room_at_load_
-  std::string plan_off_why_;    // why the per-request plans are off (plan_dynamic_off)
+  mutable std::mutex plan_mu_;  // load_pass_rows_ and room_at_load_
   int load_pass_rows_ = 0;      // the prefill passes' rows the load lowered (set_pass_rows' base grid)
   uint64_t room_at_load_ = 0;   // the sessions' room at load (plan_update_session_room)
   // A forced shape's torn move (isolate_plan_residency): no further prefill or decode runs on the torn split.

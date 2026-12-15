@@ -535,18 +535,6 @@ nlohmann::json print_device(const Engine& e, const char* when) {
           {"power_limit_w", d.power_limit_w}, {"temp_c", d.temp_c}, {"clocks_limited_by", limits}};
 }
 
-// The per-request plans' changes since `epoch` (expert residency and the session's placement moved at a request's
-// boundary), for benchmark records: a prompt after a move runs on another split, which its timings carry.  bench
-// loads as run and serve do, with the plans on where they apply, so its record says where they moved.
-nlohmann::json plan_changes_since(const Engine& e, uint64_t epoch) {
-  nlohmann::json out = nlohmann::json::array();
-  for (const Engine::PlanChange& c : e.plan_changes())
-    if (c.epoch > epoch)
-      out.push_back({{"epoch", c.epoch}, {"type", c.type}, {"from", c.from}, {"to", c.to}, {"seconds", c.seconds},
-                     {"bytes", c.bytes}, {"pages", c.pages}, {"why", c.why}});
-  return out;
-}
-
 // The files a command reads: the model's (every file of a split), the files --shard names, its drafters, projector
 // and LoRA adapter (a folder's: the weights and configs a load reads there), and the ones its command line gives it.
 std::vector<std::filesystem::path> files_read(const Args& a) {
@@ -603,11 +591,6 @@ bool writes_no_input(const Args& a) {
     }
   }
   return true;
-}
-
-// Whether the per-request plans run (null), else why not.
-nlohmann::json plan_switch_off(const Engine& e) {
-  return e.plan_dynamic() ? nlohmann::json(nullptr) : nlohmann::json(e.plan_dynamic_off());
 }
 
 // --json FILE, opened (emptied) before anything runs: a path that cannot be written fails at once, not after the
@@ -820,7 +803,7 @@ int cmd_bench_prompts(const Args& a) {
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
                            {"load_adjustments", nlohmann::json::array()},
-                           {"plans_off", plan_switch_off(*e)},
+                           {"plans_off", Engine::kPlannerName},
                            {"device_before", print_device(*e, "before")}};
   for (auto& [key, value] : shape_record.items()) record[key] = value;
   {
@@ -870,7 +853,6 @@ int cmd_bench_prompts(const Args& a) {
     std::optional<Session> fresh;
     if (!shared) fresh.emplace(e.get());
     Session& s = shared ? *shared : *fresh;
-    const uint64_t epoch = e->plan_epoch();
     // The reply's tokens as they are shown (no stop strings here: all of them), then the end token that ended it.
     std::vector<int32_t> ids;
     TextSink sink = [&ids](std::string_view, const int32_t* t, int n) {
@@ -948,7 +930,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"lookup_rounds", res.lookup_rounds},
                                    {"round_ms_learned", learned},
                                    {"plan", nullptr},
-                                   {"plan_changes", plan_changes_since(*e, epoch)},
+                                   {"plan_changes", nlohmann::json::array()},
                                    {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
                                    {"forced_shape", nullptr},  // Keep the bench JSON schema stable.
                                    {"finish", finish_reason},
@@ -981,7 +963,7 @@ int cmd_bench(const Args& a) {
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
                            {"load_adjustments", nlohmann::json::array()},
-                           {"plans_off", plan_switch_off(*e)},
+                           {"plans_off", Engine::kPlannerName},
                            {"device_before", print_device(*e, "before")},
                            {"prompts", nlohmann::json::array()}};
   for (auto& [key, value] : shape_record.items()) record[key] = value;
@@ -1008,7 +990,6 @@ int cmd_bench(const Args& a) {
     rq.gen.ignore_eos = true;
     rq.gen.sampling = a.sampling;
     PreparedRequest pr = prepare(*e, s, rq, false);
-    const uint64_t epoch = e->plan_epoch();
     GenerateResult res;
     if (generate(s, pr.gen, TextSink(), &res, &err) != 0)
       return std::fprintf(stderr, "error: %s\n", err.c_str()), 1;
@@ -1034,7 +1015,7 @@ int cmd_bench(const Args& a) {
                                  {"round_choices", res.round_choices},
                                  {"round_accepted", res.round_accepted},
                                  {"lookup_rounds", res.lookup_rounds},
-                                 {"plan_changes", plan_changes_since(*e, epoch)}});
+                                 {"plan_changes", nlohmann::json::array()}});
     record["device_after"] = print_device(*e, "after ");
   }
   // CPU time of the whole run (prefill and the requests' setup included), charged to the rounds.

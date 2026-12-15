@@ -114,14 +114,7 @@ bool Engine::restore_prefill_chunk(int saved_rows, std::string* err) {
 }
 
 Engine::PlanFacts Engine::plan_facts(const plan::SessionPlan& session) const {
-  PlanFacts f;  // epoch 0, experts -1: the load's plan, never switched per request
-  f.layout = session.layout;
-  f.copies = session.size.copies;
-  f.qsa_round = double(session.size.qsa_round_bytes);
-  f.qsa_prompt = double(session.size.qsa_prompt_bytes);
-  f.strata_from = session.size.strata_from;
-  f.rows = prefill_chunk_;
-  return f;
+  return {session.layout, session.size.copies, prefill_chunk_};
 }
 
 void Engine::plan_update_session_room() {

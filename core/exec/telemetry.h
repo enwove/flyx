@@ -41,8 +41,7 @@ struct RequestRecord {
   std::string session_key;
   enum class Keyed { kNone, kOwn, kAdopted, kOther } keyed = Keyed::kNone;  // PrefixCache::Choice::Keyed's
   // Placement and prefill width reported by Engine::plan_facts for this request.
-  uint64_t plan_epoch = 0;
-  int plan_experts = -1, plan_device_positions = -1, plan_copies_host = -1;
+  int plan_device_positions = -1, plan_copies_host = -1;
   int plan_prefill_rows = -1;  // the rows a prefill pass of the request took at most
   std::string plan_note;
 };

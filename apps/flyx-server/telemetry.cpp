@@ -75,17 +75,10 @@ uint64_t process_ram(uint64_t rss, uint64_t mapped, uint64_t locked) {
   return locked + (rss > other_locked ? rss - other_locked : 0);
 }
 
-// The served model's per-request plans, copied under the scheduler's engine lock (a keep-alive unload or a reload
-// replaces the engine on the scheduler thread); null while none is loaded.
-ojson plan_json(const Scheduler* sched) {
-  Scheduler::PlanState p;
-  if (!sched || !sched->plan_state(&p)) return nullptr;
-  ojson changes = ojson::array();
-  for (const Engine::PlanChange& c : p.changes)
-    changes.push_back({{"epoch", c.epoch}, {"type", c.type}, {"from", c.from}, {"to", c.to}, {"seconds", c.seconds},
-                       {"bytes", c.bytes}, {"pages", c.pages}, {"why", c.why}});
-  return {{"dynamic", p.dynamic}, {"off", p.dynamic ? ojson(nullptr) : ojson(p.off)}, {"epoch", p.epoch},
-          {"changes", changes}};
+// Keep the existing plan fields in the same snapshot as the model's loaded state.
+ojson plan_json(bool loaded) {
+  if (!loaded) return nullptr;
+  return {{"dynamic", false}, {"off", Engine::kPlannerName}, {"epoch", 0}, {"changes", ojson::array()}};
 }
 
 ojson snapshot_json(const Server& s, int recent) {
@@ -259,8 +252,8 @@ ojson snapshot_json(const Server& s, int recent) {
       j["session_key"] = r.session_key;
       j["session_slot"] = kKeyed[int(r.keyed)];
     }
-    j["plan"] = {{"epoch", r.plan_epoch},
-                 {"experts", known(r.plan_experts)},
+    j["plan"] = {{"epoch", 0},
+                 {"experts", nullptr},
                  {"device_positions", known(r.plan_device_positions)},
                  {"prefill_rows", known(r.plan_prefill_rows)},
                  {"copies_host", known(r.plan_copies_host)},
@@ -284,7 +277,7 @@ ojson snapshot_json(const Server& s, int recent) {
                       {"enable_thinking", thinking_default(s.cfg.chat_defaults)},
                       {"cors", {{"loopback", s.cfg.cors_loopback}, {"any", s.cfg.cors_any}, {"origins", s.cfg.cors_origins}}}}},
           {"model", model},
-          {"plan", plan_json(served.sched.get())},
+          {"plan", plan_json(t.loaded)},
           {"sampling_defaults", served.sampling ? ojson(served.sampling->describe()) : ojson(nullptr)},
           {"state", state},
           {"rates", {{"decode_tok_s", t.decode_tok_s},
