@@ -6,6 +6,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -189,23 +190,20 @@ __device__ __forceinline__ void part_frags(const uint4& a, const uint4& b, int j
   f[3] = j ? b.w : b.y;
 }
 
+// Keep the single-tile output loops rolled to avoid duplicating the unrolled reduction.
 // Add the K chunks in order. Scaled formats apply the output row scale just once, after the reduction.
-template <int CH, int NT, class Cols>
-__device__ __forceinline__ void skinny_store(const float red[][NT][32][4], int n_base, int row0, int N,
-                                             int rows, float* y, int ldy, int accumulate, const float* RS,
-                                             Cols cols) {
-  __syncthreads();
-  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
-    const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
+template <int CH, int NT, class Cols, class Scale>
+__device__ __forceinline__ void skinny_store(const float (&red)[CH][NT][32][4], int idx, int n_base, int row0, int N,
+                                             int rows, float* y, int ldy, int accumulate, Scale RS, Cols cols) {
+  const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
+  const int r = row0 + (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
+  if (r < rows && col < N) {
     float v = 0.f;
 #pragma unroll
     for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
-    const int r = row0 + (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
-    if (r < rows && col < N) {
-      if (RS) v *= RS[col];
-      float* dst = y + size_t(r) * ldy + cols(col);
-      *dst = accumulate ? *dst + v : v;
-    }
+    if constexpr (!std::is_null_pointer_v<Scale>) v *= RS[col];
+    float* dst = y + size_t(r) * ldy + cols(col);
+    *dst = accumulate ? *dst + v : v;
   }
 }
 
@@ -214,10 +212,11 @@ __device__ __forceinline__ void skinny_store(const float red[][NT][32][4], int n
 // k + 8t .. k + 8t + 7.  Two storages that load the same bf16 values give the
 // same bits.  Result column c (n_base <= c < n_base + 8 NT, c < N) goes to
 // y's column cols(c); a column's sum depends only on its own weights.
-template <int NT, bool R16, int WARPS, int UNROLL, class Load, class Cols = SkinnySameColumn>
+template <int NT, bool R16, int WARPS, int UNROLL, class Load, class Cols = SkinnySameColumn,
+          class Scale = decltype(nullptr)>
 __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, float* y, int ldy, int rows,
                                             int accumulate, Load load, int n_base, Cols cols = {},
-                                            const float* RS = nullptr) {
+                                            Scale RS = nullptr) {
   static_assert(kSkinnyChunks % WARPS == 0, "warps must divide the chunks");
   constexpr int CPW = kSkinnyChunks / WARPS;
   __shared__ float red[kSkinnyChunks][NT][32][4];
@@ -267,7 +266,10 @@ __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, floa
 #pragma unroll
       for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[i][e];
   }
-  skinny_store<kSkinnyChunks, NT>(red, n_base, 0, N, rows, y, ldy, accumulate, RS, cols);
+  __syncthreads();
+#pragma unroll 1
+  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x)
+    skinny_store(red, idx, n_base, 0, N, rows, y, ldy, accumulate, RS, cols);
 }
 
 template <int NT, bool R16, int WARPS, int UNROLL>
@@ -762,7 +764,10 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
 #pragma unroll
       for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[i][e];
   }
-  skinny_store<CH, NT>(red, n_base, 0, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
+  __syncthreads();
+#pragma unroll 1
+  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x)
+    skinny_store(red, idx, n_base, 0, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -863,7 +868,9 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_mt(const bf16* x
     for (int i = 0; i < NT; ++i)
 #pragma unroll
       for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[m][i][e];
-    skinny_store<CH, NT>(red, n_base, 16 * m, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
+    __syncthreads();
+    for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x)
+      skinny_store(red, idx, n_base, 16 * m, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
     __syncthreads();  // red is written again for the next tile
   }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
