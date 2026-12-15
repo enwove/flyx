@@ -668,24 +668,11 @@ __global__ void __launch_bounds__(256)
 // pair's row is its own.
 constexpr int kGroupThreads = 256;
 
-template <bool Filter>
-__global__ void __launch_bounds__(kGroupThreads)
-    k_moe_group_tasks(const int* __restrict__ eidx, int M, int E, int bm, int first, int* __restrict__ pairs,
-                      MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
-  pdl_trigger();
-  extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
-  int* cnt = s_group;
-  int* cur = s_group + E;
-  __shared__ int s_warp_pairs[kGroupThreads / 32], s_warp_tiles[kGroupThreads / 32];
+template <int Threads>
+__device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, int bm, MoeTask* tasks, int* n_tasks) {
+  __shared__ int s_warp_pairs[Threads / 32], s_warp_tiles[Threads / 32];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  for (int e = tid; e < E; e += kGroupThreads) cnt[e] = 0;
-  __syncthreads();
-  for (int i = tid; i < M; i += kGroupThreads) {
-    int e = eidx[i] - (Filter ? first : 0);
-    if (!Filter || unsigned(e) < unsigned(E)) atomicAdd(&cnt[e], 1);
-  }
-  __syncthreads();
-  const int per = (E + kGroupThreads - 1) / kGroupThreads;
+  const int per = (E + Threads - 1) / Threads;
   const int e0 = min(E, tid * per), e1 = min(E, e0 + per);
   int my_pairs = 0, my_tiles = 0;
   for (int e = e0; e < e1; ++e) {
@@ -717,8 +704,27 @@ __global__ void __launch_bounds__(kGroupThreads)
     for (int off = 0; off < c; off += bm) tasks[t++] = MoeTask{e, p + off, min(bm, c - off)};
     p += c;
   }
-  if (tid == kGroupThreads - 1) *n_tasks = t;  // its run is the last: its end is the total
+  if (tid == Threads - 1) *n_tasks = t;  // its run is the last: its end is the total
   __syncthreads();
+}
+
+template <bool Filter>
+__global__ void __launch_bounds__(kGroupThreads)
+    k_moe_group_tasks(const int* __restrict__ eidx, int M, int E, int bm, int first, int* __restrict__ pairs,
+                      MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
+  pdl_trigger();
+  extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
+  int* cnt = s_group;
+  int* cur = s_group + E;
+  const int tid = threadIdx.x;
+  for (int e = tid; e < E; e += kGroupThreads) cnt[e] = 0;
+  __syncthreads();
+  for (int i = tid; i < M; i += kGroupThreads) {
+    int e = eidx[i] - (Filter ? first : 0);
+    if (!Filter || unsigned(e) < unsigned(E)) atomicAdd(&cnt[e], 1);
+  }
+  __syncthreads();
+  emit_moe_tasks<kGroupThreads>(cnt, cur, E, bm, tasks, n_tasks);
   for (int i = tid; i < M; i += kGroupThreads) {
     int e = eidx[i] - (Filter ? first : 0);
     if (!Filter || unsigned(e) < unsigned(E)) pairs[atomicAdd(&cur[e], 1)] = i;
@@ -824,8 +830,7 @@ __global__ void __launch_bounds__(kGroupWideThreads)
   extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
   int* cnt = s_group;
   int* cur = s_group + E;
-  __shared__ int s_warp_pairs[kGroupWideThreads / 32], s_warp_tiles[kGroupWideThreads / 32];
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int tid = threadIdx.x;
   const int shift = Filter ? first : 0;
   int own[kGroupWideOwn];  // the experts of pairs tid + u * kGroupWideThreads; out of [0, E): none of this bank's
 #pragma unroll
@@ -843,40 +848,7 @@ __global__ void __launch_bounds__(kGroupWideThreads)
     if (unsigned(e) < unsigned(E)) atomicAdd(&cnt[e], 1);
   }
   __syncthreads();
-  const int per = (E + kGroupWideThreads - 1) / kGroupWideThreads;
-  const int e0 = min(E, tid * per), e1 = min(E, e0 + per);
-  int my_pairs = 0, my_tiles = 0;
-  for (int e = e0; e < e1; ++e) {
-    my_pairs += cnt[e];
-    my_tiles += (cnt[e] + bm - 1) / bm;
-  }
-  int in_pairs = my_pairs, in_tiles = my_tiles;  // inclusive scans within the warp
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1) {
-    const int a = __shfl_up_sync(0xffffffffu, in_pairs, o), b = __shfl_up_sync(0xffffffffu, in_tiles, o);
-    if (lane >= o) {
-      in_pairs += a;
-      in_tiles += b;
-    }
-  }
-  if (lane == 31) {
-    s_warp_pairs[warp] = in_pairs;
-    s_warp_tiles[warp] = in_tiles;
-  }
-  __syncthreads();
-  int p = in_pairs - my_pairs, t = in_tiles - my_tiles;
-  for (int w = 0; w < warp; ++w) {
-    p += s_warp_pairs[w];
-    t += s_warp_tiles[w];
-  }
-  for (int e = e0; e < e1; ++e) {
-    const int c = cnt[e];
-    cur[e] = p;
-    for (int off = 0; off < c; off += bm) tasks[t++] = MoeTask{e, p + off, min(bm, c - off)};
-    p += c;
-  }
-  if (tid == kGroupWideThreads - 1) *n_tasks = t;  // its run is the last: its end is the total
-  __syncthreads();
+  emit_moe_tasks<kGroupWideThreads>(cnt, cur, E, bm, tasks, n_tasks);
 #pragma unroll
   for (int u = 0; u < kGroupWideOwn; ++u)
     if (unsigned(own[u]) < unsigned(E)) pairs[atomicAdd(&cur[own[u]], 1)] = tid + u * kGroupWideThreads;
@@ -1198,32 +1170,6 @@ __global__ void __launch_bounds__(32 * NW)
     nb = 1;
     r1_pid = int(blockIdx.y);
     r1_rid = IS_DOWN ? int(blockIdx.y) : 0;
-    if constexpr (GROUPED) {
-      if (threadIdx.x == 0) {
-        const int grp = e / gt.group_experts;
-        const int local_e = e - grp * gt.group_experts;
-        const uint8_t* base = gt.group_base[grp];
-        s_gq = base + gt.data_off;
-        s_gs = base + gt.scales_off;
-        s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
-        s_ge = local_e;
-        if constexpr (FUSE_ACT) {
-          if (gt_up.group_base) {
-            const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
-                                       ? base
-                                       : gt_up.group_base[e / gt_up.group_experts];
-            s_gq1 = base1 + gt_up.data_off;
-            s_gs1 = base1 + gt_up.scales_off;
-            s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
-          } else {
-            s_gq1 = nullptr;
-            s_gs1 = nullptr;
-            s_grs1 = nullptr;
-          }
-        }
-      }
-      __syncthreads();
-    }
   } else {
     const int tid_y = int(blockIdx.y);
     if (tid_y >= *n_tasks) return;
@@ -1235,33 +1181,33 @@ __global__ void __launch_bounds__(32 * NW)
       s_pids[threadIdx.x] = pid;
       s_rids[threadIdx.x] = IS_DOWN ? pid : (pid / top_k);
     }
-    if constexpr (GROUPED) {
-      if (threadIdx.x == 0) {
-        const int grp = e / gt.group_experts;
-        const int local_e = e - grp * gt.group_experts;
-        const uint8_t* base = gt.group_base[grp];
-        s_gq = base + gt.data_off;
-        s_gs = base + gt.scales_off;
-        s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
-        s_ge = local_e;
-        if constexpr (FUSE_ACT) {
-          if (gt_up.group_base) {
-            const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
-                                       ? base
-                                       : gt_up.group_base[e / gt_up.group_experts];
-            s_gq1 = base1 + gt_up.data_off;
-            s_gs1 = base1 + gt_up.scales_off;
-            s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
-          } else {
-            s_gq1 = nullptr;
-            s_gs1 = nullptr;
-            s_grs1 = nullptr;
-          }
+  }
+  if constexpr (GROUPED) {
+    if (threadIdx.x == 0) {
+      const int grp = e / gt.group_experts;
+      const int local_e = e - grp * gt.group_experts;
+      const uint8_t* base = gt.group_base[grp];
+      s_gq = base + gt.data_off;
+      s_gs = base + gt.scales_off;
+      s_grs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
+      s_ge = local_e;
+      if constexpr (FUSE_ACT) {
+        if (gt_up.group_base) {
+          const uint8_t* base1 = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
+                                     ? base
+                                     : gt_up.group_base[e / gt_up.group_experts];
+          s_gq1 = base1 + gt_up.data_off;
+          s_gs1 = base1 + gt_up.scales_off;
+          s_grs1 = gt_up.has_rs ? reinterpret_cast<const float*>(base1 + gt_up.rs_off) : nullptr;
+        } else {
+          s_gq1 = nullptr;
+          s_gs1 = nullptr;
+          s_grs1 = nullptr;
         }
       }
     }
-    __syncthreads();
   }
+  if constexpr (GROUPED || !DIRECT_R1) __syncthreads();
 
   if constexpr (GROUPED) {
     Q = s_gq;
