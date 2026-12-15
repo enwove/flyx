@@ -255,6 +255,9 @@ class PagedRuntime {
   // Best-effort release of all recreatable pinned transfer buffers (stage ring, bounces, WC/D2H rings, WB bounce)
   // and idle pinned/pageable host pool granules after an OOM or failed phase transition.
   void reclaim_transient_pinned_memory() noexcept;
+  // Granule-rounded DevicePool bytes currently mapped by fixed_resident_holds_ belonging to sessions other than
+  // `session_id` (unreclaimable when sizing `session_id`'s prefill pool ceiling).
+  size_t other_sessions_fixed_device_bytes(uint64_t session_id) const noexcept;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }

@@ -2407,7 +2407,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         const size_t cur_created = m->paged->device_pool().created_bytes();
         const size_t ext_dev = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
                                m->prefill_vmm_bytes.load(std::memory_order_relaxed) +
-                               m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed);
+                               m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed) +
+                               m->paged->other_sessions_fixed_device_bytes(plan->session_id);
         const size_t cur_plan_pool = cur_created > ext_dev ? (cur_created - ext_dev) : 0;
         phase0_pool_ceiling =
             (fr_before + cur_plan_pool > phase0_need_outside) ? (fr_before + cur_plan_pool - phase0_need_outside) : 0;
@@ -2485,6 +2486,10 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         paged::on_paged_plan_cleared(m);
       } else {
         m->paged->reclaim_transient_pinned_memory();
+        try {
+          if (m->paged->device_pool().free_bytes() > 0) m->paged->device_pool().trim(0);
+        } catch (...) {
+        }
       }
     }
     return fail_exception(e, std::string(op) + ": ");

@@ -144,6 +144,29 @@ void PagedRuntime::reclaim_transient_pinned_memory() noexcept {
   trim_host_pool_reclaiming(0);
 }
 
+size_t PagedRuntime::other_sessions_fixed_device_bytes(uint64_t session_id) const noexcept {
+  const size_t gran = dev_pool_.granule();
+  if (gran == 0 || fixed_resident_holds_.empty()) return 0;
+  std::unordered_map<int, std::vector<uint8_t>> counted;
+  size_t total = 0;
+  for (const auto& sp : fixed_resident_holds_) {
+    if (sp.object < 0 || sp.bytes == 0) continue;
+    const auto oit = session_of_.find(sp.object);
+    if (oit == session_of_.end() || oit->second == session_id) continue;
+    const size_t g0 = sp.offset / gran;
+    const size_t g1 = (sp.offset + sp.bytes + gran - 1) / gran;
+    auto& bits = counted[sp.object];
+    if (bits.size() < g1) bits.resize(g1, 0);
+    for (size_t g = g0; g < g1; ++g) {
+      if (!bits[g]) {
+        bits[g] = 1;
+        total += gran;
+      }
+    }
+  }
+  return total;
+}
+
 void PagedRuntime::retire_resident_holds() noexcept {
   note_backing_change();
   table_.clear_all_resident_pool_bindings();

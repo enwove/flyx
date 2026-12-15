@@ -27,6 +27,7 @@ class PhaseSwitch {
 
  private:
   bool is_active(int tid) const;
+  size_t host_pool_live_cap() const noexcept;
   void reserve_and_evict();
   void commit_bindings();
   void issue_post_commit_copies();
