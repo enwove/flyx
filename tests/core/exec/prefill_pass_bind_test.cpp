@@ -473,6 +473,29 @@ void test_epoch_recompute_from_position() {
   CHECK(end == 6000);
 }
 
+// ABI 125: prefill_prefetch is optional (nullptr works seamlessly) and exact ABI 125 version/size is enforced.
+void test_abi125_optional_prefill_prefetch() {
+  Fixture f;
+  CHECK(FLYX_BACKEND_ABI_VERSION == 125u);
+  CHECK(f.api.prefill_prefetch == nullptr);
+  CHECK(flyx_backend_abi_compatible(&f.api) != 0);
+
+  // Older ABI version (124u) is rejected (latest-only contract, no version windows).
+  flyx_backend_api old_api = f.api;
+  old_api.abi_version = 124u;
+  CHECK(flyx_backend_abi_compatible(&old_api) == 0);
+
+  // Wiring prefill_prefetch keeps full compatibility and prepare_step works identically with or without it.
+  static int prefetch_calls = 0;
+  prefetch_calls = 0;
+  f.api.prefill_prefetch = [](flyx_seq*, int32_t, const int32_t*, int32_t, const int32_t*, int32_t) {
+    ++prefetch_calls;
+  };
+  CHECK(flyx_backend_abi_compatible(&f.api) != 0);
+  const PreparedStep prep = f.loop.prepare_step(f.prompt(0, 300));
+  CHECK(prep.ok && f.mock.calls == 1 && prefetch_calls == 0);  // loop itself never invokes prefill_prefetch
+}
+
 }  // namespace
 
 int main() {
@@ -481,6 +504,7 @@ int main() {
   test_refused_before_bind_and_lazy_limits();
   test_limits_frozen_before_solve();
   test_epoch_recompute_from_position();
+  test_abi125_optional_prefill_prefetch();
   std::printf("prefill_pass_bind_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

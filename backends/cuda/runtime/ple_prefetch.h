@@ -72,6 +72,11 @@ class PlePrefetcher {
   // Waits for the side stream and drops what its reads left (the session's stream is idle: sync_stream).
   void synchronize();
 
+  // Early prefill prefetch (ABI 125): hashes and issues off-device table reads for [pos0, pos0 + n) in 2048-row
+  // slices (single slice for n <= 2048) before prefill planning and enter_prefill.  begin_prefill reuses the
+  // in-flight batch when its tokens and history match, with zero re-hash or re-read.  Best-effort: never throws.
+  void prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
+                       const int32_t* prev_tokens, int32_t n_prev) noexcept;
   // A prefill pass of n rows at pos0: tokens[0 .. n), prev_tokens the n_prev tokens right before pos0 (the last at
   // pos0 - 1; may be null).  A lane whose rows the host cannot hash (pos0 > 0 with fewer than its n-gram history) is
   // left to materialize's device hash.  sub_bounds: a layer-major pass's sub-passes, n_subs + 1 row offsets from 0 to n
@@ -133,7 +138,10 @@ class PlePrefetcher {
   // sub-passes; one slice otherwise), and the rows read for them.
   struct PassRows {
     bool active = false;
+    bool early_prefetched = false;
     int32_t pos0 = 0, rows = 0;
+    std::vector<int32_t> prefetched_tokens;  // tokens [pos0, pos0 + rows) hashed by prefetch_prompt
+    std::vector<int32_t> prefetched_prev;    // last min(pos0, ngram - 1) preceding tokens hashed by prefetch_prompt
     backends::PackedRows::SlicedCompactPlan plan;
     std::vector<int64_t> slice_ends;  // the position each slice ends at
     size_t collected = 0;             // slices waited for (collect_slices), from the first

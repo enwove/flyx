@@ -62,7 +62,10 @@ void PlePrefetcher::PassRows::reset() noexcept {
   plan = {};
   std::vector<int64_t>().swap(slice_ends);
   std::vector<uint8_t>().swap(unique);
+  std::vector<int32_t>().swap(prefetched_tokens);
+  std::vector<int32_t>().swap(prefetched_prev);
   active = false;
+  early_prefetched = false;
   collected = 0;
   pos0 = rows = 0;
 }
@@ -163,6 +166,46 @@ PlePrefetcher::Lane& PlePrefetcher::lane_of(const PleBlock& b) {
 
 // ---- prefill ----------------------------------------------------------------------------------
 
+void PlePrefetcher::prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
+                                    const int32_t* prev_tokens, int32_t n_prev) noexcept {
+  if (lanes_.empty() || !m || !tokens || n <= 0 || pos0 < 0) return;
+  // 2048-row slices refine every power-of-2 layer-major sub-pass width (2048, 4096, 8192, 16384), so materialize()
+  // waits only for slices up to each sub-pass's end while later slices keep reading in parallel; <= 2048 stays one.
+  constexpr int32_t kEarlySliceRows = 2048;
+  std::vector<int> early_ends;
+  try {
+    if (n > kEarlySliceRows) {
+      early_ends.reserve(size_t((int64_t(n) + kEarlySliceRows - 1) / kEarlySliceRows));
+      for (int64_t e = kEarlySliceRows; e < int64_t(n); e += kEarlySliceRows) early_ends.push_back(int(e));
+      early_ends.push_back(int(n));
+    }
+  } catch (...) {
+    return;
+  }
+  const int* ends = early_ends.empty() ? nullptr : early_ends.data();
+  const int n_ends = int(early_ends.size());
+  for (auto& lp : lanes_) {
+    Lane& lane = *lp;
+    lane.pass.reset();
+    const auto& b = std::get<PleBlock>(m->blocks[size_t(lane.block)]);
+    if (b.host_multipliers.empty()) continue;
+    const int32_t history = std::min(pos0, b.dims.ngram - 1);
+    const int32_t given = prev_tokens ? std::max(n_prev, 0) : 0;
+    if (given < history) continue;
+    try {
+      ids_.resize(size_mul(size_t(n), size_t(lane.heads)));
+      ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), pos0, tokens,
+                          n, prev_tokens, given, ids_.data());
+      lane.pass.prefetched_tokens.assign(tokens, tokens + n);
+      if (history > 0) lane.pass.prefetched_prev.assign(prev_tokens + (given - history), prev_tokens + given);
+      issue_pass(lane, ids_, pos0, n, ends, n_ends);
+      lane.pass.early_prefetched = true;
+    } catch (...) {
+      lane.pass.reset();
+    }
+  }
+}
+
 void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
                                   const int32_t* prev_tokens, int32_t n_prev, const int* sub_bounds, int n_subs) {
   if (lanes_.empty() || !tokens || n <= 0) return;
@@ -173,13 +216,26 @@ void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int3
   const int n_ends = sliced ? n_subs : 0;
   for (auto& lp : lanes_) {
     Lane& lane = *lp;
-    lane.pass.reset();
     const auto& b = std::get<PleBlock>(m->blocks[size_t(lane.block)]);
-    if (b.host_multipliers.empty()) continue;
     // The host has the history of the pass's first rows only where the caller gave it: the ngram - 1 tokens before
     // pos0 (fewer only where the sequence starts after fewer).  Else the block hashes on the device from its window.
     const int32_t history = std::min(pos0, b.dims.ngram - 1);
     const int32_t given = prev_tokens ? std::max(n_prev, 0) : 0;
+    if (lane.pass.active && lane.pass.early_prefetched && lane.pass.pos0 == pos0 && lane.pass.rows >= n &&
+        size_t(n) <= lane.pass.prefetched_tokens.size() &&
+        std::memcmp(tokens, lane.pass.prefetched_tokens.data(), size_t(n) * sizeof(int32_t)) == 0 &&
+        (history <= 0 ||
+         (given >= history && lane.pass.prefetched_prev.size() >= size_t(history) &&
+          std::memcmp(prev_tokens + (given - history),
+                      lane.pass.prefetched_prev.data() + (lane.pass.prefetched_prev.size() - size_t(history)),
+                      size_t(history) * sizeof(int32_t)) == 0))) {
+      lane.pass.early_prefetched = false;
+      std::vector<int32_t>().swap(lane.pass.prefetched_tokens);
+      std::vector<int32_t>().swap(lane.pass.prefetched_prev);
+      continue;
+    }
+    lane.pass.reset();
+    if (b.host_multipliers.empty()) continue;
     if (given < history) continue;
     try {
       ids_.resize(size_mul(size_t(n), size_t(lane.heads)));

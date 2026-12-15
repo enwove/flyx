@@ -368,6 +368,7 @@ void forget_canvas(flyx_seq* s, cudaStream_t st) {
 // Never shrink positional demand buffers or paged K/V here: rewind(pos > 0) falls back to reset_state before the
 // caller restores a local checkpoint whose linear K/V in [0, ck.pos) must survive.
 void reset_state(flyx_seq* s, int anchor) {
+  s->ple_prefetch.end_prefill();
   sync_stream(s);
   for (auto& g : s->gdn) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
@@ -547,6 +548,12 @@ void check_idle(flyx_seq* s, bool recover = false) {
 
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   if (!s) return no_sequence("prefill_ex");
+  // The pass's PLE rows off the device (including any early prefetch from prefill_prefetch, ABI 125) are released
+  // however this call ends, including validation or check_idle failures before begin_prefill runs.
+  struct PleRows {
+    flyx_seq* s;
+    ~PleRows() { s->ple_prefetch.end_prefill(); }
+  } ple_rows{s};
   std::shared_lock residency(s->m->residency_mu);
   if (s->m->residency_failed) return fail("prefill: unusable weight residency");
   if (!s->m->deferred_expert_weights.empty()) return fail("prefill: expert weights have not been packed");
@@ -574,12 +581,6 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     check_idle(s);  // also guarantees the staging buffer is free
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
-    // The pass's PLE rows off the device, read from here (hashed on the host), beside everything up to their block;
-    // the pass's host memory for them given back however the call ends.
-    struct PleRows {
-      flyx_seq* s;
-      ~PleRows() { s->ple_prefetch.end_prefill(); }
-    } ple_rows{s};
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
     auto* m = const_cast<flyx_bmodel*>(s->m);
     // A layer-major pass's PLE rows are read sub-pass by sub-pass, cut where its sub-passes are: the plan's own layout
@@ -819,6 +820,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 
 int request_boundary(flyx_seq* s, int32_t begin) {
   if (!s) return begin == 2 ? 1 : 0;
+  if (begin == 0) s->ple_prefetch.end_prefill();
   std::unique_lock residency(s->m->residency_mu, std::defer_lock);
   const bool exact = s->m->skeleton_mode || !s->m->opt.layer_residency.empty();
   if (exact) residency.lock();
@@ -2977,6 +2979,7 @@ int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n) {
 
 int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
   if (!s) return no_sequence("rewind");
+  s->ple_prefetch.end_prefill();
   // As prefill and launch: a rewind writes the slots' state and reads the paged bindings, so no resource publish
   // (set_resource_plan, residency_mu exclusive) runs beside it.
   std::shared_lock residency(s->m->residency_mu);
@@ -3166,6 +3169,7 @@ int seq_limits(flyx_seq* s, flyx_seq_limits* out) {
 
 int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   if (!s) return no_sequence("restore");
+  s->ple_prefetch.end_prefill();
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return -1;
   // The checkpoint keeps no drafter window of its own: what the ring held of it, a later position overwrote.
   if (!s->dring.kept(c)) return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
@@ -3692,6 +3696,7 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
 
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
   if (!s) return no_sequence("snapshot_load");
+  s->ple_prefetch.end_prefill();
   std::shared_lock residency(s->m->residency_mu);  // as rewind
   if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
     // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes): the C ABI's error.

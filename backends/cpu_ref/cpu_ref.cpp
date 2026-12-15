@@ -4087,6 +4087,7 @@ const flyx_backend_api kApi = {
     nullptr,  // expert_prior_scores: the reference keeps no decode expert profile
     nullptr,  // kv_pool_usage: no paged K/V pool
     seq_stops_on_device,
+    nullptr,  // prefill_prefetch: cpu_ref reads no off-device tables
 };
 
 }  // namespace

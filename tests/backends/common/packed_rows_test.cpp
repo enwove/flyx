@@ -1517,6 +1517,203 @@ void sliced_batches(const std::filesystem::path& path) {
           "one slice of a 32K prompt: plan_compact's plan");
   }
 }
+
+// ABI 125 early PLE prefetch slicing: 2048-row refined slices collected at arbitrary larger sub-pass boundaries
+// (4096, 8192, 16384, and non-2048-multiple cut boundaries) produce bit-identical gathered rows to coarse sub-pass
+// slices, read every 4 KiB page once, overlap later slices behind early sub-passes, and cancel cleanly on early drop.
+void refined_early_slices(const std::filesystem::path& path) {
+  constexpr size_t kStride = 96;
+  constexpr int kTableRows = 20000;
+  constexpr size_t kHeads = 6;
+  constexpr size_t kPassRows = 16384;
+  constexpr size_t kEarlySliceRows = 2048;
+  constexpr size_t kSlots = kPassRows * kHeads;
+
+  std::vector<uint8_t> content(size_t(kTableRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = uint8_t((i * 193 + 29) & 0xFF);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.exceptions(std::ios::badbit | std::ios::failbit);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+
+  uint32_t rng = 0x51A7E204u;
+  const auto next = [&rng] {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+  };
+  std::vector<int32_t> ids(kSlots);
+  for (size_t i = 0; i < kSlots; ++i) {
+    const uint32_t r = next();
+    // Mix shared hot rows across all slices with early-slice rows [0, 10000) and late-slice rows [10000, 20000)
+    // so slices 2..7 always hold pages of their own while still sharing many rows and pages with slices 0..1.
+    ids[i] = (r % 5 == 0)                 ? int32_t(r % 256u)
+             : (i < 4096 * kHeads)        ? int32_t(r % 10000u)
+             : (r % 3 == 0)               ? int32_t(r % 10000u)
+                                          : int32_t(10000u + (r % 10000u));
+  }
+
+  std::vector<size_t> refined_slot_ends;
+  std::vector<int64_t> refined_row_ends;
+  for (size_t e = kEarlySliceRows; e < kPassRows; e += kEarlySliceRows) {
+    refined_slot_ends.push_back(e * kHeads);
+    refined_row_ends.push_back(int64_t(e));
+  }
+  refined_slot_ends.push_back(kSlots);
+  refined_row_ends.push_back(int64_t(kPassRows));
+
+  BatchSource src;
+  std::string err;
+  if (!src.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+  flyx_tensor_view table{};
+  table.file = &src;
+  table.read_at = BatchSource::read;
+  table.data = src.mapping.data();
+  table.ndim = 2;
+  table.shape[0] = kTableRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = content.size();
+  const auto row_of = [&](size_t id) { return content.data() + id * kStride; };
+
+  // Mirror PlePrefetcher::materialize()'s slice selection for a sub-pass ending at row `end_row`.
+  const auto need_slices = [&](int64_t end_row) {
+    size_t need = 1;
+    while (need < refined_row_ends.size() && refined_row_ends[need - 1] < end_row) ++need;
+    return need;
+  };
+
+  for (const bool batch : {false, true}) {
+    table.read_batch = batch ? BatchSource::read_batch : nullptr;
+    const std::string how = batch ? " (read_batch)" : " (read_at)";
+    for (const uint64_t hot : {uint64_t(0), uint64_t(64 * 1024)}) {
+      // Compare 2048-row refined slices against coarse sub-pass slices at 4096, 8192, and 16384 rows.
+      for (const size_t sub_rows : {size_t(4096), size_t(8192), size_t(16384)}) {
+        std::vector<size_t> coarse_ends;
+        for (size_t e = sub_rows; e < kPassRows; e += sub_rows) coarse_ends.push_back(e * kHeads);
+        coarse_ends.push_back(kSlots);
+
+        PackedRows coarse_store(table, FLYX_PLE_DISK, hot, 0);
+        const auto coarse_plan =
+            coarse_store.plan_compact_slices(ids.data(), kSlots, coarse_ends.data(), coarse_ends.size());
+        std::vector<uint8_t> coarse_unique(coarse_plan.unique_bytes(), 0xAA);
+        auto coarse_batch = coarse_store.issue_unique_slices(coarse_plan, coarse_unique.data());
+
+        PackedRows refined_store(table, FLYX_PLE_DISK, hot, 0);
+        const auto refined_plan =
+            refined_store.plan_compact_slices(ids.data(), kSlots, refined_slot_ends.data(), refined_slot_ends.size());
+        std::vector<uint8_t> refined_unique(refined_plan.unique_bytes(), 0xBB);
+        auto refined_batch = refined_store.issue_unique_slices(refined_plan, refined_unique.data());
+
+        bool same = true;
+        size_t collected = 0;
+        for (size_t s = 0; s < coarse_ends.size(); ++s) {
+          const size_t slot_lo = s == 0 ? 0 : coarse_ends[s - 1];
+          const size_t slot_hi = coarse_ends[s];
+          const int64_t end_row = int64_t(slot_hi / kHeads);
+          const size_t need = need_slices(end_row);
+          if (collected < need) {
+            collected = need;
+            refined_store.collect_slices(refined_batch, need);
+          }
+          coarse_store.collect_slices(coarse_batch, s + 1);
+          for (size_t i = slot_lo; i < slot_hi; ++i) {
+            const uint8_t* got = refined_unique.data() + size_t(refined_plan.local_ids[i]) * kStride;
+            const uint8_t* ref = coarse_unique.data() + size_t(coarse_plan.local_ids[i]) * kStride;
+            if (std::memcmp(got, ref, kStride) != 0 || std::memcmp(got, row_of(size_t(ids[i])), kStride) != 0) {
+              same = false;
+              break;
+            }
+          }
+        }
+        const std::string tag =
+            " (sub=" + std::to_string(sub_rows) + ", hot=" + std::to_string(hot) + ")" + how;
+        check(same, "2048-row refined slices match coarse sub-pass slices bit-for-bit" + tag);
+        check(!refined_batch.pending() && !coarse_batch.pending(),
+              "final sub-pass completes both refined and coarse batches" + tag);
+        const auto cs = coarse_store.stats(), rs = refined_store.stats();
+        check(rs.pages_read == cs.pages_read && rs.misses == cs.misses && rs.hits == cs.hits,
+              "2048-row refined slices read the exact same pages once as coarse sub-passes" + tag);
+      }
+
+      // Non-2048-multiple sub-pass boundaries (3000, 10000, 15872) plus unused tail [15872, 16384).
+      PackedRows store(table, FLYX_PLE_DISK, hot, 0);
+      const auto plan = store.plan_compact_slices(ids.data(), kSlots, refined_slot_ends.data(), refined_slot_ends.size());
+      std::vector<uint8_t> unique(plan.unique_bytes(), 0xCC);
+      auto b = store.issue_unique_slices(plan, unique.data());
+      const std::vector<size_t> cuts = {3000, 10000, 15872};
+      bool same = true;
+      size_t prev_row = 0, collected = 0;
+      for (const size_t end_row : cuts) {
+        const size_t need = need_slices(int64_t(end_row));
+        if (collected < need) {
+          collected = need;
+          store.collect_slices(b, need);
+        }
+        for (size_t i = prev_row * kHeads; i < end_row * kHeads; ++i) {
+          const uint8_t* got = unique.data() + size_t(plan.local_ids[i]) * kStride;
+          if (std::memcmp(got, row_of(size_t(ids[i])), kStride) != 0) {
+            same = false;
+            break;
+          }
+        }
+        prev_row = end_row;
+      }
+      b = {};  // drop remaining tail slices cleanly
+      check(same, "2048-row refined slices serve non-aligned sub-pass cuts bit-for-bit (hot=" +
+                      std::to_string(hot) + ")" + how);
+    }
+  }
+
+  // Gate test: collecting the first 4096 rows (slices 0..1 of 8) succeeds while slices 2..7 are still blocked,
+  // and dropping the batch cancels unstarted slices cleanly.
+  for (const bool batch : {false, true}) {
+    const std::string how = batch ? " (read_batch)" : " (read_at)";
+    GateSource gate;
+    if (!gate.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+    flyx_tensor_view gated = table;
+    gated.file = &gate;
+    gated.read_at = GateSource::read;
+    gated.read_batch = batch ? GateSource::read_batch : nullptr;
+    PackedRows::Options opts;
+    opts.io_threads = 4;
+    PackedRows store(gated, FLYX_PLE_DISK, 0, 0, opts);
+    const auto plan = store.plan_compact_slices(ids.data(), kSlots, refined_slot_ends.data(), refined_slot_ends.size());
+    for (size_t u = 0; u < plan.slice_offsets[2]; ++u) {
+      const uint64_t at = uint64_t(plan.unique_ids[u]) * kStride;
+      for (uint64_t p = at / PackedRows::kPageSize; p <= (at + kStride - 1) / PackedRows::kPageSize; ++p)
+        gate.open_pages.push_back(p * PackedRows::kPageSize);
+    }
+    std::sort(gate.open_pages.begin(), gate.open_pages.end());
+    gate.open_pages.erase(std::unique(gate.open_pages.begin(), gate.open_pages.end()), gate.open_pages.end());
+
+    auto rows = std::make_unique<std::vector<uint8_t>>(plan.unique_bytes(), 0xEE);
+    auto b = store.issue_unique_slices(plan, rows->data());
+    auto sub0 = std::async(std::launch::async, [&] { store.collect_slices(b, need_slices(4096)); });
+    if (sub0.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+      check(false, "refined 2048-row slices 0..1 collect for 4096-row sub-pass while later slices wait" + how);
+      std::fflush(nullptr);
+      std::_Exit(1);
+    }
+    sub0.get();
+    bool same = true;
+    for (size_t i = 0; i < 4096 * kHeads; ++i)
+      same = same &&
+             !std::memcmp(rows->data() + size_t(plan.local_ids[i]) * kStride, row_of(size_t(ids[i])), kStride);
+    check(same && b.pending(), "first 4096 rows are bit-identical before slices 2..7 complete" + how);
+    auto drop = std::async(std::launch::async, [&] { b = {}; });
+    gate.open();
+    if (drop.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
+      check(false, "dropping partially collected 2048-row refined batch returns cleanly" + how);
+      std::fflush(nullptr);
+      std::_Exit(1);
+    }
+    drop.get();
+    rows.reset();
+  }
+}
 }  // namespace
 
 int main() {
@@ -1537,6 +1734,7 @@ int main() {
   scan_resistance(file);
   compact_batches(file);
   sliced_batches(file);
+  refined_early_slices(file);
   std::filesystem::remove(file);
   std::filesystem::remove(big_file);
   return flyx::test::finish("packed_rows");

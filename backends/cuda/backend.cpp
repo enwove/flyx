@@ -2607,6 +2607,20 @@ int cold_layer_caps(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint3
   }
 }
 
+// ABI 125: best-effort host-side PLE table prefetch called before prefill planning and enter_prefill.
+// Never throws across the C ABI and never touches device state.
+void prefill_prefetch(flyx_seq* s, int32_t pos, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
+                      int32_t n_prev) {
+  if (!s || !s->m || !tokens || n <= 0 || pos < 0) return;
+  if (s->ple_prefetch.empty()) return;
+  try {
+    std::shared_lock<std::shared_mutex> residency(s->m->residency_mu);
+    s->ple_prefetch.prefetch_prompt(s->m, pos, tokens, n, prev_tokens, n_prev);
+  } catch (...) {
+    s->ple_prefetch.end_prefill();
+  }
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -2656,6 +2670,7 @@ const flyx_backend_api kApi = {
     expert_prior_scores,
     kv_pool_usage,
     seq_stops_on_device,  // ABI 122: runtime/runner.cpp
+    prefill_prefetch,     // ABI 125: early host-side PLE prefetch before planning and enter_prefill
 };
 
 }  // namespace flyx::cuda

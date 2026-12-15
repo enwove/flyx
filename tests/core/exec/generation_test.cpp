@@ -2483,6 +2483,279 @@ void test_replay_binds_own_decode_plan(const char* model, const flyx_backend_api
   flyx_test_delegate(nullptr);
 }
 
+// ABI 125: Generation::prefill() invokes api->prefill_prefetch strictly before enter_prefill (and before
+// prefill/prefill_ex) with exact (pos, tokens, n, prev_tokens, n_prev), works seamlessly when prefill_prefetch is
+// nullptr, and produces identical tokens either way.
+struct EarlyPrefetchEvent {
+  enum Kind { kPrefetch, kEnterPrefill, kPrefill, kPrefillEx } kind = kPrefetch;
+  int32_t pos = -1;
+  int32_t n = 0;
+  std::vector<int32_t> tokens;
+  std::vector<int32_t> prev;
+  bool prev_null = true;
+};
+const flyx_backend_api* g_ep_cpu = nullptr;
+std::vector<EarlyPrefetchEvent> g_ep_events;
+bool g_ep_recording = false;
+
+void ep_prefill_prefetch(flyx_seq*, int32_t pos, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
+                         int32_t n_prev) {
+  if (!g_ep_recording) return;
+  EarlyPrefetchEvent ev;
+  ev.kind = EarlyPrefetchEvent::kPrefetch;
+  ev.pos = pos;
+  ev.n = n;
+  if (tokens && n > 0) ev.tokens.assign(tokens, tokens + n);
+  ev.prev_null = prev_tokens == nullptr;
+  if (prev_tokens && n_prev > 0) ev.prev.assign(prev_tokens, prev_tokens + n_prev);
+  g_ep_events.push_back(std::move(ev));
+}
+
+int ep_enter_prefill(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+  if (g_ep_recording) {
+    EarlyPrefetchEvent ev;
+    ev.kind = EarlyPrefetchEvent::kEnterPrefill;
+    g_ep_events.push_back(std::move(ev));
+  }
+  return g_ep_cpu->enter_prefill(m, plan);
+}
+
+int ep_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  if (g_ep_recording) {
+    EarlyPrefetchEvent ev;
+    ev.kind = EarlyPrefetchEvent::kPrefill;
+    ev.n = n;
+    if (t && n > 0) ev.tokens.assign(t, t + n);
+    g_ep_events.push_back(std::move(ev));
+  }
+  return g_ep_cpu->prefill(p, s, t, n, g);
+}
+
+int ep_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  if (g_ep_recording) {
+    EarlyPrefetchEvent ev;
+    ev.kind = EarlyPrefetchEvent::kPrefillEx;
+    ev.n = in ? in->n : 0;
+    if (in && in->tokens && in->n > 0) ev.tokens.assign(in->tokens, in->tokens + in->n);
+    ev.prev_null = !in || in->prev_tokens == nullptr;
+    if (in && in->prev_tokens && in->n_prev_tokens > 0)
+      ev.prev.assign(in->prev_tokens, in->prev_tokens + in->n_prev_tokens);
+    g_ep_events.push_back(std::move(ev));
+  }
+  return g_ep_cpu->prefill_ex(p, s, in, g);
+}
+
+void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu) {
+  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
+  g_ep_cpu = cpu;
+  g_ep_events.clear();
+  g_ep_recording = false;
+
+  auto delegated = *cpu;
+  delegated.prefill_prefetch = ep_prefill_prefetch;
+  delegated.enter_prefill = ep_enter_prefill;
+  delegated.prefill = ep_prefill;
+  delegated.prefill_ex = ep_prefill_ex;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 256;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "early_prefill_prefetch: load engine: " + err);
+    return;
+  }
+  check(engine.unified_loop_available(), "early_prefill_prefetch: CPU engine runs unified loop");
+
+  auto prompt_of = [](int n, int salt) {
+    std::vector<int32_t> p(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) p[size_t(i)] = 3 + (i * 11 + salt) % 50;
+    return p;
+  };
+  auto run = [&](Engine& eng, Session& s, const GenerateRequest& rq, GenerateResult* res, std::vector<int32_t>* out) {
+    (void)eng;
+    g_ep_events.clear();
+    g_ep_recording = true;
+    std::string gen_err;
+    const int rc = generate(s, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              if (out) out->insert(out->end(), t, t + nt);
+                              return true;
+                            },
+                            res, &gen_err);
+    g_ep_recording = false;
+    return rc;
+  };
+
+  // 1. Multi-pass unified prefill (100 tokens, chunk 32 -> 4 passes): each pass calls prefill_prefetch before
+  //    enter_prefill and prefill_ex with exact (pos, tokens, n, prev_tokens, n_prev).
+  const std::vector<int32_t> p100 = prompt_of(100, 7);
+  std::vector<int32_t> toks_with_hook;
+  {
+    Session s(&engine);
+    check(s.init(&err), "early_prefill_prefetch: session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = p100;
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    check(run(engine, s, rq, &res, &toks_with_hook) == 0, "early_prefill_prefetch: 100-token prompt generates");
+
+    // Extract per-pass ordering: every pass begins with kPrefetch, then any kEnterPrefill, then kPrefillEx.
+    std::vector<EarlyPrefetchEvent> prefetches;
+    bool order_ok = true;
+    bool saw_prefetch_for_pass = false;
+    bool saw_enter_prefill = false;
+    int pass_execs = 0;
+    for (const auto& ev : g_ep_events) {
+      if (ev.kind == EarlyPrefetchEvent::kPrefetch) {
+        if (saw_prefetch_for_pass) order_ok = false;  // two prefetches without a pass between them
+        saw_prefetch_for_pass = true;
+        prefetches.push_back(ev);
+      } else if (ev.kind == EarlyPrefetchEvent::kEnterPrefill) {
+        if (!saw_prefetch_for_pass) order_ok = false;  // enter_prefill ran before prefill_prefetch!
+        saw_enter_prefill = true;
+      } else if (ev.kind == EarlyPrefetchEvent::kPrefillEx || ev.kind == EarlyPrefetchEvent::kPrefill) {
+        if (!saw_prefetch_for_pass) order_ok = false;
+        ++pass_execs;
+        saw_prefetch_for_pass = false;
+      }
+    }
+    check(order_ok && saw_enter_prefill && pass_execs == 4 && prefetches.size() == 4,
+          "early_prefill_prefetch: prefill_prefetch fires strictly before enter_prefill and prefill_ex on all 4 passes");
+    const int32_t want_pos[4] = {0, 32, 64, 96};
+    const int32_t want_n[4] = {32, 32, 32, 4};
+    for (size_t i = 0; i < 4 && i < prefetches.size(); ++i) {
+      const auto& pf = prefetches[i];
+      const int32_t pos = want_pos[i], n = want_n[i];
+      const int32_t want_prev = std::min(pos, 8);
+      const std::vector<int32_t> exp_toks(p100.begin() + pos, p100.begin() + pos + n);
+      const std::vector<int32_t> exp_prev =
+          want_prev > 0 ? std::vector<int32_t>(p100.begin() + pos - want_prev, p100.begin() + pos)
+                        : std::vector<int32_t>{};
+      check(pf.pos == pos && pf.n == n && pf.tokens == exp_toks && pf.prev == exp_prev &&
+                pf.prev_null == (want_prev == 0),
+            "early_prefill_prefetch: pass " + std::to_string(i) + " receives exact (pos, tokens, n, prev_tokens, n_prev)");
+    }
+  }
+
+  // 2a. Reused prefix with pos = 20 (> FLYX_MAX_ROWS so not a round tail, >= 8 so n_prev = 8):
+  {
+    Session s(&engine);
+    check(s.init(&err), "early_prefill_prefetch: reuse20 session init: " + err);
+    const std::vector<int32_t> full = prompt_of(60, 17);
+    GenerateRequest rq1;
+    rq1.prompt.assign(full.begin(), full.begin() + 20);
+    rq1.prefill_only = true;
+    GenerateResult r1;
+    check(run(engine, s, rq1, &r1, nullptr) == 0, "early_prefill_prefetch: 20-token prefix prefill");
+
+    GenerateRequest rq2;
+    rq2.prompt = full;
+    rq2.prefill_only = true;
+    GenerateResult r2;
+    check(run(engine, s, rq2, &r2, nullptr) == 0, "early_prefill_prefetch: extended 60-token prompt prefill");
+    check(r2.usage.reused_tokens == 20, "early_prefill_prefetch: reused 20-token prefix");
+    bool found_pos20 = false;
+    bool prefetch_before_enter = true;
+    bool seen_pf = false;
+    for (const auto& ev : g_ep_events) {
+      if (ev.kind == EarlyPrefetchEvent::kPrefetch) {
+        seen_pf = true;
+        if (ev.pos == 20) {
+          const std::vector<int32_t> exp_prev(full.begin() + 12, full.begin() + 20);
+          const std::vector<int32_t> exp_toks(full.begin() + 20, full.begin() + 20 + ev.n);
+          found_pos20 = !ev.prev_null && ev.prev == exp_prev && ev.tokens == exp_toks && ev.n == 32;
+        }
+      } else if (ev.kind == EarlyPrefetchEvent::kEnterPrefill) {
+        if (!seen_pf) prefetch_before_enter = false;
+      } else if (ev.kind == EarlyPrefetchEvent::kPrefillEx || ev.kind == EarlyPrefetchEvent::kPrefill) {
+        seen_pf = false;
+      }
+    }
+    check(found_pos20 && prefetch_before_enter,
+          "early_prefill_prefetch: reused prefix pos=20 passes n_prev=8 exact history before enter_prefill");
+  }
+
+  // 2b. Reused prefix with pos = 5 (< 8 so n_prev = 5): use prefill_chunk = 16 (<= FLYX_MAX_ROWS, no round tail).
+  {
+    EngineOptions eo16 = eo;
+    eo16.prefill_chunk = 16;
+    Engine eng16;
+    if (!eng16.load(model, eo16, &err)) {
+      check(false, "early_prefill_prefetch: load chunk-16 engine: " + err);
+    } else {
+      Session s(&eng16);
+      check(s.init(&err), "early_prefill_prefetch: reuse5 session init: " + err);
+      const std::vector<int32_t> full = prompt_of(30, 19);
+      GenerateRequest rq1;
+      rq1.prompt.assign(full.begin(), full.begin() + 5);
+      rq1.prefill_only = true;
+      GenerateResult r1;
+      check(run(eng16, s, rq1, &r1, nullptr) == 0, "early_prefill_prefetch: 5-token prefix prefill");
+
+      GenerateRequest rq2;
+      rq2.prompt = full;
+      rq2.prefill_only = true;
+      GenerateResult r2;
+      check(run(eng16, s, rq2, &r2, nullptr) == 0, "early_prefill_prefetch: extended 30-token prompt prefill");
+      check(r2.usage.reused_tokens == 5, "early_prefill_prefetch: reused 5-token prefix");
+      bool found_pos5 = false;
+      bool prefetch_before_enter = true;
+      bool seen_pf = false;
+      for (const auto& ev : g_ep_events) {
+        if (ev.kind == EarlyPrefetchEvent::kPrefetch) {
+          seen_pf = true;
+          if (ev.pos == 5) {
+            const std::vector<int32_t> exp_prev(full.begin(), full.begin() + 5);
+            const std::vector<int32_t> exp_toks(full.begin() + 5, full.begin() + 5 + ev.n);
+            found_pos5 = !ev.prev_null && ev.prev == exp_prev && ev.tokens == exp_toks && ev.n == 16;
+          }
+        } else if (ev.kind == EarlyPrefetchEvent::kEnterPrefill) {
+          if (!seen_pf) prefetch_before_enter = false;
+        } else if (ev.kind == EarlyPrefetchEvent::kPrefillEx || ev.kind == EarlyPrefetchEvent::kPrefill) {
+          seen_pf = false;
+        }
+      }
+      check(found_pos5 && prefetch_before_enter,
+            "early_prefill_prefetch: reused prefix pos=5 passes n_prev=5 exact history before enter_prefill");
+    }
+  }
+
+  // 3. Optional hook == nullptr works seamlessly and produces bit-identical output tokens.
+  {
+    auto no_prefetch = *cpu;
+    check(no_prefetch.prefill_prefetch == nullptr, "early_prefill_prefetch: cpu_ref leaves prefill_prefetch nullptr");
+    flyx_test_delegate(&no_prefetch);
+    Engine plain;
+    if (!plain.load(model, eo, &err)) {
+      check(false, "early_prefill_prefetch: load null-hook engine: " + err);
+    } else {
+      Session s(&plain);
+      check(s.init(&err), "early_prefill_prefetch: null-hook session init: " + err);
+      GenerateRequest rq;
+      rq.prompt = p100;
+      rq.max_new_tokens = 4;
+      rq.ignore_eos = true;
+      GenerateResult res;
+      std::vector<int32_t> toks_no_hook;
+      check(run(plain, s, rq, &res, &toks_no_hook) == 0, "early_prefill_prefetch: null-hook generates cleanly");
+      check(!toks_with_hook.empty() && toks_no_hook == toks_with_hook,
+            "early_prefill_prefetch: prefill_prefetch == nullptr matches output tokens");
+    }
+  }
+
+  g_ep_cpu = nullptr;
+  g_ep_events.clear();
+  flyx_test_delegate(nullptr);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2520,5 +2793,6 @@ int main(int argc, char** argv) {
   test_default_off_prefill_and_loan_geometry(argv[1], cpu);
   test_return_to_decode_last_pass_only(argv[1], cpu);
   test_replay_binds_own_decode_plan(argv[1], cpu);
+  test_early_prefill_prefetch(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }

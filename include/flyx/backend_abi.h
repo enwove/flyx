@@ -168,7 +168,10 @@ extern "C" {
  * remove phase=4 seed): reserve_resources, place_weights (taking flyx_res_layout), enter_prefill, enter_decode (taking
  * flyx_res_pass_plan), and clear_resources; adds flyx_res_slot, flyx_res_clobber, FLYX_RES_PIECE_PROMOTE on
  * flyx_res_piece::flags, and core-supplied held_peak_bytes / stage_ring_bytes. */
-#define FLYX_BACKEND_ABI_VERSION 124u
+/* ABI 125: optional flyx_backend_api::prefill_prefetch (appended at tail): called before prefill planning and
+ * enter_prefill with upcoming prompt tokens [pos, pos + n) and up to 8 preceding tokens so backends with off-device
+ * tables (e.g. PLE on disk) can overlap host/SSD reads with planning and publish without touching device state. */
+#define FLYX_BACKEND_ABI_VERSION 125u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2878,6 +2881,13 @@ typedef struct flyx_backend_api {
    * rounds of one sequence.  An adaptive round launched where it is 0 runs whole: it drafts and verifies its widest
    * checkpoint (the output is the same; its cost is the widest's), so the core launches fixed widths there. */
   int (*seq_stops_on_device)(const flyx_seq* s, const flyx_plan* plan);
+  /* Early prefill host-side prefetch (ABI 125): called before prefill planning
+   * and phase=0 publish with the upcoming prompt tokens [pos, pos + n) and up
+   * to 8 preceding tokens so backends with off-device tables (e.g. PLE on disk)
+   * can overlap host/SSD reads with planning and publish.  NULL: no-op.
+   * Best-effort: never throws/fails the request and never touches device state. */
+  void (*prefill_prefetch)(flyx_seq* s, int32_t pos, const int32_t* tokens, int32_t n,
+                           const int32_t* prev_tokens, int32_t n_prev);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
