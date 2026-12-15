@@ -524,8 +524,7 @@ struct LeafComputeTime {
   TimeCountedBy counted_by = TimeCountedBy::unknown;
 };
 
-// Read-only view of hardware speed measurements (core/plan/speed_table.h adapts to this without leaking core/plan/
-// into core/interfaces/ or models/).
+// Read-only view of hardware speed measurements for model leaves.
 class SpeedTableView {
  public:
   virtual ~SpeedTableView() = default;

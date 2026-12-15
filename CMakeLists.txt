@@ -205,10 +205,8 @@ add_library(flyx_core STATIC
   core/plan/expert_heat.cpp
   core/plan/unified_planner.cpp
   core/plan/load_placement.cpp
-  core/plan/series_bound.cpp
   core/plan/prefill_passes.cpp
   core/plan/prefill_pricing.cpp
-  core/plan/speed_table.cpp
   core/plan/file_fit.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp

@@ -61,7 +61,7 @@ enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2,
                               routing_expectation = 4 };
 
 // Routing statistics: the rows each expert of each layer serves in one pass.
-// Separate from SpeedTable (it is not a time): sampled from router output,
+// Sampled from router output,
 // or the section-6 physical upper bound (D distinct non-resident experts
 // share T routed rows) where no sample exists yet. A proven physical or two-rule bound tags
 // bound and prices AND authorizes execution; only a guess tags estimate.

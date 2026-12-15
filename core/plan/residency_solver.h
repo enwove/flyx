@@ -36,7 +36,6 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
-#include "core/plan/speed_table.h"
 
 namespace flyx::plan {
 

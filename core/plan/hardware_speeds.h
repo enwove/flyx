@@ -319,7 +319,7 @@ inline bool step_prices_as_prefill(const interfaces::ResourceStep& st, int rows)
 // Callback allowing callers to attach optional LayerWork or ModelTree work metadata per step.
 using StepWorkEstimateFn = std::function<StepWorkEstimate(int step_index, int rows, int64_t ctx_pos)>;
 
-// Populates PrefillStepSpeeds for residency_solver directly from HardwareSpeeds (no Track-A SpeedTable required).
+// Populates PrefillStepSpeeds for residency_solver directly from HardwareSpeeds.
 // Besides step_compute_ms it keeps each step's roofline terms and, where the step's estimate states use_read_bytes,
 // each object's in-place credit (PrefillStepSpeeds::step_parts / hbm_credits), so price_walk_pass can price a
 // candidate's Keep::host_read objects on the link without also reading them from device memory.  Fails on a stated

@@ -29,7 +29,7 @@ constexpr int round_up_64(int k) { return k > 0 ? (k + 63) / 64 * 64 : 0; }
 
 // ---- element sizing from flyx_dtype ---------------------------------------------------------
 
-// Logical bytes per element for a dense or block-quantized dtype (mirrors core/plan/speed_table.h dtype_bytes).
+// Logical bytes per element for a dense or block-quantized dtype.
 inline double dtype_element_bytes(flyx_dtype dtype) {
   const int32_t values = flyx_block_values(int32_t(dtype));
   const int32_t bytes = flyx_block_bytes(int32_t(dtype));

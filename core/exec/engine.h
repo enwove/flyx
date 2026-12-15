@@ -36,7 +36,6 @@
 #include "core/plan/step_work.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
-#include "core/plan/speed_table.h"
 #include "core/plan/unified_planner.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
@@ -558,14 +557,12 @@ class Engine {
                                           uint64_t session_id = 0) const;
   flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
   void release_unified_prefill_plans();
-  const plan::HardwareSpeeds& hardware_speeds() const { return hardware_speeds_; }
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   const plan::ExpertHeatTable& expert_heat() const { return expert_heat_; }
   void snapshot_router_hits_baseline();
   bool sample_router_hits_preview(plan::ExpertHeatTable* out_preview);
   bool ingest_router_hits(bool is_decode, bool mid_decode = false);
   void clear_active_decode_heat();
-  const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
   void clear_unified_runtime();
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
@@ -721,7 +718,6 @@ class Engine {
     std::lock_guard lock(plan_mu_);
     return plan_off_why_;
   }
-  double link_bytes_per_ms() const { return link_bytes_per_ms_; }
   uint64_t plan_epoch() const { return 0; }
   std::vector<PlanChange> plan_changes() const { return {}; }
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
@@ -855,20 +851,12 @@ class Engine {
   // The backend library's file by path, size and time (a backend linked into the core: "built in" and the core's), and
   // the core's own file (the executable, or the library a binding loaded).
   std::string backend_build_, core_build_;
-  // Measures H2D pinned staging rate (ABI 65 link_rate) once per load when the load actually moves weights or K/V over
-  // the host-device link; skipped on fully resident loads.
-  void measure_link_rate();
-  double link_bytes_per_ms_ = 0;  // measured H2D pinned staging rate (ABI 65 link_rate; 0 = fallback)
-  bool link_rate_probed_ = false;
-  uint64_t refit_vram_paid_ = 0;    // total persistent VRAM charged across Attempt 1 open+lower+probe (pre-open credit)
-  uint64_t measure_vram_paid_ = 0;  // persistent VRAM charged specifically by probe prefill() calls (post-open credit)
   void clear_model_placement() {
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;
     backend_weight_bytes_by_key_.clear();
     load_kv_geometry_.clear();  // the closed or replaced model's: a reopen asks its own
   }
-  double lower_ms_ = 0, timed_ms_ = 0;      // the load's lowering and timing of the plans, over every pass
   std::vector<int> round_trunks_;
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
@@ -956,7 +944,6 @@ class Engine {
   // plus last error (F-12).
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
   uint32_t resource_active_classes_mask_ = ~0u;
-  uint64_t pre_load_ram_available_ = 0;  // os::system_memory().available captured before legacy host weights load
   std::optional<plan::HandPlan> hand_plan_;
   std::unordered_set<uint64_t> session_pinned_keys_;
   std::unordered_set<uint64_t> decode_off_gpu_keys_;

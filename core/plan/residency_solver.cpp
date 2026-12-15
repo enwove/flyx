@@ -21,7 +21,6 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/prefill_pricing.h"
-#include "core/plan/series_bound.h"
 
 namespace flyx::plan {
 namespace {
@@ -32,7 +31,6 @@ using interfaces::OwnerKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 using interfaces::StepUse;
-using interfaces::WorkStage;
 
 constexpr double kMsEps = 1e-9;
 
@@ -846,50 +844,6 @@ double price_move_in_ms(const MoveInCost& cost, const PrefillStepSpeeds& speeds)
   hs.host_pin_alloc_bytes_per_ms = speeds.host_pin_alloc_bytes_per_ms;
   hs.vmm = speeds.vmm;
   return price_move_in_ms(cost, hs);
-}
-
-// Roofline affine continuation strictly above the highest measured healthy point of a LogicalMeasurementSeries.
-// Physics: t(w) = t_0 + c * w with t_0 >= 0 anchored at (hi.work, hi.max_ms). Because measured max_ms points carry
-// non-negative timing jitter, any roofline that does not contradict an earlier upper-regime point (w_i, t_i) obeys
-// t_hi - c * (w_hi - w_i) <= t_i, i.e., c >= (t_hi - t_i) / (w_hi - w_i). Taking the maximum secant over
-// w_i in [hi.work / 8, hi.work) (at least the previous healthy point) ignores positive mid-point jitter bumps while
-// preserving the measured fixed overhead t_0 >= 0 (clamping c <= hi.max_ms / hi.work for Varies::rows).
-std::optional<double> extrapolate_series_above(const LogicalMeasurementSeries& ls, double w) {
-  if (ls.healthy_indices.empty() || !(w > 0.0) || !std::isfinite(w)) return std::nullopt;
-  const auto& hi = ls.points[ls.healthy_indices.back()];
-  if (!(hi.work > 0.0) || !(hi.max_ms > 0.0) || w <= hi.work) return std::nullopt;
-
-  double max_secant = -1.0;
-  for (size_t k = 0; k + 1 < ls.healthy_indices.size(); ++k) {
-    const auto& pt = ls.points[ls.healthy_indices[k]];
-    const bool in_upper = (pt.work >= hi.work * 0.125 - 1e-9);
-    const bool is_prev = (k + 2 == ls.healthy_indices.size());
-    if (!in_upper && !is_prev) continue;
-    if (pt.work < hi.work && pt.max_ms > 0.0) {
-      const double sec = (hi.max_ms - pt.max_ms) / (hi.work - pt.work);
-      if (sec > max_secant) max_secant = sec;
-    }
-  }
-
-  double slope = (max_secant >= 0.0) ? max_secant : (hi.max_ms / hi.work);
-  if (ls.varies == MeasurementSeries::Varies::rows) {
-    slope = std::clamp(slope, 0.0, hi.max_ms / hi.work);
-  } else {
-    slope = std::max(0.0, slope);
-  }
-  const double ms = hi.max_ms + slope * (w - hi.work);
-  if (!(ms > 0.0) || !std::isfinite(ms)) return std::nullopt;
-  return ms;
-}
-
-bool matches_stage_scope(const LogicalMeasurementSeries& ls, const WorkStage& stage, int cpu_threads,
-                         bool allow_l2_suffix) {
-  if (ls.device != stage.device || ls.precision != stage.precision) return false;
-  if (ls.device == WorkStage::Device::cpu && ls.cpu_threads != cpu_threads) return false;
-  if (!(ls.dims == stage.dims)) return false;
-  if (ls.kernel == stage.kernel) return true;
-  if (allow_l2_suffix && ls.kernel == stage.kernel + "_l2") return true;
-  return false;
 }
 
 namespace {

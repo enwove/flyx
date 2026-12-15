@@ -622,7 +622,7 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
   scratch_keep_ = scratch_short_ = 0;
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
     scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                    mi.reserve_floor, measure_vram_paid_);
+                                                    mi.reserve_floor);
   }
 
   // Gather per-drafter weight footprint from the manifest (fallback to model desc if drafter objects were split).
@@ -756,7 +756,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   double prefill_ms = 0;  // Request the timed prefill so calibration also exercises its bindings.
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
     scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                    mi.reserve_floor, measure_vram_paid_);
+                                                    mi.reserve_floor);
   }
   lookup_ms_.clear();
   if (plans_.widths.size() > 1 || !plans_.given.empty()) {
@@ -901,21 +901,6 @@ bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
   return !api_ || !api_->host_pinned || api_->host_pinned(usage, cap) == 0;
 }
 
-void Engine::measure_link_rate() {
-  if (link_rate_probed_ || !api_ || !api_->link_rate) return;
-  link_rate_probed_ = true;
-  const double t0 = os::now_ms();
-  double measured = 0;
-  if (api_->link_rate(&measured) == 0 && std::isfinite(measured) && measured > 0) {
-    link_bytes_per_ms_ = measured;
-    log::info("flyx: host-to-device link rate %.1f GB/s (measured in %.1f ms)", link_bytes_per_ms_ / 1e6,
-              os::now_ms() - t0);
-  } else {
-    log::info("flyx: host-to-device link rate unavailable (%s, %.1f ms)",
-              api_->last_error() ? api_->last_error() : "failed", os::now_ms() - t0);
-  }
-}
-
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   // Release plans against the backend that created them, even after a failed load.
   clear_unified_runtime();
@@ -950,8 +935,6 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // end of the unified load); a closed model's bills go with it.
   committed_sessions_.store(std::max(1, session_limit), std::memory_order_release);
   invalidate_session_bills();
-  link_bytes_per_ms_ = 0;
-  link_rate_probed_ = false;
   unmerged_chunk_ = 0;
   qsa_auto_rounded_sink_ = 0;
   workspace_at_.clear();
@@ -1962,7 +1945,6 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   const double t_load0 = os::now_ms();
   load_reads_ = LoadReads::Record{};
   active_draft_weights_.clear();
-  pre_load_ram_available_ = os::host_memory().available;
 
   auto teardown_open = [&]() {
     active_draft_weights_.clear();

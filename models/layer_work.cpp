@@ -82,8 +82,7 @@ using interfaces::WorkStage;
 
 double elem_bytes(flyx_dtype dtype) {
   // Block-quantized dtypes bill their logical per-element bytes from the
-  // block geometry (include/flyx/backend_abi.h), matching SpeedTable::
-  // dtype_bytes; dense dtypes use their element width.
+  // block geometry. Dense dtypes use their element width.
   const int32_t values = flyx_block_values(int32_t(dtype));
   const int32_t bytes = flyx_block_bytes(int32_t(dtype));
   if (values > 0 && bytes > 0) return double(bytes) / double(values);
