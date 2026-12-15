@@ -219,6 +219,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
           std::string(fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0") + extra;
     opt.prefill_chunk = 32;
     opt.max_ctx = 128;
+    opt.kv = FLYX_KV_16;  // exact binary16 comparison against Transformers / float64 reference
     opt.ple_placement = ple_place(tier);
     opt.ple_hot_bytes = ple_hot(tier);
     opt.shards = shards;
@@ -226,6 +227,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     Engine engine;
     std::string err;
     require(engine.load(file.empty() ? stem + ".gguf" : file, opt, &err), err);
+    check(engine.model().kv_fp8_by_default(), "qwen4exp enables FP8 K/V by default");
     if (backend == "cuda" && engine.model().model_tree() != nullptr) {
       check(engine.unified_manifest_load() && engine.unified_loop_available(),
             "qwen4exp zero-legacy guard: unified load & loop");

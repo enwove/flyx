@@ -665,7 +665,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   require(gate == "sigmoid" || gate == "silu", "ssm.output_gate_type '" + gate + "' (sigmoid or silu)");
   out_gate_act_ = gate == "sigmoid" ? 1 : 0;
   trained_ctx_ = m.count("context_length");
-  kv_fp8_by_default_ = false;
+  kv_fp8_by_default_ = true;  // measured on Qwen4-35B-A3B-NVFP4 at 16K (docs/design/numerics.md)
   // A sparse MoE's verify cost climbs with the rows a round verifies (each reads its own experts); a dense FFN's not.
   const bool routed = m.count_or("expert_count", 0, 0) > 0;
   verify_scales_with_width_ = routed;

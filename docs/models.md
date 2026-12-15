@@ -70,7 +70,7 @@ A row gets the same bits in a round of any width (so speculation never changes t
 
 Beside the linears:
 
-- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama, Qwen4Exp, gpt-oss and Gemma 4 models (Gemma 4: no FP8 kernels at its global layers' head dim of 512, so `--kv fp8` is refused).
+- **K/V cache** (`--kv`): FP8 (e4m3, a float32 scale per position and head) where under 32 GB of GPU memory remain after the weights (their size in the file), binary16 above that and on Llama, gpt-oss and Gemma 4 models (Gemma 4: no FP8 kernels at its global layers' head dim of 512, so `--kv fp8` is refused).
 - **Residual stream:** float32; bf16 in prefill passes of stacks whose every residual add is a W4A4 GEMM.
 - **GDN recurrence:** chunked prefill with bf16 products on sm_86, 89, 120 and 121; float32 elsewhere and in rounds.
 - **LoRA adapters:** bf16 weights, float32 inputs and sums.
@@ -81,7 +81,7 @@ By model:
 | Model | Files | Unset | `--activations` |
 |---|---|---|---|
 | Qwen3.5 / Qwen3.8, Qwen3 | GGUF; `.flyx` `BF16` or `NVFP4` | GGUF `q8`; `NVFP4` files `nvfp4/bf16` (Blackwell) | `exact`, `nvfp4/bf16` |
-| Qwen4Exp (Qwen3.8-Flash-Coder, Flash-Next, Qwen4) | GGUF | `q8`; its Hyper-Connection projections as `BF16`, `F16` above (`hc_quant=1`: `Q8_0`, `q8`); binary16 K/V | `exact`, `nvfp4/bf16` |
+| Qwen4Exp (Qwen3.8-Flash-Coder, Flash-Next, Qwen4) | GGUF | `q8`; its Hyper-Connection projections as `BF16`, `F16` above (`hc_quant=1`: `Q8_0`, `q8`); FP8 K/V under 32 GB free VRAM (`--kv 16` for binary16) | `exact`, `nvfp4/bf16` |
 | Llama (MiniCPM5-1B) | `.flyx` `BF16` or `NVFP4` | as Qwen3's `.flyx`; binary16 K/V | `exact`, `nvfp4/bf16` |
 | Inkling-2 | GGUF (GGML blocks, GGML `NVFP4`) | GGML blocks `q8`; `NVFP4` experts (3D) as above; other `NVFP4` matrices `nvfp4/bf16` (Blackwell); its `F32` matrices as above | `exact`, `nvfp4/bf16` |
 | gpt-oss | GGUF (`MXFP4` experts, or GGML `NVFP4` ones, not with backend option `moe_nvfp4_rounds=q8`, or float ones; experts of other block types load with backend option `blocks=bf16` alone) | `q8`, its `MXFP4` experts' prefill passes on the MXFP4 expert pass kernels (CUDA); binary16 K/V | `bf16`, `mxfp8`, `mxfp8/q8` (its `MXFP4` experts), `exact` |
@@ -290,7 +290,7 @@ Gemma 4's K/V caches take no tier in host memory, whatever `--kv-gpu` and `--kv-
 
 ### Measured Flash-Next QSA capacity
 
-Qwen3.8-Flash-Next UD-IQ1_S ran a 343,680-token prompt and generated 64 greedy tokens at a configured context of **352,256 tokens**. The three GGUF shards were from [Unsloth revision `f5d175de`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/f5d175de2cf7f720d45d6064019a81fcf056e986/UD-IQ1_S), using flyx `3a6e98a3` from [PR #143](https://github.com/enwove/flyx/pull/143). The run used greedy decoding with prompt lookup enabled and no neural drafter. It recorded one lookup round with 15 proposals and zero accepted. It used binary16 device K/V (`--kv 16`, the model default), `qsa_host=auto` with hosted layers, `qsa_host_store=auto` resolved to packed `q4_0`, FP8 group keys (`index_prec=fp8`) and a 2,048-position query-relative exact window. `--ple disk` kept PLE tables file-backed. Cold experts used pinned host memory.
+Qwen3.8-Flash-Next UD-IQ1_S ran a 343,680-token prompt and generated 64 greedy tokens at a configured context of **352,256 tokens**. The three GGUF shards were from [Unsloth revision `f5d175de`](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/f5d175de2cf7f720d45d6064019a81fcf056e986/UD-IQ1_S), using flyx `3a6e98a3` from [PR #143](https://github.com/enwove/flyx/pull/143). The run used greedy decoding with prompt lookup enabled and no neural drafter. It recorded one lookup round with 15 proposals and zero accepted. It used binary16 device K/V (`--kv 16`, the model default in that revision), `qsa_host=auto` with hosted layers, `qsa_host_store=auto` resolved to packed `q4_0`, FP8 group keys (`index_prec=fp8`) and a 2,048-position query-relative exact window. `--ple disk` kept PLE tables file-backed. Cold experts used pinned host memory.
 
 The capacity series ran on Linux 6.8 with CUDA 13.0.1, an RTX 5070 Ti (16,303 MiB, driver 595.99.02, PCIe 5.0 x8) and a Core Ultra 7 270K Plus. A helper on the 62 GiB host pinned memory with `cuMemCreate(HOST)` to leave about **28.7 GiB** in `/proc/meminfo` `MemAvailable` at each start, approximating a low-load 32 GB host. The run kept the default `--ram-reserve`. The helper used 291 MiB of VRAM, so the test passed `--vram-reserve 0.1222` GB to preserve the ordinary Linux device budget after accounting for that helper. Peak GPU usage includes the helper. With the helper absent, use the normal automatic VRAM reserve.
 
