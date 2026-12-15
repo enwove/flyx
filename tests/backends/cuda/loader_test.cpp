@@ -1354,6 +1354,54 @@ void fp8_cache_shapes() {
   require(supported(&m, a, &why), "an FP8 cache at head dim 256, 4 query heads a KV head");
 }
 
+// A draft attention block whose shape FP8 causal kernels reject (e.g. 12 query heads per KV head on an MTP layer
+// beside QSA target layers) keeps its draft K/V cache in binary16 under kv_fp8=1 instead of refusing open(), while
+// a non-draft target attention block of the same unsupported shape still refuses loudly.
+void draft_kv_fp8_unsupported_falls_back_to_kv16() {
+  const flyx_backend_api* api = flyx_backend_get_api();
+  constexpr int H = 64, HD = 64, NH = 12, NKV = 1;
+  std::vector<uint16_t> w_q(size_t(NH * HD) * H, 0x3C00u);
+  std::vector<uint16_t> w_kv(size_t(NKV * HD) * H, 0x3C00u);
+  std::vector<uint16_t> w_o(size_t(H) * (NH * HD), 0x3C00u);
+  flyx_tensor_view views[3]{};
+  views[0].name = "q", views[0].dtype = FLYX_DT_BF16, views[0].ndim = 2;
+  views[0].shape[0] = NH * HD, views[0].shape[1] = H, views[0].data = w_q.data(), views[0].nbytes = w_q.size() * 2;
+  views[1].name = "kv", views[1].dtype = FLYX_DT_BF16, views[1].ndim = 2;
+  views[1].shape[0] = NKV * HD, views[1].shape[1] = H, views[1].data = w_kv.data(), views[1].nbytes = w_kv.size() * 2;
+  views[2].name = "o", views[2].dtype = FLYX_DT_BF16, views[2].ndim = 2;
+  views[2].shape[0] = H, views[2].shape[1] = NH * HD, views[2].data = w_o.data(), views[2].nbytes = w_o.size() * 2;
+  flyx_weight weights[3] = {{&views[0]}, {&views[1]}, {&views[2]}};
+  flyx_state st{};
+  st.kind = FLYX_STATE_KV, st.layers = 1, st.n_kv = NKV, st.head_dim = HD, st.draft = 1;
+  flyx_block blk{};
+  blk.kind = FLYX_BLOCK_ATTN;
+  blk.attn.hidden = H, blk.attn.n_heads = NH, blk.attn.n_kv = NKV, blk.attn.head_dim = HD;
+  blk.attn.theta = 10000.0, blk.attn.body_only = 1;
+  blk.attn.q = 0, blk.attn.k = 1, blk.attn.v = 1, blk.attn.o = 2;
+  blk.attn.q_norm.w = blk.attn.k_norm.w = blk.attn.norm.w = blk.attn.post_norm.w = -1;
+  blk.attn.kv = 0;
+  flyx_model_desc desc{};
+  desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
+  desc.blocks = &blk, desc.n_blocks = 1, desc.states = &st, desc.n_states = 1;
+  flyx_open_options opts{};
+  opts.options = "paged_skeleton=1";
+  opts.max_ctx = 64;
+  opts.kv_fp8 = 1;
+
+  flyx_bmodel* bm = nullptr;
+  require(api->open(&desc, &opts, &bm) == 0 && bm != nullptr,
+          "a draft attention block of 12 query heads per KV head opens under kv_fp8=1 by keeping its draft cache binary16");
+  require(bm->states.kv.size() == 1 && !bm->states.kv[0].fp8 && bm->states.kv[0].draft,
+          "unsupported draft K/V cache stays binary16");
+  api->close(bm);
+
+  st.draft = 0;
+  bm = nullptr;
+  require(api->open(&desc, &opts, &bm) != 0 && bm == nullptr &&
+              std::string(api->last_error()).find("an FP8 KV cache needs") != std::string::npos,
+          "a non-draft target attention block of 12 query heads per KV head still refuses kv_fp8=1");
+}
+
 // A sparse attention block (a QSA layer's) keeps the head dims its kernels have instances of: 512, which an attention
 // block without an indexer may have, is refused at load, not run on the strides of 256.
 void sparse_attention_head_dim() {
@@ -8179,6 +8227,7 @@ int main(int argc, char** argv) {
     drafter_dimensions();
     clustered_assistant_head();
     fp8_cache_shapes();
+    draft_kv_fp8_unsupported_falls_back_to_kv16();
     sparse_attention_head_dim();
     post_norm_adapters();
     mtp_layer_stages();

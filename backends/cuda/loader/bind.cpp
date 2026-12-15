@@ -66,8 +66,10 @@ backends::PackedRows::Options ple_io_options(const flyx_ple_block& ple, size_t s
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
   StateMap sm;
   // The caches block drafters keep their context in (DFlash2's, DSpine's): their kernels write and read binary16, one
-  // layer or more.
-  std::vector<bool> dflash_kv(size_t(std::max(d.n_states, 0)), false);
+  // layer or more.  Also keep a draft attention block's cache binary16 where FP8 causal kernels do not take its shape
+  // (e.g., an MTP layer with 12 query heads per KV head beside QSA target layers: only drafting reads it, never
+  // altering output tokens).
+  std::vector<bool> keep_kv16(size_t(std::max(d.n_states, 0)), false);
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
     // EAGLE-4's too: its draft steps attend over a window (attention's per-head kernel reads binary16)
@@ -75,7 +77,11 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
                    : blk.kind == FLYX_BLOCK_DSPINE ? blk.dspine.kv
                    : blk.kind == FLYX_BLOCK_EAGLE4 ? blk.eagle4.kv
                                                    : -1;
-    if (kv >= 0 && kv < d.n_states) dflash_kv[size_t(kv)] = true;
+    if (kv >= 0 && kv < d.n_states) keep_kv16[size_t(kv)] = true;
+    if (blk.kind == FLYX_BLOCK_ATTN && blk.attn.kv >= 0 && blk.attn.kv < d.n_states &&
+        d.states[blk.attn.kv].draft && !blk.attn.has_indexer &&
+        !kv_fp8_supported(m->opt.kernels, blk.attn.n_heads, blk.attn.n_kv, blk.attn.head_dim))
+      keep_kv16[size_t(blk.attn.kv)] = true;
   }
   for (int i = 0; i < d.n_states; ++i) {
     const flyx_state& s = d.states[i];
@@ -89,10 +95,10 @@ StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
       case FLYX_STATE_KV:
         sm.kv.back() = int(m->states.kv.size());
         // FP8 for the target's caches and the MTP layer's beside them (only drafting reads it, so its
-        // rounding moves how many drafts are accepted, never the output); a stacked drafter's, and a block
-        // drafter's of any number of layers, stay binary16.
+        // rounding moves how many drafts are accepted, never the output); a stacked drafter's, a block
+        // drafter's of any number of layers, and a draft layer whose shape FP8 causal kernels reject stay binary16.
         m->states.kv.push_back({s.layers, s.n_kv, s.head_dim,
-                                m->kv_fp8 && s.layers == 1 && !(s.draft && m->opt.draft_kv16) && !dflash_kv[size_t(i)],
+                                m->kv_fp8 && s.layers == 1 && !(s.draft && m->opt.draft_kv16) && !keep_kv16[size_t(i)],
                                 s.draft != 0, s.window});
         break;
       case FLYX_STATE_INDEXER:
