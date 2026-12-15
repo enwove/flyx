@@ -541,7 +541,7 @@ std::vector<std::filesystem::path> files_read(const Args& a) {
   namespace fs = std::filesystem;
   std::vector<std::string> named = {a.model, a.engine.mmproj_file, a.engine.lora_file, a.prompts,
                                     a.engine.resource_plan_file};
-  if (hub::SplitGguf sp; hub::parse_split_gguf_name(a.model, &sp))
+  if (SplitGguf sp; parse_split_gguf_name(a.model, &sp))
     for (const std::string& part : gguf_part_paths(a.model, sp.count)) named.push_back(part);
   for (const auto* list : {&a.engine.shards, &a.engine.drafter_files, &a.images, &a.read_files})
     named.insert(named.end(), list->begin(), list->end());

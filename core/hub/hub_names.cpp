@@ -148,44 +148,9 @@ bool quant_word(std::string_view s) {
   return false;
 }
 
-bool parse_split(const std::string& path, SplitGguf* out) {
-  if (path.size() < 18) return false;
-  const std::string ext = path.substr(path.size() - 5);
-  if (detail::lower(ext) != ".gguf") return false;
-  const std::string stem = path.substr(0, path.size() - 5);
-  const size_t slash = stem.find_last_of("/\\");
-  const size_t base_start = slash == std::string::npos ? 0 : slash + 1;
-  const size_t of = stem.rfind("-of-");
-  if (of == std::string::npos || of <= base_start) return false;
-  const size_t count_start = of + 4;
-  const size_t digits = stem.size() - count_start;
-  if (digits < 5 || digits > 9 || of < base_start + digits + 1 || stem[of - digits - 1] != '-') return false;
-  auto digits_val = [&](size_t from, int* v) {
-    int n = 0;
-    for (size_t i = 0; i < digits; ++i) {
-      const char c = stem[from + i];
-      if (c < '0' || c > '9') return false;
-      n = n * 10 + (c - '0');
-    }
-    *v = n;
-    return true;
-  };
-  int part = 0, count = 0;
-  if (!digits_val(of - digits, &part) || !digits_val(count_start, &count)) return false;
-  if (count < 2 || part < 1 || part > count) return false;
-  if (out) {
-    out->prefix = stem.substr(0, of - digits - 1);
-    out->ext = ext;
-    out->part = part;
-    out->count = count;
-    out->digits = int(digits);
-  }
-  return true;
-}
-
 std::string strip_model_stem(const std::string& path) {
   SplitGguf sp;
-  if (parse_split(path, &sp)) return detail::base_name(sp.prefix);
+  if (parse_split_gguf_name(path, &sp)) return detail::base_name(sp.prefix);
   std::string stem = detail::base_name(path);
   const std::string low = detail::lower(stem);
   if (low.ends_with(".gguf") || low.ends_with(".flyx")) stem.resize(stem.size() - 5);
@@ -316,10 +281,6 @@ std::vector<std::string> ranked_dspark_paths(const std::vector<RepoFile>& files)
   return paths;
 }
 
-bool parse_split_gguf_name(const std::string& path, SplitGguf* out) { return parse_split(path, out); }
-
-bool split_gguf_name(const std::string& file_name) { return parse_split(file_name, nullptr); }
-
 std::string quant_in_name(const std::string& file_name) { return find_quant_in_stem(strip_model_stem(file_name)); }
 
 std::vector<GgufChoice> gguf_choices(const Repo& r, bool include_companions) {
@@ -352,7 +313,7 @@ std::vector<GgufChoice> gguf_choices(const Repo& r, bool include_companions) {
   for (const RepoFile* f : ggufs) {
     SplitGguf sp;
     const std::string q = quant_label(strip_model_stem(f->path), shared);
-    if (parse_split(f->path, &sp)) {
+    if (parse_split_gguf_name(f->path, &sp)) {
       auto& g = splits[{sp.prefix, sp.count}];
       g.count = sp.count;
       g.quant = q;
@@ -432,7 +393,7 @@ std::vector<CompanionFile> companion_files(const Repo& r) {
       out.push_back({f, "mtp", def_mtp && def_mtp->path == f.path});
     } else if (dspark_gguf_name(f.path)) {
       SplitGguf sp;
-      if (parse_split(f.path, &sp) && sp.part != 1) continue;
+      if (parse_split_gguf_name(f.path, &sp) && sp.part != 1) continue;
       out.push_back({f, "dspark", !ranked.empty() && f.path == ranked.front()});
     } else if (mmproj_gguf_name(f.path)) {
       out.push_back({f, "mmproj", def_mm && def_mm->path == f.path});

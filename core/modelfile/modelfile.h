@@ -122,6 +122,16 @@ struct GgufPeek {
   std::string first_tensor;  // the first one's name, where the header's tensor infos were all read
   uint64_t data_offset = 0;  // ... and where its data starts (0: not read): a part's data is its size past it
 };
+
+// Parsed shard suffix of a split GGUF ("<prefix>-00001-of-00003.gguf").
+struct SplitGguf {
+  std::string prefix;  // path before "-00001-of-00003.gguf"
+  std::string ext;     // ".gguf" (preserving case)
+  int part = 0;        // 1-based shard index (1..count)
+  int count = 0;       // total shard count (>= 2)
+  int digits = 5;      // digit width
+};
+bool parse_split_gguf_name(std::string_view path, SplitGguf* out = nullptr);
 std::string gguf_header_path(const std::string& path);  // shard 1 for a split GGUF
 // The files a GGUF read in `parts` parts (its header's source.shards; 1 for a single file, whatever its name says)
 // is read from, in order: as read_gguf opens them.

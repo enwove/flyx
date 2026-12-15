@@ -27,6 +27,7 @@
 #include "core/hub/hub.h"
 #include "core/hub/hub_internal.h"
 #include "core/hub/sha256.h"
+#include "core/modelfile/modelfile.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
@@ -559,8 +560,16 @@ void cache_snapshots(const fs::path& tmp) {
         "a quantization from a file's name, none where it names none");
   check(flyx::hub::model_gguf_name("a/x-Q4_0.gguf") && !flyx::hub::model_gguf_name("MTP/x.gguf") &&
             !flyx::hub::model_gguf_name("a/mtp/x.gguf") && !flyx::hub::model_gguf_name("mtp-x.gguf") &&
-            !flyx::hub::model_gguf_name("mmproj-F16.gguf") && flyx::hub::split_gguf_name("x-00001-of-00002.gguf"),
+            !flyx::hub::model_gguf_name("mmproj-F16.gguf") && flyx::parse_split_gguf_name("x-00001-of-00002.gguf"),
         "model GGUFs by name: no MTP layers, projectors; split parts told");
+  const std::string part = "dir-of-models/x-Q4_K_M-000002-of-000003.GGuF";
+  check(flyx::gguf_header_path(part) == "dir-of-models/x-Q4_K_M-000001-of-000003.GGuF" &&
+            flyx::hub::quant_in_name(part) == "Q4_K_M",
+        "the Hub and the local reader agree on a six-digit shard and preserve extension case");
+  for (const char* invalid : {"x-00000-of-00002.gguf", "x-00003-of-00002.gguf", "x-00001-of-00001.gguf",
+                              "x-0001-of-0002.gguf", "x-00001-of-000002.gguf", "x-00a01-of-00002.gguf",
+                              "x-00001-of-00002.gguf/index.gguf", "x-0000000001-of-0000000002.gguf"})
+    check(!flyx::parse_split_gguf_name(invalid), std::string("not a split GGUF: ") + invalid);
   // DSpark files are companions of the models beside them. The default is independent of the listing order.
   check(flyx::hub::dspark_gguf_name("dspark-Inkling-2-Mini-Q8_0.gguf") && flyx::hub::dspark_gguf_name("DSpark/x.gguf") &&
             flyx::hub::dspark_gguf_name("a/dspark/x-BF16.gguf") && !flyx::hub::dspark_gguf_name("dspark-imatrix.gguf") &&

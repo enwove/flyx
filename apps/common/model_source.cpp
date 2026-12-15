@@ -472,8 +472,8 @@ std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, in
             std::error_code e3;
             const auto mt = ops.last_write_time(child, e3);
             const fs::file_time_type modified = e3 ? fs::file_time_type::min() : mt;
-            hub::SplitGguf sp;
-            if (gguf && hub::parse_split_gguf_name(child_str, &sp)) {
+            SplitGguf sp;
+            if (gguf && parse_split_gguf_name(child_str, &sp)) {
               auto& acc = splits[{sp.prefix, sp.count}];
               acc.count = sp.count;
               acc.parts[sp.part] = {child_str, root_str, name, rel, sz, modified};
@@ -901,8 +901,8 @@ bool reads_vision(const std::string& arch) {
 
 std::string model_name_of(const std::string& path, bool local) {
   const fs::path file = to_path(path).filename();
-  hub::SplitGguf sp;
-  if (hub::parse_split_gguf_name(from_path(file), &sp)) return sp.prefix;
+  SplitGguf sp;
+  if (parse_split_gguf_name(from_path(file), &sp)) return sp.prefix;
   std::string extension = from_path(file.extension());
   if (local) extension = lower(extension);
   return from_path(extension == ".gguf" || extension == ".flyx" ? file.stem() : file);

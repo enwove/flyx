@@ -496,50 +496,7 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
     add_blob(out, "chat_template.jinja", meta.at("tokenizer.chat_template").get<std::string>());
 }
 
-struct SplitPath {
-  std::string prefix;  // full path before "-XXXXX-of-YYYYY.gguf"
-  std::string ext;     // ".gguf" (original case)
-  int part = 0;        // 1-based shard index
-  int count = 0;       // total shard count (>= 2)
-  int digits = 5;      // width of zero-padded shard numbers
-};
-
-bool parse_split_suffix(const std::string& path, SplitPath* out) {
-  if (path.size() < 18) return false;  // minimum: "-00001-of-00002.gguf" minus 1 char prefix
-  const std::string ext = path.substr(path.size() - 5);
-  std::string low_ext = ext;
-  for (char& c : low_ext) c = char(std::tolower(static_cast<unsigned char>(c)));
-  if (low_ext != ".gguf") return false;
-  const std::string stem = path.substr(0, path.size() - 5);
-  const size_t slash = stem.find_last_of("/\\");
-  const size_t base_start = slash == std::string::npos ? 0 : slash + 1;
-  const size_t of = stem.rfind("-of-");
-  if (of == std::string::npos || of <= base_start) return false;
-  const size_t count_start = of + 4;
-  const size_t digits = stem.size() - count_start;
-  if (digits < 5 || digits > 9 || of < base_start + digits + 1 || stem[of - digits - 1] != '-') return false;
-  auto parse_digits = [&](size_t from, int* v) {
-    int n = 0;
-    for (size_t i = 0; i < digits; ++i) {
-      const char c = stem[from + i];
-      if (c < '0' || c > '9') return false;
-      n = n * 10 + (c - '0');
-    }
-    *v = n;
-    return true;
-  };
-  int part = 0, count = 0;
-  if (!parse_digits(of - digits, &part) || !parse_digits(count_start, &count)) return false;
-  if (count < 2 || part < 1 || part > count) return false;
-  out->prefix = stem.substr(0, of - digits - 1);
-  out->ext = ext;
-  out->part = part;
-  out->count = count;
-  out->digits = int(digits);
-  return true;
-}
-
-std::string shard_path(const SplitPath& sp, int index_0based) {
+std::string shard_path(const SplitGguf& sp, int index_0based) {
   auto pad = [&](int n) {
     std::string s = std::to_string(n);
     if (int(s.size()) < sp.digits) s.insert(0, size_t(sp.digits - int(s.size())), '0');
@@ -816,11 +773,11 @@ void read_gguf_files(std::vector<std::unique_ptr<os::MappedFile>>* maps, const s
   // The numbered files' paths, and the files given beyond them.
   std::vector<std::string> numbered(static_cast<size_t>(count));
   std::vector<std::string> extra_paths;
-  SplitPath sp;
+  SplitGguf sp;
   if (count == 1) {
     numbered[0] = path;
     extra_paths = shards;
-  } else if (parse_split_suffix(path, &sp)) {
+  } else if (parse_split_gguf_name(path, &sp)) {
     if (sp.count != count)
       invalid("split GGUF file name says " + std::to_string(sp.count) + " parts, header says " + std::to_string(count));
     if (sp.part != initial_no + 1)
@@ -1029,14 +986,38 @@ class HeaderReader {
 
 namespace flyx {
 
+bool parse_split_gguf_name(std::string_view path, SplitGguf* out) {
+  if (path.size() < 20) return false;  // "-00001-of-00002.gguf"
+  const auto ext = path.substr(path.size() - 5);
+  for (size_t i = 0; i < ext.size(); ++i)
+    if (std::tolower(static_cast<unsigned char>(ext[i])) != ".gguf"[i]) return false;
+  const auto stem = path.substr(0, path.size() - ext.size());
+  const size_t of = stem.rfind("-of-");
+  if (of == std::string_view::npos) return false;
+  const size_t digits = stem.size() - of - 4;
+  if (digits < 5 || digits > 9 || of <= digits || stem[of - digits - 1] != '-') return false;
+  auto number = [&](size_t start) {
+    int n = 0;
+    for (char c : stem.substr(start, digits)) {
+      if (c < '0' || c > '9') return 0;
+      n = 10 * n + (c - '0');
+    }
+    return n;
+  };
+  const int part = number(of - digits), count = number(of + 4);
+  if (count < 2 || part < 1 || part > count) return false;
+  if (out) *out = {std::string(stem.substr(0, of - digits - 1)), std::string(ext), part, count, int(digits)};
+  return true;
+}
+
 std::string gguf_header_path(const std::string& path) {
-  modelfile::SplitPath sp;
-  return modelfile::parse_split_suffix(path, &sp) && sp.part != 1 ? modelfile::shard_path(sp, 0) : path;
+  SplitGguf sp;
+  return parse_split_gguf_name(path, &sp) && sp.part != 1 ? modelfile::shard_path(sp, 0) : path;
 }
 
 std::vector<std::string> gguf_part_paths(const std::string& path, int parts) {
-  modelfile::SplitPath sp;
-  if (parts <= 1 || !modelfile::parse_split_suffix(path, &sp)) return {path};
+  SplitGguf sp;
+  if (parts <= 1 || !parse_split_gguf_name(path, &sp)) return {path};
   std::vector<std::string> out;
   for (int i = 0; i < parts; ++i) out.push_back(modelfile::shard_path(sp, i));
   return out;

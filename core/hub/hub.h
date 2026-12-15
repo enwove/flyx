@@ -163,17 +163,6 @@ struct CompanionFile {
   bool is_default = false;
 };
 std::vector<CompanionFile> companion_files(const Repo& r);
-// Parsed shard suffix of a split GGUF ("<prefix>-00001-of-00003.gguf").
-struct SplitGguf {
-  std::string prefix;  // path before "-00001-of-00003.gguf"
-  std::string ext;     // ".gguf" (preserving case)
-  int part = 0;        // 1-based shard index (1..count)
-  int count = 0;       // total shard count (>= 2)
-  int digits = 5;      // digit width
-};
-bool parse_split_gguf_name(const std::string& path, SplitGguf* out);
-// Whether a file's name is one part of a split GGUF ("-00001-of-00003.gguf").
-bool split_gguf_name(const std::string& file_name);
 // The quantization a file's name carries ("UD-IQ3_XXS" for Qwen3.8-27B-UD-IQ3_XXS.gguf), or "" when no word of it
 // names one.
 std::string quant_in_name(const std::string& file_name);
