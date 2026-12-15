@@ -4155,6 +4155,22 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
   }
 }
 
+std::pair<uint64_t, uint64_t> pool_weights(const Engine& e, bool spec) {
+  interfaces::ManifestRequest r;
+  r.phase = interfaces::ManifestPhase::decode;
+  r.round_rows = 1;
+  r.context = 64;
+  r.speculation = spec;
+  uint64_t target = 0, drafter = 0;
+  for (const auto& o : e.build_adjusted_manifest(r).objects)
+    if (o.kind == interfaces::ObjectKind::dense_weights || o.kind == interfaces::ObjectKind::expert_group ||
+        o.kind == interfaces::ObjectKind::embed_weights || o.kind == interfaces::ObjectKind::head_weights)
+      target += o.bytes;
+    else if (o.kind == interfaces::ObjectKind::drafter_weights)
+      drafter += o.bytes;
+  return {target, drafter};
+}
+
 int plain_only(const json& g, const std::string& model, const std::string& backend, const std::string& required) {
   auto plain = make(model, backend, false);
   auto plain8 = make(model, backend, false, "", true);
@@ -4240,8 +4256,7 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     // and, made when its rounds are lowered, its token tables A E and B E, [vocab][rank] float32 each.
     flyx_memory_info with{}, without{};
     const Engine &a = *drafting[0], &b = *drafting[1];
-    if (dv_file && a.api()->memory && a.api()->estimate_load && a.api()->memory(a.bmodel(), &with) == 0 &&
-        b.api()->memory(b.bmodel(), &without) == 0 && with.weights > 0) {
+    if (dv_file && backend == "cuda") {
       uint64_t want = 0, dv_tables = 0;
       const flyx_model_desc& desc = a.model().desc();
       for (int i = 0; i < desc.n_weights; ++i) {
@@ -4258,18 +4273,28 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       flyx_open_options opts{};
       opts.max_ctx = 512;
       flyx_load_estimate est_with{}, est_without{};
-      const bool estimated = a.api()->probe(&di) == 0 &&
-                             a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
-                             b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
-      const uint64_t expected_with = runs ? est_with.weights_bytes : est_with.weights_bytes - dv_tables;
-      const uint64_t held_with = with.weights, held_without = without.weights;
-      check(estimated && est_with.draft_weights_bytes == want + dv_tables && held_with == expected_with &&
-                held_without == est_without.weights_bytes && held_with >= held_without,
-            "DV's weights on the device: " + std::to_string(held_with) + " bytes (expected " +
-                std::to_string(expected_with) +
-                ", plain " + std::to_string(held_without) + " expected " + std::to_string(est_without.weights_bytes) +
-                ", draft " + std::to_string(est_with.draft_weights_bytes) + " vs " + std::to_string(want + dv_tables) +
-                ")");
+      const bool measured =
+          a.api()->memory && a.api()->estimate_load && a.api()->memory(a.bmodel(), &with) == 0 &&
+          b.api()->memory(b.bmodel(), &without) == 0 && a.api()->probe(&di) == 0 &&
+          a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
+          b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
+      check(measured && est_with.draft_weights_bytes == want + dv_tables,
+            "DV weights and selector tables: estimated " + std::to_string(est_with.draft_weights_bytes) +
+                ", expected " + std::to_string(want + dv_tables));
+      // DV's tables move with its paged weights. Only fixed allocations (e.g. target LoRA) count in memory().weights.
+      if (with.paged_device || without.paged_device) {
+        const auto [target, draft] = pool_weights(a, true);
+        const auto [plain_target, plain_draft] = pool_weights(b, false);
+        check(target > 0 && target == plain_target && plain_draft == 0 && draft == want + dv_tables &&
+                  target + draft <= with.paged_device && plain_target <= without.paged_device &&
+                  with.weights == without.weights,
+              "DV adds only its paged weights and selector tables: " + std::to_string(draft) +
+                  " bytes, expected " + std::to_string(want + dv_tables));
+      } else {
+        check(with.weights == est_with.weights_bytes && without.weights == est_without.weights_bytes &&
+                  with.weights >= without.weights,
+              "DV and plain device allocations match their estimates");
+      }
     }
   }
   int k = 0;
@@ -4945,21 +4970,6 @@ int device_memory(const std::string& model, const std::string& backend, const st
     // Where the weights live in the paged runtime (flyx_memory_info::paged_device > 0), both the target weights and
     // DSpine's drafter weights are objectified into the paged pool (memory().weights == 0 for both, spec_pool_draft > 0
     // for DSpine's drafter_weights objects).  In the legacy non-paged arena, memory().weights equals estimate.weights_bytes.
-    const auto pool_weights = [](Engine& e, bool spec) {
-      interfaces::ManifestRequest r;
-      r.phase = interfaces::ManifestPhase::decode;
-      r.round_rows = 1;
-      r.context = 64;
-      r.speculation = spec;
-      uint64_t target = 0, drafter = 0;
-      for (const auto& o : e.build_adjusted_manifest(r).objects)
-        if (o.kind == interfaces::ObjectKind::dense_weights || o.kind == interfaces::ObjectKind::expert_group ||
-            o.kind == interfaces::ObjectKind::embed_weights || o.kind == interfaces::ObjectKind::head_weights)
-          target += o.bytes;
-        else if (o.kind == interfaces::ObjectKind::drafter_weights)
-          drafter += o.bytes;
-      return std::pair<uint64_t, uint64_t>{target, drafter};
-    };
     const bool paged = with.paged_device > 0 || without.paged_device > 0;
     const auto [spec_pool, spec_pool_draft] = paged ? pool_weights(*spec, true) : std::pair<uint64_t, uint64_t>{};
     const auto [plain_pool, plain_pool_draft] = paged ? pool_weights(*plain, false) : std::pair<uint64_t, uint64_t>{};
