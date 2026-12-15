@@ -1084,6 +1084,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     const uint8_t* src = nullptr;
     bool staged = false;
     bool is_d2d = false;
+    bool pageable_direct = false;
   };
   std::vector<ResolvedPull> resolved;
   resolved.reserve(bound.size());
@@ -1157,6 +1158,19 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     std::stable_partition(resolved.begin(), resolved.end(), [](const ResolvedPull& r) { return !r.is_d2d; });
     size_t i = 0;
     while (i < resolved.size()) {
+      if (resolved[i].pageable_direct) {
+        const StepPiece& first = *resolved[i].piece;
+        copy_h2d_host_aware(arena_base + first.arena_offset, resolved[i].src, HostTier::pageable, first.bytes,
+                            copy_stream_);
+        stats_.h2d_bytes += first.bytes;
+        trace_h2d_bytes += first.bytes;
+        stats_.pull_pieces += 1;
+        ++stats_.pull_ops;
+        trace_h2d_pieces += 1;
+        ++trace_h2d_ops;
+        ++i;
+        continue;
+      }
       const StepPiece& first = *resolved[i].piece;
       const uint8_t* run_src = resolved[i].src;
       const bool run_d2d = resolved[i].is_d2d;
@@ -1169,7 +1183,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
       // runs live inside the single stream_arena_va_ reservation).
       if (first.copy_group >= 0 || run_d2d) {
         while (j < resolved.size()) {
-          if (resolved[j].is_d2d != run_d2d) break;
+          if (resolved[j].pageable_direct || resolved[j].is_d2d != run_d2d) break;
           const StepPiece& next = *resolved[j].piece;
           if (!run_d2d && next.copy_group != first.copy_group) break;
           if (next.arena_offset != run_arena_off + run_bytes) break;
@@ -1305,13 +1319,18 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
           (void)find_in_pending();
         }
       }
+      bool pageable_direct = false;
       if (rec.host_pageable && !from_stage) {
-        throw std::logic_error("paged StepExecutor::issue_pull: pageable object '" + rec.name + "' slice " +
-                               std::to_string(p.slice) + " [" + std::to_string(p.offset) + ", " +
-                               std::to_string(p.offset + p.bytes) +
-                               ") has no matching staged piece (refusing direct pull from pageable memory)");
+        if (rec.planned_host_pageable == 1) {
+          throw std::logic_error("paged StepExecutor::issue_pull: pageable object '" + rec.name + "' slice " +
+                                 std::to_string(p.slice) + " [" + std::to_string(p.offset) + ", " +
+                                 std::to_string(p.offset + p.bytes) +
+                                 ") has no matching staged piece (refusing direct pull from pageable memory)");
+        }
+        // Runtime OOM write-back spill: planned pinned, spilled to PageablePool mid-pass when OS pinned RAM tightened.
+        pageable_direct = true;
       }
-      resolved.push_back({&p, src_ptr, from_stage, /*is_d2d=*/false});
+      resolved.push_back({&p, src_ptr, from_stage, /*is_d2d=*/false, pageable_direct});
     }
 
     emit_resolved_h2d();
@@ -1885,7 +1904,16 @@ void StepExecutor::end_step(size_t step_index) {
       const auto tha0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       for (const auto& p : step.write_back) {
         if (p.bytes == 0) continue;
-        table_.ensure_host_backing_range(p.object, p.offset, p.bytes, &stats_.host_vmm);
+        try {
+          table_.ensure_host_backing_range(p.object, p.offset, p.bytes, &stats_.host_vmm);
+        } catch (const OutOfHostMemory&) {
+          const auto& rec = table_.get(p.object);
+          // Only spill transient write-backs (row_result / feature_tap) on live OS/WDDM pinned OOM;
+          // persistent objects and explicit zero-cap pool tests must still surface OutOfHostMemory.
+          if (rec.persistent || rec.has_host_backing() || rec.host_pageable || rec.external_host) throw;
+          (void)cudaGetLastError();
+          table_.ensure_host_backing_range(p.object, p.offset, p.bytes, HostTier::pageable, &stats_.host_vmm);
+        }
       }
       if (trace_enabled_) {
         trace_steps_[step_index].end_host_alloc_ms +=
@@ -1913,7 +1941,15 @@ void StepExecutor::end_step(size_t step_index) {
         }
       }
       const bool use_slot_bounce = (pageable_slot_need > 0 && pageable_slot_need <= kMaxAsyncWbSlotBytes);
-      uint8_t* wb_slot_buf = use_slot_bounce ? transfer_engine_->ensure_wb_bounce_slot(cur, pageable_slot_need) : nullptr;
+      uint8_t* wb_slot_buf = nullptr;
+      if (use_slot_bounce) {
+        try {
+          wb_slot_buf = transfer_engine_->ensure_wb_bounce_slot(cur, pageable_slot_need);
+        } catch (const OutOfHostMemory&) {
+          (void)cudaGetLastError();
+          wb_slot_buf = nullptr;
+        }
+      }
       size_t wb_bounce_off = 0;
       for (const auto& p : step.write_back) {
         if (p.bytes == 0) continue;

@@ -39,7 +39,29 @@ inline bool copy_host_aware(uint8_t* dst, const uint8_t* src, HostTier tier, siz
     bounce_bytes = std::min(bytes, kDefaultBounce);
     if (bounce_bytes < size_t(64) << 10) bounce_bytes = size_t(64) << 10;
     bounce_bytes = (bounce_bytes + 4095u) & ~size_t(4095u);
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&owned_bounce), bounce_bytes, cudaHostAllocDefault));
+    constexpr size_t kMinFallbackBounce = size_t(256) << 10;
+    cudaError_t err = cudaErrorMemoryAllocation;
+    for (size_t try_b = bounce_bytes;;) {
+      err = cudaHostAlloc(reinterpret_cast<void**>(&owned_bounce), try_b, cudaHostAllocDefault);
+      if (err == cudaSuccess) {
+        bounce_bytes = try_b;
+        break;
+      }
+      owned_bounce = nullptr;
+      if (err != cudaErrorMemoryAllocation || try_b <= kMinFallbackBounce) break;
+      (void)cudaGetLastError();
+      try_b = std::max(kMinFallbackBounce, ((try_b / 2u) + 4095u) & ~size_t(4095u));
+    }
+    if (err != cudaSuccess) {
+      if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        // Zero-bounce fallback when OS pinned RAM is completely exhausted: direct pageable copy + sync.
+        CK(cudaMemcpyAsync(dst, src, bytes, Direction, stream));
+        CK(cudaStreamSynchronize(stream));
+        return true;
+      }
+      CK(err);
+    }
     bounce_pinned = owned_bounce;
   }
 

@@ -424,7 +424,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         base = rec.fixed_device_ptr();
       } else if (host_read) {
         if (!ge.gpu_accessible && !lists.steps.empty()) {
-          if (rec.planned_host_pageable == 1 && rec.has_host_backing()) {
+          if (rec.host_tier == HostTier::pageable && rec.has_host_backing()) {
             any_pageable_cold_in_layer = true;
             any_pageable_decode_model = true;
             if (ge.slab_bytes > 0) pageable_slabs.push_back(ge.slab_bytes);
