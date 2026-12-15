@@ -8079,6 +8079,80 @@ void test_hybrid_pool_quiesce_sleeps_immediately() {
   EXPECT(wait_sleeping(true, 25));
 }
 
+void test_object_va_slab_suballoc_and_grow_coalescing() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  {
+    ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+    constexpr int kCount = 64;
+    std::vector<int> ids;
+    ids.reserve(kCount);
+    for (int i = 0; i < kCount; ++i) {
+      ObjectDesc d;
+      d.name = "slab_kv_" + std::to_string(i);
+      d.kind = ObjectClass::kv_exact;
+      d.va_bytes = 2 * g;
+      d.bytes = 2 * g;
+      ids.push_back(table.add_object(d));
+    }
+    const uintptr_t base0 = table.get(ids[0]).device_va;
+    EXPECT(base0 != 0 && (base0 % g) == 0);
+    // All 64 objects sub-allocate contiguously from one coarse VaSlab without per-object cuMemAddressReserve.
+    for (int i = 0; i < kCount; ++i) {
+      EXPECT(table.get(ids[i]).device_va == base0 + size_t(i) * 2 * g);
+    }
+
+    // Map device + host granules on two adjacent slab-allocated objects and verify full data isolation.
+    const int a = ids[kCount - 2];
+    const int b = ids[kCount - 1];
+    table.map_device(a, 2 * g);
+    table.map_device(b, 2 * g);
+    table.ensure_host_backing(a, 2 * g);
+    table.ensure_host_backing(b, 2 * g);
+    const uintptr_t host_a = table.get(a).host_va;
+    const uintptr_t host_b = table.get(b).host_va;
+    EXPECT(host_a == base0 + size_t(kCount) * 2 * g);
+    EXPECT(host_b == base0 + size_t(kCount + 1) * 2 * g);
+
+    std::memset(table.get(a).host_ptr(), 0x5A, 2 * g);
+    std::memset(table.get(b).host_ptr(), 0xA5, 2 * g);
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(a).device_ptr()), (2 * g) / 4, 0x11000000u, nullptr));
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(b).device_ptr()), (2 * g) / 4, 0x22000000u, nullptr));
+    CK(cudaDeviceSynchronize());
+    uint32_t va_first = 0, vb_first = 0;
+    CK(cudaMemcpy(&va_first, table.get(a).device_ptr(), 4, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&vb_first, table.get(b).device_ptr(), 4, cudaMemcpyDeviceToHost));
+    EXPECT(va_first == 0x11000000u && vb_first == 0x22000000u);
+    EXPECT(table.get(a).host_ptr()[0] == 0x5Au && table.get(a).host_ptr()[2 * g - 1] == 0x5Au);
+    EXPECT(table.get(b).host_ptr()[0] == 0xA5u && table.get(b).host_ptr()[2 * g - 1] == 0xA5u);
+
+    // Unmap object b (both device and host) and grow its VA: its old device_va and host_va return to the slab,
+    // host_va coalesces with the free tail, and the grown 6*g range allocates cleanly inside the same slab.
+    table.unmap_device(b);
+    table.release_host_backing(b);
+    EXPECT(table.get(b).mapped_bytes == 0 && table.get(b).host_mapped_bytes == 0);
+    table.grow_device_va(b, 6 * g);
+    EXPECT(table.get(b).va_bytes == 6 * g);
+    EXPECT(table.get(b).host_va == 0);
+    // Freed host_b coalesced with the slab tail, so the grown 6*g device_va reuses host_b's start offset in-place.
+    EXPECT(table.get(b).device_va == host_b);
+    table.map_device(b, 6 * g);
+    table.ensure_host_backing(b, 6 * g);
+    EXPECT(table.get(b).host_va == host_b + 6 * g);
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(b).device_ptr()), (6 * g) / 4, 0x33000000u, nullptr));
+    CK(cudaDeviceSynchronize());
+    uint32_t vb_tail = 0;
+    CK(cudaMemcpy(&vb_tail, table.get(b).device_ptr() + 6 * g - 4, 4, cudaMemcpyDeviceToHost));
+    EXPECT(vb_tail == 0x33000000u + uint32_t((6 * g) / 4 - 1));
+    // Object a must remain untouched after b grew and mapped in the same slab.
+    CK(cudaMemcpy(&va_first, table.get(a).device_ptr(), 4, cudaMemcpyDeviceToHost));
+    EXPECT(va_first == 0x11000000u && table.get(a).host_ptr()[0] == 0x5Au);
+  }
+  EXPECT(dev_pool.lent_bytes() == 0);
+  EXPECT(host_pool.lent_bytes() == 0);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -8182,6 +8256,7 @@ int main() {
   run("test_async_reverse_layer_eviction_and_pageable_ring", test_async_reverse_layer_eviction_and_pageable_ring);
   run("test_final_pass_inplace_promotion", test_final_pass_inplace_promotion);
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
+  run("test_object_va_slab_suballoc_and_grow_coalescing", test_object_va_slab_suballoc_and_grow_coalescing);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

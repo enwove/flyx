@@ -419,6 +419,18 @@ class ObjectTable {
   void free_host_span(HostTier tier, const HostSpan& span) noexcept;
   void release_all_host_span_arenas() noexcept;
 
+  // Coarse cuMemAddressReserve slabs sub-allocated into granule-aligned per-object VAs. Collapses thousands of
+  // individual cuMemAddressReserve/Free driver calls (which degrade to ~100 ms each on WDDM once thousands of VMM
+  // ranges exist) into O(1) slabs reserved in <0.1 ms with zero physical backing until mapped.
+  struct VaSlab {
+    uintptr_t base = 0;
+    size_t bytes = 0;
+    std::map<size_t, size_t> free_ranges;  // disjoint coalesced [offset -> length] spans
+  };
+  uintptr_t alloc_object_va(size_t bytes);
+  void free_object_va(uintptr_t ptr, size_t bytes) noexcept;
+  void release_all_object_va_slabs() noexcept;
+
   void map_host_granule_slots(ObjectRecord& rec, const std::vector<size_t>& slots, VmmStats* stats);
   void unmap_all_host_granules(ObjectRecord& rec, VmmStats* stats);
   void ensure_pageable_backing_range(ObjectRecord& rec, size_t offset, size_t bytes);
@@ -458,6 +470,7 @@ class ObjectTable {
 
   HostSpanArena pinned_span_;
   HostSpanArena pageable_span_;
+  std::vector<VaSlab> object_va_slabs_;
 };
 
 }  // namespace flyx::cuda::paged

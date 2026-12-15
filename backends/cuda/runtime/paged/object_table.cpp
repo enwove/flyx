@@ -225,7 +225,7 @@ ObjectTable::~ObjectTable() {
       rec.mapped_bytes = 0;
     }
     if (rec.device_va && rec.va_bytes > 0) {
-      api.free_va(rec.device_va, rec.va_bytes);
+      free_object_va(rec.device_va, rec.va_bytes);
       rec.device_va = 0;
     }
     // Unmap all mapped pinned host granule runs and return each run's handles right after its unmap.
@@ -252,7 +252,7 @@ ObjectTable::~ObjectTable() {
       rec.host_mapped_bytes = 0;
     }
     if (rec.host_va && rec.va_bytes > 0) {
-      api.free_va(rec.host_va, rec.va_bytes);
+      free_object_va(rec.host_va, rec.va_bytes);
       rec.host_va = 0;
     }
     // Decommit and release any per-object pageable host VA.
@@ -263,6 +263,78 @@ ObjectTable::~ObjectTable() {
       rec.pageable_va_bytes = 0;
     }
   }
+  release_all_object_va_slabs();
+}
+
+uintptr_t ObjectTable::alloc_object_va(size_t bytes) {
+  if (bytes == 0) return 0;
+  const size_t gran = device_pool_.granule();
+  const size_t need = vmm::round_up(bytes, gran);
+  for (VaSlab& slab : object_va_slabs_) {
+    for (auto it = slab.free_ranges.begin(); it != slab.free_ranges.end(); ++it) {
+      if (it->second < need) continue;
+      const size_t off = it->first;
+      const size_t rem = it->second - need;
+      slab.free_ranges.erase(it);
+      if (rem > 0) slab.free_ranges.emplace(off + need, rem);
+      return slab.base + off;
+    }
+  }
+  constexpr size_t kDefaultSlabBytes = size_t(64) << 30;
+  size_t slab_bytes = std::max(need, vmm::round_up(kDefaultSlabBytes, gran));
+  uintptr_t base = 0;
+  while (true) {
+    try {
+      base = vmm::reserve(slab_bytes);
+      break;
+    } catch (...) {
+      if (slab_bytes <= need) throw;
+      slab_bytes = std::max(need, vmm::round_up(slab_bytes / 2u, gran));
+    }
+  }
+  VaSlab slab;
+  slab.base = base;
+  slab.bytes = slab_bytes;
+  if (slab_bytes > need) slab.free_ranges.emplace(need, slab_bytes - need);
+  object_va_slabs_.push_back(std::move(slab));
+  return base;
+}
+
+void ObjectTable::free_object_va(uintptr_t ptr, size_t bytes) noexcept {
+  if (!ptr || bytes == 0) return;
+  const size_t gran = device_pool_.granule();
+  const size_t len = vmm::round_up(bytes, gran);
+  for (VaSlab& slab : object_va_slabs_) {
+    if (ptr < slab.base || ptr >= slab.base + slab.bytes) continue;
+    size_t lo = size_t(ptr - slab.base);
+    size_t hi = std::min(lo + len, slab.bytes);
+    auto next = slab.free_ranges.lower_bound(lo);
+    if (next != slab.free_ranges.begin()) {
+      auto prev = std::prev(next);
+      if (prev->first + prev->second >= lo) {
+        lo = prev->first;
+        hi = std::max(hi, prev->first + prev->second);
+        slab.free_ranges.erase(prev);
+      }
+    }
+    while (next != slab.free_ranges.end() && next->first <= hi) {
+      hi = std::max(hi, next->first + next->second);
+      next = slab.free_ranges.erase(next);
+    }
+    try {
+      slab.free_ranges.emplace(lo, hi - lo);
+    } catch (...) {
+    }
+    return;
+  }
+}
+
+void ObjectTable::release_all_object_va_slabs() noexcept {
+  const auto& api = vmm::driver();
+  for (const VaSlab& slab : object_va_slabs_) {
+    if (slab.base && slab.bytes > 0) (void)api.free_va(slab.base, slab.bytes);
+  }
+  object_va_slabs_.clear();
 }
 
 void ObjectTable::register_audit_for(int id) {
@@ -304,7 +376,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
   const size_t n_granules = va_bytes / gran;
 
   uintptr_t reserved_va = 0;
-  if (va_bytes > 0) reserved_va = vmm::reserve(va_bytes);
+  if (va_bytes > 0) reserved_va = alloc_object_va(va_bytes);
 
   try {
     rec.active = true;
@@ -359,7 +431,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     }
     register_audit_for(id);
   } catch (...) {
-    if (reserved_va && va_bytes > 0) vmm::driver().free_va(reserved_va, va_bytes);
+    if (reserved_va && va_bytes > 0) free_object_va(reserved_va, va_bytes);
     rec = ObjectRecord{};
     throw;
   }
@@ -406,19 +478,38 @@ void ObjectTable::grow_device_va(int id, size_t new_va_bytes) {
     throw std::logic_error("paged ObjectTable::grow_device_va: object '" + rec.name +
                            "' has mapped pages; growing its VA reservation is only valid between passes");
   }
-  if (rec.device_va && rec.va_bytes > 0) vmm::driver().free_va(rec.device_va, rec.va_bytes);
+  if (rec.device_va && rec.va_bytes > 0) {
+    free_object_va(rec.device_va, rec.va_bytes);
+    rec.device_va = 0;
+  }
+  if (rec.host_va && rec.va_bytes > 0) {
+    free_object_va(rec.host_va, rec.va_bytes);
+    rec.host_va = 0;
+  }
   if (rec.pageable_va && rec.pageable_va_bytes > 0) {
     PageablePool::free_va(rec.pageable_va, rec.pageable_va_bytes);
     rec.pageable_va = nullptr;
     rec.pageable_va_bytes = 0;
   }
+  rec.va_bytes = 0;
+  rec.device_granules.clear();
+  rec.device_refs.clear();
+  rec.host_granules.clear();
+  rec.pageable_granules.clear();
+  rec.pageable_ws_locked.clear();
+  const uintptr_t new_device_va = rounded > 0 ? alloc_object_va(rounded) : 0;
+  try {
+    rec.device_granules.assign(rounded / gran, 0);
+    rec.device_refs.assign(rounded / gran, 0);
+    rec.host_granules.assign(rounded / gran, 0);
+    rec.pageable_granules.assign(rounded / gran, 0);
+    rec.pageable_ws_locked.assign(rounded / gran, 0);
+  } catch (...) {
+    if (new_device_va && rounded > 0) free_object_va(new_device_va, rounded);
+    throw;
+  }
   rec.va_bytes = rounded;
-  rec.device_va = rounded > 0 ? vmm::reserve(rounded) : 0;
-  rec.device_granules.assign(rounded / gran, 0);
-  rec.device_refs.assign(rounded / gran, 0);
-  if (!rec.host_va) rec.host_granules.assign(rounded / gran, 0);
-  rec.pageable_granules.assign(rounded / gran, 0);
-  rec.pageable_ws_locked.assign(rounded / gran, 0);
+  rec.device_va = new_device_va;
 }
 
 void ObjectTable::set_logical_bytes(int id, size_t bytes) {
@@ -1062,7 +1153,7 @@ void ObjectTable::ensure_host_backing_batch(const std::vector<std::pair<int, siz
 void ObjectTable::map_host_granule_slots(ObjectRecord& rec, const std::vector<size_t>& slots, VmmStats* stats) {
   if (slots.empty()) return;
   const size_t gran = host_pool_.granule();
-  if (!rec.host_va) rec.host_va = vmm::reserve(rec.va_bytes);
+  if (!rec.host_va) rec.host_va = alloc_object_va(rec.va_bytes);
   const size_t need_bytes = slots.size() * gran;
   const size_t created = host_pool_.created_bytes();
   const size_t lent = host_pool_.lent_bytes();
