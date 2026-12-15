@@ -90,7 +90,7 @@ ojson plan_json(const Scheduler* sched) {
           {"changes", changes}};
 }
 
-ojson snapshot_json(const Server& s, int recent) {
+ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
   TelemetrySnapshot t;
   flyx_device_stats d{};
   bool device_ok = false;
@@ -192,6 +192,12 @@ ojson snapshot_json(const Server& s, int recent) {
               {"mem_clock_mhz", known(d.mem_clock_mhz)},
               {"clock_limits", clock_limit_names(d.clock_limits)},
               {"process_host", d.process_host ? ojson(d.process_host) : ojson(nullptr)}};
+    // The link's traffic each way, every process's (NVML's samples of the last second): null until the first are in,
+    // and when the caller did not ask for it (?pcie=1): sampling runs a thread while someone reads it.
+    PcieTraffic pcie;
+    const bool pcie_ok = pcie_wanted && pcie_traffic(device["name"].get<std::string>(), &pcie);
+    device["pcie_to_gpu_bytes_s"] = pcie_ok ? ojson(pcie.to_gpu) : ojson(nullptr);
+    device["pcie_from_gpu_bytes_s"] = pcie_ok ? ojson(pcie.from_gpu) : ojson(nullptr);
   }
   if (d.bus_bill.present && device.is_object()) {
     const auto& bill = d.bus_bill;
@@ -232,6 +238,7 @@ ojson snapshot_json(const Server& s, int recent) {
   }
   const os::ProcessUsage pu = os::process_usage();
   const os::SystemMemory sm = os::system_memory();
+  const os::DiskBytes disk = os::system_disk_bytes();
   ojson records = ojson::array();
   for (size_t i = 0; i < t.recent.size() && int(i) < recent; ++i) {
     const auto& r = t.recent[i];
@@ -305,7 +312,9 @@ ojson snapshot_json(const Server& s, int recent) {
           {"process", {{"cpu_s", pu.cpu_seconds}, {"rss", pu.rss_bytes},
                        {"ram", process_ram(pu.rss_bytes, t.host_mapped, device_ok ? d.process_host : 0)}}},
           {"system", {{"ram_total", sm.total}, {"ram_available", sm.available}, {"cpus", os::cpu_count()},
-                      {"cpu_s", os::system_cpu_seconds()}}},
+                      {"cpu_s", os::system_cpu_seconds()},
+                      {"disk_read_bytes", disk.known ? ojson(disk.read) : ojson(nullptr)},
+                      {"disk_written_bytes", disk.known ? ojson(disk.written) : ojson(nullptr)}}},
           {"totals", {{"requests", tt.requests}, {"errors", tt.errors}, {"cancelled", tt.cancelled},
                       {"prompt_tokens", tt.prompt_tokens}, {"reused_tokens", tt.reused_tokens},
                       {"output_tokens", tt.output_tokens}, {"tool_calls", tt.tool_calls},
@@ -388,8 +397,9 @@ void add_telemetry_routes(httplib::Server& http, Server* s) {
     if (!require_auth(*s, q, r)) return;
     if (!require_access(*s, q, r, Access::kDashboardRead, "reading server telemetry")) return;
     const int recent = query_int(q, "recent", 20, 0, 100);
+    const bool pcie = query_int(q, "pcie", 0, 0, 1) != 0;
     r.set_header("Cache-Control", "no-store");
-    send_json(r, 200, snapshot_json(*s, recent));
+    send_json(r, 200, snapshot_json(*s, recent, pcie));
   });
 }
 

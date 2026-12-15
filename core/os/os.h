@@ -324,6 +324,14 @@ std::string gpu_driver_version();
 // The seconds the machine's processors have been busy since it started, all of them added up (a second of 16 busy
 // processors is 16): two readings give its load between them.  0 where the system does not say.
 double system_cpu_seconds();
+// The bytes the machine's disks have read and written since it started, all of them added up: two readings give their
+// traffic between them.  Windows: each physical drive's counters (\\.\PhysicalDriveN, the partition manager's); Linux:
+// /proc/diskstats' whole disks (parse_diskstats, core/os/disk_bytes.h).  Not known elsewhere.
+struct DiskBytes {
+  uint64_t read = 0, written = 0;
+  bool known = false;
+};
+DiskBytes system_disk_bytes();
 // Whether the GPU's memory is Windows' to page out of the backend's sight (its video memory manager under WSL2): an
 // allocation past what it lets a process keep is moved to host memory and read over the bus, never refused, and the
 // driver there tells neither Windows' free memory nor a process's share.  Natively Windows pages it too, but the CUDA

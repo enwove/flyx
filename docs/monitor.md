@@ -6,7 +6,7 @@
 
 ## 1. `GET /v1/telemetry` Schema (Version 1)
 
-Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N` (`0..100`, default `20`). Requires API key when `--api-key` is set. Unknown/unavailable fields are `null`.
+Read-only JSON snapshot (`Cache-Control: no-store`). Query parameters: `?recent=N` (`0..100`, default `20`); `?pcie=1` for the GPU link's traffic (`device.pcie_to_gpu_bytes_s`, `null` without it). Requires API key when `--api-key` is set. Unknown/unavailable fields are `null`.
 
 ```json
 {
@@ -82,10 +82,12 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameter: `?recent=N
     "util": 98, "mem_util": 85, "mem_used": 14900000000, "mem_total": 17095000000,
     "temp_c": 62, "power_w": 240.0, "power_limit_w": 300.0,
     "sm_clock_mhz": 2850, "mem_clock_mhz": 14000,
-    "pcie_gen": 5, "pcie_width": 16, "fan": 35, "clock_limits": "power cap", "process_host": 11210000000
+    "pcie_gen": 5, "pcie_width": 16, "fan": 35, "clock_limits": "power cap", "process_host": 11210000000,
+    "pcie_to_gpu_bytes_s": 8100000000.0, "pcie_from_gpu_bytes_s": 210000000.0
   },
   "process": { "cpu_s": 12.4, "rss": 1570000000, "ram": 12780000000 },
-  "system": { "ram_total": 34000000000, "ram_available": 18000000000, "cpus": 16, "cpu_s": 51234.5 },
+  "system": { "ram_total": 34000000000, "ram_available": 18000000000, "cpus": 16, "cpu_s": 51234.5,
+              "disk_read_bytes": 33024857286656, "disk_written_bytes": 2463909807616 },
   "totals": {
     "requests": 10, "errors": 0, "cancelled": 1,
     "prompt_tokens": 5000, "reused_tokens": 4100, "output_tokens": 1200,
@@ -128,6 +130,7 @@ Field semantics (defined in `apps/flyx-server/telemetry.cpp`):
 - `memory.runtime`: flyx's own GPU memory beside the ledger (the CUDA context and kernel modules), as the system counted it at the load where it counts a process's share (Windows); `null` elsewhere. `ledger_used + runtime` is what flyx holds of `device.mem_used`.
 - `device`: the GPU's live figures (load, memory, temperature, power, clocks, PCIe), with a model loaded (the backend's) and without one (NVML's alone, which makes no CUDA context: a server that unloaded its model holds no GPU memory for its figures; `null` where NVML is missing). `flyx monitor` shows them either way, and flyx's host memory as `process.ram` (in MiB below 1 GiB).
 - `process.ram`: the host memory flyx holds in all. `process.rss` (Linux's resident set, Windows' working set) does not count `memory.host_mapped`, the sessions' K/V past the GPU's part, which the GPU reads over the bus from page-locked memory mapped for it alone (10 GB for the 27B at 253K tokens): `ram` is `rss + host_mapped`, and where the system counts every page-locked byte the process holds for the GPU (`device.process_host`, Windows' "Shared GPU memory" of the process) that figure plus the working set past its other page-locked part, because Windows' working set holds page-locked pages only until it is emptied or trimmed (they stay locked): short of the real figure by at most the pageable rest. Measured on an RTX 5070 Ti: 1 GiB of `cudaHostAlloc` counts in the resident set (WSL2), the working set and `process_host`; 1 GiB of K/V host memory (`cuMemCreate`) only in `process_host`. `device.clock_limits`: what holds the GPU's clocks down, as text (`""` when nothing does). `load`: as `GET /v1/load` answers (`progress` only while `state` is `fetching`).
+- `device.pcie_to_gpu_bytes_s`, `device.pcie_from_gpu_bytes_s` (with `?pcie=1`): the GPU link's traffic each way, every process's, in bytes a second: the mean of NVML's samples of the last second (`nvmlDeviceGetPcieThroughput`, each a 20 ms window; its byte counters are 32 bits and wrap within a second at offload rates). A thread of the server takes four samples a second while someone asks for them and stops 5 s after the last ask; `null` until its first sample and where NVML is missing. `system.disk_read_bytes`, `system.disk_written_bytes`: the bytes the machine's disks have read and written since boot, every process's (Windows: each physical drive's counters; Linux: `/proc/diskstats`' whole disks, partitions and device-mapper volumes left out so nothing counts twice); `null` elsewhere. A rate is the difference of two snapshots over their `sampled_at`.
 - `state.phase`: `unloaded` | `loading` | `idle` | `prefill` | `decode`. When multiple requests run concurrently, `state` reflects the oldest running request.
 - `state.decode_tok_s`: Per-request rate since the first emitted token group (`null` until the second delivery). `rates.decode_tok_s` is aggregate decode throughput across all running requests over the recent window.
 - Speculative decoding: `state.rounds`, `state.drafted`, `state.accepted` are the running request's rounds verified so far, the drafts they verified (the rounds' widths, lookup rounds among them) and the drafts accepted; `recent[].drafted` and `recent[].accepted_drafts` a finished request's. `rates.tokens_per_round` (`1 + accepted / rounds`) and `rates.acceptance` (`accepted / drafted`, in `0..1`, `null` without drafts) aggregate across all running requests over the same recent window as `rates.decode_tok_s`. `rates.rounds_per_second`, `drafted_per_second` and `accepted_per_second` count the same for every running request in each of the last 60 seconds: a second's tokens a round is `1 + accepted / rounds`, its acceptance `accepted / drafted`.

@@ -102,6 +102,14 @@ bool readings_unique(bool adapter_unique, std::optional<bool> nvml_unique);
 // server that unloaded its model is to give the GPU back).  The device `device_hint` names (match_device: the only one
 // without a hint); *name its name.  False where NVML is missing or names no such device.
 bool nvml_device_stats(const std::string& device_hint, flyx_device_stats* out, std::string* name = nullptr);
+// The PCIe traffic of the GPU `device_hint` names (match_device), each way, in bytes a second: the mean of NVML's
+// samples (each over 20 ms) of about the last second, taken four times a second by a thread of its own from the first
+// call until 5 s after the last.  Every process's traffic, not flyx's alone.  False until the first samples are in,
+// and where NVML is missing or does not tell it.
+struct PcieTraffic {
+  double to_gpu = 0, from_gpu = 0;
+};
+bool pcie_traffic(const std::string& device_hint, PcieTraffic* out);
 // Windows' page-locked host memory for the adapter `device_hint` names (DXGI's non-local segment, which the CUDA
 // backend's pinned budget reads): what Windows lends this process (*budget, about half the RAM) and what the process
 // uses of it now (*usage).  False where no such cap applies (not Windows) or DXGI does not say.

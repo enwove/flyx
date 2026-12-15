@@ -3,13 +3,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <mutex>
 #include <set>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -1517,6 +1521,8 @@ struct NvmlStatsApi {
   int (*pcie_gen)(NvmlDevice*, unsigned int*) = nullptr;
   int (*pcie_width)(NvmlDevice*, unsigned int*) = nullptr;
   int (*fan)(NvmlDevice*, unsigned int*) = nullptr;
+  // nvmlDeviceGetPcieThroughput: the bytes the link carried one way over 20 ms, in KB/s; the call takes that long.
+  int (*pcie_throughput)(NvmlDevice*, int, unsigned int*) = nullptr;
   bool ok = false;
 };
 
@@ -1544,23 +1550,18 @@ const NvmlStatsApi& nvml_stats_api() {
     a.pcie_gen = reinterpret_cast<decltype(a.pcie_gen)>(sym("nvmlDeviceGetCurrPcieLinkGeneration"));
     a.pcie_width = reinterpret_cast<decltype(a.pcie_width)>(sym("nvmlDeviceGetCurrPcieLinkWidth"));
     a.fan = reinterpret_cast<decltype(a.fan)>(sym("nvmlDeviceGetFanSpeed"));
+    a.pcie_throughput = reinterpret_cast<decltype(a.pcie_throughput)>(sym("nvmlDeviceGetPcieThroughput"));
     a.ok = a.init && a.count && a.by_index && a.name && a.init() == 0;
     return a;
   }();
   return api;
 }
 
-}  // namespace
-
-bool nvml_device_stats(const std::string& device_hint, flyx_device_stats* out, std::string* name) {
-  *out = {};
-  out->util = out->mem_util = out->temp_c = out->sm_clock_mhz = out->pcie_gen = out->pcie_width = out->fan =
-      out->mem_clock_mhz = -1;
-  out->power_w = out->power_limit_w = -1;
-  const NvmlStatsApi& nv = nvml_stats_api();
-  if (!nv.ok) return false;
+// The NVML handle of the GPU `device_hint` names (match_device), and its name; null where NVML names none.
+NvmlDevice* nvml_device(const NvmlStatsApi& nv, const std::string& device_hint, std::string* name) {
+  if (!nv.ok) return nullptr;
   unsigned int n = 0;
-  if (nv.count(&n) != 0 || n == 0) return false;
+  if (nv.count(&n) != 0 || n == 0) return nullptr;
   std::vector<NvmlDevice*> handles(n, nullptr);
   std::vector<DeviceSeen> seen(n);
   for (unsigned int i = 0; i < n; ++i) {
@@ -1569,9 +1570,105 @@ bool nvml_device_stats(const std::string& device_hint, flyx_device_stats* out, s
     if (seen[i].handle && nv.name(handles[i], buf, sizeof(buf)) == 0) seen[i].name = buf;
   }
   const DeviceMatch match = match_device(seen, device_hint);
-  if (match.index < 0) return false;
-  NvmlDevice* dev = handles[size_t(match.index)];
+  if (match.index < 0) return nullptr;
   if (name) *name = seen[size_t(match.index)].name.value_or("");
+  return handles[size_t(match.index)];
+}
+
+// pcie_traffic's samples: NVML's PCIe throughput of one GPU, both ways, four times a second, by a thread of its own
+// while someone reads them and for a few seconds after the last read (it sleeps in the driver 20 ms a direction, too
+// long for a telemetry answer to wait); the mean of the last second's is the traffic.
+class PcieSampler {
+ public:
+  ~PcieSampler() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      stop_ = true;
+    }
+    wake_.notify_all();
+    if (thread_.joinable()) thread_.join();
+  }
+
+  bool read(const std::string& device_hint, PcieTraffic* out) {
+    std::lock_guard<std::mutex> lock(mu_);
+    last_read_ = Clock::now();
+    if (device_hint != hint_) {  // another device: its samples, not the last one's
+      hint_ = device_hint;
+      samples_.clear();
+      ++generation_;
+    }
+    if (!running_ && !stop_) {
+      // A thread that ended (idle long enough) set running_ false under the lock and takes it no more: joined here.
+      if (thread_.joinable()) thread_.join();
+      running_ = true;
+      thread_ = std::thread([this] { run(); });
+    }
+    if (samples_.empty()) return false;
+    double to = 0, from = 0;
+    for (const Sample& s : samples_) to += s.to_gpu, from += s.from_gpu;
+    out->to_gpu = to / double(samples_.size());
+    out->from_gpu = from / double(samples_.size());
+    return true;
+  }
+
+ private:
+  using Clock = std::chrono::steady_clock;
+  struct Sample {
+    Clock::time_point at;
+    double to_gpu, from_gpu;
+  };
+  static constexpr std::chrono::milliseconds kPeriod{250}, kWindow{1000}, kIdle{5000}, kRetry{2000};
+  static constexpr int kTx = 0, kRx = 1;  // NVML_PCIE_UTIL_TX_BYTES (from the GPU), NVML_PCIE_UTIL_RX_BYTES (to it)
+
+  void run() {
+    const NvmlStatsApi& nv = nvml_stats_api();
+    std::unique_lock<std::mutex> lock(mu_);
+    NvmlDevice* dev = nullptr;
+    uint64_t of = ~uint64_t(0);  // the generation `dev` is of
+    while (!stop_ && Clock::now() - last_read_ < kIdle) {
+      const uint64_t generation = generation_;
+      const std::string hint = hint_;
+      lock.unlock();  // NVML's calls outside the lock: a read never waits for them
+      if (of != generation || !dev) dev = nvml_device(nv, hint, nullptr), of = generation;
+      unsigned int to_kb = 0, from_kb = 0;
+      const bool ok = dev && nv.pcie_throughput(dev, kRx, &to_kb) == 0 && nv.pcie_throughput(dev, kTx, &from_kb) == 0;
+      lock.lock();
+      const Clock::time_point now = Clock::now();
+      if (ok && generation == generation_) samples_.push_back({now, to_kb * 1024.0, from_kb * 1024.0});
+      while (!samples_.empty() && now - samples_.front().at > kWindow) samples_.pop_front();
+      wake_.wait_for(lock, ok ? kPeriod : kRetry, [this] { return stop_; });
+    }
+    samples_.clear();  // a reader after a pause gets no traffic of seconds ago
+    running_ = false;
+  }
+
+  std::mutex mu_;
+  std::condition_variable wake_;
+  std::thread thread_;
+  bool running_ = false, stop_ = false;
+  std::string hint_;
+  uint64_t generation_ = 0;
+  Clock::time_point last_read_{};
+  std::deque<Sample> samples_;
+};
+
+}  // namespace
+
+bool pcie_traffic(const std::string& device_hint, PcieTraffic* out) {
+  // NVML's functions first: made before the sampler, they outlive its thread at exit.
+  if (!nvml_stats_api().ok || !nvml_stats_api().pcie_throughput) return false;
+  static PcieSampler sampler;
+  return sampler.read(device_hint, out);
+}
+
+bool nvml_device_stats(const std::string& device_hint, flyx_device_stats* out, std::string* name) {
+  *out = {};
+  out->util = out->mem_util = out->temp_c = out->sm_clock_mhz = out->pcie_gen = out->pcie_width = out->fan =
+      out->mem_clock_mhz = -1;
+  out->power_w = out->power_limit_w = -1;
+  const NvmlStatsApi& nv = nvml_stats_api();
+  NvmlDevice* dev = nvml_device(nv, device_hint, name);
+  if (!dev) return false;
   constexpr int kTemperatureGpu = 0, kClockSm = 1, kClockMem = 2;  // NVML_TEMPERATURE_GPU, NVML_CLOCK_SM, _MEM
   unsigned int v = 0;
   NvmlRates r{};

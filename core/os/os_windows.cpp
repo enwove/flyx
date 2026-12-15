@@ -11,6 +11,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <winioctl.h>
 #include <fcntl.h>
 #include <io.h>
 #include <shellapi.h>
@@ -1037,6 +1038,31 @@ double system_cpu_seconds() {
   if (!GetSystemTimes(&idle, &kernel, &user)) return 0;
   auto ticks = [](const FILETIME& t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
   return double(ticks(kernel) + ticks(user) - ticks(idle)) * 1e-7;  // 100 ns ticks
+}
+
+DiskBytes system_disk_bytes() {
+  // Each physical drive's partition manager counts what it read and wrote, for any process: a handle with no access
+  // asks it (no administrator needed).  The drives are numbered from 0, with gaps where one went: past 8 numbers in a
+  // row with no drive, none is left.
+  DiskBytes out;
+  for (int i = 0, missing = 0; i < 64 && missing < 8; ++i) {
+    const std::wstring path = L"\\\\.\\PhysicalDrive" + std::to_wstring(i);
+    HANDLE h = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+      ++missing;
+      continue;
+    }
+    missing = 0;
+    DISK_PERFORMANCE p{};
+    DWORD got = 0;
+    if (DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, nullptr, 0, &p, sizeof(p), &got, nullptr)) {
+      out.read += uint64_t(p.BytesRead.QuadPart);
+      out.written += uint64_t(p.BytesWritten.QuadPart);
+      out.known = true;
+    }
+    CloseHandle(h);
+  }
+  return out;
 }
 
 void release_working_set() { SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1)); }

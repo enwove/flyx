@@ -45,6 +45,18 @@ def check_compat(url):
     # The version the build is of, for a bug report to name (`flyx --version` prints the same).
     st, t = cl.get("/v1/telemetry?recent=0")
     assert st == 200 and re.fullmatch(r"\d+\.\d+\.\d+", t["server"]["version"]), (st, t.get("server"))
+    # The machine's disk counters (null where the system gives none); the GPU link's traffic only when asked for
+    # (?pcie=1: a thread samples it while someone reads it), null without a device's figures or before its first sample.
+    for k in ("disk_read_bytes", "disk_written_bytes"):
+        v = t["system"][k]
+        assert v is None or (isinstance(v, int) and v >= 0), (k, t["system"])
+    if t["device"]:
+        assert (t["device"]["pcie_to_gpu_bytes_s"], t["device"]["pcie_from_gpu_bytes_s"]) == (None, None), t["device"]
+    st, t = cl.get("/v1/telemetry?recent=0&pcie=1")
+    assert st == 200, st
+    for k in ("pcie_to_gpu_bytes_s", "pcie_from_gpu_bytes_s"):
+        v = (t["device"] or {}).get(k)
+        assert v is None or v >= 0, (k, t["device"])
 
     # 2. /v1/chat/completions reasoning_effort, enable_thinking, and chat_template_kwargs precedence
     def chat_prompt_tokens(extra):
