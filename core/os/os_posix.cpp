@@ -24,7 +24,6 @@
 #include <iterator>
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -40,31 +39,11 @@ namespace flyx::os {
 
 namespace {
 
-struct ThreadBounce {
-  uint8_t* ptr = nullptr;
-  size_t cap = 0;
-  size_t align = 0;
-  ~ThreadBounce() { DirectFile::free_aligned(ptr); }
-  uint8_t* ensure(size_t need, size_t alignment) {
-    if (ptr && cap >= need && align >= alignment) return ptr;
-    const size_t next = std::max<size_t>(need, 64 * 1024);
-    auto* fresh = static_cast<uint8_t*>(DirectFile::alloc_aligned(next, alignment));
-    if (!fresh) return nullptr;
-    DirectFile::free_aligned(ptr);
-    ptr = fresh;
-    cap = next;
-    align = alignment;
-    return ptr;
-  }
-};
-
 void set_err(std::string* err, const std::string& msg) {
   if (err) *err = msg;
 }
 
 }  // namespace
-
-DirectFile::~DirectFile() { close(); }
 
 void DirectFile::close() {
   if (fd_ >= 0) ::close(fd_);
@@ -257,39 +236,6 @@ bool DirectFile::end_read(DirectRead* r, std::string* err) const {
   return true;
 }
 
-bool DirectFile::read_at(uint64_t offset, void* dst, size_t bytes, std::string* err) const {
-  if (fd_ < 0) {
-    set_err(err, path_ + ": direct file not open");
-    return false;
-  }
-  if (bytes == 0) return offset <= size_;
-  if (!dst || offset > size_ || bytes > size_ - offset) {
-    set_err(err, path_ + ": read past end of file");
-    return false;
-  }
-  if ((offset % alignment_) == 0 && (bytes % alignment_) == 0 &&
-      (reinterpret_cast<uintptr_t>(dst) % alignment_) == 0) {
-    return read_pages(offset, dst, bytes, nullptr, err);
-  }
-  const uint64_t aligned_off = (offset / alignment_) * alignment_;
-  const size_t lead = static_cast<size_t>(offset - aligned_off);
-  const size_t aligned_len = ((lead + bytes) + alignment_ - 1) / alignment_ * alignment_;
-  thread_local ThreadBounce bounce;
-  uint8_t* tmp = bounce.ensure(aligned_len, alignment_);
-  if (!tmp) {
-    set_err(err, path_ + ": aligned bounce allocation failed");
-    return false;
-  }
-  size_t got = 0;
-  if (!read_pages(aligned_off, tmp, aligned_len, &got, err)) return false;
-  if (got < lead + bytes) {
-    set_err(err, path_ + ": shorter than expected");
-    return false;
-  }
-  std::memcpy(dst, tmp + lead, bytes);
-  return true;
-}
-
 MappedFile::~MappedFile() {
   direct_.reset();
   if (data_) munmap(const_cast<uint8_t*>(data_), size_);
@@ -332,8 +278,6 @@ void MappedFile::read_ahead(size_t offset, size_t len) const {
   const size_t first = offset / page * page, end = std::min(size_, offset + len);
   madvise(const_cast<uint8_t*>(data_) + first, end - first, MADV_WILLNEED);
 }
-
-RandomAccessFile::~RandomAccessFile() { close(); }
 
 void RandomAccessFile::close() {
   if (handle_ >= 0) ::close(int(handle_));
@@ -415,41 +359,6 @@ std::unique_ptr<DirectFile> MappedFile::open_unbuffered() const {
   return df;
 }
 
-double MappedFile::cached_page_read_ms(uint64_t offset) const {
-  if (offset >= size_ || fd_ < 0) return -1;
-  const size_t page = DirectFile::kDefaultAlignment;
-  thread_local ThreadBounce bounce;
-  uint8_t* buf = bounce.ensure(page, page);
-  if (!buf) return -1;
-  const uint64_t at = offset / page * page;
-  std::string err;
-  const double t0 = now_ms();
-  const bool ok = read_exact(fd_, at, buf, size_t(std::min<uint64_t>(page, size_ - at)), &err);  // fd_ reads cached
-  return ok ? now_ms() - t0 : -1;
-}
-
-bool MappedFile::read_direct(uint64_t offset, void* data, size_t n) const {
-  if (const DirectFile* df = ensure_direct()) return df->read_at(offset, data, n, nullptr);
-  return read_at(offset, data, n);
-}
-
-bool MappedFile::read_direct_batch(const DirectFile::PageRead* reqs, size_t count) const {
-  if (const DirectFile* df = ensure_direct()) return df->read_pages_batch(reqs, count, nullptr);
-  if (count > 0 && !reqs) return false;
-  for (size_t i = 0; i < count; ++i) {
-    if (!reqs[i].dst || reqs[i].bytes == 0 || reqs[i].offset >= size_) return false;
-    const size_t want = static_cast<size_t>(std::min<uint64_t>(reqs[i].bytes, size_ - reqs[i].offset));
-    if (!read_at(reqs[i].offset, reqs[i].dst, want)) return false;
-    if (want < reqs[i].bytes) std::memset(static_cast<uint8_t*>(reqs[i].dst) + want, 0, reqs[i].bytes - want);
-  }
-  return true;
-}
-
-bool MappedFile::direct_active() const {
-  const DirectFile* df = ensure_direct();
-  return df && df->is_direct();
-}
-
 FileLock::~FileLock() {
   if (handle_ >= 0) ::close(int(handle_));
 }
@@ -523,23 +432,6 @@ std::string getenv_str(const char* name, const std::string& fallback) {
 bool env_exists(const char* name) { return std::getenv(name) != nullptr; }
 
 namespace {
-std::atomic<NowMsFn> g_now_ms_override{nullptr};
-}  // namespace
-
-NowMsFn set_now_ms_for_test(NowMsFn fn) { return g_now_ms_override.exchange(fn, std::memory_order_acq_rel); }
-
-double now_ms() {
-  if (const NowMsFn fn = g_now_ms_override.load(std::memory_order_acquire)) return fn();
-  using namespace std::chrono;
-  return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
-}
-
-double unix_seconds() {
-  using namespace std::chrono;
-  return duration<double>(system_clock::now().time_since_epoch()).count();
-}
-
-namespace {
 
 // A "Key:   123 kB" line of a /proc file, in bytes (0 when absent).
 uint64_t proc_kb(const char* path, const std::string& key) {
@@ -550,24 +442,7 @@ uint64_t proc_kb(const char* path, const std::string& key) {
   return 0;
 }
 
-std::mutex& host_memory_override_mu() {
-  static std::mutex mu;
-  return mu;
-}
-
-std::function<HostMemory()>& host_memory_override_fn() {
-  static std::function<HostMemory()> fn;
-  return fn;
-}
-
 }  // namespace
-
-std::function<HostMemory()> set_host_memory_for_test(std::function<HostMemory()> fn) {
-  std::lock_guard<std::mutex> lock(host_memory_override_mu());
-  std::function<HostMemory()> prev = std::move(host_memory_override_fn());
-  host_memory_override_fn() = std::move(fn);
-  return prev;
-}
 
 ProcessUsage process_usage() {
   ProcessUsage u;
@@ -578,13 +453,7 @@ ProcessUsage process_usage() {
   return u;
 }
 
-HostMemory host_memory() {
-  std::function<HostMemory()> override_fn;
-  {
-    std::lock_guard<std::mutex> lock(host_memory_override_mu());
-    override_fn = host_memory_override_fn();
-  }
-  if (override_fn) return override_fn();
+HostMemory platform_host_memory() {
   HostMemory m;
   m.host_total = proc_kb("/proc/meminfo", "MemTotal:");
   m.host_available = proc_kb("/proc/meminfo", "MemAvailable:");
