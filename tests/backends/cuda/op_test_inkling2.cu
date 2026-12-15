@@ -5797,6 +5797,139 @@ void test_moe_prompt_fast() {
       }
     }
     std::printf("  ok   moe_w4a4_fast moe_quant_a4 == moe_quant_a4 (K 256..4096, rows 1/5/37, aligned or not)\n");
+
+    // Direct W4A4 out16 (SMEM-staged 128-bit streaming epilogue) edge-case bit-exactness: partial last tile
+    // (N = 260, 264, 272), non-16B-aligned output base and ld_out % 8 != 0 scalar fallback, both tile_rows 64 and
+    // 128 (with nb < 64 early-exit consumer warps participating in both epilogue barriers), flat and grouped (G = 2),
+    // and finite FP16 overflow clamping (+/-65504), bit-identical to out16=false rounded once to binary16.
+    {
+      const int E4 = 4, K4 = 256, G4 = 2;
+      const std::vector<int> nbs128 = {19, 64, 70, 128};
+      const std::vector<int> nbs64 = {19, 64, 37, 64, 64, 33};
+      const int M4 = 281;
+      auto align256 = [](size_t v) { return (v + 255) / 256 * 256; };
+      auto clamp_f16 = [](float v) { return std::isfinite(v) ? std::fmin(std::fmax(v, -65504.f), 65504.f) : v; };
+      seed("moe_w4a4_out16_edges", E4, K4, M4);
+      Vec xin = randv(size_t(M4) * K4, 0.8);
+      for (int k = 0; k < K4; ++k) xin[size_t(k)] *= 1e5;  // finite FP16 overflow clamp on pair 0
+      float* d_xin = up(xin);
+      uint8_t* d_a4 = dev<uint8_t>(moe_a4_bytes(M4, K4));
+      moe_quant_a4(d_xin, K4, M4, K4, d_a4, LF);
+      // Deterministic non-identity pair permutation across [0, M4).
+      std::vector<int> h_pairs(static_cast<size_t>(M4));
+      for (int i = 0; i < M4; ++i) h_pairs[size_t(i)] = (i * 53 + 11) % M4;
+      int* d_pairs = dev<int>(size_t(M4));
+      CK(cudaMemcpy(d_pairs, h_pairs.data(), size_t(M4) * sizeof(int), cudaMemcpyHostToDevice));
+      struct Out16Case {
+        int N, ld_out, half_off;
+      };
+      const Out16Case cases[] = {{260, 260, 0}, {264, 264, 2}, {272, 272, 0}};
+      bool all_ok = true;
+      for (const Out16Case& cs : cases) {
+        const size_t q_e = size_t(cs.N) * (K4 / 2), s_e = size_t(cs.N) * (K4 / 16);
+        std::vector<uint8_t> hq(size_t(E4) * q_e), hs(size_t(E4) * s_e);
+        std::vector<float> hrs(static_cast<size_t>(E4));
+        for (size_t i = 0; i < hq.size(); ++i) hq[i] = uint8_t(rng() & 0xFFu);
+        for (size_t i = 0; i < hs.size(); ++i) hs[i] = uint8_t(1u + (rng() % 112u));  // positive finite E4M3
+        for (int e = 0; e < E4; ++e) hrs[size_t(e)] = 0.75f + 0.25f * float(e);
+        uint8_t* d_q = dev<uint8_t>(hq.size());
+        uint8_t* d_s = dev<uint8_t>(hs.size());
+        float* d_rs = dev<float>(size_t(E4));
+        CK(cudaMemcpy(d_q, hq.data(), hq.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_s, hs.data(), hs.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_rs, hrs.data(), size_t(E4) * sizeof(float), cudaMemcpyHostToDevice));
+        ExpertMat w{};
+        w.n_experts = E4;
+        w.N = cs.N;
+        w.q = d_q;
+        w.s = d_s;
+        w.rs = d_rs;
+        const int ng = E4 / G4;
+        const size_t g_s_off = align256(size_t(G4) * q_e);
+        const size_t g_rs_off = align256(g_s_off + size_t(G4) * s_e);
+        const size_t g_bytes = align256(g_rs_off + size_t(G4) * sizeof(float));
+        std::vector<uint8_t*> grp_objs(static_cast<size_t>(ng));
+        std::vector<const uint8_t*> h_gb(static_cast<size_t>(ng));
+        for (int g = 0; g < ng; ++g) {
+          grp_objs[size_t(g)] = dev<uint8_t>(g_bytes);
+          h_gb[size_t(g)] = grp_objs[size_t(g)];
+          const size_t e0 = size_t(g) * G4;
+          CK(cudaMemcpy(grp_objs[size_t(g)], d_q + e0 * q_e, size_t(G4) * q_e, cudaMemcpyDeviceToDevice));
+          CK(cudaMemcpy(grp_objs[size_t(g)] + g_s_off, d_s + e0 * s_e, size_t(G4) * s_e, cudaMemcpyDeviceToDevice));
+          CK(cudaMemcpy(grp_objs[size_t(g)] + g_rs_off, d_rs + e0, size_t(G4) * sizeof(float),
+                        cudaMemcpyDeviceToDevice));
+        }
+        const uint8_t** d_gb = dev<const uint8_t*>(size_t(ng));
+        CK(cudaMemcpy(d_gb, h_gb.data(), size_t(ng) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+        const ExpertGroupTable gt{d_gb, 0, g_s_off, g_rs_off, G4, 1};
+        float* d_ref = dev<float>(size_t(M4) * cs.ld_out);
+        const size_t h16_elems = size_t(cs.half_off) + size_t(M4) * cs.ld_out + 8;
+        uint16_t* d_o16 = dev<uint16_t>(h16_elems);
+        for (int tile_rows : {kMoeA4Rows, kMoeA4RowsWide}) {
+          const auto& nbs = tile_rows == kMoeA4RowsWide ? nbs128 : nbs64;
+          std::vector<MoeTask> h_tasks;
+          int p0 = 0;
+          for (size_t ti = 0; ti < nbs.size(); ++ti) {
+            h_tasks.push_back(MoeTask{int(ti % E4), p0, nbs[ti]});
+            p0 += nbs[ti];
+          }
+          const int nt = int(h_tasks.size());
+          MoeTask* d_tasks = dev<MoeTask>(size_t(nt));
+          int* d_nt = dev<int>(1);
+          CK(cudaMemcpy(d_tasks, h_tasks.data(), size_t(nt) * sizeof(MoeTask), cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(d_nt, &nt, sizeof(int), cudaMemcpyHostToDevice));
+          MoeScratch sc4{};
+          sc4.pairs = d_pairs;
+          sc4.tasks = d_tasks;
+          sc4.n_tasks = d_nt;
+          for (bool grouped : {false, true}) {
+            CK(cudaMemset(d_ref, 0x55, size_t(M4) * cs.ld_out * sizeof(float)));
+            CK(cudaMemset(d_o16, 0xAA, h16_elems * sizeof(uint16_t)));
+            float* o16_ptr = reinterpret_cast<float*>(d_o16 + cs.half_off);
+            if (grouped) {
+              moe_w4a4_grouped(false, true, d_a4, M4, w, gt, cs.N, K4, 1, MoeAct{}, false, d_ref, cs.ld_out, &sc4, nt,
+                               LF, false, tile_rows);
+              moe_w4a4_grouped(false, true, d_a4, M4, w, gt, cs.N, K4, 1, MoeAct{}, false, o16_ptr, cs.ld_out, &sc4, nt,
+                               LF, true, tile_rows);
+            } else {
+              moe_w4a4(false, true, d_a4, M4, w, cs.N, K4, 1, MoeAct{}, false, d_ref, cs.ld_out, &sc4, nt, LF, false,
+                       tile_rows);
+              moe_w4a4(false, true, d_a4, M4, w, cs.N, K4, 1, MoeAct{}, false, o16_ptr, cs.ld_out, &sc4, nt, LF, true,
+                       tile_rows);
+            }
+            CK(cudaDeviceSynchronize());
+            std::vector<float> href(size_t(M4) * cs.ld_out);
+            std::vector<uint16_t> ho16(h16_elems);
+            CK(cudaMemcpy(href.data(), d_ref, href.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(ho16.data(), d_o16, ho16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+            bool ok = true;
+            for (int j = 0; j < cs.half_off; ++j) ok = ok && ho16[size_t(j)] == 0xAAAAu;
+            for (int r = 0; r < M4 && ok; ++r)
+              for (int c = 0; c < cs.N; ++c) {
+                const uint16_t want_bits = to_f16(clamp_f16(href[size_t(r) * cs.ld_out + c]));
+                if (ho16[size_t(cs.half_off) + size_t(r) * cs.ld_out + c] != want_bits) {
+                  ok = false;
+                  break;
+                }
+              }
+            if (!ok) {
+              std::printf("  FAIL moe_w4a4 out16 edge N=%d ld=%d off=%d tile=%d grouped=%d\n", cs.N, cs.ld_out,
+                          cs.half_off, tile_rows, int(grouped));
+              ++g_fail;
+              all_ok = false;
+            }
+          }
+          cudaFree(d_tasks);
+          cudaFree(d_nt);
+        }
+        for (uint8_t* o : grp_objs) cudaFree(o);
+        for (void* q : {(void*)d_q, (void*)d_s, (void*)d_rs, (void*)d_gb, (void*)d_ref, (void*)d_o16}) cudaFree(q);
+      }
+      if (all_ok)
+        std::printf("  ok   moe_w4a4 out16 SMEM streaming epilogue == f32->f16 (N 260/264/272, unaligned, tile 64/128, "
+                    "flat/grouped)\n");
+      for (void* q : {(void*)d_xin, (void*)d_a4, (void*)d_pairs}) cudaFree(q);
+    }
   } else {
     std::printf("  skip moe_w4a4_fast: this device or build has no sm_120a kernels\n");
   }

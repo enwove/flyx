@@ -7,9 +7,11 @@
 // 64-value step), over a task's routed rows of one expert (moe.cu's group_tasks).  The inputs' two FP4 terms, and a
 // weight fragment taking both into one float32 chain, are Basalt's (src/prefill/moe_fp4.cu, MIT, Copyright (c) 2026
 // Jesús Gulfo): a row rounded to NVFP4, then what that leaves rounded again under the same row scale.
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
@@ -26,6 +28,17 @@ constexpr int kProducerThreads = 128;     // one producer warpgroup (setmaxnreg 
 constexpr int kThreads = kConsumerWarps * 32 + kProducerThreads;
 constexpr int kKB = 64;                   // bytes of K a row and stage: 128 values, two 64-value MMA steps
 
+struct EmptyArg {};
+template <bool Enabled, typename T>
+using OptArg = std::conditional_t<Enabled, T, EmptyArg>;
+template <bool Enabled, typename T>
+OptArg<Enabled, T> opt_arg(const T& v) {
+  if constexpr (Enabled) return v;
+  else return EmptyArg{};
+}
+
+constexpr int kOut16PadCols = kBN + 8;  // +8 halfs (16 B = 4 banks) eliminates bank conflicts on SMEM epilogue writes
+
 template <int TERMS, int M_ROWS>
 struct Smem {
   static constexpr int kStages = (M_ROWS >= 128) ? 2 : 3;
@@ -37,18 +50,27 @@ struct Smem {
   alignas(8) uint64_t empty[kStages];
   int pid[M_ROWS];
   int row[M_ROWS];  // the planes' row of each (-1: none)
-  // CTA-uniform grouped-expert lookup (populated by tid == 0 only when GROUPED == true).
+  // CTA-uniform grouped-expert lookup (populated by tid == 0 only when GROUPED == true; consumed by producer only).
   const uint8_t* g_q;
   const uint8_t* g_s;
-  const float* g_rs;
   // SEP_UP: the separately stored up experts' group (populated by tid == 0 with the gate's).
   const uint8_t* g_q_up;
   const uint8_t* g_s_up;
-  const float* g_rs_up;
+  // CTA-uniform scalar expert scales cached once by tid == 0 so consumer keeps no RS/gt pointers live.
+  float g_rs_val;
+  float g_rs_up_val;
   int g_e;
 };
 
 __device__ __forceinline__ uint32_t saddr_u32(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
+__device__ __forceinline__ void cp_async16_l2(void* smem, const void* gmem, bool pred) {
+  const uint32_t s = saddr_u32(smem);
+  asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(pred ? 16 : 0));
+}
+__device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
+  asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
 __device__ __forceinline__ void mbar_init(uint64_t* b, uint32_t n) {
   asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(saddr_u32(b)), "r"(n) : "memory");
 }
@@ -168,22 +190,29 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
 // then the expert's and the row's scales.  A row's bits depend on its inputs, the weights and K only (numerics
 // classes R and K).  Rows: the planes' row of a pair (gate|up: its token row, down: the
 // pair).  K % 128 == 0.
-// OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once.  MACT: the
-// fused activation mact's (moe_act_of: gpt-oss's or GELU's), mact at the end where the other instances read none.
-// SEP_UP (PAIRED, GROUPED): separately stored gate and up experts ([E, I, K] each, N_exp == I_or_H): the block's 128
-// gate rows from gt's planes and its 128 up rows from gt_up's, each with its own expert scale, so an output's bits
+// OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once and
+// streamed in 128-bit coalesced bursts (st.global.cs.v4.u32) via the K-loop's shared memory after the final stage.
+// FUSE (PAIRED): apply activation in registers instead of writing raw gate|up.  MACT: the fused activation mact's
+// (moe_act_of: gpt-oss's or GELU's).  Unused optional arguments (mact, gt, gt_up) collapse to EmptyArg so they cost
+// zero parameter space or register pressure on instances that do not read them.
+// SEP_UP (PAIRED, FUSE, GROUPED): separately stored gate and up experts ([E, I, K] each, N_exp == I_or_H): the block's
+// 128 gate rows from gt's planes and its 128 up rows from gt_up's, each with its own expert scale, so an output's bits
 // are those of the gate and up GEMMs run apart (non-paired instances) then moe_act_rows.
 template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false, bool GROUPED = false,
-          int M_ROWS = kMoeA4Rows, bool SEP_UP = false>
+          int M_ROWS = kMoeA4Rows, bool SEP_UP = false, bool FUSE = PAIRED>
 __global__ void __launch_bounds__(kThreads, 1)
     k_moe_w4a4_tiles(const uint8_t* Aq, const uint8_t* As, const float* Ar, int a_rows,
                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS,
                      int N_exp, int I_or_H, int K, const MoeTask* tasks, const int* n_tasks, const int* pairs,
                      int pairs_a_row, float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
-                     int fuse, MoeAct mact, ExpertGroupTable gt = {}, ExpertGroupTable gt_up = {}) {
-  static_assert(!MACT || (PAIRED && !OUT16));
-  static_assert(!SEP_UP || (PAIRED && GROUPED && !OUT16));
+                     OptArg<MACT, MoeAct> mact, OptArg<GROUPED, ExpertGroupTable> gt,
+                     OptArg<SEP_UP, ExpertGroupTable> gt_up) {
+  static_assert(!MACT || (PAIRED && FUSE && !OUT16));
+  static_assert(!SEP_UP || (PAIRED && FUSE && GROUPED && !OUT16));
+  static_assert(!FUSE || PAIRED);
   static_assert(M_ROWS == 64 || M_ROWS == 128);
+  using SmemT = Smem<TERMS, M_ROWS>;
+  static_assert(!OUT16 || offsetof(SmemT, full) >= size_t(M_ROWS) * kOut16PadCols * sizeof(__half));
   constexpr int kStages = Smem<TERMS, M_ROWS>::kStages;
   constexpr int kWM = (M_ROWS >= 128) ? 2 : 1;
   constexpr int kWN = kConsumerWarps / kWM;
@@ -219,57 +248,52 @@ __global__ void __launch_bounds__(kThreads, 1)
       const uint8_t* base = gt.group_base[grp];
       sm.g_q = base + gt.data_off;
       sm.g_s = base + gt.scales_off;
-      sm.g_rs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
+      sm.g_rs_val = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off)[local_e] : 1.f;
       sm.g_e = local_e;
       if constexpr (SEP_UP) {
         const uint8_t* base_up = gt_up.group_base[grp];
         sm.g_q_up = base_up + gt_up.data_off;
         sm.g_s_up = base_up + gt_up.scales_off;
-        sm.g_rs_up = gt_up.has_rs ? reinterpret_cast<const float*>(base_up + gt_up.rs_off) : nullptr;
+        sm.g_rs_up_val = gt_up.has_rs ? reinterpret_cast<const float*>(base_up + gt_up.rs_off)[local_e] : 1.f;
       }
+    } else {
+      sm.g_rs_val = RS ? RS[e] : 1.f;
     }
   }
   __syncthreads();
 
-  int we = e;
-  if constexpr (GROUPED) {
-    Q = sm.g_q;
-    S = sm.g_s;
-    RS = sm.g_rs;
-    we = sm.g_e;
-  }
-
   const int N_work = PAIRED ? I_or_H : N_exp;
   const int n0 = int(blockIdx.x) * (PAIRED ? kBN / 2 : kBN);
   const int RB = K / 2, KS = K / 16, ktiles = K / (2 * kKB);
-  const size_t plane_q = size_t(a_rows) * RB, plane_s = size_t(a_rows) * KS;
 
   // Producer warpgroup (tid 0..127, 48 regs/thread): feeds the mbarrier ring via non-blocking
   // cp.async.mbarrier.arrive with hoisted per-row A and per-column B indices so all kStages stay in flight.
   if (tid < kProducerThreads) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 48;" ::: "memory");
+    const uint8_t* pQ = GROUPED ? sm.g_q : Q;
+    const uint8_t* pS = GROUPED ? sm.g_s : S;
+    const int we = GROUPED ? sm.g_e : e;
+    const size_t plane_q = size_t(a_rows) * RB, plane_s = size_t(a_rows) * KS;
+
     const int r0 = tid >> 2, c = tid & 3;  // 32 rows x 4 coalesced 16B chunks = 128 threads
+    // Every wave r0 + k*32 shares the exact same swizzle offset because ((k*32) >> 1) & 3 == 0.
+    const int sw = swz(r0, c);
     const int sa_r = tid < M_ROWS ? tid : 0;
     const int sa_ar = tid < M_ROWS ? sm.row[sa_r] : -1;
     const uint8_t* as_ptr = sa_ar >= 0 ? (As + size_t(sa_ar) * KS) : nullptr;
 
     int a_ar[kARowsPerTid];
-    int a_sw[kARowsPerTid];
 #pragma unroll
-    for (int j = 0; j < kARowsPerTid; ++j) {
-      const int r = r0 + j * 32;
-      a_ar[j] = sm.row[r];
-      a_sw[j] = swz(r, c);
-    }
+    for (int j = 0; j < kARowsPerTid; ++j) a_ar[j] = sm.row[r0 + j * 32];
 
-    const uint8_t* Q_exp = Q + size_t(we) * size_t(N_exp) * RB;
-    const uint8_t* S_exp = S + size_t(we) * size_t(N_exp) * KS;
+    const uint8_t* Q_exp = pQ + size_t(we) * size_t(N_exp) * RB;
+    const uint8_t* S_exp = pS + size_t(we) * size_t(N_exp) * KS;
     // Rows br >= kBN / 2 (i >= 4 below, sb_br1): the up half.  SEP_UP: from the up experts' own planes, at the same
     // column as the gate's; else from the packed gate|up at I_or_H past it.
     const uint8_t* Q_up_exp = Q_exp;
     const uint8_t* S_up_exp = S_exp;
-    const uint8_t* Q_up = Q;
-    const uint8_t* S_up = S;
+    const uint8_t* Q_up = pQ;
+    const uint8_t* S_up = pS;
     if constexpr (SEP_UP) {
       Q_up = sm.g_q_up;
       S_up = sm.g_s_up;
@@ -279,7 +303,6 @@ __global__ void __launch_bounds__(kThreads, 1)
     constexpr int kUpOff = SEP_UP ? 0 : 1;  // the up half's column: I_or_H past the gate's in packed gate|up alone
 
     int b_col[8];
-    int b_sw[8];
     uint32_t b_ok_mask = 0u;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -288,7 +311,6 @@ __global__ void __launch_bounds__(kThreads, 1)
       const int col = PAIRED && br >= kBN / 2 ? kUpOff * I_or_H + oc : oc;
       const bool ok = oc < N_work && col < N_exp;
       b_col[i] = ok ? col : 0;
-      b_sw[i] = swz(br, c);
       if (ok) b_ok_mask |= (1u << i);
     }
 
@@ -296,13 +318,13 @@ __global__ void __launch_bounds__(kThreads, 1)
     const int sb_oc0 = n0 + (PAIRED ? (sb_br0 & (kBN / 2 - 1)) : sb_br0);
     const int sb_col0 = PAIRED && sb_br0 >= kBN / 2 ? I_or_H + sb_oc0 : sb_oc0;
     const bool sb_ok0 = sb_oc0 < N_work && sb_col0 < N_exp;
-    const uint8_t* sb_ptr0 = sb_ok0 ? (S_exp + size_t(sb_col0) * KS) : S;
+    const uint8_t* sb_ptr0 = sb_ok0 ? (S_exp + size_t(sb_col0) * KS) : pS;
 
     // sb_br1 = tid + 128 >= kBN / 2: the up half when PAIRED
     const int sb_oc1 = n0 + (PAIRED ? (sb_br1 & (kBN / 2 - 1)) : sb_br1);
     const int sb_col1 = PAIRED && sb_br1 >= kBN / 2 ? kUpOff * I_or_H + sb_oc1 : sb_oc1;
     const bool sb_ok1 = sb_oc1 < N_work && sb_col1 < N_exp;
-    const uint8_t* sb_ptr1 = sb_ok1 ? ((PAIRED ? S_up_exp : S_exp) + size_t(sb_col1) * KS) : (PAIRED ? S_up : S);
+    const uint8_t* sb_ptr1 = sb_ok1 ? ((PAIRED ? S_up_exp : S_exp) + size_t(sb_col1) * KS) : (PAIRED ? S_up : pS);
 
 #pragma unroll 1
     for (int kt = 0; kt < ktiles; ++kt) {
@@ -317,10 +339,9 @@ __global__ void __launch_bounds__(kThreads, 1)
         const int r = r0 + j * 32;
         const int ar = a_ar[j];
         const uint8_t* a_base = ar >= 0 ? (Aq + size_t(ar) * RB + k_off) : Aq;
-        const int sw = a_sw[j];
 #pragma unroll
         for (int t = 0; t < TERMS; ++t) {
-          cp_async16(&sm.a[st][t][r][sw], ar >= 0 ? a_base + size_t(t) * plane_q : Aq, ar >= 0);
+          cp_async16_l2(&sm.a[st][t][r][sw], ar >= 0 ? a_base + size_t(t) * plane_q : Aq, ar >= 0);
         }
       }
 #pragma unroll
@@ -328,8 +349,8 @@ __global__ void __launch_bounds__(kThreads, 1)
         const int br = r0 + i * 32;
         const bool ok = (b_ok_mask & (1u << i)) != 0u;
         const bool up = PAIRED && i >= 4;
-        const uint8_t* bsrc = ok ? ((up ? Q_up_exp : Q_exp) + size_t(b_col[i]) * RB + k_off) : (up ? Q_up : Q);
-        cp_async16(&sm.b[st][br][b_sw[i]], bsrc, ok);
+        const uint8_t* bsrc = ok ? ((up ? Q_up_exp : Q_exp) + size_t(b_col[i]) * RB + k_off) : (up ? Q_up : pQ);
+        cp_async16_l2(&sm.b[st][br][sw], bsrc, ok);
       }
       if (tid < M_ROWS) {
 #pragma unroll
@@ -355,7 +376,23 @@ __global__ void __launch_bounds__(kThreads, 1)
   const bool live = n0 + w0 < N_work;
   const int rem_rows = nb - m_base;
   const int slices = rem_rows > 0 ? min(4, (rem_rows + 15) >> 4) : 0;
-  auto a_row = [&](int r) { return sm.row[r]; };
+
+  // Cooperative 128-bit streaming drain of the OUT16 shared-memory epilogue buffer (all 8 consumer warps).
+  auto drain_out16 = [&]() {
+    const __half (*sm_out)[kOut16PadCols] = reinterpret_cast<const __half (*)[kOut16PadCols]>(smem_raw);
+    const bool vec16 = ((ld_out & 7) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0);
+    for (int r = warp; r < nb; r += kConsumerWarps) {
+      const int col = lane * 8;
+      if (n0 + col >= N_work) continue;
+      __half* dst = reinterpret_cast<__half*>(out) + size_t(sm.pid[r]) * ld_out + n0 + col;
+      if (vec16 && n0 + col + 7 < N_work) {
+        st_cs_u4(reinterpret_cast<uint4*>(dst), *reinterpret_cast<const uint4*>(&sm_out[r][col]));
+      } else {
+        const int rem = min(8, N_work - (n0 + col));
+        for (int j = 0; j < rem; ++j) dst[j] = sm_out[r][col + j];
+      }
+    }
+  };
 
   if (!live || slices <= 0) {
 #pragma unroll 1
@@ -364,6 +401,12 @@ __global__ void __launch_bounds__(kThreads, 1)
       mbar_wait(&sm.full[st], (uint32_t(kt) / kStages) & 1u);
       __syncwarp();
       if (lane == 0) mbar_arrive(&sm.empty[st]);
+    }
+    if constexpr (OUT16) {
+      // Participate in consumer barriers so all 8 warps safely reuse smem_raw and cooperatively stream rows.
+      asm volatile("bar.sync 1, 256;" ::: "memory");
+      asm volatile("bar.sync 1, 256;" ::: "memory");
+      drain_out16();
     }
     return;
   }
@@ -430,10 +473,44 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
   };
   with_slices<4>(slices, consume);
-  const float rs = RS ? RS[we] : 1.f;
+
+  const float rs = sm.g_rs_val;
+  if constexpr (OUT16) {
+    // Stage rounded binary16 outputs into the freed K-loop shared memory so each warp streams 512 B/row coalesced.
+    asm volatile("bar.sync 1, 256;" ::: "memory");
+    __half (*sm_out)[kOut16PadCols] = reinterpret_cast<__half (*)[kOut16PadCols]>(smem_raw);
+    auto clamp_f16 = [](float x) { return isfinite(x) ? fminf(fmaxf(x, -65504.f), 65504.f) : x; };
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      if (mi >= slices) break;
+#pragma unroll
+      for (int hr = 0; hr < 2; ++hr) {
+        const int r = m_base + mi * 16 + g + 8 * hr;
+        if (r >= nb) continue;
+        const float ar = Ar[sm.row[r]];
+#pragma unroll
+        for (int i = 0; i < kNT; ++i) {
+          const int lc = w0 + 8 * i + 2 * t4;
+          const int col0 = n0 + lc;
+          if (col0 >= N_work) continue;
+          const float v0 = acc[mi][i][2 * hr] * rs * ar;
+          if (col0 + 1 < N_work) {
+            const float v1 = acc[mi][i][2 * hr + 1] * rs * ar;
+            *reinterpret_cast<__half2*>(&sm_out[r][lc]) = __floats2half2_rn(clamp_f16(v0), clamp_f16(v1));
+          } else {
+            sm_out[r][lc] = __float2half_rn(clamp_f16(v0));
+          }
+        }
+      }
+    }
+    asm volatile("bar.sync 1, 256;" ::: "memory");
+    drain_out16();
+    return;
+  }
+
   float rs_u = rs;  // the up half's expert scale
-  if constexpr (SEP_UP) rs_u = sm.g_rs_up ? sm.g_rs_up[we] : 1.f;
-  const bool out_f2 = !OUT16 && ((ld_out & 1) == 0) && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0);
+  if constexpr (SEP_UP) rs_u = sm.g_rs_up_val;
+  const bool out_f2 = ((ld_out & 1) == 0) && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0);
 #pragma unroll
   for (int mi = 0; mi < 4; ++mi) {
     if (mi >= slices) break;
@@ -441,9 +518,8 @@ __global__ void __launch_bounds__(kThreads, 1)
     for (int hr = 0; hr < 2; ++hr) {
       const int r = m_base + mi * 16 + g + 8 * hr;
       if (r >= nb) continue;
-      const float ar = Ar[a_row(r)];
+      const float ar = Ar[sm.row[r]];
       float* o = out + size_t(sm.pid[r]) * ld_out;
-      __half* o16 = reinterpret_cast<__half*>(out) + size_t(sm.pid[r]) * ld_out;
       constexpr int kOutCols = PAIRED ? (kNT / 2) : kNT;
 #pragma unroll
       for (int i = 0; i < kOutCols; ++i) {
@@ -455,10 +531,14 @@ __global__ void __launch_bounds__(kThreads, 1)
         if constexpr (PAIRED) {
           const float u0 = acc[mi][i + kOutCols][2 * hr] * rs_u * ar;
           const float u1 = has1 ? (acc[mi][i + kOutCols][2 * hr + 1] * rs_u * ar) : 0.f;
-          if (fuse) {
-            const float a0 = moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, v0, u0, e, col0, I_or_H);
+          if constexpr (FUSE) {
+            auto act_of = [&](float gv, float uv, int c) {
+              if constexpr (MACT) return moe_act_val(mact, gv, uv, e, c, I_or_H);
+              else return situ_val(gv, uv, situ_beta, situ_linear_beta);
+            };
+            const float a0 = act_of(v0, u0, col0);
             if (has1) {
-              const float a1 = moe_act_of<MACT>(mact, situ_beta, situ_linear_beta, v1, u1, e, col0 + 1, I_or_H);
+              const float a1 = act_of(v1, u1, col0 + 1);
               if (out_f2) *reinterpret_cast<float2*>(o + col0) = make_float2(a0, a1);
               else {
                 o[col0] = a0;
@@ -479,13 +559,6 @@ __global__ void __launch_bounds__(kThreads, 1)
                 o[col0 + 1 + I_or_H] = u1;
               }
             }
-          }
-        } else if constexpr (OUT16) {
-          auto clamp_f16 = [](float x) { return isfinite(x) ? fminf(fmaxf(x, -65504.f), 65504.f) : x; };
-          if (has1) {
-            *reinterpret_cast<__half2*>(o16 + col0) = __floats2half2_rn(clamp_f16(v0), clamp_f16(v1));
-          } else {
-            o16[col0] = __float2half_rn(clamp_f16(v0));
           }
         } else {
           if (has1 && out_f2) {
@@ -740,29 +813,33 @@ __global__ void __launch_bounds__(THREADS)
 }
 
 template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false, bool GROUPED = false,
-          int M_ROWS = kMoeA4Rows, bool SEP_UP = false>
+          int M_ROWS = kMoeA4Rows, bool SEP_UP = false, bool FUSE = PAIRED>
 bool prepare_one() {
   cudaFuncAttributes a{};
   const bool image =
-      cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED, M_ROWS, SEP_UP>) == cudaSuccess;
+      cudaFuncGetAttributes(&a, k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED, M_ROWS, SEP_UP, FUSE>) ==
+      cudaSuccess;
   cudaGetLastError();
-  return image && cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED, M_ROWS, SEP_UP>,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                       int(sizeof(Smem<TERMS, M_ROWS>))) == cudaSuccess;
+  return image &&
+         cudaFuncSetAttribute(k_moe_w4a4_tiles<TERMS, PAIRED, OUT16, MACT, GROUPED, M_ROWS, SEP_UP, FUSE>,
+                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+                              int(sizeof(Smem<TERMS, M_ROWS>))) == cudaSuccess;
 }
 
 template <int TERMS, int M_ROWS>
 bool prepare_all_rows() {
-  return prepare_one<TERMS, true, false, false, false, M_ROWS>() &&
-         prepare_one<TERMS, false, false, false, false, M_ROWS>() &&
-         prepare_one<TERMS, false, true, false, false, M_ROWS>() &&
-         prepare_one<TERMS, true, false, true, false, M_ROWS>() &&
-         prepare_one<TERMS, true, false, false, true, M_ROWS>() &&
-         prepare_one<TERMS, false, false, false, true, M_ROWS>() &&
-         prepare_one<TERMS, false, true, false, true, M_ROWS>() &&
-         prepare_one<TERMS, true, false, true, true, M_ROWS>() &&
-         prepare_one<TERMS, true, false, false, true, M_ROWS, true>() &&
-         prepare_one<TERMS, true, false, true, true, M_ROWS, true>();
+  return prepare_one<TERMS, true, false, false, false, M_ROWS, false, true>() &&
+         prepare_one<TERMS, true, false, false, false, M_ROWS, false, false>() &&
+         prepare_one<TERMS, false, false, false, false, M_ROWS, false, false>() &&
+         prepare_one<TERMS, false, true, false, false, M_ROWS, false, false>() &&
+         prepare_one<TERMS, true, false, true, false, M_ROWS, false, true>() &&
+         prepare_one<TERMS, true, false, false, true, M_ROWS, false, true>() &&
+         prepare_one<TERMS, true, false, false, true, M_ROWS, false, false>() &&
+         prepare_one<TERMS, false, false, false, true, M_ROWS, false, false>() &&
+         prepare_one<TERMS, false, true, false, true, M_ROWS, false, false>() &&
+         prepare_one<TERMS, true, false, true, true, M_ROWS, false, true>() &&
+         prepare_one<TERMS, true, false, false, true, M_ROWS, true, true>() &&
+         prepare_one<TERMS, true, false, true, true, M_ROWS, true, true>();
 }
 
 // mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta) where the fused one is not gpt-oss's
@@ -778,24 +855,34 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   const ExpertGroupTable tbl = gt ? *gt : ExpertGroupTable{};
   const ExpertGroupTable tbl_up = gt_up ? *gt_up : ExpertGroupTable{};
-  auto go = [&](auto kernel) {
-    launch_dependent_smem(kernel, grid, dim3(kThreads), smem, L, q, s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K,
-                          sc->tasks, sc->n_tasks, sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out,
-                          int(fuse), mact, tbl, tbl_up);
+  auto go = [&](auto p_tag, auto o16_tag, auto ma_tag, auto g_tag, auto su_tag, auto f_tag) {
+    constexpr bool P = decltype(p_tag)::value;
+    constexpr bool O16 = decltype(o16_tag)::value;
+    constexpr bool MA = decltype(ma_tag)::value;
+    constexpr bool G = decltype(g_tag)::value;
+    constexpr bool SU = decltype(su_tag)::value;
+    constexpr bool F = decltype(f_tag)::value;
+    launch_dependent_smem(k_moe_w4a4_tiles<TERMS, P, O16, MA, G, M_ROWS, SU, F>, grid, dim3(kThreads), smem, L, q, s,
+                          inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, sc->pairs,
+                          is_down ? 1 : top_k, beta, lbeta, out, ld_out, opt_arg<MA>(mact), opt_arg<G>(tbl),
+                          opt_arg<SU>(tbl_up));
   };
   auto dispatch = [&](auto grp) {
-    constexpr bool G = grp.value;
+    constexpr bool G = decltype(grp)::value;
+    constexpr std::false_type F0{};
+    constexpr std::true_type T1{};
     if constexpr (G) {
-      if (tbl_up.group_base) {  // separately stored up (moe_w4a4_grouped checked: paired)
-        if (fuse && !moe_act_base(mact)) go(k_moe_w4a4_tiles<TERMS, true, false, true, true, M_ROWS, true>);
-        else go(k_moe_w4a4_tiles<TERMS, true, false, false, true, M_ROWS, true>);
+      if (tbl_up.group_base) {  // separately stored up (moe_w4a4_grouped checked: paired && fuse)
+        if (!moe_act_base(mact)) go(T1, F0, T1, T1, T1, T1);
+        else go(T1, F0, F0, T1, T1, T1);
         return;
       }
     }
-    if (paired && fuse && !moe_act_base(mact)) go(k_moe_w4a4_tiles<TERMS, true, false, true, G, M_ROWS>);
-    else if (paired) go(k_moe_w4a4_tiles<TERMS, true, false, false, G, M_ROWS>);
-    else if (out16) go(k_moe_w4a4_tiles<TERMS, false, true, false, G, M_ROWS>);
-    else go(k_moe_w4a4_tiles<TERMS, false, false, false, G, M_ROWS>);
+    if (paired && fuse && !moe_act_base(mact)) go(T1, F0, T1, grp, F0, T1);
+    else if (paired && fuse) go(T1, F0, F0, grp, F0, T1);
+    else if (paired) go(T1, F0, F0, grp, F0, F0);
+    else if (out16) go(F0, T1, F0, grp, F0, F0);
+    else go(F0, F0, F0, grp, F0, F0);
   };
   if (tbl.group_base) dispatch(std::true_type{});
   else dispatch(std::false_type{});
@@ -899,10 +986,10 @@ void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_ro
                       int tile_rows, const ExpertGroupTable* gt_up) {
   if (!gt.group_base || gt.group_experts <= 0)
     throw std::logic_error("moe_w4a4_grouped: missing ExpertGroupTable");
-  if (gt_up && (!paired || is_down || !gt_up->group_base || gt_up->group_experts != gt.group_experts ||
+  if (gt_up && (!paired || !fuse || is_down || !gt_up->group_base || gt_up->group_experts != gt.group_experts ||
                 W.N != I_or_H))
-    throw std::logic_error("moe_w4a4_grouped: gt_up requires paired gate|up rows, a matching ExpertGroupTable and "
-                           "N == I");
+    throw std::logic_error("moe_w4a4_grouped: gt_up requires fused paired gate|up rows, a matching ExpertGroupTable "
+                           "and N == I");
   const size_t codes = size_t(kMoeA4Terms) * a_rows * (K / 2), scales = size_t(kMoeA4Terms) * a_rows * (K / 16);
   const uint8_t* s = planes + (codes + 255) / 256 * 256;
   const float* inv = reinterpret_cast<const float*>(s + (scales + 255) / 256 * 256);
