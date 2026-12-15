@@ -451,6 +451,172 @@ void test_sample() {
                 c.top_p, c.top_k, worst);
     g_fail += !okd;
   }
+
+  // Multi-CTA sampling across all partition tiers (V=16384/20001/32768/248320), including odd V (4-byte-aligned
+  // cz/ci), wide pure-top_p tails (kSampleSplitTopP), massive rank-k ties (>256 survivors), pathological overflow
+  // (b_cut == 0 signed zeros and b_cut > 0), mask fallback, Gate 4 row-count invariance (1 vs 4 vs 16 rows),
+  // sample_rows parity, and a single CUDA graph serving both greedy and every sampled mode.
+  {
+    const int VL = 248320, RL = 16;
+    const int chunksL = (VL + 4095) / 4096;
+    Vec big(size_t(RL) * VL);
+    for (int r = 0; r < RL; ++r) {
+      double* row = &big[size_t(r) * VL];
+      for (int v = 0; v < VL; ++v) {
+        const uint64_t h = ops::mix64(uint64_t(r) * 1000003ULL + uint64_t(v) * 2654435761ULL + 17ULL);
+        const float u = float(h >> 40) * (1.f / 16777216.f);
+        row[v] = double(float(-8.f + 16.f * u));
+      }
+      // Row 0..13: peaked LLM logits (chat + peaked top_p + wide-tail top_p at T=1).
+      // Row 14: 500 tokens tied exactly at rank 20 (exercises n_surv > 256 + block_radix_kth + block_radix_top_p).
+      // Row 15: all 248320 tokens tied at alternating -0.0 / +0.0 (exercises kSampleOverflow b_cut == 0).
+      if (r < 14) {
+        for (int j = 0; j < 64; ++j) {
+          const int idx = int((uint64_t(r) * 131 + uint64_t(j) * 3877 + 17) % uint64_t(VL));
+          row[idx] = double(float(18.f - 0.12f * float(j)));
+        }
+      } else if (r == 14) {
+        for (int j = 0; j < 19; ++j) row[size_t(j * 997 + 3)] = double(float(20.f - 0.1f * float(j)));
+        for (int j = 0; j < 500; ++j) row[size_t(j * 401 + 5)] = 15.0;
+      } else {
+        for (int v = 0; v < VL; ++v) row[v] = (v & 1) ? -0.0 : 0.0;
+      }
+    }
+    float* d_big = up(big);
+    float* d_czL = dev<float>(size_t(RL) * VL);
+    int* d_ciL = dev<int>(size_t(RL) * VL);
+    float* d_svL = dev<float>(size_t(RL) * chunksL);
+    int* d_siL = dev<int>(size_t(RL) * chunksL);
+    int* d_outL = dev<int>(RL);
+    int* d_out1 = dev<int>(RL);
+    int* d_outS = dev<int>(RL);
+    const Cfg large_cfgs[] = {
+        {0.f, 1.f, 0},     // greedy
+        {1.f, 0.95f, 20},  // chat (kSampleCompact + SMEM sort / massive-tie radix / overflow b_cut=0)
+        {1.f, 0.95f, 0},   // pure top_p wide tail (kSampleSplitTopP)
+        {0.5f, 0.9f, 0},   // pure top_p peaked (kSampleCompact with need_mass)
+        {1.f, 1.f, 0},     // pure temp (kSampleDirect)
+        {0.7f, 1.f, 40},   // pure top_k
+    };
+    int mismL = 0, totalL = 0, row_inv_bad = 0, sample_rows_bad = 0;
+    for (const auto& c : large_cfgs) {
+      DevGen* G = gen_params(c.T, c.top_p, c.top_k, 424242ULL);
+      choose_rows(d_big, VL, VL, RL, P, 1, G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, 0);
+      const auto got_all = down_i(d_outL, RL);
+      if (c.T > 0.f) {
+        sample_rows(d_big, VL, VL, RL, P, 1, G, nullptr, d_czL, d_ciL, d_outS, 0);
+        const auto got_sr = down_i(d_outS, RL);
+        for (int r = 0; r < RL; ++r) sample_rows_bad += got_sr[size_t(r)] != got_all[size_t(r)];
+      }
+      // Gate 4 row independence: 1-row calls and 4-row chunks must match 16-row call bit for bit.
+      for (int r = 0; r < RL; ++r) {
+        choose_rows(d_big + size_t(r) * VL, VL, VL, 1, P, 1 + r, G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_out1 + r, 0);
+      }
+      const auto got_1 = down_i(d_out1, RL);
+      for (int r = 0; r < RL; ++r) row_inv_bad += got_1[size_t(r)] != got_all[size_t(r)];
+      for (int a = 0; a < RL; a += 4) {
+        choose_rows(d_big + size_t(a) * VL, VL, VL, 4, P, 1 + a, G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_out1 + a, 0);
+      }
+      const auto got_4 = down_i(d_out1, RL);
+      for (int r = 0; r < RL; ++r) row_inv_bad += got_4[size_t(r)] != got_all[size_t(r)];
+
+      flyx_gen_params g{};
+      g.temperature = c.T;
+      g.top_p = c.top_p;
+      g.top_k = c.top_k;
+      g.seed = 424242ULL;
+      for (int r = 0; r < RL; ++r, ++totalL)
+        mismL += got_all[size_t(r)] != ops::sample_token(&big[size_t(r) * VL], VL, g, 101 + r);
+      CK(cudaFree(G));
+    }
+    // Single captured CUDA graph serving greedy + every sampled config on V=248320.
+    int graph_bad = 0;
+    {
+      cudaStream_t st = nullptr;
+      CK(cudaStreamCreate(&st));
+      DevGen* d_G = dev<DevGen>(1);
+      cudaGraph_t graph = nullptr;
+      cudaGraphExec_t exec = nullptr;
+      CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+      choose_rows(d_big, VL, VL, 4, P, 1, d_G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_outL, st);
+      CK(cudaStreamEndCapture(st, &graph));
+      CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+      CK(cudaGraphDestroy(graph));
+      for (const auto& c : large_cfgs) {
+        DevGen hg{};
+        hg.temperature = c.T;
+        hg.top_p = c.top_p;
+        hg.top_k = c.top_k;
+        hg.seed = 998877ULL;
+        CK(cudaMemcpyAsync(d_G, &hg, sizeof(hg), cudaMemcpyHostToDevice, st));
+        CK(cudaGraphLaunch(exec, st));
+        CK(cudaStreamSynchronize(st));
+        const auto got_g = down_i(d_outL, 4);
+        choose_rows(d_big, VL, VL, 4, P, 1, d_G, nullptr, d_czL, d_ciL, d_svL, d_siL, d_out1, 0);
+        const auto got_e = down_i(d_out1, 4);
+        for (int r = 0; r < 4; ++r) graph_bad += got_g[size_t(r)] != got_e[size_t(r)];
+      }
+      CK(cudaGraphExecDestroy(exec));
+      CK(cudaStreamDestroy(st));
+      CK(cudaFree(d_G));
+    }
+    // Odd V (20001, 4-byte-aligned row offsets), tier boundary V=16384 and V=32768, non-zero-bin overflow
+    // (10 tokens at 0, rest tied at -1), and kSampleEmpty (-inf row) + mask fallback.
+    int edge_bad = 0;
+    for (int Ve : {16384, 20001, 32768}) {
+      const int nr = 3;
+      const int ch = (Ve + 4095) / 4096;
+      Vec le(size_t(nr) * Ve, -1.0);
+      // Row 0: 10 tokens at 0.0, all others tied at -1.0 -> exercises kSampleOverflow with b_cut > 0.
+      for (int j = 0; j < 10; ++j) le[size_t(j * 97 + 1)] = 0.0;
+      // Row 1: peaked random logits on odd/tier V -> exercises 4-byte-aligned uint64 mass histograms.
+      for (int v = 0; v < Ve; ++v) {
+        const uint64_t h = ops::mix64(uint64_t(v) * 11400714819323198485ULL + uint64_t(Ve));
+        le[size_t(Ve) + v] = double(float(-8.f + 16.f * float(h >> 40) * (1.f / 16777216.f)));
+      }
+      for (int j = 0; j < 32; ++j) le[size_t(Ve) + (j * 521 + 11) % Ve] = double(float(16.f - 0.2f * float(j)));
+      // Row 2: all -inf -> exercises kSampleEmpty (returns 0).
+      for (int v = 0; v < Ve; ++v) le[size_t(2 * Ve) + v] = -INFINITY;
+
+      float* d_le = up(le);
+      float* d_cze = dev<float>(size_t(nr) * Ve);
+      int* d_cie = dev<int>(size_t(nr) * Ve);
+      float* d_sve = dev<float>(size_t(nr) * ch);
+      int* d_sie = dev<int>(size_t(nr) * ch);
+      int* d_oe = dev<int>(nr);
+      for (const Cfg& c : {Cfg{1.f, 0.95f, 20}, Cfg{1.f, 0.95f, 0}, Cfg{1.f, 1.f, 0}}) {
+        DevGen* G = gen_params(c.T, c.top_p, c.top_k, 777111ULL);
+        choose_rows(d_le, Ve, Ve, nr, P, 1, G, nullptr, d_cze, d_cie, d_sve, d_sie, d_oe, 0);
+        const auto got_e = down_i(d_oe, nr);
+        flyx_gen_params g{};
+        g.temperature = c.T;
+        g.top_p = c.top_p;
+        g.top_k = c.top_k;
+        g.seed = 777111ULL;
+        for (int r = 0; r < 2; ++r) edge_bad += got_e[size_t(r)] != ops::sample_token(&le[size_t(r) * Ve], Ve, g, 101 + r);
+        edge_bad += got_e[2] != 0;
+        CK(cudaFree(G));
+      }
+      CK(cudaFree(d_le));
+      CK(cudaFree(d_cze));
+      CK(cudaFree(d_cie));
+      CK(cudaFree(d_sve));
+      CK(cudaFree(d_sie));
+      CK(cudaFree(d_oe));
+    }
+    const bool okL = mismL * 50 <= totalL && row_inv_bad == 0 && sample_rows_bad == 0 && graph_bad == 0 && edge_bad == 0;
+    std::printf("  %-4s multi-CTA V=%d (%d/%d ref diff, %d row-inv, %d sample_rows, %d graph, %d tier/overflow/empty)\n",
+                okL ? "ok" : "FAIL", VL, mismL, totalL, row_inv_bad, sample_rows_bad, graph_bad, edge_bad);
+    g_fail += !okL;
+    CK(cudaFree(d_big));
+    CK(cudaFree(d_czL));
+    CK(cudaFree(d_ciL));
+    CK(cudaFree(d_svL));
+    CK(cudaFree(d_siL));
+    CK(cudaFree(d_outL));
+    CK(cudaFree(d_out1));
+    CK(cudaFree(d_outS));
+  }
 }
 
 void test_select() {

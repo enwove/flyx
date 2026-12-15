@@ -77,25 +77,34 @@ __global__ void k_argmax_final(const float* pv, const int* pi, int chunks, int* 
 
 // ---- sampling (ops/sampling/sampling.h) -------------------------------------------------------------
 constexpr int kSampleThreads = 1024;
+constexpr int kSamplePartThreads = 256;
+constexpr int kSampleBins = 256;
+// Per-row scratch layout in cz/ci:
+//   [0..63]     part_max (Kernel 1 -> 2,3), then scalar metadata Z[0]=m, Z_u32[2..5]=masses, I[0..3]
+//   [4..68]     I[4..4+parts]: exclusive per-part compaction offsets (Kernel 3 -> 4)
+//   [128..191]  per-part Gumbel-max (best, id) for kSampleDirect / kSampleSplitTopP (disjoint from [0..68])
+//   [192..V)    per-part histograms (Kernel 2 -> 3) and compacted survivors (Kernel 4 -> 5)
+constexpr int kSampleMetaOff = 192;
+constexpr int kSamplePartBestOff = 128;
+constexpr int kSampleMultiMinV = 16384;
+// Exact power-of-two fixed-point scale (2^40) for deterministic order-independent exp(z) mass sums:
+// supports vocabularies up to 16M tokens at z = 0 without uint64_t overflow and keeps 16 bits past float32.
+constexpr float kSampleMassScale = 1099511627776.0f;
 
+enum SampleMode : int {
+  kSampleDirect = 0,     // top_k <= 0 && top_p >= 1.f: per-part Gumbel-max already computed in k_sample_hist
+  kSampleEmpty = 1,      // no candidate with z > kSampleZMin
+  kSampleCompact = 2,    // coarse-bin survivors (bins 0..b_cut) fit in [kSampleMetaOff, V)
+  kSampleSplitTopP = 3,  // top_k <= 0 && top_p < 1.f with wide tail: bins < b_cut Gumbel-maxed in parallel, only b_cut compacted
+  kSampleOverflow = 4,   // pathological: compacted set > V - kSampleMetaOff, handled in k_sample_final
+};
 
-__device__ int block_sum_int(int v) {
-  __shared__ int sh[32];
-  __shared__ int res;
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  __syncthreads();
-  if (lane == 0) sh[warp] = v;
-  __syncthreads();
-  if (warp == 0) {
-    int t = lane < int(blockDim.x >> 5) ? sh[lane] : 0;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
-    if (lane == 0) res = t;
-  }
-  __syncthreads();
-  return res;
+inline int sample_parts_for(int V) {
+  // Depends only on V (never on rows, preserving Gate 4 row independence).
+  // Guarantees kSampleMetaOff + parts * kSampleBins * 2 <= V so uint64_t mass histograms fit in cz.
+  if (V >= 65536) return 64;
+  if (V >= 32768) return 32;
+  return 16;
 }
 
 // Exclusive prefix sum of one int per thread, in thread order.  *total = sum.
@@ -128,12 +137,190 @@ __device__ int block_excl_scan(int v, int* total) {
   return sh[warp] + incl - v;
 }
 
+__device__ int block_incl_scan_int(int v) {
+  __shared__ int sh[32];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = int(blockDim.x >> 5);
+  int incl = v;
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const int n = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= o) incl += n;
+  }
+  __syncthreads();
+  if (lane == 31) sh[warp] = incl;
+  __syncthreads();
+  if (warp == 0) {
+    const int w = lane < nw ? sh[lane] : 0;
+    int wi = w;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int n = __shfl_up_sync(0xffffffffu, wi, o);
+      if (lane >= o) wi += n;
+    }
+    sh[lane] = wi - w;
+  }
+  __syncthreads();
+  return sh[warp] + incl;
+}
+
+__device__ uint64_t block_incl_scan_u64(uint64_t v) {
+  __shared__ unsigned long long sh[32];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = int(blockDim.x >> 5);
+  unsigned long long incl = static_cast<unsigned long long>(v);
+#pragma unroll
+  for (int o = 1; o < 32; o <<= 1) {
+    const unsigned long long n = __shfl_up_sync(0xffffffffu, incl, o);
+    if (lane >= o) incl += n;
+  }
+  __syncthreads();
+  if (lane == 31) sh[warp] = incl;
+  __syncthreads();
+  if (warp == 0) {
+    const unsigned long long w = lane < nw ? sh[lane] : 0ULL;
+    unsigned long long wi = w;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const unsigned long long n = __shfl_up_sync(0xffffffffu, wi, o);
+      if (lane >= o) wi += n;
+    }
+    sh[lane] = wi - w;
+  }
+  __syncthreads();
+  return static_cast<uint64_t>(sh[warp] + incl);
+}
+
+__device__ uint64_t block_sum_u64(uint64_t v) {
+  __shared__ unsigned long long sh[32];
+  __shared__ unsigned long long res;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = int(blockDim.x >> 5);
+  unsigned long long acc = static_cast<unsigned long long>(v);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+  __syncthreads();
+  if (lane == 0) sh[warp] = acc;
+  __syncthreads();
+  if (warp == 0) {
+    unsigned long long t = lane < nw ? sh[lane] : 0ULL;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) t += __shfl_xor_sync(0xffffffffu, t, o);
+    if (lane == 0) res = t;
+  }
+  __syncthreads();
+  return static_cast<uint64_t>(res);
+}
+
+__device__ int block_min_int(int v) {
+  __shared__ int sh[32];
+  __shared__ int res;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = int(blockDim.x >> 5);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = min(v, __shfl_xor_sync(0xffffffffu, v, o));
+  __syncthreads();
+  if (lane == 0) sh[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    int t = lane < nw ? sh[lane] : INT32_MAX;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) t = min(t, __shfl_xor_sync(0xffffffffu, t, o));
+    if (lane == 0) res = t;
+  }
+  __syncthreads();
+  return res;
+}
+
 __device__ __forceinline__ uint32_t zkey(float z) { return ops::float_key(__float_as_uint(z)); }
 
 // Keep a precomputed reciprocal on ordinary rows. Subnormal temperatures can have an infinite reciprocal,
 // even when the centered logit is zero or just one temperature below the maximum.
 __device__ __forceinline__ float scaled_logit(float delta, float temperature, float inverse) {
   return isinf(inverse) ? __fdiv_rn(delta, temperature) : delta * inverse;
+}
+
+// Explicit non-contracted rounding so k_sample_hist and k_sample_collect classify every element identically.
+__device__ __forceinline__ float scaled_logit_diff(float l, float m, float temperature, float inverse) {
+  const float delta = __fsub_rn(l, m);
+  return isinf(inverse) ? __fdiv_rn(delta, temperature) : __fmul_rn(delta, inverse);
+}
+
+// Non-increasing map from z in (kSampleZMin, 0] to [0, kSampleBins - 1]:
+// zkey(a) >= zkey(b) ==> sample_bin(a) <= sample_bin(b); both signs of zero map to bin 0.
+__device__ __forceinline__ int sample_bin(float z) {
+  if (z >= 0.f) return 0;
+  const float az = -z;
+  if (az < 0.25f) return 1 + int(__fmul_rn(az, 64.f));
+  if (az < 4.0f) return 17 + int(__fmul_rn(__fsub_rn(az, 0.25f), 32.f));
+  const int b = 137 + int(__fmul_rn(__fsub_rn(az, 4.0f), 118.f / 26.f));
+  return b < kSampleBins ? b : (kSampleBins - 1);
+}
+
+__device__ __forceinline__ uint64_t mass_q(float z) {
+  const float e = fminf(__expf(z), 1.f);
+  return static_cast<uint64_t>(__float2ull_rn(__fmul_rn(e, kSampleMassScale)));
+}
+
+// Warp-aggregated 64-bit shared-memory atomicAdd: collapses same-bin collisions within a warp into one atomic.
+__device__ __forceinline__ void atomic_add_u64_agg(unsigned long long* arr, int bin, uint64_t val) {
+  const unsigned active = __activemask();
+  const unsigned peers = __match_any_sync(active, bin);
+  const int lane = threadIdx.x & 31;
+  if (peers == (1u << lane)) {
+    atomicAdd(&arr[bin], static_cast<unsigned long long>(val));
+    return;
+  }
+  unsigned long long sum = static_cast<unsigned long long>(val);
+  if (peers == 0xffffffffu) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) atomicAdd(&arr[bin], sum);
+    return;
+  }
+  const int leader = __ffs(peers) - 1;
+  unsigned rest = peers & ~(1u << leader);
+  while (rest) {
+    const int p = __ffs(rest) - 1;
+    const unsigned long long pv = __shfl_sync(peers, sum, p);
+    if (lane == leader) sum += pv;
+    rest &= rest - 1;
+  }
+  if (lane == leader) atomicAdd(&arr[bin], sum);
+}
+
+__device__ uint32_t block_min_u32(uint32_t v) {
+  __shared__ uint32_t sh[32];
+  __shared__ uint32_t res;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = int(blockDim.x >> 5);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = min(v, __shfl_xor_sync(0xffffffffu, v, o));
+  __syncthreads();
+  if (lane == 0) sh[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    uint32_t t = lane < nw ? sh[lane] : 0xFFFFFFFFu;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) t = min(t, __shfl_xor_sync(0xffffffffu, t, o));
+    if (lane == 0) res = t;
+  }
+  __syncthreads();
+  return res;
+}
+
+__device__ uint32_t block_max_u32(uint32_t v) {
+  __shared__ uint32_t sh[32];
+  __shared__ uint32_t res;
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = int(blockDim.x >> 5);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = max(v, __shfl_xor_sync(0xffffffffu, v, o));
+  __syncthreads();
+  if (lane == 0) sh[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    uint32_t t = lane < nw ? sh[lane] : 0u;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) t = max(t, __shfl_xor_sync(0xffffffffu, t, o));
+    if (lane == 0) res = t;
+  }
+  __syncthreads();
+  return res;
 }
 
 // The block's best (score, index) pair: larger score, lower index on ties; every thread gets it.
@@ -174,99 +361,623 @@ __device__ void block_best(float* best, int* bi) {
   *bi = ri;
 }
 
-// One block per row.  Deterministic: every sum runs in a fixed order, so the
-// same logits and parameters always give the same token.
-__global__ void __launch_bounds__(kSampleThreads) k_sample(const float* logits, int ld, int V, const DevParams* P,
-                                                           int base_add, const DevGen* G, const uint32_t* mask,
-                                                           float* cz, int* ci, int* out, const TreeRows* tree,
-                                                           int tree_from) {
+// Four-pass 8-bit radix top-p threshold search over Z[0..n) with zkey(Z[i]) >= min_key.
+// Returns the largest uint32_t key x >= min_key whose exact integer mass_q sum (plus init_above) reaches
+// top_p * total_q. Skips leading bytes shared by all active elements to avoid single-bin atomic contention.
+__device__ uint32_t block_radix_top_p(const float* Z, int n, uint32_t min_key, uint64_t total_q, float top_p,
+                                      unsigned long long* hist, uint64_t init_above = 0ULL) {
+  __shared__ int s_digit;
+  __shared__ uint64_t s_above;
+  const int tid = threadIdx.x;
+  const double target = fmax(double(top_p) * double(total_q), 1.0);
+  uint32_t lo_k = 0xFFFFFFFFu, hi_k = 0u;
+  for (int i = tid; i < n; i += blockDim.x) {
+    const uint32_t ky = zkey(Z[i]);
+    if (ky >= min_key) {
+      lo_k = min(lo_k, ky);
+      hi_k = max(hi_k, ky);
+    }
+  }
+  lo_k = block_min_u32(lo_k);
+  hi_k = block_max_u32(hi_k);
+  if (lo_k > hi_k) return min_key;
+  if (lo_k == hi_k) return lo_k > min_key ? lo_k : min_key;
+
+  uint32_t prefix = 0u, mask = 0u;
+  if (tid == 0) s_above = init_above;
+  __syncthreads();
+  for (int shift = 24; shift >= 0; shift -= 8) {
+    const uint32_t byte_mask = 255u << shift;
+    if ((lo_k & byte_mask) == (hi_k & byte_mask) && (lo_k & mask) == prefix && (hi_k & mask) == prefix) {
+      prefix |= lo_k & byte_mask;
+      mask |= byte_mask;
+      continue;
+    }
+    if (tid < 256) hist[tid] = 0ULL;
+    __syncthreads();
+    for (int i = tid; i < n; i += blockDim.x) {
+      const float z = Z[i];
+      const uint32_t ky = zkey(z);
+      if (ky >= min_key && (ky & mask) == prefix)
+        atomic_add_u64_agg(hist, int((ky >> shift) & 255u), mass_q(z));
+    }
+    __syncthreads();
+    if (tid == 0) {
+      uint64_t above = s_above;
+      int chosen = 0;
+      for (int d = 255; d >= 0; --d) {
+        const uint64_t next = above + static_cast<uint64_t>(hist[d]);
+        if (double(next) >= target) {
+          chosen = d;
+          break;
+        }
+        above = next;
+      }
+      s_digit = chosen;
+      s_above = above;
+    }
+    __syncthreads();
+    prefix |= uint32_t(s_digit) << shift;
+    mask |= byte_mask;
+  }
+  return prefix > min_key ? prefix : min_key;
+}
+
+__device__ void sample_mask_fallback(const float* L, int V, float T, float invT, const DevGen* G, int64_t pos,
+                                     const uint32_t* mk, float* best, int* bi) {
+  const int tid = threadIdx.x;
+  float allowed_max = -INFINITY;
+  for (int v = tid; v < V; v += blockDim.x)
+    if (ops::allowed(mk, v)) allowed_max = fmaxf(allowed_max, L[v]);
+  allowed_max = block_max(allowed_max);
+  float b = -INFINITY;
+  int idx = INT32_MAX;
+  for (int v = tid; v < V; v += blockDim.x) {
+    if (!ops::allowed(mk, v)) continue;
+    const float u = ops::sample_uniform(G->seed, pos, v);
+    const float s = scaled_logit_diff(L[v], allowed_max, T, invT) - __logf(-__logf(u));
+    if (s > b || (s == b && v < idx)) {
+      b = s;
+      idx = v;
+    }
+  }
+  block_best(&b, &idx);
+  *best = b;
+  *bi = idx;
+}
+
+// Single-block sampling for small vocabularies (V < kSampleMultiMinV): 4-pass radix top-k / top-p instead of
+// 64 binary-search passes.
+__global__ void __launch_bounds__(kSamplePartThreads) k_sample_small(const float* logits, int ld, int V,
+                                                                     const DevParams* P, int base_add, const DevGen* G,
+                                                                     const uint32_t* mask, float* cz, int* ci, int* out,
+                                                                     const TreeRows* tree, int tree_from) {
   pdl_trigger();
   const float T = G->temperature;
   if (!(T > 0.f)) return;
+  __shared__ unsigned long long sh_hist[256];
   const int r = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
-  const uint32_t* mk = (G->mask && r == 0) ? mask : nullptr;  // filters first, then the mask
+  const uint32_t* mk = (G->mask && r == 0) ? mask : nullptr;
   const float* L = logits + size_t(r) * ld;
   float m = -INFINITY;
   for (int v = tid; v < V; v += nt) m = fmaxf(m, L[v]);
   m = block_max(m);
   const float invT = 1.f / T;
-  int cnt = 0;
-  for (int v = tid; v < V; v += nt) cnt += (scaled_logit(L[v] - m, T, invT) > ops::kSampleZMin) ? 1 : 0;
-  int nc = 0;
-  int off = block_excl_scan(cnt, &nc);
-  float* Z = cz + size_t(r) * V;
-  int* I = ci + size_t(r) * V;
-  for (int v = tid; v < V; v += nt) {
-    const float z = scaled_logit(L[v] - m, T, invT);
-    if (z > ops::kSampleZMin) {
-      Z[off] = z;
-      I[off] = v;
-      ++off;
-    }
-  }
-  __syncthreads();
-  uint32_t thr = 0;  // keep candidates with zkey(z) >= thr
-  const int k = G->top_k;
-  if (k > 0 && k < nc) {
-    uint32_t lo = 0, hi = 0xFFFFFFFFu;  // largest x with count(key >= x) >= k
-    while (lo < hi) {
-      const uint32_t mid = uint32_t((uint64_t(lo) + hi + 1) >> 1);
-      int c = 0;
-      for (int i = tid; i < nc; i += nt) c += zkey(Z[i]) >= mid ? 1 : 0;
-      c = block_sum_int(c);
-      if (c >= k) lo = mid;
-      else hi = mid - 1;
-    }
-    thr = lo;
-  }
-  if (G->top_p < 1.f) {
-    float ms = 0.f;
-    for (int i = tid; i < nc; i += nt)
-      if (zkey(Z[i]) >= thr) ms += __expf(Z[i]);
-    const float target = G->top_p * block_sum(ms);
-    uint32_t lo = thr, hi = 0xFFFFFFFFu;  // largest x with mass(key >= x) >= target
-    while (lo < hi) {
-      const uint32_t mid = uint32_t((uint64_t(lo) + hi + 1) >> 1);
-      float s = 0.f;
-      for (int i = tid; i < nc; i += nt)
-        if (zkey(Z[i]) >= mid) s += __expf(Z[i]);
-      if (block_sum(s) >= target) lo = mid;
-      else hi = mid - 1;
-    }
-    thr = lo;
-  }
-  // A tree's row: its depth's position (the round's row tree_from + r: a wide round's 16 rows at a time).
   const int64_t pos = int64_t(P->position) + base_add + tree_depth(tree, tree_from + r) - tree_from;
   float best = -INFINITY;
   int bi = INT32_MAX;
-  for (int i = tid; i < nc; i += nt) {
-    if (zkey(Z[i]) < thr || !ops::allowed(mk, I[i])) continue;
-    const float u = ops::sample_uniform(G->seed, pos, I[i]);
-    const float s = Z[i] - __logf(-__logf(u));
-    if (s > best || (s == best && I[i] < bi)) {
-      best = s;
-      bi = I[i];
-    }
-  }
-  block_best(&best, &bi);
-  if (bi == INT32_MAX && mk) {  // no kept token is allowed: the best allowed one of all
-    float allowed_max = -INFINITY;
-    for (int v = tid; v < V; v += nt)
-      if (ops::allowed(mk, v)) allowed_max = fmaxf(allowed_max, L[v]);
-    allowed_max = block_max(allowed_max);
-    best = -INFINITY;
+  if (G->top_k <= 0 && G->top_p >= 1.f) {
     for (int v = tid; v < V; v += nt) {
-      if (!ops::allowed(mk, v)) continue;
-      const float u = ops::sample_uniform(G->seed, pos, v);
-      const float s = scaled_logit(L[v] - allowed_max, T, invT) - __logf(-__logf(u));
-      if (s > best || (s == best && v < bi)) {
-        best = s;
-        bi = v;
+      const float z = scaled_logit_diff(L[v], m, T, invT);
+      if (z > ops::kSampleZMin && ops::allowed(mk, v)) {
+        const float u = ops::sample_uniform(G->seed, pos, v);
+        const float s = z - __logf(-__logf(u));
+        if (s > best || (s == best && v < bi)) best = s, bi = v;
       }
     }
     block_best(&best, &bi);
+  } else {
+    int cnt = 0;
+    for (int v = tid; v < V; v += nt) cnt += (scaled_logit_diff(L[v], m, T, invT) > ops::kSampleZMin) ? 1 : 0;
+    int nc = 0;
+    int off = block_excl_scan(cnt, &nc);
+    float* Z = cz + size_t(r) * V;
+    int* I = ci + size_t(r) * V;
+    for (int v = tid; v < V; v += nt) {
+      const float z = scaled_logit_diff(L[v], m, T, invT);
+      if (z > ops::kSampleZMin) {
+        Z[off] = z;
+        I[off] = v;
+        ++off;
+      }
+    }
+    __syncthreads();
+    uint32_t thr = 0u;
+    const int k = G->top_k;
+    if (k > 0 && k < nc) {
+      int ties = 0;
+      const auto key_fn = [&](int i, uint32_t* out_k) {
+        *out_k = zkey(Z[i]);
+        return true;
+      };
+      thr = block_radix_kth(nc, k, key_fn, &ties);
+    }
+    if (G->top_p < 1.f && nc > 0) {
+      uint64_t q = 0ULL;
+      for (int i = tid; i < nc; i += nt)
+        if (zkey(Z[i]) >= thr) q += mass_q(Z[i]);
+      const uint64_t total_q = block_sum_u64(q);
+      if (total_q > 0ULL) thr = block_radix_top_p(Z, nc, thr, total_q, G->top_p, sh_hist);
+    }
+    for (int i = tid; i < nc; i += nt) {
+      if (zkey(Z[i]) < thr || !ops::allowed(mk, I[i])) continue;
+      const float u = ops::sample_uniform(G->seed, pos, I[i]);
+      const float s = Z[i] - __logf(-__logf(u));
+      if (s > best || (s == best && I[i] < bi)) best = s, bi = I[i];
+    }
+    block_best(&best, &bi);
   }
+  if (bi == INT32_MAX && mk) sample_mask_fallback(L, V, T, invT, G, pos, mk, &best, &bi);
   if (tid == 0) out[r] = bi == INT32_MAX ? 0 : bi;
+}
+
+// Multi-CTA sampling for V >= kSampleMultiMinV:
+//   1. k_sample_max     (parts x rows): per-slice maximum logit into cz[0..parts).
+//   2. k_sample_hist    (parts x rows): global max, then either direct per-slice Gumbel-max (top_k<=0 && top_p>=1)
+//                                       or 256-bin coarse histogram of z in (kSampleZMin, 0] (+ exact uint64_t mass
+//                                       when top_k<=0 && top_p<1).
+//   3. k_sample_bins    (rows):         reduces histograms across parts, picks cutoff bin b_cut, computes per-part
+//                                       compaction offsets.
+//   4. k_sample_collect (parts x rows): compacts only survivors with bin <= b_cut (skipping empty parts).
+//   5. k_sample_final   (rows):         exact top-k / top-p (in-SMEM sort for <=256 survivors, 4-pass radix above)
+//                                       and Gumbel-max (+ mask fallback if needed).
+
+__global__ void __launch_bounds__(kSamplePartThreads) k_sample_max(const float* logits, int ld, int V, int parts,
+                                                                   const DevGen* G, float* cz) {
+  pdl_trigger();
+  if (!(G->temperature > 0.f)) return;
+  const int p = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
+  const int span = (V + parts - 1) / parts;
+  const int lo = p * span, hi = min(V, lo + span);
+  const float* L = logits + size_t(r) * ld;
+  float m = -INFINITY;
+  for (int v = lo + tid; v < hi; v += kSamplePartThreads) m = fmaxf(m, L[v]);
+  m = block_max(m);
+  if (tid == 0) cz[size_t(r) * V + p] = m;
+}
+
+__global__ void __launch_bounds__(kSamplePartThreads) k_sample_hist(const float* logits, int ld, int V, int parts,
+                                                                    const DevParams* P, int base_add, const DevGen* G,
+                                                                    const uint32_t* mask, float* cz, int* ci,
+                                                                    const TreeRows* tree, int tree_from) {
+  pdl_trigger();
+  const float T = G->temperature;
+  if (!(T > 0.f)) return;
+  __shared__ int sh_cnt[kSampleBins];
+  __shared__ unsigned long long sh_mass[kSampleBins];
+  const int p = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
+  float* Z = cz + size_t(r) * V;
+  int* I = ci + size_t(r) * V;
+  const float m = block_max(tid < parts ? Z[tid] : -INFINITY);
+  const float invT = 1.f / T;
+  const int span = (V + parts - 1) / parts;
+  const int lo = p * span, hi = min(V, lo + span);
+  const float* L = logits + size_t(r) * ld;
+
+  if (G->top_k <= 0 && G->top_p >= 1.f) {
+    const uint32_t* mk = (G->mask && r == 0) ? mask : nullptr;
+    const int64_t pos = int64_t(P->position) + base_add + tree_depth(tree, tree_from + r) - tree_from;
+    float best = -INFINITY;
+    int bi = INT32_MAX;
+    for (int v = lo + tid; v < hi; v += kSamplePartThreads) {
+      const float z = scaled_logit_diff(L[v], m, T, invT);
+      if (z > ops::kSampleZMin && ops::allowed(mk, v)) {
+        const float u = ops::sample_uniform(G->seed, pos, v);
+        const float s = z - __logf(-__logf(u));
+        if (s > best || (s == best && v < bi)) best = s, bi = v;
+      }
+    }
+    block_best(&best, &bi);
+    if (tid == 0) {
+      Z[kSamplePartBestOff + p] = best;
+      I[kSamplePartBestOff + p] = bi;
+    }
+    return;
+  }
+
+  const bool need_mass = (G->top_k <= 0 && G->top_p < 1.f);
+  sh_cnt[tid] = 0;
+  if (need_mass) sh_mass[tid] = 0ULL;
+  __syncthreads();
+
+  for (int v = lo + tid; v < hi; v += kSamplePartThreads) {
+    const float z = scaled_logit_diff(L[v], m, T, invT);
+    if (z > ops::kSampleZMin) {
+      const int b = sample_bin(z);
+      atomicAdd(&sh_cnt[b], 1);
+      if (need_mass) atomic_add_u64_agg(sh_mass, b, mass_q(z));
+    }
+  }
+  __syncthreads();
+
+  I[kSampleMetaOff + p * kSampleBins + tid] = sh_cnt[tid];
+  if (need_mass) {
+    uint32_t* Z_u32 = reinterpret_cast<uint32_t*>(Z);
+    const uint64_t q = static_cast<uint64_t>(sh_mass[tid]);
+    const int base = kSampleMetaOff + p * (2 * kSampleBins);
+    Z_u32[base + tid] = static_cast<uint32_t>(q);
+    Z_u32[base + kSampleBins + tid] = static_cast<uint32_t>(q >> 32);
+  }
+}
+
+__global__ void __launch_bounds__(kSampleBins) k_sample_bins(int V, int parts, const DevGen* G, float* cz, int* ci) {
+  pdl_trigger();
+  if (!(G->temperature > 0.f)) return;
+  __shared__ int sh_pref_cnt[kSampleBins];
+  __shared__ uint64_t sh_pref_mass[kSampleBins];
+  __shared__ int sh_poff[65];
+  __shared__ int sh_mode, sh_bcut, sh_nsurv;
+  const int r = blockIdx.x, tid = threadIdx.x;
+  float* Z = cz + size_t(r) * V;
+  int* I = ci + size_t(r) * V;
+  const float m = block_max(tid < parts ? Z[tid] : -INFINITY);
+  if (G->top_k <= 0 && G->top_p >= 1.f) {
+    if (tid == 0) {
+      Z[0] = m;
+      I[0] = kSampleDirect;
+    }
+    return;
+  }
+
+  const bool need_mass = (G->top_k <= 0 && G->top_p < 1.f);
+  int cnt = 0;
+  uint64_t mass = 0ULL;
+  const uint32_t* Z_u32_r = reinterpret_cast<const uint32_t*>(Z);
+  for (int p = 0; p < parts; ++p) {
+    cnt += I[kSampleMetaOff + p * kSampleBins + tid];
+    if (need_mass) {
+      const int base = kSampleMetaOff + p * (2 * kSampleBins);
+      const uint64_t lo32 = Z_u32_r[base + tid];
+      const uint64_t hi32 = Z_u32_r[base + kSampleBins + tid];
+      mass += lo32 | (hi32 << 32);
+    }
+  }
+  sh_pref_cnt[tid] = block_incl_scan_int(cnt);
+  if (need_mass) sh_pref_mass[tid] = block_incl_scan_u64(mass);
+  __syncthreads();
+
+  if (tid == 0) {
+    const int total_nc = sh_pref_cnt[kSampleBins - 1];
+    int mode = kSampleCompact;
+    int b_cut = kSampleBins - 1;
+    if (total_nc == 0) {
+      mode = kSampleEmpty;
+      b_cut = 0;
+    } else if (G->top_k > 0 && G->top_k < total_nc) {
+      int lo = 0, hi = kSampleBins - 1;
+      while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (sh_pref_cnt[mid] >= G->top_k) hi = mid;
+        else lo = mid + 1;
+      }
+      b_cut = lo;
+    } else if (need_mass) {
+      const uint64_t tot_m = sh_pref_mass[kSampleBins - 1];
+      if (tot_m > 0ULL) {
+        const double target = fmax(double(G->top_p) * double(tot_m), 1.0);
+        int lo = 0, hi = kSampleBins - 1;
+        while (lo < hi) {
+          const int mid = (lo + hi) >> 1;
+          if (double(sh_pref_mass[mid]) >= target) hi = mid;
+          else lo = mid + 1;
+        }
+        b_cut = lo;
+      }
+    }
+    int n_surv = (mode == kSampleEmpty) ? 0 : sh_pref_cnt[b_cut];
+    if (mode == kSampleCompact && need_mass && b_cut > 0 && n_surv > kSamplePartThreads) {
+      // Wide pure-top_p tail: bins 0..b_cut-1 are unconditionally kept (Gumbel-maxed in parallel across
+      // parts), so only boundary bin b_cut needs compaction and threshold refinement.
+      n_surv = sh_pref_cnt[b_cut] - sh_pref_cnt[b_cut - 1];
+      mode = (n_surv > V - kSampleMetaOff) ? kSampleOverflow : kSampleSplitTopP;
+    } else if (mode == kSampleCompact && n_surv > V - kSampleMetaOff) {
+      mode = kSampleOverflow;
+    }
+    sh_mode = mode;
+    sh_bcut = b_cut;
+    sh_nsurv = n_surv;
+  }
+  __syncthreads();
+
+  if (sh_mode == kSampleCompact || sh_mode == kSampleSplitTopP) {
+    int pc = 0;
+    if (tid < parts) {
+      const int pbase = kSampleMetaOff + tid * kSampleBins;
+      if (sh_mode == kSampleSplitTopP) {
+        pc = I[pbase + sh_bcut];
+      } else {
+        for (int b = 0; b <= sh_bcut; ++b) pc += I[pbase + b];
+      }
+    }
+    int tot = 0;
+    const int excl = block_excl_scan(pc, &tot);
+    if (tid < parts) sh_poff[tid] = excl;
+    if (tid == 0) sh_poff[parts] = sh_nsurv;
+    __syncthreads();
+    if (tid <= parts) I[4 + tid] = sh_poff[tid];
+  }
+  if (tid == 0) {
+    Z[0] = m;
+    uint32_t* Z_u32 = reinterpret_cast<uint32_t*>(Z);
+    const uint64_t tm = need_mass ? sh_pref_mass[kSampleBins - 1] : 0ULL;
+    const uint64_t ma = (sh_mode == kSampleSplitTopP && sh_bcut > 0) ? sh_pref_mass[sh_bcut - 1] : 0ULL;
+    Z_u32[2] = static_cast<uint32_t>(tm);
+    Z_u32[3] = static_cast<uint32_t>(tm >> 32);
+    Z_u32[4] = static_cast<uint32_t>(ma);
+    Z_u32[5] = static_cast<uint32_t>(ma >> 32);
+    I[0] = sh_mode;
+    I[1] = sh_bcut;
+    I[2] = sh_nsurv;
+    I[3] = sh_pref_cnt[kSampleBins - 1];
+  }
+}
+
+__global__ void __launch_bounds__(kSamplePartThreads) k_sample_collect(const float* logits, int ld, int V, int parts,
+                                                                       const DevParams* P, int base_add,
+                                                                       const DevGen* G, const uint32_t* mask, float* cz,
+                                                                       int* ci, const TreeRows* tree, int tree_from) {
+  pdl_trigger();
+  const float T = G->temperature;
+  if (!(T > 0.f)) return;
+  const int p = blockIdx.x, r = blockIdx.y, tid = threadIdx.x;
+  float* Z = cz + size_t(r) * V;
+  int* I = ci + size_t(r) * V;
+  const int mode = I[0];
+  if (mode != kSampleCompact && mode != kSampleSplitTopP) return;
+  const int base_off = I[4 + p];
+  const int end_off = I[4 + p + 1];
+  if (mode == kSampleCompact && base_off == end_off) return;
+  __shared__ int sh_pos;
+  if (tid == 0) sh_pos = 0;
+  __syncthreads();
+  const float m = Z[0], invT = 1.f / T;
+  const int b_cut = I[1];
+  const int span = (V + parts - 1) / parts;
+  const int lo = p * span, hi = min(V, lo + span);
+  const float* L = logits + size_t(r) * ld;
+
+  if (mode == kSampleSplitTopP) {
+    const uint32_t* mk = (G->mask && r == 0) ? mask : nullptr;
+    const int64_t pos = int64_t(P->position) + base_add + tree_depth(tree, tree_from + r) - tree_from;
+    float best = -INFINITY;
+    int bi = INT32_MAX;
+    for (int v = lo + tid; v < hi; v += kSamplePartThreads) {
+      const float z = scaled_logit_diff(L[v], m, T, invT);
+      if (z <= ops::kSampleZMin) continue;
+      const int b = sample_bin(z);
+      if (b < b_cut) {
+        if (ops::allowed(mk, v)) {
+          const float u = ops::sample_uniform(G->seed, pos, v);
+          const float s = z - __logf(-__logf(u));
+          if (s > best || (s == best && v < bi)) best = s, bi = v;
+        }
+      } else if (b == b_cut) {
+        const int slot = atomicAdd(&sh_pos, 1);
+        Z[kSampleMetaOff + base_off + slot] = z;
+        I[kSampleMetaOff + base_off + slot] = v;
+      }
+    }
+    block_best(&best, &bi);
+    if (tid == 0) {
+      Z[kSamplePartBestOff + p] = best;
+      I[kSamplePartBestOff + p] = bi;
+    }
+    return;
+  }
+
+  for (int v = lo + tid; v < hi; v += kSamplePartThreads) {
+    const float z = scaled_logit_diff(L[v], m, T, invT);
+    if (z > ops::kSampleZMin && sample_bin(z) <= b_cut) {
+      const int slot = atomicAdd(&sh_pos, 1);
+      Z[kSampleMetaOff + base_off + slot] = z;
+      I[kSampleMetaOff + base_off + slot] = v;
+    }
+  }
+}
+
+__global__ void __launch_bounds__(kSamplePartThreads) k_sample_final(const float* logits, int ld, int V, int parts,
+                                                                     const DevParams* P, int base_add, const DevGen* G,
+                                                                     const uint32_t* mask, float* cz, int* ci, int* out,
+                                                                     const TreeRows* tree, int tree_from) {
+  pdl_trigger();
+  const float T = G->temperature;
+  if (!(T > 0.f)) return;
+  __shared__ uint32_t sh_k[kSamplePartThreads];
+  __shared__ float sh_z[kSamplePartThreads];
+  __shared__ int sh_i[kSamplePartThreads];
+  __shared__ unsigned long long sh_q[kSamplePartThreads];
+
+  const int r = blockIdx.x, tid = threadIdx.x, nt = blockDim.x;
+  const uint32_t* mk = (G->mask && r == 0) ? mask : nullptr;
+  const float* L = logits + size_t(r) * ld;
+  float* Z = cz + size_t(r) * V;
+  int* I = ci + size_t(r) * V;
+  const float m = Z[0];
+  const float invT = 1.f / T;
+  const int mode = I[0];
+  const int64_t pos = int64_t(P->position) + base_add + tree_depth(tree, tree_from + r) - tree_from;
+
+  float best = -INFINITY;
+  int bi = INT32_MAX;
+
+  if (mode == kSampleDirect) {
+    if (tid < parts) {
+      best = Z[kSamplePartBestOff + tid];
+      bi = I[kSamplePartBestOff + tid];
+    }
+    block_best(&best, &bi);
+  } else if (mode != kSampleEmpty) {
+    const int b_cut = I[1];
+    const int n_surv = I[2];
+    const int total_nc = I[3];
+    const uint32_t* Z_u32 = reinterpret_cast<const uint32_t*>(Z);
+    const uint64_t full_total_mass_q = uint64_t(Z_u32[2]) | (uint64_t(Z_u32[3]) << 32);
+    const uint64_t mass_above_bcut = uint64_t(Z_u32[4]) | (uint64_t(Z_u32[5]) << 32);
+    const int k = G->top_k;
+
+    if ((mode == kSampleCompact || mode == kSampleSplitTopP) && n_surv <= kSamplePartThreads) {
+      int n_sort = 1;
+      while (n_sort < n_surv) n_sort <<= 1;
+      if (tid < n_surv) {
+        const float z = Z[kSampleMetaOff + tid];
+        sh_z[tid] = z;
+        sh_i[tid] = I[kSampleMetaOff + tid];
+        sh_k[tid] = zkey(z);
+      } else if (tid < n_sort) {
+        sh_z[tid] = -INFINITY;
+        sh_i[tid] = INT32_MAX;
+        sh_k[tid] = 0u;
+      }
+      __syncthreads();
+      for (int size = 2; size <= n_sort; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+          if (tid < n_sort) {
+            const int b = tid ^ stride;
+            if (b > tid) {
+              const uint32_t ka = sh_k[tid], kb = sh_k[b];
+              const int ia = sh_i[tid], ib = sh_i[b];
+              const bool b_first = kb > ka || (kb == ka && ib < ia);
+              if ((tid & size) == 0 ? b_first : !b_first) {
+                const float tz = sh_z[tid];
+                sh_k[tid] = kb;
+                sh_k[b] = ka;
+                sh_z[tid] = sh_z[b];
+                sh_z[b] = tz;
+                sh_i[tid] = ib;
+                sh_i[b] = ia;
+              }
+            }
+          }
+          __syncthreads();
+        }
+      }
+      uint32_t thr = 0u;
+      if (mode == kSampleCompact && k > 0 && k < total_nc) thr = sh_k[k - 1];
+      if (G->top_p < 1.f) {
+        const bool keep_k = (tid < n_surv) && (sh_k[tid] >= thr);
+        const uint64_t q = keep_k ? mass_q(sh_z[tid]) : 0ULL;
+        const uint64_t pref = (mode == kSampleSplitTopP ? mass_above_bcut : 0ULL) + block_incl_scan_u64(q);
+        sh_q[tid] = static_cast<unsigned long long>(pref);
+        __syncthreads();
+        const uint64_t total_q =
+            (k <= 0 || mode == kSampleSplitTopP) ? full_total_mass_q : static_cast<uint64_t>(sh_q[kSamplePartThreads - 1]);
+        if (total_q > 0ULL) {
+          const double target = fmax(double(G->top_p) * double(total_q), 1.0);
+          const int hit = block_min_int((keep_k && double(pref) >= target) ? tid : INT32_MAX);
+          if (hit < n_surv) thr = sh_k[hit];
+        }
+      }
+      if (mode == kSampleSplitTopP && tid < parts) {
+        best = Z[kSamplePartBestOff + tid];
+        bi = I[kSamplePartBestOff + tid];
+      }
+      if (tid < n_surv && sh_k[tid] >= thr && ops::allowed(mk, sh_i[tid])) {
+        const float u = ops::sample_uniform(G->seed, pos, sh_i[tid]);
+        const float s = sh_z[tid] - __logf(-__logf(u));
+        if (s > best || (s == best && sh_i[tid] < bi)) best = s, bi = sh_i[tid];
+      }
+      block_best(&best, &bi);
+    } else if (mode == kSampleOverflow && b_cut == 0) {
+      // Every survivor has z == +-0.0f (bin 0): all tie at both top_k and top_p.
+      for (int v = tid; v < V; v += nt) {
+        const float z = scaled_logit_diff(L[v], m, T, invT);
+        if (z >= 0.f && ops::allowed(mk, v)) {
+          const float u = ops::sample_uniform(G->seed, pos, v);
+          const float s = z - __logf(-__logf(u));
+          if (s > best || (s == best && v < bi)) best = s, bi = v;
+        }
+      }
+      block_best(&best, &bi);
+    } else {
+      float* Z_cur = Z + kSampleMetaOff;
+      int* I_cur = I + kSampleMetaOff;
+      int n_cur = n_surv;
+      bool use_full_mass = (k <= 0 || mode == kSampleSplitTopP);
+      const uint64_t init_above = (mode == kSampleSplitTopP) ? mass_above_bcut : 0ULL;
+      if (mode == kSampleOverflow) {
+        __syncthreads();  // finish reading Z/I metadata before reusing Z[0..V) / I[0..V)
+        int cnt = 0;
+        for (int v = tid; v < V; v += nt) cnt += (scaled_logit_diff(L[v], m, T, invT) > ops::kSampleZMin) ? 1 : 0;
+        int nc = 0;
+        int off = block_excl_scan(cnt, &nc);
+        for (int v = tid; v < V; v += nt) {
+          const float z = scaled_logit_diff(L[v], m, T, invT);
+          if (z > ops::kSampleZMin) {
+            Z[off] = z;
+            I[off] = v;
+            ++off;
+          }
+        }
+        __syncthreads();
+        Z_cur = Z;
+        I_cur = I;
+        n_cur = nc;
+        use_full_mass = false;
+      }
+      uint32_t thr = 0u;
+      if (mode != kSampleSplitTopP && k > 0 && k < n_cur) {
+        int ties = 0;
+        const auto key_fn = [&](int i, uint32_t* out_k) {
+          *out_k = zkey(Z_cur[i]);
+          return true;
+        };
+        thr = block_radix_kth(n_cur, k, key_fn, &ties);
+      }
+      if (G->top_p < 1.f && n_cur > 0) {
+        uint64_t total_q = full_total_mass_q;
+        if (!use_full_mass) {
+          uint64_t q = 0ULL;
+          for (int i = tid; i < n_cur; i += nt)
+            if (zkey(Z_cur[i]) >= thr) q += mass_q(Z_cur[i]);
+          total_q = block_sum_u64(q);
+        }
+        if (total_q > 0ULL) thr = block_radix_top_p(Z_cur, n_cur, thr, total_q, G->top_p, sh_q, init_above);
+      }
+      if (mode == kSampleSplitTopP && tid < parts) {
+        best = Z[kSamplePartBestOff + tid];
+        bi = I[kSamplePartBestOff + tid];
+      }
+      for (int i = tid; i < n_cur; i += nt) {
+        if (zkey(Z_cur[i]) < thr || !ops::allowed(mk, I_cur[i])) continue;
+        const float u = ops::sample_uniform(G->seed, pos, I_cur[i]);
+        const float s = Z_cur[i] - __logf(-__logf(u));
+        if (s > best || (s == best && I_cur[i] < bi)) best = s, bi = I_cur[i];
+      }
+      block_best(&best, &bi);
+    }
+  }
+
+  if (bi == INT32_MAX && mk) sample_mask_fallback(L, V, T, invT, G, pos, mk, &best, &bi);
+  if (tid == 0) out[r] = bi == INT32_MAX ? 0 : bi;
+}
+
+void launch_sample(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
+                   const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st, const TreeRows* tree,
+                   int tree_from) {
+  if (V < kSampleMultiMinV) {
+    k_sample_small<<<rows, kSamplePartThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree,
+                                                        tree_from);
+    return;
+  }
+  const int parts = sample_parts_for(V);
+  k_sample_max<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, G, cz);
+  k_sample_hist<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci,
+                                                                  tree, tree_from);
+  k_sample_bins<<<rows, kSampleBins, 0, st>>>(V, parts, G, cz, ci);
+  k_sample_collect<<<dim3(parts, rows), kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci,
+                                                                     tree, tree_from);
+  k_sample_final<<<rows, kSamplePartThreads, 0, st>>>(logits, ld, V, parts, P, base_add, G, mask, cz, ci, out, tree,
+                                                      tree_from);
 }
 
 // The best (value, index) of a block's candidates, one a thread (score_better's order), and the thread holding it.
@@ -734,14 +1445,14 @@ void choose_rows(const float* logits, int ld, int V, int rows, const DevParams* 
   const int chunks = ceil_div(V, kArgChunk);
   k_argmax_partial<<<dim3(rows, chunks), 256, 0, st>>>(logits, ld, V, scratch, iscratch, G, mask);
   k_argmax_final<<<rows, 32, 0, st>>>(scratch, iscratch, chunks, out, G);
-  k_sample<<<rows, kSampleThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree, tree_from);
+  launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from);
 }
 
 void sample_rows(const float* logits, int ld, int V, int rows, const DevParams* P, int base_add, const DevGen* G,
                  const uint32_t* mask, float* cz, int* ci, int* out, cudaStream_t st, const TreeRows* tree,
                  int tree_from) {
   if (rows <= 0 || !G || !P) return;
-  k_sample<<<rows, kSampleThreads, 0, st>>>(logits, ld, V, P, base_add, G, mask, cz, ci, out, tree, tree_from);
+  launch_sample(logits, ld, V, rows, P, base_add, G, mask, cz, ci, out, st, tree, tree_from);
 }
 
 void penalize_rows(float* logits, int ld, int V, int rows, const DevGen* G, Reply reply, const int* drafts,
