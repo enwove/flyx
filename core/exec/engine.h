@@ -941,41 +941,34 @@ class Engine {
   int active_prefill_res_sub_ = 0;
   interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
   std::vector<LayerShape> active_prefill_res_layers_;
-  struct CachedDecodeResourcePlan {
-    bool valid = false;
-    const flyx_bmodel* bm = nullptr;
-    uint64_t session_id = 0;
+  struct ResourcePlanKey {
+    const flyx_bmodel* bm;
+    uint64_t session_id;
+    int64_t context;
+    bool speculation, kv_fp8, kv_draft;
+    uint32_t active_classes_mask;
+    uint64_t vmm_granule_bytes;
+    bool operator==(const ResourcePlanKey&) const = default;
+  };
+  ResourcePlanKey resource_plan_key(const interfaces::ManifestRequest& req) const;
+
+  struct CachedResourcePlan {
+    std::optional<ResourcePlanKey> key;
     std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
-    int64_t context = 0;
-    bool speculation = false;
-    bool kv_fp8 = false;
-    bool kv_draft = false;
-    uint32_t active_classes_mask = 0;
-    uint64_t vmm_granule_bytes = 0;
     std::vector<LayerShape> layers;
     plan::FlatResourcePlan flat;
+  };
+  struct CachedDecodeResourcePlan : CachedResourcePlan {
     std::vector<uint64_t> host_read_keys;
   };
-  struct CachedPrefillResourcePlan {
-    bool valid = false;
-    const flyx_bmodel* bm = nullptr;
-    uint64_t session_id = 0;
-    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
+  struct CachedPrefillResourcePlan : CachedResourcePlan {
     int width = 0;
     interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
     int sub_rows = 0;
     int64_t pos_begin = 0;
     bool pos_invariant = false;
-    int64_t context = 0;
-    bool speculation = false;
-    bool kv_fp8 = false;
-    bool kv_draft = false;
     bool has_hand_plan = false;
-    uint32_t active_classes_mask = 0;
-    uint64_t vmm_granule_bytes = 0;
     size_t session_pinned_count = 0;
-    std::vector<LayerShape> layers;
-    plan::FlatResourcePlan flat;
   };
   CachedDecodeResourcePlan cached_decode_plan_;
   CachedPrefillResourcePlan cached_prefill_plan_;

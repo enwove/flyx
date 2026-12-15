@@ -2627,8 +2627,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   active_resource_phase_ = -1;
   active_resource_session_ = 0;
   active_resource_kv_geometry_.reset();
-  cached_decode_plan_.valid = false;
-  cached_prefill_plan_.valid = false;
+  cached_decode_plan_.key.reset();
+  cached_prefill_plan_.key.reset();
   {
     ResidencyFacts open_facts;
     if (shape_executor().residency_facts(&open_facts, nullptr) && open_facts.available) {
@@ -3220,6 +3220,11 @@ bool layer_shapes_equal(std::span<const LayerShape> a, std::span<const LayerShap
 }
 }  // namespace
 
+Engine::ResourcePlanKey Engine::resource_plan_key(const interfaces::ManifestRequest& req) const {
+  return {bm_, req.session_id, req.context, req.speculation, req.kv_fp8, req.kv_draft,
+          resource_active_classes_mask_, resource_vmm_cost_ ? resource_vmm_cost_->granule_bytes : 0};
+}
+
 bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err,
                                           uint64_t session_id,
                                           std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry,
@@ -3245,17 +3250,10 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   req.expert_group = default_expert_group_size();
 
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
-  const uint64_t vmm_gran = (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
-                                ? resource_vmm_cost_->granule_bytes
-                                : 0;
-  const bool cache_hit = cached_decode_plan_.valid && active_resource_phase_ != 2 &&
-                         cached_decode_plan_.bm == bm_ && cached_decode_plan_.session_id == req.session_id &&
+  const auto key = resource_plan_key(req);
+  const uint64_t vmm_gran = key.vmm_granule_bytes;
+  const bool cache_hit = cached_decode_plan_.key == key && active_resource_phase_ != 2 &&
                          cached_decode_plan_.kv_geometry == req.kv_geometry &&
-                         cached_decode_plan_.context == req.context &&
-                         cached_decode_plan_.speculation == req.speculation &&
-                         cached_decode_plan_.kv_fp8 == req.kv_fp8 && cached_decode_plan_.kv_draft == req.kv_draft &&
-                         cached_decode_plan_.active_classes_mask == resource_active_classes_mask_ &&
-                         cached_decode_plan_.vmm_granule_bytes == vmm_gran &&
                          layer_shapes_equal(cached_decode_plan_.layers, target);
   if (cache_hit) {
     if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0 &&
@@ -3351,16 +3349,8 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     }
   }
   if (active_resource_phase_ != 2) {
-    cached_decode_plan_.valid = true;
-    cached_decode_plan_.bm = bm_;
-    cached_decode_plan_.session_id = req.session_id;
+    cached_decode_plan_.key = key;
     cached_decode_plan_.kv_geometry = req.kv_geometry;
-    cached_decode_plan_.context = req.context;
-    cached_decode_plan_.speculation = req.speculation;
-    cached_decode_plan_.kv_fp8 = req.kv_fp8;
-    cached_decode_plan_.kv_draft = req.kv_draft;
-    cached_decode_plan_.active_classes_mask = resource_active_classes_mask_;
-    cached_decode_plan_.vmm_granule_bytes = vmm_gran;
     cached_decode_plan_.layers.assign(target.begin(), target.end());
     cached_decode_plan_.flat = std::move(flat);
     cached_decode_plan_.host_read_keys = std::move(host_read_keys);
@@ -3523,24 +3513,17 @@ bool Engine::publish_prefill_resource_plan_for_shape(
   }
 
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
-  const uint64_t vmm_gran = (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
-                                ? resource_vmm_cost_->granule_bytes
-                                : 0;
+  const auto key = resource_plan_key(req);
+  const uint64_t vmm_gran = key.vmm_granule_bytes;
   // A manual publish never reuses the cached flat plan: it was compiled under the facts and budgets of its own
   // publish (the cache key carries only a pinned count), so every manual pass re-projects, re-walks and
   // re-checks against the live facts and budgets below, as PlanAllocator::prepare binds a manual plan.
-  const bool cache_hit = !hand_plan_ && cached_prefill_plan_.valid && cached_prefill_plan_.bm == bm_ &&
-                         cached_prefill_plan_.session_id == req.session_id &&
+  const bool cache_hit = !hand_plan_ && cached_prefill_plan_.key == key &&
                          cached_prefill_plan_.kv_geometry == req.kv_geometry &&
                          cached_prefill_plan_.width == width && cached_prefill_plan_.order == order &&
                          cached_prefill_plan_.sub_rows == sub_rows &&
                          (cached_prefill_plan_.pos_invariant || cached_prefill_plan_.pos_begin == req.pos_begin) &&
-                         cached_prefill_plan_.context == req.context &&
-                         cached_prefill_plan_.speculation == req.speculation &&
-                         cached_prefill_plan_.kv_fp8 == req.kv_fp8 && cached_prefill_plan_.kv_draft == req.kv_draft &&
                          cached_prefill_plan_.has_hand_plan == hand_plan_.has_value() &&
-                         cached_prefill_plan_.active_classes_mask == resource_active_classes_mask_ &&
-                         cached_prefill_plan_.vmm_granule_bytes == vmm_gran &&
                          cached_prefill_plan_.session_pinned_count == session_pinned_keys_.size() &&
                          layer_shapes_equal(cached_prefill_plan_.layers, target);
   if (cache_hit) {
@@ -3711,22 +3694,14 @@ bool Engine::publish_prefill_resource_plan_for_shape(
       break;
     }
   }
-  cached_prefill_plan_.valid = true;
-  cached_prefill_plan_.bm = bm_;
-  cached_prefill_plan_.session_id = req.session_id;
+  cached_prefill_plan_.key = key;
   cached_prefill_plan_.kv_geometry = req.kv_geometry;
   cached_prefill_plan_.width = width;
   cached_prefill_plan_.order = order;
   cached_prefill_plan_.sub_rows = sub_rows;
   cached_prefill_plan_.pos_begin = req.pos_begin;
   cached_prefill_plan_.pos_invariant = pos_invariant;
-  cached_prefill_plan_.context = req.context;
-  cached_prefill_plan_.speculation = req.speculation;
-  cached_prefill_plan_.kv_fp8 = req.kv_fp8;
-  cached_prefill_plan_.kv_draft = req.kv_draft;
   cached_prefill_plan_.has_hand_plan = hand_plan_.has_value();
-  cached_prefill_plan_.active_classes_mask = resource_active_classes_mask_;
-  cached_prefill_plan_.vmm_granule_bytes = vmm_gran;
   cached_prefill_plan_.session_pinned_count = session_pinned_keys_.size();
   cached_prefill_plan_.layers.assign(target.begin(), target.end());
   cached_prefill_plan_.flat = std::move(flat);
