@@ -16,6 +16,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/strata_pack.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
@@ -1562,158 +1563,6 @@ __global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size
   for (int k = 0; k < hist; ++k) {
     const int src_r = nr - hist + k;
     win_out[size_t(k) * channels + c] = src_r < 0 ? old_h[hist + src_r] : rep[size_t(src_r) * channels + c];
-  }
-}
-
-// Shared FWHT + uniform quantization + StrataLayout packing helper used by both eager k_rel_attn_prep and lazy
-// k_materialize_strata_from_kv so both paths produce bit-identical Strata codes and grids.
-template <bool Compact>
-__device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, int pos, int kh, int d, int strata_base,
-                                                   float ko, float vo, float* sh) {
-  float* xk = sh;
-  float* xv = xk + hd;
-  float fk = d < hd ? ko : 0.f, fv = d < hd ? vo : 0.f;
-#pragma unroll
-  for (int len = 1; len < 32; len <<= 1) {
-    const float ok = __shfl_xor_sync(0xffffffffu, fk, len);
-    const float ov = __shfl_xor_sync(0xffffffffu, fv, len);
-    fk = (d & len) ? (ok - fk) : (fk + ok);
-    fv = (d & len) ? (ov - fv) : (fv + ov);
-  }
-  if (hd > 32) {
-    if (d < hd) {
-      xk[d] = fk;
-      xv[d] = fv;
-    }
-    __syncthreads();
-    const int half_hd = hd >> 1;
-    for (int len = 32; len < half_hd; len <<= 1) {
-      if (d < half_hd) {
-        const int lo = ((d & ~(len - 1)) << 1) | (d & (len - 1));
-        const float ak = xk[lo], bk = xk[lo + len];
-        xk[lo] = ak + bk;
-        xk[lo + len] = ak - bk;
-        const float av = xv[lo], bv = xv[lo + len];
-        xv[lo] = av + bv;
-        xv[lo + len] = av - bv;
-      }
-      __syncthreads();
-    }
-    if (d < hd) {
-      const float sk = xk[d], pk = xk[d ^ half_hd];
-      fk = (d & half_hd) ? (pk - sk) : (sk + pk);
-      const float sv = xv[d], pv = xv[d ^ half_hd];
-      fv = (d & half_hd) ? (pv - sv) : (sv + pv);
-    }
-  }
-  const float inv_s = rsqrtf(float(hd));
-  const float xrk = d < hd ? fk * inv_s : 0.f, xrv = d < hd ? fv * inv_s : 0.f;
-  const int top = (1 << kv.bits) - 1;
-  float lok, stepk, lov, stepv;
-  if (kv.grid) {
-    float ms[2] = {xrk, xrv};
-    block_sum_n(ms);
-    const float mk = ms[0] / float(hd), mv = ms[1] / float(hd);
-    float vs[2] = {d < hd ? (xrk - mk) * (xrk - mk) : 0.f, d < hd ? (xrv - mv) * (xrv - mv) : 0.f};
-    block_sum_n(vs);
-    const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-    stepk = c * sqrtf(vs[0] / float(hd));
-    stepv = c * sqrtf(vs[1] / float(hd));
-    lok = mk - float((top + 1) / 2) * stepk;
-    lov = mv - float((top + 1) / 2) * stepv;
-  } else {
-    float mm[4] = {d < hd ? xrk : -INFINITY, d < hd ? -xrk : -INFINITY, d < hd ? xrv : -INFINITY,
-                   d < hd ? -xrv : -INFINITY};
-    block_max_n(mm);
-    lok = -mm[1];
-    stepk = (mm[0] - lok) / float(top + 1);
-    lov = -mm[3];
-    stepv = (mm[2] - lov) / float(top + 1);
-  }
-  const __half2 gridk = __floats2half2_rn(lok, stepk);
-  const __half2 gridv = __floats2half2_rn(lov, stepv);
-  lok = __low2float(gridk);
-  stepk = __high2float(gridk);
-  lov = __low2float(gridv);
-  stepv = __high2float(gridv);
-  uint8_t* codes_k = reinterpret_cast<uint8_t*>(xk);
-  uint8_t* codes_v = codes_k + hd;
-  if (d < hd) {
-    codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk - lok) / stepk)))) : 0);
-    codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv - lov) / stepv)))) : 0);
-  }
-  __syncthreads();
-  if (d >= hd) return;
-  const StrataLayout L(hd, kv.bits);
-  const int sslot = pos - strata_base;
-  const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
-  const int p16 = sslot & 15;
-  const int kw = Compact ? 24 : L.kwords();
-  const int vw = Compact ? 24 : L.vwords();
-  const int vbase = hd >= 64 ? ((kv.words + 31) & ~31) : kv.words;
-  if (d < kw) {
-    uint32_t w = 0;
-    if (d < 4 * L.kown) {
-      const int t = d / L.kown, j0 = (d % L.kown) * L.cph;
-      for (int s = 0; s < L.cph; ++s) {
-        const int first = 8 * (j0 + s) + 2 * t;
-        w |= uint32_t(codes_k[first]) << (s * kv.bits);
-        w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-      }
-    } else {
-      const int t0 = (d - 4 * L.kown) * L.kgpw, t_end = min(4, t0 + L.kgpw);
-      for (int t = t0; t < t_end; ++t) {
-        for (int rr = 0; rr < L.kleft; ++rr) {
-          const int s = (t - t0) * L.kleft + rr;
-          const int first = 8 * (L.kown * L.cph + rr) + 2 * t;
-          w |= uint32_t(codes_k[first]) << (s * kv.bits);
-          w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-        }
-      }
-    }
-    if constexpr (Compact) {
-      const int i = d % 6, bit = i % 3;
-      const int first = 2 * (4 * (30 + i / 3) + d / 6);
-      w |= uint32_t((codes_k[first] >> bit) & 1) << 15;
-      w |= uint32_t((codes_k[first + 1] >> bit) & 1) << 31;
-    }
-    kv.kq[woff + L.k_index(p16, d)] = w;
-  } else if (d < kv.words) {
-    kv.kq[woff + d * 16 + p16] = 0u;
-  } else if (d >= vbase && d < vbase + vw) {
-    const int vd = d - vbase;
-    uint32_t w = 0;
-    if (vd < 8 * L.vown) {
-      const int g = vd / L.vown, m0 = (vd % L.vown) * L.cph;
-      for (int s = 0; s < L.cph; ++s) {
-        const int first = 16 * (m0 + s) + g;
-        w |= uint32_t(codes_v[first]) << (s * kv.bits);
-        w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-      }
-    } else {
-      const int g0 = (vd - 8 * L.vown) * L.vgpw, g_end = min(8, g0 + L.vgpw);
-      for (int g = g0; g < g_end; ++g) {
-        for (int rr = 0; rr < L.vleft; ++rr) {
-          const int s = (g - g0) * L.vleft + rr;
-          const int first = 16 * (L.vown * L.cph + rr) + g;
-          w |= uint32_t(codes_v[first]) << (s * kv.bits);
-          w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-        }
-      }
-    }
-    if constexpr (Compact) {
-      const int i = vd % 3, bit = i;
-      const int first = 240 + vd / 3;
-      w |= uint32_t((codes_v[first] >> bit) & 1) << 15;
-      w |= uint32_t((codes_v[first + 8] >> bit) & 1) << 31;
-    }
-    kv.vq[woff + L.v_index(p16, vd)] = w;
-  } else if (d >= vbase + vw && d < vbase + kv.words) {
-    kv.vq[woff + (d - vbase) * 16 + p16] = 0u;
-  }
-  if (d == 0) {
-    kv.kqs[size_t(sslot) * nkv + kh] = gridk;
-    kv.vqs[size_t(sslot) * nkv + kh] = gridv;
   }
 }
 
@@ -5182,59 +5031,7 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
   const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
   uint32_t* kq_dst = kq_tile ? kq_tile : (kv.kq + woff);
   uint32_t* vq_dst = vq_tile ? vq_tile : (kv.vq + woff);
-  const int p16 = sslot & 15;
-  const int kw = L.kwords();
-  const int vw = L.vwords();
-  // Lanes [0..kv.words) pack and store K words; lanes [16..16+kv.words) pack and store V words in parallel
-  // (kv.words <= 16 for hd == 128 and bits <= 4).
-  if (lane < kw) {
-    uint32_t w = 0;
-    if (lane < 4 * L.kown) {
-      const int t = lane / L.kown, j0 = (lane % L.kown) * L.cph;
-      for (int s = 0; s < L.cph; ++s) {
-        const int first = 8 * (j0 + s) + 2 * t;
-        w |= uint32_t(codes_k[first]) << (s * kv.bits);
-        w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-      }
-    } else {
-      const int t0 = (lane - 4 * L.kown) * L.kgpw, t_end = min(4, t0 + L.kgpw);
-      for (int t = t0; t < t_end; ++t) {
-        for (int rr = 0; rr < L.kleft; ++rr) {
-          const int s = (t - t0) * L.kleft + rr;
-          const int first = 8 * (L.kown * L.cph + rr) + 2 * t;
-          w |= uint32_t(codes_k[first]) << (s * kv.bits);
-          w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-        }
-      }
-    }
-    kq_dst[L.k_index(p16, lane)] = w;
-  } else if (lane < kv.words) {
-    kq_dst[lane * 16 + p16] = 0u;
-  } else if (lane >= 16 && lane < 16 + vw) {
-    const int vd = lane - 16;
-    uint32_t w = 0;
-    if (vd < 8 * L.vown) {
-      const int g = vd / L.vown, m0 = (vd % L.vown) * L.cph;
-      for (int s = 0; s < L.cph; ++s) {
-        const int first = 16 * (m0 + s) + g;
-        w |= uint32_t(codes_v[first]) << (s * kv.bits);
-        w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-      }
-    } else {
-      const int g0 = (vd - 8 * L.vown) * L.vgpw, g_end = min(8, g0 + L.vgpw);
-      for (int g = g0; g < g_end; ++g) {
-        for (int rr = 0; rr < L.vleft; ++rr) {
-          const int s = (g - g0) * L.vleft + rr;
-          const int first = 16 * (L.vown * L.cph + rr) + g;
-          w |= uint32_t(codes_v[first]) << (s * kv.bits);
-          w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-        }
-      }
-    }
-    vq_dst[L.v_index(p16, vd)] = w;
-  } else if (lane >= 16 + vw && lane < 16 + kv.words) {
-    vq_dst[(lane - 16) * 16 + p16] = 0u;
-  }
+  pack_strata_words<false>(L, kv.words, sslot & 15, lane, 16, codes_k, codes_v, kq_dst, vq_dst);
   if (lane == 0) {
     kv.kqs[size_t(sslot) * nkv + kh] = gridk;
     kv.vqs[size_t(sslot) * nkv + kh] = gridv;

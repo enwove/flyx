@@ -12,6 +12,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/strata_pack.cuh"
 #include <climits>
 
 namespace flyx::cuda {
@@ -113,149 +114,8 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
         static_cast<kv16*>(kv.k)[at] = kv.saturate ? kv16_of(out) : __float2half_rn(out);
         static_cast<kv16*>(kv.v)[at] = kv.saturate ? kv16_of(vv) : __float2half_rn(vv);
       }
-      if (kv.kq) {  // the low-bit copy strata attention reads: rotated, quantized, packed
-        // xk and xv reuse the 2*hd scratch floats (after the grid reduction they hold byte-packed codes_k/codes_v).
-        float* xk = sh + hd + rot_dim;
-        float* xv = xk + hd;
-        // Warp-level FWHT butterflies (len = 1..16): bit-identical to shared-memory butterflies.
-        float fk = out, fv = vv;
-#pragma unroll
-        for (int len = 1; len < 32; len <<= 1) {
-          const float ok = __shfl_xor_sync(0xffffffffu, fk, len);
-          const float ov = __shfl_xor_sync(0xffffffffu, fv, len);
-          fk = (d & len) ? (ok - fk) : (fk + ok);
-          fv = (d & len) ? (ov - fv) : (fv + ov);
-        }
-        if (hd > 32) {
-          xk[d] = fk;
-          xv[d] = fv;
-          __syncthreads();
-          const int half_hd = hd >> 1;
-          for (int len = 32; len < half_hd; len <<= 1) {
-            if (d < half_hd) {
-              const int lo = ((d & ~(len - 1)) << 1) | (d & (len - 1));
-              const float ak = xk[lo], bk = xk[lo + len];
-              xk[lo] = ak + bk;
-              xk[lo + len] = ak - bk;
-              const float av = xv[lo], bv = xv[lo + len];
-              xv[lo] = av + bv;
-              xv[lo + len] = av - bv;
-            }
-            __syncthreads();
-          }
-          // Final butterfly stage lands directly in registers (no store or trailing barrier).
-          const float sk = xk[d], pk = xk[d ^ half_hd];
-          fk = (d & half_hd) ? (pk - sk) : (sk + pk);
-          const float sv = xv[d], pv = xv[d ^ half_hd];
-          fv = (d & half_hd) ? (pv - sv) : (sv + pv);
-        }
-        const float inv_s = rsqrtf(float(hd));
-        const float xrk = fk * inv_s, xrv = fv * inv_s;
-        const int top = (1 << kv.bits) - 1;
-        float lok, stepk, lov, stepv;
-        if (kv.grid) {  // the uniform step that serves a normal distribution best (Max, 1960), about the mean
-          float ms[2] = {xrk, xrv};
-          block_sum_n(ms);
-          const float mk = ms[0] / float(hd), mv = ms[1] / float(hd);
-          float vs[2] = {(xrk - mk) * (xrk - mk), (xrv - mv) * (xrv - mv)};
-          block_sum_n(vs);
-          const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-          stepk = c * sqrtf(vs[0] / float(hd));
-          stepv = c * sqrtf(vs[1] / float(hd));
-          lok = mk - float((top + 1) / 2) * stepk;
-          lov = mv - float((top + 1) / 2) * stepv;
-        } else {
-          float mm[4] = {xrk, -xrk, xrv, -xrv};
-          block_max_n(mm);
-          lok = -mm[1];
-          stepk = (mm[0] - lok) / float(top + 1);
-          lov = -mm[3];
-          stepv = (mm[2] - lov) / float(top + 1);
-        }
-        const __half2 gridk = __floats2half2_rn(lok, stepk);  // kept in binary16: the codes are chosen on it
-        const __half2 gridv = __floats2half2_rn(lov, stepv);
-        lok = __low2float(gridk);
-        stepk = __high2float(gridk);
-        lov = __low2float(gridv);
-        stepv = __high2float(gridv);
-        uint8_t* codes_k = reinterpret_cast<uint8_t*>(xk);
-        uint8_t* codes_v = codes_k + hd;
-        codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk - lok) / stepk)))) : 0);
-        codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv - lov) / stepv)))) : 0);
-        __syncthreads();
-        // StrataLayout direct inverse packing: warp 0 packs K words while warp 1 packs V words in O(cph) steps.
-        const StrataLayout L(hd, kv.bits);
-        const int sslot = slot - strata_base;
-        const size_t woff = strata_words_at(sslot, head, nkv, kv.words);
-        const int p16 = sslot & 15;
-        const int kw = Compact ? 24 : L.kwords();
-        const int vw = Compact ? 24 : L.vwords();
-        const int vbase = hd >= 64 ? ((kv.words + 31) & ~31) : kv.words;
-        if (d < kw) {
-          uint32_t w = 0;
-          if (d < 4 * L.kown) {
-            const int t = d / L.kown, j0 = (d % L.kown) * L.cph;
-            for (int s = 0; s < L.cph; ++s) {
-              const int first = 8 * (j0 + s) + 2 * t;
-              w |= uint32_t(codes_k[first]) << (s * kv.bits);
-              w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-            }
-          } else {
-            const int t0 = (d - 4 * L.kown) * L.kgpw, t_end = min(4, t0 + L.kgpw);
-            for (int t = t0; t < t_end; ++t) {
-              for (int r = 0; r < L.kleft; ++r) {
-                const int s = (t - t0) * L.kleft + r;
-                const int first = 8 * (L.kown * L.cph + r) + 2 * t;
-                w |= uint32_t(codes_k[first]) << (s * kv.bits);
-                w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-              }
-            }
-          }
-          if constexpr (Compact) {  // each half's spare high bit holds a bit of this MMA lane's last code pairs
-            const int i = d % 6, bit = i % 3;
-            const int first = 2 * (4 * (30 + i / 3) + d / 6);
-            w |= uint32_t((codes_k[first] >> bit) & 1) << 15;
-            w |= uint32_t((codes_k[first + 1] >> bit) & 1) << 31;
-          }
-          kv.kq[woff + L.k_index(p16, d)] = w;
-        } else if (d < kv.words) {
-          kv.kq[woff + d * 16 + p16] = 0u;
-        } else if (d >= vbase && d < vbase + vw) {
-          const int vd = d - vbase;
-          uint32_t w = 0;
-          if (vd < 8 * L.vown) {
-            const int g = vd / L.vown, m0 = (vd % L.vown) * L.cph;
-            for (int s = 0; s < L.cph; ++s) {
-              const int first = 16 * (m0 + s) + g;
-              w |= uint32_t(codes_v[first]) << (s * kv.bits);
-              w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-            }
-          } else {
-            const int g0 = (vd - 8 * L.vown) * L.vgpw, g_end = min(8, g0 + L.vgpw);
-            for (int g = g0; g < g_end; ++g) {
-              for (int r = 0; r < L.vleft; ++r) {
-                const int s = (g - g0) * L.vleft + r;
-                const int first = 16 * (L.vown * L.cph + r) + g;
-                w |= uint32_t(codes_v[first]) << (s * kv.bits);
-                w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-              }
-            }
-          }
-          if constexpr (Compact) {
-            const int i = vd % 3, bit = i;
-            const int first = 240 + vd / 3;
-            w |= uint32_t((codes_v[first] >> bit) & 1) << 15;
-            w |= uint32_t((codes_v[first + 8] >> bit) & 1) << 31;
-          }
-          kv.vq[woff + L.v_index(p16, vd)] = w;
-        } else if (d >= vbase + vw && d < vbase + kv.words) {
-          kv.vq[woff + (d - vbase) * 16 + p16] = 0u;
-        }
-        if (d == 0) {
-          kv.kqs[size_t(sslot) * nkv + head] = gridk;
-          kv.vqs[size_t(sslot) * nkv + head] = gridv;
-        }
-      }
+      if (kv.kq)
+        write_strata_codes<Compact, false>(kv, nkv, hd, slot, head, d, strata_base, out, vv, sh + hd + rot_dim);
     }
   }
   if (kv.host_writes) host_writes_done();  // the row and its copy where the kernel after reads them
