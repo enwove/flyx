@@ -3327,16 +3327,18 @@ void test_pageable_cliff_prefers_narrower_shape() {
   CHECK(wide.move_in.stage_ring_alloc_bytes == wide.walk_result.stage_ring_bytes);
   const double ring_ms = double(wide.walk_result.stage_ring_bytes) / speeds.host_pin_alloc_bytes_per_ms;
   CHECK(wide.move_in_ms >= ring_ms - 1e-6);
-  // Unmeasured, the same ring is free: the wide quote is lower by exactly its allocation.
+  // Unmeasured, the same ring is free: pricing the same move_in drops by exactly ring_ms, and re-planning
+  // without ring-allocation cost is at least as cheap (and may choose a wider stage ring when it is free).
   {
     HardwareSpeeds unmeasured = speeds;
     unmeasured.host_pin_alloc_bytes_per_ms = 0.0;
+    CHECK(r4_near(price_move_in_ms(wide.move_in, unmeasured) + ring_ms, wide.move_in_ms));
     PlanRequest r = wide_only;
     r.speeds = &unmeasured;
     UnifiedPlanner p;
     const UnifiedPlan free_ring = p.plan(r);
-    CHECK(free_ring.ok && free_ring.walk_result.stage_ring_bytes == wide.walk_result.stage_ring_bytes);
-    CHECK(r4_near(free_ring.total_cost_ms + ring_ms, wide.total_cost_ms));
+    CHECK(free_ring.ok && free_ring.total_cost_ms <= wide.total_cost_ms - ring_ms + 1e-6);
+    CHECK(wide.walk_result.stage_ring_bytes <= free_ring.walk_result.stage_ring_bytes);
   }
 
   // The first shape the automatic search quoted spills to pageable RAM; the search then quoted one narrower kernel
