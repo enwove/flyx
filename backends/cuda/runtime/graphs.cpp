@@ -374,11 +374,15 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   auto counted_bytes = [&](const flyx_plan* plan, const PlanGraph& g) -> size_t {
     return g.counted ? g.bytes : pending ? pending_round_graph_bytes(m, plan, g) : 0;
   };
+  // An adaptive plan's graph is its conditional graph, held only where the session's rounds may stop on the device
+  // (adaptive_graph::can_stop, a PLE store off the device included; auto spill: while no layer is pageable); elsewhere
+  // the core runs fixed widths in its place (seq_stops_on_device) and the plan holds no graph.
+  const bool may_stop_on_device = s.graphs && !s.stop_graph_failed && (s.page_layers.empty() || s.page_spill_auto) &&
+                                  !m->paged_any_pageable_decode;
   // When a drafter has an on-device adaptive graph that covers its verify checkpoints, flat non-adaptive plans for the
-  // same drafter within that width are subsumed (if a session falls back to flat, make_room evicts the adaptive graph).
-  const bool can_stop_on_device =
-      s.graphs && !s.stop_graph_failed && s.page_layers.empty() && !s.page_spill_auto && s.ple_stages.empty() &&
-      !m->paged_any_pageable_decode;
+  // same drafter within that width are subsumed (if a session's rounds stop stopping on the device, make_room evicts
+  // the adaptive graph).
+  const bool can_stop_on_device = may_stop_on_device && !s.page_spill_auto;
   auto subsumed_by_adaptive = [&](const flyx_plan* plan) -> bool {
     if (!can_stop_on_device || !plan || plan->adaptive() || !plan->has_draft || plan->tree || plan->nodes.empty())
       return false;
@@ -396,11 +400,12 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     // Not counted yet (nor pending its pack), a capture that failed, or subsumed by an adaptive graph.  A plan priced
     // at its provisional estimate subsumes none: subsumed_by_adaptive reads counts alone.
     const size_t bytes = counted_bytes(plan, g);
-    if (!bytes || subsumed_by_adaptive(plan)) continue;
+    if (!bytes || subsumed_by_adaptive(plan) || (plan->adaptive() && !may_stop_on_device)) continue;
     const size_t steps = window ? size_t(g.mtp_steps) : 0;
     size_t round = 0;
     if (s.page_spill_auto) {
-      // Auto mode may instantiate either all-pinned adaptive graphs or flat pageable graphs (up to s.copies layers).
+      // Auto mode may instantiate either all-pinned graphs (an adaptive plan's conditional one among them) or fixed
+      // plans' pageable graphs (up to s.copies layers); an adaptive plan runs no round while a layer is pageable.
       const size_t ad_branches = plan->adaptive() ? std::max<size_t>(1, plan->checkpoints.size()) : 1;
       const size_t round_pinned = bytes + (ad_branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
                                   ad_branches * (others * kGraphOtherBytes + fork_bytes);
@@ -408,11 +413,10 @@ size_t graph_keep(const flyx_seq& s, bool count) {
       const size_t page_o = s.copies > 0 ? size_t(s.copies) : 0;
       const size_t round_paged = bytes + (kernels + page_k + kMtpWindowNodes * steps) * m->graph_prices.kernel +
                                  (others + page_o) * kGraphOtherBytes + fork_bytes;
-      round = std::max(round_pinned, round_paged);
+      round = plan->adaptive() ? round_pinned : std::max(round_pinned, round_paged);
     } else {
-      const size_t branches = (plan->adaptive() && s.page_layers.empty())
-                                  ? std::max<size_t>(1, plan->checkpoints.size())
-                                  : 1;
+      // An adaptive plan here stops on the device (may_stop_on_device): its conditional graph's verify branches.
+      const size_t branches = plan->adaptive() ? std::max<size_t>(1, plan->checkpoints.size()) : 1;
       round = bytes + (branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
               branches * (others * kGraphOtherBytes + fork_bytes);
     }

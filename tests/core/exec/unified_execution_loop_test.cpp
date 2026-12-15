@@ -1,12 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unit tests for UnifiedExecutionLoop, UnifiedPlanner (2D offload without horizon), PlanAllocator,
 // HardwareSpeeds + SpeedFeedbackQueue, and ObjectScope + BoundModelTree session binding.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -243,10 +245,19 @@ struct MockBackendState {
   int last_phase = -1;
 };
 
-int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_clear(flyx_bmodel*) { return 0; }
+int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
   auto* st = reinterpret_cast<MockBackendState*>(bm);
   ++st->set_plan_calls;
-  st->last_phase = plan ? int(plan->phase) : -1;
+  st->last_phase = plan ? 0 : -1;
+  return 0;
+}
+int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
+  auto* st = reinterpret_cast<MockBackendState*>(bm);
+  ++st->set_plan_calls;
+  st->last_phase = plan ? 1 : -1;
   return 0;
 }
 
@@ -340,7 +351,11 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   flyx_backend_api mock_api{};
   mock_api.abi_version = FLYX_BACKEND_ABI_VERSION;
   mock_api.struct_size = sizeof(flyx_backend_api);
-  mock_api.set_resource_plan = mock_set_resource_plan;
+  mock_api.reserve_resources = mock_reserve;
+  mock_api.place_weights = mock_place;
+  mock_api.enter_prefill = mock_enter_prefill;
+  mock_api.enter_decode = mock_enter_decode;
+  mock_api.clear_resources = mock_clear;
 
   LoopContext lctx;
   lctx.api = &mock_api;
@@ -1414,13 +1429,22 @@ int mock_startup_pcie(int direction, int /*pinned*/, uint64_t /*bytes*/, int /*r
   return 0;
 }
 
+// A pinned allocation and its release each take a measurable time (as cudaHostAlloc / cudaFreeHost do).
+void mock_pin_latency() {
+  const auto t0 = std::chrono::steady_clock::now();
+  while (std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(2)) {
+  }
+}
+
 void* mock_host_alloc(size_t bytes) {
   if (g_mock_probe) g_mock_probe->host_alloc_calls++;
+  mock_pin_latency();
   return std::malloc(bytes);
 }
 
 void mock_host_free(void* p) {
   if (g_mock_probe) g_mock_probe->host_free_calls++;
+  mock_pin_latency();
   std::free(p);
 }
 
@@ -1435,8 +1459,8 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->link_mapped = 53.0e9;
   out->host_read_measured = 51.0e9;
   out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
-  out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel — MUST NOT be picked via std::max!
-  out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel — MUST be picked!
+  out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel â€” MUST NOT be picked via std::max!
+  out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel â€” MUST be picked!
   out->cpu_cold_flops[0] = 500.0e9;
   out->cpu_cold_flops[1] = 140.0e9;
   out->gather_overhead_ms = 0.057;
@@ -1505,6 +1529,17 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(st.pcie_calls[2] == 1);
   CHECK(st.host_alloc_calls == 2);  // 1T stage + MT copy-back, each once
   CHECK(st.host_free_calls == 2);
+  // The two pinned buffers also time pinned allocation + release (mock: >= 2 ms each way, 128 MiB).
+  CHECK(sp1.host_pin_alloc_bytes_per_ms > 0.0);
+  CHECK(sp1.host_pin_alloc_bytes_per_ms <= double(128ull << 20) / 4.0);
+  CHECK(sp1.query_metric(MetricId::kHostPinAllocBpms) == sp1.host_pin_alloc_bytes_per_ms);
+  {
+    bool v3_file = false;
+    for (const auto& e : std::filesystem::directory_iterator(tmp_dir, ec)) {
+      v3_file = v3_file || e.path().filename().string().rfind("hw_profile_v3_", 0) == 0;
+    }
+    CHECK(v3_file);
+  }
   CHECK(st.plan_facts_calls == 1);
   CHECK(st.event_ovh_calls == 1);
 
@@ -1530,7 +1565,7 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 53.0e6) < 1.0);
   CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
 
-  // 3. Second populate must hit hw_profile_v2 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
+  // 3. Second populate must hit hw_profile_v3 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
   HardwareSpeeds sp2{};
   HardwareProbeAudit audit2{};
   CHECK(reg.populate(req, &sp2, &audit2));
@@ -1543,6 +1578,8 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp2.pcie_h2d_bytes_per_ms - sp1.pcie_h2d_bytes_per_ms) < 1.0);
   CHECK(std::fabs(sp2.stage_bytes_per_ms - sp1.stage_bytes_per_ms) < 1.0);
   CHECK(std::fabs(sp2.decode_copy_bytes_per_ms - sp1.decode_copy_bytes_per_ms) < 1.0);
+  CHECK(std::fabs(sp2.host_pin_alloc_bytes_per_ms - sp1.host_pin_alloc_bytes_per_ms) <=
+        1e-6 * sp1.host_pin_alloc_bytes_per_ms);
 
   // Gate 4 evidence: automatic CPU requires valid backend evidence. The default (no evidence) stays false.
   CHECK(!HardwareSpeeds{}.cpu_cold_bit_exact_with_gpu);
@@ -2409,6 +2446,37 @@ void test_p2_unified_transition_and_huber_telemetry() {
   CHECK(std::fabs(tt.d2h_ms - 5.0) < 1e-6);
   CHECK(std::fabs(tt.vmm_ms - 4.0) < 1e-6);
   CHECK(std::fabs(tt.total_ms - 9.0) < 1e-6);  // max(3.5, 5.0) + 4.0 = 9.0 ms!
+  CHECK(tt.stage_ring_alloc_ms == 0.0);
+
+  // 1b. Pageable D2H lands in a pinned bounce and is copied out by the CPU: priced at min(copy, D2H), not pinned D2H.
+  //     Both pageable directions share that one CPU copy (PCIe itself is full duplex).
+  {
+    HardwareSpeeds pg = sp;
+    pg.vmm.reset();
+    TransitionBytes out_only{};
+    out_only.d2h_pageable_bytes = 40ull * 1000000ull;  // 2.0 ms @ min(20, 40) MB/ms (pinned D2H would be 1.0 ms)
+    const TransitionTiming o = pg.price_transition_components(out_only);
+    CHECK(std::fabs(o.d2h_ms - 2.0) < 1e-9 && std::fabs(o.total_ms - 2.0) < 1e-9);
+    TransitionBytes both = out_only;
+    both.h2d_pageable_bytes = 30ull * 1000000ull;  // 1.5 ms alone; the CPU bounces 70 MB at 20 MB/ms = 3.5 ms
+    const TransitionTiming b = pg.price_transition_components(both);
+    CHECK(std::fabs(b.decode_copy_back_ms - 1.5) < 1e-9 && std::fabs(b.d2h_ms - 2.0) < 1e-9);
+    CHECK(std::fabs(b.total_ms - 3.5) < 1e-9);
+    // A pinned D2H beside a pageable H2D still runs full duplex: max(1.5, 1.0) and the bounce (1.5) alone.
+    TransitionBytes mixed{};
+    mixed.h2d_pageable_bytes = 30ull * 1000000ull;
+    mixed.d2h_bytes = 40ull * 1000000ull;
+    CHECK(std::fabs(pg.price_transition_ms(mixed) - 1.5) < 1e-9);
+
+    // 1c. The stage ring's pinned allocation: free while unmeasured, then bytes / host_pin_alloc_bytes_per_ms.
+    TransitionBytes ring = both;
+    ring.stage_ring_alloc_bytes = 10ull * 1000000ull;
+    CHECK(std::fabs(pg.price_transition_ms(ring) - 3.5) < 1e-9);
+    pg.host_pin_alloc_bytes_per_ms = 2.0e6;  // ~2 GB/s, the order of a WDDM cudaHostAlloc of a large block
+    const TransitionTiming r = pg.price_transition_components(ring);
+    CHECK(std::fabs(r.stage_ring_alloc_ms - 5.0) < 1e-9 && std::fabs(r.total_ms - 8.5) < 1e-9);
+    CHECK(std::fabs(pg.query_metric(MetricId::kHostPinAllocBpms) - 2.0e6) < 1e-9);
+  }
 
   // 2. Huber-bounded ingest: resists a single 10x OS stall outlier while tracking real steady shifts.
   const double h2d_before = sp.pcie_h2d_bytes_per_ms;
@@ -2712,7 +2780,11 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   flyx_backend_api api{};
   api.abi_version = FLYX_BACKEND_ABI_VERSION;
   api.struct_size = sizeof(api);
-  api.set_resource_plan = mock_set_resource_plan;
+  api.reserve_resources = mock_reserve;
+  api.place_weights = mock_place;
+  api.enter_prefill = mock_enter_prefill;
+  api.enter_decode = mock_enter_decode;
+  api.clear_resources = mock_clear;
   LoopContext ctx;
   ctx.model = &model;
   ctx.allocator = &allocator;
@@ -2731,6 +2803,194 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(swap.added_experts == 8 && swap.evicted_experts == 8);
   CHECK(swap.worth_swapping);
   CHECK(backend.set_plan_calls == 1);
+}
+
+// Seeded multinomial counts: n draws from p by inverse CDF on mt19937_64's fully specified stream (no
+// implementation-defined std:: distribution), so every standard library draws the same counts.
+std::vector<uint64_t> heat_multinomial(const std::vector<double>& p, int n, uint64_t seed) {
+  std::vector<double> cdf(p.size());
+  double acc = 0.0;
+  for (size_t i = 0; i < p.size(); ++i) cdf[i] = (acc += p[i]);
+  std::mt19937_64 rng(seed);
+  std::vector<uint64_t> counts(p.size(), 0);
+  for (int k = 0; k < n; ++k) {
+    const double u = double(rng() >> 11) * (1.0 / 9007199254740992.0) * acc;
+    const size_t i = size_t(std::upper_bound(cdf.begin(), cdf.end(), u) - cdf.begin());
+    ++counts[std::min(i, p.size() - 1)];
+  }
+  return counts;
+}
+
+std::vector<double> heat_shares(const ExpertHeatTable& heat, int layer, int n) {
+  std::vector<double> v(static_cast<size_t>(n));
+  for (int e = 0; e < n; ++e) v[size_t(e)] = heat.expert_share(layer, e, n);
+  return v;
+}
+
+// Routing mass p_true puts on the k experts `share` ranks highest (a decode layout holding k experts).
+double heat_hit_rate(const std::vector<double>& share, const std::vector<double>& p_true, int k) {
+  std::vector<int> idx(share.size());
+  for (size_t i = 0; i < idx.size(); ++i) idx[i] = int(i);
+  std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return share[size_t(a)] > share[size_t(b)]; });
+  double hit = 0.0;
+  for (int j = 0; j < k; ++j) hit += p_true[size_t(idx[size_t(j)])];
+  return hit;
+}
+
+// 256 experts routed ~1/rank, ranks scattered over expert ids by a seeded Fisher-Yates (a skewed MoE layer).
+std::vector<double> heat_zipf_profile(int n) {
+  std::vector<double> p(static_cast<size_t>(n));
+  double sum = 0.0;
+  for (int r = 0; r < n; ++r) sum += (p[size_t(r)] = 1.0 / double(r + 1));
+  for (double& x : p) x /= sum;
+  std::mt19937_64 rng(7);
+  for (int i = n - 1; i > 0; --i) std::swap(p[size_t(i)], p[size_t(rng() % uint64_t(i + 1))]);
+  return p;
+}
+
+void test_expert_heat_empirical_prior_and_james_stein() {
+  // a) A measured decode profile (set_layer_prior(..., /*empirical_decode=*/true), Engine's expert_prior_scores) is
+  //    not overwritten by a long prompt's prefill routing before a finished reply fits prompt_mix: 32K tokens at top-8
+  //    routed only to experts the profile holds cold move at most 5% of the layer's mass, where a declared prior
+  //    (default false) still moves ~30%.  A finished reply that follows the prompt then lifts prompt_mix by MLE.
+  {
+    constexpr int kE = 64;
+    std::vector<double> profile(kE, 1.0);
+    for (int e = 32; e < kE; ++e) profile[size_t(e)] = 1e-4;
+    std::vector<uint64_t> prompt(kE, 0);
+    for (int e = 32; e < kE; ++e) prompt[size_t(e)] = 32768ull * 8 / 32;
+    auto cold_mass = [&](const ExpertHeatTable& h) {
+      double m = 0.0;
+      for (int e = 32; e < kE; ++e) m += h.expert_share(0, e, kE);
+      return m;
+    };
+    ExpertHeatTable empirical;
+    empirical.set_layer_prior(0, profile, /*empirical_decode=*/true);
+    CHECK(empirical.layer_stats(0).empirical_prior);
+    const uint64_t v_seed = empirical.version();
+    empirical.set_layer_prior(0, profile, /*empirical_decode=*/true);  // republished on the same load: no change
+    CHECK(empirical.version() == v_seed);
+    CHECK(empirical.layer_stats(0).empirical_prior);
+    ExpertHeatTable declared;
+    declared.set_layer_prior(0, profile);
+    CHECK(!declared.layer_stats(0).empirical_prior);
+
+    const double before = cold_mass(empirical);
+    CHECK(before < 1e-3);
+    (void)empirical.observe_prompt(0, prompt);
+    (void)declared.observe_prompt(0, prompt);
+    const double moved_empirical = cold_mass(empirical) - before;
+    const double moved_declared = cold_mass(declared) - before;
+    CHECK(moved_empirical > 0.03 && moved_empirical <= 0.05);
+    CHECK(moved_declared > 0.25 && moved_declared <= 0.30);
+
+    // The reply follows the prompt: prompt_mix is fitted from it, and the prompt then leads the layer.
+    std::vector<uint64_t> reply(kE, 0);
+    for (int e = 32; e < kE; ++e) reply[size_t(e)] = 32;
+    (void)empirical.observe_decode(0, reply);
+    CHECK(empirical.layer_stats(0).prompt_mix > 0.50);
+    CHECK(cold_mass(empirical) > 0.50);
+
+    // A model-tree seed replacing the prior makes it a declared one again.
+    ModuleNode root;
+    root.kind = ModuleKind::model;
+    for (int e = 0; e < kE; ++e) {
+      ModuleNode en;
+      en.kind = ModuleKind::expert;
+      en.physical_layer = 0;
+      en.expert_index = e;
+      WeightBlock wb;
+      wb.kind = ObjectKind::expert_group;
+      wb.n_experts = kE;
+      wb.prior_heat = double(e + 1);
+      en.weights.push_back(wb);
+      root.children.push_back(std::move(en));
+    }
+    ExpertHeatTable reseeded;
+    reseeded.set_layer_prior(0, profile, /*empirical_decode=*/true);
+    reseeded.seed_from_model_tree(root);
+    CHECK(!reseeded.layer_stats(0).empirical_prior);
+  }
+
+  constexpr int kE = 256;
+  constexpr int kRoutes = 768;   // ~96 tokens at top-8
+  constexpr int kResident = 128;
+  const std::vector<double> profile = heat_zipf_profile(kE);
+  ExpertHeatTable base;
+  base.set_layer_prior(0, profile);
+  const std::vector<double> p0 = heat_shares(base, 0, kE);
+  const double hit_planned = heat_hit_rate(p0, p0, kResident);
+
+  // b) Stationary null: the reply routes exactly as the blend predicts.  Its counts differ from p0 by sampling noise
+  //    only, so the James-Stein weight stays near zero and the blend barely moves; the fixed N / (N + 512) weight this
+  //    replaced (0.60 here) chased that noise and lost hit rate out of sample.
+  {
+    constexpr int kTrials = 16;
+    double sum_w = 0.0, sum_l1 = 0.0, max_l1 = 0.0, sum_hit = 0.0, sum_hit_fixed = 0.0;
+    for (int t = 0; t < kTrials; ++t) {
+      const std::vector<uint64_t> counts = heat_multinomial(p0, kRoutes, 1000 + uint64_t(t));
+      ExpertHeatTable heat = base;
+      (void)heat.observe_active_decode(0, counts);
+      const std::vector<double> after = heat_shares(heat, 0, kE);
+      double l1 = 0.0;
+      for (int e = 0; e < kE; ++e) l1 += std::fabs(after[size_t(e)] - p0[size_t(e)]);
+      const double w = heat.layer_stats(0).active_decode_weight;
+      CHECK(w == ExpertHeatTable::active_decode_weight(counts, p0));
+      sum_w += w;
+      sum_l1 += l1;
+      max_l1 = std::max(max_l1, l1);
+      sum_hit += heat_hit_rate(after, p0, kResident) - hit_planned;
+      const double w_fixed = double(kRoutes) / double(kRoutes + 512);
+      std::vector<double> fixed_blend(static_cast<size_t>(kE));
+      for (int e = 0; e < kE; ++e)
+        fixed_blend[size_t(e)] = w_fixed * double(counts[size_t(e)]) / kRoutes + (1.0 - w_fixed) * p0[size_t(e)];
+      sum_hit_fixed += heat_hit_rate(fixed_blend, p0, kResident) - hit_planned;
+    }
+    CHECK(sum_w / kTrials < 0.06);
+    CHECK(sum_l1 / kTrials < 0.02);
+    CHECK(max_l1 < 0.08);
+    CHECK(sum_hit / kTrials > -0.002);
+    CHECK(sum_hit_fixed / kTrials < -0.01);  // the noise the fixed weight followed cost over 1% hit rate
+  }
+
+  // c) A real regime shift: the 40 experts just outside the planned resident set route 5x as often.  The shift is far
+  //    above the sampling noise, so the weight is large, version() moves, and the blend's top 128 catch the new set.
+  {
+    std::vector<int> rank(kE);
+    for (int e = 0; e < kE; ++e) rank[size_t(e)] = e;
+    std::stable_sort(rank.begin(), rank.end(), [&](int a, int b) { return p0[size_t(a)] > p0[size_t(b)]; });
+    std::vector<double> p_true = p0;
+    for (int j = kResident; j < kResident + 40; ++j) p_true[size_t(rank[size_t(j)])] *= 5.0;
+    double norm = 0.0;
+    for (double x : p_true) norm += x;
+    for (double& x : p_true) x /= norm;
+    const double hit_stale = heat_hit_rate(p0, p_true, kResident);
+    const double hit_best = heat_hit_rate(p_true, p_true, kResident);
+    CHECK(hit_best > hit_stale + 0.10);
+    constexpr int kTrials = 8;
+    double min_w = 1.0, sum_gain = 0.0;
+    for (int t = 0; t < kTrials; ++t) {
+      const std::vector<uint64_t> counts = heat_multinomial(p_true, kRoutes, 2000 + uint64_t(t));
+      ExpertHeatTable heat = base;
+      const uint64_t v0 = heat.version();
+      CHECK(heat.observe_active_decode(0, counts));
+      CHECK(heat.version() > v0);
+      min_w = std::min(min_w, heat.layer_stats(0).active_decode_weight);
+      sum_gain += heat_hit_rate(heat_shares(heat, 0, kE), p_true, kResident) - hit_stale;
+    }
+    CHECK(min_w > 0.40);
+    CHECK(sum_gain / kTrials > 0.6 * (hit_best - hit_stale));
+  }
+
+  // Small samples: one token's routes (8) never move the blend, and the weight never exceeds N / (N + 64).
+  {
+    std::vector<uint64_t> one_token(kE, 0);
+    for (int j = 0; j < 8; ++j) one_token[size_t(j * 31 % kE)] = 1;
+    CHECK(ExpertHeatTable::active_decode_weight(one_token, p0) <= 8.0 / 72.0);
+    std::vector<uint64_t> single(kE, 0);
+    single[3] = 1;
+    CHECK(ExpertHeatTable::active_decode_weight(single, p0) == 0.0);
+  }
 }
 
 constexpr uint32_t kR4WeightClasses =
@@ -2906,6 +3166,201 @@ void test_r4_move_in_flips_solver_optimum() {
     const MoveInCost pinned_a = count_move_in(m, a_wp, {kMoveInNoDeviceCopy, kMoveInDeviceCopy}, {1, 0}, {}, 2 * MiB, false);
     CHECK(pinned_a.entered_objects == 0 && pinned_a.left_objects == 1);
   }
+
+  // A single-copy retiree is saved to its own host tier: a pageable one (named by host_pageable or by host_tier alone)
+  // bounces through the CPU copy, and the move pays the slower of that and the D2H link; a pinned one pays D2H alone.
+  {
+    const WalkPlan a_wp = mask_plan(1);
+    const std::vector<uint8_t> src = {kMoveInNoDeviceCopy, kMoveInDeviceOnly};
+    const MoveInCost to_pinned = count_move_in(m, a_wp, src, {}, {}, 2 * MiB, false);
+    CHECK(to_pinned.d2h_bytes == 8 * MiB && to_pinned.d2h_pageable_bytes == 0 && to_pinned.estimated);
+    WalkPlan by_flag = a_wp;
+    by_flag.host_pageable.assign(m.objects.size(), 0);
+    by_flag.host_pageable[1] = 1;
+    const MoveInCost flag_pg = count_move_in(m, by_flag, src, {}, {}, 2 * MiB, false);
+    CHECK(flag_pg.d2h_bytes == 0 && flag_pg.d2h_pageable_bytes == 8 * MiB && flag_pg.estimated);
+    WalkPlan by_tier = a_wp;
+    by_tier.host_pageable.clear();
+    by_tier.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    by_tier.host_tier[1] = int8_t(FLYX_RES_HOST_PAGEABLE);
+    const MoveInCost tier_pg = count_move_in(m, by_tier, src, {}, {}, 2 * MiB, false);
+    CHECK(tier_pg.d2h_bytes == 0 && tier_pg.d2h_pageable_bytes == 8 * MiB && tier_pg.h2d_pinned_bytes == 8 * MiB);
+    // A enters pinned (8 MiB at 1 MiB/ms) beside B's exit: pinned D2H at 1 MiB/ms is 8 ms, full duplex; pageable at the
+    // 0.5 MiB/ms copy is 16 ms, the bounce alone.
+    PrefillStepSpeeds sp = base.speeds;
+    sp.decode_pageable_copy_bytes_per_ms = 0.5 * double(MiB);
+    CHECK(r4_near(price_move_in_ms(to_pinned, sp), 8.0));
+    CHECK(r4_near(price_move_in_ms(tier_pg, sp), 16.0));
+    CHECK(r4_near(price_move_in_ms(flag_pg, sp), 16.0));
+    // The candidate's stage ring: unpriced while the pinned allocation rate is unmeasured, after the copies otherwise,
+    // and the two overloads agree.
+    MoveInCost ring = to_pinned;
+    ring.stage_ring_alloc_bytes = 4 * MiB;
+    CHECK(r4_near(price_move_in_ms(ring, sp), 8.0));
+    sp.host_pin_alloc_bytes_per_ms = 2.0 * double(MiB);
+    CHECK(r4_near(price_move_in_ms(ring, sp), 10.0));
+    HardwareSpeeds hs;
+    hs.pcie_h2d_bytes_per_ms = sp.pcie_h2d_bytes_per_ms;
+    hs.pcie_d2h_bytes_per_ms = sp.pcie_d2h_bytes_per_ms;
+    hs.stage_bytes_per_ms = sp.stage_bytes_per_ms;
+    hs.decode_copy_bytes_per_ms = sp.decode_pageable_copy_bytes_per_ms;
+    hs.host_pin_alloc_bytes_per_ms = sp.host_pin_alloc_bytes_per_ms;
+    CHECK(price_move_in_ms(ring, hs) == price_move_in_ms(ring, sp));
+
+    // The solver's one-walk evaluation charges each candidate its own stage ring (WalkResult::stage_ring_bytes).
+    ResidencySolverInput rated = empty_src;
+    rated.speeds.host_pin_alloc_bytes_per_ms = 2.0 * double(MiB);
+    ResidencySolverResult with_ring;
+    CHECK(solve(rated, &with_ring) >= 0);
+    CHECK(with_ring.timing.move_in.stage_ring_alloc_bytes == with_ring.walk_result.stage_ring_bytes);
+    MoveInCost expect = with_ring.timing.move_in;
+    expect.ms = 0.0;
+    CHECK(r4_near(with_ring.timing.move_in.ms, price_move_in_ms(expect, rated.speeds)));
+  }
+}
+
+// Pinned-RAM cliff: the full-width pass leaves so little device memory that, under single_copy, its streamed weights
+// outgrow the pinned budget and spill to pageable RAM through a freshly allocated stage ring; a narrower layer-major
+// kernel holds more on the device and streams within pinned RAM.  With a measured pinned allocation rate, the planner
+// prices that ring and the pageable bounce, and picks the narrower shape: the one with the lower quoted total.
+ResourceManifest build_pin_cliff_manifest(const ManifestRequest& mr) {
+  constexpr uint64_t MiB = 1ull << 20;
+  ResourceManifest m;
+  const int n_layers = 4;
+  const int n_exp = 16;
+  m.visits = n_layers;
+  auto add_obj = [&](const std::string& name, ObjectKind kind, ObjectOwner owner, int part, uint64_t bytes,
+                     int e_first = 0, int e_cnt = 0) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = owner;
+    o.part = part;
+    o.scope = default_object_scope(kind);
+    o.bytes = bytes;
+    o.persistent = kind == ObjectKind::kv_exact;
+    o.key = default_object_key(kind, owner, part);
+    o.expert_first = e_first;
+    o.expert_count = e_cnt;
+    return m.add_object(std::move(o));
+  };
+  const int head_id = add_obj("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 0, 32 * MiB);
+  std::vector<int> dense_ids, kv_ids;
+  std::vector<std::vector<int>> exp_ids(static_cast<size_t>(n_layers));
+  for (int l = 0; l < n_layers; ++l) {
+    dense_ids.push_back(add_obj("d" + std::to_string(l), ObjectKind::dense_weights, {OwnerKind::layer, l}, 0, 32 * MiB));
+    kv_ids.push_back(add_obj("kv" + std::to_string(l), ObjectKind::kv_exact, {OwnerKind::visit, l}, 0, 16 * MiB));
+    for (int e = 0; e < n_exp; ++e) {
+      exp_ids[size_t(l)].push_back(add_obj("e" + std::to_string(l) + "_" + std::to_string(e), ObjectKind::expert_group,
+                                           {OwnerKind::layer, l}, e, 32 * MiB, e, 1));
+    }
+  }
+  const int pass_r = mr.pass_rows > 0 ? mr.pass_rows : std::max(mr.rows, 1);
+  const int sub_r =
+      (mr.order == ManifestOrder::layer_by_layer && mr.sub_rows > 0 && mr.sub_rows < pass_r) ? mr.sub_rows : pass_r;
+  const int n_sub = (pass_r + sub_r - 1) / sub_r;
+  const uint64_t ws = 16 * MiB + uint64_t(sub_r) * (256ull << 10);  // 256 KiB of workspace per kernel row
+  for (int l = 0; l < n_layers; ++l) {
+    for (int sb = 0; sb < n_sub; ++sb) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.visit = l;
+      st.physical_layer = l;
+      st.slice = 0;
+      st.rows = std::min(sub_r, pass_r - sb * sub_r);
+      st.workspace_carry_bytes = ws;
+      st.uses.push_back(StepUse{dense_ids[size_t(l)], 0, 32 * MiB, Access::read, 0, 0});
+      st.uses.push_back(StepUse{kv_ids[size_t(l)], 0, 16 * MiB, Access::read_write, 16 * MiB, 0});
+      for (int eid : exp_ids[size_t(l)]) st.uses.push_back(StepUse{eid, 0, 32 * MiB, Access::read, 0, 0});
+      m.steps.push_back(std::move(st));
+    }
+  }
+  ResourceStep hst;
+  hst.kind = StepKind::head;
+  hst.rows = 1;
+  hst.uses.push_back(StepUse{head_id, 0, 32 * MiB, Access::read, 0, 0});
+  m.steps.push_back(std::move(hst));
+  return m;
+}
+
+void test_pageable_cliff_prefers_narrower_shape() {
+  constexpr uint64_t MiB = 1ull << 20;
+  HardwareSpeeds speeds = make_test_speeds();
+  speeds.host_pin_alloc_bytes_per_ms = 2.0e6;  // ~2 GB/s: a WDDM-like cudaHostAlloc of a large contiguous block
+  auto kernel_width = [](const HandPlanShape& sh) {
+    const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
+    return (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows
+                                                                                                   : pass_r;
+  };
+  PlanRequest req;
+  req.speeds = &speeds;
+  req.build_manifest = build_pin_cliff_manifest;
+  req.work.rows = 4096;
+  req.work.pos_begin = 0;
+  req.work.max_ctx = 8192;
+  req.work.is_decode_round = false;
+  req.work.expert_group_size = 1;
+  req.state.active_classes_mask = ~0u;
+  req.state.single_copy_experts = true;
+  // Half of every layer's experts live in pageable RAM (fixed tiers): a shape that streams them needs a stage ring.
+  req.state.host_tiers_fixed = true;
+  for (int l = 0; l < 4; ++l) {
+    for (int e = 8; e < 16; ++e) {
+      req.state.fixed_host_pageable_keys.insert(default_object_key(ObjectKind::expert_group, {OwnerKind::layer, l}, e));
+    }
+  }
+  req.state.min_shape_rows = 256;
+  req.state.max_prefill_rows = 4096;
+  req.state.budgets.device_bytes = 3000 * MiB;
+  req.state.budgets.pinned_bytes = 1800 * MiB;
+  req.state.budgets.ram_bytes = 8192 * MiB;
+  req.state.decode_budgets = req.state.budgets;
+
+  std::vector<ShapeCandidateSummary> trace;
+  PlanRequest automatic = req;
+  automatic.evaluated_shapes = &trace;
+  UnifiedPlanner planner;
+  const UnifiedPlan pf = planner.plan(automatic);
+  CHECK(pf.ok && pf.phase == 0);
+  if (!pf.ok) return;
+
+  // The full-width pass quoted on its own: it fits, but spills and needs a stage ring.
+  PlanRequest wide_only = req;
+  wide_only.candidate_shapes = {HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 0}};
+  UnifiedPlanner wide_planner;
+  const UnifiedPlan wide = wide_planner.plan(wide_only);
+  CHECK(wide.ok);
+  if (!wide.ok) return;
+  CHECK(wide.walk_result.stage_ring_bytes > 0 && wide.walk_result.pageable_bytes > 0);
+  CHECK(wide.move_in.stage_ring_alloc_bytes == wide.walk_result.stage_ring_bytes);
+  const double ring_ms = double(wide.walk_result.stage_ring_bytes) / speeds.host_pin_alloc_bytes_per_ms;
+  CHECK(wide.move_in_ms >= ring_ms - 1e-6);
+  // Unmeasured, the same ring is free: the wide quote is lower by exactly its allocation.
+  {
+    HardwareSpeeds unmeasured = speeds;
+    unmeasured.host_pin_alloc_bytes_per_ms = 0.0;
+    PlanRequest r = wide_only;
+    r.speeds = &unmeasured;
+    UnifiedPlanner p;
+    const UnifiedPlan free_ring = p.plan(r);
+    CHECK(free_ring.ok && free_ring.walk_result.stage_ring_bytes == wide.walk_result.stage_ring_bytes);
+    CHECK(r4_near(free_ring.total_cost_ms + ring_ms, wide.total_cost_ms));
+  }
+
+  // The first shape the automatic search quoted spills to pageable RAM; the search then quoted one narrower kernel
+  // width, which streams within pinned RAM and costs less, and kept it.
+  CHECK(trace.size() >= 2);
+  if (trace.size() >= 2) {
+    const ShapeCandidateSummary& first = trace[0];
+    const ShapeCandidateSummary& narrower = trace[1];
+    CHECK(first.feasible && first.pageable_bytes > 0);
+    CHECK(narrower.feasible && kernel_width(narrower.shape) < kernel_width(first.shape));
+    CHECK(narrower.pageable_bytes < first.pageable_bytes && narrower.total_ms < first.total_ms);
+    CHECK(pf.total_cost_ms <= narrower.total_ms + 1e-6);
+  }
+  CHECK(kernel_width(pf.shape) < 4096);
+  CHECK(pf.walk_result.pageable_bytes == 0 && pf.walk_result.stage_ring_bytes == 0);
+  CHECK(pf.total_cost_ms < wide.total_cost_ms);
 }
 
 // R4 in the planner: the bound layout is read by object key (never by count), only for shared weight classes it knows,
@@ -3648,8 +4103,10 @@ int main() {
   test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price();
   test_p3_drafter_weights_dynamic_2d_offload();
   test_p4c_active_decode_heat_and_ski_rental();
+  test_expert_heat_empirical_prior_and_james_stein();
   test_r4_move_in_flips_solver_optimum();
   test_r4_move_in_from_bound_layout_by_key();
+  test_pageable_cliff_prefers_narrower_shape();
   test_r4_wide_cache_binds_position_session_and_source();
   test_shape_guards_budget_callback_refusals();
   test_shape_guards_cache_refuses_unavailable_shape();

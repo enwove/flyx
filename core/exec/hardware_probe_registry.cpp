@@ -17,12 +17,13 @@
 namespace flyx::exec {
 namespace {
 
-struct StaticHardwareProfileV2 {
+struct StaticHardwareProfileV3 {
   double pcie_h2d_bytes_per_ms = 0.0;
   double pcie_d2h_bytes_per_ms = 0.0;
   double gpu_hbm_bytes_per_ms = 0.0;
   double stage_bytes_per_ms = 0.0;
   double decode_copy_bytes_per_ms = 0.0;
+  double host_pin_alloc_bytes_per_ms = 0.0;
 };
 
 uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t h = 14695981039346656037ull) {
@@ -34,11 +35,11 @@ uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t h = 1469598103934665
   return h;
 }
 
-std::filesystem::path static_hw_profile_v2_path(const std::string& cache_dir, const flyx_backend_api* api,
+std::filesystem::path static_hw_profile_v3_path(const std::string& cache_dir, const flyx_backend_api* api,
                                                 const flyx_device_info& dev, bool have_dev, unsigned hw_threads) {
   if (cache_dir.empty()) return {};
   std::ostringstream key;
-  key << "v2|" << (api && api->name ? api->name : "unknown") << "|";
+  key << "v3|" << (api && api->name ? api->name : "unknown") << "|";
   if (have_dev) {
     key << dev.name << "|" << dev.sm_major << "." << dev.sm_minor << "|" << dev.sm_count << "|" << dev.mem_total;
   } else {
@@ -48,15 +49,15 @@ std::filesystem::path static_hw_profile_v2_path(const std::string& cache_dir, co
   const std::string ks = key.str();
   const uint64_t h = fnv1a_bytes(ks.data(), ks.size());
   char fname[64];
-  std::snprintf(fname, sizeof(fname), "hw_profile_v2_%016llx.txt", static_cast<unsigned long long>(h));
+  std::snprintf(fname, sizeof(fname), "hw_profile_v3_%016llx.txt", static_cast<unsigned long long>(h));
   return os::to_path(cache_dir) / fname;
 }
 
-bool load_static_hw_profile_v2(const std::filesystem::path& path, StaticHardwareProfileV2* out) {
+bool load_static_hw_profile_v3(const std::filesystem::path& path, StaticHardwareProfileV3* out) {
   if (path.empty() || !out) return false;
   const auto text = interfaces::read_small_file(path, 4096);
   if (!text) return false;
-  StaticHardwareProfileV2 p{};
+  StaticHardwareProfileV3 p{};
   int schema = 0;
   std::istringstream iss(*text);
   std::string line;
@@ -74,9 +75,11 @@ bool load_static_hw_profile_v2(const std::filesystem::path& path, StaticHardware
       else if (k == "gpu_hbm_bpms") p.gpu_hbm_bytes_per_ms = dv;
       else if (k == "stage_bpms") p.stage_bytes_per_ms = dv;
       else if (k == "decode_copy_bpms") p.decode_copy_bytes_per_ms = dv;
+      else if (k == "host_pin_alloc_bpms") p.host_pin_alloc_bytes_per_ms = dv;
     }
   }
-  if (schema != 2 || !(p.pcie_h2d_bytes_per_ms > 0.0) || !(p.pcie_d2h_bytes_per_ms > 0.0) ||
+  // host_pin_alloc_bpms may be absent (a backend whose allocation timed 0 ms): it then stays 0, unmeasured.
+  if (schema != 3 || !(p.pcie_h2d_bytes_per_ms > 0.0) || !(p.pcie_d2h_bytes_per_ms > 0.0) ||
       !(p.gpu_hbm_bytes_per_ms > 0.0) || !(p.stage_bytes_per_ms > 0.0) || !(p.decode_copy_bytes_per_ms > 0.0)) {
     return false;
   }
@@ -84,27 +87,33 @@ bool load_static_hw_profile_v2(const std::filesystem::path& path, StaticHardware
   return true;
 }
 
-void save_static_hw_profile_v2(const std::filesystem::path& path, const StaticHardwareProfileV2& p) {
+void save_static_hw_profile_v3(const std::filesystem::path& path, const StaticHardwareProfileV3& p) {
   if (path.empty()) return;
   char buf[512];
   const int n = std::snprintf(
       buf, sizeof(buf),
-      "schema=2\npcie_h2d_bpms=%.6f\npcie_d2h_bpms=%.6f\ngpu_hbm_bpms=%.6f\n"
-      "stage_bpms=%.6f\ndecode_copy_bpms=%.6f\n",
+      "schema=3\npcie_h2d_bpms=%.6f\npcie_d2h_bpms=%.6f\ngpu_hbm_bpms=%.6f\n"
+      "stage_bpms=%.6f\ndecode_copy_bpms=%.6f\nhost_pin_alloc_bpms=%.6f\n",
       p.pcie_h2d_bytes_per_ms, p.pcie_d2h_bytes_per_ms, p.gpu_hbm_bytes_per_ms, p.stage_bytes_per_ms,
-      p.decode_copy_bytes_per_ms);
+      p.decode_copy_bytes_per_ms, p.host_pin_alloc_bytes_per_ms);
   if (n > 0 && size_t(n) < sizeof(buf)) {
     (void)interfaces::write_file_atomic(path, std::string_view(buf, size_t(n)));
   }
 }
 
-// Striped CPU pageable -> pinned copy micro-bench (128 MiB x 2 avg, ~15-20 ms on DDR5; exceeds L3).
-double measure_cpu_stage_rate(const flyx_backend_api* api, size_t n_threads) {
+constexpr size_t kStageProbeBytes = size_t(128) << 20;
+
+// Striped CPU pageable -> pinned copy micro-bench (128 MiB x 2 avg, ~15-20 ms on DDR5; exceeds L3).  With
+// `alloc_free_ms`, also the wall time of the pinned destination's host_alloc plus its host_free (0 when not timed).
+double measure_cpu_stage_rate(const flyx_backend_api* api, size_t n_threads, double* alloc_free_ms = nullptr) {
+  if (alloc_free_ms) *alloc_free_ms = 0.0;
   if (!api || !api->host_alloc || !api->host_free) return 0.0;
-  constexpr size_t kProbeBytes = size_t(128) << 20;
+  constexpr size_t kProbeBytes = kStageProbeBytes;
   constexpr size_t kAlign = 4096;
   std::vector<uint8_t> src(kProbeBytes, uint8_t{0x5A});
+  const double t_alloc0 = os::now_ms();
   void* dst_raw = api->host_alloc(kProbeBytes);
+  const double alloc_ms = std::max(0.0, os::now_ms() - t_alloc0);
   if (!dst_raw) return 0.0;
   auto* dst = static_cast<uint8_t*>(dst_raw);
   std::memset(dst, 0, kProbeBytes);
@@ -137,7 +146,10 @@ double measure_cpu_stage_rate(const flyx_backend_api* api, size_t n_threads) {
     run_copy();
     samples[i] = std::max(1e-6, os::now_ms() - t0);
   }
+  const double t_free0 = os::now_ms();
   api->host_free(dst_raw);
+  const double free_ms = std::max(0.0, os::now_ms() - t_free0);
+  if (alloc_free_ms) *alloc_free_ms = alloc_ms + free_ms;
   return double(kProbeBytes) / (0.5 * (samples[0] + samples[1]));
 }
 
@@ -210,10 +222,10 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
   flyx_device_info dev{};
   const bool have_dev = (req.api->probe && req.api->probe(&dev) == 0 && dev.mem_total > 0);
   const unsigned hw = std::thread::hardware_concurrency();
-  const std::filesystem::path cache_path = static_hw_profile_v2_path(req.cache_dir, req.api, dev, have_dev, hw);
+  const std::filesystem::path cache_path = static_hw_profile_v3_path(req.cache_dir, req.api, dev, have_dev, hw);
 
-  StaticHardwareProfileV2 static_hw{};
-  const bool cache_hit = load_static_hw_profile_v2(cache_path, &static_hw);
+  StaticHardwareProfileV3 static_hw{};
+  const bool cache_hit = load_static_hw_profile_v3(cache_path, &static_hw);
   if (audit) audit->cache_hit = cache_hit;
   if (cache_hit) {
     out->pcie_h2d_bytes_per_ms = static_hw.pcie_h2d_bytes_per_ms;
@@ -221,6 +233,7 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
     out->gpu_hbm_bytes_per_ms = static_hw.gpu_hbm_bytes_per_ms;
     out->stage_bytes_per_ms = static_hw.stage_bytes_per_ms;
     out->decode_copy_bytes_per_ms = static_hw.decode_copy_bytes_per_ms;
+    out->host_pin_alloc_bytes_per_ms = static_hw.host_pin_alloc_bytes_per_ms;
   } else {
     // probe_group = "pcie_dma": measure pinned H2D & D2H ceiling once (32 MiB x 3 reps).
     if (req.api->startup_measure_pcie) {
@@ -258,16 +271,20 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
     // probe_group = "cpu_stage": measure 1-thread staging (scaled by 2/3 under concurrent DMA) and MT copy-back once.
     note_group("cpu_stage");
     const size_t mt_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
-    const double solo_stage = measure_cpu_stage_rate(req.api, 1);
+    // The same two pinned buffers time pinned allocation: the second (the driver warm) first, else the first.
+    double alloc_free_solo_ms = 0.0, alloc_free_mt_ms = 0.0;
+    const double solo_stage = measure_cpu_stage_rate(req.api, 1, &alloc_free_solo_ms);
     out->stage_bytes_per_ms = solo_stage * (2.0 / 3.0);
-    out->decode_copy_bytes_per_ms = measure_cpu_stage_rate(req.api, mt_threads);
+    out->decode_copy_bytes_per_ms = measure_cpu_stage_rate(req.api, mt_threads, &alloc_free_mt_ms);
+    const double alloc_free_ms = alloc_free_mt_ms > 0.0 ? alloc_free_mt_ms : alloc_free_solo_ms;
+    out->host_pin_alloc_bytes_per_ms = (alloc_free_ms > 0.0) ? double(kStageProbeBytes) / alloc_free_ms : 0.0;
     if (!(out->stage_bytes_per_ms > 0.0)) out->stage_bytes_per_ms = out->pcie_h2d_bytes_per_ms * 0.5;
     if (!(out->decode_copy_bytes_per_ms > 0.0)) out->decode_copy_bytes_per_ms = out->stage_bytes_per_ms;
 
     if (!cache_path.empty() && solo_stage > 0.0 && out->gpu_hbm_bytes_per_ms > 0.0) {
-      save_static_hw_profile_v2(cache_path, {out->pcie_h2d_bytes_per_ms, out->pcie_d2h_bytes_per_ms,
+      save_static_hw_profile_v3(cache_path, {out->pcie_h2d_bytes_per_ms, out->pcie_d2h_bytes_per_ms,
                                              out->gpu_hbm_bytes_per_ms, out->stage_bytes_per_ms,
-                                             out->decode_copy_bytes_per_ms});
+                                             out->decode_copy_bytes_per_ms, out->host_pin_alloc_bytes_per_ms});
     }
   }
 

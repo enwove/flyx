@@ -44,6 +44,15 @@ bool is_tapped_drafter(Drafter d);
 // A drafter whose trees beside its chains pay on attention-only targets (DSpark's, EAGLE-4's), and on a target of
 // gated delta nets too where `recurrent` (EAGLE-4's): drafted by default there.
 bool drafts_trees_by_default(Drafter d, bool recurrent);
+// How a drafter's adaptive rounds stop (flyx_program::stop_mode) and the verify checkpoints they stop at, by its kind:
+// its round widths (Model::draft_widths), the most it drafts as trained, and whether the target's verify cost climbs
+// steeply with the rows a round verifies (a sparse MoE: every row reads its own experts).  FLYX_STOP_NONE and no
+// checkpoints where stopping does not pay.
+struct DrafterStop {
+  flyx_stop_mode mode = FLYX_STOP_NONE;
+  std::vector<int> checkpoints;
+};
+DrafterStop drafter_stop(Drafter d, const std::vector<int>& widths, int max_drafts, bool verify_scales_with_width);
 // What a drafter drafts a round, as its blocks say: the most as trained, and whether its block stretches past them up
 // to a round's rows (DFlash2's block: one shared mask token every row) or drafts its block at most.
 struct DrafterReach {
@@ -198,9 +207,9 @@ class Model : public interfaces::Model {
   std::vector<std::string> drafter_fallbacks() const override;
   const char* drafter() const override { return drafter_names_.c_str(); }
   std::vector<int> draft_widths(int d) const override;
-  std::vector<int> adaptive_checkpoints(int d) const override;
+  std::vector<int> adaptive_checkpoints(int d) const override { return stop(d).checkpoints; }
+  flyx_stop_mode stop_mode(int d) const override { return stop(d).mode; }
   bool drafts_sequentially(int d) const override;
-  bool draft_steps_cheap(int d) const override;
   int block_drafts(int d) const override;
   int trained_ctx() const override { return trained_ctx_; }
   bool drafts_trees(int d) const override;
@@ -242,6 +251,7 @@ class Model : public interfaces::Model {
   bool verify_scales_with_width_ = false; // sparse-MoE targets whose verify cost climbs steeply with verify width
 
  private:
+  DrafterStop stop(int d) const;
   flyx_model_desc desc_{};
   std::string drafter_names_ = "none";
 };

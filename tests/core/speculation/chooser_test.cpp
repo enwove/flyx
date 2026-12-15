@@ -20,6 +20,7 @@
 
 #include "core/speculation/batch_schedule.h"
 #include "core/speculation/chooser.h"
+#include "core/speculation/round_costs.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
@@ -975,13 +976,18 @@ int main() {
     check(adaptive_first && prefers_7 && three && cands.front().choice.width == 3 &&
               cands.front().expected_tokens == three->expected_tokens && cands.front().solo_ms == three->solo_ms,
           "a preferred 7 past adaptive checkpoints up to 3: the adaptive round, scored as the plan of 3");
-    // A fixed round of 7 accepted whole, through the chooser: lambda moves toward 8 tokens over 7's own cost.
-    const float lam0 = rc.stop_policy(0)->lambda;
+    // A fixed round of 7 accepted whole, through the chooser: lambda moves toward 8 tokens over 7's own cost (10.2 ms),
+    // not checkpoint 3's (10.1 ms).
+    ConfidenceStopper ref_own, ref_three;
+    ref_own.configure({1, 3}, {10.05, 10.1}, 10.0);
+    ref_three.configure({1, 3}, {10.05, 10.1}, 10.0);
+    ref_own.observe(7, 7, nullptr, nullptr, 10.2);
+    ref_three.observe(7, 7, nullptr, nullptr, 10.1);
     const RoundChoice seven{false, 3, 7, 0, false};
     rc.commit(seven, 0);
     rc.result(seven, true, 7, std::vector<int32_t>(8, 1), 0, true);
-    const double want = 0.9 * double(lam0) + 0.1 * 8.0 / 10.2;
-    check(std::fabs(double(rc.stop_policy(0)->lambda) - want) < 1e-6,
+    check(std::fabs(rc.stop_policy(0)->lambda - ref_own.policy().lambda) < 1e-6f &&
+              rc.stop_policy(0)->lambda < ref_three.policy().lambda,
           "a fixed round of 7 past checkpoints up to 3 trains the stopper at its own cost (10.2 ms), not 3's (10.1)");
   }
 
@@ -1009,19 +1015,19 @@ int main() {
     check(jitter.policy().costs[1] > jitter.policy().costs[0] && jitter.policy().costs[2] > jitter.policy().costs[1],
           "ConfidenceStopper enforces strictly increasing bucket costs under jitter");
 
-    // Cross-model logit scale adaptation (4x smaller margins) and uncalibrated noise fallback.
+    // Cross-model logit scale adaptation (sharp separation from flat logits) and uncalibrated noise fallback.
     ConfidenceStopper small_m;
     small_m.configure({1, 3, 5, 7}, {17.5, 20.7, 23.8, 26.8}, 15.6);
     const float lo_p[FLYX_MAX_ROWS] = {0.55f, 0.55f, 0.55f};
     const float lo_m[FLYX_MAX_ROWS] = {0.2f, 0.2f, 0.2f};
     const float hi_p[FLYX_MAX_ROWS] = {0.92f, 0.92f, 0.92f};
     const float hi_m[FLYX_MAX_ROWS] = {1.5f, 1.5f, 1.5f};
-    const float w1_init = small_m.policy().w_margin;
+    const float wl_init = small_m.policy().w_logit_p;
     for (int i = 0; i < 30; ++i) {
       small_m.observe(3, 3, hi_p, hi_m);
       small_m.observe(3, 0, lo_p, lo_m);
     }
-    check(small_m.policy().w_margin > w1_init, "diagonal-Newton adapts w_margin up for flat-logit model families");
+    check(small_m.policy().w_logit_p > wl_init, "2x2 Newton Platt adapts w_logit_p up for flat-logit model families");
 
     ConfidenceStopper noisy;
     noisy.configure({1, 3, 5, 7}, {17.5, 20.7, 23.8, 26.8}, 15.6);
@@ -1029,8 +1035,8 @@ int main() {
       noisy.observe(3, 0, hi_p, hi_m);  // high confidence rejected, low confidence accepted -> zero signal
       noisy.observe(3, 3, lo_p, lo_m);
     }
-    check(noisy.policy().w_margin < w1_init && noisy.policy().w_margin >= 0.f,
-          "uncalibrated drafter decays w_margin cleanly toward zero");
+    check(noisy.policy().w_logit_p < wl_init && noisy.policy().w_logit_p >= 0.f,
+          "uncalibrated drafter decays w_logit_p cleanly toward zero");
 
     std::vector<RoundCandidate> cands;
     rc.candidates({}, 0, &cands);
@@ -1447,6 +1453,242 @@ int main() {
     const int pays = run(3, 3, 28.0, 400, 300, &late, &fixed);
     check(pays == 400, "adaptive rounds of 4 tokens in 28 ms (priced at 22.8): the adaptive round every round (" +
                            std::to_string(pays) + " of 400)");
+  }
+
+  // A session whose device cannot stop a drafter's adaptive round (seq_stops_on_device 0: a PLE store's host calls,
+  // pageable K/V, no graphs): no adaptive round is chosen or offered, the controller's fixed widths run in its place;
+  // told it can again, the adaptive round comes back.
+  {
+    const std::vector<int> widths = {0, 1, 3, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0};
+    const std::vector<double> costs = {10.0, 10.5, 11.0, 12.0};
+    const std::vector<int> lk = {};
+    const std::vector<std::vector<int>> cps = {{1, 3, 7}};
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps);
+    rc.begin(false, true, true);
+    check(rc.next({}, 0).adaptive, "stops on the device: the adaptive round");
+    rc.stops_on_device(0, false);
+    bool any_adaptive = false, drafted = false;
+    std::vector<int32_t> text = range(1, 64);
+    for (int i = 0; i < 40; ++i) {
+      std::vector<RoundCandidate> cands;
+      rc.candidates(text, 0, &cands);
+      for (const RoundCandidate& c : cands) any_adaptive = any_adaptive || c.choice.adaptive;
+      const RoundChoice r = rc.next(text, 0);
+      any_adaptive = any_adaptive || r.adaptive;
+      drafted = drafted || (r.drafter == 0 && r.width > 0);
+      for (int t = 0; t <= r.width; ++t) text.push_back(7);
+      rc.result(r, true, r.width, text, 0, true);
+    }
+    check(!any_adaptive && drafted, "cannot stop on the device: fixed widths only, the drafter's among them");
+    rc.stops_on_device(0, true);
+    check(rc.next(text, 0).adaptive, "  told it can again: the adaptive round");
+  }
+
+  // The stopper prices its checkpoints at the engine's live costs (RoundCosts at the round's context), keeping what
+  // it learned; the stopper is fed a round's real time.
+  {
+    const std::vector<int> widths = {0, 1, 3, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0};
+    const std::vector<double> costs = {10.0, 10.5, 11.0, 12.0};
+    const std::vector<int> lk = {};
+    const std::vector<std::vector<int>> cps = {{1, 3, 7}};
+    const std::vector<int> narrower = {-1, -1, 1, 2};
+    RoundCosts engine;
+    engine.reset(costs, nullptr, 64, &narrower);
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine);
+    rc.begin(false, true, true);
+    const flyx_stop_policy before = *rc.stop_policy(0);
+    for (int k = 0; k < 60; ++k) {
+      engine.observe(0, 64, 8.0);
+      engine.observe(2, 64, 20.0);
+    }
+    const flyx_stop_policy* live = rc.stop_policy_at(0, 64);
+    check(live && std::fabs(live->costs[1] - float(engine.cost(2, 64))) < 1e-3f &&
+              std::fabs(live->costs[2] - float(engine.cost(3, 64))) < 1e-3f,
+          "stop_policy_at: the checkpoints at the engine's learned costs (" + std::to_string(live->costs[1]) + " ms " +
+              "for 3 drafts, " + std::to_string(engine.cost(2, 64)) + " learned)");
+    check(std::memcmp(before.p_pos, live->p_pos, sizeof before.p_pos) == 0 && before.lambda == live->lambda &&
+              before.w_bias == live->w_bias,
+          "  what the stopper learned kept");
+    const RoundChoice ad = rc.next(range(1, 64), 0);
+    const float lam = rc.stop_policy(0)->lambda;
+    rc.result(ad, true, 3, range(1, 68), 0, true, 0, 3, nullptr, nullptr, 25.0, true);
+    check(ad.adaptive && rc.stop_policy(0)->lambda < lam && rc.stop_policy(0)->lambda > float(4.0 / 25.0),
+          "  an adaptive round's real time (25 ms) pulls lambda toward 4/25 tok/ms");
+  }
+
+  // An adaptive round whose time taught the engine's costs (costs_learned: a sequential drafter's, or a full-width
+  // parallel round) does not also scale the chooser's prices (Priced): counted once.  The costs of the Priced case
+  // above, rounds at 29 ms by the clock where the load priced them at 16.4: with the time already the engine's, the
+  // adaptive round every round, as with rounds the clock does not time.
+  {
+    const std::vector<int> widths = {0, 1, 2, 3, 5, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0};
+    const std::vector<double> costs = {12.7, 16.4, 20.3, 22.8, 29.3, 35.3};
+    const std::vector<int> lk = {};
+    const std::vector<std::vector<int>> cps = {{1, 2, 3, 5, 7}};
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps);
+    rc.begin(false, true, true);
+    std::vector<int32_t> text = range(1, 30000);
+    int adaptive = 0;
+    for (int i = 0, k = 0; i < 400; ++i) {
+      const RoundChoice r = rc.next(text, 0);
+      int accepted = 0;
+      if (r.adaptive) {
+        ++adaptive;
+        accepted = k++ % 3 < 2 ? 1 : 0;
+      }
+      for (int t = 0; t <= accepted; ++t) text.push_back(7);
+      rc.result(r, true, accepted, text, 0, true, 0, r.adaptive ? 1 : -1, nullptr, nullptr,
+                r.adaptive ? 29.0 : r.drafter < 0 ? 12.7 : 0.0, r.adaptive);
+    }
+    check(adaptive == 400, "adaptive rounds whose time the engine's costs learned: Priced unscaled, every round (" +
+                               std::to_string(adaptive) + " of 400)");
+  }
+
+  // A block drafter's adaptive rounds (FLYX_STOP_BLOCK) whose first checkpoint is 0, Qwen4-35B at 32K with DFlash2
+  // (plain decoding 7.24 ms, 1, 2, 3 drafts 9.15, 10.53, 11.46 ms): checkpoint 0 is plain decoding's round with the
+  // block drafted before the stop, priced at the load's costs and at the context's alike; a round that verified none
+  // moves the stopper's throughput by the clock's time and teaches neither the controller's acceptance nor Priced.
+  {
+    const std::vector<int> widths = {0, 1, 2, 3, 5, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0};
+    const std::vector<double> costs = {7.24, 9.15, 10.53, 11.46, 13.1, 14.9};
+    const std::vector<int> lk_widths = {};
+    const std::vector<std::vector<int>> cps = {{0, 1, 2, 3, 5, 7}};
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps);
+    rc.begin(false, true, true);
+    const flyx_stop_policy* sp = rc.stop_policy(0);
+    const double want = 9.15 - (11.46 - 9.15) / 2;
+    check(sp && sp->n_buckets == 6 && sp->widths[0] == 0 && std::fabs(sp->costs[0] - want) < 1e-3 &&
+              sp->costs[0] > 7.24f && sp->costs[0] < sp->costs[1],
+          "checkpoint 0 priced with the drafted block, above plain decoding and below one draft (" +
+              std::to_string(sp ? sp->costs[0] : 0.f) + ")");
+    const flyx_stop_policy* at = rc.stop_policy_at(0, 32768);
+    check(at && std::fabs(at->costs[0] - want) < 1e-3, "stop_policy_at: checkpoint 0 priced the same way");
+
+    std::vector<int32_t> text = range(1, 32768);
+    const RoundChoice ch = rc.next(text, 0);
+    check(ch.adaptive && ch.drafter == 0, "the block drafter's adaptive round");
+    std::vector<RoundCandidate> before, after;
+    rc.candidates(text, 0, &before);
+    const float lam = rc.stop_policy(0)->lambda;
+    const flyx_stop_policy pol = *rc.stop_policy(0);
+    const float hp[FLYX_MAX_ROWS] = {0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f, 0.2f};
+    const float hm[FLYX_MAX_ROWS] = {0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f, 0.1f};
+    std::vector<int32_t> grown = text;
+    grown.push_back(7);
+    rc.result(ch, true, 0, grown, 0, true, 0, 0, hp, hm, 8.4);
+    const flyx_stop_policy& now = *rc.stop_policy(0);
+    check(now.lambda < lam && now.lambda > float(1.0 / 8.4),
+          "a stop at 0: the stopper's lambda learns one token over the round's real time (" +
+              std::to_string(now.lambda) + " from " + std::to_string(lam) + ")");
+    check(std::memcmp(pol.p_pos, now.p_pos, sizeof pol.p_pos) == 0 && pol.w_bias == now.w_bias &&
+              pol.w_margin == now.w_margin && pol.w_logit_p == now.w_logit_p,
+          "a stop at 0: no draft's acceptance or the head's calibration learned");
+    for (int i = 0; i < 20; ++i) rc.result(ch, true, 0, grown, 0, true, 0, 0, hp, hm, 8.4);
+    rc.candidates(text, 0, &after);
+    bool same = before.size() == after.size();
+    for (size_t i = 0; same && i < before.size(); ++i)
+      same = before[i].choice.index == after[i].choice.index && before[i].expected_tokens == after[i].expected_tokens &&
+             before[i].solo_ms == after[i].solo_ms;
+    check(same, "stops at 0: the controller's expected tokens and prices unchanged (no draft tested, no plan's work)");
+    // A stop that verified one draft and had it rejected does teach the controller, so the check above has teeth.
+    for (int i = 0; i < 20; ++i) rc.result(ch, true, 0, grown, 0, true, 0, 1, hp, hm, 9.3);
+    rc.candidates(text, 0, &after);
+    bool moved = false;
+    for (size_t i = 0; i < before.size() && i < after.size(); ++i)
+      moved |= before[i].expected_tokens != after[i].expected_tokens;
+    check(moved, "stops at 1 rejected: the controller learns the drafter's acceptance");
+    // Nor do the engine's costs learn a fixed plan's from a block drafter's adaptive round short of its full width (it
+    // paid its whole block): at 0 or 3 drafts of 7 no plan's cost, at 7 the plan of 7's.
+    const RoundChoice zero{false, 5, 7, 0, true};
+    struct BlockModel final : interfaces::Model {
+      flyx_model_desc d{};
+      const flyx_model_desc& desc() const override { return d; }
+      int drafters() const override { return 1; }
+      const char* drafter_name(int) const override { return "dflash2"; }
+      const char* drafter() const override { return "dflash2"; }
+      std::vector<int> draft_widths(int) const override { return {1, 2, 3, 5, 7}; }
+      std::vector<int> adaptive_checkpoints(int) const override { return {0, 1, 2, 3, 5, 7}; }
+      flyx_stop_mode stop_mode(int) const override { return FLYX_STOP_BLOCK; }
+      int block_drafts(int) const override { return 7; }
+      int trained_ctx() const override { return 0; }
+      bool kv_fp8_by_default() const override { return false; }
+      std::vector<flyx_node> prefill_program() const override { return {}; }
+      std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+    } block_model;
+    check(!zero.measures_fixed_cost(block_model, 0) && !zero.measures_fixed_cost(block_model, 3) &&
+              zero.measures_fixed_cost(block_model, 7),
+          "a block drafter's adaptive round measures a fixed plan only at its full width");
+  }
+
+  // While a drafter's device-side adaptive stopper is active, unlearned wider chains within its reach
+  // (<= max_width()) do not trigger forced fixed-width wider_probe rounds (which would drop out of the adaptive
+  // CUDA graph and capture extra fixed graphs); once device stopping is off, wider_probe still runs as before,
+  // and chains wider than max_width() remain eligible for wider_probe.
+  {
+    const std::vector<int> widths = {0, 1, 2, 3, 5, 7, 15};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0, 0};
+    // Steep unlearned prior so controller prefers w=1 initially, while w=2..7 stay unlearned in RoundCosts.
+    const std::vector<double> costs = {6.0, 7.5, 13.0, 18.0, 28.0, 38.0, 78.0};
+    const std::vector<int> lk_widths = {};
+    const std::vector<std::vector<int>> cps = {{0, 1, 2, 3, 5, 7}};
+    const std::vector<int> narrower = {-1, -1, 1, 2, 3, 4, 5};
+    RoundCosts engine;
+    engine.reset(costs, nullptr, 64, &narrower);
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine);
+    rc.begin(false, true, true);
+    std::vector<int32_t> text = range(1, 4096);
+    int non_adaptive = 0;
+    for (int i = 0; i < 60; ++i) {
+      const RoundChoice r = rc.next(text, 0);
+      if (!r.adaptive) ++non_adaptive;
+      text.push_back(7);
+      text.push_back(8);
+      // Simulate block drafter stopping at checkpoint 1 (never teaches RoundCosts::learned for w=2..7).
+      rc.result(r, true, 1, text, 0, true, 0, r.adaptive ? 1 : -1, nullptr, nullptr, 8.0, false);
+    }
+    check(non_adaptive == 0, "adaptive active: no forced fixed wider_probe rounds within stopper reach (" +
+                                 std::to_string(non_adaptive) + " non-adaptive of 60)");
+    // Disabling device stopping re-enables wider_probe for unlearned fixed widths.
+    rc.stops_on_device(0, false);
+    bool probed_w2 = false;
+    for (int i = 0; i < 32; ++i) {
+      const RoundChoice r = rc.next(text, 0);
+      if (!r.adaptive && r.width == 2) probed_w2 = true;
+      text.push_back(7);
+      text.push_back(8);
+      rc.result(r, true, std::min(1, r.width), text, 0, true);
+    }
+    check(probed_w2, "stops_on_device(false): wider_probe still probes unlearned wider fixed chain (w=2)");
+
+    // Widths past max_width() (w=15 > 7) still trigger wider_probe when best is w=7 with high acceptance.
+    // Alternate acc=7 (even rounds: tests & accepts pos 6, advancing rounds_[0][6]) and acc=4 (odd rounds: resets
+    // run_drafter_ to -1), so any w=15 choice on an even round comes strictly from wider_probe, not run widening.
+    const std::vector<double> flat_costs = {6.0, 7.0, 8.0, 9.0, 10.5, 11.5, 40.0};
+    RoundCosts engine2;
+    engine2.reset(flat_costs, nullptr, 64, &narrower);
+    RoundChooser rc2;
+    rc2.configure(&widths, &drafters, &flat_costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine2);
+    rc2.begin(false, true, true);
+    std::vector<int32_t> text2 = range(1, 4096);
+    bool probed_w15 = false;
+    for (int i = 0; i < 40; ++i) {
+      const RoundChoice r = rc2.next(text2, 0);
+      if (i % 2 == 0 && !r.adaptive && r.width == 15) probed_w15 = true;
+      const int use_acc = (i % 2 == 0) ? 7 : 4;
+      for (int t = 0; t <= use_acc; ++t) text2.push_back(7);
+      rc2.result(r, true, std::min(use_acc, r.width), text2, 0, true, 0, r.adaptive ? 7 : -1, nullptr, nullptr, 11.5,
+                 false);
+    }
+    check(probed_w15, "widths past stopper max_width() (w=15 > 7) remain eligible for wider_probe");
   }
 
   return flyx::test::finish("chooser_test");

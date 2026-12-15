@@ -32,36 +32,57 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   priced_.at = cost_at;
   priced_.drafters = drafters;
   priced_.trunks = trunks;
+  priced_.owner = this;
   priced_.scale.assign(size_t(n_drafters), 1.0);
   ratio_sum_.assign(size_t(n_drafters), 0.0);
   ratio_n_.assign(size_t(n_drafters), 0.0);
   spec_.reset(widths, drafters, cost_ms, trunks, cost_per_token, cost_at, shared, &priced_);
   stoppers_.clear();
-  if (adaptive_checkpoints && !adaptive_checkpoints->empty()) {
-    double plain_ms = 1.0;
-    for (size_t i = 0; i < widths->size(); ++i)
-      if ((*drafters)[i] < 0) {
-        plain_ms = (*cost_ms)[i];
-        break;
-      }
-    stoppers_.resize(adaptive_checkpoints->size());
-    for (size_t d = 0; d < adaptive_checkpoints->size(); ++d) {
+  stop_rounds_.clear();
+  plain_ = SIZE_MAX;
+  for (size_t i = 0; i < widths->size() && plain_ == SIZE_MAX; ++i)
+    if ((*drafters)[i] < 0) plain_ = i;
+  const size_t n_adaptive = adaptive_checkpoints ? adaptive_checkpoints->size() : 0;
+  device_stops_.assign(std::max(size_t(n_drafters), n_adaptive), 1);
+  if (n_adaptive > 0) {
+    const double plain_ms = plain_ != SIZE_MAX ? (*cost_ms)[plain_] : 1.0;
+    stoppers_.resize(n_adaptive);
+    stop_rounds_.resize(n_adaptive);
+    for (size_t d = 0; d < n_adaptive; ++d) {
       const auto& cps = (*adaptive_checkpoints)[d];
       if (cps.size() < 2) continue;
       std::vector<int> ws;
       std::vector<double> cs;
+      std::vector<size_t> rs;
       for (int cp : cps) {
+        if (cp == 0) {  // a block drafter's stop that verifies none of its block (FLYX_STOP_BLOCK): plain decoding's
+          // round, to which the stopper adds the block drafted before the stop (ConfidenceStopper::set_costs)
+          if (plain_ != SIZE_MAX) {
+            ws.push_back(0);
+            cs.push_back((*cost_ms)[plain_]);
+            rs.push_back(plain_);
+          }
+          continue;
+        }
         for (size_t i = 0; i < widths->size(); ++i) {
           if ((*drafters)[i] == int(d) && (*widths)[i] == cp && !spec_.is_tree(i)) {
             ws.push_back(cp);
             cs.push_back((*cost_ms)[i]);
+            rs.push_back(i);
             break;
           }
         }
       }
-      if (ws.size() == cps.size()) stoppers_[d].configure(ws, cs, plain_ms);
+      if (ws.size() == cps.size()) {
+        stoppers_[d].configure(ws, cs, plain_ms);
+        stop_rounds_[d] = std::move(rs);
+      }
     }
   }
+}
+
+void RoundChooser::stops_on_device(int drafter, bool on) {
+  if (drafter >= 0 && size_t(drafter) < device_stops_.size()) device_stops_[size_t(drafter)] = on ? 1 : 0;
 }
 
 void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
@@ -88,6 +109,22 @@ void RoundChooser::begin(bool lookup, bool wide, bool adaptive) {
 const flyx_stop_policy* RoundChooser::stop_policy(int drafter) const {
   if (drafter < 0 || size_t(drafter) >= stoppers_.size()) return nullptr;
   return stoppers_[size_t(drafter)].ready() ? &stoppers_[size_t(drafter)].policy() : nullptr;
+}
+
+const flyx_stop_policy* RoundChooser::stop_policy_at(int drafter, int context) {
+  if (!stop_policy(drafter)) return nullptr;
+  // The fixed plans' costs at the context, the engine's (unscaled): the stopper weighs what one checkpoint's verify
+  // costs more than another's, which an adaptive round's drafting (Priced's scale) adds to every checkpoint alike.
+  const std::vector<size_t>& rounds = stop_rounds_[size_t(drafter)];
+  std::vector<double> costs(rounds.size());
+  for (size_t b = 0; b < rounds.size(); ++b) costs[b] = priced_.unscaled(rounds[b], context);
+  ConfidenceStopper& st = stoppers_[size_t(drafter)];
+  st.update_costs(costs, plain_ != SIZE_MAX ? priced_.unscaled(plain_, context) : 0.0);
+  return &st.policy();
+}
+
+void RoundChooser::clear_stopper_costs() {
+  for (auto& st : stoppers_) st.clear_cost_observations();
 }
 
 double RoundChooser::lookup_rate(size_t k) const {
@@ -131,6 +168,18 @@ double RoundChooser::Priced::cost(size_t round, int context) const {
   const int d = (*drafters)[round];
   const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
   return unscaled(round, context) * (chain && size_t(d) < scale.size() ? scale[size_t(d)] : 1.0);
+}
+
+bool RoundChooser::Priced::learned(size_t round) const {
+  if (!engine || engine->learned(round)) return true;
+  if (owner && owner->adaptive_on_ && drafters && owner->widths_ && round < drafters->size() &&
+      round < owner->widths_->size()) {
+    const int d = (*drafters)[round];
+    const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
+    if (chain && owner->adaptive_for(d) && (*owner->widths_)[round] <= owner->stoppers_[size_t(d)].max_width())
+      return true;
+  }
+  return false;
 }
 
 bool RoundChooser::looks_up(size_t context) const {
@@ -197,8 +246,8 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
                   size_t(pref_drafter) < stoppers_.size() && run_width_ > stoppers_[size_t(pref_drafter)].max_width());
   const bool past_adaptive = in_wide_run && pref_drafter >= 0 && size_t(pref_drafter) < stoppers_.size() &&
                              (*widths_)[pref] > stoppers_[size_t(pref_drafter)].max_width();
-  const bool use_adaptive = !forced && adaptive_on_ && pref_drafter >= 0 && !spec_.is_tree(pref) &&
-                            !spec_.keeps_state(pref) && stop_policy(pref_drafter) != nullptr && !past_adaptive;
+  const bool use_adaptive = !forced && adaptive_on_ && !spec_.is_tree(pref) && !spec_.keeps_state(pref) &&
+                            adaptive_for(pref_drafter) && !past_adaptive;
   if (use_adaptive) {
     // Scored as the widest plan it reaches where the controller prefers a wider one: it verifies no more drafts.
     const int reach = stoppers_[size_t(pref_drafter)].max_width();
@@ -265,7 +314,7 @@ RoundChoice RoundChooser::next_drafted(int context) {
 
 void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens,
                           int in_flight, bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
-                          const float* draft_margin, double ms) {
+                          const float* draft_margin, double ms, bool costs_learned) {
   if (trace_)
     trace_result(round, emitted, accepted, tokens.size(), in_flight, learn, trunk_accepted, actual_width,
                  draft_prob, draft_margin, ms);
@@ -308,17 +357,23 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
         lookup_mode_ = false;
       }
     } else if (learn) {
+      // An adaptive round is read as the plan of the drafts it verified.  One that verified none (a block drafter's
+      // stop at checkpoint 0) tells nothing of its drafts' acceptance (none was put to the test) and is no drafter
+      // plan's work: only its stopper's throughput learns from it.
+      const bool stopped = round.adaptive && actual_width >= 0;
+      const int eff_w = stopped ? actual_width : round.width;
       size_t obs_index = round.index;
-      const int eff_w = actual_width > 0 ? actual_width : round.width;
-      if (round.adaptive && actual_width > 0) {
+      if (stopped && actual_width > 0) {
         for (size_t i = 0; i < widths_->size(); ++i)
           if ((*drafters_)[i] == round.drafter && (*widths_)[i] == actual_width && !spec_.is_tree(i)) {
             obs_index = i;
             break;
           }
       }
-      spec_.observe(obs_index, accepted, trunk_accepted);  // the drafter's acceptance only
-      if (round.adaptive && ms > 0 && round.drafter >= 0 && size_t(round.drafter) < priced_.scale.size()) {
+      const bool none_verified = stopped && actual_width == 0;
+      if (!none_verified) spec_.observe(obs_index, accepted, trunk_accepted);  // the drafter's acceptance only
+      if (!none_verified && round.adaptive && ms > 0 && !costs_learned && round.drafter >= 0 &&
+          size_t(round.drafter) < priced_.scale.size()) {
         // What the clock measured against the price of the plan of the drafts it verified, where it ran (Priced).
         const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
         const size_t d = size_t(round.drafter);
@@ -330,20 +385,22 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
           priced_.scale[d] = (SpecController::kPrior + ratio_sum_[d]) / (SpecController::kPrior + ratio_n_[d]);
         }
       }
-      // A fixed round's tokens are credited at its own plan's cost, at the context it ran at (tokens holds its own
-      // already): its width may lie past the stopper's checkpoints.  The load's cost, as the checkpoints' are.
+      // The stopper's throughput: the round's tokens over what the clock measured, where it tells it; else a fixed
+      // round's own plan's cost at the context it ran at (tokens holds its own already; its width may lie past the
+      // stopper's checkpoints), an adaptive round's its checkpoint's (as last taken: stop_policy_at).
       if (!spec_.is_tree(round.index) && round.drafter >= 0 && size_t(round.drafter) < stoppers_.size() &&
           stoppers_[size_t(round.drafter)].ready()) {
         const int ran_at = std::max(0, static_cast<int>(tokens.size()) - (accepted + 1));
-        stoppers_[size_t(round.drafter)].observe(eff_w, accepted, draft_prob, draft_margin,
-                                                 round.adaptive ? 0.0 : spec_.load_cost(round.index, ran_at));
+        const double cost = ms > 0 ? ms : round.adaptive ? 0.0 : priced_.unscaled(round.index, ran_at);
+        stoppers_[size_t(round.drafter)].observe(eff_w, accepted, draft_prob, draft_margin, cost,
+                                                 round.adaptive && ms > 0);
       }
     }
     // The runs are a model drafter's chains (DFlash2's block): no tree's, and none of DV, whose canvas follows its
     // own rounds.  An adaptive round whose chosen checkpoint reaches kRunWidth can also trigger run widening.
     const bool chains = !round.lookup && !spec_.is_tree(round.index) && round.drafter >= 0 &&
                         !spec_.keeps_state(round.index);
-    const int eff_w = round.adaptive && actual_width > 0 ? actual_width : round.width;
+    const int eff_w = round.adaptive && actual_width >= 0 ? actual_width : round.width;
     const int at = static_cast<int>(tokens.size());
     if (chains && !round.adaptive && round.width > kRunWidth) {  // a wider round against the narrow one
       double alt_cost = 0;
@@ -403,7 +460,7 @@ void RoundChooser::trace_choice(const RoundChoice& choice, int context, int in_f
 void RoundChooser::trace_result(const RoundChoice& choice, bool emitted, int accepted, size_t context, int in_flight,
                                bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
                                const float* draft_margin, double ms) const {
-  const int width = std::clamp(actual_width > 0 ? actual_width : choice.width, 0, FLYX_MAX_ROWS);
+  const int width = std::clamp(choice.adaptive && actual_width >= 0 ? actual_width : choice.width, 0, FLYX_MAX_ROWS);
   nlohmann::json event = {{"event", "spec_result"}, {"session", reinterpret_cast<uintptr_t>(this)},
                           {"context", context}, {"in_flight", in_flight}, {"round", choice.index},
                           {"width", choice.width}, {"drafter", choice.drafter}, {"lookup", choice.lookup},

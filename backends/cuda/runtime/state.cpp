@@ -14,6 +14,7 @@
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/kv_slot_policy.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/vmm_demand.h"
@@ -26,6 +27,10 @@
 #include <cmath>
 
 void flyx_seq::DemandBufDeleter::operator()(flyx::cuda::VmmDemandBuf* p) const noexcept { delete p; }
+
+namespace flyx::cuda::paged {
+void PoolVmmBufDeleter::operator()(PoolVmmBuf* p) const noexcept { delete p; }
+}  // namespace flyx::cuda::paged
 
 namespace flyx::cuda {
 
@@ -531,9 +536,12 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   auto f = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
   const size_t slots = lm ? size_t(lm->slots) : 1;
   // Count the carried fields at the same place they are allocated. Padding and DevParams are separate.
+  // Layer-major sub-passes partition [0, enclosing_rows) into contiguous slices indexed by first_row, so carried
+  // prefill buffers only need enclosing_rows rows (never slots * R, which adds a full phantom sub-pass on alignment).
   auto across_layers = [&](size_t bytes_per_row) {
     if (carried_bytes) *carried_bytes += bytes_per_row;
-    return slots * size_t(R) * bytes_per_row;
+    const size_t carried_rows = prefill && lm && enclosing_rows > 0 ? size_t(enclosing_rows) : slots * size_t(R);
+    return carried_rows * bytes_per_row;
   };
   auto carry_floats = [&](size_t floats_per_row) {
     return static_cast<float*>(alloc(across_layers(floats_per_row * sizeof(float))));
@@ -555,14 +563,14 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     if (n.ple_heads) {
       b->ple_ids = static_cast<int*>(alloc(across_layers(size_t(n.ple_heads) * sizeof(int))));
     }
+    // hc_norm is no carry: each HC block (and PLE gate, MTP context) writes and reads it within its own node, so it
+    // lives in the generic carve (carve_prefill_workspace).
     if (n.hc_streams) {
       b->hc_wide = carry_floats(size_t(n.hc_streams) * H);
-      b->hc_norm = f(size_t(R) * n.hc_streams * H);
       b->hc_inject = carry_floats(size_t(n.hc_streams));
     }
     if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
-    (void)enclosing_rows;
     return;
   }
 
@@ -763,17 +771,19 @@ int explicit_layer_major_sub_rows(flyx_bmodel* m) {
 }
 
 RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBufs& b, int slot, int first_row) {
+  (void)lm;
+  (void)slot;
   const RowNeeds& n = m->need;
-  const size_t R = size_t(lm.sub_rows), H = size_t(m->hidden), j = size_t(slot);
+  const size_t off = size_t(first_row), H = size_t(m->hidden);
   RowBufs v = b;
-  v.tokens = b.tokens + first_row;
-  if (b.x) v.x = b.x + j * R * H;
-  if (b.feats) v.feats = b.feats + j * R * size_t(n.feats);
-  if (b.pli) v.pli = b.pli + j * R * size_t(n.per_layer);
-  if (b.ple_ids) v.ple_ids = b.ple_ids + j * R * size_t(n.ple_heads);
-  if (b.hc_wide) v.hc_wide = b.hc_wide + j * R * size_t(n.hc_streams) * H;
-  if (b.hc_inject) v.hc_inject = b.hc_inject + j * R * size_t(n.hc_streams);
-  if (b.loop_msg) v.loop_msg = b.loop_msg + j * size_t(4) * R * H;
+  if (b.tokens) v.tokens = b.tokens + off;
+  if (b.x) v.x = b.x + off * H;
+  if (b.feats) v.feats = b.feats + off * size_t(n.feats);
+  if (b.pli) v.pli = b.pli + off * size_t(n.per_layer);
+  if (b.ple_ids) v.ple_ids = b.ple_ids + off * size_t(n.ple_heads);
+  if (b.hc_wide) v.hc_wide = b.hc_wide + off * size_t(n.hc_streams) * H;
+  if (b.hc_inject) v.hc_inject = b.hc_inject + off * size_t(n.hc_streams);
+  if (b.loop_msg) v.loop_msg = b.loop_msg + off * size_t(4) * H;
   return v;
 }
 
@@ -1190,20 +1200,14 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   }
 
   // WorkspaceOpKind::generic (all other blocks and non-manifest models).
+  const bool ctrl_in_gu = n.max_bank > 0 && n.max_loop_rank > 0;
+  const bool moe_overlay = n.moe_experts > 0 && n.rel_q == 0 && !ctrl_in_gu;
   if (n.max_bank > 0 && n.max_loop_rank > 0) {
     float* lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
     if (b) b->loop_msg = lm_ptr;
   }
   carve_scratch_k(scratch_rows, n.k_max);
-  if (n.ple_heads) {
-    float* pemb = f(size_t(R) * size_t(n.ple_embed));
-    float* pin = f(size_t(R) * size_t(n.ple_input));
-    if (b) {
-      b->ple_embed = pemb;
-      b->ple_input = pin;
-    }
-  }
-  if (n.index_proj) {
+  if (n.index_proj && !moe_overlay) {
     float* ip = f(size_t(R) * size_t(n.index_proj));
     if (b) b->index_proj = ip;
   }
@@ -1251,6 +1255,144 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     float* pr = f(size_t(R) * size_t(H));
     if (b) b->post_raw = pr;
   }
+  // Slots p (projections, MTP's mcat|mhn, a context's ckv), a (activations, GDN's chunk scratch, MTP's mx, a context's
+  // cx, PLE's embedded rows then its input rows, and beside the MoE overlay QSA's index_proj right after R * act) and
+  // b (h, GDN's output, attention queries and partials, and without the MoE overlay the HC norm past h).  ple_layer
+  // reads ple_embed only into proj and h, before it first writes act, and writes ple_input only once its gates have
+  // read act: the three share slot a.  hc_norm lives only inside an HC block, a PLE gate or an MTP context, never
+  // simultaneously with GDN (GdnBufs + gdn_o) or Attention (qbuf + attn_aux); ple_gates and the MTP context's gather
+  // read h beside it, so it never shares h's rows (with the MoE overlay h is outside and hc_norm sits right after the
+  // non-GDN part of slot a, overlaying GDN's chunk scratch and slot b; otherwise past h's rows in slot b).  index_proj
+  // lives only inside a QSA AttnBlock (beside proj, act, qbuf, part, attn_state, h), never with GDN, PLE, hc_norm,
+  // mx or cx, so beside the MoE overlay it sits in slot a right after R * act.
+  size_t pre_floats = 0;
+  const int Rg = std::max(R, gdn_chunk_rows());
+  if (!m->states.gdn.empty())
+    for (const GdnDims& gd : m->states.gdn) pre_floats = std::max(pre_floats, GdnBufs::prefill(Rg, gd).floats());
+  const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
+  size_t slot_p = size_t(R) * size_t(n.proj);
+  if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(mcat_rows) * 2 * size_t(H)) + size_t(R) * size_t(H));
+  if (n.feats) slot_p = std::max(slot_p, size_t(R) * size_t(n.ckv));
+  size_t hc_a_floats = size_t(R) * size_t(n.act);
+  if (n.mtp) hc_a_floats = std::max(hc_a_floats, size_t(R) * size_t(H));
+  if (n.feats) hc_a_floats = std::max(hc_a_floats, size_t(R) * size_t(n.cx));
+  if (n.ple_heads)
+    hc_a_floats = std::max({hc_a_floats, size_t(R) * size_t(n.ple_embed), size_t(R) * size_t(n.ple_input)});
+  const size_t slot_a = std::max(hc_a_floats, pre_floats);
+  const size_t q_off = align_f(size_t(R) * size_t(n.q));
+  const size_t part_span = align_f(part);
+  const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
+  const bool separate_state = n.max_rel_extent > 0 && n.attn_state > 0;
+  const size_t state_floats = size_t(R) * size_t(n.attn_state);
+  const size_t attn_aux =
+      separate_state ? part_span + std::max(split_st, state_floats) : std::max(state_floats, part_span + split_st);
+  const size_t hc_norm_floats = size_t(R) * size_t(n.hc_streams) * size_t(H);
+  const size_t h_span = align_f(size_t(R) * size_t(H));
+  const size_t slot_b_non_h = std::max(size_t(R) * size_t(n.gdn_o), q_off + attn_aux);
+  const size_t slot_b =
+      std::max({size_t(R) * size_t(H), slot_b_non_h, hc_norm_floats ? h_span + hc_norm_floats : size_t(0)});
+
+  // A prefill pass's MoE execution buffers (gate|up then down rows, activations, pairs, tasks, the input stage) live
+  // only inside moe_layer's expert GEMMs, which run strictly between its routing (the router's logits in proj, an
+  // own router input in act, Gemma 4's MLP beside the experts in h, proj and act) and its shared expert (proj, act):
+  // in a pass no expert launch overlaps either (a round alone overlaps the shared expert, can_overlap_shared), and
+  // no other block touches them.  So they overlay slots p, a and b; what lives across the experts stays outside: h
+  // (their input, or Gemma 4's down output), post_raw, the routes' ids, adapters' ids and weights.  Not where the
+  // attention's rel_q / sink / kv_conv / kv_dyn sit in moe_act (rel_q: live beside proj, act, qbuf and part) or the
+  // loop controllers' ctrl_cat / ctrl_gf in moe_gu (loops beside a bank): there the sequential layout stays.
+  if (moe_overlay) {
+    float* hp = f(size_t(R) * size_t(H));
+    int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
+    int* lids = n.lora_moe ? static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int))) : nullptr;
+    float* mw = f(size_t(R) * size_t(n.moe_topk));
+    // Branch A (the experts), each piece 256-aligned from the overlay's base.
+    const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
+    const size_t gu_bytes = align256(size_t(R) * size_t(n.moe_topk) * gu_or_down * sizeof(float));
+    const size_t act_bytes = align256(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter) * sizeof(float));
+    const size_t pairs_bytes = align256(size_t(R) * size_t(n.moe_topk) * sizeof(int));
+    const size_t tasks_bytes =
+        align256(size_t(moe_task_room(m->opt.kernels.tuning, R * n.moe_topk, n.moe_experts, R)) * sizeof(MoeTask));
+    const size_t ntasks_bytes = align256(kMoeTaskClasses * sizeof(int));
+    const MoeStage stage = moe_stage_size(m, R, true);
+    const size_t stage_bytes = align256(stage.bytes);
+    const size_t moe_exec_bytes = gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes + stage_bytes;
+    // Branch B (slots p, a and b without h; index_proj in slot a after R * act; hc_norm after non-GDN slot a
+    // overlaying GDN/attention), each piece 256-aligned from the overlay's base.
+    const size_t p_bytes = align256(slot_p * sizeof(float));
+    const size_t act_only_bytes = align256(size_t(R) * size_t(n.act) * sizeof(float));
+    const size_t index_proj_bytes = align256(size_t(R) * size_t(n.index_proj) * sizeof(float));
+    const size_t a_bytes = std::max(align256(slot_a * sizeof(float)),
+                                    index_proj_bytes ? act_only_bytes + index_proj_bytes : size_t(0));
+    const size_t b_bytes = align256(slot_b_non_h * sizeof(float));
+    const size_t hc_a_bytes = align256(hc_a_floats * sizeof(float));
+    const size_t hc_norm_bytes = align256(hc_norm_floats * sizeof(float));
+    const size_t non_moe_bytes =
+        p_bytes + std::max(a_bytes + b_bytes, hc_norm_bytes ? hc_a_bytes + hc_norm_bytes : size_t(0));
+    auto* overlay = static_cast<uint8_t*>(take(std::max(moe_exec_bytes, non_moe_bytes)));
+    if (b) {
+      auto at = [&](size_t off, size_t bytes) -> uint8_t* { return bytes ? overlay + off : nullptr; };
+      uint8_t* stage_base = at(gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes, stage.bytes);
+      b->h = hp;
+      b->moe_idx = midx;
+      b->lora_ids = lids;
+      b->moe_w = mw;
+      b->moe_gu = reinterpret_cast<float*>(at(0, gu_bytes));
+      b->moe_act = reinterpret_cast<float*>(at(gu_bytes, act_bytes));
+      b->moe_sc.pairs = reinterpret_cast<int*>(at(gu_bytes + act_bytes, pairs_bytes));
+      b->moe_sc.tasks = reinterpret_cast<MoeTask*>(at(gu_bytes + act_bytes + pairs_bytes, tasks_bytes));
+      b->moe_sc.n_tasks = reinterpret_cast<int*>(at(gu_bytes + act_bytes + pairs_bytes + tasks_bytes, ntasks_bytes));
+      b->moe_sc.down_buf = b->moe_gu;
+      b->moe_sc.q8_a = reinterpret_cast<int8_t*>(stage_base);
+      b->moe_sc.q8_d = reinterpret_cast<float*>(stage_base + stage.q8_d_at);
+      b->moe_sc.q8_s = reinterpret_cast<float*>(stage_base + stage.q8_s_at);
+      b->moe_sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(stage_base) : nullptr;
+      b->moe_sc.stage_elems = stage.elems;
+      b->moe_sc.prompt_q8_elems = stage.q8_elems;
+      b->moe_sc.chunk_rows = moe_chunk_rows(m, R);
+      b->moe_sc.mxfp4_passes = m->need.moe_mxfp4;
+      b->moe_sc.group_rows = R;
+      if (stage.a4) {
+        b->moe_sc.a4 = stage_base;
+        b->moe_sc.a4_bytes = stage.bytes;
+      }
+      b->moe_sc.max_experts = n.moe_experts;
+      b->moe_sc.max_top_k = n.moe_topk;
+
+      float* base_p = reinterpret_cast<float*>(at(0, p_bytes));
+      float* base_a = reinterpret_cast<float*>(at(p_bytes, a_bytes));
+      float* base_b = reinterpret_cast<float*>(at(p_bytes + a_bytes, b_bytes));
+      b->proj = base_p;
+      if (n.mtp) {
+        b->mcat = base_p;
+        b->mhn = base_p + align_f(size_t(mcat_rows) * 2 * size_t(H));
+      }
+      if (n.feats) b->ckv = base_p;
+      b->act = base_a;
+      if (n.index_proj) b->index_proj = reinterpret_cast<float*>(at(p_bytes + act_only_bytes, index_proj_bytes));
+      if (!m->states.gdn.empty()) {
+        b->pre = GdnBufs::prefill(Rg, m->states.gdn[0]);
+        b->pre.base = base_a;
+      }
+      if (n.mtp) b->mx = base_a;
+      if (n.feats) b->cx = base_a;
+      if (n.ple_heads) b->ple_embed = b->ple_input = base_a;
+      if (n.hc_streams) b->hc_norm = reinterpret_cast<float*>(at(p_bytes + hc_a_bytes, hc_norm_bytes));  // h apart (hp)
+      if (base_b) {
+        b->gdn_o = base_b;
+        b->qbuf = base_b;
+        b->part = base_b + q_off;
+        if (n.attn_state > 0) b->attn_state = separate_state ? b->part + part_span : base_b + q_off;
+        if (n.split_state > 0) b->split_state = b->part + part_span;
+      } else {  // no GDN output, queries or partials: nothing reads them
+        b->gdn_o = hp;
+        b->qbuf = hp;
+        b->part = nullptr;
+      }
+      b->part_cap_floats = part;
+    }
+    return off;
+  }
+
   if (n.moe_experts > 0) {
     int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
     int* lids = n.lora_moe ? static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int))) : nullptr;
@@ -1258,7 +1400,6 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
     const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
     const size_t ctrl_rows = align_f(size_t(R) * 2 * size_t(H));
-    const bool ctrl_in_gu = n.max_bank > 0 && n.max_loop_rank > 0;
     float* gu = f(std::max(gu_floats, ctrl_in_gu ? 2 * ctrl_rows : size_t(0)));
     const size_t act_floats = size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter);
     const size_t rel_q_floats = align_f(size_t(R) * size_t(n.rel_q)), sink_floats = align_f(size_t(R) * size_t(n.sink)),
@@ -1310,27 +1451,8 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       b->moe_sc.max_top_k = n.moe_topk;
     }
   }
-  size_t pre_floats = 0;
-  const int Rg = std::max(R, gdn_chunk_rows());
-  if (!m->states.gdn.empty())
-    for (const GdnDims& gd : m->states.gdn) pre_floats = std::max(pre_floats, GdnBufs::prefill(Rg, gd).floats());
-  const int mcat_rows = n.hc_streams ? std::max(R, n.hc_streams) : R;
-  size_t slot_p = size_t(R) * size_t(n.proj);
-  if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(mcat_rows) * 2 * size_t(H)) + size_t(R) * size_t(H));
-  if (n.feats) slot_p = std::max(slot_p, size_t(R) * size_t(n.ckv));
   float* base_p = f(slot_p);
-  size_t slot_a = std::max(size_t(R) * size_t(n.act), pre_floats);
-  if (n.mtp) slot_a = std::max(slot_a, size_t(R) * size_t(H));
-  if (n.feats) slot_a = std::max(slot_a, size_t(R) * size_t(n.cx));
   float* base_a = f(slot_a);
-  const size_t q_off = align_f(size_t(R) * size_t(n.q));
-  const size_t part_span = align_f(part);
-  const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
-  const bool separate_state = n.max_rel_extent > 0 && n.attn_state > 0;
-  const size_t state_floats = size_t(R) * size_t(n.attn_state);
-  const size_t attn_aux =
-      separate_state ? part_span + std::max(split_st, state_floats) : std::max(state_floats, part_span + split_st);
-  const size_t slot_b = std::max({size_t(R) * size_t(H), size_t(R) * size_t(n.gdn_o), q_off + attn_aux});
   float* base_b = f(slot_b);
   if (b) {
     b->proj = base_p;
@@ -1346,6 +1468,8 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     }
     if (n.mtp) b->mx = base_a;
     if (n.feats) b->cx = base_a;
+    if (n.ple_heads) b->ple_embed = b->ple_input = base_a;
+    if (n.hc_streams) b->hc_norm = base_b + h_span;  // past h's rows
     b->h = base_b;
     b->gdn_o = base_b;
     b->qbuf = base_b;
@@ -1640,69 +1764,113 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
 // `rows` where wider, so a request's plan resizes it in place.
 constexpr int kSlabRows = 4096;
 
-// The shared prefill buffers for `rows` rows.  Over VMM at the slab's own addresses where they hold them
-// (prefill_vmm_resize): narrower, the pieces past them go back to the device but those a strata pool maps (a new slab
-// beside the old one, which such a pool kept whole, took new room for a narrower width: a request's plan moving back
-// to more experts after a document's wide passes found the device short); wider, made in place, a refusal changing
-// nothing.  A strata session occupying the slab keeps its copies (the next pass saves them first: prefill_owner) and
-// the header a pass needs zeroed is zeroed again then (prefill_dirty).  Else made anew: the old ones released first
-// (their room is the new ones'), throwing as the allocations do and leaving none.
+// The shared prefill buffers for `rows` rows.  Over VMM they are backed by a PoolVmmBuf borrowing granules from
+// PagedRuntime's DevicePool: shrinking returns excess granules to DevicePool immediately; growing reuses idle pool
+// granules before asking the driver for more, and reserves VA for kSlabRows so request plans resize in place.
+// Without VMM, falls back to cudaMalloc.
 void make_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt) {
   const audit::Scope audit_scope("workspace", "prefill rows");
   const LayerMajor lm = layer_major_for_rows(m, rows, force_layer_major);
   const size_t total = prefill_carried_bytes(m, rows, lm, nullptr);
   const size_t need_all = prefill_layout_bytes(m, rows, lm, nullptr);
-  if (m->prefill_slab) {
+  if (vmm_supported()) {
     if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
-    size_t fresh = 0;
-    if (prefill_vmm_resize(m, total, &fresh)) {  // throws, the slab and its buffers as they were, where refused
-      const VmmSlab& slab = *m->prefill_slab;
+    paged::ensure_runtime(m);
+    paged::PagePool& pool = m->paged->device_pool();
+    const size_t gran = pool.granule();
+    const size_t cur_mapped = m->prefill_vmm ? m->prefill_vmm->mapped_bytes() : 0;
+    const size_t want_mapped = (total + gran - 1) / gran * gran;
+    const size_t want_all = (need_all + gran - 1) / gran * gran;
+    const size_t reserve =
+        rows < kSlabRows
+            ? std::max(total,
+                       prefill_carried_bytes(m, kSlabRows, prefill_layout(m, kSlabRows, 0, m->layer_major), nullptr))
+            : total;
+    if (m->prefill_vmm && !m->prefill_vmm->empty() &&
+        (want_mapped < cur_mapped || want_mapped > m->prefill_vmm->va_bytes())) {
+      // Wait for any in-flight work touching the old mapping before unmapping tail or relocating VA.
+      CK(cudaDeviceSynchronize());
+    }
+    // Check total room (carried + peak paged workspace) beyond what is already held or idle in DevicePool.
+    const size_t avail = cur_mapped + pool.free_bytes();
+    if (want_all > avail) {
+      device_room(want_all - avail, pieces_floor());
+    }
+    const void* prev_ptr = m->prefill_vmm ? m->prefill_vmm->data() : nullptr;
+    if (!m->prefill_vmm) m->prefill_vmm.reset(new paged::PoolVmmBuf());
+    try {
+      m->prefill_vmm->allocate(&pool, total, /*check_wddm_room=*/true, reserve);
+      void* base = m->prefill_vmm->data();
+      const size_t now_mapped = m->prefill_vmm->mapped_bytes();
+      if (base != prev_ptr) {
+        CK(cudaMemset(base, 0, total));
+      } else if (now_mapped > cur_mapped) {
+        CK(cudaMemset(static_cast<uint8_t*>(base) + cur_mapped, 0, now_mapped - cur_mapped));
+      }
+      m->prefill_vmm_ptr = base;
+      m->prefill_vmm_bytes.store(now_mapped, std::memory_order_relaxed);
+      m->prefill_bytes = now_mapped;
       m->prefill_bufs = {};
-      carve_prefill_rows(m, rows, reinterpret_cast<void*>(m->prefill_va), lm);
-      m->prefill_bytes = (slab.handles.size() + slab.kept.size()) * slab.gran;
-      m->prefill_dirty = true;
+      carve_prefill_rows(m, rows, base, lm);
+      m->prefill_dirty = (prev_ptr != nullptr && base == prev_ptr);
       CK(cudaDeviceSynchronize());
       m->prefill_rows = rows;
       return;
+    } catch (...) {
+      // Keep the prior buffer intact if allocate failed before changing VA/mapping; otherwise reset cleanly.
+      const void* cur_ptr = m->prefill_vmm ? m->prefill_vmm->data() : nullptr;
+      const size_t now_mapped = m->prefill_vmm ? m->prefill_vmm->mapped_bytes() : 0;
+      if (prev_ptr == nullptr || cur_ptr != prev_ptr) {
+        if (m->prefill_vmm) m->prefill_vmm->release();
+        m->prefill_vmm_ptr = nullptr;
+        m->prefill_vmm_bytes.store(0, std::memory_order_relaxed);
+        m->prefill_bytes = 0;
+        m->prefill_bufs = {};
+        m->prefill_rows = 0;
+        m->prefill_zero_ptr = nullptr;
+        m->prefill_zero_bytes = 0;
+        m->prefill_dirty = false;
+        m->layer_major.sub_rows = m->layer_major.slots = 0;
+        m->layer_major.params = nullptr;
+      } else if (now_mapped != cur_mapped) {
+        // Growth succeeded but zeroing threw: shrink back to cur_mapped to keep prior state consistent.
+        m->prefill_vmm->allocate(&pool, cur_mapped, /*check_wddm_room=*/false);
+        m->prefill_vmm_bytes.store(m->prefill_vmm->mapped_bytes(), std::memory_order_relaxed);
+        m->prefill_bytes = m->prefill_vmm->mapped_bytes();
+      }
+      throw;
     }
   }
   try {
     if (m->prefill_ev) CK(cudaEventSynchronize(m->prefill_ev));
-    // Any session that mapped the previous VMM slab retains its own shared_ptr to the old handles.
-    m->prefill_owner = nullptr;
     m->prefill_rows = 0;
     m->prefill_bufs = {};
     m->layer_major.sub_rows = m->layer_major.slots = 0;
     m->layer_major.params = nullptr;
-    prefill_vmm_free(m);
+    if (m->prefill_vmm) m->prefill_vmm->release();
+    m->prefill_vmm_ptr = nullptr;
+    m->prefill_vmm_bytes.store(0, std::memory_order_relaxed);
     for (void* q : m->prefill_allocs) cudaFree(q);
     m->prefill_allocs.clear();
     m->prefill_bytes = 0;
-    // Check total room (carried slab + peak paged workspace), then allocate ONLY carried buffers in prefill_slab.
     const size_t gran = vmm_granularity();
     device_room((need_all + gran - 1) / gran * gran, pieces_floor());
-    size_t actual = 0;
-    const size_t reserve =
-        rows < kSlabRows
-            ? std::max(total, prefill_carried_bytes(m, kSlabRows, prefill_layout(m, kSlabRows, 0, m->layer_major), nullptr))
-            : total;
-    void* base = prefill_vmm_alloc(m, total, &actual, reserve);
-    if (!base) {
-      base = device_malloc(total);
-      CK(cudaMemset(base, 0, total));  // as a session's buffers (flyx_seq::alloc)
-      m->prefill_allocs.push_back(base);
-      actual = total;
-    }
-    m->prefill_bytes = actual;
+    void* base = device_malloc(total);
+    CK(cudaMemset(base, 0, total));  // as a session's buffers (flyx_seq::alloc)
+    m->prefill_allocs.push_back(base);
+    m->prefill_bytes = total;
     carve_prefill_rows(m, rows, base, lm);
+    m->prefill_dirty = false;
     CK(cudaDeviceSynchronize());  // zero before any session's stream uses them: those do not wait for this one
   } catch (...) {
-    prefill_vmm_free(m);
     for (void* q : m->prefill_allocs) cudaFree(q);
     m->prefill_allocs.clear();
     m->prefill_bytes = 0;
     m->prefill_bufs = {};
     m->prefill_rows = 0;
+    m->prefill_zero_ptr = nullptr;
+    m->prefill_zero_bytes = 0;
+    m->prefill_dirty = false;
     m->layer_major.sub_rows = m->layer_major.slots = 0;
     m->layer_major.params = nullptr;
     throw;
@@ -1833,9 +2001,12 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
 
 void release_qsa_stage(flyx_bmodel* m) {
   if (!m) return;
-  if (m->qsa_stage_held.load(std::memory_order_acquire) == 0 && !m->qsa_stage_raw && !m->qsa_stage_pieces.va) return;
+  if (m->qsa_stage_held.load(std::memory_order_acquire) == 0 && !m->qsa_stage_raw &&
+      (!m->qsa_stage_vmm || m->qsa_stage_vmm->empty()))
+    return;
   if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
-  m->qsa_stage_pieces.release();
+  if (m->qsa_stage_vmm) m->qsa_stage_vmm->release();
+  m->qsa_stage_vmm_bytes.store(0, std::memory_order_relaxed);
   if (m->qsa_stage_raw) {
     cudaFree(m->qsa_stage_raw);
     m->qsa_stage_raw = nullptr;
@@ -1856,9 +2027,14 @@ bool ensure_qsa_stage(flyx_bmodel* m, bool allow_oom) {
     const paged::QsaStageLayout lay = qsa_stage_parts(m);
     const size_t raw = lay.bytes;
     size_t actual = 0;
-    void* base = device_pieces(m->qsa_stage_cap_bytes, &m->qsa_stage_pieces);
-    if (base) {
-      actual = m->qsa_stage_pieces.mapped;
+    void* base = nullptr;
+    if (vmm_supported()) {
+      paged::ensure_runtime(m);
+      if (!m->qsa_stage_vmm) m->qsa_stage_vmm.reset(new paged::PoolVmmBuf());
+      m->qsa_stage_vmm->allocate(&m->paged->device_pool(), m->qsa_stage_cap_bytes);
+      base = m->qsa_stage_vmm->data();
+      actual = m->qsa_stage_vmm->mapped_bytes();
+      m->qsa_stage_vmm_bytes.store(actual, std::memory_order_relaxed);
     } else {
       base = device_malloc(raw);
       m->qsa_stage_raw = base;
@@ -1921,7 +2097,7 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
   for (int w : {FLYX_MAX_ROWS, FLYX_MAX_ROWS + 1, 256, 512, 1024, 2048, 4096}) widths.push_back(w);
   const size_t gran = vmm_granularity();
   // Prefill buffers span two independently VMM-granule-rounded slabs: persistent carried buffers
-  // (`prefill_slab`) and on-demand paged transient workspace (`PagedRuntime`), so rounding adds up to 2 granules.
+  // (`prefill_vmm`) and on-demand paged transient workspace (`PagedRuntime`), so rounding adds up to 2 granules.
   prefill_linear_upper_envelope(
       std::move(widths), w_max, uint64_t(gran) * 2u,
       [&](int w) -> uint64_t {
@@ -2027,10 +2203,11 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_laye
   if (device_lost()) return fail_device_lost();
   if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
   const bool want_lm = layer_major_for_rows(m, rows, force_layer_major).sub_rows > 0;
-  // Wider: always.  Narrower: only over VMM, in place at the slab's addresses (make_prefill_rows); without it the
+  // Wider: always.  Narrower: only over VMM, in place via PoolVmmBuf (make_prefill_rows); without it the
   // buffers stay as wide as the widest plan lowered (one allocation). Mode changes (layer_major vs pass_by_pass)
   // always rebuild to honor explicit program order.
-  if (want_lm == m->prefill_lm_active && (rows == m->prefill_rows || (rows < m->prefill_rows && !m->prefill_slab)))
+  if (want_lm == m->prefill_lm_active &&
+      (rows == m->prefill_rows || (rows < m->prefill_rows && (!m->prefill_vmm || m->prefill_vmm->empty()))))
     return 0;
   const int had = m->prefill_rows;
   try {
@@ -2075,6 +2252,31 @@ int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
     keeping = p->temporary && m->lent_pages.on;
   }
   try {
+    // ABI 123 fast path: when PagedRuntime reserved [0, carried_prefill_bytes) inside stream_arena for this
+    // prefill shape, carve carried buffers directly from the fixed-VA DevicePool (0 driver allocations).
+    if (p->temporary && m->paged && m->paged->owns_carried_prefill_in_arena(rows, p->owned_layer_major.sub_rows)) {
+      total = prefill_carried_bytes(m, rows, p->owned_layer_major, nullptr);
+      uint8_t* const arena_base = m->paged->objects().stream_arena_ptr();
+      if (!arena_base || total > m->paged->carried_prefill_bytes() ||
+          m->paged->objects().stream_arena_mapped_bytes() < total) {
+        throw std::out_of_range("carried prefill (" + std::to_string(total) +
+                                " B) exceeds reserved stream_arena prefix (" +
+                                std::to_string(m->paged->carried_prefill_bytes()) + " B)");
+      }
+      size_t off = 0;
+      carve_prefill(m, rows, &p->owned_layer_major, &p->owned_prefill_bufs, [&](size_t bytes) {
+        void* q = bytes ? arena_base + off : nullptr;
+        off += (bytes + 255) / 256 * 256;
+        return q;
+      });
+      audit::row_extents(p->owned_prefill_bufs, arena_base, off);
+      p->owned_prefill_alloc = arena_base;
+      p->owned_prefill_bytes = 0;
+      p->owned_prefill_in_pool = true;
+      p->owned_prefill_pool_bytes = total;
+      p->owned_prefill_pieces.reset();
+      return 0;
+    }
     // Allocate ONLY carried buffers in owned_prefill_alloc; per-step temporaries map on demand in PagedRuntime
     // (or live in stream_arena when workspace_in_arena is active).
     const bool ws_in_arena = m->paged && m->paged->owns_prefill_workspace_in_arena(rows, p->owned_layer_major.sub_rows);
@@ -2121,6 +2323,18 @@ int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
 
 void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p) {
   if (!p || !p->owned_prefill_alloc) return;
+  if (p->owned_prefill_in_pool) {
+    if (m) {
+      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
+    }
+    p->owned_prefill_alloc = nullptr;
+    p->owned_prefill_bytes = 0;
+    p->owned_prefill_in_pool = false;
+    p->owned_prefill_pool_bytes = 0;
+    p->owned_prefill_bufs = {};
+    return;
+  }
   if (m) {
     std::lock_guard<std::mutex> lock(m->prefill_mu);
     if (m->prefill_ev) cudaEventSynchronize(m->prefill_ev);
@@ -2618,7 +2832,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
                      m->prefill_embeds_cap * sizeof(float) +
                      m->prefill_embed_rows_cap * sizeof(int32_t) +
                      m->prefill_pos3d_cap * sizeof(int32_t);
-    if (m->prefill_slab) out->workspace_kept = m->prefill_slab->held() * m->prefill_slab->gran;
+    out->workspace_kept = 0;
   }
   size_t fr = 0, tot = 0;
   if (!gpu_memory(&fr, &tot)) return fail("cudaMemGetInfo failed");
@@ -2633,10 +2847,14 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->speed = head_speed_bytes(m);
   out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();
-  // The decode rounds' pageable expert stage with the pool: the next executable publish gives both back before it
-  // places its plan, and a decode plan's admission charges its own stage (core/plan/pageable_stage.h), so a budget
-  // that adds these back counts the stage once.
-  out->paged_device = m->paged_dev_bytes.load(std::memory_order_relaxed) +
+  // Exclude live external PoolVmmBuf allocations (session Strata scratch / SparseKvFetcher + persistent
+  // workspace prefill_vmm / qsa_stage_vmm, already accounted in session / workspace) from reclaimable paged_device.
+  // Non-VMM fallback pageable_stage_bytes (0 when backed by DevicePool) is added alongside.
+  const size_t paged_dev = m->paged_dev_bytes.load(std::memory_order_relaxed);
+  const size_t ext_dev = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
+                         m->prefill_vmm_bytes.load(std::memory_order_relaxed) +
+                         m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed);
+  out->paged_device = (paged_dev > ext_dev ? (paged_dev - ext_dev) : 0) +
                       m->pageable_stage_bytes.load(std::memory_order_relaxed);
   out->paged_pinned = m->paged ? (uint64_t(m->paged->host_pool().created_bytes()) +
                                   uint64_t(m->paged->executor().stage_ring_bytes()) +
@@ -2725,8 +2943,23 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
   const bool alias_delta = !st.how.recent_only() && lse_bytes >= delta_bytes;
   const size_t delta_off = alias_delta ? lse_off : reserve(delta_bytes);
   if (s->dry) return total;
-  CK(cudaMalloc(&s->paged_strata_buf, total));
-  s->paged_strata_buf_bytes = total;
+  if (m->paged && vmm_supported()) {
+    if (!s->paged_strata_vmm) s->paged_strata_vmm.reset(new paged::PoolVmmBuf());
+    const size_t prev_mapped = s->paged_strata_vmm_bytes;
+    s->paged_strata_vmm->allocate(&m->paged->device_pool(), total);
+    const size_t now_mapped = s->paged_strata_vmm->mapped_bytes();
+    if (now_mapped >= prev_mapped) {
+      m->paged_session_ext_dev_bytes.fetch_add(now_mapped - prev_mapped, std::memory_order_relaxed);
+    } else {
+      m->paged_session_ext_dev_bytes.fetch_sub(prev_mapped - now_mapped, std::memory_order_relaxed);
+    }
+    s->paged_strata_vmm_bytes = now_mapped;
+    s->paged_strata_buf = s->paged_strata_vmm->bytes_ptr();
+    s->paged_strata_buf_bytes = total;
+  } else {
+    CK(cudaMalloc(&s->paged_strata_buf, total));
+    s->paged_strata_buf_bytes = total;
+  }
   uint8_t* base = s->paged_strata_buf;
   st.sel = reinterpret_cast<int*>(base + sel_off);
   st.sel_n = reinterpret_cast<int*>(base + sel_n_off);
@@ -2764,13 +2997,18 @@ size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
   if (!layers) return 0;
   const int rows = std::clamp(m->round_rows, 1, FLYX_MAX_ROWS);
   StrataScratch st{};
-  const size_t scratch = paged_strata_layout(m, s, st, rows);
+  const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
+  auto round_vmm = [gran](size_t b) -> size_t {
+    return (b > 0 && gran > 1) ? ((b + gran - 1) / gran * gran) : b;
+  };
+  const size_t scratch = round_vmm(paged_strata_layout(m, s, st, rows));
   const int nkv = s->paged_strata_nkv, hd = s->paged_strata_hd;
   // The fetcher's rings and gather, and the one staging its materializations reuse (at the session's capacity): the
-  // device buffers sync_bindings and materialize_from_pageable allocate past the arena.
-  const size_t fetcher =
-      size_add(paged::SparseKvFetcher::estimate_vram_bytes(layers, nkv, hd, elem, fp8, rows, st.sel_stride),
-               paged::SparseKvFetcher::estimate_materialize_bytes(s->cap, nkv, hd, elem, fp8));
+  // device buffers sync_bindings and materialize_from_pageable allocate past the arena (each one PoolVmmBuf when VMM
+  // is active, rounded up to a VMM granule).
+  const size_t fetcher = size_add(
+      round_vmm(paged::SparseKvFetcher::estimate_vram_bytes(layers, nkv, hd, elem, fp8, rows, st.sel_stride)),
+      round_vmm(paged::SparseKvFetcher::estimate_materialize_bytes(s->cap, nkv, hd, elem, fp8)));
   const size_t pinned = paged::SparseKvFetcher::estimate_pinned_bytes(
       layers, nkv, hd, elem, fp8, rows, std::max(m->wide_rows, 1), st.sel_stride);
   s->dry_host_bytes = size_add(s->dry_host_bytes, pinned);
@@ -2786,7 +3024,13 @@ bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_row
   if (s->paged_strata_buf && s->strata_rows >= rows) return false;
   if (s->paged_strata_buf) {
     CK(cudaStreamSynchronize(s->st));
-    cudaFree(s->paged_strata_buf);
+    if (s->paged_strata_vmm) {
+      m->paged_session_ext_dev_bytes.fetch_sub(s->paged_strata_vmm_bytes, std::memory_order_relaxed);
+      s->paged_strata_vmm->release();
+      s->paged_strata_vmm_bytes = 0;
+    } else {
+      cudaFree(s->paged_strata_buf);
+    }
     s->paged_strata_buf = nullptr;
     s->paged_strata_buf_bytes = 0;
   }
@@ -3082,7 +3326,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // What the pinned split books for the gather's head once a layer goes pageable: the head the page buffers below lay
   // out (page_gather_layout at the same misses: s->strata.sel_stride is page_how's groups at s->cap), each part
   // 256-aligned and the miss count's word in it.  page_bounce_est packs the parts (up to ~1 KiB less) and stays the
-  // eligibility gate above, the count core/plan/joint_fit.cpp gates by.
+  // eligibility gate above.
   const uint64_t page_bounce_pinned =
       paged::page_gather_layout(size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride),
                                 hd_most, elem_most)
@@ -3213,25 +3457,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
        63) /
       64 * 64;
 
-  for (const auto& blk : m->blocks)
-    if (const auto* p = std::get_if<PleBlock>(&blk); p && p->store) {
-      if (s->ple_stages.empty()) s->ple_stages.resize(m->states.sconv.size());
-      auto& slot = s->ple_stages.at(p->state);
-      const size_t count = size_t(flyx::cuda::kPleStage) * p->heads();
-      for (int bi = 0; bi < flyx_seq::kPleBufs; ++bi) {
-        auto& buf = slot.bufs[bi];
-        buf.ids = s->host_alloc<int>(count);
-        buf.host = s->host_alloc<uint8_t>(count * p->stride);
-        buf.device = s->alloc<uint8_t>(count * p->stride);
-        if (!s->dry) {
-          CK(cudaEventCreateWithFlags(&buf.ready_ev, cudaEventDisableTiming));
-          CK(cudaEventCreateWithFlags(&buf.free_ev, cudaEventDisableTiming));
-        }
-        for (int n = 1; n <= flyx::cuda::kPleStage; ++n)
-          buf.ops[n] = {p->store.get(), buf.ids, buf.host, size_t(n) * p->heads(), &buf.pending, &s->ple_failed};
-      }
-    }
-  if (!s->ple_stages.empty() && !s->dry) create_side(&s->ple_side);
+  // The PLE rows off the device: the session's staging (host and device, counted by the dry build like the rest).
+  s->ple_prefetch.allocate(s, m, &s->ple_failed);
   s->ring_snap_cap = std::max(s->pass_cap, m->prefill_launch_rows);
   const size_t demand_gran = vmm_supported() ? vmm_granularity() : 0;
   auto alloc_demand_dev = [&](size_t elem_stride, int64_t max_slots, int group, int pad_slots,
@@ -4459,7 +4686,7 @@ void seq_free(flyx_seq* s) {
     if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
       try {
         for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->gather_side.st,
-                                s->qsa_side.st, s->qsa_stage_side.st, s->ple_side.st})
+                                s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);

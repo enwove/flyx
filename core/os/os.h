@@ -63,9 +63,13 @@ class DirectFile {
   bool read_pages(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes,
                   size_t* bytes_read = nullptr, std::string* err = nullptr) const;
 
-  // Issues a batch of aligned page reads concurrently (overlapped ReadFile on Windows;
-  // positioned O_DIRECT reads on POSIX).
+  // Reads a batch of aligned pages as read_pages reads each.  On Windows up to 256 overlapped reads stay in flight
+  // through an I/O completion port of the call's own (a reopened handle of this file, so that concurrent batches
+  // never take each other's completions), each finished read replaced by the next at once; elsewhere positioned
+  // O_DIRECT reads one after another.  Every read is finished or cancelled and drained before it returns.
   bool read_pages_batch(const PageRead* reqs, size_t count, std::string* err = nullptr) const;
+  // Whether read_pages_batch keeps several reads in flight at once (Windows), rather than reading one after another.
+  static bool batch_reads_in_flight();
 
   // read_pages in two halves, so that the caller works while the pages are read: begin_read starts the read and
   // end_read waits for it and reports it as read_pages would (a tail past the end of the file zero-filled).  false
@@ -94,6 +98,11 @@ class DirectFile {
   bool direct_ = false;
 #ifdef _WIN32
   intptr_t handle_ = -1;
+  // read_pages_batch's idle ports: handle_ reopened (ReOpenFile) and bound to an I/O completion port of its own, one
+  // per batch in flight.  handle_ itself is never bound to a port: read_pages and begin_read wait on events.
+  struct BatchPort;
+  mutable std::mutex batch_mu_;
+  mutable std::vector<std::shared_ptr<BatchPort>> batch_ports_;
 #else
   int fd_ = -1;
 #endif

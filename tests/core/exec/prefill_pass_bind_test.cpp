@@ -147,10 +147,19 @@ struct MockBackend {
   std::vector<uint32_t> phases;
 };
 
-int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_clear(flyx_bmodel*) { return 0; }
+int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
   auto* mock = reinterpret_cast<MockBackend*>(bm);
   ++mock->calls;
-  mock->phases.push_back(plan ? plan->phase : 99u);
+  mock->phases.push_back(plan ? 0u : 99u);
+  return 0;
+}
+int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
+  auto* mock = reinterpret_cast<MockBackend*>(bm);
+  ++mock->calls;
+  mock->phases.push_back(plan ? 1u : 99u);
   return 0;
 }
 
@@ -183,7 +192,11 @@ struct Fixture {
   Fixture() {
     api.abi_version = FLYX_BACKEND_ABI_VERSION;
     api.struct_size = sizeof(flyx_backend_api);
-    api.set_resource_plan = mock_set_resource_plan;
+    api.reserve_resources = mock_reserve;
+    api.place_weights = mock_place;
+    api.enter_prefill = mock_enter_prefill;
+    api.enter_decode = mock_enter_decode;
+    api.clear_resources = mock_clear;
     api.last_error = mock_last_error;
     LoopContext ctx;
     ctx.api = &api;

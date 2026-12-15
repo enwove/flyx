@@ -373,6 +373,110 @@ void test_failed_open_and_fallback(const std::filesystem::path& empty_path, cons
   check(!mf.read_direct_batch(&past_eof, 1), "fallback MappedFile::read_direct_batch rejects past-EOF offset");
 }
 
+
+// read_pages_batch past its window (256 reads in flight on Windows): > 300 pages in one call, pages in random order,
+// multi-page spans and the zero-filled tail, from several callers at once on one DirectFile; a bad request in the
+// middle of a batch (reads in flight around it, cancelled and drained) fails that call alone and the next batch reads
+// whole; both the unbuffered and the cached handle, and MappedFile::read_direct_batch.
+void test_batch_window(const std::filesystem::path& path) {
+  constexpr size_t kPages = 1200, kTail = 1234;
+  const auto data = make_pattern(kPages * 4096 + kTail, 0xC0FFEEu);
+  write_file(path, data);
+  struct Aligned {
+    uint8_t* p;
+    explicit Aligned(size_t n) : p(static_cast<uint8_t*>(DirectFile::alloc_aligned(n, 4096))) {}
+    ~Aligned() { DirectFile::free_aligned(p); }
+  };
+  // A batch of `n` reads over the file's pages (the tail page last), one of them every 7th a 3-page span.
+  auto make_batch = [&](uint32_t seed, size_t n, uint8_t* buf, std::vector<DirectFile::PageRead>* reqs) {
+    reqs->clear();
+    uint32_t x = seed;
+    size_t at = 0;
+    for (size_t i = 0; i < n; ++i) {
+      x = x * 1664525u + 1013904223u;
+      const size_t span = i % 7 == 3 ? 3 : 1;
+      const uint64_t page = i + 1 == n ? kPages : (x >> 8) % (kPages - 2);
+      reqs->push_back({page * 4096, buf + at, span * 4096});
+      at += span * 4096;
+    }
+  };
+  auto matches = [&](const std::vector<DirectFile::PageRead>& reqs) {
+    for (const auto& r : reqs) {
+      const auto* got = static_cast<const uint8_t*>(r.dst);
+      for (size_t b = 0; b < r.bytes; ++b) {
+        const uint64_t at = r.offset + b;
+        if (got[b] != (at < data.size() ? data[size_t(at)] : 0)) return false;
+      }
+    }
+    return true;
+  };
+  constexpr size_t kBatch = 700;  // > 256 in flight, > 300 pages
+  const size_t buf_bytes = kBatch * 3 * 4096;
+  for (const auto mode : {DirectFile::kUnbuffered, DirectFile::kCached}) {
+    const std::string how = mode == DirectFile::kCached ? " (cached)" : " (unbuffered)";
+    DirectFile df;
+    std::string err;
+    check(df.open(path.string(), &err, mode), "opens for batches" + how + ": " + err);
+    {
+      Aligned buf(buf_bytes);
+      std::memset(buf.p, 0xA5, buf_bytes);
+      std::vector<DirectFile::PageRead> reqs;
+      make_batch(7, kBatch, buf.p, &reqs);
+      check(df.read_pages_batch(reqs.data(), reqs.size(), &err), "a 700-read batch succeeds" + how + ": " + err);
+      check(matches(reqs), "a 700-read batch gives every page, the tail zero-filled" + how);
+    }
+    // Concurrent callers on one DirectFile: their completions never cross.
+    std::vector<std::future<bool>> callers;
+    for (uint32_t c = 0; c < 4; ++c)
+      callers.push_back(std::async(std::launch::async, [&, c] {
+        Aligned buf(buf_bytes);
+        std::vector<DirectFile::PageRead> reqs;
+        for (int round = 0; round < 4; ++round) {
+          std::memset(buf.p, 0x5A, buf_bytes);
+          make_batch(100 + c * 17 + uint32_t(round), kBatch, buf.p, &reqs);
+          std::string e;
+          if (!df.read_pages_batch(reqs.data(), reqs.size(), &e) || !matches(reqs)) return false;
+        }
+        return true;
+      }));
+    for (auto& c : callers) check(c.get(), "concurrent 700-read batches on one DirectFile each read their own" + how);
+    // A bad request at 300 (after 256 reads went out): the call fails, nothing stays in flight, the next one reads.
+    {
+      Aligned buf(buf_bytes);
+      std::vector<DirectFile::PageRead> reqs;
+      make_batch(9, kBatch, buf.p, &reqs);
+      reqs[300].dst = buf.p + 1;  // unaligned
+      err.clear();
+      check(!df.read_pages_batch(reqs.data(), reqs.size(), &err) && !err.empty(),
+            "an unaligned request mid-batch fails the batch" + how);
+      reqs[300].dst = buf.p + 300 * 4096 * 3;
+      reqs[300].bytes = 4096;
+      DirectFile::PageRead past{(kPages + 4) * 4096, buf.p, 4096};
+      std::vector<DirectFile::PageRead> with_past = reqs;
+      with_past[450] = past;
+      check(!df.read_pages_batch(with_past.data(), with_past.size(), &err), "a read past the end fails the batch" + how);
+      make_batch(11, kBatch, buf.p, &reqs);
+      check(df.read_pages_batch(reqs.data(), reqs.size(), &err) && matches(reqs),
+            "the batch after a failed one reads whole" + how + ": " + err);
+    }
+    df.close();
+    check(df.open(path.string(), &err, mode), "reopens after close" + how);
+    {
+      Aligned buf(buf_bytes);
+      std::vector<DirectFile::PageRead> reqs;
+      make_batch(13, kBatch, buf.p, &reqs);
+      check(df.read_pages_batch(reqs.data(), reqs.size(), &err) && matches(reqs), "batches read after a reopen" + how);
+    }
+  }
+  MappedFile mf;
+  std::string err;
+  check(mf.open(path.string(), &err), "maps the batch file: " + err);
+  Aligned buf(buf_bytes);
+  std::vector<DirectFile::PageRead> reqs;
+  make_batch(21, kBatch, buf.p, &reqs);
+  check(mf.read_direct_batch(reqs.data(), reqs.size()) && matches(reqs),
+        "MappedFile::read_direct_batch reads a 700-read batch beside the mapping");
+}
 }  // namespace
 
 int main() {
@@ -388,6 +492,8 @@ int main() {
   test_subpage_file(f2);
   test_split_reads(f5);
   test_failed_open_and_fallback(f3, f4, f4_moved);
+  const auto f6 = dir / ("flyx-direct-batch-" + pid + ".bin");
+  test_batch_window(f6);
   std::error_code ec;
   std::filesystem::remove(f1, ec);
   std::filesystem::remove(f2, ec);
@@ -395,5 +501,6 @@ int main() {
   std::filesystem::remove(f4, ec);
   std::filesystem::remove(f4_moved, ec);
   std::filesystem::remove(f5, ec);
+  std::filesystem::remove(f6, ec);
   return flyx::test::finish("direct_file");
 }

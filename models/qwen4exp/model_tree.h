@@ -23,7 +23,8 @@
 // apart by reconcile_qwen4_manifest, which only checks and names each payer:
 //   - the PLE table (host, disk or hybrid by placement; on the card at FLYX_PLE_GPU; never a manifest object);
 //   - the GDN, indexer and PLE states (FLYX_STATE_GDN/INDEXER/PLE): unpaged, priced by flyx_seq_size.unpaged_*;
-//   - the hyper-connection residual (streams x hidden per row): the pass's hc_wide/hc_norm/hc_inject buffers;
+//   - the hyper-connection residual (streams x hidden per row): the pass's hc_wide/hc_inject buffers (and a round's
+//     hc_norm; a pass's sits in its steps' generic workspace);
 //   - an attention visit's K/V the session does not page (its arena, or a hosted QSA cache);
 //   - a decode round's CUDA graph: its room is flyx_seq_size.unpaged_device's, so no graph object (one payer).
 // No ShortConv or recurrent_state objects are declared for them, and no 2-bit draft K/V.
@@ -154,7 +155,7 @@ struct Qwen4Manifest {
   std::shared_ptr<const interfaces::SessionKvGeometry> geometry;  // the request's (the session's caches)
   std::vector<Qwen4KvHome> kv_home;        // [layers], as the geometry places each attention visit's cache
   std::vector<std::string> estimates;      // values priced by formula, not checked against the backend
-  uint64_t hc_pass_carry_bytes = 0;        // hc_wide + hc_norm + hc_inject of one pass or round (session arena)
+  uint64_t hc_pass_carry_bytes = 0;        // hc_wide + hc_inject of one pass or round, + a round's hc_norm (arena)
   std::vector<int> unpaged_states;         // as Qwen4Trunk::unpaged_states: flyx_seq_size.unpaged_* prices them
   bool refused() const { return !gen.manifest.refusal.empty(); }
   const std::string& reason() const { return gen.manifest.refusal; }

@@ -106,7 +106,7 @@ Mapped run_case(Holder holder, Runner runner, bool bind_kv = true) {
   req.rows = 8;
   req.pass_rows = 8;
   const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, g, nullptr, &wp);
-  rt.load_plan(flat.c_plan());
+  rt.enter_prefill(*flat.c_pass());
   auto tid_of = [&](int oid) { return rt.find_object_by_key(flat.objects[size_t(oid)].key); };
 
   // a: bound the window by hand (as the owner's build does); b: its own buffers (built beside an owner).
@@ -294,8 +294,17 @@ flyx::plan::FlatResourcePlan publish_plan(flyx_bmodel& bm, const flyx::interface
   if (!wr.valid) std::fprintf(stderr, "%s: walk invalid: %s\n", what, wr.error ? wr.error : "?");
   expect(wr.valid, std::string(what) + ": walk valid");
   auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
-  if (phase_override != 0) flat.mutable_c_plan()->phase = phase_override;
-  bm.paged->load_plan(flat.c_plan(), preserve);
+  if (phase_override == 3u) {
+    const flyx_res_layout lay = flat.make_layout();
+    bm.paged->reserve(lay);
+  } else if (phase_override == 2u) {
+    const flyx_res_layout lay = flat.make_layout();
+    bm.paged->place(lay, preserve);
+  } else if (flat.is_decode) {
+    bm.paged->enter_decode(*flat.c_pass(), preserve);
+  } else {
+    bm.paged->enter_prefill(*flat.c_pass(), preserve);
+  }
   if (bind_after) {
     bind_paged_kv(&bm, nullptr);
     CK(cudaDeviceSynchronize());  // bind_active_class_objects synchronizes its kv_stream; drain the test's too
@@ -371,15 +380,6 @@ void run_owner_off_decode_roundtrip() {
                        "roundtrip load phase-2 reservation", 2u);
   }
   const OwnerManifest owner = make_owner_manifest(1);
-  {
-    ManifestRequest dec;
-    dec.phase = ManifestPhase::decode;
-    dec.rows = 1;
-    dec.pass_rows = 1;
-    dec.round_rows = 1;
-    (void)publish_plan(bm, owner.m, flyx::plan::keep_everything(owner.m, flyx::plan::Keep::resident), dec,
-                       /*preserve=*/false, "roundtrip load phase-4 decode seed", 4u, /*bind_after=*/false);
-  }
 
   // The owner, as seq_new settles it: claimed before its build, settled live with slots bound.
   flyx_seq a;

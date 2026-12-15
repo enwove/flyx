@@ -3,6 +3,8 @@
 //
 //   cuda_bench gemm        weight bandwidth of each GEMM path by row count
 //   cuda_bench inkling     Inkling-2-Mini NVFP4's prompt-pass ops over 1..32768 rows (inkling_prefill.cu)
+//   cuda_bench qwen4       Qwen4-35B-A3B NVFP4's Q8_0 prefill projections, HC decode kernels, 256-expert router
+//                          (qwen4_bench.cu)
 //   cuda_bench skinny      every compiled skinny configuration, per shape and row count
 //   cuda_bench fp4         the same for NVFP4 weights
 //   cuda_bench tune [FAMILIES] [FILE...]  measure every family, print this GPU's tuning table (TOML; tune.cu)
@@ -91,6 +93,7 @@ using namespace flyx::cuda;
 using namespace flyx::bench;
 
 int bench_inkling(int argc, char** argv, const KernelOptions& base);  // inkling_prefill.cu
+int bench_qwen4(int argc, char** argv, const KernelOptions& base);    // qwen4_bench.cu
 
 namespace flyx::bench {
 Scratch g_bench_scratch;
@@ -969,7 +972,7 @@ void bench_fp4() {
   }
 }
 
-void bench_gdn_prefill();
+void bench_gdn_prefill(int rows, int layers, bool bf16_rows);
 
 // One GDN layer's round path between the projections (Qwen3.5-4B shapes): the
 // four kernels against the one-kernel path, replayed as CUDA graphs of 24
@@ -1058,27 +1061,41 @@ void bench_gdn(bool big) {
       std::printf("  r%-2d | %6.2f | %6.2f |\n", rows, a, b);
     }
   }
-  if (!big) bench_gdn_prefill();
+  if (!big) {
+    bench_gdn_prefill(1024, 24, false);
+    bench_gdn_prefill(8192, 4, false);
+    bench_gdn_prefill(8192, 4, true);
+  }
 }
 
-// A GDN layer's prefill pass between its projections, 1024 rows, kernel by
-// kernel (graphs of 24 layers, states and buffers per layer).
-void bench_gdn_prefill() {
+// A GDN layer's prefill pass between its projections, kernel by kernel (graphs of `layers` layers, states and buffers
+// per layer).  `bf16_rows` times the BF16 in-projection path used by Q8/NVFP4 prefill passes.
+void bench_gdn_prefill(int rows, int layers, bool bf16_rows) {
   const GdnDims d{16, 32, 128, 128, 4};
-  const int rows = 1024, C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv, layers = 24;
+  const int C = d.C(), vd = d.nv * d.dv, ld = C + vd + 2 * d.nv;
   const size_t s_stride = size_t(d.nv) * d.dv * d.dk, w_stride = size_t(d.ck - 1) * C;
   GdnBufs bf = GdnBufs::prefill(rows, d);
   std::vector<float*> S(layers), W(layers), B(layers), proj(layers);
+  std::vector<bf16*> proj16(layers);
   for (int i = 0; i < layers; ++i) {
     CK(cudaMalloc(&S[i], 4 * s_stride * 4));
     CK(cudaMemset(S[i], 0, 4 * s_stride * 4));
     CK(cudaMalloc(&W[i], 4 * w_stride * 4));
     CK(cudaMemset(W[i], 0, 4 * w_stride * 4));
     CK(cudaMalloc(&B[i], bf.floats() * 4));
-    CK(cudaMalloc(&proj[i], size_t(rows) * ld * 4));
-    CK(cudaMemset(proj[i], 0, size_t(rows) * ld * 4));
+    if (bf16_rows) {
+      CK(cudaMalloc(&proj16[i], size_t(rows) * ld * sizeof(bf16)));
+      CK(cudaMemset(proj16[i], 0, size_t(rows) * ld * sizeof(bf16)));
+    } else {
+      CK(cudaMalloc(&proj[i], size_t(rows) * ld * 4));
+      CK(cudaMemset(proj[i], 0, size_t(rows) * ld * 4));
+    }
   }
-  float *cw, *al, *dt, *gw, *o, *yv;
+  float *cw, *al, *dt, *gw, *o, *yv, *z_f32 = nullptr;
+  if (bf16_rows) {
+    CK(cudaMalloc(&z_f32, size_t(rows) * vd * 4));
+    CK(cudaMemset(z_f32, 0, size_t(rows) * vd * 4));
+  }
   CK(cudaMalloc(&cw, size_t(C) * d.ck * 4));
   CK(cudaMemset(cw, 0, size_t(C) * d.ck * 4));
   CK(cudaMalloc(&al, d.nv * 4));
@@ -1111,34 +1128,83 @@ void bench_gdn_prefill() {
     b.base = B[i];
     return b;
   };
-  const double conv = graph_us([&](int i) {
-    gdn_conv(proj[i], ld, cw, W[i], w_stride, kSlotCur, kSlotCur, kSkipNever, bufs(i), kSlotCur, P, rows, st);
-  });
-  const double prep = graph_us([&](int i) {
-    gdn_prep(bufs(i), kSlotCur, proj[i] + C + vd, proj[i] + C + vd + d.nv, ld, al, dt, P, rows, st);
-  });
-  const double recur = graph_us([&](int i) {
-    gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st);
-  });
-  const double gnorm = graph_us([&](int i) { gdn_gated_norm(o, proj[i] + C, ld, gw, 1e-6f, yv, rows, d, st); });
+  auto run_conv = [&](int i) {
+    if (bf16_rows) gdn_conv(proj16[i], ld, cw, W[i], w_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, rows, st);
+    else gdn_conv(proj[i], ld, cw, W[i], w_stride, kSlotCur, kSlotCur, kSkipNever, bufs(i), kSlotCur, P, rows, st);
+  };
+  auto run_prep = [&](int i) {
+    if (bf16_rows) gdn_prep(bufs(i), kSlotCur, proj16[i] + C + vd, proj16[i] + C + vd + d.nv, ld, al, dt, P, rows, st);
+    else gdn_prep(bufs(i), kSlotCur, proj[i] + C + vd, proj[i] + C + vd + d.nv, ld, al, dt, P, rows, st);
+  };
+  auto run_gnorm = [&](int i) {
+    if (bf16_rows) gdn_gated_norm(o, z_f32, vd, gw, 1e-6f, yv, rows, d, st);
+    else gdn_gated_norm(o, proj[i] + C, ld, gw, 1e-6f, yv, rows, d, st);
+  };
+  const double conv = graph_us(run_conv);
+  const double prep = graph_us(run_prep);
+  const double recur =
+      rows <= 1024 ? graph_us([&](int i) { gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st); }) : 0.0;
+  const double gnorm = graph_us(run_gnorm);
   bool chunk_ok = true;
   const double chunked =
       graph_us([&](int i) { chunk_ok &= gdn_chunk(S[i], s_stride, kSlotCur, bufs(i), P, 0, o, rows, st); });
-  std::printf("prefill, %d rows, us per layer: conv %.1f | prep %.1f | recurrence %.1f | gated norm %.1f | total %.1f\n",
-              rows, conv, prep, recur, gnorm, conv + prep + recur + gnorm);
-  if (chunk_ok)
-    std::printf("  chunked recurrence (gdn_chunk) %.1f | total with it %.1f\n", chunked, conv + prep + chunked + gnorm);
+  std::printf("prefill, %d rows (%s), us per layer: conv %.1f | prep %.1f |", rows, bf16_rows ? "bf16" : "fp32", conv,
+              prep);
+  if (rows <= 1024) std::printf(" recurrence %.1f |", recur);
+  std::printf(" gated norm %.1f | chunked %.1f\n", gnorm, chunked);
+  // conv and prep in one kernel (gdn_conv_prep, what a prefill pass runs): the launcher's rows a block, then others
+  // (the same bits at any).
+  auto conv_prep = [&](int i, int r_step) {
+    if (bf16_rows)
+      return gdn_conv_prep(proj16[i], ld, proj16[i] + C + vd, proj16[i] + C + vd + d.nv, ld, cw, W[i], w_stride,
+                           kSlotCur, kSlotCur, bufs(i), kSlotCur, al, dt, P, rows, st, -1, -1, r_step);
+    return gdn_conv_prep(proj[i], ld, proj[i] + C + vd, proj[i] + C + vd + d.nv, ld, cw, W[i], w_stride, kSlotCur,
+                         kSlotCur, bufs(i), kSlotCur, al, dt, P, rows, st, -1, -1, r_step);
+  };
+  bool fused_ok = true;
+  const double fused = graph_us([&](int i) { fused_ok &= conv_prep(i, 0); });
+  if (fused_ok) {
+    std::printf("  conv+prep fused %.1f (conv + prep %.1f) | rows a block:", fused, conv + prep);
+    for (const int r_step : {16, 32, 64, 128})
+      std::printf(" %d %.1f", r_step, graph_us([&](int i) { conv_prep(i, r_step); }));
+    std::printf("\n");
+  }
   // The layer as a prefill pass runs it (each kernel reads what the one before wrote).
-  auto layer = [&](int i, bool chunk) {
-    gdn_conv(proj[i], ld, cw, W[i], w_stride, kSlotCur, kSlotCur, kSkipNever, bufs(i), kSlotCur, P, rows, st);
-    gdn_prep(bufs(i), kSlotCur, proj[i] + C + vd, proj[i] + C + vd + d.nv, ld, al, dt, P, rows, st);
+  auto layer = [&](int i, bool chunk, bool fuse) {
+    if (!fuse || !conv_prep(i, 0)) {
+      run_conv(i);
+      run_prep(i);
+    }
     if (!chunk || !gdn_chunk(S[i], s_stride, kSlotCur, bufs(i), P, 0, o, rows, st))
       gdn_recur(S[i], s_stride, kSlotCur, kSlotCur, bufs(i), kSlotCur, P, o, rows, nullptr, kSkipNever, st);
-    gdn_gated_norm(o, proj[i] + C, ld, gw, 1e-6f, yv, rows, d, st);
+    run_gnorm(i);
   };
-  const double seq_layer = graph_us([&](int i) { layer(i, false); });
-  const double chunk_layer = graph_us([&](int i) { layer(i, true); });
-  std::printf("  layer in order, us: row by row %.1f | chunked %.1f\n", seq_layer, chunk_layer);
+  const double chunk_layer = graph_us([&](int i) { layer(i, true, false); });
+  const double fused_layer = graph_us([&](int i) { layer(i, true, true); });
+  if (rows <= 1024) {
+    const double seq_layer = graph_us([&](int i) { layer(i, false, false); });
+    std::printf("  layer in order, us: row by row %.1f | chunked %.1f | chunked, conv+prep fused %.1f\n", seq_layer,
+                chunk_layer, fused_layer);
+  } else {
+    std::printf("  layer in order, us: chunked %.1f | chunked, conv+prep fused %.1f (%.1f us saved)\n", chunk_layer,
+                fused_layer, chunk_layer - fused_layer);
+  }
+  for (int i = 0; i < layers; ++i) {
+    cudaFree(S[i]);
+    cudaFree(W[i]);
+    cudaFree(B[i]);
+    if (bf16_rows) cudaFree(proj16[i]);
+    else cudaFree(proj[i]);
+  }
+  cudaFree(cw);
+  cudaFree(al);
+  cudaFree(dt);
+  cudaFree(gw);
+  cudaFree(o);
+  cudaFree(yv);
+  if (z_f32) cudaFree(z_f32);
+  cudaFree(P);
+  cudaStreamDestroy(st);
 }
 
 // The prefill GEMM's configurations (gemm_tc cfg) by shape and rows, TFLOPS,
@@ -1857,12 +1923,16 @@ __global__ void k_fill_index_raw(float* raw, int raw_ring, int dim, uint32_t see
 }
 
 // cuda_bench qsa [ROWS...] [prec=fp32|fp16|fp8] [kv=fp16|fp8] [stages=1] [host=1] [slots=N]
-//   [store=exact|sym4|q4_0|k8v4|nvfp4] [nh=16] [nkv=2] [hd=256] [keep=512]:
-// QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.
+//   [store=exact|sym4|q4_0|k8v4|nvfp4] [nh=16] [nkv=2] [hd=256] [keep=512] [decode_tc=-1|0|1|2|3]:
+// QSA (indexed attention, kernels/indexed_attention.cu) per layer at 6K..1M positions.  decode_tc: a round's attention
+// (16 rows or fewer) as qsa_selected_attention's decode_tc_parts (-1, the default, the backend's under
+// rows_attention=mma: one binary16 part or three by the shape; 0 the float32 kernel; a rounded store always the float32
+// kernel).  stages=1 also times a round's attention alone on each: att (the float32 kernel), att_tc1 (one part),
+// att_tc3 (three parts).
 void bench_qsa(int argc, char** argv) {
   header();
   int nh = 16, nkv = 2, hd = 256, dim = 128, heads = 4, group = 4, keep = 2048 / group;
-  int prec = kIndexFp32, store = 0, slots_opt = 0;
+  int prec = kIndexFp32, store = 0, slots_opt = 0, decode_tc = -1;
   bool kv_fp8 = false, stages = false, use_host = false;
   std::vector<int> row_counts, ctxs;
   for (int i = 2; i < argc; ++i) {
@@ -1884,6 +1954,7 @@ void bench_qsa(int argc, char** argv) {
     else if (arg.rfind("nkv=", 0) == 0) nkv = std::atoi(arg.c_str() + 4);
     else if (arg.rfind("hd=", 0) == 0) hd = std::atoi(arg.c_str() + 3);
     else if (arg.rfind("keep=", 0) == 0) keep = std::atoi(arg.c_str() + 5);
+    else if (arg.rfind("decode_tc=", 0) == 0) decode_tc = std::atoi(arg.c_str() + 10);
     else if (arg.rfind("ctx=", 0) == 0) {
       size_t p = 4;
       while (p < arg.size()) {
@@ -1918,11 +1989,15 @@ void bench_qsa(int argc, char** argv) {
                            : prec == kIndexFp16 ? size_t(dim) * 2
                                                 : size_t(dim) + sizeof(float);
   const double index_bpt = double(grp_bytes) / double(group);
-  std::printf("QSA layer (%d x %d heads over %d, indexer %d x %d, groups of %d, top %d, kv=%s, index_prec=%s%s%s): "
-              "us a layer; a position keeps %.1f B (K/V %zu, group_keys %.2f)\n",
+  std::printf("QSA layer (%d x %d heads over %d, indexer %d x %d, groups of %d, top %d, kv=%s, index_prec=%s%s%s, "
+              "rounds' attention %s): us a layer; a position keeps %.1f B (K/V %zu, group_keys %.2f)\n",
               nh, hd, nkv, heads, dim, group, keep * group, kv_fp8 ? "fp8" : "fp16", pnames[prec],
-              use_host ? ", host=1, store=" : "", use_host ? snames[store] : "", double(kv_bytes) + index_bpt,
-              kv_bytes, index_bpt);
+              use_host ? ", host=1, store=" : "", use_host ? snames[store] : "",
+              qsa_decode_tc_parts(decode_tc, nh, nkv, hd) == 0 || store ? "float32"
+              : qsa_decode_tc_parts(decode_tc, nh, nkv, hd) == 1 ? "tensor cores, 1 part"
+              : qsa_decode_tc_parts(decode_tc, nh, nkv, hd) == 2 ? "tensor cores, 2 parts"
+                                                                 : "tensor cores, 3 parts",
+              double(kv_bytes) + index_bpt, kv_bytes, index_bpt);
   const int raw_ring = ((max_rows + 128 + group - 1) / group) * group;
   for (int ctx : ctxs) {
     const int max_groups = ctx / group + 2;
@@ -2053,7 +2128,8 @@ void bench_qsa(int argc, char** argv) {
                                     k_fill_f<<<64, 256, 0, st>>>(proj, size_t(rows) * (heads + 1) * dim, 47u, -1.f, 2.f);
                                     indexed_attention(ix, proj, cache, scores, stride, selected, q, kv, nh, nkv, hd,
                                                       gate, nh * hd, out, rows, P, nullptr, st, tile, part,
-                                                      kQsaDecodeSplits, prefill_tc, sel_scratch, qsa_ptr);
+                                                      kQsaDecodeSplits, prefill_tc, sel_scratch, qsa_ptr,
+                                                      prefill_tc ? 0 : decode_tc);
                                   },
                                   iters);
       std::printf(" rows %4d %10.1f us |", rows, us - fill);
@@ -2074,6 +2150,22 @@ void bench_qsa(int argc, char** argv) {
                                                P, nullptr, st, prefill_tc, sel_scratch);
                       },
                       iters);
+        // The scores and the select alone (sel: every tile selects over the scores the last scored tile left, whose
+        // rows score as many groups give or take a tile's).
+        const double sc_us = 1e3 * time_ms(
+                                       [&] {
+                                         for (int f = 0; f < rows; f += tile)
+                                           qsa_score_groups(ix, proj, cache, f, std::min(tile, rows - f), scores,
+                                                            stride, P, nullptr, st, prefill_tc);
+                                       },
+                                       iters);
+        const double sel_us = 1e3 * time_ms(
+                                        [&] {
+                                          for (int f = 0; f < rows; f += tile)
+                                            qsa_select_groups(ix, scores, stride, selected, f,
+                                                              std::min(tile, rows - f), P, nullptr, st, sel_scratch);
+                                        },
+                                        iters);
         QsaExactWindow ew{};
         if (qsa_ptr && qsa_ptr->host_store) {
           ew.sink = qsa_ptr->sink;
@@ -2081,28 +2173,35 @@ void bench_qsa(int argc, char** argv) {
           ew.host_store = qsa_ptr->host_store;
           ew.round_fallback = rows > qsa_ptr->exact_window - ix.group + 1;
         }
-        const double a_us =
-            1e3 * time_ms(
-                      [&] {
-                        for (int f = 0; f < rows; f += tile) {
-                          const int n = std::min(tile, rows - f);
-                          if (!qsa_ptr) {
-                            qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
-                                                   nullptr, st, part, kQsaDecodeSplits, prefill_tc);
-                          } else {
-                            for (int at = 0; at < n; at += kQsaCacheTile) {
-                              const int m = std::min(kQsaCacheTile, n - at);
-                              const int* rsel = selected + size_t(at) * ix.keep;
-                              qsa_prepare(*qsa_ptr, rsel, f + at, m, rows, kv, P, nullptr, st);
-                              qsa_selected_attention(ix, rsel, q, kv, nh, nkv, hd, gate, nh * hd, out, f + at, m, P,
-                                                     nullptr, st, part, kQsaDecodeSplits, prefill_tc, qsa_ptr->map,
-                                                     qsa_ptr->spill, ew);
-                            }
-                          }
-                        }
-                      },
-                      iters);
-        std::printf(" [w=%.1f ss=%.1f att=%.1f] |", w_us, ss_us, a_us);
+        // The selected attention alone, a round's on the float32 kernel (tc_parts 0) or the tensor cores.
+        auto att_us = [&](int tc_parts) {
+          return 1e3 * time_ms(
+                           [&] {
+                             for (int f = 0; f < rows; f += tile) {
+                               const int n = std::min(tile, rows - f);
+                               if (!qsa_ptr) {
+                                 qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
+                                                        nullptr, st, part, kQsaDecodeSplits, prefill_tc, nullptr, {},
+                                                        {}, tc_parts);
+                               } else {
+                                 for (int at = 0; at < n; at += kQsaCacheTile) {
+                                   const int m = std::min(kQsaCacheTile, n - at);
+                                   const int* rsel = selected + size_t(at) * ix.keep;
+                                   qsa_prepare(*qsa_ptr, rsel, f + at, m, rows, kv, P, nullptr, st);
+                                   qsa_selected_attention(ix, rsel, q, kv, nh, nkv, hd, gate, nh * hd, out, f + at, m,
+                                                          P, nullptr, st, part, kQsaDecodeSplits, prefill_tc,
+                                                          qsa_ptr->map, qsa_ptr->spill, ew, tc_parts);
+                                 }
+                               }
+                             }
+                           },
+                           iters);
+        };
+        const double a_us = att_us(0);
+        std::printf(" [w=%.1f ss=%.1f (sc=%.1f sel=%.1f) att=%.1f", w_us, ss_us, sc_us, sel_us, a_us);
+        if (!prefill_tc && rows <= FLYX_MAX_ROWS && !ew.host_store && qsa_decode_tc_parts(1, nh, nkv, hd))
+          std::printf(" att_tc1=%.1f att_tc3=%.1f", att_us(1), att_us(3));
+        std::printf("] |");
       }
     }
     std::printf("\n");
@@ -3793,6 +3892,7 @@ int main(int argc, char** argv) {
   }
   if (what == "paging") return bench_paging(argc, argv);  // the device's memory as it is, no scratch beside it
   if (what == "inkling") return bench_inkling(argc, argv, g_bench_opts);  // its own buffers, for passes to 32K rows
+  if (what == "qwen4") return bench_qwen4(argc, argv, g_bench_opts);      // the same
   {
     void* mem = nullptr;
     // K up to Gemma 4 31B's MLP down projection (21504; Qwen3.8-27B's is 17408).
@@ -3838,7 +3938,8 @@ int main(int argc, char** argv) {
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
     std::printf("usage: cuda_bench "
-                "gemm|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|w12|place|pick|dots|"
+                "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|w12|place|pick|"
+                "dots|"
                 "blocks|q8runs|rounds|"
                 "round|moe|moepf|cold_dot|moe_pass|route|moe_prefill|glu|pass|stack|mma|host_read|stream|graphs|paging|mt|qsa|planes|planes4\n");
     return 2;

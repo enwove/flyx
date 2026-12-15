@@ -23,12 +23,19 @@ namespace flyx {
 // cost at `at` no less than kFloor times the load's.  An observation is first clipped to within kClip times what the
 // round is priced at, so a stall now and then (another program, a busy host) moves it little while a real change
 // still moves it all the way in a few rounds.  A wider round of a drafter's chain is priced at no less than the next
-// narrower one (reset's `narrower`; an adaptive round that stops early teaches the narrower one only).  A round no
-// session has read at a long context is priced by its load's line: low, so the controller chooses it there, and its
-// cost is then seen.  A round the load did not time (no cost, or none finite) is priced at the cheapest the load
-// timed until it is read, and takes its first reading for the load's.
-// The adaptive stoppers (ConfidenceStopper) keep the load's costs: at the learned costs of 35K tokens they stopped
-// earlier and their rounds gave 2 to 3% fewer tokens a second (Qwen3.5-4B NVFP4's MTP, RTX 5060 Ti).
+// narrower one (reset's `narrower`; an adaptive round that stops early teaches the narrower one only).
+// Where the narrower round's price fell below its load's line (the start overestimated this machine: a prior seeded
+// from equations, a load timed beside another program), a wider round's own line starts from its load's line scaled
+// by the same factor, and so does the load's difference between the two: an overestimated start otherwise kept every
+// round no session had read at its load's cost (a chain read at 1 draft only, its wider rounds priced 4.8 ms a draft
+// dearer each by a prior where they cost 1, and never chosen to be read).  Where the narrower round grew dearer than
+// its load's line (past the GPU's part of the K/V), the wider one costs at least that much more again: never cheaper
+// than the narrower at a long context.  A round no session has read at a long context is priced by its (scaled) load's
+// line: low, so the controller chooses it there, and its cost is then seen (learned() false until it is).  A round the
+// load did not time (no cost, or none finite) is priced at the cheapest the load timed until it is read, and takes its
+// first reading for the load's.
+// The adaptive stoppers (ConfidenceStopper) take these costs at the context their rounds run at
+// (RoundChooser::stop_policy_at), and the clock's time of each round they stop for their throughput.
 class RoundCosts final : public RoundCostModel {
  public:
   static constexpr double kKeep = 0.98, kPriorRounds = 8.0, kSlopeRounds = 2.0, kClip = 2.0, kFloor = 0.5;
@@ -40,8 +47,14 @@ class RoundCosts final : public RoundCostModel {
              const std::vector<int>* narrower = nullptr);
   size_t size() const;
   double cost(size_t round, int context) const override;
+  // Whether a round has been read (its observations weigh at least one round's).
+  bool learned(size_t round) const override;
   // Round `round`, launched at a context of `context` tokens, took `ms` (the clock between two reads).
   void observe(size_t round, int context, double ms);
+  // Forget accumulated observations while keeping the load's priors (`a0`, `b0`, `narrower`, `at_`): called when a
+  // mid-decode layout change (e.g. expert rebalance) shifts every width's real latency so stale pre-change samples
+  // never lock out faster widths.
+  void clear_observations();
 
  private:
   struct Line {
@@ -50,7 +63,9 @@ class RoundCosts final : public RoundCostModel {
     double s1 = 0, sx = 0, sxx = 0, sy = 0, sxy = 0;  // the observations' sums, each kept kKeep a later one
   };
   double x_of(int context) const;
-  static double fit(const Line& l, double x);
+  // The line through the observations held to the load's line scaled by `scale` (1: the load's own).
+  static double fit(const Line& l, double x, double scale = 1.0);
+  static double prior(const Line& l, double x) { return l.a0 + l.b0 * x; }  // the load's line at x
   double priced(size_t round, double x) const;  // fit(), no lower than the narrower round's (mu_ held)
 
   mutable std::mutex mu_;

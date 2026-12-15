@@ -146,6 +146,7 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   StepLists out;
   out.pull_ahead = src.pull_ahead;  // the executor ring must match the walk's emission depth (M-1/fixes)
   out.stage_ahead = src.stage_ahead;
+  out.carried_prefill_bytes = src.carried_prefill_bytes;
   out.workspace_object = (mask & object_class_bit(ObjectClass::workspace)) != 0 ? src.workspace_object : -1;
   filter(src.pull_before_first, &out.pull_before_first);
   filter(src.stage_before_first, &out.stage_before_first);
@@ -171,6 +172,25 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   return out;
 }
 
+bool PagedPassScope::plan_matches(const flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
+                                  bool aligned_slices) {
+  if (!active || !m || !m->paged) return false;
+  const PagedRuntime& rt = *m->paged;
+  const bool matches =
+      aligned_slices && rt.has_plan() && rt.plan_phase() == 0u && !rt.lists().steps.empty() &&
+      rt.plan_rows() == pass_rows &&
+      ((layer_major && rt.plan_order() == 1 && rt.plan_sub_rows() == sub_rows) ||
+       (layer_major && sub_rows >= pass_rows && rt.plan_order() == 0) ||
+       (!layer_major && (rt.plan_order() == 0 || (rt.plan_order() == 1 && rt.plan_sub_rows() >= pass_rows))));
+  return matches && !rt.executor().in_pass();
+}
+
+int PagedPassScope::matching_plan_chunk(const flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major,
+                                        bool active, bool aligned_slices) {
+  if (!plan_matches(m, pass_rows, sub_rows, layer_major, active, aligned_slices)) return -1;
+  return m->paged->lists().steps.front().chunk;  // active_lists() keeps every step: plan_chunk()'s
+}
+
 PassAdmission PagedPassScope::decide(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
                                      flyx_seq* seq, bool aligned_slices) {
   PassAdmission a;
@@ -178,18 +198,9 @@ PassAdmission PagedPassScope::decide(flyx_bmodel* m, int pass_rows, int sub_rows
   a.seq_ = seq;
   a.pass_rows_ = pass_rows;
   a.active_ = active;
-  if (!active || !m || !m->paged) return a;
-  const bool plan_matches =
-      aligned_slices && m->paged->has_plan() && m->paged->plan_phase() == 0u && !m->paged->lists().steps.empty() &&
-      m->paged->plan_rows() == pass_rows &&
-      ((layer_major && m->paged->plan_order() == 1 && m->paged->plan_sub_rows() == sub_rows) ||
-       (layer_major && sub_rows >= pass_rows && m->paged->plan_order() == 0) ||
-       (!layer_major && (m->paged->plan_order() == 0 ||
-                         (m->paged->plan_order() == 1 && m->paged->plan_sub_rows() >= pass_rows))));
-  if (plan_matches && !m->paged->executor().in_pass()) {
-    a.lists_ = active_lists(m, seq);
-    a.plan_ = true;
-  }
+  if (!plan_matches(m, pass_rows, sub_rows, layer_major, active, aligned_slices)) return a;
+  a.lists_ = active_lists(m, seq);
+  a.plan_ = true;
   return a;
 }
 
@@ -233,6 +244,7 @@ PagedPassScope::PagedPassScope(PassAdmission a, cudaStream_t st, bool release_on
       pass_rows_(a.pass_rows_),
       active_(a.active_),
       release_on_exit_(release_on_exit),
+      return_to_decode_(return_to_decode),
       active_lists_(std::move(a.lists_)),
       preflight_(std::move(a.preflight_)) {
   if (!active_ || !m_ || !m_->paged) return;
@@ -287,7 +299,7 @@ PagedPassScope::~PagedPassScope() {
         m_->paged->executor().abort_pass();
       } else {
         try {
-          m_->paged->executor().finish_pass();
+          m_->paged->executor().finish_pass(return_to_decode_);
         } catch (const std::exception& e) {
           // finish_pass refuses loudly when the lists left acquisitions unreleased (M-2); a scope-guard
           // destructor cannot propagate that, so surface it on stderr before aborting the remnants.

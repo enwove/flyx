@@ -33,7 +33,6 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
-#include "backends/cuda/runtime/prefill_slab.h"
 
 using namespace flyx::cuda;
 
@@ -884,215 +883,6 @@ void* device_alias(size_t bytes, DevicePieces* out, const std::source_location& 
   }), bytes, "device_alias", where);
 }
 
-VmmSlab::~VmmSlab() {
-  if (handles.empty() && kept.empty()) return;
-  const Vmm& v = vmm();
-  if (!v.missing.empty()) return;
-  for (unsigned long long h : handles)
-    if (h) v.release(CUmemGenericAllocationHandle(h));
-  for (unsigned long long h : kept)
-    if (h) v.release(CUmemGenericAllocationHandle(h));
-}
-
-void VmmSlab::hold(size_t pieces) {
-  std::lock_guard<std::mutex> lock(mu);
-  holders.insert(pieces);
-}
-
-void VmmSlab::unhold(size_t pieces) {
-  std::lock_guard<std::mutex> lock(mu);
-  if (const auto it = holders.find(pieces); it != holders.end()) holders.erase(it);
-}
-
-size_t VmmSlab::held() {
-  std::lock_guard<std::mutex> lock(mu);
-  return holders.empty() ? 0 : *holders.rbegin();
-}
-
-void prefill_vmm_free(flyx_bmodel* m) {
-  if (!m) return;
-  const Vmm& v = vmm();
-  if (m->prefill_va && v.missing.empty() && m->prefill_slab) {
-    audit::release(reinterpret_cast<void*>(m->prefill_va));
-    (void)cudaDeviceSynchronize();
-    const size_t g = m->prefill_slab->gran;
-    for (size_t o = 0; o < m->prefill_va_bytes; o += g) v.unmap(CUdeviceptr(m->prefill_va) + o, g);
-    v.address_free(CUdeviceptr(m->prefill_va), std::max(m->prefill_va_reserved, m->prefill_va_bytes));
-  }
-  m->prefill_va = 0;
-  m->prefill_va_bytes = 0;
-  m->prefill_va_reserved = 0;
-  m->prefill_slab.reset();
-  m->prefill_zero_ptr = nullptr;
-  m->prefill_zero_bytes = 0;
-  m->prefill_dirty = false;
-}
-
-namespace {
-std::atomic<int> g_prefill_zero_fault{0};  // prefill_zero_fault_for_test's error, taken by the next slab's zeroing
-}  // namespace
-
-void prefill_zero_fault_for_test(int error) { g_prefill_zero_fault.store(error, std::memory_order_relaxed); }
-
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve, const std::source_location& where) {
-  const Vmm& v = vmm();
-  if (!v.missing.empty() || bytes == 0) return nullptr;
-  const size_t total = round_up(bytes, v.gran);
-  const size_t pieces = total / v.gran;
-  const size_t reserved = std::max(total, round_up(reserve, v.gran));
-  auto slab = std::make_shared<VmmSlab>();
-  slab->gran = v.gran;
-  slab->bytes = total;
-  slab->handles.reserve(pieces);
-  CUmemAllocationProp dp{};
-  dp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-  dp.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
-  CUmemAccessDesc access{};
-  access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
-  access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  CUdeviceptr va = 0;
-  if (v.reserve(&va, reserved, v.gran, 0, 0) != CUDA_SUCCESS) return nullptr;
-  size_t mapped_n = 0;
-  auto cleanup = [&] {
-    for (size_t i = 0; i < mapped_n; ++i) v.unmap(va + i * v.gran, v.gran);
-    v.address_free(va, reserved);
-  };
-  for (size_t i = 0; i < pieces; ++i) {
-    CUmemGenericAllocationHandle h = 0;
-    if (v.create(&h, v.gran, &dp, 0) != CUDA_SUCCESS) {
-      cleanup();
-      return nullptr;
-    }
-    slab->handles.push_back(h);
-    if (v.map(va + i * v.gran, v.gran, 0, h, 0) != CUDA_SUCCESS) {
-      cleanup();
-      return nullptr;
-    }
-    ++mapped_n;
-  }
-  if (v.set_access(va, total, &access, 1) != CUDA_SUCCESS) {
-    cleanup();
-    return nullptr;
-  }
-  // Refused here, the mappings and the reserved range are this call's to give back (the slab releases its handles).
-  const int fault = g_prefill_zero_fault.exchange(0, std::memory_order_relaxed);
-  const cudaError_t zeroed = fault ? cudaError_t(fault) : cudaMemset(reinterpret_cast<void*>(va), 0, bytes);
-  if (zeroed != cudaSuccess) {
-    cleanup();
-    ck(zeroed, "cudaMemset(prefill slab)");
-  }
-  m->prefill_va = va;
-  m->prefill_va_bytes = total;
-  m->prefill_va_reserved = reserved;
-  m->prefill_slab = std::move(slab);
-  if (actual_bytes) *actual_bytes = total;
-  audit::alloc(reinterpret_cast<void*>(va), total, "prefill_slab", where);
-  return reinterpret_cast<void*>(va);
-}
-
-void prefill_vmm_reclaim(flyx_bmodel* m) {
-  const Vmm& v = vmm();
-  VmmSlab* slab = m ? m->prefill_slab.get() : nullptr;
-  if (!slab || slab->kept.empty() || !v.missing.empty()) return;
-  const size_t have = slab->handles.size(), held = slab->held();
-  const size_t keep = held > have ? std::min(slab->kept.size(), held - have) : 0;
-  reclaim_prefill_tail(slab->kept, keep, [&](auto h) { return v.release(h) == CUDA_SUCCESS; });
-  m->prefill_bytes = (slab->handles.size() + slab->kept.size()) * slab->gran;
-}
-
-bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
-  const Vmm& v = vmm();
-  VmmSlab* slab = m ? m->prefill_slab.get() : nullptr;
-  if (!slab || !m->prefill_va || !v.missing.empty() || bytes == 0) return false;
-  const size_t total = round_up(bytes, slab->gran);
-  if (total > m->prefill_va_reserved) return false;
-  const size_t g = slab->gran, want = total / g, have = slab->handles.size();
-  const CUdeviceptr va = CUdeviceptr(m->prefill_va);
-  if (fresh) *fresh = total;
-  if (want < have) {
-    // The pieces past the narrower slab: unmapped here; released but where a pool still maps them (kept, in order,
-    // before the ones an earlier narrowing kept): released while a pool maps one, the device would keep it anyway and
-    // a wider slab would make another beside it.
-    std::vector<unsigned long long> tail(slab->handles.begin() + std::ptrdiff_t(want), slab->handles.end());
-    tail.insert(tail.end(), slab->kept.begin(), slab->kept.end());
-    // Wait for any in-flight default-stream memset or kernel reading the slab before unmapping its tail pages.
-    CK(cudaDeviceSynchronize());
-    const CUresult result = unmap_prefill_tail(
-        want, have, [&](size_t i) { return v.unmap(va + i * g, g); },
-        [&](size_t begin, size_t end) {
-          for (size_t i = begin; i < end; ++i) {
-            if (v.map(va + i * g, g, 0, slab->handles[i], 0) != CUDA_SUCCESS)
-              throw InvalidDeviceMapping("could not restore a prefill slab mapping");
-          }
-          CUmemAccessDesc access{};
-          access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
-          access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-          if (v.set_access(va + begin * g, (end - begin) * g, &access, 1) != CUDA_SUCCESS)
-            throw InvalidDeviceMapping("could not restore access to the prefill slab");
-        });
-    piece_check(result, "unmapping the prefill slab's tail", total);
-    slab->handles.resize(want);
-    slab->kept = std::move(tail);
-    prefill_vmm_reclaim(m);
-  } else if (want > have) {
-    CUmemAllocationProp dp{};
-    dp.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-    dp.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
-    CUmemAccessDesc access{};
-    access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    // Kept pieces back first (a pool's: not zeroed), then new ones; refused part way, the slab as it was.
-    std::vector<unsigned long long> made;
-    size_t reused = 0, mapped = have, first_new = 0;
-    auto undo = [&] {
-      for (size_t i = have; i < mapped; ++i) v.unmap(va + i * g, g);
-      for (unsigned long long h : made) v.release(CUmemGenericAllocationHandle(h));
-    };
-    try {
-      for (size_t i = have; i < want; ++i) {
-        CUmemGenericAllocationHandle h = 0;
-        if (reused < slab->kept.size()) {
-          h = CUmemGenericAllocationHandle(slab->kept[reused++]);
-        } else {
-          device_room(g, pieces_floor());
-          if (v.create(&h, g, &dp, 0) != CUDA_SUCCESS) throw OutOfDeviceMemory("prefill buffers: a wider slab's piece");
-          made.push_back(h);
-        }
-        if (v.map(va + i * g, g, 0, h, 0) != CUDA_SUCCESS) {
-          if (!made.empty() && made.back() == h) {
-            v.release(h);
-            made.pop_back();
-          }
-          throw std::runtime_error("prefill buffers: mapping a wider slab's piece");
-        }
-        ++mapped;
-      }
-      if (v.set_access(va + have * g, (want - have) * g, &access, 1) != CUDA_SUCCESS)
-        throw std::runtime_error("prefill buffers: granting access to a wider slab");
-      // The new pieces zeroed before the slab takes them: refused, they go back with the rest (undo), where zeroed
-      // after, they stayed mapped past prefill_va_bytes, which prefill_vmm_free unmaps to.
-      first_new = (have + reused) * g;
-      if (total > first_new) {
-        const int fault = g_prefill_zero_fault.exchange(0, std::memory_order_relaxed);
-        ck(fault ? cudaError_t(fault)
-                 : cudaMemset(reinterpret_cast<void*>(va + first_new), 0, total - first_new),
-           "cudaMemset(wider prefill slab)");
-      }
-    } catch (...) {
-      undo();
-      throw;
-    }
-    for (size_t i = 0; i < reused; ++i) slab->handles.push_back(slab->kept[i]);
-    slab->kept.erase(slab->kept.begin(), slab->kept.begin() + std::ptrdiff_t(reused));
-    slab->handles.insert(slab->handles.end(), made.begin(), made.end());
-    if (fresh) *fresh = first_new;
-  }
-  slab->bytes = total;
-  m->prefill_va_bytes = total;
-  audit::alloc(reinterpret_cast<void*>(m->prefill_va), total, "prefill_slab");
-  return true;
-}
-
 }  // namespace flyx::cuda
 
 void* flyx_seq::pageable_alloc_raw(size_t bytes) {
@@ -1418,11 +1208,9 @@ void flyx_seq::pool_finish() {
   if (staging.empty()) return;  // no cache in tiers: the copy, if any, has only its device home
   const Vmm& v = vmm();
   if (!v.missing.empty()) throw std::runtime_error("K/V in host memory: " + v.missing);
-  // The copies in host memory read through stagings after the copies on the device: the K/V stagings
-  // and (when available) the model's VMM prefill slab share the tail of the pool.  During prefill, K/V stagings occupy
-  // [owned_pool_bytes - staging_bytes, owned_pool_bytes) and prefill_bufs occupies [owned_pool_bytes, pool_bytes),
-  // disjoint from each other; during strata-only decode both are idle and the whole pool holds resident copies and the
-  // copy ring.
+  // The copies in host memory read through stagings after the copies on the device: K/V stagings share the tail of the
+  // pool. During prefill, K/V stagings occupy [owned_pool_bytes - staging_bytes, owned_pool_bytes); during strata-only
+  // decode they are idle and the whole pool holds resident copies and the copy ring.
   copy_chunk_bytes = 0;
   // The copies in host memory's most: 16 positions' codes, a position's grids, a whole copy's span.
   size_t code_group = 0, grid = 0, whole = 0;
@@ -1434,13 +1222,10 @@ void flyx_seq::pool_finish() {
       whole = std::max(whole, copy_chunk_span(b, int(strata_positions(cap))));
     }
   copy_stage_off = copy_bytes;
-  const std::shared_ptr<flyx::cuda::VmmSlab> slab = m ? m->prefill_slab : nullptr;
-  const size_t prefill_avail = slab ? slab->bytes : 0;
   // copy_calendar: the ring's bytes as one ring of positions (copy_calendar.h), as many chunks in flight as they hold.
-  // Staged ahead, it takes more bytes where the pool's memory holds them anyway (the stagings and the prefill slab it
-  // overlays), up to a copy at the full context and two chunks more: a whole copy landed before its attention while
-  // the one before it still holds its last chunk.  The pool's own bytes, and whether it maps the slab, stay those of
-  // the buffers it was sized with, so the session's size is the same.
+  // Staged ahead, it takes more bytes where the pool's memory holds them anyway (the stagings it overlays), up to a
+  // copy at the full context and two chunks more: a whole copy landed before its attention while the one before it
+  // still holds its last chunk. The pool's own bytes stay those of the buffers it was sized with.
   calendar = m && m->opt.copy_calendar && copy_ring > 0 && copy_chunk_bytes > 0;
   if (calendar) {
     // Heterogeneous KV layers can take max(q_group) from one layer and max(nkv) from another;
@@ -1450,58 +1235,28 @@ void flyx_seq::pool_finish() {
     whole = std::max(whole, flyx::cuda::calendar::layout(int(strata_positions(cap)), code_group, grid).bytes);
     size_t ring_bytes = size_t(copy_ring) * copy_chunk_bytes;
     if (copy_ring > 1) {
-      const size_t sized = round_up(copy_bytes + ring_bytes, v.gran);
-      const bool slab_used = sized > staging_bytes && prefill_avail > 0;
-      const size_t owned = pool_owned(sized, staging_bytes, prefill_avail, v.gran);
-      const size_t room = owned + (slab_used ? prefill_avail : 0);
-      auto same = [&](size_t r) {
-        const size_t need = round_up(copy_bytes + r, v.gran);
-        return pool_owned(need, staging_bytes, prefill_avail, v.gran) == owned &&
-               (need > staging_bytes && prefill_avail > 0) == slab_used;
-      };
-      size_t lo = ring_bytes, hi = room > copy_bytes ? std::min(whole + 2 * copy_chunk_bytes, room - copy_bytes) : 0;
-      while (hi > lo) {  // the most bytes with the same pool (same() holds on [ring_bytes, most])
-        const size_t mid = lo + (hi - lo + 1) / 2;
-        if (same(mid)) lo = mid;
-        else hi = mid - 1;
-      }
-      ring_bytes = lo;
+      const size_t owned = pool_owned(copy_bytes + ring_bytes, staging_bytes, v.gran);
+      if (owned > copy_bytes)
+        ring_bytes = std::max(ring_bytes, std::min(whole + 2 * copy_chunk_bytes, owned - copy_bytes));
     }
     ring_layout = flyx::cuda::calendar::fit(ring_bytes, code_group, grid);
     copy_bytes += ring_bytes;
   }
-  // A ring of chunks staged ahead takes more buffers where the pool's memory holds them anyway (the stagings and the
-  // prefill slab it overlays), up to a copy's chunks and two layers' first ones more, all of a layer then copied while
-  // the layers before it run: the pool's own bytes, and whether it maps the slab, those of the ring it was sized with.
+  // A ring of chunks staged ahead takes more buffers where the pool's memory holds them anyway (the stagings it
+  // overlays), up to a copy's chunks and two layers' first ones more, all of a layer then copied while the layers
+  // before it run.
   if (!calendar && m && copy_chunks_cap > 1 && copy_ring > 1 && copy_chunk_bytes > 0) {
-    const size_t sized = round_up(copy_bytes + size_t(copy_ring) * copy_chunk_bytes, v.gran);
-    const bool slab_used = sized > staging_bytes && prefill_avail > 0;
-    const size_t owned = pool_owned(sized, staging_bytes, prefill_avail, v.gran);
-    const size_t room = owned + (slab_used ? prefill_avail : 0);
+    const size_t owned = pool_owned(copy_bytes + size_t(copy_ring) * copy_chunk_bytes, staging_bytes, v.gran);
     const int most = copy_chunks_cap + 2 * m->opt.strata_copy_slots;
     int depth = copy_ring;
-    while (depth < most && copy_bytes + size_t(depth + 1) * copy_chunk_bytes <= room) ++depth;
-    auto same = [&](int r) {
-      const size_t need = round_up(copy_bytes + size_t(r) * copy_chunk_bytes, v.gran);
-      return pool_owned(need, staging_bytes, prefill_avail, v.gran) == owned &&
-             (need > staging_bytes && prefill_avail > 0) == slab_used;
-    };
-    while (depth > copy_ring && !same(depth)) --depth;
+    while (depth < most && copy_bytes + size_t(depth + 1) * copy_chunk_bytes <= owned) ++depth;
     copy_ring = depth;
   }
   if (!calendar) copy_bytes += size_t(copy_ring) * copy_chunk_bytes;
-  const size_t copy_need = round_up(copy_bytes, v.gran);
-  if (copy_need > staging_bytes && prefill_avail > 0) {
-    prefill_shared = std::min(prefill_avail, copy_need - staging_bytes);
-    owned_pool_bytes = copy_need - prefill_shared;  // >= staging_bytes
-    pool_bytes = owned_pool_bytes + prefill_shared;
-  } else {
-    prefill_shared = 0;
-    owned_pool_bytes = std::max(staging_bytes, copy_need);
-    pool_bytes = owned_pool_bytes;
-  }
-  // Resident copies reaching into [staged_from, pool_bytes) (the K/V stagings or the shared prefill slab) keep a host
-  // home so they can park there during prefill / exact rounds and DMA back on strata decode.
+  owned_pool_bytes = pool_owned(copy_bytes, staging_bytes, v.gran);
+  pool_bytes = owned_pool_bytes;
+  // Resident copies reaching into [staged_from, pool_bytes) (the K/V stagings) keep a host home so they can park there
+  // during prefill / exact rounds and DMA back on strata decode.
   const size_t staged_from = owned_pool_bytes - staging_bytes;
   for (flyx::cuda::KvBuf& b : kv)
     if (b.copy_hosted) {  // in host memory for good
@@ -1515,7 +1270,7 @@ void flyx_seq::pool_finish() {
       copy_pooled = true;
     }
   if (dry) {
-    dry_bytes += owned_pool_bytes;  // prefill_shared is already accounted in model workspace (prefill_bytes)
+    dry_bytes += owned_pool_bytes;
     return;
   }
   CUmemAllocationProp dp{};
@@ -1524,10 +1279,9 @@ void flyx_seq::pool_finish() {
   CUmemAccessDesc access{};
   access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
   access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  // The pool in pieces of the granularity: owned_pieces first, then shared prefill pieces at the tail.
+  // The pool in pieces of the granularity.
   device_room(owned_pool_bytes, v.gran <= kPieceBytes ? kPiecesFloor : kPagedFloor);
   const size_t owned_pieces = owned_pool_bytes / v.gran;
-  const size_t shared_pieces = prefill_shared / v.gran;
   pool_pieces.reserve(owned_pieces);
   CUdeviceptr va = 0;
   check(v.reserve(&va, pool_bytes, v.gran, 0, 0), "reserving the stagings' addresses");
@@ -1537,14 +1291,6 @@ void flyx_seq::pool_finish() {
     check(v.create(&h, v.gran, &dp, 0), "allocating the stagings");
     pool_pieces.push_back(h);
     check(v.map(va + i * v.gran, v.gran, 0, h, 0), "mapping the stagings");
-  }
-  if (shared_pieces > 0) {
-    slab->hold(shared_pieces);
-    shared_prefill = slab;
-    for (size_t i = 0; i < shared_pieces; ++i)
-      check(v.map(va + (owned_pieces + i) * v.gran, v.gran, 0,
-                  CUmemGenericAllocationHandle(shared_prefill->handles[i]), 0),
-            "mapping shared prefill memory");
   }
   check(v.set_access(va, pool_bytes, &access, 1), "granting the device access to the stagings");
   for (Staging& x : staging) x.offset += owned_pool_bytes - staging_bytes;  // stagings at the end of owned_pool_bytes
@@ -1594,59 +1340,52 @@ void flyx_seq::pool_finish() {
 }
 
 void flyx_seq::copy_home(bool dev) {
-  if ((!copy_pooled && prefill_shared == 0) || copy_dev == dev) return;
-  if (copy_pooled) {
-    // The positions rounds in flight may have written are below write_hi (atomic for cross-thread eviction).
-    const int hi = std::min(cap, write_hi.load(std::memory_order_acquire));
-    const int lo = std::min(copy_dirty_from, hi);
-    auto move = [&](uint32_t* host, uint32_t* devp, size_t from, size_t to) {  // bytes [from, to) of a part
-      if (from >= to) return;
-      void* d = dev ? static_cast<void*>(reinterpret_cast<uint8_t*>(devp) + from)
-                    : static_cast<void*>(reinterpret_cast<uint8_t*>(host) + from);
-      const void* src = dev ? static_cast<const void*>(reinterpret_cast<const uint8_t*>(host) + from)
-                            : static_cast<const void*>(reinterpret_cast<const uint8_t*>(devp) + from);
-      CK(cudaMemcpyAsync(d, src, to - from, cudaMemcpyDefault, st));
+  if (!copy_pooled || copy_dev == dev) return;
+  // The positions rounds in flight may have written are below write_hi (atomic for cross-thread eviction).
+  const int hi = std::min(cap, write_hi.load(std::memory_order_acquire));
+  const int lo = std::min(copy_dirty_from, hi);
+  auto move = [&](uint32_t* host, uint32_t* devp, size_t from, size_t to) {  // bytes [from, to) of a part
+    if (from >= to) return;
+    void* d = dev ? static_cast<void*>(reinterpret_cast<uint8_t*>(devp) + from)
+                  : static_cast<void*>(reinterpret_cast<uint8_t*>(host) + from);
+    const void* src = dev ? static_cast<const void*>(reinterpret_cast<const uint8_t*>(host) + from)
+                          : static_cast<const void*>(reinterpret_cast<const uint8_t*>(devp) + from);
+    CK(cudaMemcpyAsync(d, src, to - from, cudaMemcpyDefault, st));
+  };
+  for (flyx::cuda::KvBuf& b : kv) {
+    if (!b.kq_host || b.copy_hosted) continue;  // a copy in host memory for good stays there
+    // the 16s of positions written since the copy last moved
+    const size_t f = size_t(lo / 16) * b.q_group, t = std::min(b.q_bytes, size_t((hi + 15) / 16) * b.q_group);
+    move(b.kq_host, b.kq_dev, f, t);
+    move(b.vq_host, b.vq_dev, f, t);
+    if (!dev) continue;
+    // Restore intervals clobbered by stagings, skipping [f, t) already copied above.
+    auto restore_range = [&](size_t s0, size_t s1) {
+      for (int part = 0; part < 2; ++part) {
+        const size_t p0 = b.copy_off + size_t(part) * b.q_span(), p1 = p0 + t;
+        const size_t a = std::max(s0, p0), z = std::min(s1, p1);
+        if (a >= z) continue;
+        const size_t u = a - p0, v_end = z - p0;
+        uint32_t* h = part ? b.vq_host : b.kq_host;
+        uint32_t* dp = part ? b.vq_dev : b.kq_dev;
+        if (u < f) move(h, dp, u, std::min(v_end, f));
+        if (v_end > t) move(h, dp, std::max(u, t), v_end);
+      }
     };
-    for (flyx::cuda::KvBuf& b : kv) {
-      if (!b.kq_host || b.copy_hosted) continue;  // a copy in host memory for good stays there
-      // the 16s of positions written since the copy last moved
-      const size_t f = size_t(lo / 16) * b.q_group, t = std::min(b.q_bytes, size_t((hi + 15) / 16) * b.q_group);
-      move(b.kq_host, b.kq_dev, f, t);
-      move(b.vq_host, b.vq_dev, f, t);
-      if (!dev) continue;
-      // Restore intervals clobbered by stagings or the shared prefill slab, skipping [f, t) already copied above.
-      auto restore_range = [&](size_t s0, size_t s1) {
-        for (int part = 0; part < 2; ++part) {
-          const size_t p0 = b.copy_off + size_t(part) * b.q_span(), p1 = p0 + t;
-          const size_t a = std::max(s0, p0), z = std::min(s1, p1);
-          if (a >= z) continue;
-          const size_t u = a - p0, v_end = z - p0;
-          uint32_t* h = part ? b.vq_host : b.kq_host;
-          uint32_t* dp = part ? b.vq_dev : b.kq_dev;
-          if (u < f) move(h, dp, u, std::min(v_end, f));
-          if (v_end > t) move(h, dp, std::max(u, t), v_end);
-        }
-      };
-      for (const Staging& x : staging) {
-        const size_t rows = staged_to > x.device_rows ? size_t(staged_to - x.device_rows) : 0;
-        const size_t s0 = x.offset, s1 = x.offset + std::min(x.bytes, rows * x.row);
-        if (s0 < s1) restore_range(s0, s1);
-      }
-      if (prefill_clobbered && prefill_shared > 0)
-        restore_range(owned_pool_bytes, owned_pool_bytes + prefill_shared);
+    for (const Staging& x : staging) {
+      const size_t rows = staged_to > x.device_rows ? size_t(staged_to - x.device_rows) : 0;
+      const size_t s0 = x.offset, s1 = x.offset + std::min(x.bytes, rows * x.row);
+      if (s0 < s1) restore_range(s0, s1);
     }
-    for (flyx::cuda::KvBuf& b : kv)
-      if (b.kq_host && !b.copy_hosted) {
-        b.kq = dev ? b.kq_dev : b.kq_host;
-        b.vq = dev ? b.vq_dev : b.vq_host;
-      }
   }
+  for (flyx::cuda::KvBuf& b : kv)
+    if (b.kq_host && !b.copy_hosted) {
+      b.kq = dev ? b.kq_dev : b.kq_host;
+      b.vq = dev ? b.vq_dev : b.vq_host;
+    }
   copy_dev = dev;
   copy_dirty_from = INT32_MAX;
-  if (dev) {
-    staged_to = 0;
-    prefill_clobbered = false;
-  }
+  if (dev) staged_to = 0;
 }
 
 // The stage stream runs at the device's highest priority: its few blocks start as soon as a block of the pass ends,
@@ -2053,9 +1792,8 @@ flyx_seq::CopyPlan flyx_seq::plan_copy_chunks(int cap, int splits, int positions
                          " positions, anchor " + std::to_string(anchor) + ")");
 }
 
-size_t flyx::cuda::pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_t gran) {
+size_t flyx::cuda::pool_owned(size_t need, size_t staging_bytes, size_t gran) {
   need = round_up(need, std::max<size_t>(1, gran));
-  if (need > staging_bytes && prefill_avail > 0) return need - std::min(prefill_avail, need - staging_bytes);
   return std::max(staging_bytes, need);
 }
 
@@ -2196,10 +1934,9 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
       chunk_span = std::max(chunk_span, copy_chunk_span(b, s->copy_chunk_positions));
     }
   const int whole_ring = m->opt.kernels.stage_ahead ? std::max(1, std::min(slots, hosted)) : 1;
-  const size_t prefill_avail = m->prefill_slab ? m->prefill_slab->bytes : 0;
   const size_t gran = vmm().gran;
   auto owned = [&](int buffers, size_t span) {
-    return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, prefill_avail, gran);
+    return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, gran);
   };
   const size_t ring = owned(s->copy_ring, chunk_span), all = owned(whole_ring, whole_span);
   const size_t whole_more = all > ring ? all - ring : 0;
@@ -2387,13 +2124,6 @@ void flyx_seq::stage_end(cudaStream_t s) {
   stage_on = false;
   CK(cudaEventRecord(stage_side.join, stage_side.st));
   CK(cudaStreamWaitEvent(s, stage_side.join, 0));
-}
-
-void flyx_seq::release_prefill_pool() {
-  if (!m || !shared_prefill) return;
-  auto* bm = const_cast<flyx_bmodel*>(m);
-  std::lock_guard<std::mutex> lock(bm->prefill_mu);
-  if (bm->prefill_owner == this) bm->prefill_owner = nullptr;
 }
 
 void flyx_seq::flush_page_prefill(int start, int n) {
@@ -2705,20 +2435,6 @@ void flyx_seq::release_mapped() {
     }
     for (unsigned long long h : pool_pieces) v.release(CUmemGenericAllocationHandle(h));
     pool_pieces.clear();
-    if (shared_prefill) {
-      std::shared_ptr<VmmSlab> sp = std::move(shared_prefill);
-      const size_t pieces = prefill_shared / v.gran;
-      prefill_shared = 0;
-      if (m) {
-        auto* bm = const_cast<flyx_bmodel*>(m);
-        std::lock_guard<std::mutex> lock(bm->prefill_mu);
-        if (bm->prefill_owner == this) bm->prefill_owner = nullptr;
-        sp->unhold(pieces);
-        if (bm->prefill_slab == sp) prefill_vmm_reclaim(bm);
-      } else {
-        sp->unhold(pieces);
-      }
-    }
     pool_va = 0;
     mapped.clear();
     staging.clear();

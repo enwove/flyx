@@ -1,0 +1,58 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The time one decode round of `rows` rows takes through the target model's layers at a context, priced over a
+// solved decode placement with the physics UnifiedPlanner's steady decode pricing uses (solve_decode_layout):
+//   * each step's work from the step work model (ExactStepWorkModel: a native indexer's sparse K/V read, sliding
+//     windows), priced on the GPU by HardwareSpeeds::price_step_compute_ms;
+//   * routed experts by their measured heat (ExpertHeatTable), else the model's prior, else uniform: a group whose
+//     share of the layer's routes is `share` is touched by a row with p = top_k * share / experts and by a round of R
+//     rows with 1 - (1 - p)^R, so only its distinct touched bytes are read (a skewed router reads far fewer distinct
+//     bytes than the uniform touch share a hand-rolled roofline assumes);
+//   * cold experts where the placement put them: run on the CPU (ObjectLocation::host_compute) at the CPU/GPU split's
+//     expected time over the hot GPU work (HardwareSpeeds::expected_split_ms over the plan's cold split, the overlap,
+//     not their serial sum), read in place over PCIe from pinned RAM (price_cold_moe_ms: the faster of mapped reads
+//     and a gather), or staged from pageable RAM (one copy per hit group);
+//   * dense weights and K/V the placement reads in place from host RAM at the mapped read rate.
+// Speculation seeds its round-cost priors from it (Engine::seed_unified_round_costs) where the load timed no round;
+// RoundCosts refines the priors online.  The drafter's own steps are not priced here (StepKind::drafter_*).
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include "core/interfaces/model_tree.h"
+#include "core/interfaces/resource_manifest.h"
+#include "core/plan/expert_heat.h"
+#include "core/plan/hardware_speeds.h"
+#include "core/plan/resource_walk.h"
+#include "core/plan/unified_planner.h"
+
+namespace flyx::plan {
+
+// Fixed per-round costs shared with UnifiedPlanner's decode pricing: a pageable K/V gather's host callback and a
+// pageable expert group's staging launch.
+inline constexpr double kKvHostGatherCallbackMs = 0.005;
+inline constexpr double kExpertPageableLaunchMs = 0.015;
+
+struct DecodeRoundModel {
+  const interfaces::ResourceManifest* manifest = nullptr;
+  // The decode placement (UnifiedPlan::walk_plan / object_locations); null or short: every object on the device.
+  const WalkPlan* walk = nullptr;
+  const std::vector<interfaces::ObjectLocation>* locations = nullptr;
+  EstimateWorkForStepFn estimate;            // the step work model (ExactStepWorkModel::make_planner_callback)
+  const ExpertHeatTable* heat = nullptr;     // null or no signal at a layer: the manifest's prior, else uniform
+  const HardwareSpeeds* speeds = nullptr;    // must be valid()
+};
+
+struct DecodeRoundPrice {
+  double ms = 0.0;               // the round's time through the target's layers, embed and head
+  double cold_ms = 0.0;          // of ms: what cold experts and host reads add past the GPU's own work
+  double expert_bytes = 0.0;     // distinct routed-expert bytes the round touches (every location)
+  double cold_expert_bytes = 0.0;  // of those, the ones off the device
+  double kv_read_bytes = 0.0;    // K/V the round's attention reads
+  bool ok = false;               // false: no manifest, no estimate or no valid speeds (nothing priced)
+};
+
+// The price of a decode round of `rows` rows (a fixed round of width w verifies w + 1) at context `ctx`.
+DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int64_t ctx);
+
+}  // namespace flyx::plan

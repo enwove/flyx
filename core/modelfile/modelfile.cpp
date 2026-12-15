@@ -3,10 +3,36 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 #include "core/modelfile/readers.h"
 
 namespace flyx {
+
+namespace modelfile {
+
+void bind_file_reads(flyx_tensor_view* v, const os::MappedFile* file, uint64_t file_offset) {
+  v->file = file;
+  v->file_offset = file_offset;
+  v->read_at = [](const void* f, uint64_t at, void* dst, size_t bytes) {
+    return static_cast<const os::MappedFile*>(f)->read_direct(at, dst, bytes) ? 0 : -1;
+  };
+  // Only where the pages are read with many in flight (os::DirectFile::batch_reads_in_flight): elsewhere a batch
+  // would read one page after another, slower than a reader pool's concurrent read_at calls.
+  if (!os::DirectFile::batch_reads_in_flight()) {
+    v->read_batch = nullptr;
+    return;
+  }
+  v->read_batch = [](const void* f, const flyx_page_read* reqs, size_t count) {
+    if (count == 0) return 0;
+    if (!reqs) return -1;
+    std::vector<os::DirectFile::PageRead> pages(count);
+    for (size_t i = 0; i < count; ++i) pages[i] = {reqs[i].offset, reqs[i].dst, reqs[i].bytes};
+    return static_cast<const os::MappedFile*>(f)->read_direct_batch(pages.data(), count) ? 0 : -1;
+  };
+}
+
+}  // namespace modelfile
 
 namespace {
 

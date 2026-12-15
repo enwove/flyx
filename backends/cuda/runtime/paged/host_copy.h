@@ -125,8 +125,9 @@ inline bool copy_h2d_host_aware(uint8_t* dev_dst, const uint8_t* host_src, HostT
     bounce_bytes = std::min(bytes, kDefaultBounce);
     if (bounce_bytes < size_t(64) << 10) bounce_bytes = size_t(64) << 10;
     bounce_bytes = (bounce_bytes + 4095u) & ~size_t(4095u);
-    // H2D-only bounce: CPU writes sequentially, GPU reads via DMA -> Write-Combining avoids RFO cache traffic.
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&owned_bounce), bounce_bytes, cudaHostAllocWriteCombined));
+    // Cached pinned H2D bounce avoids OS/WDDM PAT write-combining attribute flips on alloc/free while sustaining full
+    // PCIe H2D DMA and staging throughput.
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&owned_bounce), bounce_bytes, cudaHostAllocDefault));
     bounce_pinned = owned_bounce;
   }
 

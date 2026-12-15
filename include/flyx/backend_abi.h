@@ -153,7 +153,22 @@ extern "C" {
 /* ABI 121: flyx_backend_api::prepare_strata_advice (ABI 60) and measure_attention (ABI 73) removed with
  * flyx_strata_request, flyx_strata_report, FLYX_STRATA_WIDTHS, the FLYX_STRATA_DEFAULT/MEASURED/CACHED/PINNED
  * sources and flyx_attention_point: FLYX_STRATA_ADVISE reports the backend's rule alone, nothing measured at load. */
-#define FLYX_BACKEND_ABI_VERSION 121u
+/* ABI 122: flyx_tensor_view::read_batch (appended, with flyx_page_read): several aligned page reads of the shard in
+ * flight at once; FLYX_PLE_HYBRID removed (FLYX_PLE_DISK keeps a row cache of ple_hot_bytes, none at 0);
+ * flyx_prefill_input::prev_tokens / n_prev_tokens (appended): the tokens just before a pass that starts past 0; and
+ * flyx_backend_api::seq_stops_on_device (appended): whether a sequence runs an adaptive round plan with its stopping
+ * on the device, so the core chooses fixed widths itself where it does not (no flat checkpoint is chosen in the
+ * backend any more); flyx_program::stop_mode (flyx_stop_mode, in place of earlier_checkpoints): how an adaptive round
+ * stops, the drafter's word, and a parallel block drafter's first checkpoint may be 0 (a round that verifies none of
+ * its drafts). */
+/* ABI 123: flyx_resource_plan::carried_prefill_bytes (appended): optional [0, carried_prefill_bytes) prefix reserved
+ * inside the pre-mapped streaming arena for a prefill pass's carried row buffers so wide prefills allocate 0 bytes
+ * outside DevicePool and never chop high-zone pool weights at phase=0. */
+/* ABI 124: explicit resource-plan operations replace phase-multiplexed set_resource_plan & flyx_resource_plan (and
+ * remove phase=4 seed): reserve_resources, place_weights (taking flyx_res_layout), enter_prefill, enter_decode (taking
+ * flyx_res_pass_plan), and clear_resources; adds flyx_res_slot, flyx_res_clobber, FLYX_RES_PIECE_PROMOTE on
+ * flyx_res_piece::flags, and core-supplied held_peak_bytes / stage_ring_bytes. */
+#define FLYX_BACKEND_ABI_VERSION 124u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -269,6 +284,14 @@ static inline int32_t flyx_block_bytes(int32_t dtype) {
 FLYX_ABI_INLINE uint32_t flyx_encode_cap(int32_t cap) { return cap < 0 ? 0u : (uint32_t)cap + 1u; }
 FLYX_ABI_INLINE int32_t flyx_decode_cap(uint32_t value) { return value ? (int32_t)(value - 1u) : -1; }
 
+/* One aligned page read of flyx_tensor_view::read_batch (ABI 122): offset, dst and bytes multiples of 4096; bytes past
+ * the end of the file read as zeros. */
+typedef struct {
+  uint64_t offset;
+  void* dst;
+  size_t bytes;
+} flyx_page_read;
+
 /* A tensor of the model file (host memory, read-only). */
 typedef struct {
   const char* name;            /* the file's name for it, e.g. "target.L3.attn.q" */
@@ -281,6 +304,9 @@ typedef struct {
   const void* file;
   uint64_t file_offset;          /* base GGUF tensor offset in this shard, unadjusted for sliced views */
   int (*read_at)(const void* file, uint64_t offset, void* dst, size_t bytes);
+  /* ABI 122: optional; reads `count` pages of the same shard with many in flight at once.  Returns zero only after
+   * reading every page; NULL where the shard reads one range at a time (read_at). */
+  int (*read_batch)(const void* file, const flyx_page_read* reqs, size_t count);
 } flyx_tensor_view;
 
 /* ---- The model: weights, state, blocks ----------------------
@@ -1213,6 +1239,15 @@ typedef struct { int32_t kind, block, arg0, arg1; } flyx_node;
 
 typedef enum { FLYX_PHASE_PREFILL = 0, FLYX_PHASE_ROUND = 1, FLYX_PHASE_VISION = 2 } flyx_phase;
 
+/* Intra-round adaptive stopping mode (ABI 122, flyx_program::stop_mode): declared by the drafter, not guessed by the
+ * backend from block types. */
+typedef enum {
+  FLYX_STOP_NONE = 0,         /* fixed width (n_checkpoints == 0) */
+  FLYX_STOP_BLOCK = 1,        /* parallel block drafted once, then stop_decide_block picks verify checkpoint (may start at 0) */
+  FLYX_STOP_STEP = 2,         /* sequential step-wise drafting; stopping verifies the checkpoint drafted to (checkpoints >= 1) */
+  FLYX_STOP_STEP_EARLIER = 3, /* sequential with cheap refinement steps; stopping may verify any earlier checkpoint up to drafted */
+} flyx_stop_mode;
+
 typedef struct {
   int32_t phase;                /* flyx_phase */
   int32_t width;                /* round: drafts verified per round (0 = plain decode) */
@@ -1220,14 +1255,16 @@ typedef struct {
   int32_t n_nodes;
   const flyx_node* nodes;
   /* Optional intra-round stopping checkpoints (ABI 41; 0 = fixed width): n_checkpoints sorted verify widths
-   * w_0 < ... < w_{n-1} == width.  Backends that do not lower adaptive plans may refuse n_checkpoints > 0. */
+   * 0 <= w_0 < ... < w_{n-1} == width.  Only FLYX_STOP_BLOCK may start at checkpoints[0] == 0 (its block is drafted
+   * before the stop, which may then verify none of it); FLYX_STOP_STEP and FLYX_STOP_STEP_EARLIER require w_0 >= 1.
+   * Backends that do not lower adaptive plans may refuse n_checkpoints > 0. */
   int32_t n_checkpoints;
   const int32_t* checkpoints;
-  /* With checkpoints (ABI 47): nonzero where a round that stops drafting may verify any checkpoint up to the one it
-   * drafted to, the one that pays by the stop policy.  The policy's costs are whole rounds', draft steps and verify
-   * rows, and a stop has paid its steps: an earlier checkpoint is priced right only where a step costs little beside
-   * a verify row, which is the model's to say (interfaces/model.h: draft_steps_cheap).  0: the checkpoint it is at. */
-  int32_t earlier_checkpoints;
+  /* With checkpoints: how the round stops (flyx_stop_mode, ABI 122), the drafter's word (interfaces/model.h:
+   * stop_mode).  The policy's costs are whole rounds', draft steps and verify rows, and a stop has paid its steps: an
+   * earlier checkpoint than the one drafted to (FLYX_STOP_STEP_EARLIER) is priced right only where a step costs little
+   * beside a verify row. */
+  int32_t stop_mode; /* flyx_stop_mode (ABI 122) */
   /* ABI 75: a prefill plan of its own (a prefill loan's wider passes): nonzero, its row buffers are its
    * own, allocated and zeroed by lower and freed by plan_free, and the load's shared prefill buffers and width are left
    * as they are (the sessions keep reading them). 0: a pass-by-pass or auto plan borrows the load's buffers,
@@ -1393,7 +1430,7 @@ typedef struct {
   flyx_bus_interval copy_transitions, reference_transitions; /* one-time K/V staging inside decode */
 } flyx_bus_bill;
 
-/* The per-request plan chooser's figures from the backend (ABI 67; core/plan/chooser.h): which cold-expert
+/* The loaded plan's figures from the backend (ABI 67): which cold-expert
  * arithmetic the loaded model runs, the machine's rates for every candidate choice, and counters of what the loaded
  * choice did.  Rates in bytes/s, 0 where not measured; counters accumulate from the load (the engine takes their
  * differences over a request). */
@@ -1523,7 +1560,8 @@ typedef enum {
 } flyx_draft_weights;
 
 typedef enum {
-  FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID
+  FLYX_PLE_AUTO = 0, FLYX_PLE_GPU, FLYX_PLE_HOST,
+  FLYX_PLE_DISK /* rows read from the file on demand, through a row cache of ple_hot_bytes (none at 0) */
 } flyx_ple_placement;
 
 /* ABI 84: reads of the model file's bytes for open() (flyx_open_options::file_reads), from the disk past the file
@@ -1967,6 +2005,10 @@ typedef struct {
   /* ABI 112: 1 = the plan returns to the decode layout after this pass (the backend may preload it); 0 = no preload
    * (another pass follows, or a timing probe). Independent of whether the pass samples. */
   int32_t return_to_decode;
+  /* ABI 122: up to ngram - 1 tokens immediately preceding tokens[0] when pos > 0, in chronological
+   * order (prev_tokens[n_prev_tokens - 1] is position pos - 1). NULL / 0 at pos == 0 or unknown. */
+  const int32_t* prev_tokens;
+  int32_t n_prev_tokens;
 } flyx_prefill_input;
 
 /* All functions return 0 on success unless stated otherwise; on failure
@@ -2254,6 +2296,9 @@ typedef struct {
   uint8_t pad_abi110[3];
 } flyx_res_object;
 
+/* Piece flags on flyx_res_piece::flags (ABI 124). */
+#define FLYX_RES_PIECE_PROMOTE (1u << 0)  /* final-pass pull landing in its decode slot: adopt in place */
+
 typedef struct {
   int32_t object;
   int32_t slice;
@@ -2261,8 +2306,34 @@ typedef struct {
   uint64_t offset;
   uint64_t arena_offset;  /* ABI 103: byte offset in the streaming arena, or FLYX_RES_NO_ARENA_OFFSET */
   int32_t copy_group;     /* ABI 103: >= 0 groups consecutive pull pieces into one CoalescedCopy block; -1 = none */
-  int32_t pad_copy;
+  uint32_t flags;         /* ABI 124: FLYX_RES_PIECE_* */
 } flyx_res_piece;
+
+/* Sentinel for flyx_res_slot::pool_offset when a resident object keeps its own fixed VA (never pool-packed). */
+#define FLYX_RES_FIXED_VA (~(uint64_t)0)
+
+/* Slot flags on flyx_res_slot::flags (ABI 124). */
+#define FLYX_RES_SLOT_DUAL_COPY (1u << 0)  /* host mirror kept; prefill clobber is drop */
+
+/* Core-assigned slot inside the shared DevicePool (or FLYX_RES_FIXED_VA for persistent KV/state). */
+typedef struct {
+  int32_t object;
+  uint32_t flags;       /* FLYX_RES_SLOT_* */
+  uint64_t pool_offset; /* 256B-aligned offset from DevicePool base, or FLYX_RES_FIXED_VA */
+  uint64_t bytes;       /* logical slot bytes */
+} flyx_res_slot;
+
+typedef enum {
+  FLYX_RES_CLOBBER_DROP = 0,  /* host mirror valid: invalidate device slot */
+  FLYX_RES_CLOBBER_EVICT = 1  /* single copy: async D2H before first_write_step */
+} flyx_res_clobber_action;
+
+typedef struct {
+  int32_t object;
+  int32_t first_write_step;
+  uint8_t action; /* flyx_res_clobber_action */
+  uint8_t pad[7];
+} flyx_res_clobber;
 
 typedef struct {
   int32_t kind;  /* flyx_res_step_kind */
@@ -2298,57 +2369,74 @@ typedef struct {
   uint32_t wake_ns, row_transfer_ns, serial_ns;
 } flyx_cold_split;
 
+/* ABI 124: load-time VA reservation (reserve_resources) and initial weight placement (place_weights). */
 typedef struct {
   uint32_t struct_size;
-  uint32_t phase;  /* 0 = prefill, 1 = decode, 2 = load VA reservation + weight migration, 3 = early VA reservation only, 4 = decode prewarm + resident-hold seed */
+  uint32_t n_objects;
+  uint64_t session_id;
+  const flyx_res_object* objects;
+  const flyx_res_slot* resident;
+  uint32_t n_resident;
+  uint32_t n_resident_spans;
+  const flyx_res_piece* resident_spans;
+  const flyx_cold_split* cold_splits;
+  uint32_t n_cold_splits;
+  uint32_t pad0;
+  uint64_t device_pool_va_bytes;      /* VA ceiling reserved once for DevicePool, never relocated */
+  uint64_t max_workspace_bytes;
+  uint64_t held_peak_bytes;
+  uint64_t pinned_peak_bytes;
+  uint64_t pageable_peak_bytes;
+  uint64_t device_budget_bytes;       /* 0 = unspecified; >0 = core's live device VRAM ceiling */
+  /* ABI 114: place_weights only (NULL on reserve_resources): core's reader for deferred expert packing. */
+  const flyx_file_reads* file_reads;
+  uint64_t* out_object_bytes;         /* optional (length n_objects): exact backend-packed bytes */
+  flyx_res_vmm_cost* out_vmm_cost;
+  uint32_t* out_active_classes_mask;
+  uint8_t* out_object_host_tier;      /* optional (length n_objects): 0=pinned, 1=pageable, 2=none */
+} flyx_res_layout;
+
+/* ABI 124: executable pass publication for enter_prefill and enter_decode. */
+typedef struct {
+  uint32_t struct_size;
+  uint32_t n_objects;
+  uint64_t session_id;
   int32_t rows;
   int32_t pass_rows;
   int32_t sub_rows;
-  int32_t order;   /* 0 = pass_by_pass, 1 = layer_by_layer */
-  uint64_t peak_bytes;
-  uint64_t max_workspace_bytes;
+  int32_t order;        /* 0 = pass_by_pass, 1 = layer_by_layer */
+  int32_t pull_ahead;   /* steps ahead to issue H2D pulls (>= 1); 0 = default 1 */
+  int32_t stage_ahead;
   const flyx_res_object* objects;
-  uint32_t n_objects;
-  int32_t pull_ahead;  /* steps ahead to issue H2D pulls (>= 1); 0 = legacy default 1 (reuses ABI 100 pad, size unchanged) */
   const flyx_res_step* steps;
   uint32_t n_steps;
-  uint32_t pad1;
+  uint32_t n_pieces;
+  const flyx_res_piece* pieces;
   const flyx_res_piece* pull_before_first;
   uint32_t n_pull_before_first;
-  uint32_t pad2;
-  const flyx_res_piece* pieces;
-  uint32_t n_pieces;
-  uint32_t pad3;
-  flyx_res_vmm_cost* out_vmm_cost;  /* optional: if non-NULL, backend fills measured per-granule VMM costs */
-  const flyx_res_piece* stage_before_first;  /* ABI 102: pageable pieces staged before the first pull */
   uint32_t n_stage_before_first;
-  int32_t stage_ahead;  /* ABI 102: steps before the pull issue a stage is emitted (informational; lists carry it) */
-  int32_t pad_stage;
-  uint64_t stream_arena_bytes;        /* ABI 103: pre-mapped streaming arena size from plan_stream_arena */
-  uint64_t stream_arena_align;        /* ABI 103: base alignment of arena offsets (256 B) */
-  uint32_t* out_active_classes_mask;  /* ABI 103: optional; if non-NULL, backend writes its active ObjectClass bitmask */
-  uint64_t host_peak_bytes;           /* ABI 105: walk's pinned host pool peak (KV/row write-backs + pageable stage ring) */
-  uint64_t* out_object_bytes;         /* ABI 109: optional; if non-NULL on phase 2/3, backend writes actual packed bytes per object (length n_objects) */
-  uint64_t host_pageable_peak_bytes;  /* ABI 110: walk's simultaneous pageable host pool peak (weights + pageable KV) */
-  /* ABI 114: phase 2 only (NULL on every other phase, which ignores it): the reads of the model file the core gave the
-   * open (flyx_open_options::file_reads, the same object, kept by the core from that open to this call), for the
-   * experts that open deferred (expert_pack=publish) and this publish packs; NULL: the backend reads the mapping.
-   * Valid only while set_resource_plan runs: every ticket begun is ended before it returns, refused or not, and the
-   * backend keeps neither the pointer nor a ticket past it.  The ABI 84 rules otherwise. */
-  const flyx_file_reads* file_reads;
-  /* ABI 115: optional sparse active byte ranges for Keep::resident and Keep::host_read persistent state objects.
-   * When an object has one or more entries here, the backend maps/commits only those byte ranges (granule-rounded)
-   * onto its full max_bytes VA reservation instead of the whole [0, bytes) capacity. NULL/0 keeps whole-object. */
+  const flyx_res_piece* stage_before_first;
+  const flyx_res_slot* resident;      /* core-assigned pool slots & fixed-VA markers */
+  uint32_t n_resident;
+  uint32_t n_clobbers;
+  const flyx_res_clobber* clobbers;   /* enter_prefill: decode slots overwritten by the pass */
   const flyx_res_piece* resident_spans;
   uint32_t n_resident_spans;
-  uint32_t pad_abi115;
-  uint64_t session_id; /* session whose mutable objects this publication may replace */
-  const flyx_cold_split* cold_splits; /* ABI 118: indexed by physical layer, borrowed during set_resource_plan */
   uint32_t n_cold_splits;
-  uint32_t pad_abi120;
-  uint64_t device_budget_bytes;       /* ABI 120: 0 = unspecified; >0 = core's live device VRAM ceiling for this publication */
-  uint8_t* out_object_host_pageable;  /* ABI 120: optional (length n_objects); post-publish live host backing tier: 0 = pinned, 1 = pageable, 2 = no host backing */
-} flyx_resource_plan;
+  const flyx_cold_split* cold_splits;
+  uint64_t stream_arena_bytes;
+  uint64_t stream_arena_align;
+  uint64_t carried_prefill_bytes;     /* [0, carried_prefill_bytes) arena prefix for carried prefill buffers */
+  uint64_t max_workspace_bytes;
+  uint64_t held_peak_bytes;           /* core's walk device held peak */
+  uint64_t pinned_peak_bytes;         /* core's walk pinned host peak */
+  uint64_t pageable_peak_bytes;       /* core's walk pageable host peak */
+  uint64_t stage_ring_bytes;          /* core's pinned staging ring capacity */
+  uint64_t device_budget_bytes;       /* 0 = unspecified; >0 = core's live device VRAM ceiling */
+  flyx_res_vmm_cost* out_vmm_cost;
+  uint32_t* out_active_classes_mask;
+  uint8_t* out_object_host_tier;      /* optional (length n_objects): 0=pinned, 1=pageable, 2=none */
+} flyx_res_pass_plan;
 
 /* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */
 typedef struct {
@@ -2551,8 +2639,7 @@ typedef struct flyx_backend_api {
   /* ABI 65: optional.  Measure the device's pinned host-to-device staging transfer rate in bytes per millisecond
    * along the copy path prefill uses (CUDA: portable page-locked 64 MiB buffer with 16 MiB fallback, one warmup copy
    * plus the median of three event-timed async copies).  Returns 0 with *bytes_per_ms > 0 on success, non-zero on
-   * failure (leaves no persistent allocations).  NULL when the backend has no host-to-device bus (e.g. cpu_ref), in
-   * which case the planner falls back to kDefaultLinkBytesPerMs. */
+   * failure (leaves no persistent allocations).  NULL when the backend has no host-to-device bus (e.g. cpu_ref). */
   int (*link_rate)(double* bytes_per_ms);
   /* ABI 67: the plan chooser's figures (flyx_plan_facts) of a loaded model; 0 on success.  NULL: the backend has no
    * cold-expert choice to report. */
@@ -2734,10 +2821,13 @@ typedef struct flyx_backend_api {
   /* Optional read-only limit on expert backing bytes that can become host-resident in one shrink.
    * Counts the pool already allocated, including mirrors of resident pages, before any new host allocation. */
   int (*expert_move_room)(flyx_bmodel* m, flyx_expert_move_room* room);
-  /* ABI 100: optional. Supply the model's resource object table and walk step lists (pull, write-back, release, and
-   * per-step workspace bytes) so the backend executes directly from the manifest without making placement decisions.
-   * plan == NULL clears the active step plan. Returns 0 on success, negative on error. */
-  int (*set_resource_plan)(flyx_bmodel* m, const flyx_resource_plan* plan);
+  /* ABI 124: explicit resource-plan operations (replaces phase-multiplexed set_resource_plan). All five are set
+   * together (or all NULL on backends without manifest execution). Returns 0 on success, negative on error. */
+  int (*reserve_resources)(flyx_bmodel* m, const flyx_res_layout* layout);
+  int (*place_weights)(flyx_bmodel* m, const flyx_res_layout* layout);
+  int (*enter_prefill)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+  int (*enter_decode)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
+  int (*clear_resources)(flyx_bmodel* m);
   /* ABI 105: optional. Return the legacy host weight bytes currently held by `m` that paged migration will free
    * layer-by-layer (0 if unoffloaded or already migrated). */
   int (*legacy_migratable_host_bytes)(flyx_bmodel* m, uint64_t* out_bytes);
@@ -2780,6 +2870,14 @@ typedef struct flyx_backend_api {
   int (*expert_prior_scores)(flyx_bmodel* m, int32_t layer, double* out, int32_t n);
   /* A read-only snapshot. end = 0 skips the projection. */
   int (*kv_pool_usage)(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
+  /* ABI 122: required, read-only, pure host (no device work, allocation or synchronization).  1 where sequence `s`
+   * runs adaptive round plan `plan` (flyx_program::n_checkpoints > 1) with its stopping decided on the device now: the
+   * round drafts and verifies only up to the checkpoint its flyx_stop_policy picks as the drafts come.  0 otherwise
+   * (no such plan, a NULL argument, a backend without adaptive plans, or a sequence whose rounds cannot stop on its
+   * device: no graphs, host calls in the round's bodies, a capture the driver refused); the answer may change between
+   * rounds of one sequence.  An adaptive round launched where it is 0 runs whole: it drafts and verifies its widest
+   * checkpoint (the output is the same; its cost is the widest's), so the core launches fixed widths there. */
+  int (*seq_stops_on_device)(const flyx_seq* s, const flyx_plan* plan);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
@@ -2866,9 +2964,11 @@ static inline int flyx_backend_has_prefill_workspace_budget(const flyx_backend_a
 }
 
 static inline int flyx_backend_has_resource_plan(const flyx_backend_api* api) {
-  return api && api->abi_version >= 100u &&
-         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, set_resource_plan) + sizeof(api->set_resource_plan)) &&
-         api->set_resource_plan != 0;
+  return api && api->abi_version >= 124u &&
+         api->struct_size >=
+             (uint32_t)(offsetof(flyx_backend_api, clear_resources) + sizeof(api->clear_resources)) &&
+         api->reserve_resources != 0 && api->place_weights != 0 && api->enter_prefill != 0 &&
+         api->enter_decode != 0 && api->clear_resources != 0;
 }
 static inline int flyx_backend_has_prefill_workspace_minimum(const flyx_backend_api* api) {
   return api && api->abi_version >= 113u &&

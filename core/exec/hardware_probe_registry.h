@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Declarative single-source hardware probe registry implementing core/interfaces/hardware_metrics.h.
-// Each probe_group runs at most once per machine/process (memoized + unified hw_profile_v2 disk cache) and feeds
+// Each probe_group runs at most once per machine/process (memoized + unified hw_profile_v3 disk cache) and feeds
 // every hardware rate into plan::HardwareSpeeds with zero duplicate probes across core/exec.
 #pragma once
 
@@ -37,7 +37,7 @@ struct HardwareProbeAudit {
 };
 
 // Single-source hardware profiler: executes each probe_group at most once, persists static machine profiles to
-// hw_profile_v2_<hash>.txt, and populates HardwareSpeeds with real measured rates (HBM D2D, PCIe H2D/D2H,
+// hw_profile_v3_<hash>.txt, and populates HardwareSpeeds with real measured rates (HBM D2D, PCIe H2D/D2H,
 // CPU 1T/MT staging, mapped host_read, active-rounds CPU cold BW + FLOP/s, gather overhead, and DDR contention).
 class HardwareProbeRegistry {
  public:

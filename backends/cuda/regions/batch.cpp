@@ -122,9 +122,8 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
     }
     if (ps.reads_copy(kb)) {
       s->check_strata_rows(ps.rows);
-      // A copy in host memory through the copy ring, its chunks copied on the batch's stream; where the ring is the
-      // shared prefill memory another session holds (copy_dev false), read where it is.
-      const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted && (!s->uses_shared_prefill() || s->copy_dev);
+      // A copy in host memory through the copy ring, its chunks copied on the batch's stream.
+      const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted;
       StrataChunks chunks;
       if (chunked) s->copy_chunks(kb, s->P, ps.rows, st, &chunks);
       attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, ps.rows, 1.f / std::sqrt(float(hd)), s->P,

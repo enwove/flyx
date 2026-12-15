@@ -182,18 +182,23 @@ UnifiedPlan make_plan(int phase, int rows, const std::vector<int>& resident_expe
 }
 
 struct MockBackend {
-  int calls = 0;              // every set_resource_plan attempt
+  int calls = 0;              // every enter_prefill / enter_decode attempt
   int fail_on_call = 0;       // 1-based attempt to refuse; 0: never
   std::vector<uint32_t> phases;  // phases of successful publishes, in order
 };
 
-int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
+int mock_clear(flyx_bmodel*) { return 0; }
+int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   auto* mock = reinterpret_cast<MockBackend*>(bm);
   ++mock->calls;
   if (mock->fail_on_call == mock->calls) return -1;
-  mock->phases.push_back(plan ? plan->phase : 99u);
+  mock->phases.push_back(plan ? phase : 99u);
   return 0;
 }
+int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 0u); }
+int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 1u); }
 
 const char* mock_last_error() { return kMockDiagnostic; }
 
@@ -221,15 +226,18 @@ struct Fixture {
   MockBackend mock;
   flyx_backend_api api{};
   PlanAllocator alloc;
-  int refuse_decode_manifests = 0;  // the next N decode manifests the builder refuses (seed-rejected case)
   Fixture() {
     api.abi_version = FLYX_BACKEND_ABI_VERSION;
     api.struct_size = sizeof(flyx_backend_api);
-    api.set_resource_plan = mock_set_resource_plan;
+    api.reserve_resources = mock_reserve;
+    api.place_weights = mock_place;
+    api.enter_prefill = mock_enter_prefill;
+    api.enter_decode = mock_enter_decode;
+    api.clear_resources = mock_clear;
     api.last_error = mock_last_error;
   }
   // An AllocateRequest as make_base_areq builds it: the budget query reaches only a real prefill bind.
-  AllocateRequest req(const UnifiedPlan* p, bool seed_only, bool include_lent,
+  AllocateRequest req(const UnifiedPlan* p, bool include_lent,
                       const BudgetForShapeQueryFn& budget_for_shape = {}) {
     AllocateRequest r;
     r.api = &api;
@@ -239,18 +247,9 @@ struct Fixture {
     r.work.pos_begin = 0;
     r.work.max_ctx = kCtx;
     r.work.is_decode_round = p->phase == 1;
-    r.seed_only = seed_only;
     r.include_lent_in_arena = include_lent;
-    if (!seed_only && p->phase == 0) r.budget_for_shape = budget_for_shape;
-    r.build_manifest = [this](const ManifestRequest& mr) {
-      if (mr.phase == ManifestPhase::decode && refuse_decode_manifests > 0) {
-        --refuse_decode_manifests;
-        ResourceManifest refused;
-        refused.refusal = "mock decode manifest refused";
-        return refused;
-      }
-      return tiny_manifest(mr);
-    };
+    if (p->phase == 0) r.budget_for_shape = budget_for_shape;
+    r.build_manifest = [](const ManifestRequest& mr) { return tiny_manifest(mr); };
     return r;
   }
 };
@@ -263,38 +262,28 @@ struct LoadOutcome {
   bool prefill_budget_checked = false;
 };
 
-// The engine branch's sequence for an eligible load prefill plan: seed decode layout (phase 4, no budget query),
-// prepare the prefill with the live budget query, and publish decode layout (phase 1, no budget query) only as
-// the fallback for a prepare refused before the backend was touched. backend_unknown fails at once, keeping the
-// failing prepare's diagnostic and publishing nothing further.
+// The engine branch's sequence for an eligible load prefill plan: seed last_decode_resident_keys in core (no backend
+// call), prepare the prefill with the live budget query, and publish decode layout (enter_decode, no budget query)
+// only as the fallback for a prepare refused before the backend was touched. backend_unknown fails at once, keeping
+// the failing prepare's diagnostic and publishing nothing further.
 LoadOutcome load_into_prefill(Fixture& f, const UnifiedPlan& home, const UnifiedPlan& pf,
                               const BudgetForShapeQueryFn& budget_for_shape) {
   LoadOutcome out;
-  const PreparedExecution seed = f.alloc.prepare(f.req(&home, /*seed_only=*/true, /*include_lent=*/false));
-  if (!seed.ok) {
-    if (seed.failure == PrepareFailure::backend_unknown) {
-      out.failure = seed.failure;
-      out.error = std::string("initial decode seed resource plan failed: ") + seed.error;
-      return out;
-    }
-    // rejected: fall through to the decode fallback below
-  } else {
-    const PreparedExecution pf_prep =
-        f.alloc.prepare(f.req(&pf, /*seed_only=*/false, /*include_lent=*/true, budget_for_shape));
-    out.prefill_budget_checked = pf_prep.budget_checked;
-    if (pf_prep.ok) {
-      out.ok = true;
-      out.into_prefill = true;
-      return out;
-    }
-    if (pf_prep.failure == PrepareFailure::backend_unknown) {
-      out.failure = pf_prep.failure;
-      out.error = std::string("initial load prefill resource plan failed: ") + pf_prep.error;
-      return out;
-    }
-    // rejected: fall through (nothing was published for the prefill pass)
+  f.alloc.seed_last_decode_keys(home.resident_keys);
+  const PreparedExecution pf_prep = f.alloc.prepare(f.req(&pf, /*include_lent=*/true, budget_for_shape));
+  out.prefill_budget_checked = pf_prep.budget_checked;
+  if (pf_prep.ok) {
+    out.ok = true;
+    out.into_prefill = true;
+    return out;
   }
-  const PreparedExecution dec = f.alloc.prepare(f.req(&home, /*seed_only=*/false, /*include_lent=*/false));
+  if (pf_prep.failure == PrepareFailure::backend_unknown) {
+    out.failure = pf_prep.failure;
+    out.error = std::string("initial load prefill resource plan failed: ") + pf_prep.error;
+    return out;
+  }
+  // rejected: fall through (nothing was published for the prefill pass)
+  const PreparedExecution dec = f.alloc.prepare(f.req(&home, /*include_lent=*/false));
   if (!dec.ok) {
     out.failure = dec.failure;
     out.error = std::string("initial unified decode layout failed: ") + dec.error;
@@ -315,7 +304,7 @@ UnifiedPlan load_prefill_plan() {
   return pf;
 }
 
-// Healthy: seed (phase 4) then the prefill bind (phase 0); the budget is queried once, for the plan's own shape.
+// Healthy: seed decode keys in core then enter_prefill (phase 0); the budget is queried once, for the plan's shape.
 void test_healthy_load() {
   Fixture f;
   const UnifiedPlan home = home_plan();
@@ -325,13 +314,14 @@ void test_healthy_load() {
   const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());
   CHECK(out.ok && out.into_prefill && out.failure == PrepareFailure::none);
   CHECK(out.prefill_budget_checked);
-  CHECK(f.mock.calls == 2 && f.mock.phases == std::vector<uint32_t>({4u, 0u}));
+  CHECK(f.mock.calls == 1 && f.mock.phases == std::vector<uint32_t>({0u}));
+  CHECK(f.alloc.last_decode_resident_keys() == home.resident_keys);
   CHECK(probe.queries == 1 && probe.last.rows == 16384 && probe.last.pass_rows == 4096);
   CHECK(f.alloc.active_phase() == 0 && f.alloc.active_layout_hash() == 0x10AD);
 }
 
 // Live shrink since the solve: the prefill walk exceeds the budgets now, so it is rejected before the backend
-// is touched (no phase-0 publish) and the load falls back to decode layout — whose bind gets no budget query.
+// is touched (no enter_prefill) and the load falls back to decode layout — whose bind gets no budget query.
 void test_live_shrink_refuses_prefill() {
   Fixture f;
   const UnifiedPlan home = home_plan();
@@ -341,7 +331,7 @@ void test_live_shrink_refuses_prefill() {
   const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());
   CHECK(out.ok && !out.into_prefill);
   CHECK(out.prefill_budget_checked);
-  CHECK(f.mock.calls == 2 && f.mock.phases == std::vector<uint32_t>({4u, 1u}));
+  CHECK(f.mock.calls == 1 && f.mock.phases == std::vector<uint32_t>({1u}));
   CHECK(probe.queries == 1 && probe.last.rows == 16384 && probe.last.pass_rows == 4096);
   CHECK(f.alloc.active_phase() == 1 && f.alloc.active_layout_hash() == 0xB0BE);
 }
@@ -356,16 +346,16 @@ void test_unknown_budget_refuses_prefill() {
   probe.answer = std::nullopt;
   const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());
   CHECK(out.ok && !out.into_prefill);
-  CHECK(f.mock.calls == 2 && f.mock.phases == std::vector<uint32_t>({4u, 1u}));
+  CHECK(f.mock.calls == 1 && f.mock.phases == std::vector<uint32_t>({1u}));
   CHECK(probe.queries == 1);
   CHECK(f.alloc.active_phase() == 1);
 }
 
-// backend_unknown on the prefill: its set_resource_plan call failed, so the load stops there — no decode
+// backend_unknown on the prefill: its enter_prefill call failed, so the load stops there — no decode
 // fallback publish, no retry — and the outcome carries the prepare's diagnostic verbatim (prefixed only).
 void test_prefill_backend_unknown_stops() {
   Fixture f;
-  f.mock.fail_on_call = 2;  // the seed (call 1) succeeds; the prefill publish (call 2) fails
+  f.mock.fail_on_call = 1;  // the prefill publish fails
   const UnifiedPlan home = home_plan();
   const UnifiedPlan pf = load_prefill_plan();
   BudgetProbe probe;
@@ -374,42 +364,8 @@ void test_prefill_backend_unknown_stops() {
   CHECK(!out.ok && !out.into_prefill && out.failure == PrepareFailure::backend_unknown);
   CHECK(out.error.find("initial load prefill resource plan failed: ") == 0);
   CHECK(out.error.find(kMockDiagnostic) != std::string::npos);
-  CHECK(f.mock.calls == 2 && f.mock.phases == std::vector<uint32_t>({4u}));  // never a decode retry
+  CHECK(f.mock.calls == 1 && f.mock.phases.empty());  // never a decode retry
   CHECK(f.alloc.active_weights() == nullptr && f.alloc.active_phase() == -1);  // residency unknown
-}
-
-// backend_unknown on the seed: the load stops at the seed — no prefill attempt, no decode fallback — keeping
-// the seed's diagnostic.
-void test_seed_backend_unknown_stops() {
-  Fixture f;
-  f.mock.fail_on_call = 1;  // the seed publish itself fails
-  const UnifiedPlan home = home_plan();
-  const UnifiedPlan pf = load_prefill_plan();
-  BudgetProbe probe;
-  probe.answer = device_budget(1ull << 40);
-  const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());
-  CHECK(!out.ok && !out.into_prefill && out.failure == PrepareFailure::backend_unknown);
-  CHECK(out.error.find("initial decode seed resource plan failed: ") == 0);
-  CHECK(out.error.find(kMockDiagnostic) != std::string::npos);
-  CHECK(f.mock.calls == 1 && f.mock.phases.empty());  // no prefill attempt, no publish after the unknown failure
-  CHECK(probe.queries == 0);                          // the seed never queries a budget
-  CHECK(f.alloc.active_weights() == nullptr);
-}
-
-// A rejected seed (the model refuses its manifest before anything binds) has no side effect: the load falls
-// back to publishing decode layout, exactly as a rejected prefill does.
-void test_seed_rejected_falls_back_to_decode() {
-  Fixture f;
-  f.refuse_decode_manifests = 1;
-  const UnifiedPlan home = make_plan(1, 1, {0, 1}, 0xB0BE, /*with_manifest=*/false);
-  const UnifiedPlan pf = load_prefill_plan();
-  BudgetProbe probe;
-  probe.answer = device_budget(1ull << 40);
-  const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());
-  CHECK(out.ok && !out.into_prefill);
-  CHECK(f.mock.calls == 1 && f.mock.phases == std::vector<uint32_t>({1u}));
-  CHECK(probe.queries == 0);  // neither the seed nor the decode fallback is budget-checked
-  CHECK(f.alloc.active_phase() == 1);
 }
 
 }  // namespace
@@ -419,8 +375,6 @@ int main() {
   test_live_shrink_refuses_prefill();
   test_unknown_budget_refuses_prefill();
   test_prefill_backend_unknown_stops();
-  test_seed_backend_unknown_stops();
-  test_seed_rejected_falls_back_to_decode();
   std::printf("load_bind_budget_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

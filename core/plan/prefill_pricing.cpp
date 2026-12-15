@@ -41,7 +41,8 @@ bool same_walk_options(const WalkOptions& a, const WalkOptions& b) {
          a.include_lent_in_arena == b.include_lent_in_arena && a.held_granule_bytes == b.held_granule_bytes &&
          a.exclude_decode_lent_rows == b.exclude_decode_lent_rows &&
          a.pack_resident_weights_in_pool == b.pack_resident_weights_in_pool &&
-         a.stage_bw_bytes_per_ms == b.stage_bw_bytes_per_ms;
+         a.stage_bw_bytes_per_ms == b.stage_bw_bytes_per_ms &&
+         a.carried_prefill_bytes == b.carried_prefill_bytes;
 }
 
 std::string pass_name(const PrefillPass& p) {
@@ -201,7 +202,7 @@ PrefillQuoteKeys keys_of(const PassTiming& t, const WalkResult& w) {
   PrefillQuoteKeys k;
   k.total_ms = t.total_ms;
   k.traffic_bytes = w.h2d_total + w.d2h_total + t.stage_bytes_total + t.move_in.h2d_pinned_bytes +
-                    t.move_in.h2d_pageable_bytes + t.move_in.d2h_bytes;
+                    t.move_in.h2d_pageable_bytes + t.move_in.d2h_bytes + t.move_in.d2h_pageable_bytes;
   k.private_ram_bytes = private_ram_of(w);
   k.held_vram_bytes = held_vram_of(w);
   k.pinned_peak_bytes = w.host_peak_bytes;
@@ -306,6 +307,7 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   if (int(passes_.size()) != in.split->passes() || !passes_.back().pass.last) {
     return (void)refuse("the split's passes do not reach the prompt's end");
   }
+  wopt_.carried_prefill_bytes = passes_.front().budgets.carried_prefill_bytes;
 
   // The decode layout by stable key on the last pass's manifest.
   if (in.decode_resident_keys && !in.decode_resident_keys->empty()) {
@@ -387,8 +389,10 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
       return refused(std::move(q), int(k),
                      pass_name(pf.pass) + ": " + pull_ahead_refusal(proj.wp.pull_ahead, m));
     }
+    WalkOptions pass_wopt = wopt_;
+    pass_wopt.carried_prefill_bytes = pf.budgets.carried_prefill_bytes;
     const bool reuse = passes_.size() == 1 && walked && walked_with && walked->valid && src.manifest == &m &&
-                       proj.same_as_source && same_walk_options(*walked_with, wopt_);
+                       proj.same_as_source && same_walk_options(*walked_with, pass_wopt);
     WalkResult own;
     if (!reuse) {
       // Charge before the walk, at the call site: a walk() that refuses still counts (its cost was paid), and at
@@ -402,7 +406,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         return stopped;
       }
       ++q.walks_evaluated;
-      own = walk(m, proj.wp, wopt_);
+      own = walk(m, proj.wp, pass_wopt);
     }
     const WalkResult& wr = reuse ? *walked : own;
     if (!wr.valid) {
@@ -491,6 +495,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         if (k == 0 && price_move_in_) {
           q.move_in = count_move_in(m, proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
                                     move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
+          q.move_in.stage_ring_alloc_bytes = wr.stage_ring_bytes;  // as the one-walk eval prices it, bit for bit
           q.move_in.ms = price_move_in_ms(q.move_in, pf.speeds);
         }
         if (last) last_timing = std::move(t);
@@ -531,7 +536,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   // placed on its steps is inside last_timing.total_ms, never added again).
   q.keys.total_ms = sum.before_last_ms + last_timing.total_ms + q.move_in.ms + sum.last_hosted_serial_ms;
   q.keys.traffic_bytes =
-      sum.h2d + sum.d2h + sum.stage + q.move_in.h2d_pinned_bytes + q.move_in.h2d_pageable_bytes + q.move_in.d2h_bytes;
+      sum.h2d + sum.d2h + sum.stage + q.move_in.h2d_pinned_bytes + q.move_in.h2d_pageable_bytes + q.move_in.d2h_bytes +
+      q.move_in.d2h_pageable_bytes;
   q.keys.private_ram_bytes = q.private_ram_bytes;
   q.keys.held_vram_bytes = q.held_vram_bytes;
   q.keys.pinned_peak_bytes = q.pinned_peak_bytes;

@@ -2,7 +2,6 @@
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
-#include "backends/cuda/runtime/prefill_slab.h"
 #include "backends/cuda/runtime/prefill_width.h"
 #include "tests/common/check.h"
 
@@ -183,39 +182,6 @@ void calibration_clear() {
   check(placements[0].second == 2 && placements[1].second == 3, "the event orders all clears before new routes");
 }
 
-void refused_unmap() {
-  std::array mapped{true, true, true, true};
-  constexpr int refused = 123;
-  auto restore = [&](size_t begin, size_t end) {
-    for (size_t i = begin; i < end; ++i) mapped[i] = true;
-  };
-  const int result = flyx::cuda::unmap_prefill_tail(1, mapped.size(), [&](size_t i) {
-    if (i == 2) return refused;
-    mapped[i] = false;
-    return 0;
-  }, restore);
-  check(result == refused, "a refused unmap fails the shrink");
-  check(mapped == std::array{true, true, true, true}, "refused shrink preserves the original mapping");
-}
-
-void refused_release() {
-  std::vector<unsigned long long> kept{1, 2, 3, 4};
-  std::vector<unsigned long long> released;
-  flyx::cuda::reclaim_prefill_tail(kept, 1, [&](unsigned long long h) {
-    if (h == 3) return false;
-    released.push_back(h);
-    return true;
-  });
-  check(kept == std::vector<unsigned long long>{1, 2, 3}, "the failed release still counts against the slab");
-  check(released == std::vector<unsigned long long>{4}, "reclaim preserves the unreleased prefix in order");
-  flyx::cuda::reclaim_prefill_tail(kept, 1, [&](unsigned long long h) {
-    released.push_back(h);
-    return true;
-  });
-  check(kept == std::vector<unsigned long long>{1} && released == std::vector<unsigned long long>{4, 3, 2},
-        "a retry releases each unused handle once and retains the held handle");
-}
-
 }  // namespace
 
 int main() {
@@ -225,7 +191,5 @@ int main() {
   pageable_stage();
   gather_rows_probe_to_live();
   calibration_clear();
-  refused_unmap();
-  refused_release();
   return flyx::test::finish("prefill_resources");
 }

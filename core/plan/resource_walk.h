@@ -30,6 +30,7 @@
 
 namespace flyx::plan {
 
+struct PoolLayout;
 struct StreamArenaPlan;
 
 enum class Keep : uint8_t { resident, streamed, lent, host_read };
@@ -160,6 +161,9 @@ struct WalkOptions {
   // 27,700,000 B/ms = 27.7 GB/s measured on the home DDR5-6000 box). 0 = stage time unpriced; < 0 refused.
   // Callers pass a load-time measurement or per-machine table entry, never a hard-coded constant in core.
   double stage_bw_bytes_per_ms = 0.0;
+  // Carried prefill row buffers packed at [0, align_up(carried_prefill_bytes, 256)) inside the pre-mapped streaming
+  // arena (0 for decode plans or backends that keep carried prefill outside DevicePool).
+  uint64_t carried_prefill_bytes = 0;
 };
 
 struct WalkResult {
@@ -177,7 +181,8 @@ struct WalkResult {
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
-  uint64_t stream_arena_bytes = 0;         // pre-mapped transient arena size (streamed + workspace when packed)
+  uint64_t stream_arena_bytes = 0;         // pre-mapped transient arena size (carried + streamed + workspace when packed)
+  uint64_t carried_prefill_bytes = 0;      // reserved [0, carried_prefill_bytes) prefix in stream_arena_bytes
   uint64_t peak_streamed_bytes = 0;        // streamed-only lower bound: max_s (streamed_bytes + prefetch_bytes)
   uint64_t peak_transient_bytes = 0;       // combined transient lower bound: max_s (streamed + prefetch + workspace_in_arena)
   uint64_t arena_packing_waste_bytes = 0;  // stream_arena_bytes - peak_transient_bytes
@@ -259,7 +264,12 @@ std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const interfac
 // o.bytes); returns o.bytes when the object is a weight, non-persistent, or has no step uses.
 uint64_t active_state_committed_bytes(const interfaces::ResourceManifest& manifest, int obj_id, uint64_t granule_bytes);
 
-// Owning flat C-ABI representation of a manifest + walk result for flyx_backend_api::set_resource_plan (ABI 100).
+// active_state_committed_bytes for every object (indexed by object id) in one pass over manifest.steps.
+std::vector<uint64_t> active_state_committed_bytes_all(const interfaces::ResourceManifest& manifest,
+                                                       uint64_t granule_bytes);
+
+// Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
+// (reserve_resources, place_weights, enter_prefill, enter_decode).
 struct FlatResourcePlan {
   std::vector<std::string> names;
   std::vector<flyx_res_object> objects;
@@ -267,9 +277,12 @@ struct FlatResourcePlan {
   std::vector<flyx_res_piece> pull_before_first;
   std::vector<flyx_res_piece> pieces;
   std::vector<flyx_res_piece> stage_before_first;
+  std::vector<flyx_res_slot> resident_slots;
+  std::vector<flyx_res_clobber> clobbers;
   std::vector<flyx_res_piece> resident_spans;
   std::vector<flyx_cold_split> cold_splits;
-  flyx_resource_plan header{};
+  bool is_decode = false;
+  flyx_res_pass_plan header{};
 
   FlatResourcePlan() = default;
   FlatResourcePlan(const FlatResourcePlan& o)
@@ -279,8 +292,11 @@ struct FlatResourcePlan {
         pull_before_first(o.pull_before_first),
         pieces(o.pieces),
         stage_before_first(o.stage_before_first),
+        resident_slots(o.resident_slots),
+        clobbers(o.clobbers),
         resident_spans(o.resident_spans),
         cold_splits(o.cold_splits),
+        is_decode(o.is_decode),
         header(o.header) {
     rebind_pointers();
   }
@@ -291,8 +307,11 @@ struct FlatResourcePlan {
         pull_before_first(std::move(o.pull_before_first)),
         pieces(std::move(o.pieces)),
         stage_before_first(std::move(o.stage_before_first)),
+        resident_slots(std::move(o.resident_slots)),
+        clobbers(std::move(o.clobbers)),
         resident_spans(std::move(o.resident_spans)),
         cold_splits(std::move(o.cold_splits)),
+        is_decode(o.is_decode),
         header(o.header) {
     rebind_pointers();
   }
@@ -304,8 +323,11 @@ struct FlatResourcePlan {
     pull_before_first = o.pull_before_first;
     pieces = o.pieces;
     stage_before_first = o.stage_before_first;
+    resident_slots = o.resident_slots;
+    clobbers = o.clobbers;
     resident_spans = o.resident_spans;
     cold_splits = o.cold_splits;
+    is_decode = o.is_decode;
     header = o.header;
     rebind_pointers();
     return *this;
@@ -318,8 +340,11 @@ struct FlatResourcePlan {
     pull_before_first = std::move(o.pull_before_first);
     pieces = std::move(o.pieces);
     stage_before_first = std::move(o.stage_before_first);
+    resident_slots = std::move(o.resident_slots);
+    clobbers = std::move(o.clobbers);
     resident_spans = std::move(o.resident_spans);
     cold_splits = std::move(o.cold_splits);
+    is_decode = o.is_decode;
     header = o.header;
     rebind_pointers();
     return *this;
@@ -337,14 +362,40 @@ struct FlatResourcePlan {
     header.n_pieces = uint32_t(pieces.size());
     header.stage_before_first = stage_before_first.empty() ? nullptr : stage_before_first.data();
     header.n_stage_before_first = uint32_t(stage_before_first.size());
+    header.resident = resident_slots.empty() ? nullptr : resident_slots.data();
+    header.n_resident = uint32_t(resident_slots.size());
+    header.clobbers = clobbers.empty() ? nullptr : clobbers.data();
+    header.n_clobbers = uint32_t(clobbers.size());
     header.resident_spans = resident_spans.empty() ? nullptr : resident_spans.data();
     header.n_resident_spans = uint32_t(resident_spans.size());
     header.cold_splits = cold_splits.empty() ? nullptr : cold_splits.data();
     header.n_cold_splits = uint32_t(cold_splits.size());
   }
 
-  const flyx_resource_plan* c_plan() const { return &header; }
-  flyx_resource_plan* mutable_c_plan() { return &header; }
+  const flyx_res_pass_plan* c_pass() const { return &header; }
+  flyx_res_pass_plan* mutable_c_pass() { return &header; }
+
+  // Build a flyx_res_layout view pointing into this plan's owned arrays (for reserve_resources / place_weights).
+  flyx_res_layout make_layout(uint64_t device_pool_va_bytes = 0) const {
+    flyx_res_layout lay{};
+    lay.struct_size = uint32_t(sizeof(flyx_res_layout));
+    lay.n_objects = uint32_t(objects.size());
+    lay.session_id = header.session_id;
+    lay.objects = objects.empty() ? nullptr : objects.data();
+    lay.resident = resident_slots.empty() ? nullptr : resident_slots.data();
+    lay.n_resident = uint32_t(resident_slots.size());
+    lay.resident_spans = resident_spans.empty() ? nullptr : resident_spans.data();
+    lay.n_resident_spans = uint32_t(resident_spans.size());
+    lay.cold_splits = cold_splits.empty() ? nullptr : cold_splits.data();
+    lay.n_cold_splits = uint32_t(cold_splits.size());
+    lay.device_pool_va_bytes = std::max(device_pool_va_bytes, header.stream_arena_bytes);
+    lay.max_workspace_bytes = header.max_workspace_bytes;
+    lay.held_peak_bytes = header.held_peak_bytes;
+    lay.pinned_peak_bytes = header.pinned_peak_bytes;
+    lay.pageable_peak_bytes = header.pageable_peak_bytes;
+    lay.device_budget_bytes = header.device_budget_bytes;
+    return lay;
+  }
 };
 
 // When walk_plan is given, its placements ride along: Keep::resident becomes flyx_res_object::resident (the backend
@@ -355,12 +406,15 @@ FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manif
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes = 0,
                                        const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr,
                                        const WalkPlan* walk_plan = nullptr,
-                                       const StreamArenaPlan* arena_plan = nullptr);
+                                       const StreamArenaPlan* arena_plan = nullptr,
+                                       const PoolLayout* active_layout = nullptr,
+                                       const PoolLayout* decode_layout = nullptr,
+                                       bool emit_promotions = false);
 
-// Pure-CPU mirror of PagedRuntime::load_plan Phase 4a device-pool simulation: returns the exact granule-rounded
-// device VRAM peak (resident pins + single pre-mapped transient arena + active lent pieces + any unarena'd workspace).
-// A decode plan (phase 1) leaves out every piece of an object lives_in_decode_seq_allocation() names.
-uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t active_classes_mask,
+// Pure-CPU mirror of device-pool peak simulation: returns the exact granule-rounded device VRAM peak
+// (resident pins + single pre-mapped transient arena + active lent pieces + any unarena'd workspace).
+// A decode plan leaves out every piece of an object lives_in_decode_seq_allocation() names.
+uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, bool is_decode, uint32_t active_classes_mask,
                                       uint64_t granule_bytes, uint64_t existing_arena_mapped_bytes = 0,
                                       int* peak_step_out = nullptr);
 

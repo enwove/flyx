@@ -49,16 +49,6 @@ constexpr float kPScale = 16384.f;   // p into the tensor cores times 2^14, the 
 constexpr int kQueryTop = 14;        // a query vector scaled so its largest |value| is below 2^14
 constexpr int kQueryTop8 = 8;        // ... as e4m3: below 2^8 (e4m3's largest is 448)
 
-// x as NP binary16 values: each the nearest to what the ones before left (the remainders are exact in float32).
-template <int NP>
-__device__ __forceinline__ void split_parts(float x, __half (&h)[NP]) {
-#pragma unroll
-  for (int i = 0; i < NP; ++i) {
-    h[i] = __float2half_rn(x);
-    x = __fsub_rn(x, __half2float(h[i]));
-  }
-}
-
 // The shared memory a block takes: binary16 key and value tiles, two of each; with FP8 caches one of each (Q8: a
 // value tile only, the scores read the keys' bytes), and the bytes and scales of two tiles staged beside them.
 template <int HD, bool Q8>

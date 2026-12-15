@@ -271,10 +271,10 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> probed(man.objects.size(), 0);
     {
       auto flat3 = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
-      flat3.mutable_c_plan()->phase = 3u;
-      flat3.mutable_c_plan()->out_object_bytes = probed.data();
-      check(api->set_resource_plan(m, flat3.c_plan()) == 0,
-            std::string("materialize tiny weights (phase 3): ") + api->last_error());
+      flyx_res_layout res_layout = flat3.make_layout();
+      res_layout.out_object_bytes = probed.data();
+      check(api->reserve_resources(m, &res_layout) == 0,
+            std::string("materialize tiny weights (reserve): ") + api->last_error());
     }
     for (size_t i = 0; i < man.objects.size(); ++i)
       if (probed[i] > 0) man.objects[i].bytes = probed[i];
@@ -285,9 +285,9 @@ int main(int argc, char** argv) {
     const auto wr2 = flyx::plan::walk(man, wp);
     const auto arena2 = flyx::plan::plan_stream_arena(man, wp, wr2);
     auto flat2 = flyx::plan::flatten_resource_plan(man, wr2, mreq, 0, nullptr, &wp, &arena2);
-    flat2.mutable_c_plan()->phase = 2u;
-    check(api->set_resource_plan(m, flat2.c_plan()) == 0,
-          std::string("materialize tiny weights (phase 2): ") + api->last_error());
+    const flyx_res_layout place_layout = flat2.make_layout();
+    check(api->place_weights(m, &place_layout) == 0,
+          std::string("materialize tiny weights (place): ") + api->last_error());
   }
 
   {

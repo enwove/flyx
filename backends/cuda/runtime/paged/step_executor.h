@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -32,6 +33,7 @@ struct StepPiece {
   size_t offset = 0;
   size_t arena_offset = kNoArenaOffset;  // byte offset inside streaming arena, or kNoArenaOffset (lent/fixed-VA)
   int copy_group = -1;                   // >= 0: consecutive pull pieces sharing copy_group form one CoalescedCopy
+  bool promote_in_place = false;         // FLYX_RES_PIECE_PROMOTE: lands at its decode slot and survives to pass end
 };
 
 struct StepEntry {
@@ -55,9 +57,29 @@ struct StepLists {
   int workspace_object = -1;  // ObjectTable id for the shared fixed-VA step workspace (-1 if none)
   int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
   int stage_ahead = 0;        // steps before the pull issue a stage is emitted (informational; lists carry timing)
+  size_t carried_prefill_bytes = 0;  // [0, carried_prefill_bytes) written by prefill compute from step 0
   std::vector<StepPiece> pull_before_first;
   std::vector<StepPiece> stage_before_first;
   std::vector<StepEntry> steps;
+};
+
+// A streamed pull piece promoted in-place into its decode pool slot on a clean final-pass finish (Cut 3d).
+struct PromotedArenaSlot {
+  int object = -1;
+  size_t offset = 0;
+  size_t bytes = 0;
+};
+
+// Optional async eviction fence & promotion bridge owned by PagedRuntime (zero overhead when null).
+struct EvictFenceBridge {
+  virtual ~EvictFenceBridge() = default;
+  virtual bool has_pending_eviction_for_object(int object) const noexcept = 0;
+  virtual void wait_evict_fences_for_range(cudaStream_t stream, size_t lo, size_t hi) = 0;
+  virtual void wait_evict_for_object(int object, cudaStream_t stream, bool host_cpu_read) = 0;
+  virtual bool poll_evict_object_ready(int object) = 0;
+  virtual void poll_evictions() = 0;
+  virtual void drain_evictions() = 0;
+  virtual void record_promoted_slots(const std::vector<PromotedArenaSlot>& slots) = 0;
 };
 // Resident objects are not executor lists: PagedRuntime pins them at load_plan time (see paged_runtime.h) and the
 // executor never acquires or releases them.
@@ -66,6 +88,7 @@ struct StepExecStats {
   VmmStats vmm;       // device VMM operations (matches walk()'s VMM pricing 1-to-1)
   VmmStats host_vmm;  // pinned host pool VMM operations (ensure_host_backing)
   uint64_t h2d_bytes = 0;
+  uint64_t d2d_bytes = 0;
   uint64_t d2h_bytes = 0;
   uint64_t pull_ops = 0;     // H2D cudaMemcpyAsync transfers issued (1 per contiguous CoalescedCopy run)
   uint64_t pull_pieces = 0;  // raw pull pieces transferred across those copies
@@ -136,15 +159,32 @@ class StepExecutor {
   void end_step(size_t step_index);
 
   // Complete the pass, drain streams, finalize deferred timings and pending write-backs, and unmap workspace.
+  // When `return_to_decode` is true and the pass completes cleanly with zero unconsumed stages or unreleased
+  // acquisitions, promotes any FLYX_RES_PIECE_PROMOTE pull slots in-place so enter_decode skips re-copying them.
   // Throws std::logic_error (after retiring them and resetting to Idle) if the pass acquired ranges its steps
   // never released: on the success path that list is non-empty only when the walk forgot a release (M-2).
-  void finish_pass();
+  void finish_pass(bool return_to_decode = false);
 
   // Deterministically abort a pass from any state without throwing (drains streams and unmaps workspace).
   void abort_pass() noexcept;
 
   // Non-throwing stream drain for teardown ordering (~PagedRuntime calls this before release_all_device).
   void drain() noexcept;
+
+  // High-zone VRAM-resident single-copy sources surviving above prefill's streaming arena: issue_pull copies them
+  // via 800 GB/s cudaMemcpyDeviceToDevice into their arena_offset without D2H retire or host staging.
+  struct HighZoneSource {
+    size_t offset = 0;
+    size_t bytes = 0;
+  };
+  void set_high_zone_sources(std::unordered_map<int, HighZoneSource> sources) {
+    high_zone_sources_ = std::move(sources);
+  }
+  void clear_high_zone_sources() noexcept { high_zone_sources_.clear(); }
+  const HighZoneSource* find_high_zone_source(int tid) const noexcept {
+    const auto it = high_zone_sources_.find(tid);
+    return it != high_zone_sources_.end() ? &it->second : nullptr;
+  }
 
   // Two-phase streamed pull helper: validates every piece (valid host range + arena offset inside the pre-mapped
   // streaming arena), binds every piece in ObjectTable with zero VMM calls, coalesces adjacent members of each
@@ -171,6 +211,7 @@ class StepExecutor {
   void set_stage_bytes_callback(StageBytesCallback cb) {
     if (owned_transfer_engine_) owned_transfer_engine_->set_pinned_bytes_callback(std::move(cb));
   }
+  void set_evict_fence_bridge(EvictFenceBridge* bridge) noexcept { evict_bridge_ = bridge; }
 
  private:
   struct PendingWriteBack {
@@ -242,6 +283,7 @@ class StepExecutor {
   ObjectTable& table_;
   std::unique_ptr<HostTransferEngine> owned_transfer_engine_;
   HostTransferEngine* transfer_engine_ = nullptr;
+  EvictFenceBridge* evict_bridge_ = nullptr;
   CudaStream copy_stream_;
   // Event ring, pull_ahead + 1 slots each, indexed by issuing step (see slot_for_issuer).
   std::vector<CudaEvent> pull_done_;
@@ -283,6 +325,7 @@ class StepExecutor {
   // pieces subtract from these entries; abort_pass() releases whatever remains (quietly), finish_pass() refuses
   // loudly if anything remains (M-2).
   std::vector<PassAcquisition> pass_acquisitions_;
+  std::vector<PromotedArenaSlot> pass_promoted_;
   int tracking_step_ = -1;  // issuing step stamped onto acquisitions made right now (begin_step/start_pass set it)
 
   struct StageScheduleItem {
@@ -395,6 +438,7 @@ class StepExecutor {
   StepExecStats stats_;
   StepExecStats pass_start_stats_;
   StepExecStats last_pass_stats_;
+  std::unordered_map<int, HighZoneSource> high_zone_sources_;
 };
 
 // Simulates the contiguous pinned staging ring FIFO and cursor wrap across `lists` to compute the minimum ring

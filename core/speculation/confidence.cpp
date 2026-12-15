@@ -7,20 +7,24 @@
 namespace flyx {
 
 namespace {
-constexpr float kInitBias = -0.20f;
-constexpr float kInitMargin = 0.25f;
-constexpr float kInitLogitP = 0.20f;
-constexpr float kInitH0 = 4.f;
-constexpr float kInitH1 = 16.f;
-constexpr float kInitH2 = 16.f;
+// Identity Platt initialization: sigmoid(0 + 1 * logit(p)) == p on round 0 before any draft is observed.
+constexpr float kInitBias = 0.0f;
+constexpr float kInitMargin = 0.0f;
+constexpr float kInitLogitP = 1.0f;
+constexpr float kInitCurv = 2.0f;
+constexpr float kReg = 2.0f;
 constexpr float kCurvDecay = 0.985f;
-constexpr float kWeightDecay = 0.005f;  // mild L2 pull toward 0 so uncalibrated heads degrade cleanly to base rate
+constexpr float kPriorPull = 0.01f;  // gentle pull toward identity (0, 1); likelihood overrides on miscalibrated heads
 constexpr float kPosPriorBase = 0.78f;
 constexpr float kPosPriorStep = 0.99f;
 constexpr float kPosPriorN = 2.0f;
 constexpr float kPosCountDecay = 0.93f;
 constexpr float kTotCountDecay = 0.96f;
-constexpr float kLamDecay = 0.90f;
+constexpr double kLamDecay = 0.95;
+constexpr double kLamPriorRounds = 4.0;
+constexpr double kCostDecay = 0.94;
+constexpr double kCostPriorN = 1.0;
+constexpr double kCostClip = 2.0;
 
 float sigmoidf(float z) {
   z = std::clamp(z, -20.f, 20.f);
@@ -31,25 +35,81 @@ float sigmoidf(float z) {
 void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vector<double>& costs_ms,
                                   double plain_ms) {
   policy_ = {};
+  base_costs_.fill(0.0);
+  cost_sum_.fill(0.0);
+  cost_n_.fill(0.0);
   plain_ms_ = plain_ms > 1e-6 ? plain_ms : 1.0;
   const int n = static_cast<int>(std::min<size_t>({widths.size(), costs_ms.size(), FLYX_MAX_STOP_BUCKETS}));
   if (n < 2) return;
   policy_.enabled = 1;
   policy_.n_buckets = n;
-  for (int i = 0; i < n; ++i) {
-    policy_.widths[i] = widths[size_t(i)];
-    float c = static_cast<float>(costs_ms[size_t(i)] > 1e-6 ? costs_ms[size_t(i)] : plain_ms_);
-    // Monotonic sanitization: clock jitter on fast small models must never make incremental cost <= 0.
-    if (i > 0 && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
-    policy_.costs[i] = c;
-  }
+  for (int i = 0; i < n; ++i) policy_.widths[i] = widths[size_t(i)];
+  set_costs(costs_ms, n);
   policy_.w_bias = kInitBias;
   policy_.w_margin = kInitMargin;
   policy_.w_logit_p = kInitLogitP;
-  h0_ = kInitH0;
-  h1_ = kInitH1;
-  h2_ = kInitH2;
+  h00_ = kInitCurv;
+  h01_ = 0.f;
+  h11_ = kInitCurv;
   init_rates();
+}
+
+void ConfidenceStopper::set_costs(const std::vector<double>& costs_ms, int n) {
+  for (int i = 0; i < n; ++i) {
+    const double ms = costs_ms[size_t(i)];
+    base_costs_[size_t(i)] = ms > 1e-6 && std::isfinite(ms) ? ms : plain_ms_;
+  }
+  refresh_costs();
+}
+
+void ConfidenceStopper::refresh_costs() {
+  const int n = policy_.n_buckets;
+  if (n < 2) return;
+  const int start = policy_.widths[0] == 0 ? 1 : 0;
+  for (int i = start; i < n; ++i) {
+    const double prior = base_costs_[size_t(i)];
+    const double cn = cost_n_[size_t(i)];
+    const double raw = cn > 0.0 ? (kCostPriorN * prior + cost_sum_[size_t(i)]) / (kCostPriorN + cn) : prior;
+    float c = static_cast<float>(raw > 1e-6 && std::isfinite(raw) ? raw : plain_ms_);
+    // Monotonic sanitization: clock jitter on fast small models must never make incremental cost <= 0.
+    if (i > start && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
+    policy_.costs[i] = c;
+  }
+  if (start == 1) {
+    policy_.costs[0] = static_cast<float>(base_costs_[0]);
+    const double prior0 = block_none_cost(n);
+    const double cn0 = cost_n_[0];
+    const double raw0 = cn0 > 0.0 ? (kCostPriorN * prior0 + cost_sum_[0]) / (kCostPriorN + cn0) : prior0;
+    const double hi = double(policy_.costs[1]) - 1e-3;
+    policy_.costs[0] = static_cast<float>(std::clamp(raw0, std::min(base_costs_[0], hi), hi));
+  }
+}
+
+double ConfidenceStopper::block_none_cost(int n) const {
+  // A stop that verifies none of a block (FLYX_STOP_BLOCK's checkpoint 0) has drafted that block already: its round
+  // costs plain decoding's (costs[0] as given: a fixed round of no drafts) plus the draft, and the stop weighs it
+  // against the other checkpoints, which paid the same draft.  Priced as the first positive checkpoint's round less
+  // the verify rows it adds, by the slope of the verify cost over the positive checkpoints (the first and the third
+  // where there is one, smoothing a step's noise): on Qwen4-35B at 32K (plain 7.24 ms, 1/2/3 drafts 9.15/10.53/11.46
+  // ms) 8.00 ms, where the block costs about 0.95 ms (8.19 ms).  Plain decoding's price would count that sunk draft
+  // as saved by stopping at 0 and stop there far too often.
+  const double plain = double(policy_.costs[0]);
+  const double w1 = double(policy_.widths[1]), c1 = double(policy_.costs[1]);
+  double c0 = -1.0;
+  if (n >= 3) {
+    const int j = std::min(3, n - 1);
+    const double slope = (double(policy_.costs[j]) - c1) / (double(policy_.widths[j]) - w1);
+    if (slope > 0 && std::isfinite(slope)) c0 = c1 - slope * w1;
+  }
+  if (c0 < 0) c0 = c1 - 0.5 * std::max(0.0, c1 - plain);  // one positive checkpoint: half the way to plain decoding
+  const double hi = c1 - 1e-3;
+  return std::clamp(c0, std::min(plain, hi), hi);
+}
+
+void ConfidenceStopper::update_costs(const std::vector<double>& costs_ms, double plain_ms) {
+  if (!ready() || costs_ms.size() != size_t(policy_.n_buckets)) return;
+  if (plain_ms > 1e-6 && std::isfinite(plain_ms)) plain_ms_ = plain_ms;
+  set_costs(costs_ms, policy_.n_buckets);
 }
 
 void ConfidenceStopper::refresh_pos_probs() {
@@ -79,12 +139,30 @@ void ConfidenceStopper::init_rates() {
     const double c = double(policy_.costs[b]);
     if (c > 1e-6) best = std::max(best, etok / c);
   }
+  lam_ms_ = kLamPriorRounds * plain_ms_;
+  lam_tok_ = best * lam_ms_;
   policy_.lambda = static_cast<float>(best);
 }
 
 void ConfidenceStopper::begin() {
   if (!ready()) return;
+  cost_sum_.fill(0.0);
+  cost_n_.fill(0.0);
+  refresh_costs();
   init_rates();
+}
+
+void ConfidenceStopper::clear_cost_observations() {
+  if (!ready()) return;
+  cost_sum_.fill(0.0);
+  cost_n_.fill(0.0);
+  refresh_costs();
+  // Reduce throughput inertia so post-rebalance latency changes move lambda quickly while preserving scale.
+  const double cap = kLamPriorRounds * plain_ms_;
+  if (lam_ms_ > cap && cap > 1e-9) {
+    lam_ms_ = cap;
+    lam_tok_ = double(policy_.lambda) * lam_ms_;
+  }
 }
 
 double ConfidenceStopper::bucket_cost(int width) const {
@@ -95,11 +173,30 @@ double ConfidenceStopper::bucket_cost(int width) const {
 }
 
 void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob, const float* draft_margin,
-                                double cost_ms) {
-  if (!ready() || width <= 0) return;
-  const double c = cost_ms > 0 ? cost_ms : bucket_cost(width);
-  const float rate = static_cast<float>((accepted + 1) / c);
-  policy_.lambda = kLamDecay * policy_.lambda + (1.f - kLamDecay) * rate;
+                                double cost_ms, bool measured_clock) {
+  (void)draft_margin;
+  // A round of no drafts counts only where a stop may verify none (FLYX_STOP_BLOCK's checkpoint 0): its throughput
+  // moves lambda (and checkpoint 0's adaptive bucket cost when timed), and it puts no draft to the test, so neither
+  // the acceptance by position nor the head's calibration learns from it (obs is 0).
+  if (!ready() || width < 0 || (width == 0 && policy_.widths[0] != 0)) return;
+  const bool valid_ms = cost_ms > 0.0 && std::isfinite(cost_ms);
+  if (measured_clock && valid_ms) {
+    for (int b = 0; b < policy_.n_buckets; ++b) {
+      if (policy_.widths[b] == width) {
+        const double ref = double(policy_.costs[b]);
+        const double y = ref > 1e-6 ? std::clamp(cost_ms, ref / kCostClip, ref * kCostClip) : cost_ms;
+        cost_sum_[size_t(b)] = kCostDecay * cost_sum_[size_t(b)] + y;
+        cost_n_[size_t(b)] = kCostDecay * cost_n_[size_t(b)] + 1.0;
+        refresh_costs();
+        break;
+      }
+    }
+  }
+  // Renewal-reward throughput E[N] / E[T]: unbiased under positive covariance between round length and token rate.
+  const double c = valid_ms ? cost_ms : bucket_cost(width);
+  lam_tok_ = kLamDecay * lam_tok_ + double(accepted + 1);
+  lam_ms_ = kLamDecay * lam_ms_ + c;
+  if (lam_ms_ > 1e-9) policy_.lambda = static_cast<float>(lam_tok_ / lam_ms_);
 
   const int obs = std::min({accepted + 1, width, FLYX_MAX_ROWS});
   for (int k = 0; k < obs; ++k) {
@@ -108,21 +205,36 @@ void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob
     pos_trials_[size_t(k)] = kPosCountDecay * pos_trials_[size_t(k)] + 1.f;
     tot_hits_ = kTotCountDecay * tot_hits_ + y;
     tot_trials_ = kTotCountDecay * tot_trials_ + 1.f;
-    if (!draft_prob || !draft_margin || draft_prob[k] <= 0.f) continue;
+    if (!draft_prob || draft_prob[k] <= 0.f) continue;
     const float p = std::clamp(draft_prob[k], 1e-5f, 1.f - 1e-5f);
     const float lp = std::clamp(std::log(p / (1.f - p)), -6.f, 10.f);
-    const float mg = std::clamp(draft_margin[k], 0.f, 12.f);
-    const float pk = sigmoidf(policy_.w_bias + policy_.w_margin * mg + policy_.w_logit_p * lp);
+    const float pk = sigmoidf(policy_.w_bias + policy_.w_logit_p * lp);
     const float err = y - pk;
     const float var = std::max(pk * (1.f - pk), 0.05f);
-    h0_ = kCurvDecay * h0_ + var;
-    h1_ = kCurvDecay * h1_ + var * mg * mg;
-    h2_ = kCurvDecay * h2_ + var * lp * lp;
-    policy_.w_bias = std::clamp(policy_.w_bias + err / (h0_ + 2.f), -4.f, 4.f);
-    policy_.w_margin =
-        std::clamp(policy_.w_margin + (err * mg - kWeightDecay * policy_.w_margin) / (h1_ + 4.f), 0.f, 4.f);
-    policy_.w_logit_p =
-        std::clamp(policy_.w_logit_p + (err * lp - kWeightDecay * policy_.w_logit_p) / (h2_ + 4.f), 0.f, 4.f);
+    h00_ = kCurvDecay * h00_ + var;
+    h01_ = kCurvDecay * h01_ + var * lp;
+    h11_ = kCurvDecay * h11_ + var * lp * lp;
+    const float a00 = h00_ + kReg;
+    const float a01 = h01_;
+    const float a11 = h11_ + kReg;
+    const float g0 = err - kPriorPull * policy_.w_bias;
+    const float g1 = err * lp - kPriorPull * (policy_.w_logit_p - 1.f);
+    const float det = a00 * a11 - a01 * a01;
+    if (det > 1e-6f) {
+      float db = (a11 * g0 - a01 * g1) / det;
+      const float dl = (-a01 * g0 + a00 * g1) / det;
+      const float next_l = policy_.w_logit_p + dl;
+      if (next_l < 0.f || next_l > 4.f) {
+        // Active-set projection: adjust bias conditioned on the clamped slope so uncalibrated heads settle cleanly
+        // to their empirical base rate without cross-term overshoot.
+        const float clamped_l = std::clamp(next_l, 0.f, 4.f);
+        db = (g0 - a01 * (clamped_l - policy_.w_logit_p)) / a00;
+        policy_.w_logit_p = clamped_l;
+      } else {
+        policy_.w_logit_p = next_l;
+      }
+      policy_.w_bias = std::clamp(policy_.w_bias + db, -4.f, 4.f);
+    }
   }
   refresh_pos_probs();
 }

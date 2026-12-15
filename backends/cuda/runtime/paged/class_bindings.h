@@ -8,7 +8,6 @@
 #pragma once
 
 #include "backends/cuda/runtime/paged/bind_kv.h"
-#include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
@@ -32,15 +31,15 @@ constexpr uint32_t kActivePagedClasses =
 // The workspace can be mapped before the first plan. Both entry points must choose the same object classes.
 void ensure_runtime(flyx_bmodel* m);
 
-// Called by set_resource_plan right after PagedRuntime::load_plan(plan). Sequence allocations bind
+// Called right after PagedRuntime place / enter_prefill / enter_decode. Sequence allocations bind
 // their fixed VAs at sequence creation (bind_kv.h paged_kv_planes / paged_recurrent_win); this hook
 // fills a decode plan's resident pins from the host write-backs, binds weight planes, and prepares row bindings.
-inline void bind_active_class_objects(flyx_bmodel* m, const flyx_resource_plan* plan) {
+inline void bind_active_class_objects(flyx_bmodel* m, const flyx_cold_split* cold_splits = nullptr,
+                                      uint32_t n_cold_splits = 0) {
   cudaStream_t kv_stream = nullptr;
   bind_paged_kv(m, &kv_stream);
-  bind_paged_weights(m, plan);
+  bind_paged_weights(m, cold_splits, n_cold_splits);
   if (kv_stream) CK(cudaStreamSynchronize(kv_stream));
-  bind_paged_rows(m);
 }
 
 }  // namespace flyx::cuda::paged

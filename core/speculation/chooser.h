@@ -55,10 +55,12 @@ struct RoundChoice {
   int drafter = -1;       // the drafter that drafts them (-1: none, or looked up)
   bool adaptive = false;  // run the drafter's intra-round adaptive stopping plan
 
-  // A parallel adaptive round pays for its full backbone even when it verifies a shorter chain, so it measures a
-  // fixed plan's cost only when it verified its full width (no early stop).
+  // An adaptive round's work is the fixed plan's of the drafts it verified where it drafted those only: a step
+  // drafter's (FLYX_STOP_STEP).  A block drafter's pays for its whole block whatever it verifies (none of it
+  // included), and DSpark's may verify fewer drafts than it drafted (FLYX_STOP_STEP_EARLIER), so theirs measure a
+  // fixed plan's cost only when they verified their full width (no early stop).
   bool measures_fixed_cost(const interfaces::Model& model, int actual_drafts = -1) const {
-    return !adaptive || model.drafts_sequentially(drafter) || (actual_drafts > 0 && actual_drafts == width);
+    return !adaptive || model.stop_mode(drafter) == FLYX_STOP_STEP || (actual_drafts > 0 && actual_drafts == width);
   }
 };
 
@@ -109,8 +111,18 @@ class RoundChooser {
   // (acceptance, the index of its tokens) is kept; no drafter's state follows a
   // round now.
   void begin(bool lookup, bool wide = true, bool adaptive = true);
+  // Whether drafter d's adaptive round stops on the device on this session now (the backend's seq_stops_on_device):
+  // where it does not, no adaptive round is chosen for it and the controller's fixed widths run in its place, each
+  // teaching its cost (an adaptive round no device stops would run at its widest checkpoint whatever its policy says).
+  // Every drafter's does until told otherwise.
+  void stops_on_device(int drafter, bool on);
   // Current online stopping policy for drafter `d` (null if unavailable).
   const flyx_stop_policy* stop_policy(int drafter) const;
+  // The same, its checkpoints' costs and plain decoding's first taken at a context of `context` tokens (the engine's
+  // learned costs, RoundCosts, where it has them): the policy an adaptive round launched there runs by.
+  const flyx_stop_policy* stop_policy_at(int drafter, int context);
+  // Forget per-bucket adaptive timing observations on every stopper (called after a mid-decode layout rebalance).
+  void clear_stopper_costs();
   // Rounds that may be in flight together: FLYX_MAX_IN_FLIGHT (two), so
   // the device runs round k + 1 while the host handles round k; one while the
   // next round's drafts are to be looked up from where the round ahead ends.
@@ -143,11 +155,14 @@ class RoundChooser {
   // (a round launched past the end of the reply does not).  tokens: the
   // sequence after it; in_flight: rounds still not read.  learn: the reply
   // goes on (false for rounds read after it ended).  trunk_accepted: a tree's
-  // drafts its trunk accepted (SpecController::observe).  ms: what the round took where the clock tells it (the
-  // session's rounds alone on the device: RoundCosts::observe's), else 0.
+  // drafts its trunk accepted (SpecController::observe).  actual_width: the drafts an adaptive round verified (its
+  // checkpoint, 0 included: a block drafter's stop that verified none of its block; -1: a fixed round's width).
+  // ms: what the round took where the clock tells it (the session's rounds alone on the device:
+  // RoundCosts::observe's), else 0.  costs_learned: that time taught the
+  // engine's costs (configure's `costs`) the round's plan (RoundChoice::measures_fixed_cost), so Priced need not.
   void result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens, int in_flight,
               bool learn, int trunk_accepted = 0, int actual_width = -1, const float* draft_prob = nullptr,
-              const float* draft_margin = nullptr, double ms = 0);
+              const float* draft_margin = nullptr, double ms = 0, bool costs_learned = false);
 
   // The sequence was cut back to n tokens (a rollback, a new prompt): no
   // drafter's state follows a round any more.
@@ -177,7 +192,14 @@ class RoundChooser {
   SpecController spec_;
   LookupDrafter lookup_;
   std::vector<ConfidenceStopper> stoppers_;
+  std::vector<std::vector<size_t>> stop_rounds_;  // per drafter: the round of each of its stopper's checkpoints
+  std::vector<char> device_stops_;                // per drafter: stops_on_device()
+  size_t plain_ = SIZE_MAX;                       // plain decoding's round (SIZE_MAX: none)
   bool adaptive_on_ = false;
+  bool adaptive_for(int drafter) const {
+    return drafter >= 0 && size_t(drafter) < device_stops_.size() && device_stops_[size_t(drafter)] &&
+           stop_policy(drafter) != nullptr;
+  }
   const std::vector<int>* widths_ = nullptr;
   const std::vector<int>* drafters_ = nullptr;
   const std::vector<int>* lookup_widths_ = nullptr;
@@ -238,9 +260,9 @@ class RoundChooser {
   int run_skips_ = 0;
   bool runs_pay() const { return wide_run_ms_ <= 0 || wide_run_tok_ * alt_run_ms_ >= alt_run_tok_ * wide_run_ms_; }
   // What a drafter's adaptive rounds cost against what the controller prices them at.  A drafter that drafts in
-  // parallel teaches no round's cost from its adaptive rounds (they pay for the whole draft block, PR #83), so the
-  // controller prices them at the load's timings, taken at 64 tokens, while plain decoding's rounds teach their cost
-  // at the context.  At a long context every verified row reads the context and, with experts in host memory, its
+  // parallel teaches no round's cost from its adaptive rounds that stop early (they pay for the whole draft block, PR
+  // #83: RoundChoice::measures_fixed_cost), so the controller prices them at the load's timings, taken at 64 tokens,
+  // while plain decoding's rounds teach their cost at the context.  At a long context every verified row reads the context and, with experts in host memory, its
   // own cold experts, so the drafted rounds' price fell further and further behind: Inkling-2 NVFP4 + DSpark on an RTX
   // 5070 Ti at 30K tokens (88 of 128 experts a layer), adaptive rounds priced at 16.4 ms (one draft) took 29-31 ms, and
   // were chosen at 1.68 tokens a round where plain decoding took 14.6 ms a token (53.9 against 68.7 tok/s at that
@@ -249,10 +271,18 @@ class RoundChooser {
   // what the plan of the drafts each verified costs at the context it ran at, a moving average like the acceptance's
   // (SpecController::kAcceptKeep), 1 counting as SpecController::kPrior rounds, a reading clipped to within
   // RoundCosts::kClip of the ratio (a stall now and then).  Rounds the clock does not time (several sessions' rounds
-  // together, the first after a prefill) teach nothing; plain decoding's, lookup's and trees' costs are the engine's.
+  // together, the first after a prefill) teach nothing, nor do adaptive rounds whose time taught the engine's costs
+  // their plan already (result's costs_learned: a sequential drafter's, or a parallel one's at its full width), which
+  // would count the same time twice; plain decoding's, lookup's and trees' costs are the engine's.  So where no
+  // adaptive round runs (the session's device cannot stop one: stops_on_device) every scale stays 1: the controller
+  // prices every round at the engine's costs, which every round read teaches.
   class Priced final : public RoundCostModel {
    public:
     double cost(size_t round, int context) const override;
+    // A drafter's chains within its device-side adaptive stopper's reach run inside the adaptive round graph and
+    // teach the stopper their bucket costs online, so the controller need not force fixed-width wider_probe rounds
+    // (which would capture extra fixed CUDA graphs) for them while adaptive stopping is active.
+    bool learned(size_t round) const override;
     double unscaled(size_t round, int context) const;  // the engine's (or the load's) cost
     const RoundCostModel* engine = nullptr;           // null: the load's timings below
     const std::vector<double>* load = nullptr;
@@ -260,6 +290,7 @@ class RoundChooser {
     int at = 0;
     const std::vector<int>* drafters = nullptr;
     const std::vector<int>* trunks = nullptr;
+    const RoundChooser* owner = nullptr;
     std::vector<double> scale;  // per drafter
   };
   Priced priced_;

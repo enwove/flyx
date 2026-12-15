@@ -76,6 +76,9 @@ __device__ inline void block_sum_n(float (&v)[N]) {
 }
 
 __device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); }
+// A Hyper-Connection stream's term of the mix, norm sigmoid(gain): k_hc_rows and gemm_q8_0_tma_hc_mix (another
+// translation unit, sm_120a) take this one expression, so their sums have the same bits.
+__device__ __forceinline__ float hc_mix_term(float norm, float gain) { return norm / (1.f + expf(-gain)); }
 // GELU's tanh form (Gemma's gelu_pytorch_tanh; a vision MLP's FLYX_VACT_GELU_TANH): 0.5 v (1 + tanh(sqrt(2 / pi)
 // (v + 0.044715 v^3))).
 __device__ __forceinline__ float gelu_tanh(float v) {
@@ -668,6 +671,17 @@ __device__ __forceinline__ uint32_t movmatrix_trans(uint32_t a) {
 
 __device__ __forceinline__ uint32_t pack_halves(__half lo, __half hi) {
   return uint32_t(__half_as_ushort(lo)) | (uint32_t(__half_as_ushort(hi)) << 16);
+}
+
+// x as NP binary16 values: each the nearest to what the ones before left (the remainders are exact in float32), for
+// the tensor-core attention kernels' q and p (attention_rows_mma, the QSA decode kernel).
+template <int NP>
+__device__ __forceinline__ void split_parts(float x, __half (&h)[NP]) {
+#pragma unroll
+  for (int i = 0; i < NP; ++i) {
+    h[i] = __float2half_rn(x);
+    x = __fsub_rn(x, __half2float(h[i]));
+  }
 }
 
 // IEEE-754 float order mapped to monotonic uint32_t (larger float -> larger unsigned key, for radix select).

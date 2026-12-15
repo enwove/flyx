@@ -1,0 +1,49 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Phase transition executor for PagedRuntime: handles direct-hold preservation, fixed-VA/pool allocation with
+// atomic M-7 rollback, retiring D2H / D2D relocation / wave swaps, metadata commit, and post-commit H2D/host setup.
+#pragma once
+
+#include "backends/cuda/runtime/paged/plan_translate.h"
+
+#include <cstddef>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace flyx::cuda::paged {
+
+// Preserve persistent KV/ShortConv direct holds when requested, then release all direct holds.
+void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_kv);
+
+// Drop all active plan state, resident pins, transient host spans, and stage ring (PagedRuntime::clear).
+void clear_active_plan(PagedRuntime& rt);
+
+class PhaseSwitch {
+ public:
+  PhaseSwitch(PagedRuntime& rt, const PlanInput& plan, TranslatedPlan& tp, bool preserve_resident_kv,
+              size_t live_pinned_ceiling);
+
+  void execute();
+
+ private:
+  bool is_active(int tid) const;
+  void reserve_and_evict();
+  void commit_bindings();
+  void issue_post_commit_copies();
+
+  PagedRuntime& rt_;
+  const PlanInput& plan_;
+  TranslatedPlan& tp_;
+  bool preserve_resident_kv_ = false;
+  size_t live_pinned_ceiling_ = 0;
+
+  std::vector<StepPiece> planned_fixed_holds_;
+  std::vector<StepPiece> planned_resident_holds_;
+  std::vector<PagedRuntime::PoolSlot> inplace_valid_pool_slots_;
+  std::vector<int> dropped_d2d_tids_;
+  std::vector<std::pair<size_t, size_t>> inplace_scratch_ranges_;
+  std::unordered_set<int> retired_fixed_tids_;
+  std::vector<EvictSegment> pending_async_evict_segments_;
+};
+
+}  // namespace flyx::cuda::paged

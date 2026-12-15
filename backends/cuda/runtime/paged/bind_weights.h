@@ -28,8 +28,8 @@ void size_cpu_mailbox(flyx_bmodel* m);
 // backend-packed byte size (e.g. GGML K-quant/IQ repacking or blocks=bf16) before VA reservation and migration.
 void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* objects);
 
-// Called right after PagedRuntime::load_plan(plan).
-void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan = nullptr);
+// Called right after PagedRuntime place / enter_prefill / enter_decode.
+void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits = nullptr, uint32_t n_cold_splits = 0);
 
 // True if `m` has migrated its weights onto PagedRuntime.
 bool has_paged_weights(const flyx_bmodel* m);
@@ -39,7 +39,7 @@ bool has_paged_weights(const flyx_bmodel* m);
 int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows);
 
 // True if applying `plan` will change any active weight object's resident pin set, size, or bound base pointer (B3).
-bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* plan);
+bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* plan, uint32_t phase);
 
 // Synchronize the binder's internal H2D copy stream (called before unmapping/rebinding resident weight pins).
 void drain_paged_weight_streams(flyx_bmodel* m);
@@ -93,10 +93,11 @@ bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
 // paged expert layer at its physical layer; *out_n_layers 0 before weights migrate.
 int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
 
-// Before set_resource_plan changes anything bound: every object `plan` hands the CPU must be a cold expert group of a
-// bound layer the CPU can run, and the CPU workers and their scratch must start (only now, when a plan first hands
-// them a layer).  Throws with the reason otherwise; a refused plan leaves every binding as it was.
-void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan);
+// Before place_weights / enter_prefill / enter_decode changes anything bound: every object handed to the CPU must be
+// a cold expert group of a bound layer the CPU can run, and the CPU workers and their scratch must start (only now,
+// when a plan first hands them a layer). Throws with the reason otherwise; a refused plan leaves bindings as they were.
+void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_res_object* objects, uint32_t n_objects,
+                              uint32_t n_cold_splits, const char* op_name);
 
 // Called when PagedRuntime::load_plan(nullptr) drops all resident pins.
 void on_paged_plan_cleared(flyx_bmodel* m);

@@ -958,7 +958,9 @@ void test_real_inkling_model(const std::string& plans_dir) {
   }
 }
 
-void test_decode_transition_ttft_formula() {
+// tier_only: the pageable weights are named by WalkPlan::host_tier alone (host_pageable left empty), as the solver's
+// three-tier plans name them; the return home must classify them exactly as host_pageable does.
+void test_decode_transition_ttft_formula(bool tier_only) {
   ResourceManifest m;
   m.steps.resize(3);
   for (int i = 0; i < 3; ++i) m.steps[size_t(i)].name = "s" + std::to_string(i);
@@ -1005,7 +1007,12 @@ void test_decode_transition_ttft_formula() {
   plan::WalkPlan wp = plan::floor_plan(m);
   wp.pull_ahead = 1;
   wp.stage_ahead = 1;
-  wp.host_pageable = {1, 1, 0, 0};
+  if (tier_only) {
+    wp.host_tier = {int8_t(FLYX_RES_HOST_PAGEABLE), int8_t(FLYX_RES_HOST_PAGEABLE), int8_t(FLYX_RES_HOST_PINNED),
+                    int8_t(FLYX_RES_HOST_PINNED)};
+  } else {
+    wp.host_pageable = {1, 1, 0, 0};
+  }
 
   plan::WalkOptions wopt;
   wopt.held_granule_bytes = 2 * MiB;
@@ -1350,7 +1357,8 @@ int main(int argc, char** argv) {
   test_joint_shape_and_residency_tradeoff();
   test_row_result_hold_decision();
   test_pinned_in_other_phase_constraint();
-  test_decode_transition_ttft_formula();
+  test_decode_transition_ttft_formula(false);
+  test_decode_transition_ttft_formula(true);
   test_real_inkling_model(plans_dir);
   test_r2_ddr_cap_overlapped_stage_and_pull();
   test_r2_ddr_cap_limits_one_lane_alone();

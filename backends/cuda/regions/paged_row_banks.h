@@ -19,6 +19,7 @@
 
 struct flyx_bmodel;
 struct flyx_plan;
+struct flyx_seq;
 
 namespace flyx::cuda {
 
@@ -47,7 +48,9 @@ struct PagedRowState {
   float* loop_bank_out = nullptr;
   float* visit_out = nullptr;
 
-  // Paged feature_tap buffers for prefill FLYX_NODE_TAP / drafter_context steps.
+  // Paged feature_tap buffers for prefill FLYX_NODE_TAP / drafter_context steps.  The taps hold the pass's rows from
+  // PagedTapWindow::start on: this slice's rows [tap_skip_rows, tap_skip_rows + tap_rows) sit in them at
+  // tap_offset_bytes (tap_rows 0: none of its rows, its taps write nothing and it runs no context); tap_ptrs point there.
   std::vector<int> tap_obj_ids;
   std::vector<const float*> tap_ptrs;
   const std::unordered_map<int, std::vector<int>>* block_tap_slots = nullptr;
@@ -55,6 +58,10 @@ struct PagedRowState {
   int slice_index = 0;
   size_t slice_offset_bytes = 0;
   size_t slice_bytes = 0;
+  int tap_skip_rows = 0;
+  int tap_rows = 0;
+  size_t tap_offset_bytes = 0;
+  size_t tap_bytes = 0;
   bool taps_consumed = false;
 
   std::vector<const float*> taps_for_block(int block_idx) const;
@@ -84,9 +91,46 @@ void rebind_step_row_pointers(const flyx_bmodel* m, int step_kind, int visit, st
 void restore_fixed_row_pointers(const flyx_bmodel* m, ResState* res, size_t slice_offset_bytes = 0,
                                 RowBufs* bufs = nullptr);
 
-// Resolves the writable [slice_rows, H] feature_tap device pointer for `(block, slot)` in an active prefill pass, or
-// returns nullptr when paged feature taps are not active.
-float* resolve_paged_tap_write(const flyx_bmodel* m, const Pass& ps, int block, int slot);
+// The feature taps a prefill pass writes and its drafter's context reads, when they are paged (ObjectTable
+// feature_tap objects): the chunk's objects (manifest part chunk * taps + t, in the program's tap order) and the pass's
+// rows they hold, [start, pass_rows).  A drafter whose context keeps only a ring of a pass's last rows (a
+// sliding-window DFlash2: models/common/model_tree_builder.cpp sizes its taps by that ring) has taps of that many rows,
+// so the rows before `start` are never tapped and their sub-passes run no context: the ring would hold none of them.
+// Under a published plan (plan_chunk >= 0) the taps hold what the plan's manifest declared for them (logical bytes);
+// without one, as many of the pass's last rows as their reserved VA holds.  Refuses (std::logic_error) taps holding
+// fewer rows than the pass where any reader but a DFlash2 block's context would read them, or where its context cache
+// keeps more rows than they hold (a flat cache, dflash_ring=0, keeps every row).
+struct PagedTapWindow {
+  std::vector<int> ids;  // empty: no paged taps
+  int chunk = 0;
+  int start = 0;         // the pass's first row the taps hold
+  int rows = 0;          // the rows they hold: pass_rows - start
+  bool active() const { return !ids.empty(); }
+  bool trimmed() const { return active() && start > 0; }
+};
+PagedTapWindow paged_tap_window(const flyx_bmodel* m, const flyx_seq* s, const flyx_plan* p, int pass_rows,
+                                int plan_chunk);
+
+// A slice's part of the rows the taps hold (relative to the slice: rows [skip, skip + rows) of it), and where that
+// part sits in a tap.  rows 0: the slice ends before the taps' first row.
+struct TapSliceRows {
+  int skip = 0;
+  int rows = 0;
+  size_t offset_bytes = 0;
+  size_t bytes = 0;
+};
+TapSliceRows tap_slice_rows(const PagedTapWindow& w, int slice_first, int slice_rows, size_t row_bytes);
+
+// Where FLYX_NODE_TAP writes for `(block, slot)` in an active prefill pass: `paged` false when paged feature taps are
+// not active (the node writes RowBufs::feats); else the slice's rows [skip_rows, skip_rows + rows) go to `dst`
+// ([rows, H]; rows 0: the node writes nothing, the taps hold none of the slice's rows).
+struct PagedTapWrite {
+  bool paged = false;
+  float* dst = nullptr;
+  int skip_rows = 0;
+  int rows = 0;
+};
+PagedTapWrite resolve_paged_tap_write(const flyx_bmodel* m, const Pass& ps, int block, int slot);
 
 // RAII pass scope for AttnRes / loop paged row-result banks, paired with paged::PagedPassScope (declared right
 // after PagedPassScope so destruction restores fixed pointers and releases direct slices before ~PagedPassScope).
@@ -106,8 +150,10 @@ class PagedRowPassScope {
   void set_tap_program(const flyx_plan* p);
 
   // Attach per-sub-batch ResState entries. Throws loudly if m->need.max_bank > 0 and paged row-result objects
-  // are missing or fail to resolve for the pass's chunk (S1, S4).
-  void attach(ResState* states, const int* slice_first_rows, const int* slice_rows, int count);
+  // are missing or fail to resolve for the pass's chunk (S1, S4).  `taps`: paged_tap_window for this pass (its chunk
+  // the pass's: checked).
+  void attach(ResState* states, const int* slice_first_rows, const int* slice_rows, int count,
+              const PagedTapWindow& taps);
 
   // Rebind row-result pointers for one step (and on !plan_active_, lazily acquire only the slices this step touches).
   void bind_step(int kind, int visit, int slice, bool need_loop, Pass* p);
@@ -124,6 +170,8 @@ class PagedRowPassScope {
   size_t direct_peak_bytes() const { return direct_peak_bytes_; }
 
   void ensure_direct_slice(int slice, int tid);
+  // A feature tap's range of `slice` (PagedRowState::tap_offset_bytes / tap_bytes) on its fixed VA (direct passes).
+  void ensure_direct_tap(int slice, int tid);
 
  private:
   void release_all_direct_slices() noexcept;
@@ -143,6 +191,8 @@ class PagedRowPassScope {
   std::vector<size_t> slice_bytes_;
   // Per-slice list of ObjectTable IDs currently acquired directly on their fixed VA for [slice_offsets_[j], +bytes).
   std::vector<std::vector<int>> direct_mapped_tids_;
+  // Per-slice feature taps acquired directly for the slice's tap range (row_states_[j].tap_offset_bytes, tap_bytes).
+  std::vector<std::vector<int>> direct_tap_tids_;
   size_t direct_live_bytes_ = 0;
   size_t direct_peak_bytes_ = 0;
 };

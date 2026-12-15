@@ -713,6 +713,174 @@ void refused() {
   }
 }
 
+// Layer-major lookahead & HC_SCATTER fusion parity (layer_major_lookahead):
+//   - Intra-span HC_SCATTER(attn) -> HC_MIX(ffn): same_span lookahead on every sub-pass (both rows_active=false/true).
+//   - Cross-span HC_SCATTER(ffn) -> PleBlock / HC_MIX(attn): hc_scatter lookahead when !rows_active and fused; blocked
+//     when rows_active=true (Class 5 x_cur may rebind/release at end_step) or unfused.
+//   - Cross-span HC_SCATTER(ffn) -> output_hc (HC_COLLAPSE):
+//       * when head span skips collapse before the last sub-pass (no post-norm tap): never defers on j < subs - 1
+//         (even when an MTP context follows the head and reads hc_wide), defers on j == subs - 1;
+//       * when a post-norm tap keeps collapse active on every sub-pass: defers on every sub-pass.
+//   - Tap flush (DSpark FLYX_TAP_HC_MEAN after HC_SCATTER): next node is the tap itself (never skips past it to PLE).
+//   - Non-scatter node at span end (MoE): never exposes cross-span lookahead (L.scratch/moe_sc do not survive sub-passes).
+//   - Free HC_SCATTER outside any span: carries into fused consumer iff !rows_active.
+void layer_major_hc_scatter_lookahead() {
+  // 1. Tree route: 3 layers with PLE on layer 1, no taps, plus optional MTP context after head.
+  for (bool has_mtp_ctx : {false, true}) {
+    Program p;
+    const int embed_b = p.free_block(), expand_b = p.free_block();
+    std::vector<int> ple_b(3, -1), hca_b, attn_b, sca_b, hcf_b, ffn_b, scf_b;
+    for (int l = 0; l < 3; ++l) {
+      if (l == 1) ple_b[size_t(l)] = p.block(LayerPart::lead);
+      hca_b.push_back(p.block(LayerPart::hc_mix));
+      attn_b.push_back(p.block(LayerPart::mixer));
+      sca_b.push_back(p.free_block());
+      hcf_b.push_back(p.block(LayerPart::hc_mix));
+      ffn_b.push_back(p.block(LayerPart::ffn));
+      scf_b.push_back(p.free_block());
+    }
+    const int collapse_b = p.free_block(), head_b = p.free_block(), mtp_b = p.free_block();
+    p.node(NodeKind::embed, embed_b);
+    p.node(NodeKind::hc_expand, expand_b);
+    size_t ple1 = kNoNode;
+    std::vector<size_t> hca, sca, hcf, ffn, scf;
+    for (int l = 0; l < 3; ++l) {
+      if (l == 1) ple1 = p.run(ple_b[size_t(l)]);
+      hca.push_back(p.run(hca_b[size_t(l)]));
+      p.run(attn_b[size_t(l)]);
+      sca.push_back(p.node(NodeKind::scatter, sca_b[size_t(l)]));
+      hcf.push_back(p.run(hcf_b[size_t(l)]));
+      ffn.push_back(p.run(ffn_b[size_t(l)]));
+      scf.push_back(p.node(NodeKind::scatter, scf_b[size_t(l)]));
+    }
+    const size_t collapse = p.node(NodeKind::head_lead, collapse_b);
+    const size_t head = p.node(NodeKind::head, head_b);
+    const size_t mtp_ctx = has_mtp_ctx ? p.node(NodeKind::drafter_context, mtp_b) : kNoNode;
+    (void)mtp_ctx;
+
+    const WeightLayers wl = block_weight_layers(p.blocks);
+    const StepPlan plan = plan_steps(p.nodes, wl);
+    check(plan.error.empty(), "lm lookahead tree: valid step plan");
+    const size_t n = p.nodes.size();
+    auto is_consumer = [&](size_t k, bool fused) {
+      if (!fused || k >= n) return false;
+      if (k == ple1 || k == collapse) return true;
+      for (int l = 0; l < 3; ++l)
+        if (k == hca[size_t(l)] || k == hcf[size_t(l)]) return true;
+      return false;
+    };
+    const int subs = 3;
+    for (int j = 0; j < subs; ++j) {
+      // Head span has only COLLAPSE + last-row HeadBlock => skipped on j < subs - 1.
+      auto runs = [&](size_t k) { return !((k == collapse || k == head) && j + 1 != subs); };
+
+      // Intra-span HC_SCATTER(attn) -> HC_MIX(ffn): same_span regardless of rows_active.
+      for (bool rows_active : {false, true}) {
+        const auto la = layer_major_lookahead(sca[0], n, plan.span_of, true, rows_active, true, runs,
+                                              [&](size_t k) { return is_consumer(k, true); });
+        check(la.kind == LayerMajorLookaheadKind::same_span && la.next_node == hcf[0],
+              "lm lookahead: intra-span HC_SCATTER(attn) -> HC_MIX(ffn)");
+      }
+
+      // Cross-span HC_SCATTER(ffn, L0) -> PleBlock(L1): hc_scatter iff !rows_active && fused.
+      {
+        const auto la_ok = layer_major_lookahead(scf[0], n, plan.span_of, true, false, true, runs,
+                                                 [&](size_t k) { return is_consumer(k, true); });
+        check(la_ok.kind == LayerMajorLookaheadKind::hc_scatter && la_ok.next_node == ple1,
+              "lm lookahead: cross-span HC_SCATTER(ffn) -> PleBlock");
+        const auto la_rows = layer_major_lookahead(scf[0], n, plan.span_of, true, true, true, runs,
+                                                   [&](size_t k) { return is_consumer(k, true); });
+        check(la_rows.kind == LayerMajorLookaheadKind::none,
+              "lm lookahead: rows_active blocks cross-span HC_SCATTER -> PleBlock");
+        const auto la_unfused = layer_major_lookahead(scf[0], n, plan.span_of, true, false, true, runs,
+                                                      [&](size_t k) { return is_consumer(k, false); });
+        check(la_unfused.kind == LayerMajorLookaheadKind::none,
+              "lm lookahead: fusion=0 blocks cross-span HC_SCATTER -> PleBlock");
+      }
+
+      // Cross-span HC_SCATTER(ffn, L1) -> HC_MIX(attn, L2).
+      {
+        const auto la_ok = layer_major_lookahead(scf[1], n, plan.span_of, true, false, true, runs,
+                                                 [&](size_t k) { return is_consumer(k, true); });
+        check(la_ok.kind == LayerMajorLookaheadKind::hc_scatter && la_ok.next_node == hca[2],
+              "lm lookahead: cross-span HC_SCATTER(ffn) -> next layer HC_MIX(attn)");
+      }
+
+      // Cross-span HC_SCATTER(ffn, L2) -> output_hc (HC_COLLAPSE): only on last sub-pass when collapse is skipped.
+      {
+        const auto la = layer_major_lookahead(scf[2], n, plan.span_of, true, false, true, runs,
+                                              [&](size_t k) { return is_consumer(k, true); });
+        if (j + 1 == subs) {
+          check(la.kind == LayerMajorLookaheadKind::hc_scatter && la.next_node == collapse,
+                "lm lookahead: last sub-pass fuses final HC_SCATTER -> HC_COLLAPSE");
+        } else {
+          check(la.kind == LayerMajorLookaheadKind::none,
+                "lm lookahead: earlier sub-pass never defers into skipped HC_COLLAPSE (even with MTP context)");
+        }
+      }
+
+      // Non-scatter FFN at span end (if scatter were absent) must not leak lookahead across spans.
+      {
+        auto runs_no_scf0 = [&](size_t k) { return k != scf[0] && runs(k); };
+        const auto la = layer_major_lookahead(ffn[0], n, plan.span_of, true, false, false, runs_no_scf0,
+                                              [&](size_t k) { return is_consumer(k, true); });
+        check(la.kind == LayerMajorLookaheadKind::none,
+              "lm lookahead: non-scatter node never exposes cross-span lookahead");
+      }
+    }
+  }
+
+  // 2. Tapped HC model (DSpark FLYX_TAP_HC_MEAN after HC_SCATTER, plus post-norm tap keeping collapse on all slices).
+  {
+    const Qwen4exp q = qwen4exp(2);
+    const WeightLayers wl = block_weight_layers(q.p.blocks);
+    const StepPlan plan = plan_steps(q.p.nodes, wl);
+    check(plan.error.empty(), "lm lookahead tapped: valid step plan");
+    const size_t n = q.p.nodes.size();
+    auto is_consumer = [&](size_t k) {
+      if (k == q.collapse) return true;
+      for (int l = 0; l < 2; ++l)
+        if (k == q.ple[size_t(l)] || k == q.hc_attn[size_t(l)] || k == q.hc_ffn[size_t(l)]) return true;
+      return false;
+    };
+    const int subs = 3;
+    for (int j = 0; j < subs; ++j) {
+      // Head span has COLLAPSE + normed_tap + head => collapse runs on every sub-pass, only head skips before last.
+      auto runs = [&](size_t k) { return !(k == q.head && j + 1 != subs); };
+      // Layer 0 HC_SCATTER(ffn) is followed by a visit tap inside layer 0's span: lookahead stops at the tap,
+      // never skipping past it to layer 1's PLE!
+      const auto la_tap = layer_major_lookahead(q.scatter_f[0], n, plan.span_of, true, false, true, runs, is_consumer);
+      check(la_tap.kind == LayerMajorLookaheadKind::same_span && la_tap.next_node == q.scatter_f[0] + 1 &&
+                q.p.nodes[la_tap.next_node].kind == NodeKind::tap,
+            "lm lookahead tapped: HC_SCATTER stops at FLYX_NODE_TAP, never skipping past it to PLE");
+      // Without the trailing visit tap after layer 1, HC_SCATTER(ffn, L1) fuses into COLLAPSE on ALL sub-passes.
+      auto runs_no_l1_tap = [&](size_t k) {
+        return !(k > q.scatter_f[1] && k < q.collapse) && runs(k);
+      };
+      const auto la_col =
+          layer_major_lookahead(q.scatter_f[1], n, plan.span_of, true, false, true, runs_no_l1_tap, is_consumer);
+      check(la_col.kind == LayerMajorLookaheadKind::hc_scatter && la_col.next_node == q.collapse,
+            "lm lookahead tapped: post-norm tap keeps COLLAPSE active so every sub-pass fuses final HC_SCATTER");
+    }
+  }
+
+  // 3. Free HC_SCATTER outside any span (allow_same_span=false): carries into fused consumer iff !rows_active.
+  {
+    const std::vector<int> span_of = {-1, 0, 0};  // node 0 free HC_SCATTER, node 1 PLE in span 0
+    auto runs = [](size_t) { return true; };
+    auto takes = [](size_t k) { return k == 1; };
+    const auto la_ok = layer_major_lookahead(0, 3, span_of, false, false, true, runs, takes);
+    check(la_ok.kind == LayerMajorLookaheadKind::hc_scatter && la_ok.next_node == 1,
+          "lm lookahead free: free HC_SCATTER carries into next span consumer when !rows_active");
+    const auto la_rows = layer_major_lookahead(0, 3, span_of, false, true, true, runs, takes);
+    check(la_rows.kind == LayerMajorLookaheadKind::none,
+          "lm lookahead free: rows_active blocks free HC_SCATTER carry");
+    const auto la_tap = layer_major_lookahead(0, 3, span_of, false, false, true, runs, [](size_t) { return false; });
+    check(la_tap.kind == LayerMajorLookaheadKind::none,
+          "lm lookahead free: free HC_SCATTER does not carry into non-consumer");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -729,5 +897,6 @@ int main() {
   weight_layer_rules();
   tails();
   refused();
+  layer_major_hc_scatter_lookahead();
   return flyx::test::finish("step_spans_test");
 }

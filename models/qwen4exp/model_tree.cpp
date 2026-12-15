@@ -181,6 +181,7 @@ op_sizing::GenericWorkspaceDims workspace_dims(const Needs& n) {
   g.head_dim = n.head_dim;
   g.qsa_n_heads = n.qsa_n_heads;
   g.qsa_head_dim = n.qsa_head_dim;
+  g.index_proj = n.index_proj;
   g.gdn_nk = n.gdn_nk;
   g.gdn_nv = n.gdn_nv;
   g.gdn_dk = n.gdn_dk;
@@ -189,6 +190,8 @@ op_sizing::GenericWorkspaceDims workspace_dims(const Needs& n) {
   g.need_glu = n.glu;
   g.has_global_attn = n.global_attn;
   g.hc_streams = n.hc ? n.streams : 0;
+  g.ple_embed = n.ple_embed;
+  g.ple_input = n.ple_input;
   return g;
 }
 
@@ -197,27 +200,43 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
   op.name = name;
   if (rows <= 0 || n.hidden <= 0) return op;
   const uint64_t r = u(rows);
-  const auto g = workspace_dims(n);
+  auto g = workspace_dims(n);
+  g.moe_experts = n.moe_experts;
+  g.moe_topk = n.moe_topk;
+  g.moe_inter = n.moe_inter;
   auto add = [&](const char* what, uint64_t b) {
     if (b == 0) return;
     op.items.push_back({what, b});
     op.bytes += b;
   };
-  add("scratch and slots p/a/b (op_sizing::generic_workspace_bytes)",
-      op_sizing::generic_workspace_bytes(rows, g, prefill));
-  add("PLE embedded rows", a256(r * u(n.ple_embed) * sizeof(float)));
-  add("PLE input rows", a256(r * u(n.ple_input) * sizeof(float)));
-  add("index projection", a256(r * u(n.index_proj) * sizeof(float)));
+  // The generic carve's pieces (op_sizing::generic_workspace_parts), the experts' execution buffers by this model's
+  // estimates (moe_task_room as moe_pairs_and_tasks_bytes, moe_stage_size as moe_stage_bytes): in a prefill pass they
+  // overlay slots p, a and b, h apart (the backend's generic carve).  Beside the overlay PLE rows share slot a,
+  // index_proj sits in slot a right after R * act, and hc_norm sits after non-GDN slot a (overlaying GDN/attention);
+  // without the overlay index_proj stays in the prefix (and a round holds PLE rows in the prefix and hc_norm in its
+  // HC carry).
+  op_sizing::GenericWorkspaceParts parts = op_sizing::generic_workspace_parts(rows, g, prefill);
   if (n.moe_experts > 0) {
     const uint64_t tk = u(n.moe_topk);
-    add("post_raw", a256(r * u(n.hidden) * sizeof(float)));
-    add("MoE indices", a256(r * tk * sizeof(int32_t)));
-    add("MoE weights", a256(r * tk * sizeof(float)));
-    add("MoE gate|up or down", a256(r * tk * std::max<uint64_t>(2 * u(n.moe_inter), u(n.hidden)) * sizeof(float)));
-    add("MoE activations", a256(r * tk * u(n.moe_inter) * sizeof(float)));
-    add("MoE pairs and tasks (moe_task_room estimate)", op_sizing::moe_pairs_and_tasks_bytes(rows, n.moe_topk));
-    add("MoE input stage (moe_stage_size estimate)",
-        a256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype)));
+    parts.moe_exec =
+        a256(r * tk * std::max<uint64_t>(2 * u(n.moe_inter), u(n.hidden)) * sizeof(float)) +  // gate|up or down
+        a256(r * tk * u(n.moe_inter) * sizeof(float)) +                                       // activations
+        op_sizing::moe_pairs_and_tasks_bytes(rows, n.moe_topk) +
+        a256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype));
+  }
+  add(prefill ? (parts.overlay ? "GEMM scratch and adapters (op_sizing::generic_workspace_parts)"
+                               : "GEMM scratch, adapters and index projection (op_sizing::generic_workspace_parts)")
+              : "GEMM scratch, adapters, index projection and PLE rows (op_sizing::generic_workspace_parts)",
+      parts.prefix);
+  add("post_raw, MoE indices and weights", parts.moe_kept);
+  add("h (apart from slot b beside the MoE overlay)", parts.h);
+  if (parts.overlay) {
+    add("MoE gate|up, activations, pairs, tasks and input stage over slots p/a/b (PLE and index_proj in a, HC norm "
+        "overlaid)",
+        std::max(parts.moe_exec, parts.slots));
+  } else {
+    add("MoE gate|up, activations, pairs, tasks and input stage (estimates)", parts.moe_exec);
+    add(prefill ? "slots p/a/b (PLE rows in a, HC norm in b)" : "slots p/a/b", parts.slots);
   }
   return op;
 }
@@ -914,8 +933,11 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   }
 
   if (trunk.hc) {
-    const uint64_t r_wide = u(pass), r_norm = u(slice), wide = u(trunk.streams) * u(trunk.hidden);
-    out.hc_pass_carry_bytes = a256(r_wide * wide * sizeof(float)) + a256(r_norm * wide * sizeof(float)) +
+    // A round's hc_norm sits in its session arena beside hc_wide (alloc_rows); a pass's in each step's generic
+    // workspace (slot b), written and read within one HC block, PLE gate or MTP context, so no carry of the pass.
+    const uint64_t r_wide = u(pass), wide = u(trunk.streams) * u(trunk.hidden);
+    out.hc_pass_carry_bytes = a256(r_wide * wide * sizeof(float)) +
+                              (decode ? a256(u(slice) * wide * sizeof(float)) : 0) +
                               a256(r_wide * u(trunk.streams) * sizeof(float));
   }
   out.estimates = {
@@ -926,7 +948,8 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
       "workspace: HC expand in the embedding step, output_hc collapse in the head step, PLE in its layer's step (the "
       "CUDA backend runs each in that step, regions/step_spans.h). The backend also quotes its actual carve for "
       "forced split attention, Q8 staging introduced at load and decode-once staging via prefill_workspace_minimum",
-      "hc_pass_carry_bytes: hc_wide + hc_norm + hc_inject sized for the pass's (decode: the round's) rows"};
+      "hc_pass_carry_bytes: hc_wide + hc_inject sized for the pass's (decode: the round's) rows, and a round's hc_norm "
+      "(a pass's lives in its steps' generic workspace)"};
 
   if (!reason.empty()) {
     out.kv_home.assign(trunk.layers.size(), Qwen4KvHome::none);
@@ -1170,7 +1193,7 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
     refuse("fixed objects: PLE table count or bytes differ from the description");
   if (t.ple_table >= 0) {
     if (!f.ple_placement || *f.ple_placement == FLYX_PLE_AUTO) {
-      need("ple_placement: the PLE table's resolved placement (gpu, host, disk or hybrid)");
+      need("ple_placement: the PLE table's resolved placement (gpu, host or disk)");
     } else {
       const int p = *f.ple_placement;
       if (p == FLYX_PLE_GPU) out.fixed_device_bytes += table_bytes;
@@ -1178,9 +1201,9 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
       add("PLE table", p == FLYX_PLE_GPU ? table_bytes : out.ple_table_host_bytes, true,
           p == FLYX_PLE_GPU    ? "the device, in the load's fixed store: the plan adds it as fixed bytes"
           : p == FLYX_PLE_HOST ? "host memory (the whole table)"
-          : p == FLYX_PLE_HYBRID
-              ? "host memory (the hot row cache); the rest read from the file"
-              : "none: read from the file (disk)");
+          : out.ple_table_host_bytes > 0
+              ? "host memory (the hot row cache); the rest read from the file (disk)"
+              : "none: read from the file (disk, no row cache)");
       if (p != FLYX_PLE_GPU)
         add("PLE staging buffers", 0, false, "flyx_seq_size.unpaged_device and .host (the store's stages)");
     }
@@ -1221,7 +1244,8 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
     refuse(std::to_string(man.fixed_objects.size()) + " fixed objects, " + std::to_string(expected) +
            " expected (unpaged states, hosted K/V planes and model stores)");
   if (t.hc)
-    add("HC carry (hc_wide, hc_norm, hc_inject)", q.hc_pass_carry_bytes, true,
+    add(decode ? "HC carry (hc_wide, hc_norm, hc_inject)" : "HC carry (hc_wide, hc_inject)", q.hc_pass_carry_bytes,
+        true,
         "flyx_seq_size.unpaged_device (the session arena; estimate)");
   for (const auto& o : man.objects)
     if (o.kind == ObjectKind::graph) refuse(o.name + ": a graph object beside unpaged_device's graph room (twice)");

@@ -1208,9 +1208,6 @@ struct MRoPE {
   __host__ __device__ bool active() const { return sec[0] > 0 || sec[1] > 0 || sec[2] > 0; }
 };
 
-// Heuristic rows per double-buffered PLE staging slot: covers typical decode/speculative rounds in one
-// stage while amortizing prefill D2H/disk/H2D overhead without inflating per-session pinned staging RAM.
-constexpr int kPleStage = 64;
 struct PleWindow {
   float *win, *replay;
   size_t w_stride, r_stride;
@@ -1228,7 +1225,7 @@ void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* 
 // kQsaSelectSplitMin groups).  A QSA cache (QsaCache) prepares and attends kQsaCacheTile rows of a tile at a time: its
 // misses and the session's spill cells hold that many rows' groups.
 constexpr int kIndexTile = 64;
-constexpr int kIndexTileMax = 128;
+constexpr int kIndexTileMax = 512;
 constexpr int kQsaCacheTile = 8;
 constexpr int kQsaDecodeSplits = 32;
 constexpr int kQsaSelectChunks = 32;
@@ -1400,7 +1397,14 @@ void qsa_stage_decode(const QsaCache& c, const KvRef& dst, const void* src_k, co
 void qsa_write_index(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p,
                      const TreeRows* tree, cudaStream_t st);
 // Stage 2: score materialized `cache.groups` (and tree-crossing groups from `cache.raw`) for rows [first, first + n)
-// and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order.
+// and select top-`index.keep` groups into `selected[n, index.keep]` in ascending logical group order: the scores
+// (qsa_score_groups: `scores[n, score_stride]`, a row's groups 0 .. its count - 1), then the select
+// (qsa_select_groups, past kQsaSelectSplitMin groups in chunks where `select_scratch` takes them).
+void qsa_score_groups(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
+                      int score_stride, const DevParams* p, const TreeRows* tree, cudaStream_t st,
+                      bool prefill_tc = false);
+void qsa_select_groups(SparseIndex index, const float* scores, int score_stride, int* selected, int first, int n,
+                       const DevParams* p, const TreeRows* tree, cudaStream_t st, void* select_scratch = nullptr);
 void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache, int first, int n, float* scores,
                           int score_stride, int* selected, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                           bool prefill_tc = false, void* select_scratch = nullptr);
@@ -1413,12 +1417,19 @@ void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache
 // positions sink <= p < q - exact_win.window read store-rounded values from group_to_slot/far (or on-the-fly fallback).
 // Which cells hold a position changes no bit of the output.  `part` (float32 split-K partials, `max_splits` at most)
 // takes the decode / narrow kernel's splits for FLYX_MAX_ROWS rows; prefill_tc: the wide prompt pass's tensor-core
-// kernel (no tree).
+// kernel (no tree).  decode_tc_parts: the decode / narrow kernel on the tensor cores (KernelOptions::rows_mma) where
+// qsa_decode_tc_parts takes the shape and exact_win.host_store is 0 (a rounded host store keeps the float32 kernel at
+// every row count, its on-the-fly rounding the float32 kernel's alone), q and p in that many binary16 parts:
+// 0 the float32 kernel, -1 the default (three parts, 33-bit precision), 1 to 3 that many (rows_attention_parts).
 void qsa_selected_attention(SparseIndex index, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
                             const float* gate, int gate_stride, float* out, int first, int n, const DevParams* p,
                             const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
                             bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
-                            QsaExactWindow exact_win = {});
+                            QsaExactWindow exact_win = {}, int decode_tc_parts = 0);
+// The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
+// qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
+// head, head dims other than 128 and 256).
+int qsa_decode_tc_parts(int decode_tc_parts, int nh, int nkv, int hd);
 // Stages 1-3 in tiles of `tile` rows.  With `cache` (a QSA layer's K/V in host memory): `kv` is the cache's cells,
 // each tile's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time, its groups found through cache->map
 // and cache->spill.
@@ -1426,7 +1437,7 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                        int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
-                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr);
+                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr, int decode_tc_parts = 0);
 // Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
@@ -1666,9 +1677,11 @@ void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps
                 int streams, int hidden, cudaStream_t st);
 // Optional HC scatter (wide += (2 / (1 + exp(-inject / streams))) * x_scat; wide_copy if non-null) fused with
 // per-stream RMSNorm -> hc_norm [rows, streams * hidden], optionally staging into L.scratch (stage, q8) beside it.
+// hc_norm may be null where stage is set (the staged rows alone).  inv_rms_out (or null): each (row, stream)'s
+// 1 / rms [rows][streams], from which gemm_q8_0_tma_hc_mix recomputes hc_norm's values bit for bit.
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
                         float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
-                        bool stage = false, bool q8 = false);
+                        bool stage = false, bool q8 = false, float* inv_rms_out = nullptr);
 // Fused Q8_0 HC down-projection + scaled SiLU(v / streams) + optional inject projection (stacked Q8_0, separate
 // Q8_0, or BF16 reading float32 hc_norm) for 1..16 rows (W = streams * hidden multiple of 32).  Reads pre-staged
 // Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).
@@ -1720,8 +1733,10 @@ struct GdnBufs {
   float* qn = nullptr;     // external normalized-q scratch for rounds (never replayed); null = in-slot (prefill)
   __host__ __device__ size_t o_v() const {
     if (slot_stride) return size_t(rows_cap) * d.C();
+    // gdn_chunk stores T and A as bf16 (2 * kChunk^2 * sizeof(bf16) = kChunk^2 floats) plus fp32 gam and beta
+    // (2 * kChunk floats): 1088 floats per (chunk, head), 16-byte aligned.
     const size_t max_chunks = size_t(rows_cap + 2 * kGdnChunkSize - 2) / kGdnChunkSize;
-    return max_chunks * size_t(d.nv) * (2 * kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize);
+    return max_chunks * size_t(d.nv) * (kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize);
   }
   __host__ __device__ size_t o_qn() const { return o_v() + size_t(rows_cap) * d.nv * d.dv; }
   __host__ __device__ size_t o_kn() const {
@@ -1760,6 +1775,17 @@ void gdn_prep(GdnBufs bufs, int bufs_sel, const float* b, const float* a, int ld
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);
 void gdn_prep(GdnBufs bufs, int bufs_sel, const bf16* b, const bf16* a, int ld_ba, const float* A_log,
               const float* dt_bias, const DevParams* P, int rows, cudaStream_t st, int sku = -1);  // bf16 rows (gdn_conv's)
+// gdn_conv then gdn_prep in one kernel for a prefill pass (bufs.slot_stride 0, dk <= 128, ck <= 8; else false and
+// nothing launched): the bits of the two, without the raw q and k rows in memory.  r_step: rows a block takes (0 =
+// the launcher's choice; any value gives the same bits).
+bool gdn_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel = -1, int snap_row = -1, int r_step = 0);
+bool gdn_conv_prep(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel = -1, int snap_row = -1, int r_step = 0);
 // Recurrence over rows.  S: [4][nv][dv][dk].  Reads slot in_sel, writes slot out_sel (skip if < 0).
 // out [rows, nv*dv] may be null (fold).  rows = rows_dev ? *rows_dev + 1 : rows.
 // skip: a SkipWhen (true = kSkipIfNoop).
@@ -2246,9 +2272,20 @@ void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint
 bool gemm_q8_0_tma_supported();
 // y [M][ldy] (=|+=) A W^T: A the rows in 8 bits (codes [M][K], float32 scales [M][K/32]), W Q8_0 (codes [N][K],
 // binary16 scales [N][K/32]); K added up in `runs` runs of whole 256-value windows (gemm_blocks_q8_runs), the bits of
-// k_gemm_blocks_q8<FQ8_0> in every configuration.  false (nothing launched): the shapes or pointers do not fit it.
+// k_gemm_blocks_q8<FQ8_0> in every configuration.  tile: 0 its wave estimate's tile, 64 or 128 that tile (tests and
+// benchmarks; the same bits).  false (nothing launched): the shapes or pointers do not fit it.
 bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
-                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st);
+                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st, int tile = 0);
+// A Hyper-Connection block's up projection fused with its stream mix (FLYX_HC_MIX, FLYX_HC_COLLAPSE) for prefill
+// passes: x [M][H] = (sum over c ascending of norm[r][c][i] / (1 + exp(-gain[r][c][i]))) / streams, gain the column
+// c H + i of A W^T as gemm_q8_0_tma computes it at the same runs (W Q8_0 [streams H][K]) and norm, the row's
+// normalized stream, either hc_norm [M][streams][H] (inv_rms null) or computed as hc_scatter_rmsnorm rounds it from
+// wide [M][streams][H], norm_w [streams][H], norm_offset and inv_rms [M][streams] (its inv_rms_out): the bits of
+// gemm_q8_0_tma into [M][streams H] then hc_rows, without the gains' round trip.  false (nothing launched): the
+// shapes or pointers do not fit it.
+bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
+                          const float* wide, const float* norm_w, float norm_offset, const float* inv_rms,
+                          const float* hc_norm, float* x, int M, int streams, int H, int K, int runs, cudaStream_t st);
 
 // ---- Device-side intra-round confidence stopping (CUDA conditional graphs) ----
 struct DevStopState {
@@ -2256,8 +2293,11 @@ struct DevStopState {
   int32_t decision;
   int32_t verify_bucket;
 };
+// h[j]: verify branch j's conditional (0: none).  tail[j]: the same branch's second part where the round's target pass
+// runs in two parts (adaptive_graph.cpp: around a PLE block whose rows are read between them), set with h[j].
 struct StopCondHandles {
   unsigned long long h[FLYX_MAX_STOP_BUCKETS];
+  unsigned long long tail[FLYX_MAX_STOP_BUCKETS];
 };
 void stop_decide_step(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
                       int bucket, int cur_w, unsigned long long h_next_draft, StopCondHandles h_ver,

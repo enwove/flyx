@@ -24,6 +24,7 @@ HostTransferEngine::HostTransferEngine(BytesCallback on_pinned_bytes, bool use_w
 }
 
 HostTransferEngine::~HostTransferEngine() {
+  release_d2h_ring();
   stop_workers();
   release_wb_bounce();
   release_pass_stage_ring();
@@ -540,6 +541,334 @@ void HostTransferEngine::release_transient_bounces() noexcept {
     (void)cudaFreeHost(d2h_cached_bounce_);
     d2h_cached_bounce_ = nullptr;
     d2h_cached_bounce_bytes_ = 0;
+    account_pinned(-int64_t(freed));
+  }
+}
+
+void HostTransferEngine::d2h_ring_worker_loop() {
+  try {
+    CK(cudaSetDevice(d2h_ring_device_));
+  } catch (...) {
+    std::function<void(std::exception_ptr)> err_cb;
+    std::exception_ptr ep = std::current_exception();
+    {
+      std::lock_guard<std::mutex> lk(d2h_ring_mu_);
+      if (!d2h_ring_err_) d2h_ring_err_ = ep;
+      d2h_ring_pending_jobs_.clear();
+      d2h_ring_outstanding_ = 0;
+      d2h_ring_outstanding_atomic_.store(0, std::memory_order_release);
+      err_cb = d2h_ring_on_error_;
+    }
+    d2h_ring_done_cv_.notify_all();
+    if (err_cb) err_cb(ep);
+    return;
+  }
+
+  struct PendingJob {
+    uint64_t jid = 0;
+    PageableD2hJob job;
+    size_t offset = 0;
+  };
+  struct JobDoneInfo {
+    int object_id = -1;
+    size_t bytes = 0;
+    std::function<void(int, size_t)> on_job_host_done;
+  };
+  struct SlotSlice {
+    uint64_t jid = 0;
+    const uint8_t* dev_src = nullptr;
+    uint8_t* pageable_dst = nullptr;
+    size_t slot_off = 0;
+    size_t bytes = 0;
+    bool job_last = false;
+    bool seg_last = false;
+    size_t seg_idx = 0;
+    cudaEvent_t seg_d2h_event = nullptr;
+    std::function<void(size_t)> on_seg_d2h_recorded;
+  };
+  struct SlotState {
+    bool busy = false;
+    bool d2h_done = false;
+    std::vector<SlotSlice> slices;
+  };
+
+  uint64_t next_jid = 1;
+  std::deque<PendingJob> queue;
+  std::unordered_map<uint64_t, JobDoneInfo> done_map;
+  SlotState slots[kD2hRingSlots];
+  int issue_slot = 0;
+  int drain_slot = 0;
+  size_t inflight_slots = 0;
+
+  auto complete_job = [&](uint64_t jid) {
+    const auto it = done_map.find(jid);
+    if (it == done_map.end()) return;
+    JobDoneInfo info = std::move(it->second);
+    done_map.erase(it);
+    if (info.on_job_host_done) info.on_job_host_done(info.object_id, info.bytes);
+    {
+      std::lock_guard<std::mutex> lk(d2h_ring_mu_);
+      if (d2h_ring_outstanding_ > 0) --d2h_ring_outstanding_;
+      d2h_ring_outstanding_atomic_.store(d2h_ring_outstanding_, std::memory_order_release);
+      if (d2h_ring_outstanding_ == 0) d2h_ring_done_cv_.notify_all();
+    }
+  };
+
+  for (;;) {
+    // 1. Absorb newly queued jobs (block only when completely idle).
+    {
+      std::unique_lock<std::mutex> lk(d2h_ring_mu_);
+      if (inflight_slots == 0 && queue.empty() && d2h_ring_pending_jobs_.empty()) {
+        d2h_ring_cv_.wait(lk, [this] { return d2h_ring_stop_ || !d2h_ring_pending_jobs_.empty(); });
+        if (d2h_ring_stop_ && d2h_ring_pending_jobs_.empty()) return;
+      }
+      while (!d2h_ring_pending_jobs_.empty()) {
+        PageableD2hJob job = std::move(d2h_ring_pending_jobs_.front());
+        d2h_ring_pending_jobs_.pop_front();
+        const uint64_t jid = next_jid++;
+        done_map.emplace(jid, JobDoneInfo{job.object_id, job.bytes, std::move(job.on_job_host_done)});
+        queue.push_back(PendingJob{jid, std::move(job), 0});
+      }
+    }
+
+    try {
+      // Handle leading zero-byte jobs immediately.
+      while (!queue.empty() && queue.front().job.bytes == 0) {
+        PendingJob pj = std::move(queue.front());
+        queue.pop_front();
+        if (pj.job.seg_last && pj.job.seg_d2h_event) {
+          CK(cudaEventRecord(pj.job.seg_d2h_event, d2h_ring_stream_));
+          if (pj.job.on_seg_d2h_recorded) pj.job.on_seg_d2h_recorded(pj.job.seg_idx);
+        }
+        complete_job(pj.jid);
+      }
+
+      // 2. Pack multiple small experts into each full 16 MiB ring slot and coalesce contiguous VRAM D2H runs
+      //    so WDDM sees ~16 MiB PCIe Gen5 bursts with 1 event per 16 MiB slot instead of 1 per 1.69 MiB expert.
+      while (!queue.empty() && !slots[issue_slot].busy) {
+        SlotState& st = slots[issue_slot];
+        st.slices.clear();
+        size_t used = 0;
+        while (!queue.empty() && used < kD2hRingChunkBytes) {
+          PendingJob& front = queue.front();
+          if (front.job.bytes == 0) {
+            if (!st.slices.empty()) break;
+            PendingJob pj = std::move(front);
+            queue.pop_front();
+            if (pj.job.seg_last && pj.job.seg_d2h_event) {
+              CK(cudaEventRecord(pj.job.seg_d2h_event, d2h_ring_stream_));
+              if (pj.job.on_seg_d2h_recorded) pj.job.on_seg_d2h_recorded(pj.job.seg_idx);
+            }
+            complete_job(pj.jid);
+            continue;
+          }
+          const size_t rem = front.job.bytes - front.offset;
+          const size_t take = std::min(rem, kD2hRingChunkBytes - used);
+          const bool is_last = (front.offset + take >= front.job.bytes);
+          SlotSlice sl;
+          sl.jid = front.jid;
+          sl.dev_src = front.job.dev_src + front.offset;
+          sl.pageable_dst = front.job.pageable_dst + front.offset;
+          sl.slot_off = used;
+          sl.bytes = take;
+          sl.job_last = is_last;
+          if (is_last && front.job.seg_last) {
+            sl.seg_last = true;
+            sl.seg_idx = front.job.seg_idx;
+            sl.seg_d2h_event = front.job.seg_d2h_event;
+            sl.on_seg_d2h_recorded = std::move(front.job.on_seg_d2h_recorded);
+          }
+          st.slices.push_back(std::move(sl));
+          used += take;
+          front.offset += take;
+          if (is_last) queue.pop_front();
+        }
+        if (st.slices.empty()) break;
+
+        uint8_t* const sbuf = d2h_ring_buf_[issue_slot];
+        size_t i = 0;
+        while (i < st.slices.size()) {
+          const uint8_t* run_src = st.slices[i].dev_src;
+          const size_t run_off = st.slices[i].slot_off;
+          size_t run_bytes = st.slices[i].bytes;
+          size_t j = i + 1;
+          while (j < st.slices.size() && !st.slices[j - 1].seg_last && st.slices[j].dev_src == run_src + run_bytes &&
+                 st.slices[j].slot_off == run_off + run_bytes) {
+            run_bytes += st.slices[j].bytes;
+            ++j;
+          }
+          CK(cudaMemcpyAsync(sbuf + run_off, run_src, run_bytes, cudaMemcpyDeviceToHost, d2h_ring_stream_));
+          const SlotSlice& tail = st.slices[j - 1];
+          if (tail.seg_last && tail.seg_d2h_event) {
+            CK(cudaEventRecord(tail.seg_d2h_event, d2h_ring_stream_));
+            if (tail.on_seg_d2h_recorded) tail.on_seg_d2h_recorded(tail.seg_idx);
+          }
+          i = j;
+        }
+        CK(cudaEventRecord(d2h_ring_ev_[issue_slot], d2h_ring_stream_));
+        st.busy = true;
+        st.d2h_done = false;
+        ++inflight_slots;
+        issue_slot = (issue_slot + 1) % kD2hRingSlots;
+      }
+
+      // 3. Non-blocking poll of in-flight slots.
+      for (int s = 0; s < kD2hRingSlots; ++s) {
+        if (!slots[s].busy || slots[s].d2h_done) continue;
+        const cudaError_t q = cudaEventQuery(d2h_ring_ev_[s]);
+        if (q == cudaSuccess) {
+          slots[s].d2h_done = true;
+        } else if (q != cudaErrorNotReady) {
+          CK(q);
+        }
+      }
+
+      // 4. Drain the oldest ready slot into pageable RAM via direct 1-thread coalesced memcpy (zero worker-pool
+      //    contention with PLE disk readers or StepExecutor staging workers).
+      if (slots[drain_slot].busy && slots[drain_slot].d2h_done) {
+        SlotState& st = slots[drain_slot];
+        const uint8_t* const sbuf = d2h_ring_buf_[drain_slot];
+        size_t i = 0;
+        while (i < st.slices.size()) {
+          uint8_t* dst = st.slices[i].pageable_dst;
+          const size_t off = st.slices[i].slot_off;
+          size_t len = st.slices[i].bytes;
+          size_t j = i + 1;
+          while (j < st.slices.size() && st.slices[j].pageable_dst == dst + len &&
+                 st.slices[j].slot_off == off + len) {
+            len += st.slices[j].bytes;
+            ++j;
+          }
+          std::memcpy(dst, sbuf + off, len);
+          i = j;
+        }
+        for (const SlotSlice& sl : st.slices) {
+          if (sl.job_last) complete_job(sl.jid);
+        }
+        st.slices.clear();
+        st.busy = false;
+        st.d2h_done = false;
+        --inflight_slots;
+        drain_slot = (drain_slot + 1) % kD2hRingSlots;
+        continue;
+      }
+
+      // 5. Block on the oldest in-flight slot only when no slot is ready yet (typically once per batch).
+      if (slots[drain_slot].busy && !slots[drain_slot].d2h_done) {
+        CK(cudaEventSynchronize(d2h_ring_ev_[drain_slot]));
+        slots[drain_slot].d2h_done = true;
+      }
+    } catch (...) {
+      std::function<void(std::exception_ptr)> err_cb;
+      std::exception_ptr ep = std::current_exception();
+      (void)cudaStreamSynchronize(d2h_ring_stream_);
+      for (int s = 0; s < kD2hRingSlots; ++s) {
+        slots[s].slices.clear();
+        slots[s].busy = false;
+        slots[s].d2h_done = false;
+      }
+      inflight_slots = 0;
+      issue_slot = 0;
+      drain_slot = 0;
+      queue.clear();
+      done_map.clear();
+      {
+        std::lock_guard<std::mutex> lk(d2h_ring_mu_);
+        if (!d2h_ring_err_) d2h_ring_err_ = ep;
+        d2h_ring_pending_jobs_.clear();
+        d2h_ring_outstanding_ = 0;
+        d2h_ring_outstanding_atomic_.store(0, std::memory_order_release);
+        err_cb = d2h_ring_on_error_;
+      }
+      d2h_ring_done_cv_.notify_all();
+      if (err_cb) err_cb(ep);
+    }
+  }
+}
+
+void HostTransferEngine::submit_pageable_d2h_batch(int device, std::vector<PageableD2hJob> jobs,
+                                                   std::function<void(std::exception_ptr)> on_error) {
+  if (jobs.empty()) return;
+  {
+    std::lock_guard<std::mutex> lk(d2h_ring_mu_);
+    for (int s = 0; s < kD2hRingSlots; ++s) {
+      if (!d2h_ring_buf_[s]) {
+        // Cached pinned staging (cudaHostAllocDefault) — NEVER write-combined (CPU reads from this ring!).
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&d2h_ring_buf_[s]), kD2hRingChunkBytes, cudaHostAllocDefault));
+        d2h_ring_alloc_bytes_ += kD2hRingChunkBytes;
+        account_pinned(int64_t(kD2hRingChunkBytes));
+      }
+      if (!d2h_ring_ev_[s]) {
+        CK(cudaEventCreateWithFlags(&d2h_ring_ev_[s], cudaEventDisableTiming | cudaEventBlockingSync));
+      }
+    }
+    if (!d2h_ring_stream_) {
+      CK(cudaStreamCreateWithFlags(&d2h_ring_stream_, cudaStreamNonBlocking));
+    }
+    d2h_ring_device_ = device;
+    d2h_ring_on_error_ = std::move(on_error);
+    if (!d2h_ring_running_) {
+      d2h_ring_stop_ = false;
+      d2h_ring_err_ = nullptr;
+      d2h_ring_thread_ = std::thread([this] { d2h_ring_worker_loop(); });
+      d2h_ring_running_ = true;
+    }
+    const size_t n_added = jobs.size();
+    for (auto& job : jobs) d2h_ring_pending_jobs_.push_back(std::move(job));
+    d2h_ring_outstanding_ += n_added;
+    d2h_ring_outstanding_atomic_.store(d2h_ring_outstanding_, std::memory_order_release);
+  }
+  d2h_ring_cv_.notify_one();
+}
+
+void HostTransferEngine::drain_d2h_ring() {
+  std::exception_ptr err;
+  {
+    std::unique_lock<std::mutex> lk(d2h_ring_mu_);
+    d2h_ring_done_cv_.wait(lk, [this] { return d2h_ring_outstanding_ == 0; });
+    err = d2h_ring_err_;
+    d2h_ring_err_ = nullptr;
+  }
+  if (err) std::rethrow_exception(err);
+}
+
+void HostTransferEngine::release_d2h_ring() noexcept {
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lk(d2h_ring_mu_);
+    if (d2h_ring_running_) {
+      d2h_ring_stop_ = true;
+      to_join = std::move(d2h_ring_thread_);
+      d2h_ring_running_ = false;
+    }
+  }
+  d2h_ring_cv_.notify_all();
+  if (to_join.joinable()) to_join.join();
+  std::lock_guard<std::mutex> lk(d2h_ring_mu_);
+  d2h_ring_stop_ = false;
+  d2h_ring_pending_jobs_.clear();
+  d2h_ring_outstanding_ = 0;
+  d2h_ring_outstanding_atomic_.store(0, std::memory_order_release);
+  d2h_ring_err_ = nullptr;
+  d2h_ring_on_error_ = nullptr;
+  if (d2h_ring_stream_) {
+    (void)cudaStreamSynchronize(d2h_ring_stream_);
+    (void)cudaStreamDestroy(d2h_ring_stream_);
+    d2h_ring_stream_ = nullptr;
+  }
+  for (int s = 0; s < kD2hRingSlots; ++s) {
+    if (d2h_ring_ev_[s]) {
+      (void)cudaEventDestroy(d2h_ring_ev_[s]);
+      d2h_ring_ev_[s] = nullptr;
+    }
+    if (d2h_ring_buf_[s]) {
+      (void)cudaFreeHost(d2h_ring_buf_[s]);
+      d2h_ring_buf_[s] = nullptr;
+    }
+  }
+  if (d2h_ring_alloc_bytes_ > 0) {
+    const size_t freed = d2h_ring_alloc_bytes_;
+    d2h_ring_alloc_bytes_ = 0;
     account_pinned(-int64_t(freed));
   }
 }

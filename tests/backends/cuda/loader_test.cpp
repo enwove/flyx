@@ -29,6 +29,7 @@
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -36,6 +37,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
+#include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
@@ -947,73 +949,60 @@ int probe_retry_main() {
   return 0;
 }
 
-// A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
-// addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
-// mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
-// another slab's memory.
-void prefill_slab_zero_refused() {
+// PoolVmmBuf borrows granules from a single PagePool: shrinking returns excess granules to pool.free_bytes() without
+// cuMemRelease, growing within va_reserve_hint reuses them in place preserving existing contents, growing past
+// va_reserve_hint relocates cleanly, and release returns every granule to the pool.
+void pool_vmm_buf_lifecycle() {
   if (!vmm_supported()) {
-    std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
+    std::printf("  skip pool_vmm_buf_lifecycle: the driver maps no memory\n");
     return;
   }
-  constexpr size_t bytes = size_t(64) << 20;
-  constexpr int tries = 4;
-  flyx_bmodel m;
-  size_t before = 0, after = 0, total = 0;
-  CK(cudaDeviceSynchronize());
-  CK(cudaMemGetInfo(&before, &total));
-  for (int i = 0; i < tries; ++i) {
-    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
-    bool threw = false;
-    try {
-      prefill_vmm_alloc(&m, bytes, nullptr, 2 * bytes);
-    } catch (const std::exception&) {
-      threw = true;
-    }
-    require(threw && !m.prefill_va && !m.prefill_slab, "a slab whose zeroing is refused: the call throws, none kept");
-  }
-  prefill_zero_fault_for_test(0);
-  CK(cudaMemGetInfo(&after, &total));
-  // One slab's bytes of slack for other programs' allocations meanwhile; the leak was all four.
-  require(after + bytes >= before,
-          ("refused slabs give their device memory back (free before " + std::to_string(before >> 20) + " MiB, after " +
-           std::to_string(after >> 20) + " MiB, " + std::to_string(tries) + " slabs of " +
-           std::to_string(bytes >> 20) + " MiB)")
-              .c_str());
+  paged::PagePool pool(/*host=*/false, /*device=*/0);
+  const size_t gran = pool.granule();
+  require(gran > 0, "PagePool reports positive VMM granule");
+  {
+    paged::PoolVmmBuf buf;
+    buf.allocate(&pool, 2 * gran, /*check_wddm_room=*/true, 4 * gran);
+    void* const base = buf.data();
+    require(base != nullptr && buf.mapped_bytes() == 2 * gran && pool.lent_bytes() == 2 * gran &&
+                pool.free_bytes() == 0,
+            "PoolVmmBuf maps 2 granules from PagePool");
+    // Stamp first granule so in-place grow/shrink/relocate preserve live bytes.
+    std::vector<uint8_t> pat(4096, 0x5Au), got(4096, 0);
+    CK(cudaMemcpy(base, pat.data(), pat.size(), cudaMemcpyHostToDevice));
+    CK(cudaDeviceSynchronize());
 
-  // A slab widened (prefill_vmm_resize) whose new pieces' zeroing the device refuses: the slab as it was, the new
-  // pieces unmapped and released.  Before, they were the slab's before the zeroing, mapped past prefill_va_bytes,
-  // which prefill_vmm_free unmaps to: the next widening found them there (no throw), and the slab's free left them
-  // mapped.
-  flyx_bmodel wide;
-  CK(cudaDeviceSynchronize());
-  CK(cudaMemGetInfo(&before, &total));
-  require(prefill_vmm_alloc(&wide, bytes, nullptr, 4 * bytes) != nullptr, "a slab of 64 MiB, 256 reserved");
-  const size_t pieces = wide.prefill_slab->handles.size(), held = wide.prefill_va_bytes;
-  for (int i = 0; i < tries; ++i) {
-    prefill_zero_fault_for_test(cudaErrorMemoryAllocation);
-    bool threw = false;
-    try {
-      prefill_vmm_resize(&wide, 3 * bytes, nullptr);
-    } catch (const std::exception&) {
-      threw = true;
-    }
-    require(threw && wide.prefill_slab->handles.size() == pieces && wide.prefill_va_bytes == held,
-            ("a wider slab whose zeroing is refused: the call throws, the slab as it was (" +
-             std::to_string(wide.prefill_slab->handles.size()) + " pieces, " + std::to_string(pieces) + " before)")
-                .c_str());
+    // Grow in place within 4*gran VA reservation: pointer stays fixed, contents preserved.
+    buf.allocate(&pool, 4 * gran, /*check_wddm_room=*/true, 4 * gran);
+    require(buf.data() == base && buf.mapped_bytes() == 4 * gran && pool.lent_bytes() == 4 * gran,
+            "PoolVmmBuf grows in place within reserved VA");
+    CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
+    require(got == pat, "in-place grow preserves existing bytes");
+
+    // Shrink to 1 granule: 3 granules return to PagePool's free list without driver release.
+    CK(cudaDeviceSynchronize());
+    buf.allocate(&pool, gran, /*check_wddm_room=*/true, 4 * gran);
+    require(buf.data() == base && buf.mapped_bytes() == gran && pool.lent_bytes() == gran &&
+                pool.free_bytes() == 3 * gran && pool.created_bytes() == 4 * gran,
+            "shrink returns excess granules to PagePool free list");
+
+    // Grow past 4*gran reservation: relocates VA, reuses 3 free granules + creates 1 new, preserves granule 0.
+    CK(cudaDeviceSynchronize());
+    buf.allocate(&pool, 5 * gran, /*check_wddm_room=*/true, 5 * gran);
+    require(buf.data() != nullptr && buf.mapped_bytes() == 5 * gran && pool.lent_bytes() == 5 * gran &&
+                pool.free_bytes() == 0 && pool.created_bytes() == 5 * gran,
+            "grow past reservation relocates cleanly and reuses free pool granules");
+    CK(cudaMemcpy(got.data(), buf.data(), got.size(), cudaMemcpyDeviceToHost));
+    require(got == pat, "relocated grow preserves existing granule bytes");
+
+    // Release returns all 5 granules to pool.free_bytes().
+    CK(cudaDeviceSynchronize());
+    buf.release();
+    require(buf.empty() && buf.data() == nullptr && pool.lent_bytes() == 0 && pool.free_bytes() == 5 * gran,
+            "release returns all granules to PagePool");
   }
-  prefill_zero_fault_for_test(0);
-  size_t fresh = 0;
-  require(prefill_vmm_resize(&wide, 3 * bytes, &fresh) && fresh == held && wide.prefill_va_bytes == 3 * bytes,
-          "unrefused, the slab widens, its new bytes zeroed from where it ended");
-  prefill_vmm_free(&wide);
-  CK(cudaDeviceSynchronize());
-  CK(cudaMemGetInfo(&after, &total));
-  require(after + bytes >= before,
-          ("refused widenings give their device memory back (free before " + std::to_string(before >> 20) +
-           " MiB, after " + std::to_string(after >> 20) + " MiB)")
-              .c_str());
+  pool.trim(0);
+  require(pool.created_bytes() == 0 && pool.free_bytes() == 0, "pool.trim(0) releases idle granules cleanly");
 }
 
 // A sticky error (a kernel's illegal address): fail_exception tells it by the device, not by its message, latches it
@@ -1800,10 +1789,9 @@ void copy_ring_auto() {
   require(wddm_budget_reserve(1200 * mb, 1000 * mb, 900 * mb, 256 * mb) == 1100 * mb &&
               wddm_budget_reserve(1700 * mb, 1000 * mb, 400 * mb, 256 * mb) == 1100 * mb,
           "a reserve tracks DXGI unbudgeted + overcommit deficit without stacking allocator_floor on DXGI available");
-  require(pool_owned(10 * mb, 64 * mb, 0, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 0, 1) == 100 * mb &&
-              pool_owned(100 * mb, 64 * mb, 20 * mb, 1) == 80 * mb &&
-              pool_owned(100 * mb, 64 * mb, 50 * mb, 1) == 64 * mb,
-          "a pool's own bytes past its stagings and the prefill slab it overlays");
+  require(pool_owned(10 * mb, 64 * mb, 2 << 20) == 64 * mb && pool_owned(100 * mb, 64 * mb, 1) == 100 * mb &&
+              pool_owned(size_t(65) << 20, size_t(64) << 20, 2 << 20) == (size_t(66) << 20),
+          "a pool's own bytes past its stagings");
   const int cap = (1 << 20) + 64;
   flyx_bmodel m;
   flyx_seq s;
@@ -2995,10 +2983,10 @@ void ple_beside_offload() {
   }
   opts.ple_host_room = table.size();
   opts.ple_hot_bytes = 1000;
-  flyx_load_estimate hybrid{};
-  require(estimate_load(&d, &opts, kSynthVram, 0, &hybrid) == 0 && hybrid.ple_placement == FLYX_PLE_HYBRID &&
-              hybrid.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
-          "a hybrid PLE table counts its row cache in the host storage");
+  flyx_load_estimate cached{};
+  require(estimate_load(&d, &opts, kSynthVram, 0, &cached) == 0 && cached.ple_placement == FLYX_PLE_DISK &&
+              cached.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
+          "a PLE table read from its file through a row cache counts the cache in the host storage");
 }
 
 // A PLE table beside an embedding in host memory: bind pins the embedding first (pack_host / mat_host), so AUTO pins
@@ -3088,10 +3076,10 @@ void qsa_free_refused(const char* path) {
     std::vector<uint64_t> probed(man.objects.size(), 0);
     {
       auto flat3 = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
-      flat3.mutable_c_plan()->phase = 3u;
-      flat3.mutable_c_plan()->out_object_bytes = probed.data();
-      require(api->set_resource_plan(m, flat3.c_plan()) == 0,
-              (std::string("materialize QSA model (phase 3): ") + (api->last_error() ? api->last_error() : "")).c_str());
+      flyx_res_layout res_layout = flat3.make_layout();
+      res_layout.out_object_bytes = probed.data();
+      require(api->reserve_resources(m, &res_layout) == 0,
+              (std::string("materialize QSA model (reserve): ") + (api->last_error() ? api->last_error() : "")).c_str());
     }
     for (size_t i = 0; i < man.objects.size(); ++i)
       if (probed[i] > 0) man.objects[i].bytes = probed[i];
@@ -3102,9 +3090,9 @@ void qsa_free_refused(const char* path) {
     const auto wr2 = flyx::plan::walk(man, wp);
     const auto arena2 = flyx::plan::plan_stream_arena(man, wp, wr2);
     auto flat2 = flyx::plan::flatten_resource_plan(man, wr2, mreq, 0, nullptr, &wp, &arena2);
-    flat2.mutable_c_plan()->phase = 2u;
-    require(api->set_resource_plan(m, flat2.c_plan()) == 0,
-            (std::string("materialize QSA model (phase 2): ") + (api->last_error() ? api->last_error() : "")).c_str());
+    const flyx_res_layout place_layout = flat2.make_layout();
+    require(api->place_weights(m, &place_layout) == 0,
+            (std::string("materialize QSA model (place): ") + (api->last_error() ? api->last_error() : "")).c_str());
   }
   flyx_seq* seq = nullptr;
   require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),
@@ -4161,6 +4149,371 @@ void moe_stage_views() {
           "one projection in bf16 keeps the bf16 view of the pass");
 }
 
+// A prefill pass's generic carve of a MoE model (carve_prefill_workspace): the experts' execution buffers (gate|up then
+// down rows, activations, pairs, tasks, task classes, input stage) overlay slots p, a and b, h taken apart from slot b,
+// and what lives across the experts (h, post_raw, the routes' ids and weights) stays outside the overlay.  On a
+// hybrid attention + GDN model described on the host (no device memory, no kernel): addresses are offsets (no base).
+// Wide experts (top 8 of 128, inter 768) outgrow the slots, narrow ones (top 1 of 8, inter 64) do not.  A model whose
+// attention keeps rel_q in moe_act, or whose loops keep their controllers in moe_gu, keeps the sequential layout.
+void generic_prefill_moe_overlay() {
+  static const uint8_t payload[16] = {};
+  constexpr int H = 2048, R = 4096;
+  auto describe = [&](flyx_bmodel& m, int experts, int top_k, int inter) {
+    auto mat = [](int n_experts, int N) {
+      ExpertMat w;
+      w.n_experts = n_experts;
+      w.N = N;
+      w.blk.data = payload;
+      w.blk.dtype = FLYX_DT_GGML_Q8_0;
+      w.blk.q8 = true;
+      return w;
+    };
+    AttnBlock a;
+    a.hidden = H;
+    a.nh = 32;
+    a.nkv = 4;
+    a.hd = 128;
+    a.kv = 0;
+    KvSpec kv;
+    kv.nkv = 4;
+    kv.hd = 128;
+    m.states.kv = {kv};
+    m.states.gdn = {GdnDims{16, 32, 128, 128, 4}};
+    MoeBlock f;
+    f.hidden = H;
+    f.inter = inter;
+    f.n_experts = experts;
+    f.top_k = top_k;
+    f.gate_up = mat(experts, 2 * inter);
+    f.down = mat(experts, H);
+    m.hidden = H;
+    m.max_ctx = 8192;
+    m.blocks = {a, f};
+    m.need = row_needs(&m);
+    m.need.gdn_o = std::max(m.need.gdn_o, 32 * 128);  // the GDN layer's output rows (its state above)
+  };
+  auto u = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  struct Span {
+    uintptr_t at, end;
+  };
+  auto disjoint = [](std::vector<Span> v) {
+    std::sort(v.begin(), v.end(), [](const Span& x, const Span& y) { return x.at < y.at; });
+    for (size_t i = 1; i < v.size(); ++i)
+      if (v[i].at < v[i - 1].end) return false;
+    return true;
+  };
+  auto check_overlay = [&](const char* what, int experts, int top_k, int inter, bool experts_wider) {
+    flyx_bmodel m;
+    describe(m, experts, top_k, inter);
+    const RowNeeds& n = m.need;
+    RowBufs b{};
+    const size_t total = carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts,
+                                                 nullptr, &b);
+    require(total == carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr,
+                                             nullptr),
+            (std::string(what) + ": the same bytes with and without the views").c_str());
+    const uintptr_t end = 256 + total;  // the carve's addresses without a base start at 256
+    const size_t pairs = size_t(R) * size_t(n.moe_topk);
+    // Outside the overlay: h, post_raw, ids and weights, below its base.
+    const std::vector<Span> kept = {{u(b.h), u(b.h) + size_t(R) * H * 4},
+                                    {u(b.post_raw), u(b.post_raw) + size_t(R) * H * 4},
+                                    {u(b.moe_idx), u(b.moe_idx) + pairs * 4},
+                                    {u(b.moe_w), u(b.moe_w) + pairs * 4}};
+    const uintptr_t base = u(b.moe_gu);
+    require(b.h && b.post_raw && b.moe_idx && b.moe_w && disjoint(kept), (std::string(what) + ": the kept rows apart").c_str());
+    for (const Span& s : kept)
+      require(s.end <= base, (std::string(what) + ": the kept rows below the overlay").c_str());
+    // Branch A: the experts' buffers in order from the base, each its own bytes.
+    // The stage's end: its 8-bit rows, their block scales and sums (q8_a, q8_d, q8_s) the widest of its views here.
+    const uintptr_t a_end = u(b.moe_sc.q8_s) + (b.moe_sc.prompt_q8_elems + 15) / 16 * sizeof(float);
+    const std::vector<Span> a_branch = {
+        {u(b.moe_gu), u(b.moe_gu) + pairs * std::max<size_t>(2 * size_t(n.moe_inter), H) * 4},
+        {u(b.moe_act), u(b.moe_act) + pairs * size_t(n.moe_inter) * 4},
+        {u(b.moe_sc.pairs), u(b.moe_sc.pairs) + pairs * 4},
+        {u(b.moe_sc.tasks), u(b.moe_sc.tasks) + pairs * sizeof(MoeTask)},
+        {u(b.moe_sc.n_tasks), u(b.moe_sc.n_tasks) + kMoeTaskClasses * 4},
+        {u(b.moe_sc.q8_a), a_end}};
+    require(b.moe_sc.down_buf == b.moe_gu && disjoint(a_branch) && a_end <= end,
+            (std::string(what) + ": the experts' buffers apart from each other, inside the carve").c_str());
+    // Branch B: slots p, a and b (without h) in order from the same base.
+    const uintptr_t q_end = u(b.qbuf) + size_t(R) * size_t(n.q) * 4;
+    const std::vector<Span> b_branch = {
+        {u(b.proj), u(b.proj) + size_t(R) * size_t(n.proj) * 4},
+        {u(b.act), u(b.act) + std::max(size_t(R) * size_t(n.act), b.pre.floats()) * 4},
+        {u(b.qbuf), std::max({q_end, u(b.part) + b.part_cap_floats * 4,
+                              u(b.attn_state) + size_t(R) * size_t(n.attn_state) * 4,
+                              u(b.split_state) + 2 * size_t(FLYX_MAX_ROWS) * size_t(n.split_state) * 4,
+                              u(b.gdn_o) + size_t(R) * size_t(n.gdn_o) * 4})}};
+    require(u(b.proj) == base && b.pre.base == b.act && b.gdn_o == b.qbuf && u(b.part) >= q_end &&
+                disjoint(b_branch) && b_branch.back().end <= end,
+            (std::string(what) + ": slots p, a and b apart from each other, from the overlay's base").c_str());
+    // The overlay: one take of the wider branch, the bytes the narrower one would have added saved.
+    const uintptr_t a_top = a_end, b_top = b_branch.back().end;
+    require(end - std::max(a_top, b_top) < 4096 && (a_top > b_top) == experts_wider,
+            (std::string(what) + ": the carve ends with the wider branch").c_str());
+    require(end - base < (a_top - base) + (b_top - base),
+            (std::string(what) + ": the overlay is narrower than both branches in sequence").c_str());
+  };
+  check_overlay("wide experts", 128, 8, 768, true);
+  check_overlay("narrow experts", 8, 1, 64, false);
+
+  // The guards: rel_q's rows in moe_act, or loop controllers in moe_gu beside a bank: the sequential layout (the
+  // experts' buffers apart from slots p, a and b, h inside slot b).
+  for (const char* guard : {"rel_q", "loops beside a bank"}) {
+    flyx_bmodel m;
+    describe(m, 128, 8, 768);
+    if (std::string_view(guard) == "rel_q") {
+      m.need.rel_q = 64;
+      m.need.sink = 32;
+      m.need.kv_dim = 512;
+    } else {
+      m.need.max_bank = 4;
+      m.need.max_loop_rank = 16;
+    }
+    RowBufs b{};
+    const size_t total = carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false,
+                                                 m.need.moe_experts, nullptr, &b);
+    require(u(b.moe_gu) < u(b.moe_act) && u(b.moe_act) < u(b.moe_sc.q8_a) && u(b.moe_sc.q8_a) < u(b.proj) &&
+                u(b.proj) < u(b.act) && u(b.act) < u(b.h) && b.h == b.qbuf && u(b.h) < 256 + total,
+            (std::string(guard) + ": the experts' buffers before the slots, h in slot b").c_str());
+    if (std::string_view(guard) == "rel_q") require(b.rel_q == b.moe_act, "rel_q: its rows in moe_act");
+    else require(b.ctrl_cat == b.moe_gu, "loops beside a bank: their controllers in moe_gu");
+  }
+}
+
+// A prefill pass's HC norm, PLE rows and QSA index_proj in the generic carve (carve_prefill_workspace): PLE's embedded
+// and input rows share slot a with the activations (ple_layer reads the embedded rows into proj and h before it first
+// writes act, and writes the input rows once its gates have read act); beside the MoE overlay QSA's index_proj sits in
+// slot a right after R * act and hc_norm sits after non-GDN slot a (apart from h, proj and non-GDN slot a, overlaying
+// GDN and attention), while without the overlay index_proj stays in the prefix and hc_norm sits past h's rows in slot
+// b.  On the overlay test's hybrid attention + GDN model with an HC/PLE/QSA model's row needs (4 streams, 16 PLE heads
+// of 128, 4 index heads of 128), described on the host: addresses are offsets.
+void generic_prefill_hc_ple_slots() {
+  static const uint8_t payload[16] = {};
+  constexpr int H = 2048, R = 4096, C = 4, W = C * H, Z = 16 * 128, IX = 5 * 128;
+  auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
+  auto describe = [&](flyx_bmodel& m, bool experts) {
+    AttnBlock a;
+    a.hidden = H;
+    a.nh = 32;
+    a.nkv = 4;
+    a.hd = 128;
+    a.kv = 0;
+    KvSpec kv;
+    kv.nkv = 4;
+    kv.hd = 128;
+    m.states.kv = {kv};
+    m.states.gdn = {GdnDims{16, 32, 128, 128, 4}};
+    m.hidden = H;
+    m.max_ctx = 8192;
+    m.blocks = {a};
+    if (experts) {
+      MoeBlock f;
+      f.hidden = H;
+      f.inter = 768;
+      f.n_experts = 128;
+      f.top_k = 8;
+      for (ExpertMat* w : {&f.gate_up, &f.down}) {
+        w->n_experts = 128;
+        w->blk.data = payload;
+        w->blk.dtype = FLYX_DT_GGML_Q8_0;
+        w->blk.q8 = true;
+      }
+      f.gate_up.N = 2 * 768;
+      f.down.N = H;
+      m.blocks.push_back(f);
+    }
+    m.need = row_needs(&m);
+    m.need.gdn_o = std::max(m.need.gdn_o, 32 * 128);
+    m.need.hc_streams = C;
+    m.need.ple_heads = 16;
+    m.need.ple_embed = Z;
+    m.need.ple_input = W + 1;
+    m.need.index_proj = IX;
+    m.need.proj = std::max(m.need.proj, W);
+    m.need.act = std::max(m.need.act, W);
+  };
+  auto u = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  auto apart = [](uintptr_t a0, size_t an, uintptr_t b0, size_t bn) { return a0 + an <= b0 || b0 + bn <= a0; };
+  for (const bool experts : {true, false}) {
+    const std::string what = experts ? "beside the MoE overlay" : "without experts";
+    flyx_bmodel m;
+    describe(m, experts);
+    const RowNeeds& n = m.need;
+    RowBufs b{};
+    const size_t total =
+        carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr, &b);
+    const uintptr_t end = 256 + total;
+    const size_t h_bytes = size_t(R) * H * 4, norm_bytes = size_t(R) * W * 4;
+    const size_t act_only_bytes = align256(size_t(R) * size_t(n.act) * 4);
+    const size_t index_proj_bytes = size_t(R) * size_t(n.index_proj) * 4;
+    const size_t hc_a_bytes =
+        align256(std::max({size_t(R) * size_t(n.act), size_t(R) * size_t(Z), size_t(R) * size_t(W + 1)}) * 4);
+    const size_t slot_a_bytes = std::max(
+        std::max({size_t(R) * size_t(n.act), b.pre.floats(), size_t(R) * size_t(Z), size_t(R) * size_t(W + 1)}) * 4,
+        experts ? act_only_bytes + index_proj_bytes : size_t(0));
+    require(b.ple_embed == b.act && b.ple_input == b.act && b.pre.base == b.act,
+            (what + ": PLE's embedded and input rows share slot a with the activations").c_str());
+    require(apart(u(b.act), slot_a_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
+                apart(u(b.act), slot_a_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4) && u(b.act) + slot_a_bytes <= end,
+            (what + ": slot a holds the PLE rows and GDN scratch, apart from slots p and b").c_str());
+    require(b.hc_norm && u(b.hc_norm) % 256 == 0 && u(b.hc_norm) + norm_bytes <= end &&
+                apart(u(b.hc_norm), norm_bytes, u(b.h), h_bytes) &&
+                apart(u(b.hc_norm), norm_bytes, u(b.act), hc_a_bytes) &&
+                apart(u(b.hc_norm), norm_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4),
+            (what + ": hc_norm inside the carve, apart from h, non-GDN slot a and proj").c_str());
+    require(b.index_proj && u(b.index_proj) % 256 == 0 && u(b.index_proj) + index_proj_bytes <= end &&
+                apart(u(b.index_proj), index_proj_bytes, u(b.h), h_bytes) &&
+                apart(u(b.index_proj), index_proj_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
+                apart(u(b.index_proj), index_proj_bytes, u(b.act), act_only_bytes) &&
+                apart(u(b.index_proj), index_proj_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4),
+            (what + ": index_proj inside the carve, apart from h, proj, act and qbuf").c_str());
+    if (experts) {
+      require(u(b.hc_norm) == u(b.act) + hc_a_bytes && u(b.h) < u(b.moe_gu),
+              (what + ": hc_norm right after non-GDN slot a, h apart below the overlay").c_str());
+      require(u(b.index_proj) == u(b.act) + act_only_bytes,
+              (what + ": index_proj in slot a right after R * act").c_str());
+    } else {
+      require(b.qbuf == b.h && u(b.hc_norm) == u(b.h) + align256(h_bytes),
+              (what + ": hc_norm past h's rows in slot b").c_str());
+      require(u(b.index_proj) + index_proj_bytes <= u(b.proj),
+              (what + ": index_proj in prefix before slot p").c_str());
+    }
+    // Without the HC norm, PLE rows and index_proj the carve is no larger.
+    flyx_bmodel plain;
+    describe(plain, experts);
+    plain.need.hc_streams = plain.need.ple_heads = plain.need.ple_embed = plain.need.ple_input =
+        plain.need.index_proj = 0;
+    const size_t plain_total =
+        carve_prefill_workspace(&plain, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr, nullptr);
+    require(plain_total <= total && total - plain_total < size_t(R) * size_t(Z + W + 1) * 4 + norm_bytes + index_proj_bytes,
+            (what + ": HC norm, PLE rows and index_proj cost less than their own takes").c_str());
+  }
+
+  // Wide index_proj overflowing GDN widens slot a inside the overlay, keeping index_proj strictly apart from qbuf.
+  {
+    flyx_bmodel m;
+    describe(m, true);
+    m.need.index_proj = W;  // 128 MiB -> act (128) + index_proj (128) = 256 > GDN (146.1 MiB)
+    RowBufs b{};
+    const size_t total =
+        carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, m.need.moe_experts, nullptr, &b);
+    const size_t act_only = align256(size_t(R) * size_t(m.need.act) * 4);
+    const size_t ix_bytes = size_t(R) * size_t(m.need.index_proj) * 4;
+    require(u(b.index_proj) == u(b.act) + act_only && u(b.index_proj) + ix_bytes <= u(b.qbuf) &&
+                u(b.qbuf) + size_t(R) * size_t(m.need.q) * 4 <= 256 + total,
+            "wide index_proj widens slot a and stays apart from act and qbuf");
+  }
+
+  // Narrow slot b (GDN/attention < hc_norm) beside the MoE overlay: hc_norm overlays GDN+slot_b with 0 bytes added
+  // when hc_a + hc_norm <= a_bytes + b_bytes.
+  {
+    auto describe_narrow = [&](flyx_bmodel& dst, int hc_streams) {
+      describe(dst, true);
+      auto& a = std::get<AttnBlock>(dst.blocks[0]);
+      a.nh = 16;
+      auto& f = std::get<MoeBlock>(dst.blocks[1]);
+      f.n_experts = 8;
+      f.top_k = 1;
+      f.inter = 64;
+      dst.need = row_needs(&dst);
+      dst.need.gdn_o = 16 * 128;
+      dst.need.hc_streams = hc_streams;
+      dst.need.proj = W;
+      dst.need.act = 4096;
+    };
+    flyx_bmodel m, no_hc;
+    describe_narrow(m, C);
+    describe_narrow(no_hc, 0);
+    RowBufs b{};
+    const size_t with_hc =
+        carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, m.need.moe_experts, nullptr, &b);
+    const size_t without_hc =
+        carve_prefill_workspace(&no_hc, R, 0, WorkspaceOpKind::generic, true, false, no_hc.need.moe_experts, nullptr,
+                                nullptr);
+    const size_t hc_a = align256(size_t(R) * size_t(m.need.act) * 4);
+    require(with_hc == without_hc && u(b.hc_norm) == u(b.act) + hc_a &&
+                u(b.hc_norm) + size_t(R) * size_t(W) * 4 <= 256 + with_hc,
+            "narrow slot b: hc_norm overlays GDN + slot b with 0 extra bytes");
+  }
+}
+
+// Layer-major carried prefill buffers sized by enclosing_rows (not lm.slots * sub_rows) with first_row indexing, plus
+// GdnBufs::o_v() BF16 T/A sizing matching op_sizing::gdn_prefill_floats.  Host-only.
+void layer_major_carried_enclosing_rows() {
+  auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
+  constexpr int H = 2048, C = 4, sub_rows = 8192;
+  flyx_bmodel m;
+  m.hidden = H;
+  m.prefill_align = 32;
+  m.need.hc_streams = C;
+  m.need.ple_heads = 16;
+  m.need.feats = 512;
+  m.need.per_layer = 256;
+  for (const int rows : {16384, 32768}) {
+    const LayerMajor lm = prefill_layout(&m, rows, sub_rows, LayerMajor{});
+    require(lm.sub_rows == sub_rows && lm.slots == (rows == 16384 ? 3 : 5),
+            "layer-major layout reserves an extra DevParams slot for unaligned starts");
+    uint64_t per_row = 0;
+    const size_t total = prefill_carried_bytes(&m, rows, lm, &per_row);
+    const uint64_t want_per_row =
+        sizeof(int) + size_t(H) * sizeof(float) + size_t(m.need.ple_heads) * sizeof(int) +
+        size_t(C) * size_t(H) * sizeof(float) + size_t(C) * sizeof(float) +
+        size_t(m.need.feats) * sizeof(float) + size_t(m.need.per_layer) * sizeof(float);
+    const size_t want_total =
+        align256(size_t(rows) * sizeof(int)) + align256(size_t(sub_rows) * sizeof(int)) +
+        align256(size_t(rows) * size_t(H) * sizeof(float)) +
+        align256(size_t(rows) * size_t(m.need.ple_heads) * sizeof(int)) +
+        align256(size_t(rows) * size_t(C) * size_t(H) * sizeof(float)) +
+        align256(size_t(rows) * size_t(C) * sizeof(float)) +
+        align256(size_t(rows) * size_t(m.need.feats) * sizeof(float)) +
+        align256(size_t(rows) * size_t(m.need.per_layer) * sizeof(float)) +
+        align256(size_t(lm.slots) * sizeof(DevParams));
+    require(per_row == want_per_row && total == want_total,
+            "layer-major carried prefill sizes by enclosing_rows (no phantom sub-pass slot)");
+
+    // Unaligned start position (pos0 = 1) hits all lm.slots sub-passes while keeping slices contiguous in [0, rows).
+    const auto first = layer_major_boundaries(rows, lm, 1);
+    const int subs = int(first.size()) - 1;
+    require(subs == lm.slots && first.front() == 0 && first.back() == rows,
+            "unaligned start uses all lm.slots boundaries partitioning [0, enclosing_rows)");
+    RowBufs base{};
+    base.tokens = reinterpret_cast<int*>(uintptr_t(0x100000));
+    base.x = reinterpret_cast<float*>(uintptr_t(0x200000));
+    base.feats = reinterpret_cast<float*>(uintptr_t(0x300000));
+    base.pli = reinterpret_cast<float*>(uintptr_t(0x400000));
+    base.ple_ids = reinterpret_cast<int*>(uintptr_t(0x500000));
+    base.hc_wide = reinterpret_cast<float*>(uintptr_t(0x600000));
+    base.hc_inject = reinterpret_cast<float*>(uintptr_t(0x700000));
+    base.loop_msg = reinterpret_cast<float*>(uintptr_t(0x800000));
+    for (int j = 0; j < subs; ++j) {
+      const RowBufs v = layer_major_slot(&m, lm, base, j, first[size_t(j)]);
+      const ptrdiff_t off = ptrdiff_t(first[size_t(j)]);
+      require(v.tokens - base.tokens == off && v.x - base.x == off * H &&
+                  v.feats - base.feats == off * m.need.feats && v.pli - base.pli == off * m.need.per_layer &&
+                  v.ple_ids - base.ple_ids == off * m.need.ple_heads &&
+                  v.hc_wide - base.hc_wide == off * C * H && v.hc_inject - base.hc_inject == off * C &&
+                  v.loop_msg - base.loop_msg == off * 4 * H,
+              "layer_major_slot indexes every carried field by first_row");
+    }
+  }
+
+  // GdnBufs::o_v() BF16 T/A sizing matches gdn_chunk.cu and op_sizing::gdn_prefill_floats.
+  const GdnDims gd{16, 32, 128, 128, 4};
+  for (const int rows : {1, 64, 8192, 16384}) {
+    const int rg = std::max(rows, gdn_chunk_rows());
+    const GdnBufs pre = GdnBufs::prefill(rg, gd);
+    const size_t max_chunks = size_t(rg + 2 * kGdnChunkSize - 2) / kGdnChunkSize;
+    require(pre.o_v() == max_chunks * size_t(gd.nv) * (kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize) &&
+                (pre.o_v() & 3u) == 0 &&
+                pre.o_v() * sizeof(float) ==
+                    max_chunks * size_t(gd.nv) *
+                        (2 * kGdnChunkSize * kGdnChunkSize * sizeof(bf16) + 2 * kGdnChunkSize * sizeof(float)) &&
+                pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd.nk, gd.nv, gd.dk, gd.dv),
+            "GdnBufs::o_v() matches BF16 T/A chunk scratch and op_sizing::gdn_prefill_floats");
+  }
+}
+
 // prefill_rows_quote against the real dry sizing (prefill_rows_bytes: alloc_rows' carve of the prefill set, scratch_bytes'
 // staging with its bend at 8 rows, each buffer's 256-byte alignment, the VMM granularity) at every width, on an FP8
 // 24:4 head-256 attention layer with a GDN state and 8-bit staging, on a GPU whose table has split-KV rules.  The
@@ -5179,11 +5532,11 @@ void resource_oom_and_retry() {
     const auto wr = flyx::plan::walk(man, wp);
     ManifestRequest req{};
     req.phase = ManifestPhase::decode, req.rows = 1, req.pass_rows = 1, req.round_rows = 1;
-    for (uint32_t ph : {3u, 2u, 1u}) {
-      auto flat = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, nullptr);
-      flat.mutable_c_plan()->phase = ph;
-      require(api->set_resource_plan(m, flat.c_plan()) == 0, "materialize tiny model for resource_oom_and_retry");
-    }
+    auto flat = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, nullptr);
+    const flyx_res_layout lay = flat.make_layout();
+    require(api->reserve_resources(m, &lay) == 0 && api->place_weights(m, &lay) == 0 &&
+                api->enter_decode(m, flat.c_pass()) == 0,
+            "materialize tiny model for resource_oom_and_retry");
   }
 
   // Baseline seq_new_in: count stream and event creations during sequence construction.
@@ -5419,11 +5772,13 @@ void host_arena_hosted(const char* path) {
       const auto wr = flyx::plan::walk(man, wp);
       const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
       prefill_plan = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp, &arena);
-      for (uint32_t ph : {3u, 2u, 0u}) {
-        prefill_plan.mutable_c_plan()->phase = ph;
-        require(api->set_resource_plan(m, prefill_plan.c_plan()) == 0,
-                (label + ": set_resource_plan: " + api->last_error()).c_str());
-      }
+      const flyx_res_layout pf_layout = prefill_plan.make_layout();
+      require(api->reserve_resources(m, &pf_layout) == 0,
+              (label + ": reserve_resources: " + api->last_error()).c_str());
+      require(api->place_weights(m, &pf_layout) == 0,
+              (label + ": place_weights: " + api->last_error()).c_str());
+      require(api->enter_prefill(m, prefill_plan.c_pass()) == 0,
+              (label + ": enter_prefill: " + api->last_error()).c_str());
       ManifestRequest dreq = mreq;
       dreq.phase = ManifestPhase::decode;
       dreq.rows = dreq.pass_rows = dreq.round_rows = 1;
@@ -5432,7 +5787,6 @@ void host_arena_hosted(const char* path) {
       dwp.keep.assign(dgm.manifest.objects.size(), flyx::plan::Keep::resident);
       const auto dwr = flyx::plan::walk(dgm.manifest, dwp);
       decode_plan = flyx::plan::flatten_resource_plan(dgm.manifest, dwr, dreq, 0, nullptr, &dwp, nullptr);
-      decode_plan.mutable_c_plan()->phase = 1u;
     }
     flyx_seq_size size{};
     require(api->seq_size(m, &layout, &size) == 0 && size.copies > 0 && size.device_positions == 0 && size.host > 0,
@@ -5453,14 +5807,14 @@ void host_arena_hosted(const char* path) {
       gen.limit = kCtx;
       std::vector<int32_t> out;
       flyx_round_result r{};
-      bool ok = api->set_resource_plan(m, prefill_plan.c_plan()) == 0;
+      bool ok = api->enter_prefill(m, prefill_plan.c_pass()) == 0;
       for (int at = 0; ok && at < kPrompt; at += kRows) {
         const int len = std::min(kRows, kPrompt - at);
         ok = api->prefill(pf, seq, prompt.data() + at, len, at + len == kPrompt ? &gen : nullptr) == 0;
       }
       ok = ok && api->read(seq, &r) == 0 && r.n_tokens == 1;
       if (ok) out.push_back(r.tokens[0]);
-      ok = ok && api->set_resource_plan(m, decode_plan.c_plan()) == 0;
+      ok = ok && api->enter_decode(m, decode_plan.c_pass()) == 0;
       for (int i = 0; ok && i < kRounds; ++i) {
         ok = api->launch(rd, seq, &gen) == 0 && api->read(seq, &r) == 0 && r.n_tokens == 1;
         if (ok) out.push_back(r.tokens[0]);
@@ -5536,74 +5890,6 @@ void plan_apply_validation() {
   require(plan_apply(&m, &no_pool, &st) != 0 && m.plan_epoch.load() == 0,
           "plan_apply rejects restart when no hybrid pool is present");
   g_error.clear();
-}
-
-void prefill_slab_reclaim_on_close() {
-  if (!vmm_supported()) {
-    std::printf("  skip prefill_slab_reclaim_on_close: the driver maps no memory\n");
-    return;
-  }
-  flyx_bmodel m;
-  size_t gran = 0;
-  // On a device that maps memory a one-piece slab must come: a refusal here is a failure, not a skip.
-  require(prefill_vmm_alloc(&m, 1, &gran, 1) && m.prefill_slab && gran > 0,
-          "prefill_vmm_alloc gives a one-piece VMM slab where the driver maps memory");
-  gran = m.prefill_slab->gran;
-  prefill_vmm_free(&m);
-  size_t actual = 0;
-  void* va = prefill_vmm_alloc(&m, 4 * gran, &actual, 4 * gran);
-  require(va != nullptr && m.prefill_slab && m.prefill_slab->handles.size() == 4,
-          "prefill_vmm_alloc creates 4-piece VMM slab");
-  m.prefill_bytes = actual;
-
-  // Simulate two strata sessions holding 4 and 2 pieces of the shared prefill slab.
-  flyx_seq s_big, s_small;
-  s_big.m = &m;
-  s_big.shared_prefill = m.prefill_slab;
-  s_big.prefill_shared = 4 * gran;
-  s_big.staging.push_back({});  // mark mapped/staging non-empty as build_mapped does
-  m.prefill_slab->hold(4);
-
-  s_small.m = &m;
-  s_small.shared_prefill = m.prefill_slab;
-  s_small.prefill_shared = 2 * gran;
-  s_small.staging.push_back({});
-  m.prefill_slab->hold(2);
-
-  // Shrink prefill slab to 1 piece: 3 pieces must stay in kept while s_big holds 4.
-  size_t fresh = 0;
-  require(prefill_vmm_resize(&m, gran, &fresh), "prefill_vmm_resize shrinks to 1 piece");
-  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
-  require(m.prefill_slab->handles.size() == 1 && m.prefill_slab->kept.size() == 3,
-          "shrunk slab keeps 3 pieces while 4-piece holder is open");
-  flyx_memory_info mem{};
-  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == 4 * gran && mem.workspace_kept == 4 * gran,
-          "memory() reports 4-piece workspace and workspace_kept before close");
-
-  // Closing s_big drops max holder from 4 to 2: pieces [2, 4) must be reclaimed immediately.
-  s_big.release_mapped();
-  require(m.prefill_slab->kept.size() == 1, "closing 4-piece session reclaims pieces above remaining 2-piece holder");
-  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == 2 * gran && mem.workspace_kept == 2 * gran,
-          "memory() drops workspace and workspace_kept to 2 pieces");
-
-  // Closing s_small drops max holder to 0: remaining kept piece is reclaimed and workspace == 1 piece.
-  s_small.release_mapped();
-  require(m.prefill_slab->kept.empty(), "closing last session reclaims all kept pieces");
-  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == gran && mem.workspace_kept == 0,
-          "memory() drops workspace to 1 piece and workspace_kept to 0");
-
-  // Grow back to 4 pieces (launching default-stream cudaMemset on the new tail) and immediately shrink + reclaim:
-  // prefill_vmm_resize() must synchronize before unmapping the newly zeroed tail pages.
-  require(prefill_vmm_resize(&m, 4 * gran, &fresh), "prefill_vmm_resize grows back to 4 pieces");
-  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
-  require(prefill_vmm_resize(&m, gran, &fresh), "prefill_vmm_resize immediately shrinks grown slab to 1 piece");
-  m.prefill_bytes = (m.prefill_slab->handles.size() + m.prefill_slab->kept.size()) * gran;
-  require(m.prefill_slab->handles.size() == 1 && m.prefill_slab->kept.empty(),
-          "immediate shrink after grow releases unheld tail pieces cleanly");
-  require(flyx_backend_get_api()->memory(&m, &mem) == 0 && mem.workspace == gran && mem.workspace_kept == 0,
-          "memory() succeeds after grow-then-shrink with no async VMM page fault");
-
-  prefill_vmm_free(&m);
 }
 
 void resolve_expert_path_guards() {
@@ -7764,6 +8050,9 @@ int main(int argc, char** argv) {
       decode_once_estimate_quote();
       lora_decode_once_estimate_quote();
       stack_runs();
+      generic_prefill_moe_overlay();
+      generic_prefill_hc_ple_slots();
+      layer_major_carried_enclosing_rows();
       std::printf("cuda_loader_test prefill-quote: ok\n");
       return 0;
     }
@@ -7805,7 +8094,7 @@ int main(int argc, char** argv) {
     new_kinds_in_descriptor_checks();
     mlp_body_stages();
     new_kinds_session_estimates();
-    prefill_slab_zero_refused();
+    pool_vmm_buf_lifecycle();
     expert_staging();
     expert_group_delivery();
     mxfp4_pass_limits();
@@ -7814,6 +8103,9 @@ int main(int argc, char** argv) {
     q8_0_pass_rules();
     mxfp4_pass_needs();
     moe_stage_views();
+    generic_prefill_moe_overlay();
+    generic_prefill_hc_ple_slots();
+    layer_major_carried_enclosing_rows();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();
@@ -7861,7 +8153,6 @@ int main(int argc, char** argv) {
     env_aliases();
     plan_facts_static_key_and_cache();
     plan_apply_validation();
-    prefill_slab_reclaim_on_close();
     resolve_expert_path_guards();
     separate_gate_up_cold_visit();
     ddr_handoff_bounded_cancel();

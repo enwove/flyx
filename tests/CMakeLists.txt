@@ -236,17 +236,13 @@ flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
 flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
+flyx_add_unit_test(confidence_test core/speculation/confidence_test.cpp)
+flyx_add_unit_test(decode_round_cost_test core/plan/decode_round_cost_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
-# Only the chooser test needs the retired comparison harness.
-add_library(flyx_test_plan_shadow STATIC core/exec/plan_shadow.cpp)
-target_link_libraries(flyx_test_plan_shadow PRIVATE flyx_core)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
-flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp flyx_test_plan_shadow)
-flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
-flyx_add_unit_test(memory_size_calculator_test core/plan/memory_size_calculator_test.cpp)
 flyx_add_unit_test(work_key_test core/plan/work_key_test.cpp)
 flyx_add_unit_test(split_passes_test core/plan/split_passes_test.cpp)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
@@ -254,6 +250,7 @@ flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
 flyx_add_unit_test(unified_prefill_pricing_test core/plan/unified_prefill_pricing_test.cpp)
 flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
+flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
@@ -285,8 +282,6 @@ if (MSVC)
 endif()
 flyx_add_unit_test(exec_plan_trace_test core/exec/plan_trace_test.cpp)
 add_dependencies(exec_plan_trace_test flyx-cpu_ref)
-flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
-flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
 flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_width_test.cpp)
@@ -298,6 +293,8 @@ flyx_add_unit_test(quantize_test ops/dtype/quantize_test.cpp)
 add_test(NAME dtype_quantize COMMAND quantize_test)
 flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
+flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
+add_test(NAME ple_hash COMMAND ple_hash_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
@@ -347,9 +344,6 @@ flyx_register_test(core_ledger core_ledger_test)
 flyx_add_unit_test(commit_room_test backends/cuda/commit_room_test.cpp)
 target_sources(commit_room_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/commit_room.cpp)
 flyx_register_test(commit_room commit_room_test)
-flyx_add_unit_test(shared_pool_allocator_test backends/cuda/shared_pool_allocator_test.cpp)
-target_sources(shared_pool_allocator_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/shared_pool_allocator.cpp)
-flyx_register_test(shared_pool_allocator shared_pool_allocator_test)
 flyx_add_unit_test(paged_group_offsets_test backends/cuda/paged_group_offsets_test.cpp)
 flyx_register_test(paged_group_offsets paged_group_offsets_test)
 flyx_add_unit_test(expert_destination_test backends/cuda/expert_destination_test.cpp)
@@ -377,11 +371,18 @@ flyx_register_test(host_span_pool host_span_pool_test)
 # A pass's eviction segments, their fences checked at translation, and the 4 x 16 MiB pageable D2H ring (pure CPU).
 flyx_add_unit_test(evict_schedule_test backends/cuda/runtime/paged/evict_schedule_test.cpp)
 flyx_register_test(evict_schedule evict_schedule_test)
+# The runtime's span-overlap indexes against the scans they replace: tail preload, release/pull, validity (pure CPU).
+flyx_add_unit_test(span_overlap_test backends/cuda/runtime/paged/span_overlap_test.cpp)
+flyx_register_test(span_overlap span_overlap_test)
+# Flat key and table-id membership sets for per-plan object work against std::unordered_set (pure CPU).
+flyx_add_unit_test(flat_key_set_test backends/cuda/runtime/paged/flat_key_set_test.cpp)
+flyx_register_test(flat_key_set flat_key_set_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
+flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(dv_models_test models/dv_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp)
 flyx_add_unit_test(layer_work_test models/layer_work_test.cpp)
@@ -679,17 +680,17 @@ add_test(NAME lookup_memory COMMAND lookup_memory_test)
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
 add_test(NAME round_costs_learned COMMAND round_costs_test)
+# A drafter's stopping policy: live round costs in, what it learned kept, a round's real time its throughput (no model).
+add_test(NAME confidence_stopper COMMAND confidence_test)
+# How each drafter kind's adaptive rounds stop and their checkpoints, a block drafter's from 0 (no model file).
+add_test(NAME drafter_stop COMMAND drafter_stop_test)
+# A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
+# on the CPU beside the GPU's, a native indexer's sparse K/V (no model, no GPU).
+add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
-# The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
-add_test(NAME plan_chooser COMMAND plan_chooser_test ${CMAKE_SOURCE_DIR}/tests/core/plan/calibration_corpus.txt)
-# The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
-# more link bytes than the experts they displace (no model, no GPU).
-add_test(NAME joint_fit COMMAND joint_fit_test)
-# L2 byte model: MemorySizeCalculator byte truth (pure CPU, no CUDA).
-add_test(NAME memory_size_calculator COMMAND memory_size_calculator_test)
 # Work key and pass splitting (pure CPU, no CUDA).
 add_test(NAME work_key COMMAND work_key_test)
 add_test(NAME split_passes COMMAND split_passes_test)
@@ -701,6 +702,9 @@ add_test(NAME unified_prefill_pricing COMMAND unified_prefill_pricing_test)
 # The residency solver comparing candidates by their quotes over every pass (fence flips, one move-in, refused callbacks; pure CPU).
 add_test(NAME residency_pricing COMMAND residency_pricing_test)
 add_test(NAME resource_walk COMMAND resource_walk_test)
+# The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
+# against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
+add_test(NAME unified_planner COMMAND unified_planner_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
@@ -733,12 +737,6 @@ set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
 # Retired trace refusal and fresh-session preview.
 add_test(NAME exec_plan_trace COMMAND exec_plan_trace_test ${ASSETS}/tiny.flyx)
 set_tests_properties(exec_plan_trace PROPERTIES FIXTURES_REQUIRED assets)
-# A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
-# that moves to the faster one where it pays for the move (no model, no GPU).
-add_test(NAME request_plan COMMAND request_plan_test)
-# Prefill passes against resident experts: the reference requests (a turn's fresh prompt and reply) priced on each split
-# and pass width the load can take, the cheapest kept (no model, no GPU).
-add_test(NAME pass_width COMMAND pass_width_test)
 # The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
@@ -824,7 +822,6 @@ flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMA
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
-flyx_add_py_test(plan_calibrate ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_calibrate_test.py LABELS tools smoke)
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.
 flyx_add_py_test(check_ptx ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ptx_test.py LABELS tools smoke)

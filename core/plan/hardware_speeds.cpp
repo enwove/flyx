@@ -109,6 +109,7 @@ double HardwareSpeeds::query_metric(interfaces::MetricId id) const {
     case MetricId::kDdrContentionCurve: return double(ddr_contention_curve.size());
     case MetricId::kVmmGranuleCost: return vmm ? vmm->map_ms_per_granule : 0.0;
     case MetricId::kKvIndexScanOvhMs: return kv_index_scan_overhead_ms;
+    case MetricId::kHostPinAllocBpms: return host_pin_alloc_bytes_per_ms;
     case MetricId::kCount: return 0.0;
   }
   return 0.0;
@@ -393,14 +394,21 @@ TransitionTiming HardwareSpeeds::price_transition_components(const TransitionByt
   if (tr.kv_reload_bytes > 0) {
     out.kv_reload_ms = double(tr.kv_reload_bytes) / r_h2d;
   }
-  if (tr.d2h_bytes > 0) {
-    out.d2h_ms = double(tr.d2h_bytes) / r_d2h;
-  }
+  // A pageable D2H lands in a pinned bounce first, then the CPU copies it out: the slower of the two rates.
+  out.d2h_ms = (tr.d2h_bytes > 0 ? double(tr.d2h_bytes) / r_d2h : 0.0) +
+               (tr.d2h_pageable_bytes > 0 ? double(tr.d2h_pageable_bytes) / std::min(r_copy_raw, r_d2h) : 0.0);
   if (tr.vmm_granules > 0 && vmm.has_value() && vmm->valid()) {
     out.vmm_ms =
         double(tr.vmm_granules) * (vmm->map_ms_per_granule + vmm->unmap_ms_per_granule + vmm->access_ms_per_granule);
   }
-  out.total_ms = std::max(out.decode_copy_back_ms + out.kv_reload_ms, out.d2h_ms) + out.vmm_ms;
+  if (tr.stage_ring_alloc_bytes > 0 && host_pin_alloc_bytes_per_ms > kMinRate) {
+    out.stage_ring_alloc_ms = double(tr.stage_ring_alloc_bytes) / host_pin_alloc_bytes_per_ms;
+  }
+  // H2D and D2H share no PCIe direction (full duplex), but every pageable byte, either way, crosses the one CPU copy.
+  const uint64_t bounce_bytes = tr.h2d_pageable_bytes + tr.d2h_pageable_bytes;
+  const double cpu_bounce_ms = bounce_bytes > 0 ? double(bounce_bytes) / r_copy_raw : 0.0;
+  const double xfer_ms = std::max({out.decode_copy_back_ms + out.kv_reload_ms, out.d2h_ms, cpu_bounce_ms});
+  out.total_ms = xfer_ms + out.vmm_ms + out.stage_ring_alloc_ms;
   return out;
 }
 
@@ -891,6 +899,7 @@ bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifes
       (speeds.decode_copy_bytes_per_ms > 0.0) ? speeds.decode_copy_bytes_per_ms : out->stage_bytes_per_ms;
   out->host_ddr_bytes_per_ms = speeds.effective_host_ddr_bytes_per_ms();
   out->pcie_mapped_bytes_per_ms = speeds.mapped_read_bytes_per_ms();  // price_host_read_ms's rate (H2D when unmeasured)
+  out->host_pin_alloc_bytes_per_ms = speeds.host_pin_alloc_bytes_per_ms;
   out->vmm = speeds.vmm;
   out->step_compute_ms.resize(manifest.steps.size(), 0.0);
 

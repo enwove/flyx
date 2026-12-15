@@ -16,8 +16,10 @@
 
 #include <cuda_runtime_api.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 struct flyx_bmodel;
@@ -33,6 +35,7 @@ struct QsaCache;
 namespace flyx::cuda::paged {
 
 class PagedRuntime;
+class PoolVmmBuf;
 
 // A Strata pageable layer's home (KvBuf::k_page ...: positions from its device part on, pageable_staged) and a QSA
 // layer's exact home (QsaCache::host_k ...: every position, its device row a position, pinned_zero_copy).
@@ -103,7 +106,6 @@ class SparseKvFetcher {
 
  private:
   struct TailRing {
-    void* buf = nullptr;
     void* k = nullptr;
     void* v = nullptr;
     float* ks = nullptr;
@@ -115,18 +117,31 @@ class SparseKvFetcher {
     bool fp8 = false;
   };
 
-  TailRing& ensure_tail_ring(int kv_idx, size_t row, int nkv, bool fp8);
+  void set_session_ext_bytes(std::atomic<size_t>* counter, size_t& slot, size_t next) noexcept;
   // The gather's head (page_gather_layout) and each bound layer's drain (page_drain_bytes), in one mapped block.
-  void ensure_gather_buffers(size_t max_misses, int hd_most, int elem_most, const std::vector<PageDrainBytes>& drains);
+  void ensure_gather_pinned(size_t max_misses, int hd_most, int elem_most, const std::vector<PageDrainBytes>& drains);
 
-  std::vector<TailRing> rings_;  // indexed by s->kv index (lazily grown & cached across phase switches)
+  struct PoolBufDeleter {
+    void operator()(PoolVmmBuf* p) const noexcept;
+  };
+  std::atomic<size_t>* session_ext_bytes_ = nullptr;
+  // Unified DevicePool backing for miss_map_dev_ + drain_dev_ + all active layer tail rings (one VMM granule rounding).
+  std::unique_ptr<PoolVmmBuf, PoolBufDeleter> fetcher_vmm_;
+  void* fetcher_raw_ = nullptr;
+  size_t fetcher_bytes_ = 0;
+  size_t fetcher_ext_bytes_ = 0;
+  size_t rings_total_bytes_ = 0;
+  std::vector<TailRing> rings_;  // indexed by s->kv index (carved from fetcher_vmm_ / fetcher_raw_)
   int32_t* miss_map_dev_ = nullptr;
   size_t miss_map_cap_ = 0;
   PageDrainLayer* drain_dev_ = nullptr;
   size_t drain_dev_cap_ = 0;
 
+  std::unique_ptr<PoolVmmBuf, PoolBufDeleter> mat_vmm_;
+  void* mat_raw_ = nullptr;
   void* mat_buf_ = nullptr;  // materialize_from_pageable's staging (materialize_staging_bytes at the capacity)
   size_t mat_bytes_ = 0;
+  size_t mat_ext_bytes_ = 0;
 
   void* pinned_host_ = nullptr;
   void* pinned_dev_ = nullptr;

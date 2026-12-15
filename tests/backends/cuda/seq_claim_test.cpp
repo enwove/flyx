@@ -145,9 +145,9 @@ bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Mo
     return false;
   }
   flyx::plan::FlatResourcePlan flat = flyx::plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp);
-  flat.mutable_c_plan()->phase = 3u;  // the load's VA reservation
-  if (api->set_resource_plan(m, flat.c_plan()) != 0) {
-    *why = std::string("set_resource_plan: ") + api->last_error();
+  const flyx_res_layout res_layout = flat.make_layout();
+  if (api->reserve_resources(m, &res_layout) != 0) {
+    *why = std::string("reserve_resources: ") + api->last_error();
     return false;
   }
   return true;
@@ -204,10 +204,10 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
     }
     std::vector<uint64_t> probed(man.objects.size(), 0);
     auto flat3 = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp);
-    flat3.mutable_c_plan()->phase = 3u;
-    flat3.mutable_c_plan()->out_object_bytes = probed.data();
-    if (api->set_resource_plan(p->m, flat3.c_plan()) != 0) {
-      *why = std::string("materialize phase 3: ") + api->last_error();
+    flyx_res_layout res_layout = flat3.make_layout();
+    res_layout.out_object_bytes = probed.data();
+    if (api->reserve_resources(p->m, &res_layout) != 0) {
+      *why = std::string("materialize reserve: ") + api->last_error();
       return false;
     }
     for (size_t i = 0; i < man.objects.size(); ++i)
@@ -218,9 +218,9 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
           u.bytes = probed[size_t(u.object)];
     const auto wr2 = flyx::plan::walk(man, wp);
     auto flat2 = flyx::plan::flatten_resource_plan(man, wr2, mreq, 0, nullptr, &wp);
-    flat2.mutable_c_plan()->phase = 2u;
-    if (api->set_resource_plan(p->m, flat2.c_plan()) != 0) {
-      *why = std::string("materialize phase 2: ") + api->last_error();
+    const flyx_res_layout place_layout = flat2.make_layout();
+    if (api->place_weights(p->m, &place_layout) != 0) {
+      *why = std::string("materialize place: ") + api->last_error();
       return false;
     }
   }
@@ -840,9 +840,8 @@ bool publish_decode_resident(const flyx_backend_api* api, const flyx::interfaces
   const flyx::plan::WalkResult wr = flyx::plan::walk(manifest, wp);
   if (!wr.valid) return *why = std::string("decode walk: ") + (wr.error ? wr.error : "invalid"), false;
   flyx::plan::FlatResourcePlan flat = flyx::plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp);
-  flat.mutable_c_plan()->phase = 1u;  // a decode plan: resident planes pinned
-  if (api->set_resource_plan(m, flat.c_plan()) != 0)
-    return *why = std::string("set_resource_plan (decode): ") + api->last_error(), false;
+  if (api->enter_decode(m, flat.c_pass()) != 0)
+    return *why = std::string("enter_decode: ") + api->last_error(), false;
   return true;
 }
 
@@ -1219,9 +1218,8 @@ bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interf
   const flyx::plan::WalkResult wr = flyx::plan::walk(manifest, wp);
   if (!wr.valid) return *why = std::string("decode walk: ") + (wr.error ? wr.error : "invalid"), false;
   flyx::plan::FlatResourcePlan flat = flyx::plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp);
-  flat.mutable_c_plan()->phase = 1u;
-  if (api->set_resource_plan(m, flat.c_plan()) != 0)
-    return *why = std::string("set_resource_plan (decode): ") + api->last_error(), false;
+  if (api->enter_decode(m, flat.c_pass()) != 0)
+    return *why = std::string("enter_decode: ") + api->last_error(), false;
   return true;
 }
 
@@ -1757,8 +1755,8 @@ int main(int argc, char** argv) {
     return 77;
   }
   const flyx_backend_api* api = flyx_backend_get_api();
-  if (!api || !api->seq_kv_geometry || !api->set_resource_plan)
-    return std::fprintf(stderr, "the CUDA backend offers no seq_kv_geometry or set_resource_plan\n"), 2;
+  if (!api || !api->seq_kv_geometry || !flyx_backend_has_resource_plan(api))
+    return std::fprintf(stderr, "the CUDA backend offers no seq_kv_geometry or resource plan hooks\n"), 2;
   flyx::ModelFile file;
   std::string err;
   if (!file.open(argv[1], &err)) return std::fprintf(stderr, "%s\n", err.c_str()), 2;

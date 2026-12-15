@@ -1985,7 +1985,8 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
   const bool vec = moe_nvfp4_vec(L, rows);
   bool a4 = false;
   const int capacity =
-      has_sc ? nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(K), sc, !fuse_act || W.N == 2 * I, &a4)
+      has_sc ? nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(K), sc,
+                                !fuse_act || W.N == 2 * I || (gt_up.group_base && W.N == I), &a4)
              : rows;
   if (a4) {
     // A prompt pass's groups on NVFP4 inputs: 128-row tasks when routed rows exceed 64/expert (higher arithmetic
@@ -2001,7 +2002,8 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       if (stage_inputs(staged, MoeStaged::a4, rc, rows)) moe_quant_a4(x + size_t(r0) * ldx, ldx, rc, K, sc->a4, L);
       if (gt.group_base)
         moe_w4a4_grouped(fuse_act, false, sc->a4, rc, W, gt, fuse_act ? I : W.N, K, top_k, mact, fuse_act,
-                         out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L, false, a4_rows);
+                         out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L, false, a4_rows,
+                         fuse_act && gt_up.group_base ? &gt_up : nullptr);
       else
         moe_w4a4(fuse_act, false, sc->a4, rc, W, fuse_act ? I : W.N, K, top_k, mact, fuse_act,
                  out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L, false, a4_rows);
@@ -4044,14 +4046,6 @@ bool moe_grouped_nvfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K
       top_k > sc->max_top_k)
     return false;
   return true;
-}
-
-bool moe_grouped_nvfp4_uses_a4(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
-                               const Launch& L) {
-  if (!moe_grouped_nvfp4_takes(W_meta, rows, top_k, K, sc, L)) return false;
-  bool a4 = false;
-  (void)nvfp4_chunk_rows(L, rows, W_meta.n_experts, top_k, K, size_t(K), sc, true, &a4);
-  return a4;
 }
 
 int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,

@@ -20,7 +20,11 @@ void gemm_w4a4(const uint8_t*, const uint8_t*, const float*, const uint8_t*, con
 bool moe_w4a4_supported() { return false; }
 bool gemm_q8_0_tma_supported() { return false; }
 bool gemm_q8_0_tma(const int8_t*, const float*, const uint8_t*, const uint16_t*, int, int, float*, int, int, bool, int,
-                   cudaStream_t) {
+                   cudaStream_t, int) {
+  return false;
+}
+bool gemm_q8_0_tma_hc_mix(const int8_t*, const float*, const uint8_t*, const uint16_t*, const float*, const float*,
+                          float, const float*, const float*, float*, int, int, int, int, int, cudaStream_t) {
   return false;
 }
 size_t moe_a4_bytes(int, int) { return 0; }
@@ -30,7 +34,8 @@ void moe_w4a4(bool, bool, const uint8_t*, int, const ExpertMat&, int, int, int, 
   std::abort();
 }
 void moe_w4a4_grouped(bool, bool, const uint8_t*, int, const ExpertMat&, const ExpertGroupTable&, int, int, int,
-                      const MoeAct&, bool, float*, int, const MoeScratch*, int, const Launch&, bool, int) {
+                      const MoeAct&, bool, float*, int, const MoeScratch*, int, const Launch&, bool, int,
+                      const ExpertGroupTable*) {
   std::abort();
 }
 

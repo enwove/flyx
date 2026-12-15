@@ -2,6 +2,7 @@
 #include "core/plan/resource_walk.h"
 
 #include "core/plan/manifest_keys.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/stream_arena.h"
 
 #include <algorithm>
@@ -19,6 +20,11 @@ using interfaces::Access;
 using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
+
+bool is_weight_kind(ObjectKind k) {
+  return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
+         k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
+}
 
 struct SubUseRange {
   uint64_t r_begin = 0;
@@ -112,8 +118,9 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
   // allocation at each insertion once, independently of the ring capacity.
   struct Allocation { uint64_t bytes; size_t front; };
   std::vector<Allocation> allocs;
-  std::vector<int> alloc_slot;
   std::vector<uint8_t> alloc_released;
+  // The allocations each slot's pull read since that slot was last reclaimed (a reclaim marks exactly these).
+  std::vector<std::vector<int>> slot_allocs(static_cast<size_t>(ring_slots));
 
   uint64_t live_now = 0;
   uint64_t peak_live = 0;
@@ -125,7 +132,6 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
       const uint64_t len = align_up(p.bytes);
       const int id = int(allocs.size());
       allocs.push_back({len, front_idx});
-      alloc_slot.push_back(-1);
       alloc_released.push_back(0);
       auto& q = pending[{p.object, p.slice, p.offset, p.bytes}];
       next.push_back(-1);
@@ -145,14 +151,16 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
         const int aid = it->second.first;
         it->second.first = next[size_t(aid)];
         if (it->second.first < 0) pending.erase(it);
-        alloc_slot[size_t(aid)] = slot;
+        slot_allocs[size_t(slot)].push_back(aid);
       }
     }
   };
   auto emit_reclaim = [&](int slot) {
-    for (size_t i = front_idx; i < allocs.size(); ++i) {
-      if (alloc_slot[i] == slot) alloc_released[i] = 1;
+    // Every allocation at or past the front whose pull read `slot` (those before the front are released already).
+    for (const int aid : slot_allocs[size_t(slot)]) {
+      if (size_t(aid) >= front_idx) alloc_released[size_t(aid)] = 1;
     }
+    slot_allocs[size_t(slot)].clear();
     while (front_idx < allocs.size() && alloc_released[front_idx] != 0) {
       live_now -= allocs[front_idx].bytes;
       ++front_idx;
@@ -285,15 +293,21 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   std::vector<Gap> gaps;
   std::vector<WeightRun> weights(m.objects.size());
   if (!options.detail) {
+    // The bytes of each object a whole read-only use may run (a weight with bytes the plan does not lend), else 0:
+    // read once per object here rather than from the object on every use.
+    std::vector<uint64_t> whole_weight_bytes(m.objects.size(), 0);
+    for (size_t id = 0; id < m.objects.size(); ++id) {
+      const ResourceObject& o = m.objects[id];
+      if (is_weight_kind(o.kind) && plan.keep[id] != Keep::lent) whole_weight_bytes[id] = o.bytes;
+    }
     for (size_t s = 0; s < n; ++s) {
       for (const auto& u : m.steps[s].uses) {
         if (u.object < 0 || size_t(u.object) >= m.objects.size()) return invalid("a use names no object");
         const size_t id = size_t(u.object);
         auto& run = weights[id];
         if (run.first == -2) continue;
-        const auto& o = m.objects[id];
-        if (!is_weight_kind(o.kind) || plan.keep[id] == Keep::lent || !o.bytes || u.slice != 0 ||
-            u.offset != 0 || u.bytes != o.bytes || u.access != Access::read ||
+        const uint64_t whole = whole_weight_bytes[id];
+        if (!whole || u.slice != 0 || u.offset != 0 || u.bytes != whole || u.access != Access::read ||
             run.last == int(s)) {
           run.first = -2;
           continue;
@@ -423,18 +437,31 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   };
 
   using Interval = std::pair<uint64_t, uint64_t>;  // [begin, end)
+  // Adds [begin, end) to the union `xs`. Every list given here is sorted with each interval starting past the end of
+  // the one before it (built by this function, a one-interval start, or such a list cut to one range), so the union is
+  // one splice in place: the list that sorting all intervals and merging each into the last (start <= its end) gives.
   const auto merge_into = [](std::vector<Interval>& xs, uint64_t begin, uint64_t end) {
     if (begin >= end) return;
-    xs.push_back({begin, end});
-    std::sort(xs.begin(), xs.end());
-    std::vector<Interval> merged;
-    for (const Interval& x : xs) {
-      if (!merged.empty() && x.first <= merged.back().second)
-        merged.back().second = std::max(merged.back().second, x.second);
-      else
-        merged.push_back(x);
+    if (xs.empty() || begin > xs.back().second) {
+      xs.push_back({begin, end});
+      return;
     }
-    xs = std::move(merged);
+    // The first interval ending at or past `begin`: those before it end before `begin` and stay apart.
+    auto lo = std::lower_bound(xs.begin(), xs.end(), begin,
+                               [](const Interval& x, uint64_t v) { return x.second < v; });
+    auto hi = lo;
+    uint64_t b = begin, e = end;
+    while (hi != xs.end() && hi->first <= e) {
+      b = std::min(b, hi->first);
+      e = std::max(e, hi->second);
+      ++hi;
+    }
+    if (lo == hi) {
+      xs.insert(lo, {b, e});
+    } else {
+      *lo = {b, e};
+      xs.erase(lo + 1, hi);
+    }
   };
   auto granule_union_bytes = [&](const std::vector<Interval>& ivs, uint64_t g, uint64_t cap) -> uint64_t {
     uint64_t touched = 0;
@@ -576,6 +603,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   };
 
+  r.gaps.reserve(gaps.size());  // every weight gap, at least
   auto process_piece = [&](std::pair<int, int> key, const std::vector<PieceUse>& uses) {
     const ResourceObject& o = m.objects[size_t(key.first)];
     const Keep how = plan.keep[size_t(key.first)];
@@ -1175,12 +1203,17 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   arena_opt.include_lent = options.include_lent_in_arena;
   arena_opt.optimize_wb_overlap = false;
   arena_opt.compute_legacy_vmm = false;
+  arena_opt.carried_prefill_bytes = options.carried_prefill_bytes;
   const StreamArenaSize arena = measure_stream_arena(m, plan, r, arena_opt);
   // An empty or fully filtered arena is a valid 0-byte plan.  On the inputs checked above, the planner fails only when
   // the walk's own piece lists break their open/release pairing; such a walk has no arena size, so it is refused rather
   // than priced as a 0-byte arena that every device budget would accept.
   if (!arena.valid) return invalid("the walk's streamed pieces do not pair into a transient arena");
   r.stream_arena_bytes = arena.arena_bytes;
+  r.carried_prefill_bytes = options.carried_prefill_bytes > 0
+                                ? ((options.carried_prefill_bytes + kStreamArenaAlignBytes - 1) /
+                                   kStreamArenaAlignBytes * kStreamArenaAlignBytes)
+                                : 0;
   r.peak_streamed_bytes = arena.peak_streamed_bytes;
   r.peak_transient_bytes = arena.peak_transient_bytes;
   r.arena_packing_waste_bytes =
@@ -1423,32 +1456,31 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   return r;
 }
 
-std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const ResourceManifest& manifest, int obj_id) {
-  if (obj_id < 0 || size_t(obj_id) >= manifest.objects.size()) return {};
-  const ResourceObject& o = manifest.objects[size_t(obj_id)];
+namespace {
+
+bool is_active_state_object(const ResourceObject& o) {
   const bool is_w = o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
                     o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights ||
                     o.kind == ObjectKind::drafter_weights;
-  if (!o.persistent || is_w || o.bytes == 0) return {};
-  std::vector<std::pair<uint64_t, uint64_t>> raw;
-  for (const auto& st : manifest.steps) {
-    for (const auto& u : st.uses) {
-      if (u.object != obj_id) continue;
-      if (u.bytes > 0 && u.offset < o.bytes) {
-        raw.push_back({u.offset, std::min(o.bytes, u.offset + u.bytes)});
-      }
-      if (writes(uint8_t(u.access))) {
-        const uint64_t wb = u.write_bytes ? u.write_bytes : u.bytes;
-        const uint64_t wo = (u.write_bytes == 0 && u.write_offset == 0) ? u.offset : u.write_offset;
-        if (wb > 0 && wo < o.bytes) {
-          raw.push_back({wo, std::min(o.bytes, wo + wb)});
-        }
-      }
-    }
+  return o.persistent && !is_w && o.bytes > 0;
+}
+
+// Appends the read and write intervals of one use of a state object of `object_bytes` bytes (clamped).
+template <class Push>
+void active_state_use_intervals(const interfaces::StepUse& u, uint64_t object_bytes, Push&& push) {
+  if (u.bytes > 0 && u.offset < object_bytes) push(u.offset, std::min(object_bytes, u.offset + u.bytes));
+  if (writes(uint8_t(u.access))) {
+    const uint64_t wb = u.write_bytes ? u.write_bytes : u.bytes;
+    const uint64_t wo = (u.write_bytes == 0 && u.write_offset == 0) ? u.offset : u.write_offset;
+    if (wb > 0 && wo < object_bytes) push(wo, std::min(object_bytes, wo + wb));
   }
-  if (raw.empty()) return {};
+}
+
+// Sorts `raw` and merges it into `merged` (cleared first).
+void merge_active_intervals(std::span<std::pair<uint64_t, uint64_t>> raw,
+                            std::vector<std::pair<uint64_t, uint64_t>>& merged) {
+  merged.clear();
   std::sort(raw.begin(), raw.end());
-  std::vector<std::pair<uint64_t, uint64_t>> merged;
   for (const auto& iv : raw) {
     if (iv.second <= iv.first) continue;
     if (!merged.empty() && iv.first <= merged.back().second) {
@@ -1457,38 +1489,101 @@ std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const Resource
       merged.push_back(iv);
     }
   }
+}
+
+uint64_t committed_of_intervals(uint64_t object_bytes, const std::vector<std::pair<uint64_t, uint64_t>>& ivs,
+                                uint64_t granule_bytes) {
+  if (ivs.empty()) return object_bytes;
+  if (granule_bytes == 0 || object_bytes < granule_bytes) {
+    uint64_t sum = 0;
+    for (const auto& iv : ivs) sum += iv.second - iv.first;
+    return std::min(object_bytes, sum);
+  }
+  uint64_t sum = 0;
+  bool open = false;
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  for (const auto& iv : ivs) {
+    const uint64_t glo = (iv.first / granule_bytes) * granule_bytes;
+    const uint64_t ghi = ((iv.second + granule_bytes - 1) / granule_bytes) * granule_bytes;
+    if (open && glo <= hi) {
+      hi = std::max(hi, ghi);
+    } else {
+      if (open) sum += hi - lo;
+      lo = glo;
+      hi = ghi;
+      open = true;
+    }
+  }
+  if (open) sum += hi - lo;
+  return std::min(object_bytes, sum);
+}
+
+}  // namespace
+
+std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const ResourceManifest& manifest, int obj_id) {
+  if (obj_id < 0 || size_t(obj_id) >= manifest.objects.size()) return {};
+  const ResourceObject& o = manifest.objects[size_t(obj_id)];
+  if (!is_active_state_object(o)) return {};
+  std::vector<std::pair<uint64_t, uint64_t>> raw;
+  for (const auto& st : manifest.steps) {
+    for (const auto& u : st.uses) {
+      if (u.object != obj_id) continue;
+      active_state_use_intervals(u, o.bytes, [&](uint64_t lo, uint64_t hi) { raw.push_back({lo, hi}); });
+    }
+  }
+  if (raw.empty()) return {};
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  merge_active_intervals(raw, merged);
   return merged;
 }
 
 uint64_t active_state_committed_bytes(const ResourceManifest& manifest, int obj_id, uint64_t granule_bytes) {
   if (obj_id < 0 || size_t(obj_id) >= manifest.objects.size()) return 0;
-  const ResourceObject& o = manifest.objects[size_t(obj_id)];
-  const auto ivs = active_state_intervals(manifest, obj_id);
-  if (ivs.empty()) return o.bytes;
-  if (granule_bytes == 0 || o.bytes < granule_bytes) {
-    uint64_t sum = 0;
-    for (const auto& iv : ivs) sum += iv.second - iv.first;
-    return std::min(o.bytes, sum);
+  return committed_of_intervals(manifest.objects[size_t(obj_id)].bytes, active_state_intervals(manifest, obj_id),
+                                granule_bytes);
+}
+
+std::vector<uint64_t> active_state_committed_bytes_all(const ResourceManifest& manifest, uint64_t granule_bytes) {
+  const size_t n_obj = manifest.objects.size();
+  std::vector<uint64_t> out(n_obj);
+  std::vector<uint8_t> tracked(n_obj);
+  for (size_t i = 0; i < n_obj; ++i) {
+    out[i] = manifest.objects[i].bytes;
+    tracked[i] = is_active_state_object(manifest.objects[i]) ? 1 : 0;
   }
-  std::vector<std::pair<uint64_t, uint64_t>> g_ivs;
-  for (const auto& iv : ivs) {
-    const uint64_t glo = (iv.first / granule_bytes) * granule_bytes;
-    const uint64_t ghi = ((iv.second + granule_bytes - 1) / granule_bytes) * granule_bytes;
-    if (!g_ivs.empty() && glo <= g_ivs.back().second) {
-      g_ivs.back().second = std::max(g_ivs.back().second, ghi);
-    } else {
-      g_ivs.push_back({glo, ghi});
+  // Each tracked object's intervals in step and use order (counted, then filled), as active_state_intervals collects.
+  std::vector<uint32_t> begin(n_obj + 1, 0);
+  auto for_each_interval = [&](auto&& push) {
+    for (const auto& st : manifest.steps) {
+      for (const auto& u : st.uses) {
+        if (u.object < 0 || size_t(u.object) >= n_obj || !tracked[size_t(u.object)]) continue;
+        const size_t id = size_t(u.object);
+        active_state_use_intervals(u, manifest.objects[id].bytes,
+                                   [&](uint64_t lo, uint64_t hi) { push(id, lo, hi); });
+      }
     }
+  };
+  for_each_interval([&](size_t id, uint64_t, uint64_t) { ++begin[id + 1]; });
+  for (size_t i = 0; i < n_obj; ++i) begin[i + 1] += begin[i];
+  std::vector<std::pair<uint64_t, uint64_t>> raw(begin[n_obj]);
+  std::vector<uint32_t> fill(begin.begin(), begin.end() - 1);
+  for_each_interval([&](size_t id, uint64_t lo, uint64_t hi) { raw[fill[id]++] = {lo, hi}; });
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  for (size_t i = 0; i < n_obj; ++i) {
+    if (begin[i] == begin[i + 1]) continue;
+    merge_active_intervals(std::span(raw.data() + begin[i], raw.data() + begin[i + 1]), merged);
+    out[i] = committed_of_intervals(manifest.objects[i].bytes, merged, granule_bytes);
   }
-  uint64_t sum = 0;
-  for (const auto& iv : g_ivs) sum += iv.second - iv.first;
-  return std::min(o.bytes, sum);
+  return out;
 }
 
 FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes,
                                        const std::unordered_map<uint64_t, uint64_t>* max_object_bytes,
-                                       const WalkPlan* walk_plan, const StreamArenaPlan* arena_plan) {
+                                       const WalkPlan* walk_plan, const StreamArenaPlan* arena_plan,
+                                       const PoolLayout* active_layout, const PoolLayout* decode_layout,
+                                       bool emit_promotions) {
   const WalkPlan default_wp = walk_plan ? WalkPlan{} : floor_plan(manifest);
   const WalkPlan& wp = walk_plan ? *walk_plan : default_wp;
   StreamArenaPlan computed_arena;
@@ -1707,17 +1802,28 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     }
     out.steps.push_back(fs);
   }
-  out.header.struct_size = uint32_t(sizeof(flyx_resource_plan));
-  out.header.phase = req.phase == interfaces::ManifestPhase::decode ? 1u : 0u;
+  out.is_decode = (req.phase == interfaces::ManifestPhase::decode);
+  out.header.struct_size = uint32_t(sizeof(flyx_res_pass_plan));
   out.header.session_id = req.session_id;
   out.header.rows = req.rows;
   out.header.pass_rows = req.pass_rows;
   out.header.sub_rows = req.sub_rows;
   out.header.order = req.order == interfaces::ManifestOrder::layer_by_layer ? 1 : 0;
-  out.header.peak_bytes = walk_result.peak_bytes;
   out.header.pull_ahead = walk_plan ? walk_plan->pull_ahead : 0;
+  out.header.stage_ahead = walk_plan ? walk_plan->stage_ahead : 0;
   out.header.max_workspace_bytes = max_ws;
+  out.header.held_peak_bytes = walk_result.held_peak_bytes;
+  out.header.pinned_peak_bytes = walk_result.host_peak_bytes;
+  out.header.pageable_peak_bytes = walk_result.host_pageable_peak_bytes;
+  out.header.stage_ring_bytes = walk_result.stage_ring_bytes;
+  out.header.stream_arena_bytes = (arena && arena->valid) ? arena->arena_bytes : 0;
+  out.header.stream_arena_align = (arena && arena->valid) ? arena->alignment_bytes : kStreamArenaAlignBytes;
+  out.header.carried_prefill_bytes =
+      (arena && arena->valid) ? arena->carried_prefill_bytes : walk_result.carried_prefill_bytes;
+  out.header.device_budget_bytes = 0;
   out.header.out_vmm_cost = nullptr;
+  out.header.out_active_classes_mask = nullptr;
+  out.header.out_object_host_tier = nullptr;
   for (const auto& p : walk_result.stage_before_first) {
     out.stage_before_first.push_back(make_plain_piece(p));
   }
@@ -1725,17 +1831,120 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     out.resident_spans.push_back(make_plain_piece(p));
   }
   out.cold_splits = wp.cold_splits;
+
+  // Emit core-owned resident slot assignments (fixed-VA markers + 256B-aligned pool slots).
+  PoolLayout derived_layout;
+  const PoolLayout* lay = (active_layout && active_layout->valid) ? active_layout : nullptr;
+  if (!lay) {
+    PoolLayoutRequest lreq;
+    lreq.fixed_va.assign(manifest.objects.size(), 0);
+    for (size_t i = 0; i < out.objects.size(); ++i) {
+      const flyx_res_object& fo = out.objects[i];
+      if (fo.resident == 0 || fo.bytes == 0) continue;
+      lreq.objects.push_back(int(i));
+      if (!is_weight_kind(static_cast<ObjectKind>(fo.kind))) lreq.fixed_va[i] = 1;
+    }
+    if (!lreq.objects.empty()) {
+      derived_layout = (req.phase == interfaces::ManifestPhase::prefill)
+                           ? build_prefill_resident_slots(manifest, lreq, out.header.stream_arena_bytes, decode_layout)
+                           : build_pool_layout(manifest, lreq);
+      if (derived_layout.valid) lay = &derived_layout;
+    }
+  }
+  if (lay) {
+    out.resident_slots.reserve(lay->fixed_objects.size() + lay->slots.size());
+    for (int oid : lay->fixed_objects) {
+      if (oid < 0 || size_t(oid) >= out.objects.size() || out.objects[size_t(oid)].bytes == 0) continue;
+      flyx_res_slot rs{};
+      rs.object = oid;
+      rs.flags = 0u;
+      rs.pool_offset = FLYX_RES_FIXED_VA;
+      rs.bytes = out.objects[size_t(oid)].bytes;
+      out.resident_slots.push_back(rs);
+    }
+    for (const PoolSlotLayout& s : lay->slots) {
+      if (s.object_id < 0 || size_t(s.object_id) >= out.objects.size() || s.bytes == 0) continue;
+      flyx_res_slot rs{};
+      rs.object = s.object_id;
+      const bool dual = s.dual_copy ||
+                        (walk_plan && size_t(s.object_id) < walk_plan->ownership.size() &&
+                         walk_plan->ownership[size_t(s.object_id)] == OwnershipPolicy::keep_host_for_streaming);
+      rs.flags = dual ? FLYX_RES_SLOT_DUAL_COPY : 0u;
+      rs.pool_offset = s.offset;
+      rs.bytes = s.bytes;
+      out.resident_slots.push_back(rs);
+    }
+  }
+
+  // Emit prefill clobber schedule and final-pass in-place promotion flags against `decode_layout`.
+  if (req.phase == interfaces::ManifestPhase::prefill && decode_layout && decode_layout->valid &&
+      !decode_layout->slots.empty()) {
+    std::vector<StepArenaWrite> writes;
+    if (out.header.carried_prefill_bytes > 0) {
+      writes.push_back({0, 0, out.header.carried_prefill_bytes, -1});
+    }
+    // Every resident slot above names an object of out.objects.
+    const std::vector<const PoolSlotLayout*> decode_slot = slots_by_object(*decode_layout, out.objects.size());
+    for (const flyx_res_slot& rs : out.resident_slots) {
+      if (rs.pool_offset == FLYX_RES_FIXED_VA || rs.bytes == 0) continue;
+      const PoolSlotLayout* ds = decode_slot[size_t(rs.object)];
+      if (ds && ds->offset == rs.pool_offset && ds->bytes == rs.bytes) continue;  // in-place survivor
+      writes.push_back({0, rs.pool_offset, rs.pool_offset + rs.bytes, rs.object});
+    }
+    for (const flyx_res_piece& fp : out.pull_before_first) {
+      if (fp.bytes > 0 && fp.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+        writes.push_back({0, fp.arena_offset, fp.arena_offset + fp.bytes, fp.object});
+      }
+    }
+    for (size_t si = 0; si < out.steps.size(); ++si) {
+      const flyx_res_step& st = out.steps[si];
+      if (st.workspace_bytes > 0 && st.workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+        writes.push_back({int(si), st.workspace_arena_offset, st.workspace_arena_offset + st.workspace_bytes, -1});
+      }
+      for (uint32_t k = 0; k < st.alloc_count; ++k) {
+        const flyx_res_piece& fp = out.pieces[st.alloc_offset + k];
+        if (fp.bytes > 0 && fp.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+          writes.push_back({int(si), fp.arena_offset, fp.arena_offset + fp.bytes, fp.object});
+        }
+      }
+      for (uint32_t k = 0; k < st.pull_count; ++k) {
+        const flyx_res_piece& fp = out.pieces[st.pull_offset + k];
+        if (fp.bytes > 0 && fp.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+          writes.push_back({int(si), fp.arena_offset, fp.arena_offset + fp.bytes, fp.object});
+        }
+      }
+    }
+    const std::vector<ClobberEntry> clobs = clobber_list(*decode_layout, writes);
+    out.clobbers.reserve(clobs.size());
+    for (const ClobberEntry& ce : clobs) {
+      flyx_res_clobber fc{};
+      fc.object = ce.object_id;
+      fc.first_write_step = ce.first_write_step;
+      fc.action = (ce.action == ClobberAction::drop) ? uint8_t(FLYX_RES_CLOBBER_DROP)
+                                                     : uint8_t(FLYX_RES_CLOBBER_EVICT);
+      out.clobbers.push_back(fc);
+    }
+    if (emit_promotions) {
+      std::vector<StreamedPull> pulls;
+      std::vector<flyx_res_piece*> pull_ptrs;
+      auto collect_pull = [&](int step, flyx_res_piece& fp) {
+        if (fp.bytes == 0 || fp.arena_offset == FLYX_RES_NO_ARENA_OFFSET) return;
+        pulls.push_back({fp.object, step, fp.arena_offset, fp.offset, fp.bytes, false});
+        pull_ptrs.push_back(&fp);
+      };
+      for (flyx_res_piece& fp : out.pull_before_first) collect_pull(0, fp);
+      for (size_t si = 0; si < out.steps.size(); ++si) {
+        const flyx_res_step& st = out.steps[si];
+        for (uint32_t k = 0; k < st.pull_count; ++k) collect_pull(int(si), out.pieces[st.pull_offset + k]);
+      }
+      compute_in_place_promotions(*decode_layout, writes, pulls);
+      for (size_t i = 0; i < pulls.size(); ++i) {
+        if (pulls[i].promote_in_place) pull_ptrs[i]->flags |= FLYX_RES_PIECE_PROMOTE;
+      }
+    }
+  }
+
   out.rebind_pointers();
-  out.header.pad_abi115 = 0;
-  out.header.stage_ahead = walk_plan ? walk_plan->stage_ahead : 0;
-  out.header.stream_arena_bytes = (arena && arena->valid) ? arena->arena_bytes : 0;
-  out.header.stream_arena_align = (arena && arena->valid) ? arena->alignment_bytes : kStreamArenaAlignBytes;
-  out.header.out_active_classes_mask = nullptr;
-  out.header.host_peak_bytes = walk_result.host_peak_bytes;
-  out.header.host_pageable_peak_bytes = walk_result.host_pageable_peak_bytes;
-  out.header.pad_abi120 = 0;
-  out.header.device_budget_bytes = 0;
-  out.header.out_object_host_pageable = nullptr;
   return out;
 }
 
@@ -1803,11 +2012,11 @@ TransitionHostDeltas transition_host_deltas(const interfaces::ResourceManifest& 
   return d;
 }
 
-uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t active_classes_mask,
+uint64_t simulate_flat_plan_held_peak(const flyx_res_pass_plan& plan, bool is_decode, uint32_t active_classes_mask,
                                       uint64_t granule_bytes, uint64_t existing_arena_mapped_bytes,
                                       int* peak_step_out) {
   if (peak_step_out) *peak_step_out = 0;
-  if (active_classes_mask == 0 || plan.phase == 2u) return 0;
+  if (active_classes_mask == 0) return 0;
   const uint64_t gran = granule_bytes > 0 ? granule_bytes : kLegacyVmmGranuleBytes;
   auto round_up_g = [&](uint64_t b) { return ceil_granules(b, gran) * gran; };
   auto obj_active = [&](int32_t obj_idx) -> bool {
@@ -1817,7 +2026,7 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
   };
   const bool ws_active = (active_classes_mask & kWorkspaceClassBit) != 0u;
 
-  uint64_t active_arena_end = 0;
+  uint64_t active_arena_end = !is_decode ? plan.carried_prefill_bytes : 0;
   auto scan_piece = [&](const flyx_res_piece& p) {
     if (p.bytes > 0 && obj_active(p.object) && p.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
       active_arena_end = std::max(active_arena_end, p.arena_offset + p.bytes);
@@ -1834,7 +2043,7 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
     for (uint32_t k = 0; k < st.release_count; ++k) scan_piece(plan.pieces[st.release_offset + k]);
   }
   const uint64_t needed_arena_bytes = active_arena_end > 0 ? plan.stream_arena_bytes : 0;
-  const bool release_arena_for_decode = (plan.phase == 1u && needed_arena_bytes == 0);
+  const bool release_arena_for_decode = (is_decode && needed_arena_bytes == 0);
   const uint64_t arena_mapped_target =
       release_arena_for_decode
           ? 0
@@ -1845,9 +2054,9 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
   uint64_t peak_dev_bytes = 0;
   int peak_step = 0;
   std::unordered_map<int32_t, std::vector<uint32_t>> sim_refs;
-  // PagedRuntime::load_plan skips these for every piece of a decode plan, resident pins included.
+  // PagedRuntime skips these for every piece of a decode plan, resident pins included.
   auto skip_decode_seq_object = [&](int32_t obj_idx) {
-    if (plan.phase != 1u || obj_idx < 0 || uint32_t(obj_idx) >= plan.n_objects) return false;
+    if (!is_decode || obj_idx < 0 || uint32_t(obj_idx) >= plan.n_objects) return false;
     const flyx_res_object& fo = plan.objects[obj_idx];
     return lives_in_decode_seq_allocation(interfaces::ObjectKind(fo.kind), interfaces::OwnerKind(fo.owner_kind));
   };

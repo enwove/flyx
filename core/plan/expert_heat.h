@@ -4,7 +4,9 @@
 // Models each physical layer's routing distribution over individual logical experts [0..E-1] by combining:
 //   1. Model-declared routing priors carried on ModelTree ModuleKind::expert leaves (ResourceObject::prior_heat);
 //   2. Online exponentially-decayed decode routing counts accumulated across completed requests;
-//   3. Prompt-specific routing histograms blended via an online maximum-likelihood mixture weight (prompt_mix in [0, 1]).
+//   3. Prompt-specific routing histograms blended via an online maximum-likelihood mixture weight (prompt_mix in [0, 1]);
+//   4. The in-flight reply's routes, weighed by a positive-part James-Stein weight: only the part of their departure
+//      from the blend above that multinomial sampling noise cannot explain moves the planning distribution.
 //
 // Pure math in core/plan: knows no model family, no backend internals, and no CUDA headers.
 #pragma once
@@ -24,7 +26,9 @@ class ExpertHeatTable {
   struct LayerStats {
     int n_experts = 0;
     bool has_prior = false;
+    bool empirical_prior = false;       // the prior is a measured decode profile (set_layer_prior(..., true))
     double prompt_mix = 0.0;
+    double active_decode_weight = 0.0;  // weight the in-flight reply's routes hold in the blend, in [0, 0.90]
     uint64_t prompt_hits = 0;
     uint64_t decode_hits = 0;
   };
@@ -35,8 +39,12 @@ class ExpertHeatTable {
   // Seed prior weights from a ResourceManifest's ObjectKind::expert_group objects (idempotent).
   void seed_from_manifest(const interfaces::ResourceManifest& manifest);
 
-  // Explicit per-layer prior setter (primarily for unit tests and external profiles).
-  void set_layer_prior(int phys_layer, std::span<const double> prior_weights);
+  // Explicit per-layer prior setter (unit tests and external profiles).  empirical_decode marks the weights as a
+  // measured decode routing profile (this machine's earlier replies) rather than a declared or synthetic prior: until
+  // this process has fitted prompt_mix from a finished reply, a prompt then moves at most kEmpiricalInitialPromptMixCap
+  // of the layer's mass instead of kInitialPromptMixCap, since prefill routing need not resemble decode routing and the
+  // profile already is decode routing.
+  void set_layer_prior(int phys_layer, std::span<const double> prior_weights, bool empirical_decode = false);
 
   // Ingest per-logical-expert routing counts observed during a prompt prefill pass.
   // Returns true if the layer's blended ranking distribution moved enough to bump version().
@@ -75,6 +83,10 @@ class ExpertHeatTable {
   uint64_t version() const { return version_; }
   LayerStats layer_stats(int phys_layer) const;
 
+  // Weight in [0, 0.90] the in-flight reply's routing counts take against the pre-reply distribution base_p
+  // (positive-part James-Stein shrinkage of a multinomial, whitened by the null covariance; see expert_heat.cpp).
+  static double active_decode_weight(std::span<const uint64_t> counts, std::span<const double> base_p);
+
   // Pure-math MLE helper exposed for unit testing:
   //   argmax_{alpha in [0, 1]} sum_e counts[e] * log(alpha * prompt_p[e] + (1 - alpha) * base_p[e]).
   static double fit_mixture(std::span<const uint64_t> counts, std::span<const double> prompt_p,
@@ -84,6 +96,7 @@ class ExpertHeatTable {
   struct LayerState {
     int n_experts = 0;
     bool has_prior = false;
+    bool empirical_prior = false;           // prior came from a measured decode profile
     std::vector<double> prior;              // normalized base prior (sums to 1.0 when has_prior)
     std::vector<double> decode_ema;         // exponentially-decayed decode routing counts
     std::vector<double> base_share;         // normalized prior + decode_ema (sums to 1.0)
@@ -92,6 +105,7 @@ class ExpertHeatTable {
     std::vector<double> blended_share;      // active normalized distribution for planning (sums to 1.0)
     double prompt_mix = 0.0;                // learned MLE mixture weight in [0, 1]
     double prompt_mix_obs = 0.0;            // number of decode mixture observations accumulated
+    double active_weight = 0.0;             // last active_decode_weight applied in recompute_blended
     uint64_t prompt_hits = 0;               // total routed visits in latest prompt
     uint64_t active_decode_hits = 0;        // cumulative routed visits in current in-flight decode reply
     uint64_t decode_hits = 0;               // cumulative decode visits ingested

@@ -214,12 +214,15 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix(h, k.vmm_map_bits);
   h = mix(h, k.vmm_unmap_bits);
   h = mix(h, k.vmm_access_bits);
+  h = mix(h, k.carried_prefill_bytes);
   h = mix(h, k.inputs_version);
+  h = mix(h, k.decode_pool_hash);
   return size_t(h);
 }
 
 PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
-                                                  const interfaces::ManifestRequest& mr) const {
+                                                  const interfaces::ManifestRequest& mr,
+                                                  uint64_t carried_prefill_bytes) const {
   CompileKey k;
   k.bm = req.bmodel;
   k.layout_hash = p.layout_hash;
@@ -249,7 +252,11 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
     k.vmm_unmap_bits = std::bit_cast<uint64_t>(req.vmm_cost->unmap_ms_per_granule);
     k.vmm_access_bits = std::bit_cast<uint64_t>(req.vmm_cost->access_ms_per_granule);
   }
+  k.carried_prefill_bytes = carried_prefill_bytes;
   k.inputs_version = inputs_version_;
+  // Only prefill passes emit clobbers[] / promotions against the live decode pool layout; decode plans key by their
+  // own layout_hash so returning to a previously compiled decode layout hits the cache even across invalidations.
+  k.decode_pool_hash = (p.phase == 0) ? decode_pool_hash_ : 0;
   return k;
 }
 
@@ -259,6 +266,25 @@ bool PlanAllocator::matches_active(const CompileKey& k) const {
   CompileKey any = k;
   any.pos_begin = kAnyPos;
   return any == active_key_;
+}
+
+void PlanAllocator::recompute_decode_pool_hash() {
+  if (decode_pool_slots_.empty()) {
+    decode_pool_hash_ = 0;
+    return;
+  }
+  std::vector<std::pair<uint64_t, ActivePoolSlot>> sorted(decode_pool_slots_.begin(), decode_pool_slots_.end());
+  std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+    return a.second.offset != b.second.offset ? a.second.offset < b.second.offset : a.first < b.first;
+  });
+  uint64_t h = 0xD3C0DE9001A7051ull;
+  for (const auto& [k, s] : sorted) {
+    h = mix(h, k);
+    h = mix(h, s.offset);
+    h = mix(h, s.bytes);
+    h = mix(h, s.dual_copy ? 1ull : 0ull);
+  }
+  decode_pool_hash_ = h ? h : 1ull;
 }
 
 void PlanAllocator::invalidate() noexcept {
@@ -271,6 +297,10 @@ void PlanAllocator::invalidate() noexcept {
   active_peaks_ = plan::WalkResult{};
   active_layers_.clear();
   active_weights_.reset();
+  decode_pool_slots_.clear();
+  fixed_va_weight_keys_.clear();
+  decode_pool_end_bytes_ = 0;
+  decode_pool_hash_ = 0;
   ++epoch_;
 }
 
@@ -325,6 +355,39 @@ void PlanAllocator::seed_bound_weights(const interfaces::ResourceManifest& manif
   }
 }
 
+void PlanAllocator::seed_decode_pool_layout(const interfaces::ResourceManifest& manifest,
+                                            const plan::PoolLayout& layout,
+                                            const std::vector<uint64_t>* actual_obj_bytes) {
+  decode_pool_slots_.clear();
+  fixed_va_weight_keys_.clear();
+  decode_pool_end_bytes_ = 0;
+  if (!layout.valid) {
+    decode_pool_hash_ = 0;
+    return;
+  }
+  for (int oid : layout.fixed_objects) {
+    if (oid < 0 || size_t(oid) >= manifest.objects.size()) continue;
+    const auto& o = manifest.objects[size_t(oid)];
+    if (is_weight_kind(o.kind)) fixed_va_weight_keys_.insert(key_of(o));
+  }
+  for (const plan::PoolSlotLayout& s : layout.slots) {
+    if (s.object_id < 0 || size_t(s.object_id) >= manifest.objects.size() || s.bytes == 0) continue;
+    if (actual_obj_bytes && size_t(s.object_id) < actual_obj_bytes->size()) {
+      const uint64_t ab = (*actual_obj_bytes)[size_t(s.object_id)];
+      if (ab > 0 && ab != s.bytes) continue;
+    }
+    const auto& o = manifest.objects[size_t(s.object_id)];
+    decode_pool_slots_[key_of(o)] = ActivePoolSlot{s.offset, s.bytes, s.dual_copy};
+    decode_pool_end_bytes_ = std::max(decode_pool_end_bytes_, s.offset + s.bytes);
+  }
+  recompute_decode_pool_hash();
+}
+
+void PlanAllocator::seed_last_decode_keys(const std::unordered_set<uint64_t>& resident_keys) {
+  last_decode_resident_keys_ = resident_keys;
+  last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
+}
+
 void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st) const {
   st->active_phase = active_phase_;
   st->active_kv_indexed = active_kv_indexed_;
@@ -357,10 +420,12 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
 
 bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
                                       const plan::WalkResult& peaks, PreparedExecution* out,
-                                      uint64_t* out_device_budget) {
+                                      uint64_t* out_device_budget,
+                                      const std::optional<plan::PrefillBudgets>* prefetched) {
   // No live budgets supplied (a mock, or a backend without memory facts): unchecked, and budget_checked says so.
-  if (!req.budget_for_shape) return true;
-  const std::optional<plan::PrefillBudgets> b = req.budget_for_shape(shape);
+  if (!req.budget_for_shape && !prefetched) return true;
+  const std::optional<plan::PrefillBudgets> queried = prefetched ? std::nullopt : req.budget_for_shape(shape);
+  const std::optional<plan::PrefillBudgets>& b = prefetched ? *prefetched : queried;
   if (!b) {
     out->failure = PrepareFailure::rejected;
     out->error = "PlanAllocator::prepare: the live budgets of the pass (rows=" + std::to_string(shape.rows) +
@@ -394,21 +459,31 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   out.layout_hash = p.layout_hash;
   out.shape = req.shape();
 
-  // Backend without set_resource_plan: a logical no-op (nothing is bound, so nothing becomes known).
+  // Backend without ABI 124 resource-plan hooks: a logical no-op (nothing is bound, so nothing becomes known).
   if (!req.api || !req.bmodel || !flyx_backend_has_resource_plan(req.api)) {
     out.ok = true;
     out.already_active = true;
     return out;
   }
 
+  // Query live prefill budgets once up front so carried_prefill_bytes enters both CompileKey and stream_arena
+  // packing without calling budget_for_shape twice (decode rounds never query on the fast path).
+  const bool prefetch_budget = (p.phase == 0 && req.budget_for_shape);
+  std::optional<plan::PrefillBudgets> prefetched_budget;
+  if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
+  const uint64_t carried_bytes = (p.phase == 0 && prefetched_budget) ? prefetched_budget->carried_prefill_bytes : 0;
+
   const interfaces::ManifestRequest mr = manifest_request(req, p);
-  const CompileKey ckey = make_key(req, p, mr);
+  const CompileKey ckey = make_key(req, p, mr, carried_bytes);
 
   // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
   // A prefill pass's budgets move with other sessions between passes: its bound peaks are checked again (one query a
   // pass). A decode round's never are: the steady fast path makes no query.
-  if (!req.seed_only && matches_active(ckey)) {
-    if (active_recheck_ && !check_live_budget(req, req.shape(), active_peaks_, &out)) return out;
+  if (matches_active(ckey)) {
+    if (active_recheck_ &&
+        !check_live_budget(req, req.shape(), active_peaks_, &out, nullptr,
+                           prefetch_budget ? &prefetched_budget : nullptr))
+      return out;
     ++fast_path_skips_;
     out.ok = true;
     out.already_active = true;
@@ -494,12 +569,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     contract.vmm = req.vmm_cost;
     contract.held_granule_bytes = req.held_granule_bytes;
     contract.include_lent_in_arena = req.include_lent_in_arena;
+    contract.carried_prefill_bytes = carried_bytes;
     const plan::WalkOptions wopt = plan::pass_walk_options(contract);
 
     const bool reuse_walk = reuse_manifest && planners_walk && p.walk_result.valid &&
                             p.walk_arena_mask == wopt.stream_arena_kind_mask &&
                             p.walk_include_lent == wopt.include_lent_in_arena &&
-                            p.walk_granule_bytes == wopt.held_granule_bytes;
+                            p.walk_granule_bytes == wopt.held_granule_bytes &&
+                            p.walk_carried_prefill_bytes == wopt.carried_prefill_bytes;
     plan::WalkResult computed_wr;
     if (!reuse_walk) {
       computed_wr = plan::walk(manifest, wp, wopt);
@@ -515,11 +592,47 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       return out;
     }
 
+    // Project active decode PoolLayout onto this pass's manifest (key-indexed so IDs may differ across manifests).
+    auto project_decode_layout = [&]() -> plan::PoolLayout {
+      plan::PoolLayout dl;
+      if (decode_pool_slots_.empty()) return dl;
+      dl.slots.reserve(decode_pool_slots_.size());
+      for (const auto& o : manifest.objects) {
+        if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
+        const auto sit = decode_pool_slots_.find(key_of(o));
+        if (sit == decode_pool_slots_.end() || sit->second.bytes != o.bytes) continue;
+        dl.slots.push_back({o.id, sit->second.offset, sit->second.bytes, sit->second.dual_copy});
+      }
+      std::sort(dl.slots.begin(), dl.slots.end(),
+                [](const plan::PoolSlotLayout& a, const plan::PoolSlotLayout& b) { return a.offset < b.offset; });
+      std::vector<plan::PoolSlotLayout> disjoint;
+      disjoint.reserve(dl.slots.size());
+      uint64_t prev_end = 0;
+      for (const auto& s : dl.slots) {
+        if (s.offset >= prev_end) {
+          disjoint.push_back(s);
+          prev_end = s.offset + s.bytes;
+          if (s.dual_copy) {
+            dl.dual_copy_bytes += s.bytes;
+            dl.dual_copy_boundary = std::max(dl.dual_copy_boundary, prev_end);
+          }
+        }
+      }
+      dl.slots.swap(disjoint);
+      dl.end_bytes = prev_end;
+      return dl;
+    };
+    const plan::PoolLayout cur_decode_layout = project_decode_layout();
+
     plan::StreamArenaOptions arena_opt;
     arena_opt.object_kind_mask = req.active_classes_mask;
     arena_opt.include_workspace = (p.phase == 0);
     arena_opt.include_lent = ckey.include_lent;
     arena_opt.compute_legacy_vmm = false;
+    arena_opt.carried_prefill_bytes = carried_bytes;
+    if (p.phase == 0 && !cur_decode_layout.slots.empty()) {
+      arena_opt.decode_layout = &cur_decode_layout;
+    }
     const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
     std::string arena_why;
     if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
@@ -529,8 +642,97 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       return out;
     }
 
+    // Build core-owned PoolLayout for this pass's resident objects.
+    plan::PoolLayoutRequest lreq;
+    lreq.fixed_va.assign(manifest.objects.size(), 0);
+    uint64_t packable_sum = 0;
+    for (const auto& o : manifest.objects) {
+      const size_t id = size_t(o.id);
+      if (id >= wp.keep.size() || wp.keep[id] != plan::Keep::resident || o.bytes == 0) continue;
+      lreq.objects.push_back(o.id);
+      if (!is_weight_kind(o.kind) || fixed_va_weight_keys_.count(key_of(o)) != 0) {
+        lreq.fixed_va[id] = 1;
+      } else {
+        packable_sum += (o.bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+      }
+    }
+    plan::PoolLayout active_pool_layout;
+    const uint64_t gran = ckey.granule_bytes > 0 ? ckey.granule_bytes : (2ull << 20);
+    const uint64_t prev_end = std::max(cur_decode_layout.end_bytes, decode_pool_end_bytes_);
+    const uint64_t prev_ceil = prev_end > 0 ? (((prev_end + gran - 1) / gran) * gran) : 0;
+    const uint64_t pack_ceil = packable_sum > 0 ? (((packable_sum + gran - 1) / gran) * gran) : 0;
+    if (p.phase == 1) {
+      active_pool_layout = cur_decode_layout.slots.empty()
+                               ? plan::build_pool_layout(manifest, lreq)
+                               : plan::update_pool_layout(manifest, lreq, &cur_decode_layout,
+                                                          std::max(prev_ceil, pack_ceil));
+      if (active_pool_layout.valid) {
+        active_pool_layout.dual_copy_bytes = 0;
+        active_pool_layout.dual_copy_boundary = 0;
+        for (plan::PoolSlotLayout& s : active_pool_layout.slots) {
+          const size_t id = size_t(s.object_id);
+          const bool single_copy =
+              (id < wp.ownership.size() && wp.ownership[id] == plan::OwnershipPolicy::single_copy) ||
+              (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_NONE));
+          s.dual_copy = !single_copy;
+          if (s.dual_copy) {
+            active_pool_layout.dual_copy_bytes += s.bytes;
+            active_pool_layout.dual_copy_boundary =
+                std::max(active_pool_layout.dual_copy_boundary, s.offset + s.bytes);
+          }
+        }
+      }
+    } else {
+      const uint64_t floor_aligned =
+          (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+      const uint64_t min_prefill_ceil =
+          ((floor_aligned + packable_sum + gran - 1) / gran) * gran;
+      uint64_t soft_ceil = std::max(prev_ceil, min_prefill_ceil);
+      uint64_t hard_ceil = soft_ceil;
+      uint64_t dev_cap = (prefetched_budget && prefetched_budget->device_bytes > 0) ? prefetched_budget->device_bytes : 0;
+      if (dev_cap == 0 && req.device_budget_ceiling_bytes > 0) {
+        dev_cap = req.device_budget_ceiling_bytes;
+      }
+      if (dev_cap > 0) {
+        // prefetched_budget->device_bytes already deducts session KV/state pool demand via kv_pool_usage; only
+        // subtract non-KV fixed-VA objects. Never pull hard_ceil below soft_ceil (>= prev_ceil): [0, prev_ceil)
+        // is already mapped for decode, and pulling top-of-pool weights down into retired prefill slots saves 0
+        // pool bytes while clobbering async-eviction slots and adding round-trip relocations.
+        uint64_t non_kv_fixed_sum = 0;
+        for (const auto& o : manifest.objects) {
+          const size_t id = size_t(o.id);
+          if (id < lreq.fixed_va.size() && lreq.fixed_va[id] != 0 && o.bytes > 0 &&
+              !plan::pool_layout_fixed_kind(o.kind)) {
+            non_kv_fixed_sum += ((o.bytes + gran - 1) / gran) * gran;
+          }
+        }
+        const uint64_t avail_pool =
+            (dev_cap > non_kv_fixed_sum) ? (((dev_cap - non_kv_fixed_sum) / gran) * gran) : 0;
+        hard_ceil = std::max(soft_ceil, avail_pool);
+      }
+      active_pool_layout = plan::build_prefill_resident_slots(
+          manifest, lreq, arena_plan.arena_bytes, cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout,
+          soft_ceil, hard_ceil);
+    }
+    if (!active_pool_layout.valid) {
+      out.failure = PrepareFailure::rejected;
+      out.error = "PlanAllocator::prepare pool layout failed: " + active_pool_layout.error;
+      return out;
+    }
+
     CompiledEntry compiled;
-    compiled.flat = plan::flatten_resource_plan(manifest, wr, mr, 0, nullptr, &wp, &arena_plan);
+    compiled.flat = plan::flatten_resource_plan(
+        manifest, wr, mr, 0, nullptr, &wp, &arena_plan, &active_pool_layout,
+        (p.phase == 0 && !cur_decode_layout.slots.empty()) ? &cur_decode_layout : nullptr,
+        /*emit_promotions=*/(p.phase == 0 && !cur_decode_layout.slots.empty()));
+    if (p.phase == 1) {
+      compiled.decode_slots.reserve(active_pool_layout.slots.size());
+      for (const plan::PoolSlotLayout& s : active_pool_layout.slots) {
+        compiled.decode_slots[key_of(manifest.objects[size_t(s.object_id)])] =
+            ActivePoolSlot{s.offset, s.bytes, s.dual_copy};
+      }
+      compiled.decode_pool_end = active_pool_layout.end_bytes;
+    }
     compiled.weights = bound_weights(manifest, compiled.flat);
     compiled.projected = !own_shape;
     compiled.retiered = proj.retiered;
@@ -577,42 +779,43 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
 
   // Check the walk about to be bound against this pass's live budgets (they move with other sessions), whoever chose
   // it: a cached, reused, projected or re-tiered walk alike, and the planner's own too (its verdict excuses nothing).
-  // A seed moves nothing.
   uint64_t live_device_budget = 0;
-  if (!req.seed_only && entry->recheck_peaks &&
-      !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget)) {
+  if (entry->recheck_peaks &&
+      !check_live_budget(req, entry->pass_shape, entry->peaks, &out, &live_device_budget,
+                         prefetch_budget ? &prefetched_budget : nullptr)) {
     return out;
   }
 
   // Everything the commit needs is allocated before the backend is called, so a successful call commits without
   // throwing; a failed or throwing call leaves the state unknown (the guard), never the previous phase.
   std::shared_ptr<const plan::ActiveWeightLayout> next_weights =
-      req.seed_only ? nullptr : restrict_weights(entry->weights, entry->flat, req.active_classes_mask);
-  std::vector<plan::LayerResidency2D> next_layers;
-  std::unordered_set<uint64_t> next_pinned;
-  std::unordered_set<uint64_t> next_pageable;
+      restrict_weights(entry->weights, entry->flat, req.active_classes_mask);
+  std::vector<plan::LayerResidency2D> next_layers = p.layers;
+  std::unordered_set<uint64_t> next_pinned = session_pinned_keys_;
+  std::unordered_set<uint64_t> next_pageable = host_pageable_keys_;
   bool inputs_changed = false;
-  if (!req.seed_only) {
-    next_layers = p.layers;
-    next_pinned = session_pinned_keys_;
-    next_pageable = host_pageable_keys_;
-    for (uint64_t k : entry->host_read_keys) {
-      inputs_changed |= next_pinned.insert(k).second;
-      if (has_fixed_host_tiers_) inputs_changed |= next_pageable.erase(k) > 0;
-    }
-    for (uint64_t k : entry->pageable_host_keys) {
-      inputs_changed |= next_pinned.erase(k) > 0;
-      if (has_fixed_host_tiers_) inputs_changed |= next_pageable.insert(k).second;
-    }
+  for (uint64_t k : entry->host_read_keys) {
+    inputs_changed |= next_pinned.insert(k).second;
+    if (has_fixed_host_tiers_) inputs_changed |= next_pageable.erase(k) > 0;
   }
-  plan::WalkResult next_peaks = req.seed_only ? plan::WalkResult{} : entry->peaks;  // scalars: no allocation
-  const bool sets_last_decode = req.seed_only || p.phase == 1;
+  for (uint64_t k : entry->pageable_host_keys) {
+    inputs_changed |= next_pinned.erase(k) > 0;
+    if (has_fixed_host_tiers_) inputs_changed |= next_pageable.insert(k).second;
+  }
+  plan::WalkResult next_peaks = entry->peaks;  // scalars: no allocation
+  const bool sets_last_decode = (p.phase == 1);
   std::unordered_set<uint64_t> next_last_decode;
-  if (sets_last_decode) next_last_decode = p.resident_keys;
+  std::unordered_map<uint64_t, ActivePoolSlot> next_decode_slots;
+  uint64_t next_decode_end = 0;
+  if (sets_last_decode) {
+    next_last_decode = p.resident_keys;
+    next_decode_slots = entry->decode_slots;
+    next_decode_end = entry->decode_pool_end;
+  }
   out.host_read_keys = entry->host_read_keys;
 
   uint32_t out_mask = req.active_classes_mask;
-  flyx_resource_plan cplan = *entry->flat.c_plan();
+  flyx_res_pass_plan cplan = *entry->flat.c_pass();
   cplan.session_id = mr.session_id;
   cplan.out_active_classes_mask = &out_mask;
   uint64_t dev_budget = live_device_budget;
@@ -621,14 +824,13 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
                                   : req.device_budget_ceiling_bytes;
   }
   cplan.device_budget_bytes = dev_budget;
-  std::vector<uint8_t> live_host_pageable;
-  if (!req.seed_only && cplan.n_objects > 0) {
-    live_host_pageable.assign(cplan.n_objects, uint8_t(0xFFu));
-    cplan.out_object_host_pageable = live_host_pageable.data();
+  std::vector<uint8_t> live_host_tier;
+  if (cplan.n_objects > 0) {
+    live_host_tier.assign(cplan.n_objects, uint8_t(0xFFu));
+    cplan.out_object_host_tier = live_host_tier.data();
   } else {
-    cplan.out_object_host_pageable = nullptr;
+    cplan.out_object_host_tier = nullptr;
   }
-  if (req.seed_only) cplan.phase = 4u;
 
   struct InvalidateUnlessCommitted {
     PlanAllocator* allocator;
@@ -637,18 +839,21 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       if (!committed) allocator->invalidate();
     }
   } guard{this};
-  if (req.api->set_resource_plan(req.bmodel, &cplan) != 0) {
+  const int rc = (p.phase == 1) ? req.api->enter_decode(req.bmodel, &cplan)
+                                : req.api->enter_prefill(req.bmodel, &cplan);
+  if (rc != 0) {
     out.failure = PrepareFailure::backend_unknown;
-    const char* berr = req.api->last_error ? req.api->last_error() : "set_resource_plan failed";
-    out.error = std::string("PlanAllocator::prepare set_resource_plan failed: ") + (berr ? berr : "unknown error");
+    const char* op = (p.phase == 1) ? "enter_decode" : "enter_prefill";
+    const char* berr = req.api->last_error ? req.api->last_error() : "resource publish failed";
+    out.error = std::string("PlanAllocator::prepare ") + op + " failed: " + (berr ? berr : "unknown error");
     return out;
   }
 
   // Reconcile allocator-owned host-tier facts against the backend's actual post-publish live backing (ABI 120)
   // whenever the backend reports them (mock backends leave sentinel 0xFF and keep intent-based updates above).
-  if (!req.seed_only && !live_host_pageable.empty()) {
+  if (!live_host_tier.empty()) {
     bool reported_any = false;
-    for (uint8_t v : live_host_pageable) {
+    for (uint8_t v : live_host_tier) {
       if (v != uint8_t(0xFFu)) {
         reported_any = true;
         break;
@@ -658,10 +863,15 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       next_pinned = session_pinned_keys_;
       next_pageable = host_pageable_keys_;
       for (uint32_t i = 0; i < cplan.n_objects; ++i) {
-        const uint8_t live = live_host_pageable[i];
-        if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
+        const uint8_t live = live_host_tier[i];
         const flyx_res_object& fo = entry->flat.objects[i];
         if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
+        if (sets_last_decode && live <= 2u) {
+          if (auto sit = next_decode_slots.find(fo.key); sit != next_decode_slots.end()) {
+            sit->second.dual_copy = (live <= 1u);
+          }
+        }
+        if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
         const uint64_t k = fo.key;
         if (live == 1u) {
           next_pinned.erase(k);
@@ -679,29 +889,35 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   if (sets_last_decode) {
     last_decode_resident_keys_.swap(next_last_decode);
     last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
+    if (decode_pool_slots_ != next_decode_slots || decode_pool_end_bytes_ != next_decode_end) {
+      decode_pool_slots_.swap(next_decode_slots);
+      decode_pool_end_bytes_ = next_decode_end;
+      // Content hash precomputed below without throwing? Compute inline via XOR/sort? No — keep decode_pool_hash_
+      // deterministic without allocation: recompute_decode_pool_hash only when decode slots changed.
+    }
   }
-  if (!req.seed_only) {
-    session_pinned_keys_.swap(next_pinned);
-    host_pageable_keys_.swap(next_pageable);
-    if (inputs_changed) mark_inputs_changed();
-    // The backend's own active classes bound what is known.
-    if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
-    active_valid_ = true;
-    active_key_ = ckey;
-    if (entry->pos_invariant) active_key_.pos_begin = kAnyPos;
-    // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
-    // same request again would bind the same tiers, so the bound key carries the post-publish version.
-    active_key_.inputs_version = inputs_version_;
-    active_phase_ = p.phase;
-    if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
-    active_layout_hash_ = entry->layout_hash;
-    active_recheck_ = p.phase == 0;
-    active_peaks_ = std::move(next_peaks);
-    active_layers_.swap(next_layers);
-    active_weights_ = std::move(next_weights);
-    ++epoch_;
-  }
+  session_pinned_keys_.swap(next_pinned);
+  host_pageable_keys_.swap(next_pageable);
+  if (inputs_changed) mark_inputs_changed();
+  // The backend's own active classes bound what is known.
+  if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
+  active_valid_ = true;
+  active_key_ = ckey;
+  if (entry->pos_invariant) active_key_.pos_begin = kAnyPos;
+  // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
+  // same request again would bind the same tiers, so the bound key carries the post-publish version.
+  active_key_.inputs_version = inputs_version_;
+  active_key_.decode_pool_hash = (p.phase == 0) ? decode_pool_hash_ : 0;
+  active_phase_ = p.phase;
+  if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
+  active_layout_hash_ = entry->layout_hash;
+  active_recheck_ = p.phase == 0;
+  active_peaks_ = std::move(next_peaks);
+  active_layers_.swap(next_layers);
+  active_weights_ = std::move(next_weights);
+  ++epoch_;
   guard.committed = true;
+  if (sets_last_decode) recompute_decode_pool_hash();
   out.out_active_classes_mask = out_mask;
   out.ok = true;
   return out;

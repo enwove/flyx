@@ -157,8 +157,8 @@ std::filesystem::path expert_path_folder(const std::string& option);
 // The file of a machine (its identity: the caller's text) and its text: a version line, the key, the rates, a checksum.
 // The rest of this header is CUDA-free (tests run it on the CPU); the last two need the device (expert_path_rates.cpp).
 uint64_t expert_path_key(const std::string& machine);
-// Stable machine ID for plan calibrations (core/plan/chooser.h), decoupled from the rates cache version so bumping the
-// rates file schema does not invalidate existing calibrations; returns 0 on an empty identity string.
+// Stable machine ID, decoupled from the rates cache version so bumping the rates file schema does not change it;
+// returns 0 on an empty identity string.
 uint64_t expert_path_machine_id_from_string(const std::string& machine);
 std::filesystem::path expert_path_file(const std::filesystem::path& folder, uint64_t key);
 std::string encode_path_rates(uint64_t key, const PathRates& r);

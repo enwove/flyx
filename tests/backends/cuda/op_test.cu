@@ -39,7 +39,12 @@ void test_qsa_all() {
   test_sparse_index_wide(true, true, true);
   test_sparse_index_indirection();
   test_sparse_index_prefill_tc();
+  test_qsa_decode_tc();
   test_sparse_index_rollback_and_prec();
+  test_qsa_select();
+  test_qsa_score_tc_fp8();
+  test_qsa_score_tc_bits();
+  test_qsa_score_vec();
   test_qsa_store_bits();
   test_qsa_fetch_probe();
   for (bool overflow : {false, true}) {
@@ -204,6 +209,7 @@ void run_shard_blocks() {
   test_lora_kernels();
   test_moe_lora();
   test_hc();
+  test_hc_prefill_tma_mix();
   test_qsa_all();
   test_ple();
   test_grouped_conv();
@@ -238,6 +244,11 @@ void run_shard_attention() {
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);             // one-kernel round path, 6 rows, a partial block
   test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);             // one-kernel round path, ck 2
+  for (const bool bf16_rows : {false, true}) {
+    test_gdn_conv_prep(GdnDims{2, 4, 128, 128, 4}, bf16_rows);  // Qwen3.5 head dims
+    test_gdn_conv_prep(GdnDims{2, 4, 64, 48, 4}, bf16_rows);    // half the block's dims, a partial value block
+    test_gdn_conv_prep(GdnDims{3, 3, 96, 64, 3}, bf16_rows);    // dk not a power of two, generic ck
+  }
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 300, 0, 1e-2);   // bf16 products (8 bits) into float32, as FLA's
   test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 200, 37, 1e-2);  // a pass starting inside a chunk
   test_gdn_chunk(GdnDims{2, 4, 128, 128, 4}, 1024, 0, 1e-2);  // a prefill chunk of the real size
@@ -285,6 +296,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
+    if (std::strcmp(argv[2], "hc_prefill") == 0) filtered_test = test_hc_prefill_tma_mix;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
     if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
@@ -302,7 +314,7 @@ int main(int argc, char** argv) {
                  "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] "
                  "[--filter attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|hc|gpt_oss|gemma4|moe_lora|prefill_shapes]\n");
+                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|hc|hc_prefill|gpt_oss|gemma4|moe_lora|prefill_shapes]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

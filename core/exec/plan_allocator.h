@@ -35,6 +35,7 @@
 
 #include "core/interfaces/model_tree.h"
 #include "core/plan/kv_geometry_key.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/unified_planner.h"
@@ -53,7 +54,6 @@ struct AllocateRequest {
   std::optional<plan::VmmCostModel> vmm_cost;
   uint64_t held_granule_bytes = 2ull << 20;
   bool include_lent_in_arena = true;
-  bool seed_only = false;  // true: ABI 107 phase=4 load-time seed of decode layout without moving weights yet
   plan::BuildManifestForRequestFn build_manifest;
   // Live budgets of a pass shape (device / pinned / RAM, each counting what the bound plan holds as reclaimable, so a
   // walk's whole peak is compared once: compute_prefill_budgets). Every prefill bind and every decode bind whose walk
@@ -126,6 +126,9 @@ class PlanAllocator {
   // treating already-packed single-copy experts as kMoveInUnknown.
   void seed_bound_weights(const interfaces::ResourceManifest& manifest, const plan::FlatResourcePlan& flat,
                           uint32_t active_classes_mask, const std::vector<uint64_t>* actual_obj_bytes = nullptr);
+  void seed_decode_pool_layout(const interfaces::ResourceManifest& manifest, const plan::PoolLayout& layout,
+                               const std::vector<uint64_t>* actual_obj_bytes = nullptr);
+  void seed_last_decode_keys(const std::unordered_set<uint64_t>& resident_keys);
 
   // The single producer of every allocator-owned RuntimeStateSnapshot field (active phase/layout/layers, host tiers,
   // previous decode keys, active_weights). active_weights is shared, never copied.  include_prefill_facts: also copy
@@ -191,11 +194,20 @@ class PlanAllocator {
     uint64_t vmm_map_bits = 0;
     uint64_t vmm_unmap_bits = 0;
     uint64_t vmm_access_bits = 0;
+    uint64_t carried_prefill_bytes = 0;
     uint64_t inputs_version = 0;
+    uint64_t decode_pool_hash = 0;
     bool operator==(const CompileKey&) const = default;
   };
   struct CompileKeyHash {
     size_t operator()(const CompileKey& k) const noexcept;
+  };
+
+  struct ActivePoolSlot {
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    bool dual_copy = false;
+    bool operator==(const ActivePoolSlot&) const = default;
   };
 
   struct CompiledEntry {
@@ -204,6 +216,8 @@ class PlanAllocator {
     std::vector<uint64_t> pageable_host_keys;
     // Keep::resident shared weights of the bound flat plan; known_classes_mask = the weight classes it declares.
     std::shared_ptr<const plan::ActiveWeightLayout> weights;
+    std::unordered_map<uint64_t, ActivePoolSlot> decode_slots;
+    uint64_t decode_pool_end = 0;
     uint64_t layout_hash = 0;  // bound layout (projected or re-tiered: the bound walk's own hash)
     bool projected = false;
     bool retiered = false;
@@ -218,13 +232,14 @@ class PlanAllocator {
   static constexpr int64_t kAnyPos = std::numeric_limits<int64_t>::min();
 
   CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
-                      const interfaces::ManifestRequest& mr) const;
+                      const interfaces::ManifestRequest& mr, uint64_t carried_prefill_bytes = 0) const;
   bool matches_active(const CompileKey& k) const;
   void mark_inputs_changed() { ++inputs_version_; }
   // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
   static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
                                 const plan::WalkResult& peaks, PreparedExecution* out,
-                                uint64_t* out_device_budget = nullptr);
+                                uint64_t* out_device_budget = nullptr,
+                                const std::optional<plan::PrefillBudgets>* prefetched = nullptr);
 
   std::unordered_map<CompileKey, CompiledEntry, CompileKeyHash> cache_;
   // make_key's geometry identities (make_key is const; the interner only memoizes).
@@ -249,6 +264,11 @@ class PlanAllocator {
   bool has_fixed_host_tiers_ = false;
   bool single_copy_experts_ = false;
   std::unordered_set<uint64_t> host_pageable_keys_;
+  std::unordered_map<uint64_t, ActivePoolSlot> decode_pool_slots_;
+  std::unordered_set<uint64_t> fixed_va_weight_keys_;
+  uint64_t decode_pool_end_bytes_ = 0;
+  uint64_t decode_pool_hash_ = 0;
+  void recompute_decode_pool_hash();
 
   uint64_t epoch_ = 0;
   uint64_t inputs_version_ = 0;

@@ -285,9 +285,14 @@ class Generation {
   bool cancelled() const;
   bool penalized() const { return g_.presence_penalty != 0.f || g_.frequency_penalty != 0.f; }
   // masked: the round's first token is chosen under the mask (fill_mask); again: that token is chosen again, the
-  // model's choice there refused.
-  void prepare_round(const RoundChoice& round, bool masked, bool again, flyx_gen_params* params, flyx_plan** plan);
-  bool launch(const RoundChoice& round, bool masked, bool again);
+  // model's choice there refused.  An adaptive choice the session's device cannot stop now (masked, or the backend's
+  // seq_stops_on_device says no) is launched as the fixed round it names, and *round says so (adaptive false, its
+  // plan's width).
+  void prepare_round(RoundChoice* round, bool masked, bool again, flyx_gen_params* params, flyx_plan** plan);
+  bool launch(RoundChoice round, bool masked, bool again);
+  // Tells the chooser which drafters' adaptive rounds the session's device stops now (Engine::drafter_stops_on_device):
+  // before every choice, as a session's graphs or its K/V's home may change between rounds.
+  void sync_device_stops();
   // The index of the first token of `r` the grammar or the thinking budget rejects, or -1; the tokens before it
   // advance both.  again: r's first token was chosen again (choose_again), the model's choice there refused.
   int rejected(const flyx_round_result& r, bool again);
@@ -369,6 +374,7 @@ class Generation {
   bool launch_idle_[FLYX_MAX_IN_FLIGHT] = {};
   uint64_t launch_epoch_[FLYX_MAX_IN_FLIGHT] = {};  // Engine::generation_epoch() at its launch
   double read_ms_ = 0;
+  double trace_read_ms_ = 0;  // last read timestamp for on_round_detail interval_ms (not cleared when untiming)
   bool alone_ = true;
 
   // Unified execution loop state (core/exec/execution_loop.h):

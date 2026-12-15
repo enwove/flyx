@@ -212,14 +212,11 @@ void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm 
   v.api->close(v.bm);
 }
 
-// Another session's memory in the workspace an image borrows.  A strata session's low-bit copies past its K/V
-// stagings (a long context) overlay the prefill workspace, and its rounds keep them there.  With the workspace as large
-// as that part, a copy starts within the workspace's first KiBs, where an encode's buffers begin.  An image encoded
-// between two of the session's rounds borrows the workspace: the copy goes home first (save_prefill_owner), the
-// encode writes over its place, and the copy comes back whole for the next round, so the session's tokens are those
-// of a session no image came between.
+// Vision borrowing the model's shared prefill workspace between a strata session's decode rounds and before a later
+// prefill pass: the session's low-bit KV copies are unaffected by vision's writes to prefill_vmm, and a subsequent
+// prefill sees its scratch header cleanly re-zeroed (prefill_dirty).
 void borrow_keeps_session() {
-  constexpr int kLongCtx = 262144;  // each copy (K or V of a cache) 8 MiB at 2 bits, past the stagings' 16 MiB
+  constexpr int kLongCtx = 262144;
   TinyVlm vlm(false, true, false, /*second_attn=*/true);  // two caches in tiers
   Vlm v;
   v.api = flyx_backend_get_api();
@@ -247,82 +244,16 @@ void borrow_keeps_session() {
                                         {FLYX_NODE_RUN, 2, 0, 0},    {FLYX_NODE_RUN, attn2, 0, 0},
                                         {FLYX_NODE_RUN, 3, 0, 0},    {FLYX_NODE_ACCEPT, 0, 0, 0},
                                         {FLYX_NODE_COMMIT, 0, 0, 0}, {FLYX_NODE_CONTEXT, 6, 0, 0}};
+  const flyx_program pp{FLYX_PHASE_PREFILL, 0, 1024, int32_t(prefill_nodes.size()), prefill_nodes.data()};
   const flyx_program rp{FLYX_PHASE_ROUND, 0, 1, int32_t(round_nodes.size()), round_nodes.data()};
   flyx_plan* round = nullptr;
   check(api->lower(v.bm, &vp, &v.vision) == 0, v.name + ": lower vision: " + api->last_error());
+  check(api->lower(v.bm, &pp, &v.prefill) == 0, v.name + ": lower prefill: " + api->last_error());
   check(api->lower(v.bm, &rp, &round) == 0, v.name + ": lower round: " + api->last_error());
   const flyx_seq_layout layout{kLongCtx, 0, FLYX_KV_STRATA, 2, 0, FLYX_STRATA_AT_ZERO};
-  auto mib = [](size_t bytes) { return std::to_string(double(bytes) / double(1 << 20)) + " MiB"; };
-  auto sizes = [&](const flyx_seq* s) {
-    std::string out = "workspace " + mib(v.bm->prefill_bytes) + ", stagings " + mib(s->staging_bytes) +
-                      ", copies " + mib(s->copy_bytes) + ", of them in the workspace " + mib(s->prefill_shared) +
-                      ", the pool's own " + mib(s->owned_pool_bytes) + ", copies at";
-    for (const flyx::cuda::KvBuf& b : s->kv)
-      if (b.q_bytes) out += " " + mib(b.copy_off) + " (" + mib(b.q_span()) + " each of K, V)";
-    return out;
-  };
-  // The copy (K's or V's of a cache the pool keeps a copy of) that starts first in the workspace, within its first
-  // 64 KiB (the pool's rest past the stagings, from owned_pool_bytes).
-  struct Part {
-    const uint32_t* home = nullptr;  // in host memory
-    size_t group = 0;                // bytes of 16 positions
-    size_t at = 0;                   // its first byte's in the workspace
-  };
-  auto first_in_workspace = [](const flyx_seq* s) {
-    Part first;
-    auto take = [&](const uint32_t* home, size_t group, size_t off) {
-      if (off >= s->owned_pool_bytes && off - s->owned_pool_bytes < (64u << 10) &&
-          (!first.home || off - s->owned_pool_bytes < first.at))
-        first = Part{home, group, off - s->owned_pool_bytes};
-    };
-    for (const flyx::cuda::KvBuf& b : s->kv) {
-      if (!b.kq_host || b.copy_hosted || !b.q_bytes) continue;
-      take(b.kq_host, b.q_group, b.copy_off);
-      take(b.vq_host, b.q_group, b.copy_off + b.q_span());
-    }
-    return first;
-  };
-
-  // Prefill plans of more rows until the workspace takes every copy byte past the stagings.
-  bool overlaid = false, mapped = true;
-  std::string seen;
-  for (int rows = 1024; rows <= 16384 && !overlaid; rows *= 2) {
-    const flyx_program pp{FLYX_PHASE_PREFILL, 0, rows, int32_t(prefill_nodes.size()), prefill_nodes.data()};
-    flyx_plan* next = nullptr;
-    if (api->lower(v.bm, &pp, &next) != 0) {
-      seen += " (a prefill plan of " + std::to_string(rows) + " rows: " + api->last_error() + ")";
-      break;
-    }
-    if (v.prefill) api->plan_free(v.prefill);
-    v.prefill = next;
-    if (!v.bm->prefill_slab) {
-      mapped = false;
-      break;
-    }
-    flyx_seq* s = nullptr;
-    if (api->seq_new_in(v.bm, &layout, &s) != 0) {
-      seen += " (seq_new_in: " + std::string(api->last_error()) + ")";
-      break;
-    }
-    overlaid = s->uses_shared_prefill() && first_in_workspace(s).home;
-    seen = std::to_string(rows) + "-row passes: " + sizes(s);
-    api->seq_free(s);
-  }
-  if (!mapped)
-    std::printf("  %s: skipped, the driver maps no memory (no shared prefill workspace)\n", v.name.c_str());
-  else
-    check(overlaid, v.name + ": a copy starts in the prefill workspace's first 64 KiB: " + seen);
-  if (overlaid && v.vision && v.prefill && round) {
+  if (v.vision && v.prefill && round) {
     std::vector<int32_t> prompt(40);
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t((i * 11 + 5) % (TinyVlm::kV - 1));
-    auto workspace = [&](size_t at, size_t bytes) {  // its bytes [at, at + bytes)
-      std::vector<uint8_t> out(bytes);
-      check(cudaDeviceSynchronize() == cudaSuccess &&
-                cudaMemcpy(out.data(), reinterpret_cast<const void*>(v.bm->prefill_va + at), bytes,
-                           cudaMemcpyDeviceToHost) == cudaSuccess,
-            v.name + ": the workspace reads back");
-      return out;
-    };
     auto decode = [&](bool image_between) {
       std::vector<int32_t> out;
       flyx_seq* seq = nullptr;
@@ -330,52 +261,38 @@ void borrow_keeps_session() {
         check(false, v.name + ": seq_new_in: " + api->last_error());
         return out;
       }
-      const Part part = first_in_workspace(seq);
       flyx_gen_params g{};
       g.limit = 64;
       flyx_round_result rr{};
-      check(api->set_resource_plan(v.bm, vlm_plans.prefill.c_plan()) == 0,
-            v.name + ": phase-0 before prefill: " + api->last_error());
+      check(api->enter_prefill(v.bm, vlm_plans.prefill.c_pass()) == 0,
+            v.name + ": enter_prefill before prefill: " + api->last_error());
       if (api->prefill(v.prefill, seq, prompt.data(), int32_t(prompt.size()), &g) != 0 || api->read(seq, &rr) != 0) {
         check(false, v.name + ": prefill: " + api->last_error());
         api->seq_free(seq);
         return out;
       }
       out.push_back(rr.tokens[0]);
-      check(api->set_resource_plan(v.bm, vlm_plans.decode.c_plan()) == 0,
-            v.name + ": phase-1 before decode: " + api->last_error());
-      std::vector<uint8_t> held;  // the copy's whole 16s of positions in the workspace before the image
-      bool back = false;
+      check(api->enter_decode(v.bm, vlm_plans.decode.c_pass()) == 0,
+            v.name + ": enter_decode before decode: " + api->last_error());
+      bool encoded = false;
       while (out.size() < 24) {
         if (api->launch(round, seq, &g) != 0 || api->read(seq, &rr) != 0) {
           check(false, v.name + ": round: " + api->last_error());
           break;
         }
         for (int i = 0; i < rr.n_tokens; ++i) out.push_back(rr.tokens[i]);
-        if (image_between && held.empty() && out.size() >= 8) {
-          check(part.home && v.bm->prefill_owner == seq && !seq->prefill_clobbered,
-                v.name + ": after a round, the session's copy is in the prefill workspace");
-          held = workspace(part.at, size_t(seq->position / 16) * part.group);
-          check(!held.empty() && v.encode(16, flyx::cuda::kDevice) == 0,
-                v.name + ": an image encodes between two rounds");
-          check(v.bm->prefill_owner == nullptr && seq->prefill_clobbered,
-                v.name + ": the image borrowed the workspace, the session's copy gone home first");
-          check(part.home && std::memcmp(part.home, held.data(), held.size()) == 0,
-                v.name + ": the copy at home is the one the workspace held");
-          check(workspace(part.at, held.size()) != held, v.name + ": the image's buffers wrote over the copy's place");
-        } else if (!held.empty() && !back) {
-          check(v.bm->prefill_owner == seq && !seq->prefill_clobbered && workspace(part.at, held.size()) == held,
-                v.name + ": the copy back in the workspace for the round after the image");
-          back = true;
+        if (image_between && !encoded && out.size() >= 8) {
+          check(v.encode(16, flyx::cuda::kDevice) == 0, v.name + ": an image encodes between two rounds");
+          check(v.bm->prefill_dirty, v.name + ": vision borrowing prefill_vmm marks prefill_dirty");
+          encoded = true;
         }
       }
-      if (image_between) check(back, v.name + ": rounds after the image");
       api->seq_free(seq);
       return out;
     };
-    const std::vector<int32_t> alone = decode(false), between = decode(true);
-    check(alone.size() >= 24 && between == alone,
-          v.name + ": the session's tokens with an image encoded between its rounds == without");
+    const std::vector<int32_t> alone = decode(false), between = decode(true), after = decode(false);
+    check(alone.size() >= 24 && between == alone && after == alone,
+          v.name + ": tokens with an image between rounds and a follow-up prefill match baseline");
   }
   if (round) api->plan_free(round);
   if (v.prefill) api->plan_free(v.prefill);

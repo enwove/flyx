@@ -57,15 +57,17 @@ class Model {
   // each (and one for plain decoding) and chooses among them every round by
   // their measured cost and the acceptance each drafter has had.
   virtual std::vector<int> draft_widths(int d) const = 0;
-  // Sorted verify checkpoints (subset of draft_widths(d)) for an intra-round
-  // adaptive stopping plan on drafter d; empty disables adaptive plans for d.
+  // Sorted verify checkpoints for an intra-round adaptive stopping plan on drafter d (each one of draft_widths(d), or
+  // 0 first where stop_mode(d) is FLYX_STOP_BLOCK: a round that verifies none of the block it drafted); empty
+  // disables adaptive plans for d.
   virtual std::vector<int> adaptive_checkpoints(int /*d*/) const { return {}; }
-  // A sequential drafter runs one step per draft, so stopping early saves the remaining steps.
+  // How drafter d's adaptive rounds stop (flyx_program::stop_mode): FLYX_STOP_NONE exactly where
+  // adaptive_checkpoints(d) is empty.  FLYX_STOP_BLOCK: its block is drafted at once, then a checkpoint is chosen;
+  // FLYX_STOP_STEP: a step a draft, and what is drafted is verified; FLYX_STOP_STEP_EARLIER: a draft step costs little
+  // beside the verify row it adds, so a stop may verify fewer drafts than it has.
+  virtual flyx_stop_mode stop_mode(int /*d*/) const { return FLYX_STOP_NONE; }
+  // A sequential drafter runs one step per draft (its draft cost grows with the width, whether or not it stops).
   virtual bool drafts_sequentially(int /*d*/) const { return false; }
-  // Whether one more draft of drafter d costs little beside the verify row it adds (a block drafted at once and
-  // refined a draft at a time): an adaptive round that stops may then verify fewer drafts than it has
-  // (flyx_program::earlier_checkpoints).  Where a draft step is a pass of a layer, what is drafted is verified.
-  virtual bool draft_steps_cheap(int /*d*/) const { return false; }
   // The drafts one pass of drafter d's block makes as it was trained (DFlash2: its block less one; MTP: its widest
   // chain): a tree round's trunk.  draft_widths may go past it (a DFlash2 block drafted wider).
   virtual int block_drafts(int d) const = 0;

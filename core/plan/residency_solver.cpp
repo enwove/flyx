@@ -338,12 +338,18 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
   // and VRAM comfortably fits their active demand-paged footprint (eliminates phantom host pinned/RAM charges
   // and avoids redundant KV D2H/H2D round-trips).
   const uint64_t kv_gran = base_wopt.vmm ? base_wopt.vmm->granule_bytes : base_wopt.held_granule_bytes;
+  // Every state object's committed bytes, read from one pass over the steps when first needed.
+  std::vector<uint64_t> kv_committed;
+  auto committed_bytes = [&](int id) {
+    if (kv_committed.empty()) kv_committed = active_state_committed_bytes_all(m, kv_gran);
+    return id >= 0 && size_t(id) < kv_committed.size() ? kv_committed[size_t(id)] : uint64_t(0);
+  };
   if (input.decode_resident_in_other_phase.size() == m.objects.size()) {
     uint64_t kv_res_bytes = 0;
     for (const auto& o : m.objects) {
       if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) &&
           input.decode_resident_in_other_phase[size_t(o.id)] != 0) {
-        kv_res_bytes += active_state_committed_bytes(m, o.id, kv_gran);
+        kv_res_bytes += committed_bytes(o.id);
       }
     }
     if (kv_res_bytes > 0 && kv_res_bytes <= pricer.kv_limit) {
@@ -431,6 +437,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       if (ev.timing.valid && input.price_move_in && !pricer.pricing) {
         ev.timing.move_in = count_move_in(m, cand_wp, input.move_in_source, input.must_be_resident,
                                           input.move_in_outside, move_in_gran, input.pack_resident_weights_in_pool);
+        ev.timing.move_in.stage_ring_alloc_bytes = ev.wr.stage_ring_bytes;
         ev.timing.move_in.ms = price_move_in_ms(ev.timing.move_in, input.speeds);
         ev.timing.total_ms += ev.timing.move_in.ms;
       }
@@ -523,7 +530,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       bool all_kv_decode_resident = !input.decode_resident_in_other_phase.empty();
       for (const auto& o : m.objects) {
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
-          all_kv_bytes += active_state_committed_bytes(m, o.id, kv_gran);
+          all_kv_bytes += committed_bytes(o.id);
           if (wp.keep[size_t(o.id)] != Keep::resident && o.bytes > 0) any_non_res_kv = true;
           if (o.kind == ObjectKind::kv_exact && o.bytes > 0 && !input.decode_resident_in_other_phase.empty() &&
               (size_t(o.id) >= input.decode_resident_in_other_phase.size() ||
@@ -797,7 +804,10 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
       c.leave_bytes += o.bytes;
       if (!packed) c.unmap_granules += ceil_granules(o.bytes, granule_bytes);
       if (src == kMoveInDeviceOnly) {
-        c.d2h_bytes += o.bytes;  // paged_runtime saves a single-copy retiree whole; it may move less (estimate)
+        // paged_runtime saves a single-copy retiree whole to its host tier; it may move less (estimate)
+        const bool pageable = (id < wp.host_pageable.size() && wp.host_pageable[id] != 0) ||
+                              (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE));
+        (pageable ? c.d2h_pageable_bytes : c.d2h_bytes) += o.bytes;
         c.estimated = true;
       }
       ++c.left_objects;
@@ -815,6 +825,8 @@ double price_move_in_ms(const MoveInCost& cost, const HardwareSpeeds& speeds) {
   tr.h2d_pinned_bytes = cost.h2d_pinned_bytes;
   tr.h2d_pageable_bytes = cost.h2d_pageable_bytes;
   tr.d2h_bytes = cost.d2h_bytes;  // vmm_granules stays 0: map and unmap are priced apart below
+  tr.d2h_pageable_bytes = cost.d2h_pageable_bytes;
+  tr.stage_ring_alloc_bytes = cost.stage_ring_alloc_bytes;
   double ms = speeds.price_transition_components(tr).total_ms;
   if (speeds.vmm && speeds.vmm->valid()) {
     ms += double(cost.map_granules) * (speeds.vmm->map_ms_per_granule + speeds.vmm->access_ms_per_granule) +
@@ -831,6 +843,7 @@ double price_move_in_ms(const MoveInCost& cost, const PrefillStepSpeeds& speeds)
   hs.stage_bytes_per_ms = speeds.stage_bytes_per_ms;
   hs.decode_copy_bytes_per_ms = speeds.decode_pageable_copy_bytes_per_ms > 0.0 ? speeds.decode_pageable_copy_bytes_per_ms
                                                                               : speeds.stage_bytes_per_ms;
+  hs.host_pin_alloc_bytes_per_ms = speeds.host_pin_alloc_bytes_per_ms;
   hs.vmm = speeds.vmm;
   return price_move_in_ms(cost, hs);
 }
@@ -1273,16 +1286,57 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
                       (walk_result.host_read_total > 0 ? n : 0) + (any_hosted ? n : 0));
   // Most recently issued write-back (copy-lane job id) per object, recorded only at end_step(s) below. A stage
   // issued at begin_step(s) therefore waits on write-backs of steps < s only, never on wb(s) itself.
-  std::unordered_map<int, int> last_wb_by_object;
-  last_wb_by_object.reserve(manifest.objects.size());
+  // Indexed by object id (allocated at the first write-back), a map only for ids outside the manifest.
+  std::vector<int> last_wb_by_object;
+  std::unordered_map<int, int> last_wb_by_other_object;
+  auto last_wb_of = [&](int object) -> int {
+    if (size_t(object) < last_wb_by_object.size()) return last_wb_by_object[size_t(object)];
+    if (last_wb_by_other_object.empty() || (object >= 0 && size_t(object) < manifest.objects.size())) return -1;
+    const auto it = last_wb_by_other_object.find(object);
+    return it == last_wb_by_other_object.end() ? -1 : it->second;
+  };
   // Unconsumed staging copies per piece key, oldest first, linked through staged_next[job id].
   struct StagedFifo {
     int head = -1;
     int tail = -1;
   };
-  std::unordered_map<StagedPieceKey, StagedFifo, StagedPieceKeyHash> staged;
-  staged.reserve(stage_pieces);
+  // Each manifest object's piece keys chain from staged_first[object] through staged_keys (allocated at the first
+  // stage; an object's pieces are few); a map holds the keys of ids outside the manifest.
+  struct StagedKeyFifo {
+    int slice = 0;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    StagedFifo fifo;
+    int next = -1;
+  };
+  std::vector<int> staged_first;
+  std::vector<StagedKeyFifo> staged_keys;
+  std::unordered_map<StagedPieceKey, StagedFifo, StagedPieceKeyHash> staged_other;
+  // The FIFO of `p`'s key; nullptr when absent and !create.
+  auto staged_fifo = [&](const Piece& p, bool create) -> StagedFifo* {
+    if (p.object < 0 || size_t(p.object) >= manifest.objects.size()) {
+      if (create) return &staged_other[{p.object, p.slice, p.offset, p.bytes}];
+      const auto it = staged_other.find({p.object, p.slice, p.offset, p.bytes});
+      return it == staged_other.end() ? nullptr : &it->second;
+    }
+    if (staged_first.empty()) {
+      if (!create) return nullptr;
+      staged_first.assign(manifest.objects.size(), -1);
+      staged_keys.reserve(stage_pieces);
+    }
+    int* link = &staged_first[size_t(p.object)];
+    while (*link >= 0) {
+      StagedKeyFifo& k = staged_keys[size_t(*link)];
+      if (k.slice == p.slice && k.offset == p.offset && k.bytes == p.bytes) return &k.fifo;
+      link = &k.next;
+    }
+    if (!create) return nullptr;
+    *link = int(staged_keys.size());
+    staged_keys.push_back({p.slice, p.offset, p.bytes, StagedFifo{}, -1});
+    return &staged_keys.back().fifo;
+  };
   std::vector<int> staged_next;
+  size_t staged_unconsumed = 0;  // staging copies no pull has read yet
   struct JobRange {
     int first = 0;
     int last = 0;  // exclusive
@@ -1302,13 +1356,14 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       // pageable) has no independent measured rate (stage_bytes_per_ms and the decode copy rate are the
       // pageable -> pinned direction; pcie_d2h_bytes_per_ms is device -> pinned bounce), so it stays
       // unmodelled rather than priced at a guessed bandwidth.
-      const auto wb_it = last_wb_by_object.find(p.object);
-      if (wb_it != last_wb_by_object.end()) lanes.wait_for(id, wb_it->second);
+      const int wb_job = last_wb_of(p.object);
+      if (wb_job >= 0) lanes.wait_for(id, wb_job);
       out.stage_bytes_total += p.bytes;
       if (staged_next.size() <= size_t(id)) staged_next.resize(size_t(id) + 1, -1);
-      StagedFifo& q = staged[{p.object, p.slice, p.offset, p.bytes}];
+      StagedFifo& q = *staged_fifo(p, /*create=*/true);
       (q.tail >= 0 ? staged_next[size_t(q.tail)] : q.head) = id;
       q.tail = id;
+      ++staged_unconsumed;
     }
     r.last = lanes.size();
     return r;
@@ -1321,12 +1376,14 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     for (const Piece& p : pieces) total_b += p.bytes;
     const int id = lanes.add(TransferLanes::kCopy, total_b, h2d_rate, issue_t, /*on_link=*/true);
     for (const Piece& p : pieces) {
+      if (staged_unconsumed == 0) break;  // nothing staged is left to read
       if (p.bytes == 0) continue;
-      const auto it = staged.find({p.object, p.slice, p.offset, p.bytes});
-      if (it == staged.end() || it->second.head < 0) continue;
-      const int stage_id = it->second.head;
-      it->second.head = staged_next[size_t(stage_id)];
-      if (it->second.head < 0) it->second.tail = -1;
+      StagedFifo* q = staged_fifo(p, /*create=*/false);
+      if (!q || q->head < 0) continue;
+      const int stage_id = q->head;
+      q->head = staged_next[size_t(stage_id)];
+      if (q->head < 0) q->tail = -1;
+      --staged_unconsumed;
       lanes.wait_for(id, stage_id);
     }
     return id;
@@ -1469,7 +1526,13 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       // snapshot in the backend and are not recorded; the zero-byte arena-release fence below is not a
       // write-back either and records nothing.
       for (const Piece& p : sw.write_back) {
-        if (p.bytes > 0 && p.object >= 0) last_wb_by_object[p.object] = wb_job;
+        if (p.bytes == 0 || p.object < 0) continue;
+        if (size_t(p.object) < manifest.objects.size()) {
+          if (last_wb_by_object.empty()) last_wb_by_object.assign(manifest.objects.size(), -1);
+          last_wb_by_object[size_t(p.object)] = wb_job;
+        } else {
+          last_wb_by_other_object[p.object] = wb_job;
+        }
       }
     } else {
       bool has_arena_release = false;
@@ -1561,20 +1624,45 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
         out.kv_reload_bytes += o.bytes;
       } else if (is_weight_object_kind(o.kind)) {
         out.decode_only_weight_bytes += o.bytes;
-        const bool is_pg = size_t(o.id) < plan.host_pageable.size() && plan.host_pageable[size_t(o.id)] != 0;
+        const bool is_pg =
+            (size_t(o.id) < plan.host_pageable.size() && plan.host_pageable[size_t(o.id)] != 0) ||
+            (size_t(o.id) < plan.host_tier.size() && plan.host_tier[size_t(o.id)] == int8_t(FLYX_RES_HOST_PAGEABLE));
         const bool non_exp = (o.kind != ObjectKind::expert_group && o.kind != ObjectKind::drafter_weights);
         const uint64_t gbytes = gran > 0 ? (ceil_granules(o.bytes, gran) * gran) : o.bytes;
         decode_cands.push_back({last_use_step[size_t(o.id)], o.id, o.bytes, gbytes, is_pg, non_exp});
       }
     }
-    std::sort(decode_cands.begin(), decode_cands.end(), [](const TailCand& a, const TailCand& b) {
-      // Match shared-pool layout (zones 5/6/7): pageable decode weights and always-resident dense/head weights get
-      // first claim on high_zone headroom so they survive prefill untouched with 0% eviction churn.
+    // Match shared-pool layout (zones 5/6/7): pageable decode weights and always-resident dense/head weights get
+    // first claim on high_zone headroom so they survive prefill untouched with 0% eviction churn.
+    const auto tail_before = [](const TailCand& a, const TailCand& b) {
       if (a.is_pageable != b.is_pageable) return a.is_pageable;
       if (a.is_non_expert != b.is_non_expert) return a.is_non_expert;
       if (a.last_step != b.last_step) return a.last_step < b.last_step;
       return a.id < b.id;
-    });
+    };
+    // The same order as one 64-bit key per candidate (pageable, non-expert, last step + 1, id; every id is >= 0 and
+    // every last step >= -1). Distinct keys make the order unique; two equal keys (one id listed twice) leave the tie
+    // to std::sort with the comparator itself.
+    bool keyed = n < (size_t(1) << 29);
+    std::vector<std::pair<uint64_t, uint32_t>> tail_keys(keyed ? decode_cands.size() : 0);
+    for (size_t i = 0; keyed && i < decode_cands.size(); ++i) {
+      const TailCand& c = decode_cands[i];
+      tail_keys[i] = {(uint64_t(c.is_pageable ? 0 : 1) << 63) | (uint64_t(c.is_non_expert ? 0 : 1) << 62) |
+                          (uint64_t(int64_t(c.last_step) + 1) << 32) | uint64_t(uint32_t(c.id)),
+                      uint32_t(i)};
+    }
+    if (keyed) {
+      std::sort(tail_keys.begin(), tail_keys.end());
+      for (size_t i = 1; i < tail_keys.size() && keyed; ++i) keyed = tail_keys[i].first != tail_keys[i - 1].first;
+    }
+    if (keyed) {
+      std::vector<TailCand> sorted;
+      sorted.reserve(decode_cands.size());
+      for (const auto& k : tail_keys) sorted.push_back(decode_cands[k.second]);
+      decode_cands = std::move(sorted);
+    } else {
+      std::sort(decode_cands.begin(), decode_cands.end(), tail_before);
+    }
     uint64_t rem_headroom =
         (transition->decode_held_peak_bytes > walk_result.held_peak_bytes)
             ? (transition->decode_held_peak_bytes - walk_result.held_peak_bytes)
@@ -2044,6 +2132,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   wopt.pack_resident_weights_in_pool = input.pack_resident_weights_in_pool;
   wopt.held_granule_bytes = input.held_granule_bytes;
   wopt.stage_bw_bytes_per_ms = input.speeds.stage_bytes_per_ms;
+  wopt.carried_prefill_bytes = input.budgets.carried_prefill_bytes;
 
   // Apply the same memory contract to every pass, including a narrower tail.
   CandidatePricer pricer;
@@ -2058,11 +2147,13 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     if (!input.must_be_resident.empty() && input.must_be_resident[size_t(o.id)] && is_weight_object_kind(o.kind))
       permanent += o.bytes;
   for (int k = 0; k < (pricing ? pricing->passes() : 1); ++k) {
-    const auto budget = pricing ? pricing->budgets(k).device_bytes : input.budgets.device_bytes;
+    const auto pass_b = pricing ? pricing->budgets(k) : input.budgets;
+    const auto budget = pass_b.device_bytes;
     if (!budget) continue;
     const auto& pass = pricing ? *pricing->manifest(k) : m;
     for (const auto& step : pass.steps) {
-      const uint64_t room = budget - std::min(budget, step.workspace_bytes());
+      const uint64_t step_ws = step.workspace_bytes() + pass_b.carried_prefill_bytes;
+      const uint64_t room = budget - std::min(budget, step_ws);
       pricer.resident_limit = std::min(pricer.resident_limit, room);
       uint64_t active = 0;
       for (const auto& u : step.uses) {

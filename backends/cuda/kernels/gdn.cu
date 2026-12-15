@@ -126,6 +126,37 @@ struct GdnConvStream {
   }
 };
 
+// Channel c's stream at row r0 of a pass: the window before row 0 (r0 == 0), else the ck - 1 rows of `mixed` before
+// r0 (a block of rows is never shorter than the window, so only the first block reads it).
+template <int CK, class TIn>
+__device__ __forceinline__ void gdn_conv_start(GdnConvStream<CK>& st, const TIn* mixed, int ld_mixed,
+                                               const float* conv_w, const float* w, int C, int ck, int c, int r0) {
+  if (r0 == 0) {
+    st.load_before(conv_w, w, C, ck, c);
+  } else if constexpr (CK > 0) {
+#pragma unroll
+    for (int j = 0; j < CK; ++j) st.cw[j] = conv_w[size_t(c) * CK + j];
+#pragma unroll
+    for (int j = 0; j < CK - 1; ++j) st.w[j] = in_value(mixed + size_t(r0 - (CK - 1) + j) * ld_mixed + c);
+  } else {
+    for (int j = 0; j < ck; ++j) st.cw[j] = conv_w[size_t(c) * ck + j];
+    for (int j = 0; j < ck - 1; ++j) st.w[j] = in_value(mixed + size_t(r0 - (ck - 1) + j) * ld_mixed + c);
+  }
+}
+
+// The window after a pass's last row into w_out, by the first block's stream: its own window when it took every row
+// (rows <= r_step), else the last ck - 1 rows (rows > r_step >= ck - 1: all from `mixed`).
+template <int CK, class TIn>
+__device__ __forceinline__ void gdn_conv_advance(const GdnConvStream<CK>& st, float* w_out, const TIn* mixed,
+                                                 int ld_mixed, int C, int ck, int c, int rows, int r_step) {
+  if (rows <= r_step) {
+    st.store_window(w_out, C, ck, c);
+  } else {
+    for (int j = 0; j < ck - 1; ++j)
+      w_out[size_t(j) * C + c] = in_value(mixed + size_t(rows - (ck - 1) + j) * ld_mixed + c);
+  }
+}
+
 // beta = sigmoid(b), g = -exp(A_log) * softplus(a + dt_bias).
 __device__ __forceinline__ void gdn_gates(float b, float a, float A_log, float dt_bias, float* beta, float* g) {
   *beta = sigm(b);
@@ -156,17 +187,7 @@ __global__ void k_gdn_conv(const TIn* __restrict__ mixed, int ld_mixed, const fl
   float* ws = snap_local >= 0 ? win + size_t(slot_of(P, snap_sel)) * win_stride : nullptr;
 
   GdnConvStream<CK> st;
-  if (blockIdx.y == 0) {
-    st.load_before(conv_w, w, C, ck, c);
-  } else if constexpr (CK > 0) {
-#pragma unroll
-    for (int j = 0; j < CK; ++j) st.cw[j] = conv_w[size_t(c) * CK + j];
-#pragma unroll
-    for (int j = 0; j < CK - 1; ++j) st.w[j] = in_value(mixed + size_t(r0 - (CK - 1) + j) * ld_mixed + c);
-  } else {
-    for (int j = 0; j < ck; ++j) st.cw[j] = conv_w[size_t(c) * ck + j];
-    for (int j = 0; j < ck - 1; ++j) st.w[j] = in_value(mixed + size_t(r0 - (ck - 1) + j) * ld_mixed + c);
-  }
+  gdn_conv_start(st, mixed, ld_mixed, conv_w, w, C, ck, c, r0);
   if (snap_local == 0) st.store_window(ws, C, ck, c);
 
   constexpr int kPipe = 4;
@@ -189,15 +210,9 @@ __global__ void k_gdn_conv(const TIn* __restrict__ mixed, int ld_mixed, const fl
       }
     }
   }
-  if (advance) {
-    float* w_out = win + size_t(slot_of(P, win_out_sel)) * win_stride;
-    if (rows <= kConvRows) {
-      st.store_window(w_out, C, ck, c);
-    } else {  // the last ck - 1 rows (rows > kConvRows >= ck - 1: all from mixed)
-      for (int j = 0; j < ck - 1; ++j)
-        w_out[size_t(j) * C + c] = in_value(mixed + size_t(rows - (ck - 1) + j) * ld_mixed + c);
-    }
-  }
+  if (advance)
+    gdn_conv_advance(st, win + size_t(slot_of(P, win_out_sel)) * win_stride, mixed, ld_mixed, C, ck, c, rows,
+                     kConvRows);
 }
 
 // A tree round's rows (rows <= kConvRows; the window is folded at the commit): row r's inputs before it are its
@@ -330,6 +345,147 @@ __global__ void k_gdn_prep(GdnBufs bufs, int bufs_sel, const TIn* b, const TIn* 
         gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), al, dtb,
                   &B[bufs.o_beta() + size_t(r) * d.nv + h], &B[bufs.o_g() + size_t(r) * d.nv + h]);
     }
+  }
+}
+
+// k_gdn_conv then k_gdn_prep in one kernel, for a prefill pass (slot_stride 0, dk <= 128): q and k stay in registers
+// between the conv and their normalisation, so the raw rows never go to memory and back.  Each value comes from the
+// same operations in the same order as in the two kernels (the shared stream and gates, prep's sums), so the bits are
+// theirs; a row does not depend on the strip it falls in.  grid (nk + ceil(vd / 128) + 1, ceil(rows / r_step)),
+// block 128: blocks < nk take a key head's q and k channels (thread i: dim i), the next ceil(vd / 128) the value
+// channels, the last beta and g; each over rows [r0, r0 + r_step).
+// 8 blocks an SM (64 registers) for ck = 4, 6 (80) for the generic instance (its runtime-indexed windows): no spills
+// either way (sm_120, CUDA 13.0); 8 blocks spill the generic one.
+template <int CK, class TIn = float>
+__global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
+    k_gdn_conv_prep(const TIn* __restrict__ mixed, int ld_mixed, const TIn* __restrict__ b, const TIn* __restrict__ a,
+                    int ld_ba, const float* __restrict__ conv_w, float* __restrict__ win, size_t win_stride,
+                    int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel, const float* __restrict__ A_log,
+                    const float* __restrict__ dt_bias, const DevParams* P, int rows, int r_step, int snap_sel,
+                    int snap_row) {
+  pdl_trigger();
+  constexpr int kPipe = 4;  // rows whose inputs load together
+  const GdnDims d = bufs.d;
+  const int C = d.C(), ck = CK > 0 ? CK : d.ck;
+  const int kd = d.nk * d.dk, vd = d.nv * d.dv, v_blocks = (vd + 127) / 128;
+  const int bx = blockIdx.x, i = threadIdx.x;
+  const int r0 = int(blockIdx.y) * r_step, n = min(r_step, rows - r0);
+  float* __restrict__ B = slot_base(bufs, P, bufs_sel);
+  if (bx == d.nk + v_blocks) {  // gates: (row, head) pairs across the block
+    for (int e = i; e < n * d.nv; e += blockDim.x) {
+      const int r = r0 + e / d.nv, h = e % d.nv;
+      gdn_gates(in_value(b + size_t(r) * ld_ba + h), in_value(a + size_t(r) * ld_ba + h), A_log[h], dt_bias[h],
+                &B[bufs.o_beta() + size_t(r) * d.nv + h], &B[bufs.o_g() + size_t(r) * d.nv + h]);
+    }
+    return;
+  }
+  const float* w = win + size_t(slot_of(P, win_sel)) * win_stride;
+  float* w_out = win_out_sel >= 0 && blockIdx.y == 0 ? win + size_t(slot_of(P, win_out_sel)) * win_stride : nullptr;
+  const int snap_local = (snap_sel >= 0 && int(blockIdx.y) == max(snap_row - 1, 0) / r_step) ? (snap_row - r0) : -1;
+  float* ws = snap_local >= 0 ? win + size_t(slot_of(P, snap_sel)) * win_stride : nullptr;
+
+  if (bx >= d.nk) {  // value channels: k_gdn_conv's loop
+    const int v = (bx - d.nk) * 128 + i, c = 2 * kd + v;
+    if (v >= vd) return;
+    GdnConvStream<CK> st;
+    gdn_conv_start(st, mixed, ld_mixed, conv_w, w, C, ck, c, r0);
+    if (snap_local == 0) st.store_window(ws, C, ck, c);
+    float* out = B + bufs.o_v() + size_t(r0) * vd + v;
+    float xv[kPipe];
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k)
+      if (k < n) xv[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + c);
+    for (int rb = 0; rb < n; rb += kPipe) {
+      float nx[kPipe];  // the next rows' inputs load while these compute
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k)
+        if (rb + kPipe + k < n) nx[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + c);
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k) {
+        const int r = rb + k;
+        if (r < n) {
+          out[size_t(r) * vd] = st.step(xv[k], ck);
+          if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kPipe; ++k) xv[k] = nx[k];
+    }
+    if (w_out) gdn_conv_advance(st, w_out, mixed, ld_mixed, C, ck, c, rows, r_step);
+    return;
+  }
+
+  // Key head bx: q and k dim i, normalised as k_gdn_prep (4 warps, double-buffered partial sums: 1 barrier per kPipe
+  // rows, the same bits).
+  __shared__ float sq[2][kPipe][4], sk[2][kPipe][4];
+  const int lane = i & 31, warp = i >> 5;
+  const bool dim = i < d.dk;
+  const int cq = bx * d.dk + i, ckey = kd + cq;
+  const float inv_sq_dk = __frsqrt_rn(float(d.dk));
+  GdnConvStream<CK> sq_st, sk_st;
+  if (dim) {
+    gdn_conv_start(sq_st, mixed, ld_mixed, conv_w, w, C, ck, cq, r0);
+    gdn_conv_start(sk_st, mixed, ld_mixed, conv_w, w, C, ck, ckey, r0);
+    if (snap_local == 0) {
+      sq_st.store_window(ws, C, ck, cq);
+      sk_st.store_window(ws, C, ck, ckey);
+    }
+  }
+  float* qn = bufs.qn_ptr(B) + size_t(r0) * kd + cq;
+  float* kn = B + bufs.o_kn() + size_t(r0) * kd + cq;
+  float xq[kPipe] = {}, xk[kPipe] = {};
+#pragma unroll
+  for (int k = 0; k < kPipe; ++k)
+    if (dim && k < n) {
+      xq[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + cq);
+      xk[k] = in_value(mixed + size_t(r0 + k) * ld_mixed + ckey);
+    }
+  for (int rb = 0; rb < n; rb += kPipe) {
+    float nq[kPipe] = {}, nk[kPipe] = {};
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k)
+      if (dim && rb + kPipe + k < n) {
+        nq[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + cq);
+        nk[k] = in_value(mixed + size_t(r0 + rb + kPipe + k) * ld_mixed + ckey);
+      }
+    const int sb = (rb / kPipe) & 1;
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) {
+      const int r = rb + k;
+      if (r < n) {
+        float q = 0.f, kv = 0.f;
+        if (dim) {
+          q = sq_st.step(xq[k], ck);
+          kv = sk_st.step(xk[k], ck);
+          if (r + 1 == snap_local) {
+            sq_st.store_window(ws, C, ck, cq);
+            sk_st.store_window(ws, C, ck, ckey);
+          }
+        }
+        xq[k] = q;
+        xk[k] = kv;
+        const float wq = warp_sum(__fmul_rn(q, q));
+        const float wk = warp_sum(__fmul_rn(kv, kv));
+        if (lane == 0) sq[sb][k][warp] = wq, sk[sb][k][warp] = wk;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) {
+      const int r = rb + k;
+      if (dim && r < n) {
+        const float iq = rsqrtf(((sq[sb][k][0] + sq[sb][k][2]) + (sq[sb][k][1] + sq[sb][k][3])) + 1e-6f);
+        const float ik = rsqrtf(((sk[sb][k][0] + sk[sb][k][2]) + (sk[sb][k][1] + sk[sb][k][3])) + 1e-6f);
+        qn[size_t(r) * kd] = xq[k] * iq * inv_sq_dk;
+        kn[size_t(r) * kd] = xk[k] * ik;
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < kPipe; ++k) xq[k] = nq[k], xk[k] = nk[k];
+  }
+  if (w_out && dim) {
+    gdn_conv_advance(sq_st, w_out, mixed, ld_mixed, C, ck, cq, rows, r_step);
+    gdn_conv_advance(sk_st, w_out, mixed, ld_mixed, C, ck, ckey, rows, r_step);
   }
 }
 
@@ -983,6 +1139,51 @@ void gdn_conv(const bf16* mixed, int ld_mixed, const float* conv_w, float* win, 
   else
     k_gdn_conv<0, bf16><<<grid, 256, 0, st>>>(mixed, ld_mixed, conv_w, win, win_stride, win_sel, win_out_sel,
                                               kSkipNever, bufs, bufs_sel, P, rows, snap_sel, snap_row);
+}
+
+namespace {
+// Rows a block of k_gdn_conv_prep takes: 16 (matching kConvRows: keeps wave balance across Q/K and V blocks and keeps
+// strips small in L2; beats 32/64/128 at both 1024 and 8192 rows). Never changes a bit.
+int gdn_conv_prep_rows(int) { return 16; }
+
+template <class TIn>
+bool launch_gdn_conv_prep(const TIn* mixed, int ld_mixed, const TIn* b, const TIn* a, int ld_ba, const float* conv_w,
+                          float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
+                          const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                          int snap_sel, int snap_row, int r_step) {
+  const GdnDims& d = bufs.d;
+  if (bufs.slot_stride != 0 || d.dk < 1 || d.dk > 128 || d.ck < 1 || d.ck > 8) return false;
+  if (rows <= 0) return true;
+  if (r_step <= 0) r_step = gdn_conv_prep_rows(rows);
+  r_step = std::max(r_step, 8);  // >= ck - 1: only the first block reads the window
+  if (snap_row < 0 || snap_row > rows) snap_sel = -1;
+  const dim3 grid(d.nk + ceil_div(d.nv * d.dv, 128) + 1, ceil_div(rows, r_step));
+  if (d.ck == 4)
+    k_gdn_conv_prep<4, TIn><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                                   win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, r_step,
+                                                   snap_sel, snap_row);
+  else
+    k_gdn_conv_prep<0, TIn><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                                   win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, r_step,
+                                                   snap_sel, snap_row);
+  return true;
+}
+}  // namespace
+
+bool gdn_conv_prep(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel, int snap_row, int r_step) {
+  return launch_gdn_conv_prep(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel, win_out_sel, bufs,
+                              bufs_sel, A_log, dt_bias, P, rows, st, snap_sel, snap_row, r_step);
+}
+
+bool gdn_conv_prep(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a, int ld_ba, const float* conv_w,
+                   float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
+                   const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
+                   int snap_sel, int snap_row, int r_step) {
+  return launch_gdn_conv_prep(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel, win_out_sel, bufs,
+                              bufs_sel, A_log, dt_bias, P, rows, st, snap_sel, snap_row, r_step);
 }
 
 namespace {

@@ -26,7 +26,6 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
-#include "core/plan/joint_fit.h"
 #include "core/plan/prefill_passes.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
@@ -41,6 +40,12 @@ using namespace flyx;
 using flyx::test::check;
 namespace {
 using Json = nlohmann::json;
+
+// The n-gram table placements the tests run: FLYX_PLE_DISK twice, with no row cache (kPleDiskUncached) and through a
+// row cache of 1 KiB (a few rows, so that hits, misses and evictions all happen).
+constexpr flyx_ple_placement kPleDiskUncached = flyx_ple_placement(100);  // not an ABI value: the tests' own
+int ple_place(int tier) { return tier == kPleDiskUncached ? FLYX_PLE_DISK : tier; }
+uint64_t ple_hot(int tier) { return tier == kPleDiskUncached ? 0 : 1024; }
 
 Json placement(bool dense, bool experts, int first_host = 0, int groups = 0) {
   Json rules = Json::array();
@@ -205,7 +210,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
       golden.at("reference64").get<std::vector<std::vector<double>>>();
   const auto cpu_logits = backend == "cuda" ? reference_trace(stem, prompt) : std::vector<float>();
   std::vector<float> baseline, decode_baseline;
-  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
     if (!parent && tier != FLYX_PLE_GPU) continue;
     EngineOptions opt;
     opt.backend = backend;
@@ -214,8 +219,8 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
           std::string(fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0") + extra;
     opt.prefill_chunk = 32;
     opt.max_ctx = 128;
-    opt.ple_placement = tier;
-    opt.ple_hot_bytes = 1024;
+    opt.ple_placement = ple_place(tier);
+    opt.ple_hot_bytes = ple_hot(tier);
     opt.shards = shards;
     opt.drafter = drafter;
     Engine engine;
@@ -577,34 +582,32 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
 
     // Verify all 4 PLE tiers produce identical drafted tokens with standalone MTP.
     if (parent) {
-      for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+      for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
         auto opt = base_opts(backend, fused);
         opt.drafter = "mtp";
         opt.drafter_files = {dir + "/qwen4exp_mtp_full.gguf"};
-        opt.ple_placement = tier;
-        opt.ple_hot_bytes = 1024;
+        opt.ple_placement = ple_place(tier);
+        opt.ple_hot_bytes = ple_hot(tier);
         Engine eng;
         load_or_throw(eng, model_path, opt, "mtp PLE tier " + std::to_string(tier));
         check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
               "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
       }
 
-      // An adaptive MTP round beside a PLE table off the GPU verifies the checkpoint its policy rates best.  Where the
-      // table is a store (disk, hybrid), host calls gather its rows, and no conditional graph body may hold one: the
-      // round runs flat at the checkpoint the policy picks before any draft.  Before, such a round drafted and verified
-      // the widest checkpoint every time (Qwen4-35B-A3B UD-IQ4_XS on an RTX 5070 Ti 16 GB under Windows, its table a
-      // store: 16 rows a round for 2.2 tokens, 45 tok/s against plain's 124).  A policy whose lambda prices every draft
-      // past the first checkpoint above what it can give stops there; one at 0, at the last.  Either way the tokens
-      // are plain decoding's.
+      // An adaptive MTP plan beside a PLE table off the GPU.  Host calls read a store's rows (host memory or disk), and
+      // no conditional graph body may hold one: the round graph reads them in its root (adaptive_graph.cpp), the
+      // decided branch's rows beside the target's nodes before the PLE block, so the session's rounds stop on the
+      // device at every tier (seq_stops_on_device 1, ABI 122).  A policy whose lambda prices every draft past the
+      // first checkpoint above what it can give stops there, one at 0 at the last.  The tokens are plain decoding's.
       if (backend == "cuda") {
         const auto want48 = fresh_generate(plain, make_text_req(prompt, 48, false));
         require(want48.size() == 48, "plain 48-token reference");
-        for (int tier : {FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+        for (int tier : {FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
           auto opt = base_opts(backend, fused);
           opt.drafter = "mtp";
           opt.drafter_files = {dir + "/qwen4exp_mtp_full.gguf"};
-          opt.ple_placement = tier;
-          opt.ple_hot_bytes = 1024;
+          opt.ple_placement = ple_place(tier);
+          opt.ple_hot_bytes = ple_hot(tier);
           opt.lookup = false;
           opt.lookup_given = true;
           opt.adaptive = true;
@@ -617,6 +620,15 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
                   what + ": an adaptive plan");
           const std::vector<int> cps = eng.adaptive_checkpoints()[0];
           const auto* api = eng.api();
+          bool stops = false;
+          {
+            Session s(&eng);
+            std::string serr;
+            require(s.init(&serr), serr);
+            stops = api->seq_stops_on_device(s.seq(), ap) != 0;
+            check(stops, what + ": a session reading a PLE store off the device stops on the device");
+            check(eng.seq_stops_on_device(s.seq(), ap) == stops, what + ": the engine asks the backend");
+          }
           for (const bool first : {true, false}) {
             flyx_stop_policy pol{};
             pol.enabled = 1;
@@ -1242,10 +1254,10 @@ void test_vision(const std::string& dir, const std::string& backend, bool fused)
             tag + " vision chunk=" + std::to_string(chunk) + " matches chunk=32");
     }
     if (parent) {
-      for (int tier : {FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+      for (int tier : {FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
         auto topt = opt;
-        topt.ple_placement = tier;
-        topt.ple_hot_bytes = 1024;
+        topt.ple_placement = ple_place(tier);
+        topt.ple_hot_bytes = ple_hot(tier);
         Engine te;
         load_or_throw(te, model_path, topt, "parent vision PLE tier " + std::to_string(tier));
         check(fresh_generate(te, req_greedy) == want_greedy,
@@ -1505,8 +1517,8 @@ std::vector<float> trace_of(const std::string& file, const std::vector<std::stri
   if (!extra.empty()) opt.backend_options += "," + extra;
   opt.resource_plan_file = plan;
   if (!plan.empty()) opt.prefill_chunk = 1;
-  opt.ple_placement = tier;
-  opt.ple_hot_bytes = 1024;
+  opt.ple_placement = ple_place(tier);
+  opt.ple_hot_bytes = ple_hot(tier);
   opt.shards = shards;
   Engine engine;
   load_or_throw(engine, file, opt, file);
@@ -1570,7 +1582,7 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
         "rope.scaling.yarn_truncate=false changes the logits relative to truncated YaRN (" + backend + ")");
   check(same_bits(trace_of(dir + "/qwen4_exp.gguf", {}, backend, fused, FLYX_PLE_GPU, prompt), whole),
         "qwen4moe with merged matrices == qwen4exp with them apart, bit for bit (" + backend + ")");
-  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_HOST, kPleDiskUncached, FLYX_PLE_DISK}) {
     const std::string at = " (" + backend + ", PLE placement " + std::to_string(tier) + ")";
     check(same_bits(trace_of(moe + "-no-ple.gguf", {table}, backend, fused, tier, prompt), whole),
           "the PLE-less file with the PLE-only one beside it (--shard) == the whole file" + at);
@@ -2023,7 +2035,7 @@ flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const
   return lowered;
 }
 
-// Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, hybrid), their rows go
+// Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, with and without a row cache), their rows go
 // through the side stream's two staging buffers in turn, each chunk read while the one before it decodes.  The same
 // last logits, bit for bit, as from the table on the device, for each way of passing the prompt (passes that split
 // chunks too).
@@ -2032,14 +2044,14 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
   std::vector<int32_t> prompt(320);
   const std::vector<std::vector<int>> splits{{320}, {200, 120}, {97, 223}};
   std::vector<std::vector<float>> want(splits.size());
-  for (int tier : {FLYX_PLE_GPU, FLYX_PLE_DISK, FLYX_PLE_HYBRID}) {
+  for (int tier : {FLYX_PLE_GPU, kPleDiskUncached, FLYX_PLE_DISK}) {
     EngineOptions opt;
     opt.backend = "cuda";
     opt.backend_options = fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0";
     opt.prefill_chunk = int(prompt.size());
     opt.max_ctx = 512;
-    opt.ple_placement = tier;
-    opt.ple_hot_bytes = 1024;
+    opt.ple_placement = ple_place(tier);
+    opt.ple_hot_bytes = ple_hot(tier);
     opt.drafter = "none";
     Engine engine;
     load_or_throw(engine, file, opt, "qwen4exp_parent, PLE tier " + std::to_string(tier));
@@ -2082,6 +2094,37 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
       else
         check(same_bits(last, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
                                             " passes: the device table's last logits bit for bit");
+      // Also exercise prefill_ex with prev_tokens (host-hashed whole-pass PLE prefetch on continuation passes).
+      if (tier != FLYX_PLE_GPU && api->prefill_ex && passes.size() > 1) {
+        Session s_ex(&engine);
+        std::string err_ex;
+        require(s_ex.init(&err_ex), where + " (prefill_ex): session init: " + err_ex);
+        int at_ex = 0;
+        for (int n : passes) {
+          flyx_prefill_input in{};
+          in.tokens = prompt.data() + at_ex;
+          in.n = n;
+          if (at_ex > 0) {
+            const int prev_n = std::min(at_ex, 8);
+            in.prev_tokens = prompt.data() + (at_ex - prev_n);
+            in.n_prev_tokens = prev_n;
+          }
+          int rc = 0;
+          {
+            std::lock_guard<std::recursive_mutex> rlock(engine.resource_plan_mu());
+            flyx_plan* pass_plan = publish_unified_pass(engine, s_ex, at_ex, n, where + " (prefill_ex)");
+            rc = api->prefill_ex(pass_plan, s_ex.seq(), &in, &gen);
+          }
+          require_ok(rc, "prefill_ex", n);
+          flyx_round_result r{};
+          require_ok(api->read(s_ex.seq(), &r), "read(prefill_ex)", n);
+          at_ex += n;
+        }
+        std::vector<float> last_ex(static_cast<size_t>(vocab));
+        require_ok(api->logits(s_ex.seq(), 0, last_ex.data()), "logits(prefill_ex)", 0);
+        check(same_bits(last_ex, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
+                                               " passes (prefill_ex prev_tokens): device table logits bit for bit");
+      }
     }
     if (tier == FLYX_PLE_GPU) {
       // Observe actual pass boundaries, not the requested chunk printed by bench. A fresh session still
@@ -2149,77 +2192,6 @@ void test_qwen4_batch(const std::string& dir, const std::string& backend, bool f
   }
 }
 
-// Compare the pre-open layout charges with the allocator on the opened model.
-void test_joint_cache_bills(const flyx_backend_api* api, const flyx_model_desc& desc, int wide, bool mixed = false) {
-  const auto opt = [wide](const char* host, const char* store) {
-    return "wide=" + std::to_string(wide) + ",pageable_kv=off,qsa_stage=0,qsa_host=" + host + ",qsa_host_store=" + store;
-  };
-  const auto open = [&](const std::string& options, flyx_load_estimate* est) {
-    flyx_open_options oo{};
-    oo.max_ctx = 128;
-    const auto skeleton = "paged_skeleton=1," + options;
-    oo.options = skeleton.c_str();
-    if (est) require(api->estimate_load(&desc, &oo, 0, 0, est) == 0, api->last_error());
-    flyx_bmodel* model = nullptr;
-    require(api->open(&desc, &oo, &model) == 0, api->last_error());
-    return std::unique_ptr<flyx_bmodel, decltype(api->close)>(model, api->close);
-  };
-  const auto size = [&](flyx_bmodel* model, const flyx_seq_layout& layout) {
-    flyx_seq_size s{};
-    require(api->seq_size(model, &layout, &s) == 0, api->last_error());
-    return s;
-  };
-  const auto resident = open(opt("0", "exact"), nullptr);
-  for (const char* host : {"0", "1", "auto"}) {
-    for (const char* store : {"exact", "q4_0"}) {
-      if (mixed && (std::string_view(host) != "0" || std::string_view(store) != "exact")) continue;
-      const auto options = opt(host, store);
-      flyx_load_estimate est{};
-      const auto model = open(options, &est);
-      for (int method : {FLYX_KV_READ_ALL, FLYX_KV_STRATA}) {
-        const int bits = method == FLYX_KV_STRATA ? 2 : 0;
-        const auto shape = plan::joint_cache_shape(desc, est, method, bits, false, options);
-        if (!mixed) require(shape.qsa_sink() == 12, "the host bill fixture has a 12-position QSA sink");
-        for (int ctx : {11, 12, 13, 128}) {
-          for (int device : {0, ctx}) {
-            if (mixed && (ctx != 128 || device != 0)) continue;
-            const flyx_seq_layout probe{ctx, device, method, bits, INT32_MAX};
-            const int copies = size(model.get(), probe).copies;
-            if (mixed && method == FLYX_KV_STRATA)
-              require(copies == 2, "only the two dense caches in the mixed fixture have Strata copies");
-            for (int cap : {0, 1}) {
-              plan::JointRequest req;
-              req.ctx = ctx;
-              req.room = UINT64_MAX;
-              req.max_positions = device;
-              req.max_device_copies = cap;
-              const auto candidate = plan::joint_candidate(shape, req, 0, {});
-              auto layout = probe;
-              layout.copy_host = std::max(0, copies - cap);
-              const auto actual = size(model.get(), layout);
-              const auto base = size(resident.get(), {ctx, device, FLYX_KV_READ_ALL});
-              const auto bill = plan::joint_host_bill(shape, est, ctx, candidate);
-              const std::string name = options + ", context " + std::to_string(ctx) + ", device " +
-                  std::to_string(device) + ", method " + std::to_string(method) + ", copy cap " + std::to_string(cap);
-              check(candidate.fits && candidate.copies_gpu + candidate.copies_host == copies &&
-                        candidate.copies_host == layout.copy_host,
-                    name + ": pre-open copy count agrees with CUDA");
-              // Remove mapped K/V and the fixed checkpoints and buffers. With every copy hosted, there is no
-              // optional host backing for a resident copy that overlaps the prefill slab or the staging pool.
-              if (!mixed || cap == 0) {
-                const auto extra = int64_t(actual.host - actual.host_mapped) - int64_t(base.host - base.host_mapped);
-                check(extra == int64_t(bill.qsa + bill.copies),
-                      name + ": host storage pre-open " + std::to_string(bill.qsa + bill.copies) +
-                          " bytes, CUDA " + std::to_string(extra));
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
 void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   const std::string moe = dir + "/qwen4_moe.gguf";
   auto opt = base_opts("cuda", fused);
@@ -2230,7 +2202,6 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   opt.backend_options += ",qsa_window=4";
   Engine plain;
   load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
-  for (int wide : {0, 1}) test_joint_cache_bills(plain.api(), plain.model().desc(), wide);
   // The fixture's split: --kv-gpu 6144 of --max-ctx 8192 positions on the device, the rest read from host memory.
   // A layout may give the split as one count or per cache; the fewest device positions of any cache is the split.
   const int kv_gpu = opt.kv_gpu, max_ctx = opt.max_ctx, within_split = 5120, past_split = 7168;
@@ -2454,7 +2425,6 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   mixed.n_states = int(states.size());
   mixed.blocks = mixed_blocks.data();
   mixed.n_blocks = int(mixed_blocks.size());
-  for (int wide : {0, 1}) test_joint_cache_bills(api, mixed, wide, true);
   auto size = [&](const std::string& options) {
     flyx_open_options open{};
     open.max_ctx = 32768;
@@ -2832,9 +2802,10 @@ void test_qsa_host(const std::string& dir, bool fused) {
               " rows) and qsa_fetch_rate measures it (" + std::to_string(fetch / 1e6) + " GB/s, " + kv_name + ")");
   }
   // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
-  // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB), growing ctx from 4K to
-  // 64K grows index_scores alone by 128 * (65536/4 - 4096/4) * 4 = 7.50 MiB; without pooling, session_bytes must
-  // grow by strictly more than 7.50 MiB, while with pooling own.part already covers the first ~4.1 MiB of the pool.
+  // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB; kIndexTileMax=512 capped
+  // at 32 MiB -> tile=512 at 4K = 2.0 MiB, tile=256 at 64K = 16.0 MiB), growing ctx from 4K to 64K grows index_scores
+  // alone by 14.0 MiB; without pooling, session_bytes must grow by strictly more than 14.0 MiB, while with pooling
+  // own.part already covers the first ~4.1 MiB of the pool.
   {
     auto est_ctx = [&](int ctx) {
       flyx_open_options oo{};
@@ -2844,8 +2815,14 @@ void test_qsa_host(const std::string& dir, bool fused) {
       require(full.api()->estimate_load(&full.model().desc(), &oo, 0, 0, &est) == 0, full.api()->last_error());
       return est.session_bytes;
     };
+    auto idx_scores_bytes = [](int ctx) {
+      const uint64_t stride = uint64_t(ctx / 4) + 1;
+      uint64_t tile = 512;
+      while (tile > 16 && tile * stride * sizeof(float) > (32ull << 20)) tile >>= 1;
+      return tile * stride * sizeof(float);
+    };
     const uint64_t s4 = est_ctx(4096), s64 = est_ctx(65536);
-    const uint64_t idx_score_delta = 128ull * ((65536 - 4096) / 4) * sizeof(float);
+    const uint64_t idx_score_delta = idx_scores_bytes(65536) - idx_scores_bytes(4096);
     check(s64 > s4 && (s64 - s4) < idx_score_delta,
           "transient scratch pool aliases own.part with index_scores on qwen4_moe (64K - 4K = " +
               std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
@@ -3735,20 +3712,30 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
       {"plain_lbl", "none", {}, false},
       {"plain_lbl_2d", "none", {}, true},
       {"dflash2_lbl", "dflash2", {dir + "/qwen4exp_dflash2.gguf"}, false},
+      {"dspark_lbl", "dspark", {dir + "/qwen4exp_dspark.gguf"}, false},
       {"mtp_lbl", "mtp", {dir + "/qwen4exp_mtp_full.gguf"}, false},
   };
-  for (const LblCase& c : cases) {
-    Engine eng;
-    load_or_throw(eng, model_path, make_opts(c.drafter, c.dfiles), tag + "/" + c.name + " load");
+  auto prefill_logits = [&](Engine& eng, const std::string& label) {
+    Session s(&eng);
+    std::string err;
+    require(s.init(&err), label + " init: " + err);
+    GenerateResult gr{};
+    (void)run_generate(eng, s, make_text_req(prompt, 1, false), &gr);
+    require(gr.usage.rounds == 0, label + ": max_new_tokens=1 runs prefill only");
+    std::vector<float> logits(static_cast<size_t>(vocab));
+    require(eng.api()->logits(s.seq(), 0, logits.data()) == 0, label + " logits: " + eng.api()->last_error());
+    return logits;
+  };
+  auto apply_lbl_shape = [&](Engine& eng, bool stream_2d, const std::string& label) {
     ForcedShape fs;
     fs.width = 384;
     fs.order = interfaces::PrefillOrder::layer_by_layer;
     fs.sub_rows = 128;
     fs.decode = DecodeLayout::return_to_default;
-    if (c.stream_2d) {
+    if (stream_2d) {
       ResidencyFacts rf;
       std::string rf_err;
-      require(eng.shape_executor().residency_facts(&rf, &rf_err), tag + "/" + c.name + " residency_facts: " + rf_err);
+      require(eng.shape_executor().residency_facts(&rf, &rf_err), label + " residency_facts: " + rf_err);
       if (!rf.current.empty()) {
         fs.layers = rf.current;
         // Stream the last two target layers' dense weights and shed experts to 1/layer (2D offload).
@@ -3763,13 +3750,44 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
       }
     }
     std::string err;
-    require(eng.set_forced_shape(fs, &err), tag + "/" + c.name + " set_forced_shape: " + err);
+    require(eng.set_forced_shape(fs, &err), label + " set_forced_shape: " + err);
+  };
+  // Direct Gate 2 bit-exact prefill check (fusion=1 vs fusion=0) on both pass_by_pass (HC_SCATTER -> PleBlock) and
+  // layer_by_layer (intra-span HC_SCATTER -> HC_MIX, cross-span HC_SCATTER -> PleBlock/HC_COLLAPSE, FLYX_TAP_HC_MEAN
+  // tap flush in dspark_lbl, and skipped head collapse before MTP context in mtp_lbl).
+  std::vector<float> pbp_fused_logits;
+  if (fused) {
+    pbp_fused_logits = prefill_logits(ref_eng, tag + " pbp fused");
+    EngineOptions uopt = make_opts("none", {});
+    uopt.backend_options = "head_cert=0,index_prec=fp32,fusion=0";
+    Engine uref;
+    load_or_throw(uref, model_path, uopt, tag + " pbp unfused load");
+    const auto pbp_unfused_logits = prefill_logits(uref, tag + " pbp unfused");
+    check(same_bits(pbp_fused_logits, pbp_unfused_logits),
+          tag + " pass_by_pass fused == fusion=0 prefill logits bit for bit (HC_SCATTER -> PleBlock)");
+  }
+  for (const LblCase& c : cases) {
+    Engine eng;
+    load_or_throw(eng, model_path, make_opts(c.drafter, c.dfiles), tag + "/" + c.name + " load");
+    apply_lbl_shape(eng, c.stream_2d, tag + "/" + c.name);
+    if (fused && (c.name == "plain_lbl" || c.name == "dspark_lbl" || c.name == "mtp_lbl")) {
+      EngineOptions uopt = make_opts(c.drafter, c.dfiles);
+      uopt.backend_options = "head_cert=0,index_prec=fp32,fusion=0";
+      Engine ueng;
+      load_or_throw(ueng, model_path, uopt, tag + "/" + c.name + " unfused load");
+      apply_lbl_shape(ueng, c.stream_2d, tag + "/" + c.name + " unfused");
+      const auto f_logits = prefill_logits(eng, tag + "/" + c.name + " fused");
+      const auto u_logits = prefill_logits(ueng, tag + "/" + c.name + " unfused");
+      check(same_bits(f_logits, u_logits),
+            tag + "/" + c.name + " fused == fusion=0 prefill logits bit for bit");
+    }
     check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
           tag + "/" + c.name + " greedy == pass_by_pass");
     check(fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
           tag + "/" + c.name + " sampled == pass_by_pass");
     {
       Session s(&eng);
+      std::string err;
       require(s.init(&err), tag + "/" + c.name + " cont init: " + err);
       (void)run_generate(eng, s, make_text_req(prompt, 4, false));
       const auto got_cont = run_generate(eng, s, make_text_req(extended, 8, false));

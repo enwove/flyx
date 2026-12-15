@@ -5,17 +5,33 @@
 // its 32-value blocks in ascending K as fmaf(float(exact integer dot), d_a * d_w, acc) within the runs of K
 // gemm_blocks_q8_runs fixes, and the runs onto y in order ((y +) run 0 + run 1 + ...).
 //
-// Unified-warp TMA design (extending Basalt's prompt Q8 GEMM, docs/prior-art.md): all 8 warps (256 threads) compute
-// MMA tiles while tid == 0 issues 128-byte-swizzled TMA 2D code loads and tid < max(BT, BN) issues scale cp.async
-// with non-blocking cp.async.mbarrier.arrive.noinc into an mbarrier ring.  Keeping 8 warps avoids the 5-warp/9-warp
-// register-file quantization cliffs so RUNS=true keeps running totals in registers with zero spills:
-//   - 64 x 128 x 128 (WM=2, WN=4, MI=2, NI=4, 3 stages, 79 KiB SMEM, 1 CTA/SM, 255 regs/thread) when the grid fills
-//     the device's SMs: halves A code L2 traffic and runs 3-deep TMA prefetching.
-//   - 64 x 64 x 128 (WM=4, WN=2, MI=1, NI=4, 2 stages, 35 KiB SMEM, 2 CTAs/SM = 16 warps/SM, 128 regs/thread) for
-//     smaller grids where finer block granularity keeps SMs busy.
+// Unified-warp TMA design (extending Basalt's prompt Q8 GEMM, docs/prior-art.md): every warp computes MMA tiles;
+// tid == 0 issues 128-byte-swizzled TMA 2D code loads into an mbarrier ring, and the first BT + BN threads (whole
+// warps: BT rows' A scales, then BN columns' W scales) load the stage's scales into registers when it is issued and
+// store them, as float32 (W's converted once a CTA, not once a reader), in the order each thread reads them a quarter
+// of a stage before the ring hands the stage over.  A thread then reads a block's 2 MI row scales and 2 NI column
+// scales with 16-byte ld.shared, and the shared-space provenance of the tile's base is kept so every such read is a
+// 32-bit ld.shared.  With more than one run of K (RUNS) the runs' totals stay on chip: a run's end folds the tile's
+// sums into them (from y's values when the GEMM adds onto y, read once before the K loop) and y is written once, after
+// the last run, with the same float32 additions in the same order as folding each run onto y in place.  CTAs walk the
+// tiles in groups of kGroupM row tiles (column tiles inside a group, row tiles fastest) so a wave shares A's and W's
+// tiles in L2.  Two tiles, both 2 stages:
+//   - 128 x 128 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=4, 2 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
+//     73 KiB SMEM): long one-run passes, twice the A and W reuse a byte of the 64 x 64 tile.
+//   - 128 x 64 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=2, 3 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
+//     82 KiB SMEM): long RUNS passes; keeps all 16 totals a thread in registers alongside 3 full 128-value stages.
+//   - 64 x 64 x 128 (8 warps = 256 threads, WM=4, WN=2, MI=1, NI=4, 2 stages, 37 KiB SMEM, 2 CTAs/SM = 16 warps/SM,
+//     <= 128 regs/thread): grids whose wider waves would leave SMs idle (gemm_q8_0_tma's wave estimate).  RUNS: a
+//     thread's 16 totals in registers.
+// k_gemm_q8_0_tma_hc_mix: the 64 x 64 tile for a Hyper-Connection block's up projection in a prefill pass, its
+// streams' gains mixed in the epilogue (gemm_q8_0_tma_hc_mix): 16 warps (512 threads, WM=4, WN=4, NI=2, 2 CTAs/SM =
+// 32 warps/SM, <= 64 regs/thread, 0 spills) when RUNS=false and 8 warps (256 threads, WM=4, WN=2, NI=4, 2 CTAs/SM =
+// 16 warps/SM, <= 128 regs/thread, 0 spills) when RUNS=true; prefetches each stream's wide / hc_norm and inv_rms
+// ahead of the MMA loop with L1::no_allocate + L2::256B + L2::evict_first streaming hints.
 #include <cuda.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -99,23 +115,397 @@ __device__ __forceinline__ void mma_s8_zero(int (&c)[4], const uint32_t (&a)[4],
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
 }
 
-// Unified-warp TMA Q8_0 GEMM: BT = 16 * MI * WM, BN = 8 * NI * WN (NI even). Every warp computes; tid == 0 issues
-// TMA 2D code loads and tid < max(BT, BN) issues scale cp.async into a STAGES-deep mbarrier ring. Keeping total in
-// registers avoids mid-K y flushes even when RUNS is true.
+
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], unsigned addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+
+constexpr int kGroupM = 8;  // row tiles a group of CTAs walks before the next group (L2 reuse of W's tiles)
+
+// k_gemm_q8_0_tma_u's shared memory, from a 1024-byte boundary (the 128-byte swizzle's period): the codes as TMA leaves
+// them (stages of 128 values of K), and the scales as float32 in the order the threads read them (a warp's rows by
+// row_slot, its columns by col_slot).
+template <int BT, int BN, int STAGES>
+struct USmem {
+  uint8_t a[STAGES][BT * kBK];
+  uint8_t w[STAGES][BN * kBK];
+  float as[STAGES][4][BT];  // block u's A scales, row r at row_slot(r)
+  float ws[STAGES][4][BN];  // block u's W scales, column c at col_slot(c)
+  unsigned long long full[STAGES], empty[STAGES];
+};
+template <int BT, int BN, int STAGES>
+constexpr size_t kUSmemBytes = sizeof(USmem<BT, BN, STAGES>) + 1024;
+static_assert(kUSmemBytes<128, 64, 3> <= 101376, "the 128 x 64 x 3-stage tile fits in sm_120a's shared memory");
+
+// A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
+template <int MI>
+__device__ __forceinline__ int row_slot(int r) {
+  const int o = r % (16 * MI);
+  return r - o + (o & 7) * 2 * MI + (o >> 3);
+}
+// A warp's 8 NI columns likewise: lane t's (2 t, 2 t + 1 of each 8) together.
+template <int NI>
+__device__ __forceinline__ int col_slot(int c) {
+  const int o = c % (8 * NI);
+  return c - o + ((o & 7) >> 1) * 2 * NI + (o >> 3) * 2 + (o & 1);
+}
+// n floats from shared memory at p (16-byte aligned when n % 4 == 0, else 8-byte).
+template <int n>
+__device__ __forceinline__ void lds_floats(const float* p, float* v) {
+  if constexpr (n % 4 == 0) {
+#pragma unroll
+    for (int i = 0; i < n; i += 4) {
+      const float4 q = *reinterpret_cast<const float4*>(p + i);
+      v[i] = q.x, v[i + 1] = q.y, v[i + 2] = q.z, v[i + 3] = q.w;
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < n; i += 2) {
+      const float2 q = *reinterpret_cast<const float2*>(p + i);
+      v[i] = q.x, v[i + 1] = q.y;
+    }
+  }
+}
+
+// Unified-warp TMA Q8_0 GEMM: BT = 16 * MI * WM, BN = 8 * NI * WN (NI even), one CTA a BT x BN tile of y, stages of
+// 128 values of K (128-byte swizzle).  A 1D grid of tiles_m x tiles_n CTAs in groups of kGroupM row tiles.  Every warp
+// computes; tid == 0 issues the stage's TMA code loads and threads tid < BT + BN its scales (the scale loads go out
+// when the stage is issued, their stores before the stage's last block's MMAs, ahead of the ring handing it over).
+// RUNS: the runs' totals stay in registers, and y is written once.
 template <bool RUNS, int BT, int BN, int WM, int WN, int STAGES, int MIN_CTAS>
 __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(const __grid_constant__ Params p) {
   constexpr int MI = BT / (16 * WM), NI = BN / (8 * WN);
+  constexpr int kWarps = WM * WN, kProducers = BT + BN, kThreads = 32 * kWarps;
+  constexpr int kTot = MI * NI * 4;
+  // Block u + 1's fragments load while block u's MMAs run where the registers hold both (the 64 x 64 tile's 16 x 32
+  // and the 128 x 64 tile's 32 x 16 warp tiles); the 32 x 32 warp tile of the 128 x 128 tile loads a block's just
+  // before its MMAs (as gemm_q8_0_pass does), its 16 warps a SM hiding the latency.
+  constexpr int kFragBufs = MI * NI > 4 ? 1 : 2;
   static_assert(BT == 16 * MI * WM && BN == 8 * NI * WN && (NI % 2) == 0 && (BT % 64) == 0 && (BN % 64) == 0 &&
-                STAGES >= 2);
+                STAGES >= 2 && kProducers <= kThreads && (BT % 32) == 0 && (BN % 32) == 0);
+  using Smem = USmem<BT, BN, STAGES>;
+  extern __shared__ unsigned char raw[];
+  // Keep shared-space address provenance on sm so scale reads emit 32-bit ld.shared instead of 64-bit generic loads.
+  Smem& sm = *reinterpret_cast<Smem*>(raw + ((1024u - (saddr(raw) & 1023u)) & 1023u));
+  const unsigned sbase = saddr(&sm);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+
+  // This CTA's tile: groups of kGroupM row tiles, the column tiles in turn inside a group, row tiles fastest.
+  const int tiles_m = (p.M + BT - 1) / BT, tiles_n = (p.N + BN - 1) / BN;
+  const int per_group = kGroupM * tiles_n, group = int(blockIdx.x) / per_group;
+  const int first_m = group * kGroupM, group_m = min(tiles_m - first_m, kGroupM);
+  const int in_group = int(blockIdx.x) - group * per_group;
+  const int t0 = (first_m + in_group % group_m) * BT, n0 = (in_group / group_m) * BN;
+  const int ktiles = p.K / kBK, units = p.K / 32;
+
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      mb_init(&sm.full[s], 1 + kProducers);
+      mb_init(&sm.empty[s], kWarps);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  pdl_trigger();
+  pdl_wait();
+
+  // A producer thread's row of A (tid < BT) or column of W (BT <= tid < BT + BN), zero scales past the matrix.
+  const bool producer = tid < kProducers, a_side = tid < BT;
+  const int prow = a_side ? tid : tid - BT;
+  const bool p_in = producer && (a_side ? t0 + prow < p.M : n0 + prow < p.N);
+  const int p_slot = a_side ? row_slot<MI>(prow) : col_slot<NI>(prow % BN);
+  // The row's scales (A: 4 bytes each) or the column's (W: 2 bytes each).  K is whole windows of 256 (rows of 32 or
+  // 16 bytes' multiples) and gemm_q8_0_tma takes A's scales 16-byte aligned and W's 8-byte, so a stage's four scales
+  // are 16-byte (A) or 8-byte (W) aligned.
+  const char* p_src = a_side ? reinterpret_cast<const char*>(p.a_scale + size_t(p_in ? t0 + prow : 0) * units)
+                             : reinterpret_cast<const char*>(p.w_scale + size_t(p_in ? n0 + prow : 0) * units);
+  uint32_t pend[4];  // the scales of the stage last issued: A's four floats, or W's four binary16
+  auto issue_stage = [&](int kt) {  // producers only
+    const int s = kt % STAGES;
+    if (kt >= STAGES) mb_wait(&sm.empty[s], ((kt / STAGES) - 1) & 1);
+    if (tid == 0) {
+      // Boxes of 64 rows wholly past the matrix are not issued: they would only feed outputs never stored, whatever
+      // the stage's stale bytes hold there.
+      const int a_boxes = min(BT / 64, (p.M - t0 + 63) / 64), w_boxes = min(BN / 64, (p.N - n0 + 63) / 64);
+      mb_expect_tx(&sm.full[s], unsigned(a_boxes + w_boxes) * 64u * kBK);
+      for (int b = 0; b < a_boxes; ++b) tma_2d(sm.a[s] + b * 64 * kBK, &p.a, kt * kBK, t0 + b * 64, &sm.full[s]);
+      for (int b = 0; b < w_boxes; ++b) tma_2d(sm.w[s] + b * 64 * kBK, &p.w, kt * kBK, n0 + b * 64, &sm.full[s]);
+    }
+    // A's scales come from the kernel before (blocks_stage): a plain load after pdl_wait, never ld.global.nc.
+    if (a_side) {
+      const float4 v = p_in ? *reinterpret_cast<const float4*>(p_src + 16 * kt) : make_float4(0.f, 0.f, 0.f, 0.f);
+      pend[0] = __float_as_uint(v.x), pend[1] = __float_as_uint(v.y);
+      pend[2] = __float_as_uint(v.z), pend[3] = __float_as_uint(v.w);
+    } else {
+      const uint2 v = p_in ? __ldg(reinterpret_cast<const uint2*>(p_src + 8 * kt)) : make_uint2(0u, 0u);
+      pend[0] = v.x & 0xFFFFu, pend[1] = v.x >> 16, pend[2] = v.y & 0xFFFFu, pend[3] = v.y >> 16;
+    }
+  };
+  auto store_scales = [&](int kt) {  // producers only: the scales issue_stage(kt) loaded, then this thread's arrival
+    const int s = kt % STAGES;
+    if (a_side) {
+#pragma unroll
+      for (int u = 0; u < 4; ++u) sm.as[s][u][p_slot] = __uint_as_float(pend[u]);
+    } else {
+#pragma unroll
+      for (int u = 0; u < 4; ++u) sm.ws[s][u][p_slot] = __half2float(__ushort_as_half(uint16_t(pend[u])));
+    }
+    mb_arrive(&sm.full[s]);
+  };
+
+  if (producer) {
+#pragma unroll
+    for (int kt = 0; kt < STAGES - 1; ++kt)
+      if (kt < ktiles) {
+        issue_stage(kt);
+        store_scales(kt);
+      }
+  }
+
+  const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
+  float acc[MI][NI][4];
+#pragma unroll
+  for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[mi][ni][e] = 0.f;
+  // The thread's outputs by one index i = (mi NI + ni) 4 + e: acc[mi][ni][e], row 8 (e >> 1) + g of tile mi, column
+  // 2 t + (e & 1) of tile ni.
+  auto acc_at = [&](int i) -> float& { return acc[i / (4 * NI)][(i / 4) % NI][i % 4]; };
+
+  // RUNS: the runs' totals of the thread's outputs, kept in registers.
+  float tot[RUNS ? kTot : 1] = {};
+
+  // K is whole windows: run i ends at window (i + 1) windows / runs (gemm_blocks_q8_runs's runs).
+  auto run_end_tile = [&](int i) { return (i + 1) * (p.K / kWindowK) / p.runs * (kWindowK / kBK); };
+  int run = 0, run_end = RUNS ? run_end_tile(0) : 0;
+
+  // ldmatrix addresses in stage 0: A rows wm 16 MI + mi 16 + (lane & 15), chunk 2 u + (lane >> 4); codes of columns
+  // wn 8 NI + np 16 + (lane & 7) + 8 (lane >> 4), chunk 2 u + ((lane >> 3) & 1); each row & 7 is lane & 7, so over
+  // 1024-byte-aligned boxes block u's 16-byte chunk is at 16 ((2 u + h) ^ (lane & 7)).
+  const int ha = lane >> 4, hb = (lane >> 3) & 1, x7 = lane & 7;
+  const unsigned a_ld = sbase + unsigned(offsetof(Smem, a)) + unsigned(wm * (16 * MI) + (lane & 15)) * kBK;
+  const unsigned b_ld =
+      sbase + unsigned(offsetof(Smem, w)) + unsigned(wn * (8 * NI) + (lane & 7) + ((lane >> 4) << 3)) * kBK;
+  const int da_at = wm * (16 * MI) + g * 2 * MI, dw_at = wn * (8 * NI) + t * 2 * NI;
+
+  // y [r][c..c+1] (=|+=) v(i), v(i + 1) for this thread's outputs (i of e = 2 h): in place, 8-byte stores where
+  // aligned.
+  auto store_y = [&](bool add_y, auto&& v) {
+    // The thread's first row and column, opaque to the compiler: its addresses are computed where y is written
+    // instead of held in registers across the K loop.
+    int r0 = t0 + wm * (16 * MI) + g, c0 = n0 + wn * (8 * NI) + 2 * t;
+    asm volatile("" : "+r"(r0), "+r"(c0));
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + mi * 16 + 8 * h;
+        if (r >= p.M) continue;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          const int c = c0 + ni * 8, i = (mi * NI + ni) * 4 + 2 * h;
+          float* dst = p.y + size_t(r) * p.ldy + c;
+          float v0 = v(i), v1 = v(i + 1);
+          if (c + 1 < p.N && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+            if (add_y) {
+              const float2 y0 = *reinterpret_cast<const float2*>(dst);
+              v0 = y0.x + v0, v1 = y0.y + v1;
+            }
+            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+          } else {
+            if (c < p.N) dst[0] = add_y ? dst[0] + v0 : v0;
+            if (c + 1 < p.N) dst[1] = add_y ? dst[1] + v1 : v1;
+          }
+        }
+      }
+  };
+
+  if constexpr (RUNS) {
+    if (p.accumulate) {
+      // Onto y: the totals start from y's values, read once here (8-byte loads where aligned) while the first stages
+      // land; outputs past the matrix are neither read nor stored.  The row and column are opaque as in store_y.
+      int r0 = t0 + wm * (16 * MI) + g, c0 = n0 + wn * (8 * NI) + 2 * t;
+      asm volatile("" : "+r"(r0), "+r"(c0));
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int r = r0 + mi * 16 + 8 * h;
+          if (r >= p.M) continue;
+#pragma unroll
+          for (int ni = 0; ni < NI; ++ni) {
+            const int c = c0 + ni * 8, i = (mi * NI + ni) * 4 + 2 * h;
+            const float* src = p.y + size_t(r) * p.ldy + c;
+            if (c + 1 < p.N && (reinterpret_cast<uintptr_t>(src) & 7) == 0) {
+              const float2 y0 = *reinterpret_cast<const float2*>(src);
+              tot[i] = y0.x;
+              tot[i + 1] = y0.y;
+            } else {
+              if (c < p.N) tot[i] = src[0];
+              if (c + 1 < p.N) tot[i + 1] = src[1];
+            }
+          }
+        }
+    }
+  }
+
+  for (int kt = 0; kt < ktiles; ++kt) {
+    const bool issue_next = producer && kt + STAGES - 1 < ktiles;
+    if (issue_next) issue_stage(kt + STAGES - 1);
+    const int s = kt % STAGES;
+    mb_wait(&sm.full[s], (kt / STAGES) & 1);
+    const unsigned a_s = a_ld + unsigned(s * BT * kBK), b_s = b_ld + unsigned(s * BN * kBK);
+    uint32_t af[kFragBufs][MI][4], bf[kFragBufs][NI][2];
+    auto load = [&](int u, int buf) {  // block u's fragments
+      const unsigned a_col = unsigned(((2 * u + ha) ^ x7) << 4), b_col = unsigned(((2 * u + hb) ^ x7) << 4);
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) ldsm_x4(af[buf][mi], a_s + unsigned(mi * 16 * kBK) + a_col);
+#pragma unroll
+      for (int np = 0; np < NI / 2; ++np) {
+        uint32_t b4[4];
+        ldsm_x4(b4, b_s + unsigned(np * 16 * kBK) + b_col);
+        bf[buf][2 * np][0] = b4[0], bf[buf][2 * np][1] = b4[1];
+        bf[buf][2 * np + 1][0] = b4[2], bf[buf][2 * np + 1][1] = b4[3];
+      }
+    };
+    auto mma_block = [&](int u, int cur) {  // block u's MMAs on fragments buffer cur, its scales read here
+      float da[2 * MI], dw[2 * NI];  // da[2 mi + h]: row g + 8 h of tile mi; dw[2 ni + j]: column 2 t + j of tile ni
+      lds_floats<2 * MI>(&sm.as[s][u][da_at], da);
+      lds_floats<2 * NI>(&sm.ws[s][u][dw_at], dw);
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi) {
+        int c[NI][4];
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) mma_s8_zero(c[ni], af[cur][mi], bf[cur][ni][0], bf[cur][ni][1]);
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+          for (int e = 0; e < 4; ++e)
+            acc[mi][ni][e] =
+                fmaf(__int2float_rn(c[ni][e]), da[2 * mi + (e >> 1)] * dw[2 * ni + (e & 1)], acc[mi][ni][e]);
+      }
+    };
+    if constexpr (kFragBufs == 1) {
+      // Rolled: ptxas would otherwise hoist block u + 1's loads into block u and spill.
+#pragma unroll 1
+      for (int u = 0; u < 4; ++u) {
+        load(u, 0);
+        if (u == 3 && issue_next) store_scales(kt + STAGES - 1);
+        mma_block(u, 0);
+      }
+    } else {
+      load(0, 0);
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        if (u + 1 < 4) load(u + 1, (u & 1) ^ 1);
+        if (u == 3 && issue_next) store_scales(kt + STAGES - 1);
+        mma_block(u, u & 1);
+      }
+    }
+    // The stage's generic-proxy reads are ordered before the next TMA (async-proxy) writes into it.
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncwarp();
+    if (lane == 0) mb_arrive(&sm.empty[s]);
+    if constexpr (RUNS) {
+      if (kt + 1 == run_end && run + 1 < p.runs) {
+        // A run before the last ends with this stage: its sums into the totals (y + run 0 + run 1 + ..., or
+        // run 0 + run 1 + ...), then from zero again.
+        const bool add = run > 0 || p.accumulate;
+#pragma unroll
+        for (int i = 0; i < kTot; ++i) {
+          const float sum = acc_at(i);
+          tot[i] = add ? __fadd_rn(tot[i], sum) : sum;
+          acc_at(i) = 0.f;
+        }
+        ++run;
+        run_end = run_end_tile(run);
+      }
+    }
+  }
+  if constexpr (RUNS) {
+    // The last run's sums onto the totals, into y.
+    const bool add = p.runs > 1 || p.accumulate;
+    store_y(false, [&](int i) { return add ? __fadd_rn(tot[i], acc_at(i)) : acc_at(i); });
+  } else {
+    store_y(p.accumulate, acc_at);
+  }
+}
+
+
+// A Hyper-Connection block's up projection fused with its stream mix, for prefill passes (regions/layers.cpp
+// hc_layer): x [M][H] = (sum over c = 0, 1, ... of norm[r][c][i] / (1 + exp(-gain[r][c][i]))) / streams, where gain
+// is column c H + i of A W^T (W [streams H][K]) and norm is hc_norm's value, or wide * inv_rms * (offset + w) rounded
+// as k_hc_scatter_rmsnorm rounds hc_norm.  The bits of k_gemm_q8_0_tma_u at the same runs (the same MMAs, the same
+// fmaf chain over K's blocks, the same runs) followed by k_hc_rows, without the gains' [M][streams H] round trip.
+struct HcMixParams {
+  TmaMap a, w;             // codes of A [M][K] and W [streams H][K], boxes of 64 rows x 128 bytes
+  const float* a_scale;    // [M][K / 32]
+  const uint16_t* w_scale; // [streams H][K / 32] binary16
+  const float* wide;       // [M][streams][H] (inv_rms non-null)
+  const float* norm_w;     // [streams][H] (inv_rms non-null)
+  const float* inv_rms;    // [M][streams], or null: norm from hc_norm
+  const float* hc_norm;    // [M][streams][H] (inv_rms null)
+  float* x;                // [M][H]
+  float norm_offset;
+  int M, streams, H, K, runs;
+};
+
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+  uint64_t pol;
+  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+  return pol;
+}
+__device__ __forceinline__ float2 ld_stream_v2(const float* ptr, uint64_t pol) {
+  float2 v;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.L2::cache_hint.v2.f32 {%0, %1}, [%2], %3;"
+               : "=f"(v.x), "=f"(v.y)
+               : "l"(ptr), "l"(pol));
+  return v;
+}
+__device__ __forceinline__ float ld_stream_f32(const float* ptr, uint64_t pol) {
+  float v;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.L2::cache_hint.f32 %0, [%1], %2;"
+               : "=f"(v)
+               : "l"(ptr), "l"(pol));
+  return v;
+}
+__device__ __forceinline__ float ld_nc_f32(const float* ptr) {
+  float v;
+  asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
+  return v;
+}
+
+// A CTA computes a 64 x 64 tile of x (rows t0.., columns i0..): 16 warps (WM = 4, WN = 4, NI = 2, 2 CTAs/SM = 32
+// warps/SM, <= 64 regs/thread) when RUNS is false, and 8 warps (WM = 4, WN = 2, NI = 4, 2 CTAs/SM = 16 warps/SM,
+// <= 128 regs/thread) when RUNS is true.  For stream c it multiplies W's rows c H + i0 .. + 63: where i0 + 64 > H the
+// box reads stream c + 1's first rows (or zeros past the matrix), columns that are never stored.  Each stream's
+// cold wide / hc_norm (and inv_rms) are prefetched into registers ahead of its last two K tiles with L1::no_allocate
+// + L2::256B + L2::evict_first streaming hints so DRAM latency overlaps MMA/TMA without thrashing L1/L2 where A, W,
+// norm_w, and x live; norm_w is loaded once per stream and reused across both MMA row halves.  KEEP_A (K = 256: A's
+// two K tiles fill the ring's two A stages) loads A and its scales once before the stream loop.  Streams add up in
+// ascending c, each element's sum k_hc_rows's.
+template <bool RUNS, bool KEEP_A, bool FROM_INV>
+__global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
+    k_gemm_q8_0_tma_hc_mix(const __grid_constant__ HcMixParams p) {
+  constexpr int BT = 64, BN = 64, WM = 4, WN = RUNS ? 2 : 4, STAGES = 2, kScaleThreads = 64;
+  constexpr int NI = BN / (8 * WN);
   constexpr int kWarps = WM * WN;
-  constexpr int kScaleThreads = BT > BN ? BT : BN;
-  constexpr unsigned kTileBytes = unsigned(BT + BN) * kBK;
+  static_assert(BT == 16 * WM && BN == 8 * NI * WN && (NI % 2) == 0);
   using Smem = SmemT<BT, BN, STAGES>;
   extern __shared__ unsigned char raw[];
-  Smem& sm = *reinterpret_cast<Smem*>((reinterpret_cast<uintptr_t>(raw) + 1023) & ~uintptr_t(1023));
+  // Keep shared-space address provenance on sm so scale reads emit 32-bit ld.shared instead of 64-bit generic loads.
+  const unsigned raw_off = (1024u - (saddr(raw) & 1023u)) & 1023u;
+  Smem& sm = *reinterpret_cast<Smem*>(raw + raw_off);
+
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int n0 = blockIdx.x * BN, t0 = blockIdx.y * BT;
-  const int ktiles = p.K / kBK, units = p.K / 32;
+  const int i0 = blockIdx.x * BN, t0 = blockIdx.y * BT;
+  const int ktiles = KEEP_A ? 2 : (p.K / kBK);
+  const int units = KEEP_A ? 8 : (p.K / 32);
   if (tid == 0) {
 #pragma unroll
     for (int s = 0; s < STAGES; ++s) {
@@ -128,156 +518,278 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
   pdl_trigger();
   pdl_wait();
 
-  auto issue_stage = [&](int kt) {
-    const int s = kt % STAGES;
+  auto issue_tile = [&](int s, int c, int kt, bool with_a, bool wait_empty, unsigned empty_phase) {
     if (tid < kScaleThreads) {
-      if (kt >= STAGES) mb_wait(&sm.empty[s], ((kt / STAGES) - 1) & 1);
+      if (wait_empty) mb_wait(&sm.empty[s], empty_phase);
       if (tid == 0) {
-        mb_expect_tx(&sm.full[s], kTileBytes);
-#pragma unroll
-        for (int b = 0; b < BT; b += 64) tma_2d(sm.a[s] + b * kBK, &p.a, kt * kBK, t0 + b, &sm.full[s]);
-#pragma unroll
-        for (int b = 0; b < BN; b += 64) tma_2d(sm.w[s] + b * kBK, &p.w, kt * kBK, n0 + b, &sm.full[s]);
+        mb_expect_tx(&sm.full[s], with_a ? unsigned(BT + BN) * kBK : unsigned(BN) * kBK);
+        if (with_a) tma_2d(sm.a[s], &p.a, kt * kBK, t0, &sm.full[s]);
+        tma_2d(sm.w[s], &p.w, kt * kBK, c * p.H + i0, &sm.full[s]);
       }
-      if (tid < BT) {
+      if (with_a) {
         const bool ta = t0 + tid < p.M;
         cp_async_n(sm.as[s][tid], p.a_scale + size_t(ta ? t0 + tid : 0) * units + 4 * kt, 16, ta);
       }
-      if (tid < BN) {
-        const bool tw = n0 + tid < p.N;
-        cp_async_n(sm.ws[s][tid], p.w_scale + size_t(tw ? n0 + tid : 0) * units + 4 * kt, 8, tw);
-      }
+      const bool tw = i0 + tid < p.H;
+      cp_async_n(sm.ws[s][tid], p.w_scale + (tw ? size_t(c) * p.H + i0 + tid : size_t(0)) * units + 4 * kt, 8, tw);
       cp_async_arrive_noinc(&sm.full[s]);
     }
   };
-
-#pragma unroll
-  for (int kt = 0; kt < STAGES - 1; ++kt)
-    if (kt < ktiles) issue_stage(kt);
+  issue_tile(0, 0, 0, true, false, 0);
+  if constexpr (KEEP_A) issue_tile(1, 0, 1, true, false, 0);
 
   const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
-  float acc[MI][NI][4], total[MI][NI][4];
+  float acc[NI][4], sum[NI][4];
+  float total[RUNS ? NI : 1][4];
 #pragma unroll
-  for (int mi = 0; mi < MI; ++mi)
+  for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
-    for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) acc[mi][ni][e] = total[mi][ni][e] = 0.f;
+    for (int e = 0; e < 4; ++e) {
+      acc[ni][e] = 0.f;
+      sum[ni][e] = 0.f;
+      if constexpr (RUNS) total[ni][e] = 0.f;
+    }
 
   const int windows = (p.K + kWindowK - 1) / kWindowK;
   auto run_end_tile = [&](int i) { return min((i + 1) * windows / p.runs * kWindowK, p.K) / kBK; };
-  int run = 0, run_end = run_end_tile(0);
+  int run = 0, run_end = RUNS ? run_end_tile(0) : 0;
 
-  const int a_row0 = wm * (16 * MI) + (lane & 15), ha = lane >> 4, x7 = lane & 7;
+  const int a_row = wm * 16 + (lane & 15), ha = lane >> 4, x7 = lane & 7;
   const int b_row0 = wn * (8 * NI) + (lane & 7) + ((lane >> 4) << 3), hb = (lane >> 3) & 1;
 
-  auto load_frags = [&](int s, int u, uint32_t (&af)[MI][4], uint32_t (&bf)[NI][2]) {
-    const int a_col = ((2 * u + ha) ^ x7) << 4;
-    const int b_col = ((2 * u + hb) ^ x7) << 4;
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi) ldmatrix_x4(af[mi], sm.a[s] + (a_row0 + mi * 16) * kBK + a_col);
-#pragma unroll
-    for (int np = 0; np < NI / 2; ++np) {
-      uint32_t b4[4];
-      ldmatrix_x4(b4, sm.w[s] + (b_row0 + np * 16) * kBK + b_col);
-      bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1], bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
-    }
-  };
-
-  for (int kt = 0; kt < ktiles; ++kt) {
-    if (kt + STAGES - 1 < ktiles) issue_stage(kt + STAGES - 1);
-    const int s = kt % STAGES;
-    mb_wait(&sm.full[s], (kt / STAGES) & 1);
-    float4 sa[MI][2];
-    uint2 sw[NI][2];
-#pragma unroll
-    for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-      for (int h = 0; h < 2; ++h)
-        sa[mi][h] = *reinterpret_cast<const float4*>(sm.as[s][wm * (16 * MI) + mi * 16 + g + 8 * h]);
-#pragma unroll
-    for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-      for (int j = 0; j < 2; ++j)
-        sw[ni][j] = *reinterpret_cast<const uint2*>(sm.ws[s][wn * (8 * NI) + ni * 8 + 2 * t + j]);
-    uint32_t af[2][MI][4], bf[2][NI][2];
-    load_frags(s, 0, af[0], bf[0]);
-#pragma unroll
+  auto mma_stage = [&](int s) {
+#pragma unroll 1
     for (int u = 0; u < 4; ++u) {
-      const int cur = u & 1;
-      if (u + 1 < 4) load_frags(s, u + 1, af[cur ^ 1], bf[cur ^ 1]);
-      float da[MI][2], dw[NI][2];
+      uint32_t af[4], bf[NI][2];
+      const int a_col = ((2 * u + ha) ^ x7) << 4;
+      const int b_col = ((2 * u + hb) ^ x7) << 4;
+      ldmatrix_x4(af, sm.a[s] + a_row * kBK + a_col);
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi)
+      for (int np = 0; np < NI / 2; ++np) {
+        uint32_t b4[4];
+        ldmatrix_x4(b4, sm.w[s] + (b_row0 + np * 16) * kBK + b_col);
+        bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1], bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
+      }
+      const float da0 = sm.as[s][wm * 16 + g][u];
+      const float da1 = sm.as[s][wm * 16 + g + 8][u];
 #pragma unroll
-        for (int h = 0; h < 2; ++h)
-          da[mi][h] = u == 0 ? sa[mi][h].x : u == 1 ? sa[mi][h].y : u == 2 ? sa[mi][h].z : sa[mi][h].w;
-#pragma unroll
-      for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-          const uint32_t word = u < 2 ? sw[ni][j].x : sw[ni][j].y;
-          dw[ni][j] = __half2float(__ushort_as_half(uint16_t(u & 1 ? word >> 16 : word & 0xFFFFu)));
-        }
-#pragma unroll
-      for (int mi = 0; mi < MI; ++mi) {
-        int c[NI][4];
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni) mma_s8_zero(c[ni], af[cur][mi], bf[cur][ni][0], bf[cur][ni][1]);
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-          for (int e = 0; e < 4; ++e)
-            acc[mi][ni][e] = fmaf(__int2float_rn(c[ni][e]), da[mi][e >> 1] * dw[ni][e & 1], acc[mi][ni][e]);
+      for (int ni = 0; ni < NI; ++ni) {
+        const float dw0 = __half2float(__ushort_as_half(sm.ws[s][wn * (8 * NI) + ni * 8 + 2 * t][u]));
+        const float dw1 = __half2float(__ushort_as_half(sm.ws[s][wn * (8 * NI) + ni * 8 + 2 * t + 1][u]));
+        int cc[4];
+        mma_s8_zero(cc, af, bf[ni][0], bf[ni][1]);
+        acc[ni][0] = fmaf(__int2float_rn(cc[0]), da0 * dw0, acc[ni][0]);
+        acc[ni][1] = fmaf(__int2float_rn(cc[1]), da0 * dw1, acc[ni][1]);
+        acc[ni][2] = fmaf(__int2float_rn(cc[2]), da1 * dw0, acc[ni][2]);
+        acc[ni][3] = fmaf(__int2float_rn(cc[3]), da1 * dw1, acc[ni][3]);
       }
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncwarp();
     if (lane == 0) mb_arrive(&sm.empty[s]);
-    if (RUNS && kt + 1 == run_end) {
+  };
+
+  auto prefetch_stream = [&](int c, float2 (&wp)[2][NI], float (&inv)[2]) {
+    const uint64_t pol = l2_evict_first_policy();
+    const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+    const float* src = FROM_INV ? p.wide : p.hc_norm;
+    const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(src) & 7) == 0);
+    if (fast) {
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi)
+      for (int h = 0; h < 2; ++h) {
+        const size_t st_idx = size_t(r0 + 8 * h) * p.streams + c;
+        if constexpr (FROM_INV) inv[h] = ld_nc_f32(p.inv_rms + st_idx);
+        const float* row_ptr = src + st_idx * p.H + col0;
 #pragma unroll
-        for (int ni = 0; ni < NI; ++ni)
+        for (int ni = 0; ni < NI; ++ni) wp[h][ni] = ld_stream_v2(row_ptr + ni * 8, pol);
+      }
+    } else {
 #pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            if (run == 0 && p.accumulate) {
-              const int r = t0 + wm * (16 * MI) + mi * 16 + g + 8 * (e >> 1);
-              const int c = n0 + wn * (8 * NI) + ni * 8 + 2 * t + (e & 1);
-              total[mi][ni][e] = (r < p.M && c < p.N) ? p.y[size_t(r) * p.ldy + c] + acc[mi][ni][e] : 0.f;
-            } else {
-              total[mi][ni][e] = run == 0 ? acc[mi][ni][e] : total[mi][ni][e] + acc[mi][ni][e];
-            }
-            acc[mi][ni][e] = 0.f;
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + 8 * h;
+        if (r >= p.M) {
+          if constexpr (FROM_INV) inv[h] = 0.f;
+          continue;
+        }
+        const size_t st_idx = size_t(r) * p.streams + c;
+        if constexpr (FROM_INV) inv[h] = ld_nc_f32(p.inv_rms + st_idx);
+        const float* row_ptr = src + st_idx * p.H;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          const int col = col0 + ni * 8;
+          if (col >= p.H) continue;
+          const float* ptr = row_ptr + col;
+          const bool pair = col + 1 < p.H;
+          if (pair && (reinterpret_cast<uintptr_t>(ptr) & 7) == 0) {
+            wp[h][ni] = ld_stream_v2(ptr, pol);
+          } else {
+            wp[h][ni].x = ld_stream_f32(ptr, pol);
+            wp[h][ni].y = pair ? ld_stream_f32(ptr + 1, pol) : 0.f;
           }
-      ++run;
-      if (run < p.runs) run_end = run_end_tile(run);
-    }
-  }
-#pragma unroll
-  for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int r = t0 + wm * (16 * MI) + mi * 16 + g + 8 * h;
-      if (r >= p.M) continue;
-#pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const int c = n0 + wn * (8 * NI) + ni * 8 + 2 * t;
-        float* dst = p.y + size_t(r) * p.ldy + c;
-        float v0 = RUNS ? total[mi][ni][2 * h] : acc[mi][ni][2 * h];
-        float v1 = RUNS ? total[mi][ni][2 * h + 1] : acc[mi][ni][2 * h + 1];
-        if (c + 1 < p.N && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
-          if (!RUNS && p.accumulate) {
-            const float2 y0 = *reinterpret_cast<const float2*>(dst);
-            v0 = y0.x + v0, v1 = y0.y + v1;
-          }
-          *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
-        } else {
-          if (c < p.N) dst[0] = !RUNS && p.accumulate ? dst[0] + v0 : v0;
-          if (c + 1 < p.N) dst[1] = !RUNS && p.accumulate ? dst[1] + v1 : v1;
         }
       }
     }
+  };
+
+  auto epilogue_stream = [&](int c, const float2 (&wp)[2][NI], const float (&inv)[2]) {
+    const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+    const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                      (!FROM_INV || (reinterpret_cast<uintptr_t>(p.norm_w) & 7) == 0);
+    if (fast) {
+      const float* nw_row = FROM_INV ? (p.norm_w + size_t(c) * p.H + col0) : nullptr;
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        float s0 = 0.f, s1 = 0.f;
+        if constexpr (FROM_INV) {
+          const float2 gv = __ldg(reinterpret_cast<const float2*>(nw_row + ni * 8));
+          s0 = p.norm_offset + gv.x;
+          s1 = p.norm_offset + gv.y;
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const float n0 = FROM_INV ? __fmul_rn(wp[h][ni].x * inv[h], s0) : wp[h][ni].x;
+          const float n1 = FROM_INV ? __fmul_rn(wp[h][ni].y * inv[h], s1) : wp[h][ni].y;
+          const float g0 = RUNS ? total[ni][2 * h] : acc[ni][2 * h];
+          const float g1 = RUNS ? total[ni][2 * h + 1] : acc[ni][2 * h + 1];
+          sum[ni][2 * h] += hc_mix_term(n0, g0);
+          sum[ni][2 * h + 1] += hc_mix_term(n1, g1);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const int col = col0 + ni * 8;
+        if (col >= p.H) continue;
+        const bool pair = col + 1 < p.H;
+        float s0 = 0.f, s1 = 0.f;
+        if constexpr (FROM_INV) {
+          const float* ptr = p.norm_w + size_t(c) * p.H + col;
+          if (pair && (reinterpret_cast<uintptr_t>(ptr) & 7) == 0) {
+            const float2 gv = __ldg(reinterpret_cast<const float2*>(ptr));
+            s0 = p.norm_offset + gv.x;
+            s1 = p.norm_offset + gv.y;
+          } else {
+            s0 = p.norm_offset + __ldg(ptr);
+            if (pair) s1 = p.norm_offset + __ldg(ptr + 1);
+          }
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          if (r0 + 8 * h >= p.M) continue;
+          const float n0 = FROM_INV ? __fmul_rn(wp[h][ni].x * inv[h], s0) : wp[h][ni].x;
+          const float g0 = RUNS ? total[ni][2 * h] : acc[ni][2 * h];
+          sum[ni][2 * h] += hc_mix_term(n0, g0);
+          if (pair) {
+            const float n1 = FROM_INV ? __fmul_rn(wp[h][ni].y * inv[h], s1) : wp[h][ni].y;
+            const float g1 = RUNS ? total[ni][2 * h + 1] : acc[ni][2 * h + 1];
+            sum[ni][2 * h + 1] += hc_mix_term(n1, g1);
+          }
+        }
+      }
+    }
+  };
+
+  if constexpr (KEEP_A) {
+    for (int c = 0; c < p.streams; ++c) {
+      float2 wp[2][NI];
+      float inv[2];
+      prefetch_stream(c, wp, inv);
+#pragma unroll 1
+      for (int kt = 0; kt < 2; ++kt) {
+        const bool do_issue = (kt == 0) ? (c > 0) : (c + 1 < p.streams);
+        if (do_issue) issue_tile(kt ^ 1, c + kt, kt ^ 1, false, true, unsigned(c - 1 + kt) & 1u);
+        mb_wait(&sm.full[kt], unsigned(c) & 1u);
+        mma_stage(kt);
+      }
+      epilogue_stream(c, wp, inv);
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[ni][e] = 0.f;
+    }
+  } else {
+    // ktiles = K / 128 is always even (K % 256 == 0), so tile q = c * ktiles + kt has stage kt & 1 and parity
+    // (c * (ktiles / 2) + (kt >> 1)) & 1.
+    const int half_kt = ktiles >> 1;
+    for (int c = 0; c < p.streams; ++c) {
+      float2 wp[2][NI];
+      float inv[2];
+      const int c_phase = c * half_kt;
+#pragma unroll 1
+      for (int kt = 0; kt < ktiles; ++kt) {
+        const bool last_kt = (kt + 1 == ktiles);
+        if (!last_kt || c + 1 < p.streams) {
+          const int ns = (kt ^ 1) & 1;
+          const int nc = last_kt ? c + 1 : c;
+          const int nkt = last_kt ? 0 : kt + 1;
+          const unsigned ep = unsigned(c_phase + ((kt + 1) >> 1) - 1) & 1u;
+          issue_tile(ns, nc, nkt, true, (c > 0 || kt > 0), ep);
+        }
+        if (kt == ktiles - 2) prefetch_stream(c, wp, inv);
+        const int s = kt & 1;
+        mb_wait(&sm.full[s], unsigned(c_phase + (kt >> 1)) & 1u);
+        mma_stage(s);
+        if constexpr (RUNS) {
+          if (kt + 1 == run_end) {
+#pragma unroll
+            for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+              for (int e = 0; e < 4; ++e) {
+                total[ni][e] = run == 0 ? acc[ni][e] : total[ni][e] + acc[ni][e];
+                acc[ni][e] = 0.f;
+              }
+            ++run;
+            if (run < p.runs) run_end = run_end_tile(run);
+          }
+        }
+      }
+      epilogue_stream(c, wp, inv);
+      if constexpr (!RUNS) {
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+          for (int e = 0; e < 4; ++e) acc[ni][e] = 0.f;
+      } else {
+        run = 0;
+        run_end = run_end_tile(0);
+      }
+    }
+  }
+
+  const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+  const bool fast_out = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(p.x) & 7) == 0);
+  if (fast_out) {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      float* row_dst = p.x + size_t(r0 + 8 * h) * p.H + col0;
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const float v0 = sum[ni][2 * h] / p.streams, v1 = sum[ni][2 * h + 1] / p.streams;
+        *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(v0, v1);
+      }
+    }
+  } else {
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = r0 + 8 * h;
+      if (r >= p.M) continue;
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const int col = col0 + ni * 8;
+        if (col >= p.H) continue;
+        float* dst = p.x + size_t(r) * p.H + col;
+        const float v0 = sum[ni][2 * h] / p.streams, v1 = sum[ni][2 * h + 1] / p.streams;
+        if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+          *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+        } else {
+          dst[0] = v0;
+          if (col + 1 < p.H) dst[1] = v1;
+        }
+      }
+    }
+  }
 }
 
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
@@ -296,7 +808,7 @@ EncodeFn encode_fn() {
   }();
   return f;
 }
-// Codes [rows][K] (bytes), boxes of 64 rows x 128 bytes, 128-byte swizzle; rows past the matrix read as zeros.
+// Codes [rows][K] (bytes), boxes of 64 rows x 128 bytes swizzled by 128 bytes; rows past the matrix read as zeros.
 bool map_codes(TmaMap* m, const void* base, int K, int rows) {
   const EncodeFn f = encode_fn();
   if (!f) return false;
@@ -335,25 +847,38 @@ bool gemm_q8_0_tma_supported() {
       cudaGetLastError();
       return false;
     }
+    // Image 0 the one-run kernels, image 1 the RUNS ones; every kernel gemm_q8_0_tma and gemm_q8_0_tma_hc_mix launch,
+    // each given the dynamic shared memory it launches with.
     return gemm_q8_0_tma_probe_ok(
         major, minor, [] { return encode_fn() != nullptr; },
         [](int i) {
           cudaFuncAttributes a{};
-          return (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>)
-                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>)) == cudaSuccess &&
-                 (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<false, 64, 128, 2, 4, 3, 1>)
-                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<true, 64, 128, 2, 4, 3, 1>)) == cudaSuccess;
+          auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
+          return i == 0 ? has(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>) &&
+                              has(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, false, false>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, false, true>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, false>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, true>)
+                        : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
+                              has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<true, false, false>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<true, false, true>);
         },
         [](int i) {
-          auto set = [&](auto k0, auto k1, size_t sm) {
-            return (i == 0 ? cudaFuncSetAttribute(k0, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm))
-                           : cudaFuncSetAttribute(k1, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm))) ==
-                   cudaSuccess;
+          auto set = [](auto k, size_t sm) {
+            return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm)) == cudaSuccess;
           };
-          return set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>, k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>,
-                     kSmemBytes<64, 64, 2>) &&
-                 set(k_gemm_q8_0_tma_u<false, 64, 128, 2, 4, 3, 1>, k_gemm_q8_0_tma_u<true, 64, 128, 2, 4, 3, 1>,
-                     kSmemBytes<64, 128, 3>);
+          return i == 0 ? set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>, kUSmemBytes<128, 128, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, false, false>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, false, true>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, false>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>)
+                        : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<true, false, false>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<true, false, true>, kSmemBytes<64, 64, 2>);
         },
         [] { cudaGetLastError(); });
   }();
@@ -362,25 +887,79 @@ bool gemm_q8_0_tma_supported() {
 }
 
 bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
-                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st) {
+                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st, int tile) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
   if (M < 1 || N < 1 || K % kWindowK || runs < 1 || runs > K / kWindowK || !al16(A) || !al16(W) || !al16(a_scale) ||
-      (reinterpret_cast<uintptr_t>(w_scale) & 7) || !gemm_q8_0_tma_supported())
+      (reinterpret_cast<uintptr_t>(w_scale) & 7) || (tile != 0 && tile != 64 && tile != 128) ||
+      !gemm_q8_0_tma_supported())
     return false;
+  // Choose the wide tile (128 x 128 for one run, 128 x 64 x 3-stage for RUNS; 1 CTA/SM) unless its waves leave enough
+  // SMs idle that the 64 x 64 tile (2 CTAs/SM) finishes sooner.  Estimated time in units of a 64 x 64 tile's stage:
+  //   - one run: 128 x 128 is 8 a stage plus about one stage (8) for its prologue/epilogue; a pair of co-resident
+  //     64 x 64 tiles is 5 a stage (each a quarter of the work at ~1.25x cost a product: twice the L2 bytes and more
+  //     fragment loads a MMA), their ends hidden by each other.
+  //   - RUNS: 128 x 64 is half of 128 x 128 (4 a stage + 4 prologue/epilogue, 3 stages, 25% less TMA/L2 traffic than
+  //     64 x 64); each single-CTA half-wave of 64 x 64 is 2.5 a stage (5 for two co-resident CTAs/SM).
+  const int64_t sms = device_sm_count(), ktiles = K / kBK;
+  const int64_t tiles_s = int64_t((M + 63) / 64) * ((N + 63) / 64);
+  if (tiles_s > INT32_MAX) return false;
+  const int64_t tiles_l =
+      runs > 1 ? int64_t((M + 127) / 128) * ((N + 63) / 64) : int64_t((M + 127) / 128) * ((N + 127) / 128);
+  const int64_t waves_l = (tiles_l + sms - 1) / sms;
+  bool large;
+  if (tile) {
+    large = tile == 128;
+  } else if (runs > 1) {
+    const int64_t half_waves_s = (tiles_s + sms - 1) / sms;
+    large = waves_l * (8 * ktiles + 8) <= half_waves_s * 5 * ktiles;
+  } else {
+    const int64_t waves_s = (tiles_s + 2 * sms - 1) / (2 * sms);
+    large = waves_l * (8 * ktiles + 8) <= waves_s * 5 * ktiles;
+  }
   Params p{};
   if (!map_codes(&p.a, A, K, M) || !map_codes(&p.w, W, K, N)) return false;
   p.a_scale = a_scale, p.w_scale = w_scale, p.y = y;
   p.ldy = ldy, p.M = M, p.N = N, p.K = K, p.runs = runs, p.accumulate = int(accumulate);
-  const int nx128 = (N + 127) / 128, my64 = (M + 63) / 64;
-  // Use the 64x128 3-stage tile once its grid approaches a full device wave (at least ~0.9x SMs), else 64x64 2-CTA/SM.
-  if (N >= 128 && nx128 * my64 * 10 >= device_sm_count() * 9) {
-    const dim3 grid(nx128, my64);
-    if (runs > 1) k_gemm_q8_0_tma_u<true, 64, 128, 2, 4, 3, 1><<<grid, 256, kSmemBytes<64, 128, 3>, st>>>(p);
-    else k_gemm_q8_0_tma_u<false, 64, 128, 2, 4, 3, 1><<<grid, 256, kSmemBytes<64, 128, 3>, st>>>(p);
+  if (large) {
+    const dim3 grid{unsigned(tiles_l)}, block{512};
+    if (runs > 1)
+      k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1><<<grid, block, kUSmemBytes<128, 64, 3>, st>>>(p);
+    else
+      k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1><<<grid, block, kUSmemBytes<128, 128, 2>, st>>>(p);
   } else {
-    const dim3 grid((N + 63) / 64, my64);
-    if (runs > 1) k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2><<<grid, 256, kSmemBytes<64, 64, 2>, st>>>(p);
-    else k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2><<<grid, 256, kSmemBytes<64, 64, 2>, st>>>(p);
+    const dim3 grid{unsigned(tiles_s)}, block{256};
+    constexpr size_t smem = kUSmemBytes<64, 64, 2>;
+    if (runs > 1) k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2><<<grid, block, smem, st>>>(p);
+    else k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2><<<grid, block, smem, st>>>(p);
+  }
+  return true;
+}
+
+bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
+                          const float* wide, const float* norm_w, float norm_offset, const float* inv_rms,
+                          const float* hc_norm, float* x, int M, int streams, int H, int K, int runs, cudaStream_t st) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  const int64_t N = int64_t(streams) * H;
+  if (M < 1 || streams < 1 || H < 1 || K < kWindowK || K % kWindowK || runs < 1 || runs > K / kWindowK || !x ||
+      (inv_rms ? !wide || !norm_w : !hc_norm) || N + 64 > INT32_MAX || (M + 63) / 64 > 65535 || !al16(A) ||
+      !al16(W) || !al16(a_scale) || (reinterpret_cast<uintptr_t>(w_scale) & 7) || !gemm_q8_0_tma_supported())
+    return false;
+  HcMixParams p{};
+  if (!map_codes(&p.a, A, K, M) || !map_codes(&p.w, W, K, int(N))) return false;
+  p.a_scale = a_scale, p.w_scale = w_scale, p.wide = wide, p.norm_w = norm_w, p.inv_rms = inv_rms;
+  p.hc_norm = hc_norm, p.x = x, p.norm_offset = norm_offset;
+  p.M = M, p.streams = streams, p.H = H, p.K = K, p.runs = runs;
+  const dim3 grid((H + 63) / 64, (M + 63) / 64);
+  constexpr size_t smem = kSmemBytes<64, 64, 2>;
+  if (K == 2 * kBK) {  // one window: runs == 1
+    if (inv_rms) k_gemm_q8_0_tma_hc_mix<false, true, true><<<grid, 512, smem, st>>>(p);
+    else k_gemm_q8_0_tma_hc_mix<false, true, false><<<grid, 512, smem, st>>>(p);
+  } else if (runs > 1) {
+    if (inv_rms) k_gemm_q8_0_tma_hc_mix<true, false, true><<<grid, 256, smem, st>>>(p);
+    else k_gemm_q8_0_tma_hc_mix<true, false, false><<<grid, 256, smem, st>>>(p);
+  } else {
+    if (inv_rms) k_gemm_q8_0_tma_hc_mix<false, false, true><<<grid, 512, smem, st>>>(p);
+    else k_gemm_q8_0_tma_hc_mix<false, false, false><<<grid, 512, smem, st>>>(p);
   }
   return true;
 }

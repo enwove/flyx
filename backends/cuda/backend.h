@@ -6,6 +6,7 @@
 //   loader/weights.cpp  weights onto the device, the NVFP4 copies drafting reads
 //   runtime/state.cpp   sequence state and row buffers (sizes, layout), the shared prefill buffers
 //   runtime/runner.cpp  prefill passes, rounds (graphs, the token ring), waiting, rollback, checkpoints
+//   runtime/adaptive_graph.cpp  an adaptive round's conditional graph: drafting, the device's stop, its verify branch
 //   runtime/graphs.cpp  what the round graphs take of the device's memory, a session's room for them
 //   regions/            what each node runs on its block (layers.cpp), a GEMM on a weight (linear.cpp),
 //                       plans: which blocks the kernels take, lower() and running a plan (plan.cpp)
@@ -50,6 +51,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/ple_prefetch.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -411,9 +413,10 @@ inline bool apply_weight_caps(const flyx_open_options* options, BackendOptions* 
 
 bool parse_options(const char* text, BackendOptions* o, std::string* err);
 // The CPU pools' threads by default, from the core's ledger (BackendOptions::cpu_cap): the hybrid's workers (the
-// ledger's threads but its lead's, at most HybridPool::kDefaultMaxThreads), and a RowPool's (RowPool::default_threads,
-// within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
+// ledger's threads less the lead's, at most HybridPool::kDefaultMaxThreads), and a RowPool's
+// (RowPool::default_threads, within the ledger's under a quota).  runtime/offload/expert_path_rates.cpp.
 int hybrid_pool_threads(const BackendOptions& o);
+int effective_hybrid_threads(const BackendOptions& o);
 size_t row_pool_threads(const BackendOptions& o);
 // The environment as apply_env_aliases reads it (null: std::getenv; tests pass their own).
 using EnvLookup = const char* (*)(const char* name);
@@ -797,37 +800,6 @@ inline double load_clock() {
 // tensor's blocks at load is the CPU's work, and the threads' reads of the file keep the disk busy.
 void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
-// Physical VMM pieces backing the model's prefill workspace, shared with sessions' strata copy pools.
-// Ref-counted so existing sessions keep valid mappings if a wider plan grows the slab past its addresses.  At one range
-// of addresses reserved for wider ones (prefill_vmm_resize): handles back [0, bytes) of it; kept, the pieces after
-// them a narrowing unmapped that a pool still maps (the device keeps them while it does), mapped again first when it
-// widens; holders, the pieces each pool maps from the start (hold, unhold).
-struct VmmSlab {
-  std::vector<unsigned long long> handles, kept;
-  size_t gran = 0, bytes = 0;
-  std::mutex mu;
-  std::multiset<size_t> holders;
-  void hold(size_t pieces);
-  void unhold(size_t pieces);
-  size_t held();  // the most pieces a pool maps
-  ~VmmSlab();  // runtime/tiers.cpp
-};
-
-// reserve: the addresses to reserve for the slab and the wider ones it may become (at least `bytes`).
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0,
-                        const std::source_location& where = std::source_location::current());
-void prefill_vmm_free(flyx_bmodel* m);
-// Testing: the next prefill_vmm_alloc's zeroing of its fresh slab fails with `error` (a cudaError_t) instead of
-// reaching the device; 0 disarms.
-void prefill_zero_fault_for_test(int error);
-// The slab made `bytes` (rounded to pieces) at its own addresses: narrower, the pieces past it unmapped and released
-// but those a pool still maps (kept); wider, kept pieces mapped again and new ones made, those zeroed.  false where it
-// cannot (no slab, or past its reserved addresses: the caller makes a new one); throws as allocations do where wider
-// pieces find no room, the slab then as it was.  *fresh: the first byte of the pieces made new (bytes where none).
-bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh);
-// Release any kept physical pieces above the current max holder count (called under m->prefill_mu after unhold).
-void prefill_vmm_reclaim(flyx_bmodel* m);
-
 // keep_lent_pages (ABI 75): the device pages a prefill loan's lend frees (relocate_expert_page), kept while on for
 // its temporary plan's buffers (lent_pages_range) and, once that plan is freed, for the grow that returns them, so a
 // loan neither frees nor takes device memory.  Windows gave back as free memory about half of what a lend freed (NVML's
@@ -989,9 +961,9 @@ size_t copy_chunk_span(const KvBuf& b, int positions);
 // strata_copy_chunks=0 (auto): a copy at the full context in this many chunks where the ring is used.
 constexpr int kCopyChunksAuto = 16;
 // The device bytes a session's pool takes of its own (flyx_seq::pool_finish) for `need` bytes of copies on the device
-// and the copy ring past them: they overlay the K/V stagings, idle while rounds read only the copies, and past them
-// the model's prefill slab (`prefill_avail` bytes, the model's: 0 without one); only past both their own.
-size_t pool_owned(size_t need, size_t staging_bytes, size_t prefill_avail, size_t gran);
+// and the copy ring past them: they overlay the K/V stagings, idle while rounds read only the copies; only past them
+// does the pool take more of its own.
+size_t pool_owned(size_t need, size_t staging_bytes, size_t gran);
 struct CopyRingTiming {
   double bytes_per_ms = 0;
   double extra_node_ms = 0;
@@ -1050,6 +1022,10 @@ class SparseKvFetcher;
 struct SparseKvFetcherDeleter {
   void operator()(SparseKvFetcher* p) const noexcept;
 };
+class PoolVmmBuf;
+struct PoolVmmBufDeleter {
+  void operator()(PoolVmmBuf* p) const noexcept;
+};
 }  // namespace paged
 class VmmDemandBuf;
 void ensure_seq_demand_buffers(flyx_seq* s, int64_t active_end, cudaStream_t stream);
@@ -1100,8 +1076,11 @@ struct ModelAllocations {
   std::atomic<size_t> pinned_bytes{0};
   // Device bytes held by the model's paged VRAM PagePool (updated by PagePool's accounting callback).
   std::atomic<size_t> paged_dev_bytes{0};
-  // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): sized by a decode publish,
-  // given back before every executable publish, read with the pool above by memory() (flyx_memory_info::paged_device).
+  // Subset of paged_dev_bytes borrowed by live session-owned buffers (Strata scratch, SparseKvFetcher) that
+  // stay live across plan publishes and must NOT be credited as free/reclaimable pool VRAM in memory().
+  mutable std::atomic<size_t> paged_session_ext_dev_bytes{0};
+  // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): backed by DevicePool
+  // when VMM is active; mirrored here for diagnostics.
   std::atomic<size_t> pageable_stage_bytes{0};
   // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
   std::atomic<size_t> pinned_weight_bytes{0};
@@ -1173,6 +1152,7 @@ struct flyx_bmodel : ModelAllocations {
   bool skeleton_mode = false;
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
+  bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
   bool allows_graphs() const { return opt.graphs; }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)
@@ -1204,7 +1184,7 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::RowNeeds need;
 
   // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
-  // them; with VMM (prefill_slab) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
+  // them; with VMM (prefill_vmm) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
   int prefill_rows = 0;
   bool startup_cold_probes = false;  // enabled by the measured pass planner
   std::multiset<int> prefill_plans;  // shared prefill widths (lower, plan_free; under prefill_mu)
@@ -1236,14 +1216,13 @@ struct flyx_bmodel : ModelAllocations {
   bool prefill_lm_active = false;  // true when shared prefill_bufs currently hold layer-major banks
   const char* layer_major_model_refusal = nullptr;  // the offload planner's descriptor check
   std::vector<void*> prefill_allocs;
-  std::shared_ptr<flyx::cuda::VmmSlab> prefill_slab;  // VMM backing when available (shared with strata pools)
-  unsigned long long prefill_va = 0;
-  size_t prefill_va_bytes = 0;     // mapped at prefill_va (prefill_slab's bytes)
-  size_t prefill_va_reserved = 0;  // the addresses reserved there: prefill_vmm_resize widens within them
-  void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after a strata session borrowed the slab
+  // Shared carried prefill workspace backed by DevicePool granules when VMM is available (unified with PagedRuntime).
+  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> prefill_vmm;
+  void* prefill_vmm_ptr = nullptr;      // cached prefill_vmm->data() (under prefill_mu)
+  std::atomic<size_t> prefill_vmm_bytes{0};
+  void* prefill_zero_ptr = nullptr;     // scratch counter header re-zeroed after vision borrows the workspace
   size_t prefill_zero_bytes = 0;
-  flyx_seq* prefill_owner = nullptr;    // session whose strata pool currently occupies prefill_slab (under prefill_mu)
-  bool prefill_dirty = false;           // true when prefill_slab was written by a strata session since last prefill
+  bool prefill_dirty = false;           // true when prefill workspace was written by vision or resized since last prefill
   size_t prefill_bytes = 0;
   std::atomic<size_t> owned_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
   flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
@@ -1258,7 +1237,8 @@ struct flyx_bmodel : ModelAllocations {
   bool qsa_stage_fp8 = false;
   size_t qsa_stage_cap_bytes = 0;
   std::atomic<size_t> qsa_stage_held{0};
-  flyx::cuda::DevicePieces qsa_stage_pieces;
+  std::atomic<size_t> qsa_stage_vmm_bytes{0};
+  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> qsa_stage_vmm;
   void* qsa_stage_raw = nullptr;
   flyx::cuda::KvRef qsa_stage_kv[2]{};
   void *qsa_stage_enc_k[2]{}, *qsa_stage_enc_v[2]{};
@@ -1331,8 +1311,12 @@ struct flyx_bmodel : ModelAllocations {
     if (prefill_embeds) cudaFree(prefill_embeds);
     if (prefill_embed_rows) cudaFree(prefill_embed_rows);
     if (prefill_pos3d) cudaFree(prefill_pos3d);
+    qsa_stage_vmm.reset();
+    qsa_stage_vmm_bytes.store(0, std::memory_order_relaxed);
     if (qsa_stage_raw) cudaFree(qsa_stage_raw);
-    flyx::cuda::prefill_vmm_free(this);
+    prefill_vmm.reset();
+    prefill_vmm_ptr = nullptr;
+    prefill_vmm_bytes.store(0, std::memory_order_relaxed);
     for (void* p : prefill_allocs) cudaFree(p);
     if (vision_disk_stage) cudaFreeHost(vision_disk_stage);
   }
@@ -1451,7 +1435,8 @@ struct flyx_plan {
   size_t resident_routes = 0; // per row, in fully resident MoE visits of a hybrid round
   std::vector<int> tree_kv;
   std::vector<int> checkpoints;  // sorted verify checkpoints for adaptive conditional round graph (empty: fixed width)
-  bool earlier_checkpoints = false;  // flyx_program's: a stop may verify a checkpoint before the one it drafted to
+  // flyx_program's: how an adaptive round drafts and stops (FLYX_STOP_NONE: a fixed width); adaptive_graph.cpp.
+  flyx_stop_mode stop_mode = FLYX_STOP_NONE;
   bool adaptive() const { return checkpoints.size() > 1; }
   // A temporary plan's own prefill buffers (flyx_program::temporary: a prefill loan's), freed on plan_free without
   // touching the shared ones: in device pieces where the driver maps them (owned_prefill_pieces), else one allocation.
@@ -1460,6 +1445,8 @@ struct flyx_plan {
   bool temporary = false;
   void* owned_prefill_alloc = nullptr;
   size_t owned_prefill_bytes = 0;
+  bool owned_prefill_in_pool = false;
+  size_t owned_prefill_pool_bytes = 0;
   std::unique_ptr<flyx::cuda::DevicePieces> owned_prefill_pieces;
   flyx::cuda::RowBufs owned_prefill_bufs{};
 };
@@ -1505,28 +1492,10 @@ constexpr int kLayerMajorAutoSubs = 3;
 }  // namespace flyx::cuda
 
 struct flyx_seq {
-  static constexpr int kPleBufs = 2;
-  struct PleOp {
-    flyx::backends::PackedRows* store = nullptr;
-    const int* ids = nullptr;
-    uint8_t* packed = nullptr;
-    size_t count = 0;
-    flyx::backends::PackedRows::AsyncBatch* pending = nullptr;
-    std::atomic<bool>* failed = nullptr;
-  };
-  struct PleBuf {
-    int* ids = nullptr;
-    uint8_t *host = nullptr, *device = nullptr;
-    flyx::backends::PackedRows::AsyncBatch pending;
-    cudaEvent_t ready_ev = nullptr;  // recorded on ple_side.st after H2D completes
-    cudaEvent_t free_ev = nullptr;   // recorded on st after ple_decode finishes reading device
-    PleOp ops[flyx::cuda::kPleStage + 1]{};
-  };
-  struct PleStage {
-    PleBuf bufs[kPleBufs]{};
-  };
-  std::vector<PleStage> ple_stages;
-  flyx::cuda::SideStream ple_side{};  // async PLE D2H / issue / collect / H2D stream overlapped with compute
+  // The rows of the PLE blocks whose table is off the device: a prefill's fetched ahead of the pass, a round's on a
+  // side stream across its first layers (runtime/ple_prefetch.h).  Its buffers are the session's (alloc_state).
+  flyx::cuda::PlePrefetcher ple_prefetch;
+  // A PLE read failed (PlePrefetcher): the rows it fed are not the model's, the state past the host's position unknown.
   std::atomic<bool> ple_failed{false};
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
@@ -1648,8 +1617,8 @@ struct flyx_seq {
   flyx_stop_policy* stop_dev = nullptr;   // device copy read by adaptive conditional graph
   flyx::cuda::DevStopState* stop_state = nullptr;
   int stop_slot = 0;
-  // The driver refused this session's adaptive conditional graph: its adaptive rounds run as flat rounds of the
-  // checkpoint their policy prefers before any draft (runner.cpp: stops_on_device).
+  // The driver refused this session's adaptive conditional graph: its rounds no longer stop on the device
+  // (adaptive_graph::can_stop), so the core launches fixed widths in their place (seq_stops_on_device).
   bool stop_graph_failed = false;
   // A wide round's relaxed acceptance (its logits held 16 rows at a time): each draft's logit in its parent's row
   // (child_logits), FLYX_MAX_WIDE_ROWS - 1 of them; null without wide rows.
@@ -1801,7 +1770,6 @@ struct flyx_seq {
   void print_profile();
 
   void release_mapped();  // runtime/tiers.cpp
-  void release_prefill_pool();  // runtime/tiers.cpp
   ~flyx_seq() {
     if (st) cudaStreamSynchronize(st);
     if (stage_side.st) cudaStreamSynchronize(stage_side.st);
@@ -1810,8 +1778,7 @@ struct flyx_seq {
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
-    if (ple_side.st) cudaStreamSynchronize(ple_side.st);
-    release_prefill_pool();
+    if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
     if (profile) print_profile();
     for (auto e : prof_ev)
       if (e) cudaEventDestroy(e);
@@ -1822,20 +1789,20 @@ struct flyx_seq {
       if (e) cudaEventDestroy(e);
     if (idle_ev) cudaEventDestroy(idle_ev);
     if (ready_ev) cudaEventDestroy(ready_ev);
-    for (auto& ps : ple_stages) {
-      for (auto& b : ps.bufs) {
-        b.pending = {};
-        if (b.ready_ev) cudaEventDestroy(b.ready_ev);
-        if (b.free_ev) cudaEventDestroy(b.free_ev);
-      }
-    }
-    ple_stages.clear();
-    flyx::cuda::destroy_side(ple_side);
+    ple_prefetch.release();  // its reads into the session's host buffers end before those are freed
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
-    if (paged_strata_buf) cudaFree(paged_strata_buf);
+    if (paged_strata_vmm) {
+      if (m) m->paged_session_ext_dev_bytes.fetch_sub(paged_strata_vmm_bytes, std::memory_order_relaxed);
+      paged_strata_vmm.reset();
+      paged_strata_vmm_bytes = 0;
+      paged_strata_buf = nullptr;
+    } else if (paged_strata_buf) {
+      cudaFree(paged_strata_buf);
+      paged_strata_buf = nullptr;
+    }
     sparse_kv_fetcher.reset();
     demand_bufs.clear();
     release_mapped();
@@ -1931,6 +1898,8 @@ struct flyx_seq {
   // activation of ObjectClass::kv_draft in sync_paged_kv_pointers and freed in ~flyx_seq).
   uint8_t* paged_strata_buf = nullptr;
   size_t paged_strata_buf_bytes = 0;
+  std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> paged_strata_vmm;
+  size_t paged_strata_vmm_bytes = 0;
   int paged_strata_nh = 0, paged_strata_nkv = 0, paged_strata_hd = 0, paged_strata_g_hd = 0;
   std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
   // Per-sequence demand-paged VMM buffers for kv_cap-scaled unpaged device state (QSA IndexBuf::groups /
@@ -1989,9 +1958,8 @@ struct flyx_seq {
   // sequence's stream: to the pool (dev), the 16s of positions written since the copy last moved (copy_dirty_from on)
   // and what the stagings wrote over (their rows up to staged_to); to host memory, the positions written.
   std::vector<unsigned long long> pool_pieces;  // the pool's own memory, a piece of the granularity each
-  std::shared_ptr<flyx::cuda::VmmSlab> shared_prefill;  // model's prefill VMM slab mapped at [owned_pool_bytes, pool_bytes)
   unsigned long long pool_va = 0;
-  size_t pool_bytes = 0, owned_pool_bytes = 0, prefill_shared = 0, staging_bytes = 0, copy_bytes = 0;
+  size_t pool_bytes = 0, owned_pool_bytes = 0, staging_bytes = 0, copy_bytes = 0;
   // The copies in host memory: copy_host of the copies (flyx_seq_layout), spread over the layers. A round that reads
   // only the copy scans each a chunk of its splits at a time (CopyPlan) through the copy ring: copy_ring buffers of
   // copy_chunk_bytes in the pool from copy_stage_off, after the copies on the device, each holding copy_chunk_positions
@@ -2020,8 +1988,7 @@ struct flyx_seq {
   flyx::cuda::StrataChunks::View copy_view(const flyx::cuda::KvBuf& kb, int slot, int first) const;
   void copy_chunks(const flyx::cuda::KvBuf& kb, const flyx::cuda::DevParams* P, int rows, cudaStream_t st,
                    flyx::cuda::StrataChunks* out);
-  bool copy_pooled = false, copy_dev = false, prefill_clobbered = true;
-  bool uses_shared_prefill() const { return prefill_shared > 0 && shared_prefill && m && shared_prefill == m->prefill_slab; }
+  bool copy_pooled = false, copy_dev = false;
   int copy_dirty_from = 0, staged_to = 0;
   void pool_finish();
   void copy_home(bool dev);
@@ -2310,11 +2277,10 @@ struct ResState {
   PagedRowState* paged_rows = nullptr;  // Class 5 zero-copy streaming-arena / fixed-VA bank state (prefill)
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
-  const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch
-  bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
-  int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock
-  int ple_prefetched_rows1 = 0;      // rows issued onto bufs[1] by ple_prefetch_begin (0 when R <= kPleStage)
-  // Deferred HC scatter (fused into the following HC MIX/COLLAPSE rmsnorm) and pre-staged x from hc_up_mix.
+  // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
+  // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
+  bool ple_fetch = false;
+  // Deferred HC scatter (fused into the following HC MIX/COLLAPSE/PLE rmsnorm) and pre-staged x from hc_up_mix.
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
@@ -2342,8 +2308,10 @@ struct Pass {
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
                          // kStrataAll, kStrataBoth
-  int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width);
-                         // a whole pass of an adaptive plan with it drafts that many (a flat round at a checkpoint)
+  int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width)
+  // An adaptive round's verify branch whose PLE rows off the device its graph's root read before it (adaptive_graph:
+  // PlePrefetcher::fetch_decided): its PLE blocks decode them from the staging slot (decode_preloaded).
+  bool ple_preloaded = false;
   // Multimodal prefill_ex overrides (device pointers; null/0 on pure-text passes and all rounds).
   const float* embeds = nullptr;
   const int32_t* embed_rows = nullptr;
@@ -2354,7 +2322,7 @@ struct Pass {
   ResState* res = nullptr;  // pass-local AttnRes / loop bank counters (stack-owned by forward_nodes)
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
-  const Block* next_block = nullptr;        // immediate next RUN node's block (forward_nodes): cross-node staging
+  const Block* next_block = nullptr;        // immediate next RUN node's block (forward_nodes, forward_layer_major): cross-node staging / HC scatter fusion
   bool next_fused = false;                  // whether that next node uses a fused override
   BusBill* audit = nullptr;
   // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs
@@ -2449,8 +2417,13 @@ int startup_measure_pass_work(flyx_bmodel*, const flyx_startup_stage_req&, flyx_
                               flyx_startup_clock_sample_fn record = nullptr, void* clock_context = nullptr);
 std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows);
 void forward_target(const Pass& ps, int copy_prefix = 0);
+// A round's target pass in two parts around node `split` (adaptive_graph.cpp: the first PLE block whose rows are off
+// the device, read between the parts): the head runs [target_start, split) and leaves *carry as the pass's state stands
+// before node `split` (the pending work a node there would flush, flushed); the tail runs [split, end) from *carry.
+// Head then tail queue the kernels forward_target queues, in its order.
+void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState* carry);
+void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry);
 void draft_step_range(const Pass& ps, int start, int end);
-bool sequential_draft(const flyx_plan* p);
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);  // the generic implementation of a node
 bool generic_impl(const RegionImpl* r);                                // r is the generic one (not a fused override)
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out);
@@ -2653,6 +2626,8 @@ bool make_batch_room(BatchRounds& B, flyx_seq* const* seqs, int n, size_t share)
 void sleep_us(int64_t us);
 
 // runtime/runner.cpp
+// A pass's result into the token ring's host mirror (ring_publish), pageable K/V's rows drained first (`drain`).
+void copy_ring(flyx_seq* s, cudaStream_t st, bool drain = true);
 int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                  int32_t n);
 void sync_stream(flyx_seq* s);
@@ -2667,7 +2642,10 @@ int vision_room(flyx_plan* p, int32_t* out_patches);
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows);
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g);
-// A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).
+// ABI 122: 1 where s runs adaptive plan p with its stopping on the device (its conditional graph), else 0.
+int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p);
+// A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).  An adaptive
+// plan's: its conditional graph where s's rounds stop on the device, else none (the core runs fixed widths there).
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s);
 int graph_stats(flyx_seq* s, flyx_graph_stats* out);  // the ABI's
 int read_result(flyx_seq* s, flyx_round_result* out);

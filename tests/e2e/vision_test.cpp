@@ -472,8 +472,11 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   if (api->memory) api->memory(bm, &mem);
 
   auto publish = [&](bool decode) {
-    if (std::string(name) == "cuda")
-      CHECK(api->set_resource_plan(bm, decode ? plans.decode.c_plan() : plans.prefill.c_plan()) == 0, api->last_error());
+    if (std::string(name) == "cuda") {
+      const int rc =
+          decode ? api->enter_decode(bm, plans.decode.c_pass()) : api->enter_prefill(bm, plans.prefill.c_pass());
+      CHECK(rc == 0, api->last_error());
+    }
   };
   auto new_seq = [&](flyx_seq** out) {
     flyx_seq_layout layout{};

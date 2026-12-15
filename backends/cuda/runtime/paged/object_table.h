@@ -12,6 +12,7 @@
 //   before calling release_device_range, map_device (shrink), unmap_device, release_all_device, or destroying the table.
 #pragma once
 
+#include "backends/cuda/runtime/paged/host_span_pool.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/working_set.h"
@@ -141,20 +142,13 @@ struct ObjectRecord {
   // cudaMemcpyAsync rejects a single transfer spanning two separate cudaHostAlloc allocations even when WDDM places
   // them at adjacent virtual addresses, so StepExecutor::issue_pull only coalesces pieces sharing host_alloc_base().
   const uint8_t* external_host_alloc_base = nullptr;
-  // Pre-mapped pinned host scratch arena slice for non-persistent write-back objects (e.g. row_result): avoids
-  // per-step WDDM cuMemMap/cuMemSetAccess/cuMemUnmap during a pass.
-  uint8_t* host_arena_ptr = nullptr;
-  size_t host_arena_off = 0;
-  size_t host_arena_bytes = 0;
+  // Unified HostSpanPool slice (256B-aligned persistent weight span from bottom, or transient scratch span from top)
+  // in ObjectTable's single pinned or pageable host VA reservation. Sparse KV/state objects stay on fixed host_va /
+  // pageable_va so ABI 115 resident_spans can map/trim individual 2 MiB granules without changing host_ptr().
+  HostSpan host_span{};
+  uint8_t* host_span_ptr = nullptr;
+  const uint8_t* host_span_base = nullptr;
   size_t host_scratch_hint_bytes = 0;
-  // Packed 256B-aligned persistent host arena slice (for non-granule-aligned weight objects such as G=1 expert_group)
-  // backed by host_pool_ (pinned) or pageable_pool_ (pageable) in refcounted 2 MiB granules: eliminates 2 MiB rounding
-  // waste while preserving strict contiguity for StepExecutor coalescing and returning granules when refcount hits 0.
-  int tier_arena_seg = -1;
-  uint8_t* tier_arena_ptr = nullptr;
-  const uint8_t* tier_arena_base = nullptr;
-  size_t tier_arena_off = 0;
-  size_t tier_arena_bytes = 0;
 
   // Sorted, disjoint, merged [begin, end) byte intervals valid in host memory / dirty on device.
   std::vector<std::pair<size_t, size_t>> host_valid;
@@ -164,23 +158,23 @@ struct ObjectRecord {
   uint8_t* device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* host_ptr() const {
     if (external_host) return external_host;
-    if (host_arena_ptr) return host_arena_ptr;
-    if (tier_arena_ptr) return tier_arena_ptr;
+    if (host_span_ptr) return host_span_ptr;
     if (host_tier == HostTier::pageable) return pageable_va;
     return reinterpret_cast<uint8_t*>(host_va);
   }
   const uint8_t* host_alloc_base() const {
     if (external_host) return external_host_alloc_base ? external_host_alloc_base : external_host;
-    if (host_arena_ptr) return host_arena_ptr;
-    if (tier_arena_ptr) return tier_arena_base ? tier_arena_base : tier_arena_ptr;
+    if (host_span_base) return host_span_base;
     if (host_tier == HostTier::pageable) return pageable_va;
     return reinterpret_cast<const uint8_t*>(host_va);
   }
-  bool is_host_arena_backed() const { return host_arena_ptr != nullptr; }
-  bool is_tier_arena_backed() const { return tier_arena_ptr != nullptr; }
+  bool is_host_span_backed() const { return host_span_ptr != nullptr; }
+  bool is_transient_host_span() const {
+    return host_span_ptr != nullptr && host_span.lifetime == HostSpanLifetime::transient;
+  }
   bool has_host_backing() const {
-    return external_host != nullptr || host_arena_ptr != nullptr || tier_arena_ptr != nullptr ||
-           host_mapped_bytes > 0 || pageable_committed_bytes > 0;
+    return external_host != nullptr || host_span_ptr != nullptr || host_mapped_bytes > 0 ||
+           pageable_committed_bytes > 0;
   }
   bool is_host_gpu_accessible() const {
     return has_host_backing() && host_tier == HostTier::pinned && !host_pageable;
@@ -238,14 +232,13 @@ class ObjectTable {
     ensure_host_backing_range(id, 0, bytes, stats);
   }
   struct PinnedAccessRange {
-    int seg = -1;
     size_t first_g = 0;
     size_t end_g = 0;
   };
-  // Batch-allocate host backing for multiple unbacked expert_group objects into one contiguous tier-arena span,
-  // collapsing thousands of per-object cuMemSetAccess / VirtualAlloc calls into one per contiguous run.
-  // When `out_deferred_access` is non-null (pinned tier only), skips vmm::access() and appends the newly mapped
-  // granule runs so the caller can run apply_pinned_arena_access() concurrently with disk I/O before writing.
+  // Batch-allocate host spans in PinnedPool or PageablePool (all weights & transient scratch share one VA per tier,
+  // collapsing per-object cuMemSetAccess / VirtualAlloc calls into one per contiguous run).
+  // When `out_deferred_access` is non-null (pinned tier only), skips vmm::access() and appends newly mapped granule
+  // runs so the caller can run apply_pinned_arena_access() concurrently with disk I/O before writing.
   void ensure_host_backing_batch(const std::vector<std::pair<int, size_t>>& items, HostTier tier,
                                  VmmStats* stats = nullptr,
                                  std::vector<PinnedAccessRange>* out_deferred_access = nullptr);
@@ -269,32 +262,29 @@ class ObjectTable {
                                  size_t max_batch_bytes = size_t(256) << 20);
 
   // Release pool-backed host pages (pinned or pageable) for `id` back to their pool.
-  // Clears host_valid unless external_host is bound.
+  // Span-backed objects return their span to HostSpanPool (chunks stay warm until trim_host_span_pool);
+  // sparse fixed-VA KV/state objects unmap/decommit their granules directly. Clears host_valid unless external_host.
   void release_host_backing(int id, VmmStats* stats = nullptr);
 
-  // Defer cuMemUnmap of freed pinned tier_arena granules across a batched swap transition so newly retiring
-  // objects immediately reuse already-mapped host spans with zero WDDM map/access/unmap churn.
-  void begin_host_arena_reuse() noexcept { host_arena_defer_unmap_ = true; }
-  void end_host_arena_reuse(VmmStats* stats = nullptr) noexcept;
+  // Explicit budget/reclaim controls on the two unified HostSpanPools (pinned & pageable):
+  // - trim_host_span_pool: unmaps empty top chunks via HostSpanPool::trim_to(), then reclaims whole interior free
+  //   granules only if backed bytes still exceed `target_backed_bytes`. Returns bytes reclaimed.
+  // - reclaim_host_span_pool: reclaims up to `need_bytes` of idle backed granules (used by PagePool/PageablePool
+  //   reclaim callbacks when hitting a cap).
+  size_t trim_host_span_pool(HostTier tier, size_t target_backed_bytes, VmmStats* stats = nullptr) noexcept;
+  size_t reclaim_host_span_pool(HostTier tier, size_t need_bytes, VmmStats* stats = nullptr) noexcept;
+  void free_transient_host_spans() noexcept;
 
-  // Lazy-unmap / lazy-decommit caches for pinned_arena_ and pageable_arena_ granules: when enabled, freed
-  // expert_group granules remain mapped/committed as warm free spans and are reclaimed on demand whenever the
-  // pool approaches its cap or trims, eliminating ~500 ms WDDM cuMemUnmap + Windows VirtualUnlock/MEM_DECOMMIT
-  // churn across prefill <-> decode transitions.
-  void set_lazy_pinned_arena_unmap(bool on) noexcept { lazy_pinned_arena_unmap_ = on; }
-  size_t pinned_arena_idle_bytes() const noexcept { return pinned_arena_idle_bytes_; }
-  // Free-span bytes in pinned_arena_ already backed by live mapped granules (granule_refs > 0); reusable by
-  // ensure_host_backing_batch without allocating new host_pool_ granules.
-  size_t pinned_arena_free_backed_bytes() const noexcept;
-  size_t reclaim_idle_pinned_arena(size_t need_bytes, VmmStats* stats = nullptr) noexcept;
+  size_t pinned_span_mapped_bytes() const noexcept { return pinned_span_.backed_bytes; }
+  size_t pinned_span_live_bytes() const noexcept { return pinned_span_.live_bytes(); }
+  size_t pinned_span_free_bytes() const noexcept;
+  size_t pinned_span_idle_bytes() const noexcept;
+  size_t pageable_span_mapped_bytes() const noexcept { return pageable_span_.backed_bytes; }
+  size_t pageable_span_live_bytes() const noexcept { return pageable_span_.live_bytes(); }
+  size_t pageable_span_idle_bytes() const noexcept;
 
-  void set_lazy_pageable_arena_decommit(bool on) noexcept { lazy_pageable_arena_decommit_ = on; }
-  size_t pageable_arena_idle_bytes() const noexcept { return pageable_arena_idle_bytes_; }
-  size_t reclaim_idle_pageable_arena(size_t need_bytes) noexcept;
-
-  // Release a granule-aligned sub-range [offset, offset + bytes) of a per-object host backing (pinned or pageable),
-  // subtracting it from host_valid. Used by chunked bounce deadlock-breaking on giant objects larger than the bounce
-  // buffer when both VRAM and RAM pools are 100% full.
+  // Release a granule-aligned sub-range [offset, offset + bytes) of a sparse fixed-VA host backing (KV/state),
+  // subtracting it from host_valid.
   void release_host_granule_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
 
   // Lock committed pageable backing ranges into the OS working set up to `lock_budget` bytes (Windows balance-set
@@ -309,13 +299,10 @@ class ObjectTable {
   size_t weight_pageable_host_bytes() const;
   size_t total_pageable_host_bytes() const;
 
-  // Pre-mapped pinned host scratch arena for non-persistent write-back objects (e.g. row_result banks): mapped
-  // once at plan publish and reused across steps via first-fit slicing so per-step write_back / release_host
-  // perform zero WDDM cuMemMap/cuMemSetAccess/cuMemUnmap calls.
-  void ensure_host_scratch_arena(size_t target_bytes, VmmStats* stats = nullptr);
-  void release_host_scratch_arena(VmmStats* stats = nullptr) noexcept;
+  // Pre-warm transient pinned scratch space at the top of the pinned HostSpanPool so per-step row_result write-backs
+  // allocate/free spans in O(log N) CPU time with zero WDDM map/access/unmap calls during the pass.
+  void prewarm_transient_pinned_scratch(size_t target_bytes, VmmStats* stats = nullptr);
   void set_host_scratch_hint(int id, size_t bytes);
-  size_t host_scratch_arena_mapped_bytes() const { return host_scratch_mapped_bytes_; }
 
   // Interval-granular device mapping with per-granule refcounts (for pieces / slices). Puts the object in interval
   // mode: map_device on the same object throws while it is in that mode. Fully releasing every range returns the
@@ -393,24 +380,47 @@ class ObjectTable {
   PageablePool& pageable_pool() { return *pageable_pool_; }
 
  private:
-  struct HostArenaSegment {
+  struct HostSpanArena {
     HostTier tier = HostTier::none;
     uintptr_t va_base = 0;
     size_t va_bytes = 0;
     size_t granule = 0;
-    size_t backed_bytes = 0;  // mapped pinned or committed pageable granule bytes in this segment
-    std::vector<uint32_t> granule_refs;
+    size_t backed_bytes = 0;  // physical granules currently mapped (pinned) or committed (pageable)
     std::vector<uint64_t> pinned_handles;
     std::vector<uint8_t> pageable_committed;
     std::vector<uint8_t> pageable_ws_locked;
-    std::vector<std::pair<size_t, size_t>> free_spans;  // sorted disjoint 256B-aligned [lo, hi)
+    std::unique_ptr<HostSpanPool> pool;
+    bool in_op = false;
+    VmmStats* active_stats = nullptr;
+    bool defer_access = false;
+    std::vector<size_t> pending_access_granules;
+
+    size_t live_bytes() const noexcept { return pool ? pool->stats().live_bytes : 0; }
+    size_t persistent_live_bytes() const noexcept { return pool ? pool->stats().persistent_live_bytes : 0; }
   };
 
-  void alloc_tier_arena_slice(ObjectRecord& rec, size_t want_bytes, HostTier tier, VmmStats* stats);
-  void free_tier_arena_slice(ObjectRecord& rec, VmmStats* stats) noexcept;
-  void release_all_tier_arenas() noexcept;
-  void acquire_host_granules_reclaiming(size_t need_g, std::vector<uint64_t>* out, VmmStats* stats);
-  void commit_pageable_range_reclaiming(uint8_t* base, size_t offset, size_t bytes);
+  static bool uses_host_span_pool(const ObjectRecord& rec) noexcept;
+  static HostSpanLifetime host_span_lifetime_for(const ObjectRecord& rec) noexcept;
+  HostSpanArena& span_arena_for(HostTier tier) noexcept {
+    return tier == HostTier::pinned ? pinned_span_ : pageable_span_;
+  }
+  const HostSpanArena& span_arena_for(HostTier tier) const noexcept {
+    return tier == HostTier::pinned ? pinned_span_ : pageable_span_;
+  }
+  void ensure_span_arena_initialized(HostTier tier, size_t min_bytes);
+  void ensure_span_granules_backed(HostSpanArena& arena, const std::vector<HostSpan>& spans, VmmStats* stats);
+  void flush_pending_pinned_access(VmmStats* stats, std::vector<PinnedAccessRange>* out_deferred);
+  size_t reclaim_interior_free_granules(HostSpanArena& arena, size_t need_bytes, VmmStats* stats) noexcept;
+  HostSpan alloc_host_span_one(size_t want_bytes, HostTier tier, HostSpanLifetime lifetime, uint32_t tag,
+                               VmmStats* stats, std::vector<PinnedAccessRange>* out_deferred = nullptr);
+  std::vector<HostSpan> alloc_host_span_batch(const std::vector<HostSpanRequest>& reqs, HostTier tier,
+                                              VmmStats* stats,
+                                              std::vector<PinnedAccessRange>* out_deferred = nullptr);
+  void free_host_span(HostTier tier, const HostSpan& span) noexcept;
+  void release_all_host_span_arenas() noexcept;
+
+  void map_host_granule_slots(ObjectRecord& rec, const std::vector<size_t>& slots, VmmStats* stats);
+  void unmap_all_host_granules(ObjectRecord& rec, VmmStats* stats);
   void ensure_pageable_backing_range(ObjectRecord& rec, size_t offset, size_t bytes);
   void release_pageable_backing(ObjectRecord& rec) noexcept;
 
@@ -446,19 +456,8 @@ class ObjectTable {
   size_t pool_arena_span_count_ = 0;
   size_t pool_resident_span_count_ = 0;
 
-  uintptr_t host_scratch_va_ = 0;
-  size_t host_scratch_va_bytes_ = 0;
-  size_t host_scratch_mapped_bytes_ = 0;
-  std::vector<uint64_t> host_scratch_granules_;
-  std::vector<std::pair<size_t, size_t>> host_scratch_used_;  // sorted disjoint [off, end) slices in use
-
-  std::vector<HostArenaSegment> pinned_arena_;
-  std::vector<HostArenaSegment> pageable_arena_;
-  bool host_arena_defer_unmap_ = false;
-  bool lazy_pinned_arena_unmap_ = false;
-  size_t pinned_arena_idle_bytes_ = 0;
-  bool lazy_pageable_arena_decommit_ = false;
-  size_t pageable_arena_idle_bytes_ = 0;
+  HostSpanArena pinned_span_;
+  HostSpanArena pageable_span_;
 };
 
 }  // namespace flyx::cuda::paged

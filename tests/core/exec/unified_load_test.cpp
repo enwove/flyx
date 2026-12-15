@@ -128,12 +128,18 @@ int main(int argc, char** argv) {
     return rc;
   };
   probe.last_error = []() { return "injected plan rejection"; };
-  probe.set_resource_plan = [](flyx_bmodel* m, const flyx_resource_plan* plan) {
-    if (plan && plan->phase == 3) ++reserves;
-    if (plan && plan->phase != 2) check(!plan->file_reads, "only materialization may borrow file reads");
-    if (plan && plan->phase == 2) {
+  probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+    if (layout) {
+      ++reserves;
+      check(!layout->file_reads, "only materialization may borrow file reads");
+    }
+    if (reject_phase == 3) return -1;
+    return host->reserve_resources(m, layout);
+  };
+  probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+    if (layout) {
       ++publishes;
-      if (const auto* reads = plan->file_reads) {
+      if (const auto* reads = layout->file_reads) {
         ++reads_offered;
         for (int i = 0; i < opened_desc->n_weights; ++i) {
           const auto* v = opened_desc->weights[i].t;
@@ -148,9 +154,18 @@ int main(int argc, char** argv) {
         }
       }
     }
-    if (plan && int(plan->phase) == reject_phase) return -1;
-    return host->set_resource_plan(m, plan);
+    if (reject_phase == 2) return -1;
+    return host->place_weights(m, layout);
   };
+  probe.enter_prefill = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+    if (reject_phase == 0) return -1;
+    return host->enter_prefill(m, plan);
+  };
+  probe.enter_decode = [](flyx_bmodel* m, const flyx_res_pass_plan* plan) {
+    if (reject_phase == 1) return -1;
+    return host->enter_decode(m, plan);
+  };
+  probe.clear_resources = [](flyx_bmodel* m) { return host->clear_resources(m); };
   register_builtin_backend("unified-probe", entry);
   check(!flyx_backend_has_exact_load(&probe), "fixture has no legacy exact-open hooks");
   bool without_tree = false;
@@ -244,11 +259,11 @@ int main(int argc, char** argv) {
   planner_env(true);
   reject(argv[1], o, "FLYX_USE_NEW_PLANNER");
   planner_env(false);
-  const auto publish = probe.set_resource_plan;
-  probe.set_resource_plan = nullptr;
-  reject(argv[1], o, "set_resource_plan");
+  const auto publish = probe.place_weights;
+  probe.place_weights = nullptr;
+  reject(argv[1], o, "resource plan");
   check(opens == 0, "unsupported inputs are refused before backend open");
-  probe.set_resource_plan = publish;
+  probe.place_weights = publish;
   for (const char* name : {"", "all", "dflash2", "mtp"}) {
     auto drafted = o;
     drafted.drafter = name;

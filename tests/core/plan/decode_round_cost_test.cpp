@@ -1,0 +1,228 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// plan::price_decode_round (core/plan/decode_round_cost.h): a decode round's price over a decode placement, the
+// physics the planner's steady decode pricing uses.  Pure CPU, a synthetic manifest of one MoE layer (128 experts in
+// two groups of 64, top-8) beside an embed and a head:
+//   * routed experts by their share: a skewed router (measured heat, or the model's prior) reads fewer distinct
+//     expert bytes in a round of several rows than a uniform one, and the round costs less; a single row reads top_k
+//     experts' bytes either way;
+//   * cold experts on the CPU (ObjectLocation::host_compute) cost what the CPU/GPU split adds past the hot GPU work:
+//     more than every expert resident, less than the hot work plus the cold experts read serially on the CPU;
+//     pinned host reads cost more than resident ones;
+//   * the K/V the round reads is the step work model's (a native indexer's sparse read flat past its selection while
+//     a dense read grows); K/V read in place from host memory costs more;
+//   * nothing priced without a manifest, an estimate or valid speeds.
+#include <cmath>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "core/interfaces/model_tree.h"
+#include "core/interfaces/op_sizing.h"
+#include "core/interfaces/resource_manifest.h"
+#include "core/plan/decode_round_cost.h"
+#include "core/plan/expert_heat.h"
+#include "core/plan/hardware_speeds.h"
+#include "core/plan/resource_walk.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using namespace flyx::plan;
+using flyx::test::check;
+using interfaces::ObjectKind;
+using interfaces::ObjectLocation;
+using interfaces::OwnerKind;
+using interfaces::ResourceManifest;
+using interfaces::ResourceObject;
+using interfaces::ResourceStep;
+using interfaces::StepKind;
+using interfaces::StepUse;
+
+namespace {
+
+constexpr uint64_t kMiB = 1ull << 20;
+constexpr int kExperts = 128, kTopK = 8, kLayer = 0;
+constexpr uint64_t kGroupBytes = 64 * 8 * kMiB;  // 64 experts of 8 MiB
+constexpr uint64_t kDenseBytes = 32 * kMiB;
+constexpr uint64_t kKvPerToken = 4096;
+constexpr double kRouteFlops = 6.0 * 2048 * 768;
+
+struct Model {
+  ResourceManifest m;
+  int dense = -1, g0 = -1, g1 = -1, kv = -1;
+};
+
+int add(ResourceManifest* m, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes, int part = 0) {
+  ResourceObject o;
+  o.kind = kind;
+  o.owner = {owner, index};
+  o.bytes = bytes;
+  o.part = part;
+  return m->add_object(o);
+}
+
+Model make(double prior0 = 0.0, double prior1 = 0.0) {
+  Model x;
+  ResourceManifest& m = x.m;
+  const int embed = add(&m, ObjectKind::embed_weights, OwnerKind::model, 0, 64 * kMiB);
+  const int head = add(&m, ObjectKind::head_weights, OwnerKind::model, 0, 64 * kMiB);
+  x.dense = add(&m, ObjectKind::dense_weights, OwnerKind::layer, kLayer, kDenseBytes);
+  x.g0 = add(&m, ObjectKind::expert_group, OwnerKind::layer, kLayer, kGroupBytes, 0);
+  x.g1 = add(&m, ObjectKind::expert_group, OwnerKind::layer, kLayer, kGroupBytes, 1);
+  m.objects[size_t(x.g0)].expert_first = 0;
+  m.objects[size_t(x.g0)].expert_count = 64;
+  m.objects[size_t(x.g0)].prior_heat = prior0;
+  m.objects[size_t(x.g1)].expert_first = 64;
+  m.objects[size_t(x.g1)].expert_count = 64;
+  m.objects[size_t(x.g1)].prior_heat = prior1;
+  x.kv = add(&m, ObjectKind::kv_exact, OwnerKind::visit, 0, 32768 * kKvPerToken);
+  ResourceStep e;
+  e.kind = StepKind::embed;
+  e.rows = 1;
+  e.uses = {StepUse{embed, 0, 64 * kMiB}};
+  ResourceStep l;
+  l.kind = StepKind::layer;
+  l.visit = 0;
+  l.physical_layer = kLayer;
+  l.rows = 1;
+  l.uses = {StepUse{x.dense, 0, kDenseBytes}, StepUse{x.g0, 0, kGroupBytes}, StepUse{x.g1, 0, kGroupBytes},
+            StepUse{x.kv, 0, 32768 * kKvPerToken}};
+  ResourceStep h;
+  h.kind = StepKind::head;
+  h.rows = 1;
+  h.uses = {StepUse{head, 0, 64 * kMiB}};
+  m.steps = {e, l, h};
+  m.visits = 1;
+  return x;
+}
+
+// The step work model's terms for this manifest (ExactStepWorkModel's shape): routed experts at the uniform touch
+// share, K/V by the context (a native indexer: at most `sparse_tokens` past it, 0 = dense).
+EstimateWorkForStepFn estimate(int64_t sparse_tokens = 0) {
+  return [sparse_tokens](const ResourceManifest& m, int s, int rows, int64_t ctx) {
+    StepWorkEstimate w;
+    const ResourceStep& st = m.steps[size_t(s)];
+    const int r = std::max(rows, 1);
+    if (st.kind != StepKind::layer) {
+      w.weight_read_bytes = 64.0 * double(kMiB);
+      w.compute_flops = 2.0 * r * 2048 * 32000;
+      return w;
+    }
+    const double touch = interfaces::op_sizing::expected_expert_touch_share(r, kTopK, kExperts);
+    const int64_t tokens = sparse_tokens > 0 ? std::min(ctx, sparse_tokens) : ctx;
+    w.weight_read_bytes = double(kDenseBytes) + 2.0 * double(kGroupBytes) * touch;
+    w.kv_read_bytes = double(tokens) * double(kKvPerToken);
+    w.attn_flops = 4.0 * r * 16 * 128 * double(tokens);
+    w.compute_flops = r * (2.0 * double(kDenseBytes) + kTopK * kRouteFlops) + w.attn_flops;
+    w.moe_flops_per_route = kRouteFlops;
+    w.moe_expert_bytes_one = double(kGroupBytes) / 64.0;
+    w.moe_hidden = 2048;
+    w.moe_top_k = kTopK;
+    w.moe_n_experts = kExperts;
+    w.launch_count = 8;
+    return w;
+  };
+}
+
+HardwareSpeeds speeds() {
+  HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
+  sp.cpu_cold_bytes_per_ms = 20.0e6;
+  sp.cpu_cold_flops_per_ms = 1.0e9;
+  return sp;
+}
+
+WalkPlan resident(const Model& x) {
+  WalkPlan wp;
+  wp.keep.assign(x.m.objects.size(), Keep::resident);
+  return wp;
+}
+
+std::string ms(double v) { return std::to_string(v) + " ms"; }
+std::string mib(double v) { return std::to_string(v / double(kMiB)) + " MiB"; }
+
+void skewed_experts_read_less() {
+  const HardwareSpeeds sp = speeds();
+  const Model uniform = make(), prior = make(95.0, 5.0);
+  const WalkPlan wp = resident(uniform);
+  DecodeRoundModel mu{&uniform.m, &wp, nullptr, estimate(), nullptr, &sp};
+  DecodeRoundModel mp{&prior.m, &wp, nullptr, estimate(), nullptr, &sp};
+  const DecodeRoundPrice u1 = price_decode_round(mu, 1, 64), p1 = price_decode_round(mp, 1, 64);
+  check(u1.ok && std::fabs(u1.expert_bytes - kTopK * 8.0 * double(kMiB)) < 1.0 &&
+            std::fabs(p1.expert_bytes - u1.expert_bytes) < 0.05 * u1.expert_bytes,
+        "one row: top_k experts' bytes, uniform or skewed (" + mib(u1.expert_bytes) + ", " + mib(p1.expert_bytes) +
+            ")");
+  const DecodeRoundPrice u16 = price_decode_round(mu, 16, 64), p16 = price_decode_round(mp, 16, 64);
+  check(p16.expert_bytes < 0.8 * u16.expert_bytes && p16.ms < u16.ms,
+        "16 rows: the model's skewed prior reads fewer distinct expert bytes than uniform (" +
+            mib(p16.expert_bytes) + " against " + mib(u16.expert_bytes) + "), the round cheaper (" + ms(p16.ms) +
+            " against " + ms(u16.ms) + ")");
+  ExpertHeatTable heat;
+  std::vector<uint64_t> counts(kExperts, 1);
+  for (int e = 0; e < 64; ++e) counts[size_t(e)] = 200;
+  heat.observe_decode(kLayer, counts);
+  DecodeRoundModel mh{&uniform.m, &wp, nullptr, estimate(), &heat, &sp};
+  const DecodeRoundPrice h16 = price_decode_round(mh, 16, 64);
+  check(heat.has_signal(kLayer) && h16.expert_bytes < 0.8 * u16.expert_bytes,
+        "16 rows: measured heat takes the place of uniform (" + mib(h16.expert_bytes) + ")");
+}
+
+void cold_experts_where_they_live() {
+  const HardwareSpeeds sp = speeds();
+  const Model x = make();
+  const WalkPlan res = resident(x);
+  const DecodeRoundPrice all = price_decode_round({&x.m, &res, nullptr, estimate(), nullptr, &sp}, 4, 64);
+  WalkPlan cold = res;
+  cold.keep[size_t(x.g1)] = Keep::host_read;
+  std::vector<ObjectLocation> cpu(x.m.objects.size(), ObjectLocation::resident);
+  cpu[size_t(x.g1)] = ObjectLocation::host_compute;
+  const DecodeRoundPrice on_cpu = price_decode_round({&x.m, &cold, &cpu, estimate(), nullptr, &sp}, 4, 64);
+  const double serial = all.ms + on_cpu.cold_expert_bytes / sp.cpu_cold_bytes_per_ms;
+  check(on_cpu.ok && on_cpu.cold_expert_bytes > 0 && on_cpu.ms > all.ms && on_cpu.ms < serial,
+        "cold experts on the CPU: dearer than resident (" + ms(on_cpu.ms) + " against " + ms(all.ms) +
+            "), cheaper than read serially beside the GPU's work (" + ms(serial) + ")");
+  const DecodeRoundPrice pinned = price_decode_round({&x.m, &cold, nullptr, estimate(), nullptr, &sp}, 4, 64);
+  check(pinned.ms > all.ms && pinned.cold_ms > 0, "cold experts read in place from pinned memory: dearer than resident (" +
+                                                      ms(pinned.ms) + ")");
+}
+
+void kv_follows_the_step_work() {
+  const HardwareSpeeds sp = speeds();
+  const Model x = make();
+  const WalkPlan wp = resident(x);
+  const DecodeRoundModel dense{&x.m, &wp, nullptr, estimate(), nullptr, &sp};
+  const DecodeRoundModel native{&x.m, &wp, nullptr, estimate(2048), nullptr, &sp};
+  const double d4 = price_decode_round(dense, 1, 4096).ms, d32 = price_decode_round(dense, 1, 32768).ms;
+  const double n4 = price_decode_round(native, 1, 4096).ms, n32 = price_decode_round(native, 1, 32768).ms;
+  check(d32 > d4 && std::fabs(n32 - n4) < 1e-9 && n32 < d32,
+        "a native indexer's sparse K/V read: flat past its selection (" + ms(n4) + ", " + ms(n32) +
+            "), a dense read grows (" + ms(d4) + ", " + ms(d32) + ")");
+  WalkPlan host = wp;
+  host.keep[size_t(x.kv)] = Keep::host_read;
+  const DecodeRoundPrice hosted = price_decode_round({&x.m, &host, nullptr, estimate(), nullptr, &sp}, 1, 32768);
+  check(hosted.ms > d32 && std::fabs(hosted.kv_read_bytes - 32768.0 * kKvPerToken) < 1.0,
+        "K/V read in place from host memory: dearer (" + ms(hosted.ms) + " against " + ms(d32) + ")");
+}
+
+void nothing_without_inputs() {
+  const HardwareSpeeds sp = speeds();
+  HardwareSpeeds none;
+  const Model x = make();
+  check(!price_decode_round({nullptr, nullptr, nullptr, estimate(), nullptr, &sp}, 1, 64).ok &&
+            !price_decode_round({&x.m, nullptr, nullptr, {}, nullptr, &sp}, 1, 64).ok &&
+            !price_decode_round({&x.m, nullptr, nullptr, estimate(), nullptr, &none}, 1, 64).ok,
+        "no manifest, estimate or valid speeds: nothing priced");
+  const DecodeRoundPrice no_walk = price_decode_round({&x.m, nullptr, nullptr, estimate(), nullptr, &sp}, 2, 64);
+  const WalkPlan wp = resident(x);
+  const DecodeRoundPrice res = price_decode_round({&x.m, &wp, nullptr, estimate(), nullptr, &sp}, 2, 64);
+  check(no_walk.ok && no_walk.ms == res.ms, "no placement: every object on the device");
+}
+
+}  // namespace
+
+int main() {
+  flyx::test::print_passes = true;
+  skewed_experts_read_less();
+  cold_experts_where_they_live();
+  kv_follows_the_step_work();
+  nothing_without_inputs();
+  return flyx::test::finish("decode_round_cost_test");
+}

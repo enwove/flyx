@@ -98,7 +98,9 @@ struct HcBlock {
 };
 
 struct PleBlock {
-  flyx_ple_block dims{};
+  flyx_ple_block dims{};  // multipliers, offsets and moduli in device memory once bound
+  // The same three on the host (bind), for a prefill's rows hashed before its pass (PlePrefetcher::begin_prefill).
+  std::vector<uint64_t> host_multipliers, host_offsets, host_moduli;
   int state = -1, dtype = 0;
   float scale = 1.f;
   size_t stride = 0;

@@ -120,6 +120,7 @@ class HostSpanPool {
   size_t va_capacity_bytes() const { return capacity_; }
   size_t mapped_bytes() const { return mapped_end_; }
   size_t budget_bytes() const { return budget_cap_; }
+  const std::map<size_t, size_t>& free_spans() const { return free_; }
   // The free list is canonical (sorted, disjoint, coalesced, inside the mapped prefix) and free + live tile it.
   bool check_invariants() const;
 
