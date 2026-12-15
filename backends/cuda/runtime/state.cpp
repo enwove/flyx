@@ -3481,12 +3481,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   }
   if (m->need.index_group) {
     const int stride = s->cap / m->need.index_group + 1;
-    constexpr size_t kScoreBudget = 32ull << 20;
-    int tile = kIndexTileMax;
-    while (tile > 16 && size_t(tile) * size_t(stride) * sizeof(float) > kScoreBudget) tile >>= 1;
-    s->index_tile = tile;
-    s->index_scores_bytes = size_t(s->index_tile) * stride * sizeof(float);
-    s->index_selected = s->alloc<int>(size_t(s->index_tile) * m->need.index_keep);
+    s->index_tile = qsa_static_score_tile(stride);
+    s->index_scores_bytes = size_t(s->index_tile) * size_t(stride) * sizeof(float);
+    s->index_selected_cap = std::max(s->index_tile, std::min(kIndexTileMax, s->cap));
+    s->index_selected = s->alloc<int>(size_t(s->index_selected_cap) * m->need.index_keep);
     if (stride > kQsaSelectSplitMin)
       s->index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, m->need.index_keep);
   }

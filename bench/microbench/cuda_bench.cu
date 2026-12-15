@@ -2106,11 +2106,12 @@ void bench_qsa(int argc, char** argv) {
     float *scores, *part;
     int* selected;
     void* sel_scratch = nullptr;
+    const int att_tile = std::max(tile, kIndexTileMax);
     CK(cudaMalloc(&scores, size_t(tile) * stride * 4));
-    CK(cudaMalloc(&selected, size_t(tile) * keep * 4));
+    CK(cudaMalloc(&selected, size_t(att_tile) * keep * 4));
     CK(cudaMalloc(&part, size_t(std::max(tile, FLYX_MAX_ROWS)) * nh * kQsaDecodeSplits * (hd + 2) * 4));
     if (stride > kQsaSelectSplitMin) CK(cudaMalloc(&sel_scratch, qsa_select_scratch_bytes(tile, keep)));
-    std::printf("  ctx %7d (tile %3d) |", ctx, tile);
+    std::printf("  ctx %7d (tile %3d/%3d) |", ctx, tile, att_tile);
     for (int rows : row_counts) {
       const bool prefill_tc = rows > FLYX_MAX_ROWS;
       DevParams hp{};
@@ -2129,7 +2130,7 @@ void bench_qsa(int argc, char** argv) {
                                     indexed_attention(ix, proj, cache, scores, stride, selected, q, kv, nh, nkv, hd,
                                                       gate, nh * hd, out, rows, P, nullptr, st, tile, part,
                                                       kQsaDecodeSplits, prefill_tc, sel_scratch, qsa_ptr,
-                                                      prefill_tc ? 0 : decode_tc);
+                                                      prefill_tc ? 0 : decode_tc, att_tile);
                                   },
                                   iters);
       std::printf(" rows %4d %10.1f us |", rows, us - fill);
@@ -2177,8 +2178,8 @@ void bench_qsa(int argc, char** argv) {
         auto att_us = [&](int tc_parts) {
           return 1e3 * time_ms(
                            [&] {
-                             for (int f = 0; f < rows; f += tile) {
-                               const int n = std::min(tile, rows - f);
+                             for (int f = 0; f < rows; f += att_tile) {
+                               const int n = std::min(att_tile, rows - f);
                                if (!qsa_ptr) {
                                  qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, nh * hd, out, f, n, P,
                                                         nullptr, st, part, kQsaDecodeSplits, prefill_tc, nullptr, {},

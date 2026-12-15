@@ -2805,8 +2805,8 @@ void test_qsa_host(const std::string& dir, bool fused) {
   }
   // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
   // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB; kIndexTileMax=512 capped
-  // at 32 MiB -> tile=512 at 4K = 2.0 MiB, tile=256 at 64K = 16.0 MiB), growing ctx from 4K to 64K grows index_scores
-  // alone by 14.0 MiB; without pooling, session_bytes must grow by strictly more than 14.0 MiB, while with pooling
+  // at 32 MiB -> tile=512 at 4K = 2.0 MiB, tile=511 at 64K = 31.9 MiB), growing ctx from 4K to 64K grows index_scores
+  // alone by ~29.9 MiB; without pooling, session_bytes must grow by strictly more than that, while with pooling
   // own.part already covers the first ~4.1 MiB of the pool.
   {
     auto est_ctx = [&](int ctx) {
@@ -2819,8 +2819,8 @@ void test_qsa_host(const std::string& dir, bool fused) {
     };
     auto idx_scores_bytes = [](int ctx) {
       const uint64_t stride = uint64_t(ctx / 4) + 1;
-      uint64_t tile = 512;
-      while (tile > 16 && tile * stride * sizeof(float) > (32ull << 20)) tile >>= 1;
+      const uint64_t fit = (32ull << 20) / (stride * sizeof(float));
+      const uint64_t tile = std::clamp<uint64_t>(fit, 16, 512);
       return tile * stride * sizeof(float);
     };
     const uint64_t s4 = est_ctx(4096), s64 = est_ctx(65536);

@@ -1537,6 +1537,7 @@ struct flyx_seq {
   std::vector<flyx::cuda::ShortConvBuf> sconv;
   std::vector<flyx::cuda::IndexBuf> index_bufs;
   int index_tile = flyx::cuda::kIndexTile;
+  int index_selected_cap = flyx::cuda::kIndexTile;
   float* index_scores = nullptr;
   int* index_selected = nullptr;
   void* index_select_scratch = nullptr;

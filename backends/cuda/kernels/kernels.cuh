@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -1226,10 +1227,45 @@ void ple_compact(PleWindow w, int channels, const DevParams* p, const TreeRows* 
 // misses and the session's spill cells hold that many rows' groups.
 constexpr int kIndexTile = 64;
 constexpr int kIndexTileMax = 512;
+constexpr size_t kQsaScoreBudget = 32ull << 20;
 constexpr int kQsaCacheTile = 8;
 constexpr int kQsaDecodeSplits = 32;
 constexpr int kQsaSelectChunks = 32;
 constexpr int kQsaSelectSplitMin = 16384;
+
+// Full-capacity score tile: the most rows (at least FLYX_MAX_ROWS, at most kIndexTileMax) whose full-cap score rows
+// fit within kQsaScoreBudget bytes.
+inline int qsa_static_score_tile(int cap_stride) {
+  const size_t row_bytes = size_t(std::max(1, cap_stride)) * sizeof(float);
+  const size_t fit = kQsaScoreBudget / row_bytes;
+  return std::clamp(int(std::min<size_t>(fit, size_t(kIndexTileMax))), FLYX_MAX_ROWS, kIndexTileMax);
+}
+
+struct QsaPassTiling {
+  int stride = 1;       // score matrix row stride in floats
+  int score_tile = 1;   // rows per qsa_score_and_select launch
+  int attend_tile = 1;  // rows per qsa_selected_attention launch
+};
+
+// Size score_stride, score_tile, and attend_tile for a pass within the session's already-allocated index_scores_bytes
+// and index_selected_cap. When dynamic_pos is false (CUDA graph capture / tree rounds, where device P->position varies
+// across replays), keeps full-capacity stride and static_tile. When dynamic_pos is true (direct prefill pass at known
+// host pos_end = position + rows), shrinks stride to the pass's actual group count (even-aligned when below cap_stride
+// for 8-byte stores) so large-context sessions keep wide tiles at short/medium positions, while attend_tile stays up to
+// selected_cap so qsa_selected_attention saturates SMs even when score_tile shrinks at very long contexts.
+inline QsaPassTiling qsa_pass_tiling(int cap_stride, int static_tile, size_t scores_bytes, int selected_cap, int group,
+                                     int pos_end, bool dynamic_pos) {
+  const int cap_s = std::max(1, cap_stride);
+  const int att = std::max(1, selected_cap > 0 ? selected_cap : std::max(1, static_tile));
+  if (!dynamic_pos || group <= 0 || scores_bytes == 0) {
+    return {cap_s, std::clamp(static_tile, 1, att), att};
+  }
+  const int need = std::max(1, std::max(0, pos_end) / group + 1);
+  const int stride = std::min(cap_s, (need + 1) & ~1);
+  const size_t row_bytes = size_t(stride) * sizeof(float);
+  const int fit = int(std::min<size_t>(size_t(att), scores_bytes / row_bytes));
+  return {stride, std::clamp(fit, 1, att), att};
+}
 
 enum IndexPrec : int { kIndexFp32 = 0, kIndexFp16 = 1, kIndexFp8 = 2 };
 
@@ -1430,14 +1466,16 @@ void qsa_selected_attention(SparseIndex index, const int* selected, const float*
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).
 int qsa_decode_tc_parts(int decode_tc_parts, int nh, int nkv, int hd);
-// Stages 1-3 in tiles of `tile` rows.  With `cache` (a QSA layer's K/V in host memory): `kv` is the cache's cells,
-// each tile's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time, its groups found through cache->map
-// and cache->spill.
+// Stages 1-3: scores and selects in mini-tiles of `tile` rows into `selected[attend_tile, keep]`, then attends each
+// `attend_tile` batch at once (defaulting `attend_tile` to `tile` when 0).  With `qsa` (a QSA layer's K/V in host
+// memory): `kv` is the cache's cells, each batch's rows prepared (qsa_prepare) and attended kQsaCacheTile at a time,
+// its groups found through qsa->map and qsa->spill.
 void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* scores, int score_stride,
                        int* selected, const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate,
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                        int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
-                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr, int decode_tc_parts = 0);
+                       void* select_scratch = nullptr, const QsaCache* qsa = nullptr, int decode_tc_parts = 0,
+                       int attend_tile = 0);
 // Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.

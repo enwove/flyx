@@ -283,16 +283,16 @@ void alloc_probe_index(flyx_seq& s, const flyx_bmodel* m, const AttnBlock& a, in
   if (s.st && raw_elems > 0) CK(cudaMemsetAsync(ib.raw, 0, raw_elems * sizeof(float), s.st));
 
   const int stride = positions / std::max(1, m->need.index_group) + 1;
-  constexpr size_t kScoreBudget = 32ull << 20;
-  int tile = kIndexTileMax;
-  while (tile > 16 && size_t(tile) * size_t(stride) * sizeof(float) > kScoreBudget) tile >>= 1;
+  const int tile = qsa_static_score_tile(stride);
   s.index_tile = tile;
   s.index_scores_bytes = size_t(tile) * size_t(stride) * sizeof(float);
   s.index_scores = s.alloc<float>(size_t(tile) * size_t(stride));
-  s.index_selected = s.alloc<int>(size_t(tile) * size_t(std::max(1, m->need.index_keep)));
+  s.index_selected_cap = std::max(tile, std::min(kIndexTileMax, positions));
+  s.index_selected = s.alloc<int>(size_t(s.index_selected_cap) * size_t(std::max(1, m->need.index_keep)));
   if (s.st && s.index_scores_bytes > 0) CK(cudaMemsetAsync(s.index_scores, 0, s.index_scores_bytes, s.st));
-  if (s.st && tile > 0) {
-    CK(cudaMemsetAsync(s.index_selected, 0, size_t(tile) * size_t(std::max(1, m->need.index_keep)) * sizeof(int), s.st));
+  if (s.st && s.index_selected_cap > 0) {
+    CK(cudaMemsetAsync(s.index_selected, 0, size_t(s.index_selected_cap) * size_t(std::max(1, m->need.index_keep)) * sizeof(int),
+                       s.st));
   }
   if (stride > kQsaSelectSplitMin) {
     s.index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, std::max(1, m->need.index_keep));

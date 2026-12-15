@@ -1463,10 +1463,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       const int decode_tc = !prefill_tc && opts(L).rows_mma && opts(L).attention != kAttnPerHead
                                 ? (opts(L).rows_mma_parts ? opts(L).rows_mma_parts : -1)
                                 : 0;
+      const int cap_stride = s->cap / s->m->need.index_group + 1;
+      const QsaPassTiling tiling = qsa_pass_tiling(cap_stride, s->index_tile, s->index_scores_bytes,
+                                                   s->index_selected_cap, ix.group, s->position + R,
+                                                   !ps.round && !tree && !s->capture_only);
       if (dense == 0 && qsa && !tree && s->qsa_stage_matches(a.kv)) {
-        const int score_stride = s->cap / s->m->need.index_group + 1;
         const int slot = s->qsa_stage_slot();
-        const int step = std::max(1, s->index_tile);
         const int stage_hi =
             (qsa->host_store && R > qsa->exact_window) ? std::max(s->position, s->position + R - qsa->exact_window) : s->position;
         QsaExactWindow ew{};
@@ -1477,11 +1479,15 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         }
         qsa_write_index(ix, rv.b.index_proj, cache, R, P, nullptr, st);
         qsa_stage_map(s->m->qsa_stage_map, qsa->sink, stage_hi, a.group, st);
-        for (int first = 0; first < R; first += step) {
-          const int n = std::min(step, R - first);
+        for (int first = 0; first < R; first += tiling.attend_tile) {
+          const int n = std::min(tiling.attend_tile, R - first);
           probe_stage(ps, "qsa_index", st);
-          qsa_score_and_select(ix, rv.b.index_proj, cache, first, n, s->index_scores, score_stride, s->index_selected,
-                               P, nullptr, st, prefill_tc, s->index_select_scratch);
+          for (int sub = 0; sub < n; sub += tiling.score_tile) {
+            const int m = std::min(tiling.score_tile, n - sub);
+            qsa_score_and_select(ix, rv.b.index_proj, cache, first + sub, m, s->index_scores, tiling.stride,
+                                 s->index_selected + size_t(sub) * ix.keep, P, nullptr, st, prefill_tc,
+                                 s->index_select_scratch);
+          }
           if (first == 0) {
             s->qsa_stage_wait(st);
             if (stage_hi > s->position)
@@ -1496,11 +1502,11 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         s->qsa_stage_after(st);
       } else {
         probe_stage(ps, "attn_gpu", st);
-        indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, cache, s->index_scores,
-                          s->cap / s->m->need.index_group + 1, s->index_selected, rv.b.qbuf + dense * q_row, kv, nh,
-                          nkv, hd, a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
-                          rv.b.act + dense * q_row, R - dense, P, tree, st, s->index_tile, rv.b.part, max_splits,
-                          prefill_tc, s->index_select_scratch, qsa, decode_tc);
+        indexed_attention(ix, rv.b.index_proj + size_t(dense) * width, cache, s->index_scores, tiling.stride,
+                          s->index_selected, rv.b.qbuf + dense * q_row, kv, nh, nkv, hd,
+                          a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
+                          rv.b.act + dense * q_row, R - dense, P, tree, st, tiling.score_tile, rv.b.part, max_splits,
+                          prefill_tc, s->index_select_scratch, qsa, decode_tc, tiling.attend_tile);
       }
     }
     probe_stage(ps, "attn_o", st);

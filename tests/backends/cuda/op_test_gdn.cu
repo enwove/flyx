@@ -559,6 +559,104 @@ void test_sparse_index_prefill_tc() {
   }
 }
 
+void test_qsa_dynamic_tiling() {
+  std::printf("QSA dynamic pass stride, score tile, and batched attention (0 ULP)\n");
+  auto check = [](const char* what, bool ok) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what);
+    if (!ok) ++g_fail;
+  };
+  // Formula invariants across small, 815K, and 1M contexts.
+  {
+    const int cap815 = 814663, stride815 = cap815 / 4 + 1;  // 203666
+    const int st815 = qsa_static_score_tile(stride815);
+    const size_t sb815 = size_t(st815) * size_t(stride815) * sizeof(float);
+    check("qsa_static_score_tile 815K fits 32 MiB", st815 == 41 && sb815 <= kQsaScoreBudget);
+
+    const QsaPassTiling r_round = qsa_pass_tiling(stride815, st815, sb815, kIndexTileMax, 4, 32252, false);
+    check("qsa_pass_tiling round keeps full stride/tile",
+          r_round.stride == stride815 && r_round.score_tile == st815 && r_round.attend_tile == kIndexTileMax);
+
+    const QsaPassTiling p32k = qsa_pass_tiling(stride815, st815, sb815, kIndexTileMax, 4, 32252, true);
+    check("qsa_pass_tiling 32K under 815K cap restores tile=512",
+          p32k.stride == 8064 && (p32k.stride & 1) == 0 && p32k.score_tile == kIndexTileMax &&
+              p32k.attend_tile == kIndexTileMax && size_t(p32k.score_tile) * size_t(p32k.stride) * sizeof(float) <= sb815);
+
+    const QsaPassTiling p512k = qsa_pass_tiling(stride815, st815, sb815, kIndexTileMax, 4, 524288, true);
+    check("qsa_pass_tiling 512K under 815K cap splits score_tile with full attend_tile",
+          p512k.stride == 131074 && p512k.score_tile == 63 && p512k.attend_tile == kIndexTileMax &&
+              size_t(p512k.score_tile) * size_t(p512k.stride) * sizeof(float) <= sb815);
+
+    const int cap1m = 1048608, stride1m = cap1m / 4 + 1;  // 262153 (odd)
+    const int st1m = qsa_static_score_tile(stride1m);
+    const size_t sb1m = size_t(st1m) * size_t(stride1m) * sizeof(float);
+    check("qsa_static_score_tile 1M fits 32 MiB", st1m == 31 && sb1m <= kQsaScoreBudget);
+    const QsaPassTiling p1m_32k = qsa_pass_tiling(stride1m, st1m, sb1m, kIndexTileMax, 4, 32768, true);
+    check("qsa_pass_tiling 32K under 1M cap restores tile=512",
+          p1m_32k.stride == 8194 && p1m_32k.score_tile == kIndexTileMax && p1m_32k.attend_tile == kIndexTileMax &&
+              size_t(p1m_32k.score_tile) * size_t(p1m_32k.stride) * sizeof(float) <= sb1m);
+    const QsaPassTiling p1m_full = qsa_pass_tiling(stride1m, st1m, sb1m, kIndexTileMax, 4, cap1m, true);
+    check("qsa_pass_tiling odd cap_stride boundary clamps safely",
+          p1m_full.stride == stride1m && p1m_full.score_tile == st1m && p1m_full.attend_tile == kIndexTileMax &&
+              size_t(p1m_full.score_tile) * size_t(p1m_full.stride) * sizeof(float) <= sb1m);
+  }
+
+  // GPU 0-ULP bit-identity: old static large-cap tiling vs dynamic pass stride and split-score/batched-attend tiling.
+  constexpr int D = 128, Q = 4, G = 4, keep = 16, nh = 16, nkv = 2, hd = 256, base = 128, R = 96;
+  constexpr int cap_stride = 2049;  // odd large-cap stride simulating --ctx max far above base + R
+  constexpr int static_tile = 16;
+  const size_t scores_bytes = size_t(static_tile) * size_t(cap_stride) * sizeof(float);
+  const int positions = base + R, max_groups = positions / G + 2, ld = nh * hd;
+  auto* ones = up(Vec(D, 1));
+  const SparseIndex ix{D, Q, G, keep, D, 1e6f, {}, ones, ones, 1e-6f, 0.f};
+
+  for (bool fp8 : {false, true}) {
+    for (bool prefill_tc : {true, false}) {
+      seed("qsa dynamic tiling", fp8, prefill_tc);
+      std::vector<float> raw_keys = as_f32(randv(size_t(base) * D));
+      Vec packed = randv(size_t(R) * (Q + 1) * D);
+      for (double& x : packed) x = double(float(x));
+      const Vec q = randv(size_t(R) * nh * hd), gate = randv(size_t(R) * ld);
+      const TestKv tkv = make_test_kv(positions, nkv, hd, fp8);
+
+      float* scores = dev<float>(size_t(static_tile) * size_t(cap_stride));
+      int* selected = dev<int>(size_t(kIndexTileMax) * keep);
+      float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
+
+      // Reference: static large-cap stride + narrow score_tile == attend_tile == 16.
+      IndexCache c_ref = make_index_cache(max_groups, 512, D, kIndexFp8);
+      upload_index_prefix(ix, c_ref, raw_keys, base);
+      float* out_ref = dev<float>(size_t(R) * nh * hd);
+      indexed_attention(ix, up(packed), c_ref, scores, cap_stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
+                        out_ref, R, params(base), nullptr, 0, static_tile, part, prefill_tc ? 1 : kQsaDecodeSplits,
+                        prefill_tc, nullptr, nullptr, 0, static_tile);
+      const Vec got_ref = down(out_ref, size_t(R) * nh * hd);
+
+      // Dynamic stride + wide score_tile == attend_tile == 512.
+      const QsaPassTiling dyn = qsa_pass_tiling(cap_stride, static_tile, scores_bytes, kIndexTileMax, G, base + R, true);
+      check("dynamic test stride shrunk and tile widened",
+            dyn.stride < cap_stride && (dyn.stride & 1) == 0 && dyn.score_tile == kIndexTileMax &&
+                dyn.attend_tile == kIndexTileMax);
+      IndexCache c_dyn = make_index_cache(max_groups, 512, D, kIndexFp8);
+      upload_index_prefix(ix, c_dyn, raw_keys, base);
+      float* out_dyn = dev<float>(size_t(R) * nh * hd);
+      indexed_attention(ix, up(packed), c_dyn, scores, dyn.stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
+                        out_dyn, R, params(base), nullptr, 0, dyn.score_tile, part, prefill_tc ? 1 : kQsaDecodeSplits,
+                        prefill_tc, nullptr, nullptr, 0, dyn.attend_tile);
+      const std::string tag = std::string(fp8 ? "FP8 " : "FP16 ") + (prefill_tc ? "prefill_tc" : "decode");
+      expect("dynamic stride + wide tile (" + tag + ")", down(out_dyn, size_t(R) * nh * hd), got_ref, 0);
+
+      // Split odd score_tile (19) into batched attend_tile (64), spanning both full (64) and partial (32) batches.
+      IndexCache c_bat = make_index_cache(max_groups, 512, D, kIndexFp8);
+      upload_index_prefix(ix, c_bat, raw_keys, base);
+      float* out_bat = dev<float>(size_t(R) * nh * hd);
+      indexed_attention(ix, up(packed), c_bat, scores, dyn.stride, selected, up(q), tkv.ref, nh, nkv, hd, up(gate), ld,
+                        out_bat, R, params(base), nullptr, 0, 19, part, prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc,
+                        nullptr, nullptr, 0, 64);
+      expect("odd score_tile=19 batched attend_tile=64 (" + tag + ")", down(out_bat, size_t(R) * nh * hd), got_ref, 0);
+    }
+  }
+}
+
 // The positions a QSA row at q_pos reads, in the kernels' key order (resolve_qsa_cell): its `keep` selected groups'
 // in turn, then the trailing partial group's; every position up to its own where it sees no more groups than kept.
 static std::vector<int> qsa_row_keys(int q_pos, int group, int keep, const int* sel) {
