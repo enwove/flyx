@@ -1,7 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unified exact per-step geometry & compute/bandwidth work model derived once from flyx_model_desc + prefill_program.
-// Replaces duplicated model geometry loops in probe_lite/generation and eliminates the heuristic fallback in
-// HardwareSpeeds for every model loaded with a flyx_model_desc.
 #pragma once
 
 #include <cstdint>
@@ -57,7 +55,7 @@ struct PrefillPassWork {
   double held_bytes = 0.0;       // memory-bound reads: the head's weights (one row) and the embedding gather
 };
 
-// Immutable per-model exact work calculator shared by probe_lite, UnifiedPlanner, ResidencySolver, and telemetry.
+// Immutable per-model exact work calculator shared by probe_hardware, UnifiedPlanner, ResidencySolver, and telemetry.
 class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkModel> {
  public:
   static std::shared_ptr<ExactStepWorkModel> from_desc(const flyx_model_desc& desc,
@@ -73,7 +71,7 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
   StepWorkEstimate estimate_step(const interfaces::ResourceManifest& manifest, int step_index, int rows,
                                  int64_t ctx_pos) const;
 
-  // Summary across one full forward pass (used by HardwareProbeRegistry & telemetry without duplicating loops).
+  // Summary across one full forward pass (used by probe_hardware & telemetry without duplicating loops).
   void model_summary(double* out_active_decode_bytes, double* out_flops_per_row,
                      uint64_t* out_total_weight_bytes = nullptr) const;
 

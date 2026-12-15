@@ -2503,7 +2503,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   };
 
   if (!req.speeds || !req.speeds->valid()) {
-    out.error = "UnifiedPlanner::plan: HardwareSpeeds not initialized (run probe_lite first)";
+    out.error = "UnifiedPlanner::plan: HardwareSpeeds not initialized (run probe_hardware first)";
     return out;
   }
 

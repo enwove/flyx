@@ -2,7 +2,7 @@
 // Measured hardware speeds for the unified 2D offload planner (core/plan/unified_planner.h).
 //
 // Pure C++ in core/plan: knows no model family, no backend internals, and no wall clock.
-// Probe-lite (core/exec/probe_lite.h) seeds the hardware rates at load from a handful of fast anchor measurements,
+// probe_hardware seeds rates at load from a few measurements (core/exec/hardware_probe_registry.h),
 // and SpeedFeedbackQueue ingests async per-pass / low-cadence decode ExecutionMetrics during runtime to refine
 // predictions for subsequent plans without ever blocking the hot path or changing execution math.
 #pragma once
@@ -182,7 +182,7 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   bool cold_cpu_auto_eligible(int physical_layer) const;
 
   // Two counters, kept apart.  price_revision: bumped by every online sample that changed a priced rate or anchor
-  // (what prices are now).  version: the replanning signal, bumped when probe_lite seeds rates or when any rate or
+  // (what prices are now).  version: the replanning signal, bumped when probe_hardware seeds rates or when any rate or
   // gemm anchor has drifted >= 15% from its value at the last bump (hysteresis: noise must not churn plan caches).
   uint64_t version = 1;
   uint64_t price_revision = 0;

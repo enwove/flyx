@@ -1514,16 +1514,14 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   std::filesystem::remove_all(tmp_dir, ec);
   std::filesystem::create_directories(tmp_dir, ec);
 
-  HardwareProbeRegistry reg;
   HardwareProbeRequest req{};
   req.api = &api;
   req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));  // non-null sentinel for mock_plan_facts
   req.cache_dir = tmp_dir.string();
 
-  HardwareSpeeds sp1{};
-  HardwareProbeAudit audit1{};
-  CHECK(reg.populate(req, &sp1, &audit1));
-  CHECK(!audit1.cache_hit);
+  bool cached1 = true;
+  const auto sp1 = probe_hardware(req, &cached1);
+  CHECK(!cached1);
   CHECK(st.pcie_calls[0] == 1);
   CHECK(st.pcie_calls[1] == 1);
   CHECK(st.pcie_calls[2] == 1);
@@ -1566,10 +1564,9 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
 
   // 3. Second populate must hit hw_profile_v3 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
-  HardwareSpeeds sp2{};
-  HardwareProbeAudit audit2{};
-  CHECK(reg.populate(req, &sp2, &audit2));
-  CHECK(audit2.cache_hit);
+  bool cached2 = false;
+  const auto sp2 = probe_hardware(req, &cached2);
+  CHECK(cached2);
   CHECK(st.pcie_calls[0] == 1);
   CHECK(st.pcie_calls[1] == 1);
   CHECK(st.pcie_calls[2] == 1);
@@ -1588,35 +1585,30 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
     api_no_pf.plan_facts = nullptr;
     HardwareProbeRequest req_no_pf = req;
     req_no_pf.api = &api_no_pf;
-    HardwareSpeeds sp_no_pf{};
-    CHECK(reg.populate(req_no_pf, &sp_no_pf, nullptr));
+    const auto sp_no_pf = probe_hardware(req_no_pf);
     CHECK(!sp_no_pf.cpu_cold_bit_exact_with_gpu);
   }
   st.plan_facts_ret = -1;
   {
-    HardwareSpeeds sp_fail{};
-    CHECK(reg.populate(req, &sp_fail, nullptr));
+    const auto sp_fail = probe_hardware(req);
     CHECK(!sp_fail.cpu_cold_bit_exact_with_gpu);
   }
   st.plan_facts_ret = 0;
   st.pf_cpu_gpu_order = 1;
   st.pf_exact_situ = 1;
   {
-    HardwareSpeeds sp_both{};
-    CHECK(reg.populate(req, &sp_both, nullptr));
+    const auto sp_both = probe_hardware(req);
     CHECK(sp_both.cpu_cold_bit_exact_with_gpu);
   }
   st.pf_exact_situ = 0;
   {
-    HardwareSpeeds sp_order_only{};
-    CHECK(reg.populate(req, &sp_order_only, nullptr));
+    const auto sp_order_only = probe_hardware(req);
     CHECK(!sp_order_only.cpu_cold_bit_exact_with_gpu);
   }
   st.pf_cpu_gpu_order = 0;
   st.pf_exact_situ = 1;
   {
-    HardwareSpeeds sp_situ_only{};
-    CHECK(reg.populate(req, &sp_situ_only, nullptr));
+    const auto sp_situ_only = probe_hardware(req);
     CHECK(!sp_situ_only.cpu_cold_bit_exact_with_gpu);
   }
 

@@ -6,7 +6,7 @@
 //     forced CPU on the executable layers only and automatic CPU on the eligible layer only; empty caps, none, forced
 //     or not; without the global evidence no automatic CPU while a forced choice keeps the executable layers; with
 //     every expert resident, no CPU target even when forced (no workers needed);
-//   * HardwareProbeRegistry reads the caps before any backend fact (plan_facts), and keeps none where the backend has
+//   * probe_hardware reads the caps before any backend fact (plan_facts), and keeps none where the backend has
 //     bound nothing yet, errs, or reports another layer count on the second read.
 // CPU only, synthetic inputs (no device, no weights); the times are formula outputs, not GPU measurements.
 #include <algorithm>
@@ -405,9 +405,7 @@ void test_registry_reads_caps_first() {
   MockCaps mock;
   g_mock = &mock;
   mock.caps = {kAll, 0u, FLYX_COLD_CAP_CPU_GATE_UP};
-  exec::HardwareProbeRegistry reg;
-  HardwareSpeeds sp;
-  check(reg.populate(req, &sp, nullptr), "populate with a caps hook");
+  const auto sp = exec::probe_hardware(req);
   check(sp.cold_layer_caps == mock.caps, "the caps are the backend's, layer by layer");
   check(!mock.order.empty() && mock.order.front() == "cold_layer_caps" &&
             std::find(mock.order.begin(), mock.order.end(), "plan_facts") != mock.order.end(),
@@ -417,23 +415,23 @@ void test_registry_reads_caps_first() {
 
   MockCaps unbound;  // nothing bound yet
   g_mock = &unbound;
-  HardwareSpeeds sp_unbound;
-  check(reg.populate(req, &sp_unbound, nullptr) && sp_unbound.cold_layer_caps.empty(),
+  const auto sp_unbound = exec::probe_hardware(req);
+  check(sp_unbound.cold_layer_caps.empty(),
         "no binding yet: no caps, so no CPU");
 
   MockCaps failing;
   failing.caps = {kAll};
   failing.ret = -1;
   g_mock = &failing;
-  HardwareSpeeds sp_fail;
-  check(reg.populate(req, &sp_fail, nullptr) && sp_fail.cold_layer_caps.empty(), "an error: no caps");
+  const auto sp_fail = exec::probe_hardware(req);
+  check(sp_fail.cold_layer_caps.empty(), "an error: no caps");
 
   MockCaps moving;
   moving.caps = {kAll, kAll};
   moving.grow_on_second = true;
   g_mock = &moving;
-  HardwareSpeeds sp_moving;
-  check(reg.populate(req, &sp_moving, nullptr) && sp_moving.cold_layer_caps.empty(),
+  const auto sp_moving = exec::probe_hardware(req);
+  check(sp_moving.cold_layer_caps.empty(),
         "a count that changes between the two reads: no caps");
 
   flyx_backend_api without = api;
@@ -441,8 +439,8 @@ void test_registry_reads_caps_first() {
   req.api = &without;
   MockCaps quiet;
   g_mock = &quiet;
-  HardwareSpeeds sp_without;
-  check(reg.populate(req, &sp_without, nullptr) && sp_without.cold_layer_caps.empty(), "no hook: no caps");
+  const auto sp_without = exec::probe_hardware(req);
+  check(sp_without.cold_layer_caps.empty(), "no hook: no caps");
   g_mock = nullptr;
 }
 

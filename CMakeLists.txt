@@ -219,7 +219,6 @@ add_library(flyx_core STATIC
   core/exec/plans.cpp
   core/exec/plan_allocator.cpp
   core/exec/hardware_probe_registry.cpp
-  core/exec/probe_lite.cpp
   core/exec/generation.cpp
   core/exec/request_plans.cpp
   core/exec/request.cpp
@@ -229,7 +228,6 @@ add_library(flyx_core STATIC
   core/exec/telemetry.cpp
   core/exec/shape_executor.cpp
   core/exec/forced_shape.cpp
-  core/exec/backend_abilities_adapter.cpp
   core/exec/decode_cadence.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp

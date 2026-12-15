@@ -26,9 +26,9 @@
 #include <utility>
 #include <vector>
 
-#include "core/exec/backend_abilities_adapter.h"
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
+#include "core/exec/hardware_probe_registry.h"
 #include "core/exec/unified_session_capacity.h"
 #include "core/plan/load_placement.h"
 #include "core/exec/load_layer_groups.h"
@@ -298,22 +298,6 @@ int first_qsa_sink(const flyx_model_desc& d) {
     sink = std::min(sink, (a.token_budget / a.group_size + 1) * a.group_size);
   }
   return sink == INT32_MAX ? 0 : sink;
-}
-
-// The fewest bytes one expert takes in any expert plane the target's rounds read (a routed expert tensor's bytes over
-// its experts); 0 where there is none.
-uint64_t expert_plane_stride(const interfaces::Model& model) {
-  const flyx_model_desc& d = model.desc();
-  uint64_t least = 0;
-  for (const flyx_node& n : model.round_program(0, -1, false)) {
-    if (n.block < 0 || n.block >= d.n_blocks || d.blocks[n.block].kind != FLYX_BLOCK_MOE) continue;
-    const flyx_moe_block& f = d.blocks[n.block].moe;
-    if (f.n_experts <= 0) continue;
-    for (int w : {f.gate_up, f.down, f.gate_up < 0 ? f.gate : -1, f.gate_up < 0 ? f.up : -1})
-      if (w >= 0 && w < d.n_weights && d.weights[w].t)
-        if (const uint64_t s = d.weights[w].t->nbytes / uint64_t(f.n_experts); s && (!least || s < least)) least = s;
-  }
-  return least;
 }
 
 std::mutex& builtin_backends_mu() {
@@ -1809,23 +1793,16 @@ std::string unsupported_load_option(const EngineOptions& opt) {
 // CUDA needs rates before packing. The host can seed prices after timing its loaded rounds.
 void Engine::initialize_load_prices() {
   step_work_model_ = plan::ExactStepWorkModel::from_model(*model_, opt_.kv == FLYX_KV_FP8);
-  {
-    exec::HardwareProbeRequest hpr;
-    hpr.api = api_;
-    hpr.bmodel = bm_;
-    hpr.model = model_.get();
-    hpr.step_work = step_work_model_.get();
-    hpr.vmm_cost = resource_vmm_cost_;
-    hpr.plain_round_ms =
-        (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
-    hpr.max_ctx = opt_.max_ctx;
-    hpr.cache_dir = os::strata_profile_dir() + "/plan_cache";
-    std::string probe_err;
-    if (!hw_probe_registry_.populate(hpr, &hardware_speeds_, nullptr, &probe_err)) {
-      log::warn("flyx: hardware probe registry failed (%s); unified solver will rely on fallback rates",
-                probe_err.c_str());
-    }
-  }
+  exec::HardwareProbeRequest hpr;
+  hpr.api = api_;
+  hpr.bmodel = bm_;
+  hpr.model = model_.get();
+  hpr.step_work = step_work_model_.get();
+  hpr.vmm_cost = resource_vmm_cost_;
+  hpr.plain_round_ms =
+      (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
+  hpr.cache_dir = os::strata_profile_dir() + "/plan_cache";
+  hardware_speeds_ = exec::probe_hardware(hpr);
 }
 
 // A context probe changes only the session layout. The open model, drafters and weights stay fixed.

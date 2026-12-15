@@ -17,9 +17,7 @@
 #include <vector>
 
 #include "core/exec/execution_loop.h"
-#include "core/exec/hardware_probe_registry.h"
 #include "core/exec/plan_allocator.h"
-#include "core/exec/probe_lite.h"
 #include "core/exec/seq_geometry.h"
 #include "core/exec/shape_executor.h"
 #include "core/exec/telemetry.h"
@@ -973,8 +971,7 @@ class Engine {
   CachedDecodeResourcePlan cached_decode_plan_;
   CachedPrefillResourcePlan cached_prefill_plan_;
 
-  // Unified 2D offload planner + single-source hardware probe registry + exact step work + compiled PlanAllocator.
-  exec::HardwareProbeRegistry hw_probe_registry_;
+  // Unified 2D offload planner + exact step work + compiled PlanAllocator.
   plan::HardwareSpeeds hardware_speeds_;
   std::shared_ptr<const plan::ExactStepWorkModel> step_work_model_;
   plan::SpeedFeedbackQueue speed_feedback_;
