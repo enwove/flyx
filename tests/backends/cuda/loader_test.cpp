@@ -4280,6 +4280,97 @@ void generic_prefill_moe_overlay() {
   }
 }
 
+// A prefill pass's HC norm and PLE rows in the generic carve (carve_prefill_workspace): PLE's embedded and input rows
+// share slot a with the activations (ple_layer reads the embedded rows into proj and h before it first writes act, and
+// writes the input rows once its gates have read act); hc_norm sits in slot b, apart from h (ple_gates and an MTP
+// context's gather read h beside it), proj and act: at slot b's base beside the MoE overlay (h apart), past h's rows
+// without it.  On the overlay test's hybrid attention + GDN model with an HC/PLE model's row needs (4 streams, 16 PLE
+// heads of 128), described on the host: addresses are offsets.
+void generic_prefill_hc_ple_slots() {
+  static const uint8_t payload[16] = {};
+  constexpr int H = 2048, R = 4096, C = 4, W = C * H, Z = 16 * 128;
+  auto describe = [&](flyx_bmodel& m, bool experts) {
+    AttnBlock a;
+    a.hidden = H;
+    a.nh = 32;
+    a.nkv = 4;
+    a.hd = 128;
+    a.kv = 0;
+    KvSpec kv;
+    kv.nkv = 4;
+    kv.hd = 128;
+    m.states.kv = {kv};
+    m.states.gdn = {GdnDims{16, 32, 128, 128, 4}};
+    m.hidden = H;
+    m.max_ctx = 8192;
+    m.blocks = {a};
+    if (experts) {
+      MoeBlock f;
+      f.hidden = H;
+      f.inter = 768;
+      f.n_experts = 128;
+      f.top_k = 8;
+      for (ExpertMat* w : {&f.gate_up, &f.down}) {
+        w->n_experts = 128;
+        w->blk.data = payload;
+        w->blk.dtype = FLYX_DT_GGML_Q8_0;
+        w->blk.q8 = true;
+      }
+      f.gate_up.N = 2 * 768;
+      f.down.N = H;
+      m.blocks.push_back(f);
+    }
+    m.need = row_needs(&m);
+    m.need.gdn_o = std::max(m.need.gdn_o, 32 * 128);
+    m.need.hc_streams = C;
+    m.need.ple_heads = 16;
+    m.need.ple_embed = Z;
+    m.need.ple_input = W + 1;
+    m.need.proj = std::max(m.need.proj, W);
+    m.need.act = std::max(m.need.act, W);
+  };
+  auto u = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  auto apart = [](uintptr_t a0, size_t an, uintptr_t b0, size_t bn) { return a0 + an <= b0 || b0 + bn <= a0; };
+  for (const bool experts : {true, false}) {
+    const std::string what = experts ? "beside the MoE overlay" : "without experts";
+    flyx_bmodel m;
+    describe(m, experts);
+    const RowNeeds& n = m.need;
+    RowBufs b{};
+    const size_t total =
+        carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr, &b);
+    const uintptr_t end = 256 + total;
+    const size_t h_bytes = size_t(R) * H * 4, norm_bytes = size_t(R) * W * 4;
+    const size_t act_bytes = std::max({size_t(R) * size_t(n.act), b.pre.floats(), size_t(R) * size_t(Z),
+                                       size_t(R) * size_t(W + 1)}) * 4;
+    require(b.ple_embed == b.act && b.ple_input == b.act && b.pre.base == b.act,
+            (what + ": PLE's embedded and input rows share slot a with the activations").c_str());
+    require(apart(u(b.act), act_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
+                apart(u(b.act), act_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4) && u(b.act) + act_bytes <= end,
+            (what + ": slot a holds the PLE rows, apart from slots p and b").c_str());
+    require(b.hc_norm && u(b.hc_norm) % 256 == 0 && u(b.hc_norm) + norm_bytes <= end &&
+                apart(u(b.hc_norm), norm_bytes, u(b.h), h_bytes) &&
+                apart(u(b.hc_norm), norm_bytes, u(b.act), act_bytes) &&
+                apart(u(b.hc_norm), norm_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4),
+            (what + ": hc_norm inside the carve, apart from h, act and proj").c_str());
+    if (experts) {
+      require(b.hc_norm == b.qbuf && u(b.h) < u(b.moe_gu),
+              (what + ": hc_norm at slot b's base, h apart below the overlay").c_str());
+    } else {
+      require(b.qbuf == b.h && u(b.hc_norm) == u(b.h) + (h_bytes + 255) / 256 * 256,
+              (what + ": hc_norm past h's rows in slot b").c_str());
+    }
+    // Without the HC norm and PLE rows the carve is no larger (they share what the slots hold, or widen them).
+    flyx_bmodel plain;
+    describe(plain, experts);
+    plain.need.hc_streams = plain.need.ple_heads = plain.need.ple_embed = plain.need.ple_input = 0;
+    const size_t plain_total =
+        carve_prefill_workspace(&plain, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr, nullptr);
+    require(plain_total <= total && total - plain_total < size_t(R) * size_t(Z + W + 1) * 4 + norm_bytes,
+            (what + ": the HC norm and PLE rows cost less than their own takes").c_str());
+  }
+}
+
 // prefill_rows_quote against the real dry sizing (prefill_rows_bytes: alloc_rows' carve of the prefill set, scratch_bytes'
 // staging with its bend at 8 rows, each buffer's 256-byte alignment, the VMM granularity) at every width, on an FP8
 // 24:4 head-256 attention layer with a GDN state and 8-bit staging, on a GPU whose table has split-KV rules.  The
@@ -7817,6 +7908,7 @@ int main(int argc, char** argv) {
       lora_decode_once_estimate_quote();
       stack_runs();
       generic_prefill_moe_overlay();
+      generic_prefill_hc_ple_slots();
       std::printf("cuda_loader_test prefill-quote: ok\n");
       return 0;
     }
@@ -7868,6 +7960,7 @@ int main(int argc, char** argv) {
     mxfp4_pass_needs();
     moe_stage_views();
     generic_prefill_moe_overlay();
+    generic_prefill_hc_ple_slots();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();

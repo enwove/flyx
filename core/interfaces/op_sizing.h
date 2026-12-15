@@ -368,7 +368,13 @@ struct GenericWorkspaceDims {
   int qsa_head_dim = 0;
   // Hyper-connection residual streams (0: none).  Beside an MTP the backend stages GEMM inputs for at least this
   // many rows (state.cpp's scratch_rows): its draft projects the streams together, even past a pass of fewer rows.
+  // In a prefill pass the HC norm (rows x streams x hidden) lives in slot b, apart from h; a round keeps it in its
+  // session arena (alloc_rows), not here.
   int hc_streams = 0;
+  // Per-layer embeddings (RowNeeds::ple_embed, ple_input; 0: none): in a prefill pass the embedded rows and the
+  // conv's input rows share slot a with the activations; a round holds both in sequence after the GEMM staging.
+  int ple_embed = 0;
+  int ple_input = 0;
   // Routed MoE blocks (gpt-oss's): RowNeeds::moe_experts, moe_topk, moe_inter, lora_moe and the stage's formats.
   int moe_experts = 0;
   int moe_topk = 0;
@@ -385,9 +391,11 @@ inline int scratch_rows(int rows, const GenericWorkspaceDims& d) {
 // The generic carve's pieces at a pass's rows, each a sum of 256-aligned buffers (so they add exactly).  In a prefill
 // pass the MoE execution buffers (gate|up then down rows, activations, pairs, tasks, the input stage) overlay slots
 // p, a and b without h (state.cpp's generic carve: moe_layer runs its experts strictly between its routing and its
-// shared expert, and no other block touches them), h then taken apart; a round keeps every piece in sequence.
+// shared expert, and no other block touches them), h then taken apart; a round keeps every piece in sequence.  In a
+// prefill pass PLE's embedded and input rows share slot a, and the HC norm sits in slot b apart from h (at its base
+// beside the overlay, past h's rows otherwise); a round holds the PLE rows in the prefix and no HC norm.
 struct GenericWorkspaceParts {
-  uint64_t prefix = 0;    // GEMM staging, decode-once staging, adapters' products
+  uint64_t prefix = 0;    // GEMM staging, decode-once staging, adapters' products (a round's: and PLE rows)
   uint64_t moe_kept = 0;  // the experts' summed rows (post_raw), the routes' ids, adapters' ids and weights
   uint64_t moe_exec = 0;  // gate|up then down rows, activations, pairs, tasks, task classes, input stage
   uint64_t h = 0;         // the normed rows, apart from slot b where the experts overlay the slots
@@ -422,6 +430,8 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
     out.prefix += a(d.decode_once_codes_bytes) + a(d.decode_once_scales_bytes);
   if (d.lora > 0) out.prefix += a(r * uint64_t(d.lora) * sizeof(float));
   if (d.lora_part > 0) out.prefix += a(uint64_t(std::min(rows, 256)) * uint64_t(d.lora_part) * sizeof(float));
+  if (!prefill && d.ple_embed > 0)
+    out.prefix += a(r * uint64_t(d.ple_embed) * sizeof(float)) + a(r * uint64_t(d.ple_input) * sizeof(float));
   if (d.moe_experts > 0) {
     const uint64_t pairs = r * uint64_t(d.moe_topk);
     out.moe_kept = a(r * uint64_t(d.hidden) * sizeof(float)) +  // the experts' summed rows (post_raw)
@@ -439,6 +449,7 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
   uint64_t slot_a = std::max(r * uint64_t(d.act), pre_floats);
   if (d.has_mtp) slot_a = std::max(slot_a, r * uint64_t(d.hidden));
   if (d.has_feats) slot_a = std::max(slot_a, r * uint64_t(d.cx));
+  if (prefill && d.ple_embed > 0) slot_a = std::max({slot_a, r * uint64_t(d.ple_embed), r * uint64_t(d.ple_input)});
 
   uint64_t part = attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.n_heads, d.head_dim,
                                            prefill ? kPrefillAttentionSplits : kRoundAttentionSplits);
@@ -459,12 +470,14 @@ inline GenericWorkspaceParts generic_workspace_parts(int rows, const GenericWork
                             uint64_t(d.n_heads) * split_state_floats(d.head_dim);
   const uint64_t state_floats = r * uint64_t(d.n_heads) * flash_state_floats(d.head_dim);
   const uint64_t attn_aux = std::max(state_floats, part_span + split_st);
-  const uint64_t slot_b_non_h = std::max(r * uint64_t(d.gdn_o), q_off + attn_aux);
+  const uint64_t hc_norm = prefill && d.hc_streams > 0 ? r * uint64_t(d.hc_streams) * uint64_t(d.hidden) : 0;
+  const uint64_t slot_b_non_h = std::max({r * uint64_t(d.gdn_o), q_off + attn_aux, hc_norm});
   if (out.overlay) {
     out.h = a(r * uint64_t(d.hidden) * sizeof(float));
     out.slots = a(slot_p * sizeof(float)) + a(slot_a * sizeof(float)) + a(slot_b_non_h * sizeof(float));
   } else {
-    const uint64_t slot_b = std::max(r * uint64_t(d.hidden), slot_b_non_h);
+    const uint64_t slot_b = std::max({r * uint64_t(d.hidden), slot_b_non_h,
+                                      hc_norm ? af(r * uint64_t(d.hidden)) + hc_norm : 0});
     out.slots = a(slot_p * sizeof(float)) + a(slot_a * sizeof(float)) + a(slot_b * sizeof(float));
   }
   return out;

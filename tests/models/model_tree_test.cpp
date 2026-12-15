@@ -301,11 +301,29 @@ void test_op_sizing_formulas() {
   check(gemm_gap > 0 && op_sizing::drafter_context_workspace_bytes(3, hc, 0) ==
                             op_sizing::drafter_context_workspace_bytes(3, flat, 0) + gemm_gap,
         "a drafter context beside an HC MTP stages 4 rows' GEMM inputs for a 3-row pass");
-  check(op_sizing::generic_workspace_bytes(3, hc, true) > op_sizing::generic_workspace_bytes(3, flat, true) &&
-            op_sizing::generic_workspace_bytes(4, hc, true) == op_sizing::generic_workspace_bytes(4, flat, true) &&
+  // A prefill pass also holds the HC norm (rows x streams x hidden) in slot b past h's rows (no MoE overlay here: h
+  // inside slot b, which ple_gates and an MTP context's gather read beside the norm); a round keeps it in its arena.
+  const auto hc_norm_gap = [&](int rows) {
+    const uint64_t r = uint64_t(rows), H = uint64_t(hc.hidden), C = uint64_t(hc.hc_streams);
+    return op_sizing::align_up((op_sizing::align_up(r * H, 64) + r * C * H) * sizeof(float), 256) -
+           op_sizing::align_up(r * H * sizeof(float), 256);
+  };
+  const auto no_mtp_flat = [&] { auto d = no_mtp; d.hc_streams = 0; return d; }();
+  check(hc_norm_gap(3) == 3072 && hc_norm_gap(4) == 4096, "the HC norm past h's rows in slot b: 3 and 4 rows");
+  check(op_sizing::generic_workspace_bytes(3, hc, true) ==
+                op_sizing::generic_workspace_bytes(3, flat, true) + gemm_gap + hc_norm_gap(3) &&
+            op_sizing::generic_workspace_bytes(4, hc, true) ==
+                op_sizing::generic_workspace_bytes(4, flat, true) + hc_norm_gap(4) &&
             op_sizing::generic_workspace_bytes(3, no_mtp, true) ==
-                op_sizing::generic_workspace_bytes(3, [&] { auto d = no_mtp; d.hc_streams = 0; return d; }(), true),
-        "a layer's workspace widens only for a pass narrower than the HC streams beside an MTP");
+                op_sizing::generic_workspace_bytes(3, no_mtp_flat, true) + hc_norm_gap(3),
+        "a layer's workspace widens for a pass narrower than the HC streams beside an MTP, and by the HC norm");
+  check(op_sizing::generic_workspace_bytes(3, hc, false) ==
+                op_sizing::generic_workspace_bytes(3, flat, false) + gemm_gap &&
+            op_sizing::generic_workspace_bytes(4, hc, false) == op_sizing::generic_workspace_bytes(4, flat, false) &&
+            op_sizing::generic_workspace_bytes(3, no_mtp, false) ==
+                op_sizing::generic_workspace_bytes(3, no_mtp_flat, false),
+        "a round's workspace widens only for a pass narrower than the HC streams beside an MTP (its HC norm is the "
+        "arena's)");
 }
 
 void test_tree_structure_and_time_hook() {
@@ -1877,6 +1895,83 @@ void test_generic_moe_workspace() {
         "generic workspace: expert adapters' ids, kept outside the overlay");
 }
 
+// A prefill pass's HC norm and PLE rows in the generic carve (state.cpp's carve_prefill_workspace) at Qwen4-35B-A3B's
+// shapes: hidden 2048 over 4 streams (W 8192), proj 12288, act 8192, GDN 16/32 x 128, attention 16 heads (2 K/V) of
+// 256, PLE 16 heads x 128 (input W + 1), 256 experts (top 8, inter 512).  Before, the pass carried hc_norm
+// (rows x W floats) in its carried buffers and took the PLE embedded and input rows apart from slots p, a and b; now
+// the PLE rows share slot a with the activations (and GDN's chunk scratch) and hc_norm sits in slot b, apart from h,
+// beside the queries and partials.  At these shapes both fit inside what the slots already held: the step's workspace
+// is the bytes it would be without HC or PLE, and the pass saves the carry's hc_norm and both PLE takes outright.
+void test_generic_hc_ple_workspace() {
+  constexpr int H = 2048, C = 4, W = C * H, Z = 16 * 128;
+  op_sizing::GenericWorkspaceDims base{};
+  base.hidden = H;
+  base.k_max = W;
+  base.proj = 12288;
+  base.act = W;
+  base.q = 16 * 256;
+  base.gdn_o = 32 * 128;
+  base.n_heads = 16;
+  base.head_dim = 256;
+  base.gdn_nk = 16;
+  base.gdn_nv = 32;
+  base.gdn_dk = base.gdn_dv = 128;
+  base.q8_parts = true;
+  base.has_global_attn = true;
+  base.moe_experts = 256;
+  base.moe_topk = 8;
+  base.moe_inter = 512;
+  op_sizing::GenericWorkspaceDims full = base;
+  full.hc_streams = C;
+  full.ple_embed = Z;
+  full.ple_input = W + 1;
+  const auto a = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
+  const auto mib = [](uint64_t b) { return double(b) / double(1 << 20); };
+  for (const int R : {8192, 16384}) {
+    const uint64_t r = uint64_t(R);
+    const op_sizing::GenericWorkspaceParts bp = op_sizing::generic_workspace_parts(R, base, true);
+    const op_sizing::GenericWorkspaceParts fp = op_sizing::generic_workspace_parts(R, full, true);
+    const std::string at = std::to_string(R) + " rows";
+    // Slot a already holds GDN's chunk scratch (wider than W + 1 per row), slot b the queries and split partials
+    // (wider than W per row): the PLE rows and the HC norm add nothing.
+    check(op_sizing::gdn_prefill_floats(R, 16, 32, 128, 128) >= r * uint64_t(W + 1),
+          at + ": GDN's chunk scratch is wider than PLE's input rows (slot a)");
+    check(fp.prefix == bp.prefix && fp.moe_kept == bp.moe_kept && fp.moe_exec == bp.moe_exec && fp.h == bp.h &&
+              fp.slots == bp.slots && fp.overlay && fp.total() == bp.total(),
+          at + ": the HC norm in slot b and the PLE rows in slot a fit what the slots held: no workspace bytes added");
+    const uint64_t hc_norm = a(r * uint64_t(W) * sizeof(float));                    // the old carry's hc_norm
+    const uint64_t ple = a(r * uint64_t(Z) * sizeof(float)) + a(r * uint64_t(W + 1) * sizeof(float));  // old takes
+    const uint64_t before = bp.total() + ple + hc_norm, after = fp.total();
+    check(before - after == hc_norm + ple, at + ": the pass saves the carried hc_norm and both PLE takes");
+    check(hc_norm == (r * 32768) && ple == r * 8192 + a(r * 32772),
+          at + ": hc_norm is 32 KiB a row, the PLE rows 8 KiB + 32 KiB + 4 B a row");
+    std::printf("  qwen4-35b-a3b shape, %d rows: generic workspace %.1f MiB (unchanged), saved %.1f MiB "
+                "(hc_norm %.1f + PLE rows %.1f)\n",
+                R, mib(after), mib(before - after), mib(hc_norm), mib(ple));
+    // A round: the PLE rows after the GEMM staging, in sequence, and no HC norm (the round's arena holds it).
+    for (const int rows : {1, 16}) {
+      const uint64_t rr = uint64_t(rows);
+      check(op_sizing::generic_workspace_bytes(rows, full, false) ==
+                op_sizing::generic_workspace_bytes(rows, base, false) + a(rr * uint64_t(Z) * sizeof(float)) +
+                    a(rr * uint64_t(W + 1) * sizeof(float)),
+            std::to_string(rows) + "-row round: the PLE rows in sequence, no HC norm in the workspace");
+    }
+  }
+  // Without the MoE overlay (a dense HC model): h stays in slot b, so the HC norm goes past h's rows.  At these shapes
+  // slot b's queries and split partials (a global layer's) are wider than h plus the norm: still no bytes added.  (A
+  // slot b narrower than that widens to it: test_op_sizing_formulas' HC MTP case.)
+  op_sizing::GenericWorkspaceDims dense = full, dense_base = base;
+  dense.moe_experts = dense_base.moe_experts = 0;
+  const int R = 8192;
+  const uint64_t r = uint64_t(R);
+  const op_sizing::GenericWorkspaceParts dp = op_sizing::generic_workspace_parts(R, dense, true);
+  const op_sizing::GenericWorkspaceParts dbp = op_sizing::generic_workspace_parts(R, dense_base, true);
+  const uint64_t slot_b = dbp.slots - a(r * 12288 * 4) - a(op_sizing::gdn_prefill_floats(R, 16, 32, 128, 128) * 4);
+  const uint64_t h_and_norm = a((op_sizing::align_up(r * H, 64) + r * uint64_t(W)) * 4);
+  check(!dp.overlay && dp.h == 0 && slot_b >= h_and_norm && dp.slots == dbp.slots && dp.total() == dbp.total(),
+        "a dense HC pass: h's rows plus the HC norm fit slot b's queries and partials, no bytes added");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1892,6 +1987,7 @@ int main(int argc, char** argv) {
   test_shared_embed_reads();
   test_window_drafter_tail_taps();
   test_generic_moe_workspace();
+  test_generic_hc_ple_workspace();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

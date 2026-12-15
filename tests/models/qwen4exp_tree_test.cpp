@@ -1363,8 +1363,13 @@ void check_refusals(const std::string& m, const Qwen4Trunk& t, const ModuleNode&
     check(!q_lbl.gen.manifest.steps.empty(), m + ": layer_by_layer emits steps");
     if (t.hc) {
       const Qwen4Manifest q_pbp = generate_qwen4_manifest(tree, t, req, opts);
-      check(q_lbl.hc_pass_carry_bytes < q_pbp.hc_pass_carry_bytes,
-            m + ": layer_by_layer sizes hc_norm at sub_rows (strictly smaller carry than pass_by_pass)");
+      // A pass's hc_norm sits in each step's generic workspace (sized at the step's rows), not in the carry: the
+      // carry is hc_wide and hc_inject over the whole pass either way.
+      const uint64_t wide = uint64_t(t.streams) * uint64_t(t.hidden), pass = uint64_t(pass_w);
+      const uint64_t carry = interfaces::op_sizing::align_up(pass * wide * sizeof(float), 256) +
+                             interfaces::op_sizing::align_up(pass * uint64_t(t.streams) * sizeof(float), 256);
+      check(q_lbl.hc_pass_carry_bytes == carry && q_pbp.hc_pass_carry_bytes == carry,
+            m + ": a pass's HC carry is hc_wide and hc_inject alone (hc_norm in the step workspace), either order");
     }
     for (const TrunkLayer& L : t.layers) {
       if (!L.attention || !L.qsa) continue;
@@ -1515,7 +1520,10 @@ void check_source(const std::string& m, const flyx_model_desc& d, const Qwen4Tru
 // tuning table has a rule for the exact matrix shape, and no committed table has one for a Qwen4 shape.  MoE
 // tasks hold `pairs` tasks (moe_task_room's floor; the bf16 two-class room past it needs a tuning rule no
 // committed table carries, and never exceeds pairs at these shapes).  For a decode row the same layout with
-// the round partials (64 splits over the round's rows, QSA's 32 inside them) and the decode MoE stage.
+// the round partials (64 splits over the round's rows, QSA's 32 inside them) and the decode MoE stage.  In a prefill
+// pass PLE's embedded and input rows share slot a and the HC norm sits in slot b, apart from h (at slot b's base
+// beside the MoE overlay, past h's rows otherwise); a round takes the PLE rows after the GEMM staging and keeps its HC
+// norm in the session arena (hc_pass_carry_bytes).
 uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   namespace os = interfaces::op_sizing;
   const int H = t.hidden;
@@ -1581,7 +1589,7 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   };
   const uint64_t r = uint64_t(rows);
   take(os::gemm_scratch_bytes(rows, k_max, t.q8_inputs, false, glu, false));
-  if (ple_embed > 0) {
+  if (ple_embed > 0 && !prefill) {
     take(r * uint64_t(ple_embed) * sizeof(float));
     take(r * uint64_t(ple_input) * sizeof(float));
   }
@@ -1608,7 +1616,9 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   uint64_t pre_floats = 0;
   for (const TrunkLayer& L : t.layers)
     if (!L.attention) pre_floats = std::max(pre_floats, os::gdn_prefill_floats(rows, L.gdn_nk, L.gdn_nv, L.gdn_dk, L.gdn_dv));
-  slots += a(std::max(r * uint64_t(act), pre_floats) * sizeof(float));  // slot a
+  uint64_t slot_a = std::max(r * uint64_t(act), pre_floats);
+  if (prefill && ple_embed > 0) slot_a = std::max({slot_a, r * uint64_t(ple_embed), r * uint64_t(ple_input)});
+  slots += a(slot_a * sizeof(float));  // slot a
   uint64_t part = 0;
   for (const TrunkLayer& L : t.layers) {
     if (!L.attention) continue;
@@ -1631,8 +1641,12 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   const uint64_t part_span = os::align_up(part, 64);
   const uint64_t split_st = 2ull * uint64_t(std::min(rows, FLYX_MAX_ROWS)) * uint64_t(split_state);
   const uint64_t state_floats = r * uint64_t(attn_state);
-  const uint64_t slot_b_non_h = std::max(r * uint64_t(gdn_o), q_off + std::max(state_floats, part_span + split_st));
-  slots += a((overlay ? slot_b_non_h : std::max(r * uint64_t(H), slot_b_non_h)) * sizeof(float));  // slot b
+  const uint64_t hc_norm = prefill && t.hc ? r * uint64_t(W) : 0;
+  const uint64_t slot_b_non_h =
+      std::max({r * uint64_t(gdn_o), q_off + std::max(state_floats, part_span + split_st), hc_norm});
+  const uint64_t slot_b =
+      std::max({r * uint64_t(H), slot_b_non_h, hc_norm ? os::align_up(r * uint64_t(H), 64) + hc_norm : 0});
+  slots += a((overlay ? slot_b_non_h : slot_b) * sizeof(float));  // slot b
   if (overlay) take(std::max(moe_exec, slots));
   else take(moe_exec), take(slots);
   return off;
