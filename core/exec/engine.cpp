@@ -2099,9 +2099,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       return fail_load(lower_err);
     }
   }
-  if (const int refused = plans_.refused_drafter; refused >= 0)
-    return fail_load(std::string("backend cannot run selected drafter ") + model_->drafter_name(refused) +
-                     " (" + plans_.refused + ")");
+  // A tree-only drafter runs alone. If no width lowered, "all" can still use the plain and lookup
+  // rounds already built. A named drafter is required. OOM always fails in build().
+  const int refused = plans_.refused_drafter;
+  if (refused >= 0 && opt_.drafter != "all")
+    return fail_load(std::string("--drafter ") + model_->drafter_name(refused) +
+                     ": the backend does not run its rounds (" + plans_.refused + ")");
   for (const size_t i : opt_.cycle) {
     if (i < plans_.widths.size()) continue;
     std::string why = "--cycle " + std::to_string(i) + ": the rounds are";
@@ -2109,8 +2112,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       why += (k ? ", " : " ") + std::to_string(k) + " (" + round_name(k) + ")";
     return fail_load(why);
   }
-  drafter_ = model_->drafter();
-  if (model_->drafters() == 0) active_draft_weights_.clear();
+  drafter_ = refused >= 0 ? "none" : model_->drafter();
+  if (drafter_ == "none") active_draft_weights_.clear();
 
   // 3. Build un-tiered session layout and reserve VAs + probe exact packed object bytes (phase=3).
   flyx_seq_layout loaded_layout = kv_config_.layout(target_ctx);
