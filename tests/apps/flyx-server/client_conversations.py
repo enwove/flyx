@@ -17,13 +17,11 @@ from local_server import Client, serve, server_env, wait_telemetry
 
 
 def post(client, path, body, headers):
-    with closing(client._conn()) as conn:
-        conn.request("POST", path, json.dumps(body), {**client._headers(), **headers})
-        with conn.getresponse() as reply:
-            data = json.load(reply)
-            if path == "/v1/messages" and reply.status == 409:
-                assert reply.getheader("x-should-retry") == "false" and data["error"]["type"] == "conflict_error"
-            return reply.status, data
+    status, response_headers, raw = client.request_raw("POST", path, json.dumps(body), headers)
+    data = json.loads(raw)
+    if path == "/v1/messages" and status == 409:
+        assert response_headers.get("x-should-retry") == "false" and data["error"]["type"] == "conflict_error"
+    return status, data
 
 
 def queued_pair(client, pool, blocker, first, second):

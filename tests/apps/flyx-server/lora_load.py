@@ -10,46 +10,21 @@ none of the shell's FLYX_* settings).
     lora_load.py FLYX MODEL.gguf PEFT_DIR
 """
 import json
-import os
 from pathlib import Path
 import shutil
 import struct
 import sys
 import tempfile
-import time
-from urllib.error import HTTPError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
 
-from local_server import serve, server_env
+from local_server import Client, serve, server_env, wait_load
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "common"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "common"))
 from check import check, finish  # noqa: E402
 
 
-def call(origin, path, body=None):
-    data = None if body is None else json.dumps(body).encode()
-    req = Request(origin + path, data=data, headers={"Content-Type": "application/json"})
-    try:
-        with urlopen(req, timeout=30) as reply:
-            return reply.status, json.load(reply)
-    except HTTPError as e:
-        return e.code, json.loads(e.read() or b"{}")
-
-
-def settle(origin, seconds=60):
-    deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        _, s = call(origin, "/v1/load")
-        if s.get("state") in ("ready", "failed", "idle", None) and "elapsed_s" not in s:
-            return s
-        time.sleep(0.1)
-    raise RuntimeError("the load did not end")
-
-
-def reply(origin):
-    _, r = call(origin, "/v1/completions", {"prompt": "The cat", "max_tokens": 12, "temperature": 0})
-    return r["choices"][0]["text"]
+def reply(client):
+    return client.greedy_text("The cat", 12)
 
 
 def without_one_tensor(src, dst):
@@ -105,7 +80,8 @@ def main():
         served = {}
 
         def first(origin):
-            _, cached = call(origin, "/v1/hub/cached")
+            client = Client(origin, timeout=30)
+            _, cached = client.get("/v1/hub/cached")
             loras = [m for m in cached.get("models", []) if m.get("kind") == "lora" and m.get("source") != "hub"]
             check(len(loras) == 1 and Path(loras[0]["path"]) == adapter and loras[0]["size"] > 0,
                   "the models directory's adapter is listed, kind lora, by its folder", json.dumps(loras))
@@ -118,16 +94,16 @@ def main():
                   "the cache's adapters are listed by the names that fetch them", json.dumps(hub_loras))
 
             # The Hub's adapters: a file outside the cache has no base to ask for; offline, the Hub is not asked.
-            code, found = call(origin, "/v1/hub/loras?model=" + quote(gguf))
+            code, found = client.get("/v1/hub/loras?model=" + quote(gguf))
             check(code == 200 and found.get("base") is None and found.get("models") == [],
                   "GET /v1/hub/loras: a local file's base is not known", json.dumps(found))
-            code, found = call(origin, "/v1/hub/loras?base=Qwen/Qwen3-0.6B")
+            code, found = client.get("/v1/hub/loras?base=Qwen/Qwen3-0.6B")
             check(code == 502 and "HF_HUB_OFFLINE" in json.dumps(found), "GET /v1/hub/loras offline: 502, not asked",
                   f"{code} {json.dumps(found)}")
-            code, _ = call(origin, "/v1/hub/lora?repo=" + quote("not a repo"))
+            code, _ = client.get("/v1/hub/lora?repo=" + quote("not a repo"))
             check(code == 400, "GET /v1/hub/lora: a name that is not a repository is refused (400)", str(code))
             # A repository's adapters as the listing reads them (config and safetensors header): what the load does.
-            code, listed = call(origin, "/v1/hub/lora?repo=acme/tiny-loras")
+            code, listed = client.get("/v1/hub/lora?repo=acme/tiny-loras")
             why = {a["folder"]: a["why"] for a in listed.get("adapters", [])}
             check(code == 200 and why.get("whole", "") is None, "GET /v1/hub/lora: the whole adapter loads (why null)",
                   json.dumps(listed)[:600])
@@ -135,32 +111,27 @@ def main():
                   "GET /v1/hub/lora: a linear's lora_A alone is not loadable, for the load's reason",
                   json.dumps(listed)[:600])
 
-            code, _ = call(origin, "/v1/load", {"model": gguf, "lora": 5})
+            code, _ = client.post("/v1/load", {"model": gguf, "lora": 5})
             check(code == 400, "\"lora\": 5 is refused (400)", str(code))
 
-            code, _ = call(origin, "/v1/load", {"model": gguf, "speculative": False})
-            st = settle(origin)
-            check(code == 202 and st["state"] == "ready" and st["loaded"]["lora"] is None,
+            st = client.load(gguf, speculative=False)
+            check(st["state"] == "ready" and st["loaded"]["lora"] is None,
                   "the model alone loads; GET /v1/load says no adapter", json.dumps(st)[:300])
-            plain = reply(origin)
+            plain = reply(client)
 
-            code, _ = call(origin, "/v1/load", {"model": gguf, "lora": str(adapter), "speculative": False})
-            st = settle(origin)
-            check(code == 202 and st["state"] == "ready" and st["loaded"]["lora"] == str(adapter),
+            st = client.load(gguf, lora=str(adapter), speculative=False)
+            check(st["state"] == "ready" and st["loaded"]["lora"] == str(adapter),
                   "the model with the adapter loads; GET /v1/load names it", json.dumps(st)[:300])
-            adapted = reply(origin)
+            adapted = reply(client)
             check(adapted != plain, "the adapter changes what the model says", f"{plain!r} vs {adapted!r}")
 
             # A file of the adapter's folder names the folder.
-            code, _ = call(origin, "/v1/load", {"model": gguf, "lora": str(adapter / "adapter_config.json"),
-                                                "speculative": False})
-            st = settle(origin)
-            check(st["state"] == "ready" and reply(origin) == adapted,
+            st = client.load(gguf, lora=str(adapter / "adapter_config.json"), speculative=False)
+            check(st["state"] == "ready" and reply(client) == adapted,
                   "a file of the adapter's folder loads the folder's adapter", json.dumps(st)[:300])
             # The cache's whole adapter by its Hub name: the folder's own.
-            code, _ = call(origin, "/v1/load", {"model": gguf, "lora": "acme/tiny-loras:whole", "speculative": False})
-            st = settle(origin)
-            check(st["state"] == "ready" and reply(origin) == adapted,
+            st = client.load(gguf, lora="acme/tiny-loras:whole", speculative=False)
+            check(st["state"] == "ready" and reply(client) == adapted,
                   "a cached adapter loads by its Hub name (org/name:FOLDER)", json.dumps(st)[:300])
 
             # A name that cannot be fetched fails before the model served goes: it keeps serving.  An adapter that
@@ -169,15 +140,13 @@ def main():
                                            ("a DoRA adapter", str(dora), "failed", "DoRA"),
                                            ("a linear's lora_A alone", "acme/tiny-loras:one_sided", "failed",
                                             f"{alone} has lora_A alone")):
-                code, _ = call(origin, "/v1/load", {"model": gguf, "lora": lora, "speculative": False})
-                st = settle(origin)
+                st = client.load(gguf, lora=lora, speculative=False)
                 check(st["state"] == state and why in (st.get("error") or ""),
                       f"{what} is refused with its reason ({state})", json.dumps(st)[:400])
 
-            code, _ = call(origin, "/v1/load", {"model": gguf, "lora": str(adapter), "speculative": False})
-            st = settle(origin)
+            st = client.load(gguf, lora=str(adapter), speculative=False)
             check(st["state"] == "ready" and st["loaded"]["lora"] == str(adapter), "after a refusal, the adapter loads")
-            _, health = call(origin, "/health")
+            _, health = client.get("/health")
             served.update(name=health.get("model"), plain=plain, adapted=adapted)
 
         serve(exe, tmp, env, on_ready=first, options=["--models-dir", str(models)], expect_name=None)
@@ -185,12 +154,12 @@ def main():
         check(saved["last"].get("lora") == str(adapter), "serve.json remembers the adapter", json.dumps(saved)[:300])
 
         def again(origin):
-            st = settle(origin)
-            check(st["state"] == "ready" and st["loaded"]["lora"] == str(adapter) and reply(origin) == served["adapted"],
+            client = Client(origin, timeout=30)
+            st = wait_load(client, 60)
+            check(st["state"] == "ready" and st["loaded"]["lora"] == str(adapter) and reply(client) == served["adapted"],
                   "the next start loads the model with its adapter again", json.dumps(st)[:300])
-            call(origin, "/v1/load", {"model": gguf, "lora": None, "speculative": False})
-            st = settle(origin)
-            check(st["state"] == "ready" and st["loaded"]["lora"] is None and reply(origin) == served["plain"],
+            st = client.load(gguf, lora=None, speculative=False)
+            check(st["state"] == "ready" and st["loaded"]["lora"] is None and reply(client) == served["plain"],
                   "\"lora\": null loads the model alone")
 
         serve(exe, tmp, env, on_ready=again, expect_name=served["name"])

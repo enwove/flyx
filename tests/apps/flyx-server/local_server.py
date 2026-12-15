@@ -9,6 +9,7 @@ test's server takes none of that from the shell that started the test: what is t
 """
 from __future__ import annotations
 
+from contextlib import closing
 import http.client
 import json
 import os
@@ -116,13 +117,14 @@ def serve(exe, cwd, env, model=(), on_ready=None, *, ctx=128, options=(), expect
 class Client:
     """Requests to a server at `url` (with `key` as its bearer token, when there is one)."""
 
-    def __init__(self, url: str, key: str | None):
+    def __init__(self, url: str, key: str | None = None, *, timeout=600):
         u = urllib.parse.urlparse(url)
         self.host, self.port = u.hostname, u.port or 80
         self.key = key
+        self.timeout = timeout
 
     def _conn(self):
-        return http.client.HTTPConnection(self.host, self.port, timeout=600)
+        return http.client.HTTPConnection(self.host, self.port, timeout=self.timeout)
 
     def _headers(self):
         h = {"Content-Type": "application/json"}
@@ -130,30 +132,38 @@ class Client:
             h["Authorization"] = "Bearer " + self.key
         return h
 
+    def request_raw(self, method, path, body=None, headers=None):
+        with closing(self._conn()) as conn:
+            conn.request(method, path, body, {**self._headers(), **(headers or {})})
+            with conn.getresponse() as reply:
+                return reply.status, reply.headers, reply.read()
+
     def get_raw(self, path, headers=None):
-        c = self._conn()
-        try:
-            c.request("GET", path, headers={**self._headers(), **(headers or {})})
-            r = c.getresponse()
-            return r.status, r.headers, r.read()
-        finally:
-            c.close()
+        return self.request_raw("GET", path, headers=headers)
 
     def get(self, path):
         status, _, data = self.get_raw(path)
         return status, json.loads(data or b"null")
 
     def post(self, path, body, headers=None):
-        c = self._conn()
-        c.request("POST", path, body=json.dumps(body), headers={**self._headers(), **(headers or {})})
-        r = c.getresponse()
-        return r.status, json.loads(r.read() or b"null")
+        status, _, data = self.request_raw("POST", path, json.dumps(body), headers)
+        return status, json.loads(data or b"null")
 
     def delete(self, path):
-        c = self._conn()
-        c.request("DELETE", path, headers=self._headers())
-        r = c.getresponse()
-        return r.status, json.loads(r.read() or b"null")
+        status, _, data = self.request_raw("DELETE", path)
+        return status, json.loads(data or b"null")
+
+    def load(self, model, **options):
+        status, data = self.post("/v1/load", {"model": model, **options})
+        if status != 202:
+            raise RuntimeError(f"load was not accepted ({status}): {data}")
+        return wait_load(self, 60)
+
+    def greedy_text(self, prompt, max_tokens):
+        status, data = self.post("/v1/completions", {"prompt": prompt, "max_tokens": max_tokens, "temperature": 0})
+        if status != 200:
+            raise RuntimeError(f"completions failed ({status}): {data}")
+        return data["choices"][0]["text"]
 
     def stream(self, path, body, stop_after=None):
         """Yields (event_name, data) of an SSE response; stop_after closes the connection early."""
@@ -193,11 +203,12 @@ def wait_telemetry(cl, predicate, seconds):
 
 def wait_load(cl: Client, timeout_s: float) -> dict:
     """GET /v1/load until no fetch or load is under way, at most timeout_s."""
-    deadline = time.time() + timeout_s
-    s = {}
-    while time.time() < deadline:
-        st, s = cl.get("/v1/load")
-        if st == 200 and s.get("state") not in ("fetching", "loading"):
-            return s
-        time.sleep(1)
-    return s
+    deadline = time.monotonic() + timeout_s
+    while True:
+        status, state = cl.get("/v1/load")
+        # The server can report ready or failed before its load worker clears the busy flag.
+        if status == 200 and state.get("state") not in ("fetching", "loading") and "elapsed_s" not in state:
+            return state
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"load did not finish ({status}): {state}")
+        time.sleep(0.1)
