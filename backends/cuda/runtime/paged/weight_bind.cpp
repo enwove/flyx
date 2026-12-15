@@ -241,7 +241,6 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
 
     for (auto& el : st.expert_layers) {
       std::vector<int> retier_idxs;
-      size_t layer_need_bytes = 0;
       for (int gi = 0; gi < int(el.groups.size()); ++gi) {
         const auto& ge = el.groups[size_t(gi)];
         const auto& rec = tbl.get(ge.tid);
@@ -256,22 +255,35 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
                                    " has no host copy and cannot re-tier to pinned host");
           }
           retier_idxs.push_back(gi);
-          layer_need_bytes += vmm::round_up(ge.slab_bytes, size_t(256));
         }
       }
       if (retier_idxs.empty()) continue;
 
-      check_pinned_room(m, rt, vmm::round_up(layer_need_bytes, st.host_granule));
+      // Promote decode host_read expert_groups back to pinned only while live pinned headroom allows; any
+      // remaining pageable groups run bit-exact via `stage_pageable_decode_experts`, and `fill_live_host_tier`
+      // reconciles their actual tier back to `PlanAllocator`.
+      bool any_promoted = false;
       for (int gi : retier_idxs) {
         auto& ge = el.groups[size_t(gi)];
-        rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
-        tbl.retier_host_backing(ge.tid, HostTier::pinned);
+        const size_t cur_span_free = tbl.pinned_span_free_bytes();
+        const size_t net_one = ge.slab_bytes > cur_span_free ? (ge.slab_bytes - cur_span_free) : 0;
+        const size_t need_gran = vmm::round_up(net_one, st.host_granule);
+        try {
+          if (need_gran > 0) check_pinned_room(m, rt, need_gran);
+          rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
+          tbl.retier_host_backing(ge.tid, HostTier::pinned);
+        } catch (const OutOfHostMemory&) {
+          (void)cudaGetLastError();
+          break;
+        }
         const auto& rec = tbl.get(ge.tid);
         ge.host_ptr = rec.host_ptr();
         ge.gpu_accessible = rec.is_host_gpu_accessible();
         st.last_retier_bytes += ge.slab_bytes;
         ++st.last_retier_moves;
+        any_promoted = true;
       }
+      if (!any_promoted) continue;
 
       std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
       for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;

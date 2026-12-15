@@ -1926,9 +1926,14 @@ void PhaseSwitch::issue_post_commit_copies() {
         (tight_pin_cap < std::numeric_limits<size_t>::max())
             ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)
             : host_pool_cap_after_stage;
-    const size_t prewarm_target = std::min(desired_pool, host_pool_cap_after_stage);
+    const size_t eff_prewarm_cap = std::min(host_pool_cap_after_stage, tight_pool_cap);
+    const size_t prewarm_target = std::min(desired_pool, eff_prewarm_cap);
     if (prewarm_target > rt_.host_pool_.created_bytes()) {
-      rt_.host_pool_.prewarm(prewarm_target, &rt_.load_vmm_stats_);
+      try {
+        rt_.host_pool_.prewarm(prewarm_target, &rt_.load_vmm_stats_);
+      } catch (const OutOfHostMemory&) {
+        (void)cudaGetLastError();
+      }
     } else if (tight_pool_cap < std::numeric_limits<size_t>::max() && rt_.host_pool_.created_bytes() > tight_pool_cap) {
       const size_t lent = rt_.active_host_lent_bytes();
       const size_t keep_idle = tight_pool_cap > lent ? (tight_pool_cap - lent) : 0;
@@ -1984,10 +1989,17 @@ void PhaseSwitch::issue_post_commit_copies() {
     if (plan_.phase == 0u) {
       const auto t_swb0 = vmm::Clock::now();
       for (const auto& [tid, max_end] : tp_.non_pers_max_wb) rt_.table_.set_host_scratch_hint(tid, max_end);
-      if (tp_.non_pers_host_peak > 0 && live_weight_pinned + tp_.pers_host_total < host_pool_cap_after_stage) {
+      const size_t scratch_cap = std::min(host_pool_cap_after_stage, tight_pool_cap);
+      if (tp_.non_pers_host_peak > 0 && live_weight_pinned + tp_.pers_host_total < scratch_cap) {
         const size_t scratch_target =
-            std::min(tp_.non_pers_host_peak, host_pool_cap_after_stage - (live_weight_pinned + tp_.pers_host_total));
-        if (scratch_target > 0) rt_.table_.prewarm_transient_pinned_scratch(scratch_target, nullptr);
+            std::min(tp_.non_pers_host_peak, scratch_cap - (live_weight_pinned + tp_.pers_host_total));
+        if (scratch_target > 0) {
+          try {
+            rt_.table_.prewarm_transient_pinned_scratch(scratch_target, nullptr);
+          } catch (const OutOfHostMemory&) {
+            (void)cudaGetLastError();
+          }
+        }
       }
       for (const auto& [tid, ranges] : tp_.pers_wb_ranges) {
         const auto& prec = rt_.table_.get(tid);
