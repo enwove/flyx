@@ -702,6 +702,10 @@ class Engine {
   ShapeSessionLocks acquire_shape_session_locks(bool wait);
 
  private:
+  struct LoadResources;
+  bool read_hand_plan(std::string* err);
+  bool build_load_resources(int context, const flyx_seq_layout* layout, const char* phase,
+                            LoadResources& out, std::string* err);
   // A forced shape's move that could not be undone: the residency split is torn (residency_isolated).
   void isolate_plan_residency(std::string reason);
   // The sessions' room after the shared workspace changed with the prefill passes (set_pass_rows): the room at load

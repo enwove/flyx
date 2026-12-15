@@ -2383,89 +2383,85 @@ bool Engine::refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string
   return false;
 }
 
-bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const flyx_seq_layout* layout) {
-  if (!opt_.resource_plan_file.empty() && !hand_plan_) {
-    plan::HandPlan hand_plan;
-    std::string why;
-    if (!plan::load_hand_plan_file(opt_.resource_plan_file, &hand_plan, &why)) {
-      resource_plan_error_ = why;
-      if (err) *err = why;
-      return false;
-    }
-    hand_plan_ = std::move(hand_plan);
+bool Engine::read_hand_plan(std::string* err) {
+  if (opt_.resource_plan_file.empty()) return true;
+  plan::HandPlan hand_plan;
+  if (!plan::load_hand_plan_file(opt_.resource_plan_file, &hand_plan, &resource_plan_error_)) {
+    if (err) *err = resource_plan_error_;
+    return false;
   }
+  hand_plan_ = std::move(hand_plan);
+  return true;
+}
+
+struct Engine::LoadResources {
+  interfaces::ManifestRequest primary;
+  exec::LoadManifests shapes;
+  std::unordered_map<uint64_t, uint64_t> max_obj_bytes;
+  uint64_t max_ws_bytes = 0;
+
+  void absorb(const interfaces::ResourceManifest& m) {
+    for (const auto& o : m.objects) {
+      const uint64_t key = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      auto& slot = max_obj_bytes[key];
+      slot = std::max(slot, o.bytes);
+    }
+    for (const auto& step : m.steps) max_ws_bytes = std::max(max_ws_bytes, step.workspace_bytes());
+  }
+};
+
+// Reservation and publication need the same shapes, each sized from the layout current at that phase.
+bool Engine::build_load_resources(int context, const flyx_seq_layout* layout, const char* phase,
+                                  LoadResources& out, std::string* err) {
+  auto refuse = [&](const std::string& why) {
+    resource_plan_error_ = why;
+    log::warn("flyx: %s refused: %s", phase, why.c_str());
+    if (err) *err = std::string(phase) + ": " + why;
+    return false;
+  };
+  if (std::string why; !refresh_load_kv_geometry(layout, &why)) return refuse(why);
+
+  auto& req = out.primary;
+  req.kv_geometry = load_kv_geometry_.get();
+  const auto* geometry = req.kv_geometry.get();
+  const int capacity_rows = load_capacity_round_rows(geometry);
+  // A hosted QSA ring bounds a single pass, never the context.
+  const int width = prefill_pass_rows_cap(std::min(std::max(context, 1), backend_max_prefill_rows()), geometry);
+  req.rows = req.pass_rows = width;
+  req.context = std::max(context, width);
+  req.speculation = drafter_ != "none" && model_->drafters() > 0;
+  req.kv_fp8 = opt_.kv == FLYX_KV_FP8;
+  req.kv_draft = uses_kv_indexer();
+  req.expert_group = default_expert_group_size();
+
+  auto& shapes = out.shapes;
+  shapes = exec::build_load_manifests(
+      req, /*tree_route=*/unified_manifest_load_ && model_->model_tree() != nullptr,
+      width > 8192 ? 8192 : 0, capacity_rows,
+      [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); });
+  if (!shapes.error.empty()) return refuse(shapes.error);
+  if (!shapes.stated) return true;
+  if (opt_.verbose && !shapes.lbl_refusal.empty())
+    log::info("flyx: %s without the layer-by-layer prefill: %s", phase, shapes.lbl_refusal.c_str());
+  if (opt_.verbose && !shapes.capacity_refusal.empty())
+    log::info("flyx: %s takes the 1-row decode round (%d rows refused: %s)", phase, capacity_rows,
+              shapes.capacity_refusal.c_str());
+  out.absorb(shapes.prefill);
+  out.absorb(shapes.lbl);
+  out.absorb(shapes.decode);
+  return true;
+}
+
+bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const flyx_seq_layout* layout) {
+  if (!hand_plan_ && !read_hand_plan(err)) return false;
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
   if (bm_ == resource_plan_bm_ && active_resource_phase_ >= 0) return true;
 
-  // Every manifest below is sized from the primary session's K/V geometry on the unified manifest load: a geometry
-  // the backend cannot give fails the reservation, never one reserved from the static sizing instead.
-  if (std::string why; !refresh_load_kv_geometry(layout, &why)) {
-    resource_plan_error_ = why;
-    log::warn("flyx: load VA reservation refused: %s", resource_plan_error_.c_str());
-    if (err) *err = std::string("load VA reservation: ") + resource_plan_error_;
-    return false;
-  }
-  const std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = load_kv_geometry_.get();
-  const int capacity_rows = load_capacity_round_rows(kv_geometry.get());
-
-  const int eff_ctx = ctx_override > 0 ? ctx_override : opt_.max_ctx;
-  // One pass's width only: a hosted QSA cache's ring (rows_cap) bounds it, the context below does not shrink.
-  const int max_prefill =
-      prefill_pass_rows_cap(std::min(std::max(eff_ctx, 1), backend_max_prefill_rows()), kv_geometry.get());
-  const bool spec = (drafter_ != "none" && model_->drafters() > 0);
-  const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  const bool kv_draft = uses_kv_indexer();
-
-  interfaces::ManifestRequest primary_req;
-  primary_req.phase = interfaces::ManifestPhase::prefill;
-  primary_req.order = interfaces::ManifestOrder::pass_by_pass;
-  primary_req.rows = max_prefill;
-  primary_req.pass_rows = max_prefill;
-  primary_req.sub_rows = 0;
-  primary_req.context = std::max<int64_t>(eff_ctx, max_prefill);
-  primary_req.speculation = spec;
-  primary_req.kv_fp8 = kv_fp8;
-  primary_req.kv_draft = kv_draft;
-  primary_req.expert_group = default_expert_group_size();
-  primary_req.kv_geometry = kv_geometry;
-
-  // The tree route (the manifest build_adjusted_manifest takes) of the unified manifest load must state the prefill
-  // pass and the decode round; an empty or refused one fails the load with the model's reason instead of reserving
-  // nothing.  Any other load reserves nothing where the model states nothing, as before.
-  exec::LoadManifests shapes = exec::build_load_manifests(
-      primary_req, /*tree_route=*/unified_manifest_load_ && model_->model_tree() != nullptr,
-      max_prefill > 8192 ? 8192 : 0, capacity_rows,
-      [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); });
-  if (!shapes.error.empty()) {
-    resource_plan_error_ = shapes.error;
-    log::warn("flyx: load VA reservation refused: %s", resource_plan_error_.c_str());
-    if (err) *err = std::string("load VA reservation: ") + resource_plan_error_;
-    return false;
-  }
-  if (!shapes.stated) return true;
-  if (opt_.verbose && !shapes.lbl_refusal.empty())
-    log::info("flyx: load VA reservation without the layer-by-layer prefill: %s", shapes.lbl_refusal.c_str());
-  if (opt_.verbose && !shapes.capacity_refusal.empty())
-    log::info("flyx: load VA reservation takes the 1-row decode round (%d rows refused: %s)", capacity_rows,
-              shapes.capacity_refusal.c_str());
-  const interfaces::ResourceManifest& manifest = shapes.prefill;
-
-  std::unordered_map<uint64_t, uint64_t> max_obj_bytes;
-  uint64_t max_ws_bytes = 0;
-  auto absorb = [&](const interfaces::ResourceManifest& m) {
-    for (const auto& o : m.objects) {
-      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-      uint64_t& slot = max_obj_bytes[k];
-      if (o.bytes > slot) slot = o.bytes;
-    }
-    for (const auto& st : m.steps) {
-      const uint64_t ws = st.workspace_bytes();
-      if (ws > max_ws_bytes) max_ws_bytes = ws;
-    }
-  };
-  absorb(manifest);
-  absorb(shapes.lbl);
-  absorb(shapes.decode);
+  LoadResources resources;
+  const int context = ctx_override > 0 ? ctx_override : opt_.max_ctx;
+  if (!build_load_resources(context, layout, "load VA reservation", resources, err)) return false;
+  if (!resources.shapes.stated) return true;
+  const auto& manifest = resources.shapes.prefill;
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
@@ -2478,8 +2474,8 @@ bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const
     return false;
   }
 
-  plan::FlatResourcePlan flat =
-      plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &floor_wp);
+  plan::FlatResourcePlan flat = plan::flatten_resource_plan(
+      manifest, wr, resources.primary, resources.max_ws_bytes, &resources.max_obj_bytes, &floor_wp);
   flyx_res_layout res_layout = flat.make_layout();
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
@@ -2549,69 +2545,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   session_pinned_keys_.clear();
   decode_off_gpu_keys_.clear();
 
-  // If the caller supplied a hand-written plan file, parse it first (even before checking backend hook).
-  if (!opt_.resource_plan_file.empty()) {
-    plan::HandPlan hand_plan;
-    std::string why;
-    if (!plan::load_hand_plan_file(opt_.resource_plan_file, &hand_plan, &why)) {
-      resource_plan_error_ = why;
-      if (err) *err = why;
-      return false;
-    }
-    hand_plan_ = std::move(hand_plan);
-  }
-
+  if (!read_hand_plan(err)) return false;
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
 
-  // Compute componentwise max object bytes and max workspace bytes across the candidate planner shape grid
-  // (pass-by-pass at max prefill rows, layer-by-layer sub-batched, and decode round) so fixed VA reservations cover
-  // the largest shape the planner can pick (F-07, F-14: uses backend_max_prefill_rows(), never hardcoded 16384).
-  const bool spec = (drafter_ != "none" && model_->drafters() > 0);
-  const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  const bool kv_draft = uses_kv_indexer();
-
-  // The primary session's K/V geometry on the layout the load settled (budget_.layout, the sessions' own), asked
-  // again where it changed since phase 3: every manifest published below, and every request the planners later build
-  // without a geometry of their own (build_adjusted_manifest), is sized from it.  Unified manifest load only.
-  if (std::string why; !refresh_load_kv_geometry(&budget_.layout, &why)) {
-    resource_plan_error_ = why;
-    log::warn("flyx: load resource manifest refused: %s", resource_plan_error_.c_str());
-    if (err) *err = std::string("load resource manifest: ") + resource_plan_error_;
-    return false;
-  }
-  const std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = load_kv_geometry_.get();
-  const int capacity_rows = load_capacity_round_rows(kv_geometry.get());
-  // One pass's width only, from the geometry just asked: a hosted QSA cache's ring (rows_cap) bounds it, the
-  // context below does not shrink.
-  const int max_prefill =
-      prefill_pass_rows_cap(std::min(std::max(opt_.max_ctx, 1), backend_max_prefill_rows()), kv_geometry.get());
-
-  interfaces::ManifestRequest primary_req;
-  primary_req.phase = interfaces::ManifestPhase::prefill;
-  primary_req.order = interfaces::ManifestOrder::pass_by_pass;
-  primary_req.rows = max_prefill;
-  primary_req.pass_rows = max_prefill;
-  primary_req.sub_rows = 0;
-  primary_req.context = std::max<int64_t>(opt_.max_ctx, max_prefill);
-  primary_req.speculation = spec;
-  primary_req.kv_fp8 = kv_fp8;
-  primary_req.kv_draft = kv_draft;
-  primary_req.expert_group = default_expert_group_size();
-  primary_req.kv_geometry = kv_geometry;
-
-  // The unified manifest load's tree route must state the prefill pass and the decode round
-  // (exec::build_load_manifests): an empty or refused one fails the load with the model's reason; the layer-by-layer
-  // shape is optional.  Any other load publishes nothing where the model states nothing, as before.
-  exec::LoadManifests shapes = exec::build_load_manifests(
-      primary_req, /*tree_route=*/unified_manifest_load_ && model_->model_tree() != nullptr,
-      max_prefill > 8192 ? 8192 : 0, capacity_rows,
-      [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); });
-  if (!shapes.error.empty()) {
-    resource_plan_error_ = shapes.error;
-    log::warn("flyx: load resource manifest refused: %s", resource_plan_error_.c_str());
-    if (err) *err = std::string("load resource manifest: ") + resource_plan_error_;
-    return false;
-  }
+  LoadResources resources;
+  if (!build_load_resources(opt_.max_ctx, &budget_.layout, "load resource manifest", resources, err)) return false;
+  const auto& shapes = resources.shapes;
   if (!shapes.stated) {
     if (hand_plan_) {
       const std::string why = "hand plan file specified, but this model does not expose a resource manifest";
@@ -2621,12 +2560,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     return true;
   }
-  if (opt_.verbose && !shapes.lbl_refusal.empty())
-    log::info("flyx: load resource manifest without the layer-by-layer prefill: %s", shapes.lbl_refusal.c_str());
-  if (opt_.verbose && !shapes.capacity_refusal.empty())
-    log::info("flyx: load decode residency from the 1-row round (%d rows refused: %s)", capacity_rows,
-              shapes.capacity_refusal.c_str());
-  const interfaces::ResourceManifest& manifest = shapes.prefill;
+  const auto& primary_req = resources.primary;
+  const auto& kv_geometry = primary_req.kv_geometry;
+  const auto& manifest = shapes.prefill;
+  const auto& dec_manifest = shapes.decode;
 
   expert_heat_.clear();
   phys_to_first_visit_.clear();
@@ -2674,26 +2611,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       log::info("flyx: expert heat seeded from this machine's decode expert profile in %d of %zu layers", applied,
                 phys_expert_count_.size());
   }
-
-  std::unordered_map<uint64_t, uint64_t> max_obj_bytes;
-  uint64_t max_ws_bytes = 0;
-  auto absorb = [&](const interfaces::ResourceManifest& m) {
-    for (const auto& o : m.objects) {
-      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-      uint64_t& slot = max_obj_bytes[k];
-      if (o.bytes > slot) slot = o.bytes;
-    }
-    for (const auto& st : m.steps) {
-      const uint64_t ws = st.workspace_bytes();
-      if (ws > max_ws_bytes) max_ws_bytes = ws;
-    }
-  };
-  absorb(manifest);
-
-  // Also absorb layer-by-layer sub-batched prefill, plan-file shape (if any), and decode round shapes.
-  absorb(shapes.lbl);
-  const interfaces::ResourceManifest& dec_manifest = shapes.decode;
-  absorb(dec_manifest);
 
   // Query default decode residency once before validating any hand plan:
   // 1. Any weight kept Keep::resident across both the prefill plan and default decode never leaves the GPU
@@ -2768,7 +2685,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   if (hand_plan_) {
     const interfaces::ResourceManifest check_m =
         build_adjusted_manifest(plan::hand_plan_request(*hand_plan_, primary_req));
-    absorb(check_m);
+    resources.absorb(check_m);
     if (!exec::manifest_stated(check_m)) {
       const std::string why =
           check_m.refusal.empty() ? "hand plan file specified, but this model does not expose a resource manifest"
@@ -2874,7 +2791,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   const bool can_seed_rounds = calibrate_after_pack && unified_manifest_load_ && !has_restarting_drafter &&
                                hardware_speeds_.valid() && step_work_model_ && step_work_model_->valid();
 
-  plan::LoadPlacementInput load{manifest, max_obj_bytes, decode_off_gpu_keys_, session_pinned_keys_,
+  plan::LoadPlacementInput load{manifest, resources.max_obj_bytes, decode_off_gpu_keys_, session_pinned_keys_,
                                 expert_heat_, phys_expert_count_};
   load.options.vmm = resource_vmm_cost_;
   load.full_device_kv = budget_.layout.device_positions >= budget_.layout.max_ctx;
@@ -2898,7 +2815,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
               placement.spilled, double(placement.walk.held_peak_bytes) / (1ull << 20),
               double(placement.walk.host_peak_bytes) / (1ull << 20));
   plan::FlatResourcePlan flat = plan::flatten_resource_plan(
-      manifest, placement.walk, primary_req, max_ws_bytes, &max_obj_bytes, &placement.plan, nullptr,
+      manifest, placement.walk, primary_req, resources.max_ws_bytes, &resources.max_obj_bytes, &placement.plan, nullptr,
       &placement.pool_layout);
   flyx_res_layout layout = flat.make_layout();
   plan::set_load_reservation(layout, hand_plan_ ? &hand_reservation : nullptr, pre_decode_held_peak);
