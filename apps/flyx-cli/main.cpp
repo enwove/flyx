@@ -59,11 +59,6 @@ using namespace flyx;
 namespace flyx::server {
 int run(int argc, char** argv);  // apps/flyx-server/main.cpp: argv[1] the model
 }
-#ifdef FLYX_STANDALONE_EXE
-namespace flyx::apps {
-void register_builtin_backends();  // apps/flyx-cli/builtin_backends.cpp
-}
-#endif
 
 namespace {
 
@@ -1208,25 +1203,7 @@ bool called_as(const char* argv0, std::string_view name) {
 
 }  // namespace
 
-int run_command(int argc, char** argv);
-
-// Nothing a command throws ends the process without a word: a model file or a request no check foresaw is an error
-// with its reason and status 1, not an abort.
-int main(int argc, char** argv) {
-  try {
-    return run_command(argc, argv);
-  } catch (const std::exception& e) {
-    std::fprintf(stderr, "error: %s\n", e.what());
-  } catch (...) {
-    std::fprintf(stderr, "error: an unexpected failure\n");
-  }
-  return 1;
-}
-
 int run_command(int argc, char** argv) {
-#ifdef FLYX_STANDALONE_EXE
-  flyx::apps::register_builtin_backends();
-#endif
   flyx::os::raw_utf8_stdio();
   std::vector<std::string> args = flyx::os::utf8_arguments(argc, argv);  // Windows: from UTF-16, not the code page
   std::vector<char*> utf8_argv;

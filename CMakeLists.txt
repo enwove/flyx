@@ -303,7 +303,8 @@ add_custom_command(OUTPUT ${FLYX_DASHBOARD_CPP}
                    DEPENDS ${FLYX_DASHBOARD_DEPS} ${CMAKE_BINARY_DIR}/generated/dashboard_files.txt
                            ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
                    COMMENT "Building the dashboard in" VERBATIM)
-set(FLYX_CLI_SOURCES
+# Both executables share the commands, server and dashboard. Only the entry point registers built-in backends.
+add_library(flyx_cli_objects OBJECT
     apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp apps/flyx-cli/shape_flags.cpp
     apps/flyx-server/main.cpp apps/flyx-server/http_util.cpp apps/flyx-server/openai_chat.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
@@ -313,18 +314,18 @@ set(FLYX_CLI_SOURCES
     apps/flyx-server/hub_search.cpp
     ${FLYX_DASHBOARD_CPP}
     apps/common/sampling_defaults.cpp apps/common/engine_flags.cpp apps/common/numbers.cpp apps/common/model_source.cpp)
-set(FLYX_CLI_LIBRARIES flyx_core Threads::Threads)
+target_link_libraries(flyx_cli_objects PUBLIC flyx_core Threads::Threads)
 if(WIN32)
-  list(APPEND FLYX_CLI_SOURCES apps/flyx-cli/flyx.rc)
-  list(APPEND FLYX_CLI_LIBRARIES iphlpapi)
+  target_sources(flyx_cli_objects PRIVATE apps/flyx-cli/flyx.rc)
+  target_link_libraries(flyx_cli_objects PUBLIC iphlpapi)
 endif()
-add_executable(flyx-cli ${FLYX_CLI_SOURCES})
-target_compile_definitions(flyx-cli PRIVATE FLYX_VERSION="${PROJECT_VERSION}"
-                           FLYX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
-                           FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
-                           FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
+target_compile_definitions(flyx_cli_objects PRIVATE FLYX_VERSION="${PROJECT_VERSION}"
+                                   FLYX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+                                   FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+                                   FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 set_source_files_properties(${FLYX_DASHBOARD_CPP} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-target_link_libraries(flyx-cli PRIVATE ${FLYX_CLI_LIBRARIES})
+add_executable(flyx-cli apps/flyx-cli/entry.cpp)
+target_link_libraries(flyx-cli PRIVATE flyx_cli_objects)
 set_target_properties(flyx-cli PROPERTIES OUTPUT_NAME flyx)
 flyx_program(flyx-cli)
 if(NOT WIN32)  # Windows: flyx serve (a link there needs the right to make one)
@@ -339,7 +340,7 @@ set(FLYX_PCH_JSON ${CMAKE_SOURCE_DIR}/third_party/nlohmann/json.hpp)
 set(FLYX_PCH_HTTP ${CMAKE_SOURCE_DIR}/third_party/httplib/httplib.h)
 target_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
 target_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
-target_precompile_headers(flyx-cli PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
+target_precompile_headers(flyx_cli_objects PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
 
 # ---- backends: one loadable module each ---------------------------------------------
 add_library(flyx-cpu_ref MODULE backends/cpu_ref/cpu_ref.cpp)
@@ -376,17 +377,13 @@ if(FLYX_STANDALONE_EXE)
   target_compile_definitions(flyx_cpu_ref_static PRIVATE FLYX_STATIC_BACKEND)
   target_include_directories(flyx_cpu_ref_static PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                              ${CMAKE_SOURCE_DIR}/third_party)
-  add_executable(flyx-standalone ${FLYX_CLI_SOURCES} apps/flyx-cli/builtin_backends.cpp)
-  target_compile_definitions(flyx-standalone PRIVATE FLYX_STANDALONE_EXE=1 FLYX_VERSION="${PROJECT_VERSION}"
-                             FLYX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
-                             FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
-                             FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
-  target_link_libraries(flyx-standalone PRIVATE ${FLYX_CLI_LIBRARIES} flyx_cpu_ref_static)
+  add_executable(flyx-standalone apps/flyx-cli/entry.cpp)
+  target_compile_definitions(flyx-standalone PRIVATE FLYX_STANDALONE_EXE=1)
+  target_link_libraries(flyx-standalone PRIVATE flyx_cli_objects flyx_cpu_ref_static)
   if(TARGET flyx_cuda_static)
     target_compile_definitions(flyx-standalone PRIVATE FLYX_HAVE_BUILTIN_CUDA=1)
     target_link_libraries(flyx-standalone PRIVATE flyx_cuda_static)
   endif()
-  target_precompile_headers(flyx-standalone PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
   flyx_program(flyx-standalone)
 endif()
 
