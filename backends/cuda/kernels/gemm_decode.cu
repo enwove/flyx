@@ -189,6 +189,26 @@ __device__ __forceinline__ void part_frags(const uint4& a, const uint4& b, int j
   f[3] = j ? b.w : b.y;
 }
 
+// Add the K chunks in order. Scaled formats apply the output row scale just once, after the reduction.
+template <int CH, int NT, class Cols>
+__device__ __forceinline__ void skinny_store(const float red[][NT][32][4], int n_base, int row0, int N,
+                                             int rows, float* y, int ldy, int accumulate, const float* RS,
+                                             Cols cols) {
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
+    const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
+    float v = 0.f;
+#pragma unroll
+    for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
+    const int r = row0 + (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
+    if (r < rows && col < N) {
+      if (RS) v *= RS[col];
+      float* dst = y + size_t(r) * ldy + cols(col);
+      *dst = accumulate ? *dst + v : v;
+    }
+  }
+}
+
 // The body of k_gemm_skinny for any weight storage: load(i, k) returns the
 // lane's 8 bf16 weights (as 4 bf16x2 words) of row n_base + 8 i + g at
 // k + 8t .. k + 8t + 7.  Two storages that load the same bf16 values give the
@@ -196,7 +216,8 @@ __device__ __forceinline__ void part_frags(const uint4& a, const uint4& b, int j
 // y's column cols(c); a column's sum depends only on its own weights.
 template <int NT, bool R16, int WARPS, int UNROLL, class Load, class Cols = SkinnySameColumn>
 __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, float* y, int ldy, int rows,
-                                            int accumulate, Load load, int n_base, Cols cols = {}) {
+                                            int accumulate, Load load, int n_base, Cols cols = {},
+                                            const float* RS = nullptr) {
   static_assert(kSkinnyChunks % WARPS == 0, "warps must divide the chunks");
   constexpr int CPW = kSkinnyChunks / WARPS;
   __shared__ float red[kSkinnyChunks][NT][32][4];
@@ -246,19 +267,7 @@ __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, floa
 #pragma unroll
       for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[i][e];
   }
-  __syncthreads();
-  // Add the chunks in order and store.
-  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
-    const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
-    float v = 0.f;
-#pragma unroll
-    for (int c = 0; c < kSkinnyChunks; ++c) v += red[c][i][l][e];
-    const int r = (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
-    if (r < rows && col < N) {
-      float* dst = y + size_t(r) * ldy + cols(col);
-      *dst = accumulate ? *dst + v : v;
-    }
-  }
+  skinny_store<kSkinnyChunks, NT>(red, n_base, 0, N, rows, y, ldy, accumulate, RS, cols);
 }
 
 template <int NT, bool R16, int WARPS, int UNROLL>
@@ -753,19 +762,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
 #pragma unroll
       for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[i][e];
   }
-  __syncthreads();
-  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
-    const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
-    float v = 0.f;
-#pragma unroll
-    for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
-    const int r = (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
-    if (r < rows && col < N) {
-      v *= RS[col];
-      float* dst = y + size_t(r) * ldy + col;
-      *dst = accumulate ? *dst + v : v;
-    }
-  }
+  skinny_store<CH, NT>(red, n_base, 0, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
@@ -866,19 +863,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_mt(const bf16* x
     for (int i = 0; i < NT; ++i)
 #pragma unroll
       for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[m][i][e];
-    __syncthreads();
-    for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
-      const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
-      float v = 0.f;
-#pragma unroll
-      for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
-      const int r = 16 * m + (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
-      if (r < rows && col < N) {
-        v *= RS[col];
-        float* dst = y + size_t(r) * ldy + col;
-        *dst = accumulate ? *dst + v : v;
-      }
-    }
+    skinny_store<CH, NT>(red, n_base, 16 * m, N, rows, y, ldy, accumulate, RS, SkinnySameColumn{});
     __syncthreads();  // red is written again for the next tile
   }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
@@ -909,14 +894,8 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp8(Parts x, int ldk
                                                                 float* __restrict__ y, int ldy, int rows,
                                                                 int accumulate) {
   pdl_trigger();
-  static_assert(kSkinnyChunks % WARPS == 0, "warps must divide the chunks");
-  constexpr int CPW = kSkinnyChunks / WARPS;
-  __shared__ float red[kSkinnyChunks][NT][32][4];
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
   const int n_base = blockIdx.x * 8 * NT;
-  const int spans = K >> 5;
-  const bool ra = g < rows, rb = R16 && g + 8 < rows;
-  const size_t oa = size_t(g) * ldk + 8 * t, ob = size_t(g + 8) * ldk + 8 * t;
   const uint8_t* wp[NT];
   bool wv[NT];
 #pragma unroll
@@ -925,63 +904,12 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp8(Parts x, int ldk
     wv[i] = n < N;
     wp[i] = W + size_t(wv[i] ? n : 0) * K + 8 * t;
   }
-  pdl_wait();
-#pragma unroll 1
-  for (int c = 0; c < CPW; ++c) {
-    const int chunk = warp * CPW + c;
-    float acc[NT][4];
-#pragma unroll
-    for (int i = 0; i < NT; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
-#pragma unroll UNROLL
-    // the chunk's spans: every 16th pair of them, interleaved (a pair is the 64 values W12's lanes load at once)
-    for (int s = 2 * chunk; s < spans; s += (s & 1) ? 2 * kSkinnyChunks - 1 : 1) {
-      const int k = s << 5;
-      uint32_t w[NT][4];
-#pragma unroll
-      for (int i = 0; i < NT; ++i) {
-        const uint2 raw = wv[i] ? ldg_stream2(wp[i] + k) : make_uint2(0, 0);
-        fp8x8_to_bf16(raw, w[i]);
-      }
-      const uint4 z = make_uint4(0, 0, 0, 0);
-      const uint4 ah = ra ? *reinterpret_cast<const uint4*>(x.hi + oa + k) : z;
-      const uint4 am = ra ? *reinterpret_cast<const uint4*>(x.mid + oa + k) : z;
-      const uint4 al = ra ? *reinterpret_cast<const uint4*>(x.lo + oa + k) : z;
-      const uint4 bh = rb ? *reinterpret_cast<const uint4*>(x.hi + ob + k) : z;
-      const uint4 bm = rb ? *reinterpret_cast<const uint4*>(x.mid + ob + k) : z;
-      const uint4 bl = rb ? *reinterpret_cast<const uint4*>(x.lo + ob + k) : z;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        uint32_t hi[4], mid[4], lo[4];
-        part_frags(ah, bh, j, hi);
-        part_frags(am, bm, j, mid);
-        part_frags(al, bl, j, lo);
-#pragma unroll
-        for (int i = 0; i < NT; ++i) {
-          const uint32_t bf[2] = {w[i][2 * j], w[i][2 * j + 1]};
-          mma_bf16(acc[i], lo, bf);
-          mma_bf16(acc[i], mid, bf);
-          mma_bf16(acc[i], hi, bf);
-        }
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < NT; ++i)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[i][e];
-  }
-  __syncthreads();
-  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
-    const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
-    float v = 0.f;
-#pragma unroll
-    for (int c = 0; c < kSkinnyChunks; ++c) v += red[c][i][l][e];
-    const int r = (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
-    if (r < rows && col < N) {
-      v *= RS[col];
-      float* dst = y + size_t(r) * ldy + col;
-      *dst = accumulate ? *dst + v : v;
-    }
-  }
+  skinny_body<NT, R16, WARPS, UNROLL>(x, ldk, N, K, y, ldy, rows, accumulate, [&](int i, int k) {
+    const uint2 raw = wv[i] ? ldg_stream2(wp[i] + k) : make_uint2(0, 0);
+    uint32_t w[4];
+    fp8x8_to_bf16(raw, w);
+    return make_uint4(w[0], w[1], w[2], w[3]);
+  }, n_base, SkinnySameColumn{}, RS);
 }
 
 // The output head in FP8, 1..16 rows, as basalt's decode window product on FP8 rows (window_gemm_sliced.cuh, MIT,
