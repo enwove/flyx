@@ -266,20 +266,9 @@ __global__ void k_draft_ctx_kv(const float* kv, int ld, const float* k_norms, fl
 constexpr int kMtpThreads = 512;
 constexpr int kMtpCache = 10;  // 512 * 10 = 5120: single-pass register cache covers hidden_dim up to 5120
 
-__global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, int pos_sel, int skip_if_noop,
-                                                             const float* h0, const float* hring, const float* hn,
-                                                             int ldh, const int* tokens, const bf16* E,
-                                                             const float* emb, const float* we, const float* wh,
-                                                             float offset, float eps, int H, float* cat) {
-  pdl_trigger();
-  if (skip_if_noop && P->noop) return;
-  const int r = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  const int base = pos_sel == kPosStart ? P->start : P->position;
-  const float* h = r > 0 ? hn + size_t(r - 1) * ldh
-                 : h0    ? h0
-                         : hring + size_t(((base - 1) % kHring + kHring) % kHring) * H;
-  const bf16* e = E ? E + size_t(tokens[r]) * H : nullptr;
-  const float* ef = emb + size_t(r) * H;  // read only without a table
+__device__ __forceinline__ void mtp_gather_row(const bf16* e, const float* ef, const float* h, const float* we,
+                                              const float* wh, float offset, float eps, int H, float* out) {
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const bool cached = H <= kMtpThreads * kMtpCache;
   float ev[kMtpCache], hv[kMtpCache], wev[kMtpCache], whv[kMtpCache];
   float se = 0.f, sh = 0.f;
@@ -323,7 +312,6 @@ __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, 
   }
   const float ie = rsqrtf(be / H + eps);
   const float ih = rsqrtf(bh / H + eps);
-  float* out = cat + size_t(r) * 2 * H;
   if (cached) {
 #pragma unroll
     for (int i = 0; i < kMtpCache; ++i) {
@@ -341,6 +329,23 @@ __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, 
   }
 }
 
+__global__ void __launch_bounds__(kMtpThreads) k_mtp_gather(const DevParams* P, int pos_sel, int skip_if_noop,
+                                                             const float* h0, const float* hring, const float* hn,
+                                                             int ldh, const int* tokens, const bf16* E,
+                                                             const float* emb, const float* we, const float* wh,
+                                                             float offset, float eps, int H, float* cat) {
+  pdl_trigger();
+  if (skip_if_noop && P->noop) return;
+  const int r = blockIdx.x;
+  const int base = pos_sel == kPosStart ? P->start : P->position;
+  const float* h = r > 0 ? hn + size_t(r - 1) * ldh
+                 : h0    ? h0
+                         : hring + size_t(((base - 1) % kHring + kHring) % kHring) * H;
+  const bf16* e = E ? E + size_t(tokens[r]) * H : nullptr;
+  const float* ef = e ? nullptr : emb + size_t(r) * H;
+  mtp_gather_row(e, ef, h, we, wh, offset, eps, H, cat + size_t(r) * 2 * H);
+}
+
 __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_hc(const DevParams* P, int pos_sel, int skip_if_noop,
                                                                 const float* h0, const float* hring, const float* hn,
                                                                 int ldh, const int* tokens, const bf16* E,
@@ -351,7 +356,6 @@ __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_hc(const DevParams* 
   if (skip_if_noop && P->noop) return;
   const int local_r = blockIdx.x / streams, stream_c = blockIdx.x - local_r * streams;
   const int r = row_offset + local_r;
-  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int base = pos_sel == kPosStart ? P->start : P->position;
   const int W = streams * H;
   const float* h_wide = r > 0 ? hn + size_t(r - 1) * ldh
@@ -360,66 +364,8 @@ __global__ void __launch_bounds__(kMtpThreads) k_mtp_gather_hc(const DevParams* 
   const float* h = h_wide + size_t(stream_c) * H;
   const float* wh_c = wh + size_t(stream_c) * H;
   const bf16* e = E ? E + size_t(tokens[r]) * H : nullptr;
-  const float* ef = emb + size_t(r) * H;
-  const bool cached = H <= kMtpThreads * kMtpCache;
-  float ev[kMtpCache], hv[kMtpCache], wev[kMtpCache], whv[kMtpCache];
-  float se = 0.f, sh = 0.f;
-  if (cached) {
-#pragma unroll
-    for (int i = 0; i < kMtpCache; ++i) {
-      const int c = tid + i * kMtpThreads;
-      const bool in = c < H;
-      const float ei = in ? (e ? __bfloat162float(e[c]) : ef[c]) : 0.f;
-      const float hi = in ? h[c] : 0.f;
-      ev[i] = ei;
-      hv[i] = hi;
-      wev[i] = in ? we[c] : 0.f;
-      whv[i] = in ? wh_c[c] : 0.f;
-      se += ei * ei;
-      sh += hi * hi;
-    }
-  } else {
-    for (int c = tid; c < H; c += kMtpThreads) {
-      const float ei = e ? __bfloat162float(e[c]) : ef[c], hi = h[c];
-      se += ei * ei;
-      sh += hi * hi;
-    }
-  }
-  __shared__ float s_e[kMtpThreads / 32], s_h[kMtpThreads / 32];
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) {
-    se += __shfl_xor_sync(0xffffffffu, se, o);
-    sh += __shfl_xor_sync(0xffffffffu, sh, o);
-  }
-  if (lane == 0) {
-    s_e[warp] = se;
-    s_h[warp] = sh;
-  }
-  __syncthreads();
-  float be = s_e[lane & 15], bh = s_h[lane & 15];
-#pragma unroll
-  for (int o = 8; o > 0; o >>= 1) {
-    be += __shfl_xor_sync(0xffffffffu, be, o);
-    bh += __shfl_xor_sync(0xffffffffu, bh, o);
-  }
-  const float ie = rsqrtf(be / H + eps);
-  const float ih = rsqrtf(bh / H + eps);
-  float* out = cat + size_t(blockIdx.x) * 2 * H;
-  if (cached) {
-#pragma unroll
-    for (int i = 0; i < kMtpCache; ++i) {
-      const int c = tid + i * kMtpThreads;
-      if (c < H) {
-        out[c] = ev[i] * ie * (offset + wev[i]);
-        out[H + c] = hv[i] * ih * (offset + whv[i]);
-      }
-    }
-  } else {
-    for (int c = tid; c < H; c += kMtpThreads) {
-      out[c] = (e ? __bfloat162float(e[c]) : ef[c]) * ie * (offset + we[c]);
-      out[H + c] = h[c] * ih * (offset + wh_c[c]);
-    }
-  }
+  const float* ef = e ? nullptr : emb + size_t(r) * H;
+  mtp_gather_row(e, ef, h, we, wh_c, offset, eps, H, cat + size_t(blockIdx.x) * 2 * H);
 }
 
 __global__ void k_hring_put(const DevParams* P, int pos_sel, int skip_if_noop, const float* hn, int ldh, int rows,
