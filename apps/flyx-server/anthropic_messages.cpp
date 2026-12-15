@@ -148,8 +148,8 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
     if (const auto ef = oc->find("effort"); ef != oc->end() && !ef->is_null()) {
       if (!ef->is_string()) return *err = "output_config.effort must be a string", false;
       const std::string effort = ef->get<std::string>();
-      if (effort != "low" && effort != "medium" && effort != "high" && effort != "max")
-        return *err = "output_config.effort must be low, medium, high, or max", false;
+      if (effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh" && effort != "max")
+        return *err = "output_config.effort must be low, medium, high, xhigh, or max", false;
       // The effort of the thinking: none to give it with thinking off (a template that reads an effort, Inkling-2's,
       // would take it for thinking on).
       if (!thinking_off) request_kwargs["reasoning_effort"] = effort;

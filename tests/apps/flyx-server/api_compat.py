@@ -17,6 +17,7 @@ TEMPLATE = (
     "{% if enable_thinking %}{{ 'think ' * 16 }}{% endif %}"
     "{% if reasoning_effort is defined %}"
     "{% if reasoning_effort == 'high' %}{{ 'hi ' * 32 }}"
+    "{% elif reasoning_effort == 'xhigh' %}{{ 'xh ' * 48 }}"
     "{% elif reasoning_effort == 'low' %}{{ 'lo ' * 8 }}"
     "{% elif reasoning_effort == 'max' %}{{ 'mx ' * 64 }}"
     "{% elif reasoning_effort == 'none' %}{{ 'no ' * 4 }}"
@@ -135,11 +136,16 @@ def check_compat(url):
         "model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}],
         "thinking": {"type": "adaptive"}, "output_config": {"effort": "low"},
     })
+    st_xh, c_xhigh = cl.post("/v1/messages/count_tokens", {
+        "model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}],
+        "thinking": {"type": "adaptive"}, "output_config": {"effort": "xhigh"},
+    })
     st2, c_max = cl.post("/v1/messages/count_tokens", {
         "model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}],
         "thinking": {"type": "adaptive"}, "output_config": {"effort": "max"},
     })
-    assert st == 200 and st2 == 200 and c_max["input_tokens"] > c_low["input_tokens"], (st, c_low, st2, c_max)
+    assert st == 200 and st_xh == 200 and st2 == 200 and \
+        c_low["input_tokens"] < c_xhigh["input_tokens"] < c_max["input_tokens"], (st, c_low, st_xh, c_xhigh, st2, c_max)
     # No "thinking": none, as Anthropic's API gives (the template's think markers left out); "adaptive" (Claude
     # Code's) thinks.
     counted = {}
