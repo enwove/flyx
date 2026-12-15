@@ -29,9 +29,7 @@ inline constexpr const char* kSpecTrace = "FLYX_SPEC_TRACE";
 inline constexpr const char* kStrataProfileDir = "FLYX_STRATA_PROFILE_DIR";
 inline constexpr const char* kPlan = "FLYX_PLAN";
 inline constexpr const char* kPlanCalibration = "FLYX_PLAN_CALIBRATION";
-inline constexpr const char* kWidePrefill = "FLYX_WIDE_PREFILL";
 inline constexpr const char* kLoadReads = "FLYX_LOAD_READS";
-inline constexpr const char* kWarmPrefill = "FLYX_WARM_PREFILL";
 // The retired Track A planner switch: set, it refuses the load.
 inline constexpr const char* kUseNewPlanner = "FLYX_USE_NEW_PLANNER";
 

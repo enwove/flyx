@@ -54,28 +54,12 @@ namespace flyx {
 class Session;
 struct GenerateRequest;
 
-// The shortest context a context the caller did not ask for shrinks to when its session does not fit (llama.cpp's
-// --fit stops at the same); shorter, the load fails and says what would fit.
-inline constexpr int kMinFittedCtx = 4096;
-// The fewest rows of a prefill pass of an automatic size the elastic load goes down to before it gives up (a
-// shorter pass reads every weight once for fewer rows).
-inline constexpr int kElasticMinPrefill = 256;
 // A context memory cut to under this is called short where the load reports it (its log, the server's telemetry): a
 // coding agent's own instructions and tools take half of it or more before the first question.
 inline constexpr int kShortCtx = 32768;
 // Default server session cap when --sessions is unset (also SchedulerOptions::kDefaultSessions).  A fully resident
 // model keeps room for up to this many full-context sessions before spending remaining VRAM on wider prefill passes.
 inline constexpr int kDefaultSessions = 8;
-// Sessions kept by default when --sessions is unset on an offloaded model (before widening prefill passes or growing
-// resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
-inline constexpr int kOffloadDefaultSessions = 2;
-// Upper bound on automatic and widened prefill passes (same ceiling as prefill_chunk_for), but for the automatic passes
-// of a model the backend names wider ones for (WidePrefill); widened passes stop here for every model.
-inline constexpr int kAutoMaxPrefillRows = 4096;
-// Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
-// (rounded down to whole base passes, at least one base pass), so intermediate widths such as 3,072 are checked
-// before dropping to half.
-inline constexpr int kWidenBackoffDivisor = 4;
 
 struct EngineOptions {
   // A positive caller-supplied length is exact. Zero and --ctx max request capacity fitting.
@@ -124,14 +108,8 @@ struct EngineOptions {
   // Optional cap on merged visual tokens per image (0 = auto by context size and detail level).
   int vision_max_tokens = 0;
   int verbose = 0;
-  // Prompt rows per prefill pass: the buffers for one chunk are shared by all sessions, and a sliding-window
-  // layer's ring in each session holds a chunk more than its window.
-  // 0: by the device memory the weights leave, and the wider passes the backend names for the model and device
-  // (prefill_chunk_for).
+  // Requested prefill width. Zero lets the planner choose the split for each prompt.
   int prefill_chunk = 0;
-  // Prompt rows used to solve initial weight placement at load time (0: default 4096 on unified skeleton load,
-  // independent of prefill_chunk so session ring capacities stay compact).
-  int load_prefill_rows = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
   // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: binary16 where the device has room for it (Engine::load:
@@ -209,17 +187,9 @@ struct EngineOptions {
   // timings throughout.  FLYX_LEARN_COSTS=0 turns it off.  The output is the same either way.
   bool learn_costs = true;
   bool learn_costs_given = false;
-  // Once a load succeeds: the prefill passes the backend names for it (flyx_backend_api::warm_prefill_rows; CUDA:
-  // gpt-oss's experts with every expert and layer on the GPU, 256 rows and twice as many up to the longest), untimed,
-  // so a prompt's first pass of a length waits for no kernel's module.  FLYX_WARM_PREFILL=0 turns them off.  The output
-  // is the same either way.
-  bool warm_prefill = true;
-  bool warm_prefill_given = false;
   // Reject retired live planning and calibration requests before opening the model.
   bool plan_live = false;
   std::string plan_calibration;  // a per-machine calibration file of the retired chooser; "" none
-  // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
-  bool wide_prefill_cpu = false;
   // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
   // system says that pays and the file cache would not keep the file (0), never (-1), or on every load with every
   // range from the disk, none tested for the file cache (1: to measure the reads, and for tests).
@@ -271,20 +241,6 @@ bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, cons
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
-// Prefill passes of an automatic size wider than the engine's own rule gives that the backend's kernels run faster on
-// a model and device (flyx_load_estimate::wide_prefill_rows and wide_prefill_free, ABI 88): passes of `rows` rows where
-// the weights leave the device `free` bytes or more; rows 0: none.
-struct WidePrefill {
-  int rows = 0;
-  uint64_t free = 0;
-};
-// The upper bound on automatic prefill passes: the backend's wider passes' rows where it names wider ones than
-// kAutoMaxPrefillRows, else kAutoMaxPrefillRows.
-int auto_max_prefill_rows(const WidePrefill& wide);
-// The rows of a prefill pass of an automatic size (EngineOptions::prefill_chunk 0) where the weights leave the device
-// free_bytes: 4096 from 16 GB, 2048 from 8 GB, else 1024 (engine.cpp says why), or wide.rows where that is more and
-// free_bytes is wide.free or more; at most auto_max_prefill_rows(wide), and max_rows where positive.
-int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide = {}, int max_rows = 0);
 
 namespace exec {
 
@@ -670,9 +626,6 @@ class Engine {
   // generation calls it).  False if the return was refused or torn, or the residency is isolated.
   bool end_forced_shape(Session& s, bool inside_request);
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
-  // auto_max_prefill_rows, at most device_.max_prefill_rows where the backend caps rows
-  int max_auto_prefill_rows() const;
-  int auto_prefill_chunk() const;  // opt_.prefill_chunk == 0: prefill_chunk_for the device memory left
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
@@ -793,8 +746,6 @@ class Engine {
  private:
   // A forced shape's move that could not be undone: the residency split is torn (residency_isolated).
   void isolate_plan_residency(std::string reason);
-  // The text timed prompt passes read (the pass compute probe's), its tokens repeated to `n`.
-  std::vector<int32_t> probe_pass_tokens(int n) const;
   // The sessions' room after the shared workspace changed with the prefill passes (set_pass_rows): the room at load
   // less the weights' and the workspace's leases.
   void plan_update_session_room();
@@ -860,7 +811,6 @@ class Engine {
   // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.
   bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                     int dw_abi, bool ahead_started, std::string* err);
-  bool joint_lowered_ = false;
   bool load_backend(std::string* err);
   // Times every round plan on the lowered plans (spec::time_rounds) and seeds the chooser's costs (RoundCosts): the
   // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, during calibration.
@@ -871,7 +821,6 @@ class Engine {
   bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                 std::string* err);
   void refresh_cold_layer_caps();
-  bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
   // The prompt the load's rounds are timed on and its prefill warm-up runs on, its last 64
@@ -879,13 +828,6 @@ class Engine {
   std::vector<int32_t> calibration_prompt() const;
   // What the calibration's scratch sequence must leave the device (the memory plan's reserve), and what it lacked.
   uint64_t scratch_keep_ = 0, scratch_short_ = 0;
-  // The calibration prompt's prefill timed once warm (spec::time_rounds, warm_rounds: its rows in one pass): a prompt
-  // pass's cost beside its rows' (the request plans' price of a pass, plan_seed_link).
-  double calib_pass_ms_ = 0;
-  int calib_pass_rows_ = 0;
-  // Of the workspace, what narrower prefill passes keep on the device (memory()'s workspace_kept: the shared buffers'
-  // memory a session's strata pool maps), read at each request plan's estimate and move.
-  mutable uint64_t ws_kept_ = 0;
 
   EngineOptions opt_;
   ModelFile file_;
@@ -905,13 +847,6 @@ class Engine {
   mutable std::atomic<int> per_request_forced_rows_{0};  // bench per-request forced width (0: none), see above
   bool has_full_width_sample_ = true;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
-  bool layer_major_widened_ = false;  // layer_major_passes widened prefill_chunk_ beyond the plain-pass workspace fit
-  int prefill_cap_ = 0;  // the elastic load's cap on prefill passes of an automatic size (0: none)
-  int cost_rows_ = 0;    // the cost fit's prefill pass rows (cost_fit=on, core/plan/load_fit.h; 0: the automatic size)
-  // The backend's wider automatic prefill passes for the load's target on this device (its estimate's, ABI 88), which
-  // prefill_chunk_for and max_auto_prefill_rows take: the target alone's, so plain decoding and every drafter's load
-  // take one rule; none without an estimate.
-  WidePrefill wide_prefill_;
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)

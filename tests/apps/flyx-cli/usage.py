@@ -34,8 +34,11 @@ for args, begins in [(("--help",), "usage: flyx {run|"), (("-h",), "usage: flyx 
                      (("serve", "--help"), "usage: flyx serve"), (("monitor", "--help"), "usage: flyx monitor")]:
     rc, out, err = run(*args)
     assert rc == 0 and out.startswith(begins) and not err, (args, rc, out[:80], err[:200])
+    assert "--load-prefill-rows" not in out, args
 
 for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown option --frobnicate"),
+                   (("run", model, "--load-prefill-rows", "512"), "unknown option --load-prefill-rows"),
+                   (("serve", model, "--load-prefill-rows", "512"), "unknown option --load-prefill-rows"),
                    (("run", model, "-p", "hello", "-n"), "-n needs a value"),
                    (("run", model, "-p", "hello", "more", "words"), "unexpected argument 'words'"),
                    (("frobnicate", model), "unknown command 'frobnicate'"),

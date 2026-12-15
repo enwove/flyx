@@ -1715,8 +1715,7 @@ typedef struct {
   int32_t qsa_tile_rows;
   /* K/V's mapping granularity in bytes (0: unknown), in the former zeroed qsa_tile_pad field. */
   uint32_t kv_mapping_granularity;
-  /* ABI 88: prefill passes of an automatic size wider than the engine's own rule gives (core/exec/engine.h:
-   * prefill_chunk_for) that this backend's kernels run faster on this model and device under these options:
+  /* ABI 88: the backend's recommendation for wider prefill passes on this model and device.
    * wide_prefill_rows rows, where the weights leave the device wide_prefill_free bytes or more (rows 0: none; CUDA:
    * the GPU's tuning table, backends/cuda/variants).  The same bits at any pass length (numerics.md: K). */
   int32_t wide_prefill_rows;

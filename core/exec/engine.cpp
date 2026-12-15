@@ -279,14 +279,10 @@ void apply_environment(EngineOptions* o) {
   if (!o->learn_costs_given)
     if (const auto v = os::env_bool(env::kLearnCosts)) o->learn_costs = *v;
   if (const auto mode = os::getenv_str(env::kPlan); mode == "live" || mode == "off") o->plan_live = mode == "live";
-  if (const std::string v = os::getenv_str(env::kWidePrefill); v == "all") o->wide_prefill_cpu = true;
-  else if (v == "mapped") o->wide_prefill_cpu = false;
   if (const std::string v = os::getenv_str(env::kLoadReads); v == "off") o->load_reads = -1;
   else if (v == "on") o->load_reads = 1;
   else if (v == "auto") o->load_reads = 0;
   if (o->plan_calibration.empty()) o->plan_calibration = os::getenv_str(env::kPlanCalibration);
-  if (!o->warm_prefill_given)
-    if (const auto v = os::env_bool(env::kWarmPrefill)) o->warm_prefill = *v;
 }
 
 namespace {
@@ -513,45 +509,6 @@ bool Engine::round_refused(int rc, std::string* err) {
   return false;
 }
 
-// Layer-major prompt passes (a backend option, prefill_rows_like): the passes the load settled on (the automatic size,
-// a retry's cap, the widening into the room left, or --prefill-chunk) become as many rows as take the buffers those
-// plain passes take, at most an anchor interval (a disk or prompt-prefix checkpoint comes at a pass's start).  Once,
-// after the elastic fit, whose retries and widening reason in plain passes; the buffers take no more memory than the
-// fit verified.  The same bits (numerics.md: K).
-bool Engine::layer_major_passes(std::string* err) {
-  if (!api_->prefill_rows_like || prefill_base() <= FLYX_MAX_ROWS) return true;
-  int rows = std::min(int(api_->prefill_rows_like(bm_, prefill_chunk_, opt_.prefill_chunk > 0)), kAnchorTokens);
-  rows = rows / prefill_align_ * prefill_align_;
-  if (rows <= prefill_chunk_) return true;
-  flyx_plan* wide = nullptr;
-  if (plan::lower_prefill(api_, bm_, *model_, rows, &wide) != 0) {
-    log::warn("flyx: layer-major prompt passes of %d rows did not lower (%s): passes of %d rows", rows,
-              api_->last_error(), prefill_chunk_);
-    if (plan::lower_prefill(api_, bm_, *model_, prefill_chunk_, &wide) != 0)  // the buffers the plan had
-      return *err = std::string("prefill plan: ") + api_->last_error(), false;
-    rows = prefill_chunk_;
-  }
-  api_->plan_free(plans_.prefill);
-  plans_.prefill = wide;
-  const bool widened = rows > prefill_chunk_;
-  if (opt_.verbose && widened)
-    log::info("flyx: layer-major prompt passes of up to %d rows in the memory of %d-row passes", rows, prefill_chunk_);
-  if (widened) {
-    // Keep the pre-widening round-tail grid (prefill_base): prefill_rows_like() sizes layer-major passes against
-    // workspace that includes drafter tap buffers, so clearing unmerged_chunk_ shifts <= FLYX_MAX_ROWS tails
-    // between plain and drafted loads (Gate 4 / Class K).
-    unmerged_chunk_ = prefill_base();
-    prefill_chunk_ = rows;
-    layer_major_widened_ = true;
-    workspace_at_.clear();
-    if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.workspace)
-      workspace_at_[prefill_chunk_] = mi.workspace;
-  } else {
-    prefill_chunk_ = rows;
-  }
-  return true;
-}
-
 // The rounds' costs the speculation chooser starts from, timed on this load's lowered plans:
 // never a placeholder, so a chooser never compares widths it has no cost for.
 // The timing sequence owns its caches (paged_kv OFF). Bind that layout for every pass, including
@@ -663,8 +620,6 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
     }
   }
   scratch_keep_ = scratch_short_ = 0;
-  calib_pass_ms_ = 0;
-  calib_pass_rows_ = 0;
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
     scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
                                                     mi.reserve_floor, measure_vram_paid_);
@@ -798,8 +753,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   // rounds).  Their scratch sequence leaves the device the reserve the memory plan keeps (checked after this): those
   // modules and the driver's other allocations need room.
   scratch_keep_ = scratch_short_ = 0;
-  calib_pass_ms_ = 0;
-  calib_pass_rows_ = static_cast<int>(prompt.size());
+  double prefill_ms = 0;  // Request the timed prefill so calibration also exercises its bindings.
   if (flyx_memory_info mi{}; api_->memory && api_->memory(bm_, &mi) == 0 && mi.total) {
     scratch_keep_ = plan::effective_device_reserve(mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
                                                     mi.reserve_floor, measure_vram_paid_);
@@ -818,7 +772,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
         {&plans_.rounds, &labels, "round", &round_ms_, restarting ? 2 : 1, &round_timed_}};
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
-                                         plain_round(), scratch_keep_, &scratch_short_, &calib_pass_ms_, nullptr,
+                                         plain_round(), scratch_keep_, &scratch_short_, &prefill_ms, nullptr,
                                          nullptr, bindings))
       return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
@@ -868,7 +822,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
       round_ms_again_at_ = longer;
     }
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
-                                              plain_round(), scratch_keep_, &scratch_short_, &calib_pass_ms_,
+                                              plain_round(), scratch_keep_, &scratch_short_, &prefill_ms,
                                               nullptr, nullptr, bindings)) {
     return round_refused(rc, err);
   }
@@ -893,35 +847,6 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
   round_costs_.reset(round_ms_, &round_ms_per_token_, round_ms_at_, &narrower);
   lookup_costs_.reset(lookup_ms_, nullptr, round_ms_at_, &lookup_narrower);
   return true;
-}
-
-// Passes of 4096 rows where the weights leave the device 16 GB or more, 2048 from 8 GB, else 1024: the K/V and the
-// passes' buffers (about 1.5 GB for the 27B at 4096 rows) still fit beside them, and a prompt's rows take fewer
-// passes, each reading every weight once and each a prefix checkpoint for the server.  An RTX PRO 6000 (96 GB),
-// QUASAR's NVFP4 27B through the server: a 3.6K-token prompt 350-390 -> 295 ms.  Wider ones only where the backend
-// names them for the model and device, with the room the weights must leave for them (WidePrefill: what its kernels
-// were measured to gain from).  The same bits at any pass length (numerics.md: K).
-int auto_max_prefill_rows(const WidePrefill& wide) { return std::max(kAutoMaxPrefillRows, wide.rows); }
-
-int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide, int max_rows) {
-  const int most = auto_max_prefill_rows(wide);
-  const int cap = max_rows > 0 ? std::min(most, max_rows) : most;
-  const double free_gb = double(free_bytes) / 1e9;
-  int rows = free_gb >= 16 ? kAutoMaxPrefillRows : free_gb >= 8 ? 2048 : 1024;
-  if (wide.rows > rows && free_bytes >= wide.free) rows = wide.rows;
-  return std::min(rows, cap);
-}
-
-int Engine::max_auto_prefill_rows() const {
-  const int most = auto_max_prefill_rows(wide_prefill_);
-  return device_.max_prefill_rows > 0 ? std::min(most, int(device_.max_prefill_rows)) : most;
-}
-
-int Engine::auto_prefill_chunk() const {
-  const int cap = max_auto_prefill_rows();
-  flyx_memory_info info{};
-  if (!api_->memory || api_->memory(bm_, &info) != 0 || info.total == 0) return std::min(1024, cap);
-  return prefill_chunk_for(info.free, wide_prefill_, cap);
 }
 
 int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
@@ -1025,13 +950,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // end of the unified load); a closed model's bills go with it.
   committed_sessions_.store(std::max(1, session_limit), std::memory_order_release);
   invalidate_session_bills();
-  joint_lowered_ = false;
   link_bytes_per_ms_ = 0;
   link_rate_probed_ = false;
-  unmerged_chunk_ = prefill_cap_ = 0;
-  wide_prefill_ = {};
+  unmerged_chunk_ = 0;
   qsa_auto_rounded_sink_ = 0;
-  layer_major_widened_ = false;
   workspace_at_.clear();
   active_draft_weights_.clear();
   apply_environment(&opt_);
@@ -1808,41 +1730,6 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
   vision_cache_.put(key, cv);
   *out = std::move(cv);
   return true;
-}
-
-std::vector<int32_t> Engine::probe_pass_tokens(int n) const {
-  std::vector<int32_t> seed = tok_.encode(
-      "In numerical linear algebra, dense matrix multiplication achieves peak throughput when tile "
-      "dimensions align with tensor-core warp shapes and shared memory bank layouts. Consider a "
-      "sparse mixture-of-experts transformer layer routing each token to k=8 of 128 specialists "
-      "across 48 blocks: at batch width 256, 512, or 1024 rows, grouped GEMM launch overhead and "
-      "quantization scale unpacking amortize differently across FP4 and BF16 kernels. "
-      "Meanwhile, PCIe Gen5 x16 pinned host-to-device DMA sustains roughly 50.6 GB/s, whereas a "
-      "Gen4 x8 link delivers closer to 24 GB/s. For a long-context session holding 32,768 tokens "
-      "in paged key-value cache slabs, placing hot positions in VRAM while streaming cold weights "
-      "requires balancing transfer latency against per-pass compute. "
-      "def schedule_passes(tokens: int, width: int, cold_bytes: float, rate_gbps: float) -> float:\n"
-      "    passes = (tokens + width - 1) // width\n"
-      "    return passes * (cold_bytes / (rate_gbps * 1e6))\n"
-      "Historians studying medieval trade routes noted how Venetian merchants reconciled silver "
-      "florins, Florentine ledgers, and Baltic amber shipments across seasonal convoys. In "
-      "contrast, modern oceanic telemetry buoys log salinity, barometric pressure (1013.25 hPa), "
-      "thermocline depth, and dissolved oxygen every ninety seconds via low-orbit satellites. "
-      "Botanists classifying alpine lichens along granite ridges above 3,400 meters catalog "
-      "crustose colonies thriving under intense ultraviolet radiation and freeze-thaw cycles. "
-      "Architects restoring timber-framed guildhalls combine mortise-and-tenon joinery with "
-      "ultrasonic tomography to detect hidden heartwood decay without disturbing painted plaster. "
-      "SELECT region, COUNT(*) AS active_nodes, AVG(latency_ms) FROM telemetry_2026 "
-      "WHERE status = 'healthy' AND packet_loss < 0.002 GROUP BY region ORDER BY 3 ASC; "
-      "Finally, acoustic engineers tuning concert halls measure reverberation decay RT60 across "
-      "octave bands from 63 Hz to 8 kHz, adjusting suspended oak canopies and pleated velvet "
-      "draperies so orchestral strings remain warm while percussion stays crisp and articulate.");
-  if (seed.empty()) seed.push_back(0);
-  std::vector<int32_t> tokens;
-  tokens.reserve(size_t(std::max(0, n)) + seed.size());
-  while (int(tokens.size()) < n) tokens.insert(tokens.end(), seed.begin(), seed.end());
-  tokens.resize(size_t(std::max(0, n)));
-  return tokens;
 }
 
 std::string fit_refusal_reason(const std::string& resource, const std::string& detail) {

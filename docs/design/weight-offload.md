@@ -20,7 +20,7 @@ removed.
    must fit. With no length or `--ctx max`, find the largest feasible context for one active session,
    bounded by the training length when known and the engine limit of 16,777,216 tokens. The search
    uses the session layout and memory budgets before the weight sweep.
-3. Solve initial placement for `--load-prefill-rows` (default 4096, subject to backend limits).
+3. Choose the initial weight placement using the decode layout and the available host and device memory.
    The backend can use the file-read interface during the weight sweep (phase 2). The resulting
    layout supplies the starting point for prefill (phase 0) and decode (phase 1).
 

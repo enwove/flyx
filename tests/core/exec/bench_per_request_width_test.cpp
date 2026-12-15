@@ -164,9 +164,16 @@ int main(int argc, char** argv) {
   }
   EngineOptions o;
   o.backend = "cpu_ref";
+  o.speculative = false;
+  for (int ctx : {128, 512}) {
+    o.max_ctx = ctx;
+    Engine automatic;
+    std::string why;
+    check(automatic.load(argv[1], o, &why), "load with automatic prefill width " + why);
+    check(automatic.prefill_base() == (ctx == 128 ? 128 : 256), "automatic base respects the context and 256-row cap");
+  }
   o.max_ctx = 512;
   o.prefill_chunk = 64;
-  o.speculative = false;
   Engine e;
   std::string err;
   if (!e.load(argv[1], o, &err)) {

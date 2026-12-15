@@ -41,7 +41,7 @@ def main():
     prompt = out / "short.jsonl"
     prompt.write_text(json.dumps({"question": "Write a Python function that merges two sorted lists, "
                                              "explain the algorithm, and include several tests."}) + "\n", encoding="utf-8")
-    short = ["--ctx", "4096", "--load-prefill-rows", "512", "-n", "128", "--prompts", str(prompt),
+    short = ["--ctx", "4096", "-n", "128", "--prompts", str(prompt),
              "--vram-reserve", str(args.reserve)]
     gpu = ["--backend-opt", "expert_hybrid=0"]
     draft = ["--drafter", "dspark", "--drafter-file", args.dspark, "--width", "3"]

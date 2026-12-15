@@ -281,7 +281,6 @@ endif()
 flyx_add_unit_test(exec_plan_trace_test core/exec/plan_trace_test.cpp)
 add_dependencies(exec_plan_trace_test flyx-cpu_ref)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
-flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
 flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_width_test.cpp)
 add_dependencies(bench_per_request_width_test flyx-cpu_ref)
 flyx_add_unit_test(golden_test e2e/golden_test.cpp)
@@ -736,9 +735,6 @@ set_tests_properties(exec_plan_trace PROPERTIES FIXTURES_REQUIRED assets)
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
 add_test(NAME file_fit COMMAND file_fit_test)
-# The rows of a prefill pass of an automatic size: by the memory the weights leave and the model's MoE blocks (no
-# model, no GPU).
-add_test(NAME prefill_chunk COMMAND prefill_chunk_test)
 # The round plans: a drafter whose state follows its own rounds (DV) beside plain decoding's and lookup's (pinned:
 # alone) where the backend runs them, else as without it.
 add_test(NAME round_plans COMMAND plans_test)
