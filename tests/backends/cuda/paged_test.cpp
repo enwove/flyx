@@ -5127,6 +5127,18 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
       if (!synced) CK(cudaStreamSynchronize(stream));
       EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
 
+      // Reuse both slots and drain a short tail. Give each chunk a different pattern to catch stale slots.
+      const size_t n = h2d_cap + h2d_cap / 2 + 37;
+      for (size_t i = 0; i < n; ++i) src[i] ^= uint8_t(1 + i / (h2d_cap / 2));
+      size_t copied = 0;
+      auto copy = [&](uint8_t* d, const uint8_t* s, size_t len) {
+        std::memcpy(d, s, len);
+        copied += len;
+      };
+      EXPECT(copy_h2d_host_aware(dev_buf, src.data(), HostTier::pageable, n, stream, h2d_borrowed, h2d_cap));
+      EXPECT(copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, n, stream, d2h_cached, d2h_cap, copy));
+      EXPECT(copied == n && std::memcmp(src.data(), dst.data(), n) == 0);
+
       // 3. Async striped copy into WC pass_stage_buf_ -> H2D -> D2H bit-exact.
       const size_t kAsyncBytes = (size_t(6) << 20) + 777u;
       std::fill(dst.begin(), dst.begin() + ptrdiff_t(kAsyncBytes), 0);
