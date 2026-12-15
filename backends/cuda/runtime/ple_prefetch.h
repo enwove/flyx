@@ -73,8 +73,10 @@ class PlePrefetcher {
   void synchronize();
 
   // Early prefill prefetch (ABI 125): hashes and issues off-device table reads for [pos0, pos0 + n) in 2048-row
-  // slices (single slice for n <= 2048) before prefill planning and enter_prefill.  begin_prefill reuses the
-  // in-flight batch when its tokens and history match, with zero re-hash or re-read.  Best-effort: never throws.
+  // slices (single slice for n <= 2048) before prefill planning and enter_prefill.  When an earlier prefetch already
+  // covers a prefix of [pos0, pos0 + n), that prefix stays in flight and only the remaining tail is queued into a
+  // second lookahead slot so multi-pass prompts overlap SSD reads with GPU compute across pass boundaries.
+  // begin_prefill reuses matching batches with zero re-hash or re-read.  Best-effort: never throws.
   void prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
                        const int32_t* prev_tokens, int32_t n_prev) noexcept;
   // A prefill pass of n rows at pos0: tokens[0 .. n), prev_tokens the n_prev tokens right before pos0 (the last at
@@ -87,7 +89,10 @@ class PlePrefetcher {
   // The PLE rows of a prefill pass or sub-pass (ps.rows at the session's position) into ps.v.b.ple_embed.  A failed
   // read sets the session's latch and leaves the rows as they were: the pass's caller reports it.
   void materialize(const Pass& ps, const PleBlock& b);
-  // Waits for a read still in flight and gives back the pass's host memory.  Never throws.
+  // Keeps any early-prefetched tail past `next_pos` alive for the next prefill pass of the same prompt (promoting a
+  // lookahead batch if the current batch ended at or before `next_pos`), releasing everything else.  Never throws.
+  void finish_prefill_pass(int32_t next_pos) noexcept;
+  // Waits for any prefill read still in flight and gives back the pass's host memory.  Never throws.
   void end_prefill() noexcept;
 
   // A round's reads, from its embedding on (its rows' tokens built), of every lane.
@@ -148,7 +153,10 @@ class PlePrefetcher {
     std::vector<uint8_t> unique;
     // After `unique`, so that it is destroyed first: dropping a batch waits for its reads in flight into `unique`.
     backends::PackedRows::AsyncBatch batch;
+    int64_t end_pos() const noexcept { return int64_t(pos0) + int64_t(rows); }
+    bool has_storage() const noexcept { return active || batch.pending() || !unique.empty(); }
     void reset() noexcept;
+    void move_from(PassRows& src) noexcept;
   };
   struct Lane {
     int block = -1;  // flyx_bmodel::blocks index
@@ -165,16 +173,21 @@ class PlePrefetcher {
     bool round_open = false;
     int round_rows = 0;
     PassRows pass;
+    PassRows next;  // lookahead tail past pass.end_pos() for multi-pass prefill overlap
   };
   Lane& lane_of(const PleBlock& b);
   void issue_round(const Pass& ps, Lane& lane, const PleBlock& b);
   void close_round(Lane& lane, cudaStream_t st);
   bool fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& b);
-  // ids_ (rows rows at pos0) compacted by the slices that end at the rows `ends` gives (n_ends of them, the last
-  // `rows`; one slice where none), and their read issued.
-  static void issue_pass(Lane& lane, const std::vector<int32_t>& ids, int32_t pos0, int32_t rows, const int* ends,
-                         int n_ends);
-  void stream_rows(const Pass& ps, Lane& lane, const PleBlock& b);
+  // ids (rows rows at pos0) compacted by the slices that end at the rows `ends` gives (n_ends of them, the last
+  // `rows`; one slice where none), and their read issued into `dst`.
+  static void issue_into(Lane& lane, PassRows& dst, const std::vector<int32_t>& ids, int32_t pos0, int32_t rows,
+                         const int* ends, int n_ends);
+  static bool matches_range(const PassRows& p, int32_t history, int32_t pos0, const int32_t* tokens, int32_t n,
+                            const int32_t* prev_tokens, int32_t given) noexcept;
+  static bool ensure_collected(Lane& lane, PassRows& p, int64_t end, std::atomic<bool>* failed) noexcept;
+  void stream_segment(const Pass& ps, Lane& lane, const PleBlock& b, const PassRows& seg, int32_t pos, int count,
+                      int dst_row_off, int& slot_cursor);
 
   std::vector<std::unique_ptr<Lane>> lanes_;  // stable addresses: the ops point into them
   // fetch_decided's ops, one a lane and checkpoint list (a recapture finds its own): the graphs captured with them keep

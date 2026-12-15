@@ -2726,7 +2726,44 @@ void test_early_prefill_prefetch(const char* model, const flyx_backend_api* cpu)
     }
   }
 
-  // 3. Optional hook == nullptr works seamlessly and produces bit-identical output tokens.
+  // 3. Default chunking (prefill_chunk == 0) with prompt cuts looks ahead across cuts up to the 32K cap so a
+  //    double-buffered backend can stream across pass/cut boundaries without restarting on every cut.
+  {
+    EngineOptions eo_auto = eo;
+    eo_auto.prefill_chunk = 0;
+    Engine eng_auto;
+    if (!eng_auto.load(model, eo_auto, &err)) {
+      check(false, "early_prefill_prefetch: load auto-chunk engine: " + err);
+    } else {
+      Session s(&eng_auto);
+      check(s.init(&err), "early_prefill_prefetch: auto-chunk session init: " + err);
+      const std::vector<int32_t> p90 = prompt_of(90, 29);
+      GenerateRequest rq;
+      rq.prompt = p90;
+      rq.checkpoints = {24, 56};
+      rq.prefill_only = true;
+      GenerateResult r;
+      check(run(eng_auto, s, rq, &r, nullptr) == 0, "early_prefill_prefetch: auto-chunk with cuts prefills");
+      std::vector<EarlyPrefetchEvent> pfs;
+      for (const auto& ev : g_ep_events)
+        if (ev.kind == EarlyPrefetchEvent::kPrefetch) pfs.push_back(ev);
+      bool all_to_end = !pfs.empty();
+      for (const auto& pf : pfs) {
+        const int32_t exp_n = int32_t(p90.size()) - pf.pos;
+        const int32_t exp_prev_n = std::min(pf.pos, 8);
+        const std::vector<int32_t> exp_toks(p90.begin() + pf.pos, p90.end());
+        const std::vector<int32_t> exp_prev =
+            exp_prev_n > 0 ? std::vector<int32_t>(p90.begin() + pf.pos - exp_prev_n, p90.begin() + pf.pos)
+                           : std::vector<int32_t>{};
+        if (pf.n != exp_n || pf.tokens != exp_toks || pf.prev != exp_prev || pf.prev_null != (exp_prev_n == 0))
+          all_to_end = false;
+      }
+      check(all_to_end && pfs.front().pos == 0 && pfs.front().n == 90,
+            "early_prefill_prefetch: auto-chunk looks ahead across cuts to prompt end with exact history");
+    }
+  }
+
+  // 4. Optional hook == nullptr works seamlessly and produces bit-identical output tokens.
   {
     auto no_prefetch = *cpu;
     check(no_prefetch.prefill_prefetch == nullptr, "early_prefill_prefetch: cpu_ref leaves prefill_prefetch nullptr");

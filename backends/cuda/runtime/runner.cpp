@@ -549,10 +549,15 @@ void check_idle(flyx_seq* s, bool recover = false) {
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   if (!s) return no_sequence("prefill_ex");
   // The pass's PLE rows off the device (including any early prefetch from prefill_prefetch, ABI 125) are released
-  // however this call ends, including validation or check_idle failures before begin_prefill runs.
+  // however this call ends, except when an intermediate pass completes cleanly and keeps an early-prefetched tail
+  // alive for the next pass of the same prompt (finish_prefill_pass).
   struct PleRows {
     flyx_seq* s;
-    ~PleRows() { s->ple_prefetch.end_prefill(); }
+    bool keep_tail = false;
+    ~PleRows() {
+      if (keep_tail) s->ple_prefetch.finish_prefill_pass(s->position);
+      else s->ple_prefetch.end_prefill();
+    }
   } ple_rows{s};
   std::shared_lock residency(s->m->residency_mu);
   if (s->m->residency_failed) return fail("prefill: unusable weight residency");
@@ -814,6 +819,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       check_ple_io(s);
     }
     CK(cudaGetLastError());
+    if (in->return_to_decode == 0 && !sample_last) ple_rows.keep_tail = true;
     return 0;
   });
 }
@@ -2274,6 +2280,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!s) return no_sequence("launch");
+  s->ple_prefetch.end_prefill();
   std::shared_lock residency(s->m->residency_mu);
   if (s->m->residency_failed) return fail("launch: unusable weight residency");
   s->m->residency_barrier.store(nullptr);
@@ -2645,6 +2652,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     if (!plans[i] || seqs[i]->m != plans[i]->m) return fail("launch_batch: invalid plan");
   }
   if (n == 1) return launch(plans[0], seqs[0], gens[0]);
+  for (int i = 0; i < n; ++i) seqs[i]->ple_prefetch.end_prefill();
   flyx_bmodel* m = seqs[0]->m;
   std::shared_lock residency(m->residency_mu);
   if (m->residency_failed) return fail("launch_batch: unusable weight residency");

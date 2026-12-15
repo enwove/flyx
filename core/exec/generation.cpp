@@ -460,34 +460,42 @@ bool Generation::prefill(bool wait) {
   const bool use_unified_prefill = unified_active_ && !e_->owns_forced_shape(*s_);
   if (api_->prefill_prefetch && s_->seq() && pos_ < n_ && req_.prompt_embed_rows.empty() && held_rows_.empty()) {
     // ABI 125: start host-side off-device table prefetch (e.g. PLE on disk) before resource_lock, UnifiedPlanner::plan()
-    // and enter_prefill so SSD reads overlap with prompt planning and phase-0 publish without touching device state.
-    constexpr int kEarlyPrefetchCap = 32768;
-    int pf_n = 0;
-    if (use_unified_prefill && unified_prefill_schedule_.split && unified_prefill_schedule_.cursor.pos == pos_) {
-      plan::PrefillPassCursor cur = unified_prefill_schedule_.cursor;
-      plan::PrefillPass planned_next;
-      if (unified_prefill_schedule_.split->next(&cur, &planned_next) && planned_next.rows > 0)
-        pf_n = std::min(planned_next.rows, kEarlyPrefetchCap);
+    // and enter_prefill so SSD reads overlap with prompt planning, phase-0 publish, and consecutive passes of a
+    // multi-pass prompt without touching device state.  64K covers two 32K passes (~40 MiB unique rows worst-case) so
+    // even a 32K Pass 1 overlaps Pass 2's reads.
+    constexpr int kEarlyPrefetchCap = 65536;
+    const int raw_explicit =
+        req_.prefill_chunk_override > 0 ? req_.prefill_chunk_override : e_->options().prefill_chunk;
+    const int eff_align = std::max(align, 1);
+    int cap = kEarlyPrefetchCap;
+    if (raw_explicit > 0) {
+      const int aligned_chunk = std::max(eff_align, raw_explicit / eff_align * eff_align);
+      cap = std::min(cap, aligned_chunk);
     }
-    if (pf_n <= 0) {
-      // With align > 1 a pass may cross cuts_[cut_] (keeping its intra-pass snapshot) but never a second cut; with
-      // align <= 1 no cut is crossed.
-      const size_t stop_cut = align > 1 ? cut_ + 1 : cut_;
-      const int pf_end =
-          (stop_cut < cuts_.size() && cuts_[stop_cut] > pos_ && cuts_[stop_cut] < n_) ? cuts_[stop_cut] : n_;
-      const int raw_explicit =
-          req_.prefill_chunk_override > 0 ? req_.prefill_chunk_override : e_->options().prefill_chunk;
-      const int eff_align = std::max(align, 1);
-      int cap = kEarlyPrefetchCap;
-      if (raw_explicit > 0) {
-        const int aligned_chunk = std::max(eff_align, raw_explicit / eff_align * eff_align);
-        cap = std::min(cap, aligned_chunk);
+    if (!use_unified_prefill) {
+      const int chunk = e_->active_prefill_chunk(*s_);
+      if (chunk > 0) cap = std::min(cap, chunk);
+    }
+    int pf_n = 0;
+    if (use_unified_prefill && raw_explicit == 0) {
+      // Look ahead across passes and prompt cuts up to cap so double-buffered off-device PLE reads keep streaming
+      // through pass boundaries instead of restarting on each pass.
+      pf_n = std::min(n_ - pos_, cap);
+    } else {
+      if (use_unified_prefill && unified_prefill_schedule_.split && unified_prefill_schedule_.cursor.pos == pos_) {
+        plan::PrefillPassCursor cur = unified_prefill_schedule_.cursor;
+        plan::PrefillPass planned_next;
+        if (unified_prefill_schedule_.split->next(&cur, &planned_next) && planned_next.rows > 0)
+          pf_n = std::min(planned_next.rows, cap);
       }
-      if (!use_unified_prefill) {
-        const int chunk = e_->active_prefill_chunk(*s_);
-        if (chunk > 0) cap = std::min(cap, chunk);
+      if (pf_n <= 0) {
+        // With align > 1 a pass may cross cuts_[cut_] (keeping its intra-pass snapshot) but never a second cut; with
+        // align <= 1 no cut is crossed.
+        const size_t stop_cut = align > 1 ? cut_ + 1 : cut_;
+        const int pf_end =
+            (stop_cut < cuts_.size() && cuts_[stop_cut] > pos_ && cuts_[stop_cut] < n_) ? cuts_[stop_cut] : n_;
+        pf_n = std::min(pf_end - pos_, cap);
       }
-      pf_n = std::min(pf_end - pos_, cap);
     }
     if (pf_n > 0) {
       constexpr int kMaxPrev = 8;

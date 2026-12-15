@@ -25,6 +25,7 @@
 #include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
+#include "ops/ple/hash.h"
 
 #include <cuda_runtime.h>
 
@@ -8153,6 +8154,195 @@ void test_object_va_slab_suballoc_and_grow_coalescing() {
   EXPECT(host_pool.lent_bytes() == 0);
 }
 
+void test_ple_prefetch_cross_pass_double_buffer() {
+  constexpr int kTableRows = 4096;
+  constexpr int kNgram = 4;
+  constexpr int kHeadsPerOrder = 2;
+  constexpr int kHeads = (kNgram - 1) * kHeadsPerOrder;  // 6
+  constexpr int kRowWidth = 16;
+  constexpr size_t kStride = size_t(kRowWidth) * sizeof(uint16_t);  // BF16 = 32 bytes/row
+
+  // Build deterministic BF16 table in memory served through PackedRows disk read_at (hot_bytes = 0 so every batch
+  // read increments PackedRows::stats().batches and pages_read).
+  std::vector<uint8_t> table_bytes(size_t(kTableRows) * kStride, 0);
+  auto encode_bf16 = [](float v) -> uint16_t {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    return uint16_t(bits >> 16);
+  };
+  for (int row = 0; row < kTableRows; ++row) {
+    auto* dst = reinterpret_cast<uint16_t*>(table_bytes.data() + size_t(row) * kStride);
+    for (int d = 0; d < kRowWidth; ++d) {
+      // Exact in BF16 (small integer / quarter steps) so decoded float32 matches bit-for-bit.
+      const float val = float((row % 127) - 63) + 0.25f * float(d % 4);
+      dst[d] = encode_bf16(val);
+    }
+  }
+  struct MemFile {
+    const uint8_t* data;
+    size_t size;
+    std::atomic<uint64_t> read_calls{0};
+    static int read_at(const void* ctx, uint64_t off, void* dst, size_t n) {
+      auto* self = const_cast<MemFile*>(static_cast<const MemFile*>(ctx));
+      self->read_calls.fetch_add(1, std::memory_order_relaxed);
+      if (off + n > self->size) return -1;
+      std::memcpy(dst, self->data + off, n);
+      return 0;
+    }
+  } mf{table_bytes.data(), table_bytes.size()};
+
+  flyx_tensor_view tv{};
+  tv.ndim = 2;
+  tv.shape[0] = kTableRows;
+  tv.shape[1] = kRowWidth;
+  tv.dtype = FLYX_DT_BF16;
+  tv.nbytes = table_bytes.size();
+  tv.file = &mf;
+  tv.read_at = MemFile::read_at;
+  tv.file_offset = 0;
+
+  flyx::backends::PackedRows::Options ropts;
+  ropts.io_threads = 2;
+  auto store = std::make_shared<flyx::backends::PackedRows>(tv, FLYX_PLE_DISK, /*hot_bytes=*/0, /*host_room=*/0, ropts);
+
+  flyx_bmodel m;
+  PleBlock pb;
+  pb.dims.ngram = kNgram;
+  pb.dims.heads_per_order = kHeadsPerOrder;
+  pb.dims.row_width = kRowWidth;
+  pb.dims.eos = 0;
+  pb.host_multipliers = {1315423911ull, 2654435761ull, 2246822519ull, 3266489917ull};
+  pb.host_offsets = {0, 512, 1024, 1536, 2048, 2560};
+  pb.host_moduli = {512, 512, 512, 512, 512, 512};
+  pb.state = 0;
+  pb.dtype = FLYX_DT_BF16;
+  pb.scale = 1.0f;
+  pb.stride = kStride;
+  pb.store = store;
+  m.blocks.push_back(pb);
+
+  flyx_seq seq;
+  seq.m = &m;
+  CK(cudaStreamCreateWithFlags(&seq.st, cudaStreamNonBlocking));
+  seq.ple_prefetch.allocate(&seq, &m, &seq.ple_failed);
+
+  constexpr int kTotalToks = 80;
+  std::vector<int32_t> tokens(kTotalToks);
+  for (int i = 0; i < kTotalToks; ++i) tokens[size_t(i)] = 5 + (i * 19 + 3) % 97;
+
+  // Compute expected decoded float32 output for every [pos, pos + n) via host hash_pass.
+  auto verify_materialize = [&](int32_t pos0, int n, const int32_t* toks, const int32_t* prev, int32_t n_prev) {
+    const size_t floats = size_t(n) * size_t(kHeads) * size_t(kRowWidth);
+    float* dev_out = nullptr;
+    CK(cudaMalloc(&dev_out, floats * sizeof(float)));
+    CK(cudaMemsetAsync(dev_out, 0, floats * sizeof(float), seq.st));
+    seq.position = pos0;
+    Pass ps{};
+    ps.s = &seq;
+    ps.rows = n;
+    ps.v.L.st = seq.st;
+    ps.v.b.ple_embed = dev_out;
+    seq.ple_prefetch.materialize(ps, std::get<PleBlock>(m.blocks[0]));
+    EXPECT(!seq.ple_failed.load(std::memory_order_acquire));
+    std::vector<float> got(floats, -999.0f);
+    CK(cudaMemcpyAsync(got.data(), dev_out, floats * sizeof(float), cudaMemcpyDeviceToHost, seq.st));
+    CK(cudaStreamSynchronize(seq.st));
+    CK(cudaFree(dev_out));
+
+    std::vector<int32_t> ids(size_t(n) * size_t(kHeads));
+    flyx::ops::ple::hash_pass(pb.dims, pb.host_multipliers.data(), pb.host_offsets.data(), pb.host_moduli.data(), pos0,
+                              toks, n, prev, n_prev, ids.data());
+    bool exact = true;
+    for (int r = 0; r < n && exact; ++r) {
+      for (int h = 0; h < kHeads && exact; ++h) {
+        const int32_t row_id = ids[size_t(r) * size_t(kHeads) + size_t(h)];
+        for (int d = 0; d < kRowWidth; ++d) {
+          const float want = float((row_id % 127) - 63) + 0.25f * float(d % 4);
+          if (got[(size_t(r) * size_t(kHeads) + size_t(h)) * size_t(kRowWidth) + size_t(d)] != want) {
+            exact = false;
+            break;
+          }
+        }
+      }
+    }
+    EXPECT(exact);
+  };
+
+  // Case A: 2-pass reuse — prefetch [0, 64), run Pass 1 [0, 32) in two sub-passes, keep tail via finish_prefill_pass,
+  // then prefetch+run Pass 2 [32, 64) with ZERO extra PackedRows batches or disk reads.
+  store->reset_stats();
+  seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 64, nullptr, 0);
+  EXPECT(store->stats().batches == 1);
+  const int subs_a[3] = {0, 16, 32};
+  seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 32, nullptr, 0, subs_a, 2);
+  EXPECT(store->stats().batches == 1);
+  verify_materialize(0, 16, tokens.data(), nullptr, 0);
+  verify_materialize(16, 16, tokens.data() + 16, tokens.data(), 16);
+  seq.ple_prefetch.finish_prefill_pass(32);
+
+  seq.ple_prefetch.prefetch_prompt(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
+  seq.ple_prefetch.begin_prefill(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
+  EXPECT(store->stats().batches == 1);  // zero re-read on Pass 2!
+  verify_materialize(32, 32, tokens.data() + 32, tokens.data() + 24, 8);
+  seq.ple_prefetch.end_prefill();
+
+  // Case B: 3-pass double-buffered lookahead (`pass` + `next`) with boundary straddling and promotion.
+  // Prefetch [0, 48) -> Pass 1 [0, 24) -> finish(24) -> prefetch [24, 72) queues ONLY [48, 72) into `next` ->
+  // Pass 2 straddles [24, 56) across `pass` [24, 48) + `next` [48, 56) -> finish(56) promotes `next` -> Pass 3 [56, 72).
+  store->reset_stats();
+  seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 48, nullptr, 0);
+  EXPECT(store->stats().batches == 1);
+  seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 24, nullptr, 0);
+  EXPECT(store->stats().batches == 1);
+  verify_materialize(0, 24, tokens.data(), nullptr, 0);
+  seq.ple_prefetch.finish_prefill_pass(24);
+
+  seq.ple_prefetch.prefetch_prompt(&m, 24, tokens.data() + 24, 48, tokens.data() + 16, 8);
+  EXPECT(store->stats().batches == 2);  // `pass` kept [24, 48), `next` queued [48, 72)
+  seq.ple_prefetch.begin_prefill(&m, 24, tokens.data() + 24, 32, tokens.data() + 16, 8);
+  EXPECT(store->stats().batches == 2);  // straddling [24, 56) reuses `pass` + `next` with zero extra batch!
+  verify_materialize(24, 32, tokens.data() + 24, tokens.data() + 16, 8);
+  seq.ple_prefetch.finish_prefill_pass(56);  // promotes `next` [48, 72) -> `pass`
+
+  seq.ple_prefetch.prefetch_prompt(&m, 56, tokens.data() + 56, 16, tokens.data() + 48, 8);
+  seq.ple_prefetch.begin_prefill(&m, 56, tokens.data() + 56, 16, tokens.data() + 48, 8);
+  EXPECT(store->stats().batches == 2);  // Pass 3 [56, 72) served from promoted `next`, still 2 batches total!
+  verify_materialize(56, 16, tokens.data() + 56, tokens.data() + 48, 8);
+  seq.ple_prefetch.end_prefill();
+
+  // Case C: History mismatch inside ngram-1 window invalidates retained tail and re-hashes with mutated history.
+  store->reset_stats();
+  seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 64, nullptr, 0);
+  EXPECT(store->stats().batches == 1);
+  seq.ple_prefetch.finish_prefill_pass(32);
+  std::vector<int32_t> bad_prev(tokens.begin() + 24, tokens.begin() + 32);
+  bad_prev.back() += 1;  // flip pos 31, inside ngram-1 history of pos 32!
+  seq.ple_prefetch.begin_prefill(&m, 32, tokens.data() + 32, 32, bad_prev.data(), int32_t(bad_prev.size()));
+  EXPECT(store->stats().batches == 2);  // must miss and re-issue!
+  verify_materialize(32, 32, tokens.data() + 32, bad_prev.data(), int32_t(bad_prev.size()));
+  seq.ple_prefetch.end_prefill();
+
+  // Case D: Single pass wider than early prefetch keeps `pass` prefix alive (zero cancelled batches) and queues only
+  // the uncovered tail into `next`.
+  store->reset_stats();
+  const uint64_t cancelled_before = flyx::backends::PackedRows::cancelled_batches_for_test();
+  seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 32, nullptr, 0);
+  EXPECT(store->stats().batches == 1);
+  const int subs_d[5] = {0, 16, 32, 48, 64};
+  seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 64, nullptr, 0, subs_d, 4);
+  EXPECT(store->stats().batches == 2);  // [0, 32) kept in `pass`, [32, 64) issued into `next`
+  EXPECT(flyx::backends::PackedRows::cancelled_batches_for_test() == cancelled_before);
+  verify_materialize(0, 16, tokens.data(), nullptr, 0);
+  verify_materialize(16, 16, tokens.data() + 16, tokens.data(), 16);
+  verify_materialize(32, 16, tokens.data() + 32, tokens.data() + 24, 8);
+  verify_materialize(48, 16, tokens.data() + 48, tokens.data() + 40, 8);
+  seq.ple_prefetch.end_prefill();
+
+  seq.ple_prefetch.release();
+  CK(cudaStreamDestroy(seq.st));
+  seq.st = nullptr;
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -8257,6 +8447,7 @@ int main() {
   run("test_final_pass_inplace_promotion", test_final_pass_inplace_promotion);
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
   run("test_object_va_slab_suballoc_and_grow_coalescing", test_object_va_slab_suballoc_and_grow_coalescing);
+  run("test_ple_prefetch_cross_pass_double_buffer", test_ple_prefetch_cross_pass_double_buffer);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;
