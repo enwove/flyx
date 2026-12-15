@@ -260,6 +260,33 @@ dl.kv dd { margin: 0; font-family: var(--mono); font-size: 12.5px; text-align: r
 .sysnote { font-family: var(--mono); font-size: 11.5px; color: var(--faint); margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--border);
            white-space: pre-line; overflow-wrap: anywhere; line-height: 1.6; }
 .fill { display: grid; grid-template-columns: 30px minmax(0, 1fr) auto; gap: 12px; align-items: center; font-size: 13px; padding: 5px 0; }
+/* The System strip: a tile each for the CPU, RAM, disks, GPU link, GPU and VRAM in one panel, parted by hairlines.  A
+   tile: its name and the scale's top over a hairline at that top; the figure at the left, the samples at the right
+   from the hairline down; a line of detail under both, the tile's full width. */
+[data-style] .pane.sys, .pane.sys { padding: 0; overflow: hidden; container-type: inline-size; }
+.pane.sys .pane-h { padding: 20px var(--px) 0; margin-bottom: 14px; flex-wrap: wrap; }
+.sys .legend { flex-wrap: wrap; }
+.sys .legend span::before { background: var(--chart); }
+.sys .legend .lg-own::before { height: 8px; width: 10px; border-radius: 2px; opacity: 0.45; }
+.sys .legend .lg-dash::before { width: 14px; background: repeating-linear-gradient(90deg, var(--chart) 0 3px, transparent 3px 6px); }
+.sysgrid { display: grid; grid-template-columns: repeat(var(--n, 6), minmax(0, 1fr)); gap: 1px; background: var(--border);
+           border-top: 1px solid var(--border); }
+.st { position: relative; background: var(--surface); height: 132px; padding: 11px 14px 0; min-width: 0; cursor: crosshair; }
+.st-h { position: relative; z-index: 1; display: flex; align-items: baseline; gap: 7px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+.st-h .name { color: var(--text); font-weight: 500; }
+.st-h .extra { font-size: 11px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; }
+.st-h .max { margin-left: auto; font-family: var(--mono); font-size: 10.5px; color: var(--faint); }
+.st-v { position: relative; z-index: 1; margin-top: 12px; display: flex; align-items: baseline; gap: 5px; white-space: nowrap;
+        text-shadow: 0 0 6px var(--surface), 0 0 3px var(--surface), 0 0 1px var(--surface); }
+.st-v b { font-family: var(--mono); font-size: 28px; font-weight: 500; letter-spacing: -0.03em; line-height: 1; }
+.st-v small { font-size: 12.5px; color: var(--muted); }
+.st-sub { position: absolute; left: 14px; right: 14px; bottom: 8px; font-size: 11.5px; font-variant-numeric: tabular-nums;
+          color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.st-sub i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; background: var(--chart); opacity: 0.55;
+            margin-right: 5px; vertical-align: 0; }
+.st canvas { position: absolute; right: 0; top: 30px; width: 62%; height: calc(100% - 58px); display: block; }
+@container (max-width: 1080px) { .sysgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container (max-width: 520px) { .sysgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .fill .bar { margin-top: 0; }
 .fill .n { font-family: var(--mono); font-size: 12px; color: var(--muted); }
 .memrow { margin-bottom: 18px; }
@@ -389,6 +416,9 @@ textarea:focus, input:focus, select:focus { outline: none; border-color: var(--a
 .srv-dr .dr { display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
 .srv-dr .dr .k { font-weight: 600; }
 .srv-dr .dr .f { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.srv-dr .dr .dr-act { margin-left: auto; }
+.srv-dr .dr.gone .k, .srv-dr .dr.gone .f { color: var(--faint); text-decoration: line-through; }
+.srv-dr > .sd-what { font-family: var(--sans); font-size: 12px; color: var(--faint); }
 .banner { grid-column: 1 / -1; display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-radius: var(--r-lg); font-size: 13px; line-height: 1.5; }
 .banner.hint { background: var(--primary-soft); }
 .banner.warn { background: color-mix(in srgb, var(--warning-tone) 16%, transparent); }
@@ -676,9 +706,14 @@ hr.div { border: 0; border-top: 1px solid var(--border); margin: 20px 0 16px; }
 /* chat */
 .chat { display: grid; grid-template-rows: minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; }
 .msgs { overflow-y: auto; padding: 32px 28px 16px; }
-/* The history, from the button at the page's top right: the conversations kept in this browser, the newest first. */
+/* At the page's top right: a new conversation, and the history (the conversations kept in this browser, the newest
+   first) under its button. */
 .chat { position: relative; }
-.histwrap { position: absolute; top: 10px; right: 14px; z-index: 6; }
+.chat-tools { position: absolute; top: 10px; right: 14px; z-index: 6; display: flex; align-items: center; gap: 6px; }
+.chat-tools > .btn { height: 30px; background: var(--surface); }
+.chat-tools > .btn:hover { background: var(--surface-2); }
+.chat-tools > .btn svg.i { width: 14px; height: 14px; }
+.histwrap { position: relative; }
 .histwrap > .iconbtn { background: var(--surface); }
 .hist { position: absolute; right: 0; top: calc(100% + 6px); width: min(340px, calc(100vw - 48px)); display: flex; flex-direction: column;
         max-height: min(520px, calc(100vh - 160px)); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md);

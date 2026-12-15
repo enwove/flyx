@@ -2,9 +2,10 @@
 """Check the Overview page and the sidebar with Playwright against stubbed telemetry: the throughput chart's two axes
 (tokens out left, prompt tokens computed right) and the decode and prefill speeds over it in each phase; speculative
 decoding (tokens a round and the share of drafts accepted, the request's and each second's); the recent requests'
-cache hit and the count beside "View all", no row of figures since start; the device's load and power as bars; and
-VRAM and RAM as bars of flyx's part and the rest, in the Host pane, the open sidebar and the collapsed rail.  Use --browser msedge for Edge;
---shots DIR keeps screenshots."""
+cache hit and the count beside "View all", no row of figures since start; the System strip's tiles (CPU, RAM, disks,
+the GPU's link, the GPU and VRAM: each figure, its line of detail and the scale's top, one tooltip for the second
+pointed at, the GPU's three gone without a device); and VRAM and RAM as bars of flyx's part and the rest, in the Host
+pane, the open sidebar and the collapsed rail.  Use --browser msedge for Edge; --shots DIR keeps screenshots."""
 import argparse
 import copy
 from pathlib import Path
@@ -51,7 +52,8 @@ def telemetry():
                        "sessions": [{"id": 1, "tokens": 2120}]},
             "device": {"name": "NVIDIA GeForce RTX 5070 Ti", "util": 40, "mem_util": 30, "mem_used": 12 * GiB,
                        "mem_total": 16 * GiB, "temp_c": 55, "power_w": 120, "power_limit_w": 300, "sm_clock_mhz": 2800,
-                       "pcie_gen": 5, "pcie_width": 16, "fan": 30, "mem_clock_mhz": 14000, "clock_limits": ""},
+                       "pcie_gen": 5, "pcie_width": 16, "fan": 30, "mem_clock_mhz": 14000, "clock_limits": "",
+                       "pcie_to_gpu_bytes_s": 8.1e9, "pcie_from_gpu_bytes_s": 0.2e9},
             "process": {"cpu_s": 10, "rss": GiB, "ram": 3 * GiB},  # the K/V's host memory outside the resident set
             "system": {"ram_total": 32 * GiB, "ram_available": 20 * GiB, "cpus": 16, "cpu_s": 1000},
             "totals": {"requests": 12, "errors": 0, "cancelled": 1, "prompt_tokens": 2000, "reused_tokens": 1700,
@@ -66,8 +68,13 @@ def check(page, shots):
 
     def api(route):
         if "/telemetry" in route.request.url:
+            assert "pcie=1" in route.request.url, route.request.url  # the page asks for the link's traffic
             body = copy.deepcopy(tm["now"])
-            body["sampled_at"] = time.time()
+            now = body["sampled_at"] = time.time()
+            # Counters that run on: the server's process at 2 processors, the machine at 4 of its 16; the disks
+            # reading 300 MB and writing 2 MB a second.
+            body["process"]["cpu_s"] = now * 2
+            body["system"].update(cpu_s=now * 4, disk_read_bytes=int(now * 300e6), disk_written_bytes=int(now * 2e6))
             return route.fulfill(json=body)
         return route.fulfill(json={})
 
@@ -146,10 +153,45 @@ def check(page, shots):
     page.mouse.move(0, 0)
     assert page.locator(".pane h2", has_text="GPU").count() == 0, "the GPU chart is gone"
 
-    # The device's load and power as bars, its name in the pane's head.
+    # The device's name in its pane's head; its load and power are the System strip's, not the pane's.
     expect(page.locator("#ov-device .aside")).to_have_text("RTX 5070 Ti")
-    expect(page.locator("#ov-util .mk .v")).to_have_text("40%")
-    expect(page.locator("#ov-power .mk .v")).to_have_text("120 / 300 W")
+    assert page.locator("#ov-util, #ov-power").count() == 0
+
+    # The System strip: a tile each, its figure now, its line of detail and the top of its scale.
+    tiles = page.locator("#ov-system .st")
+    expect(tiles.locator(".name")).to_have_text(["CPU", "RAM", "Disk", "PCIe", "GPU", "VRAM"])
+    want = {"cpu": ("25%", "FLYX 2.0 / 16 cores", "100%"),
+            "ram": ("12.0GiB", "FLYX 3.0 GiB · 38%", "32.0 GiB"),
+            "disk": ("302MB/s", "read 300 · write 2.0 MB/s", "500 MB/s"),
+            "pcie": ("8.3GB/s", "H2D 8.1 · D2H 0.2 GB/s", "10 GB/s"),
+            "gpu": ("40%", "55 °C · 120 / 300 W", "100%"),
+            "vram": ("12.0GiB", "FLYX 10.5 · others 1.5", "16.0 GiB")}
+    for tile, (value, sub, top) in want.items():
+        expect(page.locator("#st-" + tile + " .st-v")).to_have_text(value)
+        expect(page.locator("#st-" + tile + " .st-sub")).to_have_text(sub)
+        expect(page.locator("#st-" + tile + " .max")).to_have_text(top)
+    expect(page.locator("#st-pcie .extra")).to_have_text("gen 5 x16")
+    for tile in want:  # every tile draws its samples
+        inked = page.locator("#st-" + tile + " canvas").evaluate("""c => { const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+            let n = 0; for (let i = 3; i < d.length; i += 4) n += d[i] > 0; return n; }""")
+        assert inked > 20, "%s: nothing drawn (%d pixels)" % (tile, inked)
+    # Pointing at a tile: the second's figures in one tooltip, the same second marked in every tile.
+    systip = page.locator("#ov-system .tip")
+    for tile, said in (("cpu", "CPU 25% · FLYX 13% (2.0 cores)"), ("gpu", "GPU 40% · 120 W · 2,800 MHz"),
+                       ("disk", "Disk read 300 MB/s · write 2.0 MB/s")):
+        cbox = page.locator("#st-" + tile + " canvas").bounding_box()
+        page.mouse.move(cbox["x"] + cbox["width"] * 0.97, cbox["y"] + cbox["height"] / 2)
+        expect(systip).to_be_visible()
+        assert re.sub(r"^\d\d:\d\d:\d\d\s+", "", systip.inner_text()) == said, systip.inner_text()
+    page.mouse.move(0, 0)
+    expect(systip).to_be_hidden()
+    # Without a device's figures the GPU's tiles go; the machine's stay.
+    tm["now"]["device"] = None
+    expect(tiles.locator(".name")).to_have_text(["CPU", "RAM", "Disk"])
+    tm["now"]["device"] = telemetry()["device"]
+    expect(tiles).to_have_count(6)
+    host = page.locator("#ov-host dt").all_inner_texts()
+    assert host == ["Uptime"], host
 
     # The chart draws the right axis (labels right of the plot) and both series in its tooltip.
     canvas = page.locator("#ov-throughput canvas")
@@ -186,8 +228,6 @@ def check(page, shots):
             page.wait_for_timeout(100)
         assert ok(got), got
 
-    parts(page.locator("#ov-util .mbar"), [["own", 40.0]])
-    parts(page.locator("#ov-power .mbar"), [["own", 40.0]])
     parts(vram.locator(".mbar"), [["own", 65.6], ["oth", 9.4]])
     parts(ram.locator(".mbar"), [["own", 9.4], ["oth", 28.1]])
     assert "FLYX 10.5 GiB · others 1.5 GiB · free 4.0 GiB" == vram.locator(".mbar").get_attribute("title")
@@ -228,6 +268,10 @@ def check(page, shots):
     expect(fig).to_have_text("150.2Decoding tok/s，当前4,000Prefill tok/s，本条")
     expect(spec).to_have_text("15.00接受长度，当前93%接受率，当前")
     expect(vram.locator(".mleg").locator("span")).to_have_text(["FLYX 10.5 GiB", "其他 1.5 GiB"])
+    expect(page.locator("#ov-system h2")).to_have_text("系统")
+    expect(tiles.locator(".name")).to_have_text(["CPU", "内存", "磁盘", "PCIe", "GPU", "显存"])
+    expect(page.locator("#st-cpu .st-sub")).to_have_text("FLYX 2.0 / 16 个核心")
+    expect(page.locator("#st-disk .st-sub")).to_have_text("读 300 · 写 2.0 MB/s")
     expect(page).to_have_title("▸ tiny · FLYX")
     if shots:
         page.screenshot(path=str(Path(shots) / "overview-zh.png"), full_page=True)
@@ -245,5 +289,5 @@ if __name__ == "__main__":
             check(browser.new_page(viewport={"width": 1500, "height": 950}), args.shots)
         finally:
             browser.close()
-    print("The Overview showed both speeds, speculative decoding, the cache hit, the device's load and power, and VRAM "
+    print("The Overview showed both speeds, speculative decoding, the cache hit, the System strip's six tiles, and VRAM "
           "and RAM as flyx's part and the rest.")

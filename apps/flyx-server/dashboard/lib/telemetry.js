@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // GET /v1/telemetry once a second (apps/flyx-server/telemetry.cpp), and what the page keeps of it: the last answer,
-// and ten minutes of the server's per-second counts (tokens out, prompt tokens computed, rounds verified, their drafts
-// and the drafts accepted).  The page draws from `live` on every change.
+// ten minutes of the server's per-second counts (tokens out, prompt tokens computed, rounds verified, their drafts
+// and the drafts accepted), and ten minutes of the machine's figures, one sample a poll.  The page draws from `live`
+// on every change.
 import { headers } from "./api.js";
 
 export const ttftSeconds = (r) => Number.isFinite(r.ttft_ms) && r.ttft_ms >= 0 ? r.ttft_ms / 1000 : null;
@@ -47,14 +48,46 @@ export function memoryOf(t) {
   };
 }
 
+const num = (v) => typeof v === "number" && isFinite(v) ? v : null;
+
+// The machine at one answer, for the Overview's System strip: the CPU in use (cpu) and flyx's part (cpuOwn), in
+// percent of all its processors; the RAM and VRAM in use and flyx's part (bytes); the disks' reads and writes and the
+// GPU link's traffic to and from the GPU (bytes a second; the disks' since the answer before); the GPU's load (%),
+// temperature, power and SM clock.  null where the server gave no figure.
+function machineSample(t) {
+  const sys = t.system || {}, d = t.device || {}, m = memoryOf(t);
+  const disk = num(sys.disk_read_bytes) !== null && num(sys.disk_written_bytes) !== null
+    ? { t: t.sampled_at, read: sys.disk_read_bytes, written: sys.disk_written_bytes } : null;
+  let diskR = null, diskW = null;
+  // Counters that went back (a disk gone, a counter reset) give no rate for the second.
+  if (disk && prevDisk && disk.t > prevDisk.t && disk.read >= prevDisk.read && disk.written >= prevDisk.written) {
+    diskR = (disk.read - prevDisk.read) / (disk.t - prevDisk.t);
+    diskW = (disk.written - prevDisk.written) / (disk.t - prevDisk.t);
+  }
+  prevDisk = disk;
+  const cpu = num(t._sys_cpu);
+  const cpuOwn = num(t._cpu) !== null && sys.cpus > 0 ? Math.max(0, t._cpu / sys.cpus) : null;
+  return {
+    t: t.sampled_at, cpus: num(sys.cpus),
+    cpu, cpuOwn: cpuOwn !== null && cpu !== null ? Math.min(cpu, cpuOwn) : cpuOwn,
+    ram: m.ram ? m.ram.used : null, ramOwn: m.ram ? m.ram.own : null, ramTotal: m.ram ? m.ram.total : null,
+    diskR, diskW,
+    h2d: num(d.pcie_to_gpu_bytes_s), d2h: num(d.pcie_from_gpu_bytes_s),
+    gpu: num(d.util), temp: num(d.temp_c), power: num(d.power_w), powerLimit: num(d.power_limit_w),
+    clock: num(d.sm_clock_mhz),
+    vram: m.vram ? m.vram.used : null, vramOwn: m.vram ? m.vram.own : null, vramTotal: m.vram ? m.vram.total : null,
+  };
+}
+
 export const live = {
   last: null,             // the last answer, with _cpu (the process's CPU %, of one processor) and _sys_cpu (the
                           // machine's, of all its processors), each from two answers
   bySecond: new Map(),    // whole second -> {out, pre, rounds, drafted, accepted}: the server's counts of the second
+  system: [],             // the machine at each poll, oldest first: see machineSample
   notice: null,           // {msg, withKey}: the server is away, or wants its key
   offline: false,
 };
-let failing = 0, prevCpu = null, prevSys = null;
+let failing = 0, prevCpu = null, prevSys = null, prevDisk = null;
 const listeners = new Set();
 const changed = () => { for (const f of listeners) f(); };
 export function onLive(f) {
@@ -72,7 +105,7 @@ function away(msg) {
 export async function poll() {
   let r;
   try {
-    r = await fetch("/v1/telemetry?recent=40", { headers: headers(), cache: "no-store" });
+    r = await fetch("/v1/telemetry?recent=40&pcie=1", { headers: headers(), cache: "no-store" });
   } catch (e) {
     return away("The server does not answer: stopped, or restarting. Retrying.");
   }
@@ -91,6 +124,8 @@ export async function poll() {
   if (prevSys && sys.cpu_s > 0 && sys.cpus > 0 && t.sampled_at > prevSys.t)
     t._sys_cpu = Math.max(0, Math.min(100, (sys.cpu_s - prevSys.cpu) / (t.sampled_at - prevSys.t) / sys.cpus * 100));
   if (sys.cpu_s > 0) prevSys = { t: t.sampled_at, cpu: sys.cpu_s };
+  live.system.push(machineSample(t));
+  while (live.system.length && live.system[0].t < t.sampled_at - 600) live.system.shift();
   // The server counts each of the last 60 whole seconds: a reply between two polls shows too.  A count a server
   // before it did not give stays null.
   const rates = t.rates || {}, base = Math.floor(t.sampled_at);

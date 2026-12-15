@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/os/cgroup_memory.h"
+#include "core/os/disk_bytes.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
 
@@ -20,6 +21,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 
 #include <algorithm>
 #include <atomic>
@@ -704,6 +706,25 @@ double system_cpu_seconds() {
     if (!(f >> x)) return 0;
   const long hz = sysconf(_SC_CLK_TCK);
   return hz > 0 ? double(v[0] + v[1] + v[2] + v[5] + v[6] + v[7]) / double(hz) : 0;  // all but idle and iowait
+#endif
+}
+
+DiskBytes system_disk_bytes() {
+#if defined(__APPLE__)
+  return {};
+#else
+  std::ifstream f("/proc/diskstats");
+  if (!f) return {};
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  // A whole disk is a block device with a device of its own (/sys/block/NAME/device): a partition is no block device
+  // there, and a device-mapper or RAID volume, a loop file, a RAM disk or zram has no device under it.  sysfs writes a
+  // '/' of the name (cciss/c0d0) as '!'.
+  return parse_diskstats(text, [](std::string_view name) {
+    std::string dir(name);
+    std::replace(dir.begin(), dir.end(), '/', '!');
+    struct stat st{};
+    return stat(("/sys/block/" + dir + "/device").c_str(), &st) == 0;
+  });
 #endif
 }
 

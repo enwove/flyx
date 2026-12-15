@@ -1,12 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The Overview page: what runs now, throughput (decode and prefill) and speculative decoding over two minutes, the
-// recent requests, the sessions on the GPU, and the engine, device and host.
+// machine over the same two minutes (the System strip), the recent requests, the sessions on the GPU, and the engine,
+// device and host.
 import { html } from "../lib/html.js";
 import { t, tErr } from "../lib/i18n.js";
 import { fmt, gib, gb, ktok, secs, clock, level, shortDevice } from "../lib/format.js";
 import { Meter, MemBar, StatusBadge, Icon } from "../lib/ui.js";
 import { Chart } from "../lib/charts.js";
 import { pendingConnect } from "../components/hints.js";
+import { SystemStrip } from "../components/system_strip.js";
 import { openRequest } from "../lib/actions.js";
 import { live, phaseOf, phaseNames, phaseTone, ttftSeconds, speeds, cacheHit, acceptance, memoryOf, servedRecent } from "../lib/telemetry.js";
 
@@ -83,11 +85,6 @@ function drafting(tm, phase, recent) {
 }
 const figure = (v, d, unit) => v === null || v === undefined || !isFinite(v) ? "-" : fmt(v, d) + unit;
 
-// A figure with a bar of its whole under it (the device's load and power).
-const Gauge = ({ id, label, value, frac }) => html`
-  <div class="memrow" id=${id}><div class="mk"><span>${t(label)}</span><span class="v">${value}</span></div>
-    <div class="mbar">${frac > 0.002 ? html`<i class="own" style=${{ width: Math.min(1, frac) * 100 + "%" }}></i>` : ""}</div></div>`;
-
 const Kv = ({ pairs }) => html`<dl class="kv">${pairs.map(([k, v]) => html`<dt>${t(k)}</dt><dd>${t(v)}</dd>`)}</dl>`;
 
 export function Overview({ active, go, explore, showModel, onOpenMem }) {
@@ -105,7 +102,7 @@ export function Overview({ active, go, explore, showModel, onOpenMem }) {
     t: s, out: c.out, pre: c.pre, rounds: c.rounds,
     tpr: c.rounds > 0 ? 1 + (c.accepted || 0) / c.rounds : null, acc: c.rounds > 0 ? acceptance(c.accepted, c.drafted) : null,
   })) : [];
-  const sys = tm.system || {}, memory = memoryOf(tm);
+  const memory = memoryOf(tm);
   const activeDraft = model.drafter && model.drafter !== "none" ? model.drafter : "";
   const draftSummary = activeDraft ? activeDraft + (model.draft_weights ? " · " + model.draft_weights : "") + ", up to " + model.max_width : "";
   return html`
@@ -148,6 +145,7 @@ export function Overview({ active, go, explore, showModel, onOpenMem }) {
                          label=${t("tokens a round and drafts accepted in each second of the last two minutes")}/>` : ""}
       </div>
     </div>
+    <div class="sec"><${SystemStrip} samples=${active ? live.system : []} device=${d}/></div>
     <div class="sec c-2-1">
       <div class="pane">
         <div class="pane-h"><h2>${t("Recent requests")}</h2>
@@ -194,10 +192,6 @@ export function Overview({ active, go, explore, showModel, onOpenMem }) {
         <div class="sysnote" id="engine-mem">${(model.memory || "").split(" | ").join("\n")}</div></div>
       <div class="pane" id="ov-device"><div class="pane-h"><h2>${t("Device")}</h2>
           <span class="aside">${d && model.device ? shortDevice(model.device) : ""}</span></div>
-        ${d ? html`
-          <${Gauge} id="ov-util" label="Util" value=${figure(d.util, 0, "%")} frac=${d.util / 100}/>
-          <${Gauge} id="ov-power" label="Power" value=${fmt(d.power_w) + " / " + fmt(d.power_limit_w) + " W"}
-                    frac=${d.power_limit_w ? d.power_w / d.power_limit_w : 0}/>` : ""}
         <${Kv} pairs=${d ? [
           ["Temp, fan", fmt(d.temp_c) + "°C" + (d.fan !== null && d.fan !== undefined ? ", " + fmt(d.fan) + "%" : "")],
           ["SM clock", d.sm_clock_mhz ? fmt(d.sm_clock_mhz) + " MHz" + (d.clock_limits && d.clock_limits !== "idle" ? " (" + d.clock_limits + ")" : "") : "-"],
@@ -217,10 +211,6 @@ export function Overview({ active, go, explore, showModel, onOpenMem }) {
               <span class="v">${m ? gib(m.used) + " / " + gib(m.total) + " GiB" : "-"}</span></div>
             <${MemBar} m=${m}/></div>`;
         })}
-        <${Kv} pairs=${[
-          ["CPU, FLYX", tm._cpu === undefined ? "-" : tm._cpu > 100 ? fmt(tm._cpu / 100, 1) + " cores" : fmt(tm._cpu, 1) + "% of a core"],
-          ["Cores", fmt(sys.cpus)],
-          ["Uptime", secs(tm.server ? tm.server.uptime_s : null)],
-        ]}/></div>
+        <${Kv} pairs=${[["Uptime", secs(tm.server ? tm.server.uptime_s : null)]]}/></div>
     </div>`;
 }

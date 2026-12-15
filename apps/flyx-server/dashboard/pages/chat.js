@@ -380,23 +380,26 @@ export function Chat({ active, showModel }) {
   if (hasVision) stat.push(["vision", t(normVDev(model.vision_device)) + " · " + normVQuant(model.vision_quant)]);
   return html`
     <div class="chat">
-      <div class="histwrap">
-        <button class=${"iconbtn" + (histOpen ? " on" : "")} id="chat-history" title=${t("History")} aria-label=${t("History")} aria-haspopup="menu"
-                aria-expanded=${String(histOpen)} onClick=${() => setHistOpen(!histOpen)}><${Icon} name="history"/></button>
-        <div class="hist" id="chat-hist" role="menu" hidden=${!histOpen}>
-          <div class="hist-h"><b>${t("History")}</b><span>${t("kept in this browser")}</span></div>
-          <div class="hist-b">
-            ${chats.length ? "" : html`<div class="empty pad">${t("No conversations yet. They are kept here as you chat.")}</div>`}
-            ${chats.map((c) => html`
-              <div class=${"hist-row" + (c.id === chatId ? " sel" : "")} role="menuitem" tabindex="0" data-chat=${c.id} onClick=${() => openChat(c)}
-                   onKeyDown=${(e) => { if (e.key === "Enter" && e.target === e.currentTarget) openChat(c); }}>
-                <span class="ht">${c.title === "[Image]" ? t("[Image]") : c.title}</span>
-                <span class="hm">${t(ago(c.at / 1000))} · ${t(c.msgs.length + (c.msgs.length === 1 ? " message" : " messages"))}</span>
-                <button class="iconbtn del" title=${t("Delete")} aria-label=${t("Delete")}
-                        onClick=${(e) => { e.stopPropagation(); forget(c.id); }}><${Icon} name="trash"/></button>
-              </div>`)}
+      <div class="chat-tools">
+        <button class="btn sm" id="clear" onClick=${clear}><${Icon} name="plus"/>${t("New conversation")}</button>
+        <div class="histwrap">
+          <button class=${"iconbtn" + (histOpen ? " on" : "")} id="chat-history" title=${t("History")} aria-label=${t("History")} aria-haspopup="menu"
+                  aria-expanded=${String(histOpen)} onClick=${() => setHistOpen(!histOpen)}><${Icon} name="history"/></button>
+          <div class="hist" id="chat-hist" role="menu" hidden=${!histOpen}>
+            <div class="hist-h"><b>${t("History")}</b><span>${t("kept in this browser")}</span></div>
+            <div class="hist-b">
+              ${chats.length ? "" : html`<div class="empty pad">${t("No conversations yet. They are kept here as you chat.")}</div>`}
+              ${chats.map((c) => html`
+                <div class=${"hist-row" + (c.id === chatId ? " sel" : "")} role="menuitem" tabindex="0" data-chat=${c.id} onClick=${() => openChat(c)}
+                     onKeyDown=${(e) => { if (e.key === "Enter" && e.target === e.currentTarget) openChat(c); }}>
+                  <span class="ht">${c.title === "[Image]" ? t("[Image]") : c.title}</span>
+                  <span class="hm">${t(ago(c.at / 1000))} · ${t(c.msgs.length + (c.msgs.length === 1 ? " message" : " messages"))}</span>
+                  <button class="iconbtn del" title=${t("Delete")} aria-label=${t("Delete")}
+                          onClick=${(e) => { e.stopPropagation(); forget(c.id); }}><${Icon} name="trash"/></button>
+                </div>`)}
+            </div>
+            ${chats.length ? html`<div class="hist-f"><button class="linkbtn" id="chat-hist-clear" onClick=${forgetAll}>${t("Delete all")}</button></div>` : ""}
           </div>
-          ${chats.length ? html`<div class="hist-f"><button class="linkbtn" id="chat-hist-clear" onClick=${forgetAll}>${t("Delete all")}</button></div>` : ""}
         </div>
       </div>
       <div class="msgs" aria-live="polite" ref=${box}><div class="cv" id="msgs">
@@ -449,7 +452,6 @@ export function Chat({ active, showModel }) {
         </div>
         <div class="chatopts">
           <label><input type="checkbox" id="think" checked=${think === null ? serverThinks : think} onChange=${(e) => setThink(e.target.checked)}/> ${t("Thinking")}</label>
-          <button class="btn ghost sm" id="clear" onClick=${clear}>${t("New conversation")}</button>
           <div class="chatstat" id="chatstat">${stat.map(([k, v]) => html`<span>${t(k)} <b>${v}</b></span>`)}</div>
         </div>
       </div>
