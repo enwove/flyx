@@ -1065,8 +1065,14 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   tiers.gpu = opt_.kv_gpu;
   tiers.ram = opt_.kv_ram;
   tiers.copy_gpu = opt_.kv_copy_gpu;
-  // Draft trees always read the full cache, including when the model selected them by default.
-  if (!opt_.draft_trees && kv_method.kind != interfaces::KvMethodKind::kExact) {
+  if (strata) {
+    for (int d = 0; d < model_->drafters(); ++d)
+      if (model_->drafts_trees(d))
+        return *err = std::string(model_->drafter_name(d)) + ": strata attention reads chains of drafts only", false;
+  }
+  // AUTO must read the same positions even if the file's tree drafter is disabled or refused.
+  const bool exact = opt_.draft_trees || (!strata && model_->file_drafts_trees());
+  if (!exact && kv_method.kind != interfaces::KvMethodKind::kExact) {
     tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
     tiers.method_arg = kv_method.bits;
     if (!strata) {
