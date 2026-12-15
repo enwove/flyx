@@ -61,15 +61,31 @@ void test_group_ids() {
   CHECK(a == gpu_app_group_id("c:\\program files\\google\\chrome\\application\\chrome.exe"));
 }
 
-void test_live_listing_safety() {
+void check_listing(const flyx::server::GpuAppSnapshot& snap) {
   using namespace flyx::server;
-  const GpuAppSnapshot snap = list_gpu_apps("");
+  CHECK(snap.others_bytes == (snap.mem_used > snap.own_bytes ? snap.mem_used - snap.own_bytes : 0));
+  const GpuApp* prev = nullptr;
   for (const GpuApp& app : snap.apps) {
     CHECK(!app.id.empty());
     CHECK(!app.name.empty());
+    CHECK(app.bytes > 0 && app.processes > 0);
     CHECK(!is_system_gpu_process(app.process_name, ""));
-    if (!app.closable) CHECK(!app.reason.empty());
+    if (app.closable) CHECK(app.reason.empty());
+    else CHECK(app.reason == "runs_flyx" || app.reason == "other_user");
+    if (prev) {
+      CHECK(prev->bytes >= app.bytes);
+      if (prev->bytes == app.bytes) {
+        CHECK(prev->local_bytes >= app.local_bytes);
+        if (prev->local_bytes == app.local_bytes) CHECK(prev->name <= app.name);
+      }
+    }
+    prev = &app;
   }
+}
+
+void test_live_listing_safety() {
+  using namespace flyx::server;
+  check_listing(list_gpu_apps(""));
   // Closing a bogus id must never succeed.
   const GpuCloseResult r = close_gpu_app("", "0000000000000000", false);
   CHECK(r.status == CloseStatus::kNotFound || r.status == CloseStatus::kUnsupported);
@@ -78,12 +94,8 @@ void test_live_listing_safety() {
   const GpuAppSnapshot ram = list_ram_apps();
   CHECK(ram.supported);
   CHECK(ram.mem_total > 0);
-  for (const GpuApp& app : ram.apps) {
-    CHECK(!app.id.empty());
-    CHECK(!app.name.empty());
-    CHECK(!is_system_gpu_process(app.process_name, ""));
-    if (!app.closable) CHECK(!app.reason.empty());
-  }
+  check_listing(ram);
+  for (const auto& app : ram.apps) CHECK(app.local_bytes == app.bytes);
   const GpuCloseResult rr = close_ram_app("0000000000000000", false);
   CHECK(rr.status == CloseStatus::kNotFound);
 }

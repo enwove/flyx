@@ -10,9 +10,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
-#include <map>
 #include <mutex>
-#include <set>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -198,6 +196,101 @@ std::string gpu_app_group_id(const std::string& normalized_key) {
   std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
   return std::string(buf);
 }
+
+namespace {
+
+#ifdef _WIN32
+using ProcessId = DWORD;
+std::string friendly_name_from_exe(const std::string& exe_path, const std::string& proc_name);
+#else
+using ProcessId = int;
+#endif
+
+struct LiveGroup {
+  GpuApp app;
+  std::vector<ProcessId> pids;
+  bool runs_flyx = false;
+  bool any_same_user = false;
+#ifdef _WIN32
+  std::string exe_path;
+#endif
+};
+
+struct LiveScan {
+  GpuAppSnapshot snap;
+  std::unordered_map<std::string, LiveGroup> groups_by_id;
+  std::unordered_set<ProcessId> ancestors;
+};
+
+// Group by executable before applying the size threshold. A terminal or IDE can host flyx in one child and
+// hold the memory in another, so protect the whole group when an ancestor matches by path or by PID.
+struct AppGroups {
+  LiveScan& out;
+  std::unordered_set<std::string> ancestor_exes;
+  std::unordered_map<std::string, LiveGroup> by_exe;
+
+  explicit AppGroups(LiveScan& scan) : out(scan) {}
+
+  void add(ProcessId pid, const std::string& proc_name, const std::string& exe, bool same_user,
+           uint64_t bytes, uint64_t local) {
+    if (is_system_gpu_process(proc_name, exe)) {
+      // Count only local usage for the desktop compositor to avoid double-counting shared window surfaces.
+      out.snap.system_bytes += local;
+      return;
+    }
+#ifdef _WIN32
+    const std::string path = to_lower_ascii(exe);
+    const std::string name = strip_exe_suffix(proc_name);
+    same_user = same_user && !path.empty();
+#else
+    const auto& path = exe;
+    const auto& name = proc_name;
+#endif
+    const std::string key = path.empty() ? "name:" + to_lower_ascii(name) : path;
+    auto& g = by_exe[key];
+    if (g.pids.empty()) {
+#ifdef _WIN32
+      g.app.process_name = name;
+      g.exe_path = exe;
+#else
+      g.app.process_name = name.empty() ? basename_of(exe) : name;
+#endif
+    }
+    g.app.bytes += bytes;
+    g.app.local_bytes += local;
+    g.pids.push_back(pid);
+    if (out.ancestors.count(pid) || ancestor_exes.count(path)) g.runs_flyx = true;
+    if (same_user) g.any_same_user = true;
+  }
+
+  void finish(uint64_t minimum_bytes) {
+    auto& snap = out.snap;
+    snap.others_bytes = snap.mem_used > snap.own_bytes ? snap.mem_used - snap.own_bytes : 0;
+    for (auto& [key, g] : by_exe) {
+      auto& app = g.app;
+      if (!app.bytes) app.bytes = app.local_bytes;
+      if (app.bytes < minimum_bytes) continue;
+      app.id = gpu_app_group_id(key);
+      app.processes = int(g.pids.size());
+#ifdef _WIN32
+      app.name = friendly_name_from_exe(g.exe_path, app.process_name);
+#else
+      app.name = clean_gpu_app_name(app.process_name, "", "");
+#endif
+      app.closable = g.any_same_user && !g.runs_flyx;
+      if (!app.closable) app.reason = g.runs_flyx ? "runs_flyx" : "other_user";
+      snap.apps.push_back(app);
+      out.groups_by_id[app.id] = std::move(g);
+    }
+    std::sort(snap.apps.begin(), snap.apps.end(), [](const GpuApp& a, const GpuApp& b) {
+      if (a.bytes != b.bytes) return a.bytes > b.bytes;
+      if (a.local_bytes != b.local_bytes) return a.local_bytes > b.local_bytes;
+      return a.name < b.name;
+    });
+  }
+};
+
+}  // namespace
 
 #if defined(_WIN32)
 
@@ -661,19 +754,64 @@ std::string friendly_name_from_exe(const std::string& exe_path, const std::strin
   return result;
 }
 
-struct LiveGroup {
-  GpuApp app;
-  std::string exe_path_lower;
-  std::vector<DWORD> gpu_pids;
-};
+uint64_t query_process_ram_bytes(HANDLE proc) {
+  using GetMemInfoFn = BOOL(WINAPI*)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+  static GetMemInfoFn fn = [] {
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    return k32 ? reinterpret_cast<GetMemInfoFn>(GetProcAddress(k32, "K32GetProcessMemoryInfo")) : nullptr;
+  }();
+  if (!fn) return 0;
+  PROCESS_MEMORY_COUNTERS_EX pmc{};
+  pmc.cb = sizeof(pmc);
+  if (!fn(proc, reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&pmc), sizeof(pmc))) return 0;
+  return uint64_t(pmc.WorkingSetSize);
+}
 
-struct LiveScan {
-  GpuAppSnapshot snap;
-  std::unordered_map<std::string, LiveGroup> groups_by_id;
-  ProcTreeInfo tree;
-};
+void collect_apps(LiveScan& out, const std::unordered_map<DWORD, ProcMem>* gpu) {
+  auto tree = snapshot_process_tree();
+  out.ancestors = std::move(tree.ancestors);
+  AppGroups groups(out);
+  for (DWORD pid : out.ancestors) {
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) continue;
+    const auto path = to_lower_ascii(query_exe_path(h));
+    if (!path.empty()) groups.ancestor_exes.insert(path);
+    CloseHandle(h);
+  }
 
-LiveScan scan_windows_gpu_apps(const std::string& device_hint) {
+  const DWORD self = GetCurrentProcessId();
+  auto collect = [&](DWORD pid, std::string name, ProcMem mem) {
+    std::string exe;
+    bool same_user = false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (h) {
+      if (!gpu) mem.local = mem.dedicated = query_process_ram_bytes(h);
+      exe = query_exe_path(h);
+      same_user = process_is_same_user(h);
+      CloseHandle(h);
+    }
+    if (!mem.local && !mem.dedicated) return;
+    if (pid == self) {
+      out.snap.own_bytes += mem.local ? mem.local : mem.dedicated;
+      return;
+    }
+    if (name.empty()) name = basename_of(exe);
+    groups.add(pid, name, exe, same_user, mem.dedicated, mem.local);
+  };
+  if (gpu) {
+    for (const auto& [pid, mem] : *gpu) {
+      if (!mem.local && !mem.dedicated) continue;
+      const auto it = tree.name_of.find(pid);
+      collect(pid, it == tree.name_of.end() ? "" : it->second, mem);
+    }
+  } else {
+    for (const auto& [pid, name] : tree.name_of)
+      if (pid) collect(pid, name, {});
+  }
+  groups.finish(gpu ? kMinAppVramBytes : kMinAppRamBytes);
+}
+
+LiveScan scan_gpu_apps(const std::string& device_hint) {
   LiveScan out;
   const AdapterChoice ad = find_target_adapter(device_hint);
   if (!ad.found) return out;
@@ -700,118 +838,7 @@ LiveScan scan_windows_gpu_apps(const std::string& device_hint) {
     out.snap.mem_free = out.snap.mem_total > ad_dedicated ? out.snap.mem_total - ad_dedicated : 0;
   }
 
-  out.tree = snapshot_process_tree();
-  const DWORD self_pid = GetCurrentProcessId();
-
-  // Resolve exe paths of ancestor processes so multi-process IDEs/terminals (where the GPU process is a sibling child
-  // of the ancestor main process) are recognized as running FLYX and never offered for closing.
-  std::unordered_set<std::string> ancestor_exes;
-  for (DWORD apid : out.tree.ancestors) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, apid);
-    if (!h) continue;
-    const std::string p = to_lower_ascii(query_exe_path(h));
-    if (!p.empty()) ancestor_exes.insert(p);
-    CloseHandle(h);
-  }
-
-  struct Acc {
-    std::string key;
-    std::string exe_path;
-    std::string proc_name;
-    uint64_t dedicated = 0;
-    uint64_t local = 0;
-    int procs = 0;
-    bool system = false;
-    bool runs_flyx = false;
-    bool any_same_user = false;
-    bool all_same_user = true;
-    std::vector<DWORD> pids;
-  };
-  std::unordered_map<std::string, Acc> groups;
-
-  for (const auto& [pid, pm] : by_pid) {
-    if (pm.local == 0 && pm.dedicated == 0) continue;
-    if (pid == self_pid) {
-      out.snap.own_bytes += pm.local > 0 ? pm.local : pm.dedicated;
-      continue;
-    }
-
-    std::string proc_name;
-    if (auto it = out.tree.name_of.find(pid); it != out.tree.name_of.end()) proc_name = it->second;
-
-    std::string exe_path;
-    bool same_user = false;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (h) {
-      exe_path = query_exe_path(h);
-      same_user = process_is_same_user(h);
-      CloseHandle(h);
-    }
-    if (proc_name.empty() && !exe_path.empty()) proc_name = basename_of(exe_path);
-    const std::string exe_lo = to_lower_ascii(exe_path);
-
-    if (is_system_gpu_process(proc_name, exe_path)) {
-      // For desktop compositor (dwm.exe) and system hosts, sum Local Usage so shared window surfaces are not
-      // double-counted on top of user applications.
-      out.snap.system_bytes += pm.local;
-      continue;
-    }
-
-    const std::string key = !exe_lo.empty() ? exe_lo : ("name:" + to_lower_ascii(strip_exe_suffix(proc_name)));
-    auto& g = groups[key];
-    if (g.key.empty()) {
-      g.key = key;
-      g.exe_path = exe_path;
-      g.proc_name = strip_exe_suffix(proc_name);
-    }
-    g.dedicated += pm.dedicated;
-    g.local += pm.local;
-    g.procs += 1;
-    g.pids.push_back(pid);
-    if (out.tree.ancestors.count(pid) > 0 || (!exe_lo.empty() && ancestor_exes.count(exe_lo) > 0)) g.runs_flyx = true;
-    if (same_user) g.any_same_user = true;
-    else g.all_same_user = false;
-  }
-
-  out.snap.others_bytes =
-      out.snap.mem_used > out.snap.own_bytes ? out.snap.mem_used - out.snap.own_bytes : 0;
-
-  std::vector<LiveGroup> list;
-  list.reserve(groups.size());
-  for (auto& [k, g] : groups) {
-    const uint64_t shown = g.dedicated > 0 ? g.dedicated : g.local;
-    if (shown < kMinAppVramBytes) continue;
-    LiveGroup lg;
-    lg.app.id = gpu_app_group_id(g.key);
-    lg.app.process_name = g.proc_name;
-    lg.app.name = friendly_name_from_exe(g.exe_path, g.proc_name);
-    lg.app.bytes = shown;
-    lg.app.local_bytes = g.local;
-    lg.app.processes = g.procs;
-    if (g.runs_flyx) {
-      lg.app.closable = false;
-      lg.app.reason = "runs_flyx";
-    } else if (!g.any_same_user || g.exe_path.empty()) {
-      lg.app.closable = false;
-      lg.app.reason = "other_user";
-    } else {
-      lg.app.closable = true;
-    }
-    lg.exe_path_lower = to_lower_ascii(g.exe_path);
-    lg.gpu_pids = std::move(g.pids);
-    list.push_back(std::move(lg));
-  }
-
-  std::sort(list.begin(), list.end(), [](const LiveGroup& a, const LiveGroup& b) {
-    if (a.app.bytes != b.app.bytes) return a.app.bytes > b.app.bytes;
-    if (a.app.local_bytes != b.app.local_bytes) return a.app.local_bytes > b.app.local_bytes;
-    return a.app.name < b.app.name;
-  });
-
-  for (auto& lg : list) {
-    out.snap.apps.push_back(lg.app);
-    out.groups_by_id[lg.app.id] = std::move(lg);
-  }
+  collect_apps(out, &by_pid);
   return out;
 }
 
@@ -875,169 +902,15 @@ bool any_pid_alive(const std::vector<DWORD>& pids) {
   return false;
 }
 
-uint64_t query_process_ram_bytes(HANDLE proc) {
-  using GetMemInfoFn = BOOL(WINAPI*)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
-  static GetMemInfoFn fn = [] {
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    return k32 ? reinterpret_cast<GetMemInfoFn>(GetProcAddress(k32, "K32GetProcessMemoryInfo")) : nullptr;
-  }();
-  if (!fn) return 0;
-  PROCESS_MEMORY_COUNTERS_EX pmc{};
-  pmc.cb = sizeof(pmc);
-  if (!fn(proc, reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&pmc), sizeof(pmc))) return 0;
-  return uint64_t(pmc.WorkingSetSize);
-}
-
-LiveScan scan_windows_ram_apps() {
-  LiveScan out;
-  const os::SystemMemory sm = os::system_memory();
-  if (sm.total == 0) return out;
-  out.snap.supported = true;
-  out.snap.device_name = "System RAM";
-  out.snap.mem_total = sm.total;
-  out.snap.mem_free = sm.available;
-  out.snap.mem_used = sm.total > sm.available ? sm.total - sm.available : 0;
-
-  out.tree = snapshot_process_tree();
-  const DWORD self_pid = GetCurrentProcessId();
-
-  std::unordered_set<std::string> ancestor_exes;
-  for (DWORD apid : out.tree.ancestors) {
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, apid);
-    if (!h) continue;
-    const std::string p = to_lower_ascii(query_exe_path(h));
-    if (!p.empty()) ancestor_exes.insert(p);
-    CloseHandle(h);
-  }
-
-  struct Acc {
-    std::string key;
-    std::string exe_path;
-    std::string proc_name;
-    uint64_t bytes = 0;
-    int procs = 0;
-    bool runs_flyx = false;
-    bool any_same_user = false;
-    std::vector<DWORD> pids;
-  };
-  std::unordered_map<std::string, Acc> groups;
-
-  for (const auto& [pid, name_raw] : out.tree.name_of) {
-    if (pid == 0) continue;
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) continue;
-    const uint64_t rss = query_process_ram_bytes(h);
-    const std::string exe_path = query_exe_path(h);
-    const bool same_user = process_is_same_user(h);
-    CloseHandle(h);
-    if (rss == 0) continue;
-
-    if (pid == self_pid) {
-      out.snap.own_bytes += rss;
-      continue;
-    }
-
-    const std::string proc_name = !name_raw.empty() ? name_raw : basename_of(exe_path);
-    const std::string exe_lo = to_lower_ascii(exe_path);
-    if (is_system_gpu_process(proc_name, exe_path)) {
-      out.snap.system_bytes += rss;
-      continue;
-    }
-
-    const std::string key = !exe_lo.empty() ? exe_lo : ("name:" + to_lower_ascii(strip_exe_suffix(proc_name)));
-    auto& g = groups[key];
-    if (g.key.empty()) {
-      g.key = key;
-      g.exe_path = exe_path;
-      g.proc_name = strip_exe_suffix(proc_name);
-    }
-    g.bytes += rss;
-    g.procs += 1;
-    g.pids.push_back(pid);
-    if (out.tree.ancestors.count(pid) > 0 || (!exe_lo.empty() && ancestor_exes.count(exe_lo) > 0)) g.runs_flyx = true;
-    if (same_user) g.any_same_user = true;
-  }
-
-  out.snap.others_bytes = out.snap.mem_used > out.snap.own_bytes ? out.snap.mem_used - out.snap.own_bytes : 0;
-
-  std::vector<LiveGroup> list;
-  list.reserve(groups.size());
-  for (auto& [k, g] : groups) {
-    if (g.bytes < kMinAppRamBytes) continue;
-    LiveGroup lg;
-    lg.app.id = gpu_app_group_id(g.key);
-    lg.app.process_name = g.proc_name;
-    lg.app.name = friendly_name_from_exe(g.exe_path, g.proc_name);
-    lg.app.bytes = g.bytes;
-    lg.app.local_bytes = g.bytes;
-    lg.app.processes = g.procs;
-    if (g.runs_flyx) {
-      lg.app.closable = false;
-      lg.app.reason = "runs_flyx";
-    } else if (!g.any_same_user || g.exe_path.empty()) {
-      lg.app.closable = false;
-      lg.app.reason = "other_user";
-    } else {
-      lg.app.closable = true;
-    }
-    lg.exe_path_lower = to_lower_ascii(g.exe_path);
-    lg.gpu_pids = std::move(g.pids);
-    list.push_back(std::move(lg));
-  }
-
-  std::sort(list.begin(), list.end(), [](const LiveGroup& a, const LiveGroup& b) {
-    if (a.app.bytes != b.app.bytes) return a.app.bytes > b.app.bytes;
-    return a.app.name < b.app.name;
-  });
-
-  for (auto& lg : list) {
-    out.snap.apps.push_back(lg.app);
-    out.groups_by_id[lg.app.id] = std::move(lg);
-  }
-  return out;
-}
-
-GpuCloseResult close_windows_live(const std::function<LiveScan()>& scan_fn, const std::string& id, bool force) {
-  static std::mutex mu;
-  std::lock_guard<std::mutex> lock(mu);
-
-  GpuCloseResult res;
-  LiveScan live = scan_fn();
-  res.snapshot = live.snap;
-  if (!live.snap.supported) {
-    res.status = CloseStatus::kUnsupported;
-    return res;
-  }
-  const auto it = live.groups_by_id.find(id);
-  if (it == live.groups_by_id.end()) {
-    res.status = CloseStatus::kNotFound;
-    return res;
-  }
-  const LiveGroup& target = it->second;
-  res.app_name = target.app.name;
-  if (!target.app.closable || target.exe_path_lower.empty()) {
-    res.status = CloseStatus::kForbidden;
-    return res;
-  }
-
-  const std::vector<DWORD> all_pids = find_same_user_pids_for_exe(target.exe_path_lower, live.tree.ancestors);
-  if (all_pids.empty()) {
-    res.snapshot = scan_fn().snap;
-    res.status = CloseStatus::kClosed;
-    return res;
-  }
+std::optional<CloseStatus> signal_group(const LiveScan& live, const LiveGroup& target, bool force, int& signaled) {
+  if (target.exe_path.empty()) return CloseStatus::kForbidden;
+  const std::vector<DWORD> all_pids = find_same_user_pids_for_exe(to_lower_ascii(target.exe_path), live.ancestors);
+  if (all_pids.empty()) return CloseStatus::kClosed;
 
   if (!force) {
     const std::unordered_set<DWORD> pid_set(all_pids.begin(), all_pids.end());
-    res.windows_signaled = post_wm_close_to_pids(pid_set);
-    if (res.windows_signaled == 0) {
-      res.status = CloseStatus::kNoWindow;
-      return res;
-    }
-    for (int i = 0; i < 8; ++i) {
-      os::sleep_ms(100);
-      if (!any_pid_alive(target.gpu_pids)) break;
-    }
+    signaled = post_wm_close_to_pids(pid_set);
+    if (signaled == 0) return CloseStatus::kNoWindow;
   } else {
     int terminated = 0, denied = 0;
     for (DWORD pid : all_pids) {
@@ -1050,35 +923,13 @@ GpuCloseResult close_windows_live(const std::function<LiveScan()>& scan_fn, cons
       else if (GetLastError() == ERROR_ACCESS_DENIED) ++denied;
       CloseHandle(h);
     }
-    if (terminated == 0 && denied > 0) {
-      res.status = CloseStatus::kAccessDenied;
-      return res;
-    }
-    for (int i = 0; i < 8; ++i) {
-      os::sleep_ms(100);
-      if (!any_pid_alive(target.gpu_pids)) break;
-    }
+    if (terminated == 0 && denied > 0) return CloseStatus::kAccessDenied;
   }
 
-  LiveScan after = scan_fn();
-  res.snapshot = after.snap;
-  res.status = after.groups_by_id.count(id) == 0 ? CloseStatus::kClosed : CloseStatus::kStillRunning;
-  return res;
+  return std::nullopt;
 }
 
 }  // namespace
-
-GpuAppSnapshot list_gpu_apps(const std::string& device_hint) { return scan_windows_gpu_apps(device_hint).snap; }
-
-GpuCloseResult close_gpu_app(const std::string& device_hint, const std::string& id, bool force) {
-  return close_windows_live([&] { return scan_windows_gpu_apps(device_hint); }, id, force);
-}
-
-GpuAppSnapshot list_ram_apps() { return scan_windows_ram_apps().snap; }
-
-GpuCloseResult close_ram_app(const std::string& id, bool force) {
-  return close_windows_live([] { return scan_windows_ram_apps(); }, id, force);
-}
 
 bool page_locked_memory(const std::string& device_hint, uint64_t* budget, uint64_t* usage) {
   const AdapterChoice ad = find_target_adapter(device_hint);
@@ -1230,67 +1081,50 @@ std::unordered_set<int> linux_ancestors() {
   return anc;
 }
 
-struct LinuxGroup {
-  GpuApp app;
-  std::vector<int> pids;
-};
-
-struct LinuxScan {
-  GpuAppSnapshot snap;
-  std::unordered_map<std::string, LinuxGroup> groups_by_id;
-  std::unordered_set<int> ancestors;
-};
-
-struct LinuxAppUsage {
-  std::string key, proc_name;
-  uint64_t bytes = 0;
-  int procs = 0;
-  bool runs_flyx = false;
-  bool any_same_uid = false;
-  std::vector<int> pids;
-};
-
-// A scan's groups as the listing shows them: those of at least minimum_bytes, the largest first, each with whether
-// it can be closed.
-void finish_linux_scan(LinuxScan& out, std::unordered_map<std::string, LinuxAppUsage>& groups,
-                       uint64_t minimum_bytes) {
-  out.snap.others_bytes =
-      out.snap.mem_used > out.snap.own_bytes ? out.snap.mem_used - out.snap.own_bytes : 0;
-
-  std::vector<LinuxGroup> list;
-  for (auto& [k, g] : groups) {
-    if (g.bytes < minimum_bytes) continue;
-    LinuxGroup lg;
-    lg.app.id = gpu_app_group_id(g.key);
-    lg.app.process_name = g.proc_name;
-    lg.app.name = clean_gpu_app_name(g.proc_name, "", "");
-    lg.app.bytes = g.bytes;
-    lg.app.local_bytes = g.bytes;
-    lg.app.processes = g.procs;
-    if (g.runs_flyx) {
-      lg.app.closable = false;
-      lg.app.reason = "runs_flyx";
-    } else if (!g.any_same_uid) {
-      lg.app.closable = false;
-      lg.app.reason = "other_user";
-    } else {
-      lg.app.closable = true;
+uint64_t read_proc_rss_bytes(int pid) {
+  std::ifstream f("/proc/" + std::to_string(pid) + "/status");
+  std::string line;
+  while (std::getline(f, line)) {
+    if (line.compare(0, 6, "VmRSS:") == 0) {
+      return std::strtoull(line.c_str() + 6, nullptr, 10) * 1024ull;
     }
-    lg.pids = std::move(g.pids);
-    list.push_back(std::move(lg));
   }
-  std::sort(list.begin(), list.end(), [](const LinuxGroup& a, const LinuxGroup& b) {
-    if (a.app.bytes != b.app.bytes) return a.app.bytes > b.app.bytes;
-    return a.app.name < b.app.name;
-  });
-  for (auto& lg : list) {
-    out.snap.apps.push_back(lg.app);
-    out.groups_by_id[lg.app.id] = std::move(lg);
-  }
+  return 0;
 }
 
-LinuxScan scan_linux_gpu_apps(const std::string& device_hint) {
-  LinuxScan out;
+void collect_apps(LiveScan& out, const std::unordered_map<int, uint64_t>* gpu) {
+  out.ancestors = linux_ancestors();
+  AppGroups groups(out);
+  for (int pid : out.ancestors) {
+    const auto exe = read_proc_exe(pid);
+    if (!exe.empty()) groups.ancestor_exes.insert(exe);
+  }
+  const int self = int(getpid());
+  auto collect = [&](int pid, uint64_t bytes) {
+    if (pid == self) {
+      out.snap.own_bytes += bytes;
+      return;
+    }
+    groups.add(pid, read_proc_comm(pid), read_proc_exe(pid), proc_same_uid(pid), bytes, bytes);
+  };
+  if (gpu) {
+    for (const auto& [pid, bytes] : *gpu) collect(pid, bytes);
+  } else {
+    std::error_code ec;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
+      const std::string name = entry.path().filename().string();
+      if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isdigit(c); }))
+        continue;
+      const int pid = std::atoi(name.c_str());
+      if (pid <= 1) continue;
+      if (const auto rss = read_proc_rss_bytes(pid)) collect(pid, rss);
+    }
+  }
+  groups.finish(gpu ? kMinAppVramBytes : kMinAppRamBytes);
+}
+
+LiveScan scan_gpu_apps(const std::string& device_hint) {
+  LiveScan out;
   const auto& nv = nvml_linux_api();
   if (!nv.ok) return out;
   unsigned int n = 0;
@@ -1325,133 +1159,15 @@ LinuxScan scan_linux_gpu_apps(const std::string& device_hint) {
   if (nv.graphics_v3) collect_nvml_procs<NvmlProcessInfoV2>(nv.graphics_v3, dev, &by_pid);
   else collect_nvml_procs<NvmlProcessInfoV1>(nv.graphics_v1, dev, &by_pid);
 
-  const int self_pid = int(getpid());
-  out.ancestors = linux_ancestors();
-  std::unordered_set<std::string> ancestor_exes;
-  for (int ap : out.ancestors) {
-    const std::string e = read_proc_exe(ap);
-    if (!e.empty()) ancestor_exes.insert(e);
-  }
-
-  std::unordered_map<std::string, LinuxAppUsage> groups;
-
-  for (const auto& [pid, used] : by_pid) {
-    if (pid == self_pid) {
-      out.snap.own_bytes += used;
-      continue;
-    }
-    const std::string comm = read_proc_comm(pid);
-    const std::string exe = read_proc_exe(pid);
-    if (is_system_gpu_process(comm, exe)) {
-      out.snap.system_bytes += used;
-      continue;
-    }
-    const std::string key = !exe.empty() ? exe : ("name:" + to_lower_ascii(comm));
-    auto& g = groups[key];
-    if (g.key.empty()) {
-      g.key = key;
-      g.proc_name = !comm.empty() ? comm : basename_of(exe);
-    }
-    g.bytes += used;
-    g.procs += 1;
-    g.pids.push_back(pid);
-    if (out.ancestors.count(pid) > 0 || (!exe.empty() && ancestor_exes.count(exe) > 0)) g.runs_flyx = true;
-    if (proc_same_uid(pid)) g.any_same_uid = true;
-  }
-
-  finish_linux_scan(out, groups, kMinAppVramBytes);
+  collect_apps(out, &by_pid);
   return out;
 }
 
-uint64_t read_proc_rss_bytes(int pid) {
-  std::ifstream f("/proc/" + std::to_string(pid) + "/status");
-  std::string line;
-  while (std::getline(f, line)) {
-    if (line.compare(0, 6, "VmRSS:") == 0) {
-      return std::strtoull(line.c_str() + 6, nullptr, 10) * 1024ull;
-    }
-  }
-  return 0;
+bool any_pid_alive(const std::vector<int>& pids) {
+  return std::any_of(pids.begin(), pids.end(), os::process_running);
 }
 
-LinuxScan scan_linux_ram_apps() {
-  LinuxScan out;
-  const os::SystemMemory sm = os::system_memory();
-  if (sm.total == 0) return out;
-  out.snap.supported = true;
-  out.snap.device_name = "System RAM";
-  out.snap.mem_total = sm.total;
-  out.snap.mem_free = sm.available;
-  out.snap.mem_used = sm.total > sm.available ? sm.total - sm.available : 0;
-
-  const int self_pid = int(getpid());
-  out.ancestors = linux_ancestors();
-  std::unordered_set<std::string> ancestor_exes;
-  for (int ap : out.ancestors) {
-    const std::string e = read_proc_exe(ap);
-    if (!e.empty()) ancestor_exes.insert(e);
-  }
-
-  std::unordered_map<std::string, LinuxAppUsage> groups;
-
-  std::error_code ec;
-  for (const auto& entry : std::filesystem::directory_iterator("/proc", ec)) {
-    const std::string fname = entry.path().filename().string();
-    if (fname.empty() || !std::all_of(fname.begin(), fname.end(), [](unsigned char c) { return std::isdigit(c); }))
-      continue;
-    const int pid = std::atoi(fname.c_str());
-    if (pid <= 1) continue;
-    const uint64_t rss = read_proc_rss_bytes(pid);
-    if (rss == 0) continue;
-    if (pid == self_pid) {
-      out.snap.own_bytes += rss;
-      continue;
-    }
-    const std::string comm = read_proc_comm(pid);
-    const std::string exe = read_proc_exe(pid);
-    if (is_system_gpu_process(comm, exe)) {
-      out.snap.system_bytes += rss;
-      continue;
-    }
-    const std::string key = !exe.empty() ? exe : ("name:" + to_lower_ascii(comm));
-    auto& g = groups[key];
-    if (g.key.empty()) {
-      g.key = key;
-      g.proc_name = !comm.empty() ? comm : basename_of(exe);
-    }
-    g.bytes += rss;
-    g.procs += 1;
-    g.pids.push_back(pid);
-    if (out.ancestors.count(pid) > 0 || (!exe.empty() && ancestor_exes.count(exe) > 0)) g.runs_flyx = true;
-    if (proc_same_uid(pid)) g.any_same_uid = true;
-  }
-
-  finish_linux_scan(out, groups, kMinAppRamBytes);
-  return out;
-}
-
-GpuCloseResult close_linux_live(const std::function<LinuxScan()>& scan_fn, const std::string& id, bool force) {
-  static std::mutex mu;
-  std::lock_guard<std::mutex> lock(mu);
-
-  GpuCloseResult res;
-  LinuxScan live = scan_fn();
-  res.snapshot = live.snap;
-  if (!live.snap.supported) {
-    res.status = CloseStatus::kUnsupported;
-    return res;
-  }
-  const auto it = live.groups_by_id.find(id);
-  if (it == live.groups_by_id.end()) {
-    res.status = CloseStatus::kNotFound;
-    return res;
-  }
-  const LinuxGroup& target = it->second;
-  res.app_name = target.app.name;
-  if (!target.app.closable) {
-    res.status = CloseStatus::kForbidden;
-    return res;
-  }
+std::optional<CloseStatus> signal_group(const LiveScan& live, const LiveGroup& target, bool force, int& signaled) {
   const int sig = force ? SIGKILL : SIGTERM;
   const int self_pid = int(getpid());
   int sent = 0, denied = 0;
@@ -1460,42 +1176,83 @@ GpuCloseResult close_linux_live(const std::function<LinuxScan()>& scan_fn, const
     if (kill(pid_t(pid), sig) == 0) ++sent;
     else if (errno == EPERM) ++denied;
   }
-  if (sent == 0 && denied > 0) {
-    res.status = CloseStatus::kAccessDenied;
+  if (sent == 0 && denied > 0) return CloseStatus::kAccessDenied;
+  signaled = sent;
+  return std::nullopt;
+}
+
+}  // namespace
+
+bool page_locked_memory(const std::string&, uint64_t*, uint64_t*) { return false; }  // no WDDM cap here
+
+#endif
+
+namespace {
+
+LiveScan scan_ram_apps() {
+  LiveScan out;
+  const os::SystemMemory sm = os::system_memory();
+  if (sm.total == 0) return out;
+  out.snap.supported = true;
+  out.snap.device_name = "System RAM";
+  out.snap.mem_total = sm.total;
+  out.snap.mem_free = sm.available;
+  out.snap.mem_used = sm.total > sm.available ? sm.total - sm.available : 0;
+  collect_apps(out, nullptr);
+  return out;
+}
+
+GpuCloseResult close_live(const std::function<LiveScan()>& scan_fn, const std::string& id, bool force) {
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+
+  GpuCloseResult res;
+  LiveScan live = scan_fn();
+  res.snapshot = std::move(live.snap);
+  if (!res.snapshot.supported) {
+    res.status = CloseStatus::kUnsupported;
     return res;
   }
-  res.windows_signaled = sent;
+  const auto it = live.groups_by_id.find(id);
+  if (it == live.groups_by_id.end()) {
+    res.status = CloseStatus::kNotFound;
+    return res;
+  }
+  const LiveGroup& target = it->second;
+  res.app_name = target.app.name;
+  if (!target.app.closable) {
+    res.status = CloseStatus::kForbidden;
+    return res;
+  }
+  // An immediate result ends the request. Otherwise wait for the signaled processes and scan again.
+  if (auto status = signal_group(live, target, force, res.windows_signaled)) {
+    res.status = *status;
+    if (*status == CloseStatus::kClosed) res.snapshot = scan_fn().snap;
+    return res;
+  }
   for (int i = 0; i < 8; ++i) {
     os::sleep_ms(100);
-    bool alive = false;
-    for (int pid : target.pids)
-      if (os::process_running(pid)) alive = true;
-    if (!alive) break;
+    if (!any_pid_alive(target.pids)) break;
   }
-  LinuxScan after = scan_fn();
-  res.snapshot = after.snap;
+  LiveScan after = scan_fn();
+  res.snapshot = std::move(after.snap);
   res.status = after.groups_by_id.count(id) == 0 ? CloseStatus::kClosed : CloseStatus::kStillRunning;
   return res;
 }
 
 }  // namespace
 
-GpuAppSnapshot list_gpu_apps(const std::string& device_hint) { return scan_linux_gpu_apps(device_hint).snap; }
+GpuAppSnapshot list_gpu_apps(const std::string& device_hint) { return scan_gpu_apps(device_hint).snap; }
 
 GpuCloseResult close_gpu_app(const std::string& device_hint, const std::string& id, bool force) {
-  return close_linux_live([&] { return scan_linux_gpu_apps(device_hint); }, id, force);
+  return close_live([&] { return scan_gpu_apps(device_hint); }, id, force);
 }
 
-GpuAppSnapshot list_ram_apps() { return scan_linux_ram_apps().snap; }
+GpuAppSnapshot list_ram_apps() { return scan_ram_apps().snap; }
 
 GpuCloseResult close_ram_app(const std::string& id, bool force) {
-  return close_linux_live([] { return scan_linux_ram_apps(); }, id, force);
+  return close_live(scan_ram_apps, id, force);
 }
-
-bool page_locked_memory(const std::string&, uint64_t*, uint64_t*) { return false; }  // no WDDM cap here
-
-#endif
-
 
 // ---- the GPU's live figures from NVML alone (no model loaded) -------------------------------------------------------
 
