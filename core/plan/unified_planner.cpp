@@ -3276,9 +3276,25 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     target.prefill_depth_probe_won = depth_probe_won;
   };
   if (cands.empty()) solved.error = "UnifiedPlanner::plan: no candidate shape has a budget";
+  auto kernel_width_of = [rows](const HandPlanShape& sh) {
+    const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
+    return (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows
+                                                                                                   : pass_r;
+  };
   size_t solved_idx = cands.size();  // the automatic search's winner in cands (cands.size(): none)
+  int failed_pinned_w_kern = INT_MAX;
+  int fixed_pinned_narrow_tries = 0;
   for (size_t ci = 0; ci < cands.size(); ++ci) {
     const HandPlanShape& shape = cands[ci];
+    // Once a fixed-tier shape fails pinned residency, only a strictly narrower kernel width (smaller
+    // workspace VRAM -> more device-resident weights) can shrink the pinned peak; skip equal/wider widths
+    // and bound the fallback probes so an unsolvable pinned budget falls back to stay_home promptly.
+    if (automatic && req.candidate_shapes.empty() && req.state.weight_tiers_fixed() &&
+        failed_pinned_w_kern < INT_MAX) {
+      if (kernel_width_of(shape) >= failed_pinned_w_kern) continue;
+      if (fixed_pinned_narrow_tries >= 2) break;
+      ++fixed_pinned_narrow_tries;
+    }
     if (walk_budget_total && solver_walks_spent >= walk_budget_total) {
       solver_search_truncated = true;
       break;
@@ -3294,8 +3310,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     solver_search_truncated = solved.budget_exhausted;
     if (solved.ok) solved_idx = ci;
     if (solved.ok || solver_search_truncated || !automatic) break;
-    // A narrower pass width uses less workspace VRAM, leaving more weights resident on GPU and shrinking
-    // both streamed pinned weights and the staging ring; keep searching narrower shapes on pinned shortfalls.
+    if (solved.fail_kind == ResidencyFailKind::pinned && req.state.weight_tiers_fixed()) {
+      failed_pinned_w_kern = std::min(failed_pinned_w_kern, kernel_width_of(shape));
+    }
   }
   // The ranking above estimates each shape's pinned-RAM spill; a winner that spills to pageable RAM or needs a stage
   // ring pays bounce copies and a pinned allocation the estimate may misjudge.  Quote the first narrower kernel width

@@ -1370,6 +1370,52 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
         demoted.walk_plan.host_pageable[2] == 1 || demoted.walk_plan.host_pageable[3] == 1;
     check(preferred_dev_only, "pinned-shortfall demotion prefers newly evicted device-only objects first");
   }
+
+  // Multi-layer fixed-tier demotion must spread demoted objects across steps (minimizing stage-ring
+  // growth) and converge in O(1) walks rather than iterating one object at a time through a single step.
+  {
+    constexpr int kLayers = 20;
+    constexpr int kExpertsPerLayer = 16;
+    constexpr int kTotalObjs = kLayers * kExpertsPerLayer;
+    ResourceManifest ml_m;
+    for (int l = 0; l < kLayers; ++l) {
+      std::vector<StepUse> uses;
+      uses.reserve(kExpertsPerLayer);
+      for (int e = 0; e < kExpertsPerLayer; ++e) {
+        const int id = add_obj(ml_m, ("eg" + std::to_string(e)).c_str(), ObjectKind::expert_group, OwnerKind::layer, l,
+                               2 * MiB, e);
+        uses.push_back({id, 0, 2 * MiB, Access::read});
+      }
+      ml_m.steps.push_back(
+          make_step(("L" + std::to_string(l)).c_str(), StepKind::layer, l, l, 1024, 16 * MiB, std::move(uses)));
+    }
+    ResidencySolverInput ml;
+    ml.manifest = &ml_m;
+    ml.shape = {1024, ManifestOrder::pass_by_pass, 0, 1024};
+    ml.budgets.device_bytes = 160 * MiB;    // fits ~3 layers + streaming ring + 16 MiB ws (forces streaming)
+    ml.budgets.pinned_bytes = 360 * MiB;    // total weights = 640 MiB -> ~184+ MiB pinned shortfall
+    ml.budgets.ram_bytes = 1024 * MiB;
+    ml.held_granule_bytes = 2 * MiB;
+    ml.pack_resident_weights_in_pool = true;
+    ml.fixed_host_pageable.assign(kTotalObjs, 0);
+    ml.speeds.step_compute_ms.assign(kLayers, 50.0);
+    ml.speeds.pcie_h2d_bytes_per_ms = double(50 * MiB);
+    ml.speeds.pcie_d2h_bytes_per_ms = double(50 * MiB);
+    ml.speeds.stage_bytes_per_ms = double(20 * MiB);
+    ml.candidate_pull_ahead = {1};
+    ml.candidate_stage_ahead = {2};
+    ml.certify_small_domain = false;
+    ml.emit_hand_plan_json = false;
+    const auto ml_res = plan::solve_prefill_residency(ml);
+    check(ml_res.ok && ml_res.walk_result.host_peak_bytes <= ml.budgets.pinned_bytes,
+          "multi-layer fixed-tier demotion fits tight pinned budget");
+    check(ml_res.walk_result.pageable_bytes > 0,
+          "multi-layer fixed-tier demotion actually spills excess pinned weights to pageable");
+    check(ml_res.walks_evaluated <= 6,
+          "multi-layer fixed-tier demotion converges in O(1) walks without single-layer stage-ring stall");
+    check(ml_res.walk_result.stage_ring_bytes <= 64 * MiB,
+          "multi-layer fixed-tier demotion water-fills across steps to keep stage_ring small");
+  }
 }
 
 }  // namespace

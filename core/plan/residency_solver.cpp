@@ -10,6 +10,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <queue>
 #include <set>
 #include <sstream>
 #include <string>
@@ -577,48 +578,142 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       // If published pinned tiers (or newly evicted single-copy GPU residents that had no host copy yet)
       // still exceed the live pinned budget, demote only the minimum necessary streamed pinned weights to
       // pageable RAM (never promoting already-pageable objects), preferring single-copy GPU-only objects
-      // that retire directly to pageable with zero host-to-host retier cost.
+      // that retire directly to pageable with zero host-to-host retier cost. Within each priority bucket,
+      // water-fill demotions across distinct first-use steps (accounting for already-pageable bytes per
+      // step) so the staging ring grows minimally and the deficit closes in O(1) walks.
       if (!ev.feasible && ev.meas.walked && ev.meas.device_fits && !ev.meas.pinned_fits && !ev.budget_truncated &&
           !pricer.certify && !streamed_weights.empty()) {
         const bool has_pin_mask = input.pinned_in_other_phase.size() == m.objects.size();
         const bool has_move_src = input.move_in_source.size() == m.objects.size();
-        std::vector<int> demote_cands;
-        demote_cands.reserve(streamed_weights.size());
+        std::vector<int> raw_cands;
+        raw_cands.reserve(streamed_weights.size());
+        std::unordered_map<int, uint64_t> step_pg_bytes;
         for (int id : streamed_weights) {
-          if (wp.host_pageable[size_t(id)] != 0) continue;
+          const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+          if (wp.host_pageable[size_t(id)] != 0) {
+            step_pg_bytes[step] += m.objects[size_t(id)].bytes;
+            continue;
+          }
           if (has_pin_mask && input.pinned_in_other_phase[size_t(id)] != 0) continue;
-          demote_cands.push_back(id);
+          raw_cands.push_back(id);
         }
-        if (!demote_cands.empty()) {
-          std::stable_sort(demote_cands.begin(), demote_cands.end(), [&](int a, int b) {
-            const bool dev_a = has_move_src && input.move_in_source[size_t(a)] == kMoveInDeviceOnly;
-            const bool dev_b = has_move_src && input.move_in_source[size_t(b)] == kMoveInDeviceOnly;
-            if (dev_a != dev_b) return dev_a;
-            const auto& ma = meta[size_t(a)];
-            const auto& mb = meta[size_t(b)];
-            if (ma.pulls.size() != mb.pulls.size()) return ma.pulls.size() < mb.pulls.size();
-            const int fa = ma.pulls.empty() ? -1 : ma.pulls.front();
-            const int fb = mb.pulls.empty() ? -1 : mb.pulls.front();
+        if (!raw_cands.empty()) {
+          auto bucket_of = [&](int id) {
+            const bool dev_only = has_move_src && input.move_in_source[size_t(id)] == kMoveInDeviceOnly;
+            return std::pair<int, size_t>{dev_only ? 0 : 1, meta[size_t(id)].pulls.size()};
+          };
+          std::stable_sort(raw_cands.begin(), raw_cands.end(), [&](int a, int b) {
+            const auto ba = bucket_of(a);
+            const auto bb = bucket_of(b);
+            if (ba != bb) return ba < bb;
+            const int fa = meta[size_t(a)].pulls.empty() ? -1 : meta[size_t(a)].pulls.front();
+            const int fb = meta[size_t(b)].pulls.empty() ? -1 : meta[size_t(b)].pulls.front();
             if (fa != fb) return fa > fb;
             return a > b;
           });
+          std::vector<int> demote_cands;
+          demote_cands.reserve(raw_cands.size());
+          for (size_t b_lo = 0; b_lo < raw_cands.size();) {
+            const auto bkey = bucket_of(raw_cands[b_lo]);
+            size_t b_hi = b_lo + 1;
+            while (b_hi < raw_cands.size() && bucket_of(raw_cands[b_hi]) == bkey) ++b_hi;
+            // Group [b_lo, b_hi) by first-use step (already contiguous by descending step) and
+            // interleave via a min-heap on (step_pg_bytes[step], -step) to minimize peak stage ring.
+            struct StepSlice {
+              int step = -1;
+              size_t cur = 0;
+              size_t end = 0;
+            };
+            std::vector<StepSlice> slices;
+            for (size_t i = b_lo; i < b_hi;) {
+              const int st = meta[size_t(raw_cands[i])].pulls.empty() ? -1 : meta[size_t(raw_cands[i])].pulls.front();
+              size_t j = i + 1;
+              while (j < b_hi) {
+                const int stj =
+                    meta[size_t(raw_cands[j])].pulls.empty() ? -1 : meta[size_t(raw_cands[j])].pulls.front();
+                if (stj != st) break;
+                ++j;
+              }
+              slices.push_back({st, i, j});
+              i = j;
+            }
+            struct HeapItem {
+              uint64_t pg_bytes = 0;
+              int step = -1;
+              size_t slice_idx = 0;
+              bool operator>(const HeapItem& o) const {
+                if (pg_bytes != o.pg_bytes) return pg_bytes > o.pg_bytes;
+                return step < o.step;  // prefer later first-use steps on ties
+              }
+            };
+            std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq;
+            for (size_t si = 0; si < slices.size(); ++si) {
+              pq.push({step_pg_bytes[slices[si].step], slices[si].step, si});
+            }
+            while (!pq.empty()) {
+              const HeapItem top = pq.top();
+              pq.pop();
+              StepSlice& sl = slices[top.slice_idx];
+              const int id = raw_cands[sl.cur++];
+              demote_cands.push_back(id);
+              step_pg_bytes[sl.step] += m.objects[size_t(id)].bytes;
+              if (sl.cur < sl.end) {
+                pq.push({step_pg_bytes[sl.step], sl.step, top.slice_idx});
+              }
+            }
+            b_lo = b_hi;
+          }
+          // Copy initial per-step pageable totals before water-filling modified step_pg_bytes.
+          std::unordered_map<int, uint64_t> live_step_pg;
+          uint64_t init_max_step_pg = 0;
+          for (int id : streamed_weights) {
+            if (wp.host_pageable[size_t(id)] == 0) continue;
+            const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+            const uint64_t v = (live_step_pg[step] += m.objects[size_t(id)].bytes);
+            if (v > init_max_step_pg) init_max_step_pg = v;
+          }
           WalkPlan wp_demote = wp;
-          if (wp_demote.stage_ahead <= 0) wp_demote.stage_ahead = 1;
+          wp_demote.stage_ahead = 1;
+          // Approximate stage-ring window (pull_ahead + stage_ahead steps) so one walk covers both the
+          // current pinned deficit and the incremental stage-ring growth from water-filled demotions.
+          const uint64_t est_ring_window = uint64_t(std::max(pull_ahead, 1) + wp_demote.stage_ahead);
           EvaluatedPlan ev_d = ev;
           size_t cursor = 0;
-          while (ev_d.meas.walked && !ev_d.meas.pinned_fits && !ev_d.budget_truncated &&
-                 cursor < demote_cands.size()) {
+          uint64_t min_step_bytes = 0;
+          uint64_t cur_max_step_pg = init_max_step_pg;
+          constexpr int kMaxDemoteIters = 10;
+          for (int iter = 0; iter < kMaxDemoteIters && ev_d.meas.walked && !ev_d.meas.pinned_fits &&
+                             !ev_d.budget_truncated && cursor < demote_cands.size();
+               ++iter) {
             const uint64_t deficit = ev_d.meas.pinned_deficit_bytes;
+            const uint64_t target = std::max(deficit, min_step_bytes);
+            const uint64_t iter_base_max_pg = cur_max_step_pg;
             uint64_t freed = 0;
-            while (cursor < demote_cands.size() && (freed == 0 || freed < deficit)) {
+            uint64_t net_freed = 0;
+            while (cursor < demote_cands.size() &&
+                   (freed == 0 || (net_freed < target && freed < target * 2))) {
               const int id = demote_cands[cursor++];
               if (wp_demote.host_pageable[size_t(id)] != 0) continue;
               wp_demote.host_pageable[size_t(id)] = 1;
-              freed += m.objects[size_t(id)].bytes;
+              const uint64_t b = m.objects[size_t(id)].bytes;
+              freed += b;
+              const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+              const uint64_t sv = (live_step_pg[step] += b);
+              if (sv > cur_max_step_pg) cur_max_step_pg = sv;
+              const uint64_t ring_inc =
+                  cur_max_step_pg > iter_base_max_pg ? est_ring_window * (cur_max_step_pg - iter_base_max_pg) : 0;
+              net_freed = freed > ring_inc ? freed - ring_inc : 0;
             }
             if (freed == 0) break;
             ev_d = eval_wp(wp_demote);
             if (ev_d.feasible) return ev_d;
+            if (!ev_d.meas.walked || ev_d.budget_truncated || ev_d.meas.pinned_fits) break;
+            const uint64_t new_deficit = ev_d.meas.pinned_deficit_bytes;
+            if (new_deficit < deficit && (deficit - new_deficit) * 3 >= freed * 2) {
+              min_step_bytes = 0;
+            } else {
+              min_step_bytes = std::max(freed * 2, new_deficit);
+            }
           }
           if (ev_d.meas.walked && ev_d.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes) {
             ev = std::move(ev_d);
