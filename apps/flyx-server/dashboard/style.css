@@ -416,6 +416,9 @@ textarea:focus, input:focus, select:focus { outline: none; border-color: var(--a
 .srv-dr .dr { display: flex; align-items: center; gap: 8px; font-size: 13px; flex-wrap: wrap; }
 .srv-dr .dr .k { font-weight: 600; }
 .srv-dr .dr .f { font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.srv-dr .dr .dr-act { margin-left: auto; }
+.srv-dr .dr.gone .k, .srv-dr .dr.gone .f { color: var(--faint); text-decoration: line-through; }
+.srv-dr > .sd-what { font-family: var(--sans); font-size: 12px; color: var(--faint); }
 .banner { grid-column: 1 / -1; display: flex; gap: 10px; align-items: flex-start; padding: 10px 14px; border-radius: var(--r-lg); font-size: 13px; line-height: 1.5; }
 .banner.hint { background: var(--primary-soft); }
 .banner.warn { background: color-mix(in srgb, var(--warning-tone) 16%, transparent); }

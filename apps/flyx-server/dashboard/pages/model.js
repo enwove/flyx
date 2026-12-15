@@ -251,11 +251,12 @@ const standalone = (m) => m.kind !== "drafter" && m.kind !== "mmproj" && m.kind 
 // it (its file's own fields, GET /v1/hub/drafter), never its name's; unknown, the loader reads it.
 const kFileDrafterKinds = ["mtp", "dflash2", "dflash", "dspark", "dspine", "eagle4"];
 // The settings a drafter or a vision projector picked in a list sets (pickedDrafter, the projector's below).
-const kDraftKeys = ["spec", "draftSource", "savedDraft", "drafter", "drafterKind", "draftPicked"];
+const kDraftKeys = ["spec", "draftSource", "savedDraft", "drafter", "drafterKind", "draftAuto", "draftPicked"];
 const kMmprojKeys = ["vision", "visionSource", "mmproj", "mmprojPicked"];
 const only = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
 const pickedDrafter = (path, kind) => ({
-  spec: true, draftSource: "custom", savedDraft: null, drafter: path, drafterKind: kFileDrafterKinds.includes(kind) ? kind : "", draftPicked: true,
+  spec: true, draftSource: "custom", savedDraft: null, drafter: path, drafterKind: kFileDrafterKinds.includes(kind) ? kind : "", draftAuto: false,
+  draftPicked: true,
 });
 const normVisionDev = (v) => (v === "host" || v === "cpu") ? "host" : v === "gpu" ? "gpu" : v === "auto" ? "auto" : "disk";
 const normVisionQuant = (v) => (v === "exact" || v === "bf16") ? "exact" : (v === "nvfp4" || v === "fp4") ? "nvfp4" : "q8";
@@ -286,7 +287,10 @@ function draftingOf(w) {
   // The single custom-file control also selects its kind. Keep configurations it cannot express as a separate choice.
   const custom = w.speculative !== false && files.length === 1 && own === own.trim() && (!mode || kFileDrafterKinds.includes(mode));
   const savedDraft = !custom && (mode || files.length) ? { drafter: mode, drafters: files } : null;
-  return { draftSource: savedDraft ? "saved" : custom ? "custom" : "default", savedDraft, drafter: own, drafterKind: custom ? mode : "" };
+  // A file loaded without a kind ran in the default mode, beside the model's own MTP layer: draftAuto keeps it so
+  // (the kind a typed file's lookup fills in would run the file alone, a change nobody made).
+  return { draftSource: savedDraft ? "saved" : custom ? "custom" : "default", savedDraft, drafter: own, drafterKind: custom ? mode : "",
+           draftAuto: custom && !mode };
 }
 
 // The form's fields from a want ({model, ctx, kv, drafters, ...}).
@@ -494,7 +498,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   // A drafter typed in: its kind as its file's fields say it (GET /v1/hub/drafter), asked once typing stops.
   useEffect(() => {
     const name = f.drafter.trim();
-    if (f.draftSource !== "custom" || !name || f.drafterKind) return;
+    if (f.draftSource !== "custom" || !name || f.drafterKind || f.draftAuto) return;
     let live = true;
     const timer = setTimeout(async () => {
       const a = await ask("/v1/hub/drafter?name=" + encodeURIComponent(name), "read a drafter");
@@ -502,7 +506,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
         setF((cur) => cur.drafter.trim() === name && !cur.drafterKind ? Object.assign({}, cur, { drafterKind: a.j.kind }) : cur);
     }, 400);
     return () => { live = false; clearTimeout(timer); };
-  }, [f.draftSource, f.drafter, f.drafterKind]);
+  }, [f.draftSource, f.drafter, f.drafterKind, f.draftAuto]);
   // The view shown: "current" (the model served, the load settings) or "library".  The page opens on the model while
   // one is served or coming or its load failed, else on the library; a load started from the library shows the model
   // again.
@@ -861,7 +865,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
   function settingsFor(name, overrides) {
     const next = Object.assign({}, use);
     if (base && name && name !== base.model) {
-      if (!keepDraft) { next.draftSource = "default"; next.savedDraft = null; next.drafter = ""; next.drafterKind = ""; }
+      if (!keepDraft) { next.draftSource = "default"; next.savedDraft = null; next.drafter = ""; next.drafterKind = ""; next.draftAuto = false; }
       if (!keepMmproj) { next.visionSource = "default"; next.mmproj = ""; }
       if (!keepName) next.name = "";
       if (!keepLora) next.lora = "";
@@ -1034,7 +1038,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       const sel = custom && own === k.repo;
       return html`<div class=${"sdrow pick" + (sel ? " sel" : "")} data-verified=${k.repo}
                        onClick=${(e) => { e.stopPropagation(); if (!specOff) setF(Object.assign({}, f, { draftSource: "custom", savedDraft: null,
-                                          drafter: k.repo, drafterKind: k.kind, draftPicked: true })); }}>
+                                          drafter: k.repo, drafterKind: k.kind, draftAuto: false, draftPicked: true })); }}>
         <input type="radio" name=${radio} aria-label=${k.repo} checked=${sel} disabled=${specOff}/>
         <div class="grow">
           <div class="dhead"><b>${drafterLabel(k.kind)}</b><span class="tag2 ok">${t("verified")}</span>
@@ -1047,6 +1051,29 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     const activeDrafters = model.loaded && !busy ? draftersOf(L).slice() : [];
     if (model.loaded && !busy && activeDraft && /mtp/.test(activeDraft) && !activeDrafters.some((d) => d.kind === "mtp"))
       activeDrafters.unshift({ kind: "mtp", from: "model file" });
+    // Of the drafters in use, those the settings keep at the next load: the modes they name ("": the default, every
+    // file's drafter and the model's own MTP layer), and the files they give.
+    const pendDraft = !f.spec ? null : f.draftSource === "saved" ? f.savedDraft || { drafter: "", drafters: [] }
+                    : { drafter: custom && own ? f.drafterKind : "", drafters: custom && own ? [own] : [] };
+    const keeps = (d) => {
+      if (!pendDraft) return false;
+      const modes = pendDraft.drafter ? pendDraft.drafter.split("+") : null, named = (k) => !modes || modes.includes(k) || modes.includes("all");
+      return d.from === "model file" ? named("mtp") : pendDraft.drafters.length > 0 && named(d.kind);
+    };
+    // Two in use: either can go, the settings then naming the other alone (the model's own MTP layer is the default's).
+    const dropDrafter = activeDrafters.length !== 2 ? null : (d) => {
+      const other = activeDrafters.find((x) => x !== d);
+      if (other.from === "model file")
+        return () => setF(Object.assign({}, f, { spec: true, draftSource: "default", savedDraft: null, draftAuto: false, draftPicked: false }));
+      if (!kFileDrafterKinds.includes(other.kind)) return null;
+      const files = (loadedWant && loadedWant.drafters) || [];
+      const file = d.from === "model file" && files.length === 1 ? files[0] : other.from;
+      return () => setF(Object.assign({}, f, { spec: true, draftSource: "custom", savedDraft: null, drafter: file, drafterKind: other.kind,
+                                               draftAuto: false, draftPicked: false }));
+    };
+    // The drafting the served model loaded with, back in the settings.
+    const keepLoaded = loadedWant ? () => setF(Object.assign({}, f, { spec: loadedWant.speculative !== false }, draftingOf(loadedWant),
+                                                             { draftPicked: false })) : null;
     // With nothing served, the default is what the load finds, not none.
     const specSum = !f.spec ? t("off") : f.draftSource === "custom" && own ? baseName(own, winPaths) : f.draftSource === "saved" ? t("last loaded") :
                     specLoaded || !loadedWant ? t("default") : t("none");
@@ -1178,9 +1205,18 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
             <span class=${"sd-was" + (was("spec") !== null ? " on" : "")}>${was("spec") !== null ? t("was " + t(was("spec"))) : ""}</span>
             <label class="switch sd-switch" title=${t("Speculative decoding")}>
               <input type="checkbox" id="sd-on" aria-label=${t("Speculative decoding")} checked=${f.spec} onChange=${set("spec")}/><i></i></label></div>
-          ${activeDrafters.length ? html`<div class="srv-dr in-panel" id="ld-drafters">${activeDrafters.map((d) => html`
-            <div class="dr"><span class="tag2 ok">${t("in use")}</span><span class="k">${drafterLabel(d.kind)}</span>
-              <span class="f">${(d.from === "model file" ? t("the model file's own layer") : d.from) + (d.size ? " · " + gb(d.size) + " GB" : "")}</span></div>`)}</div>` : null}
+          ${activeDrafters.length ? html`<div class="srv-dr in-panel" id="ld-drafters">${activeDrafters.map((d) => {
+            const kept = keeps(d), drop = kept && dropDrafter ? dropDrafter(d) : null;
+            return html`
+            <div class=${"dr" + (kept ? "" : " gone")} data-kind=${d.kind}>
+              <span class=${"tag2" + (kept ? " ok" : "")}>${t(kept ? "in use" : "off after reload")}</span><span class="k">${drafterLabel(d.kind)}</span>
+              <span class="f">${(d.from === "model file" ? t("the model file's own layer") : d.from) + (d.size ? " · " + gb(d.size) + " GB" : "")}</span>
+              ${drop ? html`<button type="button" class="linkbtn dr-act" onClick=${drop}>${t("Remove")}</button>` :
+                !kept && keepLoaded ? html`<button type="button" class="linkbtn dr-act" onClick=${keepLoaded}>${t("Keep")}</button>` : ""}
+            </div>`;
+          })}
+            ${activeDrafters.length > 1 ? html`<em class="sd-what" id="ld-drafters-why">${t("Each round, FLYX drafts with whichever of these it expects to be faster.")}</em>` : ""}
+          </div>` : null}
           <div class=${"sdopts" + (f.spec ? "" : " off")} data-k="drafter">
             ${savedDraft ? html`<div class=${"sdrow pick" + (f.draftSource === "saved" ? " sel" : "")} id="sd-saved" onClick=${() => pickDraft("saved")}>
               <input type="radio" name="sd-src" aria-label=${t("last loaded")} checked=${f.draftSource === "saved"} disabled=${specOff}/>
@@ -1217,7 +1253,8 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
                 <p class="ddesc">${t("A drafter of your own, in place of the default: a Hugging Face name or a path on the server's machine.")}</p>
                 <input type="text" id="sd-file" placeholder=${t("org/name, or a path")} spellcheck="false" autocomplete="off" disabled=${specOff}
                        value=${f.drafter} onFocus=${() => !custom && pickDraft("custom")}
-                       onInput=${(e) => setF(Object.assign({}, f, { draftSource: "custom", drafter: e.target.value, drafterKind: "", draftPicked: false }))}/>
+                       onInput=${(e) => setF(Object.assign({}, f, { draftSource: "custom", drafter: e.target.value, drafterKind: "", draftAuto: false,
+                                                                    draftPicked: false }))}/>
                 ${custom ? html`<em>${t(!own ? "Give a Hugging Face name or a path; empty, the default is used." : ownCached ? "On this machine." :
                                          isHub(own) ? "Fetched from Hugging Face when the model loads." : "A file on the server's machine.")}</em>` : ""}
               </div>

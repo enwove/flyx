@@ -703,6 +703,9 @@ export default {
     "FLYX's part": "FLYX 사용분",
     "whole machine": "시스템 전체",
     "write · D2H": "쓰기 · D2H",
+    "off after reload": "다시 로드하면 꺼짐",
+    "Keep": "유지",
+    "Each round, FLYX drafts with whichever of these it expects to be faster.": "FLYX는 라운드마다 더 빠를 것으로 예상되는 쪽으로 초안을 만듭니다.",
   },
   rules: [
     [/^Speculative drafter \((.+)\) skipped due to tight VRAM; running with prompt lookup$/, "VRAM 부족으로 추측 초안 모델($1)을 생략하고 프롬프트 조회로 실행 중입니다"],

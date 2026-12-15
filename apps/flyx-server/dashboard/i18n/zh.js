@@ -443,6 +443,9 @@ export default {
     "FLYX's part": "FLYX 占用",
     "whole machine": "整机",
     "write · D2H": "写入 · D2H",
+    "off after reload": "重新加载后停用",
+    "Keep": "保留",
+    "Each round, FLYX drafts with whichever of these it expects to be faster.": "每一轮由 FLYX 选用预计更快的那个生成草稿。",
   },
   rules: [
     [/^Speculative drafter \((.+)\) skipped due to tight VRAM; running with prompt lookup$/, "显存不足，已跳过草稿模型（$1），当前使用 Prompt Lookup"],

@@ -704,6 +704,9 @@ export default {
     "FLYX's part": "parte de FLYX",
     "whole machine": "todo el equipo",
     "write · D2H": "escritura · D2H",
+    "off after reload": "desactivado al recargar",
+    "Keep": "Mantener",
+    "Each round, FLYX drafts with whichever of these it expects to be faster.": "En cada ronda, FLYX genera los borradores con el que espera que sea más rápido.",
   },
   rules: [
     [/^Speculative drafter \((.+)\) skipped due to tight VRAM; running with prompt lookup$/, "Drafter especulativo ($1) omitido por falta de VRAM; ejecutando con búsqueda en el prompt"],

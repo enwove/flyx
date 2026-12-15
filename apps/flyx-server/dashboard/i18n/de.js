@@ -704,6 +704,9 @@ export default {
     "FLYX's part": "Anteil von FLYX",
     "whole machine": "gesamter Rechner",
     "write · D2H": "Schreiben · D2H",
+    "off after reload": "nach Neuladen aus",
+    "Keep": "Behalten",
+    "Each round, FLYX drafts with whichever of these it expects to be faster.": "In jeder Runde entwirft FLYX mit dem, den es für schneller hält.",
   },
   rules: [
     [/^Speculative drafter \((.+)\) skipped due to tight VRAM; running with prompt lookup$/, "Spekulativer Drafter ($1) wegen knappem VRAM übersprungen; läuft mit Prompt-Lookup"],

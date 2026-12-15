@@ -576,6 +576,45 @@ def check_drafters(page, server, want):
     page.reload()
 
 
+def check_two_drafters(open_page, want):
+    """A file loaded without a kind drafts beside the model's own MTP layer: the settings keep it so (the kind its
+    lookup finds is no change), say why both are in use, and drop either one, or keep both again."""
+    tm = telemetry(dict(want, drafter="", drafters=["./drafts/Speedy"]))
+    tm["model"].update(drafter="mtp+dspark", max_width=7)
+    tm["load"]["drafters"] = [{"kind": "mtp", "from": "model file"},
+                              {"kind": "dspark", "from": "./drafts/Speedy", "size": int(0.8 * GB)}]
+    page, server = open_page(tm)
+    page.locator('#lset-tabs [data-stab="spec"]').click()
+    rows = page.locator("#ld-drafters .dr")
+    expect(rows).to_have_count(2)
+    expect(rows.locator(".tag2")).to_have_text(["in use", "in use"])
+    expect(page.locator("#ld-drafters-why")).to_have_text("Each round, FLYX drafts with whichever of these it expects to be faster.")
+    expect(page.locator("#sd-custom input[type=radio]")).to_be_checked()
+    page.wait_for_timeout(800)  # past the kind lookup's pause: it is not asked
+    expect(page.locator("#mf-reload")).to_have_count(0)
+    args = command(page)
+    assert "--drafter" not in args and args[args.index("--drafter-file") + 1] == "./drafts/Speedy", args
+
+    def drop(kind, mode, paths):
+        page.locator(f'#ld-drafters .dr[data-kind="{kind}"] .dr-act').click()
+        expect(page.locator(f'#ld-drafters .dr[data-kind="{kind}"] .tag2')).to_have_text("off after reload")
+        expect(page.locator(f'#ld-drafters .dr[data-kind="{kind}"] .dr-act')).to_have_text("Keep")
+        args = command(page)
+        assert [args[i + 1] for i, arg in enumerate(args) if arg == "--drafter"] == ([mode] if mode else []), args
+        assert [args[i + 1] for i, arg in enumerate(args) if arg == "--drafter-file"] == paths, args
+        confirm(page, "#mf-reload", "Reload")
+        body = server.posted[-1]
+        assert (body["speculative"], body["drafter"], body["drafters"]) == (True, mode, paths), body
+        page.locator('#lset-tabs [data-stab="spec"]').click()
+        page.locator(f'#ld-drafters .dr[data-kind="{kind}"] .dr-act').click()  # Keep: as loaded again
+        expect(rows.locator(".tag2")).to_have_text(["in use", "in use"])
+        expect(page.locator("#mf-reload")).to_have_count(0)
+
+    drop("mtp", "dspark", ["./drafts/Speedy"])  # the file's drafter alone
+    drop("dspark", "", [])                     # the default: the model's own MTP layer
+    page.close()
+
+
 def check_degraded_and_draft_weights(open_page, want):
     """Drafter weight precision choices (auto/nvfp4/q8/exact) and VRAM adjustment banner + restore action."""
     base = dict(want, drafter="dflash2", drafters=["acme/Tiny-27B-DFlash2"])
@@ -680,6 +719,7 @@ def check_vision(page, server, open_page, want):
     on_page.locator('#lset-tabs [data-stab="spec"]').click()
     expect(on_page.locator("#lset-spec #ld-drafters")).to_be_visible()
     expect(on_page.locator("#lset-spec #ld-drafters")).to_contain_text("MTP")
+    expect(on_page.locator("#ld-drafters .dr-act, #ld-drafters-why")).to_have_count(0)  # one drafter: nothing to drop
     on_page.locator('#lset-tabs [data-stab="vision"]').click()
     expect(on_page.locator("#lset-vision #ld-vision-src")).to_be_visible()
     expect(on_page.locator("#lset-vision #ld-vision-src")).to_contain_text("mmproj-BF16.gguf")
@@ -2093,6 +2133,7 @@ def check(browser):
     check_vision(page, server, open_page, want)
     page.close()
     check_prefer(open_page, want)
+    check_two_drafters(open_page, want)
     check_context_limit(open_page, want)
     check_degraded_and_draft_weights(open_page, want)
     check_vram_apps(open_page, want)

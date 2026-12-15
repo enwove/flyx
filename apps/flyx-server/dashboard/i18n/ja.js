@@ -703,6 +703,9 @@ export default {
     "FLYX's part": "FLYX の使用分",
     "whole machine": "マシン全体",
     "write · D2H": "書き込み · D2H",
+    "off after reload": "再読み込み後に無効",
+    "Keep": "残す",
+    "Each round, FLYX drafts with whichever of these it expects to be faster.": "FLYX はラウンドごとに、速いと見込んだ方でドラフトします。",
   },
   rules: [
     [/^Speculative drafter \((.+)\) skipped due to tight VRAM; running with prompt lookup$/, "VRAM 不足のためドラフトモデル（$1）を省略し、プロンプト検索で実行しています"],
