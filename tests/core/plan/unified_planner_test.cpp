@@ -622,7 +622,11 @@ double tier_density(Rng& rng, int mode) {
     case 0: return double(rng.below(6)) * 1.0e-7;
     case 1: return rng.unit() * 1.0e-7;
     case 2: return 1.0e-7 + double(rng.below(24)) * 0.9e-12;
-    case 3: return 1.0e3 * double(1 + rng.below(4)) + (rng.pct(50) ? double(rng.below(3)) * 1.0e-10 : 0.0);
+    case 3: {
+      const double base = 1.0e3 * double(1 + rng.below(4));
+      const double jitter = rng.pct(50) ? double(rng.below(3)) * 1.0e-10 : 0.0;
+      return base + jitter;
+    }
     default: return 5.0e-8;
   }
 }
@@ -774,7 +778,13 @@ void test_active_state_bytes_match_reference() {
       o.owner = {interfaces::OwnerKind::layer, int(rng.below(4))};
       o.part = i;
       o.persistent = rng.pct(75);
-      o.bytes = rng.pct(10) ? 0 : (1 + rng.below(64)) * (rng.pct(50) ? 4096 : 1000);
+      if (rng.pct(10)) {
+        o.bytes = 0;
+      } else {
+        const uint64_t mult = 1 + rng.below(64);
+        const uint64_t unit = rng.pct(50) ? 4096 : 1000;
+        o.bytes = mult * unit;
+      }
       m.add_object(o);
     }
     const int n_steps = 1 + int(rng.below(12));
@@ -931,7 +941,10 @@ RandomCase random_case(Rng& rng) {
     o.owner = {interfaces::OwnerKind::layer, int(rng.below(6))};
     o.part = i;
     o.persistent = o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state;
-    o.bytes = (1 + rng.below(32)) * (rng.pct(70) ? 65536 : 4096);
+    // Sequence both draws explicitly so every compiler produces the same stream and recorded digest.
+    const uint64_t unit = rng.pct(70) ? 65536 : 4096;
+    const uint64_t mult = 1 + rng.below(32);
+    o.bytes = mult * unit;
     o.slices = o.kind == ObjectKind::row_result ? 1 + int(rng.below(3)) : 1;
     o.expert_first = uint32_t(i);
     o.expert_count = o.kind == ObjectKind::expert_group ? 1 : 0;
