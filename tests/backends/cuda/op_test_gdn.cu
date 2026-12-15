@@ -1053,8 +1053,8 @@ void test_qsa_select() {
 
 // The wide pass's tensor-core scores of FP8 group keys (k_score_groups_tc: a CTA's next tile read into registers
 // during its MMAs) against float64 (binary16 queries, e4m3 keys, the float32 scale a group, ReLU a head, the heads'
-// sum over sqrt(dim)), and bit for bit across tiles: the keys repeat every 256 tiles, so a CTA's second and third
-// tiles (read during the MMAs before them) score exactly what its first (read before any) does.  Indexer widths
+// sum over sqrt(dim)), and bit for bit across tiles: the keys repeat every 256 tiles, so tiles a CTA reads at other
+// points of its run (the first before any MMAs, the rest during the MMAs before them) score the same.  Indexer widths
 // 4 x 128 (Qwen4), 2 x 256 and 8 x 64, 20000 groups.
 void test_qsa_score_tc_fp8() {
   std::printf("qsa score TC FP8\n");
@@ -1063,7 +1063,7 @@ void test_qsa_score_tc_fp8() {
   };
   for (const Shape sh : {Shape{128, 4}, Shape{256, 2}, Shape{64, 8}}) {
     const int D = sh.dim, Q = sh.heads, G = 4, R = 16, ng = 20000, keep = 16;
-    const int bn = D == 256 ? 32 : 64, period = 256 * bn;  // k_score_groups_tc's FP8 tile and its 256 CTAs a row
+    const int bn = D == 256 ? 32 : 64, period = 256 * bn;  // 256 of k_score_groups_tc's FP8 tiles
     seed("qsa score tc fp8", D, Q);
     std::uniform_int_distribution<int> byte(0, 253);
     std::uniform_real_distribution<float> scale(0.5f, 2.f);
@@ -1400,6 +1400,211 @@ void test_qsa_score_vec() {
       std::printf("\n");
       if (bad) ++g_fail;
     }
+}
+
+// The wide pass's tensor-core scores as k_score_groups_tc must give them (0 ULP), from its arithmetic alone: a warp a
+// tile of 16 A-rows (a = row * H + head, zeros past `rows`) by 8 groups, its fragments read from global memory (no
+// shared memory, no pipelining, no grid of runs).  Each value's binary16 parts (FP32: kv16_of's high part and the
+// nearest binary16 of the remainder; FP16 keys as they are; FP8 keys exact in binary16), mma.m16n8k16 over kd = 0 ..
+// D / 16 - 1 into hi x hi and (hi x lo, lo x hi), the parts' sum times the FP8 scale, ReLU a head, the heads summed
+// by lane shuffles (4, 8, 16), times rsqrt(D); a row's groups below its count, rows that see more groups than kept.
+template <int D, int PREC>
+__global__ void k_ref_score_tc(SparseIndex ix, const float* proj, IndexCache cache, int rows, float* scores, int stride,
+                               int base, int groups) {
+  const int lane = threadIdx.x & 31, g_lane = lane >> 2, t_lane = lane & 3, H = ix.heads;
+  const int a0 = 16 * int(blockIdx.y), n0 = 8 * int(blockIdx.x);
+  auto q_part = [&](int a, int d, bool low) {
+    const int lr = a / H, h = a % H;
+    const float v = lr < rows ? proj[(size_t(lr) * (H + 1) + h) * D + d] : 0.f;
+    const __half hi = kv16_of(v);
+    return low ? __float2half_rn(__fsub_rn(v, __half2float(hi))) : hi;
+  };
+  auto k_part = [&](int g, int d, bool low) {
+    if (g >= groups) return __float2half_rn(0.f);
+    if constexpr (PREC == kIndexFp32) {
+      const float v = static_cast<const float*>(cache.groups)[size_t(g) * D + d];
+      const __half hi = kv16_of(v);
+      return low ? __float2half_rn(__fsub_rn(v, __half2float(hi))) : hi;
+    } else if constexpr (PREC == kIndexFp16) {
+      return static_cast<const kv16*>(cache.groups)[size_t(g) * D + d];
+    } else {
+      uint32_t hw[2];
+      e4m3x4_to_f16bits(static_cast<const uint8_t*>(cache.groups)[size_t(g) * D + d], hw);
+      return __ushort_as_half(static_cast<unsigned short>(hw[0] & 0xffffu));
+    }
+  };
+  auto a_frag = [&](int kd, bool low, uint32_t (&a)[4]) {
+    const int c = 16 * kd + 2 * t_lane;
+    a[0] = pack_halves(q_part(a0 + g_lane, c, low), q_part(a0 + g_lane, c + 1, low));
+    a[1] = pack_halves(q_part(a0 + g_lane + 8, c, low), q_part(a0 + g_lane + 8, c + 1, low));
+    a[2] = pack_halves(q_part(a0 + g_lane, c + 8, low), q_part(a0 + g_lane, c + 9, low));
+    a[3] = pack_halves(q_part(a0 + g_lane + 8, c + 8, low), q_part(a0 + g_lane + 8, c + 9, low));
+  };
+  auto b_frag = [&](int kd, bool low, uint32_t (&b)[2]) {
+    const int c = 16 * kd + 2 * t_lane;
+    b[0] = pack_halves(k_part(n0 + g_lane, c, low), k_part(n0 + g_lane, c + 1, low));
+    b[1] = pack_halves(k_part(n0 + g_lane, c + 8, low), k_part(n0 + g_lane, c + 9, low));
+  };
+  float c_hi[4] = {0.f, 0.f, 0.f, 0.f}, c_lo[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int kd = 0; kd < D / 16; ++kd) {
+    uint32_t ahi[4], bhi[2];
+    a_frag(kd, false, ahi);
+    b_frag(kd, false, bhi);
+    mma_f16(c_hi, ahi, bhi);
+    if constexpr (PREC == kIndexFp32) {
+      uint32_t alo[4], blo[2];
+      a_frag(kd, true, alo);
+      b_frag(kd, true, blo);
+      mma_f16(c_lo, ahi, blo);
+      mma_f16(c_lo, alo, bhi);
+    }
+  }
+  const int col = n0 + 2 * t_lane;
+  float sc0 = 1.f, sc1 = 1.f;
+  if constexpr (PREC == kIndexFp8) {
+    sc0 = col < groups ? cache.group_scales[col] : 0.f;
+    sc1 = col + 1 < groups ? cache.group_scales[col + 1] : 0.f;
+  }
+  float s[4];
+  for (int i = 0; i < 4; ++i) {
+    s[i] = c_hi[i];
+    if constexpr (PREC == kIndexFp32) s[i] += c_lo[i];
+    s[i] *= (i & 1) ? sc1 : sc0;
+    s[i] = fmaxf(0.f, s[i]);
+  }
+  for (int m = 4; m < 4 * H; m *= 2)
+    for (int i = 0; i < 4; ++i) s[i] += __shfl_xor_sync(0xffffffffu, s[i], m);
+  if (g_lane % H) return;
+  const float inv_sqrt_d = rsqrtf(float(D));
+  for (int half = 0; half < 2; ++half) {
+    const int lr = (a0 + g_lane + 8 * half) / H;
+    if (lr >= rows) continue;
+    const int n = (base + lr + 1) / ix.group;
+    if (n <= ix.keep) continue;
+    if (col < n) scores[size_t(lr) * stride + col] = s[2 * half] * inv_sqrt_d;
+    if (col + 1 < n) scores[size_t(lr) * stride + col + 1] = s[2 * half + 1] * inv_sqrt_d;
+  }
+}
+
+template <int D>
+static void ref_score_tc(int prec, SparseIndex ix, const float* proj, IndexCache cache, int rows, float* scores,
+                         int stride, int base, int groups) {
+  const int max_n = (base + rows) / ix.group;
+  const dim3 grid((max_n + 7) / 8, (rows * ix.heads + 15) / 16);
+  if (prec == kIndexFp32)
+    k_ref_score_tc<D, kIndexFp32><<<grid, 32>>>(ix, proj, cache, rows, scores, stride, base, groups);
+  else if (prec == kIndexFp16)
+    k_ref_score_tc<D, kIndexFp16><<<grid, 32>>>(ix, proj, cache, rows, scores, stride, base, groups);
+  else
+    k_ref_score_tc<D, kIndexFp8><<<grid, 32>>>(ix, proj, cache, rows, scores, stride, base, groups);
+  CK(cudaGetLastError());
+}
+
+// qsa_score_groups on the wide pass's tensor cores (k_score_groups_tc: a block's run of K tiles, each read during the
+// MMAs of the one before) bit for bit (0 ULP) against k_ref_score_tc's MMAs, at every indexer width it takes (dims 32,
+// 64, 128 and 256 by 1, 2, 4 and 8 heads) and FP32, binary16 and FP8 keys: 512 rows over 4100 to 4108 groups (runs of
+// many tiles, the last tile not whole), FP32 keys and queries past binary16's range (kv16_of's saturated high part);
+// an odd score stride (single stores) and an even one (pairs), queries 8- but not 16-byte aligned; 96 rows from the
+// row whose groups first outnumber those kept (rows before it scored nowhere, every cell they leave untouched); and
+// the 512 rows again as passes of 16, 64 or 128 rows (Gate 4: a row's scores the same at any row count).
+void test_qsa_score_tc_bits() {
+  std::printf("qsa score TC == reference MMAs\n");
+  const char* pnames[3] = {"fp32", "fp16", "fp8"};
+  const int chunk_rows[] = {16, 64, 128};
+  int which = 0;
+  for (int prec = 0; prec < 3; ++prec)
+    for (const int D : {32, 64, 128, 256})
+      for (const int Q : {1, 2, 4, 8}) {
+        const int G = 4, keep = 16, R = 512, ng = 4100 + 2 * (which % 5), chunk = chunk_rows[which % 3];
+        ++which;
+        seed("qsa score tc bits", prec, D, Q);
+        IndexCache cache = make_index_cache(ng + 2, 64, D, prec);
+        const size_t nk = size_t(ng) * D;
+        if (prec == kIndexFp32) {
+          Vec v = randv(nk);
+          for (size_t i = 0; i < nk; i += 97) v[i] = (i & 1 ? -1.0 : 1.0) * (65504.0 + 300.0 * double(i % 101));
+          const std::vector<float> keys = as_f32(v);
+          CK(cudaMemcpy(cache.groups, keys.data(), nk * sizeof(float), cudaMemcpyHostToDevice));
+        } else if (prec == kIndexFp16) {
+          const Vec v = randv(nk);
+          std::vector<uint16_t> keys(nk);
+          for (size_t i = 0; i < nk; ++i) keys[i] = to_f16(v[i]);
+          CK(cudaMemcpy(cache.groups, keys.data(), nk * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        } else {
+          std::uniform_int_distribution<int> byte(0, 253);
+          std::uniform_real_distribution<float> scale(0.5f, 2.f);
+          std::vector<uint8_t> keys(nk);
+          std::vector<float> scales(ng);
+          for (size_t i = 0; i < nk; ++i) {
+            const int b = byte(rng);
+            keys[i] = uint8_t(b == 0x7f ? 0xfe : b);  // no NaN code
+          }
+          for (float& s : scales) s = scale(rng);
+          CK(cudaMemcpy(cache.groups, keys.data(), nk, cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(cache.group_scales, scales.data(), ng * sizeof(float), cudaMemcpyHostToDevice));
+        }
+        const size_t width = size_t(Q + 1) * D;
+        Vec qv = randv(size_t(R) * width + 2);
+        for (size_t i = 0; i < qv.size(); i += 89) qv[i] = (i & 2 ? -1.0 : 1.0) * (65504.0 + 200.0 * double(i % 7));
+        float* proj_mem = up(qv);
+        SparseIndex ix{};
+        ix.dim = D;
+        ix.heads = Q;
+        ix.group = G;
+        ix.keep = keep;
+        auto ref = [&](const float* proj, int rows, float* out, int stride, int base) {
+          if (D == 32) ref_score_tc<32>(prec, ix, proj, cache, rows, out, stride, base, ng);
+          else if (D == 64) ref_score_tc<64>(prec, ix, proj, cache, rows, out, stride, base, ng);
+          else if (D == 128) ref_score_tc<128>(prec, ix, proj, cache, rows, out, stride, base, ng);
+          else ref_score_tc<256>(prec, ix, proj, cache, rows, out, stride, base, ng);
+        };
+        size_t bad = 0, checked = 0;
+        std::string first_bad;
+        auto compare = [&](float* got, float* want, size_t cells, const std::string& where) {
+          bad += count_bit_diffs(down_bits(got, cells), down_bits(want, cells), &first_bad, where);
+          checked += cells;
+        };
+        struct Run {
+          int rows, base, stride, proj_offset;
+          const char* what;
+        };
+        const Run runs[] = {
+            {R, ng * G - R, ng + 1, 0, "512 rows, odd stride"},
+            {R, ng * G - R, ng + 2, 2, "512 rows, even stride, queries 8-byte aligned"},
+            {96, (keep + 1) * G - 37, ng + 1, 0, "96 rows from the first scored"},
+        };
+        for (const Run& run : runs) {
+          const size_t cells = size_t(run.rows) * run.stride;
+          float *got = dev<float>(cells), *want = dev<float>(cells);
+          fill_sentinel(got, cells);
+          fill_sentinel(want, cells);
+          DevParams* p = params(run.base);
+          const float* proj = proj_mem + run.proj_offset;
+          qsa_score_groups(ix, proj, cache, 0, run.rows, got, run.stride, p, nullptr, 0, true);
+          ref(proj, run.rows, want, run.stride, run.base);
+          compare(got, want, cells, run.what);
+          if (run.rows == R && run.proj_offset) {
+            // The same rows as passes of `chunk` rows (each pass's scores from its first row's).
+            fill_sentinel(got, cells);
+            for (int f = 0; f < run.rows; f += chunk)
+              qsa_score_groups(ix, proj, cache, f, std::min(chunk, run.rows - f), got + size_t(f) * run.stride,
+                               run.stride, p, nullptr, 0, true);
+            compare(got, want, cells, std::to_string(chunk) + "-row passes");
+          }
+          CK(cudaFree(got));
+          CK(cudaFree(want));
+          CK(cudaFree(p));
+        }
+        std::printf("  %-4s score TC == reference MMAs (%s %d x %d, %d groups, %d-row passes too)", bad ? "FAIL" : "ok",
+                    pnames[prec], Q, D, ng, chunk);
+        if (bad) std::printf(": %zu of %zu differ, first at %s", bad, checked, first_bad.c_str());
+        std::printf("\n");
+        if (bad) ++g_fail;
+        CK(cudaFree(proj_mem));
+        CK(cudaFree(cache.groups));
+        if (cache.group_scales) CK(cudaFree(cache.group_scales));
+        CK(cudaFree(cache.raw));
+      }
 }
 
 // A QSA layer's K/V in host memory, read through the device's cache (qsa_cache.cu): at Qwen4's widths (16 groups of 4
