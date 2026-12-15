@@ -183,6 +183,90 @@ void test_monotonic_dual_and_single_copy_split() {
   auto with_lbl = f.solve(&dec);
   check(with_lbl.error.empty() && with_lbl.spilled == 0 && with_lbl.dual_copy_weights <= 2,
         "lbl_manifest shrinks dual-copy prefix before spilling host-only weights: " + with_lbl.error);
+
+  // Offloaded (!full_device_kv) kv_exact / kv_draft in lbl_manifest stay pageable host_read in manifest_host_headroom
+  // so a large-context LBL manifest does not bill host KV into pinned LBL headroom, zero D_dual, or spill weights.
+  {
+    Fixture off;
+    const auto od = off.add(ObjectKind::drafter_weights, 4 * MiB);
+    const auto oh = off.add(ObjectKind::head_weights, 4 * MiB);
+    const auto oe0 = off.add(ObjectKind::expert_group, 4 * MiB);
+    const auto oe1 = off.add(ObjectKind::expert_group, 4 * MiB);
+    off.input.full_device_kv = false;
+    plan::UnifiedPlan odec;
+    odec.ok = true;
+    odec.phase = 1;
+    odec.resident_keys = {od, oh, oe0};
+    ResourceManifest lbl_offload = off.manifest;
+    interfaces::ResourceObject kv_ex_obj;
+    kv_ex_obj.owner = {OwnerKind::layer, 0};
+    kv_ex_obj.part = int(lbl_offload.objects.size());
+    kv_ex_obj.kind = ObjectKind::kv_exact;
+    kv_ex_obj.bytes = 64 * MiB;
+    const int ke_id = lbl_offload.add_object(kv_ex_obj);
+    interfaces::ResourceObject kv_dr_obj;
+    kv_dr_obj.owner = {OwnerKind::layer, 0};
+    kv_dr_obj.part = int(lbl_offload.objects.size());
+    kv_dr_obj.kind = ObjectKind::kv_draft;
+    kv_dr_obj.bytes = 48 * MiB;
+    const int kd_id = lbl_offload.add_object(kv_dr_obj);
+    lbl_offload.steps.front().uses.push_back({ke_id, 0, kv_ex_obj.bytes, Access::read});
+    lbl_offload.steps.front().uses.push_back({kd_id, 0, kv_dr_obj.bytes, Access::read});
+    off.input.lbl_manifest = &lbl_offload;
+    off.input.budgets = {64 * MiB, 28 * MiB, 256 * MiB};
+    auto offloaded_lbl = off.solve(&odec);
+    check(offloaded_lbl.error.empty() && offloaded_lbl.spilled == 0 && offloaded_lbl.dual_copy_weights >= 2 &&
+              !offloaded_lbl.pageable.count(oe1),
+          "offloaded kv_exact/kv_draft in lbl_manifest do not inflate pinned headroom or spill weights: " +
+              offloaded_lbl.error);
+  }
+  // Pass-by-pass feature_tap is never double-counted on top of lbl_manifest's pinned headroom while LBL's own
+  // stage_ring headroom is still reserved so wide LBL passes never exhaust WDDM pinned budget.
+  {
+    Fixture dc;
+    const auto d0 = dc.add(ObjectKind::drafter_weights, 4 * MiB);
+    const auto d1 = dc.add(ObjectKind::head_weights, 4 * MiB);
+    const auto d2 = dc.add(ObjectKind::dense_weights, 4 * MiB, /*layer=*/0);
+    const auto d3 = dc.add(ObjectKind::expert_group, 4 * MiB, /*layer=*/0);
+    const auto d4 = dc.add(ObjectKind::expert_group, 4 * MiB, /*layer=*/1);  // host-only (4 MiB)
+    (void)d4;
+    // Pass-by-pass manifest has a pinned 8 MiB feature_tap (Access::write -> read across two steps -> pinned host).
+    interfaces::ResourceObject pbp_tap;
+    pbp_tap.owner = {OwnerKind::model, 0};
+    pbp_tap.part = int(dc.manifest.objects.size());
+    pbp_tap.kind = ObjectKind::feature_tap;
+    pbp_tap.bytes = 8 * MiB;
+    const int tap_id = dc.manifest.add_object(pbp_tap);
+    dc.manifest.steps.front().uses.push_back({tap_id, 0, pbp_tap.bytes, Access::write});
+    interfaces::ResourceStep pbp_read;
+    pbp_read.rows = 1;
+    pbp_read.uses = {{tap_id, 0, pbp_tap.bytes, Access::read}};
+    dc.manifest.steps.push_back(pbp_read);
+
+    plan::UnifiedPlan ddec;
+    ddec.ok = true;
+    ddec.phase = 1;
+    ddec.resident_keys = {d0, d1, d2, d3};
+
+    ResourceManifest lbl_dc = dc.manifest;
+    interfaces::ResourceObject lbl_rows;
+    lbl_rows.owner = {OwnerKind::model, 0};
+    lbl_rows.part = int(lbl_dc.objects.size());
+    lbl_rows.kind = ObjectKind::row_result;
+    lbl_rows.bytes = 4 * MiB;
+    const int lr_id = lbl_dc.add_object(lbl_rows);
+    lbl_dc.steps.front().uses.push_back({lr_id, 0, lbl_rows.bytes, Access::read});
+    dc.input.lbl_manifest = &lbl_dc;
+    // LBL pinned headroom = 12 MiB non-weight (8 MiB tap + 4 MiB row_result) + 12 MiB stage_ring (stage_ahead=2 ->
+    // 3 steps * 4 MiB) = 24 MiB; host-only = 4 MiB; with pin_cap = 36 MiB, D_dual = 8 MiB (2 dual-copy weights).
+    // Double-counting the 8 MiB pbp tap on top of LBL headroom would drop D_dual to 0; dropping stage_ring would
+    // over-pin all 4 weights.
+    dc.input.budgets = {64 * MiB, 36 * MiB, 256 * MiB};
+    auto res = dc.solve(&ddec);
+    check(res.error.empty() && res.spilled == 0 && res.dual_copy_weights == 2,
+          "pbp feature_tap is not double-counted with LBL headroom while preserving LBL stage_ring reserve: " +
+              res.error);
+  }
   f.input.lbl_manifest = nullptr;
 }
 

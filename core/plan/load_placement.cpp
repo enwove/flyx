@@ -46,6 +46,20 @@ struct HostHeadroom {
   uint64_t effective() const { return std::max(max_layer, lbl_pinned); }
 };
 
+uint64_t pinned_weight_bytes(const ResourceManifest& m, const WalkPlan& wp) {
+  uint64_t sum = 0;
+  for (const auto& o : m.objects) {
+    if (!weight(o.kind) || !o.bytes) continue;
+    const size_t id = size_t(o.id);
+    if (id < wp.host_pageable.size() && wp.host_pageable[id]) continue;
+    const bool pinned_host =
+        wp.keep[id] != Keep::resident ||
+        (id < wp.ownership.size() && wp.ownership[id] == OwnershipPolicy::keep_host_for_streaming);
+    if (pinned_host) sum += o.bytes;
+  }
+  return sum;
+}
+
 // Physical streaming + layer-by-layer host scratch headroom derived directly from the manifest's largest layer and
 // (when available) the layer-by-layer prefill manifest walked with stage_ahead=2 — zero hardcoded MiB ladders.
 HostHeadroom manifest_host_headroom(const LoadPlacementInput& in, const WalkOptions& walk_opts) {
@@ -71,6 +85,9 @@ HostHeadroom manifest_host_headroom(const LoadPlacementInput& in, const WalkOpti
         lp.host_pageable[id] = 1;  // stream through pinned stage ring without double-counting weight pins
       } else if (o.kind == ObjectKind::recurrent_state || (o.kind == ObjectKind::kv_exact && in.full_device_kv)) {
         lp.keep[id] = Keep::resident;
+      } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
+        lp.keep[id] = Keep::host_read;
+        lp.host_pageable[id] = 1;  // host-backed KV lives in pageable RAM, not the pinned weight stage ring
       }
     }
     const WalkResult lwr = walk(lm, lp, walk_opts);
@@ -149,10 +166,11 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const ExpertOrder& or
     for (size_t i = 0; i < priority.size(); ++i) trial.host_pageable[size_t(priority[i])] = i >= keep ? 1 : 0;
     auto result = walk(m, trial, wopt);
     if (!result.valid) return false;
-    const uint64_t non_ring =
-        result.host_peak_bytes > result.stage_ring_bytes ? (result.host_peak_bytes - result.stage_ring_bytes) : 0;
-    const uint64_t need = non_ring + std::max(result.stage_ring_bytes, reserve_lbl);
-    if (pin_cap > 0 && need > pin_cap) return false;
+    // Persistent pinned weights live across both pass-by-pass and LBL passes; pass-by-pass's transient pinned
+    // objects (e.g., feature_tap) never coexist with LBL's own pinned objects inside reserve_lbl.
+    const uint64_t need_pbp = result.host_peak_bytes;
+    const uint64_t need_lbl = pinned_weight_bytes(m, trial) + std::max(result.stage_ring_bytes, reserve_lbl);
+    if (pin_cap > 0 && (need_pbp > pin_cap || need_lbl > pin_cap)) return false;
     best = std::move(trial);
     best_walk = std::move(result);
     return true;
@@ -443,21 +461,19 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
 
     out.walk = walk(m, out.plan, walk_opts);
     const uint64_t active_lbl = (pin_cap > 0 && h.lbl_pinned > 0 && h.lbl_pinned < pin_cap) ? h.lbl_pinned : 0;
-    auto pin_over = [&](const WalkResult& wr) {
+    auto pin_over = [&](const WalkPlan& wp, const WalkResult& wr) {
       if (!wr.valid) return true;
       if (pin_cap == 0) return false;
-      const uint64_t non_ring =
-          wr.host_peak_bytes > wr.stage_ring_bytes ? (wr.host_peak_bytes - wr.stage_ring_bytes) : 0;
-      const uint64_t lbl_need = non_ring + std::max(wr.stage_ring_bytes, active_lbl);
+      const uint64_t lbl_need = pinned_weight_bytes(m, wp) + std::max(wr.stage_ring_bytes, active_lbl);
       return wr.host_peak_bytes > pin_cap || lbl_need > pin_cap;
     };
-    auto host_over = [&](const WalkResult& wr) {
-      if (pin_over(wr)) return true;
+    auto host_over = [&](const WalkPlan& wp, const WalkResult& wr) {
+      if (pin_over(wp, wr)) return true;
       if (ram_cap > 0 && (wr.host_peak_bytes > ram_cap || wr.private_pageable_bytes > ram_cap - wr.host_peak_bytes))
         return true;
       return false;
     };
-    if (!dual_assigned.empty() && host_over(out.walk)) {
+    if (!dual_assigned.empty() && host_over(out.plan, out.walk)) {
       // Binary-search the largest dual-copy prefix [0 .. mid) that fits exact walk host accounting.
       size_t lo = 0, hi = dual_assigned.size();
       WalkPlan best_plan = out.plan;
@@ -476,7 +492,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
         const size_t mid = lo + (hi - lo + 1) / 2;
         WalkPlan trial = set_prefix(mid);
         WalkResult twr = walk(m, trial, walk_opts);
-        if (!host_over(twr)) {
+        if (!host_over(trial, twr)) {
           lo = mid;
           best_plan = std::move(trial);
           best_wr = std::move(twr);
@@ -495,7 +511,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
         tag_dual_copy(out.pool_layout, last_dual.offset + last_dual.bytes);
       }
     }
-    if (pin_cap > 0 && pin_over(out.walk)) {
+    if (pin_cap > 0 && pin_over(out.plan, out.walk)) {
       (void)spill_host_only_weights(in, order, pin_cap, active_lbl, out);
     }
   }

@@ -2749,7 +2749,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       default_resource_layers_ = std::move(open_facts.current);
     }
   }
-  const int64_t load_home_ctx = uses_kv_indexer() ? std::max<int64_t>(1, int64_t(opt_.max_ctx) / 4) : 1;
+  // A newly loaded engine starts at pos = 0 (one token of active KV, matching load_dec_work below); sizing initial
+  // decode residency for max_ctx / 4 strands GiB of empty KV space under --ctx max and forces multi-GiB expert
+  // relocation on the first short prompt.
+  const int64_t load_home_ctx = 1;
   bool pre_decode_layout_solved = false;
   uint64_t pre_decode_held_peak = 0;
   plan::UnifiedPlan pre_decode_plan;
@@ -2910,7 +2913,29 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   load.options.vmm = resource_vmm_cost_;
   load.full_device_kv = budget_.layout.device_positions >= budget_.layout.max_ctx;
   load.explicit_pinned_mb = explicit_pinned_mb(opt_);
-  load.lbl_manifest = (!shapes.lbl.objects.empty() && !shapes.lbl.steps.empty()) ? &shapes.lbl : nullptr;
+  // shapes.lbl reserves VA up to full max_ctx; walking a full-context LBL manifest for load-time pinned headroom
+  // would bill tens of GiB of row_result scratch and wipe out dual-copy / spill host weights. Size load-time LBL
+  // headroom for a two-pass LBL width (2 * max_prefill, the smallest width where LBL avoids a second weight sweep
+  // over pass_by_pass), clamped to max_ctx.
+  interfaces::ResourceManifest lbl_headroom_manifest;
+  if (!shapes.lbl.objects.empty() && !shapes.lbl.steps.empty()) {
+    const int64_t hr_cap = std::min<int64_t>(std::max<int64_t>(primary_req.context, primary_req.rows),
+                                             2 * int64_t(std::max(primary_req.rows, 1)));
+    const int hr_rows = int(std::min<int64_t>(hr_cap, INT32_MAX));
+    if (primary_req.context <= hr_rows) {
+      load.lbl_manifest = &shapes.lbl;
+    } else {
+      interfaces::ManifestRequest hr_req = primary_req;
+      hr_req.order = interfaces::ManifestOrder::layer_by_layer;
+      hr_req.rows = hr_rows;
+      hr_req.pass_rows = hr_rows;
+      hr_req.sub_rows = std::min(8192, hr_rows);
+      lbl_headroom_manifest = build_adjusted_manifest(hr_req);
+      if (exec::manifest_stated(lbl_headroom_manifest) && !lbl_headroom_manifest.steps.empty()) {
+        load.lbl_manifest = &lbl_headroom_manifest;
+      }
+    }
+  }
   load.hand = hand_placement ? &*hand_placement : nullptr;
   session_resident_keys_.clear();
   if (!load.hand) {
@@ -2924,10 +2949,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   }
   if (opt_.verbose)
     log::info("flyx: load placement: %zu weights direct (%zu dual-copy, %zu single-copy), %zu spilled, "
-              "held %.1f MiB, pinned %.1f MiB",
+              "held %.1f MiB, pinned %.1f MiB (budgets: dev %.1f pin %.1f ram %.1f MiB)",
               placement.direct_weights, placement.dual_copy_weights, placement.single_copy_keys.size(),
               placement.spilled, double(placement.walk.held_peak_bytes) / (1ull << 20),
-              double(placement.walk.host_peak_bytes) / (1ull << 20));
+              double(placement.walk.host_peak_bytes) / (1ull << 20),
+              double(load.budgets.device_bytes) / (1ull << 20),
+              double(load.budgets.pinned_bytes) / (1ull << 20),
+              double(load.budgets.ram_bytes) / (1ull << 20));
   plan::FlatResourcePlan flat = plan::flatten_resource_plan(
       manifest, placement.walk, primary_req, resources.max_ws_bytes, &resources.max_obj_bytes, &placement.plan, nullptr,
       &placement.pool_layout);
