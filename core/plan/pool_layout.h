@@ -58,6 +58,10 @@ struct PoolLayout {
   const PoolSlotLayout* find(int object_id) const;
 };
 
+// find() for every object id below object_count at once (O(slots) instead of O(slots) a lookup): entry i is the
+// first slot holding object i, or nullptr.  Slots naming other ids are left out.
+std::vector<const PoolSlotLayout*> slots_by_object(const PoolLayout& layout, size_t object_count);
+
 // True for kinds that hold mutable per-sequence state and so never move with the phase pool.
 bool pool_layout_fixed_kind(interfaces::ObjectKind kind);
 

@@ -2,10 +2,15 @@
 #include "core/plan/pool_layout.h"
 
 #include <algorithm>
+#include <climits>
+#include <iterator>
 #include <map>
+#include <optional>
+#include <set>
+#include <span>
 #include <stdexcept>
+#include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 
 namespace flyx::plan {
 
@@ -95,10 +100,11 @@ std::string collect_entries(const ResourceManifest& m, const PoolLayoutRequest& 
   return {};
 }
 
+using Gap = std::pair<uint64_t, uint64_t>;  // [lo, hi)
+
 // Computes aligned free intervals [lo, hi) inside [floor, ceiling) around sorted disjoint `occupied` slots.
-std::vector<std::pair<uint64_t, uint64_t>> free_gaps(const std::vector<std::pair<uint64_t, uint64_t>>& occupied,
-                                                     uint64_t floor, uint64_t ceiling, uint64_t align) {
-  std::vector<std::pair<uint64_t, uint64_t>> gaps;
+std::vector<Gap> free_gaps(const std::vector<Gap>& occupied, uint64_t floor, uint64_t ceiling, uint64_t align) {
+  std::vector<Gap> gaps;
   uint64_t cursor = align_up(floor, align);
   for (const auto& [lo, hi] : occupied) {
     if (hi <= cursor) continue;
@@ -111,7 +117,226 @@ std::vector<std::pair<uint64_t, uint64_t>> free_gaps(const std::vector<std::pair
   return gaps;
 }
 
+// The sorted, merged ranges `slots` occupy (touching ranges merge).
+std::vector<Gap> occupied_ranges(std::span<const PoolSlotLayout> slots) {
+  std::vector<Gap> occ;
+  occ.reserve(slots.size());
+  for (const PoolSlotLayout& s : slots) occ.push_back({s.offset, s.offset + s.bytes});
+  if (!std::is_sorted(occ.begin(), occ.end())) std::sort(occ.begin(), occ.end());
+  std::vector<Gap> merged;
+  merged.reserve(occ.size());
+  for (const Gap& iv : occ) {
+    if (!merged.empty() && iv.first <= merged.back().second) {
+      merged.back().second = std::max(merged.back().second, iv.second);
+    } else {
+      merged.push_back(iv);
+    }
+  }
+  return merged;
+}
+
+// Sorted, disjoint free gaps that find the lowest gap at least n bytes long without visiting every gap: they sit in
+// runs of at most 2 * kRun gaps, each run knowing its longest.  Taking a range out keeps the parts of each gap below
+// and above it.  A gap list free_gaps made over an occupancy, with a slot's aligned range [offset,
+// align_up(offset + bytes)) taken out, is the list free_gaps makes once that slot joins the occupancy: a gap starts
+// where an occupied range's aligned end leaves off and stops where the next range starts.
+class FirstFitGaps {
+ public:
+  explicit FirstFitGaps(const std::vector<Gap>& sorted) {
+    for (size_t i = 0; i < sorted.size(); i += kRun) {
+      Run r;
+      r.gaps.assign(sorted.begin() + ptrdiff_t(i), sorted.begin() + ptrdiff_t(std::min(sorted.size(), i + kRun)));
+      refresh(r);
+      runs_.push_back(std::move(r));
+    }
+  }
+
+  // The start of the lowest gap at least `bytes` long; false when no gap is.
+  bool first_fit(uint64_t bytes, uint64_t* lo) const {
+    for (const Run& r : runs_) {
+      if (r.longest < bytes) continue;
+      for (const Gap& g : r.gaps) {
+        if (g.second - g.first >= bytes) {
+          *lo = g.first;
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Takes [lo, hi) out of every gap it meets.  Only the first gap met can keep a part below lo and only the last a
+  // part from hi up, so a run grows by one gap at most.
+  void subtract(uint64_t lo, uint64_t hi) {
+    if (lo >= hi) return;
+    size_t ri = size_t(std::partition_point(runs_.begin(), runs_.end(),
+                                            [&](const Run& r) { return r.gaps.back().second <= lo; }) -
+                       runs_.begin());
+    while (ri < runs_.size() && runs_[ri].gaps.front().first < hi) {
+      std::vector<Gap>& gaps = runs_[ri].gaps;
+      auto first = std::partition_point(gaps.begin(), gaps.end(), [&](const Gap& g) { return g.second <= lo; });
+      auto last = first;
+      Gap rest[2];
+      size_t n = 0;
+      for (; last != gaps.end() && last->first < hi; ++last) {
+        if (last->first < lo) rest[n++] = {last->first, lo};
+        if (hi < last->second) rest[n++] = {hi, last->second};
+      }
+      gaps.insert(gaps.erase(first, last), rest, rest + n);
+      if (gaps.empty()) {
+        runs_.erase(runs_.begin() + ptrdiff_t(ri));
+        continue;
+      }
+      if (gaps.size() > 2 * kRun) {
+        Run upper;
+        upper.gaps.assign(gaps.begin() + ptrdiff_t(kRun), gaps.end());
+        gaps.resize(kRun);
+        refresh(upper);
+        runs_.insert(runs_.begin() + ptrdiff_t(ri) + 1, std::move(upper));
+      }
+      refresh(runs_[ri]);
+      ++ri;
+    }
+  }
+
+ private:
+  static constexpr size_t kRun = 32;
+  struct Run {
+    std::vector<Gap> gaps;  // non-empty
+    uint64_t longest = 0;
+  };
+  static void refresh(Run& r) {
+    r.longest = 0;
+    for (const Gap& g : r.gaps) r.longest = std::max(r.longest, g.second - g.first);
+  }
+  std::vector<Run> runs_;
+};
+
+// Places `ids` largest first (then by id) into `gaps` (ascending, disjoint) by best fit: each takes the shortest gap
+// that holds it, the lowest of equally short ones, and leaves that gap's rest from the next aligned offset.  `added`
+// gets the placed slots in placement order.  False when one fits nowhere.
+bool best_fit(const ResourceManifest& m, const std::vector<Gap>& gaps, std::vector<int> ids, uint64_t align,
+              std::vector<PoolSlotLayout>* added) {
+  // A placement takes at least its bytes out of one gap: an object longer than every gap, or more bytes than the gaps
+  // hold, fails some placement.
+  uint64_t longest = 0, room = 0, largest = 0, need = 0;
+  for (const auto& [lo, hi] : gaps) {
+    longest = std::max(longest, hi - lo);
+    room = hi - lo > UINT64_MAX - room ? UINT64_MAX : room + (hi - lo);
+  }
+  for (int id : ids) {
+    const uint64_t bytes = m.objects[size_t(id)].bytes;
+    largest = std::max(largest, bytes);
+    need = bytes > UINT64_MAX - need ? UINT64_MAX : need + bytes;
+  }
+  if (largest > longest || need > room) return false;
+  std::sort(ids.begin(), ids.end(), [&](int a, int b) {
+    const uint64_t ba = m.objects[size_t(a)].bytes, bb = m.objects[size_t(b)].bytes;
+    return ba != bb ? ba > bb : a < b;
+  });
+  std::set<std::tuple<uint64_t, uint64_t, uint64_t>> by_length;  // (hi - lo, lo, hi)
+  for (const auto& [lo, hi] : gaps) by_length.insert({hi - lo, lo, hi});
+  added->clear();
+  added->reserve(ids.size());
+  for (int id : ids) {
+    const uint64_t bytes = m.objects[size_t(id)].bytes;
+    const auto it = by_length.lower_bound({bytes, 0, 0});
+    if (it == by_length.end()) return false;
+    const auto [len, lo, hi] = *it;
+    by_length.erase(it);
+    added->push_back({id, lo, bytes, false});
+    const uint64_t next_lo = align_up(lo + bytes, align);
+    if (next_lo < hi) by_length.insert({hi - next_lo, next_lo, hi});
+  }
+  return true;
+}
+
+// `kept` and `added` (slots best_fit placed in gaps around `kept`) in one list by offset, as a sort of the two lists
+// one after the other gives.
+void merge_by_offset(std::span<const PoolSlotLayout> kept, std::vector<PoolSlotLayout> added,
+                     std::vector<PoolSlotLayout>* merged_out) {
+  merged_out->clear();
+  merged_out->reserve(kept.size() + added.size());
+  const auto by_offset = [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; };
+  // Placed offsets sit in gaps, apart from each other and from every kept offset: with kept offsets ascending and
+  // distinct the merge is the one order a sort can give.
+  bool distinct = true;
+  for (size_t i = 1; i < kept.size() && distinct; ++i) distinct = kept[i - 1].offset < kept[i].offset;
+  if (distinct) {
+    std::sort(added.begin(), added.end(), by_offset);
+    std::merge(kept.begin(), kept.end(), added.begin(), added.end(), std::back_inserter(*merged_out), by_offset);
+  } else {
+    merged_out->insert(merged_out->end(), kept.begin(), kept.end());
+    merged_out->insert(merged_out->end(), added.begin(), added.end());
+    std::sort(merged_out->begin(), merged_out->end(), by_offset);
+  }
+}
+
+bool best_fit_into(const ResourceManifest& m, std::span<const PoolSlotLayout> kept, const std::vector<Gap>& gaps,
+                   const std::vector<int>& ids, uint64_t align, std::vector<PoolSlotLayout>* merged_out) {
+  std::vector<PoolSlotLayout> added;
+  if (!best_fit(m, gaps, ids, align, &added)) return false;
+  merge_by_offset(kept, std::move(added), merged_out);
+  return true;
+}
+
+// Conditions best_fit needs of a set of gaps to place `ids`, kept current as gaps come and go, so a placement bound
+// to fail is not tried: the gaps hold the objects' bytes, and for each of the largest object sizes t, they have room
+// for every object at least t long (a gap of length len holds at most (len - t) / align_up(t) + 1 of them, each
+// starting aligned past the one before).
+class FitBound {
+ public:
+  FitBound(const ResourceManifest& m, const std::vector<int>& ids, uint64_t align) : align_(align) {
+    std::vector<uint64_t> bytes;
+    for (int id : ids) {
+      bytes.push_back(m.objects[size_t(id)].bytes);
+      need_ = bytes.back() > UINT64_MAX - need_ ? UINT64_MAX : need_ + bytes.back();
+    }
+    std::sort(bytes.rbegin(), bytes.rend());
+    for (size_t i = 0; i < bytes.size(); ++i) {
+      if (i + 1 < bytes.size() && bytes[i + 1] == bytes[i]) continue;  // the last of a run: i + 1 objects this long
+      if (sizes_.size() == kSizes) break;
+      sizes_.push_back(bytes[i]);
+      count_.push_back(i + 1);
+    }
+    room_for_.assign(sizes_.size(), 0);
+  }
+
+  void add_gap(uint64_t len) { change(len, true); }
+  void drop_gap(uint64_t len) { change(len, false); }
+
+  // False when best_fit surely fails on the gaps added (less those dropped) and one more of length `extra`.
+  bool may_fit(uint64_t extra) const {
+    if (room_ + extra < need_) return false;
+    for (size_t k = 0; k < sizes_.size(); ++k)
+      if (room_for_[k] + holds(extra, sizes_[k]) < count_[k]) return false;
+    return true;
+  }
+
+ private:
+  static constexpr size_t kSizes = 8;
+  uint64_t holds(uint64_t len, uint64_t t) const { return len < t ? 0 : (len - t) / align_up(t, align_) + 1; }
+  void change(uint64_t len, bool add) {
+    room_ = add ? room_ + len : room_ - len;
+    for (size_t k = 0; k < sizes_.size(); ++k) {
+      const uint64_t h = holds(len, sizes_[k]);
+      room_for_[k] = add ? room_for_[k] + h : room_for_[k] - h;
+    }
+  }
+  uint64_t align_, need_ = 0, room_ = 0;
+  std::vector<uint64_t> sizes_, count_, room_for_;  // the largest sizes, the objects at least that long, room for them
+};
+
 }  // namespace
+
+std::vector<const PoolSlotLayout*> slots_by_object(const PoolLayout& layout, size_t object_count) {
+  std::vector<const PoolSlotLayout*> by_object(object_count, nullptr);
+  for (const PoolSlotLayout& s : layout.slots) {
+    if (s.object_id < 0 || size_t(s.object_id) >= object_count) continue;
+    if (!by_object[size_t(s.object_id)]) by_object[size_t(s.object_id)] = &s;
+  }
+  return by_object;
+}
 
 const PoolSlotLayout* PoolLayout::find(int object_id) const {
   for (const PoolSlotLayout& s : slots)
@@ -190,46 +415,12 @@ PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest
     kept.swap(clean);
   }
 
-  auto try_place = [&](const std::vector<PoolSlotLayout>& cur_kept, std::vector<int> to_place,
+  auto try_place = [&](const std::vector<PoolSlotLayout>& cur_kept, const std::vector<int>& to_place,
                        std::vector<PoolSlotLayout>* merged_out) -> bool {
-    std::vector<std::pair<uint64_t, uint64_t>> occ;
+    std::vector<Gap> occ;
     occ.reserve(cur_kept.size());
     for (const PoolSlotLayout& s : cur_kept) occ.push_back({s.offset, s.offset + s.bytes});
-    auto gaps = free_gaps(occ, 0, eff_ceiling, align);
-    std::sort(to_place.begin(), to_place.end(), [&](int a, int b) {
-      const uint64_t ba = m.objects[size_t(a)].bytes, bb = m.objects[size_t(b)].bytes;
-      return ba != bb ? ba > bb : a < b;
-    });
-    std::vector<PoolSlotLayout> placed;
-    placed.reserve(to_place.size());
-    for (int id : to_place) {
-      const uint64_t bytes = m.objects[size_t(id)].bytes;
-      size_t best = gaps.size();
-      uint64_t best_len = UINT64_MAX;
-      for (size_t gi = 0; gi < gaps.size(); ++gi) {
-        const uint64_t len = gaps[gi].second - gaps[gi].first;
-        if (len >= bytes && len < best_len) {
-          best = gi;
-          best_len = len;
-        }
-      }
-      if (best == gaps.size()) return false;
-      const uint64_t off = gaps[best].first;
-      placed.push_back({id, off, bytes, false});
-      const uint64_t next_lo = align_up(off + bytes, align);
-      if (next_lo < gaps[best].second) {
-        gaps[best].first = next_lo;
-      } else {
-        gaps.erase(gaps.begin() + ptrdiff_t(best));
-      }
-    }
-    merged_out->clear();
-    merged_out->reserve(cur_kept.size() + placed.size());
-    merged_out->insert(merged_out->end(), cur_kept.begin(), cur_kept.end());
-    merged_out->insert(merged_out->end(), placed.begin(), placed.end());
-    std::sort(merged_out->begin(), merged_out->end(),
-              [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
-    return true;
+    return best_fit_into(m, cur_kept, free_gaps(occ, 0, eff_ceiling, align), to_place, align, merged_out);
   };
 
   auto finish = [&](std::vector<PoolSlotLayout> slots) {
@@ -243,37 +434,92 @@ PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest
 
   // Same-size interior hole closing: pull tail kept slots down into same-size interior holes so scattered holes
   // coalesce into one contiguous free span at the slab boundary (handles cross-size MoE swaps in O(delta) moves).
+  // Each move changes the holes (free_gaps of the kept slots below their end) in two places: the hole the slot lands
+  // in keeps its part past the slot's aligned end, and the slot's old range joins the holes beside it (or, from the
+  // last slot, lowers the end).  The holes, the slots by offset and their sizes are kept current move by move, and a
+  // placement is tried only when FitBound allows it.  Offsets stay distinct: `kept` is ascending and disjoint, and a
+  // slot moves into a free gap.
   {
-    std::vector<PoolSlotLayout> compacted = kept;
-    for (size_t iter = 0; iter < compacted.size(); ++iter) {
-      std::sort(compacted.begin(), compacted.end(),
-                [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
-      std::vector<std::pair<uint64_t, uint64_t>> occ;
-      occ.reserve(compacted.size());
-      for (const PoolSlotLayout& s : compacted) occ.push_back({s.offset, s.offset + s.bytes});
-      const uint64_t cur_end = compacted.empty() ? 0 : (compacted.back().offset + compacted.back().bytes);
-      auto gaps = free_gaps(occ, 0, cur_end, align);
-      bool moved_any = false;
-      for (const auto& [g_lo, g_hi] : gaps) {
-        const uint64_t g_len = g_hi - g_lo;
-        // Find the highest-offset kept slot strictly above g_lo whose aligned size evenly divides g_len.
-        for (size_t i = compacted.size(); i-- > 0;) {
-          if (compacted[i].offset <= g_lo) break;
-          const uint64_t sb = align_up(compacted[i].bytes, align);
-          if (sb > 0 && sb <= g_len && (g_len % sb) == 0) {
-            compacted[i].offset = g_lo;
-            moved_any = true;
-            break;
-          }
-        }
-        if (moved_any) break;
-      }
-      if (!moved_any) break;
-      std::sort(compacted.begin(), compacted.end(),
-                [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
-      if (try_place(compacted, incoming, &merged)) return finish(std::move(merged));
+    std::vector<PoolSlotLayout> pool = kept;  // indices stay; offsets change
+    std::map<uint64_t, size_t> at;            // offset -> index in `pool`
+    std::map<uint64_t, std::set<uint64_t>> offsets_by_size;  // aligned slot size -> the offsets of its slots
+    for (size_t i = 0; i < pool.size(); ++i) {
+      at.emplace(pool[i].offset, i);
+      offsets_by_size[align_up(pool[i].bytes, align)].insert(pool[i].offset);
     }
-    kept.swap(compacted);
+    uint64_t cur_end = pool.empty() ? 0 : pool.back().offset + pool.back().bytes;
+    FitBound bound(m, incoming, align);
+    std::map<uint64_t, uint64_t> holes;  // lo -> hi
+    auto add_hole = [&](uint64_t lo, uint64_t hi) {
+      holes.emplace(lo, hi);
+      bound.add_gap(hi - lo);
+    };
+    auto drop_holes = [&](std::map<uint64_t, uint64_t>::iterator first, std::map<uint64_t, uint64_t>::iterator last) {
+      for (auto it = first; it != last; ++it) bound.drop_gap(it->second - it->first);
+      holes.erase(first, last);
+    };
+    {
+      std::vector<Gap> occ;
+      occ.reserve(pool.size());
+      for (const PoolSlotLayout& s : pool) occ.push_back({s.offset, s.offset + s.bytes});
+      for (const auto& [lo, hi] : free_gaps(occ, 0, cur_end, align)) add_hole(lo, hi);
+    }
+    auto by_offset = [&] {
+      std::vector<PoolSlotLayout> sorted;
+      sorted.reserve(pool.size());
+      for (const auto& [off, i] : at) sorted.push_back(pool[i]);
+      return sorted;
+    };
+    for (size_t iter = 0; iter < pool.size(); ++iter) {
+      // The lowest hole with a kept slot above it whose aligned size evenly divides the hole: of those, the highest
+      // slot (the highest of each such size, the highest of those).
+      std::optional<std::pair<uint64_t, uint64_t>> pick;  // (offset, aligned size)
+      auto hole = holes.begin();
+      for (; hole != holes.end() && !pick; ++hole) {
+        const uint64_t g_len = hole->second - hole->first;
+        for (const auto& [sb, offs] : offsets_by_size) {
+          if (sb > g_len) break;
+          if (sb == 0 || g_len % sb != 0) continue;
+          const uint64_t top = *offs.rbegin();
+          if (top > hole->first && (!pick || top > pick->first)) pick = {top, sb};
+        }
+      }
+      if (!pick) break;
+      const auto [g_lo, g_hi] = *std::prev(hole);
+      const auto [from, sb] = *pick;
+      const size_t i = at.at(from);
+      drop_holes(std::prev(hole), hole);
+      if (g_lo + sb < g_hi) add_hole(g_lo + sb, g_hi);
+      at.erase(from);
+      at.emplace(g_lo, i);
+      pool[i].offset = g_lo;
+      std::set<uint64_t>& offs = offsets_by_size[sb];
+      offs.erase(from);
+      offs.insert(g_lo);
+      const auto above = at.upper_bound(from);
+      const PoolSlotLayout& below = pool[std::prev(above)->second];  // the moved slot at least sits below
+      if (above == at.end()) {
+        cur_end = below.offset + below.bytes;
+        drop_holes(holes.lower_bound(cur_end), holes.end());
+      } else {
+        const uint64_t lo = align_up(below.offset + below.bytes, align), hi = pool[above->second].offset;
+        drop_holes(holes.lower_bound(lo), holes.lower_bound(hi));
+        add_hole(lo, hi);
+      }
+
+      // try_place's gaps: the holes, then the span from the last slot's aligned end to the ceiling.
+      const uint64_t tail_lo = align_up(cur_end, align);
+      const uint64_t tail = tail_lo < eff_ceiling ? eff_ceiling - tail_lo : 0;
+      if (!bound.may_fit(tail)) continue;
+      std::vector<Gap> gaps(holes.begin(), holes.end());
+      if (tail > 0) gaps.push_back({tail_lo, eff_ceiling});
+      std::vector<PoolSlotLayout> added;
+      if (best_fit(m, gaps, incoming, align, &added)) {
+        merge_by_offset(by_offset(), std::move(added), &merged);
+        return finish(std::move(merged));
+      }
+    }
+    kept = by_offset();
   }
 
   // Bounded tail slide: vacate up to min(kept/4, 24) highest-offset kept slots to absorb straddling slack.
@@ -298,13 +544,16 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   const uint64_t align = req.alignment;
   const uint64_t floor = align_up(arena_bytes, align);
   const uint64_t eff_hard = hard_ceiling_bytes;
+  const bool have_decode = decode_layout && decode_layout->valid;
+  const std::vector<const PoolSlotLayout*> decode_slot =
+      have_decode ? slots_by_object(*decode_layout, m.objects.size()) : std::vector<const PoolSlotLayout*>{};
   std::vector<PoolSlotLayout> stationary;
   std::vector<PackEntry> displaced;
   stationary.reserve(entries.size());
   for (const PackEntry& e : entries) {
     const uint64_t bytes = m.objects[size_t(e.id)].bytes;
-    if (decode_layout && decode_layout->valid) {
-      if (const PoolSlotLayout* s = decode_layout->find(e.id);
+    if (have_decode) {
+      if (const PoolSlotLayout* s = decode_slot[size_t(e.id)];
           s && s->bytes == bytes && s->offset >= floor && (s->offset % align) == 0 &&
           (eff_hard == 0 || s->offset + bytes <= eff_hard)) {
         stationary.push_back({e.id, s->offset, bytes, s->dual_copy});
@@ -317,54 +566,61 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
             [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
 
   std::vector<PoolSlotLayout> placed = stationary;
-  auto build_occ = [&](const std::vector<PoolSlotLayout>& cur, bool include_decode) {
-    std::vector<std::pair<uint64_t, uint64_t>> occ;
-    occ.reserve(cur.size() + (include_decode && decode_layout ? decode_layout->slots.size() : 0));
-    for (const PoolSlotLayout& s : cur) occ.push_back({s.offset, s.offset + s.bytes});
-    if (include_decode && decode_layout && decode_layout->valid) {
+  const uint64_t dec_end = have_decode ? decode_layout->end_bytes : 0;
+  if (!displaced.empty()) {
+    // Every offset and end below stays at or under `top` (the highest decode end, aligned, plus every displaced
+    // object's aligned bytes), so no sum or align_up here wraps.  A layout that reaches within that of 2^64 is
+    // refused.
+    bool overflow = false;
+    uint64_t top = std::max(floor, dec_end);
+    if (have_decode) {
       for (const PoolSlotLayout& s : decode_layout->slots) {
-        if (s.offset + s.bytes > floor) occ.push_back({s.offset, s.offset + s.bytes});
+        if (s.offset + s.bytes < s.offset) overflow = true;
+        top = std::max(top, s.offset + s.bytes);
       }
     }
-    std::sort(occ.begin(), occ.end());
-    std::vector<std::pair<uint64_t, uint64_t>> merged;
-    for (const auto& iv : occ) {
-      if (!merged.empty() && iv.first <= merged.back().second) {
-        merged.back().second = std::max(merged.back().second, iv.second);
-      } else {
-        merged.push_back(iv);
+    if (top > UINT64_MAX - (align - 1)) overflow = true;
+    top = align_up(top, align);
+    for (const PackEntry& e : displaced) {
+      const uint64_t bytes = m.objects[size_t(e.id)].bytes;
+      if (overflow || bytes > UINT64_MAX - (align - 1) || align_up(bytes, align) > UINT64_MAX - top) {
+        overflow = true;
+        break;
       }
+      top += align_up(bytes, align);
     }
-    return merged;
-  };
+    if (overflow) return refused("the prefill pool layout overflows 64-bit offsets");
 
-  const uint64_t dec_end = (decode_layout && decode_layout->valid) ? decode_layout->end_bytes : 0;
-  for (const PackEntry& e : displaced) {
-    const uint64_t bytes = m.objects[size_t(e.id)].bytes;
-    uint64_t chosen = UINT64_MAX;
-    // Prefer a free gap in [floor, dec_end) disjoint from surviving decode slots so prefill never unnecessarily
-    // clobbers a warm decode weight without growing the pool past dec_end.
+    // Each displaced object takes the lowest free gap in [floor, dec_end) that also misses every decode slot reaching
+    // past floor (so a prefill clobbers no warm decode weight it need not, nor grows the pool past dec_end), else the
+    // lowest gap from floor up among the slots placed so far (the last gap is open-ended).  Both gap lists are built
+    // once and lose each placed slot's aligned range as it lands.
+    std::optional<FirstFitGaps> avoid_gaps;
     if (dec_end > floor) {
-      const auto avoid_gaps = free_gaps(build_occ(placed, /*include_decode=*/true), floor, dec_end, align);
-      for (const auto& [lo, hi] : avoid_gaps) {
-        if (hi - lo >= bytes) {
-          chosen = lo;
-          break;
-        }
+      std::vector<PoolSlotLayout> occupied = stationary;
+      for (const PoolSlotLayout& s : decode_layout->slots) {
+        if (s.offset + s.bytes > floor) occupied.push_back(s);
       }
+      avoid_gaps.emplace(free_gaps(occupied_ranges(occupied), floor, dec_end, align));
     }
-    if (chosen == UINT64_MAX) {
-      const auto occ = build_occ(placed, /*include_decode=*/false);
-      uint64_t cursor = floor;
-      for (const auto& [lo, hi] : occ) {
-        if (hi <= cursor) continue;
-        if (cursor + bytes <= lo) break;
-        cursor = align_up(hi, align);
-      }
-      chosen = cursor;
+    std::vector<Gap> open;
+    uint64_t cursor = floor;
+    for (const auto& [lo, hi] : occupied_ranges(stationary)) {
+      if (hi <= cursor) continue;
+      if (lo > cursor) open.push_back({cursor, lo});
+      cursor = align_up(hi, align);
     }
-    if (chosen + bytes < chosen) return refused("the prefill pool layout overflows 64-bit offsets");
-    placed.push_back({e.id, chosen, bytes, false});
+    open.push_back({cursor, UINT64_MAX});
+    FirstFitGaps placed_gaps(open);
+    for (const PackEntry& e : displaced) {
+      const uint64_t bytes = m.objects[size_t(e.id)].bytes;
+      uint64_t chosen = 0;
+      if (!(avoid_gaps && avoid_gaps->first_fit(bytes, &chosen))) placed_gaps.first_fit(bytes, &chosen);
+      const uint64_t taken_end = align_up(chosen + bytes, align);
+      placed_gaps.subtract(chosen, taken_end);
+      if (avoid_gaps) avoid_gaps->subtract(chosen, taken_end);
+      placed.push_back({e.id, chosen, bytes, false});
+    }
   }
 
   std::sort(placed.begin(), placed.end(),
@@ -375,40 +631,34 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   // minimum lowest stationary prefix above `floor` into interior holes inside [floor, ceiling) via largest-first
   // best-fit, stepping up slightly within `eff_hard` if a sub-slot fragmentation sliver blocks an exact fit.
   if (ceiling_bytes > 0 && end_b > ceiling_bytes) {
-    auto try_fit_ceiling = [&](const std::vector<PoolSlotLayout>& kept_slots, std::vector<int> ids, uint64_t ceil,
-                               std::vector<PoolSlotLayout>* merged_out) -> bool {
-      auto gaps = free_gaps(build_occ(kept_slots, /*include_decode=*/false), floor, ceil, align);
-      std::sort(ids.begin(), ids.end(), [&](int a, int b) {
-        const uint64_t ba = m.objects[size_t(a)].bytes, bb = m.objects[size_t(b)].bytes;
-        return ba != bb ? ba > bb : a < b;
-      });
-      std::vector<PoolSlotLayout> added;
-      added.reserve(ids.size());
-      for (int id : ids) {
-        const uint64_t bytes = m.objects[size_t(id)].bytes;
-        size_t best = gaps.size();
-        uint64_t best_len = UINT64_MAX;
-        for (size_t gi = 0; gi < gaps.size(); ++gi) {
-          const uint64_t len = gaps[gi].second - gaps[gi].first;
-          if (len >= bytes && len < best_len) {
-            best = gi;
-            best_len = len;
-          }
-        }
-        if (best == gaps.size()) return false;
-        const uint64_t off = gaps[best].first;
-        added.push_back({id, off, bytes, false});
-        const uint64_t next_lo = align_up(off + bytes, align);
-        if (next_lo < gaps[best].second) gaps[best].first = next_lo;
-        else gaps.erase(gaps.begin() + ptrdiff_t(best));
+    // The slide keeps a suffix of `stationary`.  When stationary slots are ascending and disjoint (a valid decode
+    // layout's are), the gaps a suffix leaves in [floor, ceil) are [floor, its first offset) and the gaps every
+    // stationary slot leaves above that offset: past the suffix's first slot both walks see the same ranges.
+    bool disjoint = true;
+    for (size_t i = 1; i < stationary.size() && disjoint; ++i)
+      disjoint = stationary[i - 1].offset + stationary[i - 1].bytes <= stationary[i].offset;
+    std::vector<Gap> all_gaps;
+    std::optional<uint64_t> all_gaps_ceil;
+    auto suffix_gaps = [&](size_t k, uint64_t ceil) {
+      const std::span<const PoolSlotLayout> kept_slots = std::span<const PoolSlotLayout>(stationary).subspan(k);
+      if (!disjoint) return free_gaps(occupied_ranges(kept_slots), floor, ceil, align);
+      if (all_gaps_ceil != ceil) {
+        all_gaps = free_gaps(occupied_ranges(stationary), floor, ceil, align);
+        all_gaps_ceil = ceil;
       }
-      merged_out->clear();
-      merged_out->reserve(kept_slots.size() + added.size());
-      merged_out->insert(merged_out->end(), kept_slots.begin(), kept_slots.end());
-      merged_out->insert(merged_out->end(), added.begin(), added.end());
-      std::sort(merged_out->begin(), merged_out->end(),
-                [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
-      return true;
+      const uint64_t first = kept_slots.empty() ? UINT64_MAX : kept_slots.front().offset;
+      std::vector<Gap> gaps;
+      if (floor < std::min(first, ceil)) gaps.push_back({floor, std::min(first, ceil)});
+      gaps.insert(gaps.end(),
+                  std::upper_bound(all_gaps.begin(), all_gaps.end(), first,
+                                   [](uint64_t off, const Gap& g) { return off < g.first; }),
+                  all_gaps.end());
+      return gaps;
+    };
+    auto try_fit_ceiling = [&](size_t first_kept, const std::vector<int>& ids, uint64_t ceil,
+                               std::vector<PoolSlotLayout>* merged_out) -> bool {
+      return best_fit_into(m, std::span<const PoolSlotLayout>(stationary).subspan(first_kept),
+                           suffix_gaps(first_kept, ceil), ids, align, merged_out);
     };
 
     auto try_slide_under = [&](uint64_t ceil, std::vector<PoolSlotLayout>* out_slots) -> bool {
@@ -419,7 +669,7 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
         to_fit.push_back(e.id);
         front_need += align_up(m.objects[size_t(e.id)].bytes, align);
       }
-      if (try_fit_ceiling(stationary, to_fit, ceil, out_slots)) return true;
+      if (try_fit_ceiling(0, to_fit, ceil, out_slots)) return true;
       if (stationary.empty()) return false;
       // Slide lowest stationary slots past [floor, floor + front_need) so displaced large weights (e.g., drafter +
       // head on short prompts) open a contiguous front span while displaced small experts settle into interior holes.
@@ -437,13 +687,11 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
         ++drop_n;
       }
       if (drop_n == 0) return false;
-      std::vector<PoolSlotLayout> tail_kept(stationary.begin() + ptrdiff_t(drop_n), stationary.end());
-      if (try_fit_ceiling(tail_kept, to_fit, ceil, out_slots)) return true;
+      if (try_fit_ceiling(drop_n, to_fit, ceil, out_slots)) return true;
       // If interior holes still straddle slightly, slide up to 32 additional lowest stationary slots.
       for (size_t extra = 0; extra < 32 && drop_n < stationary.size(); ++extra, ++drop_n) {
         to_fit.push_back(stationary[drop_n].object_id);
-        tail_kept.assign(stationary.begin() + ptrdiff_t(drop_n + 1), stationary.end());
-        if (try_fit_ceiling(tail_kept, to_fit, ceil, out_slots)) return true;
+        if (try_fit_ceiling(drop_n + 1, to_fit, ceil, out_slots)) return true;
       }
       return false;
     };
@@ -560,23 +808,53 @@ std::vector<ClobberEntry> clobber_list(const PoolLayout& decode_layout, const st
 
 void compute_in_place_promotions(const PoolLayout& decode_layout, const std::vector<StepArenaWrite>& writes,
                                  std::vector<StreamedPull>& pulls) {
-  std::unordered_map<int, const PoolSlotLayout*> slot_of;
-  slot_of.reserve(decode_layout.slots.size());
-  for (const PoolSlotLayout& s : decode_layout.slots) slot_of.emplace(s.object_id, &s);
+  const auto& slots = decode_layout.slots;
+  // Per slot, from one pass over the writes: the latest step of a write overlapping it, and the latest step of one by
+  // another object.  A pull of the slot's object at step t is overwritten when some write is later than t, or one by
+  // another object is at t (or later).
+  struct Latest {
+    int any = INT_MIN, other = INT_MIN;
+    bool has_any = false, has_other = false;
+  };
+  std::vector<Latest> latest(slots.size());
+  auto note = [&](size_t i, const StepArenaWrite& w) {
+    Latest& l = latest[i];
+    if (!l.has_any || w.step > l.any) l.any = w.step;
+    l.has_any = true;
+    if (w.object_id != slots[i].object_id) {
+      if (!l.has_other || w.step > l.other) l.other = w.step;
+      l.has_other = true;
+    }
+  };
+  // Ascending offsets and ends (any valid layout) let a write visit only the slots it can reach.
+  bool ordered = true;
+  for (size_t i = 1; i < slots.size() && ordered; ++i) {
+    ordered = slots[i - 1].offset <= slots[i].offset &&
+              slots[i - 1].offset + slots[i - 1].bytes <= slots[i].offset + slots[i].bytes;
+  }
+  for (const StepArenaWrite& w : writes) {
+    if (w.hi <= w.lo) continue;
+    if (!ordered) {
+      for (size_t i = 0; i < slots.size(); ++i)
+        if (overlaps(w.lo, w.hi, slots[i])) note(i, w);
+      continue;
+    }
+    auto it = std::upper_bound(slots.begin(), slots.end(), w.lo,
+                               [](uint64_t lo, const PoolSlotLayout& s) { return lo < s.offset + s.bytes; });
+    for (; it != slots.end() && it->offset < w.hi; ++it)
+      if (overlaps(w.lo, w.hi, *it)) note(size_t(it - slots.begin()), w);
+  }
+  std::unordered_map<int, size_t> slot_of;  // an object's first slot
+  slot_of.reserve(slots.size());
+  for (size_t i = 0; i < slots.size(); ++i) slot_of.emplace(slots[i].object_id, i);
   for (StreamedPull& p : pulls) {
     p.promote_in_place = false;
     const auto it = slot_of.find(p.object_id);
     if (it == slot_of.end()) continue;  // (a) not decode-resident
-    const PoolSlotLayout& s = *it->second;
+    const PoolSlotLayout& s = slots[it->second];
     if (p.arena_offset != s.offset || p.piece_offset != 0 || p.bytes < s.bytes) continue;  // (b)
-    bool overwritten = false;  // (c)
-    for (const StepArenaWrite& w : writes) {
-      if (w.hi <= w.lo || !overlaps(w.lo, w.hi, s)) continue;
-      if (w.step > p.step || (w.step == p.step && w.object_id != p.object_id)) {
-        overwritten = true;
-        break;
-      }
-    }
+    const Latest& l = latest[it->second];  // (c); p.object_id is the slot's object
+    const bool overwritten = (l.has_any && l.any > p.step) || (l.has_other && l.other >= p.step);
     p.promote_in_place = !overwritten;
   }
 }

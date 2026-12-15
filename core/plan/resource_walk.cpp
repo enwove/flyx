@@ -1801,9 +1801,11 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     if (out.header.carried_prefill_bytes > 0) {
       writes.push_back({0, 0, out.header.carried_prefill_bytes, -1});
     }
+    // Every resident slot above names an object of out.objects.
+    const std::vector<const PoolSlotLayout*> decode_slot = slots_by_object(*decode_layout, out.objects.size());
     for (const flyx_res_slot& rs : out.resident_slots) {
       if (rs.pool_offset == FLYX_RES_FIXED_VA || rs.bytes == 0) continue;
-      const PoolSlotLayout* ds = decode_layout->find(rs.object);
+      const PoolSlotLayout* ds = decode_slot[size_t(rs.object)];
       if (ds && ds->offset == rs.pool_offset && ds->bytes == rs.bytes) continue;  // in-place survivor
       writes.push_back({0, rs.pool_offset, rs.pool_offset + rs.bytes, rs.object});
     }
