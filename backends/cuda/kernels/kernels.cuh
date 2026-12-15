@@ -2270,9 +2270,10 @@ void gemm_w4a4(const uint8_t* Aq, const uint8_t* As, const float* Ar, const uint
 bool gemm_q8_0_tma_supported();
 // y [M][ldy] (=|+=) A W^T: A the rows in 8 bits (codes [M][K], float32 scales [M][K/32]), W Q8_0 (codes [N][K],
 // binary16 scales [N][K/32]); K added up in `runs` runs of whole 256-value windows (gemm_blocks_q8_runs), the bits of
-// k_gemm_blocks_q8<FQ8_0> in every configuration.  false (nothing launched): the shapes or pointers do not fit it.
+// k_gemm_blocks_q8<FQ8_0> in every configuration.  tile: 0 its wave estimate's tile, 64 or 128 that tile (tests and
+// benchmarks; the same bits).  false (nothing launched): the shapes or pointers do not fit it.
 bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
-                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st);
+                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st, int tile = 0);
 // A Hyper-Connection block's up projection fused with its stream mix (FLYX_HC_MIX, FLYX_HC_COLLAPSE) for prefill
 // passes: x [M][H] = (sum over c ascending of norm[r][c][i] / (1 + exp(-gain[r][c][i]))) / streams, gain the column
 // c H + i of A W^T as gemm_q8_0_tma computes it at the same runs (W Q8_0 [streams H][K]) and norm, the row's

@@ -142,10 +142,13 @@ void q8_0_bias_case(int N, int K, int R) {
 }
 
 // gemm_q8_0_tma (option q8_tma, sm_120a's TMA-fed tiles) against k_gemm_blocks_q8 at the same runs of K, bit for bit
-// (memcmp: a zero's sign too) and the whole of y, into it and onto it, its rows ldy N apart and N + 1 (8-byte stores
-// then a column at a time on every other row): rows and columns past whole tiles of both its tiles (64 x 64, and
-// 128 x 128, which a pass of 8,200 rows by 1,030 columns takes on the GPUs it was estimated for), from 1 row, K of one
-// to eight windows in one, two and three runs.  K of half a window, or more runs than windows: refused, y untouched.
+// (memcmp: a zero's sign too) and the whole of y, into it and onto it (y random: ((y + run 0) + run 1) + ...), on
+// each tile (64 x 64; 128 x 128, its one run's stages of 128 values and its runs' of 64 with the totals in shared
+// memory) and the wave estimate's: rows and columns past whole tiles, from 1 row, K of one window to 32 in 1, 2, 3, 4
+// and 8 runs (Qwen4's shared expert's, out projection's and HC block's stacked down | inject shapes at their runs
+// among them), y's rows ldy N apart, N + 1 (8-byte stores then a column at a time on every other row), and N from a y
+// off 4 bytes (a column at a time where N is even).  K of half a window, more runs than windows or a tile of 32:
+// refused, y untouched.
 void q8_0_tma_cases() {
   if (!gemm_q8_0_tma_supported()) {
     std::printf("  skip gemm_q8_0_tma: it runs on sm_120a only\n");
@@ -167,9 +170,13 @@ void q8_0_tma_cases() {
   struct Shape {
     int M, N, K;
   };
+  struct Layout {
+    int extra_ld, off;  // ldy N + extra_ld, y off floats into the buffer
+  };
   bool refused_checked = false;
   for (const Shape sh : {Shape{65, 65, 256}, Shape{1, 129, 512}, Shape{129, 130, 512}, Shape{130, 129, 2048},
-                         Shape{200, 1030, 768}, Shape{8200, 1030, 2048}}) {
+                         Shape{200, 1030, 768}, Shape{8200, 1030, 2048}, Shape{777, 1024, 2048},
+                         Shape{300, 2048, 512}, Shape{333, 2048, 4096}, Shape{1000, 260, 8192}}) {
     const size_t sbytes = scratch_bytes(sh.M, sh.K, false);
     unsigned char* smem = dev<unsigned char>(sbytes);
     Scratch sc = scratch_in(smem, sbytes, sh.M, sh.K, false);
@@ -180,9 +187,13 @@ void q8_0_tma_cases() {
     float* dx = up(randv(size_t(sh.M) * sh.K));
     blocks_stage(dx, sh.K, sh.K, sh.M, L, true);
     CK(cudaGetLastError());
+    std::vector<int> runs_list;
+    for (int runs : {1, 2, 3, 4, 8})
+      if (runs <= sh.K / 256) runs_list.push_back(runs);
     bool bits = true;
-    for (int ldy : {sh.N, sh.N + 1}) {
-      const size_t span = size_t(sh.M) * ldy;
+    for (const Layout lay : {Layout{0, 0}, Layout{1, 0}, Layout{0, 1}}) {
+      const int ldy = sh.N + lay.extra_ld;
+      const size_t span = size_t(sh.M) * ldy + lay.off;
       const Vec yv = randv(span);
       const std::vector<float> y0(yv.begin(), yv.end());
       float* dy = dev<float>(span);
@@ -194,33 +205,40 @@ void q8_0_tma_cases() {
             gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, 128, dy, ldy, sh.M, false, 1, L.st);
         const bool too_many_runs = gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, sh.K, dy, ldy, sh.M,
                                                  false, sh.K / 256 + 1, L.st);
+        const bool tile_32 =
+            gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, sh.K, dy, ldy, sh.M, false, 1, L.st, 32);
         CK(cudaGetLastError());
-        const bool refused = !half_window && !too_many_runs && down_f(dy, span) == y0;
-        std::printf("  %-4s Q8_0 TMA: K 128 and more runs than windows refused, y untouched\n",
+        const bool refused = !half_window && !too_many_runs && !tile_32 && down_f(dy, span) == y0;
+        std::printf("  %-4s Q8_0 TMA: K 128, more runs than windows and a tile of 32 refused, y untouched\n",
                     refused ? "ok" : "FAIL");
         g_fail += !refused;
       }
-      for (int runs = 1; runs <= std::min(3, sh.K / 256); ++runs)
+      for (const int runs : runs_list)
         for (bool acc : {false, true}) {
-          CK(cudaMemcpy(dy, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
           CK(cudaMemcpy(dz, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
-          gemm_blocks_q8_cfg(cfg0, W, sh.K, dz, ldy, sh.M, acc, L, 0, runs);
-          const bool ran =
-              gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, sh.K, dy, ldy, sh.M, acc, runs, L.st);
+          gemm_blocks_q8_cfg(cfg0, W, sh.K, dz + lay.off, ldy, sh.M, acc, L, 0, runs);
           CK(cudaGetLastError());
-          const std::vector<float> got = down_f(dy, span), want = down_f(dz, span);
-          const bool same = ran && std::memcmp(got.data(), want.data(), span * sizeof(float)) == 0;
-          if (!same)
-            std::printf("    Q8_0 TMA %d x %d x %d, ldy %d, %d run%s%s: %s\n", sh.M, sh.N, sh.K, ldy, runs,
-                        runs > 1 ? "s" : "", acc ? ", onto y" : "", ran ? "different bits" : "not launched");
-          bits = bits && same;
+          const std::vector<float> want = down_f(dz, span);
+          for (const int tile : {0, 64, 128}) {
+            CK(cudaMemcpy(dy, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+            const bool ran = gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, sh.K, dy + lay.off, ldy,
+                                           sh.M, acc, runs, L.st, tile);
+            CK(cudaGetLastError());
+            const std::vector<float> got = down_f(dy, span);
+            const bool same = ran && std::memcmp(got.data(), want.data(), span * sizeof(float)) == 0;
+            if (!same)
+              std::printf("    Q8_0 TMA %d x %d x %d, tile %d, ldy %d, y off %d, %d run%s%s: %s\n", sh.M, sh.N,
+                          sh.K, tile, ldy, lay.off, runs, runs > 1 ? "s" : "", acc ? ", onto y" : "",
+                          ran ? "different bits" : "not launched");
+            bits = bits && same;
+          }
         }
       CK(cudaFree(dy));
       CK(cudaFree(dz));
     }
-    std::printf("  %-4s Q8_0 TMA %d rows x %d columns, K %d: k_gemm_blocks_q8's bits in 1 to %d runs, into y and "
-                "onto it, ldy N and N + 1\n",
-                bits ? "ok" : "FAIL", sh.M, sh.N, sh.K, std::min(3, sh.K / 256));
+    std::printf("  %-4s Q8_0 TMA %d rows x %d columns, K %d: k_gemm_blocks_q8's bits in %d to %d runs on tiles 64, "
+                "128 and the estimate's, into y and onto it, ldy N, N + 1 and y off 4 bytes\n",
+                bits ? "ok" : "FAIL", sh.M, sh.N, sh.K, runs_list.front(), runs_list.back());
     g_fail += !bits;
     CK(cudaFree(dx));
     CK(cudaFree(smem));

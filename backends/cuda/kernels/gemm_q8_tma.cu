@@ -11,13 +11,18 @@
 // store them, as float32 (W's converted once a CTA, not once a reader), in the order each thread reads them a quarter
 // of a stage before the ring hands the stage over.  A thread then reads a block's 2 MI row scales and 2 NI column
 // scales with 16-byte ld.shared, and the shared-space provenance of the tile's base is kept so every such read is a
-// 32-bit ld.shared.  A run of K ends by adding the tile's sums onto y in place (the thread reads back only its own
-// stores), so RUNS keeps no totals in registers.  CTAs walk the tiles in groups of kGroupM row tiles (column tiles
-// inside a group, row tiles fastest) so a wave shares A's and W's tiles in L2.  Two tiles, both 2 stages:
-//   - 128 x 128 x 128 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=4, 73 KiB SMEM, 1 CTA/SM = 16 warps/SM, <= 128
-//     regs/thread): long passes, twice the A and W reuse a byte of the 64 x 64 tile.
-//   - 64 x 64 x 128 (8 warps = 256 threads, WM=4, WN=2, MI=1, NI=4, 37 KiB SMEM, 2 CTAs/SM = 16 warps/SM, <= 128
-//     regs/thread): grids whose 128 x 128 waves would leave SMs idle (gemm_q8_0_tma's wave estimate).
+// 32-bit ld.shared.  With more than one run of K (RUNS) the runs' totals stay on chip: a run's end folds the tile's
+// sums into them (from y's values when the GEMM adds onto y, read once before the K loop) and y is written once, after
+// the last run, with the same float32 additions in the same order as folding each run onto y in place.  CTAs walk the
+// tiles in groups of kGroupM row tiles (column tiles inside a group, row tiles fastest) so a wave shares A's and W's
+// tiles in L2.  Two tiles, both 2 stages:
+//   - 128 x 128 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=4, 2 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
+//     73 KiB SMEM): long one-run passes, twice the A and W reuse a byte of the 64 x 64 tile.
+//   - 128 x 64 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=2, 3 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
+//     82 KiB SMEM): long RUNS passes; keeps all 16 totals a thread in registers alongside 3 full 128-value stages.
+//   - 64 x 64 x 128 (8 warps = 256 threads, WM=4, WN=2, MI=1, NI=4, 2 stages, 37 KiB SMEM, 2 CTAs/SM = 16 warps/SM,
+//     <= 128 regs/thread): grids whose wider waves would leave SMs idle (gemm_q8_0_tma's wave estimate).  RUNS: a
+//     thread's 16 totals in registers.
 // k_gemm_q8_0_tma_hc_mix: the 64 x 64 tile for a Hyper-Connection block's up projection in a prefill pass, its
 // streams' gains mixed in the epilogue (gemm_q8_0_tma_hc_mix): 16 warps (512 threads, WM=4, WN=4, NI=2, 2 CTAs/SM =
 // 32 warps/SM, <= 64 regs/thread, 0 spills) when RUNS=false and 8 warps (256 threads, WM=4, WN=2, NI=4, 2 CTAs/SM =
@@ -119,8 +124,9 @@ __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], unsigned addr) {
 
 constexpr int kGroupM = 8;  // row tiles a group of CTAs walks before the next group (L2 reuse of W's tiles)
 
-// k_gemm_q8_0_tma_u's shared memory, from a 1024-byte boundary: the codes as TMA leaves them, and the scales as
-// float32 in the order the threads read them (a warp's rows by row_slot, its columns by col_slot).
+// k_gemm_q8_0_tma_u's shared memory, from a 1024-byte boundary (the 128-byte swizzle's period): the codes as TMA leaves
+// them (stages of 128 values of K), and the scales as float32 in the order the threads read them (a warp's rows by
+// row_slot, its columns by col_slot).
 template <int BT, int BN, int STAGES>
 struct USmem {
   uint8_t a[STAGES][BT * kBK];
@@ -131,6 +137,7 @@ struct USmem {
 };
 template <int BT, int BN, int STAGES>
 constexpr size_t kUSmemBytes = sizeof(USmem<BT, BN, STAGES>) + 1024;
+static_assert(kUSmemBytes<128, 64, 3> <= 101376, "the 128 x 64 x 3-stage tile fits in sm_120a's shared memory");
 
 // A warp's 16 MI rows in the order of their scales' reads: lane group g's rows (g, g + 8 of each 16) together.
 template <int MI>
@@ -162,20 +169,22 @@ __device__ __forceinline__ void lds_floats(const float* p, float* v) {
   }
 }
 
-// Unified-warp TMA Q8_0 GEMM: BT = 16 * MI * WM, BN = 8 * NI * WN (NI even), one CTA a BT x BN tile of y. A 1D grid of
-// tiles_m x tiles_n CTAs in groups of kGroupM row tiles.  Every warp computes; tid == 0 issues the stage's TMA code
-// loads and threads tid < BT + BN its scales (the scale loads go out when the stage is issued, their stores a quarter
-// of a stage before the ring hands it over).
+// Unified-warp TMA Q8_0 GEMM: BT = 16 * MI * WM, BN = 8 * NI * WN (NI even), one CTA a BT x BN tile of y, stages of
+// 128 values of K (128-byte swizzle).  A 1D grid of tiles_m x tiles_n CTAs in groups of kGroupM row tiles.  Every warp
+// computes; tid == 0 issues the stage's TMA code loads and threads tid < BT + BN its scales (the scale loads go out
+// when the stage is issued, their stores before the stage's last block's MMAs, ahead of the ring handing it over).
+// RUNS: the runs' totals stay in registers, and y is written once.
 template <bool RUNS, int BT, int BN, int WM, int WN, int STAGES, int MIN_CTAS>
 __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(const __grid_constant__ Params p) {
   constexpr int MI = BT / (16 * WM), NI = BN / (8 * WN);
-  constexpr int kWarps = WM * WN, kProducers = BT + BN;
+  constexpr int kWarps = WM * WN, kProducers = BT + BN, kThreads = 32 * kWarps;
+  constexpr int kTot = MI * NI * 4;
   // Block u + 1's fragments load while block u's MMAs run where the registers hold both (the 64 x 64 tile's 16 x 32
-  // warp tile); the 32 x 32 warp tile of the 128 x 128 tile loads a block's just before its MMAs (as gemm_q8_0_pass
-  // does), its 16 warps a SM hiding the latency.
+  // and the 128 x 64 tile's 32 x 16 warp tiles); the 32 x 32 warp tile of the 128 x 128 tile loads a block's just
+  // before its MMAs (as gemm_q8_0_pass does), its 16 warps a SM hiding the latency.
   constexpr int kFragBufs = MI * NI > 4 ? 1 : 2;
   static_assert(BT == 16 * MI * WM && BN == 8 * NI * WN && (NI % 2) == 0 && (BT % 64) == 0 && (BN % 64) == 0 &&
-                STAGES >= 2 && kProducers <= 32 * kWarps && (BT % 32) == 0 && (BN % 32) == 0);
+                STAGES >= 2 && kProducers <= kThreads && (BT % 32) == 0 && (BN % 32) == 0);
   using Smem = USmem<BT, BN, STAGES>;
   extern __shared__ unsigned char raw[];
   // Keep shared-space address provenance on sm so scale reads emit 32-bit ld.shared instead of 64-bit generic loads.
@@ -208,10 +217,12 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
   const int prow = a_side ? tid : tid - BT;
   const bool p_in = producer && (a_side ? t0 + prow < p.M : n0 + prow < p.N);
   const int p_slot = a_side ? row_slot<MI>(prow) : col_slot<NI>(prow % BN);
-  // The row's scales (A: 4 bytes each) or the column's (W: 2 bytes each).
+  // The row's scales (A: 4 bytes each) or the column's (W: 2 bytes each).  K is whole windows of 256 (rows of 32 or
+  // 16 bytes' multiples) and gemm_q8_0_tma takes A's scales 16-byte aligned and W's 8-byte, so a stage's four scales
+  // are 16-byte (A) or 8-byte (W) aligned.
   const char* p_src = a_side ? reinterpret_cast<const char*>(p.a_scale + size_t(p_in ? t0 + prow : 0) * units)
                              : reinterpret_cast<const char*>(p.w_scale + size_t(p_in ? n0 + prow : 0) * units);
-  uint32_t pend[4];  // the scales of the stage last issued: A's 4 floats, or W's 4 binary16 in two words
+  uint32_t pend[4];  // the scales of the stage last issued: A's four floats, or W's four binary16
   auto issue_stage = [&](int kt) {  // producers only
     const int s = kt % STAGES;
     if (kt >= STAGES) mb_wait(&sm.empty[s], ((kt / STAGES) - 1) & 1);
@@ -223,8 +234,8 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
       for (int b = 0; b < a_boxes; ++b) tma_2d(sm.a[s] + b * 64 * kBK, &p.a, kt * kBK, t0 + b * 64, &sm.full[s]);
       for (int b = 0; b < w_boxes; ++b) tma_2d(sm.w[s] + b * 64 * kBK, &p.w, kt * kBK, n0 + b * 64, &sm.full[s]);
     }
+    // A's scales come from the kernel before (blocks_stage): a plain load after pdl_wait, never ld.global.nc.
     if (a_side) {
-      // A's scales come from the kernel before (blocks_stage): a plain load after pdl_wait, never ld.global.nc.
       const float4 v = p_in ? *reinterpret_cast<const float4*>(p_src + 16 * kt) : make_float4(0.f, 0.f, 0.f, 0.f);
       pend[0] = __float_as_uint(v.x), pend[1] = __float_as_uint(v.y);
       pend[2] = __float_as_uint(v.z), pend[3] = __float_as_uint(v.w);
@@ -262,24 +273,31 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
       for (int e = 0; e < 4; ++e) acc[mi][ni][e] = 0.f;
+  // The thread's outputs by one index i = (mi NI + ni) 4 + e: acc[mi][ni][e], row 8 (e >> 1) + g of tile mi, column
+  // 2 t + (e & 1) of tile ni.
+  auto acc_at = [&](int i) -> float& { return acc[i / (4 * NI)][(i / 4) % NI][i % 4]; };
+
+  // RUNS: the runs' totals of the thread's outputs, kept in registers.
+  float tot[RUNS ? kTot : 1] = {};
 
   // K is whole windows: run i ends at window (i + 1) windows / runs (gemm_blocks_q8_runs's runs).
   auto run_end_tile = [&](int i) { return (i + 1) * (p.K / kWindowK) / p.runs * (kWindowK / kBK); };
   int run = 0, run_end = RUNS ? run_end_tile(0) : 0;
 
   // ldmatrix addresses in stage 0: A rows wm 16 MI + mi 16 + (lane & 15), chunk 2 u + (lane >> 4); codes of columns
-  // wn 8 NI + np 16 + (lane & 7) + 8 (lane >> 4), chunk 2 u + ((lane >> 3) & 1); each row & 7 is lane & 7, so block
-  // u's 16-byte chunk is at 16 ((2 u + h) ^ (lane & 7)) (the 128-byte swizzle over 1024-byte aligned boxes).
+  // wn 8 NI + np 16 + (lane & 7) + 8 (lane >> 4), chunk 2 u + ((lane >> 3) & 1); each row & 7 is lane & 7, so over
+  // 1024-byte-aligned boxes block u's 16-byte chunk is at 16 ((2 u + h) ^ (lane & 7)).
   const int ha = lane >> 4, hb = (lane >> 3) & 1, x7 = lane & 7;
   const unsigned a_ld = sbase + unsigned(offsetof(Smem, a)) + unsigned(wm * (16 * MI) + (lane & 15)) * kBK;
   const unsigned b_ld =
       sbase + unsigned(offsetof(Smem, w)) + unsigned(wn * (8 * NI) + (lane & 7) + ((lane >> 4) << 3)) * kBK;
   const int da_at = wm * (16 * MI) + g * 2 * MI, dw_at = wn * (8 * NI) + t * 2 * NI;
 
-  // y [r][c..c+1] (=|+=) v0, v1 for this thread's outputs: in place, 8-byte stores where aligned.
-  auto store_y = [&](bool add_y) {
-    // The thread's first row and column, opaque to the compiler: a run's fold inside the K loop then computes its
-    // addresses when it runs instead of holding them in registers across the loop.
+  // y [r][c..c+1] (=|+=) v(i), v(i + 1) for this thread's outputs (i of e = 2 h): in place, 8-byte stores where
+  // aligned.
+  auto store_y = [&](bool add_y, auto&& v) {
+    // The thread's first row and column, opaque to the compiler: its addresses are computed where y is written
+    // instead of held in registers across the K loop.
     int r0 = t0 + wm * (16 * MI) + g, c0 = n0 + wn * (8 * NI) + 2 * t;
     asm volatile("" : "+r"(r0), "+r"(c0));
 #pragma unroll
@@ -290,9 +308,9 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
         if (r >= p.M) continue;
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni) {
-          const int c = c0 + ni * 8;
+          const int c = c0 + ni * 8, i = (mi * NI + ni) * 4 + 2 * h;
           float* dst = p.y + size_t(r) * p.ldy + c;
-          float v0 = acc[mi][ni][2 * h], v1 = acc[mi][ni][2 * h + 1];
+          float v0 = v(i), v1 = v(i + 1);
           if (c + 1 < p.N && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
             if (add_y) {
               const float2 y0 = *reinterpret_cast<const float2*>(dst);
@@ -306,6 +324,35 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
         }
       }
   };
+
+  if constexpr (RUNS) {
+    if (p.accumulate) {
+      // Onto y: the totals start from y's values, read once here (8-byte loads where aligned) while the first stages
+      // land; outputs past the matrix are neither read nor stored.  The row and column are opaque as in store_y.
+      int r0 = t0 + wm * (16 * MI) + g, c0 = n0 + wn * (8 * NI) + 2 * t;
+      asm volatile("" : "+r"(r0), "+r"(c0));
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int r = r0 + mi * 16 + 8 * h;
+          if (r >= p.M) continue;
+#pragma unroll
+          for (int ni = 0; ni < NI; ++ni) {
+            const int c = c0 + ni * 8, i = (mi * NI + ni) * 4 + 2 * h;
+            const float* src = p.y + size_t(r) * p.ldy + c;
+            if (c + 1 < p.N && (reinterpret_cast<uintptr_t>(src) & 7) == 0) {
+              const float2 y0 = *reinterpret_cast<const float2*>(src);
+              tot[i] = y0.x;
+              tot[i + 1] = y0.y;
+            } else {
+              if (c < p.N) tot[i] = src[0];
+              if (c + 1 < p.N) tot[i + 1] = src[1];
+            }
+          }
+        }
+    }
+  }
 
   for (int kt = 0; kt < ktiles; ++kt) {
     const bool issue_next = producer && kt + STAGES - 1 < ktiles;
@@ -364,19 +411,29 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncwarp();
     if (lane == 0) mb_arrive(&sm.empty[s]);
-    if (RUNS && kt + 1 == run_end) {  // a run ends with this stage: its sums onto y, then from zero again
-      store_y(run > 0 || p.accumulate);
+    if constexpr (RUNS) {
+      if (kt + 1 == run_end && run + 1 < p.runs) {
+        // A run before the last ends with this stage: its sums into the totals (y + run 0 + run 1 + ..., or
+        // run 0 + run 1 + ...), then from zero again.
+        const bool add = run > 0 || p.accumulate;
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi)
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni)
-#pragma unroll
-          for (int e = 0; e < 4; ++e) acc[mi][ni][e] = 0.f;
-      ++run;
-      if (run < p.runs) run_end = run_end_tile(run);
+        for (int i = 0; i < kTot; ++i) {
+          const float sum = acc_at(i);
+          tot[i] = add ? __fadd_rn(tot[i], sum) : sum;
+          acc_at(i) = 0.f;
+        }
+        ++run;
+        run_end = run_end_tile(run);
+      }
     }
   }
-  if (!RUNS) store_y(p.accumulate);
+  if constexpr (RUNS) {
+    // The last run's sums onto the totals, into y.
+    const bool add = p.runs > 1 || p.accumulate;
+    store_y(false, [&](int i) { return add ? __fadd_rn(tot[i], acc_at(i)) : acc_at(i); });
+  } else {
+    store_y(p.accumulate, acc_at);
+  }
 }
 
 
@@ -751,7 +808,7 @@ EncodeFn encode_fn() {
   }();
   return f;
 }
-// Codes [rows][K] (bytes), boxes of 64 rows x 128 bytes, 128-byte swizzle; rows past the matrix read as zeros.
+// Codes [rows][K] (bytes), boxes of 64 rows x 128 bytes swizzled by 128 bytes; rows past the matrix read as zeros.
 bool map_codes(TmaMap* m, const void* base, int K, int rows) {
   const EncodeFn f = encode_fn();
   if (!f) return false;
@@ -790,39 +847,38 @@ bool gemm_q8_0_tma_supported() {
       cudaGetLastError();
       return false;
     }
+    // Image 0 the one-run kernels, image 1 the RUNS ones; every kernel gemm_q8_0_tma and gemm_q8_0_tma_hc_mix launch,
+    // each given the dynamic shared memory it launches with.
     return gemm_q8_0_tma_probe_ok(
         major, minor, [] { return encode_fn() != nullptr; },
         [](int i) {
           cudaFuncAttributes a{};
-          return (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>)
-                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>)) == cudaSuccess &&
-                 (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>)
-                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<true, 128, 128, 4, 4, 2, 1>)) == cudaSuccess &&
-                 (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<false, false, false>) == cudaSuccess &&
-                               cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<false, false, true>) == cudaSuccess &&
-                               cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<false, true, false>) == cudaSuccess &&
-                               cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<false, true, true>) == cudaSuccess
-                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<true, false, false>) == cudaSuccess &&
-                               cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<true, false, true>) == cudaSuccess);
+          auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
+          return i == 0 ? has(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>) &&
+                              has(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, false, false>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, false, true>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, false>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, true>)
+                        : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
+                              has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<true, false, false>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<true, false, true>);
         },
         [](int i) {
-          auto set = [&](auto k0, auto k1, size_t sm) {
-            return (i == 0 ? cudaFuncSetAttribute(k0, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm))
-                           : cudaFuncSetAttribute(k1, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm))) ==
-                   cudaSuccess;
+          auto set = [](auto k, size_t sm) {
+            return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm)) == cudaSuccess;
           };
-          return set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>, k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>,
-                     kUSmemBytes<64, 64, 2>) &&
-                 set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>, k_gemm_q8_0_tma_u<true, 128, 128, 4, 4, 2, 1>,
-                     kUSmemBytes<128, 128, 2>) &&
-                 set(k_gemm_q8_0_tma_hc_mix<false, false, false>, k_gemm_q8_0_tma_hc_mix<true, false, false>,
-                     kSmemBytes<64, 64, 2>) &&
-                 set(k_gemm_q8_0_tma_hc_mix<false, false, true>, k_gemm_q8_0_tma_hc_mix<true, false, true>,
-                     kSmemBytes<64, 64, 2>) &&
-                 (i != 0 || (set(k_gemm_q8_0_tma_hc_mix<false, true, false>,
-                                 k_gemm_q8_0_tma_hc_mix<false, true, false>, kSmemBytes<64, 64, 2>) &&
-                             set(k_gemm_q8_0_tma_hc_mix<false, true, true>,
-                                 k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>)));
+          return i == 0 ? set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>, kUSmemBytes<128, 128, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, false, false>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, false, true>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, false>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>)
+                        : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<true, false, false>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<true, false, true>, kSmemBytes<64, 64, 2>);
         },
         [] { cudaGetLastError(); });
   }();
@@ -831,30 +887,45 @@ bool gemm_q8_0_tma_supported() {
 }
 
 bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
-                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st) {
+                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st, int tile) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
   if (M < 1 || N < 1 || K % kWindowK || runs < 1 || runs > K / kWindowK || !al16(A) || !al16(W) || !al16(a_scale) ||
-      (reinterpret_cast<uintptr_t>(w_scale) & 7) || !gemm_q8_0_tma_supported())
+      (reinterpret_cast<uintptr_t>(w_scale) & 7) || (tile != 0 && tile != 64 && tile != 128) ||
+      !gemm_q8_0_tma_supported())
     return false;
+  // Choose the wide tile (128 x 128 for one run, 128 x 64 x 3-stage for RUNS; 1 CTA/SM) unless its waves leave enough
+  // SMs idle that the 64 x 64 tile (2 CTAs/SM) finishes sooner.  Estimated time in units of a 64 x 64 tile's stage:
+  //   - one run: 128 x 128 is 8 a stage plus about one stage (8) for its prologue/epilogue; a pair of co-resident
+  //     64 x 64 tiles is 5 a stage (each a quarter of the work at ~1.25x cost a product: twice the L2 bytes and more
+  //     fragment loads a MMA), their ends hidden by each other.
+  //   - RUNS: 128 x 64 is half of 128 x 128 (4 a stage + 4 prologue/epilogue, 3 stages, 25% less TMA/L2 traffic than
+  //     64 x 64); each single-CTA half-wave of 64 x 64 is 2.5 a stage (5 for two co-resident CTAs/SM).
+  const int64_t sms = device_sm_count(), ktiles = K / kBK;
+  const int64_t tiles_s = int64_t((M + 63) / 64) * ((N + 63) / 64);
+  if (tiles_s > INT32_MAX) return false;
+  const int64_t tiles_l =
+      runs > 1 ? int64_t((M + 127) / 128) * ((N + 63) / 64) : int64_t((M + 127) / 128) * ((N + 127) / 128);
+  const int64_t waves_l = (tiles_l + sms - 1) / sms;
+  bool large;
+  if (tile) {
+    large = tile == 128;
+  } else if (runs > 1) {
+    const int64_t half_waves_s = (tiles_s + sms - 1) / sms;
+    large = waves_l * (8 * ktiles + 8) <= half_waves_s * 5 * ktiles;
+  } else {
+    const int64_t waves_s = (tiles_s + 2 * sms - 1) / (2 * sms);
+    large = waves_l * (8 * ktiles + 8) <= waves_s * 5 * ktiles;
+  }
   Params p{};
   if (!map_codes(&p.a, A, K, M) || !map_codes(&p.w, W, K, N)) return false;
   p.a_scale = a_scale, p.w_scale = w_scale, p.y = y;
   p.ldy = ldy, p.M = M, p.N = N, p.K = K, p.runs = runs, p.accumulate = int(accumulate);
-  // The 128 x 128 tile (1 CTA/SM) unless its waves leave enough SMs idle that the 64 x 64 tile (2 CTAs/SM, a
-  // quarter of the work a tile) finishes sooner.  Estimated time in units of an eighth of a 128 x 128 tile's stage:
-  // a 128 x 128 tile 8 a stage plus about one stage (8) for its prologue and epilogue, which nothing on its SM hides;
-  // a pair of co-resident 64 x 64 tiles 5 a stage (each a quarter of the work at about 1.25 times its cost a
-  // product: twice the L2 bytes and more fragment loads a MMA), their ends hidden by each other.
-  const int64_t sms = device_sm_count(), ktiles = K / kBK;
-  const int64_t tiles_l = int64_t((M + 127) / 128) * ((N + 127) / 128);
-  const int64_t tiles_s = int64_t((M + 63) / 64) * ((N + 63) / 64);
-  if (tiles_s > INT32_MAX) return false;
-  const int64_t waves_l = (tiles_l + sms - 1) / sms, waves_s = (tiles_s + 2 * sms - 1) / (2 * sms);
-  if (waves_l * (8 * ktiles + 8) <= waves_s * 5 * ktiles) {
+  if (large) {
     const dim3 grid{unsigned(tiles_l)}, block{512};
-    constexpr size_t smem = kUSmemBytes<128, 128, 2>;
-    if (runs > 1) k_gemm_q8_0_tma_u<true, 128, 128, 4, 4, 2, 1><<<grid, block, smem, st>>>(p);
-    else k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1><<<grid, block, smem, st>>>(p);
+    if (runs > 1)
+      k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1><<<grid, block, kUSmemBytes<128, 64, 3>, st>>>(p);
+    else
+      k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1><<<grid, block, kUSmemBytes<128, 128, 2>, st>>>(p);
   } else {
     const dim3 grid{unsigned(tiles_s)}, block{256};
     constexpr size_t smem = kUSmemBytes<64, 64, 2>;

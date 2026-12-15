@@ -8,8 +8,9 @@
 //   q8_prefill  the seven Q8_0 dense projections of a prompt pass (inputs staged once in 8 bits, blocks_stage(..., true))
 //               on each kernel that can run them: blocks_q8 (k_gemm_blocks_q8 in the table's configuration, q8_tma
 //               off: the reference bits), q8_pass (gemm_q8_0_pass, called directly wherever K % 64 == 0, also under
-//               the 1,024 columns gemm_q8_0_pass_takes asks for), q8_tma (gemm_q8_0_tma, called directly) and
-//               dispatch (gemm_blocks_staged with the engine's options: what a pass takes on this GPU).  Rows > 16.
+//               the 1,024 columns gemm_q8_0_pass_takes asks for), q8_tma (gemm_q8_0_tma, called directly),
+//               dispatch (gemm_blocks_staged with the engine's options: what a pass takes on this GPU), and
+//               q8_tma64 / q8_tma128 (gemm_q8_0_tma on that tile whatever its wave estimate picks).  Rows > 16.
 //   hc_decode   a Hyper-Connection block of a round (4 streams of 2048, rank 256, Q8_0 weights): hc_scatter_rmsnorm
 //               (scatter, staged in 8 bits), hc_down_silu_q8 (the stacked 260 x 8192 down | inject), hc_up_mix_q8
 //               (8192 x 256, the next input staged in 8 bits) and the three back to back.  Rows 1..16.
@@ -332,6 +333,18 @@ void bench_q8_prefill(const Args& a, const KernelOptions& base) {
          [&](const BlockMat& W, int R) {
            gemm_blocks_staged(W, sh.K, y, sh.N, R, false, L);
            return true;
+         }},
+        // q8_tma on each of its tiles whatever its wave estimate picks (with runs: 64 x 64 x 2-stage and
+        // 128 x 64 x 3-stage, both keeping the runs' totals in registers).
+        {"q8_tma64",
+         [&](const BlockMat& W, int R) {
+           return tma_ok && gemm_q8_0_tma(b.scratch.q8, b.scratch.q8_scale, W.data, W.scales, sh.N, sh.K, y, sh.N, R,
+                                          false, runs, b.st, 64);
+         }},
+        {"q8_tma128",
+         [&](const BlockMat& W, int R) {
+           return tma_ok && gemm_q8_0_tma(b.scratch.q8, b.scratch.q8_scale, W.data, W.scales, sh.N, sh.K, y, sh.N, R,
+                                          false, runs, b.st, 128);
          }},
     };
     size_t at = 0;
