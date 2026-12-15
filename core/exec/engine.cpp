@@ -1571,8 +1571,14 @@ int Engine::sessions_that_fit() const {
 
 std::string Engine::memory_report() const {
   std::lock_guard lock(session_mu_);
-  std::string r = ledger_.report() + " | one session (" + std::to_string(opt_.max_ctx) + " tokens) " +
-                  gb(budget_.session_bytes);
+  std::string r;
+  if (unified_manifest_load_ && budget_.paged_device > 0) {
+    r = "paged GPU " + gb(budget_.paged_device) + " | sessions room " + gb(ledger_.available()) + " of " +
+        gb(ledger_.budget());
+  } else {
+    r = ledger_.report();
+  }
+  r += " | one session (" + std::to_string(opt_.max_ctx) + " tokens) " + gb(budget_.session_bytes);
   if (budget_.layout.device_positions < opt_.max_ctx)
     r += " on the GPU (K/V of " + std::to_string(budget_.layout.device_positions) + " tokens) and " +
          gb(budget_.session_host_bytes) + " in host memory";
@@ -2439,6 +2445,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       budget_.session_host_bytes = live_size.host;
       budget_.session_host_mapped = live_size.host_mapped;
       budget_.device_reserve = in.reserve;
+      budget_.paged_device = live.paged_device;
       budget_.held = plan::held_of(live);
       ledger_.set_budget(room.ledger_budget);
       budget_.sessions_room = ledger_.available();

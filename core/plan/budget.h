@@ -31,6 +31,7 @@ struct Budget {
   uint64_t session_bytes = 0;
   uint64_t sessions_room = 0;
   uint64_t device_reserve = 0;
+  uint64_t paged_device = 0;
   GpuHeld held;
   CtxLimit ctx_limit = CtxLimit::kNone;
   flyx_seq_layout layout{0, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
