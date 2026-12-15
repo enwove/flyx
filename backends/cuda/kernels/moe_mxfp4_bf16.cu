@@ -24,7 +24,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
-#include "backends/cuda/kernels/moe_act.cuh"
+#include "backends/cuda/kernels/moe_mxfp4.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -97,16 +97,8 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
   const int tid_y = int(blockIdx.y);
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
-  int e = tk.expert;
-  const int e_global = e, nb = tk.nb;
-  if (gt.group_base) {
-    const int g = e / gt.group_experts;
-    const uint8_t* gb = gt.group_base[g];
-    W = gb + gt.data_off;
-    D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
-    RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
-    e -= g * gt.group_experts;
-  }
+  const int e_global = tk.expert, nb = tk.nb;
+  const int e = mxfp4_expert(e_global, gt, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<Smem<BM, SETS>*>(smem_raw);
   const int tid = threadIdx.x;
@@ -186,52 +178,7 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
       }
     }
   };
-  auto pass = [&](int row0) {
-#pragma unroll
-    for (int t = 0; t < T; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
-    stage(row0, 0);
-    for (int j = 0; j < spans; ++j) {
-      cp_async_wait<0>();
-      __syncthreads();
-      if (j + 1 < spans) stage(row0, j + 1);
-      mul(j);
-    }
-    __syncthreads();  // the stages free: the tree overlays them
-  };
-  auto to_tree = [&] {
-#pragma unroll
-    for (int t = 0; t < T; ++t)
-#pragma unroll
-      for (int e4 = 0; e4 < 4; ++e4) sm.tree[ct][wi][lane][4 * t + e4] = acc[t][e4];
-  };
-  auto from_tree = [&](int k) {
-    return ((sm.tree[ct][0][lane][k] + sm.tree[ct][1][lane][k]) + (sm.tree[ct][2][lane][k] + sm.tree[ct][3][lane][k])) *
-           rs;
-  };
-  const int n0 = c0 + ct * 8;
-  pass(0);
-  to_tree();
-  __syncthreads();
-  float vg[4 * T];
-  if (wi == 0)
-#pragma unroll
-    for (int k = 0; k < 4 * T; ++k) vg[k] = from_tree(k);
-  if constexpr (FUSE_ACT) {
-    __syncthreads();
-    pass(I_or_H);
-    to_tree();
-    __syncthreads();
-  }
-  if (wi == 0) {
-#pragma unroll
-    for (int k = 0; k < 4 * T; ++k) {
-      const int r = 16 * (k >> 2) + g + 8 * ((k & 3) >> 1), col = n0 + 2 * t4 + (k & 1);
-      if (r >= nb || col >= N_work) continue;
-      float v = vg[k];
-      if constexpr (FUSE_ACT) v = moe_act_val(mact, v, from_tree(k), e_global, col, I_or_H);
-      out[size_t(sm.pids[r]) * ld_out + col] = v;
-    }
-  }
+  mxfp4_round<FUSE_ACT>(sm, acc, spans, stage, mul, ct, wi, c0, nb, N_work, rs, mact, e_global, out, ld_out);
 }
 
 // 16 rows a task: 8 column sets (1024 threads); 32: 6 (768 threads, the stages' larger rows in shared memory).
@@ -289,16 +236,8 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   const int tid_y = int(blockIdx.y);
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
-  int e = tk.expert;
-  const int e_global = e, nb = tk.nb;
-  if (gt.group_base) {
-    const int g = e / gt.group_experts;
-    const uint8_t* gb = gt.group_base[g];
-    W = gb + gt.data_off;
-    D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
-    RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
-    e -= g * gt.group_experts;
-  }
+  const int e_global = tk.expert, nb = tk.nb;
+  const int e = mxfp4_expert(e_global, gt, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -307,14 +246,6 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   const int c0 = int(blockIdx.x) * COLS;
   for (int i = tid; i < nb; i += NTH) sm.pids[i] = pairs[tk.p0 + i];
   __syncthreads();
-  auto wrow = [&](int s) {
-    if constexpr (FUSE_ACT) {
-      const int col = min(c0 + 8 * (s >> 4) + (s & 7), N_work - 1);
-      return (s & 8) ? I_or_H + col : col;
-    } else {
-      return min(c0 + s, N_exp - 1);
-    }
-  };
   // a thread's copies, the same every stage: chunk xc (16 bytes) of rows xr + q XRP (past nb: zeros); chunks
   // (weight row, unit) tid + q NTH; scale pairs tid + q NTH (4 bytes, where a row's units are even, else one by one)
   constexpr int XC = 4 * SU, XRP = NTH / XC, XQ = BN / XRP;
@@ -329,27 +260,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   }
   const int xro = opaque(xr);  // xdst shares no intermediate with &sm.pids[xr + q XRP] (device.cuh: opaque)
   const uint32_t xdst = uint32_t(xro * XR + 16 * (xc ^ (4 * (xro & 1))));
-  constexpr int WC = BM * SU, WQ = (WC + NTH - 1) / NTH;
-  uint32_t wsrc[WQ], wdst[WQ];
-  int wu[WQ];
-#pragma unroll
-  for (int q = 0; q < WQ; ++q) {
-    const int i = min(tid + q * NTH, WC - 1), s = i / SU;
-    wu[q] = i % SU;
-    wsrc[q] = (uint32_t(e) * uint32_t(N_exp) + uint32_t(wrow(s))) * uint32_t(units) + uint32_t(wu[q]);
-    wdst[q] = uint32_t(s * WR + 16 * (SU == 2 ? (wu[q] ^ ((s >> 2) & 1)) : wu[q]));
-  }
-  const bool s4 = (units & 1) == 0;
-  constexpr int SC = BM * SU / 2, SQ = (SC + NTH - 1) / NTH;
-  uint32_t ssrc[SQ], sdst[SQ];
-  int su[SQ];
-#pragma unroll
-  for (int q = 0; q < SQ; ++q) {
-    const int i = min(tid + q * NTH, SC - 1), s = i / (SU / 2);
-    su[q] = 2 * (i % (SU / 2));
-    ssrc[q] = (uint32_t(e) * uint32_t(N_exp) + uint32_t(wrow(s))) * uint32_t(units) + uint32_t(su[q]);
-    sdst[q] = uint32_t(s * SR + su[q]);
-  }
+  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(e, N_exp, units, c0, N_work);
   auto stage = [&](int j) {
     if (j >= stages) {
       cp_async_commit();
@@ -362,27 +273,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
       const bool ok = xsrc[q] != ~0u && (xc >> 2) < n_s;
       cp_async16(S.x + xdst + q * XRP * XR, xa + (ok ? xsrc[q] + uint32_t(u0) * 32u : 0u), ok);
     }
-#pragma unroll
-    for (int q = 0; q < WQ; ++q) {
-      if (WC % NTH == 0 || tid + q * NTH < WC) {
-        const bool ok = wu[q] < n_s;
-        cp_async16(S.w + wdst[q], W + size_t(ok ? wsrc[q] + uint32_t(u0) : wsrc[q] - uint32_t(wu[q])) * 16, ok);
-      }
-    }
-    if (s4) {
-#pragma unroll
-      for (int q = 0; q < SQ; ++q) {
-        if (SC % NTH == 0 || tid + q * NTH < SC) {
-          const bool ok = su[q] < n_s;
-          cp_async4(S.s + sdst[q], D + (ok ? ssrc[q] + uint32_t(u0) : ssrc[q] - uint32_t(su[q])), ok);
-        }
-      }
-    } else {
-      for (int i = tid; i < BM * n_s; i += NTH) {
-        const int s = i / n_s, u = i - s * n_s;
-        S.s[s * SR + u] = D[(size_t(e) * N_exp + wrow(s)) * size_t(units) + u0 + u];
-      }
-    }
+    weights.copy(S, W, D, u0, n_s);
     cp_async_commit();
   };
   float acc[MT][NT][4];

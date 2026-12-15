@@ -31,7 +31,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/gemm_blocks_types.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
-#include "backends/cuda/kernels/moe_act.cuh"
+#include "backends/cuda/kernels/moe_mxfp4.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -85,16 +85,8 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   const int tid_y = int(blockIdx.y);
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
-  int e = tk.expert;
-  const int e_global = e, nb = tk.nb;
-  if (gt.group_base) {
-    const int g = e / gt.group_experts;
-    const uint8_t* gb = gt.group_base[g];
-    W = gb + gt.data_off;
-    D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
-    RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
-    e -= g * gt.group_experts;
-  }
+  const int e_global = tk.expert, nb = tk.nb;
+  const int e = mxfp4_expert(e_global, gt, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -103,15 +95,6 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   const int c0 = int(blockIdx.x) * COLS;
   for (int i = tid; i < nb; i += NTH) sm.pids[i] = pairs[tk.p0 + i];
   __syncthreads();
-  // smem weight row s -> the expert's row
-  auto wrow = [&](int s) {
-    if constexpr (FUSE_ACT) {
-      const int col = min(c0 + 8 * (s >> 4) + (s & 7), N_work - 1);
-      return (s & 8) ? I_or_H + col : col;
-    } else {
-      return min(c0 + s, N_exp - 1);
-    }
-  };
   auto rid = [&](int pid) { return IS_DOWN ? pid : pid / top_k; };
   // a thread's copies, the same every stage (past nb: zeros): chunk xc (16 bytes) of rows xr + q XRP; row scales
   // tid + q NTH (unit, row); chunks (weight row, unit) tid + q NTH; scale pairs tid + q NTH (4 bytes, where a row's
@@ -137,27 +120,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
     xssrc[q] = i < XSC && r < nb ? uint32_t(rid(sm.pids[r])) * uint32_t(units) + uint32_t(xsu[q]) : ~0u;
     xsdst[q] = uint32_t(xsu[q] * BN + xs_pos(opaque(r)));
   }
-  constexpr int WC = BM * SU, WQ = (WC + NTH - 1) / NTH;
-  uint32_t wsrc[WQ], wdst[WQ];
-  int wu[WQ];
-#pragma unroll
-  for (int q = 0; q < WQ; ++q) {
-    const int i = min(tid + q * NTH, WC - 1), s = i / SU;
-    wu[q] = i % SU;
-    wsrc[q] = (uint32_t(e) * uint32_t(N_exp) + uint32_t(wrow(s))) * uint32_t(units) + uint32_t(wu[q]);
-    wdst[q] = uint32_t(s * WR + 16 * (SU == 2 ? (wu[q] ^ ((s >> 2) & 1)) : wu[q]));
-  }
-  const bool s4 = (units & 1) == 0;
-  constexpr int SC = BM * SU / 2, SQ = (SC + NTH - 1) / NTH;
-  uint32_t ssrc[SQ], sdst[SQ];
-  int su[SQ];
-#pragma unroll
-  for (int q = 0; q < SQ; ++q) {
-    const int i = min(tid + q * NTH, SC - 1), s = i / (SU / 2);
-    su[q] = 2 * (i % (SU / 2));
-    ssrc[q] = (uint32_t(e) * uint32_t(N_exp) + uint32_t(wrow(s))) * uint32_t(units) + uint32_t(su[q]);
-    sdst[q] = uint32_t(s * SR + su[q]);
-  }
+  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(e, N_exp, units, c0, N_work);
   // stage j's copies in two parts (the rows; their scales, the weights and theirs, then the group's commit), issued
   // between the units of the stage before it: no burst of copies ahead of a unit's ldmatrix
   auto stage = [&](int j, int part) {
@@ -182,27 +145,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
         cp_async4(S.xs + xsdst[q], xsc + (ok ? xssrc[q] + uint32_t(u0) : 0u), ok);
       }
     }
-#pragma unroll
-    for (int q = 0; q < WQ; ++q) {
-      if (WC % NTH == 0 || tid + q * NTH < WC) {
-        const bool ok = wu[q] < n_s;
-        cp_async16(S.w + wdst[q], W + size_t(ok ? wsrc[q] + uint32_t(u0) : wsrc[q] - uint32_t(wu[q])) * 16, ok);
-      }
-    }
-    if (s4) {
-#pragma unroll
-      for (int q = 0; q < SQ; ++q) {
-        if (SC % NTH == 0 || tid + q * NTH < SC) {
-          const bool ok = su[q] < n_s;
-          cp_async4(S.s + sdst[q], D + (ok ? ssrc[q] + uint32_t(u0) : ssrc[q] - uint32_t(su[q])), ok);
-        }
-      }
-    } else {
-      for (int i = tid; i < BM * n_s; i += NTH) {
-        const int s = i / n_s, u = i - s * n_s;
-        S.s[s * SR + u] = D[(size_t(e) * N_exp + wrow(s)) * size_t(units) + u0 + u];
-      }
-    }
+    weights.copy(S, W, D, u0, n_s);
     cp_async_commit();
   };
   float acc[MT][NT][4];

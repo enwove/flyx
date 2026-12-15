@@ -26,7 +26,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
-#include "backends/cuda/kernels/moe_act.cuh"
+#include "backends/cuda/kernels/moe_mxfp4.cuh"
 
 namespace flyx::cuda {
 namespace {
@@ -150,52 +150,7 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
       }
     }
   };
-  auto pass = [&](int row0) {
-#pragma unroll
-    for (int t = 0; t < T; ++t) acc[t][0] = acc[t][1] = acc[t][2] = acc[t][3] = 0.f;
-    stage(row0, 0);
-    for (int j = 0; j < spans; ++j) {
-      cp_async_wait<0>();
-      __syncthreads();
-      if (j + 1 < spans) stage(row0, j + 1);
-      mul(j);
-    }
-    __syncthreads();  // the stages free: the tree overlays them
-  };
-  auto to_tree = [&] {
-#pragma unroll
-    for (int t = 0; t < T; ++t)
-#pragma unroll
-      for (int e4 = 0; e4 < 4; ++e4) sm.tree[ct][wi][lane][4 * t + e4] = acc[t][e4];
-  };
-  auto from_tree = [&](int k) {
-    return ((sm.tree[ct][0][lane][k] + sm.tree[ct][1][lane][k]) + (sm.tree[ct][2][lane][k] + sm.tree[ct][3][lane][k])) *
-           rs;
-  };
-  const int n0 = c0 + ct * 8;
-  pass(0);
-  to_tree();
-  __syncthreads();
-  float vg[4 * T];
-  if (wi == 0)
-#pragma unroll
-    for (int k = 0; k < 4 * T; ++k) vg[k] = from_tree(k);
-  if constexpr (FUSE_ACT) {
-    __syncthreads();
-    pass(I_or_H);
-    to_tree();
-    __syncthreads();
-  }
-  if (wi == 0) {
-#pragma unroll
-    for (int k = 0; k < 4 * T; ++k) {
-      const int r = 16 * (k >> 2) + g + 8 * ((k & 3) >> 1), col = n0 + 2 * t4 + (k & 1);
-      if (r >= nb || col >= N_work) continue;
-      float v = vg[k];
-      if constexpr (FUSE_ACT) v = moe_act_val(mact, v, from_tree(k), e, col, I_or_H);
-      out[size_t(sm.pids[r]) * ld_out + col] = v;
-    }
-  }
+  mxfp4_round<FUSE_ACT>(sm, acc, spans, stage, mul, ct, wi, c0, nb, N_work, rs, mact, e, out, ld_out);
 }
 
 template <bool FUSE_ACT, bool IS_DOWN, int BM>
@@ -326,14 +281,7 @@ __global__ void __launch_bounds__(32 * WMW * WT)
   const int c0 = int(blockIdx.x) * COLS;
   const int rows_st = min(TOK, (nb + 7) & ~7);  // the rows staged (past the task's rows: zeros)
   // smem weight row s -> the expert's row
-  auto wrow = [&](int s) {
-    if constexpr (FUSE_ACT) {
-      const int col = min(c0 + 8 * (s >> 4) + (s & 7), N_work - 1);
-      return (s & 8) ? I_or_H + col : col;
-    } else {
-      return min(c0 + s, N_exp - 1);
-    }
-  };
+  const Mxfp4Rows<FUSE_ACT> wrow{c0, N_work};
   // The sources' offsets in 32 bits (kernel_limits: the experts' codes and a prefill pass's staged rows under 4 GiB),
   // made once: the thread's chunks of a span, the rows' (row (tid + q NTH) / (2 SU), 16 bytes xc of the span's) and the
   // weights' (row (tid + q NTH) / SU, unit wu).  The destinations' rows are taken again where they are written, opaque
