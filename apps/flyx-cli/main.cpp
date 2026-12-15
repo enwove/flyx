@@ -370,7 +370,6 @@ std::string widths_str(const Engine& e) {
 std::unique_ptr<Engine> load(const Args& a) {
   EngineOptions o = a.engine;
   o.verbose = a.verbose;
-  if (a.shape_facts) o.movable_residency = true;  // dense weights move only where the open bound them so
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(a.model, o, &err)) {

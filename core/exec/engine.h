@@ -135,10 +135,6 @@ struct EngineOptions {
   // flyx use all free VRAM / pinnable RAM on a dedicated machine or headless VM).
   int64_t vram_reserve = -1;
   int64_t ram_reserve = -1;
-  // Open with every layer's dense weights, embed, head and routed experts bound as independently movable allocations
-  // (flyx_open_layout_options::layer_residency), so that the executor can move them while the model is open
-  // (Engine::set_forced_shape).  The placement is the one the caps name; a load without it cannot move dense weights.
-  bool movable_residency = false;
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
   int gpu_layers = -1;   // resident target layers (-1: elastic placement)
   // Whether an elastic load fits expert residency and session K/V together ("auto", "on", "off"; empty = "auto").
