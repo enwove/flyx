@@ -20,9 +20,10 @@ namespace {
 
 // ---- GEMM: many rows (prefill), bf16 tensor cores, fp32 accumulate ------------------------
 // Block tile 64x64x32, 4 warps in 2x2, each warp 32x32 = 2 (m16) x 4 (n8) mma tiles.
-__global__ void __launch_bounds__(128) k_gemm_mma(const float* __restrict__ x, int ldx, const bf16* __restrict__ W,
-                                                  int N, int K, float* __restrict__ y, int ldy, int M,
-                                                  int accumulate) {
+template <bool FP4>
+__device__ __forceinline__ void gemm_mma_tile(const float* x, int ldx, const bf16* W, const uint8_t* Q,
+                                              const uint8_t* S, const float* RS, int N, int K, float* y, int ldy,
+                                              int M, int accumulate) {
   pdl_trigger();
   __shared__ __align__(16) bf16 As[64][40];
   __shared__ __align__(16) bf16 Bs[64][40];
@@ -50,7 +51,7 @@ __global__ void __launch_bounds__(128) k_gemm_mma(const float* __restrict__ x, i
         *reinterpret_cast<__nv_bfloat162*>(&As[lr][lc + j + 2]) = __floats2bfloat162_rn(v.z, v.w);
       }
     }
-    {  // B: 64 x 32 bf16
+    if constexpr (!FP4) {  // B: 64 x 32 bf16
       const int gn = n0 + lr;
 #pragma unroll
       for (int j = 0; j < 16; j += 8) {
@@ -59,81 +60,7 @@ __global__ void __launch_bounds__(128) k_gemm_mma(const float* __restrict__ x, i
         if (gn < N && kk < K) v = *reinterpret_cast<const uint4*>(W + size_t(gn) * K + kk);
         *reinterpret_cast<uint4*>(&Bs[lr][lc + j]) = v;
       }
-    }
-    __syncthreads();
-#pragma unroll
-    for (int ks = 0; ks < 32; ks += 16) {
-      uint32_t a[2][4], b[4][2];
-#pragma unroll
-      for (int mi = 0; mi < 2; ++mi) {
-        const int r = wm * 32 + mi * 16;
-        a[mi][0] = *reinterpret_cast<const uint32_t*>(&As[r + g][ks + 2 * t]);
-        a[mi][1] = *reinterpret_cast<const uint32_t*>(&As[r + g + 8][ks + 2 * t]);
-        a[mi][2] = *reinterpret_cast<const uint32_t*>(&As[r + g][ks + 2 * t + 8]);
-        a[mi][3] = *reinterpret_cast<const uint32_t*>(&As[r + g + 8][ks + 2 * t + 8]);
-      }
-#pragma unroll
-      for (int ni = 0; ni < 4; ++ni) {
-        const int c = wn * 32 + ni * 8;
-        b[ni][0] = *reinterpret_cast<const uint32_t*>(&Bs[c + g][ks + 2 * t]);
-        b[ni][1] = *reinterpret_cast<const uint32_t*>(&Bs[c + g][ks + 2 * t + 8]);
-      }
-#pragma unroll
-      for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-        for (int ni = 0; ni < 4; ++ni) mma_bf16(acc[mi][ni], a[mi], b[ni]);
-    }
-    __syncthreads();
-  }
-#pragma unroll
-  for (int mi = 0; mi < 2; ++mi)
-#pragma unroll
-    for (int ni = 0; ni < 4; ++ni) {
-      const int r = m0 + wm * 32 + mi * 16 + g;
-      const int c = n0 + wn * 32 + ni * 8 + 2 * t;
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int rr = r + (e >> 1) * 8, cc = c + (e & 1);
-        if (rr < M && cc < N) {
-          float* dst = y + size_t(rr) * ldy + cc;
-          *dst = accumulate ? *dst + acc[mi][ni][e] : acc[mi][ni][e];
-        }
-      }
-    }
-}
-
-// Prefill NVFP4 GEMM: as k_gemm_mma, the weight tile decoded to bf16 on its way to shared memory.
-__global__ void __launch_bounds__(128) k_gemm_mma_fp4(const float* __restrict__ x, int ldx,
-                                                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
-                                                      const float* __restrict__ RS, int N, int K,
-                                                      float* __restrict__ y, int ldy, int M, int accumulate) {
-  pdl_trigger();
-  __shared__ __align__(16) bf16 As[64][40];
-  __shared__ __align__(16) bf16 Bs[64][40];
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int wm = warp >> 1, wn = warp & 1, g = lane >> 2, t = lane & 3;
-  const int m0 = blockIdx.y * 64, n0 = blockIdx.x * 64;
-  float acc[2][4][4];
-#pragma unroll
-  for (int i = 0; i < 2; ++i)
-#pragma unroll
-    for (int j = 0; j < 4; ++j)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
-  const int lr = tid >> 1, lc = (tid & 1) * 16;
-  for (int k0 = 0; k0 < K; k0 += 32) {
-    {
-      const int gm = m0 + lr;
-#pragma unroll
-      for (int j = 0; j < 16; j += 4) {
-        const int kk = k0 + lc + j;
-        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-        if (gm < M && kk < K) v = *reinterpret_cast<const float4*>(x + size_t(gm) * ldx + kk);
-        *reinterpret_cast<__nv_bfloat162*>(&As[lr][lc + j]) = __floats2bfloat162_rn(v.x, v.y);
-        *reinterpret_cast<__nv_bfloat162*>(&As[lr][lc + j + 2]) = __floats2bfloat162_rn(v.z, v.w);
-      }
-    }
-    {  // 16 weights of row gn: 8 bytes and one scale
+    } else {  // 16 weights of row gn: 8 bytes and one scale
       const int gn = n0 + lr, kk = k0 + lc;
       uint32_t out[8] = {0, 0, 0, 0, 0, 0, 0, 0};
       if (gn < N && kk < K) {
@@ -182,12 +109,26 @@ __global__ void __launch_bounds__(128) k_gemm_mma_fp4(const float* __restrict__ 
       for (int e = 0; e < 4; ++e) {
         const int rr = r + (e >> 1) * 8, cc = c + (e & 1);
         if (rr < M && cc < N) {
-          const float v = acc[mi][ni][e] * RS[cc];
+          float v = acc[mi][ni][e];
+          if constexpr (FP4) v *= RS[cc];
           float* dst = y + size_t(rr) * ldy + cc;
           *dst = accumulate ? *dst + v : v;
         }
       }
     }
+}
+
+__global__ void __launch_bounds__(128) k_gemm_mma(const float* __restrict__ x, int ldx, const bf16* __restrict__ W,
+                                                  int N, int K, float* __restrict__ y, int ldy, int M,
+                                                  int accumulate) {
+  gemm_mma_tile<false>(x, ldx, W, nullptr, nullptr, nullptr, N, K, y, ldy, M, accumulate);
+}
+
+__global__ void __launch_bounds__(128) k_gemm_mma_fp4(const float* __restrict__ x, int ldx,
+                                                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
+                                                      const float* __restrict__ RS, int N, int K,
+                                                      float* __restrict__ y, int ldy, int M, int accumulate) {
+  gemm_mma_tile<true>(x, ldx, nullptr, Q, S, RS, N, K, y, ldy, M, accumulate);
 }
 
 // ---- GEMM: many rows (prefill), pipelined tensor cores ------------------------------------
