@@ -233,7 +233,7 @@ class PlanAllocator {
 
   CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
                       const interfaces::ManifestRequest& mr, uint64_t carried_prefill_bytes = 0) const;
-  bool matches_active(const CompileKey& k) const;
+  bool matches_active(const CompileKey& k, uint64_t* matched_layout_hash = nullptr) const;
   void mark_inputs_changed() { ++inputs_version_; }
   // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
   static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
@@ -248,6 +248,13 @@ class PlanAllocator {
   // Bound state (valid only while active_valid_).
   bool active_valid_ = false;
   CompileKey active_key_{};
+  struct ActiveDecodeEntry {
+    CompileKey key{};
+    uint64_t layout_hash = 0;
+  };
+  // Concurrent sessions bound onto the same active phase=1 decode weights layout (their KV ranges stay mapped while
+  // the shared decode weights layout is unchanged; cleared on invalidate(), phase=0, or any decode weight/tier change).
+  std::vector<ActiveDecodeEntry> active_decode_keys_;
   int active_phase_ = -1;
   bool active_kv_indexed_ = false;
   uint64_t active_layout_hash_ = 0;

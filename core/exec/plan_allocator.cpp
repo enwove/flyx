@@ -260,12 +260,27 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
   return k;
 }
 
-bool PlanAllocator::matches_active(const CompileKey& k) const {
+bool PlanAllocator::matches_active(const CompileKey& k, uint64_t* matched_layout_hash) const {
   if (!active_valid_) return false;
-  if (active_key_.pos_begin != kAnyPos) return k == active_key_;
-  CompileKey any = k;
-  any.pos_begin = kAnyPos;
-  return any == active_key_;
+  auto matches_one = [&](const CompileKey& active) noexcept -> bool {
+    if (active.pos_begin != kAnyPos) return k == active;
+    CompileKey any = k;
+    any.pos_begin = kAnyPos;
+    return any == active;
+  };
+  if (matches_one(active_key_)) {
+    if (matched_layout_hash) *matched_layout_hash = active_layout_hash_;
+    return true;
+  }
+  if (active_phase_ == 1 && k.phase == interfaces::ManifestPhase::decode) {
+    for (const ActiveDecodeEntry& e : active_decode_keys_) {
+      if (matches_one(e.key)) {
+        if (matched_layout_hash) *matched_layout_hash = e.layout_hash;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void PlanAllocator::recompute_decode_pool_hash() {
@@ -290,6 +305,7 @@ void PlanAllocator::recompute_decode_pool_hash() {
 void PlanAllocator::invalidate() noexcept {
   active_valid_ = false;
   active_key_ = CompileKey{};
+  active_decode_keys_.clear();
   active_phase_ = -1;
   active_kv_indexed_ = false;
   active_layout_hash_ = 0;
@@ -479,7 +495,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
   // A prefill pass's budgets move with other sessions between passes: its bound peaks are checked again (one query a
   // pass). A decode round's never are: the steady fast path makes no query.
-  if (matches_active(ckey)) {
+  uint64_t matched_layout_hash = 0;
+  if (matches_active(ckey, &matched_layout_hash)) {
     if (active_recheck_ &&
         !check_live_budget(req, req.shape(), active_peaks_, &out, nullptr,
                            prefetch_budget ? &prefetched_budget : nullptr))
@@ -487,7 +504,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     ++fast_path_skips_;
     out.ok = true;
     out.already_active = true;
-    out.layout_hash = active_layout_hash_;
+    out.layout_hash = matched_layout_hash;
     return out;
   }
 
@@ -710,6 +727,46 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
             (dev_cap > non_kv_fixed_sum) ? (((dev_cap - non_kv_fixed_sum) / gran) * gran) : 0;
         hard_ceil = std::max(soft_ceil, avail_pool);
       }
+      if (!cur_decode_layout.slots.empty() && hard_ceil > soft_ceil) {
+        // When displaced decode slots (offset < floor_aligned) plus newly promoted prefill residents exceed the
+        // interior bytes freed above floor_aligned, keeping stationary slots untouched requires appending the excess
+        // above prev_end. Raising soft_ceil (clamped to hard_ceil) avoids triggering try_slide_under's full-pool
+        // cascade when the GPU has ample free room (e.g. dense/roomy models), while tight pools stay clamped.
+        std::vector<uint8_t> is_packable_res(manifest.objects.size(), 0);
+        for (int id : lreq.objects) {
+          if (id >= 0 && size_t(id) < lreq.fixed_va.size() && lreq.fixed_va[size_t(id)] == 0)
+            is_packable_res[size_t(id)] = 1;
+        }
+        std::vector<uint8_t> in_decode(manifest.objects.size(), 0);
+        uint64_t displaced_sum = 0;
+        uint64_t freed_above_floor = 0;
+        for (const plan::PoolSlotLayout& s : cur_decode_layout.slots) {
+          const uint64_t sb = (s.bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+          const bool valid_id = s.object_id >= 0 && size_t(s.object_id) < is_packable_res.size();
+          if (valid_id) in_decode[size_t(s.object_id)] = 1;
+          const bool stays = valid_id && is_packable_res[size_t(s.object_id)] != 0;
+          if (s.offset < floor_aligned) {
+            if (stays) displaced_sum += sb;
+          } else if (!stays) {
+            freed_above_floor += sb;
+          }
+        }
+        for (int id : lreq.objects) {
+          if (id >= 0 && size_t(id) < is_packable_res.size() && is_packable_res[size_t(id)] != 0 &&
+              in_decode[size_t(id)] == 0) {
+            const uint64_t sb =
+                (manifest.objects[size_t(id)].bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+            displaced_sum += sb;
+          }
+        }
+        if (displaced_sum > freed_above_floor) {
+          const uint64_t extra = displaced_sum - freed_above_floor;
+          const uint64_t stationary_end = (prev_end <= UINT64_MAX - extra) ? (prev_end + extra) : UINT64_MAX;
+          const uint64_t stationary_ceil =
+              (stationary_end <= UINT64_MAX - (gran - 1)) ? (((stationary_end + gran - 1) / gran) * gran) : UINT64_MAX;
+          soft_ceil = std::min(hard_ceil, std::max(soft_ceil, stationary_ceil));
+        }
+      }
       active_pool_layout = plan::build_prefill_resident_slots(
           manifest, lreq, arena_plan.arena_bytes, cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout,
           soft_ceil, hard_ceil);
@@ -832,6 +889,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     cplan.out_object_host_tier = nullptr;
   }
 
+  // Pre-reserve active_decode_keys_ before the backend call so the commit block below allocates nothing.
+  constexpr size_t kMaxActiveDecodeKeys = 64;
+  if (p.phase == 1 && active_decode_keys_.capacity() < kMaxActiveDecodeKeys) {
+    active_decode_keys_.reserve(kMaxActiveDecodeKeys);
+  }
+
   struct InvalidateUnlessCommitted {
     PlanAllocator* allocator;
     bool committed = false;
@@ -886,14 +949,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   }
 
   // Commit (no allocation below).
+  const bool decode_pool_changed =
+      sets_last_decode && (decode_pool_slots_ != next_decode_slots || decode_pool_end_bytes_ != next_decode_end);
   if (sets_last_decode) {
     last_decode_resident_keys_.swap(next_last_decode);
     last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
-    if (decode_pool_slots_ != next_decode_slots || decode_pool_end_bytes_ != next_decode_end) {
+    if (decode_pool_changed) {
       decode_pool_slots_.swap(next_decode_slots);
       decode_pool_end_bytes_ = next_decode_end;
-      // Content hash precomputed below without throwing? Compute inline via XOR/sort? No — keep decode_pool_hash_
-      // deterministic without allocation: recompute_decode_pool_hash only when decode slots changed.
     }
   }
   session_pinned_keys_.swap(next_pinned);
@@ -901,13 +964,68 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   if (inputs_changed) mark_inputs_changed();
   // The backend's own active classes bound what is known.
   if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
-  active_valid_ = true;
-  active_key_ = ckey;
-  if (entry->pos_invariant) active_key_.pos_begin = kAnyPos;
+  CompileKey next_active_key = ckey;
+  if (entry->pos_invariant) next_active_key.pos_begin = kAnyPos;
   // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
   // same request again would bind the same tiers, so the bound key carries the post-publish version.
-  active_key_.inputs_version = inputs_version_;
-  active_key_.decode_pool_hash = (p.phase == 0) ? decode_pool_hash_ : 0;
+  next_active_key.inputs_version = inputs_version_;
+  next_active_key.decode_pool_hash = (p.phase == 0) ? decode_pool_hash_ : 0;
+  auto same_shared_decode_base = [](const CompileKey& a, const CompileKey& b) noexcept -> bool {
+    return a.bm == b.bm && a.phase == interfaces::ManifestPhase::decode &&
+           b.phase == interfaces::ManifestPhase::decode && a.order == b.order && a.speculation == b.speculation &&
+           a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed && a.kv_fp8 == b.kv_fp8 &&
+           a.expert_group == b.expert_group && a.active_classes_mask == b.active_classes_mask &&
+           a.granule_bytes == b.granule_bytes && a.has_vmm == b.has_vmm && a.vmm_map_bits == b.vmm_map_bits &&
+           a.vmm_unmap_bits == b.vmm_unmap_bits && a.vmm_access_bits == b.vmm_access_bits &&
+           a.inputs_version == b.inputs_version;
+  };
+  auto same_active_weights = [](const plan::ActiveWeightLayout* a, const plan::ActiveWeightLayout* b) noexcept -> bool {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    if (a->known_classes_mask != b->known_classes_mask || a->resident.size() != b->resident.size()) return false;
+    for (const auto& [k, ent] : a->resident) {
+      const auto it = b->resident.find(k);
+      if (it == b->resident.end() || it->second.bytes != ent.bytes || it->second.single_copy != ent.single_copy)
+        return false;
+    }
+    return true;
+  };
+  auto same_layers = [](const std::vector<plan::LayerResidency2D>& a,
+                        const std::vector<plan::LayerResidency2D>& b) noexcept -> bool {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].physical_layer != b[i].physical_layer || a[i].dense_on_device != b[i].dense_on_device ||
+          a[i].cold_on_cpu != b[i].cold_on_cpu || a[i].resident_experts != b[i].resident_experts ||
+          a[i].total_experts != b[i].total_experts)
+        return false;
+    }
+    return true;
+  };
+  if (p.phase == 1) {
+    // Session-scoped KV keys make p.layout_hash differ across concurrent sessions even when the shared decode weights
+    // layout is identical. Preserve earlier sessions' active entries whenever the shared decode pool, active weights,
+    // layer residency, and compile options did not change (PagedRuntime::load_plan keeps other sessions' KV mapped).
+    const bool keep_other_sessions =
+        active_valid_ && active_phase_ == 1 && !inputs_changed && !decode_pool_changed &&
+        same_shared_decode_base(active_key_, next_active_key) &&
+        same_active_weights(active_weights_.get(), next_weights.get()) && same_layers(active_layers_, next_layers);
+    if (!keep_other_sessions) {
+      active_decode_keys_.clear();
+    } else {
+      active_decode_keys_.erase(
+          std::remove_if(active_decode_keys_.begin(), active_decode_keys_.end(),
+                         [&](const ActiveDecodeEntry& e) { return e.key.session_id == next_active_key.session_id; }),
+          active_decode_keys_.end());
+      if (active_decode_keys_.size() >= kMaxActiveDecodeKeys) {
+        active_decode_keys_.erase(active_decode_keys_.begin());
+      }
+    }
+    active_decode_keys_.push_back(ActiveDecodeEntry{next_active_key, entry->layout_hash});
+  } else {
+    active_decode_keys_.clear();
+  }
+  active_valid_ = true;
+  active_key_ = next_active_key;
   active_phase_ = p.phase;
   if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
   active_layout_hash_ = entry->layout_hash;

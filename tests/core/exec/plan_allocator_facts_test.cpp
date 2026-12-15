@@ -250,6 +250,7 @@ UnifiedPlan make_plan(int phase, int rows, const std::vector<int>& resident_expe
 struct BoundObject {
   int32_t keep = -1, host_tier = -2, compute_target = -1;
   uint8_t single_copy = 0;
+  uint64_t pool_offset = FLYX_RES_FIXED_VA;
 };
 
 struct MockBackend {
@@ -282,10 +283,17 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->bound.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
-    mock->bound[o.key] = BoundObject{o.keep, o.host_tier, o.compute_target, o.release_source_on_move};
+    mock->bound[o.key] = BoundObject{o.keep, o.host_tier, o.compute_target, o.release_source_on_move,
+                                     FLYX_RES_FIXED_VA};
     if (plan->out_object_host_tier && !mock->live_host_tiers.empty()) {
       const auto it = mock->live_host_tiers.find(o.key);
       plan->out_object_host_tier[i] = (it != mock->live_host_tiers.end()) ? it->second : uint8_t(2u);
+    }
+  }
+  for (uint32_t i = 0; i < plan->n_resident; ++i) {
+    const int32_t oid = plan->resident[i].object;
+    if (oid >= 0 && uint32_t(oid) < plan->n_objects) {
+      mock->bound[plan->objects[oid].key].pool_offset = plan->resident[i].pool_offset;
     }
   }
   mock->bound_resident_weights.clear();
@@ -1568,6 +1576,91 @@ void test_device_budget_bytes_forwarded_to_backend() {
   CHECK(r2.ok && f.mock.last_device_budget_bytes == 80 * kMiB);
 }
 
+// Prefill on a roomy device raises soft_ceil (clamped to hard_ceil) when displaced decode slots exceed interior
+// holes above floor, keeping non-overlapping stationary decode weights at their exact decode offsets instead of
+// cascading a full-pool slide.
+void test_prefill_stationary_soft_ceil_no_cascade() {
+  Fixture f;
+  // All 7 weight objects (embed 4M + dense 4M + 4x8M experts + head 4M = 44M) resident in both decode and prefill.
+  const UnifiedPlan dec = make_plan(1, 1, {0, 1, 2, 3}, /*kv_resident=*/true, 0xD001);
+  CHECK(f.alloc.prepare(f.req(&dec)).ok);
+  std::unordered_map<uint64_t, uint64_t> dec_offsets;
+  for (const auto& [k, bo] : f.mock.bound) {
+    if (bo.pool_offset != FLYX_RES_FIXED_VA) dec_offsets[k] = bo.pool_offset;
+  }
+  CHECK(dec_offsets.size() == 7);
+
+  // Prefill with 6 MiB row workspace (rows = 768 -> 6 MiB row_result) on a roomy 256 MiB GPU: only slots overlapping
+  // [0, floor) move above prev_end; every stationary slot with decode offset >= floor keeps its exact offset.
+  const UnifiedPlan pf = make_plan(0, 768, {0, 1, 2, 3}, /*kv_resident=*/true, 0xF001);
+  BudgetProbe probe;
+  probe.answer = device_budget(256 * kMiB);
+  AllocateRequest r = f.req(&pf);
+  r.budget_for_shape = probe.fn();
+  const PreparedExecution rp = f.alloc.prepare(r);
+  CHECK(rp.ok);
+  int stationary_kept = 0;
+  int displaced_cnt = 0;
+  for (const auto& [k, off] : dec_offsets) {
+    const auto it = f.mock.bound.find(k);
+    CHECK(it != f.mock.bound.end() && it->second.pool_offset != FLYX_RES_FIXED_VA);
+    if (off >= 6 * kMiB) {
+      CHECK(it->second.pool_offset == off);
+      ++stationary_kept;
+    } else {
+      ++displaced_cnt;
+    }
+  }
+  CHECK(displaced_cnt >= 1 && stationary_kept >= 5);
+}
+
+// Concurrent sessions sharing an unchanged phase=1 decode layout each publish once to map their own KV ranges, then
+// hit already_active on subsequent batched decode rounds without draining/republishing; any phase=0 prefill or layout
+// change clears the active decode session set.
+void test_multi_session_batched_decode_fast_path() {
+  Fixture f;
+  // Distinct layout_hash per session mirrors real session-scoped KV keys while sharing identical decode weights.
+  const UnifiedPlan dec_s1 = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xBA7C1);
+  const UnifiedPlan dec_s2 = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xBA7C2);
+  const UnifiedPlan dec_s3 = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xBA7C3);
+  auto req_for = [&](const UnifiedPlan& pl, uint64_t sid) {
+    AllocateRequest r = f.req(&pl);
+    r.work.session_id = sid;
+    return r;
+  };
+  for (auto [pl, sid] : std::vector<std::pair<const UnifiedPlan*, uint64_t>>{{&dec_s1, 1}, {&dec_s2, 2}, {&dec_s3, 3}}) {
+    const PreparedExecution p = f.alloc.prepare(req_for(*pl, sid));
+    CHECK(p.ok && !p.already_active && p.layout_hash == pl->layout_hash);
+  }
+  CHECK(f.mock.calls == 3);
+
+  // Subsequent decode steps across all three concurrent sessions take the fast path with zero backend publishes.
+  for (int step = 0; step < 3; ++step) {
+    for (auto [pl, sid] :
+         std::vector<std::pair<const UnifiedPlan*, uint64_t>>{{&dec_s1, 1}, {&dec_s2, 2}, {&dec_s3, 3}}) {
+      const PreparedExecution p = f.alloc.prepare(req_for(*pl, sid));
+      CHECK(p.ok && p.already_active && p.layout_hash == pl->layout_hash);
+    }
+  }
+  CHECK(f.mock.calls == 3);
+
+  // A different decode weights layout clears earlier sessions; only the new layout's sessions become active.
+  const UnifiedPlan dec2 = make_plan(1, 1, {2, 3}, /*kv_resident=*/true, 0xBA7D);
+  CHECK(f.alloc.prepare(req_for(dec2, 1)).ok);
+  CHECK(f.mock.calls == 4);
+  const PreparedExecution s2_old = f.alloc.prepare(req_for(dec_s2, 2));
+  CHECK(s2_old.ok && !s2_old.already_active);
+  CHECK(f.mock.calls == 5);
+
+  // Entering prefill clears the active decode session set.
+  const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xFA7C);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  CHECK(f.mock.calls == 6);
+  const PreparedExecution s1_after = f.alloc.prepare(req_for(dec_s1, 1));
+  CHECK(s1_after.ok && !s1_after.already_active);
+  CHECK(f.mock.calls == 7);
+}
+
 }  // namespace
 
 int main() {
@@ -1605,6 +1698,8 @@ int main() {
   test_bound_layout_hash();
   test_live_host_tier_feedback_prevents_tier_mismatch();
   test_device_budget_bytes_forwarded_to_backend();
+  test_prefill_stationary_soft_ceil_no_cascade();
+  test_multi_session_batched_decode_fast_path();
   std::printf("plan_allocator_facts_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }
