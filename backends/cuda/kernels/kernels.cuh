@@ -2905,8 +2905,8 @@ void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, 
                  int* copy_slot, cudaStream_t st);
 // Expert ids[p]'s planes to copy copy_slot[p] of the planes' targets, for each p with copy_slot[p] >= 0.
 void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st);
-// Bytes from one expert page to another, copied by a kernel: once the CPU's workers may read a host-located page
-// (grant_host_reads), the driver can take a cudaMemcpy that touches it for a CPU copy and fault writing device memory.
+// Bytes from one expert page to another, copied by a kernel: once the CPU's workers may read a host-located page,
+// the driver can take a cudaMemcpy that touches it for a CPU copy and fault writing device memory.
 void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st);
 void swap_page_bytes(void* a, void* b, size_t bytes, cudaStream_t st);  // nonoverlapping GPU-accessible ranges
 

@@ -158,8 +158,6 @@ class WeightLoader {
   // Wait for any in-flight asynchronous packed-weight copies and release the staging buffers and worker pool; the
   // weights read since the last trim_read leave the working set, and finish waits for every trim.
   void finish();
-  void select_resident_cache(bool resident);
-  void finish_stream_block(bool private_vectors = false);
   // Clears per-object dedup maps between distinct paged objects while keeping staging buffers, workers and reads alive.
   void clear_dense_cache();
   // Copy small host data to `dst` honoring m_->slab_sink (no-op in measure_only, memcpy on host slab, cudaMemcpy H2D).
@@ -171,8 +169,6 @@ class WeightLoader {
   // the copies have read them: a weight two blocks share is uploaded once, and one
   // asked for again is noted again.
   void trim_read();
-  // Clears those notes, trimming nothing: for weights a block's binding reads again (and so notes again).
-  void forget_read();
 
   // Weight w's tensor, noted as asked for and read (asked_, read_, noted_).  Only on the thread that binds: those
   // notes are not synchronized.
@@ -324,8 +320,7 @@ class WeightLoader {
     std::unordered_map<int, RoundWeight> round_weights;
     std::map<std::vector<int>, Lin> lins;     // linears uploaded once (shared across loop passes)
   };
-  DenseCache dense_, saved_dense_;
-  bool using_resident_cache_ = false;
+  DenseCache dense_;
   std::unordered_map<int, std::shared_ptr<ColdMatrix>> cold_experts_;
   std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::map<std::vector<int>, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)

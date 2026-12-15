@@ -254,9 +254,6 @@ class HybridPool {
   }
   int threads() const { return int(workers_.size()); }
   CpuIsa isa() const { return isa_; }
-  // Seconds the workers take for one visit's jobs (as a mailbox carries them), timed `repeat` times: the calibration
-  // of the share the CPU takes (mapped_experts.cpp).  The box is the caller's, in ordinary memory, not added.
-  double time_visit(HybridMailbox* box, int repeat);
   // The online take: `share` (kHybridSlots bytes the GPU's publish reads, HybridPublish::share), every slot `start` at
   // first, tuned by a HybridTuner from each visit's wait as the next one starts (HybridMailbox::waited_ns).  Null: the
   // take stays the table's.  Before any visit (the calibration runs without it).

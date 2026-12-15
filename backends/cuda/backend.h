@@ -851,8 +851,6 @@ void* expert_pages(size_t total, size_t resident, DevicePieces* out, std::span<c
 void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent, const std::source_location& where = std::source_location::current());
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
-cudaError_t movable_weight_copy_done(cudaStream_t stream);
-int movable_weight_remap_fault();
 // Device memory a model's weights are carved from while it binds them (ModelAllocations::packing): one range of
 // addresses as large as the device, reserved at the first carve and mapped in pieces as the carving reaches them, so
 // each weight takes what it asks, 256-byte aligned.  cudaMalloc gives each allocation of 2 MiB or more whole 2 MiB
@@ -872,7 +870,6 @@ struct DeviceArena {
 // PageMoveRefused, the handles they keep as before the call (the page's mapping then maybe gone: remap_expert_page
 // puts the handle the caller's tables name back); another error (a copy's) a std::runtime_error.
 void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle);
-void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch);
 // The two pages' backings swapped (their handles, once both are mapped again).
 void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi);
 // The page's backing moved to the device (to_device) or to pinned host memory, its bytes kept: a new piece at the other
@@ -883,7 +880,6 @@ void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t
 // refuses for memory throws OutOfDeviceMemory (to_device) or OutOfHostMemory with the page as it was, as a refused
 // piece does: CUDA keeps no such error, and WDDM refuses a copy while the machine's memory is short.
 void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
-void copy_prepared_expert_page(const DevicePieces& source, size_t index, DevicePieces& destination, bool to_device);
 // The batch's VA remains owned by the model if cleanup is refused. Its mapped pages form a prefix.
 struct ExpertRelocationStaging {
   unsigned long long address = 0;
@@ -912,8 +908,6 @@ bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long han
 void vmm_fault_for_test(int first, int count, int result);
 // Testing: the driver calls vmm_fault_for_test has counted since it was last armed.
 int vmm_fault_calls_for_test();
-// Testing: refuse batched staging reservations larger than this many pages. Zero disarms and resets the count.
-void vmm_limit_expert_staging_for_test(size_t pages);
 // Testing (a relocation's copy refused, as WDDM refuses one while the machine's memory is short): the waits for
 // relocate_expert_page's and relocate_expert_pages' copies, numbered from 1 once armed, waits `first` to
 // `first + count - 1` answer `error` (a cudaError_t) after the copies ran; `count` 0 disarms.
@@ -923,18 +917,10 @@ void expert_copy_fault_for_test(int first, int count, int error);
 // cudaErrorInvalidValue come from calls the runtime refuses, so its last error is what a real refusal leaves (CK clears
 // out of memory; it keeps an invalid value).
 void qsa_collect_fault_for_test(int error);
-size_t vmm_expert_staging_refusals_for_test();
-// Testing: every request boundary that moves mapped expert pages exchanges at least `pairs` page pairs, the best by
-// what they save even where they save nothing, so a test can count on a page move whatever the moves would repay; 0
-// disarms.
-void expert_move_pairs_for_test(int pairs);
 // A driver result (a CUresult) for an expert page of `bytes`: nothing where it succeeded.  A refusal for want of
 // memory is OutOfHostMemory for a page of host memory (`host`) and OutOfDeviceMemory for one of device memory; another
 // error a std::runtime_error naming `what`.
 void expert_page_check(int result, bool host, size_t bytes, const char* what);
-// The CPU's reads of a host-located expert page (the hybrid cold experts' workers), beside the device's access; a
-// remap drops them.  False where the driver refuses.
-bool grant_host_reads(const DevicePieces& pieces, size_t page);
 // Whether the device maps memory in pieces (VMM: its capability and the driver's functions), and the floor
 // device_room keeps below memory made of them: kPiecesFloor for pieces of kPieceBytes at most, kPagedFloor where the
 // granularity is larger or there is no VMM (one allocation instead).

@@ -90,7 +90,6 @@ class HostTransferEngine {
   // Cap maximum concurrent async copy worker threads active on host DDR simultaneously (0 = uncapped = worker_count()).
   // Prevents N separate 1-stripe tasks from waking all workers at once and collapsing concurrent PCIe DMA on DDR5.
   void set_async_concurrency_limit(size_t limit) noexcept;
-  size_t async_concurrency_limit() const noexcept;
   // Submit an asynchronous striped copy to the worker pool (thread-safe).
   void submit_async_copy(std::shared_ptr<AsyncCopyTask> task);
 
@@ -128,28 +127,20 @@ class HostTransferEngine {
   // 3) Transient WC H2D bounce (may borrow idle `pass_stage_buf_` when `can_borrow_stage_buf` is true).
   uint8_t* acquire_h2d_wc_bounce(size_t want_bytes, size_t* out_bytes, size_t gran, bool can_borrow_stage_buf,
                                  const std::function<void()>& on_oom_trim = {});
-  size_t h2d_wc_bounce_bytes() const noexcept { return h2d_wc_bounce_bytes_; }
 
   // --- Cached D2H Buffers (cudaHostAllocDefault, NEVER write-combined — safe for CPU reads!) ---
   // 1) Transient D2H cached bounce (NEVER borrows WC `pass_stage_buf_`).
   uint8_t* acquire_d2h_cached_bounce(size_t want_bytes, size_t* out_bytes, size_t gran,
                                      const std::function<void()>& on_oom_trim = {});
-  // Exact-size cached bounce (honors test `bounce_bytes_override` strictly).
-  uint8_t* acquire_exact_cached_bounce(size_t exact_bytes);
-  size_t d2h_cached_bounce_bytes() const noexcept { return d2h_cached_bounce_bytes_; }
 
   // 2) Per-slot async write-back cached bounce buffers (StepExecutor end_step pageable D2H).
   uint8_t* ensure_wb_bounce_slot(size_t slot, size_t need_bytes);
-  uint8_t* wb_bounce_slot(size_t slot) const noexcept {
-    return slot < wb_bounce_slots_.size() ? wb_bounce_slots_[slot] : nullptr;
-  }
   void release_wb_bounce() noexcept;
 
   // 3) Async 4 x 16 MiB cached D2H ring for direct eviction to PageablePool (Decision 3, cudaHostAllocDefault).
   void submit_pageable_d2h_batch(int device, std::vector<PageableD2hJob> jobs,
                                  std::function<void(std::exception_ptr)> on_error = {});
   void drain_d2h_ring();
-  bool d2h_ring_busy() const noexcept { return d2h_ring_outstanding_atomic_.load(std::memory_order_acquire) > 0; }
   size_t d2h_ring_bytes() const noexcept { return d2h_ring_alloc_bytes_; }
   void release_d2h_ring() noexcept;
 
@@ -237,7 +228,6 @@ class HostTransferEngine {
   std::deque<PageableD2hJob> d2h_ring_pending_jobs_;
   std::function<void(std::exception_ptr)> d2h_ring_on_error_;
   size_t d2h_ring_outstanding_ = 0;
-  std::atomic<size_t> d2h_ring_outstanding_atomic_{0};
   std::exception_ptr d2h_ring_err_;
   bool d2h_ring_running_ = false;
   bool d2h_ring_stop_ = false;

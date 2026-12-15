@@ -356,16 +356,6 @@ void* device_pieces(size_t bytes, DevicePieces* out, const std::source_location&
   }), bytes, "device_pieces", where);
 }
 
-void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch) {
-  const size_t gran = vmm_granularity();
-  auto* ap = reinterpret_cast<void*>(a.va + ai * gran);
-  auto* bp = reinterpret_cast<void*>(b.va + bi * gran);
-  // A kernel's copies: the driver's for pages the CPU may read can take a CPU path (copy_page_bytes).
-  copy_page_bytes(scratch, ap, gran, nullptr);
-  copy_page_bytes(ap, bp, gran, nullptr);
-  copy_page_bytes(bp, scratch, gran, nullptr);
-}
-
 void LentPages::set(bool keep_on) {
   std::vector<unsigned long long> out;
   {
@@ -450,7 +440,6 @@ namespace {
 
 // vmm_fault_for_test: page moves' driver calls numbered from 1 once armed; those in [first, first + count) fail.
 std::atomic<int> g_fault_call{0}, g_fault_first{0}, g_fault_count{0}, g_fault_result{0};
-std::atomic<size_t> g_staging_page_limit{0}, g_staging_refusals{0};
 constexpr int kVmmRemapAttempts = 3;
 
 CUresult injected() {
@@ -490,8 +479,8 @@ CUresult move_access(const Vmm& v, CUdeviceptr at) {
 std::atomic<int> g_copy_wait{0}, g_copy_fault_first{0}, g_copy_fault_count{0}, g_copy_fault_error{0};
 
 // A relocation's copies waited for (the null stream's): the device's answer, else the test's.
-cudaError_t copies_done(cudaStream_t stream = nullptr) {
-  const cudaError_t done = cudaStreamSynchronize(stream);
+cudaError_t copies_done() {
+  const cudaError_t done = cudaStreamSynchronize(nullptr);
   const int count = g_copy_fault_count.load(std::memory_order_relaxed);
   if (done != cudaSuccess || !count) return done;
   const int wait = g_copy_wait.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -516,9 +505,6 @@ cudaError_t copies_done(cudaStream_t stream = nullptr) {
 
 }  // namespace
 
-cudaError_t movable_weight_copy_done(cudaStream_t stream) { return copies_done(stream); }
-int movable_weight_remap_fault() { return injected(); }
-
 void expert_copy_fault_for_test(int first, int count, int error) {
   g_copy_fault_count.store(0, std::memory_order_relaxed);
   g_copy_wait.store(0, std::memory_order_relaxed);
@@ -528,13 +514,6 @@ void expert_copy_fault_for_test(int first, int count, int error) {
 }
 
 int vmm_fault_calls_for_test() { return g_fault_call.load(std::memory_order_relaxed); }
-
-void vmm_limit_expert_staging_for_test(size_t pages) {
-  g_staging_refusals.store(0, std::memory_order_relaxed);
-  g_staging_page_limit.store(pages, std::memory_order_relaxed);
-}
-
-size_t vmm_expert_staging_refusals_for_test() { return g_staging_refusals.load(std::memory_order_relaxed); }
 
 void vmm_fault_for_test(int first, int count, int result) {
   g_fault_count.store(0, std::memory_order_relaxed);
@@ -651,14 +630,6 @@ void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, Len
   commit_expert_page(v, pieces, page, fresh, to_device, lent);
 }
 
-void copy_prepared_expert_page(const DevicePieces& source, size_t index, DevicePieces& destination, bool to_device) {
-  const size_t bytes = vmm_granularity();
-  copy_page_bytes(reinterpret_cast<void*>(destination.va), reinterpret_cast<const void*>(source.va + index * bytes),
-                  bytes, nullptr);
-  if (const cudaError_t copied = copies_done(); copied != cudaSuccess)
-    copy_refused("copying a prepared expert page", copied, to_device);
-}
-
 int ExpertRelocationStaging::clear() {
   if (!address) return CUDA_SUCCESS;
   const Vmm& v = vmm();
@@ -702,14 +673,7 @@ void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, 
     for (;;) {
       const size_t bytes = size_mul(batch, v.gran);
       CUdeviceptr tmp = 0;
-      CUresult r;
-      const size_t limit = g_staging_page_limit.load(std::memory_order_relaxed);
-      if (limit && batch > limit) {
-        g_staging_refusals.fetch_add(1, std::memory_order_relaxed);
-        r = CUDA_ERROR_OUT_OF_MEMORY;
-      } else {
-        r = v.reserve(&tmp, bytes, v.gran, 0, 0);
-      }
+      const CUresult r = v.reserve(&tmp, bytes, v.gran, 0, 0);
       if (r == CUDA_SUCCESS) {
         staging.address = tmp;
         staging.bytes = bytes;
@@ -759,16 +723,6 @@ void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, 
     if (failure) std::rethrow_exception(failure);
     fresh.clear();
   }
-}
-
-bool grant_host_reads(const DevicePieces& pieces, size_t page) {
-  const Vmm& v = vmm();
-  CUmemAccessDesc access[2]{};
-  access[0].location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
-  access[0].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-  access[1].location = {CU_MEM_LOCATION_TYPE_HOST, 0};
-  access[1].flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;  // read-only lets the driver fault copying into the page
-  return v.set_access(CUdeviceptr(pieces.va + page * v.gran), v.gran, access, 2) == CUDA_SUCCESS;
 }
 
 void expert_page_check(int result, bool host, size_t bytes, const char* what) {

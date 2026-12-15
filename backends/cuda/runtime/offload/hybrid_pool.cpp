@@ -1182,21 +1182,4 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   return true;
 }
 
-double HybridPool::time_visit(HybridMailbox* box, int repeat) {
-  add(box);
-  double total = 0;
-  bool refused = false;
-  for (int i = 0; i < repeat && !refused; ++i) {
-    wake();
-    const uint32_t bell = hybrid_next_gen(box->doorbell);
-    const auto t0 = std::chrono::steady_clock::now();
-    box->doorbell = bell;
-    while ((box->ticket & ~kHybridRefused) != bell) relax();
-    total += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    refused = (box->ticket & kHybridRefused) != 0;
-  }
-  remove(box);
-  return refused ? -1 : total / std::max(1, repeat);
-}
-
 }  // namespace flyx::cuda

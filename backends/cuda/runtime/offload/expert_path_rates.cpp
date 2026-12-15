@@ -1094,25 +1094,6 @@ uint64_t expert_path_machine_key(const BackendOptions& o) {
   return expert_path_machine_id_from_string(path_machine_v3(o));
 }
 
-ExpertChoice expert_choice_of(const BackendOptions& o) {
-  ExpertChoice c;
-  const auto path = ExpertPath(std::clamp(o.expert_path, 0, 3));
-  c.path = path != ExpertPath::automatic ? path : o.expert_direct ? (o.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
-                                                                  : ExpertPath::cpu;
-  c.rounds = o.kernels.moe_nvfp4_rounds;
-  c.cpu_gpu_order = o.expert_cpu_gpu_order;
-  c.exact_situ = o.kernels.moe_situ == kSituExact;
-  return c;
-}
-
-void apply_expert_choice(const ExpertChoice& c, BackendOptions* o) {
-  o->expert_path = int(c.path);
-  o->kernels.moe_nvfp4_rounds = std::clamp(c.rounds, 0, 2);
-  o->expert_cpu_gpu_order = c.cpu_gpu_order;
-  o->kernels.moe_situ = c.exact_situ ? kSituExact : kSituFast;
-  o->nvfp4_rounds_given = o->moe_situ_given = o->expert_cpu_order_given = true;  // pinned, as its options pin it
-}
-
 static_assert(kNvfp4RoundsMma == 0 && kNvfp4RoundsQ8 == 2, "nvfp4_decode_for's rounds (expert_path.cpp)");
 
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why) {

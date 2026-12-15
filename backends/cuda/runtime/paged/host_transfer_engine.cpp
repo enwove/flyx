@@ -79,8 +79,6 @@ void HostTransferEngine::set_async_concurrency_limit(size_t limit) noexcept {
   pool_cv_.notify_all();
 }
 
-size_t HostTransferEngine::async_concurrency_limit() const noexcept { return async_concurrency_limit_; }
-
 void HostTransferEngine::worker_loop() {
   for (;;) {
     WorkItem item;
@@ -473,22 +471,6 @@ uint8_t* HostTransferEngine::acquire_d2h_cached_bounce(size_t want_bytes, size_t
   return d2h_cached_bounce_;
 }
 
-uint8_t* HostTransferEngine::acquire_exact_cached_bounce(size_t exact_bytes) {
-  if (exact_bytes == 0) return nullptr;
-  if (d2h_cached_bounce_ && d2h_cached_bounce_bytes_ == exact_bytes) return d2h_cached_bounce_;
-  if (d2h_cached_bounce_) {
-    const size_t old = d2h_cached_bounce_bytes_;
-    (void)cudaFreeHost(d2h_cached_bounce_);
-    d2h_cached_bounce_ = nullptr;
-    d2h_cached_bounce_bytes_ = 0;
-    account_pinned(-int64_t(old));
-  }
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), exact_bytes, cudaHostAllocDefault));
-  d2h_cached_bounce_bytes_ = exact_bytes;
-  account_pinned(int64_t(exact_bytes));
-  return d2h_cached_bounce_;
-}
-
 uint8_t* HostTransferEngine::ensure_wb_bounce_slot(size_t slot, size_t need_bytes) {
   if (need_bytes == 0) return nullptr;
   if (slot >= wb_bounce_slots_.size()) {
@@ -556,7 +538,6 @@ void HostTransferEngine::d2h_ring_worker_loop() {
       if (!d2h_ring_err_) d2h_ring_err_ = ep;
       d2h_ring_pending_jobs_.clear();
       d2h_ring_outstanding_ = 0;
-      d2h_ring_outstanding_atomic_.store(0, std::memory_order_release);
       err_cb = d2h_ring_on_error_;
     }
     d2h_ring_done_cv_.notify_all();
@@ -609,7 +590,6 @@ void HostTransferEngine::d2h_ring_worker_loop() {
     {
       std::lock_guard<std::mutex> lk(d2h_ring_mu_);
       if (d2h_ring_outstanding_ > 0) --d2h_ring_outstanding_;
-      d2h_ring_outstanding_atomic_.store(d2h_ring_outstanding_, std::memory_order_release);
       if (d2h_ring_outstanding_ == 0) d2h_ring_done_cv_.notify_all();
     }
   };
@@ -777,7 +757,6 @@ void HostTransferEngine::d2h_ring_worker_loop() {
         if (!d2h_ring_err_) d2h_ring_err_ = ep;
         d2h_ring_pending_jobs_.clear();
         d2h_ring_outstanding_ = 0;
-        d2h_ring_outstanding_atomic_.store(0, std::memory_order_release);
         err_cb = d2h_ring_on_error_;
       }
       d2h_ring_done_cv_.notify_all();
@@ -816,7 +795,6 @@ void HostTransferEngine::submit_pageable_d2h_batch(int device, std::vector<Pagea
     const size_t n_added = jobs.size();
     for (auto& job : jobs) d2h_ring_pending_jobs_.push_back(std::move(job));
     d2h_ring_outstanding_ += n_added;
-    d2h_ring_outstanding_atomic_.store(d2h_ring_outstanding_, std::memory_order_release);
   }
   d2h_ring_cv_.notify_one();
 }
@@ -848,7 +826,6 @@ void HostTransferEngine::release_d2h_ring() noexcept {
   d2h_ring_stop_ = false;
   d2h_ring_pending_jobs_.clear();
   d2h_ring_outstanding_ = 0;
-  d2h_ring_outstanding_atomic_.store(0, std::memory_order_release);
   d2h_ring_err_ = nullptr;
   d2h_ring_on_error_ = nullptr;
   if (d2h_ring_stream_) {

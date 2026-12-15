@@ -170,11 +170,6 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source = nullp
 // Stable machine identity key for plan calibrations (needs the device; 0 if device properties cannot be queried).
 uint64_t expert_path_machine_key(const BackendOptions& o);
 
-// o's choice, and o set to c (expert_path, moe_nvfp4_rounds, expert_cpu_order, moe_situ): the same as the options
-// expert_choice_options(c) give (expert_path_rates.cpp).
-ExpertChoice expert_choice_of(const BackendOptions& o);
-void apply_expert_choice(const ExpertChoice& c, BackendOptions* o);
-
 // o's NVFP4 decode options where left to auto (nvfp4_decode_for over nvfp4_expert_file(d)); the given ones as they
 // are.  Before resolve_expert_path, whose auto reads the CPU-side rates of the order and rounds this gives.  why: what
 // auto chose, for the verbose report ("" where nothing was left to auto).

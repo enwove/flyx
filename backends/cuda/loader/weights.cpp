@@ -511,26 +511,6 @@ void WeightLoader::parallel_rows(size_t n, const std::function<void(size_t, size
   pool_->run(n, fn);
 }
 
-void WeightLoader::select_resident_cache(bool resident) {
-  if (using_resident_cache_ == resident) return;
-  // A host image releases the device allocations it used during binding.
-  // Resident images may share their allocations with other resident images.
-  std::swap(dense_, saved_dense_);
-  using_resident_cache_ = resident;
-}
-
-void WeightLoader::finish_stream_block(bool private_vectors) {
-  if (staging_) CK(cudaStreamSynchronize(staging_->st));
-  // The next block gets private planes. Their immutable copies in host RAM may use the same device slot.
-  dense_.lins.clear();
-  dense_.mats.clear();
-  dense_.packs.clear();
-  if (private_vectors) {
-    dense_.vecs.clear();
-    dense_.round_weights.clear();
-  }
-}
-
 void WeightLoader::clear_dense_cache() {
   dense_.lins.clear();
   dense_.mats.clear();
@@ -615,11 +595,6 @@ void WeightLoader::trim_read() {
     for (const flyx_tensor_view* v : {fw.t, fw.scale, fw.scale2})
       if (v && v->data) trimmer_.trim(v->data, size_t(v->nbytes));
   }
-  read_.clear();
-}
-
-void WeightLoader::forget_read() {
-  for (const int w : read_) noted_[size_t(w)] = false;
   read_.clear();
 }
 
