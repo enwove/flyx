@@ -470,17 +470,8 @@ class Engine {
   int prefill_align() const { return prefill_align_; }
   // Rows per prefill pass: the option, as a multiple of prefill_align().
   int prefill_chunk() const { return prefill_chunk_; }
-  int unmerged_chunk() const { return unmerged_chunk_; }
-  // Bench --prompts per-request forced width (GenerateRequest::prefill_chunk_override): the single forced-width
-  // path shared with --prefill-chunk.  0: none (the load's width).  While set, plan_widths() is just this width
-  // and set_pass_rows lowers the prefill. Bench restores the original width after each sequential request.
-  int per_request_forced_rows() const { return per_request_forced_rows_.load(std::memory_order_acquire); }
-  // Applies a per-request forced width through the same lowering as --prefill-chunk (set_pass_rows).  False with
-  // *err where the backend refuses the width; the flag is still set so plan_widths() stays forced (the caller
-  // restores).  Only while sole generation (bench); concurrent use is refused.
+  // Bench applies a width to a single sequential request. Restore the previous width even if lowering fails.
   bool apply_per_request_prefill_chunk(int rows, std::string* err);
-  // Restores the load's width after a per-request override, through the same lowering.  False with *err where the
-  // backend refuses; the flag is cleared regardless so the next request is not forced.
   bool restore_prefill_chunk(int saved_rows, std::string* err);
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
@@ -844,7 +835,6 @@ class Engine {
   mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
   mutable int cached_prefill_launch_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
-  mutable std::atomic<int> per_request_forced_rows_{0};  // bench per-request forced width (0: none), see above
   bool has_full_width_sample_ = true;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
   plan::Plans plans_;

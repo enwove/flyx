@@ -89,16 +89,12 @@ bool Engine::set_pass_rows(int rows, std::string* err) {
 }
 
 bool Engine::apply_per_request_prefill_chunk(int rows, std::string* err) {
-  if (rows <= 0 || rows > INT_MAX) {
+  if (rows <= 0) {
     if (err) *err = "prefill_chunk_override must be in 1..INT_MAX";
     return false;
   }
-  if (plan::user_prefill_width_refused(api_, bm_, opt_.backend_options, rows,
-                                       /*allow_layered=*/true, err))
+  if (plan::user_prefill_width_refused(api_, bm_, opt_.backend_options, rows, /*allow_layered=*/true, err))
     return false;
-  per_request_forced_rows_.store(rows, std::memory_order_release);
-  // The default planner: the same lowering --prefill-chunk uses at load (set_pass_rows -> plan::lower_prefill);
-  // plan_boundary's plan_widths() is now just this width, so its plan_move (if any) keeps it through the same path.
   std::string why;
   if (!set_pass_rows(rows, &why)) {
     if (err) *err = why.empty() ? "prefill passes of " + std::to_string(rows) + " rows: refused" : why;
@@ -108,9 +104,6 @@ bool Engine::apply_per_request_prefill_chunk(int rows, std::string* err) {
 }
 
 bool Engine::restore_prefill_chunk(int saved_rows, std::string* err) {
-  per_request_forced_rows_.store(0, std::memory_order_release);
-  // Under the new planner nothing is lowered at apply, so the width is the load's and this is a no-op; where
-  // plan_boundary's own move did leave another width, it goes back the same way.
   if (saved_rows <= 0 || saved_rows == prefill_chunk_) return true;
   std::string why;
   if (!set_pass_rows(saved_rows, &why)) {

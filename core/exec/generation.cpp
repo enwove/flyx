@@ -4,9 +4,9 @@
 
 #include <algorithm>
 #include <cassert>
-#include <climits>
 #include <cmath>
 #include <random>
+#include <utility>
 
 #include "core/exec/fused_batch_launch.h"
 #include "core/exec/unified_session_capacity.h"
@@ -126,14 +126,11 @@ bool Generation::fail(std::string msg, bool reset) {
 }
 
 void Generation::restore_forced_width() {
-  if (!applied_forced_width_) return;
-  applied_forced_width_ = false;
+  const int rows = std::exchange(saved_prefill_chunk_, 0);
+  if (!rows) return;
   std::string err;
-  // Back through the same lowering (set_pass_rows -> plan::lower_prefill); a failure is logged and the engine stays
-  // at the forced width, so the next request re-forces or reports rather than silently running wide.
-  if (!e_->restore_prefill_chunk(saved_prefill_chunk_, &err))
-    log::warn("flyx: restoring prefill passes of %d rows after a per-request override: %s", saved_prefill_chunk_,
-              err.c_str());
+  if (!e_->restore_prefill_chunk(rows, &err))
+    log::warn("flyx: restoring prefill passes of %d rows after a per-request override: %s", rows, err.c_str());
 }
 
 bool Generation::cancelled() const {
@@ -174,21 +171,11 @@ bool Generation::start() {
   // chooses, is never the budget's to refuse.
   if (req_.thinking_budget == 0) return fail(kZeroThinkingBudget, false);
   if (s_->capacity() < request_capacity(*e_, req_)) return fail("request exceeds the allocated sequence capacity", false);
-  // Bench per-request forced width: the single forced-width path shared with --prefill-chunk
-  // (Engine::apply_per_request_prefill_chunk -> set_pass_rows -> plan::lower_prefill).  Applied before fresh
-  // passes and the plan boundary so both see the forced width; restored in finish_up/fail/destructor.
-  if (req_.prefill_chunk_override > 0) {
-    if (req_.prefill_chunk_override < 1 || req_.prefill_chunk_override > INT_MAX)
-      return fail("prefill_chunk_override must be in 1..INT_MAX", false);
+  const int rows = req_.prefill_chunk_override;
+  if (rows > 0 && rows != e_->prefill_chunk()) {
+    // A failed lowering can already have changed the workspace. Save the width before trying it.
     saved_prefill_chunk_ = e_->prefill_chunk();
-    // The new planner holds the width at its pick even where it equals the load's (it may price others); the default
-    // planner has nothing to lower at the load's own width.  The flag is set before the apply: a refused lowering
-    // leaves the engine's forced width set, and fail() restores it.
-    if (req_.prefill_chunk_override != saved_prefill_chunk_) {
-      std::string err2;
-      applied_forced_width_ = true;
-      if (!e_->apply_per_request_prefill_chunk(req_.prefill_chunk_override, &err2)) return fail(err2, false);
-    }
+    if (!e_->apply_per_request_prefill_chunk(rows, &why)) return fail(why, false);
   }
 
   auto finite = [](float v, float fallback = 0.f) { return std::isfinite(v) ? v : fallback; };

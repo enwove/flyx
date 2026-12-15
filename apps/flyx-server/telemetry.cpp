@@ -75,8 +75,6 @@ uint64_t process_ram(uint64_t rss, uint64_t mapped, uint64_t locked) {
   return locked + (rss > other_locked ? rss - other_locked : 0);
 }
 
-// The engine's per-request plans (Engine::plan_boundary): whether they move, why not, the plan epoch and its recent
-// changes, oldest first; null without a model.
 // The served model's per-request plans, copied under the scheduler's engine lock (a keep-alive unload or a reload
 // replaces the engine on the scheduler thread); null while none is loaded.
 ojson plan_json(const Scheduler* sched) {

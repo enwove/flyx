@@ -48,10 +48,7 @@ struct Request {
   // it, the request's fault, where the format has no thinking markers this build reads (ChatTemplate::thinking_markers
   // false).
   bool thinking_required = false;
-  // Bench --prompts per-request controls (apps/flyx-cli/main.cpp prompt_set_request): 0 = the load's width,
-  // else this request's forced prefill pass width (1..INT_MAX, validated at the CLI).  Goes through the same
-  // forced-width path as --prefill-chunk (Engine::set_pass_rows / plan_widths), never a second mechanism; the
-  // engine restores the load's width after the request so no state leaks to the next one.
+  // Bench override for this request only. Zero keeps the load's prefill width.
   int prefill_chunk_override = 0;
   bool uniform_decode_experts = false;
   // Bench --prompts per-request prefix reuse (default true): false prefills from token 0, skipping prefix-cache

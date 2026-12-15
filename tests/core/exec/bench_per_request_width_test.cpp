@@ -5,7 +5,6 @@
 // GenerateRequest defaults and prepare_request plumbing are checked (omitted -> defaults).
 //
 //   bench_per_request_width_test MODEL.flyx   (the tiny model, cpu_ref backend)
-#include <climits>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -66,20 +65,17 @@ void check_single_forced_width_path(Engine& e) {
   std::string err;
   const int load_chunk = e.prefill_chunk();
   check(load_chunk > 0, "the load has a prefill width");
-  check(e.per_request_forced_rows() == 0, "no per-request force before any override");
   // Apply an override through the same lowering --prefill-chunk uses at load (set_pass_rows -> lower_prefill).
   const int forced = load_chunk >= 64 ? 32 : 64;  // a width different from the load's, small for the tiny model
   {
     std::string why;
     check(e.apply_per_request_prefill_chunk(forced, &why), "apply per-request forced width " + why);
-    check(e.per_request_forced_rows() == forced, "forced flag holds the override");
     check(e.prefill_chunk() == forced, "engine width is the forced width (same lowering as --prefill-chunk)");
   }
   // Restore through the same lowering; nothing leaks to the next request.
   {
     std::string why;
     check(e.restore_prefill_chunk(load_chunk, &why), "restore the load width " + why);
-    check(e.per_request_forced_rows() == 0, "forced flag cleared after restore");
     check(e.prefill_chunk() == load_chunk, "engine width back at the load's");
   }
   // Widening may join whole base chunks but must preserve a short tail, including one made by a checkpoint.
@@ -93,31 +89,37 @@ void check_single_forced_width_path(Engine& e) {
     check(e.prefill_end(0, 192, 192, 180) == 128, "a pass limit cannot split a base chunk");
     check(e.restore_prefill_chunk(load_chunk, &err), "restore after widening " + err);
   }
-  // Generation with an override runs and restores: same tokens as the load width, engine back after.
+  GenerateRequest gen;
+  gen.prompt = {1, 5, 6, 7};
+  gen.max_new_tokens = 4;
+  gen.ignore_eos = true;
+  gen.prefill_chunk_override = forced;
+  {
+    Session s(&e);
+    check(s.init(&err), "a session for an interrupted generation " + err);
+    {
+      Generation interrupted(&s, gen, {});
+      interrupted.advance(true);
+      check(!interrupted.done() && e.prefill_chunk() == forced, "the override applies before the first pass");
+    }
+    check(e.prefill_chunk() == load_chunk, "destruction restores the width before another request");
+  }
   {
     Session s(&e);
     check(s.init(&err), "a session for a forced generation " + err);
-    GenerateRequest gen;
-    gen.prompt = {1, 5, 6, 7};
-    gen.max_new_tokens = 4;
-    gen.ignore_eos = true;
-    gen.prefill_chunk_override = forced;
     GenerateResult res;
     check(run_request(e, s, gen, &res, &err) == 0, "a forced-width generation runs " + err);
-    check(e.per_request_forced_rows() == 0, "forced flag cleared after the generation");
+    check(res.plan.rows == forced, "the generation took the requested width");
     check(e.prefill_chunk() == load_chunk, "engine width restored after the generation (no leak to next)");
   }
   // A second generation without an override runs at the load width (no stale override).
   {
     Session s(&e);
     check(s.init(&err), "a session for the next generation " + err);
-    GenerateRequest gen;
-    gen.prompt = {1, 5, 6, 7};
-    gen.max_new_tokens = 4;
-    gen.ignore_eos = true;
+    gen.prefill_chunk_override = 0;
     GenerateResult res;
     check(run_request(e, s, gen, &res, &err) == 0, "the next generation runs at the load width " + err);
-    check(e.prefill_chunk() == load_chunk, "still at the load width after an unforced generation");
+    check(res.plan.rows == load_chunk && e.prefill_chunk() == load_chunk, "the next generation uses the load width");
   }
 }
 
@@ -188,7 +190,7 @@ int main(int argc, char** argv) {
   {
     std::string why;
     check(!e.apply_per_request_prefill_chunk(0, &why), "prefill_chunk 0 refused");
-    check(e.per_request_forced_rows() == 0, "refused override leaves no forced flag");
+    check(e.prefill_chunk() == 64, "refused override leaves the load width unchanged");
   }
   return flyx::test::finish("bench_per_request_width_test");
 }
