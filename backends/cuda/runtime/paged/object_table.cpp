@@ -1652,55 +1652,10 @@ void ObjectTable::prewarm_transient_pinned_scratch(size_t target_bytes, VmmStats
   free_host_span(HostTier::pinned, s);
 }
 
-void ObjectTable::force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats) {
-  const auto& api = vmm::driver();
-  const size_t gran = device_pool_.granule();
-  size_t g = first_g;
-  while (g < end_g && g < rec.device_granules.size()) {
-    if (!rec.device_granules[g]) {
-      ++g;
-      continue;
-    }
-    const size_t run_start = g;
-    while (g < end_g && g < rec.device_granules.size() && rec.device_granules[g]) ++g;
-    const size_t run_granules = g - run_start;
-    const auto t0 = vmm::Clock::now();
-    vmm::check(api.unmap(rec.device_va + run_start * gran, run_granules * gran), "unmapping device pages");
-    if (stats) {
-      stats->unmap_calls += 1;
-      stats->unmap_granules += run_granules;
-      stats->unmap_ms += vmm::elapsed_ms(t0);
-    }
-    std::vector<uint64_t> run_ret;
-    run_ret.reserve(run_granules);
-    for (size_t s = run_start; s < g; ++s) {
-      run_ret.push_back(rec.device_granules[s]);
-      rec.device_granules[s] = 0;
-      rec.device_refs[s] = 0;
-    }
-    rec.mapped_bytes -= run_granules * gran;
-    // Return this run's handles now: if a later run's unmap throws, earlier runs are already back in the pool.
-    device_pool_.give_back(run_ret);
-  }
-}
-
-void ObjectTable::acquire_device_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
-  auto& rec = get(id);
-  if (bytes == 0) return;
-  check_range(rec, offset, bytes, "acquire_device_range");
-  if (rec.map_mode == DeviceMapMode::whole_prefix) {
-    throw std::logic_error("paged ObjectTable::acquire_device_range: object '" + rec.name +
-                           "' is mapped as a whole prefix (map_device); interval acquires may not mix with it");
-  }
-  if (rec.is_pool_resident()) {
-    throw std::logic_error("paged ObjectTable::acquire_device_range: object '" + rec.name +
-                           "' is bound in the shared phase pool; cannot mix fixed-VA mapping with pool residency");
-  }
-
-  const size_t gran = device_pool_.granule();
-  const size_t first_g = offset / gran;
-  const size_t end_g = (offset + bytes + gran - 1) / gran;
-
+namespace {
+// The caller enforces the mapping mode. Only newly mapped pages participate in rollback.
+void acquire_device_granules(PagePool& pool, ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats) {
+  const size_t gran = pool.granule();
   size_t need_granules = 0;
   for (size_t g = first_g; g < end_g; ++g) {
     if (!rec.device_granules[g]) ++need_granules;
@@ -1708,11 +1663,11 @@ void ObjectTable::acquire_device_range(int id, size_t offset, size_t bytes, VmmS
 
   if (need_granules > 0) {
     std::vector<uint64_t> fresh;
-    device_pool_.acquire_granules(need_granules, &fresh, stats);
     const auto& api = vmm::driver();
-    const int dev = device_pool_.device();
+    const int dev = pool.device();
     std::vector<size_t> mapped_slots;
     mapped_slots.reserve(need_granules);
+    pool.acquire_granules(need_granules, &fresh, stats);
     try {
       size_t f_idx = 0;
       size_t g = first_g;
@@ -1749,7 +1704,7 @@ void ObjectTable::acquire_device_range(int id, size_t offset, size_t bytes, VmmS
         api.unmap(rec.device_va + slot * gran, gran);
         rec.device_granules[slot] = 0;
       }
-      device_pool_.give_back(fresh);
+      pool.give_back(fresh);
       throw;
     }
     rec.mapped_bytes += need_granules * gran;
@@ -1758,6 +1713,59 @@ void ObjectTable::acquire_device_range(int id, size_t offset, size_t bytes, VmmS
   for (size_t g = first_g; g < end_g; ++g) {
     rec.device_refs[g] += 1;
   }
+}
+
+void unmap_device_run(PagePool& pool, ObjectRecord& rec, size_t first, size_t end, VmmStats* stats) {
+  const size_t gran = pool.granule(), count = end - first;
+  std::vector<uint64_t> handles(rec.device_granules.begin() + first, rec.device_granules.begin() + end);
+  const auto t0 = vmm::Clock::now();
+  vmm::check(vmm::driver().unmap(rec.device_va + first * gran, count * gran), "unmapping device pages");
+  if (stats) {
+    stats->unmap_calls += 1;
+    stats->unmap_granules += count;
+    stats->unmap_ms += vmm::elapsed_ms(t0);
+  }
+  for (size_t g = first; g < end; ++g) {
+    rec.device_granules[g] = 0;
+    rec.device_refs[g] = 0;
+  }
+  rec.mapped_bytes -= count * gran;
+  // Return this run now so a later failed unmap cannot strand its handles.
+  pool.give_back(handles);
+}
+}  // namespace
+
+void ObjectTable::force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats) {
+  size_t g = first_g;
+  while (g < end_g && g < rec.device_granules.size()) {
+    if (!rec.device_granules[g]) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    while (g < end_g && g < rec.device_granules.size() && rec.device_granules[g]) ++g;
+    unmap_device_run(device_pool_, rec, run_start, g, stats);
+  }
+}
+
+void ObjectTable::acquire_device_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
+  auto& rec = get(id);
+  if (bytes == 0) return;
+  check_range(rec, offset, bytes, "acquire_device_range");
+  if (rec.map_mode == DeviceMapMode::whole_prefix) {
+    throw std::logic_error("paged ObjectTable::acquire_device_range: object '" + rec.name +
+                           "' is mapped as a whole prefix (map_device); interval acquires may not mix with it");
+  }
+  if (rec.is_pool_resident()) {
+    throw std::logic_error("paged ObjectTable::acquire_device_range: object '" + rec.name +
+                           "' is bound in the shared phase pool; cannot mix fixed-VA mapping with pool residency");
+  }
+
+  const size_t gran = device_pool_.granule();
+  const size_t first_g = offset / gran;
+  const size_t end_g = (offset + bytes + gran - 1) / gran;
+
+  acquire_device_granules(device_pool_, rec, first_g, end_g, stats);
   rec.map_mode = DeviceMapMode::interval;
 }
 
@@ -1778,8 +1786,6 @@ void ObjectTable::release_device_range(int id, size_t offset, size_t bytes, VmmS
     }
   }
 
-  const auto& api = vmm::driver();
-
   size_t g = first_g;
   while (g < end_g) {
     if (rec.device_refs[g] > 1) {
@@ -1792,25 +1798,7 @@ void ObjectTable::release_device_range(int id, size_t offset, size_t bytes, VmmS
     while (g < end_g && rec.device_refs[g] == 1) {
       ++g;
     }
-    const size_t run_granules = g - run_start;
-    const auto t0 = vmm::Clock::now();
-    vmm::check(api.unmap(rec.device_va + run_start * gran, run_granules * gran), "unmapping device pages");
-    if (stats) {
-      stats->unmap_calls += 1;
-      stats->unmap_granules += run_granules;
-      stats->unmap_ms += vmm::elapsed_ms(t0);
-    }
-    std::vector<uint64_t> run_ret;
-    run_ret.reserve(run_granules);
-    for (size_t s = run_start; s < g; ++s) {
-      run_ret.push_back(rec.device_granules[s]);
-      rec.device_granules[s] = 0;
-      rec.device_refs[s] = 0;
-    }
-    rec.mapped_bytes -= run_granules * gran;
-    // Return this run's handles now: if a later run's unmap throws, earlier runs are already back in the pool
-    // instead of stranded as lent-but-unmapped.
-    device_pool_.give_back(run_ret);
+    unmap_device_run(device_pool_, rec, run_start, g, stats);
   }
 
   if (rec.mapped_bytes == 0) rec.map_mode = DeviceMapMode::none;
@@ -1852,47 +1840,8 @@ void ObjectTable::map_device(int id, size_t target_bytes, VmmStats* stats) {
   }
 
   if (target_g > cur_g) {
-    // Delta grow: map strictly [cur_g, target_g) with whole-prefix refcounts (1 per granule); retained prefix
-    // [0, cur_g) is untouched. (Not via acquire_device_range, which would flip the object to interval mode.)
-    const size_t need = target_g - cur_g;
-    std::vector<uint64_t> fresh;
-    device_pool_.acquire_granules(need, &fresh, stats);
-    const auto& api = vmm::driver();
-    const int dev = device_pool_.device();
-    std::vector<size_t> mapped_slots;
-    mapped_slots.reserve(need);
-    try {
-      size_t f_idx = 0;
-      for (size_t g = cur_g; g < target_g; ++g) {
-        const uint64_t h = fresh[f_idx++];
-        const auto t0 = vmm::Clock::now();
-        vmm::check(api.map(rec.device_va + g * gran, gran, 0, h, 0), "mapping device pages");
-        if (stats) {
-          stats->map_calls += 1;
-          stats->map_granules += 1;
-          stats->map_ms += vmm::elapsed_ms(t0);
-        }
-        rec.device_granules[g] = h;
-        rec.device_refs[g] = 1;
-        mapped_slots.push_back(g);
-      }
-      const auto t0 = vmm::Clock::now();
-      vmm::access(rec.device_va + cur_g * gran, need * gran, dev, /*cpu=*/false);
-      if (stats) {
-        stats->access_calls += 1;
-        stats->access_granules += need;
-        stats->access_ms += vmm::elapsed_ms(t0);
-      }
-    } catch (...) {
-      for (size_t slot : mapped_slots) {
-        api.unmap(rec.device_va + slot * gran, gran);
-        rec.device_granules[slot] = 0;
-        rec.device_refs[slot] = 0;
-      }
-      device_pool_.give_back(fresh);
-      throw;
-    }
-    rec.mapped_bytes += need * gran;
+    // Grow only the missing suffix. Its references start at one, and the retained prefix is untouched.
+    acquire_device_granules(device_pool_, rec, cur_g, target_g, stats);
     rec.map_mode = DeviceMapMode::whole_prefix;
     return;
   }
