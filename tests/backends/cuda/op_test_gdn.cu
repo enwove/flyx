@@ -3941,6 +3941,86 @@ void test_hc_prefill_tma_mix() {
                         static_cast<void*>(d_proj_b), static_cast<void*>(d_x)})
           CK(cudaFree(p));
       }
+
+  // Targeted edge cases: streams=1/3, even non-64-multiple H=66 (mixed fast/slow tiles), odd H=65, odd half_kt=3
+  // (rank=768, runs=1..3 covering 512-thread and 256-thread variants), and 4-byte-aligned (non-8-byte) pointers on a
+  // full 64x64 interior tile.
+  struct EdgeCase {
+    int streams, H, rank;
+    float norm_off;
+    bool unaligned_ptrs;
+  };
+  const EdgeCase edges[] = {
+      {1, 66, 256, 0.f, false},
+      {3, 65, 256, 1.f, false},
+      {3, 65, 768, 0.f, false},
+      {2, 128, 256, 0.f, true},
+  };
+  for (const EdgeCase& ec : edges) {
+    seed("hc prefill tma mix edge", ec.streams, ec.H, ec.rank);
+    const int W = ec.streams * ec.H, windows = ec.rank / 256;
+    const int max_r = ec.unaligned_ptrs ? 64 : 65;
+    const size_t sc_bytes = scratch_bytes(max_r, std::max(W, ec.rank), true);
+    auto* sc_mem = dev<uint8_t>(sc_bytes);
+    const Scratch sc = scratch_in(sc_mem, sc_bytes, max_r, std::max(W, ec.rank), true);
+    Launch L = TL;
+    L.scratch = &sc;
+    const Vec wide0 = randv(size_t(max_r) * W), nw = randv(W, 0.2), act = randv(size_t(max_r) * ec.rank);
+    Vec up_w = randv(size_t(W) * ec.rank, 0.1);
+    round_bf16(up_w);
+    bf16* d_upb = up_bf16(up_w);
+    auto* d_pay = dev<uint8_t>(size_t(W) * ec.rank);
+    auto* d_usc = dev<uint16_t>(size_t(W) * (ec.rank / 32));
+    quantize_q8_0(d_upb, W, ec.rank, d_pay, d_usc, 0);
+    const std::vector<float> wide0_f = as_f32(wide0), nw_f = as_f32(nw);
+    const size_t pad = ec.unaligned_ptrs ? 1 : 0;
+    auto* d_wide_raw = dev<float>(wide0.size() + pad);
+    auto* d_norm_raw = dev<float>(wide0.size() + pad);
+    auto* d_nw_raw = dev<float>(nw.size() + pad);
+    auto* d_x_raw = dev<float>(size_t(max_r) * ec.H + pad);
+    float* d_wide = d_wide_raw + pad;
+    float* d_norm = d_norm_raw + pad;
+    float* d_nw = d_nw_raw + pad;
+    float* d_x = d_x_raw + pad;
+    float* d_act = up(act);
+    auto* d_inv = dev<float>(size_t(max_r) * ec.streams);
+    auto* d_proj = dev<float>(size_t(max_r) * W);
+    CK(cudaMemcpy(d_nw, nw_f.data(), nw_f.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const std::vector<int> row_list = ec.unaligned_ptrs ? std::vector<int>{64} : std::vector<int>{17, 65};
+    for (int runs = 1; runs <= windows; ++runs) {
+      bool takes = true, by_norm = true, by_inv = true;
+      for (int rows : row_list) {
+        CK(cudaMemcpy(d_wide, wide0_f.data(), wide0_f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        hc_scatter_rmsnorm(nullptr, nullptr, d_wide, nullptr, d_nw, ec.norm_off, float(eps), d_norm, rows, ec.streams,
+                           ec.H, L, false, false, d_inv);
+        blocks_stage(d_act, ec.rank, ec.rank, rows, L, true);
+        takes = gemm_q8_0_tma(sc.q8, sc.q8_scale, d_pay, d_usc, W, ec.rank, d_proj, W, rows, false, runs, 0) && takes;
+        hc_rows(FLYX_HC_MIX, d_x, d_wide, d_norm, nullptr, d_proj, rows, ec.streams, ec.H, 0);
+        const std::vector<float> want = raw(d_x, size_t(rows) * ec.H);
+
+        CK(cudaMemset(d_x, 0xFF, size_t(rows) * ec.H * sizeof(float)));
+        takes = gemm_q8_0_tma_hc_mix(sc.q8, sc.q8_scale, d_pay, d_usc, d_wide, d_nw, ec.norm_off, nullptr, d_norm, d_x,
+                                     rows, ec.streams, ec.H, ec.rank, runs, 0) &&
+                takes;
+        by_norm = by_norm && same(raw(d_x, size_t(rows) * ec.H), want, size_t(rows) * ec.H);
+
+        CK(cudaMemset(d_x, 0xFF, size_t(rows) * ec.H * sizeof(float)));
+        takes = gemm_q8_0_tma_hc_mix(sc.q8, sc.q8_scale, d_pay, d_usc, d_wide, d_nw, ec.norm_off, d_inv, nullptr, d_x,
+                                     rows, ec.streams, ec.H, ec.rank, runs, 0) &&
+                takes;
+        by_inv = by_inv && same(raw(d_x, size_t(rows) * ec.H), want, size_t(rows) * ec.H);
+      }
+      const std::string tag = "hc prefill edge C=" + std::to_string(ec.streams) + " H=" + std::to_string(ec.H) +
+                              " rank=" + std::to_string(ec.rank) + " runs=" + std::to_string(runs) +
+                              (ec.unaligned_ptrs ? " 4B-aligned" : "");
+      check_flag(takes && by_norm && by_inv, tag + " fused (hc_norm & inv_rms) == unfused, bit for bit");
+    }
+    for (void* p : {static_cast<void*>(sc_mem), static_cast<void*>(d_upb), static_cast<void*>(d_pay),
+                    static_cast<void*>(d_usc), static_cast<void*>(d_wide_raw), static_cast<void*>(d_norm_raw),
+                    static_cast<void*>(d_nw_raw), static_cast<void*>(d_x_raw), static_cast<void*>(d_act),
+                    static_cast<void*>(d_inv), static_cast<void*>(d_proj)})
+      CK(cudaFree(p));
+  }
 }
 
 }  // namespace flyx::optest
