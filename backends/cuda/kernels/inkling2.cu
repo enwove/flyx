@@ -2132,6 +2132,116 @@ __device__ __forceinline__ void rel_flash_q8_out(const Out& out, const float (&o
 }
 
 template <int NT>
+__device__ __forceinline__ float rel_flash_rescale(int half, float mx, float (&o)[NT][4], float (&m)[2],
+                                                    float (&l)[2]) {
+  const float mnew = fmaxf(m[half], mx);
+  if (mnew > m[half]) {
+    const float alpha = exp2f(m[half] - mnew);
+    m[half] = mnew;
+    l[half] *= alpha;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+      o[n][2 * half] *= alpha;
+      o[n][2 * half + 1] *= alpha;
+    }
+  }
+  return mnew;
+}
+
+template <int ST, int NT>
+__device__ __forceinline__ void rel_flash_softmax(int half, float mx, bool tile_full_causal, float (&s)[ST][4],
+                                                  float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
+  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+  mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+  const float mnew = rel_flash_rescale(half, mx, o, m, l);
+  if (tile_full_causal) {
+#pragma unroll
+    for (int j = 0; j < ST; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        float& v = s[j][2 * half + e];
+        v = exp2f(v - mnew);
+        l[half] += v;
+      }
+  } else {
+#pragma unroll
+    for (int j = 0; j < ST; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        float& v = s[j][2 * half + e];
+        v = v == -INFINITY ? 0.f : exp2f(v - mnew);
+        l[half] += v;
+      }
+  }
+}
+
+// The unmasked HD128 path interleaves the two half-rows after rescaling both.
+template <int ST, int NT>
+__device__ __forceinline__ void rel_flash_plain_softmax(float scale, const float (&sv_half)[2], float (&s)[ST][4],
+                                                        float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
+  constexpr float kLog2e = 1.4426950408889634f;
+  float mx_h[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const float sv = sv_half[half];
+#pragma unroll
+    for (int j = 0; j < ST; ++j)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        float& v = s[j][2 * half + e];
+        v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+        mx_h[half] = fmaxf(mx_h[half], v);
+      }
+    mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 1));
+    mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 2));
+  }
+  float mnew_h[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) mnew_h[half] = rel_flash_rescale(half, mx_h[half], o, m, l);
+#pragma unroll
+  for (int j = 0; j < ST; ++j) {
+#pragma unroll
+    for (int e = 0; e < 2; ++e) {
+      s[j][e] = exp2f(s[j][e] - mnew_h[0]);
+      l[0] += s[j][e];
+      s[j][2 + e] = exp2f(s[j][2 + e] - mnew_h[1]);
+      l[1] += s[j][2 + e];
+    }
+  }
+}
+
+template <int HD, bool FP8, int NT>
+__device__ __forceinline__ void rel_flash_output(const Out& out, const float (&o)[NT][4], const float (&l)[2],
+                                                 int wrow0, int rows, int h, int nh, int g, int t,
+                                                 const float* gate, int ld_gate, int ld_out) {
+  if constexpr (HD % 32 == 0 && FP8) {  // FP8 caches only: the epilogue is about +54 KB of code an instance
+    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
+      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
+      return;
+    }
+  }
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float sum = l[half];
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    const int row = wrow0 + g + 8 * half;
+    if (row >= rows) continue;
+    const float inv = sum > 0.f ? 1.f / sum : 0.f;
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+      for (int e = 0; e < 2; ++e) {
+        const int d = n * 8 + 2 * t + e;
+        float v = o[n][2 * half + e] * inv;
+        if (gate) v *= sigm(gate[size_t(row) * ld_gate + h * HD + d]);
+        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
+      }
+  }
+}
+
+
+template <int NT>
 __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh, int h, int wrow0, int rows, int g,
                                                 int t, float (&o)[NT][4], float (&m)[2], float (&l)[2]) {
 #pragma unroll
@@ -2446,38 +2556,7 @@ __global__ void __launch_bounds__(128 * HG)
             mx = fmaxf(mx, v);
           }
       }
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      const float mnew = fmaxf(m[half], mx);
-      if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
-        }
-      }
-      if (tile_full_causal) {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
-          }
-      } else {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
-          }
-      }
+      rel_flash_softmax(half, mx, tile_full_causal, s, o, m, l);
     }
 
 #pragma unroll
@@ -2498,30 +2577,7 @@ __global__ void __launch_bounds__(128 * HG)
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
-  if constexpr (HD % 32 == 0 && FP8) {  // FP8 caches only: the epilogue is about +54 KB of code an instance
-    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
-      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
-      return;
-    }
-  }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= sigm(gate[size_t(row) * ld_gate + h * HD + d]);
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
 }
 
 // Bank-conflict-free 16-byte chunk swizzle for HD=128 KV tiles (16 chunks/row).
@@ -2759,47 +2815,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
     if (wrow0 >= rows) return;
     float s[ST][4];
     compute_qk_ptr(K_tile, s);
-    float mx_h[2] = {-INFINITY, -INFINITY};
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      const float sv = sv_half[half];
-#pragma unroll
-      for (int j = 0; j < ST; ++j)
-#pragma unroll
-        for (int e = 0; e < 2; ++e) {
-          float& v = s[j][2 * half + e];
-          v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
-          mx_h[half] = fmaxf(mx_h[half], v);
-        }
-      mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 1));
-      mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 2));
-    }
-    float mnew_h[2];
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-      const float mnew = fmaxf(m[half], mx_h[half]);
-      mnew_h[half] = mnew;
-      if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
-        }
-      }
-    }
-#pragma unroll
-    for (int j = 0; j < ST; ++j) {
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        s[j][e] = exp2f(s[j][e] - mnew_h[0]);
-        l[0] += s[j][e];
-        s[j][2 + e] = exp2f(s[j][2 + e] - mnew_h[1]);
-        l[1] += s[j][2 + e];
-      }
-    }
+    rel_flash_plain_softmax(scale, sv_half, s, o, m, l);
     compute_pv_ptr(V_tile, s);
   };
 
@@ -2931,38 +2947,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       float mx = mx_h[half];
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      const float mnew = fmaxf(m[half], mx);
-      if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
-        }
-      }
-      if (tile_full_causal) {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
-          }
-      } else {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
-          }
-      }
+      rel_flash_softmax(half, mx, tile_full_causal, s, o, m, l);
     }
 
     compute_pv_ptr(Vs[buf], s);
@@ -3139,47 +3124,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
               }
             }
 
-            float mx_h[2] = {-INFINITY, -INFINITY};
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              const float sv = sv_half[half];
-#pragma unroll
-              for (int j = 0; j < ST; ++j)
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                  float& v = s[j][2 * half + e];
-                  v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
-                  mx_h[half] = fmaxf(mx_h[half], v);
-                }
-              mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 1));
-              mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 2));
-            }
-            float mnew_h[2];
-#pragma unroll
-            for (int half = 0; half < 2; ++half) {
-              const float mnew = fmaxf(m[half], mx_h[half]);
-              mnew_h[half] = mnew;
-              if (mnew > m[half]) {
-                const float alpha = exp2f(m[half] - mnew);
-                m[half] = mnew;
-                l[half] *= alpha;
-#pragma unroll
-                for (int n = 0; n < NT; ++n) {
-                  o[n][2 * half] *= alpha;
-                  o[n][2 * half + 1] *= alpha;
-                }
-              }
-            }
-#pragma unroll
-            for (int j = 0; j < ST; ++j) {
-#pragma unroll
-              for (int e = 0; e < 2; ++e) {
-                s[j][e] = exp2f(s[j][e] - mnew_h[0]);
-                l[0] += s[j][e];
-                s[j][2 + e] = exp2f(s[j][2 + e] - mnew_h[1]);
-                l[1] += s[j][2 + e];
-              }
-            }
+            rel_flash_plain_softmax(scale, sv_half, s, o, m, l);
 
 #pragma unroll
             for (int kk = 0; kk < KT; kk += 16) {
@@ -3359,30 +3304,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
-  if constexpr (FP8) {
-    if (out.q8) {
-      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
-      return;
-    }
-  }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= sigm(gate[size_t(row) * ld_gate + h * HD + d]);
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
 }
 
 template <int ROW_WARPS = 2>
@@ -3610,38 +3532,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
             mx = fmaxf(mx, v);
           }
       }
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      const float mnew = fmaxf(m[half], mx);
-      if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
-        m[half] = mnew;
-        l[half] *= alpha;
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
-        }
-      }
-      if (tile_full_causal) {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
-          }
-      } else {
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
-          }
-      }
+      rel_flash_softmax(half, mx, tile_full_causal, s, o, m, l);
     }
 
 #pragma unroll
@@ -3774,30 +3665,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
     rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
     return;
   }
-  if constexpr (FP8) {
-    if (out.q8) {  // option attn_out_q8: the output projection's 8-bit rows, as blocks_stage writes them
-      rel_flash_q8_out<NT>(out, o, l, wrow0, rows, h * HD, g, t, gate, ld_gate);
-      return;
-    }
-  }
-#pragma unroll
-  for (int half = 0; half < 2; ++half) {
-    float sum = l[half];
-    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
-    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-    const int row = wrow0 + g + 8 * half;
-    if (row >= rows) continue;
-    const float inv = sum > 0.f ? 1.f / sum : 0.f;
-#pragma unroll
-    for (int n = 0; n < NT; ++n)
-#pragma unroll
-      for (int e = 0; e < 2; ++e) {
-        const int d = n * 8 + 2 * t + e;
-        float v = o[n][2 * half + e] * inv;
-        if (gate) v *= sigm(gate[size_t(row) * ld_gate + h * HD + d]);
-        put(out, size_t(row) * ld_out + h * HD + d, size_t(row) * nh * HD + h * HD + d, v);
-      }
-  }
+  rel_flash_output<HD, FP8>(out, o, l, wrow0, rows, h, nh, g, t, gate, ld_gate, ld_out);
 }
 
 template <int DPL, bool FP8>
