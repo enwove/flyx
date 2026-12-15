@@ -7,6 +7,7 @@
 //   * real Inkling-2-Mini-NVFP4.gguf suite (when argv[2] is passed): 32K ring-2 Mode A & Mode B, 32K sub-8192 floor,
 //     and decode g=1 with scattered hot experts (CPU only).
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -885,6 +886,399 @@ void test_zero_growth_in_place_promotion_and_clobbers() {
   }
 }
 
+// The planner packs promoted (pinned) blocks by the union of their address ranges: it merges touching and
+// overlapping ranges before its first fit.  A replica of that first fit (stream_arena.cpp,
+// lowest_free_aligned_offset) shows the merge never moves a placement, whatever the alignment.
+using Interval = std::pair<uint64_t, uint64_t>;
+
+uint64_t first_fit(std::vector<Interval> occupied, uint64_t size, uint64_t align) {
+  if (size == 0 || occupied.empty()) return 0;
+  std::sort(occupied.begin(), occupied.end());
+  uint64_t candidate = 0;
+  for (const auto& [begin, end] : occupied) {
+    if (candidate + size <= begin) return candidate;
+    if (end > candidate) candidate = (end + align - 1) / align * align;
+  }
+  return candidate;
+}
+
+std::vector<Interval> merge_touching(std::vector<Interval> v) {
+  std::sort(v.begin(), v.end());
+  std::vector<Interval> out;
+  for (const Interval& iv : v) {
+    if (!out.empty() && iv.first <= out.back().second) {
+      out.back().second = std::max(out.back().second, iv.second);
+    } else {
+      out.push_back(iv);
+    }
+  }
+  return out;
+}
+
+void test_merged_touching_intervals_first_fit() {
+  check(first_fit({{0, 100}, {100, 200}}, 64, 256) == 256 && first_fit({{0, 200}}, 64, 256) == 256,
+        "touching [0,100)+[100,200) and merged [0,200) both place a 64 B block at 256");
+  check(first_fit({{0, 100}, {100, 300}}, 64, 256) == 512 && first_fit({{0, 300}}, 64, 256) == 512,
+        "touching [0,100)+[100,300) and merged [0,300) both place a 64 B block at 512");
+  uint64_t state = 0x5EEDull;
+  auto next = [&](uint64_t n) {
+    state = state * 6364136223846793005ull + 1442695040888963407ull;
+    return (state >> 33) % n;
+  };
+  const uint64_t aligns[] = {1, 2, 8, 64, 256, 1024, 4096};
+  int mismatches = 0;
+  for (int trial = 0; trial < 20000; ++trial) {
+    std::vector<Interval> pinned, others;
+    uint64_t cursor = next(2048);
+    const int n_pinned = 1 + int(next(10));
+    for (int i = 0; i < n_pinned; ++i) {
+      // Mostly back-to-back runs (decode slots touch), sometimes overlapping or apart.
+      const uint64_t kind = next(4);
+      const uint64_t begin = kind == 0 ? cursor + next(700) : kind == 1 && cursor > 50 ? cursor - next(50) : cursor;
+      const uint64_t end = begin + 1 + next(900);
+      pinned.push_back({begin, end});
+      cursor = end;
+    }
+    const int n_others = int(next(8));
+    for (int i = 0; i < n_others; ++i) {
+      const uint64_t begin = next(8192);
+      others.push_back({begin, begin + 1 + next(1200)});
+    }
+    const uint64_t size = 1 + next(2000);
+    const uint64_t align = aligns[next(7)];
+    std::vector<Interval> raw = pinned, merged = merge_touching(pinned);
+    raw.insert(raw.end(), others.begin(), others.end());
+    merged.insert(merged.end(), others.begin(), others.end());
+    if (first_fit(raw, size, align) != first_fit(merged, size, align)) ++mismatches;
+  }
+  check(mismatches == 0, "merged pinned ranges place every block where the separate ranges do (20000 random sets)");
+}
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// Lifetimes a plan put at their decode slot (promoted in place): whole pulls at the object's last release.
+int count_at_decode_slot(const ResourceManifest& m, const plan::StreamArenaPlan& ap, const plan::PoolLayout& dec) {
+  std::vector<int> last_release(m.objects.size(), -1);
+  for (const auto& lt : ap.lifetimes) {
+    last_release[size_t(lt.object)] = std::max(last_release[size_t(lt.object)], lt.release_step);
+  }
+  int n = 0;
+  for (const auto& lt : ap.lifetimes) {
+    const plan::PoolSlotLayout* slot = dec.find(lt.object);
+    if (slot != nullptr && lt.from_pull && lt.piece_offset == 0 && lt.bytes == slot->bytes &&
+        lt.release_step == last_release[size_t(lt.object)] && lt.arena_offset == slot->offset) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+// A prefill of a 40-layer x 256-expert MoE (10,240 expert objects, every layer's experts streamed and coalesced, KV
+// written back) whose first step's workspace makes the arena large enough that about 2,800 late-layer experts' decode
+// slots fall inside it: the size of the in-place promotion search on real 10K-expert models.
+struct MoeScaleCase {
+  ResourceManifest m;
+  plan::WalkPlan wp;
+  plan::WalkResult wr;
+  plan::PoolLayout dec;
+};
+
+MoeScaleCase build_moe_scale_case(int steps_per_layer, int edge_steps) {
+  constexpr int kLayers = 40;
+  constexpr int kExperts = 256;
+  constexpr uint64_t KiB = 1024, MiB = 1ull << 20;
+  MoeScaleCase c;
+  ResourceManifest& m = c.m;
+  auto add = [&](std::string name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes, int expert) {
+    ResourceObject o;
+    o.name = std::move(name);
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.bytes = bytes;
+    o.persistent = kind == ObjectKind::kv_exact;
+    if (kind == ObjectKind::expert_group) {
+      o.part = expert;
+      o.expert_first = uint32_t(expert);
+      o.expert_count = 1;
+    }
+    return m.add_object(std::move(o));
+  };
+  const int embed = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0, 8 * MiB, 0);
+  const int head = add("head", ObjectKind::head_weights, OwnerKind::model, 0, 4 * MiB, 0);
+  std::vector<int> dense, kv;
+  std::vector<std::vector<int>> experts(kLayers);
+  for (int l = 0; l < kLayers; ++l) {
+    dense.push_back(add("L" + std::to_string(l) + " dense", ObjectKind::dense_weights, OwnerKind::layer, l,
+                        MiB + uint64_t(l) * 4 * KiB, 0));
+    kv.push_back(add("KV v" + std::to_string(l), ObjectKind::kv_exact, OwnerKind::visit, l, 256 * KiB, 0));
+    for (int e = 0; e < kExperts; ++e) {
+      experts[size_t(l)].push_back(add("L" + std::to_string(l) + " e" + std::to_string(e), ObjectKind::expert_group,
+                                       OwnerKind::layer, l, 48 * KiB, e));
+    }
+  }
+  auto step = [&](StepKind kind, int layer, uint64_t workspace) {
+    ResourceStep s;
+    s.kind = kind;
+    s.name = "s" + std::to_string(m.steps.size());
+    s.visit = layer;
+    s.physical_layer = layer;
+    s.rows = 4096;
+    s.workspace_carry_bytes = workspace;
+    return s;
+  };
+  auto read = [&](int obj) { return interfaces::StepUse{obj, 0, m.objects[size_t(obj)].bytes, Access::read, 0, 0, 0, 0}; };
+  for (int i = 0; i < edge_steps; ++i) {
+    ResourceStep s = step(StepKind::embed, -1, i == 0 ? 140 * MiB : 2 * MiB);
+    s.uses.push_back(read(embed));
+    m.steps.push_back(std::move(s));
+  }
+  for (int l = 0; l < kLayers; ++l) {
+    ResourceStep attn = step(StepKind::layer, l, 2 * MiB);
+    attn.uses.push_back(read(dense[size_t(l)]));
+    attn.uses.push_back({kv[size_t(l)], 0, 256 * KiB, Access::read_write, 256 * KiB, 0, 0, 0});
+    m.steps.push_back(std::move(attn));
+    ResourceStep moe = step(StepKind::layer, l, 3 * MiB);
+    for (int oid : experts[size_t(l)]) moe.uses.push_back(read(oid));
+    m.steps.push_back(std::move(moe));
+    for (int x = 2; x < steps_per_layer; ++x) {
+      ResourceStep extra = step(StepKind::layer, l, MiB);
+      extra.uses.push_back(read(dense[size_t(l)]));
+      m.steps.push_back(std::move(extra));
+    }
+  }
+  for (int i = 0; i < edge_steps; ++i) {
+    ResourceStep s = step(StepKind::head, -1, 2 * MiB);
+    s.uses.push_back(read(head));
+    m.steps.push_back(std::move(s));
+  }
+  c.wp = plan::floor_plan(m);
+  c.wr = plan::walk(m, c.wp);
+  plan::PoolLayoutRequest dreq;
+  for (const ResourceObject& o : m.objects) {
+    if (o.kind != ObjectKind::kv_exact) dreq.objects.push_back(o.id);
+  }
+  c.dec = plan::build_pool_layout(m, dreq);
+  return c;
+}
+
+// The most promotions the arena's bytes allow: candidates in the planner's order (latest first live step first, then
+// lowest slot, then lifetime id), each holding its bytes from its release through the last step, until some step
+// holds more than the arena.  No packing promotes more.
+int promotion_volume_limit(const MoeScaleCase& c, const plan::StreamArenaPlan& base, uint64_t align) {
+  const int n_steps = int(c.wr.steps.size());
+  std::vector<uint64_t> live(size_t(n_steps), 0);
+  std::vector<int> last_release(c.m.objects.size(), -1);
+  for (const auto& lt : base.lifetimes) {
+    for (int s = lt.first_live_step; s <= lt.release_step; ++s) live[size_t(s)] += lt.bytes;
+    last_release[size_t(lt.object)] = std::max(last_release[size_t(lt.object)], lt.release_step);
+  }
+  for (int s = 0; s < n_steps; ++s) live[size_t(s)] += c.wr.steps[size_t(s)].workspace_bytes;
+  struct Candidate {
+    int first_live_step, release_step, lid;
+    uint64_t offset, bytes;
+  };
+  std::vector<Candidate> cands;
+  for (const auto& lt : base.lifetimes) {
+    const plan::PoolSlotLayout* slot = c.dec.find(lt.object);
+    if (slot != nullptr && lt.from_pull && lt.piece_offset == 0 && lt.bytes == slot->bytes &&
+        lt.release_step == last_release[size_t(lt.object)] && slot->offset % align == 0 &&
+        slot->offset + slot->bytes <= base.arena_bytes) {
+      cands.push_back({lt.first_live_step, lt.release_step, lt.id, slot->offset, lt.bytes});
+    }
+  }
+  std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
+    if (a.first_live_step != b.first_live_step) return a.first_live_step > b.first_live_step;
+    if (a.offset != b.offset) return a.offset < b.offset;
+    return a.lid < b.lid;
+  });
+  for (size_t i = 0; i < cands.size(); ++i) {
+    for (int s = cands[i].release_step + 1; s < n_steps; ++s) {
+      live[size_t(s)] += cands[i].bytes;
+      if (live[size_t(s)] > base.arena_bytes) return int(i);
+    }
+  }
+  return int(cands.size());
+}
+
+void test_promotion_at_moe_scale() {
+  struct Shape {
+    int steps_per_layer, edge_steps, steps;
+  };
+  for (const Shape shape : {Shape{2, 2, 84}, Shape{4, 3, 166}}) {
+    const MoeScaleCase c = build_moe_scale_case(shape.steps_per_layer, shape.edge_steps);
+    const std::string tag = std::to_string(shape.steps) + " steps";
+    check(int(c.m.steps.size()) == shape.steps && c.wr.valid && c.dec.valid, "MoE-scale case builds (" + tag + ")");
+    for (const uint64_t align : {uint64_t(256), uint64_t(4096)}) {
+      for (const bool wb : {true, false}) {
+        plan::StreamArenaOptions base;  // as PlanAllocator::prepare plans a prefill
+        base.alignment_bytes = align;
+        base.optimize_wb_overlap = wb;
+        base.compute_legacy_vmm = false;
+        plan::StreamArenaOptions prom = base;
+        prom.decode_layout = &c.dec;
+        const plan::StreamArenaPlan ap_base = plan::plan_stream_arena(c.m, c.wp, c.wr, base);
+        double best_ms = 1e30;
+        plan::StreamArenaPlan ap;
+        for (int rep = 0; rep < 3; ++rep) {
+          const auto t0 = std::chrono::steady_clock::now();
+          ap = plan::plan_stream_arena(c.m, c.wp, c.wr, prom);
+          best_ms = std::min(best_ms, ms_since(t0));
+        }
+        const auto tv = std::chrono::steady_clock::now();
+        std::string verr;
+        const bool valid = ap.valid && plan::validate_stream_arena(c.m, c.wp, c.wr, ap, &verr);
+        const double validate_ms = ms_since(tv);
+        const std::string label = tag + ", align " + std::to_string(align) + (wb ? ", wb on" : ", wb off");
+        check(valid, "MoE-scale promoted arena validates (" + label + "): " + verr);
+        check(ap.arena_bytes == ap_base.arena_bytes, "MoE-scale promotion grows the arena by zero bytes (" + label + ")");
+        int candidates = 0;
+        for (const auto& slot : c.dec.slots) {
+          if (slot.offset + slot.bytes <= ap_base.arena_bytes &&
+              c.m.objects[size_t(slot.object_id)].kind == ObjectKind::expert_group) {
+            ++candidates;
+          }
+        }
+        const int promoted = count_at_decode_slot(c.m, ap, c.dec);
+        const int limit = promotion_volume_limit(c, ap_base, align);
+        std::printf("  MoE scale %-28s | arena=%8.2f MiB | expert slots in arena=%5d | promoted=%5d (bytes allow "
+                    "%5d) | plan=%6.2f ms | validate=%5.2f ms\n",
+                    label.c_str(), double(ap.arena_bytes) / double(1ull << 20), candidates, promoted, limit, best_ms,
+                    validate_ms);
+        check(candidates > 2000 && promoted > 2000 && promoted <= limit,
+              "MoE-scale case promotes in place, within what the arena's bytes allow (" + label + ")");
+        // Unless keeping write-backs apart costs a few pins on two steps a layer, the search reaches that limit.
+        if (shape.steps == 166 || !wb) {
+          check(promoted == limit, "MoE-scale promotion reaches the arena's byte limit (" + label + ")");
+        }
+      }
+    }
+  }
+}
+
+// Promotion edge cases on hand-made decode layouts (slot offsets chosen to force each outcome).
+struct EdgeCase {
+  ResourceManifest m;
+  plan::WalkPlan wp;
+  plan::WalkResult wr;
+};
+
+constexpr uint64_t kMiB = 1ull << 20;
+
+int add_dense(ResourceManifest& m, const char* name, int layer, uint64_t bytes) {
+  ResourceObject o;
+  o.name = name;
+  o.kind = ObjectKind::dense_weights;
+  o.owner = {OwnerKind::layer, layer};
+  o.bytes = bytes;
+  return m.add_object(std::move(o));
+}
+
+void add_step(ResourceManifest& m, const std::vector<int>& objects) {
+  ResourceStep s;
+  s.kind = StepKind::layer;
+  s.name = "s" + std::to_string(m.steps.size());
+  s.visit = int(m.steps.size());
+  s.physical_layer = int(m.steps.size());
+  s.rows = 16;
+  for (int obj : objects) s.uses.push_back({obj, 0, m.objects[size_t(obj)].bytes, Access::read, 0, 0, 0, 0});
+  m.steps.push_back(std::move(s));
+}
+
+plan::PoolLayout hand_layout(const std::vector<plan::PoolSlotLayout>& slots) {
+  plan::PoolLayout dec;
+  dec.slots = slots;
+  for (const auto& s : slots) dec.end_bytes = std::max(dec.end_bytes, s.offset + s.bytes);
+  return dec;
+}
+
+uint64_t offset_of(const plan::StreamArenaPlan& ap, int object) {
+  for (const auto& lt : ap.lifetimes) {
+    if (lt.object == object) return lt.arena_offset;
+  }
+  return ~uint64_t(0);
+}
+
+void test_promotion_edge_cases() {
+  // Zero fit: A (2 MiB, step 0) and B (2 MiB, step 1, pulled during step 0) need a 4 MiB arena.  B's decode slot at
+  // 1 MiB leaves A no 2 MiB hole below 4 MiB in any packing order, so nothing is promoted.
+  {
+    ResourceManifest m;
+    const int a = add_dense(m, "A", 0, 2 * kMiB);
+    const int b = add_dense(m, "B", 1, 2 * kMiB);
+    add_step(m, {a});
+    add_step(m, {b});
+    const auto wp = plan::floor_plan(m);
+    const auto wr = plan::walk(m, wp);
+    const plan::PoolLayout dec = hand_layout({{b, 1 * kMiB, 2 * kMiB, false}});
+    plan::StreamArenaOptions opt;
+    opt.decode_layout = &dec;
+    const auto base = plan::plan_stream_arena(m, wp, wr);
+    const auto ap = plan::plan_stream_arena(m, wp, wr, opt);
+    std::string verr;
+    check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr), "zero-fit promotion arena valid: " + verr);
+    check(base.arena_bytes == 4 * kMiB && ap.arena_bytes == base.arena_bytes && offset_of(ap, b) != 1 * kMiB &&
+              offset_of(ap, a) == offset_of(base, a) && offset_of(ap, b) == offset_of(base, b),
+          "a candidate no packing order fits is left where the plain packing put it");
+  }
+  // Only size-first packing fits: Z (4 MiB) alone at step 0; P (1 MiB), X (2 MiB) at step 2 and Y (1 MiB) at steps
+  // 2-3, all three pulled during step 1.  P pinned at its slot [2, 3) MiB: the reverse-step and duration orders place
+  // Y (the latest release, the longest life) first at 0, leaving X no 2 MiB hole below 4 MiB; size-first places X at
+  // [0, 2) and Y at [3, 4).
+  {
+    ResourceManifest m;
+    const int z = add_dense(m, "Z", 0, 4 * kMiB);
+    const int p = add_dense(m, "P", 2, 1 * kMiB);
+    const int x = add_dense(m, "X", 3, 2 * kMiB);
+    const int y = add_dense(m, "Y", 4, 1 * kMiB);
+    add_step(m, {z});
+    add_step(m, {});
+    add_step(m, {p, x, y});
+    add_step(m, {y});
+    const auto wp = plan::floor_plan(m);
+    const auto wr = plan::walk(m, wp);
+    check(wr.valid, "size-first-only promotion walk valid");
+    const plan::PoolLayout dec = hand_layout({{p, 2 * kMiB, 1 * kMiB, false}});
+    for (const bool wb : {true, false}) {
+      plan::StreamArenaOptions opt;
+      opt.decode_layout = &dec;
+      opt.optimize_wb_overlap = wb;
+      const auto ap = plan::plan_stream_arena(m, wp, wr, opt);
+      std::string verr;
+      check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr),
+            "size-first-only promotion arena valid: " + verr);
+      check(ap.arena_bytes == 4 * kMiB && offset_of(ap, p) == 2 * kMiB && offset_of(ap, x) == 0 &&
+                offset_of(ap, y) == 3 * kMiB && offset_of(ap, z) == 0,
+            std::string("P promoted to 2 MiB through the size-first packing only (wb ") + (wb ? "on)" : "off)"));
+    }
+  }
+  // Every candidate fits, behind a carried prefill prefix: L0..L2 (2 MiB each, one per step, pulled one step ahead)
+  // need a 4 MiB arena after a 1 MiB carried prefix; L2's and L1's slots [1, 3) and [3, 5) MiB are inside it and both
+  // are promoted (L1's pin holds [3, 5) MiB from step 0 to the end, so L0 and L2 share [1, 3) MiB).
+  {
+    ResourceManifest m;
+    const int l0 = add_dense(m, "L0", 0, 2 * kMiB);
+    const int l1 = add_dense(m, "L1", 1, 2 * kMiB);
+    const int l2 = add_dense(m, "L2", 2, 2 * kMiB);
+    add_step(m, {l0});
+    add_step(m, {l1});
+    add_step(m, {l2});
+    const auto wp = plan::floor_plan(m);
+    const auto wr = plan::walk(m, wp);
+    const plan::PoolLayout dec = hand_layout({{l2, 1 * kMiB, 2 * kMiB, false}, {l1, 3 * kMiB, 2 * kMiB, false}});
+    plan::StreamArenaOptions opt;
+    opt.carried_prefill_bytes = 1 * kMiB;
+    opt.decode_layout = &dec;
+    const auto ap = plan::plan_stream_arena(m, wp, wr, opt);
+    std::string verr;
+    check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr), "carried-prefix promotion valid: " + verr);
+    check(ap.carried_prefill_bytes == 1 * kMiB && ap.arena_bytes == 5 * kMiB && offset_of(ap, l2) == 1 * kMiB &&
+              offset_of(ap, l1) == 3 * kMiB && offset_of(ap, l0) == 1 * kMiB,
+          "both candidates promoted to their slots above the carried prefix (all fit)");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -899,6 +1293,9 @@ int main(int argc, char** argv) {
   test_write_back_zero_growth_anti_overlap();
   test_g1_noncontiguous_tier_coalescing();
   test_zero_growth_in_place_promotion_and_clobbers();
+  test_merged_touching_intervals_first_fit();
+  test_promotion_edge_cases();
+  test_promotion_at_moe_scale();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);
