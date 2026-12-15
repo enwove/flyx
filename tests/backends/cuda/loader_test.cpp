@@ -1204,9 +1204,8 @@ void explicit_pinned_cap_sessions() {
 // cudaHostAlloc's pages are committed pages, and WDDM charges the process's device allocations to the commit too, so a
 // machine busy with other programs can refuse a session whose room the lend alone says it has (serve's first start on a
 // PC running other builds: 6.52 GB asked, DXGI's room 7.0 GB, the driver out of memory (2)).  A commit room below what
-// a session pins is a pinned shortfall (pinned_short), which the load answers with a shorter context (plan::account;
-// budget_test's "the longest context whose session the process can pin") instead of reserving a session the driver will
-// refuse.  The CPU-path commit guard (check_cpu_path_host_commit) reads the same commit_room().
+// a session pins is a pinned shortfall (pinned_short).
+// The CPU-path commit guard (check_cpu_path_host_commit) reads the same commit_room().
 void pinned_commit_bound() {
   CK(cudaSetDevice(0));
   remember_device(0);  // DXGI's lend of this device (not Windows: none)
