@@ -9,6 +9,8 @@
 #include "core/exec/engine.h"
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
+#include "core/os/os.h"
+#include "core/plan/hand_plan.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -290,6 +292,289 @@ int main(int argc, char** argv) {
     check(opens == 1 && closes == 1 && publishes == 1, "failed packing cleans up after a single publish");
     check(reads_offered == int(enabled > 0) && tickets == int(enabled > 0),
           "load_reads controls phase-2 reads independently of skeleton open");
+  }
+
+  // Post-publish context reconciliation: when live memory tightens during place_weights (e.g., non-pool
+  // allocations or OS/WDDM drift after fit_load_context ran), --ctx max must lower max_ctx to fit the
+  // frozen steady_decode_budgets_ so shared-KV admission can serve full-context requests, while an
+  // explicit --ctx N must fail load instead of starting a server that refuses unbounded requests.
+  {
+    reject_phase = -2;
+    constexpr uint64_t kMiB = 1ull << 20;
+    constexpr uint64_t kTotalVram = 4096ull * kMiB;
+    constexpr uint64_t kInitialFree = 2048ull * kMiB;
+    constexpr uint64_t kDropInPublish = 512ull * kMiB;
+    static uint64_t s_free_vram = kInitialFree;
+    static uint64_t s_drop_vram = 0;
+    static auto demand_for = [](const flyx_seq_layout* layout) -> uint64_t {
+      if (!layout || layout->max_ctx <= 0) return 0;
+      const int64_t eff = layout->demand_end > 0
+                              ? std::min<int64_t>(layout->demand_end, layout->max_ctx)
+                              : int64_t(layout->max_ctx);
+      return uint64_t((eff + 63) / 64) * 32ull * kMiB;
+    };
+
+    const auto orig_memory = probe.memory;
+    const auto orig_seq_size = probe.seq_size;
+    const auto orig_seq_kv_geometry = probe.seq_kv_geometry;
+    const auto orig_kv_pool_usage = probe.kv_pool_usage;
+    const auto orig_place_weights = probe.place_weights;
+
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      *out = {};
+      out->total = kTotalVram;
+      out->free = s_free_vram;
+      out->granularity = 2ull * kMiB;
+      return 0;
+    };
+    probe.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+      const int rc = host->seq_size(m, layout, out);
+      if (rc != 0) return rc;
+      out->paged = 1;
+      out->device = 0;
+      out->unpaged_device = 0;
+      out->host = 0;
+      out->pinned = 0;
+      out->host_mapped = 0;
+      out->demand_device = demand_for(layout);
+      return 0;
+    };
+    probe.seq_kv_geometry = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size,
+                               int32_t* homes, int32_t n) {
+      const int rc = host->seq_kv_geometry(m, layout, size, homes, n);
+      if (rc != 0) return rc;
+      size->kv_cap += 2 * FLYX_MAX_ROWS;
+      size->paged = 1;
+      size->device = 0;
+      size->unpaged_device = 0;
+      size->host = 0;
+      size->pinned = 0;
+      size->host_mapped = 0;
+      size->demand_device = demand_for(layout);
+      for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_PAGED;
+      return 0;
+    };
+    probe.kv_pool_usage = [](flyx_bmodel*, uint64_t, int64_t, flyx_kv_pool_usage* out) {
+      *out = {};
+      return 0;
+    };
+    probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+      if (s_drop_vram && s_free_vram > s_drop_vram) s_free_vram -= s_drop_vram;
+      return host->place_weights(m, layout);
+    };
+
+    EngineOptions auto_opts = o;
+    auto_opts.max_ctx = 0;
+    auto_opts.ctx_max = true;
+    auto_opts.vram_reserve = 256ull * kMiB;
+
+    // 1. Baseline with no drift: record the pre-drift context that fits.
+    s_free_vram = kInitialFree;
+    s_drop_vram = 0;
+    int baseline_ctx = 0;
+    {
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], auto_opts, &err);
+      check(ok, "post-publish baseline load: " + err);
+      if (ok) {
+        baseline_ctx = e->options().max_ctx;
+        Engine::KvForecast fc{};
+        check(baseline_ctx > 256 && baseline_ctx < 4096, "baseline --ctx max is bounded inside (256, 4096)");
+        check(e->fits_shared_kv(baseline_ctx, nullptr, {}, &fc),
+              "baseline full context passes fits_shared_kv");
+      }
+    }
+
+    // 2. --ctx max with 512 MiB drop during place_weights: must reconcile down and pass fits_shared_kv.
+    s_free_vram = kInitialFree;
+    s_drop_vram = kDropInPublish;
+    {
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], auto_opts, &err);
+      check(ok, "post-publish --ctx max reconciles after budget drop: " + err);
+      if (ok) {
+        const int adjusted = e->options().max_ctx;
+        Engine::KvForecast fc{};
+        check(adjusted > 0 && adjusted < baseline_ctx,
+              "post-publish --ctx max lowers max_ctx below pre-publish selection");
+        check(e->full_session().layout.max_ctx == adjusted && e->budget().layout.max_ctx == adjusted,
+              "adjusted max_ctx stays synchronized across full_session and budget layouts");
+        check(e->budget().ctx_limit == plan::CtxLimit::kGpu,
+              "post-publish GPU shortfall records kGpu ctx_limit");
+        check(e->fits_shared_kv(adjusted, nullptr, {}, &fc),
+              "adjusted max_ctx passes fits_shared_kv for at least one full-context session");
+        check(!e->fits_shared_kv(adjusted + 1, nullptr, {}, &fc),
+              "adjusted max_ctx sits at the exact post-publish boundary");
+      }
+    }
+
+    // 3. Explicit --ctx N (at baseline_ctx) with 512 MiB drop during place_weights: must fail load cleanly.
+    if (baseline_ctx > 0) {
+      s_free_vram = kInitialFree;
+      s_drop_vram = kDropInPublish;
+      EngineOptions fixed_opts = auto_opts;
+      fixed_opts.ctx_max = false;
+      fixed_opts.ctx_given = true;
+      fixed_opts.max_ctx = baseline_ctx;
+      auto e = std::make_unique<Engine>();
+      err.clear();
+      const bool ok = e->load(argv[1], fixed_opts, &err);
+      check(!ok && !e->bmodel() &&
+                err.find("--ctx " + std::to_string(baseline_ctx)) != std::string::npos &&
+                err.find("after loading weights") != std::string::npos,
+            "explicit --ctx fails load when post-publish steady budgets cannot admit it: " + err);
+    }
+
+    // 4. Host RAM drift during place_weights (--ctx max): weights + KV spill to host and available RAM drops
+    //    inside place_weights, mirroring a host-RAM-bound Windows load where --ctx max must lower post-publish.
+    {
+      static uint64_t s_host_avail = 0;
+      static uint64_t s_drop_host = 0;
+      static bool s_zero_demand = false;
+      const auto orig_reserve = probe.reserve_resources;
+      const auto prev_seq_size = probe.seq_size;
+      const auto prev_seq_kv_geom = probe.seq_kv_geometry;
+      const auto prev_place = probe.place_weights;
+
+      probe.seq_size = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
+        const int rc = host->seq_size(m, layout, out);
+        if (rc != 0) return rc;
+        out->paged = 1;
+        out->device = out->unpaged_device = out->host = out->pinned = out->host_mapped = 0;
+        out->demand_device = s_zero_demand ? 0 : demand_for(layout);
+        return 0;
+      };
+      probe.seq_kv_geometry = [](flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* size,
+                                 int32_t* homes, int32_t n) {
+        const int rc = host->seq_kv_geometry(m, layout, size, homes, n);
+        if (rc != 0) return rc;
+        size->kv_cap += 2 * FLYX_MAX_ROWS;
+        size->paged = 1;
+        size->device = size->unpaged_device = size->host = size->pinned = size->host_mapped = 0;
+        size->demand_device = s_zero_demand ? 0 : demand_for(layout);
+        for (int32_t i = 0; i < std::min(n, size->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_PAGED;
+        return 0;
+      };
+      static auto fill_small_vmm = [](const flyx_res_layout* layout) {
+        if (layout && layout->out_vmm_cost) {
+          layout->out_vmm_cost->granule_bytes = 4096;
+          layout->out_vmm_cost->map_ms_per_granule = 0.001;
+          layout->out_vmm_cost->unmap_ms_per_granule = 0.001;
+          layout->out_vmm_cost->access_ms_per_granule = 0.001;
+        }
+      };
+      probe.reserve_resources = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+        const int rc = host->reserve_resources(m, layout);
+        if (rc == 0) fill_small_vmm(layout);
+        return rc;
+      };
+      probe.place_weights = [](flyx_bmodel* m, const flyx_res_layout* layout) {
+        if (s_drop_host && s_host_avail > s_drop_host) s_host_avail -= s_drop_host;
+        const int rc = host->place_weights(m, layout);
+        if (rc == 0) fill_small_vmm(layout);
+        return rc;
+      };
+
+      s_zero_demand = true;
+      const uint64_t pad = plan::steady_headroom_pad(256ull * kMiB, os::gpu_memory_paged(), false, true);
+      // Keep device room below all-weights + 4K KV so strata:2 keeps kv_exact on host RAM.
+      s_free_vram = 256ull * kMiB + pad + 1024ull * 1024;
+      s_drop_vram = 0;
+
+      os::ScopedHostMemoryForTest mock_host([]() {
+        os::HostMemory hm{};
+        hm.total = hm.host_total = 4096ull * kMiB;
+        hm.available = hm.host_available = s_host_avail;
+        return hm;
+      });
+
+      EngineOptions host_opts = auto_opts;
+      host_opts.kv_method = "strata:2";
+      host_opts.ram_reserve = 0;
+      host_opts.host_reserved = 0;
+
+      // Measure host KV + offloaded weight footprint at full 4096 context via fits_shared_kv.
+      s_host_avail = 1024ull * kMiB;
+      s_drop_host = 0;
+      uint64_t full_ram_need = 0;
+      {
+        auto e = std::make_unique<Engine>();
+        err.clear();
+        const bool ok = e->load(argv[1], host_opts, &err);
+        check(ok, "host-drift probe load: " + err);
+        if (ok) {
+          Engine::KvForecast fc{};
+          const bool fits = e->fits_shared_kv(e->options().max_ctx, nullptr, {}, &fc);
+          check(fits, "host-drift probe full context fits");
+          if (fits) full_ram_need = fc.pages.ram_bytes;
+        }
+      }
+      check(full_ram_need > 64 * 1024, "host-drift probe spills KV to host RAM");
+      if (full_ram_need > 64 * 1024) {
+        // Measure total host RAM needed at 1 token (offloaded weights floor) so start_ram sits cleanly
+        // between weights-only and weights + full KV without hardcoding tiny.flyx's weight size.
+        uint64_t lo_ram = 0, hi_ram = 16ull * kMiB;
+        EngineOptions min_opts = host_opts;
+        min_opts.ctx_max = false;
+        min_opts.ctx_given = true;
+        min_opts.max_ctx = 1;
+        while (hi_ram - lo_ram > 16 * 1024) {
+          const uint64_t mid_ram = lo_ram + (hi_ram - lo_ram) / 2;
+          s_host_avail = mid_ram;
+          s_drop_host = 0;
+          auto e = std::make_unique<Engine>();
+          std::string probe_err;
+          if (e->load(argv[1], min_opts, &probe_err)) hi_ram = mid_ram;
+          else lo_ram = mid_ram;
+        }
+        const uint64_t start_ram = hi_ram + (full_ram_need * 3) / 4;
+        const uint64_t drop_ram = full_ram_need / 3;
+        s_host_avail = start_ram;
+        s_drop_host = 0;
+        int host_before = 0;
+        {
+          auto e = std::make_unique<Engine>();
+          err.clear();
+          const bool ok = e->load(argv[1], host_opts, &err);
+          check(ok, "host-drift baseline load: " + err);
+          if (ok) host_before = e->options().max_ctx;
+        }
+        s_host_avail = start_ram;
+        s_drop_host = drop_ram;
+        {
+          auto e = std::make_unique<Engine>();
+          err.clear();
+          const bool ok = e->load(argv[1], host_opts, &err);
+          check(ok, "post-publish --ctx max reconciles after host RAM drop: " + err);
+          if (ok) {
+            const int adjusted = e->options().max_ctx;
+            Engine::KvForecast fc{};
+            check(adjusted > 0 && adjusted < host_before,
+                  "host RAM drop lowers --ctx max below pre-publish selection");
+            check(e->budget().ctx_limit == plan::CtxLimit::kHost,
+                  "post-publish host RAM shortfall records kHost ctx_limit");
+            check(e->fits_shared_kv(adjusted, nullptr, {}, &fc),
+                  "host-RAM-adjusted max_ctx passes fits_shared_kv");
+            check(!e->fits_shared_kv(adjusted + 1, nullptr, {}, &fc),
+                  "host-RAM-adjusted max_ctx sits at the exact post-publish boundary");
+          }
+        }
+      }
+
+      s_zero_demand = false;
+      probe.reserve_resources = orig_reserve;
+      probe.seq_size = prev_seq_size;
+      probe.seq_kv_geometry = prev_seq_kv_geom;
+      probe.place_weights = prev_place;
+    }
+
+    probe.memory = orig_memory;
+    probe.seq_size = orig_seq_size;
+    probe.seq_kv_geometry = orig_seq_kv_geometry;
+    probe.kv_pool_usage = orig_kv_pool_usage;
+    probe.place_weights = orig_place_weights;
   }
   return test::finish("unified_load");
 }
