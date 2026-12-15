@@ -2280,7 +2280,7 @@ struct ResState {
   // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
   // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
   bool ple_fetch = false;
-  // Deferred HC scatter (fused into the following HC MIX/COLLAPSE rmsnorm) and pre-staged x from hc_up_mix.
+  // Deferred HC scatter (fused into the following HC MIX/COLLAPSE/PLE rmsnorm) and pre-staged x from hc_up_mix.
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
@@ -2322,7 +2322,7 @@ struct Pass {
   ResState* res = nullptr;  // pass-local AttnRes / loop bank counters (stack-owned by forward_nodes)
   const MoeBlock* next_moe = nullptr;       // the MoE right after this node (forward_nodes): its L2 warm-up
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
-  const Block* next_block = nullptr;        // immediate next RUN node's block (forward_nodes): cross-node staging
+  const Block* next_block = nullptr;        // immediate next RUN node's block (forward_nodes, forward_layer_major): cross-node staging / HC scatter fusion
   bool next_fused = false;                  // whether that next node uses a fused override
   BusBill* audit = nullptr;
   // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs

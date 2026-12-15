@@ -3779,20 +3779,30 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
       {"plain_lbl", "none", {}, false},
       {"plain_lbl_2d", "none", {}, true},
       {"dflash2_lbl", "dflash2", {dir + "/qwen4exp_dflash2.gguf"}, false},
+      {"dspark_lbl", "dspark", {dir + "/qwen4exp_dspark.gguf"}, false},
       {"mtp_lbl", "mtp", {dir + "/qwen4exp_mtp_full.gguf"}, false},
   };
-  for (const LblCase& c : cases) {
-    Engine eng;
-    load_or_throw(eng, model_path, make_opts(c.drafter, c.dfiles), tag + "/" + c.name + " load");
+  auto prefill_logits = [&](Engine& eng, const std::string& label) {
+    Session s(&eng);
+    std::string err;
+    require(s.init(&err), label + " init: " + err);
+    GenerateResult gr{};
+    (void)run_generate(eng, s, make_text_req(prompt, 1, false), &gr);
+    require(gr.usage.rounds == 0, label + ": max_new_tokens=1 runs prefill only");
+    std::vector<float> logits(static_cast<size_t>(vocab));
+    require(eng.api()->logits(s.seq(), 0, logits.data()) == 0, label + " logits: " + eng.api()->last_error());
+    return logits;
+  };
+  auto apply_lbl_shape = [&](Engine& eng, bool stream_2d, const std::string& label) {
     ForcedShape fs;
     fs.width = 384;
     fs.order = interfaces::PrefillOrder::layer_by_layer;
     fs.sub_rows = 128;
     fs.decode = DecodeLayout::return_to_default;
-    if (c.stream_2d) {
+    if (stream_2d) {
       ResidencyFacts rf;
       std::string rf_err;
-      require(eng.shape_executor().residency_facts(&rf, &rf_err), tag + "/" + c.name + " residency_facts: " + rf_err);
+      require(eng.shape_executor().residency_facts(&rf, &rf_err), label + " residency_facts: " + rf_err);
       if (!rf.current.empty()) {
         fs.layers = rf.current;
         // Stream the last two target layers' dense weights and shed experts to 1/layer (2D offload).
@@ -3807,13 +3817,44 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
       }
     }
     std::string err;
-    require(eng.set_forced_shape(fs, &err), tag + "/" + c.name + " set_forced_shape: " + err);
+    require(eng.set_forced_shape(fs, &err), label + " set_forced_shape: " + err);
+  };
+  // Direct Gate 2 bit-exact prefill check (fusion=1 vs fusion=0) on both pass_by_pass (HC_SCATTER -> PleBlock) and
+  // layer_by_layer (intra-span HC_SCATTER -> HC_MIX, cross-span HC_SCATTER -> PleBlock/HC_COLLAPSE, FLYX_TAP_HC_MEAN
+  // tap flush in dspark_lbl, and skipped head collapse before MTP context in mtp_lbl).
+  std::vector<float> pbp_fused_logits;
+  if (fused) {
+    pbp_fused_logits = prefill_logits(ref_eng, tag + " pbp fused");
+    EngineOptions uopt = make_opts("none", {});
+    uopt.backend_options = "head_cert=0,index_prec=fp32,fusion=0";
+    Engine uref;
+    load_or_throw(uref, model_path, uopt, tag + " pbp unfused load");
+    const auto pbp_unfused_logits = prefill_logits(uref, tag + " pbp unfused");
+    check(same_bits(pbp_fused_logits, pbp_unfused_logits),
+          tag + " pass_by_pass fused == fusion=0 prefill logits bit for bit (HC_SCATTER -> PleBlock)");
+  }
+  for (const LblCase& c : cases) {
+    Engine eng;
+    load_or_throw(eng, model_path, make_opts(c.drafter, c.dfiles), tag + "/" + c.name + " load");
+    apply_lbl_shape(eng, c.stream_2d, tag + "/" + c.name);
+    if (fused && (c.name == "plain_lbl" || c.name == "dspark_lbl" || c.name == "mtp_lbl")) {
+      EngineOptions uopt = make_opts(c.drafter, c.dfiles);
+      uopt.backend_options = "head_cert=0,index_prec=fp32,fusion=0";
+      Engine ueng;
+      load_or_throw(ueng, model_path, uopt, tag + "/" + c.name + " unfused load");
+      apply_lbl_shape(ueng, c.stream_2d, tag + "/" + c.name + " unfused");
+      const auto f_logits = prefill_logits(eng, tag + "/" + c.name + " fused");
+      const auto u_logits = prefill_logits(ueng, tag + "/" + c.name + " unfused");
+      check(same_bits(f_logits, u_logits),
+            tag + "/" + c.name + " fused == fusion=0 prefill logits bit for bit");
+    }
     check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
           tag + "/" + c.name + " greedy == pass_by_pass");
     check(fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
           tag + "/" + c.name + " sampled == pass_by_pass");
     {
       Session s(&eng);
+      std::string err;
       require(s.init(&err), tag + "/" + c.name + " cont init: " + err);
       (void)run_generate(eng, s, make_text_req(prompt, 4, false));
       const auto got_cont = run_generate(eng, s, make_text_req(extended, 8, false));

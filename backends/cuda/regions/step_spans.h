@@ -270,4 +270,41 @@ inline std::vector<size_t> leads_outside_steps(const std::vector<ProgramNode>& n
   return out;
 }
 
+// Lookahead for node `i` on one sub-pass of a layer-major pass (regions/plan.cpp forward_layer_major):
+//   none        clear every lookahead field (no valid next node, or crossing a boundary where nothing carries);
+//   same_span   the next node executing on this sub-pass runs immediately next inside the same StepSpan with no other
+//               sub-pass in between, so full lookahead applies (matching forward_nodes);
+//   hc_scatter  node `i` is FLYX_HC_SCATTER and the next node executing on this sub-pass lies in a later span (or is a
+//               free node) and consumes a deferred scatter (fused HC_MIX / HC_COLLAPSE / PLE).  Carried per-sub-pass
+//               buffers (b.x, b.hc_wide, b.hc_inject) survive across span boundaries whenever Class 5 paged rows are
+//               inactive (!rows_active), while scratch buffers (L.scratch, moe_sc) do not, so only the HC-scatter
+//               lookahead is exposed across that boundary.
+enum class LayerMajorLookaheadKind : uint8_t { none, same_span, hc_scatter };
+
+struct LayerMajorLookahead {
+  LayerMajorLookaheadKind kind = LayerMajorLookaheadKind::none;
+  size_t next_node = kNoNode;
+};
+
+template <class RunsFn, class TakesScatterFn>
+inline LayerMajorLookahead layer_major_lookahead(size_t i, size_t nodes, const std::vector<int>& span_of,
+                                                 bool allow_same_span, bool rows_active, bool cur_is_hc_scatter,
+                                                 RunsFn&& runs_for_sub, TakesScatterFn&& takes_hc_scatter) {
+  size_t next_i = kNoNode;
+  for (size_t k = i + 1; k < nodes; ++k) {
+    if (runs_for_sub(k)) {
+      next_i = k;
+      break;
+    }
+  }
+  if (next_i == kNoNode) return {};
+  const int cur_span = i < span_of.size() ? span_of[i] : -1;
+  const int next_span = next_i < span_of.size() ? span_of[next_i] : -1;
+  if (allow_same_span && cur_span >= 0 && cur_span == next_span)
+    return {LayerMajorLookaheadKind::same_span, next_i};
+  if (!rows_active && cur_is_hc_scatter && takes_hc_scatter(next_i))
+    return {LayerMajorLookaheadKind::hc_scatter, next_i};
+  return {};
+}
+
 }  // namespace flyx::cuda

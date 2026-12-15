@@ -2515,7 +2515,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 }
 
-void ple_layer(const Pass& ps, const PleBlock& b) {
+void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   auto* s = ps.s;
   const auto& rv = ps.v;
   const auto& buf = rv.b;
@@ -2523,6 +2523,16 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
   const int R = ps.rows, H = b.dims.hidden, C = b.dims.streams, W = C * H, heads = b.heads(), D = b.dims.row_width,
             Z = heads * D;
+  const bool do_scat = fused && ps.res && ps.res->pending_hc_scatter && ps.res->pending_hc_streams == C &&
+                       ps.res->pending_hc_hidden == H;
+  float* wide_copy = nullptr;
+  if (do_scat) {
+    wide_copy = ps.res->pending_hc_wide_copy;
+    ps.res->pending_hc_scatter = false;
+    ps.res->pending_hc_wide_copy = nullptr;
+  } else if (ps.res && ps.res->pending_hc_scatter) {
+    flush_pending_hc_scatter(ps);
+  }
   const auto* tree = tree_of(ps);
   cudaStream_t st = rv.L.st;
   probe_stage(ps, "ple", st);
@@ -2539,7 +2549,11 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
   gemm(buf.ple_embed, Z, b.value, H, Z, buf.h, H, R, false, rv.L);
   hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, st);
-  hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
+  if (do_scat)
+    hc_scatter_rmsnorm(buf.x, buf.hc_inject, buf.hc_wide, wide_copy, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C,
+                       H, rv.L, false, false, nullptr);
+  else
+    hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
   ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
   hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st);
   const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
@@ -2574,9 +2588,16 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   if (hc.phase == FLYX_HC_SCATTER) {
     if (ps.res && ps.res->pending_hc_scatter) flush_pending_hc_scatter(ps);
     if (fused && ps.res && ps.next_block && ps.next_fused) {
+      bool defer = false;
       if (const auto* nhc = std::get_if<HcBlock>(ps.next_block);
           nhc && (nhc->phase == FLYX_HC_MIX || nhc->phase == FLYX_HC_COLLAPSE) && nhc->streams == C &&
           nhc->hidden == H) {
+        defer = true;
+      } else if (const auto* nple = std::get_if<PleBlock>(ps.next_block);
+                 nple && nple->dims.streams == C && nple->dims.hidden == H) {
+        defer = true;
+      }
+      if (defer) {
         ps.res->pending_hc_scatter = true;
         ps.res->pending_hc_streams = C;
         ps.res->pending_hc_hidden = H;

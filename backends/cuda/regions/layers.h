@@ -128,7 +128,7 @@ inline void probe_stage(const Pass& ps, const char* stage_id, cudaStream_t st) {
 void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused = false);
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused = false);
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
-void ple_layer(const Pass& ps, const PleBlock& b);
+void ple_layer(const Pass& ps, const PleBlock& b, bool fused = false);
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);

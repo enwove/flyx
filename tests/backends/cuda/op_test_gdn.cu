@@ -3174,6 +3174,39 @@ void test_hc() {
       CK(cudaFree(wsc_mem));
     }
 
+    // hc_scatter_rmsnorm(stage=false, q8=false, inv_rms_out=nullptr) — the exact HC_SCATTER -> PleBlock fusion path:
+    // 0-ULP bit-identical to hc_rows(FLYX_HC_SCATTER) + hc_rmsnorm for decode (R <= 16) and prefill (R > 16), across
+    // both Cache=5 (H <= 2560) and Cache=kHcNormCache (H > 2560).
+    for (int ph : {256, 3072}) {
+      for (int pr : {1, 7, 16, 33}) {
+        const int pc = 4, pw = pc * ph;
+        seed("hc_scatter_ple_nostage", ph, pr);
+        Vec p_rmsw = randv(pw, 0.5), p_win = randv(size_t(pr) * pw), p_body = randv(size_t(pr) * ph),
+            p_inj = randv(size_t(pr) * pc);
+        auto* d_prmsw = up(p_rmsw);
+        auto* d_pbody = up(p_body);
+        auto* d_pinj = up(p_inj);
+        auto* d_pw_f = up(p_win);
+        auto* d_pw_u = up(p_win);
+        auto* d_pn_f = dev<float>(size_t(pr) * pw);
+        auto* d_pn_u = dev<float>(size_t(pr) * pw);
+        hc_scatter_rmsnorm(d_pbody, d_pinj, d_pw_f, nullptr, d_prmsw, 1.f, 1e-6f, d_pn_f, pr, pc, ph, TL, false, false,
+                           nullptr);
+        hc_rows(FLYX_HC_SCATTER, d_pbody, d_pw_u, nullptr, d_pinj, nullptr, pr, pc, ph, 0);
+        hc_rmsnorm(d_pw_u, pw, d_prmsw, 1.f, 1e-6f, d_pn_u, pw, pr, pc, ph, 0);
+        check_flag(same_f32_bits(d_pw_f, d_pw_u, size_t(pr) * pw) && same_f32_bits(d_pn_f, d_pn_u, size_t(pr) * pw),
+                   "hc_scatter_rmsnorm(stage=false, H=" + std::to_string(ph) + ", R=" + std::to_string(pr) +
+                       ") == hc_rows(SCATTER) + hc_rmsnorm, bit for bit");
+        CK(cudaFree(d_prmsw));
+        CK(cudaFree(d_pbody));
+        CK(cudaFree(d_pinj));
+        CK(cudaFree(d_pw_f));
+        CK(cudaFree(d_pw_u));
+        CK(cudaFree(d_pn_f));
+        CK(cudaFree(d_pn_u));
+      }
+    }
+
     // Non-multiple-of-32 hidden (H=48) without Q8 staging: ensures warp shuffles never diverge on tail lanes.
     {
       const int th = 48, tc = 4, trk = 64, tr = 2, tw = tc * th;
