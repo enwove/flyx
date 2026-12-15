@@ -91,7 +91,13 @@ inline void access(uintptr_t at, size_t bytes, int device, bool cpu = false) {
   const std::string what =
       std::string(cpu ? "setting host+device access for " : "setting device access for ") +
       std::to_string(bytes) + " B";
-  check(driver().access(at, bytes, mode.data(), cpu ? mode.size() : 1), what.c_str());
+  const auto rc = driver().access(at, bytes, mode.data(), cpu ? mode.size() : 1);
+  if (rc == CUDA_ERROR_OUT_OF_MEMORY) {
+    const std::string detail = "paged VMM: " + what + " (" + std::to_string(int(rc)) + ")";
+    if (cpu) throw OutOfHostMemory(detail);
+    throw OutOfDeviceMemory(detail);
+  }
+  check(rc, what.c_str());
 }
 
 inline uintptr_t reserve(size_t bytes) {

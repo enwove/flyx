@@ -282,7 +282,14 @@ uint8_t* HostTransferEngine::allocate_pass_stage_ring(size_t bytes, double* out_
   release_pass_stage_ring();
   const auto t0 = std::chrono::steady_clock::now();
   uint8_t* ptr = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, wc_alloc_flags()));
+  const unsigned int flags = wc_alloc_flags();
+  cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, flags);
+  if (err == cudaErrorMemoryAllocation && flags != cudaHostAllocDefault) {
+    (void)cudaGetLastError();
+    ptr = nullptr;
+    err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, cudaHostAllocDefault);
+  }
+  if (err != cudaSuccess) CK(err);
   if (out_alloc_ms) {
     *out_alloc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }

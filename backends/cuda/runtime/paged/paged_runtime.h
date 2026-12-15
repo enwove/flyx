@@ -252,6 +252,9 @@ class PagedRuntime {
   size_t ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero);
   size_t ensure_direct_span(int tid, size_t offset, size_t bytes, cudaStream_t stream, bool zero);
   void release_direct_kv_holds();
+  // Best-effort release of all recreatable pinned transfer buffers (stage ring, bounces, WC/D2H rings, WB bounce)
+  // and idle pinned/pageable host pool granules after an OOM or failed phase transition.
+  void reclaim_transient_pinned_memory() noexcept;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }

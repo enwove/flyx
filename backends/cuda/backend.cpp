@@ -2184,8 +2184,7 @@ static size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
   const uint64_t pin_margin = uint64_t(256) << 20;
   const uint64_t pin_room = pin_cap > pin_use + pin_margin ? (pin_cap - pin_use - pin_margin) : 0;
   const size_t cur_host_created = m->paged->host_pool().created_bytes() +
-                                  m->paged->executor().stage_ring_bytes() +
-                                  m->paged->transfer_engine().transient_bounce_bytes();
+                                  m->paged->transfer_engine().total_accounted_pinned_bytes();
   const size_t pool_ceiling =
       cur_host_created > std::numeric_limits<size_t>::max() - size_t(pin_room)
           ? std::numeric_limits<size_t>::max()
@@ -2480,9 +2479,13 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     }
     return 0;
   } catch (const std::exception& e) {
-    if (m && m->paged && !paged::has_paged_weights(m)) {
-      m->paged->clear();
-      paged::on_paged_plan_cleared(m);
+    if (m && m->paged) {
+      if (!paged::has_paged_weights(m)) {
+        m->paged->clear();
+        paged::on_paged_plan_cleared(m);
+      } else {
+        m->paged->reclaim_transient_pinned_memory();
+      }
     }
     return fail_exception(e, std::string(op) + ": ");
   }

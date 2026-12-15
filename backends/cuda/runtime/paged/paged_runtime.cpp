@@ -124,6 +124,26 @@ void PagedRuntime::trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* s
   host_pool_.trim(keep_idle_bytes, stats);
 }
 
+void PagedRuntime::reclaim_transient_pinned_memory() noexcept {
+  try {
+    drain_evictions();
+  } catch (...) {
+  }
+  try {
+    table_.free_transient_host_spans();
+  } catch (...) {
+  }
+  try {
+    executor_.release_stage_ring();
+  } catch (...) {
+  }
+  transfer_engine_.release_transient_bounces();
+  transfer_engine_.release_wc_ring();
+  transfer_engine_.release_d2h_ring();
+  transfer_engine_.release_wb_bounce();
+  trim_host_pool_reclaiming(0);
+}
+
 void PagedRuntime::retire_resident_holds() noexcept {
   note_backing_change();
   table_.clear_all_resident_pool_bindings();

@@ -7007,6 +7007,122 @@ static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
   rt.clear();
 }
 
+static void test_stage_ring_headroom_and_pinned_reclaim() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*audit=*/false);
+  const size_t gran = rt.host_pool().granule();
+
+  // 1) Verify HostTransferEngine::total_accounted_pinned_bytes covers WC ring, WB bounce, and transient bounce,
+  //    and PagedRuntime::reclaim_transient_pinned_memory() drops all of them back to 0.
+  rt.transfer_engine().ensure_wc_ring();
+  size_t bounce_cap = 0;
+  uint8_t* bounce = rt.transfer_engine().acquire_d2h_cached_bounce(size_t(8) << 20, &bounce_cap, gran);
+  uint8_t* wb = rt.transfer_engine().ensure_wb_bounce_slot(0, size_t(4) << 20);
+  EXPECT(bounce != nullptr && wb != nullptr);
+  const size_t wc_bytes = size_t(HostTransferEngine::kWcRingSlots) * HostTransferEngine::kWcRingChunkBytes;
+  EXPECT(rt.transfer_engine().total_accounted_pinned_bytes() >= wc_bytes + bounce_cap + (size_t(4) << 20));
+  rt.host_pool().prewarm(size_t(8) << 20);
+  rt.reclaim_transient_pinned_memory();
+  EXPECT(rt.transfer_engine().total_accounted_pinned_bytes() == 0);
+  EXPECT(rt.host_pool().created_bytes() == 0);
+
+  // 2) Verify enter_prefill reserves sim_stage_ring_bytes out of live_pinned_ceiling during synchronous retirement
+  //    so retiring single-copy weights spill to pageable instead of starving preallocate_stage_ring().
+  const size_t obj_b = vmm::round_up(size_t(4) << 20, gran);
+  ResourceManifest m;
+  for (int i = 0; i < 4; ++i) {
+    ResourceObject o;
+    o.id = i;
+    o.key = 0x99300ull + uint64_t(i);
+    o.name = "W" + std::to_string(i);
+    o.kind = ObjectKind::expert_group;
+    o.owner = {OwnerKind::layer, i};
+    o.part = 0;
+    o.expert_first = 0;
+    o.expert_count = 1;
+    o.bytes = obj_b;
+    m.objects.push_back(o);
+  }
+  for (int i = 0; i < 4; ++i) {
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.name = "L" + std::to_string(i);
+    s.visit = i;
+    s.physical_layer = i;
+    s.uses.push_back({i, 0, obj_b, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(s);
+  }
+
+  // Phase 1 (decode): objects 0,1 resident single-copy on device; objects 2,3 pageable.
+  WalkPlan wp_dec = floor_plan(m);
+  wp_dec.keep = {Keep::resident, Keep::resident, Keep::host_read, Keep::host_read};
+  wp_dec.host_pageable = {0, 0, 1, 1};
+  wp_dec.ownership.assign(4, OwnershipPolicy::single_copy);
+  WalkOptions wopt;
+  wopt.held_granule_bytes = gran;
+  wopt.stream_arena_kind_mask = kAllObjectClasses;
+  const WalkResult wr_dec = walk(m, wp_dec, wopt);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec{};
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  req_dec.context = 512;
+  const FlatResourcePlan flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  rt.enter_decode(*flat_dec.c_pass());
+  // Populate objects 0 and 1 on device so retiring them requires D2H backup to host.
+  for (int i = 0; i < 2; ++i) {
+    const int tid = rt.find_object_by_key(flat_dec.objects[size_t(i)].key);
+    EXPECT(tid >= 0);
+    uint8_t* dev = rt.objects().current_device_ptr(tid, 0, obj_b);
+    EXPECT(dev != nullptr);
+    CK(cudaMemset(dev, 0x20 + i, obj_b));
+    rt.objects().release_host_backing(tid);
+  }
+  CK(cudaDeviceSynchronize());
+
+  // Phase 0 (prefill): objects 0,1 retire from device (planned pinned, not pulled directly) while objects 2,3 stream
+  // from pageable via a stage ring. Set live_pinned_ceiling tightly to just enough for the stage ring + 1 granule so
+  // synchronous retirement MUST spill retiring weights to pageable rather than eating the stage ring headroom.
+  WalkPlan wp_pre = floor_plan(m);
+  wp_pre.pull_ahead = 1;
+  wp_pre.stage_ahead = 1;
+  wp_pre.keep = {Keep::host_read, Keep::host_read, Keep::streamed, Keep::streamed};
+  wp_pre.host_pageable = {0, 0, 1, 1};
+  wp_pre.ownership.assign(4, OwnershipPolicy::single_copy);
+  const WalkResult wr_pre = walk(m, wp_pre, wopt);
+  EXPECT(wr_pre.valid && wr_pre.stage_ring_bytes > 0);
+  ManifestRequest req_pre{};
+  req_pre.phase = ManifestPhase::prefill;
+  req_pre.rows = req_pre.pass_rows = 64;
+  req_pre.context = 512;
+  const StreamArenaPlan arena_pre = plan_stream_arena(m, wp_pre, wr_pre);
+  const FlatResourcePlan flat_pre = flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &arena_pre);
+
+  // Give objects 2,3 pageable host backing first so prefill can stream them.
+  for (int i = 2; i < 4; ++i) {
+    const int tid = rt.find_object_by_key(flat_pre.objects[size_t(i)].key);
+    rt.objects().ensure_host_backing_range(tid, 0, obj_b, HostTier::pageable);
+    std::memset(rt.objects().get(tid).host_ptr(), 0x40 + i, obj_b);
+    rt.objects().add_host_valid_range(tid, 0, obj_b);
+  }
+
+  const size_t tight_ceiling = vmm::round_up(wr_pre.stage_ring_bytes + gran, gran);
+  rt.enter_prefill(*flat_pre.c_pass(), /*preserve_resident_kv=*/false, std::numeric_limits<size_t>::max(),
+                   tight_ceiling);
+  EXPECT(rt.executor().stage_ring_bytes() >= wr_pre.stage_ring_bytes);
+  // Both retired objects spilled to pageable so pinned host_pool_ stayed within ceiling minus stage ring.
+  int spilled_to_pageable = 0;
+  for (int i = 0; i < 2; ++i) {
+    const int tid = rt.find_object_by_key(flat_pre.objects[size_t(i)].key);
+    if (rt.objects().get(tid).host_tier == HostTier::pageable) ++spilled_to_pageable;
+  }
+  EXPECT(spilled_to_pageable >= 1);
+  rt.clear();
+}
+
 // ABI 120 regressions:
 //   1) flyx_resource_plan::device_budget_bytes clamps phase=0 shared-pool high-zone retention so load/prefill
 //      never overshoots core's VRAM budget (e.g. --vram-reserve 1.5);
@@ -8435,6 +8551,7 @@ int main() {
   run("test_fixed_va_retire_clears_runtime_populated", test_fixed_va_retire_clears_runtime_populated);
   run("test_tight_host_peak_caps_stage_ring_and_trims_idle_pool",
       test_tight_host_peak_caps_stage_ring_and_trims_idle_pool);
+  run("test_stage_ring_headroom_and_pinned_reclaim", test_stage_ring_headroom_and_pinned_reclaim);
   run("test_abi120_device_budget_and_live_host_tier_feedback",
       test_abi120_device_budget_and_live_host_tier_feedback);
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);

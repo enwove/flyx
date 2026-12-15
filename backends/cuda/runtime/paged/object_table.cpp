@@ -782,6 +782,27 @@ void ObjectTable::flush_pending_pinned_access(VmmStats* stats, std::vector<Pinne
       i += run_g;
     }
   } catch (...) {
+    // Unmap and return every granule in pend[i..end) whose vmm::access() did not succeed so no granule in
+    // pinned_handles[] is ever left mapped without host+device access permissions (PROT_NONE leak).
+    const auto& api = vmm::driver();
+    std::vector<uint64_t> rollback;
+    rollback.reserve(pend.size() - i);
+    for (size_t k = i; k < pend.size(); ++k) {
+      const size_t g = pend[k];
+      if (g < pinned_span_.pinned_handles.size() && pinned_span_.pinned_handles[g] != 0) {
+        (void)api.unmap(pinned_span_.va_base + g * gran, gran);
+        rollback.push_back(pinned_span_.pinned_handles[g]);
+        pinned_span_.pinned_handles[g] = 0;
+        pinned_span_.backed_bytes =
+            pinned_span_.backed_bytes >= gran ? (pinned_span_.backed_bytes - gran) : 0;
+      }
+    }
+    if (!rollback.empty()) {
+      try {
+        host_pool_.give_back(rollback);
+      } catch (...) {
+      }
+    }
     pend.clear();
     throw;
   }
@@ -1103,7 +1124,29 @@ void ObjectTable::apply_pinned_arena_access(const PinnedAccessRange& range, VmmS
   const size_t gran = pinned_span_.granule;
   const size_t run_g = range.end_g - range.first_g;
   const auto t0 = vmm::Clock::now();
-  vmm::access(pinned_span_.va_base + range.first_g * gran, run_g * gran, host_pool_.device(), /*cpu=*/true);
+  try {
+    vmm::access(pinned_span_.va_base + range.first_g * gran, run_g * gran, host_pool_.device(), /*cpu=*/true);
+  } catch (...) {
+    const auto& api = vmm::driver();
+    std::vector<uint64_t> rollback;
+    rollback.reserve(run_g);
+    for (size_t g = range.first_g; g < range.end_g && g < pinned_span_.pinned_handles.size(); ++g) {
+      if (pinned_span_.pinned_handles[g] != 0) {
+        (void)api.unmap(pinned_span_.va_base + g * gran, gran);
+        rollback.push_back(pinned_span_.pinned_handles[g]);
+        pinned_span_.pinned_handles[g] = 0;
+        pinned_span_.backed_bytes =
+            pinned_span_.backed_bytes >= gran ? (pinned_span_.backed_bytes - gran) : 0;
+      }
+    }
+    if (!rollback.empty()) {
+      try {
+        host_pool_.give_back(rollback);
+      } catch (...) {
+      }
+    }
+    throw;
+  }
   if (stats) {
     stats->access_calls += 1;
     stats->access_granules += run_g;
