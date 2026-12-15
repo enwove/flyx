@@ -1049,9 +1049,15 @@ if text is not None:
     check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
           "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
     sid_5060 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060")
-    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060},")] ==
-          [r.replace(f"{{{sid_5090},", f"{{{sid_5060},", 1) for r in rtx5090_gqa],
-          "RTX 5060's round overrides preserve the architecture's long-window attention choices")
+    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060},")] == [
+              f"{{{sid_5060}, 24, 4, 256, 256, 32832, 2, 1, 511, 0}}",
+              f"{{{sid_5060}, 24, 4, 256, 1024, 32832, 2, 512, 2147483647, 0}}",
+          ], "RTX 5060 emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
+    sid_5060ti = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060ti")
+    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060ti},")] == [
+              f"{{{sid_5060ti}, 24, 4, 256, 256, 32832, 2, 1, 511, 0}}",
+              f"{{{sid_5060ti}, 24, 4, 256, 1024, 32832, 2, 512, 2147483647, 0}}",
+          ], "RTX 5060 Ti emits its own measured [[flash_gqa]] HB2 rules (partial_history = 0)")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
     check(len(do_5070) == 48 and len(do_all) == 48,

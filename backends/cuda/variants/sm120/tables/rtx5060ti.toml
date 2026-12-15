@@ -1,7 +1,76 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 # Tuning table for NVIDIA GeForce RTX 5060 Ti, written by `cuda_bench tune` (GB/s of weights streamed in brackets).
+# 2026-12-15, RTX 5060 Ti 16 GB (vast.ai, 36 SMs, L2 32 MB, 150 W), driver 595.104.02, CUDA 13.0.88, flyx 2dd46fbe4:
+# added pdl = true, [[flash_gqa]], Qwen4 [[q8_0_tiles]], moe_gate_up and moe_down (previous gemm/blocks/blocks_q8/blocks_round kept).
+# Verified live on the same GPU before/after rebuild (exact greedy token identity across all prompts):
+# - Qwen3.5-4B-Q4_K_M (--ctx 8192 --no-spec): decode 130.13 -> 132.43 tok/s (+1.77%, 0 diff).
+# - Inkling-2-Mini-NVFP4 (--ctx 8192 --no-spec): decode 65.64 -> 68.14 tok/s (+3.82%), prefill 885.7 -> 861.0 ms (-2.78%, 0 diff).
+# - Qwen4-35B-A3B-NVFP4 + DFlash2 (depths 256/4K/16K/32K, --ctx 65536 --ple disk): decode 141.62 -> 145.04 tok/s (+2.41%),
+#   prefill sum 10505.7 -> 10292.3 ms (-2.03%; -1.96% without pdl, confirming [[q8_0_tiles]], 0 diff).
 sku = "rtx5060ti"
 devices = ["NVIDIA GeForce RTX 5060 Ti"]
+pdl = true
+
+# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
+# Measured 2026-12-15 on RTX 5060 Ti 16 GB (vast.ai, driver 595.104.02, CUDA 13.0.88, flyx 2dd46fbe4).
+# HB2 6.8950 6.8995 6.8921 6.9016 6.9052 6.9089 median 6.9005
+# HB3 8.5475 8.5451 8.5553 8.5430 8.5574 8.5541 median 8.5508
+# HB6 8.3100 8.3304 8.3128 8.3177 8.3456 8.3071 median 8.3153
+[[flash_gqa]]
+fp8 = true
+nh = 24
+nkv = 4
+hd = 256
+rows = 256
+keys = 32832
+hb = 2
+
+# FP8 GQA, one full middle window; six orders, five timed launches per sample (ms).
+# HB2 22.8563 22.8747 22.8219 22.9087 23.0320 23.0005 median 22.8917
+# HB3 30.7513 30.7544 30.7364 30.7315 30.7427 30.7356 median 30.7396
+# HB6 33.1291 33.1864 33.1729 33.1901 33.1717 33.1938 median 33.1796
+[[flash_gqa]]
+fp8 = true
+nh = 24
+nkv = 4
+hd = 256
+rows = 1024
+keys = 32832
+hb = 2
+
+# Qwen4-35B-A3B NVFP4 wide Q8_0 projections on gemm_q8_0_pass's 128 x 128 tiles instead of TMA
+# (`cuda_bench qwen4 --ops q8_prefill`, RTX 5060 Ti 16 GB, 36 SMs, L2 32 MB, driver 595.104.02, CUDA 13.0.88,
+# 7 samples, bit-identical FNV-1a). TMA (dispatch) / tiles (us median):
+# - attn_q (8192 x 2048): 4096 1420.1 / 1394.3, 8192 2847.5 / 2776.2, 16384 5694.7 / 5548.2 (-2.5%).
+# - out_proj (2048 x 4096): 1024 187.8 / 185.8, 4096 710.4 / 698.8, 8192 1371.0 / 1355.0, 16384 2703.3 / 2675.3.
+# - shexp_gu (1024 x 2048): 4096 229.5 / 222.2, 8192 449.8 / 418.3 (-7.0%), 16384 884.0 / 802.5 (-9.2%).
+# - shexp_dn (2048 x 512): 1024 32.6 / 32.2, 4096 132.8 / 113.7 (-14.4%), 8192 262.5 / 220.8 (-15.9%), 16384 437.8 / 432.8.
+# - hc_up (8192 x 256): 512 45.4 / 39.2 (-13.7%), 1024 88.2 / 86.2, 4096 330.8 / 328.8 (8192+ stays on TMA).
+# gdn_in (12288 x 2048) stays on TMA128 (faster at every row count: 256..16384 by 3-8%).
+[[q8_0_tiles]]
+n = 8192
+k = 2048
+rows = [4096, 1048576]
+
+[[q8_0_tiles]]
+n = 2048
+k = 4096
+rows = [1024, 1048576]
+
+[[q8_0_tiles]]
+n = 1024
+k = 2048
+rows = [4096, 1048576]
+
+[[q8_0_tiles]]
+n = 2048
+k = 512
+rows = [1024, 1048576]
+
+[[q8_0_tiles]]
+n = 8192
+k = 256
+rows = [512, 4096]
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
@@ -495,3 +564,40 @@ blocks_round = [
 # blocks_round, rounds of 6 rows: 789831 us with these rules, 925507 with the defaults (-14.7%), 779578 with the best for each
 # blocks_round, rounds of 8 rows: 812015 us with these rules, 1002182 with the defaults (-19.0%), 801543 with the best for each
 # blocks_round, rounds of 16 rows: 1006712 us with these rules, 1355963 with the defaults (-25.8%), 1001981 with the best for each
+
+# MoE layers' fused gate|up GEMMs (`cuda_bench tune` + `cuda_bench moe`, Inkling-2-Mini E=128 top=8 H=2304 I=1152,
+# RTX 5060 Ti 16 GB, driver 595.104.02, CUDA 13.0.88):
+# 1-row IQ2_* stays on original (0, 0) to avoid cold streamed prefetch stalls; from 2 rows:
+# IQ2_XXS 2x1 -18.9%..-24.0%, IQ2_XS 1x1 -12.7%..-15.7%, IQ2_S 1x2/2x1 -10.6%..-12.8%,
+# IQ3_XXS 1x2 -8.6%..-9.6%, IQ4_NL 1x2 at 2 rows -4.3%.
+# moe_gate_up, passes of 1 rows: 10971 us with these rules, 11007 with the defaults (-0.3%), 10935 with the best for each
+# moe_gate_up, passes of 2 rows: 17270 us with these rules, 18364 with the defaults (-6.0%), 17270 with the best for each
+# moe_gate_up, passes of 4 rows: 29030 us with these rules, 30803 with the defaults (-5.8%), 28972 with the best for each
+# moe_gate_up, passes of 6 rows: 41737 us with these rules, 44608 with the defaults (-6.4%), 41710 with the best for each
+# moe_gate_up, passes of 8 rows: 53753 us with these rules, 57556 with the defaults (-6.6%), 53689 with the best for each
+# moe_gate_up, passes of 16 rows: 99734 us with these rules, 106906 with the defaults (-6.7%), 99710 with the best for each
+moe_gate_up = [
+  { types = ["IQ2_XXS"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ2_XXS"], columns = 2, units = 1 },
+  { types = ["IQ2_XS"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ2_XS"], columns = 1, units = 1 },
+  { types = ["IQ2_S"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ2_S"], rows = [2, 4], columns = 1, units = 2 },
+  { types = ["IQ2_S"], columns = 2, units = 1 },
+  { types = ["IQ3_XXS"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ3_XXS"], columns = 1, units = 2 },
+  { types = ["IQ4_NL"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ4_NL"], rows = [2, 2], columns = 1, units = 2 },
+  { types = ["IQ4_NL"], columns = 0, units = 0 },
+  { columns = 0, units = 0 },
+]
+# `cuda_bench moe` down projection on Inkling-2-Mini's experts (E 128, top 8, H 2304, I 1152), RTX 5060 Ti:
+# Q4_K 2x1 leads original from 2 rows (r2 -3.7%, r4 -10.4%, r8 -12.6%, r16 -17.2%, 331..364 GB/s);
+# IQ3_XXS takes 4x2 at 1 row (-3.6%) and 4x1 from 2 rows (-8.6%..-12.9%); NVFP4 and Q8_0 keep original/mma.
+moe_down = [
+  { types = ["Q4_K"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["Q4_K"], columns = 2, units = 1 },
+  { types = ["IQ3_XXS"], rows = [1, 1], columns = 4, units = 2 },
+  { types = ["IQ3_XXS"], columns = 4, units = 1 },
+  { columns = 0, units = 0 },
+]

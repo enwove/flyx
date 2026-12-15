@@ -1014,9 +1014,14 @@ void hand_finish(flyx::plan::FlatResourcePlan& flat, int pull_ahead = 1, uint64_
   flat.rebind_pointers();
 }
 
-uint32_t read_device_u32(const uint8_t* ptr) {
+uint32_t read_device_u32(const uint8_t* ptr, cudaStream_t stream = nullptr) {
   uint32_t v = 0;
-  CK(cudaMemcpy(&v, ptr, sizeof(v), cudaMemcpyDeviceToHost));
+  if (stream) {
+    CK(cudaMemcpyAsync(&v, ptr, sizeof(v), cudaMemcpyDeviceToHost, stream));
+    CK(cudaStreamSynchronize(stream));
+  } else {
+    CK(cudaMemcpy(&v, ptr, sizeof(v), cudaMemcpyDeviceToHost));
+  }
   return v;
 }
 
@@ -1872,15 +1877,15 @@ void test_pageable_stage_pull() {
   StepExecutor exec(table);
   exec.start_pass(lists, compute);
   exec.begin_step(0);
-  EXPECT(read_device_u32(table.current_device_ptr(a)) == 0xA1000000u);
-  EXPECT(read_device_u32(table.current_device_ptr(a) + bytes - 4) == 0xA1000000u + uint32_t(bytes / 4 - 1));
+  EXPECT(read_device_u32(table.current_device_ptr(a), compute) == 0xA1000000u);
+  EXPECT(read_device_u32(table.current_device_ptr(a) + bytes - 4, compute) == 0xA1000000u + uint32_t(bytes / 4 - 1));
   exec.end_step(0);
   exec.begin_step(1);
-  EXPECT(read_device_u32(table.current_device_ptr(b)) == 0xB2000000u);
-  EXPECT(read_device_u32(table.current_device_ptr(b) + bytes - 4) == 0xB2000000u + uint32_t(bytes / 4 - 1));
+  EXPECT(read_device_u32(table.current_device_ptr(b), compute) == 0xB2000000u);
+  EXPECT(read_device_u32(table.current_device_ptr(b) + bytes - 4, compute) == 0xB2000000u + uint32_t(bytes / 4 - 1));
   exec.end_step(1);
   exec.begin_step(2);
-  EXPECT(read_device_u32(table.current_device_ptr(a)) == 0xA1000000u);
+  EXPECT(read_device_u32(table.current_device_ptr(a), compute) == 0xA1000000u);
   exec.end_step(2);
   exec.finish_pass();
   EXPECT(exec.stats().stage_ops == 3);
@@ -1967,8 +1972,8 @@ void test_pageable_multi_piece_stage_ahead2_and_tier_validation() {
       const int tid = rt.find_object_by_key(m.objects[size_t(id)].key);
       const uint8_t* dptr = rt.objects().current_device_ptr(tid);
       const uint32_t want = 0x55000000u + uint32_t(id) * 16u;
-      EXPECT(read_device_u32(dptr) == want);
-      EXPECT(read_device_u32(dptr + piece_bytes - 4) == want + uint32_t(piece_bytes / 4 - 1));
+      EXPECT(read_device_u32(dptr, compute) == want);
+      EXPECT(read_device_u32(dptr + piece_bytes - 4, compute) == want + uint32_t(piece_bytes / 4 - 1));
     }
     rt.executor().end_step(size_t(l));
   }
@@ -2332,8 +2337,8 @@ void test_stream_arena_multipiece_pageable_stage_ring() {
       const int idx = base_idx + k;
       const uint8_t* ptr = table.current_device_ptr(ids[idx]);
       EXPECT(ptr != nullptr);
-      EXPECT(read_device_u32(ptr) == seeds[idx]);
-      EXPECT(read_device_u32(ptr + piece_bytes - 4) == seeds[idx] + uint32_t(piece_bytes / 4 - 1));
+      EXPECT(read_device_u32(ptr, compute) == seeds[idx]);
+      EXPECT(read_device_u32(ptr + piece_bytes - 4, compute) == seeds[idx] + uint32_t(piece_bytes / 4 - 1));
     }
   };
 
@@ -4160,7 +4165,7 @@ void run_tail_decode_preload(TailCase tail_case) {
     for (int L = 0; L < 3; ++L) {
       scope.begin_step(FLYX_RES_STEP_LAYER, L, 0, 0);
       scope.issue_next_pull();
-      EXPECT(read_device_u32(dummy_ptrs[size_t(L)]) == (uint32_t(0xA0 + L) * 0x01010101u));
+      EXPECT(read_device_u32(dummy_ptrs[size_t(L)], compute) == (uint32_t(0xA0 + L) * 0x01010101u));
       scope.end_step();
     }
   };

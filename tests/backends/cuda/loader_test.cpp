@@ -1146,9 +1146,19 @@ void round_planes_placement() {
                   require(addr(sc.plane(i, 16, K, "the test")) == planes + i * plane_gap(K) * sizeof(bf16),
                           "the round set's planes from the start of the session's arena, or the table's offset on");
               const uintptr_t end = planes + (2 * plane_gap(k_max) + size_t(16) * k_max) * sizeof(bf16);
+              const uintptr_t arena_lo = addr(seq->dev_arena);
+              const uintptr_t arena_hi = arena_lo + seq->dev_arena_cap;
+              const size_t kv_bytes = size_t(seq->kv.at(0).cap) * seq->kv.at(0).row;
+              // Single-layer linear KV may live in an independent cuMemAddressReserve VA range (which the driver
+              // can place below dev_arena on Linux); require it either past `end` inside dev_arena or disjoint from it.
+              auto outside_planes = [&](const void* p, size_t bytes) {
+                const uintptr_t lo = addr(p);
+                const bool in_arena = lo >= arena_lo && lo < arena_hi;
+                return in_arena ? (end <= lo) : (lo + bytes <= arena_lo || arena_hi <= lo);
+              };
               require(end <= addr(sc.row_scale) && end <= addr(sc.q8) &&
                           (wide > FLYX_MAX_ROWS) == (sc.abuf != nullptr) && (!sc.abuf || end <= addr(sc.abuf)) &&
-                          end <= addr(seq->kv.at(0).k) && end <= addr(seq->kv.at(0).v),
+                          outside_planes(seq->kv.at(0).k, kv_bytes) && outside_planes(seq->kv.at(0).v, kv_bytes),
                       "nothing else among the planes");
               require(!seq->arena_pieces.va || addr(seq->dev_arena) % vmm_granularity() == 0,
                       "the arena from a boundary of the granularity");

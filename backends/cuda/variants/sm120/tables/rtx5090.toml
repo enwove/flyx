@@ -1,6 +1,12 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 # Tuning table for NVIDIA GeForce RTX 5090, written by `cuda_bench tune` (GB/s of weights streamed in brackets).
 # 2026-11-12..15, RTX 5090 32 GB, CUDA 13 (verified end-to-end on Qwen3.8-27B).
+# 2026-12-15, RTX 5090 32 GB (vast.ai, 170 SMs, L2 96 MB, 400 W), driver 610.57.04, CUDA 13.0.88, flyx 2dd46fbe4:
+# added Qwen4 [[q8_0_tiles]] for hc_up (-6.5%..-13.6%) and gdn_in 256..1024 (-15.4%..-21.5%), IQ4_NL (-2.8%..-7.7%)
+# and NVFP4 rules in moe_gate_up, and moe_down (IQ3_XXS 4x2 -3.2%..-11.3%, Q4_K 4x1 -3.3%..-8.9%).
+# Verified live on the same GPU before/after rebuild: bit-identical FNV-1a on `cuda_bench qwen4 --ops q8_prefill`
+# (dispatch gap 0.0% on hc_up and gdn_in), `cuda_bench moe` matches oracle best, and exact greedy token identity
+# across Inkling-2-Mini-NVFP4 (223 tok/s) and Qwen4-35B-A3B-NVFP4 + DFlash2 (depths 256/4K/16K/32K).
 sku = "rtx5090"
 devices = ["NVIDIA GeForce RTX 5090"]
 # Programmatic dependent launch verified on Qwen3.8-27B UD-Q4_K_XL (+0.9% plain, +2.3% MTP, +0.3% DFlash2).
@@ -8,6 +14,23 @@ pdl = true
 # The table of every sm_120 GPU without one of its own: on an RTX PRO 6000 Blackwell (QUASAR's NVFP4
 # 27B) plain decoding 66.5 -> 77.7 tok/s and DFlash2 229 -> 258 against the defaults (docs/perf/2026-11-20-modal-tables.md).
 architectures = ["12.0"]
+
+# Qwen4-35B-A3B NVFP4 wide Q8_0 projections on gemm_q8_0_pass's 128 x 128 tiles instead of TMA
+# (`cuda_bench qwen4 --ops q8_prefill`, RTX 5090 32 GB, 170 SMs, L2 96 MB, driver 610.57.04, CUDA 13.0.88,
+# 7 samples, bit-identical FNV-1a). Dispatch (TMA) / tiles (us median):
+# - hc_up (8192 x 256, x80): 256 7.9 / 7.4 (-6.5%), 512 13.7 / 13.3, 1024 24.0 / 22.5 (-6.2%),
+#   4096 108.4 / 95.5 (-11.9%), 8192 217.1 / 188.5 (-13.2%), 16384 433.2 / 374.2 (-13.6%).
+# - gdn_in (12288 x 2048, x30): 256 66.8 / 56.5 (-15.4%), 512 121.6 / 95.4 (-21.5%), 1024 183.5 / 181.1
+#   (4096+ stays on TMA128: 693.8 vs 701.7).
+[[q8_0_tiles]]
+n = 8192
+k = 256
+rows = [256, 1048576]
+
+[[q8_0_tiles]]
+n = 12288
+k = 2048
+rows = [256, 1024]
 
 [[gemm]]  # attention q|k|v
 format = "nvfp4"
@@ -555,6 +578,22 @@ moe_gate_up = [
   { types = ["IQ2_XS"], rows = [2, 4], columns = 1, units = 1 },
   { types = ["IQ2_XS"], columns = 2, units = 1 },
   { types = ["IQ3_XXS"], columns = 1, units = 1 },
+  { types = ["IQ4_NL"], rows = [1, 4], columns = 1, units = 1 },
+  { types = ["IQ4_NL"], columns = 2, units = 1 },
+  { types = ["NVFP4"], rows = [1, 1], columns = 1, units = 1 },
+  { types = ["NVFP4"], rows = [2, 6], columns = 0, units = 0 },
+  { types = ["NVFP4"], columns = 2, units = 1 },
+  { columns = 0, units = 0 },
+]
+# `cuda_bench moe` down projection on Inkling-2-Mini's experts (E 128, top 8, H 2304, I 1152), RTX 5090 32 GB
+# (driver 610.57.04, CUDA 13.0.88):
+# IQ3_XXS 4x2 leads original from 2 rows (r2 -4.1%, r4 -4.2%, r6 -7.7%, r8 -9.7%, r16 -11.4%, 694..799 GB/s);
+# Q4_K 4x1 leads original from 6 rows (r6 -4.1%, r8 -4.9%, r16 -8.5%, 1100..1132 GB/s); NVFP4 and Q8_0 keep original/mma.
+moe_down = [
+  { types = ["IQ3_XXS"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["IQ3_XXS"], columns = 4, units = 2 },
+  { types = ["Q4_K"], rows = [1, 4], columns = 0, units = 0 },
+  { types = ["Q4_K"], columns = 4, units = 1 },
   { columns = 0, units = 0 },
 ]
 # The bf16 MXFP4 expert passes' tasks (gpt-oss's experts with bf16 inputs, mxfp4_bf16_pass; the defaults in
