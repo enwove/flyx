@@ -250,24 +250,7 @@ void ExpertHeatTable::walk_tree(const interfaces::ModuleNode& node,
 void ExpertHeatTable::seed_from_model_tree(const interfaces::ModuleNode& root) {
   std::map<int, std::vector<double>> priors;
   walk_tree(root, &priors);
-  bool changed = false;
-  for (const auto& [p, vec] : priors) {
-    if (vec.empty()) continue;
-    auto& ls = ensure_layer(p, int(vec.size()));
-    if (is_non_uniform(vec)) {
-      std::vector<double> norm;
-      normalize_probs(norm, vec);
-      if (!ls.has_prior || l1_distance(ls.prior, norm) > 1e-6) {
-        ls.prior = std::move(norm);
-        ls.has_prior = true;
-        ls.empirical_prior = false;
-        any_signal_ = true;
-        recompute_base(ls);
-        if (recompute_blended(ls) > 1e-6) changed = true;
-      }
-    }
-  }
-  if (changed) ++version_;
+  seed_priors(priors);
 }
 
 void ExpertHeatTable::seed_from_manifest(const interfaces::ResourceManifest& manifest) {
@@ -285,6 +268,10 @@ void ExpertHeatTable::seed_from_manifest(const interfaces::ResourceManifest& man
       vec[size_t(o.expert_first + i)] = per_exp;
     }
   }
+  seed_priors(priors);
+}
+
+void ExpertHeatTable::seed_priors(const std::map<int, std::vector<double>>& priors) {
   bool changed = false;
   for (const auto& [p, vec] : priors) {
     if (vec.empty()) continue;
@@ -446,19 +433,6 @@ void ExpertHeatTable::clear_active_decode() {
 bool ExpertHeatTable::has_active_decode(int phys_layer) const {
   auto it = layers_.find(phys_layer);
   return it != layers_.end() && it->second.active_decode_hits > 0;
-}
-
-void ExpertHeatTable::clear_prompt() {
-  bool changed = false;
-  for (auto& [p, ls] : layers_) {
-    if (ls.prompt_hits == 0 && ls.active_decode_hits == 0) continue;
-    ls.prompt_hits = 0;
-    ls.last_prompt_share.clear();
-    ls.active_decode_counts.clear();
-    ls.active_decode_hits = 0;
-    if (recompute_blended(ls) >= kMinReplanL1Shift) changed = true;
-  }
-  if (changed) ++version_;
 }
 
 void ExpertHeatTable::clear() {

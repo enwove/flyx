@@ -65,9 +65,6 @@ class ExpertHeatTable {
 
   bool has_active_decode(int phys_layer) const;
 
-  // Clear prompt-specific specialization (reverts to base prior + decode EMA).
-  void clear_prompt();
-
   // Clear all state and reset version to 0.
   void clear();
 
@@ -114,6 +111,7 @@ class ExpertHeatTable {
   LayerState& ensure_layer(int phys_layer, int n_experts);
   void recompute_base(LayerState& ls);
   double recompute_blended(LayerState& ls);
+  void seed_priors(const std::map<int, std::vector<double>>& priors);
   void walk_tree(const interfaces::ModuleNode& node, std::map<int, std::vector<double>>* priors_by_layer);
 
   std::map<int, LayerState> layers_;
