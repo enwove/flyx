@@ -153,6 +153,8 @@ flyx monitor http://127.0.0.1:18080 --key YOUR_KEY --interval 1
 flyx monitor http://127.0.0.1:8080 --once --for 4   # single plain-text frame after 4 s of history
 ```
 
+The panel shows the model's state and the running request, then tiles: decode speed, speculation and time to first token, then the machine as the web dashboard's System strip shows it. That is the CPU (with flyx's cores), RAM and VRAM (flyx's part `█`, other programs' `▒`), the disks (read and written), the GPU's link (to and from the GPU) and the GPU (load, temperature, power, and what limits its clocks where the tile has room). The link, GPU and VRAM tiles appear only when the server reports device figures. The machine's tiles go six to a row at 161 columns or more, three at 80 or more, and two below that. Under the tiles come the sessions' context fill, the totals and the recent requests. The panel polls `/v1/telemetry?pcie=1`, so the server samples the GPU link for as long as a monitor or the `flyx serve` panel runs. `--once` writes a frame cut to `COLUMNS` (default 120) when stdout is not a terminal.
+
 | Mode | Hotkeys |
 |---|---|
 | `flyx serve` embedded panel | `l` full log · `o` open browser dashboard · `space` freeze · `q` twice stop server |

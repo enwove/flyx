@@ -29,7 +29,8 @@
 #                        prompt set vs plain decoding and bifill-dv's references (check_dv.py: its counting and
 #                        scoring, and its rounds against the teacher-forced reference's, tested in check_dv_test.py)
 #   apps/flyx-server/    the stored responses and the HTTP API (run against a live server)
-#   apps/flyx-cli/       the command line's file paths and flags, flyx bench on a prompt set (the tiny model)
+#   apps/flyx-cli/       the command line's file paths and flags, flyx bench on a prompt set (the tiny model),
+#                        flyx monitor's frame (a stand-in server)
 #   apps/common/         numbers given on the command line, the drafters fetched beside a model
 #   bench/ab/            two builds' records of one prompt set compared answer for answer, round for round
 #                        (same_runs.py)
@@ -564,6 +565,8 @@ flyx_add_py_test(cli_solve_plan ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/solve_
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(cli_usage ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/usage.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
+flyx_add_py_test(cli_monitor_frame ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/monitor_frame.py
+                 ARGS $<TARGET_FILE:flyx-cli> TIMEOUT 120)
 flyx_add_py_test(cli_pack ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/pack_cli.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS} FIXTURES gguf_assets)
 flyx_add_py_test(server_ephemeral_port ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/ephemeral_port.py

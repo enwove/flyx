@@ -7,9 +7,10 @@
 //   flyx monitor [URL] [--key KEY] [--interval SECONDS] [--once [--for SECONDS]]
 //
 // The model's state and the running request, decode speed, speculation,
-// prefill and time to first token, the GPU (load, memory, temperature,
-// power), the process's CPU, the resident sessions, system RAM, totals and
-// the recent requests. Keys: q quit, space freeze, r refresh.
+// prefill and time to first token, the machine as the web page's System strip
+// shows it (CPU, RAM, disks, the GPU's link, the GPU, VRAM, flyx's part of
+// each that has one), the resident sessions, totals and the recent requests.
+// Keys: q quit, space freeze, r refresh.
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -123,6 +124,39 @@ bool flag(const json& j, const char* key, bool dflt = false) {
   return j.is_object() && j.contains(key) && j[key].is_boolean() ? j[key].get<bool>() : dflt;
 }
 bool has(const json& j, const char* key) { return j.is_object() && j.contains(key) && j[key].is_number(); }
+const json& field(const json& j, const char* key) {
+  static const json none;
+  return j.is_object() && j.contains(key) ? j[key] : none;
+}
+
+// Bytes a second in MB/s or GB/s (decimal, as the web page writes them).
+std::string rate_text(double b) {
+  if (b < 0) return "-";
+  return b >= 1e9 ? num(b / 1e9, b >= 1e10 ? 0 : 1) + " GB/s" : num(b / 1e6, b < 1e7 ? 1 : 0) + " MB/s";
+}
+// Two rates in the unit their sum is written in (the tile's figure).
+struct RatePair {
+  std::string a, b, unit;
+};
+RatePair rate_pair(double a, double b) {
+  const bool giga = a + b >= 1e9;
+  auto f = [&](double v) { return giga ? num(v / 1e9, 1) : num(v / 1e6, v < 1e7 ? 1 : 0); };
+  return {f(a), f(b), giga ? "GB/s" : "MB/s"};
+}
+// The top of an auto scale, as the web page's: 1, 2 or 5 times a power of ten, above the largest of v, at least floor.
+double nice_top(const std::vector<double>& v, double floor) {
+  double m = floor;
+  for (double x : v) m = std::max(m, x * 1.08);
+  const double p = std::pow(10.0, std::floor(std::log10(m)));
+  for (double f : {1.0, 2.0, 5.0})
+    if (f * p >= m) return f * p;
+  return 10 * p;
+}
+std::string top_text(double top) {
+  return top >= 1e9 ? num(top / 1e9) + " GB/s" : num(top / 1e6, top < 1e6 ? 1 : 0) + " MB/s";
+}
+// a where it fits in w columns, else b.
+std::string fits(const std::string& a, const std::string& b, int w) { return width(a) <= w ? a : b; }
 
 std::string clock_time(double at) {
   const std::time_t t = std::time_t(at);
@@ -155,9 +189,15 @@ struct AltScreen {
   AltScreen& operator=(const AltScreen&) = delete;
 };
 
+// The machine over the samples, for the System tiles: each series takes a value every sample (-1: none that time),
+// so every chart ends at the same second.
 struct History {
-  std::deque<double> util, power, cpu;
-  double last_cpu_s = -1, last_at = 0;
+  std::deque<double> cpu, disk, pcie, gpu;  // the machine's CPU (% of all its cores), its disks' and the GPU link's
+                                            // bytes a second, the GPU's load (%)
+  // Now: flyx's CPU (% of one core), the machine's, the disks' reads and writes (bytes a second); -1 not known.
+  double own_cpu = -1, machine_cpu = -1, disk_read = -1, disk_written = -1;
+  // The sample before: its time and counters (-1: none).
+  double at = 0, own_cpu_s = -1, cpu_s = -1, read = -1, written = -1;
   void push(std::deque<double>* d, double v) {
     d->push_back(v);
     if (d->size() > 200) d->pop_front();
@@ -165,6 +205,36 @@ struct History {
 };
 
 std::vector<double> vec(const std::deque<double>& d) { return {d.begin(), d.end()}; }
+std::vector<double> tail(const std::deque<double>& d, int n) {
+  return {d.end() - std::min<long>(long(d.size()), std::max(0, n)), d.end()};
+}
+
+// One answer into the history: the rates of its counters since the answer before (a counter that went back, a disk
+// gone or a reset, gives none).
+void observe(const json& t, History* h) {
+  const json &sys = field(t, "system"), &proc = field(t, "process"), &dev = field(t, "device");
+  const double at = get(t, "sampled_at"), dt = at - h->at;
+  const bool after = h->at > 0 && dt > 0;
+  auto since = [&](double now, double before) {
+    return after && before >= 0 && now >= before ? (now - before) / dt : -1.0;
+  };
+  const double own_s = get(proc, "cpu_s", -1), cpu_s = get(sys, "cpu_s") > 0 ? get(sys, "cpu_s") : -1;
+  const double cpus = get(sys, "cpus");
+  const double read = get(sys, "disk_read_bytes", -1), written = get(sys, "disk_written_bytes", -1);
+  const double own = since(own_s, h->own_cpu_s), busy = cpus > 0 ? since(cpu_s, h->cpu_s) : -1;
+  h->own_cpu = own >= 0 ? own * 100 : -1;
+  h->machine_cpu = busy >= 0 ? std::min(100.0, busy / cpus * 100) : -1;
+  const double r = since(read, h->read), w = since(written, h->written);
+  const bool disk = r >= 0 && w >= 0;
+  h->disk_read = disk ? r : -1;
+  h->disk_written = disk ? w : -1;
+  h->at = at, h->own_cpu_s = own_s, h->cpu_s = cpu_s, h->read = read, h->written = written;
+  const double to = get(dev, "pcie_to_gpu_bytes_s", -1), from = get(dev, "pcie_from_gpu_bytes_s", -1);
+  h->push(&h->cpu, h->machine_cpu);
+  h->push(&h->disk, disk ? r + w : -1);
+  h->push(&h->pcie, to >= 0 && from >= 0 ? to + from : -1);
+  h->push(&h->gpu, get(dev, "util", -1));
+}
 
 class TelemetrySampler {
  public:
@@ -176,7 +246,7 @@ class TelemetrySampler {
   bool sample() {
     httplib::Headers h;
     if (!key_.empty()) h.emplace("Authorization", "Bearer " + key_);
-    auto res = cli_.Get("/v1/telemetry?recent=40", h);
+    auto res = cli_.Get("/v1/telemetry?recent=40&pcie=1", h);  // pcie=1: the GPU link's traffic, as the web page's
     if (!res) {
       err_ = "cannot reach " + url_ + ": " + httplib::to_string(res.error());
       return false;
@@ -197,38 +267,26 @@ class TelemetrySampler {
     }
     t_ = std::move(next);
     err_.clear();
-    const json& d = t_["device"];
-    if (d.is_object()) {
-      hist_.push(&hist_.util, get(d, "util"));
-      hist_.push(&hist_.power, get(d, "power_w"));
-    }
-    const double cpu_s = get(t_["process"], "cpu_s"), at = get(t_, "sampled_at");
-    if (hist_.last_cpu_s >= 0 && at > hist_.last_at && cpu_s >= hist_.last_cpu_s) {
-      cpu_pct_ = (cpu_s - hist_.last_cpu_s) / (at - hist_.last_at) * 100;
-      hist_.push(&hist_.cpu, cpu_pct_);
-    }
-    hist_.last_cpu_s = cpu_s;
-    hist_.last_at = at;
+    observe(t_, &hist_);
     return true;
   }
 
   const json& telemetry() const { return t_; }
   const History& history() const { return hist_; }
   const std::string& error() const { return err_; }
-  double cpu_pct() const { return cpu_pct_; }
 
  private:
   std::string url_, key_, err_;
   httplib::Client cli_;
   json t_;
   History hist_;
-  double cpu_pct_ = -1;
 };
 
 // ---- the panel ---------------------------------------------------------------------------------
 
 struct Tile {
   std::string title, big, sub, chart;
+  std::string scale = {};  // the chart's top, at the right of the title where it fits
 };
 
 struct TermStyle {
@@ -264,6 +322,15 @@ struct TermStyle {
     return c + std::string(size_t(std::max(0, w - width(c))), ' ');
   }
 
+  // A bar of w cells: own's share full, others' shaded, the rest free.
+  std::string bar2(double own, double others, int w) const {
+    auto cells = [&](double f) {
+      return int(std::lround(std::max(0.0, std::min(1.0, std::isfinite(f) ? f : 0.0)) * w));
+    };
+    const int a = cells(own), b = std::max(0, std::min(w, cells(own + others)) - a);
+    return paint(kAccent, repeat("█", a)) + paint(kAccent, repeat("▒", b)) + paint(kDim, repeat("░", w - a - b));
+  }
+
   // A bar of w cells, frac of them full.
   std::string bar(double frac, int w, const char* code) const {
     frac = std::max(0.0, std::min(1.0, std::isfinite(frac) ? frac : 0.0));
@@ -296,8 +363,14 @@ struct TermStyle {
     std::string top, l1, l2, l3, bottom;
     for (size_t i = 0; i < row.size(); ++i) {
       const std::string gap = i ? " " : "";
-      const std::string t = " " + row[i].title + " ";
-      top += gap + paint(kDim, "┌─") + t + paint(kDim, repeat("─", w - 3 - width(t)) + "┐");
+      // "┌─ title ─── scale ─┐": the scale where it fits, the title cut where it does not.
+      const std::string& title = row[i].title;
+      const std::string t = " " + (width(title) > w - 6 ? fit(title, std::max(0, w - 6)) : title) + " ";
+      const std::string s = row[i].scale.empty() ? "" : " " + row[i].scale + " ";
+      const int fill = w - 4 - width(t) - width(s);
+      top += gap + paint(kDim, "┌─") + t +
+             (!s.empty() && fill >= 1 ? paint(kDim, repeat("─", fill) + s + "─┐")
+                                      : paint(kDim, repeat("─", w - 3 - width(t)) + "┐"));
       l1 += gap + paint(kDim, "│ ") + pad(row[i].big, inner) + paint(kDim, " │");
       l2 += gap + paint(kDim, "│ ") + pad(row[i].sub, inner) + paint(kDim, " │");
       l3 += gap + paint(kDim, "│ ") + pad(row[i].chart, inner) + paint(kDim, " │");
@@ -374,12 +447,17 @@ struct TermStyle {
     out->push_back("");
   }
 
+  // The model's tiles (speed, speculation, time to first token), then the machine's as the web page's System strip
+  // has them: CPU, RAM, disks, and with a device's figures the GPU's link, the GPU and VRAM.  Six of the machine's to a
+  // row where they fit (the model's three each over two of them), else three, else two.
   void render_tiles(const json& t, const json& model, const json& state, const json& dev, const json& recent,
-                    const std::string& phase, const History& h, double cpu_pct, int cols,
-                    std::vector<std::string>* out) const {
-    const bool loaded = flag(model, "loaded");
-    const int per_row = cols >= 4 * 24 + 3 ? 4 : 2;
-    const int tw = (cols - (per_row - 1)) / per_row, cw = tw - 4;
+                    const std::string& phase, const History& h, int cols, std::vector<std::string>* out) const {
+    constexpr int kTileMin = 26;  // the widest detail line ("FLYX 25.1 · others 1.2") in a tile
+    const bool gpu = dev.is_object();
+    const bool six = gpu && cols >= 6 * kTileMin + 5;
+    const int per_row = six ? 6 : cols >= 3 * kTileMin + 2 ? 3 : 2;
+    const int sys_w = (cols - (per_row - 1)) / per_row, model_w = six ? 2 * sys_w + 1 : sys_w;
+    const int cw = model_w - 4, sw = sys_w - 4;
     std::vector<double> per_second;
     const json& rates = t.contains("rates") && t["rates"].is_object() ? t["rates"] : json::object();
     if (rates.contains("output_per_second") && rates["output_per_second"].is_array())
@@ -424,41 +502,78 @@ struct TermStyle {
                                            (prefill_ms > 0 ? grouped(static_cast<long long>(fresh * 1000 / prefill_ms)) : "-") +
                                            " tok/s"),
                      spark(ttft, cw, 0, kCool)});
-    if (dev.is_object()) {
+
+    std::vector<Tile> machine;
+    const json &sys = field(t, "system"), &proc = field(t, "process"), &mem = field(t, "memory");
+    const double cpus = get(sys, "cpus");
+    // flyx's cores, no more than the machine's (two counters read a moment apart).
+    double own_cores = h.own_cpu < 0 ? -1 : h.own_cpu / 100;
+    if (own_cores >= 0 && h.machine_cpu >= 0 && cpus > 0) own_cores = std::min(own_cores, h.machine_cpu * cpus / 100);
+    const std::string cores = own_cores < 0 || cpus <= 0 ? "-" : num(own_cores, 1) + " / " + num(cpus) + " cores";
+    machine.push_back({"CPU", paint(kBold, h.machine_cpu < 0 ? "-" : num(h.machine_cpu) + " %"),
+                       paint(kDim, "FLYX " + cores), spark(vec(h.cpu), sw, 100, kAccent), "100%"});
+    // flyx's memory as the web page counts it: resident, and the page-locked memory the GPU reads (process.ram).
+    const double ram_total = get(sys, "ram_total"), ram_used = std::max(0.0, ram_total - get(sys, "ram_available"));
+    const double ram_own = std::min(get(proc, "ram", get(proc, "rss")), ram_used);
+    machine.push_back({"RAM", paint(kBold, ram_total > 0 ? gib(ram_used) + " GiB" : "-"),
+                       paint(kDim, "FLYX " + mem_text(ram_own) +
+                                       (ram_total > 0 ? " · " + num(ram_used / ram_total * 100) + "%" : "")),
+                       ram_total > 0 ? bar2(ram_own / ram_total, (ram_used - ram_own) / ram_total, sw) : "",
+                       ram_total > 0 ? gib(ram_total) + " GiB" : ""});
+    const std::vector<double> disk = tail(h.disk, sw);
+    const double disk_top = nice_top(disk, 1e6);
+    std::string disk_sub;
+    if (h.disk_read >= 0) {
+      const RatePair p = rate_pair(h.disk_read, h.disk_written);
+      const std::string both = "read " + p.a + " · write " + p.b;
+      disk_sub = fits(both + " " + p.unit, both, sw);
+    }
+    machine.push_back({"Disk", paint(kBold, h.disk_read < 0 ? "-" : rate_text(h.disk_read + h.disk_written)),
+                       paint(kDim, disk_sub), spark(disk, sw, disk_top, kAccent), top_text(disk_top)});
+    if (gpu) {
+      const double to = get(dev, "pcie_to_gpu_bytes_s", -1), from = get(dev, "pcie_from_gpu_bytes_s", -1);
+      const std::vector<double> link = tail(h.pcie, sw);
+      const double link_top = nice_top(link, 1e8);
+      std::string link_sub;
+      if (to >= 0 && from >= 0) {
+        const RatePair p = rate_pair(to, from);
+        const std::string both = "H2D " + p.a + " · D2H " + p.b;
+        link_sub = fits(both + " " + p.unit, both, sw);
+      }
+      const double gen = get(dev, "pcie_gen"), lanes = get(dev, "pcie_width");
+      machine.push_back({"PCIe" + (gen > 0 && lanes > 0 ? " gen " + num(gen) + " x" + num(lanes) : std::string()),
+                         paint(kBold, to >= 0 && from >= 0 ? rate_text(to + from) : "-"), paint(kDim, link_sub),
+                         spark(link, sw, link_top, kAccent), top_text(link_top)});
       // The device's own name: the server gives its figures with no model loaded too.
       const std::string name = !str(dev, "name").empty() ? str(dev, "name") : str(model, "device");
       const std::string short_name = name.rfind("NVIDIA GeForce ", 0) == 0 ? name.substr(15) : name;
-      const std::string limits = str(dev, "clock_limits");
-      tiles.push_back({"GPU load", paint(kBold, num(get(dev, "util")) + " %"),
-                       paint(kDim, short_name + " · " + num(get(dev, "sm_clock_mhz")) + " MHz" +
-                                       (limits.empty() || limits == "idle" ? "" : " · " + limits)),
-                       spark(vec(h.util), cw, 100, kAccent)});
+      const double temp = get(dev, "temp_c", -1), power = get(dev, "power_w", -1);
+      const double limit = get(dev, "power_limit_w", -1);
+      const std::string heat =
+          temp < 0 ? "" : paint(temp >= 83 ? kHot : temp >= 70 ? kWarm : kDim, num(temp) + " °C") + paint(kDim, " · ");
+      const std::string watts = paint(kDim, (power < 0 ? std::string("-") : num(power)) +
+                                                (limit > 0 ? " / " + num(limit) : "") + " W");
+      const std::string limits = str(dev, "clock_limits");  // what holds the clocks back, when something does
+      const std::string gpu_sub = heat + watts;
+      const bool limited = !limits.empty() && limits != "idle";
+      machine.push_back({"GPU" + (short_name.empty() ? "" : " " + short_name),
+                         paint(kBold, has(dev, "util") ? num(get(dev, "util")) + " %" : "-"),
+                         limited ? fits(gpu_sub + paint(kWarm, " · " + limits), gpu_sub, sw) : gpu_sub,
+                         spark(vec(h.gpu), sw, 100, kAccent), "100%"});
+      // flyx's VRAM: the engine's ledger and the CUDA runtime's own.
       const double used = get(dev, "mem_used"), total = get(dev, "mem_total");
-      tiles.push_back({"VRAM", paint(kBold, gib(used) + " / " + gib(total) + " GiB"),
-                       paint(kDim, loaded ? "engine " + gib(get(t["memory"], "ledger_used")) + " of " +
-                                                gib(get(t["memory"], "ledger_budget")) + " GiB"
-                                          : "model not loaded"),
-                       bar(total > 0 ? used / total : 0, cw, kAccent)});
-      const double temp = get(dev, "temp_c");
-      const char* hot = temp >= 83 ? kHot : temp >= 70 ? kWarm : kAccent;
-      tiles.push_back({"GPU temp", paint(kBold, num(temp) + " °C"),
-                       paint(kDim, has(dev, "fan") ? "fan " + num(get(dev, "fan")) + " %" : ""),
-                       bar(temp / 100, cw, hot)});
-      tiles.push_back({"Power", paint(kBold, num(get(dev, "power_w")) + " W"),
-                       paint(kDim, "of " + num(get(dev, "power_limit_w")) + " W · PCIe " +
-                                       num(get(dev, "pcie_gen")) + " x" + num(get(dev, "pcie_width"))),
-                       spark(vec(h.power), cw, get(dev, "power_limit_w"), kWarm)});
-    } else {
-      for (const char* title : {"GPU load", "VRAM", "GPU temp", "Power"})
-        tiles.push_back({title, paint(kDim, "-"), paint(kDim, loaded ? "no device figures" : "model not loaded"), ""});
+      const double own = std::min(used, get(mem, "ledger_used") + get(mem, "runtime"));
+      machine.push_back({"VRAM", paint(kBold, total > 0 ? gib(used) + " GiB" : "-"),
+                         paint(kDim, "FLYX " + gib(own) + " · others " + gib(std::max(0.0, used - own))),
+                         total > 0 ? bar2(own / total, (used - own) / total, sw) : "",
+                         total > 0 ? gib(total) + " GiB" : ""});
     }
-    tiles.push_back({"CPU", paint(kBold, cpu_pct < 0 ? "-" : num(cpu_pct, 1) + " %"),
-                     // flyx's memory as the dashboard counts it: resident, and the page-locked memory the GPU reads
-                     // (process.ram), not the working set alone.
-                     paint(kDim, "of a core · RAM " + mem_text(get(t["process"], "ram", get(t["process"], "rss")))),
-                     spark(vec(h.cpu), cw, 0, kCool)});
-    for (size_t i = 0; i < tiles.size(); i += size_t(per_row))
-      draw_tiles({tiles.begin() + long(i), tiles.begin() + long(std::min(tiles.size(), i + size_t(per_row)))}, tw, out);
+    auto rows = [&](const std::vector<Tile>& v, int per, int w) {
+      for (size_t i = 0; i < v.size(); i += size_t(per))
+        draw_tiles({v.begin() + long(i), v.begin() + long(std::min(v.size(), i + size_t(per)))}, w, out);
+    };
+    rows(tiles, six ? 3 : per_row, model_w);
+    rows(machine, per_row, sys_w);
     out->push_back("");
   }
 
@@ -475,9 +590,6 @@ struct TermStyle {
       left.push_back(label + bar(ctx > 0 ? tok / ctx : 0, std::max(4, lw - width(label) - width(pct) - 1), kAccent) +
                      pct);
     }
-    const double ram_total = get(t["system"], "ram_total"), ram_used = ram_total - get(t["system"], "ram_available");
-    const std::string ram = "System RAM  " + gib(ram_used) + " / " + gib(ram_total) + " GiB ";
-    left.push_back(ram + bar(ram_total > 0 ? ram_used / ram_total : 0, std::max(4, lw - width(ram) - 1), kAccent));
     const json& tt = t["totals"];
     const double prompt_total = get(tt, "prompt_tokens");
     left.push_back(paint(kAccent, "Totals"));
@@ -555,7 +667,7 @@ struct TermStyle {
 
   // The panel for `cols` x `rows` (the recent requests take the rows left).
   std::vector<std::string> render(const json& t, const std::string& url, bool frozen, const History& h, int cols,
-                                  int rows, double cpu_pct) const {
+                                  int rows) const {
     const json& model = t["model"];
     const json& state = t["state"];
     const json& dev = t["device"];
@@ -589,7 +701,7 @@ struct TermStyle {
     std::vector<std::string> out;
     render_header(t, model, load, phase, load_state, progress, url, frozen, cols, &out);
     render_state_bar(state, phase, progress, detail, cols, &out);
-    render_tiles(t, model, state, dev, recent, phase, h, cpu_pct, cols, &out);
+    render_tiles(t, model, state, dev, recent, phase, h, cols, &out);
 
     const bool side = cols >= 120;
     const int lw = side ? cols * 36 / 100 : cols;
@@ -609,6 +721,7 @@ struct TermStyle {
       out.push_back("");
       out.insert(out.end(), right_col.begin(), right_col.end());
     }
+    if (int(out.size()) > rows) out.resize(size_t(std::max(0, rows)));  // a short screen: the keys under it stay
     return out;
   }
 };
@@ -705,15 +818,15 @@ int run(int argc, char** argv) {
       style.color = false;
       cols = os::env_int(env::kColumns, 120, apps::kMinTerminalCols, 10000);
     }
-    // Samples over `seconds` (two at least: the CPU figure is a difference), then one frame.
+    // Samples over `seconds` (two at least: the CPU and disk figures are differences), then one frame.
     const int n = std::max(2, int(o.once_seconds / o.interval) + 1);
     for (int i = 0; i < n; ++i) {
       if (i) os::sleep_ms(int(o.interval * 1000));
       if (!sampler.sample()) return std::fprintf(stderr, "flyx monitor: %s\n", sampler.error().c_str()), 1;
     }
-    for (const auto& line :
-         style.render(sampler.telemetry(), o.url, false, sampler.history(), cols, 1000, sampler.cpu_pct()))
-      std::printf("%s\n", line.c_str());
+    // Each line cut to the width, as the live panel's.
+    for (const auto& line : style.render(sampler.telemetry(), o.url, false, sampler.history(), cols, 1000))
+      std::printf("%s\n", style.cut(line, cols).c_str());
     return 0;
   }
 
@@ -735,7 +848,7 @@ int run(int argc, char** argv) {
     std::vector<std::string> lines;
     if (ok || !sampler.telemetry().is_null()) {
       try {
-        lines = style.render(sampler.telemetry(), o.url, frozen, sampler.history(), cols, rows - 3, sampler.cpu_pct());
+        lines = style.render(sampler.telemetry(), o.url, frozen, sampler.history(), cols, rows - 3);
       } catch (const std::exception& e) {
         lines = {style.paint(kHot, fit(std::string("monitor render error: ") + e.what(), cols))};
       }
@@ -791,8 +904,7 @@ void serve_dashboard(ServeView* v) {
       for (const auto& l : recent_logs(size_t(std::max(1, rows - 5)))) lines.push_back(fit(l, cols));
     } else {
       try {
-        lines = style.render(sampler.telemetry(), v->url, frozen, sampler.history(), cols, rows - 4 - kLogRows,
-                             sampler.cpu_pct());
+        lines = style.render(sampler.telemetry(), v->url, frozen, sampler.history(), cols, rows - 4 - kLogRows);
       } catch (const std::exception& e) {
         lines = {style.paint(kHot, fit(std::string("dashboard render error: ") + e.what(), cols))};
       }
