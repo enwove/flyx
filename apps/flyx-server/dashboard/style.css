@@ -703,9 +703,14 @@ hr.div { border: 0; border-top: 1px solid var(--border); margin: 20px 0 16px; }
 /* chat */
 .chat { display: grid; grid-template-rows: minmax(0, 1fr) auto; grid-template-columns: minmax(0, 1fr); flex: 1; min-height: 0; }
 .msgs { overflow-y: auto; padding: 32px 28px 16px; }
-/* The history, from the button at the page's top right: the conversations kept in this browser, the newest first. */
+/* At the page's top right: a new conversation, and the history (the conversations kept in this browser, the newest
+   first) under its button. */
 .chat { position: relative; }
-.histwrap { position: absolute; top: 10px; right: 14px; z-index: 6; }
+.chat-tools { position: absolute; top: 10px; right: 14px; z-index: 6; display: flex; align-items: center; gap: 6px; }
+.chat-tools > .btn { height: 30px; background: var(--surface); }
+.chat-tools > .btn:hover { background: var(--surface-2); }
+.chat-tools > .btn svg.i { width: 14px; height: 14px; }
+.histwrap { position: relative; }
 .histwrap > .iconbtn { background: var(--surface); }
 .hist { position: absolute; right: 0; top: calc(100% + 6px); width: min(340px, calc(100vw - 48px)); display: flex; flex-direction: column;
         max-height: min(520px, calc(100vh - 160px)); background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-md);
