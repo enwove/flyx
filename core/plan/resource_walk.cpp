@@ -118,8 +118,9 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
   // allocation at each insertion once, independently of the ring capacity.
   struct Allocation { uint64_t bytes; size_t front; };
   std::vector<Allocation> allocs;
-  std::vector<int> alloc_slot;
   std::vector<uint8_t> alloc_released;
+  // The allocations each slot's pull read since that slot was last reclaimed (a reclaim marks exactly these).
+  std::vector<std::vector<int>> slot_allocs(static_cast<size_t>(ring_slots));
 
   uint64_t live_now = 0;
   uint64_t peak_live = 0;
@@ -131,7 +132,6 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
       const uint64_t len = align_up(p.bytes);
       const int id = int(allocs.size());
       allocs.push_back({len, front_idx});
-      alloc_slot.push_back(-1);
       alloc_released.push_back(0);
       auto& q = pending[{p.object, p.slice, p.offset, p.bytes}];
       next.push_back(-1);
@@ -151,14 +151,16 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
         const int aid = it->second.first;
         it->second.first = next[size_t(aid)];
         if (it->second.first < 0) pending.erase(it);
-        alloc_slot[size_t(aid)] = slot;
+        slot_allocs[size_t(slot)].push_back(aid);
       }
     }
   };
   auto emit_reclaim = [&](int slot) {
-    for (size_t i = front_idx; i < allocs.size(); ++i) {
-      if (alloc_slot[i] == slot) alloc_released[i] = 1;
+    // Every allocation at or past the front whose pull read `slot` (those before the front are released already).
+    for (const int aid : slot_allocs[size_t(slot)]) {
+      if (size_t(aid) >= front_idx) alloc_released[size_t(aid)] = 1;
     }
+    slot_allocs[size_t(slot)].clear();
     while (front_idx < allocs.size() && alloc_released[front_idx] != 0) {
       live_now -= allocs[front_idx].bytes;
       ++front_idx;
@@ -291,15 +293,21 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   std::vector<Gap> gaps;
   std::vector<WeightRun> weights(m.objects.size());
   if (!options.detail) {
+    // The bytes of each object a whole read-only use may run (a weight with bytes the plan does not lend), else 0:
+    // read once per object here rather than from the object on every use.
+    std::vector<uint64_t> whole_weight_bytes(m.objects.size(), 0);
+    for (size_t id = 0; id < m.objects.size(); ++id) {
+      const ResourceObject& o = m.objects[id];
+      if (is_weight_kind(o.kind) && plan.keep[id] != Keep::lent) whole_weight_bytes[id] = o.bytes;
+    }
     for (size_t s = 0; s < n; ++s) {
       for (const auto& u : m.steps[s].uses) {
         if (u.object < 0 || size_t(u.object) >= m.objects.size()) return invalid("a use names no object");
         const size_t id = size_t(u.object);
         auto& run = weights[id];
         if (run.first == -2) continue;
-        const auto& o = m.objects[id];
-        if (!is_weight_kind(o.kind) || plan.keep[id] == Keep::lent || !o.bytes || u.slice != 0 ||
-            u.offset != 0 || u.bytes != o.bytes || u.access != Access::read ||
+        const uint64_t whole = whole_weight_bytes[id];
+        if (!whole || u.slice != 0 || u.offset != 0 || u.bytes != whole || u.access != Access::read ||
             run.last == int(s)) {
           run.first = -2;
           continue;
@@ -429,18 +437,31 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   };
 
   using Interval = std::pair<uint64_t, uint64_t>;  // [begin, end)
+  // Adds [begin, end) to the union `xs`. Every list given here is sorted with each interval starting past the end of
+  // the one before it (built by this function, a one-interval start, or such a list cut to one range), so the union is
+  // one splice in place: the list that sorting all intervals and merging each into the last (start <= its end) gives.
   const auto merge_into = [](std::vector<Interval>& xs, uint64_t begin, uint64_t end) {
     if (begin >= end) return;
-    xs.push_back({begin, end});
-    std::sort(xs.begin(), xs.end());
-    std::vector<Interval> merged;
-    for (const Interval& x : xs) {
-      if (!merged.empty() && x.first <= merged.back().second)
-        merged.back().second = std::max(merged.back().second, x.second);
-      else
-        merged.push_back(x);
+    if (xs.empty() || begin > xs.back().second) {
+      xs.push_back({begin, end});
+      return;
     }
-    xs = std::move(merged);
+    // The first interval ending at or past `begin`: those before it end before `begin` and stay apart.
+    auto lo = std::lower_bound(xs.begin(), xs.end(), begin,
+                               [](const Interval& x, uint64_t v) { return x.second < v; });
+    auto hi = lo;
+    uint64_t b = begin, e = end;
+    while (hi != xs.end() && hi->first <= e) {
+      b = std::min(b, hi->first);
+      e = std::max(e, hi->second);
+      ++hi;
+    }
+    if (lo == hi) {
+      xs.insert(lo, {b, e});
+    } else {
+      *lo = {b, e};
+      xs.erase(lo + 1, hi);
+    }
   };
   auto granule_union_bytes = [&](const std::vector<Interval>& ivs, uint64_t g, uint64_t cap) -> uint64_t {
     uint64_t touched = 0;
@@ -582,6 +603,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   };
 
+  r.gaps.reserve(gaps.size());  // every weight gap, at least
   auto process_piece = [&](std::pair<int, int> key, const std::vector<PieceUse>& uses) {
     const ResourceObject& o = m.objects[size_t(key.first)];
     const Keep how = plan.keep[size_t(key.first)];
@@ -1434,32 +1456,31 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   return r;
 }
 
-std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const ResourceManifest& manifest, int obj_id) {
-  if (obj_id < 0 || size_t(obj_id) >= manifest.objects.size()) return {};
-  const ResourceObject& o = manifest.objects[size_t(obj_id)];
+namespace {
+
+bool is_active_state_object(const ResourceObject& o) {
   const bool is_w = o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
                     o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights ||
                     o.kind == ObjectKind::drafter_weights;
-  if (!o.persistent || is_w || o.bytes == 0) return {};
-  std::vector<std::pair<uint64_t, uint64_t>> raw;
-  for (const auto& st : manifest.steps) {
-    for (const auto& u : st.uses) {
-      if (u.object != obj_id) continue;
-      if (u.bytes > 0 && u.offset < o.bytes) {
-        raw.push_back({u.offset, std::min(o.bytes, u.offset + u.bytes)});
-      }
-      if (writes(uint8_t(u.access))) {
-        const uint64_t wb = u.write_bytes ? u.write_bytes : u.bytes;
-        const uint64_t wo = (u.write_bytes == 0 && u.write_offset == 0) ? u.offset : u.write_offset;
-        if (wb > 0 && wo < o.bytes) {
-          raw.push_back({wo, std::min(o.bytes, wo + wb)});
-        }
-      }
-    }
+  return o.persistent && !is_w && o.bytes > 0;
+}
+
+// Appends the read and write intervals of one use of a state object of `object_bytes` bytes (clamped).
+template <class Push>
+void active_state_use_intervals(const interfaces::StepUse& u, uint64_t object_bytes, Push&& push) {
+  if (u.bytes > 0 && u.offset < object_bytes) push(u.offset, std::min(object_bytes, u.offset + u.bytes));
+  if (writes(uint8_t(u.access))) {
+    const uint64_t wb = u.write_bytes ? u.write_bytes : u.bytes;
+    const uint64_t wo = (u.write_bytes == 0 && u.write_offset == 0) ? u.offset : u.write_offset;
+    if (wb > 0 && wo < object_bytes) push(wo, std::min(object_bytes, wo + wb));
   }
-  if (raw.empty()) return {};
+}
+
+// Sorts `raw` and merges it into `merged` (cleared first).
+void merge_active_intervals(std::span<std::pair<uint64_t, uint64_t>> raw,
+                            std::vector<std::pair<uint64_t, uint64_t>>& merged) {
+  merged.clear();
   std::sort(raw.begin(), raw.end());
-  std::vector<std::pair<uint64_t, uint64_t>> merged;
   for (const auto& iv : raw) {
     if (iv.second <= iv.first) continue;
     if (!merged.empty() && iv.first <= merged.back().second) {
@@ -1468,32 +1489,93 @@ std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const Resource
       merged.push_back(iv);
     }
   }
+}
+
+uint64_t committed_of_intervals(uint64_t object_bytes, const std::vector<std::pair<uint64_t, uint64_t>>& ivs,
+                                uint64_t granule_bytes) {
+  if (ivs.empty()) return object_bytes;
+  if (granule_bytes == 0 || object_bytes < granule_bytes) {
+    uint64_t sum = 0;
+    for (const auto& iv : ivs) sum += iv.second - iv.first;
+    return std::min(object_bytes, sum);
+  }
+  uint64_t sum = 0;
+  bool open = false;
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  for (const auto& iv : ivs) {
+    const uint64_t glo = (iv.first / granule_bytes) * granule_bytes;
+    const uint64_t ghi = ((iv.second + granule_bytes - 1) / granule_bytes) * granule_bytes;
+    if (open && glo <= hi) {
+      hi = std::max(hi, ghi);
+    } else {
+      if (open) sum += hi - lo;
+      lo = glo;
+      hi = ghi;
+      open = true;
+    }
+  }
+  if (open) sum += hi - lo;
+  return std::min(object_bytes, sum);
+}
+
+}  // namespace
+
+std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const ResourceManifest& manifest, int obj_id) {
+  if (obj_id < 0 || size_t(obj_id) >= manifest.objects.size()) return {};
+  const ResourceObject& o = manifest.objects[size_t(obj_id)];
+  if (!is_active_state_object(o)) return {};
+  std::vector<std::pair<uint64_t, uint64_t>> raw;
+  for (const auto& st : manifest.steps) {
+    for (const auto& u : st.uses) {
+      if (u.object != obj_id) continue;
+      active_state_use_intervals(u, o.bytes, [&](uint64_t lo, uint64_t hi) { raw.push_back({lo, hi}); });
+    }
+  }
+  if (raw.empty()) return {};
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  merge_active_intervals(raw, merged);
   return merged;
 }
 
 uint64_t active_state_committed_bytes(const ResourceManifest& manifest, int obj_id, uint64_t granule_bytes) {
   if (obj_id < 0 || size_t(obj_id) >= manifest.objects.size()) return 0;
-  const ResourceObject& o = manifest.objects[size_t(obj_id)];
-  const auto ivs = active_state_intervals(manifest, obj_id);
-  if (ivs.empty()) return o.bytes;
-  if (granule_bytes == 0 || o.bytes < granule_bytes) {
-    uint64_t sum = 0;
-    for (const auto& iv : ivs) sum += iv.second - iv.first;
-    return std::min(o.bytes, sum);
+  return committed_of_intervals(manifest.objects[size_t(obj_id)].bytes, active_state_intervals(manifest, obj_id),
+                                granule_bytes);
+}
+
+std::vector<uint64_t> active_state_committed_bytes_all(const ResourceManifest& manifest, uint64_t granule_bytes) {
+  const size_t n_obj = manifest.objects.size();
+  std::vector<uint64_t> out(n_obj);
+  std::vector<uint8_t> tracked(n_obj);
+  for (size_t i = 0; i < n_obj; ++i) {
+    out[i] = manifest.objects[i].bytes;
+    tracked[i] = is_active_state_object(manifest.objects[i]) ? 1 : 0;
   }
-  std::vector<std::pair<uint64_t, uint64_t>> g_ivs;
-  for (const auto& iv : ivs) {
-    const uint64_t glo = (iv.first / granule_bytes) * granule_bytes;
-    const uint64_t ghi = ((iv.second + granule_bytes - 1) / granule_bytes) * granule_bytes;
-    if (!g_ivs.empty() && glo <= g_ivs.back().second) {
-      g_ivs.back().second = std::max(g_ivs.back().second, ghi);
-    } else {
-      g_ivs.push_back({glo, ghi});
+  // Each tracked object's intervals in step and use order (counted, then filled), as active_state_intervals collects.
+  std::vector<uint32_t> begin(n_obj + 1, 0);
+  auto for_each_interval = [&](auto&& push) {
+    for (const auto& st : manifest.steps) {
+      for (const auto& u : st.uses) {
+        if (u.object < 0 || size_t(u.object) >= n_obj || !tracked[size_t(u.object)]) continue;
+        const size_t id = size_t(u.object);
+        active_state_use_intervals(u, manifest.objects[id].bytes,
+                                   [&](uint64_t lo, uint64_t hi) { push(id, lo, hi); });
+      }
     }
+  };
+  for_each_interval([&](size_t id, uint64_t, uint64_t) { ++begin[id + 1]; });
+  for (size_t i = 0; i < n_obj; ++i) begin[i + 1] += begin[i];
+  std::vector<std::pair<uint64_t, uint64_t>> raw(begin[n_obj]);
+  std::vector<uint32_t> fill(begin.begin(), begin.end() - 1);
+  for_each_interval([&](size_t id, uint64_t lo, uint64_t hi) { raw[fill[id]++] = {lo, hi}; });
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  for (size_t i = 0; i < n_obj; ++i) {
+    if (begin[i] == begin[i + 1]) continue;
+    merge_active_intervals(std::span(raw.data() + begin[i], raw.data() + begin[i + 1]), merged);
+    out[i] = committed_of_intervals(manifest.objects[i].bytes, merged, granule_bytes);
   }
-  uint64_t sum = 0;
-  for (const auto& iv : g_ivs) sum += iv.second - iv.first;
-  return std::min(o.bytes, sum);
+  return out;
 }
 
 FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,

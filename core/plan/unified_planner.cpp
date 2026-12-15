@@ -2885,10 +2885,12 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       g_act_base = std::max(0.0, act_lo - g_act_slope * double(r_lo));
 
       const uint64_t rank_gran = held_granule_of(req.state);
+      const std::vector<uint64_t> committed_hi = active_state_committed_bytes_all(m_hi, rank_gran);
       for (const auto& o : m_hi.objects) {
         const uint64_t k = object_key_of(o);
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
-          const uint64_t kv_b = active_state_committed_bytes(m_hi, o.id, rank_gran);
+          const uint64_t kv_b =
+              o.id >= 0 && size_t(o.id) < committed_hi.size() ? committed_hi[size_t(o.id)] : uint64_t(0);
           g_kv_all_bytes += kv_b;
           if (decode_plan.resident_keys.count(k) == 0) g_kv_non_res_bytes += kv_b;
           continue;

@@ -264,6 +264,10 @@ std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const interfac
 // o.bytes); returns o.bytes when the object is a weight, non-persistent, or has no step uses.
 uint64_t active_state_committed_bytes(const interfaces::ResourceManifest& manifest, int obj_id, uint64_t granule_bytes);
 
+// active_state_committed_bytes for every object (indexed by object id) in one pass over manifest.steps.
+std::vector<uint64_t> active_state_committed_bytes_all(const interfaces::ResourceManifest& manifest,
+                                                       uint64_t granule_bytes);
+
 // Owning flat C-ABI representation of a manifest + walk result for ABI 124 explicit resource operations
 // (reserve_resources, place_weights, enter_prefill, enter_decode).
 struct FlatResourcePlan {

@@ -100,15 +100,14 @@ bool project_by_manifest(const WalkSource& src, const ResourceManifest& target, 
   const WalkPlan& sw = *src.walk_plan;
   const size_t S = sm.objects.size();
   const size_t N = target.objects.size();
-  std::unordered_map<uint64_t, int> source_id;
-  source_id.reserve(S);
+  ManifestKeyIndex source_id(S);
   for (size_t i = 0; i < S; ++i) {
     const ResourceObject& o = sm.objects[i];
     if (o.id != int(i)) {
       out->error = "walk projection: source manifest object ids are not positions";
       return false;
     }
-    if (!source_id.emplace(key_of(o), int(i)).second) {
+    if (!source_id.insert(key_of(o), int(i))) {
       out->error = "walk projection: two source objects share one stable key (" + o.name + ")";
       return false;
     }
@@ -124,14 +123,14 @@ bool project_by_manifest(const WalkSource& src, const ResourceManifest& target, 
   bool identity = S == N;
   int matched = 0;
   for (size_t t = 0; t < N; ++t) {
-    const auto it = source_id.find(tkeys[t]);
-    if (it == source_id.end()) {
+    const int id = source_id.find(tkeys[t]);
+    if (id < 0) {
       identity = false;
       continue;
     }
-    from[t] = it->second;
+    from[t] = id;
     ++matched;
-    if (it->second != int(t)) identity = false;
+    if (id != int(t)) identity = false;
   }
   out->source = identity ? ProjectionSource::own : ProjectionSource::by_key;
   out->dropped = int(S) - matched;
@@ -143,12 +142,12 @@ bool project_by_manifest(const WalkSource& src, const ResourceManifest& target, 
   wp.keep.assign(N, Keep::streamed);
   std::vector<uint8_t> rule_compute(N, FLYX_RES_COMPUTE_GPU);
   for (size_t t = 0; t < N; ++t) {
-    const ResourceObject& o = target.objects[t];
-    const RulePlace r = rule_place(o, tkeys[t], src.phase, kv_indexed, src);
-    rule_compute[t] = r.compute;
+    // A carried keep reads no rule (and its rule_compute is read only where nothing is carried).
     if (from[t] >= 0 && keep_decided) {
       wp.keep[t] = sw.keep[size_t(from[t])];
     } else {
+      const RulePlace r = rule_place(target.objects[t], tkeys[t], src.phase, kv_indexed, src);
+      rule_compute[t] = r.compute;
       wp.keep[t] = r.keep;
       if (from[t] < 0 || !r.decided) ++out->missing;
     }

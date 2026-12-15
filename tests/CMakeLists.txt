@@ -256,6 +256,7 @@ flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
 flyx_add_unit_test(unified_prefill_pricing_test core/plan/unified_prefill_pricing_test.cpp)
 flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
+flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
@@ -717,6 +718,9 @@ add_test(NAME unified_prefill_pricing COMMAND unified_prefill_pricing_test)
 # The residency solver comparing candidates by their quotes over every pass (fence flips, one move-in, refused callbacks; pure CPU).
 add_test(NAME residency_pricing COMMAND residency_pricing_test)
 add_test(NAME resource_walk COMMAND resource_walk_test)
+# The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
+# against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
+add_test(NAME unified_planner COMMAND unified_planner_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
