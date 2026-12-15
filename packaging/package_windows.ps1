@@ -95,51 +95,10 @@ try {
   }
 
   Write-Host "== wheel"
-  # The ctypes binding with the same DLLs inside, as the Linux package's (flyx\_lib\flyx.dll, its backends in
-  # flyx\_lib\flyx\, where the engine looks beside the C API's library), with the package's notices.
   $W = Join-Path $Work "wheel"
-  New-Item -ItemType Directory -Force "$W\flyx\_lib\flyx" | Out-Null
-  Copy-Item "$Root\python\flyx\*.py" "$W\flyx\"
-  Copy-Item -LiteralPath "$Pkg\lib\flyx.dll" "$W\flyx\_lib\"
-  Copy-Item "$Pkg\lib\flyx\*.dll" "$W\flyx\_lib\flyx\"
-  Copy-Item -LiteralPath "$Pkg\LICENSE", "$Pkg\NOTICE", "$Root\README.md" $W
-  Copy-Item -Recurse -LiteralPath "$Pkg\third_party" $W
-  @"
-[build-system]
-requires = ["setuptools>=77", "wheel"]
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "flyx"
-version = "$Version"
-description = "Local LLM inference engine: lowest single-user latency on one consumer GPU"
-readme = "README.md"
-license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE", "third_party/**/LICENSE*", "third_party/**/NOTICE",
-                 "third_party/**/README.*.md", "third_party/**/picojson.h"]
-requires-python = ">=3.9"
-keywords = ["llm", "inference", "cuda", "gguf", "speculative-decoding"]
-classifiers = [
-    "Development Status :: 4 - Beta",
-    "Intended Audience :: Developers",
-    "Operating System :: Microsoft :: Windows",
-    "Programming Language :: Python :: 3",
-    "Topic :: Scientific/Engineering :: Artificial Intelligence",
-]
-
-[project.urls]
-Homepage = "https://github.com/enwove/flyx"
-Repository = "https://github.com/enwove/flyx"
-Issues = "https://github.com/enwove/flyx/issues"
-
-[tool.setuptools]
-packages = ["flyx"]
-include-package-data = true
-
-[tool.setuptools.package-data]
-flyx = ["_lib/*.dll", "_lib/flyx/*.dll"]
-"@ | Out-File -Encoding ascii "$W\pyproject.toml"
   $Py = "$Venv\Scripts\python.exe"
+  & $Py "$PSScriptRoot\stage_wheel.py" $Pkg $W $Version
+  if ($LASTEXITCODE) { throw "staging the wheel failed" }
   & $Py -m pip install -q "setuptools>=77" wheel
   if ($LASTEXITCODE) { throw "installing the wheel's build dependencies failed" }
   & $Py -m pip wheel --no-deps --no-build-isolation -q -w "$W\out" $W

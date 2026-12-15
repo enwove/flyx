@@ -1,0 +1,35 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flyx"
+version = "$version"
+description = "Local LLM inference engine: lowest single-user latency on one consumer GPU"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "third_party/**/LICENSE*", "third_party/**/NOTICE",
+                 "third_party/**/README.*.md", "third_party/**/picojson.h"]
+requires-python = ">=3.9"
+keywords = ["llm", "inference", "cuda", "gguf", "speculative-decoding"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: $system",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.urls]
+Homepage = "https://github.com/enwove/flyx"
+Repository = "https://github.com/enwove/flyx"
+Issues = "https://github.com/enwove/flyx/issues"
+
+[tool.setuptools]
+packages = ["flyx"]
+# Only the native libraries listed below accompany the Python sources.
+include-package-data = false
+
+[tool.setuptools.package-data]
+flyx = ["_lib/*.$suffix", "_lib/flyx/*.$suffix"]

@@ -56,47 +56,7 @@ bash packaging/smoke.sh "$TARBALL" "$BUILD/assets"
 
 echo "== wheel"
 W=$WORK/wheel
-mkdir -p "$W/flyx/_lib/flyx"
-cp python/flyx/*.py "$W/flyx/"
-cp "$STAGE/lib/libflyx.so" "$W/flyx/_lib/"
-cp "$STAGE"/lib/flyx/*.so "$W/flyx/_lib/flyx/"
-cp "$STAGE/LICENSE" "$STAGE/NOTICE" "$STAGE/README.md" "$W/"
-cp -r "$STAGE/third_party" "$W/"
-cat > "$W/pyproject.toml" <<EOF
-[build-system]
-requires = ["setuptools>=77", "wheel"]
-build-backend = "setuptools.build_meta"
-
-[project]
-name = "flyx"
-version = "$VERSION"
-description = "Local LLM inference engine: lowest single-user latency on one consumer GPU"
-readme = "README.md"
-license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE", "third_party/**/LICENSE*", "third_party/**/NOTICE",
-                 "third_party/**/README.*.md", "third_party/**/picojson.h"]
-requires-python = ">=3.9"
-keywords = ["llm", "inference", "cuda", "gguf", "speculative-decoding"]
-classifiers = [
-    "Development Status :: 4 - Beta",
-    "Intended Audience :: Developers",
-    "Operating System :: POSIX :: Linux",
-    "Programming Language :: Python :: 3",
-    "Topic :: Scientific/Engineering :: Artificial Intelligence",
-]
-
-[project.urls]
-Homepage = "https://github.com/enwove/flyx"
-Repository = "https://github.com/enwove/flyx"
-Issues = "https://github.com/enwove/flyx/issues"
-
-[tool.setuptools]
-packages = ["flyx"]
-include-package-data = true
-
-[tool.setuptools.package-data]
-flyx = ["_lib/*.so", "_lib/flyx/*.so"]
-EOF
+python packaging/stage_wheel.py "$STAGE" "$W" "$VERSION"
 python -m pip wheel --no-deps --no-build-isolation -q -w "$W/out" "$W"
 # Let the linked ELF libraries determine the minimum compatible platform, in both the filename and WHEEL metadata.
 python -m auditwheel repair --plat auto -w "$W/checked" "$W"/out/*.whl
