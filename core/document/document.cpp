@@ -13,6 +13,7 @@
 #include "core/document/zip.h"
 #include "core/hub/sha256.h"
 #include "core/os/os.h"
+#include "core/tokenizer/utf8.h"
 
 namespace flyx::document {
 namespace {
@@ -51,36 +52,6 @@ bool text_extension(std::string_view ext) {
       "dart", "vue",  "svelte", "proto",  "graphql", "gql", "cmake", "gradle", "properties", "env", "rtf", "srt",
       "vtt",  "diff", "patch", "cu",      "cuh",  "ipynb", "lock",   "mk",    "dockerfile", "makefile"};
   return std::find(std::begin(kExt), std::end(kExt), ext) != std::end(kExt);
-}
-
-// Strict UTF-8 (no overlong forms, surrogates or code points past U+10FFFF); *at: the first bad byte.
-bool valid_utf8(std::string_view s, size_t* at) {
-  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
-  for (size_t i = 0; i < s.size();) {
-    const uint8_t c = p[i];
-    int len = 0;
-    uint32_t cp = 0, min = 0;
-    if (c < 0x80) {
-      ++i;
-      continue;
-    } else if ((c & 0xe0) == 0xc0) {
-      len = 2, cp = c & 0x1f, min = 0x80;
-    } else if ((c & 0xf0) == 0xe0) {
-      len = 3, cp = c & 0x0f, min = 0x800;
-    } else if ((c & 0xf8) == 0xf0) {
-      len = 4, cp = c & 0x07, min = 0x10000;
-    } else {
-      return *at = i, false;
-    }
-    if (i + size_t(len) > s.size()) return *at = i, false;
-    for (int k = 1; k < len; ++k) {
-      if ((p[i + size_t(k)] & 0xc0) != 0x80) return *at = i, false;
-      cp = cp << 6 | (p[i + size_t(k)] & 0x3f);
-    }
-    if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return *at = i, false;
-    i += size_t(len);
-  }
-  return true;
 }
 
 // A text file's bytes as UTF-8: a UTF-8 byte order mark dropped, UTF-16 with one transcoded; line ends as LF.

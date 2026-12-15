@@ -707,6 +707,12 @@ void test_text() {
   check(r.ok && r.text == "<document>\nhi\n</document>\n", "UTF-16 with a byte order mark is transcoded");
   r = read("caf\xe9", "text/plain", "latin1.txt");
   check(!r.ok && has(r.err, "document \"latin1.txt\"") && has(r.err, "not UTF-8"), "non-UTF-8 text is refused: " + r.err);
+  for (const char* bad : {"\xc0\x80", "\xe0\x80\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xf0\x9f\x98"}) {
+    r = read(std::string("\xef\xbb\xbf\xc3\xa9") + bad, "text/plain", "bad.txt");
+    check(!r.ok && has(r.err, "invalid byte at offset 5)"), "first invalid UTF-8 offset includes the BOM: " + r.err);
+  }
+  r = read("\xf4\x8f\xbf\xbf", "text/plain");
+  check(r.ok, "U+10FFFF is a valid UTF-8 scalar");
   r = read(std::string("a\0b", 3), "", "bin.txt");
   check(!r.ok && has(r.err, "NUL"), "NUL bytes are refused: " + r.err);
   r = read("x", "video/mp4", "v.mp4");

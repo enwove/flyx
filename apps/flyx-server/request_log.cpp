@@ -13,6 +13,7 @@
 
 #include "apps/flyx-server/server.h"
 #include "core/os/os.h"
+#include "core/tokenizer/utf8.h"
 
 namespace flyx::server {
 
@@ -64,9 +65,9 @@ size_t decimal_digits(size_t n) {
   return d;
 }
 
-// Validate one UTF-8 character starting at s[i] within [0, limit), adding its compact JSON escaped length
+// Validate one UTF-8 character starting at s[i], adding its compact JSON escaped length
 // (matching nlohmann::json::dump(-1, ' ', false, replace)) to *acc and advancing *i.  Returns false on invalid UTF-8.
-bool step_json_utf8(const std::string& s, size_t limit, size_t* i, size_t* acc) {
+bool step_json_utf8(std::string_view s, size_t* i, size_t* acc) {
   const unsigned char c = static_cast<unsigned char>(s[*i]);
   if (c < 0x80) {
     if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') *acc += 2;
@@ -75,29 +76,8 @@ bool step_json_utf8(const std::string& s, size_t limit, size_t* i, size_t* acc) 
     ++(*i);
     return true;
   }
-  size_t len = 0;
-  uint32_t cp = 0;
-  if ((c & 0xE0) == 0xC0) {
-    len = 2;
-    cp = c & 0x1Fu;
-  } else if ((c & 0xF0) == 0xE0) {
-    len = 3;
-    cp = c & 0x0Fu;
-  } else if ((c & 0xF8) == 0xF0) {
-    len = 4;
-    cp = c & 0x07u;
-  } else {
-    return false;
-  }
-  if (*i + len > limit) return false;
-  for (size_t j = 1; j < len; ++j) {
-    const unsigned char b = static_cast<unsigned char>(s[*i + j]);
-    if ((b & 0xC0) != 0x80) return false;
-    cp = (cp << 6) | (b & 0x3Fu);
-  }
-  if ((len == 2 && cp < 0x80) || (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
-      (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)))
-    return false;
+  const size_t len = utf8_char_bytes(s.substr(*i));
+  if (!len) return false;
   *i += len;
   *acc += len;
   return true;
@@ -107,7 +87,7 @@ bool step_json_utf8(const std::string& s, size_t limit, size_t* i, size_t* acc) 
 size_t escaped_key_bytes(const std::string& key) {
   size_t i = 0, acc = 0;
   while (i < key.size()) {
-    if (!step_json_utf8(key, key.size(), &i, &acc)) return dump_json(ojson(key)).size();
+    if (!step_json_utf8(key, &i, &acc)) return dump_json(ojson(key)).size();
   }
   return 2 + acc;
 }
@@ -122,7 +102,7 @@ void escaped_clipped_bytes(const std::string& s, std::array<size_t, 4>& out) {
   size_t i = 0, acc = 0;
   bool ok = true;
   while (i < ends[0]) {
-    if (!step_json_utf8(s, ends[0], &i, &acc)) {
+    if (!step_json_utf8({s.data(), ends[0]}, &i, &acc)) {
       ok = false;
       break;
     }

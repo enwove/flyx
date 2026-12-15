@@ -13,6 +13,7 @@
 #include <stdexcept>
 
 #include "core/modelfile/modelfile.h"
+#include "core/tokenizer/utf8.h"
 #include "jinja/lexer.h"
 #include "jinja/parser.h"
 #include "jinja/runtime.h"
@@ -23,43 +24,6 @@ namespace {
 
 constexpr uint64_t kFnvOffset = 1469598103934665603ull, kFnvPrime = 1099511628211ull;
 
-bool is_valid_utf8(const std::string& s) {
-  const size_t n = s.size();
-  size_t i = 0;
-  while (i < n) {
-    const unsigned char c = static_cast<unsigned char>(s[i]);
-    if (c < 0x80) {
-      ++i;
-      continue;
-    }
-    size_t len = 0;
-    uint32_t cp = 0;
-    if ((c & 0xE0) == 0xC0) {
-      len = 2;
-      cp = c & 0x1Fu;
-    } else if ((c & 0xF0) == 0xE0) {
-      len = 3;
-      cp = c & 0x0Fu;
-    } else if ((c & 0xF8) == 0xF0) {
-      len = 4;
-      cp = c & 0x07u;
-    } else {
-      return false;
-    }
-    if (i + len > n) return false;
-    for (size_t j = 1; j < len; ++j) {
-      const unsigned char b = static_cast<unsigned char>(s[i + j]);
-      if ((b & 0xC0) != 0x80) return false;
-      cp = (cp << 6) | (b & 0x3Fu);
-    }
-    if ((len == 2 && cp < 0x80) || (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
-        (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)))
-      return false;
-    i += len;
-  }
-  return true;
-}
-
 // Replace invalid byte sequences identically to nlohmann::json::error_handler_t::replace.
 std::string sanitize_utf8_slow(const std::string& s) {
   const std::string dumped = ojson(s).dump(-1, ' ', false, ojson::error_handler_t::replace);
@@ -67,8 +31,8 @@ std::string sanitize_utf8_slow(const std::string& s) {
 }
 
 jinja::value make_jinja_string(const std::string& s, bool mark_input) {
-  auto str = is_valid_utf8(s) ? jinja::mk_val<jinja::value_string>(s)
-                              : jinja::mk_val<jinja::value_string>(sanitize_utf8_slow(s));
+  auto str = valid_utf8(s) ? jinja::mk_val<jinja::value_string>(s)
+                           : jinja::mk_val<jinja::value_string>(sanitize_utf8_slow(s));
   if (mark_input) str->mark_input();
   return str;
 }
@@ -533,7 +497,7 @@ struct ChatTemplate::Impl {
           ctx.set_val(k, to_jinja_value(normalized, true, 0));
           continue;
         }
-        ctx.set_val(is_valid_utf8(k) ? k : sanitize_utf8_slow(k), to_jinja_value(it.value(), true, 0));
+        ctx.set_val(valid_utf8(k) ? k : sanitize_utf8_slow(k), to_jinja_value(it.value(), true, 0));
       }
     }
     auto messages_val = jinja::mk_val<jinja::value_array>();
@@ -553,7 +517,7 @@ struct ChatTemplate::Impl {
     if (own_tokens.is_object()) {
       for (auto it = own_tokens.begin(); it != own_tokens.end(); ++it) {
         const std::string& k = it.key();
-        ctx.set_val(is_valid_utf8(k) ? k : sanitize_utf8_slow(k), to_jinja_value(it.value(), false, 0));
+        ctx.set_val(valid_utf8(k) ? k : sanitize_utf8_slow(k), to_jinja_value(it.value(), false, 0));
       }
     }
     ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(gen));
