@@ -3,6 +3,7 @@
 
 #include "backends/cuda/runtime/paged/phase_switch.h"
 #include "backends/cuda/runtime/paged/plan_translate.h"
+#include "backends/cuda/runtime/paged/span_overlap.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "core/interfaces/resource_manifest.h"
 
@@ -654,26 +655,22 @@ std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights(
   const size_t mapped = table_.stream_arena_mapped_bytes();
   // Collect currently bound phase-0 pool-resident slots so we include every decode weight above
   // prefill_arena_end_bytes_ that does not collide with any *other* active pool-resident object.
-  std::vector<PoolSlot> active_other;
+  std::vector<KeyedSpanOverlapExcept::Item> active_other;
   for (size_t i = 0; i < table_.size(); ++i) {
     const auto& rec = table_.get(int(i));
     if (rec.is_pool_resident() && rec.resident_pool_bytes > 0) {
-      active_other.push_back(PoolSlot{int(i), rec.resident_pool_offset, rec.resident_pool_bytes});
+      const size_t lo = rec.resident_pool_offset;
+      active_other.push_back({int64_t(i), lo, lo + rec.resident_pool_bytes});
     }
   }
+  const KeyedSpanOverlapExcept active_index(std::move(active_other));
   const size_t arena_floor = prefill_arena_end_bytes_;
   for (const auto& [tid, slot] : decode_pool_layout_) {
     if (!is_weight_object_class(table_.get(tid).kind)) continue;
     if (slot.offset < arena_floor || slot.offset + slot.bytes > mapped) continue;
-    bool collides = false;
-    const size_t slo = slot.offset, shi = slot.offset + slot.bytes;
-    for (const auto& a : active_other) {
-      if (a.tid == tid) continue;
-      if (slo < a.offset + a.bytes && a.offset < shi) {
-        collides = true;
-        break;
-      }
-    }
+    // Any active pool resident of another object on this slot (the object's own residency never collides).
+    const bool collides = active_index.any_other(int64_t(tid), slot.offset, slot.offset + slot.bytes,
+                                                 [](const KeyedSpanOverlapExcept::Item&) { return true; });
     if (!collides) out.push_back(slot);
   }
   std::sort(out.begin(), out.end(), [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });

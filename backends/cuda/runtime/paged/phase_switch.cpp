@@ -1,8 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/phase_switch.h"
 
+#include "backends/cuda/runtime/paged/flat_key_set.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/paged_home.h"
+#include "backends/cuda/runtime/paged/span_overlap.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/working_set.h"
 
@@ -234,12 +236,11 @@ void PhaseSwitch::reserve_and_evict() {
   for (const auto& slot : tp_.pool_slots) {
     planned_resident_holds_.push_back({slot.tid, 0, slot.bytes, 0});
   }
-  std::unordered_set<int> next_res_tids;
-  next_res_tids.reserve(planned_resident_holds_.size());
+  TidFlags next_res_tids(rt_.table_.size());
   for (const auto& p : planned_resident_holds_) next_res_tids.insert(p.object);
   std::vector<StepPiece> retired_from_residency;
   for (const auto& old : rt_.resident_holds_) {
-    if (next_res_tids.count(old.object) != 0) continue;
+    if (next_res_tids.contains(old.object)) continue;
     if (!is_active(old.object)) {
       planned_resident_holds_.push_back(old);
     } else if (tp_.high_zone_surviving.count(old.object) == 0) {
@@ -247,7 +248,7 @@ void PhaseSwitch::reserve_and_evict() {
     }
   }
   for (const auto& [tid, slot] : tp_.prev_high_zone_single_copy) {
-    if (next_res_tids.count(tid) == 0 && tp_.high_zone_surviving.count(tid) == 0) {
+    if (!next_res_tids.contains(tid) && tp_.high_zone_surviving.count(tid) == 0) {
       retired_from_residency.push_back({tid, 0, slot.bytes, 0});
     }
   }
@@ -267,8 +268,17 @@ void PhaseSwitch::reserve_and_evict() {
     }
     return nullptr;
   };
-  std::unordered_map<int, PoolSlot> next_pool_by_tid;
-  for (const auto& slot : tp_.pool_slots) next_pool_by_tid[slot.tid] = slot;
+  // Each next pool slot by table id (has_next_pool == 0: none).
+  std::vector<PoolSlot> next_pool_by_tid(rt_.table_.size());
+  std::vector<uint8_t> has_next_pool(rt_.table_.size(), 0);
+  for (const auto& slot : tp_.pool_slots) {
+    if (size_t(slot.tid) >= next_pool_by_tid.size()) {
+      next_pool_by_tid.resize(size_t(slot.tid) + 1u);
+      has_next_pool.resize(size_t(slot.tid) + 1u, 0);
+    }
+    next_pool_by_tid[size_t(slot.tid)] = slot;
+    has_next_pool[size_t(slot.tid)] = 1;
+  }
 
   struct PoolWaveEvict {
     int tid = -1;
@@ -313,11 +323,19 @@ void PhaseSwitch::reserve_and_evict() {
   const bool has_pinned_promote = !wave_promote.empty();
   std::vector<PoolWaveEvict> wave_evict;
   std::vector<PoolD2dReloc> d2d_reloc;
-  std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> incoming_pulls;
+  // The object ranges this plan's pulls bring in, by table id (empty: not pulled), in pull order.
+  std::vector<std::vector<std::pair<size_t, size_t>>> incoming_pulls(rt_.table_.size());
+  auto pulled_ranges = [&](int tid) -> const std::vector<std::pair<size_t, size_t>>* {
+    if (tid < 0 || size_t(tid) >= incoming_pulls.size() || incoming_pulls[size_t(tid)].empty()) return nullptr;
+    return &incoming_pulls[size_t(tid)];
+  };
   {
     auto record_pulls = [&](const std::vector<StepPiece>& ps) {
       for (const auto& p : ps) {
-        if (p.bytes > 0 && p.object >= 0) incoming_pulls[p.object].push_back({p.offset, p.offset + p.bytes});
+        if (p.bytes > 0 && p.object >= 0) {
+          if (size_t(p.object) >= incoming_pulls.size()) incoming_pulls.resize(size_t(p.object) + 1u);
+          incoming_pulls[size_t(p.object)].push_back({p.offset, p.offset + p.bytes});
+        }
       }
     };
     record_pulls(tp_.lists.pull_before_first);
@@ -334,7 +352,7 @@ void PhaseSwitch::reserve_and_evict() {
     }
   }
   auto is_streamed_pinned_retire = [&](int tid, const ObjectRecord& rec) -> bool {
-    return plan_.phase == 0u && incoming_pulls.count(tid) != 0 && rec.planned_host_pageable == 0;
+    return plan_.phase == 0u && pulled_ranges(tid) != nullptr && rec.planned_host_pageable == 0;
   };
 
   {
@@ -382,7 +400,9 @@ void PhaseSwitch::reserve_and_evict() {
     // remaining pinned headroom and direct to PageablePool via the 4 x 16 MiB cached D2H ring when tight,
     // validate fence ordering against tp_.lists BEFORE mutating anything, and reserve host spans atomically
     // (M-7) with ZERO upfront cudaStreamSynchronize.
+    // async_evict_tids keeps its iteration order for the rollback below; lookups go to the flat mirror.
     std::unordered_set<int> async_evict_tids;
+    TidFlags async_evict_flags(rt_.table_.size());
     pending_async_evict_segments_.clear();
     if (plan_.phase == 0u && !tp_.clobbers.empty() && !tp_.lists.steps.empty() && can_use_arena_inplace &&
         !has_pinned_promote) {
@@ -402,12 +422,11 @@ void PhaseSwitch::reserve_and_evict() {
         }
       }
       const size_t preserved_end = std::min(tp_.prev_arena_mapped, tp_.arena_mapped_target);
-      auto overlaps_next_pool = [&](size_t lo, size_t hi) -> bool {
-        for (const auto& slot : tp_.pool_slots) {
-          if (lo < slot.offset + slot.bytes && slot.offset < hi) return true;
-        }
-        return false;
-      };
+      std::vector<SpanRange> next_pool_spans;
+      next_pool_spans.reserve(tp_.pool_slots.size());
+      for (const auto& slot : tp_.pool_slots) next_pool_spans.push_back({slot.offset, slot.offset + slot.bytes});
+      const SpanAnyIndex next_pool_index(next_pool_spans);
+      auto overlaps_next_pool = [&](size_t lo, size_t hi) -> bool { return next_pool_index.any(lo, hi); };
       std::vector<EvictClobber> forced_pinned;
       std::vector<EvictClobber> forced_pageable;
       std::vector<EvictClobber> flexible;
@@ -433,7 +452,7 @@ void PhaseSwitch::reserve_and_evict() {
         ec.slot_bytes = old.bytes;
         ec.first_write_step = std::max(0, clit->second);
         ec.is_evict = true;
-        const bool is_pulled = (incoming_pulls.count(old.object) != 0);
+        const bool is_pulled = (pulled_ranges(old.object) != nullptr);
         const bool must_be_pinned =
             is_streamed_pinned_retire(old.object, rec) || (is_pulled && staged_tids.count(old.object) == 0);
         if (rec.planned_host_pageable == 1 && !must_be_pinned) {
@@ -532,6 +551,7 @@ void PhaseSwitch::reserve_and_evict() {
             ++rt_.last_load_diag_.async_evict_count;
             rt_.last_load_diag_.async_evict_bytes += item.slot_bytes;
             async_evict_tids.insert(item.object_id);
+            async_evict_flags.insert(item.object_id);
           }
         }
         rt_.last_load_diag_.async_evict_segments = segs.size();
@@ -574,7 +594,8 @@ void PhaseSwitch::reserve_and_evict() {
       }
     }
 
-    std::unordered_map<int, HostTier> batched_retire_tier;
+    // The host tier each batched retirement was given, by table id (-1: not batched).
+    std::vector<int8_t> batched_retire_tier(rt_.table_.size(), int8_t(-1));
     {
       std::vector<std::pair<int, size_t>> pinned_batch;
       std::vector<std::pair<int, size_t>> pageable_batch;
@@ -584,7 +605,7 @@ void PhaseSwitch::reserve_and_evict() {
       for (int pass = 0; pass < 2; ++pass) {
         for (const auto& old : retired_from_residency) {
           if (old.offset != 0 || old.bytes == 0) continue;
-          if (async_evict_tids.count(old.object) != 0) continue;
+          if (async_evict_flags.contains(old.object)) continue;
           const ObjectRecord& rec = rt_.table_.get(old.object);
           if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host || rec.has_host_backing())
             continue;
@@ -611,7 +632,10 @@ void PhaseSwitch::reserve_and_evict() {
           } else {
             pageable_batch.emplace_back(old.object, old.bytes);
           }
-          batched_retire_tier[old.object] = t;
+          if (size_t(old.object) >= batched_retire_tier.size()) {
+            batched_retire_tier.resize(size_t(old.object) + 1u, int8_t(-1));
+          }
+          batched_retire_tier[size_t(old.object)] = int8_t(t);
         }
       }
       if (pinned_batch.size() > 1) {
@@ -625,11 +649,11 @@ void PhaseSwitch::reserve_and_evict() {
     size_t d2h_bounce_cap = 0;
     uint8_t* d2h_bounce = nullptr;
     for (const auto& old : retired_from_residency) {
-      if (async_evict_tids.count(old.object) != 0) continue;
+      if (async_evict_flags.contains(old.object)) continue;
       const ObjectRecord& rec = rt_.table_.get(old.object);
       const bool single_copy_weight = is_weight_object_class(rec.kind) && !rec.has_host_copy() && !rec.external_host;
       if (!rec.persistent && !single_copy_weight) continue;
-      const auto it = incoming_pulls.find(old.object);
+      const auto* const pulled = pulled_ranges(old.object);
       const bool demoting_to_host_read =
           (tp_.host_read_tids.count(old.object) != 0) &&
           (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state || single_copy_weight);
@@ -637,10 +661,11 @@ void PhaseSwitch::reserve_and_evict() {
           single_copy_weight ||
           ((preserve_resident_kv_ || demoting_to_host_read) &&
            (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state));
-      if (it == incoming_pulls.end() && !save_whole) continue;
+      if (!pulled && !save_whole) continue;
       HostTier target_tier = resolve_retire_host_tier(rec, demoting_to_host_read);
-      if (const auto btit = batched_retire_tier.find(old.object); btit != batched_retire_tier.end()) {
-        target_tier = btit->second;
+      if (old.object >= 0 && size_t(old.object) < batched_retire_tier.size() &&
+          batched_retire_tier[size_t(old.object)] >= 0) {
+        target_tier = HostTier(batched_retire_tier[size_t(old.object)]);
       }
       if (can_use_arena_inplace && has_pinned_promote && single_copy_weight && target_tier == HostTier::pinned &&
           old.offset == 0 && !rec.has_host_backing()) {
@@ -691,13 +716,13 @@ void PhaseSwitch::reserve_and_evict() {
       if (save_whole) {
         save_span(mapped_lo, mapped_hi);
       } else {
-        for (const auto& [lo, hi] : it->second) save_span(lo, hi);
+        for (const auto& [lo, hi] : *pulled) save_span(lo, hi);
       }
       rt_.runtime_populated_.erase(old.object);
     }
     if (preserve_resident_kv_) {
       for (const auto& sp : to_retire) {
-        if (next_res_tids.count(sp.object) == 0 || sp.bytes == 0) continue;
+        if (!next_res_tids.contains(sp.object) || sp.bytes == 0) continue;
         const ObjectRecord& rec = rt_.table_.get(sp.object);
         if (!rec.persistent || (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state)) continue;
         if (!rt_.table_.device_range_resident_or_bound(sp.object, sp.offset, sp.bytes)) continue;
@@ -741,12 +766,13 @@ void PhaseSwitch::reserve_and_evict() {
     if (!kv_state && !single_copy_weight && !dual_copy_weight) continue;
     const auto pit = tp_.prev_pool_by_tid.find(sp.object);
     if (pit == tp_.prev_pool_by_tid.end()) continue;
-    const auto nit = next_pool_by_tid.find(sp.object);
-    const bool same_slot = (nit != next_pool_by_tid.end() && nit->second.offset == pit->second.offset &&
-                            nit->second.bytes >= pit->second.bytes);
+    const bool has_next =
+        sp.object >= 0 && size_t(sp.object) < has_next_pool.size() && has_next_pool[size_t(sp.object)] != 0;
+    const PoolSlot* const nslot = has_next ? &next_pool_by_tid[size_t(sp.object)] : nullptr;
+    const bool same_slot = (nslot && nslot->offset == pit->second.offset && nslot->bytes >= pit->second.bytes);
     if (!same_slot && pit->second.bytes > 0) {
       const size_t move_len = std::min(sp.bytes, pit->second.bytes);
-      if (can_use_arena_inplace && nit != next_pool_by_tid.end() && nit->second.bytes >= move_len &&
+      if (can_use_arena_inplace && nslot && nslot->bytes >= move_len &&
           live_device_src(sp.object, 0, move_len) != nullptr) {
         if (dual_copy_weight) {
           const auto vit = rt_.pool_valid_contents_.find(sp.object);
@@ -754,10 +780,10 @@ void PhaseSwitch::reserve_and_evict() {
               vit->second.offset != pit->second.offset || vit->second.bytes != move_len) {
             continue;
           }
-          dual_copy_d2d.push_back({sp.object, pit->second.offset, nit->second.offset, move_len, false, true});
+          dual_copy_d2d.push_back({sp.object, pit->second.offset, nslot->offset, move_len, false, true});
           dual_d2d_bytes += move_len;
         } else {
-          d2d_reloc.push_back({sp.object, pit->second.offset, nit->second.offset, move_len, kv_state, false});
+          d2d_reloc.push_back({sp.object, pit->second.offset, nslot->offset, move_len, kv_state, false});
           single_d2d_bytes += move_len;
         }
       } else if (kv_state || single_copy_weight) {
@@ -1385,7 +1411,7 @@ void PhaseSwitch::commit_bindings() {
     rt_.rebuild_resident_bytes_index();
     rt_.fixed_resident_holds_ = std::move(planned_fixed_holds_);
     rt_.shared_phase_pool_enabled_ = tp_.next_shared_pool_enabled;
-    rt_.decode_pool_layout_ = std::move(tp_.next_decode_layout);
+    if (tp_.decode_layout_changed) rt_.decode_pool_layout_ = std::move(tp_.next_decode_layout);
     rt_.decode_pool_end_bytes_ = tp_.next_decode_pool_end;
     rt_.prefill_pool_end_bytes_ = tp_.next_prefill_pool_end;
     if (plan_.phase == 0u) rt_.prefill_arena_end_bytes_ = tp_.needed_arena_bytes;
@@ -1397,20 +1423,24 @@ void PhaseSwitch::commit_bindings() {
     }
     rt_.drop_pool_validity_past(rt_.table_.stream_arena_mapped_bytes());
     if (plan_.phase == 0u) {
+      // A valid slot survives unless the arena or another pool slot (any slot but its own, same place and size)
+      // overlaps it.
+      std::vector<KeyedSpanOverlapExcept::Item> slot_items;
+      slot_items.reserve(tp_.pool_slots.size());
+      for (const PoolSlot& slot : tp_.pool_slots) {
+        slot_items.push_back({int64_t(slot.tid), slot.offset, slot.offset + slot.bytes});
+      }
+      const KeyedSpanOverlapExcept slot_index(std::move(slot_items));
       for (auto it = rt_.pool_valid_contents_.begin(); it != rt_.pool_valid_contents_.end();) {
         const size_t lo = it->second.offset;
         const size_t hi = lo + it->second.bytes;
+        const size_t bytes = it->second.bytes;
         bool clobbered = (lo < tp_.needed_arena_bytes);
         if (!clobbered) {
-          for (const PoolSlot& slot : tp_.pool_slots) {
-            const size_t slo = slot.offset;
-            const size_t shi = slo + slot.bytes;
-            if (hi <= slo || lo >= shi) continue;
-            if (slot.tid != it->first || slo != lo || slot.bytes != it->second.bytes) {
-              clobbered = true;
-              break;
-            }
-          }
+          // Slot spans carry hi = offset + bytes, so hi - lo gives a slot's bytes back exactly.
+          clobbered = slot_index.any_other(int64_t(it->first), lo, hi, [&](const KeyedSpanOverlapExcept::Item& s) {
+            return s.lo == lo && s.hi - s.lo == bytes;
+          });
         }
         if (clobbered) it = rt_.erase_pool_valid_it(it);
         else ++it;
@@ -1575,13 +1605,12 @@ void PhaseSwitch::issue_post_commit_copies() {
           rt_.table_.release_host_backing(tid, &rt_.load_vmm_stats_);
         }
         const auto t_rt0 = vmm::Clock::now();
-        std::unordered_set<int> cur_res_tids;
-        cur_res_tids.reserve(rt_.resident_holds_.size());
+        TidFlags cur_res_tids(rt_.table_.size());
         for (const auto& sp : rt_.resident_holds_) cur_res_tids.insert(sp.object);
         std::vector<int> demote_ids;
         for (size_t i = 0; i < rt_.table_.size(); ++i) {
           const int tid = int(i);
-          if (cur_res_tids.count(tid) != 0 || rt_.has_pending_eviction_for_object(tid)) continue;
+          if (cur_res_tids.contains(tid) || rt_.has_pending_eviction_for_object(tid)) continue;
           const auto& rec = rt_.table_.get(tid);
           if (!is_weight_object_class(rec.kind) || rec.external_host) continue;
           if (rec.host_tier == HostTier::pinned && rec.planned_host_pageable == 1) {
@@ -1597,15 +1626,15 @@ void PhaseSwitch::issue_post_commit_copies() {
           rt_.table_.retier_host_backing_batch(demote_ids, HostTier::pageable, &rt_.load_vmm_stats_, batch_copy);
         }
         std::vector<int> promote_ids;
-        std::unordered_set<int> seen_promote;
+        TidFlags seen_promote(rt_.table_.size());
         const size_t hard_promote_cap = rt_.host_pool_.cap_bytes();
         const size_t eff_promote_cap = std::min(hard_promote_cap, live_pinned_ceiling_);
         const size_t promote_base_lent = rt_.active_host_lent_bytes();
         const size_t promote_free_backed = rt_.table_.pinned_span_free_bytes();
         size_t promote_raw = 0;
         auto consider_promote = [&](int tid, bool required_streamed_pinned) {
-          if (tid < 0 || !seen_promote.insert(tid).second) return;
-          if (cur_res_tids.count(tid) != 0 || rt_.has_pending_eviction_for_object(tid)) return;
+          if (tid < 0 || !seen_promote.insert(tid)) return;
+          if (cur_res_tids.contains(tid) || rt_.has_pending_eviction_for_object(tid)) return;
           const auto& rec = rt_.table_.get(tid);
           if (!is_weight_object_class(rec.kind) || rec.external_host) return;
           if (rec.host_tier == HostTier::pageable && rec.planned_host_pageable == 0) {

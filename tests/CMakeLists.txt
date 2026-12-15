@@ -379,6 +379,12 @@ flyx_register_test(host_span_pool host_span_pool_test)
 # A pass's eviction segments, their fences checked at translation, and the 4 x 16 MiB pageable D2H ring (pure CPU).
 flyx_add_unit_test(evict_schedule_test backends/cuda/runtime/paged/evict_schedule_test.cpp)
 flyx_register_test(evict_schedule evict_schedule_test)
+# The runtime's span-overlap indexes against the scans they replace: tail preload, release/pull, validity (pure CPU).
+flyx_add_unit_test(span_overlap_test backends/cuda/runtime/paged/span_overlap_test.cpp)
+flyx_register_test(span_overlap span_overlap_test)
+# Flat key and table-id membership sets for per-plan object work against std::unordered_set (pure CPU).
+flyx_add_unit_test(flat_key_set_test backends/cuda/runtime/paged/flat_key_set_test.cpp)
+flyx_register_test(flat_key_set flat_key_set_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)

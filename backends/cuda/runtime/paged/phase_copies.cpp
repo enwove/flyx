@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
+#include "backends/cuda/runtime/paged/span_overlap.h"
 
 #include <algorithm>
 #include <chrono>
@@ -261,13 +262,8 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
 
     // Build exact per-interval last-touch step over the active prefill pass's stream_arena uses.
     const int n_steps = int(active_lists.steps.size());
-    struct ArenaTouch {
-      size_t lo = 0;
-      size_t hi = 0;
-      int last_step = -1;
-    };
-    std::vector<ArenaTouch> touches;
-    std::vector<ArenaTouch> wb_touches;
+    std::vector<StepSpan> touches;
+    std::vector<StepSpan> wb_touches;
     touches.reserve(active_lists.steps.size() * 8);
     wb_touches.reserve(active_lists.steps.size() * 2);
     // Track live arena pieces by (object, offset, bytes, arena_offset) -> release step (default n_steps - 1).
@@ -324,7 +320,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     };
     // Any piece tagged FLYX_RES_PIECE_PROMOTE lands directly in its decode slot during this pass and is never
     // overwritten later in the pass, so tail_preload must skip it (and never overwrite its span).
-    std::vector<std::pair<size_t, size_t>> promoted_ranges;
+    std::vector<SpanRange> promoted_ranges;
     auto note_promoted = [&](const StepPiece& p) {
       if (p.promote_in_place && p.offset == 0 && p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
         promoted_ranges.push_back({p.arena_offset, p.arena_offset + p.bytes});
@@ -352,7 +348,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     }
 
     // Active phase-0 pool-resident objects (must never be overwritten by another tid).
-    std::vector<PagedRuntime::PoolSlot> phase0_res;
+    std::vector<TailSlotSpan> phase0_res;
     for (size_t i = 0; i < tbl.size(); ++i) {
       const auto& rec = tbl.get(int(i));
       if (rec.is_pool_resident() && rec.resident_pool_bytes > 0) {
@@ -360,47 +356,44 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       }
     }
 
-    size_t sched_bytes = 0;
-    st.tail_schedule.clear();
-    st.tail_step_needs_event.assign(size_t(n_steps), 0);
-    st.tail_wb_needs_event.assign(size_t(n_steps), 0);
+    // The slots that pass the cheap per-slot filters, in all_decode order; their overlap questions are answered for
+    // all of them at once by indexes over the pass's touches (span_overlap.h), not by a scan per slot.
+    struct TailCandidate {
+      const PagedRuntime::PoolSlot* slot = nullptr;
+      const HostInfo* host = nullptr;
+    };
+    std::vector<TailCandidate> candidates;
+    std::vector<TailSlotSpan> candidate_spans;
+    candidates.reserve(all_decode.size());
+    candidate_spans.reserve(all_decode.size());
     for (const auto& slot : all_decode) {
       if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
       auto hit = host_by_tid.find(slot.tid);
       if (hit == host_by_tid.end() || !hit->second.ptr) continue;
-      const size_t slo = slot.offset, shi = slot.offset + slot.bytes;
       // [0, carried_prefill_bytes) holds live carried prefill buffers (tokens, x, taps, choice) for the entire pass
       // and is still read by prefill_done() right after ~PagedPassScope(), so tail_preload must never overwrite it.
-      if (slo < active_lists.carried_prefill_bytes) continue;
-      bool promoted_in_pass = false;
-      for (const auto& [plo, phi] : promoted_ranges) {
-        if (slo < phi && plo < shi) {
-          promoted_in_pass = true;
-          break;
-        }
-      }
-      if (promoted_in_pass) continue;
-      bool collides_other_res = false;
-      for (const auto& pr : phase0_res) {
-        if (pr.tid == slot.tid && pr.offset == slot.offset) continue;
-        if (slo < pr.offset + pr.bytes && pr.offset < shi) {
-          collides_other_res = true;
-          break;
-        }
-      }
-      if (collides_other_res) continue;
+      if (slot.offset < active_lists.carried_prefill_bytes) continue;
+      candidates.push_back({&slot, &hit->second});
+      candidate_spans.push_back({slot.tid, slot.offset, slot.bytes});
+    }
+    const std::vector<TailSlotOverlap> overlaps =
+        tail_slot_overlaps(candidate_spans, promoted_ranges, phase0_res, touches, wb_touches);
 
-      int last_touch = -1;
-      for (const auto& t : touches) {
-        if (slo < t.hi && t.lo < shi && t.last_step > last_touch) last_touch = t.last_step;
-      }
-      int last_wb = -1;
-      for (const auto& w : wb_touches) {
-        if (slo < w.hi && w.lo < shi && w.last_step > last_wb) last_wb = w.last_step;
-      }
+    size_t sched_bytes = 0;
+    st.tail_schedule.clear();
+    st.tail_step_needs_event.assign(size_t(n_steps), 0);
+    st.tail_wb_needs_event.assign(size_t(n_steps), 0);
+    for (size_t ci = 0; ci < candidates.size(); ++ci) {
+      const PagedRuntime::PoolSlot& slot = *candidates[ci].slot;
+      const HostInfo& host = *candidates[ci].host;
+      const TailSlotOverlap& ov = overlaps[ci];
+      // A promote-in-place piece lands in this slot during the pass; another active pool resident sits on it.
+      if (ov.promoted || ov.collides_other_res) continue;
+      const int last_touch = ov.last_touch;
+      const int last_wb = ov.last_wb;
       const bool is_low = (last_touch >= 0 || last_wb >= 0);
       // Only overlap pinned low-zone slots (full PCIe DMA, zero CPU memcpy contention with prefill staging).
-      if (is_low && !hit->second.gpu_accessible) continue;
+      if (is_low && !host.gpu_accessible) continue;
 
       TailPreloadItem item;
       item.tid = slot.tid;
@@ -410,8 +403,8 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       item.bytes = slot.bytes;
       item.gran_bytes = 0;
       item.pool_offset = slot.offset;
-      item.host_src = hit->second.ptr;
-      item.gpu_accessible = hit->second.gpu_accessible;
+      item.host_src = host.ptr;
+      item.gpu_accessible = host.gpu_accessible;
       item.low_zone = is_low;
       item.is_expert = (tbl.get(slot.tid).kind == ObjectClass::expert_group);
       if (last_touch >= 0 && last_touch < n_steps) st.tail_step_needs_event[size_t(last_touch)] = 1;

@@ -88,6 +88,9 @@ struct TranslatedPlan {
   std::vector<EvictClobber> clobbers;
 
   bool next_shared_pool_enabled = false;
+  // True when this plan changes the decode pool layout; only then is next_decode_layout filled and committed (the
+  // runtime keeps its own layout otherwise).
+  bool decode_layout_changed = false;
   std::unordered_map<int, PagedRuntime::PoolSlot> next_decode_layout;
   size_t next_decode_pool_end = 0;
   size_t next_prefill_pool_end = 0;

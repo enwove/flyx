@@ -1,6 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/plan_translate.h"
 
+#include "backends/cuda/runtime/paged/flat_key_set.h"
+#include "backends/cuda/runtime/paged/span_overlap.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
@@ -153,8 +155,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   tp.keep_resident_holds = is_load_va_phase;
 
   const size_t gran = rt.dev_pool_.granule();
-  std::unordered_set<uint64_t> seen_keys;
-  seen_keys.reserve(plan.n_objects);
+  FlatU64Set seen_keys(plan.n_objects);
   for (uint32_t i = 0; i < plan.n_objects; ++i) {
     const flyx_res_object& fo = plan.objects[i];
     if (fo.kind < 0 || fo.kind > kMaxObjectClass) {
@@ -198,7 +199,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           rt.session_of_.at(found->second) != plan.session_id)
         throw std::invalid_argument("missing session binding for " + std::string(fo.name ? fo.name : "KV"));
     }
-    if (!seen_keys.insert(key).second) {
+    if (!seen_keys.insert(key)) {
       throw std::invalid_argument("paged PagedRuntime::load_plan: duplicate object key in plan");
     }
     const auto it = rt.key_to_id_.find(key);
@@ -230,8 +231,9 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
 
   // Phase 2: bind/register objects into ObjectTable (reusing fixed VAs for existing keys).
   tp.manifest_to_table.assign(plan.n_objects, -1);
-  std::unordered_map<int, int> tid_keep;
-  tid_keep.reserve(plan.n_objects);
+  // Each registered object's keep, by table id (kNoKeep: not in this plan).
+  constexpr int32_t kNoKeep = std::numeric_limits<int32_t>::min();
+  std::vector<int32_t> keep_by_tid(rt.table_.size(), kNoKeep);
   for (uint32_t i = 0; i < plan.n_objects; ++i) {
     const flyx_res_object& fo = plan.objects[i];
     const auto kind = static_cast<ObjectClass>(fo.kind);
@@ -274,7 +276,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         rt.table_.set_host_pageable(tid, stated_tier != 0);
       }
     }
-    tid_keep[tid] = fo.keep;
+    if (size_t(tid) >= keep_by_tid.size()) keep_by_tid.resize(size_t(tid) + 1u, kNoKeep);
+    keep_by_tid[size_t(tid)] = fo.keep;
     if (fo.id >= 0 && uint32_t(fo.id) < tp.manifest_to_table.size()) {
       tp.manifest_to_table[size_t(fo.id)] = tid;
     } else {
@@ -286,11 +289,20 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     rt.ensure_workspace_va(size_t(plan.max_workspace_bytes));
   }
 
-  auto is_active = [&](int tid) -> bool {
-    if (tid < 0) return false;
+  // Whether an object belongs to this plan's session and active classes.  Nothing below changes an object's kind,
+  // its session or the active classes, so each table id's answer is computed once (pieces ask it ~10^5 times).
+  auto is_active_uncached = [&](int tid) -> bool {
     const auto owner = rt.session_of_.find(tid);
     if (owner != rt.session_of_.end() && owner->second != plan.session_id) return false;
     return (rt.active_classes_mask_ & object_class_bit(rt.table_.get(tid).kind)) != 0;
+  };
+  std::vector<int8_t> active_by_tid(rt.table_.size(), int8_t(-1));
+  auto is_active = [&](int tid) -> bool {
+    if (tid < 0) return false;
+    if (size_t(tid) >= active_by_tid.size()) return is_active_uncached(tid);
+    int8_t& known = active_by_tid[size_t(tid)];
+    if (known < 0) known = is_active_uncached(tid) ? int8_t(1) : int8_t(0);
+    return known != 0;
   };
 
   // Phase 3: validate and translate every piece into tp.lists before mutating runtime state.
@@ -324,8 +336,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     sp.copy_group = fp.copy_group;
     sp.promote_in_place = is_pull && ((fp.flags & FLYX_RES_PIECE_PROMOTE) != 0u);
     if (!is_load_va_phase && is_active(tid) && sp.bytes > 0) {
-      const auto kit = tid_keep.find(tid);
-      const bool obj_streamed = (kit != tid_keep.end() && kit->second == FLYX_RES_KEEP_STREAMED);
+      const bool obj_streamed =
+          (size_t(tid) < keep_by_tid.size() && keep_by_tid[size_t(tid)] == FLYX_RES_KEEP_STREAMED);
       if (sp.arena_offset != kNoArenaOffset) {
         if (plan.phase == 1u) {
           throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan uses streaming-arena offset on '" +
@@ -444,23 +456,27 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         }
       }
     }
-    for (const auto& r : e.release) {
-      if (r.bytes == 0 || !is_active(r.object)) continue;
-      for (const auto& p : e.pull_for_next) {
-        if (p.bytes == 0 || !is_active(p.object)) continue;
-        if (r.arena_offset != kNoArenaOffset && p.arena_offset != kNoArenaOffset) {
-          if (r.arena_offset < p.arena_offset + p.bytes && p.arena_offset < r.arena_offset + r.bytes) {
-            throw std::logic_error("paged PagedRuntime::load_plan: step " + std::to_string(i) +
-                                   " release arena range overlaps pull_for_next");
+    // The exact indexed check (span_overlap.h) first: only a step with an overlapping (release, pull) pair runs the
+    // pairwise scan, which throws the same error for the same first pair.  A valid MoE step skips ~10^4 pairs.
+    if (release_overlaps_pull(e.release, e.pull_for_next, gran, kNoArenaOffset, is_active)) {
+      for (const auto& r : e.release) {
+        if (r.bytes == 0 || !is_active(r.object)) continue;
+        for (const auto& p : e.pull_for_next) {
+          if (p.bytes == 0 || !is_active(p.object)) continue;
+          if (r.arena_offset != kNoArenaOffset && p.arena_offset != kNoArenaOffset) {
+            if (r.arena_offset < p.arena_offset + p.bytes && p.arena_offset < r.arena_offset + r.bytes) {
+              throw std::logic_error("paged PagedRuntime::load_plan: step " + std::to_string(i) +
+                                     " release arena range overlaps pull_for_next");
+            }
+            continue;
           }
-          continue;
-        }
-        if (p.object != r.object) continue;
-        const size_t rg0 = r.offset / gran, rg1 = (r.offset + r.bytes + gran - 1) / gran;
-        const size_t pg0 = p.offset / gran, pg1 = (p.offset + p.bytes + gran - 1) / gran;
-        if (rg0 < pg1 && pg0 < rg1) {
-          throw std::logic_error("paged PagedRuntime::load_plan: step " + std::to_string(i) +
-                                 " release overlaps pull_for_next on object " + rt.table_.get(r.object).name);
+          if (p.object != r.object) continue;
+          const size_t rg0 = r.offset / gran, rg1 = (r.offset + r.bytes + gran - 1) / gran;
+          const size_t pg0 = p.offset / gran, pg1 = (p.offset + p.bytes + gran - 1) / gran;
+          if (rg0 < pg1 && pg0 < rg1) {
+            throw std::logic_error("paged PagedRuntime::load_plan: step " + std::to_string(i) +
+                                   " release overlaps pull_for_next on object " + rt.table_.get(r.object).name);
+          }
         }
       }
     }
@@ -494,10 +510,8 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   }
 
   if (plan.phase != 3u) {
-    std::unordered_set<int32_t> seen_slot_objs;
-    seen_slot_objs.reserve(plan.n_resident);
-    std::unordered_set<int> covered_tids;
-    covered_tids.reserve(plan.n_resident);
+    TidFlags seen_slot_objs(plan.n_objects);
+    TidFlags covered_tids(rt.table_.size());
     std::vector<PoolSlot> core_pool_slots;
     core_pool_slots.reserve(plan.n_resident);
     for (uint32_t i = 0; i < plan.n_resident; ++i) {
@@ -508,7 +522,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         throw std::out_of_range("paged PagedRuntime::load_plan: resident slot references invalid object id " +
                                 std::to_string(slot.object));
       }
-      if (!seen_slot_objs.insert(slot.object).second) {
+      if (!seen_slot_objs.insert(slot.object)) {
         throw std::invalid_argument("paged PagedRuntime::load_plan: duplicate object id " +
                                     std::to_string(slot.object) + " in resident[]");
       }
@@ -589,7 +603,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
                             ? tp.manifest_to_table[size_t(fo.id)]
                             : tp.manifest_to_table[i];
       if (tid < 0 || !is_active(tid)) continue;
-      if (fo.resident != 0 && covered_tids.count(tid) == 0) {
+      if (fo.resident != 0 && !covered_tids.contains(tid)) {
         throw std::invalid_argument("paged PagedRuntime::load_plan: resident object '" + rt.table_.get(tid).name +
                                     "' has no entry in resident[]");
       }
@@ -617,11 +631,13 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
 
   tp.next_shared_pool_enabled = rt.shared_phase_pool_enabled_ || (plan.phase == 2u) || !tp.pool_slots.empty() ||
                                 tp.needed_arena_bytes > 0 || rt.table_.stream_arena_mapped_bytes() > 0;
-  tp.next_decode_layout = rt.decode_pool_layout_;
+  // next_decode_layout is filled only when this plan changes the decode layout (decode_layout_changed); otherwise the
+  // runtime keeps its own (~10^4 entries) instead of a deep copy on every prefill load_plan.
   tp.next_decode_pool_end = rt.decode_pool_end_bytes_;
   tp.next_prefill_pool_end = rt.prefill_pool_end_bytes_;
   if (!tp.keep_resident_holds) {
     if (plan.phase == 1u) {
+      tp.decode_layout_changed = true;
       tp.next_decode_layout.clear();
       tp.next_decode_layout.reserve(tp.pool_slots.size());
       for (const PoolSlot& slot : tp.pool_slots) tp.next_decode_layout[slot.tid] = slot;
@@ -632,9 +648,15 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           tp.needed_arena_bytes,
           tp.pool_slots.empty() ? 0 : (tp.pool_slots.back().offset + tp.pool_slots.back().bytes));
       for (const StepPiece& sp : tp.fixed_resident) {
-        if (tp.next_decode_layout.erase(sp.object) != 0) tp.pool_shrunk_for_fixed = true;
+        if (rt.decode_pool_layout_.count(sp.object) != 0) {
+          tp.pool_shrunk_for_fixed = true;
+          break;
+        }
       }
       if (tp.pool_shrunk_for_fixed) {
+        tp.decode_layout_changed = true;
+        tp.next_decode_layout = rt.decode_pool_layout_;
+        for (const StepPiece& sp : tp.fixed_resident) tp.next_decode_layout.erase(sp.object);
         tp.next_decode_pool_end = 0;
         for (const auto& [_, slot] : tp.next_decode_layout) {
           tp.next_decode_pool_end = std::max(tp.next_decode_pool_end, slot.offset + slot.bytes);
@@ -646,8 +668,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   // Phase 4a: O(1) peak check against live pool caps plus lean write-back metadata scan.
   tp.prev_arena_mapped = rt.table_.stream_arena_mapped_bytes();
   tp.arena_mapped_target = tp.prev_arena_mapped;
-  std::unordered_set<int> next_res_tids_sim;
-  next_res_tids_sim.reserve(tp.resident.size());
+  TidFlags next_res_tids_sim(rt.table_.size());
   for (const auto& sp : tp.resident) next_res_tids_sim.insert(sp.object);
 
   auto add_pers_wb_range = [&](int tid, size_t lo, size_t hi) {
@@ -737,18 +758,22 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
                               "plan's live bytes at the peak step");
     }
 
-    std::unordered_map<int, size_t> host_live_by_obj;
-    std::unordered_map<int, size_t> pageable_live_by_obj;
-    std::unordered_map<int, std::vector<uint8_t>> host_gran_by_obj;
-    std::unordered_map<int, std::vector<uint8_t>> pageable_gran_by_obj;
-    std::unordered_map<int, size_t> non_pers_live_by_obj;
+    // Live host bytes and granule bitmaps per write-back object, by table id (0 / empty: none live).
+    std::vector<size_t> host_live_by_obj(rt.table_.size(), 0);
+    std::vector<size_t> pageable_live_by_obj(rt.table_.size(), 0);
+    std::vector<std::vector<uint8_t>> host_gran_by_obj(rt.table_.size());
+    std::vector<std::vector<uint8_t>> pageable_gran_by_obj(rt.table_.size());
+    std::vector<size_t> non_pers_live_by_obj(rt.table_.size(), 0);
+    auto slot_of = [](auto& by_tid, int tid) -> auto& {
+      if (size_t(tid) >= by_tid.size()) by_tid.resize(size_t(tid) + 1u);
+      return by_tid[size_t(tid)];
+    };
     size_t host_total = 0;
     size_t pageable_total = 0;
     size_t non_pers_live = 0;
-    auto add_sparse_granules = [&](std::unordered_map<int, std::vector<uint8_t>>& gmap,
-                                   std::unordered_map<int, size_t>& lmap, int tid, size_t g0, size_t g1,
-                                   size_t& total_out) -> size_t {
-      auto& bits = gmap[tid];
+    auto add_sparse_granules = [&](std::vector<std::vector<uint8_t>>& gmap, std::vector<size_t>& lmap, int tid,
+                                   size_t g0, size_t g1, size_t& total_out) -> size_t {
+      auto& bits = slot_of(gmap, tid);
       if (bits.size() < g1) bits.resize(g1, 0);
       size_t added = 0;
       for (size_t g = g0; g < g1; ++g) {
@@ -758,7 +783,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         }
       }
       if (added > 0) {
-        lmap[tid] += added;
+        slot_of(lmap, tid) += added;
         total_out += added;
       }
       return added;
@@ -814,13 +839,13 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
                 add_sparse_granules(host_gran_by_obj, host_live_by_obj, p.object, g0, g1, host_total);
           }
         } else if (dst_pageable) {
-          size_t& pslot = pageable_live_by_obj[p.object];
+          size_t& pslot = slot_of(pageable_live_by_obj, p.object);
           if (need > pslot) {
             pageable_total += need - pslot;
             pslot = need;
           }
         } else {
-          size_t& slot = host_live_by_obj[p.object];
+          size_t& slot = slot_of(host_live_by_obj, p.object);
           if (need > slot) {
             host_total += need - slot;
             slot = need;
@@ -828,7 +853,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
           size_t& nm = tp.non_pers_max_wb[p.object];
           if (raw_end > nm) nm = raw_end;
           const size_t need_256 = vmm::round_up(raw_end, size_t(256));
-          size_t& nslot = non_pers_live_by_obj[p.object];
+          size_t& nslot = slot_of(non_pers_live_by_obj, p.object);
           if (need_256 > nslot) {
             non_pers_live += need_256 - nslot;
             nslot = need_256;
@@ -842,20 +867,18 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       if (pageable_total > pageable_peak) pageable_peak = pageable_total;
       if (non_pers_live > tp.non_pers_host_peak) tp.non_pers_host_peak = non_pers_live;
       for (const auto& p : st.release_host) {
-        if (const auto it = host_live_by_obj.find(p.object); it != host_live_by_obj.end()) {
-          host_total -= it->second;
-          host_live_by_obj.erase(it);
-        }
-        host_gran_by_obj.erase(p.object);
-        if (const auto pit = pageable_live_by_obj.find(p.object); pit != pageable_live_by_obj.end()) {
-          pageable_total -= pit->second;
-          pageable_live_by_obj.erase(pit);
-        }
-        pageable_gran_by_obj.erase(p.object);
-        if (const auto nit = non_pers_live_by_obj.find(p.object); nit != non_pers_live_by_obj.end()) {
-          non_pers_live -= nit->second;
-          non_pers_live_by_obj.erase(nit);
-        }
+        // A released object's live bytes leave the totals (zero when it had none).
+        size_t& hl = slot_of(host_live_by_obj, p.object);
+        host_total -= hl;
+        hl = 0;
+        slot_of(host_gran_by_obj, p.object).clear();
+        size_t& pl = slot_of(pageable_live_by_obj, p.object);
+        pageable_total -= pl;
+        pl = 0;
+        slot_of(pageable_gran_by_obj, p.object).clear();
+        size_t& nl = slot_of(non_pers_live_by_obj, p.object);
+        non_pers_live -= nl;
+        nl = 0;
       }
     }
   }
@@ -887,8 +910,9 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     if (plan.phase == 0u && tp.needed_arena_bytes > 0 && tp.next_shared_pool_enabled && va_valid) {
       const size_t preserved_end = std::min(tp.prev_arena_mapped, tp.arena_mapped_target);
       std::vector<PoolSlot> decode_sorted;
-      decode_sorted.reserve(tp.next_decode_layout.size());
-      for (const auto& [dtid, dslot] : tp.next_decode_layout) decode_sorted.push_back(dslot);
+      const auto& next_layout = tp.decode_layout_changed ? tp.next_decode_layout : rt.decode_pool_layout_;
+      decode_sorted.reserve(next_layout.size());
+      for (const auto& [dtid, dslot] : next_layout) decode_sorted.push_back(dslot);
       std::sort(decode_sorted.begin(), decode_sorted.end(),
                 [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
       auto overlaps_other = [](const std::vector<PoolSlot>& sorted, size_t lo, size_t hi, int self_tid) -> bool {
@@ -900,7 +924,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         return false;
       };
       for (const auto& [tid, slot] : tp.prev_pool_by_tid) {
-        if (!is_active(tid) || next_res_tids_sim.count(tid) != 0 || tp.host_read_tids.count(tid) != 0) continue;
+        if (!is_active(tid) || next_res_tids_sim.contains(tid) || tp.host_read_tids.count(tid) != 0) continue;
         const auto& rec = rt.table_.get(tid);
         if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host || rec.has_host_backing()) {
           continue;
@@ -974,7 +998,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         else if (rec.host_tier == HostTier::pageable) releasing_weight_pageable += b;
       }
       auto charge_retiring = [&](int tid, size_t fallback_bytes) {
-        if (next_res_tids_sim.count(tid) != 0 || tp.high_zone_surviving.count(tid) != 0 || !is_active(tid)) return;
+        if (next_res_tids_sim.contains(tid) || tp.high_zone_surviving.count(tid) != 0 || !is_active(tid)) return;
         const auto& rec = rt.table_.get(tid);
         if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host) return;
         const size_t b = rec.logical_bytes > 0 ? rec.logical_bytes : fallback_bytes;
@@ -986,7 +1010,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       for (const auto& [tid, slot] : tp.prev_high_zone_single_copy) charge_retiring(tid, slot.bytes);
       for (size_t i = 0; i < rt.table_.size(); ++i) {
         const int tid = int(i);
-        if (next_res_tids_sim.count(tid) != 0) continue;
+        if (next_res_tids_sim.contains(tid)) continue;
         const auto& rec = rt.table_.get(tid);
         if (!is_weight_object_class(rec.kind) || rec.external_host) continue;
         if (rec.host_tier == HostTier::pinned && rec.planned_host_pageable == 1) {
