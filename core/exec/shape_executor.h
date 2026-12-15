@@ -73,14 +73,11 @@ struct MoveKindCost {
   uint64_t backing_bytes = 0;
 };
 
-// What one transaction moved, from the backend's own report, and what it recaptured.
+// What one transaction moved, from the backend's own report.
 struct ShapeMoveReport {
   MoveKindCost to_host[FLYX_WEIGHT_KINDS]{};
   MoveKindCost to_device[FLYX_WEIGHT_KINDS]{};
   double wall_ms = 0;  // the backend's own wall time for the transaction: reservations, drains, publication
-  double call_ms = 0;  // the core's wall time around the call
-  uint64_t graph_captures = 0;  // round graphs captured after the transaction (graph_captures() before and after)
-  double graph_capture_ms = 0;
   int dense_layers_changed = 0;
   int expert_layers_changed = 0;
   bool embed_changed = false;
@@ -128,10 +125,6 @@ class ShapeExecutor {
   // would; a backend refusal leaves the residency as it was (the ABI's contract).  After success, the residency
   // the backend reports equals `layers`.  The model must have no other open request.
   bool apply_residency(const std::vector<LayerShape>& layers, ShapeMoveReport* report, std::string* err) const;
-
-  // Round graphs the backend has captured and the seconds they took, all so far (plan_facts): a caller subtracts
-  // what it read before a transaction to bill the recapture the transaction caused.  False: the backend has none.
-  bool graph_captures(uint64_t* captures, double* seconds) const;
 
   // After residency lands, checks that the temporary workspace fits beside the allocations still held, then lowers.
   bool lower_prefill(const ForcedShape& shape, bool temporary, flyx_plan** out, std::string* err) const;

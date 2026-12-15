@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Engine's forced 2D shape: a request that runs as the shape the caller names (core/exec/shape_executor.h), with no
-// choice of the engine's own.  See engine.h (ForcedShapeReport) for the sequence.
+// choice of the engine's own.  See engine.h (set_forced_shape) for the sequence.
 #include <algorithm>
 
 #include "core/exec/engine.h"
@@ -48,7 +48,6 @@ bool Engine::set_forced_shape(const ForcedShape& shape, std::string* err) {
     forced_.cached_sub_rows = 0;
   }
   forced_.shape = shape;
-  forced_.report = ForcedShapeReport{};
   if (has_paged_resource_plan()) {
     // Prepare the prefill plan and lower its program at shape configuration time (before request 0's prefill timer)
     // so request 0 sees the same warm host backing, streaming arena, and lowered plan as subsequent requests.
@@ -71,59 +70,9 @@ bool Engine::set_forced_shape(const ForcedShape& shape, std::string* err) {
   return true;
 }
 
-void Engine::clear_forced_shape() {
-  auto locks = acquire_shape_session_locks(true);
-  forced_.active.store(false, std::memory_order_release);
-  if (forced_.owner.load() != nullptr) return;  // its request's end clears the rest
-  if (forced_.cached_plan) {
-    api_->plan_free(forced_.cached_plan);
-    forced_.cached_plan = nullptr;
-    forced_.cached_plan_bm = nullptr;
-    forced_.cached_width = 0;
-    forced_.cached_sub_rows = 0;
-  }
-  if (forced_.has_default) {
-    std::string note;
-    forced_.return_due = true;
-    settle_forced_return_locked(&note);
-  }
-  forced_.has_default = false;
-  forced_.default_layers.clear();
-}
-
-Engine::ForcedShapeReport Engine::forced_shape_report() const {
-  std::lock_guard<std::mutex> lock(shape_mu_);
-  ForcedShapeReport r = forced_.report;
-  uint64_t captures = 0;
-  double seconds = 0;
-  if (r.ran && shape_executor().graph_captures(&captures, &seconds)) {
-    r.graph_captures = captures - std::min(captures, forced_.captures_before);
-    r.graph_capture_ms = std::max(0.0, seconds - forced_.capture_s_before) * 1000.0;
-  }
-  return r;
-}
-
-void Engine::note_forced_memory(int point) {
-  flyx_memory_info mem{};
-  if (api_ && api_->memory && bm_ && api_->memory(bm_, &mem) == 0) {
-    forced_.report.device_process_bytes[point] = mem.process;
-    forced_.report.peak_device_process_bytes = std::max(forced_.report.peak_device_process_bytes, mem.process);
-  }
-  uint64_t usage = 0, cap = 0;
-  if (host_pinned(&usage, &cap)) {
-    forced_.report.pinned_host_bytes[point] = usage;
-    forced_.report.peak_pinned_host_bytes = std::max(forced_.report.peak_pinned_host_bytes, usage);
-  }
-}
-
 std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* note) {
   if (!forced_.active.load(std::memory_order_acquire)) return std::nullopt;
-  ForcedShapeReport rep;
-  rep.ran = true;
-  rep.shape = forced_.shape;
   auto refuse = [&](const std::string& why) -> std::optional<int> {
-    rep.refused = why;
-    forced_.report = rep;
     if (note) *note = "forced shape refused: " + why;
     return -1;
   };
@@ -138,35 +87,20 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
     forced_.has_default = true;
   }
   if (!ex.check(forced_.shape, facts, &err)) return refuse(err);  // exact-or-refuse: nothing has moved
-  forced_.report = rep;
-  note_forced_memory(0);
-  ex.graph_captures(&forced_.captures_before, &forced_.capture_s_before);
   const uint64_t sid = s.plan_session_id();
   const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
   const int64_t sess_cap = s.capacity();
   ShapeMoveReport out_move;
   if (has_paged_resource_plan()) {
-    const double mt0 = os::now_ms();
     if (!publish_prefill_resource_plan_for_shape(forced_.shape.width, forced_.shape.order, forced_.shape.sub_rows,
                                                  forced_.shape.layers, &err, /*pos_begin=*/0, /*request_rows=*/0, sid,
                                                  kv_geom, sess_cap)) {
-      rep = forced_.report;
       return refuse(err);
     }
-    out_move.wall_ms = os::now_ms() - mt0;
-    out_move.call_ms = out_move.wall_ms;
-    out_move.moved = true;
   } else if (!forced_.shape.layers.empty() && !ex.apply_residency(forced_.shape.layers, &out_move, &err)) {
-    rep = forced_.report;
     return refuse(err);
   }
-  rep = forced_.report;
-  rep.out_move = out_move;
-  PrefillWorkspaceQuote quote;
-  if (api_->prefill_workspace) ex.prefill_workspace(forced_.shape.width, forced_.shape.order, forced_.shape.sub_rows, &quote, nullptr);
-  rep.workspace = quote;
   flyx_plan* plan = nullptr;
-  const double t0 = os::now_ms();
   const bool can_reuse_plan = has_paged_resource_plan() && forced_.cached_plan != nullptr &&
                               forced_.cached_plan_bm == bm_ && forced_.cached_width == forced_.shape.width &&
                               forced_.cached_order == forced_.shape.order &&
@@ -188,22 +122,17 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
           err += "; restoring the initial decode resource plan failed: " + back_err;
         }
       } else if (out_move.moved) {
-        ShapeMoveReport back;
         std::string back_err;
-        if (!ex.apply_residency(facts.current, &back, &back_err)) {
+        if (!ex.apply_residency(facts.current, nullptr, &back_err)) {
           err += "; restoring the initial residency failed: " + back_err;
           isolate_plan_residency(err);
         }
       }
-      forced_.report = rep;
       return refuse(err);
     }
   }
-  rep.lower_ms = os::now_ms() - t0;
   forced_.plan = plan;
   forced_.width = forced_.shape.width;
-  forced_.report = rep;
-  note_forced_memory(1);
   forced_.owner.store(&s, std::memory_order_release);
   return 0;
 }
@@ -214,25 +143,16 @@ bool Engine::settle_forced_return_locked(std::string* note, uint64_t session_id,
   if (!forced_.return_due || !forced_.has_default) return true;
   const ShapeExecutor ex = shape_executor();
   std::string err;
-  ShapeMoveReport back;
   if (has_paged_resource_plan()) {
-    const double t0 = os::now_ms();
     if (!publish_decode_resource_plan(forced_.default_layers, &err, session_id,
                                       std::move(kv_geometry), session_capacity)) {
-      forced_.report.refused = "return to the default decode resource plan refused: " + err;
-      if (note) *note = forced_.report.refused;
+      if (note) *note = "return to the default decode resource plan refused: " + err;
       return false;
     }
-    back.wall_ms = os::now_ms() - t0;
-    back.call_ms = back.wall_ms;
-    back.moved = true;
-  } else if (!ex.apply_residency(forced_.default_layers, &back, &err)) {
-    forced_.report.refused = "return to the default residency refused: " + err;
-    if (note) *note = forced_.report.refused;
+  } else if (!ex.apply_residency(forced_.default_layers, nullptr, &err)) {
+    if (note) *note = "return to the default residency refused: " + err;
     return false;
   }
-  forced_.report.back_move = back;
-  forced_.report.returned = true;
   forced_.return_due = false;
   return true;
 }
@@ -244,10 +164,8 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
   if (s.seq() && api_->ready) {
     while (api_->ready(s.seq()) == 0) os::sleep_us(50);
   }
-  note_forced_memory(2);
   if (forced_.plan) {
-    const double t0 = os::now_ms();
-    if (has_paged_resource_plan() && forced_.active.load(std::memory_order_acquire)) {
+    if (has_paged_resource_plan()) {
       if (forced_.cached_plan && forced_.cached_plan != forced_.plan) {
         api_->plan_free(forced_.cached_plan);
       }
@@ -259,7 +177,6 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
     } else {
       api_->plan_free(forced_.plan);
     }
-    forced_.report.free_ms = os::now_ms() - t0;
     forced_.plan = nullptr;
   }
   forced_.width = 0;
@@ -271,22 +188,13 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
       (!forced_.shape.layers.empty() || has_paged_resource_plan())) {
     const bool another = inside_request && api_->request_boundary && s.seq() && api_->request_boundary(s.seq(), 2) != 0;
     forced_.return_due = true;
-    if (another) {
-      forced_.report.refused = "return to the default residency deferred: another request is open";
-    } else {
-      std::string note;
-      ok = settle_forced_return_locked(&note, sid, kv_geom, sess_cap);
-    }
+    if (!another) ok = settle_forced_return_locked(nullptr, sid, kv_geom, sess_cap);
   } else if (forced_.shape.decode == DecodeLayout::stay_in_prefill && has_paged_resource_plan()) {
     std::string stay_err;
     const auto target = forced_.shape.layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
                                                      : std::span<const LayerShape>(forced_.shape.layers);
-    if (!publish_decode_resource_plan(target, &stay_err, sid, kv_geom, sess_cap)) {
-      forced_.report.refused = "decode resource plan (stay_in_prefill) refused: " + stay_err;
-      ok = false;
-    }
+    ok = publish_decode_resource_plan(target, &stay_err, sid, kv_geom, sess_cap);
   }
-  note_forced_memory(3);
   forced_.owner.store(nullptr, std::memory_order_release);
   return ok && !residency_isolated_.load(std::memory_order_acquire);
 }

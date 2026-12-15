@@ -579,28 +579,9 @@ class Engine {
   // it; at the end of the prefill the plan is freed and, for DecodeLayout::return_to_default, the residency moves back
   // to what it was before the first forced request.  A shape the backend cannot land exactly is refused at once, or
   // at the request's open, before anything has moved.  The planner does not run while a shape is forced.
-  struct ForcedShapeReport {
-    bool ran = false;
-    ForcedShape shape;
-    std::string refused;  // why the shape or its return was refused (empty: none)
-    ShapeMoveReport out_move, back_move;
-    PrefillWorkspaceQuote workspace;
-    double lower_ms = 0, free_ms = 0;
-    // Device and host memory (flyx_memory_info::process; the process's page-locked host memory) read before the
-    // move, after the move and the lowering, when the prefill ended, and after the return; peak is their largest.
-    uint64_t device_process_bytes[4] = {0, 0, 0, 0};
-    uint64_t peak_device_process_bytes = 0;
-    uint64_t pinned_host_bytes[4] = {0, 0, 0, 0};
-    uint64_t peak_pinned_host_bytes = 0;
-    uint64_t graph_captures = 0;  // round graphs captured since the first move of this request, read at its end
-    double graph_capture_ms = 0;
-    bool returned = false;
-  };
   bool set_forced_shape(const ForcedShape& shape, std::string* err);
-  void clear_forced_shape();
   bool forced_shape_active() const { return forced_.active.load(std::memory_order_acquire); }
   bool owns_forced_shape(const Session& s) const { return forced_.owner.load(std::memory_order_acquire) == &s; }
-  ForcedShapeReport forced_shape_report() const;
   // The executor over the loaded model's prefill program, and the facts the planner reads through it (valid until
   // the engine is destroyed).
   ShapeExecutor shape_executor() const;
@@ -741,9 +722,6 @@ class Engine {
     std::vector<LayerShape> default_layers;  // the residency before the first forced request
     bool has_default = false;
     bool return_due = false;  // a return end_forced_shape could not make inside its request
-    ForcedShapeReport report;
-    uint64_t captures_before = 0;
-    double capture_s_before = 0;
   };
   ForcedShapeState forced_;
   mutable std::vector<flyx_node> shape_nodes_;
@@ -752,7 +730,6 @@ class Engine {
   bool settle_forced_return_locked(std::string* note, uint64_t session_id = 0,
                                    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
                                    int64_t session_capacity = 0);
-  void note_forced_memory(int point);
   // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
   // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
   // keeps in host memory, else 0.

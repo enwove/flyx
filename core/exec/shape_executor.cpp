@@ -2,7 +2,6 @@
 #include "core/exec/shape_executor.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstring>
 
 #include "core/os/os.h"
@@ -16,11 +15,6 @@ namespace {
 std::string backend_error(const flyx_backend_api* api, const char* what) {
   const char* detail = api && api->last_error ? api->last_error() : nullptr;
   return std::string(what) + ": " + (detail && *detail ? detail : "failed");
-}
-
-double steady_ms() {
-  using Clock = std::chrono::steady_clock;
-  return std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count();
 }
 
 // The weight kind of entry i in a residency of n entries: embed first, head last, decoder layers between.
@@ -281,12 +275,10 @@ bool ShapeExecutor::apply_residency(const std::vector<LayerShape>& layers, Shape
   for (size_t i = 0; i < layers.size(); ++i) target[i] = {layers[i].dense_on_device ? 1 : 0, layers[i].resident_experts};
   std::vector<flyx_layer_residency> observed(layers.size());
   flyx_layer_residency_cost cost{};
-  const double t0 = steady_ms();
   if (api_->layer_residency(bm_, target.data(), uint32_t(target.size()), observed.data(), &cost) != 0) {
     if (err) *err = backend_error(api_, "layer_residency");
     return false;
   }
-  rep.call_ms = steady_ms() - t0;
   rep.moved = true;
   for (int k = 0; k < FLYX_WEIGHT_KINDS; ++k) {
     rep.to_host[k] = {cost.to_host[k].bytes, cost.to_host[k].ms, cost.to_host[k].backing_bytes};
@@ -300,14 +292,6 @@ bool ShapeExecutor::apply_residency(const std::vector<LayerShape>& layers, Shape
     if (err) *err = "the backend reported a residency other than the one it applied";
     return false;
   }
-  return true;
-}
-
-bool ShapeExecutor::graph_captures(uint64_t* captures, double* seconds) const {
-  flyx_plan_facts pf{};
-  if (!api_ || !api_->plan_facts || !bm_ || api_->plan_facts(bm_, &pf) != 0) return false;
-  *captures = pf.graph_captures;
-  *seconds = pf.capture_seconds;
   return true;
 }
 
