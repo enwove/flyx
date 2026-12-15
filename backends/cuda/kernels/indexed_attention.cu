@@ -1507,6 +1507,93 @@ __global__ void k_qsa_attend_combine(const float* __restrict__ part, const float
   }
 }
 
+template <int W>
+__device__ __forceinline__ void qsa_reduce_scores(const float4 (&t)[W], float (&sp)[4]) {
+  static_assert(W == 2 || W == 4);
+  if constexpr (W == 4) {
+    sp[0] = __fadd_rn(__fadd_rn(t[0].x, t[1].x), __fadd_rn(t[2].x, t[3].x));
+    sp[1] = __fadd_rn(__fadd_rn(t[0].y, t[1].y), __fadd_rn(t[2].y, t[3].y));
+    sp[2] = __fadd_rn(__fadd_rn(t[0].z, t[1].z), __fadd_rn(t[2].z, t[3].z));
+    sp[3] = __fadd_rn(__fadd_rn(t[0].w, t[1].w), __fadd_rn(t[2].w, t[3].w));
+  } else {
+    sp[0] = __fadd_rn(t[0].x, t[1].x);
+    sp[1] = __fadd_rn(t[0].y, t[1].y);
+    sp[2] = __fadd_rn(t[0].z, t[1].z);
+    sp[3] = __fadd_rn(t[0].w, t[1].w);
+  }
+}
+
+// Each lane carries four probabilities and the two columns' corrections across the wait for V.
+template <bool FP8>
+struct QsaProbabilities {
+  static constexpr int KT = 16;
+  float corr[2], pv[4];
+
+  __device__ __forceinline__ void update(const float (&sp)[4], int g_lane, int key0, int k_end,
+                                         const bool (&cok)[2], const float (&cs)[2], const float (&ksc)[2],
+                                         float (&m)[2], float (&l)[2]) {
+    float v[4], tm[2];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      const int j = e & 1, k_local = g_lane + 8 * (e >> 1);
+      float s = sp[e];
+      if constexpr (FP8) s = __fmul_rn(s, ksc[e >> 1]);
+      v[e] = (cok[j] && key0 + k_local < k_end) ? __fmul_rn(s, cs[j]) : -INFINITY;
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      tm[j] = fmaxf(v[j], v[j + 2]);
+#pragma unroll
+      for (int x = 4; x < 32; x <<= 1) tm[j] = fmaxf(tm[j], __shfl_xor_sync(0xffffffffu, tm[j], x));
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      const float mn = fmaxf(m[j], tm[j]);
+      corr[j] = mn == m[j] ? 1.f : expf(m[j] - mn);
+      m[j] = mn;
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) pv[e] = v[e] == -INFINITY ? 0.f : expf(v[e] - m[e & 1]);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) l[j] = __fadd_rn(__fmaf_rn(l[j], corr[j], pv[j]), pv[j + 2]);
+  }
+
+  // Track the FP8 value exponent and rescale the previous output before adding the new tile.
+  template <int KSW>
+  __device__ __forceinline__ void rescale(int lane, int key0, int k_end, const float* scales, int& ve,
+                                          float (&o)[KSW][4]) {
+    float pscale = kQsaPScale, ocorr = 1.f;
+    if constexpr (FP8) {
+      float big = (lane < KT && key0 + lane < k_end) ? scales[lane] : 0.f;
+#pragma unroll
+      for (int x = 16; x > 0; x >>= 1) big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, x));
+      int eb = INT_MIN;
+      if (big > 0.f) frexpf(big, &eb);
+      if (eb > ve) {
+        if (ve != INT_MIN) ocorr = ldexpf(1.f, ve - eb);
+        ve = eb;
+      }
+      if (ve != INT_MIN) pscale = ldexpf(1.f, kQsaQueryTop - ve);
+    }
+#pragma unroll
+    for (int mt = 0; mt < KSW; ++mt)
+#pragma unroll
+      for (int e = 0; e < 4; ++e)
+        o[mt][e] = __fmul_rn(o[mt][e], FP8 ? __fmul_rn(corr[e & 1], ocorr) : corr[e & 1]);
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      float pe = pv[e];
+      if constexpr (FP8) pe = __fmul_rn(pe, scales[(lane >> 2) + 8 * (e >> 1)]);
+      pv[e] = __fmul_rn(pe, pscale);
+    }
+  }
+
+  __device__ __forceinline__ void pack(uint32_t (&bp)[2]) const {
+    bp[0] = movmatrix_trans(pack_f16(pv[0], pv[1]));
+    bp[1] = movmatrix_trans(pack_f16(pv[2], pv[3]));
+  }
+};
+
 // Prefill / wide GQA Tensor Core selected attention (mma.m16n8k16 with cp.async ping-pong K/V prefetch).
 // Supports HD in {32, 64, 128, 256}, FP16 and FP8 KV, cells found as resolve_qsa_cell says (kv, or far).
 // Grid (n, nkv * blocks a KV head): a launch's blocks run one KV head's rows after another's, so the KV head's
@@ -1698,32 +1785,13 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
         mma_f16(sp, a, bq[ks]);
       }
 
-      // Online softmax over the 16 keys of this tile.
-      float v[4], tm[2];
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int j = e & 1, k_local = g_lane + 8 * (e >> 1);
-        float s = sp[e];
-        if constexpr (FP8) s = __fmul_rn(s, Sc[0][k_local]);
-        v[e] = (cok[j] && tile * KT + k_local < count) ? __fmul_rn(s, cs[j]) : -INFINITY;
+      float ksc[2] = {1.f, 1.f};
+      if constexpr (FP8) {
+        ksc[0] = Sc[0][g_lane];
+        ksc[1] = Sc[0][g_lane + 8];
       }
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        tm[j] = fmaxf(v[j], v[j + 2]);
-#pragma unroll
-        for (int x = 4; x < 32; x <<= 1) tm[j] = fmaxf(tm[j], __shfl_xor_sync(0xffffffffu, tm[j], x));
-      }
-      float corr[2], pv[4];
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const float mn = fmaxf(m[j], tm[j]);
-        corr[j] = mn == m[j] ? 1.f : expf(m[j] - mn);
-        m[j] = mn;
-      }
-#pragma unroll
-      for (int e = 0; e < 4; ++e) pv[e] = v[e] == -INFINITY ? 0.f : expf(v[e] - m[e & 1]);
-#pragma unroll
-      for (int j = 0; j < 2; ++j) l[j] = __fadd_rn(__fmaf_rn(l[j], corr[j], pv[j]), pv[j + 2]);
+      QsaProbabilities<FP8> probs;
+      probs.update(sp, g_lane, tile * KT, count, cok, cs, ksc, m, l);
 
       // Wait for V in buf 1 while prefetching K of next tile into buf 0.
       sync_loader();  // ensure K reads from Tile0 / Rb[0] finished before overwriting buf 0
@@ -1740,39 +1808,9 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
         sync_loader();
       }
 
-      // FP8 value-scale power-of-2 tracking + rescale O^T.
-      float pscale = kQsaPScale, ocorr = 1.f;
-      if constexpr (FP8) {
-        float big = (lane < KT && tile * KT + lane < count) ? Sc[1][lane] : 0.f;
-#pragma unroll
-        for (int x = 16; x > 0; x >>= 1) big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, x));
-        int eb = INT_MIN;
-        if (big > 0.f) frexpf(big, &eb);
-        if (eb > ve) {
-          if (ve != INT_MIN) ocorr = ldexpf(1.f, ve - eb);
-          ve = eb;
-        }
-        if (ve != INT_MIN) pscale = ldexpf(1.f, kQsaQueryTop - ve);
-      }
-#pragma unroll
-      for (int mt = 0; mt < KS; ++mt)
-#pragma unroll
-        for (int e = 0; e < 4; ++e)
-          o[mt][e] = __fmul_rn(o[mt][e], FP8 ? __fmul_rn(corr[e & 1], ocorr) : corr[e & 1]);
-
-      // Pack P^T as B operand and compute O^T += V^T @ P^T.
+      probs.rescale(lane, tile * KT, count, FP8 ? Sc[1] : nullptr, ve, o);
       uint32_t bp[2];
-      {
-        float ps[4];
-#pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          float pe = pv[e];
-          if constexpr (FP8) pe = __fmul_rn(pe, Sc[1][g_lane + 8 * (e >> 1)]);
-          ps[e] = pe * pscale;
-        }
-        bp[0] = movmatrix_trans(pack_f16(ps[0], ps[1]));
-        bp[1] = movmatrix_trans(pack_f16(ps[2], ps[3]));
-      }
+      probs.pack(bp);
       kv16(*Vtile)[LD] = FP8 ? Tile0 : Tile1;
 #pragma unroll
       for (int mt = 0; mt < KS; ++mt) {
@@ -2077,45 +2115,11 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 #pragma unroll
       for (int w = 0; w < W; ++w) t[w] = s_sp[w][lane];
       __syncthreads();  // all warps read s_sp immediately after the barrier (zero skew) so next tile may reuse it
-      if constexpr (W == 4) {
-        sp[0] = __fadd_rn(__fadd_rn(t[0].x, t[1].x), __fadd_rn(t[2].x, t[3].x));
-        sp[1] = __fadd_rn(__fadd_rn(t[0].y, t[1].y), __fadd_rn(t[2].y, t[3].y));
-        sp[2] = __fadd_rn(__fadd_rn(t[0].z, t[1].z), __fadd_rn(t[2].z, t[3].z));
-        sp[3] = __fadd_rn(__fadd_rn(t[0].w, t[1].w), __fadd_rn(t[2].w, t[3].w));
-      } else {
-        sp[0] = __fadd_rn(t[0].x, t[1].x);
-        sp[1] = __fadd_rn(t[0].y, t[1].y);
-        sp[2] = __fadd_rn(t[0].z, t[1].z);
-        sp[3] = __fadd_rn(t[0].w, t[1].w);
-      }
+      qsa_reduce_scores(t, sp);
     }
 
-    // Online softmax over the 16 keys of this tile (the same in every warp).
-    float v[4], tm[2];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int j = e & 1, k_local = g_lane + 8 * (e >> 1);
-      float s = sp[e];
-      if constexpr (FP8) s = __fmul_rn(s, ksc[e >> 1]);
-      v[e] = (cok[j] && tile * KT + k_local < count) ? __fmul_rn(s, cs[j]) : -INFINITY;
-    }
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      tm[j] = fmaxf(v[j], v[j + 2]);
-#pragma unroll
-      for (int x = 4; x < 32; x <<= 1) tm[j] = fmaxf(tm[j], __shfl_xor_sync(0xffffffffu, tm[j], x));
-    }
-    float corr[2], pv[4];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const float mn = fmaxf(m[j], tm[j]);
-      corr[j] = mn == m[j] ? 1.f : expf(m[j] - mn);
-      m[j] = mn;
-    }
-#pragma unroll
-    for (int e = 0; e < 4; ++e) pv[e] = v[e] == -INFINITY ? 0.f : expf(v[e] - m[e & 1]);
-#pragma unroll
-    for (int j = 0; j < 2; ++j) l[j] = __fadd_rn(__fmaf_rn(l[j], corr[j], pv[j]), pv[j + 2]);
+    QsaProbabilities<FP8> probs;
+    probs.update(sp, g_lane, tile * KT, count, cok, cs, ksc, m, l);
 
     // V of this tile (the next tile's K may still be in flight).
     if (tile + 1 < n_tiles) cp_async_wait<1>();
@@ -2123,39 +2127,9 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     __syncwarp();
     convert_fp8(1);
 
-    // FP8 value-scale power-of-2 tracking + rescale O^T.
-    float pscale = kQsaPScale, ocorr = 1.f;
-    if constexpr (FP8) {
-      float big = (lane < KT && tile * KT + lane < count) ? Sc[1][lane] : 0.f;
-#pragma unroll
-      for (int x = 16; x > 0; x >>= 1) big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, x));
-      int eb = INT_MIN;
-      if (big > 0.f) frexpf(big, &eb);
-      if (eb > ve) {
-        if (ve != INT_MIN) ocorr = ldexpf(1.f, ve - eb);
-        ve = eb;
-      }
-      if (ve != INT_MIN) pscale = ldexpf(1.f, kQsaQueryTop - ve);
-    }
-#pragma unroll
-    for (int mt = 0; mt < KSW; ++mt)
-#pragma unroll
-      for (int e = 0; e < 4; ++e)
-        o[mt][e] = __fmul_rn(o[mt][e], FP8 ? __fmul_rn(corr[e & 1], ocorr) : corr[e & 1]);
-
-    // Pack P^T as B operand and compute this warp's columns of O^T += V^T @ P^T.
+    probs.rescale(lane, tile * KT, count, FP8 ? Sc[1] : nullptr, ve, o);
     uint32_t bp[2];
-    {
-      float ps[4];
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        float pe = pv[e];
-        if constexpr (FP8) pe = __fmul_rn(pe, Sc[1][g_lane + 8 * (e >> 1)]);
-        ps[e] = pe * pscale;
-      }
-      bp[0] = movmatrix_trans(pack_f16(ps[0], ps[1]));
-      bp[1] = movmatrix_trans(pack_f16(ps[2], ps[3]));
-    }
+    probs.pack(bp);
 #pragma unroll
     for (int mt = 0; mt < KSW; ++mt) {
       uint32_t a[4];
@@ -2445,45 +2419,11 @@ __global__ void __launch_bounds__(HD / 2, NP == 1 ? 8 : 4) k_qsa_attend_decode_t
       float4 t[W];
 #pragma unroll
       for (int w = 0; w < W; ++w) t[w] = s_sp[sp_buf][w][lane];
-      if constexpr (W == 4) {
-        sp[0] = __fadd_rn(__fadd_rn(t[0].x, t[1].x), __fadd_rn(t[2].x, t[3].x));
-        sp[1] = __fadd_rn(__fadd_rn(t[0].y, t[1].y), __fadd_rn(t[2].y, t[3].y));
-        sp[2] = __fadd_rn(__fadd_rn(t[0].z, t[1].z), __fadd_rn(t[2].z, t[3].z));
-        sp[3] = __fadd_rn(__fadd_rn(t[0].w, t[1].w), __fadd_rn(t[2].w, t[3].w));
-      } else {
-        sp[0] = __fadd_rn(t[0].x, t[1].x);
-        sp[1] = __fadd_rn(t[0].y, t[1].y);
-        sp[2] = __fadd_rn(t[0].z, t[1].z);
-        sp[3] = __fadd_rn(t[0].w, t[1].w);
-      }
+      qsa_reduce_scores(t, sp);
     }
 
-    // Online softmax over the 16 keys of this tile (the same in every warp).
-    float v[4], tm[2];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int j = e & 1, k_local = g_lane + 8 * (e >> 1);
-      float s = sp[e];
-      if constexpr (FP8) s = __fmul_rn(s, ksc[e >> 1]);
-      v[e] = (cok[j] && key0 + k_local < k_end) ? __fmul_rn(s, cs[j]) : -INFINITY;
-    }
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      tm[j] = fmaxf(v[j], v[j + 2]);
-#pragma unroll
-      for (int x = 4; x < 32; x <<= 1) tm[j] = fmaxf(tm[j], __shfl_xor_sync(0xffffffffu, tm[j], x));
-    }
-    float corr[2], pv[4];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const float mn = fmaxf(m[j], tm[j]);
-      corr[j] = mn == m[j] ? 1.f : expf(m[j] - mn);
-      m[j] = mn;
-    }
-#pragma unroll
-    for (int e = 0; e < 4; ++e) pv[e] = v[e] == -INFINITY ? 0.f : expf(v[e] - m[e & 1]);
-#pragma unroll
-    for (int j = 0; j < 2; ++j) l[j] = __fadd_rn(__fmaf_rn(l[j], corr[j], pv[j]), pv[j + 2]);
+    QsaProbabilities<FP8> probs;
+    probs.update(sp, g_lane, key0, k_end, cok, cs, ksc, m, l);
 
     // V of this tile (the next tile's K may still be in flight).
     if (i + 1 < nt) cp_async_wait<1>();
@@ -2491,36 +2431,14 @@ __global__ void __launch_bounds__(HD / 2, NP == 1 ? 8 : 4) k_qsa_attend_decode_t
     __syncwarp();
     convert_fp8(1);
 
-    // FP8 value-scale power-of-2 tracking + rescale O^T.
-    float pscale = kQsaPScale, ocorr = 1.f;
-    if constexpr (FP8) {
-      float big = (lane < KT && key0 + lane < k_end) ? Sc[1][lane] : 0.f;
-#pragma unroll
-      for (int x = 16; x > 0; x >>= 1) big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, x));
-      int eb = INT_MIN;
-      if (big > 0.f) frexpf(big, &eb);
-      if (eb > ve) {
-        if (ve != INT_MIN) ocorr = ldexpf(1.f, ve - eb);
-        ve = eb;
-      }
-      if (ve != INT_MIN) pscale = ldexpf(1.f, kQsaQueryTop - ve);
-    }
-#pragma unroll
-    for (int mt = 0; mt < KSW; ++mt)
-#pragma unroll
-      for (int e = 0; e < 4; ++e)
-        o[mt][e] = __fmul_rn(o[mt][e], FP8 ? __fmul_rn(corr[e & 1], ocorr) : corr[e & 1]);
+    probs.rescale(lane, key0, k_end, FP8 ? Sc[1] : nullptr, ve, o);
 
     // P^T in NP parts as B operands, and this warp's columns of O^T += V^T @ P^T (part 0 first).
     uint32_t bp[NP][2];
     {
       __half hp[4][NP];
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        float pe = pv[e];
-        if constexpr (FP8) pe = __fmul_rn(pe, Sc[1][g_lane + 8 * (e >> 1)]);
-        split_parts<NP>(__fmul_rn(pe, pscale), hp[e]);
-      }
+      for (int e = 0; e < 4; ++e) split_parts<NP>(probs.pv[e], hp[e]);
 #pragma unroll
       for (int x = 0; x < NP; ++x) {
         bp[x][0] = movmatrix_trans(pack_halves(hp[0][x], hp[1][x]));
