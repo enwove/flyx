@@ -326,10 +326,9 @@ __global__ void k_qsa_fetch(QsaCache c, KvRef kv) {
   }
 }
 
-// Fetch missed groups into cache slots / spill cells while applying qsa_store_round for emulated modes (sym4 / nvfp4).
-// Committed positions (< P->position) are read from exact host memory; same-pass prefill positions (>= P->position)
-// are read directly from the exact GPU ring kv.slot_of(pos) so concurrent async D2H DMA on qsa_side never races.
-template <int E>
+// A same-pass position comes from the exact GPU ring while qsa_side may still be copying it to the host.
+// Packed host stores also keep the sink on the GPU. Other committed rows are unpacked or rounded in place.
+template <int E, bool Packed>
 __global__ void k_qsa_fetch_store(QsaCache c, KvRef kv, const DevParams* P) {
   const int n = c.ctl->n_miss;
   if (n <= 0) return;
@@ -351,74 +350,27 @@ __global__ void k_qsa_fetch_store(QsaCache c, KvRef kv, const DevParams* P) {
     const size_t dst_row = (at >= 0 ? size_t(c.sink) + size_t(at) * c.group : size_t(-2 - at) * c.group) + j;
     const size_t dst_cell = dst_row * c.nkv + head;
     const size_t dst_at = dst_cell * hd;
-    const bool from_dev = pos >= base;
+    const bool from_dev = pos >= base || (Packed && pos < c.sink);
     const size_t src_row = from_dev ? size_t(kv.slot_of(pos)) : size_t(pos);
     const size_t src_cell = src_row * c.nkv + head;
-    const size_t src_at = src_cell * hd;
-    const void* src_ptr = from_dev ? (v_part ? kv.v : kv.k) : (v_part ? c.host_v : c.host_k);
     const float rs = fp8 ? (from_dev ? (v_part ? kv.vs : kv.ks) : (v_part ? c.host_vs : c.host_ks))[src_cell] : 1.f;
     if (fp8 && lane == 0) (v_part ? to.vs : to.ks)[dst_cell] = rs;
-    if (pos < c.sink || (c.host_store == kQsaStoreK8V4 && !v_part && fp8)) {
-#pragma unroll
-      for (int i = 0; i < E; ++i) {
-        if (fp8)
-          static_cast<uint8_t*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] =
-              static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane];
-        else
-          static_cast<kv16*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] =
-              static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane];
-      }
-      continue;
-    }
     float x[E];
+    if (Packed && !from_dev) {
+      const size_t row_bytes = size_t(v_part ? c.host_v_row : c.host_k_row);
+      const size_t head_bytes = row_bytes / size_t(c.nkv);
+      const uint8_t* src_blk =
+          static_cast<const uint8_t*>(v_part ? c.host_v : c.host_k) + size_t(pos) * row_bytes + size_t(head) * head_bytes;
+      if (c.host_store == kQsaStoreK8V4 && !v_part && fp8) {
 #pragma unroll
-    for (int i = 0; i < E; ++i)
-      x[i] = fp8 ? __fmul_rn(e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]), rs)
-                 : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
-    qsa_store_round<E>(x, c.host_store, v_part, lane, fp8);
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-      if (fp8)
-        static_cast<uint8_t*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] =
-            rs > 0.f ? __nv_cvt_float_to_fp8(x[i] / rs, __NV_SATFINITE, __NV_E4M3) : 0;
-      else
-        static_cast<kv16*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] = __float2half_rn(x[i]);
-    }
-  }
-}
-
-// Fetch missed groups from packed host storage (q4_0 / k8v4) into cache slots / spill cells.
-// Same-pass prefill positions (>= P->position) are read from the exact GPU ring and rounded with qsa_store_round
-// (bit-identical to pack + unpack) so concurrent async D2H DMA on qsa_side never races.
-template <int E>
-__global__ void k_qsa_fetch_packed(QsaCache c, KvRef kv, const DevParams* P) {
-  const int n = c.ctl->n_miss;
-  if (n <= 0) return;
-  const bool fp8 = kv.ks != nullptr;
-  constexpr int hd = 32 * E;
-  const int lane = threadIdx.x & 31, base = P->position;
-  const size_t warps = size_t(gridDim.x) * blockDim.x / 32;
-  const size_t total = size_t(n) * c.group * c.nkv * 2;
-  for (size_t idx = (blockIdx.x * size_t(blockDim.x) + threadIdx.x) / 32; idx < total; idx += warps) {
-    const int v_part = int(idx % 2);
-    const size_t t0 = idx / 2;
-    const int head = int(t0 % c.nkv);
-    const size_t t1 = t0 / c.nkv;
-    const int j = int(t1 % c.group);
-    const int m = int(t1 / c.group);
-    const int at = c.placed[m];
-    const KvRef& to = at >= 0 ? kv : c.spill;
-    const int pos = c.misses[m] * c.group + j;
-    const size_t dst_row = (at >= 0 ? size_t(c.sink) + size_t(at) * c.group : size_t(-2 - at) * c.group) + j;
-    const size_t dst_cell = dst_row * c.nkv + head;
-    const size_t dst_at = dst_cell * hd;
-    if (pos < c.sink || pos >= base) {
-      const size_t src_row = size_t(kv.slot_of(pos));
-      const size_t src_cell = src_row * c.nkv + head;
+        for (int i = 0; i < E; ++i) static_cast<uint8_t*>(to.k)[dst_at + i * 32 + lane] = src_blk[i * 32 + lane];
+        continue;
+      }
+      if (c.host_store == kQsaStoreQ4_0 || v_part) qsa_unpack_q4<E>(src_blk, x, lane);
+      else qsa_unpack_k8<E>(src_blk, x, lane);
+    } else {
       const size_t src_at = src_cell * hd;
-      const void* src_ptr = v_part ? kv.v : kv.k;
-      const float rs = fp8 ? (v_part ? kv.vs : kv.ks)[src_cell] : 1.f;
-      if (fp8 && lane == 0) (v_part ? to.vs : to.ks)[dst_cell] = rs;
+      const void* src_ptr = from_dev ? (v_part ? kv.v : kv.k) : (v_part ? c.host_v : c.host_k);
       if (pos < c.sink || (c.host_store == kQsaStoreK8V4 && !v_part && fp8)) {
 #pragma unroll
         for (int i = 0; i < E; ++i) {
@@ -431,36 +383,12 @@ __global__ void k_qsa_fetch_packed(QsaCache c, KvRef kv, const DevParams* P) {
         }
         continue;
       }
-      float x[E];
 #pragma unroll
       for (int i = 0; i < E; ++i)
         x[i] = fp8 ? __fmul_rn(e4m3_to_float(static_cast<const uint8_t*>(src_ptr)[src_at + i * 32 + lane]), rs)
                    : __half2float(static_cast<const kv16*>(src_ptr)[src_at + i * 32 + lane]);
       qsa_store_round<E>(x, c.host_store, v_part, lane, fp8);
-#pragma unroll
-      for (int i = 0; i < E; ++i) {
-        if (fp8)
-          static_cast<uint8_t*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] =
-              rs > 0.f ? __nv_cvt_float_to_fp8(x[i] / rs, __NV_SATFINITE, __NV_E4M3) : 0;
-        else
-          static_cast<kv16*>(v_part ? to.v : to.k)[dst_at + i * 32 + lane] = __float2half_rn(x[i]);
-      }
-      continue;
     }
-    const float rs = fp8 ? (v_part ? c.host_vs : c.host_ks)[size_t(pos) * c.nkv + head] : 1.f;
-    if (fp8 && lane == 0) (v_part ? to.vs : to.ks)[dst_cell] = rs;
-    const size_t row_bytes = size_t(v_part ? c.host_v_row : c.host_k_row);
-    const size_t head_bytes = row_bytes / size_t(c.nkv);
-    const uint8_t* src_blk =
-        static_cast<const uint8_t*>(v_part ? c.host_v : c.host_k) + size_t(pos) * row_bytes + size_t(head) * head_bytes;
-    if (c.host_store == kQsaStoreK8V4 && !v_part && fp8) {
-#pragma unroll
-      for (int i = 0; i < E; ++i) static_cast<uint8_t*>(to.k)[dst_at + i * 32 + lane] = src_blk[i * 32 + lane];
-      continue;
-    }
-    float x[E];
-    if (c.host_store == kQsaStoreQ4_0 || v_part) qsa_unpack_q4<E>(src_blk, x, lane);
-    else qsa_unpack_k8<E>(src_blk, x, lane);
 #pragma unroll
     for (int i = 0; i < E; ++i) {
       if (fp8)
@@ -636,27 +564,26 @@ void qsa_flush(const QsaCache& c, const KvRef& kv, const DevParams* p, int add, 
   }
 }
 
+template <bool Packed>
+static void launch_fetch_store(const QsaCache& c, const KvRef& kv, const DevParams* p, int n, cudaStream_t st) {
+  const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
+  const size_t warps = size_t(n) * c.keep * c.group * c.nkv * 2;
+  const int blocks = blocks_for(warps * 32);
+  if (hd == 256) k_qsa_fetch_store<8, Packed><<<blocks, kThreads, 0, st>>>(c, kv, p);
+  else if (hd == 128) k_qsa_fetch_store<4, Packed><<<blocks, kThreads, 0, st>>>(c, kv, p);
+  else if (hd == 64) k_qsa_fetch_store<2, Packed><<<blocks, kThreads, 0, st>>>(c, kv, p);
+  else k_qsa_fetch_store<1, Packed><<<blocks, kThreads, 0, st>>>(c, kv, p);
+}
+
 void qsa_prepare(const QsaCache& c, const int* selected, int first, int n, int reach, const KvRef& kv,
                  const DevParams* p, const TreeRows* tree, cudaStream_t st) {
   k_qsa_begin<<<ceil_div(kQsaCacheTile * c.keep, kThreads), kThreads, 0, st>>>(c);
   k_qsa_mark<<<n, kThreads, 0, st>>>(c, selected, first, reach, p, tree);
   k_qsa_place<<<1, kPlaceThreads, 0, st>>>(c);
   if (c.packed_host()) {
-    const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
-    const size_t warps = size_t(n) * c.keep * c.group * c.nkv * 2;
-    const int blocks = blocks_for(warps * 32);
-    if (hd == 256) k_qsa_fetch_packed<8><<<blocks, kThreads, 0, st>>>(c, kv, p);
-    else if (hd == 128) k_qsa_fetch_packed<4><<<blocks, kThreads, 0, st>>>(c, kv, p);
-    else if (hd == 64) k_qsa_fetch_packed<2><<<blocks, kThreads, 0, st>>>(c, kv, p);
-    else k_qsa_fetch_packed<1><<<blocks, kThreads, 0, st>>>(c, kv, p);
+    launch_fetch_store<true>(c, kv, p, n, st);
   } else if (c.host_store) {
-    const int hd = c.row / c.nkv / (kv.ks ? 1 : 2);
-    const size_t warps = size_t(n) * c.keep * c.group * c.nkv * 2;
-    const int blocks = blocks_for(warps * 32);
-    if (hd == 256) k_qsa_fetch_store<8><<<blocks, kThreads, 0, st>>>(c, kv, p);
-    else if (hd == 128) k_qsa_fetch_store<4><<<blocks, kThreads, 0, st>>>(c, kv, p);
-    else if (hd == 64) k_qsa_fetch_store<2><<<blocks, kThreads, 0, st>>>(c, kv, p);
-    else k_qsa_fetch_store<1><<<blocks, kThreads, 0, st>>>(c, kv, p);
+    launch_fetch_store<false>(c, kv, p, n, st);
   } else {
     k_qsa_fetch<<<blocks_for(size_t(n) * c.keep * c.group * (c.row / 16)), kThreads, 0, st>>>(c, kv);
   }
