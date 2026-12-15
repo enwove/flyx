@@ -431,6 +431,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       if (ev.timing.valid && input.price_move_in && !pricer.pricing) {
         ev.timing.move_in = count_move_in(m, cand_wp, input.move_in_source, input.must_be_resident,
                                           input.move_in_outside, move_in_gran, input.pack_resident_weights_in_pool);
+        ev.timing.move_in.stage_ring_alloc_bytes = ev.wr.stage_ring_bytes;
         ev.timing.move_in.ms = price_move_in_ms(ev.timing.move_in, input.speeds);
         ev.timing.total_ms += ev.timing.move_in.ms;
       }
@@ -797,7 +798,10 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
       c.leave_bytes += o.bytes;
       if (!packed) c.unmap_granules += ceil_granules(o.bytes, granule_bytes);
       if (src == kMoveInDeviceOnly) {
-        c.d2h_bytes += o.bytes;  // paged_runtime saves a single-copy retiree whole; it may move less (estimate)
+        // paged_runtime saves a single-copy retiree whole to its host tier; it may move less (estimate)
+        const bool pageable = (id < wp.host_pageable.size() && wp.host_pageable[id] != 0) ||
+                              (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE));
+        (pageable ? c.d2h_pageable_bytes : c.d2h_bytes) += o.bytes;
         c.estimated = true;
       }
       ++c.left_objects;
@@ -815,6 +819,8 @@ double price_move_in_ms(const MoveInCost& cost, const HardwareSpeeds& speeds) {
   tr.h2d_pinned_bytes = cost.h2d_pinned_bytes;
   tr.h2d_pageable_bytes = cost.h2d_pageable_bytes;
   tr.d2h_bytes = cost.d2h_bytes;  // vmm_granules stays 0: map and unmap are priced apart below
+  tr.d2h_pageable_bytes = cost.d2h_pageable_bytes;
+  tr.stage_ring_alloc_bytes = cost.stage_ring_alloc_bytes;
   double ms = speeds.price_transition_components(tr).total_ms;
   if (speeds.vmm && speeds.vmm->valid()) {
     ms += double(cost.map_granules) * (speeds.vmm->map_ms_per_granule + speeds.vmm->access_ms_per_granule) +
@@ -831,6 +837,7 @@ double price_move_in_ms(const MoveInCost& cost, const PrefillStepSpeeds& speeds)
   hs.stage_bytes_per_ms = speeds.stage_bytes_per_ms;
   hs.decode_copy_bytes_per_ms = speeds.decode_pageable_copy_bytes_per_ms > 0.0 ? speeds.decode_pageable_copy_bytes_per_ms
                                                                               : speeds.stage_bytes_per_ms;
+  hs.host_pin_alloc_bytes_per_ms = speeds.host_pin_alloc_bytes_per_ms;
   hs.vmm = speeds.vmm;
   return price_move_in_ms(cost, hs);
 }
@@ -1561,7 +1568,9 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
         out.kv_reload_bytes += o.bytes;
       } else if (is_weight_object_kind(o.kind)) {
         out.decode_only_weight_bytes += o.bytes;
-        const bool is_pg = size_t(o.id) < plan.host_pageable.size() && plan.host_pageable[size_t(o.id)] != 0;
+        const bool is_pg =
+            (size_t(o.id) < plan.host_pageable.size() && plan.host_pageable[size_t(o.id)] != 0) ||
+            (size_t(o.id) < plan.host_tier.size() && plan.host_tier[size_t(o.id)] == int8_t(FLYX_RES_HOST_PAGEABLE));
         const bool non_exp = (o.kind != ObjectKind::expert_group && o.kind != ObjectKind::drafter_weights);
         const uint64_t gbytes = gran > 0 ? (ceil_granules(o.bytes, gran) * gran) : o.bytes;
         decode_cands.push_back({last_use_step[size_t(o.id)], o.id, o.bytes, gbytes, is_pg, non_exp});

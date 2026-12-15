@@ -25,6 +25,7 @@ enum class MetricId : uint16_t {
   kDdrContentionCurve,      // Shared host DDR contention envelope (cpu_threads -> gpu_read, cpu_read)
   kVmmGranuleCost,          // Per-granule VMM map / unmap / access latency (ms)
   kKvIndexScanOvhMs,        // KV indexer fixed scan+select overhead per global visit (ms)
+  kHostPinAllocBpms,        // Contiguous pinned host allocate + release rate (host_alloc + host_free, B/ms)
   kCount,
 };
 
@@ -93,6 +94,8 @@ inline constexpr MetricSpec kHardwareMetricSpecs[] = {
      kConsumerPrefill | kConsumerTransition, "vmm_cost"},
     {MetricId::kKvIndexScanOvhMs, "kv_index_scan_ovh_ms", "ms", MetricScope::kStaticDevice, false,
      kConsumerKvIndex, "gpu_overhead"},
+    {MetricId::kHostPinAllocBpms, "host_pin_alloc_bpms", "B/ms", MetricScope::kStaticHost, false,
+     kConsumerPrefill | kConsumerTransition, "cpu_stage"},
 };
 
 inline constexpr size_t kHardwareMetricCount = sizeof(kHardwareMetricSpecs) / sizeof(kHardwareMetricSpecs[0]);

@@ -2901,10 +2901,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           else g_w_pinned_fixed += o.bytes;
         }
       }
-      if (!req.state.weight_tiers_fixed() && req.state.budgets.pinned_bytes > 0 &&
-          g_w_total > req.state.budgets.pinned_bytes) {
-        g_w_pageable = g_w_total - req.state.budgets.pinned_bytes;
-      }
+      // Unfixed tiers: which weights spill to pageable RAM depends on the shape (its resident share), priced per shape.
 
       uint64_t prev_sw = 0, w_step_sum = 0;
       double total_gemm_flops = 0.0, total_attn_flops = 0.0;
@@ -3033,7 +3030,25 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       const double f_str = 1.0 - f_res;
       const double w_stream_unique = double(g_w_total) * f_str;
       const double w_stream_pass = w_stream_unique * g_visit_mult;
-      const double w_stream_pg_pass = std::min(w_stream_unique, double(g_w_pageable)) * g_visit_mult;
+      // The streamed weights this shape keeps in pageable RAM, and the pinned stage ring that bounces them.  Fixed
+      // tiers: the pageable ones it streams.  Unfixed: what the host copies need beyond the pinned budget (under
+      // single_copy only the streamed weights keep a host copy), plus what the ring itself takes from that budget.
+      double w_pg_shape = 0.0;
+      double stage_ring_est = 0.0;
+      if (req.state.weight_tiers_fixed()) {
+        w_pg_shape = std::min(w_stream_unique, double(g_w_pageable));
+        stage_ring_est =
+            (w_pg_shape > 0.0) ? std::min(w_pg_shape, double(std::max(g_max_layer_pg, g_w_pair_max))) : 0.0;
+      } else {
+        const double w_host_need = req.state.single_copy_experts ? w_stream_unique : double(g_w_total);
+        const double w_pg_raw = (sb.pinned_bytes > 0 && w_host_need > double(sb.pinned_bytes))
+                                    ? (w_host_need - double(sb.pinned_bytes))
+                                    : 0.0;
+        const double ring_cap = double(g_w_pair_max);
+        w_pg_shape = (w_pg_raw > 0.0) ? std::min(w_stream_unique, w_pg_raw + std::min(w_stream_unique, ring_cap)) : 0.0;
+        stage_ring_est = (w_pg_shape > 0.0) ? std::min(w_pg_shape, ring_cap) : 0.0;
+      }
+      const double w_stream_pg_pass = w_pg_shape * g_visit_mult;
       const double t_io = prefill::transfer_ms(w_stream_pass, h2d_rate, w_stream_pg_pass, stage_rate);
       double t_exec = 0.0;
       const double ctx_eff_hi = double(std::max<int64_t>(req.work.pos_begin, 0)) + 0.5 * double(g_r_hi);
@@ -3065,7 +3080,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         return uint64_t(std::llround(prefill::displaced_bytes(held, v_low, v_budget)));
       };
       const uint64_t b_evict = displaced(v_home);
-      const uint64_t b_pg_evict = std::min(b_evict, g_w_pageable);
+      const uint64_t b_pg_evict = std::min(b_evict, uint64_t(std::llround(w_pg_shape)));
       const uint64_t b_pin_evict = b_evict - b_pg_evict;
       TransitionBytes tr{};
       tr.h2d_pinned_bytes = b_pin_evict;
@@ -3074,19 +3089,23 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
           (gran > 0 && (b_evict + arena_est) > 0) ? ((b_evict + arena_est + gran - 1) / gran) : 0;
       const double t_home = tr_speeds.price_transition_ms(tr);
 
-      double t_move_in = 0.0;
+      // The move in: single-copy residents displaced by the shape's arena save to their host tier (the pageable
+      // share bounces through the CPU), and the shape's stage ring is allocated even when nothing leaves.
+      MoveInCost mc{};
+      mc.stage_ring_alloc_bytes = uint64_t(std::llround(stage_ring_est));
       const uint64_t v_cur_u = move_src.bound_retirable_bytes();
       if (sb.device_bytes > 0 && v_cur_u > 0) {
         const double v_cur = double(v_cur_u);
         const uint64_t b_leave = displaced(v_cur);
         if (b_leave > 0) {
           const double sc_frac = std::clamp(double(move_src.bound_single_copy_bytes()) / v_cur, 0.0, 1.0);
-          MoveInCost mc{};
-          mc.d2h_bytes = uint64_t(std::llround(double(b_leave) * sc_frac));
+          const uint64_t d2h_total = uint64_t(std::llround(double(b_leave) * sc_frac));
+          mc.d2h_pageable_bytes = std::min(d2h_total, uint64_t(std::llround(w_pg_shape)));
+          mc.d2h_bytes = d2h_total - mc.d2h_pageable_bytes;
           mc.unmap_granules = (gran > 0) ? ((b_leave + gran - 1) / gran) : 0;
-          t_move_in = price_move_in_ms(mc, tr_speeds);
         }
       }
+      const double t_move_in = price_move_in_ms(mc, tr_speeds);  // 0 when nothing moves and no ring is allocated
 
       scored.push_back({sh, vram_ok, pinned_ok, ram_ok, t_exec, t_move_in + t_exec + t_home});
     }
@@ -3242,7 +3261,9 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     target.prefill_depth_probe_won = depth_probe_won;
   };
   if (cands.empty()) solved.error = "UnifiedPlanner::plan: no candidate shape has a budget";
-  for (const auto& shape : cands) {
+  size_t solved_idx = cands.size();  // the automatic search's winner in cands (cands.size(): none)
+  for (size_t ci = 0; ci < cands.size(); ++ci) {
+    const HandPlanShape& shape = cands[ci];
     if (walk_budget_total && solver_walks_spent >= walk_budget_total) {
       solver_search_truncated = true;
       break;
@@ -3256,10 +3277,40 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       trace->insert(trace->end(), solved.evaluated_shapes.begin(), solved.evaluated_shapes.end());
     solver_walks_spent += solved.walks_evaluated;
     solver_search_truncated = solved.budget_exhausted;
+    if (solved.ok) solved_idx = ci;
     if (solved.ok || solver_search_truncated || !automatic) break;
     // A fixed host layout cannot shrink the first pageable layer by changing the row width.
     // Fall back to mapped access when the staging ring cannot be funded.
     if (solved.fail_kind == ResidencyFailKind::pinned && req.state.weight_tiers_fixed()) break;
+  }
+  // The ranking above estimates each shape's pinned-RAM spill; a winner that spills to pageable RAM or needs a stage
+  // ring pays bounce copies and a pinned allocation the estimate may misjudge.  Quote the first narrower kernel width
+  // after it (a smaller workspace leaves more weights on the device, so less or no spill) and keep the better of the
+  // two quotes.  One extra shape at most; a winner with no spill stops at once, as before.
+  if (automatic && req.candidate_shapes.empty() && solved.ok && !solver_search_truncated &&
+      solved_idx < cands.size() && solved.prefill_quote && solved.prefill_quote->feasible &&
+      (solved.prefill_quote->stage_ring_bytes > 0 || solved.prefill_quote->pageable_bytes > 0)) {
+    const auto kernel_width = [rows](const HandPlanShape& sh) {
+      const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
+      return (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows
+                                                                                                     : pass_r;
+    };
+    const int win_w_kern = kernel_width(cands[solved_idx]);
+    for (size_t ci = solved_idx + 1; ci < cands.size(); ++ci) {
+      if (kernel_width(cands[ci]) >= win_w_kern) continue;
+      if (walk_budget_total && solver_walks_spent >= walk_budget_total) break;  // no walks left: keep the winner
+      sin.candidate_shapes = {cands[ci]};
+      sin.max_walks = walk_budget_total ? walk_budget_total - solver_walks_spent : 0;
+      ResidencySolverResult alt = solve_prefill_residency(sin);
+      if (auto* trace = req.evaluated_shapes)
+        trace->insert(trace->end(), alt.evaluated_shapes.begin(), alt.evaluated_shapes.end());
+      solver_walks_spent += alt.walks_evaluated;
+      if (alt.ok && !alt.budget_exhausted && alt.prefill_quote && alt.prefill_quote->feasible &&
+          better_keys(alt.prefill_quote->keys, solved.prefill_quote->keys)) {
+        solved = std::move(alt);
+      }
+      break;
+    }
   }
   // The winner's price is its quote over the work's passes (build_prefill_pricing): a solve that names a winner without
   // a feasible quote is refused, never priced by its one walk.

@@ -57,6 +57,7 @@ struct PrefillStepSpeeds {
   // host-to-device link beside the H2D pulls, capped together at the faster of the two single-path rates.
   double pcie_mapped_bytes_per_ms = 0.0;
   std::optional<VmmCostModel> vmm;       // optional measured per-granule VMM costs (PagedRuntime::probe_vmm_cost)
+  double host_pin_alloc_bytes_per_ms = 0.0;  // HardwareSpeeds::host_pin_alloc_bytes_per_ms (0 = unmeasured)
 
   // ---- The roofline behind step_compute_ms, so an in-place read leaves device memory (build_step_speeds_from_hardware
   // fills these; a hand-filled step_compute_ms has none and is priced as given) ----
@@ -151,7 +152,11 @@ inline constexpr uint8_t kMoveInDisk = 5;          // cold load from Tier::Disk:
 struct MoveInCost {
   uint64_t h2d_pinned_bytes = 0;    // entering residents whose host copy is pinned
   uint64_t h2d_pageable_bytes = 0;  // entering residents whose host copy is pageable (copied through the stage)
-  uint64_t d2h_bytes = 0;           // leaving single-copy residents saved whole to host: an estimate (see `estimated`)
+  uint64_t d2h_bytes = 0;           // leaving single-copy residents saved whole to pinned host: an estimate (see
+                                    // `estimated`)
+  uint64_t d2h_pageable_bytes = 0;  // the same, saved to a pageable host copy (wp.host_pageable / host_tier)
+  uint64_t stage_ring_alloc_bytes = 0;  // the candidate's pinned stage ring (WalkResult::stage_ring_bytes), allocated
+                                        // before its first pull; set by the caller, never by count_move_in
   uint64_t leave_bytes = 0;         // every leaving resident (clean ones only unmap)
   uint64_t map_granules = 0;        // entering residents' granules (rounding: count_move_in)
   uint64_t unmap_granules = 0;      // leaving residents' granules
@@ -284,8 +289,9 @@ MoveInCost count_move_in(const interfaces::ResourceManifest& m, const WalkPlan& 
                          uint64_t granule_bytes, bool packed);
 
 // Prices a counted move with the HardwareSpeeds transition pricer: entering H2D (pageable through the copy rate) runs
-// beside the leaving D2H (full duplex), then VMM maps entering granules (map + access) and unmaps leaving ones. Both
-// overloads give the same price for speeds built by build_step_speeds_from_hardware.
+// beside the leaving D2H (full duplex; pageable D2H through the copy rate, and both pageable directions share the one
+// CPU copy), then the stage ring's pinned allocation, then VMM maps entering granules (map + access) and unmaps
+// leaving ones. Both overloads give the same price for speeds built by build_step_speeds_from_hardware.
 double price_move_in_ms(const MoveInCost& cost, const HardwareSpeeds& speeds);
 double price_move_in_ms(const MoveInCost& cost, const PrefillStepSpeeds& speeds);
 

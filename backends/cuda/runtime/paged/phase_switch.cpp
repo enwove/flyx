@@ -347,7 +347,11 @@ void PhaseSwitch::reserve_and_evict() {
           break;
         }
       }
-      if (any_pinned_kv) rt_.executor_.release_stage_ring();
+      if (any_pinned_kv) {
+        const auto t_sr0 = vmm::Clock::now();
+        rt_.executor_.release_stage_ring();
+        rt_.last_load_diag_.stage_ring_ms += vmm::elapsed_ms(t_sr0);
+      }
     }
 
     if (plan_.phase == 0u) {
@@ -1668,7 +1672,9 @@ void PhaseSwitch::issue_post_commit_copies() {
           (cur_ring < tp_.sim_stage_ring_bytes) || (cur_ring > tp_.sim_stage_ring_bytes && !ring_fits_cap);
       if (need_realloc_ring) {
         rt_.transfer_engine_.release_transient_bounces();
+        const auto t_sr0 = vmm::Clock::now();
         rt_.executor_.release_stage_ring();
+        rt_.last_load_diag_.stage_ring_ms += vmm::elapsed_ms(t_sr0);
         const size_t created = rt_.host_pool_.created_bytes();
         const size_t lent = rt_.active_host_lent_bytes();
         const size_t unlent = created > lent ? (created - lent) : 0;
@@ -1693,6 +1699,7 @@ void PhaseSwitch::issue_post_commit_copies() {
               ? (tight_pin_cap > desired_pool ? std::max(tp_.sim_stage_ring_bytes, tight_pin_cap - desired_pool)
                                               : tp_.sim_stage_ring_bytes)
               : std::numeric_limits<size_t>::max();
+      const auto t_sr1 = vmm::Clock::now();
       try {
         rt_.executor_.preallocate_stage_ring(rt_.lists_, ring_max);
       } catch (...) {
@@ -1700,13 +1707,16 @@ void PhaseSwitch::issue_post_commit_copies() {
         rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
         rt_.executor_.preallocate_stage_ring(rt_.lists_, tp_.sim_stage_ring_bytes);
       }
+      rt_.last_load_diag_.stage_ring_ms += vmm::elapsed_ms(t_sr1);
     } else if (rt_.executor_.stage_ring_bytes() > 0 &&
                ((plan_.phase == 1u &&
                  std::any_of(tp_.host_read_kv_tids.begin(), tp_.host_read_kv_tids.end(),
                              [&](int tid) { return rt_.table_.get(tid).planned_host_pageable != 1; })) ||
                 (tight_pin_cap < std::numeric_limits<size_t>::max() &&
                  desired_pool + rt_.executor_.stage_ring_bytes() > tight_pin_cap))) {
+      const auto t_sr0 = vmm::Clock::now();
       rt_.executor_.release_stage_ring();
+      rt_.last_load_diag_.stage_ring_ms += vmm::elapsed_ms(t_sr0);
     }
     if (rt_.transfer_engine_.transient_bounce_bytes() > 0 && tight_pin_cap < std::numeric_limits<size_t>::max() &&
         desired_pool + rt_.executor_.stage_ring_bytes() + rt_.transfer_engine_.transient_bounce_bytes() >

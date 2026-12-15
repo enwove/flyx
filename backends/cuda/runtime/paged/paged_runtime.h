@@ -181,6 +181,7 @@ class PagedRuntime {
     double stepc_h2d_ms = 0.0;
     double retier_ms = 0.0;
     double scratch_wb_ms = 0.0;
+    double stage_ring_ms = 0.0;  // stage ring release + preallocate (pinned host alloc/free) in the switch
     size_t retire_count = 0;
     size_t reloc_count = 0;
     size_t stepc_count = 0;

@@ -79,16 +79,21 @@ struct TransitionBytes {
   uint64_t h2d_pinned_bytes = 0;    // weights (incl. drafter_weights) promoted from pinned RAM
   uint64_t h2d_pageable_bytes = 0;  // weights promoted from pageable RAM (CPU MT copy + H2D)
   uint64_t kv_reload_bytes = 0;     // KV / recurrent state reloaded to GPU
-  uint64_t d2h_bytes = 0;           // single-copy weights/KV evicted back to host RAM
+  uint64_t d2h_bytes = 0;           // single-copy weights/KV evicted back to pinned host RAM
+  uint64_t d2h_pageable_bytes = 0;  // single-copy weights/KV evicted back to pageable host RAM (D2H + CPU bounce)
   uint64_t vmm_granules = 0;        // VMM map + unmap + access granules touched by transition
+  uint64_t stage_ring_alloc_bytes = 0;  // contiguous pinned stage ring allocated (and later freed) for the target
 };
 
 struct TransitionTiming {
   double decode_copy_back_ms = 0.0;  // h2d_pinned + h2d_pageable reload time
   double kv_reload_ms = 0.0;         // kv_reload_bytes / r_h2d
-  double d2h_ms = 0.0;               // d2h_bytes / r_d2h
+  double d2h_ms = 0.0;               // d2h_bytes / r_d2h + d2h_pageable_bytes / min(r_copy, r_d2h)
   double vmm_ms = 0.0;               // vmm_granules * (map + unmap + access)
-  double total_ms = 0.0;             // max(decode_copy_back_ms + kv_reload_ms, d2h_ms) + vmm_ms
+  double stage_ring_alloc_ms = 0.0;  // stage_ring_alloc_bytes / host_pin_alloc_bytes_per_ms (0 when unmeasured)
+  // max(decode_copy_back_ms + kv_reload_ms, d2h_ms, CPU bounce of both pageable directions) + vmm_ms +
+  // stage_ring_alloc_ms.  PCIe runs H2D and D2H full duplex, but one CPU copy rate bounces every pageable byte.
+  double total_ms = 0.0;
 };
 
 // Plain-data execution telemetry emitted asynchronously by the executor after a pass or sampled decode round.
@@ -142,6 +147,9 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   int cold_worker_threads = 0;
   double gather_overhead_ms = 0.0;          // Measured side-stream cold-expert gather fixed overhead (ms)
   double gather_save_per_cold_ms = 0.0;     // Measured side-stream gather saving per cold expert (ms)
+  // Measured rate of allocating and releasing contiguous pinned host memory (host_alloc + host_free of one block,
+  // bytes/ms): what a new pinned stage ring costs before its first copy.  0 = unmeasured: such allocations price 0.
+  double host_pin_alloc_bytes_per_ms = 0.0;
   std::vector<interfaces::DdrContentionPoint> ddr_contention_curve;  // Shared host DDR contention envelope
 
   // Measured device compute & HBM rates.
