@@ -1522,8 +1522,10 @@ void check_source(const std::string& m, const flyx_model_desc& d, const Qwen4Tru
 // committed table carries, and never exceeds pairs at these shapes).  For a decode row the same layout with
 // the round partials (64 splits over the round's rows, QSA's 32 inside them) and the decode MoE stage.  In a prefill
 // pass PLE's embedded and input rows share slot a and the HC norm sits in slot b, apart from h (at slot b's base
-// beside the MoE overlay, past h's rows otherwise); a round takes the PLE rows after the GEMM staging and keeps its HC
-// norm in the session arena (hc_pass_carry_bytes).
+// A prefill pass's HC norm sits after non-GDN slot a beside the MoE overlay (h apart, overlaying GDN/attention), or
+// past h's rows in slot b otherwise; QSA's index_proj sits in slot a right after R * act beside the overlay (in the
+// prefix otherwise); a round takes the PLE rows and index_proj after the GEMM staging and keeps its HC norm in the
+// session arena (hc_pass_carry_bytes).
 uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   namespace os = interfaces::op_sizing;
   const int H = t.hidden;
@@ -1588,12 +1590,13 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
     if (bytes) off += os::align_up(bytes, os::kBufferAlignBytes);
   };
   const uint64_t r = uint64_t(rows);
+  const bool overlay = prefill && moe_experts > 0;
   take(os::gemm_scratch_bytes(rows, k_max, t.q8_inputs, false, glu, false));
   if (ple_embed > 0 && !prefill) {
     take(r * uint64_t(ple_embed) * sizeof(float));
     take(r * uint64_t(ple_input) * sizeof(float));
   }
-  if (index_proj > 0) take(r * uint64_t(index_proj) * sizeof(float));
+  if (index_proj > 0 && !overlay) take(r * uint64_t(index_proj) * sizeof(float));
   // The experts' execution buffers (each 256-aligned from their base) and slots p, a and b: in a prefill pass the
   // former overlay the latter, h apart (one take of the larger); in a round all of them in sequence.
   const auto a = [](uint64_t bytes) { return os::align_up(bytes, os::kBufferAlignBytes); };
@@ -1611,14 +1614,13 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
                a(3 * sizeof(int32_t)) +                                                    // task classes
                a(os::moe_stage_bytes(rows, H, moe_topk, moe_inter, prefill, moe_dtype));  // stage
   }
-  const bool overlay = prefill && moe_experts > 0;
-  uint64_t slots = a(r * uint64_t(proj) * sizeof(float));  // slot p
+  const uint64_t p_bytes = a(r * uint64_t(proj) * sizeof(float));  // slot p
   uint64_t pre_floats = 0;
   for (const TrunkLayer& L : t.layers)
     if (!L.attention) pre_floats = std::max(pre_floats, os::gdn_prefill_floats(rows, L.gdn_nk, L.gdn_nv, L.gdn_dk, L.gdn_dv));
-  uint64_t slot_a = std::max(r * uint64_t(act), pre_floats);
-  if (prefill && ple_embed > 0) slot_a = std::max({slot_a, r * uint64_t(ple_embed), r * uint64_t(ple_input)});
-  slots += a(slot_a * sizeof(float));  // slot a
+  uint64_t hc_a_floats = r * uint64_t(act);
+  if (prefill && ple_embed > 0) hc_a_floats = std::max({hc_a_floats, r * uint64_t(ple_embed), r * uint64_t(ple_input)});
+  const uint64_t slot_a = std::max(hc_a_floats, pre_floats);
   uint64_t part = 0;
   for (const TrunkLayer& L : t.layers) {
     if (!L.attention) continue;
@@ -1642,11 +1644,20 @@ uint64_t backend_generic_need(const Qwen4Trunk& t, int rows, bool prefill) {
   const uint64_t split_st = 2ull * uint64_t(std::min(rows, FLYX_MAX_ROWS)) * uint64_t(split_state);
   const uint64_t state_floats = r * uint64_t(attn_state);
   const uint64_t hc_norm = prefill && t.hc ? r * uint64_t(W) : 0;
-  const uint64_t slot_b_non_h =
-      std::max({r * uint64_t(gdn_o), q_off + std::max(state_floats, part_span + split_st), hc_norm});
-  const uint64_t slot_b =
-      std::max({r * uint64_t(H), slot_b_non_h, hc_norm ? os::align_up(r * uint64_t(H), 64) + hc_norm : 0});
-  slots += a((overlay ? slot_b_non_h : slot_b) * sizeof(float));  // slot b
+  const uint64_t slot_b_non_h = std::max(r * uint64_t(gdn_o), q_off + std::max(state_floats, part_span + split_st));
+  uint64_t slots = 0;
+  if (overlay) {
+    uint64_t a_bytes = a(slot_a * sizeof(float));
+    if (index_proj > 0)
+      a_bytes = std::max(a_bytes, a(r * uint64_t(act) * sizeof(float)) + a(r * uint64_t(index_proj) * sizeof(float)));
+    const uint64_t b_bytes = a(slot_b_non_h * sizeof(float));
+    const uint64_t hc_bytes = hc_norm ? a(hc_a_floats * sizeof(float)) + a(hc_norm * sizeof(float)) : 0;
+    slots = p_bytes + std::max(a_bytes + b_bytes, hc_bytes);
+  } else {
+    const uint64_t slot_b =
+        std::max({r * uint64_t(H), slot_b_non_h, hc_norm ? os::align_up(r * uint64_t(H), 64) + hc_norm : 0});
+    slots = p_bytes + a(slot_a * sizeof(float)) + a(slot_b * sizeof(float));
+  }
   if (overlay) take(std::max(moe_exec, slots));
   else take(moe_exec), take(slots);
   return off;

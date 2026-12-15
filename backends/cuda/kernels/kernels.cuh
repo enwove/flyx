@@ -1733,8 +1733,10 @@ struct GdnBufs {
   float* qn = nullptr;     // external normalized-q scratch for rounds (never replayed); null = in-slot (prefill)
   __host__ __device__ size_t o_v() const {
     if (slot_stride) return size_t(rows_cap) * d.C();
+    // gdn_chunk stores T and A as bf16 (2 * kChunk^2 * sizeof(bf16) = kChunk^2 floats) plus fp32 gam and beta
+    // (2 * kChunk floats): 1088 floats per (chunk, head), 16-byte aligned.
     const size_t max_chunks = size_t(rows_cap + 2 * kGdnChunkSize - 2) / kGdnChunkSize;
-    return max_chunks * size_t(d.nv) * (2 * kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize);
+    return max_chunks * size_t(d.nv) * (kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize);
   }
   __host__ __device__ size_t o_qn() const { return o_v() + size_t(rows_cap) * d.nv * d.dv; }
   __host__ __device__ size_t o_kn() const {

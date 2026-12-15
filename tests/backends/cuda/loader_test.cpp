@@ -37,6 +37,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
+#include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
@@ -4280,15 +4281,17 @@ void generic_prefill_moe_overlay() {
   }
 }
 
-// A prefill pass's HC norm and PLE rows in the generic carve (carve_prefill_workspace): PLE's embedded and input rows
-// share slot a with the activations (ple_layer reads the embedded rows into proj and h before it first writes act, and
-// writes the input rows once its gates have read act); hc_norm sits in slot b, apart from h (ple_gates and an MTP
-// context's gather read h beside it), proj and act: at slot b's base beside the MoE overlay (h apart), past h's rows
-// without it.  On the overlay test's hybrid attention + GDN model with an HC/PLE model's row needs (4 streams, 16 PLE
-// heads of 128), described on the host: addresses are offsets.
+// A prefill pass's HC norm, PLE rows and QSA index_proj in the generic carve (carve_prefill_workspace): PLE's embedded
+// and input rows share slot a with the activations (ple_layer reads the embedded rows into proj and h before it first
+// writes act, and writes the input rows once its gates have read act); beside the MoE overlay QSA's index_proj sits in
+// slot a right after R * act and hc_norm sits after non-GDN slot a (apart from h, proj and non-GDN slot a, overlaying
+// GDN and attention), while without the overlay index_proj stays in the prefix and hc_norm sits past h's rows in slot
+// b.  On the overlay test's hybrid attention + GDN model with an HC/PLE/QSA model's row needs (4 streams, 16 PLE heads
+// of 128, 4 index heads of 128), described on the host: addresses are offsets.
 void generic_prefill_hc_ple_slots() {
   static const uint8_t payload[16] = {};
-  constexpr int H = 2048, R = 4096, C = 4, W = C * H, Z = 16 * 128;
+  constexpr int H = 2048, R = 4096, C = 4, W = C * H, Z = 16 * 128, IX = 5 * 128;
+  auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
   auto describe = [&](flyx_bmodel& m, bool experts) {
     AttnBlock a;
     a.hidden = H;
@@ -4326,6 +4329,7 @@ void generic_prefill_hc_ple_slots() {
     m.need.ple_heads = 16;
     m.need.ple_embed = Z;
     m.need.ple_input = W + 1;
+    m.need.index_proj = IX;
     m.need.proj = std::max(m.need.proj, W);
     m.need.act = std::max(m.need.act, W);
   };
@@ -4341,33 +4345,172 @@ void generic_prefill_hc_ple_slots() {
         carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr, &b);
     const uintptr_t end = 256 + total;
     const size_t h_bytes = size_t(R) * H * 4, norm_bytes = size_t(R) * W * 4;
-    const size_t act_bytes = std::max({size_t(R) * size_t(n.act), b.pre.floats(), size_t(R) * size_t(Z),
-                                       size_t(R) * size_t(W + 1)}) * 4;
+    const size_t act_only_bytes = align256(size_t(R) * size_t(n.act) * 4);
+    const size_t index_proj_bytes = size_t(R) * size_t(n.index_proj) * 4;
+    const size_t hc_a_bytes =
+        align256(std::max({size_t(R) * size_t(n.act), size_t(R) * size_t(Z), size_t(R) * size_t(W + 1)}) * 4);
+    const size_t slot_a_bytes = std::max(
+        std::max({size_t(R) * size_t(n.act), b.pre.floats(), size_t(R) * size_t(Z), size_t(R) * size_t(W + 1)}) * 4,
+        experts ? act_only_bytes + index_proj_bytes : size_t(0));
     require(b.ple_embed == b.act && b.ple_input == b.act && b.pre.base == b.act,
             (what + ": PLE's embedded and input rows share slot a with the activations").c_str());
-    require(apart(u(b.act), act_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
-                apart(u(b.act), act_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4) && u(b.act) + act_bytes <= end,
-            (what + ": slot a holds the PLE rows, apart from slots p and b").c_str());
+    require(apart(u(b.act), slot_a_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
+                apart(u(b.act), slot_a_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4) && u(b.act) + slot_a_bytes <= end,
+            (what + ": slot a holds the PLE rows and GDN scratch, apart from slots p and b").c_str());
     require(b.hc_norm && u(b.hc_norm) % 256 == 0 && u(b.hc_norm) + norm_bytes <= end &&
                 apart(u(b.hc_norm), norm_bytes, u(b.h), h_bytes) &&
-                apart(u(b.hc_norm), norm_bytes, u(b.act), act_bytes) &&
+                apart(u(b.hc_norm), norm_bytes, u(b.act), hc_a_bytes) &&
                 apart(u(b.hc_norm), norm_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4),
-            (what + ": hc_norm inside the carve, apart from h, act and proj").c_str());
+            (what + ": hc_norm inside the carve, apart from h, non-GDN slot a and proj").c_str());
+    require(b.index_proj && u(b.index_proj) % 256 == 0 && u(b.index_proj) + index_proj_bytes <= end &&
+                apart(u(b.index_proj), index_proj_bytes, u(b.h), h_bytes) &&
+                apart(u(b.index_proj), index_proj_bytes, u(b.proj), size_t(R) * size_t(n.proj) * 4) &&
+                apart(u(b.index_proj), index_proj_bytes, u(b.act), act_only_bytes) &&
+                apart(u(b.index_proj), index_proj_bytes, u(b.qbuf), size_t(R) * size_t(n.q) * 4),
+            (what + ": index_proj inside the carve, apart from h, proj, act and qbuf").c_str());
     if (experts) {
-      require(b.hc_norm == b.qbuf && u(b.h) < u(b.moe_gu),
-              (what + ": hc_norm at slot b's base, h apart below the overlay").c_str());
+      require(u(b.hc_norm) == u(b.act) + hc_a_bytes && u(b.h) < u(b.moe_gu),
+              (what + ": hc_norm right after non-GDN slot a, h apart below the overlay").c_str());
+      require(u(b.index_proj) == u(b.act) + act_only_bytes,
+              (what + ": index_proj in slot a right after R * act").c_str());
     } else {
-      require(b.qbuf == b.h && u(b.hc_norm) == u(b.h) + (h_bytes + 255) / 256 * 256,
+      require(b.qbuf == b.h && u(b.hc_norm) == u(b.h) + align256(h_bytes),
               (what + ": hc_norm past h's rows in slot b").c_str());
+      require(u(b.index_proj) + index_proj_bytes <= u(b.proj),
+              (what + ": index_proj in prefix before slot p").c_str());
     }
-    // Without the HC norm and PLE rows the carve is no larger (they share what the slots hold, or widen them).
+    // Without the HC norm, PLE rows and index_proj the carve is no larger.
     flyx_bmodel plain;
     describe(plain, experts);
-    plain.need.hc_streams = plain.need.ple_heads = plain.need.ple_embed = plain.need.ple_input = 0;
+    plain.need.hc_streams = plain.need.ple_heads = plain.need.ple_embed = plain.need.ple_input =
+        plain.need.index_proj = 0;
     const size_t plain_total =
         carve_prefill_workspace(&plain, R, 0, WorkspaceOpKind::generic, true, false, n.moe_experts, nullptr, nullptr);
-    require(plain_total <= total && total - plain_total < size_t(R) * size_t(Z + W + 1) * 4 + norm_bytes,
-            (what + ": the HC norm and PLE rows cost less than their own takes").c_str());
+    require(plain_total <= total && total - plain_total < size_t(R) * size_t(Z + W + 1) * 4 + norm_bytes + index_proj_bytes,
+            (what + ": HC norm, PLE rows and index_proj cost less than their own takes").c_str());
+  }
+
+  // Wide index_proj overflowing GDN widens slot a inside the overlay, keeping index_proj strictly apart from qbuf.
+  {
+    flyx_bmodel m;
+    describe(m, true);
+    m.need.index_proj = W;  // 128 MiB -> act (128) + index_proj (128) = 256 > GDN (146.1 MiB)
+    RowBufs b{};
+    const size_t total =
+        carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, m.need.moe_experts, nullptr, &b);
+    const size_t act_only = align256(size_t(R) * size_t(m.need.act) * 4);
+    const size_t ix_bytes = size_t(R) * size_t(m.need.index_proj) * 4;
+    require(u(b.index_proj) == u(b.act) + act_only && u(b.index_proj) + ix_bytes <= u(b.qbuf) &&
+                u(b.qbuf) + size_t(R) * size_t(m.need.q) * 4 <= 256 + total,
+            "wide index_proj widens slot a and stays apart from act and qbuf");
+  }
+
+  // Narrow slot b (GDN/attention < hc_norm) beside the MoE overlay: hc_norm overlays GDN+slot_b with 0 bytes added
+  // when hc_a + hc_norm <= a_bytes + b_bytes.
+  {
+    auto describe_narrow = [&](flyx_bmodel& dst, int hc_streams) {
+      describe(dst, true);
+      auto& a = std::get<AttnBlock>(dst.blocks[0]);
+      a.nh = 16;
+      auto& f = std::get<MoeBlock>(dst.blocks[1]);
+      f.n_experts = 8;
+      f.top_k = 1;
+      f.inter = 64;
+      dst.need = row_needs(&dst);
+      dst.need.gdn_o = 16 * 128;
+      dst.need.hc_streams = hc_streams;
+      dst.need.proj = W;
+      dst.need.act = 4096;
+    };
+    flyx_bmodel m, no_hc;
+    describe_narrow(m, C);
+    describe_narrow(no_hc, 0);
+    RowBufs b{};
+    const size_t with_hc =
+        carve_prefill_workspace(&m, R, 0, WorkspaceOpKind::generic, true, false, m.need.moe_experts, nullptr, &b);
+    const size_t without_hc =
+        carve_prefill_workspace(&no_hc, R, 0, WorkspaceOpKind::generic, true, false, no_hc.need.moe_experts, nullptr,
+                                nullptr);
+    const size_t hc_a = align256(size_t(R) * size_t(m.need.act) * 4);
+    require(with_hc == without_hc && u(b.hc_norm) == u(b.act) + hc_a &&
+                u(b.hc_norm) + size_t(R) * size_t(W) * 4 <= 256 + with_hc,
+            "narrow slot b: hc_norm overlays GDN + slot b with 0 extra bytes");
+  }
+}
+
+// Layer-major carried prefill buffers sized by enclosing_rows (not lm.slots * sub_rows) with first_row indexing, plus
+// GdnBufs::o_v() BF16 T/A sizing matching op_sizing::gdn_prefill_floats.  Host-only.
+void layer_major_carried_enclosing_rows() {
+  auto align256 = [](size_t x) { return (x + 255) / 256 * 256; };
+  constexpr int H = 2048, C = 4, sub_rows = 8192;
+  flyx_bmodel m;
+  m.hidden = H;
+  m.prefill_align = 32;
+  m.need.hc_streams = C;
+  m.need.ple_heads = 16;
+  m.need.feats = 512;
+  m.need.per_layer = 256;
+  for (const int rows : {16384, 32768}) {
+    const LayerMajor lm = prefill_layout(&m, rows, sub_rows, LayerMajor{});
+    require(lm.sub_rows == sub_rows && lm.slots == (rows == 16384 ? 3 : 5),
+            "layer-major layout reserves an extra DevParams slot for unaligned starts");
+    uint64_t per_row = 0;
+    const size_t total = prefill_carried_bytes(&m, rows, lm, &per_row);
+    const uint64_t want_per_row =
+        sizeof(int) + size_t(H) * sizeof(float) + size_t(m.need.ple_heads) * sizeof(int) +
+        size_t(C) * size_t(H) * sizeof(float) + size_t(C) * sizeof(float) +
+        size_t(m.need.feats) * sizeof(float) + size_t(m.need.per_layer) * sizeof(float);
+    const size_t want_total =
+        align256(size_t(rows) * sizeof(int)) + align256(size_t(sub_rows) * sizeof(int)) +
+        align256(size_t(rows) * size_t(H) * sizeof(float)) +
+        align256(size_t(rows) * size_t(m.need.ple_heads) * sizeof(int)) +
+        align256(size_t(rows) * size_t(C) * size_t(H) * sizeof(float)) +
+        align256(size_t(rows) * size_t(C) * sizeof(float)) +
+        align256(size_t(rows) * size_t(m.need.feats) * sizeof(float)) +
+        align256(size_t(rows) * size_t(m.need.per_layer) * sizeof(float)) +
+        align256(size_t(lm.slots) * sizeof(DevParams));
+    require(per_row == want_per_row && total == want_total,
+            "layer-major carried prefill sizes by enclosing_rows (no phantom sub-pass slot)");
+
+    // Unaligned start position (pos0 = 1) hits all lm.slots sub-passes while keeping slices contiguous in [0, rows).
+    const auto first = layer_major_boundaries(rows, lm, 1);
+    const int subs = int(first.size()) - 1;
+    require(subs == lm.slots && first.front() == 0 && first.back() == rows,
+            "unaligned start uses all lm.slots boundaries partitioning [0, enclosing_rows)");
+    RowBufs base{};
+    base.tokens = reinterpret_cast<int*>(uintptr_t(0x100000));
+    base.x = reinterpret_cast<float*>(uintptr_t(0x200000));
+    base.feats = reinterpret_cast<float*>(uintptr_t(0x300000));
+    base.pli = reinterpret_cast<float*>(uintptr_t(0x400000));
+    base.ple_ids = reinterpret_cast<int*>(uintptr_t(0x500000));
+    base.hc_wide = reinterpret_cast<float*>(uintptr_t(0x600000));
+    base.hc_inject = reinterpret_cast<float*>(uintptr_t(0x700000));
+    base.loop_msg = reinterpret_cast<float*>(uintptr_t(0x800000));
+    for (int j = 0; j < subs; ++j) {
+      const RowBufs v = layer_major_slot(&m, lm, base, j, first[size_t(j)]);
+      const ptrdiff_t off = ptrdiff_t(first[size_t(j)]);
+      require(v.tokens - base.tokens == off && v.x - base.x == off * H &&
+                  v.feats - base.feats == off * m.need.feats && v.pli - base.pli == off * m.need.per_layer &&
+                  v.ple_ids - base.ple_ids == off * m.need.ple_heads &&
+                  v.hc_wide - base.hc_wide == off * C * H && v.hc_inject - base.hc_inject == off * C &&
+                  v.loop_msg - base.loop_msg == off * 4 * H,
+              "layer_major_slot indexes every carried field by first_row");
+    }
+  }
+
+  // GdnBufs::o_v() BF16 T/A sizing matches gdn_chunk.cu and op_sizing::gdn_prefill_floats.
+  const GdnDims gd{16, 32, 128, 128, 4};
+  for (const int rows : {1, 64, 8192, 16384}) {
+    const int rg = std::max(rows, gdn_chunk_rows());
+    const GdnBufs pre = GdnBufs::prefill(rg, gd);
+    const size_t max_chunks = size_t(rg + 2 * kGdnChunkSize - 2) / kGdnChunkSize;
+    require(pre.o_v() == max_chunks * size_t(gd.nv) * (kGdnChunkSize * kGdnChunkSize + 2 * kGdnChunkSize) &&
+                (pre.o_v() & 3u) == 0 &&
+                pre.o_v() * sizeof(float) ==
+                    max_chunks * size_t(gd.nv) *
+                        (2 * kGdnChunkSize * kGdnChunkSize * sizeof(bf16) + 2 * kGdnChunkSize * sizeof(float)) &&
+                pre.floats() == interfaces::op_sizing::gdn_prefill_floats(rows, gd.nk, gd.nv, gd.dk, gd.dv),
+            "GdnBufs::o_v() matches BF16 T/A chunk scratch and op_sizing::gdn_prefill_floats");
   }
 }
 
@@ -7909,6 +8052,7 @@ int main(int argc, char** argv) {
       stack_runs();
       generic_prefill_moe_overlay();
       generic_prefill_hc_ple_slots();
+      layer_major_carried_enclosing_rows();
       std::printf("cuda_loader_test prefill-quote: ok\n");
       return 0;
     }
@@ -7961,6 +8105,7 @@ int main(int argc, char** argv) {
     moe_stage_views();
     generic_prefill_moe_overlay();
     generic_prefill_hc_ple_slots();
+    layer_major_carried_enclosing_rows();
     residual_query_extent();
     scratch_planes();
     drafter_dimensions();

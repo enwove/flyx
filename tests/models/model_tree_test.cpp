@@ -1970,6 +1970,87 @@ void test_generic_hc_ple_workspace() {
   const uint64_t h_and_norm = a((op_sizing::align_up(r * H, 64) + r * uint64_t(W)) * 4);
   check(!dp.overlay && dp.h == 0 && slot_b >= h_and_norm && dp.slots == dbp.slots && dp.total() == dbp.total(),
         "a dense HC pass: h's rows plus the HC norm fit slot b's queries and partials, no bytes added");
+
+  // Part 2 + Part 3: BF16 T/A GDN prefill sizing, index_proj in slot a after R * act, and hc_norm overlaid after
+  // non-GDN slot a inside the MoE overlay.
+  for (const int rows : {8192, 16384}) {
+    const uint64_t rr = uint64_t(rows);
+    const uint64_t rg = std::max<uint64_t>(rr, 2 * op_sizing::kGdnChunkSize);
+    const uint64_t max_chunks = (rg + 2ull * op_sizing::kGdnChunkSize - 2ull) / op_sizing::kGdnChunkSize;
+    const uint64_t gdn_old_o_v = max_chunks * 32ull * (2ull * 32 * 32 + 2ull * 32);
+    const uint64_t gdn_new_o_v = max_chunks * 32ull * (32ull * 32 + 2ull * 32);
+    const uint64_t gdn_body = rg * (32ull * 128 + 2ull * 16 * 128 + 2ull * 32);
+    check(op_sizing::gdn_prefill_floats(rows, 16, 32, 128, 128) == gdn_new_o_v + gdn_body,
+          "gdn_prefill_floats sizes BF16 T/A intermediates (1088 floats per chunk-head)");
+    check((gdn_old_o_v - gdn_new_o_v) * sizeof(float) == max_chunks * 32ull * 1024ull * sizeof(float),
+          "gdn_prefill_floats saves one 32x32 bf16-halved chunk-head matrix (32.1 MiB @ 8K, 64.1 MiB @ 16K)");
+
+    // QSA index_proj = (1 + 4) * 128 = 640 fits inside slot a after R * act (256 + 20 = 276 <= 292.1 MiB @ 8K):
+    // prefix shrinks by 20 MiB (40 MiB @ 16K) and total adds 0 bytes beside the MoE overlay.
+    op_sizing::GenericWorkspaceDims qsa = full;
+    qsa.index_proj = 5 * 128;
+    const op_sizing::GenericWorkspaceParts fp = op_sizing::generic_workspace_parts(rows, full, true);
+    const op_sizing::GenericWorkspaceParts qp = op_sizing::generic_workspace_parts(rows, qsa, true);
+    check(qp.overlay && qp.prefix == fp.prefix && qp.slots == fp.slots && qp.total() == fp.total(),
+          "QSA index_proj = 640 fits in slot a after R * act beside MoE overlay: 0 bytes added");
+    // Larger index_proj that overflows GDN widens slot a to a(R*act*4) + a(R*index_proj*4), still outside prefix.
+    op_sizing::GenericWorkspaceDims wide_ix = full;
+    wide_ix.index_proj = 33 * 128;  // 4224 -> 132 MiB @ 8K; 256 + 132 = 388 > 292.1 MiB
+    const op_sizing::GenericWorkspaceParts wp = op_sizing::generic_workspace_parts(rows, wide_ix, true);
+    const uint64_t gdn_a = a(op_sizing::gdn_prefill_floats(rows, 16, 32, 128, 128) * sizeof(float));
+    const uint64_t ix_a = a(rr * uint64_t(W) * sizeof(float)) + a(rr * uint64_t(wide_ix.index_proj) * sizeof(float));
+    check(wp.prefix == fp.prefix && wp.slots == fp.slots + (ix_a - gdn_a),
+          "wide index_proj widens slot a by (act + index_proj - gdn) while staying out of prefix");
+    // Decode rounds and dense prefill keep index_proj in the prefix.
+    for (const int dec_r : {1, 16}) {
+      check(op_sizing::generic_workspace_bytes(dec_r, qsa, false) ==
+                op_sizing::generic_workspace_bytes(dec_r, full, false) +
+                    a(uint64_t(dec_r) * uint64_t(qsa.index_proj) * sizeof(float)),
+            "decode rounds keep index_proj in prefix");
+    }
+    op_sizing::GenericWorkspaceDims dense_qsa = qsa;
+    dense_qsa.moe_experts = 0;
+    const op_sizing::GenericWorkspaceParts dqp = op_sizing::generic_workspace_parts(rows, dense_qsa, true);
+    const op_sizing::GenericWorkspaceParts dfp = op_sizing::generic_workspace_parts(rows, dense, true);
+    check(!dqp.overlay && dqp.prefix == dfp.prefix + a(rr * uint64_t(qsa.index_proj) * sizeof(float)) &&
+              dqp.slots == dfp.slots,
+          "dense prefill (no MoE overlay) keeps index_proj in prefix");
+  }
+
+  // hc_norm overlaid after non-GDN slot a: when slot b (GDN/attention) is narrower than hc_norm, hc_norm no longer
+  // inflates slot b on top of GDN's chunk scratch.
+  {
+    op_sizing::GenericWorkspaceDims narrow_b = full;
+    narrow_b.has_global_attn = false;
+    narrow_b.n_heads = 16;
+    narrow_b.head_dim = 128;
+    narrow_b.q = 16 * 128;  // q (64 MiB) + state (68 MiB) = 132 MiB < hc_norm (256 MiB) @ 8K
+    narrow_b.gdn_o = 16 * 128;
+    op_sizing::GenericWorkspaceDims narrow_b_no_hc = narrow_b;
+    narrow_b_no_hc.hc_streams = 0;
+    const int R8 = 8192;
+    const uint64_t r8 = uint64_t(R8);
+    const op_sizing::GenericWorkspaceParts with_hc = op_sizing::generic_workspace_parts(R8, narrow_b, true);
+    const op_sizing::GenericWorkspaceParts no_hc = op_sizing::generic_workspace_parts(R8, narrow_b_no_hc, true);
+    const uint64_t p_b = a(r8 * uint64_t(narrow_b.proj) * sizeof(float));
+    const uint64_t gdn_a = a(op_sizing::gdn_prefill_floats(R8, 16, 32, 128, 128) * sizeof(float));
+    const uint64_t hc_a = a(r8 * uint64_t(narrow_b.ple_input) * sizeof(float));
+    const uint64_t hc_n = a(r8 * uint64_t(W) * sizeof(float));
+    // With PLE (hc_a = 256.03 MiB), hc_a + hc_norm = 512.03 > a + b (292.13 + 132 = 424.13), saving GDN - hc_a = 36.1 MiB
+    // vs putting hc_norm in slot b (292.13 + 256 = 548.13).
+    check(with_hc.slots == p_b + hc_a + hc_n && with_hc.slots < p_b + gdn_a + hc_n,
+          "hc_norm after non-GDN slot a saves GDN overhang over placing hc_norm in slot b");
+    // Without PLE and with act = 4096 (hc_a = 128 MiB): hc_a + hc_norm = 384 <= a + b (424.13), so hc_norm adds 0 bytes!
+    op_sizing::GenericWorkspaceDims slim = narrow_b;
+    slim.act = 4096;
+    slim.ple_embed = slim.ple_input = 0;
+    op_sizing::GenericWorkspaceDims slim_no_hc = slim;
+    slim_no_hc.hc_streams = 0;
+    const op_sizing::GenericWorkspaceParts sp = op_sizing::generic_workspace_parts(R8, slim, true);
+    const op_sizing::GenericWorkspaceParts snp = op_sizing::generic_workspace_parts(R8, slim_no_hc, true);
+    check(sp.slots == snp.slots && sp.total() == snp.total(),
+          "hc_norm after non-GDN slot a adds 0 bytes when hc_a + hc_norm <= GDN + slot_b");
+  }
 }
 
 }  // namespace

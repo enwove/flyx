@@ -536,9 +536,12 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   auto f = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
   const size_t slots = lm ? size_t(lm->slots) : 1;
   // Count the carried fields at the same place they are allocated. Padding and DevParams are separate.
+  // Layer-major sub-passes partition [0, enclosing_rows) into contiguous slices indexed by first_row, so carried
+  // prefill buffers only need enclosing_rows rows (never slots * R, which adds a full phantom sub-pass on alignment).
   auto across_layers = [&](size_t bytes_per_row) {
     if (carried_bytes) *carried_bytes += bytes_per_row;
-    return slots * size_t(R) * bytes_per_row;
+    const size_t carried_rows = prefill && lm && enclosing_rows > 0 ? size_t(enclosing_rows) : slots * size_t(R);
+    return carried_rows * bytes_per_row;
   };
   auto carry_floats = [&](size_t floats_per_row) {
     return static_cast<float*>(alloc(across_layers(floats_per_row * sizeof(float))));
@@ -561,14 +564,13 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->ple_ids = static_cast<int*>(alloc(across_layers(size_t(n.ple_heads) * sizeof(int))));
     }
     // hc_norm is no carry: each HC block (and PLE gate, MTP context) writes and reads it within its own node, so it
-    // lives in the generic carve's slot b (carve_prefill_workspace).
+    // lives in the generic carve (carve_prefill_workspace).
     if (n.hc_streams) {
       b->hc_wide = carry_floats(size_t(n.hc_streams) * H);
       b->hc_inject = carry_floats(size_t(n.hc_streams));
     }
     if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
-    (void)enclosing_rows;
     return;
   }
 
@@ -769,17 +771,19 @@ int explicit_layer_major_sub_rows(flyx_bmodel* m) {
 }
 
 RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBufs& b, int slot, int first_row) {
+  (void)lm;
+  (void)slot;
   const RowNeeds& n = m->need;
-  const size_t R = size_t(lm.sub_rows), H = size_t(m->hidden), j = size_t(slot);
+  const size_t off = size_t(first_row), H = size_t(m->hidden);
   RowBufs v = b;
-  v.tokens = b.tokens + first_row;
-  if (b.x) v.x = b.x + j * R * H;
-  if (b.feats) v.feats = b.feats + j * R * size_t(n.feats);
-  if (b.pli) v.pli = b.pli + j * R * size_t(n.per_layer);
-  if (b.ple_ids) v.ple_ids = b.ple_ids + j * R * size_t(n.ple_heads);
-  if (b.hc_wide) v.hc_wide = b.hc_wide + j * R * size_t(n.hc_streams) * H;
-  if (b.hc_inject) v.hc_inject = b.hc_inject + j * R * size_t(n.hc_streams);
-  if (b.loop_msg) v.loop_msg = b.loop_msg + j * size_t(4) * R * H;
+  if (b.tokens) v.tokens = b.tokens + off;
+  if (b.x) v.x = b.x + off * H;
+  if (b.feats) v.feats = b.feats + off * size_t(n.feats);
+  if (b.pli) v.pli = b.pli + off * size_t(n.per_layer);
+  if (b.ple_ids) v.ple_ids = b.ple_ids + off * size_t(n.ple_heads);
+  if (b.hc_wide) v.hc_wide = b.hc_wide + off * size_t(n.hc_streams) * H;
+  if (b.hc_inject) v.hc_inject = b.hc_inject + off * size_t(n.hc_streams);
+  if (b.loop_msg) v.loop_msg = b.loop_msg + off * size_t(4) * H;
   return v;
 }
 
@@ -1196,12 +1200,14 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   }
 
   // WorkspaceOpKind::generic (all other blocks and non-manifest models).
+  const bool ctrl_in_gu = n.max_bank > 0 && n.max_loop_rank > 0;
+  const bool moe_overlay = n.moe_experts > 0 && n.rel_q == 0 && !ctrl_in_gu;
   if (n.max_bank > 0 && n.max_loop_rank > 0) {
     float* lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
     if (b) b->loop_msg = lm_ptr;
   }
   carve_scratch_k(scratch_rows, n.k_max);
-  if (n.index_proj) {
+  if (n.index_proj && !moe_overlay) {
     float* ip = f(size_t(R) * size_t(n.index_proj));
     if (b) b->index_proj = ip;
   }
@@ -1250,11 +1256,15 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     if (b) b->post_raw = pr;
   }
   // Slots p (projections, MTP's mcat|mhn, a context's ckv), a (activations, GDN's chunk scratch, MTP's mx, a context's
-  // cx, PLE's embedded rows then its input rows) and b (h, GDN's output, attention queries and partials, the HC norm),
-  // every block's own.  ple_layer reads ple_embed only into proj and h, before it first writes act, and writes
-  // ple_input only once its gates have read act: the three share slot a.  hc_norm lives only inside an HC block, a PLE
-  // gate or an MTP context, none of which reads slot b's queries or GDN output; ple_gates and the MTP context's gather
-  // read h beside it, so it never shares h's rows (apart from h beside the MoE overlay, past them in slot b otherwise).
+  // cx, PLE's embedded rows then its input rows, and beside the MoE overlay QSA's index_proj right after R * act) and
+  // b (h, GDN's output, attention queries and partials, and without the MoE overlay the HC norm past h).  ple_layer
+  // reads ple_embed only into proj and h, before it first writes act, and writes ple_input only once its gates have
+  // read act: the three share slot a.  hc_norm lives only inside an HC block, a PLE gate or an MTP context, never
+  // simultaneously with GDN (GdnBufs + gdn_o) or Attention (qbuf + attn_aux); ple_gates and the MTP context's gather
+  // read h beside it, so it never shares h's rows (with the MoE overlay h is outside and hc_norm sits right after the
+  // non-GDN part of slot a, overlaying GDN's chunk scratch and slot b; otherwise past h's rows in slot b).  index_proj
+  // lives only inside a QSA AttnBlock (beside proj, act, qbuf, part, attn_state, h), never with GDN, PLE, hc_norm,
+  // mx or cx, so beside the MoE overlay it sits in slot a right after R * act.
   size_t pre_floats = 0;
   const int Rg = std::max(R, gdn_chunk_rows());
   if (!m->states.gdn.empty())
@@ -1263,10 +1273,12 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   size_t slot_p = size_t(R) * size_t(n.proj);
   if (n.mtp) slot_p = std::max(slot_p, align_f(size_t(mcat_rows) * 2 * size_t(H)) + size_t(R) * size_t(H));
   if (n.feats) slot_p = std::max(slot_p, size_t(R) * size_t(n.ckv));
-  size_t slot_a = std::max(size_t(R) * size_t(n.act), pre_floats);
-  if (n.mtp) slot_a = std::max(slot_a, size_t(R) * size_t(H));
-  if (n.feats) slot_a = std::max(slot_a, size_t(R) * size_t(n.cx));
-  if (n.ple_heads) slot_a = std::max({slot_a, size_t(R) * size_t(n.ple_embed), size_t(R) * size_t(n.ple_input)});
+  size_t hc_a_floats = size_t(R) * size_t(n.act);
+  if (n.mtp) hc_a_floats = std::max(hc_a_floats, size_t(R) * size_t(H));
+  if (n.feats) hc_a_floats = std::max(hc_a_floats, size_t(R) * size_t(n.cx));
+  if (n.ple_heads)
+    hc_a_floats = std::max({hc_a_floats, size_t(R) * size_t(n.ple_embed), size_t(R) * size_t(n.ple_input)});
+  const size_t slot_a = std::max(hc_a_floats, pre_floats);
   const size_t q_off = align_f(size_t(R) * size_t(n.q));
   const size_t part_span = align_f(part);
   const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
@@ -1276,8 +1288,9 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       separate_state ? part_span + std::max(split_st, state_floats) : std::max(state_floats, part_span + split_st);
   const size_t hc_norm_floats = size_t(R) * size_t(n.hc_streams) * size_t(H);
   const size_t h_span = align_f(size_t(R) * size_t(H));
-  const size_t slot_b_non_h = std::max({size_t(R) * size_t(n.gdn_o), q_off + attn_aux, hc_norm_floats});
-  const size_t slot_b = std::max({size_t(R) * size_t(H), slot_b_non_h, hc_norm_floats ? h_span + hc_norm_floats : 0});
+  const size_t slot_b_non_h = std::max(size_t(R) * size_t(n.gdn_o), q_off + attn_aux);
+  const size_t slot_b =
+      std::max({size_t(R) * size_t(H), slot_b_non_h, hc_norm_floats ? h_span + hc_norm_floats : size_t(0)});
 
   // A prefill pass's MoE execution buffers (gate|up then down rows, activations, pairs, tasks, the input stage) live
   // only inside moe_layer's expert GEMMs, which run strictly between its routing (the router's logits in proj, an
@@ -1287,8 +1300,6 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   // (their input, or Gemma 4's down output), post_raw, the routes' ids, adapters' ids and weights.  Not where the
   // attention's rel_q / sink / kv_conv / kv_dyn sit in moe_act (rel_q: live beside proj, act, qbuf and part) or the
   // loop controllers' ctrl_cat / ctrl_gf in moe_gu (loops beside a bank): there the sequential layout stays.
-  const bool ctrl_in_gu = n.max_bank > 0 && n.max_loop_rank > 0;
-  const bool moe_overlay = n.moe_experts > 0 && n.rel_q == 0 && !ctrl_in_gu;
   if (moe_overlay) {
     float* hp = f(size_t(R) * size_t(H));
     int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
@@ -1305,11 +1316,18 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     const MoeStage stage = moe_stage_size(m, R, true);
     const size_t stage_bytes = align256(stage.bytes);
     const size_t moe_exec_bytes = gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes + stage_bytes;
-    // Branch B (slots p, a and b without h), each 256-aligned from the overlay's base.
+    // Branch B (slots p, a and b without h; index_proj in slot a after R * act; hc_norm after non-GDN slot a
+    // overlaying GDN/attention), each piece 256-aligned from the overlay's base.
     const size_t p_bytes = align256(slot_p * sizeof(float));
-    const size_t a_bytes = align256(slot_a * sizeof(float));
+    const size_t act_only_bytes = align256(size_t(R) * size_t(n.act) * sizeof(float));
+    const size_t index_proj_bytes = align256(size_t(R) * size_t(n.index_proj) * sizeof(float));
+    const size_t a_bytes = std::max(align256(slot_a * sizeof(float)),
+                                    index_proj_bytes ? act_only_bytes + index_proj_bytes : size_t(0));
     const size_t b_bytes = align256(slot_b_non_h * sizeof(float));
-    const size_t non_moe_bytes = p_bytes + a_bytes + b_bytes;
+    const size_t hc_a_bytes = align256(hc_a_floats * sizeof(float));
+    const size_t hc_norm_bytes = align256(hc_norm_floats * sizeof(float));
+    const size_t non_moe_bytes =
+        p_bytes + std::max(a_bytes + b_bytes, hc_norm_bytes ? hc_a_bytes + hc_norm_bytes : size_t(0));
     auto* overlay = static_cast<uint8_t*>(take(std::max(moe_exec_bytes, non_moe_bytes)));
     if (b) {
       auto at = [&](size_t off, size_t bytes) -> uint8_t* { return bytes ? overlay + off : nullptr; };
@@ -1350,6 +1368,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       }
       if (n.feats) b->ckv = base_p;
       b->act = base_a;
+      if (n.index_proj) b->index_proj = reinterpret_cast<float*>(at(p_bytes + act_only_bytes, index_proj_bytes));
       if (!m->states.gdn.empty()) {
         b->pre = GdnBufs::prefill(Rg, m->states.gdn[0]);
         b->pre.base = base_a;
@@ -1357,7 +1376,7 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       if (n.mtp) b->mx = base_a;
       if (n.feats) b->cx = base_a;
       if (n.ple_heads) b->ple_embed = b->ple_input = base_a;
-      if (n.hc_streams) b->hc_norm = base_b;  // h apart (hp)
+      if (n.hc_streams) b->hc_norm = reinterpret_cast<float*>(at(p_bytes + hc_a_bytes, hc_norm_bytes));  // h apart (hp)
       if (base_b) {
         b->gdn_o = base_b;
         b->qbuf = base_b;

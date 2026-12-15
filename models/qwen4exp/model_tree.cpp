@@ -181,6 +181,7 @@ op_sizing::GenericWorkspaceDims workspace_dims(const Needs& n) {
   g.head_dim = n.head_dim;
   g.qsa_n_heads = n.qsa_n_heads;
   g.qsa_head_dim = n.qsa_head_dim;
+  g.index_proj = n.index_proj;
   g.gdn_nk = n.gdn_nk;
   g.gdn_nv = n.gdn_nv;
   g.gdn_dk = n.gdn_dk;
@@ -210,8 +211,10 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
   };
   // The generic carve's pieces (op_sizing::generic_workspace_parts), the experts' execution buffers by this model's
   // estimates (moe_task_room as moe_pairs_and_tasks_bytes, moe_stage_size as moe_stage_bytes): in a prefill pass they
-  // overlay slots p, a and b, h apart (the backend's generic carve).  PLE's embedded and input rows share slot a and
-  // the HC norm sits in slot b in a pass; a round holds the PLE rows in the prefix (and the HC norm in its HC carry).
+  // overlay slots p, a and b, h apart (the backend's generic carve).  Beside the overlay PLE rows share slot a,
+  // index_proj sits in slot a right after R * act, and hc_norm sits after non-GDN slot a (overlaying GDN/attention);
+  // without the overlay index_proj stays in the prefix (and a round holds PLE rows in the prefix and hc_norm in its
+  // HC carry).
   op_sizing::GenericWorkspaceParts parts = op_sizing::generic_workspace_parts(rows, g, prefill);
   if (n.moe_experts > 0) {
     const uint64_t tk = u(n.moe_topk);
@@ -221,19 +224,20 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
         op_sizing::moe_pairs_and_tasks_bytes(rows, n.moe_topk) +
         a256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype));
   }
-  add(prefill ? "GEMM scratch and adapters (op_sizing::generic_workspace_parts)"
-              : "GEMM scratch, adapters and PLE rows (op_sizing::generic_workspace_parts)",
+  add(prefill ? (parts.overlay ? "GEMM scratch and adapters (op_sizing::generic_workspace_parts)"
+                               : "GEMM scratch, adapters and index projection (op_sizing::generic_workspace_parts)")
+              : "GEMM scratch, adapters, index projection and PLE rows (op_sizing::generic_workspace_parts)",
       parts.prefix);
   add("post_raw, MoE indices and weights", parts.moe_kept);
   add("h (apart from slot b beside the MoE overlay)", parts.h);
   if (parts.overlay) {
-    add("MoE gate|up, activations, pairs, tasks and input stage over slots p/a/b (PLE rows in a, HC norm in b)",
+    add("MoE gate|up, activations, pairs, tasks and input stage over slots p/a/b (PLE and index_proj in a, HC norm "
+        "overlaid)",
         std::max(parts.moe_exec, parts.slots));
   } else {
     add("MoE gate|up, activations, pairs, tasks and input stage (estimates)", parts.moe_exec);
     add(prefill ? "slots p/a/b (PLE rows in a, HC norm in b)" : "slots p/a/b", parts.slots);
   }
-  add("index projection", a256(r * u(n.index_proj) * sizeof(float)));
   return op;
 }
 
