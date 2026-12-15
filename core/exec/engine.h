@@ -866,22 +866,25 @@ class Engine {
   // Resolve once after model defaults, before backend open. Session capacities can change
   // without reinterpreting CLI options or changing the indexer's precision.
   struct ResolvedKvConfig {
-    plan::KvTiers tiers;
+    int gpu = -1, copy_gpu = -1;
+    int64_t ram = -1;
+    int method = FLYX_KV_READ_ALL, method_arg = 0;
+    int strata_from = FLYX_STRATA_INHERIT;
     std::optional<interfaces::KvIndexerSpec> indexer;
 
     flyx_seq_layout layout(int ctx) const {
       flyx_seq_layout sl{};
       sl.max_ctx = ctx;
-      sl.device_positions = tiers.gpu >= 0 ? std::min(ctx, tiers.gpu) : INT32_MAX;
-      sl.method = tiers.method;
-      sl.method_arg = tiers.method_arg;
-      sl.strata_from = tiers.method == FLYX_KV_READ_ALL ? ctx : std::min(ctx, tiers.strata_from);
+      sl.device_positions = gpu >= 0 ? std::min(ctx, gpu) : INT32_MAX;
+      sl.method = method;
+      sl.method_arg = method_arg;
+      sl.strata_from = method == FLYX_KV_READ_ALL ? ctx : std::min(ctx, strata_from);
       return sl;
     }
 
     std::optional<bool> force_indexed() const {
       if (!indexer) return false;
-      if (tiers.method == FLYX_KV_STRATA || tiers.strata_from != FLYX_STRATA_INHERIT) return true;
+      if (method == FLYX_KV_STRATA || strata_from != FLYX_STRATA_INHERIT) return true;
       return std::nullopt;
     }
   } kv_config_;

@@ -20,7 +20,6 @@
 #include <thread>
 #include <vector>
 
-#include "core/exec/budget.h"
 #include "core/exec/fused_batch_launch.h"
 #include "core/exec/scheduler.h"
 #include "core/os/os.h"
@@ -472,49 +471,6 @@ void check_session_budget(const char* model, EngineOptions eo) {
     check(!loaded && err.find("session VRAM") != std::string::npos,
           "unified admission refuses the fixed session shortfall: " + err);
   }
-  auto run = [&](int room_mib, int requested, int sessions, int prefix, int declined_rows, const char* why,
-                 int copy_host = 0, int declined_copies = 0) {
-    // These tiny budgets exercise the legacy placement helper in isolation. A unified
-    // load also pays the manifest's workspace and never moves rows to admit a pair.
-    plan::KvTiers tiers;
-    tiers.ram = eo.kv_ram;
-    tiers.method = eo.kv_method == "strata" ? FLYX_KV_STRATA : FLYX_KV_AUTO;
-    tiers.vram_reserve = (24 - room_mib) * mib;
-    ResourceLedger ledger;
-    plan::Budget b;
-    int ctx = eo.max_ctx;
-    if (!plan::account(&backend, nullptr, false, false, &ctx, ctx, tiers, &ledger, &b, &err))
-      return check(false, err);
-    if (requested != 1) plan::fit_second_session(&backend, nullptr, tiers, ledger, &b, !requested);
-    check(ctx == eo.max_ctx && (requested ? requested : 2) >= sessions &&
-              ledger.available() >= sessions * b.session_bytes &&
-              b.host_budget >= sessions * b.session_host_bytes &&
-              (sessions == 2 || requested == 1 || ledger.available() < 2 * b.session_bytes ||
-               b.host_budget < 2 * b.session_host_bytes) &&
-              std::min(b.layout.device_positions, eo.max_ctx) == prefix && b.layout.copy_host == copy_host &&
-              b.declined_pair_host_rows == declined_rows && b.declined_pair_copies == declined_copies,
-          why);
-  };
-  run(20, 0, 1, 4096, 1024, "automatic sessions decline the pair that would spill 1024 exact rows");
-  run(22, 0, 2, 3072, 0, "automatic sessions accept the pair that fits the exact prefix up to the switch");
-  run(20, 2, 2, 2048, 0, "explicit concurrency keeps the original pair layout and all eight copies on GPU");
-  run(10, 1, 1, 2048, 0, "a single session keeps all eight copies on GPU even when moving one would cover the switch");
-  // One session reads positions 2048 to 3072 over the bus; the pair would read 0 to 3072: 2048 more.
-  run(10, 0, 1, 2048, 2048, "when one session already spills, automatic sizing preserves its 2048 resident rows", 0,
-      3);
-  eo.max_ctx = 3072;
-  // A wholly exact context too: a pair that moves 1024 of its positions to host memory reads them over the bus.
-  run(4, 0, 1, 3072, 1024, "at the switch the whole context is exact and automatic sizing keeps it on the GPU");
-  run(4, 2, 2, 2048, 0, "two sessions asked for: the pair, 1024 positions read over the bus");
-  eo.max_ctx = 4096;
-  eo.kv_ram = 0;
-  run(20, 0, 1, 4096, 0, "with host KV disabled only one full session fits");
-  eo.kv_ram = 16 * mib;
-  eo.kv_method = "strata";
-  run(20, 0, 2, 2048, 0, "explicit Strata has no exact prefix to protect");
-  // 12 MiB hold one session's eight copies and every row; two sessions' 6 MiB each, with two copies in host memory.
-  run(12, 0, 1, 4096, 0, "automatic sessions decline the pair that would move two layers' copies to host memory", 0, 2);
-  run(12, 2, 2, 0, 0, "explicit concurrency takes the pair with two copies in host memory", 2, 0);
 }
 
 // Pause the fourth pass while a retry replaces the prewarm. Its next request must find all four

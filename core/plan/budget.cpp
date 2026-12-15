@@ -22,10 +22,9 @@ uint64_t device_reserve(uint64_t total_vram, bool gpu_paged) {
   return gpu_paged ? std::max(base, kPagedReserve) : base;
 }
 
-uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes, uint64_t min_floor,
-                                  uint64_t paid) {
+uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes, uint64_t min_floor) {
   const uint64_t wanted = override_bytes >= 0 ? uint64_t(override_bytes) : device_reserve(total_vram, gpu_paged);
-  return std::max(wanted - std::min(wanted, paid), min_floor);
+  return std::max(wanted, min_floor);
 }
 
 int64_t signed_device_room(uint64_t free, uint64_t reserve) {
@@ -93,35 +92,6 @@ GpuHeld held_of(const flyx_memory_info& mi) {
   return h;
 }
 
-uint64_t host_budget(const KvTiers& tiers, const os::HostMemory& mem) {
-  if (tiers.ram >= 0) return uint64_t(tiers.ram);
-  const uint64_t pinned =
-      host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/true);
-  if (!tiers.pageable_host) return pinned;
-  const uint64_t pageable =
-      host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/false);
-  return std::min(pinned, pageable);
-}
-
-uint64_t host_budget(const KvTiers& tiers) {
-  if (tiers.ram >= 0) return uint64_t(tiers.ram);
-  return host_budget(tiers, os::host_memory());
-}
-
-uint64_t host_pageable_budget(const KvTiers& tiers, const os::HostMemory& mem) {
-  if (tiers.ram >= 0) return uint64_t(tiers.ram);
-  const uint64_t pinned =
-      host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/true);
-  const uint64_t pageable =
-      host_room_for(mem, tiers.reserved, tiers.ram_reserve, tiers.host_keep_profile, /*for_pinned=*/false);
-  return std::min(pinned, pageable);
-}
-
-uint64_t host_pageable_budget(const KvTiers& tiers) {
-  if (tiers.ram >= 0) return uint64_t(tiers.ram);
-  return host_pageable_budget(tiers, os::host_memory());
-}
-
 std::string held_note(const GpuHeld& h) {
   if (!h.total || !h.others) return "";
   if (!h.runtime_known)
@@ -132,37 +102,6 @@ std::string held_note(const GpuHeld& h) {
 
 bool closable(const GpuHeld& h) {
   return h.others >= (h.runtime_known ? interfaces::kClosableOthersKnownBytes : interfaces::kClosableOthersUnknownBytes);
-}
-
-std::string oom_fix_advice(bool has_others, bool has_drafter) {
-  if (has_others) {
-    return std::string("Close other apps") + (has_drafter ? ", disable speculative decoding" : "") +
-           ", or use a smaller quantization.";
-  }
-  return has_drafter ? "Disable speculative decoding or use a smaller quantization." : "Use a smaller quantization.";
-}
-
-std::string ctx_limit_note(const Budget& b) {
-  if (b.ctx_limit == CtxLimit::kHost && b.pinned_limited)
-    return "the host memory the process may pin limits the context to " + std::to_string(b.layout.max_ctx) +
-           " tokens: a longer one's session pins more than the pinned host memory budget leaves beside the offloaded "
-           "weights (on Windows about half the RAM)" +
-           (b.ctx_need_more ? " (" + gb(b.ctx_need_more) + " more of it needed for max context)" : "");
-  if (b.ctx_limit == CtxLimit::kHost)
-    return "host memory limits the context to " + std::to_string(b.layout.max_ctx) +
-           " tokens: a longer one does not fit the " + gb(b.host_budget) +
-           " of it that can be spared for K/V (--kv-ram GB gives more)" +
-           (b.ctx_need_more ? " (" + gb(b.ctx_need_more) + " more RAM needed for max context)" : "");
-  if (b.ctx_limit != CtxLimit::kGpu) return "";
-  const std::string others = held_note(b.held);
-  const std::string more =
-      !b.ctx_need_more  ? ""
-      : b.ctx_host_cap ? "; " + gb(b.ctx_need_more) + " more VRAM needed for " + std::to_string(b.ctx_host_cap) +
-                             " tokens, the longest host memory holds"
-                        : "; " + gb(b.ctx_need_more) + " more VRAM needed for max context";
-  return "a longer context does not fit the GPU: the sessions have " + gb(b.sessions_room) +
-         " of it after the weights" + (others.empty() ? "" : "; " + others) + more +
-         (closable(b.held) ? " (closing other programs gives a longer context)" : "");
 }
 
 int copy_words(int head_dim, int bits) {
@@ -196,12 +135,6 @@ uint64_t copy_position_bytes(const flyx_model_desc& model, int bits) {
     return layer_copy_bytes(st, bits);
   }
   return 0;
-}
-
-int auto_kv_switch(const flyx_load_estimate& target, uint64_t device_room) {
-  for (uint64_t held : {target.weights_bytes, target.min_runtime_bytes}) device_room -= std::min(device_room, held);
-  const uint64_t row = target.target_kv_bytes_per_position + target.window_kv_bytes_per_position;
-  return row ? int(std::min<uint64_t>(INT32_MAX, device_room / row)) : INT32_MAX;
 }
 
 }  // namespace flyx::plan

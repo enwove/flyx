@@ -1061,7 +1061,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&
                                           model_->draft_trees_by_default() && !strata);
   kv_config_ = {};
-  auto& tiers = kv_config_.tiers;
+  auto& tiers = kv_config_;
   tiers.gpu = opt_.kv_gpu;
   tiers.ram = opt_.kv_ram;
   tiers.copy_gpu = opt_.kv_copy_gpu;
@@ -1941,7 +1941,7 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
 
 bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                           int dw_abi, bool ahead_started, std::string* err) {
-  const auto& tiers = kv_config_.tiers;
+  const auto& tiers = kv_config_;
   const double t_load0 = os::now_ms();
   load_reads_ = LoadReads::Record{};
   active_draft_weights_.clear();
@@ -2164,17 +2164,11 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   } else {
     ledger_.set_budget(0);
   }
-  plan::KvTiers host = tiers;
-  host.ram = tiers.ram == 0 ? -1 : tiers.ram;
-  host.reserved = opt_.host_reserved;
-  host.ram_reserve = opt_.ram_reserve;
-  host.host_keep_profile = host_keep_profile_;
-  if (tiers.ram == 0) host.pageable_host = true;
-  const os::HostMemory host_now = os::host_memory();
-  host_ledger_.set_budget(plan::host_budget(host, host_now));
-  host_pageable_budget_ = std::min(host_ledger_.budget(), plan::host_pageable_budget(host, host_now));
-  budget_.host_budget = host_ledger_.budget();
-  budget_.host_pageable_budget = host_pageable_budget_;
+  const auto host = plan::kv_host_budget(os::host_memory(), tiers.ram, opt_.host_reserved, opt_.ram_reserve,
+                                         host_keep_profile_);
+  host_ledger_.set_budget(host.total);
+  host_pageable_budget_ = host.pageable;
+  budget_.host_budget = host.total;
   round_ms_.clear();
   round_timed_.clear();
   if (cuda) initialize_load_prices();
