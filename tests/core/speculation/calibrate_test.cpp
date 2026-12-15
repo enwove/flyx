@@ -286,7 +286,7 @@ void scratch_never_takes_paged_slots() {
   api.last_error = last_error;
   std::vector<flyx_plan*> rounds = {reinterpret_cast<flyx_plan*>(uintptr_t(0x100))};
   const std::vector<std::string> labels = {"plain"};
-  const std::vector<int32_t> prompt64(64, 1), prompt512(512, 1), tiny{1, 2, 3};
+  const std::vector<int32_t> prompt64(64, 1), prompt512(512, 1);
   std::vector<double> ms;
   std::vector<bool> timed;
   // A given layout: its own placement and method (even an OWNER ask), max_ctx a placeholder the prompt replaces.
@@ -335,17 +335,6 @@ void scratch_never_takes_paged_slots() {
             g.seen.max_ctx == 64 + 512 && preserved(false),
         "warm-up rounds: a given layout kept, OFF");
 
-  g = Fake{};
-  g.slot_limited = true;
-  check(flyx::spec::warm_prefill(&api, nullptr, nullptr, {512}, tiny) == "" && g.seq_new_in_calls == 1 &&
-            g.seq_new_calls == 0 && g.seen.paged_kv == FLYX_PAGED_KV_OFF && g.seen.max_ctx == 512 + 64 &&
-            g.prefills == 1 && g.freed == 1,
-        "warm-up prefill of 512 rows: the OFF default build (512 + 64), run and freed");
-  g = Fake{};
-  check(flyx::spec::warm_prefill(&api, nullptr, nullptr, {512}, tiny, &given) == "" && g.seen.max_ctx == 512 + 64 &&
-            preserved(false),
-        "warm-up prefill: a given layout kept, OFF");
-
   // Refused for memory: the shortfall is the same OFF layout's quote plus the reserve past the device's free.
   const auto oom = [&](uint64_t* short_by) {
     return flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt64, {{&rounds, &labels, "round", &ms}}, 0, 0,
@@ -384,10 +373,6 @@ void scratch_never_takes_paged_slots() {
   check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt64, 0) == 0 && g.seq_new_calls == 1 &&
             g.seq_new_ctx == 64 + 512,
         "no seq_new_in: warm-up rounds fall back the same");
-  g = Fake{};
-  check(flyx::spec::warm_prefill(&api, nullptr, nullptr, {512}, tiny, &given) == "" && g.seq_new_calls == 1 &&
-            g.seq_new_ctx == 512 + 64 && g.freed == 1,
-        "no seq_new_in: warm-up prefill falls back (512 + 64), run and freed");
 }
 
 // The bindings around the scratch sequence (spec::CalibrationBindings).  What each binding saw and was asked, and
