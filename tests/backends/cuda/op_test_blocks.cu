@@ -141,6 +141,94 @@ void q8_0_bias_case(int N, int K, int R) {
   CK(cudaFree(const_cast<uint16_t*>(W.scales)));
 }
 
+// gemm_q8_0_tma (option q8_tma, sm_120a's TMA-fed tiles) against k_gemm_blocks_q8 at the same runs of K, bit for bit
+// (memcmp: a zero's sign too) and the whole of y, into it and onto it, its rows ldy N apart and N + 1 (8-byte stores
+// then a column at a time on every other row): rows and columns past whole tiles of both its tiles (64 x 64, and
+// 128 x 128, which a pass of 8,200 rows by 1,030 columns takes on the GPUs it was estimated for), from 1 row, K of one
+// to eight windows in one, two and three runs.  K of half a window, or more runs than windows: refused, y untouched.
+void q8_0_tma_cases() {
+  if (!gemm_q8_0_tma_supported()) {
+    std::printf("  skip gemm_q8_0_tma: it runs on sm_120a only\n");
+    return;
+  }
+  seed("q8_0_tma");
+  const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+  int cfg0 = 0;
+  while (cfg0 < kBlocksQ8ConfigCount && !gemm_blocks_q8_cfg_compiled(bt.dtype, cfg0)) ++cfg0;
+  if (cfg0 == kBlocksQ8ConfigCount) {
+    std::printf("  skip gemm_q8_0_tma: no configuration of k_gemm_blocks_q8 compiled for Q8_0\n");
+    return;
+  }
+  auto down_f = [](const float* d, size_t n) {
+    std::vector<float> h(n);
+    CK(cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost));
+    return h;
+  };
+  struct Shape {
+    int M, N, K;
+  };
+  bool refused_checked = false;
+  for (const Shape sh : {Shape{65, 65, 256}, Shape{1, 129, 512}, Shape{129, 130, 512}, Shape{130, 129, 2048},
+                         Shape{200, 1030, 768}, Shape{8200, 1030, 2048}}) {
+    const size_t sbytes = scratch_bytes(sh.M, sh.K, false);
+    unsigned char* smem = dev<unsigned char>(sbytes);
+    Scratch sc = scratch_in(smem, sbytes, sh.M, sh.K, false);
+    Launch L = TL;  // its options: q8_tma off, so gemm_blocks_q8_cfg runs k_gemm_blocks_q8 itself
+    L.scratch = &sc;
+    BlockMat W = up_blocks(bt.dtype, random_blocks(bt, size_t(sh.N) * sh.K / 32), sh.N);
+    W.q8 = true;
+    float* dx = up(randv(size_t(sh.M) * sh.K));
+    blocks_stage(dx, sh.K, sh.K, sh.M, L, true);
+    CK(cudaGetLastError());
+    bool bits = true;
+    for (int ldy : {sh.N, sh.N + 1}) {
+      const size_t span = size_t(sh.M) * ldy;
+      const Vec yv = randv(span);
+      const std::vector<float> y0(yv.begin(), yv.end());
+      float* dy = dev<float>(span);
+      float* dz = dev<float>(span);
+      if (!refused_checked) {  // nothing launched, y untouched
+        refused_checked = true;
+        CK(cudaMemcpy(dy, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+        const bool half_window =
+            gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, 128, dy, ldy, sh.M, false, 1, L.st);
+        const bool too_many_runs = gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, sh.K, dy, ldy, sh.M,
+                                                 false, sh.K / 256 + 1, L.st);
+        CK(cudaGetLastError());
+        const bool refused = !half_window && !too_many_runs && down_f(dy, span) == y0;
+        std::printf("  %-4s Q8_0 TMA: K 128 and more runs than windows refused, y untouched\n",
+                    refused ? "ok" : "FAIL");
+        g_fail += !refused;
+      }
+      for (int runs = 1; runs <= std::min(3, sh.K / 256); ++runs)
+        for (bool acc : {false, true}) {
+          CK(cudaMemcpy(dy, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(dz, y0.data(), span * sizeof(float), cudaMemcpyHostToDevice));
+          gemm_blocks_q8_cfg(cfg0, W, sh.K, dz, ldy, sh.M, acc, L, 0, runs);
+          const bool ran =
+              gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, sh.N, sh.K, dy, ldy, sh.M, acc, runs, L.st);
+          CK(cudaGetLastError());
+          const std::vector<float> got = down_f(dy, span), want = down_f(dz, span);
+          const bool same = ran && std::memcmp(got.data(), want.data(), span * sizeof(float)) == 0;
+          if (!same)
+            std::printf("    Q8_0 TMA %d x %d x %d, ldy %d, %d run%s%s: %s\n", sh.M, sh.N, sh.K, ldy, runs,
+                        runs > 1 ? "s" : "", acc ? ", onto y" : "", ran ? "different bits" : "not launched");
+          bits = bits && same;
+        }
+      CK(cudaFree(dy));
+      CK(cudaFree(dz));
+    }
+    std::printf("  %-4s Q8_0 TMA %d rows x %d columns, K %d: k_gemm_blocks_q8's bits in 1 to %d runs, into y and "
+                "onto it, ldy N and N + 1\n",
+                bits ? "ok" : "FAIL", sh.M, sh.N, sh.K, std::min(3, sh.K / 256));
+    g_fail += !bits;
+    CK(cudaFree(dx));
+    CK(cudaFree(smem));
+    CK(cudaFree(const_cast<uint8_t*>(W.data)));
+    CK(cudaFree(const_cast<uint16_t*>(W.scales)));
+  }
+}
+
 // Its stages handed over either way (a barrier a span on every GPU, mbarriers from sm_90 on); runs of K forced to 3
 // and 5; K of one span and of a short one; an odd count of columns into rows of odd ldy from a y off 8 bytes (the runs
 // added a column at a time); the passes either side of each tuning table's rows (q8_0_pass), under its options.
@@ -357,6 +445,8 @@ void test_q8_0_pass() {
   q8_0_bias_case(N, K, R);
   q8_0_bias_case(5184, 4096, 300);
   q8_0_bias_case(N, K, from - 1);
+  // the same bits from the TMA-fed kernel (option q8_tma) where it runs
+  q8_0_tma_cases();
 }
 
 // Every type: the weights the kernels decode are the reference's, bit for bit;
