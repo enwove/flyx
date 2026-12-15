@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const int e = mxfp4_expert(e_global, gt, W, D, RS);
+  const Mxfp4Expert expert = mxfp4_expert(e_global, gt, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<Smem<BM, SETS>*>(smem_raw);
   const int tid = threadIdx.x;
@@ -113,7 +113,7 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
   const int units = K >> 5, spans = (units + kSpan - 1) / kSpan;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   const int c0 = int(blockIdx.x) * NC;
-  const float rs = RS ? RS[e] : 1.f;
+  const float rs = expert.gain();
   const bool two = T == 2 && nb > 16;    // the second tile holds rows
   const int rows_st = two ? 32 : 16;     // the rows staged
 
@@ -130,22 +130,22 @@ __global__ void __launch_bounds__(32 * kSetWarps * SETS)
     }
     for (int i = tid; i < NC * kSpan; i += NT) {  // a unit's 16 bytes a thread
       const int c = i / kSpan, u = i % kSpan;
-      const size_t r = size_t(e) * N_exp + min(row0 + c0 + c, N_exp - 1);
+      const size_t r = size_t(expert.local) * N_exp + min(row0 + c0 + c, N_exp - 1);
       const bool ok = u < n_s;
-      cp_async16(&S.w[c][16 * u], W + (r * size_t(units) + size_t(kSpan) * j + (ok ? u : 0)) * 16, ok);
+      cp_async16(&S.w[c][16 * u], expert.codes + (r * size_t(units) + size_t(kSpan) * j + (ok ? u : 0)) * 16, ok);
     }
     if ((units & 1) == 0) {  // their scales two at a time (4 bytes, aligned where a row's units are even)
       for (int i = tid; i < NC * (kSpan / 2); i += NT) {
         const int c = i / (kSpan / 2), u = 2 * (i % (kSpan / 2));
-        const size_t r = size_t(e) * N_exp + min(row0 + c0 + c, N_exp - 1);
+        const size_t r = size_t(expert.local) * N_exp + min(row0 + c0 + c, N_exp - 1);
         const bool ok = u < n_s;
-        cp_async4(&S.s[c][u], D + r * size_t(units) + size_t(kSpan) * j + (ok ? u : 0), ok);
+        cp_async4(&S.s[c][u], expert.scales + r * size_t(units) + size_t(kSpan) * j + (ok ? u : 0), ok);
       }
     } else {
       for (int i = tid; i < NC * n_s; i += NT) {
         const int c = i / n_s, u = i - c * n_s;
-        const size_t r = size_t(e) * N_exp + min(row0 + c0 + c, N_exp - 1);
-        S.s[c][u] = D[r * size_t(units) + size_t(kSpan) * j + u];
+        const size_t r = size_t(expert.local) * N_exp + min(row0 + c0 + c, N_exp - 1);
+        S.s[c][u] = expert.scales[r * size_t(units) + size_t(kSpan) * j + u];
       }
     }
     cp_async_commit();
@@ -237,7 +237,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const int e = mxfp4_expert(e_global, gt, W, D, RS);
+  const Mxfp4Expert expert = mxfp4_expert(e_global, gt, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -260,7 +260,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   }
   const int xro = opaque(xr);  // xdst shares no intermediate with &sm.pids[xr + q XRP] (device.cuh: opaque)
   const uint32_t xdst = uint32_t(xro * XR + 16 * (xc ^ (4 * (xro & 1))));
-  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(e, N_exp, units, c0, N_work);
+  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(expert.local, N_exp, units, c0, N_work);
   auto stage = [&](int j) {
     if (j >= stages) {
       cp_async_commit();
@@ -273,7 +273,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
       const bool ok = xsrc[q] != ~0u && (xc >> 2) < n_s;
       cp_async16(S.x + xdst + q * XRP * XR, xa + (ok ? xsrc[q] + uint32_t(u0) * 32u : 0u), ok);
     }
-    weights.copy(S, W, D, u0, n_s);
+    weights.copy(S, expert.codes, expert.scales, u0, n_s);
     cp_async_commit();
   };
   float acc[MT][NT][4];
@@ -354,7 +354,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   else if (chunks == 3) run(std::integral_constant<int, 3 * CH>{});
   else if (chunks == 2) run(std::integral_constant<int, 2 * CH>{});
   else run(std::integral_constant<int, CH>{});
-  const float rs = RS ? RS[e] : 1.f;
+  const float rs = expert.gain();
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt)
 #pragma unroll

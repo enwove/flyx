@@ -7,17 +7,22 @@
 namespace flyx::cuda {
 
 // The weight pointers use the local expert index. Activation parameters still use the global one.
-__device__ __forceinline__ int mxfp4_expert(int e, const ExpertGroupTable& gt, const uint8_t*& W,
-                                            const uint16_t*& D, const float*& RS) {
-  if (gt.group_base) {
-    const int g = e / gt.group_experts;
-    const uint8_t* gb = gt.group_base[g];
-    W = gb + gt.data_off;
-    D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
-    RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
-    e -= g * gt.group_experts;
-  }
-  return e;
+struct Mxfp4Expert {
+  int local;
+  const uint8_t* codes;
+  const uint16_t* scales;
+  const float* gains;
+
+  __device__ __forceinline__ float gain() const { return gains ? gains[local] : 1.f; }
+};
+
+__device__ __forceinline__ Mxfp4Expert mxfp4_expert(int e, const ExpertGroupTable& gt, const uint8_t* W,
+                                                    const uint16_t* D, const float* RS) {
+  if (!gt.group_base) return {e, W, D, RS};
+  const int g = e / gt.group_experts;
+  const uint8_t* base = gt.group_base[g];
+  return {e - g * gt.group_experts, base + gt.data_off, reinterpret_cast<const uint16_t*>(base + gt.scales_off),
+          gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr};
 }
 
 // A round's four warps per column set always add their partial sums in this order.

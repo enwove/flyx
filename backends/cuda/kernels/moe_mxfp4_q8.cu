@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   if (tid_y >= *n_tasks) return;
   const MoeTask tk = tasks[tid_y];
   const int e_global = tk.expert, nb = tk.nb;
-  const int e = mxfp4_expert(e_global, gt, W, D, RS);
+  const Mxfp4Expert expert = mxfp4_expert(e_global, gt, W, D, RS);
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, lane = tid & 31, wm = tid >> 5, g = lane >> 2, t4 = lane & 3;
@@ -120,7 +120,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
     xssrc[q] = i < XSC && r < nb ? uint32_t(rid(sm.pids[r])) * uint32_t(units) + uint32_t(xsu[q]) : ~0u;
     xsdst[q] = uint32_t(xsu[q] * BN + xs_pos(opaque(r)));
   }
-  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(e, N_exp, units, c0, N_work);
+  const Mxfp4PassWeights<FUSE_ACT, BM, SU, NTH, WR, SR> weights(expert.local, N_exp, units, c0, N_work);
   // stage j's copies in two parts (the rows; their scales, the weights and theirs, then the group's commit), issued
   // between the units of the stage before it: no burst of copies ahead of a unit's ldmatrix
   auto stage = [&](int j, int part) {
@@ -145,7 +145,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
         cp_async4(S.xs + xsdst[q], xsc + (ok ? xssrc[q] + uint32_t(u0) : 0u), ok);
       }
     }
-    weights.copy(S, W, D, u0, n_s);
+    weights.copy(S, expert.codes, expert.scales, u0, n_s);
     cp_async_commit();
   };
   float acc[MT][NT][4];
@@ -257,7 +257,7 @@ __global__ void __launch_bounds__(32 * WM, MINB)
   else if (chunks == 3) run(std::integral_constant<int, 3 * CH>{}, 3 * CH);
   else if (chunks == 2) run(std::integral_constant<int, 2 * CH>{}, 2 * CH);
   else run(std::integral_constant<int, CH>{}, CH);
-  const float rs = RS ? RS[e] : 1.f;
+  const float rs = expert.gain();
   // C[weight row][row]: the lane's weight rows 16 t + g (+ 8), rows 2 t4 (+ 1) of each n8 tile
   if constexpr (ACT8) {  // the down pass's inputs as k_moe_stage_q8 stages the activations (past N_work: none)
     const int cw = c0 + 8 * MT * wm;
