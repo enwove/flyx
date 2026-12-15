@@ -1,11 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// plan::build (core/plan/plans.h) with a drafter that drafts nothing but trees and whose state follows its own rounds
-// only (Model::drafts_trees, Model::restarts: DV): plain decoding, its widths the backend lowers, marked trees, its
-// warm-up (a round of no drafts of it) and lookup rounds; a width pinned: the widest it lowers, at most that, alone
-// (no plain or lookup round); every width refused said, those it lowers kept; where it lowers none, or not its
-// warm-up, the rounds are the ones without it and the plans say why; out of GPU memory, the build fails (the load
-// trims and builds again).  A drafter of the usual kind keeps plain decoding beside its widths.  A model and a backend
-// that only describe and lower programs.
+// Exercise the load's plan builder with a chain drafter and a tree-only drafter that needs a warm-up round.
+// Check refusal, narrower widths, optional plans and OOM propagation with a backend that only lowers programs.
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -16,6 +11,7 @@
 #include "core/plan/plans.h"
 #include "tests/common/check.h"
 
+struct flyx_bmodel {};
 struct flyx_plan {
   int width, drafter_block, tree;  // what the fake backend lowered
 };
@@ -35,6 +31,8 @@ enum class OptionalPlan { none, given_tree, draft_tree, wide_given, adaptive };
 OptionalPlan g_oom_plan = OptionalPlan::none;
 
 int lower(flyx_bmodel*, const flyx_program* p, flyx_plan** out) {
+  if (p->cold_path != FLYX_PROGRAM_COLD_GPU_READS_RAM || p->order != FLYX_PROGRAM_ORDER_PASS_BY_PASS)
+    check(false, "every load program has the explicit cold path and pass order");
   int block = -1, tree = 0;
   if (g_oom_plan == OptionalPlan::adaptive && p->n_checkpoints) return g_error = "optional plan OOM", FLYX_ERR_OOM;
   for (int i = 0; i < p->n_nodes; ++i) {
@@ -94,6 +92,7 @@ class FakeModel final : public interfaces::Model {
   bool drafts_trees(int) const override { return sole_; }
   bool restarts(int) const override { return sole_; }
   bool kv_fp8_by_default() const override { return false; }
+  std::vector<flyx_node> vision_program() const override { return {{FLYX_NODE_RUN, 0, 0, 0}}; }
   std::vector<flyx_node> prefill_program() const override { return {{FLYX_NODE_RUN, 0, 0, 0}}; }
   std::vector<flyx_node> round_program(int width, int d, bool given) const override {
     std::vector<flyx_node> p;
@@ -144,11 +143,32 @@ int main() {
   flyx::test::print_passes = true;
   const flyx_backend_api api = fake_backend();
   const FakeModel dv(true), chain(false);
+  {
+    flyx_backend_api limited = api;
+    limited.abi_version = FLYX_BACKEND_ABI_VERSION;
+    limited.struct_size = sizeof(limited);
+    limited.backend_abilities = [](flyx_bmodel*, flyx_backend_abilities* out) {
+      out->prefill_launch_rows = 32;
+      out->orders = 1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+      out->max_layer_by_layer_rows = 128;
+      return 0;
+    };
+    flyx_bmodel bm{};
+    Built b;
+    check(!plan::user_prefill_width_refused(&limited, &bm, "", 128, /*allow_layered=*/true, &b.err) &&
+              plan::user_prefill_width_refused(&limited, &bm, "", 129, /*allow_layered=*/true, &b.err),
+          "automatic order can use the reported layer-major limit");
+    b.err.clear();
+    b.ok = plan::build(&limited, &bm, chain, 64, -1, true, false, &b.plans, &b.err);
+    check(!b.ok && !b.plans.prefill && b.err.find("prefill_launch_rows") != std::string::npos,
+          "a wider layer-major limit cannot admit a pass-by-pass load plan");
+    plan::free_plans(&limited, &b.plans);
+  }
   for (auto plan : {OptionalPlan::given_tree, OptionalPlan::draft_tree, OptionalPlan::wide_given, OptionalPlan::adaptive}) {
     g_oom_plan = plan;
     Built b = build(chain, -1, true, true, true);
     check(!b.ok && b.plans.oom && b.err.find("optional plan OOM") != std::string::npos,
-          "OOM while lowering an optional plan reaches the load retry");
+          "OOM while lowering an optional plan reaches the loader");
     plan::free_plans(&api, &b.plans);
   }
   g_oom_plan = OptionalPlan::none;
@@ -245,6 +265,8 @@ int main() {
   }
   {
     Built b = build(chain, -1, true, false, true);
+    check(b.ok && b.plans.prefill && b.plans.vision && b.plans.adaptive.size() == 1 && b.plans.adaptive[0],
+          "the load lowers prefill, vision and adaptive rounds");
     check(b.ok && b.plans.widths == std::vector<int>{0, 3, 7, 15} && b.plans.given_widths == all_given() &&
               b.plans.refused.empty(),
           "a drafter of the usual kind: plain decoding, its widths and lookup " + str(b.plans.widths));

@@ -94,7 +94,7 @@ bool Engine::apply_per_request_prefill_chunk(int rows, std::string* err) {
     return false;
   }
   if (plan::user_prefill_width_refused(api_, bm_, opt_.backend_options, rows,
-                                       interfaces::PrefillOrder::pass_by_pass, /*explicit_order=*/false, err))
+                                       /*allow_layered=*/true, err))
     return false;
   per_request_forced_rows_.store(rows, std::memory_order_release);
   // The default planner: the same lowering --prefill-chunk uses at load (set_pass_rows -> plan::lower_prefill);
