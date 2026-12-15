@@ -26,11 +26,10 @@ struct HttpGet {
 // error status too); `body` returning false stops the transfer (then false, *err "stopped").  true: a response came,
 // its status in *status; false: none did, *err says why (no network, no TLS library, a timeout).
 using HttpBody = std::function<bool(int status, const char* data, size_t n)>;
-bool http_get(const HttpGet& req, const HttpBody& body, int* status, std::string* err);
 
 // A client that keeps its connections from one request to the next: one for each thread that makes many requests
-// (a download's connections: a new TLS connection a request was most of a small piece's time).  http_get uses one
-// once.  *final_url, when asked for: where the redirects led.  *link_header, when asked for: the final response's
+// (a download's connections: a new TLS connection a request was most of a small piece's time).
+// *final_url, when asked for: where the redirects led.  *link_header, when asked for: the final response's
 // Link header (RFC 8288), empty when absent.  *retry_after, when asked for: the final response's Retry-After header.
 class HttpClient {
  public:

@@ -8,10 +8,6 @@
 
 namespace flyx::models::inkling2 {
 
-std::vector<interfaces::WorkspaceOp> visit_workspace_ops(const VisitShape& v, int hidden, int rows, bool prefill) {
-  return inkling_visit_workspace_ops(v, hidden, rows, prefill, /*per_layer_moe_stage_dtype=*/false);
-}
-
 interfaces::ResourceManifest build_manifest(const Layout& layout, const interfaces::ManifestRequest& request) {
   const InklingTreeSpec spec = spec_from_layout(layout);
   const interfaces::ModuleNode tree = build_inkling_model_tree(spec);

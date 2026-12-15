@@ -335,10 +335,6 @@ inline std::string backend_opt_get_switch(std::string_view opts) {
   return val;
 }
 
-inline std::string backend_opt_strip_switch(std::string_view opts) {
-  return backend_opt_strip(backend_opt_strip(opts, "strata_from"), "kv_full_precision_rows");
-}
-
 // True when a strata-profile-controlled disk cache may read and write under `dir`: disabled when `dir` is empty or
 // when the last `strata_profile=...` token in `backend_opts` is `off` or `nocache` (case-insensitive, comma/space
 // separated).

@@ -227,10 +227,6 @@ uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi) {
   return b;
 }
 
-uint64_t packed_lora_bytes(const flyx_model_desc& d, const flyx_lora& l) {
-  return l.rank > 0 ? packed_weight_bytes(d, l.a) + packed_weight_bytes(d, l.b) : 0;
-}
-
 ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) {
   if (spec.mixers.size() != spec.ffns.size())
     throw std::invalid_argument("decoder tree: mixers and ffns differ in count");

@@ -6,11 +6,6 @@ namespace flyx::os {
 
 const char* http_user_agent() { return "flyx"; }
 
-bool http_get(const HttpGet& req, const HttpBody& body, int* status, std::string* err) {
-  HttpClient once;
-  return once.get(req, body, status, err);
-}
-
 bool http_get_text(const HttpGet& req, std::string* out, int* status, std::string* err, size_t limit,
                    std::string* link_header, std::string* retry_after) {
   out->clear();

@@ -197,12 +197,6 @@ class KvCache {
     return r > 0 ? r : context_cap(req);
   }
 
-  int slice_count(const ManifestRequest& req) const {
-    if (!is_ring(req)) return 1;
-    // Sink prefix (if any) plus up to two disjoint wrapped ring intervals.
-    return sink > 0 ? 3 : 2;
-  }
-
   uint64_t capacity_bytes(const ManifestRequest& req) const {
     if (is_draft_2bit) return draft_layout(req).total_bytes;
     return uint64_t(std::max<int64_t>(total_slots(req), 0)) * row_bytes(req);
@@ -480,14 +474,6 @@ class WeightBlock {
 
 using PortData = std::variant<TokenIds, HiddenVector, KvCache, RecurrentState, Probabilities, WeightBlock>;
 
-inline uint64_t port_capacity_bytes(const PortData& data, const ManifestRequest& req) {
-  return std::visit([&](const auto& d) { return d.capacity_bytes(req); }, data);
-}
-
-inline uint64_t port_valid_bytes(const PortData& data, const ManifestRequest& req, const StepContext& step) {
-  return std::visit([&](const auto& d) { return d.valid_bytes(req, step); }, data);
-}
-
 // A typed port declaration on a module node (input, output, or persistent state).
 struct PortDecl {
   std::string name;
@@ -568,30 +554,6 @@ enum class ModuleKind : uint8_t {
   per_layer_input = 17,
 };
 
-inline const char* module_kind_name(ModuleKind kind) {
-  switch (kind) {
-    case ModuleKind::model: return "model";
-    case ModuleKind::sequence: return "sequence";
-    case ModuleKind::loop: return "loop";
-    case ModuleKind::layer: return "layer";
-    case ModuleKind::attention: return "attention";
-    case ModuleKind::moe: return "moe";
-    case ModuleKind::mlp: return "mlp";
-    case ModuleKind::expert: return "expert";
-    case ModuleKind::embed: return "embed";
-    case ModuleKind::head: return "head";
-    case ModuleKind::norm: return "norm";
-    case ModuleKind::shortconv: return "shortconv";
-    case ModuleKind::loop_control: return "loop_control";
-    case ModuleKind::residual_mix: return "residual_mix";
-    case ModuleKind::drafter: return "drafter";
-    case ModuleKind::region: return "region";
-    case ModuleKind::gdn: return "gdn";
-    case ModuleKind::per_layer_input: return "per_layer_input";
-  }
-  return "?";
-}
-
 struct ModuleNode {
   int id = -1;
   std::string name;
@@ -637,17 +599,6 @@ enum class ObjectLocation : uint8_t {
   host_compute = 4,
 };
 
-inline const char* object_location_name(ObjectLocation loc) {
-  switch (loc) {
-    case ObjectLocation::resident: return "resident";
-    case ObjectLocation::streamed: return "streamed";
-    case ObjectLocation::lent: return "lent";
-    case ObjectLocation::host_read: return "host_read";
-    case ObjectLocation::host_compute: return "host_compute";
-  }
-  return "?";
-}
-
 // Per-object execution target derived from ObjectLocation (or set explicitly by the planner):
 //   gpu           -> GPU reads object from device VRAM (resident / streamed / lent)
 //   gpu_host_read -> GPU reads object directly from pinned host memory over PCIe
@@ -664,15 +615,6 @@ inline ComputeTarget compute_target_of(ObjectLocation loc) {
     case ObjectLocation::host_read: return ComputeTarget::gpu_host_read;
     default: return ComputeTarget::gpu;
   }
-}
-
-inline const char* compute_target_name(ComputeTarget target) {
-  switch (target) {
-    case ComputeTarget::gpu: return "gpu";
-    case ComputeTarget::gpu_host_read: return "gpu_host_read";
-    case ComputeTarget::cpu: return "cpu";
-  }
-  return "?";
 }
 
 // A placement rule attached to a tree node (or node selector) that inherits down to its entire subtree by default.
@@ -751,15 +693,6 @@ enum class ComputeDevice : uint8_t {
   cpu = 1,
   split_gpu_cpu = 2,
 };
-
-inline const char* compute_device_name(ComputeDevice dev) {
-  switch (dev) {
-    case ComputeDevice::gpu: return "gpu";
-    case ComputeDevice::cpu: return "cpu";
-    case ComputeDevice::split_gpu_cpu: return "split_gpu_cpu";
-  }
-  return "?";
-}
 
 // Per-step compute split derived mechanically from object locations (1:1 with ResourceManifest::steps).
 // Objects marked host_compute are listed in cpu_objects and omitted from ResourceStep::uses so the GPU walk never

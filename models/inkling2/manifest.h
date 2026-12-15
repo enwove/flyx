@@ -78,7 +78,4 @@ struct Layout {
 // visit a step.
 interfaces::ResourceManifest build_manifest(const Layout& layout, const interfaces::ManifestRequest& request);
 
-// Bytes of one visit's workspace ops for `rows` rows, for tests and the audit's detail tables.
-std::vector<interfaces::WorkspaceOp> visit_workspace_ops(const VisitShape& v, int hidden, int rows, bool prefill);
-
 }  // namespace flyx::models::inkling2

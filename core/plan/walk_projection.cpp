@@ -331,16 +331,6 @@ uint64_t pass_layout_hash(const ResourceManifest& m, const WalkPlan& wp, const H
   return h;
 }
 
-const char* projection_source_name(ProjectionSource s) {
-  switch (s) {
-    case ProjectionSource::own: return "own";
-    case ProjectionSource::by_key: return "by_key";
-    case ProjectionSource::hand_rules: return "hand_rules";
-    case ProjectionSource::key_sets: return "key_sets";
-  }
-  return "?";
-}
-
 PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManifest& target, bool target_kv_indexed,
                                       const HostTierFacts& facts) {
   PassProjection out;

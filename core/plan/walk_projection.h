@@ -92,7 +92,6 @@ struct HostTierFacts {
 };
 
 enum class ProjectionSource : uint8_t { own, by_key, hand_rules, key_sets };
-const char* projection_source_name(ProjectionSource s);
 
 struct PassProjection {
   bool ok = false;

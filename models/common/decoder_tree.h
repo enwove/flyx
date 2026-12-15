@@ -18,9 +18,8 @@
 namespace flyx::models::common {
 
 // The bytes weight `wi` of `d` takes on the device: each of its tensors 256-byte aligned (a 1-D one as float32), and
-// the allocator's two alignment pads; 0 for none.  A LoRA adapter's: its two weights, where it has a rank.
+// the allocator's two alignment pads; 0 for none.
 uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi);
-uint64_t packed_lora_bytes(const flyx_model_desc& d, const flyx_lora& l);
 
 struct DecoderTreeSpec {
   std::string name;                  // the root node's
