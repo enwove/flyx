@@ -1,10 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unified host<->GPU transfer engine for the paged runtime:
-//   - Write-Combined H2D path (cudaHostAllocWriteCombined, CPU-write-only -> GPU DMA):
+//   - H2D staging path (cudaHostAllocDefault by default; opt-in cudaHostAllocWriteCombined via ctor flag):
+//       Defaulting to cached pinned memory avoids OS/WDDM PAT write-combining attribute flips (WBINVD + cross-core
+//       TLB shootdowns, 4-6x slower on large cold allocations), matches HardwareProbeRegistry's host_pin_alloc_bpms
+//       probe, and sustains full PCIe H2D DMA and staging bandwidth.
 //       1) Contiguous pass staging ring (StepExecutor pageable -> GPU streaming pipeline), borrowable ONLY by H2D.
-//       2) Shared 4 x 16 MiB pipelined WC H2D ring (bind_weights resident populate, tail preload, decode pageable
+//       2) Shared 4 x 16 MiB pipelined H2D ring (bind_weights resident populate, tail preload, decode pageable
 //          expert staging, PagedRuntime Step C, and SparseKvFetcher pageable KV block staging).
-//       3) Transient WC H2D bounce buffer for PhaseTransitionExecutor when the pass staging ring is absent/busy.
+//       3) Transient H2D bounce buffer for PhaseTransitionExecutor when the pass staging ring is absent/busy.
 //   - Cached D2H path (cudaHostAllocDefault, NEVER write-combined — CPU reads from these buffers):
 //       1) Per-slot async write-back cached bounce buffers (StepExecutor end_step pageable write-back).
 //       2) Transient D2H cached bounce buffer (PagedRuntime retirement, relocation, and seesaw deadlock breaker).
@@ -68,7 +71,7 @@ class HostTransferEngine {
     std::function<void(int64_t t0_ns, int64_t t1_ns, uint64_t dur_ns)> on_complete;
   };
 
-  explicit HostTransferEngine(BytesCallback on_pinned_bytes = {}, bool use_write_combined = true);
+  explicit HostTransferEngine(BytesCallback on_pinned_bytes = {}, bool use_write_combined = false);
   HostTransferEngine(const HostTransferEngine&) = delete;
   HostTransferEngine& operator=(const HostTransferEngine&) = delete;
   ~HostTransferEngine();
@@ -186,7 +189,7 @@ class HostTransferEngine {
                               bool dst_write_combined) noexcept;
 
   BytesCallback on_pinned_bytes_;
-  bool use_write_combined_ = true;
+  bool use_write_combined_ = false;
   size_t accounted_pinned_bytes_ = 0;
 
   // Unified striped memcpy worker pool.

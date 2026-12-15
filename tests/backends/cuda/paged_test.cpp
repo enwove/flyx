@@ -5087,11 +5087,11 @@ void test_p4b_inplace_decode_pool_slot_reuse() {
 
 void test_m4_1_host_transfer_engine_wc_and_cached() {
   std::atomic<int64_t> accounted{0};
-  {
-    HostTransferEngine eng([&](int64_t d) { accounted.fetch_add(d, std::memory_order_relaxed); });
-    EXPECT(eng.write_combined_enabled());
+  for (bool use_wc : {false, true}) {
+    HostTransferEngine eng([&](int64_t d) { accounted.fetch_add(d, std::memory_order_relaxed); }, use_wc);
+    EXPECT(eng.write_combined_enabled() == use_wc);
 
-    // 1. Directional separation: pass_stage_buf_ is WC -> H2D may borrow it, D2H MUST NEVER borrow it.
+    // 1. Directional separation: pass_stage_buf_ is H2D-only -> H2D may borrow it, D2H MUST NEVER borrow it.
     const size_t gran = size_t(2) << 20;
     uint8_t* stage_buf = eng.allocate_pass_stage_ring(size_t(8) << 20);
     EXPECT(stage_buf != nullptr);
@@ -5167,6 +5167,11 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
     }
     CK(cudaStreamDestroy(stream));
     CK(cudaFree(dev_buf));
+  }
+  // Default constructor disables write-combining (cached pinned memory avoids PAT attribute flips on alloc/free).
+  {
+    HostTransferEngine eng_default;
+    EXPECT(!eng_default.write_combined_enabled());
   }
   // All pinned allocations released cleanly back to zero on ~HostTransferEngine().
   EXPECT(accounted.load() == 0);
