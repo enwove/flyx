@@ -529,14 +529,87 @@ constexpr int kTileWarps = 4;           // warps a tile of 8 columns: 32 streams
 constexpr int kSpanRow = 32 * 32 + 32;  // bytes of a row's span in shared memory: 32 groups, and 32 of padding
 constexpr int kRowBuffers = 3;
 
-template <class F, int R, int CT>
+template <class F, int R, int CT, bool Cols = false>
 struct MmaSmem {
+  static constexpr int E = Cols ? R / 2 : R / 4;
   static constexpr bool MINS = F::kFlatRun != 0;  // the types with a minimum
   alignas(16) int8_t rows[kRowBuffers][R][kSpanRow];
   float d[kRowBuffers][R][33];
   alignas(8) float sums[MINS ? kRowBuffers : 1][MINS ? R : 1][66];
-  float tree[CT][kTileWarps][32][R / 4];  // a warp's 8 streams added up, for the tile's first warp
+  float tree[CT][kTileWarps][32][E];  // a warp's 8 streams added up, for the tile's first warp
   typename F::Local local;
+
+  template <int SLOTS, class Raw, class Scales, class Load, class Compute>
+  __device__ __forceinline__ void run_spans(const int8_t* A, const float* dA, const float* sA, int K, int valid_rows,
+                                             Raw (&raw)[SLOTS], Scales (&rs)[SLOTS], Load load, Compute compute) {
+    constexpr int THREADS = 32 * kTileWarps * CT;
+    const int tid = threadIdx.x, units = K / 32, spans = (units + 31) / 32;
+    auto stage = [&](int j, int b) {  // span j of the rows into buffer b, on its way (absent rows: zeros)
+      const int n_s = min(32, units - 32 * j);
+      for (int i = tid; i < R * 2 * n_s; i += THREADS) {  // a span is its groups' first halves, then their second
+        const int r = i / (2 * n_s), c = i - r * 2 * n_s, at = c < n_s ? 32 * c : 32 * (c - n_s) + 16;
+        cp_async16(&rows[b][r][at], A + size_t(r < valid_rows ? r : 0) * K + size_t(j) * 1024 + 16 * c, r < valid_rows);
+      }
+      for (int i = tid; i < R * n_s; i += THREADS) {
+        const int r = i / n_s, c = i - r * n_s;
+        cp_async4(&d[b][r][c], dA + size_t(r < valid_rows ? r : 0) * units + 32 * j + c, r < valid_rows);
+      }
+      if constexpr (MINS) {
+        for (int i = tid; i < R * 2 * n_s; i += THREADS) {
+          const int r = i / (2 * n_s), c = i - r * 2 * n_s;
+          cp_async4(&sums[b][r][c], sA + (size_t(r < valid_rows ? r : 0) * units + 32 * j) * 2 + c, r < valid_rows);
+        }
+      }
+      // (Braces above: without them nvcc 13 dropped this commit where MINS is false, and the copies raced the reads.)
+      cp_async_commit();
+    };
+#pragma unroll
+    for (int k = 0; k + 1 < SLOTS; ++k) {
+      if (k < spans) load(k, raw[k], rs[k]);
+    }
+    stage(0, 0);
+    if (spans > 1) stage(1, 1);
+#pragma unroll 1
+    for (int j0 = 0; j0 < spans; j0 += SLOTS) {
+#pragma unroll
+      for (int k = 0; k < SLOTS; ++k) {
+        const int j = j0 + k;
+        if (j >= spans) break;
+        if (j + 1 < spans) cp_async_wait<1>();  // span j's rows; the next span's may still be on their way
+        else cp_async_wait<0>();
+        // Span j's rows are in for every warp, and every warp is done with span j - 1 (the first time: the tables
+        // are in too): its buffer takes span j + 2.
+        __syncthreads();
+        if (j + 2 < spans) stage(j + 2, (j + 2) % kRowBuffers);
+        if (j + SLOTS - 1 < spans) load(j + SLOTS - 1, raw[(k + SLOTS - 1) % SLOTS], rs[(k + SLOTS - 1) % SLOTS]);
+        compute(j, j % kRowBuffers, raw[k], rs[k]);
+      }
+    }
+  }
+
+  __device__ __forceinline__ void store(const float (&acc)[8][E], int n0, int N, float* __restrict__ y, int ldy,
+                                        int valid_rows, int accumulate, int ct, int wi, int lane) {
+    const int g = lane >> 2, t = lane & 3;
+    // The tree: xor 1, 2, 4 within the warp's streams; xor 8, 16 among the tile's warps.
+#pragma unroll
+    for (int e = 0; e < E; ++e)
+      tree[ct][wi][lane][e] =
+          ((acc[0][e] + acc[1][e]) + (acc[2][e] + acc[3][e])) + ((acc[4][e] + acc[5][e]) + (acc[6][e] + acc[7][e]));
+    __syncthreads();
+    if (wi == 0) {
+#pragma unroll
+      for (int e = 0; e < E; ++e) {
+        const float v = (tree[ct][0][lane][e] + tree[ct][1][lane][e]) +
+                        (tree[ct][2][lane][e] + tree[ct][3][lane][e]);
+        const int r = Cols ? 8 * (e >> 2) + 2 * t + (e & 1) : g + 8 * (e >> 1);
+        const int col = n0 + (Cols ? g + 8 * ((e >> 1) & 1) : 2 * t + (e & 1));
+        if (r < valid_rows && col < N) {
+          float* dst = y + size_t(r) * ldy + col;
+          *dst = accumulate ? *dst + v : v;
+        }
+      }
+    }
+  }
 };
 
 template <class F, int R, int CT>
@@ -551,33 +624,14 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
   pdl_trigger();
   using S = MmaSmem<F, R, CT>;
   // BPW: blocks a warp takes a span; E: the sums a lane holds a stream (rows g, g + 8 with R 16; columns 2 t, 2 t + 1)
-  constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS, SUB = F::kSub, E = R / 4, THREADS = 32 * kTileWarps * CT;
+  constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS, SUB = F::kSub, E = S::E;
   constexpr bool MINS = S::MINS;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S*>(smem_raw);
   F::tables(T, sm.local);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wi = warp % kTileWarps, ct = warp / kTileWarps;
   const int g = lane >> 2, t = lane & 3;
-  const int units = K / 32, spans = (units + 31) / 32, blocks = K / F::kValues, tiles = (N + 8 * CT - 1) / (8 * CT);
-  auto stage = [&](int j, int b) {  // span j of the rows into buffer b, on its way (absent rows: zeros)
-    const int n_s = min(32, units - 32 * j);
-    for (int i = tid; i < R * 2 * n_s; i += THREADS) {  // a span is its groups' first halves, then their second
-      const int r = i / (2 * n_s), c = i - r * 2 * n_s, at = c < n_s ? 32 * c : 32 * (c - n_s) + 16;
-      cp_async16(&sm.rows[b][r][at], A + size_t(r < rows ? r : 0) * K + size_t(j) * 1024 + 16 * c, r < rows);
-    }
-    for (int i = tid; i < R * n_s; i += THREADS) {
-      const int r = i / n_s, c = i - r * n_s;
-      cp_async4(&sm.d[b][r][c], dA + size_t(r < rows ? r : 0) * units + 32 * j + c, r < rows);
-    }
-    if constexpr (MINS) {
-      for (int i = tid; i < R * 2 * n_s; i += THREADS) {
-        const int r = i / (2 * n_s), c = i - r * 2 * n_s;
-        cp_async4(&sm.sums[b][r][c], sA + (size_t(r < rows ? r : 0) * units + 32 * j) * 2 + c, r < rows);
-      }
-    }
-    // (Braces above: without them nvcc 13 dropped this commit where MINS is false, and the copies raced the reads.)
-    cp_async_commit();
-  };
+  const int blocks = K / F::kValues, tiles = (N + 8 * CT - 1) / (8 * CT);
   pdl_wait();  // the rows come from the kernel before
   for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
     const int n0 = tile * 8 * CT + ct * 8, n = min(n0 + g, N - 1);  // a column past N: the last one's bytes, not written
@@ -665,46 +719,8 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
         }
       }
     };
-#pragma unroll
-    for (int k = 0; k + 1 < SLOTS; ++k) {
-      if (k < spans) load(k, raw[k], rs[k]);
-    }
-    stage(0, 0);
-    if (spans > 1) stage(1, 1);
-#pragma unroll 1
-    for (int j0 = 0; j0 < spans; j0 += SLOTS) {
-#pragma unroll
-      for (int k = 0; k < SLOTS; ++k) {
-        const int j = j0 + k;
-        if (j >= spans) break;
-        if (j + 1 < spans) cp_async_wait<1>();  // span j's rows; the next span's may still be on their way
-        else cp_async_wait<0>();
-        // Span j's rows are in for every warp, and every warp is done with span j - 1 (the first time: the tables
-        // are in too): its buffer takes span j + 2.
-        __syncthreads();
-        if (j + 2 < spans) stage(j + 2, (j + 2) % kRowBuffers);
-        if (j + SLOTS - 1 < spans) load(j + SLOTS - 1, raw[(k + SLOTS - 1) % SLOTS], rs[(k + SLOTS - 1) % SLOTS]);
-        compute(j, j % kRowBuffers, raw[k], rs[k]);
-      }
-    }
-    // The tree: xor 1, 2, 4 within the warp's streams; xor 8, 16 among the tile's warps.
-#pragma unroll
-    for (int e = 0; e < E; ++e)
-      sm.tree[ct][wi][lane][e] =
-          ((acc[0][e] + acc[1][e]) + (acc[2][e] + acc[3][e])) + ((acc[4][e] + acc[5][e]) + (acc[6][e] + acc[7][e]));
-    __syncthreads();
-    if (wi == 0) {
-#pragma unroll
-      for (int e = 0; e < E; ++e) {
-        const float v = (sm.tree[ct][0][lane][e] + sm.tree[ct][1][lane][e]) +
-                        (sm.tree[ct][2][lane][e] + sm.tree[ct][3][lane][e]);
-        const int r = g + 8 * (e >> 1), col = n0 + 2 * t + (e & 1);
-        if (r < rows && col < N) {
-          float* dst = y + size_t(r) * ldy + col;
-          *dst = accumulate ? *dst + v : v;
-        }
-      }
-    }
+    sm.run_spans(A, dA, sA, K, rows, raw, rs, load, compute);
+    sm.store(acc, n0, N, y, ldy, rows, accumulate, ct, wi, lane);
   }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
@@ -720,16 +736,6 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
 // sums are exact as before), and its sums are those two columns' for rows 2 t and 2 t + 1: the factors are the
 // lane's own (sub-groups of 16: the other half's from lane t ^ 2).  The streams, the rows in shared memory and the
 // tree are k_round_blocks_mma's: a row's result is k_round_blocks_q8's, bit for bit (cuda_ops checks it).
-template <class F, int R, int CT>
-struct ColsSmem {  // (as MmaSmem; the tree holds R / 2 sums a lane)
-  static constexpr bool MINS = F::kFlatRun != 0;  // the types with a minimum
-  alignas(16) int8_t rows[kRowBuffers][R][kSpanRow];
-  float d[kRowBuffers][R][33];
-  alignas(8) float sums[MINS ? kRowBuffers : 1][MINS ? R : 1][66];
-  float tree[CT][kTileWarps][32][R / 2];  // a warp's 8 streams added up, for the tile's first warp
-  typename F::Local local;
-};
-
 // SLOTS: spans of a warp's weights in registers (loads in flight: SLOTS - 1 spans ahead).
 template <class F, int R, int CT, int SLOTS>
 __global__ void __launch_bounds__(32 * kTileWarps * CT)
@@ -742,36 +748,17 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
   } else {
 #endif
   pdl_trigger();
-  using S = ColsSmem<F, R, CT>;
+  using S = MmaSmem<F, R, CT, true>;
   // BPW: blocks a warp takes a span; NT: MMAs of 8 rows; E: the sums a lane holds a stream (columns g, g + 8 x rows
   // 2 t, 2 t + 1, of each 8 rows)
-  constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS, SUB = F::kSub, NT = R / 8, E = 4 * NT;
-  constexpr int THREADS = 32 * kTileWarps * CT;
+  constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS, SUB = F::kSub, NT = R / 8, E = S::E;
   constexpr bool MINS = S::MINS;
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<S*>(smem_raw);
   F::tables(T, sm.local);
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wi = warp % kTileWarps, ct = warp / kTileWarps;
   const int g = lane >> 2, t = lane & 3;
-  const int units = K / 32, spans = (units + 31) / 32, blocks = K / F::kValues, tiles = (N + 16 * CT - 1) / (16 * CT);
-  auto stage = [&](int j, int b) {  // span j of the rows into buffer b, on its way (absent rows: zeros)
-    const int n_s = min(32, units - 32 * j);
-    for (int i = tid; i < R * 2 * n_s; i += THREADS) {  // a span is its groups' first halves, then their second
-      const int r = i / (2 * n_s), c = i - r * 2 * n_s, at = c < n_s ? 32 * c : 32 * (c - n_s) + 16;
-      cp_async16(&sm.rows[b][r][at], A + size_t(r < rows ? r : 0) * K + size_t(j) * 1024 + 16 * c, r < rows);
-    }
-    for (int i = tid; i < R * n_s; i += THREADS) {
-      const int r = i / n_s, c = i - r * n_s;
-      cp_async4(&sm.d[b][r][c], dA + size_t(r < rows ? r : 0) * units + 32 * j + c, r < rows);
-    }
-    if constexpr (MINS) {
-      for (int i = tid; i < R * 2 * n_s; i += THREADS) {
-        const int r = i / (2 * n_s), c = i - r * 2 * n_s;
-        cp_async4(&sm.sums[b][r][c], sA + (size_t(r < rows ? r : 0) * units + 32 * j) * 2 + c, r < rows);
-      }
-    }
-    cp_async_commit();
-  };
+  const int blocks = K / F::kValues, tiles = (N + 16 * CT - 1) / (16 * CT);
   pdl_wait();  // the rows come from the kernel before
   for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
     const int n0 = tile * 16 * CT + ct * 16;
@@ -874,46 +861,8 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
         }
       }
     };
-#pragma unroll
-    for (int k = 0; k + 1 < SLOTS; ++k) {
-      if (k < spans) load(k, raw[k], rs[k]);
-    }
-    stage(0, 0);
-    if (spans > 1) stage(1, 1);
-#pragma unroll 1
-    for (int j0 = 0; j0 < spans; j0 += SLOTS) {
-#pragma unroll
-      for (int k = 0; k < SLOTS; ++k) {
-        const int j = j0 + k;
-        if (j >= spans) break;
-        if (j + 1 < spans) cp_async_wait<1>();  // span j's rows; the next span's may still be on their way
-        else cp_async_wait<0>();
-        // Span j's rows are in for every warp, and every warp is done with span j - 1 (the first time: the tables
-        // are in too): its buffer takes span j + 2.
-        __syncthreads();
-        if (j + 2 < spans) stage(j + 2, (j + 2) % kRowBuffers);
-        if (j + SLOTS - 1 < spans) load(j + SLOTS - 1, raw[(k + SLOTS - 1) % SLOTS], rs[(k + SLOTS - 1) % SLOTS]);
-        compute(j, j % kRowBuffers, raw[k], rs[k]);
-      }
-    }
-    // The tree: xor 1, 2, 4 within the warp's streams; xor 8, 16 among the tile's warps.
-#pragma unroll
-    for (int e = 0; e < E; ++e)
-      sm.tree[ct][wi][lane][e] =
-          ((acc[0][e] + acc[1][e]) + (acc[2][e] + acc[3][e])) + ((acc[4][e] + acc[5][e]) + (acc[6][e] + acc[7][e]));
-    __syncthreads();
-    if (wi == 0) {
-#pragma unroll
-      for (int e = 0; e < E; ++e) {
-        const float v = (sm.tree[ct][0][lane][e] + sm.tree[ct][1][lane][e]) +
-                        (sm.tree[ct][2][lane][e] + sm.tree[ct][3][lane][e]);
-        const int r = 8 * (e >> 2) + 2 * t + (e & 1), col = n0 + g + 8 * ((e >> 1) & 1);
-        if (r < rows && col < N) {
-          float* dst = y + size_t(r) * ldy + col;
-          *dst = accumulate ? *dst + v : v;
-        }
-      }
-    }
+    sm.run_spans(A, dA, sA, K, rows, raw, rs, load, compute);
+    sm.store(acc, n0, N, y, ldy, rows, accumulate, ct, wi, lane);
   }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
@@ -1784,7 +1733,7 @@ void launch_round_mma(const BlockMat& W, int K, float* y, int ldy, int rows, boo
 // registers.
 template <class F, int R, int CT, int SLOTS>
 void launch_round_cols(const BlockMat& W, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {
-  using S = ColsSmem<F, R, CT>;
+  using S = MmaSmem<F, R, CT, true>;
   constexpr int threads = 32 * kTileWarps * CT;
   static const int resident = [&] {
     if (sizeof(S) > device_max_smem_optin()) {
