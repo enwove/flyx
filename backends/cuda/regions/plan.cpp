@@ -186,6 +186,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
       return no("DSpark drafter dimensions outside what the CUDA kernels support");
     if (m->states.ring_width != ds->hidden) return no("DSpark ring width differs from hidden size");
   } else if (const auto* v = std::get_if<DvBlock>(&blk)) {
+    if (!FLYX_ENABLE_DV) return no("DV is disabled in this build");
     if (v->hidden != m->hidden || v->topk != 16 || v->res_k != 16)  // a slot's 16 candidates (DV's kernels: kDvTop)
       return no("DV dimensions outside what the CUDA backend takes (its hidden size, 16 candidates a slot)");
     if (scaled(v->embed)) return no("a DV drafter beside a scaled embedding (its canvas reads the rows unscaled)");
@@ -1548,7 +1549,9 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       else if (const auto* e = std::get_if<Eagle4Block>(b))
         n.arg1 == FLYX_DRAFT_TREE ? eagle4_draft_tree(s, *e, n.arg0, rv.L) : eagle4_draft(s, *e, n.arg0, rv.L);
       else if (const auto* g = std::get_if<KvSharedMtpBlock>(b)) kv_shared_mtp_draft(s, *g, n.arg0, rv.L);
+#if FLYX_ENABLE_DV
       else if (const auto* v = std::get_if<DvBlock>(b)) dv_draft(s, *v, n.arg0, rv.L);
+#endif
       else if (const auto* ds = std::get_if<DSparkBlock>(b)) dspark_draft(s, *ds, n.arg0, rv.L);
       else draft_block(s, std::get<DFlashBlock>(*b), n.arg0, rv.L, n.arg1 == FLYX_DRAFT_TREE);
       break;
@@ -1556,8 +1559,10 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       if (const auto* t = std::get_if<MtpBlock>(b)) mtp_context(ps, *t);
       else if (const auto* e = std::get_if<Eagle4Block>(b)) eagle4_context(ps, *e);
       else if (const auto* g = std::get_if<KvSharedMtpBlock>(b)) kv_shared_mtp_context(ps, *g);
+#if FLYX_ENABLE_DV
       else if (const auto* v = std::get_if<DvBlock>(b); v && ps.round) dv_context_unless_noop(ps, *v);
       else if (v) forget_canvas(s, st);  // a prefill's: the canvas starts over
+#endif
       else if (const auto* ds = std::get_if<DSparkBlock>(b)) dspark_context(ps, *ds);
       else draft_context(ps, std::get<DFlashBlock>(*b));
       break;
@@ -1655,6 +1660,7 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
   }
 }
 
+#if FLYX_ENABLE_DV
 // Whether this backend runs a DV node: the tree a round asks for (dv_tree_takes: the kernels' limits) and, after the
 // round, the canvas pass through the target's blocks (no: why).  Asked by lower, never by supported(): a round the
 // kernels cannot draft is a plan the engine goes without (it decodes without DV and says why), not a model that does
@@ -1678,6 +1684,7 @@ bool dv_runs(const flyx_bmodel* m, const DvBlock& v, const flyx_node& n, std::st
   }
   return true;
 }
+#endif
 
 namespace {
 // The AttnRes bank's, the prelude's and the loop bank's deepest entries a prefill plan keeps (the counters
@@ -1856,6 +1863,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     std::string err;
     const Block* b = block_of(m, n, &err);
     if (!err.empty()) return fail("lower: " + err);
+#if FLYX_ENABLE_DV
     if (const auto* v = b ? std::get_if<DvBlock>(b) : nullptr) {
       if (std::string why; (n.kind == FLYX_NODE_DRAFT || prog->phase == FLYX_PHASE_ROUND) && !dv_runs(m, *v, n, &why))
         return fail("lower: " + why);
@@ -1869,6 +1877,7 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         }
       }
     }
+#endif
     if (n.kind == FLYX_NODE_RES_RESET && n.arg0 > m->need.max_bank)
       return fail("lower: RES_RESET bank depth exceeds model max_bank");
     if (n.kind == FLYX_NODE_GIVEN) most = m->wide_rows - 1;

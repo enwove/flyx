@@ -177,7 +177,7 @@ print(reply["content"])
 | 아키텍처 | Qwen3.5 / Qwen3.8 (`qwen35`), Qwen4Exp (`qwen4exp`, `qwen4`, `qwen4moe`, `qwen4_moe`, `qwen4dense`, `qwen4_dense`, 텍스트와 비전), Qwen3 (`qwen3`), Inkling-2-Mini (`inkling2_loop`, 희소 MoE), gpt-oss-20b / 120b (`gpt-oss`, 희소 MoE, GGUF), Gemma 4 31B / 12B, 26B-A4B (희소 MoE), E2B / E4B (`gemma4`, GGUF 및 `.flyx`; 전용 어시스턴트를 MTP 드래프터로 사용), Llama (MiniCPM5-1B) | Llama는 `.flyx`만 지원 |
 | 추측 드래프터 | MTP, DFlash2, DFlash, DSpark, DSpine, EAGLE-4, 프롬프트 룩업 | MTP와 DSpark는 자동으로 연결됩니다. DFlash2, DFlash, DSpine, EAGLE-4는 별도 파일입니다(`--drafter-file` 또는 대시보드의 **Draft with it**) |
 | 비전 | `mmproj` 프로젝터를 통한 이미지 입력(모델의 Hub 저장소에서 자동으로 가져옴) | Qwen3.5 / Qwen3.8 / Qwen4Exp / Inkling-2-Mini |
-| 모델 형식 | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; 포맷 2는 타깃 모델의 LoRA 어댑터인 V-LoRA를 병합 없이 실행 가능하며, DV 드래프터는 `--drafter dv` 지정 시에만 사용, [설계](../design/dv.md)) | 분할 GGUF 파일은 모두 같은 폴더에 둡니다. |
+| 모델 형식 | GGUF (`F32`, `F16`, `BF16`, `Q4_0–Q8_0`, `Q2_K–Q6_K`, `IQ1–IQ4`, `MXFP4`, `Q2_0`, GGML NVFP4); `.flyx` (BF16, NVFP4; 포맷 2는 타깃 모델의 LoRA 어댑터인 V-LoRA를 병합 없이 실행 가능하며, DV 드래프터는 빌드 시 `-DFLYX_ENABLE_DV=ON`, 실행 시 `--drafter dv` 또는 `all` 지정, [설계](../design/dv.md)) | 분할 GGUF 파일은 모두 같은 폴더에 둡니다. |
 | GPU | RTX 30 / 40 / 50 시리즈, L4, L40S, A100, H100 (`sm_80`–`sm_120`; Linux 릴리스는 `sm_100` 포함) | 프로세스당 단일 GPU (`CUDA_VISIBLE_DEVICES`); 드라이버 ≥ 580 |
 | 플랫폼 | Windows (네이티브 MSVC), Linux, WSL2 | Windows는 단일 `.exe` / ZIP / wheel; Linux는 tar.gz / `manylinux` wheel |
 

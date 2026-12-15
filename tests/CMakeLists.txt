@@ -375,13 +375,11 @@ flyx_register_test(span_overlap span_overlap_test)
 flyx_add_unit_test(flat_key_set_test backends/cuda/runtime/paged/flat_key_set_test.cpp)
 flyx_register_test(flat_key_set flat_key_set_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
-flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
-flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
-flyx_add_unit_test(dv_models_test models/dv_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp)
+target_compile_definitions(llama_models_test PRIVATE FLYX_ENABLE_DV=$<BOOL:${FLYX_ENABLE_DV}>)
 flyx_add_unit_test(layer_work_test models/layer_work_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
 flyx_add_unit_test(vision_test e2e/vision_test.cpp)
@@ -1088,7 +1086,7 @@ if(TARGET flyx-cuda)
   add_executable(cuda_op_test backends/cuda/op_test.cu backends/cuda/op_test_gemm.cu backends/cuda/op_test_blocks.cu
                  backends/cuda/op_test_attention.cu backends/cuda/op_test_gdn.cu backends/cuda/op_test_nvfp4.cu
                  backends/cuda/op_test_head.cu backends/cuda/op_test_sampling.cu backends/cuda/op_test_layers.cu
-                 backends/cuda/op_test_dv.cu backends/cuda/op_test_vision.cu
+                 backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
                  backends/cuda/op_test_prefill_shapes.cu
@@ -1105,6 +1103,9 @@ if(TARGET flyx-cuda)
     # As in backends/cuda: the CPU path's 8-bit dots' roundings as written.
     set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
                                 PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  endif()
+  if(FLYX_ENABLE_DV)
+    target_sources(cuda_op_test PRIVATE backends/cuda/op_test_dv.cu)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)
   target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls

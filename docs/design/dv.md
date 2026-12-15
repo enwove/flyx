@@ -8,6 +8,10 @@ into flyx's rounds, when its rounds run, the row limit, its numerics, how its to
 it is held to. DV runs on the CUDA backend; `cpu_ref` decodes a DV file as without it and says why. It drafts only
 when named (`--drafter dv`, or `all`).
 
+Build with `-DFLYX_ENABLE_DV=ON` to use DV. Default builds can still load a file containing DV and decode
+with the target. `--drafter all` skips DV in these builds and `--drafter dv` reports how to enable it.
+The [full test presets](../testing.md) enable DV automatically.
+
 ## What DV Computes
 
 Next to the target's rows a round runs the canvas: N slots (32 in the checkpoints on Hugging Face, `panmz/bifill-dv`,

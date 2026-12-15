@@ -26,6 +26,8 @@
       "inherits": "base-ninja",
       "cacheVariables": {
         "FLYX_STATIC_RUNTIME": "ON",
+        "FLYX_ENABLE_DV": "OFF",
+        "FLYX_TEST_DV": "OFF",
         "FLYX_CUDA_ARCHS": "80-real;89-real;90-real;100-real;120-real;120-virtual",
         "FLYX_CUDA_LINEINFO": "OFF",
         "FLYX_CUDA_COMPRESS": "size",
@@ -70,25 +72,25 @@
     {
       "name": "dev-full",
       "inherits": "dev",
-      "displayName": "dev's build tree with DV's tests registered too (test preset full)",
+      "displayName": "dev's build tree with DV and its tests enabled (test preset full)",
       "cacheVariables": { "FLYX_TEST_DV": "ON" }
     },
     {
       "name": "cpu-full",
       "inherits": "cpu",
-      "displayName": "cpu's build tree with DV's tests registered too (test preset cpu-full)",
+      "displayName": "cpu's build tree with DV and its tests enabled (test preset cpu-full)",
       "cacheVariables": { "FLYX_TEST_DV": "ON" }
     },
     {
       "name": "dev-windows-full",
       "inherits": "dev-windows",
-      "displayName": "dev-windows's build tree with DV's tests registered too (test preset full-windows)",
+      "displayName": "dev-windows's build tree with DV and its tests enabled (test preset full-windows)",
       "cacheVariables": { "FLYX_TEST_DV": "ON" }
     },
     {
       "name": "cpu-windows-full",
       "inherits": "cpu-windows",
-      "displayName": "cpu-windows's build tree with DV's tests registered too (test preset cpu-full-windows)",
+      "displayName": "cpu-windows's build tree with DV and its tests enabled (test preset cpu-full-windows)",
       "cacheVariables": { "FLYX_TEST_DV": "ON" }
     },
     {

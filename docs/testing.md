@@ -12,7 +12,7 @@ pip install -r tests/requirements.txt    # test fixtures & HF reference (pinned,
 ctest --preset quick                     # while editing: unit and tiny tests, the smoke tests (section 2)
 ctest --preset dev --output-on-failure   # GPU + CPU suite, every test but DV's
 ctest --preset cpu --output-on-failure   # CPU-only (no GPU required)
-cmake --preset dev-full && ctest --preset full --output-on-failure   # DV's tests too (the same build tree)
+cmake --preset dev-full && cmake --build --preset dev && ctest --preset full --output-on-failure   # DV's tests too (the same build tree)
 ```
 
 End-to-end verification (http request to the qwen model server):
@@ -78,12 +78,13 @@ and `PYTHONOPTIMIZE`): the presets clear them, and `flyx_finish_test_labels` uns
 for the ones a test sets itself (its `ENVIRONMENT`). The tests' own variables (`FLYX_OPS_SEED`,
 `FLYX_TEST_GPU_MAX_USED_MIB`) still pass.
 
-**DV's tests are opt-in.** DV is not in production, so its tests (`tests/dv.cmake`) and their fixtures (`make_tiny.py
---group dv`, test `make_dv_assets`) are registered only in a tree configured with `FLYX_TEST_DV=ON`: the configure
-presets `dev-full`, `cpu-full`, `dev-windows-full` and `cpu-windows-full` turn it on in the same build tree as `dev`,
-`cpu`, `dev-windows` and `cpu-windows` (a configure of seconds, nothing to compile: DV's code is built either way),
-and configuring with the plain preset again turns it off. The test presets `full` and `cpu-full` name those configure
-presets. In a tree without DV's tests, `dv_not_configured` stands in for them: skipped by plain `ctest`, not selected by
+**DV is opt-in.** Default and release builds omit the experimental drafter and its CUDA kernels.
+Use `-DFLYX_ENABLE_DV=ON` to enable the drafter without its test suite. `-DFLYX_TEST_DV=ON` enables DV and
+registers its tests (`tests/dv.cmake`) and fixtures (`make_tiny.py --group dv`). The configure presets
+`dev-full`, `cpu-full`, `dev-windows-full` and `cpu-windows-full` do this in the corresponding ordinary build tree. Rebuild after
+switching presets in either direction. Returning to the ordinary preset restores the value of `FLYX_ENABLE_DV`.
+
+In a tree without DV's tests, `dv_not_configured` stands in for them: skipped by plain `ctest`, not selected by
 `dev`, `gpu` or `cpu`, and failed by `full` (which sets `FLYX_TEST_REQUIRE_DV`), so that a full run cannot pass short.
 Six of DV's CUDA tests are known red in a tree on Linux (draft agreement under its floor, no token wrong; the reason is
 in `tests/dv.cmake`) and disabled there: they show as Not Run (Disabled), and `-DFLYX_TEST_DV_KNOWN_RED=ON` runs them.

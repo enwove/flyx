@@ -4213,6 +4213,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   if (s->dry) s->dry_host_bytes = size_add(s->dry_host_bytes, size_mul(FLYX_CHECKPOINTS, s->ckp_slot_bytes));
 }
 
+#if FLYX_ENABLE_DV
 // DV's canvas, what its pass leaves, the round's selector table and the canvas pass's rows (flyx_seq::DvRows), for
 // a canvas of v.slots slots: in s->alloc's memory, so seq_bytes counts them.
 void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
@@ -4265,6 +4266,7 @@ void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
   const size_t bytes = scratch_bytes(v.slots, k_max, n.q8, false);
   d.scratch = scratch_carve(s->alloc<unsigned char>(bytes), bytes, v.slots, k_max, n.q8, false);
 }
+#endif
 
 static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   const int k = m->cpu_execution ? m->cpu_execution->max_k() : 0;
@@ -4298,7 +4300,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
   const DFlashBlock* d = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const DSparkBlock* ds = m->dspark_block >= 0 ? &block<DSparkBlock>(m, m->dspark_block) : nullptr;
-  const DvBlock* dv = m->dv_block >= 0 ? &block<DvBlock>(m, m->dv_block) : nullptr;
+  const DvBlock* dv = FLYX_ENABLE_DV && m->dv_block >= 0 ? &block<DvBlock>(m, m->dv_block) : nullptr;
   s->m = m;
   s->max_ctx = max_ctx;
   // past the context: a round's rows, and EAGLE-4's tree nodes (P->position - 1 + node, eagle4_draft_tree)
@@ -4587,7 +4589,9 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->draft_margin = s->alloc<float>(FLYX_MAX_ROWS);
   s->stop_dev = s->alloc<flyx_stop_policy>(1);
   s->stop_state = s->alloc<DevStopState>(1);
+#if FLYX_ENABLE_DV
   if (dv) alloc_dv(m, *dv, s);
+#endif
   if (!s->dry) set_params(s, 0, 0, 0);  // the device arena is already zeroed on s->st; DV's canvas: none to follow
 }
 

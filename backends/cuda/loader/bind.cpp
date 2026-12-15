@@ -875,6 +875,7 @@ DFlashBlock dspine(WeightLoader& L, const flyx_model_desc& d, const flyx_dspine_
   return f;
 }
 
+#if FLYX_ENABLE_DV
 // A DV canvas layer: the target blocks it runs, its norms, its adapters (one rank, on every linear) uploaded in
 // bf16 with the a's that read one input stacked, carved from `carve`.
 DvLayer dv_layer(WeightLoader& L, const flyx_model_desc& d, const flyx_dv_layer_block& b, AdapterCarve& carve) {
@@ -978,6 +979,7 @@ DvBlock dv(WeightLoader& L, const flyx_model_desc& d, const flyx_dv_block& b, co
   expect(c.slots == b.slots && c.topk == b.topk && c.rank == b.sel_rank, "DV and its canvas differ in shape");
   return v;
 }
+#endif
 
 LoopWeights loop_weights(WeightLoader& L, int down, int gain, int forget, int hidden, int rank) {
   auto shaped = [&](int w, int N, int K) {
@@ -2353,6 +2355,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         put_block(m, i, std::move(e));
         break;
       }
+#if FLYX_ENABLE_DV
       case FLYX_BLOCK_DV: {
         const flyx_dv_block& x = b.dv;
         DvBlock v;
@@ -2390,6 +2393,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         put_block(m, i, std::move(l));
         break;
       }
+#endif
       // The vision encoder's blocks keep no state in a text session and no pass buffer past the multimodal staging
       // (prefill_rows_bytes); their weights are the estimate's vision bytes.  Unsized, every model loaded with its
       // projector lost the session and pass sizing: Qwen4-35B-A3B with MTP priced at the runtime floor, its session
@@ -2741,10 +2745,12 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       t.post_proj = L.lin_quant(g.post_proj, dq.mtp);
       return Block{std::move(t)};
     }
+#if FLYX_ENABLE_DV
     case FLYX_BLOCK_DV:
       return Block{dv(L, d, b.dv, sm)};
     case FLYX_BLOCK_DV_LAYER:
       return Block{dv_layer(L, d, b.dv_layer, carve)};
+#endif
     default:
       throw std::runtime_error("bind_single_block: unsupported block kind " + std::to_string(b.kind));
   }
@@ -2817,12 +2823,14 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       q(b.dspark_layer.k_ctx); q(b.dspark_layer.v_ctx);
       q(b.dspark_layer.gate); q(b.dspark_layer.up); q(b.dspark_layer.down);
       break;
+#if FLYX_ENABLE_DV
     case FLYX_BLOCK_DV:
       q(b.dv.mask_emb); q(b.dv.res_in); q(b.dv.res_out); q(b.dv.sel_a); q(b.dv.sel_h); q(b.dv.sel_b);
       break;
     case FLYX_BLOCK_DV_LAYER:
       for (int li = 0; li < FLYX_LINS; ++li) { q(b.dv_layer.lora[li].a); q(b.dv_layer.lora[li].b); }
       break;
+#endif
     default: break;
   }
 }
@@ -3418,6 +3426,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         fill_lin_w(g->centroids, gb.centroids);
         g->token_order = reinterpret_cast<int*>(const_cast<uint8_t*>(kShaped));
       }
+#if FLYX_ENABLE_DV
     } else if (auto* v = std::get_if<DvBlock>(&blk)) {
       v->norm = fill_norm(b.dv.norm);
       v->mask_emb = sent_b;
@@ -3433,6 +3442,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       for (Lin* x : {&vl->a_qkv, &vl->a_o, &vl->a_gu, &vl->a_down, &vl->b_q, &vl->b_k, &vl->b_v, &vl->b_o, &vl->b_gate,
                      &vl->b_up, &vl->b_down})
         *x = Lin{sent_b};
+#endif
     }
   }
 
@@ -3607,8 +3617,10 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         put_block(m, i, std::move(e));
         break;
       }
+#if FLYX_ENABLE_DV
       case FLYX_BLOCK_DV: put_block(m, i, dv(L, sd, b.dv, sk.sm)); break;
       case FLYX_BLOCK_DV_LAYER: put_block(m, i, dv_layer(L, sd, b.dv_layer, *carve_sp)); break;
+#endif
       default:
         // Any remaining non-paged block (e.g. non-paged ATTN/MLP/HC of an unpaged MTP) bound directly.
         m->blocks[size_t(i)] = bind_single_block(L, sd, i, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(i)] != 0,
@@ -3698,12 +3710,14 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         case FLYX_BLOCK_KV_SHARED_MTP:
           mark_w(b.kv_shared_mtp.token_order);
           break;
+#if FLYX_ENABLE_DV
         case FLYX_BLOCK_DV:
           mark_w(b.dv.norm.w); mark_w(b.dv.mask_emb); mark_w(b.dv.sel_alpha);
           break;
         case FLYX_BLOCK_DV_LAYER:
           mark_w(b.dv_layer.norm.w); mark_w(b.dv_layer.post_norm.w);
           break;
+#endif
         default: break;
       }
     }
@@ -4120,6 +4134,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
       for (const flyx_norm& n : {e.in_norm, e.hidden_norm, e.post_norm, e.norm}) mark_norm(is_drafter, n);
       for (int w : {e.fc, e.q, e.k, e.v, e.o, e.gate, e.up, e.down}) mark_linear(w, q.eagle4);
       for (int w : {e.head, e.cand_down, e.cand_up}) mark(is_drafter, w);
+#if FLYX_ENABLE_DV
     } else if (b.kind == FLYX_BLOCK_DV) {
       mark_norm(is_dv_w, b.dv.norm);
       for (int w : {b.dv.mask_emb, b.dv.res_in, b.dv.res_out, b.dv.sel_a, b.dv.sel_h, b.dv.sel_b, b.dv.sel_alpha})
@@ -4137,6 +4152,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
     } else if (b.kind == FLYX_BLOCK_DV_LAYER) {
       mark_norm(is_dv_w, b.dv_layer.norm), mark_norm(is_dv_w, b.dv_layer.post_norm);
       for (int l = 0; l < FLYX_LINS; ++l) mark(is_dv_w, b.dv_layer.lora[l].a), mark(is_dv_w, b.dv_layer.lora[l].b);
+#endif
     }
   }
 
@@ -4554,6 +4570,7 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
   return 0;
 }
 
+#if FLYX_ENABLE_DV
 void make_dv_tables(flyx_bmodel* m, int i) {
   DvBlock& v = block<DvBlock>(m, i);
   if (v.sel_ta || v.sel_tables_paged) return;
@@ -4637,6 +4654,7 @@ bool build_dv_tables_into(flyx_bmodel* m, int i, float* dst_ta, float* dst_tb, b
   CK(cudaDeviceSynchronize());
   return true;
 }
+#endif
 
 void forget_f32_copies() {
   std::lock_guard<std::mutex> lock(g_f32_copies_mu);

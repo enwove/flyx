@@ -4,10 +4,12 @@ project(flyx VERSION 0.3.1 LANGUAGES C CXX)
 
 option(FLYX_CUDA "Build the CUDA backend (needs CUDA 13)" ON)
 option(FLYX_TESTS "Build tests" ON)
-# DV is not in production: its tests and their assets (tests/dv.cmake, make_tiny.py --group dv) only when asked for
-# (the *-full configure presets); its code is built either way.  In a tree on Linux six of DV's CUDA tests are known red
-# (tests/dv.cmake) and disabled unless FLYX_TEST_DV_KNOWN_RED.
-option(FLYX_TEST_DV "Register DV's tests and make their assets" OFF)
+option(FLYX_ENABLE_DV "Build the experimental DV drafter and CUDA kernels" OFF)
+option(FLYX_TEST_DV "Build DV and register its tests and assets" OFF)
+if(FLYX_TEST_DV)
+  # A full preset enables DV for this configure only. Switching back restores the user's build option.
+  set(FLYX_ENABLE_DV ON)
+endif()
 option(FLYX_TEST_DV_KNOWN_RED "Run DV's tests known to fail in a tree on Linux (tests/dv.cmake)" OFF)
 option(FLYX_COMPILER_CACHE "Compile through sccache or ccache when one is installed" ON)
 
@@ -250,7 +252,7 @@ endif()
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
-add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.cpp
+add_library(flyx_models OBJECT models/model.cpp models/layer_work.cpp
             models/common/model_tree_builder.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
@@ -264,6 +266,10 @@ add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp
             models/formats/harmony.cpp
             models/formats/gemma4.cpp)
+target_compile_definitions(flyx_models PRIVATE FLYX_ENABLE_DV=$<BOOL:${FLYX_ENABLE_DV}>)
+if(FLYX_ENABLE_DV)
+  target_sources(flyx_models PRIVATE models/dv.cpp)
+endif()
 target_include_directories(flyx_models PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_sources(flyx_core PRIVATE $<TARGET_OBJECTS:flyx_models>)

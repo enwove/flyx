@@ -51,9 +51,7 @@ jobs:
           sudo apt-get update && sudo apt-get install -y ninja-build ccache
           echo "CCACHE_DIR=$HOME/.cache/ccache" >> "$GITHUB_ENV"
 
-      # cpu-full compiles what cpu does (FLYX_TEST_DV registers tests, it builds nothing more): ci.yml's cpu job's
-      # caches serve as well (restore-keys), under a name of its own so that the two jobs of one commit do not race to
-      # save one key.
+      # Reuse cpu's cache for shared sources. Separate keys keep the two jobs from racing to save one key.
       - name: Restore compiler cache
         id: ccache
         uses: actions/cache/restore@v4

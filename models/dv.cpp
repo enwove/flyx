@@ -31,11 +31,6 @@ long pool_size(int depths, int ranks) {
 
 }  // namespace
 
-bool in_file(const ModelFile& file) {
-  const json& h = file.header();
-  return h.is_object() && h.contains("dv") && h.at("dv").is_object();
-}
-
 int describe(Tables& T, const ModelFile& file, const Target& t) {
   const json& j = file.header().at("dv");
   const json& tree = j.at("tree");

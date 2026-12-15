@@ -9,8 +9,8 @@
 #
 # CPU-only build (the float64 reference backend), then the tests of the preset named, cpu or cpu-full (the arguments
 # after it go to ctest): the reference against transformers, the tokenizer, the golden tests on cpu_ref, the
-# layering and numerics checks.  cpu-full is cpu's build tree configured with DV's tests registered, so the two share
-# one build.  Output in logs/ci/: the log (<preset>.log) and ctest's JUnit report (ctest.xml).
+# layering and numerics checks.  cpu-full enables DV and its tests in cpu's build tree.
+#  Output in logs/ci/: the log (<preset>.log) and ctest's JUnit report (ctest.xml).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 PRESET=${1:-cpu}

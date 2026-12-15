@@ -11,9 +11,6 @@
 
 namespace flyx::models::dv {
 
-// The file has a DV drafter.
-bool in_file(const ModelFile& file);
-
 // The target the canvas runs: its sizes and its blocks (per layer an attention block and an MLP block, in order).
 struct Target {
   int hidden = 0, vocab = 0, n_heads = 0, n_kv = 0, head_dim = 0, inter = 0;

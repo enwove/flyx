@@ -763,6 +763,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   const LoadTimes lt = L.times();
   L.finish();
 
+#if FLYX_ENABLE_DV
   if (m->dv_block >= 0) {
     // Precompute DV selector token tables (sel_ta, sel_tb) directly into DV header drafter_weights tail so they move
     // with the drafter slab instead of allocating fixed VRAM.
@@ -801,6 +802,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       }
     }
   }
+#endif
 
   auto head_weight_gpu_ok = [&](int hid) -> bool {
     if (auto tit = tied_head_to_embed.find(hid); tit != tied_head_to_embed.end()) {

@@ -162,7 +162,8 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   const bool qwen3 = file.arch() == "qwen3", qk_norm = qwen3;  // Qwen3 normalises each head's q and k
   const char* family = qwen3 ? "Qwen3" : "Llama";
   // DV: in a Llama .flyx file of its own (python/convert --dv).
-  const bool has_dv = dv::in_file(file);
+  const auto& header = file.header();
+  const bool has_dv = header.contains("dv") && header.at("dv").is_object();
   if (has_dv && (qwen3 || GgufMeta::is(file))) return *err = "a DV drafter in a file that is not a Llama .flyx", false;
   // MiniCPM5-1B's next tokens move visibly with an FP8 cache (KL 0.0064, top-1 97.2%): binary16 unless
   // the caller asks for FP8.
@@ -260,6 +261,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
     }
   }
   for (Drafter kind : drafters) {
+#if FLYX_ENABLE_DV
     if (kind == Drafter::kDv) {
       dv::Target t;
       t.hidden = H;
@@ -277,11 +279,12 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
       }
       dv_block_ = dv::describe(T, file, t);
       add_drafter(Drafter::kDv, dv_block_, {T.at(dv_block_).dv.tree_width, false});
-    } else {
-      DrafterReach reach;
-      const int blk = drafters_reg_.attach(kind, file, T, target, /*mtp=*/nullptr, &reach);
-      add_drafter(kind, blk, reach);
+      continue;
     }
+#endif
+    DrafterReach reach;
+    const int blk = drafters_reg_.attach(kind, file, T, target, /*mtp=*/nullptr, &reach);
+    add_drafter(kind, blk, reach);
   }
   finish(H, V);
   // A Llama layer is attention + MLP: anything else is a bad file, refused
@@ -330,6 +333,7 @@ std::vector<flyx_node> Llama::prefill_program() const {
 // Plain decoding, a round of given drafts, a block drafter's round, or DV's round or warm-up (width 0; models/dv.h).
 // Only DV's rounds run its canvas: a round of another kind leaves it behind, and DV's next round starts it over.
 std::vector<flyx_node> Llama::round_program(int width, int d, bool given) const {
+#if FLYX_ENABLE_DV
   if (!given && d >= 0 && drafters_.at(size_t(d)).kind == Drafter::kDv) {
     std::vector<flyx_node> verify;
     verify.push_back({FLYX_NODE_RUN, embed_, 0, 0});
@@ -337,6 +341,7 @@ std::vector<flyx_node> Llama::round_program(int width, int d, bool given) const 
     verify.push_back({FLYX_NODE_RUN, head_, 0, 0});
     return dv::round_program(drafters_.at(size_t(d)).block, width, verify);
   }
+#endif
   std::vector<flyx_node> p;
   if (width > 0)
     p.push_back(given ? flyx_node{FLYX_NODE_GIVEN, -1, width, 0}

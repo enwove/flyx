@@ -223,6 +223,7 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
       mtp = true;
       break;
     case interfaces::DrafterMode::kDv:
+      if (!FLYX_ENABLE_DV) return *err = "DV is disabled in this build (configure with -DFLYX_ENABLE_DV=ON)", false;
       if (!has.dv) return *err = "the model file has no DV drafter", false;
       dv = true;
       break;
@@ -230,7 +231,7 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
       mtp = has.mtp;
       block = has_block;
       dspark_gguf = has.dspark_gguf;
-      dv = has.dv;
+      dv = FLYX_ENABLE_DV && has.dv;
       break;
     case interfaces::DrafterMode::kAuto: {
       // Every drafter given in a file of its own; of the model file's own, the MTP layer if it has one, else its block

@@ -4159,6 +4159,7 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
                ps.round ? kPosStart : kPosPosition, ps.round, kv.k16(), kv.v16(), kv.layer_stride, st, kv.ring);
 }
 
+#if FLYX_ENABLE_DV
 // The selector's table over the slots the tree reaches (slots - 1 at most: the last slot never has candidates after
 // a slide), then the tree.  A canvas that follows another round drafts DV's first tree; the test's oracle a chain.
 void dv_draft(flyx_seq* s, const DvBlock& v, int width, const Launch& L) {
@@ -4332,6 +4333,7 @@ void dv_context_unless_noop(const Pass& ps, const DvBlock& v) {
   }
   CK(cudaStreamEndCapture(s->dv.body, &captured));
 }
+#endif
 
 void compact_path(const Pass& ps) {
   const RowView& rv = ps.v;

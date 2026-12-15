@@ -1,9 +1,12 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-# DV's tests (a drafter that drafts alone; not in production), included by tests/CMakeLists.txt with FLYX_TEST_DV alone
-# (the *-full configure presets: the same build tree, DV's code is built either way).  Every test here is labelled dv,
+# FLYX_TEST_DV enables the drafter and these tests. Every test here is labelled dv,
 # and only the tests here: flyx_finish_test_labels refuses a test named as DV's, or needing DV's assets, anywhere else.
 # DV's assets are make_tiny.py's group dv (make_dv_assets, fixture dv_assets), made from the others (assets).
 get_property(flyx_before_dv DIRECTORY PROPERTY TESTS)
+
+flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
+flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
+flyx_add_unit_test(dv_models_test models/dv_test.cpp)
 
 add_test(NAME make_dv_assets
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_tiny.py ${ASSETS} --group dv)

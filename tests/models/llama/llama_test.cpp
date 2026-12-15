@@ -182,6 +182,22 @@ int main(int argc, char** argv) {
     }
     check(none, "tiny_llama.flyx: no adapters (rank 0, as its blocks are built zeroed)");
   }
+#if !FLYX_ENABLE_DV
+  {
+    // A disabled drafter must not require any of its configuration or weights.
+    const auto why = with_header(dir + "/tiny_llama.flyx", changed, [](json& h) { h["dv"] = json::object(); });
+    ModelFile embedded;
+    if (!why.empty() || !embedded.open(changed, &error)) {
+      check(false, "embedded DV: " + (why.empty() ? error : why));
+    } else {
+      const auto all = open(embedded, "all", &error);
+      check(all && all->drafters() == 0 && all->file_drafts_trees() && all->desc().n_blocks == plain->desc().n_blocks,
+            "all skips disabled DV and keeps the file's exact reads");
+      check(!open(embedded, "dv", &error) && error.find("FLYX_ENABLE_DV=ON") != std::string::npos,
+            "explicit DV explains how to enable it");
+    }
+  }
+#endif
   if (with_dv) {
     const auto dv = open(fd, "dv", &error);
     const auto dv_none = open(fd, "none", &error);

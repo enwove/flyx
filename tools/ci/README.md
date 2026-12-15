@@ -13,9 +13,8 @@ test of it. The GPU suite runs on a maintainer's machine (`tools/ci/gpu.sh`, bel
 
 A pull request's `cpu-dv` and `cuda-compile` checks appear only when it touches their paths. A change to code DV
 shares with the rest (the round graphs, the kernels) runs no DV test on its pull request: gate 3 asks for DV's
-tests only when DV's own files change, and the nightly `cpu-full` is where DV breaking shows. When DV's code gets a
-build switch of its own (off in the release package), the nightly `cuda-compile` turns it on (a TODO in
-`tools/ci/cuda-compile.sh` and `nightly.yml`).
+tests only when DV's own files change, and the nightly `cpu-full` is where DV breaking shows. The nightly
+`cuda-compile` uses `dev-full` to compile the DV kernels too.
 
 ## Scripts
 
@@ -33,10 +32,10 @@ another architecture's `#if`: only the release package's build (`80`, `89`, `90`
 ## Caches
 
 The hosted workflows compile through ccache (`CMakeLists.txt` picks it up when installed, `nvcc`'s compiles too)
-and keep its directory per commit: `ccache-<os>-<commit>` for the CPU jobs (the `cpu` and `cpu-full` builds are the
-same compiles), `ccache-cuda-<os>-<commit>` for the CUDA one. A run restores the newest cache saved under its prefix
-(its pull request's last push, else `main`'s last run: the nightly's for the CUDA build) and compiles only what
-changed. The CUDA job has ccache tell compilers apart by their bytes (`CCACHE_COMPILERCHECK=content`): by default
+and keep its directory per commit: `ccache-<os>-<commit>` for the CPU jobs, `ccache-cuda-<os>-<commit>` for the CUDA one.
+A run restores the newest cache saved under its prefix (its pull request's last push, else `main`'s last run:
+the nightly's for the CUDA build) and compiles only what changed. The CUDA job has ccache tell
+compilers apart by their bytes (`CCACHE_COMPILERCHECK=content`): by default
 it goes by a compiler file's time, and pip installs `nvcc` anew on every run. A run on `main` is never cancelled
 once it has started; a pull request's newer push cancels its older run.
 

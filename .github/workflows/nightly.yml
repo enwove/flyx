@@ -22,8 +22,7 @@ jobs:
     with:
       all: true
 
-  # TODO(FLYX_ENABLE_DV): once DV's code has a build switch of its own (off in the release package), dev-full turns it
-  # on (tools/ci/cuda-compile.sh), so that DV's kernels, left out of pull requests' builds, still compile every night.
+  # dev-full also compiles the DV kernels omitted from pull request builds.
   cuda-compile:
     uses: ./.github/workflows/cuda-compile.yml
     with:

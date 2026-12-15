@@ -26,8 +26,6 @@ exec > >(tee logs/ci/cuda-compile.log) 2>&1
 echo "== flyx CI, cuda-compile ($PRESET), $(git rev-parse --short HEAD), $(date -u +%Y-%m-%dT%H:%MZ)"
 "$NVCC" --version | tail -n 2
 SECONDS=0
-# TODO(FLYX_ENABLE_DV): when DV's code gets a build switch of its own (off in the release package), dev-full turns it
-# on here, so that the nightly compile keeps building DV's kernels that pull requests no longer do.
 cmake --preset "$PRESET" -B "$BUILD" -DFLYX_CUDA_ARCHS="${FLYX_CUDA_ARCHS:-120-real}" -DCMAKE_CUDA_COMPILER="$NVCC"
 echo "== cuda-compile: configure ${SECONDS}s"
 SECONDS=0

@@ -215,7 +215,9 @@ void run_shard_blocks() {
   test_grouped_conv();
   test_select();
   test_stop_decide();
+#if FLYX_ENABLE_DV
   test_dv();
+#endif
   test_dspine();
   test_sample();
   test_penalize();

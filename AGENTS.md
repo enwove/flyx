@@ -35,9 +35,11 @@ cmake --build --preset dev && ctest --preset dev --output-on-failure    # every 
 ```
 
 While editing, `ctest --preset quick` runs the unit and tiny tests and the smoke tests (on a CUDA build the GPU's
-too) in a minute or two. A change to DV's code (gate 3) also needs `cmake --preset dev-full && ctest --preset full`:
-the same build tree with DV's tests registered (`dv_not_configured` fails a full run in a tree configured without
-them); `cmake --preset dev` takes them out again. `docs/testing.md` lists the tiers, labels and presets.
+too) in a minute or two. For a change to DV's code (gate 3), also run
+`cmake --preset dev-full && cmake --build --preset dev && ctest --preset full`. This enables DV and registers its
+tests in the same build tree. `dv_not_configured` fails a full run in a tree configured without them. Reconfigure
+with `cmake --preset dev` and rebuild to return to the ordinary build. `docs/testing.md` lists the tiers, labels
+and presets.
 
 Individual static checks (also run by `ctest`):
 
