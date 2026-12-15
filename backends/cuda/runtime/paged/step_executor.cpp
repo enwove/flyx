@@ -722,6 +722,18 @@ void StepExecutor::queue_pull_clears(size_t slot, const std::vector<StepPiece>& 
   }
 }
 
+void StepExecutor::prune_arena_releases() {
+  while (!arena_release_log_.empty()) {
+    const size_t step = arena_release_log_.front().step_idx;
+    if (step < compute_done_step_.size()) {
+      const cudaError_t status = cudaEventQuery(compute_done_step_[step]);
+      if (status == cudaErrorNotReady) break;
+      CK(status);
+    }
+    arena_release_log_.pop_front();
+  }
+}
+
 void StepExecutor::commit_pending_pull_clears(size_t slot) {
   bool has_stage = false;
   for (const auto& e : stage_live_) {
@@ -1107,21 +1119,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     // Overlap-aware GPU WAR fence: prune completed GPU steps from arena_release_log_, then order copy_stream_
     // after the highest still-in-flight step whose released arena interval overlaps this pull's destination
     // (zero host stall; safe even when CPU submission runs arbitrarily many steps ahead of compute_stream_).
-    while (!arena_release_log_.empty()) {
-      const size_t st_idx = arena_release_log_.front().step_idx;
-      if (st_idx >= compute_done_step_.size()) {
-        arena_release_log_.pop_front();
-        continue;
-      }
-      const cudaError_t q = cudaEventQuery(compute_done_step_[st_idx]);
-      if (q == cudaSuccess) {
-        arena_release_log_.pop_front();
-      } else if (q == cudaErrorNotReady) {
-        break;
-      } else {
-        CK(q);
-      }
-    }
+    prune_arena_releases();
     bool any_overlap = false;
     size_t max_overlap_step = 0;
     for (const auto& rel : arena_release_log_) {
@@ -2005,21 +2003,7 @@ void StepExecutor::end_step(size_t step_index) {
       } else if (has_arena_release) {
         // Prune already-completed GPU steps and record every released arena interval tagged with step_index so any
         // future overlapping H2D pull waits on compute_done_step_[step_index] even across deep CPU lookahead.
-        while (!arena_release_log_.empty()) {
-          const size_t st_idx = arena_release_log_.front().step_idx;
-          if (st_idx >= compute_done_step_.size()) {
-            arena_release_log_.pop_front();
-            continue;
-          }
-          const cudaError_t q = cudaEventQuery(compute_done_step_[st_idx]);
-          if (q == cudaSuccess) {
-            arena_release_log_.pop_front();
-          } else if (q == cudaErrorNotReady) {
-            break;
-          } else {
-            CK(q);
-          }
-        }
+        prune_arena_releases();
         for (const auto& p : step.release) {
           if (p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
             arena_release_log_.push_back({step_index, p.arena_offset, p.arena_offset + p.bytes});
@@ -2381,6 +2365,29 @@ void StepExecutor::finish_pass(bool return_to_decode) {
     table_.unmap_device(lists_->workspace_object, &stats_.vmm);
   }
 
+  reset_pass_state();
+
+  if (unconsumed_stage_count > 0) {
+    throw std::logic_error("paged StepExecutor::finish_pass: " + std::to_string(unconsumed_stage_count) +
+                           " staged piece(s) were never consumed by a pull; first: " + unconsumed_stage_desc);
+  }
+  if (!leftover.empty()) {
+    const PassAcquisition& first = leftover.front();
+    const auto& rec = table_.get(first.piece.object);
+    throw std::logic_error("paged StepExecutor::finish_pass: " + std::to_string(leftover.size()) +
+                           " pass acquisition(s) (" + std::to_string(leftover_bytes) +
+                           " B) were never released by the step lists; first: '" + rec.name + "' [" +
+                           std::to_string(first.piece.offset) + ", " +
+                           std::to_string(first.piece.offset + first.piece.bytes) + ") acquired at step " +
+                           std::to_string(first.step) + " for step " + std::to_string(first.target_step) +
+                           "; the walk must release every pulled/allocated range");
+  }
+  if (return_to_decode && !promoted.empty() && evict_bridge_) {
+    evict_bridge_->record_promoted_slots(promoted);
+  }
+}
+
+void StepExecutor::reset_pass_state() noexcept {
   std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
   std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
   wb_inflight_bytes_ = 0;
@@ -2402,25 +2409,6 @@ void StepExecutor::finish_pass(bool return_to_decode) {
   next_step_ = 0;
   current_step_ = 0;
   state_ = PassState::Idle;
-
-  if (unconsumed_stage_count > 0) {
-    throw std::logic_error("paged StepExecutor::finish_pass: " + std::to_string(unconsumed_stage_count) +
-                           " staged piece(s) were never consumed by a pull; first: " + unconsumed_stage_desc);
-  }
-  if (!leftover.empty()) {
-    const PassAcquisition& first = leftover.front();
-    const auto& rec = table_.get(first.piece.object);
-    throw std::logic_error("paged StepExecutor::finish_pass: " + std::to_string(leftover.size()) +
-                           " pass acquisition(s) (" + std::to_string(leftover_bytes) +
-                           " B) were never released by the step lists; first: '" + rec.name + "' [" +
-                           std::to_string(first.piece.offset) + ", " +
-                           std::to_string(first.piece.offset + first.piece.bytes) + ") acquired at step " +
-                           std::to_string(first.step) + " for step " + std::to_string(first.target_step) +
-                           "; the walk must release every pulled/allocated range");
-  }
-  if (return_to_decode && !promoted.empty() && evict_bridge_) {
-    evict_bridge_->record_promoted_slots(promoted);
-  }
 }
 
 void StepExecutor::abort_pass() noexcept {
@@ -2448,33 +2436,13 @@ void StepExecutor::abort_pass() noexcept {
   // Unlike finish_pass this stays silent (M-2): an abort is already an error path.
   release_pass_acquisitions();
   pass_promoted_.clear();
-  tracking_step_ = -1;
   if (lists_ && lists_->workspace_object >= 0) {
     try {
       table_.unmap_device(lists_->workspace_object, nullptr);
     } catch (...) {
     }
   }
-  std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
-  std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
-  wb_inflight_bytes_ = 0;
-  for (auto& pending : pending_wb_) pending.clear();
-  for (auto& pending : pending_pull_clears_) pending.clear();
-  arena_release_log_.clear();
-  next_pull_pending_ = false;
-  timed_h2d_.clear();
-  timed_d2h_.clear();
-  timed_comp_.clear();
-  trace_wait_start_.clear();
-  trace_wait_end_.clear();
-  trace_steps_.clear();
-  trace_enabled_ = false;
-  lists_ = nullptr;
-  compute_stream_ = nullptr;
-  time_events_ = false;
-  next_step_ = 0;
-  current_step_ = 0;
-  state_ = PassState::Idle;
+  reset_pass_state();
 }
 
 }  // namespace flyx::cuda::paged

@@ -266,6 +266,8 @@ class StepExecutor {
   bool dirty_covered_by_pending(int object, size_t offset, size_t bytes) const;
   // Pull dirtiness clears queued per ring slot, applied once that slot's event has completed (M-5).
   void queue_pull_clears(size_t slot, const std::vector<StepPiece>& pieces);
+  void prune_arena_releases();
+  void reset_pass_state() noexcept;
   void commit_pending_pull_clears(size_t slot);
   void reclaim_completed_pulls();
   void commit_all_pull_clears();  // after the copy stream has drained
