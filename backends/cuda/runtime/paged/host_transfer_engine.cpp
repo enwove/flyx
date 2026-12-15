@@ -308,11 +308,22 @@ void HostTransferEngine::release_pass_stage_ring() noexcept {
   if (freed > 0) account_pinned(-int64_t(freed));
 }
 
-void HostTransferEngine::ensure_wc_ring() {
-  std::lock_guard<std::mutex> lk(wc_ring_mu_);
+void HostTransferEngine::ensure_wc_ring_locked() {
   for (int s = 0; s < kWcRingSlots; ++s) {
     if (!wc_buf_[s]) {
-      CK(cudaHostAlloc(reinterpret_cast<void**>(&wc_buf_[s]), kWcRingChunkBytes, wc_alloc_flags()));
+      cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&wc_buf_[s]), kWcRingChunkBytes, wc_alloc_flags());
+      if (err == cudaErrorMemoryAllocation && wc_alloc_flags() != cudaHostAllocDefault) {
+        (void)cudaGetLastError();
+        err = cudaHostAlloc(reinterpret_cast<void**>(&wc_buf_[s]), kWcRingChunkBytes, cudaHostAllocDefault);
+      }
+      if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (err == cudaErrorMemoryAllocation) {
+          throw OutOfHostMemory("HostTransferEngine::ensure_wc_ring: cudaHostAlloc(" +
+                                std::to_string(kWcRingChunkBytes) + "): out of memory");
+        }
+        CK(err);
+      }
       wc_ring_alloc_bytes_ += kWcRingChunkBytes;
       account_pinned(int64_t(kWcRingChunkBytes));
     }
@@ -320,6 +331,11 @@ void HostTransferEngine::ensure_wc_ring() {
       CK(cudaEventCreateWithFlags(&wc_done_[s], cudaEventDisableTiming));
     }
   }
+}
+
+void HostTransferEngine::ensure_wc_ring() {
+  std::lock_guard<std::mutex> lk(wc_ring_mu_);
+  ensure_wc_ring_locked();
 }
 
 void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes,
@@ -330,16 +346,7 @@ void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host
     throw std::logic_error("HostTransferEngine::copy_pageable_h2d: null device or host pointer");
   }
   std::lock_guard<std::mutex> lk(wc_ring_mu_);
-  for (int s = 0; s < kWcRingSlots; ++s) {
-    if (!wc_buf_[s]) {
-      CK(cudaHostAlloc(reinterpret_cast<void**>(&wc_buf_[s]), kWcRingChunkBytes, wc_alloc_flags()));
-      wc_ring_alloc_bytes_ += kWcRingChunkBytes;
-      account_pinned(int64_t(kWcRingChunkBytes));
-    }
-    if (!wc_done_[s]) {
-      CK(cudaEventCreateWithFlags(&wc_done_[s], cudaEventDisableTiming));
-    }
-  }
+  ensure_wc_ring_locked();
   size_t off = 0;
   while (off < bytes) {
     if (before_chunk && !before_chunk()) return;
@@ -420,14 +427,21 @@ uint8_t* HostTransferEngine::acquire_h2d_wc_bounce(size_t want_bytes, size_t* ou
     }
     if (on_oom_trim) on_oom_trim();
     size_t try_bytes = target;
+    const unsigned int flags = wc_alloc_flags();
     cudaError_t err = cudaErrorMemoryAllocation;
     while (try_bytes >= g) {
-      err = cudaHostAlloc(reinterpret_cast<void**>(&h2d_wc_bounce_), try_bytes, wc_alloc_flags());
+      err = cudaHostAlloc(reinterpret_cast<void**>(&h2d_wc_bounce_), try_bytes, flags);
+      if (err == cudaErrorMemoryAllocation && flags != cudaHostAllocDefault) {
+        (void)cudaGetLastError();
+        h2d_wc_bounce_ = nullptr;
+        err = cudaHostAlloc(reinterpret_cast<void**>(&h2d_wc_bounce_), try_bytes, cudaHostAllocDefault);
+      }
       if (err == cudaSuccess) {
         h2d_wc_bounce_bytes_ = try_bytes;
         account_pinned(int64_t(try_bytes));
         break;
       }
+      (void)cudaGetLastError();
       h2d_wc_bounce_ = nullptr;
       if (try_bytes == g) break;
       try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));
@@ -458,6 +472,7 @@ uint8_t* HostTransferEngine::acquire_d2h_cached_bounce(size_t want_bytes, size_t
       d2h_cached_bounce_bytes_ = try_bytes;
       account_pinned(int64_t(try_bytes));
     } else {
+      (void)cudaGetLastError();
       d2h_cached_bounce_ = nullptr;
       if (on_oom_trim) on_oom_trim();
       while (try_bytes >= g) {
@@ -467,6 +482,7 @@ uint8_t* HostTransferEngine::acquire_d2h_cached_bounce(size_t want_bytes, size_t
           account_pinned(int64_t(try_bytes));
           break;
         }
+        (void)cudaGetLastError();
         d2h_cached_bounce_ = nullptr;
         if (try_bytes == g) break;
         try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));

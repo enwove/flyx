@@ -173,6 +173,7 @@ class HostTransferEngine {
   unsigned int wc_alloc_flags() const noexcept {
     return use_write_combined_ ? cudaHostAllocWriteCombined : cudaHostAllocDefault;
   }
+  void ensure_wc_ring_locked();
   void account_pinned(int64_t delta) noexcept;
   void worker_loop();
   void d2h_ring_worker_loop();

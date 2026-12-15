@@ -124,24 +124,102 @@ void PagedRuntime::trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* s
   host_pool_.trim(keep_idle_bytes, stats);
 }
 
-void PagedRuntime::reclaim_transient_pinned_memory() noexcept {
+void PagedRuntime::note_pinned_oom(size_t reserve_margin) noexcept {
+  // Only tighten the live OS ceiling when the refusal came from the OS/driver rather than a synthetic PagePool cap.
+  const size_t gran = std::max<size_t>(host_pool_.granule(), size_t(1));
+  const size_t pool_created = host_pool_.created_bytes();
+  const size_t pool_cap = host_pool_.cap_bytes();
+  if (pool_cap < std::numeric_limits<size_t>::max() && pool_created + gran > pool_cap) return;
+  const size_t cur_total = pool_created + transfer_engine_.total_accounted_pinned_bytes();
+  const size_t safe = cur_total > reserve_margin ? ((cur_total - reserve_margin) / gran) * gran : 0;
+  if (safe > 0 && safe < observed_pinned_ceiling_) observed_pinned_ceiling_ = safe;
+}
+
+void PagedRuntime::reclaim_transient_pinned_memory(bool release_stage_ring) noexcept {
   try {
     drain_evictions();
   } catch (...) {
   }
+  if (d2h_stream_) (void)cudaStreamSynchronize(d2h_stream_);
+  if (h2d_stream_) (void)cudaStreamSynchronize(h2d_stream_);
+  (void)cudaGetLastError();
   try {
     table_.free_transient_host_spans();
   } catch (...) {
   }
-  try {
-    executor_.release_stage_ring();
-  } catch (...) {
+  if (release_stage_ring) {
+    try {
+      executor_.release_stage_ring();
+    } catch (...) {
+    }
   }
   transfer_engine_.release_transient_bounces();
   transfer_engine_.release_wc_ring();
   transfer_engine_.release_d2h_ring();
   transfer_engine_.release_wb_bounce();
   trim_host_pool_reclaiming(0);
+}
+
+void PagedRuntime::reclaim_emergency_pinned_memory(size_t target_free_bytes, bool release_stage_ring) noexcept {
+  (void)cudaGetLastError();
+  note_pinned_oom();
+  reclaim_transient_pinned_memory(release_stage_ring);
+  // Measure physical reduction from host_pool_ AFTER releasing transient rings/bounces (a just-allocated
+  // stage_ring from the failing publish should not satisfy the emergency weight-demotion target).
+  const size_t pool_after_transient = host_pool_.created_bytes();
+  auto freed_from_pool = [&]() noexcept -> size_t {
+    const size_t now = host_pool_.created_bytes();
+    return pool_after_transient > now ? (pool_after_transient - now) : 0;
+  };
+  if (target_free_bytes == 0 || pool_after_transient == 0) return;
+
+  // Sort pinned weight candidates by host_ptr() so adjacent objects in the same HostSpanPool slab are demoted
+  // together and collapse into whole freed 2 MiB VMM granules.
+  std::vector<int> cands;
+  cands.reserve(table_.size());
+  for (size_t i = 0; i < table_.size(); ++i) {
+    const int tid = int(i);
+    if (has_pending_eviction_for_object(tid)) continue;
+    const auto& rec = table_.get(tid);
+    if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
+    if (rec.logical_bytes == 0 || !rec.host_range_valid(0, rec.logical_bytes)) continue;
+    cands.push_back(tid);
+  }
+  std::sort(cands.begin(), cands.end(), [this](int a, int b) {
+    const auto& ra = table_.get(a);
+    const auto& rb = table_.get(b);
+    // Demote expert_group slabs before dense/embed/head weights so large host_read embeddings stay pinned.
+    const int pa_pri = (ra.kind == ObjectClass::expert_group) ? 0 : (ra.kind == ObjectClass::embed_weights ? 2 : 1);
+    const int pb_pri = (rb.kind == ObjectClass::expert_group) ? 0 : (rb.kind == ObjectClass::embed_weights ? 2 : 1);
+    if (pa_pri != pb_pri) return pa_pri < pb_pri;
+    const uint8_t* pa = ra.host_ptr();
+    const uint8_t* pb = rb.host_ptr();
+    if (pa != pb) return pa < pb;
+    return a < b;
+  });
+  auto batch_copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
+    std::vector<HostTransferEngine::CopySpan> tmp(count);
+    for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
+    transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
+  };
+  constexpr size_t kWaveBytes = size_t(64) << 20;
+  size_t cursor = 0;
+  while (cursor < cands.size() && freed_from_pool() < target_free_bytes) {
+    std::vector<int> wave;
+    size_t wave_bytes = 0;
+    while (cursor < cands.size() && (wave.empty() || wave_bytes < kWaveBytes)) {
+      const int tid = cands[cursor++];
+      wave.push_back(tid);
+      wave_bytes += table_.get(tid).logical_bytes;
+    }
+    try {
+      table_.retier_host_backing_batch(wave, HostTier::pageable, nullptr, batch_copy);
+    } catch (...) {
+      (void)cudaGetLastError();
+      break;
+    }
+    trim_host_pool_reclaiming(0);
+  }
 }
 
 size_t PagedRuntime::other_sessions_fixed_device_bytes(uint64_t session_id) const noexcept {

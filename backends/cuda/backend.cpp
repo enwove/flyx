@@ -2189,7 +2189,8 @@ static size_t compute_live_pinned_ceiling(const flyx_bmodel* m) {
       cur_host_created > std::numeric_limits<size_t>::max() - size_t(pin_room)
           ? std::numeric_limits<size_t>::max()
           : (cur_host_created + size_t(pin_room));
-  return (pool_ceiling / gran) * gran;
+  const size_t bounded = std::min(pool_ceiling, m->paged->observed_pinned_ceiling());
+  return (bounded / gran) * gran;
 }
 
 static bool probe_layout_objects(flyx_bmodel* m, const flyx_res_layout& layout,
@@ -2485,9 +2486,29 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         m->paged->clear();
         paged::on_paged_plan_cleared(m);
       } else {
-        m->paged->reclaim_transient_pinned_memory();
+        if (m->verbose) {
+          size_t fr_c = 0, tot_c = 0;
+          const cudaError_t me = cudaMemGetInfo(&fr_c, &tot_c);
+          if (me != cudaSuccess) (void)cudaGetLastError();
+          std::fprintf(stderr,
+                       "flyx-cuda: %s failed (%s): dev_pool=%.1f/%.1fM (free=%.1fM) host_pool=%.1f/%.1fM "
+                       "sring=%.1fM cudaMemGetInfo=%d(free=%.1fM)\n",
+                       op, e.what(),
+                       double(m->paged->device_pool().lent_bytes()) / double(1 << 20),
+                       double(m->paged->device_pool().created_bytes()) / double(1 << 20),
+                       double(m->paged->device_pool().free_bytes()) / double(1 << 20),
+                       double(m->paged->host_pool().lent_bytes()) / double(1 << 20),
+                       double(m->paged->host_pool().created_bytes()) / double(1 << 20),
+                       double(m->paged->executor().stage_ring_bytes()) / double(1 << 20),
+                       int(me), double(fr_c) / double(1 << 20));
+        }
+        m->paged->reclaim_emergency_pinned_memory(size_t(256) << 20);
         try {
           if (m->paged->device_pool().free_bytes() > 0) m->paged->device_pool().trim(0);
+        } catch (...) {
+        }
+        try {
+          m->paged->fill_live_host_tier(plan->objects, plan->n_objects, plan->out_object_host_tier);
         } catch (...) {
         }
       }

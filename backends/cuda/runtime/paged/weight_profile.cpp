@@ -52,7 +52,10 @@ bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<
     if (rec.pinned) (void)cudaFreeHost(rec.pinned);
     rec.pinned = nullptr;
     rec.pinned_cap = 0;
-    if (cudaMallocHost(&rec.pinned, total * sizeof(uint32_t)) != cudaSuccess) return false;
+    if (cudaMallocHost(&rec.pinned, total * sizeof(uint32_t)) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return false;
+    }
     rec.pinned_cap = total;
   }
   size_t at = 0;

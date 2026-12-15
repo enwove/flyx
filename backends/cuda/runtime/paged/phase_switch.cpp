@@ -40,7 +40,22 @@ void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_
         const size_t lo = held.lo, hi = std::min(held.hi, rec.va_bytes);
         if (hi <= lo || !rec.device_range_mapped(lo, hi - lo)) continue;
         const size_t len = hi - lo;
-        rt.table_.ensure_host_backing_range(tid, lo, len, &rt.load_vmm_stats_);
+        const HostTier save_tier = rec.has_host_backing() ? rec.host_tier : HostTier::pinned;
+        try {
+          rt.table_.ensure_host_backing_range(tid, lo, len, save_tier, &rt.load_vmm_stats_);
+        } catch (const OutOfHostMemory&) {
+          if (save_tier != HostTier::pinned) throw;
+          rt.reclaim_emergency_pinned_memory(len + (size_t(128) << 20));
+          try {
+            rt.table_.ensure_host_backing_range(tid, lo, len, HostTier::pinned, &rt.load_vmm_stats_);
+          } catch (const OutOfHostMemory&) {
+            (void)cudaGetLastError();
+            if (rt.table_.get(tid).has_host_backing() && rt.table_.get(tid).host_tier != HostTier::pageable) {
+              rt.table_.retier_host_backing(tid, HostTier::pageable, &rt.load_vmm_stats_);
+            }
+            rt.table_.ensure_host_backing_range(tid, lo, len, HostTier::pageable, &rt.load_vmm_stats_);
+          }
+        }
         if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
         const auto& saved_rec = rt.table_.get(tid);
         copy_d2h_host_aware(saved_rec.host_ptr() + lo, saved_rec.host_tier, rec.device_ptr() + lo, len, save_st);
@@ -88,6 +103,7 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.executor_.release_stage_ring();
   rt.executor_.clear_high_zone_sources();
   rt.reserved_host_pool_bytes_ = 0;
+  rt.observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   rt.lists_ = {};
   rt.manifest_to_table_.clear();
   rt.has_plan_ = false;
@@ -126,6 +142,131 @@ size_t PhaseSwitch::host_pool_live_cap() const noexcept {
           ? (hard > tp_.sim_stage_ring_bytes ? (hard - tp_.sim_stage_ring_bytes) : 0)
           : hard;
   return std::min(hard_pool, live_pool);
+}
+
+bool PhaseSwitch::reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit,
+                                             const std::vector<int>& extra_keep_tids, bool record_oom) {
+  (void)cudaGetLastError();
+  if (record_oom) rt_.note_pinned_oom();
+  try {
+    rt_.drain_evictions();
+  } catch (...) {
+  }
+  // Finish any in-flight phase-switch D2H/H2D copies before freeing transient bounces or unmapping host_pool pages.
+  if (rt_.d2h_stream_) (void)cudaStreamSynchronize(rt_.d2h_stream_);
+  if (rt_.h2d_stream_) (void)cudaStreamSynchronize(rt_.h2d_stream_);
+  (void)cudaGetLastError();
+  const size_t total_before =
+      rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
+  if (!post_commit) {
+    rt_.executor_.release_stage_ring();
+  }
+  rt_.transfer_engine_.release_transient_bounces();
+  rt_.transfer_engine_.release_wc_ring();
+  rt_.transfer_engine_.release_d2h_ring();
+  rt_.transfer_engine_.release_wb_bounce();
+  rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
+  auto freed_phys = [&]() noexcept -> size_t {
+    const size_t now = rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
+    return total_before > now ? (total_before - now) : 0;
+  };
+  bool reclaimed = freed_phys() > 0;
+  if (plan_.phase != 0u) return reclaimed;
+
+  // Target actual physical pinned headroom (adding 128 MiB after an OOM for WDDM command buffers/events/memcpy)
+  // rather than logical demoted bytes, sorting candidates by host_ptr() so adjacent objects in the same
+  // HostSpanPool slab coalesce into whole freed 2 MiB VMM granules on the first retry.
+  const size_t phys_goal = need_bytes + (record_oom ? (size_t(128) << 20) : size_t(0));
+  if (freed_phys() >= phys_goal) return true;
+
+  TidFlags hard_keep(rt_.table_.size());
+  for (int tid : extra_keep_tids) {
+    if (tid >= 0) hard_keep.insert(tid);
+  }
+  // Protect only the incoming phase's host_read objects (old phase kernels have already drained;
+  // after commit rt_.host_read_tids_ == tp_.host_read_tids).
+  for (int tid : tp_.host_read_tids) {
+    if (tid >= 0) hard_keep.insert(tid);
+  }
+  TidFlags streamed_pinned(rt_.table_.size());
+  auto mark_streamed_pinned = [&](const StepLists& lists) {
+    for (const auto& p : lists.pull_before_first) {
+      if (p.bytes > 0 && p.object >= 0 && rt_.table_.get(p.object).planned_host_pageable != 1) {
+        streamed_pinned.insert(p.object);
+      }
+    }
+    for (const auto& st : lists.steps) {
+      for (const auto& p : st.pull_for_next) {
+        if (p.bytes > 0 && p.object >= 0 && rt_.table_.get(p.object).planned_host_pageable != 1) {
+          streamed_pinned.insert(p.object);
+        }
+      }
+    }
+  };
+  mark_streamed_pinned(tp_.lists);
+  if (post_commit) mark_streamed_pinned(rt_.lists_);
+
+  TidFlags resident_tids(rt_.table_.size());
+  for (const auto& sp : rt_.resident_holds_) {
+    if (sp.object >= 0) resident_tids.insert(sp.object);
+  }
+  for (const auto& sp : tp_.resident) {
+    if (sp.object >= 0) resident_tids.insert(sp.object);
+  }
+
+  // Demotion order:
+  //   tier 0: non-resident, non-streamed pinned weights
+  //   tier 1: resident dual-copy, non-streamed pinned weights
+  //   tier 2: streamed pinned weights (fallback when tiers 0-1 are empty, e.g., single-copy MoE;
+  //           StepExecutor streams them bit-exact via pageable_direct and fill_live_host_tier syncs PlanAllocator)
+  std::vector<int> tier_cands[3];
+  for (size_t i = 0; i < rt_.table_.size(); ++i) {
+    const int tid = int(i);
+    if (hard_keep.contains(tid) || rt_.has_pending_eviction_for_object(tid)) continue;
+    const auto& rec = rt_.table_.get(tid);
+    if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
+    if (rec.logical_bytes == 0 || !rec.host_range_valid(0, rec.logical_bytes)) continue;
+    const int tier = streamed_pinned.contains(tid) ? 2 : (resident_tids.contains(tid) ? 1 : 0);
+    tier_cands[tier].push_back(tid);
+  }
+  auto by_host_ptr = [this](int a, int b) {
+    const auto& ra = rt_.table_.get(a);
+    const auto& rb = rt_.table_.get(b);
+    const int pa_pri = (ra.kind == ObjectClass::expert_group) ? 0 : (ra.kind == ObjectClass::embed_weights ? 2 : 1);
+    const int pb_pri = (rb.kind == ObjectClass::expert_group) ? 0 : (rb.kind == ObjectClass::embed_weights ? 2 : 1);
+    if (pa_pri != pb_pri) return pa_pri < pb_pri;
+    const uint8_t* pa = ra.host_ptr();
+    const uint8_t* pb = rb.host_ptr();
+    if (pa != pb) return pa < pb;
+    return a < b;
+  };
+  for (int t = 0; t < 3; ++t) {
+    std::sort(tier_cands[t].begin(), tier_cands[t].end(), by_host_ptr);
+  }
+
+  auto batch_copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
+    std::vector<HostTransferEngine::CopySpan> tmp(count);
+    for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
+    rt_.transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
+  };
+  const size_t wave_goal = std::max(need_bytes, size_t(64) << 20);
+  for (int tier = 0; tier < 3 && freed_phys() < phys_goal; ++tier) {
+    const auto& list = tier_cands[tier];
+    size_t cursor = 0;
+    while (cursor < list.size() && freed_phys() < phys_goal) {
+      std::vector<int> wave;
+      size_t wave_bytes = 0;
+      while (cursor < list.size() && (wave.empty() || wave_bytes < wave_goal)) {
+        const int tid = list[cursor++];
+        wave.push_back(tid);
+        wave_bytes += rt_.table_.get(tid).logical_bytes;
+      }
+      rt_.table_.retier_host_backing_batch(wave, HostTier::pageable, &rt_.load_vmm_stats_, batch_copy);
+      rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
+      reclaimed = true;
+    }
+  }
+  return reclaimed;
 }
 
 void PhaseSwitch::execute() {
@@ -590,21 +731,28 @@ void PhaseSwitch::reserve_and_evict() {
         std::sort(pinned_async_batch.begin(), pinned_async_batch.end(), forward_order);
         std::sort(pageable_async_batch.begin(), pageable_async_batch.end(), forward_order);
         try {
-          if (pinned_async_batch.size() > 1) {
+          if (!pinned_async_batch.empty()) {
+            auto alloc_async_pinned = [&] {
+              if (pinned_async_batch.size() > 1) {
+                rt_.table_.ensure_host_backing_batch(pinned_async_batch, HostTier::pinned, &rt_.load_vmm_stats_);
+              } else {
+                rt_.table_.ensure_host_backing_range(pinned_async_batch[0].first, 0, pinned_async_batch[0].second,
+                                                     HostTier::pinned, &rt_.load_vmm_stats_);
+              }
+            };
             try {
-              rt_.table_.ensure_host_backing_batch(pinned_async_batch, HostTier::pinned, &rt_.load_vmm_stats_);
+              alloc_async_pinned();
             } catch (const OutOfHostMemory&) {
-              (void)cudaGetLastError();
-              rt_.executor_.release_stage_ring();
-              rt_.transfer_engine_.release_transient_bounces();
-              rt_.transfer_engine_.release_wc_ring();
-              rt_.transfer_engine_.release_wb_bounce();
-              rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
-              rt_.table_.ensure_host_backing_batch(pinned_async_batch, HostTier::pinned, &rt_.load_vmm_stats_);
+              std::vector<int> keep_ids;
+              keep_ids.reserve(pinned_async_batch.size());
+              size_t need = 0;
+              for (const auto& [tid, len] : pinned_async_batch) {
+                keep_ids.push_back(tid);
+                need += len;
+              }
+              reclaim_pinned_for_prefill(need, /*post_commit=*/false, keep_ids);
+              alloc_async_pinned();
             }
-          } else if (pinned_async_batch.size() == 1) {
-            rt_.table_.ensure_host_backing_range(pinned_async_batch[0].first, 0, pinned_async_batch[0].second,
-                                                 HostTier::pinned, &rt_.load_vmm_stats_);
           }
           if (pageable_async_batch.size() > 1) {
             rt_.table_.ensure_host_backing_batch(pageable_async_batch, HostTier::pageable, &rt_.load_vmm_stats_);
@@ -698,11 +846,37 @@ void PhaseSwitch::reserve_and_evict() {
                 must_pinned.push_back(pinned_batch[bi]);
               }
             }
-            if (must_pinned.size() > 1) {
-              rt_.table_.ensure_host_backing_batch(must_pinned, HostTier::pinned, &rt_.load_vmm_stats_);
-            } else if (must_pinned.size() == 1) {
-              rt_.table_.ensure_host_backing_range(must_pinned[0].first, 0, must_pinned[0].second, HostTier::pinned,
-                                                   &rt_.load_vmm_stats_);
+            if (!must_pinned.empty()) {
+              auto alloc_must_pinned = [&] {
+                if (must_pinned.size() > 1) {
+                  rt_.table_.ensure_host_backing_batch(must_pinned, HostTier::pinned, &rt_.load_vmm_stats_);
+                } else {
+                  rt_.table_.ensure_host_backing_range(must_pinned[0].first, 0, must_pinned[0].second,
+                                                       HostTier::pinned, &rt_.load_vmm_stats_);
+                }
+              };
+              try {
+                alloc_must_pinned();
+              } catch (const OutOfHostMemory&) {
+                std::vector<int> keep_ids;
+                keep_ids.reserve(must_pinned.size());
+                size_t need = 0;
+                for (const auto& [tid, len] : must_pinned) {
+                  keep_ids.push_back(tid);
+                  need += len;
+                }
+                reclaim_pinned_for_prefill(need, /*post_commit=*/false, keep_ids);
+                try {
+                  alloc_must_pinned();
+                } catch (const OutOfHostMemory&) {
+                  (void)cudaGetLastError();
+                  rt_.note_pinned_oom();
+                  for (const auto& mp : must_pinned) {
+                    pageable_batch.push_back(mp);
+                    batched_retire_tier[size_t(mp.first)] = int8_t(HostTier::pageable);
+                  }
+                }
+              }
             }
           }
         }
@@ -764,15 +938,56 @@ void PhaseSwitch::reserve_and_evict() {
         if (!dev_src) return;
         if (rt_.table_.get(old.object).has_host_backing() && !rt_.table_.get(old.object).external_host &&
             rt_.table_.get(old.object).host_tier != target_tier) {
-          rt_.table_.retier_host_backing(old.object, target_tier, &rt_.load_vmm_stats_);
+          try {
+            rt_.table_.retier_host_backing(old.object, target_tier, &rt_.load_vmm_stats_);
+          } catch (const OutOfHostMemory&) {
+            if (target_tier != HostTier::pinned) throw;
+            reclaim_pinned_for_prefill(len, /*post_commit=*/false, {old.object});
+            d2h_bounce = nullptr;
+            d2h_bounce_cap = 0;
+            try {
+              rt_.table_.retier_host_backing(old.object, target_tier, &rt_.load_vmm_stats_);
+            } catch (const OutOfHostMemory&) {
+              const bool os_pin_refusal = rt_.host_pool_.cap_bytes() == std::numeric_limits<size_t>::max() ||
+                                          rt_.host_pool_.created_bytes() + gran <= rt_.host_pool_.cap_bytes();
+              if (!single_copy_weight && !(os_pin_refusal && is_kv_or_state_kind(rec.kind))) throw;
+              (void)cudaGetLastError();
+              rt_.note_pinned_oom();
+              target_tier = HostTier::pageable;
+            }
+          }
         }
         try {
           rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, target_tier, &rt_.load_vmm_stats_);
         } catch (const OutOfHostMemory&) {
-          if (!(single_copy_weight && target_tier == HostTier::pinned && may_spill_unbatched)) throw;
-          (void)cudaGetLastError();
-          target_tier = HostTier::pageable;
-          rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, HostTier::pageable, &rt_.load_vmm_stats_);
+          if (single_copy_weight && target_tier == HostTier::pinned && may_spill_unbatched) {
+            (void)cudaGetLastError();
+            rt_.note_pinned_oom();
+            target_tier = HostTier::pageable;
+            rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, HostTier::pageable, &rt_.load_vmm_stats_);
+          } else if (target_tier == HostTier::pinned && plan_.phase == 0u) {
+            reclaim_pinned_for_prefill(len, /*post_commit=*/false, {old.object});
+            d2h_bounce = nullptr;
+            d2h_bounce_cap = 0;
+            try {
+              rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, target_tier, &rt_.load_vmm_stats_);
+            } catch (const OutOfHostMemory&) {
+              const bool os_pin_refusal = rt_.host_pool_.cap_bytes() == std::numeric_limits<size_t>::max() ||
+                                          rt_.host_pool_.created_bytes() + gran <= rt_.host_pool_.cap_bytes();
+              if (!single_copy_weight && !(os_pin_refusal && is_kv_or_state_kind(rec.kind))) throw;
+              (void)cudaGetLastError();
+              rt_.note_pinned_oom();
+              target_tier = HostTier::pageable;
+              if (rt_.table_.get(old.object).has_host_backing() &&
+                  rt_.table_.get(old.object).host_tier != HostTier::pageable) {
+                rt_.table_.retier_host_backing(old.object, HostTier::pageable, &rt_.load_vmm_stats_);
+              }
+              rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, HostTier::pageable,
+                                                   &rt_.load_vmm_stats_);
+            }
+          } else {
+            throw;
+          }
         }
         rt_.ensure_transition_streams();
         const auto& drec = rt_.table_.get(old.object);
@@ -799,11 +1014,48 @@ void PhaseSwitch::reserve_and_evict() {
         const ObjectRecord& rec = rt_.table_.get(sp.object);
         if (!rec.persistent || (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state)) continue;
         if (!rt_.table_.device_range_resident_or_bound(sp.object, sp.offset, sp.bytes)) continue;
-        const HostTier target_tier = resolve_retire_host_tier(rec, /*demoting_to_host_read=*/false);
+        HostTier target_tier = resolve_retire_host_tier(rec, /*demoting_to_host_read=*/false);
         if (rec.has_host_backing() && !rec.external_host && rec.host_tier != target_tier) {
-          rt_.table_.retier_host_backing(sp.object, target_tier, &rt_.load_vmm_stats_);
+          try {
+            rt_.table_.retier_host_backing(sp.object, target_tier, &rt_.load_vmm_stats_);
+          } catch (const OutOfHostMemory&) {
+            if (target_tier != HostTier::pinned || plan_.phase != 0u) throw;
+            reclaim_pinned_for_prefill(sp.bytes, /*post_commit=*/false, {sp.object});
+            d2h_bounce = nullptr;
+            d2h_bounce_cap = 0;
+            try {
+              rt_.table_.retier_host_backing(sp.object, target_tier, &rt_.load_vmm_stats_);
+            } catch (const OutOfHostMemory&) {
+              (void)cudaGetLastError();
+              rt_.note_pinned_oom();
+              target_tier = HostTier::pageable;
+              if (rt_.table_.get(sp.object).host_tier != HostTier::pageable) {
+                rt_.table_.retier_host_backing(sp.object, HostTier::pageable, &rt_.load_vmm_stats_);
+              }
+            }
+          }
         }
-        rt_.table_.ensure_host_backing_range(sp.object, sp.offset, sp.bytes, target_tier, &rt_.load_vmm_stats_);
+        try {
+          rt_.table_.ensure_host_backing_range(sp.object, sp.offset, sp.bytes, target_tier, &rt_.load_vmm_stats_);
+        } catch (const OutOfHostMemory&) {
+          if (target_tier != HostTier::pinned || plan_.phase != 0u) throw;
+          reclaim_pinned_for_prefill(sp.bytes, /*post_commit=*/false, {sp.object});
+          d2h_bounce = nullptr;
+          d2h_bounce_cap = 0;
+          try {
+            rt_.table_.ensure_host_backing_range(sp.object, sp.offset, sp.bytes, target_tier, &rt_.load_vmm_stats_);
+          } catch (const OutOfHostMemory&) {
+            (void)cudaGetLastError();
+            rt_.note_pinned_oom();
+            target_tier = HostTier::pageable;
+            if (rt_.table_.get(sp.object).has_host_backing() &&
+                rt_.table_.get(sp.object).host_tier != HostTier::pageable) {
+              rt_.table_.retier_host_backing(sp.object, HostTier::pageable, &rt_.load_vmm_stats_);
+            }
+            rt_.table_.ensure_host_backing_range(sp.object, sp.offset, sp.bytes, HostTier::pageable,
+                                                 &rt_.load_vmm_stats_);
+          }
+        }
         rt_.ensure_transition_streams();
         const auto& drec = rt_.table_.get(sp.object);
         if (drec.host_tier == HostTier::pageable && !d2h_bounce) {
@@ -881,7 +1133,26 @@ void PhaseSwitch::reserve_and_evict() {
       if (is_weight_object_class(pre_rec.kind) && !pre_rec.has_host_backing() && !pre_rec.external_host) {
         rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, HostTier::pageable, &rt_.load_vmm_stats_);
       } else {
-        rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, &rt_.load_vmm_stats_);
+        const HostTier reloc_tier = pre_rec.has_host_backing() ? pre_rec.host_tier : HostTier::pinned;
+        try {
+          rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, reloc_tier, &rt_.load_vmm_stats_);
+        } catch (const OutOfHostMemory&) {
+          if (reloc_tier != HostTier::pinned || plan_.phase != 0u) throw;
+          reclaim_pinned_for_prefill(rp.bytes, /*post_commit=*/false, {rp.object});
+          reloc_bounce = nullptr;
+          reloc_bounce_cap = 0;
+          try {
+            rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, HostTier::pinned, &rt_.load_vmm_stats_);
+          } catch (const OutOfHostMemory&) {
+            (void)cudaGetLastError();
+            rt_.note_pinned_oom();
+            if (rt_.table_.get(rp.object).has_host_backing() &&
+                rt_.table_.get(rp.object).host_tier != HostTier::pageable) {
+              rt_.table_.retier_host_backing(rp.object, HostTier::pageable, &rt_.load_vmm_stats_);
+            }
+            rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, HostTier::pageable, &rt_.load_vmm_stats_);
+          }
+        }
       }
       rt_.ensure_transition_streams();
       const auto& rrec = rt_.table_.get(rp.object);
@@ -1217,10 +1488,25 @@ void PhaseSwitch::reserve_and_evict() {
             try {
               rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, dst_tier, &rt_.load_vmm_stats_);
             } catch (const OutOfHostMemory&) {
-              if (!(dst_tier == HostTier::pinned && may_spill_wave)) throw;
-              (void)cudaGetLastError();
-              dst_tier = HostTier::pageable;
-              rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, HostTier::pageable, &rt_.load_vmm_stats_);
+              if (dst_tier != HostTier::pinned) throw;
+              if (may_spill_wave) {
+                (void)cudaGetLastError();
+                rt_.note_pinned_oom();
+                dst_tier = HostTier::pageable;
+                rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, HostTier::pageable, &rt_.load_vmm_stats_);
+              } else {
+                reclaim_pinned_for_prefill(ev.bytes, /*post_commit=*/false, {ev.tid});
+                wave_bounce = nullptr;
+                wave_bounce_cap = 0;
+                try {
+                  rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, dst_tier, &rt_.load_vmm_stats_);
+                } catch (const OutOfHostMemory&) {
+                  (void)cudaGetLastError();
+                  rt_.note_pinned_oom();
+                  dst_tier = HostTier::pageable;
+                  rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, HostTier::pageable, &rt_.load_vmm_stats_);
+                }
+              }
             }
             const auto& drec = rt_.table_.get(ev.tid);
             if (drec.host_tier == HostTier::pageable) {
@@ -1635,6 +1921,18 @@ void PhaseSwitch::issue_post_commit_copies() {
           ? (host_cap - tp_.sim_stage_ring_bytes)
           : host_cap;
   rt_.table_.free_transient_host_spans();
+  // When entering decode (phase=1), the prior prefill stage_ring is no longer needed; release it before stepC
+  // allocates the WC bounce ring when live pinned usage is close to the ceiling.
+  if (plan_.phase == 1u && rt_.executor_.stage_ring_bytes() > 0 &&
+      live_pinned_ceiling_ < std::numeric_limits<size_t>::max()) {
+    const size_t cur_pin =
+        rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
+    if (cur_pin + (size_t(64) << 20) > live_pinned_ceiling_) {
+      const auto t_sr0 = vmm::Clock::now();
+      rt_.executor_.release_stage_ring();
+      rt_.last_load_diag_.stage_ring_ms += vmm::elapsed_ms(t_sr0);
+    }
+  }
   try {
     if (!tp_.keep_resident_holds) {
       const auto t_sc0 = vmm::Clock::now();
@@ -1658,7 +1956,22 @@ void PhaseSwitch::issue_post_commit_copies() {
           rt_.ensure_transition_streams();
           uint8_t* dev_dst = rt_.table_.current_device_ptr(tid, 0, len);
           if (rec.host_tier == HostTier::pageable) {
-            rt_.transfer_engine_.copy_pageable_h2d(dev_dst, rec.host_ptr(), len, rt_.h2d_stream_, /*parallel=*/true);
+            try {
+              rt_.transfer_engine_.copy_pageable_h2d(dev_dst, rec.host_ptr(), len, rt_.h2d_stream_, /*parallel=*/true);
+            } catch (const OutOfHostMemory&) {
+              (void)cudaGetLastError();
+              rt_.note_pinned_oom();
+              if (plan_.phase == 1u && rt_.executor_.stage_ring_bytes() > 0) {
+                const auto t_sr0 = vmm::Clock::now();
+                rt_.executor_.release_stage_ring();
+                rt_.last_load_diag_.stage_ring_ms += vmm::elapsed_ms(t_sr0);
+              }
+              rt_.transfer_engine_.release_transient_bounces();
+              rt_.transfer_engine_.release_d2h_ring();
+              rt_.transfer_engine_.release_wb_bounce();
+              rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
+              rt_.transfer_engine_.copy_pageable_h2d(dev_dst, rec.host_ptr(), len, rt_.h2d_stream_, /*parallel=*/true);
+            }
             used_wc_ring = true;
             any_h2d_async = true;
           } else {
@@ -1750,18 +2063,28 @@ void PhaseSwitch::issue_post_commit_copies() {
             rt_.table_.retier_host_backing_batch(required_promote_ids, HostTier::pinned, &rt_.load_vmm_stats_,
                                                  batch_copy);
           } catch (const OutOfHostMemory&) {
-            (void)cudaGetLastError();
-            try {
-              rt_.drain_evictions();
-            } catch (...) {
+            size_t rem_bytes = 0;
+            std::vector<int> remaining_ids;
+            for (int tid : required_promote_ids) {
+              const auto& r = rt_.table_.get(tid);
+              if (r.host_tier == HostTier::pageable) {
+                remaining_ids.push_back(tid);
+                rem_bytes += r.logical_bytes;
+              }
             }
-            rt_.transfer_engine_.release_transient_bounces();
-            rt_.transfer_engine_.release_wc_ring();
-            rt_.transfer_engine_.release_d2h_ring();
-            rt_.transfer_engine_.release_wb_bounce();
-            rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
-            rt_.table_.retier_host_backing_batch(required_promote_ids, HostTier::pinned, &rt_.load_vmm_stats_,
-                                                 batch_copy);
+            if (!remaining_ids.empty()) {
+              reclaim_pinned_for_prefill(rem_bytes, /*post_commit=*/true, remaining_ids);
+              try {
+                rt_.table_.retier_host_backing_batch(remaining_ids, HostTier::pinned, &rt_.load_vmm_stats_,
+                                                     batch_copy);
+              } catch (const OutOfHostMemory&) {
+                // StepExecutor::issue_pull streams runtime-spilled HostTier::pageable weights bit-identically via
+                // copy_h2d_host_aware (pageable_direct), and fill_live_host_tier reports their true tier to
+                // PlanAllocator for the next plan.
+                (void)cudaGetLastError();
+                rt_.note_pinned_oom();
+              }
+            }
           }
         }
         if (!optional_promote_ids.empty()) {
@@ -1830,11 +2153,34 @@ void PhaseSwitch::issue_post_commit_copies() {
           rt_.trim_host_pool_reclaiming(keep_idle, &rt_.load_vmm_stats_);
         }
       }
-      const size_t ring_max =
+      // Enforce live_pinned_ceiling_ BEFORE cudaHostAlloc(stage_ring) so host_pool + stage_ring never
+      // exhausts WDDM driver command-buffer headroom needed by subsequent bind copies and events.
+      if (live_pinned_ceiling_ < std::numeric_limits<size_t>::max()) {
+        const size_t cur_pin =
+            rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
+        const size_t cur_ring_now = rt_.executor_.stage_ring_bytes();
+        const size_t ring_delta =
+            tp_.sim_stage_ring_bytes > cur_ring_now ? (tp_.sim_stage_ring_bytes - cur_ring_now) : 0;
+        if (ring_delta > 0 && cur_pin + ring_delta > live_pinned_ceiling_) {
+          reclaim_pinned_for_prefill(cur_pin + ring_delta - live_pinned_ceiling_, /*post_commit=*/true, {},
+                                     /*record_oom=*/false);
+        }
+      }
+      const size_t post_reclaim_pin =
+          rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
+      const size_t cur_ring_after = rt_.executor_.stage_ring_bytes();
+      const size_t non_ring_pin = post_reclaim_pin > cur_ring_after ? (post_reclaim_pin - cur_ring_after) : 0;
+      const size_t live_ring_room =
+          (live_pinned_ceiling_ < std::numeric_limits<size_t>::max())
+              ? (live_pinned_ceiling_ > non_ring_pin ? std::max(tp_.sim_stage_ring_bytes, live_pinned_ceiling_ - non_ring_pin)
+                                                     : tp_.sim_stage_ring_bytes)
+              : std::numeric_limits<size_t>::max();
+      const size_t plan_ring_room =
           (tight_pin_cap < std::numeric_limits<size_t>::max())
               ? (tight_pin_cap > desired_pool ? std::max(tp_.sim_stage_ring_bytes, tight_pin_cap - desired_pool)
                                               : tp_.sim_stage_ring_bytes)
               : std::numeric_limits<size_t>::max();
+      const size_t ring_max = std::min(live_ring_room, plan_ring_room);
       const auto t_sr1 = vmm::Clock::now();
       try {
         rt_.executor_.preallocate_stage_ring(rt_.lists_, ring_max);
@@ -1853,55 +2199,7 @@ void PhaseSwitch::issue_post_commit_copies() {
         try {
           rt_.executor_.preallocate_stage_ring(rt_.lists_, tp_.sim_stage_ring_bytes);
         } catch (...) {
-          (void)cudaGetLastError();
-          // Last-resort pinned headroom recovery when OS/WDDM pinned memory tightened between plan and publish:
-          // demote non-resident, non-host-read, non-direct-pinned-pulled weight objects (e.g. decode-only drafter
-          // weights or unused experts) from pinned to pageable, reclaim their VMM granules, and retry once.
-          TidFlags keep_pinned(rt_.table_.size());
-          for (const auto& sp : rt_.resident_holds_) {
-            if (sp.object >= 0) keep_pinned.insert(sp.object);
-          }
-          for (int tid : rt_.host_read_tids_) {
-            if (tid >= 0) keep_pinned.insert(tid);
-          }
-          TidFlags staged_in_pass(rt_.table_.size());
-          for (const auto& p : rt_.lists_.stage_before_first) {
-            if (p.bytes > 0 && p.object >= 0) staged_in_pass.insert(p.object);
-          }
-          for (const auto& st : rt_.lists_.steps) {
-            for (const auto& p : st.stage) {
-              if (p.bytes > 0 && p.object >= 0) staged_in_pass.insert(p.object);
-            }
-          }
-          for (const auto& p : rt_.lists_.pull_before_first) {
-            if (p.bytes > 0 && p.object >= 0 && !staged_in_pass.contains(p.object)) keep_pinned.insert(p.object);
-          }
-          for (const auto& st : rt_.lists_.steps) {
-            for (const auto& p : st.pull_for_next) {
-              if (p.bytes > 0 && p.object >= 0 && !staged_in_pass.contains(p.object)) keep_pinned.insert(p.object);
-            }
-          }
-          const size_t demote_goal = tp_.sim_stage_ring_bytes + (size_t(32) << 20);
-          size_t demote_bytes = 0;
-          std::vector<int> emergency_demote;
-          for (size_t i = 0; i < rt_.table_.size() && demote_bytes < demote_goal; ++i) {
-            const int tid = int(i);
-            if (keep_pinned.contains(tid) || rt_.has_pending_eviction_for_object(tid)) continue;
-            const auto& rec = rt_.table_.get(tid);
-            if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
-            emergency_demote.push_back(tid);
-            demote_bytes += rec.logical_bytes;
-          }
-          if (!emergency_demote.empty()) {
-            auto batch_copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
-              std::vector<HostTransferEngine::CopySpan> tmp(count);
-              for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
-              rt_.transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
-            };
-            rt_.table_.retier_host_backing_batch(emergency_demote, HostTier::pageable, &rt_.load_vmm_stats_,
-                                                 batch_copy);
-            rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
-          }
+          reclaim_pinned_for_prefill(tp_.sim_stage_ring_bytes, /*post_commit=*/true);
           rt_.executor_.preallocate_stage_ring(rt_.lists_, tp_.sim_stage_ring_bytes);
         }
       }
@@ -1951,11 +2249,12 @@ void PhaseSwitch::issue_post_commit_copies() {
         const HostTier dst_tier = (rec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
         const auto sit = tp_.active_spans_by_tid.find(tid);
         const bool has_sparse = (sit != tp_.active_spans_by_tid.end() && !sit->second.empty());
-        try {
-          if (has_sparse && !preserve_resident_kv_ && rec.has_host_backing()) {
+        auto setup_host_read_kv = [&] {
+          const auto& cur = rt_.table_.get(tid);
+          if (has_sparse && !preserve_resident_kv_ && cur.has_host_backing()) {
             size_t want_gran = 0;
             for (const StepPiece& sp : sit->second) want_gran += vmm::round_up(sp.bytes, gran);
-            if (rec.host_mapped_bytes > want_gran + gran) {
+            if (cur.host_mapped_bytes > want_gran + gran) {
               rt_.table_.release_host_backing(tid, &rt_.load_vmm_stats_);
             }
           }
@@ -1974,6 +2273,24 @@ void PhaseSwitch::issue_post_commit_copies() {
             if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
               rt_.table_.add_host_valid_range(tid, 0, rec.logical_bytes);
             }
+          }
+        };
+        try {
+          try {
+            setup_host_read_kv();
+          } catch (const OutOfHostMemory&) {
+            if (dst_tier != HostTier::pinned) throw;
+            size_t want_bytes = rec.logical_bytes;
+            if (has_sparse) {
+              want_bytes = 0;
+              for (const StepPiece& sp : sit->second) want_bytes += vmm::round_up(sp.bytes, gran);
+            }
+            if (plan_.phase == 0u) {
+              reclaim_pinned_for_prefill(want_bytes, /*post_commit=*/true, tp_.host_read_kv_tids);
+            } else {
+              rt_.reclaim_emergency_pinned_memory(want_bytes + (size_t(128) << 20), /*release_stage_ring=*/true);
+            }
+            setup_host_read_kv();
           }
         } catch (const std::exception& e) {
           throw std::runtime_error(std::string(e.what()) + " [host_read_kv=" + rec.name +
@@ -2003,9 +2320,35 @@ void PhaseSwitch::issue_post_commit_copies() {
       }
       for (const auto& [tid, ranges] : tp_.pers_wb_ranges) {
         const auto& prec = rt_.table_.get(tid);
-        const HostTier wb_tier = (prec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
+        HostTier wb_tier = (prec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
+        if (prec.has_host_backing() && !prec.external_host && prec.host_tier != wb_tier) {
+          if (wb_tier == HostTier::pageable) {
+            rt_.table_.retier_host_backing(tid, HostTier::pageable, &rt_.load_vmm_stats_);
+          } else {
+            // Keep already-pageable persistent write-back state in pageable instead of colliding on tier mismatch.
+            wb_tier = prec.host_tier;
+          }
+        }
         for (const auto& [lo, hi] : ranges) {
-          if (hi > lo) rt_.table_.ensure_host_backing_range(tid, lo, hi - lo, wb_tier, nullptr);
+          if (hi <= lo) continue;
+          try {
+            rt_.table_.ensure_host_backing_range(tid, lo, hi - lo, wb_tier, nullptr);
+          } catch (const OutOfHostMemory&) {
+            if (wb_tier != HostTier::pinned) throw;
+            reclaim_pinned_for_prefill(hi - lo, /*post_commit=*/true, {tid});
+            try {
+              rt_.table_.ensure_host_backing_range(tid, lo, hi - lo, wb_tier, nullptr);
+            } catch (const OutOfHostMemory&) {
+              (void)cudaGetLastError();
+              rt_.note_pinned_oom();
+              wb_tier = HostTier::pageable;
+              if (rt_.table_.get(tid).has_host_backing() &&
+                  rt_.table_.get(tid).host_tier != HostTier::pageable) {
+                rt_.table_.retier_host_backing(tid, HostTier::pageable, &rt_.load_vmm_stats_);
+              }
+              rt_.table_.ensure_host_backing_range(tid, lo, hi - lo, wb_tier, nullptr);
+            }
+          }
         }
       }
       rt_.last_load_diag_.scratch_wb_ms += vmm::elapsed_ms(t_swb0);

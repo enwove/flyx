@@ -540,6 +540,8 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
         }
         if (cudaMallocHost(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) == cudaSuccess) {
           st.host_hist_cap = total_u32;
+        } else {
+          (void)cudaGetLastError();
         }
       }
       if (st.hist_stream && st.host_hist_pinned && total_u32 > 0) {

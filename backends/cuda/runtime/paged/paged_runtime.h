@@ -254,7 +254,15 @@ class PagedRuntime {
   void release_direct_kv_holds();
   // Best-effort release of all recreatable pinned transfer buffers (stage ring, bounces, WC/D2H rings, WB bounce)
   // and idle pinned/pageable host pool granules after an OOM or failed phase transition.
-  void reclaim_transient_pinned_memory() noexcept;
+  void reclaim_transient_pinned_memory(bool release_stage_ring = true) noexcept;
+  // Emergency pinned headroom relief after a failed publish or WDDM OOM: reclaims transient pinned memory and, if
+  // fewer than `target_free_bytes` of physical pinned memory were freed, demotes address-contiguous pinned weights
+  // to PageablePool until `target_free_bytes` are returned to the OS so WDDM command buffers/events never starve.
+  void reclaim_emergency_pinned_memory(size_t target_free_bytes, bool release_stage_ring = true) noexcept;
+  // Live OS-observed pinned ceiling (updated only when the OS/driver refuses a pinned allocation below host_pool_ cap;
+  // SIZE_MAX when no OS refusal has been observed). Prevents optional promotions from pushing back into a WDDM cliff.
+  size_t observed_pinned_ceiling() const noexcept { return observed_pinned_ceiling_; }
+  void note_pinned_oom(size_t reserve_margin = (size_t(256) << 20)) noexcept;
   // Granule-rounded DevicePool bytes currently mapped by fixed_resident_holds_ belonging to sessions other than
   // `session_id` (unreclaimable when sizing `session_id`'s prefill pool ceiling).
   size_t other_sessions_fixed_device_bytes(uint64_t session_id) const noexcept;
@@ -394,6 +402,7 @@ class PagedRuntime {
   uint64_t peak_bytes_ = 0;
   size_t simulated_peak_dev_bytes_ = 0;
   size_t reserved_host_pool_bytes_ = 0;
+  size_t observed_pinned_ceiling_ = std::numeric_limits<size_t>::max();
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;
