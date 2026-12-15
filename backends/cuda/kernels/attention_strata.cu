@@ -355,6 +355,121 @@ __device__ __forceinline__ bool strata_split_same_cks(int pos, int rows, int spl
   return true;
 }
 
+// Both scans pack the same query. The CTA variant keeps the last fragments in shared memory.
+template <int HD, int BITS, class Store>
+__device__ __forceinline__ void scan_pack_query(const float* qp, bool qok, int t, float scale, Store store,
+                                                float (&cs)[2], float (&qoff)[2], float (&qsum)[2]) {
+  constexpr StrataLayout L(HD, BITS);
+  constexpr int KS = HD / 16;
+  constexpr uint32_t FULL = 0xffffffffu;
+  float qo = 0.f, qs = 0.f;
+  float qx[KS][4];
+  float mx = 0.f;
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      qx[ks][h] = qok ? qp[16 * ks + 2 * t + (h & 1) + 8 * (h >> 1)] : 0.f;
+      mx = fmaxf(mx, fabsf(qx[ks][h]));
+    }
+  mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 1));
+  mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 2));
+  int ex = 0;
+  frexpf(mx, &ex);
+  const int sh = kScanQueryTop - ex;
+#pragma unroll
+  for (int ks = 0; ks < KS; ++ks) {
+    int e[2];
+#pragma unroll
+    for (int c = 0; c < 2; ++c) {
+      int w = 0, s = 0;
+      L.k_at(t, 2 * ks + c, &w, &s);
+      e[c] = sh - BITS * FoldSlots<BITS>::sp(s);
+    }
+    __half x[4];
+#pragma unroll
+    for (int h = 0; h < 4; ++h) {
+      x[h] = __float2half_rn(ldexpf(qx[ks][h], e[h >> 1]));
+      qo = __fadd_rn(qo, __half2float(x[h]));
+      qs = __fadd_rn(qs, __half2float(__float2half_rn(ldexpf(qx[ks][h], sh))));
+    }
+    store(ks, pack_halves(x[0], x[1]), pack_halves(x[2], x[3]));
+  }
+#pragma unroll
+  for (int o = 1; o < 4; o <<= 1) {
+    qo = __fadd_rn(qo, __shfl_xor_sync(FULL, qo, o));
+    qs = __fadd_rn(qs, __shfl_xor_sync(FULL, qs, o));
+  }
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int from = 4 * (2 * t + j);
+    cs[j] = ldexpf(scale, -__shfl_sync(FULL, sh, from));
+    qoff[j] = __fmul_rn(1024.f, __shfl_sync(FULL, qo, from));
+    qsum[j] = __shfl_sync(FULL, qs, from);
+  }
+}
+
+template <int SUB>
+__device__ __forceinline__ bool scan_softmax(const float (&v)[SUB][4], float (&m)[2], float (&corr)[2],
+                                             float (&p)[SUB][4]) {
+  constexpr uint32_t FULL = 0xffffffffu;
+  float tm[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    tm[j] = fmaxf(v[0][j], v[0][j + 2]);
+#pragma unroll
+    for (int sb = 1; sb < SUB; ++sb) tm[j] = fmaxf(tm[j], fmaxf(v[sb][j], v[sb][j + 2]));
+#pragma unroll
+    for (int x = 4; x < 32; x <<= 1) tm[j] = fmaxf(tm[j], __shfl_xor_sync(FULL, tm[j], x));
+  }
+  bool moved = false;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const float mn = fmaxf(m[j], tm[j]);
+    corr[j] = mn == m[j] ? 1.f : __expf(m[j] - mn);
+    moved |= mn != m[j];
+    m[j] = mn;
+  }
+#pragma unroll
+  for (int sb = 0; sb < SUB; ++sb)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) p[sb][e] = v[sb][e] == -INFINITY ? 0.f : __expf(v[sb][e] - m[e & 1]);
+  return moved;
+}
+
+template <int HD, int BITS>
+__device__ __forceinline__ void scan_store_split(float* part, int splits, int split, int g, const bool (&cok)[2],
+                                                 const int (&lse_rh)[2], const float (&m)[2], float (&l)[2],
+                                                 float (&beta)[2], const int (&vs)[2], const float (&o)[HD / 16][4]) {
+  constexpr StrataLayout L(HD, BITS);
+  constexpr int KS = HD / 16;
+  constexpr uint32_t FULL = 0xffffffffu;
+#pragma unroll
+  for (int j = 0; j < 2; ++j)
+#pragma unroll
+    for (int x = 4; x < 32; x <<= 1) {
+      l[j] = __fadd_rn(l[j], __shfl_xor_sync(FULL, l[j], x));
+      beta[j] = __fadd_rn(beta[j], __shfl_xor_sync(FULL, beta[j], x));
+    }
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    if (!cok[j]) continue;
+    float* pr = part + (size_t(lse_rh[j]) * splits + split) * (HD + 2);
+    if (g == 0) {
+      pr[0] = m[j];
+      pr[1] = l[j];
+    }
+#pragma unroll
+    for (int mt = 0; mt < KS; ++mt) {
+      int w = 0, s = 0;
+      L.v_at(g, mt, &w, &s);
+      const float f = ldexpf(1.f, -vs[j] - BITS * FoldSlots<BITS>::sp(s));
+#pragma unroll
+      for (int h = 0; h < 2; ++h) pr[2 + 16 * mt + g + 8 * h] = __fmaf_rn(o[mt][2 * h + j], f, beta[j]);
+    }
+  }
+}
+
 template <int HD, int BITS, bool FullAligned, bool Compact = false>
 __device__ __forceinline__ void strata_scan_1w_body(
     const float* qr, KvRef kv, int nh, int nkv, int G, int rows, float scale, float* __restrict__ part,
@@ -370,8 +485,7 @@ __device__ __forceinline__ void strata_scan_1w_body(
   const int col_pos[2] = {rel.btab ? pos0 + lse_rh[0] / nh : 0, rel.btab ? pos0 + lse_rh[1] / nh : 0};
 
   uint32_t bq[KS][2];
-  int sh = 0;
-  float qo = 0.f, qs = 0.f;
+  float cs[2], qoff[2], qsum[2];
   {
     bool qok;
     int qrow, qh;
@@ -385,53 +499,12 @@ __device__ __forceinline__ void strata_scan_1w_body(
       qrow = tail_row;
       qh = qok ? g : 0;
     }
-    float qx[KS][4];
-    float mx = 0.f;
     const float* qp = qr + (size_t(qrow) * nh + kvh * G + qh) * HD;
-#pragma unroll
-    for (int ks = 0; ks < KS; ++ks)
-#pragma unroll
-      for (int h = 0; h < 4; ++h) {
-        qx[ks][h] = qok ? qp[16 * ks + 2 * t + (h & 1) + 8 * (h >> 1)] : 0.f;
-        mx = fmaxf(mx, fabsf(qx[ks][h]));
-      }
-    mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 1));
-    mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 2));
-    int ex = 0;
-    frexpf(mx, &ex);
-    sh = kScanQueryTop - ex;
-#pragma unroll
-    for (int ks = 0; ks < KS; ++ks) {
-      int e[2];
-#pragma unroll
-      for (int c = 0; c < 2; ++c) {
-        int w = 0, s = 0;
-        L.k_at(t, 2 * ks + c, &w, &s);
-        e[c] = sh - BITS * FoldSlots<BITS>::sp(s);
-      }
-      __half x[4];
-#pragma unroll
-      for (int h = 0; h < 4; ++h) {
-        x[h] = __float2half_rn(ldexpf(qx[ks][h], e[h >> 1]));
-        qo = __fadd_rn(qo, __half2float(x[h]));
-        qs = __fadd_rn(qs, __half2float(__float2half_rn(ldexpf(qx[ks][h], sh))));
-      }
-      bq[ks][0] = pack_halves(x[0], x[1]);
-      bq[ks][1] = pack_halves(x[2], x[3]);
-    }
-#pragma unroll
-    for (int o = 1; o < 4; o <<= 1) {
-      qo = __fadd_rn(qo, __shfl_xor_sync(FULL, qo, o));
-      qs = __fadd_rn(qs, __shfl_xor_sync(FULL, qs, o));
-    }
-  }
-  float cs[2], qoff[2], qsum[2];
-#pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    const int from = 4 * (2 * t + j);
-    cs[j] = ldexpf(scale, -__shfl_sync(FULL, sh, from));
-    qoff[j] = __fmul_rn(1024.f, __shfl_sync(FULL, qo, from));
-    qsum[j] = __shfl_sync(FULL, qs, from);
+    auto store = [&](int ks, uint32_t p0, uint32_t p1) {
+      bq[ks][0] = p0;
+      bq[ks][1] = p1;
+    };
+    scan_pack_query<HD, BITS>(qp, qok, t, scale, store, cs, qoff, qsum);
   }
   float o[KS][4];
 #pragma unroll
@@ -593,28 +666,8 @@ __device__ __forceinline__ void strata_scan_1w_body(
     float vn[SUB][4];
     qk_to_v(min(tile + 1, t1), vn);
     load_k(min(tile + 2, t1));
-    float tm[2];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      tm[j] = fmaxf(v[0][j], v[0][j + 2]);
-#pragma unroll
-      for (int sb = 1; sb < SUB; ++sb) tm[j] = fmaxf(tm[j], fmaxf(v[sb][j], v[sb][j + 2]));
-#pragma unroll
-      for (int x = 4; x < 32; x <<= 1) tm[j] = fmaxf(tm[j], __shfl_xor_sync(FULL, tm[j], x));
-    }
     float corr[2], p[SUB][4];
-    bool moved = false;
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const float mn = fmaxf(m[j], tm[j]);
-      corr[j] = mn == m[j] ? 1.f : __expf(m[j] - mn);
-      moved |= mn != m[j];
-      m[j] = mn;
-    }
-#pragma unroll
-    for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) p[sb][e] = v[sb][e] == -INFINITY ? 0.f : __expf(v[sb][e] - m[e & 1]);
+    const bool moved = scan_softmax(v, m, corr, p);
 
     if constexpr (FullAligned) {
       const bool upper = g & 1;
@@ -780,30 +833,7 @@ __device__ __forceinline__ void strata_scan_1w_body(
       for (int e = 0; e < 4; ++e) v[sb][e] = vn[sb][e];
   }
 
-#pragma unroll
-  for (int j = 0; j < 2; ++j)
-#pragma unroll
-    for (int x = 4; x < 32; x <<= 1) {
-      l[j] = __fadd_rn(l[j], __shfl_xor_sync(FULL, l[j], x));
-      beta[j] = __fadd_rn(beta[j], __shfl_xor_sync(FULL, beta[j], x));
-    }
-#pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    if (!cok[j]) continue;
-    float* pr = part + (size_t(lse_rh[j]) * splits + split) * (HD + 2);
-    if (g == 0) {
-      pr[0] = m[j];
-      pr[1] = l[j];
-    }
-#pragma unroll
-    for (int mt = 0; mt < KS; ++mt) {
-      int w = 0, s = 0;
-      L.v_at(g, mt, &w, &s);
-      const float f = ldexpf(1.f, -vs[j] - BITS * FoldSlots<BITS>::sp(s));
-#pragma unroll
-      for (int h = 0; h < 2; ++h) pr[2 + 16 * mt + g + 8 * h] = __fmaf_rn(o[mt][2 * h + j], f, beta[j]);
-    }
-  }
+  scan_store_split<HD, BITS>(part, splits, split, g, cok, lse_rh, m, l, beta, vs, o);
 }
 
 template <int HD, int BITS, bool Compact = false>
@@ -1011,8 +1041,7 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
     const int col_pos[2] = {rel.btab ? P->position + lse_rh[0] / nh : 0, rel.btab ? P->position + lse_rh[1] / nh : 0};
 
     uint32_t bq[KS - BQ_SMEM][2];
-    int sh = 0;
-    float qo = 0.f, qs = 0.f;
+    float cs[2], qoff[2], qsum[2];
     {
       bool qok;
       int qrow, qh;
@@ -1026,58 +1055,16 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
         qrow = my_active ? tail_row : 0;
         qh = qok ? g : 0;
       }
-      float qx[KS][4];
-      float mx = 0.f;
       const float* qp = qr + (size_t(qrow) * nh + kvh * G + qh) * HD;
-#pragma unroll
-      for (int ks = 0; ks < KS; ++ks)
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-          qx[ks][h] = qok ? qp[16 * ks + 2 * t + (h & 1) + 8 * (h >> 1)] : 0.f;
-          mx = fmaxf(mx, fabsf(qx[ks][h]));
-        }
-      mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 1));
-      mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 2));
-      int ex = 0;
-      frexpf(mx, &ex);
-      sh = kScanQueryTop - ex;
-#pragma unroll
-      for (int ks = 0; ks < KS; ++ks) {
-        int e[2];
-#pragma unroll
-        for (int c = 0; c < 2; ++c) {
-          int w = 0, s = 0;
-          L.k_at(t, 2 * ks + c, &w, &s);
-          e[c] = sh - BITS * FoldSlots<BITS>::sp(s);
-        }
-        __half x[4];
-#pragma unroll
-        for (int h = 0; h < 4; ++h) {
-          x[h] = __float2half_rn(ldexpf(qx[ks][h], e[h >> 1]));
-          qo = __fadd_rn(qo, __half2float(x[h]));
-          qs = __fadd_rn(qs, __half2float(__float2half_rn(ldexpf(qx[ks][h], sh))));
-        }
-        const uint32_t p0 = pack_halves(x[0], x[1]), p1 = pack_halves(x[2], x[3]);
+      auto store = [&](int ks, uint32_t p0, uint32_t p1) {
         if (ks < KS - BQ_SMEM) {
           bq[ks][0] = p0;
           bq[ks][1] = p1;
         } else {
           s_bq[warp][ks - (KS - BQ_SMEM)][lane] = make_uint2(p0, p1);
         }
-      }
-#pragma unroll
-      for (int o = 1; o < 4; o <<= 1) {
-        qo = __fadd_rn(qo, __shfl_xor_sync(FULL, qo, o));
-        qs = __fadd_rn(qs, __shfl_xor_sync(FULL, qs, o));
-      }
-    }
-    float cs[2], qoff[2], qsum[2];
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-      const int from = 4 * (2 * t + j);
-      cs[j] = ldexpf(scale, -__shfl_sync(FULL, sh, from));
-      qoff[j] = __fmul_rn(1024.f, __shfl_sync(FULL, qo, from));
-      qsum[j] = __shfl_sync(FULL, qs, from);
+      };
+      scan_pack_query<HD, BITS>(qp, qok, t, scale, store, cs, qoff, qsum);
     }
 
     float o[KS][4];
@@ -1253,28 +1240,8 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
       qk_to_v(next_tile, qk_buf, vn);
 
       const bool do_tile = my_active && tile >= my_t0;
-      float tm[2];
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        tm[j] = fmaxf(v[0][j], v[0][j + 2]);
-#pragma unroll
-        for (int sb = 1; sb < SUB; ++sb) tm[j] = fmaxf(tm[j], fmaxf(v[sb][j], v[sb][j + 2]));
-#pragma unroll
-        for (int x = 4; x < 32; x <<= 1) tm[j] = fmaxf(tm[j], __shfl_xor_sync(FULL, tm[j], x));
-      }
       float corr[2], p[SUB][4];
-      bool moved = false;
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const float mn = fmaxf(m[j], tm[j]);
-        corr[j] = mn == m[j] ? 1.f : __expf(m[j] - mn);
-        moved |= mn != m[j];
-        m[j] = mn;
-      }
-#pragma unroll
-      for (int sb = 0; sb < SUB; ++sb)
-#pragma unroll
-        for (int e = 0; e < 4; ++e) p[sb][e] = v[sb][e] == -INFINITY ? 0.f : __expf(v[sb][e] - m[e & 1]);
+      const bool moved = scan_softmax(v, m, corr, p);
 
       if (lse) {
         const bool upper = g & 1;
@@ -1424,30 +1391,7 @@ __global__ void __launch_bounds__(32 * W, W == 3 ? 4 : (W == 2 ? 6 : 3))
     __syncthreads();
 
     if (my_active) {
-#pragma unroll
-      for (int j = 0; j < 2; ++j)
-#pragma unroll
-        for (int x = 4; x < 32; x <<= 1) {
-          l[j] = __fadd_rn(l[j], __shfl_xor_sync(FULL, l[j], x));
-          beta[j] = __fadd_rn(beta[j], __shfl_xor_sync(FULL, beta[j], x));
-        }
-#pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        if (!cok[j]) continue;
-        float* pr = part + (size_t(lse_rh[j]) * splits + split) * (HD + 2);
-        if (g == 0) {
-          pr[0] = m[j];
-          pr[1] = l[j];
-        }
-#pragma unroll
-        for (int mt = 0; mt < KS; ++mt) {
-          int w = 0, s = 0;
-          L.v_at(g, mt, &w, &s);
-          const float f = ldexpf(1.f, -vs[j] - BITS * FoldSlots<BITS>::sp(s));
-#pragma unroll
-          for (int h = 0; h < 2; ++h) pr[2 + 16 * mt + g + 8 * h] = __fmaf_rn(o[mt][2 * h + j], f, beta[j]);
-        }
-      }
+      scan_store_split<HD, BITS>(part, splits, split, g, cok, lse_rh, m, l, beta, vs, o);
     }
   }
 }
