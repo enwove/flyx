@@ -295,8 +295,7 @@ void alloc_probe_index(flyx_seq& s, const flyx_bmodel* m, const AttnBlock& a, in
     CK(cudaMemsetAsync(s.index_selected, 0, size_t(tile) * size_t(std::max(1, m->need.index_keep)) * sizeof(int), s.st));
   }
   if (stride > kQsaSelectSplitMin) {
-    s.index_select_scratch_bytes =
-        qsa_select_scratch_bytes(std::max(FLYX_MAX_ROWS, tile), std::max(1, m->need.index_keep));
+    s.index_select_scratch_bytes = qsa_select_scratch_bytes(FLYX_MAX_ROWS, std::max(1, m->need.index_keep));
     s.index_select_scratch = s.alloc<uint8_t>(s.index_select_scratch_bytes);
   }
 }

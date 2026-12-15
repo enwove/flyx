@@ -1874,8 +1874,9 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
 // as in the split-tile kernel.  Each tile's 16 cells are resolved once, two tiles ahead, by one warp's lanes 0..15 into
 // a 3-slot ring the tile barriers publish.  Everything a row's bits depend on is that row's own keys: the pass's other
 // rows and its size never enter (Contract K).
-// Launch bounds: 8 blocks a SM's registers (64 a thread at HD 256, no spills); shared memory (22.3-22.8 KiB a block at
-// HD 256) holds 4 blocks on 100 KiB SMs, 6 on 164 KiB ones.
+// Launch bounds: 8 blocks a SM's registers (64 a thread at HD 256, no spills); swizzled 64-wide tiles and a single
+// shared partial-score buffer cut shared memory to 18.2-18.7 KiB at HD 256, holding 5 blocks (20 warps) on 100 KiB SMs
+// and 8 blocks (32 warps) on 164 KiB ones.
 template <int HD, bool FP8>
 __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
@@ -1886,20 +1887,21 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
   constexpr int CW = 64;          // a warp's columns
   constexpr int W = HD / CW;      // warps
   constexpr int KSW = CW / 16;    // a warp's 16-column MMA steps
-  constexpr int LDW = CW + 8;     // kv16 row stride of a warp's tile (144 B: ldmatrix rows on distinct banks)
   constexpr int kSlotRing = 3;
+  // Bank-conflict-free 16-byte chunk XOR swizzle for [KT][CW] kv16 tiles (0 row padding).
+  auto sw = [](int row, int col) { return col ^ ((row & 7) << 3); };
 
-  // Shared memory, per warp: FP16 K and V tiles [KT][LDW]; FP8 raw K and V bytes [2][KT][CW], their scales [2][KT]
-  // and one kv16 tile the raw bytes convert into.  Per block: the partial scores (double-buffered: a warp writes the
-  // next tile's while another may still read this tile's), the cell ring, the query maxima.
-  constexpr size_t kTile = size_t(KT) * LDW * sizeof(kv16);
+  // Shared memory, per warp: FP16 swizzled K and V tiles [KT][CW]; FP8 raw K and V bytes [2][KT][CW], their scales
+  // [2][KT] and one swizzled kv16 tile the raw bytes convert into.  Per block: one partial-score buffer (reused for
+  // prologue query maxima) and the cell ring.
+  constexpr size_t kTile = size_t(KT) * CW * sizeof(kv16);
   constexpr size_t kRaw = size_t(KT) * CW;
   constexpr size_t kWarpBytes = FP8 ? (kTile + 2 * kRaw + 2 * KT * sizeof(float)) : 2 * kTile;
   constexpr size_t kSpAt = W * kWarpBytes;
-  constexpr size_t kSlotAt = kSpAt + size_t(2) * W * 32 * sizeof(float4);
-  constexpr size_t kQmxAt = kSlotAt + size_t(kSlotRing) * KT * sizeof(int);
-  constexpr size_t kBytes = kQmxAt + size_t(W) * 8 * sizeof(float);
+  constexpr size_t kSlotAt = kSpAt + size_t(W) * 32 * sizeof(float4);
+  constexpr size_t kBytes = kSlotAt + size_t(kSlotRing) * KT * sizeof(int);
   static_assert(kWarpBytes % 16 == 0 && kSpAt % 16 == 0, "16-byte aligned shared memory");
+  static_assert(size_t(W) * 32 * sizeof(float4) >= size_t(W) * 8 * sizeof(float), "s_sp holds prologue s_qmx");
   __shared__ __align__(16) unsigned char sm[kBytes];
 
   const int G = nh / nkv;
@@ -1909,13 +1911,13 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
   const int col0 = warp * CW;
 
   unsigned char* my_sm = sm + size_t(warp) * kWarpBytes;
-  kv16(*Kt)[LDW] = reinterpret_cast<kv16(*)[LDW]>(my_sm);
-  kv16(*Vt)[LDW] = reinterpret_cast<kv16(*)[LDW]>(my_sm + (FP8 ? 0 : kTile));
+  kv16(*Kt)[CW] = reinterpret_cast<kv16(*)[CW]>(my_sm);
+  kv16(*Vt)[CW] = reinterpret_cast<kv16(*)[CW]>(my_sm + (FP8 ? 0 : kTile));
   uint8_t(*Rb)[KT][CW] = reinterpret_cast<uint8_t(*)[KT][CW]>(my_sm + kTile);
   float(*Sc)[KT] = reinterpret_cast<float(*)[KT]>(my_sm + kTile + 2 * kRaw);
-  float4(*s_sp)[W][32] = reinterpret_cast<float4(*)[W][32]>(sm + kSpAt);
+  float4(*s_sp)[32] = reinterpret_cast<float4(*)[32]>(sm + kSpAt);
   int(*s_slot)[KT] = reinterpret_cast<int(*)[KT]>(sm + kSlotAt);
-  float(*s_qmx)[8] = reinterpret_cast<float(*)[8]>(sm + kQmxAt);
+  float(*s_qmx)[8] = reinterpret_cast<float(*)[8]>(sm + kSpAt);
 
   const int base = p->position;
   const int q_pos = base + r;
@@ -1961,6 +1963,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     __syncthreads();
 #pragma unroll
     for (int w = 0; w < W; ++w) mx = fmaxf(mx, s_qmx[w][g_lane]);
+    __syncthreads();  // all warps done reading s_qmx before tile 0 writes s_sp (aliased)
     int ex = 0;
     frexpf(mx, &ex);
     sh = kQsaQueryTop - ex;
@@ -2000,7 +2003,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
         cp_async4(&Sc[buf][lane], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
       }
     } else {
-      kv16(*dst)[LDW] = is_v ? Vt : Kt;
+      kv16(*dst)[CW] = is_v ? Vt : Kt;
       constexpr int kChunks = CW / 8;
 #pragma unroll
       for (int it = 0; it < KT * kChunks / 32; ++it) {
@@ -2008,7 +2011,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
         const bool ok = tile * KT + j < count;
         const int s = slots[j];
         const kv16* src = static_cast<const kv16*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        cp_async16(&dst[j][c], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
+        cp_async16(&dst[j][sw(j, c)], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
       }
     }
     cp_async_commit();
@@ -2025,7 +2028,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
         uint32_t hw[4];
         e4m3x4_to_f16bits(w.x, hw);
         e4m3x4_to_f16bits(w.y, hw + 2);
-        *reinterpret_cast<uint4*>(&Kt[j][c]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
+        *reinterpret_cast<uint4*>(&Kt[j][sw(j, c)]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
       }
       __syncwarp();
     }
@@ -2039,7 +2042,6 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 
   if (n_tiles > 0) issue_load(0, false);
   for (int tile = 0; tile < n_tiles; ++tile) {
-    const int sp_buf = tile & 1;
     // Cells of tile + 2, resolved by one warp (in turn) and published by this tile's barrier.  Its ring slot last held
     // tile - 1's, which every warp read before the previous tile's barrier.
     const bool resolver = warp == tile % W && lane < KT && tile + 2 < n_tiles;
@@ -2055,7 +2057,8 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 #pragma unroll
     for (int ks = 0; ks < KSW; ++ks) {
       uint32_t a[4];
-      ldmatrix_x4(a, &Kt[lane & 15][16 * ks + (lane >> 4) * 8]);
+      const int kr = lane & 15, kc = 16 * ks + (lane >> 4) * 8;
+      ldmatrix_x4(a, &Kt[kr][sw(kr, kc)]);
       mma_f16(sp, a, bq[ks]);
     }
     float ksc[2] = {1.f, 1.f};
@@ -2066,13 +2069,14 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     __syncwarp();  // the warp's reads of K (and its scales) done: the next tile's K may land
     if (tile + 1 < n_tiles) issue_load(tile + 1, false);
 
-    s_sp[sp_buf][warp][lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
+    s_sp[warp][lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
     if (resolver) s_slot[(tile + 2) % kSlotRing][lane] = ahead;
     __syncthreads();
     {
       float4 t[W];
 #pragma unroll
-      for (int w = 0; w < W; ++w) t[w] = s_sp[sp_buf][w][lane];
+      for (int w = 0; w < W; ++w) t[w] = s_sp[w][lane];
+      __syncthreads();  // all warps read s_sp immediately after the barrier (zero skew) so next tile may reuse it
       if constexpr (W == 4) {
         sp[0] = __fadd_rn(__fadd_rn(t[0].x, t[1].x), __fadd_rn(t[2].x, t[3].x));
         sp[1] = __fadd_rn(__fadd_rn(t[0].y, t[1].y), __fadd_rn(t[2].y, t[3].y));
@@ -2155,7 +2159,8 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 #pragma unroll
     for (int mt = 0; mt < KSW; ++mt) {
       uint32_t a[4];
-      ldmatrix_x4_t(a, &Vt[(lane & 7) + ((lane >> 4) << 3)][16 * mt + ((lane >> 3) & 1) * 8]);
+      const int vr = (lane & 7) + ((lane >> 4) << 3), vc = 16 * mt + ((lane >> 3) & 1) * 8;
+      ldmatrix_x4_t(a, &Vt[vr][sw(vr, vc)]);
       mma_f16(o[mt], a, bp);
     }
     __syncwarp();  // the warp's reads of V done: the next tile's V (FP8: K's conversion) may land

@@ -2876,9 +2876,10 @@ void test_qsa_host(const std::string& dir, bool fused) {
               " rows) and qsa_fetch_rate measures it (" + std::to_string(fetch / 1e6) + " GB/s, " + kv_name + ")");
   }
   // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
-  // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB), growing ctx from 4K to
-  // 64K grows index_scores alone by 128 * (65536/4 - 4096/4) * 4 = 7.50 MiB; without pooling, session_bytes must
-  // grow by strictly more than 7.50 MiB, while with pooling own.part already covers the first ~4.1 MiB of the pool.
+  // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB; kIndexTileMax=512 capped
+  // at 32 MiB -> tile=512 at 4K = 2.0 MiB, tile=256 at 64K = 16.0 MiB), growing ctx from 4K to 64K grows index_scores
+  // alone by 14.0 MiB; without pooling, session_bytes must grow by strictly more than 14.0 MiB, while with pooling
+  // own.part already covers the first ~4.1 MiB of the pool.
   {
     auto est_ctx = [&](int ctx) {
       flyx_open_options oo{};
@@ -2888,8 +2889,14 @@ void test_qsa_host(const std::string& dir, bool fused) {
       require(full.api()->estimate_load(&full.model().desc(), &oo, 0, 0, &est) == 0, full.api()->last_error());
       return est.session_bytes;
     };
+    auto idx_scores_bytes = [](int ctx) {
+      const uint64_t stride = uint64_t(ctx / 4) + 1;
+      uint64_t tile = 512;
+      while (tile > 16 && tile * stride * sizeof(float) > (32ull << 20)) tile >>= 1;
+      return tile * stride * sizeof(float);
+    };
     const uint64_t s4 = est_ctx(4096), s64 = est_ctx(65536);
-    const uint64_t idx_score_delta = 128ull * ((65536 - 4096) / 4) * sizeof(float);
+    const uint64_t idx_score_delta = idx_scores_bytes(65536) - idx_scores_bytes(4096);
     check(s64 > s4 && (s64 - s4) < idx_score_delta,
           "transient scratch pool aliases own.part with index_scores on qwen4_moe (64K - 4K = " +
               std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
