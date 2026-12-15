@@ -64,7 +64,7 @@ typedef struct {
   int32_t width;            /* drafts per round; 0 = choose each round (default) */
   int32_t prefill_chunk;    /* requested prefill width in rows, 0 = plan each prompt automatically */
   int32_t kv;               /* the K/V cache: FLYX_KV_DEFAULT (0: binary16 where 32 GB of GPU memory are left after
-                               the weights or on Llama, Qwen4Exp, gpt-oss and Gemma 4 models, else FP8), FLYX_KV_FP8
+                               the weights or on Llama, gpt-oss and Gemma 4 models, else FP8), FLYX_KV_FP8
                                (e4m3, a scale per position and head: half the memory) or FLYX_KV_16 (binary16,
                                llama.cpp's) */
   const char* backend_options; /* "key=value,..." for the backend (see its documentation); NULL = none */
