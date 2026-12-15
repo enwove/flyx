@@ -32,10 +32,11 @@
   <a href="llms.txt">llms.txt</a>
 </p>
 
-**FLYX** is a zero-dependency local LLM engine that fits in a single ~66 MB Windows `.exe` — fast speculative decoding, native long context, tuned per GPU, no setup required. Run supported GGUF models as they are and serve them to your browser, scripts, and coding agents over OpenAI- and Anthropic-compatible APIs.
+**FLYX** is a zero-dependency local LLM engine that fits in a single ~87 MB Windows `.exe` — fast speculative decoding, native long context, tuned per GPU, no setup required. Run supported GGUF models as they are and serve them to your browser, scripts, and coding agents over OpenAI- and Anthropic-compatible APIs.
 
 ## News
 
+- **`v0.4.0`** — Gemma 4, gpt-oss-20b/120b, Inkling-2 LoRA, unified paged offload & planner, major Qwen4/Blackwell kernel speedups, System telemetry strip, and updated RTX 5060 / 5060 Ti / 5090 tuning tables.
 - **`v0.3.1`** — Qwen4-35B-A3B on 16 GB: faster prompts, loads and MTP, plus causal DFlash2 at 205–210 tok/s.
 - **`v0.3.0`** — CPU/host offload for models larger than the GPU, day-0 Qwen4 support, and Flash-Next at 352K context.
 - **`v0.2.3`** — Faster long context, `.flyx` packs, Qwen4Exp, image input for Inkling-2-Mini, and document input.
@@ -54,7 +55,7 @@
 - **Up to 1M native context on a consumer PC** — Runs Inkling-2-Mini at 1M context on 16 GB VRAM + 32 GB RAM.
 - **Flash-Next QSA on 16 GB VRAM + 32 GB-class host memory** — Qwen3.8-Flash-Next UD-IQ1_S ran at 352,256 tokens of configured context on Linux with 28.7 GiB of available host memory at launch. [Measured setup and memory limits](docs/models.md#measured-flash-next-qsa-capacity).
 - **Tuned per GPU, zero manual flags** — Ships measured kernel tuning tables for 16 NVIDIA GPUs and automatically sizes context length, K/V precision, and GPU/RAM placement from available memory. No guessing offload counts, batch sizes, or cache types.
-- **No install, no dependencies, ~66 MB** — CUDA and C++ runtimes are linked in; only the NVIDIA driver (≥ 580) is required. No CUDA Toolkit, Python, or Docker. Single ~66 MB `.exe` on Windows (double-click to run), or a tarball on Linux.
+- **No install, no dependencies, ~87 MB** — CUDA and C++ runtimes are linked in; only the NVIDIA driver (≥ 580) is required. No CUDA Toolkit, Python, or Docker. Single ~87 MB `.exe` on Windows (double-click to run), or a tarball on Linux.
 - **Built-in web dashboard & terminal monitor** — Starts straight into a browser UI (7 languages) with guided next-step hints to search/download Hugging Face or local models, chat (text & images), read localized API docs, and watch live throughput, VRAM/RAM split, sessions, requests, and logs ([monitor guide](docs/monitor.md)).
 - **One-click coding agent integration** — Speaks OpenAI (Chat Completions, Responses) and Anthropic Messages with tool calls and multi-turn prompt reuse. Launch **Claude Code** or **Codex CLI** straight into your project folder from **Integration** (Windows), or copy ready-to-run commands for **DeepSeek Harness, OpenCode, and Pi**.
 - **Verified accuracy** — Every GPU kernel is tested against a `float64` reference; default FP8 K/V stays within **KL 0.0009–0.0016** of 16-bit on 27B; speculative decoding is **token-for-token identical** to plain decoding ([numerics](docs/design/numerics.md)).
@@ -91,7 +92,7 @@ Decode speed in tokens/s, verified on four GPUs (greedy). **Plain** is decoding 
 
 Grab the latest release from [GitHub Releases](https://github.com/enwove/flyx/releases) — requires only an NVIDIA driver (≥ 580):
 
-- **Windows:** Double-click `flyx-0.3.1-windows-x86_64-cuda13.exe` (or run `.\flyx-0.3.1-windows-x86_64-cuda13.exe serve` in PowerShell). The server starts and opens the dashboard automatically (picking another free port if `8080` is busy).
+- **Windows:** Double-click `flyx-0.4.0-windows-x86_64-cuda13.exe` (or run `.\flyx-0.4.0-windows-x86_64-cuda13.exe serve` in PowerShell). The server starts and opens the dashboard automatically (picking another free port if `8080` is busy).
 - **Linux / WSL2:** Extract the tarball and run:
 
 ```sh
