@@ -301,6 +301,7 @@ struct CandidatePricer {
   PrefillWalkBudget* budget = nullptr;      // the solve's one shared walk budget (nullptr: unlimited, uncounted here)
   const PrefillPricing* pricing = nullptr;  // nullptr: the one-walk rule against input.budgets
   bool source_timing = true;                // price wr alone too (the analytical rule reads its exposed waits)
+  bool certify = false;                     // exact small-domain enumeration: keep fixed_host_pageable immutable
   uint64_t resident_limit = UINT64_MAX;     // min over passes of device budget minus peak workspace
   uint64_t kv_limit = UINT64_MAX;           // also reserve the largest weight working set and mandatory residents
 };
@@ -518,7 +519,8 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
         wp_sa1.stage_ahead = 1;
         EvaluatedPlan ev_sa1 = eval_wp(wp_sa1);
         if (ev_sa1.feasible) return ev_sa1;
-        if (ev_sa1.meas.walked && ev_sa1.meas.private_ram_bytes < ev.meas.private_ram_bytes) {
+        if (ev_sa1.meas.walked && (ev_sa1.meas.private_ram_bytes < ev.meas.private_ram_bytes ||
+                                   ev_sa1.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes)) {
           wp = std::move(wp_sa1);
           ev = std::move(ev_sa1);
         }
@@ -571,6 +573,57 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
         }
         EvaluatedPlan ev_kv = eval_wp(wp_kv);
         if (ev_kv.feasible) return ev_kv;
+      }
+      // If published pinned tiers (or newly evicted single-copy GPU residents that had no host copy yet)
+      // still exceed the live pinned budget, demote only the minimum necessary streamed pinned weights to
+      // pageable RAM (never promoting already-pageable objects), preferring single-copy GPU-only objects
+      // that retire directly to pageable with zero host-to-host retier cost.
+      if (!ev.feasible && ev.meas.walked && ev.meas.device_fits && !ev.meas.pinned_fits && !ev.budget_truncated &&
+          !pricer.certify && !streamed_weights.empty()) {
+        const bool has_pin_mask = input.pinned_in_other_phase.size() == m.objects.size();
+        const bool has_move_src = input.move_in_source.size() == m.objects.size();
+        std::vector<int> demote_cands;
+        demote_cands.reserve(streamed_weights.size());
+        for (int id : streamed_weights) {
+          if (wp.host_pageable[size_t(id)] != 0) continue;
+          if (has_pin_mask && input.pinned_in_other_phase[size_t(id)] != 0) continue;
+          demote_cands.push_back(id);
+        }
+        if (!demote_cands.empty()) {
+          std::stable_sort(demote_cands.begin(), demote_cands.end(), [&](int a, int b) {
+            const bool dev_a = has_move_src && input.move_in_source[size_t(a)] == kMoveInDeviceOnly;
+            const bool dev_b = has_move_src && input.move_in_source[size_t(b)] == kMoveInDeviceOnly;
+            if (dev_a != dev_b) return dev_a;
+            const auto& ma = meta[size_t(a)];
+            const auto& mb = meta[size_t(b)];
+            if (ma.pulls.size() != mb.pulls.size()) return ma.pulls.size() < mb.pulls.size();
+            const int fa = ma.pulls.empty() ? -1 : ma.pulls.front();
+            const int fb = mb.pulls.empty() ? -1 : mb.pulls.front();
+            if (fa != fb) return fa > fb;
+            return a > b;
+          });
+          WalkPlan wp_demote = wp;
+          if (wp_demote.stage_ahead <= 0) wp_demote.stage_ahead = 1;
+          EvaluatedPlan ev_d = ev;
+          size_t cursor = 0;
+          while (ev_d.meas.walked && !ev_d.meas.pinned_fits && !ev_d.budget_truncated &&
+                 cursor < demote_cands.size()) {
+            const uint64_t deficit = ev_d.meas.pinned_deficit_bytes;
+            uint64_t freed = 0;
+            while (cursor < demote_cands.size() && (freed == 0 || freed < deficit)) {
+              const int id = demote_cands[cursor++];
+              if (wp_demote.host_pageable[size_t(id)] != 0) continue;
+              wp_demote.host_pageable[size_t(id)] = 1;
+              freed += m.objects[size_t(id)].bytes;
+            }
+            if (freed == 0) break;
+            ev_d = eval_wp(wp_demote);
+            if (ev_d.feasible) return ev_d;
+          }
+          if (ev_d.meas.walked && ev_d.meas.pinned_peak_bytes < ev.meas.pinned_peak_bytes) {
+            ev = std::move(ev_d);
+          }
+        }
       }
     }
     latch_truncation(ev);
@@ -2094,6 +2147,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   pricer.budget = budget;
   pricer.pricing = pricing;
   pricer.source_timing = !pricing || !certify;
+  pricer.certify = certify;
   // KV room is V - workspace - max(permanent weights, weights in use). Both sets can overlap.
   // The actual walk charges their union, the prefetch buffers and their packing.
   uint64_t permanent = 0;

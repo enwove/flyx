@@ -905,6 +905,25 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   const int rc = (p.phase == 1) ? req.api->enter_decode(req.bmodel, &cplan)
                                 : req.api->enter_prefill(req.bmodel, &cplan);
   if (rc != 0) {
+    // If the backend reclaimed pinned weights on OOM and reported updated live host tiers, reconcile
+    // host_pageable_keys_ so a retry immediately plans against the true post-reclaim host layout.
+    if (!live_host_tier.empty()) {
+      bool changed = false;
+      for (uint32_t i = 0; i < cplan.n_objects; ++i) {
+        const uint8_t live = live_host_tier[i];
+        if (live > 1u) continue;
+        const flyx_res_object& fo = entry->flat.objects[i];
+        if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
+        const uint64_t k = fo.key;
+        if (live == 1u) {
+          changed |= session_pinned_keys_.erase(k) > 0;
+          if (has_fixed_host_tiers_) changed |= host_pageable_keys_.insert(k).second;
+        } else if (has_fixed_host_tiers_) {
+          changed |= host_pageable_keys_.erase(k) > 0;
+        }
+      }
+      if (changed) mark_inputs_changed();
+    }
     out.failure = PrepareFailure::backend_unknown;
     const char* op = (p.phase == 1) ? "enter_decode" : "enter_prefill";
     const char* berr = req.api->last_error ? req.api->last_error() : "resource publish failed";

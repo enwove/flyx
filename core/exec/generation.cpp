@@ -1589,10 +1589,19 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     auto prep = plan_remaining_prefill(align);
     result_.plan_ms += prep.plan_ms;
     if (!prep.ok) {
-      // Only a narrowed first pass's bind refused before the backend is solved again (once, the whole remaining
-      // prompt); a solve that found no plan, or bound the plan's own pass, fails as before.
+      // Re-solve once before failing when a narrowed first pass, a live-budget drift between plan() and prepare(),
+      // or a transient host/WDDM pinned OOM (after backend emergency reclaim updated live host tiers) refused the bind.
       const bool narrowed = prep.passes && prep.passes->first().narrowed;
-      if (prep.failure != exec::PrepareFailure::rejected || recomputed || !narrowed) return fail(prep.error, false);
+      const bool budget_drift = prep.plan.ok && !prep.allocated.ok && prep.allocated.budget_checked;
+      const bool oom_reclaimed =
+          prep.plan.ok && !prep.allocated.ok && prep.failure == exec::PrepareFailure::backend_unknown &&
+          (prep.error.find("out of memory") != std::string::npos ||
+           prep.error.find("setting host+device access") != std::string::npos ||
+           prep.error.find("pinned allocation refused") != std::string::npos);
+      if (recomputed ||
+          (prep.failure == exec::PrepareFailure::rejected && !narrowed && !budget_drift) ||
+          (prep.failure != exec::PrepareFailure::rejected && !oom_reclaimed))
+        return fail(prep.error, false);
       recomputed = true;
       continue;
     }

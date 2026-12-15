@@ -1342,6 +1342,34 @@ void test_pre_phase2_load_relieves_pageable_spill_via_single_copy() {
         "fixed pageable backing stays in place when all staging is hidden");
   check(fixed.resident_weight_bytes < res.resident_weight_bytes,
         "fixed host tiers do not promote extra pinned weights to relieve spill");
+
+  // When a live pinned budget tightens below published fixed pinned weights (e.g., WDDM pressure or
+  // newly evicted single-copy GPU residents with no pinned slab), demote only the minimum excess
+  // streamed pinned weights (preferring GPU-only single-copy objects) while never promoting existing
+  // pageable weights.
+  auto tight_pin = in;
+  tight_pin.budgets.device_bytes = 40 * MiB;  // forces streaming across layers
+  tight_pin.budgets.pinned_bytes = 70 * MiB;  // below 80 MiB fixed-pinned + stage ring
+  tight_pin.budgets.ram_bytes = 300 * MiB;
+  tight_pin.decode_held_peak_bytes = 0;
+  tight_pin.move_in_source.assign(16, plan::kMoveInNoDeviceCopy);
+  tight_pin.move_in_source[2] = plan::kMoveInDeviceOnly;
+  tight_pin.move_in_source[3] = plan::kMoveInDeviceOnly;
+  const auto demoted = plan::solve_prefill_residency(tight_pin);
+  check(demoted.ok && demoted.walk_result.host_peak_bytes <= tight_pin.budgets.pinned_bytes,
+        "fixed host tiers demote minimum streamed pinned weights when live pinned budget tightens");
+  if (demoted.ok) {
+    bool kept_existing_pg = true;
+    for (int l = 8; l < 16; ++l) {
+      if (demoted.walk_plan.keep[size_t(l)] == Keep::streamed && demoted.walk_plan.host_pageable[size_t(l)] == 0) {
+        kept_existing_pg = false;
+      }
+    }
+    check(kept_existing_pg, "pinned-shortfall demotion never promotes already-pageable weights");
+    const bool preferred_dev_only =
+        demoted.walk_plan.host_pageable[2] == 1 || demoted.walk_plan.host_pageable[3] == 1;
+    check(preferred_dev_only, "pinned-shortfall demotion prefers newly evicted device-only objects first");
+  }
 }
 
 }  // namespace

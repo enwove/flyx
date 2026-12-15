@@ -3294,9 +3294,8 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     solver_search_truncated = solved.budget_exhausted;
     if (solved.ok) solved_idx = ci;
     if (solved.ok || solver_search_truncated || !automatic) break;
-    // A fixed host layout cannot shrink the first pageable layer by changing the row width.
-    // Fall back to mapped access when the staging ring cannot be funded.
-    if (solved.fail_kind == ResidencyFailKind::pinned && req.state.weight_tiers_fixed()) break;
+    // A narrower pass width uses less workspace VRAM, leaving more weights resident on GPU and shrinking
+    // both streamed pinned weights and the staging ring; keep searching narrower shapes on pinned shortfalls.
   }
   // The ranking above estimates each shape's pinned-RAM spill; a winner that spills to pageable RAM or needs a stage
   // ring pays bounce copies and a pinned allocation the estimate may misjudge.  Quote the first narrower kernel width
