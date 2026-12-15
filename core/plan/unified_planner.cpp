@@ -595,7 +595,7 @@ class PrefillPricer {
   // plan's own order and sub-batch (UnifiedExecutionLoop::prepare_step binds the plan), any other on its own pass
   // shape (project_prefill_pass); rows, position and context the pass's (PlanAllocator's manifest_request).
   ManifestRequest pass_request(const PrefillPass& p, const HandPlanShape& shape) const {
-    const bool whole_first = p.index == 0 && !p.narrowed;
+    const bool whole_first = p.index == 0 && !p.narrowed && p.order == shape.order;
     ManifestOrder order = p.order;
     int sub = p.sub_rows;
     if (whole_first) {
@@ -2802,11 +2802,17 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   const int min_sh = std::min({rows, max_sub, wide_floor});
   std::vector<HandPlanShape> cands = req.candidate_shapes;
   if (cands.empty()) {
+    // Multi-slice layer_by_layer manifests assume slice_rows(rows, sub_rows) from row 0; when pos_begin is not a
+    // multiple of prefill_align (> 1), layer_major_boundaries shifts sub-pass cuts onto alignment boundaries (and may
+    // add a slice), so plan-active layer_by_layer admission refuses unaligned starts (backends/cuda/regions/plan.cpp).
+    const bool unaligned_start =
+        req.work.prefill_passes && req.work.prefill_passes->align > 1 &&
+        (req.work.prefill_passes->begin % req.work.prefill_passes->align) != 0;
     cands = default_candidate_shapes(rows, min_sh, max_sub);
     std::erase_if(cands, [&](const HandPlanShape& sh) {
       if (sh.order != ManifestOrder::layer_by_layer) return false;
       const int pass = sh.pass_rows > 0 ? sh.pass_rows : rows;
-      return !req.state.allow_layer_by_layer || int64_t(pass) > int64_t(sh.sub_rows) * 8;
+      return !req.state.allow_layer_by_layer || unaligned_start || int64_t(pass) > int64_t(sh.sub_rows) * 8;
     });
   }
 

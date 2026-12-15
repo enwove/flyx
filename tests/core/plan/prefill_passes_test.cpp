@@ -289,6 +289,30 @@ void test_explicit_and_backend_caps() {
     CHECK(p_cap.size() == 16 && p_cap[0].rows == 2048 && p_cap[0].order == ManifestOrder::pass_by_pass &&
           p_cap[0].sub_rows == 0);
   }
+
+  // Unaligned follow-up start (pos % align != 0, align > 1): layer_by_layer cannot run multi-slice aligned manifests,
+  // so max_rows caps the pass width and unaligned passes run pass_by_pass; aligned starts keep layer_by_layer.
+  lim.limits.max_rows = 16384;
+  CHECK(make_ok(inputs(8001, 8001 + 7571, 64, 256), shape(7571, 7571, ManifestOrder::layer_by_layer, 4096), &s,
+                lim.reader()));
+  {
+    const auto pu = all(s);
+    CHECK(pu.size() == 1 && pu[0].rows == 7571 && pu[0].order == ManifestOrder::pass_by_pass && pu[0].sub_rows == 0);
+  }
+  CHECK(make_ok(inputs(91750, 91750 + 34350, 64, 256), shape(34350, 34350, ManifestOrder::layer_by_layer, 16384), &s,
+                lim.reader()));
+  {
+    const auto pu34 = all(s);
+    CHECK(s.width() == 16384 && pu34.size() == 3 && pu34[0].rows == 16384 &&
+          pu34[0].order == ManifestOrder::pass_by_pass && pu34[0].sub_rows == 0);
+  }
+  CHECK(make_ok(inputs(8000, 8000 + 34350, 64, 256), shape(34350, 34350, ManifestOrder::layer_by_layer, 16384), &s,
+                lim.reader()));
+  {
+    const auto pa34 = all(s);
+    CHECK(s.width() == 34350 && pa34.size() == 1 && pa34[0].order == ManifestOrder::layer_by_layer &&
+          pa34[0].sub_rows == 16384);
+  }
 }
 
 // The cover is refused before anything binds.
@@ -407,7 +431,8 @@ std::vector<OldPass> old_unified(int pos0, int n, const std::vector<int>& cuts, 
   if (explicit_chunk > 0) capped_pass = std::min(capped_pass, explicit_chunk);
   if (base_cap > 0 && capped_pass > base_cap) {
     const int max_r = get_limits().max_rows;
-    const bool lbl_sub_fits = sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 &&
+    const bool aligned_lbl_start = align <= 1 || (pos0 % align) == 0;
+    const bool lbl_sub_fits = aligned_lbl_start && sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 &&
                               sh.sub_rows < capped_pass && max_r > 0 && sh.sub_rows <= max_r;
     if (max_r > 0 && !lbl_sub_fits) capped_pass = std::max(base_cap, std::min(capped_pass, max_r));
   }
@@ -504,8 +529,11 @@ void test_same_passes_as_old_unified_split() {
     for (size_t i = 0; same && i < ps.size(); ++i) {
       same = ps[i].rows == old[i].rows && ps[i].crossed == old[i].crossed && ps[i].pos == pos &&
              ps[i].index == int(i) && ps[i].last == (i + 1 == ps.size());
-      // Every later pass ran under the old projection's shape (unified_pass_plan): lbl below its sub-batch is pbp.
-      const bool lbl = sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < ps[i].rows;
+      // Every later pass ran under the old projection's shape (unified_pass_plan): lbl below its sub-batch or at an
+      // unaligned start (align > 1) is pbp.
+      const bool aligned_cur = align <= 1 || (pos % align) == 0;
+      const bool lbl = aligned_cur && sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 &&
+                       sh.sub_rows < ps[i].rows;
       same = same && ps[i].order == (lbl ? ManifestOrder::layer_by_layer : sh.order == ManifestOrder::layer_by_layer
                                                                                ? ManifestOrder::pass_by_pass
                                                                                : sh.order);

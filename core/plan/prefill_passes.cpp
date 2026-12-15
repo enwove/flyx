@@ -84,8 +84,10 @@ PrefillSplitStatus PrefillPassSplit::step(const PrefillPassCursor& at, PrefillPa
   p.rows = int(end - cur);
   p.order = planned_.order;
   p.sub_rows = planned_.sub_rows;
-  if (p.order == interfaces::ManifestOrder::layer_by_layer && (p.sub_rows <= 0 || p.sub_rows >= p.rows)) {
-    p.order = interfaces::ManifestOrder::pass_by_pass;  // one sub-batch a visit: the same steps
+  const bool unaligned_lbl = in.align > 1 && (cur % in.align) != 0;
+  if (p.order == interfaces::ManifestOrder::layer_by_layer &&
+      (p.sub_rows <= 0 || p.sub_rows >= p.rows || unaligned_lbl)) {
+    p.order = interfaces::ManifestOrder::pass_by_pass;  // one sub-batch a visit, or unaligned start
     p.sub_rows = 0;
   }
   p.crossed = crossed;
@@ -122,7 +124,8 @@ PrefillSplitStatus PrefillPassSplit::make(PrefillPassInputs in, const HandPlanSh
       if (err) *err = "prefill passes: a pass wider than the base pass needs seq_limits";
       return PrefillSplitStatus::needs_limits;
     }
-    const bool lbl_sub_fits = planned.order == interfaces::ManifestOrder::layer_by_layer &&
+    const bool aligned_lbl_start = in.align <= 1 || (in.begin % in.align) == 0;
+    const bool lbl_sub_fits = aligned_lbl_start && planned.order == interfaces::ManifestOrder::layer_by_layer &&
                               planned.sub_rows > 0 && planned.sub_rows < width &&
                               in.limits->max_rows > 0 && planned.sub_rows <= in.limits->max_rows;
     if (in.limits->max_rows > 0 && !lbl_sub_fits) {

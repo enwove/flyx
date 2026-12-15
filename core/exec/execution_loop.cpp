@@ -240,7 +240,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       return out;
     }
     const plan::PrefillPass first = split.first();
-    if (first.narrowed) {
+    if (first.narrowed || first.order != out.plan.shape.order) {
       out.bound_shape = plan::prefill_pass_shape(first);
       preq.work.rows = first.rows;
       preq.work.prefill_passes.reset();
