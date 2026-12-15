@@ -1118,10 +1118,29 @@ void debit_extra_arenas(plan::PrefillBudgets& budget, const flyx_seq_size& size,
 }
 }  // namespace
 
-bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running,
-                            KvForecast* incoming, const plan::SessionPlan* requested) {
+bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
+                                 KvForecast* incoming, const plan::SessionPlan* requested,
+                                 plan::CtxLimit* limit_out, std::string* why_out, bool* fatal_out) {
   *incoming = {};
+  if (limit_out) *limit_out = plan::CtxLimit::kNone;
+  if (why_out) why_out->clear();
+  if (fatal_out) *fatal_out = false;
   if (!unified_manifest_load_ || !api_->kv_pool_usage || !steady_decode_budgets_) return true;
+
+  auto fail_fatal = [&](std::string msg) {
+    if (why_out) *why_out = std::move(msg);
+    if (fatal_out) *fatal_out = true;
+    return false;
+  };
+  auto fail_short = [&](plan::CtxLimit by, const char* resource, uint64_t need, uint64_t room) {
+    if (limit_out) *limit_out = by;
+    if (why_out) {
+      *why_out = std::string(resource) + " requires " + std::to_string(need) +
+                 " bytes, only " + std::to_string(room) + " available";
+    }
+    return false;
+  };
+
   std::lock_guard<std::recursive_mutex> lock(resource_plan_mu());
   const auto& plan_in = requested ? *requested : full_session_;
   const bool continuing = reuse && reuse->capacity() >= plan_in.layout.max_ctx;
@@ -1130,9 +1149,10 @@ bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvF
   work.max_ctx = continuing ? reuse->capacity() : plan_in.layout.max_ctx;
   const int64_t demand_end = work.decode_demand_end(end);
   flyx_kv_pool_usage all{}, current{};
-  if (api_->kv_pool_usage(bm_, 0, 0, &all) != 0) return false;
+  if (api_->kv_pool_usage(bm_, 0, 0, &all) != 0) return fail_fatal("cannot query shared KV pool usage");
   current = all;
-  if (id && api_->kv_pool_usage(bm_, id, demand_end, &current) != 0) return false;
+  if (id && api_->kv_pool_usage(bm_, id, demand_end, &current) != 0)
+    return fail_fatal("cannot query session KV pool usage");
 
   interfaces::BoundModelTree bound;
   if (continuing) {
@@ -1146,7 +1166,8 @@ bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvF
     layout.demand_end = demand_end;
     flyx_seq_size size{};
     std::string why;
-    if (!query_seq_geometry(api_, bm_, layout, &size, &bound.session.kv_geometry, &why)) return false;
+    if (!query_seq_geometry(api_, bm_, layout, &size, &bound.session.kv_geometry, &why))
+      return fail_fatal(why.empty() ? "cannot query session K/V geometry" : why);
     incoming->demand_device = size.demand_device;
   } else {
     bound.session.kv_geometry = load_kv_geometry_.get();
@@ -1161,7 +1182,8 @@ bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvF
   // of its forecast. Simulated peers at load have no session ID and no live pages.
   for (const auto& r : running) {
     flyx_kv_pool_usage others = all;
-    if (r.session_id && api_->kv_pool_usage(bm_, r.session_id, 0, &others) != 0) return false;
+    if (r.session_id && api_->kv_pool_usage(bm_, r.session_id, 0, &others) != 0)
+      return fail_fatal("cannot query peer session KV pool usage");
     auto difference = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
     const uint64_t device = difference(all.other_device, others.other_device);
     const uint64_t pinned = difference(all.other_pinned, others.other_pinned);
@@ -1181,8 +1203,12 @@ bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvF
     room -= bytes;
     return true;
   };
-  if (!debit(budget.device_bytes, held.device_bytes) || !debit(budget.pinned_bytes, held.pinned_bytes) ||
-      !debit(budget.ram_bytes, held.ram_bytes)) return false;
+  if (!debit(budget.device_bytes, held.device_bytes))
+    return fail_short(plan::CtxLimit::kGpu, "decode VRAM", held.device_bytes, budget.device_bytes);
+  if (!debit(budget.pinned_bytes, held.pinned_bytes))
+    return fail_short(plan::CtxLimit::kHost, "pinned decode RAM", held.pinned_bytes, budget.pinned_bytes);
+  if (!debit(budget.ram_bytes, held.ram_bytes))
+    return fail_short(plan::CtxLimit::kHost, "decode RAM", held.ram_bytes, budget.ram_bytes);
 
   // The same sparse spans and placement choices as decode, including FP8 scales and draft copies.
   auto loop = make_unified_loop_context();
@@ -1199,11 +1225,21 @@ bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvF
   request.model_name = model_file().arch();
   const auto candidate = unified_planner_.solve_decode_layout(request, end, /*use_cache=*/false);
   const auto& walk = candidate.walk_result;
-  if (!candidate.ok || !candidate.manifest || !walk.valid ||
-      (budget.device_bytes && plan::walk_device_need(walk) > budget.device_bytes) ||
-      (budget.pinned_bytes && walk.host_peak_bytes > budget.pinned_bytes) ||
-      (budget.ram_bytes && (walk.host_peak_bytes > budget.ram_bytes ||
-                            walk.private_pageable_bytes > budget.ram_bytes - walk.host_peak_bytes))) return false;
+  if (!candidate.manifest || !walk.valid)
+    return fail_fatal(candidate.error.empty() ? "cannot size the full decode layout" : candidate.error);
+  const uint64_t dev_need = plan::walk_device_need(walk);
+  if (budget.device_bytes && dev_need > budget.device_bytes)
+    return fail_short(plan::CtxLimit::kGpu, "decode VRAM", dev_need, budget.device_bytes);
+  if (!candidate.ok)
+    return fail_fatal(candidate.error.empty() ? "cannot solve decode layout" : candidate.error);
+  if (budget.pinned_bytes && walk.host_peak_bytes > budget.pinned_bytes)
+    return fail_short(plan::CtxLimit::kHost, "pinned decode RAM", walk.host_peak_bytes, budget.pinned_bytes);
+  if (budget.ram_bytes && (walk.host_peak_bytes > budget.ram_bytes ||
+                           walk.private_pageable_bytes > budget.ram_bytes - walk.host_peak_bytes)) {
+    const uint64_t ram_need = walk.host_peak_bytes +
+                              std::min(UINT64_MAX - walk.host_peak_bytes, walk.private_pageable_bytes);
+    return fail_short(plan::CtxLimit::kHost, "decode RAM", ram_need, budget.ram_bytes);
+  }
 
   const auto& layout = candidate.walk_plan;
   const uint64_t gran = std::max<uint64_t>(1, candidate.walk_granule_bytes);
@@ -1221,6 +1257,11 @@ bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvF
     }
   }
   return true;
+}
+
+bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running,
+                            KvForecast* incoming, const plan::SessionPlan* requested) {
+  return check_shared_kv_fit(end, reuse, running, incoming, requested);
 }
 
 plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
@@ -1862,6 +1903,7 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     if (!refresh_load_kv_geometry(&layout, err)) return std::nullopt;
     interfaces::BoundModelTree bound;
     bound.session.kv_geometry = load_kv_geometry_.get();
+    bound.session.context_cap = ctx;
     const auto loop = make_unified_loop_context();
     plan::PlanRequest request;
     // The solver places the full speculative round at the supplied end position. Starting
@@ -1919,6 +1961,99 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
   if (!lo) return *err = "no context fits the selected model. " + shortage, false;
   if (opt_.max_ctx != lo) select(lo);
   budget_.ctx_limit = limit;
+  return true;
+}
+
+flyx_seq_size Engine::loaded_session_size(flyx_seq_size size, int ctx) const {
+  if (kv_config_.gpu < 0 || (api_->kv_pool_usage && (size.paged || size.demand_device)))
+    size.device = plan::session_device_bill(size, true);
+  if (size.device_positions == INT32_MAX) size.device_positions = ctx;
+  return size;
+}
+
+// Re-verify `opt_.max_ctx` against the frozen post-publish `steady_decode_budgets_` using the exact
+// shared-KV admission check (`check_shared_kv_fit`). `fit_load_context` runs before `place_weights`
+// (prior to non-pool allocations such as CUDA graphs or 1-bit draft heads, expert heat seeding, and
+// OS/WDDM fluctuations during weight materialization). Under `--ctx max`, lower `opt_.max_ctx` to the
+// largest context admission will serve; under an explicit `--ctx N`, fail load with the exact shortfall.
+bool Engine::reconcile_post_publish_context(int initial_copy_host, std::string* err) {
+  if (!unified_manifest_load_ || !api_->kv_pool_usage || !steady_decode_budgets_) return true;
+
+  KvForecast forecast{};
+  plan::CtxLimit limit = plan::CtxLimit::kNone;
+  std::string shortage;
+  bool fatal = false;
+  if (check_shared_kv_fit(opt_.max_ctx, nullptr, {}, &forecast, nullptr, &limit, &shortage, &fatal))
+    return true;
+  if (fatal) {
+    if (err) *err = shortage.empty() ? "cannot size the full decode layout after publish" : shortage;
+    return false;
+  }
+  if (!opt_.ctx_max) {
+    if (err) *err = "--ctx " + std::to_string(opt_.max_ctx) + " does not fit after loading weights. " + shortage;
+    return false;
+  }
+
+  auto layout_for = [&](int ctx) {
+    auto layout = kv_config_.layout(ctx);
+    if (layout.device_positions < ctx) layout.copy_host = initial_copy_host;
+    return layout;
+  };
+
+  int lo = 0, hi = opt_.max_ctx;
+  while (hi - lo > 1) {
+    const int mid = lo + (hi - lo) / 2;
+    plan::SessionPlan probe{};
+    probe.layout = layout_for(mid);
+    flyx_seq_size sz{};
+    if (!api_->seq_size || api_->seq_size(bm_, &probe.layout, &sz) != 0) {
+      if (err) *err = "failed to size candidate context " + std::to_string(mid) + " after publish";
+      return false;
+    }
+    probe.size = loaded_session_size(sz, mid);
+    KvForecast mid_forecast{};
+    plan::CtxLimit mid_limit = plan::CtxLimit::kNone;
+    std::string mid_why;
+    bool mid_fatal = false;
+    if (check_shared_kv_fit(mid, nullptr, {}, &mid_forecast, &probe, &mid_limit, &mid_why, &mid_fatal)) {
+      lo = mid;
+    } else if (mid_fatal) {
+      if (err) *err = mid_why.empty() ? "cannot size decode layout after publish" : mid_why;
+      return false;
+    } else {
+      hi = mid;
+      limit = mid_limit;
+      shortage = std::move(mid_why);
+    }
+  }
+  if (!lo) {
+    if (err) *err = "no context fits the selected model after loading weights. " + shortage;
+    return false;
+  }
+
+  const int prev_ctx = opt_.max_ctx;
+  opt_.max_ctx = lo;
+  full_session_.layout = budget_.layout = layout_for(lo);
+  flyx_seq_size fitted{};
+  if (!api_->seq_size || api_->seq_size(bm_, &full_session_.layout, &fitted) != 0) {
+    if (err) *err = "failed to size adjusted context " + std::to_string(lo) + " after publish";
+    return false;
+  }
+  full_session_.size = loaded_session_size(fitted, lo);
+  full_session_.sizing_epoch = ++session_bill_epoch_;
+  invalidate_session_bills();
+  budget_.session_bytes = full_session_.size.device;
+  budget_.session_host_bytes = fitted.host;
+  budget_.session_host_mapped = fitted.host_mapped;
+  budget_.ctx_limit = limit;
+  if (!refresh_load_kv_geometry(&full_session_.layout, err)) return false;
+  {
+    flyx_open_options opened = loaded_open_;
+    opened.options = loaded_open_text_.c_str();
+    qsa_auto_rounded_sink_ = qsa_auto_rounding_sink(model_->desc(), opened, loaded_open_text_, opt_.max_ctx);
+  }
+  unified_planner_.clear_cache();
+  log::info("flyx: --ctx max adjusted %d -> %d tokens after publish (%s)", prev_ctx, opt_.max_ctx, shortage.c_str());
   return true;
 }
 
@@ -2099,18 +2234,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
 
   // 4. Query unpaged session size and skeleton memory to initialize Engine ledgers & budgets before phase=2.
-  auto as_loaded_session = [&](flyx_seq_size sz) {
-    if (tiers.gpu < 0 || (api_->kv_pool_usage && (sz.paged || sz.demand_device)))
-      sz.device = plan::session_device_bill(sz, true);
-    if (sz.device_positions == INT32_MAX) sz.device_positions = opt_.max_ctx;
-    return sz;
-  };
   flyx_seq_size real_loaded_size{};
   if (!api_->seq_size || api_->seq_size(bm_, &loaded_layout, &real_loaded_size) != 0) {
     const char* le = api_->last_error ? api_->last_error() : nullptr;
     return fail_load((le && *le) ? std::string(le) : "seq_size failed after unified open");
   }
-  real_loaded_size = as_loaded_session(real_loaded_size);
+  real_loaded_size = loaded_session_size(real_loaded_size, opt_.max_ctx);
 
   flyx_memory_info post_lower_mi{};
   bool have_post_lower_mi = false;
@@ -2165,7 +2294,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     flyx_seq_size fitted{};
     if (api_->seq_size(bm_, &full_session_.layout, &fitted) != 0)
       return fail_load("failed to size the selected session");
-    full_session_.size = as_loaded_session(fitted);
+    full_session_.size = loaded_session_size(fitted, opt_.max_ctx);
     budget_.session_bytes = full_session_.size.device;
     budget_.session_host_bytes = fitted.host;
     budget_.session_host_mapped = fitted.host_mapped;
@@ -2233,6 +2362,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
                                                   : resource_plan_error_);
   }
 
+  if (!reconcile_post_publish_context(loaded_layout.copy_host, &capacity_error)) return fail_load(capacity_error);
+
   // 6. Tail session room reconciliation at live post-publish memory.
   if (api_->memory) {
     const exec::SessionCounts counts = session_counts();
@@ -2245,7 +2376,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       if (api_->seq_size(bm_, &full_session_.layout, &live_size) != 0)
         return fail_load(api_->last_error && api_->last_error() ? api_->last_error()
                                                                 : "seq_size failed at the end of unified load");
-      live_size = as_loaded_session(live_size);
+      live_size = loaded_session_size(live_size, opt_.max_ctx);
       exec::CommittedSessionBills bills;
       std::string bills_why;
       if (!probe_session_bills(full_session_.layout, &bills, &bills_why))
@@ -3070,14 +3201,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     dec_sh.rows = 0;
     dec_sh.pass_rows = 0;
     plan::PrefillBudgets post_b;
-    const uint64_t synced_device_bytes =
-        prefill_budgets(dec_sh, &post_b, nullptr)
-            ? plan::synced_steady_decode_device_bytes(steady_decode_budgets_->device_bytes, post_b.device_bytes)
-            : steady_decode_budgets_->device_bytes;
-    if (synced_device_bytes != steady_decode_budgets_->device_bytes) {
+    if (prefill_budgets(dec_sh, &post_b, nullptr)) {
+      const uint64_t synced_device_bytes =
+          plan::synced_steady_decode_device_bytes(steady_decode_budgets_->device_bytes, post_b.device_bytes);
+      const uint64_t synced_pinned_bytes =
+          plan::synced_steady_decode_device_bytes(steady_decode_budgets_->pinned_bytes, post_b.pinned_bytes);
+      const uint64_t synced_ram_bytes =
+          plan::synced_steady_decode_device_bytes(steady_decode_budgets_->ram_bytes, post_b.ram_bytes);
       const uint64_t frozen_before = steady_decode_budgets_->device_bytes;
+      const bool dev_changed = synced_device_bytes != frozen_before;
       steady_decode_budgets_->device_bytes = synced_device_bytes;
-      if (opt_.verbose) {
+      steady_decode_budgets_->pinned_bytes = synced_pinned_bytes;
+      steady_decode_budgets_->ram_bytes = synced_ram_bytes;
+      if (dev_changed && opt_.verbose) {
         flyx_memory_info post_mi{};
         const bool have_mi = api_->memory && api_->memory(bm_, &post_mi) == 0;
         const auto mib = [](uint64_t bytes) { return double(bytes) / double(1ull << 20); };

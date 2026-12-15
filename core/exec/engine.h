@@ -739,7 +739,13 @@ class Engine {
   // known (the backend failed to tell).
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
   void initialize_load_prices();
+  flyx_seq_size loaded_session_size(flyx_seq_size size, int ctx) const;
   bool fit_load_context(const flyx_memory_info& memory, std::string* err);
+  bool check_shared_kv_fit(int end, const Session* reuse, const std::vector<KvForecast>& running,
+                           KvForecast* incoming, const plan::SessionPlan* requested,
+                           plan::CtxLimit* limit_out = nullptr,
+                           std::string* why_out = nullptr, bool* fatal_out = nullptr);
+  bool reconcile_post_publish_context(int initial_copy_host, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (paged_skeleton=1, zero target weight I/O, zero LayerRing/MappedExperts),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
