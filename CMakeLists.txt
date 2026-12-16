@@ -318,6 +318,11 @@ add_library(flyx_app_support STATIC
     apps/flyx-server/hub_search.cpp
     apps/common/sampling_defaults.cpp apps/common/engine_flags.cpp apps/common/numbers.cpp apps/common/model_source.cpp)
 target_link_libraries(flyx_app_support PUBLIC flyx_core Threads::Threads)
+set(FLYX_VERSION_DEFS FLYX_VERSION="${PROJECT_VERSION}"
+                      FLYX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
+                      FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
+                      FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
+target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
 # Both executables share the commands, server and dashboard. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
     apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp apps/flyx-cli/shape_flags.cpp
@@ -327,14 +332,11 @@ add_library(flyx_cli_objects OBJECT
     apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp
     ${FLYX_DASHBOARD_CPP})
 target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support)
+target_compile_definitions(flyx_cli_objects PRIVATE ${FLYX_VERSION_DEFS})
 if(WIN32)
   target_sources(flyx_cli_objects PRIVATE apps/flyx-cli/flyx.rc)
   target_link_libraries(flyx_cli_objects PUBLIC iphlpapi)
 endif()
-target_compile_definitions(flyx_cli_objects PRIVATE FLYX_VERSION="${PROJECT_VERSION}"
-                                   FLYX_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}
-                                   FLYX_VERSION_MINOR=${PROJECT_VERSION_MINOR}
-                                   FLYX_VERSION_PATCH=${PROJECT_VERSION_PATCH})
 set_source_files_properties(${FLYX_DASHBOARD_CPP} PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 add_executable(flyx-cli apps/flyx-cli/entry.cpp)
 target_link_libraries(flyx-cli PRIVATE flyx_cli_objects)
@@ -353,7 +355,7 @@ set(FLYX_PCH_HTTP ${CMAKE_SOURCE_DIR}/third_party/httplib/httplib.h)
 target_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
 target_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
 target_precompile_headers(flyx_app_support PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
-target_precompile_headers(flyx_cli_objects PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
+target_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
 
 # ---- backends: one loadable module each ---------------------------------------------
 # Pure-CPU SIMD and thread-pool routines shared by the CUDA backend's cold/hybrid expert offload,
