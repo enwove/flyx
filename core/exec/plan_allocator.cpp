@@ -95,6 +95,11 @@ bool fits(const plan::WalkResult& peaks, const plan::PrefillBudgets& b) {
 
 uint64_t device_need(const plan::WalkResult& w) { return plan::walk_device_need(w); }
 
+uint64_t device_limit(uint64_t live, uint64_t ceiling) {
+  if (!live || !ceiling) return std::max(live, ceiling);
+  return std::min(live, ceiling);
+}
+
 // The bound pass has the pass shape the plan's walk was solved for (its manifest request's pass, order and
 // sub-batch). A decode round's row count is the round's, not the layout's; a plan without a manifest is own only when
 // its hash, over its own shape, reproduced on the bound manifest.
@@ -260,25 +265,24 @@ PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, co
   return k;
 }
 
-bool PlanAllocator::matches_active(const CompileKey& k, uint64_t* matched_layout_hash) const {
+bool PlanAllocator::matches_active(const CompileKey& k, uint64_t budget, uint64_t* matched_layout_hash) const {
   if (!active_valid_) return false;
-  auto matches_one = [&](const CompileKey& active) noexcept -> bool {
-    if (active.pos_begin != kAnyPos) return k == active;
-    CompileKey any = k;
-    any.pos_begin = kAnyPos;
-    return any == active;
-  };
-  if (matches_one(active_key_)) {
-    if (matched_layout_hash) *matched_layout_hash = active_layout_hash_;
-    return true;
-  }
-  if (active_phase_ == 1 && k.phase == interfaces::ManifestPhase::decode) {
-    for (const ActiveDecodeEntry& e : active_decode_keys_) {
-      if (matches_one(e.key)) {
-        if (matched_layout_hash) *matched_layout_hash = e.layout_hash;
-        return true;
-      }
+  auto matches_one = [&](const ActiveEntry& active) noexcept -> bool {
+    if (budget && active.padded_need > budget) return false;
+    if (active.key.pos_begin == kAnyPos) {
+      CompileKey any = k;
+      any.pos_begin = kAnyPos;
+      if (any != active.key) return false;
+    } else if (k != active.key) {
+      return false;
     }
+    *matched_layout_hash = active.layout_hash;
+    return true;
+  };
+  if (matches_one(active_)) return true;
+  if (active_phase_ == 1 && k.phase == interfaces::ManifestPhase::decode) {
+    for (const ActiveEntry& e : active_decode_keys_)
+      if (matches_one(e)) return true;
   }
   return false;
 }
@@ -304,11 +308,10 @@ void PlanAllocator::recompute_decode_pool_hash() {
 
 void PlanAllocator::invalidate() noexcept {
   active_valid_ = false;
-  active_key_ = CompileKey{};
+  active_ = {};
   active_decode_keys_.clear();
   active_phase_ = -1;
   active_kv_indexed_ = false;
-  active_layout_hash_ = 0;
   active_recheck_ = false;
   active_peaks_ = plan::WalkResult{};
   active_layers_.clear();
@@ -407,7 +410,7 @@ void PlanAllocator::seed_last_decode_keys(const std::unordered_set<uint64_t>& re
 void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st) const {
   st->active_phase = active_phase_;
   st->active_kv_indexed = active_kv_indexed_;
-  st->active_layout_hash = active_layout_hash_;
+  st->active_layout_hash = active_.layout_hash;
   st->host_tiers_fixed = has_fixed_host_tiers_;
   st->single_copy_experts = single_copy_experts_;
 }
@@ -491,12 +494,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
 
   const interfaces::ManifestRequest mr = manifest_request(req, p);
   const CompileKey ckey = make_key(req, p, mr, carried_bytes);
+  const uint64_t limit = device_limit(prefetched_budget ? prefetched_budget->device_bytes : 0,
+                                       req.device_budget_ceiling_bytes);
 
   // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
   // A prefill pass's budgets move with other sessions between passes: its bound peaks are checked again (one query a
   // pass). A decode round's never are: the steady fast path makes no query.
   uint64_t matched_layout_hash = 0;
-  if (matches_active(ckey, &matched_layout_hash)) {
+  if (matches_active(ckey, limit, &matched_layout_hash)) {
     if (active_recheck_ &&
         !check_live_budget(req, req.shape(), active_peaks_, &out, nullptr,
                            prefetch_budget ? &prefetched_budget : nullptr))
@@ -512,6 +517,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   any_pos_key.pos_begin = kAnyPos;
   auto it = cache_.find(any_pos_key);
   if (it == cache_.end()) it = cache_.find(ckey);
+  // A compact walk can still fit after another session takes the room used by stationary slots.
+  // Repack only on that boundary. Keying by free memory would defeat reuse on every small fluctuation.
+  if (it != cache_.end() && limit && it->second.padded_need > limit) {
+    cache_.erase(it);
+    it = cache_.end();
+  }
 
   CompiledEntry* entry = nullptr;
   if (it != cache_.end()) {
@@ -662,27 +673,37 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // Build core-owned PoolLayout for this pass's resident objects.
     plan::PoolLayoutRequest lreq;
     lreq.fixed_va.assign(manifest.objects.size(), 0);
-    uint64_t packable_sum = 0;
+    const uint64_t gran = ckey.granule_bytes > 0 ? ckey.granule_bytes : (2ull << 20);
+    const auto round_up = [gran](uint64_t bytes) { return ((bytes + gran - 1) / gran) * gran; };
+    uint64_t packable_sum = 0, fixed_weights = 0;
     for (const auto& o : manifest.objects) {
       const size_t id = size_t(o.id);
       if (id >= wp.keep.size() || wp.keep[id] != plan::Keep::resident || o.bytes == 0) continue;
       lreq.objects.push_back(o.id);
       if (!is_weight_kind(o.kind) || fixed_va_weight_keys_.count(key_of(o)) != 0) {
         lreq.fixed_va[id] = 1;
+        if (is_weight_kind(o.kind)) fixed_weights += round_up(o.bytes);
       } else {
         packable_sum += (o.bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
       }
     }
     plan::PoolLayout active_pool_layout;
-    const uint64_t gran = ckey.granule_bytes > 0 ? ckey.granule_bytes : (2ull << 20);
     const uint64_t prev_end = std::max(cur_decode_layout.end_bytes, decode_pool_end_bytes_);
-    const uint64_t prev_ceil = prev_end > 0 ? (((prev_end + gran - 1) / gran) * gran) : 0;
-    const uint64_t pack_ceil = packable_sum > 0 ? (((packable_sum + gran - 1) / gran) * gran) : 0;
+    const uint64_t floor_aligned = p.phase == 0
+        ? (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1)
+        : 0;
+    const uint64_t packed = round_up(floor_aligned + packable_sum);
+    // The walk prices a dense pool plus the current session's active KV spans, workspace and staging.
+    // Keeping old offsets spends *additional* pages on holes. Only the walk's spare granules can pay for
+    // those, even when the previous decode already mapped them. A zero budget means no ceiling supplied.
+    const uint64_t compact_need = std::max(device_need(wr), packed + fixed_weights);
+    const uint64_t spare = limit - std::min(limit, compact_need);
+    const uint64_t hard_ceil = limit ? packed + (spare / gran) * gran : std::max(packed, round_up(prev_end));
+    uint64_t soft_ceil = std::clamp(round_up(prev_end), packed, hard_ceil);
     if (p.phase == 1) {
       active_pool_layout = cur_decode_layout.slots.empty()
                                ? plan::build_pool_layout(manifest, lreq)
-                               : plan::update_pool_layout(manifest, lreq, &cur_decode_layout,
-                                                          std::max(prev_ceil, pack_ceil));
+                               : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, soft_ceil);
       if (active_pool_layout.valid) {
         active_pool_layout.dual_copy_bytes = 0;
         active_pool_layout.dual_copy_boundary = 0;
@@ -700,33 +721,6 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         }
       }
     } else {
-      const uint64_t floor_aligned =
-          (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
-      const uint64_t min_prefill_ceil =
-          ((floor_aligned + packable_sum + gran - 1) / gran) * gran;
-      uint64_t soft_ceil = std::max(prev_ceil, min_prefill_ceil);
-      uint64_t hard_ceil = soft_ceil;
-      uint64_t dev_cap = (prefetched_budget && prefetched_budget->device_bytes > 0) ? prefetched_budget->device_bytes : 0;
-      if (dev_cap == 0 && req.device_budget_ceiling_bytes > 0) {
-        dev_cap = req.device_budget_ceiling_bytes;
-      }
-      if (dev_cap > 0) {
-        // prefetched_budget->device_bytes already deducts session KV/state pool demand via kv_pool_usage; only
-        // subtract non-KV fixed-VA objects. Never pull hard_ceil below soft_ceil (>= prev_ceil): [0, prev_ceil)
-        // is already mapped for decode, and pulling top-of-pool weights down into retired prefill slots saves 0
-        // pool bytes while clobbering async-eviction slots and adding round-trip relocations.
-        uint64_t non_kv_fixed_sum = 0;
-        for (const auto& o : manifest.objects) {
-          const size_t id = size_t(o.id);
-          if (id < lreq.fixed_va.size() && lreq.fixed_va[id] != 0 && o.bytes > 0 &&
-              !plan::pool_layout_fixed_kind(o.kind)) {
-            non_kv_fixed_sum += ((o.bytes + gran - 1) / gran) * gran;
-          }
-        }
-        const uint64_t avail_pool =
-            (dev_cap > non_kv_fixed_sum) ? (((dev_cap - non_kv_fixed_sum) / gran) * gran) : 0;
-        hard_ceil = std::max(soft_ceil, avail_pool);
-      }
       if (!cur_decode_layout.slots.empty() && hard_ceil > soft_ceil) {
         // When displaced decode slots (offset < floor_aligned) plus newly promoted prefill residents exceed the
         // interior bytes freed above floor_aligned, keeping stationary slots untouched requires appending the excess
@@ -778,6 +772,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     }
 
     CompiledEntry compiled;
+    const uint64_t mapped = round_up(active_pool_layout.end_bytes);
+    if (mapped > packed) {
+      const uint64_t padding = mapped - packed;
+      compiled.padded_need = compact_need + std::min(padding, UINT64_MAX - compact_need);
+    }
     compiled.flat = plan::flatten_resource_plan(
         manifest, wr, mr, 0, nullptr, &wp, &arena_plan, &active_pool_layout,
         (p.phase == 0 && !cur_decode_layout.slots.empty()) ? &cur_decode_layout : nullptr,
@@ -875,12 +874,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   flyx_res_pass_plan cplan = *entry->flat.c_pass();
   cplan.session_id = mr.session_id;
   cplan.out_active_classes_mask = &out_mask;
-  uint64_t dev_budget = live_device_budget;
-  if (req.device_budget_ceiling_bytes > 0) {
-    dev_budget = (dev_budget > 0) ? std::min(dev_budget, req.device_budget_ceiling_bytes)
-                                  : req.device_budget_ceiling_bytes;
-  }
-  cplan.device_budget_bytes = dev_budget;
+  cplan.device_budget_bytes = device_limit(live_device_budget, req.device_budget_ceiling_bytes);
   std::vector<uint8_t> live_host_tier;
   if (cplan.n_objects > 0) {
     live_host_tier.assign(cplan.n_objects, uint8_t(0xFFu));
@@ -1026,28 +1020,27 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // layer residency, and compile options did not change (PagedRuntime::load_plan keeps other sessions' KV mapped).
     const bool keep_other_sessions =
         active_valid_ && active_phase_ == 1 && !inputs_changed && !decode_pool_changed &&
-        same_shared_decode_base(active_key_, next_active_key) &&
+        same_shared_decode_base(active_.key, next_active_key) &&
         same_active_weights(active_weights_.get(), next_weights.get()) && same_layers(active_layers_, next_layers);
     if (!keep_other_sessions) {
       active_decode_keys_.clear();
     } else {
       active_decode_keys_.erase(
           std::remove_if(active_decode_keys_.begin(), active_decode_keys_.end(),
-                         [&](const ActiveDecodeEntry& e) { return e.key.session_id == next_active_key.session_id; }),
+                         [&](const ActiveEntry& e) { return e.key.session_id == next_active_key.session_id; }),
           active_decode_keys_.end());
       if (active_decode_keys_.size() >= kMaxActiveDecodeKeys) {
         active_decode_keys_.erase(active_decode_keys_.begin());
       }
     }
-    active_decode_keys_.push_back(ActiveDecodeEntry{next_active_key, entry->layout_hash});
+    active_decode_keys_.push_back({next_active_key, entry->layout_hash, entry->padded_need});
   } else {
     active_decode_keys_.clear();
   }
   active_valid_ = true;
-  active_key_ = next_active_key;
+  active_ = {next_active_key, entry->layout_hash, entry->padded_need};
   active_phase_ = p.phase;
   if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
-  active_layout_hash_ = entry->layout_hash;
   active_recheck_ = p.phase == 0;
   active_peaks_ = std::move(next_peaks);
   active_layers_.swap(next_layers);

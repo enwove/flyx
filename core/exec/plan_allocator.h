@@ -141,7 +141,7 @@ class PlanAllocator {
 
   int active_phase() const { return active_phase_; }
   bool active_kv_indexed() const { return active_kv_indexed_; }
-  uint64_t active_layout_hash() const { return active_layout_hash_; }
+  uint64_t active_layout_hash() const { return active_.layout_hash; }
   const std::vector<plan::LayerResidency2D>& active_layers() const { return active_layers_; }
   // Shared weights the last successful publish bound resident (nullptr: unknown).
   const std::shared_ptr<const plan::ActiveWeightLayout>& active_weights() const { return active_weights_; }
@@ -218,6 +218,7 @@ class PlanAllocator {
     std::shared_ptr<const plan::ActiveWeightLayout> weights;
     std::unordered_map<uint64_t, ActivePoolSlot> decode_slots;
     uint64_t decode_pool_end = 0;
+    uint64_t padded_need = 0;  // device bytes with retained holes, zero for a compact layout
     uint64_t layout_hash = 0;  // bound layout (projected or re-tiered: the bound walk's own hash)
     bool projected = false;
     bool retiered = false;
@@ -233,7 +234,7 @@ class PlanAllocator {
 
   CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
                       const interfaces::ManifestRequest& mr, uint64_t carried_prefill_bytes = 0) const;
-  bool matches_active(const CompileKey& k, uint64_t* matched_layout_hash = nullptr) const;
+  bool matches_active(const CompileKey& k, uint64_t budget, uint64_t* matched_layout_hash) const;
   void mark_inputs_changed() { ++inputs_version_; }
   // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
   static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
@@ -247,17 +248,17 @@ class PlanAllocator {
 
   // Bound state (valid only while active_valid_).
   bool active_valid_ = false;
-  CompileKey active_key_{};
-  struct ActiveDecodeEntry {
+  struct ActiveEntry {
     CompileKey key{};
     uint64_t layout_hash = 0;
+    uint64_t padded_need = 0;
   };
+  ActiveEntry active_{};
   // Concurrent sessions bound onto the same active phase=1 decode weights layout (their KV ranges stay mapped while
   // the shared decode weights layout is unchanged; cleared on invalidate(), phase=0, or any decode weight/tier change).
-  std::vector<ActiveDecodeEntry> active_decode_keys_;
+  std::vector<ActiveEntry> active_decode_keys_;
   int active_phase_ = -1;
   bool active_kv_indexed_ = false;
-  uint64_t active_layout_hash_ = 0;
   bool active_recheck_ = false;       // a prefill pass: its fast path re-checks active_peaks_ (budgets drift)
   plan::WalkResult active_peaks_;     // the bound walk's scalar peaks
   std::vector<plan::LayerResidency2D> active_layers_;
