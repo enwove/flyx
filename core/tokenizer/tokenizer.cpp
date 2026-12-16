@@ -11,29 +11,11 @@
 
 #include "core/modelfile/modelfile.h"
 #include "core/resources/core_ledger.h"
+#include "core/tokenizer/utf8.h"
 #include "utf8proc.h"
 
 namespace flyx {
 namespace {
-
-// Decode UTF-8 into code points, remembering byte offsets.  Invalid bytes
-// become U+FFFD-like placeholders of length 1 so nothing is lost.
-void decode_utf8(std::string_view s, std::vector<int32_t>* cps, std::vector<size_t>* offs) {
-  size_t i = 0;
-  while (i < s.size()) {
-    utf8proc_int32_t cp;
-    auto n = utf8proc_iterate(reinterpret_cast<const utf8proc_uint8_t*>(s.data() + i),
-                              static_cast<utf8proc_ssize_t>(s.size() - i), &cp);
-    if (n <= 0) {
-      cp = -1;
-      n = 1;
-    }
-    cps->push_back(cp);
-    offs->push_back(i);
-    i += static_cast<size_t>(n);
-  }
-  offs->push_back(s.size());
-}
 
 enum Cls : uint8_t { kOther = 0, kL = 1, kM = 2, kN = 4, kWS = 8, kCRLF = 16, kLu = 32, kLl = 64, kLo = 128 };
 
@@ -59,17 +41,9 @@ constexpr std::array<uint8_t, 128> make_ascii_cls() {
 
 constexpr std::array<uint8_t, 128> kAsciiCls = make_ascii_cls();
 
-bool is_ascii(std::string_view s) {
-  for (unsigned char c : s)
-    if (c >= 0x80) return false;
-  return true;
-}
-
-uint8_t classify(int32_t c) {
-  if (c < 0) return kOther;
-  if (c < 128) return kAsciiCls[static_cast<size_t>(c)];
+inline uint8_t classify_category(utf8proc_propval_t cat, int32_t c) noexcept {
   uint8_t r = 0;
-  switch (utf8proc_category(c)) {
+  switch (cat) {
     case UTF8PROC_CATEGORY_LU: case UTF8PROC_CATEGORY_LT:
       r |= kL | kLu; break;
     case UTF8PROC_CATEGORY_LL:
@@ -84,6 +58,60 @@ uint8_t classify(int32_t c) {
   }
   if (is_white_space(c)) r |= kWS;
   return r;
+}
+
+// True when a valid non-ASCII scalar cannot decompose, reorder, or compose as the second member of any pair under
+// utf8proc_map(..., UTF8PROC_STABLE | UTF8PROC_COMPOSE) — matching third_party/utf8proc/utf8proc.c.
+inline bool nfc_inert_non_ascii(int32_t uc, const utf8proc_property_t* p) noexcept {
+  if (p->combining_class != 0) return false;
+  if (p->decomp_seqindex != UINT16_MAX && p->decomp_type == 0) return false;
+  if (p->comb_index >= 0x8000 && p->comb_index != UINT16_MAX) return false;
+  if ((uc >= 0x1161 && uc <= 0x11C2) || (uc >= 0xAC00 && uc <= 0xD7A3)) return false;
+  return true;
+}
+
+// Single-pass inline UTF-8 decode + classification. If `all_nfc_inert` is non-null, tracks whether every byte sequence
+// is valid UTF-8 and every non-ASCII code point is NFC-inert (allowing callers to skip utf8proc_map completely).
+void decode_and_classify_utf8(std::string_view s, std::vector<int32_t>* cps, std::vector<uint8_t>* cls,
+                              std::vector<size_t>* offs, bool* all_nfc_inert = nullptr) {
+  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+  const size_t n = s.size();
+  cps->clear();
+  cls->clear();
+  offs->clear();
+  cps->reserve(n);
+  cls->reserve(n);
+  offs->reserve(n + 1);
+  bool inert = true;
+  size_t i = 0;
+  while (i < n) {
+    const uint8_t b = p[i];
+    if (b < 0x80) {
+      cps->push_back(b);
+      cls->push_back(kAsciiCls[b]);
+      offs->push_back(i);
+      ++i;
+      continue;
+    }
+    int32_t cp = -1;
+    const size_t step = decode_utf8_char(p + i, n - i, &cp);
+    if (step == 0) {
+      cps->push_back(-1);
+      cls->push_back(kOther);
+      offs->push_back(i);
+      inert = false;
+      ++i;
+      continue;
+    }
+    const utf8proc_property_t* prop = utf8proc_get_property(cp);
+    cps->push_back(cp);
+    cls->push_back(classify_category(prop->category, cp));
+    offs->push_back(i);
+    if (inert && !nfc_inert_non_ascii(cp, prop)) inert = false;
+    i += step;
+  }
+  offs->push_back(n);
+  if (all_nfc_inert) *all_nfc_inert = inert;
 }
 
 int32_t ascii_lower(int32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
@@ -309,16 +337,12 @@ void pretokenize_spans(std::string_view s, Pretokenizer kind, bool ascii_known, 
     return;
   }
   std::vector<int32_t> cp;
+  std::vector<uint8_t> cls;
   std::vector<size_t> off;
-  cp.reserve(s.size());
-  off.reserve(s.size() + 1);
-  decode_utf8(s, &cp, &off);
-  const size_t n = cp.size();
-  std::vector<uint8_t> cls(n);
-  for (size_t i = 0; i < n; ++i) cls[i] = classify(cp[i]);
+  decode_and_classify_utf8(s, &cp, &cls, &off);
   pretokenize_kind(
-      s, n, kind, [&](size_t i) { return cp[i]; }, [&](size_t i) { return cls[i]; }, [&](size_t i) { return off[i]; },
-      emit);
+      s, cp.size(), kind, [&](size_t i) { return cp[i]; }, [&](size_t i) { return cls[i]; },
+      [&](size_t i) { return off[i]; }, emit);
 }
 
 uint32_t rd32(const char* p) {
@@ -335,20 +359,37 @@ inline size_t merge_hash(uint64_t x) noexcept {
 }
 
 inline uint64_t hash_bytes(std::string_view sv) noexcept {
-  uint64_t h = 14695981039346656037ULL;
-  for (unsigned char c : sv) {
-    h ^= c;
-    h *= 1099511628211ULL;
+  const char* p = sv.data();
+  size_t n = sv.size();
+  uint64_t h = 0x9e3779b97f4a7c15ULL ^ (uint64_t(n) * 0xbf58476d1ce4e5b9ULL);
+  while (n >= 8) {
+    uint64_t w;
+    std::memcpy(&w, p, 8);
+    h = (h ^ w) * 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    p += 8;
+    n -= 8;
   }
+  if (n >= 4) {
+    uint32_t w;
+    std::memcpy(&w, p, 4);
+    h = (h ^ w) * 0x94d049bb133111ebULL;
+    h ^= h >> 31;
+    p += 4;
+    n -= 4;
+  }
+  uint64_t tail = 0;
+  for (size_t i = 0; i < n; ++i) tail |= uint64_t(static_cast<unsigned char>(p[i])) << (8 * i);
+  h ^= tail;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
   h ^= h >> 33;
   return h;
 }
 
 inline uint32_t hash_piece32(std::string_view sv) noexcept {
-  uint64_t h = hash_bytes(sv);
-  h *= 0xff51afd7ed558ccdULL;
-  h ^= h >> 33;
-  return static_cast<uint32_t>(h);
+  const uint64_t h = hash_bytes(sv);
+  return static_cast<uint32_t>(h ^ (h >> 32));
 }
 
 // Length of one valid UTF-8 character starting at s[pos], or 0 if invalid/truncated.
@@ -365,9 +406,18 @@ inline size_t utf8_char_len(std::string_view s, size_t pos) noexcept {
 std::string spaces_as_metaspace(std::string_view s) {
   std::string out;
   out.reserve(s.size() + s.size() / 4);
-  for (char c : s) {
-    if (c == ' ') out += "\xE2\x96\x81";
-    else out += c;
+  const char* p = s.data();
+  const char* const end = p + s.size();
+  while (p < end) {
+    const void* sp = std::memchr(p, ' ', static_cast<size_t>(end - p));
+    if (!sp) {
+      out.append(p, static_cast<size_t>(end - p));
+      break;
+    }
+    const auto* q = static_cast<const char*>(sp);
+    out.append(p, static_cast<size_t>(q - p));
+    out.append("\xE2\x96\x81", 3);
+    p = q + 1;
   }
   return out;
 }
@@ -376,6 +426,28 @@ std::string spaces_as_metaspace(std::string_view s) {
 
 std::string Tokenizer::nfc(std::string_view text) {
   if (text.empty() || is_ascii(text)) return std::string(text);
+  // Fast check: when every non-ASCII code point is valid UTF-8 and NFC-inert, utf8proc_map is the identity function.
+  const auto* p = reinterpret_cast<const uint8_t*>(text.data());
+  const size_t n = text.size();
+  bool inert = true;
+  for (size_t i = 0; i < n;) {
+    while (i + 8 <= n) {
+      uint64_t w;
+      std::memcpy(&w, p + i, 8);
+      if (w & 0x8080808080808080ULL) break;
+      i += 8;
+    }
+    while (i < n && p[i] < 0x80) ++i;
+    if (i >= n) break;
+    int32_t cp = -1;
+    const size_t step = decode_utf8_char(p + i, n - i, &cp);
+    if (step == 0 || !nfc_inert_non_ascii(cp, utf8proc_get_property(cp))) {
+      inert = false;
+      break;
+    }
+    i += step;
+  }
+  if (inert) return std::string(text);
   utf8proc_uint8_t* out = nullptr;
   const utf8proc_ssize_t len = utf8proc_map(reinterpret_cast<const utf8proc_uint8_t*>(text.data()),
                                             static_cast<utf8proc_ssize_t>(text.size()), &out,
@@ -879,7 +951,8 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
       if (p.empty()) continue;
       if (const PieceCacheSlot* s = find_cached_piece(p, hash_piece32(p))) {
         const int32_t* v = piece_cache_vals_.data() + s->val_off;
-        out->insert(out->end(), v, v + s->val_len);
+        if (s->val_len == 1) out->push_back(v[0]);
+        else out->insert(out->end(), v, v + s->val_len);
       } else {
         first_miss = i;
         break;
@@ -988,23 +1061,46 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
   std::vector<int32_t> out;
   out.reserve(text.size() / 3 + 16);
   std::vector<std::string_view> pieces;
+  std::vector<int32_t> cp_buf;
+  std::vector<uint8_t> cls_buf;
+  std::vector<size_t> off_buf;
   size_t seg = 0, i = 0, li = 0;
   auto flush = [&](size_t end) {
     if (end <= seg) return;
     const std::string_view raw = text.substr(seg, end - seg);
-    const bool ascii = is_ascii(raw);
-    std::string norm_buf;
-    std::string_view src = raw;
-    if (pretokenizer_ == Pretokenizer::kGemma4) {  // its spaces U+2581 first (the gemma4 pre-tokenizer's)
-      norm_buf = spaces_as_metaspace(raw);
-      src = norm_buf;
-    } else if (normalize_nfc_ && !ascii) {
-      norm_buf = nfc(raw);
-      src = norm_buf;
-    }
     pieces.clear();
-    pretokenize_spans(src, pretokenizer_, ascii && norm_buf.empty(),  // known ASCII: the raw text, unchanged
-                      [&](std::string_view piece) { pieces.push_back(piece); });
+    if (pieces.capacity() < raw.size() / 4 + 8) pieces.reserve(raw.size() / 4 + 8);
+    if (pretokenizer_ == Pretokenizer::kGemma4) {  // its spaces U+2581 first (the gemma4 pre-tokenizer's)
+      const std::string norm_buf = spaces_as_metaspace(raw);
+      pretokenize_spans(norm_buf, pretokenizer_, /*ascii_known=*/false,
+                        [&](std::string_view piece) { pieces.push_back(piece); });
+      encode_pieces(pieces, &out);
+      return;
+    }
+    if (is_ascii(raw)) {
+      pretokenize_spans(raw, pretokenizer_, /*ascii_known=*/true,
+                        [&](std::string_view piece) { pieces.push_back(piece); });
+      encode_pieces(pieces, &out);
+      return;
+    }
+    // Single-pass UTF-8 decode + classification + NFC-inertness check: when all scalars are already NFC-inert,
+    // skip utf8proc_map and run pretokenize_kind directly on the decoded buffers without a second pass.
+    bool all_nfc_inert = true;
+    decode_and_classify_utf8(raw, &cp_buf, &cls_buf, &off_buf, normalize_nfc_ ? &all_nfc_inert : nullptr);
+    if (!normalize_nfc_ || all_nfc_inert) {
+      pretokenize_kind(
+          raw, cp_buf.size(), pretokenizer_, [&](size_t k) { return cp_buf[k]; },
+          [&](size_t k) { return cls_buf[k]; }, [&](size_t k) { return off_buf[k]; },
+          [&](std::string_view piece) { pieces.push_back(piece); });
+      encode_pieces(pieces, &out);
+      return;
+    }
+    const std::string norm_buf = nfc(raw);
+    decode_and_classify_utf8(norm_buf, &cp_buf, &cls_buf, &off_buf);
+    pretokenize_kind(
+        norm_buf, cp_buf.size(), pretokenizer_, [&](size_t k) { return cp_buf[k]; },
+        [&](size_t k) { return cls_buf[k]; }, [&](size_t k) { return off_buf[k]; },
+        [&](std::string_view piece) { pieces.push_back(piece); });
     encode_pieces(pieces, &out);
   };
   // Whether [b, e) lies inside one literal span (b only grows).
