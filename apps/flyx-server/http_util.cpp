@@ -21,6 +21,7 @@
 #include "core/hub/sha256.h"
 #include "core/os/path.h"
 #include "core/resources/core_ledger.h"
+#include "core/tokenizer/utf8.h"
 #if defined(_WIN32)
 #include <winioctl.h>
 #include "core/os/win_utf8.h"
@@ -46,6 +47,53 @@ std::string dump_json(const ojson& body) {
   return body.dump(-1, ' ', false, ojson::error_handler_t::replace);
 }
 
+void append_json_string(std::string* out, std::string_view s) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  const size_t orig = out->size();
+  out->reserve(orig + s.size() + 2);
+  out->push_back('"');
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n) {
+    const size_t start = i;
+    while (i < n) {
+      const unsigned char c = static_cast<unsigned char>(s[i]);
+      if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') break;
+      ++i;
+    }
+    if (i > start) out->append(s.data() + start, i - start);
+    if (i >= n) break;
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) {
+      switch (c) {
+        case '"': out->append("\\\"", 2); break;
+        case '\\': out->append("\\\\", 2); break;
+        case '\b': out->append("\\b", 2); break;
+        case '\f': out->append("\\f", 2); break;
+        case '\n': out->append("\\n", 2); break;
+        case '\r': out->append("\\r", 2); break;
+        case '\t': out->append("\\t", 2); break;
+        default: {
+          char esc[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 0x0f]};
+          out->append(esc, 6);
+          break;
+        }
+      }
+      ++i;
+    } else {
+      const size_t len = utf8_char_bytes(s.substr(i));
+      if (!len) {
+        out->resize(orig);
+        out->append(dump_json(ojson(std::string(s))));
+        return;
+      }
+      out->append(s.data() + i, len);
+      i += len;
+    }
+  }
+  out->push_back('"');
+}
+
 void send_json(httplib::Response& res, int status, const ojson& body) {
   res.status = status;
   res.set_content(dump_json(body), "application/json");
@@ -61,18 +109,24 @@ void send_anthropic_error(httplib::Response& res, int status, const std::string&
 }
 
 bool sse_data(httplib::DataSink& sink, const ojson& payload) {
-  const std::string frame = "data: " + dump_json(payload) + "\n\n";
+  const std::string dumped = dump_json(payload);
+  std::string frame;
+  frame.reserve(dumped.size() + 8);
+  frame.append("data: ", 6);
+  frame.append(dumped);
+  frame.append("\n\n", 2);
   return sink.write(frame.data(), frame.size());
 }
 
 bool sse_event(httplib::DataSink& sink, std::string_view event, const ojson& payload) {
+  const std::string dumped = dump_json(payload);
   std::string frame;
-  frame.reserve(event.size() + 18);
-  frame.append("event: ");
+  frame.reserve(event.size() + dumped.size() + 18);
+  frame.append("event: ", 7);
   frame.append(event);
-  frame.append("\ndata: ");
-  frame.append(dump_json(payload));
-  frame.append("\n\n");
+  frame.append("\ndata: ", 7);
+  frame.append(dumped);
+  frame.append("\n\n", 2);
   return sink.write(frame.data(), frame.size());
 }
 

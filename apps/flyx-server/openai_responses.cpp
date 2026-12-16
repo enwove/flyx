@@ -15,6 +15,7 @@
 // response it continued (a chain, not a copy of the conversation per
 // response), the oldest dropped past a byte budget.
 #include <algorithm>
+#include <charconv>
 #include <functional>
 #include <optional>
 #include <unordered_map>
@@ -66,17 +67,22 @@ std::string str(const ojson& j, const char* key) {
 }
 
 // Output items as the reply arrives, in the order the model wrote them, and
-// the stream events that build them (`emit`; a no-op when not streaming).
+// the stream events that build them (`emit`; null when not streaming).
 class Output {
  public:
   using Emit = std::function<bool(const std::string& type, const ojson& event)>;
+  // Fast path for high-frequency token/argument deltas when streaming (avoids per-token ojson trees).
+  using EmitDelta = std::function<bool(std::string_view type, std::string_view item_id, int output_index,
+                                       bool has_content_index, std::string_view delta, bool with_logprobs)>;
 
-  Output(Emit emit, bool encrypted, const ResponsesNamespaces& namespaces)
-      : emit_(std::move(emit)), encrypted_(encrypted), namespaces_(namespaces) {}
+  Output(Emit emit, bool encrypted, const ResponsesNamespaces& namespaces, EmitDelta emit_delta = {})
+      : emit_(std::move(emit)), emit_delta_(std::move(emit_delta)), encrypted_(encrypted), namespaces_(namespaces) {}
 
   bool reasoning(const std::string& t) {
     if (kind_ != kReasoning && !open(kReasoning)) return false;
     text_ += t;
+    if (emit_delta_) return emit_delta_("response.reasoning_text.delta", id_, index(), true, t, false);
+    if (!emit_) return true;
     return emit_("response.reasoning_text.delta",
                  {{"item_id", id_}, {"output_index", index()}, {"content_index", 0}, {"delta", t}});
   }
@@ -107,12 +113,15 @@ class Output {
       call_item_["namespace"] = scope->second;
       call_item_["name"] = name.substr(scope->second.size() + 1);
     }
+    if (!emit_) return true;
     return emit_("response.output_item.added", {{"output_index", index()}, {"item", call_item_}});
   }
 
   bool call_delta(const std::string& delta) {
     if (delta.empty() || kind_ != kCall) return true;
     text_ += delta;
+    if (emit_delta_) return emit_delta_("response.function_call_arguments.delta", id_, index(), false, delta, false);
+    if (!emit_) return true;
     return emit_("response.function_call_arguments.delta",
                  {{"item_id", id_}, {"output_index", index()}, {"delta", delta}});
   }
@@ -130,34 +139,37 @@ class Output {
     const int i = index();
     const char* status = complete ? "completed" : "incomplete";
     if (k == kCall) {
-      bool ok = emit_("response.function_call_arguments.done",
-                      {{"item_id", id_}, {"output_index", i}, {"name", call_item_["name"]}, {"arguments", text_}});
+      bool ok = !emit_ || emit_("response.function_call_arguments.done",
+                                {{"item_id", id_}, {"output_index", i}, {"name", call_item_["name"]}, {"arguments", text_}});
       call_item_["arguments"] = text_;
       call_item_["status"] = status;
       items.push_back(std::move(call_item_));
-      return ok && emit_("response.output_item.done", {{"output_index", i}, {"item", items.back()}});
+      return ok && (!emit_ || emit_("response.output_item.done", {{"output_index", i}, {"item", items.back()}}));
     }
     ojson item, part;
-    bool ok;
+    bool ok = true;
     if (k == kReasoning) {
       thinking += text_;
       part = {{"type", "reasoning_text"}, {"text", text_}};
       item = {{"id", id_}, {"type", "reasoning"}, {"summary", ojson::array()}, {"content", ojson::array({part})},
               {"status", status}};
       if (encrypted_) item["encrypted_content"] = std::string(kReasoningMark) + text_;
-      ok = emit_("response.reasoning_text.done",
-                 {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"text", text_}});
+      if (emit_)
+        ok = emit_("response.reasoning_text.done",
+                   {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"text", text_}});
     } else {
       part = {{"type", "output_text"}, {"text", text_}, {"annotations", ojson::array()}, {"logprobs", ojson::array()}};
       item = {{"id", id_}, {"type", "message"}, {"status", status}, {"role", "assistant"},
               {"content", ojson::array({part})}};
-      ok = emit_("response.output_text.done", {{"item_id", id_}, {"output_index", i}, {"content_index", 0},
-                                               {"text", text_}, {"logprobs", ojson::array()}});
+      if (emit_)
+        ok = emit_("response.output_text.done", {{"item_id", id_}, {"output_index", i}, {"content_index", 0},
+                                                 {"text", text_}, {"logprobs", ojson::array()}});
     }
-    ok = ok && emit_("response.content_part.done",
-                     {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"part", part}});
-    items.push_back(item);
-    return ok && emit_("response.output_item.done", {{"output_index", i}, {"item", item}});
+    if (emit_)
+      ok = ok && emit_("response.content_part.done",
+                       {{"item_id", id_}, {"output_index", i}, {"content_index", 0}, {"part", part}});
+    items.push_back(std::move(item));
+    return ok && (!emit_ || emit_("response.output_item.done", {{"output_index", i}, {"item", items.back()}}));
   }
 
   ojson items = ojson::array();  // finished items
@@ -173,6 +185,7 @@ class Output {
     kind_ = k;
     text_.clear();
     id_ = new_id(k == kReasoning ? "rs_" : "msg_");
+    if (!emit_) return true;
     ojson item = k == kReasoning ? ojson{{"id", id_}, {"type", "reasoning"}, {"summary", ojson::array()},
                                          {"content", ojson::array()}, {"status", "in_progress"}}
                                  : ojson{{"id", id_}, {"type", "message"}, {"status", "in_progress"},
@@ -186,11 +199,14 @@ class Output {
 
   bool text_delta(const std::string& t) {
     text_ += t;
+    if (emit_delta_) return emit_delta_("response.output_text.delta", id_, index(), true, t, true);
+    if (!emit_) return true;
     return emit_("response.output_text.delta", {{"item_id", id_}, {"output_index", index()}, {"content_index", 0},
                                                 {"delta", t}, {"logprobs", ojson::array()}});
   }
 
   Emit emit_;
+  EmitDelta emit_delta_;
   bool encrypted_;
   const ResponsesNamespaces& namespaces_;
   Kind kind_ = kNone;
@@ -393,7 +409,7 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
   };
 
   if (!stream) {
-    Output out([](const std::string&, const ojson&) { return true; }, encrypted, namespaces);
+    Output out({}, encrypted, namespaces);
     JobEvent end = replaced ? std::move(*replaced) : collect_events(ad.job, req, ad.rec.get(), [&](JobEvent& ev) {
       if (ev.kind == JobEvent::kReasoning) out.reasoning(ev.text);
       else if (ev.kind == JobEvent::kContent) out.content(ev.text);
@@ -415,8 +431,35 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
       for (auto it = payload.begin(); it != payload.end(); ++it) ev[it.key()] = it.value();
       return sse_event(sink, type, ev);
     };
+    std::string delta_frame;
+    delta_frame.reserve(256);
+    auto append_int = [](std::string* dst, int v) {
+      char buf[16];
+      const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+      if (ec == std::errc{}) dst->append(buf, size_t(ptr - buf));
+      else dst->append(std::to_string(v));
+    };
+    auto write_delta = [&](std::string_view type, std::string_view item_id, int output_index, bool has_content_index,
+                           std::string_view delta, bool with_logprobs) {
+      delta_frame.assign("event: ");
+      delta_frame.append(type);
+      delta_frame.append("\ndata: {\"type\":");
+      append_json_string(&delta_frame, type);
+      delta_frame.append(",\"sequence_number\":");
+      append_int(&delta_frame, seq++);
+      delta_frame.append(",\"item_id\":");
+      append_json_string(&delta_frame, item_id);
+      delta_frame.append(",\"output_index\":");
+      append_int(&delta_frame, output_index);
+      if (has_content_index) delta_frame.append(",\"content_index\":0");
+      delta_frame.append(",\"delta\":");
+      append_json_string(&delta_frame, delta);
+      if (with_logprobs) delta_frame.append(",\"logprobs\":[]");
+      delta_frame.append("}\n\n", 3);
+      return sink.write(delta_frame.data(), delta_frame.size());
+    };
     bool ok = write("response.created", {{"response", r}}) && write("response.in_progress", {{"response", r}});
-    Output out(write, encrypted, namespaces);
+    Output out(write, encrypted, namespaces, write_delta);
     JobEvent ev;
     while (ok && next(&ev)) {
       superseded_as_cancelled(&ev);

@@ -29,6 +29,8 @@ inline int output_tokens(const flyx_usage& u, int stop_token = -1) {
 std::string new_id(const char* prefix);
 long long unix_now();
 std::string dump_json(const ojson& body);
+// Appends `s` as a compact JSON string literal (including quotes), byte-identical to dump_json(ojson(s)).
+void append_json_string(std::string* out, std::string_view s);
 void send_json(httplib::Response& res, int status, const ojson& body);
 void send_openai_error(httplib::Response& res, int status, const std::string& msg,
                        const char* type = "invalid_request_error", const ojson& param = nullptr,

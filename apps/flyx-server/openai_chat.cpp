@@ -203,15 +203,33 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
                                            {"model", model},
                                            {"choices", ojson::array({{{"index", 0}, {"delta", delta}, {"finish_reason", finish}}})}});
                   };
+                  std::string delta_base = "data: {\"id\":";
+                  append_json_string(&delta_base, id);
+                  delta_base += ",\"object\":\"chat.completion.chunk\",\"created\":";
+                  delta_base += std::to_string(created);
+                  delta_base += ",\"model\":";
+                  append_json_string(&delta_base, model);
+                  delta_base += ",\"choices\":[{\"index\":0,\"delta\":{";
+                  const std::string content_prefix = delta_base + "\"content\":";
+                  const std::string reasoning_prefix = delta_base + "\"reasoning_content\":";
+                  constexpr std::string_view kDeltaSuffix = "},\"finish_reason\":null}]}\n\n";
+                  std::string frame;
+                  frame.reserve(reasoning_prefix.size() + 128);
+                  auto text_chunk = [&](const std::string& prefix, std::string_view text) {
+                    frame.assign(prefix);
+                    append_json_string(&frame, text);
+                    frame.append(kDeltaSuffix);
+                    return sink.write(frame.data(), frame.size());
+                  };
                   bool ok = chunk({{"role", "assistant"}, {"content", ""}}, nullptr);
                   int calls = 0;
                   bool call_open = false;
                   JobEvent ev;
                   while (ok && next(&ev)) {
                     if (ev.kind == JobEvent::kReasoning) {
-                      ok = chunk({{"reasoning_content", ev.text}}, nullptr);
+                      ok = text_chunk(reasoning_prefix, ev.text);
                     } else if (ev.kind == JobEvent::kContent) {
-                      ok = chunk({{"content", ev.text}}, nullptr);
+                      ok = text_chunk(content_prefix, ev.text);
                     } else if (ev.kind == JobEvent::kToolCallStart) {
                       call_open = true;
                       ok = chunk({{"tool_calls", ojson::array({{{"index", calls},
@@ -292,11 +310,24 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
                                                                       {"logprobs", nullptr},
                                                                       {"finish_reason", finish}}})}});
                   };
+                  std::string text_prefix = "data: {\"id\":";
+                  append_json_string(&text_prefix, id);
+                  text_prefix += ",\"object\":\"text_completion\",\"created\":";
+                  text_prefix += std::to_string(created);
+                  text_prefix += ",\"model\":";
+                  append_json_string(&text_prefix, model);
+                  text_prefix += ",\"choices\":[{\"index\":0,\"text\":";
+                  constexpr std::string_view kTextSuffix = ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
+                  std::string frame;
+                  frame.reserve(text_prefix.size() + 128);
                   JobEvent ev;
                   bool ok = true;
                   while (ok && next(&ev)) {
                     if (ev.kind == JobEvent::kContent) {
-                      ok = chunk(ev.text, nullptr);
+                      frame.assign(text_prefix);
+                      append_json_string(&frame, ev.text);
+                      frame.append(kTextSuffix);
+                      ok = sink.write(frame.data(), frame.size());
                     } else if (ev.kind == JobEvent::kError || ev.kind == JobEvent::kDone) {
                       return finish_openai_stream(
                           sink, ev, "prompt", "text_completion", id, created, model, include_usage,

@@ -6,6 +6,7 @@
 // cache_read_input_tokens.
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <initializer_list>
@@ -225,10 +226,23 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
   }
 
   // A ping is an event of its own here (the Messages API's), not an SSE comment.
-  const std::string ping = "event: ping\ndata: " + ojson({{"type", "ping"}}).dump() + "\n\n";
+  static const std::string kPing = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
   stream_events(
-      res, ad.job, ad.served.sched, ad.rec, ping, [id, model, job = ad.job](httplib::DataSink& sink, auto& next) {
+      res, ad.job, ad.served.sched, ad.rec, kPing, [id, model, job = ad.job](httplib::DataSink& sink, auto& next) {
         auto event = [&](const char* name, const ojson& data) { return sse_event(sink, name, data); };
+        std::string delta_frame;
+        delta_frame.reserve(256);
+        auto block_delta = [&](int idx, std::string_view delta_prefix, std::string_view val) {
+          char num[16];
+          const auto [ptr, ec] = std::to_chars(num, num + sizeof(num), idx);
+          delta_frame.assign("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
+          if (ec == std::errc{}) delta_frame.append(num, size_t(ptr - num));
+          else delta_frame.append(std::to_string(idx));
+          delta_frame.append(delta_prefix);
+          append_json_string(&delta_frame, val);
+          delta_frame.append("}}\n\n", 4);
+          return sink.write(delta_frame.data(), delta_frame.size());
+        };
         flyx_usage prompt{};
         if (!job->wait_prompt_usage(&prompt, 0)) {
           // Queued or restoring the prefix: keep the stream live before message_start has its prompt counts.
@@ -294,14 +308,10 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
         while (ok && poll(&ev)) {
           if (ev.kind == JobEvent::kReasoning) {
             ok = begin("thinking", {{"type", "thinking"}, {"thinking", ""}, {"signature", ""}}) &&
-                 event("content_block_delta", {{"type", "content_block_delta"},
-                                               {"index", index},
-                                               {"delta", {{"type", "thinking_delta"}, {"thinking", ev.text}}}});
+                 block_delta(index, ",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":", ev.text);
           } else if (ev.kind == JobEvent::kContent) {
             ok = begin("text", {{"type", "text"}, {"text", ""}}) &&
-                 event("content_block_delta", {{"type", "content_block_delta"},
-                                               {"index", index},
-                                               {"delta", {{"type", "text_delta"}, {"text", ev.text}}}});
+                 block_delta(index, ",\"delta\":{\"type\":\"text_delta\",\"text\":", ev.text);
           } else if (ev.kind == JobEvent::kToolCallStart) {
             ++calls;
             call_open = true;
@@ -309,10 +319,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
                        {{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", ev.call.name}, {"input", ojson::object()}});
           } else if (ev.kind == JobEvent::kToolCallDelta) {
             if (!ev.text.empty())
-              ok = event("content_block_delta",
-                         {{"type", "content_block_delta"},
-                          {"index", index},
-                          {"delta", {{"type", "input_json_delta"}, {"partial_json", ev.text}}}});
+              ok = block_delta(index, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":", ev.text);
           } else if (ev.kind == JobEvent::kToolCall) {
             if (call_open) {
               call_open = false;

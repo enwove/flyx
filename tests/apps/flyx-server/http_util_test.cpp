@@ -737,6 +737,30 @@ void test_read_sampling() {
   }
 }
 
+void test_append_json_string() {
+  auto verify = [](std::string_view s, const char* label) {
+    std::string got = "prefix:";
+    append_json_string(&got, s);
+    const std::string want = "prefix:" + dump_json(flyx::ojson(std::string(s)));
+    check(got == want, std::string("append_json_string matches dump_json for ") + label + " (got=" + got +
+                           ", want=" + want + ")");
+  };
+  verify("", "empty");
+  // Every single ASCII byte 0x00..0x7F individually and concatenated.
+  std::string all_ascii;
+  for (int b = 0; b < 128; ++b) {
+    const std::string one(1, static_cast<char>(b));
+    verify(one, ("ascii_" + std::to_string(b)).c_str());
+    all_ascii.push_back(static_cast<char>(b));
+  }
+  verify(all_ascii, "all_ascii_0_127");
+  verify("plain token text with spaces 12345", "plain_ascii");
+  verify("quote\"backslash\\line\nret\rtab\tbell\bform\f", "common_escapes");
+  verify("UTF-8: caf\xc3\xa9 \xe4\xb8\xad\xe6\x96\x87 \xf0\x9f\x9a\x80", "valid_multibyte_utf8");
+  verify(std::string("bad\x80utf8\xff\xfe", 10), "invalid_utf8_fallback");
+  verify(std::string("trunc\xe4\xb8", 7), "truncated_utf8_fallback");
+}
+
 }  // namespace
 
 int main() {
@@ -750,5 +774,6 @@ int main() {
   test_remote_unc_and_device_paths();
   test_session_key();
   test_read_sampling();
+  test_append_json_string();
   return flyx::test::finish("http_util_test");
 }
