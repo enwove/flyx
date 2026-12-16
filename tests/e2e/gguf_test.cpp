@@ -382,8 +382,10 @@ void packed(const std::string& dir, const std::string& backend) {
 // coarser rounding than the golden cases' margins absorb): prompt lookup's rounds give plain decoding's tokens,
 // greedy and seeded, and on CUDA the unfused kernels the fused ones' and, teacher forced, the float64 backend's next
 // token at all but at most four of 24 places.
-void gpt_oss(const std::string& dir, const std::string& backend) {
-  for (const std::string stem : {"gpt_oss", "gpt_oss_f32", "gpt_oss_hd64"}) {
+void check_exact_stems(const std::string& dir, const std::string& backend,
+                       std::initializer_list<const char*> stems) {
+  for (const char* s : stems) {
+    const std::string stem = s;
     std::ifstream f(dir + "/golden_" + stem + ".json");
     const json golden = json::parse(f);
     const std::string path = dir + "/tiny_" + stem + ".gguf";
@@ -397,6 +399,39 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
             "tiny " + stem + ": transformers' tokens, prefill in passes of up to 64 rows");
     }
   }
+}
+
+std::vector<std::vector<int32_t>> make_repeated_prompts(int base, int mod) {
+  std::vector<std::vector<int32_t>> prompts;
+  for (const int n : {40, 90}) {
+    std::vector<int32_t> p;
+    for (int i = 0; i < n; ++i) p.push_back(int32_t(base + (i * 37 + n) % mod));
+    for (int i = 0; i < n; ++i) p.push_back(p[size_t(i)]);  // twice over: lookup drafts
+    prompts.push_back(std::move(p));
+  }
+  return prompts;
+}
+
+std::vector<int32_t> tokens_for_prompts(Engine& e, const std::vector<std::vector<int32_t>>& prompts, int n = 24) {
+  std::vector<int32_t> all;
+  for (const auto& p : prompts) {
+    const auto t = tokens_of(e, p, n);
+    all.insert(all.end(), t.begin(), t.end());
+  }
+  return all;
+}
+
+void count_draft_matches(const std::vector<flyx_round_result>& trace, const json& rounds, int* same, int* total) {
+  *same = *total = 0;
+  for (size_t i = 1; i < trace.size() && i - 1 < rounds.size(); ++i) {
+    const auto d = rounds[i - 1].at("drafts").get<std::vector<int32_t>>();
+    for (int j = 0; j < trace[i].n_drafts && j < int(d.size()); ++j, ++(*total))
+      *same += trace[i].drafts[j] == d[size_t(j)];
+  }
+}
+
+void gpt_oss(const std::string& dir, const std::string& backend) {
+  check_exact_stems(dir, backend, {"gpt_oss", "gpt_oss_f32", "gpt_oss_hd64"});
   const std::string path = dir + "/tiny_gpt_oss.gguf";
   std::ifstream f(dir + "/golden_gpt_oss.json");
   const json golden = json::parse(f);
@@ -747,20 +782,7 @@ void gpt_oss_thinking_budget(const std::string& dir, const std::string& backend)
 // the fused ones' and, teacher forced, the float64 backend's next token at all but at most four of 24 places (CUDA's
 // heads of 512 further: gemma4_head_dim_512).
 void gemma4_dense(const std::string& dir, const std::string& backend) {
-  for (const std::string stem : {"gemma4", "gemma4_f32", "gemma4_hd512_f32"}) {
-    std::ifstream f(dir + "/golden_" + stem + ".json");
-    const json golden = json::parse(f);
-    const std::string path = dir + "/tiny_" + stem + ".gguf";
-    auto exact = engine(path, backend, {.activations = "exact"});
-    auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
-    for (const auto& item : golden.at("cases")) {
-      const auto p = item.at("prompt").get<std::vector<int32_t>>();
-      const auto want = item.at("tokens").get<std::vector<int32_t>>();
-      check(same_tokens(tokens_of(*exact, p, int(want.size())), want), "tiny " + stem + ": transformers' tokens");
-      check(same_tokens(tokens_of(*exact_long, p, int(want.size())), want),
-            "tiny " + stem + ": transformers' tokens, prefill in passes of up to 64 rows");
-    }
-  }
+  check_exact_stems(dir, backend, {"gemma4", "gemma4_f32", "gemma4_hd512_f32"});
   const std::string path = dir + "/tiny_gemma4.gguf";
   std::ifstream f(dir + "/golden_gemma4.json");
   const json golden = json::parse(f);
@@ -1108,21 +1130,8 @@ void gemma4_head_dim_512(const std::string& dir, const std::string& backend) {
 // around both) streamed, and both; the dense model's (tiny_gemma4.gguf) dense weights streamed.  Every placement
 // gives full residency's tokens, also under prompt lookup's rounds.
 void gemma4_placed(const std::string& dir) {
-  std::vector<std::vector<int32_t>> prompts;
-  for (const int n : {40, 90}) {
-    std::vector<int32_t> p;
-    for (int i = 0; i < n; ++i) p.push_back(int32_t(32 + (i * 37 + n) % 200));  // byte tokens
-    for (int i = 0; i < n; ++i) p.push_back(p[size_t(i)]);  // twice over: lookup drafts
-    prompts.push_back(p);
-  }
-  auto tokens = [&](Engine& e) {
-    std::vector<int32_t> all;
-    for (const auto& p : prompts) {
-      const auto t = tokens_of(e, p, 24);
-      all.insert(all.end(), t.begin(), t.end());
-    }
-    return all;
-  };
+  const auto prompts = make_repeated_prompts(32, 200);
+  auto tokens = [&](Engine& e) { return tokens_for_prompts(e, prompts); };
   const json host_experts = {{"kind", "expert_group"}, {"parts", {1}}, {"keep", "host_read"}};
   const json streamed = {{"kind", "dense_weights"}, {"keep", "streamed"}};
   struct Case {
@@ -1340,21 +1349,8 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
 // whose decode moves to the solved layout).
 void gpt_oss_placed(const std::string& dir) {
   const std::string path = dir + "/tiny_gpt_oss_wide.gguf";
-  std::vector<std::vector<int32_t>> prompts;
-  for (const int n : {40, 90}) {
-    std::vector<int32_t> p;
-    for (int i = 0; i < n; ++i) p.push_back(int32_t((i * 37 + n) % 256));
-    for (int i = 0; i < n; ++i) p.push_back(p[size_t(i)]);  // twice over: lookup drafts
-    prompts.push_back(p);
-  }
-  auto tokens = [&](Engine& e) {
-    std::vector<int32_t> all;
-    for (const auto& p : prompts) {
-      const auto t = tokens_of(e, p, 24);
-      all.insert(all.end(), t.begin(), t.end());
-    }
-    return all;
-  };
+  const auto prompts = make_repeated_prompts(0, 256);
+  auto tokens = [&](Engine& e) { return tokens_for_prompts(e, prompts); };
   // The passes the backend names for a load's warm-up, given the longest pass, the alignment and the rows prefilled.
   auto warm = [](Engine& e, int32_t longest, int32_t align, int32_t prefilled) {
     int32_t out[32] = {};
@@ -1363,22 +1359,12 @@ void gpt_oss_placed(const std::string& dir) {
                                              : -1;
     return n < 0 ? std::vector<int32_t>{-1} : std::vector<int32_t>(out, out + n);
   };
-  // A load whose prompt passes keep the objects `rules` name as they say (the rest resident), in passes of `how`'s
-  // rows.  A path of this process's own: the gguf_cuda runs (pdl=0, pdl=1, fusion=0) run this test at once.
+  // A load whose prompt passes keep the objects `rules` name as they say (the rest resident), in passes of `how`'s rows.
   auto placed = [&](const json& rules, Load how) {
-    const auto plan = std::filesystem::temp_directory_path() /
-                      ("flyx-gguf-test-gpt-oss-plan-" + std::to_string(flyx::os::process_id()) + ".json");
-    {
-      std::ofstream out(plan, std::ios::binary | std::ios::trunc);
-      out << json{{"shape", {{"rows", how.prefill_chunk}, {"order", "pass_by_pass"}}},
-                  {"default_keep", "resident"},
-                  {"rules", rules}};
-    }
-    how.resource_plan_file = plan.string();
+    flyx::test::PlacementPlan plan(how.prefill_chunk, rules);
+    how.resource_plan_file = plan.path();
     std::string why;
     auto e = engine(path, "cuda", how, &why);
-    std::error_code ec;
-    std::filesystem::remove(plan, ec);
     if (!e) throw std::runtime_error("tiny gpt_oss wide, placed by " + rules.dump() + ": " + why);
     return e;
   };
@@ -2066,11 +2052,7 @@ void dspine_file(const std::string& dir, const std::string& backend) {
       std::vector<int32_t> got;
       const auto trace = traced(*spec, p, 48, &got);
       int same = 0, total = 0;
-      const json& rounds = item.at("rounds");
-      for (size_t i = 1; i < trace.size() && i - 1 < rounds.size(); ++i) {
-        const auto d = rounds[i - 1].at("drafts").get<std::vector<int32_t>>();
-        for (int j = 0; j < trace[i].n_drafts && j < int(d.size()); ++j, ++total) same += trace[i].drafts[j] == d[size_t(j)];
-      }
+      count_draft_matches(trace, item.at("rounds"), &same, &total);
       check(same_tokens(got, want) && total > 0 && (backend == "cpu_ref" ? same == total : same * 10 >= total * 9),
             std::string(file) + " beside a GGUF model: the golden tokens; drafts equal to the reference's " +
                 std::to_string(same) + " / " + std::to_string(total));
@@ -2121,11 +2103,7 @@ void dflash_file(const std::string& dir, const std::string& backend) {
       std::vector<int32_t> got;
       const auto trace = traced(*dflash, p, 48, &got);
       int same = 0, total = 0;
-      const json& rounds = item.at("rounds");
-      for (size_t i = 1; i < trace.size() && i - 1 < rounds.size(); ++i) {
-        const auto d = rounds[i - 1].at("drafts").get<std::vector<int32_t>>();
-        for (int j = 0; j < trace[i].n_drafts && j < int(d.size()); ++j, ++total) same += trace[i].drafts[j] == d[size_t(j)];
-      }
+      count_draft_matches(trace, item.at("rounds"), &same, &total);
       check(same_tokens(got, want) && total > 0 && (backend != "cpu_ref" || same == total),
             "DFlash2 from a drafter file beside a GGUF model: the golden tokens; drafts equal to the reference's " +
                 std::to_string(same) + " / " + std::to_string(total));

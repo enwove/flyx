@@ -3835,18 +3835,21 @@ int main(int argc, char** argv) {
             {"mixed f16", mixed_gguf.string(), FLYX_KV_16},
             {"mixed fp8", mixed_gguf.string(), FLYX_KV_FP8},
         };
-        constexpr int kWidths[] = {256, 512, 1024, 2048, 4096};
+        const std::vector<int> narrow_widths{256, 512, 1024, 2048, 4096};
         int reported_max_rows = 0;
-
-        for (const auto& tc : cases) {
+        struct SweepRef {
+          std::vector<float> prefill_logits;
+          std::vector<int32_t> tokens;
+        };
+        auto run_width_sweep = [&](const WidthCase& tc, const std::vector<int>& widths, int ctx,
+                                   const std::vector<int32_t>& prompt, const char* prefix, bool query_max_rows) {
           std::vector<float> ref_prefill_logits(spec.vocab_unpadded);
           std::vector<float> ref_decode_logits(spec.vocab_unpadded);
           std::vector<int32_t> ref_tokens;
-
-          for (const int w : kWidths) {
+          for (const int w : widths) {
             auto eng = load_engine(tc.path, "cuda",
-                                   {.max_ctx = 5120, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
-            if (!reported_max_rows) {
+                                   {.max_ctx = ctx, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
+            if (query_max_rows && !reported_max_rows) {
               flyx_backend_abilities abilities{};
               check(flyx_backend_query_abilities(eng->api(), eng->bmodel(), &abilities) == 0 &&
                         abilities.prefill_launch_rows > 0,
@@ -3854,8 +3857,7 @@ int main(int argc, char** argv) {
               reported_max_rows = abilities.prefill_launch_rows;
             }
             check(eng->prefill_chunk() == w,
-                  std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
-
+                  std::string(prefix) + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
             std::vector<float> prefill_logits(spec.vocab_unpadded);
             std::vector<float> decode_logits(spec.vocab_unpadded);
             std::vector<int32_t> tokens;
@@ -3863,7 +3865,7 @@ int main(int argc, char** argv) {
               Session s1(eng.get());
               std::string err;
               if (!s1.init(&err)) throw std::runtime_error("session init: " + err);
-              (void)run_gen(s1, k_prompt, 1, false);
+              (void)run_gen(s1, prompt, 1, false);
               if (eng->api()->logits(s1.seq(), 0, prefill_logits.data()) != 0)
                 throw std::runtime_error("logits(prefill) failed");
             }
@@ -3871,18 +3873,16 @@ int main(int argc, char** argv) {
               Session s2(eng.get());
               std::string err;
               if (!s2.init(&err)) throw std::runtime_error("session init: " + err);
-              tokens = run_gen(s2, k_prompt, 16, false);
+              tokens = run_gen(s2, prompt, 16, false);
               if (eng->api()->logits(s2.seq(), 0, decode_logits.data()) != 0)
                 throw std::runtime_error("logits(decode) failed");
             }
-
-            if (w == kWidths[0]) {
+            if (w == widths[0]) {
               ref_prefill_logits = std::move(prefill_logits);
               ref_decode_logits = std::move(decode_logits);
               ref_tokens = std::move(tokens);
             } else {
-              const std::string label =
-                  std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + " vs w=256";
+              const std::string label = std::string(prefix) + tc.tag + " w=" + std::to_string(w) + " vs w=256";
               check(std::memcmp(prefill_logits.data(), ref_prefill_logits.data(),
                                 ref_prefill_logits.size() * sizeof(float)) == 0,
                     label + ": bit-identical prefill logits");
@@ -3892,7 +3892,12 @@ int main(int argc, char** argv) {
                     label + ": bit-identical post-decode logits");
             }
           }
+          return SweepRef{std::move(ref_prefill_logits), std::move(ref_tokens)};
+        };
 
+        for (const auto& tc : cases) {
+          const auto ref = run_width_sweep(tc, narrow_widths, 5120, k_prompt, "Class K ", true);
+          const auto& ref_tokens = ref.tokens;
           if (tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16) {
             auto eng_ds = load_engine(tc.path, "cuda",
                                       {.speculative = true,
@@ -3923,49 +3928,8 @@ int main(int argc, char** argv) {
           if (wide_widths.back() != max_w) wide_widths.push_back(max_w);
 
           for (const auto& tc : cases) {
-            std::vector<float> ref_prefill_logits(spec.vocab_unpadded);
-            std::vector<float> ref_decode_logits(spec.vocab_unpadded);
-            std::vector<int32_t> ref_tokens;
-            for (const int w : wide_widths) {
-              auto eng = load_engine(tc.path, "cuda",
-                                     {.max_ctx = wide_ctx, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
-              check(eng->prefill_chunk() == w,
-                    std::string("Class K wide ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
-              std::vector<float> prefill_logits(spec.vocab_unpadded);
-              std::vector<float> decode_logits(spec.vocab_unpadded);
-              std::vector<int32_t> tokens;
-              {
-                Session s1(eng.get());
-                std::string err;
-                if (!s1.init(&err)) throw std::runtime_error("session init: " + err);
-                (void)run_gen(s1, long_prompt, 1, false);
-                if (eng->api()->logits(s1.seq(), 0, prefill_logits.data()) != 0)
-                  throw std::runtime_error("logits(prefill) failed");
-              }
-              {
-                Session s2(eng.get());
-                std::string err;
-                if (!s2.init(&err)) throw std::runtime_error("session init: " + err);
-                tokens = run_gen(s2, long_prompt, 16, false);
-                if (eng->api()->logits(s2.seq(), 0, decode_logits.data()) != 0)
-                  throw std::runtime_error("logits(decode) failed");
-              }
-              if (w == wide_widths[0]) {
-                ref_prefill_logits = std::move(prefill_logits);
-                ref_decode_logits = std::move(decode_logits);
-                ref_tokens = std::move(tokens);
-              } else {
-                const std::string label =
-                    std::string("Class K wide ") + tc.tag + " w=" + std::to_string(w) + " vs w=256";
-                check(std::memcmp(prefill_logits.data(), ref_prefill_logits.data(),
-                                  ref_prefill_logits.size() * sizeof(float)) == 0,
-                      label + ": bit-identical prefill logits");
-                check(same_tokens(tokens, ref_tokens), label + ": identical greedy tokens");
-                check(std::memcmp(decode_logits.data(), ref_decode_logits.data(),
-                                  ref_decode_logits.size() * sizeof(float)) == 0,
-                      label + ": bit-identical post-decode logits");
-              }
-            }
+            const auto [ref_prefill_logits, ref_tokens] =
+                run_width_sweep(tc, wide_widths, wide_ctx, long_prompt, "Class K wide ", false);
             if (tc.path == mixed_gguf.string() && tc.kv == FLYX_KV_16) {
               auto eng_ds = load_engine(tc.path, "cuda",
                                         {.speculative = true,

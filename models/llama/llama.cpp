@@ -19,7 +19,7 @@
 #include <cmath>
 #include <stdexcept>
 
-#include "models/common/decoder_tree.h"
+#include "models/common/decoder_tree_model.h"
 #include "models/drafters/registry.h"
 #include "models/dv.h"
 #include "models/gguf.h"
@@ -118,20 +118,12 @@ Config read_config(const json& c) {
   return f;
 }
 
-class Llama final : public Model {
+class Llama final : public common::DecoderTreeModel {
  public:
-  explicit Llama(const ModelFile& file) : Model(file) {}
+  explicit Llama(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
-  const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), tree_spec()); }
-  interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
-                                                       const interfaces::ManifestGenOptions& opts = {}) const override {
-    return tree_.manifest(desc(), tree_spec(), request, opts);
-  }
-  interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override {
-    return generate_tree_manifest(request).manifest;
-  }
 
  private:
   void add_layers(std::vector<flyx_node>* p) const;
@@ -140,14 +132,6 @@ class Llama final : public Model {
   std::vector<int> layers_;  // per layer: attention block, MLP block
   int dv_block_ = -1;        // DV, when it drafts
   drafters::DrafterRegistry drafters_reg_;
-  // The tree's (models/common/decoder_tree.h): per layer its mixer and FFN, the embedding and the head.
-  std::string tree_name_;
-  std::vector<int> mixers_, ffns_;
-  interfaces::ModelPassLayers tree_pass_;
-  common::DecoderTree tree_;
-  common::DecoderTreeSpec tree_spec() const {
-    return {.name = tree_name_, .mixers = mixers_, .ffns = ffns_, .pass = tree_pass_, .paged_copy = false};
-  }
 };
 
 bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -289,18 +273,7 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
     if (mb.kind != FLYX_BLOCK_MLP)
       return *err = "layer " + std::to_string(i / 2) + ": not an MLP block", false;
   }
-  tree_name_ = family;
-  for (size_t i = 0; i < layers_.size(); i += 2) {
-    mixers_.push_back(layers_[i]);
-    ffns_.push_back(layers_[i + 1]);
-  }
-  {
-    const auto& d = desc();
-    const auto& embed = d.blocks[embed_].embed;
-    const auto& head = d.blocks[head_].head;
-    tree_pass_ = {embed_, head_, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes,
-                  head.w == embed.table};
-  }
+  init_decoder_tree_pairs(family, embed_, head_, layers_);
   return true;
 }
 

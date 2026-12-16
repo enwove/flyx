@@ -984,12 +984,10 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
               err.find("remote path policy") != std::string::npos && paths.empty() && !fs::exists(denied_cache),
           "hub::fetch rejects denied PartialBlob .map path before any filesystem I/O: " + err);
   }
-  // Item 2c: hub::remove_cached retains a shared/unverified blob when allow_path denies another snapshot entry,
-  // and refuses to delete a denied target entry.
-  {
-    const fs::path cache = tmp / "remove_policy";
-    const fs::path repo = cache / "models--acme--shared-GGUF";
-    const std::string payload = "shared-model-bytes";
+  struct SharedRepo {
+    fs::path blob, snap_a, snap_b;
+  };
+  auto make_shared_blob_repo = [&](const fs::path& repo, const std::string& payload, bool sym_b = false) {
     const std::string blob_id = sha(payload, true);
     const fs::path blob = repo / "blobs" / blob_id;
     const fs::path snap_a = repo / "snapshots" / commit_a;
@@ -999,7 +997,20 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
     fs::create_directories(snap_b);
     std::ofstream(blob, std::ios::binary) << payload;
     fs::create_hard_link(blob, snap_a / "model.gguf");
-    fs::create_hard_link(blob, snap_b / "model.gguf");
+    if (sym_b) {
+      std::error_code sym_ec;
+      fs::create_symlink(fs::path("../../blobs") / blob_id, snap_b / "model.gguf", sym_ec);
+      if (sym_ec) fs::create_hard_link(blob, snap_b / "model.gguf");
+    } else {
+      fs::create_hard_link(blob, snap_b / "model.gguf");
+    }
+    return SharedRepo{blob, snap_a, snap_b};
+  };
+  // Item 2c: hub::remove_cached retains a shared/unverified blob when allow_path denies another snapshot entry,
+  // and refuses to delete a denied target entry.
+  {
+    const fs::path cache = tmp / "remove_policy";
+    const auto [blob, snap_a, snap_b] = make_shared_blob_repo(cache / "models--acme--shared-GGUF", "shared-model-bytes");
     set_env("HF_HUB_CACHE", from_path(cache));
     uint64_t freed = 0;
     std::string err;
@@ -1042,21 +1053,10 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
   {
     const fs::path cache = tmp / "remove_id_err";
     const std::string payload = "shared-identity-error-bytes";
-    const std::string blob_id = sha(payload, true);
     // 3a: symlink canonicalization error in another snapshot.
     {
-      const fs::path repo = cache / "models--acme--iderr-sym";
-      const fs::path blob = repo / "blobs" / blob_id;
-      const fs::path snap_a = repo / "snapshots" / commit_a;
-      const fs::path snap_b = repo / "snapshots" / commit_b;
-      fs::create_directories(blob.parent_path());
-      fs::create_directories(snap_a);
-      fs::create_directories(snap_b);
-      std::ofstream(blob, std::ios::binary) << payload;
-      fs::create_hard_link(blob, snap_a / "model.gguf");
-      std::error_code sym_ec;
-      fs::create_symlink(fs::path("../../blobs") / blob_id, snap_b / "model.gguf", sym_ec);
-      if (sym_ec) fs::create_hard_link(blob, snap_b / "model.gguf");
+      const auto [blob, snap_a, snap_b] =
+          make_shared_blob_repo(cache / "models--acme--iderr-sym", payload, /*sym_b=*/true);
       bool canon_err_hit = false;
       const std::string other_entry = norm(from_path(snap_b / "model.gguf"));
       flyx::hub::CacheFs canon_err_fs;
@@ -1087,16 +1087,7 @@ void secondary_cache_policy_and_traversal(const fs::path& tmp) {
     }
     // 3b: regular-file identity (equivalent) error in another snapshot.
     {
-      const fs::path repo = cache / "models--acme--iderr-eq";
-      const fs::path blob = repo / "blobs" / blob_id;
-      const fs::path snap_a = repo / "snapshots" / commit_a;
-      const fs::path snap_b = repo / "snapshots" / commit_b;
-      fs::create_directories(blob.parent_path());
-      fs::create_directories(snap_a);
-      fs::create_directories(snap_b);
-      std::ofstream(blob, std::ios::binary) << payload;
-      fs::create_hard_link(blob, snap_a / "model.gguf");
-      fs::create_hard_link(blob, snap_b / "model.gguf");
+      const auto [blob, snap_a, snap_b] = make_shared_blob_repo(cache / "models--acme--iderr-eq", payload);
       bool eq_err_hit = false;
       const std::string other_entry = norm(from_path(snap_b / "model.gguf"));
       flyx::hub::CacheFs eq_err_fs;

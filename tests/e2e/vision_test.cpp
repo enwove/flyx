@@ -609,6 +609,18 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     pos_3d.push_back(4 + i);
   }
   const int32_t rope_delta = -2;
+  auto make_vlm_prefill = [&]() {
+    flyx_prefill_input in{};
+    in.tokens = prompt.data();
+    in.n = int32_t(prompt.size());
+    in.embeds = res.vision_embeds.data();
+    in.embed_rows = embed_rows;
+    in.n_embeds = 4;
+    in.pos_3d = pos_3d.data();
+    in.rope_delta = rope_delta;
+    in.set_rope_delta = 1;
+    return in;
+  };
 
   auto decode_with = [&](flyx_plan* rplan, bool split_chunk) {
     flyx_seq* seq = nullptr;
@@ -616,15 +628,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     flyx_gen_params g{};
     g.limit = 128;
     if (!split_chunk) {
-      flyx_prefill_input in{};
-      in.tokens = prompt.data();
-      in.n = int32_t(prompt.size());
-      in.embeds = res.vision_embeds.data();
-      in.embed_rows = embed_rows;
-      in.n_embeds = 4;
-      in.pos_3d = pos_3d.data();
-      in.rope_delta = rope_delta;
-      in.set_rope_delta = 1;
+      const flyx_prefill_input in = make_vlm_prefill();
       publish(false);
       CHECK(api->prefill_ex(pplan, seq, &in, &g) == 0, std::string(name) + " prefill_ex: " + api->last_error());
     } else {
@@ -697,15 +701,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   {
     flyx_seq* seq = nullptr;
     CHECK(new_seq(&seq) == 0, "seq_new direct");
-    flyx_prefill_input in{};
-    in.tokens = prompt.data();
-    in.n = int32_t(prompt.size());
-    in.embeds = res.vision_embeds.data();
-    in.embed_rows = embed_rows;
-    in.n_embeds = 4;
-    in.pos_3d = pos_3d.data();
-    in.rope_delta = rope_delta;
-    in.set_rope_delta = 1;
+    const flyx_prefill_input in = make_vlm_prefill();
     publish(false);
     CHECK(api->prefill_ex(pplan, seq, &in, nullptr) == 0, "direct prefill_ex");
     // Take checkpoint at end of the 64-token multimodal prompt (aligned on both cpu_ref and cuda).
@@ -751,15 +747,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     CHECK(new_seq(&seq) == 0, "seq_new rewind");
     flyx_gen_params g{};
     g.limit = 128;
-    flyx_prefill_input in{};
-    in.tokens = prompt.data();
-    in.n = int32_t(prompt.size());
-    in.embeds = res.vision_embeds.data();
-    in.embed_rows = embed_rows;
-    in.n_embeds = 4;
-    in.pos_3d = pos_3d.data();
-    in.rope_delta = rope_delta;
-    in.set_rope_delta = 1;
+    const flyx_prefill_input in = make_vlm_prefill();
     publish(false);
     CHECK(api->prefill_ex(pplan, seq, &in, &g) == 0, "rewind prefill_ex");
     flyx_round_result rr{};

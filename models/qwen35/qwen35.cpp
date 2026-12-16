@@ -19,7 +19,7 @@
 #include <cmath>
 #include <stdexcept>
 
-#include "models/common/decoder_tree.h"
+#include "models/common/decoder_tree_model.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/vision/qwen3vl.h"
@@ -188,21 +188,13 @@ Config read_config(const json& h) {
   return f;
 }
 
-class Qwen35 final : public Model {
+class Qwen35 final : public common::DecoderTreeModel {
  public:
-  explicit Qwen35(const ModelFile& file) : Model(file) {}
+  explicit Qwen35(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
-  interfaces::ModelPassLayers pass_layers() const override;
-  const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), tree_spec()); }
-  interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
-                                                       const interfaces::ManifestGenOptions& opts = {}) const override {
-    return tree_.manifest(desc(), tree_spec(), request, opts);
-  }
-  interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override {
-    return generate_tree_manifest(request).manifest;
-  }
+  interfaces::ModelPassLayers pass_layers() const override { return tree_pass(); }
 
  private:
   int attention(const std::string& p, const Config& c, bool draft);
@@ -223,10 +215,6 @@ class Qwen35 final : public Model {
   int embed_ = -1, head_ = -1;
   std::vector<int> mixer_, mlp_;
   drafters::DrafterRegistry drafters_reg_;
-  common::DecoderTree tree_;
-  common::DecoderTreeSpec tree_spec() const {
-    return {.name = "qwen35", .mixers = mixer_, .ffns = mlp_, .pass = pass_layers(), .require_kv_geometry = false};
-  }
 };
 
 // "<p>attn.*" (p = "target.L3." or "mtp.L0."): q carries the output gate.
@@ -398,6 +386,7 @@ bool Qwen35::build(const ModelFile& file, const ModelOptions& o, std::string* er
   }
   build_vision(file, c);
   finish(c.hidden, c.vocab);
+  init_decoder_tree("qwen35", embed_, head_, mixer_, mlp_, /*paged_copy=*/true, /*require_kv_geometry=*/false);
   return true;
 }
 
@@ -431,13 +420,6 @@ std::vector<flyx_node> Qwen35::round_program(int width, int d, bool given) const
   p.push_back({FLYX_NODE_COMMIT, -1, 0, 0});
   add_contexts(&p);
   return p;
-}
-
-interfaces::ModelPassLayers Qwen35::pass_layers() const {
-  const auto& d = desc();
-  const auto& embed = d.blocks[embed_].embed;
-  const auto& head = d.blocks[head_].head;
-  return {embed_, head_, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes, head.w == embed.table};
 }
 
 }  // namespace

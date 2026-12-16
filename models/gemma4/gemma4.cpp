@@ -21,7 +21,7 @@
 #include <stdexcept>
 #include <vector>
 
-#include "models/common/decoder_tree.h"
+#include "models/common/decoder_tree_model.h"
 #include "models/drafters/registry.h"
 #include "models/gemma4/assistant.h"
 #include "models/gemma4/layer.h"
@@ -195,28 +195,12 @@ std::string gguf_name(const std::string& name) {
   return gguf_layer_name(name, "target.L");
 }
 
-class Gemma4 final : public Model {
+class Gemma4 final : public common::DecoderTreeModel {
  public:
-  explicit Gemma4(const ModelFile& file) : Model(file) {}
+  explicit Gemma4(const ModelFile& file) : common::DecoderTreeModel(file) {}
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
-  const interfaces::ModuleNode* model_tree() const override {
-    return tree_refusal_.empty() ? tree_.tree(desc(), tree_spec()) : nullptr;
-  }
-  std::string model_tree_refusal() const override { return tree_refusal_; }
-  interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
-                                                       const interfaces::ManifestGenOptions& opts = {}) const override {
-    if (!tree_refusal_.empty()) {
-      interfaces::GeneratedManifest refused;
-      refused.manifest.refusal = "no model tree: " + tree_refusal_;
-      return refused;
-    }
-    return tree_.manifest(desc(), tree_spec(), request, opts);
-  }
-  interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override {
-    return generate_tree_manifest(request).manifest;
-  }
 
  private:
   void add_layers(std::vector<flyx_node>* p, bool prefill) const;
@@ -227,17 +211,6 @@ class Gemma4 final : public Model {
   std::vector<int> layers_;  // per layer: attention block, MLP block
   std::vector<char> shared_;  // per block of layers_: its layer reads another's K/V
   drafters::DrafterRegistry drafters_reg_;
-  // The tree's (models/common/decoder_tree.h): per layer its attention and its MLP (or the experts with the MLP
-  // beside them), the embedding and the head tied to it.  Not for the parts no tree describes yet: per-layer inputs
-  // and layers on another's K/V (E2B, E4B), and the assistant, whose layers read the target's caches
-  // (tree_refusal_ says which).
-  std::vector<int> mixers_, ffns_;
-  interfaces::ModelPassLayers tree_pass_;
-  common::DecoderTree tree_;
-  std::string tree_refusal_;
-  common::DecoderTreeSpec tree_spec() const {
-    return {.name = "gemma4", .mixers = mixers_, .ffns = ffns_, .pass = tree_pass_, .paged_copy = false};
-  }
 };
 
 bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* err) {
@@ -336,18 +309,13 @@ bool Gemma4::build(const ModelFile& file, const ModelOptions& o, std::string* er
     add_drafter(kind, blk, reach);
   }
   finish(H, c.vocab);
-  for (size_t i = 0; i < layers_.size(); i += 2) {
-    mixers_.push_back(layers_[i]);
-    ffns_.push_back(layers_[i + 1]);
-  }
-  const auto& d = desc();
-  const auto& embed = d.blocks[embed_].embed;
-  const auto& head = d.blocks[head_].head;
-  tree_pass_ = {embed_, head_, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes, head.w == embed.table};
+  std::string refusal;
   if (P || std::any_of(c.layers.begin(), c.layers.end(), [](const Layer& l) { return l.kv_source >= 0; }))
-    tree_refusal_ = "per-layer inputs and layers reading another's K/V (E2B, E4B) are not in its tree yet";
+    refusal = "per-layer inputs and layers reading another's K/V (E2B, E4B) are not in its tree yet";
   else if (!drafters.empty())
-    tree_refusal_ = "its assistant (the mtp drafter) is not in its tree yet: --drafter none loads it without";
+    refusal = "its assistant (the mtp drafter) is not in its tree yet: --drafter none loads it without";
+  init_decoder_tree_pairs("gemma4", embed_, head_, layers_, /*paged_copy=*/false, /*require_kv_geometry=*/true,
+                          std::move(refusal));
   return true;
 }
 

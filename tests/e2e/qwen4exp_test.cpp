@@ -1307,6 +1307,35 @@ void test_vision(const std::string& dir, const std::string& backend, bool fused)
   }
 }
 
+void check_expert_load_reads(const Engine& e, const std::string& what) {
+  const LoadReads::Record& rec = e.load_reads();
+  const flyx_model_desc& d = e.model().desc();
+  std::set<int> experts;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const flyx_moe_block& m = d.blocks[i].moe;
+    for (const int w : {m.gate, m.up, m.down, m.gate_up})
+      if (w >= 0 && w < d.n_weights && d.weights[w].t) experts.insert(w);
+  }
+  uint64_t bytes = 0, read = 0;
+  for (const int w : experts) {
+    const flyx_tensor_view* v = d.weights[w].t;
+    bytes += uint64_t(v->nbytes);
+    read += rec.served_within(v->data, uint64_t(v->nbytes));
+  }
+  const LoadReads::Report& r = rec.report;
+  check(rec.offered && r.reads > 0 && r.failed == 0,
+        what + ": the core read " + std::to_string(r.reads) + " ranges, " + std::to_string(r.read_bytes) + " bytes (" +
+            std::to_string(r.failed) + " failed, " + std::to_string(r.declined) + " declined)");
+  check(!experts.empty() && read == bytes, what + ": every byte of its " + std::to_string(experts.size()) +
+                                               " expert tensors from the core's reads (" + std::to_string(read) +
+                                               " of " + std::to_string(bytes) + ")");
+  check(r.repeated == 0, what + ": no byte read twice (" + std::to_string(r.repeated_bytes) + " bytes in " +
+                             std::to_string(r.repeated) + " reads)");
+  check(r.untaken == 0, what + ": every range begun was taken (" + std::to_string(r.untaken) + " ranges, " +
+                            std::to_string(r.untaken_bytes) + " bytes, never taken)");
+}
+
 // Compare explicit and default packing, including refusal of the retired packer.
 // require direct packing and compare each destination plane, including the short tail.
 void test_expert_publish(const std::string& dir) {
@@ -1366,34 +1395,10 @@ void test_expert_publish(const std::string& dir) {
       opt.load_reads = reads;
       load_or_throw(e, dir + "/" + stem + ".gguf", opt, what);
       require(e.packed_experts_at_publish(), what + ": exercised the requested expert loading path");
-      const LoadReads::Record& rec = e.load_reads();
       if (reads < 0) {
-        check(!rec.offered, what + ": load_reads=-1 offers no reads to the open or the publish");
+        check(!e.load_reads().offered, what + ": load_reads=-1 offers no reads to the open or the publish");
       } else {
-        const flyx_model_desc& d = e.model().desc();
-        std::set<int> experts;
-        for (int i = 0; i < d.n_blocks; ++i) {
-          if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
-          const flyx_moe_block& m = d.blocks[i].moe;
-          for (const int w : {m.gate, m.up, m.down, m.gate_up})
-            if (w >= 0 && w < d.n_weights && d.weights[w].t) experts.insert(w);
-        }
-        uint64_t bytes = 0, read = 0;
-        for (const int w : experts) {
-          const flyx_tensor_view* v = d.weights[w].t;
-          bytes += uint64_t(v->nbytes);
-          read += rec.served_within(v->data, uint64_t(v->nbytes));
-        }
-        const LoadReads::Report& r = rec.report;
-        check(rec.offered && r.reads > 0 && r.failed == 0,
-              what + ": the core read " + std::to_string(r.reads) + " ranges (" + std::to_string(r.failed) +
-                  " failed)");
-        check(!experts.empty() && read == bytes, what + ": every byte of its " + std::to_string(experts.size()) +
-                                                     " expert tensors from the core's reads (" + std::to_string(read) +
-                                                     " of " + std::to_string(bytes) + ")");
-        check(r.repeated == 0 && r.untaken == 0,
-              what + ": no byte read twice (" + std::to_string(r.repeated_bytes) +
-                  " bytes) and every range begun taken (" + std::to_string(r.untaken) + " never taken)");
+        check_expert_load_reads(e, what);
       }
       check(fresh_generate(e, make_text_req(prompt, 24, false)) == greedy, what + ": the mapping's greedy tokens");
       check(fresh_generate(e, make_text_req(prompt, 24, true)) == sampled, what + ": the mapping's sampled tokens");
@@ -3630,34 +3635,7 @@ void test_load_reads(const std::string& dir) {
     load(e, 1);
     const std::string what = c.file + (c.options.empty() ? " at full residency" : c.options);
     require(e.unified_manifest_load() && e.packed_experts_at_publish(), what + ": unified expert publish");
-    const LoadReads::Record& rec = e.load_reads();
-    const flyx_model_desc& d = e.model().desc();
-    std::set<int> experts;
-    for (int i = 0; i < d.n_blocks; ++i) {
-      if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
-      const flyx_moe_block& m = d.blocks[i].moe;
-      for (const int w : {m.gate, m.up, m.down, m.gate_up})
-        if (w >= 0 && w < d.n_weights && d.weights[w].t) experts.insert(w);
-    }
-    uint64_t bytes = 0, read = 0;
-    for (const int w : experts) {
-      const flyx_tensor_view* v = d.weights[w].t;
-      bytes += uint64_t(v->nbytes);
-      read += rec.served_within(v->data, uint64_t(v->nbytes));
-    }
-    const LoadReads::Report& r = rec.report;
-    check(rec.offered && r.reads > 0 && r.failed == 0,
-          what + ": the core read " + std::to_string(r.reads) + " ranges, " + std::to_string(r.read_bytes) + " bytes (" +
-              std::to_string(r.failed) + " failed, " + std::to_string(r.declined) + " declined)");
-    check(!experts.empty() && read == bytes, what + ": every byte of its " + std::to_string(experts.size()) +
-                                                 " expert tensors from the core's reads (" + std::to_string(read) +
-                                                 " of " + std::to_string(bytes) + ")");
-    check(r.repeated == 0, what + ": no byte read twice (" + std::to_string(r.repeated_bytes) + " bytes in " +
-                               std::to_string(r.repeated) + " reads)");
-    // A range queued ahead that no copy takes (the two of expert_ahead and expert_mat disagreeing) is given back
-    // unwaited: a get of another range misses it, whatever the reader got to by then.
-    check(r.untaken == 0, what + ": every range begun was taken (" + std::to_string(r.untaken) + " ranges, " +
-                              std::to_string(r.untaken_bytes) + " bytes, never taken)");
+    check_expert_load_reads(e, what);
     check(fresh_generate(e, greedy) == want, what + ": the mapping's greedy tokens");
   }
 }

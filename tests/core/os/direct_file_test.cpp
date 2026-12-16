@@ -11,29 +11,14 @@
 
 #include "core/os/os.h"
 #include "tests/common/check.h"
+#include "tests/common/file_pattern.h"
 
 namespace {
 using flyx::os::DirectFile;
 using flyx::os::MappedFile;
 using flyx::test::check;
-
-std::vector<uint8_t> make_pattern(size_t n, uint32_t seed) {
-  std::vector<uint8_t> buf(n);
-  uint32_t x = seed;
-  for (size_t i = 0; i < n; ++i) {
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    buf[i] = static_cast<uint8_t>((x ^ uint32_t(i * 31u)) & 0xFFu);
-  }
-  return buf;
-}
-
-void write_file(const std::filesystem::path& path, const std::vector<uint8_t>& data) {
-  std::ofstream f(path, std::ios::binary | std::ios::trunc);
-  f.exceptions(std::ios::badbit | std::ios::failbit);
-  f.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
-}
+using flyx::test::make_pattern;
+using flyx::test::write_file;
 
 void test_main_file(const std::filesystem::path& path) {
   // Non-4K-multiple size: 17 full 4 KiB pages + 777 tail bytes.

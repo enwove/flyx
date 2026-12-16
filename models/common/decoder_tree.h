@@ -61,4 +61,12 @@ class DecoderTree {
   mutable interfaces::ModuleNode tree_, q8_tree_;
 };
 
+// Shared ModelPassLayers readout for architectures backed by DecoderTree.
+inline interfaces::ModelPassLayers make_pass_layers(const flyx_model_desc& d, int embed_block, int head_block) {
+  const auto& embed = d.blocks[embed_block].embed;
+  const auto& head = d.blocks[head_block].head;
+  return {embed_block, head_block, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes,
+          head.w == embed.table};
+}
+
 }  // namespace flyx::models::common
