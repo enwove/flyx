@@ -40,6 +40,10 @@ void send_anthropic_error(httplib::Response& res, int status, const std::string&
 
 bool sse_data(httplib::DataSink& sink, const ojson& payload);
 bool sse_event(httplib::DataSink& sink, std::string_view event, const ojson& payload);
+// Whether an HTTP Accept-Encoding header permits gzip (excluding explicit q=0).
+bool accepts_gzip(std::string_view accept_encoding);
+// Inflate an embedded RFC 1952 gzip asset with known uncompressed byte size `raw_size` (verifying CRC32 and ISIZE).
+bool gunzip_embedded(const unsigned char* data, size_t size, size_t raw_size, std::string* out);
 
 enum class Access {
   kDashboardRead,  // Private dashboard metadata (/v1/telemetry, GET /v1/load): API key, direct loopback, or keyless

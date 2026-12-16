@@ -291,7 +291,9 @@ const char* content_type(const std::string& path) {
        : ext == "css" ? "text/css; charset=utf-8" : ext == "svg" ? "image/svg+xml"
        : ext == "ico" ? "image/x-icon" : ext == "png" ? "image/png" : "application/octet-stream";
 }
-bool dashboard_file(const std::string& dir, const std::string& path, std::string* body) {
+bool dashboard_file(const std::string& dir, const std::string& path, bool allow_gzip, std::string* body,
+                    bool* gzipped) {
+  *gzipped = false;
   if (path.empty() || path.find("..") != std::string::npos || path.find('\\') != std::string::npos ||
       path.find(':') != std::string::npos || path.find('\0') != std::string::npos || path[0] == '/')
     return false;
@@ -327,8 +329,17 @@ bool dashboard_file(const std::string& dir, const std::string& path, std::string
   }
   for (size_t i = 0; i < kDashboardFilesCount; ++i)
     if (path == kDashboardFiles[i].path) {
-      body->assign(reinterpret_cast<const char*>(kDashboardFiles[i].data), kDashboardFiles[i].size);
-      return true;
+      const EmbeddedFile& e = kDashboardFiles[i];
+      if (e.raw_size == 0) {
+        body->assign(reinterpret_cast<const char*>(e.data), e.size);
+        return true;
+      }
+      if (allow_gzip) {
+        body->assign(reinterpret_cast<const char*>(e.data), e.size);
+        *gzipped = true;
+        return true;
+      }
+      return gunzip_embedded(e.data, e.size, e.raw_size, body);
     }
   return false;
 }
@@ -347,18 +358,22 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
     send_json(res, failure.empty() ? 200 : 503, body);
   });
   // no-cache: the browser asks again each time, so a new build (or a file edited under --dashboard-dir) is what loads.
-  auto file = [dashboard_dir](const std::string& path, httplib::Response& res) {
+  auto file = [dashboard_dir](const httplib::Request& req, const std::string& path, httplib::Response& res) {
     std::string body;
-    if (!dashboard_file(dashboard_dir, path, &body)) {
+    bool gzipped = false;
+    const bool allow_gzip = accepts_gzip(req.get_header_value("Accept-Encoding"));
+    if (!dashboard_file(dashboard_dir, path, allow_gzip, &body, &gzipped)) {
       send_json(res, 404, {{"error", {{"message", "no such file: /dashboard/" + path}, {"type", "not_found"}}}});
       return;
     }
     res.set_header("Cache-Control", "no-cache");
+    res.set_header("Vary", "Accept-Encoding");
+    if (gzipped) res.set_header("Content-Encoding", "gzip");
     res.set_content(std::move(body), content_type(path));
   };
-  auto page = [file](httplib::Response& res) { file("index.html", res); };
+  auto page = [file](const httplib::Request& req, httplib::Response& res) { file(req, "index.html", res); };
   http.Get("/", [&models, page](const httplib::Request& req, httplib::Response& res) {
-    if (req.get_header_value("Accept").find("text/html") != std::string::npos) return page(res);
+    if (req.get_header_value("Accept").find("text/html") != std::string::npos) return page(req, res);
     const ModelHost::Served m = models.served();
     send_json(res, 200, {{"name", "flyx"}, {"model", m.sched ? ojson(m.name) : ojson(nullptr)},
                          {"endpoints", {"/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/responses",
@@ -368,10 +383,14 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
                                         "/v1/logs", "/v1/settings/network", "/health",
                                         "/dashboard"}}});
   });
-  http.Get("/favicon.ico", [file](const httplib::Request&, httplib::Response& res) { file("brand/favicon.ico", res); });
-  http.Get("/dashboard", [page](const httplib::Request&, httplib::Response& res) { page(res); });
-  http.Get("/dashboard/", [page](const httplib::Request&, httplib::Response& res) { page(res); });
-  http.Get(R"(/dashboard/(.+))", [file](const httplib::Request& req, httplib::Response& res) { file(req.matches[1], res); });
+  http.Get("/favicon.ico", [file](const httplib::Request& req, httplib::Response& res) {
+    file(req, "brand/favicon.ico", res);
+  });
+  http.Get("/dashboard", [page](const httplib::Request& req, httplib::Response& res) { page(req, res); });
+  http.Get("/dashboard/", [page](const httplib::Request& req, httplib::Response& res) { page(req, res); });
+  http.Get(R"(/dashboard/(.+))", [file](const httplib::Request& req, httplib::Response& res) {
+    file(req, req.matches[1], res);
+  });
   http.set_exception_handler([](const httplib::Request& req, httplib::Response& res, std::exception_ptr ep) {
     std::string msg = "internal error";
     try {

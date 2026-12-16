@@ -184,6 +184,7 @@ struct EmbeddedFile {
   const char* path;
   const unsigned char* data;
   size_t size;
+  size_t raw_size;  // 0 when stored raw; uncompressed byte length when stored as RFC 1952 gzip
 };
 extern const EmbeddedFile kDashboardFiles[];
 extern const size_t kDashboardFilesCount;

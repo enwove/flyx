@@ -761,6 +761,31 @@ void test_append_json_string() {
   verify(std::string("trunc\xe4\xb8", 7), "truncated_utf8_fallback");
 }
 
+void test_gzip_embedded() {
+  check(accepts_gzip("gzip"), "accepts_gzip plain gzip");
+  check(accepts_gzip("br, deflate, GZIP;q=0.5"), "accepts_gzip case-insensitive with nonzero q");
+  check(accepts_gzip("deflate, gzip ; q=1.0"), "accepts_gzip whitespace around q");
+  check(!accepts_gzip(""), "accepts_gzip rejects empty");
+  check(!accepts_gzip("br, deflate, zstd"), "accepts_gzip rejects absent gzip");
+  check(!accepts_gzip("x-gzip2, br"), "accepts_gzip rejects partial token");
+  check(!accepts_gzip("gzip;q=0, deflate"), "accepts_gzip rejects q=0");
+  check(!accepts_gzip("gzip;q=0.000"), "accepts_gzip rejects q=0.000");
+
+  // RFC 1952 gzip of "hello flyx dashboard" (20 bytes, level 9, zero MTIME, OS=0xff).
+  static const unsigned char kHelloGz[] = {
+      0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x48, 0xcb,
+      0xa9, 0xac, 0x50, 0x48, 0x49, 0x2c, 0xce, 0x48, 0xca, 0x4f, 0x2c, 0x4a, 0x01, 0x00, 0xed, 0xb7, 0x39, 0x22,
+      0x14, 0x00, 0x00, 0x00};
+  std::string out;
+  check(gunzip_embedded(kHelloGz, sizeof(kHelloGz), 20, &out) && out == "hello flyx dashboard",
+        "gunzip_embedded inflates valid RFC 1952 stream");
+  std::vector<unsigned char> bad_crc(kHelloGz, kHelloGz + sizeof(kHelloGz));
+  bad_crc[bad_crc.size() - 8] ^= 0x01;
+  check(!gunzip_embedded(bad_crc.data(), bad_crc.size(), 20, &out), "gunzip_embedded rejects corrupted CRC32");
+  check(!gunzip_embedded(kHelloGz, sizeof(kHelloGz), 19, &out), "gunzip_embedded rejects mismatched raw_size");
+  check(!gunzip_embedded(kHelloGz, 10, 20, &out), "gunzip_embedded rejects truncated stream");
+}
+
 }  // namespace
 
 int main() {
@@ -775,5 +800,6 @@ int main() {
   test_session_key();
   test_read_sampling();
   test_append_json_string();
+  test_gzip_embedded();
   return flyx::test::finish("http_util_test");
 }
