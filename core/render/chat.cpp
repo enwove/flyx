@@ -913,6 +913,28 @@ std::string ChatTemplate::reply_grammar(const std::vector<ojson>& tools, const R
 
 bool ChatTemplate::writes_reply_grammars() const { return impl_ && impl_->chat->writes_reply_grammars(); }
 
+std::string ChatTemplate::opening_bos() const {
+  if (!impl_ || !impl_->own_tokens.contains("bos_token") || !impl_->own_tokens["bos_token"].is_string()) return "";
+  const std::string bos = impl_->own_tokens["bos_token"].get<std::string>();
+  if (bos.empty()) return "";
+  RenderedChat r;
+  std::string err;
+  ChatMessage user;
+  user.role = "user";
+  user.content = "x";
+  if (!render({user}, {}, ChatOptions{}, &r, &err, /*branch_points=*/false)) return "";
+  return r.text.starts_with(bos) && !r.literal.empty() && r.literal.front().begin == 0 ? bos : "";
+}
+
+std::vector<int32_t> document_tokens(const Tokenizer& tok, const ChatTemplate& chat, std::string_view text) {
+  std::vector<int32_t> ids = tok.encode_prompt(text);
+  if (!tok.prefix().empty()) return ids;
+  const std::string bos = chat.opening_bos();
+  const int32_t id = bos.empty() ? -1 : tok.added_id(bos);
+  if (id >= 0 && (ids.empty() || ids.front() != id)) ids.insert(ids.begin(), id);
+  return ids;
+}
+
 std::vector<std::string> ChatTemplate::reply_tokens() const {
   return impl_ ? impl_->chat->reply_tokens() : std::vector<std::string>();
 }
