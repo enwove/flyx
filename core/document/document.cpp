@@ -347,21 +347,23 @@ std::string tidy_text(std::string_view s) {
   std::string out;
   out.reserve(s.size());
   size_t blank = 0;  // empty lines held back
+  auto emit = [&](std::string_view line) {
+    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+    if (line.empty()) {
+      ++blank;
+    } else {
+      if (!out.empty()) out += blank ? "\n\n" : "\n";
+      out += line;
+      blank = 0;
+    }
+  };
   size_t i = 0;
   size_t next_cr = s.find('\r');
   if (next_cr == std::string_view::npos) {
     while (i <= s.size()) {
       const size_t lf = s.find('\n', i);
       const size_t end = lf == std::string_view::npos ? s.size() : lf;
-      std::string_view line = s.substr(i, end - i);
-      while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
-      if (line.empty()) {
-        ++blank;
-      } else {
-        if (!out.empty()) out += blank ? "\n\n" : "\n";
-        out += line;
-        blank = 0;
-      }
+      emit(s.substr(i, end - i));
       if (lf == std::string_view::npos) break;
       i = lf + 1;
     }
@@ -372,15 +374,7 @@ std::string tidy_text(std::string_view s) {
     if (next_cr < i) next_cr = s.find('\r', i);
     if (next_lf < i) next_lf = s.find('\n', i);
     const size_t end = std::min({next_cr, next_lf, s.size()});
-    std::string_view line = s.substr(i, end - i);
-    while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
-    if (line.empty()) {
-      ++blank;
-    } else {
-      if (!out.empty()) out += blank ? "\n\n" : "\n";
-      out += line;
-      blank = 0;
-    }
+    emit(s.substr(i, end - i));
     if (end >= s.size()) break;
     i = end + (s[end] == '\r' && end + 1 < s.size() && s[end + 1] == '\n' ? 2 : 1);
   }

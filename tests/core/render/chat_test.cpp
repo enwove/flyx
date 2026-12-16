@@ -245,6 +245,37 @@ int main(int argc, char** argv) {
   check(loops > 0, std::string(argv[2]) + ": no agent loop with thinking in a template with calls (the branch "
                                           "checks above ran on none)");
 
+  // Multi-turn continuations across unaligned and multi-block (>32 B) prefix boundaries must all match
+  // the remembered conversation ends regardless of intermediate extend() cut points.
+  {
+    ChatTemplate ct;
+    check(ct.load(file, read_file(dir + "/qwen3.5.jinja"), &err),
+          "qwen3.5 template loads for multi-turn continuation check: " + err);
+    std::vector<ChatMessage> turns;
+    std::vector<size_t> ends;
+    const std::vector<std::string> prompts = {
+        "a",
+        std::string(37, 'b'),
+        std::string(73, 'c'),
+        std::string(141, 'd'),
+    };
+    for (size_t i = 0; i < prompts.size(); ++i) {
+      if (i > 0) turns.push_back({"assistant", "ok " + std::to_string(i), std::nullopt, {}, ""});
+      turns.push_back({"user", prompts[i], std::nullopt, {}, ""});
+      RenderedChat r;
+      check(ct.render(turns, {}, {}, &r, &err), "multi-turn continuation renders: " + err);
+      check(!r.boundaries.empty(), "multi-turn continuation has boundary");
+      ends.push_back(r.boundaries.back());
+      const size_t expected_count = std::min<size_t>(ends.size(), 3);
+      check(r.boundaries.size() == expected_count,
+            "multi-turn continuation boundary count at turn " + std::to_string(i));
+      for (size_t k = 0; k < expected_count; ++k) {
+        check(r.boundaries[k] == ends[ends.size() - expected_count + k],
+              "multi-turn continuation matches remembered end across block cuts at turn " + std::to_string(i));
+      }
+    }
+  }
+
   // A Responses conversation (core/render/chat_json) is the chat that chat completions sends for
   // it: instructions, thinking, parallel calls and their outputs, text, a thinking block sent
   // back only as encrypted_content.

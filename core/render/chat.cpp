@@ -172,9 +172,39 @@ jinja::value message_to_jinja(const ChatMessage& m, const char* thinking_key, bo
 
 inline void hash_u64(uint64_t& h, uint64_t v) { h = (h ^ v) * kFnvPrime; }
 
+constexpr uint64_t kHashLaneSeed1 = 0x9e3779b97f4a7c15ull;
+constexpr uint64_t kHashLaneSeed2 = 0xbf58476d1ce4e5b9ull;
+constexpr uint64_t kHashLaneSeed3 = 0x94d049bb133111ebull;
+
+inline void mix_hash_lanes_32(const unsigned char* p, size_t blocks, uint64_t& a, uint64_t& b, uint64_t& c,
+                              uint64_t& d) noexcept {
+  for (size_t k = 0; k < blocks; ++k, p += 32) {
+    uint64_t w0, w1, w2, w3;
+    std::memcpy(&w0, p, 8);
+    std::memcpy(&w1, p + 8, 8);
+    std::memcpy(&w2, p + 16, 8);
+    std::memcpy(&w3, p + 24, 8);
+    a = (a ^ w0) * kFnvPrime;
+    b = (b ^ w1) * kFnvPrime;
+    c = (c ^ w2) * kFnvPrime;
+    d = (d ^ w3) * kFnvPrime;
+  }
+}
+
+constexpr uint64_t fold_hash_lanes(uint64_t a, uint64_t b, uint64_t c, uint64_t d) noexcept {
+  return (((((a ^ b) * kFnvPrime) ^ c) * kFnvPrime) ^ d) * kFnvPrime;
+}
+
 void hash_bytes(uint64_t& h, const void* data, size_t n) {
   const auto* p = static_cast<const unsigned char*>(data);
   size_t i = 0;
+  if (n >= 32) {
+    const size_t blocks = n >> 5;
+    uint64_t a = h, b = h ^ kHashLaneSeed1, c = h ^ kHashLaneSeed2, d = h ^ kHashLaneSeed3;
+    mix_hash_lanes_32(p, blocks, a, b, c, d);
+    h = fold_hash_lanes(a, b, c, d);
+    i = blocks << 5;
+  }
   for (; i + 8 <= n; i += 8) {
     uint64_t w;
     std::memcpy(&w, p + i, 8);
@@ -504,8 +534,13 @@ struct ChatTemplate::Impl {
                      const ChatOptions& opt, bool gen, RenderedChat* out) const {
     jinja::context ctx(chat->template_source());
     bool effective_thinking = opt.enable_thinking;
-    if (opt.kwargs.is_object() && opt.kwargs.contains("enable_thinking") && opt.kwargs["enable_thinking"].is_boolean())
-      effective_thinking = opt.kwargs["enable_thinking"].get<bool>();
+    bool has_enable_thinking = false;
+    if (opt.kwargs.is_object()) {
+      if (const auto it = opt.kwargs.find("enable_thinking"); it != opt.kwargs.end()) {
+        has_enable_thinking = true;
+        if (it->is_boolean()) effective_thinking = it->get<bool>();
+      }
+    }
     // What the client sent is input (marked, so its special-token text stays text) ...
     if (opt.kwargs.is_object()) {
       for (auto it = opt.kwargs.begin(); it != opt.kwargs.end(); ++it) {
@@ -541,8 +576,7 @@ struct ChatTemplate::Impl {
       }
     }
     ctx.set_val("add_generation_prompt", jinja::mk_val<jinja::value_bool>(gen));
-    if (!opt.kwargs.is_object() || !opt.kwargs.contains("enable_thinking"))
-      ctx.set_val("enable_thinking", jinja::mk_val<jinja::value_bool>(opt.enable_thinking));
+    if (!has_enable_thinking) ctx.set_val("enable_thinking", jinja::mk_val<jinja::value_bool>(opt.enable_thinking));
     // The same options under the names this template reads them by, unless the request set those itself.
     const ojson named = chat->option_variables(opt);
     for (auto it = named.begin(); it != named.end(); ++it)
@@ -579,10 +613,45 @@ struct ChatTemplate::Impl {
   struct Ending {
     size_t len;
     uint64_t hash;
+  };
+
+  // Cut-point-invariant incremental prefix hasher: full 32-byte blocks accumulate in four
+  // independent lanes and the trailing <32 bytes fold on demand, so extending through any
+  // sequence of intermediate boundaries matches hashing the final prefix directly.
+  struct EndingHasher {
+    size_t len = 0;
+    uint64_t h0 = kFnvOffset;
+    uint64_t h1 = kFnvOffset ^ kHashLaneSeed1;
+    uint64_t h2 = kFnvOffset ^ kHashLaneSeed2;
+    uint64_t h3 = kFnvOffset ^ kHashLaneSeed3;
+    uint64_t hash = fold_hash_lanes(kFnvOffset, kFnvOffset ^ kHashLaneSeed1, kFnvOffset ^ kHashLaneSeed2,
+                                    kFnvOffset ^ kHashLaneSeed3);
 
     void extend(const std::string& text, size_t end) {
-      for (; len < end; ++len) hash = (hash ^ static_cast<unsigned char>(text[len])) * kFnvPrime;
+      if (end <= len) return;
+      const auto* p = reinterpret_cast<const unsigned char*>(text.data());
+      const size_t done_blocks = len >> 5;
+      const size_t target_blocks = end >> 5;
+      if (target_blocks > done_blocks)
+        mix_hash_lanes_32(p + (done_blocks << 5), target_blocks - done_blocks, h0, h1, h2, h3);
+      uint64_t h = fold_hash_lanes(h0, h1, h2, h3);
+      size_t pos = target_blocks << 5;
+      for (; pos + 8 <= end; pos += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + pos, 8);
+        h = (h ^ w) * kFnvPrime;
+      }
+      const size_t rem = end - pos;
+      if (rem != 0) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, p + pos, rem);
+        h = (h ^ tail) * kFnvPrime;
+      }
+      hash = h;
+      len = end;
     }
+
+    Ending ending() const { return {len, hash}; }
   };
   static constexpr size_t kEndings = 64;
   static constexpr size_t kGenCache = 8;
@@ -617,7 +686,7 @@ struct ChatTemplate::Impl {
   mutable std::string opening_bos_cached;
 
   // The ends of remembered conversations that `text` continues, before `limit`.
-  std::vector<size_t> continued(const std::string& text, size_t limit, Ending& prefix) {
+  std::vector<size_t> continued(const std::string& text, size_t limit, EndingHasher& prefix) {
     std::vector<Ending> e;
     {
       std::lock_guard<std::mutex> lock(mu);
@@ -841,7 +910,7 @@ struct ChatTemplate::Impl {
       const std::string& role = msgs[k - 1].role;
       return role == "user" || (role == "tool" && (k == n || msgs[k].role != "tool"));
     };
-    Ending hashed{0, kFnvOffset};
+    EndingHasher hashed;
     std::vector<size_t> points = continued(text, end.value_or(text.size()), hashed);
     if (points.empty()) {
       int tried = 0;
@@ -880,7 +949,7 @@ struct ChatTemplate::Impl {
     }
     if (end) {
       hashed.extend(text, *end);
-      remember(hashed);
+      remember(hashed.ending());
     }
   }
 };
@@ -947,8 +1016,9 @@ bool ChatTemplate::writes_reply_grammars() const { return impl_ && impl_->chat->
 std::string ChatTemplate::opening_bos() const {
   if (!impl_) return "";
   std::call_once(impl_->opening_bos_once, [&] {
-    if (!impl_->own_tokens.contains("bos_token") || !impl_->own_tokens["bos_token"].is_string()) return;
-    const std::string bos = impl_->own_tokens["bos_token"].get<std::string>();
+    const auto it = impl_->own_tokens.is_object() ? impl_->own_tokens.find("bos_token") : impl_->own_tokens.end();
+    if (it == impl_->own_tokens.end() || !it->is_string()) return;
+    const std::string& bos = it->get_ref<const std::string&>();
     if (bos.empty()) return;
     RenderedChat r;
     std::string err;
