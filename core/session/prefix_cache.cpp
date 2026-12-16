@@ -2,16 +2,58 @@
 #include "core/session/prefix_cache.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <tuple>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLYX_PREFIX_SSE2 1
+#else
+#define FLYX_PREFIX_SSE2 0
+#endif
 
 namespace flyx {
 namespace {
+
+#if FLYX_PREFIX_SSE2
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+size_t common_text_simd(const char* pa, const char* pb, size_t n) noexcept {
+  size_t i = 0;
+  while (i + 64 <= n) {
+    const __m128i e0 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pa + i)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(pb + i)));
+    const __m128i e1 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pa + i + 16)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(pb + i + 16)));
+    const __m128i e2 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pa + i + 32)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(pb + i + 32)));
+    const __m128i e3 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pa + i + 48)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(pb + i + 48)));
+    if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(e0, e1), _mm_and_si128(e2, e3))) != 0xFFFF) break;
+    i += 64;
+  }
+  while (i + 16 <= n) {
+    const __m128i eq = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pa + i)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(pb + i)));
+    const unsigned diff = unsigned(_mm_movemask_epi8(eq)) ^ 0xFFFFu;
+    if (diff != 0) return i + size_t(std::countr_zero(diff));
+    i += 16;
+  }
+  while (i < n && pa[i] == pb[i]) ++i;
+  return i;
+}
+#endif
 
 size_t common_text(const std::string& a, const std::string& b) {
   const size_t n = std::min(a.size(), b.size());
   const char* pa = a.data();
   const char* pb = b.data();
+#if FLYX_PREFIX_SSE2
+  if (n >= 16) return common_text_simd(pa, pb, n);
+#endif
   size_t i = 0;
   while (i + 8 <= n) {
     uint64_t wa, wb;

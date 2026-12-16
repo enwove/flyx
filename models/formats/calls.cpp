@@ -2,8 +2,14 @@
 #include "models/formats/calls.h"
 
 #include <algorithm>
-#include <array>
+#include <bit>
 #include <cstdint>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLYX_CALLS_SSE2 1
+#else
+#define FLYX_CALLS_SSE2 0
+#endif
 
 #include "models/formats/parse_util.h"
 #include "models/formats/pytext.h"
@@ -29,40 +35,81 @@ size_t trailing_incomplete_utf8(std::string_view s) {
   return 0;
 }
 
-constexpr std::array<uint8_t, 256> make_json_escape_lut() {
-  std::array<uint8_t, 256> t{};
-  for (int c = 0; c < 0x20; ++c) t[size_t(c)] = 1;
-  t[static_cast<unsigned char>('"')] = 1;
-  t[static_cast<unsigned char>('\\')] = 1;
-  return t;
+inline bool json_body_needs_escape(uint8_t c) noexcept { return c < 0x20 || c == '"' || c == '\\'; }
+
+inline void append_json_escape_char(std::string* out, uint8_t c) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  switch (c) {
+    case '"': out->append("\\\"", 2); break;
+    case '\\': out->append("\\\\", 2); break;
+    case '\b': out->append("\\b", 2); break;
+    case '\f': out->append("\\f", 2); break;
+    case '\n': out->append("\\n", 2); break;
+    case '\r': out->append("\\r", 2); break;
+    case '\t': out->append("\\t", 2); break;
+    default: {
+      const char hex[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 15]};
+      out->append(hex, 6);
+      break;
+    }
+  }
 }
 
-constexpr std::array<uint8_t, 256> kJsonEscapeLut = make_json_escape_lut();
+#if FLYX_CALLS_SSE2
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void append_json_escape_body_wide(std::string* out, const char* p, size_t n) {
+  const auto* u = reinterpret_cast<const uint8_t*>(p);
+  out->reserve(out->size() + n);
+  const __m128i v_sign = _mm_set1_epi8(char(-128));
+  const __m128i v_ctrl_lim = _mm_set1_epi8(char(-128 + 0x20));
+  const __m128i v_quote = _mm_set1_epi8('"');
+  const __m128i v_slash = _mm_set1_epi8('\\');
+  size_t i = 0;
+  size_t run = 0;
+  while (i + 16 <= n) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(u + i));
+    const __m128i ctrl = _mm_cmpgt_epi8(v_ctrl_lim, _mm_xor_si128(v, v_sign));
+    const __m128i m = _mm_or_si128(ctrl, _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_slash)));
+    unsigned mask = unsigned(_mm_movemask_epi8(m));
+    while (mask != 0) {
+      const size_t hit = i + size_t(std::countr_zero(mask));
+      if (hit > run) out->append(p + run, hit - run);
+      append_json_escape_char(out, u[hit]);
+      run = hit + 1;
+      mask &= mask - 1;
+    }
+    i += 16;
+  }
+  for (; i < n; ++i) {
+    if (json_body_needs_escape(u[i])) {
+      if (i > run) out->append(p + run, i - run);
+      append_json_escape_char(out, u[i]);
+      run = i + 1;
+    }
+  }
+  if (run < n) out->append(p + run, n - run);
+}
+#endif
 
 void append_json_escape_body(std::string* out, std::string_view s) {
-  static constexpr char kHex[] = "0123456789abcdef";
   const char* const p = s.data();
   const size_t n = s.size();
-  out->reserve(out->size() + n);
+#if FLYX_CALLS_SSE2
+  if (n >= 16) {
+    append_json_escape_body_wide(out, p, n);
+    return;
+  }
+#endif
+  const auto* u = reinterpret_cast<const uint8_t*>(p);
   size_t run = 0;
   for (size_t i = 0; i < n; ++i) {
-    const unsigned char c = static_cast<unsigned char>(p[i]);
-    if (!kJsonEscapeLut[c]) continue;
+    if (!json_body_needs_escape(u[i])) continue;
     if (i > run) out->append(p + run, i - run);
-    switch (c) {
-      case '"': out->append("\\\"", 2); break;
-      case '\\': out->append("\\\\", 2); break;
-      case '\b': out->append("\\b", 2); break;
-      case '\f': out->append("\\f", 2); break;
-      case '\n': out->append("\\n", 2); break;
-      case '\r': out->append("\\r", 2); break;
-      case '\t': out->append("\\t", 2); break;
-      default: {
-        char hex[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 15]};
-        out->append(hex, 6);
-        break;
-      }
-    }
+    append_json_escape_char(out, u[i]);
     run = i + 1;
   }
   if (run < n) out->append(p + run, n - run);
@@ -98,21 +145,26 @@ const ojson* find_param_schema(const std::vector<ojson>* tools, const std::strin
   if (!tools) return nullptr;
   for (const auto& t : *tools) {
     const ojson* f = function_of(t);
-    if (!f || !f->contains("name") || !(*f)["name"].is_string() || (*f)["name"].get<std::string>() != fn) continue;
+    if (!f) continue;
+    const auto name_it = f->find("name");
+    if (name_it == f->end() || !name_it->is_string() || name_it->get_ref<const std::string&>() != fn) continue;
     for (const char* key : {"parameters", "input_schema"}) {
-      if (!f->contains(key) || !(*f)[key].is_object() || !(*f)[key].contains("properties")) continue;
-      const ojson& props = (*f)[key]["properties"];  // a reference into the tools, not a copy
-      if (props.is_object() && props.contains(param)) return &props[param];
+      const auto kit = f->find(key);
+      if (kit == f->end() || !kit->is_object()) continue;
+      const auto pit = kit->find("properties");
+      if (pit == kit->end() || !pit->is_object()) continue;
+      const auto param_it = pit->find(param);
+      if (param_it != pit->end()) return &(*param_it);
     }
   }
   return nullptr;
 }
 
 bool allows(const ojson& type, const char* name) {
-  if (type.is_string()) return type.get<std::string>() == name;
+  if (type.is_string()) return type.get_ref<const std::string&>() == name;
   if (type.is_array())
     for (const auto& t : type)
-      if (t.is_string() && t.get<std::string>() == name) return true;
+      if (t.is_string() && t.get_ref<const std::string&>() == name) return true;
   return false;
 }
 
@@ -120,17 +172,18 @@ bool allows(const ojson& type, const char* name) {
 // so its bytes can be JSON-escaped and streamed incrementally before </parameter> arrives.
 bool always_string_param(const ojson* schema) {
   if (!schema || !schema->is_object()) return true;
-  const ojson type = schema->contains("type") ? (*schema)["type"] : ojson();
-  if (!type.is_null()) return allows(type, "string");
+  const auto it = schema->find("type");
+  if (it != schema->end() && !it->is_null()) return allows(*it, "string");
   return !schema->contains("anyOf") && !schema->contains("oneOf") && !schema->contains("enum");
 }
 
 // A parameter value as the tool's schema types it; strings stay strings.
 ojson typed_value(const std::string& v, const ojson* schema) {
   if (!schema || !schema->is_object()) return v;
-  ojson type = schema->contains("type") ? (*schema)["type"] : ojson();
-  if (type.is_null() || allows(type, "string")) {
-    if (type.is_null() && (schema->contains("anyOf") || schema->contains("oneOf") || schema->contains("enum"))) {
+  const auto it = schema->find("type");
+  const bool no_type = (it == schema->end() || it->is_null());
+  if (no_type || allows(*it, "string")) {
+    if (no_type && (schema->contains("anyOf") || schema->contains("oneOf") || schema->contains("enum"))) {
       ojson j = interfaces::parse_json(v);
       if (!j.is_discarded() && !j.is_string()) return j;
     }

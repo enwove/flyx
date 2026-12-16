@@ -399,16 +399,19 @@ bool tools_from_openai(const ojson& tools, std::vector<ojson>* out, std::string*
 
 bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
   for (const auto& t : tools) {
-    const ojson& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
-    if (str_or(f, "name") == name && f.is_object() && f.contains("name") && f["name"].is_string()) return true;
+    const auto fn = t.is_object() ? t.find("function") : t.end();
+    const ojson& f = (fn != t.end() && fn->is_object()) ? *fn : t;
+    const std::string_view n = str_view_or(f, "name");
+    if (n.data() && n == name) return true;
   }
   return false;
 }
 
 bool has_function(const std::vector<ojson>& tools) {
   for (const auto& t : tools) {
-    const ojson& f = t.contains("function") && t["function"].is_object() ? t["function"] : t;
-    if (f.is_object() && f.contains("name") && f["name"].is_string()) return true;
+    const auto fn = t.is_object() ? t.find("function") : t.end();
+    const ojson& f = (fn != t.end() && fn->is_object()) ? *fn : t;
+    if (str_view_or(f, "name").data()) return true;
   }
   return false;
 }
@@ -436,14 +439,16 @@ bool chat_rules(const ojson& req, const std::vector<ojson>& tools, ReplyRules* o
     if (!ptc->is_boolean()) return *err = "parallel_tool_calls must be a boolean", false;
     out->parallel = ptc->get<bool>();
   }
-  if (req.contains("tool_choice") && !req["tool_choice"].is_null()) {
-    const ojson& tc = req["tool_choice"];
-    std::string mode = tc.is_string() ? tc.get<std::string>() : str_or(tc, "type");
+  if (const auto tc_it = req.find("tool_choice"); tc_it != req.end() && !tc_it->is_null()) {
+    const ojson& tc = *tc_it;
+    const std::string_view mode = tc.is_string() ? std::string_view(tc.get_ref<const std::string&>())
+                                                 : str_view_or(tc, "type");
     if (mode == "auto") out->tools = ReplyRules::kAuto;
     else if (mode == "none") out->tools = ReplyRules::kNone;
     else if (mode == "required") out->tools = ReplyRules::kRequired;
     else if (mode == "function" && tc.is_object()) {
-      const ojson& f = tc.contains("function") && tc["function"].is_object() ? tc["function"] : tc;
+      const auto fn = tc.find("function");
+      const ojson& f = (fn != tc.end() && fn->is_object()) ? *fn : tc;
       out->tools = ReplyRules::kForced;
       out->forced = str_or(f, "name");
     } else {
@@ -520,9 +525,10 @@ bool messages_from_responses(const std::string& instructions, const ojson& items
   };
   for (const auto& it : items) {
     if (!it.is_object()) return *err = "every input item must be an object", false;
-    const std::string type = str_or(it, "type", it.contains("role") ? "message" : "");
+    const std::string_view type = str_view_or(it, "type", it.contains("role") ? std::string_view("message") : std::string_view{});
     if (type == "message") {
-      std::string role = str_or(it, "role"), text;
+      std::string_view role = str_view_or(it, "role");
+      std::string text;
       std::vector<ContentPart> parts;
       const auto content = it.find("content");
       if (content != it.end() && !parse_content_parts(*content, &text, &parts, role == "user", err, &docs))
@@ -534,8 +540,9 @@ bool messages_from_responses(const std::string& instructions, const ojson& items
       }
       if (role == "developer") role = "system";
       if (role != "user" && role != "system")
-        return *err = "message role must be user, assistant, system or developer (got '" + role + "')", false;
-      ChatMessage cm{role, std::move(text), std::nullopt, {}, ""};
+        return *err = "message role must be user, assistant, system or developer (got '" + std::string(role) + "')",
+               false;
+      ChatMessage cm{std::string(role), std::move(text), std::nullopt, {}, ""};
       cm.parts = std::move(parts);
       out->push_back(std::move(cm));
       open = false;
@@ -564,7 +571,7 @@ bool messages_from_responses(const std::string& instructions, const ojson& items
     } else if (type == "item_reference") {
       return *err = "item_reference is not supported: send the item, or previous_response_id", false;
     } else {
-      return *err = "input item type '" + type + "' is not supported", false;
+      return *err = "input item type '" + std::string(type) + "' is not supported", false;
     }
   }
   if (out->empty() || (out->size() == 1 && !instructions.empty())) return *err = "input is empty", false;
@@ -579,8 +586,9 @@ bool tools_from_responses(const ojson& tools, std::vector<ojson>* out, std::stri
   if (!tools.is_array()) return *err = "tools must be a list", false;
   std::set<std::string> names;
   auto function = [&](const ojson& t, const std::string& scope, const std::string& description) {
-    if (str_or(t, "type") != "function")
-      return *err = "tool type '" + str_or(t, "type") + "' is not supported (function tools only)", false;
+    const std::string_view ttype = str_view_or(t, "type");
+    if (ttype != "function")
+      return *err = "tool type '" + std::string(ttype) + "' is not supported (function tools only)", false;
     const std::string name = str_or(t, "name");
     if (name.empty()) return *err = "a function tool needs a name", false;
     const std::string flat = responses_function_name(scope, name);
@@ -588,15 +596,17 @@ bool tools_from_responses(const ojson& tools, std::vector<ojson>* out, std::stri
     ojson f = ojson::object();
     f["name"] = flat;
     for (const char* key : {"description", "parameters", "strict"})
-      if (t.contains(key) && !t[key].is_null()) f[key] = t[key];
-    if (!description.empty())
-      f["description"] = description + (str_or(t, "description").empty() ? "" : "\n" + str_or(t, "description"));
+      if (const auto kit = t.find(key); kit != t.end() && !kit->is_null()) f[key] = *kit;
+    if (!description.empty()) {
+      const std::string_view desc = str_view_or(t, "description");
+      f["description"] = desc.empty() ? description : description + "\n" + std::string(desc);
+    }
     if (namespaces && !scope.empty()) namespaces->emplace(flat, scope);
-    out->push_back({{"type", "function"}, {"function", f}});
+    out->push_back({{"type", "function"}, {"function", std::move(f)}});
     return true;
   };
   for (const auto& t : tools) {
-    if (str_or(t, "type") != "namespace") {
+    if (str_view_or(t, "type") != "namespace") {
       if (!function(t, "", "")) return false;
       continue;
     }
@@ -615,8 +625,8 @@ bool rules_from_responses(const ojson& req, const std::vector<ojson>& tools, Rep
   ojson chat = ojson::object();  // the same rules, named as in chat completions
   for (const char* key : {"tool_choice", "parallel_tool_calls"})
     if (req.contains(key)) chat[key] = req[key];
-  if (req.contains("tool_choice") && str_or(req["tool_choice"], "type") == "function") {
-    const auto& tc = req["tool_choice"];
+  if (const auto tc_it = req.find("tool_choice"); tc_it != req.end() && str_view_or(*tc_it, "type") == "function") {
+    const auto& tc = *tc_it;
     const std::string scope = str_or(tc, "namespace");
     const std::string flat = responses_function_name(scope, str_or(tc, "name"));
     const auto it = namespaces.find(flat);
@@ -641,7 +651,7 @@ bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, Rep
     if (!config->is_object()) return *err = "output_config must be an object", false;
     const auto format = config->find("format");
     if (format != config->end() && !format->is_null()) {
-      if (!format->is_object() || str_or(*format, "type") != "json_schema" ||
+      if (!format->is_object() || str_view_or(*format, "type") != "json_schema" ||
           !format->contains("schema") || !(*format)["schema"].is_object())
         return *err = "output_config.format must have type json_schema and a schema object", false;
       out->json = true;
@@ -652,10 +662,10 @@ bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, Rep
   if (tc_it == req.end() || tc_it->is_null()) return true;
   if (!tc_it->is_object()) return *err = "tool_choice must be an object", false;
   const ojson& tc = *tc_it;
-  std::string type = "auto";
-  if (tc.contains("type")) {
-    if (!tc["type"].is_string()) return *err = "tool_choice type must be auto, any, tool or none", false;
-    type = tc["type"].get<std::string>();
+  std::string_view type = "auto";
+  if (const auto ty = tc.find("type"); ty != tc.end()) {
+    if (!ty->is_string()) return *err = "tool_choice type must be auto, any, tool or none", false;
+    type = ty->get_ref<const std::string&>();
   }
   if (const auto dp = tc.find("disable_parallel_tool_use"); dp != tc.end() && !dp->is_null()) {
     if (!dp->is_boolean()) return *err = "tool_choice.disable_parallel_tool_use must be a boolean", false;
@@ -901,7 +911,7 @@ bool chat_from_anthropic(const ojson& req, std::vector<ChatMessage>* out, std::v
   if (!req.contains("messages") || !req["messages"].is_array() || req["messages"].empty())
     return *err = "messages must be a non-empty list", false;
   for (const auto& m : req["messages"]) {
-    std::string role = str_or(m, "role");
+    std::string_view role = str_view_or(m, "role");
     if (role == "developer") role = "system";  // OpenAI's name for the same turn
     if (role != "user" && role != "assistant" && role != "system")
       return *err = "message role must be 'user', 'assistant' or 'system'", false;
@@ -910,7 +920,7 @@ bool chat_from_anthropic(const ojson& req, std::vector<ChatMessage>* out, std::v
       return *err = "message content must be a string or a list of blocks", false;
     const ojson& content = *field;
     if (content.is_string()) {
-      out->push_back({role, content.get<std::string>(), std::nullopt, {}, ""});
+      out->push_back({std::string(role), content.get<std::string>(), std::nullopt, {}, ""});
       cache.mark_end(m, out->size(), out->back());
     } else if (role == "system") {
       if (!parse_anthropic_system_turn(m, content, cache, out, err)) return false;
