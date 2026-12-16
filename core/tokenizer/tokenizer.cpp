@@ -8,6 +8,9 @@
 #include <mutex>
 #include <queue>
 #include <shared_mutex>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 #include "core/modelfile/modelfile.h"
 #include "core/resources/core_ledger.h"
@@ -351,6 +354,16 @@ uint32_t rd32(const char* p) {
   return v;
 }
 
+inline void prefetch_write(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p, 1, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+  (void)p;
+#endif
+}
+
 inline size_t merge_hash(uint64_t x) noexcept {
   x ^= x >> 33;
   x *= 0xff51afd7ed558ccdULL;
@@ -495,6 +508,9 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
                                                            : Pretokenizer::kQwen35;
   normalize_nfc_ = normalizer == "nfc";
   symbols_by_text_ = byte_tokens;
+  token_data_.clear();
+  token_off_.clear();
+  n_tokens_ = 0;
   by_bytes_.clear();
   by_bytes_mask_ = 0;
   merges_.clear();
@@ -502,6 +518,7 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   added_.clear();
   added_by_first_.clear();
   added_bucket_off_.fill(0);
+  added_has_first_.fill(0);
   added_single_first_ = -1;
   piece_cache_slots_.clear();
   piece_cache_mask_ = 0;
@@ -518,16 +535,22 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   const size_t table_bytes = (static_cast<size_t>(n) + 1) * 4;
   const char* base = vb.data() + table_bytes;
   const size_t bytes = vb.size() - table_bytes;
-  tokens_.resize(static_cast<size_t>(n));
+  token_off_.resize(static_cast<size_t>(n) + 1);
+  uint32_t prev_off = rd32(vb.data());
+  token_off_[0] = prev_off;
   for (int i = 0; i < n; ++i) {
-    const size_t off = static_cast<size_t>(i) * 4;
-    uint32_t a = rd32(vb.data() + off), b = rd32(vb.data() + off + 4);
-    if (a > b || b > bytes) {  // the offsets are the file's: a token's bytes lie inside the blob
+    const uint32_t cur_off = rd32(vb.data() + (static_cast<size_t>(i) + 1) * 4);
+    if (prev_off > cur_off || cur_off > bytes) {  // the offsets are the file's: a token's bytes lie inside the blob
+      token_off_.clear();
       *err = "tokenizer.vocab blob: token " + std::to_string(i) + " lies outside it";
       return false;
     }
-    tokens_[static_cast<size_t>(i)].assign(base + a, b - a);
+    token_off_[static_cast<size_t>(i) + 1] = cur_off;
+    prev_off = cur_off;
   }
+  token_data_.resize(prev_off);
+  if (prev_off > 0) std::memcpy(token_data_.data(), base, prev_off);
+  n_tokens_ = n;
   std::fill(std::begin(byte_id_), std::end(byte_id_), -1);
   auto ab = file.blob("tokenizer.added");
   auto added = nlohmann::json::parse(ab.begin(), ab.end(), nullptr, false);
@@ -535,8 +558,8 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
     *err = "tokenizer.added blob is not a JSON list";
     return false;
   }
-  std::vector<bool> is_added(n, false);
-  special_.assign(n, false);
+  std::vector<uint8_t> is_added(static_cast<size_t>(n), 0);
+  special_.assign(static_cast<size_t>(n), 0);
   for (const auto& a : added) {
     if (!a.is_object() || !a.contains("id") || !a["id"].is_number_integer() || !a.contains("content") ||
         !a["content"].is_string()) {
@@ -551,8 +574,8 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
     const int id = static_cast<int>(id64);
     const bool special = !a.contains("special") || (a["special"].is_boolean() && a["special"].get<bool>());
     added_.push_back({a["content"].get<std::string>(), id, special});
-    is_added[static_cast<size_t>(id)] = true;
-    special_[static_cast<size_t>(id)] = special;
+    is_added[static_cast<size_t>(id)] = 1;
+    special_[static_cast<size_t>(id)] = special ? 1 : 0;
   }
   std::sort(added_.begin(), added_.end(),
             [](const Added& x, const Added& y) { return x.content.size() > y.content.size(); });
@@ -566,6 +589,7 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
     added_bucket_off_[b] = total_added;
     total_added += bucket_counts[b];
     if (bucket_counts[b] > 0) {
+      added_has_first_[b] = 1;
       ++unique_first;
       single_first = static_cast<int>(b);
     }
@@ -588,23 +612,27 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
       *err = "tokenizer.byte_ids: not the 256 byte tokens";
       return false;
     }
-    std::vector<bool> is_byte(size_t(n), false);
+    std::vector<uint8_t> is_byte(size_t(n), 0);
     for (int b = 0; b < 256; ++b) {
       const int64_t id = bytes[size_t(b)].is_number_integer() ? bytes[size_t(b)].get<int64_t>() : -1;
-      if (id < 0 || id >= n || is_added[size_t(id)] || tokens_[size_t(id)] != std::string(1, char(b))) {
+      const std::string_view tok_sv = (id >= 0 && id < n) ? token_bytes(int32_t(id)) : std::string_view{};
+      if (id < 0 || id >= n || is_added[size_t(id)] || tok_sv.size() != 1 ||
+          static_cast<unsigned char>(tok_sv[0]) != static_cast<unsigned char>(b)) {
         *err = "tokenizer.byte_ids: " + bytes[size_t(b)].dump() + " is not the token of byte " + std::to_string(b);
         return false;
       }
       byte_id_[b] = int32_t(id);
-      is_byte[size_t(id)] = true;
+      is_byte[size_t(id)] = 1;
     }
+    indexed_ids.reserve(size_t(n) / 4);
     for (int i = 0; i < n; ++i) {
-      const std::string& text = tokens_[size_t(i)];
-      if (is_added[size_t(i)] || is_byte[size_t(i)] || text.empty()) continue;
+      if (is_added[size_t(i)] || is_byte[size_t(i)]) continue;
+      const std::string_view text = token_bytes(i);
+      if (text.empty()) continue;
       // The cut at newlines (Pretokenizer::kGemma4) merges as the whole text would only while no token joins a
       // newline to other text: a merge could make one across the cut.
-      if (pretokenizer_ == Pretokenizer::kGemma4 && text.find('\n') != std::string::npos &&
-          text.find_first_not_of('\n') != std::string::npos) {
+      if (pretokenizer_ == Pretokenizer::kGemma4 && text.find('\n') != std::string_view::npos &&
+          text.find_first_not_of('\n') != std::string_view::npos) {
         *err = "tokenizer.vocab: token " + std::to_string(i) +
                " mixes a newline with other text (the gemma4 pipeline cuts a text at its newlines)";
         return false;
@@ -613,11 +641,12 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
       if (utf8_char_len(text, 0) == text.size()) indexed_ids.push_back(i);
     }
   } else {
-    if (ignore_merges_) indexed_ids.reserve(tokens_.size());
+    if (ignore_merges_) indexed_ids.reserve(size_t(n));
     for (int i = 0; i < n; ++i) {
-      if (is_added[i]) continue;
-      if (ignore_merges_ && !tokens_[i].empty()) indexed_ids.push_back(i);
-      if (tokens_[i].size() == 1) byte_id_[static_cast<uint8_t>(tokens_[i][0])] = i;
+      if (is_added[size_t(i)]) continue;
+      const std::string_view text = token_bytes(i);
+      if (ignore_merges_ && !text.empty()) indexed_ids.push_back(i);
+      if (text.size() == 1) byte_id_[static_cast<uint8_t>(text[0])] = i;
     }
     for (int b = 0; b < 256; ++b)
       if (byte_id_[b] < 0) {
@@ -626,22 +655,43 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
       }
   }
   if (!indexed_ids.empty()) {
+    static_assert(sizeof(BytesEntry) == 8);
     size_t cap = 16;
     while (cap / 2 < indexed_ids.size()) cap <<= 1;
-    by_bytes_.assign(cap, BytesEntry{});
+    by_bytes_.resize(cap);
+    std::memset(by_bytes_.data(), 0xFF, cap * sizeof(BytesEntry));
     by_bytes_mask_ = cap - 1;
-    for (int32_t id : indexed_ids) {
+    constexpr size_t kPrefetch = 16;
+    struct PendingByte {
+      uint32_t tag;
+      int32_t id;
+      size_t slot;
+    };
+    PendingByte ring[kPrefetch];
+    auto prep_byte = [&](size_t idx) -> PendingByte {
+      const int32_t id = indexed_ids[idx];
       const std::string_view key = token_lookup_key(id);
       const uint64_t h = hash_bytes(key);
       const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
-      size_t slot = static_cast<size_t>(h) & by_bytes_mask_;
+      const size_t slot = static_cast<size_t>(h) & by_bytes_mask_;
+      prefetch_write(&by_bytes_[slot]);
+      return {tag, id, slot};
+    };
+    const size_t ni = indexed_ids.size();
+    const size_t prime = std::min(kPrefetch, ni);
+    for (size_t i = 0; i < prime; ++i) ring[i] = prep_byte(i);
+    for (size_t i = 0; i < ni; ++i) {
+      const PendingByte pb = ring[i & (kPrefetch - 1)];
+      if (i + kPrefetch < ni) ring[i & (kPrefetch - 1)] = prep_byte(i + kPrefetch);
+      const std::string_view key = token_lookup_key(pb.id);
+      size_t slot = pb.slot;
       for (;;) {
         BytesEntry& e = by_bytes_[slot];
         if (e.id < 0) {
-          e = {tag, id};
+          e = {pb.tag, pb.id};
           break;
         }
-        if (e.hash == tag && token_lookup_key(e.id) == key) break;  // keep first (lowest id), matching emplace
+        if (e.hash == pb.tag && token_lookup_key(e.id) == key) break;  // keep first (lowest id), matching emplace
         slot = (slot + 1) & by_bytes_mask_;
       }
     }
@@ -649,27 +699,52 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   auto mb = file.blob("tokenizer.merges");
   const size_t nm = mb.size() / 12;
   if (nm > 0) {
+    static_assert(sizeof(MergeEntry) == 16);
     size_t cap = 16;
     while (cap / 2 < nm) cap <<= 1;
-    merges_.assign(cap, MergeEntry{});
+    merges_.resize(cap);
+    std::memset(merges_.data(), 0xFF, cap * sizeof(MergeEntry));
     merges_mask_ = cap - 1;
-  }
-  for (size_t r = 0; r < nm; ++r) {
-    uint32_t l = rd32(mb.data() + 12 * r), rr = rd32(mb.data() + 12 * r + 4), m = rd32(mb.data() + 12 * r + 8);
-    if (l >= uint32_t(n) || rr >= uint32_t(n) || m >= uint32_t(n)) {  // a merge makes a token of this vocabulary
-      *err = "tokenizer.merges blob: merge " + std::to_string(r) + " names a token the vocabulary does not have";
-      return false;
-    }
-    const uint64_t key = (uint64_t(l) << 32) | rr;
-    size_t idx = merge_hash(key) & merges_mask_;
-    for (;;) {
-      MergeEntry& slot = merges_[idx];
-      if (slot.key == UINT64_MAX) {
-        slot = {key, static_cast<int32_t>(r), static_cast<int32_t>(m)};
-        break;
+    constexpr size_t kPrefetch = 16;
+    struct PendingMerge {
+      uint64_t key;
+      size_t slot;
+      int32_t rank;
+      int32_t merged;
+      bool invalid;
+    };
+    PendingMerge ring[kPrefetch];
+    const char* const mp = mb.data();
+    const uint32_t un = static_cast<uint32_t>(n);
+    auto prep_merge = [&](size_t r) -> PendingMerge {
+      const uint32_t l = rd32(mp + 12 * r);
+      const uint32_t rr = rd32(mp + 12 * r + 4);
+      const uint32_t m = rd32(mp + 12 * r + 8);
+      if (l >= un || rr >= un || m >= un) return {0, 0, static_cast<int32_t>(r), 0, true};
+      const uint64_t key = (uint64_t(l) << 32) | rr;
+      const size_t idx = merge_hash(key) & merges_mask_;
+      prefetch_write(&merges_[idx]);
+      return {key, idx, static_cast<int32_t>(r), static_cast<int32_t>(m), false};
+    };
+    const size_t prime = std::min(kPrefetch, nm);
+    for (size_t r = 0; r < prime; ++r) ring[r] = prep_merge(r);
+    for (size_t r = 0; r < nm; ++r) {
+      const PendingMerge pm = ring[r & (kPrefetch - 1)];
+      if (r + kPrefetch < nm) ring[r & (kPrefetch - 1)] = prep_merge(r + kPrefetch);
+      if (pm.invalid) {  // a merge makes a token of this vocabulary
+        *err = "tokenizer.merges blob: merge " + std::to_string(r) + " names a token the vocabulary does not have";
+        return false;
       }
-      if (slot.key == key) break;  // keep first (lowest-rank) merge, matching unordered_map::emplace
-      idx = (idx + 1) & merges_mask_;
+      size_t idx = pm.slot;
+      for (;;) {
+        MergeEntry& slot = merges_[idx];
+        if (slot.key == UINT64_MAX) {
+          slot = {pm.key, pm.rank, pm.merged};
+          break;
+        }
+        if (slot.key == pm.key) break;  // keep first (lowest-rank) merge, matching unordered_map::emplace
+        idx = (idx + 1) & merges_mask_;
+      }
     }
   }
   // Each a special token: render_request writes a raw prompt's prefix as its tokens' text where special tokens are
@@ -705,9 +780,11 @@ int32_t Tokenizer::added_id(const std::string& content) const {
   return -1;
 }
 
-const std::string& Tokenizer::token_bytes(int32_t id) const {
-  static const std::string empty;
-  return (id >= 0 && id < static_cast<int32_t>(tokens_.size())) ? tokens_[id] : empty;
+std::string_view Tokenizer::token_bytes(int32_t id) const noexcept {
+  if (id < 0 || id >= n_tokens_) return {};
+  const uint32_t a = token_off_[static_cast<size_t>(id)];
+  const uint32_t b = token_off_[static_cast<size_t>(id) + 1];
+  return b > a ? std::string_view(token_data_.data() + a, b - a) : std::string_view{};
 }
 
 // BPE on one piece: of the pairs side by side that have a merge, the one of lowest rank first, the leftmost of
@@ -720,8 +797,8 @@ const std::string& Tokenizer::token_bytes(int32_t id) const {
 // symbols are no longer the ones it was made for is a pair an earlier merge took apart: dropped when it comes up.
 // Both give the same tokens (tests/core/tokenizer/merge_test.cpp); the heap is ahead from some 16 symbols on.
 std::string_view Tokenizer::token_lookup_key(int32_t id) const noexcept {
-  const std::string& text = tokens_[static_cast<size_t>(id)];
-  return (symbols_by_text_ && text == " ") ? std::string_view("\xE2\x96\x81", 3) : std::string_view(text);
+  const std::string_view text = token_bytes(id);
+  return (symbols_by_text_ && text == " ") ? std::string_view("\xE2\x96\x81", 3) : text;
 }
 
 int32_t Tokenizer::find_by_bytes(std::string_view key) const noexcept {
@@ -1118,6 +1195,11 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
       const void* found = std::memchr(text.data() + i, added_single_first_, text.size() - i);
       if (!found) break;
       i = static_cast<size_t>(static_cast<const char*>(found) - text.data());
+    } else {
+      const auto* p = reinterpret_cast<const uint8_t*>(text.data());
+      const size_t len = text.size();
+      while (i < len && !added_has_first_[p[i]]) ++i;
+      if (i >= len) break;
     }
     const Added* hit = nullptr;
     const uint8_t b0 = static_cast<uint8_t>(text[i]);
@@ -1146,9 +1228,15 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
 std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
   size_t total = 0;
   for (int32_t id : ids) total += token_bytes(id).size();
-  std::string s;
-  s.reserve(total);
-  for (int32_t id : ids) s += token_bytes(id);
+  std::string s(total, '\0');
+  char* out = s.data();
+  for (int32_t id : ids) {
+    const std::string_view sv = token_bytes(id);
+    if (!sv.empty()) {
+      std::memcpy(out, sv.data(), sv.size());
+      out += sv.size();
+    }
+  }
   return s;
 }
 

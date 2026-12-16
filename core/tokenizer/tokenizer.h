@@ -61,12 +61,12 @@ class Tokenizer {
   // special token.  A chat template writes its own.
   const std::vector<int32_t>& prefix() const { return prefix_; }
   std::string decode(const std::vector<int32_t>& ids) const;
-  const std::string& token_bytes(int32_t id) const;
-  int32_t n_tokens() const { return static_cast<int32_t>(tokens_.size()); }
+  std::string_view token_bytes(int32_t id) const noexcept;
+  int32_t n_tokens() const { return n_tokens_; }
   // Id of an added token by content, or -1.
   int32_t added_id(const std::string& content) const;
   // An added token marked special (<|im_start|>, <|im_end|>, ...; not <think>).
-  bool special(int32_t id) const { return id >= 0 && size_t(id) < special_.size() && special_[size_t(id)]; }
+  bool special(int32_t id) const { return id >= 0 && size_t(id) < special_.size() && special_[size_t(id)] != 0; }
 
   // Exposed for tests: split (normalized) text into pre-tokenizer pieces.
   static std::vector<std::string> pretokenize(std::string_view text, Pretokenizer kind = Pretokenizer::kQwen35);
@@ -99,9 +99,12 @@ class Tokenizer {
   void character_symbols(std::string_view piece, std::vector<int32_t>* sym) const;
   void merge(std::vector<int32_t>* sym) const;
 
-  std::vector<std::string> tokens_;
-  // Open-addressing power-of-2 table indexing into tokens_ (populated only when queried: single-codepoint tokens for
-  // symbols_by_text_ / Gemma 4, or non-added vocab when ignore_merges_ is true; empty otherwise).
+  // Contiguous token byte arena (two allocations total instead of N std::string objects).
+  std::vector<char> token_data_;
+  std::vector<uint32_t> token_off_;  // size n_tokens_ + 1 when loaded
+  int32_t n_tokens_ = 0;
+  // Open-addressing power-of-2 table indexing into token_data_/token_off_ (populated only when queried: single-codepoint
+  // tokens for symbols_by_text_ / Gemma 4, or non-added vocab when ignore_merges_ is true; empty otherwise).
   std::vector<BytesEntry> by_bytes_;
   size_t by_bytes_mask_ = 0;
   // Open-addressing power-of-2 hash table: (left, right) -> (rank, merged).
@@ -116,9 +119,10 @@ class Tokenizer {
   std::vector<Added> added_;  // longest first
   // CSR buckets of indices into added_ grouped by content[0], preserving longest-first order within each bucket.
   std::array<uint32_t, 257> added_bucket_off_{};
+  std::array<uint8_t, 256> added_has_first_{};
   std::vector<uint32_t> added_by_first_;
   int added_single_first_ = -1;  // >= 0 when every non-empty added token starts with this single byte (memchr fast path)
-  std::vector<bool> special_;
+  std::vector<uint8_t> special_;
   std::vector<int32_t> prefix_;
   bool ignore_merges_ = false;
   Pretokenizer pretokenizer_ = Pretokenizer::kQwen35;
