@@ -252,9 +252,7 @@ struct PagedWeightsState {
   bool has_decode_sig = false;
   bool initial_high_zone_populated = false;
   std::vector<uint8_t*> last_decode_dense_bases;
-  std::vector<std::vector<const uint8_t*>> last_decode_expert_bases;
-  std::vector<std::vector<uint8_t>> last_decode_expert_resident;
-  std::vector<std::vector<uint8_t>> last_decode_expert_cpu_ok;
+  std::vector<const uint8_t*> last_decode_expert_bases;
   std::vector<uint8_t> last_decode_expert_gather;
   bool paged_gather_measured = false;
   double r1_gather_overhead = 0.0;

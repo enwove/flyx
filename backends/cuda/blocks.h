@@ -525,10 +525,7 @@ struct PagedExpertGroup {
   bool resident = false;
   bool host_read = false;
 };
-// A separately stored gate's or up's type whose paged groups its rounds read through ExpertGroupTable alone: the packed
-// 8-bit block kernels' (moe_grouped_blocks_takes), not MXFP4's or NVFP4's, whose rounds may run kernels that read no
-// table.  bind_weights keeps such a layer's captured rounds across base swaps (layer_indirected); moe_layer runs its
-// rounds on the tables or refuses, never on pointers a swap leaves stale.
+// A separate gate or up whose rounds require the packed 8-bit table kernels (moe_grouped_blocks_takes).
 inline bool paged_separate_table_type(const ExpertMat& w) {
   return w.packed() && w.blk.q8 && !w.blk.mxfp8 && !w.blk.mxfp8_q8 && !w.blk.bf16 &&
          w.blk.dtype != FLYX_DT_GGML_MXFP4;

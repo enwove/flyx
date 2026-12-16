@@ -1188,6 +1188,7 @@ struct flyx_bmodel : ModelAllocations {
   // Round graphs captured and instantiated, and the seconds they took (plan_facts: a switch's recapture).
   std::atomic<uint64_t> graph_captures{0}, graph_capture_ns{0};
   std::atomic<uint64_t> plan_epoch{0};  // the last plan plan_apply applied (ABI 64)
+  std::atomic<uint64_t> expert_base_epoch{1};  // group addresses; zero denotes a graph using only device tables
   std::atomic<uint64_t> opened_epoch{0};  // ABI 90: backend-owned monotonic epoch assigned on open / residency change
   // Submissions keep this shared until every reader has been enqueued. The
   // residency writer then drains the streams before replacing backing.
@@ -1656,6 +1657,7 @@ struct flyx_seq {
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
     uint64_t gather_gen = 0;      // opened_epoch when this graph was captured
+    uint64_t expert_base_epoch = 0;
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
@@ -2244,6 +2246,7 @@ struct Pass {
   // A prefill pass the plan returns to the decode layout after (flyx_prefill_input::return_to_decode, ABI 112): only
   // it starts the tail-of-pass decode preload.  False for every other pass, probes and calibration included.
   bool return_to_decode = false;
+  uint64_t* direct_expert_epoch = nullptr;  // shared by every branch of a round graph during capture
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }

@@ -6807,7 +6807,7 @@ void test_paged_skeleton_materialize_and_parity() {
 // Paged separate gate/up (e.g. Qwen4) CPU cold experts: verifies skeleton mailbox sizing and plan_facts cpu_gpu_order,
 // Phase 2 materialization with mixed resident/pinned/pageable tiers, bit-exact R=1 and R=2 decode parity against the
 // GPU path, and bit-exact late GPU fallback through ExpertGroupTable gt_up.
-void test_paged_separate_gate_up_cpu_cold_parity() {
+void test_paged_separate_gate_up(bool swap_groups) {
   constexpr int H = 512, I = 512, E = 4, V = 16;
   const size_t gu_row = size_t(H) / 64 * 36;
   const size_t dn_row = size_t(I) / 64 * 36;
@@ -6950,7 +6950,7 @@ void test_paged_separate_gate_up_cpu_cold_parity() {
   wp.keep[size_t(exp_oids[0])] = flyx::plan::Keep::resident;
   wp.keep[size_t(exp_oids[1])] = flyx::plan::Keep::resident;
   wp.host_pageable.assign(man.objects.size(), 0);
-  wp.host_pageable[size_t(exp_oids[3])] = 1;
+  wp.host_pageable[size_t(exp_oids[3])] = !swap_groups;
   const auto wr = flyx::plan::walk(man, wp);
   EXPECT(wr.valid);
   const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
@@ -7043,6 +7043,44 @@ void test_paged_separate_gate_up_cpu_cold_parity() {
     ok(api->logits(seq, 1, logits.data() + V));
     return logits;
   };
+
+  if (swap_groups) {
+    // Two sessions see the same swap. Exercise the direct bank loop in one and the device tables in the other.
+    auto& moe = std::get<MoeBlock>(ms->blocks[1]);
+    auto place = [&](int first) {
+      wp.compute_target.assign(man.objects.size(), FLYX_RES_COMPUTE_GPU);
+      for (int e = 0; e < E; ++e) {
+        const size_t i = size_t(exp_oids[e]);
+        const bool hot = e >= first && e < first + 2;
+        wp.keep[i] = hot ? flyx::plan::Keep::resident : flyx::plan::Keep::host_read;
+        if (!hot) wp.compute_target[i] = FLYX_RES_COMPUTE_GPU_HOST_READ;
+      }
+      auto walk = flyx::plan::walk(man, wp);
+      EXPECT(walk.valid);
+      auto plan = flyx::plan::flatten_resource_plan(man, walk, req, 0, nullptr, &wp);
+      ok(api->enter_decode(ms, plan.c_pass()));
+      EXPECT(!moe.paged_any_pageable_cold);
+    };
+    auto bank_round = [&] {
+      const int group = std::exchange(moe.paged_group_experts, 0);
+      auto logits = run1(s_cpu.get(), 0, 0);
+      moe.paged_group_experts = group;
+      return logits;
+    };
+    place(0);
+    const auto table_logits = run1(s_gpu.get(), 0, 0);
+    const auto bank_logits = bank_round();
+    EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 1);
+    const auto* previous = moe.paged_groups.front().gate_up.q;
+    place(2);
+    EXPECT(previous != moe.paged_groups.front().gate_up.q);
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
+    EXPECT(api->rewind(s_cpu.get(), 0, 0) == 1);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
+    EXPECT(bank_round() == bank_logits);
+    EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 2);
+    return;
+  }
 
   // R=1 GPU reference vs CPU whole-expert parity.
   publish(false);
@@ -9050,7 +9088,8 @@ int main() {
   run("test_direct_kv_preserve_saves_scale_plane", test_direct_kv_preserve_saves_scale_plane);
   run("test_direct_kv_replays_host_valid_per_span", test_direct_kv_replays_host_valid_per_span);
   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
-  run("test_paged_separate_gate_up_cpu_cold_parity", test_paged_separate_gate_up_cpu_cold_parity);
+  run("test_paged_separate_gate_up_cpu_cold_parity", [] { test_paged_separate_gate_up(false); });
+  run("test_paged_separate_gate_up_graph_swap", [] { test_paged_separate_gate_up(true); });
   run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);
   run("test_fixed_va_retire_clears_runtime_populated", test_fixed_va_retire_clears_runtime_populated);
   run("test_tight_host_peak_caps_stage_ring_and_trims_idle_pool",

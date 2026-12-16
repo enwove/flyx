@@ -3228,6 +3228,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     if (f.paged_any_pageable_cold && !f.paged_all_resident && ps.round) {
       paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
     }
+    auto direct_groups = [&]() -> const auto& {
+      if (ps.direct_expert_epoch)
+        *ps.direct_expert_epoch = s->m->expert_base_epoch.load(std::memory_order_relaxed);
+      return f.paged_groups;
+    };
     const ExpertGroupTable gt_gu{f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off,
                                  f.paged_gu_rs_off,       f.paged_group_experts,
                                  int(f.paged_has_rs && f.gate_up.rs != nullptr)};
@@ -3597,16 +3602,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                                   &gt, nullptr, grouped_blocks);
                 return;
               }
-              // The per-group loop reads the pointers of the last rebind, which a round may not see: a captured round of
-              // a table type keeps its graph across base swaps (bind_weights layer_indirected), and a round's pageable
-              // groups are staged into the table alone (stage_pageable_decode_experts).  Such rounds refuse.
+              // Pageable groups are staged into the table alone. The 8-bit round path also requires a table.
               if (ps.round && tables && !biased &&
                   ((f.paged_any_pageable_cold && !f.paged_all_resident) ||
                    (paged_separate_table_type(f.gate_up) && paged_separate_table_type(f.up))))
                 throw std::logic_error("paged expert_group: a round of separately stored gate/up experts that cannot "
                                        "read their group tables (MoE scratch or kernel without them)");
               grouped_blocks = 0;
-              for (const auto& g : f.paged_groups) {
+              for (const auto& g : direct_groups()) {
                 moe_bank_gate_up(in_s, H, up ? g.up : g.gate_up, idx_s, rc, K, I, H, f.act, false, half, 2 * I, msc, L,
                                  /*q8_ready=*/false, nullptr, BankRange{g.first_expert, g.count, &sep_staged});
               }
@@ -3655,7 +3658,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           const bool fuse_bank = fused && !f.act.bias;
           act_after = !fuse_bank;
           MoeStaged gu_staged = MoeStaged::none;
-          for (const auto& g : f.paged_groups) {
+          for (const auto& g : direct_groups()) {
             const BankRange bank{g.first_expert, g.count, &gu_staged};
             moe_bank_gate_up(in_s, H, g.gate_up, idx_s, rc, K, I, H, bank_act, fuse_bank,
                              fuse_bank ? rv.b.moe_act : rv.b.moe_gu, fuse_bank ? I : 2 * I, msc, L,
@@ -3682,7 +3685,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                         grouped_blocks, {BankRange{}, /*defer_reduce=*/false}, nullptr, down_q8_ready, &gt_dn);
         } else {
           MoeStaged dn_staged = MoeStaged::none;
-          for (const auto& g : f.paged_groups) {
+          for (const auto& g : direct_groups()) {
             const BankRange bank{g.first_expert, g.count, &dn_staged};
             moe_bank_down(rv.b.moe_act, I, g.down, idx_s, w_s, rc, K, H, I, out_s, H, /*accumulate=*/false, msc, L,
                           nullptr, 0, {bank, /*defer_reduce=*/true});

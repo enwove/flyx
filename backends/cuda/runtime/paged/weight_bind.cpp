@@ -749,50 +749,17 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     std::vector<uint8_t*> cur_dense_sig;
     cur_dense_sig.reserve(st.dense_objs.size());
     for (const auto& obj : st.dense_objs) cur_dense_sig.push_back(obj.last_bound_base);
-    std::vector<std::vector<const uint8_t*>> cur_exp_bases;
-    std::vector<std::vector<uint8_t>> cur_exp_res;
-    std::vector<std::vector<uint8_t>> cur_exp_cpu;
+    std::vector<const uint8_t*> cur_exp_bases;
+    size_t groups = 0;
+    for (const auto& el : st.expert_layers) groups += el.last_bases.size();
+    cur_exp_bases.reserve(groups);
     std::vector<uint8_t> cur_exp_gather;
-    cur_exp_bases.reserve(st.expert_layers.size());
-    cur_exp_res.reserve(st.expert_layers.size());
-    cur_exp_cpu.reserve(st.expert_layers.size());
     cur_exp_gather.reserve(st.expert_layers.size());
     int n_r1 = 0, n_multi = 0, n_all_res = 0;
     for (const auto& el : st.expert_layers) {
-      // Indirected grouped MoE layers dereference expert bases/residency/cpu_ok exclusively through fixed device
-      // tables (el.dev_bases, el.dev_hosts, el.dev_resident, el.dev_cpu_ok); swapping which experts are resident
-      // mutates only table contents and NEVER invalidates captured decode CUDA graphs unless topology flags change.
-      bool layer_indirected = (!st.from_test && !el.biased && el.group_experts > 0 && el.dev_bases && el.dev_hosts &&
-                               !el.moe_blocks.empty());
-      if (layer_indirected) {
-        for (int blk : el.moe_blocks) {
-          const auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
-          const bool mat_grouped = (!moe.act.bias && !moe.down_b && !moe.lora && moe.paged_group_bases_dev &&
-                                    moe.paged_group_experts > 0);
-          // A separately stored gate and up: each its own table-read GEMM in rounds (paged_separate_table_type)
-          const bool gu_ok =
-              moe.separate_gate_up
-                  ? paged_separate_table_type(moe.gate_up) && paged_separate_table_type(moe.up)
-                  : (!moe.gate_up.packed() && moe.gate_up.q) ||
-                        (moe.gate_up.packed() && moe.gate_up.blk.q8 && !moe.gate_up.blk.mxfp8 && !moe.gate_up.blk.bf16);
-          const bool dn_ok = (!moe.down.packed() && moe.down.q) ||
-                             (moe.down.packed() && moe.down.blk.q8 && !moe.down.blk.mxfp8 && !moe.down.blk.bf16);
-          if (!mat_grouped || !gu_ok || !dn_ok) {
-            layer_indirected = false;
-            break;
-          }
-        }
-      }
-      if (layer_indirected) {
-        cur_exp_bases.emplace_back();
-        cur_exp_res.emplace_back();
-        cur_exp_cpu.emplace_back();
-      } else {
-        cur_exp_bases.push_back(el.last_bases);
-        cur_exp_res.push_back(el.last_resident);
-        cur_exp_cpu.push_back(el.last_cpu_ok);
-      }
-      uint8_t gbits = layer_indirected ? 32u : 0u;
+      // The graph binds the device tables. Only bank loops capture the addresses stored in them.
+      cur_exp_bases.insert(cur_exp_bases.end(), el.last_bases.begin(), el.last_bases.end());
+      uint8_t gbits = 0;
       if (!el.moe_blocks.empty()) {
         const auto& moe0 = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
         if (moe0.paged_gather_r1) {
@@ -816,17 +783,15 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       }
       cur_exp_gather.push_back(gbits);
     }
+    if (cur_exp_bases != st.last_decode_expert_bases) {
+      st.last_decode_expert_bases = std::move(cur_exp_bases);
+      m->expert_base_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
     const bool decode_sig_changed = split_changed || !st.has_decode_sig || cur_dense_sig != st.last_decode_dense_bases ||
-                                    cur_exp_bases != st.last_decode_expert_bases ||
-                                    cur_exp_res != st.last_decode_expert_resident ||
-                                    cur_exp_cpu != st.last_decode_expert_cpu_ok ||
                                     cur_exp_gather != st.last_decode_expert_gather;
     if (decode_sig_changed) {
       st.has_decode_sig = true;
       st.last_decode_dense_bases = std::move(cur_dense_sig);
-      st.last_decode_expert_bases = std::move(cur_exp_bases);
-      st.last_decode_expert_resident = std::move(cur_exp_res);
-      st.last_decode_expert_cpu_ok = std::move(cur_exp_cpu);
       st.last_decode_expert_gather = std::move(cur_exp_gather);
       m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
       if (m->verbose && !st.expert_layers.empty()) {
@@ -1140,7 +1105,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_weights->hist_cached_for_gather = false;
   m->paged_weights->last_decode_dense_bases.clear();
   m->paged_weights->last_decode_expert_bases.clear();
-  m->paged_weights->last_decode_expert_resident.clear();
+  m->paged_weights->last_decode_expert_gather.clear();
 }
 
 void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const int* moe_idx_dev, int n_pairs,

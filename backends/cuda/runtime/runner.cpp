@@ -2119,7 +2119,9 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     // one's until they end.
     if (it != s->graph.end() &&
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
-         it->second.gather_gen != ggen)) {
+         it->second.gather_gen != ggen ||
+         (it->second.expert_base_epoch &&
+          it->second.expert_base_epoch != s->m->expert_base_epoch.load(std::memory_order_relaxed)))) {
       if (it->second.used > s->read_no) sync_stream(s);
       if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec));
       s->graph_held -= it->second.bytes;
@@ -2130,6 +2132,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       forward(ps, prefix);
       copy_ring(s);
     };
+    uint64_t direct_expert_epoch = 0;
     const bool missing = it == s->graph.end();
     const auto capture_start = std::chrono::steady_clock::now();
     auto record_capture_time = [&](auto start) {
@@ -2146,6 +2149,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       // A driver that refuses DV's conditional canvas pass (dv_context_unless_noop), in the capture or the
       // instantiation, or does not give its body to count (graph_size), gets the round with the pass inline.
       const auto capture_started = std::chrono::steady_clock::now();
+      r.ps.direct_expert_epoch = &direct_expert_epoch;
       for (bool again = true; again;) {
         again = false;
         bool failed = false;
@@ -2177,7 +2181,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
                            double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
             s->graph_short = true;
           } else if (instantiate(c, &exec)) {
-            it = s->graph.emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen}).first;
+            it = s->graph.emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch}).first;
             s->graph_held += size.bytes;
             note_graph(s, size);
             say_graph(s->m, use_cond ? "adaptive round" : "round", ps.rows, key.second, size);
