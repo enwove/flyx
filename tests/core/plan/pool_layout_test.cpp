@@ -851,6 +851,33 @@ bool matches_earlier(const ResourceManifest& m, const PoolLayout* prev, int path
   return identical(want, got);
 }
 
+// Where the earlier prefill layout fell back to the dense repack from floor, the current one keeps a prefix of the
+// decode slots in place first: a layout of its own, valid, holding the same objects within the hard ceiling (or the
+// dense repack's end), that leaves no fewer of the decode slots' bytes where they were.
+bool prefill_as_good(const ResourceManifest& m, const PoolLayout* dec, const PoolLayout& want, const PoolLayout& got,
+                     uint64_t hard, uint64_t align) {
+  if (!want.valid || !got.valid) return false;
+  PoolLayout plain = got;  // slots in place keep their decode dual_copy, which no boundary of the prefill layout covers
+  for (auto& s : plain.slots) s.dual_copy = false;
+  plain.dual_copy_bytes = 0;
+  if (!plan::validate_pool_layout(m, plain, align).empty()) return false;
+  if (want.fixed_objects != got.fixed_objects || want.slots.size() != got.slots.size()) return false;
+  std::vector<int> a, b;
+  for (const auto& s : want.slots) a.push_back(s.object_id);
+  for (const auto& s : got.slots) b.push_back(s.object_id);
+  std::sort(a.begin(), a.end());
+  std::sort(b.begin(), b.end());
+  auto stayed = [&](const PoolLayout& l) {
+    if (!dec || !dec->valid) return uint64_t(0);
+    const auto by_id = plan::slots_by_object(*dec, m.objects.size());
+    uint64_t bytes = 0;
+    for (const auto& s : l.slots)
+      if (const auto* d = by_id[size_t(s.object_id)]; d && d->offset == s.offset && d->bytes == s.bytes) bytes += s.bytes;
+    return bytes;
+  };
+  return a == b && got.end_bytes <= std::max(want.end_bytes, hard) && stayed(got) >= stayed(want);
+}
+
 struct Rng {
   std::mt19937_64 g;
   explicit Rng(uint64_t seed) : g(seed) {}
@@ -1011,17 +1038,22 @@ void differential_prefill_slots() {
       case 2: hard = floor + need + r.below(2 * f.align); break;  // the dense repack fits
       default: hard = r.below(ceiling + need + 1); break;
     }
+    const int repacked_before = st.repacked;
     const PoolLayout want = old::build_prefill_resident_slots(f.m, req, arena, decp, ceiling, hard, &st);
     const PoolLayout got = plan::build_prefill_resident_slots(f.m, req, arena, decp, ceiling, hard);
     if (!want.valid) ++refused_cases;
-    if (!identical(want, got)) {
+    const bool same = st.repacked > repacked_before ? prefill_as_good(f.m, decp, want, got, hard, f.align)
+                                                    : identical(want, got);
+    if (!same) {
       if (++mismatches <= 3) std::printf("prefill case %d differs from the earlier algorithm\n", c);
     }
   }
   std::printf("prefill slots: %d cases, %d avoid-gap and %d open-gap placements, %d slides, %d dense repacks, "
               "%d refusals, %d without a decode layout\n",
               kCases, st.avoid_gap, st.open_gap, st.slid, st.repacked, refused_cases, no_decode);
-  check(mismatches == 0, "build_prefill_resident_slots gives the earlier layout on every random case");
+  check(mismatches == 0,
+        "build_prefill_resident_slots gives the earlier layout on every random case it did not repack, and one as good "
+        "(valid, the same objects within the hard ceiling, no fewer decode bytes in place) on the rest");
   check(st.avoid_gap > 1000 && st.open_gap > 1000 && st.slid > 50 && st.repacked > 50,
         "the random cases reach avoid gaps, open gaps, slides and dense repacks");
 }
@@ -1310,8 +1342,10 @@ void moe_scale() {
                 "%.3f ms (%.0fx)\n",
                 sh.name, got.slots.size(), displaced, st.slid, st.repacked, t_old, t_new,
                 t_old / std::max(t_new, 1e-6));
-    check(identical(want, got) && got.valid,
-          std::string("the MoE-scale prefill layout matches the earlier one (") + sh.name + ")");
+    check(got.valid && (st.repacked > 0 ? prefill_as_good(m, &dec, want, got, sh.hard, plan::kPoolSlotAlignment)
+                                         : identical(want, got)),
+          std::string("the MoE-scale prefill layout matches the earlier one, or keeps no less in place (") + sh.name +
+              ")");
   }
 
   // Decode updates within the mapped pool: small (even-layer) experts out, large (odd-layer) ones in.
@@ -1411,6 +1445,46 @@ void swap_fills_holes_by_size() {
         "with room past the ceiling the object no hole holds goes to the tail and nothing moves");
 }
 
+// A long prompt on a full pool whose decode layout has holes no object fits (a 2-unit hole after every 3-unit expert,
+// beside 4-unit ones): the arena displaces the lowest 40 groups, which no hole holds and which pass the hard ceiling
+// appended at the top.  The bounded slide cannot close that many holes, and the earlier layout packed every object
+// again from floor, moving them all; now a prefix of the decode slots stays in place and the rest packs above it.
+void prefill_keeps_prefix_past_hard_ceiling() {
+  constexpr uint64_t u = 64 * 1024;  // one unit
+  constexpr int kGroups = 300, kDisplacedGroups = 40;
+  ResourceManifest m;
+  PoolLayout dec;
+  PoolLayoutRequest req;
+  for (int g = 0; g < kGroups; ++g) {
+    const uint64_t at = uint64_t(g) * 13 * u;
+    const int a = add(m, "a" + std::to_string(g), ObjectKind::expert_group, OwnerKind::layer, 0, 3 * u, uint32_t(g));
+    const int b = add(m, "b" + std::to_string(g), ObjectKind::expert_group, OwnerKind::layer, 1, 4 * u, uint32_t(g));
+    const int c = add(m, "c" + std::to_string(g), ObjectKind::expert_group, OwnerKind::layer, 2, 4 * u, uint32_t(g));
+    dec.slots.push_back({a, at, 3 * u, false});
+    dec.slots.push_back({b, at + 5 * u, 4 * u, false});
+    dec.slots.push_back({c, at + 9 * u, 4 * u, false});
+    for (int id : {a, b, c}) req.objects.push_back(id);
+  }
+  dec.end_bytes = uint64_t(kGroups) * 13 * u;
+  const uint64_t arena = uint64_t(kDisplacedGroups) * 13 * u;
+  const uint64_t dense_end = arena + uint64_t(kGroups) * 11 * u;
+  const uint64_t hard = dense_end + 200 * u;  // a prefix of 100 groups keeps its 2-unit holes
+  old::PrefillStats st;
+  const PoolLayout want = old::build_prefill_resident_slots(m, req, arena, &dec, dec.end_bytes, hard, &st);
+  const PoolLayout got = plan::build_prefill_resident_slots(m, req, arena, &dec, dec.end_bytes, hard);
+  check(st.repacked == 1 && want.valid && want.end_bytes == dense_end,
+        "the earlier prefill layout packs every object again from floor");
+  check(got.valid && plan::validate_pool_layout(m, got).empty() && got.slots.size() == req.objects.size() &&
+            got.end_bytes <= hard,
+        "the prefill layout past the hard ceiling holds every object within it");
+  const auto by_id = plan::slots_by_object(dec, m.objects.size());
+  uint64_t stayed = 0;
+  for (const auto& sl : got.slots)
+    if (const auto* d = by_id[size_t(sl.object_id)]; d && d->offset == sl.offset) stayed += sl.bytes;
+  check(stayed >= 100 * 11 * u, "it keeps the 100 groups above floor that fit in place instead of moving every slot");
+  check(prefill_as_good(m, &dec, want, got, hard, plan::kPoolSlotAlignment), "it is as good as the dense repack");
+}
+
 // The room past the packed bytes: one of each routed layer's largest experts, each at the slot alignment.
 void fragment_room() {
   check(plan::decode_pool_fragment_bytes({}) == 0, "a model without routed layers gets no room past its pool");
@@ -1422,6 +1496,7 @@ void fragment_room() {
 int main() {
   reverse_layer_order();
   fragment_room();
+  prefill_keeps_prefix_past_hard_ceiling();
   heat_orders_experts();
   refusals();
   dual_copy_watermark();
