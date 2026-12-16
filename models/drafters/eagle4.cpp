@@ -5,13 +5,15 @@
 #include "models/drafters/eagle4.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
-#include <regex>
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "core/modelfile/modelfile.h"
 #include "models/drafters/config.h"
@@ -112,24 +114,34 @@ json eagle4_config(const json& sc) {
 
 // flyx_convert/eagle4.py's _RULES (the released checkpoint's names); "" for its copy of the target's embedding.
 bool canonical_eagle4(const std::string& name, std::string* out) {
-  static const std::vector<std::pair<std::regex, std::string>> rules = {
-      {std::regex(R"(fc\.weight)"), "fc"},
-      {std::regex(R"(fc_norm\.(\d+)\.weight)"), "fc_norm.$1"},
-      {std::regex(R"(layers\.0\.input_layernorm\.weight)"), "L0.in_norm"},
-      {std::regex(R"(layers\.0\.hidden_norm\.weight)"), "L0.hidden_norm"},
-      {std::regex(R"(layers\.0\.post_attention_layernorm\.weight)"), "L0.post_norm"},
-      {std::regex(R"(layers\.0\.self_attn\.(q|k|v|o)_proj\.weight)"), "L0.attn.$1"},
-      {std::regex(R"(layers\.0\.mlp\.(gate|up|down)_proj\.weight)"), "L0.mlp.$1"},
-      {std::regex(R"(norm\.weight)"), "norm"},
-      {std::regex(R"(lm_head\.weight)"), "head"},
-      {std::regex(R"(efficient_lm_head_down_proj\.weight)"), "cand_down"},
-      {std::regex(R"(efficient_lm_head\.weight)"), "cand_up"},
-  };
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 15> kExact = {{
+      {"fc.weight", "fc"},
+      {"layers.0.input_layernorm.weight", "L0.in_norm"},
+      {"layers.0.hidden_norm.weight", "L0.hidden_norm"},
+      {"layers.0.post_attention_layernorm.weight", "L0.post_norm"},
+      {"layers.0.self_attn.q_proj.weight", "L0.attn.q"},
+      {"layers.0.self_attn.k_proj.weight", "L0.attn.k"},
+      {"layers.0.self_attn.v_proj.weight", "L0.attn.v"},
+      {"layers.0.self_attn.o_proj.weight", "L0.attn.o"},
+      {"layers.0.mlp.gate_proj.weight", "L0.mlp.gate"},
+      {"layers.0.mlp.up_proj.weight", "L0.mlp.up"},
+      {"layers.0.mlp.down_proj.weight", "L0.mlp.down"},
+      {"norm.weight", "norm"},
+      {"lm_head.weight", "head"},
+      {"efficient_lm_head_down_proj.weight", "cand_down"},
+      {"efficient_lm_head.weight", "cand_up"},
+  }};
   const std::string inner = inner_name(name);
-  if (inner.rfind("embed_tokens.", 0) == 0) return out->clear(), true;
-  for (const auto& [re, fmt] : rules) {
-    std::smatch m;
-    if (std::regex_match(inner, m, re)) return *out = m.format(fmt), true;
+  const std::string_view sv = inner;
+  if (sv.starts_with("embed_tokens.")) return out->clear(), true;
+  for (const auto& [src, dst] : kExact)
+    if (sv == src) return *out = std::string(dst), true;
+  if (sv.starts_with("fc_norm.") && sv.ends_with(".weight")) {
+    const std::string_view digits = sv.substr(8, sv.size() - 15);
+    if (!digits.empty() && std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+      *out = "fc_norm." + std::string(digits);
+      return true;
+    }
   }
   return false;
 }

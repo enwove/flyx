@@ -2,13 +2,15 @@
 #include "models/drafters/dflash2.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
-#include <regex>
 #include <climits>
 #include <cmath>
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <string_view>
 
 #include "models/drafters/qwen3_layer.h"
@@ -227,36 +229,63 @@ json draft_config(const json& sc, const std::string& kind) {
 // python/convert's _D_SKIP and _D_RULES: the drafter's tensor names as the engine knows them, or "" to leave out.
 // layers_only: a drafter without the convolutions and selector (DFlash's, DSpine's layers), whose names they are not.
 bool canonical_layer_tensor(const std::string& name, std::string* out, bool layers_only) {
-  static const std::regex skip(R"(^(embed_tokens\.|lm_head\.|verifier_norm\.|verifier_lm_head\.|t2d|d2t|mask_embedding|)"
-                               R"(confidence_head\.).*)");
-  static const std::vector<std::pair<std::regex, std::string>> rules = {
-      {std::regex(R"(fc\.weight)"), "fc"},
-      {std::regex(R"(hidden_norm\.weight)"), "hidden_norm"},
-      {std::regex(R"(norm\.weight)"), "norm"},
-      {std::regex(R"(layers\.(\d+)\.input_layernorm\.weight)"), "L$1.in_norm"},
-      {std::regex(R"(layers\.(\d+)\.post_attention_layernorm\.weight)"), "L$1.post_norm"},
-      {std::regex(R"(layers\.(\d+)\.self_attn\.(q|k|v|o)_proj\.weight)"), "L$1.attn.$2"},
-      {std::regex(R"(layers\.(\d+)\.self_attn\.(q|k)_norm\.weight)"), "L$1.attn.$2_norm"},
-      {std::regex(R"(layers\.(\d+)\.mlp\.(gate|up|down)_proj\.weight)"), "L$1.mlp.$2"},
-      {std::regex(R"(layers\.(\d+)\.(attention|mlp)_conv\.base_kernel)"), "L$1.$2_conv.base"},
-      {std::regex(R"(layers\.(\d+)\.(attention|mlp)_conv\.kernel_projection\.weight)"), "L$1.$2_conv.proj"},
-      {std::regex(R"(candidate_selector\.predecessor_codebook)"), "sel.pred"},
-      {std::regex(R"(candidate_selector\.successor_codebook)"), "sel.succ"},
-      {std::regex(R"(candidate_selector\.hidden_projection\.weight)"), "sel.hid"},
-      {std::regex(R"(markov_head\.markov_w1\.weight)"), "sel.pred"},  // DSpark: W1[previous token]
-      {std::regex(R"(markov_head\.markov_w2\.weight)"), "sel.succ"},  // W2: [vocab, rank]
-  };
+  static constexpr std::array<std::string_view, 8> kSkip = {
+      "embed_tokens.", "lm_head.", "verifier_norm.", "verifier_lm_head.",
+      "t2d", "d2t", "mask_embedding", "confidence_head."};
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 3> kTop = {{
+      {"fc.weight", "fc"},
+      {"hidden_norm.weight", "hidden_norm"},
+      {"norm.weight", "norm"},
+  }};
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 5> kSelector = {{
+      {"candidate_selector.predecessor_codebook", "sel.pred"},
+      {"candidate_selector.successor_codebook", "sel.succ"},
+      {"candidate_selector.hidden_projection.weight", "sel.hid"},
+      {"markov_head.markov_w1.weight", "sel.pred"},  // DSpark: W1[previous token]
+      {"markov_head.markov_w2.weight", "sel.succ"},  // W2: [vocab, rank]
+  }};
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 11> kLayer = {{
+      {"input_layernorm.weight", "in_norm"},
+      {"post_attention_layernorm.weight", "post_norm"},
+      {"self_attn.q_proj.weight", "attn.q"},
+      {"self_attn.k_proj.weight", "attn.k"},
+      {"self_attn.v_proj.weight", "attn.v"},
+      {"self_attn.o_proj.weight", "attn.o"},
+      {"self_attn.q_norm.weight", "attn.q_norm"},
+      {"self_attn.k_norm.weight", "attn.k_norm"},
+      {"mlp.gate_proj.weight", "mlp.gate"},
+      {"mlp.up_proj.weight", "mlp.up"},
+      {"mlp.down_proj.weight", "mlp.down"},
+  }};
+  static constexpr std::array<std::pair<std::string_view, std::string_view>, 4> kLayerConv = {{
+      {"attention_conv.base_kernel", "attn_conv.base"},
+      {"mlp_conv.base_kernel", "mlp_conv.base"},
+      {"attention_conv.kernel_projection.weight", "attn_conv.proj"},
+      {"mlp_conv.kernel_projection.weight", "mlp_conv.proj"},
+  }};
   const std::string inner = inner_name(name);
-  if (std::regex_match(inner, skip)) return out->clear(), true;
-  for (const auto& [re, fmt] : rules) {
-    if (layers_only && (fmt.find("conv") != std::string::npos || fmt.rfind("sel.", 0) == 0)) continue;
-    std::smatch m;
-    if (!std::regex_match(inner, m, re)) continue;
-    std::string s = m.format(fmt);
-    const size_t at = s.find("attention_conv");
-    if (at != std::string::npos) s.replace(at, 14, "attn_conv");
-    *out = s;
-    return true;
+  const std::string_view sv = inner;
+  for (const std::string_view pfx : kSkip)
+    if (sv.starts_with(pfx)) return out->clear(), true;
+  for (const auto& [src, dst] : kTop)
+    if (sv == src) return *out = std::string(dst), true;
+  if (!layers_only) {
+    for (const auto& [src, dst] : kSelector)
+      if (sv == src) return *out = std::string(dst), true;
+  }
+  if (sv.starts_with("layers.")) {
+    size_t d = 7;
+    while (d < sv.size() && sv[d] >= '0' && sv[d] <= '9') ++d;
+    if (d > 7 && d < sv.size() && sv[d] == '.') {
+      const std::string_view digits = sv.substr(7, d - 7);
+      const std::string_view rest = sv.substr(d + 1);
+      for (const auto& [src, dst] : kLayer)
+        if (rest == src) return *out = "L" + std::string(digits) + "." + std::string(dst), true;
+      if (!layers_only) {
+        for (const auto& [src, dst] : kLayerConv)
+          if (rest == src) return *out = "L" + std::string(digits) + "." + std::string(dst), true;
+      }
+    }
   }
   return false;
 }

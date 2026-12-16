@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cstring>
-#include <regex>
 #include <climits>
 #include <cmath>
 #include <cstdint>

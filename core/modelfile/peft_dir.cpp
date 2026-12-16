@@ -17,8 +17,8 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
-#include <regex>
 #include <set>
+#include <string_view>
 
 #include "core/interfaces/json_depth.h"
 #include "core/modelfile/readers.h"
@@ -127,14 +127,41 @@ json lora_config(const json& c) {
 //   language_model.layers.3.attn.wq_du.lora_A.weight, ...mlp.experts.w1.lora_B.weight    (Inkling-2 as Tinker names
 //                                                                                        its checkpoint's linears)
 //   base_model.model.lm_head.lora_A.weight, language_model.lm_head.lora_B.weight         (the head)
+bool is_word_char(char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+}
+
+bool is_word(std::string_view s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), is_word_char);
+}
+
+// Matches `(?:lora_(A|B)(?:\.\w+)?\.weight|weight\.lora_(A|B)(?:\.\w+)?)$`.
+bool parse_lora_suffix(std::string_view suf, char* side) {
+  if (suf.starts_with("lora_") && suf.size() >= 6 && (suf[5] == 'A' || suf[5] == 'B')) {
+    const char sd = suf[5];
+    suf.remove_prefix(6);
+    if (suf == ".weight" ||
+        (suf.size() > 8 && suf.front() == '.' && suf.ends_with(".weight") && is_word(suf.substr(1, suf.size() - 8)))) {
+      *side = sd;
+      return true;
+    }
+    return false;
+  }
+  if (suf.starts_with("weight.lora_") && suf.size() >= 13 && (suf[12] == 'A' || suf[12] == 'B')) {
+    const char sd = suf[12];
+    suf.remove_prefix(13);
+    if (suf.empty() || (suf.front() == '.' && is_word(suf.substr(1)))) {
+      *side = sd;
+      return true;
+    }
+  }
+  return false;
+}
+
 bool parse_name(const std::string& name, int* layer, std::string* linear, char* side, std::string* why) {
-  // Longer than any model's (the longest above is 85 bytes): refused before the regex, whose backtracking takes a
-  // frame of the stack a character.
-  if (name.size() > 256) return *why = "a name of " + std::to_string(name.size()) + " bytes, not a decoder layer's LoRA", false;
-  static const std::regex re(
-      R"(^(?:base_model\.model\.)?(?:model\.)?(?:language_model\.)?(?:model\.)?)"
-      R"((?:layers\.(\d+)\.(self_attn|attn|mlp|linear_attn)\.((?:experts\.)?\w+)|lm_head)\.)"
-      R"((?:lora_(A|B)(?:\.\w+)?\.weight|weight\.lora_(A|B)(?:\.\w+)?)$)");
+  // Longer than any model's (the longest above is 85 bytes).
+  if (name.size() > 256)
+    return *why = "a name of " + std::to_string(name.size()) + " bytes, not a decoder layer's LoRA", false;
   static const std::map<std::string, std::string> linears = {
       {"self_attn.q_proj", "attn.q"},        {"self_attn.k_proj", "attn.k"},       {"self_attn.v_proj", "attn.v"},
       {"self_attn.o_proj", "attn.o"},        {"mlp.gate_proj", "mlp.gate"},        {"mlp.up_proj", "mlp.up"},
@@ -144,8 +171,45 @@ bool parse_name(const std::string& name, int* layer, std::string* linear, char* 
       {"attn.wq_du", "rel.q"},               {"attn.wk_dv", "rel.k"},              {"attn.wv_dv", "rel.v"},
       {"attn.wo_ud", "rel.o"},               {"attn.gate_attn", "rel.gate"},       {"attn.wr_du", "rel.rel"},
       {"mlp.experts.w1", "moe.gate"},        {"mlp.experts.w3", "moe.up"},         {"mlp.experts.w2", "moe.down"}};
-  std::smatch m;
-  if (!std::regex_match(name, m, re)) {
+  std::string_view sv = name;
+  auto strip = [&](std::string_view pfx) {
+    if (sv.starts_with(pfx)) sv.remove_prefix(pfx.size());
+  };
+  strip("base_model.model.");
+  strip("model.");
+  strip("language_model.");
+  strip("model.");
+  bool matched = false;
+  bool is_head = false;
+  std::string_view digits, mod, proj;
+  if (sv.starts_with("lm_head.")) {
+    if (parse_lora_suffix(sv.substr(8), side)) matched = is_head = true;
+  } else if (sv.starts_with("layers.")) {
+    std::string_view rest = sv.substr(7);
+    size_t d = 0;
+    while (d < rest.size() && rest[d] >= '0' && rest[d] <= '9') ++d;
+    if (d > 0 && d < rest.size() && rest[d] == '.') {
+      digits = rest.substr(0, d);
+      rest.remove_prefix(d + 1);
+      const size_t dot = rest.find('.');
+      if (dot != std::string_view::npos) {
+        mod = rest.substr(0, dot);
+        if (mod == "self_attn" || mod == "attn" || mod == "mlp" || mod == "linear_attn") {
+          rest.remove_prefix(dot + 1);
+          auto try_proj = [&](size_t start) {
+            const size_t dot2 = rest.find('.', start);
+            if (dot2 == std::string_view::npos) return false;
+            if (!is_word(rest.substr(start, dot2 - start))) return false;
+            if (!parse_lora_suffix(rest.substr(dot2 + 1), side)) return false;
+            proj = rest.substr(0, dot2);
+            return true;
+          };
+          matched = (rest.starts_with("experts.") && try_proj(8)) || try_proj(0);
+        }
+      }
+    }
+  }
+  if (!matched) {
     if (name.find("lora_magnitude_vector") != std::string::npos) *why = "a DoRA magnitude";
     else if (name.find("lora_embedding_") != std::string::npos) *why = "an embedding's adapter";
     else if (name.find("visual") != std::string::npos || name.find("vision") != std::string::npos)
@@ -154,13 +218,12 @@ bool parse_name(const std::string& name, int* layer, std::string* linear, char* 
     else *why = "not a decoder layer's or the head's LoRA";
     return false;
   }
-  *side = (m[4].matched ? m.str(4) : m.str(5))[0];
-  if (!m[1].matched) return *layer = -1, *linear = "head", true;
-  const auto it = linears.find(m.str(2) + "." + m.str(3));
-  if (it == linears.end()) return *why = "an adapter on " + m.str(2) + "." + m.str(3) + ", a linear flyx does not adapt", false;
-  const std::string digits = m.str(1);
+  if (is_head) return *layer = -1, *linear = "head", true;
+  const std::string key = std::string(mod) + "." + std::string(proj);
+  const auto it = linears.find(key);
+  if (it == linears.end()) return *why = "an adapter on " + key + ", a linear flyx does not adapt", false;
   if (digits.size() > 5) return *why = "a layer past any model's", false;
-  *layer = std::stoi(digits);
+  *layer = std::stoi(std::string(digits));
   *linear = it->second;
   return true;
 }
