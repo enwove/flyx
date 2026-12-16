@@ -159,16 +159,27 @@ class Gemma4Parser final : public interfaces::OutputParser {
   // the answer's first ones are the format's, not the reply's.
   void out(std::vector<OutputEvent>* ev, std::string_view s) {
     const OutputEvent::Kind k = mode_ == kThought ? OutputEvent::kReasoning : OutputEvent::kContent;
-    for (char c : s) {
-      if (c == '\n') {
-        nl_ += c;
+    size_t pos = 0;
+    while (pos < s.size()) {
+      const size_t nl = s.find('\n', pos);
+      if (nl == pos) {
+        size_t run = pos + 1;
+        while (run < s.size() && s[run] == '\n') ++run;
+        nl_.append(s.data() + pos, run - pos);
+        pos = run;
         continue;
       }
-      if (k == OutputEvent::kContent && !text_started_) nl_.clear();  // the answer's leading newlines
-      push_text(ev, k, nl_);
-      nl_.clear();
-      push_text(ev, k, std::string_view(&c, 1));
+      const size_t end = (nl == std::string_view::npos) ? s.size() : nl;
+      if (!nl_.empty()) {
+        if (k == OutputEvent::kContent && !text_started_) nl_.clear();  // the answer's leading newlines
+        else {
+          push_text(ev, k, nl_);
+          nl_.clear();
+        }
+      }
+      push_text(ev, k, s.substr(pos, end - pos));
       if (k == OutputEvent::kContent) text_started_ = true;
+      pos = end;
     }
   }
 

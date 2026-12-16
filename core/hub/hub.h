@@ -274,7 +274,6 @@ struct ResolvedSetting {
 
 ResolvedSetting resolve_cache_dir();  // source: "HF_HUB_CACHE" | "HF_HOME" | "XDG_CACHE_HOME" | "default"
 std::string cache_dir();
-std::string cache_source();
 inline constexpr char kDefaultEndpoint[] = "https://huggingface.co";
 // Normalizes and validates a Hub endpoint URL (e.g. "hf-mirror.com" -> "https://hf-mirror.com", trimming trailing
 // slashes). Empty input clears any override (falling back to HF_ENDPOINT or https://huggingface.co).

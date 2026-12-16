@@ -553,14 +553,6 @@ inline double expected_expert_touch_share(int rows, int top_k, int n_experts) {
   return 1.0 - std::pow(miss, double(rows));
 }
 
-// ---- Recurrent state (ShortConv) (mirrors state.cpp:2651,3460 & kernels.cuh:2380) -----------
-
-// One logical causal ShortConv window: (conv - 1) history frames of `channels` float32 values.
-inline uint64_t shortconv_state_bytes(int channels, int conv_taps) {
-  if (channels <= 0 || conv_taps <= 1) return 0;
-  return uint64_t(conv_taps - 1) * uint64_t(channels) * sizeof(float);
-}
-
 // ---- K/V cache & sliding-window ring (mirrors window_ring.h:20-25 & kernels.cuh:955-959) ----
 
 // Default backend session rows_cap before plan lowering (alloc_state in backends/cuda/runtime/state.cpp).

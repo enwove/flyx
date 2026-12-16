@@ -82,11 +82,6 @@ struct KvIndexerSpec {
     return sel_blocks * blk;
   }
 
-  // Expected exact bytes fetched per query row for a plane/layer with `bytes_per_token`.
-  uint64_t expected_selected_bytes(int64_t active_ctx, uint64_t bytes_per_token) const noexcept {
-    return uint64_t(expected_selected_tokens(active_ctx)) * bytes_per_token;
-  }
-
   // ---- What a fixed budget's row reads beside its selected blocks (each 0 for a ratio budget or an invalid one) ----
 
   // The open (incomplete) last block a row past the budget reads whole beside its kept complete blocks: `visible`

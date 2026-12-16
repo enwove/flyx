@@ -85,16 +85,7 @@ size_t unended(std::string_view text, bool body, size_t* last_end, Ended&& ended
 }
 
 // How much of s's end could be the start of one of the end tokens: held back until the next text says.
-size_t partial_end(std::string_view s) {
-  size_t best = 0;
-  for (std::string_view t : kEnds)
-    for (size_t l = std::min(s.size(), t.size() - 1); l > best; --l)
-      if (s.substr(s.size() - l) == t.substr(0, l)) {
-        best = l;
-        break;
-      }
-  return best;
-}
+size_t partial_end(std::string_view s) { return max_partial_tail(s, {kEnd, kReturn, kCall}); }
 
 class HarmonyParser final : public interfaces::OutputParser {
  public:

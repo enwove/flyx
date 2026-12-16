@@ -173,19 +173,32 @@ bool render_qwen35(std::span<const ChatMessage> msgs, const std::vector<ojson>& 
     }
     w.lit(kToolsFooter);
     if (msgs[0].role == "system") {
-      TrimmedContent sc;
-      if (!render_content_trimmed(msgs[0], false, true, add_vision_id, &image_count, &sc, err)) return false;
-      if (!sc.full.empty()) {
-        w.lit("\n\n");
-        emit_slice(w, sc, 0, sc.full.size());
+      if (msgs[0].parts.empty()) {
+        const std::string_view sv = py_strip(msgs[0].content);
+        if (!sv.empty()) {
+          w.lit("\n\n");
+          w.in(sv);
+        }
+      } else {
+        TrimmedContent sc;
+        if (!render_content_trimmed(msgs[0], false, true, add_vision_id, &image_count, &sc, err)) return false;
+        if (!sc.full.empty()) {
+          w.lit("\n\n");
+          emit_slice(w, sc, 0, sc.full.size());
+        }
       }
     }
     w.lit("<|im_end|>\n");
   } else if (msgs[0].role == "system") {
-    TrimmedContent sc;
-    if (!render_content_trimmed(msgs[0], false, true, add_vision_id, &image_count, &sc, err)) return false;
     w.lit("<|im_start|>system\n");
-    emit_slice(w, sc, 0, sc.full.size());
+    if (msgs[0].parts.empty()) {
+      const std::string_view sv = py_strip(msgs[0].content);
+      if (!sv.empty()) w.in(sv);
+    } else {
+      TrimmedContent sc;
+      if (!render_content_trimmed(msgs[0], false, true, add_vision_id, &image_count, &sc, err)) return false;
+      emit_slice(w, sc, 0, sc.full.size());
+    }
     w.lit("<|im_end|>\n");
   }
 
@@ -194,9 +207,14 @@ bool render_qwen35(std::span<const ChatMessage> msgs, const std::vector<ojson>& 
   size_t last_query = n - 1;
   for (size_t i = n; i-- > 0;) {
     if (!multi_step_tool || msgs[i].role != "user") continue;
+    std::string_view content;
     TrimmedContent uc;
-    if (!render_content_trimmed(msgs[i], false, false, add_vision_id, &image_count, &uc, err)) return false;
-    const std::string_view content = uc.full;
+    if (msgs[i].parts.empty()) {
+      content = py_strip(msgs[i].content);
+    } else {
+      if (!render_content_trimmed(msgs[i], false, false, add_vision_id, &image_count, &uc, err)) return false;
+      content = uc.full;
+    }
     if (!(starts_with(content, "<tool_response>") && ends_with(content, "</tool_response>"))) {
       multi_step_tool = false;
       last_query = i;
@@ -204,20 +222,31 @@ bool render_qwen35(std::span<const ChatMessage> msgs, const std::vector<ojson>& 
   }
   if (multi_step_tool) return fail(err, "No user query found in messages.");
 
+  TrimmedContent tc;
   for (size_t i = 0; i < n; ++i) {
     const ChatMessage& m = msgs[i];
-    TrimmedContent tc;
-    if (!render_content_trimmed(m, true, false, add_vision_id, &image_count, &tc, err)) return false;
+    const bool plain = m.parts.empty();
+    std::string_view full;
+    if (plain) {
+      full = py_strip(m.content);
+    } else {
+      if (!render_content_trimmed(m, true, false, add_vision_id, &image_count, &tc, err)) return false;
+      full = tc.full;
+    }
+    auto emit_content = [&](size_t begin, size_t end) {
+      if (begin >= end) return;
+      if (plain) w.in(full.substr(begin, end - begin));
+      else emit_slice(w, tc, begin, end);
+    };
     if (m.role == "system") {
       if (i != 0) return fail(err, "System message must be at the beginning.");
     } else if (m.role == "user") {
       w.lit("<|im_start|>");
       w.in(m.role);
       w.lit("\n");
-      emit_slice(w, tc, 0, tc.full.size());
+      emit_content(0, full.size());
       w.lit("<|im_end|>\n");
     } else if (m.role == "assistant") {
-      std::string_view full = tc.full;
       size_t content_begin = 0;
       const bool explicit_reasoning = m.reasoning.has_value();
       std::string_view reasoning_sv;
@@ -240,12 +269,12 @@ bool render_qwen35(std::span<const ChatMessage> msgs, const std::vector<ojson>& 
       if (i > last_query) {
         w.lit("\n<think>\n");
         if (explicit_reasoning) w.in(reasoning_sv);
-        else emit_slice(w, tc, r_begin, r_end);
+        else emit_content(r_begin, r_end);
         w.lit("\n</think>\n\n");
       } else {
         w.lit("\n");
       }
-      emit_slice(w, tc, content_begin, full.size());
+      emit_content(content_begin, full.size());
       const bool has_body = !py_strip(full.substr(content_begin)).empty();
       for (size_t c = 0; c < m.tool_calls.size(); ++c) {
         const auto& call = m.tool_calls[c];
@@ -260,7 +289,7 @@ bool render_qwen35(std::span<const ChatMessage> msgs, const std::vector<ojson>& 
             w.lit(">\n");
             const ojson& v = it.value();
             if (v.is_object() || v.is_array()) w.text(py_json(v), holds_client_text(v));  // tojson
-            else if (v.is_string()) w.in(v.get<std::string>());   // | string keeps the client's string
+            else if (v.is_string()) w.in(v.get_ref<const std::string&>());  // | string keeps the client's string
             else w.lit(py_str(v));
             w.lit("\n</parameter>\n");
           }
@@ -270,7 +299,7 @@ bool render_qwen35(std::span<const ChatMessage> msgs, const std::vector<ojson>& 
     } else if (m.role == "tool") {
       if (i > 0 && msgs[i - 1].role != "tool") w.lit("<|im_start|>user");
       w.lit("\n<tool_response>\n");
-      emit_slice(w, tc, 0, tc.full.size());
+      emit_content(0, full.size());
       w.lit("\n</tool_response>");
       if (i + 1 == n || msgs[i + 1].role != "tool") w.lit("<|im_end|>\n");
     } else {

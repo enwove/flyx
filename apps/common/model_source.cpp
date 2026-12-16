@@ -40,19 +40,9 @@ bool exists_on_disk(const std::string& path) {
   return fs::exists(to_path(path), ec);
 }
 
-std::string expand_tilde(const std::string& path) {
-  if (path.empty() || path[0] != '~') return path;
-  if (path.size() > 1 && path[1] != '/' && path[1] != '\\') return path;
-  const std::string home = os::home_dir();
-  if (home.empty()) return path;
-  if (path.size() == 1) return home;
-  const bool home_slash = home.back() == '/' || home.back() == '\\';
-  return home_slash ? home + path.substr(2) : home + path.substr(1);
-}
-
 enum class LocalPathResult { kNotFound, kFound, kDenied };
 
-// Matches a local path verbatim first, then with leading "~/" or "~\" expanded.
+// Matches a local path verbatim first, then with leading "~/" (or "~\" on Windows) expanded.
 // Enforces allow_path BEFORE any filesystem probe on both raw and tilde-expanded candidates.
 LocalPathResult local_path_if_exists(const std::string& spec, const PathAllowFn& allow_path, std::string* resolved,
                                      std::string* err) {
@@ -64,7 +54,7 @@ LocalPathResult local_path_if_exists(const std::string& spec, const PathAllowFn&
     *resolved = spec;
     return LocalPathResult::kFound;
   }
-  const std::string expanded = expand_tilde(spec);
+  const std::string expanded = expand_user_path(spec);
   if (expanded != spec) {
     if (allow_path && !allow_path(expanded)) {
       if (err) *err = expanded + ": path is not allowed by remote path policy";
@@ -1137,7 +1127,7 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
     if (allow_path && !allow_path(f)) return *err = f + ": path is not allowed by remote path policy", false;
     std::string resolved = f;
     if (!exists_on_disk(f)) {
-      const std::string expanded = expand_tilde(f);
+      const std::string expanded = expand_user_path(f);
       if (expanded != f) {
         if (allow_path && !allow_path(expanded))
           return *err = expanded + ": path is not allowed by remote path policy", false;

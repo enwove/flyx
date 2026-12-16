@@ -390,7 +390,6 @@ ResolvedSetting resolve_cache_dir() {
 }
 
 std::string cache_dir() { return resolve_cache_dir().value; }
-std::string cache_source() { return resolve_cache_dir().source; }
 
 namespace {
 

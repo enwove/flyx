@@ -540,8 +540,6 @@ struct ModuleNode {
 
   // Nested children in execution order.
   std::vector<ModuleNode> children;
-
-  bool is_leaf() const { return children.empty(); }
 };
 
 // ---- per-object location --------------------------------------------------------------------

@@ -18,7 +18,6 @@
 #include <limits>
 #include <map>
 #include <set>
-#include <sstream>
 #include <stdexcept>
 #include <string_view>
 
@@ -935,16 +934,18 @@ bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::st
 
 namespace {
 
-// A GGUF header read sequentially through a buffer, skipping values not needed (such as tokenizer tables).
+// A GGUF header read sequentially from either a buffered file stream or an in-memory span (zero allocation for
+// gguf_peek_prefix), skipping values not needed (such as tokenizer tables).
 class HeaderReader {
  public:
-  explicit HeaderReader(std::istream& input) : f_(input), buf_(size_t(1) << 20) {}
+  explicit HeaderReader(std::istream& input) : f_(&input), buf_(size_t(64) << 10) {}
+  explicit HeaderReader(std::string_view mem) : data_(mem.data()), len_(mem.size()) {}
   bool read(void* out, size_t n) {
     char* o = static_cast<char*>(out);
     while (n > 0) {
       if (at_ == len_ && !fill()) return false;
       const size_t k = std::min(n, len_ - at_);
-      std::memcpy(o, buf_.data() + at_, k);
+      std::memcpy(o, data_ + at_, k);
       o += k, n -= k, at_ += k, done_ += k;
     }
     return true;
@@ -953,11 +954,12 @@ class HeaderReader {
     const uint64_t here = std::min<uint64_t>(n, len_ - at_);
     at_ += size_t(here), n -= here, done_ += here;
     if (n == 0) return true;
+    if (!f_) return false;
     constexpr uint64_t kMaxStep = static_cast<uint64_t>(std::numeric_limits<std::streamoff>::max());
     if (n > kMaxStep) return false;
-    f_.seekg(static_cast<std::streamoff>(n), std::ios::cur);
+    f_->seekg(static_cast<std::streamoff>(n), std::ios::cur);
     done_ += n;
-    return bool(f_);
+    return bool(*f_);
   }
   // The bytes read or skipped so far: where the reader is in the file.
   uint64_t consumed() const { return done_; }
@@ -968,14 +970,16 @@ class HeaderReader {
 
  private:
   bool fill() {
-    if (!f_) return false;
-    f_.read(buf_.data(), std::streamsize(buf_.size()));
-    len_ = size_t(f_.gcount()), at_ = 0;
-    if (f_.eof()) f_.clear();
+    if (!f_ || !(*f_)) return false;
+    f_->read(buf_.data(), std::streamsize(buf_.size()));
+    data_ = buf_.data();
+    len_ = size_t(f_->gcount()), at_ = 0;
+    if (f_->eof()) f_->clear();
     return len_ > 0;
   }
-  std::istream& f_;
+  std::istream* f_ = nullptr;
   std::vector<char> buf_;
+  const char* data_ = nullptr;
   size_t at_ = 0, len_ = 0;
   uint64_t done_ = 0;
 };
@@ -1036,9 +1040,8 @@ std::string hub_repo_of_url(const std::string& url) {
              : id;
 }
 
-GgufPeek read_gguf_peek(std::istream& input) {
+GgufPeek read_gguf_peek(modelfile::HeaderReader& r) {
   GgufPeek out;
-  modelfile::HeaderReader r(input);
   char magic[4];
   uint32_t version = 0;
   if (!r.read(magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 || !r.get(&version) || version < 1 || version > 3)
@@ -1132,12 +1135,13 @@ GgufPeek gguf_peek(const std::string& path, const PathAllowFn& allow_path) {
   const std::string header = gguf_header_path(path);
   if (allow_path && !allow_path(header)) return {};
   std::ifstream input(os::to_path(header), std::ios::binary);
-  return read_gguf_peek(input);
+  modelfile::HeaderReader r(input);
+  return read_gguf_peek(r);
 }
 
 GgufPeek gguf_peek_prefix(std::string prefix) {
-  std::istringstream input(std::move(prefix));
-  return read_gguf_peek(input);
+  modelfile::HeaderReader r(std::string_view(prefix.data(), prefix.size()));
+  return read_gguf_peek(r);
 }
 
 }  // namespace flyx
