@@ -344,6 +344,13 @@ inline uint64_t hash_bytes(std::string_view sv) noexcept {
   return h;
 }
 
+inline uint32_t hash_piece32(std::string_view sv) noexcept {
+  uint64_t h = hash_bytes(sv);
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return static_cast<uint32_t>(h);
+}
+
 // Length of one valid UTF-8 character starting at s[pos], or 0 if invalid/truncated.
 inline size_t utf8_char_len(std::string_view s, size_t pos) noexcept {
   const auto c0 = static_cast<unsigned char>(s[pos]);
@@ -423,7 +430,12 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   added_.clear();
   added_by_first_.clear();
   added_bucket_off_.fill(0);
-  cache_.clear();
+  added_single_first_ = -1;
+  piece_cache_slots_.clear();
+  piece_cache_mask_ = 0;
+  piece_cache_count_ = 0;
+  piece_cache_keys_.clear();
+  piece_cache_vals_.clear();
   const int64_t n64 = t.contains("n_tokens") && t["n_tokens"].is_number_integer() ? t["n_tokens"].get<int64_t>() : 0;
   auto vb = file.blob("tokenizer.vocab");
   if (n64 <= 0 || n64 > (1 << 24) || vb.size() / 4 < static_cast<size_t>(n64) + 1) {
@@ -477,11 +489,17 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   for (const auto& a : added_)
     if (!a.content.empty()) ++bucket_counts[static_cast<uint8_t>(a.content[0])];
   uint32_t total_added = 0;
+  int unique_first = 0, single_first = -1;
   for (size_t b = 0; b < 256; ++b) {
     added_bucket_off_[b] = total_added;
     total_added += bucket_counts[b];
+    if (bucket_counts[b] > 0) {
+      ++unique_first;
+      single_first = static_cast<int>(b);
+    }
   }
   added_bucket_off_[256] = total_added;
+  added_single_first_ = (unique_first == 1) ? single_first : -1;
   added_by_first_.resize(total_added);
   std::array<uint32_t, 256> bucket_cursor{};
   for (size_t b = 0; b < 256; ++b) bucket_cursor[b] = added_bucket_off_[b];
@@ -659,24 +677,103 @@ const Tokenizer::MergeEntry* Tokenizer::find_merge(int32_t left, int32_t right) 
   }
 }
 
+const Tokenizer::PieceCacheSlot* Tokenizer::find_cached_piece(std::string_view key, uint32_t hash) const noexcept {
+  if (piece_cache_mask_ == 0 || key.empty() || key.size() > kCachedPieceBytes) return nullptr;
+  const uint16_t klen = static_cast<uint16_t>(key.size());
+  size_t slot = static_cast<size_t>(hash) & piece_cache_mask_;
+  for (;;) {
+    const PieceCacheSlot& e = piece_cache_slots_[slot];
+    if (e.key_len == 0) return nullptr;
+    if (e.hash == hash && e.key_len == klen &&
+        std::memcmp(piece_cache_keys_.data() + e.key_off, key.data(), klen) == 0)
+      return &e;
+    slot = (slot + 1) & piece_cache_mask_;
+  }
+}
+
+void Tokenizer::insert_cached_piece(std::string_view key, uint32_t hash, const int32_t* vals, size_t nvals) const {
+  if (piece_cache_count_ >= kCachedPieces || key.empty() || key.size() > kCachedPieceBytes || nvals == 0 ||
+      nvals > UINT16_MAX)
+    return;
+  if (piece_cache_slots_.empty()) {
+    constexpr size_t kInitCap = 4096;
+    piece_cache_slots_.assign(kInitCap, PieceCacheSlot{});
+    piece_cache_mask_ = kInitCap - 1;
+    piece_cache_keys_.reserve(kInitCap * 8);
+    piece_cache_vals_.reserve(kInitCap * 2);
+  } else if ((piece_cache_count_ + 1) * 2 > piece_cache_slots_.size()) {
+    const size_t new_cap = piece_cache_slots_.size() * 2;
+    const size_t new_mask = new_cap - 1;
+    std::vector<PieceCacheSlot> next(new_cap);
+    for (const PieceCacheSlot& old : piece_cache_slots_) {
+      if (old.key_len == 0) continue;
+      size_t s = static_cast<size_t>(old.hash) & new_mask;
+      while (next[s].key_len != 0) s = (s + 1) & new_mask;
+      next[s] = old;
+    }
+    piece_cache_slots_.swap(next);
+    piece_cache_mask_ = new_mask;
+  }
+  const uint16_t klen = static_cast<uint16_t>(key.size());
+  size_t slot = static_cast<size_t>(hash) & piece_cache_mask_;
+  for (;;) {
+    PieceCacheSlot& e = piece_cache_slots_[slot];
+    if (e.key_len == 0) {
+      const uint32_t koff = static_cast<uint32_t>(piece_cache_keys_.size());
+      const uint32_t voff = static_cast<uint32_t>(piece_cache_vals_.size());
+      piece_cache_keys_.insert(piece_cache_keys_.end(), key.data(), key.data() + klen);
+      piece_cache_vals_.insert(piece_cache_vals_.end(), vals, vals + nvals);
+      e = {hash, koff, voff, klen, static_cast<uint16_t>(nvals)};
+      ++piece_cache_count_;
+      return;
+    }
+    if (e.hash == hash && e.key_len == klen &&
+        std::memcmp(piece_cache_keys_.data() + e.key_off, key.data(), klen) == 0)
+      return;
+    slot = (slot + 1) & piece_cache_mask_;
+  }
+}
+
 void Tokenizer::merge(std::vector<int32_t>* sym) const {
   const int32_t n = static_cast<int32_t>(sym->size());
   if (n < 2) return;
-  constexpr int32_t kPassPerMerge = 16;
+  constexpr int32_t kPassPerMerge = 32;
   if (n <= kPassPerMerge) {
-    while (sym->size() > 1) {
-      int32_t best = INT32_MAX, at = -1, res = -1;
-      for (size_t i = 0; i + 1 < sym->size(); ++i) {
-        if (const MergeEntry* e = find_merge((*sym)[i], (*sym)[i + 1]); e && e->rank < best) {
-          best = e->rank;
-          at = static_cast<int32_t>(i);
-          res = e->merged;
+    int32_t* s = sym->data();
+    int32_t len = n;
+    int32_t pair_rank[kPassPerMerge];
+    int32_t pair_merged[kPassPerMerge];
+    auto refresh = [&](int32_t i) {
+      if (const MergeEntry* e = find_merge(s[i], s[i + 1])) {
+        pair_rank[i] = e->rank;
+        pair_merged[i] = e->merged;
+      } else {
+        pair_rank[i] = INT32_MAX;
+      }
+    };
+    for (int32_t i = 0; i + 1 < len; ++i) refresh(i);
+    while (len > 1) {
+      int32_t best = INT32_MAX, at = -1;
+      for (int32_t i = 0; i + 1 < len; ++i) {
+        if (pair_rank[i] < best) {
+          best = pair_rank[i];
+          at = i;
         }
       }
       if (at < 0) break;
-      (*sym)[size_t(at)] = res;
-      sym->erase(sym->begin() + at + 1);
+      s[at] = pair_merged[at];
+      const int32_t tail_syms = len - (at + 2);
+      if (tail_syms > 0) std::memmove(s + at + 1, s + at + 2, static_cast<size_t>(tail_syms) * sizeof(int32_t));
+      --len;
+      const int32_t tail_pairs = (len - 1) - (at + 1);
+      if (tail_pairs > 0) {
+        std::memmove(pair_rank + at + 1, pair_rank + at + 2, static_cast<size_t>(tail_pairs) * sizeof(int32_t));
+        std::memmove(pair_merged + at + 1, pair_merged + at + 2, static_cast<size_t>(tail_pairs) * sizeof(int32_t));
+      }
+      if (at > 0) refresh(at - 1);
+      if (at + 1 < len) refresh(at);
     }
+    sym->resize(static_cast<size_t>(len));
     return;
   }
   std::vector<int32_t>& s = *sym;
@@ -738,65 +835,145 @@ void Tokenizer::character_symbols(std::string_view piece, std::vector<int32_t>* 
   }
 }
 
-std::vector<int32_t> Tokenizer::encode_uncached(std::string_view piece) const {
-  std::vector<int32_t> sym;
+void Tokenizer::encode_uncached(std::string_view piece, std::vector<int32_t>* sym) const {
+  sym->clear();
   if (symbols_by_text_) {
-    sym.reserve(piece.size());
-    character_symbols(piece, &sym);
-    merge(&sym);
-    return sym;
+    sym->reserve(piece.size());
+    character_symbols(piece, sym);
+    merge(sym);
+    return;
   }
   if (ignore_merges_) {
     if (const int32_t id = find_by_bytes(piece); id >= 0) {
-      sym.push_back(id);
-      return sym;
+      sym->push_back(id);
+      return;
     }
   }
-  sym.reserve(piece.size());
-  for (unsigned char b : piece) sym.push_back(byte_id_[b]);
-  merge(&sym);
-  return sym;
+  sym->reserve(piece.size());
+  for (unsigned char b : piece) sym->push_back(byte_id_[b]);
+  merge(sym);
 }
 
 void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::vector<int32_t>* out) const {
   if (pieces.empty()) return;
-  // Fast path: one shared lock covers all already-cached pieces (zero exclusive contention across HTTP threads).
+  // Fast path: one shared lock covers all already-cached pieces with zero heap allocations.
   size_t first_miss = pieces.size();
-  std::unordered_map<std::string_view, std::vector<int32_t>> misses;
+  struct PieceRef {
+    uint32_t off;
+    uint32_t len;  // 0 => miss index stored in `off`; > 0 => span in `resolved_vals`
+  };
+  struct UniqueMiss {
+    std::string_view piece;
+    uint32_t hash;
+    uint32_t val_off;
+    uint32_t val_len;
+  };
+  std::vector<PieceRef> refs;
+  std::vector<int32_t> resolved_vals;
+  std::vector<UniqueMiss> unique_misses;
+  bool cache_has_room = false;
   {
     std::shared_lock<std::shared_mutex> rlock(cache_mu_);
     for (size_t i = 0; i < pieces.size(); ++i) {
-      auto c = cache_.find(pieces[i]);
-      if (c != cache_.end()) {
-        out->insert(out->end(), c->second.begin(), c->second.end());
+      const std::string_view p = pieces[i];
+      if (p.empty()) continue;
+      if (const PieceCacheSlot* s = find_cached_piece(p, hash_piece32(p))) {
+        const int32_t* v = piece_cache_vals_.data() + s->val_off;
+        out->insert(out->end(), v, v + s->val_len);
       } else {
         first_miss = i;
         break;
       }
     }
     if (first_miss == pieces.size()) return;
+    cache_has_room = piece_cache_count_ < kCachedPieces;
+
+    const size_t rem = pieces.size() - first_miss;
+    refs.resize(rem);
+    resolved_vals.reserve(rem * 2);
+
+    // Local open-addressed table deduplicating misses without std::unordered_map heap nodes.
+    struct MissSlot {
+      uint32_t hash = 0;
+      uint32_t idx = UINT32_MAX;
+    };
+    std::vector<MissSlot> miss_table(64);
+    size_t miss_mask = 63;
+    auto intern_miss = [&](std::string_view p, uint32_t h) -> uint32_t {
+      if ((unique_misses.size() + 1) * 2 > miss_table.size()) {
+        const size_t ncap = miss_table.size() * 2;
+        const size_t nmask = ncap - 1;
+        std::vector<MissSlot> next(ncap);
+        for (const MissSlot& old : miss_table) {
+          if (old.idx == UINT32_MAX) continue;
+          size_t s = static_cast<size_t>(old.hash) & nmask;
+          while (next[s].idx != UINT32_MAX) s = (s + 1) & nmask;
+          next[s] = old;
+        }
+        miss_table.swap(next);
+        miss_mask = nmask;
+      }
+      size_t slot = static_cast<size_t>(h) & miss_mask;
+      for (;;) {
+        MissSlot& e = miss_table[slot];
+        if (e.idx == UINT32_MAX) {
+          const uint32_t id = static_cast<uint32_t>(unique_misses.size());
+          unique_misses.push_back({p, h, 0, 0});
+          e = {h, id};
+          return id;
+        }
+        if (e.hash == h && unique_misses[e.idx].piece == p) return e.idx;
+        slot = (slot + 1) & miss_mask;
+      }
+    };
+
     for (size_t i = first_miss; i < pieces.size(); ++i) {
       const std::string_view p = pieces[i];
-      if (misses.find(p) == misses.end() && cache_.find(p) == cache_.end()) misses.emplace(p, std::vector<int32_t>{});
+      if (p.empty()) {
+        refs[i - first_miss] = {UINT32_MAX, 0};
+        continue;
+      }
+      const uint32_t h = hash_piece32(p);
+      if (const PieceCacheSlot* s = find_cached_piece(p, h)) {
+        const uint32_t off = static_cast<uint32_t>(resolved_vals.size());
+        const int32_t* v = piece_cache_vals_.data() + s->val_off;
+        resolved_vals.insert(resolved_vals.end(), v, v + s->val_len);
+        refs[i - first_miss] = {off, s->val_len};
+      } else {
+        refs[i - first_miss] = {intern_miss(p, h), 0};
+      }
     }
   }
-  // Compute BPE merges for each unique missing piece without holding cache_mu_.
-  for (auto& kv : misses) kv.second = encode_uncached(kv.first);
-  // Insert newly merged pieces once under an exclusive lock, then emit the remaining pieces in order.
-  std::unique_lock<std::shared_mutex> wlock(cache_mu_);
-  for (const auto& kv : misses) {
-    if (cache_.size() < kCachedPieces && kv.first.size() <= kCachedPieceBytes)
-      cache_.try_emplace(std::string(kv.first), kv.second);
+
+  // Compute BPE merges for each unique missing piece outside any lock, reusing one scratch buffer.
+  std::vector<int32_t> scratch;
+  scratch.reserve(64);
+  for (UniqueMiss& um : unique_misses) {
+    encode_uncached(um.piece, &scratch);
+    um.val_off = static_cast<uint32_t>(resolved_vals.size());
+    um.val_len = static_cast<uint32_t>(scratch.size());
+    resolved_vals.insert(resolved_vals.end(), scratch.begin(), scratch.end());
   }
-  for (size_t i = first_miss; i < pieces.size(); ++i) {
-    const std::string_view p = pieces[i];
-    if (auto m = misses.find(p); m != misses.end()) {
-      out->insert(out->end(), m->second.begin(), m->second.end());
-    } else if (auto c = cache_.find(p); c != cache_.end()) {
-      out->insert(out->end(), c->second.begin(), c->second.end());
-    } else {
-      const auto sym = encode_uncached(p);
-      out->insert(out->end(), sym.begin(), sym.end());
+
+  // Insert newly merged pieces once under an exclusive lock (skipped once the cache cap is reached).
+  if (cache_has_room) {
+    std::unique_lock<std::shared_mutex> wlock(cache_mu_);
+    for (const UniqueMiss& um : unique_misses) {
+      if (piece_cache_count_ >= kCachedPieces) break;
+      if (um.piece.size() <= kCachedPieceBytes)
+        insert_cached_piece(um.piece, um.hash, resolved_vals.data() + um.val_off, um.val_len);
+    }
+  }
+
+  // Emit remaining pieces in order without holding any lock or re-probing any map.
+  for (const PieceRef& ref : refs) {
+    if (ref.len > 0) {
+      const int32_t* v = resolved_vals.data() + ref.off;
+      out->insert(out->end(), v, v + ref.len);
+    } else if (ref.off != UINT32_MAX) {
+      const UniqueMiss& um = unique_misses[ref.off];
+      const int32_t* v = resolved_vals.data() + um.val_off;
+      out->insert(out->end(), v, v + um.val_len);
     }
   }
 }
@@ -841,6 +1018,11 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
     return out;
   }
   while (i < text.size()) {
+    if (added_single_first_ >= 0) {
+      const void* found = std::memchr(text.data() + i, added_single_first_, text.size() - i);
+      if (!found) break;
+      i = static_cast<size_t>(static_cast<const char*>(found) - text.data());
+    }
     const Added* hit = nullptr;
     const uint8_t b0 = static_cast<uint8_t>(text[i]);
     const uint32_t begin = added_bucket_off_[b0], end = added_bucket_off_[b0 + 1];

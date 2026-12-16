@@ -289,6 +289,11 @@ int main(int argc, char** argv) {
     int total_bad = 0;
     for (int b : thread_bad) total_bad += b;
     check(total_bad == 0, "concurrent multi-thread encode matches reference");
+    // Mixed warm-hit + repeated-miss segment: hits before first miss, repeated misses, and hits after misses.
+    const std::string warm_prefix = inputs[0];
+    const std::string mixed_seg = warm_prefix + " zzxxccvv " + warm_prefix + " zzxxccvv aabbccdd " + inputs[1];
+    check(tok.encode(mixed_seg) == v.plain(mixed_seg), "mixed warm/cold segment matches reference");
+    check(tok.encode(mixed_seg) == v.plain(mixed_seg), "second encode of mixed segment (all warm) matches reference");
     // NFC fast path on pure ASCII and composition on decomposed UTF-8.
     check(Tokenizer::nfc("hello world 123\n") == "hello world 123\n", "nfc keeps ASCII identical");
     check(Tokenizer::nfc("cafe\xCC\x81") == "caf\xC3\xA9", "nfc composes combining acute accent");

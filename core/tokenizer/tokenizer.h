@@ -22,11 +22,9 @@
 
 #include <array>
 #include <cstdint>
-#include <functional>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 #include <vector>
 
 #include "core/interfaces/chat.h"
@@ -75,11 +73,6 @@ class Tokenizer {
   static std::string nfc(std::string_view text);
 
  private:
-  struct StringHash {
-    using is_transparent = void;
-    size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
-    size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
-  };
   struct BytesEntry {
     uint32_t hash = 0;
     int32_t id = -1;  // -1 = empty slot; indexes directly into tokens_[id]
@@ -89,11 +82,20 @@ class Tokenizer {
     int32_t rank = 0;
     int32_t merged = 0;
   };
+  struct PieceCacheSlot {
+    uint32_t hash = 0;
+    uint32_t key_off = 0;
+    uint32_t val_off = 0;
+    uint16_t key_len = 0;  // 0 = empty slot
+    uint16_t val_len = 0;
+  };
   std::string_view token_lookup_key(int32_t id) const noexcept;
   int32_t find_by_bytes(std::string_view key) const noexcept;
   const MergeEntry* find_merge(int32_t left, int32_t right) const noexcept;
+  const PieceCacheSlot* find_cached_piece(std::string_view key, uint32_t hash) const noexcept;
+  void insert_cached_piece(std::string_view key, uint32_t hash, const int32_t* vals, size_t nvals) const;
   void encode_pieces(const std::vector<std::string_view>& pieces, std::vector<int32_t>* out) const;
-  std::vector<int32_t> encode_uncached(std::string_view piece) const;
+  void encode_uncached(std::string_view piece, std::vector<int32_t>* sym) const;
   void character_symbols(std::string_view piece, std::vector<int32_t>* sym) const;
   void merge(std::vector<int32_t>* sym) const;
 
@@ -115,6 +117,7 @@ class Tokenizer {
   // CSR buckets of indices into added_ grouped by content[0], preserving longest-first order within each bucket.
   std::array<uint32_t, 257> added_bucket_off_{};
   std::vector<uint32_t> added_by_first_;
+  int added_single_first_ = -1;  // >= 0 when every non-empty added token starts with this single byte (memchr fast path)
   std::vector<bool> special_;
   std::vector<int32_t> prefix_;
   bool ignore_merges_ = false;
@@ -127,8 +130,13 @@ class Tokenizer {
   mutable std::shared_mutex cache_mu_;  // encode() may run concurrently across HTTP threads
   // Pieces met before: words come back, so most are.  Long pieces (a run of letters without a space) are rare and
   // would take the room of thousands of words: they are merged each time.
+  // Flat open-addressed table backed by contiguous key/value arenas (3 allocations total instead of ~3*N heap nodes).
   static constexpr size_t kCachedPieces = 200000, kCachedPieceBytes = 256;
-  mutable std::unordered_map<std::string, std::vector<int32_t>, StringHash, std::equal_to<>> cache_;
+  mutable std::vector<PieceCacheSlot> piece_cache_slots_;
+  mutable size_t piece_cache_mask_ = 0;
+  mutable size_t piece_cache_count_ = 0;
+  mutable std::vector<char> piece_cache_keys_;
+  mutable std::vector<int32_t> piece_cache_vals_;
 };
 
 // Turns a token stream into text without splitting UTF-8 characters.
