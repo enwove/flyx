@@ -84,10 +84,19 @@ class Tokenizer {
   };
   struct PieceCacheSlot {
     uint32_t hash = 0;
-    uint32_t key_off = 0;
-    uint32_t val_off = 0;
+    uint32_t key_off = 0;  // key_len <= 4: key bytes packed little-endian inline; else offset in piece_cache_keys_
+    uint32_t val_off = 0;  // val_len == 1: single token id stored inline; else offset in piece_cache_vals_
     uint16_t key_len = 0;  // 0 = empty slot
     uint16_t val_len = 0;
+  };
+  struct MergePair {
+    int32_t rank, at, left, right, merged;
+    bool operator>(const MergePair& o) const noexcept { return rank != o.rank ? rank > o.rank : at > o.at; }
+  };
+  struct MergeScratch {
+    std::vector<int32_t> next;
+    std::vector<int32_t> prev;
+    std::vector<MergePair> heap;
   };
   std::string_view token_lookup_key(int32_t id) const noexcept;
   int32_t find_by_bytes(std::string_view key) const noexcept;
@@ -95,9 +104,9 @@ class Tokenizer {
   const PieceCacheSlot* find_cached_piece(std::string_view key, uint32_t hash) const noexcept;
   void insert_cached_piece(std::string_view key, uint32_t hash, const int32_t* vals, size_t nvals) const;
   void encode_pieces(const std::vector<std::string_view>& pieces, std::vector<int32_t>* out) const;
-  void encode_uncached(std::string_view piece, std::vector<int32_t>* sym) const;
+  void encode_uncached(std::string_view piece, std::vector<int32_t>* sym, MergeScratch* merge_scratch = nullptr) const;
   void character_symbols(std::string_view piece, std::vector<int32_t>* sym) const;
-  void merge(std::vector<int32_t>* sym) const;
+  void merge(std::vector<int32_t>* sym, MergeScratch* scratch = nullptr) const;
 
   // Contiguous token byte arena (two allocations total instead of N std::string objects).
   std::vector<char> token_data_;
@@ -111,6 +120,9 @@ class Tokenizer {
   std::vector<MergeEntry> merges_;
   size_t merges_mask_ = 0;
   int32_t byte_id_[256] = {};
+  // Direct LUT for symbols_by_text_ (Gemma 4): ASCII character token (or byte_id_ fallback) and U+2581 metaspace.
+  int32_t ascii_char_id_[128] = {};
+  int32_t metaspace_id_ = -1;
   struct Added {
     std::string content;
     int32_t id;

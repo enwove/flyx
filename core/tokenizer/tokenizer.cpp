@@ -144,60 +144,68 @@ void pretokenize_impl(std::string_view s, size_t begin, size_t end, SplitRules r
 
   size_t i = begin;
   while (i < n) {
+    const uint8_t ki = k(i);
     size_t e = 0;
-    // 1. contractions
-    if (cp(i) == '\'' && i + 1 < n) {
-      const int32_t a = ascii_lower(cp(i + 1));
-      if (a == 's' || a == 't' || a == 'm' || a == 'd') {
-        e = i + 2;
-      } else if (i + 2 < n) {
-        const int32_t b = ascii_lower(cp(i + 2));
-        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) e = i + 3;
-      }
-    }
-    // 2. optional non-letter/number/newline char, then letters/marks
-    if (!e) {
-      const bool lead = !(k(i) & (kL | kN | kCRLF));
-      if (lead && LM(i + 1)) {
-        e = i + 1;
-        while (LM(e)) ++e;
-      } else if (LM(i)) {
-        e = i;
-        while (LM(e)) ++e;
-      }
-    }
-    // 3. one number, or a run of them
-    if (!e && (k(i) & kN)) {
+    if (ki & kL) {
+      // Letters cannot start a contraction or be a leading non-letter char: rule 2 matches [L|M]+ directly.
       e = i + 1;
-      while (rules.number_runs && e < n && (k(e) & kN)) ++e;
-    }
-    // 4. optional space, punctuation run, trailing newlines
-    if (!e) {
-      const size_t j = (cp(i) == ' ') ? i + 1 : i;
-      if (P(j)) {
-        e = j;
-        while (P(e)) ++e;
-        while (e < n && (k(e) & kCRLF)) ++e;
+      while (LM(e)) ++e;
+    } else {
+      // 1. contractions
+      if (cp(i) == '\'' && i + 1 < n) {
+        const int32_t a = ascii_lower(cp(i + 1));
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') {
+          e = i + 2;
+        } else if (i + 2 < n) {
+          const int32_t b = ascii_lower(cp(i + 2));
+          if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) e = i + 3;
+        }
       }
-    }
-    // 5-7. whitespace
-    if (!e && WS(i)) {
-      size_t r = i;
-      while (WS(r)) ++r;
-      size_t last_nl = SIZE_MAX;
-      for (size_t j = i; j < r; ++j)
-        if (k(j) & kCRLF) last_nl = j;
-      if (last_nl != SIZE_MAX) {
-        e = last_nl + 1;                 // \s*[\r\n]+
-      } else if (r == n) {
-        e = r;                           // \s+(?!\S) at end of text
-      } else if (r - i >= 2) {
-        e = r - 1;                       // \s+(?!\S): leave one space for the next word
-      } else {
-        e = r;                           // \s+
+      // 2. optional non-letter/number/newline char, then letters/marks
+      if (!e) {
+        const bool lead = !(ki & (kN | kCRLF));
+        if (lead && LM(i + 1)) {
+          e = i + 2;
+          while (LM(e)) ++e;
+        } else if (ki & letters) {
+          e = i + 1;
+          while (LM(e)) ++e;
+        }
       }
+      // 3. one number, or a run of them
+      if (!e && (ki & kN)) {
+        e = i + 1;
+        while (rules.number_runs && e < n && (k(e) & kN)) ++e;
+      }
+      // 4. optional space, punctuation run, trailing newlines
+      if (!e) {
+        const size_t j = (cp(i) == ' ') ? i + 1 : i;
+        if (P(j)) {
+          e = j + 1;
+          while (P(e)) ++e;
+          while (e < n && (k(e) & kCRLF)) ++e;
+        }
+      }
+      // 5-7. whitespace
+      if (!e && (ki & kWS)) {
+        size_t r = i;
+        size_t last_nl = SIZE_MAX;
+        while (WS(r)) {
+          if (k(r) & kCRLF) last_nl = r;
+          ++r;
+        }
+        if (last_nl != SIZE_MAX) {
+          e = last_nl + 1;                 // \s*[\r\n]+
+        } else if (r == n) {
+          e = r;                           // \s+(?!\S) at end of text
+        } else if (r - i >= 2) {
+          e = r - 1;                       // \s+(?!\S): leave one space for the next word
+        } else {
+          e = r;                           // \s+
+        }
+      }
+      if (!e) e = i + 1;
     }
-    if (!e) e = i + 1;
     emit(s.substr(off(i), off(e) - off(i)));
     i = e;
   }
@@ -226,37 +234,43 @@ void pretokenize_gpt4o(std::string_view s, size_t n, CpAt&& cp, ClsAt&& k, OffAt
     }
     return p;
   };
-  auto match_alt1 = [&](size_t st) -> size_t {
+  // Single forward pass from `st` returning {alt1_end, alt2_end} (0 where an alternative fails).
+  auto match_both = [&](size_t st) -> std::pair<size_t, size_t> {
     size_t u = st;
-    while (is_U(u)) ++u;
+    size_t last_l = SIZE_MAX;
+    while (is_U(u)) {
+      if (k(u) & kLower) last_l = u;
+      ++u;
+    }
     if (is_L(u)) {
       size_t e = u;
       while (is_L(e)) ++e;
-      return contraction(e);
+      const size_t r = contraction(e);
+      return {r, r};
     }
-    for (size_t t = u; t-- > st;)
-      if (is_L(t)) return contraction(t + 1);
-    return 0;
-  };
-  auto match_alt2 = [&](size_t st) -> size_t {
-    if (!is_U(st)) return 0;
-    size_t e = st;
-    while (is_U(e)) ++e;
-    while (is_L(e)) ++e;
-    return contraction(e);
+    if (last_l != SIZE_MAX) return {contraction(last_l + 1), u > st ? contraction(u) : 0};
+    return {0, u > st ? contraction(u) : 0};
   };
 
   size_t i = 0;
   while (i < n) {
     size_t e = 0;
-    const bool lead = !(k(i) & (kL | kN | kCRLF));
-    // 1. [^\r\n\p{L}\p{N}]? U* L+ contraction?
-    if (lead && i + 1 < n) e = match_alt1(i + 1);
-    if (!e) e = match_alt1(i);
-    // 2. [^\r\n\p{L}\p{N}]? U+ L* contraction?
-    if (!e) {
-      if (lead && i + 1 < n) e = match_alt2(i + 1);
-      if (!e) e = match_alt2(i);
+    const uint8_t ki = k(i);
+    const bool lead = !(ki & (kL | kN | kCRLF));
+    // 1-2. [^\r\n\p{L}\p{N}]? U* L+ contraction? | [^\r\n\p{L}\p{N}]? U+ L* contraction?
+    if (lead && i + 1 < n) {
+      const auto [a1, a2] = match_both(i + 1);
+      if (a1) {
+        e = a1;
+      } else if (ki & kM) {  // rare Unicode combining mark at i can itself start alt1/alt2
+        const auto [b1, b2] = match_both(i);
+        e = b1 ? b1 : (a2 ? a2 : b2);
+      } else {
+        e = a2;
+      }
+    } else {
+      const auto [a1, a2] = match_both(i);
+      e = a1 ? a1 : a2;
     }
     // 3. \p{N}{1,3}
     if (!e && (k(i) & kN)) {
@@ -275,10 +289,11 @@ void pretokenize_gpt4o(std::string_view s, size_t n, CpAt&& cp, ClsAt&& k, OffAt
     // 5-7. whitespace
     if (!e && WS(i)) {
       size_t r = i;
-      while (WS(r)) ++r;
       size_t last_nl = SIZE_MAX;
-      for (size_t j = i; j < r; ++j)
-        if (k(j) & kCRLF) last_nl = j;
+      while (WS(r)) {
+        if (k(r) & kCRLF) last_nl = r;
+        ++r;
+      }
       if (last_nl != SIZE_MAX) {
         e = last_nl + 1;
       } else if (r == n) {
@@ -324,10 +339,17 @@ void pretokenize_kind(std::string_view s, size_t n, Pretokenizer kind, CpAt&& cp
 template <class Emit>
 void pretokenize_spans(std::string_view s, Pretokenizer kind, bool ascii_known, Emit&& emit) {
   if (kind == Pretokenizer::kGemma4) {  // by bytes: a newline is one byte, which no other character holds
-    for (size_t a = 0; a < s.size();) {
-      const bool newline = s[a] == '\n';
+    const char* const p = s.data();
+    const size_t n = s.size();
+    for (size_t a = 0; a < n;) {
       size_t b = a + 1;
-      while (b < s.size() && (s[b] == '\n') == newline) ++b;
+      if (p[a] == '\n') {
+        while (b < n && p[b] == '\n') ++b;
+      } else if (const void* nl = std::memchr(p + b, '\n', n - b)) {
+        b = static_cast<size_t>(static_cast<const char*>(nl) - p);
+      } else {
+        b = n;
+      }
       emit(s.substr(a, b - a));
       a = b;
     }
@@ -352,6 +374,16 @@ uint32_t rd32(const char* p) {
   uint32_t v;
   std::memcpy(&v, p, 4);
   return v;
+}
+
+inline void prefetch_read(const void* p) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p, 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+  (void)p;
+#endif
 }
 
 inline void prefetch_write(const void* p) noexcept {
@@ -400,7 +432,29 @@ inline uint64_t hash_bytes(std::string_view sv) noexcept {
   return h;
 }
 
+inline uint32_t pack_le4(const char* p, size_t n) noexcept {
+  if (n == 4) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+  }
+  uint32_t v = static_cast<unsigned char>(p[0]);
+  if (n >= 2) v |= uint32_t(static_cast<unsigned char>(p[1])) << 8;
+  if (n == 3) v |= uint32_t(static_cast<unsigned char>(p[2])) << 16;
+  return v;
+}
+
+inline uint32_t hash_le4(uint32_t k4, size_t n) noexcept {
+  uint64_t h = (uint64_t(k4) | (uint64_t(n) << 32)) ^ 0x9e3779b97f4a7c15ULL;
+  h ^= h >> 33;
+  h *= 0xff51afd7ed558ccdULL;
+  h ^= h >> 33;
+  return static_cast<uint32_t>(h ^ (h >> 32));
+}
+
 inline uint32_t hash_piece32(std::string_view sv) noexcept {
+  const size_t n = sv.size();
+  if (n <= 4 && n > 0) return hash_le4(pack_le4(sv.data(), n), n);
   const uint64_t h = hash_bytes(sv);
   return static_cast<uint32_t>(h ^ (h >> 32));
 }
@@ -696,6 +750,16 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
       }
     }
   }
+  std::fill(std::begin(ascii_char_id_), std::end(ascii_char_id_), -1);
+  metaspace_id_ = -1;
+  if (symbols_by_text_) {
+    for (int b = 0; b < 128; ++b) {
+      const char ch = static_cast<char>(b);
+      const int32_t id = find_by_bytes(std::string_view(&ch, 1));
+      ascii_char_id_[b] = id >= 0 ? id : byte_id_[b];
+    }
+    metaspace_id_ = find_by_bytes(std::string_view("\xE2\x96\x81", 3));
+  }
   auto mb = file.blob("tokenizer.merges");
   const size_t nm = mb.size() / 12;
   if (nm > 0) {
@@ -830,6 +894,15 @@ const Tokenizer::PieceCacheSlot* Tokenizer::find_cached_piece(std::string_view k
   if (piece_cache_mask_ == 0 || key.empty() || key.size() > kCachedPieceBytes) return nullptr;
   const uint16_t klen = static_cast<uint16_t>(key.size());
   size_t slot = static_cast<size_t>(hash) & piece_cache_mask_;
+  if (klen <= 4) {
+    const uint32_t k4 = pack_le4(key.data(), klen);
+    for (;;) {
+      const PieceCacheSlot& e = piece_cache_slots_[slot];
+      if (e.key_len == 0) return nullptr;
+      if (e.hash == hash && e.key_len == klen && e.key_off == k4) return &e;
+      slot = (slot + 1) & piece_cache_mask_;
+    }
+  }
   for (;;) {
     const PieceCacheSlot& e = piece_cache_slots_[slot];
     if (e.key_len == 0) return nullptr;
@@ -864,28 +937,41 @@ void Tokenizer::insert_cached_piece(std::string_view key, uint32_t hash, const i
     piece_cache_mask_ = new_mask;
   }
   const uint16_t klen = static_cast<uint16_t>(key.size());
+  const bool inline_key = klen <= 4;
+  const uint32_t k4 = inline_key ? pack_le4(key.data(), klen) : 0;
   size_t slot = static_cast<size_t>(hash) & piece_cache_mask_;
   for (;;) {
     PieceCacheSlot& e = piece_cache_slots_[slot];
     if (e.key_len == 0) {
-      const uint32_t koff = static_cast<uint32_t>(piece_cache_keys_.size());
-      const uint32_t voff = static_cast<uint32_t>(piece_cache_vals_.size());
-      piece_cache_keys_.insert(piece_cache_keys_.end(), key.data(), key.data() + klen);
-      piece_cache_vals_.insert(piece_cache_vals_.end(), vals, vals + nvals);
+      uint32_t koff;
+      if (inline_key) {
+        koff = k4;
+      } else {
+        koff = static_cast<uint32_t>(piece_cache_keys_.size());
+        piece_cache_keys_.insert(piece_cache_keys_.end(), key.data(), key.data() + klen);
+      }
+      uint32_t voff;
+      if (nvals == 1) {
+        voff = static_cast<uint32_t>(vals[0]);
+      } else {
+        voff = static_cast<uint32_t>(piece_cache_vals_.size());
+        piece_cache_vals_.insert(piece_cache_vals_.end(), vals, vals + nvals);
+      }
       e = {hash, koff, voff, klen, static_cast<uint16_t>(nvals)};
       ++piece_cache_count_;
       return;
     }
     if (e.hash == hash && e.key_len == klen &&
-        std::memcmp(piece_cache_keys_.data() + e.key_off, key.data(), klen) == 0)
+        (inline_key ? e.key_off == k4
+                    : std::memcmp(piece_cache_keys_.data() + e.key_off, key.data(), klen) == 0))
       return;
     slot = (slot + 1) & piece_cache_mask_;
   }
 }
 
-void Tokenizer::merge(std::vector<int32_t>* sym) const {
+void Tokenizer::merge(std::vector<int32_t>* sym, MergeScratch* scratch) const {
   const int32_t n = static_cast<int32_t>(sym->size());
-  if (n < 2) return;
+  if (n < 2 || merges_mask_ == 0) return;
   constexpr int32_t kPassPerMerge = 32;
   if (n <= kPassPerMerge) {
     int32_t* s = sym->data();
@@ -925,52 +1011,104 @@ void Tokenizer::merge(std::vector<int32_t>* sym) const {
     sym->resize(static_cast<size_t>(len));
     return;
   }
+  MergeScratch local_scratch;
+  MergeScratch& sc = scratch ? *scratch : local_scratch;
   std::vector<int32_t>& s = *sym;
   constexpr int32_t kGone = -1;  // a symbol merged into the one on its left; no token has this id
-  std::vector<int32_t> next(static_cast<size_t>(n)), prev(static_cast<size_t>(n));
+  sc.next.resize(static_cast<size_t>(n));
+  sc.prev.resize(static_cast<size_t>(n));
+  int32_t* const next = sc.next.data();
+  int32_t* const prev = sc.prev.data();
   for (int32_t i = 0; i < n; ++i) {
-    prev[size_t(i)] = i - 1;
-    next[size_t(i)] = i + 1 < n ? i + 1 : -1;
+    prev[i] = i - 1;
+    next[i] = i + 1 < n ? i + 1 : -1;
   }
-  struct Pair {
-    int32_t rank, at, left, right, merged;
-    bool operator>(const Pair& o) const { return rank != o.rank ? rank > o.rank : at > o.at; }
-  };
-  std::vector<Pair> heap_buf;
-  heap_buf.reserve(static_cast<size_t>(n) * 2);
-  std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> pairs(std::greater<Pair>{}, std::move(heap_buf));
+  std::vector<MergePair>& heap = sc.heap;
+  heap.clear();
+  if (heap.capacity() < static_cast<size_t>(n) * 2) heap.reserve(static_cast<size_t>(n) * 2);
+  // Prime initial candidate pairs using an 8-slot prefetch ring over merges_, then build the min-heap in O(n).
+  {
+    constexpr size_t kPrefetch = 8;
+    struct Pending {
+      uint64_t key;
+      size_t slot;
+      int32_t i, l, r;
+    };
+    Pending ring[kPrefetch];
+    const int32_t np = n - 1;
+    auto prep = [&](int32_t i) -> Pending {
+      const int32_t l = s[size_t(i)], r = s[size_t(i + 1)];
+      const uint64_t key = (uint64_t(uint32_t(l)) << 32) | uint32_t(r);
+      const size_t slot = merge_hash(key) & merges_mask_;
+      prefetch_read(&merges_[slot]);
+      return {key, slot, i, l, r};
+    };
+    const int32_t prime = std::min<int32_t>(static_cast<int32_t>(kPrefetch), np);
+    for (int32_t i = 0; i < prime; ++i) ring[i] = prep(i);
+    for (int32_t i = 0; i < np; ++i) {
+      const Pending p = ring[i & (kPrefetch - 1)];
+      if (i + static_cast<int32_t>(kPrefetch) < np) ring[i & (kPrefetch - 1)] = prep(i + static_cast<int32_t>(kPrefetch));
+      size_t idx = p.slot;
+      for (;;) {
+        const MergeEntry& e = merges_[idx];
+        if (e.key == p.key) {
+          heap.push_back({e.rank, p.i, p.l, p.r, e.merged});
+          break;
+        }
+        if (e.key == UINT64_MAX) break;
+        idx = (idx + 1) & merges_mask_;
+      }
+    }
+    std::make_heap(heap.begin(), heap.end(), std::greater<MergePair>{});
+  }
   auto offer = [&](int32_t i) {  // the pair that starts at i, if it has a merge
-    const int32_t j = next[size_t(i)];
+    const int32_t j = next[i];
     if (j < 0) return;
-    if (const MergeEntry* e = find_merge(s[size_t(i)], s[size_t(j)]))
-      pairs.push({e->rank, i, s[size_t(i)], s[size_t(j)], e->merged});
+    if (const MergeEntry* e = find_merge(s[size_t(i)], s[size_t(j)])) {
+      heap.push_back({e->rank, i, s[size_t(i)], s[size_t(j)], e->merged});
+      std::push_heap(heap.begin(), heap.end(), std::greater<MergePair>{});
+    }
   };
-  for (int32_t i = 0; i + 1 < n; ++i) offer(i);
-  while (!pairs.empty()) {
-    const Pair p = pairs.top();
-    pairs.pop();
-    const int32_t j = next[size_t(p.at)];
+  while (!heap.empty()) {
+    std::pop_heap(heap.begin(), heap.end(), std::greater<MergePair>{});
+    const MergePair p = heap.back();
+    heap.pop_back();
+    const int32_t j = next[p.at];
     if (s[size_t(p.at)] != p.left || j < 0 || s[size_t(j)] != p.right) continue;
     s[size_t(p.at)] = p.merged;
     s[size_t(j)] = kGone;
-    next[size_t(p.at)] = next[size_t(j)];
-    if (next[size_t(j)] >= 0) prev[size_t(next[size_t(j)])] = p.at;
-    if (prev[size_t(p.at)] >= 0) offer(prev[size_t(p.at)]);
+    const int32_t nj = next[j];
+    next[p.at] = nj;
+    if (nj >= 0) prev[nj] = p.at;
+    if (prev[p.at] >= 0) offer(prev[p.at]);
     offer(p.at);
   }
   size_t kept = 0;
-  for (int32_t i = 0; i >= 0; i = next[size_t(i)]) s[kept++] = s[size_t(i)];  // i only grows: kept <= i
+  for (int32_t i = 0; i >= 0; i = next[i]) s[kept++] = s[size_t(i)];  // i only grows: kept <= i
   s.resize(kept);
 }
 
 // A piece's symbols by their text: each UTF-8 character's token, else one byte token for each of its bytes (a byte
 // that begins no character: its byte token).
 void Tokenizer::character_symbols(std::string_view piece, std::vector<int32_t>* sym) const {
+  const auto* p = reinterpret_cast<const uint8_t*>(piece.data());
+  const size_t n = piece.size();
   size_t i = 0;
-  while (i < piece.size()) {
+  while (i < n) {
+    const uint8_t b = p[i];
+    if (b < 0x80) {
+      sym->push_back(ascii_char_id_[b]);
+      ++i;
+      continue;
+    }
+    if (b == 0xE2 && i + 2 < n && p[i + 1] == 0x96 && p[i + 2] == 0x81 && metaspace_id_ >= 0) {
+      sym->push_back(metaspace_id_);
+      i += 3;
+      continue;
+    }
     const size_t len = utf8_char_len(piece, i);
     if (len == 0) {  // not a character: the byte alone
-      sym->push_back(byte_id_[static_cast<unsigned char>(piece[i])]);
+      sym->push_back(byte_id_[b]);
       ++i;
       continue;
     }
@@ -978,18 +1116,18 @@ void Tokenizer::character_symbols(std::string_view piece, std::vector<int32_t>* 
     if (id >= 0) {
       sym->push_back(id);
     } else {
-      for (size_t k = 0; k < len; ++k) sym->push_back(byte_id_[static_cast<unsigned char>(piece[i + k])]);
+      for (size_t k = 0; k < len; ++k) sym->push_back(byte_id_[p[i + k]]);
     }
     i += len;
   }
 }
 
-void Tokenizer::encode_uncached(std::string_view piece, std::vector<int32_t>* sym) const {
+void Tokenizer::encode_uncached(std::string_view piece, std::vector<int32_t>* sym, MergeScratch* merge_scratch) const {
   sym->clear();
   if (symbols_by_text_) {
     sym->reserve(piece.size());
     character_symbols(piece, sym);
-    merge(sym);
+    merge(sym, merge_scratch);
     return;
   }
   if (ignore_merges_) {
@@ -1000,7 +1138,7 @@ void Tokenizer::encode_uncached(std::string_view piece, std::vector<int32_t>* sy
   }
   sym->reserve(piece.size());
   for (unsigned char b : piece) sym->push_back(byte_id_[b]);
-  merge(sym);
+  merge(sym, merge_scratch);
 }
 
 void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::vector<int32_t>* out) const {
@@ -1008,8 +1146,11 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
   // Fast path: one shared lock covers all already-cached pieces with zero heap allocations.
   size_t first_miss = pieces.size();
   struct PieceRef {
+    // len == 0: miss index in `off` (UINT32_MAX => empty);
+    // len == 1: single cached token id stored inline in `off` (avoids copying into resolved_vals);
+    // len >= 2: span [off, off + len) inside `resolved_vals`.
     uint32_t off;
-    uint32_t len;  // 0 => miss index stored in `off`; > 0 => span in `resolved_vals`
+    uint32_t len;
   };
   struct UniqueMiss {
     std::string_view piece;
@@ -1023,24 +1164,64 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
   bool cache_has_room = false;
   {
     std::shared_lock<std::shared_mutex> rlock(cache_mu_);
-    for (size_t i = 0; i < pieces.size(); ++i) {
-      const std::string_view p = pieces[i];
-      if (p.empty()) continue;
-      if (const PieceCacheSlot* s = find_cached_piece(p, hash_piece32(p))) {
-        const int32_t* v = piece_cache_vals_.data() + s->val_off;
-        if (s->val_len == 1) out->push_back(v[0]);
-        else out->insert(out->end(), v, v + s->val_len);
-      } else {
+    const size_t np = pieces.size();
+    if (piece_cache_mask_ == 0) {
+      first_miss = 0;
+    } else {
+      const PieceCacheSlot* const slots = piece_cache_slots_.data();
+      const char* const keys = piece_cache_keys_.data();
+      const int32_t* const vals = piece_cache_vals_.data();
+      const size_t mask = piece_cache_mask_;
+      for (size_t i = 0; i < np; ++i) {
+        const std::string_view p = pieces[i];
+        const size_t n = p.size();
+        if (n == 0) continue;
+        const PieceCacheSlot* hit = nullptr;
+        if (n <= 4) {
+          const uint32_t k4 = pack_le4(p.data(), n);
+          const uint32_t h = hash_le4(k4, n);
+          size_t slot = static_cast<size_t>(h) & mask;
+          for (;;) {
+            const PieceCacheSlot& e = slots[slot];
+            if (e.key_len == 0) break;
+            if (e.hash == h && e.key_len == n && e.key_off == k4) {
+              hit = &e;
+              break;
+            }
+            slot = (slot + 1) & mask;
+          }
+        } else if (n <= kCachedPieceBytes) {
+          const uint64_t h64 = hash_bytes(p);
+          const uint32_t h = static_cast<uint32_t>(h64 ^ (h64 >> 32));
+          size_t slot = static_cast<size_t>(h) & mask;
+          for (;;) {
+            const PieceCacheSlot& e = slots[slot];
+            if (e.key_len == 0) break;
+            if (e.hash == h && e.key_len == n && std::memcmp(keys + e.key_off, p.data(), n) == 0) {
+              hit = &e;
+              break;
+            }
+            slot = (slot + 1) & mask;
+          }
+        }
+        if (hit) {
+          if (hit->val_len == 1) {
+            out->push_back(static_cast<int32_t>(hit->val_off));
+          } else {
+            const int32_t* v = vals + hit->val_off;
+            out->insert(out->end(), v, v + hit->val_len);
+          }
+          continue;
+        }
         first_miss = i;
         break;
       }
     }
-    if (first_miss == pieces.size()) return;
+    if (first_miss == np) return;
     cache_has_room = piece_cache_count_ < kCachedPieces;
 
-    const size_t rem = pieces.size() - first_miss;
+    const size_t rem = np - first_miss;
     refs.resize(rem);
-    resolved_vals.reserve(rem * 2);
 
     // Local open-addressed table deduplicating misses without std::unordered_map heap nodes.
     struct MissSlot {
@@ -1077,7 +1258,7 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
       }
     };
 
-    for (size_t i = first_miss; i < pieces.size(); ++i) {
+    for (size_t i = first_miss; i < np; ++i) {
       const std::string_view p = pieces[i];
       if (p.empty()) {
         refs[i - first_miss] = {UINT32_MAX, 0};
@@ -1085,21 +1266,27 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
       }
       const uint32_t h = hash_piece32(p);
       if (const PieceCacheSlot* s = find_cached_piece(p, h)) {
-        const uint32_t off = static_cast<uint32_t>(resolved_vals.size());
-        const int32_t* v = piece_cache_vals_.data() + s->val_off;
-        resolved_vals.insert(resolved_vals.end(), v, v + s->val_len);
-        refs[i - first_miss] = {off, s->val_len};
+        if (s->val_len == 1) {
+          refs[i - first_miss] = {s->val_off, 1};
+        } else {
+          const uint32_t off = static_cast<uint32_t>(resolved_vals.size());
+          const int32_t* v = piece_cache_vals_.data() + s->val_off;
+          resolved_vals.insert(resolved_vals.end(), v, v + s->val_len);
+          refs[i - first_miss] = {off, s->val_len};
+        }
       } else {
         refs[i - first_miss] = {intern_miss(p, h), 0};
       }
     }
   }
 
-  // Compute BPE merges for each unique missing piece outside any lock, reusing one scratch buffer.
+  // Compute BPE merges for each unique missing piece outside any lock, reusing scratch buffers.
   std::vector<int32_t> scratch;
   scratch.reserve(64);
+  MergeScratch merge_scratch;
+  resolved_vals.reserve(resolved_vals.size() + unique_misses.size() * 2);
   for (UniqueMiss& um : unique_misses) {
-    encode_uncached(um.piece, &scratch);
+    encode_uncached(um.piece, &scratch, &merge_scratch);
     um.val_off = static_cast<uint32_t>(resolved_vals.size());
     um.val_len = static_cast<uint32_t>(scratch.size());
     resolved_vals.insert(resolved_vals.end(), scratch.begin(), scratch.end());
@@ -1117,13 +1304,16 @@ void Tokenizer::encode_pieces(const std::vector<std::string_view>& pieces, std::
 
   // Emit remaining pieces in order without holding any lock or re-probing any map.
   for (const PieceRef& ref : refs) {
-    if (ref.len > 0) {
+    if (ref.len == 1) {
+      out->push_back(static_cast<int32_t>(ref.off));
+    } else if (ref.len > 1) {
       const int32_t* v = resolved_vals.data() + ref.off;
       out->insert(out->end(), v, v + ref.len);
     } else if (ref.off != UINT32_MAX) {
       const UniqueMiss& um = unique_misses[ref.off];
       const int32_t* v = resolved_vals.data() + um.val_off;
-      out->insert(out->end(), v, v + um.val_len);
+      if (um.val_len == 1) out->push_back(v[0]);
+      else out->insert(out->end(), v, v + um.val_len);
     }
   }
 }
