@@ -20,11 +20,14 @@ class XmlReader {
   // kStart: an attribute's raw (un-unescaped) slice by its local name ("" when absent); prefixed: only a namespaced
   // one (r:id, not id).  Valid while the input text lives.
   std::string_view raw_attr(std::string_view local, bool prefixed = false) const;
+  // kStart: up to two unprefixed attributes' raw slices in a single pass over the tag's attributes.
+  void raw_attr_pair(std::string_view a_local, std::string_view b_local, std::string_view* a_out,
+                     std::string_view* b_out) const;
   // kStart: an attribute's decoded value by its local name ("" when absent); prefixed: only a namespaced one (r:id,
   // not id).
   std::string attr(std::string_view local, bool prefixed = false) const;
-  // kText: the text, decoded.
-  const std::string& text() const { return text_; }
+  // kText: the text, decoded. Valid until the next next() call (and while the input text lives).
+  std::string_view text() const;
   // Where reading has got to in the text (the bytes read so far).
   size_t offset() const { return i_; }
   // Elements open: an element's kStart counts itself, its kEnd no longer.
@@ -34,8 +37,10 @@ class XmlReader {
   std::string_view s_;
   size_t i_ = 0;
   int depth_ = 0;
-  std::string_view name_, attrs_;
-  std::string text_;
+  std::string_view name_, attrs_, text_raw_;
+  mutable std::string text_;
+  mutable bool text_needs_unescape_ = false;
+  mutable bool text_decoded_ = false;
   bool pending_end_ = false;  // <x/>: its kEnd comes next
 };
 

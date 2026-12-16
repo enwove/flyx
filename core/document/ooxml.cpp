@@ -94,22 +94,20 @@ std::string main_part(const Zip& zip, const char* usual, Budget* b) {
 
 void squeeze_into(std::string_view s, std::string* out) {
   out->clear();
-  out->reserve(s.size());
-  for (const char c : s) {
-    const bool blank = c == ' ' || c == '\t' || c == '\n' || c == '\r';
-    if (blank) {
-      if (!out->empty() && out->back() != ' ') out->push_back(' ');
-    } else {
-      out->push_back(c);
-    }
+  const char* p = s.data();
+  const size_t n = s.size();
+  auto is_blank = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+  size_t i = 0;
+  while (i < n && is_blank(p[i])) ++i;
+  if (i == n) return;
+  out->reserve(n - i);
+  while (i < n) {
+    const size_t start = i;
+    while (i < n && !is_blank(p[i])) ++i;
+    if (!out->empty()) out->push_back(' ');
+    out->append(p + start, i - start);
+    while (i < n && is_blank(p[i])) ++i;
   }
-  while (!out->empty() && out->back() == ' ') out->pop_back();
-}
-
-std::string squeeze(std::string_view s) {
-  std::string out;
-  squeeze_into(s, &out);
-  return out;
 }
 
 // The text of WordprocessingML (word) or DrawingML body XML: a paragraph a line; a table a line a row, its cells'
@@ -119,9 +117,12 @@ std::string squeeze(std::string_view s) {
 std::string body_text(std::string_view xml, bool word, Budget* b) {
   XmlReader x(xml);
   std::string out;
+  out.reserve(xml.size() / 4);
+  std::string line;
   std::vector<std::string_view> open;
   struct Table {
     std::vector<std::string> cells;
+    size_t cell_count = 0;
     std::string cell;
   };
   std::vector<Table> tables;
@@ -132,7 +133,14 @@ std::string body_text(std::string_view xml, bool word, Budget* b) {
       out += s;
       return;
     }
-    for (const char c : s) tables.back().cell.push_back(c == '\n' || c == '\t' ? ' ' : c);
+    auto& cell = tables.back().cell;
+    const size_t old_sz = cell.size();
+    cell.resize(old_sz + s.size());
+    char* dst = cell.data() + old_sz;
+    for (size_t i = 0; i < s.size(); ++i) {
+      const char c = s[i];
+      dst[i] = (c == '\n' || c == '\t') ? ' ' : c;
+    }
   };
   auto parent = [&] { return open.size() > 1 ? open[open.size() - 2] : std::string_view(); };
   for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError && b->ok(); ev = next(x, b)) {
@@ -151,7 +159,7 @@ std::string body_text(std::string_view xml, bool word, Budget* b) {
         }
         tables.push_back({});
       } else if (n == "tr" && !tables.empty()) {
-        tables.back().cells.clear();
+        tables.back().cell_count = 0;
       } else if (n == "tc" && !tables.empty()) {
         tables.back().cell.clear();
       } else if (word && n == "tab" && parent() == "r") {
@@ -179,21 +187,23 @@ std::string body_text(std::string_view xml, bool word, Budget* b) {
     } else if (n == "tc" && !tables.empty()) {
       // A cell is kept (an object of b's) until its row is written, and its " | " is spent as it closes: a row of
       // millions of empty cells is refused as it grows.
-      if (!b->scan(tables.back().cell.size()) || !b->take(&b->nodes, 1, Budget::kNodes) || !b->take_text(3)) break;
-      tables.back().cells.push_back(squeeze(tables.back().cell));
-      tables.back().cell.clear();
+      auto& t = tables.back();
+      if (!b->scan(t.cell.size()) || !b->take(&b->nodes, 1, Budget::kNodes) || !b->take_text(3)) break;
+      if (t.cell_count == t.cells.size()) t.cells.emplace_back();
+      squeeze_into(t.cell, &t.cells[t.cell_count++]);
+      t.cell.clear();
     } else if (n == "tr" && !tables.empty()) {
       // The cells' text and separators were spent as they were written; the line's end is spent here, and the copy
       // into the enclosing cell (a nested table's row) is work.
       auto& t = tables.back();
       if (!b->take_text(1)) break;
-      b->nodes += t.cells.size();  // the row's cells, kept until now
-      std::string line;
-      for (size_t i = 0; i < t.cells.size(); ++i) {
+      b->nodes += t.cell_count;  // the row's cells, kept until now
+      line.clear();
+      for (size_t i = 0; i < t.cell_count; ++i) {
         if (i) line += " | ";
         line += t.cells[i];
       }
-      t.cells.clear();
+      t.cell_count = 0;
       if (!b->scan(line.size())) break;
       if (tables.size() > 1) {
         auto& dst = tables[tables.size() - 2].cell;
@@ -226,43 +236,67 @@ int column_of(std::string_view ref) {
   return col;
 }
 
+struct SharedString {
+  std::string squeezed;
+  size_t raw_size = 0;
+};
+
 // The workbook's shared strings, kept while every sheet is read: each entry a kept object (b's nodes), it and its text
 // bytes kept (b's expand), so a member of millions of empty <si/> is refused rather than held.
-std::vector<std::string> shared_strings(std::string_view xml, Budget* b) {
-  std::vector<std::string> out;
+std::vector<SharedString> shared_strings(std::string_view xml, Budget* b) {
+  std::vector<SharedString> out;
   XmlReader x(xml);
   std::vector<std::string_view> open;
   int skip = 0;
+  std::string raw;
+  bool in_si = false;
+  auto finish_si = [&] {
+    if (!in_si) return;
+    in_si = false;
+    auto& entry = out.back();
+    entry.raw_size = raw.size();
+    squeeze_into(raw, &entry.squeezed);
+    raw.clear();
+  };
   for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError && b->ok(); ev = next(x, b)) {
     if (ev == XmlReader::kStart) {
-      if (skip || x.name() == "rPh") {
+      const std::string_view n = x.name();
+      if (skip || n == "rPh") {
         ++skip;
         continue;
       }
-      open.push_back(x.name());
-      if (x.name() == "si" && b->take(&b->nodes, 1, Budget::kNodes) &&
-          b->take(&b->expand, sizeof(std::string), Budget::kExpand))
+      open.push_back(n);
+      if (n == "si" && b->take(&b->nodes, 1, Budget::kNodes) &&
+          b->take(&b->expand, sizeof(std::string), Budget::kExpand)) {
+        finish_si();
         out.emplace_back();
+        in_si = true;
+      }
     } else if (ev == XmlReader::kText) {
-      if (!skip && !open.empty() && open.back() == "t" && !out.empty() &&
-          b->take(&b->expand, x.text().size(), Budget::kExpand))
-        out.back() += x.text();
+      if (!skip && in_si && !open.empty() && open.back() == "t") {
+        const std::string_view txt = x.text();
+        if (b->take(&b->expand, txt.size(), Budget::kExpand)) raw += txt;
+      }
     } else if (skip) {
       --skip;
     } else if (!open.empty()) {
+      const std::string_view closed = open.back();
       open.pop_back();
+      if (closed == "si") finish_si();
     }
   }
+  finish_si();
   return out;
 }
 
 // A sheet's rows: a line each, its cells from column A separated by " | " (at most kMaxColumns of them).  A cell's
 // text is spent from b before it is copied (a shared string can be repeated in millions of cells), and a row's
 // separators, one for every column up to its last (empty ones too), before the row is written.
-std::string sheet_text(std::string_view xml, const std::vector<std::string>& strings, Budget* b) {
+std::string sheet_text(std::string_view xml, const std::vector<SharedString>& strings, Budget* b) {
   constexpr int kMaxColumns = 1024;
   XmlReader x(xml);
   std::string out;
+  out.reserve(xml.size() / 4);
   std::vector<std::string_view> open;
   std::vector<std::string> row;
   std::vector<int> used_cols;
@@ -277,8 +311,7 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
   std::string type_buf, ref_buf, value, inline_text, cell_buf;
   bool in_cell = false;
   int col = 0;
-  auto attr_view = [](const XmlReader& xr, std::string_view name, std::string* buf) -> std::string_view {
-    const std::string_view raw = xr.raw_attr(name);
+  auto decode_attr = [](std::string_view raw, std::string* buf) -> std::string_view {
     if (raw.find('&') == std::string_view::npos) return raw;
     xml_unescape_into(raw, buf);
     return *buf;
@@ -296,8 +329,10 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
         last_col = 0;
       } else if (n == "c") {
         in_cell = true;
-        type = attr_view(x, "t", &type_buf);
-        const std::string_view ref = attr_view(x, "r", &ref_buf);
+        std::string_view raw_t, raw_r;
+        x.raw_attr_pair("t", "r", &raw_t, &raw_r);
+        type = decode_attr(raw_t, &type_buf);
+        const std::string_view ref = decode_attr(raw_r, &ref_buf);
         col = ref.empty() ? last_col + 1 : column_of(ref);
         if (col <= 0) col = last_col + 1;
         value.clear();
@@ -321,24 +356,58 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
     if (n == "c" && in_cell) {
       in_cell = false;
       const std::string* source = &value;
+      size_t raw_size = value.size();
+      bool already_squeezed = false;
       static const std::string kTrue = "TRUE", kFalse = "FALSE", kNone;
       if (type == "s") {
-        char* end = nullptr;
-        const unsigned long index = std::strtoul(value.c_str(), &end, 10);
-        source = end && *end == 0 && !value.empty() && index < strings.size() ? &strings[index] : &kNone;
+        size_t index = 0;
+        bool fast_ok = !value.empty();
+        const size_t limit = strings.size() / 10 + 1;
+        for (const char c : value) {
+          if (c < '0' || c > '9' || index > limit) {
+            fast_ok = false;
+            break;
+          }
+          index = index * 10 + size_t(c - '0');
+        }
+        size_t resolved = strings.size();
+        if (fast_ok) {
+          resolved = index;
+        } else {
+          char* end = nullptr;
+          const unsigned long idx = std::strtoul(value.c_str(), &end, 10);
+          if (end && *end == 0 && !value.empty()) resolved = idx;
+        }
+        if (resolved < strings.size()) {
+          source = &strings[resolved].squeezed;
+          raw_size = strings[resolved].raw_size;
+          already_squeezed = true;
+        } else {
+          source = &kNone;
+          raw_size = 0;
+          already_squeezed = true;
+        }
       } else if (type == "inlineStr") {
         source = &inline_text;
+        raw_size = inline_text.size();
       } else if (type == "b") {
         source = value == "1" ? &kTrue : value == "0" ? &kFalse : &value;
+        raw_size = source->size();
+        already_squeezed = (source == &kTrue || source == &kFalse);
       }
-      if (!b->take_text(source->size())) break;
+      if (!b->take_text(raw_size)) break;
       last_col = col;
-      squeeze_into(*source, &cell_buf);
-      if (!cell_buf.empty() && col >= 1 && col <= kMaxColumns) {
+      const std::string* cell_text = source;
+      if (!already_squeezed) {
+        squeeze_into(*source, &cell_buf);
+        cell_text = &cell_buf;
+      }
+      if (!cell_text->empty() && col >= 1 && col <= kMaxColumns) {
         if (size_t(col) >= row.size()) row.resize(size_t(col) + 1);
         auto& slot = row[size_t(col)];
         if (slot.empty()) used_cols.push_back(col);
-        slot.swap(cell_buf);
+        if (already_squeezed) slot.assign(cell_text->data(), cell_text->size());
+        else slot.swap(cell_buf);
         if (col > max_col) max_col = col;
       }
     } else if (n == "row") {
@@ -417,7 +486,7 @@ bool read_xlsx(const Zip& zip, Budget* b, Body* out, std::string* err) {
     targets[r.id] = resolve(part, r.target);
     if (ends_with(r.type, "/sharedStrings")) strings_part = resolve(part, r.target);
   }
-  std::vector<std::string> strings;
+  std::vector<SharedString> strings;
   if (zip.has(strings_part)) {
     if (!member(zip, strings_part, b, &strings_xml, err)) return false;
     strings = shared_strings(strings_xml, b);

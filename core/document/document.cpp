@@ -55,12 +55,30 @@ bool text_extension(std::string_view ext) {
   return std::find(std::begin(kExt), std::end(kExt), ext) != std::end(kExt);
 }
 
+void normalize_line_ends(std::string_view s, std::string* out) {
+  out->clear();
+  size_t cr = s.find('\r');
+  if (cr == std::string_view::npos) {
+    out->assign(s);
+    return;
+  }
+  out->reserve(s.size());
+  size_t i = 0;
+  for (; cr != std::string_view::npos; cr = s.find('\r', i)) {
+    out->append(s.data() + i, cr - i);
+    out->push_back('\n');
+    i = cr + (cr + 1 < s.size() && s[cr + 1] == '\n' ? 2 : 1);
+  }
+  out->append(s.data() + i, s.size() - i);
+}
+
 // A text file's bytes as UTF-8: a UTF-8 byte order mark dropped, UTF-16 with one transcoded; line ends as LF.
 bool text_of(const std::vector<uint8_t>& b, std::string* out, std::string* err) {
-  std::string s;
   if (b.size() >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff))) {
+    std::string s;
     const bool little = b[0] == 0xff;
     if (b.size() % 2) return *err = "is UTF-16 text of an odd length", false;
+    s.reserve(b.size() / 2);
     auto unit = [&](size_t i) { return little ? uint32_t(b[i] | b[i + 1] << 8) : uint32_t(b[i] << 8 | b[i + 1]); };
     for (size_t i = 2; i + 1 < b.size(); i += 2) {
       uint32_t u = unit(i);
@@ -75,24 +93,22 @@ bool text_of(const std::vector<uint8_t>& b, std::string* out, std::string* err) 
       if (u == 0) return *err = "holds NUL characters (binary data, not text)", false;
       put_utf8(u, &s);
     }
-  } else {
-    size_t start = b.size() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf ? 3 : 0;
-    s.assign(reinterpret_cast<const char*>(b.data()) + start, b.size() - start);
-    size_t bad = 0;
-    if (!valid_utf8(s, &bad))
-      return *err = "is not UTF-8 text (an invalid byte at offset " + std::to_string(bad + start) + ")", false;
-    if (s.find('\0') != std::string::npos) return *err = "holds NUL bytes (binary data, not text)", false;
-  }
-  out->clear();
-  out->reserve(s.size());
-  for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '\r') {
-      out->push_back('\n');
-      if (i + 1 < s.size() && s[i + 1] == '\n') ++i;
+    if (s.find('\r') == std::string::npos) {
+      *out = std::move(s);
     } else {
-      out->push_back(s[i]);
+      normalize_line_ends(s, out);
     }
+    return true;
   }
+  const size_t start = b.size() >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf ? 3 : 0;
+  const std::string_view raw =
+      b.size() > start ? std::string_view(reinterpret_cast<const char*>(b.data()) + start, b.size() - start)
+                       : std::string_view();
+  size_t bad = 0;
+  if (!valid_utf8(raw, &bad))
+    return *err = "is not UTF-8 text (an invalid byte at offset " + std::to_string(bad + start) + ")", false;
+  if (raw.find('\0') != std::string_view::npos) return *err = "holds NUL bytes (binary data, not text)", false;
+  normalize_line_ends(raw, out);
   return true;
 }
 
@@ -331,9 +347,30 @@ std::string tidy_text(std::string_view s) {
   out.reserve(s.size());
   size_t blank = 0;  // empty lines held back
   size_t i = 0;
+  size_t next_cr = s.find('\r');
+  if (next_cr == std::string_view::npos) {
+    while (i <= s.size()) {
+      const size_t lf = s.find('\n', i);
+      const size_t end = lf == std::string_view::npos ? s.size() : lf;
+      std::string_view line = s.substr(i, end - i);
+      while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
+      if (line.empty()) {
+        ++blank;
+      } else {
+        if (!out.empty()) out += blank ? "\n\n" : "\n";
+        out += line;
+        blank = 0;
+      }
+      if (lf == std::string_view::npos) break;
+      i = lf + 1;
+    }
+    return out;
+  }
+  size_t next_lf = s.find('\n');
   while (i <= s.size()) {
-    size_t end = i;
-    while (end < s.size() && s[end] != '\n' && s[end] != '\r') ++end;
+    if (next_cr < i) next_cr = s.find('\r', i);
+    if (next_lf < i) next_lf = s.find('\n', i);
+    const size_t end = std::min({next_cr, next_lf, s.size()});
     std::string_view line = s.substr(i, end - i);
     while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.remove_suffix(1);
     if (line.empty()) {

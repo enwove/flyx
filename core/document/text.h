@@ -48,28 +48,69 @@ inline std::string clip_utf8(std::string_view s, size_t max) {
   return std::string(s.substr(0, n));
 }
 
+namespace detail {
+
+constexpr auto make_escape_table(bool attribute) {
+  struct Table {
+    uint8_t cls[256]{};
+  } t{};
+  for (int c = 0; c < 0x20; ++c) {
+    if (attribute || (c != '\n' && c != '\t')) t.cls[c] = 5;
+  }
+  t.cls[static_cast<unsigned char>('&')] = 1;
+  t.cls[static_cast<unsigned char>('"')] = 2;
+  t.cls[static_cast<unsigned char>('<')] = 3;
+  t.cls[static_cast<unsigned char>('>')] = 4;
+  return t;
+}
+
+inline constexpr auto kEscapeText = make_escape_table(false);
+inline constexpr auto kEscapeAttr = make_escape_table(true);
+
+constexpr auto make_escaped_extra_table() {
+  struct Table {
+    uint8_t extra[256]{};
+  } t{};
+  t.extra[static_cast<unsigned char>('&')] = 4;
+  t.extra[static_cast<unsigned char>('"')] = 5;
+  t.extra[static_cast<unsigned char>('<')] = 3;
+  t.extra[static_cast<unsigned char>('>')] = 3;
+  return t;
+}
+
+inline constexpr auto kEscapedExtra = make_escaped_extra_table();
+
+}  // namespace detail
+
 // The bytes escape_markup(s, attribute) gives, counted without building it.
 inline size_t escaped_size(std::string_view s) {
   size_t n = s.size();
-  for (const char c : s) n += c == '&' ? 4 : c == '"' ? 5 : c == '<' || c == '>' ? 3 : 0;
+  for (const unsigned char c : s) n += detail::kEscapedExtra.extra[c];
   return n;
 }
 
 // Text that goes inside the wrapper's markup (a name attribute, the context, a sheet's name): &, <, > and " as
 // entities; control characters as spaces (in an attribute, line breaks and tabs too).
 inline std::string escape_markup(std::string_view s, bool attribute = false) {
+  const uint8_t* tbl = attribute ? detail::kEscapeAttr.cls : detail::kEscapeText.cls;
+  const char* p = s.data();
+  const size_t n = s.size();
+  size_t i = 0;
+  while (i < n && !tbl[static_cast<unsigned char>(p[i])]) ++i;
+  if (i == n) return std::string(s);
   std::string out;
-  out.reserve(s.size());
-  for (const char c : s) {
-    switch (c) {
-      case '&': out += "&amp;"; break;
-      case '"': out += "&quot;"; break;
-      case '<': out += "&lt;"; break;
-      case '>': out += "&gt;"; break;
-      default:
-        const bool control = uint8_t(c) < 0x20 && (attribute || (c != '\n' && c != '\t'));
-        out.push_back(control ? ' ' : c);
-    }
+  out.reserve(n + 16);
+  out.append(p, i);
+  while (i < n) {
+    const uint8_t cls = tbl[static_cast<unsigned char>(p[i++])];
+    if (cls == 1) out.append("&amp;", 5);
+    else if (cls == 2) out.append("&quot;", 6);
+    else if (cls == 3) out.append("&lt;", 4);
+    else if (cls == 4) out.append("&gt;", 4);
+    else out.push_back(' ');
+    const size_t run = i;
+    while (i < n && !tbl[static_cast<unsigned char>(p[i])]) ++i;
+    if (i > run) out.append(p + run, i - run);
   }
   return out;
 }
