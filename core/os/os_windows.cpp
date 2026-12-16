@@ -43,17 +43,19 @@ namespace flyx::os {
 
 namespace win {
 
-std::wstring to_wide(const std::string& s) {
+std::wstring to_wide(std::string_view s) {
   if (s.empty()) return {};
   const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+  if (n <= 0) return {};
   std::wstring w(size_t(n), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
   return w;
 }
 
-std::string to_utf8(const std::wstring& w) {
+std::string to_utf8(std::wstring_view w) {
   if (w.empty()) return {};
   const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+  if (n <= 0) return {};
   std::string s(size_t(n), '\0');
   WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), n, nullptr, nullptr);
   return s;
@@ -63,8 +65,8 @@ std::string to_utf8(const std::wstring& w) {
 
 namespace {
 
-std::wstring wide(const std::string& s) { return win::to_wide(s); }
-std::string narrow(const std::wstring& w) { return win::to_utf8(w); }
+std::wstring wide(std::string_view s) { return win::to_wide(s); }
+std::string narrow(std::wstring_view w) { return win::to_utf8(w); }
 
 // The text of GetLastError()'s code.
 std::string last_error(DWORD code = GetLastError()) {

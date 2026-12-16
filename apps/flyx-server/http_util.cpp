@@ -23,6 +23,7 @@
 #include "core/resources/core_ledger.h"
 #if defined(_WIN32)
 #include <winioctl.h>
+#include "core/os/win_utf8.h"
 #endif
 
 namespace flyx::server {
@@ -610,13 +611,8 @@ ReparseResult probe_reparse_info(std::string_view path, const PathSafetyProbe* p
   if (header_bytes + size_t(sub_off) + size_t(sub_len) > size_t(returned) || sub_len == 0)
     return {ReparseState::kUnknownOrError, {}};
   const auto* bytes = reinterpret_cast<const unsigned char*>(base_ptr) + sub_off;
-  const int wchars = int(sub_len / sizeof(WCHAR));
-  const int utf8_len = WideCharToMultiByte(CP_UTF8, 0, reinterpret_cast<const WCHAR*>(bytes), wchars, nullptr, 0,
-                                           nullptr, nullptr);
-  if (utf8_len <= 0) return {ReparseState::kUnknownOrError, {}};
-  std::string out(size_t(utf8_len), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, reinterpret_cast<const WCHAR*>(bytes), wchars, out.data(), utf8_len, nullptr,
-                      nullptr);
+  std::string out = flyx::os::win::to_utf8({reinterpret_cast<const wchar_t*>(bytes), sub_len / sizeof(WCHAR)});
+  if (out.empty()) return {ReparseState::kUnknownOrError, {}};
   return {ReparseState::kTarget, std::move(out)};
 #else
   (void)path;

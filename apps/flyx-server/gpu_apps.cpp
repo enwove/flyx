@@ -18,6 +18,7 @@
 #include "core/os/os.h"
 
 #if defined(_WIN32)
+#include "core/os/win_utf8.h"
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -389,25 +390,6 @@ struct AppGroups {
 
 namespace {
 
-std::string utf8_from_wide(const wchar_t* w, int len = -1) {
-  if (!w || (len == 0)) return "";
-  const int n = WideCharToMultiByte(CP_UTF8, 0, w, len, nullptr, 0, nullptr, nullptr);
-  if (n <= 0) return "";
-  std::string out(static_cast<size_t>(n), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w, len, out.data(), n, nullptr, nullptr);
-  if (len < 0 && !out.empty() && out.back() == '\0') out.pop_back();
-  return out;
-}
-
-std::wstring wide_from_utf8(const std::string& s) {
-  if (s.empty()) return L"";
-  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-  if (n <= 0) return L"";
-  std::wstring out(static_cast<size_t>(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
-  return out;
-}
-
 // Dynamic loaders for System32 libraries: no extra link dependencies.
 struct PdhApi {
   using OpenQueryFn = PDH_STATUS(WINAPI*)(LPCWSTR, DWORD_PTR, PDH_HQUERY*);
@@ -519,7 +501,7 @@ AdapterChoice find_target_adapter(const std::string& device_hint) {
     if (FAILED(a->GetDesc1(&d))) {
       seen.push_back({true, std::nullopt});
     } else if (!(d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
-      cands.push_back({d.AdapterLuid, utf8_from_wide(d.Description), d.VendorId, uint64_t(d.DedicatedVideoMemory)});
+      cands.push_back({d.AdapterLuid, flyx::os::win::to_utf8(d.Description), d.VendorId, uint64_t(d.DedicatedVideoMemory)});
       seen.push_back({true, cands.back().name});
     }
     a->Release();
@@ -716,7 +698,7 @@ std::string query_exe_path(HANDLE proc) {
   wchar_t buf[1024];
   DWORD len = DWORD(sizeof(buf) / sizeof(buf[0]));
   if (!QueryFullProcessImageNameW(proc, 0, buf, &len)) return "";
-  return utf8_from_wide(buf, int(len));
+  return flyx::os::win::to_utf8({buf, len});
 }
 
 struct ProcTreeInfo {
@@ -734,7 +716,7 @@ ProcTreeInfo snapshot_process_tree() {
   if (Process32FirstW(snap, &pe)) {
     do {
       info.parent_of[pe.th32ProcessID] = pe.th32ParentProcessID;
-      info.name_of[pe.th32ProcessID] = utf8_from_wide(pe.szExeFile);
+      info.name_of[pe.th32ProcessID] = flyx::os::win::to_utf8(pe.szExeFile);
     } while (Process32NextW(snap, &pe));
   }
   CloseHandle(snap);
@@ -762,7 +744,7 @@ std::string friendly_name_from_exe(const std::string& exe_path, const std::strin
   std::string prod, desc;
   const auto& ver = version_api();
   if (ver.ok && !exe_path.empty()) {
-    const std::wstring wpath = wide_from_utf8(exe_path);
+    const std::wstring wpath = flyx::os::win::to_wide(exe_path);
     DWORD dummy = 0;
     const DWORD sz = ver.size(wpath.c_str(), &dummy);
     if (sz > 0 && sz < (4u << 20)) {
@@ -788,7 +770,7 @@ std::string friendly_name_from_exe(const std::string& exe_path, const std::strin
             wchar_t* val = nullptr;
             UINT vlen = 0;
             if (ver.query(data.data(), sub, reinterpret_cast<void**>(&val), &vlen) && val && vlen > 0) {
-              const std::string s = trim_copy(utf8_from_wide(val));
+              const std::string s = trim_copy(flyx::os::win::to_utf8(val));
               if (!s.empty()) return s;
             }
           }

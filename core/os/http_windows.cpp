@@ -60,10 +60,9 @@ bool crack(const std::string& url, Url* out) {
   uc.dwStructSize = sizeof uc;
   uc.dwSchemeLength = uc.dwHostNameLength = uc.dwUrlPathLength = uc.dwExtraInfoLength = DWORD(-1);
   if (!WinHttpCrackUrl(w.c_str(), DWORD(w.size()), 0, &uc)) return false;
-  out->scheme = to_utf8(std::wstring(uc.lpszScheme, uc.dwSchemeLength));
-  out->host = to_utf8(std::wstring(uc.lpszHostName, uc.dwHostNameLength));
-  out->path = to_utf8(std::wstring(uc.lpszUrlPath, uc.dwUrlPathLength) +
-                      std::wstring(uc.lpszExtraInfo, uc.dwExtraInfoLength));
+  out->scheme = to_utf8({uc.lpszScheme, uc.dwSchemeLength});
+  out->host = to_utf8({uc.lpszHostName, uc.dwHostNameLength});
+  out->path = to_utf8({uc.lpszUrlPath, uc.dwUrlPathLength}) + to_utf8({uc.lpszExtraInfo, uc.dwExtraInfoLength});
   if (out->path.empty()) out->path = "/";
   out->port = uc.nPort;
   out->secure = uc.nScheme == INTERNET_SCHEME_HTTPS;
