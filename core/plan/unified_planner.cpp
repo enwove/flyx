@@ -1890,6 +1890,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             total_moe_share += obj_sh;
           }
           if (wp.keep[size_t(u.object)] != Keep::host_read) continue;
+          // Native indexers already describe each plane's traffic for the whole decode bucket.
+          // Pricing just the first position would undercharge host reads until the next solve.
           uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
           if (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer && any_heat_signal &&
               layer_total_experts[obj.owner.index] > 0) {
@@ -1904,16 +1906,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const double plane_b_per_tok = double(obj.bytes) / double(kv_cap_tokens);
             b = std::min<uint64_t>(
                 obj.bytes, uint64_t(std::llround(double(sel_tokens_one) * plane_b_per_tok * double(dec_rows))));
-          } else if (kind == ObjectKind::kv_exact && obj.owner.kind == OwnerKind::visit &&
-                     native_visits.count(obj.owner.index) != 0 && kv_cap_tokens > 0) {
-            // Native indexer (e.g. QSA) always selects sparse top-K tokens at active_ctx even when the physical
-            // demand-paged span extends to bucket_end.
-            const interfaces::KvIndexerSpec* nidx = m.kv_indexer_of(m.steps[s]);
-            if (nidx && nidx->native && nidx->valid()) {
-              const int64_t read_toks = std::min<int64_t>(active_ctx, nidx->rows_read_tokens(active_ctx, dec_rows));
-              const double plane_b_per_tok = double(obj.bytes) / double(kv_cap_tokens);
-              b = std::min<uint64_t>(u.bytes, uint64_t(std::llround(double(read_toks) * plane_b_per_tok)));
-            }
           }
           if (locs[size_t(u.object)] == ObjectLocation::host_compute) {
             cpu_cold_bytes += b;

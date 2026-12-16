@@ -2171,6 +2171,19 @@ void test_native_kv_indexer_qsa_unification_and_demand_paging() {
           "pinned host_read QSA KV bills demand-paged 36K active bytes (~144 MiB), not 4 GiB 1M capacity");
   }
 
+  // A cached home serves the whole bucket. The manifest prices the sparse span at its end,
+  // even if this solve was requested by the first token. The step model above is position-independent.
+  const auto first = planner.solve_decode_layout(req, 1, /*use_cache=*/false);
+  const auto later = planner.solve_decode_layout(req, 2048, /*use_cache=*/false);
+  check(first.ok && later.ok && first.exec_ms > 0 && near(first.exec_ms, later.exec_ms),
+        "native KV in-place bytes are priced for the layout's bucket at either entry position");
+  const double sparse_ms = hw.price_host_read_ms(4 * 256 * kPlaneRow);
+  hw.pcie_mapped_bytes_per_ms *= 2;
+  const auto faster = planner.solve_decode_layout(req, 1, /*use_cache=*/false);
+  hw.pcie_mapped_bytes_per_ms /= 2;
+  check(faster.ok && near(first.exec_ms - faster.exec_ms, sparse_ms / 2),
+        "doubling mapped bandwidth halves the cost of four sparse reads, independent of KV capacity");
+
   // Ample VRAM = 1024 MiB: all weights (272 MiB) + active QSA KV (144 MiB) fit comfortably -> QSA KV stays resident.
   req.state.budgets.device_bytes = 1024 * kMiB;
   const UnifiedPlan p_ample = planner.solve_decode_layout(req, 32768);
