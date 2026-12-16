@@ -330,9 +330,15 @@ struct ShapeCandidateSummary {
   bool budget_exhausted = false;  // this shape's search stopped early on ResidencySolverInput::max_walks
 };
 
-// Generates the default power-of-2 candidate shapes (pass_rows x sub_rows) from request_rows down to min_rows,
-// capping step sub-batch rows (and pass_by_pass pass_rows) at max_sub_rows when max_sub_rows > 0.
-std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_rows = 512, int max_sub_rows = 0);
+struct LayerSliceLimits {
+  int count = 0;  // 0: unrestricted, 1: pass-by-pass only
+  int alignment = 1;
+};
+
+// Power-of-two widths plus the request, minimum and aligned slice-count boundary.
+// max_sub_rows bounds the kernel width, including pass-by-pass shapes.
+std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_rows = 512, int max_sub_rows = 0,
+                                                    LayerSliceLimits slices = {});
 
 using ManifestBuilderFn = std::function<interfaces::ResourceManifest(const HandPlanShape&)>;
 using SpeedBuilderFn = std::function<bool(const interfaces::ResourceManifest&, const HandPlanShape&,

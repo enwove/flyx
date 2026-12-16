@@ -2808,15 +2808,10 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     // Multi-slice layer_by_layer manifests assume slice_rows(rows, sub_rows) from row 0; when pos_begin is not a
     // multiple of prefill_align (> 1), layer_major_boundaries shifts sub-pass cuts onto alignment boundaries (and may
     // add a slice), so plan-active layer_by_layer admission refuses unaligned starts (backends/cuda/regions/plan.cpp).
-    const bool unaligned_start =
-        req.work.prefill_passes && req.work.prefill_passes->align > 1 &&
-        (req.work.prefill_passes->begin % req.work.prefill_passes->align) != 0;
-    cands = default_candidate_shapes(rows, min_sh, max_sub);
-    std::erase_if(cands, [&](const HandPlanShape& sh) {
-      if (sh.order != ManifestOrder::layer_by_layer) return false;
-      const int pass = sh.pass_rows > 0 ? sh.pass_rows : rows;
-      return !req.state.allow_layer_by_layer || unaligned_start || int64_t(pass) > int64_t(sh.sub_rows) * 8;
-    });
+    const auto& passes = req.work.prefill_passes;
+    const int align = passes ? std::max(1, passes->align) : 1;
+    const bool layered = req.state.allow_layer_by_layer && (!passes || passes->begin % align == 0);
+    cands = default_candidate_shapes(rows, min_sh, max_sub, {layered ? 8 : 1, align});
   }
 
   // Two manifests give the intercept and slope of workspace and activations. Reuse either
@@ -2866,7 +2861,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   double g_visit_mult = 1.0, g_gemm_flops_per_row = 0.0, g_attn_flops_per_row = 0.0;
   double g_hbm_fixed_weight_bytes = 0.0, g_hbm_kv_bytes = 0.0, g_hbm_act_per_row = 0.0, g_base_launch_ms = 0.0;
   int g_r_hi = 1;
-  if (req.candidate_shapes.empty() && rows > 1 && req.speeds && req.speeds->valid()) {
+  if (automatic && rows > 1 && req.speeds && req.speeds->valid()) {
     const int r_lo = 1;
     g_r_hi = std::min(rows, std::max({min_sh, 4096, r_lo + 1}));
     const ResourceManifest& m_lo = cached_build_manifest(r_lo, ManifestOrder::pass_by_pass, 0, r_lo);
@@ -3167,7 +3162,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   sin.candidate_stage_ahead = req.prefill_policy.candidate_stage_ahead.empty()
                                   ? std::vector<int>{2}
                                   : req.prefill_policy.candidate_stage_ahead;
-  sin.certify_small_domain = !req.candidate_shapes.empty();
+  sin.certify_small_domain = !automatic;
   sin.max_walks = req.prefill_policy.max_walks;
   sin.plan_name = "unified-" + std::to_string(rows);
   sin.model_name = req.model_name;
@@ -3195,7 +3190,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   // Depth changes the schedule, never the immutable model, pass split or measured rates of this request.
   sin.build_prefill_pricing = [&](const HandPlanShape& sh, const ResourceManifest&) {
     auto& entry = inputs_for(sh);
-    if (!entry.pricing || !req.candidate_shapes.empty()) {
+    if (!entry.pricing || !automatic) {
       std::string err;
       entry.pricing = pricer.make(sh, entry.manifest, &entry.request, &err);
     }
@@ -3279,7 +3274,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     target.prefill_depth_probe_won = depth_probe_won;
   };
   if (cands.empty()) solved.error = "UnifiedPlanner::plan: no candidate shape has a budget";
-  auto kernel_width_of = [rows](const HandPlanShape& sh) {
+  const auto kernel_width_of = [rows](const HandPlanShape& sh) {
     const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
     return (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows
                                                                                                    : pass_r;
@@ -3292,7 +3287,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     // Once a fixed-tier shape fails pinned residency, only a strictly narrower kernel width (smaller
     // workspace VRAM -> more device-resident weights) can shrink the pinned peak; skip equal/wider widths
     // and bound the fallback probes so an unsolvable pinned budget falls back to stay_home promptly.
-    if (automatic && req.candidate_shapes.empty() && req.state.weight_tiers_fixed() &&
+    if (automatic && req.state.weight_tiers_fixed() &&
         failed_pinned_w_kern < INT_MAX) {
       if (kernel_width_of(shape) >= failed_pinned_w_kern) continue;
       if (fixed_pinned_narrow_tries >= 2) break;
@@ -3303,7 +3298,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       break;
     }
     // Only a caller-specified domain asks for the best complete quote across multiple shapes.
-    if (req.candidate_shapes.empty()) sin.candidate_shapes = {shape};
+    if (automatic) sin.candidate_shapes = {shape};
     else sin.candidate_shapes = cands;
     sin.max_walks = walk_budget_total ? walk_budget_total - solver_walks_spent : 0;
     solved = solve_prefill_residency(sin);
@@ -3321,17 +3316,12 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   // ring pays bounce copies and a pinned allocation the estimate may misjudge.  Quote the first narrower kernel width
   // after it (a smaller workspace leaves more weights on the device, so less or no spill) and keep the better of the
   // two quotes.  One extra shape at most; a winner with no spill stops at once, as before.
-  if (automatic && req.candidate_shapes.empty() && solved.ok && !solver_search_truncated &&
+  if (automatic && solved.ok && !solver_search_truncated &&
       solved_idx < cands.size() && solved.prefill_quote && solved.prefill_quote->feasible &&
       (solved.prefill_quote->stage_ring_bytes > 0 || solved.prefill_quote->pageable_bytes > 0)) {
-    const auto kernel_width = [rows](const HandPlanShape& sh) {
-      const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
-      return (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows
-                                                                                                     : pass_r;
-    };
-    const int win_w_kern = kernel_width(cands[solved_idx]);
+    const int win_w_kern = kernel_width_of(cands[solved_idx]);
     for (size_t ci = solved_idx + 1; ci < cands.size(); ++ci) {
-      if (kernel_width(cands[ci]) >= win_w_kern) continue;
+      if (kernel_width_of(cands[ci]) >= win_w_kern) continue;
       if (walk_budget_total && solver_walks_spent >= walk_budget_total) break;  // no walks left: keep the winner
       sin.candidate_shapes = {cands[ci]};
       sin.max_walks = walk_budget_total ? walk_budget_total - solver_walks_spent : 0;
@@ -3359,7 +3349,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   // At disk load no actual pass is pending. Publishing a deeper ring alongside the initial
   // decode pool consumes session space. Derive extra depth only for a real request.
   if (!req.state.weights_on_disk && req.prefill_policy == PrefillSearchPolicy{} &&
-      req.candidate_shapes.empty() && solved.ok &&
+      automatic && solved.ok &&
       solved.prefill_quote && solved.prefill_quote->feasible && solved.prefill_quote->exposed_transfer_ms > 0.0 &&
       solver_walks_spent > 0) {
     const HandPlanShape win_shape = solved.hand_plan.shape;
@@ -3403,7 +3393,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       }
     }
   }
-  const bool solver_search_exact = !req.candidate_shapes.empty() && solved.exact && !solver_search_truncated;
+  const bool solver_search_exact = !automatic && solved.exact && !solver_search_truncated;
   if (!solved.ok) {
     if (automatic && !stay_home_cand.ok) {
       if (!eval_stay_home(stay_width, true) && stay_width != narrow) eval_stay_home(narrow, true);

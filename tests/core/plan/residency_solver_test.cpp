@@ -562,6 +562,25 @@ void test_monotonic_device_budget_sweep_synthetic() {
   check(!refused.ok, "device budget below floor is refused cleanly (never yields a plan that does not fit)");
 }
 
+void test_slice_boundary() {
+  auto full_widths = [](int rows, int max_width, plan::LayerSliceLimits limits) {
+    std::vector<int> widths;
+    for (const auto& sh : plan::default_candidate_shapes(rows, 16, max_width, limits)) {
+      if (sh.pass_rows == 0 && sh.order == ManifestOrder::layer_by_layer) widths.push_back(sh.sub_rows);
+    }
+    return widths;
+  };
+  check(full_widths(1024, 256, {4, 16}) == std::vector<int>{256}, "exact power-of-two boundary appears once");
+  check(full_widths(1025, 512, {4, 16}) == std::vector<int>({512, 272}),
+        "one extra row retains an aligned full-pass alternative");
+  check(full_widths(1025, 256, {4, 16}).empty(), "alignment never exceeds the kernel cap");
+  check(full_widths(1025, 512, {1, 16}).empty(), "pass-by-pass admission excludes multi-slice shapes");
+  check(full_widths(1025, 512, {}) == std::vector<int>({512, 256, 128, 64, 32, 16}),
+        "unrestricted search preserves the default width grid");
+  check(full_widths(813, 512, {3, 16}) == std::vector<int>({512, 272}),
+        "the boundary follows the slice count and row alignment");
+}
+
 // Verifies joint shape (pass_rows x sub_rows) + residency trade-off and pass_rows JSON round-trip.
 void test_joint_shape_and_residency_tradeoff() {
   // Helper: build a synthetic 2-layer manifest whose workspace scales linearly with step rows and whose
@@ -1493,6 +1512,7 @@ int main(int argc, char** argv) {
   test_pinned_tier_shrinks_stage_ring();
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
+  test_slice_boundary();
   test_joint_shape_and_residency_tradeoff();
   test_row_result_hold_decision();
   test_pinned_in_other_phase_constraint();

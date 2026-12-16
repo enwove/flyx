@@ -1902,7 +1902,8 @@ std::string format_hand_plan_json(const HandPlan& plan, const std::string& descr
   return j.dump(2) + "\n";
 }
 
-std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_rows, int max_sub_rows) {
+std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_rows, int max_sub_rows,
+                                                    LayerSliceLimits slices) {
   std::vector<HandPlanShape> out;
   if (request_rows <= 0) return out;
   const int lo = std::max(1, std::min(min_rows, request_rows));
@@ -1919,25 +1920,20 @@ std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_ro
   }
   if (widths.back() > lo) widths.push_back(lo);
 
+  const int64_t align = std::max(1, slices.alignment);
   for (int pr : widths) {
-    // 1. Single sub-batch per pass (pass_by_pass with pass_rows = pr), only when pr <= sub_cap.
-    if (pr <= sub_cap) {
-      HandPlanShape sh;
-      sh.rows = request_rows;
-      sh.pass_rows = (pr < request_rows) ? pr : 0;
-      sh.order = ManifestOrder::pass_by_pass;
-      sh.sub_rows = 0;
-      out.push_back(sh);
-    }
-    // 2. layer_by_layer sub-batches strictly narrower than pr and <= sub_cap.
-    for (int sr : widths) {
-      if (sr >= pr || sr > sub_cap) continue;
-      HandPlanShape sh;
-      sh.rows = request_rows;
-      sh.pass_rows = (pr < request_rows) ? pr : 0;
-      sh.order = ManifestOrder::layer_by_layer;
-      sh.sub_rows = sr;
-      out.push_back(sh);
+    const int pass = pr < request_rows ? pr : 0;
+    if (pr <= sub_cap) out.push_back({request_rows, ManifestOrder::pass_by_pass, 0, pass});
+
+    // Keep the narrowest aligned kernel that covers this pass within the slice limit.
+    // Rounding it up to the next power of two can force a second pass over all weights.
+    const int64_t min_width = slices.count > 0 ? ((pr - 1) / (align * slices.count) + 1) * align : 0;
+    if (min_width >= pr || min_width > sub_cap) continue;
+    for (int width : widths) {
+      if (width >= pr || width > sub_cap) continue;
+      const int sub = std::max(width, int(min_width));
+      out.push_back({request_rows, ManifestOrder::layer_by_layer, sub, pass});
+      if (sub == min_width) break;
     }
   }
   return out;
