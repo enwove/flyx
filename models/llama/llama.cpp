@@ -23,7 +23,6 @@
 #include "models/drafters/registry.h"
 #include "models/dv.h"
 #include "models/gguf.h"
-#include "models/layer_work.h"
 
 namespace flyx::models::llama {
 namespace {
@@ -125,12 +124,6 @@ class Llama final : public Model {
   bool build(const ModelFile& file, const ModelOptions& o, std::string* err);
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
-  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
-  bool layer_work_into(const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
-                       std::vector<interfaces::WorkStage>* stage_pool = nullptr) const override;
-  interfaces::LayerWorkBranchPoints layer_work_branch_points(int layer_index,
-                                                             const interfaces::LayerPlacementInput& placement,
-                                                             int rows_max, int64_t ctx_max) const override;
   const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), tree_spec()); }
   interfaces::GeneratedManifest generate_tree_manifest(
       const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
@@ -360,93 +353,6 @@ std::vector<flyx_node> Llama::round_program(int width, int d, bool given) const 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::string* err) {
   auto m = std::make_unique<Llama>(file);
   return m->build(file, o, err) ? std::move(m) : nullptr;
-}
-
-// The layer's work from its ACTUAL built blocks and exact weight bytes: the
-// entry point inspects only the real per-layer flyx_blocks and tensor views
-// for in.layer_index, fills the shared LayerDims, and calls the shared
-// per-block-kind formulas. No per-model dims, no per-model formula copies.
-bool Llama::layer_work_into(const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
-                            std::vector<interfaces::WorkStage>* stage_pool) const {
-  out.layer_index = in.layer_index;
-  out.rows = in.shape.rows;
-  out.context_pos = in.shape.context_pos;
-  const int n = int(layers_.size()) / 2;
-  if (in.layer_index < 0 || in.layer_index >= n) {
-    out.valid = false;
-    out.error =
-        "layer " + std::to_string(in.layer_index) + " out of range (0.." + std::to_string(n - 1) + ")";
-    return true;
-  }
-  const flyx_block& ab = desc().blocks[layers_[size_t(2 * in.layer_index)]];
-  const flyx_block& mb = desc().blocks[layers_[size_t(2 * in.layer_index + 1)]];
-  if (ab.kind != FLYX_BLOCK_ATTN || mb.kind != FLYX_BLOCK_MLP) {
-    out.valid = false;
-    out.error = "layer " + std::to_string(in.layer_index) + ": not an attention + MLP layer";
-    return true;
-  }
-  auto weight_bytes = [&](int w) -> double {
-    if (w < 0 || w >= desc().n_weights || !desc().weights[w].t) return -1;
-    return double(desc().weights[w].t->nbytes);
-  };
-  interfaces::LayerDims dims;
-  dims.hidden = ab.attn.hidden;
-  dims.inter = mb.mlp.inter;
-  dims.n_heads = ab.attn.n_heads;
-  dims.n_kv = ab.attn.n_kv;
-  dims.head_dim = ab.attn.head_dim;
-  dims.sliding_window = ab.attn.window;
-  dims.attn_gate = ab.attn.gate;
-  dims.attn_qkv_bytes = 0;
-  for (int w : {ab.attn.q, ab.attn.k, ab.attn.v}) {
-    const double b = weight_bytes(w);
-    if (b < 0) {
-      out.valid = false;
-      out.error = "layer " + std::to_string(in.layer_index) + ": unreadable attention weight";
-      return true;
-    }
-    dims.attn_qkv_bytes += b;
-  }
-  dims.attn_o_bytes = weight_bytes(ab.attn.o);
-  if (dims.attn_o_bytes < 0) {
-    out.valid = false;
-    out.error = "layer " + std::to_string(in.layer_index) + ": unreadable attention weight";
-    return true;
-  }
-  dims.dense_ffn_bytes = 0;
-  for (int w : {mb.mlp.gate, mb.mlp.up, mb.mlp.down}) {
-    const double b = weight_bytes(w);
-    if (b < 0) {
-      out.valid = false;
-      out.error = "layer " + std::to_string(in.layer_index) + ": unreadable MLP weight";
-      return true;
-    }
-    dims.dense_ffn_bytes += b;
-  }
-  build_layer_work_into(in, dims, out, stage_pool);
-  return true;
-}
-
-interfaces::LayerWork Llama::layer_work(const interfaces::LayerWorkInput& in) const {
-  interfaces::LayerWork out;
-  layer_work_into(in, out, nullptr);
-  return out;
-}
-
-interfaces::LayerWorkBranchPoints Llama::layer_work_branch_points(int layer_index,
-                                                                  const interfaces::LayerPlacementInput& placement,
-                                                                  int rows_max, int64_t ctx_max) const {
-  const int n = int(layers_.size()) / 2;
-  if (layer_index < 0 || layer_index >= n) return {};
-  const flyx_block& ab = desc().blocks[layers_[size_t(2 * layer_index)]];
-  if (ab.kind != FLYX_BLOCK_ATTN) return {};
-  interfaces::LayerDims dims;
-  dims.hidden = ab.attn.hidden;
-  dims.n_heads = ab.attn.n_heads;
-  dims.n_kv = ab.attn.n_kv;
-  dims.head_dim = ab.attn.head_dim;
-  dims.sliding_window = ab.attn.window;
-  return models::layer_work_branch_points(dims, placement, rows_max, ctx_max);
 }
 
 }  // namespace flyx::models::llama

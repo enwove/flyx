@@ -662,29 +662,13 @@ size_t SpeedFeedbackQueue::pending() const {
 }
 
 StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest& manifest, int step_index,
-                                             int64_t ctx_pos, const interfaces::LayerWork* optional_layer_work) {
+                                             int64_t ctx_pos) {
   StepWorkEstimate out;
   if (step_index < 0 || size_t(step_index) >= manifest.steps.size()) return out;
   const auto& st = manifest.steps[size_t(step_index)];
   const int rows = std::max(st.rows, 1);
 
-  if (optional_layer_work && optional_layer_work->valid && !optional_layer_work->stages.empty()) {
-    out.launch_count = int(optional_layer_work->stages.size());
-    for (const auto& stage : optional_layer_work->stages) {
-      if (stage.device == interfaces::WorkStage::Device::gpu) {
-        out.compute_flops += std::max(0.0, stage.flops);
-        out.weight_read_bytes += std::max(0.0, stage.bytes);
-        if (stage.stage_id.find("attn") != std::string::npos) {
-          out.attn_flops += std::max(0.0, stage.flops);
-        }
-      } else if (stage.device == interfaces::WorkStage::Device::cpu) {
-        out.cold_weight_bytes += std::max(0.0, stage.bytes);
-      }
-    }
-    return out;
-  }
-
-  // Fallback derived strictly from the manifest's declared ResourceObjects (works for EVERY model family).  Every
+  // Derived strictly from the manifest's declared ResourceObjects (works for EVERY model family).  Every
   // weight and K/V byte below comes from one use, so the per-use split is exact (use_read_bytes).
   uint64_t dense_bytes = 0;
   uint64_t expert_bytes = 0;
@@ -728,8 +712,8 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
     }
   }
 
-  // Convert weight bytes to approximate parameter count (assuming ~0.6–1.0 B/param quantized average when exact
-  // LayerWork is absent) so roofline compute scales accurately with rows x weight size.
+  // Convert weight bytes to approximate parameter count (assuming ~0.6–1.0 B/param quantized average)
+  // so roofline compute scales accurately with rows x weight size.
   const double active_weight_bytes =
       double(dense_bytes) + (experts_in_place ? double(expert_in_place_bytes) : double(expert_bytes));
   out.weight_read_bytes = active_weight_bytes;
@@ -929,7 +913,7 @@ bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifes
     const int64_t ctx_pos = step_pricing_position(
         st, (st.chunk >= 0 && size_t(st.chunk) < chunk_base.size()) ? chunk_base[size_t(st.chunk)] : 0);
     const StepWorkEstimate w = work_fn ? work_fn(int(s), r, ctx_pos)
-                                       : estimate_manifest_step_work(manifest, int(s), ctx_pos, nullptr);
+                                       : estimate_manifest_step_work(manifest, int(s), ctx_pos);
     out->step_parts.push_back(speeds.step_compute_parts(w, r));
     out->step_compute_ms[s] = out->step_parts.back().priced_ms;  // == price_step_compute_ms(w, r)
     if (!append_step_hbm_credits(manifest, st, w, s, &order, out, err)) return false;

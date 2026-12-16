@@ -99,7 +99,7 @@ std::vector<int64_t> hardware_path_positions(const ResourceManifest& m) {
   std::vector<int64_t> got(m.steps.size(), -2);
   const plan::StepWorkEstimateFn wfn = [&](int s, int, int64_t ctx_pos) {
     got[size_t(s)] = ctx_pos;
-    return plan::estimate_manifest_step_work(m, s, ctx_pos, nullptr);
+    return plan::estimate_manifest_step_work(m, s, ctx_pos);
   };
   plan::PrefillStepSpeeds out;
   std::string err;

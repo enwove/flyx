@@ -16,7 +16,6 @@
 #include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
-#include "models/layer_work.h"
 #include "models/qwen4exp/model_tree.h"
 #include "models/vision/qwen3vl.h"
 
@@ -219,12 +218,6 @@ class Decoder final : public Model {
     return vision_note_.empty() ? nullptr : vision_note_.c_str();
   }
   void build(const ModelFile& file, const ModelOptions& options);
-  interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
-  bool layer_work_into(const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
-                       std::vector<interfaces::WorkStage>* stage_pool = nullptr) const override;
-  interfaces::LayerWorkBranchPoints layer_work_branch_points(int layer_index,
-                                                             const interfaces::LayerPlacementInput& placement,
-                                                             int rows_max, int64_t ctx_max) const override;
   std::vector<flyx_node> prefill_program() const override {
     // The post-norm tap opens the head's step (output_hc's collapse, the tap, the head): a drafter's context
     // after it keeps that one step whole, as in Inkling-2.  The context reads the taps only.
@@ -271,10 +264,8 @@ class Decoder final : public Model {
   int moe_block(const std::string& prefix, const GgufMeta& m, double eps);
   int ple_block(const std::string& prefix);
   GgufMeta meta_;
-  int sink_size_ = 0;  // attention.sink_size cached at build: the file need not outlive the model for layer_work
   int h_ = 0, streams_ = 0, rank_ = 0, wide_ = 0, vocab_ = 0;
   int embed_ = -1, head_ = -1;
-  std::vector<LayerBlocks> layer_blocks_;  // per-layer resolved blocks for layer_work
   bool hc_ = false;  // hyper-connections: streams_ residual streams; else one, a plain pre-norm residual
   bool dense_only_ = false;
   int out_gate_act_ = 1;  // flyx_gdn_block::out_gate_act
@@ -645,7 +636,6 @@ int Decoder::ple_block(const std::string& prefix) {
 void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   const auto& m = meta_;
   h_ = m.count("embedding_length");
-  sink_size_ = m.count_or("attention.sink_size", 0, 0);
   // Hyper-connections (Qwen4's, every released size: 4 streams of a low rank) where the file has more than one
   // stream; else one residual stream, each mixer and FFN normed and added.
   streams_ = m.count_or("hyper_connection.count", 1, 1);
@@ -899,7 +889,6 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   }
 
   finish(h_, vocab_);
-  layer_blocks_ = std::move(layers);
 
   // Attach supported drafters to the same tree before load admission.  An MTP layer between hyper-connections that
   // borrows the target's embedding and head is two drafter_weights parts of the drafter node (its context part and its
@@ -943,200 +932,6 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
 }
 
 }  // namespace
-// The layer's work from its ACTUAL built blocks and real tensor weights: the
-// entry point inspects only the real per-layer flyx_blocks and tensor views
-// for in.layer_index, fills the shared LayerDims, and calls the shared
-// per-block-kind formulas. No per-model dims, no per-model formula copies.
-bool Decoder::layer_work_into(const interfaces::LayerWorkInput& in, interfaces::LayerWork& out,
-                              std::vector<interfaces::WorkStage>* stage_pool) const {
-  out.layer_index = in.layer_index;
-  out.rows = in.shape.rows;
-  out.context_pos = in.shape.context_pos;
-  if (in.layer_index < 0 || size_t(in.layer_index) >= layer_blocks_.size()) {
-    out.valid = false;
-    out.error = "layer " + std::to_string(in.layer_index) + " out of range (0.." +
-                std::to_string(int(layer_blocks_.size()) - 1) + ")";
-    return true;
-  }
-  const LayerBlocks& lb = layer_blocks_[size_t(in.layer_index)];
-  const flyx_block& mixer = desc().blocks[lb.mixer];
-  const flyx_block& ffn = desc().blocks[lb.ffn];
-  auto weight_bytes = [&](int w) -> double {
-    if (w < 0 || w >= desc().n_weights || !desc().weights[w].t) return -1;
-    return double(desc().weights[w].t->nbytes);
-  };
-  auto sum = [&](std::initializer_list<int> ws) {
-    double t = 0;
-    for (int w : ws) {
-      const double b = weight_bytes(w);
-      if (b < 0) return -1.0;
-      t += b;
-    }
-    return t;
-  };
-  interfaces::LayerDims dims;
-  dims.hidden = h_;
-  bool bad_kind = false;
-  if (mixer.kind == FLYX_BLOCK_GDN) {
-    const flyx_gdn_block& g = mixer.gdn;
-    dims.recurrent = true;
-    dims.n_heads = 1;
-    dims.n_kv = 1;
-    dims.head_dim = g.dv;
-    dims.gdn_nk = g.nk;
-    dims.gdn_nv = g.nv;
-    dims.gdn_dk = g.dk;
-    dims.gdn_dv = g.dv;
-    dims.gdn_conv = g.conv;
-    dims.gdn_proj_bytes = g.body_only ? sum({g.qkv, g.z, g.b, g.a}) : sum({g.qkv, g.z, g.b, g.a, g.norm.w});
-    dims.gdn_conv_bytes = sum({g.conv_w});
-    dims.gdn_out_bytes = sum({g.out, g.out_norm.w});
-  } else if (mixer.kind == FLYX_BLOCK_ATTN) {
-    const flyx_attn_block& a = mixer.attn;
-    dims.recurrent = false;
-    dims.hidden = a.hidden;
-    dims.n_heads = a.n_heads;
-    dims.n_kv = a.n_kv;
-    dims.head_dim = a.head_dim;
-    dims.sliding_window = a.window;
-    dims.attn_gate = a.gate;
-    // That layer's OWN per-layer compress ratio / indexer fields, never one
-    // global metadata group.
-    if (a.has_indexer && a.group_size > 0) {
-      dims.qsa_sink = sink_size_;
-      dims.qsa_keep = a.group_size > 0 ? a.token_budget / a.group_size : 0;
-      dims.qsa_group = a.group_size;
-      dims.qsa_index_heads = a.index_heads;
-      dims.qsa_index_dim = a.index_dim;
-    }
-    dims.attn_qkv_bytes = sum({a.q, a.k, a.v});
-    dims.attn_o_bytes = sum({a.o});
-    dims.attn_index_bytes = a.has_indexer ? sum({a.index_q, a.index_k, a.index_q_norm.w, a.index_k_norm.w}) : 0;
-  } else {
-    bad_kind = true;
-  }
-  if (ffn.kind == FLYX_BLOCK_MLP) {
-    const flyx_mlp_block& f = ffn.mlp;
-    dims.inter = f.inter;
-    dims.n_experts = 0;
-    dims.dense_ffn_bytes = sum({f.gate, f.up, f.down});
-  } else if (ffn.kind == FLYX_BLOCK_MOE) {
-    const flyx_moe_block& f = ffn.moe;
-    dims.inter = 0;
-    dims.n_experts = f.n_experts;
-    dims.top_k = f.top_k;
-    dims.expert_inter = f.inter;
-    dims.shared_inter = f.has_shared ? f.shared_inter : 0;
-    dims.moe_router_bytes = sum({f.router});
-    if (f.separate_gate_up) {
-      // Per-expert exact bytes are not separable from stacked 3D weights
-      // without slicing: bill one expert's logical share of the stack.
-      const double gate = weight_bytes(f.gate), up = weight_bytes(f.up), down = weight_bytes(f.down);
-      if (gate < 0 || up < 0 || down < 0 || f.n_experts <= 0) {
-        bad_kind = true;
-      } else {
-        dims.moe_expert_one_bytes = (gate + up + down) / double(f.n_experts);
-      }
-    } else {
-      const double gate_up = weight_bytes(f.gate_up), down = weight_bytes(f.down);
-      if (gate_up < 0 || down < 0 || f.n_experts <= 0) {
-        bad_kind = true;
-      } else {
-        dims.moe_expert_one_bytes = (gate_up + down) / double(f.n_experts);
-      }
-    }
-    if (f.has_shared) {
-      dims.moe_shared_bytes = sum({f.shared_gate, f.shared_up, f.shared_down});
-    } else {
-      dims.moe_shared_bytes = 0;
-    }
-  } else {
-    bad_kind = true;
-  }
-  // Hyper-connections and PLE where the layer has them.
-  if (lb.hc_attn_mix >= 0 || lb.hc_ffn_mix >= 0) {
-    const int hc_idx = lb.hc_attn_mix >= 0 ? lb.hc_attn_mix : lb.hc_ffn_mix;
-    const flyx_block& hc = desc().blocks[hc_idx];
-    if (hc.kind != FLYX_BLOCK_HC || hc.hc.phase != FLYX_HC_MIX) {
-      bad_kind = true;
-    } else {
-      dims.hc = true;
-      dims.hc_streams = hc.hc.streams;
-      dims.hc_rank = hc.hc.rank;
-      dims.hc_wide = hc.hc.hidden * hc.hc.streams;
-      dims.hc_mix_bytes = sum({hc.hc.down, hc.hc.up, hc.hc.inject, hc.hc.norm.w});
-    }
-  }
-  if (lb.ple >= 0) {
-    const flyx_block& pl = desc().blocks[lb.ple];
-    if (pl.kind != FLYX_BLOCK_PLE) {
-      bad_kind = true;
-    } else {
-      dims.has_ple = true;
-      dims.ple_embed = pl.ple.row_width * pl.ple.heads_per_order * (pl.ple.ngram - 1);
-      dims.ple_bytes = sum({pl.ple.key, pl.ple.value, pl.ple.conv_w});
-      // One table row: r rows are billed, never the whole vocabulary table.
-      const double table = weight_bytes(pl.ple.table);
-      const flyx_tensor_view* tt = table >= 0 ? desc().weights[size_t(pl.ple.table)].t : nullptr;
-      if (table < 0 || !tt || tt->ndim < 1 || tt->shape[0] <= 0) {
-        bad_kind = true;
-      } else {
-        dims.ple_table_row_bytes = table / double(tt->shape[0]);
-      }
-    }
-  }
-  // Required weights must resolve: a missing weight fails the layer instead
-  // of letting -1 fall back to dims-derived bytes.
-  const bool need_attn = mixer.kind == FLYX_BLOCK_ATTN;
-  const bool need_gdn = mixer.kind == FLYX_BLOCK_GDN;
-  const bool need_index = need_attn && mixer.attn.has_indexer;
-  const bool need_mlp = ffn.kind == FLYX_BLOCK_MLP;
-  const bool need_moe = ffn.kind == FLYX_BLOCK_MOE;
-  if ((need_attn && (dims.attn_qkv_bytes < 0 || dims.attn_o_bytes < 0)) ||
-      (need_index && dims.attn_index_bytes < 0) ||
-      (need_gdn && (dims.gdn_proj_bytes < 0 || dims.gdn_conv_bytes < 0 || dims.gdn_out_bytes < 0)) ||
-      (need_mlp && dims.dense_ffn_bytes < 0) ||
-      (need_moe && (dims.moe_router_bytes < 0 || dims.moe_expert_one_bytes < 0 ||
-                    (dims.shared_inter > 0 && dims.moe_shared_bytes < 0))) ||
-      (dims.hc && dims.hc_mix_bytes < 0)) {
-    bad_kind = true;
-  }
-  if (bad_kind) {
-    out.valid = false;
-    out.error = "layer " + std::to_string(in.layer_index) + " has an unsupported block kind";
-    return true;
-  }
-  build_layer_work_into(in, dims, out, stage_pool);
-  return true;
-}
-
-interfaces::LayerWork Decoder::layer_work(const interfaces::LayerWorkInput& in) const {
-  interfaces::LayerWork out;
-  layer_work_into(in, out, nullptr);
-  return out;
-}
-
-interfaces::LayerWorkBranchPoints Decoder::layer_work_branch_points(int layer_index,
-                                                                    const interfaces::LayerPlacementInput& placement,
-                                                                    int rows_max, int64_t ctx_max) const {
-  if (layer_index < 0 || size_t(layer_index) >= layer_blocks_.size()) return {};
-  const LayerBlocks& lb = layer_blocks_[size_t(layer_index)];
-  const flyx_block& mixer = desc().blocks[lb.mixer];
-  interfaces::LayerDims dims;
-  dims.hidden = h_;
-  if (mixer.kind == FLYX_BLOCK_GDN) {
-    dims.recurrent = true;
-  } else if (mixer.kind == FLYX_BLOCK_ATTN) {
-    const flyx_attn_block& a = mixer.attn;
-    dims.sliding_window = a.window;
-    if (a.has_indexer && a.group_size > 0) {
-      dims.qsa_sink = sink_size_;
-      dims.qsa_keep = a.token_budget / a.group_size;
-      dims.qsa_group = a.group_size;
-    }
-  }
-  return models::layer_work_branch_points(dims, placement, rows_max, ctx_max);
-}
 
 const interfaces::ModuleNode* Decoder::model_tree() const { return tree_route_ ? &tree_ : nullptr; }
 

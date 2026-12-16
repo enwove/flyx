@@ -249,7 +249,7 @@ void test_zero_in_place_is_bit_identical() {
     CHECK(p.wr.host_read_total == 0);
     CHECK(same_timing(p.t, p.hand));
     for (size_t s = 0; s < c.m.steps.size(); ++s) {
-      const StepWorkEstimate w = estimate_manifest_step_work(c.m, int(s), 0, nullptr);
+      const StepWorkEstimate w = estimate_manifest_step_work(c.m, int(s), 0);
       CHECK(same_bits(p.sp.step_compute_ms[s], hs.price_step_compute_ms(w, c.m.steps[s].rows)));
       CHECK(same_bits(p.sp.step_compute_ms[s], old_price(hs, w, c.m.steps[s].rows)));
     }
@@ -470,7 +470,7 @@ void test_activations_are_never_credited() {
   const Priced p = price(c, clean_hw(), {});
   CHECK(p.wr.steps[0].host_read_bytes == MiB(8) && same_timing(p.t, p.hand));
   // An estimate that says it counted the row result is refused, not believed.
-  StepWorkEstimate w = estimate_manifest_step_work(c.m, 0, 0, nullptr);
+  StepWorkEstimate w = estimate_manifest_step_work(c.m, 0, 0);
   w.use_read_bytes[1] = double(MiB(8));
   PrefillStepSpeeds sp;
   std::string err;
@@ -481,27 +481,14 @@ void test_activations_are_never_credited() {
 // ---- What the split cannot see stays priced as before ----
 
 void test_unattributed_estimates_keep_both_reads() {
-  // A producer that states no per-use split (ExactStepWorkModel today, the LayerWork path below): the step keeps its
-  // device-memory reads and the in-place read is added on top, exactly as before.
+  // A producer that states no per-use split: the step keeps its device-memory reads and the in-place read is added on
+  // top, exactly as before.
   const HardwareSpeeds hs = clean_hw();
   StepWorkEstimate w = mixed_step_work(1.0e6);
   w.use_read_bytes.clear();
   const Priced p = price(mixed_step_case(Keep::host_read), hs, fixed_work({w}));
   CHECK(p.sp.hbm_unattributed_steps == 1 && p.sp.hbm_credit_begin.size() == 2 && p.sp.hbm_credits.empty());
   CHECK(same_timing(p.t, p.hand) && near(p.t.steps[0].compute_ms, 1.1025 + 8.0));
-
-  // LayerWork stages lump weight, K/V and activation bytes into one GPU figure: no split.
-  const Case c = mixed_step_case(Keep::host_read);
-  LayerWork lw;
-  WorkStage gs;
-  gs.stage_id = "attn";
-  gs.device = WorkStage::Device::gpu;
-  gs.bytes = double(MiB(68));
-  gs.flops = 1.0e6;
-  lw.stages.push_back(gs);
-  CHECK(estimate_manifest_step_work(c.m, 0, 0, &lw).use_read_bytes.empty());
-  const Priced q = price(c, hs, [&](int s, int, int64_t pos) { return estimate_manifest_step_work(c.m, s, pos, &lw); });
-  CHECK(q.sp.hbm_unattributed_steps == 1 && same_timing(q.t, q.hand));
 }
 
 void test_hand_filled_and_overwritten_times_stand() {

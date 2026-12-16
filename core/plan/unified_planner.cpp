@@ -1186,7 +1186,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // Placement variants of one manifest execute the same math at the same context.
     auto work_at = [&](size_t step, int rows) {
       return req.estimate_step_work ? req.estimate_step_work(m, int(step), rows, active_ctx)
-                                    : estimate_manifest_step_work(m, int(step), active_ctx, nullptr);
+                                    : estimate_manifest_step_work(m, int(step), active_ctx);
     };
     if (data.share.empty()) {
       std::map<int, double> layer_prior_sum;
@@ -2947,7 +2947,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         const int64_t step_ctx = step_pricing_position(mst, post_ctx);
         const StepWorkEstimate w = req.estimate_step_work
                                        ? req.estimate_step_work(m_hi, int(s), step_rows, step_ctx)
-                                       : estimate_manifest_step_work(m_hi, int(s), step_ctx, nullptr);
+                                       : estimate_manifest_step_work(m_hi, int(s), step_ctx);
         total_gemm_flops += std::max(0.0, w.compute_flops - w.attn_flops);
         total_attn_flops += std::max(0.0, w.attn_flops);
         // P8: Separate fixed per-pass weight HBM reads from KV (ctx_eff-scaled) and activations (row-scaled).

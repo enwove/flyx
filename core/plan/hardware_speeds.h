@@ -31,7 +31,7 @@ struct ComputeAnchor {
   double flops_per_ms = 0.0;
 };
 
-// Per-step hardware work summary derived from a ModelTree leaf (or Model::layer_work fallback).
+// Per-step hardware work summary derived from a ModelTree leaf or manifest objects.
 struct StepWorkEstimate {
   double compute_flops = 0.0;       // total GEMM + attention FLOPs executed on GPU
   double weight_read_bytes = 0.0;   // total GPU weight bytes read by this step
@@ -295,11 +295,10 @@ class SpeedFeedbackQueue {
   std::atomic<uint64_t> next_decode_sample_{0};
 };
 
-// Derive generic StepWorkEstimate for a manifest step directly from its declared objects, ModelTree dims (if present),
-// or Model::layer_work stages (when supplied). Always succeeds with a finite positive estimate — never refuses on an
-// unmeasured kernel string name.
+// Derive generic StepWorkEstimate for a manifest step directly from its declared objects.
+// Always succeeds with a finite positive estimate — never refuses on an unmeasured kernel string name.
 StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest& manifest, int step_index,
-                                             int64_t ctx_pos, const interfaces::LayerWork* optional_layer_work = nullptr);
+                                             int64_t ctx_pos);
 
 // The context a step is priced from.  A prefill step whose position the manifest builder stated is priced at that
 // absolute position (every visit of a slice alike; a continuation starts past the session's tokens).  Any other step
@@ -316,7 +315,7 @@ inline bool step_prices_as_prefill(const interfaces::ResourceStep& st, int rows)
   return st.stated_prefill() || rows > FLYX_MAX_ROWS;
 }
 
-// Callback allowing callers to attach optional LayerWork or ModelTree work metadata per step.
+// Callback allowing callers to attach optional ModelTree work metadata per step.
 using StepWorkEstimateFn = std::function<StepWorkEstimate(int step_index, int rows, int64_t ctx_pos)>;
 
 // Populates PrefillStepSpeeds for residency_solver directly from HardwareSpeeds.
