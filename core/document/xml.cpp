@@ -17,20 +17,23 @@ std::string_view xml_local(std::string_view qname) {
   return colon == std::string_view::npos ? qname : qname.substr(colon + 1);
 }
 
-std::string xml_unescape(std::string_view raw) {
+void xml_unescape_into(std::string_view raw, std::string* out) {
+  out->clear();
   const size_t first = raw.find('&');
-  if (first == std::string_view::npos) return std::string(raw);
-  std::string out;
-  out.reserve(raw.size());
-  out.append(raw.data(), first);
+  if (first == std::string_view::npos) {
+    out->assign(raw.data(), raw.size());
+    return;
+  }
+  out->reserve(raw.size());
+  out->append(raw.data(), first);
   for (size_t i = first; i < raw.size();) {
     if (raw[i] != '&') {
       const size_t next = raw.find('&', i);
       if (next == std::string_view::npos) {
-        out.append(raw.data() + i, raw.size() - i);
+        out->append(raw.data() + i, raw.size() - i);
         break;
       }
-      out.append(raw.data() + i, next - i);
+      out->append(raw.data() + i, next - i);
       i = next;
       continue;
     }
@@ -38,7 +41,7 @@ std::string xml_unescape(std::string_view raw) {
     // linear).
     const size_t near = raw.substr(i + 1, 12).find(';');
     if (near == std::string_view::npos) {
-      out.push_back(raw[i++]);
+      out->push_back(raw[i++]);
       continue;
     }
     const size_t semi = i + 1 + near;
@@ -69,12 +72,17 @@ std::string xml_unescape(std::string_view raw) {
       ok = false;
     }
     if (!ok) {
-      out.push_back(raw[i++]);
+      out->push_back(raw[i++]);
       continue;
     }
-    put_utf8(cp, &out);
+    put_utf8(cp, out);
     i = semi + 1;
   }
+}
+
+std::string xml_unescape(std::string_view raw) {
+  std::string out;
+  xml_unescape_into(raw, &out);
   return out;
 }
 
@@ -88,7 +96,7 @@ XmlReader::Event XmlReader::next() {
     if (s_[i_] != '<') {
       const size_t lt = s_.find('<', i_);
       const size_t end = lt == std::string_view::npos ? s_.size() : lt;
-      text_ = xml_unescape(s_.substr(i_, end - i_));
+      xml_unescape_into(s_.substr(i_, end - i_), &text_);
       i_ = end;
       return kText;
     }
@@ -108,7 +116,7 @@ XmlReader::Event XmlReader::next() {
     if (rest.starts_with("<![CDATA[")) {
       const size_t e = s_.find("]]>", i_ + 9);
       if (e == std::string_view::npos) return kError;
-      text_ = std::string(s_.substr(i_ + 9, e - i_ - 9));
+      text_.assign(s_.data() + i_ + 9, e - i_ - 9);
       i_ = e + 3;
       return kText;
     }
@@ -160,7 +168,7 @@ XmlReader::Event XmlReader::next() {
   return kDone;
 }
 
-std::string XmlReader::attr(std::string_view local, bool prefixed) const {
+std::string_view XmlReader::raw_attr(std::string_view local, bool prefixed) const {
   size_t i = 0;
   const std::string_view a = attrs_;
   while (i < a.size()) {
@@ -180,10 +188,15 @@ std::string XmlReader::attr(std::string_view local, bool prefixed) const {
     const size_t value_end = a.find(q, i);
     if (value_end == std::string_view::npos) break;
     if (xml_local(qname) == local && (!prefixed || qname.find(':') != std::string_view::npos))
-      return xml_unescape(a.substr(i, value_end - i));
+      return a.substr(i, value_end - i);
     i = value_end + 1;
   }
   return {};
+}
+
+std::string XmlReader::attr(std::string_view local, bool prefixed) const {
+  const std::string_view raw = raw_attr(local, prefixed);
+  return raw.empty() ? std::string() : xml_unescape(raw);
 }
 
 }  // namespace flyx::document

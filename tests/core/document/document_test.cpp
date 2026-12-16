@@ -511,6 +511,25 @@ void test_office() {
   check(x.ok && x.text == "<document name=\"book.xlsx\" sheets=\"2\">\n[sheet Sales]\nRegion | Total\nNorth | 42.5 |  | "
                           "TRUE\n\n[sheet Notes &amp; more]\n | inline note\n</document>\n",
         "an .xlsx: sheets by name, shared and inline strings, cached formula values, booleans (" + x.text + x.err + ")");
+  {
+    // Out-of-order columns, entity-escaped attributes, and a duplicate empty cell must not clobber a populated cell.
+    ZipWriter z;
+    z.add("xl/workbook.xml",
+          "<workbook xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">"
+          "<sheets><sheet name=\"Edge\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>");
+    z.add("xl/_rels/workbook.xml.rels",
+          "<Relationships><Relationship Id=\"rId1\" Type=\"sheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>");
+    z.add("xl/sharedStrings.xml", "<sst><si><t>alpha</t></si><si><t>beta</t></si></sst>");
+    z.add("xl/worksheets/sheet1.xml",
+          "<worksheet><sheetData>"
+          "<row r=\"1\"><c r=\"C1\" t=\"&#115;\"><v>1</v></c><c r=\"A1\" t=\"s\"><v>0</v></c>"
+          "<c r=\"C1\" t=\"inlineStr\"><is><t>   </t></is></c></row>"
+          "<row r=\"2\"><c r=\"B2\"><v>9</v></c></row>"
+          "</sheetData></worksheet>");
+    const Read ex = read(z.finish(), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "edge.xlsx");
+    check(ex.ok && ex.text == "<document name=\"edge.xlsx\" sheets=\"1\">\n[sheet Edge]\nalpha |  | beta\n | 9\n</document>\n",
+          "an .xlsx with out-of-order columns, entity attrs, and duplicate empty cell (" + ex.text + ex.err + ")");
+  }
   const Read legacy = read("\xd0\xcf\x11\xe0", "application/msword", "old.doc");
   check(!legacy.ok && has(legacy.err, "legacy binary Office"), "a .doc is refused: " + legacy.err);
 }
@@ -662,6 +681,52 @@ void test_pdf_streams() {
   const Read r = read(streams_pdf(), "application/pdf", "", false);
   check(r.ok && has(r.text, "[page 1]\nFrom an object stream."),
         "a cross-reference stream with a PNG predictor, and objects in an object stream (" + r.text + r.err + ")");
+  // Exercise all five PNG predictors (0..4) with multi-byte bpp (Colors=3, Columns=5 -> row=15, bpp=3) and TIFF predictor 2.
+  {
+    std::string raw = "BT /F1 12 Tf 72 720 Td (PNG+TIFF predictor check!) Tj ET";
+    raw.resize(5 * 15, ' ');  // 5 rows x 15 bytes (one row per PNG filter type 0..4)
+    auto paeth = [](int a, int b, int c) {
+      const int pa = std::abs(b - c), pb = std::abs(a - c), pc = std::abs(a + b - 2 * c);
+      return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+    };
+    std::string png_encoded;
+    for (int row_i = 0; row_i < 5; ++row_i) {
+      const uint8_t type = uint8_t(row_i);
+      png_encoded.push_back(char(type));
+      for (int x = 0; x < 15; ++x) {
+        const uint8_t cur = uint8_t(raw[size_t(row_i * 15 + x)]);
+        const int left = x >= 3 ? uint8_t(raw[size_t(row_i * 15 + x - 3)]) : 0;
+        const int up = row_i > 0 ? uint8_t(raw[size_t((row_i - 1) * 15 + x)]) : 0;
+        const int corner = (row_i > 0 && x >= 3) ? uint8_t(raw[size_t((row_i - 1) * 15 + x - 3)]) : 0;
+        int pred = 0;
+        if (type == 1) pred = left;
+        else if (type == 2) pred = up;
+        else if (type == 3) pred = (left + up) / 2;
+        else if (type == 4) pred = paeth(left, up, corner);
+        png_encoded.push_back(char(uint8_t(cur - pred)));
+      }
+    }
+    std::string tiff_encoded = raw;
+    for (int row_i = 0; row_i < 5; ++row_i)
+      for (int x = 14; x >= 3; --x)
+        tiff_encoded[size_t(row_i * 15 + x)] =
+            char(uint8_t(raw[size_t(row_i * 15 + x)]) - uint8_t(raw[size_t(row_i * 15 + x - 3)]));
+    auto test_pred = [&](const char* parms, const std::string& encoded, const char* label) {
+      PdfWriter w;
+      w.add("<< /Type /Catalog /Pages 2 0 R >>");
+      w.add("<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+      w.add("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>");
+      w.add(PdfWriter::stream(std::string("/Filter /FlateDecode /DecodeParms << ") + parms + " >>",
+                              zlib_literals(encoded)));
+      w.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+      const Read pr = read(w.finish(1), "application/pdf");
+      check(pr.ok && has(pr.text, "PNG+TIFF predictor check!"), std::string(label) + ": " + pr.text + pr.err);
+    };
+    test_pred("/Predictor 15 /Colors 3 /BitsPerComponent 8 /Columns 5", png_encoded,
+              "PDF PNG predictors 0..4 with bpp=3");
+    test_pred("/Predictor 2 /Colors 3 /BitsPerComponent 8 /Columns 5", tiff_encoded,
+              "PDF TIFF predictor 2 with bpp=3");
+  }
 }
 
 // Page 1 a JPEG scan; page 2 a little text over a raw RGB image.

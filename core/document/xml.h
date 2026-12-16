@@ -17,6 +17,9 @@ class XmlReader {
   Event next();
   // kStart and kEnd: the element's local name.  kStart of <x/> is followed by its kEnd at once.
   std::string_view name() const { return name_; }
+  // kStart: an attribute's raw (un-unescaped) slice by its local name ("" when absent); prefixed: only a namespaced
+  // one (r:id, not id).  Valid while the input text lives.
+  std::string_view raw_attr(std::string_view local, bool prefixed = false) const;
   // kStart: an attribute's decoded value by its local name ("" when absent); prefixed: only a namespaced one (r:id,
   // not id).
   std::string attr(std::string_view local, bool prefixed = false) const;
@@ -37,6 +40,7 @@ class XmlReader {
 };
 
 // `raw` with its entity and character references decoded (an unknown or malformed one kept as it is).
+void xml_unescape_into(std::string_view raw, std::string* out);
 std::string xml_unescape(std::string_view raw);
 // The local part of a qualified name ("w:t" -> "t").
 std::string_view xml_local(std::string_view qname);

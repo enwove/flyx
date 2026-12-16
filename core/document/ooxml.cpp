@@ -57,11 +57,11 @@ std::string resolve(const std::string& source, const std::string& target) {
   std::string path = !target.empty() && target.front() == '/'
                          ? target.substr(1)
                          : source.substr(0, slash == std::string::npos ? 0 : slash + 1) + target;
-  std::vector<std::string> parts;
+  std::vector<std::string_view> parts;
   size_t start = 0;
   while (start <= path.size()) {
     const size_t slash = std::min(path.find('/', start), path.size());
-    const std::string seg = path.substr(start, slash - start);
+    const std::string_view seg(path.data() + start, slash - start);
     if (seg == "..") {
       if (!parts.empty()) parts.pop_back();
     } else if (!seg.empty() && seg != ".") {
@@ -70,7 +70,11 @@ std::string resolve(const std::string& source, const std::string& target) {
     start = slash + 1;
   }
   std::string out;
-  for (const auto& p : parts) out += (out.empty() ? "" : "/") + p;
+  out.reserve(path.size());
+  for (const auto p : parts) {
+    if (!out.empty()) out.push_back('/');
+    out.append(p);
+  }
   return out;
 }
 
@@ -88,17 +92,23 @@ std::string main_part(const Zip& zip, const char* usual, Budget* b) {
   return usual;
 }
 
-std::string squeeze(std::string_view s) {
-  std::string out;
+void squeeze_into(std::string_view s, std::string* out) {
+  out->clear();
+  out->reserve(s.size());
   for (const char c : s) {
     const bool blank = c == ' ' || c == '\t' || c == '\n' || c == '\r';
     if (blank) {
-      if (!out.empty() && out.back() != ' ') out.push_back(' ');
+      if (!out->empty() && out->back() != ' ') out->push_back(' ');
     } else {
-      out.push_back(c);
+      out->push_back(c);
     }
   }
-  while (!out.empty() && out.back() == ' ') out.pop_back();
+  while (!out->empty() && out->back() == ' ') out->pop_back();
+}
+
+std::string squeeze(std::string_view s) {
+  std::string out;
+  squeeze_into(s, &out);
   return out;
 }
 
@@ -179,11 +189,20 @@ std::string body_text(std::string_view xml, bool word, Budget* b) {
       if (!b->take_text(1)) break;
       b->nodes += t.cells.size();  // the row's cells, kept until now
       std::string line;
-      for (size_t i = 0; i < t.cells.size(); ++i) line += (i ? " | " : "") + t.cells[i];
+      for (size_t i = 0; i < t.cells.size(); ++i) {
+        if (i) line += " | ";
+        line += t.cells[i];
+      }
       t.cells.clear();
       if (!b->scan(line.size())) break;
-      if (tables.size() > 1) tables[tables.size() - 2].cell += line + " ";
-      else out += line + "\n";
+      if (tables.size() > 1) {
+        auto& dst = tables[tables.size() - 2].cell;
+        dst += line;
+        dst.push_back(' ');
+      } else {
+        out += line;
+        out.push_back('\n');
+      }
     } else if (n == "tbl" && !tables.empty()) {
       tables.pop_back();
       if (tables.empty()) {
@@ -245,11 +264,25 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
   XmlReader x(xml);
   std::string out;
   std::vector<std::string_view> open;
-  std::map<int, std::string> row;
+  std::vector<std::string> row;
+  std::vector<int> used_cols;
+  int max_col = 0;
+  auto clear_row = [&] {
+    for (const int c : used_cols) row[size_t(c)].clear();
+    used_cols.clear();
+    max_col = 0;
+  };
   int skip = 0, last_col = 0;
-  std::string type, value, inline_text;
+  std::string_view type;
+  std::string type_buf, ref_buf, value, inline_text, cell_buf;
   bool in_cell = false;
   int col = 0;
+  auto attr_view = [](const XmlReader& xr, std::string_view name, std::string* buf) -> std::string_view {
+    const std::string_view raw = xr.raw_attr(name);
+    if (raw.find('&') == std::string_view::npos) return raw;
+    xml_unescape_into(raw, buf);
+    return *buf;
+  };
   for (auto ev = next(x, b); ev != XmlReader::kDone && ev != XmlReader::kError && b->ok(); ev = next(x, b)) {
     if (ev == XmlReader::kStart) {
       const std::string_view n = x.name();
@@ -259,12 +292,12 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
       }
       open.push_back(n);
       if (n == "row") {
-        row.clear();
+        clear_row();
         last_col = 0;
       } else if (n == "c") {
         in_cell = true;
-        type = x.attr("t");
-        const std::string ref = x.attr("r");
+        type = attr_view(x, "t", &type_buf);
+        const std::string_view ref = attr_view(x, "r", &ref_buf);
         col = ref.empty() ? last_col + 1 : column_of(ref);
         if (col <= 0) col = last_col + 1;
         value.clear();
@@ -299,20 +332,24 @@ std::string sheet_text(std::string_view xml, const std::vector<std::string>& str
         source = value == "1" ? &kTrue : value == "0" ? &kFalse : &value;
       }
       if (!b->take_text(source->size())) break;
-      std::string text = *source;
       last_col = col;
-      text = squeeze(text);
-      if (!text.empty() && col <= kMaxColumns) row[col] = std::move(text);
-    } else if (n == "row") {
-      if (row.empty()) continue;
-      const int last = row.rbegin()->first;
-      if (!b->take_text(3 * size_t(last - 1) + 1)) break;
-      std::string line;
-      for (int c = 1; c <= last; ++c) {
-        if (c > 1) line += " | ";
-        if (auto it = row.find(c); it != row.end()) line += it->second;
+      squeeze_into(*source, &cell_buf);
+      if (!cell_buf.empty() && col >= 1 && col <= kMaxColumns) {
+        if (size_t(col) >= row.size()) row.resize(size_t(col) + 1);
+        auto& slot = row[size_t(col)];
+        if (slot.empty()) used_cols.push_back(col);
+        slot.swap(cell_buf);
+        if (col > max_col) max_col = col;
       }
-      out += line + "\n";
+    } else if (n == "row") {
+      if (max_col == 0) continue;
+      if (!b->take_text(3 * size_t(max_col - 1) + 1)) break;
+      for (int c = 1; c <= max_col; ++c) {
+        if (c > 1) out += " | ";
+        out += row[size_t(c)];
+      }
+      out.push_back('\n');
+      clear_row();
     }
   }
   return out;

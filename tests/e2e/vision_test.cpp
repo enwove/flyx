@@ -149,6 +149,38 @@ void test_image_and_cache() {
     CHECK(std::abs(int(alpha50.rgb[0]) - 227) <= 1 && std::abs(int(alpha50.rgb[1]) - 127) <= 1 &&
               std::abs(int(alpha50.rgb[2]) - 127) <= 1,
           "semi-transparent pixel must alpha-composite onto white");
+    // Exact bit-for-bit verification of solid and checkerboard alpha compositing across odd widths & all alpha modes.
+    const int cw = 19, ch = 17;
+    std::vector<uint8_t> vary = make_rgba_tga(cw, ch, 0, 0, 0, 0);
+    for (int y = 0; y < ch; ++y) {
+      for (int x = 0; x < cw; ++x) {
+        const size_t i = size_t(y) * cw + x;
+        const uint8_t a = (i % 7 == 0) ? 0 : (i % 7 == 1) ? 255 : uint8_t((i * 37) & 0xff);
+        vary[18 + 4 * i + 0] = uint8_t((x * 13 + y * 5) & 0xff);   // B
+        vary[18 + 4 * i + 1] = uint8_t((x * 7 + y * 19) & 0xff);   // G
+        vary[18 + 4 * i + 2] = uint8_t((x * 23 + y * 11) & 0xff);  // R
+        vary[18 + 4 * i + 3] = a;
+      }
+    }
+    for (const interfaces::AlphaBackground bg : {interfaces::AlphaBackground{255, 255, 0},
+                                                 interfaces::AlphaBackground{204, 255, 4},
+                                                 interfaces::AlphaBackground{128, 240, 7}}) {
+      interfaces::RgbImage got;
+      CHECK(vision::decode_image_bytes(vary.data(), vary.size(), &got, &err, bg), err);
+      CHECK(got.width == cw && got.height == ch, "checkerboard decode dimensions");
+      for (int y = 0; y < ch; ++y) {
+        for (int x = 0; x < cw; ++x) {
+          const size_t i = size_t(y) * cw + x;
+          const uint32_t back = bg.tile_size && ((x / bg.tile_size + y / bg.tile_size) % 2) ? bg.odd : bg.even;
+          const uint32_t a = vary[18 + 4 * i + 3];
+          const uint32_t src_rgb[3] = {vary[18 + 4 * i + 2], vary[18 + 4 * i + 1], vary[18 + 4 * i + 0]};
+          for (int c = 0; c < 3; ++c) {
+            const uint8_t want = uint8_t((src_rgb[c] * a + back * (255 - a) + 127) / 255);
+            CHECK(got.rgb[3 * i + c] == want, "exact alpha compositing mismatch");
+          }
+        }
+      }
+    }
   }
 
   // Strict base64 validation (stray char, bad padding, non-zero trailing bits).

@@ -104,13 +104,45 @@ bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out
     out->width = dw;
     out->height = dh;
     out->rgb.resize(npx * 3);
-    for (int y = 0; y < dh; ++y) {
-      for (int x = 0; x < dw; ++x) {
-        const size_t i = size_t(y) * dw + x;
-        const uint32_t background = bg.tile_size && ((x / bg.tile_size + y / bg.tile_size) % 2) ? bg.odd : bg.even;
-        const uint32_t alpha = rgba[4 * i + 3];
-        for (int c = 0; c < 3; ++c)
-          out->rgb[3 * i + c] = uint8_t((rgba[4 * i + c] * alpha + background * (255 - alpha) + 127) / 255);
+    // Exact (v + 127) / 255 for all v in [0, 255 * 255].
+    auto div255_round = [](uint32_t v) -> uint8_t {
+      const uint32_t t = v + 127u;
+      return uint8_t((t + 1u + (t >> 8)) >> 8);
+    };
+    auto blend_px = [&](const unsigned char* src, uint8_t* dst, uint32_t bg_val) {
+      const uint32_t alpha = src[3];
+      if (alpha == 255u) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+      } else if (alpha == 0u) {
+        dst[0] = dst[1] = dst[2] = uint8_t(bg_val);
+      } else {
+        const uint32_t bg_term = bg_val * (255u - alpha);
+        dst[0] = div255_round(src[0] * alpha + bg_term);
+        dst[1] = div255_round(src[1] * alpha + bg_term);
+        dst[2] = div255_round(src[2] * alpha + bg_term);
+      }
+    };
+    uint8_t* dst_base = out->rgb.data();
+    if (bg.tile_size <= 0) {
+      const uint32_t bg_val = bg.even;
+      for (size_t i = 0; i < npx; ++i) blend_px(rgba + 4 * i, dst_base + 3 * i, bg_val);
+    } else {
+      const int tile = bg.tile_size;
+      for (int y = 0; y < dh; ++y) {
+        bool odd = ((y / tile) & 1) != 0;
+        const unsigned char* src = rgba + size_t(y) * size_t(dw) * 4;
+        uint8_t* dst = dst_base + size_t(y) * size_t(dw) * 3;
+        for (int x = 0; x < dw;) {
+          const int span = std::min(tile, dw - x);
+          const uint32_t bg_val = odd ? bg.odd : bg.even;
+          for (int k = 0; k < span; ++k) blend_px(src + 4 * k, dst + 3 * k, bg_val);
+          src += size_t(span) * 4;
+          dst += size_t(span) * 3;
+          x += span;
+          odd = !odd;
+        }
       }
     }
     stbi_image_free(rgba);

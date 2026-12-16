@@ -503,37 +503,48 @@ void unpredict(const Obj* parms, std::string* data) {
   const size_t row = (size_t(colors) * bpc * columns + 7) / 8;
   if (row + 1 > data->size()) return;  // not one whole row
   const size_t bpp = std::max<size_t>(1, size_t(colors) * bpc / 8);
-  std::string out;
   if (predictor == 2) {
     if (bpc != 8) return;
-    out = *data;
-    for (size_t r = 0; r + row <= out.size(); r += row)
-      for (size_t x = bpp; x < row; ++x) out[r + x] = char(uint8_t(out[r + x]) + uint8_t(out[r + x - bpp]));
-    *data = std::move(out);
+    for (size_t r = 0; r + row <= data->size(); r += row)
+      for (size_t x = bpp; x < row; ++x)
+        (*data)[r + x] = char(uint8_t((*data)[r + x]) + uint8_t((*data)[r + x - bpp]));
     return;
   }
+  const size_t head = std::min(bpp, row);
   std::vector<uint8_t> prior(row, 0), cur(row);
+  std::string out;
   out.reserve(data->size());
+  const auto* raw_bytes = reinterpret_cast<const uint8_t*>(data->data());
   for (size_t at = 0; at + 1 + row <= data->size(); at += 1 + row) {
-    const uint8_t type = uint8_t((*data)[at]);
-    for (size_t x = 0; x < row; ++x) {
-      const uint8_t raw = uint8_t((*data)[at + 1 + x]);
-      const int left = x >= bpp ? cur[x - bpp] : 0, up = prior[x], corner = x >= bpp ? prior[x - bpp] : 0;
-      int v = raw;
-      switch (type) {
-        case 1: v = raw + left; break;
-        case 2: v = raw + up; break;
-        case 3: v = raw + (left + up) / 2; break;
-        case 4: {
+    const uint8_t type = raw_bytes[at];
+    const uint8_t* src = raw_bytes + at + 1;
+    uint8_t* dst = cur.data();
+    const uint8_t* up_row = prior.data();
+    switch (type) {
+      case 1:
+        std::memcpy(dst, src, head);
+        for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + dst[x - bpp]);
+        break;
+      case 2:
+        for (size_t x = 0; x < row; ++x) dst[x] = uint8_t(src[x] + up_row[x]);
+        break;
+      case 3:
+        for (size_t x = 0; x < head; ++x) dst[x] = uint8_t(src[x] + (up_row[x] >> 1));
+        for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + ((int(dst[x - bpp]) + int(up_row[x])) >> 1));
+        break;
+      case 4:
+        for (size_t x = 0; x < head; ++x) dst[x] = uint8_t(src[x] + up_row[x]);
+        for (size_t x = head; x < row; ++x) {
+          const int left = dst[x - bpp], up = up_row[x], corner = up_row[x - bpp];
           const int pa = std::abs(up - corner), pb = std::abs(left - corner), pc = std::abs(left + up - 2 * corner);
-          v = raw + (pa <= pb && pa <= pc ? left : pb <= pc ? up : corner);
-          break;
+          dst[x] = uint8_t(src[x] + (pa <= pb && pa <= pc ? left : pb <= pc ? up : corner));
         }
-        default: break;
-      }
-      cur[x] = uint8_t(v);
+        break;
+      default:
+        std::memcpy(dst, src, row);
+        break;
     }
-    out.append(reinterpret_cast<const char*>(cur.data()), row);
+    out.append(reinterpret_cast<const char*>(dst), row);
     std::swap(prior, cur);
   }
   *data = std::move(out);
@@ -858,7 +869,7 @@ class Doc {
     if (codec) codec->clear();
     if (s.t != Obj::kStream) return *why = "not a stream", false;
     if (!b_->take(&b_->expand, s.len, Budget::kExpand)) return *why = "expands past the limit", false;
-    std::string cur(reinterpret_cast<const char*>(p_ + s.data), s.len);
+    const std::string_view raw_stream(reinterpret_cast<const char*>(p_ + s.data), s.len);
     std::vector<const Obj*> filters, parms;
     const Obj& f = at(s, "Filter");
     const Obj& dp = at(s, s.find("DecodeParms") ? "DecodeParms" : "DP");
@@ -870,7 +881,13 @@ class Doc {
     } else {
       parms.push_back(&dp);
     }
+    if (filters.empty()) {
+      out->assign(raw_stream.data(), raw_stream.size());
+      return true;
+    }
+    std::string cur;
     for (size_t k = 0; k < filters.size(); ++k) {
+      const std::string_view src = k == 0 ? raw_stream : std::string_view(cur);
       const std::string& name = filters[k]->s;
       const Obj* parm = k < parms.size() ? parms[k] : nullptr;
       std::string next;
@@ -882,38 +899,39 @@ class Doc {
       };
       if (name == "FlateDecode" || name == "Fl") {
         std::vector<uint8_t> bytes;
-        const auto* in = reinterpret_cast<const uint8_t*>(cur.data());
-        Inflated r = inflate(in, cur.size(), true, limit, &bytes, &b_->work);
-        if (r == Inflated::kCorrupt && bytes.empty()) r = inflate(in, cur.size(), false, limit, &bytes, &b_->work);
+        const auto* in = reinterpret_cast<const uint8_t*>(src.data());
+        Inflated r = inflate(in, src.size(), true, limit, &bytes, &b_->work);
+        if (r == Inflated::kCorrupt && bytes.empty()) r = inflate(in, src.size(), false, limit, &bytes, &b_->work);
         if (r == Inflated::kWork) return b_->hit = Budget::kWork, *why = "too many blocks", false;
         if (r == Inflated::kLimit) return past();
         next.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         unpredict(parm, &next);
       } else if (name == "LZWDecode" || name == "LZW") {
         const Obj* early = parm && parm->dict() ? parm->find("EarlyChange") : nullptr;
-        if (!b_->step(1 + cur.size() / 16)) return *why = "too complex", false;
-        if (!lzw(cur, !early || num(*early, 1) != 0, &next, limit)) {
+        if (!b_->step(1 + src.size() / 16)) return *why = "too complex", false;
+        if (!lzw(src, !early || num(*early, 1) != 0, &next, limit)) {
           if (next.size() >= limit) return past();
           return *why = "LZW data cannot be read", false;
         }
         unpredict(parm, &next);
       } else if (name == "ASCIIHexDecode" || name == "AHx") {
-        ascii_hex(cur, &next);
+        ascii_hex(src, &next);
       } else if (name == "ASCII85Decode" || name == "A85") {
-        if (!ascii85(cur, &next)) return *why = "ASCII85 data cannot be read", false;
+        if (!ascii85(src, &next)) return *why = "ASCII85 data cannot be read", false;
       } else if (name == "RunLengthDecode" || name == "RL") {
-        if (!run_length(cur, &next, limit)) return past();
+        if (!run_length(src, &next, limit)) return past();
       } else if (name == "DCTDecode" || name == "DCT" || name == "JPXDecode" || name == "CCITTFaxDecode" ||
                  name == "CCF" || name == "JBIG2Decode") {
         if (k + 1 != filters.size() || !codec) return *why = "an image codec inside a stream", false;
         *codec = name == "DCT" ? "DCTDecode" : name == "CCF" ? "CCITTFaxDecode" : name;
-        *out = std::move(cur);
+        if (k == 0) out->assign(src.data(), src.size());
+        else *out = std::move(cur);
         return true;
       } else {
         return *why = "uses the unsupported filter " + name, false;
       }
       if (next.size() > kMaxStream || !b_->take(&b_->expand, next.size(), Budget::kExpand)) return past();
-      if (!b_->scan(cur.size() + next.size())) return *why = "too complex", false;
+      if (!b_->scan(src.size() + next.size())) return *why = "too complex", false;
       cur = std::move(next);
     }
     *out = std::move(cur);
@@ -1798,12 +1816,20 @@ std::shared_ptr<const interfaces::ImageInput> bmp(int w, int h, Pixel pixel) {
   }
   for (int y = 0; y < oh && factor > 1; ++y) {
     std::fill(sum.begin(), sum.end(), 0u);
-    for (int dy = 0; dy < factor; ++dy)
-      for (int x = 0; x < ow * factor; ++x) {
-        uint8_t rgb[3];
-        pixel(x, y * factor + dy, rgb);
-        for (int c = 0; c < 3; ++c) sum[size_t(x / factor) * 3 + size_t(c)] += rgb[c];
+    for (int dy = 0; dy < factor; ++dy) {
+      const int sy = y * factor + dy;
+      for (int ox = 0; ox < ow; ++ox) {
+        uint32_t* acc = sum.data() + size_t(ox) * 3;
+        const int x0 = ox * factor;
+        for (int dx = 0; dx < factor; ++dx) {
+          uint8_t rgb[3];
+          pixel(x0 + dx, sy, rgb);
+          acc[0] += rgb[0];
+          acc[1] += rgb[1];
+          acc[2] += rgb[2];
+        }
       }
+    }
     uint8_t* row = file.data() + 54 + stride * size_t(oh - 1 - y);  // BMP rows go bottom up, in BGR order
     for (int x = 0; x < ow; ++x)
       for (int c = 0; c < 3; ++c) row[x * 3 + c] = uint8_t(sum[size_t(x) * 3 + size_t(2 - c)] / area);
