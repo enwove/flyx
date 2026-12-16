@@ -310,33 +310,28 @@ std::string inkling2_reply_grammar(const std::vector<ojson>& tools, const ReplyR
     // No tool a reply could call: a call required or forced has nothing to hold the reply to; under tool_choice auto
     // the reply is held as without tools (a JSON answer where one is asked, text sections alone with thinking off).
     if (call_tags.empty()) return rules.tools == ReplyRules::kAuto ? inkling2_reply_grammar({}, rules) : "";
+    auto calls_tag_seq = [&] {
+      return ojson{{"type", "tags_with_separator"},
+                   {"tags", std::move(call_tags)},
+                   {"separator", ""},
+                   {"at_least_one", true},
+                   {"stop_after_first", !rules.parallel}};
+    };
     if (rules.tools == ReplyRules::kForced) {
       answer = call_tags[0];
     } else if (rules.json) {
-      ojson calls_only = {{"type", "tags_with_separator"},
-                          {"tags", std::move(call_tags)},
-                          {"separator", ""},
-                          {"at_least_one", true},
-                          {"stop_after_first", !rules.parallel}};
+      ojson calls_only = calls_tag_seq();
       if (rules.tools == ReplyRules::kAuto)
         answer = {{"type", "or"}, {"elements", ojson::array({json_text_section(rules.schema), std::move(calls_only)})}};
       else
         answer = std::move(calls_only);
     } else if (rules.tools == ReplyRules::kRequired) {
-      answer = {{"type", "tags_with_separator"},
-                {"tags", std::move(call_tags)},
-                {"separator", ""},
-                {"at_least_one", true},
-                {"stop_after_first", !rules.parallel}};
+      answer = calls_tag_seq();
     } else {
-      ojson calls_seq = {{"type", "tags_with_separator"},
-                         {"tags", std::move(call_tags)},
-                         {"separator", ""},
-                         {"at_least_one", true},
-                         {"stop_after_first", !rules.parallel}};
       ojson text_then_calls = {
           {"type", "sequence"},
-          {"elements", ojson::array({ojson{{"type", "optional"}, {"content", text_section()}}, std::move(calls_seq)})}};
+          {"elements",
+           ojson::array({ojson{{"type", "optional"}, {"content", text_section()}}, calls_tag_seq()})}};
       answer = {{"type", "or"}, {"elements", ojson::array({text_section(), std::move(text_then_calls)})}};
     }
   } else if (rules.json) {

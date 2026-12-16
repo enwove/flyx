@@ -13,75 +13,20 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "tests/backends/cpu_ref/one_block.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
+using flyx::test::cpu_ref::OneBlock;
 
-constexpr int kHidden = 64, kHead = 32;
-
-struct AttnModel {
-  std::vector<std::vector<float>> data;
-  std::vector<flyx_tensor_view> views;
-  std::vector<flyx_weight> weights;
-  std::vector<flyx_state> states;
-  flyx_block block{};
-  flyx_model_desc desc{};
-
-  int tensor(int64_t rows, int64_t cols = 0) {
-    data.emplace_back(size_t(rows * (cols ? cols : 1)), 0.01f);
-    flyx_tensor_view v{};
-    v.name = "w";
-    v.dtype = FLYX_DT_F32;
-    v.ndim = cols ? 2 : 1;
-    v.shape[0] = rows;
-    v.shape[1] = cols;
-    views.push_back(v);
-    return int(views.size()) - 1;
-  }
-  static flyx_state kv(bool draft) {
-    flyx_state s{};
-    s.kind = FLYX_STATE_KV;
-    s.draft = draft;
-    s.layers = 1;
-    s.n_kv = 1;
-    s.head_dim = kHead;
-    return s;
-  }
+struct AttnModel : OneBlock {
   AttnModel() {
-    block.kind = FLYX_BLOCK_ATTN;
-    flyx_attn_block& a = block.attn;
-    a.hidden = kHidden;
-    a.n_heads = 2;
-    a.n_kv = 1;
-    a.head_dim = a.rot_dim = kHead;
-    a.theta = 10000.0;
-    a.norm = flyx_norm{tensor(kHidden), 0, 0.0, 1e-6};
-    a.q_norm = a.k_norm = flyx_norm{-1, 0, 0.0, 1e-6};
-    a.q = tensor(2 * kHead, kHidden);
-    a.k = tensor(kHead, kHidden);
-    a.v = tensor(kHead, kHidden);
-    a.o = tensor(kHidden, 2 * kHead);
-    a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
-    a.kv = 0;
-    states = {kv(false), kv(true), kv(false)};
-    for (size_t i = 0; i < views.size(); ++i) {
-      views[i].data = data[i].data();
-      views[i].nbytes = data[i].size() * sizeof(float);
-    }
-    for (const flyx_tensor_view& v : views) weights.push_back(flyx_weight{&v, nullptr, nullptr, FLYX_ACT_FORMAT, 0});
-    desc.hidden = kHidden;
-    desc.vocab = 16;
-    desc.n_weights = int(weights.size());
-    desc.weights = weights.data();
-    desc.n_states = int(states.size());
-    desc.states = states.data();
-    desc.n_blocks = 1;
-    desc.blocks = &block;
+    block = make_attn();
+    states = {kv_state(false), kv_state(true), kv_state(false)};
+    done();
   }
-  AttnModel(const AttnModel&) = delete;
-  AttnModel& operator=(const AttnModel&) = delete;
 };
 
 const char* mode_name(int mode) {

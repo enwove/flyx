@@ -76,9 +76,156 @@ def _add_mtp_block(w, block_idx, H, C, R, D, I, vocab, rng, include_unused_index
         add_norm(p + "ffn_gate_inp_shexp.weight", H, mean=0.0, sd=0.1)
 
 
+def _finish_gguf(w):
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
 def _write_nvfp4(w, name, arr):
     raw = nvfp4_blocks(arr.reshape(-1, arr.shape[-1])).reshape(*arr.shape[:-1], -1)
     w.add_tensor(name, raw, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+
+
+def _init_qwen4_params(params):
+    for name, v in params:
+        if v.ndim > 1:
+            v.normal_(0.0, v.shape[-1] ** -0.5)
+        elif name.endswith("norm.weight") and ".linear_attn." not in name:
+            v.normal_(0.0, 0.13)
+        v.copy_(v.bfloat16().float())
+
+
+def _qwen4_vocab():
+    tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
+    tokens += QWEN4_MARKERS + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
+    return tokens, tokens.index("<|image_pad|>"), tokens.index("<|vision_start|>"), len(tokens) - 1
+
+
+def _make_tokenizer_writer(tokens, first_special, eos, pre="qwen35"):
+    def tokenizer(w):
+        w.add_string("tokenizer.ggml.model", "gpt2")
+        w.add_string("tokenizer.ggml.pre", pre)
+        w.add_array("tokenizer.ggml.tokens", tokens)
+        w.add_array("tokenizer.ggml.token_type", [1] * first_special + [3] * (len(tokens) - first_special))
+        w.add_array("tokenizer.ggml.merges", ["a a"])
+        w.add_uint32("tokenizer.ggml.eos_token_id", eos - 1)
+        w.add_uint32("tokenizer.ggml.bos_token_id", eos)
+
+    return tokenizer
+
+
+def _add_hc_tensors(tensor, prefix, block):
+    tensor(prefix + "norm.weight", 1 + block.hc_norm.weight)
+    tensor(prefix + "down.weight", block.input_mix_weight_down.weight)
+    tensor(prefix + "up.weight", block.input_mix_weight_up.weight)
+    if block.block_inject_weight is not None:
+        tensor(prefix + "inject.weight", block.block_inject_weight.weight)
+
+
+def _add_shared_expert_tensors(tensor, p, f, shared_gate_2d=False):
+    for key in ("gate", "up", "down"):
+        tensor(p + "ffn_" + key + "_shexp.weight", getattr(f.shared_expert, key + "_proj").weight)
+    tensor(p + "ffn_gate_inp_shexp.weight",
+           f.shared_expert_gate.weight if shared_gate_2d else f.shared_expert_gate.weight.flatten())
+
+
+def _add_moe_f32_tensors(tensor, p, f, shared_gate_2d=False):
+    tensor(p + "ffn_gate_inp.weight", f.gate.weight)
+    gate_w, up_w = f.experts.gate_up_proj.chunk(2, dim=1)
+    tensor(p + "ffn_gate_exps.weight", gate_w)
+    tensor(p + "ffn_up_exps.weight", up_w)
+    tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
+    _add_shared_expert_tensors(tensor, p, f, shared_gate_2d=shared_gate_2d)
+
+
+def _add_gdn_tensors(tensor, p, g, nk, nv, dk):
+    # GGUF tiles value heads across key heads, while Transformers groups them by key.
+    heads = torch.arange(nv).reshape(nk, nv // nk).T.flatten()
+    features = (heads[:, None] * dk + torch.arange(dk)).flatten()
+    qk = torch.arange(2 * nk * dk)
+    channels = torch.cat((qk, qk.numel() + features))
+    for k, v in {
+        "attn_qkv.weight": g.in_proj_qkv.weight[channels],
+        "attn_gate.weight": g.in_proj_z.weight[features],
+        "ssm_beta.weight": g.in_proj_b.weight[heads],
+        "ssm_alpha.weight": g.in_proj_a.weight[heads],
+        "ssm_out.weight": g.out_proj.weight[:, features],
+        "ssm_conv1d.weight": g.conv1d.weight[channels, 0],
+        "ssm_a": -g.A_log[heads].exp(),
+        "ssm_norm.weight": g.norm.weight,
+        "ssm_dt.bias": g.dt_bias[heads],
+    }.items():
+        tensor(p + k, v)
+
+
+def _add_self_attn_tensors(tensor, p, a, idx_heads, idx_dim, qsa=True, interleave_idx_norm=False):
+    for k in ("q", "k", "v", "o"):
+        tensor(p + "attn_" + ("output" if k == "o" else k) + ".weight", getattr(a, k + "_proj").weight)
+    if qsa and interleave_idx_norm:
+        for k in ("q", "k"):
+            tensor(p + "attn_" + k + "_norm.weight", 1 + getattr(a, k + "_norm").weight)
+            tensor(p + "indexer." + k + "_norm.weight", 1 + getattr(a.indexer, k + "_layernorm").weight)
+    else:
+        for k in ("q", "k"):
+            tensor(p + "attn_" + k + "_norm.weight", 1 + getattr(a, k + "_norm").weight)
+        if qsa:
+            for k in ("q", "k"):
+                tensor(p + "indexer." + k + "_norm.weight", 1 + getattr(a.indexer, k + "_layernorm").weight)
+    if qsa:
+        q, k = a.indexer.index_qk_proj.weight.split([idx_heads * idx_dim, idx_dim])
+        tensor(p + "indexer.q_proj.weight", q)
+        tensor(p + "indexer.k_proj.weight", k)
+
+
+def _add_ple_layer(add_u32, add_arr, tensor, p, i, b, heads_per_ngram, eos, img_tok, iq4_writer=None):
+    e = b.ple_embedding
+    for key, v in {
+        "ngram_size": 3,
+        "heads_per_ngram": heads_per_ngram,
+        "conv_kernel": 4,
+        "eos_token_id": eos,
+        "image_token_id": img_tok,
+    }.items():
+        add_u32("ple." + key, v)
+    table = e.ngram_embedding.weight
+    add_u32("embedding_length_per_layer_input", table.shape[1])
+    add_arr("ple.layers", [i])
+    for k, v in {
+        "layer_multipliers": e.layer_multipliers,
+        "head_vocab_sizes": e.ngram_heads_vocab_sizes,
+        "head_offsets": e.ngram_heads_offsets,
+    }.items():
+        add_arr("ple." + k, v.tolist())
+    if iq4_writer is not None:
+        # Five IQ4_NL blocks per row; every block exercises both halves of the codebook.
+        rows, width = table.shape
+        blocks = np.empty((rows * (width // 32), 18), dtype=np.uint8)
+        index = np.arange(len(blocks))
+        scales = ((1 + index % 7) / 8192).astype("<f2")
+        blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
+        lo = (index[:, None] + np.arange(16)) % 16
+        blocks[:, 2:] = lo | ((15 - lo) << 4)
+        raw = blocks.reshape(rows, -1)
+        dtype = gguf.GGMLQuantizationType.IQ4_NL
+        iq4_writer.add_tensor("per_layer_token_embd.weight", raw, raw_dtype=dtype)
+        with torch.no_grad():
+            table.copy_(torch.from_numpy(gguf.quants.dequantize(raw, dtype)))
+    else:
+        tensor("per_layer_token_embd.weight", table)
+    for k in ("key", "value"):
+        tensor(p + "ple_" + k + ".weight", getattr(b, k + "_proj").weight)
+    for k in ("key", "query", "conv"):
+        tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
+    tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
+
+
+def _write_golden(out, stem, prompt, logits, reference, tokens=None):
+    golden = {"prompt": prompt, "logits": logits.tolist(), "reference64": reference.tolist()}
+    if tokens is not None:
+        golden["markers"] = {m: tokens.index(m) for m in QWEN4_MARKERS}
+    (out / (stem + ".json")).write_text(json.dumps(golden), encoding="utf-8")
 
 
 def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=False, nvfp4=False, official_moe=False):
@@ -146,12 +293,7 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
     cfg._attn_implementation = "eager"
     model = Qwen4ExpForCausalLM(cfg).cpu().eval()
     with torch.no_grad():
-        for name, v in model.named_parameters():
-            if v.ndim > 1:
-                v.normal_(0.0, v.shape[-1] ** -0.5)
-            elif name.endswith("norm.weight") and ".linear_attn." not in name:
-                v.normal_(0.0, 0.13)
-            v.copy_(v.bfloat16().float())
+        _init_qwen4_params(model.named_parameters())
         # ReLU makes exact zero-score ties common for two random query heads. Opposite
         # heads give distinct absolute scores for the cross-platform Transformers oracle.
         # The dedicated selection test exercises the engine's chronological tie policy.
@@ -167,13 +309,7 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
         stem = "qwen4exp_mmq" if mmq else "qwen4exp_mixed" if mixed else "qwen4exp_parent" if ple else "qwen4exp_coder"
     w = gguf.GGUFWriter(out / (stem + ".gguf"), "qwen4exp")
     w.add_quantization_version(2)
-    w.add_string("tokenizer.ggml.model", "gpt2")
-    w.add_string("tokenizer.ggml.pre", "qwen35")
-    w.add_array("tokenizer.ggml.tokens", tokens)
-    w.add_array("tokenizer.ggml.token_type", [1] * (len(tokens) - 5) + [3, 3, 3, 3, 3])
-    w.add_array("tokenizer.ggml.merges", ["a a"])
-    w.add_uint32("tokenizer.ggml.eos_token_id", eos - 1)
-    w.add_uint32("tokenizer.ggml.bos_token_id", eos)
+    _make_tokenizer_writer(tokens, len(tokens) - 5, eos)(w)
 
     def integer(k, v):
         w.add_uint32("qwen4exp." + k, v)
@@ -240,37 +376,23 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
         with torch.no_grad():
             value.copy_(torch.from_numpy(np.where(codes & 0x80, -mag, mag) * per))
 
-    def hc(prefix, block):
-        tensor(prefix + "norm.weight", 1 + block.hc_norm.weight)
-        tensor(prefix + "down.weight", block.input_mix_weight_down.weight)
-        tensor(prefix + "up.weight", block.input_mix_weight_up.weight)
-        if block.block_inject_weight is not None:
-            tensor(prefix + "inject.weight", block.block_inject_weight.weight)
-
     tensor("token_embd.weight", model.model.embed_tokens.weight)
     tensor("output.weight", model.lm_head.weight)
-    hc("output_hc_", model.model.hyper_connection_mixer)
+    _add_hc_tensors(tensor, "output_hc_", model.model.hyper_connection_mixer)
     for i, layer in enumerate(model.model.layers):
         p = f"blk.{i}."
-        hc(p + "hc_attn_", layer.attn_hyper_connection)
-        hc(p + "hc_ffn_", layer.mlp_hyper_connection)
+        _add_hc_tensors(tensor, p + "hc_attn_", layer.attn_hyper_connection)
+        _add_hc_tensors(tensor, p + "hc_ffn_", layer.mlp_hyper_connection)
         f = layer.mlp
         tensor(p + "ffn_gate_inp.weight", f.gate.weight)
         gate, up = f.experts.gate_up_proj.chunk(2, dim=1)
-        if official_moe:
+        if official_moe or (wide and nvfp4 and i == 0):
             for name, val in (("ffn_gate_exps.weight", gate), ("ffn_up_exps.weight", up)):
-                _write_nvfp4(w, p + name, val.detach().contiguous().numpy())
+                _write_nvfp4(w, p + name, val.detach().float().contiguous().numpy())
         elif wide and nvfp4:
-            if i == 0:
-                nv4 = gguf.GGMLQuantizationType.NVFP4
-                for name, val in (("ffn_gate_exps.weight", gate), ("ffn_up_exps.weight", up)):
-                    arr = val.detach().float().contiguous().numpy()
-                    raw = nvfp4_blocks(arr.reshape(-1, arr.shape[-1])).reshape(arr.shape[0], arr.shape[1], -1)
-                    w.add_tensor(p + name, raw, raw_dtype=nv4)
-            else:
-                q8 = gguf.GGMLQuantizationType.Q8_0
-                quantized(p + "ffn_gate_exps.weight", gate, q8)
-                quantized(p + "ffn_up_exps.weight", up, q8)
+            q8 = gguf.GGMLQuantizationType.Q8_0
+            quantized(p + "ffn_gate_exps.weight", gate, q8)
+            quantized(p + "ffn_up_exps.weight", up, q8)
         elif wide:
             q8, q4 = gguf.GGMLQuantizationType.Q8_0, gguf.GGMLQuantizationType.Q4_0
             quantized(p + "ffn_gate_exps.weight", gate, q8)
@@ -291,95 +413,22 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
             # a scale applied before the bf16 rounding of the values or after it then gives other products.
             E = f.experts.down_proj.shape[0]
             fp8(p + "ffn_down_exps", f.experts.down_proj, [0.0137 * (1 + 0.11 * e) for e in range(E)])
-        elif official_moe:
-            _write_nvfp4(w, p + "ffn_down_exps.weight", f.experts.down_proj.detach().contiguous().numpy())
-        elif wide and nvfp4 and i == 0:
-            arr = f.experts.down_proj.detach().float().contiguous().numpy()
-            raw = nvfp4_blocks(arr.reshape(-1, arr.shape[-1])).reshape(arr.shape[0], arr.shape[1], -1)
-            w.add_tensor(p + "ffn_down_exps.weight", raw, raw_dtype=gguf.GGMLQuantizationType.NVFP4)
+        elif official_moe or (wide and nvfp4 and i == 0):
+            _write_nvfp4(w, p + "ffn_down_exps.weight", f.experts.down_proj.detach().float().contiguous().numpy())
         elif wide:
             quantized(p + "ffn_down_exps.weight", f.experts.down_proj, gguf.GGMLQuantizationType.Q8_0)
         else:
             tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
-        for key in ("gate", "up", "down"):
-            tensor(p + "ffn_" + key + "_shexp.weight", getattr(f.shared_expert, key + "_proj").weight)
-        tensor(p + "ffn_gate_inp_shexp.weight", f.shared_expert_gate.weight.flatten())
+        _add_shared_expert_tensors(tensor, p, f)
         if i == 0:
-            g = layer.linear_attn
-            # GGUF tiles value heads across key heads, while Transformers groups them by key.
-            heads = torch.arange(nv).reshape(nk, nv // nk).T.flatten()
-            features = (heads[:, None] * D + torch.arange(D)).flatten()
-            qk = torch.arange(2 * nk * D)
-            channels = torch.cat((qk, qk.numel() + features))
-            for k, v in {
-                "attn_qkv.weight": g.in_proj_qkv.weight[channels],
-                "attn_gate.weight": g.in_proj_z.weight[features],
-                "ssm_beta.weight": g.in_proj_b.weight[heads],
-                "ssm_alpha.weight": g.in_proj_a.weight[heads],
-                "ssm_out.weight": g.out_proj.weight[:, features],
-                "ssm_conv1d.weight": g.conv1d.weight[channels, 0],
-                "ssm_a": -g.A_log[heads].exp(),
-                "ssm_norm.weight": g.norm.weight,
-                "ssm_dt.bias": g.dt_bias[heads],
-            }.items():
-                tensor(p + k, v)
+            _add_gdn_tensors(tensor, p, layer.linear_attn, nk, nv, D)
         else:
-            a = layer.self_attn
-            for k in ("q", "k", "v", "o"):
-                tensor(p + "attn_" + ("output" if k == "o" else k) + ".weight", getattr(a, k + "_proj").weight)
-            for k in ("q", "k"):
-                tensor(p + "attn_" + k + "_norm.weight", 1 + getattr(a, k + "_norm").weight)
-                tensor(p + "indexer." + k + "_norm.weight", 1 + getattr(a.indexer, k + "_layernorm").weight)
-            q, k = a.indexer.index_qk_proj.weight.split([2 * D, D])
-            tensor(p + "indexer.q_proj.weight", q)
-            tensor(p + "indexer.k_proj.weight", k)
+            _add_self_attn_tensors(tensor, p, layer.self_attn, 2, D, qsa=True, interleave_idx_norm=True)
         if layer.ple is not None:
-            b = layer.ple
-            e = b.ple_embedding
-            for key, v in {
-                "ngram_size": 3,
-                "heads_per_ngram": 2,
-                "conv_kernel": 4,
-                "eos_token_id": eos,
-                "image_token_id": img_tok,
-            }.items():
-                integer("ple." + key, v)
-            table = e.ngram_embedding.weight
-            integer("embedding_length_per_layer_input", table.shape[1])
-            array("ple.layers", [i])
-            for k, v in {
-                "layer_multipliers": e.layer_multipliers,
-                "head_vocab_sizes": e.ngram_heads_vocab_sizes,
-                "head_offsets": e.ngram_heads_offsets,
-            }.items():
-                array("ple." + k, v.tolist())
-            if mixed:
-                # Five IQ4_NL blocks per row; every block exercises both halves of the codebook.
-                rows, width = table.shape
-                blocks = np.empty((rows * (width // 32), 18), dtype=np.uint8)
-                index = np.arange(len(blocks))
-                scales = ((1 + index % 7) / 8192).astype("<f2")
-                blocks[:, :2] = scales.view(np.uint8).reshape(-1, 2)
-                lo = (index[:, None] + np.arange(16)) % 16
-                blocks[:, 2:] = lo | ((15 - lo) << 4)
-                raw = blocks.reshape(rows, -1)
-                dtype = gguf.GGMLQuantizationType.IQ4_NL
-                w.add_tensor("per_layer_token_embd.weight", raw, raw_dtype=dtype)
-                with torch.no_grad():
-                    table.copy_(torch.from_numpy(gguf.quants.dequantize(raw, dtype)))
-            else:
-                tensor("per_layer_token_embd.weight", table)
-            for k in ("key", "value"):
-                tensor(p + "ple_" + k + ".weight", getattr(b, k + "_proj").weight)
-            for k in ("key", "query", "conv"):
-                tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
-            tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
+            _add_ple_layer(integer, array, tensor, p, i, layer.ple, 2, eos, img_tok, iq4_writer=w if mixed else None)
     if embedded_mtp:
         _add_mtp_block(w, 2, H, C, R, D, I, len(tokens), np.random.default_rng(7001), experts=E, nvfp4=official_moe)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    _finish_gguf(w)
     if fp8_names:
         _retype(out / (stem + ".gguf"), fp8_names, F8_E4M3)
     if embedded_mtp or wide:
@@ -394,8 +443,7 @@ def write_fixture(out, ple, mixed=False, mmq=False, embedded_mtp=False, wide=Fal
         logits = model(torch.tensor([prompt]), use_cache=False).logits[0]
     reference = reference_logits(model, prompt, (0,) if mixed else ())
     torch.testing.assert_close(reference, logits.double(), atol=2e-4, rtol=0)
-    golden = {"prompt": prompt, "logits": logits.tolist(), "reference64": reference.tolist()}
-    (out / (stem + ".json")).write_text(json.dumps(golden), encoding="utf-8")
+    _write_golden(out, stem, prompt, logits, reference)
     return len(tokens)
 
 
@@ -440,10 +488,7 @@ def _write_gguf(path, arch, keys, tensors, tokenizer=None, split=None):
         w.add_int32("split.tensors.count", split[2])
     for name, value, raw in tensors:
         w.add_tensor(name, value, raw_dtype=raw)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    _finish_gguf(w)
 
 
 def _merged(tensors, gdn_layers):
@@ -537,11 +582,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4, yar
     H, C, R, D, I, E, DI = 64, 4, 32, 64, 32, 16, 32
     nk, nv, dk = 2, 4, 32
     ple_idx = 1 if (1 + 1) % interval != 0 else 2
-    tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
-    tokens += QWEN4_MARKERS + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
-    img_tok = tokens.index("<|image_pad|>")
-    first_special = tokens.index("<|vision_start|>")
-    eos = len(tokens) - 1
+    tokens, img_tok, first_special, eos = _qwen4_vocab()
     rope_params = dict(
         rope_type="yarn" if yarn else "default",
         rope_theta=theta,
@@ -596,12 +637,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4, yar
     cfg._attn_implementation = "eager"
     model = Qwen4ExpForCausalLM(cfg).cpu().eval()
     with torch.no_grad():
-        for name, v in model.named_parameters():
-            if v.ndim > 1:
-                v.normal_(0.0, v.shape[-1] ** -0.5)
-            elif name.endswith("norm.weight") and ".linear_attn." not in name:
-                v.normal_(0.0, 0.13)
-            v.copy_(v.bfloat16().float())
+        _init_qwen4_params(model.named_parameters())
         # Opposite pairs of indexer heads: a group's score is |a| + |b|, no exact zero ties for the oracle.
         for layer in model.model.layers:
             if layer.layer_type != "linear_attention":
@@ -651,91 +687,30 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4, yar
     if gate != "sigmoid":
         keys.append(("str", "ssm.output_gate_type", gate))
 
-    def tokenizer(w):
-        w.add_string("tokenizer.ggml.model", "gpt2")
-        w.add_string("tokenizer.ggml.pre", "qwen35")
-        w.add_array("tokenizer.ggml.tokens", tokens)
-        w.add_array("tokenizer.ggml.token_type", [1] * first_special + [3] * (len(tokens) - first_special))
-        w.add_array("tokenizer.ggml.merges", ["a a"])
-        w.add_uint32("tokenizer.ggml.eos_token_id", eos - 1)
-        w.add_uint32("tokenizer.ggml.bos_token_id", eos)
+    tokenizer = _make_tokenizer_writer(tokens, first_special, eos)
 
     t = _Tensors()
 
     def tensor(name, v):
         t.add_tensor(name, v.detach().float().contiguous().numpy())
 
-    def hc(prefix, block):
-        tensor(prefix + "norm.weight", 1 + block.hc_norm.weight)
-        tensor(prefix + "down.weight", block.input_mix_weight_down.weight)
-        tensor(prefix + "up.weight", block.input_mix_weight_up.weight)
-        if block.block_inject_weight is not None:
-            tensor(prefix + "inject.weight", block.block_inject_weight.weight)
-
     tensor("token_embd.weight", model.model.embed_tokens.weight)
     tensor("output.weight", model.lm_head.weight)
-    hc("output_hc_", model.model.hyper_connection_mixer)
+    _add_hc_tensors(tensor, "output_hc_", model.model.hyper_connection_mixer)
     gdn_layers = []
     for i, layer in enumerate(model.model.layers):
         p = f"blk.{i}."
-        hc(p + "hc_attn_", layer.attn_hyper_connection)
-        hc(p + "hc_ffn_", layer.mlp_hyper_connection)
-        f = layer.mlp
-        tensor(p + "ffn_gate_inp.weight", f.gate.weight)
-        gate_w, up_w = f.experts.gate_up_proj.chunk(2, dim=1)
-        tensor(p + "ffn_gate_exps.weight", gate_w)
-        tensor(p + "ffn_up_exps.weight", up_w)
-        tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
-        for k in ("gate", "up", "down"):
-            tensor(p + "ffn_" + k + "_shexp.weight", getattr(f.shared_expert, k + "_proj").weight)
-        tensor(p + "ffn_gate_inp_shexp.weight", f.shared_expert_gate.weight.flatten())
+        _add_hc_tensors(tensor, p + "hc_attn_", layer.attn_hyper_connection)
+        _add_hc_tensors(tensor, p + "hc_ffn_", layer.mlp_hyper_connection)
+        _add_moe_f32_tensors(tensor, p, layer.mlp)
         if layer.layer_type == "linear_attention":
             gdn_layers.append(i)
-            g = layer.linear_attn
-            heads = torch.arange(nv).reshape(nk, nv // nk).T.flatten()
-            features = (heads[:, None] * dk + torch.arange(dk)).flatten()
-            qk = torch.arange(2 * nk * dk)
-            channels = torch.cat((qk, qk.numel() + features))
-            for k, v in {
-                "attn_qkv.weight": g.in_proj_qkv.weight[channels],
-                "attn_gate.weight": g.in_proj_z.weight[features],
-                "ssm_beta.weight": g.in_proj_b.weight[heads],
-                "ssm_alpha.weight": g.in_proj_a.weight[heads],
-                "ssm_out.weight": g.out_proj.weight[:, features],
-                "ssm_conv1d.weight": g.conv1d.weight[channels, 0],
-                "ssm_a": -g.A_log[heads].exp(),
-                "ssm_norm.weight": g.norm.weight,
-                "ssm_dt.bias": g.dt_bias[heads],
-            }.items():
-                tensor(p + k, v)
+            _add_gdn_tensors(tensor, p, layer.linear_attn, nk, nv, dk)
         else:
-            a = layer.self_attn
-            for k in ("q", "k", "v", "o"):
-                tensor(p + "attn_" + ("output" if k == "o" else k) + ".weight", getattr(a, k + "_proj").weight)
-            for k in ("q", "k"):
-                tensor(p + "attn_" + k + "_norm.weight", 1 + getattr(a, k + "_norm").weight)
-                tensor(p + "indexer." + k + "_norm.weight", 1 + getattr(a.indexer, k + "_layernorm").weight)
-            q, k = a.indexer.index_qk_proj.weight.split([4 * DI, DI])
-            tensor(p + "indexer.q_proj.weight", q)
-            tensor(p + "indexer.k_proj.weight", k)
+            _add_self_attn_tensors(tensor, p, layer.self_attn, 4, DI, qsa=True, interleave_idx_norm=True)
         if layer.ple is not None:
-            b = layer.ple
-            e = b.ple_embedding
-            for key, v in {"ngram_size": 3, "heads_per_ngram": 8, "conv_kernel": 4, "eos_token_id": eos,
-                           "image_token_id": img_tok}.items():
-                keys.append(("u32", "ple." + key, v))
-            table = e.ngram_embedding.weight
-            keys.append(("u32", "embedding_length_per_layer_input", table.shape[1]))
-            keys.append(("arr", "ple.layers", [i]))
-            for k, v in {"layer_multipliers": e.layer_multipliers, "head_vocab_sizes": e.ngram_heads_vocab_sizes,
-                         "head_offsets": e.ngram_heads_offsets}.items():
-                keys.append(("arr", "ple." + k, v.tolist()))
-            tensor("per_layer_token_embd.weight", table)
-            for k in ("key", "value"):
-                tensor(p + "ple_" + k + ".weight", getattr(b, k + "_proj").weight)
-            for k in ("key", "query", "conv"):
-                tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
-            tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
+            _add_ple_layer(lambda k, v: keys.append(("u32", k, v)), lambda k, v: keys.append(("arr", k, v)),
+                           tensor, p, i, layer.ple, 8, eos, img_tok)
     assert gdn_layers == [i for i in range(4) if (i + 1) % interval != 0] and keys and model.model.layers[ple_idx].ple is not None
     _add_mtp_block(t, 4, H, C, R, D, I, len(tokens), np.random.default_rng(7401), heads=16, kv_heads=2, experts=E,
                    index_heads=4)
@@ -763,9 +738,7 @@ def write_qwen4(out, gate="sigmoid", stem="qwen4_moe", budget=8, interval=4, yar
         logits = model(torch.tensor([prompt]), use_cache=False).logits[0]
     reference = reference_logits(model, prompt)
     torch.testing.assert_close(reference, logits.double(), atol=2e-4, rtol=0)
-    golden = {"prompt": prompt, "logits": logits.tolist(), "reference64": reference.tolist(),
-              "markers": {m: tokens.index(m) for m in QWEN4_MARKERS}}
-    (out / (stem + ".json")).write_text(json.dumps(golden), encoding="utf-8")
+    _write_golden(out, stem, prompt, logits, reference, tokens)
 
 
 def _add_dense_ffn(t, p, H, I, rng):
@@ -819,11 +792,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     layers = len(layer_types) if layer_types is not None else 4
     interval = 4 if gdn else 1
     ple_idx = 0 if (layer_types is not None and layer_types[1] != "linear_attention") else 1
-    tokens = sorted(ByteLevel.alphabet()) + ["aa", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
-    tokens += QWEN4_MARKERS + ["<|im_start|>", "<|im_end|>", "<|endoftext|>"]
-    img_tok = tokens.index("<|image_pad|>")
-    first_special = tokens.index("<|vision_start|>")
-    eos = len(tokens) - 1
+    tokens, img_tok, first_special, eos = _qwen4_vocab()
     cfg_kwargs = dict(
         vocab_size=len(tokens),
         hidden_size=H,
@@ -884,12 +853,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
         params = list(model.named_parameters())
         params += [(f"plain.{i}.norm.weight", n.weight) for i, pair in enumerate(norms) for n in pair]
         params += [("plain.final.norm.weight", final.weight)]
-        for name, v in params:
-            if v.ndim > 1:
-                v.normal_(0.0, v.shape[-1] ** -0.5)
-            elif name.endswith("norm.weight") and ".linear_attn." not in name:
-                v.normal_(0.0, 0.13)
-            v.copy_(v.bfloat16().float())
+        _init_qwen4_params(params)
         if tied:
             assert model.lm_head.weight.data_ptr() == model.model.embed_tokens.weight.data_ptr()
         attn = [i for i, layer in enumerate(model.model.layers) if layer.layer_type != "linear_attention"]
@@ -937,40 +901,26 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     keys.append(("arr", "rope.dimension_sections", [3, 3, 2, 0]))
     keys += list(extra)
 
-    def tokenizer(w):
-        w.add_string("tokenizer.ggml.model", "gpt2")
-        w.add_string("tokenizer.ggml.pre", pre)
-        w.add_array("tokenizer.ggml.tokens", tokens)
-        w.add_array("tokenizer.ggml.token_type", [1] * first_special + [3] * (len(tokens) - first_special))
-        w.add_array("tokenizer.ggml.merges", ["a a"])
-        w.add_uint32("tokenizer.ggml.eos_token_id", eos - 1)
-        w.add_uint32("tokenizer.ggml.bos_token_id", eos)
+    tokenizer = _make_tokenizer_writer(tokens, first_special, eos, pre=pre)
 
     t = _Tensors()
 
     def tensor(name, v):
         t.add_tensor(name, v.detach().float().contiguous().numpy())
 
-    def hc_tensors(prefix, block):
-        tensor(prefix + "norm.weight", 1 + block.hc_norm.weight)
-        tensor(prefix + "down.weight", block.input_mix_weight_down.weight)
-        tensor(prefix + "up.weight", block.input_mix_weight_up.weight)
-        if block.block_inject_weight is not None:
-            tensor(prefix + "inject.weight", block.block_inject_weight.weight)
-
     tensor("token_embd.weight", model.model.embed_tokens.weight)
     if not tied:
         tensor("output.weight", model.lm_head.weight)
     if hc:
-        hc_tensors("output_hc_", model.model.hyper_connection_mixer)
+        _add_hc_tensors(tensor, "output_hc_", model.model.hyper_connection_mixer)
     else:
         tensor("output_norm.weight", 1 + final.weight)
     gdn_layers = []
     for i, layer in enumerate(model.model.layers):
         p = f"blk.{i}."
         if hc:
-            hc_tensors(p + "hc_attn_", layer.attn_hyper_connection)
-            hc_tensors(p + "hc_ffn_", layer.mlp_hyper_connection)
+            _add_hc_tensors(tensor, p + "hc_attn_", layer.attn_hyper_connection)
+            _add_hc_tensors(tensor, p + "hc_ffn_", layer.mlp_hyper_connection)
         else:
             tensor(p + "attn_norm.weight", 1 + norms[i][0].weight)
             tensor(p + "post_attention_norm.weight", 1 + norms[i][1].weight)
@@ -979,64 +929,15 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
             for k in ("gate", "up", "down"):
                 tensor(p + "ffn_" + k + ".weight", getattr(f, k + "_proj").weight)
         else:
-            tensor(p + "ffn_gate_inp.weight", f.gate.weight)
-            gate_w, up_w = f.experts.gate_up_proj.chunk(2, dim=1)
-            tensor(p + "ffn_gate_exps.weight", gate_w)
-            tensor(p + "ffn_up_exps.weight", up_w)
-            tensor(p + "ffn_down_exps.weight", f.experts.down_proj)
-            for k in ("gate", "up", "down"):
-                tensor(p + "ffn_" + k + "_shexp.weight", getattr(f.shared_expert, k + "_proj").weight)
-            tensor(p + "ffn_gate_inp_shexp.weight",
-                   f.shared_expert_gate.weight if shared_gate_2d else f.shared_expert_gate.weight.flatten())
+            _add_moe_f32_tensors(tensor, p, f, shared_gate_2d=shared_gate_2d)
         if layer.layer_type == "linear_attention":
             gdn_layers.append(i)
-            g = layer.linear_attn
-            heads = torch.arange(nv).reshape(nk, nv // nk).T.flatten()
-            features = (heads[:, None] * dk + torch.arange(dk)).flatten()
-            qk = torch.arange(2 * nk * dk)
-            channels = torch.cat((qk, qk.numel() + features))
-            for k, v in {
-                "attn_qkv.weight": g.in_proj_qkv.weight[channels],
-                "attn_gate.weight": g.in_proj_z.weight[features],
-                "ssm_beta.weight": g.in_proj_b.weight[heads],
-                "ssm_alpha.weight": g.in_proj_a.weight[heads],
-                "ssm_out.weight": g.out_proj.weight[:, features],
-                "ssm_conv1d.weight": g.conv1d.weight[channels, 0],
-                "ssm_a": -g.A_log[heads].exp(),
-                "ssm_norm.weight": g.norm.weight,
-                "ssm_dt.bias": g.dt_bias[heads],
-            }.items():
-                tensor(p + k, v)
+            _add_gdn_tensors(tensor, p, layer.linear_attn, nk, nv, dk)
         else:
-            a = layer.self_attn
-            for k in ("q", "k", "v", "o"):
-                tensor(p + "attn_" + ("output" if k == "o" else k) + ".weight", getattr(a, k + "_proj").weight)
-            for k in ("q", "k"):
-                tensor(p + "attn_" + k + "_norm.weight", 1 + getattr(a, k + "_norm").weight)
-            if qsa:
-                for k in ("q", "k"):
-                    tensor(p + "indexer." + k + "_norm.weight", 1 + getattr(a.indexer, k + "_layernorm").weight)
-                q, k = a.indexer.index_qk_proj.weight.split([idx_heads * DI, DI])
-                tensor(p + "indexer.q_proj.weight", q)
-                tensor(p + "indexer.k_proj.weight", k)
+            _add_self_attn_tensors(tensor, p, layer.self_attn, idx_heads, DI, qsa=qsa)
         if layer.ple is not None:
-            b = layer.ple
-            e = b.ple_embedding
-            for key, v in {"ngram_size": 3, "heads_per_ngram": 8, "conv_kernel": 4, "eos_token_id": eos,
-                           "image_token_id": img_tok}.items():
-                keys.append(("u32", "ple." + key, v))
-            table = e.ngram_embedding.weight
-            keys.append(("u32", "embedding_length_per_layer_input", table.shape[1]))
-            keys.append(("arr", "ple.layers", [i]))
-            for k, v in {"layer_multipliers": e.layer_multipliers, "head_vocab_sizes": e.ngram_heads_vocab_sizes,
-                         "head_offsets": e.ngram_heads_offsets}.items():
-                keys.append(("arr", "ple." + k, v.tolist()))
-            tensor("per_layer_token_embd.weight", table)
-            for k in ("key", "value"):
-                tensor(p + "ple_" + k + ".weight", getattr(b, k + "_proj").weight)
-            for k in ("key", "query", "conv"):
-                tensor(p + "ple_norm_" + k + ".weight", 1 + getattr(b, "norm_" + k).weight)
-            tensor(p + "ple_conv1d.weight", b.conv1d.weight[:, 0])
+            _add_ple_layer(lambda k, v: keys.append(("u32", k, v)), lambda k, v: keys.append(("arr", k, v)),
+                           tensor, p, i, layer.ple, 8, eos, img_tok)
     assert (model.model.layers[ple_idx].ple is not None) == ple
     if mtp:
         p = f"blk.{layers}."
@@ -1080,9 +981,7 @@ def write_qwen4_size(out, stem, arch, *, dense=0, tied=False, experts=16, hc=Tru
     else:
         reference = plain_logits(model, prompt, norms, final)
         logits = reference.float()
-    golden = {"prompt": prompt, "logits": logits.tolist(), "reference64": reference.tolist(),
-              "markers": {m: tokens.index(m) for m in QWEN4_MARKERS}}
-    (out / (stem + ".json")).write_text(json.dumps(golden), encoding="utf-8")
+    _write_golden(out, stem, prompt, logits, reference, tokens)
     return keys, merged, tokenizer
 
 
@@ -1198,10 +1097,7 @@ def write_mmproj(out, proj_dim=64, stem="qwen4exp_mmproj"):
     mat("mm.2.weight", (proj_dim, merged), merged ** -0.5)
     vec("mm.2.bias", proj_dim)
 
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    _finish_gguf(w)
 
 
 def write_mtp_companion(out, vocab, shared, stem, block_count=3, seed=7201):
@@ -1240,10 +1136,7 @@ def write_mtp_companion(out, vocab, shared, stem, block_count=3, seed=7201):
         w.add_tensor("token_embd.weight", (rng.standard_normal((vocab, H)) * (H ** -0.5)).astype(np.float32))
         w.add_tensor("output.weight", (rng.standard_normal((vocab, H)) * (H ** -0.5)).astype(np.float32))
     _add_mtp_block(w, block_count - 1, H, C, R, D, I, vocab, rng, include_unused_indexer=True)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    _finish_gguf(w)
 
 
 def write_dflash2_gguf(out, vocab, seed=7301):
@@ -1304,10 +1197,7 @@ def write_dflash2_gguf(out, vocab, seed=7301):
     mat("selector_predecessor.weight", (vocab, rank), 0.1)
     mat("selector_successor.weight", (vocab, rank), 0.1)
     mat("selector_hidden.weight", (rank, H), H ** -0.5)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    _finish_gguf(w)
 
 
 def write_dspark_gguf(out, vocab, seed=7401):
@@ -1366,10 +1256,7 @@ def write_dspark_gguf(out, vocab, seed=7401):
     vec("markov_w2.bias", (vocab,), mean=0.0, sd=0.1)
     mat("joint_proj.weight", (3 * rank, 2 * H + 2 * rank), 0.05)
     vec("joint_proj.bias", (3 * rank,), mean=0.0, sd=0.1)
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    _finish_gguf(w)
 
 
 def write_hf_drafters(out, vocab):
@@ -1378,9 +1265,30 @@ def write_hf_drafters(out, vocab):
     H, I, nh, nkv, hd = 64, 128, 2, 1, 32
     layers, block = 2, 8
 
+    def add_qwen3_layer(W, j, r, norm_sd=0.2):
+        p = f"layers.{j}."
+        W.update({
+            p + "input_layernorm.weight": 1 + norm_sd * r(H),
+            p + "post_attention_layernorm.weight": 1 + norm_sd * r(H),
+            p + "self_attn.q_proj.weight": r(nh * hd, H, scale=H ** -0.5),
+            p + "self_attn.k_proj.weight": r(nkv * hd, H, scale=H ** -0.5),
+            p + "self_attn.v_proj.weight": r(nkv * hd, H, scale=H ** -0.5),
+            p + "self_attn.o_proj.weight": r(H, nh * hd, scale=(nh * hd) ** -0.5),
+            p + "self_attn.q_norm.weight": 1 + norm_sd * r(hd),
+            p + "self_attn.k_norm.weight": 1 + norm_sd * r(hd),
+            p + "mlp.gate_proj.weight": r(I, H, scale=H ** -0.5),
+            p + "mlp.up_proj.weight": r(I, H, scale=H ** -0.5),
+            p + "mlp.down_proj.weight": r(H, I, scale=I ** -0.5),
+        })
+
+    def save_hf(name, W, cfg):
+        d = out / name
+        d.mkdir(parents=True, exist_ok=True)
+        save_file({k: (v if v.dtype == torch.int64 else v.to(torch.bfloat16)).contiguous() for k, v in W.items()},
+                  str(d / "model.safetensors"))
+        (d / "config.json").write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+
     # 1. DFlash2 HF directory (z-lab / incoai dflash_config layout)
-    d2_dir = out / "qwen4exp_dflash2_hf"
-    d2_dir.mkdir(parents=True, exist_ok=True)
     gen = torch.Generator().manual_seed(7501)
     r = lambda *s, scale=1.0: torch.randn(*s, generator=gen) * scale  # noqa: E731
     taps = [0, 1]
@@ -1395,27 +1303,14 @@ def write_hf_drafters(out, vocab):
         "candidate_selector.hidden_projection.weight": r(rank, H, scale=H ** -0.5),
     }
     for j in range(layers):
+        add_qwen3_layer(W, j, r)
         p = f"layers.{j}."
-        W.update({
-            p + "input_layernorm.weight": 1 + 0.2 * r(H),
-            p + "post_attention_layernorm.weight": 1 + 0.2 * r(H),
-            p + "self_attn.q_proj.weight": r(nh * hd, H, scale=H ** -0.5),
-            p + "self_attn.k_proj.weight": r(nkv * hd, H, scale=H ** -0.5),
-            p + "self_attn.v_proj.weight": r(nkv * hd, H, scale=H ** -0.5),
-            p + "self_attn.o_proj.weight": r(H, nh * hd, scale=(nh * hd) ** -0.5),
-            p + "self_attn.q_norm.weight": 1 + 0.2 * r(hd),
-            p + "self_attn.k_norm.weight": 1 + 0.2 * r(hd),
-            p + "mlp.gate_proj.weight": r(I, H, scale=H ** -0.5),
-            p + "mlp.up_proj.weight": r(I, H, scale=H ** -0.5),
-            p + "mlp.down_proj.weight": r(H, I, scale=I ** -0.5),
-        })
         for c in ("attention_conv", "mlp_conv"):
             base = 0.3 * r(2, ktaps, H)
             base[:, 0] += 1.0
             W[p + c + ".base_kernel"] = base
             W[p + c + ".kernel_projection.weight"] = r(2 * ktaps * G, H, scale=0.3 * (H ** -0.5))
-    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in W.items()}, str(d2_dir / "model.safetensors"))
-    (d2_dir / "config.json").write_text(json.dumps({
+    save_hf("qwen4exp_dflash2_hf", W, {
         "architectures": ["DFlash2DraftModel"],
         "model_type": "qwen3",
         "is_causal": False,
@@ -1439,11 +1334,9 @@ def write_hf_drafters(out, vocab):
             "selector_top_k": topk,
             "target_layer_ids": taps,
         },
-    }, indent=1), encoding="utf-8")
+    })
 
     # 2. DSpine HF directory
-    ds_dir = out / "qwen4exp_dspine_hf"
-    ds_dir.mkdir(parents=True, exist_ok=True)
     gen = torch.Generator().manual_seed(7601)
     code, s_rank, s_topk = 32, 16, 16
     one = lambda: torch.ones((), dtype=torch.int64)  # noqa: E731
@@ -1469,25 +1362,8 @@ def write_hf_drafters(out, vocab):
         b + "terminal_disabled_version": one(),
     })
     for j in range(layers):
-        p = f"layers.{j}."
-        W.update({
-            p + "input_layernorm.weight": 1 + 0.2 * r(H),
-            p + "post_attention_layernorm.weight": 1 + 0.2 * r(H),
-            p + "self_attn.q_proj.weight": r(nh * hd, H, scale=H ** -0.5),
-            p + "self_attn.k_proj.weight": r(nkv * hd, H, scale=H ** -0.5),
-            p + "self_attn.v_proj.weight": r(nkv * hd, H, scale=H ** -0.5),
-            p + "self_attn.o_proj.weight": r(H, nh * hd, scale=(nh * hd) ** -0.5),
-            p + "self_attn.q_norm.weight": 1 + 0.2 * r(hd),
-            p + "self_attn.k_norm.weight": 1 + 0.2 * r(hd),
-            p + "mlp.gate_proj.weight": r(I, H, scale=H ** -0.5),
-            p + "mlp.up_proj.weight": r(I, H, scale=H ** -0.5),
-            p + "mlp.down_proj.weight": r(H, I, scale=I ** -0.5),
-        })
-    save_file(
-        {k: (v if v.dtype == torch.int64 else v.to(torch.bfloat16)).contiguous() for k, v in W.items()},
-        str(ds_dir / "model.safetensors"),
-    )
-    (ds_dir / "config.json").write_text(json.dumps({
+        add_qwen3_layer(W, j, r)
+    save_hf("qwen4exp_dspine_hf", W, {
         "architectures": ["DSpineDraftModel"],
         "model_type": "qwen3",
         "attention_bias": False,
@@ -1529,11 +1405,9 @@ def write_hf_drafters(out, vocab):
             },
             "selected_prefix_terminal": False,
         },
-    }, indent=1), encoding="utf-8")
+    })
 
     # 3. EAGLE-4 HF directory
-    e4_dir = out / "qwen4exp_eagle4_hf"
-    e4_dir.mkdir(parents=True, exist_ok=True)
     gen = torch.Generator().manual_seed(7701)
     e4_taps = [0]
     e_rank, e_cands = 8, 16
@@ -1561,8 +1435,7 @@ def write_hf_drafters(out, vocab):
     u, sv, vt = torch.linalg.svd(W["lm_head.weight"], full_matrices=False)
     W["efficient_lm_head_down_proj.weight"] = vt[:e_rank] * sv[:e_rank, None] ** 0.5 + 0.1 * W["efficient_lm_head_down_proj.weight"]
     W["efficient_lm_head.weight"] = u[:, :e_rank] * sv[None, :e_rank] ** 0.5 + 0.1 * W["efficient_lm_head.weight"]
-    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in W.items()}, str(e4_dir / "model.safetensors"))
-    (e4_dir / "config.json").write_text(json.dumps({
+    save_hf("qwen4exp_eagle4_hf", W, {
         "architectures": ["LlamaForCausalLMEagle4"],
         "model_type": "llama",
         "attention_bias": False,
@@ -1596,11 +1469,9 @@ def write_hf_drafters(out, vocab):
         "use_sliding_window": False,
         "sliding_window": None,
         "use_cache": True,
-    }, indent=1), encoding="utf-8")
+    })
 
     # 4. DSpark HF directory (SpecForge DSparkDraftModel layout)
-    dk_dir = out / "qwen4exp_dspark_hf"
-    dk_dir.mkdir(parents=True, exist_ok=True)
     gen = torch.Generator().manual_seed(7801)
     dk_rank = 16
     W = {
@@ -1612,23 +1483,9 @@ def write_hf_drafters(out, vocab):
         "confidence_head.proj.weight": r(1, H + dk_rank, scale=0.05),
         "confidence_head.proj.bias": r(1, scale=0.05),
     }
-    for l in range(layers):
-        p = f"layers.{l}."
-        W.update({
-            p + "input_layernorm.weight": 1 + 0.1 * r(H),
-            p + "post_attention_layernorm.weight": 1 + 0.1 * r(H),
-            p + "self_attn.q_proj.weight": r(nh * hd, H, scale=H ** -0.5),
-            p + "self_attn.k_proj.weight": r(nkv * hd, H, scale=H ** -0.5),
-            p + "self_attn.v_proj.weight": r(nkv * hd, H, scale=H ** -0.5),
-            p + "self_attn.o_proj.weight": r(H, nh * hd, scale=(nh * hd) ** -0.5),
-            p + "self_attn.q_norm.weight": 1 + 0.1 * r(hd),
-            p + "self_attn.k_norm.weight": 1 + 0.1 * r(hd),
-            p + "mlp.gate_proj.weight": r(I, H, scale=H ** -0.5),
-            p + "mlp.up_proj.weight": r(I, H, scale=H ** -0.5),
-            p + "mlp.down_proj.weight": r(H, I, scale=I ** -0.5),
-        })
-    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in W.items()}, str(dk_dir / "model.safetensors"))
-    (dk_dir / "config.json").write_text(json.dumps({
+    for j in range(layers):
+        add_qwen3_layer(W, j, r, norm_sd=0.1)
+    save_hf("qwen4exp_dspark_hf", W, {
         "architectures": ["DSparkDraftModel"],
         "model_type": "qwen3",
         "attention_bias": False,
@@ -1660,7 +1517,7 @@ def write_hf_drafters(out, vocab):
             "markov_head_type": "vanilla",
             "projector_type": "dspark",
         },
-    }, indent=1), encoding="utf-8")
+    })
 
 
 if __name__ == "__main__":

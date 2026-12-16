@@ -13,55 +13,16 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "tests/backends/cpu_ref/one_block.h"
 #include "tests/common/check.h"
 
 namespace {
 
 using flyx::test::check;
-
-constexpr int kHidden = 64, kInter = 96, kHead = 32, kRank = 4;
-
-// A model of one block: its weights float32 tensors of small values.
-struct OneBlock {
-  std::vector<std::vector<float>> data;
-  std::vector<flyx_tensor_view> views;
-  std::vector<flyx_weight> weights;
-  std::vector<flyx_state> states;
-  flyx_block block{};
-  flyx_model_desc desc{};
-
-  int tensor(int64_t rows, int64_t cols = 0) {  // [rows, cols], or [rows] where cols is 0
-    data.emplace_back(size_t(rows * (cols ? cols : 1)), 0.01f);
-    flyx_tensor_view v{};
-    v.name = "w";
-    v.dtype = FLYX_DT_F32;
-    v.ndim = cols ? 2 : 1;
-    v.shape[0] = rows;
-    v.shape[1] = cols;
-    views.push_back(v);
-    return int(views.size()) - 1;
-  }
-  flyx_norm norm() { return flyx_norm{tensor(kHidden), 0, 0.0, 1e-6}; }
-  flyx_lora adapter(int in, int out) { return flyx_lora{tensor(kRank, in), tensor(out, kRank), kRank, 0.5f}; }
-  void done() {  // every tensor made: none moves now
-    for (size_t i = 0; i < views.size(); ++i) {
-      views[i].data = data[i].data();
-      views[i].nbytes = data[i].size() * sizeof(float);
-    }
-    for (const flyx_tensor_view& v : views) weights.push_back(flyx_weight{&v, nullptr, nullptr, FLYX_ACT_FORMAT, 0});
-    desc.hidden = kHidden;
-    desc.vocab = 16;
-    desc.n_weights = int(weights.size());
-    desc.weights = weights.data();
-    desc.n_states = int(states.size());
-    desc.states = states.data();
-    desc.n_blocks = 1;
-    desc.blocks = &block;
-  }
-  OneBlock() = default;
-  OneBlock(const OneBlock&) = delete;  // desc points into it
-  OneBlock& operator=(const OneBlock&) = delete;
-};
+using flyx::test::cpu_ref::kHead;
+using flyx::test::cpu_ref::kHidden;
+using flyx::test::cpu_ref::kInter;
+using flyx::test::cpu_ref::OneBlock;
 
 // act a flyx_moe_act; adapters: one on gate, up and down; the stages ABI 91 adds, each where asked.
 struct MlpModel : OneBlock {
@@ -90,33 +51,15 @@ struct MlpModel : OneBlock {
 // adapters: one on q, k, v and o; post_norm: a norm after o (Gemma's).
 struct AttnModel : OneBlock {
   AttnModel(bool adapters, bool post_norm) {
-    block.kind = FLYX_BLOCK_ATTN;
+    block = make_attn();
     flyx_attn_block& a = block.attn;
-    a.hidden = kHidden;
-    a.n_heads = 2;
-    a.n_kv = 1;
-    a.head_dim = a.rot_dim = kHead;
-    a.theta = 10000.0;
-    a.norm = norm();
-    a.q_norm = a.k_norm = flyx_norm{-1, 0, 0.0, 1e-6};
-    a.q = tensor(2 * kHead, kHidden);
-    a.k = tensor(kHead, kHidden);
-    a.v = tensor(kHead, kHidden);
-    a.o = tensor(kHidden, 2 * kHead);
-    a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
-    a.kv = 0;
     if (adapters) {
       const int in[4] = {kHidden, kHidden, kHidden, 2 * kHead}, out[4] = {2 * kHead, kHead, kHead, kHidden};
       for (int j = 0; j < 4; ++j) a.lora[j] = adapter(in[j], out[j]);
     }
     a.has_post_norm = post_norm;
     if (post_norm) a.post_norm = norm();
-    flyx_state kv{};
-    kv.kind = FLYX_STATE_KV;
-    kv.layers = 1;
-    kv.n_kv = 1;
-    kv.head_dim = kHead;
-    states.push_back(kv);
+    states.push_back(kv_state());
     done();
   }
 };
@@ -134,26 +77,11 @@ struct BesideExpertsModel : OneBlock {
   std::vector<flyx_block> blocks;
 
   flyx_block attention(bool shared) {  // shared: q only, reading the first's K/V; else v is k's projection (no v)
-    flyx_block b{};
-    b.kind = FLYX_BLOCK_ATTN;
-    flyx_attn_block& a = b.attn;
-    a.hidden = kHidden;
-    a.n_heads = 2;
-    a.n_kv = 1;
-    a.head_dim = a.rot_dim = kHead;
-    a.theta = 10000.0;
-    a.norm = norm();
-    a.q_norm = a.k_norm = flyx_norm{-1, 0, 0.0, 1e-6};
-    a.q = tensor(2 * kHead, kHidden);
-    a.k = shared ? -1 : tensor(kHead, kHidden);
-    a.v = -1;
-    a.v_from_k = !shared;
-    a.o = tensor(kHidden, 2 * kHead);
-    a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
-    a.kv = 0;
-    a.kv_shared = shared;
-    a.has_post_norm = 1;
-    a.post_norm = norm();
+    flyx_block b = make_attn(/*own_k=*/!shared, /*own_v=*/false);
+    b.attn.v_from_k = !shared;
+    b.attn.kv_shared = shared;
+    b.attn.has_post_norm = 1;
+    b.attn.post_norm = norm();
     return b;
   }
   flyx_block mlp() {  // normed after down, as the MLP beside experts and a drafter's layer have it
