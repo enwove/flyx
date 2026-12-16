@@ -293,6 +293,8 @@ struct SessionKvGeometry {
   int rows_cap = 0;
   // Rows of the session's widest round (CUDA flyx_bmodel::wide_rows).
   int wide_rows = 0;
+  // Slots the block drafter actually retains. A flat cache needs every row of each pass.
+  int draft_ring_slots = 0;
   // One entry per K/V cache the target reads, in the ABI 90 per-cache order (flyx_seq_layout's per-cache arrays).  An
   // index is a cache, never a physical layer or a visit.
   std::vector<KvHome> cache_home;

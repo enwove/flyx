@@ -1153,6 +1153,9 @@ void test_hosted_quote_is_price_not_identity() {
   SessionKvGeometry conv, zero;
   std::string err;
   CHECK(session_kv_geometry_from(size, homes, kVisits, &conv, &err));
+  SessionKvGeometry ring = conv;
+  ring.draft_ring_slots = 128;
+  CHECK(!same_kv_geometry_content(&conv, &ring) && kv_geometry_content_hash(&conv) != kv_geometry_content_hash(&ring));
   CHECK(conv.has_hosted_cache() && conv.hosted_round_row_bytes == 24000000 && conv.hosted_prompt_row_bytes == 12000000);
   size.qsa_round_bytes = size.qsa_prompt_bytes = 0;
   CHECK(session_kv_geometry_from(size, homes, kVisits, &zero, &err));

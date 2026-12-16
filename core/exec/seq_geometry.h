@@ -73,6 +73,8 @@ inline bool session_kv_geometry_from(const flyx_seq_size& size, const int32_t* h
   if (size.kv_cap <= 0) return fail("the dry build states no kv_cap (the positions a full cache holds)");
   if (size.rows_cap <= 0) return fail("the dry build states no rows_cap (the rows a prompt pass writes at once)");
   if (size.wide_rows <= 0) return fail("the dry build states no wide_rows (the rows of the widest round)");
+  if (size.draft_ring_slots < 0 || size.draft_ring_slots >= size.kv_cap)
+    return fail("draft_ring_slots must be zero or smaller than kv_cap");
   if (size.n_kv_home < 0) return fail("a negative cache count (n_kv_home " + std::to_string(size.n_kv_home) + ")");
   if (size_t(size.n_kv_home) != n_homes) {
     return fail("the dry build counts " + std::to_string(size.n_kv_home) + " target caches, " +
@@ -83,6 +85,7 @@ inline bool session_kv_geometry_from(const flyx_seq_size& size, const int32_t* h
   g.kv_cap = size.kv_cap;
   g.rows_cap = size.rows_cap;
   g.wide_rows = size.wide_rows;
+  g.draft_ring_slots = size.draft_ring_slots;
   g.cache_home.reserve(n_homes);
   for (size_t i = 0; i < n_homes; ++i) {
     interfaces::KvHome home = interfaces::KvHome::unknown;

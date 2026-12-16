@@ -365,7 +365,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   // parts', one use a step of the one embed object.  The context step's only from parts it reads.
   EmbedRead drafter_round_embed_read = EmbedRead::none, drafter_context_embed_read = EmbedRead::none;
   std::vector<int> drafter_kv;
-  std::vector<KvCache> drafter_kv_specs;
+  std::vector<uint64_t> drafter_row_bytes;
+  int64_t tap_ring_rows = 0;
   std::vector<EncodedTap> taps_spec;
   if (unfolded.drafter_node) {
     for (const auto& inp : unfolded.drafter_node->inputs) {
@@ -389,38 +390,19 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       if (w.read_by_context)
         drafter_context_embed_read = wider_embed_read(drafter_context_embed_read, w.context_embed_read);
     }
+    // A sliding block drafter computes each context row from that row's taps alone. The
+    // session tells us which rows can survive this pass. A window does not imply a ring.
+    const auto* g = unfolded.drafter_node->dims.sliding_window > 0 ? interfaces::bound_kv_geometry(req) : nullptr;
     for (const auto& st : unfolded.drafter_node->states) {
       if (!std::holds_alternative<KvCache>(st.data)) continue;
       const KvCache& dkv = std::get<KvCache>(st.data);
-      drafter_kv_specs.push_back(dkv);
-      drafter_kv.push_back(add_obj(st.name, ObjectKind::kv_exact, {OwnerKind::model, 0}, dkv.capacity_bytes(req), 1,
-                                   true, st.part));
+      const uint64_t row = dkv.row_bytes(req);
+      const uint64_t bytes = g ? uint64_t(g->draft_ring_slots ? g->draft_ring_slots : g->kv_cap) * row
+                               : dkv.capacity_bytes(req);
+      drafter_row_bytes.push_back(row);
+      drafter_kv.push_back(add_obj(st.name, ObjectKind::kv_exact, {OwnerKind::model, 0}, bytes, 1, true, st.part));
     }
-  }
-
-  // A drafter whose context keeps only a prefill pass's last ring of rows (every block a sliding-window DFlash2,
-  // drafters::paged_drafter_node's dims.sliding_window): each row's context is its own taps' (fc, hidden norm, its K
-  // and V), and the ring's later rows overwrite every earlier one's slots within the pass, so the pass's taps hold its
-  // last tap_ring_rows rows alone and its context steps read only those (the cache the same bit for bit).  The ring is
-  // the larger of the bound cache sizing's and the backend's block drafter ring (op_sizing::block_drafter_ring_slots,
-  // which CUDA's dflash_ring_slots takes), never fewer rows than the cache keeps; a cache either sizing leaves flat (a
-  // slot a position), or an unbound request, keeps every row (0).
-  int64_t tap_ring_rows = 0;
-  if (prefill && req.speculation && unfolded.drafter_node && unfolded.drafter_node->dims.sliding_window > 0 &&
-      !drafter_kv_specs.empty()) {
-    if (const interfaces::SessionKvGeometry* g = interfaces::bound_kv_geometry(req)) {
-      const int block = unfolded.drafter_node->dims.top_k;
-      for (const KvCache& dkv : drafter_kv_specs) {
-        const int64_t cache_ring = dkv.ring_slots(req);
-        const int64_t drafter_ring =
-            op_sizing::block_drafter_ring_slots(dkv.window, block, g->rows_cap, g->wide_rows, g->kv_cap);
-        if (cache_ring <= 0 || drafter_ring <= 0) {
-          tap_ring_rows = 0;
-          break;
-        }
-        tap_ring_rows = std::max({tap_ring_rows, cache_ring, drafter_ring});
-      }
-    }
+    if (prefill && g && !drafter_kv.empty()) tap_ring_rows = g->draft_ring_slots;
   }
 
   int gather = -1, ring = -1;
@@ -826,7 +808,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       for (int w : drafter_w)  // the round runs every drafter layer: it reads every part
         st.uses.push_back({w, 0, m.objects[size_t(w)].bytes, Access::read, 0, 0, 0, 0});
       for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
-        const uint64_t d_row = drafter_kv_specs[ki].row_bytes(req);
+        const uint64_t d_row = drafter_row_bytes[ki];
         const uint64_t d_bytes = m.objects[size_t(drafter_kv[ki])].bytes;
         const uint64_t d_wb = std::min<uint64_t>(u(B) * d_row, d_bytes);
         st.uses.push_back({drafter_kv[ki], 0, d_bytes, Access::read_write, d_wb, 0, 0, d_bytes - d_wb});
@@ -991,7 +973,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         }
         add_embed_read(st, drafter_context_embed_read, ctx.rows);  // an MTP context gathers its rows' tokens
         for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
-          const uint64_t d_row = drafter_kv_specs[ki].row_bytes(req);
+          const uint64_t d_row = drafter_row_bytes[ki];
           const uint64_t d_seen = std::min<uint64_t>(m.objects[size_t(drafter_kv[ki])].bytes, u(ctx.pos_end) * d_row);
           const uint64_t d_wb = std::min<uint64_t>(u(ctx.rows) * d_row, d_seen);
           st.uses.push_back({drafter_kv[ki], 0, d_seen, Access::read_write, d_wb, 0, 0, d_seen - d_wb});

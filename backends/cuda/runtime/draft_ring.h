@@ -8,7 +8,6 @@
 #include <climits>
 #include <cstdint>
 
-#include "core/interfaces/op_sizing.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::cuda {
@@ -17,10 +16,12 @@ namespace flyx::cuda {
 // writes at once (rows_cap) or the rounds a rewind reaches back across write past it (FLYX_ROUND_SLOTS rounds of a
 // block's or a wide round's rows), in whole 64s.  0 (a slot a position) with the ring off, without a window, or where
 // the ring would not be fewer slots than the cache's `cap` positions.  In 64 bits: a window may be INT_MAX.  The
-// manifest sizes a prefill pass's tail feature taps by the same count (op_sizing::block_drafter_ring_slots).
+// session reports the allocated count to the planner, which also uses it for the feature taps.
 inline int dflash_ring_slots(bool on, int64_t window, int block, int rows_cap, int wide_rows, int cap) {
-  if (!on) return 0;
-  return int(interfaces::op_sizing::block_drafter_ring_slots(window, block, rows_cap, wide_rows, cap));
+  if (!on || window <= 0 || window >= cap) return 0;
+  const int64_t rollback = int64_t(FLYX_ROUND_SLOTS) * std::max({block, FLYX_MAX_ROWS, wide_rows});
+  const int64_t ring = (window + std::max<int64_t>(rows_cap, rollback) + 63) / 64 * 64;
+  return ring < cap ? int(ring) : 0;
 }
 
 // What a ring of `slots` slots still holds for a drafter that, at position X, reads the `reach` positions before X.

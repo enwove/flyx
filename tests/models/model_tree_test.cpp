@@ -907,14 +907,8 @@ void test_window_drafter_tail_taps() {
   geometry->kv_cap = kRows + 256;
   geometry->rows_cap = 256;  // the CUDA session's: a ring of 2048 + 256
   geometry->wide_rows = FLYX_MAX_ROWS;
-  const int64_t ring = op_sizing::block_drafter_ring_slots(kWindow, kBlock, geometry->rows_cap, geometry->wide_rows,
-                                                           geometry->kv_cap);
-  KvCache probe{};
-  probe.window = kWindow;
-  ManifestRequest bound_probe;
-  bound_probe.kv_geometry = geometry;
-  check(ring == 2304 && probe.ring_slots(bound_probe) == ring,
-        "window taps: the backend's block drafter ring and the bound cache's ring agree (2048 + 256)");
+  const int64_t ring = 2304;
+  geometry->draft_ring_slots = int(ring);
   const auto request = [&](int pass_rows, int sub_rows, bool bound) {
     ManifestRequest r;
     r.phase = ManifestPhase::prefill;
@@ -1004,6 +998,18 @@ void test_window_drafter_tail_taps() {
   };
   check(untrimmed(gen(build(0), request(kRows, kSub, true))), "window taps: a drafter without a window taps every row");
   check(untrimmed(gen(windowed, request(kRows, kSub, false))), "window taps: an unbound request taps every row");
+
+  // Same model and width, with the actual context cache bound flat.
+  auto flat = std::make_shared<interfaces::SessionKvGeometry>(*geometry);
+  flat->draft_ring_slots = 0;
+  auto flat_req = request(kRows, kSub, true);
+  flat_req.kv_geometry = flat;
+  const auto linear = gen(windowed, flat_req);
+  check(untrimmed(linear), "window taps: a flat context cache keeps every row, even with a sliding window");
+  bool full_kv = false;
+  for (const auto& o : linear.objects)
+    if (o.name == "drafter K/V 0") full_kv = o.bytes == uint64_t(flat->kv_cap) * 32 * 2 * sizeof(uint16_t);
+  check(full_kv, "window taps: the flat cache is charged for all positions");
 
   // The same objects and steps but the taps' bytes and the trimmed slices' uses: decoding is untouched.
   ManifestRequest dec;

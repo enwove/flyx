@@ -3541,6 +3541,7 @@ int seq_size(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out)
   out->kv_cap = layout ? layout->max_ctx : 0;
   out->rows_cap = INT32_MAX;
   out->wide_rows = FLYX_MAX_ROWS;
+  out->draft_ring_slots = 0;
   out->paged = 0;
   out->n_kv_home = target_kv_caches(as_m(bm));
   return 0;

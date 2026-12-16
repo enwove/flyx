@@ -2694,6 +2694,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->kv_cap = s.cap;
   out->rows_cap = s.rows_cap;
   out->wide_rows = m->wide_rows;
+  out->draft_ring_slots = s.dring.slots();
   out->paged = s.binds_paged_slots() ? 1 : 0;
   out->n_kv_home = target_kv_count(m);
   if (homes) {

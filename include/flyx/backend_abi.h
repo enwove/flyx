@@ -176,7 +176,8 @@ extern "C" {
 /* ABI 127: remove 25 retired/unused flyx_backend_api callbacks (seq_bytes, trim, legacy expert residency/layout/
  * open_layout/cold-route/lent-page/migration hooks, free_pinned_ram_bytes, and retired startup probes beyond
  * startup_measure_event_overhead / startup_measure_pcie) along with their structs and legacy version/size checks. */
-#define FLYX_BACKEND_ABI_VERSION 127u
+/* ABI 128: seq_size reports the block drafter's actual context ring, including a flat cache. */
+#define FLYX_BACKEND_ABI_VERSION 128u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1923,6 +1924,8 @@ typedef struct {
   int32_t n_kv_home;
   /* ABI 116: non-manifest VMM buffers at demand_end. device still quotes full capacity. */
   uint64_t demand_device;
+  /* Slots actually allocated for a windowed block drafter, or 0 for flat storage or no such cache. */
+  int32_t draft_ring_slots;
 } flyx_seq_size;
 
 /* A sequence's round graphs (ABI 35; measurement and tests): the device bytes counted for the graphs it holds (its

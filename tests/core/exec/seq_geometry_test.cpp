@@ -157,6 +157,7 @@ void test_home_conversion() {
   size.kv_cap = 100;
   size.rows_cap = 8;
   size.wide_rows = 4;
+  size.draft_ring_slots = 48;
   size.n_kv_home = 2;
   const int32_t homes[2] = {FLYX_KV_HOME_PAGED, FLYX_KV_HOME_ARENA};
   SessionKvGeometry out;
@@ -166,10 +167,18 @@ void test_home_conversion() {
         "conversion: a home count other than n_kv_home is refused");
   check(out.kv_cap == 7, "conversion: a refused answer writes nothing");
   check(session_kv_geometry_from(size, homes, 2, &out, &err) && out.kv_cap == 100 && out.rows_cap == 8 &&
-            out.wide_rows == 4 && out.cache_home == std::vector<KvHome>{KvHome::paged, KvHome::arena},
+            out.wide_rows == 4 && out.draft_ring_slots == 48 &&
+            out.cache_home == std::vector<KvHome>{KvHome::paged, KvHome::arena},
         "conversion: capacity and homes carried as given");
   check(out.paged_kv_mode == PagedKvMode::unknown && !out.paged_kv_off(),
         "conversion: no mode asked, unknown (compatible), whatever the homes say");
+
+  for (int slots : {-1, 100, 101}) {
+    auto bad = size;
+    bad.draft_ring_slots = slots;
+    check(!session_kv_geometry_from(bad, homes, 2, &out, &err) && contains(err, "draft_ring_slots"),
+          "conversion: reject a negative or out-of-range drafter ring");
+  }
 
   // The OFF quote's mode is frozen only when asked, and an OFF answer contradicting it is refused whole.
   const int32_t arena_homes[2] = {FLYX_KV_HOME_ARENA, FLYX_KV_HOME_ARENA};

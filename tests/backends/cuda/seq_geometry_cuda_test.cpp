@@ -252,6 +252,7 @@ int main(int argc, char** argv) {
     geom->kv_cap = live.size.kv_cap;
     geom->rows_cap = live.size.rows_cap;
     geom->wide_rows = live.size.wide_rows;
+    geom->draft_ring_slots = live.size.draft_ring_slots;
     geom->paged_kv_mode = PagedKvMode::off;
     geom->cache_home.assign(size_t(targets), KvHome::arena);
     ManifestRequest mreq{};
@@ -295,8 +296,9 @@ int main(int argc, char** argv) {
     flyx_seq* s = nullptr;
     check(api->seq_new_in(m, &layout, &s) == 0 && s, "a LIVE session");
     if (s) {
-      check(live.size.kv_cap == s->cap && live.size.rows_cap == s->rows_cap && live.size.wide_rows == m->wide_rows,
-            "kv_cap, rows_cap and wide_rows are the real build's");
+      check(live.size.kv_cap == s->cap && live.size.rows_cap == s->rows_cap && live.size.wide_rows == m->wide_rows &&
+                live.size.draft_ring_slots == s->dring.slots(),
+            "the dry quote matches the live session's cache and drafter geometry");
       check(target_homes(m, s) == live.homes, "the homes are where the real build put the caches");
       api->seq_free(s);
     }
