@@ -3580,7 +3580,7 @@ int main(int argc, char** argv) {
           std::string err;
           check(s.init(&err), "seq_limits: Session::init: " + err);
           flyx_seq_limits lim{};
-          check(api->seq_limits && api->seq_limits(s.seq(), &lim) == 0, "seq_limits: the CUDA backend reports them");
+          check(api->seq_limits && api->seq_limits(s.seq(), 0, &lim) == 0, "seq_limits: the CUDA backend reports them");
           const int align = std::max(1, int(api->prefill_align(paged->bmodel())));
           std::printf("seq_limits: max_rows %d, max_snap_lag %d, align %d\n", lim.max_rows, lim.max_snap_lag, align);
           check(lim.max_rows >= paged->prefill_chunk() && lim.max_rows < 400,

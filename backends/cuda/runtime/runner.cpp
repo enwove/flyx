@@ -3167,11 +3167,12 @@ int prefill_snapshot(flyx_seq* s, int32_t pos) {
   return 0;
 }
 
-int seq_limits(flyx_seq* s, flyx_seq_limits* out) {
+int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out) {
   if (!s) return no_sequence("seq_limits");
   if (!out) return fail("seq_limits: null output");
   out->max_rows = s->max_pass_rows;
   out->max_snap_lag = s->ring_snap_cap;
+  out->checkpoint_floor = s->dring.checkpoint_floor(prompt_end);
   return 0;
 }
 

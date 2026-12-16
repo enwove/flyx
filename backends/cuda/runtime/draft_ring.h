@@ -37,6 +37,11 @@ class DraftRing {
     for (Kept& k : kept_) k = {};
   }
   int slots() const { return slots_; }
+  // Before wraparound even a short prefix still has its complete window. After it, every position
+  // below this floor needs at least one key that writing through end overwrites (see wrote()).
+  int checkpoint_floor(int end) const {
+    return !slots_ || end <= slots_ ? 0 : end - slots_ + reach_;
+  }
   // The first position the drafter at pos reads.
   int low(int pos) const { return std::max(0, pos - reach_); }
   // The drafter's window at pos (at most the sequence's position) is still in the ring.

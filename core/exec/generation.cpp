@@ -341,6 +341,14 @@ bool Generation::admit(bool wait) {
   std::sort(cuts_.begin(), cuts_.end());
   cuts_.erase(std::unique(cuts_.begin(), cuts_.end()), cuts_.end());
   if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
+  // Only aligned passes can remove a cut without changing the recurrence. A local checkpoint whose
+  // backing expires within this prompt cannot serve the next request. A shared or disk snapshot can.
+  if (align > 1 && !cuts_.empty() && !s_->disk_cache()) {
+    const int floor = prefill_limits().checkpoint_floor;
+    std::erase_if(cuts_, [&](int at) {
+      return at < floor && at != keep_ && at > req_.share_system_prefix;
+    });
+  }
   pos_ = reused;
   phase_ = Phase::kPrefill;
   return true;
@@ -401,6 +409,11 @@ bool Generation::encode_held(int from) {
   held_embeds_ = std::move(all_embeds);
   held_from_ = first;
   return true;
+}
+
+const flyx_seq_limits& Generation::prefill_limits() {
+  if (!prefill_limits_) prefill_limits_ = e_->pass_limits(*s_, n_);
+  return *prefill_limits_;
 }
 
 FreshPasses Generation::fresh_passes() const {
@@ -528,7 +541,7 @@ bool Generation::prefill(bool wait) {
       const int c = cuts_[cut_];
       const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
       const bool kept = align > 1 && (c == end / align * align || (api_->prefill_snapshot && alone));
-      if (kept && end - c <= e_->pass_limits(*s_).max_snap_lag) crossed = c;
+      if (kept && end - c <= prefill_limits().max_snap_lag) crossed = c;
       else end = c;
     }
     // Where a fresh prefill of the prompt ends in a pass longer than a round's rows, so do the passes from a state past
@@ -597,7 +610,7 @@ bool Generation::prefill(bool wait) {
       int b = nat - align;
       while (b >= pos_ && vision::inside_media_span(req_.media_spans, b)) b -= align;
       // (no further back than the session's rings keep a snapshot's window: seq_limits)
-      snap_pos = (b > 0 && b >= pos_ && end - b <= e_->pass_limits(*s_).max_snap_lag) ? b : FLYX_PREFILL_SNAP_NONE;
+      snap_pos = (b > 0 && b >= pos_ && end - b <= prefill_limits().max_snap_lag) ? b : FLYX_PREFILL_SNAP_NONE;
     }
   }
   if (align > 1 && api_->prefill_snapshot && api_->prefill_snapshot(s_->seq(), snap_pos) != 0)
@@ -1519,10 +1532,9 @@ exec::PreparedStep Generation::preview_prefill(Engine& engine, int rows, exec::P
 }
 
 exec::PreparedStep Generation::plan_remaining_prefill(int align, exec::PrefillPreview* preview) {
-  // seq_limits, read only where a pass needs them (a pass wider than the base pass, a cut the backend may keep), at
-  // most once a solve: the split keeps them for its later passes.
+  // The split uses the same session limits that filtered the checkpoints.
   const plan::PrefillPassLimitsReader read_limits = [this] {
-    const flyx_seq_limits lim = e_->pass_limits(*s_);
+    const flyx_seq_limits lim = prefill_limits();
     return plan::PrefillPassLimits{lim.max_rows, lim.max_snap_lag};
   };
   plan::WorkBatch work = unified_work_batch(std::max(1, n_ - pos_), pos_, false);

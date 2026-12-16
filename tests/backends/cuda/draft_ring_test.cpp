@@ -33,6 +33,30 @@ void slots() {
         "a window of 2^30 beside a cache of INT_MAX positions: its ring");
 }
 
+void checkpoint_floor() {
+  DraftRing r;
+  check(r.checkpoint_floor(INT_MAX) == 0, "a flat cache has no expiry floor");
+  for (int slots : {7, 64, 128}) {
+    for (int window : {1, slots / 2, slots - 1}) {
+      r.init(slots, window);
+      check(r.checkpoint_floor(slots) == 0 && r.checkpoint_floor(slots + 1) == window + 1,
+            "no checkpoint expires until the first wrap");
+      check(r.checkpoint_floor(INT_MAX) == INT_MAX - slots + window, "large prompt ends do not overflow");
+      bool exact = true;
+      for (int end = 1; end <= slots * 3; ++end) {
+        for (int cut = 1; cut <= end; ++cut) {
+          r.reset();
+          r.wrote(0, cut);
+          r.keep(0, cut);
+          r.wrote(cut, end);
+          exact &= r.kept(0) == (cut >= r.checkpoint_floor(end));
+        }
+      }
+      check(exact, "the floor predicts actual checkpoint expiry at every cut through three wraps");
+    }
+  }
+}
+
 void history() {
   // A ring of 128 slots for a window of 8 (the drafter at X reads [X - 8, X)).
   DraftRing none;
@@ -123,6 +147,7 @@ void history() {
 int main() {
   flyx::test::print_passes = true;
   slots();
+  checkpoint_floor();
   history();
   return flyx::test::finish("draft_ring_test");
 }

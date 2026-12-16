@@ -1229,7 +1229,7 @@ void snapshot_lag(const std::string& model, const std::string& backend, const st
   Session s(e.get());
   if (!init_checked(s)) return;
   flyx_seq_limits lim{};
-  const bool reported = api->seq_limits && api->seq_limits(s.seq(), &lim) == 0;
+  const bool reported = api->seq_limits && api->seq_limits(s.seq(), 0, &lim) == 0;
   check(reported && lim.max_snap_lag >= e->prefill_chunk() && lim.max_snap_lag < 512,
         "seq_limits: the MTP ring keeps a snapshot's window " + std::to_string(lim.max_snap_lag) + " rows back");
   const int n = std::min(lim.max_rows, (lim.max_snap_lag / align + 2) * align);

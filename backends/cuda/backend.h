@@ -2648,7 +2648,7 @@ int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n);
 int rewind(flyx_seq* s, int32_t pos, int32_t anchor);
 int checkpoint(flyx_seq* s, int32_t c);
 int prefill_snapshot(flyx_seq* s, int32_t pos);
-int seq_limits(flyx_seq* s, flyx_seq_limits* out);
+int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out);
 int keep_lent_pages(flyx_bmodel* m, int32_t on);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
 // A checkpoint in host memory and back (runtime/runner.cpp).

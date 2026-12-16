@@ -142,10 +142,10 @@ int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_c
   return prefill_end(pos, tokens, next_cut, s.pass_rows());
 }
 
-flyx_seq_limits Engine::pass_limits(Session& s) const {
-  flyx_seq_limits lim{INT32_MAX, INT32_MAX};
-  if (api_ && api_->seq_limits && s.seq() && api_->seq_limits(s.seq(), &lim) != 0)
-    lim = {s.pass_rows(), s.pass_rows()};  // the passes the session was built to take
+flyx_seq_limits Engine::pass_limits(Session& s, int prompt_end) const {
+  flyx_seq_limits lim{INT32_MAX, INT32_MAX, 0};
+  if (api_ && api_->seq_limits && s.seq() && api_->seq_limits(s.seq(), prompt_end, &lim) != 0)
+    lim = {s.pass_rows(), s.pass_rows(), 0};  // the passes the session was built to take
   return lim;
 }
 

@@ -2032,14 +2032,18 @@ std::vector<int32_t> g_default_off_prefill_rows;
 int g_default_off_seq_limits_calls = 0;
 int32_t g_default_off_seq_max_rows = 8;
 int32_t g_default_off_seq_max_snap_lag = 1024;
+int32_t g_checkpoint_floor = 0;
+int32_t g_limit_prompt_end = 0;
 int32_t g_default_off_align = 1;
 
 int32_t default_off_prefill_align(flyx_bmodel*) { return g_default_off_align; }
 
-int default_off_seq_limits(flyx_seq*, flyx_seq_limits* out) {
+int default_off_seq_limits(flyx_seq*, int32_t prompt_end, flyx_seq_limits* out) {
   ++g_default_off_seq_limits_calls;
+  g_limit_prompt_end = prompt_end;
   out->max_rows = g_default_off_seq_max_rows;
   out->max_snap_lag = g_default_off_seq_max_snap_lag;
+  out->checkpoint_floor = g_checkpoint_floor;
   return 0;
 }
 
@@ -2138,8 +2142,35 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
       check(rc_cut == 0, "default-off aligned cut prompt generates cleanly (err=" + err + ")");
       check(g_default_off_prefill_rows == std::vector<int32_t>({24}),
             "default-off aligned cut crosses at 16 and submits full legacy 24-row pass despite seq_limits.max_rows=8");
-      check(g_default_off_seq_limits_calls == 1,
-            "default-off aligned cut consults seq_limits once for max_snap_lag only");
+      check(g_default_off_seq_limits_calls == 1 && g_limit_prompt_end == 24,
+            "checkpoint selection and splitting share the prompt's limits");
+
+      // A saved checkpoint may outlive the raw state used to capture it. Test expiry separately from
+      // the in-pass snapshot lag, including the exact boundary and independently saved prefixes.
+      g_default_off_seq_max_snap_lag = 0;
+      rq_cut.prompt.resize(48, 2);
+      rq_cut.prefix_reuse = false;
+      auto passes = [&](int floor, int keep, int share) {
+        g_checkpoint_floor = floor;
+        g_default_off_seq_limits_calls = 0;
+        g_default_off_prefill_rows.clear();
+        rq_cut.keep_checkpoint = keep;
+        rq_cut.share_system_prefix = share;
+        GenerateResult result;
+        const int rc = generate(s_al, rq_cut, [](std::string_view, const int32_t*, int) { return true; },
+                                &result, &err);
+        check(rc == 0 && g_limit_prompt_end == 48 && g_default_off_seq_limits_calls == 1,
+              "pending prompt end reaches seq_limits exactly once: " + err);
+        return g_default_off_prefill_rows;
+      };
+      const std::vector<int32_t> split = {16, 32};
+      check(passes(0, -1, -1) == split, "a short capture horizon alone cannot discard a checkpoint");
+      check(passes(16, -1, -1) == split, "the oldest restorable checkpoint remains eligible");
+      check(passes(17, -1, -1) == std::vector<int32_t>({32, 16}), "an expiring local cut no longer ends a pass");
+      check(passes(17, 16, -1) == split, "retain an explicit keep request");
+      check(passes(17, -1, 19) == split, "retain the checkpoint before a shared prefix");
+      g_checkpoint_floor = 0;
+      g_default_off_seq_max_snap_lag = 1024;
     } else {
       check(false, "default-off aligned session init: " + err);
     }

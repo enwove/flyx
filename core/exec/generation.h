@@ -269,6 +269,7 @@ class Generation {
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   FreshPasses fresh_passes() const;
+  const flyx_seq_limits& prefill_limits();
   // The held images (GenerateRequest::held_images) a prefill from `from` reaches, encoded: their rows with the
   // request's, by position, in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session
   // holds it.
@@ -329,6 +330,7 @@ class Generation {
   int max_new_ = 0;
   double started_ms_ = 0, decoding_ms_ = 0;
   // prefill
+  std::optional<flyx_seq_limits> prefill_limits_;
   std::vector<int> cuts_;          // prompt positions where a pass ends and a checkpoint is taken
   size_t cut_ = 0;
   int pos_ = 0;                    // prompt tokens given to the device

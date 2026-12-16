@@ -494,7 +494,7 @@ class Engine {
   // What `s`'s own state lets one prefill pass take (flyx_seq_limits: CUDA's pageable K/V rings bound its rows, its
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
-  flyx_seq_limits pass_limits(Session& s) const;
+  flyx_seq_limits pass_limits(Session& s, int prompt_end = 0) const;
   // The prefill plan, pass width and pass ends `s` runs: a forced shape's for the session whose request runs it
   // (set_forced_shape), else the load's plan at the session's own pass rows.
   flyx_plan* active_prefill_plan(const Session& s) const;

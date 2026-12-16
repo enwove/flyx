@@ -485,7 +485,7 @@ void test_same_passes_as_old_unified_split() {
     const bool snapshot = rng() % 2 == 0;
     const int explicit_chunk = pick({0, 0, 512, 2048, 3000});
     const int base = pick({0, 1024, 4096});
-    flyx_seq_limits lim{pick({INT32_MAX, 2048, 8192, 0}), pick({INT32_MAX, 0, 100, 5000})};
+    flyx_seq_limits lim{pick({INT32_MAX, 2048, 8192, 0}), pick({INT32_MAX, 0, 100, 5000}), 0};
     // admit(): checkpoints past the reused state, aligned down, at most the last two; fresh_passes() from them.
     std::vector<int> raw;
     for (int k = int(rng() % 4); k > 0; --k) raw.push_back(int(rng() % uint32_t(n + 1)));

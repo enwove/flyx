@@ -490,7 +490,7 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     std::string err;
     check(s.init(&err), "tiny gpt_oss: seq_limits: Session::init: " + err);
     flyx_seq_limits lim{};
-    check(api->seq_limits && api->seq_limits(s.seq(), &lim) == 0, "tiny gpt_oss: seq_limits: the backend reports them");
+    check(api->seq_limits && api->seq_limits(s.seq(), 0, &lim) == 0, "tiny gpt_oss: seq_limits: the backend reports them");
     check(lim.max_rows == 120, "tiny gpt_oss: seq_limits: the window's ring caps a pass at 120 rows (" +
                                    std::to_string(lim.max_rows) + ")");
     const int align = std::max(1, int(api->prefill_align(plain->bmodel())));

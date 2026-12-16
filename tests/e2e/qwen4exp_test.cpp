@@ -2367,7 +2367,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   const int align = api->prefill_align(bm);
   const int pos = 2 * align;
   flyx_seq_limits lim{};
-  require(api->seq_limits(a.get(), &lim) == 0, api->last_error());
+  require(api->seq_limits(a.get(), 0, &lim) == 0, api->last_error());
   check(lim.max_rows >= wide_rows && lim.max_snap_lag >= base_rows && lim.max_snap_lag < wide_rows - pos,
         "resident QSA caps snapshot lag at the raw index ring while allowing wide passes");
   if (align > 1) {

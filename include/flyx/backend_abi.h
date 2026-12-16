@@ -171,7 +171,9 @@ extern "C" {
 /* ABI 125: optional flyx_backend_api::prefill_prefetch (appended at tail): called before prefill planning and
  * enter_prefill with upcoming prompt tokens [pos, pos + n) and up to 8 preceding tokens so backends with off-device
  * tables (e.g. PLE on disk) can overlap host/SSD reads with planning and publish without touching device state. */
-#define FLYX_BACKEND_ABI_VERSION 125u
+/* ABI 126: seq_limits takes the upcoming prompt end and reports the earliest local checkpoint that could
+ * still be restored after reaching it. */
+#define FLYX_BACKEND_ABI_VERSION 126u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1777,6 +1779,9 @@ typedef struct {
 typedef struct {
   int32_t max_rows;
   int32_t max_snap_lag;
+  /* Local checkpoints strictly before this position necessarily expire by prompt_end, even if saved in
+   * a separate pass. Zero when none are known to expire. Independent snapshots remain usable. */
+  int32_t checkpoint_floor;
 } flyx_seq_limits;
 
 /* Only an opt-in deferred open can return this status from opened_expert_split. The split was
@@ -2685,9 +2690,9 @@ typedef struct flyx_backend_api {
    * *bytes_per_ms set; non-zero where the model hosts no QSA layer or it could not be measured.  NULL: not reported
    * (the planner then prices the fetch at the link's rate). */
   int (*qsa_fetch_rate)(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
-  /* ABI 75: optional.  The session's limits on one prefill pass (flyx_seq_limits): 0 with *out filled.
+  /* Optional. Session limits for a prompt ending at prompt_end (0 to query only pass limits).
    * NULL: a pass is bounded by its plan's rows only, and a snapshot asked for anywhere in a pass is kept. */
-  int (*seq_limits)(flyx_seq* s, flyx_seq_limits* out);
+  int (*seq_limits)(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out);
   /* ABI 75: optional.  on 1: the device memory set_expert_residency's shrinks free from now on is kept, for the
    * buffers of a temporary plan (flyx_program::temporary) lowered next, which take it before any other device memory
    * (what they leave is freed once they are made), and a temporary plan's plan_free keeps its buffers' memory for the
