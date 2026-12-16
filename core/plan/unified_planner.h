@@ -286,7 +286,8 @@ struct RebalanceEval {
   int evicted_experts = 0;
   uint64_t added_bytes = 0;
   uint64_t evicted_bytes = 0;
-  double swap_cost_ms = 0.0;        // H2D + D2H + VMM + CUDA graph recapture cost
+  double transfer_ms = 0.0;         // modeled transfers and mappings for this particular exchange
+  double swap_cost_ms = 0.0;        // full cost including plan, bind and graph recapture
   double saving_per_round_ms = 0.0; // expected cold-expert ms saved per decode round under updated heat
   double cur_hit_rate = 0.0;        // expected routing hit rate of current active layout under updated heat
   double new_hit_rate = 0.0;        // expected routing hit rate of candidate layout under updated heat
@@ -300,7 +301,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
     const ExpertHeatTable& heat, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double graph_recapture_ms = 5.0);
+    double publish_overhead_ms = 0.0);
 
 uint64_t resident_key_hash(const std::unordered_set<uint64_t>& keys);
 

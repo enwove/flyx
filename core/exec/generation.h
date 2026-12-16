@@ -389,7 +389,7 @@ class Generation {
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
-  bool unified_heat_rebalance_pending_ = false;
+  std::optional<double> pending_rebalance_transfer_ms_;
   int unified_next_heat_check_tok_ = 96;
   int unified_last_rebalance_round_ = 0;
   // A WorkBatch at this session's own capacity where it carries a bound K/V geometry (unified_session_capacity.h),

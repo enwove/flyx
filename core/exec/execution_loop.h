@@ -122,6 +122,9 @@ class UnifiedExecutionLoop {
   PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
                                          const plan::PrefillPass& pass);
 
+  // Observe only actual expert swaps in this request, never a prefill return or a KV bucket change.
+  void observe_rebalance(double transfer_ms, const PreparedStep& step);
+
   // Read-only competitive Ski-Rental evaluation for mid-decode expert rebalancing under a preview ExpertHeatTable.
   // Never mutates planner caches, allocator active state, or backend residency.
   plan::RebalanceEval evaluate_mid_decode_rebalance(const plan::WorkBatch& work,
@@ -162,6 +165,8 @@ class UnifiedExecutionLoop {
   LoopContext ctx_;
   interfaces::BoundModelTree bound_model_;
   DecodeCadenceController decode_cadence_;
+  double publish_overhead_ms_ = 0.0;
+  int observed_swaps_ = 0;
   uint64_t decode_round_counter_ = 0;  // this request's decode rounds (the sampling interval counts across requests)
   bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
   uint64_t steps_planned_ = 0;

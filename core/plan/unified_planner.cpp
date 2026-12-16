@@ -3467,7 +3467,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
     const ExpertHeatTable& heat, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double graph_recapture_ms) {
+    double publish_overhead_ms) {
   RebalanceEval ev;
   if (!cand_plan.ok || !cand_plan.manifest || cur_layers.empty() || cand_plan.layers.empty()) return ev;
   const auto& manifest = *cand_plan.manifest;
@@ -3605,7 +3605,10 @@ RebalanceEval evaluate_mid_decode_rebalance(
                                                                  : (ev.evicted_bytes - ev.added_bytes);
   const uint64_t host_vmm_bytes = std::min<uint64_t>(paired_bytes, 64ull << 20) + net_delta;
   tr.vmm_granules = (host_vmm_bytes > 0 && gran > 0) ? ((host_vmm_bytes + gran - 1) / gran) : 0;
-  ev.swap_cost_ms = speeds.price_transition_ms(tr) + std::max(0.0, graph_recapture_ms);
+  // The next launch captures its graph after the timed plan and bind.
+  constexpr double graph_recapture_ms = 5.0;
+  ev.transfer_ms = speeds.price_transition_ms(tr);
+  ev.swap_cost_ms = ev.transfer_ms + std::max(0.0, publish_overhead_ms) + graph_recapture_ms;
 
   // 2-competitive online Ski-Rental decision (no output-length oracle):
   // Trigger a swap once cumulative rent already paid (`elapsed_rounds * saving_per_round_ms`) covers `swap_cost_ms`,

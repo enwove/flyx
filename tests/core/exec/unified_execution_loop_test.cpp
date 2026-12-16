@@ -2717,6 +2717,27 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(swap.saving_per_round_ms == ev_go.saving_per_round_ms && swap.swap_cost_ms == ev_go.swap_cost_ms);
   CHECK(swap.added_experts == 8 && swap.evicted_experts == 8);
   CHECK(swap.worth_swapping);
+
+  // Price the next move from its bytes plus only the unmodeled portion of past publishes.
+  auto quote = [&] { return loop.evaluate_mid_decode_rebalance(req_cur.work, preview, 100.0, 200.0); };
+  PreparedStep sample;
+  const double expensive = swap.saving_per_round_ms * 100.0;
+  sample.plan_ms = expensive / 4;
+  sample.allocate_ms = swap.transfer_ms + expensive - sample.plan_ms;
+  loop.observe_rebalance(swap.transfer_ms, sample);  // failed publish
+  sample.ok = true;
+  sample.allocated.already_active = true;
+  loop.observe_rebalance(swap.transfer_ms, sample);
+  CHECK(quote().swap_cost_ms == swap.swap_cost_ms);
+  sample.allocated.already_active = false;
+  loop.observe_rebalance(swap.transfer_ms, sample);
+  const auto measured = quote();
+  CHECK(std::abs(measured.swap_cost_ms - swap.swap_cost_ms - expensive) < 1e-9 && !measured.worth_swapping);
+  sample.plan_ms = sample.allocate_ms = 2.0;
+  loop.observe_rebalance(4.0, sample);
+  CHECK(std::abs(quote().swap_cost_ms - swap.swap_cost_ms - expensive / 2) < 1e-9);
+  loop.bind(ctx, {});
+  CHECK(quote().swap_cost_ms == swap.swap_cost_ms);
   CHECK(backend.set_plan_calls == 1);
 }
 

@@ -2,6 +2,7 @@
 #include "core/exec/execution_loop.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -100,6 +101,8 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
   }
   decode_cadence_.configure(/*measured_event_overhead_ms=*/0.02, /*initial_round_ms=*/5.0);
   decode_round_counter_ = 0;
+  publish_overhead_ms_ = 0.0;
+  observed_swaps_ = 0;
 }
 
 PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
@@ -291,6 +294,14 @@ PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBat
   return ctx_.allocator->prepare(req);
 }
 
+void UnifiedExecutionLoop::observe_rebalance(double transfer_ms, const PreparedStep& step) {
+  if (!step.ok || step.allocated.already_active) return;
+  // Only the residual is reusable. The next exchange has its own byte counts and transfer rates.
+  const double extra = step.plan_ms + step.allocate_ms - transfer_ms;
+  if (!std::isfinite(extra)) return;
+  publish_overhead_ms_ += (extra - publish_overhead_ms_) / ++observed_swaps_;
+}
+
 plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const plan::WorkBatch& work,
                                                                         const plan::ExpertHeatTable& preview_heat,
                                                                         double elapsed_rounds,
@@ -322,7 +333,8 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const pl
   const int64_t active_ctx = std::max<int64_t>(post_ctx, 1);
   return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, preview_heat, *ctx_.speeds,
                                              state.fixed_host_pageable_keys, active_ctx,
-                                             ctx_.estimate_step_work, elapsed_rounds, remaining_rounds_cap);
+                                             ctx_.estimate_step_work, elapsed_rounds, remaining_rounds_cap,
+                                             publish_overhead_ms_);
 }
 
 bool UnifiedExecutionLoop::sample_decode_round(double round_ms) {

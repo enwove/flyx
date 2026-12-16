@@ -1144,9 +1144,8 @@ bool Generation::round(bool wait, bool* busy) {
     stage_due_ = false;
   }
   if (unified_active_ && unified_replan_due_ && !in_flight_) {
-    if (unified_heat_rebalance_pending_) {
+    if (pending_rebalance_transfer_ms_) {
       (void)e_->ingest_router_hits(/*is_decode=*/true, /*mid_decode=*/true);
-      unified_heat_rebalance_pending_ = false;
       unified_last_rebalance_round_ = result_.usage.rounds;
     }
     std::string dec_err;
@@ -1400,6 +1399,7 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
+  pending_rebalance_transfer_ms_.reset();
 }
 
 bool Generation::unified_ensure_decode_home(std::string* err) {
@@ -1418,6 +1418,10 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
+  if (pending_rebalance_transfer_ms_) {
+    unified_loop_.observe_rebalance(*pending_rebalance_transfer_ms_, prep);
+    pending_rebalance_transfer_ms_.reset();
+  }
   if (!prep.allocated.already_active) {
     // A real layout publish (e.g. mid-decode expert rebalance) stalled the stream and invalidated CUDA graphs; never
     // bill the next round across it, and drop stale pre-rebalance observations so every width re-measures cleanly.
@@ -1479,7 +1483,7 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   }
 
   unified_replan_due_ = true;
-  unified_heat_rebalance_pending_ = true;
+  pending_rebalance_transfer_ms_ = ev.transfer_ms;
   if (e_->options().verbose) {
     log::info("flyx: ski-rental mid-decode rebalance triggered at tok=%d (round=%d, +%d/-%d experts, %.1f MiB, "
               "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r)",
