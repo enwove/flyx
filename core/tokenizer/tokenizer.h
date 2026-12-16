@@ -20,6 +20,7 @@
 // special (<think>, <tool_call>) are read everywhere, as HuggingFace does.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <shared_mutex>
@@ -79,14 +80,31 @@ class Tokenizer {
     size_t operator()(std::string_view s) const noexcept { return std::hash<std::string_view>{}(s); }
     size_t operator()(const std::string& s) const noexcept { return std::hash<std::string_view>{}(s); }
   };
+  struct BytesEntry {
+    uint32_t hash = 0;
+    int32_t id = -1;  // -1 = empty slot; indexes directly into tokens_[id]
+  };
+  struct MergeEntry {
+    uint64_t key = UINT64_MAX;  // (left << 32) | right; valid token ids < 2^24, so UINT64_MAX is never a valid key
+    int32_t rank = 0;
+    int32_t merged = 0;
+  };
+  std::string_view token_lookup_key(int32_t id) const noexcept;
+  int32_t find_by_bytes(std::string_view key) const noexcept;
+  const MergeEntry* find_merge(int32_t left, int32_t right) const noexcept;
   void encode_pieces(const std::vector<std::string_view>& pieces, std::vector<int32_t>* out) const;
   std::vector<int32_t> encode_uncached(std::string_view piece) const;
   void character_symbols(std::string_view piece, std::vector<int32_t>* sym) const;
   void merge(std::vector<int32_t>* sym) const;
 
   std::vector<std::string> tokens_;
-  std::unordered_map<std::string, int32_t, StringHash, std::equal_to<>> by_bytes_;
-  std::unordered_map<uint64_t, std::pair<int32_t, int32_t>> merges_;  // (left,right) -> (rank, merged)
+  // Open-addressing power-of-2 table indexing into tokens_ (populated only when queried: single-codepoint tokens for
+  // symbols_by_text_ / Gemma 4, or non-added vocab when ignore_merges_ is true; empty otherwise).
+  std::vector<BytesEntry> by_bytes_;
+  size_t by_bytes_mask_ = 0;
+  // Open-addressing power-of-2 hash table: (left, right) -> (rank, merged).
+  std::vector<MergeEntry> merges_;
+  size_t merges_mask_ = 0;
   int32_t byte_id_[256] = {};
   struct Added {
     std::string content;
@@ -94,7 +112,9 @@ class Tokenizer {
     bool special;
   };
   std::vector<Added> added_;  // longest first
-  bool added_first_[256] = {};  // the bytes an added token begins with
+  // CSR buckets of indices into added_ grouped by content[0], preserving longest-first order within each bucket.
+  std::array<uint32_t, 257> added_bucket_off_{};
+  std::vector<uint32_t> added_by_first_;
   std::vector<bool> special_;
   std::vector<int32_t> prefix_;
   bool ignore_merges_ = false;

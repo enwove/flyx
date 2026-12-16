@@ -327,6 +327,33 @@ uint32_t rd32(const char* p) {
   return v;
 }
 
+inline size_t merge_hash(uint64_t x) noexcept {
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  return static_cast<size_t>(x);
+}
+
+inline uint64_t hash_bytes(std::string_view sv) noexcept {
+  uint64_t h = 14695981039346656037ULL;
+  for (unsigned char c : sv) {
+    h ^= c;
+    h *= 1099511628211ULL;
+  }
+  h ^= h >> 33;
+  return h;
+}
+
+// Length of one valid UTF-8 character starting at s[pos], or 0 if invalid/truncated.
+inline size_t utf8_char_len(std::string_view s, size_t pos) noexcept {
+  const auto c0 = static_cast<unsigned char>(s[pos]);
+  const size_t len = c0 < 0x80 ? 1 : (c0 >> 5) == 6 ? 2 : (c0 >> 4) == 14 ? 3 : (c0 >> 3) == 30 ? 4 : 0;
+  if (len == 0 || pos + len > s.size()) return 0;
+  for (size_t k = 1; k < len; ++k)
+    if ((static_cast<unsigned char>(s[pos + k]) & 0xC0) != 0x80) return 0;
+  return len;
+}
+
 // SentencePiece's normalizer (Gemma 4's), the gemma4 pre-tokenizer's first step: each space written U+2581.
 std::string spaces_as_metaspace(std::string_view s) {
   std::string out;
@@ -389,7 +416,14 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
                                                            : Pretokenizer::kQwen35;
   normalize_nfc_ = normalizer == "nfc";
   symbols_by_text_ = byte_tokens;
-  by_bytes_.clear(); merges_.clear(); added_.clear(); cache_.clear();
+  by_bytes_.clear();
+  by_bytes_mask_ = 0;
+  merges_.clear();
+  merges_mask_ = 0;
+  added_.clear();
+  added_by_first_.clear();
+  added_bucket_off_.fill(0);
+  cache_.clear();
   const int64_t n64 = t.contains("n_tokens") && t["n_tokens"].is_number_integer() ? t["n_tokens"].get<int64_t>() : 0;
   auto vb = file.blob("tokenizer.vocab");
   if (n64 <= 0 || n64 > (1 << 24) || vb.size() / 4 < static_cast<size_t>(n64) + 1) {
@@ -419,7 +453,6 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
   }
   std::vector<bool> is_added(n, false);
   special_.assign(n, false);
-  std::fill(std::begin(added_first_), std::end(added_first_), false);
   for (const auto& a : added) {
     if (!a.is_object() || !a.contains("id") || !a["id"].is_number_integer() || !a.contains("content") ||
         !a["content"].is_string()) {
@@ -434,13 +467,31 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
     const int id = static_cast<int>(id64);
     const bool special = !a.contains("special") || (a["special"].is_boolean() && a["special"].get<bool>());
     added_.push_back({a["content"].get<std::string>(), id, special});
-    if (!added_.back().content.empty()) added_first_[static_cast<uint8_t>(added_.back().content[0])] = true;
     is_added[static_cast<size_t>(id)] = true;
     special_[static_cast<size_t>(id)] = special;
   }
   std::sort(added_.begin(), added_.end(),
             [](const Added& x, const Added& y) { return x.content.size() > y.content.size(); });
-  by_bytes_.reserve(tokens_.size());
+  // Group non-empty added tokens by first byte in CSR layout while preserving longest-first order within each bucket.
+  std::array<uint32_t, 256> bucket_counts{};
+  for (const auto& a : added_)
+    if (!a.content.empty()) ++bucket_counts[static_cast<uint8_t>(a.content[0])];
+  uint32_t total_added = 0;
+  for (size_t b = 0; b < 256; ++b) {
+    added_bucket_off_[b] = total_added;
+    total_added += bucket_counts[b];
+  }
+  added_bucket_off_[256] = total_added;
+  added_by_first_.resize(total_added);
+  std::array<uint32_t, 256> bucket_cursor{};
+  for (size_t b = 0; b < 256; ++b) bucket_cursor[b] = added_bucket_off_[b];
+  for (uint32_t idx = 0; idx < static_cast<uint32_t>(added_.size()); ++idx) {
+    if (!added_[idx].content.empty()) {
+      const uint8_t b0 = static_cast<uint8_t>(added_[idx].content[0]);
+      added_by_first_[bucket_cursor[b0]++] = idx;
+    }
+  }
+  std::vector<int32_t> indexed_ids;
   if (symbols_by_text_) {  // the byte tokens <0x00>..<0xFF> by the header, the others by their text, spaces as U+2581
     const auto& bytes = t.at("byte_ids");
     if (!bytes.is_array() || bytes.size() != 256) {
@@ -468,14 +519,14 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
                " mixes a newline with other text (the gemma4 pipeline cuts a text at its newlines)";
         return false;
       }
-      std::string piece;
-      for (char c : text) piece += c == ' ' ? std::string("\xE2\x96\x81") : std::string(1, c);
-      by_bytes_.emplace(std::move(piece), i);
+      // character_symbols() only looks up single valid UTF-8 characters (with ' ' mapped to U+2581).
+      if (utf8_char_len(text, 0) == text.size()) indexed_ids.push_back(i);
     }
   } else {
+    if (ignore_merges_) indexed_ids.reserve(tokens_.size());
     for (int i = 0; i < n; ++i) {
       if (is_added[i]) continue;
-      if (!tokens_[i].empty()) by_bytes_.emplace(tokens_[i], i);
+      if (ignore_merges_ && !tokens_[i].empty()) indexed_ids.push_back(i);
       if (tokens_[i].size() == 1) byte_id_[static_cast<uint8_t>(tokens_[i][0])] = i;
     }
     for (int b = 0; b < 256; ++b)
@@ -484,16 +535,52 @@ bool Tokenizer::load(const ModelFile& file, std::string* err) {
         return false;
       }
   }
+  if (!indexed_ids.empty()) {
+    size_t cap = 16;
+    while (cap / 2 < indexed_ids.size()) cap <<= 1;
+    by_bytes_.assign(cap, BytesEntry{});
+    by_bytes_mask_ = cap - 1;
+    for (int32_t id : indexed_ids) {
+      const std::string_view key = token_lookup_key(id);
+      const uint64_t h = hash_bytes(key);
+      const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
+      size_t slot = static_cast<size_t>(h) & by_bytes_mask_;
+      for (;;) {
+        BytesEntry& e = by_bytes_[slot];
+        if (e.id < 0) {
+          e = {tag, id};
+          break;
+        }
+        if (e.hash == tag && token_lookup_key(e.id) == key) break;  // keep first (lowest id), matching emplace
+        slot = (slot + 1) & by_bytes_mask_;
+      }
+    }
+  }
   auto mb = file.blob("tokenizer.merges");
   const size_t nm = mb.size() / 12;
-  merges_.reserve(nm * 2);
+  if (nm > 0) {
+    size_t cap = 16;
+    while (cap / 2 < nm) cap <<= 1;
+    merges_.assign(cap, MergeEntry{});
+    merges_mask_ = cap - 1;
+  }
   for (size_t r = 0; r < nm; ++r) {
     uint32_t l = rd32(mb.data() + 12 * r), rr = rd32(mb.data() + 12 * r + 4), m = rd32(mb.data() + 12 * r + 8);
     if (l >= uint32_t(n) || rr >= uint32_t(n) || m >= uint32_t(n)) {  // a merge makes a token of this vocabulary
       *err = "tokenizer.merges blob: merge " + std::to_string(r) + " names a token the vocabulary does not have";
       return false;
     }
-    merges_.emplace((uint64_t(l) << 32) | rr, std::make_pair(static_cast<int32_t>(r), static_cast<int32_t>(m)));
+    const uint64_t key = (uint64_t(l) << 32) | rr;
+    size_t idx = merge_hash(key) & merges_mask_;
+    for (;;) {
+      MergeEntry& slot = merges_[idx];
+      if (slot.key == UINT64_MAX) {
+        slot = {key, static_cast<int32_t>(r), static_cast<int32_t>(m)};
+        break;
+      }
+      if (slot.key == key) break;  // keep first (lowest-rank) merge, matching unordered_map::emplace
+      idx = (idx + 1) & merges_mask_;
+    }
   }
   // Each a special token: render_request writes a raw prompt's prefix as its tokens' text where special tokens are
   // read, which must give these tokens back.
@@ -542,6 +629,36 @@ const std::string& Tokenizer::token_bytes(int32_t id) const {
 // (rank, place) and its symbols in a list, and a merge costs the two pairs it makes: n log n.  An entry whose two
 // symbols are no longer the ones it was made for is a pair an earlier merge took apart: dropped when it comes up.
 // Both give the same tokens (tests/core/tokenizer/merge_test.cpp); the heap is ahead from some 16 symbols on.
+std::string_view Tokenizer::token_lookup_key(int32_t id) const noexcept {
+  const std::string& text = tokens_[static_cast<size_t>(id)];
+  return (symbols_by_text_ && text == " ") ? std::string_view("\xE2\x96\x81", 3) : std::string_view(text);
+}
+
+int32_t Tokenizer::find_by_bytes(std::string_view key) const noexcept {
+  if (by_bytes_mask_ == 0) return -1;
+  const uint64_t h = hash_bytes(key);
+  const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
+  size_t slot = static_cast<size_t>(h) & by_bytes_mask_;
+  for (;;) {
+    const BytesEntry& e = by_bytes_[slot];
+    if (e.id < 0) return -1;
+    if (e.hash == tag && token_lookup_key(e.id) == key) return e.id;
+    slot = (slot + 1) & by_bytes_mask_;
+  }
+}
+
+const Tokenizer::MergeEntry* Tokenizer::find_merge(int32_t left, int32_t right) const noexcept {
+  if (merges_mask_ == 0) return nullptr;
+  const uint64_t key = (uint64_t(uint32_t(left)) << 32) | uint32_t(right);
+  size_t idx = merge_hash(key) & merges_mask_;
+  for (;;) {
+    const MergeEntry& e = merges_[idx];
+    if (e.key == key) return &e;
+    if (e.key == UINT64_MAX) return nullptr;
+    idx = (idx + 1) & merges_mask_;
+  }
+}
+
 void Tokenizer::merge(std::vector<int32_t>* sym) const {
   const int32_t n = static_cast<int32_t>(sym->size());
   if (n < 2) return;
@@ -550,11 +667,10 @@ void Tokenizer::merge(std::vector<int32_t>* sym) const {
     while (sym->size() > 1) {
       int32_t best = INT32_MAX, at = -1, res = -1;
       for (size_t i = 0; i + 1 < sym->size(); ++i) {
-        auto it = merges_.find((uint64_t(uint32_t((*sym)[i])) << 32) | uint32_t((*sym)[i + 1]));
-        if (it != merges_.end() && it->second.first < best) {
-          best = it->second.first;
+        if (const MergeEntry* e = find_merge((*sym)[i], (*sym)[i + 1]); e && e->rank < best) {
+          best = e->rank;
           at = static_cast<int32_t>(i);
-          res = it->second.second;
+          res = e->merged;
         }
       }
       if (at < 0) break;
@@ -574,12 +690,14 @@ void Tokenizer::merge(std::vector<int32_t>* sym) const {
     int32_t rank, at, left, right, merged;
     bool operator>(const Pair& o) const { return rank != o.rank ? rank > o.rank : at > o.at; }
   };
-  std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> pairs;
+  std::vector<Pair> heap_buf;
+  heap_buf.reserve(static_cast<size_t>(n) * 2);
+  std::priority_queue<Pair, std::vector<Pair>, std::greater<Pair>> pairs(std::greater<Pair>{}, std::move(heap_buf));
   auto offer = [&](int32_t i) {  // the pair that starts at i, if it has a merge
     const int32_t j = next[size_t(i)];
     if (j < 0) return;
-    auto it = merges_.find((uint64_t(uint32_t(s[size_t(i)])) << 32) | uint32_t(s[size_t(j)]));
-    if (it != merges_.end()) pairs.push({it->second.first, i, s[size_t(i)], s[size_t(j)], it->second.second});
+    if (const MergeEntry* e = find_merge(s[size_t(i)], s[size_t(j)]))
+      pairs.push({e->rank, i, s[size_t(i)], s[size_t(j)], e->merged});
   };
   for (int32_t i = 0; i + 1 < n; ++i) offer(i);
   while (!pairs.empty()) {
@@ -604,19 +722,15 @@ void Tokenizer::merge(std::vector<int32_t>* sym) const {
 void Tokenizer::character_symbols(std::string_view piece, std::vector<int32_t>* sym) const {
   size_t i = 0;
   while (i < piece.size()) {
-    const auto c0 = static_cast<unsigned char>(piece[i]);
-    size_t len = c0 < 0x80 ? 1 : (c0 >> 5) == 6 ? 2 : (c0 >> 4) == 14 ? 3 : (c0 >> 3) == 30 ? 4 : 0;
-    if (len == 0 || i + len > piece.size()) len = 0;
-    for (size_t k = 1; k < len; ++k)
-      if ((static_cast<unsigned char>(piece[i + k]) & 0xC0) != 0x80) len = 0;
+    const size_t len = utf8_char_len(piece, i);
     if (len == 0) {  // not a character: the byte alone
-      sym->push_back(byte_id_[c0]);
+      sym->push_back(byte_id_[static_cast<unsigned char>(piece[i])]);
       ++i;
       continue;
     }
-    const auto it = by_bytes_.find(piece.substr(i, len));
-    if (it != by_bytes_.end()) {
-      sym->push_back(it->second);
+    const int32_t id = find_by_bytes(piece.substr(i, len));
+    if (id >= 0) {
+      sym->push_back(id);
     } else {
       for (size_t k = 0; k < len; ++k) sym->push_back(byte_id_[static_cast<unsigned char>(piece[i + k])]);
     }
@@ -633,9 +747,8 @@ std::vector<int32_t> Tokenizer::encode_uncached(std::string_view piece) const {
     return sym;
   }
   if (ignore_merges_) {
-    auto it = by_bytes_.find(piece);
-    if (it != by_bytes_.end()) {
-      sym.push_back(it->second);
+    if (const int32_t id = find_by_bytes(piece); id >= 0) {
+      sym.push_back(id);
       return sym;
     }
   }
@@ -723,16 +836,20 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
     while (li < literal->size() && (*literal)[li].end <= b) ++li;
     return li < literal->size() && (*literal)[li].begin <= b && e <= (*literal)[li].end;
   };
+  if (added_by_first_.empty()) {
+    flush(text.size());
+    return out;
+  }
   while (i < text.size()) {
     const Added* hit = nullptr;
-    if (added_first_[static_cast<uint8_t>(text[i])]) {  // few bytes begin an added token: the rest skip the list
-      const char ch = text[i];
-      for (const auto& a : added_) {  // longest first
-        if (!a.content.empty() && a.content[0] == ch && text.compare(i, a.content.size(), a.content) == 0 &&
-            (!a.special || written_by_template(i, i + a.content.size()))) {
-          hit = &a;
-          break;
-        }
+    const uint8_t b0 = static_cast<uint8_t>(text[i]);
+    const uint32_t begin = added_bucket_off_[b0], end = added_bucket_off_[b0 + 1];
+    for (uint32_t bi = begin; bi < end; ++bi) {  // longest first within this starting byte
+      const Added& a = added_[added_by_first_[bi]];
+      if (text.compare(i, a.content.size(), a.content) == 0 &&
+          (!a.special || written_by_template(i, i + a.content.size()))) {
+        hit = &a;
+        break;
       }
     }
     if (hit) {
@@ -749,7 +866,10 @@ std::vector<int32_t> Tokenizer::encode(std::string_view text, const std::vector<
 }
 
 std::string Tokenizer::decode(const std::vector<int32_t>& ids) const {
+  size_t total = 0;
+  for (int32_t id : ids) total += token_bytes(id).size();
   std::string s;
+  s.reserve(total);
   for (int32_t id : ids) s += token_bytes(id);
   return s;
 }

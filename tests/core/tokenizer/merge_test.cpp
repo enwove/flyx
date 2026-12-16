@@ -430,6 +430,31 @@ int main(int argc, char** argv) {
     check(refused, what + ": refused (" + err + ")");
   }
 
+  // Flat merge table keeps the lowest-rank (first) merge on duplicate pairs, CSR added buckets preserve
+  // longest-first order per starting byte, and reloading the same Tokenizer resets all tables cleanly.
+  {
+    const std::vector<std::string> pieces = {"a", "b", "ab1", "ab2"};
+    const std::vector<std::array<int32_t, 3>> merges = {{256, 257, 258}, {256, 257, 259}};
+    Tokenizer tok;
+    {
+      ModelFile file;
+      check(write_sentencepiece(path, pieces, merges, {"<x>", "<xyz>", "[t]"}) && file.open(path, &err) &&
+                tok.load(file, &err),
+            "duplicate-merge & multi-bucket added vocabulary loads: " + err);
+      // 260 = <x>, 261 = <xyz>, 262 = [t]; <xyz> must match before <x> in the '<' bucket; duplicate merge keeps 258.
+      check(tok.encode("ab<xyz><x>[t]") == std::vector<int32_t>({258, 261, 260, 262}),
+            "duplicate merge keeps first rank and CSR added buckets match longest-first per byte");
+    }
+    // Reload the same Tokenizer with empty added_ and no merges to confirm full state reset.
+    {
+      ModelFile file;
+      check(write_sentencepiece(path, {"a", "b"}, {}, {}) && file.open(path, &err) && tok.load(file, &err),
+            "reload with empty merges and no added tokens succeeds: " + err);
+      check(tok.encode("ab") == std::vector<int32_t>({256, 257}),
+            "reloaded Tokenizer clears prior merges and added-token buckets");
+    }
+  }
+
   std::printf("merge: %d texts against the rule\n", texts);
   return flyx::test::finish("merge_test");
 }
