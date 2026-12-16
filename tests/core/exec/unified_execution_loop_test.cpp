@@ -2669,9 +2669,31 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(cand_plan.manifest != nullptr && cand_plan.shape.rows == 4);
   const std::unordered_set<uint64_t> no_pg;
 
+  // A second interval independently confirms the new hot set. The first is never billed as rent.
+  const DecodeRoutes prefix{{{0, active_delta}}, 80, 3, 17};
+  DecodeRoutes now = prefix;
+  now.rounds += 100;
+  for (size_t e = 8; e < 16; ++e) now.hits[0][e] += 70;
+  const auto held_out = now.since(prefix);
+  CHECK(held_out.size() == 1 && held_out.at(0)[8] == 70 && held_out.at(0)[0] == 0);
+  CHECK(now.since({}).empty() && now.since(now).empty());
+  auto invalid = now;
+  ++invalid.layout_epoch;
+  CHECK(invalid.since(prefix).empty());
+  invalid = now;
+  ++invalid.generation_epoch;
+  CHECK(invalid.since(prefix).empty());
+  invalid = now;
+  invalid.hits[0][8] = 0;
+  CHECK(invalid.since(prefix).empty());
+  invalid.hits[0].pop_back();
+  CHECK(invalid.since(prefix).empty());
+  invalid.hits.clear();
+  CHECK(invalid.since(prefix).empty());
+
   // Too early (elapsed=1 round): Ski-Rental declines until rent paid >= swap_cost_ms.
   const RebalanceEval ev_early = evaluate_mid_decode_rebalance(
-      cur_plan.layers, cand_plan, preview, sp, no_pg, 256, nullptr, /*elapsed=*/1.0, /*rem=*/200.0);
+      cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, /*elapsed=*/1.0, /*rem=*/200.0);
   CHECK(ev_early.added_experts == 8 && ev_early.evicted_experts == 8);
   CHECK(ev_early.new_hit_rate > ev_early.cur_hit_rate + 0.30);
   CHECK(ev_early.saving_per_round_ms > 0.5);
@@ -2679,12 +2701,12 @@ void test_p4c_active_decode_heat_and_ski_rental() {
 
   // Near max_tokens (rem=2 rounds): Ski-Rental declines (cannot amortize 1.5x swap cost).
   const RebalanceEval ev_late = evaluate_mid_decode_rebalance(
-      cur_plan.layers, cand_plan, preview, sp, no_pg, 256, nullptr, /*elapsed=*/200.0, /*rem=*/2.0);
+      cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, /*elapsed=*/200.0, /*rem=*/2.0);
   CHECK(!ev_late.worth_swapping);
 
   // Rent paid + plenty of remaining rounds: Ski-Rental approves!
   const RebalanceEval ev_go = evaluate_mid_decode_rebalance(
-      cur_plan.layers, cand_plan, preview, sp, no_pg, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
+      cur_plan.layers, cand_plan, held_out, sp, no_pg, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
   CHECK(ev_go.worth_swapping);
 
   // The engine supplies budgets only. A preview must read resident experts from the allocator,
@@ -2712,14 +2734,34 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(loop.prepare_decode_launch(req_cur.work).ok);
   CHECK(loop.prepare_decode_launch(req_cur.work).already_active);
   builds = 0;
-  const auto swap = loop.evaluate_mid_decode_rebalance(req_cur.work, preview, 100.0, 200.0);
+  CHECK(!loop.evaluate_mid_decode_rebalance(req_cur.work, {}, prefix, 200.0).worth_swapping);
+  CHECK(builds == 0);
+  const auto swap = loop.evaluate_mid_decode_rebalance(req_cur.work, prefix, now, 200.0);
   CHECK(builds == 1);  // A single candidate solve, no second manifest for pricing.
   CHECK(swap.saving_per_round_ms == ev_go.saving_per_round_ms && swap.swap_cost_ms == ev_go.swap_cost_ms);
   CHECK(swap.added_experts == 8 && swap.evicted_experts == 8);
   CHECK(swap.worth_swapping);
 
+  // Identical ranking, but the burst ended before it could repay the move.
+  auto check = [&](const RouterHits& tail) {
+    auto sample = now;
+    sample.hits = tail;
+    for (auto& [layer, counts] : sample.hits)
+      for (size_t i = 0; i < counts.size(); ++i) counts[i] += prefix.hits.at(layer)[i];
+    return loop.evaluate_mid_decode_rebalance(req_cur.work, prefix, sample, 200.0);
+  };
+  const auto reversed = check({{0, prompt_counts}});
+  CHECK(!reversed.worth_swapping && reversed.saving_per_round_ms < 0.0);
+  CHECK(reversed.cur_hit_rate > reversed.new_hit_rate && reversed.added_bytes == swap.added_bytes);
+  CHECK(!check({}).worth_swapping);
+  CHECK(!check({{0, {1}}}).worth_swapping);
+  CHECK(!check({{0, std::vector<uint64_t>(16)}}).worth_swapping);
+  CHECK(!check({{0, std::vector<uint64_t>(16, 100)}}).worth_swapping);
+  CHECK(planner.decode_layout_cache_misses() == misses_before);
+  CHECK(!heat_prompt.has_active_decode(0));
+
   // Price the next move from its bytes plus only the unmodeled portion of past publishes.
-  auto quote = [&] { return loop.evaluate_mid_decode_rebalance(req_cur.work, preview, 100.0, 200.0); };
+  auto quote = [&] { return loop.evaluate_mid_decode_rebalance(req_cur.work, prefix, now, 200.0); };
   PreparedStep sample;
   const double expensive = swap.saving_per_round_ms * 100.0;
   sample.plan_ms = expensive / 4;

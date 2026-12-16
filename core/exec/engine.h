@@ -556,9 +556,7 @@ class Engine {
   flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
-  const plan::ExpertHeatTable& expert_heat() const { return expert_heat_; }
-  void snapshot_router_hits_baseline();
-  bool sample_router_hits_preview(plan::ExpertHeatTable* out_preview);
+  exec::DecodeRoutes sample_decode_routes(int rounds);
   bool ingest_router_hits(bool is_decode, bool mid_decode = false);
   void clear_active_decode_heat();
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
@@ -961,7 +959,8 @@ class Engine {
   plan::ExpertHeatTable expert_heat_;
   std::map<int, int> phys_to_first_visit_;
   std::map<int, int> phys_expert_count_;
-  std::map<int, std::vector<uint64_t>> last_router_hits_by_phys_;
+  plan::RouterHits read_router_hits(bool commit);
+  plan::RouterHits last_router_hits_by_phys_;
   plan::UnifiedPlanner unified_planner_;
   exec::PlanAllocator plan_allocator_;
   std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;

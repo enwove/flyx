@@ -391,7 +391,7 @@ class Generation {
   bool unified_replan_due_ = false;
   std::optional<double> pending_rebalance_transfer_ms_;
   int unified_next_heat_check_tok_ = 96;
-  int unified_last_rebalance_round_ = 0;
+  exec::DecodeRoutes previous_routes_;
   // A WorkBatch at this session's own capacity where it carries a bound K/V geometry (unified_session_capacity.h),
   // else the engine's global: every unified step of this generation (prefill, continuation, decode, rebalance) asks
   // through here, so the session's layout is the one place its manifests are sized for.

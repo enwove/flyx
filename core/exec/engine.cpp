@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include <set>
 #include <sstream>
@@ -3283,7 +3284,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       }
     }
   }
-  snapshot_router_hits_baseline();
+  (void)read_router_hits(/*commit=*/true);
   return true;
 }
 
@@ -4312,48 +4313,39 @@ int Engine::default_expert_group_size() const {
   return (model_ && model_->model_tree()) ? 1 : 8;
 }
 
-void Engine::snapshot_router_hits_baseline() {
-  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return;
+// Preview and ingest must see the same deltas. Only an ingest advances the shared baseline.
+plan::RouterHits Engine::read_router_hits(bool commit) {
+  plan::RouterHits hits;
+  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_)) return hits;
   for (const auto& [phys, visit] : phys_to_first_visit_) {
     const auto eit = phys_expert_count_.find(phys);
     if (eit == phys_expert_count_.end() || eit->second <= 0) continue;
     const int E = eit->second;
     std::vector<uint64_t> cur(size_t(E), 0);
     uint64_t distinct = 0, cold_rows = 0;
-    if (api_->router_hits(bm_, visit, &distinct, &cold_rows, cur.data(), E) == 0) {
-      last_router_hits_by_phys_[phys] = std::move(cur);
+    if (api_->router_hits(bm_, visit, &distinct, &cold_rows, cur.data(), E) != 0) {
+      if (!commit) return {};
+      continue;
     }
+    const auto prev = last_router_hits_by_phys_.find(phys);
+    auto& delta = hits[phys];
+    delta.reserve(cur.size());
+    const bool known = prev != last_router_hits_by_phys_.end() && prev->second.size() == cur.size();
+    for (size_t i = 0; i < cur.size(); ++i) {
+      const bool valid = known && cur[i] >= prev->second[i];
+      if (!valid && !commit) return {};  // wait for a fresh baseline after a counter reset
+      delta.push_back(valid ? cur[i] - prev->second[i] : cur[i]);
+    }
+    if (commit) last_router_hits_by_phys_[phys] = std::move(cur);
   }
+  return hits;
 }
 
-bool Engine::sample_router_hits_preview(plan::ExpertHeatTable* out_preview) {
-  if (!out_preview) return false;
-  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
-  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
-  *out_preview = expert_heat_;
-  const uint64_t prev_ver = out_preview->version();
-  for (const auto& [phys, visit] : phys_to_first_visit_) {
-    const auto eit = phys_expert_count_.find(phys);
-    if (eit == phys_expert_count_.end() || eit->second <= 0) continue;
-    const int E = eit->second;
-    std::vector<uint64_t> cur(size_t(E), 0);
-    uint64_t distinct = 0, cold_rows = 0;
-    if (api_->router_hits(bm_, visit, &distinct, &cold_rows, cur.data(), E) != 0) continue;
-    const auto pit = last_router_hits_by_phys_.find(phys);
-    std::vector<uint64_t> delta(size_t(E), 0);
-    uint64_t layer_sum = 0;
-    for (int e = 0; e < E; ++e) {
-      const uint64_t base = (pit != last_router_hits_by_phys_.end() && size_t(e) < pit->second.size())
-                                ? pit->second[size_t(e)]
-                                : 0;
-      const uint64_t d = (cur[size_t(e)] >= base) ? (cur[size_t(e)] - base) : cur[size_t(e)];
-      delta[size_t(e)] = d;
-      layer_sum += d;
-    }
-    if (layer_sum == 0) continue;
-    (void)out_preview->observe_active_decode(phys, delta);
-  }
-  return out_preview->version() != prev_ver;
+exec::DecodeRoutes Engine::sample_decode_routes(int rounds) {
+  // The caller holds resource_plan_mu_ through the preview solve. Counters are per model.
+  const uint64_t epoch = generation_epoch();
+  if (generations() != 1) return {};
+  return {read_router_hits(/*commit=*/false), rounds, epoch, plan_allocator_.epoch()};
 }
 
 void Engine::clear_active_decode_heat() {
@@ -4377,27 +4369,12 @@ bool Engine::ingest_router_hits(bool is_decode, bool mid_decode) {
   uint64_t hot_delta_routes = 0;
   int updated_layers = 0;
   const uint64_t prev_ver = expert_heat_.version();
-  for (const auto& [phys, visit] : phys_to_first_visit_) {
-    const auto eit = phys_expert_count_.find(phys);
-    if (eit == phys_expert_count_.end() || eit->second <= 0) continue;
-    const int E = eit->second;
-    std::vector<uint64_t> cur(size_t(E), 0);
-    uint64_t distinct = 0, cold_rows = 0;
-    if (api_->router_hits(bm_, visit, &distinct, &cold_rows, cur.data(), E) != 0) continue;
-    auto& prev = last_router_hits_by_phys_[phys];
-    if (prev.size() != size_t(E)) prev.assign(size_t(E), 0);
-    std::vector<uint64_t> delta(size_t(E), 0);
-    uint64_t layer_sum = 0;
-    const auto res_it = active_res_by_phys.find(phys);
-    for (int e = 0; e < E; ++e) {
-      const uint64_t d = (cur[size_t(e)] >= prev[size_t(e)]) ? (cur[size_t(e)] - prev[size_t(e)]) : cur[size_t(e)];
-      delta[size_t(e)] = d;
-      layer_sum += d;
-      if (is_decode && opt_.verbose && d > 0 && res_it != active_res_by_phys.end() && res_it->second.count(e) != 0) {
-        hot_delta_routes += d;
-      }
+  for (const auto& [phys, delta] : read_router_hits(/*commit=*/true)) {
+    const uint64_t layer_sum = std::accumulate(delta.begin(), delta.end(), uint64_t(0));
+    if (const auto it = active_res_by_phys.find(phys); it != active_res_by_phys.end()) {
+      for (int e : it->second)
+        if (size_t(e) < delta.size()) hot_delta_routes += delta[size_t(e)];
     }
-    prev = std::move(cur);
     if (layer_sum == 0 && !(is_decode && !mid_decode && expert_heat_.has_active_decode(phys))) continue;
     total_delta_routes += layer_sum;
     const bool moved = !is_decode ? expert_heat_.observe_prompt(phys, delta)

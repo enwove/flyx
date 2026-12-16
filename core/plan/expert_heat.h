@@ -21,6 +21,8 @@
 
 namespace flyx::plan {
 
+using RouterHits = std::map<int, std::vector<uint64_t>>;  // physical layer -> logical expert
+
 class ExpertHeatTable {
  public:
   struct LayerStats {

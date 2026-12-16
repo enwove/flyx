@@ -1144,10 +1144,16 @@ bool Generation::round(bool wait, bool* busy) {
     stage_due_ = false;
   }
   if (unified_active_ && unified_replan_due_ && !in_flight_) {
+    std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
     if (pending_rebalance_transfer_ms_) {
-      (void)e_->ingest_router_hits(/*is_decode=*/true, /*mid_decode=*/true);
-      unified_last_rebalance_round_ = result_.usage.rounds;
+      // Refit on all completed routes only after the policy has paid for itself out of sample.
+      if (previous_routes_.generation_epoch == e_->generation_epoch() &&
+          previous_routes_.layout_epoch == e_->plan_allocator().epoch())
+        (void)e_->ingest_router_hits(/*is_decode=*/true, /*mid_decode=*/true);
+      else
+        pending_rebalance_transfer_ms_.reset();
     }
+    previous_routes_ = {};
     std::string dec_err;
     if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
@@ -1399,6 +1405,7 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
+  previous_routes_ = {};
   pending_rebalance_transfer_ms_.reset();
 }
 
@@ -1460,18 +1467,18 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   if (!unified_active_ || !launching_ || batched_ || unified_replan_due_) return;
   const int64_t remaining_tok = (max_new_ > 0) ? std::max<int64_t>(0, max_new_ - int64_t(emitted_)) : 0;
   if (max_new_ > 0 && remaining_tok < 64) return;
-  plan::ExpertHeatTable preview;
-  if (!e_->sample_router_hits_preview(&preview)) return;
-
-  const int total_rounds = std::max(1, result_.usage.rounds);
-  const double elapsed_rounds = double(std::max(1, total_rounds - unified_last_rebalance_round_));
+  std::lock_guard<std::recursive_mutex> lock(e_->resource_plan_mu());
+  const int total_rounds = result_.usage.rounds;
+  const auto prefix = std::exchange(previous_routes_, e_->sample_decode_routes(total_rounds));
+  if (prefix.hits.empty() || previous_routes_.hits.empty()) return;
+  const double elapsed_rounds = double(total_rounds - prefix.rounds);
   const double tok_per_round = std::max(1.0, double(emitted_) / double(total_rounds));
   const double rem_rounds_cap = (max_new_ > 0) ? (double(remaining_tok) / tok_per_round) : 0.0;
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
   const plan::RebalanceEval ev =
-      unified_loop_.evaluate_mid_decode_rebalance(dec_work, preview, elapsed_rounds, rem_rounds_cap);
+      unified_loop_.evaluate_mid_decode_rebalance(dec_work, prefix, previous_routes_, rem_rounds_cap);
   if (!ev.worth_swapping) {
     if (e_->options().verbose && ev.added_experts >= 8) {
       log::info("flyx: ski-rental mid-decode check skipped at tok=%d (round=%d, +%d/-%d experts, "

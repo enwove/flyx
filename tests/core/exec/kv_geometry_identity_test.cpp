@@ -245,6 +245,7 @@ int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return 
 // The engine-owned parts every session's loop shares: one planner, one allocator, one backend (as Engine has).
 struct Harness {
   BuildLog log;
+  ExpertHeatTable heat;
   flyx::test::StubModel model;
   HardwareSpeeds speeds = flyx::test::default_test_speeds();
   UnifiedPlanner planner;
@@ -264,6 +265,7 @@ struct Harness {
     c.planner = &planner;
     c.allocator = &alloc;
     c.speeds = &speeds;
+    c.expert_heat = &heat;
     c.model_name = "geo";
     c.snapshot_state = [this](const WorkBatch&) {
       ++snapshots;
@@ -434,6 +436,12 @@ void test_treeless_requests_carry_geometry() {
   CHECK(h.log.count() > 0 && h.log.refused == 0 && h.log.all_since(0, off.get()));
 }
 
+void preview_rebalance(UnifiedExecutionLoop& loop, const WorkBatch& work) {
+  const DecodeRoutes prefix{{{0, {2048, 0}}}, 32};
+  const DecodeRoutes now{{{0, {4096, 0}}}, 64};
+  (void)loop.evaluate_mid_decode_rebalance(work, prefix, now, 64.0);
+}
+
 // The mid-decode rebalance evaluation builds its manifests on the session's geometry too (its own decode request).
 void test_rebalance_carries_session_geometry() {
   Harness h;
@@ -442,8 +450,7 @@ void test_rebalance_carries_session_geometry() {
   loop.bind(h.ctx(), binding(owner));
   CHECK(loop.prepare_step(prompt(kPrompt, 0)).ok && loop.prepare_step(round_at(kPrompt)).ok);
   const size_t from = h.log.count();
-  ExpertHeatTable heat;
-  (void)loop.evaluate_mid_decode_rebalance(round_at(kPrompt + 1), heat, 1.0, 64.0);
+  preview_rebalance(loop, round_at(kPrompt + 1));
   CHECK(h.log.count() > from && h.log.all_since(from, owner.get()) && h.log.refused == 0);
 }
 
@@ -925,8 +932,7 @@ void test_short_session_loop_prefill_decode_rebalance() {
   // The mid-decode rebalance evaluation builds on the session's geometry at its capacity (no refusal).
   const size_t builds = h.log.count();
   refused0 = h.log.refused;
-  ExpertHeatTable heat;
-  (void)loop.evaluate_mid_decode_rebalance(short_batch(1, at + kPrompt + 1, true, geo, kShortCtx), heat, 1.0, 64.0);
+  preview_rebalance(loop, short_batch(1, at + kPrompt + 1, true, geo, kShortCtx));
   CHECK(h.log.count() > builds && h.log.all_since(builds, geo.get()) && h.log.refused == refused0);
 
   // Past the session's capacity: refused by the geometry, never truncated to fit.

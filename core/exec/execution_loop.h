@@ -33,6 +33,15 @@
 
 namespace flyx::exec {
 
+// Cumulative since the last ingest. A different session mix or placement starts a new observation.
+struct DecodeRoutes {
+  plan::RouterHits hits;
+  int rounds = 0;
+  uint64_t generation_epoch = 0, layout_epoch = 0;
+
+  plan::RouterHits since(const DecodeRoutes& prefix) const;
+};
+
 struct LoopContext {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bmodel = nullptr;
@@ -125,11 +134,9 @@ class UnifiedExecutionLoop {
   // Observe only actual expert swaps in this request, never a prefill return or a KV bucket change.
   void observe_rebalance(double transfer_ms, const PreparedStep& step);
 
-  // Read-only competitive Ski-Rental evaluation for mid-decode expert rebalancing under a preview ExpertHeatTable.
-  // Never mutates planner caches, allocator active state, or backend residency.
-  plan::RebalanceEval evaluate_mid_decode_rebalance(const plan::WorkBatch& work,
-                                                    const plan::ExpertHeatTable& preview_heat,
-                                                    double elapsed_rounds, double remaining_rounds_cap) const;
+  // Rank on the prefix and price on later routes. Neither sample mutates the planner cache or residency.
+  plan::RebalanceEval evaluate_mid_decode_rebalance(const plan::WorkBatch& work, const DecodeRoutes& prefix,
+                                                    const DecodeRoutes& current, double remaining_rounds_cap) const;
 
   // Stage 5 of the unified loop: push observed ExecutionMetrics asynchronously (rate-limited on decode rounds).
   // A decode round counts as one round here and is pushed only if sample_decode_round grants it.  A caller that asks

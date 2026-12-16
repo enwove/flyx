@@ -302,14 +302,35 @@ void UnifiedExecutionLoop::observe_rebalance(double transfer_ms, const PreparedS
   publish_overhead_ms_ += (extra - publish_overhead_ms_) / ++observed_swaps_;
 }
 
-plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const plan::WorkBatch& work,
-                                                                        const plan::ExpertHeatTable& preview_heat,
-                                                                        double elapsed_rounds,
-                                                                        double remaining_rounds_cap) const {
-  plan::RebalanceEval ev;
-  if (!bound() || !ctx_.speeds || ctx_.allocator->active_phase() != 1) return ev;
+plan::RouterHits DecodeRoutes::since(const DecodeRoutes& prefix) const {
+  if (prefix.rounds <= 0 || rounds <= prefix.rounds || generation_epoch != prefix.generation_epoch ||
+      layout_epoch != prefix.layout_epoch || hits.size() != prefix.hits.size()) return {};
+  plan::RouterHits tail;
+  for (const auto& [layer, counts] : hits) {
+    const auto old = prefix.hits.find(layer);
+    if (old == prefix.hits.end() || old->second.size() != counts.size()) return {};
+    auto& delta = tail[layer];
+    delta.reserve(counts.size());
+    for (size_t i = 0; i < counts.size(); ++i) {
+      if (counts[i] < old->second[i]) return {};  // counter reset
+      delta.push_back(counts[i] - old->second[i]);
+    }
+  }
+  return tail;
+}
 
-  if (ctx_.allocator->active_layers().empty()) return ev;
+plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
+    const plan::WorkBatch& work, const DecodeRoutes& prefix, const DecodeRoutes& current,
+    double remaining_rounds_cap) const {
+  if (!bound() || !ctx_.speeds || !ctx_.expert_heat || ctx_.allocator->active_phase() != 1 ||
+      ctx_.allocator->active_layers().empty()) return {};
+  const auto held_out = current.since(prefix);
+  if (held_out.empty()) return {};
+  plan::ExpertHeatTable preview_heat = *ctx_.expert_heat;
+  const auto version = preview_heat.version();
+  for (const auto& [layer, counts] : prefix.hits) preview_heat.observe_active_decode(layer, counts);
+  if (preview_heat.version() == version) return {};
+
   const plan::BuildManifestForRequestFn build_manifest = manifest_builder(ctx_, bound_model_.session.kv_geometry);
 
   plan::PlanRequest preq;
@@ -327,14 +348,14 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const pl
 
   const int64_t post_ctx = work.post_ctx();
   const plan::UnifiedPlan cand = ctx_.planner->solve_decode_layout(preq, post_ctx, /*use_cache=*/false);
-  if (!cand.ok || cand.layout_hash == state.active_layout_hash) return ev;
+  if (!cand.ok || cand.layout_hash == state.active_layout_hash) return {};
 
   // The solved layout owns its manifest, including the actual index mode and session binding.
   const int64_t active_ctx = std::max<int64_t>(post_ctx, 1);
-  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, preview_heat, *ctx_.speeds,
+  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *ctx_.speeds,
                                              state.fixed_host_pageable_keys, active_ctx,
-                                             ctx_.estimate_step_work, elapsed_rounds, remaining_rounds_cap,
-                                             publish_overhead_ms_);
+                                             ctx_.estimate_step_work, current.rounds - prefix.rounds,
+                                             remaining_rounds_cap, publish_overhead_ms_);
 }
 
 bool UnifiedExecutionLoop::sample_decode_round(double round_ms) {

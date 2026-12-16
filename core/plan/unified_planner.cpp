@@ -3464,7 +3464,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
 
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
-    const ExpertHeatTable& heat, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
+    const RouterHits& held_out, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
     double publish_overhead_ms) {
@@ -3563,9 +3563,15 @@ RebalanceEval evaluate_mid_decode_rebalance(
       per_byte_save = std::max(0.0, 1.0 / speeds.cpu_cold_bytes_per_ms - 1.0 / hbm_rate);
     }
 
+    // Selecting and pricing on the same routes rewards even random fluctuations near the cutoff.
+    const auto sample = held_out.find(p);
+    if (sample == held_out.end() || sample->second.size() != experts.size()) return {};
+    const auto& counts = sample->second;
+    const double total = std::accumulate(counts.begin(), counts.end(), 0.0);
+    if (total == 0.0) return {};
     total_weight += double(visits);
     for (int e = 0; e < lr.total_experts; ++e) {
-      const double p_e = std::clamp(heat.expert_share(p, e, lr.total_experts), 0.0, 1.0);
+      const double p_e = double(counts[size_t(e)]) / total;
       const auto& [e_bytes, e_key, in_cur, in_cand] = experts[size_t(e)];
       if (in_cur) cur_hit_weighted += double(visits) * p_e;
       if (in_cand) new_hit_weighted += double(visits) * p_e;
@@ -3610,9 +3616,8 @@ RebalanceEval evaluate_mid_decode_rebalance(
   ev.transfer_ms = speeds.price_transition_ms(tr);
   ev.swap_cost_ms = ev.transfer_ms + std::max(0.0, publish_overhead_ms) + graph_recapture_ms;
 
-  // 2-competitive online Ski-Rental decision (no output-length oracle):
-  // Trigger a swap once cumulative rent already paid (`elapsed_rounds * saving_per_round_ms`) covers `swap_cost_ms`,
-  // provided remaining budget (when bounded by max_tokens) can still amortize at least 1.5x the swap cost.
+  // Charge rent only for rounds after the proposal's sample cutoff. The remaining token
+  // budget is an upper bound on how long a swap has to pay off, not an output-length prediction.
   const bool enough_swaps = (ev.added_experts >= 8);
   const bool enough_saving = (ev.saving_per_round_ms > 0.05);
   const bool rent_paid = (std::max(0.0, elapsed_rounds) * ev.saving_per_round_ms >= ev.swap_cost_ms);
