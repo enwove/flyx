@@ -8,11 +8,9 @@
 //         -> MoE (MoE dense weights, scratch)
 //              -> Expert[0..127] (packed back-to-back in the layer's expert VA range)
 //
-// Traversing the tree produces a ResourceManifest in either:
-//   * Mode A (StepGranularity::layer_visit): one step per layer visit per sub-batch;
-//   * Mode B (StepGranularity::leaf):        Attention and MoE as separate steps.
-// Supports arbitrary expert group sizes (1 = per-expert leaf objects, 8 = today's grid), subtree-inherited node
-// placement rules, per-object valid_bytes(request, step), and host_compute splitting for MoE leaves.
+// Traversing the tree produces a layer-visit ResourceManifest (one step per layer visit per sub-batch).
+// Supports arbitrary expert group sizes (1 = per-expert leaf objects, 8 = today's grid) and per-object
+// valid_bytes(request, step).
 #pragma once
 
 #include <cstdint>
@@ -82,13 +80,9 @@ InklingTreeSpec spec_from_layout(const Layout& layout);
 // Build the nested ModuleNode tree for Inkling-2-Mini.
 interfaces::ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec);
 
-// Traverse a model tree for `request` and emit a ResourceManifest + provenance + per-step CPU/GPU compute splits.
-// When `placement` is provided, rules attach to tree nodes and inherit down subtrees; objects placed at
-// ObjectLocation::host_compute are split out of GPU StepUses into StepComputeSplit::cpu_objects so the walk never
-// pulls them.
+// Traverse a model tree for `request` and emit a ResourceManifest.
 interfaces::GeneratedManifest generate_manifest(const interfaces::ModuleNode& tree,
                                                 const interfaces::ManifestRequest& request,
-                                                const interfaces::ManifestGenOptions& options = {},
-                                                const interfaces::TreePlacementSpec* placement = nullptr);
+                                                const interfaces::ManifestGenOptions& options = {});
 
 }  // namespace flyx::models::inkling2

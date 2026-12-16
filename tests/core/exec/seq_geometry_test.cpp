@@ -583,7 +583,7 @@ void test_tree_sized_from_geometry() {
   check(snap.refresh(&api, bm_a(), layout_of(4096, FLYX_PAGED_KV_OWNER), &err), "tree: the load's geometry asked");
   const auto geo = snap.get();
   const auto build = [&](const ManifestRequest& r) {
-    return models::common::generate_tree_manifest(tree, with_default_kv_geometry(r, geo), {}, nullptr, nullptr)
+    return models::common::generate_tree_manifest(tree, with_default_kv_geometry(r, geo), {})
         .manifest;
   };
   // K and V are one object each a visit (one bf16 plane of kv_cap slots: no FP8 scales with kv_fp8 off).
@@ -626,8 +626,7 @@ void test_tree_sized_from_geometry() {
   short_primary.kv_geometry = short_geo;
   const exec::LoadManifests short_lm = exec::build_load_manifests(
       short_primary, true, 0, load_capacity_round_rows(short_geo.get()), [&](const ManifestRequest& r) {
-        return models::common::generate_tree_manifest(tree, with_default_kv_geometry(r, short_geo), {}, nullptr,
-                                                      nullptr)
+        return models::common::generate_tree_manifest(tree, with_default_kv_geometry(r, short_geo), {})
             .manifest;
       });
   check(contains(short_lm.error, "cache_home names 1 caches; the manifest declares 2") && !short_lm.stated,

@@ -1495,7 +1495,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     wp.host_tier.assign(N, int8_t(FLYX_RES_HOST_NONE));
     for (const ResourceObject& o : m.objects) {
       const size_t id = size_t(o.id);
-      wp.compute_target[id] = uint8_t(interfaces::compute_target_of(locs[id]));
+      const ObjectLocation loc = locs[id];
+      wp.compute_target[id] = uint8_t(loc == ObjectLocation::host_compute ? FLYX_RES_COMPUTE_CPU
+                                      : loc == ObjectLocation::host_read  ? FLYX_RES_COMPUTE_GPU_HOST_READ
+                                                                          : FLYX_RES_COMPUTE_GPU);
       if (wp.keep[id] == Keep::host_read || wp.keep[id] == Keep::streamed) {
         const bool pageable = req.state.pageable_weights_only && is_weight_kind(o.kind);
         wp.host_pageable[id] = pageable;
@@ -1927,8 +1930,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             // routes before the router runs. Do not also charge mapped reads or remove this GPU work below.
             const double routes = double(dec_rows) * std::max(w.moe_top_k, 1);
             const double hit = 1.0 - std::pow(1.0 - std::clamp(obj_sh, 0.0, 1.0), routes);
-            const auto copy = req.speeds->lookup_pcie_transfer(obj.bytes, /*host_to_device=*/true, /*pinned=*/false);
-            step_sum += hit * (copy.ms + kExpertPageableLaunchMs);
+            const double copy_ms = req.speeds->pcie_transfer_ms(obj.bytes, /*host_to_device=*/true, /*pinned=*/false);
+            step_sum += hit * (copy_ms + kExpertPageableLaunchMs);
           } else {
             pcie_weight_bytes += b;
           }

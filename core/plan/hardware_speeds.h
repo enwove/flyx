@@ -133,7 +133,7 @@ struct ExecutionMetrics {
 };
 
 // Measured hardware capabilities for one loaded device + host pair.
-class HardwareSpeeds final : public interfaces::SpeedTableView {
+class HardwareSpeeds final {
  public:
   // Measured bus & memory transfer rates (bytes / ms).
   double pcie_h2d_bytes_per_ms = 0.0;       // pinned host -> device DMA rate
@@ -248,15 +248,11 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   // Single authoritative full-duplex transition pricer (H2D pinned/pageable + KV reload || D2H + VMM granules).
   TransitionTiming price_transition_components(const TransitionBytes& tr) const;
   double price_transition_ms(const TransitionBytes& tr) const;
+  double pcie_transfer_ms(uint64_t bytes, bool host_to_device, bool pinned) const;
 
   // Online EWMA refinement from observed execution metrics: only the rates a clean window identifies (see
   // ExecutionMetrics), Huber-bounded steps; bumps price_revision on any change, version on >= 15% drift.
   bool ingest(const ExecutionMetrics& m);
-
-  // interfaces::SpeedTableView implementation (bridges ModelTree leaf compute_time_fn cleanly).
-  interfaces::LeafComputeTime lookup_compute(const std::string& kernel, const interfaces::LayerDims& dims, int rows,
-                                             int64_t context_pos, bool prefill) const override;
-  interfaces::LeafComputeTime lookup_pcie_transfer(uint64_t bytes, bool host_to_device, bool pinned) const override;
 };
 
 // Bounded thread-safe queue decoupling hot execution paths from HardwareSpeeds updates.

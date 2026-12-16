@@ -88,13 +88,11 @@ using interfaces::ManifestRequest;
 using interfaces::ModuleKind;
 using interfaces::ModuleNode;
 using interfaces::ObjectKind;
-using interfaces::ObjectLocation;
 using interfaces::OwnerKind;
 using interfaces::PagedKvMode;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 using interfaces::SessionKvGeometry;
-using interfaces::StepGranularity;
 using interfaces::StepKind;
 using models::qwen4exp::generate_qwen4_manifest;
 using models::qwen4exp::Qwen4KvHome;
@@ -197,8 +195,7 @@ Qwen4LedgerFacts ple_disk() {
 // Refused with its reason in the manifest, and nothing else stated.
 bool refused_with(const Qwen4Manifest& q, const std::string& because) {
   const ResourceManifest& man = q.gen.manifest;
-  return q.refused() && has(man.refusal, because) && man.objects.empty() && man.steps.empty() &&
-         q.gen.provenance.empty() && q.gen.step_splits.empty();
+  return q.refused() && has(man.refusal, because) && man.objects.empty() && man.steps.empty();
 }
 
 // Every description weight claimed exactly once by the trunk, and the claimed sum.
@@ -622,7 +619,7 @@ std::map<uint64_t, uint64_t> keyed(const ResourceManifest& man, bool weights) {
 
 // A manifest generated with some objects left out against the one generated with all of them (the same request on an
 // all-paged geometry): the same objects but the left-out ones, in order, renumbered; every step's uses the same but
-// the left-out ones'; provenance, compute splits and placement renumbered with them.
+// the left-out ones'.
 void check_left_out(const std::string& m, const GeneratedManifest& got, const GeneratedManifest& all,
                     const std::vector<Qwen4KvHome>& home) {
   auto out_of = [&](const ResourceObject& o) {
@@ -634,10 +631,9 @@ void check_left_out(const std::string& m, const GeneratedManifest& got, const Ge
     if (!out_of(o)) want_keys.push_back(o.key);
   for (const auto& o : got.manifest.objects) got_keys.push_back(o.key);
   check(!want_keys.empty() && got_keys == want_keys, m + ": the objects but the left-out K/V, in order");
-  bool ids = got.provenance.size() == got.manifest.objects.size();
-  for (size_t i = 0; i < got.manifest.objects.size() && ids; ++i)
-    ids = got.manifest.objects[i].id == int(i) && got.provenance[i].object_id == int(i);
-  check(ids, m + ": ids and provenance renumbered in order");
+  bool ids = true;
+  for (size_t i = 0; i < got.manifest.objects.size() && ids; ++i) ids = got.manifest.objects[i].id == int(i);
+  check(ids, m + ": ids renumbered in order");
   using Use = std::tuple<uint64_t, int, uint64_t, int, uint64_t, uint64_t, uint64_t, uint64_t>;
   auto uses = [](const GeneratedManifest& g, size_t s, const auto& keep) {
     std::vector<Use> out;
@@ -654,27 +650,6 @@ void check_left_out(const std::string& m, const GeneratedManifest& got, const Ge
     steps = uses(got, s, [](const ResourceObject&) { return true; }) ==
             uses(all, s, [&](const ResourceObject& o) { return !out_of(o); });
   check(steps, m + ": every step's uses but the left-out K/V's, the same");
-  bool splits = got.step_splits.size() == all.step_splits.size();
-  for (size_t s = 0; s < got.step_splits.size() && splits; ++s) {
-    auto keys = [](const GeneratedManifest& g, const std::vector<int>& ids) {
-      std::vector<uint64_t> out;
-      for (int id : ids) out.push_back(g.manifest.objects[size_t(id)].key);
-      return out;
-    };
-    splits = keys(got, got.step_splits[s].gpu_objects) == keys(all, all.step_splits[s].gpu_objects) &&
-             keys(got, got.step_splits[s].cpu_objects) == keys(all, all.step_splits[s].cpu_objects);
-  }
-  check(splits, m + ": compute splits name the same objects");
-  bool placement = got.placement.locations.size() == (all.placement.locations.empty() ? 0 : got_keys.size()) &&
-                   got.placement.hold_between_uses.size() == got.placement.locations.size();
-  for (size_t i = 0, j = 0; placement && i < all.manifest.objects.size(); ++i) {
-    if (out_of(all.manifest.objects[i])) continue;
-    if (!all.placement.locations.empty())
-      placement = got.placement.locations[j] == all.placement.locations[i] &&
-                  got.placement.hold_between_uses[j] == all.placement.hold_between_uses[i];
-    ++j;
-  }
-  check(placement, m + ": placement renumbered with the objects");
 }
 
 // The weights the CUDA backend used to keep resident outside every object (each PLE layer's key, value, conv and
@@ -1057,63 +1032,35 @@ void check_mixed(const std::string& m, const Qwen4Trunk& t, const ModuleNode& tr
         ManifestGenOptions{});
     check(refused_with(q, "without an indexer"), at + ": a hosted QSA cache without an indexer refused: " + q.reason());
   }
-  // Experts computed on the host, the K/V read from it: placement and compute splits name objects by id.
-  interfaces::TreePlacementSpec spec;
-  spec.default_location = ObjectLocation::resident;
-  interfaces::TreePlacementRule experts_on_host;
-  experts_on_host.object_kind = ObjectKind::expert_group;
-  experts_on_host.location = ObjectLocation::host_compute;
-  interfaces::TreePlacementRule kv_on_host;
-  kv_on_host.object_kind = ObjectKind::kv_exact;
-  kv_on_host.location = ObjectLocation::host_read;
-  kv_on_host.hold_between_uses = 1;
-  spec.rules = {experts_on_host, kv_on_host};
   ManifestRequest pre = continuation(37, 16, 11, ctx), dec = round_at(48, ctx, kv_fp8);
   pre.kv_fp8 = kv_fp8;
   for (const ManifestRequest& r : {pre, dec}) {
-    const std::string here = at + (r.phase == ManifestPhase::decode ? " decode" : " prefill");
-    const interfaces::TreePlacementSpec* const places[] = {nullptr, &spec};
-    for (const interfaces::TreePlacementSpec* place : places) {
-      const std::string there = here + (place ? " placed" : "");
-      const Qwen4Manifest all = generate_qwen4_manifest(tree, t, bound(r, paged), ManifestGenOptions{}, place);
-      const Qwen4Manifest q = generate_qwen4_manifest(tree, t, bound(r, mixed), ManifestGenOptions{}, place);
-      check(!all.refused() && !q.refused(), there + ": generated: " + all.reason() + q.reason());
-      if (all.refused() || q.refused()) continue;
-      bool homes = true;
-      for (const TrunkLayer& L : t.layers)
-        homes = homes && q.kv_home[size_t(L.layer)] == (!L.attention    ? Qwen4KvHome::none
-                                                        : &L == hosted ? Qwen4KvHome::hosted_qsa
-                                                        : &L == arena  ? Qwen4KvHome::session_arena
-                                                                       : Qwen4KvHome::paged_object);
-      check(homes, there + ": each visit's home from its own cache's");
-      check(count_kind(q.gen.manifest, ObjectKind::kv_exact) == 2 * (attention_layers(t) - 2),
-            there + ": K/V objects on the paged visits only");
-      check_left_out(there, q.gen, all.gen, q.kv_home);
-      if (place) {
-        bool located = q.gen.placement.locations.size() == q.gen.manifest.objects.size();
-        for (size_t i = 0; located && i < q.gen.manifest.objects.size(); ++i) {
-          const ObjectKind k = q.gen.manifest.objects[i].kind;
-          located = q.gen.placement.locations[i] == (k == ObjectKind::expert_group ? ObjectLocation::host_compute
-                                                     : k == ObjectKind::kv_exact   ? ObjectLocation::host_read
-                                                                                   : ObjectLocation::resident);
-        }
-        int cpu = 0;
-        for (const auto& sp : q.gen.step_splits)
-          for (int id : sp.cpu_objects) cpu += q.gen.manifest.objects[size_t(id)].kind == ObjectKind::expert_group;
-        check(located && cpu > 0, there + ": each object's placement its own after the K/V left out");
-      }
-      if (r.phase == ManifestPhase::decode && !place) check_round(there, t, q, r, 48);
-      const Qwen4Ledger led = reconcile_qwen4_manifest(q, t, r, ple_disk());
-      int paged_lines = 0, arena_lines = 0, hosted_lines = 0;
-      for (const auto& e : led.entries) {
-        if (!has(e.what, " K/V")) continue;
-        paged_lines += has(e.payer, "kv_exact objects") && e.known;
-        arena_lines += has(e.what, "arena") && e.known && e.bytes > 0 && has(e.payer, "unpaged_device");
-        hosted_lines += has(e.what, "hosted QSA") && !e.known && has(e.payer, "qsa_round_bytes");
-      }
-      check(led.ok && paged_lines == attention_layers(t) - 2 && arena_lines == 1 && hosted_lines == 1,
-            there + ": the ledger names each home's payer: " + led.reason);
+    const std::string there = at + (r.phase == ManifestPhase::decode ? " decode" : " prefill");
+    const Qwen4Manifest all = generate_qwen4_manifest(tree, t, bound(r, paged), ManifestGenOptions{});
+    const Qwen4Manifest q = generate_qwen4_manifest(tree, t, bound(r, mixed), ManifestGenOptions{});
+    check(!all.refused() && !q.refused(), there + ": generated: " + all.reason() + q.reason());
+    if (all.refused() || q.refused()) continue;
+    bool homes = true;
+    for (const TrunkLayer& L : t.layers)
+      homes = homes && q.kv_home[size_t(L.layer)] == (!L.attention    ? Qwen4KvHome::none
+                                                      : &L == hosted ? Qwen4KvHome::hosted_qsa
+                                                      : &L == arena  ? Qwen4KvHome::session_arena
+                                                                     : Qwen4KvHome::paged_object);
+    check(homes, there + ": each visit's home from its own cache's");
+    check(count_kind(q.gen.manifest, ObjectKind::kv_exact) == 2 * (attention_layers(t) - 2),
+          there + ": K/V objects on the paged visits only");
+    check_left_out(there, q.gen, all.gen, q.kv_home);
+    if (r.phase == ManifestPhase::decode) check_round(there, t, q, r, 48);
+    const Qwen4Ledger led = reconcile_qwen4_manifest(q, t, r, ple_disk());
+    int paged_lines = 0, arena_lines = 0, hosted_lines = 0;
+    for (const auto& e : led.entries) {
+      if (!has(e.what, " K/V")) continue;
+      paged_lines += has(e.payer, "kv_exact objects") && e.known;
+      arena_lines += has(e.what, "arena") && e.known && e.bytes > 0 && has(e.payer, "unpaged_device");
+      hosted_lines += has(e.what, "hosted QSA") && !e.known && has(e.payer, "qsa_round_bytes");
     }
+    check(led.ok && paged_lines == attention_layers(t) - 2 && arena_lines == 1 && hosted_lines == 1,
+          there + ": the ledger names each home's payer: " + led.reason);
   }
 }
 
@@ -1388,9 +1335,6 @@ void check_refusals(const std::string& m, const Qwen4Trunk& t, const ModuleNode&
   r.kv_indexed = true;
   refused_by("indexed attention", r, opts, "indexed");
   refused_by("a prefill past its capacity", bound(continuation(37, 16, kTinyCtx - 30), geo), opts, "past the context");
-  ManifestGenOptions leaf;
-  leaf.granularity = StepGranularity::leaf;
-  refused_by("Mode B", req, leaf, "Mode B");
 
   // Generated: kv_draft (allowed, none declared), the arena's K/V and a hosted QSA cache (the session's own, no
   // objects).

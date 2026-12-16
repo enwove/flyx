@@ -207,8 +207,7 @@ class SyntheticModel final : public Model {
   ResourceManifest resource_manifest(const ManifestRequest& req) const override {
     return build_synthetic_moe_manifest(req);
   }
-  GeneratedManifest generate_tree_manifest(const ManifestRequest& req, const ManifestGenOptions& = {},
-                                           const TreePlacementSpec* = nullptr) const override {
+  GeneratedManifest generate_tree_manifest(const ManifestRequest& req, const ManifestGenOptions& = {}) const override {
     GeneratedManifest gm;
     gm.manifest = build_synthetic_moe_manifest(req);
     return gm;

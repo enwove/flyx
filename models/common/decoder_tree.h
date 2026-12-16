@@ -51,8 +51,7 @@ class DecoderTree {
   const interfaces::ModuleNode* tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) const;
   interfaces::GeneratedManifest manifest(const flyx_model_desc& d, const DecoderTreeSpec& spec,
                                          const interfaces::ManifestRequest& request,
-                                         const interfaces::ManifestGenOptions& opts,
-                                         const interfaces::TreePlacementSpec* placement) const;
+                                         const interfaces::ManifestGenOptions& opts) const;
 
  private:
   mutable std::once_flag once_, q8_once_;

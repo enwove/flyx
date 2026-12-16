@@ -93,10 +93,9 @@ class GptOss final : public Model {
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), tree_spec()); }
-  interfaces::GeneratedManifest generate_tree_manifest(
-      const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
-      const interfaces::TreePlacementSpec* placement = nullptr) const override {
-    return tree_.manifest(desc(), tree_spec(), request, opts, placement);
+  interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
+                                                       const interfaces::ManifestGenOptions& opts = {}) const override {
+    return tree_.manifest(desc(), tree_spec(), request, opts);
   }
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override {
     return generate_tree_manifest(request).manifest;

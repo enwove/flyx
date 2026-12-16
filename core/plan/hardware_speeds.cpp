@@ -584,51 +584,13 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m) {
   return updated;
 }
 
-interfaces::LeafComputeTime HardwareSpeeds::lookup_compute(const std::string& kernel,
-                                                           const interfaces::LayerDims& dims, int rows,
-                                                           int64_t context_pos, bool /*prefill*/) const {
-  if (!valid() || rows <= 0) return {0.0, interfaces::TimeCountedBy::unknown};
-  StepWorkEstimate w;
-  const double r = double(rows);
-  const double h = double(std::max(dims.hidden, 0));
-  const double nh = double(std::max(dims.n_heads, 0));
-  const double nkv = double(std::max(dims.n_kv, 0));
-  const double hd = double(std::max(dims.head_dim, 0));
-  const double inter = double(std::max(dims.inter, 0));
-  const double ctx = double(std::max<int64_t>(context_pos, rows));
-
-  if (kernel.find("attn") != std::string::npos) {
-    const double qkv_proj_flops = 2.0 * r * h * (nh * hd + 2.0 * nkv * hd + nh * hd);
-    const double effective_ctx = (dims.sliding_window > 0) ? std::min(ctx, double(dims.sliding_window)) : ctx;
-    const double sdpa_flops = 4.0 * r * nh * hd * effective_ctx;
-    w.compute_flops = qkv_proj_flops + sdpa_flops;
-    w.attn_flops = sdpa_flops;
-    w.weight_read_bytes = std::max(0.0, dims.attn_qkv_bytes) + std::max(0.0, dims.attn_o_bytes);
-    w.kv_read_bytes = 2.0 * effective_ctx * nkv * hd * 2.0;
-  } else if (kernel.find("moe") != std::string::npos) {
-    const double tk = double(std::max(dims.top_k, 1));
-    const double ne = double(std::max(dims.n_experts, 1));
-    const double einter = double(dims.expert_inter > 0 ? dims.expert_inter : dims.inter);
-    const double touched = ne * interfaces::op_sizing::expected_expert_touch_share(rows, int(tk), int(ne));
-    w.compute_flops = 2.0 * r * tk * (3.0 * h * einter) + 2.0 * r * h * ne;
-    w.weight_read_bytes = touched * std::max(0.0, dims.moe_expert_one_bytes);
-  } else {
-    w.compute_flops = 2.0 * r * (3.0 * h * inter);
-    w.weight_read_bytes = std::max(0.0, dims.dense_ffn_bytes);
-  }
-  return {price_step_compute_ms(w, rows), interfaces::TimeCountedBy::measurement};
-}
-
-interfaces::LeafComputeTime HardwareSpeeds::lookup_pcie_transfer(uint64_t bytes, bool host_to_device,
-                                                                 bool pinned) const {
-  if (bytes == 0) return {0.0, interfaces::TimeCountedBy::measurement};
+double HardwareSpeeds::pcie_transfer_ms(uint64_t bytes, bool host_to_device, bool pinned) const {
+  if (bytes == 0) return 0.0;
   const double pcie = host_to_device ? pcie_h2d_bytes_per_ms : pcie_d2h_bytes_per_ms;
-  if (!(pcie > 0.0)) return {0.0, interfaces::TimeCountedBy::unknown};
+  if (!(pcie > 0.0)) return 0.0;
   double ms = double(bytes) / pcie;
-  if (!pinned && host_to_device && stage_bytes_per_ms > 0.0) {
-    ms = std::max(ms, double(bytes) / stage_bytes_per_ms);
-  }
-  return {ms, interfaces::TimeCountedBy::measurement};
+  if (!pinned && host_to_device && stage_bytes_per_ms > 0.0) ms = std::max(ms, double(bytes) / stage_bytes_per_ms);
+  return ms;
 }
 
 bool SpeedFeedbackQueue::push(const ExecutionMetrics& m) {

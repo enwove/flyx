@@ -186,7 +186,7 @@ struct MoeRig {
     req.build_manifest = [this](const ManifestRequest& mr) {
       const double t0 = now_ms();
       interfaces::ManifestGenOptions opts;
-      auto m = models::common::generate_tree_manifest(tree, mr, opts, nullptr, nullptr).manifest;
+      auto m = models::common::generate_tree_manifest(tree, mr, opts).manifest;
       build_ms += now_ms() - t0;
       ++builds;
       return m;

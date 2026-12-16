@@ -51,7 +51,6 @@ using interfaces::ObjectKind;
 using interfaces::OwnerKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceStep;
-using interfaces::StepGranularity;
 using interfaces::StepKind;
 using interfaces::WeightBlock;
 using interfaces::BoundModelTree;
@@ -219,7 +218,7 @@ std::vector<int64_t> visit0_positions(const ResourceManifest& m) {
 void test_two_chunks_two_slices(const ModuleNode& tree) {
   for (int64_t base : {int64_t(0), int64_t(65536)}) {
     const ManifestRequest r = prefill_request(ManifestOrder::layer_by_layer, 16384, 8192, 4096, base);
-    const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr);
+    const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr);
     const std::string tag = base == 0 ? "fresh 2x2" : "64K continuation 2x2";
     const Seen seen = check_prefill_positions(gm, r, tag);
     check(seen.kinds.count(StepKind::embed) && seen.kinds.count(StepKind::layer) && seen.kinds.count(StepKind::head) &&
@@ -240,7 +239,7 @@ void test_uneven_and_short_tail(const ModuleNode& tree) {
   // 10000 rows: chunks 4096, 4096, 1808; slices of 1500 (the last of each chunk shorter).
   {
     const ManifestRequest r = prefill_request(ManifestOrder::layer_by_layer, 10000, 4096, 1500, 777);
-    const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr);
+    const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr);
     check_prefill_positions(gm, r, "uneven lbl");
     // The visit-0 steps tile [777, 10777) with no gap or overlap.
     std::vector<std::pair<int64_t, int>> spans;
@@ -259,7 +258,7 @@ void test_uneven_and_short_tail(const ModuleNode& tree) {
   // 8200 rows pass-by-pass: two 4096-row chunks and an 8-row tail that is still prefill.
   {
     const ManifestRequest r = prefill_request(ManifestOrder::pass_by_pass, 8200, 4096, 0, 32768);
-    const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr);
+    const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr);
     check_prefill_positions(gm, r, "pbp 8-row tail");
     bool tail_seen = false, tail_ok = true;
     for (const auto& st : gm.manifest.steps) {
@@ -271,25 +270,6 @@ void test_uneven_and_short_tail(const ModuleNode& tree) {
   }
 }
 
-void test_leaf_steps(const ModuleNode& tree) {
-  // One step per leaf: the attention and the MLP step of one slice carry the same position.
-  ManifestGenOptions opts;
-  opts.granularity = StepGranularity::leaf;
-  const ManifestRequest r = prefill_request(ManifestOrder::layer_by_layer, 16384, 8192, 4096, 65536);
-  const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, opts, nullptr, nullptr);
-  check_prefill_positions(gm, r, "leaf 2x2");
-  std::map<std::tuple<int, int, int>, std::set<int64_t>> per_visit_slice;
-  int layer_steps = 0;
-  for (const auto& st : gm.manifest.steps) {
-    if (st.kind != StepKind::layer) continue;
-    ++layer_steps;
-    per_visit_slice[{st.visit, st.chunk, st.slice}].insert(st.pos_begin);
-  }
-  bool same = layer_steps == 2 * int(per_visit_slice.size());
-  for (const auto& [key, ps] : per_visit_slice) same = same && ps.size() == 1;
-  check(same, "leaf 2x2: a visit's attention and MLP steps of one slice share its position");
-}
-
 void test_decode(const ModuleNode& tree) {
   ManifestRequest r;
   r.phase = ManifestPhase::decode;
@@ -297,7 +277,7 @@ void test_decode(const ModuleNode& tree) {
   r.context = 131072;
   r.kv_fp8 = false;
   r.speculation = true;
-  const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr);
+  const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr);
   bool stated = !gm.manifest.steps.empty(), decode = true, round_seen = false;
   for (const auto& st : gm.manifest.steps) {
     stated = stated && st.pos_begin >= 0;
@@ -318,7 +298,7 @@ void test_decode(const ModuleNode& tree) {
 
 void test_hardware_path_reads_positions(const ModuleNode& tree) {
   const ManifestRequest r = prefill_request(ManifestOrder::layer_by_layer, 10000, 4096, 1500, 65536);
-  const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr);
+  const GeneratedManifest gm = models::common::generate_tree_manifest(tree, r, {}, nullptr);
   std::vector<int64_t> got(gm.manifest.steps.size(), -2);
   const plan::StepWorkEstimateFn wfn = [&](int s, int rows, int64_t ctx_pos) {
     got[size_t(s)] = ctx_pos;
@@ -534,7 +514,7 @@ void test_bound_geometry_same_objects(const ModuleNode& tree) {
     std::map<uint64_t, uint64_t> first;
     bool same = true, draft_planes = true, none_refused = true;
     for (size_t i = 0; i < cases.size(); ++i) {
-      const GeneratedManifest gm = models::common::generate_tree_manifest(tree, cases[i].req, {}, nullptr, nullptr);
+      const GeneratedManifest gm = models::common::generate_tree_manifest(tree, cases[i].req, {}, nullptr);
       none_refused = none_refused && gm.manifest.refusal.empty() && !gm.manifest.objects.empty();
       check_bound_sizes(gm.manifest, *g, at + ", " + cases[i].name);
       const auto sig = kv_signature(gm.manifest);
@@ -551,8 +531,8 @@ void test_bound_geometry_same_objects(const ModuleNode& tree) {
     ManifestRequest prompt = cases[0].req, round = cases[4].req;
     prompt.kv_geometry = nullptr;
     round.kv_geometry = nullptr;
-    const GeneratedManifest gp = models::common::generate_tree_manifest(tree, prompt, {}, nullptr, nullptr);
-    const GeneratedManifest gr = models::common::generate_tree_manifest(tree, round, {}, nullptr, nullptr);
+    const GeneratedManifest gp = models::common::generate_tree_manifest(tree, prompt, {}, nullptr);
+    const GeneratedManifest gr = models::common::generate_tree_manifest(tree, round, {}, nullptr);
     const ResourceObject* kp = find_object(gp.manifest, ObjectKind::kv_exact, OwnerKind::visit, 0, 0);
     const ResourceObject* kr = find_object(gr.manifest, ObjectKind::kv_exact, OwnerKind::visit, 0, 0);
     const uint64_t slot = kPlaneRow + kScaleRow;
@@ -573,8 +553,8 @@ void test_bound_geometry_same_access(const ModuleNode& tree) {
     const BoundModelTree bm{&tree, geometry_binding(g, p)};
     const ManifestRequest prompt = bm.make_request(16, false, ManifestOrder::pass_by_pass, 0, 16);
     const ManifestRequest round = bm.make_request(16, true);
-    const GeneratedManifest gp = models::common::generate_tree_manifest(tree, prompt, {}, nullptr, nullptr);
-    const GeneratedManifest gr = models::common::generate_tree_manifest(tree, round, {}, nullptr, nullptr);
+    const GeneratedManifest gp = models::common::generate_tree_manifest(tree, prompt, {}, nullptr);
+    const GeneratedManifest gr = models::common::generate_tree_manifest(tree, round, {}, nullptr);
     bool same = true;
     for (int v = 0; v < 4; ++v) {
       const auto a = visit_state_uses(gp.manifest, v), b = visit_state_uses(gr.manifest, v);
@@ -669,9 +649,9 @@ void test_bound_geometry_windows(const ModuleNode& tree) {
   sb.context_cap = 2048;
   const BoundModelTree bm{&tree, sb};
   const GeneratedManifest gp = models::common::generate_tree_manifest(
-      tree, bm.make_request(1024, false, ManifestOrder::pass_by_pass, 0, 512), {}, nullptr, nullptr);
+      tree, bm.make_request(1024, false, ManifestOrder::pass_by_pass, 0, 512), {}, nullptr);
   const GeneratedManifest gr =
-      models::common::generate_tree_manifest(tree, bm.make_request(16, true), {}, nullptr, nullptr);
+      models::common::generate_tree_manifest(tree, bm.make_request(16, true), {}, nullptr);
   check(gp.manifest.refusal.empty() && kv_signature(gp.manifest) == kv_signature(gr.manifest),
         "short session: prompt and round declare the same K/V objects");
   check_bound_sizes(gp.manifest, *g, "short session");
@@ -679,12 +659,11 @@ void test_bound_geometry_windows(const ModuleNode& tree) {
   check(k1 && k1->bytes == 2080 * (kPlaneRow + kScaleRow), "short session: the 1024-window plane is linear over kv_cap");
 }
 
-// A geometry the request cannot be sized from is refused: a refusal, no objects, steps, provenance or splits.
+// A geometry the request cannot be sized from is refused: a refusal, no objects or steps.
 void test_bound_geometry_refusals(const ModuleNode& tree) {
   auto refused = [&](const ManifestRequest& req, const std::string& tag) {
-    const GeneratedManifest gm = models::common::generate_tree_manifest(tree, req, {}, nullptr, nullptr);
-    const bool ok = !gm.manifest.refusal.empty() && gm.manifest.objects.empty() && gm.manifest.steps.empty() &&
-                    gm.provenance.empty() && gm.step_splits.empty();
+    const GeneratedManifest gm = models::common::generate_tree_manifest(tree, req, {}, nullptr);
+    const bool ok = !gm.manifest.refusal.empty() && gm.manifest.objects.empty() && gm.manifest.steps.empty();
     check(ok, tag + " (" + gm.manifest.refusal + ")");
   };
   auto request = [&](std::shared_ptr<const SessionKvGeometry> g, int rows, bool decode, int64_t pos = 0) {
@@ -712,7 +691,7 @@ void test_bound_geometry_refusals(const ModuleNode& tree) {
     g->cache_home[1] = KvHome::hosted_qsa;
     g->cache_home[4] = KvHome::tiered;
     const GeneratedManifest gm =
-        models::common::generate_tree_manifest(tree, request(g, 16, true), {}, nullptr, nullptr);
+        models::common::generate_tree_manifest(tree, request(g, 16, true), {}, nullptr);
     check(gm.manifest.refusal.empty() && !gm.manifest.steps.empty(),
           "accepted: cache_home may name more caches than the manifest declares");
     check(interfaces::kv_geometry_refusal(request(g, 16, true), 7) != "",
@@ -781,7 +760,6 @@ void test_inkling_bound_geometry() {
   const models::inkling2::Layout L = inkling_layout();
   const ModuleNode tree = models::inkling2::build_inkling_model_tree(models::inkling2::spec_from_layout(L));
   ManifestGenOptions mode_a;
-  mode_a.granularity = StepGranularity::layer_visit;
   mode_a.expert_group_size = 8;
   constexpr int64_t ctx = 33280;
   const uint64_t prow = 2 * 16, srow = 2 * 4, drow = 2 * 2 * 16 * 2;
@@ -879,15 +857,15 @@ void test_hybrid_bound_geometry() {
   const auto g = geometry(kGeoCtx + 64, 4096, 64, 1);
   const BoundModelTree bm{&root, geometry_binding(g)};
   const GeneratedManifest gp = models::common::generate_tree_manifest(
-      root, bm.make_request(8192, false, ManifestOrder::pass_by_pass, 0, 4096), {}, nullptr, nullptr);
-  const GeneratedManifest gr = models::common::generate_tree_manifest(root, bm.make_request(64, true), {}, nullptr, nullptr);
+      root, bm.make_request(8192, false, ManifestOrder::pass_by_pass, 0, 4096), {}, nullptr);
+  const GeneratedManifest gr = models::common::generate_tree_manifest(root, bm.make_request(64, true), {}, nullptr);
   const ResourceObject* k = find_object(gp.manifest, ObjectKind::kv_exact, OwnerKind::visit, 3, 0);
   check(gp.manifest.refusal.empty() && gr.manifest.refusal.empty() && k &&
             k->bytes == uint64_t(g->kv_cap) * (kPlaneRow + kScaleRow) &&
             kv_signature(gp.manifest) == kv_signature(gr.manifest),
         "hybrid: one attention cache over kv_cap, the same objects at prefill and in a 64-row round");
   const BoundModelTree none{&root, geometry_binding(geometry(kGeoCtx + 64, 4096, 64, 0))};
-  check(!models::common::generate_tree_manifest(root, none.make_request(64, true), {}, nullptr, nullptr)
+  check(!models::common::generate_tree_manifest(root, none.make_request(64, true), {}, nullptr)
              .manifest.refusal.empty(),
         "hybrid: a geometry homing none of its one cache is refused");
 }
@@ -898,7 +876,6 @@ int main() {
   const ModuleNode tree = build_tree();
   test_two_chunks_two_slices(tree);
   test_uneven_and_short_tail(tree);
-  test_leaf_steps(tree);
   test_decode(tree);
   test_hardware_path_reads_positions(tree);
   const ModuleNode geo_tree = build_geometry_tree();

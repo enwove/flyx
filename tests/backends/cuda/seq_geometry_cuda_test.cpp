@@ -261,7 +261,7 @@ int main(int argc, char** argv) {
     mreq.speculation = true;
     mreq.expert_group = 1;
     mreq.kv_geometry = geom;
-    auto gm = model->generate_tree_manifest(mreq, {}, {});
+    auto gm = model->generate_tree_manifest(mreq, {});
     auto& man = gm.manifest;
     check(!man.objects.empty(), "tiny manifest non-empty");
     auto wp = flyx::plan::floor_plan(man);

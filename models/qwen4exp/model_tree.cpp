@@ -21,7 +21,6 @@ using interfaces::ManifestRequest;
 using interfaces::ModuleKind;
 using interfaces::ModuleNode;
 using interfaces::ObjectKind;
-using interfaces::StepGranularity;
 using interfaces::WeightBlock;
 using interfaces::WorkspaceItem;
 using interfaces::WorkspaceOp;
@@ -271,8 +270,8 @@ std::vector<int> target_cache_ordinals(const flyx_model_desc& d) {
   return out;
 }
 
-// Leaves the flagged objects out of a generated manifest and renumbers the rest in order (ids, step uses,
-// provenance, compute splits, placement), so the K/V a session holds itself never needs a copy of the tree.
+// Leaves the flagged objects out of a generated manifest and renumbers the rest in order (ids, step uses),
+// so the K/V a session holds itself never needs a copy of the tree.
 void drop_objects(interfaces::GeneratedManifest& gen, const std::vector<uint8_t>& drop) {
   interfaces::ResourceManifest& m = gen.manifest;
   const size_t n = m.objects.size();
@@ -282,33 +281,19 @@ void drop_objects(interfaces::GeneratedManifest& gen, const std::vector<uint8_t>
     if (!drop[i]) to[i] = kept++;
   if (size_t(kept) == n) return;
   // A kept entry before the first dropped one stays in place: moving it onto itself would leave it valid but
-  // unspecified (libstdc++ empties a self-moved string or vector: object names, provenance ancestors).
-  auto compact = [&](auto& v) {
-    if (v.size() != n) return;
-    size_t w = 0;
-    for (size_t i = 0; i < n; ++i) {
-      if (drop[i]) continue;
-      if (w != i) v[w] = std::move(v[i]);
-      ++w;
-    }
-    v.resize(w);
-  };
-  compact(m.objects);
+  // unspecified (libstdc++ empties a self-moved string or vector: object names).
+  size_t w = 0;
+  for (size_t i = 0; i < n; ++i) {
+    if (drop[i]) continue;
+    if (w != i) m.objects[w] = std::move(m.objects[i]);
+    ++w;
+  }
+  m.objects.resize(w);
   for (size_t i = 0; i < m.objects.size(); ++i) m.objects[i].id = int(i);
-  compact(gen.provenance);
-  for (size_t i = 0; i < gen.provenance.size(); ++i) gen.provenance[i].object_id = int(i);
-  compact(gen.placement.locations);
-  compact(gen.placement.hold_between_uses);
   auto gone = [&](int id) { return id < 0 || size_t(id) >= n || drop[size_t(id)]; };
   for (interfaces::ResourceStep& st : m.steps) {
     std::erase_if(st.uses, [&](const interfaces::StepUse& u) { return gone(u.object); });
     for (interfaces::StepUse& u : st.uses) u.object = to[size_t(u.object)];
-  }
-  for (interfaces::StepComputeSplit& sp : gen.step_splits) {
-    for (std::vector<int>* ids : {&sp.gpu_objects, &sp.cpu_objects}) {
-      std::erase_if(*ids, gone);
-      for (int& id : *ids) id = to[size_t(id)];
-    }
   }
 }
 
@@ -833,7 +818,7 @@ uint64_t fixed_state_floor_bytes(const flyx_state& st) {
 }
 
 Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& trunk, const ManifestRequest& req,
-                                      const ManifestGenOptions& opts, const interfaces::TreePlacementSpec* placement) {
+                                      const ManifestGenOptions& opts) {
   Qwen4Manifest out;
   auto add_stores = [&] {
     if (trunk.ple_table >= 0 && out.gen.manifest.refusal.empty())
@@ -857,8 +842,6 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   const int pass = decode ? req.round_rows : req.pass_rows > 0 ? std::min(req.pass_rows, req.rows) : req.rows;
   const int slice = (lbl && req.sub_rows > 0 && req.sub_rows < pass) ? req.sub_rows : pass;
 
-  if (opts.granularity != StepGranularity::layer_visit)
-    refuse("Mode B (leaf steps): the backend's step hook does not split Qwen4's mixer and FFN steps");
   if (req.speculation && !trunk.has_drafter) refuse("speculation: no drafter is declared (no-spec only)");
   // kv_draft only allows a 2-bit draft: the tree declares none, so the generator makes no kv_draft object.
   if (req.kv_indexed) refuse("indexed attention: it reads a 2-bit draft K/V, and Qwen4 declares exact K/V only");
@@ -956,11 +939,11 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
 
   const Needs needs = needs_of(trunk);
   common::ManifestHooks hooks;
-  hooks.attn_workspace_ops = [needs](const common::UnfoldedVisit&, int rows, bool prefill, bool,
+  hooks.attn_workspace_ops = [needs](const common::UnfoldedVisit&, int rows, bool prefill,
                                      const ManifestGenOptions&) -> std::vector<WorkspaceOp> {
     return {generic_workspace(needs, rows, prefill, "layer: generic workspace (estimate)")};
   };
-  hooks.ffn_workspace_ops = [](const common::UnfoldedVisit&, int, bool, bool,
+  hooks.ffn_workspace_ops = [](const common::UnfoldedVisit&, int, bool,
                                const ManifestGenOptions&) -> std::vector<WorkspaceOp> {
     return {};  // the FFN maps the same generic workspace as the mixer
   };
@@ -982,7 +965,7 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   // prefill_program runs the head before a drafter's context (the post-norm tap opens the head's step).
   auto options = opts;
   options.drafter_context_before_head = false;
-  out.gen = common::generate_tree_manifest(tree, req, options, placement, &hooks);
+  out.gen = common::generate_tree_manifest(tree, req, options, &hooks);
   if (out.refused()) {
     out.kv_home.assign(trunk.layers.size(), Qwen4KvHome::none);
     return out;
@@ -1265,14 +1248,14 @@ Qwen4ManifestSource::Qwen4ManifestSource(const flyx_model_desc& desc, std::span<
   tree_ = build_qwen4_model_tree(trunk_);
 }
 
-interfaces::GeneratedManifest Qwen4ManifestSource::generate(const ManifestRequest& req, const ManifestGenOptions& opts,
-                                                            const interfaces::TreePlacementSpec* placement) const {
+interfaces::GeneratedManifest Qwen4ManifestSource::generate(const ManifestRequest& req,
+                                                            const ManifestGenOptions& opts) const {
   if (!refusal_.empty() || (req.phase == ManifestPhase::decode && !trunk_.round_read)) {
     interfaces::GeneratedManifest refused;
     refused.manifest.refusal = !refusal_.empty() ? refusal_ : "decode: " + round_error_;
     return refused;
   }
-  return generate_qwen4_manifest(tree_, trunk_, req, opts, placement).gen;
+  return generate_qwen4_manifest(tree_, trunk_, req, opts).gen;
 }
 
 }  // namespace flyx::models::qwen4exp

@@ -205,15 +205,14 @@ class Gemma4 final : public Model {
     return tree_refusal_.empty() ? tree_.tree(desc(), tree_spec()) : nullptr;
   }
   std::string model_tree_refusal() const override { return tree_refusal_; }
-  interfaces::GeneratedManifest generate_tree_manifest(
-      const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
-      const interfaces::TreePlacementSpec* placement = nullptr) const override {
+  interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
+                                                       const interfaces::ManifestGenOptions& opts = {}) const override {
     if (!tree_refusal_.empty()) {
       interfaces::GeneratedManifest refused;
       refused.manifest.refusal = "no model tree: " + tree_refusal_;
       return refused;
     }
-    return tree_.manifest(desc(), tree_spec(), request, opts, placement);
+    return tree_.manifest(desc(), tree_spec(), request, opts);
   }
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override {
     return generate_tree_manifest(request).manifest;

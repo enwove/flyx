@@ -239,9 +239,8 @@ class Decoder final : public Model {
     return p;
   }
   const interfaces::ModuleNode* model_tree() const override;
-  interfaces::GeneratedManifest generate_tree_manifest(
-      const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
-      const interfaces::TreePlacementSpec* placement = nullptr) const override;
+  interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
+                                                       const interfaces::ManifestGenOptions& opts = {}) const override;
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
 
  private:
@@ -936,14 +935,13 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
 const interfaces::ModuleNode* Decoder::model_tree() const { return tree_route_ ? &tree_ : nullptr; }
 
 interfaces::GeneratedManifest Decoder::generate_tree_manifest(const interfaces::ManifestRequest& request,
-                                                              const interfaces::ManifestGenOptions& opts,
-                                                              const interfaces::TreePlacementSpec* placement) const {
+                                                              const interfaces::ManifestGenOptions& opts) const {
   if (!tree_route_) return {};
   try {
     interfaces::GeneratedManifest gen =
         opts.force_q8_workspace && tree_trunk_q8_.has_drafter
-            ? generate_qwen4_manifest(tree_q8_, tree_trunk_q8_, request, opts, placement).gen
-            : generate_qwen4_manifest(tree_, tree_trunk_, request, opts, placement).gen;
+            ? generate_qwen4_manifest(tree_q8_, tree_trunk_q8_, request, opts).gen
+            : generate_qwen4_manifest(tree_, tree_trunk_, request, opts).gen;
     state_vision_weights(&gen);
     return gen;
   } catch (const std::exception& e) {

@@ -36,15 +36,11 @@ using interfaces::ManifestPhase;
 using interfaces::ManifestRequest;
 using interfaces::ModuleNode;
 using interfaces::ObjectKind;
-using interfaces::ObjectLocation;
 using interfaces::OwnerKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 using interfaces::ResourceStep;
-using interfaces::StepGranularity;
 using interfaces::StepKind;
-using interfaces::TreePlacementRule;
-using interfaces::TreePlacementSpec;
 namespace inkling2 = flyx::models::inkling2;
 
 namespace {
@@ -82,23 +78,6 @@ inkling2::Layout small_layout() {
   return L;
 }
 
-plan::WalkPlan to_walk_plan(const interfaces::ResolvedTreePlacement& rp) {
-  plan::WalkPlan wp;
-  wp.pull_ahead = rp.pull_ahead;
-  wp.hold_between_uses = rp.hold_between_uses;
-  wp.keep.resize(rp.locations.size(), plan::Keep::streamed);
-  for (size_t i = 0; i < rp.locations.size(); ++i) {
-    switch (rp.locations[i]) {
-      case ObjectLocation::resident: wp.keep[i] = plan::Keep::resident; break;
-      case ObjectLocation::streamed: wp.keep[i] = plan::Keep::streamed; break;
-      case ObjectLocation::lent: wp.keep[i] = plan::Keep::lent; break;
-      case ObjectLocation::host_read:
-      case ObjectLocation::host_compute: wp.keep[i] = plan::Keep::host_read; break;
-    }
-  }
-  return wp;
-}
-
 void test_looped_lifetimes_and_alignment() {
   const auto spec = inkling2::spec_from_layout(small_layout());
   const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
@@ -113,7 +92,6 @@ void test_looped_lifetimes_and_alignment() {
 
   for (int g : {1, 8}) {
     ManifestGenOptions opt;
-    opt.granularity = StepGranularity::layer_visit;
     opt.expert_group_size = g;
     const auto gen = inkling2::generate_manifest(tree, req, opt);
     const plan::WalkPlan wp = plan::floor_plan(gen.manifest);
@@ -177,29 +155,23 @@ void test_scattered_hot_coalescing_and_non_streamed_exclusion() {
   dec.round_rows = 1;
   dec.context = 1200;
 
-  // Keep dense, KV, ShortConv, head, graph resident; embed host_read; experts {0, 5, 10, 15} resident, rest streamed.
+  // Keep dense, KV, ShortConv, head resident; embed host_read; experts {0, 5, 10, 15} resident, rest streamed.
   // Contiguous cold runs per layer: [1..4] (4), [6..9] (4), [11..14] (4) -> 3 coalesced copies per layer visit!
-  TreePlacementSpec tp;
-  tp.default_location = ObjectLocation::resident;
-  TreePlacementRule cold_exp;
-  cold_exp.object_kind = ObjectKind::expert_group;
-  cold_exp.location = ObjectLocation::streamed;
-  tp.rules.push_back(cold_exp);
-  TreePlacementRule hot_exp;
-  hot_exp.object_kind = ObjectKind::expert_group;
-  hot_exp.experts = {0, 5, 10, 15};
-  hot_exp.location = ObjectLocation::resident;
-  tp.rules.push_back(hot_exp);
-  TreePlacementRule emb_r;
-  emb_r.object_kind = ObjectKind::embed_weights;
-  emb_r.location = ObjectLocation::host_read;
-  tp.rules.push_back(emb_r);
-
   ManifestGenOptions opt;
-  opt.granularity = StepGranularity::layer_visit;
   opt.expert_group_size = 1;
-  const auto gen = inkling2::generate_manifest(tree, dec, opt, &tp);
-  const plan::WalkPlan wp = to_walk_plan(gen.placement);
+  const auto gen = inkling2::generate_manifest(tree, dec, opt);
+  plan::WalkPlan wp;
+  wp.keep.assign(gen.manifest.objects.size(), plan::Keep::resident);
+  for (size_t i = 0; i < gen.manifest.objects.size(); ++i) {
+    const auto& o = gen.manifest.objects[i];
+    if (o.kind == ObjectKind::embed_weights) {
+      wp.keep[i] = plan::Keep::host_read;
+    } else if (o.kind == ObjectKind::expert_group) {
+      const uint32_t e = o.expert_first;
+      const bool hot = (e == 0 || e == 5 || e == 10 || e == 15);
+      wp.keep[i] = hot ? plan::Keep::resident : plan::Keep::streamed;
+    }
+  }
   const plan::WalkResult wr = plan::walk(gen.manifest, wp);
   check(wr.valid, "scattered decode walk valid");
 
@@ -344,9 +316,7 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
   // 1. 32K ring-2 Mode A (g=8, global moe_stage)
   {
     ManifestGenOptions opt;
-    opt.granularity = StepGranularity::layer_visit;
     opt.expert_group_size = 8;
-    opt.per_layer_moe_stage_dtype = false;
     const auto g = inkling2::generate_manifest(tree, ring_req, opt);
     plan::WalkPlan wp;
     check(plan::build_hand_plan_walk(ring2, g.manifest, &wp, &err), "ring2 Mode A g8");
@@ -359,9 +329,7 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
           "load ring2 pageable plan");
     const ManifestRequest pg_req = plan::hand_plan_request(ring2_pg, base);
     ManifestGenOptions opt;
-    opt.granularity = StepGranularity::layer_visit;
     opt.expert_group_size = 8;
-    opt.per_layer_moe_stage_dtype = false;
     const auto g = inkling2::generate_manifest(tree, pg_req, opt);
     plan::WalkPlan wp;
     check(plan::build_hand_plan_walk(ring2_pg, g.manifest, &wp, &err), "ring2 pageable Mode A g8");
@@ -389,67 +357,37 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
     dump_mask("ring2-pageable [after:  Classes 1-5 mask]", mask_c15);
     dump_mask("ring2-pageable [unmasked full manifest]", ~0u);
   }
-  // 2. 32K ring-2 Mode B (g=8 and g=1, default and hold_between_uses=1 on row_result)
-  for (int eg : {8, 1}) {
-    ManifestGenOptions opt;
-    opt.granularity = StepGranularity::leaf;
-    opt.expert_group_size = eg;
-    opt.per_layer_moe_stage_dtype = false;
-    const auto g = inkling2::generate_manifest(tree, ring_req, opt);
-    plan::WalkPlan wp;
-    check(plan::build_hand_plan_walk(ring2, g.manifest, &wp, &err), "ring2 Mode B g=" + std::to_string(eg));
-    const std::string lbl = "32K ring-2 Mode B (g=" + std::to_string(eg) + ")";
-    run_case(lbl.c_str(), g.manifest, wp);
-
-    plan::WalkPlan wp_hold = wp;
-    wp_hold.hold_between_uses.assign(g.manifest.objects.size(), 0);
-    for (size_t i = 0; i < g.manifest.objects.size(); ++i)
-      if (g.manifest.objects[i].kind == ObjectKind::row_result) wp_hold.hold_between_uses[i] = 1;
-    const std::string lbl_h = "32K ring-2 Mode B (g=" + std::to_string(eg) + ", hold row_res)";
-    run_case(lbl_h.c_str(), g.manifest, wp_hold);
-  }
-  // 3. 32K sub-8192 floor (Mode A g=8)
+  // 2. 32K sub-8192 floor (Mode A g=8)
   {
     ManifestRequest sub8192 = ring_req;
     sub8192.sub_rows = 8192;
     ManifestGenOptions opt;
-    opt.granularity = StepGranularity::layer_visit;
     opt.expert_group_size = 8;
-    opt.per_layer_moe_stage_dtype = false;
     const auto g = inkling2::generate_manifest(tree, sub8192, opt);
     run_case("32K sub-8192 floor Mode A (g=8)", g.manifest, plan::floor_plan(g.manifest));
   }
-  // 4. Decode g=1 with scattered hot experts (24 hot experts/layer at stride 5 resident; 104 cold experts/layer
+  // 3. Decode g=1 with scattered hot experts (24 hot experts/layer at stride 5 resident; 104 cold experts/layer
   //    streamed into the arena, verifying coalescing of 4-expert contiguous cold runs; dense/KV/head resident)
   {
     ManifestRequest dec1;
     dec1.phase = ManifestPhase::decode;
     dec1.round_rows = 1;
     dec1.context = 33280;
-    std::vector<int> hot_ids;
-    for (int e = 0; e < 24; ++e) hot_ids.push_back(e * 5);
-
-    TreePlacementSpec dp;
-    dp.default_location = ObjectLocation::resident;
-    TreePlacementRule cold_r;
-    cold_r.object_kind = ObjectKind::expert_group;
-    cold_r.location = ObjectLocation::streamed;
-    dp.rules.push_back(cold_r);
-    TreePlacementRule hot_r;
-    hot_r.object_kind = ObjectKind::expert_group;
-    hot_r.experts = hot_ids;
-    hot_r.location = ObjectLocation::resident;
-    dp.rules.push_back(hot_r);
-    TreePlacementRule emb_r;
-    emb_r.object_kind = ObjectKind::embed_weights;
-    emb_r.location = ObjectLocation::host_read;
-    dp.rules.push_back(emb_r);
-
     ManifestGenOptions opt;
-    opt.granularity = StepGranularity::leaf;
     opt.expert_group_size = 1;
-    const auto g = inkling2::generate_manifest(tree, dec1, opt, &dp);
-    run_case("Decode g=1 scattered 24 hot (104 streamed)", g.manifest, to_walk_plan(g.placement));
+    const auto g = inkling2::generate_manifest(tree, dec1, opt);
+    plan::WalkPlan wp;
+    wp.keep.assign(g.manifest.objects.size(), plan::Keep::resident);
+    for (size_t i = 0; i < g.manifest.objects.size(); ++i) {
+      const auto& o = g.manifest.objects[i];
+      if (o.kind == ObjectKind::embed_weights) {
+        wp.keep[i] = plan::Keep::host_read;
+      } else if (o.kind == ObjectKind::expert_group) {
+        const bool hot = (o.expert_first < 120u && (o.expert_first % 5u) == 0u);
+        wp.keep[i] = hot ? plan::Keep::resident : plan::Keep::streamed;
+      }
+    }
+    run_case("Decode g=1 scattered 24 hot (104 streamed)", g.manifest, wp);
   }
 }
 

@@ -30,7 +30,6 @@ using interfaces::ObjectKind;
 using interfaces::Probabilities;
 using interfaces::RecurrentState;
 using interfaces::TokenIds;
-using interfaces::TreePlacementSpec;
 using interfaces::WeightBlock;
 using interfaces::WorkspaceItem;
 using interfaces::WorkspaceOp;
@@ -67,8 +66,7 @@ bool is_q8_block_dtype(int32_t dt) {
 
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
 std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows,
-                                                 bool prefill, bool include_compact_loop_msg_scratch,
-                                                 bool model_has_q8_gemm, int model_k_max = 0,
+                                                 bool prefill, bool model_has_q8_gemm, int model_k_max = 0,
                                                  int model_lora_floats = 0, int model_lora_part_floats = 0) {
   const uint64_t r = u(rows), H = u(hidden);
   const uint64_t nh = u(l.n_heads), hd = u(l.head_dim), kv_dim = u(l.n_kv) * hd, q_dim = nh * hd;
@@ -116,10 +114,6 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
     attn_items.push_back({"K/V shortconv inputs", kc_b});
     if (global) attn_items.push_back({"dynamic shortconv taps", kd_b});
   }
-  if (looped && include_compact_loop_msg_scratch) {
-    // Attention mixes 4 loop messages (layers.cpp:1948), consumes [0..2] inside Attention, and outputs [3] to MoE.
-    attn_items.push_back({"attention loop messages (q,k,v)", a256(3 * r * H * sizeof(float))});
-  }
   if (model_lora_floats > 0) {
     attn_items.push_back({"adapter projections", a256(r * u(model_lora_floats) * sizeof(float))});
   }
@@ -141,9 +135,9 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
 
 // Compute MoE leaf workspace ops using shared op_sizing functions (zero magic constants).
 WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows, bool prefill,
-                             bool per_layer_dtype, bool model_has_q8_experts, bool model_has_q8_gemm,
-                             int model_k_max = 0, int model_lora_floats = 0, int model_lora_part_floats = 0,
-                             bool model_has_moe_lora = false, bool leaf_mode = false) {
+                             bool model_has_q8_experts, bool model_has_q8_gemm, int model_k_max = 0,
+                             int model_lora_floats = 0, int model_lora_part_floats = 0,
+                             bool model_has_moe_lora = false) {
   const uint64_t r = u(rows), H = u(hidden);
   const bool is_mxfp4 = (l.expert_dtype == FLYX_DT_GGML_MXFP4);
   const int mr = (prefill && !is_mxfp4 && rows > op_sizing::kMoePrefillSliceRows) ? op_sizing::kMoePrefillSliceRows : rows;
@@ -154,8 +148,7 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
   const uint64_t moe_scratch =
       op_sizing::gemm_scratch_bytes(rows, int(moe_k_max), l.has_q8_dense || model_has_q8_gemm);
   const uint64_t moe_stage =
-      op_sizing::moe_stage_bytes(mr, hidden, l.top_k, l.inter, prefill, l.expert_dtype,
-                                 !per_layer_dtype && model_has_q8_experts);
+      op_sizing::moe_stage_bytes(mr, hidden, l.top_k, l.inter, prefill, l.expert_dtype, model_has_q8_experts);
   const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   uint64_t ctrl_total_b = 0;
   if (looped) {
@@ -171,7 +164,7 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
   const uint64_t ai_b = a256(r * H * sizeof(float));
   const uint64_t hp_b = a256(r * H * sizeof(float));
   const uint64_t rproj_b = a256(r * u(l.n_experts) * sizeof(float));
-  const bool reuse_lm_dead = !leaf_mode && looped && (ai_b + hp_b + rproj_b <= 3 * r * H * sizeof(float));
+  const bool reuse_lm_dead = looped && (ai_b + hp_b + rproj_b <= 3 * r * H * sizeof(float));
   std::vector<WorkspaceItem> moe_items = {
       {"expert ids", a256(r * top_k * sizeof(int32_t))},
       {"expert weights", a256(r * top_k * sizeof(float))},
@@ -438,7 +431,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
       attn.outputs.push_back({"loop_msg_ffn", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 3});
     }
     attn.scratch_fn = [ls, H, model_has_q8_gemm](int rows, bool prefill) {
-      return attention_workspace_ops(ls, H, 0, rows, prefill, false, model_has_q8_gemm);
+      return attention_workspace_ops(ls, H, 0, rows, prefill, model_has_q8_gemm);
     };
     layer.children.push_back(std::move(attn));
 
@@ -464,7 +457,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     moe.inputs.push_back({"attn_out", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 2});
     moe.outputs.push_back({"hidden_out", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
     moe.scratch_fn = [ls, H, model_has_q8_experts, model_has_q8_gemm](int rows, bool prefill) -> std::vector<WorkspaceOp> {
-      return {moe_workspace_op(ls, H, 0, rows, prefill, false, model_has_q8_experts, model_has_q8_gemm)};
+      return {moe_workspace_op(ls, H, 0, rows, prefill, model_has_q8_experts, model_has_q8_gemm)};
     };
     tb.add_packed_experts(moe, p, lp, ls.n_experts, ls.top_k, ls.expert_bytes, ls.expert_dtype, ls.expert_prior);
 
@@ -554,8 +547,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
   return root;
 }
 
-GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestRequest& req, const ManifestGenOptions& opts,
-                                    const TreePlacementSpec* placement) {
+GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestRequest& req, const ManifestGenOptions& opts) {
   const int H = tree.dims.hidden;
   const common::UnfoldedTree unfolded = common::unfold_model_tree(tree);
 
@@ -613,7 +605,6 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     const int V = int(ut.visits.size());
     edges->has_pending_post_conv =
         (r.phase != ManifestPhase::prefill) && r.round_rows <= FLYX_MAX_ROWS && H <= 5120;
-    edges->ffn_updates_recurrent_state = true;
 
     std::vector<int> res, loop_bank;
     int prelude_n = 0, loop_out = -1;
@@ -630,7 +621,6 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       }
       edges->input_of[size_t(v)] = uv.is_loop_next ? ut.core_start_visit : v;
       if (res_push) res.push_back(edges->input_of[size_t(v)]);
-      edges->ffn_extra_reads[size_t(v)] = res;
       edges->attn_extra_reads[size_t(v)] = res;
       if (uv.active_loop_rank > 0) {
         auto& dst = edges->attn_extra_reads[size_t(v)];
@@ -641,20 +631,17 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     edges->head_extra_reads = res;
   };
 
-  hooks.attn_workspace_ops = [&](const common::UnfoldedVisit& uv, int rows, bool prefill, bool leaf_mode,
-                                 const ManifestGenOptions& go) {
+  hooks.attn_workspace_ops = [&](const common::UnfoldedVisit& uv, int rows, bool prefill, const ManifestGenOptions&) {
     const PhysicalLayerSpec& ps = phys_specs.at(uv.physical_layer);
-    return attention_workspace_ops(ps, H, uv.active_loop_rank, rows, prefill,
-                                   leaf_mode && go.compact_loop_msg_in_leaf_mode, model_has_q8_gemm, model_k_max,
+    return attention_workspace_ops(ps, H, uv.active_loop_rank, rows, prefill, model_has_q8_gemm, model_k_max,
                                    model_lora_floats, model_lora_part_floats);
   };
 
-  hooks.ffn_workspace_ops = [&](const common::UnfoldedVisit& uv, int rows, bool prefill, bool leaf_mode,
-                                const ManifestGenOptions& go) -> std::vector<WorkspaceOp> {
+  hooks.ffn_workspace_ops = [&](const common::UnfoldedVisit& uv, int rows, bool prefill,
+                                const ManifestGenOptions&) -> std::vector<WorkspaceOp> {
     const PhysicalLayerSpec& ps = phys_specs.at(uv.physical_layer);
-    return {moe_workspace_op(ps, H, uv.active_loop_rank, rows, prefill, go.per_layer_moe_stage_dtype,
-                             model_has_q8_experts, model_has_q8_gemm, model_k_max, model_lora_floats,
-                             model_lora_part_floats, model_has_moe_lora, leaf_mode)};
+    return {moe_workspace_op(ps, H, uv.active_loop_rank, rows, prefill, model_has_q8_experts, model_has_q8_gemm,
+                             model_k_max, model_lora_floats, model_lora_part_floats, model_has_moe_lora)};
   };
 
   hooks.mode_a_carry_bytes = [H](const common::UnfoldedVisit& uv, int rows, bool) -> uint64_t {
@@ -702,7 +689,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     return {{"context", ws_b, {{"context", ctx_bufs}, {"GEMM staging", ctx_scratch}}}};
   };
 
-  return common::generate_tree_manifest(tree, req, opts, placement, &hooks);
+  return common::generate_tree_manifest(tree, req, opts, &hooks);
 }
 
 }  // namespace flyx::models::inkling2

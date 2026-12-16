@@ -170,9 +170,8 @@ class Inkling2 final : public Model {
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
   const interfaces::ModuleNode* model_tree() const override;
-  interfaces::GeneratedManifest generate_tree_manifest(
-      const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
-      const interfaces::TreePlacementSpec* placement = nullptr) const override;
+  interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
+                                                       const interfaces::ManifestGenOptions& opts = {}) const override;
 
  private:
   struct LogicalLayer {
@@ -934,19 +933,16 @@ const interfaces::ModuleNode* Inkling2::model_tree() const {
   return &cached_tree_;
 }
 
-interfaces::GeneratedManifest Inkling2::generate_tree_manifest(
-    const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts,
-    const interfaces::TreePlacementSpec* placement) const {
+interfaces::GeneratedManifest Inkling2::generate_tree_manifest(const interfaces::ManifestRequest& request,
+                                                               const interfaces::ManifestGenOptions& opts) const {
   ensure_model_tree();
-  return generate_manifest(cached_tree_, request, opts, placement);
+  return generate_manifest(cached_tree_, request, opts);
 }
 
 interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::ManifestRequest& request) const {
   interfaces::ManifestGenOptions opts;
-  opts.granularity = interfaces::StepGranularity::layer_visit;
   opts.expert_group_size = request.expert_group > 0 ? request.expert_group : 8;
-  opts.per_layer_moe_stage_dtype = false;
-  return generate_tree_manifest(request, opts, nullptr).manifest;
+  return generate_tree_manifest(request, opts).manifest;
 }
 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::string* err) {

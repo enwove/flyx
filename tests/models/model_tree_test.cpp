@@ -31,12 +31,9 @@
 using namespace flyx;
 using flyx::test::check;
 using interfaces::Access;
-using interfaces::ComputeDevice;
 using interfaces::GeneratedManifest;
 using interfaces::HiddenVector;
 using interfaces::KvCache;
-using interfaces::LeafComputeShape;
-using interfaces::LeafComputeTime;
 using interfaces::ManifestGenOptions;
 using interfaces::ManifestOrder;
 using interfaces::ManifestPhase;
@@ -44,7 +41,6 @@ using interfaces::ManifestRequest;
 using interfaces::ModuleKind;
 using interfaces::ModuleNode;
 using interfaces::ObjectKind;
-using interfaces::ObjectLocation;
 using interfaces::OwnerKind;
 using interfaces::Probabilities;
 using interfaces::RecurrentState;
@@ -52,37 +48,14 @@ using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 using interfaces::ResourceStep;
 using interfaces::StepContext;
-using interfaces::StepGranularity;
 using interfaces::StepKind;
 using interfaces::StepUse;
-using interfaces::TimeCountedBy;
 using interfaces::TokenIds;
-using interfaces::TreePlacementRule;
-using interfaces::TreePlacementSpec;
 using interfaces::WeightBlock;
 namespace op_sizing = interfaces::op_sizing;
 namespace inkling2 = flyx::models::inkling2;
 
 namespace {
-
-// Convert ResolvedTreePlacement into a plan::WalkPlan (host_compute maps to Keep::host_read for host-backing
-// accounting while the generator omits host_compute objects from GPU StepUses so walk() never pulls or PCIe-reads them).
-plan::WalkPlan to_walk_plan(const interfaces::ResolvedTreePlacement& rp) {
-  plan::WalkPlan wp;
-  wp.pull_ahead = rp.pull_ahead;
-  wp.hold_between_uses = rp.hold_between_uses;
-  wp.keep.reserve(rp.locations.size());
-  for (ObjectLocation loc : rp.locations) {
-    switch (loc) {
-      case ObjectLocation::resident: wp.keep.push_back(plan::Keep::resident); break;
-      case ObjectLocation::streamed: wp.keep.push_back(plan::Keep::streamed); break;
-      case ObjectLocation::lent: wp.keep.push_back(plan::Keep::lent); break;
-      case ObjectLocation::host_read:
-      case ObjectLocation::host_compute: wp.keep.push_back(plan::Keep::host_read); break;
-    }
-  }
-  return wp;
-}
 
 inkling2::Layout small_layout(bool drafter) {
   inkling2::Layout L;
@@ -344,124 +317,6 @@ void test_tree_structure_and_time_hook() {
     expected_off += exp.weights[0].bytes;
   }
   check(packed_ok && expected_off == 16000, "all 16 Expert leaves pack contiguously into layer 2's expert VA range");
-
-  // Compute-time hook stub returns unknown
-  LeafComputeShape sh;
-  sh.rows = 8192;
-  sh.context_pos = 0;
-  sh.prefill = true;
-  const LeafComputeTime t_attn = l2->children[0].estimate_compute_time(sh);
-  const LeafComputeTime t_exp = l2_moe.children[0].estimate_compute_time(sh);
-  check(t_attn.counted_by == TimeCountedBy::unknown && t_exp.counted_by == TimeCountedBy::unknown,
-        "compute-time hook stub returns TimeCountedBy::unknown");
-}
-
-void test_subtree_placement_and_host_compute() {
-  const auto spec = inkling2::spec_from_layout(small_layout(false));
-  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
-  const ModuleNode* l2 = find_layer_node(tree, 2);
-  check(l2 != nullptr, "found L2 in CoreLoop");
-
-  // 1. Subtree inheritance: moving layer L2 at pass 1 moves L2's weights AND pass-1 KV/state/outputs,
-  //    without dragging pass-0 or pass-2 KV/state/outputs!
-  ManifestRequest pre_req;
-  pre_req.phase = ManifestPhase::prefill;
-  pre_req.rows = 512;
-  pre_req.pass_rows = 512;
-  pre_req.context = 1024;
-  TreePlacementSpec pspec;
-  pspec.default_location = ObjectLocation::streamed;
-  TreePlacementRule l2_p1;
-  l2_p1.node_id = l2->id;
-  l2_p1.passes = {1};
-  l2_p1.location = ObjectLocation::resident;
-  pspec.rules.push_back(l2_p1);
-
-  ManifestGenOptions opts;
-  opts.granularity = StepGranularity::layer_visit;
-  opts.expert_group_size = 1;
-  const GeneratedManifest gen = inkling2::generate_manifest(tree, pre_req, opts, &pspec);
-
-  bool l2_weights_res = false, l2_p0_kv_streamed = false, l2_p1_kv_res = false, l2_p2_kv_streamed = false;
-  bool l3_p1_kv_streamed = false;
-  for (size_t i = 0; i < gen.manifest.objects.size(); ++i) {
-    const auto& o = gen.manifest.objects[i];
-    const auto& pr = gen.provenance[i];
-    const auto loc = gen.placement.locations[i];
-    if (o.kind == ObjectKind::dense_weights && pr.physical_layer == 2) l2_weights_res = (loc == ObjectLocation::resident);
-    if (o.kind == ObjectKind::kv_exact && pr.physical_layer == 2 && pr.pass == 0)
-      l2_p0_kv_streamed = (loc == ObjectLocation::streamed);
-    if (o.kind == ObjectKind::kv_exact && pr.physical_layer == 2 && pr.pass == 1)
-      l2_p1_kv_res = (loc == ObjectLocation::resident);
-    if (o.kind == ObjectKind::kv_exact && pr.physical_layer == 2 && pr.pass == 2)
-      l2_p2_kv_streamed = (loc == ObjectLocation::streamed);
-    if (o.kind == ObjectKind::kv_exact && pr.physical_layer == 3 && pr.pass == 1)
-      l3_p1_kv_streamed = (loc == ObjectLocation::streamed);
-  }
-  check(l2_weights_res && l2_p1_kv_res && l2_p0_kv_streamed && l2_p2_kv_streamed && l3_p1_kv_streamed,
-        "node rule on L2 at pass 1 moves L2 weights + pass-1 KV without dragging pass-0/2 or L3");
-
-  // 2. Decode MoE split with host_compute at group_size = 1 (keep hot experts 0..3 resident on GPU,
-  //    compute cold experts 4..15 on CPU via host_compute): walk() must NOT pull or PCIe-read cold experts!
-  ManifestRequest dec_req;
-  dec_req.phase = ManifestPhase::decode;
-  dec_req.round_rows = 4;
-  dec_req.context = 1024;
-
-  TreePlacementSpec dec_place;
-  dec_place.default_location = ObjectLocation::resident;
-  // Cold experts -> host_compute (CPU)
-  TreePlacementRule all_exp_cpu;
-  all_exp_cpu.object_kind = ObjectKind::expert_group;
-  all_exp_cpu.location = ObjectLocation::host_compute;
-  dec_place.rules.push_back(all_exp_cpu);
-  // Hot experts 0, 1, 2, 3 -> resident on GPU
-  TreePlacementRule hot_exp_gpu;
-  hot_exp_gpu.object_kind = ObjectKind::expert_group;
-  hot_exp_gpu.experts = {0, 1, 2, 3};
-  hot_exp_gpu.location = ObjectLocation::resident;
-  dec_place.rules.push_back(hot_exp_gpu);
-
-  ManifestGenOptions leaf_g1;
-  leaf_g1.granularity = StepGranularity::leaf;
-  leaf_g1.expert_group_size = 1;
-  const GeneratedManifest dec_gen = inkling2::generate_manifest(tree, dec_req, leaf_g1, &dec_place);
-
-  int split_moe_steps = 0;
-  for (size_t s = 0; s < dec_gen.manifest.steps.size(); ++s) {
-    const auto& st = dec_gen.manifest.steps[s];
-    const auto& sp = dec_gen.step_splits[s];
-    if (st.name.find(" moe") != std::string::npos) {
-      ++split_moe_steps;
-      check(sp.device == ComputeDevice::split_gpu_cpu, "MoE step with 4 GPU + 12 CPU experts is split_gpu_cpu");
-      check(sp.cpu_objects.size() == 12, "MoE step lists 12 cold experts in cpu_objects");
-      check(sp.cpu_weight_bytes == 12000, "cpu_weight_bytes sums the 12 cold experts");
-      check(sp.row_handoff_bytes == 2ull * 4 * 64 * 4, "row_handoff_bytes = 2 * rows * hidden * 4");
-      // Verify NO cpu_object appears in GPU StepUses
-      std::set<int> cpu_set(sp.cpu_objects.begin(), sp.cpu_objects.end());
-      bool leaked_to_gpu = false;
-      for (const auto& u : st.uses) leaked_to_gpu |= cpu_set.count(u.object) > 0;
-      check(!leaked_to_gpu, "host_compute experts are excluded from GPU StepUses");
-    }
-  }
-  check(split_moe_steps == 9, "all 9 MoE leaf steps split GPU/CPU cleanly");
-
-  const auto wr = plan::walk(dec_gen.manifest, to_walk_plan(dec_gen.placement));
-  check(wr.valid, "walk() accepts host_compute split manifest");
-  check(wr.h2d_total == 0 && wr.host_read_total == 0,
-        "walk() pulls 0 bytes and bills 0 GPU PCIe host_read bytes for host_compute cold experts");
-  uint64_t total_weight_host = 0;
-  for (const auto& o : dec_gen.manifest.objects) {
-    if (o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
-        o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights ||
-        o.kind == ObjectKind::drafter_weights) {
-      total_weight_host += o.bytes;
-    }
-  }
-  // Unified host-copy rule: session-resident weights (hot experts + dense + embed + head, no other-phase
-  // eviction) get NO host copy, while host_compute cold experts require host backing (counted under needs_host).
-  check(wr.host_bytes_ever_needed >= 5ull * 12000 && wr.host_bytes_ever_needed < total_weight_host,
-        "walk() accounts for host RAM of host_compute experts while omitting un-evicted resident weights");
 }
 
 void test_mode_a_synthetic() {
@@ -513,9 +368,7 @@ void test_mode_a_synthetic() {
   }
 
   ManifestGenOptions mode_a;
-  mode_a.granularity = StepGranularity::layer_visit;
   mode_a.expert_group_size = 8;
-  mode_a.per_layer_moe_stage_dtype = false;
   for (const auto& c : cases) {
     const ResourceManifest from_entry = inkling2::build_manifest(L, c.req);
     const GeneratedManifest from_tree = inkling2::generate_manifest(tree, c.req, mode_a);
@@ -527,7 +380,7 @@ void test_mode_a_synthetic() {
   }
 }
 
-void test_mode_b_and_group1_synthetic(const std::string& plans_dir) {
+void test_expert_grouping_synthetic(const std::string& plans_dir) {
   std::string err;
   plan::HandPlan ring2;
   check(plan::load_hand_plan_file(plans_dir + "/inkling2-32k-ring2.json", &ring2, &err),
@@ -539,39 +392,22 @@ void test_mode_b_and_group1_synthetic(const std::string& plans_dir) {
   const auto spec = inkling2::spec_from_layout(small_layout(false));
   const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
 
-  ManifestGenOptions opt_a8{StepGranularity::layer_visit, 8};
-  ManifestGenOptions opt_b8{StepGranularity::leaf, 8};
-  ManifestGenOptions opt_b1{StepGranularity::leaf, 1};
+  ManifestGenOptions opt_a8{8};
+  ManifestGenOptions opt_a1{1};
   const auto ga8 = inkling2::generate_manifest(tree, ring_req, opt_a8);
-  const auto gb8 = inkling2::generate_manifest(tree, ring_req, opt_b8);
-  const auto gb1 = inkling2::generate_manifest(tree, ring_req, opt_b1);
+  const auto ga1 = inkling2::generate_manifest(tree, ring_req, opt_a1);
+  check(ga1.manifest.steps.size() == ga8.manifest.steps.size(), "group size 1 has same step count as group size 8");
 
-  check(gb8.manifest.steps.size() == 1 + 9 * 2 + 1, "Mode B emits embed + 9*(attn+moe) + head = 20 steps");
-  check(gb1.manifest.steps.size() == gb8.manifest.steps.size(), "group size 1 has same step count as group size 8");
-
-  plan::WalkPlan wp_a8, wp_b8, wp_b1;
+  plan::WalkPlan wp_a8, wp_a1;
   check(plan::build_hand_plan_walk(ring2, ga8.manifest, &wp_a8, &err), "ring2 builds on Mode A g8");
-  check(plan::build_hand_plan_walk(ring2, gb8.manifest, &wp_b8, &err), "ring2 builds on Mode B g8");
-  check(plan::build_hand_plan_walk(ring2, gb1.manifest, &wp_b1, &err), "ring2 builds on Mode B g1");
+  check(plan::build_hand_plan_walk(ring2, ga1.manifest, &wp_a1, &err), "ring2 builds on Mode A g1");
 
   plan::WalkOptions wo;
   wo.detail = true;
   const auto wr_a8 = plan::walk(ga8.manifest, wp_a8, wo);
-  const auto wr_b8 = plan::walk(gb8.manifest, wp_b8, wo);
-  const auto wr_b1 = plan::walk(gb1.manifest, wp_b1, wo);
-  check(wr_a8.valid && wr_b8.valid && wr_b1.valid, "ring2 walks valid for Mode A, Mode B g8, Mode B g1");
-  check(wr_b8.peak_bytes == wr_b1.peak_bytes, "Mode B g1 logical byte peak equals Mode B g8");
-  check(wr_b8.peak_bytes < wr_a8.peak_bytes, "Mode B peak is strictly lower than Mode A on ring-2");
-
-  // Verify Mode B never holds two layers' experts live at once.
-  uint64_t max_live_experts_b = 0;
-  for (const auto& st : wr_b8.steps) {
-    uint64_t exp_live = 0;
-    for (const auto& item : st.live)
-      if (item.object >= 0 && item.kind == ObjectKind::expert_group) exp_live += item.bytes;
-    max_live_experts_b = std::max(max_live_experts_b, exp_live);
-  }
-  check(max_live_experts_b == 16000, "Mode B holds at most one layer's experts (16000 B) live at any step");
+  const auto wr_a1 = plan::walk(ga1.manifest, wp_a1, wo);
+  check(wr_a8.valid && wr_a1.valid, "ring2 walks valid for Mode A g8 and g1");
+  check(wr_a8.peak_bytes == wr_a1.peak_bytes, "Mode A g1 logical byte peak equals Mode A g8");
 
   // Verify ResourceObject::expert_first and expert_count for group sizes 1, 8, and non-divisor 6 (16 experts/layer).
   auto check_expert_ranges = [&](const ResourceManifest& m, uint32_t g, const std::string& label) {
@@ -598,10 +434,9 @@ void test_mode_b_and_group1_synthetic(const std::string& plans_dir) {
     check(ranges_ok, label + ": every layer's expert_group objects cover [0, 16) via expert_first/expert_count");
   };
   check_expert_ranges(ga8.manifest, 8u, "Mode A g=8");
-  check_expert_ranges(gb8.manifest, 8u, "Mode B g=8");
-  check_expert_ranges(gb1.manifest, 1u, "Mode B g=1");
-  ManifestGenOptions opt_b6{StepGranularity::leaf, 6};
-  check_expert_ranges(inkling2::generate_manifest(tree, ring_req, opt_b6).manifest, 6u, "Mode B g=6 (partial tail)");
+  check_expert_ranges(ga1.manifest, 1u, "Mode A g=1");
+  ManifestGenOptions opt_a6{6};
+  check_expert_ranges(inkling2::generate_manifest(tree, ring_req, opt_a6).manifest, 6u, "Mode A g=6 (partial tail)");
 }
 
 void test_kv_slot_size_matches_backend_layout() {
@@ -620,7 +455,6 @@ void test_kv_slot_size_matches_backend_layout() {
       req.kv_fp8 = kv_fp8;
       req.speculation = L.drafter.present;
       ManifestGenOptions opts;
-      opts.granularity = StepGranularity::layer_visit;
       const GeneratedManifest gen = inkling2::generate_manifest(tree, req, opts);
       int target_global_checked = 0, target_window_checked = 0, drafter_checked = 0;
       for (size_t i = 0; i < gen.manifest.objects.size(); ++i) {
@@ -784,7 +618,7 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   pbp.pass_rows = 1024;
   pbp.context = 4096;
   pbp.kv_fp8 = true;
-  const GeneratedManifest gm_pbp = flyx::models::common::generate_tree_manifest(root, pbp, {}, nullptr, nullptr);
+  const GeneratedManifest gm_pbp = flyx::models::common::generate_tree_manifest(root, pbp, {}, nullptr);
   check(gm_pbp.manifest.visits == 4 && gm_pbp.manifest.steps.size() == 6,
         "hybrid GDN+Attn pbp emits embed + 4 layers + head = 6 steps");
   int kv_objs = 0;
@@ -805,7 +639,7 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   lbl.pass_rows = 4096;
   lbl.sub_rows = 2048;
   lbl.context = 8192;
-  const GeneratedManifest gm_lbl = flyx::models::common::generate_tree_manifest(root, lbl, {}, nullptr, nullptr);
+  const GeneratedManifest gm_lbl = flyx::models::common::generate_tree_manifest(root, lbl, {}, nullptr);
   int head_steps = 0;
   int head_slice = -1;
   for (const auto& st : gm_lbl.manifest.steps) {
@@ -824,7 +658,7 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   dec.round_rows = 1;
   dec.context = 8192;
   dec.kv_fp8 = true;
-  const GeneratedManifest gm_dec = flyx::models::common::generate_tree_manifest(root, dec, {}, nullptr, nullptr);
+  const GeneratedManifest gm_dec = flyx::models::common::generate_tree_manifest(root, dec, {}, nullptr);
   check(gm_dec.manifest.steps.size() == 6, "hybrid GDN+Attn decode emits 6 steps");
   check(plan::walk(gm_dec.manifest, plan::floor_plan(gm_dec.manifest)).valid, "hybrid GDN+Attn decode walk valid");
 }
@@ -889,7 +723,7 @@ void test_shared_embed_reads() {
   pre.phase = ManifestPhase::prefill, pre.order = ManifestOrder::pass_by_pass;
   pre.rows = 48, pre.pass_rows = 16, pre.context = 256, pre.speculation = true;
   const auto gen = [](const ModuleNode& t, const ManifestRequest& r) {
-    return flyx::models::common::generate_tree_manifest(t, r, {}, nullptr, nullptr).manifest;
+    return flyx::models::common::generate_tree_manifest(t, r, {}, nullptr).manifest;
   };
   const auto embed_id = [](const ResourceManifest& m) {
     int id = -1, n = 0;
@@ -1090,7 +924,7 @@ void test_window_drafter_tail_taps() {
     return r;
   };
   const auto gen = [](const ModuleNode& t, const ManifestRequest& r) {
-    const GeneratedManifest g = flyx::models::common::generate_tree_manifest(t, r, {}, nullptr, nullptr);
+    const GeneratedManifest g = flyx::models::common::generate_tree_manifest(t, r, {}, nullptr);
     check(g.manifest.refusal.empty(), "window taps: the manifest is made (" + g.manifest.refusal + ")");
     return g.manifest;
   };
@@ -1466,9 +1300,8 @@ int main(int argc, char** argv) {
   test_kv_slot_size_matches_backend_layout();
   test_op_sizing_formulas();
   test_tree_structure_and_time_hook();
-  test_subtree_placement_and_host_compute();
   test_mode_a_synthetic();
-  test_mode_b_and_group1_synthetic(plans_dir);
+  test_expert_grouping_synthetic(plans_dir);
   test_generic_hybrid_gdn_attn_tree_and_op_sizing();
   test_shared_embed_reads();
   test_window_drafter_tail_taps();

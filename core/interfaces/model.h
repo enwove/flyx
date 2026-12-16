@@ -122,10 +122,9 @@ class Model {
   // Why model_tree() is null for this model as loaded (parts of it no tree describes yet), empty where it has a tree
   // or says nothing; the unified CUDA load names it in its refusal.
   virtual std::string model_tree_refusal() const { return {}; }
-  // Emit a full GeneratedManifest (ResourceManifest + tree provenance + CPU/GPU compute splits) for a request.
+  // Emit a GeneratedManifest for a request.
   virtual GeneratedManifest generate_tree_manifest(const ManifestRequest& req,
-                                                   const ManifestGenOptions& /*opts*/ = {},
-                                                   const TreePlacementSpec* /*placement*/ = nullptr) const {
+                                                   const ManifestGenOptions& /*opts*/ = {}) const {
     GeneratedManifest out;
     out.manifest = resource_manifest(req);
     return out;

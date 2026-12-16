@@ -189,8 +189,7 @@ void test_target_weight_view() {
     check(load_dense[v % 2] == dense[v % 2] && load_experts[v % 2] == experts[v % 2],
           "visit matches its physical objects");
   }
-  check(weights.manifest.steps.empty() && weights.manifest.objects.size() == 7 &&
-            weights.provenance.size() == weights.manifest.objects.size(),
+  check(weights.manifest.steps.empty() && weights.manifest.objects.size() == 7,
         "unbound physical objects only, no session or drafter state");
 }
 
@@ -237,7 +236,7 @@ void test_tree_prefill_refused_or_empty(const ModuleNode& tree) {
         primary_request(4096, false), /*tree_route=*/true, 0, kCapacityRows, [&](const ManifestRequest& r) {
           rec.asked.push_back(r);
           if (r.phase == ManifestPhase::prefill) return empty ? ResourceManifest{} : refused("prefill: model says no");
-          return models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr).manifest;
+          return models::common::generate_tree_manifest(tree, r, {}).manifest;
         });
     check(!lm.error.empty(), tag + ": the load fails");
     check(!lm.stated, tag + ": nothing is stated to reserve or publish");
@@ -259,7 +258,7 @@ void test_tree_decode_refused(const ModuleNode& tree) {
           if (r.phase == ManifestPhase::decode) {
             return empty ? ResourceManifest{} : refused("decode of " + std::to_string(r.round_rows) + " refused");
           }
-          return models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr).manifest;
+          return models::common::generate_tree_manifest(tree, r, {}).manifest;
         });
     check(!lm.error.empty(), tag + ": the load fails");
     check(lm.decode.objects.empty() && lm.decode.steps.empty(), tag + ": no decode manifest is left to absorb");
@@ -281,7 +280,7 @@ void test_tree_decode_refused(const ModuleNode& tree) {
       primary_request(4096, true), true, 0, kCapacityRows, [&](const ManifestRequest& r) {
         rec.asked.push_back(r);
         if (r.phase == ManifestPhase::decode) return refused("speculation: no drafter is declared");
-        return models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr).manifest;
+        return models::common::generate_tree_manifest(tree, r, {}).manifest;
       });
   check(contains(lm.error, "speculation: no drafter is declared"), "tree, drafter, refused decode: the load fails");
   check(rec.decodes() == 1 && rec.decode_rounds_of(1) == 0,
@@ -294,7 +293,7 @@ void test_optional_layer_by_layer_refused(const ModuleNode& tree) {
       primary_request(16384, false), true, /*lbl_sub_rows=*/8192, kCapacityRows, [&](const ManifestRequest& r) {
         rec.asked.push_back(r);
         if (r.order == ManifestOrder::layer_by_layer) return refused("layer_by_layer order is not enabled");
-        return models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr).manifest;
+        return models::common::generate_tree_manifest(tree, r, {}).manifest;
       });
   check(lm.error.empty(), "optional layer-by-layer refused: the load goes on");
   check(lm.stated, "optional layer-by-layer refused: the prefill is stated");
@@ -305,7 +304,7 @@ void test_optional_layer_by_layer_refused(const ModuleNode& tree) {
   // Stated where the model takes it.
   const exec::LoadManifests ok = exec::build_load_manifests(
       primary_request(16384, false), true, 8192, kCapacityRows, [&](const ManifestRequest& r) {
-        return models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr).manifest;
+        return models::common::generate_tree_manifest(tree, r, {}).manifest;
       });
   check(exec::manifest_stated(ok.lbl) && ok.lbl_refusal.empty(), "layer-by-layer taken: stated and absorbed");
 }
@@ -327,7 +326,7 @@ void test_legacy_empty(const ModuleNode& tree) {
       primary_request(4096, false), false, 0, kCapacityRows, [&](const ManifestRequest& r) {
         rec2.asked.push_back(r);
         if (r.phase == ManifestPhase::decode) return ResourceManifest{};
-        return models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr).manifest;
+        return models::common::generate_tree_manifest(tree, r, {}).manifest;
       });
   check(lm2.error.empty() && lm2.stated, "no tree, empty decode: the prefill is published, no error");
   check(lm2.decode.objects.empty() && rec2.decode_rounds_of(1) == 0 && rec2.decode_rounds_of(kCapacityRows) == 1,
@@ -341,7 +340,7 @@ void test_one_row_round_without_drafter(const ModuleNode& tree) {
     if (r.order != ManifestOrder::pass_by_pass) return refused("layer_by_layer order is not enabled");
     if (r.phase == ManifestPhase::decode && r.round_rows != 1)
       return refused("decode: a no-spec round is one row, not " + std::to_string(r.round_rows));
-    return models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr).manifest;
+    return models::common::generate_tree_manifest(tree, r, {}).manifest;
   };
   Recorder rec;
   const exec::LoadManifests lm = exec::build_load_manifests(
@@ -369,7 +368,7 @@ void test_wide_round_kept(const ModuleNode& tree) {
     const exec::LoadManifests lm = exec::build_load_manifests(
         primary_request(16384, speculation), true, 8192, kCapacityRows, [&](const ManifestRequest& r) {
           rec.asked.push_back(r);
-          return models::common::generate_tree_manifest(tree, r, {}, nullptr, nullptr).manifest;
+          return models::common::generate_tree_manifest(tree, r, {}).manifest;
         });
     check(lm.error.empty() && lm.stated, tag + ": the load goes on");
     check(lm.decode_round_rows == kCapacityRows && lm.capacity_refusal.empty(), tag + ": the capacity round is taken");
@@ -378,7 +377,7 @@ void test_wide_round_kept(const ModuleNode& tree) {
     check(exec::manifest_stated(lm.lbl), tag + ": the layer-by-layer shape is absorbed");
     ManifestRequest one = rec.asked.back();
     one.round_rows = 1;
-    const ResourceManifest one_row = models::common::generate_tree_manifest(tree, one, {}, nullptr, nullptr).manifest;
+    const ResourceManifest one_row = models::common::generate_tree_manifest(tree, one, {}).manifest;
     check(total_object_bytes(lm.decode) > total_object_bytes(one_row),
           tag + ": the wide round's objects hold more than a one-row round's (the VA does not shrink)");
   }

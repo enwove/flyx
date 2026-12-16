@@ -130,8 +130,7 @@ class TinyModel final : public Model {
   std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
   const ModuleNode* model_tree() const override { return &tree_; }
   ResourceManifest resource_manifest(const ManifestRequest& req) const override { return tiny_manifest(req); }
-  GeneratedManifest generate_tree_manifest(const ManifestRequest& req, const ManifestGenOptions& = {},
-                                           const TreePlacementSpec* = nullptr) const override {
+  GeneratedManifest generate_tree_manifest(const ManifestRequest& req, const ManifestGenOptions& = {}) const override {
     GeneratedManifest gm;
     gm.manifest = tiny_manifest(req);
     return gm;

@@ -2,13 +2,10 @@
 // Model as a nested object tree (core/interfaces/model_tree.h): generic types for representing any model as a
 // hierarchy of modules (model -> embed, sequences, loop nodes, layers -> attention, MoE -> per-expert leaves, MLP,
 // drafter, head), with typed ports (classes whose capacity and step-valid sizes follow from types x dims x rows),
-// producer-owned edges, leaf-owned weights and scratch (sized via core/interfaces/op_sizing.h), node-scoped placement
-// rules that inherit down subtrees (including host_compute where compute follows location), and a compute-time hook
-// interface per leaf.
+// producer-owned edges, and leaf-owned weights and scratch (sized via core/interfaces/op_sizing.h).
 //
-// Traversing a ModelTree emits a flat ResourceManifest (core/interfaces/resource_manifest.h) plus per-object tree
-// provenance and per-step GPU/CPU compute splits, so the walk (core/plan/resource_walk.h) and paged executor below it
-// stay unchanged.
+// Traversing a ModelTree emits a flat ResourceManifest (core/interfaces/resource_manifest.h) and target visit
+// summaries so the walk (core/plan/resource_walk.h) and paged executor below it stay unchanged.
 #pragma once
 
 #include <algorithm>
@@ -492,40 +489,6 @@ struct PortEdge {
   std::string consumer_port;
 };
 
-// ---- compute-time hook interface (stub returns unknown; planner pricing is paused) ----------
-
-// How a leaf's compute time was established (owner-confirmed name from names.md: TimeCountedBy).
-enum class TimeCountedBy : uint8_t { measurement = 0, physics_estimate = 1, unknown = 2 };
-
-struct LeafComputeShape {
-  int rows = 0;
-  int64_t context_pos = 0;
-  bool prefill = true;
-  int expert_group_size = 0;
-  double touched_expert_share = 1.0;
-};
-
-struct LeafComputeTime {
-  double ms = 0.0;
-  TimeCountedBy counted_by = TimeCountedBy::unknown;
-};
-
-// Read-only view of hardware speed measurements for model leaves.
-class SpeedTableView {
- public:
-  virtual ~SpeedTableView() = default;
-  virtual LeafComputeTime lookup_compute(const std::string& kernel, const LayerDims& dims, int rows,
-                                         int64_t context_pos, bool prefill) const = 0;
-  virtual LeafComputeTime lookup_pcie_transfer(uint64_t bytes, bool host_to_device, bool pinned) const = 0;
-};
-
-using ComputeTimeFn = std::function<LeafComputeTime(const LeafComputeShape&, const SpeedTableView*)>;
-
-// Default stub: returns unknown until the planner resumes pricing over the tree.
-inline LeafComputeTime unknown_compute_time(const LeafComputeShape&, const SpeedTableView*) {
-  return {0.0, TimeCountedBy::unknown};
-}
-
 // ---- scratch sizing hooks per leaf ----------------------------------------------------------
 
 using ScratchSizingFn = std::function<std::vector<WorkspaceOp>(int rows, bool prefill)>;
@@ -572,21 +535,16 @@ struct ModuleNode {
   // Internal scratch (workspace ops) and intra-layer carry, computed from shared op-sizing functions.
   ScratchSizingFn scratch_fn;
   CarrySizingFn carry_fn;
-  // Optional geometry & compute-time hook (defaults to unknown_compute_time stub).
+  // Optional geometry metadata.
   LayerDims dims;
-  ComputeTimeFn compute_time_fn = unknown_compute_time;
 
   // Nested children in execution order.
   std::vector<ModuleNode> children;
 
   bool is_leaf() const { return children.empty(); }
-
-  LeafComputeTime estimate_compute_time(const LeafComputeShape& shape, const SpeedTableView* speed = nullptr) const {
-    return compute_time_fn ? compute_time_fn(shape, speed) : LeafComputeTime{0.0, TimeCountedBy::unknown};
-  }
 };
 
-// ---- per-object location & subtree-inherited node placement ---------------------------------
+// ---- per-object location --------------------------------------------------------------------
 
 // Where an object lives and who computes with it.  Compute follows location mechanically:
 //   resident / streamed / lent / host_read -> GPU computes
@@ -599,70 +557,12 @@ enum class ObjectLocation : uint8_t {
   host_compute = 4,
 };
 
-// Per-object execution target derived from ObjectLocation (or set explicitly by the planner):
-//   gpu           -> GPU reads object from device VRAM (resident / streamed / lent)
-//   gpu_host_read -> GPU reads object directly from pinned host memory over PCIe
-//   cpu           -> CPU computes with this object in host RAM (e.g. cold MoE experts or future CPU attention)
-enum class ComputeTarget : uint8_t {
-  gpu = 0,
-  gpu_host_read = 1,
-  cpu = 2,
-};
-
-inline ComputeTarget compute_target_of(ObjectLocation loc) {
-  switch (loc) {
-    case ObjectLocation::host_compute: return ComputeTarget::cpu;
-    case ObjectLocation::host_read: return ComputeTarget::gpu_host_read;
-    default: return ComputeTarget::gpu;
-  }
-}
-
-// A placement rule attached to a tree node (or node selector) that inherits down to its entire subtree by default.
-// Later rules win per field they set, so descending below a node (e.g. a layer's hot experts resident while cold
-// experts are host_compute, or pass p's KV without dragging pass p' != p) overrides only that subtree.
-struct TreePlacementRule {
-  int node_id = -1;  // >= 0: matches this node and every object in its subtree (provenance ancestor)
-  std::optional<ModuleKind> module_kind;
-  std::optional<ObjectKind> object_kind;
-  std::vector<int> physical_layers;  // empty: any
-  std::vector<int> visits;           // empty: any (visit-scoped objects match their visit; weights match if unvisited)
-  std::vector<int> passes;           // empty: any (loop pass index 0..n_passes-1)
-  std::vector<int> experts;          // empty: any (expert indices covered by an expert_group object)
-  std::vector<int> parts;            // empty: any
-
-  ObjectLocation location = ObjectLocation::streamed;
-  std::optional<uint8_t> hold_between_uses;
-};
-
-struct TreePlacementSpec {
-  ObjectLocation default_location = ObjectLocation::streamed;
-  int pull_ahead = 1;
-  std::vector<TreePlacementRule> rules;
-};
-
-// ---- manifest generation options & output with provenance + CPU/GPU compute splits ----------
-
-enum class StepGranularity : uint8_t {
-  layer_visit = 0,  // Mode A: one step per layer visit per sub-batch (attention + MoE grouped)
-  leaf = 1,         // Mode B: one step per leaf (attention and MoE as separate steps)
-};
+// ---- manifest generation options & output ---------------------------------------------------
 
 struct ManifestGenOptions {
-  StepGranularity granularity = StepGranularity::layer_visit;
   // Experts grouped into one manifest expert_group object (0: use ManifestRequest::expert_group; 1: per-expert leaf
   // objects packed back-to-back in the layer's expert VA range; 8: today's 8-expert grid).
   int expert_group_size = 0;
-  // Mode B: split layer dense weights into attention dense (part 0) and MoE dense (part 1) so each leaf pulls only
-  // the dense weights it reads.
-  bool split_layer_dense_in_leaf_mode = true;
-  // Mode B: carry only loop_msg[3] (1 x R x H) on the Attention -> MoE edge (what MoE actually reads at
-  // backends/cuda/regions/layers.cpp:3146) rather than all 4 slices (4 x R x H).
-  bool compact_loop_msg_in_leaf_mode = true;
-  // When false (default, matching what the paged CUDA backend actually maps in backends/cuda/runtime/state.cpp:348-380,
-  // 940 and backends/cuda/runtime/paged/pass_hooks.cpp:141-146), MoE input staging uses the model-global moe_stage_size
-  // (396 MiB at 32K / 99 MiB at 8192 on Inkling-2-Mini-NVFP4, because L20-L23 use Q8 MMQ).  When true, sizes per-layer
-  // (325 MiB on NVFP4 layers L0-L19, 396 MiB on Q8 layers L20-L23) for what-if projections.
-  bool per_layer_moe_stage_dtype = false;
   // Emit prefill drafter_context steps before head steps (matches architectures whose prefill_program runs
   // add_contexts before HeadBlock, e.g. Qwen3.5/3.8; false = head before drafter_context for post-norm taps).
   bool drafter_context_before_head = false;
@@ -671,46 +571,6 @@ struct ManifestGenOptions {
   // The load's unbound target view. Emit the same shared weight objects as execution, one per expert,
   // plus layer visits. No session, steps, workspace, placement or assumed K/V home exists at this point.
   bool target_weights_only = false;
-};
-
-// Where each generated ResourceObject came from in the model tree (1:1 with ResourceManifest::objects).
-struct ObjectProvenance {
-  int object_id = -1;
-  int node_id = -1;
-  ModuleKind node_kind = ModuleKind::model;
-  std::vector<int> ancestor_node_ids;  // root -> ... -> node_id (enables subtree rule inheritance)
-  int physical_layer = -1;
-  int visit = -1;
-  int pass = -1;
-  int expert_begin = -1;   // >= 0 for expert_group objects: first expert index covered
-  int expert_count = 0;    // number of experts covered (1 for per-expert leaves, 8 for 8-expert groups)
-  int packed_group_id = -1;
-  uint64_t packed_offset = 0;
-};
-
-enum class ComputeDevice : uint8_t {
-  gpu = 0,
-  cpu = 1,
-  split_gpu_cpu = 2,
-};
-
-// Per-step compute split derived mechanically from object locations (1:1 with ResourceManifest::steps).
-// Objects marked host_compute are listed in cpu_objects and omitted from ResourceStep::uses so the GPU walk never
-// pulls them and never bills PCIe weight traffic for them.
-struct StepComputeSplit {
-  int step_index = -1;
-  ComputeDevice device = ComputeDevice::gpu;
-  std::vector<int> gpu_objects;
-  std::vector<int> cpu_objects;
-  uint64_t cpu_weight_bytes = 0;
-  uint64_t cpu_expected_read_bytes = 0;
-  uint64_t row_handoff_bytes = 0;  // GPU -> CPU + CPU -> GPU row transfer when CPU computes part of a step
-};
-
-struct ResolvedTreePlacement {
-  std::vector<ObjectLocation> locations;   // per manifest object id
-  std::vector<uint8_t> hold_between_uses;  // per manifest object id
-  int pull_ahead = 1;
 };
 
 // Shape of one visit before a session is bound. Weight sizes and expert ranges live only on ResourceObject.
@@ -723,68 +583,8 @@ struct TargetWeightVisit {
 
 struct GeneratedManifest {
   ResourceManifest manifest;
-  std::vector<ObjectProvenance> provenance;
-  std::vector<StepComputeSplit> step_splits;
-  ResolvedTreePlacement placement;  // populated when a TreePlacementSpec was supplied to generate_manifest
   std::vector<TargetWeightVisit> target_visits;  // populated only for target_weights_only
 };
-
-// Resolve a TreePlacementSpec against a generated manifest's tree provenance, inheriting rules down subtrees.
-inline ResolvedTreePlacement resolve_tree_placement(const GeneratedManifest& gen, const TreePlacementSpec& spec) {
-  const size_t n = gen.manifest.objects.size();
-  ResolvedTreePlacement out;
-  out.locations.assign(n, spec.default_location);
-  out.hold_between_uses.assign(n, 0);
-  out.pull_ahead = std::max(spec.pull_ahead, 1);
-
-  const auto contains_int = [](const std::vector<int>& xs, int v) {
-    return std::find(xs.begin(), xs.end(), v) != xs.end();
-  };
-
-  for (const TreePlacementRule& rule : spec.rules) {
-    for (size_t i = 0; i < n; ++i) {
-      const ResourceObject& obj = gen.manifest.objects[i];
-      const ObjectProvenance& prov = gen.provenance[i];
-
-      if (rule.node_id >= 0 && !contains_int(prov.ancestor_node_ids, rule.node_id)) continue;
-      if (rule.module_kind.has_value() && prov.node_kind != *rule.module_kind) continue;
-      if (rule.object_kind.has_value() && obj.kind != *rule.object_kind) continue;
-      if (!rule.physical_layers.empty() &&
-          (prov.physical_layer < 0 || !contains_int(rule.physical_layers, prov.physical_layer)))
-        continue;
-      if (!rule.visits.empty()) {
-        // Visit selector matches visit-owned objects of those visits, OR shared physical weights of layers visited
-        // by those visits only when no visit-specific object_kind excludes them: here match exact visit >= 0.
-        if (prov.visit < 0 || !contains_int(rule.visits, prov.visit)) continue;
-      }
-      if (!rule.passes.empty()) {
-        // Pass selector: matches visit-scoped objects (KV, state, outputs) of the named pass(es), plus shared
-        // layer weights belonging to a targeted layer/node subtree (never non-layer model objects like embed/head).
-        if (prov.pass >= 0) {
-          if (!contains_int(rule.passes, prov.pass)) continue;
-        } else {
-          if (prov.physical_layer < 0) continue;
-        }
-      }
-      if (!rule.experts.empty()) {
-        if (prov.expert_begin < 0 || prov.expert_count <= 0) continue;
-        bool overlaps = false;
-        for (int e : rule.experts) {
-          if (e >= prov.expert_begin && e < prov.expert_begin + prov.expert_count) {
-            overlaps = true;
-            break;
-          }
-        }
-        if (!overlaps) continue;
-      }
-      if (!rule.parts.empty() && !contains_int(rule.parts, obj.part)) continue;
-
-      out.locations[i] = rule.location;
-      if (rule.hold_between_uses.has_value()) out.hold_between_uses[i] = *rule.hold_between_uses;
-    }
-  }
-  return out;
-}
 
 // ---- zero-copy session binding (model_tree.bind(session)) -----------------------------------
 // Separates the immutable model blueprint (ModelTree: weights, layer topology, state slots, ports) from per-session

@@ -198,8 +198,7 @@ uint64_t fixed_state_floor_bytes(const flyx_state& st);
 // their floor is past the geometry's own quote (interfaces::fixed_objects_quote_refusal).
 Qwen4Manifest generate_qwen4_manifest(const interfaces::ModuleNode& tree, const Qwen4Trunk& trunk,
                                       const interfaces::ManifestRequest& request,
-                                      const interfaces::ManifestGenOptions& options,
-                                      const interfaces::TreePlacementSpec* placement = nullptr);
+                                      const interfaces::ManifestGenOptions& options = {});
 
 // Facts that only account a generated manifest, read after open (the PLE table).
 struct Qwen4LedgerFacts {
@@ -248,8 +247,7 @@ class Qwen4ManifestSource {
 
   // On the request's geometry (request.kv_geometry); a refusal in .manifest.refusal.
   interfaces::GeneratedManifest generate(const interfaces::ManifestRequest& request,
-                                         const interfaces::ManifestGenOptions& options = {},
-                                         const interfaces::TreePlacementSpec* placement = nullptr) const;
+                                         const interfaces::ManifestGenOptions& options = {}) const;
   interfaces::ResourceManifest manifest(const interfaces::ManifestRequest& request) const {
     return generate(request).manifest;
   }

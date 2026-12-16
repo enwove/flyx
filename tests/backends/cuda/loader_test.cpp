@@ -3131,7 +3131,7 @@ void qsa_free_refused(const char* path) {
     mreq.speculation = false;
     ManifestGenOptions gopt{};
     gopt.target_weights_only = true;
-    const auto gm = model->generate_tree_manifest(mreq, gopt, {});
+    const auto gm = model->generate_tree_manifest(mreq, gopt);
     auto man = gm.manifest;
     require(!man.objects.empty(), ("QSA manifest non-empty: " + man.refusal).c_str());
     auto wp = flyx::plan::floor_plan(man);
@@ -5889,7 +5889,7 @@ void host_arena_hosted(const char* path) {
       mreq.context = kCtx;
       mreq.expert_group = 1;
       mreq.speculation = false;
-      const auto gm = model->generate_tree_manifest(mreq, {}, {});
+      const auto gm = model->generate_tree_manifest(mreq);
       const auto& man = gm.manifest;
       require(!man.objects.empty(), (label + ": non-empty manifest").c_str());
       auto wp = flyx::plan::floor_plan(man);
@@ -5907,7 +5907,7 @@ void host_arena_hosted(const char* path) {
       ManifestRequest dreq = mreq;
       dreq.phase = ManifestPhase::decode;
       dreq.rows = dreq.pass_rows = dreq.round_rows = 1;
-      const auto dgm = model->generate_tree_manifest(dreq, {}, {});
+      const auto dgm = model->generate_tree_manifest(dreq);
       auto dwp = flyx::plan::floor_plan(dgm.manifest);
       dwp.keep.assign(dgm.manifest.objects.size(), flyx::plan::Keep::resident);
       const auto dwr = flyx::plan::walk(dgm.manifest, dwp);

@@ -425,8 +425,7 @@ const ModuleNode* DecoderTree::tree(const flyx_model_desc& d, const DecoderTreeS
 }
 
 GeneratedManifest DecoderTree::manifest(const flyx_model_desc& d, const DecoderTreeSpec& spec,
-                                        const ManifestRequest& request, const ManifestGenOptions& opts,
-                                        const TreePlacementSpec* placement) const {
+                                        const ManifestRequest& request, const ManifestGenOptions& opts) const {
   // The load's unbound weight view (target_weights_only) states no K/V: it is taken before any session.
   if (!request.kv_geometry && !opts.target_weights_only) {
     GeneratedManifest refused;
@@ -442,9 +441,9 @@ GeneratedManifest DecoderTree::manifest(const flyx_model_desc& d, const DecoderT
       q8.force_q8 = true;
       q8_tree_ = build_decoder_tree(d, q8);
     });
-    return generate_tree_manifest(q8_tree_, request, o, placement, /*hooks=*/nullptr);
+    return generate_tree_manifest(q8_tree_, request, o, /*hooks=*/nullptr);
   }
-  return generate_tree_manifest(*tree(d, spec), request, o, placement, /*hooks=*/nullptr);
+  return generate_tree_manifest(*tree(d, spec), request, o, /*hooks=*/nullptr);
 }
 
 }  // namespace flyx::models::common

@@ -2,10 +2,9 @@
 // Reusable ModelTree construction and generic ResourceManifest generation shared across model architectures.
 //
 // Standard transformer / MoE architectures only need to build a nested ModuleNode tree (using ModelTreeBuilder) and
-// call generate_tree_manifest(tree, req, opts, placement) with zero boilerplate. Architectures with custom cross-layer
+// call generate_tree_manifest(tree, req, opts) with zero boilerplate. Architectures with custom cross-layer
 // edges (e.g. Inkling-2's AttnRes bank, looped core passes, or pending ShortConv carry) supply a small ManifestHooks
-// struct while sharing all object registration, KV/draft/recurrent span slicing, TreePlacementSpec resolution,
-// host_compute splitting, and step emission.
+// struct while sharing all object registration, KV/draft/recurrent span slicing, and step emission.
 #pragma once
 
 #include <cstdint>
@@ -30,9 +29,6 @@ struct UnfoldedVisit {
   const interfaces::ModuleNode* layer_node = nullptr;
   const interfaces::ModuleNode* attn_node = nullptr;  // ModuleKind::attention or ModuleKind::gdn
   const interfaces::ModuleNode* ffn_node = nullptr;   // ModuleKind::moe or ModuleKind::mlp
-  std::vector<int> layer_ancestors;
-  std::vector<int> attn_ancestors;
-  std::vector<int> ffn_ancestors;
   int active_loop_rank = 0;
   bool has_kv = false;
   interfaces::KvCache kv_spec{};
@@ -45,25 +41,19 @@ struct UnfoldedVisit {
 // Complete unfolded view of a ModuleNode tree in execution order.
 struct UnfoldedTree {
   const interfaces::ModuleNode* embed_node = nullptr;
-  std::vector<int> embed_anc;
   const interfaces::ModuleNode* head_node = nullptr;
-  std::vector<int> head_anc;
   const interfaces::ModuleNode* drafter_node = nullptr;
-  std::vector<int> drafter_anc;
   std::vector<UnfoldedVisit> visits;
   std::map<int, const interfaces::ModuleNode*> phys_layer_nodes;
-  std::map<int, std::vector<int>> phys_layer_ancestors;
   int core_start_visit = -1;
 };
 
 // Cross-layer activation dataflow edges produced by an architecture (or defaulted to linear chain hidden[v]->hidden[v+1]).
 struct ManifestDataflowEdges {
   std::vector<int> input_of;                      // [V]: hidden index read as visit v's primary input (default: v)
-  std::vector<std::vector<int>> attn_extra_reads; // [V]: extra hidden indices read by visit v (Mode A & Mode B attn)
-  std::vector<std::vector<int>> ffn_extra_reads;  // [V]: extra hidden indices read by FFN/MoE in Mode B
+  std::vector<std::vector<int>> attn_extra_reads; // [V]: extra hidden indices read by visit v
   std::vector<int> head_extra_reads;              // extra hidden indices read by head before hidden[V]
   bool has_pending_post_conv = false;             // decode-only pending post-conv hidden buffer per visit
-  bool ffn_updates_recurrent_state = false;       // Mode B FFN/MoE also writes visit's recurrent state
 };
 
 // Optional architecture hooks for generate_tree_manifest(). Every callback is optional; leaving ManifestHooks
@@ -73,10 +63,10 @@ struct ManifestHooks {
   std::function<void(const UnfoldedTree&, const interfaces::ManifestRequest&, ManifestDataflowEdges*)> compute_edges;
 
   // Optional workspace sizing overrides (default: call node->scratch_fn(rows, prefill)).
-  std::function<std::vector<interfaces::WorkspaceOp>(const UnfoldedVisit&, int rows, bool prefill, bool leaf_mode,
+  std::function<std::vector<interfaces::WorkspaceOp>(const UnfoldedVisit&, int rows, bool prefill,
                                                      const interfaces::ManifestGenOptions&)>
       attn_workspace_ops;
-  std::function<std::vector<interfaces::WorkspaceOp>(const UnfoldedVisit&, int rows, bool prefill, bool leaf_mode,
+  std::function<std::vector<interfaces::WorkspaceOp>(const UnfoldedVisit&, int rows, bool prefill,
                                                      const interfaces::ManifestGenOptions&)>
       ffn_workspace_ops;
 
@@ -141,11 +131,10 @@ uint64_t sum_node_weight_bytes(const interfaces::ModuleNode& node);
 // Unfold a ModuleNode tree into execution-order visits (expanding sequence/region/loop nodes).
 UnfoldedTree unfold_model_tree(const interfaces::ModuleNode& tree);
 
-// Generic ModelTree -> ResourceManifest generator with provenance, TreePlacementSpec resolution, and StepComputeSplit.
+// Generic ModelTree -> ResourceManifest generator (one step per layer visit per sub-batch).
 interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ModuleNode& tree,
                                                      const interfaces::ManifestRequest& req,
                                                      const interfaces::ManifestGenOptions& opts = {},
-                                                     const interfaces::TreePlacementSpec* placement = nullptr,
                                                      const ManifestHooks* hooks = nullptr);
 
 }  // namespace flyx::models::common

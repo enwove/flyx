@@ -64,7 +64,6 @@ using interfaces::ObjectKind;
 using interfaces::OwnerKind;
 using interfaces::ResourceManifest;
 using interfaces::SessionKvGeometry;
-using interfaces::StepGranularity;
 using interfaces::StepKind;
 using models::qwen4exp::Qwen4Manifest;
 using models::qwen4exp::Qwen4Trunk;
@@ -253,47 +252,18 @@ std::map<uint64_t, std::tuple<int, uint64_t, std::string>> persistent(const Reso
   return out;
 }
 
-// Every object of a manifest the route compacted keeps its name and its provenance, whatever was left out before or
-// after it: a name, one provenance entry an object naming it, its node on a chain from the tree's root, and for a
-// weight or K/V object the node, layer, or visit it is owned by.  Checked on each manifest alone, so requests that
-// all lost the same names or ancestors still fail here (persistent() would compare them equal).
-void check_names_and_provenance(const std::string& at, const GeneratedManifest& g, int root_id) {
+// Every object of a manifest the route compacted keeps its name, whatever was left out before or after it.
+void check_names_and_provenance(const std::string& at, const GeneratedManifest& g, int /*root_id*/) {
   const ResourceManifest& m = g.manifest;
-  bool named = true, provenance = g.provenance.size() == m.objects.size(), owners = provenance;
+  bool named = true;
   std::string first;
-  auto note = [&](size_t i, const char* what) {
-    if (first.empty())
-      first = " (object " + std::to_string(i) + " '" + m.objects[i].name + "': " + what + ")";
-  };
   for (size_t i = 0; i < m.objects.size(); ++i) {
-    const auto& o = m.objects[i];
-    if (o.name.empty()) {
+    if (m.objects[i].name.empty()) {
       named = false;
-      note(i, "no name");
-    }
-    if (i >= g.provenance.size()) continue;
-    const interfaces::ObjectProvenance& p = g.provenance[i];
-    const std::vector<int>& anc = p.ancestor_node_ids;
-    if (p.object_id != int(i) || p.node_id < 0 || anc.empty() || anc.front() != root_id ||
-        std::find(anc.begin(), anc.end(), p.node_id) == anc.end()) {
-      provenance = false;
-      note(i, "provenance id, node, or ancestor chain");
-    }
-    if (!is_weight(o.kind) && o.kind != ObjectKind::kv_exact) continue;
-    const bool owned = o.kind == ObjectKind::embed_weights   ? p.node_kind == ModuleKind::embed
-                       : o.kind == ObjectKind::head_weights  ? p.node_kind == ModuleKind::head
-                       : o.owner.kind == OwnerKind::layer    ? p.physical_layer == o.owner.index
-                       : o.owner.kind == OwnerKind::visit    ? p.visit == o.owner.index
-                                                             : true;
-    if (!owned) {
-      owners = false;
-      note(i, "provenance owner");
+      if (first.empty()) first = " (object " + std::to_string(i) + ": no name)";
     }
   }
   check(named, at + ": every object keeps its name" + first);
-  check(provenance, at + ": one provenance entry an object (" + std::to_string(g.provenance.size()) + " for " +
-                        std::to_string(m.objects.size()) + "), each on a chain from the root to its node" + first);
-  check(owners, at + ": each weight and K/V object's provenance names its owner (embed, head, layer, visit)" + first);
 }
 
 // What open_model gave, and the model-private reading of the same description and programs, to compare with.
@@ -311,7 +281,7 @@ GeneratedManifest route(const std::string& at, const Opened& o, const ManifestRe
   const Qwen4Manifest want = models::qwen4exp::generate_qwen4_manifest(o.ref_tree, o.trunk, r, opts);
   const std::string d = differ(got.manifest, want.gen.manifest);
   check(d.empty(), at + ": generate_tree_manifest is the model-private generator's on the request's geometry: " + d);
-  if (opts.granularity == StepGranularity::layer_visit && opts.expert_group_size == 0) {
+  if (opts.expert_group_size == 0) {
     const std::string e = differ(o.model->resource_manifest(r), got.manifest);
     check(e.empty(), at + ": resource_manifest is generate_tree_manifest's: " + e);
   }
@@ -710,11 +680,6 @@ void check_route(const std::string& name, Opened& o, int64_t ctx, bool kv_fp8, i
     check(m.refusal.empty() && !m.objects.empty() && m.steps.size() == want_steps,
           name + " layer by layer: stated with " + std::to_string(want_steps) + " steps (got " +
               std::to_string(m.steps.size()) + ", refusal='" + m.refusal + "')");
-  }
-  {
-    ManifestGenOptions leaf;
-    leaf.granularity = StepGranularity::leaf;
-    check_refused(name + " Mode B", route(name + " Mode B", o, prefill(good, 64, 32, 0), leaf).manifest);
   }
   {
     ManifestRequest r = round_at(good, 9);
@@ -1191,9 +1156,6 @@ void run_vision(const std::string& dir) {
       ManifestRequest d = round_at(s, 9);
       d.kv_indexed = true;
       cases.push_back({"indexed attention (refused)", d, {}, false});
-      ManifestGenOptions leaf;
-      leaf.granularity = StepGranularity::leaf;
-      cases.push_back({"Mode B (refused)", prefill(s, 64, 32, 0), leaf, false});
     }
     for (const Case& c : cases) {
       const std::string where = at + " " + c.what;

@@ -107,8 +107,8 @@ DecodeRoundPrice price_decode_round(const DecodeRoundModel& model, int rows, int
         } else if (keep == Keep::host_read && wp && pageable_host_read(*wp, id)) {
           // A pageable group is copied whole once per round it is hit, then read from HBM with the hot ones.
           const double hit = 1.0 - std::pow(1.0 - sh, double(r) * double(top_k));
-          const auto copy = sp.lookup_pcie_transfer(o.bytes, /*host_to_device=*/true, /*pinned=*/false);
-          staged_ms += hit * (copy.ms + kExpertPageableLaunchMs);
+          const double copy_ms = sp.pcie_transfer_ms(o.bytes, /*host_to_device=*/true, /*pinned=*/false);
+          staged_ms += hit * (copy_ms + kExpertPageableLaunchMs);
           hot_b += distinct;
           out.cold_expert_bytes += distinct;
         } else if (keep == Keep::host_read) {

@@ -198,9 +198,8 @@ class Qwen35 final : public Model {
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   interfaces::ModelPassLayers pass_layers() const override;
   const interfaces::ModuleNode* model_tree() const override;
-  interfaces::GeneratedManifest generate_tree_manifest(
-      const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
-      const interfaces::TreePlacementSpec* placement = nullptr) const override;
+  interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
+                                                       const interfaces::ManifestGenOptions& opts = {}) const override;
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
 
  private:
@@ -456,16 +455,15 @@ const interfaces::ModuleNode* Qwen35::model_tree() const {
 }
 
 interfaces::GeneratedManifest Qwen35::generate_tree_manifest(const interfaces::ManifestRequest& request,
-                                                             const interfaces::ManifestGenOptions& opts,
-                                                             const interfaces::TreePlacementSpec* placement) const {
+                                                             const interfaces::ManifestGenOptions& opts) const {
   interfaces::ManifestGenOptions o = opts;
   o.drafter_context_before_head = true;
   if (o.force_q8_workspace) {
     std::call_once(tree_q8_once_, [this] { cached_tree_q8_ = build_model_tree(/*force_q8=*/true); });
-    return common::generate_tree_manifest(cached_tree_q8_, request, o, placement, /*hooks=*/nullptr);
+    return common::generate_tree_manifest(cached_tree_q8_, request, o, /*hooks=*/nullptr);
   }
   ensure_model_tree();
-  return common::generate_tree_manifest(cached_tree_, request, o, placement, /*hooks=*/nullptr);
+  return common::generate_tree_manifest(cached_tree_, request, o, /*hooks=*/nullptr);
 }
 
 interfaces::ResourceManifest Qwen35::resource_manifest(const interfaces::ManifestRequest& request) const {
