@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/render/chat_json.h"
 
-#include <cctype>
 #include <memory>
 #include <set>
 #include <string_view>
