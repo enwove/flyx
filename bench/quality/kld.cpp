@@ -22,7 +22,8 @@
 //       --save REF.bin          the distributions, for comparisons against them
 //       --ref REF.bin           compare with a file --save wrote (the same model's vocabulary, texts and tokens)
 //
-// Each text: a fresh session prefills its first S tokens, then every position up to S + N is one plain round (one row:
+// Each text is read as a document from its start (Engine::document_tokens: the bos token first where the model's
+// chat template opens every conversation with it).  Each text: a fresh session prefills its first S tokens, then every position up to S + N is one plain round (one row:
 // the kernels plain decoding runs, and by rule 4 every round's rows, bit for bit) whose input is the text's token,
 // whatever the model chose (rewind() puts the text's token in).  The head's logits come back through the backend's
 // logits() (backend option head_cert=0 is added).  --save writes, per position, the log-probabilities over the
@@ -156,7 +157,7 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot open prompt: " + path);
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    const auto prompt = e.tokenizer().encode_prompt(text);
+    const auto prompt = e.document_tokens(text);
     for (int depth : depths) {
       if (depth < 1 || int(prompt.size()) < depth || int64_t(depth) + tokens + FLYX_MAX_ROWS > ctx)
         throw std::runtime_error("prompt or context too short for " + std::to_string(depth) + " rows");
@@ -351,7 +352,7 @@ int main(int argc, char** argv) {
   for (const auto& path : texts) {
     std::ifstream f(path, std::ios::binary);
     const std::string s((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    auto t = multimodal ? e.tokenizer().encode(s) : e.tokenizer().encode_prompt(s);
+    auto t = multimodal ? e.tokenizer().encode(s) : e.document_tokens(s);
     if (t.size() < size_t(need)) {
       std::fprintf(stderr, "kld: %s has %zu tokens, fewer than %d\n", path.c_str(), t.size(), need);
       return 1;

@@ -124,6 +124,9 @@ class Model {
   // The immutable nested object tree (Model -> Region -> (Loop) -> Layer -> Attention/MoE/MLP -> ExpertGroup).
   // Null only for synthetic unit-test stubs that do not declare a model tree.
   virtual const ModuleNode* model_tree() const { return nullptr; }
+  // Why model_tree() is null for this model as loaded (parts of it no tree describes yet), empty where it has a tree
+  // or says nothing; the unified CUDA load names it in its refusal.
+  virtual std::string model_tree_refusal() const { return {}; }
   // Emit a full GeneratedManifest (ResourceManifest + tree provenance + CPU/GPU compute splits) for a request.
   virtual GeneratedManifest generate_tree_manifest(const ManifestRequest& req,
                                                    const ManifestGenOptions& /*opts*/ = {},

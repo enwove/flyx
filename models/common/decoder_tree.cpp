@@ -202,6 +202,15 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   return ws;
 }
 
+// MLP block `block`'s node bytes: its linears, its norm and, where it has them, the norm after it and the layer's
+// scalar.
+uint64_t mlp_bytes(const flyx_model_desc& d, const flyx_mlp_block& f, int block) {
+  return node_bytes(d,
+                    {f.norm.w, f.gate, f.up, f.down, f.has_post_norm ? f.post_norm.w : -1,
+                     f.has_out_scale ? f.out_scale : -1},
+                    block);
+}
+
 void add_dense_weights(ModuleNode& n, std::string name, uint64_t bytes) {
   WeightBlock wb;
   wb.name = std::move(name);
@@ -295,6 +304,10 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       layer.children.push_back(std::move(gn));
     } else if (mb.kind == FLYX_BLOCK_ATTN) {
       const auto& a = mb.attn;
+      // A layer reading another's K/V (Gemma 4's E2B and E4B) holds no cache of its own, which this tree states per
+      // attention: such models are not described here.
+      if (a.kv_shared)
+        throw std::invalid_argument("decoder tree: layer " + lp + "'s attention reads another layer's K/V");
       ModuleNode an = tb.make_node(lp + ".attn", ModuleKind::attention, p);
       an.dims.hidden = a.hidden;
       an.dims.n_heads = a.n_heads;
@@ -303,7 +316,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       an.dims.sliding_window = a.window;
       add_dense_weights(an, lp + " attn dense",
                         node_bytes(d, {a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b, a.o_b,
-                                       a.sinks},
+                                       a.sinks, a.has_post_norm ? a.post_norm.w : -1},
                                    spec.mixers[i]));
       KvCache kv{};
       kv.n_kv = a.n_kv;
@@ -321,33 +334,54 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     const flyx_block& fb = d.blocks[spec.ffns[i]];
     if (fb.kind == FLYX_BLOCK_MLP) {
       const auto& f = fb.mlp;
+      // A per-layer input stage (Gemma 4's E2B and E4B) reads a pass-wide table this tree does not state.
+      if (f.has_per_layer)
+        throw std::invalid_argument("decoder tree: layer " + lp + "'s MLP reads per-layer inputs");
       ModuleNode mn = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
       mn.dims.hidden = f.hidden;
       mn.dims.inter = f.inter;
-      add_dense_weights(mn, lp + " mlp dense", node_bytes(d, {f.norm.w, f.gate, f.up, f.down}, spec.ffns[i]));
+      add_dense_weights(mn, lp + " mlp dense", mlp_bytes(d, f, spec.ffns[i]));
       mn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(mn));
     } else if (fb.kind == FLYX_BLOCK_MOE) {
       const auto& e = fb.moe;
-      // A plain routed layer (gpt-oss's): the parts of a looped or convolved one (Inkling-2's), its dense MLP and extra
-      // norms (Gemma 4's) are weights and scratch this tree does not size; such models build their own.
-      if (e.loop_rank > 0 || e.post_conv >= 0 || e.res_query >= 0 || e.sconv >= 0 || e.has_mlp || e.has_post_norm ||
-          e.has_out_norm || e.has_router_norm || e.has_expert_scale)
+      // A routed layer (gpt-oss's), or one with a dense MLP beside its experts and norms around both, the router's
+      // own norm and input scale and a scale per expert (Gemma 4's 26B-A4B): those are dense weights of the layer,
+      // the MLP's scratch the shared workspace's (target_workspace visits its block).  The parts of a looped or
+      // convolved one (Inkling-2's) are weights and scratch this tree does not size; such models build their own.
+      if (e.loop_rank > 0 || e.post_conv >= 0 || e.res_query >= 0 || e.sconv >= 0)
         throw std::invalid_argument("decoder tree: layer " + lp + "'s routed experts have parts it does not size");
+      const flyx_mlp_block* beside = nullptr;
+      if (e.has_mlp) {
+        if (e.mlp < 0 || e.mlp >= d.n_blocks || d.blocks[e.mlp].kind != FLYX_BLOCK_MLP ||
+            d.blocks[e.mlp].mlp.has_per_layer)
+          throw std::invalid_argument("decoder tree: layer " + lp + "'s MLP beside its experts is not a plain MLP");
+        beside = &d.blocks[e.mlp].mlp;
+      }
       ModuleNode mn = tb.make_node(lp + ".moe", ModuleKind::moe, p);
       mn.dims.hidden = e.hidden;
       mn.dims.n_experts = e.n_experts;
       mn.dims.top_k = e.top_k;
       mn.dims.expert_inter = e.inter;
-      mn.dims.shared_inter = e.shared_inter;
+      // The dense MLP beside the experts runs on every row, as a shared expert does: both are the shared stage.
+      mn.dims.shared_inter = (e.has_shared ? e.shared_inter : 0) + (beside ? beside->inter : 0);
       mn.dims.lora_rank = uploaded_rank(max_rank(e.lora));
-      // The layer's own weights (norm, router, the experts' biases, a shared expert), then the experts', which the
-      // backend packs expert by expert and reports exactly (ABI 109) where its layout is larger.
+      // The layer's own weights (norm, router, the experts' biases; a shared expert and the MLP beside, read by the
+      // shared stage and priced there alone), then the experts', which the backend packs expert by expert and reports
+      // exactly (ABI 109) where its layout is larger.
       uint64_t own = node_bytes(d, {e.norm.w, e.router, e.router_bias, e.router_logit_b, e.gate_b, e.up_b, e.down_b},
                                 spec.ffns[i]);
-      if (e.has_shared) own += node_bytes(d, {e.shared_gate, e.shared_up, e.shared_down, e.shared_router}, -1);
+      uint64_t shared = 0;
+      if (e.has_shared) shared += node_bytes(d, {e.shared_gate, e.shared_up, e.shared_down, e.shared_router}, -1);
+      own += node_bytes(d,
+                        {e.has_router_norm ? e.router_norm.w : -1, e.has_router_norm ? e.router_in : -1,
+                         e.has_expert_scale ? e.expert_scale : -1, e.has_post_norm ? e.post_norm.w : -1,
+                         e.has_out_norm ? e.out_norm.w : -1, e.has_out_norm ? e.out_scale : -1},
+                        -1);
+      if (beside) shared += mlp_bytes(d, *beside, e.mlp);
       mn.dims.moe_router_bytes = double(own);
-      add_dense_weights(mn, lp + " moe dense", own);
+      mn.dims.moe_shared_bytes = mn.dims.shared_inter > 0 ? double(shared) : 0;
+      add_dense_weights(mn, lp + " moe dense", own + shared);
       const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
       const uint64_t experts =
           tensor_bytes(d, gu) + tensor_bytes(d, e.gate_up >= 0 ? -1 : e.up) + tensor_bytes(d, e.down);

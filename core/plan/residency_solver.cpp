@@ -22,6 +22,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/prefill_pricing.h"
+#include "core/plan/use_timeline.h"
 
 namespace flyx::plan {
 namespace {
@@ -204,23 +205,13 @@ bool better_measure(const CandidateMeasure& a, const CandidateMeasure& b) {
   return better_keys(a.keys, b.keys);
 }
 
-// Each weight is charged once per disjoint run, including repeated visits to the same physical layer.
-struct ObjectMeta {
-  int last_use = -1;
-  std::vector<int> pulls;
-};
-
-std::vector<ObjectMeta> analyze_weight_objects(const ResourceManifest& m) {
-  std::vector<ObjectMeta> meta(m.objects.size());
-  for (size_t step = 0; step < m.steps.size(); ++step) {
-    for (const auto& u : m.steps[step].uses) {
-      if (u.object < 0 || size_t(u.object) >= meta.size()) continue;
-      auto& w = meta[size_t(u.object)];
-      if (w.last_use < 0 || int(step) - w.last_use > 1) w.pulls.push_back(int(step));
-      w.last_use = int(step);
-    }
-  }
-  return meta;
+int streamed_peak_step(const WalkResult& walk) {
+  const auto& steps = walk.steps;
+  const auto peak = std::max_element(steps.begin(), steps.end(), [](const auto& a, const auto& b) {
+    return a.streamed_bytes + a.prefetch_bytes + a.workspace_bytes <
+           b.streamed_bytes + b.prefetch_bytes + b.workspace_bytes;
+  });
+  return int(peak - steps.begin());
 }
 
 struct RowResultMeta {
@@ -314,7 +305,7 @@ struct CandidatePricer {
 
 // Materialize one placement. Host tiers, ownership, KV and every actual pass must still be checked.
 EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<int>& weights,
-                                 const std::vector<ObjectMeta>& meta, const std::vector<uint8_t>& resident,
+                                 const UseTimeline& meta, const std::vector<uint8_t>& resident,
                                  const std::vector<uint8_t>& hold_flags, int pull_ahead, int stage_ahead,
                                  const ResidencySolverInput& input, const CandidatePricer& pricer,
                                  bool allow_fixed_demote = false) {
@@ -430,7 +421,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       ev.budget_truncated = true;
       return ev;
     }
-    ev.wr = walk(m, cand_wp, base_wopt);
+    ev.wr = walk(m, cand_wp, base_wopt, &meta);
     if (ev.wr.valid && pricer.source_timing) {
       DecodeTransitionContext trans;
       trans.decode_resident_in_other_phase = input.decode_resident_in_other_phase;
@@ -595,7 +586,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
         raw_cands.reserve(streamed_weights.size());
         std::unordered_map<int, uint64_t> step_pg_bytes;
         for (int id : streamed_weights) {
-          const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+          const int step = meta[size_t(id)].first_use();
           if (wp.host_pageable[size_t(id)] != 0) {
             step_pg_bytes[step] += m.objects[size_t(id)].bytes;
             continue;
@@ -612,8 +603,8 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
             const auto ba = bucket_of(a);
             const auto bb = bucket_of(b);
             if (ba != bb) return ba < bb;
-            const int fa = meta[size_t(a)].pulls.empty() ? -1 : meta[size_t(a)].pulls.front();
-            const int fb = meta[size_t(b)].pulls.empty() ? -1 : meta[size_t(b)].pulls.front();
+            const int fa = meta[size_t(a)].first_use();
+            const int fb = meta[size_t(b)].first_use();
             if (fa != fb) return fa > fb;
             return a > b;
           });
@@ -632,11 +623,11 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
             };
             std::vector<StepSlice> slices;
             for (size_t i = b_lo; i < b_hi;) {
-              const int st = meta[size_t(raw_cands[i])].pulls.empty() ? -1 : meta[size_t(raw_cands[i])].pulls.front();
+              const int st = meta[size_t(raw_cands[i])].first_use();
               size_t j = i + 1;
               while (j < b_hi) {
                 const int stj =
-                    meta[size_t(raw_cands[j])].pulls.empty() ? -1 : meta[size_t(raw_cands[j])].pulls.front();
+                    meta[size_t(raw_cands[j])].first_use();
                 if (stj != st) break;
                 ++j;
               }
@@ -674,7 +665,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
           uint64_t init_max_step_pg = 0;
           for (int id : streamed_weights) {
             if (wp.host_pageable[size_t(id)] == 0) continue;
-            const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+            const int step = meta[size_t(id)].first_use();
             const uint64_t v = (live_step_pg[step] += m.objects[size_t(id)].bytes);
             if (v > init_max_step_pg) init_max_step_pg = v;
           }
@@ -709,7 +700,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
               }
               const uint64_t b = m.objects[size_t(id)].bytes;
               freed += b;
-              const int step = meta[size_t(id)].pulls.empty() ? -1 : meta[size_t(id)].pulls.front();
+              const int step = meta[size_t(id)].first_use();
               const uint64_t sv = (live_step_pg[step] += b);
               if (sv > cur_max_step_pg) cur_max_step_pg = sv;
               const uint64_t ring_inc =
@@ -1957,7 +1948,7 @@ namespace {
 // The floor streams every optional weight. Its real FIFO schedule gives the uncovered milliseconds at
 // each deadline; its tightest pass gives the device bytes left. Produce one mask, never a sequence of swaps.
 bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& weights,
-                        const std::vector<ObjectMeta>& meta, const std::vector<RowResultMeta>& rows, int passes,
+                        const UseTimeline& meta, const std::vector<RowResultMeta>& rows, int passes,
                         uint64_t weight_limit, const EvaluatedPlan& base, std::vector<uint8_t>& resident,
                         std::vector<uint8_t>& hold, bool& relieved_spill,
                         std::vector<int>* promoted_weights = nullptr) {
@@ -2051,18 +2042,20 @@ bool allocate_residency(const ResidencySolverInput& in, const std::vector<int>& 
   });
   // Only an object live at the streamed peak can displace that peak. Charge all other residents
   // against the measured spare alone. The final walk checks the other steps and actual packing.
-  const auto peak_step = std::max_element(base.wr.steps.begin(), base.wr.steps.end(), [](const auto& a, const auto& b) {
-    return a.streamed_bytes + a.prefetch_bytes + a.workspace_bytes <
-           b.streamed_bytes + b.prefetch_bytes + b.workspace_bytes;
-  }) - base.wr.steps.begin();
+  const int peak_step = streamed_peak_step(base.wr);
   uint64_t spare = cap.device_bounded ? cap.device_spare_bytes - std::min(peak, cap.device_spare_bytes) : room;
+  // A shared weight can leave the arena between visits. Charging that gap
+  // as live would give a promotion credit for bytes it cannot displace.
+  auto live_at_peak = [&](size_t id) {
+    const bool held = id < base.wp.hold_between_uses.size() && base.wp.hold_between_uses[id];
+    return meta.live(int(id), peak_step, base.wp.pull_ahead, held);
+  };
   auto try_promote = [&](const Item& w, bool required) {
     if (resident[w.id]) return;
     const uint64_t bytes = m.objects[w.id].bytes;
     if (w.spill_only && (!spill || bytes > slack)) return;
     if (bytes > room) return;
-    if (bytes > spare && (meta[w.id].pulls.front() - base.wp.pull_ahead > peak_step ||
-                          meta[w.id].last_use < peak_step)) return;
+    if (bytes > spare && !live_at_peak(w.id)) return;
     if (!required) {
       const double gain = savings(w.id, w.rate, w.delta_move_ms);
       if (gain < -kMsEps) return;
@@ -2161,7 +2154,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     }
   }
 
-  const auto meta = analyze_weight_objects(m);
+  const UseTimeline meta(m);
   std::vector<int> weights;
   for (const auto& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || o.bytes == 0 || meta[size_t(o.id)].pulls.empty()) continue;
@@ -2388,6 +2381,18 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
                              placed.meas.walked && !placed.meas.device_fits &&
                              placed.meas.device_deficit_bytes > 0 && !promoted_weights.empty();
                ++iter) {
+            // Re-evaluate at the new peak after every trim. Keep imminent and repeated uses;
+            // for equally far visits retain the original gain order. Only tentative promotions
+            // participate; permanent weights, live sessions and mutable state are outside this set.
+            if (!placed.wr.steps.empty()) {
+              const int peak = streamed_peak_step(placed.wr);
+              auto distance = [&](int id) {
+                const int d = meta.cyclic_distance(id, peak);
+                return d <= placed.wp.pull_ahead ? 0 : d;
+              };
+              std::stable_sort(promoted_weights.begin(), promoted_weights.end(),
+                               [&](int a, int b) { return distance(a) < distance(b); });
+            }
             const uint64_t deficit = placed.meas.device_deficit_bytes;
             const uint64_t target = std::max(deficit, min_trim_bytes);
             uint64_t freed = 0;

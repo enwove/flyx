@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/phase_switch.h"
 #include "backends/cuda/runtime/vmm_demand.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
@@ -31,14 +32,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1336,14 +1341,72 @@ void test_map_mode_exclusivity() {
   EXPECT(dev_pool.lent_bytes() == 0);
 }
 
+// A repeated early reader, a later reader and a direct host read compete for one granule.
+void test_pressure_reclaims_farthest_read() {
+  PagedRuntime rt(-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.host_pool().granule();
+  flyx::plan::FlatResourcePlan flat;
+  for (int i = 0; i < 3; ++i) {
+    hand_add_object(flat, "weight", int(flyx::interfaces::ObjectKind::dense_weights), 501 + i, g);
+    flat.objects.back().host_tier = FLYX_RES_HOST_PINNED;
+  }
+  flat.objects[2].keep = FLYX_RES_KEEP_HOST_READ;
+  const auto early = hand_piece(0, g, 0, 0), late = hand_piece(1, g, 0, g);
+  flat.pull_before_first.push_back(early);
+  hand_step(flat, {}, {}, {}, {early});
+  hand_step(flat, {late}, {}, {}, {});
+  hand_step(flat, {early}, {}, {}, {late});
+  hand_step(flat, {}, {}, {}, {early});
+  hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/2 * g);
+  publish_flat(rt, flat);
+  std::vector<int> tids;
+  for (int i = 0; i < 3; ++i) {
+    const int tid = rt.find_object_by_key(501 + i);
+    tids.push_back(tid);
+    rt.objects().ensure_host_backing_range(tid, 0, g, HostTier::pinned);
+    std::memset(rt.objects().get(tid).host_ptr(), 0x31 + i, g);
+    rt.objects().add_host_valid_range(tid, 0, g);
+  }
+  const size_t initial = rt.host_pool().lent_bytes();
+  rt.reclaim_emergency_pinned_memory(g);
+  EXPECT(rt.host_pool().created_bytes() + g <= initial);
+  EXPECT(rt.objects().get(tids[0]).host_tier == HostTier::pinned);
+  EXPECT(rt.objects().get(tids[1]).host_tier == HostTier::pageable);
+  EXPECT(rt.objects().get(tids[2]).host_tier == HostTier::pinned);
+  const auto* data = rt.objects().get(tids[1]).host_ptr();
+  EXPECT(std::all_of(data, data + g, [](uint8_t b) { return b == 0x32; }));
+  rt.reclaim_emergency_pinned_memory(3 * g);
+  EXPECT(rt.objects().get(tids[2]).host_tier == HostTier::pinned);
+}
+
 // Case N-6: a plan whose simulated peak exceeds a pool cap is refused at load, naming the peak, its step, and
 // the shortfall (for both the device cap and the pinned-host cap).
 void test_prewarm_refuses_over_cap_plan() {
   const size_t unlimited = std::numeric_limits<size_t>::max();
   {
+    PagedRuntime rt(-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+    const size_t g = rt.device_pool().granule();
+    rt.prewarm_pools(2 * g, 0, 8 * g, unlimited);
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "dense4", 0, 201, 4 * g);
+    flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, 0));
+    hand_step(flat, {}, {}, {}, {}, 2 * g);
+    hand_finish(flat, 1, 2 * g, 4 * g);
+    // The pool cap fits, but either the plan or the live ceiling can independently veto publication.
+    flat.mutable_c_pass()->device_budget_bytes = 5 * g;
+    EXPECT(throws_type<OutOfDeviceMemory>([&] { publish_flat(rt, flat); }));
+    EXPECT(!rt.has_plan() && rt.device_pool().created_bytes() == 0);
+    flat.mutable_c_pass()->device_budget_bytes = 6 * g;
+    EXPECT(throws_type<OutOfDeviceMemory>([&] { publish_flat(rt, flat, false, 5 * g); }));
+    EXPECT(!rt.has_plan() && rt.device_pool().created_bytes() == 0);
+    publish_flat(rt, flat, false, 6 * g);
+    EXPECT(rt.has_plan() && rt.device_pool().created_bytes() <= 6 * g);
+  }
+  {
     PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
     const size_t g = rt.device_pool().granule();
-    rt.prewarm_pools(0, 0, /*dev_cap=*/4 * g, unlimited);
+    rt.prewarm_pools(2 * g, 0, /*dev_cap=*/4 * g, unlimited);
+    EXPECT(rt.device_pool().free_bytes() >= 2 * g);
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "dense4", /*kind=*/0, /*key=*/201, 4 * g);
     flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, /*arena_offset=*/0));
@@ -1364,6 +1427,7 @@ void test_prewarm_refuses_over_cap_plan() {
     EXPECT(msg.find("at step 0") != std::string::npos);                   // where it occurs
     EXPECT(msg.find("by " + std::to_string(2 * g)) != std::string::npos);  // the shortfall
     EXPECT(!rt.has_plan());                                                // refused, not half-loaded
+    EXPECT(rt.device_pool().free_bytes() == 0);  // pressure refusal returns warm granules
   }
   {
     PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
@@ -1860,6 +1924,7 @@ void test_pageable_stage_pull() {
 
   StepLists lists;
   lists.pull_ahead = 1;
+  lists.stage_ring_bytes = 2 * bytes;
   lists.stage_before_first.push_back({a, 0, bytes, 0});
   lists.pull_before_first.push_back({a, 0, bytes, 0, /*arena_offset=*/0});
   StepEntry s0, s1, s2;
@@ -1978,7 +2043,7 @@ void test_pageable_multi_piece_stage_ahead2_and_tier_validation() {
     rt.executor().end_step(size_t(l));
   }
   rt.executor().finish_pass();
-  EXPECT(compute_stage_ring_bytes(rt.lists()) == 12 * piece_bytes);  // S4: 3 batches * 4 pieces * 4 KiB
+  EXPECT(rt.lists().stage_ring_bytes == 12 * piece_bytes);  // S4: 3 batches * 4 pieces * 4 KiB
   EXPECT(rt.executor().stats().stage_ops == 20);
   EXPECT(rt.executor().stats().stage_bytes == 20 * piece_bytes);
   for (uint8_t* buf : pageable_bufs) std::free(buf);
@@ -2086,6 +2151,15 @@ void test_pageable_guards_and_variable_size_ring() {
     flat.stage_before_first.push_back(extra);
     flat.mutable_c_pass()->stage_before_first = flat.stage_before_first.data();
     flat.mutable_c_pass()->n_stage_before_first = uint32_t(flat.stage_before_first.size());
+    // A stage must be priced even when deliberately injecting an orphan.
+    bool rejected = false;
+    try {
+      publish_flat(rt, flat);
+    } catch (const std::invalid_argument& e) {
+      rejected = std::string(e.what()).find("staging ring capacity") != std::string::npos;
+    }
+    EXPECT(rejected);
+    flat.mutable_c_pass()->stage_ring_bytes = 2 * piece_bytes;
     publish_flat(rt, flat);
 
     const int tid = rt.find_object_by_key(m.objects[0].key);
@@ -2216,7 +2290,7 @@ void test_pageable_guards_and_variable_size_ring() {
     req.pass_rows = 1;
     const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp, &arena_plan);
     publish_flat(rt, flat);
-    EXPECT(compute_stage_ring_bytes(rt.lists()) == wr.stage_ring_bytes);
+    EXPECT(rt.lists().stage_ring_bytes == wr.stage_ring_bytes);
 
     std::vector<uint8_t*> bufs;
     size_t total_staged = 0;
@@ -2238,9 +2312,9 @@ void test_pageable_guards_and_variable_size_ring() {
     compute.create();
     rt.executor().reset_stats();
     rt.executor().start_pass(rt.lists(), compute);
-    // Walk's stage_ring_bytes must equal both backend's compute_stage_ring_bytes and the actual
+    // The walk's capacity must reach both the bound lists and the actual
     // allocated StepExecutor::stage_ring_bytes() byte for byte.
-    EXPECT(flyx::cuda::paged::compute_stage_ring_bytes(rt.lists()) == wr.stage_ring_bytes);
+    EXPECT(rt.lists().stage_ring_bytes == wr.stage_ring_bytes);
     size_t next_obj = 0;
     for (int s = 0; s < 10; ++s) {
       rt.executor().begin_step(size_t(s));
@@ -2307,6 +2381,7 @@ void test_stream_arena_multipiece_pageable_stage_ring() {
   StepLists lists;
   lists.pull_ahead = 1;
   lists.stage_ahead = 2;
+  lists.stage_ring_bytes = 2 * step_bytes;
   // Step 0 uses group A (ids[0..5]) at arena offset 0; step 1 uses group B (ids[6..11]) at step_bytes;
   // step 2 reuses group A at arena offset 0 after step 0 releases it.
   for (int k = 0; k < kPiecesPerStep; ++k) {
@@ -4596,6 +4671,7 @@ void test_m1_pageable_kv_writeback_stage_pull_and_reload() {
   StepEntry s1;
   s1.kind = FLYX_RES_STEP_LAYER;
   s1.visit = 1;
+  lists.stage_ring_bytes = 2 * kv_bytes;
   s1.stage.push_back({kv_id, 0, kv_bytes, 0, kNoArenaOffset, -1});
   s1.pull_for_next.push_back({kv_id, 0, kv_bytes, 0, 0, -1});
 
@@ -5098,21 +5174,17 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
     EXPECT(eng.write_combined_enabled() == use_wc);
 
     // 1. Directional separation: pass_stage_buf_ is H2D-only -> H2D may borrow it, D2H MUST NEVER borrow it.
-    const size_t gran = size_t(2) << 20;
     uint8_t* stage_buf = eng.allocate_pass_stage_ring(size_t(8) << 20);
     EXPECT(stage_buf != nullptr);
     EXPECT(eng.pass_stage_bytes() == (size_t(8) << 20));
     EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
 
-    size_t h2d_cap = 0;
-    uint8_t* h2d_borrowed = eng.acquire_h2d_wc_bounce(size_t(4) << 20, &h2d_cap, gran, /*can_borrow_stage_buf=*/true);
-    EXPECT(h2d_borrowed == stage_buf);
-    EXPECT(h2d_cap == (size_t(4) << 20));
-
-    size_t d2h_cap = 0;
-    uint8_t* d2h_cached = eng.acquire_d2h_cached_bounce(size_t(4) << 20, &d2h_cap, gran);
-    EXPECT(d2h_cached != nullptr && d2h_cached != stage_buf);
-    EXPECT(d2h_cap >= (size_t(4) << 20));
+    const size_t h2d_cap = size_t(4) << 20;
+    uint8_t* h2d_borrowed = stage_buf;
+    {
+      auto cached = eng.lease_staging(h2d_cap);
+      EXPECT(cached && cached.data() != stage_buf && cached.bytes() >= h2d_cap);
+    }
 
     // 2. Multi-chunk Write-Combining H2D (37 MiB > 2 x 16 MiB ring slots) -> GPU -> cached D2H bit-exact CRC32.
     const size_t kBytes = (size_t(37) << 20) + 12345u;
@@ -5124,13 +5196,14 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
     cudaStream_t stream = nullptr;
     CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     try {
-      eng.copy_pageable_h2d(dev_buf, src.data(), kBytes, stream, /*parallel=*/true);
-      CK(cudaStreamSynchronize(stream));
-      eng.clear_wc_ring_pending();
-
-      const bool synced = copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, kBytes, stream, d2h_cached,
-                                              d2h_cap);
-      if (!synced) CK(cudaStreamSynchronize(stream));
+      auto upload = copy_h2d_host_aware(eng, dev_buf, src.data(), HostTier::pageable, kBytes, stream);
+      EXPECT(upload.source_released);
+      const auto original = src;
+      std::fill(src.begin(), src.end(), 0);
+      auto download = copy_d2h_host_aware(eng, dst.data(), HostTier::pageable, dev_buf, kBytes, stream);
+      EXPECT(download.source_released && download.destination_ready);
+      EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
+      src = original;
       EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
 
       // Reuse both slots and drain a short tail. Give each chunk a different pattern to catch stale slots.
@@ -5141,8 +5214,13 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
         std::memcpy(d, s, len);
         copied += len;
       };
-      EXPECT(copy_h2d_host_aware(dev_buf, src.data(), HostTier::pageable, n, stream, h2d_borrowed, h2d_cap));
-      EXPECT(copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, n, stream, d2h_cached, d2h_cap, copy));
+      EXPECT(host_copy::copy_staged<cudaMemcpyHostToDevice>(dev_buf, src.data(), n, stream, h2d_borrowed,
+                                                             h2d_cap, {}).destination_ready);
+      {
+        auto cached = eng.lease_staging(h2d_cap);
+        EXPECT(host_copy::copy_staged<cudaMemcpyDeviceToHost>(dst.data(), dev_buf, n, stream, cached.data(),
+                                                               h2d_cap, copy).destination_ready);
+      }
       EXPECT(copied == n && std::memcmp(src.data(), dst.data(), n) == 0);
 
       // 3. Async striped copy into WC pass_stage_buf_ -> H2D -> D2H bit-exact.
@@ -5169,9 +5247,7 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
         cv.wait(lk, [&] { return done; });
       }
       CK(cudaMemcpyAsync(dev_buf, stage_buf, kAsyncBytes, cudaMemcpyHostToDevice, stream));
-      const bool synced2 = copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, kAsyncBytes, stream, d2h_cached,
-                                               d2h_cap);
-      if (!synced2) CK(cudaStreamSynchronize(stream));
+      EXPECT(copy_d2h_host_aware(eng, dst.data(), HostTier::pageable, dev_buf, kAsyncBytes, stream).destination_ready);
       EXPECT(std::memcmp(src.data(), dst.data(), kAsyncBytes) == 0);
 
       // 4. Write-back cached bounce slot accounting.
@@ -5193,6 +5269,318 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
   }
   // All pinned allocations released cleanly back to zero on ~HostTransferEngine().
   EXPECT(accounted.load() == 0);
+}
+
+// Ring growth, cancellation and an exact round trip even with no transient pinned allowance.
+void test_host_transfer_low_pin_fallback() {
+  constexpr size_t kMiB = size_t(1) << 20;
+  std::atomic<int64_t> accounted{0};
+  {
+    HostTransferEngine eng([&](int64_t d) { accounted.fetch_add(d, std::memory_order_relaxed); });
+    eng.set_transient_pin_limit(0);
+    EXPECT(eng.transient_pin_limit() == 0);
+
+    const size_t kBytes = 37 * kMiB + 4321u;
+    std::vector<uint8_t> src(kBytes), dst(kBytes, 0);
+    for (size_t i = 0; i < kBytes; ++i) src[i] = uint8_t((i * 151u + 7u) & 0xFFu);
+    uint8_t* dev = nullptr;
+    CK(cudaMalloc(reinterpret_cast<void**>(&dev), kBytes));
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    auto read_back = [&] {
+      std::fill(dst.begin(), dst.end(), 0);
+      CK(cudaMemcpy(dst.data(), dev, kBytes, cudaMemcpyDeviceToHost));
+    };
+    try {
+      // 1. No budget: ring without a slot, lease empty -> the driver's path. Pageable H2D and D2H stay exact.
+      const auto up = copy_h2d_host_aware(eng, dev, src.data(), HostTier::pageable, kBytes, stream);
+      EXPECT(up.source_released);
+      CK(cudaStreamSynchronize(stream));
+      read_back();
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+      std::fill(dst.begin(), dst.end(), 0);
+      const auto down = copy_d2h_host_aware(eng, dst.data(), HostTier::pageable, dev, kBytes, stream);
+      EXPECT(down.destination_ready);
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+      CK(cudaMemsetAsync(dev, 0, kBytes, stream));
+      eng.copy_pageable_h2d(dev, src.data(), kBytes, stream, /*parallel=*/true);  // must not throw
+      CK(cudaStreamSynchronize(stream));
+      read_back();
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+      EXPECT(eng.wc_ring_slots() == 0);
+      EXPECT(eng.transient_pinned_bytes() == 0);
+      EXPECT(eng.transient_bounce_bytes() == 0);
+      EXPECT(eng.total_accounted_pinned_bytes() == 0);
+      EXPECT(accounted.load() == 0);
+      {
+        const StagingStats st = eng.staging_stats();
+        EXPECT(st.unstaged(StagingFallback::pin_limit) == 3 * uint64_t(kBytes));
+        EXPECT(st.total_unstaged_bytes() == 3 * uint64_t(kBytes));
+        EXPECT(st.ring_redirect_bytes == 2 * uint64_t(kBytes));  // the host-aware H2D and copy_pageable_h2d
+        EXPECT(st.peak_transient_bytes == 0);
+      }
+      EXPECT(throws_type<OutOfHostMemory>([&] { (void)eng.ensure_wb_bounce_slot(0, kMiB); }));
+
+      // The fallback still asks before_chunk between chunks (tail preload's cancel): stop after the first one.
+      CK(cudaMemsetAsync(dev, 0, kBytes, stream));
+      int asked = 0;
+      eng.copy_pageable_h2d(dev, src.data(), kBytes, stream, /*parallel=*/true, [&] { return asked++ == 0; });
+      CK(cudaStreamSynchronize(stream));
+      read_back();
+      const size_t first = HostTransferEngine::kWcRingChunkBytes;
+      EXPECT(asked == 2);
+      EXPECT(std::memcmp(src.data(), dst.data(), first) == 0);
+      EXPECT(std::all_of(dst.begin() + ptrdiff_t(first), dst.end(), [](uint8_t v) { return v == 0; }));
+
+      // 2. Room for one ring slot: the ring runs on it alone, exact across 3 chunks; the lease finds no room.
+      eng.reset_staging_stats();
+      eng.set_transient_pin_limit(HostTransferEngine::kWcRingChunkBytes);
+      CK(cudaMemsetAsync(dev, 0, kBytes, stream));
+      eng.copy_pageable_h2d(dev, src.data(), kBytes, stream, /*parallel=*/true);
+      CK(cudaStreamSynchronize(stream));
+      read_back();
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+      EXPECT(eng.wc_ring_slots() == 1);
+      EXPECT(eng.transient_pinned_bytes() == HostTransferEngine::kWcRingChunkBytes);
+      std::fill(dst.begin(), dst.end(), 0);
+      EXPECT(copy_d2h_host_aware(eng, dst.data(), HostTier::pageable, dev, kBytes, stream).destination_ready);
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+      EXPECT(eng.staging_stats().unstaged(StagingFallback::pin_limit) == uint64_t(kBytes));
+      EXPECT(eng.transient_pinned_bytes() <= eng.transient_pin_limit());
+
+      // 3. The H2D ring owns the entire allowance. The D2H worker must make progress without a slot.
+      int device = 0;
+      CK(cudaGetDevice(&device));
+      std::vector<uint8_t> evicted(20 * kMiB + 77u, 0);
+      std::atomic<int> host_done{0};
+      HostTransferEngine::PageableD2hJob job;
+      CudaEvent done;
+      done.create();
+      std::atomic<int> recorded{0};
+      job.seg_last = true;
+      job.seg_d2h_event = done;
+      job.on_seg_d2h_recorded = [&](size_t) { ++recorded; };
+      job.object_id = 7;
+      job.dev_src = dev;
+      job.pageable_dst = evicted.data();
+      job.bytes = evicted.size();
+      job.on_job_host_done = [&](int id, size_t bytes) {
+        if (id == 7 && bytes == evicted.size()) host_done.fetch_add(1, std::memory_order_relaxed);
+      };
+      std::vector<HostTransferEngine::PageableD2hJob> jobs;
+      jobs.push_back(std::move(job));
+      eng.submit_pageable_d2h_batch(device, std::move(jobs));
+      eng.drain_d2h_ring();
+      EXPECT(host_done.load() == 1);
+      EXPECT(std::memcmp(evicted.data(), src.data(), evicted.size()) == 0);
+      EXPECT(recorded.load() == 1);
+      CK(cudaEventSynchronize(done));
+      EXPECT(eng.d2h_ring_bytes() == 0);
+      EXPECT(eng.transient_pinned_bytes() == eng.transient_pin_limit());
+      EXPECT(eng.staging_stats().unstaged(StagingFallback::pin_limit) == kBytes + evicted.size());
+      eng.release_d2h_ring();
+      EXPECT(eng.transient_pinned_bytes() == HostTransferEngine::kWcRingChunkBytes);
+
+      // 4. A raised limit lets the ring grow to all its slots on the next copy.
+      eng.set_transient_pin_limit(TransientPinBudget::kUnlimited);
+      CK(cudaMemsetAsync(dev, 0, kBytes, stream));
+      eng.copy_pageable_h2d(dev, src.data(), kBytes, stream, /*parallel=*/true);
+      CK(cudaStreamSynchronize(stream));
+      read_back();
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+      EXPECT(eng.wc_ring_slots() == HostTransferEngine::kWcRingSlots);
+      EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
+      eng.release_wc_ring();
+      EXPECT(eng.transient_pinned_bytes() == 0);
+    } catch (...) {
+      (void)cudaStreamDestroy(stream);
+      (void)cudaFree(dev);
+      throw;
+    }
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(dev));
+  }
+  EXPECT(accounted.load() == 0);
+}
+
+// PR4: the staging lease never waits for itself and never waits without bound. A thread holding the lease that
+// copies again (a relocation cycle's copy) gets an empty lease at once and copies unstaged; release_transient_bounces
+// from the holder frees nothing it still uses; a copy while another thread holds the lease finishes unstaged after the
+// bounded wait while that thread still holds it. No clock is read: a broken bound hangs instead of passing.
+void test_host_transfer_lease_reentrant_and_bounded() {
+  constexpr size_t kMiB = size_t(1) << 20;
+  HostTransferEngine eng;
+  const size_t kBytes = 3 * kMiB + 99u;
+  std::vector<uint8_t> src(kBytes), dst(kBytes, 0);
+  for (size_t i = 0; i < kBytes; ++i) src[i] = uint8_t((i * 29u + 3u) & 0xFFu);
+  uint8_t* dev = nullptr;
+  CK(cudaMalloc(reinterpret_cast<void**>(&dev), kBytes));
+  CK(cudaMemcpy(dev, src.data(), kBytes, cudaMemcpyHostToDevice));
+  cudaStream_t stream = nullptr;
+  CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  try {
+    {
+      auto held = eng.lease_staging(kMiB);
+      EXPECT(bool(held));
+      EXPECT(eng.staging_lease_held_by_this_thread());
+      const size_t held_bytes = eng.transient_bounce_bytes();
+      auto again = eng.lease_staging(kMiB);
+      EXPECT(!again && again.fallback_reason() == StagingFallback::lease_reentrant);
+      EXPECT(copy_d2h_host_aware(eng, dst.data(), HostTier::pageable, dev, kBytes, stream).destination_ready);
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+      EXPECT(eng.staging_stats().unstaged(StagingFallback::lease_reentrant) == uint64_t(kBytes));
+      eng.release_transient_bounces();  // the holder's own buffer stays
+      EXPECT(eng.transient_bounce_bytes() == held_bytes && held_bytes == held.bytes());
+      std::memset(held.data(), 0x5A, held.bytes());  // still ours to write
+    }
+    EXPECT(!eng.staging_lease_held_by_this_thread());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool holding = false, got = false, let_go = false;
+    std::thread holder([&] {
+      auto lease = eng.lease_staging(kMiB);
+      std::unique_lock<std::mutex> lk(mu);
+      got = bool(lease);
+      holding = true;
+      cv.notify_all();
+      cv.wait(lk, [&] { return let_go; });
+    });
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return holding; });
+    }
+    EXPECT(got);
+    std::fill(dst.begin(), dst.end(), 0);
+    EXPECT(copy_d2h_host_aware(eng, dst.data(), HostTier::pageable, dev, kBytes, stream).destination_ready);
+    EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      EXPECT(!let_go);  // the copy finished while the other thread still held the lease
+      let_go = true;
+    }
+    cv.notify_all();
+    holder.join();
+    const StagingStats st = eng.staging_stats();
+    EXPECT(st.unstaged(StagingFallback::lease_contended) == uint64_t(kBytes));
+    EXPECT(st.lease_waits >= 1 && st.lease_wait_ns > 0);
+    auto after = eng.lease_staging(kMiB);
+    EXPECT(bool(after));
+  } catch (...) {
+    (void)cudaStreamDestroy(stream);
+    (void)cudaFree(dev);
+    throw;
+  }
+  CK(cudaStreamDestroy(stream));
+  CK(cudaFree(dev));
+}
+
+// PR4: an H2D ring slot is overwritten only after the DMA that read it completed, whichever stream queued that DMA.
+// Stream A's copies wait behind a slow kernel; stream B's copy through the same slots must wait for them, and A's
+// destination still gets A's bytes although A's source was overwritten right after its copy returned.
+void test_host_transfer_ring_reuse_across_streams() {
+  constexpr size_t kMiB = size_t(1) << 20;
+  HostTransferEngine eng;
+  // Exactly one chunk a slot: A's copy never waits on itself, so the first wait is B's on A's DMA.
+  const size_t kBytes = size_t(HostTransferEngine::kWcRingSlots) * HostTransferEngine::kWcRingChunkBytes;
+  std::vector<uint8_t> src_a(kBytes), src_b(kBytes), want_a(kBytes), got(kBytes);
+  for (size_t i = 0; i < kBytes; ++i) {
+    src_a[i] = uint8_t((i * 7u + 1u) & 0xFFu);
+    src_b[i] = uint8_t((i * 13u + 5u) & 0xFFu);
+  }
+  want_a = src_a;
+  uint8_t *dev_a = nullptr, *dev_b = nullptr;
+  uint32_t* spin = nullptr;
+  CK(cudaMalloc(reinterpret_cast<void**>(&dev_a), kBytes));
+  CK(cudaMalloc(reinterpret_cast<void**>(&dev_b), kBytes));
+  CK(cudaMalloc(reinterpret_cast<void**>(&spin), 256 * sizeof(uint32_t)));
+  cudaStream_t a = nullptr, b = nullptr;
+  CK(cudaStreamCreateWithFlags(&a, cudaStreamNonBlocking));
+  CK(cudaStreamCreateWithFlags(&b, cudaStreamNonBlocking));
+  try {
+    eng.ensure_wc_ring();
+    EXPECT(eng.wc_ring_slots() == HostTransferEngine::kWcRingSlots);
+    CK(launch_slow_add_u32(spin, spin, 256, 1u, /*delay_cycles=*/400000000ull, a));
+    eng.copy_pageable_h2d(dev_a, src_a.data(), kBytes, a, /*parallel=*/true);
+    std::fill(src_a.begin(), src_a.end(), 0xEE);  // consumed at return
+    eng.copy_pageable_h2d(dev_b, src_b.data(), kBytes, b, /*parallel=*/true);
+    CK(cudaStreamSynchronize(a));
+    CK(cudaStreamSynchronize(b));
+    EXPECT(eng.staging_stats().ring_slot_waits >= 1);
+    CK(cudaMemcpy(got.data(), dev_a, kBytes, cudaMemcpyDeviceToHost));
+    EXPECT(std::memcmp(got.data(), want_a.data(), kBytes) == 0);
+    CK(cudaMemcpy(got.data(), dev_b, kBytes, cudaMemcpyDeviceToHost));
+    EXPECT(std::memcmp(got.data(), src_b.data(), kBytes) == 0);
+    // Releasing the ring with no DMA pending and copying again starts from an empty ring.
+    eng.release_wc_ring();
+    EXPECT(eng.wc_ring_slots() == 0 && eng.transient_pinned_bytes() == 0);
+    eng.copy_pageable_h2d(dev_a, src_b.data(), kMiB, a, /*parallel=*/false);
+    CK(cudaStreamSynchronize(a));
+    CK(cudaMemcpy(got.data(), dev_a, kMiB, cudaMemcpyDeviceToHost));
+    EXPECT(std::memcmp(got.data(), src_b.data(), kMiB) == 0);
+  } catch (...) {
+    (void)cudaStreamSynchronize(a);
+    (void)cudaStreamSynchronize(b);
+    (void)cudaStreamDestroy(a);
+    (void)cudaStreamDestroy(b);
+    (void)cudaFree(dev_a);
+    (void)cudaFree(dev_b);
+    (void)cudaFree(spin);
+    throw;
+  }
+  CK(cudaStreamDestroy(a));
+  CK(cudaStreamDestroy(b));
+  CK(cudaFree(dev_a));
+  CK(cudaFree(dev_b));
+  CK(cudaFree(spin));
+}
+
+// A pass aborted while a pageable write-back still sits in its pinned bounce lands it in host memory before the
+// bounce is freed (the bounce may hold the range's only copy), and the range ends host-valid and clean.
+void test_abort_pass_commits_bounced_write_back() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  uint32_t* host = static_cast<uint32_t*>(std::malloc(g));
+  EXPECT(host != nullptr);
+  if (!host) return;
+  std::memset(host, 0, g);
+  ObjectDesc d;
+  d.name = "row_result_pageable";
+  d.kind = ObjectClass::expert_group;
+  d.va_bytes = g;
+  d.bytes = g;
+  d.host_pageable = true;
+  const int o = table.add_object(d);
+  table.bind_external_host(o, reinterpret_cast<uint8_t*>(host), true, g);
+  EXPECT(table.get(o).host_tier == HostTier::pageable);
+
+  CudaStream compute;
+  compute.create();
+  StepExecutor exec(table);
+  StepLists lists;
+  lists.pull_ahead = 1;
+  StepEntry s0;
+  s0.allocate.push_back({o, 0, g, 0});
+  s0.write_back.push_back({o, 0, g, 0});
+  lists.steps = {s0, StepEntry{}, StepEntry{}};
+  exec.start_pass(lists, compute);
+  exec.begin_step(0);
+  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(o, 0, g)), g / sizeof(uint32_t),
+                     0xC0DE0000u, compute));
+  table.mark_dirty(o, true);
+  exec.end_step(0);    // queues the D2H into slot 0's bounce
+  exec.begin_step(1);  // slot 1: slot 0's write-back is still pending
+  exec.abort_pass();
+  EXPECT(exec.state() == PassState::Idle);
+  bool exact = true;
+  for (size_t w = 0; w < g / sizeof(uint32_t) && exact; ++w) exact = host[w] == 0xC0DE0000u + uint32_t(w);
+  EXPECT(exact);
+  EXPECT(table.get(o).host_range_valid(0, g));
+  EXPECT(!table.get(o).is_dirty());
+  EXPECT(table.get(o).mapped_bytes == 0);
+  std::free(host);
 }
 
 void test_m4_4_sparse_kv_fetcher_bit_exact() {
@@ -6995,13 +7383,12 @@ static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
 
   // Inflate idle host_pool_ handles and a 16 MiB transient bounce before enter_prefill.
   rt.host_pool().prewarm(size_t(16) << 20);
-  size_t bounce_cap = 0;
-  uint8_t* bounce = rt.transfer_engine().acquire_d2h_cached_bounce(size_t(16) << 20, &bounce_cap, gran);
-  EXPECT(bounce != nullptr && rt.transfer_engine().transient_bounce_bytes() >= (size_t(16) << 20));
+  EXPECT(rt.transfer_engine().lease_staging(size_t(16) << 20).data() != nullptr);
+  EXPECT(rt.transfer_engine().transient_bounce_bytes() >= (size_t(16) << 20));
   EXPECT(rt.host_pool().created_bytes() >= (size_t(16) << 20));
 
   rt.enter_prefill(*flat.c_pass());
-  const size_t sim_ring = compute_stage_ring_bytes(rt.lists());
+  const size_t sim_ring = rt.lists().stage_ring_bytes;
   const size_t got_ring = rt.executor().stage_ring_bytes();
   const size_t got_bounce = rt.transfer_engine().transient_bounce_bytes();
   const size_t got_pool = rt.host_pool().created_bytes();
@@ -7023,10 +7410,9 @@ static void test_stage_ring_headroom_and_pinned_reclaim() {
   // 1) Verify HostTransferEngine::total_accounted_pinned_bytes covers WC ring, WB bounce, and transient bounce,
   //    and PagedRuntime::reclaim_transient_pinned_memory() drops all of them back to 0.
   rt.transfer_engine().ensure_wc_ring();
-  size_t bounce_cap = 0;
-  uint8_t* bounce = rt.transfer_engine().acquire_d2h_cached_bounce(size_t(8) << 20, &bounce_cap, gran);
+  const size_t bounce_cap = rt.transfer_engine().lease_staging(size_t(8) << 20).bytes();
   uint8_t* wb = rt.transfer_engine().ensure_wb_bounce_slot(0, size_t(4) << 20);
-  EXPECT(bounce != nullptr && wb != nullptr);
+  EXPECT(bounce_cap > 0 && wb != nullptr);
   const size_t wc_bytes = size_t(HostTransferEngine::kWcRingSlots) * HostTransferEngine::kWcRingChunkBytes;
   EXPECT(rt.transfer_engine().total_accounted_pinned_bytes() >= wc_bytes + bounce_cap + (size_t(4) << 20));
   rt.host_pool().prewarm(size_t(8) << 20);
@@ -7336,6 +7722,7 @@ static void test_warm_pinned_pool_retained_across_phase1() {
   // Tight live_pinned_ceiling (3*g) must still trim idle handles down to <= 3*g.
   rt.enter_decode(*flat1.c_pass(), /*preserve_resident_kv=*/false, 3 * g);
   EXPECT(rt.host_pool().created_bytes() <= 3 * g);
+  EXPECT(rt.transfer_engine().transient_pin_limit() <= 3 * g - rt.host_pool().created_bytes());
   rt.clear();
 }
 
@@ -8303,9 +8690,14 @@ void test_ple_prefetch_cross_pass_double_buffer() {
     const uint8_t* data;
     size_t size;
     std::atomic<uint64_t> read_calls{0};
+    std::atomic<bool> fail{false};     // every read fails (a disk error)
+    std::atomic<int> delay_us{0};      // every read takes this long (a slow disk)
     static int read_at(const void* ctx, uint64_t off, void* dst, size_t n) {
       auto* self = const_cast<MemFile*>(static_cast<const MemFile*>(ctx));
       self->read_calls.fetch_add(1, std::memory_order_relaxed);
+      if (const int us = self->delay_us.load(std::memory_order_relaxed); us > 0)
+        std::this_thread::sleep_for(std::chrono::microseconds(us));
+      if (self->fail.load(std::memory_order_relaxed)) return -1;
       if (off + n > self->size) return -1;
       std::memcpy(dst, self->data + off, n);
       return 0;
@@ -8459,9 +8851,109 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   verify_materialize(48, 16, tokens.data() + 48, tokens.data() + 40, 8);
   seq.ple_prefetch.end_prefill();
 
+  // Case E: a read-ahead batch whose read failed fails its pass and is dropped at once: the next request with
+  // the same tokens reads its rows anew and gets them exact, never the failed batch's.
+  {
+    std::vector<int32_t> fresh(32);
+    for (int i = 0; i < 32; ++i) fresh[size_t(i)] = 1000 + (i * 37 + 11) % 911;
+    seq.ple_prefetch.reset_stats();
+    mf.fail.store(true);
+    seq.ple_prefetch.prefetch_prompt(&m, 0, fresh.data(), 32, nullptr, 0);
+    seq.ple_prefetch.begin_prefill(&m, 0, fresh.data(), 32, nullptr, 0);
+    {
+      float* dev_out = nullptr;
+      const size_t floats = size_t(32) * size_t(kHeads) * size_t(kRowWidth);
+      CK(cudaMalloc(&dev_out, floats * sizeof(float)));
+      seq.position = 0;
+      Pass ps{};
+      ps.s = &seq;
+      ps.rows = 32;
+      ps.v.L.st = seq.st;
+      ps.v.b.ple_embed = dev_out;
+      seq.ple_prefetch.materialize(ps, std::get<PleBlock>(m.blocks[0]));
+      CK(cudaStreamSynchronize(seq.st));
+      CK(cudaFree(dev_out));
+    }
+    EXPECT(seq.ple_failed.load(std::memory_order_acquire));
+    EXPECT(seq.ple_prefetch.stats().dropped_failed == 1);
+    mf.fail.store(false);
+    seq.ple_failed.store(false, std::memory_order_release);
+    // No end_prefill: a caller that only finishes the pass must not hand the failed rows to the next request.
+    seq.ple_prefetch.finish_prefill_pass(0);
+    const uint64_t batches_before = store->stats().batches;
+    seq.ple_prefetch.prefetch_prompt(&m, 0, fresh.data(), 32, nullptr, 0);
+    EXPECT(store->stats().batches == batches_before + 1);
+    seq.ple_prefetch.begin_prefill(&m, 0, fresh.data(), 32, nullptr, 0);
+    verify_materialize(0, 32, fresh.data(), nullptr, 0);
+    seq.ple_prefetch.end_prefill();
+  }
+
+  // Case F: a short request inserted while a long prompt's read-ahead is still reading (a slow disk) drops it
+  // (waiting for its reads in flight) and is served exact; so is an explicit cancel (end_prefill) mid-read; the long
+  // prompt afterwards reads its rows anew and gets them exact, pass by pass.
+  {
+    std::vector<int32_t> other(16);
+    for (int i = 0; i < 16; ++i) other[size_t(i)] = 3000 + (i * 53 + 7) % 701;
+    seq.ple_prefetch.reset_stats();
+    mf.delay_us.store(500);
+    seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 64, nullptr, 0);
+    mf.delay_us.store(0);
+    seq.ple_prefetch.prefetch_prompt(&m, 0, other.data(), 16, nullptr, 0);  // replaces the long read-ahead
+    seq.ple_prefetch.begin_prefill(&m, 0, other.data(), 16, nullptr, 0);
+    EXPECT(seq.ple_prefetch.stats().early_full_hits == 1);
+    verify_materialize(0, 16, other.data(), nullptr, 0);
+    seq.ple_prefetch.end_prefill();
+
+    mf.delay_us.store(500);
+    seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 64, nullptr, 0);
+    seq.ple_prefetch.end_prefill();  // cancelled mid-read: waits for its reads, hands nothing on
+    mf.delay_us.store(0);
+
+    const uint64_t batches_before = store->stats().batches;
+    seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 64, nullptr, 0);
+    EXPECT(store->stats().batches == batches_before + 1);
+    seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 32, nullptr, 0);
+    verify_materialize(0, 32, tokens.data(), nullptr, 0);
+    seq.ple_prefetch.finish_prefill_pass(32);
+    seq.ple_prefetch.begin_prefill(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
+    EXPECT(store->stats().batches == batches_before + 1);  // the second pass reads nothing more
+    verify_materialize(32, 32, tokens.data() + 32, tokens.data() + 24, 8);
+    seq.ple_prefetch.end_prefill();
+    EXPECT(seq.ple_prefetch.stats().early_full_hits == 3);
+    EXPECT(seq.ple_prefetch.stats().dropped_failed == 0);
+    EXPECT(seq.ple_prefetch.stats().consumer_waits >= 2);  // one slice each: the short prompt's, the long one's
+  }
+
   seq.ple_prefetch.release();
   CK(cudaStreamDestroy(seq.st));
   seq.st = nullptr;
+}
+
+void test_prefill_warm_trim_target_wddm_pressure() {
+  constexpr size_t kMiB = size_t(1) << 20;
+  constexpr size_t kGran = 2 * kMiB;
+  const size_t created = 13400 * kMiB;
+  const size_t target = 12600 * kMiB;  // 800 MiB excess above prefill's peak_dev_bytes
+  const size_t lent = 11000 * kMiB;
+  const size_t free_idle = created - lent;  // 2400 MiB idle in pool
+  const size_t min_idle = target - lent;    // 1600 MiB needed for prefill's own peak
+
+  // Healthy VRAM (>= WDDM floor): keep all warm granules, zero trim churn.
+  EXPECT(prefill_warm_trim_target(created, lent, free_idle, target, kGran, 900 * kMiB, 768 * kMiB) == free_idle);
+  EXPECT(prefill_warm_trim_target(created, lent, free_idle, target, kGran, 768 * kMiB, 768 * kMiB) == free_idle);
+
+  // Live free VRAM below WDDM floor by 565 MiB -> trim 566 MiB (rounded to 2 MiB granule), keeping remaining warm.
+  EXPECT(prefill_warm_trim_target(created, lent, free_idle, target, kGran, 203 * kMiB, 768 * kMiB) ==
+         free_idle - 566 * kMiB);
+
+  // Deficit larger than excess (e.g. DXGI overcommit floor=1200 MiB, free=100 MiB) -> clamp at min_idle.
+  EXPECT(prefill_warm_trim_target(created, lent, free_idle, target, kGran, 100 * kMiB, 1200 * kMiB) == min_idle);
+
+  // No excess above target (created <= target) -> never trims.
+  EXPECT(prefill_warm_trim_target(target, lent, min_idle, target, kGran, 100 * kMiB, 768 * kMiB) == min_idle);
+
+  // Guard against underflow when deficit exceeds free_idle.
+  EXPECT(prefill_warm_trim_target(created, lent, 100 * kMiB, lent, kGran, 0, 768 * kMiB) == 0);
 }
 
 int main() {
@@ -8499,6 +8991,7 @@ int main() {
   run("test_dirty_tracking_and_persistent_guard", test_dirty_tracking_and_persistent_guard);
   run("test_external_host_length_checked", test_external_host_length_checked);
   run("test_map_mode_exclusivity", test_map_mode_exclusivity);
+  run("test_pressure_reclaims_farthest_read", test_pressure_reclaims_farthest_read);
   run("test_prewarm_refuses_over_cap_plan", test_prewarm_refuses_over_cap_plan);
   run("test_pull_ahead_ring", test_pull_ahead_ring);
   run("test_finish_pass_refuses_unreleased_acquisitions", test_finish_pass_refuses_unreleased_acquisitions);
@@ -8540,6 +9033,10 @@ int main() {
   run("test_m3_single_copy_release_on_move_and_kv_reuse", test_m3_single_copy_release_on_move_and_kv_reuse);
   run("test_p4b_inplace_decode_pool_slot_reuse", test_p4b_inplace_decode_pool_slot_reuse);
   run("test_m4_1_host_transfer_engine_wc_and_cached", test_m4_1_host_transfer_engine_wc_and_cached);
+  run("test_host_transfer_low_pin_fallback", test_host_transfer_low_pin_fallback);
+  run("test_host_transfer_lease_reentrant_and_bounded", test_host_transfer_lease_reentrant_and_bounded);
+  run("test_host_transfer_ring_reuse_across_streams", test_host_transfer_ring_reuse_across_streams);
+  run("test_abort_pass_commits_bounced_write_back", test_abort_pass_commits_bounced_write_back);
   run("test_m4_4_sparse_kv_fetcher_bit_exact", test_m4_4_sparse_kv_fetcher_bit_exact);
   run("test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring",
       test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring);
@@ -8570,6 +9067,7 @@ int main() {
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
   run("test_object_va_slab_suballoc_and_grow_coalescing", test_object_va_slab_suballoc_and_grow_coalescing);
   run("test_ple_prefetch_cross_pass_double_buffer", test_ple_prefetch_cross_pass_double_buffer);
+  run("test_prefill_warm_trim_target_wddm_pressure", test_prefill_warm_trim_target_wddm_pressure);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

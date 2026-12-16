@@ -184,6 +184,30 @@ int main() {
               " nonzero=" + std::to_string(nonzero) + " peak=" + std::to_string(peak));
   }
 
+  // Completed prefill passes are recorded immediately upon completion (no one-pass lag hiding Pass 1 during Pass 2),
+  // and each pass's tokens are attributed to its own execution interval.
+  {
+    Telemetry t3;
+    const int req = t3.start("chat", 1, 2048, 16);
+    t3.prefill(req, 0, 2048);
+    os::sleep_ms(1200);
+    t3.prefill(req, 1024, 2048);
+    int total = 0, nonzero = 0;
+    for (int tries = 0; tries < 40 && total != 1024; ++tries) {
+      os::sleep_ms(100);
+      t3.snapshot(&s);
+      total = nonzero = 0;
+      for (int v : s.prefill_per_second) {
+        total += v;
+        if (v > 0) ++nonzero;
+      }
+    }
+    check(total == 1024 && nonzero >= 2,
+          "first prefill pass records immediately across its own seconds before pass 2 starts: total=" +
+              std::to_string(total) + " nonzero=" + std::to_string(nonzero));
+    t3.finish(req, RequestRecord{});
+  }
+
   t.unloaded();
   t.snapshot(&s);
   check(s.phase == TelemetrySnapshot::kUnloaded && !s.loaded && s.sessions.empty() && s.host_mapped == 0 &&

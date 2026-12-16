@@ -12,8 +12,10 @@
 // left a thinking block open.  How a reply is read back is the chat format's.
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/interfaces/chat.h"
@@ -69,6 +71,10 @@ class ChatTemplate {
   std::string reply_grammar(const std::vector<ojson>& tools, const ReplyRules& rules, const RenderedChat& r) const;
   // Whether the format holds replies to grammars at all (interfaces::Chat::writes_reply_grammars); false without one.
   bool writes_reply_grammars() const;
+  // The bos token (its text) where the template opens every conversation with it ({{ bos_token }} first: Gemma 4's,
+  // the Llama 3 family's), which the model was trained to read before any text; "" where it does not, or without a
+  // template.  Read from a one-message rendering, so a template that writes it only past a system message says "".
+  std::string opening_bos() const;
   // The special tokens replies are written with (interfaces::Chat::reply_tokens); none without a template.
   std::vector<std::string> reply_tokens() const;
   // The format's own stop tokens beside the model file's (interfaces::Chat::stop_tokens); none without a template.
@@ -83,5 +89,11 @@ class ChatTemplate {
   std::unique_ptr<Impl> impl_;
   std::string error_ = "chat template not loaded";
 };
+
+// A text as a document the model reads from its start (a quality measure's texts, teacher forced): the raw prompt's
+// tokens (Tokenizer::encode_prompt), and before them the bos token where the tokenizer puts nothing there but the
+// chat template opens every conversation with it (ChatTemplate::opening_bos): transformers' tokenizer leaves Gemma 4's
+// <bos> to its template, and without it the model reads text as it never was trained to.
+std::vector<int32_t> document_tokens(const Tokenizer& tok, const ChatTemplate& chat, std::string_view text);
 
 }  // namespace flyx

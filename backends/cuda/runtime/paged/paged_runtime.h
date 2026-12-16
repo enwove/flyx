@@ -3,6 +3,7 @@
 // StepExecutor. Receives flat ABI 100 resource plans from core and makes zero placement decisions of its own.
 #pragma once
 
+#include "backends/cuda/runtime/device_budget.h"
 #include "backends/cuda/runtime/paged/evict_schedule.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
@@ -175,6 +176,7 @@ class PagedRuntime {
   size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
   size_t stream_arena_live_bytes() const { return table_.stream_arena_live_bytes(); }
   struct LoadDiag {
+    DeviceBudget device;
     double layout_ms = 0.0;
     double retire_d2h_ms = 0.0;
     double reloc_d2h_ms = 0.0;
@@ -263,9 +265,7 @@ class PagedRuntime {
   // SIZE_MAX when no OS refusal has been observed). Prevents optional promotions from pushing back into a WDDM cliff.
   size_t observed_pinned_ceiling() const noexcept { return observed_pinned_ceiling_; }
   void note_pinned_oom(size_t reserve_margin = (size_t(256) << 20)) noexcept;
-  // Granule-rounded DevicePool bytes currently mapped by fixed_resident_holds_ belonging to sessions other than
-  // `session_id` (unreclaimable when sizing `session_id`'s prefill pool ceiling).
-  size_t other_sessions_fixed_device_bytes(uint64_t session_id) const noexcept;
+  size_t other_session_device_bytes(uint64_t id) const;
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
@@ -273,6 +273,8 @@ class PagedRuntime {
  private:
   friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t);
   friend class PhaseSwitch;
+  bool reclaim_pinned_weights(size_t target, const TranslatedPlan* incoming, const std::vector<int>& protect,
+                              bool allow_expert_gather);
   friend void preserve_and_release_direct_holds(PagedRuntime&, bool);
   friend void clear_active_plan(PagedRuntime&);
 
@@ -282,6 +284,7 @@ class PagedRuntime {
   void probe_vmm_cost();
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
   void ensure_transition_streams();
+  void drain_transition_copies() noexcept;
   void release_transition_resources() noexcept;
   size_t active_host_lent_bytes() const noexcept;
   size_t active_pageable_lent_bytes() const noexcept;

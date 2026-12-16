@@ -4,10 +4,12 @@
 #pragma once
 
 #include "backends/cuda/runtime/paged/staging_ring.h"
+#include "backends/cuda/runtime/paged/transfer_schedule.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -58,9 +60,18 @@ struct StepLists {
   int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
   int stage_ahead = 0;        // steps before the pull issue a stage is emitted (informational; lists carry timing)
   size_t carried_prefill_bytes = 0;  // [0, carried_prefill_bytes) written by prefill compute from step 0
+  size_t stage_ring_bytes = 0;  // capacity priced by ResourceWalk, including FIFO wrap
   std::vector<StepPiece> pull_before_first;
   std::vector<StepPiece> stage_before_first;
   std::vector<StepEntry> steps;
+
+  size_t largest_stage() const {
+    size_t largest = 0;
+    for (const auto& p : stage_before_first) largest = std::max(largest, p.bytes);
+    for (const auto& st : steps)
+      for (const auto& p : st.stage) largest = std::max(largest, p.bytes);
+    return largest;
+  }
 };
 
 // A streamed pull piece promoted in-place into its decode pool slot on a clean final-pass finish (Cut 3d).
@@ -218,7 +229,6 @@ class StepExecutor {
     int object = -1;
     size_t offset = 0;
     size_t bytes = 0;
-    size_t arena_offset = kNoArenaOffset;
     uint8_t* bounce_src = nullptr;  // non-null when staged via pinned bounce for a HostTier::pageable destination
   };
 
@@ -266,7 +276,6 @@ class StepExecutor {
   bool dirty_covered_by_pending(int object, size_t offset, size_t bytes) const;
   // Pull dirtiness clears queued per ring slot, applied once that slot's event has completed (M-5).
   void queue_pull_clears(size_t slot, const std::vector<StepPiece>& pieces);
-  void prune_arena_releases();
   void reset_pass_state() noexcept;
   void commit_pending_pull_clears(size_t slot);
   void reclaim_completed_pulls();
@@ -279,8 +288,6 @@ class StepExecutor {
   // Subtract a released piece from the tracked acquisitions, newest contributions first, splitting entries so
   // partially overlapping acquires/releases stay exact (M-2).
   void forget_acquisition(const StepPiece& piece);
-  void check_no_release_pull_overlap(const std::vector<StepPiece>& release,
-                                     const std::vector<StepPiece>& pull_for_next) const;
 
   ObjectTable& table_;
   std::unique_ptr<HostTransferEngine> owned_transfer_engine_;
@@ -289,7 +296,6 @@ class StepExecutor {
   CudaStream copy_stream_;
   // Event ring, pull_ahead + 1 slots each, indexed by issuing step (see slot_for_issuer).
   std::vector<CudaEvent> pull_done_;
-  std::vector<CudaEvent> compute_done_;
   std::vector<CudaEvent> wb_done_;
   bool streams_ready_ = false;
 
@@ -305,16 +311,8 @@ class StepExecutor {
   uint64_t wb_inflight_bytes_ = 0;
   std::vector<std::vector<PendingWriteBack>> pending_wb_;
   std::vector<std::vector<StepPiece>> pending_pull_clears_;
-  // Per-step GPU compute-done events and uncompleted arena release intervals: issue_pull waits on
-  // compute_done_step_[max_overlap_step] whenever an incoming H2D overlaps ANY still-in-flight step's released
-  // arena range, even when CPU submission runs many steps ahead of compute_stream_.
-  struct PendingArenaRelease {
-    size_t step_idx = 0;
-    size_t lo = 0;
-    size_t hi = 0;
-  };
+  std::vector<StepFences> fences_;
   std::vector<CudaEvent> compute_done_step_;
-  std::deque<PendingArenaRelease> arena_release_log_;
   bool next_pull_pending_ = false;
   // One tracked acquisition contribution (may be a fragment of a piece after partial-overlap releases, see
   // forget_acquisition). `step` is the issuing step (-1 for pull_before_first), `target_step` the step it serves.
@@ -442,9 +440,5 @@ class StepExecutor {
   StepExecStats last_pass_stats_;
   std::unordered_map<int, HighZoneSource> high_zone_sources_;
 };
-
-// Simulates the contiguous pinned staging ring FIFO and cursor wrap across `lists` to compute the minimum ring
-// buffer capacity in bytes (0 when no staged pieces exist). Matches core/plan/resource_walk.cpp's ring sizing.
-size_t compute_stage_ring_bytes(const StepLists& lists);
 
 }  // namespace flyx::cuda::paged

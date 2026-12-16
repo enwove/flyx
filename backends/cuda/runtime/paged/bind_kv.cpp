@@ -466,7 +466,8 @@ namespace {
 // Replay any committed host_valid bytes intersecting [lo, hi) onto mapped device pages on `stream`,
 // then subtract the copied intervals from host_valid so VRAM becomes authoritative for [lo, hi)
 // while leaving any still-unmapped tail ranges (such as FP8 scale planes or unmapped KV tails) intact.
-void replay_host_valid_span(ObjectTable& table, int tid, size_t lo, size_t hi, cudaStream_t stream) {
+void replay_host_valid_span(ObjectTable& table, HostTransferEngine& xfer, int tid, size_t lo, size_t hi,
+                            cudaStream_t stream) {
   if (tid < 0 || hi <= lo) return;
   const ObjectRecord& rec = table.get(tid);
   if (!rec.has_host_backing() || rec.host_valid.empty()) return;
@@ -478,7 +479,7 @@ void replay_host_valid_span(ObjectTable& table, int tid, size_t lo, size_t hi, c
     const size_t rhi = std::min(e, hi);
     if (rhi <= rlo) continue;
     uint8_t* dst = table.current_device_ptr(tid, rlo, rhi - rlo);
-    (void)copy_h2d_host_aware(dst, host + rlo, rec.host_tier, rhi - rlo, stream);
+    (void)copy_h2d_host_aware(xfer, dst, host + rlo, rec.host_tier, rhi - rlo, stream);
     replayed.emplace_back(rlo, rhi);
   }
   for (const auto& [rlo, rhi] : replayed) table.clear_host_valid_range(tid, rlo, rhi - rlo);
@@ -489,7 +490,7 @@ void replay_host_valid_span(ObjectTable& table, int tid, size_t lo, size_t hi, c
 size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero) {
   size_t& held = direct_held_end_[tid];
   if (bytes <= held) {
-    replay_host_valid_span(table_, tid, 0, bytes, stream);
+    replay_host_valid_span(table_, transfer_engine_, tid, 0, bytes, stream);
     return held;
   }
   const ObjectRecord& rec = table_.get(tid);
@@ -501,7 +502,7 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
     held = bytes;
     if (zero && was == 0 && stream)
       CK(cudaMemsetAsync(table_.current_device_base_ptr(tid), 0, bytes, stream));
-    replay_host_valid_span(table_, tid, 0, bytes, stream);
+    replay_host_valid_span(table_, transfer_engine_, tid, 0, bytes, stream);
     return held;
   }
   if (bytes > rec.va_bytes)
@@ -513,7 +514,7 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
   held = bytes;
   if (zero && was == 0 && stream)
     CK(cudaMemsetAsync(rec.device_ptr(), 0, bytes, stream));
-  replay_host_valid_span(table_, tid, 0, bytes, stream);
+  replay_host_valid_span(table_, transfer_engine_, tid, 0, bytes, stream);
   return held;
 }
 
@@ -529,14 +530,14 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
     size_t& held = direct_span_held_end_[{tid, offset}];
     if (held == 0) held = offset;
     if (want_end <= held) {
-      replay_host_valid_span(table_, tid, offset, want_end, stream);
+      replay_host_valid_span(table_, transfer_engine_, tid, offset, want_end, stream);
       return held;
     }
     const size_t was = held;
     held = want_end;
     if (zero && was == offset && stream)
       CK(cudaMemsetAsync(table_.current_device_base_ptr(tid) + offset, 0, bytes, stream));
-    replay_host_valid_span(table_, tid, offset, want_end, stream);
+    replay_host_valid_span(table_, transfer_engine_, tid, offset, want_end, stream);
     return held;
   }
   if (want_end > rec.va_bytes)
@@ -544,7 +545,7 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
   size_t& held = direct_span_held_end_[{tid, offset}];
   if (held == 0) held = offset;
   if (want_end <= held) {
-    replay_host_valid_span(table_, tid, offset, want_end, stream);
+    replay_host_valid_span(table_, transfer_engine_, tid, offset, want_end, stream);
     return held;
   }
   const StepPiece piece{tid, 0, want_end - held, held};
@@ -554,7 +555,7 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
   held = want_end;
   if (zero && was == offset && stream)
     CK(cudaMemsetAsync(rec.device_ptr() + offset, 0, bytes, stream));
-  replay_host_valid_span(table_, tid, offset, want_end, stream);
+  replay_host_valid_span(table_, transfer_engine_, tid, offset, want_end, stream);
   return held;
 }
 
@@ -842,7 +843,7 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
         changed = true;
       }
       if (table.device_range_resident_or_bound(tid, off, len)) {
-        replay_host_valid_span(table, tid, off, off + len, stream);
+        replay_host_valid_span(table, rt.transfer_engine(), tid, off, off + len, stream);
       }
     }
   };
@@ -1134,8 +1135,9 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
           const size_t lo = begin, hi = end < cap ? end : cap;
           if (hi <= lo) continue;
           uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
-          const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
-          if (!synced) any_async = true;
+          if (!copy_h2d_host_aware(rt.transfer_engine(), dst, host + lo, rec.host_tier, hi - lo, stream)
+                   .destination_ready)
+            any_async = true;
           copied += hi - lo;
           reloaded_ranges.push_back({piece.object, {lo, hi - lo}});
         }
@@ -1159,8 +1161,9 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
             const size_t hi = std::min(r_hi, g * gran);
             if (hi <= lo) continue;
             uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
-            const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
-            if (!synced) any_async = true;
+            if (!copy_h2d_host_aware(rt.transfer_engine(), dst, host + lo, rec.host_tier, hi - lo, stream)
+                     .destination_ready)
+              any_async = true;
             copied += hi - lo;
             reloaded_ranges.push_back({piece.object, {lo, hi - lo}});
           }

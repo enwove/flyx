@@ -2,13 +2,18 @@
 // A pass's evictions (backends/cuda/runtime/paged/evict_schedule.h): Decision 3's tier route, segments of at least
 // 64 MiB fenced at their earliest write, the translate-time fence check (early writes, unwaited preloads and host
 // reads), segments in flight across passes, and the 4 x 16 MiB pageable staging ring (chunking, wraparound, in-order
-// events, abort and drain).  No GPU.
+// events, abort and drain), and a phase switch's in-place swap lanes (transfer_schedule.h's CopyLaneHazards: cross-lane
+// waits, deferred host work, every completion order of a sole-copy swap with a shared pinned span).  No GPU.
 #include "backends/cuda/runtime/paged/evict_schedule.h"
+#include "backends/cuda/runtime/paged/transfer_schedule.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <set>
+#include <string>
 #include <vector>
 
 #include "tests/common/check.h"
@@ -24,6 +29,9 @@ using paged::EvictClobber;
 using paged::EvictFenceError;
 using paged::EvictSegment;
 using paged::EvictTier;
+using paged::ArenaAccess;
+using paged::CopyLane;
+using paged::LaneTicket;
 
 namespace {
 
@@ -358,6 +366,272 @@ void test_ring_random() {
   check(ok, "every job ends done or aborted");
 }
 
+
+// ---- In-place swap lanes (CopyLaneHazards) ----
+
+using Lanes = paged::CopyLaneHazards<std::string>;
+
+void test_lane_waits() {
+  Lanes h;
+  // d2h batch 1 reads [0, 16) (an eviction source); h2d batch 1 writes [16, 32) (an unrelated promotion).
+  check(h.require(CopyLane::d2h, {{0, 16 * MiB, false}}) == 0, "nothing pending: no wait");
+  const LaneTicket d1 = h.close(CopyLane::d2h, {{0, 16 * MiB, false}});
+  check(h.require(CopyLane::h2d, {{16 * MiB, 16 * MiB, true}}) == 0, "a write beside a pending read does not wait");
+  const LaneTicket h1 = h.close(CopyLane::h2d, {{16 * MiB, 16 * MiB, true}});
+  check(d1.seq == 1 && h1.seq == 1 && d1.epoch == h1.epoch, "per-lane sequence numbers from 1");
+  // A write into the eviction's source waits for it (write after read); a read of it does not (read after read).
+  check(h.require(CopyLane::h2d, {{0, MiB, false}}) == 0, "a read beside a pending read does not wait");
+  check(h.require(CopyLane::h2d, {{8 * MiB, 16 * MiB, true}}) == 1, "a write over a pending D2H source waits for it");
+  check(h.require(CopyLane::h2d, {{4 * MiB, MiB, true}}) == 0, "the lane already waits for it: no second wait");
+  (void)h.close(CopyLane::h2d, {{8 * MiB, 16 * MiB, true}});
+  // Read after write across lanes: a D2H reading bytes an h2d batch wrote waits for that batch, the latest one.
+  check(h.require(CopyLane::d2h, {{20 * MiB, MiB, false}}) == 2, "a read of pending h2d writes waits for the latest");
+  (void)h.close(CopyLane::d2h, {{20 * MiB, MiB, false}});
+  check(h.require(CopyLane::d2h, {{17 * MiB, MiB, false}}) == 0, "the d2h lane already waits past batch 1");
+  // Once a batch completed, conflicts with it cost no wait.
+  (void)h.complete(h.ticket(CopyLane::d2h, 2));
+  check(h.require(CopyLane::h2d, {{0, 32 * MiB, true}}) == 0, "a completed batch costs no wait");
+  check(h.require(CopyLane::h2d, {{0, 0, true}}) == 0, "an empty access waits for nothing");
+  // Write after write across lanes.
+  Lanes w;
+  (void)w.close(CopyLane::h2d, {{0, MiB, true}});
+  check(w.require(CopyLane::d2h, {{0, MiB, true}}) == 1, "a write after a pending write waits for it");
+}
+
+void test_lane_deferred_work() {
+  Lanes h;
+  const LaneTicket h1 = h.close(CopyLane::h2d, {{0, MiB, true}});
+  check(h.defer(h1, "release P0"), "work deferred to a pending batch");
+  const LaneTicket d1 = h.close(CopyLane::d2h, {{MiB, MiB, false}});
+  check(h.defer(d1, "publish W99"), "and to the other lane's");
+  const LaneTicket h2 = h.close(CopyLane::h2d, {{2 * MiB, MiB, true}});
+  check(h.defer(h2, "release P1"), "a later batch's work");
+  check(h.deferred_through(CopyLane::h2d, 1) == 1 && h.deferred_through(CopyLane::h2d, 0) == 0,
+        "the latest batch with work at or before a mark: earlier waves only");
+  // Completion of one lane releases nothing of the other.
+  auto due = h.complete(d1);
+  check(due == std::vector<std::string>{"publish W99"}, "a D2H completion publishes its eviction only");
+  // Out of order across lanes, in order within one: completing h2d batch 2 covers batch 1.
+  due = h.complete(h2);
+  check((due == std::vector<std::string>{"release P0", "release P1"}), "a lane's completion covers its earlier batches");
+  check(h.complete(h1).empty(), "an already covered ticket retires nothing");
+  check(!h.defer(h1, "late"), "work cannot be deferred to a completed batch");
+  check(!h.defer(h.ticket(CopyLane::h2d, 9), "future"), "nor to a batch not issued");
+  check(h.deferred_count() == 0, "nothing left");
+}
+
+void test_lane_epochs_and_rollback() {
+  Lanes h;
+  const LaneTicket h1 = h.close(CopyLane::h2d, {{0, MiB, true}});
+  (void)h.defer(h1, "release P0");
+  const LaneTicket d1 = h.close(CopyLane::d2h, {{0, MiB, false}});
+  (void)h.defer(d1, "publish W99");
+  // A failure: neither batch is known complete.  The caller gets the work back to decide on (keep the pinned
+  // source, publish nothing unverified); none of it is due.
+  const auto undone = h.reset();
+  check(undone.size() == 2 && undone[0].second == "release P0" && undone[1].second == "publish W99",
+        "reset hands back the pending work, h2d first");
+  check(h.epoch() == h1.epoch + 1 && h.deferred_count() == 0 && h.issued(CopyLane::h2d) == 0, "a new epoch, empty");
+  // The new epoch reuses sequence number 1; the old event's completion must not retire it.
+  const LaneTicket n1 = h.close(CopyLane::h2d, {{0, MiB, true}});
+  (void)h.defer(n1, "release Q");
+  check(n1.seq == h1.seq, "the new batch has the stale ticket's number");
+  check(h.complete(h1).empty() && h.completed(CopyLane::h2d) == 0, "a stale completion retires nothing");
+  check(!h.defer(h1, "stale"), "nor accepts work");
+  check(h.require(CopyLane::d2h, {{0, MiB, false}}) == 1, "the old D2H source's conflict is forgotten, the new kept");
+  check(h.complete(n1) == std::vector<std::string>{"release Q"}, "the new batch completes normally");
+}
+
+// Every completion order of copies on the two FIFO lanes, with the waits the tracker asked for, checking each read
+// against the value its program order expects.  `deps[i]`: ops op i waits for (cross-lane waits, CPU waits).
+struct SimOp {
+  CopyLane lane;
+  std::map<std::string, int> reads;   // location -> expected value
+  std::map<std::string, int> writes;  // location -> value written
+  std::vector<size_t> deps;
+};
+
+// The number of valid orders, or -1 when some order reads a wrong value.
+long count_orders(const std::vector<SimOp>& ops, std::map<std::string, int> mem, std::vector<bool> done = {}) {
+  if (done.empty()) done.assign(ops.size(), false);
+  bool all = true;
+  long count = 0;
+  for (size_t i = 0; i < ops.size(); ++i) {
+    if (done[i]) continue;
+    all = false;
+    bool ready = true;
+    for (size_t j = 0; j < i; ++j) {
+      if (!done[j] && ops[j].lane == ops[i].lane) ready = false;  // FIFO within a lane
+    }
+    for (size_t d : ops[i].deps) ready = ready && done[d];
+    if (!ready) continue;
+    for (const auto& [loc, v] : ops[i].reads) {
+      if (mem[loc] != v) return -1;
+    }
+    auto next = mem;
+    for (const auto& [loc, v] : ops[i].writes) next[loc] = v;
+    auto d = done;
+    d[i] = true;
+    const long sub = count_orders(ops, next, d);
+    if (sub < 0) return -1;
+    count += sub;
+  }
+  return all ? 1 : count;
+}
+
+// The sole-copy swap, issued as PhaseSwitch issues its waves.  Arena slot A [0, 16) holds W99's only copy, B and C
+// other slots; pinned span P0 holds W0 (bound for A), PX holds X (bound for B).
+//   wave 1: evict W99: A -> S                                    d2h 1
+//   wave 2: promote X: PX -> B (frees PX after)                   h2d 1
+//           evict W5: C -> a fresh span                           d2h 2
+//   wave 3: promote W0: P0 -> A (the first layer's weights)       h2d 2
+//           evict W7: E -> a span; the CPU first waits for the earlier waves' promotions (deferred_through), so PX
+//           is free again and this eviction reuses it              d2h 3
+struct SwapCase {
+  std::vector<SimOp> ops;  // 0 D1, 1 H1, 2 D2, 3 H2, 4 D3
+  int device_wait[5] = {};
+  int cpu_wait[5] = {};
+  bool px_reused = false;
+};
+
+SwapCase build_swap() {
+  constexpr size_t A = 0, B = 16 * MiB, C = 32 * MiB, E = 48 * MiB, slot = 16 * MiB;
+  Lanes h;
+  SwapCase sc;
+  std::set<std::string> free_spans;
+  auto evict = [&](size_t op, size_t lo, const std::string& published, int h2d_before_wave) {
+    sc.cpu_wait[op] = h.deferred_through(CopyLane::h2d, h2d_before_wave);
+    for (const std::string& span : h.complete(h.ticket(CopyLane::h2d, sc.cpu_wait[op]))) free_spans.insert(span);
+    sc.device_wait[op] = h.require(CopyLane::d2h, {{lo, slot, false}});
+    (void)h.defer(h.close(CopyLane::d2h, {{lo, slot, false}}), published);
+  };
+  auto promote = [&](size_t op, size_t lo, const std::string& source) {
+    sc.device_wait[op] = h.require(CopyLane::h2d, {{lo, slot, true}});
+    (void)h.defer(h.close(CopyLane::h2d, {{lo, slot, true}}), source);
+  };
+  int before = h.issued(CopyLane::h2d);
+  evict(0, A, "W99 valid", before);
+  before = h.issued(CopyLane::h2d);
+  promote(1, B, "PX");
+  evict(2, C, "W5 valid", before);
+  before = h.issued(CopyLane::h2d);
+  promote(3, A, "P0");
+  const bool px_free_before = free_spans.count("PX") == 1;
+  evict(4, E, "W7 valid", before);
+  sc.px_reused = !px_free_before && free_spans.count("PX") == 1 && free_spans.count("P0") == 0;
+  const std::string d3_dst = sc.px_reused ? "PX" : "fresh3";
+
+  sc.ops = {
+      {CopyLane::d2h, {{"A", 99}}, {{"S", 99}}, {}},
+      {CopyLane::h2d, {{"PX", 'X'}}, {{"B", 'X'}}, {}},
+      {CopyLane::d2h, {{"C", 5}}, {{"fresh2", 5}}, {}},
+      {CopyLane::h2d, {{"P0", 0}}, {{"A", 0}}, {}},
+      {CopyLane::d2h, {{"E", 7}}, {{d3_dst, 7}}, {}},
+  };
+  // A device wait names the other lane's batch; a CPU wait an h2d batch (the batch numbers of these ops).
+  const size_t d2h_op[] = {0, 0, 2, 4}, h2d_op[] = {0, 1, 3};
+  for (size_t op = 0; op < 5; ++op) {
+    if (sc.device_wait[op]) {
+      sc.ops[op].deps.push_back(sc.ops[op].lane == CopyLane::h2d ? d2h_op[sc.device_wait[op]]
+                                                                 : h2d_op[sc.device_wait[op]]);
+    }
+    if (sc.cpu_wait[op]) sc.ops[op].deps.push_back(h2d_op[sc.cpu_wait[op]]);
+  }
+  return sc;
+}
+
+const std::map<std::string, int> kSwapStart = {{"A", 99}, {"B", -1}, {"C", 5}, {"E", 7}, {"P0", 0}, {"PX", 'X'}};
+
+void test_swap_orders() {
+  const SwapCase sc = build_swap();
+  check(sc.device_wait[1] == 0, "a promotion into a free slot starts at once");
+  check(sc.device_wait[3] == 1, "W0 into A waits for W99's D2H out of A");
+  check(sc.device_wait[2] == 0 && sc.device_wait[4] == 0, "evictions wait for no promotion on the device");
+  check(sc.cpu_wait[0] == 0 && sc.cpu_wait[2] == 0, "no CPU wait before evictions with no earlier promotion");
+  check(sc.cpu_wait[4] == 1, "wave 3's evictions wait for wave 2's promotion only, not wave 3's own");
+  check(sc.px_reused, "the shared pinned span is handed out again only after its H2D completed");
+  const long orders = count_orders(sc.ops, kSwapStart);
+  check(orders > 0, "every completion order reads the right bytes (W99 leaves A before W0 lands, X read before PX reused)");
+  // Draining both streams after each wave leaves 1 x 2 x 2 orders: D1 | {H1, D2} | {H2, D3}.
+  check(orders > 4, "more completion orders than draining each wave allows");
+  auto with_edge = [&](size_t before, size_t after) {
+    std::vector<SimOp> probe = sc.ops;
+    probe[after].deps.push_back(before);
+    return count_orders(probe, kSwapStart) > 0;
+  };
+  check(with_edge(1, 0), "wave 2's promotion may finish while wave 1's eviction still runs");
+  check(with_edge(3, 2) && with_edge(3, 4), "W0's H2D (the first layer) waits for no later eviction");
+  check(with_edge(4, 3) && with_edge(2, 3), "and evictions may finish before it");
+}
+
+void test_swap_missing_edges() {
+  const SwapCase sc = build_swap();
+  auto without = [&](size_t op, size_t dep) {
+    std::vector<SimOp> ops = sc.ops;
+    ops[op].deps.erase(std::remove(ops[op].deps.begin(), ops[op].deps.end(), dep), ops[op].deps.end());
+    return ops;
+  };
+  check(count_orders(without(3, 0), kSwapStart) < 0, "without the D2H wait W99's sole copy can be overwritten");
+  check(count_orders(without(4, 1), kSwapStart) < 0, "without the CPU wait a reused pinned span loses X");
+  std::vector<SimOp> fresh = without(4, 1);
+  fresh[4].writes = {{"fresh3", 7}};
+  check(count_orders(fresh, kSwapStart) > 0, "an eviction to a fresh span needs no CPU wait");
+}
+
+// Random batches over a small arena against brute force: a batch waits exactly for the latest conflicting
+// batch of the other lane that is neither completed nor already waited for.
+void test_lane_random() {
+  uint64_t state = 0x9e3779b97f4a7c15ull;
+  auto rnd = [&]() {
+    state ^= state << 13;
+    state ^= state >> 7;
+    state ^= state << 17;
+    return state;
+  };
+  bool ok = true;
+  for (int trial = 0; trial < 200 && ok; ++trial) {
+    Lanes h;
+    struct Batch {
+      CopyLane lane;
+      int seq;
+      std::vector<ArenaAccess> acc;
+    };
+    std::vector<Batch> batches;
+    int completed[2] = {0, 0}, waited[2] = {0, 0};
+    for (int i = 0; i < 40 && ok; ++i) {
+      const CopyLane lane = CopyLane(rnd() % 2);
+      const size_t l = size_t(lane), o = 1 - l;
+      if (rnd() % 5 == 0) {
+        const int issued = h.issued(CopyLane(o));
+        if (issued > completed[o]) {
+          const int to = completed[o] + 1 + int(rnd() % size_t(issued - completed[o]));
+          (void)h.complete(h.ticket(CopyLane(o), to));
+          completed[o] = to;
+        }
+      }
+      std::vector<ArenaAccess> acc;
+      for (int k = 0, n = 1 + int(rnd() % 3); k < n; ++k) {
+        acc.push_back({size_t(rnd() % 64), size_t(rnd() % 16), rnd() % 2 == 0});
+      }
+      int expect = 0;
+      for (const Batch& b : batches) {
+        if (size_t(b.lane) != o) continue;
+        for (const ArenaAccess& a : acc) {
+          for (const ArenaAccess& p : b.acc) {
+            const bool meet = a.bytes && p.bytes && a.lo < p.lo + p.bytes && p.lo < a.lo + a.bytes;
+            if (meet && (a.write || p.write)) expect = std::max(expect, b.seq);
+          }
+        }
+      }
+      if (expect <= std::max(completed[o], waited[l])) expect = 0;
+      else waited[l] = expect;
+      ok = ok && h.require(lane, acc) == expect;
+      batches.push_back({lane, h.close(lane, acc).seq, acc});
+    }
+  }
+  check(ok, "random batches wait exactly for the latest conflicting pending batch");
+}
+
 }  // namespace
 
 int main() {
@@ -369,5 +643,11 @@ int main() {
   test_ring_chunking_and_wraparound();
   test_ring_abort();
   test_ring_random();
+  test_lane_waits();
+  test_lane_deferred_work();
+  test_lane_epochs_and_rollback();
+  test_swap_orders();
+  test_swap_missing_edges();
+  test_lane_random();
   return flyx::test::finish("evict_schedule_test");
 }

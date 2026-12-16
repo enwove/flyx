@@ -1040,6 +1040,24 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   mo.fp4_inputs = device_.fp4_inputs != 0;
   model_ = interfaces::open_model(file_, mo, err);
   if (!model_) return false;
+  // A drafter the unified CUDA load has no ModelTree for: one AUTO chose (a companion `flyx pack` bundled or the Hub
+  // gave) is dropped, so the model loads without it; one the caller named is refused at the load's tree check.
+  interfaces::DrafterMode drafter_mode = interfaces::DrafterMode::kAuto;
+  if (backend_name_ == "cuda" && model_->drafters() > 0 && !model_->model_tree() &&
+      interfaces::parse_drafter_mode(opt_.drafter, &drafter_mode) && drafter_mode == interfaces::DrafterMode::kAuto) {
+    const std::string why = model_->model_tree_refusal();
+    interfaces::ModelOptions plain = mo;
+    plain.drafter = "none";
+    std::string plain_err;
+    if (auto without = interfaces::open_model(file_, plain, &plain_err); without && without->model_tree()) {
+      std::string names;
+      for (int d = 0; d < model_->drafters(); ++d) names += (d ? "+" : "") + std::string(model_->drafter_name(d));
+      const std::string note = "drafter " + names + " left out: the CUDA load has no ModelTree with it" +
+                               (why.empty() ? std::string() : " (" + why + ")") + "; naming it with --drafter refuses";
+      log::info("flyx: %s", note.c_str());
+      model_ = std::move(without);
+    }
+  }
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
   opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&
@@ -1386,6 +1404,26 @@ CommittedRoom committed_session_room(plan::SessionRoomInputs in, const Committed
 }
 
 }  // namespace exec
+
+namespace {
+
+// Native WDDM reports a backend floor, WSL signals paged memory. Session
+// admission and the steady plan must agree on how much of that floor is paid.
+struct SessionKeep {
+  uint64_t kept = 0, session = 0;
+  bool wddm = false;
+};
+SessionKeep session_keep(uint64_t total, int64_t user_reserve, uint64_t live_floor, uint64_t device_floor,
+                         uint64_t granularity) {
+  const bool gpu_paged = os::gpu_memory_paged();
+  SessionKeep k;
+  k.wddm = plan::wddm_device_memory(gpu_paged, std::max(live_floor, device_floor));
+  k.kept = exec::session_device_reserve(total, gpu_paged, user_reserve, live_floor, device_floor, granularity);
+  k.session = plan::session_room_device_reserve(k.kept, k.wddm);
+  return k;
+}
+
+}  // namespace
 
 void Engine::note_paged_owner(bool live) {
   if (live) {
@@ -2162,9 +2200,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
   const double t_skel0 = os::now_ms();
-  if (cuda && !model_->model_tree())
+  if (cuda && !model_->model_tree()) {
+    const std::string why = model_->model_tree_refusal();
     return fail_load("unified CUDA loading requires a ModelTree for " + file_.arch() +
+                     (why.empty() ? std::string() : " (" + why + ")") +
                      ". Use --backend cpu_ref for reference execution.");
+  }
   open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
   if (api_->open(&model_->desc(), &open_oo, &bm_) != 0) {
     const char* message = api_->last_error ? api_->last_error() : nullptr;
@@ -2259,9 +2300,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   uint64_t final_device_reserve = 0;
   uint64_t final_total_room = 0;
   if (have_post_lower_mi && post_lower_mi.total > 0) {
-    final_device_reserve = plan::paged_prefill_device_reserve(
-        post_lower_mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-        std::max(post_lower_mi.reserve_floor, device_.reserve_floor), post_lower_mi.granularity);
+    final_device_reserve = session_keep(post_lower_mi.total, opt_.vram_reserve, post_lower_mi.reserve_floor,
+                                        device_.reserve_floor, post_lower_mi.granularity)
+                               .session;
     final_total_room = post_lower_mi.total > final_device_reserve ? post_lower_mi.total - final_device_reserve : 0;
   }
   full_session_.layout = loaded_layout;
@@ -2390,8 +2431,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       plan::SessionRoomInputs base;
       base.total = live.total;
       base.free = live.free;
-      base.reserve = exec::session_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                  live.reserve_floor, device_.reserve_floor, live.granularity);
+      base.reserve =
+          session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity)
+              .session;
       base.leased = ledger_.used();
       const exec::CommittedRoom committed = exec::committed_session_room(base, bills, counts);
       const plan::SessionRoomInputs& in = committed.in;
@@ -3965,6 +4007,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   // The pinned part comes off the RAM in compute_prefill_budgets; the rest of the sessions' host bytes (pageable) is
   // RAM too, taken off the RAM pool below: their host bytes once, never pinned and host both.
   const uint64_t pending_pageable_host = pending.host > pending.pinned ? pending.host - pending.pinned : 0;
+  bool device_wddm = false;  // WDDM memory, native or WSL2 (session_keep): the pad's floor gap and the remap pad
   // Always keep steady headroom whatever the platform and the sessions. On WDDM / paged GPU memory, once a session
   // opens its unpaged device allocation is already subtracted from mi.free, so dropping the pad lets post-prefill
   // decode layout expand into the DXGI local-segment cliff (silent WDDM page-out thrashing and OOM on the next
@@ -3977,10 +4020,11 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   // of --vram-reserve and the device floor, and an explicit reserve above the 768 MiB WDDM allocation floor owes no
   // floor gap.
   {
-    const uint64_t kept = exec::session_device_reserve(mi.total, in.gpu_memory_paged, opt_.vram_reserve,
-                                                       mi.reserve_floor, device_.reserve_floor, mi.granularity);
-    const uint64_t pad =
-        plan::steady_headroom_pad(kept, in.gpu_memory_paged, shape.rows == 0);
+    const SessionKeep keep =
+        session_keep(mi.total, opt_.vram_reserve, mi.reserve_floor, device_.reserve_floor, mi.granularity);
+    device_wddm = keep.wddm;
+    const uint64_t kept = keep.kept;
+    const uint64_t pad = plan::steady_headroom_pad(kept, keep.wddm, shape.rows == 0);
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
     if (opt_.verbose && shape.rows == 0)
@@ -4050,7 +4094,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       // Lowering a new temporary prefill plan releases any previously cached temporary plan first.
       const uint64_t prev_ws = unified_prefill_plans_.empty() ? 0 : unified_prefill_plan_ws_bytes_;
       in.pending_prefill_carried_device_bytes =
-          plan::prefill_workspace_growth(ws_bytes, prev_ws, in.gpu_memory_paged, mi.reserve_floor > 0);
+          plan::prefill_workspace_growth(ws_bytes, prev_ws, device_wddm);
     }
   }
 
