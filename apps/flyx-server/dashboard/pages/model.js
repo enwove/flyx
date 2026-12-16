@@ -85,13 +85,8 @@ function describe(m, winPaths = null) {
   return { repo, quant, file: m.file || (m.path ? baseName(m.path, winPaths) : m.source === "dir" ? baseName(m.name, winPaths) : null) };
 }
 
-// Drafters the server found or was given, from the status (or, from an older server, its notes).
-function draftersOf(L) {
-  if (Array.isArray(L.drafters)) return L.drafters;
-  const out = [];
-  for (const n of L.notes || []) { const m = /^the MTP layer from (\S+)/.exec(n); if (m) out.push({ kind: "mtp", from: m[1] }); }
-  return out;
-}
+// Drafters the server found or was given, from the status.
+const draftersOf = (L) => Array.isArray(L.drafters) ? L.drafters : [];
 
 // The GPU memory a model may take, as the server's planner counts it (telemetry, docs/monitor.md): with a model loaded
 // its budget (memory.ledger_budget: other programs and the reserve already out, flyx's own model going when it
@@ -445,11 +440,9 @@ const whole = (g) => !(g.split && g.complete === false);
 // A repository's models to choose from (/v1/hub/files): its GGUFs, else its .flyx tiers (flyx pack's, one file each).
 const repoModels = (j) => [...(j.ggufs || []), ...(j.flyx || []).map((f) => ({ ...f, packed: true }))];
 const sized = (b) => b >= 1e8 ? gb(b) + " GB" : Math.max(1, Math.round(b / 1e6)) + " MB";
-// An answer of the server's newer endpoints, or why there is none: an older server does not know them (404 without JSON).
-async function ask(path, what) {
+async function ask(path) {
   const r = await call("GET", path);
-  if (r.ok) return { j: r.json };
-  return { error: r.status === 404 && !r.json ? "This server cannot " + what + " yet: update FLYX." : r.error };
+  return r.ok ? { j: r.json } : { error: r.error };
 }
 
 export function ModelPage({ active, libraryAsked, currentAsked }) {
@@ -501,7 +494,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     if (f.draftSource !== "custom" || !name || f.drafterKind || f.draftAuto) return;
     let live = true;
     const timer = setTimeout(async () => {
-      const a = await ask("/v1/hub/drafter?name=" + encodeURIComponent(name), "read a drafter");
+      const a = await ask("/v1/hub/drafter?name=" + encodeURIComponent(name));
       if (live && !a.error && a.j.kind)
         setF((cur) => cur.drafter.trim() === name && !cur.drafterKind ? Object.assign({}, cur, { drafterKind: a.j.kind }) : cur);
     }, 400);
@@ -575,7 +568,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     const r = await call("POST", "/v1/hub/config", { endpoint: raw });
     setEpSaving(false);
     if (!r.ok) {
-      setEpMsg(r.status === 404 && !r.json ? "This server cannot change the Hub endpoint yet: update FLYX." : r.error);
+      setEpMsg(r.error);
       return;
     }
     if (r.json) {
@@ -620,7 +613,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     let path = "/v1/hub/search?limit=20&sort=" + by + "&q=" + encodeURIComponent(word);
     if (!word && archFilter) path += "&arch=" + encodeURIComponent(archFilter);
     if (cursorStr) path += "&cursor=" + encodeURIComponent(cursorStr);
-    const a = await ask(path, "search Hugging Face");
+    const a = await ask(path);
     if (n !== searchSeq.current) return;
     if (a.error) {
       setFound(null);
@@ -656,7 +649,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     dispatchHub({ type: "load", sel: id, quant: wantQuant, rev: wantRev, pinned });
     setTarget("");
     setMsg("");
-    const a = await ask("/v1/hub/files?repo=" + encodeURIComponent(repoSpec(id, wantRev)), "list a repository");
+    const a = await ask("/v1/hub/files?repo=" + encodeURIComponent(repoSpec(id, wantRev)));
     if (n !== repoSeq.current) return;
     if (a.error) { dispatchHub({ type: "error", error: a.error }); return; }
     dispatchHub({ type: "ok", sel: id, rev: wantRev, j: a.j });
@@ -723,7 +716,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     // they lie in it.
     if (catalog && p && eqPath(p, catalog.cache)) { setDir(null); setDirMsg(""); return; }
     setDirMsg("Looking...");
-    const a = await ask("/v1/hub/dir?path=" + encodeURIComponent(p), "browse folders");
+    const a = await ask("/v1/hub/dir?path=" + encodeURIComponent(p));
     if (n !== dirSeq.current) return;
     if (a.error) { setDir(null); setDirMsg(a.error); return; }
     setDir(a.j);
@@ -817,7 +810,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
        "It can be downloaded again by loading the same name."], "Delete", true);
     if (!ok) return;
     const r = await call("DELETE", "/v1/hub/cached?name=" + encodeURIComponent(m.name));
-    if (!r.ok) { setMsg(r.status === 404 && !r.json ? "This server cannot delete files yet." : r.error); return; }
+    if (!r.ok) { setMsg(r.error); return; }
     if (target === m.name) setTarget("");
     if (picked === m.name) setPicked("");
     refreshCached();
@@ -833,7 +826,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     let failed = "";
     for (const m of list) {
       const r = await call("DELETE", "/v1/hub/cached?name=" + encodeURIComponent(m.name));
-      if (!r.ok) failed = r.status === 404 && !r.json ? "This server cannot delete files yet." : r.error;
+      if (!r.ok) failed = r.error;
       else if (target === m.name) setTarget("");
     }
     if (failed) await confirmBox("Not everything was deleted", [failed], "OK");
@@ -1701,7 +1694,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
     for (const folder of places) {
       if (eqPath(folder, cacheDir) || knownAt(folder).length || configDirs.some((d) => eqPath(d, folder)) || listings[folder]) continue;
       setListings((old) => Object.assign({}, old, { [folder]: { models: [], looking: true } }));
-      ask("/v1/hub/dir?path=" + encodeURIComponent(folder), "browse folders").then((a) =>
+      ask("/v1/hub/dir?path=" + encodeURIComponent(folder)).then((a) =>
         setListings((old) => Object.assign({}, old, { [folder]: a.error ? { models: [], error: a.error } : { models: a.j.models } })));
     }
   }, [active, view, tab, catalog, places.join("\n")]);
@@ -1965,7 +1958,7 @@ export function ModelPage({ active, libraryAsked, currentAsked }) {
       return;
     }
     let live = true;
-    ask("/v1/hub/files?repo=" + encodeURIComponent(cmdRepoKey), "list a repository").then((a) => {
+    ask("/v1/hub/files?repo=" + encodeURIComponent(cmdRepoKey)).then((a) => {
       if (live && !a.error) setVerifiedOf((v) => Object.assign({}, v, { [cmdRepoKey]: a.j.known_drafters || [] }));
     });
     return () => { live = false; };

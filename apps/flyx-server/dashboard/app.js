@@ -4,7 +4,7 @@
 // The whole tree draws again on each telemetry answer (once a second) and on a change of language or theme.
 import { html, render, useState, useEffect } from "./lib/html.js";
 import { apiKey, consumeAddressKey, saved, setKey } from "./lib/api.js";
-import { t, onLang } from "./lib/i18n.js";
+import { t, onLang, langReady } from "./lib/i18n.js";
 import { onTheme } from "./lib/theme.js";
 import { live, onLive, poll, busyLoad } from "./lib/telemetry.js";
 import { TopBar } from "./components/topbar.js";
@@ -188,6 +188,8 @@ function App() {
 }
 
 for (const k of ["live", "live_pos", "live_closed"]) saved.set(k, null);  // what older pages kept for their floats
-render(html`<${App}/>`, document.getElementById("app"));
-poll();
-setInterval(poll, 1000);
+langReady.then(() => {
+  render(html`<${App}/>`, document.getElementById("app"));
+  poll();
+  setInterval(poll, 1000);
+});

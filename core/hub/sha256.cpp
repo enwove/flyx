@@ -150,7 +150,7 @@ void Sha256::update(const void* data, size_t n) {
   used_ = n;
 }
 
-std::string Sha256::hex() {
+std::array<uint8_t, 32> Sha256::digest() {
   const uint64_t bits = total_ * 8;
   const uint8_t one = 0x80, zero = 0;
   update(&one, 1);
@@ -158,10 +158,25 @@ std::string Sha256::hex() {
   uint8_t len[8];
   for (int i = 0; i < 8; ++i) len[i] = uint8_t(bits >> (56 - 8 * i));
   update(len, 8);
-  static const char* digits = "0123456789abcdef";
+  std::array<uint8_t, 32> out{};
+  for (int i = 0; i < 8; ++i) {
+    out[4 * i + 0] = uint8_t(h_[i] >> 24);
+    out[4 * i + 1] = uint8_t(h_[i] >> 16);
+    out[4 * i + 2] = uint8_t(h_[i] >> 8);
+    out[4 * i + 3] = uint8_t(h_[i]);
+  }
+  return out;
+}
+
+std::string Sha256::hex() {
+  const auto bytes = digest();
+  static constexpr char kDigits[] = "0123456789abcdef";
   std::string out;
-  for (uint32_t v : h_)
-    for (int s = 28; s >= 0; s -= 4) out += digits[(v >> s) & 15];
+  out.reserve(64);
+  for (uint8_t b : bytes) {
+    out += kDigits[b >> 4];
+    out += kDigits[b & 15];
+  }
   return out;
 }
 

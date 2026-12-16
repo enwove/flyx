@@ -90,6 +90,9 @@ struct NvmlDevice;
 struct NvmlMemory {
   unsigned long long total, free, used;
 };
+struct NvmlRates {
+  unsigned int gpu, memory;
+};
 
 #if !defined(_WIN32)
 struct NvmlProcessInfoV2 {
@@ -103,6 +106,96 @@ struct NvmlProcessInfoV1 {
   unsigned long long usedGpuMemory;
 };
 #endif
+
+// Single dynamic NVML loader shared by memory queries, Linux process listing, live telemetry, and PCIe sampling
+// (backends/cuda/runtime/device_stats.cpp reads the same while a model is loaded). No CUDA call: nothing makes a
+// context.
+struct NvmlApi {
+  int (*init)() = nullptr;
+  int (*count)(unsigned int*) = nullptr;
+  int (*by_index)(unsigned int, NvmlDevice**) = nullptr;
+  int (*name)(NvmlDevice*, char*, unsigned int) = nullptr;
+  int (*memory)(NvmlDevice*, NvmlMemory*) = nullptr;
+#if !defined(_WIN32)
+  int (*compute_v3)(NvmlDevice*, unsigned int*, NvmlProcessInfoV2*) = nullptr;
+  int (*graphics_v3)(NvmlDevice*, unsigned int*, NvmlProcessInfoV2*) = nullptr;
+  int (*compute_v1)(NvmlDevice*, unsigned int*, NvmlProcessInfoV1*) = nullptr;
+  int (*graphics_v1)(NvmlDevice*, unsigned int*, NvmlProcessInfoV1*) = nullptr;
+#endif
+  int (*rates)(NvmlDevice*, NvmlRates*) = nullptr;
+  int (*temperature)(NvmlDevice*, int, unsigned int*) = nullptr;
+  int (*power)(NvmlDevice*, unsigned int*) = nullptr;
+  int (*power_limit)(NvmlDevice*, unsigned int*) = nullptr;
+  int (*clock)(NvmlDevice*, int, unsigned int*) = nullptr;
+  int (*pcie_gen)(NvmlDevice*, unsigned int*) = nullptr;
+  int (*pcie_width)(NvmlDevice*, unsigned int*) = nullptr;
+  int (*fan)(NvmlDevice*, unsigned int*) = nullptr;
+  // nvmlDeviceGetPcieThroughput: the bytes the link carried one way over 20 ms, in KB/s; the call takes that long.
+  int (*pcie_throughput)(NvmlDevice*, int, unsigned int*) = nullptr;
+  bool ok = false;
+};
+
+const NvmlApi& nvml_api() {
+  static const NvmlApi api = [] {
+    NvmlApi a;
+#if defined(_WIN32)
+    HMODULE lib = LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto sym = [&](const char* name) { return lib ? reinterpret_cast<void*>(GetProcAddress(lib, name)) : nullptr; };
+#else
+    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    auto sym = [&](const char* name) { return lib ? dlsym(lib, name) : nullptr; };
+#endif
+    if (!lib) return a;
+    a.init = reinterpret_cast<decltype(a.init)>(sym("nvmlInit_v2"));
+    a.count = reinterpret_cast<decltype(a.count)>(sym("nvmlDeviceGetCount_v2"));
+    a.by_index = reinterpret_cast<decltype(a.by_index)>(sym("nvmlDeviceGetHandleByIndex_v2"));
+    a.name = reinterpret_cast<decltype(a.name)>(sym("nvmlDeviceGetName"));
+    a.memory = reinterpret_cast<decltype(a.memory)>(sym("nvmlDeviceGetMemoryInfo"));
+#if !defined(_WIN32)
+    a.compute_v3 = reinterpret_cast<decltype(a.compute_v3)>(sym("nvmlDeviceGetComputeRunningProcesses_v3"));
+    if (!a.compute_v3)
+      a.compute_v3 = reinterpret_cast<decltype(a.compute_v3)>(sym("nvmlDeviceGetComputeRunningProcesses_v2"));
+    a.graphics_v3 = reinterpret_cast<decltype(a.graphics_v3)>(sym("nvmlDeviceGetGraphicsRunningProcesses_v3"));
+    if (!a.graphics_v3)
+      a.graphics_v3 = reinterpret_cast<decltype(a.graphics_v3)>(sym("nvmlDeviceGetGraphicsRunningProcesses_v2"));
+    a.compute_v1 = reinterpret_cast<decltype(a.compute_v1)>(sym("nvmlDeviceGetComputeRunningProcesses"));
+    a.graphics_v1 = reinterpret_cast<decltype(a.graphics_v1)>(sym("nvmlDeviceGetGraphicsRunningProcesses"));
+#endif
+    a.rates = reinterpret_cast<decltype(a.rates)>(sym("nvmlDeviceGetUtilizationRates"));
+    a.temperature = reinterpret_cast<decltype(a.temperature)>(sym("nvmlDeviceGetTemperature"));
+    a.power = reinterpret_cast<decltype(a.power)>(sym("nvmlDeviceGetPowerUsage"));
+    a.power_limit = reinterpret_cast<decltype(a.power_limit)>(sym("nvmlDeviceGetEnforcedPowerLimit"));
+    a.clock = reinterpret_cast<decltype(a.clock)>(sym("nvmlDeviceGetClockInfo"));
+    a.pcie_gen = reinterpret_cast<decltype(a.pcie_gen)>(sym("nvmlDeviceGetCurrPcieLinkGeneration"));
+    a.pcie_width = reinterpret_cast<decltype(a.pcie_width)>(sym("nvmlDeviceGetCurrPcieLinkWidth"));
+    a.fan = reinterpret_cast<decltype(a.fan)>(sym("nvmlDeviceGetFanSpeed"));
+    a.pcie_throughput = reinterpret_cast<decltype(a.pcie_throughput)>(sym("nvmlDeviceGetPcieThroughput"));
+    a.ok = a.init && a.count && a.by_index && a.name && a.init() == 0;
+    return a;
+  }();
+  return api;
+}
+
+// The NVML handle of the GPU `device_hint` names (match_device), with optional name and uniqueness; null when absent.
+NvmlDevice* find_nvml_device(const NvmlApi& nv, const std::string& device_hint, std::string* name = nullptr,
+                             bool* unique = nullptr) {
+  if (unique) *unique = false;
+  if (!nv.ok) return nullptr;
+  unsigned int n = 0;
+  if (nv.count(&n) != 0 || n == 0) return nullptr;
+  std::vector<NvmlDevice*> handles(n, nullptr);
+  std::vector<DeviceSeen> seen(n);
+  for (unsigned int i = 0; i < n; ++i) {
+    char buf[128] = {};
+    seen[i].handle = nv.by_index(i, &handles[i]) == 0 && handles[i];
+    if (seen[i].handle && nv.name(handles[i], buf, sizeof(buf)) == 0) seen[i].name = buf;
+  }
+  const DeviceMatch match = match_device(seen, device_hint);
+  if (match.index < 0) return nullptr;
+  if (name) *name = seen[size_t(match.index)].name.value_or("");
+  if (unique) *unique = match.unique;
+  return handles[size_t(match.index)];
+}
 
 }  // namespace
 
@@ -372,51 +465,12 @@ const VersionApi& version_api() {
   return api;
 }
 
-struct NvmlWinApi {
-  int (*init)() = nullptr;
-  int (*count)(unsigned int*) = nullptr;
-  int (*by_index)(unsigned int, NvmlDevice**) = nullptr;
-  int (*name)(NvmlDevice*, char*, unsigned int) = nullptr;
-  int (*memory)(NvmlDevice*, NvmlMemory*) = nullptr;
-  bool ok = false;
-};
-
-const NvmlWinApi& nvml_win_api() {
-  static NvmlWinApi api = [] {
-    NvmlWinApi a;
-    HMODULE m = LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!m) return a;
-    a.init = reinterpret_cast<decltype(a.init)>(GetProcAddress(m, "nvmlInit_v2"));
-    a.count = reinterpret_cast<decltype(a.count)>(GetProcAddress(m, "nvmlDeviceGetCount_v2"));
-    a.by_index = reinterpret_cast<decltype(a.by_index)>(GetProcAddress(m, "nvmlDeviceGetHandleByIndex_v2"));
-    a.name = reinterpret_cast<decltype(a.name)>(GetProcAddress(m, "nvmlDeviceGetName"));
-    a.memory = reinterpret_cast<decltype(a.memory)>(GetProcAddress(m, "nvmlDeviceGetMemoryInfo"));
-    a.ok = a.init && a.count && a.by_index && a.name && a.memory && a.init() == 0;
-    return a;
-  }();
-  return api;
-}
-
 bool query_nvml_memory(const std::string& device_name, uint64_t* total, uint64_t* used, uint64_t* free_b,
                        bool* unique) {
-  *unique = false;
-  const auto& nv = nvml_win_api();
-  if (!nv.ok) return false;
-  unsigned int n = 0;
-  if (nv.count(&n) != 0 || n == 0) return false;
-  std::vector<NvmlDevice*> handles(n, nullptr);
-  std::vector<DeviceSeen> seen(n);
-  for (unsigned int i = 0; i < n; ++i) {
-    char buf[128] = {};
-    seen[i].handle = nv.by_index(i, &handles[i]) == 0 && handles[i];
-    if (seen[i].handle && nv.name(handles[i], buf, sizeof(buf)) == 0) seen[i].name = buf;
-  }
-  const DeviceMatch match = match_device(seen, device_name);
-  if (match.index < 0) return false;
-  NvmlDevice* picked = handles[size_t(match.index)];
-  *unique = match.unique;
+  const auto& nv = nvml_api();
+  NvmlDevice* picked = find_nvml_device(nv, device_name, nullptr, unique);
   NvmlMemory mem{};
-  if (nv.memory(picked, &mem) != 0 || mem.total == 0) return false;
+  if (!picked || !nv.memory || nv.memory(picked, &mem) != 0 || mem.total == 0) return false;
   *total = uint64_t(mem.total);
   *used = uint64_t(mem.used);
   *free_b = uint64_t(mem.free);
@@ -971,44 +1025,6 @@ bool page_locked_memory(const std::string& device_hint, uint64_t* budget, uint64
 
 namespace {
 
-struct NvmlLinuxApi {
-  int (*init)() = nullptr;
-  int (*count)(unsigned int*) = nullptr;
-  int (*by_index)(unsigned int, NvmlDevice**) = nullptr;
-  int (*name)(NvmlDevice*, char*, unsigned int) = nullptr;
-  int (*memory)(NvmlDevice*, NvmlMemory*) = nullptr;
-  int (*compute_v3)(NvmlDevice*, unsigned int*, NvmlProcessInfoV2*) = nullptr;
-  int (*graphics_v3)(NvmlDevice*, unsigned int*, NvmlProcessInfoV2*) = nullptr;
-  int (*compute_v1)(NvmlDevice*, unsigned int*, NvmlProcessInfoV1*) = nullptr;
-  int (*graphics_v1)(NvmlDevice*, unsigned int*, NvmlProcessInfoV1*) = nullptr;
-  bool ok = false;
-};
-
-const NvmlLinuxApi& nvml_linux_api() {
-  static NvmlLinuxApi api = [] {
-    NvmlLinuxApi a;
-    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-    if (!lib) return a;
-    a.init = reinterpret_cast<decltype(a.init)>(dlsym(lib, "nvmlInit_v2"));
-    a.count = reinterpret_cast<decltype(a.count)>(dlsym(lib, "nvmlDeviceGetCount_v2"));
-    a.by_index = reinterpret_cast<decltype(a.by_index)>(dlsym(lib, "nvmlDeviceGetHandleByIndex_v2"));
-    a.name = reinterpret_cast<decltype(a.name)>(dlsym(lib, "nvmlDeviceGetName"));
-    a.memory = reinterpret_cast<decltype(a.memory)>(dlsym(lib, "nvmlDeviceGetMemoryInfo"));
-    a.compute_v3 = reinterpret_cast<decltype(a.compute_v3)>(dlsym(lib, "nvmlDeviceGetComputeRunningProcesses_v3"));
-    if (!a.compute_v3)
-      a.compute_v3 = reinterpret_cast<decltype(a.compute_v3)>(dlsym(lib, "nvmlDeviceGetComputeRunningProcesses_v2"));
-    a.graphics_v3 = reinterpret_cast<decltype(a.graphics_v3)>(dlsym(lib, "nvmlDeviceGetGraphicsRunningProcesses_v3"));
-    if (!a.graphics_v3)
-      a.graphics_v3 =
-          reinterpret_cast<decltype(a.graphics_v3)>(dlsym(lib, "nvmlDeviceGetGraphicsRunningProcesses_v2"));
-    a.compute_v1 = reinterpret_cast<decltype(a.compute_v1)>(dlsym(lib, "nvmlDeviceGetComputeRunningProcesses"));
-    a.graphics_v1 = reinterpret_cast<decltype(a.graphics_v1)>(dlsym(lib, "nvmlDeviceGetGraphicsRunningProcesses"));
-    a.ok = a.init && a.count && a.by_index && a.name && a.memory && a.init() == 0;
-    return a;
-  }();
-  return api;
-}
-
 template <class Info, class Fn>
 void collect_nvml_procs(Fn fn, NvmlDevice* dev, std::unordered_map<int, uint64_t>* out) {
   if (!fn) return;
@@ -1125,28 +1141,15 @@ void collect_apps(LiveScan& out, const std::unordered_map<int, uint64_t>* gpu) {
 
 LiveScan scan_gpu_apps(const std::string& device_hint) {
   LiveScan out;
-  const auto& nv = nvml_linux_api();
-  if (!nv.ok) return out;
-  unsigned int n = 0;
-  if (nv.count(&n) != 0 || n == 0) return out;
-
-  std::vector<NvmlDevice*> handles(n, nullptr);
-  std::vector<DeviceSeen> seen(n);
-  for (unsigned int i = 0; i < n; ++i) {
-    char buf[128] = {};
-    seen[i].handle = nv.by_index(i, &handles[i]) == 0 && handles[i];
-    if (seen[i].handle && nv.name(handles[i], buf, sizeof(buf)) == 0) seen[i].name = buf;
-  }
+  const auto& nv = nvml_api();
+  std::string dev_name;
   // A device opened but not named still lists its memory and processes; its readings are not taken as the probed
   // device's (device_unique) without its name.
-  const DeviceMatch match = match_device(seen, device_hint);
-  if (match.index < 0) return out;
-  NvmlDevice* dev = handles[size_t(match.index)];
-  const std::string dev_name = seen[size_t(match.index)].name.value_or("");
-  out.snap.device_unique = match.unique;
+  NvmlDevice* dev = find_nvml_device(nv, device_hint, &dev_name, &out.snap.device_unique);
+  if (!dev) return out;
 
   NvmlMemory mem{};
-  if (nv.memory(dev, &mem) != 0 || mem.total == 0) return out;
+  if (!nv.memory || nv.memory(dev, &mem) != 0 || mem.total == 0) return out;
   out.snap.supported = true;
   out.snap.device_name = dev_name;
   out.snap.mem_total = uint64_t(mem.total);
@@ -1258,80 +1261,6 @@ GpuCloseResult close_ram_app(const std::string& id, bool force) {
 
 namespace {
 
-struct NvmlRates {
-  unsigned int gpu, memory;
-};
-
-// What a device's figures take from NVML (backends/cuda/runtime/device_stats.cpp reads the same while a model is
-// loaded), loaded once: nvml.dll from System32, libnvidia-ml.so.1.  No CUDA call: nothing makes a context.
-struct NvmlStatsApi {
-  int (*init)() = nullptr;
-  int (*count)(unsigned int*) = nullptr;
-  int (*by_index)(unsigned int, NvmlDevice**) = nullptr;
-  int (*name)(NvmlDevice*, char*, unsigned int) = nullptr;
-  int (*memory)(NvmlDevice*, NvmlMemory*) = nullptr;
-  int (*rates)(NvmlDevice*, NvmlRates*) = nullptr;
-  int (*temperature)(NvmlDevice*, int, unsigned int*) = nullptr;
-  int (*power)(NvmlDevice*, unsigned int*) = nullptr;
-  int (*power_limit)(NvmlDevice*, unsigned int*) = nullptr;
-  int (*clock)(NvmlDevice*, int, unsigned int*) = nullptr;
-  int (*pcie_gen)(NvmlDevice*, unsigned int*) = nullptr;
-  int (*pcie_width)(NvmlDevice*, unsigned int*) = nullptr;
-  int (*fan)(NvmlDevice*, unsigned int*) = nullptr;
-  // nvmlDeviceGetPcieThroughput: the bytes the link carried one way over 20 ms, in KB/s; the call takes that long.
-  int (*pcie_throughput)(NvmlDevice*, int, unsigned int*) = nullptr;
-  bool ok = false;
-};
-
-const NvmlStatsApi& nvml_stats_api() {
-  static const NvmlStatsApi api = [] {
-    NvmlStatsApi a;
-#if defined(_WIN32)
-    HMODULE lib = LoadLibraryExA("nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto sym = [&](const char* name) { return lib ? reinterpret_cast<void*>(GetProcAddress(lib, name)) : nullptr; };
-#else
-    void* lib = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-    auto sym = [&](const char* name) { return lib ? dlsym(lib, name) : nullptr; };
-#endif
-    if (!lib) return a;
-    a.init = reinterpret_cast<decltype(a.init)>(sym("nvmlInit_v2"));
-    a.count = reinterpret_cast<decltype(a.count)>(sym("nvmlDeviceGetCount_v2"));
-    a.by_index = reinterpret_cast<decltype(a.by_index)>(sym("nvmlDeviceGetHandleByIndex_v2"));
-    a.name = reinterpret_cast<decltype(a.name)>(sym("nvmlDeviceGetName"));
-    a.memory = reinterpret_cast<decltype(a.memory)>(sym("nvmlDeviceGetMemoryInfo"));
-    a.rates = reinterpret_cast<decltype(a.rates)>(sym("nvmlDeviceGetUtilizationRates"));
-    a.temperature = reinterpret_cast<decltype(a.temperature)>(sym("nvmlDeviceGetTemperature"));
-    a.power = reinterpret_cast<decltype(a.power)>(sym("nvmlDeviceGetPowerUsage"));
-    a.power_limit = reinterpret_cast<decltype(a.power_limit)>(sym("nvmlDeviceGetEnforcedPowerLimit"));
-    a.clock = reinterpret_cast<decltype(a.clock)>(sym("nvmlDeviceGetClockInfo"));
-    a.pcie_gen = reinterpret_cast<decltype(a.pcie_gen)>(sym("nvmlDeviceGetCurrPcieLinkGeneration"));
-    a.pcie_width = reinterpret_cast<decltype(a.pcie_width)>(sym("nvmlDeviceGetCurrPcieLinkWidth"));
-    a.fan = reinterpret_cast<decltype(a.fan)>(sym("nvmlDeviceGetFanSpeed"));
-    a.pcie_throughput = reinterpret_cast<decltype(a.pcie_throughput)>(sym("nvmlDeviceGetPcieThroughput"));
-    a.ok = a.init && a.count && a.by_index && a.name && a.init() == 0;
-    return a;
-  }();
-  return api;
-}
-
-// The NVML handle of the GPU `device_hint` names (match_device), and its name; null where NVML names none.
-NvmlDevice* nvml_device(const NvmlStatsApi& nv, const std::string& device_hint, std::string* name) {
-  if (!nv.ok) return nullptr;
-  unsigned int n = 0;
-  if (nv.count(&n) != 0 || n == 0) return nullptr;
-  std::vector<NvmlDevice*> handles(n, nullptr);
-  std::vector<DeviceSeen> seen(n);
-  for (unsigned int i = 0; i < n; ++i) {
-    char buf[128] = {};
-    seen[i].handle = nv.by_index(i, &handles[i]) == 0 && handles[i];
-    if (seen[i].handle && nv.name(handles[i], buf, sizeof(buf)) == 0) seen[i].name = buf;
-  }
-  const DeviceMatch match = match_device(seen, device_hint);
-  if (match.index < 0) return nullptr;
-  if (name) *name = seen[size_t(match.index)].name.value_or("");
-  return handles[size_t(match.index)];
-}
-
 // pcie_traffic's samples: NVML's PCIe throughput of one GPU, both ways, four times a second, by a thread of its own
 // while someone reads them and for a few seconds after the last read (it sleeps in the driver 20 ms a direction, too
 // long for a telemetry answer to wait); the mean of the last second's is the traffic.
@@ -1378,7 +1307,7 @@ class PcieSampler {
   static constexpr int kTx = 0, kRx = 1;  // NVML_PCIE_UTIL_TX_BYTES (from the GPU), NVML_PCIE_UTIL_RX_BYTES (to it)
 
   void run() {
-    const NvmlStatsApi& nv = nvml_stats_api();
+    const NvmlApi& nv = nvml_api();
     std::unique_lock<std::mutex> lock(mu_);
     NvmlDevice* dev = nullptr;
     uint64_t of = ~uint64_t(0);  // the generation `dev` is of
@@ -1386,7 +1315,7 @@ class PcieSampler {
       const uint64_t generation = generation_;
       const std::string hint = hint_;
       lock.unlock();  // NVML's calls outside the lock: a read never waits for them
-      if (of != generation || !dev) dev = nvml_device(nv, hint, nullptr), of = generation;
+      if (of != generation || !dev) dev = find_nvml_device(nv, hint), of = generation;
       unsigned int to_kb = 0, from_kb = 0;
       const bool ok = dev && nv.pcie_throughput(dev, kRx, &to_kb) == 0 && nv.pcie_throughput(dev, kTx, &from_kb) == 0;
       lock.lock();
@@ -1413,7 +1342,7 @@ class PcieSampler {
 
 bool pcie_traffic(const std::string& device_hint, PcieTraffic* out) {
   // NVML's functions first: made before the sampler, they outlive its thread at exit.
-  if (!nvml_stats_api().ok || !nvml_stats_api().pcie_throughput) return false;
+  if (!nvml_api().ok || !nvml_api().pcie_throughput) return false;
   static PcieSampler sampler;
   return sampler.read(device_hint, out);
 }
@@ -1423,8 +1352,8 @@ bool nvml_device_stats(const std::string& device_hint, flyx_device_stats* out, s
   out->util = out->mem_util = out->temp_c = out->sm_clock_mhz = out->pcie_gen = out->pcie_width = out->fan =
       out->mem_clock_mhz = -1;
   out->power_w = out->power_limit_w = -1;
-  const NvmlStatsApi& nv = nvml_stats_api();
-  NvmlDevice* dev = nvml_device(nv, device_hint, name);
+  const NvmlApi& nv = nvml_api();
+  NvmlDevice* dev = find_nvml_device(nv, device_hint, name);
   if (!dev) return false;
   constexpr int kTemperatureGpu = 0, kClockSm = 1, kClockMem = 2;  // NVML_TEMPERATURE_GPU, NVML_CLOCK_SM, _MEM
   unsigned int v = 0;

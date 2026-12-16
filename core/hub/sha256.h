@@ -3,6 +3,7 @@
 // extensions (AMD since Zen, Intel since Ice Lake) hash through them, about 2 GB/s a core; others in plain C++.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -14,7 +15,8 @@ class Sha256 {
   // portable: the plain C++ rounds even where the SHA instructions are (the test holds the two paths to each other).
   explicit Sha256(bool portable = false);
   void update(const void* data, size_t n);
-  // The digest as 64 lowercase hex digits; the object is spent after it.
+  // The raw 32-byte digest or 64 lowercase hex digits; the object is spent after either call.
+  std::array<uint8_t, 32> digest();
   std::string hex();
   // Whether this processor hashes with its SHA instructions.
   static bool accelerated();
