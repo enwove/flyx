@@ -88,7 +88,7 @@ void PlePrefetcher::PassRows::reset() noexcept {
   // First the batch: dropping it gives up the pages no reader has started (a pass that threw before its last slice)
   // and waits for the reads in flight into `unique`, which is freed only after.
   batch = {};
-  plan = {};
+  std::vector<int32_t>().swap(local_ids);
   std::vector<int64_t>().swap(slice_ends);
   std::vector<uint8_t>().swap(unique);
   std::vector<int32_t>().swap(prefetched_tokens);
@@ -106,7 +106,7 @@ void PlePrefetcher::PassRows::move_from(PassRows& src) noexcept {
   // `batch` without cancelling or waiting on in-flight readers.
   unique.swap(src.unique);
   batch = std::move(src.batch);
-  plan = std::move(src.plan);
+  local_ids.swap(src.local_ids);
   slice_ends.swap(src.slice_ends);
   prefetched_tokens.swap(src.prefetched_tokens);
   prefetched_prev.swap(src.prefetched_prev);
@@ -131,11 +131,12 @@ void PlePrefetcher::issue_into(Lane& lane, PassRows& dst, const std::vector<int3
   } else {
     slot_ends.push_back(ids.size());
   }
-  dst.plan = lane.store->plan_compact_slices(ids.data(), ids.size(), slot_ends.data(), slot_ends.size());
+  auto plan = lane.store->plan_compact(ids.data(), ids.size(), slot_ends.data(), slot_ends.size());
   dst.slice_ends.clear();
   for (const size_t end : slot_ends) dst.slice_ends.push_back(int64_t(pos0) + int64_t(end / heads));
-  dst.unique.resize(dst.plan.unique_bytes());
-  dst.batch = lane.store->issue_unique_slices(dst.plan, dst.unique.data());
+  dst.unique.resize(plan.unique_bytes());
+  dst.batch = lane.store->issue(plan, dst.unique.data());
+  dst.local_ids = std::move(plan.local_ids);
   dst.collected = 0;
   dst.pos0 = pos0;
   dst.rows = rows;
@@ -507,7 +508,7 @@ void PlePrefetcher::stream_segment(const Pass& ps, Lane& lane, const PleBlock& b
   const cudaStream_t st = ps.v.L.st;
   const int heads = lane.heads, D = b.dims.row_width;
   const size_t Z = size_t(heads) * size_t(D), stride = lane.stride;
-  const int32_t* local = seg.plan.local_ids.data() + size_t(pos - seg.pos0) * size_t(heads);
+  const int32_t* local = seg.local_ids.data() + size_t(pos - seg.pos0) * size_t(heads);
   const uint8_t* unique = seg.unique.data();
   for (int r = 0; r < count; r += kPleStageRows, ++slot_cursor) {
     const int rows = std::min(kPleStageRows, count - r);

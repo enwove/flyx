@@ -37,7 +37,7 @@ static_assert(kPleRoundRows <= kPleStageRows, "a round's rows stage in the first
 // A prefill pass (begin_prefill .. end_prefill, around the pass) hashes its rows on the host before any of its work,
 // from the tokens and the n-gram history the caller gives (flyx_prefill_input::prev_tokens), and reads each distinct
 // table row the whole pass needs once, in one batch, while the embedding and the layers before the PLE block run.  A
-// layer-major pass's batch is read sub-pass by sub-pass (PackedRows::issue_unique_slices: a row in the first sub-pass
+// layer-major pass's batch is read sub-pass by sub-pass (PackedRows::issue: a row in the first sub-pass
 // that uses it): at the block, a sub-pass waits only for the rows of the sub-passes up to its own, the later ones'
 // still read beside it.  At the block (materialize), the pass's or a layer-major sub-pass's rows are gathered on the
 // host from those distinct rows into the staging slots and copied and decoded on the pass's stream: no host function
@@ -159,15 +159,14 @@ class PlePrefetcher {
     uint8_t* device = nullptr;  // the same on the device
     cudaEvent_t copied = nullptr;  // the copy from `host` has been made (the host may write it again)
   };
-  // A pass's distinct rows: the ids of positions [pos0, pos0 + rows), compacted by slice (a layer-major pass's
-  // sub-passes; one slice otherwise), and the rows read for them.
+  // A pass keeps its packed rows and slot mapping. Read order and per-row deadlines die at issue time.
   struct PassRows {
     bool active = false;
     bool early_prefetched = false;
     int32_t pos0 = 0, rows = 0;
     std::vector<int32_t> prefetched_tokens;  // tokens [pos0, pos0 + rows) hashed by prefetch_prompt
     std::vector<int32_t> prefetched_prev;    // last min(pos0, ngram - 1) preceding tokens hashed by prefetch_prompt
-    backends::PackedRows::SlicedCompactPlan plan;
+    std::vector<int32_t> local_ids;
     std::vector<int64_t> slice_ends;  // the position each slice ends at
     size_t collected = 0;             // slices waited for (collect_slices), from the first
     std::vector<uint8_t> unique;
