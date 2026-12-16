@@ -3,9 +3,14 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
+#include "core/interfaces/json_depth.h"
 #include "core/modelfile/readers.h"
+#include "core/os/path.h"
 
 namespace flyx {
 
@@ -32,6 +37,81 @@ void bind_file_reads(flyx_tensor_view* v, const os::MappedFile* file, uint64_t f
   };
 }
 
+bool is_config_dir(const std::string& path, const char* config_file, const PathAllowFn& allow_path) {
+  namespace fs = std::filesystem;
+  const fs::path root = os::to_path(path);
+  const fs::path cfg = root / config_file;
+  if (allow_path && (!allow_path(path) || !allow_path(os::from_path(cfg)))) return false;
+  std::error_code ec;
+  return fs::is_directory(root, ec) && fs::is_regular_file(cfg, ec);
+}
+
+bool read_bounded_json_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
+                            const std::string& limit_desc, nlohmann::json* out, std::string* err) {
+  std::ifstream f(file, std::ios::binary | std::ios::ate);
+  const std::streamoff fsz = f.tellg();
+  if (!f || fsz < 0) return *err = "cannot read " + what, false;
+  if (uint64_t(fsz) > max_bytes)
+    return *err = what + ": " + std::to_string(fsz) + " bytes, " + limit_desc, false;
+  f.seekg(0);
+  std::string text(size_t(fsz), '\0');
+  if (fsz > 0 && !f.read(text.data(), fsz)) return *err = "cannot read " + what, false;
+  if (!interfaces::json_depth_within(text)) return *err = what + " nested too deeply", false;
+  try {
+    *out = nlohmann::json::parse(text);
+  } catch (const std::exception& e) {
+    return *err = e.what(), false;
+  }
+  return true;
+}
+
+bool open_safetensors(const std::string& path, SafetensorsFile* out, std::string* err) {
+  auto map = std::make_unique<os::MappedFile>();
+  if (!map->open(path, err)) return false;
+  const uint8_t* p = map->data();
+  const size_t size = map->size();
+  if (size < 8) return *err = path + ": not a safetensors file", false;
+  uint64_t hlen = 0;
+  std::memcpy(&hlen, p, 8);
+  // Bounded before it is parsed, as the Hub's read of it is (hub::safetensors_header).
+  if (hlen > kSafetensorsHeaderMaxBytes)
+    return *err = path + ": a header of " + std::to_string(hlen) + " bytes, more than a safetensors header holds (16 MiB)",
+           false;
+  if (hlen > size - 8) return *err = path + ": truncated header", false;
+  const std::string_view hdr(reinterpret_cast<const char*>(p + 8), size_t(hlen));
+  if (!interfaces::json_depth_within(hdr)) return *err = path + ": header JSON nested too deeply", false;
+  try {
+    out->header = nlohmann::json::parse(hdr);
+  } catch (const std::exception& e) {
+    return *err = path + ": " + e.what(), false;
+  }
+  out->data_start = 8 + size_t(hlen);
+  out->data_size = size - out->data_start;
+  out->map = std::move(map);
+  return true;
+}
+
+bool fill_safetensors_view(const SafetensorsFile& sf, const nlohmann::json& entry, int dtype,
+                           const std::vector<int64_t>& shape, flyx_tensor_view* out, std::string* err) {
+  const auto offsets = entry.at("data_offsets").get<std::vector<uint64_t>>();
+  if (dtype < 0 || shape.size() > 4 || offsets.size() != 2 || offsets[0] > offsets[1] || offsets[1] > sf.data_size)
+    return *err = "unsupported dtype or rank, or outside the file (truncated download?)", false;
+  flyx_tensor_view v{};
+  v.dtype = dtype;
+  v.ndim = int32_t(shape.size());
+  for (size_t i = 0; i < shape.size(); ++i) {
+    if (shape[i] < 0) return *err = "a negative dimension", false;
+    v.shape[i] = shape[i];
+  }
+  uint64_t want = 0;
+  if (!plain_tensor_nbytes(v.dtype, shape, &want) || offsets[1] - offsets[0] != want)
+    return *err = "byte size does not match shape and dtype", false;
+  v.data = sf.map->data() + sf.data_start + offsets[0];
+  v.nbytes = offsets[1] - offsets[0];
+  *out = v;
+  return true;
+}
+
 }  // namespace modelfile
 
 namespace {
@@ -39,8 +119,7 @@ namespace {
 bool read(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string& path, ModelFile::Contents* c,
           std::string* err, bool need_tokenizer, const PathAllowFn& allow_path,
           std::vector<modelfile::Bundled>* bundled = nullptr, const std::vector<std::string>& shards = {}) {
-  if (allow_path && !allow_path(path))
-    return *err = path + ": path is not allowed by remote path policy", false;
+  if (!modelfile::require_allowed_path(allow_path, path, err)) return false;
   maps->clear();
   maps->push_back(std::make_unique<os::MappedFile>());
   os::MappedFile* first = maps->back().get();
@@ -82,8 +161,7 @@ bool ModelFile::open(const std::string& path, std::string* err, const PathAllowF
   companions_.clear();
   maps_.clear();
   bundled_ = 0;
-  if (allow_path && !allow_path(path))
-    return *err = path + ": path is not allowed by remote path policy", false;
+  if (!modelfile::require_allowed_path(allow_path, path, err)) return false;
   if (holds_drafter_alone(path, allow_path))
     return *err = path + " holds a drafter alone, not a model: give it beside the model (--drafter-file)", false;
   std::vector<modelfile::Bundled> bundled;
@@ -105,8 +183,7 @@ bool ModelFile::add(const std::string& path, std::string* err, const PathAllowFn
 }
 
 bool ModelFile::add(const std::string& path, std::string* err, const PathAllowFn& allow_path, CompanionRole role) {
-  if (allow_path && !allow_path(path))
-    return *err = path + ": path is not allowed by remote path policy", false;
+  if (!modelfile::require_allowed_path(allow_path, path, err)) return false;
   auto more = std::make_unique<Companion>();
   if (modelfile::is_peft_dir(path, allow_path)) {  // before is_drafter_dir: some adapter directories carry a config.json too
     if (role == CompanionRole::Drafter || role == CompanionRole::Projector)

@@ -3,7 +3,6 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
-#include <map>
 
 #include "core/interfaces/json_depth.h"
 #include "core/modelfile/readers.h"
@@ -144,12 +143,14 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
   auto read_tensors = [&](const nlohmann::json& ts, ModelFile::Contents* c) -> bool {
     c->names.reserve(ts.size());
     c->tensors.reserve(ts.size());
+    std::vector<int64_t> shape;
+    shape.reserve(4);
     for (auto it = ts.begin(); it != ts.end(); ++it) {
       const auto& r = it.value();
       flyx_tensor_view v{};
       c->names.push_back(it.key());
       v.dtype = dtype_of(r.at("dtype").get<std::string>());
-      std::vector<int64_t> shape;
+      shape.clear();
       for (const auto& d : r.at("shape")) {
         const uint64_t n = count(d, "tensor " + it.key() + ": a dimension");
         if (n > uint64_t(std::numeric_limits<int64_t>::max()))

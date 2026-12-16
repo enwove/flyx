@@ -13,9 +13,7 @@
 // refused by name, never left out: a model without it would decode another model.
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <set>
 #include <string_view>
@@ -46,23 +44,9 @@ std::string shown(const std::string& s) {
   return s.substr(0, n) + "...";
 }
 
-int dtype_of(const std::string& s) {
-  static const std::map<std::string, int> m = {{"BF16", FLYX_DT_BF16}, {"F16", FLYX_DT_F16}, {"F32", FLYX_DT_F32}};
-  auto it = m.find(s);
-  return it == m.end() ? -1 : it->second;
-}
-
-json read_json(const fs::path& p, const std::string& what) {
-  std::ifstream f(p, std::ios::binary | std::ios::ate);
-  const std::streamoff size = f.tellg();
-  if (!f || size < 0) throw std::runtime_error("cannot read " + what);
-  if (uint64_t(size) > kPeftConfigMaxBytes)
-    throw std::runtime_error(what + ": " + std::to_string(size) + " bytes, more than an adapter's config holds (16 MiB)");
-  f.seekg(0);
-  std::string text(size_t(size), '\0');
-  if (size > 0 && !f.read(text.data(), size)) throw std::runtime_error("cannot read " + what);
-  if (!interfaces::json_depth_within(text)) throw std::runtime_error(what + " nested too deeply");
-  return json::parse(text);
+int lora_dtype_of(std::string_view s) {
+  const int dt = safetensors_dtype_of(s);
+  return (dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32) ? dt : -1;
 }
 
 bool given(const json& c, const char* key) {
@@ -249,7 +233,7 @@ bool check_tensor(const std::string& key, const json& r, int64_t rank, Tensor* t
   std::string no;
   if (!parse_name(key, &t->layer, &t->linear, &t->side, &no)) return *why = name + ": " + no, false;
   const std::string dtype = shown(r.at("dtype").get<std::string>());
-  t->dtype = dtype_of(dtype);
+  t->dtype = lora_dtype_of(dtype);
   if (t->dtype < 0) return *why = name + ": dtype " + dtype + " (F32, BF16 or F16)", false;
   t->shape = r.at("shape").get<std::vector<int64_t>>();
   for (int64_t d : t->shape)
@@ -349,11 +333,7 @@ bool peft_header_ok(const std::string& header, int rank, std::string* why, std::
 }
 
 bool is_peft_dir(const std::string& path, const PathAllowFn& allow_path) {
-  const fs::path root = to_path(path);
-  const fs::path cfg = root / kConfig;
-  if (allow_path && (!allow_path(path) || !allow_path(from_path(cfg)))) return false;
-  std::error_code ec;
-  return fs::is_directory(root, ec) && fs::is_regular_file(cfg, ec);
+  return is_config_dir(path, kConfig, allow_path);
 }
 
 bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::MappedFile>>* maps,
@@ -362,58 +342,35 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
   const fs::path weights = root / kWeights;
   const fs::path cfg_path = root / kConfig;
   const fs::path bin_path = root / "adapter_model.bin";
-  if (allow_path && !allow_path(dir))
-    return *err = dir + ": path is not allowed by remote path policy", false;
-  if (allow_path && !allow_path(from_path(weights)))
-    return *err = from_path(weights) + ": path is not allowed by remote path policy", false;
+  if (!require_allowed_path(allow_path, dir, err) ||
+      !require_allowed_path(allow_path, from_path(weights), err))
+    return false;
   std::error_code ec;
   if (!fs::is_regular_file(weights, ec)) {
     if ((!allow_path || allow_path(from_path(bin_path))) && fs::is_regular_file(bin_path, ec))
       return *err = dir + ": adapter_model.bin (a pickle) is not read; save the adapter as safetensors", false;
     return *err = dir + ": no " + kWeights + " beside its " + kConfig, false;
   }
-  if (allow_path && !allow_path(from_path(cfg_path)))
-    return *err = from_path(cfg_path) + ": path is not allowed by remote path policy", false;
+  if (!require_allowed_path(allow_path, from_path(cfg_path), err)) return false;
   try {
-    const json cfg = read_json(cfg_path, kConfig);
+    json cfg;
+    std::string why;
+    if (!read_bounded_json_file(cfg_path, kPeftConfigMaxBytes, kConfig,
+                                "more than an adapter's config holds (16 MiB)", &cfg, &why))
+      return *err = dir + ": " + why, false;
     json lora = lora_config(cfg);
     const int64_t rank = lora["rank"].get<int64_t>();
 
-    auto map = std::make_unique<os::MappedFile>();
-    const std::string file = from_path(weights);
-    if (!map->open(file, err)) return false;
-    const uint8_t* p = map->data();
-    const size_t size = map->size();
-    uint64_t hlen = 0;
-    if (size < 8) return *err = file + ": not a safetensors file", false;
-    std::memcpy(&hlen, p, 8);
-    // Bounded before it is parsed, as the Hub's read of it is (hub::safetensors_header).
-    if (hlen > kSafetensorsHeaderMaxBytes)
-      return *err = file + ": a header of " + std::to_string(hlen) + " bytes, more than a safetensors header holds (16 MiB)",
-             false;
-    if (hlen > size - 8) return *err = file + ": truncated header", false;
-    const std::string_view hdr(reinterpret_cast<const char*>(p + 8), size_t(hlen));
-    if (!interfaces::json_depth_within(hdr)) return *err = file + ": header JSON nested too deeply", false;
-    const json h = json::parse(hdr);
+    SafetensorsFile sf;
+    if (!open_safetensors(from_path(weights), &sf, err)) return false;
     Paired paired;
-    std::string why;
-    if (!pair_tensors(h, rank, &paired, &why)) return *err = dir + ": " + why, false;
-    const size_t data_start = 8 + size_t(hlen), data_size = size - data_start;
+    if (!pair_tensors(sf.header, rank, &paired, &why)) return *err = dir + ": " + why, false;
 
     *out = {};
     for (const auto& [key, t] : paired.tensors) {
-      const auto offsets = h.at(key).at("data_offsets").get<std::vector<uint64_t>>();
       flyx_tensor_view v{};
-      v.dtype = t.dtype;
-      if (offsets.size() != 2 || offsets[0] > offsets[1] || offsets[1] > data_size)
-        return *err = dir + ": " + shown(key) + ": outside the file (truncated download?)", false;
-      uint64_t want = 0;
-      if (!plain_tensor_nbytes(v.dtype, t.shape, &want) || offsets[1] - offsets[0] != want)
-        return *err = dir + ": " + shown(key) + ": byte size does not match shape and dtype", false;
-      v.ndim = int32_t(t.shape.size());
-      for (size_t d = 0; d < t.shape.size(); ++d) v.shape[d] = t.shape[d];
-      v.data = p + data_start + offsets[0];
-      v.nbytes = offsets[1] - offsets[0];
+      if (!fill_safetensors_view(sf, sf.header.at(key), t.dtype, t.shape, &v, &why))
+        return *err = dir + ": " + shown(key) + ": " + why, false;
       const std::string name = "target." + place(t) + (t.side == 'A' ? ".lora_a" : ".lora_b");
       out->index[name] = out->tensors.size();
       out->names.push_back(name);
@@ -427,7 +384,7 @@ bool read_peft_dir(const std::string& dir, std::vector<std::unique_ptr<os::Mappe
     if (cfg.contains("base_model_name_or_path") && cfg["base_model_name_or_path"].is_string())
       source["base_model"] = cfg["base_model_name_or_path"];
     out->header = {{"arch", "lora"}, {"kind", "lora"}, {"lora", lora}, {"source", source}};
-    maps->push_back(std::move(map));
+    maps->push_back(std::move(sf.map));
   } catch (const std::exception& e) {
     *err = dir + ": " + e.what();
     return false;

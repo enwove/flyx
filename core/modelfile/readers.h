@@ -6,9 +6,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "core/modelfile/modelfile.h"
@@ -120,6 +122,35 @@ bool read_gguf(const uint8_t* data, size_t size, const std::string& path, ModelF
 bool read_gguf(std::vector<std::unique_ptr<os::MappedFile>>* maps, const std::string& path,
                ModelFile::Contents* out, std::string* err, bool need_tokenizer = true,
                const PathAllowFn& allow_path = {}, const std::vector<std::string>& shards = {});
+
+// Safetensors dtype name -> flyx_dtype (-1 if unsupported).
+inline int safetensors_dtype_of(std::string_view s) {
+  static constexpr std::pair<std::string_view, int> kTypes[] = {
+      {"BF16", FLYX_DT_BF16}, {"F16", FLYX_DT_F16}, {"F32", FLYX_DT_F32}, {"F64", FLYX_DT_F64},
+      {"I32", FLYX_DT_I32},   {"I64", FLYX_DT_I64}, {"U8", FLYX_DT_U8},   {"F8_E4M3", FLYX_DT_F8E4M3}};
+  for (const auto& [name, dtype] : kTypes)
+    if (s == name) return dtype;
+  return -1;
+}
+
+inline bool require_allowed_path(const PathAllowFn& allow_path, const std::string& path, std::string* err) {
+  if (allow_path && !allow_path(path))
+    return *err = path + ": path is not allowed by remote path policy", false;
+  return true;
+}
+
+// Shared directory/JSON/safetensors helpers for drafter_dir.cpp and peft_dir.cpp.
+struct SafetensorsFile {
+  std::unique_ptr<os::MappedFile> map;
+  nlohmann::json header;
+  size_t data_start = 0, data_size = 0;
+};
+bool is_config_dir(const std::string& path, const char* config_file, const PathAllowFn& allow_path = {});
+bool read_bounded_json_file(const std::filesystem::path& file, uint64_t max_bytes, const std::string& what,
+                            const std::string& limit_desc, nlohmann::json* out, std::string* err);
+bool open_safetensors(const std::string& path, SafetensorsFile* out, std::string* err);
+bool fill_safetensors_view(const SafetensorsFile& sf, const nlohmann::json& entry, int dtype,
+                           const std::vector<int64_t>& shape, flyx_tensor_view* out, std::string* err);
 
 // A drafter as published (drafter_dir.cpp): a directory with its config.json and *.safetensors, read with its
 // original tensor names and configuration, its header's "draft" kind the one its config names (Gemma 4's assistant:
