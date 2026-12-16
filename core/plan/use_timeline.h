@@ -17,31 +17,56 @@ class UseTimeline {
  public:
   static constexpr int kNever = std::numeric_limits<int>::max();
   struct History {
-    std::vector<int> visits;
-    std::vector<int> pulls;  // a weight is charged once per disjoint run
-    bool written = false;
-
+    std::span<const int> visits, pulls;
+    bool written, whole_reads;
     int first_use() const { return visits.empty() ? -1 : visits.front(); }
   };
 
-  explicit UseTimeline(const interfaces::ResourceManifest& m) : by_id_(m.objects.size()), count_(int(m.steps.size())) {
+  // Flat slices avoid a pair of heap allocations per expert. Each object has room for at most
+  // one visit and one new pull per use. Duplicate reads in one step share a visit, but still
+  // take the interval walk (as do partial, sliced and mutable uses).
+  explicit UseTimeline(const interfaces::ResourceManifest& m)
+      : manifest_(&m), by_id_(m.objects.size()), count_(int(m.steps.size())) {
+    for (const auto& step : m.steps) {
+      for (const auto& u : step.uses) {
+        if (u.object < 0 || u.object >= objects()) valid_references_ = false;
+        else ++by_id_[size_t(u.object)].offset;
+      }
+    }
+    size_t size = 0;
+    for (auto& h : by_id_) {
+      const size_t n = h.offset;
+      h.offset = size;
+      size += n;
+    }
+    visits_.resize(size);
+    pulls_.resize(size);
     for (int step = 0; step < count_; ++step) {
       for (const auto& u : m.steps[size_t(step)].uses) {
         if (u.object < 0 || u.object >= objects()) continue;  // walk validates references
         auto& h = by_id_[size_t(u.object)];
+        const int last = h.n ? visits_[h.offset + h.n - 1] : -1;
         h.written |= (uint8_t(u.access) & uint8_t(interfaces::Access::write)) != 0;
-        if (!h.visits.empty() && h.visits.back() == step) continue;
-        if (h.visits.empty() || h.visits.back() + 1 < step) h.pulls.push_back(step);
-        h.visits.push_back(step);
+        h.whole_reads &= last != step && !u.slice && !u.offset && u.bytes &&
+                         u.bytes == m.objects[size_t(u.object)].bytes && u.access == interfaces::Access::read;
+        if (last == step) continue;
+        if (!h.n || last + 1 < step) pulls_[h.offset + h.runs++] = step;
+        visits_[h.offset + h.n++] = step;
       }
     }
   }
 
+  bool indexes(const interfaces::ResourceManifest& m) const { return manifest_ == &m; }
+  bool valid_references() const { return valid_references_; }
   int objects() const { return int(by_id_.size()); }
-  const History& operator[](size_t id) const { return by_id_[id]; }
+  History operator[](size_t id) const {
+    const auto& h = by_id_[id];
+    return {std::span(visits_).subspan(h.offset, h.n), std::span(pulls_).subspan(h.offset, h.runs),
+            h.written, h.whole_reads && h.n != 0};
+  }
   std::span<const int> uses(int id) const {
     if (id < 0 || id >= objects()) return {};
-    return by_id_[size_t(id)].visits;
+    return (*this)[size_t(id)].visits;
   }
   int next_use(int id, int step) const {
     const auto visits = uses(id);
@@ -63,8 +88,16 @@ class UseTimeline {
   }
 
  private:
-  std::vector<History> by_id_;
+  struct Range {
+    size_t offset = 0;
+    int n = 0, runs = 0;
+    bool written = false, whole_reads = true;
+  };
+  const interfaces::ResourceManifest* manifest_;
+  std::vector<Range> by_id_;
+  std::vector<int> visits_, pulls_;
   int count_;
+  bool valid_references_ = true;
 };
 
 }  // namespace flyx::plan

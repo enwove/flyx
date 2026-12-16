@@ -961,6 +961,11 @@ void use_timeline_follows_repeated_and_shared_uses() {
   bad.steps[3].uses.push_back({99, 0, 1});
   bad.steps[3].uses.push_back({-1, 0, 1});
   const plan::UseTimeline tb(bad);
+  check(!tb.valid_references() && t.valid_references(), "index preserves invalid object references for validation");
+  check(!t[size_t(w)].whole_reads && !t[size_t(kv1)].whole_reads && !t[size_t(rows)].whole_reads,
+        "duplicate, mutable and sliced uses retain their exact intervals");
+  check(!plan::walk(bad, plan::floor_plan(bad), {}, &t).valid,
+        "a projected pass cannot hide malformed uses behind the source index");
   auto steps_of = [&](int id) { const auto u = t.uses(id); return std::vector<int>(u.begin(), u.end()); };
   check(m.objects[size_t(kv1)].key != m.objects[size_t(kv2)].key && steps_of(kv2).empty(),
         "two sessions' K/V of one visit are two objects: one session's uses never stand for the other's");
@@ -1004,6 +1009,15 @@ void next_use_predicts_streamed_weight_liveness() {
       wp.hold_between_uses.assign(m.objects.size(), uint8_t(hold));
       const auto r = plan::walk(m, wp);
       check(r.valid, "the liveness walk is valid");
+      const auto reused = plan::walk(m, wp, {}, &t);
+      check(reused.valid && r.held_peak_bytes == reused.held_peak_bytes && r.h2d_total == reused.h2d_total,
+            "cached visits and a new index emit the same transfers and peak");
+      for (size_t i = 0; i < m.steps.size(); ++i) {
+        const bool ends = i == 9 || (!hold && ((i == 0 || i == 5) && ahead < 4));
+        const auto& release = reused.steps[i].release;
+        check(ends ? release.size() == 1 && release.front().object == w : release.empty(),
+              "release after the last consumer only when the next pull does not overlap");
+      }
       bool agree = true;
       for (int p = 0; p < int(m.steps.size()); ++p) {
         const bool on_card = r.steps[size_t(p)].streamed_bytes + r.steps[size_t(p)].prefetch_bytes == 100;

@@ -32,6 +32,7 @@ namespace flyx::plan {
 
 struct PoolLayout;
 struct StreamArenaPlan;
+class UseTimeline;
 
 enum class Keep : uint8_t { resident, streamed, lent, host_read };
 
@@ -211,7 +212,8 @@ struct WalkResult {
   const char* error = nullptr;
 };
 
-WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
+WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {},
+                const UseTimeline* timeline = nullptr);
 
 // True for an object a decode plan keeps in the sequence's unpaged allocation rather than the paged device pool:
 // row_result, feature_tap, and kv_exact / recurrent_state not owned by a visit (drafter K/V, session state).  The one

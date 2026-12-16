@@ -421,7 +421,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<in
       ev.budget_truncated = true;
       return ev;
     }
-    ev.wr = walk(m, cand_wp, base_wopt);
+    ev.wr = walk(m, cand_wp, base_wopt, &meta);
     if (ev.wr.valid && pricer.source_timing) {
       DecodeTransitionContext trans;
       trans.decode_resident_in_other_phase = input.decode_resident_in_other_phase;
@@ -2375,20 +2375,24 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
           // (or when peak_step shifts to a later streamed layer). Trim only the lowest-priority tail of
           // promoted_weights to cover the measured VRAM deficit instead of discarding the entire GPU resident
           // set and falling back to the 0-resident seed.
-          // A weight about to be pulled again buys no room at this peak. Within
-          // each group keep the pricing order so back() drops the lowest gain.
-          if (placed.meas.walked && !placed.meas.device_fits && !placed.wr.steps.empty()) {
-            const int peak = streamed_peak_step(placed.wr);
-            std::stable_partition(promoted_weights.begin(), promoted_weights.end(), [&](int id) {
-              return meta.cyclic_distance(id, peak) <= placed.wp.pull_ahead;
-            });
-          }
           constexpr int kMaxVramTrimIters = 6;
           uint64_t min_trim_bytes = 0;
           for (int iter = 0; iter < kMaxVramTrimIters && !placed.feasible && !placed.budget_truncated &&
                              placed.meas.walked && !placed.meas.device_fits &&
                              placed.meas.device_deficit_bytes > 0 && !promoted_weights.empty();
                ++iter) {
+            // Re-evaluate at the new peak after every trim. Keep imminent and repeated uses;
+            // for equally far visits retain the original gain order. Only tentative promotions
+            // participate; permanent weights, live sessions and mutable state are outside this set.
+            if (!placed.wr.steps.empty()) {
+              const int peak = streamed_peak_step(placed.wr);
+              auto distance = [&](int id) {
+                const int d = meta.cyclic_distance(id, peak);
+                return d <= placed.wp.pull_ahead ? 0 : d;
+              };
+              std::stable_sort(promoted_weights.begin(), promoted_weights.end(),
+                               [&](int a, int b) { return distance(a) < distance(b); });
+            }
             const uint64_t deficit = placed.meas.device_deficit_bytes;
             const uint64_t target = std::max(deficit, min_trim_bytes);
             uint64_t freed = 0;

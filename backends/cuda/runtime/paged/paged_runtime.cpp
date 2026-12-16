@@ -12,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -165,63 +166,81 @@ void PagedRuntime::reclaim_emergency_pinned_memory(size_t target_free_bytes, boo
   (void)cudaGetLastError();
   note_pinned_oom();
   reclaim_transient_pinned_memory(release_stage_ring);
-  // Measure physical reduction from host_pool_ AFTER releasing transient rings/bounces (a just-allocated
-  // stage_ring from the failing publish should not satisfy the emergency weight-demotion target).
-  const size_t pool_after_transient = host_pool_.created_bytes();
-  auto freed_from_pool = [&]() noexcept -> size_t {
-    const size_t now = host_pool_.created_bytes();
-    return pool_after_transient > now ? (pool_after_transient - now) : 0;
-  };
-  if (target_free_bytes == 0 || pool_after_transient == 0) return;
-
-  // Sort pinned weight candidates by host_ptr() so adjacent objects in the same HostSpanPool slab are demoted
-  // together and collapse into whole freed 2 MiB VMM granules.
-  std::vector<int> cands;
-  cands.reserve(table_.size());
-  for (size_t i = 0; i < table_.size(); ++i) {
-    const int tid = int(i);
-    if (has_pending_eviction_for_object(tid)) continue;
-    const auto& rec = table_.get(tid);
-    if (is_host_read_object(tid) && rec.kind != ObjectClass::expert_group) continue;
-    if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
-    if (rec.logical_bytes == 0 || !rec.host_range_valid(0, rec.logical_bytes)) continue;
-    cands.push_back(tid);
+  try {
+    reclaim_pinned_weights(target_free_bytes, nullptr, {}, /*allow_expert_gather=*/true);
+  } catch (...) {
+    (void)cudaGetLastError();  // best effort: the caller retries the allocation
   }
-  std::sort(cands.begin(), cands.end(), [this](int a, int b) {
-    const auto& ra = table_.get(a);
-    const auto& rb = table_.get(b);
-    // Demote expert_group slabs before dense/embed/head weights so large host_read embeddings stay pinned.
-    const int pa_pri = (ra.kind == ObjectClass::expert_group) ? 0 : (ra.kind == ObjectClass::embed_weights ? 2 : 1);
-    const int pb_pri = (rb.kind == ObjectClass::expert_group) ? 0 : (rb.kind == ObjectClass::embed_weights ? 2 : 1);
-    if (pa_pri != pb_pri) return pa_pri < pb_pri;
-    const uint8_t* pa = ra.host_ptr();
-    const uint8_t* pb = rb.host_ptr();
-    if (pa != pb) return pa < pb;
-    return a < b;
+}
+
+// Both phase changes and emergency reclaim run after the old kernels have drained. Use the incoming
+// schedule before commit, and the runtime's copy after commit. Each object's earliest pull wins.
+bool PagedRuntime::reclaim_pinned_weights(size_t target, const TranslatedPlan* incoming,
+                                          const std::vector<int>& protect, bool allow_expert_gather) {
+  const size_t before = host_pool_.created_bytes();
+  if (!target || !before) return false;
+  const auto& lists = incoming ? incoming->lists : lists_;
+  const auto& host_reads = incoming ? incoming->host_read_tids : host_read_tids_;
+  const size_t n = table_.size();
+  std::vector<int> priority(n, 0);
+  for (const auto& sp : resident_holds_) priority[size_t(sp.object)] = 1;
+  if (incoming)
+    for (const auto& sp : incoming->resident) priority[size_t(sp.object)] = 1;
+  auto mark = [&](const auto& pulls, int step) {
+    for (const auto& p : pulls) {
+      if (!p.bytes || p.object < 0 || table_.get(p.object).planned_host_pageable == 1) continue;
+      auto& rank = priority[size_t(p.object)];
+      if (rank < 2) rank = 2 + int(lists.steps.size()) - step;
+    }
+  };
+  mark(lists.pull_before_first, 0);
+  for (size_t i = 0; i < lists.steps.size(); ++i) mark(lists.steps[i].pull_for_next, int(i) + 1);
+  for (int tid : host_reads) {
+    // Only decode's expert gather has a direct pageable substitute for an in-place host read.
+    priority[size_t(tid)] = allow_expert_gather && table_.get(tid).kind == ObjectClass::expert_group
+                                ? 3 + int(lists.steps.size()) : -1;
+  }
+  for (int tid : protect)
+    if (tid >= 0 && size_t(tid) < n) priority[size_t(tid)] = -1;
+
+  std::vector<int> candidates;
+  for (size_t i = 0; i < n; ++i) {
+    const int tid = int(i);
+    if (priority[i] < 0 || has_pending_eviction_for_object(tid)) continue;
+    const auto& rec = table_.get(tid);
+    if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned ||
+        !rec.logical_bytes || rec.is_dirty() || !rec.host_range_valid(0, rec.logical_bytes)) continue;
+    candidates.push_back(tid);
+  }
+  // Equal deadlines stay together by slab, so the physical pool can return complete pages.
+  std::sort(candidates.begin(), candidates.end(), [&](int a, int b) {
+    auto key = [&](int id) {
+      const auto& r = table_.get(id);
+      const int kind = r.kind == ObjectClass::expert_group ? 0 : (r.kind == ObjectClass::embed_weights ? 2 : 1);
+      return std::tuple{priority[size_t(id)], kind, r.host_ptr(), id};
+    };
+    return key(a) < key(b);
   });
-  auto batch_copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
+  auto copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
     std::vector<HostTransferEngine::CopySpan> tmp(count);
     for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
     transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
   };
-  constexpr size_t kWaveBytes = size_t(64) << 20;
+  const size_t goal = before - std::min(before, target);
   size_t cursor = 0;
-  while (cursor < cands.size() && freed_from_pool() < target_free_bytes) {
+  while (cursor < candidates.size() && host_pool_.created_bytes() > goal) {
+    const int rank = priority[size_t(candidates[cursor])];
     std::vector<int> wave;
-    size_t wave_bytes = 0;
-    while (cursor < cands.size() && (wave.empty() || wave_bytes < kWaveBytes)) {
-      const int tid = cands[cursor++];
+    size_t bytes = 0;
+    while (cursor < candidates.size() && priority[size_t(candidates[cursor])] == rank && bytes < (size_t(64) << 20)) {
+      const int tid = candidates[cursor++];
       wave.push_back(tid);
-      wave_bytes += table_.get(tid).logical_bytes;
+      bytes += table_.get(tid).logical_bytes;
     }
-    try {
-      table_.retier_host_backing_batch(wave, HostTier::pageable, nullptr, batch_copy);
-    } catch (...) {
-      (void)cudaGetLastError();
-      break;
-    }
-    trim_host_pool_reclaiming(0);
+    table_.retier_host_backing_batch(wave, HostTier::pageable, &load_vmm_stats_, copy);
+    trim_host_pool_reclaiming(0, &load_vmm_stats_);
   }
+  return host_pool_.created_bytes() < before;
 }
 
 size_t PagedRuntime::other_session_device_bytes(uint64_t id) const {
