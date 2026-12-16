@@ -2457,6 +2457,18 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       const double create_ms = vmm_after.create_ms - vmm_before.create_ms;
       const double release_ms = vmm_after.release_ms - vmm_before.release_ms;
       const auto& ld = m->paged->last_load_diag();
+      const auto dev = m->paged->device_pool().usage();
+      const auto pin = m->paged->host_pool().usage();
+      std::fprintf(stderr,
+                   "flyx-cuda: publish bytes device=%d epoch=%llu session=%llu phase=%u walk=%llu budget=%llu limit=%zu "
+                   "required_arena=%zu outside=%zu mapped=%zu lent=%zu idle=%zu pinned_lent=%zu pinned_idle=%zu "
+                   "transfer=%zu stage=%zu evicting=%llu\n",
+                   m->paged->device_pool().device(), (unsigned long long)m->paged->backing_epoch(),
+                   (unsigned long long)plan->session_id, phase,
+                   (unsigned long long)plan->held_peak_bytes, (unsigned long long)plan->device_budget_bytes,
+                   ld.device_limit, ld.required_arena, ld.outside_arena, m->paged->stream_arena_mapped_bytes(),
+                   dev.lent, dev.idle, pin.lent, pin.idle, m->paged->transfer_engine().total_accounted_pinned_bytes(),
+                   m->paged->executor().stage_ring_bytes(), (unsigned long long)ld.async_evict_bytes);
       std::fprintf(stderr,
                    "flyx-cuda: paged publish (phase=%u): total=%.2f ms (drain=%.2f load=%.2f "
                    "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f rel=%.2f | "

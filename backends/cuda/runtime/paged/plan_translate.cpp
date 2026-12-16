@@ -743,6 +743,9 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     if (has_unarena_step_pieces && plan.peak_bytes > min_pool_need) {
       peak_non_arena_dev = std::max(peak_non_arena_dev, size_t(plan.peak_bytes) - min_pool_need);
     }
+    tp.device_limit = eff_dev_cap;
+    tp.required_arena = min_pool_need;
+    tp.outside_arena = peak_non_arena_dev;
     tp.arena_mapped_target = desired_pool_need;
     if (eff_dev_cap < std::numeric_limits<size_t>::max() &&
         peak_non_arena_dev + tp.arena_mapped_target > eff_dev_cap) {

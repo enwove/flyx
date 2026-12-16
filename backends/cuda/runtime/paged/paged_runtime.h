@@ -175,6 +175,7 @@ class PagedRuntime {
   size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
   size_t stream_arena_live_bytes() const { return table_.stream_arena_live_bytes(); }
   struct LoadDiag {
+    size_t device_limit = 0, required_arena = 0, outside_arena = 0;
     double layout_ms = 0.0;
     double retire_d2h_ms = 0.0;
     double reloc_d2h_ms = 0.0;

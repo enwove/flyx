@@ -4264,11 +4264,17 @@ namespace {
 
 // The session arena bypasses DevicePool. Return idle granules against the
 // same floor as device_pieces before asking the driver for that arena.
-void reclaim_idle_for_arena(flyx_bmodel* m, size_t arena_bytes) {
+void reclaim_idle_for_arena(flyx_bmodel* m, size_t arena_bytes, uint64_t session) {
   const size_t gran = vmm_supported() ? vmm_granularity() : 0;
   const size_t need = gran ? vmm::round_up(arena_bytes, gran) : arena_bytes;
   paged::PagePool& pool = m->paged->device_pool();
-  (void)reclaim_idle_for(pool, need, [] { return device_spare(pieces_floor()); });
+  const size_t returned = reclaim_idle_for(pool, need, [] { return device_spare(pieces_floor()); });
+  if (m->verbose) {
+    const auto usage = pool.usage();
+    std::fprintf(stderr, "flyx-cuda: session bytes device=%d epoch=%llu session=%llu arena=%zu returned=%zu "
+                         "lent=%zu idle=%zu\n", pool.device(), (unsigned long long)m->paged->backing_epoch(),
+                 (unsigned long long)session, need, returned, usage.lent, usage.idle);
+  }
 }
 
 }  // namespace
@@ -4321,7 +4327,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     if (s->arena_dev_bytes > 0) {
       // In pieces where the driver maps memory (Windows places them as allocations that small: kPiecesFloor); a
       // sequence only captured, never run, over one piece; else one allocation.
-      if (!s->capture_only && m->paged) reclaim_idle_for_arena(m, s->arena_dev_bytes);
+      if (!s->capture_only && m->paged) reclaim_idle_for_arena(m, s->arena_dev_bytes, s->session_id);
       void* p = s->capture_only ? device_alias(s->arena_dev_bytes, &s->arena_pieces)
                                 : device_pieces(s->arena_dev_bytes, &s->arena_pieces);
       if (!p) {

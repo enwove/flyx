@@ -88,6 +88,15 @@ class PagePool {
   bool is_host() const { return host_; }
   int device() const { return device_; }
   size_t granule() const { return granule_; }
+  // A loan remains charged while any stream is still using it.
+  struct Usage {
+    size_t lent, idle;
+    size_t created() const { return lent + idle; }
+  };
+  Usage usage() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return {lent_bytes_, free_bytes_};
+  }
   size_t created_bytes() const;
   size_t lent_bytes() const;
   size_t free_bytes() const;

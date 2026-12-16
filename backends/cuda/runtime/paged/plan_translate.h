@@ -66,6 +66,7 @@ struct TranslatedPlan {
   size_t needed_arena_bytes = 0;
   size_t prev_arena_mapped = 0;
   size_t arena_mapped_target = 0;
+  size_t device_limit = 0, required_arena = 0, outside_arena = 0;
   size_t peak_dev_bytes = 0;
   size_t sim_host_peak = 0;
   size_t sim_stage_ring_bytes = 0;

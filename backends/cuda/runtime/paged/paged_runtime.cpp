@@ -978,6 +978,9 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
     TranslatedPlan tp = translate_plan(*this, *plan, phase0_pool_ceiling);
     PhaseSwitch sw(*this, *plan, tp, preserve_resident_kv, live_pinned_ceiling);
     sw.execute();
+    last_load_diag_.device_limit = tp.device_limit;
+    last_load_diag_.required_arena = tp.required_arena;
+    last_load_diag_.outside_arena = tp.outside_arena;
   } catch (...) {
     // A failed switch has no next pass to consume the warm pages. After
     // rollback only idle granules can leave the pool. Preserve the first error.
