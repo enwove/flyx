@@ -1332,12 +1332,10 @@ flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)
 add_test(NAME seq_geometry COMMAND seq_geometry_test)
 flyx_add_unit_test(fixed_objects_test core/interfaces/fixed_objects_test.cpp)
 add_test(NAME fixed_objects COMMAND fixed_objects_test)
-# Adapters: the carve's one size (core/interfaces/adapter_sizing.h) and the layers an opening pins for them.
+# Adapters: the carve's one size (core/interfaces/adapter_sizing.h).
 flyx_add_unit_test(adapter_sizing_test core/interfaces/adapter_sizing_test.cpp)
 add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
-flyx_add_unit_test(load_layer_groups_test core/exec/load_layer_groups_test.cpp)
-add_test(NAME load_layer_groups COMMAND load_layer_groups_test)
-set_property(TEST adapter_sizing load_layer_groups APPEND PROPERTY LABELS unit quick)
+set_property(TEST adapter_sizing APPEND PROPERTY LABELS unit quick)
 set_property(TEST seq_geometry APPEND PROPERTY LABELS unit quick)
 
 # The committed sessions' budget: N = max(1, --sessions), B1 (OWNER's dry build) then Bn (OFF's), sessions made never

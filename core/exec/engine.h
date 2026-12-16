@@ -230,9 +230,9 @@ std::string unified_open_backend_options(const std::string& options, bool cuda_b
                                          bool allow_publish = false);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
-// stay loaded while *api is used.  *path (where given): the library's file ("" for a backend built in).
+// stay loaded while *api is used.
 bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, const flyx_backend_api** api,
-                  flyx_device_info* info, std::string* err, std::string* path = nullptr);
+                  flyx_device_info* info, std::string* err);
 // The device a model would run on, before one is named (flyx serve: which files fit).  The library stays loaded for
 // the process: an engine opening it later shares it.
 bool probe_device(const EngineOptions& o, std::string* backend, flyx_device_info* info, std::string* err);
@@ -806,10 +806,6 @@ class Engine {
   mutable std::atomic<int> generations_{0};         // generations(), generation_epoch()
   mutable std::atomic<uint64_t> generation_epoch_{0};
   int round_ms_at_ = 0, round_ms_again_at_ = 0;
-  uint64_t files_id_ = 0;  // the model's files by name, size and time (request plans' disk cache keys)
-  // The backend library's file by path, size and time (a backend linked into the core: "built in" and the core's), and
-  // the core's own file (the executable, or the library a binding loaded).
-  std::string backend_build_, core_build_;
   void clear_model_placement() {
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;

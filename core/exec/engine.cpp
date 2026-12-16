@@ -32,7 +32,6 @@
 #include "core/exec/hardware_probe_registry.h"
 #include "core/exec/unified_session_capacity.h"
 #include "core/plan/load_placement.h"
-#include "core/exec/load_layer_groups.h"
 #include "core/exec/load_manifests.h"
 #include "core/exec/plans.h"
 #include "core/interfaces/atomic_file.h"
@@ -321,8 +320,7 @@ flyx_backend_entry_fn find_builtin_backend(const std::string& name) {
 }  // namespace
 
 bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib, const flyx_backend_api** out_api,
-                  flyx_device_info* out_info, std::string* err, std::string* out_path) {
-  if (out_path) out_path->clear();
+                  flyx_device_info* out_info, std::string* err) {
   std::string dir = opt.backend_dir.empty() ? os::executable_dir() : opt.backend_dir;
   // The backend asked for; else the build's own: cuda where it ships one, cpu_ref (the float64 reference) where it
   // has none.  A cuda backend that is there but cannot run on this machine (no GPU, a GPU before sm_80, a driver too
@@ -387,7 +385,6 @@ bool open_backend(const EngineOptions& opt, std::unique_ptr<os::DynLib>* out_lib
       *out_lib = std::move(lib);
       *out_api = api;
       *out_info = info;
-      if (out_path) *out_path = path;
       return true;
     }
     tried += failures.empty() ? "\n  " + file + " not found in backend paths relative to " + dir : failures;
@@ -428,22 +425,7 @@ void register_builtin_backend(const char* name, flyx_backend_entry_fn entry) {
 
 bool Engine::load_backend(std::string* err) {
   flyx_device_info info{};
-  std::string path;
-  if (!open_backend(opt_, &lib_, &api_, &info, err, &path)) return false;  // lib_ stays loaded for the engine's lifetime
-  // The build a measured figure was taken with (the measuring caches' keys): the library's file by path, size and
-  // modification time, as files_id_ names the model's files.  A backend linked into the core (the standalone
-  // executable) is the core's own file: one build of it is not the next.
-  auto file_build = [](const std::string& file) {
-    if (file.empty()) return std::string("?");
-    std::error_code ec;
-    const auto at = os::to_path(file);
-    const auto size = std::filesystem::file_size(at, ec);
-    const auto time = ec ? std::filesystem::file_time_type{} : std::filesystem::last_write_time(at, ec);
-    return file + " " + (ec ? std::string("?") : std::to_string(size) + " " +
-                                                 std::to_string(time.time_since_epoch().count()));
-  };
-  core_build_ = file_build(os::own_module_path());
-  backend_build_ = path.empty() ? "built in " + core_build_ : file_build(path);
+  if (!open_backend(opt_, &lib_, &api_, &info, err)) return false;  // lib_ stays loaded for the engine's lifetime
   if (opt_.verbose) log::info("flyx: backend %s on %s", api_->name, info.name);
   backend_name_ = api_->name;
   device_ = info;
@@ -951,26 +933,6 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     return false;
   if (opt_.vision && !opt_.mmproj_file.empty())
     if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
-  {  // The files' identity for the backend's records of measurements: names, sizes and times, no weight read.  Every
-     // file mapped (a split GGUF's shards, a drafter directory's) and the paths given (a directory's config.json).
-    std::vector<std::string> files = file_.mapped_paths();
-    files.push_back(path);
-    files.insert(files.end(), opt_.drafter_files.begin(), opt_.drafter_files.end());
-    if (!opt_.lora_file.empty()) files.push_back(opt_.lora_file);
-    for (size_t i = 0, n = files.size(); i < n; ++i)
-      if (std::error_code ec; std::filesystem::is_directory(os::to_path(files[i]), ec))
-        files.push_back(files[i] + "/config.json");
-    std::string id;
-    for (const std::string& f : files) {
-      std::error_code ec;
-      const auto size = std::filesystem::file_size(os::to_path(f), ec);
-      const auto time = std::filesystem::last_write_time(os::to_path(f), ec);
-      id += f + "|" + std::to_string(ec ? 0 : uint64_t(size)) + "|" +
-            std::to_string(ec ? 0 : int64_t(time.time_since_epoch().count())) + ";";
-    }
-    files_id_ = 1469598103934665603ull;  // FNV-1a
-    for (const char c : id) files_id_ = (files_id_ ^ uint8_t(c)) * 1099511628211ull;
-  }
   const auto* ple = interfaces::ple_table(file_);
   ReadAhead ahead;
   if (!ple) ahead.start(file_);

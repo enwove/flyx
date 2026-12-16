@@ -37,7 +37,6 @@ enum class Drafter { kNone, kMtp, kDFlash2, kDv, kDSpark, kDSpine, kDFlash, kEag
 const char* drafter_name(Drafter d);   // --drafter's word for it ("none" for kNone)
 const char* drafter_title(Drafter d);  // its name in messages ("DFlash2", "DSpark")
 Drafter drafter_named(std::string_view name);  // kNone when no drafter is called so
-bool is_block_drafter(Drafter d);        // a parallel block drafter (models/drafters/registry.h builds it)
 // A drafter of the target's taps the registry's one slot holds (models/drafters/registry.h): a block drafter or
 // EAGLE-4.
 bool is_tapped_drafter(Drafter d);

@@ -102,7 +102,6 @@ Drafter drafter_named(std::string_view name) {
   return interfaces::parse_drafter_mode(name, &m) ? drafter_of(m) : Drafter::kNone;
 }
 
-bool is_block_drafter(Drafter d) { return drafter_traits(d).block; }
 bool is_tapped_drafter(Drafter d) { return drafter_traits(d).block || drafter_traits(d).tapped; }
 bool drafts_trees_by_default(Drafter d, bool recurrent) {
   const DrafterTraits& t = drafter_traits(d);
