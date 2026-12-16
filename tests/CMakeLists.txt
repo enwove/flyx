@@ -607,7 +607,7 @@ flyx_add_py_test(model_timestamps ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/m
                  FIXTURES assets)
 
 add_test(NAME chat COMMAND chat_test ${ASSETS}/tiny.flyx ${ASSETS}/chat_cases.json
-                                     ${CMAKE_SOURCE_DIR}/tests/core/render/templates)
+                                     ${CMAKE_SOURCE_DIR}/tests/core/render/templates ${ASSETS}/gemma4_tok.gguf)
 # The tokenizer's BPE against the rule a pass per merge, and the .flyx reader on wrong files: on files the tests
 # write themselves (no model, no Python).
 add_test(NAME bpe_merges COMMAND merge_test ${CMAKE_BINARY_DIR})
@@ -942,6 +942,8 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      session_host_budget generation_edges elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
+# chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf).
+set_property(TEST chat APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
 # Its section 14 packs a file from the GGUF assets.
 set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 
