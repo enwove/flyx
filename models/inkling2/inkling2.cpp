@@ -34,10 +34,6 @@ namespace {
 
 using nlohmann::json;
 
-struct DefaultRow {
-  uint64_t router;
-  uint16_t scores[128];
-};
 #include "models/inkling2/default_expert_scores.inc"
 
 const uint16_t* lookup_expert_prior(const flyx_tensor_view* router, const flyx_tensor_view* bias, size_t experts) {
@@ -930,7 +926,8 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::s
 }
 
 std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts) {
-  return common::lookup_default_scores(kDefaultRows, router, experts);
+  static common::PackedPriorCache cache;
+  return common::lookup_default_scores(kDefaultRows, 128, &cache, router, experts);
 }
 
 }  // namespace flyx::models::inkling2

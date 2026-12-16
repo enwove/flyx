@@ -96,6 +96,45 @@ class BenchInputs(unittest.TestCase):
             divisor = len(list(generate.corpus())) if preset == "qwen4-35b" else 1
             self.assertEqual(export.call_args.args[-1], divisor)
 
+    def test_profile_export_packed_roundtrip(self):
+        import base64
+        import re
+        import struct
+
+        scores = [0, 1, 127, 128, 254, 255, 16383, 16384, 65535, 42, 300, 12099]
+        router = 0x0123456789abcdef
+        fingerprint = 0xfeedfacecafebeef
+        body = bytearray(struct.pack("<8sIIQ", b"FLYXEXP1", 2, 1, fingerprint))
+        body += struct.pack("<iiII", 7, 9, len(scores), 0)
+        body += struct.pack(f"<{len(scores)}Q", *scores)
+        checksum = 14695981039346656037
+        for word, in struct.iter_unpack("<Q", body):
+            checksum = ((checksum ^ word) * 1099511628211) % (1 << 64)
+        body += struct.pack("<Q", checksum)
+
+        with tempfile.TemporaryDirectory() as work:
+            prof = Path(work) / f"v2-{fingerprint:016x}.bin"
+            prof.write_bytes(bytes(body))
+            out = Path(work) / "scores.inc"
+            generate.export(prof, f"flyx-cuda: expert router 7 9 {router:016x}\n", out, 1, len(scores))
+            txt = out.read_text(encoding="utf-8")
+            m = re.search(r'\{0x([0-9a-f]+)ull, "([^"]+)"\}', txt)
+            self.assertIsNotNone(m)
+            self.assertEqual(int(m.group(1), 16), router)
+            raw = base64.b64decode(m.group(2))
+            decoded, pos = [], 0
+            while pos < len(raw):
+                val, shift = 0, 0
+                while True:
+                    b = raw[pos]
+                    pos += 1
+                    val |= (b & 0x7F) << shift
+                    if not (b & 0x80):
+                        break
+                    shift += 7
+                decoded.append(val)
+            self.assertEqual(decoded, scores)
+
 
 if __name__ == "__main__":
     unittest.main()

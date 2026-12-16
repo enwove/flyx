@@ -27,18 +27,10 @@ namespace {
 // router fingerprint and its experts' decode route counts on flyx's own corpus (Qwen4-35B-A3B's per corpus prompt, so
 // that the machine's own routes outweigh it from the first request).
 namespace flash_next {  // Qwen3.8-Flash-Next: 48 layers x 512 experts
-struct DefaultRow {
-  uint64_t router;
-  uint16_t scores[512];
-};
 #include "models/qwen4exp/default_expert_scores.inc"
 }  // namespace flash_next
 
 namespace qwen4_35b {  // Qwen4-35B-A3B: 40 layers and the file's MTP layer x 256 experts
-struct DefaultRow {
-  uint64_t router;
-  uint16_t scores[256];
-};
 #include "models/qwen4exp/default_expert_scores_35b_a3b.inc"
 }  // namespace qwen4_35b
 
@@ -944,8 +936,10 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& options, 
 }
 
 std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts) {
-  const auto scores = common::lookup_default_scores(flash_next::kDefaultRows, router, experts);
-  return scores.empty() ? common::lookup_default_scores(qwen4_35b::kDefaultRows, router, experts) : scores;
+  static common::PackedPriorCache flash_cache, qwen4_35b_cache;
+  const auto scores = common::lookup_default_scores(flash_next::kDefaultRows, 512, &flash_cache, router, experts);
+  return scores.empty() ? common::lookup_default_scores(qwen4_35b::kDefaultRows, 256, &qwen4_35b_cache, router, experts)
+                        : scores;
 }
 
 }  // namespace flyx::models::qwen4exp
