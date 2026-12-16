@@ -47,28 +47,33 @@ uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t o
 // release that many backed bytes before any of its releases is room, as each released byte adds one to free memory.
 int64_t signed_device_room(uint64_t free, uint64_t reserve);
 
-// Steady-state headroom kept beside the pending sessions, as a gap over what the reserve already keeps. The dynamic
-// part (512 MiB for a decode shape, 256 MiB for a prefill shape) covers the allocations between a budget and the next
-// session/graph allocation (gather scratch, CUDA graphs, retained prefill mappings, a session's arena), which the
-// reserve's source (--vram-reserve or automatic) does not change and which happen on every platform: a headless
-// Linux GPU without it let the load's decode walk fill its budget exactly, and the tail session-room check then
-// refused the load. On paged/WDDM GPU memory cudaMalloc also enforces a 768 MiB floor on every allocation while the
-// reported reserve floor can be the 256 MiB VMM pieces floor, so only what `kept_reserve` lacks of that floor is added
-// there. Saturates, never wraps. The reserve itself stays the larger of --vram-reserve and the device floor
-// (effective_device_reserve): this pad is priced beside the sessions, never inside that bound.
-uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool decode_shape);
+// Whether the device's memory is Windows' WDDM: under WSL2 (gpu_paged: os::gpu_memory_paged) or natively, where the
+// backend reports a live allocator floor (flyx_memory_info::reserve_floor, the probe's flyx_device_info one) and
+// gpu_paged is false.  Both page an allocation past the floor to host memory instead of refusing it, so every session
+// budget below keeps the same floor on both; a Linux GPU has neither (no live floor, not paged).  `live_floor` is the
+// larger of the live and the probe's floor, as the reserve takes them.
+bool wddm_device_memory(bool gpu_paged, uint64_t live_floor);
 
-// Minimum device VRAM kept free by session-room accounting (and the session ledger budget) so unbudgeted extra
-// sessions cannot consume the WDDM allocation floor reserved by steady_headroom_pad(). On paged/WDDM GPU memory,
-// steady_headroom_pad() always adds floor_gap = max(0, kWddmMallocFloor - kept_reserve) beside the committed
-// sessions; keeping at least kWddmMallocFloor here matches that pad without shrinking single-session --ctx max,
-// while preventing additional sessions from pushing live free VRAM below WDDM's silent sysmem-fallback cliff.
-// On non-paged GPUs (e.g., Linux), returns kept_reserve unchanged.
-uint64_t session_room_device_reserve(uint64_t kept_reserve, bool gpu_paged);
+// The device bytes session-room accounting (the load's tail check and the session ledger budget) keeps free: on WDDM
+// memory at least the 768 MiB single-allocation floor (cudaMalloc's under WSL2, device_room's kPagedFloor natively),
+// so sessions nobody budgeted cannot take the floor steady_headroom_pad keeps; elsewhere the kept reserve unchanged.
+// One bound, never a sum: an explicit --vram-reserve or a live (DXGI) floor above 768 MiB is kept as it is.
+uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm);
+
+// Steady-state headroom kept beside the pending sessions, as a gap over what the reserve already keeps: what
+// session_room_device_reserve adds to `kept_reserve` (the WDDM floor gap), plus a dynamic part (512 MiB for a decode
+// shape, 256 MiB for a prefill shape) for the allocations between a budget and the next session/graph allocation
+// (gather scratch, CUDA graphs, retained prefill mappings, a session's arena), which no reserve source removes and
+// which happen on every platform: a headless Linux GPU without it let the load's decode walk fill its budget exactly,
+// and the tail session-room check then refused the load.  Invariant (session_room_test): kept_reserve + pad ==
+// session_room_device_reserve(kept_reserve, wddm) + dynamic, so the steady plan always keeps what the session room
+// keeps, on native Windows and WSL alike.  Saturates, never wraps.
+uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool decode_shape);
 
 // Additional device room for a new prefill plan, after releasing the previous temporary workspace.
-// A plan already live in device memory needs no reservation, including the remapping pad.
-uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool gpu_paged, bool has_live_floor);
+// A plan already live in device memory needs no reservation, including the remapping pad (WDDM memory only:
+// wddm_device_memory).
+uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool wddm);
 
 // The device bytes one session leases (Engine::reserve_session): once the unified resource manifest is published, a
 // sequence whose K/V lives in PagedRuntime's pool takes only what it allocates outside that pool (unpaged_device,

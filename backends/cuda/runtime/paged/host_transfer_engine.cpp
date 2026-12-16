@@ -347,6 +347,29 @@ void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host
   }
   std::lock_guard<std::mutex> lk(wc_ring_mu_);
   ensure_wc_ring_locked();
+  copy_pageable_h2d_locked(dev_dst, host_src, bytes, stream, parallel, before_chunk, max_stripes);
+}
+
+bool HostTransferEngine::try_copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes,
+                                               cudaStream_t stream) {
+  if (bytes == 0) return true;
+  if (!dev_dst || !host_src) {
+    throw std::logic_error("HostTransferEngine::try_copy_pageable_h2d: null device or host pointer");
+  }
+  std::unique_lock<std::mutex> lk(wc_ring_mu_, std::try_to_lock);
+  if (!lk.owns_lock()) return false;
+  try {
+    ensure_wc_ring_locked();
+  } catch (const OutOfHostMemory&) {
+    return false;  // slots already allocated stay accounted and serve the next copy
+  }
+  copy_pageable_h2d_locked(dev_dst, host_src, bytes, stream, /*parallel=*/true, {}, 0);
+  return true;
+}
+
+void HostTransferEngine::copy_pageable_h2d_locked(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes,
+                                                  cudaStream_t stream, bool parallel,
+                                                  const std::function<bool()>& before_chunk, size_t max_stripes) {
   size_t off = 0;
   while (off < bytes) {
     if (before_chunk && !before_chunk()) return;
@@ -373,7 +396,13 @@ void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host
       if (use_write_combined_) wc_store_fence();
     }
     CK(cudaMemcpyAsync(dev_dst + off, wc_buf_[slot], chunk, cudaMemcpyHostToDevice, stream));
-    CK(cudaEventRecord(wc_done_[slot], stream));
+    try {
+      CK(cudaEventRecord(wc_done_[slot], stream));
+    } catch (...) {
+      // The copy was submitted but there is no event guarding this slot.
+      (void)cudaStreamSynchronize(stream);
+      throw;
+    }
     wc_pending_[slot] = true;
     wc_next_slot_ = (slot + 1) % kWcRingSlots;
     off += chunk;
@@ -382,13 +411,17 @@ void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host
 
 void HostTransferEngine::clear_wc_ring_pending() noexcept {
   std::lock_guard<std::mutex> lk(wc_ring_mu_);
-  for (int s = 0; s < kWcRingSlots; ++s) wc_pending_[s] = false;
+  for (int s = 0; s < kWcRingSlots; ++s) {
+    // cudaErrorNotReady is not sticky; any real error surfaces on the next copy's event synchronize.
+    if (wc_pending_[s] && cudaEventQuery(wc_done_[s]) == cudaSuccess) wc_pending_[s] = false;
+  }
 }
 
 void HostTransferEngine::release_wc_ring() noexcept {
   std::lock_guard<std::mutex> lk(wc_ring_mu_);
   for (int s = 0; s < kWcRingSlots; ++s) {
     if (wc_done_[s]) {
+      if (wc_pending_[s]) (void)cudaEventSynchronize(wc_done_[s]);
       (void)cudaEventDestroy(wc_done_[s]);
       wc_done_[s] = nullptr;
     }
@@ -404,94 +437,6 @@ void HostTransferEngine::release_wc_ring() noexcept {
     wc_ring_alloc_bytes_ = 0;
     account_pinned(-int64_t(freed));
   }
-}
-
-uint8_t* HostTransferEngine::acquire_h2d_wc_bounce(size_t want_bytes, size_t* out_bytes, size_t gran,
-                                                   bool can_borrow_stage_buf,
-                                                   const std::function<void()>& on_oom_trim) {
-  if (out_bytes) *out_bytes = 0;
-  const size_t g = std::max<size_t>(gran, 4096);
-  const size_t target = std::max(g, vmm::round_up(want_bytes, g));
-  // H2D-only caller: safe to borrow idle WC pass_stage_buf_ with zero extra pinned RAM.
-  if (can_borrow_stage_buf && pass_stage_buf_ && pass_stage_bytes_ >= g) {
-    if (out_bytes) *out_bytes = std::min(pass_stage_bytes_, target);
-    return pass_stage_buf_;
-  }
-  if (!h2d_wc_bounce_ || h2d_wc_bounce_bytes_ < target) {
-    if (h2d_wc_bounce_) {
-      const size_t old = h2d_wc_bounce_bytes_;
-      (void)cudaFreeHost(h2d_wc_bounce_);
-      h2d_wc_bounce_ = nullptr;
-      h2d_wc_bounce_bytes_ = 0;
-      account_pinned(-int64_t(old));
-    }
-    if (on_oom_trim) on_oom_trim();
-    size_t try_bytes = target;
-    const unsigned int flags = wc_alloc_flags();
-    cudaError_t err = cudaErrorMemoryAllocation;
-    while (try_bytes >= g) {
-      err = cudaHostAlloc(reinterpret_cast<void**>(&h2d_wc_bounce_), try_bytes, flags);
-      if (err == cudaErrorMemoryAllocation && flags != cudaHostAllocDefault) {
-        (void)cudaGetLastError();
-        h2d_wc_bounce_ = nullptr;
-        err = cudaHostAlloc(reinterpret_cast<void**>(&h2d_wc_bounce_), try_bytes, cudaHostAllocDefault);
-      }
-      if (err == cudaSuccess) {
-        h2d_wc_bounce_bytes_ = try_bytes;
-        account_pinned(int64_t(try_bytes));
-        break;
-      }
-      (void)cudaGetLastError();
-      h2d_wc_bounce_ = nullptr;
-      if (try_bytes == g) break;
-      try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));
-    }
-    CK(err);
-  }
-  if (out_bytes) *out_bytes = h2d_wc_bounce_bytes_;
-  return h2d_wc_bounce_;
-}
-
-uint8_t* HostTransferEngine::acquire_d2h_cached_bounce(size_t want_bytes, size_t* out_bytes, size_t gran,
-                                                       const std::function<void()>& on_oom_trim) {
-  if (out_bytes) *out_bytes = 0;
-  const size_t g = std::max<size_t>(gran, 4096);
-  const size_t target = std::max(g, vmm::round_up(want_bytes, g));
-  // NEVER borrow WC pass_stage_buf_ for D2H: CPU reads from WC memory drop to ~0.1-0.5 GB/s!
-  if (!d2h_cached_bounce_ || d2h_cached_bounce_bytes_ < target) {
-    if (d2h_cached_bounce_) {
-      const size_t old = d2h_cached_bounce_bytes_;
-      (void)cudaFreeHost(d2h_cached_bounce_);
-      d2h_cached_bounce_ = nullptr;
-      d2h_cached_bounce_bytes_ = 0;
-      account_pinned(-int64_t(old));
-    }
-    size_t try_bytes = target;
-    cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), try_bytes, cudaHostAllocDefault);
-    if (err == cudaSuccess) {
-      d2h_cached_bounce_bytes_ = try_bytes;
-      account_pinned(int64_t(try_bytes));
-    } else {
-      (void)cudaGetLastError();
-      d2h_cached_bounce_ = nullptr;
-      if (on_oom_trim) on_oom_trim();
-      while (try_bytes >= g) {
-        err = cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), try_bytes, cudaHostAllocDefault);
-        if (err == cudaSuccess) {
-          d2h_cached_bounce_bytes_ = try_bytes;
-          account_pinned(int64_t(try_bytes));
-          break;
-        }
-        (void)cudaGetLastError();
-        d2h_cached_bounce_ = nullptr;
-        if (try_bytes == g) break;
-        try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));
-      }
-      CK(err);
-    }
-  }
-  if (out_bytes) *out_bytes = d2h_cached_bounce_bytes_;
-  return d2h_cached_bounce_;
 }
 
 uint8_t* HostTransferEngine::ensure_wb_bounce_slot(size_t slot, size_t need_bytes) {
@@ -533,21 +478,45 @@ void HostTransferEngine::release_wb_bounce() noexcept {
   if (total_freed > 0) account_pinned(-int64_t(total_freed));
 }
 
+HostTransferEngine::StagingLease HostTransferEngine::lease_staging(size_t want_bytes) {
+  std::unique_lock<std::mutex> lk(staging_mu_);
+  const size_t target = std::clamp(vmm::round_up(std::max<size_t>(want_bytes, 1), 4096), kStagingMinBytes,
+                                   kStagingMaxBytes);
+  if (staging_bytes_.load(std::memory_order_relaxed) < target) {
+    // Free first so a grow never holds both blocks pinned; on failure halve down to kStagingMinBytes.
+    if (staging_buf_) {
+      const size_t old = staging_bytes_.exchange(0, std::memory_order_relaxed);
+      (void)cudaFreeHost(staging_buf_);
+      staging_buf_ = nullptr;
+      account_pinned(-int64_t(old));
+    }
+    for (size_t try_bytes = target;;) {
+      uint8_t* ptr = nullptr;
+      // Cached (never write-combined): the CPU reads staged D2H bytes back out of this buffer.
+      const cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), try_bytes, cudaHostAllocDefault);
+      if (err == cudaSuccess) {
+        staging_buf_ = ptr;
+        staging_bytes_.store(try_bytes, std::memory_order_relaxed);
+        account_pinned(int64_t(try_bytes));
+        break;
+      }
+      (void)cudaGetLastError();
+      if (err != cudaErrorMemoryAllocation) CK(err);
+      if (try_bytes <= kStagingMinBytes) break;
+      try_bytes = std::max(kStagingMinBytes, vmm::round_up(try_bytes / 2u, 4096));
+    }
+  }
+  if (!staging_buf_) return {};
+  return StagingLease(std::move(lk), staging_buf_, staging_bytes_.load(std::memory_order_relaxed));
+}
+
 void HostTransferEngine::release_transient_bounces() noexcept {
-  if (h2d_wc_bounce_) {
-    const size_t freed = h2d_wc_bounce_bytes_;
-    (void)cudaFreeHost(h2d_wc_bounce_);
-    h2d_wc_bounce_ = nullptr;
-    h2d_wc_bounce_bytes_ = 0;
-    account_pinned(-int64_t(freed));
-  }
-  if (d2h_cached_bounce_) {
-    const size_t freed = d2h_cached_bounce_bytes_;
-    (void)cudaFreeHost(d2h_cached_bounce_);
-    d2h_cached_bounce_ = nullptr;
-    d2h_cached_bounce_bytes_ = 0;
-    account_pinned(-int64_t(freed));
-  }
+  std::lock_guard<std::mutex> lk(staging_mu_);
+  if (!staging_buf_) return;
+  const size_t freed = staging_bytes_.exchange(0, std::memory_order_relaxed);
+  (void)cudaFreeHost(staging_buf_);
+  staging_buf_ = nullptr;
+  account_pinned(-int64_t(freed));
 }
 
 void HostTransferEngine::d2h_ring_worker_loop() {

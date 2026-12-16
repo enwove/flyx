@@ -371,6 +371,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   };
 
   tp.lists.workspace_object = rt.workspace_id_;
+  tp.lists.stage_ring_bytes = plan.stage_ring_bytes;
   tp.lists.pull_ahead = pull_ahead;
   tp.lists.stage_ahead = plan.stage_ahead;
   tp.lists.carried_prefill_bytes = tp.carried_bytes;
@@ -1030,7 +1031,14 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         demoting_weight_pinned + retiring_weight_pageable;
   }
   if (tp.simulate_pools) {
-    const size_t stage_ring_bytes = compute_stage_ring_bytes(tp.lists);
+    // Filtering inactive visits or retained high-zone pieces may remove work. Keep the
+    // capacity already charged by the walk, unless there is no staging left at all.
+    const size_t largest = tp.lists.largest_stage();
+    if (!largest) tp.lists.stage_ring_bytes = 0;
+    const size_t stage_ring_bytes = tp.lists.stage_ring_bytes;
+    if (largest > stage_ring_bytes || host_peak > std::numeric_limits<size_t>::max() - weight_pinned_bytes ||
+        stage_ring_bytes > std::numeric_limits<size_t>::max() - weight_pinned_bytes - host_peak)
+      throw std::invalid_argument("paged: invalid staging ring capacity");
     tp.sim_stage_ring_bytes = stage_ring_bytes;
     tp.sim_host_peak = host_peak;
     const size_t host_total_need = weight_pinned_bytes + host_peak + stage_ring_bytes;

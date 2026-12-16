@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "backends/cuda/runtime/idle_reclaim.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -182,6 +184,61 @@ void calibration_clear() {
   check(placements[0].second == 2 && placements[1].second == 3, "the event orders all clears before new routes");
 }
 
+// A session arena allocated beside PagedRuntime's DevicePool (backends/cuda/runtime/idle_reclaim.h): the pool's idle
+// granules go back to the driver only under pressure, only as many as the arena lacks, and only when that makes it fit.
+void arena_idle_reclaim() {
+  using flyx::cuda::idle_reclaim_bytes;
+  using flyx::cuda::reclaim_idle_for;
+  constexpr size_t kMiB = size_t(1) << 20, kGran = 2 * kMiB;
+
+  check(idle_reclaim_bytes(300 * kMiB, 300 * kMiB, 800 * kMiB, kGran) == 0 &&
+            idle_reclaim_bytes(100 * kMiB, 900 * kMiB, 800 * kMiB, kGran) == 0,
+        "no pressure: the arena fits beside the spare room, nothing is reclaimed");
+  check(idle_reclaim_bytes(300 * kMiB, 0, 0, kGran) == 0, "nothing idle: nothing to reclaim");
+  check(idle_reclaim_bytes(301 * kMiB, 100 * kMiB, 800 * kMiB, kGran) == 202 * kMiB,
+        "pressure: the 201 MiB shortfall, rounded up to whole granules");
+  check(idle_reclaim_bytes(300 * kMiB, 100 * kMiB, 200 * kMiB, kGran) == 200 * kMiB,
+        "a shortfall equal to the idle bytes takes them all");
+  check(idle_reclaim_bytes(300 * kMiB, 100 * kMiB, 198 * kMiB, kGran) == 0,
+        "idle bytes that cannot make it fit stay warm (the allocation is refused either way)");
+  check(idle_reclaim_bytes(SIZE_MAX, SIZE_MAX - 1, 4 * kMiB, kGran) == kGran, "a byte short near the top: one granule");
+
+  struct FakePool {
+    size_t idle = 0, gran = kGran, trimmed_to = SIZE_MAX;
+    int trims = 0;
+    size_t free_bytes() const { return idle; }
+    size_t granule() const { return gran; }
+    void trim(size_t target) {
+      ++trims;
+      trimmed_to = target;
+      idle = std::min(idle, target);
+    }
+  };
+  int queries = 0;
+  const auto spare_of = [&queries](size_t spare) {
+    return [&queries, spare] {
+      ++queries;
+      return spare;
+    };
+  };
+
+  FakePool empty;
+  check(reclaim_idle_for(empty, 512 * kMiB, spare_of(0)) == 0 && empty.trims == 0 && queries == 0,
+        "an empty pool costs no device query and no trim");
+  FakePool warm{800 * kMiB};
+  check(reclaim_idle_for(warm, 0, spare_of(0)) == 0 && queries == 0, "a zero-byte arena costs no device query");
+  check(reclaim_idle_for(warm, 256 * kMiB, spare_of(1024 * kMiB)) == 0 && warm.trims == 0 &&
+            warm.idle == 800 * kMiB && queries == 1,
+        "no pressure: one query, the pool stays warm");
+  check(reclaim_idle_for(warm, 512 * kMiB, spare_of(100 * kMiB)) == 412 * kMiB && warm.trims == 1 &&
+            warm.trimmed_to == 388 * kMiB && warm.idle == 388 * kMiB,
+        "pressure: only the 412 MiB the arena lacks leave the pool, the rest stays idle");
+  check(reclaim_idle_for(warm, 512 * kMiB, spare_of(512 * kMiB)) == 0 && warm.trims == 1,
+        "once it fits (the released room in spare), a second arena takes nothing more");
+  check(reclaim_idle_for(warm, 1024 * kMiB, spare_of(0)) == 0 && warm.trims == 1 && warm.idle == 388 * kMiB,
+        "a shortfall past every idle byte keeps the pool warm");
+}
+
 }  // namespace
 
 int main() {
@@ -191,5 +248,6 @@ int main() {
   pageable_stage();
   gather_rows_probe_to_live();
   calibration_clear();
+  arena_idle_reclaim();
   return flyx::test::finish("prefill_resources");
 }

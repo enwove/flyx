@@ -1344,7 +1344,8 @@ void test_prewarm_refuses_over_cap_plan() {
   {
     PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
     const size_t g = rt.device_pool().granule();
-    rt.prewarm_pools(0, 0, /*dev_cap=*/4 * g, unlimited);
+    rt.prewarm_pools(2 * g, 0, /*dev_cap=*/4 * g, unlimited);
+    EXPECT(rt.device_pool().free_bytes() >= 2 * g);
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "dense4", /*kind=*/0, /*key=*/201, 4 * g);
     flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, /*arena_offset=*/0));
@@ -1365,6 +1366,7 @@ void test_prewarm_refuses_over_cap_plan() {
     EXPECT(msg.find("at step 0") != std::string::npos);                   // where it occurs
     EXPECT(msg.find("by " + std::to_string(2 * g)) != std::string::npos);  // the shortfall
     EXPECT(!rt.has_plan());                                                // refused, not half-loaded
+    EXPECT(rt.device_pool().free_bytes() == 0);  // pressure refusal returns warm granules
   }
   {
     PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
@@ -1861,6 +1863,7 @@ void test_pageable_stage_pull() {
 
   StepLists lists;
   lists.pull_ahead = 1;
+  lists.stage_ring_bytes = 2 * bytes;
   lists.stage_before_first.push_back({a, 0, bytes, 0});
   lists.pull_before_first.push_back({a, 0, bytes, 0, /*arena_offset=*/0});
   StepEntry s0, s1, s2;
@@ -1979,7 +1982,7 @@ void test_pageable_multi_piece_stage_ahead2_and_tier_validation() {
     rt.executor().end_step(size_t(l));
   }
   rt.executor().finish_pass();
-  EXPECT(compute_stage_ring_bytes(rt.lists()) == 12 * piece_bytes);  // S4: 3 batches * 4 pieces * 4 KiB
+  EXPECT(rt.lists().stage_ring_bytes == 12 * piece_bytes);  // S4: 3 batches * 4 pieces * 4 KiB
   EXPECT(rt.executor().stats().stage_ops == 20);
   EXPECT(rt.executor().stats().stage_bytes == 20 * piece_bytes);
   for (uint8_t* buf : pageable_bufs) std::free(buf);
@@ -2087,6 +2090,15 @@ void test_pageable_guards_and_variable_size_ring() {
     flat.stage_before_first.push_back(extra);
     flat.mutable_c_pass()->stage_before_first = flat.stage_before_first.data();
     flat.mutable_c_pass()->n_stage_before_first = uint32_t(flat.stage_before_first.size());
+    // A stage must be priced even when deliberately injecting an orphan.
+    bool rejected = false;
+    try {
+      publish_flat(rt, flat);
+    } catch (const std::invalid_argument& e) {
+      rejected = std::string(e.what()).find("staging ring capacity") != std::string::npos;
+    }
+    EXPECT(rejected);
+    flat.mutable_c_pass()->stage_ring_bytes = 2 * piece_bytes;
     publish_flat(rt, flat);
 
     const int tid = rt.find_object_by_key(m.objects[0].key);
@@ -2217,7 +2229,7 @@ void test_pageable_guards_and_variable_size_ring() {
     req.pass_rows = 1;
     const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp, &arena_plan);
     publish_flat(rt, flat);
-    EXPECT(compute_stage_ring_bytes(rt.lists()) == wr.stage_ring_bytes);
+    EXPECT(rt.lists().stage_ring_bytes == wr.stage_ring_bytes);
 
     std::vector<uint8_t*> bufs;
     size_t total_staged = 0;
@@ -2239,9 +2251,9 @@ void test_pageable_guards_and_variable_size_ring() {
     compute.create();
     rt.executor().reset_stats();
     rt.executor().start_pass(rt.lists(), compute);
-    // Walk's stage_ring_bytes must equal both backend's compute_stage_ring_bytes and the actual
+    // The walk's capacity must reach both the bound lists and the actual
     // allocated StepExecutor::stage_ring_bytes() byte for byte.
-    EXPECT(flyx::cuda::paged::compute_stage_ring_bytes(rt.lists()) == wr.stage_ring_bytes);
+    EXPECT(rt.lists().stage_ring_bytes == wr.stage_ring_bytes);
     size_t next_obj = 0;
     for (int s = 0; s < 10; ++s) {
       rt.executor().begin_step(size_t(s));
@@ -2308,6 +2320,7 @@ void test_stream_arena_multipiece_pageable_stage_ring() {
   StepLists lists;
   lists.pull_ahead = 1;
   lists.stage_ahead = 2;
+  lists.stage_ring_bytes = 2 * step_bytes;
   // Step 0 uses group A (ids[0..5]) at arena offset 0; step 1 uses group B (ids[6..11]) at step_bytes;
   // step 2 reuses group A at arena offset 0 after step 0 releases it.
   for (int k = 0; k < kPiecesPerStep; ++k) {
@@ -4597,6 +4610,7 @@ void test_m1_pageable_kv_writeback_stage_pull_and_reload() {
   StepEntry s1;
   s1.kind = FLYX_RES_STEP_LAYER;
   s1.visit = 1;
+  lists.stage_ring_bytes = 2 * kv_bytes;
   s1.stage.push_back({kv_id, 0, kv_bytes, 0, kNoArenaOffset, -1});
   s1.pull_for_next.push_back({kv_id, 0, kv_bytes, 0, 0, -1});
 
@@ -5099,21 +5113,17 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
     EXPECT(eng.write_combined_enabled() == use_wc);
 
     // 1. Directional separation: pass_stage_buf_ is H2D-only -> H2D may borrow it, D2H MUST NEVER borrow it.
-    const size_t gran = size_t(2) << 20;
     uint8_t* stage_buf = eng.allocate_pass_stage_ring(size_t(8) << 20);
     EXPECT(stage_buf != nullptr);
     EXPECT(eng.pass_stage_bytes() == (size_t(8) << 20));
     EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
 
-    size_t h2d_cap = 0;
-    uint8_t* h2d_borrowed = eng.acquire_h2d_wc_bounce(size_t(4) << 20, &h2d_cap, gran, /*can_borrow_stage_buf=*/true);
-    EXPECT(h2d_borrowed == stage_buf);
-    EXPECT(h2d_cap == (size_t(4) << 20));
-
-    size_t d2h_cap = 0;
-    uint8_t* d2h_cached = eng.acquire_d2h_cached_bounce(size_t(4) << 20, &d2h_cap, gran);
-    EXPECT(d2h_cached != nullptr && d2h_cached != stage_buf);
-    EXPECT(d2h_cap >= (size_t(4) << 20));
+    const size_t h2d_cap = size_t(4) << 20;
+    uint8_t* h2d_borrowed = stage_buf;
+    {
+      auto cached = eng.lease_staging(h2d_cap);
+      EXPECT(cached && cached.data() != stage_buf && cached.bytes() >= h2d_cap);
+    }
 
     // 2. Multi-chunk Write-Combining H2D (37 MiB > 2 x 16 MiB ring slots) -> GPU -> cached D2H bit-exact CRC32.
     const size_t kBytes = (size_t(37) << 20) + 12345u;
@@ -5125,13 +5135,14 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
     cudaStream_t stream = nullptr;
     CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     try {
-      eng.copy_pageable_h2d(dev_buf, src.data(), kBytes, stream, /*parallel=*/true);
-      CK(cudaStreamSynchronize(stream));
-      eng.clear_wc_ring_pending();
-
-      const bool synced = copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, kBytes, stream, d2h_cached,
-                                              d2h_cap);
-      if (!synced) CK(cudaStreamSynchronize(stream));
+      auto upload = copy_h2d_host_aware(eng, dev_buf, src.data(), HostTier::pageable, kBytes, stream);
+      EXPECT(upload.source_released);
+      const auto original = src;
+      std::fill(src.begin(), src.end(), 0);
+      auto download = copy_d2h_host_aware(eng, dst.data(), HostTier::pageable, dev_buf, kBytes, stream);
+      EXPECT(download.source_released && download.destination_ready);
+      EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
+      src = original;
       EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
 
       // Reuse both slots and drain a short tail. Give each chunk a different pattern to catch stale slots.
@@ -5142,8 +5153,13 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
         std::memcpy(d, s, len);
         copied += len;
       };
-      EXPECT(copy_h2d_host_aware(dev_buf, src.data(), HostTier::pageable, n, stream, h2d_borrowed, h2d_cap));
-      EXPECT(copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, n, stream, d2h_cached, d2h_cap, copy));
+      EXPECT(host_copy::copy_staged<cudaMemcpyHostToDevice>(dev_buf, src.data(), n, stream, h2d_borrowed,
+                                                             h2d_cap, {}).destination_ready);
+      {
+        auto cached = eng.lease_staging(h2d_cap);
+        EXPECT(host_copy::copy_staged<cudaMemcpyDeviceToHost>(dst.data(), dev_buf, n, stream, cached.data(),
+                                                               h2d_cap, copy).destination_ready);
+      }
       EXPECT(copied == n && std::memcmp(src.data(), dst.data(), n) == 0);
 
       // 3. Async striped copy into WC pass_stage_buf_ -> H2D -> D2H bit-exact.
@@ -5170,9 +5186,7 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
         cv.wait(lk, [&] { return done; });
       }
       CK(cudaMemcpyAsync(dev_buf, stage_buf, kAsyncBytes, cudaMemcpyHostToDevice, stream));
-      const bool synced2 = copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, kAsyncBytes, stream, d2h_cached,
-                                               d2h_cap);
-      if (!synced2) CK(cudaStreamSynchronize(stream));
+      EXPECT(copy_d2h_host_aware(eng, dst.data(), HostTier::pageable, dev_buf, kAsyncBytes, stream).destination_ready);
       EXPECT(std::memcmp(src.data(), dst.data(), kAsyncBytes) == 0);
 
       // 4. Write-back cached bounce slot accounting.
@@ -6996,13 +7010,12 @@ static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
 
   // Inflate idle host_pool_ handles and a 16 MiB transient bounce before enter_prefill.
   rt.host_pool().prewarm(size_t(16) << 20);
-  size_t bounce_cap = 0;
-  uint8_t* bounce = rt.transfer_engine().acquire_d2h_cached_bounce(size_t(16) << 20, &bounce_cap, gran);
-  EXPECT(bounce != nullptr && rt.transfer_engine().transient_bounce_bytes() >= (size_t(16) << 20));
+  EXPECT(rt.transfer_engine().lease_staging(size_t(16) << 20).data() != nullptr);
+  EXPECT(rt.transfer_engine().transient_bounce_bytes() >= (size_t(16) << 20));
   EXPECT(rt.host_pool().created_bytes() >= (size_t(16) << 20));
 
   rt.enter_prefill(*flat.c_pass());
-  const size_t sim_ring = compute_stage_ring_bytes(rt.lists());
+  const size_t sim_ring = rt.lists().stage_ring_bytes;
   const size_t got_ring = rt.executor().stage_ring_bytes();
   const size_t got_bounce = rt.transfer_engine().transient_bounce_bytes();
   const size_t got_pool = rt.host_pool().created_bytes();
@@ -7024,10 +7037,9 @@ static void test_stage_ring_headroom_and_pinned_reclaim() {
   // 1) Verify HostTransferEngine::total_accounted_pinned_bytes covers WC ring, WB bounce, and transient bounce,
   //    and PagedRuntime::reclaim_transient_pinned_memory() drops all of them back to 0.
   rt.transfer_engine().ensure_wc_ring();
-  size_t bounce_cap = 0;
-  uint8_t* bounce = rt.transfer_engine().acquire_d2h_cached_bounce(size_t(8) << 20, &bounce_cap, gran);
+  const size_t bounce_cap = rt.transfer_engine().lease_staging(size_t(8) << 20).bytes();
   uint8_t* wb = rt.transfer_engine().ensure_wb_bounce_slot(0, size_t(4) << 20);
-  EXPECT(bounce != nullptr && wb != nullptr);
+  EXPECT(bounce_cap > 0 && wb != nullptr);
   const size_t wc_bytes = size_t(HostTransferEngine::kWcRingSlots) * HostTransferEngine::kWcRingChunkBytes;
   EXPECT(rt.transfer_engine().total_accounted_pinned_bytes() >= wc_bytes + bounce_cap + (size_t(4) << 20));
   rt.host_pool().prewarm(size_t(8) << 20);

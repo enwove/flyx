@@ -131,12 +131,11 @@ void check_steady_headroom_pad() {
         "unpaged memory: no floor gap, decode dynamic part kept whatever the reserve");
   check(plan::steady_headroom_pad(0, false, false) == 256 * kMiB,
         "unpaged memory: prefill dynamic part kept");
-  check(plan::prefill_workspace_growth(300, 100, false, false) == 200 &&
-            plan::prefill_workspace_growth(100, 300, false, false) == 0,
+  check(plan::prefill_workspace_growth(300, 100, false) == 200 && plan::prefill_workspace_growth(100, 300, false) == 0,
         "new workspace pays only incremental bytes");
-  check(plan::prefill_workspace_growth(300, 100, true, false) == 200 + 128 * kMiB &&
-            plan::prefill_workspace_growth(100, 300, false, true) == 128 * kMiB &&
-            plan::prefill_workspace_growth(UINT64_MAX, 0, true, true) == UINT64_MAX,
+  check(plan::prefill_workspace_growth(300, 100, true) == 200 + 128 * kMiB &&
+            plan::prefill_workspace_growth(100, 300, true) == 128 * kMiB &&
+            plan::prefill_workspace_growth(UINT64_MAX, 0, true) == UINT64_MAX,
         "remapping pad applies once and cannot wrap");
   check(plan::steady_headroom_pad(UINT64_MAX, true, true) == 512 * kMiB,
         "a kept reserve at the saturating top: dynamic only, never wraps");
@@ -155,6 +154,52 @@ void check_steady_headroom_pad() {
   const plan::SessionRoom one_sess = plan::session_room(inputs(1299 * kMiB, wddm_res, 409 * kMiB, 0, 1));
   check(one_sess.fits() && one_sess.room == 531 * kMiB && one_sess.room < 2 * 409 * kMiB,
         "WDDM session ledger fits the committed session while refusing an unbudgeted 2nd session from stealing the floor");
+}
+
+// One WDDM predicate for every session budget: native Windows (gpu_memory_paged() false, a live allocator floor from
+// the backend) keeps the same floors as WSL2 (paged, no live floor), Linux (neither) none.
+void check_wddm_native_and_wsl() {
+  constexpr uint64_t kNativeFloor = 324 * kMiB;  // the CUDA backend's live floor on native Windows (DXGI reserve)
+  const bool native = plan::wddm_device_memory(/*gpu_paged=*/false, kNativeFloor);
+  const bool wsl = plan::wddm_device_memory(/*gpu_paged=*/true, 0);
+  const bool linux_gpu = plan::wddm_device_memory(/*gpu_paged=*/false, 0);
+  check(native && wsl && !linux_gpu, "native Windows (live floor) and WSL2 (paged) are WDDM memory, Linux is not");
+
+  // The session room of the #328 regression holds on native Windows too, not only under WSL2.
+  const uint64_t kept = live_reserve(16 * kGiB, kNoReserveFlag, kNativeFloor);
+  check(kept == kNativeFloor, "native Windows: the live floor alone is the kept reserve");
+  const uint64_t native_room = plan::session_room_device_reserve(kept, native);
+  check(native_room == 768 * kMiB && native_room == plan::session_room_device_reserve(kept, wsl),
+        "native Windows and WSL2 keep the same 768 MiB session-room floor");
+  check(plan::session_room_device_reserve(kept, linux_gpu) == kept, "Linux keeps the reserve unchanged");
+  const plan::SessionRoom two = plan::session_room(inputs(1299 * kMiB, native_room, 409 * kMiB, 0, 2));
+  check(!two.fits() && two.room == 531 * kMiB, "native Windows refuses a 2nd session that would take the floor");
+  const plan::SessionRoom no_pressure = plan::session_room(inputs(4 * kGiB, native_room, 409 * kMiB, 0, 2));
+  check(no_pressure.fits() && no_pressure.shortfall == 0, "with room for both, native Windows admits both sessions");
+
+  // An explicit --vram-reserve: above the floor it is kept as it is (one bound, never a sum with the floor), below the
+  // live floor the floor wins; neither depends on the platform beyond the WDDM floor itself.
+  const uint64_t big = live_reserve(16 * kGiB, int64_t(2 * kGiB), kNativeFloor);
+  check(big == 2 * kGiB && plan::session_room_device_reserve(big, native) == 2 * kGiB &&
+            plan::steady_headroom_pad(big, native, true) == 512 * kMiB,
+        "an explicit reserve above the floor: kept once, the pad only its dynamic part");
+  const uint64_t small = live_reserve(16 * kGiB, int64_t(64 * kMiB), kNativeFloor);
+  check(small == kNativeFloor && plan::session_room_device_reserve(small, native) == 768 * kMiB,
+        "an explicit reserve under the live floor: the floor, lifted to the WDDM floor for sessions");
+  check(plan::session_room_device_reserve(0, false) == 0 && plan::steady_headroom_pad(0, false, true) == 512 * kMiB,
+        "Linux with --vram-reserve 0: nothing kept beyond the dynamic pad");
+
+  // The steady plan keeps what the session room keeps plus its dynamic part, on every platform and reserve.
+  for (const bool wddm : {false, true}) {
+    for (const uint64_t k : {uint64_t(0), 256 * kMiB, kNativeFloor, 768 * kMiB, 1536 * kMiB}) {
+      for (const bool decode : {false, true}) {
+        const uint64_t dynamic = decode ? 512 * kMiB : 256 * kMiB;
+        check(k + plan::steady_headroom_pad(k, wddm, decode) == plan::session_room_device_reserve(k, wddm) + dynamic,
+              "steady pad == session-room floor gap + dynamic (kept " + std::to_string(k >> 20) + " MiB, wddm " +
+                  std::to_string(wddm) + ", decode " + std::to_string(decode) + ")");
+      }
+    }
+  }
 }
 
 void check_others_and_warmup() {
@@ -294,6 +339,7 @@ int main() {
   check_enough();
   check_explicit_reserve();
   check_steady_headroom_pad();
+  check_wddm_native_and_wsl();
   check_others_and_warmup();
   check_no_gpu_and_zero();
   check_bounds();

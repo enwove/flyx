@@ -32,20 +32,22 @@ int64_t signed_device_room(uint64_t free, uint64_t reserve) {
   return free >= reserve ? int64_t(std::min(free - reserve, kMax)) : -int64_t(std::min(reserve - free, kMax));
 }
 
-uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool decode_shape) {
-  const uint64_t floor_gap = (gpu_paged && kept_reserve < kWddmMallocFloor) ? (kWddmMallocFloor - kept_reserve) : 0;
+bool wddm_device_memory(bool gpu_paged, uint64_t live_floor) { return gpu_paged || live_floor > 0; }
+
+uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm) {
+  return wddm ? std::max(kept_reserve, kWddmMallocFloor) : kept_reserve;
+}
+
+uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool decode_shape) {
+  const uint64_t floor_gap = session_room_device_reserve(kept_reserve, wddm) - kept_reserve;
   const uint64_t dynamic_headroom = decode_shape ? (512ull << 20) : (256ull << 20);
   return floor_gap > UINT64_MAX - dynamic_headroom ? UINT64_MAX : floor_gap + dynamic_headroom;
 }
 
-uint64_t session_room_device_reserve(uint64_t kept_reserve, bool gpu_paged) {
-  return gpu_paged ? std::max(kept_reserve, kWddmMallocFloor) : kept_reserve;
-}
-
-uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool gpu_paged, bool has_live_floor) {
+uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool wddm) {
   const uint64_t growth = requested - std::min(requested, released);
   // Remapping and compositor allocations can consume memory between the quote and workspace allocation.
-  if (!gpu_paged && !has_live_floor) return growth;
+  if (!wddm) return growth;
   return growth + std::min(UINT64_MAX - growth, kPrefillRemapPad);
 }
 

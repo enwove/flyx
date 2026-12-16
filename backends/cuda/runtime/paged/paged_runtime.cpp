@@ -135,7 +135,7 @@ void PagedRuntime::note_pinned_oom(size_t reserve_margin) noexcept {
   if (safe > 0 && safe < observed_pinned_ceiling_) observed_pinned_ceiling_ = safe;
 }
 
-void PagedRuntime::reclaim_transient_pinned_memory(bool release_stage_ring) noexcept {
+void PagedRuntime::drain_transition_copies() noexcept {
   try {
     drain_evictions();
   } catch (...) {
@@ -143,6 +143,10 @@ void PagedRuntime::reclaim_transient_pinned_memory(bool release_stage_ring) noex
   if (d2h_stream_) (void)cudaStreamSynchronize(d2h_stream_);
   if (h2d_stream_) (void)cudaStreamSynchronize(h2d_stream_);
   (void)cudaGetLastError();
+}
+
+void PagedRuntime::reclaim_transient_pinned_memory(bool release_stage_ring) noexcept {
+  drain_transition_copies();
   try {
     table_.free_transient_host_spans();
   } catch (...) {
@@ -970,9 +974,19 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
     clear_active_plan(*this);
     return;
   }
-  TranslatedPlan tp = translate_plan(*this, *plan, phase0_pool_ceiling);
-  PhaseSwitch sw(*this, *plan, tp, preserve_resident_kv, live_pinned_ceiling);
-  sw.execute();
+  try {
+    TranslatedPlan tp = translate_plan(*this, *plan, phase0_pool_ceiling);
+    PhaseSwitch sw(*this, *plan, tp, preserve_resident_kv, live_pinned_ceiling);
+    sw.execute();
+  } catch (...) {
+    // A failed switch has no next pass to consume the warm pages. After
+    // rollback only idle granules can leave the pool. Preserve the first error.
+    try {
+      dev_pool_.trim(0);
+    } catch (...) {
+    }
+    throw;
+  }
 }
 
 PagedRuntime::ActiveEvictSegment* PagedRuntime::find_active_evict_seg(EvictSegmentRef ref) const noexcept {

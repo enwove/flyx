@@ -168,7 +168,7 @@ bool PlePrefetcher::matches_range(const PassRows& p, int32_t history, int32_t po
 bool PlePrefetcher::ensure_collected(Lane& lane, PassRows& p, int64_t end, std::atomic<bool>* failed) noexcept {
   // Wait for the slices up to the one the last needed row is in: every row it reads is a row of one of them (a row
   // lives in the first slice that uses it).  Each slice is waited for once, by the first sub-pass to need it.
-  size_t need = 1;
+  size_t need = std::max<size_t>(1, p.collected);
   while (need < p.slice_ends.size() && p.slice_ends[need - 1] < end) ++need;
   if (p.collected < need) {
     p.collected = need;
@@ -478,7 +478,7 @@ bool PlePrefetcher::fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& 
 // Streams `count` rows starting at `pos` from `seg` into `ps.v.b.ple_embed + dst_row_off * Z`, kPleStageRows at a time
 // through the two staging slots: the host fills a slot once the copy two chunks back has read it, while the stream
 // copies and decodes the one before.
-void PlePrefetcher::stream_segment(const Pass& ps, Lane& lane, const PleBlock& b, const PassRows& seg, int32_t pos,
+void PlePrefetcher::stream_segment(const Pass& ps, Lane& lane, const PleBlock& b, PassRows& seg, int32_t pos,
                                    int count, int dst_row_off, int& slot_cursor) {
   const cudaStream_t st = ps.v.L.st;
   const int heads = lane.heads, D = b.dims.row_width;
@@ -488,6 +488,9 @@ void PlePrefetcher::stream_segment(const Pass& ps, Lane& lane, const PleBlock& b
   for (int r = 0; r < count; r += kPleStageRows, ++slot_cursor) {
     const int rows = std::min(kPleStageRows, count - r);
     const size_t n = size_t(rows) * size_t(heads);
+    // Only this chunk's I/O must precede the host gather. Later slices can still be
+    // reading while the stream uploads and decodes this one, even across a pass split.
+    if (!ensure_collected(lane, seg, int64_t(pos) + r + rows, failed_)) return;
     Slot& slot = lane.slots[slot_cursor & 1];
     CK(cudaEventSynchronize(slot.copied));
     const int32_t* at = local + size_t(r) * size_t(heads);
@@ -506,31 +509,20 @@ void PlePrefetcher::materialize(const Pass& ps, const PleBlock& b) {
   PassRows& next = lane.next;
   const int32_t p0 = s->position;
   const int64_t p1 = int64_t(p0) + int64_t(ps.rows);
-  bool covered_by_pass = pass.active && p0 >= pass.pos0 && p1 <= pass.end_pos();
+  const bool covered_by_pass = pass.active && p0 >= pass.pos0 && p1 <= pass.end_pos();
   const bool covered_by_next = !covered_by_pass && next.active && p0 >= next.pos0 && p1 <= next.end_pos();
   const bool covered_by_pair = !covered_by_pass && !covered_by_next && pass.active && next.active &&
                                pass.end_pos() == int64_t(next.pos0) && p0 >= pass.pos0 && int64_t(p0) < pass.end_pos() &&
                                p1 > pass.end_pos() && p1 <= next.end_pos();
   if (!covered_by_pass && !covered_by_next && !covered_by_pair) {
     if (!fetch_on_device(ps, lane, b)) return;
-    covered_by_pass = true;
   }
   int slot_cursor = 0;
-  if (covered_by_pass) {
-    if (!ensure_collected(lane, pass, p1, failed_)) return;
-    stream_segment(ps, lane, b, pass, p0, ps.rows, 0, slot_cursor);
-  } else if (covered_by_next) {
-    if (!ensure_collected(lane, next, p1, failed_)) return;
-    stream_segment(ps, lane, b, next, p0, ps.rows, 0, slot_cursor);
-  } else {
-    const int32_t mid = int32_t(pass.end_pos());
-    const int n0 = int(mid - p0);
-    const int n1 = ps.rows - n0;
-    if (!ensure_collected(lane, pass, mid, failed_)) return;
-    if (!ensure_collected(lane, next, p1, failed_)) return;
-    stream_segment(ps, lane, b, pass, p0, n0, 0, slot_cursor);
-    stream_segment(ps, lane, b, next, mid, n1, n0, slot_cursor);
-  }
+  PassRows& first = covered_by_next ? next : pass;
+  const int n = covered_by_pair ? int(pass.end_pos() - p0) : ps.rows;
+  stream_segment(ps, lane, b, first, p0, n, 0, slot_cursor);
+  if (n < ps.rows && !failed_->load(std::memory_order_acquire))
+    stream_segment(ps, lane, b, next, next.pos0, ps.rows - n, n, slot_cursor);
 }
 
 // ---- rounds -----------------------------------------------------------------------------------

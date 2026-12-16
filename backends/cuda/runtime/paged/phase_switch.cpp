@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 
@@ -59,7 +60,8 @@ void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_
         }
         if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
         const auto& saved_rec = rt.table_.get(tid);
-        copy_d2h_host_aware(saved_rec.host_ptr() + lo, saved_rec.host_tier, rec.device_ptr() + lo, len, save_st);
+        copy_d2h_host_aware(rt.transfer_engine_, saved_rec.host_ptr() + lo, saved_rec.host_tier,
+                            rec.device_ptr() + lo, len, save_st);
         rt.table_.add_host_valid_range(tid, lo, len);
       }
       if (save_st) {
@@ -159,14 +161,7 @@ bool PhaseSwitch::reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit
                                              const std::vector<int>& extra_keep_tids, bool record_oom) {
   (void)cudaGetLastError();
   if (record_oom) rt_.note_pinned_oom();
-  try {
-    rt_.drain_evictions();
-  } catch (...) {
-  }
-  // Finish any in-flight phase-switch D2H/H2D copies before freeing transient bounces or unmapping host_pool pages.
-  if (rt_.d2h_stream_) (void)cudaStreamSynchronize(rt_.d2h_stream_);
-  if (rt_.h2d_stream_) (void)cudaStreamSynchronize(rt_.h2d_stream_);
-  (void)cudaGetLastError();
+  rt_.drain_transition_copies();
   const size_t total_before =
       rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
   if (!post_commit) {
@@ -576,8 +571,7 @@ void PhaseSwitch::reserve_and_evict() {
     std::unordered_set<int> async_evict_tids;
     TidFlags async_evict_flags(rt_.table_.size());
     pending_async_evict_segments_.clear();
-    if (plan_.phase == 0u && !tp_.clobbers.empty() && !tp_.lists.steps.empty() && can_use_arena_inplace &&
-        !has_pinned_promote) {
+    if (plan_.phase == 0u && !tp_.clobbers.empty() && !tp_.lists.steps.empty() && can_use_arena_inplace) {
       std::unordered_map<int, int> clobber_step_by_tid;
       clobber_step_by_tid.reserve(tp_.clobbers.size());
       for (const EvictClobber& ec : tp_.clobbers) {
@@ -627,6 +621,10 @@ void PhaseSwitch::reserve_and_evict() {
         const bool is_pulled = (pulled_ranges(old.object) != nullptr);
         const bool must_be_pinned =
             is_streamed_pinned_retire(old.object, rec) || (is_pulled && staged_tids.count(old.object) == 0);
+        // During an exchange the promotions must free their pins before the
+        // retiring weights can borrow them. Only independent pageable evictions
+        // can run ahead without spending those pins or forcing a new spill.
+        if (has_pinned_promote && (rec.planned_host_pageable != 1 || must_be_pinned)) continue;
         if (rec.planned_host_pageable == 1 && !must_be_pinned) {
           ec.dst_tier = EvictTier::pageable;
           forced_pageable.push_back(ec);
@@ -897,8 +895,6 @@ void PhaseSwitch::reserve_and_evict() {
       }
     }
     bool any_d2h_async = false;
-    size_t d2h_bounce_cap = 0;
-    uint8_t* d2h_bounce = nullptr;
     for (const auto& old : retired_from_residency) {
       if (async_evict_flags.contains(old.object)) continue;
       const ObjectRecord& rec = rt_.table_.get(old.object);
@@ -954,8 +950,6 @@ void PhaseSwitch::reserve_and_evict() {
           } catch (const OutOfHostMemory&) {
             if (target_tier != HostTier::pinned) throw;
             reclaim_pinned_for_prefill(len, /*post_commit=*/false, {old.object});
-            d2h_bounce = nullptr;
-            d2h_bounce_cap = 0;
             try {
               rt_.table_.retier_host_backing(old.object, target_tier, &rt_.load_vmm_stats_);
             } catch (const OutOfHostMemory&) {
@@ -978,8 +972,6 @@ void PhaseSwitch::reserve_and_evict() {
             rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, HostTier::pageable, &rt_.load_vmm_stats_);
           } else if (target_tier == HostTier::pinned && plan_.phase == 0u) {
             reclaim_pinned_for_prefill(len, /*post_commit=*/false, {old.object});
-            d2h_bounce = nullptr;
-            d2h_bounce_cap = 0;
             try {
               rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, target_tier, &rt_.load_vmm_stats_);
             } catch (const OutOfHostMemory&) {
@@ -1002,14 +994,9 @@ void PhaseSwitch::reserve_and_evict() {
         }
         rt_.ensure_transition_streams();
         const auto& drec = rt_.table_.get(old.object);
-        if (drec.host_tier == HostTier::pageable && !d2h_bounce) {
-          d2h_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
-              size_t(16) << 20, &d2h_bounce_cap, rt_.dev_pool_.granule(),
-              [this] { rt_.trim_host_pool_reclaiming(0); });
-        }
-        const bool synced = copy_d2h_host_aware(drec.host_ptr() + clamped_lo, drec.host_tier, dev_src, len,
-                                                rt_.d2h_stream_, d2h_bounce, d2h_bounce_cap);
-        if (!synced) any_d2h_async = true;
+        const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr() + clamped_lo, drec.host_tier, dev_src, len,
+                                              rt_.d2h_stream_);
+        if (!copy.destination_ready) any_d2h_async = true;
         rt_.table_.add_host_valid_range(old.object, clamped_lo, len);
       };
       if (save_whole) {
@@ -1032,8 +1019,6 @@ void PhaseSwitch::reserve_and_evict() {
           } catch (const OutOfHostMemory&) {
             if (target_tier != HostTier::pinned || plan_.phase != 0u) throw;
             reclaim_pinned_for_prefill(sp.bytes, /*post_commit=*/false, {sp.object});
-            d2h_bounce = nullptr;
-            d2h_bounce_cap = 0;
             try {
               rt_.table_.retier_host_backing(sp.object, target_tier, &rt_.load_vmm_stats_);
             } catch (const OutOfHostMemory&) {
@@ -1051,8 +1036,6 @@ void PhaseSwitch::reserve_and_evict() {
         } catch (const OutOfHostMemory&) {
           if (target_tier != HostTier::pinned || plan_.phase != 0u) throw;
           reclaim_pinned_for_prefill(sp.bytes, /*post_commit=*/false, {sp.object});
-          d2h_bounce = nullptr;
-          d2h_bounce_cap = 0;
           try {
             rt_.table_.ensure_host_backing_range(sp.object, sp.offset, sp.bytes, target_tier, &rt_.load_vmm_stats_);
           } catch (const OutOfHostMemory&) {
@@ -1069,15 +1052,10 @@ void PhaseSwitch::reserve_and_evict() {
         }
         rt_.ensure_transition_streams();
         const auto& drec = rt_.table_.get(sp.object);
-        if (drec.host_tier == HostTier::pageable && !d2h_bounce) {
-          d2h_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
-              size_t(16) << 20, &d2h_bounce_cap, rt_.dev_pool_.granule(),
-              [this] { rt_.trim_host_pool_reclaiming(0); });
-        }
-        const bool synced = copy_d2h_host_aware(drec.host_ptr() + sp.offset, drec.host_tier,
+        const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr() + sp.offset, drec.host_tier,
                                                 rt_.table_.current_device_ptr(sp.object, sp.offset, sp.bytes), sp.bytes,
-                                                rt_.d2h_stream_, d2h_bounce, d2h_bounce_cap);
-        if (!synced) any_d2h_async = true;
+                                              rt_.d2h_stream_);
+        if (!copy.destination_ready) any_d2h_async = true;
         rt_.table_.add_host_valid_range(sp.object, sp.offset, sp.bytes);
       }
     }
@@ -1134,8 +1112,6 @@ void PhaseSwitch::reserve_and_evict() {
     const auto t_rel0 = vmm::Clock::now();
     rt_.last_load_diag_.reloc_count += relocated_persistent.size();
     for (const auto& rp : relocated_persistent) rt_.last_load_diag_.reloc_bytes += rp.bytes;
-    size_t reloc_bounce_cap = 0;
-    uint8_t* reloc_bounce = nullptr;
     bool any_reloc_d2h = false;
     for (const auto& rp : relocated_persistent) {
       const uint8_t* dev_src = live_device_src(rp.object, 0, rp.bytes);
@@ -1150,8 +1126,6 @@ void PhaseSwitch::reserve_and_evict() {
         } catch (const OutOfHostMemory&) {
           if (reloc_tier != HostTier::pinned || plan_.phase != 0u) throw;
           reclaim_pinned_for_prefill(rp.bytes, /*post_commit=*/false, {rp.object});
-          reloc_bounce = nullptr;
-          reloc_bounce_cap = 0;
           try {
             rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, HostTier::pinned, &rt_.load_vmm_stats_);
           } catch (const OutOfHostMemory&) {
@@ -1167,14 +1141,9 @@ void PhaseSwitch::reserve_and_evict() {
       }
       rt_.ensure_transition_streams();
       const auto& rrec = rt_.table_.get(rp.object);
-      if (rrec.host_tier == HostTier::pageable && !reloc_bounce) {
-        reloc_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
-            size_t(16) << 20, &reloc_bounce_cap, rt_.dev_pool_.granule(),
-            [this] { rt_.trim_host_pool_reclaiming(0); });
-      }
-      const bool synced = copy_d2h_host_aware(rrec.host_ptr(), rrec.host_tier, dev_src, rp.bytes, rt_.d2h_stream_,
-                                              reloc_bounce, reloc_bounce_cap);
-      if (!synced) any_reloc_d2h = true;
+      const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, rrec.host_ptr(), rrec.host_tier, dev_src, rp.bytes,
+                                            rt_.d2h_stream_);
+      if (!copy.destination_ready) any_reloc_d2h = true;
       rt_.table_.add_host_valid_range(rp.object, 0, rp.bytes);
     }
     if (any_reloc_d2h && rt_.d2h_stream_) CK(cudaStreamSynchronize(rt_.d2h_stream_));
@@ -1302,6 +1271,9 @@ void PhaseSwitch::reserve_and_evict() {
         std::vector<uint8_t> buf;
       };
       std::vector<StagedD2d> staged_d2d;
+      // Only a relocation cycle with no free VRAM gap gets here. It can span
+      // multiple iterations, so keep its lease through the last H2D completion.
+      std::optional<HostTransferEngine::StagingLease> cycle;
       bool bounce_in_use = false;
       size_t wave_bounce_cap = 0;
       uint8_t* wave_bounce = nullptr;
@@ -1396,17 +1368,11 @@ void PhaseSwitch::reserve_and_evict() {
                   CK(cudaStreamSynchronize(rt_.h2d_stream_));
                   h2d_d2d_pending = false;
                 }
-                if (!wave_bounce) {
-                  wave_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
-                      size_t(16) << 20, &wave_bounce_cap, rt_.dev_pool_.granule(),
-                      [this] { rt_.trim_host_pool_reclaiming(0); });
-                }
                 const size_t b_off = bounce_in_use ? (wave_bounce_cap / 2u) : 0u;
                 const size_t b_cap = wave_bounce_cap - b_off;
-                const bool synced = copy_h2d_host_aware(arena_base + d.new_off, staged_d2d[i].buf.data(),
-                                                        HostTier::pageable, d.bytes, rt_.h2d_stream_,
-                                                        wave_bounce + b_off, b_cap);
-                if (!synced) CK(cudaStreamSynchronize(rt_.h2d_stream_));
+                host_copy::copy_staged<cudaMemcpyHostToDevice>(
+                    arena_base + d.new_off, staged_d2d[i].buf.data(), d.bytes, rt_.h2d_stream_,
+                    wave_bounce ? wave_bounce + b_off : nullptr, b_cap, {});
                 h2d_d2d_pending = false;
               }
               rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
@@ -1484,6 +1450,15 @@ void PhaseSwitch::reserve_and_evict() {
         }
 
         if (!cur_evicts.empty() || !cur_promotes.empty()) {
+          // dst_blocked_fast excluded all live sources, including this wave's
+          // evictions. Start the independent H2Ds before the CPU can block on
+          // backing allocation or the pageable half of a D2H. Reclaim drains both
+          // streams before it can move a pinned source.
+          for (const auto& pr : cur_promotes) {
+            const auto& prec = rt_.table_.get(pr.tid);
+            CK(cudaMemcpyAsync(arena_base + pr.new_off, prec.host_ptr(), pr.bytes, cudaMemcpyHostToDevice,
+                               rt_.h2d_stream_));
+          }
           bool any_d2h = false;
           for (const auto& ev : cur_evicts) {
             HostTier dst_tier = HostTier::pinned;
@@ -1507,8 +1482,6 @@ void PhaseSwitch::reserve_and_evict() {
                 rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, HostTier::pageable, &rt_.load_vmm_stats_);
               } else {
                 reclaim_pinned_for_prefill(ev.bytes, /*post_commit=*/false, {ev.tid});
-                wave_bounce = nullptr;
-                wave_bounce_cap = 0;
                 try {
                   rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, dst_tier, &rt_.load_vmm_stats_);
                 } catch (const OutOfHostMemory&) {
@@ -1520,25 +1493,9 @@ void PhaseSwitch::reserve_and_evict() {
               }
             }
             const auto& drec = rt_.table_.get(ev.tid);
-            if (drec.host_tier == HostTier::pageable) {
-              if (!wave_bounce) {
-                wave_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
-                    size_t(16) << 20, &wave_bounce_cap, rt_.dev_pool_.granule(),
-                    [this] { rt_.trim_host_pool_reclaiming(0); });
-              }
-              const bool synced = copy_d2h_host_aware(drec.host_ptr(), HostTier::pageable, arena_base + ev.old_off,
-                                                      ev.bytes, rt_.d2h_stream_, wave_bounce, wave_bounce_cap);
-              if (!synced) any_d2h = true;
-            } else {
-              CK(cudaMemcpyAsync(drec.host_ptr(), arena_base + ev.old_off, ev.bytes, cudaMemcpyDeviceToHost,
-                                 rt_.d2h_stream_));
-              any_d2h = true;
-            }
-          }
-          for (const auto& pr : cur_promotes) {
-            const auto& prec = rt_.table_.get(pr.tid);
-            CK(cudaMemcpyAsync(arena_base + pr.new_off, prec.host_ptr(), pr.bytes, cudaMemcpyHostToDevice,
-                               rt_.h2d_stream_));
+            const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr(), drec.host_tier,
+                                                 arena_base + ev.old_off, ev.bytes, rt_.d2h_stream_);
+            any_d2h |= !copy.destination_ready;
           }
           if (any_d2h) CK(cudaStreamSynchronize(rt_.d2h_stream_));
           if (!cur_promotes.empty()) {
@@ -1627,10 +1584,10 @@ void PhaseSwitch::reserve_and_evict() {
             continue;
           }
           const auto t_h0 = vmm::Clock::now();
-          if (!wave_bounce) {
-            wave_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
-                size_t(16) << 20, &wave_bounce_cap, rt_.dev_pool_.granule(),
-                [this] { rt_.trim_host_pool_reclaiming(0); });
+          if (!cycle) {
+            cycle.emplace(rt_.transfer_engine_.lease_staging(size_t(16) << 20));
+            wave_bounce = cycle->data();
+            wave_bounce_cap = cycle->bytes();
           }
           if (pick_unblocked && !bounce_in_use && d.bytes <= wave_bounce_cap) {
             CK(cudaMemcpyAsync(wave_bounce, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToHost, rt_.h2d_stream_));
@@ -1661,9 +1618,9 @@ void PhaseSwitch::reserve_and_evict() {
           StagedD2d stg;
           stg.item = d;
           stg.buf.resize(d.bytes);
-          const bool synced = copy_d2h_host_aware(stg.buf.data(), HostTier::pageable, arena_base + d.old_off, d.bytes,
-                                                  rt_.d2h_stream_, wave_bounce + b_off, b_cap);
-          if (!synced) CK(cudaStreamSynchronize(rt_.d2h_stream_));
+          host_copy::copy_staged<cudaMemcpyDeviceToHost>(
+              stg.buf.data(), arena_base + d.old_off, d.bytes, rt_.d2h_stream_,
+              wave_bounce ? wave_bounce + b_off : nullptr, b_cap, {});
           rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
           staged_d2d.push_back(std::move(stg));
           continue;
@@ -1693,9 +1650,9 @@ void PhaseSwitch::reserve_and_evict() {
         if (!rrec.has_host_backing()) continue;
         if (is_weight_object_class(rrec.kind) && rrec.release_host_on_move && !rrec.external_host) continue;
         rt_.ensure_transition_streams();
-        const bool synced = copy_h2d_host_aware(rt_.table_.current_device_ptr(rp.object, 0, rp.bytes), rrec.host_ptr(),
-                                                rrec.host_tier, rp.bytes, rt_.h2d_stream_);
-        if (!synced) any_restore_h2d = true;
+        const auto copy = copy_h2d_host_aware(rt_.transfer_engine_, rt_.table_.current_device_ptr(rp.object, 0, rp.bytes),
+                                             rrec.host_ptr(), rrec.host_tier, rp.bytes, rt_.h2d_stream_);
+        if (!copy.destination_ready) any_restore_h2d = true;
       }
       if (any_restore_h2d && rt_.h2d_stream_) CK(cudaStreamSynchronize(rt_.h2d_stream_));
       for (const auto& rp : relocated_persistent) {
@@ -1704,6 +1661,9 @@ void PhaseSwitch::reserve_and_evict() {
       }
     }
   } catch (...) {
+    // Promotions may already be reading pinned sources when a later eviction
+    // fails. Retire both queues before undoing any physical binding.
+    rt_.drain_transition_copies();
     rt_.table_.clear_all_resident_pool_bindings();
     for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
       try {
@@ -2383,26 +2343,7 @@ void PhaseSwitch::issue_post_commit_copies() {
       rt_.last_load_diag_.scratch_wb_ms += vmm::elapsed_ms(t_swb0);
     }
   } catch (...) {
-    try {
-      rt_.drain_evictions();
-    } catch (...) {
-    }
-    try {
-      rt_.table_.free_transient_host_spans();
-    } catch (...) {
-    }
-    try {
-      rt_.executor_.release_stage_ring();
-    } catch (...) {
-    }
-    rt_.transfer_engine_.release_transient_bounces();
-    rt_.transfer_engine_.release_wc_ring();
-    rt_.transfer_engine_.release_d2h_ring();
-    rt_.transfer_engine_.release_wb_bounce();
-    try {
-      rt_.trim_host_pool_reclaiming(0);
-    } catch (...) {
-    }
+    rt_.reclaim_transient_pinned_memory();
     throw;
   }
 }

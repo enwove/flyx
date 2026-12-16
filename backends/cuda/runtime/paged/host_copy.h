@@ -1,13 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Bidirectional host-tier-aware CUDA copy helpers (pinned direct DMA vs pageable double-buffered bounce).
-//
-// Shared by M1 (paged KV reload / retirement / pageable write-back) and M2 (symmetric single-copy moves and
-// deadlock-free PhaseTransitionExecutor).
+// HostTransferEngine owns the pinned storage. A relocation holding a staging
+// lease can lend the unused part to a synchronous copy to break a cycle.
 #pragma once
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
+#include "backends/cuda/runtime/paged/staging_ring.h"
 
 #include <cuda_runtime.h>
 
@@ -21,64 +20,47 @@ namespace flyx::cuda::paged {
 
 using HostMemcpyFn = std::function<void(uint8_t* dst, const uint8_t* src, size_t bytes)>;
 
-// Pinned transfers return false with DMA still queued. Pageable transfers drain both slots before returning.
+// What a host-aware copy has finished when it returns. The two ends finish separately: a pinned copy reads its
+// source until `stream` reaches it, while a pageable H2D staged on the host has consumed its source at return and
+// still writes its destination from the stream. Whatever is not finished yet is finished once `stream` drains.
+struct HostCopyStatus {
+  bool source_released = false;    // the source may be overwritten or freed now
+  bool destination_ready = false;  // the destination holds the bytes now, with no wait on `stream`
+};
+
+namespace host_copy {
+
+inline constexpr HostCopyStatus kQueued{false, false};
+inline constexpr HostCopyStatus kSourceReleased{true, false};
+inline constexpr HostCopyStatus kFinished{true, true};
+inline constexpr size_t kMinStagingBytes = 4096;
+
+// Double-buffered copy through `staging` (two halves when the copy spans more than one), finished at return.
+// Each half is reused only after its event shows the DMA that read (H2D) or wrote (D2H) it has completed.
 template<cudaMemcpyKind Direction>
-inline bool copy_host_aware(uint8_t* dst, const uint8_t* src, HostTier tier, size_t bytes, cudaStream_t stream,
-                            uint8_t* bounce_pinned, size_t bounce_bytes, const HostMemcpyFn& memcpy_fn) {
+HostCopyStatus copy_staged(uint8_t* dst, const uint8_t* src, size_t bytes, cudaStream_t stream, uint8_t* staging,
+                           size_t staging_bytes, const HostMemcpyFn& memcpy_fn) {
   static_assert(Direction == cudaMemcpyHostToDevice || Direction == cudaMemcpyDeviceToHost);
-  if (bytes == 0) return true;
-  if (tier != HostTier::pageable) {
+  if (!staging || staging_bytes < kMinStagingBytes) {
     CK(cudaMemcpyAsync(dst, src, bytes, Direction, stream));
-    return false;
+    CK(cudaStreamSynchronize(stream));
+    return kFinished;
   }
-
-  constexpr size_t kMinBounce = size_t(2) << 20;
-  constexpr size_t kDefaultBounce = size_t(32) << 20;
-  uint8_t* owned_bounce = nullptr;
-  if (!bounce_pinned || bounce_bytes < kMinBounce) {
-    bounce_bytes = std::min(bytes, kDefaultBounce);
-    if (bounce_bytes < size_t(64) << 10) bounce_bytes = size_t(64) << 10;
-    bounce_bytes = (bounce_bytes + 4095u) & ~size_t(4095u);
-    constexpr size_t kMinFallbackBounce = size_t(256) << 10;
-    cudaError_t err = cudaErrorMemoryAllocation;
-    for (size_t try_b = bounce_bytes;;) {
-      err = cudaHostAlloc(reinterpret_cast<void**>(&owned_bounce), try_b, cudaHostAllocDefault);
-      if (err == cudaSuccess) {
-        bounce_bytes = try_b;
-        break;
-      }
-      owned_bounce = nullptr;
-      if (err != cudaErrorMemoryAllocation || try_b <= kMinFallbackBounce) break;
-      (void)cudaGetLastError();
-      try_b = std::max(kMinFallbackBounce, ((try_b / 2u) + 4095u) & ~size_t(4095u));
-    }
-    if (err != cudaSuccess) {
-      if (err == cudaErrorMemoryAllocation) {
-        (void)cudaGetLastError();
-        // Zero-bounce fallback when OS pinned RAM is completely exhausted: direct pageable copy + sync.
-        CK(cudaMemcpyAsync(dst, src, bytes, Direction, stream));
-        CK(cudaStreamSynchronize(stream));
-        return true;
-      }
-      CK(err);
-    }
-    bounce_pinned = owned_bounce;
-  }
-
-  const size_t half = std::max<size_t>(1, (bounce_bytes / 2u) & ~size_t(255u));
-  const bool double_buf = (bytes > half && bounce_bytes >= 2 * half && half >= 4096);
-  const size_t chunk_cap = double_buf ? half : bounce_bytes;
+  const size_t half = (staging_bytes / 2u) & ~size_t(255u);
+  const bool double_buf = bytes > half && half >= kMinStagingBytes;
+  const size_t chunk_cap = double_buf ? half : staging_bytes;
   struct Slot {
     uint8_t* data;
-    cudaEvent_t done = nullptr;
+    CudaEvent done;
     size_t off = 0, len = 0;
-  } slots[2] = {{bounce_pinned}, {bounce_pinned + half}};
+  } slots[2] = {{staging}, {staging + half}};
 
   auto host_copy = [&](uint8_t* d, const uint8_t* s, size_t n) {
     if (memcpy_fn) {
       memcpy_fn(d, s, n);
     } else {
       std::memcpy(d, s, n);
+      // A lent H2D buffer may be write-combined: make the stores visible before the DMA reads them.
       if constexpr (Direction == cudaMemcpyHostToDevice) HostTransferEngine::wc_store_fence();
     }
   };
@@ -88,10 +70,9 @@ inline bool copy_host_aware(uint8_t* dst, const uint8_t* src, HostTier tier, siz
     if constexpr (Direction == cudaMemcpyDeviceToHost) host_copy(dst + slot.off, slot.data, slot.len);
     slot.len = 0;
   };
-
+  slots[0].done.create();
+  if (double_buf) slots[1].done.create();
   try {
-    CK(cudaEventCreateWithFlags(&slots[0].done, cudaEventDisableTiming));
-    if (double_buf) CK(cudaEventCreateWithFlags(&slots[1].done, cudaEventDisableTiming));
     int cur = 0;
     for (size_t off = 0; off < bytes;) {
       Slot& slot = slots[cur];
@@ -109,33 +90,54 @@ inline bool copy_host_aware(uint8_t* dst, const uint8_t* src, HostTier tier, siz
       off += n;
       if (double_buf) cur ^= 1;
     }
-    for (auto& slot : slots) drain(slot);
+    // Oldest slot first (`cur` is next to reuse), following the stream's completion order.
+    drain(slots[cur]);
+    drain(slots[cur ^ 1]);
   } catch (...) {
+    // The staging buffer outlives this call only if no queued DMA still touches it.
     (void)cudaStreamSynchronize(stream);
-    for (auto& slot : slots)
-      if (slot.done) (void)cudaEventDestroy(slot.done);
-    if (owned_bounce) (void)cudaFreeHost(owned_bounce);
     throw;
   }
-
-  for (auto& slot : slots)
-    if (slot.done) CK(cudaEventDestroy(slot.done));
-  if (owned_bounce) CK(cudaFreeHost(owned_bounce));
-  return true;
+  return kFinished;
 }
 
-inline bool copy_d2h_host_aware(uint8_t* host_dst, HostTier dst_tier, const uint8_t* dev_src, size_t bytes,
-                                cudaStream_t stream, uint8_t* bounce_pinned = nullptr, size_t bounce_bytes = 0,
-                                const HostMemcpyFn& memcpy_fn = {}) {
-  return copy_host_aware<cudaMemcpyDeviceToHost>(host_dst, dev_src, dst_tier, bytes, stream, bounce_pinned,
-                                                bounce_bytes, memcpy_fn);
+// Staged through the engine's cached staging lease (host copies striped across its workers when large), or
+// unstaged when no pinned block can be had.
+template<cudaMemcpyKind Direction>
+HostCopyStatus copy_staged_by_lease(HostTransferEngine& xfer, uint8_t* dst, const uint8_t* src, size_t bytes,
+                                    cudaStream_t stream) {
+  const HostTransferEngine::StagingLease lease = xfer.lease_staging(bytes);
+  // The staging buffer is cached, so no write-combining fence is needed before its H2D DMA.
+  const HostMemcpyFn host_copy = [&xfer](uint8_t* d, const uint8_t* s, size_t n) {
+    xfer.parallel_memcpy(d, s, n, /*dst_write_combined=*/false);
+  };
+  return copy_staged<Direction>(dst, src, bytes, stream, lease.data(), lease.bytes(), host_copy);
 }
 
-inline bool copy_h2d_host_aware(uint8_t* dev_dst, const uint8_t* host_src, HostTier src_tier, size_t bytes,
-                                cudaStream_t stream, uint8_t* bounce_pinned = nullptr, size_t bounce_bytes = 0,
-                                const HostMemcpyFn& memcpy_fn = {}) {
-  return copy_host_aware<cudaMemcpyHostToDevice>(dev_dst, host_src, src_tier, bytes, stream, bounce_pinned,
-                                                bounce_bytes, memcpy_fn);
+}  // namespace host_copy
+
+inline HostCopyStatus copy_h2d_host_aware(HostTransferEngine& xfer, uint8_t* dev_dst, const uint8_t* host_src,
+                                          HostTier src_tier, size_t bytes, cudaStream_t stream) {
+  using namespace host_copy;
+  if (bytes == 0) return kFinished;
+  if (src_tier != HostTier::pageable) {
+    CK(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream));
+    return kQueued;
+  }
+  // The ring copies each chunk on the host before queueing its DMA, so the source is consumed at return.
+  if (xfer.try_copy_pageable_h2d(dev_dst, host_src, bytes, stream)) return kSourceReleased;
+  return copy_staged_by_lease<cudaMemcpyHostToDevice>(xfer, dev_dst, host_src, bytes, stream);
+}
+
+inline HostCopyStatus copy_d2h_host_aware(HostTransferEngine& xfer, uint8_t* host_dst, HostTier dst_tier,
+                                          const uint8_t* dev_src, size_t bytes, cudaStream_t stream) {
+  using namespace host_copy;
+  if (bytes == 0) return kFinished;
+  if (dst_tier != HostTier::pageable) {
+    CK(cudaMemcpyAsync(host_dst, dev_src, bytes, cudaMemcpyDeviceToHost, stream));
+    return kQueued;
+  }
+  return copy_staged_by_lease<cudaMemcpyDeviceToHost>(xfer, host_dst, dev_src, bytes, stream);
 }
 
 }  // namespace flyx::cuda::paged
