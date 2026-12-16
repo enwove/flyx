@@ -498,6 +498,9 @@ int gate_prefill_ex(flyx_plan* plan, flyx_seq* seq, const flyx_prefill_input* in
 // planner, leases, admission queue, checkpoint store and sequence lifetime see the full quoted bill.
 constexpr int kMillion = 1 << 20, kSwitch = 130944;
 constexpr uint64_t kRoom = 12620000000ull, kWeights = 17050000000ull, kWorkspace = 1250000000ull;
+// kRoom is spendable after the reserve. Give the mock an explicit reserve above the WDDM floor
+// so even a CPU test running under WSL has the same room for one long or eight short sessions.
+constexpr uint64_t kReserve = 1ull << 30;
 int live_sequences = 0, freed_sequences = 0, rejected_reads = 0;
 std::atomic<int> sequence_attempts{0};
 bool reject_snapshot = false;
@@ -799,7 +802,7 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
   auto mock = *cpu;
   mock.memory = [](flyx_bmodel*, flyx_memory_info* out) {
-    *out = {kWeights, kWorkspace, kRoom, kRoom + kWeights + kWorkspace, 0};
+    *out = {kWeights, kWorkspace, kRoom + kReserve, kRoom + kReserve + kWeights + kWorkspace, 0};
     // The manifest walk reuses the backing already paid for by the weight lease.
     out->paged_device = kWeights;
     return 0;
@@ -832,12 +835,13 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   eo.max_ctx = kMillion;
   eo.ctx_given = true;
   eo.speculative = false;
-  eo.vram_reserve = 0;
+  eo.vram_reserve = kReserve;
   eo.kv_ram = 48000000000ll;
   // Explicit split leaves room for the manifest and a single 1M-token session.
   eo.kv_gpu = 480000;
   Engine engine;
   if (!engine.load(model, eo, &err, 0)) return check(false, err);
+  check(engine.ledger().available() == kRoom, "the mock leaves exactly the quoted session room after reserve");
   GenerateRequest rq;
   rq.prompt.assign(320, 7);
   rq.ignore_eos = true;

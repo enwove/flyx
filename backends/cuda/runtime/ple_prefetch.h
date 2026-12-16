@@ -186,7 +186,7 @@ class PlePrefetcher {
   static bool matches_range(const PassRows& p, int32_t history, int32_t pos0, const int32_t* tokens, int32_t n,
                             const int32_t* prev_tokens, int32_t given) noexcept;
   static bool ensure_collected(Lane& lane, PassRows& p, int64_t end, std::atomic<bool>* failed) noexcept;
-  void stream_segment(const Pass& ps, Lane& lane, const PleBlock& b, const PassRows& seg, int32_t pos, int count,
+  void stream_segment(const Pass& ps, Lane& lane, const PleBlock& b, PassRows& seg, int32_t pos, int count,
                       int dst_row_off, int& slot_cursor);
 
   std::vector<std::unique_ptr<Lane>> lanes_;  // stable addresses: the ops point into them

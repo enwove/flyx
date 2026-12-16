@@ -17,6 +17,7 @@
 #include "core/exec/plan_allocator.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
 #include "core/plan/walk_projection.h"
@@ -261,6 +262,7 @@ struct MockBackend {
   uint32_t last_phase = 99;
   int32_t last_pull_ahead = -1, last_stage_ahead = -1;
   uint64_t last_device_budget_bytes = 0;
+  uint64_t pool_end = 0;
   std::unordered_map<uint64_t, uint8_t> live_host_tiers;  // optional ABI 120 post-publish live host tier per key
   std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
@@ -280,6 +282,7 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   mock->last_pull_ahead = plan->pull_ahead;
   mock->last_stage_ahead = plan->stage_ahead;
   mock->last_device_budget_bytes = plan->device_budget_bytes;
+  mock->pool_end = plan->stream_arena_bytes;
   mock->bound.clear();
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& o = plan->objects[i];
@@ -294,6 +297,8 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
     const int32_t oid = plan->resident[i].object;
     if (oid >= 0 && uint32_t(oid) < plan->n_objects) {
       mock->bound[plan->objects[oid].key].pool_offset = plan->resident[i].pool_offset;
+      if (plan->resident[i].pool_offset != FLYX_RES_FIXED_VA)
+        mock->pool_end = std::max(mock->pool_end, plan->resident[i].pool_offset + plan->objects[oid].bytes);
     }
   }
   mock->bound_resident_weights.clear();
@@ -1576,6 +1581,82 @@ void test_device_budget_bytes_forwarded_to_backend() {
   CHECK(r2.ok && f.mock.last_device_budget_bytes == 80 * kMiB);
 }
 
+// A previous decode kept one weight high in the pool. Its offset fits in the new device budget when viewed
+// alone, but retaining it alongside the bound session's fixed KV would exceed that budget.
+void test_pool_padding_obeys_live_budget() {
+  const UnifiedPlan pf = make_plan(0, 512, {0, 1, 2, 3}, true, 0xF002);
+  constexpr uint64_t weights = 44 * kMiB;
+  for (const bool cached : {false, true}) {
+    Fixture f;
+    PoolLayout old;
+    old.slots.push_back({tiny_ids().embed, 48 * kMiB, 4 * kMiB, true});
+    old.end_bytes = 52 * kMiB;
+    f.alloc.seed_decode_pool_layout(*pf.manifest, old);
+    BudgetProbe probe;
+    probe.answer = device_budget(100 * kMiB);
+    AllocateRequest r = f.req(&pf);
+    r.budget_for_shape = probe.fn();
+    CHECK(f.alloc.prepare(r).ok && f.mock.pool_end >= old.end_bytes);
+    const auto same = f.alloc.prepare(r);
+    CHECK(same.ok && same.already_active);
+    if (cached) {
+      const UnifiedPlan other = make_plan(0, 256, {0, 1}, true, 0xF003);
+      CHECK(f.alloc.prepare(f.req(&other)).ok);
+    }
+    // 4 MiB of rows + 44 MiB of weights + 8 MiB of fixed KV. A partial granule buys no extra slot.
+    const uint64_t need = need_device(pf.walk_result);
+    CHECK(need == 56 * kMiB);
+    probe.answer = device_budget(need + kMiB);
+    const auto tight = f.alloc.prepare(r);
+    CHECK(tight.ok && !tight.already_active && !tight.cache_hit);
+    CHECK(f.mock.pool_end == weights + 4 * kMiB);
+    CHECK(f.alloc.prepare(r).already_active);
+    CHECK(probe.queries == 4);
+  }
+
+  // Decode must also give up holes left by a larger layout, without a new live query per token.
+  Fixture f;
+  const UnifiedPlan wide = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD003);
+  CHECK(f.alloc.prepare(f.req(&wide)).ok);
+  const UnifiedPlan small = make_plan(1, 1, {0, 1}, true, 0xD004);
+  AllocateRequest r = f.req(&small);
+  r.device_budget_ceiling_bytes = need_device(small.walk_result);
+  CHECK(f.alloc.prepare(r).ok);
+  CHECK(f.mock.pool_end == weights - 16 * kMiB);
+  CHECK(f.alloc.prepare(r).already_active);
+}
+
+// The decode pool's room past its budget (set_decode_pool_fragment_bytes, which the steady decode budget leaves out):
+// a decode layout whose holes it covers keeps every slot in place and stays bound round after round, while holes
+// past the budget plus that room still give way to a compact layout.
+void test_decode_pool_room_counts_against_padding() {
+  constexpr uint64_t weights = 44 * kMiB;
+  const UnifiedPlan wide = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD005);
+  const UnifiedPlan small = make_plan(1, 1, {0, 1}, true, 0xD006);
+  for (const uint64_t room : {uint64_t(16 * kMiB), uint64_t(8 * kMiB)}) {
+    Fixture f;
+    f.alloc.set_decode_pool_fragment_bytes(room);
+    CHECK(f.alloc.prepare(f.req(&wide)).ok);
+    const uint64_t wide_end = f.mock.pool_end;
+    const auto wide_bound = f.mock.bound;
+    AllocateRequest r = f.req(&small);
+    r.device_budget_ceiling_bytes = need_device(small.walk_result);
+    CHECK(f.alloc.prepare(r).ok);
+    if (room == 16 * kMiB) {
+      CHECK(f.mock.pool_end == wide_end && wide_end > weights - 16 * kMiB);
+      for (const auto& [key, o] : f.mock.bound) {
+        if (o.pool_offset == FLYX_RES_FIXED_VA) continue;
+        const auto was = wide_bound.find(key);
+        CHECK(was != wide_bound.end() && was->second.pool_offset == o.pool_offset);
+      }
+    } else {
+      CHECK(f.mock.pool_end <= weights - 16 * kMiB + room);
+    }
+    const auto again = f.alloc.prepare(r);
+    CHECK(again.ok && again.already_active);
+  }
+}
+
 // Prefill on a roomy device raises soft_ceil (clamped to hard_ceil) when displaced decode slots exceed interior
 // holes above floor, keeping non-overlapping stationary decode weights at their exact decode offsets instead of
 // cascading a full-pool slide.
@@ -1698,6 +1779,8 @@ int main() {
   test_bound_layout_hash();
   test_live_host_tier_feedback_prevents_tier_mismatch();
   test_device_budget_bytes_forwarded_to_backend();
+  test_pool_padding_obeys_live_budget();
+  test_decode_pool_room_counts_against_padding();
   test_prefill_stationary_soft_ceil_no_cascade();
   test_multi_session_batched_decode_fast_path();
   std::printf("plan_allocator_facts_test: %d checks, %d failures\n", g_checks, g_fails);

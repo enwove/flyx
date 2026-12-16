@@ -282,6 +282,7 @@ class PagedRuntime {
   void probe_vmm_cost();
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
   void ensure_transition_streams();
+  void drain_transition_copies() noexcept;
   void release_transition_resources() noexcept;
   size_t active_host_lent_bytes() const noexcept;
   size_t active_pageable_lent_bytes() const noexcept;

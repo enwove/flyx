@@ -1388,6 +1388,26 @@ CommittedRoom committed_session_room(plan::SessionRoomInputs in, const Committed
 
 }  // namespace exec
 
+namespace {
+
+// Native WDDM reports a backend floor, WSL signals paged memory. Session
+// admission and the steady plan must agree on how much of that floor is paid.
+struct SessionKeep {
+  uint64_t kept = 0, session = 0;
+  bool wddm = false;
+};
+SessionKeep session_keep(uint64_t total, int64_t user_reserve, uint64_t live_floor, uint64_t device_floor,
+                         uint64_t granularity) {
+  const bool gpu_paged = os::gpu_memory_paged();
+  SessionKeep k;
+  k.wddm = plan::wddm_device_memory(gpu_paged, std::max(live_floor, device_floor));
+  k.kept = exec::session_device_reserve(total, gpu_paged, user_reserve, live_floor, device_floor, granularity);
+  k.session = plan::session_room_device_reserve(k.kept, k.wddm);
+  return k;
+}
+
+}  // namespace
+
 void Engine::note_paged_owner(bool live) {
   if (live) {
     paged_owners_.fetch_add(1, std::memory_order_acq_rel);
@@ -2260,9 +2280,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   uint64_t final_device_reserve = 0;
   uint64_t final_total_room = 0;
   if (have_post_lower_mi && post_lower_mi.total > 0) {
-    final_device_reserve = plan::paged_prefill_device_reserve(
-        post_lower_mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-        std::max(post_lower_mi.reserve_floor, device_.reserve_floor), post_lower_mi.granularity);
+    final_device_reserve = session_keep(post_lower_mi.total, opt_.vram_reserve, post_lower_mi.reserve_floor,
+                                        device_.reserve_floor, post_lower_mi.granularity)
+                               .session;
     final_total_room = post_lower_mi.total > final_device_reserve ? post_lower_mi.total - final_device_reserve : 0;
   }
   full_session_.layout = loaded_layout;
@@ -2393,8 +2413,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       // Less the room the decode pool may still grow into (decode_pool_fragment_room): an expert swap's, not a
       // session's.
       base.free = live.free - std::min(live.free, decode_pool_fragment_room());
-      base.reserve = exec::session_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                  live.reserve_floor, device_.reserve_floor, live.granularity);
+      base.reserve =
+          session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity)
+              .session;
       base.leased = ledger_.used();
       const exec::CommittedRoom committed = exec::committed_session_room(base, bills, counts);
       const plan::SessionRoomInputs& in = committed.in;
@@ -3974,6 +3995,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   // The pinned part comes off the RAM in compute_prefill_budgets; the rest of the sessions' host bytes (pageable) is
   // RAM too, taken off the RAM pool below: their host bytes once, never pinned and host both.
   const uint64_t pending_pageable_host = pending.host > pending.pinned ? pending.host - pending.pinned : 0;
+  bool device_wddm = false;  // WDDM memory, native or WSL2 (session_keep): the pad's floor gap and the remap pad
   // Always keep steady headroom whatever the platform and the sessions. On WDDM / paged GPU memory, once a session
   // opens its unpaged device allocation is already subtracted from mi.free, so dropping the pad lets post-prefill
   // decode layout expand into the DXGI local-segment cliff (silent WDDM page-out thrashing and OOM on the next
@@ -3986,12 +4008,14 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   // of --vram-reserve and the device floor, and an explicit reserve above the 768 MiB WDDM allocation floor owes no
   // floor gap.
   {
-    const uint64_t kept = exec::session_device_reserve(mi.total, in.gpu_memory_paged, opt_.vram_reserve,
-                                                       mi.reserve_floor, device_.reserve_floor, mi.granularity);
+    const SessionKeep keep =
+        session_keep(mi.total, opt_.vram_reserve, mi.reserve_floor, device_.reserve_floor, mi.granularity);
+    device_wddm = keep.wddm;
+    const uint64_t kept = keep.kept;
     // A decode budget also leaves out the room its pool may take past what the plan packs
-    // (decode_pool_fragment_room), so the expert swaps that use it stay inside this budget.
+    // (decode_pool_fragment_room): the PlanAllocator lets a decode layout use it on top of this budget.
     const uint64_t frag = shape.rows == 0 ? decode_pool_fragment_room() : 0;
-    const uint64_t pad = plan::steady_headroom_pad(kept, in.gpu_memory_paged, shape.rows == 0) + frag;
+    const uint64_t pad = plan::steady_headroom_pad(kept, keep.wddm, shape.rows == 0) + frag;
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
     if (opt_.verbose && shape.rows == 0)
@@ -4061,7 +4085,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       // Lowering a new temporary prefill plan releases any previously cached temporary plan first.
       const uint64_t prev_ws = unified_prefill_plans_.empty() ? 0 : unified_prefill_plan_ws_bytes_;
       in.pending_prefill_carried_device_bytes =
-          plan::prefill_workspace_growth(ws_bytes, prev_ws, in.gpu_memory_paged, mi.reserve_floor > 0);
+          plan::prefill_workspace_growth(ws_bytes, prev_ws, device_wddm);
     }
   }
 

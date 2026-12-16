@@ -10,6 +10,7 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
+#include "core/plan/use_timeline.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -933,6 +934,86 @@ void deep_depths_stay_defined() {
   check(same_walk(walk_at(n + 1, 0), at_n), "pull n + 1 emits and sizes the walk of pull n");
 }
 
+
+// Inkling-like reuse: weight W shared by two visits (steps 0 and 3), K/V written once and read by two consumers, two
+// sessions' private K/V of one layer apart by key, a row result whose two slices meet in one step.
+void use_timeline_follows_repeated_and_shared_uses() {
+  ResourceManifest m;
+  const int w = add(m, "w", ObjectKind::dense_weights, OwnerKind::layer, 0, 100);
+  ResourceObject kv;
+  kv.name = "kv";
+  kv.kind = ObjectKind::kv_exact;
+  kv.owner = {OwnerKind::visit, 0};
+  kv.bytes = 64;
+  kv.persistent = true;
+  kv.session_id = 1;
+  const int kv1 = m.add_object(kv);
+  kv.session_id = 2;
+  const int kv2 = m.add_object(kv);
+  const int rows = add(m, "rows", ObjectKind::row_result, OwnerKind::visit, 0, 40, 2);
+  m.steps.push_back(step("v0", 8, {{w, 0, 100}, {w, 0, 100}, {kv1, 0, 64, Access::read_write, 64}}));
+  m.steps.push_back(step("v1", 8, {{kv1, 0, 64}, {rows, 0, 20, Access::write, 20}}));
+  m.steps.push_back(step("v2", 8, {{kv1, 0, 64}, {rows, 1, 20, Access::write, 20, 0, 20, 20}}));
+  m.steps.push_back(step("v3", 8, {{w, 0, 100}, {rows, 0, 20}, {rows, 1, 20, Access::read, 0, 0, 20}}));
+  m.steps.push_back(step("head", 8, {}));
+  const plan::UseTimeline t(m);
+  ResourceManifest bad = m;
+  bad.steps[3].uses.push_back({99, 0, 1});
+  bad.steps[3].uses.push_back({-1, 0, 1});
+  const plan::UseTimeline tb(bad);
+  auto steps_of = [&](int id) { const auto u = t.uses(id); return std::vector<int>(u.begin(), u.end()); };
+  check(m.objects[size_t(kv1)].key != m.objects[size_t(kv2)].key && steps_of(kv2).empty(),
+        "two sessions' K/V of one visit are two objects: one session's uses never stand for the other's");
+  check(steps_of(w) == std::vector<int>{0, 3}, "a shared weight has one use per visit step, repeated uses merged");
+  check(steps_of(kv1) == std::vector<int>{0, 1, 2}, "K/V read by several consumers is one object, one use per step");
+  check(steps_of(rows) == std::vector<int>{1, 2, 3}, "a row result's slices are uses of one object");
+  check(tb.uses(99).empty() && tb.uses(-1).empty() && tb.objects() == int(m.objects.size()) &&
+            std::vector<int>(tb.uses(w).begin(), tb.uses(w).end()) == steps_of(w),
+        "a use naming no object is skipped");
+  check(t.next_use(w, 0) == 0 && t.next_use(w, 1) == 3 && t.next_use(w, 4) == plan::UseTimeline::kNever,
+        "next_use: the first use at or after the step");
+  check(t.cyclic_distance(w, 4) == 1 && t.cyclic_distance(w, 1) == 2 && t.cyclic_distance(w, 3) == 0 &&
+            t.cyclic_distance(kv2, 0) == plan::UseTimeline::kNever,
+        "cyclic_distance wraps past the last step when the steps run again");
+  check(t[size_t(kv1)].written && t[size_t(rows)].written && !t[size_t(w)].written && !t[size_t(kv2)].written, "written: any use that writes");
+  // The walk's reuse gap for the streamed shared weight is the pair of consecutive uses the timeline gives.
+  const auto r = plan::walk(m, plan::floor_plan(m));
+  bool gap = false;
+  for (const auto& g : r.gaps) gap |= g.piece.object == w && g.from == 0 && g.to == 3;
+  check(r.valid && gap, "the walk's gap for the shared weight spans its consecutive uses 0 -> 3");
+}
+
+// The residency solver's peak test: a streamed weight is on the card at step p exactly when its next use is within
+// pull_ahead steps (or, held, from its first pull to its last use), whatever the gaps between its uses.
+void next_use_predicts_streamed_weight_liveness() {
+  ResourceManifest m;
+  const int w = add(m, "w", ObjectKind::dense_weights, OwnerKind::layer, 0, 100);
+  const int other = add(m, "o", ObjectKind::dense_weights, OwnerKind::layer, 1, 7);
+  const std::vector<int> used = {0, 4, 5, 9};
+  for (int s = 0; s < 12; ++s) {
+    auto st = step("l", 4, {{other, 0, 7}});
+    if (std::find(used.begin(), used.end(), s) != used.end()) st.uses.push_back({w, 0, 100});
+    m.steps.push_back(std::move(st));
+  }
+  const plan::UseTimeline t(m);
+  for (int hold = 0; hold < 2; ++hold) {
+    for (int ahead = 1; ahead <= 4; ++ahead) {
+      auto wp = plan::floor_plan(m);
+      wp.keep[size_t(other)] = plan::Keep::resident;
+      wp.pull_ahead = ahead;
+      wp.hold_between_uses.assign(m.objects.size(), uint8_t(hold));
+      const auto r = plan::walk(m, wp);
+      check(r.valid, "the liveness walk is valid");
+      bool agree = true;
+      for (int p = 0; p < int(m.steps.size()); ++p) {
+        const bool on_card = r.steps[size_t(p)].streamed_bytes + r.steps[size_t(p)].prefetch_bytes == 100;
+        agree &= on_card == t.live(w, p, ahead, hold != 0);
+      }
+      check(agree, "next use within pull_ahead (held: first pull to last use) is the walk's on-card set");
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -955,6 +1036,8 @@ int main() {
   arena_failures_refuse_the_walk();
   reload_pull_never_crosses_previous_run();
   deep_depths_stay_defined();
+  use_timeline_follows_repeated_and_shared_uses();
+  next_use_predicts_streamed_weight_liveness();
   {
     ResourceManifest m = three_layers();
     plan::WalkOptions o;

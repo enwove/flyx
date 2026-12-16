@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/step_executor.h"
 
 #include "backends/cuda/runtime/paged/host_copy.h"
+#include "backends/cuda/runtime/paged/span_overlap.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/working_set.h"
 
@@ -16,179 +17,6 @@
 #include <tuple>
 
 namespace flyx::cuda::paged {
-
-size_t compute_stage_ring_bytes(const StepLists& lists) {
-  size_t max_piece = 0;
-  for (const auto& p : lists.stage_before_first) max_piece = std::max(max_piece, p.bytes);
-  for (const auto& st : lists.steps)
-    for (const auto& p : st.stage) max_piece = std::max(max_piece, p.bytes);
-  if (max_piece == 0) return 0;
-
-  const size_t align = max_piece >= 256 ? 256 : 1;
-  auto align_up = [&](size_t v) -> size_t { return align == 1 ? v : ((v + align - 1) & ~(align - 1)); };
-
-  const int ring_slots = std::max(1, lists.pull_ahead) + 1;
-  auto slot_for = [&](int64_t issuer) -> int {
-    int64_t s = issuer % ring_slots;
-    return int(s < 0 ? s + ring_slots : s);
-  };
-
-  enum class OpKind : uint8_t { alloc, tag, reclaim };
-  struct Op {
-    OpKind kind;
-    int id = 0;
-    size_t len = 0;
-    int slot = -1;
-  };
-  struct StageKey {
-    int object = -1;
-    int slice = 0;
-    size_t offset = 0;
-    size_t bytes = 0;
-    bool operator==(const StageKey& o) const = default;
-  };
-  struct StageKeyHash {
-    size_t operator()(const StageKey& k) const noexcept {
-      uint64_t h = uint64_t(uint32_t(k.object)) * 11400714819323198485ull;
-      h ^= uint64_t(uint32_t(k.slice)) * 14029467366897019727ull;
-      h ^= uint64_t(k.offset) * 1609587929392839161ull;
-      h ^= uint64_t(k.bytes) * 9650029242287828579ull;
-      return size_t(h ^ (h >> 33));
-    }
-  };
-
-  std::vector<Op> ops;
-  std::unordered_map<StageKey, std::deque<int>, StageKeyHash> pending;
-  std::unordered_set<int> staged_objs;
-  std::vector<size_t> alloc_len;
-  std::vector<int> alloc_slot;
-  std::vector<uint8_t> alloc_released;
-  size_t live_now = 0;
-  size_t peak_live = 0;
-  size_t front_idx = 0;
-
-  auto emit_stage = [&](const std::vector<StepPiece>& pieces) {
-    for (const auto& p : pieces) {
-      if (p.bytes == 0) continue;
-      const size_t len = align_up(p.bytes);
-      const int id = int(alloc_len.size());
-      alloc_len.push_back(len);
-      alloc_slot.push_back(-1);
-      alloc_released.push_back(0);
-      staged_objs.insert(p.object);
-      pending[{p.object, p.slice, p.offset, p.bytes}].push_back(id);
-      ops.push_back({OpKind::alloc, id, len, -1});
-      live_now += len;
-      peak_live = std::max(peak_live, live_now);
-    }
-  };
-  auto emit_pull = [&](const std::vector<StepPiece>& pieces, int slot) {
-    if (pending.empty()) return;
-    for (const auto& p : pieces) {
-      if (p.bytes == 0 || staged_objs.count(p.object) == 0) continue;
-      auto it = pending.find({p.object, p.slice, p.offset, p.bytes});
-      if (it != pending.end() && !it->second.empty()) {
-        const int aid = it->second.front();
-        it->second.pop_front();
-        if (it->second.empty()) pending.erase(it);
-        alloc_slot[size_t(aid)] = slot;
-        ops.push_back({OpKind::tag, aid, 0, slot});
-      }
-    }
-  };
-  auto emit_reclaim = [&](int slot) {
-    ops.push_back({OpKind::reclaim, 0, 0, slot});
-    for (size_t i = front_idx; i < alloc_len.size(); ++i) {
-      if (alloc_slot[i] == slot) alloc_released[i] = 1;
-    }
-    while (front_idx < alloc_len.size() && alloc_released[front_idx] != 0) {
-      live_now -= alloc_len[front_idx];
-      ++front_idx;
-    }
-  };
-
-  const int ahead = std::max(1, lists.pull_ahead);
-  emit_stage(lists.stage_before_first);
-  emit_pull(lists.pull_before_first, slot_for(-1));
-  for (size_t s = 0; s < lists.steps.size(); ++s) {
-    const int64_t done_issuer = int64_t(s) - int64_t(ahead);
-    if (done_issuer >= -1) emit_reclaim(slot_for(done_issuer));
-    const int cur = slot_for(int64_t(s));
-    emit_stage(lists.steps[s].stage);
-    emit_pull(lists.steps[s].pull_for_next, cur);
-  }
-
-  const size_t max_piece_aligned = align_up(max_piece);
-  const size_t lo = std::max(size_t(ring_slots) * max_piece_aligned, peak_live);
-  size_t hi = std::max(lo, peak_live + 2 * max_piece_aligned);
-
-  struct LiveSpan {
-    size_t off = 0;
-    int slot = -1;
-    bool released = false;
-  };
-  auto fits = [&](size_t cap) -> bool {
-    std::vector<LiveSpan> spans(alloc_len.size());
-    size_t f = 0, n_alloc = 0;
-    size_t head = 0, tail = 0;
-    for (const Op& op : ops) {
-      if (op.kind == OpKind::alloc) {
-        const size_t len = op.len;
-        if (f == n_alloc) {
-          head = 0;
-          tail = 0;
-        }
-        size_t off = 0;
-        if (tail >= head) {
-          if (cap - tail >= len) {
-            off = tail;
-            tail += len;
-          } else if (head >= len) {
-            off = 0;
-            tail = len;
-          } else {
-            return false;
-          }
-        } else {
-          if (head - tail >= len) {
-            off = tail;
-            tail += len;
-          } else {
-            return false;
-          }
-        }
-        spans[size_t(op.id)] = {off, -1, false};
-        ++n_alloc;
-      } else if (op.kind == OpKind::tag) {
-        spans[size_t(op.id)].slot = op.slot;
-      } else {
-        for (size_t i = f; i < n_alloc; ++i) {
-          if (spans[i].slot == op.slot) spans[i].released = true;
-        }
-        while (f < n_alloc && spans[f].released) ++f;
-        head = (f == n_alloc) ? 0 : spans[f].off;
-        if (f == n_alloc) tail = 0;
-      }
-    }
-    return true;
-  };
-
-  if (fits(lo)) return lo;
-  while (!fits(hi)) hi *= 2;
-  size_t l = align == 1 ? lo : (lo / align);
-  size_t h = align == 1 ? hi : ((hi + align - 1) / align);
-  while (l < h) {
-    const size_t mid = l + (h - l) / 2;
-    if (fits(mid * align)) h = mid;
-    else l = mid + 1;
-  }
-  const size_t res = h * align;
-  if (!fits(res)) {
-    throw std::logic_error("paged compute_stage_ring_bytes: binary search result (" + std::to_string(res) +
-                           " B) does not fit ring schedule");
-  }
-  return res;
-}
 
 StepExecutor::StepExecutor(ObjectTable& table, HostTransferEngine* transfer_engine) : table_(table) {
   if (transfer_engine) {
@@ -208,12 +36,10 @@ StepExecutor::~StepExecutor() {
 }
 
 void StepExecutor::preallocate_stage_ring(const StepLists& lists, size_t max_bytes) {
-  const size_t want = compute_stage_ring_bytes(lists);
-  if (want == 0) return;
-  size_t max_piece = 0;
-  for (const auto& p : lists.stage_before_first) max_piece = std::max(max_piece, p.bytes);
-  for (const auto& st : lists.steps)
-    for (const auto& p : st.stage) max_piece = std::max(max_piece, p.bytes);
+  const size_t want = lists.stage_ring_bytes;
+  const size_t max_piece = lists.largest_stage();
+  if (max_piece > want) throw std::invalid_argument("paged: stage piece exceeds planned ring capacity");
+  if (!want) return;
   stage_align_ = max_piece >= 256 ? 256 : 1;
 
   if (transfer_engine_->pass_stage_buf() && transfer_engine_->pass_stage_bytes() >= want) {
@@ -233,6 +59,8 @@ void StepExecutor::preallocate_stage_ring(const StepLists& lists, size_t max_byt
   if (want >= (size_t(64) << 20)) {
     constexpr size_t kSlack = size_t(32) << 20;
     constexpr size_t kRound = size_t(64) << 20;
+    if (want > std::numeric_limits<size_t>::max() - kSlack - (kRound - 1))
+      throw std::invalid_argument("paged: staging ring padding overflow");
     const size_t padded = ((want + kSlack + kRound - 1) / kRound) * kRound;
     alloc_bytes = (max_bytes >= want) ? std::min(padded, max_bytes) : want;
   }
@@ -248,8 +76,8 @@ void StepExecutor::preallocate_stage_ring(const StepLists& lists, size_t max_byt
 
 void StepExecutor::ensure_stage_pool() {
   if (!lists_) return;
-  const size_t want = compute_stage_ring_bytes(*lists_);
-  if (want == 0) return;
+  const size_t want = lists_->stage_ring_bytes;
+  if (!want) return;
   if (!transfer_engine_->pass_stage_buf() || transfer_engine_->pass_stage_bytes() < want) {
     preallocate_stage_ring(*lists_);
   }
@@ -688,14 +516,11 @@ void StepExecutor::ensure_ring(int pull_ahead) {
   pull_ahead_ = pull_ahead;
   if (pull_done_.size() == want) return;
   pull_done_.clear();
-  compute_done_.clear();
   wb_done_.clear();
   pull_done_.resize(want);
-  compute_done_.resize(want);
   wb_done_.resize(want);
   for (size_t i = 0; i < want; ++i) {
     pull_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
-    compute_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
     wb_done_[i].create(cudaEventDisableTiming | cudaEventBlockingSync);
   }
   pull_pending_.assign(want, 0);
@@ -703,7 +528,6 @@ void StepExecutor::ensure_ring(int pull_ahead) {
   wb_inflight_bytes_ = 0;
   pending_wb_.assign(want, {});
   pending_pull_clears_.assign(want, {});
-  arena_release_log_.clear();
   next_pull_pending_ = false;
 }
 
@@ -719,18 +543,6 @@ void StepExecutor::queue_pull_clears(size_t slot, const std::vector<StepPiece>& 
   if (slot >= pending_pull_clears_.size()) return;
   for (const auto& p : pieces) {
     if (p.bytes > 0) pending_pull_clears_[slot].push_back(p);
-  }
-}
-
-void StepExecutor::prune_arena_releases() {
-  while (!arena_release_log_.empty()) {
-    const size_t step = arena_release_log_.front().step_idx;
-    if (step < compute_done_step_.size()) {
-      const cudaError_t status = cudaEventQuery(compute_done_step_[step]);
-      if (status == cudaErrorNotReady) break;
-      CK(status);
-    }
-    arena_release_log_.pop_front();
   }
 }
 
@@ -973,37 +785,8 @@ bool StepExecutor::dirty_covered_by_pending(int object, size_t offset, size_t by
   return uncovered.empty();
 }
 
-void StepExecutor::check_no_release_pull_overlap(const std::vector<StepPiece>& release,
-                                                 const std::vector<StepPiece>& pull_for_next) const {
-  if (release.empty() || pull_for_next.empty()) return;
-  const size_t gran = table_.granule();
-  for (const auto& r : release) {
-    if (r.bytes == 0) continue;
-    for (const auto& p : pull_for_next) {
-      if (p.bytes == 0) continue;
-      if (r.arena_offset != kNoArenaOffset && p.arena_offset != kNoArenaOffset) {
-        if (r.arena_offset < p.arena_offset + p.bytes && p.arena_offset < r.arena_offset + r.bytes) {
-          throw std::logic_error("paged StepExecutor: release arena range [" + std::to_string(r.arena_offset) + ", " +
-                                 std::to_string(r.arena_offset + r.bytes) + ") overlaps in-flight pull_for_next [" +
-                                 std::to_string(p.arena_offset) + ", " + std::to_string(p.arena_offset + p.bytes) +
-                                 ")");
-        }
-        continue;
-      }
-      if (p.object != r.object) continue;
-      const size_t r_g0 = r.offset / gran;
-      const size_t r_g1 = (r.offset + r.bytes + gran - 1) / gran;
-      const size_t p_g0 = p.offset / gran;
-      const size_t p_g1 = (p.offset + p.bytes + gran - 1) / gran;
-      if (r_g0 < p_g1 && p_g0 < r_g1) {
-        throw std::logic_error("paged StepExecutor: release overlaps in-flight pull_for_next on object " +
-                               std::to_string(r.object));
-      }
-    }
-  }
-}
-
 void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t done_event) {
+  if (lists_) throw std::logic_error("paged: direct pull during a scheduled pass");
   issue_pull_timed(pieces, done_event, nullptr);
 }
 
@@ -1117,28 +900,6 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
   };
   auto emit_resolved_h2d = [&]() {
     if (resolved.empty()) return;
-    // Overlap-aware GPU WAR fence: prune completed GPU steps from arena_release_log_, then order copy_stream_
-    // after the highest still-in-flight step whose released arena interval overlaps this pull's destination
-    // (zero host stall; safe even when CPU submission runs arbitrarily many steps ahead of compute_stream_).
-    prune_arena_releases();
-    bool any_overlap = false;
-    size_t max_overlap_step = 0;
-    for (const auto& rel : arena_release_log_) {
-      for (const auto& r : resolved) {
-        const size_t p_lo = r.piece->arena_offset;
-        const size_t p_hi = p_lo + r.piece->bytes;
-        if (p_lo < rel.hi && rel.lo < p_hi) {
-          if (!any_overlap || rel.step_idx > max_overlap_step) {
-            any_overlap = true;
-            max_overlap_step = rel.step_idx;
-          }
-          break;
-        }
-      }
-    }
-    if (any_overlap && max_overlap_step < compute_done_step_.size()) {
-      CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[max_overlap_step], 0));
-    }
     if (evict_bridge_) {
       for (const auto& r : resolved) {
         evict_bridge_->wait_evict_fences_for_range(copy_stream_, r.piece->arena_offset,
@@ -1160,7 +921,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     while (i < resolved.size()) {
       if (resolved[i].pageable_direct) {
         const StepPiece& first = *resolved[i].piece;
-        copy_h2d_host_aware(arena_base + first.arena_offset, resolved[i].src, HostTier::pageable, first.bytes,
+        copy_h2d_host_aware(*transfer_engine_, arena_base + first.arena_offset, resolved[i].src, HostTier::pageable, first.bytes,
                             copy_stream_);
         stats_.h2d_bytes += first.bytes;
         trace_h2d_bytes += first.bytes;
@@ -1432,34 +1193,6 @@ void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
       }
     }
   }
-  // If any newly allocated arena range overlaps an in-flight D2H write-back on copy_stream_, order compute_stream_
-  // after that write-back's event (GPU-side wait, zero host stall) so compute never overwrites unread D2H bytes.
-  if (compute_stream_) {
-    for (size_t slot = 0; slot < wb_pending_.size(); ++slot) {
-      if (!wb_pending_[slot]) continue;
-      bool overlaps = false;
-      for (const auto& p : pieces) {
-        if (p.bytes == 0 || p.arena_offset == kNoArenaOffset) continue;
-        for (const auto& wb : pending_wb_[slot]) {
-          if (wb.arena_offset == kNoArenaOffset || wb.bytes == 0) continue;
-          if (p.arena_offset < wb.arena_offset + wb.bytes && wb.arena_offset < p.arena_offset + p.bytes) {
-            overlaps = true;
-            break;
-          }
-        }
-        if (overlaps) break;
-      }
-      if (overlaps) CK(cudaStreamWaitEvent(compute_stream_, wb_done_[slot], 0));
-    }
-    if (evict_bridge_) {
-      for (const auto& p : pieces) {
-        if (p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
-          evict_bridge_->wait_evict_fences_for_range(compute_stream_, p.arena_offset, p.arena_offset + p.bytes);
-        }
-      }
-    }
-  }
-
   // Phase 2: bind arena ranges (Keep::streamed, zero VMM) or acquire fixed-VA ranges (Keep::lent) atomically.
   std::vector<StepPiece> acquired;
   acquired.reserve(pieces.size());
@@ -1523,8 +1256,11 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   ensure_ring(lists.pull_ahead);
   if (lists.workspace_object >= 0) (void)table_.get(lists.workspace_object);
   for (const auto& step : lists.steps) {
-    check_no_release_pull_overlap(step.release, step.pull_for_next);
+    if (release_overlaps_pull(step.release, step.pull_for_next, table_.granule(), kNoArenaOffset,
+                              [](int) { return true; }))
+      throw std::logic_error("paged StepExecutor: release overlaps in-flight pull_for_next");
   }
+  fences_ = compile_arena_fences(lists);
 
   timed_h2d_.clear();
   timed_d2h_.clear();
@@ -1585,6 +1321,12 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
     if (compute_stream) CK(cudaEventRecord(trace_pass_start_ev_, compute_stream));
   }
 
+  if (compute_done_step_.size() < lists.steps.size()) {
+    compute_done_step_.resize(lists.steps.size());
+  }
+  for (size_t i = 0; i < fences_.size(); ++i) {
+    if (fences_[i].record_compute && !compute_done_step_[i]) compute_done_step_[i].create();
+  }
   lists_ = &lists;
   compute_stream_ = compute_stream;
   time_events_ = time_events;
@@ -1595,12 +1337,6 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   wb_inflight_bytes_ = 0;
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
-  if (compute_done_step_.size() < lists.steps.size()) {
-    const size_t prev = compute_done_step_.size();
-    compute_done_step_.resize(lists.steps.size());
-    for (size_t i = prev; i < compute_done_step_.size(); ++i) compute_done_step_[i].create();
-  }
-  arena_release_log_.clear();
   next_pull_pending_ = false;
   pass_acquisitions_.clear();  // tracking starts fresh; ranges from between passes are the caller's to release
   pass_promoted_.clear();
@@ -1689,6 +1425,18 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
       }
     }
 
+    // A ring slot from an older generation was already committed on reuse.
+    const int wb = fences_[step_index].compute_after_writeback;
+    if (wb >= 0 && step_index - size_t(wb) < wb_pending_.size()) {
+      const size_t slot = slot_for_issuer(wb);
+      if (wb_pending_[slot]) CK(cudaStreamWaitEvent(compute_stream_, wb_done_[slot], 0));
+    }
+    if (evict_bridge_) {
+      for_each_compute_write(step, lists_->workspace_object >= 0, [&](size_t offset, size_t bytes) {
+        evict_bridge_->wait_evict_fences_for_range(compute_stream_, offset, offset + bytes);
+      });
+    }
+
     // 1. Bind per-step workspace inside the pre-mapped transient streaming arena (zero VMM calls) when the walk
     // packed workspace into the arena, or delta-resize the fixed-VA workspace otherwise.
     const auto tws0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1707,26 +1455,6 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
       if (table_.get(ws_id).mapped_bytes > 0) {
         if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
         table_.unmap_device(ws_id, &stats_.vmm);
-      }
-      // Order compute_stream_ after any in-flight D2H write-back reading overlapping arena bytes (GPU-side wait).
-      if (compute_stream_) {
-        const size_t ws_lo = step.workspace_arena_offset;
-        const size_t ws_hi = ws_lo + step.workspace_bytes;
-        for (size_t slot = 0; slot < wb_pending_.size(); ++slot) {
-          if (!wb_pending_[slot]) continue;
-          bool overlaps = false;
-          for (const auto& wb : pending_wb_[slot]) {
-            if (wb.arena_offset == kNoArenaOffset || wb.bytes == 0) continue;
-            if (ws_lo < wb.arena_offset + wb.bytes && wb.arena_offset < ws_hi) {
-              overlaps = true;
-              break;
-            }
-          }
-          if (overlaps) CK(cudaStreamWaitEvent(compute_stream_, wb_done_[slot], 0));
-        }
-        if (evict_bridge_) {
-          evict_bridge_->wait_evict_fences_for_range(compute_stream_, ws_lo, ws_hi);
-        }
       }
       table_.bind_arena_range(ws_id, 0, step.workspace_bytes, step.workspace_arena_offset);
       PassAcquisition ws_acq;
@@ -1823,6 +1551,8 @@ void StepExecutor::issue_next_pull() {
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tpc0).count();
     }
     const auto tp0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const int producer = fences_[step_index].pull_after_compute;
+    if (producer >= 0) CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[size_t(producer)], 0));
     issue_pull_timed(step.pull_for_next, pull_done_[cur], record_events ? &timed_h2d_[step_index + 1] : nullptr);
     if (trace_enabled_) {
       trace_steps_[step_index].pull_enqueue_ms +=
@@ -1879,7 +1609,6 @@ void StepExecutor::end_step(size_t step_index) {
       }
     }
     if (has_rel) {
-      check_no_release_pull_overlap(step.release, step.pull_for_next);
       for (const auto& p : step.release) {
         if (p.object < 0) throw std::invalid_argument("paged StepExecutor::end_step: negative release object id");
         const auto& rec = table_.get(p.object);
@@ -1921,7 +1650,7 @@ void StepExecutor::end_step(size_t step_index) {
       }
     }
 
-    if (has_wb || has_rel || ws_in_arena) {
+    if (fences_[step_index].record_compute) {
       CK(cudaEventRecord(compute_done_step_[step_index], compute_stream_));
     }
 
@@ -1955,24 +1684,20 @@ void StepExecutor::end_step(size_t step_index) {
         if (p.bytes == 0) continue;
         const auto& rec = table_.get(p.object);
         const uint8_t* dev_src = table_.current_device_ptr(p.object, p.offset, p.bytes);
-        size_t wb_arena_off = p.arena_offset;
-        if (wb_arena_off == kNoArenaOffset && rec.is_arena_bound() && table_.stream_arena_ptr()) {
-          wb_arena_off = size_t(dev_src - table_.stream_arena_ptr());
-        }
         if (rec.host_tier == HostTier::pageable) {
           if (wb_slot_buf && p.bytes <= kMaxAsyncWbSlotBytes) {
             uint8_t* const bptr = wb_slot_buf + wb_bounce_off;
             wb_bounce_off += (p.bytes + 255u) & ~size_t(255u);
             CK(cudaMemcpyAsync(bptr, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
-            pending_wb_[cur].push_back({p.object, p.offset, p.bytes, wb_arena_off, bptr});
+            pending_wb_[cur].push_back({p.object, p.offset, p.bytes, bptr});
           } else {
-            copy_d2h_host_aware(rec.host_ptr() + p.offset, HostTier::pageable, dev_src, p.bytes, copy_stream_);
+            copy_d2h_host_aware(*transfer_engine_, rec.host_ptr() + p.offset, HostTier::pageable, dev_src, p.bytes, copy_stream_);
             table_.add_host_valid_range(p.object, p.offset, p.bytes);
             table_.clear_dirty_range(p.object, p.offset, p.bytes);
           }
         } else {
           CK(cudaMemcpyAsync(rec.host_ptr() + p.offset, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
-          pending_wb_[cur].push_back({p.object, p.offset, p.bytes, wb_arena_off, nullptr});
+          pending_wb_[cur].push_back({p.object, p.offset, p.bytes, nullptr});
         }
         stats_.d2h_bytes += p.bytes;
         ++stats_.write_back_ops;
@@ -1994,18 +1719,10 @@ void StepExecutor::end_step(size_t step_index) {
       }
     }
 
-    // Track arena intervals released by this step for overlap-aware GPU WAR fencing in subsequent issue_pull calls.
     if (has_rel || ws_in_arena) {
-      bool has_vmm_release = false;
-      bool has_arena_release = ws_in_arena;
-      for (const auto& p : step.release) {
-        if (p.bytes == 0) continue;
-        if (p.arena_offset != kNoArenaOffset)
-          has_arena_release = true;
-        else
-          has_vmm_release = true;
-      }
-
+      const bool has_vmm_release = std::any_of(step.release.begin(), step.release.end(), [](const StepPiece& p) {
+        return p.bytes && p.arena_offset == kNoArenaOffset;
+      });
       const auto tv0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
       if (has_vmm_release) {
         // Keep::lent VMM unmap does not synchronize GPU streams: wait until compute AND any overlapping in-flight
@@ -2036,20 +1753,8 @@ void StepExecutor::end_step(size_t step_index) {
             if (overlaps) commit_pending_pull_clears(slot);
           }
         }
-      } else if (has_arena_release) {
-        // Prune already-completed GPU steps and record every released arena interval tagged with step_index so any
-        // future overlapping H2D pull waits on compute_done_step_[step_index] even across deep CPU lookahead.
-        prune_arena_releases();
-        for (const auto& p : step.release) {
-          if (p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
-            arena_release_log_.push_back({step_index, p.arena_offset, p.arena_offset + p.bytes});
-          }
-        }
-        if (ws_in_arena) {
-          arena_release_log_.push_back(
-              {step_index, step.workspace_arena_offset, step.workspace_arena_offset + step.workspace_bytes});
-        }
       }
+
 
       // Two-phase persistent-dirty verification across ALL release pieces BEFORE unbinding or unmapping piece 0.
       for (const auto& p : step.release) {
@@ -2429,7 +2134,6 @@ void StepExecutor::reset_pass_state() noexcept {
   wb_inflight_bytes_ = 0;
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
-  arena_release_log_.clear();
   next_pull_pending_ = false;
   tracking_step_ = -1;
   timed_h2d_.clear();

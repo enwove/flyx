@@ -3,6 +3,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/checked_size.h"
+#include "backends/cuda/runtime/idle_reclaim.h"
 #include "backends/cuda/runtime/prefill_width.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
@@ -4259,6 +4260,19 @@ static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   return box;
 }
 
+namespace {
+
+// The session arena bypasses DevicePool. Return idle granules against the
+// same floor as device_pieces before asking the driver for that arena.
+void reclaim_idle_for_arena(flyx_bmodel* m, size_t arena_bytes) {
+  const size_t gran = vmm_supported() ? vmm_granularity() : 0;
+  const size_t need = gran ? vmm::round_up(arena_bytes, gran) : arena_bytes;
+  paged::PagePool& pool = m->paged->device_pool();
+  (void)reclaim_idle_for(pool, need, [] { return device_spare(pieces_floor()); });
+}
+
+}  // namespace
+
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const audit::Scope audit_scope("session", "session arena");
   const RowNeeds& n = m->need;
@@ -4307,6 +4321,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     if (s->arena_dev_bytes > 0) {
       // In pieces where the driver maps memory (Windows places them as allocations that small: kPiecesFloor); a
       // sequence only captured, never run, over one piece; else one allocation.
+      if (!s->capture_only && m->paged) reclaim_idle_for_arena(m, s->arena_dev_bytes);
       void* p = s->capture_only ? device_alias(s->arena_dev_bytes, &s->arena_pieces)
                                 : device_pieces(s->arena_dev_bytes, &s->arena_pieces);
       if (!p) {

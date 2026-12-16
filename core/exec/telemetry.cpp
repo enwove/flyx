@@ -140,8 +140,8 @@ void Telemetry::prefill(int id, int done, int total) {
     r->reused_tokens = done;
     r->prefill_at_ms = now;
   } else {
-    if (r->pending_prefill > 0) computed(r->pending_prefill, r->prefill_at_ms, now);
-    r->pending_prefill = std::max(0, done - r->prefilled);
+    const int delta = std::max(0, done - r->prefilled);
+    if (delta > 0) computed(delta, r->prefill_at_ms > 0 ? r->prefill_at_ms : r->started_ms, now);
     r->prefill_at_ms = now;
   }
   r->prefilled = done;
@@ -158,9 +158,7 @@ void Telemetry::tokens(int id, int n) {
     r->first_delivery_ms = now;
     r->first_delivery_tokens = n;
     const int extra = r->reused_tokens >= 0 ? std::max(0, r->prompt_tokens - r->prefilled) : 0;
-    const int flush = r->pending_prefill + extra;
-    if (flush > 0) computed(flush, r->prefill_at_ms > 0 ? r->prefill_at_ms : r->started_ms, now);
-    r->pending_prefill = 0;
+    if (extra > 0) computed(extra, r->prefill_at_ms > 0 ? r->prefill_at_ms : r->started_ms, now);
     r->prefilled = r->prompt_tokens;
     if (decoding_++ == 0) {  // the "now" speed starts over when decoding does
       points_.clear();
@@ -196,11 +194,6 @@ void Telemetry::finish(int id, RequestRecord r) {
   std::lock_guard<std::mutex> lock(mu_);
   for (size_t i = 0; i < running_.size(); ++i)
     if (running_[i].id == id) {
-      if (running_[i].pending_prefill > 0) {
-        computed(running_[i].pending_prefill,
-                 running_[i].prefill_at_ms > 0 ? running_[i].prefill_at_ms : running_[i].started_ms, now);
-        running_[i].pending_prefill = 0;
-      }
       if (running_[i].decoding && --decoding_ == 0) points_.clear();
       running_.erase(running_.begin() + static_cast<std::ptrdiff_t>(i));
       if (decoding_ == 0 &&

@@ -173,7 +173,6 @@ class Telemetry {
     std::string response_id;
     int session = 0;
     int prompt_tokens = 0, reused_tokens = -1, prefilled = 0, generated = 0, max_new_tokens = 0;
-    int pending_prefill = 0;  // latest submitted prefill pass, spread over its execution time once it finishes
     double started_ms = 0;  // steady clock
     double prefill_at_ms = 0;
     double first_delivery_ms = 0;
