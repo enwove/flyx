@@ -30,6 +30,8 @@
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
+#include "tests/common/check.h"
+#include "tests/common/exec_fixtures.h"
 
 namespace {
 
@@ -37,19 +39,6 @@ using namespace flyx;
 using namespace flyx::interfaces;
 using namespace flyx::plan;
 using namespace flyx::exec;
-
-int g_checks = 0;
-int g_fails = 0;
-
-void check_impl(bool ok, const char* expr, int line) {
-  ++g_checks;
-  if (!ok) {
-    ++g_fails;
-    std::fprintf(stderr, "FAIL kv_geometry_identity_test.cpp:%d: %s\n", line, expr);
-  }
-}
-
-#define CHECK(expr) check_impl(!!(expr), #expr, __LINE__)
 
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kVisits = 2;
@@ -228,46 +217,6 @@ ResourceManifest indexer_manifest(const ManifestRequest& req) {
   return m;
 }
 
-class GeoModel final : public Model {
- public:
-  explicit GeoModel(bool with_tree = true) : with_tree_(with_tree) {
-    tree_.name = "geo";
-    tree_.kind = ModuleKind::model;
-  }
-  const flyx_model_desc& desc() const override { return desc_; }
-  int drafters() const override { return 0; }
-  const char* drafter_name(int) const override { return "none"; }
-  const char* drafter() const override { return "none"; }
-  std::vector<int> draft_widths(int) const override { return {}; }
-  int block_drafts(int) const override { return 0; }
-  int trained_ctx() const override { return int(kCtx); }
-  bool kv_fp8_by_default() const override { return true; }
-  std::vector<flyx_node> prefill_program() const override { return {}; }
-  std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
-  const ModuleNode* model_tree() const override { return with_tree_ ? &tree_ : nullptr; }
-  ResourceManifest resource_manifest(const ManifestRequest& req) const override { return geo_manifest(req, &log); }
-  mutable BuildLog log;
-
- private:
-  bool with_tree_ = true;
-  flyx_model_desc desc_{};
-  ModuleNode tree_;
-};
-
-HardwareSpeeds test_speeds() {
-  HardwareSpeeds sp;
-  sp.pcie_h2d_bytes_per_ms = 24.0 * 1e6;
-  sp.pcie_d2h_bytes_per_ms = 22.0 * 1e6;
-  sp.stage_bytes_per_ms = 14.0 * 1e6;
-  sp.decode_copy_bytes_per_ms = 20.0 * 1e6;
-  sp.host_read_bytes_per_ms = 18.0 * 1e6;
-  sp.gpu_hbm_bytes_per_ms = 600.0 * 1e6;
-  sp.gpu_compute_flops_per_ms = 200.0 * 1e9;
-  sp.gpu_attn_flops_per_ms = 160.0 * 1e9;
-  sp.gemm_anchors = {{1, 8.0e9}, {64, 80.0e9}, {512, 160.0e9}, {4096, 200.0e9}};
-  return sp;
-}
-
 // The backend: what each set_resource_plan bound (its phase and the paged K/V objects it names).
 struct MockBackend {
   int calls = 0;
@@ -290,31 +239,23 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   }
   return 0;
 }
-int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
-int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
 int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 0u); }
 int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 1u); }
-int mock_clear(flyx_bmodel*) { return 0; }
 
 // The engine-owned parts every session's loop shares: one planner, one allocator, one backend (as Engine has).
 struct Harness {
-  GeoModel model;
-  HardwareSpeeds speeds = test_speeds();
+  BuildLog log;
+  flyx::test::StubModel model;
+  HardwareSpeeds speeds = flyx::test::default_test_speeds();
   UnifiedPlanner planner;
   PlanAllocator alloc;
   MockBackend mock;
-  flyx_backend_api api{};
+  flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
   int budget_queries = 0;
   int snapshots = 0;
-  explicit Harness(bool with_tree = true) : model(with_tree) {
-    api.abi_version = FLYX_BACKEND_ABI_VERSION;
-    api.struct_size = sizeof(flyx_backend_api);
-    api.reserve_resources = mock_reserve;
-    api.place_weights = mock_place;
-    api.enter_prefill = mock_enter_prefill;
-    api.enter_decode = mock_enter_decode;
-    api.clear_resources = mock_clear;
-  }
+  explicit Harness(bool with_tree = true)
+      : model([this](const ManifestRequest& req) { return geo_manifest(req, &log); }, "geo", with_tree,
+              /*with_region=*/false, int(kCtx)) {}
   LoopContext ctx() {
     LoopContext c;
     c.api = &api;
@@ -445,7 +386,7 @@ void test_steady_rounds_carry_session_geometry(bool with_tree) {
   CHECK(pf.plan.manifest_req.kv_geometry == off);
   const PreparedStep r1 = loop.prepare_step(round_at(kPrompt));
   CHECK(r1.ok && h.mock.calls == 2 && h.mock.last_phase == 1 && h.mock.kv_objects == 0);
-  const size_t builds = h.model.log.count();
+  const size_t builds = h.log.count();
   const uint64_t pres = h.planner.kv_geometry_resolutions(), ares = h.alloc.kv_geometry_resolutions();
   const int queries = h.budget_queries;
   const uint64_t hits0 = loop.steady_fast_path_hits(), skips0 = h.alloc.fast_path_skips();
@@ -455,11 +396,11 @@ void test_steady_rounds_carry_session_geometry(bool with_tree) {
   }
   CHECK(loop.steady_fast_path_hits() - hits0 >= 9 && h.alloc.fast_path_skips() - skips0 >= 9);
   CHECK(h.mock.calls == 2);                                   // no publish
-  CHECK(h.model.log.count() == builds);                       // no manifest built (no per-round probe)
+  CHECK(h.log.count() == builds);                       // no manifest built (no per-round probe)
   CHECK(h.budget_queries == queries);                         // no budget query
   CHECK(h.planner.kv_geometry_resolutions() == pres && pres == 1);  // one resolution, at the first step
   CHECK(h.alloc.kv_geometry_resolutions() == ares && ares == 1);
-  CHECK(h.model.log.refused == 0 && h.model.log.all_since(0, off.get()));
+  CHECK(h.log.refused == 0 && h.log.all_since(0, off.get()));
   CHECK(loop.bound_model().session.kv_geometry == off);       // the binding's own pointer, never replaced
 }
 
@@ -490,7 +431,7 @@ void test_treeless_requests_carry_geometry() {
   r.build_manifest = preq.build_manifest;
   const PreparedExecution e = h.alloc.prepare(r);
   CHECK(e.ok && h.mock.calls == 1 && h.mock.kv_objects == 0);
-  CHECK(h.model.log.count() > 0 && h.model.log.refused == 0 && h.model.log.all_since(0, off.get()));
+  CHECK(h.log.count() > 0 && h.log.refused == 0 && h.log.all_since(0, off.get()));
 }
 
 // The mid-decode rebalance evaluation builds its manifests on the session's geometry too (its own decode request).
@@ -500,10 +441,10 @@ void test_rebalance_carries_session_geometry() {
   UnifiedExecutionLoop loop;
   loop.bind(h.ctx(), binding(owner));
   CHECK(loop.prepare_step(prompt(kPrompt, 0)).ok && loop.prepare_step(round_at(kPrompt)).ok);
-  const size_t from = h.model.log.count();
+  const size_t from = h.log.count();
   ExpertHeatTable heat;
   (void)loop.evaluate_mid_decode_rebalance(round_at(kPrompt + 1), heat, 1.0, 64.0);
-  CHECK(h.model.log.count() > from && h.model.log.all_since(from, owner.get()) && h.model.log.refused == 0);
+  CHECK(h.log.count() > from && h.log.all_since(from, owner.get()) && h.log.refused == 0);
 }
 
 // Same session_id 0, other geometries, one planner and one allocator: the owner's paged K/V, an OFF session and a
@@ -529,10 +470,10 @@ void test_same_session_id_other_geometries_isolated() {
   // not its), never the owner's binding through the fast path, bound without paged K/V.
   int calls = h.mock.calls;
   const uint64_t wide_miss = h.planner.wide_cache_misses();
-  size_t from = h.model.log.count();
+  size_t from = h.log.count();
   const PreparedStep b0 = lb.prepare_step(prompt(kPrompt, 0));
   CHECK(b0.ok && !b0.plan.cache_hit && !b0.allocated.already_active && h.planner.wide_cache_misses() == wide_miss + 1);
-  CHECK(h.mock.calls == ++calls && h.mock.kv_objects == 0 && h.model.log.all_since(from, off.get()));
+  CHECK(h.mock.calls == ++calls && h.mock.kv_objects == 0 && h.log.all_since(from, off.get()));
   // Back to the owner: its rounds bind its own decode layout.
   const PreparedStep a1 = la.prepare_step(round_at(kPrompt));
   CHECK(a1.ok && h.mock.last_phase == 1 && h.mock.calls == ++calls && h.mock.kv_bytes == owner_kv);
@@ -540,9 +481,9 @@ void test_same_session_id_other_geometries_isolated() {
   // The OFF session's first round: its own decode layout (a miss: the owner's decode layout is keyed apart), its own compiled walk,
   // published; then steady on its own.
   const uint64_t home_miss = h.planner.decode_layout_cache_misses();
-  from = h.model.log.count();
+  from = h.log.count();
   const PreparedStep b1 = lb.prepare_step(round_at(kPrompt));
-  CHECK(h.model.log.count() > from && h.model.log.all_since(from, off.get()));
+  CHECK(h.log.count() > from && h.log.all_since(from, off.get()));
   CHECK(b1.ok && !b1.allocated.already_active && h.mock.calls == ++calls && h.mock.kv_objects == 0);
   CHECK(h.planner.decode_layout_cache_misses() > home_miss);
   CHECK(lb.prepare_step(round_at(kPrompt + 1)).allocated.already_active && h.mock.calls == calls);
@@ -554,16 +495,16 @@ void test_same_session_id_other_geometries_isolated() {
   CHECK(h.mock.kv_objects == 2 && h.mock.kv_bytes == owner_kv && h.alloc.compile_cache_hits() == chits + 1);
 
   // A wider kv_cap: the same objects and decisions, so the same layout hash; sized and bound as its own all the same.
-  from = h.model.log.count();
+  from = h.log.count();
   const PreparedStep w0 = lw.prepare_step(prompt(kPrompt, 0));
   CHECK(w0.ok && h.mock.calls == ++calls && h.mock.kv_bytes == wider_kv);
   const PreparedStep w1 = lw.prepare_step(round_at(kPrompt));
   CHECK(w1.ok && w1.allocated.layout_hash == a1.allocated.layout_hash);
   CHECK(!w1.allocated.already_active && h.mock.calls == ++calls && h.mock.kv_bytes == wider_kv);
-  CHECK(h.model.log.all_since(from, wider.get()));
+  CHECK(h.log.all_since(from, wider.get()));
   const PreparedStep a3 = la.prepare_step(round_at(kPrompt + 3));
   CHECK(a3.ok && !a3.allocated.already_active && h.mock.calls == ++calls && h.mock.kv_bytes == owner_kv);
-  CHECK(h.model.log.refused == 0);
+  CHECK(h.log.refused == 0);
 }
 
 // A rebind on the same geometry pointer, or on an equal one under a new pointer (a new Generation binding the same
@@ -577,20 +518,20 @@ void test_rebind_and_rebuild() {
   CHECK(loop.prepare_step(prompt(kPrompt, 0)).ok && loop.prepare_step(round_at(kPrompt)).ok);
   CHECK(loop.prepare_step(round_at(kPrompt + 1)).allocated.already_active);
   int calls = h.mock.calls;
-  size_t builds = h.model.log.count();
+  size_t builds = h.log.count();
   uint64_t pres = h.planner.kv_geometry_resolutions(), ares = h.alloc.kv_geometry_resolutions();
 
   loop.bind(h.ctx(), binding(g1));  // the same pointer
   PreparedStep r = loop.prepare_step(round_at(kPrompt + 2));
   CHECK(r.ok && r.plan.cache_hit && r.allocated.already_active && h.mock.calls == calls);
-  CHECK(h.model.log.count() == builds && h.planner.kv_geometry_resolutions() == pres &&
+  CHECK(h.log.count() == builds && h.planner.kv_geometry_resolutions() == pres &&
         h.alloc.kv_geometry_resolutions() == ares);
 
   const Geometry g1_again = std::make_shared<SessionKvGeometry>(*g1);  // equal content, a new pointer
   loop.bind(h.ctx(), binding(g1_again));
   r = loop.prepare_step(round_at(kPrompt + 3));
   CHECK(r.ok && r.plan.cache_hit && r.allocated.already_active && h.mock.calls == calls);
-  CHECK(h.model.log.count() == builds);
+  CHECK(h.log.count() == builds);
   CHECK(h.planner.kv_geometry_resolutions() == pres + 1 && h.alloc.kv_geometry_resolutions() == ares + 1);
   for (int i = 4; i < 8; ++i) CHECK(loop.prepare_step(round_at(kPrompt + i)).allocated.already_active);
   CHECK(h.planner.kv_geometry_resolutions() == pres + 1 && h.alloc.kv_geometry_resolutions() == ares + 1);
@@ -599,15 +540,15 @@ void test_rebind_and_rebuild() {
   // A rebuild: the session's caches were made again with more room (the binding's geometry replaced in place).
   const Geometry g2 = make_geometry(kOwnerCap + 512, KvHome::paged);
   loop.mutable_session_binding().kv_geometry = g2;
-  builds = h.model.log.count();
+  builds = h.log.count();
   r = loop.prepare_step(round_at(kPrompt + 8));
   CHECK(r.ok && !r.allocated.already_active && h.mock.calls == ++calls);
   CHECK(h.mock.kv_bytes == 2 * uint64_t(kOwnerCap + 512) * kKvRowBytes);
-  CHECK(h.model.log.count() > builds && h.model.log.all_since(builds, g2.get()));
-  builds = h.model.log.count();
+  CHECK(h.log.count() > builds && h.log.all_since(builds, g2.get()));
+  builds = h.log.count();
   for (int i = 9; i < 13; ++i) CHECK(loop.prepare_step(round_at(kPrompt + i)).allocated.already_active);
-  CHECK(h.mock.calls == calls && h.model.log.count() == builds);
-  CHECK(h.model.log.refused == 0);
+  CHECK(h.mock.calls == calls && h.log.count() == builds);
+  CHECK(h.log.refused == 0);
 }
 
 // Prompt -> rounds -> a continuation prompt whose first pass is narrowed (a checkpoint cut) -> rounds: every phase's
@@ -635,7 +576,7 @@ void test_phase_changes_and_narrowed_pass() {
   CHECK(loop.bound_model().session.kv_geometry == owner);
   for (int i = 0; i < 4; ++i) CHECK(loop.prepare_step(round_at(at + 512 + i)).ok);
   CHECK(h.mock.last_phase == 1 && h.mock.calls == 4);
-  CHECK(h.model.log.refused == 0 && h.model.log.all_since(0, owner.get()));
+  CHECK(h.log.refused == 0 && h.log.all_since(0, owner.get()));
 }
 
 // The load-time seed (phase 4) compiles under its session's geometry: a session of another geometry never binds the
@@ -713,10 +654,10 @@ void test_explicit_geometry_not_overwritten() {
   r.plan = &solved.plan;
   r.work = round_at(kPrompt);
   r.build_manifest = [&](const ManifestRequest& mr) { return h.model.resource_manifest(mr); };
-  const size_t from = h.model.log.count();
+  const size_t from = h.log.count();
   const PreparedExecution bound = h.alloc.prepare(r);
   CHECK(bound.ok && !bound.already_active && h.mock.kv_objects == 2);
-  CHECK(h.model.log.count() == from + 1 && h.model.log.all_since(from, owner.get()));
+  CHECK(h.log.count() == from + 1 && h.log.all_since(from, owner.get()));
 }
 
 // A frozen OFF geometry (paged_kv_off()) is never offered the paged kv_draft candidate: the counting builder
@@ -941,9 +882,9 @@ void test_short_session_loop_prefill_decode_rebalance() {
   CHECK(loop.bound_model().session.context_cap == kShortCtx && loop.bound_model().session.kv_geometry == geo);
 
   // The bug, reproduced through the real loop: the engine-global batch is refused by the short geometry.
-  int refused0 = h.model.log.refused;
+  int refused0 = h.log.refused;
   const PreparedStep bad = loop.prepare_step(engine_batch(kPrompt, 0));
-  CHECK(!bad.ok && h.model.log.refused > refused0 && h.mock.calls == 0);
+  CHECK(!bad.ok && h.log.refused > refused0 && h.mock.calls == 0);
 
   // Prefill (the whole remaining prompt, a narrowed first pass) at the session's capacity.
   WorkBatch pf_work = short_batch(kPrompt, 0, false, geo, kShortCtx);
@@ -982,19 +923,19 @@ void test_short_session_loop_prefill_decode_rebalance() {
   CHECK(loop.prepare_step(short_batch(1, at + kPrompt, true, geo, kShortCtx)).ok);
 
   // The mid-decode rebalance evaluation builds on the session's geometry at its capacity (no refusal).
-  const size_t builds = h.model.log.count();
-  refused0 = h.model.log.refused;
+  const size_t builds = h.log.count();
+  refused0 = h.log.refused;
   ExpertHeatTable heat;
   (void)loop.evaluate_mid_decode_rebalance(short_batch(1, at + kPrompt + 1, true, geo, kShortCtx), heat, 1.0, 64.0);
-  CHECK(h.model.log.count() > builds && h.model.log.all_since(builds, geo.get()) && h.model.log.refused == refused0);
+  CHECK(h.log.count() > builds && h.log.all_since(builds, geo.get()) && h.log.refused == refused0);
 
   // Past the session's capacity: refused by the geometry, never truncated to fit.
-  refused0 = h.model.log.refused;
+  refused0 = h.log.refused;
   const PreparedStep over = loop.prepare_step(short_batch(16, kShortCtx, false, geo, kShortCtx));
-  CHECK(!over.ok && h.model.log.refused > refused0);
-  refused0 = h.model.log.refused;
+  CHECK(!over.ok && h.log.refused > refused0);
+  refused0 = h.log.refused;
   const PreparedStep over_dec = loop.prepare_step(short_batch(1, kShortCtx + 16, true, geo, kShortCtx));
-  CHECK(!over_dec.ok && h.model.log.refused > refused0);
+  CHECK(!over_dec.ok && h.log.refused > refused0);
 }
 
 void test_short_session_reused_longer_capacity() {
@@ -1007,8 +948,8 @@ void test_short_session_reused_longer_capacity() {
   CHECK(loop.prepare_step(short_batch(kPrompt, 0, false, geo, cap)).ok);
   CHECK(h.mock.kv_bytes == 2 * uint64_t(cap + 2 * FLYX_MAX_ROWS) * kKvRowBytes);
   CHECK(loop.prepare_step(short_batch(1, kPrompt, true, geo, cap)).ok);
-  const int refused0 = h.model.log.refused;
-  CHECK(!loop.prepare_step(short_batch(16, cap, false, geo, cap)).ok && h.model.log.refused > refused0);
+  const int refused0 = h.log.refused;
+  CHECK(!loop.prepare_step(short_batch(16, cap, false, geo, cap)).ok && h.log.refused > refused0);
 }
 
 void test_short_session_off_label_and_static() {
@@ -1090,12 +1031,12 @@ void test_treeless_load_seeds_owner_caches() {
   const UnifiedPlan home_load = h.planner.solve_decode_layout(home_req(&load_bound, dec_work), kPrompt + 1);
   CHECK(home_load.ok && h.planner.decode_layout_cache_misses() == misses0 + 1 && h.planner.decode_layout_cache_hits() == hits0);
   if (!home_load.ok) return;
-  const size_t builds = h.model.log.count();
+  const size_t builds = h.log.count();
   hits0 = h.planner.decode_layout_cache_hits();
   misses0 = h.planner.decode_layout_cache_misses();
   const UnifiedPlan home_owner = h.planner.solve_decode_layout(home_req(&owner_bound, dec_work), kPrompt + 1);
   CHECK(home_owner.ok && h.planner.decode_layout_cache_hits() == hits0 + 1 && h.planner.decode_layout_cache_misses() == misses0);
-  CHECK(home_owner.layout_hash == home_load.layout_hash && h.model.log.count() == builds);
+  CHECK(home_owner.layout_hash == home_load.layout_hash && h.log.count() == builds);
   CHECK(same_kv_geometry_content(home_owner.manifest_req.kv_geometry.get(), owner_copy.get()));
 
   // A shrunken device budget is another home key: re-solved, never the stored plan served.
@@ -1190,7 +1131,7 @@ void test_treeless_load_seeds_owner_caches() {
     CHECK(!refused.ok && refused.failure == PrepareFailure::rejected && refused.budget_checked &&
           h.mock.calls == calls0);
   }
-  CHECK(h.model.log.refused == 0);
+  CHECK(h.log.refused == 0);
 }
 
 // The hosted caches' fetch quote (flyx_seq_size::qsa_round_bytes / qsa_prompt_bytes) rides in the geometry as a price:
@@ -1238,7 +1179,7 @@ void test_hosted_quote_is_price_not_identity() {
     g->hosted_prompt_row_bytes = prompt_row;
     return Geometry(g);
   };
-  const double h2d = test_speeds().pcie_h2d_bytes_per_ms;
+  const double h2d = flyx::test::default_test_speeds().pcie_h2d_bytes_per_ms;
   const Geometry q1 = hosted(24000000, 2400000);  // a round row 1 ms on the link, a prompt row 0.1 ms
   const Geometry q2 = hosted(48000000, 4800000);  // the same layout, twice the quote
   const Geometry q1_again = hosted(24000000, 2400000);
@@ -1320,7 +1261,7 @@ void test_hosted_quote_is_price_not_identity() {
     CHECK(h.planner.decode_layout_cache_misses() == misses + 1);                  // decode layout priced again under q2
     CHECK(r.plan.exec_ms > r0.plan.exec_ms + 0.5);                       // + 1 ms a round on the link
     CHECK(loop.prepare_step(round_at(kPrompt + 3)).allocated.already_active && h.mock.calls == calls);
-    CHECK(h.model.log.refused == 0);
+    CHECK(h.log.refused == 0);
   }
 }
 
@@ -1345,6 +1286,5 @@ int main() {
   test_short_session_off_label_and_static();
   test_treeless_load_seeds_owner_caches();
   test_hosted_quote_is_price_not_identity();
-  std::printf("kv_geometry_identity_test: %d checks, %d failures\n", g_checks, g_fails);
-  return g_fails == 0 ? 0 : 1;
+  return flyx::test::finish("kv_geometry_identity_test");
 }

@@ -25,6 +25,8 @@
 #include "core/plan/steady_knapsack_dp.h"
 #include "core/plan/step_work.h"
 #include "core/plan/unified_planner.h"
+#include "tests/common/check.h"
+#include "tests/common/exec_fixtures.h"
 
 namespace {
 
@@ -32,19 +34,6 @@ using namespace flyx;
 using namespace flyx::interfaces;
 using namespace flyx::plan;
 using namespace flyx::exec;
-
-int g_checks = 0;
-int g_fails = 0;
-
-void check_impl(bool ok, const char* expr, int line) {
-  ++g_checks;
-  if (!ok) {
-    ++g_fails;
-    std::fprintf(stderr, "FAIL unified_execution_loop_test.cpp:%d: %s\n", line, expr);
-  }
-}
-
-#define CHECK(expr) check_impl(!!(expr), #expr, __LINE__)
 
 // Synthetic MoE + looped model (2 looped core layers visited 2x + 1 larger coda layer visited 1x)
 // that mirrors Inkling/Qwen3.5/Llama 2D offload structure purely in memory without touching a GGUF or GPU.
@@ -182,61 +171,12 @@ ResourceManifest build_synthetic_moe_manifest(const ManifestRequest& req, int n_
   return m;
 }
 
-class SyntheticModel final : public Model {
- public:
-  SyntheticModel() {
-    desc_ = {};
-    tree_.name = "synthetic_moe";
-    tree_.kind = ModuleKind::model;
-    ModuleNode reg;
-    reg.name = "core_region";
-    reg.kind = ModuleKind::region;
-    tree_.children.push_back(std::move(reg));
-  }
-  const flyx_model_desc& desc() const override { return desc_; }
-  int drafters() const override { return 0; }
-  const char* drafter_name(int) const override { return "none"; }
-  const char* drafter() const override { return "none"; }
-  std::vector<int> draft_widths(int) const override { return {}; }
-  int block_drafts(int) const override { return 0; }
-  int trained_ctx() const override { return 32768; }
-  bool kv_fp8_by_default() const override { return true; }
-  std::vector<flyx_node> prefill_program() const override { return {}; }
-  std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
-  const ModuleNode* model_tree() const override { return &tree_; }
-  ResourceManifest resource_manifest(const ManifestRequest& req) const override {
-    return build_synthetic_moe_manifest(req);
-  }
-  GeneratedManifest generate_tree_manifest(const ManifestRequest& req, const ManifestGenOptions& = {}) const override {
-    GeneratedManifest gm;
-    gm.manifest = build_synthetic_moe_manifest(req);
-    return gm;
-  }
-
- private:
-  flyx_model_desc desc_{};
-  ModuleNode tree_;
-};
-
-HardwareSpeeds make_test_speeds() {
-  HardwareSpeeds sp;
-  sp.pcie_h2d_bytes_per_ms = 24.0 * 1e6;          // 24 GB/s
-  sp.pcie_d2h_bytes_per_ms = 22.0 * 1e6;          // 22 GB/s
-  sp.stage_bytes_per_ms = 14.0 * 1e6;             // 14 GB/s
-  sp.decode_copy_bytes_per_ms = 20.0 * 1e6;       // 20 GB/s
-  sp.host_read_bytes_per_ms = 18.0 * 1e6;         // 18 GB/s
-  sp.cpu_cold_bytes_per_ms = 22.0 * 1e6;          // 22 GB/s (beats 18 GB/s PCIe host_read via CPU overlap)
-  sp.gpu_hbm_bytes_per_ms = 600.0 * 1e6;          // 600 GB/s
-  sp.gpu_compute_flops_per_ms = 200.0 * 1e9;      // 200 TFLOP/s
-  sp.gpu_attn_flops_per_ms = 160.0 * 1e9;
-  sp.gemm_anchors = {{1, 8.0e9}, {64, 80.0e9}, {512, 160.0e9}, {4096, 200.0e9}};
-  sp.cpu_cold_bit_exact_with_gpu = true;  // Synthetic evidence: auto-CPU cases below opt in explicitly.
-  // ABI 112 caps for the synthetic model's three physical layers, opted in like the evidence above: a HardwareSpeeds
-  // the backend has not filled has none, and no layer's cold experts go to the CPU then.
-  sp.cold_layer_caps.assign(3, FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT |
-                                   FLYX_COLD_CAP_GPU_MAPPED);
-  return sp;
+flyx::test::StubModel make_synthetic_model() {
+  return flyx::test::StubModel([](const ManifestRequest& req) { return build_synthetic_moe_manifest(req); },
+                               "synthetic_moe", /*with_tree=*/true, /*with_region=*/true);
 }
+
+HardwareSpeeds make_test_speeds() { return flyx::test::default_test_speeds(/*with_cpu_cold=*/true); }
 
 // Mock backend counting set_resource_plan invocations (verifies steady decode fast-path skips backend calls).
 struct MockBackendState {
@@ -244,9 +184,6 @@ struct MockBackendState {
   int last_phase = -1;
 };
 
-int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
-int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
-int mock_clear(flyx_bmodel*) { return 0; }
 int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
   auto* st = reinterpret_cast<MockBackendState*>(bm);
   ++st->set_plan_calls;
@@ -284,7 +221,7 @@ void test_scope_and_session_binding() {
   const uint64_t w_s2 = scoped_object_key(ObjectKind::dense_weights, l0, 0, ObjectScope::shared, 2);
   CHECK(w_s1 == w_s2);
 
-  SyntheticModel model;
+  auto model = make_synthetic_model();
   SessionBinding s1;
   s1.session_id = 42;
   s1.pos_begin = 65536;
@@ -302,7 +239,7 @@ void test_scope_and_session_binding() {
 }
 
 void test_2d_decode_layout_prioritizes_high_density_layers() {
-  SyntheticModel model;
+  auto model = make_synthetic_model();
   HardwareSpeeds speeds = make_test_speeds();
   UnifiedPlanner planner;
 
@@ -340,21 +277,14 @@ void test_2d_decode_layout_prioritizes_high_density_layers() {
 }
 
 void test_unified_loop_prefill_to_steady_decode_no_horizon() {
-  SyntheticModel model;
+  auto model = make_synthetic_model();
   HardwareSpeeds speeds = make_test_speeds();
   SpeedFeedbackQueue feedback_q;
   UnifiedPlanner planner;
   PlanAllocator allocator;
 
   MockBackendState mock_bm{};
-  flyx_backend_api mock_api{};
-  mock_api.abi_version = FLYX_BACKEND_ABI_VERSION;
-  mock_api.struct_size = sizeof(flyx_backend_api);
-  mock_api.reserve_resources = mock_reserve;
-  mock_api.place_weights = mock_place;
-  mock_api.enter_prefill = mock_enter_prefill;
-  mock_api.enter_decode = mock_enter_decode;
-  mock_api.clear_resources = mock_clear;
+  flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
 
   LoopContext lctx;
   lctx.api = &mock_api;
@@ -2765,17 +2695,10 @@ void test_p4c_active_decode_heat_and_ski_rental() {
 
   // The engine supplies budgets only. A preview must read resident experts from the allocator,
   // even immediately after a launch that needed only its identity.
-  SyntheticModel model;
+  auto model = make_synthetic_model();
   PlanAllocator allocator;
   MockBackendState backend{};
-  flyx_backend_api api{};
-  api.abi_version = FLYX_BACKEND_ABI_VERSION;
-  api.struct_size = sizeof(api);
-  api.reserve_resources = mock_reserve;
-  api.place_weights = mock_place;
-  api.enter_prefill = mock_enter_prefill;
-  api.enter_decode = mock_enter_decode;
-  api.clear_resources = mock_clear;
+  flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
   LoopContext ctx;
   ctx.model = &model;
   ctx.allocator = &allocator;
@@ -4109,10 +4032,5 @@ int main() {
   test_r6_amortization_policy_keys_home_and_wide();
   test_r6_policy_flip_changes_home_choice();
   test_r6_home_key_reads_rates_through_version_band();
-  if (g_fails > 0) {
-    std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
-    return 1;
-  }
-  std::printf("unified_execution_loop_test: PASSED (%d checks)\n", g_checks);
-  return 0;
+  return flyx::test::finish("unified_execution_loop_test");
 }

@@ -11,8 +11,6 @@
 
 namespace {
 
-#define CHECK(x) check(static_cast<bool>(x), #x)
-
 void test_system_classification() {
   using flyx::server::is_system_gpu_process;
   // Windows system & desktop compositor processes must never be closable.

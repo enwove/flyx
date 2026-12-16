@@ -8,6 +8,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/step_work.h"
+#include "tests/common/check.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,15 +20,6 @@
 #include <vector>
 
 namespace {
-
-int g_failed = 0;
-#define CHECK(cond)                                                    \
-  do {                                                                 \
-    if (!(cond)) {                                                     \
-      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-      ++g_failed;                                                      \
-    }                                                                  \
-  } while (0)
 
 using namespace flyx::plan;
 using namespace flyx::interfaces;
@@ -1030,10 +1022,5 @@ int main() {
   test_exact_kv_attribution_boundary();
   test_exact_short_prefill_tail_and_decode_gate();
   test_exact_write_only_and_geometry_get_no_split();
-  if (g_failed) {
-    std::fprintf(stderr, "hbm_dedupe_test: %d checks failed\n", g_failed);
-    return 1;
-  }
-  std::printf("hbm_dedupe_test: ok\n");
-  return 0;
+  return flyx::test::finish("hbm_dedupe_test");
 }

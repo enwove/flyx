@@ -26,6 +26,8 @@
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
+#include "tests/common/check.h"
+#include "tests/common/exec_fixtures.h"
 
 namespace {
 
@@ -33,107 +35,18 @@ using namespace flyx;
 using namespace flyx::interfaces;
 using namespace flyx::plan;
 using namespace flyx::exec;
+using flyx::test::BudgetProbe;
+using flyx::test::device_budget;
 
-int g_checks = 0;
-int g_fails = 0;
-
-void check_impl(bool ok, const char* expr, int line) {
-  ++g_checks;
-  if (!ok) {
-    ++g_fails;
-    std::fprintf(stderr, "FAIL load_bind_budget_test.cpp:%d: %s\n", line, expr);
-  }
-}
-
-#define CHECK(expr) check_impl(!!(expr), #expr, __LINE__)
-
-constexpr uint64_t kMiB = 1ull << 20;
-constexpr int kExperts = 4;
 constexpr int64_t kCtx = 16384;
 constexpr const char* kMockDiagnostic = "mock set_resource_plan refused (diagnostic-42)";
-
-// One layer (dense + 4 experts), embed/head, one visit's K/V and the row results (as in plan_allocator_facts_test).
-ResourceManifest tiny_manifest(const ManifestRequest& req) {
-  ResourceManifest m;
-  m.visits = 1;
-  const int rows = std::max(req.rows, 1);
-  const int64_t ctx = std::max<int64_t>(req.context, req.pos_begin + rows);
-  struct Ids {
-    int embed = -1, dense = -1, head = -1, kv = -1, rows = -1;
-    int exp[kExperts] = {-1, -1, -1, -1};
-  } ids;
-  auto add = [&](const char* name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int part = 0) {
-    ResourceObject o;
-    o.name = name;
-    o.kind = kind;
-    o.owner = owner;
-    o.part = part;
-    o.bytes = bytes;
-    o.persistent = kind == ObjectKind::kv_exact;
-    if (kind == ObjectKind::expert_group) {
-      o.expert_first = uint32_t(part);
-      o.expert_count = 1;
-    }
-    return m.add_object(std::move(o));
-  };
-  ids.embed = add("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, 4 * kMiB);
-  ids.dense = add("L0.dense", ObjectKind::dense_weights, {OwnerKind::layer, 0}, 4 * kMiB);
-  for (int e = 0; e < kExperts; ++e) ids.exp[e] = add("L0.exp", ObjectKind::expert_group, {OwnerKind::layer, 0}, 8 * kMiB, e);
-  ids.head = add("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 4 * kMiB);
-  ids.kv = add("V0.kv", ObjectKind::kv_exact, {OwnerKind::visit, 0}, uint64_t(ctx) * 1024ull);
-  ids.rows = add("rows", ObjectKind::row_result, {OwnerKind::region, 0}, uint64_t(rows) * 8192ull);
-  const uint64_t rb = m.objects[size_t(ids.rows)].bytes;
-  {
-    ResourceStep s;
-    s.kind = StepKind::embed;
-    s.name = "embed";
-    s.rows = rows;
-    s.uses.push_back(StepUse{ids.embed, 0, 4 * kMiB, Access::read});
-    s.uses.push_back(StepUse{ids.rows, 0, rb, Access::write, rb});
-    m.steps.push_back(std::move(s));
-  }
-  {
-    ResourceStep s;
-    s.kind = StepKind::layer;
-    s.name = "v0";
-    s.visit = 0;
-    s.physical_layer = 0;
-    s.rows = rows;
-    s.uses.push_back(StepUse{ids.rows, 0, rb, Access::read_write, rb});
-    s.uses.push_back(StepUse{ids.dense, 0, 4 * kMiB, Access::read});
-    s.uses.push_back(StepUse{ids.kv, 0, m.objects[size_t(ids.kv)].bytes,
-                             req.pos_begin > 0 ? Access::read_write : Access::write, uint64_t(rows) * 1024ull});
-    for (int e = 0; e < kExperts; ++e) s.uses.push_back(StepUse{ids.exp[e], 0, 8 * kMiB, Access::read});
-    m.steps.push_back(std::move(s));
-  }
-  {
-    ResourceStep s;
-    s.kind = StepKind::head;
-    s.name = "head";
-    s.rows = 1;
-    s.uses.push_back(StepUse{ids.rows, 0, rb, Access::read});
-    s.uses.push_back(StepUse{ids.head, 0, 4 * kMiB, Access::read});
-    m.steps.push_back(std::move(s));
-  }
-  return m;
-}
-
-ManifestRequest solved_request(int phase, int rows) {
-  ManifestRequest mr;
-  mr.phase = phase == 1 ? ManifestPhase::decode : ManifestPhase::prefill;
-  mr.rows = phase == 1 ? 1 : rows;
-  mr.pass_rows = mr.rows;
-  mr.round_rows = 1;
-  mr.context = kCtx;
-  return mr;
-}
 
 // A planner-shaped plan carrying its manifest, request and walk as the planner's solves do (attach_solved), or —
 // with_manifest=false — only its walk plan (decisions by key, projected onto the manifest prepare builds).
 UnifiedPlan make_plan(int phase, int rows, const std::vector<int>& resident_experts, uint64_t layout_hash,
                       bool with_manifest = true) {
-  const ManifestRequest mr = solved_request(phase, rows);
-  const ResourceManifest m = tiny_manifest(mr);
+  const ManifestRequest mr = flyx::test::solved_manifest_request(phase, rows, kCtx);
+  const ResourceManifest m = flyx::test::build_tiny_moe_manifest(mr);
   UnifiedPlan p;
   p.ok = true;
   p.phase = phase;
@@ -159,25 +72,10 @@ UnifiedPlan make_plan(int phase, int rows, const std::vector<int>& resident_expe
   LayerResidency2D lr;
   lr.physical_layer = 0;
   lr.resident_experts = int(resident_experts.size());
-  lr.total_experts = kExperts;
+  lr.total_experts = flyx::test::kTinyMoeExperts;
   p.layers = {lr};
   if (!with_manifest) return p;
-  p.manifest = std::make_shared<ResourceManifest>(m);
-  p.manifest_req = mr;
-  PassWalkContract c;
-  c.phase = phase;
-  const WalkOptions o = pass_walk_options(c);
-  p.walk_result = walk(m, p.walk_plan, o);
-  p.walk_arena_mask = o.stream_arena_kind_mask;
-  p.walk_include_lent = o.include_lent_in_arena;
-  p.walk_granule_bytes = o.held_granule_bytes;
-  p.host_read_keys.clear();
-  p.host_compute_keys.clear();
-  p.off_gpu_keys.clear();
-  for (const auto& o2 : m.objects) {
-    const Keep k = p.walk_plan.keep[size_t(o2.id)];
-    if (k == Keep::host_read || k == Keep::streamed) p.off_gpu_keys.insert(o2.key);
-  }
+  flyx::test::attach_solved_plan(&p, m, mr);
   return p;
 }
 
@@ -187,9 +85,6 @@ struct MockBackend {
   std::vector<uint32_t> phases;  // phases of successful publishes, in order
 };
 
-int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
-int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
-int mock_clear(flyx_bmodel*) { return 0; }
 int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   auto* mock = reinterpret_cast<MockBackend*>(bm);
   ++mock->calls;
@@ -202,40 +97,10 @@ int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return 
 
 const char* mock_last_error() { return kMockDiagnostic; }
 
-// A live-budget query (the lctx.budget_for_shape stand-in) that counts its queries and records the asked shape.
-struct BudgetProbe {
-  int queries = 0;
-  std::optional<PrefillBudgets> answer;
-  HandPlanShape last{};
-  BudgetForShapeQueryFn fn() {
-    return [this](const HandPlanShape& s) {
-      ++queries;
-      last = s;
-      return answer;
-    };
-  }
-};
-
-PrefillBudgets device_budget(uint64_t bytes) {
-  PrefillBudgets b;
-  b.device_bytes = bytes;
-  return b;
-}
-
 struct Fixture {
   MockBackend mock;
-  flyx_backend_api api{};
+  flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode, mock_last_error);
   PlanAllocator alloc;
-  Fixture() {
-    api.abi_version = FLYX_BACKEND_ABI_VERSION;
-    api.struct_size = sizeof(flyx_backend_api);
-    api.reserve_resources = mock_reserve;
-    api.place_weights = mock_place;
-    api.enter_prefill = mock_enter_prefill;
-    api.enter_decode = mock_enter_decode;
-    api.clear_resources = mock_clear;
-    api.last_error = mock_last_error;
-  }
   // An AllocateRequest as make_base_areq builds it: the budget query reaches only a real prefill bind.
   AllocateRequest req(const UnifiedPlan* p, bool include_lent,
                       const BudgetForShapeQueryFn& budget_for_shape = {}) {
@@ -249,7 +114,7 @@ struct Fixture {
     r.work.is_decode_round = p->phase == 1;
     r.include_lent_in_arena = include_lent;
     if (p->phase == 0) r.budget_for_shape = budget_for_shape;
-    r.build_manifest = [](const ManifestRequest& mr) { return tiny_manifest(mr); };
+    r.build_manifest = [](const ManifestRequest& mr) { return flyx::test::build_tiny_moe_manifest(mr); };
     return r;
   }
 };
@@ -375,6 +240,5 @@ int main() {
   test_live_shrink_refuses_prefill();
   test_unknown_budget_refuses_prefill();
   test_prefill_backend_unknown_stops();
-  std::printf("load_bind_budget_test: %d checks, %d failures\n", g_checks, g_fails);
-  return g_fails == 0 ? 0 : 1;
+  return flyx::test::finish("load_bind_budget_test");
 }

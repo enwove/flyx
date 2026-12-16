@@ -5,6 +5,7 @@
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/unified_planner.h"
+#include "tests/common/check.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,15 +19,6 @@
 #include <vector>
 
 namespace {
-
-int g_failed = 0;
-#define CHECK(cond)                                                                                     \
-  do {                                                                                                  \
-    if (!(cond)) {                                                                                      \
-      std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                              \
-      ++g_failed;                                                                                       \
-    }                                                                                                   \
-  } while (0)
 
 using namespace flyx::plan;
 using namespace flyx::interfaces;
@@ -1267,10 +1259,5 @@ int main() {
   test_mapped_rate_has_one_source();
   test_stage_waits_for_prior_write_back_of_same_object();
   test_decode_pageable_expert_stage();
-  if (g_failed) {
-    std::fprintf(stderr, "host_tier_allocator_test: %d checks failed\n", g_failed);
-    return 1;
-  }
-  std::printf("host_tier_allocator_test: all checks passed\n");
-  return 0;
+  return flyx::test::finish("host_tier_allocator_test");
 }

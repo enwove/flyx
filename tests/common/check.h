@@ -60,3 +60,7 @@ inline int finish(std::string_view name) {
 }  // namespace flyx::test
 
 using flyx::test::check;
+
+#ifndef CHECK
+#define CHECK(expr) ::flyx::test::check(static_cast<bool>(expr), #expr)
+#endif

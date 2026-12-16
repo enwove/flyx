@@ -6,19 +6,11 @@
 #include <vector>
 
 #include "core/exec/shape_executor.h"
+#include "tests/common/check.h"
 
 namespace {
 
 using namespace flyx;
-
-int failures = 0;
-#define CHECK(cond)                                                       \
-  do {                                                                    \
-    if (!(cond)) {                                                        \
-      std::fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #cond); \
-      ++failures;                                                         \
-    }                                                                     \
-  } while (0)
 
 struct Fake {
   std::vector<flyx_layer_residency> layers;
@@ -297,6 +289,5 @@ int main() {
   CHECK(parse_decode_layout("planner", &d) && d == DecodeLayout::planner_choice);
   CHECK(!parse_decode_layout("sometimes", &d));
 
-  if (failures == 0) std::puts("shape_executor_test: ok");
-  return failures == 0 ? 0 : 1;
+  return flyx::test::finish("shape_executor_test");
 }
