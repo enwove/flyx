@@ -500,6 +500,12 @@ PoolLayout build_pool_layout(const ResourceManifest& m, const PoolLayoutRequest&
   return out;
 }
 
+uint64_t decode_pool_fragment_bytes(const std::vector<uint64_t>& largest_expert_bytes) {
+  uint64_t room = 0;
+  for (const uint64_t b : largest_expert_bytes) room += (b + kPoolSlotAlignment - 1) & ~(kPoolSlotAlignment - 1);
+  return room;
+}
+
 PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest& req, const PoolLayout* prev,
                               uint64_t ceiling_bytes, uint64_t hard_ceiling_bytes) {
   if (!prev || !prev->valid || prev->slots.empty()) return build_pool_layout(m, req);
@@ -571,7 +577,7 @@ PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest
   const std::vector<int> incoming_as_given = incoming;
   // Before moving any kept slot: the holes filled by size (fill_gaps_by_size) under the ceiling, then up to the hard
   // ceiling, whose room past the ceiling the caller holds for this (an expert swap on a full pool whose sizes do not
-  // match the holes it leaves; kDecodePoolFragmentBytes).
+  // match the holes it leaves; decode_pool_fragment_bytes).
   const uint64_t eff_hard = std::max(eff_ceiling, hard_ceiling_bytes);
   std::vector<uint64_t> tops{eff_ceiling};
   if (eff_hard > eff_ceiling) tops.push_back(eff_hard);

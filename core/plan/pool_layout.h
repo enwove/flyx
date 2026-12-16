@@ -72,10 +72,12 @@ PoolLayout build_pool_layout(const interfaces::ResourceManifest& manifest, const
 
 // Room a decode pool may take past the bytes its plan packs, so that an expert swap on a pool filled to within a few
 // MiB places its incoming objects in holes and at the tail instead of moving the slots that stay (update_pool_layout's
-// hard ceiling).  The steady decode budget leaves it out (steady_headroom_pad), so the pool's extent stays inside the
-// device memory the plan was given.  Sized from Qwen4-35B-A3B's swaps on a 16 GB card: after the holes are filled by
-// size, up to 64 MiB of experts (29 of ~2 MiB) found no hole.
-inline constexpr uint64_t kDecodePoolFragmentBytes = 64ull << 20;
+// hard ceiling).  One of each routed layer's largest experts (`largest_expert_bytes`: an entry per layer that routes
+// experts), each at the slot alignment: the holes a swap leaves are filled by size, and what finds no hole is the
+// experts a layer gains past the ones it gave up, placed among other layers' sizes.  The steady decode budget and the
+// sessions' room leave it out, so the pool's extent stays inside the device memory the plan was given.  On
+// Qwen4-35B-A3B (40 layers of 1.86-2.23 MiB experts) it is 80 MiB; the most its swaps on a 16 GB card needed was 64.
+uint64_t decode_pool_fragment_bytes(const std::vector<uint64_t>& largest_expert_bytes);
 
 // Incremental update of a previous decode pool layout: keeps unchanged slots at their exact previous offsets and
 // places the incoming objects around them, moving no kept slot where it can.  In order: best fit within

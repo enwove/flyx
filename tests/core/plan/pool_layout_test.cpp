@@ -1411,8 +1411,17 @@ void swap_fills_holes_by_size() {
         "with room past the ceiling the object no hole holds goes to the tail and nothing moves");
 }
 
+// The room past the packed bytes: one of each routed layer's largest experts, each at the slot alignment.
+void fragment_room() {
+  check(plan::decode_pool_fragment_bytes({}) == 0, "a model without routed layers gets no room past its pool");
+  const uint64_t a = plan::kPoolSlotAlignment;
+  check(plan::decode_pool_fragment_bytes({3 * a, 2 * a + 1, a - 7}) == 3 * a + 3 * a + a,
+        "the room is each routed layer's largest expert, at the slot alignment");
+}
+
 int main() {
   reverse_layer_order();
+  fragment_room();
   heat_orders_experts();
   refusals();
   dual_copy_watermark();

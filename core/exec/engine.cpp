@@ -3125,6 +3125,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     has_full_width_sample_ = true;
   }
   plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
+  {
+    const uint64_t frag = decode_pool_fragment_room();
+    plan_allocator_.set_decode_pool_fragment_bytes(frag);
+    if (opt_.verbose && frag > 0)
+      log::info("flyx: decode pool room past its plan for expert swaps: %.1f MiB", double(frag) / double(1ull << 20));
+  }
   auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool include_lent,
                             const plan::BudgetForShapeQueryFn& budget_for_shape = {}) {
     exec::AllocateRequest areq;
@@ -4299,9 +4305,17 @@ int Engine::unified_decode_round_width() const {
 uint64_t Engine::decode_pool_fragment_room() const {
   if (!model_) return 0;
   const flyx_model_desc& d = model_->desc();
-  for (int i = 0; i < d.n_blocks; ++i)
-    if (d.blocks[i].kind == FLYX_BLOCK_MOE && d.blocks[i].moe.n_experts > 1) return plan::kDecodePoolFragmentBytes;
-  return 0;
+  std::vector<uint64_t> largest;  // per routed block: an expert's bytes (its share of each expert tensor)
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE || b.moe.n_experts <= 1) continue;
+    uint64_t bytes = 0;
+    for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down})
+      if (w >= 0 && w < d.n_weights && d.weights[w].t)
+        bytes += (uint64_t(d.weights[w].t->nbytes) + uint64_t(b.moe.n_experts) - 1) / uint64_t(b.moe.n_experts);
+    largest.push_back(bytes);
+  }
+  return plan::decode_pool_fragment_bytes(largest);
 }
 
 int Engine::default_expert_group_size() const {
