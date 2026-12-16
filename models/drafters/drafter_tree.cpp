@@ -410,72 +410,51 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
     const int i = int(dr.states.size());
     dr.states.push_back({"drafter K/V " + std::to_string(i), kv, ObjectKind::kv_exact, true, i});
   };
+  auto merge_dims = [&](int hidden, int n_heads, int n_kv, int head_dim, int inter, int layers, int top_k, int vocab) {
+    any = true;
+    dr.dims.hidden = std::max(dr.dims.hidden, hidden);
+    dr.dims.n_heads = std::max(dr.dims.n_heads, n_heads);
+    dr.dims.n_kv = std::max(dr.dims.n_kv, n_kv);
+    dr.dims.head_dim = std::max(dr.dims.head_dim, head_dim);
+    dr.dims.inter = std::max(dr.dims.inter, inter);
+    dr.dims.n_experts += layers;
+    dr.dims.top_k = std::max(dr.dims.top_k, top_k);
+    dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab);
+  };
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
     if (blk.kind == FLYX_BLOCK_DFLASH2) {
       const auto& df = blk.dflash2;
-      any = true;
-      dr.dims.hidden = std::max(dr.dims.hidden, df.hidden);
-      dr.dims.n_heads = std::max(dr.dims.n_heads, df.n_heads);
-      dr.dims.n_kv = std::max(dr.dims.n_kv, df.n_kv);
-      dr.dims.head_dim = std::max(dr.dims.head_dim, df.head_dim);
-      dr.dims.inter = std::max(dr.dims.inter, df.inter);
-      dr.dims.n_experts += df.layers;
-      dr.dims.top_k = std::max(dr.dims.top_k, df.block);
-      dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab_out);
+      merge_dims(df.hidden, df.n_heads, df.n_kv, df.head_dim, df.inter, df.layers, df.block, vocab_out);
       stage_taps = std::max(stage_taps, df.n_taps);
       for (int i = 0; i < df.layers; ++i) add_kv(df.n_kv, df.head_dim, df.window);
       if (df.window > 0 && df.layers > 0) window_ctx = std::max(window_ctx, df.window);
       else window_ctx_only = false;
     } else if (blk.kind == FLYX_BLOCK_DSPINE) {
       const auto& sp = blk.dspine;
-      any = true;
       window_ctx_only = false;
-      dr.dims.hidden = std::max(dr.dims.hidden, sp.hidden);
-      dr.dims.n_heads = std::max(dr.dims.n_heads, sp.n_heads);
-      dr.dims.n_kv = std::max(dr.dims.n_kv, sp.n_kv);
-      dr.dims.head_dim = std::max(dr.dims.head_dim, sp.head_dim);
-      dr.dims.inter = std::max(dr.dims.inter, sp.inter);
-      dr.dims.n_experts += sp.layers;
-      dr.dims.top_k = std::max(dr.dims.top_k, sp.block);
-      dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab_out);
+      merge_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.layers, sp.block, vocab_out);
       stage_taps = std::max(stage_taps, sp.n_taps);
       for (int i = 0; i < sp.layers; ++i) add_kv(sp.n_kv, sp.head_dim, sp.window);
     } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
       const auto& e = blk.eagle4;
-      any = true;
       window_ctx_only = false;
       generic_ctx = true;
-      dr.dims.hidden = std::max(dr.dims.hidden, e.hidden);
-      dr.dims.n_heads = std::max(dr.dims.n_heads, e.n_heads);
-      dr.dims.n_kv = std::max(dr.dims.n_kv, e.n_kv);
-      dr.dims.head_dim = std::max(dr.dims.head_dim, e.head_dim);
-      dr.dims.inter = std::max(dr.dims.inter, e.inter);
-      dr.dims.n_experts += 1;
-      dr.dims.top_k = std::max(dr.dims.top_k, 1);
-      dr.dims.shared_inter = std::max(dr.dims.shared_inter, e.vocab > 0 ? e.vocab : vocab_out);
+      merge_dims(e.hidden, e.n_heads, e.n_kv, e.head_dim, e.inter, 1, 1, e.vocab > 0 ? e.vocab : vocab_out);
       stage_taps = std::max(stage_taps, e.n_taps);
     } else if (blk.kind == FLYX_BLOCK_MTP) {
       window_ctx_only = false;  // its context reads its rows' tokens and hidden states, every row (even a refused one's)
       if (!mtp_weight_parts_refusal(d, b).empty()) continue;
       const flyx_attn_block& a = d.blocks[blk.mtp.attn].attn;
       const flyx_block& f = d.blocks[blk.mtp.mlp];
-      any = true;
       generic_ctx = true;
-      dr.dims.hidden = std::max(dr.dims.hidden, a.hidden);
-      dr.dims.n_heads = std::max(dr.dims.n_heads, a.n_heads);
-      dr.dims.n_kv = std::max(dr.dims.n_kv, a.n_kv);
-      dr.dims.head_dim = std::max(dr.dims.head_dim, a.head_dim);
-      dr.dims.inter = std::max(dr.dims.inter, f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter);
-      dr.dims.n_experts += 1;
-      dr.dims.top_k = std::max(dr.dims.top_k, 1);
-      dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab_out);
+      merge_dims(a.hidden, a.n_heads, a.n_kv, a.head_dim, f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter, 1, 1,
+                 vocab_out);
     } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
       const auto& g = blk.kv_shared_mtp;
-      any = true;
       window_ctx_only = false;
       generic_ctx = true;
-      dr.dims.hidden = std::max(dr.dims.hidden, g.hidden);
+      merge_dims(g.hidden, 0, 0, 0, 0, g.layers, 1, g.vocab > 0 ? g.vocab : vocab_out);
       for (int i = 0; i < g.layers; ++i) {
         const auto& a = d.blocks[g.first_layer + 2 * i].attn;
         const auto& f = d.blocks[g.first_layer + 2 * i + 1].mlp;
@@ -484,31 +463,17 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
         dr.dims.head_dim = std::max(dr.dims.head_dim, a.head_dim);
         dr.dims.inter = std::max(dr.dims.inter, f.inter);
       }
-      dr.dims.n_experts += g.layers;
-      dr.dims.top_k = std::max(dr.dims.top_k, 1);
-      dr.dims.shared_inter = std::max(dr.dims.shared_inter, g.vocab > 0 ? g.vocab : vocab_out);
     } else if (blk.kind == FLYX_BLOCK_DSPARK) {
       const auto& sp = blk.dspark;
-      any = true;
       window_ctx_only = false;
-      dr.dims.hidden = std::max(dr.dims.hidden, sp.hidden);
-      dr.dims.n_heads = std::max(dr.dims.n_heads, sp.n_heads);
-      dr.dims.n_kv = std::max(dr.dims.n_kv, sp.n_kv);
-      dr.dims.head_dim = std::max(dr.dims.head_dim, sp.head_dim);
-      dr.dims.inter = std::max(dr.dims.inter, sp.inter);
-      dr.dims.n_experts += sp.layers;
-      dr.dims.top_k = std::max(dr.dims.top_k, sp.block);
-      dr.dims.shared_inter = std::max(dr.dims.shared_inter, sp.vocab_out > 0 ? sp.vocab_out : vocab_out);
+      merge_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.layers, sp.block,
+                 sp.vocab_out > 0 ? sp.vocab_out : vocab_out);
       dr.dims.loop_rank = std::max(dr.dims.loop_rank, sp.markov_rank);
       for (int i = 0; i < sp.layers; ++i) add_kv(sp.n_kv, sp.head_dim, d.blocks[sp.first_layer + i].dspark_layer.window);
     } else if (blk.kind == FLYX_BLOCK_DV) {
       const auto& v = blk.dv;
-      any = true;
       window_ctx_only = false;
-      dr.dims.hidden = std::max(dr.dims.hidden, v.hidden);
-      dr.dims.n_experts += v.layers;
-      dr.dims.top_k = std::max(dr.dims.top_k, v.slots);
-      dr.dims.shared_inter = std::max(dr.dims.shared_inter, v.vocab > 0 ? v.vocab : vocab_out);
+      merge_dims(v.hidden, 0, 0, 0, 0, v.layers, v.slots, v.vocab > 0 ? v.vocab : vocab_out);
     }
   }
   if (!any) return false;

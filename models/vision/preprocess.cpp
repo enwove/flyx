@@ -363,70 +363,57 @@ bool Qwen35VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_to
   const float mean[3] = {p_.image_mean[0], p_.image_mean[1], p_.image_mean[2]};
   const float inv_std[3] = {1.0f / p_.image_std[0], 1.0f / p_.image_std[1], 1.0f / p_.image_std[2]};
   const int bh_n = grid_h / M, bw_n = grid_w / M;
-  int p_idx = 0;
+  auto pack_patches = [&](auto&& fill_row) {
+    int p_idx = 0;
+    for (int bh = 0; bh < bh_n; ++bh) {
+      for (int bw = 0; bw < bw_n; ++bw) {
+        for (int mh = 0; mh < M; ++mh) {
+          for (int mw = 0; mw < M; ++mw) {
+            const int y0 = (bh * M + mh) * P;
+            const int x0 = (bw * M + mw) * P;
+            float* dst = out->patches.data() + size_t(p_idx) * size_t(patch_dim);
+            for (int py = 0; py < P; ++py) {
+              float* d0 = dst + size_t(py) * size_t(P);
+              float* d1 = d0 + pp;
+              float* d2 = d1 + pp;
+              fill_row(size_t(y0 + py) * size_t(rw) + size_t(x0), d0, d1, d2);
+            }
+            for (int t = 1; t < T_p; ++t)
+              std::memcpy(dst + size_t(t) * size_t(slice_dim), dst, size_t(slice_dim) * sizeof(float));
+            ++p_idx;
+          }
+        }
+      }
+    }
+  };
   if (direct_u8) {
     float lut[3][256];
     for (int c = 0; c < 3; ++c)
       for (int v = 0; v < 256; ++v) lut[c][v] = (float(v) * inv255 - mean[c]) * inv_std[c];
     const uint8_t* rgb = img.rgb.data();
-    for (int bh = 0; bh < bh_n; ++bh) {
-      for (int bw = 0; bw < bw_n; ++bw) {
-        for (int mh = 0; mh < M; ++mh) {
-          for (int mw = 0; mw < M; ++mw) {
-            const int y0 = (bh * M + mh) * P;
-            const int x0 = (bw * M + mw) * P;
-            float* dst = out->patches.data() + size_t(p_idx) * size_t(patch_dim);
-            for (int py = 0; py < P; ++py) {
-              const uint8_t* srow = rgb + (size_t(y0 + py) * size_t(rw) + size_t(x0)) * 3;
-              float* d0 = dst + size_t(py) * size_t(P);
-              float* d1 = d0 + pp;
-              float* d2 = d1 + pp;
-              for (int px = 0; px < P; ++px) {
-                d0[px] = lut[0][srow[0]];
-                d1[px] = lut[1][srow[1]];
-                d2[px] = lut[2][srow[2]];
-                srow += 3;
-              }
-            }
-            for (int t = 1; t < T_p; ++t)
-              std::memcpy(dst + size_t(t) * size_t(slice_dim), dst, size_t(slice_dim) * sizeof(float));
-            ++p_idx;
-          }
-        }
+    pack_patches([&](size_t offset, float* d0, float* d1, float* d2) {
+      const uint8_t* srow = rgb + offset * 3;
+      for (int px = 0; px < P; ++px, srow += 3) {
+        d0[px] = lut[0][srow[0]];
+        d1[px] = lut[1][srow[1]];
+        d2[px] = lut[2][srow[2]];
       }
-    }
+    });
   } else {
     const float* rdata = resized.data();
-    for (int bh = 0; bh < bh_n; ++bh) {
-      for (int bw = 0; bw < bw_n; ++bw) {
-        for (int mh = 0; mh < M; ++mh) {
-          for (int mw = 0; mw < M; ++mw) {
-            const int y0 = (bh * M + mh) * P;
-            const int x0 = (bw * M + mw) * P;
-            float* dst = out->patches.data() + size_t(p_idx) * size_t(patch_dim);
-            for (int py = 0; py < P; ++py) {
-              const float* srow = rdata + (size_t(y0 + py) * size_t(rw) + size_t(x0)) * 3;
-              float* d0 = dst + size_t(py) * size_t(P);
-              float* d1 = d0 + pp;
-              float* d2 = d1 + pp;
+    pack_patches([&](size_t offset, float* d0, float* d1, float* d2) {
+      const float* srow = rdata + offset * 3;
 #if defined(FLYX_VISION_SSE2)
-              norm_rgb_row_sse2(srow, P, inv255, mean, inv_std, d0, d1, d2);
+      norm_rgb_row_sse2(srow, P, inv255, mean, inv_std, d0, d1, d2);
 #else
-              for (int px = 0; px < P; ++px) {
-                const float* p = srow + size_t(px) * 3;
-                d0[px] = (p[0] * inv255 - mean[0]) * inv_std[0];
-                d1[px] = (p[1] * inv255 - mean[1]) * inv_std[1];
-                d2[px] = (p[2] * inv255 - mean[2]) * inv_std[2];
-              }
-#endif
-            }
-            for (int t = 1; t < T_p; ++t)
-              std::memcpy(dst + size_t(t) * size_t(slice_dim), dst, size_t(slice_dim) * sizeof(float));
-            ++p_idx;
-          }
-        }
+      for (int px = 0; px < P; ++px) {
+        const float* p = srow + size_t(px) * 3;
+        d0[px] = (p[0] * inv255 - mean[0]) * inv_std[0];
+        d1[px] = (p[1] * inv255 - mean[1]) * inv_std[1];
+        d2[px] = (p[2] * inv255 - mean[2]) * inv_std[2];
       }
-    }
+#endif
+    });
   }
 
   const int n_embeds = bh_n * bw_n;

@@ -629,34 +629,21 @@ bool found_of(const nlohmann::json& m, Found* f) {
   f->pipeline = str_field(m, "pipeline_tag"), f->gated = gated_field(m);
   return true;
 }
-}  // namespace
 
-bool search(const std::string& query, const std::string& sort, int limit, std::vector<Found>* out, std::string* err,
-            const std::string& cursor, std::string* next_cursor, bool gguf_only, HubOutcome* outcome) {
-  out->clear();
-  if (next_cursor) next_cursor->clear();
-  if (outcome) *outcome = {};
+bool fetch_model_list(const std::string& path_and_query, size_t max_bytes, nlohmann::json* out_json,
+                      std::string* next_cursor, std::string* err, HubOutcome* outcome) {
   if (offline()) {
     *err = "HF_HUB_OFFLINE is set: the Hub is not asked";
     return set_outcome(outcome, HubError::kUnreachable);
   }
-  const char* by = sort == "downloads" ? "downloads" : sort == "likes" ? "likes" : sort == "updated" ? "lastModified"
-                 : sort == "created" ? "createdAt" : "trendingScore";
   const auto ep = resolve_endpoint();
   os::HttpGet g;
-  // expand[]: returns GGUF architecture, timestamps, counts and gated status without full sibling file lists.
-  g.url = ep.value + "/api/models?" + (gguf_only ? "filter=gguf&" : "") + "direction=-1&sort=" + by + "&limit=" +
-          std::to_string(std::clamp(limit, 1, 100)) +
-          "&expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=createdAt"
-          "&expand[]=pipeline_tag&expand[]=gated" +
-          (gguf_only ? "" : "&expand[]=config") +
-          (query.empty() ? "" : "&search=" + detail::url_query(query)) +
-          (cursor.empty() ? "" : "&cursor=" + detail::url_query(cursor));
+  g.url = ep.value + path_and_query;
   g.headers = detail::auth_headers(ep);
   g.connect_timeout_s = 10, g.stall_timeout_s = 20;
   std::string body, link, net, retry_after;
   int status = 0;
-  if (!os::http_get_text(g, &body, &status, &net, 64u << 20, next_cursor ? &link : nullptr, &retry_after)) {
+  if (!os::http_get_text(g, &body, &status, &net, max_bytes, next_cursor ? &link : nullptr, &retry_after)) {
     *err = "cannot reach the Hub (" + net + ")";
     return set_outcome(outcome, HubError::kUnreachable);
   }
@@ -664,11 +651,34 @@ bool search(const std::string& query, const std::string& sort, int limit, std::v
     *err = "the Hub answered " + std::to_string(status);
     return set_outcome(outcome, error_for_status(status), sanitize_retry_after(retry_after));
   }
-  const auto j = nlohmann::json::parse(body, nullptr, false);
-  if (!j.is_array()) {
+  *out_json = nlohmann::json::parse(body, nullptr, false);
+  if (!out_json->is_array()) {
     *err = "the Hub's answer is not a list of repositories";
     return set_outcome(outcome, HubError::kBadAnswer);
   }
+  if (next_cursor) *next_cursor = extract_next_cursor(link);
+  return true;
+}
+}  // namespace
+
+bool search(const std::string& query, const std::string& sort, int limit, std::vector<Found>* out, std::string* err,
+            const std::string& cursor, std::string* next_cursor, bool gguf_only, HubOutcome* outcome) {
+  out->clear();
+  if (next_cursor) next_cursor->clear();
+  if (outcome) *outcome = {};
+  const char* by = sort == "downloads" ? "downloads" : sort == "likes" ? "likes" : sort == "updated" ? "lastModified"
+                 : sort == "created" ? "createdAt" : "trendingScore";
+  // expand[]: returns GGUF architecture, timestamps, counts and gated status without full sibling file lists.
+  const std::string path =
+      "/api/models?" + std::string(gguf_only ? "filter=gguf&" : "") + "direction=-1&sort=" + by + "&limit=" +
+      std::to_string(std::clamp(limit, 1, 100)) +
+      "&expand[]=gguf&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=createdAt"
+      "&expand[]=pipeline_tag&expand[]=gated" +
+      (gguf_only ? "" : "&expand[]=config") +
+      (query.empty() ? "" : "&search=" + detail::url_query(query)) +
+      (cursor.empty() ? "" : "&cursor=" + detail::url_query(cursor));
+  nlohmann::json j;
+  if (!fetch_model_list(path, 64u << 20, &j, next_cursor, err, outcome)) return false;
   for (const auto& m : j) {
     Found f;
     if (!found_of(m, &f)) continue;
@@ -684,7 +694,6 @@ bool search(const std::string& query, const std::string& sort, int limit, std::v
     }
     out->push_back(std::move(f));
   }
-  if (next_cursor) *next_cursor = extract_next_cursor(link);
   return true;
 }
 
@@ -822,38 +831,17 @@ bool adapters_of(const std::string& base, int limit, std::vector<Found>* out, st
     *err = "not a Hub repository name: " + base;
     return set_outcome(outcome, HubError::kInvalidName);
   }
-  if (offline()) {
-    *err = "HF_HUB_OFFLINE is set: the Hub is not asked";
-    return set_outcome(outcome, HubError::kUnreachable);
-  }
-  const auto ep = resolve_endpoint();
-  os::HttpGet g;
-  g.url = ep.value + "/api/models?filter=" + detail::url_query("base_model:adapter:" + base) +
-          "&sort=downloads&direction=-1&limit=" + std::to_string(std::clamp(limit, 1, 100)) +
-          "&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=createdAt&expand[]=gated" +
-          (cursor.empty() ? "" : "&cursor=" + detail::url_query(cursor));
-  g.headers = detail::auth_headers(ep);
-  g.connect_timeout_s = 10, g.stall_timeout_s = 20;
-  std::string body, link, net, retry_after;
-  int status = 0;
-  if (!os::http_get_text(g, &body, &status, &net, 16u << 20, next_cursor ? &link : nullptr, &retry_after)) {
-    *err = "cannot reach the Hub (" + net + ")";
-    return set_outcome(outcome, HubError::kUnreachable);
-  }
-  if (status != 200) {
-    *err = "the Hub answered " + std::to_string(status);
-    return set_outcome(outcome, error_for_status(status), sanitize_retry_after(retry_after));
-  }
-  const auto j = nlohmann::json::parse(body, nullptr, false);
-  if (!j.is_array()) {
-    *err = "the Hub's answer is not a list of repositories";
-    return set_outcome(outcome, HubError::kBadAnswer);
-  }
+  const std::string path =
+      "/api/models?filter=" + detail::url_query("base_model:adapter:" + base) +
+      "&sort=downloads&direction=-1&limit=" + std::to_string(std::clamp(limit, 1, 100)) +
+      "&expand[]=downloads&expand[]=likes&expand[]=lastModified&expand[]=createdAt&expand[]=gated" +
+      (cursor.empty() ? "" : "&cursor=" + detail::url_query(cursor));
+  nlohmann::json j;
+  if (!fetch_model_list(path, 16u << 20, &j, next_cursor, err, outcome)) return false;
   for (const auto& m : j) {
     Found f;
     if (found_of(m, &f)) out->push_back(std::move(f));
   }
-  if (next_cursor) *next_cursor = extract_next_cursor(link);
   return true;
 }
 

@@ -47,6 +47,25 @@ def _margin(row):
     return float(top2[0] - top2[1])
 
 
+def _verify_and_commit(target: Target, st, anchor: int, drafts: list[int], stop_ids, max_new: int, out: list[int],
+                       rounds: list[dict], taps=()):
+    p = st.pos
+    rows = [anchor] + drafts
+    trial = st.clone()
+    logits, _, _ = target.forward(rows, trial)
+    choice = [int(x) for x in torch.argmax(logits, dim=-1)]
+    n = 0
+    while n < len(drafts) and drafts[n] == choice[n] and choice[n] not in stop_ids:
+        n += 1
+    _, tapped, hn = target.forward(rows[: n + 1], st, taps=taps)
+    rounds.append({"pos": p, "anchor": anchor, "drafts": drafts, "choice": choice, "n": n})
+    for t in choice[: n + 1]:
+        out.append(t)
+        if t in stop_ids or len(out) >= max_new:
+            break
+    return rows, n, tapped, hn
+
+
 def greedy_spec(target: Target, draft: Draft, prompt, max_new, stop_ids=(), width=None, oracle=None):
     """width: drafts verified per round (<= draft.block_drafts). oracle(pos)->token|None overrides drafts (tests).
     A sequential drafter (EAGLE-4) drafts its rounds step by step (greedy_spec_eagle4)."""
@@ -67,22 +86,8 @@ def greedy_spec(target: Target, draft: Draft, prompt, max_new, stop_ids=(), widt
         drafts = drafts[:K]
         if oracle is not None:
             drafts = [oracle(p + 1 + i, d) for i, d in enumerate(drafts)]
-        rows = [anchor] + drafts
-        trial = st.clone()
-        logits, _, _ = target.forward(rows, trial)
-        choice = [int(x) for x in torch.argmax(logits, dim=-1)]
-        n = 0
-        while n < K and drafts[n] == choice[n] and choice[n] not in stop_ids:
-            n += 1
-        emit = choice[: n + 1]
-        # commit: rows 0..n become target state and draft context
-        _, taps, _ = target.forward(rows[: n + 1], st, taps=c.taps)
+        _, _, taps, _ = _verify_and_commit(target, st, anchor, drafts, stop_ids, max_new, out, rounds, taps=c.taps)
         draft.append_context(ds, _feats(taps, c.taps))
-        rounds.append({"pos": p, "anchor": anchor, "drafts": drafts, "choice": choice, "n": n})
-        for t in emit:
-            out.append(t)
-            if t in stop_ids or len(out) >= max_new:
-                break
     return out[:max_new], rounds
 
 
@@ -109,21 +114,9 @@ def greedy_spec_mtp(target: Target, mtp, prompt, max_new, width=3, stop_ids=(), 
                 d = oracle(p + 1 + i, d)
             drafts.append(d)
             tok = d
-        rows = [anchor] + drafts
-        trial = st.clone()
-        logits, _, _ = target.forward(rows, trial)
-        choice = [int(x) for x in torch.argmax(logits, dim=-1)]
-        n = 0
-        while n < width and drafts[n] == choice[n] and choice[n] not in stop_ids:
-            n += 1
-        _, _, hn = target.forward(rows[: n + 1], st)
+        rows, n, _, hn = _verify_and_commit(target, st, anchor, drafts, stop_ids, max_new, out, rounds)
         mtp.context(ms, hn[:n], rows[1: n + 1], p)
         pending = hn[n]
-        rounds.append({"pos": p, "anchor": anchor, "drafts": drafts, "choice": choice, "n": n})
-        for t in choice[: n + 1]:
-            out.append(t)
-            if t in stop_ids or len(out) >= max_new:
-                break
     return out[:max_new], rounds
 
 
@@ -140,20 +133,8 @@ def greedy_spec_eagle4(target: Target, draft, prompt, max_new, width=7, stop_ids
     out = [int(torch.argmax(logits[-1]))]
     rounds = []
     while len(out) < max_new and out[-1] not in stop_ids:
-        anchor, p = out[-1], st.pos
+        anchor = out[-1]
         drafts = draft.draft(ds, anchor, width, oracle)
-        rows = [anchor] + drafts
-        trial = st.clone()
-        logits, _, _ = target.forward(rows, trial)
-        choice = [int(x) for x in torch.argmax(logits, dim=-1)]
-        n = 0
-        while n < width and drafts[n] == choice[n] and choice[n] not in stop_ids:
-            n += 1
-        _, tapped, _ = target.forward(rows[: n + 1], st, taps=taps)
+        rows, n, tapped, _ = _verify_and_commit(target, st, anchor, drafts, stop_ids, max_new, out, rounds, taps=taps)
         draft.context(ds, _feats(tapped, taps), rows[: n + 1])
-        rounds.append({"pos": p, "anchor": anchor, "drafts": drafts, "choice": choice, "n": n})
-        for t in choice[: n + 1]:
-            out.append(t)
-            if t in stop_ids or len(out) >= max_new:
-                break
     return out[:max_new], rounds

@@ -475,12 +475,39 @@ def make_mtp(out_dir: str, cfg, gen):
     save_file({k: v.to(torch.bfloat16).contiguous() for k, v in W.items()}, os.path.join(out_dir, "mtp.safetensors"))
 
 
+def _add_qwen3_layer(W: dict, j: int, r, H: int, heads: int, kv: int, hd: int, inter: int):
+    p = f"layers.{j}."
+    W.update({
+        p + "input_layernorm.weight": 1 + 0.2 * r(H), p + "post_attention_layernorm.weight": 1 + 0.2 * r(H),
+        p + "self_attn.q_proj.weight": r(heads * hd, H, scale=H ** -0.5),
+        p + "self_attn.k_proj.weight": r(kv * hd, H, scale=H ** -0.5),
+        p + "self_attn.v_proj.weight": r(kv * hd, H, scale=H ** -0.5),
+        p + "self_attn.o_proj.weight": r(H, heads * hd, scale=(heads * hd) ** -0.5),
+        p + "self_attn.q_norm.weight": 1 + 0.2 * r(hd), p + "self_attn.k_norm.weight": 1 + 0.2 * r(hd),
+        p + "mlp.gate_proj.weight": r(inter, H, scale=H ** -0.5),
+        p + "mlp.up_proj.weight": r(inter, H, scale=H ** -0.5),
+        p + "mlp.down_proj.weight": r(H, inter, scale=inter ** -0.5)})
+
+
+def _save_drafter_hf(out_dir: str, W: dict, cfg: dict):
+    from safetensors.torch import save_file
+    save_file({k: (v if v.dtype == torch.int64 else v.to(torch.bfloat16)).contiguous() for k, v in W.items()},
+              os.path.join(out_dir, "model.safetensors"))
+    json.dump(cfg, open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8"), indent=1)
+
+
+def _copy_tok_files(src: str, dst: str):
+    os.makedirs(dst, exist_ok=True)
+    for f in os.listdir(src):
+        if f.endswith((".json", ".jinja", ".txt")) and not f.startswith(("config", "generation_config")):
+            shutil.copy(os.path.join(src, f), dst)
+
+
 def make_dspark(out_dir: str, vocab: int, mask_id: int, gen, target_layers: int, layer_ids, H=64, layers=2, heads=4,
                 kv=2, hd=32, inter=128, block=7, rank=16):
     """A DSpark drafter as DeepSpec saves one (Qwen3DSparkModel): plain decoder layers over the target's tapped hidden
     states, a vanilla Markov head and a confidence head (left out by the converter and the engine); its embedding and
     head random here (the engine and the reference take the target's, as DeepSpec's frozen copies are)."""
-    from safetensors.torch import save_file
     os.makedirs(out_dir, exist_ok=True)
     r = lambda *s, scale=1.0: (torch.randn(*s, generator=gen) * scale)  # noqa: E731
     n = len(layer_ids)
@@ -491,18 +518,7 @@ def make_dspark(out_dir: str, vocab: int, mask_id: int, gen, target_layers: int,
          "markov_head.markov_w2.weight": r(vocab, rank, scale=0.5),
          "confidence_head.proj.weight": r(1, H + rank, scale=(H + rank) ** -0.5), "confidence_head.proj.bias": r(1)}
     for j in range(layers):
-        p = f"layers.{j}."
-        W.update({
-            p + "input_layernorm.weight": 1 + 0.2 * r(H), p + "post_attention_layernorm.weight": 1 + 0.2 * r(H),
-            p + "self_attn.q_proj.weight": r(heads * hd, H, scale=H ** -0.5),
-            p + "self_attn.k_proj.weight": r(kv * hd, H, scale=H ** -0.5),
-            p + "self_attn.v_proj.weight": r(kv * hd, H, scale=H ** -0.5),
-            p + "self_attn.o_proj.weight": r(H, heads * hd, scale=(heads * hd) ** -0.5),
-            p + "self_attn.q_norm.weight": 1 + 0.2 * r(hd), p + "self_attn.k_norm.weight": 1 + 0.2 * r(hd),
-            p + "mlp.gate_proj.weight": r(inter, H, scale=H ** -0.5),
-            p + "mlp.up_proj.weight": r(inter, H, scale=H ** -0.5),
-            p + "mlp.down_proj.weight": r(H, inter, scale=inter ** -0.5)})
-    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in W.items()}, os.path.join(out_dir, "model.safetensors"))
+        _add_qwen3_layer(W, j, r, H, heads, kv, hd, inter)
     cfg = {"architectures": ["Qwen3DSparkModel"], "model_type": "qwen3", "vocab_size": vocab, "hidden_size": H,
            "intermediate_size": inter, "num_hidden_layers": layers, "num_attention_heads": heads,
            "num_key_value_heads": kv, "head_dim": hd, "rms_norm_eps": 1e-6, "rope_theta": 1000000.0,
@@ -510,7 +526,7 @@ def make_dspark(out_dir: str, vocab: int, mask_id: int, gen, target_layers: int,
            "mask_token_id": mask_id, "target_layer_ids": list(layer_ids), "num_anchors": 512,
            "enable_confidence_head": True, "confidence_head_with_markov": True, "markov_rank": rank,
            "markov_head_type": "vanilla", "tie_word_embeddings": False}
-    json.dump(cfg, open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8"), indent=1)
+    _save_drafter_hf(out_dir, W, cfg)
 
 
 def write_golden_dspark(path, out_json, prompts, vocab):
@@ -535,7 +551,6 @@ def write_golden_dspark(path, out_json, prompts, vocab):
 
 def make_draft(out_dir: str, vocab: int, mask_id: int, gen, H=64, layers=2, heads=4, kv=2, hd=32,
                inter=128, taps=(2, 5, 7), block=16, ktaps=2, group=16, rank=16, topk=16):
-    from safetensors.torch import save_file
     G = H // group
     r = lambda *s, scale=1.0: (torch.randn(*s, generator=gen) * scale)  # noqa: E731
     W = {"fc.weight": r(H, len(taps) * H, scale=1 / math.sqrt(len(taps) * H)),
@@ -544,23 +559,13 @@ def make_draft(out_dir: str, vocab: int, mask_id: int, gen, H=64, layers=2, head
          "candidate_selector.successor_codebook": r(vocab, rank, scale=0.5),
          "candidate_selector.hidden_projection.weight": r(rank, H, scale=1 / math.sqrt(H))}
     for j in range(layers):
+        _add_qwen3_layer(W, j, r, H, heads, kv, hd, inter)
         p = f"layers.{j}."
-        W.update({
-            p + "input_layernorm.weight": 1 + 0.2 * r(H), p + "post_attention_layernorm.weight": 1 + 0.2 * r(H),
-            p + "self_attn.q_proj.weight": r(heads * hd, H, scale=H ** -0.5),
-            p + "self_attn.k_proj.weight": r(kv * hd, H, scale=H ** -0.5),
-            p + "self_attn.v_proj.weight": r(kv * hd, H, scale=H ** -0.5),
-            p + "self_attn.o_proj.weight": r(H, heads * hd, scale=(heads * hd) ** -0.5),
-            p + "self_attn.q_norm.weight": 1 + 0.2 * r(hd), p + "self_attn.k_norm.weight": 1 + 0.2 * r(hd),
-            p + "mlp.gate_proj.weight": r(inter, H, scale=H ** -0.5),
-            p + "mlp.up_proj.weight": r(inter, H, scale=H ** -0.5),
-            p + "mlp.down_proj.weight": r(H, inter, scale=inter ** -0.5)})
         for c in ("attention_conv", "mlp_conv"):
             base = 0.3 * r(2, ktaps, H)
             base[:, 0] += 1.0
             W[p + c + ".base_kernel"] = base
             W[p + c + ".kernel_projection.weight"] = r(2 * ktaps * G, H, scale=0.3 * H ** -0.5)
-    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in W.items()}, os.path.join(out_dir, "model.safetensors"))
     cfg = {"architectures": ["DFlash2DraftModel"], "speculators_model_type": "dflash2", "block_size": block,
            "mask_token_id": mask_id, "aux_hidden_state_layer_ids": list(taps), "draft_vocab_size": vocab,
            "conv_kernel_size": ktaps, "conv_group_size": group, "selector_rank": rank, "selector_top_k": topk,
@@ -571,7 +576,7 @@ def make_draft(out_dir: str, vocab: int, mask_id: int, gen, H=64, layers=2, head
                "intermediate_size": inter, "rms_norm_eps": 1e-6, "vocab_size": vocab,
                "layer_types": ["full_attention"] * layers,
                "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0}}}
-    json.dump(cfg, open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8"), indent=1)
+    _save_drafter_hf(out_dir, W, cfg)
 
 
 def make_dspine(out_dir: str, vocab: int, mask_id: int, target_layers: int, gen, H=64, layers=3, heads=4, kv=2,
@@ -579,7 +584,6 @@ def make_dspine(out_dir: str, vocab: int, mask_id: int, target_layers: int, gen,
     """A random DSpine drafter in its authors' layout (dflash_config with the code bridge; the bridge's tensors under
     selected_prefix_bridge., the layers' reads and writes stacked): what python/convert/flyx_convert/dspine.py
     reads.  Its own generator, so the assets made before it stay what they were."""
-    from safetensors.torch import save_file
     os.makedirs(out_dir, exist_ok=True)
     r = lambda *s, scale=1.0: (torch.randn(*s, generator=gen) * scale)  # noqa: E731
     one = lambda: torch.ones((), dtype=torch.int64)  # noqa: E731  (a tensor of its own each)
@@ -596,19 +600,7 @@ def make_dspine(out_dir: str, vocab: int, mask_id: int, target_layers: int, gen,
               b + "prev.weight": r(rank, code, scale=code ** -0.5), b + "out.weight": torch.zeros(code, rank),
               b + "independent_write_version": one(), b + "terminal_disabled_version": one()})
     for j in range(layers):
-        p = f"layers.{j}."
-        W.update({
-            p + "input_layernorm.weight": 1 + 0.2 * r(H), p + "post_attention_layernorm.weight": 1 + 0.2 * r(H),
-            p + "self_attn.q_proj.weight": r(heads * hd, H, scale=H ** -0.5),
-            p + "self_attn.k_proj.weight": r(kv * hd, H, scale=H ** -0.5),
-            p + "self_attn.v_proj.weight": r(kv * hd, H, scale=H ** -0.5),
-            p + "self_attn.o_proj.weight": r(H, heads * hd, scale=(heads * hd) ** -0.5),
-            p + "self_attn.q_norm.weight": 1 + 0.2 * r(hd), p + "self_attn.k_norm.weight": 1 + 0.2 * r(hd),
-            p + "mlp.gate_proj.weight": r(inter, H, scale=H ** -0.5),
-            p + "mlp.up_proj.weight": r(inter, H, scale=H ** -0.5),
-            p + "mlp.down_proj.weight": r(H, inter, scale=inter ** -0.5)})
-    save_file({k: (v if v.dtype == torch.int64 else v.to(torch.bfloat16)).contiguous() for k, v in W.items()},
-              os.path.join(out_dir, "model.safetensors"))
+        _add_qwen3_layer(W, j, r, H, heads, kv, hd, inter)
     cfg = {"architectures": ["DSpineDraftModel"], "model_type": "qwen3", "attention_bias": False, "block_size": block,
            "hidden_act": "silu", "hidden_size": H, "intermediate_size": inter, "num_hidden_layers": layers,
            "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "rms_norm_eps": 1e-6,
@@ -628,7 +620,7 @@ def make_dspine(out_dir: str, vocab: int, mask_id: int, target_layers: int, gen,
                "selected_prefix_terminal": False}}
     if window:  # as the 27B's drafter says it (the second pass over the last write; the same width)
         cfg["code_bridge_second_pass"] = {"first_exact": layers - 1, "head_topk": topk, "mode": "serial_table"}
-    json.dump(cfg, open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8"), indent=1)
+    _save_drafter_hf(out_dir, W, cfg)
 
 
 def make_dflash(out_dir: str, vocab: int, mask_id: int, target_layers: int, gen, H=64, layers=2, heads=4, kv=2,
@@ -636,24 +628,12 @@ def make_dflash(out_dir: str, vocab: int, mask_id: int, target_layers: int, gen,
     """A random DFlash drafter as z-lab publishes them (DFlashDraftModel: Qwen3 layers, fc and its norm, no
     convolutions or selector; block_size beside dflash_config, target_layer_ids the target layers whose outputs it
     reads).  Its own generator, so the assets made before it stay what they were."""
-    from safetensors.torch import save_file
     os.makedirs(out_dir, exist_ok=True)
     r = lambda *s, scale=1.0: (torch.randn(*s, generator=gen) * scale)  # noqa: E731
     W = {"fc.weight": r(H, len(taps) * H, scale=1 / math.sqrt(len(taps) * H)),
          "hidden_norm.weight": 1 + 0.2 * r(H), "norm.weight": 1 + 0.2 * r(H)}
     for j in range(layers):
-        p = f"layers.{j}."
-        W.update({
-            p + "input_layernorm.weight": 1 + 0.2 * r(H), p + "post_attention_layernorm.weight": 1 + 0.2 * r(H),
-            p + "self_attn.q_proj.weight": r(heads * hd, H, scale=H ** -0.5),
-            p + "self_attn.k_proj.weight": r(kv * hd, H, scale=H ** -0.5),
-            p + "self_attn.v_proj.weight": r(kv * hd, H, scale=H ** -0.5),
-            p + "self_attn.o_proj.weight": r(H, heads * hd, scale=(heads * hd) ** -0.5),
-            p + "self_attn.q_norm.weight": 1 + 0.2 * r(hd), p + "self_attn.k_norm.weight": 1 + 0.2 * r(hd),
-            p + "mlp.gate_proj.weight": r(inter, H, scale=H ** -0.5),
-            p + "mlp.up_proj.weight": r(inter, H, scale=H ** -0.5),
-            p + "mlp.down_proj.weight": r(H, inter, scale=inter ** -0.5)})
-    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in W.items()}, os.path.join(out_dir, "model.safetensors"))
+        _add_qwen3_layer(W, j, r, H, heads, kv, hd, inter)
     cfg = {"architectures": ["DFlashDraftModel"], "model_type": "qwen3", "attention_bias": False, "block_size": block,
            "dflash_config": {"mask_token_id": mask_id, "target_layer_ids": [t - 1 for t in taps]},
            "hidden_act": "silu", "hidden_size": H, "intermediate_size": inter, "num_hidden_layers": layers,
@@ -661,7 +641,7 @@ def make_dflash(out_dir: str, vocab: int, mask_id: int, target_layers: int, gen,
            "vocab_size": vocab, "num_target_layers": target_layers, "max_position_embeddings": 4096,
            "layer_types": ["full_attention"] * layers, "rope_scaling": None, "rope_theta": 1000000,
            "sliding_window": None, "use_sliding_window": False, "tie_word_embeddings": False}
-    json.dump(cfg, open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8"), indent=1)
+    _save_drafter_hf(out_dir, W, cfg)
 
 
 def make_eagle4(out_dir: str, vocab: int, target_layers: int, gen, H=64, heads=4, kv=2, hd=32, inter=128,
@@ -670,7 +650,6 @@ def make_eagle4(out_dir: str, vocab: int, target_layers: int, gen, H=64, heads=4
     embedding and hidden side by side, per-tap fc norms, the low-rank candidate head beside its own head; its
     embed_tokens a copy the engine does not read).  Its own generator, so the assets made before it stay what they
     were."""
-    from safetensors.torch import save_file
     os.makedirs(out_dir, exist_ok=True)
     r = lambda *s, scale=1.0: (torch.randn(*s, generator=gen) * scale)  # noqa: E731
     n = len(taps)
@@ -698,7 +677,6 @@ def make_eagle4(out_dir: str, vocab: int, target_layers: int, gen, H=64, heads=4
     W["efficient_lm_head_down_proj.weight"] = vt[:rank] * sv[:rank, None] ** 0.5 + \
         0.1 * W["efficient_lm_head_down_proj.weight"]
     W["efficient_lm_head.weight"] = u[:, :rank] * sv[None, :rank] ** 0.5 + 0.1 * W["efficient_lm_head.weight"]
-    save_file({k: v.to(torch.bfloat16).contiguous() for k, v in W.items()}, os.path.join(out_dir, "model.safetensors"))
     cfg = {"architectures": ["LlamaForCausalLMEagle4"], "model_type": "llama", "attention_bias": False,
            "attention_dropout": 0.0, "mlp_bias": False, "hidden_act": "silu", "hidden_size": H,
            "target_hidden_size": H, "intermediate_size": inter, "num_hidden_layers": 1, "num_attention_heads": heads,
@@ -711,7 +689,7 @@ def make_eagle4(out_dir: str, vocab: int, target_layers: int, gen, H=64, heads=4
            "rope_parameters": {"rope_theta": 10000000.0, "rope_type": "default"},
            "layer_types": ["sliding_attention" if window else "full_attention"],
            "use_sliding_window": bool(window), "sliding_window": window or None, "use_cache": True}
-    json.dump(cfg, open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8"), indent=1)
+    _save_drafter_hf(out_dir, W, cfg)
 
 
 def zlab_drafter(src: str, dst: str, target_layers: int, window: int = 0, block: int = 0, causal: bool = False):
@@ -860,10 +838,7 @@ def make_core(out: str):
     # GDN heads of 128 (Qwen3.5's): prefill takes the chunked recurrence on bf16
     # tensor cores, so these cases avoid near-ties as the NVFP4 ones do.
     gdir = os.path.join(out, "hf_gdn128")
-    os.makedirs(gdir, exist_ok=True)
-    for f in os.listdir(tdir):
-        if f.endswith((".json", ".jinja", ".txt")) and not f.startswith(("config", "generation_config")):
-            shutil.copy(os.path.join(tdir, f), gdir)
+    _copy_tok_files(tdir, gdir)
     make_target(gdir, vocab, gen, gdn_heads=(1, 2), gdn_dims=(128, 128))
     gpath = os.path.join(out, "tiny_gdn128.flyx")
     convert(gdir, gpath, ddir, log=lambda *_: None)
@@ -872,10 +847,7 @@ def make_core(out: str):
     # wide, with a value head of 32 and an MLP of 256, so every linear's K is a whole number of the kernels' tiles
     # of 128.  No golden outputs: gguf_e2e_test holds the CUDA backend to the float64 one on this file.
     wdir, wq = os.path.join(out, "hf_w4a4"), os.path.join(out, "hf_w4a4_nvfp4")
-    os.makedirs(wdir, exist_ok=True)
-    for f in os.listdir(tdir):
-        if f.endswith((".json", ".jinja", ".txt")) and not f.startswith(("config", "generation_config")):
-            shutil.copy(os.path.join(tdir, f), wdir)
+    _copy_tok_files(tdir, wdir)
     make_target(wdir, vocab, gen, gdn_dims=(32, 32), hidden=128, inter=256)
     make_nvfp4_dir(wdir, wq)
     convert(wq, os.path.join(out, "tiny_w4a4.flyx"), None, log=lambda *_: None, activations="nvfp4")
@@ -982,16 +954,15 @@ def make_core(out: str):
     lq = os.path.join(out, "hf_llama_nvfp4")
     make_nvfp4_dir(ldir, lq)
     convert(lq, os.path.join(out, "tiny_llama_nvfp4.flyx"), None, log=lambda *_: None, activations="bf16")
-    with open(os.path.join(out, "golden_llama.json"), encoding="utf-8") as f:
-        lprompts = [c["prompt"] for c in json.load(f)["cases"]]
-    with open(os.path.join(out, "golden_llama_nvfp4.json"), "w", encoding="utf-8") as f:
-        json.dump({"eos": [2], "plain_only": True, "cases": [{"prompt": p} for p in lprompts]}, f, indent=0)
     # The same NVFP4 linears with tiny_llama_lora.flyx's V-LoRA (bf16 adapters beside NVFP4 weights), held to its own
     # plain decoding as the file without it is.
     convert(lq, os.path.join(out, "tiny_llama_nvfp4_lora.flyx"), None, log=lambda *_: None, activations="bf16",
             lora_dir=os.path.join(out, "dv_tiny", "export_vlora"))
-    with open(os.path.join(out, "golden_llama_nvfp4_lora.json"), "w", encoding="utf-8") as f:
-        json.dump({"eos": [2], "plain_only": True, "cases": [{"prompt": p} for p in lprompts]}, f, indent=0)
+    with open(os.path.join(out, "golden_llama.json"), encoding="utf-8") as f:
+        lprompts = [c["prompt"] for c in json.load(f)["cases"]]
+    for name in ("golden_llama_nvfp4.json", "golden_llama_nvfp4_lora.json"):
+        with open(os.path.join(out, name), "w", encoding="utf-8") as f:
+            json.dump({"eos": [2], "plain_only": True, "cases": [{"prompt": p} for p in lprompts]}, f, indent=0)
     in_processes(goldens)
     # Held against golden.json (the adapter changes every case's tokens): after the goldens above.  Its own generator.
     n35 = make_qwen35_peft(out, tdir, prompts)
@@ -1186,6 +1157,24 @@ def make_llama_dv_lora(out: str, ldir: str, prompts) -> int:
     return vlora_golden(out, ldir, prompts, "export_dv_lora", 1.0, "golden_llama_dv_lora.json")
 
 
+def _save_and_check_peft(out: str, hf_dir: str, peft_name: str, saved: dict, tensors: dict, cfg: dict,
+                         golden_name: str, base_golden_name: str, prompts, scale: float, min_margin: float = 0.02) -> int:
+    from safetensors.torch import save_file
+    pdir = os.path.join(out, peft_name)
+    os.makedirs(pdir, exist_ok=True)
+    save_file(saved, os.path.join(pdir, "adapter_model.safetensors"))
+    json.dump(cfg, open(os.path.join(pdir, "adapter_config.json"), "w", encoding="utf-8"), indent=1)
+    golden = os.path.join(out, golden_name)
+    kept = write_golden_hf(hf_dir, golden, prompts, min_margin=min_margin, lora=(tensors, scale))
+    base = {tuple(c["prompt"]): c["tokens"]
+            for c in json.load(open(os.path.join(out, base_golden_name), encoding="utf-8"))["cases"]}
+    for c in json.load(open(golden, encoding="utf-8"))["cases"]:
+        plain = base.get(tuple(c["prompt"]))
+        if plain is not None and plain[:len(c["tokens"])] == c["tokens"]:
+            raise RuntimeError(f"{golden_name}: the adapter leaves {c['prompt']}'s tokens the plain model's")
+    return kept
+
+
 def make_qwen3_peft(out: str, q3dir: str, prompts) -> int:
     """A LoRA adapter for the tiny Qwen3 as Hugging Face PEFT saves one (peft_qwen3/: adapter_config.json and
     adapter_model.safetensors, the engine's --lora; core/modelfile/peft_dir.cpp): rank 6, lora_alpha 12 (scale 2: a rank
@@ -1194,7 +1183,6 @@ def make_qwen3_peft(out: str, q3dir: str, prompts) -> int:
     zeros beside those with one), float32 values that bf16 holds (the engines run adapters in bf16); and its golden
     tokens from transformers in float64 with it merged (golden_qwen3_lora.json; write_golden_hf).  The adapter changes
     every case's tokens.  Returns the prompts kept.  Its own generator: nothing above changes."""
-    from safetensors.torch import save_file
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(q3dir)
     rank, alpha, layers = 6, 12, (0, 1, 2)
@@ -1211,22 +1199,12 @@ def make_qwen3_peft(out: str, q3dir: str, prompts) -> int:
             p = f"base_model.model.model.layers.{l}.{blk}.{name}_proj"
             saved[p + ".lora_A.weight"], saved[p + ".lora_B.weight"] = a, b
             tensors[f"L{l}.{name}.lora_a"], tensors[f"L{l}.{name}.lora_b"] = a, b
-    pdir = os.path.join(out, "peft_qwen3")
-    os.makedirs(pdir, exist_ok=True)
-    save_file(saved, os.path.join(pdir, "adapter_model.safetensors"))
-    json.dump({"peft_type": "LORA", "task_type": "CAUSAL_LM", "base_model_name_or_path": "tiny_qwen3", "r": rank,
-               "lora_alpha": alpha, "lora_dropout": 0.0, "bias": "none", "use_rslora": False, "use_dora": False,
-               "fan_in_fan_out": False, "target_modules": [n + "_proj" for n in shapes],
-               "layers_to_transform": list(layers)},
-              open(os.path.join(pdir, "adapter_config.json"), "w", encoding="utf-8"), indent=1)
-    golden = os.path.join(out, "golden_qwen3_lora.json")
-    kept = write_golden_hf(q3dir, golden, prompts, lora=(tensors, alpha / rank))
-    base = {tuple(c["prompt"]): c["tokens"]
-            for c in json.load(open(os.path.join(out, "golden_qwen3.json"), encoding="utf-8"))["cases"]}
-    for c in json.load(open(golden, encoding="utf-8"))["cases"]:
-        if base.get(tuple(c["prompt"])) == c["tokens"]:
-            raise RuntimeError(f"golden_qwen3_lora.json: the adapter leaves {c['prompt']}'s tokens the plain model's")
-    return kept
+    peft_cfg = {"peft_type": "LORA", "task_type": "CAUSAL_LM", "base_model_name_or_path": "tiny_qwen3", "r": rank,
+                "lora_alpha": alpha, "lora_dropout": 0.0, "bias": "none", "use_rslora": False, "use_dora": False,
+                "fan_in_fan_out": False, "target_modules": [n + "_proj" for n in shapes],
+                "layers_to_transform": list(layers)}
+    return _save_and_check_peft(out, q3dir, "peft_qwen3", saved, tensors, peft_cfg,
+                                "golden_qwen3_lora.json", "golden_qwen3.json", prompts, alpha / rank)
 
 
 def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
@@ -1237,7 +1215,6 @@ def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
     each head's gate after its q and the value heads tiled, so the backends' reordering of the adapter's rows to the
     weights' is held on both.  Its golden tokens from transformers in float64 with it merged (golden_qwen35_lora.json),
     which change every case's.  Returns the prompts kept.  Its own generator: nothing above changes."""
-    from safetensors.torch import save_file
     from transformers import AutoConfig
     cfg = AutoConfig.from_pretrained(tdir)
     cfg = getattr(cfg, "text_config", cfg)
@@ -1259,22 +1236,11 @@ def make_qwen35_peft(out: str, tdir: str, prompts) -> int:
             p = f"base_model.model.model.layers.{l}.{blk}.{proj}"
             saved[p + ".lora_A.weight"], saved[p + ".lora_B.weight"] = a, b
             tensors[f"L{l}.{name}.lora_a"], tensors[f"L{l}.{name}.lora_b"] = a, b
-    pdir = os.path.join(out, "peft_qwen35")
-    os.makedirs(pdir, exist_ok=True)
-    save_file(saved, os.path.join(pdir, "adapter_model.safetensors"))
-    json.dump({"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": rank, "lora_alpha": alpha, "use_rslora": False,
-               "bias": "none", "target_modules": ["q_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z",
-                                                  "in_proj_a", "out_proj", "gate_proj", "down_proj"]},
-              open(os.path.join(pdir, "adapter_config.json"), "w", encoding="utf-8"), indent=1)
-    golden = os.path.join(out, "golden_qwen35_lora.json")
-    kept = write_golden_hf(tdir, golden, prompts, min_margin=0.05, lora=(tensors, alpha / rank))
-    base = {tuple(c["prompt"]): c["tokens"]
-            for c in json.load(open(os.path.join(out, "golden.json"), encoding="utf-8"))["cases"]}
-    for c in json.load(open(golden, encoding="utf-8"))["cases"]:
-        plain = base.get(tuple(c["prompt"]))
-        if plain is not None and plain[:len(c["tokens"])] == c["tokens"]:
-            raise RuntimeError(f"golden_qwen35_lora.json: the adapter leaves {c['prompt']}'s tokens the plain model's")
-    return kept
+    peft_cfg = {"peft_type": "LORA", "task_type": "CAUSAL_LM", "r": rank, "lora_alpha": alpha, "use_rslora": False,
+                "bias": "none", "target_modules": ["q_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z",
+                                                   "in_proj_a", "out_proj", "gate_proj", "down_proj"]}
+    return _save_and_check_peft(out, tdir, "peft_qwen35", saved, tensors, peft_cfg,
+                                "golden_qwen35_lora.json", "golden.json", prompts, alpha / rank, min_margin=0.05)
 
 
 # golden_test's DV rounds (tests/e2e/golden_test.cpp, dv_rounds): every third round from the second (rounds 1, 4, 7,

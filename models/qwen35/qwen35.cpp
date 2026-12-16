@@ -76,6 +76,19 @@ void validate_config(const Config& f) {
     throw std::runtime_error("invalid Qwen3.5 model config dimensions");
 }
 
+void read_mrope_section(const json& sec, Config* f) {
+  if (!sec.is_array() || sec.size() < 3 || !sec[0].is_number_integer() || !sec[1].is_number_integer() ||
+      !sec[2].is_number_integer())
+    return;
+  const int s0 = sec[0].get<int>(), s1 = sec[1].get<int>(), s2 = sec[2].get<int>();
+  if (s0 > 0 && s1 > 0 && s2 > 0 && s0 + s1 + s2 == f->rot_dim / 2) {
+    f->mrope_section[0] = s0;
+    f->mrope_section[1] = s1;
+    f->mrope_section[2] = s2;
+    f->mrope_interleaved = true;
+  }
+}
+
 Config read_gguf_config(const ModelFile& file) {
   const GgufDecoderBase b = read_gguf_decoder_base(file, /*allow_partial_rotary=*/true);
   const GgufMeta m(file);
@@ -111,19 +124,7 @@ Config read_gguf_config(const ModelFile& file) {
     const int interval = m.count("full_attention_interval");
     for (int i = 0; i < f.layers; ++i) f.is_attn.push_back((i + 1) % interval == 0);
   }
-  if (m.has("rope.dimension_sections")) {
-    const auto& sec = m.at("rope.dimension_sections");
-    if (sec.is_array() && sec.size() >= 3 && sec[0].is_number_integer() && sec[1].is_number_integer() &&
-        sec[2].is_number_integer()) {
-      const int s0 = sec[0].get<int>(), s1 = sec[1].get<int>(), s2 = sec[2].get<int>();
-      if (s0 > 0 && s1 > 0 && s2 > 0 && s0 + s1 + s2 == f.rot_dim / 2) {
-        f.mrope_section[0] = s0;
-        f.mrope_section[1] = s1;
-        f.mrope_section[2] = s2;
-        f.mrope_interleaved = true;
-      }
-    }
-  }
+  if (m.has("rope.dimension_sections")) read_mrope_section(m.at("rope.dimension_sections"), &f);
   validate_config(f);
   return f;
 }
@@ -171,19 +172,7 @@ Config read_config(const json& h) {
     if (t != "attn" && t != "gdn") throw std::runtime_error("unknown layer_types entry: " + t);
     f.is_attn.push_back(t == "attn");
   }
-  if (c.contains("mrope_section") && c["mrope_section"].is_array() && c["mrope_section"].size() >= 3 &&
-      c["mrope_section"][0].is_number_integer() && c["mrope_section"][1].is_number_integer() &&
-      c["mrope_section"][2].is_number_integer()) {
-    const int s0 = c["mrope_section"][0].get<int>();
-    const int s1 = c["mrope_section"][1].get<int>();
-    const int s2 = c["mrope_section"][2].get<int>();
-    if (s0 > 0 && s1 > 0 && s2 > 0 && s0 + s1 + s2 == f.rot_dim / 2) {
-      f.mrope_section[0] = s0;
-      f.mrope_section[1] = s1;
-      f.mrope_section[2] = s2;
-      f.mrope_interleaved = true;
-    }
-  }
+  if (const auto ms = c.find("mrope_section"); ms != c.end()) read_mrope_section(*ms, &f);
   validate_config(f);
   return f;
 }

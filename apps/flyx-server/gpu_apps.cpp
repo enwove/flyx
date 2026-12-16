@@ -651,46 +651,36 @@ bool query_pdh_gpu_processes(LUID target_luid, std::unordered_map<DWORD, ProcMem
   return true;
 }
 
-// Current user's SID for same-user verification.
-std::vector<uint8_t> current_user_sid() {
-  static std::vector<uint8_t> sid = [] {
-    std::vector<uint8_t> out;
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return out;
-    DWORD needed = 0;
-    GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
-    if (needed > 0) {
-      std::vector<uint8_t> buf(needed);
-      if (GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) {
-        auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
-        const DWORD len = GetLengthSid(tu->User.Sid);
-        out.resize(len);
-        std::memcpy(out.data(), tu->User.Sid, len);
-      }
-    }
-    CloseHandle(tok);
-    return out;
-  }();
-  return sid;
-}
-
-bool process_is_same_user(HANDLE proc) {
-  const auto& mine = current_user_sid();
-  if (mine.empty()) return false;
+// User SID of `proc` for same-user verification.
+std::vector<uint8_t> process_user_sid(HANDLE proc) {
+  std::vector<uint8_t> out;
   HANDLE tok = nullptr;
-  if (!OpenProcessToken(proc, TOKEN_QUERY, &tok)) return false;
-  bool same = false;
+  if (!OpenProcessToken(proc, TOKEN_QUERY, &tok)) return out;
   DWORD needed = 0;
   GetTokenInformation(tok, TokenUser, nullptr, 0, &needed);
   if (needed > 0) {
     std::vector<uint8_t> buf(needed);
     if (GetTokenInformation(tok, TokenUser, buf.data(), needed, &needed)) {
       auto* tu = reinterpret_cast<TOKEN_USER*>(buf.data());
-      same = EqualSid(tu->User.Sid, const_cast<uint8_t*>(mine.data())) != FALSE;
+      const DWORD len = GetLengthSid(tu->User.Sid);
+      out.resize(len);
+      std::memcpy(out.data(), tu->User.Sid, len);
     }
   }
   CloseHandle(tok);
-  return same;
+  return out;
+}
+
+const std::vector<uint8_t>& current_user_sid() {
+  static const std::vector<uint8_t> sid = process_user_sid(GetCurrentProcess());
+  return sid;
+}
+
+bool process_is_same_user(HANDLE proc) {
+  const auto& mine = current_user_sid();
+  if (mine.empty()) return false;
+  const auto other = process_user_sid(proc);
+  return !other.empty() && EqualSid(const_cast<uint8_t*>(other.data()), const_cast<uint8_t*>(mine.data())) != FALSE;
 }
 
 std::string query_exe_path(HANDLE proc) {
