@@ -241,6 +241,8 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
                {"reused_tokens", r.reused_tokens},
                {"output_tokens", r.output_tokens},
                {"queue_ms", r.queue_ms},
+               {"grammar_ms", r.grammar_ms},
+               {"grammar_cached", r.grammar_cached},
                {"ttft_ms", known(r.ttft_ms)},
                {"prefill_ms", r.prefill_ms},
                {"decode_ms", r.decode_ms},

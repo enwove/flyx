@@ -390,6 +390,7 @@ void Recording::see(const JobEvent& ev) {
       images_ = ev.result.images;
       const double rate = apps::decode_rate(output_tokens_, u.decode_ms);
       entry_["timing"] = {{"queue_ms", ev.queue_ms}, {"prefill_ms", u.prefill_ms}, {"decode_ms", u.decode_ms},
+                          {"grammar_ms", ev.grammar_ms}, {"grammar_cached", ev.grammar_cached},
                           {"decode_tok_s", rate > 0 ? ojson(rate) : ojson(nullptr)},
                           {"tokens_per_round", u.rounds ? ojson(ev.tokens_per_round) : ojson(nullptr)}};
       break;

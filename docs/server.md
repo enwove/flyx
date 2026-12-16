@@ -317,7 +317,7 @@ to keep computation on the GPU, or `expert_hybrid_threads` to set the worker cou
 | `stage_blocks` | `N` (≥ 1) | `4` | CUDA blocks allocated to kernel-based `kv_stage` copy. |
 | `stage_window` | multiple of 64 | `16384` | Device staging window positions for prefill over host KV. |
 | `strata_from` | `N` (≥ 0) | The load's own (`--kv-method auto`: the backend's recommendation for the session's placement, or the target-only estimate; `--kv-gpu N`) | Position threshold where `--kv-method auto` switches from exact attention to StrataFlux, for every session of the load. An explicit `N` outranks the load's choice. |
-| `kv_full_precision_rows` | `N` (≥ 0) | (alias of `strata_from`) | New name for the AUTO switch quote-time position (§11.1 design/2d-offload.md); same hard semantics and storage as `strata_from`, which stays as the compatibility alias. Last value wins across both spellings. |
+| `kv_full_precision_rows` | `N` (≥ 0) | (alias of `strata_from`) | Alias for the AUTO switch quote-time position; same hard semantics and storage as `strata_from`. Last value wins across both spellings. |
 | `strata_profile` | `auto` \| `off` \| `nocache` | `auto` | Whether the per-machine disk caches under `FLYX_STRATA_PROFILE_DIR` (host-keep records, request plan caches) are read and written: `auto` reads and writes them; `off` and `nocache` neither read nor write. See [disk caches](design/weight-offload.md#disk-caches). |
 | `strata_denom` | `N` (≥ 0) | `16` (2-bit) / `64` (3–4-bit) | Refine 1 key pair in `N` per row (`0` = no refinement, scan copy only). |
 | `strata_least` | `N` (≥ 1) | `32` | Minimum refined key pairs per row. |

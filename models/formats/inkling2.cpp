@@ -5,6 +5,7 @@
 #include <array>
 
 #include "models/formats/calls.h"
+#include "models/formats/parse_util.h"
 
 namespace flyx::models::formats {
 namespace {
@@ -18,20 +19,6 @@ constexpr std::string_view kContentInvokeJson = "<|content_invoke_tool_json|>";
 constexpr std::string_view kEndMessage = "<|end_message|>";
 constexpr std::string_view kEndSampling = "<|content_model_end_sampling|>";
 constexpr std::array kReplyMarkers = {kMsgModel, kContentThinking, kContentText, kContentInvokeJson, kEndMessage};
-
-std::string dump_safe(const ojson& j) { return j.dump(-1, ' ', false, ojson::error_handler_t::replace); }
-
-size_t partial_tail(std::string_view s, std::string_view tag) {
-  for (size_t l = std::min(s.size(), tag.size() - 1); l > 0; --l)
-    if (s.substr(s.size() - l) == tag.substr(0, l)) return l;
-  return 0;
-}
-
-size_t max_partial_tail(std::string_view s, std::initializer_list<std::string_view> tags) {
-  size_t best = 0;
-  for (std::string_view t : tags) best = std::max(best, partial_tail(s, t));
-  return best;
-}
 
 bool parse_inkling2_tool_call(const std::string& body, const std::string& recipient, interfaces::ToolCall* out) {
   const ojson j = interfaces::parse_json(body);
@@ -58,12 +45,6 @@ bool parse_inkling2_tool_call(const std::string& body, const std::string& recipi
   out->name = std::move(name);
   out->arguments = std::move(args);
   return true;
-}
-
-void push_text(std::vector<OutputEvent>* ev, OutputEvent::Kind k, std::string_view s) {
-  if (s.empty()) return;
-  if (!ev->empty() && ev->back().kind == k) ev->back().text.append(s);
-  else ev->push_back({k, std::string(s), {}});
 }
 
 class Inkling2Parser final : public interfaces::OutputParser {

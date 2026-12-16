@@ -7,6 +7,7 @@
 #include <mutex>
 #include <unordered_map>
 
+#include "core/base64.h"
 #include "core/document/formats.h"
 #include "core/document/text.h"
 #include "core/resources/core_ledger.h"
@@ -98,28 +99,28 @@ bool text_of(const std::vector<uint8_t>& b, std::string* out, std::string* err) 
 constexpr const char* kLegacy =
     "is a legacy binary Office file (.doc, .xls, .ppt), which is not read: save it as .docx, .xlsx or .pptx";
 
-bool office(const Input& in, std::string_view media, Kind* kind, std::string* err) {
+bool office(const Input& in, std::string_view media, Kind* kind, Zip* zip, std::string* err) {
   const auto& b = in.bytes;
   if (!(b.size() >= 4 && b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4))
     return *err = "is not an Office Open XML file (no ZIP signature)", false;
-  Zip zip;
-  if (!zip.open(b.data(), b.size(), err)) return false;
+  if (!zip->open(b.data(), b.size(), err)) return false;
   auto names = [&](std::string_view a, std::string_view b) {
     return media.find(a) != std::string_view::npos || media.find(b) != std::string_view::npos;
   };
   const bool word = names("wordprocessingml", "ms-word");
   const bool slides = names("presentationml", "ms-powerpoint");
   const bool sheet = names("spreadsheetml", "ms-excel");
-  if (media.find("sheet.binary") != std::string_view::npos || zip.has("xl/workbook.bin"))
+  if (media.find("sheet.binary") != std::string_view::npos || zip->has("xl/workbook.bin"))
     return *err = "is an Excel binary workbook (.xlsb), which is not read: save it as .xlsx", false;
-  if (word || (!slides && !sheet && zip.has("word/document.xml"))) return *kind = Kind::kDocx, true;
-  if (slides || (!sheet && zip.has("ppt/presentation.xml"))) return *kind = Kind::kPptx, true;
-  if (sheet || zip.has("xl/workbook.xml")) return *kind = Kind::kXlsx, true;
+  if (word || (!slides && !sheet && zip->has("word/document.xml"))) return *kind = Kind::kDocx, true;
+  if (slides || (!sheet && zip->has("ppt/presentation.xml"))) return *kind = Kind::kPptx, true;
+  if (sheet || zip->has("xl/workbook.xml")) return *kind = Kind::kXlsx, true;
   return *err = "is a ZIP archive that is not a Word, PowerPoint or Excel file", false;
 }
 
 // What a file is: by the media type the client named, else by its name, else by its bytes.
-bool kind_of(const Input& in, Kind* kind, std::string* err) {
+// For Office Open XML files, populates *zip so the caller does not open and parse the ZIP directory a second time.
+bool kind_of(const Input& in, Kind* kind, Zip* zip, std::string* err) {
   if (in.text) return *kind = Kind::kText, true;
   const std::string media = lower(trim(in.media_type.substr(0, in.media_type.find(';'))));
   const std::string ext = extension(in.name);
@@ -133,7 +134,7 @@ bool kind_of(const Input& in, Kind* kind, std::string* err) {
     return *err = kLegacy, false;
   if (media == "application/pdf" || media == "application/x-pdf") return *kind = Kind::kPdf, true;
   if (media.starts_with("application/vnd.openxmlformats-officedocument.") || media.starts_with("application/vnd.ms-"))
-    return office(in, media, kind, err);
+    return office(in, media, kind, zip, err);
   if (media.starts_with("image/")) return *err = "is an image: send it as an image block", false;
   if (text_media(media)) return *kind = Kind::kText, true;
   if (!media.empty() && media != "application/octet-stream" && media != "application/zip" &&
@@ -145,7 +146,7 @@ bool kind_of(const Input& in, Kind* kind, std::string* err) {
   if (ext == "pdf" || pdf_magic) return *kind = Kind::kPdf, true;
   if (ext == "docx" || ext == "docm" || ext == "pptx" || ext == "pptm" || ext == "xlsx" || ext == "xlsm" ||
       ext == "xlsb" || zip_magic)
-    return office(in, ext == "xlsb" ? "sheet.binary" : "", kind, err);
+    return office(in, ext == "xlsb" ? "sheet.binary" : "", kind, zip, err);
   if (ext == "doc" || ext == "xls" || ext == "ppt") return *err = kLegacy, false;
   if (text_extension(ext) || media != "application/zip") return *kind = Kind::kText, true;
   return *err = "is not a file type that is read (PDF, Word, PowerPoint, Excel and text files are)", false;
@@ -259,15 +260,6 @@ std::string limit_message(const Budget& b) {
   return "could not be read";
 }
 
-int base64_value(unsigned char c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+' || c == '-') return 62;
-  if (c == '/' || c == '_') return 63;
-  return -1;
-}
-
 }  // namespace
 
 bool Budget::step(uint64_t n) {
@@ -358,29 +350,7 @@ std::string tidy_text(std::string_view s) {
 }
 
 bool decode_base64(std::string_view in, std::vector<uint8_t>* out, std::string* err) {
-  out->clear();
-  out->reserve(std::min(in.size() / 4 * 3 + 3, kMaxBytes + 1));
-  uint32_t buf = 0;
-  int bits = 0, pad = 0;
-  for (const unsigned char c : in) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-    if (c == '=') {
-      if (++pad > 2) return *err = "invalid base64 padding", false;
-      continue;
-    }
-    if (pad) return *err = "invalid base64 data: characters after padding", false;
-    const int v = base64_value(c);
-    if (v < 0) return *err = "invalid base64 character", false;
-    buf = (buf << 6) | uint32_t(v);
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out->push_back(uint8_t((buf >> bits) & 0xff));
-      if (out->size() > kMaxBytes) return *err = "larger than 64 MiB", false;
-    }
-  }
-  if (bits >= 6) return *err = "invalid base64 length", false;
-  return true;
+  return flyx::decode_base64(in, out, err, {kMaxBytes, "larger than 64 MiB", /*strict=*/false, /*allow_empty=*/true});
 }
 
 bool parse_data_uri(std::string_view uri, std::vector<uint8_t>* bytes, std::string* media_type, std::string* err) {
@@ -476,8 +446,9 @@ bool to_parts(const Input& in, const Options& opt, std::vector<interfaces::Conte
   if (in.bytes.size() > quota.bytes) return fail("the request's documents hold more than 64 MiB in all");
   quota.bytes -= in.bytes.size();
   Kind kind = Kind::kText;
+  Zip office_zip;
   std::string why;
-  if (!kind_of(in, &kind, &why)) return fail(why);
+  if (!kind_of(in, &kind, &office_zip, &why)) return fail(why);
   Body body;
   if (kind == Kind::kText) {
     if (!in.pages.empty()) return fail("pages selects pages of a PDF or slides of a presentation, not of a text file");
@@ -510,11 +481,9 @@ bool to_parts(const Input& in, const Options& opt, std::vector<interfaces::Conte
       if (kind == Kind::kPdf) {
         ok = read_pdf(in.bytes.data(), in.bytes.size(), trim(in.pages), po, &b, &body, &why);
       } else {
-        Zip zip;
-        ok = zip.open(in.bytes.data(), in.bytes.size(), &why);
-        if (ok && kind == Kind::kDocx) ok = read_docx(zip, &b, &body, &why);
-        if (ok && kind == Kind::kPptx) ok = read_pptx(zip, trim(in.pages), &b, &body, &why);
-        if (ok && kind == Kind::kXlsx) ok = read_xlsx(zip, &b, &body, &why);
+        if (kind == Kind::kDocx) ok = read_docx(office_zip, &b, &body, &why);
+        else if (kind == Kind::kPptx) ok = read_pptx(office_zip, trim(in.pages), &b, &body, &why);
+        else if (kind == Kind::kXlsx) ok = read_xlsx(office_zip, &b, &body, &why);
       }
       if (!b.ok()) return fail(limit_message(b) + (why.empty() ? "" : " (" + why + ")"));
       if (!ok) return fail(why);

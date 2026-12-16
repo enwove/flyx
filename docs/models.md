@@ -12,6 +12,17 @@ Reference for supported model architectures (Qwen3.5 / Qwen3.8, Qwen3, Qwen4Exp,
 | **`.flyx`** (via `python/convert`) | Qwen3.5 / Qwen3.8, Qwen3, Llama (e.g. MiniCPM5-1B), Gemma 4 (dense, 26B-A4B with its experts in `BF16`, E2B, E4B) | `BF16`, NVIDIA ModelOpt `NVFP4` | Vision; MoE but Gemma 4 26B-A4B's `BF16` experts (NVIDIA's `NVFP4` 26B-A4B: as llama.cpp's GGUF of it); a drafter, DV or adapter written into a Gemma 4 file (`--draft`, `--dv`, `--lora`: its assistant goes beside it, `--drafter-file`); a Llama GGUF |
 | **`.flyx` packed from a GGUF** (via `flyx pack`, [section 4](#packing-a-gguf-with-its-drafters)) | Every GGUF architecture above | Every GGUF type above, byte for byte, with the model's drafters bundled | What its GGUF is refused for |
 
+### Gemma 4 on CUDA
+
+Every CUDA load goes through the unified loader, which places a model by its ModelTree (`core/interfaces/model_tree.h`).
+Gemma 4's dense models (12B, 31B) and 26B-A4B have one (`models/common/decoder_tree.cpp`): they load and page on CUDA
+as the other models do (`--vram-reserve`, a prompt pass's `--resource-plan-file`: experts read from host memory, dense
+weights streamed). Not yet in the tree, and so refused on CUDA with `unified CUDA loading requires a ModelTree for
+gemma4 (...)`, the reason in the parentheses: E2B's and E4B's layers (per-layer inputs, layers reading another's K/V)
+and the assistant named (`--drafter mtp`). An assistant `--drafter auto` chose (given with `--drafter-file`, the
+companion `flyx pack` bundles or a Hub repository's `MTP/mtp-*.gguf`) is left out with a note, and the model loads
+without it. All of these run on the CPU reference backend (`--backend cpu_ref`), which is for checking results.
+
 Qwen4Exp loads the Coder GGUF and the text trunk of the parent's split GGUF. Its hyper-connections mix four residual streams around the attention, GDN and expert layers. A zero compression ratio uses dense causal attention. Positive ratios rank complete groups and retain the trailing tokens. Parent files can contain a per-layer n-gram table. `--ple gpu|host|disk|auto` selects its placement, and `--ple-hot-mb N` (default 96) sets the budget of the 8-way set-associative CLOCK cache of rows read from disk. `auto` keeps the table on the GPU where it fits beside the weights and a full context, else whole in pinned host memory where it fits the host room and the page-locked memory the offloaded experts' pages leave (on Windows the driver lends about half the RAM, and device memory counts against the commit limit too), else reads its rows from the file through that cache (`disk`; every row from the file with `--ple-hot-mb 0`). CUDA reads resident and staged rows with one packed-row decoder, overlapping disk fetches with compute on a dedicated side stream and double-buffered staging. The disk placement keeps the original GGUF shards open for positioned reads with 4 KiB page coalescing. On Linux and macOS these are unbuffered direct reads (`O_DIRECT`, `F_NOCACHE`; buffered positioned reads where a filesystem rejects unbuffered I/O), so large tables do not fill the OS page cache. On Windows they read through the file cache (overlapped, not `FILE_FLAG_NO_BUFFERING`), so the rows read stay there as standby memory that Windows reclaims when programs need it: flyx maps every shard, and NTFS serializes unbuffered reads of a mapped file, one at a time however many are in flight (measured on an NVMe drive: 65,536 random 4 KiB reads of the 11.5 GB Qwen4-35B-A3B table took 4.7 s unbuffered with the file mapped against 0.24 s cached). Coder files omit the table. Both models run every drafter family: their own hyper-connection MoE MTP layer (embedded, or a full or shared MTP file), DFlash2 and DSpark (Hub safetensors, SpecForge's `DSparkDraftModel` included, or GGUF), DSpine, EAGLE-4 chains and trees, and prompt lookup. Images go through the ViT and merger Qwen3.5 uses, with 3D MRoPE positions.
 
 Inkling-2-Mini stores 24 layers. Running its 12-layer core three times gives 48 effective layer applications. It combines sliding-window and global relative attention, ShortConv and AttnRes with 128 experts, routing each token to eight. Its trained window is 1,048,576 tokens. The usable window depends on available VRAM and host RAM.
@@ -85,7 +96,7 @@ By model:
 | Llama (MiniCPM5-1B) | `.flyx` `BF16` or `NVFP4` | as Qwen3's `.flyx`; binary16 K/V | `exact`, `nvfp4/bf16` |
 | Inkling-2 | GGUF (GGML blocks, GGML `NVFP4`) | GGML blocks `q8`; `NVFP4` experts (3D) as above; other `NVFP4` matrices `nvfp4/bf16` (Blackwell); its `F32` matrices as above | `exact`, `nvfp4/bf16` |
 | gpt-oss | GGUF (`MXFP4` experts, or GGML `NVFP4` ones, not with backend option `moe_nvfp4_rounds=q8`, or float ones; experts of other block types load with backend option `blocks=bf16` alone) | `q8`, its `MXFP4` experts' prefill passes on the MXFP4 expert pass kernels (CUDA); binary16 K/V | `bf16`, `mxfp8`, `mxfp8/q8` (its `MXFP4` experts), `exact` |
-| Gemma 4 (E2B, E4B, 12B, 31B, 26B-A4B) | GGUF (`BF16`, `Q*`, `MXFP4` experts, GGML `NVFP4` experts as llama.cpp converts NVIDIA's 26B-A4B); `.flyx` `BF16` (26B-A4B's experts `BF16` only) or `NVFP4` (NVIDIA's dense checkpoints: `NVFP4` MLPs, bf16 attention) | GGML blocks `q8` (its `MXFP4` experts among them); `BF16` and `NVFP4` experts (3D) as above; other `NVFP4` matrices `nvfp4/bf16` (Blackwell); binary16 K/V; its assistant's linears under `draft_weights=auto` `NVFP4` (a GGUF's GGML blocks kept packed), E2B's and E4B's as stored | `exact`, `nvfp4/bf16` |
+| Gemma 4 (E2B, E4B, 12B, 31B, 26B-A4B; on CUDA the 12B, 31B and 26B-A4B without the assistant, [above](#gemma-4-on-cuda)) | GGUF (`BF16`, `Q*`, `MXFP4` experts, GGML `NVFP4` experts as llama.cpp converts NVIDIA's 26B-A4B); `.flyx` `BF16` (26B-A4B's experts `BF16` only) or `NVFP4` (NVIDIA's dense checkpoints: `NVFP4` MLPs, bf16 attention) | GGML blocks `q8` (its `MXFP4` experts among them); `BF16` and `NVFP4` experts (3D) as above; other `NVFP4` matrices `nvfp4/bf16` (Blackwell); binary16 K/V; its assistant's linears under `draft_weights=auto` `NVFP4` (a GGUF's GGML blocks kept packed), E2B's and E4B's as stored | `exact`, `nvfp4/bf16` |
 
 ---
 
@@ -181,7 +192,8 @@ PYTHONPATH=python/convert python -m flyx_convert \
 
 ```sh
 # Gemma 4 (dense, 26B-A4B with its experts in BF16, E2B, E4B; BF16 or NVIDIA's ModelOpt NVFP4): the model alone, its
-# assistant beside the file as its MTP drafter (--drafter-file), never written into it
+# assistant beside the file as its MTP drafter (--drafter-file), never written into it.  On CUDA the run below leaves
+# the assistant out for now (section 1, Gemma 4 on CUDA; --drafter mtp is refused there), --backend cpu_ref runs it.
 hf download google/gemma-4-31B-it --local-dir ~/models/gemma-4-31B-it
 PYTHONPATH=python/convert python -m flyx_convert --model ~/models/gemma-4-31B-it -o ~/models/gemma-4-31b-it.flyx
 flyx run ~/models/gemma-4-31b-it.flyx --drafter-file google/gemma-4-31B-it-assistant --chat -p "Hello"

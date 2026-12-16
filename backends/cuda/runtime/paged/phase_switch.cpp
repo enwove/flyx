@@ -312,107 +312,12 @@ bool PhaseSwitch::reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit
   }
   rt_.transfer_engine_.release_transient_buffers();
   rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
-  auto freed_phys = [&]() noexcept -> size_t {
-    const size_t now = rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
-    return total_before > now ? (total_before - now) : 0;
-  };
-  bool reclaimed = freed_phys() > 0;
-  if (plan_.phase != 0u) return reclaimed;
-
-  // Target actual physical pinned headroom (adding 128 MiB after an OOM for WDDM command buffers/events/memcpy)
-  // rather than logical demoted bytes, sorting candidates by host_ptr() so adjacent objects in the same
-  // HostSpanPool slab coalesce into whole freed 2 MiB VMM granules on the first retry.
-  const size_t phys_goal = need_bytes + (record_oom ? (size_t(128) << 20) : size_t(0));
-  if (freed_phys() >= phys_goal) return true;
-
-  TidFlags hard_keep(rt_.table_.size());
-  for (int tid : extra_keep_tids) {
-    if (tid >= 0) hard_keep.insert(tid);
-  }
-  // Protect only the incoming phase's host_read objects (old phase kernels have already drained;
-  // commit_bindings moves the set from the translation to the runtime).
-  for (int tid : post_commit ? rt_.host_read_tids_ : tp_.host_read_tids) {
-    if (tid >= 0) hard_keep.insert(tid);
-  }
-  TidFlags streamed_pinned(rt_.table_.size());
-  auto mark_streamed_pinned = [&](const StepLists& lists) {
-    for (const auto& p : lists.pull_before_first) {
-      if (p.bytes > 0 && p.object >= 0 && rt_.table_.get(p.object).planned_host_pageable != 1) {
-        streamed_pinned.insert(p.object);
-      }
-    }
-    for (const auto& st : lists.steps) {
-      for (const auto& p : st.pull_for_next) {
-        if (p.bytes > 0 && p.object >= 0 && rt_.table_.get(p.object).planned_host_pageable != 1) {
-          streamed_pinned.insert(p.object);
-        }
-      }
-    }
-  };
-  mark_streamed_pinned(tp_.lists);
-  if (post_commit) mark_streamed_pinned(rt_.lists_);
-
-  TidFlags resident_tids(rt_.table_.size());
-  for (const auto& sp : rt_.resident_holds_) {
-    if (sp.object >= 0) resident_tids.insert(sp.object);
-  }
-  for (const auto& sp : tp_.resident) {
-    if (sp.object >= 0) resident_tids.insert(sp.object);
-  }
-
-  // Demotion order:
-  //   tier 0: non-resident, non-streamed pinned weights
-  //   tier 1: resident dual-copy, non-streamed pinned weights
-  //   tier 2: streamed pinned weights (fallback when tiers 0-1 are empty, e.g., single-copy MoE;
-  //           StepExecutor streams them bit-exact via pageable_direct and fill_live_host_tier syncs PlanAllocator)
-  std::vector<int> tier_cands[3];
-  for (size_t i = 0; i < rt_.table_.size(); ++i) {
-    const int tid = int(i);
-    if (hard_keep.contains(tid) || rt_.has_pending_eviction_for_object(tid)) continue;
-    const auto& rec = rt_.table_.get(tid);
-    if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
-    if (rec.logical_bytes == 0 || !rec.host_range_valid(0, rec.logical_bytes)) continue;
-    const int tier = streamed_pinned.contains(tid) ? 2 : (resident_tids.contains(tid) ? 1 : 0);
-    tier_cands[tier].push_back(tid);
-  }
-  auto by_host_ptr = [this](int a, int b) {
-    const auto& ra = rt_.table_.get(a);
-    const auto& rb = rt_.table_.get(b);
-    const int pa_pri = (ra.kind == ObjectClass::expert_group) ? 0 : (ra.kind == ObjectClass::embed_weights ? 2 : 1);
-    const int pb_pri = (rb.kind == ObjectClass::expert_group) ? 0 : (rb.kind == ObjectClass::embed_weights ? 2 : 1);
-    if (pa_pri != pb_pri) return pa_pri < pb_pri;
-    const uint8_t* pa = ra.host_ptr();
-    const uint8_t* pb = rb.host_ptr();
-    if (pa != pb) return pa < pb;
-    return a < b;
-  };
-  for (int t = 0; t < 3; ++t) {
-    std::sort(tier_cands[t].begin(), tier_cands[t].end(), by_host_ptr);
-  }
-
-  auto batch_copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
-    std::vector<HostTransferEngine::CopySpan> tmp(count);
-    for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
-    rt_.transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
-  };
-  const size_t wave_goal = std::max(need_bytes, size_t(64) << 20);
-  for (int tier = 0; tier < 3 && freed_phys() < phys_goal; ++tier) {
-    const auto& list = tier_cands[tier];
-    size_t cursor = 0;
-    while (cursor < list.size() && freed_phys() < phys_goal) {
-      std::vector<int> wave;
-      size_t wave_bytes = 0;
-      while (cursor < list.size() && (wave.empty() || wave_bytes < wave_goal)) {
-        const int tid = list[cursor++];
-        wave.push_back(tid);
-        wave_bytes += rt_.table_.get(tid).logical_bytes;
-      }
-      rt_.table_.retier_host_backing_batch(wave, HostTier::pageable, &rt_.load_vmm_stats_, batch_copy);
-      rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
-      reclaimed = true;
-    }
-  }
-  return reclaimed;
+  const size_t after = rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
+  const size_t freed = total_before - std::min(total_before, after);
+  const size_t goal = need_bytes + (record_oom ? (size_t(128) << 20) : size_t(0));
+  if (plan_.phase != 0u || freed >= goal) return freed != 0;
+  return rt_.reclaim_pinned_weights(goal - freed, post_commit ? nullptr : &tp_, extra_keep_tids,
+                                     /*allow_expert_gather=*/false) || freed != 0;
 }
 
 void PhaseSwitch::execute() {

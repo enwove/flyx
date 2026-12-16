@@ -346,7 +346,6 @@ void split_gguf(const std::string& dir) {
         "split GGUF exposes all tensors across shards");
   std::atomic<bool> stop{false};
   s1.read_ahead(stop);
-  s1.release_pages();  // All three mappings must still serve the original tensor views below.
   bool exact = true;
   for (const std::string& name : ref.tensor_names()) {
     const auto* a = ref.tensor(name);

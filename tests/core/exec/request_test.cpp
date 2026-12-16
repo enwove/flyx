@@ -818,7 +818,9 @@ int main(int argc, char** argv) {
   Request warm = must;
   warm.tools = {ojson::parse(kSearch)};
   check(render_request(e.chat(), e.tokenizer(), warm, &rc, &err), "a request with another tool renders " + err);
-  warm_request(e, warm, rc);
+  const GrammarWarmup first = warm_request(e, warm, rc);
+  check(!first.cached && first.ms >= 0, "a cold tool set records the first lookup, before admission");
+  check(warm_request(e, warm, rc).cached, "the same tool set is warm on the next submission");
   check(prepare_request(e, s, warm, rc, &p, &err) && p.grammar && p.grammar_cached,
         "a request made warm ahead: its grammar was kept " + err);
   Request cold = must;

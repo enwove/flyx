@@ -1,14 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The paged runtime's span-overlap indexes (backends/cuda/runtime/paged/span_overlap.h) against the scans they
-// replace, on random spans that include empty and wrapped ones, shared endpoints, self spans, repeated keys and
-// unsorted input: prepare_tail_decode_preload's per-slot questions, the release/pull check of translate_plan, the
-// phase-0 validity and high-zone collision checks.  Then old vs new time at a 40-layer x 256-expert plan's size.
-// No GPU.
+// The paged runtime's span-overlap indexes (backends/cuda/runtime/paged/span_overlap.h) against brute-force scans
+// on random spans that include empty and wrapped ones, shared endpoints, self spans, repeated keys and
+// unsorted input: prepare_tail_decode_preload's per-slot questions, the release/pull check of translate_plan, and
+// phase-0 validity and high-zone collision checks.  No GPU.
 #include "backends/cuda/runtime/paged/span_overlap.h"
 #include "backends/cuda/runtime/paged/transfer_schedule.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -66,43 +64,6 @@ std::vector<TailSlotOverlap> tail_scan(const std::vector<TailSlotSpan>& slots, c
     out[i].last_wb = last_wb;
   }
   return out;
-}
-
-// The same loops timed as they ran: a slot stops at its first promoted or colliding span and then skips the touches.
-size_t tail_scan_as_before(const std::vector<TailSlotSpan>& slots, const std::vector<SpanRange>& promoted,
-                           const std::vector<TailSlotSpan>& residents, const std::vector<StepSpan>& touches,
-                           const std::vector<StepSpan>& wb_touches) {
-  size_t sum = 0;
-  for (const TailSlotSpan& slot : slots) {
-    const size_t slo = slot.offset, shi = slot.offset + slot.bytes;
-    bool promoted_in_pass = false;
-    for (const auto& pr : promoted) {
-      if (slo < pr.hi && pr.lo < shi) {
-        promoted_in_pass = true;
-        break;
-      }
-    }
-    if (promoted_in_pass) continue;
-    bool collides_other_res = false;
-    for (const auto& pr : residents) {
-      if (pr.tid == slot.tid && pr.offset == slot.offset) continue;
-      if (slo < pr.offset + pr.bytes && pr.offset < shi) {
-        collides_other_res = true;
-        break;
-      }
-    }
-    if (collides_other_res) continue;
-    int last_touch = -1;
-    for (const auto& t : touches) {
-      if (slo < t.hi && t.lo < shi && t.step > last_touch) last_touch = t.step;
-    }
-    int last_wb = -1;
-    for (const auto& w : wb_touches) {
-      if (slo < w.hi && w.lo < shi && w.step > last_wb) last_wb = w.step;
-    }
-    sum += size_t(last_touch + 1) + size_t(last_wb + 1);
-  }
-  return sum;
 }
 
 struct Piece {
@@ -308,104 +269,6 @@ void fuzz_release_pull(size_t cases) {
   check(conflicts > cases / 10 && conflicts < cases - cases / 10, "the random steps both pass and fail the check");
 }
 
-// The tail preload's questions at a real plan's size: ~7,000 decode slots, ~5,000 phase-0 pool residents and
-// ~10,000 arena touches over 40 layers' steps.  `collide_share` of the slots sit under a resident (skipped early by the
-// old loop); the rest are scanned against every touch.
-void bench_tail(double collide_share) {
-  std::mt19937_64 rng(42);
-  constexpr size_t kSlots = 7000, kRes = 5000, kTouches = 10000, kWb = 2000, kPromoted = 200;
-  constexpr size_t kMiB = size_t(1) << 20;
-  const size_t arena = size_t(64) << 30;
-  auto rnd = [&](size_t n) { return size_t(rng() % n); };
-  std::vector<TailSlotSpan> slots;
-  size_t off = size_t(1) << 30;
-  for (size_t i = 0; i < kSlots; ++i) {
-    const size_t bytes = (1 + rnd(8)) * kMiB;
-    slots.push_back({int(i), off, bytes});
-    off += bytes + rnd(2) * kMiB;
-  }
-  // Residents sit in the slots' address range at the chosen share, the others past every slot.
-  std::vector<TailSlotSpan> residents;
-  const size_t past_slots = off + kMiB;
-  size_t res_off = past_slots;
-  for (size_t i = 0; i < kRes; ++i) {
-    const size_t bytes = (1 + rnd(8)) * kMiB;
-    if (double(rnd(1000)) < collide_share * 1000.0) {
-      const TailSlotSpan& under = slots[rnd(kSlots)];
-      residents.push_back({int(kSlots + i), under.offset, bytes});
-    } else {
-      residents.push_back({int(kSlots + i), res_off, bytes});
-      res_off += bytes;
-    }
-  }
-  std::vector<StepSpan> touches, wb;
-  for (size_t i = 0; i < kTouches; ++i) {
-    const size_t lo = rnd(arena / kMiB) * kMiB;
-    touches.push_back({lo, lo + (1 + rnd(64)) * kMiB, int(rnd(160))});
-  }
-  for (size_t i = 0; i < kWb; ++i) {
-    const size_t lo = rnd(arena / kMiB) * kMiB;
-    wb.push_back({lo, lo + (1 + rnd(16)) * kMiB, int(rnd(160))});
-  }
-  std::vector<SpanRange> promoted;
-  for (size_t i = 0; i < kPromoted; ++i) {
-    const size_t lo = rnd(arena / kMiB) * kMiB;
-    promoted.push_back({lo, lo + (1 + rnd(8)) * kMiB});
-  }
-  using Clock = std::chrono::steady_clock;
-  auto ms = [](Clock::time_point a, Clock::time_point b) {
-    return std::chrono::duration<double, std::milli>(b - a).count();
-  };
-  const auto t0 = Clock::now();
-  const size_t sink = tail_scan_as_before(slots, promoted, residents, touches, wb);
-  const auto t1 = Clock::now();
-  std::vector<TailSlotOverlap> got;
-  constexpr int kReps = 5;
-  for (int r = 0; r < kReps; ++r) got = paged::tail_slot_overlaps(slots, promoted, residents, touches, wb);
-  const auto t2 = Clock::now();
-  const auto want = tail_scan(slots, promoted, residents, touches, wb);
-  size_t mismatches = 0, skipped = 0;
-  for (size_t i = 0; i < want.size(); ++i) {
-    mismatches += !same(got[i], want[i]);
-    skipped += want[i].promoted || want[i].collides_other_res;
-  }
-  const double old_ms = ms(t0, t1), new_ms = ms(t1, t2) / kReps;
-  std::printf("bench tail preload (%zu slots, %zu skipped early; %zu residents x %zu touches + %zu wb + %zu promoted): "
-              "old loop %.2f ms, index %.3f ms (%.0fx), %zu mismatches (%zu)\n",
-              kSlots, skipped, kRes, kTouches, kWb, kPromoted, old_ms, new_ms, new_ms > 0 ? old_ms / new_ms : 0.0,
-              mismatches, sink);
-  check(mismatches == 0, "the indexed tail preload matches the scan at plan size");
-}
-
-// translate_plan's release/pull check on 160 steps that each release and pull 256 expert groups (in the arena).
-void bench_release_pull() {
-  std::mt19937_64 rng(7);
-  constexpr size_t kSteps = 160, kPieces = 256;
-  constexpr size_t kMiB = size_t(1) << 20;
-  std::vector<std::vector<Piece>> rel(kSteps), pull(kSteps);
-  for (size_t s = 0; s < kSteps; ++s) {
-    const size_t base_r = (s % 2) * kPieces * 8 * kMiB;
-    const size_t base_p = ((s + 1) % 2) * kPieces * 8 * kMiB;
-    for (size_t k = 0; k < kPieces; ++k) {
-      rel[s].push_back({int(s * kPieces + k), 0, 7 * kMiB, base_r + k * 8 * kMiB});
-      pull[s].push_back({int((s + 1) * kPieces + k), 0, 7 * kMiB, base_p + k * 8 * kMiB});
-    }
-  }
-  auto active = [](int) { return true; };
-  using Clock = std::chrono::steady_clock;
-  const auto t0 = Clock::now();
-  size_t want = 0, got = 0;
-  for (size_t s = 0; s < kSteps; ++s) want += release_pull_scan(rel[s], pull[s], 2 * kMiB, active);
-  const auto t1 = Clock::now();
-  for (size_t s = 0; s < kSteps; ++s) got += paged::release_overlaps_pull(rel[s], pull[s], 2 * kMiB, kNoArena, active);
-  const auto t2 = Clock::now();
-  const double old_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-  const double new_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-  std::printf("bench release/pull (%zu steps x %zu releases x %zu pulls): scan %.2f ms, index %.3f ms\n", kSteps,
-              kPieces, kPieces, old_ms, new_ms);
-  check(want == 0 && got == 0, "a valid plan has no overlapping release and pull");
-}
-
 // A byte-by-byte scoreboard is the oracle. Two independent FIFOs can reuse a
 // slot immediately when its last reader is already covered by an earlier wait.
 void check_pass_fences() {
@@ -495,8 +358,5 @@ int main() {
   fuzz_tail(6000);
   fuzz_indexes(3000);
   fuzz_release_pull(6000);
-  bench_tail(0.0);
-  bench_tail(0.3);
-  bench_release_pull();
   return flyx::test::finish("span_overlap_test");
 }

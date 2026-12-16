@@ -4,19 +4,11 @@
 #include <algorithm>
 #include <cstdio>
 
+#include "models/formats/parse_util.h"
 #include "models/formats/pytext.h"
 
 namespace flyx::models::formats {
 namespace {
-
-std::string dump_safe(const ojson& j) { return j.dump(-1, ' ', false, ojson::error_handler_t::replace); }
-
-// Length of the longest tail of s that is a proper prefix of tag.
-size_t partial_tail(std::string_view s, std::string_view tag) {
-  for (size_t l = std::min(s.size(), tag.size() - 1); l > 0; --l)
-    if (s.substr(s.size() - l) == tag.substr(0, l)) return l;
-  return 0;
-}
 
 // Trailing bytes that begin an incomplete UTF-8 scalar (0..3 bytes), so streaming deltas
 // never split a multibyte UTF-8 character across JSON chunks.

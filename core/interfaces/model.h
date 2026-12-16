@@ -112,11 +112,6 @@ class Model {
   // Vision encoder execution graph (FLYX_PHASE_VISION): stem -> ViT layers -> projector/merger.
   virtual std::vector<flyx_node> vision_program() const { return {}; }
 
-  // One layer's work for r rows from position p (2D offload L3 pricing): the
-  // ordered dependent stages from the L2 placement, execution shape, and
-  // routing data. Optional so existing stub models keep compiling; each real
-  // model class implements it next to its layer kind's code in models/.
-  virtual LayerWork layer_work(const LayerWorkInput&) const { return {}; }
   virtual ModelPassLayers pass_layers() const { return {}; }
   // Every object the model owns and every step a request runs, in execution order, with sizes from the plan's
   // variables (core/interfaces/resource_manifest.h).  Empty where a model has not declared them.
@@ -124,6 +119,9 @@ class Model {
   // The immutable nested object tree (Model -> Region -> (Loop) -> Layer -> Attention/MoE/MLP -> ExpertGroup).
   // Null only for synthetic unit-test stubs that do not declare a model tree.
   virtual const ModuleNode* model_tree() const { return nullptr; }
+  // Why model_tree() is null for this model as loaded (parts of it no tree describes yet), empty where it has a tree
+  // or says nothing; the unified CUDA load names it in its refusal.
+  virtual std::string model_tree_refusal() const { return {}; }
   // Emit a full GeneratedManifest (ResourceManifest + tree provenance + CPU/GPU compute splits) for a request.
   virtual GeneratedManifest generate_tree_manifest(const ManifestRequest& req,
                                                    const ManifestGenOptions& /*opts*/ = {},
@@ -136,17 +134,6 @@ class Model {
   // model's immutable object tree so planner, walk, and executor see one uniform object graph.
   BoundModelTree bind_session(const SessionBinding& session) const {
     return BoundModelTree{model_tree(), session};
-  }
-  // Zero-alloc in-place variant reusing `out` (and optional `stage_pool` for
-  // preserving per-stage vector capacities). Returns false if not overridden.
-  virtual bool layer_work_into(const LayerWorkInput&, LayerWork&, std::vector<WorkStage>* /*stage_pool*/ = nullptr) const {
-    return false;
-  }
-  // Rows and context positions where any stage's KernelScope changes for this
-  // layer under `placement` (reported as initial cell edges for PlanTable::build).
-  virtual LayerWorkBranchPoints layer_work_branch_points(int /*layer_index*/, const LayerPlacementInput& /*placement*/,
-                                                         int /*rows_max*/, int64_t /*ctx_max*/) const {
-    return {};
   }
 };
 

@@ -8,6 +8,10 @@
 //    their own copy (DecoderTreeSpec::paged_copy false: the Llama family's, gpt-oss's);
 //  * routed experts (gpt-oss's: separate gate and up, biases): the layer's own weights and one expert group a
 //    expert, their bytes the banks'; the workspace widened by the routed pairs;
+//  * Gemma 4's layers: attention with a norm after o and v from k's projection, an MLP with a norm after down and the
+//    layer's scalar, and experts beside such an MLP (26B-A4B's) with the router's input scale, a scale per expert and
+//    norms after the experts and after their sum: every one of those weights in its layer's dense bytes (the MLP's
+//    beside the experts in the experts' node); a layer on another's K/V and per-layer inputs (E2B's, E4B's) refused;
 //  * an adapter of rank 4 sized as the backend pads it, to 8;
 //  * one workspace every layer shares, widened by an adapter, a drafter and force_q8; the head's on a prompt's last
 //    row, a round's every row;
@@ -1195,6 +1199,81 @@ int main() {
       threw = true;
     }
     check(threw, "routed experts with parts the tree does not size (a loop's) are refused");
+  }
+
+  {
+    // Gemma 4's layers: a dense layer, then one with experts beside its MLP.
+    Model g;
+    make_oss(&g, true);
+    Desc& d = g.d;
+    for (int b : g.mixers) {
+      flyx_attn_block& a = d.blocks[size_t(b)].attn;
+      a.sinks = -1, a.has_post_norm = 1, a.post_norm = d.norm(H);
+    }
+    flyx_attn_block& global = d.blocks[size_t(g.global_attn)].attn;
+    global.v_from_k = 1, global.v = -1;
+    for (int b : g.ffns) {
+      flyx_mlp_block& f = d.blocks[size_t(b)].mlp;
+      f.act = FLYX_MOE_GELU_TANH, f.has_post_norm = 1, f.post_norm = d.norm(H);
+    }
+    {
+      flyx_mlp_block& dense = d.blocks[size_t(g.ffns[0])].mlp;
+      dense.has_out_scale = 1, dense.out_scale = d.w({1});
+    }
+    const int beside = g.ffns[1];
+    g.ffns[1] = oss_moe(d);
+    flyx_moe_block& e = d.blocks[size_t(g.ffns[1])].moe;
+    e.router_logit_b = e.gate_b = e.up_b = e.down_b = -1;
+    e.has_mlp = 1, e.mlp = beside;
+    e.has_router_norm = 1, e.router_norm = kNoNorm, e.router_in = d.w({H});
+    e.has_expert_scale = 1, e.expert_scale = d.w({kOssExperts});
+    e.has_post_norm = 1, e.post_norm = d.norm(H);
+    e.has_out_norm = 1, e.out_norm = d.norm(H), e.out_scale = d.w({1});
+    const flyx_model_desc gd = d.view();
+    auto bytes = [&](std::initializer_list<int> ws) {
+      uint64_t b = 0;
+      for (int wi : ws) b += models::common::packed_weight_bytes(gd, wi);
+      return b;
+    };
+    const ModuleNode t = tree(g, false, /*paged_copy=*/false);
+    const auto& gl = t.children[1].children;
+    const flyx_attn_block& ga = gd.blocks[size_t(g.global_attn)].attn;
+    const flyx_mlp_block& gm = gd.blocks[size_t(beside)].mlp;
+    // Read after every append: oss_moe(d) may reallocate d.blocks.
+    const flyx_mlp_block& dense = gd.blocks[size_t(g.ffns[0])].mlp;
+    check(gl.size() == 2 && gl[1].children[0].weights.at(0).bytes ==
+                                bytes({ga.norm.w, ga.q, ga.k, ga.o, ga.post_norm.w}),
+          "Gemma 4's global attention: its norm after o counted, no v of its own");
+    check(gl[0].children[1].kind == ModuleKind::mlp &&
+              gl[0].children[1].weights.at(0).bytes ==
+                  bytes({dense.norm.w, dense.gate, dense.up, dense.down, dense.post_norm.w, dense.out_scale}),
+          "Gemma 4's MLP: its norm after down and the layer's scalar counted");
+    const ModuleNode& gx = gl[1].children[1];
+    const uint64_t router_part = bytes({e.norm.w, e.router, e.router_in, e.expert_scale, e.post_norm.w,
+                                        e.out_norm.w, e.out_scale}),
+                   beside_part = bytes({gm.norm.w, gm.gate, gm.up, gm.down, gm.post_norm.w});
+    check(gx.kind == ModuleKind::moe && gx.dims.shared_inter == I &&
+              gx.weights.at(0).bytes == router_part + beside_part,
+          "Gemma 4's experts: the MLP beside them, the router's scale, the experts' scales and the norms around both "
+          "in the layer's dense bytes, the MLP an every-row FFN beside them");
+    check(gx.dims.moe_router_bytes == double(router_part) && gx.dims.moe_shared_bytes == double(beside_part),
+          "Gemma 4's experts: the MLP beside them priced once, in the shared stage, at its real bytes; the router "
+          "stage its own weights alone");
+    check(gx.children.size() == size_t(kOssExperts), "Gemma 4's experts: an expert group an expert");
+    for (const char* what : {"a layer on another's K/V", "per-layer inputs", "a per-layer MLP beside experts"}) {
+      Model r = g;
+      const std::string w = what;
+      if (w == "a layer on another's K/V") r.d.blocks[size_t(r.mixers[0])].attn.kv_shared = 1;
+      else if (w == "per-layer inputs") r.d.blocks[size_t(r.ffns[0])].mlp.has_per_layer = 1;
+      else r.d.blocks[size_t(beside)].mlp.has_per_layer = 1;
+      bool refused = false;
+      try {
+        tree(r);
+      } catch (const std::invalid_argument&) {
+        refused = true;
+      }
+      check(refused, std::string("Gemma 4's E2B and E4B layers: ") + what + " refused");
+    }
   }
 
   // What the builder refuses.

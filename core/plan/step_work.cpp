@@ -333,7 +333,7 @@ StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceMan
     g = &visits_[size_t(phys_to_visit_[size_t(st.physical_layer)])];
   }
   if (!g) {
-    return estimate_manifest_step_work(manifest, step_index, ctx_pos, nullptr);
+    return estimate_manifest_step_work(manifest, step_index, ctx_pos);
   }
 
   // `ctx_pos` is the caller's: a stated prefill step's absolute start from the speed paths, the live context on decode.

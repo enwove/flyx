@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/os/log.h"
 
-#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
@@ -12,14 +11,7 @@ namespace flyx::log {
 
 namespace {
 
-std::atomic<Sink> g_sink{nullptr};
 std::mutex g_stderr_mu;
-
-void write_default(std::string_view message) {
-  std::lock_guard<std::mutex> lock(g_stderr_mu);
-  if (!message.empty()) std::fwrite(message.data(), 1, message.size(), stderr);
-  std::fputc('\n', stderr);
-}
 
 void vwrite(Level level, const char* fmt, std::va_list ap) {
   std::va_list ap2;
@@ -47,11 +39,10 @@ void vwrite(Level level, const char* fmt, std::va_list ap) {
 
 }  // namespace
 
-void set_sink(Sink sink) { g_sink.store(sink, std::memory_order_release); }
-
-void write(Level level, std::string_view message) {
-  if (const Sink s = g_sink.load(std::memory_order_acquire)) s(level, message);
-  else write_default(message);
+void write(Level /*level*/, std::string_view message) {
+  std::lock_guard<std::mutex> lock(g_stderr_mu);
+  if (!message.empty()) std::fwrite(message.data(), 1, message.size(), stderr);
+  std::fputc('\n', stderr);
 }
 
 void info(const char* fmt, ...) {

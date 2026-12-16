@@ -322,7 +322,7 @@ void test_hardware_path_reads_positions(const ModuleNode& tree) {
   std::vector<int64_t> got(gm.manifest.steps.size(), -2);
   const plan::StepWorkEstimateFn wfn = [&](int s, int rows, int64_t ctx_pos) {
     got[size_t(s)] = ctx_pos;
-    return plan::estimate_manifest_step_work(gm.manifest, s, ctx_pos, nullptr);
+    return plan::estimate_manifest_step_work(gm.manifest, s, ctx_pos);
   };
   plan::PrefillStepSpeeds out;
   std::string err;

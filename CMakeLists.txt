@@ -252,7 +252,7 @@ endif()
 # ---- model definitions and chat formats: core reaches them only through core/interfaces/
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
-add_library(flyx_models OBJECT models/model.cpp models/layer_work.cpp
+add_library(flyx_models OBJECT models/model.cpp
             models/common/model_tree_builder.cpp
             models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp

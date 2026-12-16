@@ -5,6 +5,8 @@
 #include <array>
 #include <utility>
 
+#include "models/formats/parse_util.h"
+
 namespace flyx::models::formats {
 namespace {
 
@@ -20,12 +22,6 @@ constexpr std::string_view kFunctions = "functions.", kTo = "to=", kFinal = "fin
 constexpr std::string_view kAnalysisHeader = "<|start|>assistant<|channel|>analysis<|message|>";
 
 bool has(std::string_view s, std::string_view what) { return s.find(what) != std::string_view::npos; }
-
-void push(std::vector<OutputEvent>* ev, OutputEvent::Kind k, std::string_view s) {
-  if (s.empty()) return;
-  if (!ev->empty() && ev->back().kind == k) ev->back().text.append(s);
-  else ev->push_back({k, std::string(s), {}});
-}
 
 // The word of a header after its first `key`, up to a space or a control token: where `key` is (npos: not in the
 // header) and where the word stops (npos: at the header's end, so that more text may lengthen it).
@@ -125,7 +121,7 @@ class HarmonyParser final : public interfaces::OutputParser {
 
   void body(std::vector<OutputEvent>* ev, std::string_view s) {
     if (mode_ == kTool) call_.append(s);
-    else push(ev, mode_ == kReasoning ? OutputEvent::kReasoning : OutputEvent::kContent, s);
+    else push_text(ev, mode_ == kReasoning ? OutputEvent::kReasoning : OutputEvent::kContent, s);
   }
 
   // A message to functions.NAME ended: the call, its arguments the body's JSON object (else the body as text).
@@ -135,14 +131,14 @@ class HarmonyParser final : public interfaces::OutputParser {
       interfaces::ToolCall start;
       start.name = tool_;
       ev->push_back({OutputEvent::kToolCallStart, {}, std::move(start)});
-      ev->push_back({OutputEvent::kToolCallDelta, args.dump(-1, ' ', false, ojson::error_handler_t::replace), {}});
+      ev->push_back({OutputEvent::kToolCallDelta, dump_safe(args), {}});
       interfaces::ToolCall tc;
       tc.name = tool_;
       tc.arguments = args;
       ev->push_back({OutputEvent::kToolCall, {}, std::move(tc)});
       ++n_calls_;
     } else {
-      push(ev, OutputEvent::kContent, call_);
+      push_text(ev, OutputEvent::kContent, call_);
     }
     call_.clear();
   }
@@ -157,7 +153,7 @@ class HarmonyParser final : public interfaces::OutputParser {
             std::string text = messages_ > 0 ? std::string() : header_ + buf_;
             for (std::string_view t : {kStart, kChannel, kConstrain, kEnd, kReturn, kCall})
               for (size_t at; (at = text.find(t)) != std::string::npos;) text.erase(at, t.size());
-            push(ev, OutputEvent::kContent, text);
+            push_text(ev, OutputEvent::kContent, text);
             header_.clear();
             buf_.clear();
           }

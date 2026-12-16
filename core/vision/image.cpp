@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstring>
 
+#include "core/base64.h"
 #include "core/hub/sha256.h"
 #include "core/interfaces/options.h"
 #include "core/os/os.h"
@@ -31,15 +32,6 @@
 
 namespace flyx::vision {
 namespace {
-
-int b64_val(unsigned char c) {
-  if (c >= 'A' && c <= 'Z') return c - 'A';
-  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-  if (c >= '0' && c <= '9') return c - '0' + 52;
-  if (c == '+' || c == '-') return 62;
-  if (c == '/' || c == '_') return 63;
-  return -1;
-}
 
 bool iequals_prefix(std::string_view s, std::string_view pfx) {
   if (s.size() < pfx.size()) return false;
@@ -71,70 +63,14 @@ std::string mime_from_path(const std::string& path) {
 std::array<uint8_t, 32> sha256_bytes(const void* data, size_t n) {
   hub::Sha256 h;
   h.update(data, n);
-  const std::string hex = h.hex();
-  std::array<uint8_t, 32> out{};
-  auto hex_nibble = [](char c) -> uint8_t {
-    if (c >= '0' && c <= '9') return uint8_t(c - '0');
-    if (c >= 'a' && c <= 'f') return uint8_t(c - 'a' + 10);
-    if (c >= 'A' && c <= 'F') return uint8_t(c - 'A' + 10);
-    return 0;
-  };
-  for (size_t i = 0; i < 32 && 2 * i + 1 < hex.size(); ++i)
-    out[i] = uint8_t((hex_nibble(hex[2 * i]) << 4) | hex_nibble(hex[2 * i + 1]));
-  return out;
+  return h.digest();
 }
 
 bool decode_base64(std::string_view in, std::vector<uint8_t>* out, std::string* err) {
-  out->clear();
-  out->reserve(std::min<size_t>((in.size() / 4) * 3 + 3, kMaxRawImageBytes + 1));
-  uint32_t buf = 0;
-  int bits = 0;
-  int pad = 0;
-  size_t data_chars = 0;
-  for (unsigned char c : in) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
-    if (c == '=') {
-      ++pad;
-      if (pad > 2) {
-        if (err) *err = "invalid base64 padding";
-        return false;
-      }
-      continue;
-    }
-    if (pad > 0) {
-      if (err) *err = "invalid base64 data: characters after padding";
-      return false;
-    }
-    const int v = b64_val(c);
-    if (v < 0) {
-      if (err) *err = "invalid base64 character";
-      return false;
-    }
-    ++data_chars;
-    buf = (buf << 6) | uint32_t(v);
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out->push_back(uint8_t((buf >> bits) & 0xFFu));
-      if (out->size() > kMaxRawImageBytes) {
-        if (err) *err = "image exceeds maximum allowed size (32 MiB)";
-        return false;
-      }
-    }
-  }
-  if (bits == 6 || (pad > 0 && ((data_chars + size_t(pad)) % 4 != 0))) {
-    if (err) *err = "invalid base64 length or padding";
-    return false;
-  }
-  if (bits > 0 && (buf & ((1u << bits) - 1u)) != 0) {
-    if (err) *err = "invalid base64 trailing bits";
-    return false;
-  }
-  if (out->empty()) {
-    if (err) *err = "empty base64 image data";
-    return false;
-  }
-  return true;
+  return flyx::decode_base64(
+      in, out, err,
+      {kMaxRawImageBytes, "image exceeds maximum allowed size (32 MiB)", /*strict=*/true, /*allow_empty=*/false,
+       "empty base64 image data"});
 }
 
 bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out, std::string* err,

@@ -17,7 +17,7 @@ export async function unloadServed() {
   if (!await confirmBox("Unload " + name + "?", lines, "Unload", true)) return null;
   const r = await call("POST", "/v1/unload");
   poll();
-  return r.ok ? null : r.status === 404 ? "This server cannot unload yet." : r.status ? "Unloading failed: HTTP " + r.status : "Unloading failed.";
+  return r.ok ? null : r.status ? "Unloading failed: HTTP " + r.status : "Unloading failed.";
 }
 
 // Load `want` ({model, ctx, drafters, ...}), after a confirmation when `title` is given.

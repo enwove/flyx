@@ -861,7 +861,7 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
       r.rows = rows;
       r.ctx = ctx_pos;
       recs.push_back(r);
-      return estimate_manifest_step_work(m, idx, ctx_pos, nullptr);
+      return estimate_manifest_step_work(m, idx, ctx_pos);
     };
     pf_req.work.rows = 16;
     pf_req.work.pos_begin = 65700;

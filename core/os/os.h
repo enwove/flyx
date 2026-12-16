@@ -123,8 +123,6 @@ class MappedFile {
   // time when they are first touched.  It may return before they are read (Linux) or after (Windows).
   void read_ahead(size_t offset, size_t len) const;
   bool read_at(uint64_t offset, void* dst, size_t bytes) const;
-  // Reclaim clean resident pages of this read-only mapping. Its address and file contents stay valid.
-  void release_pages() const;
   // Positioned reads via a DirectFile opened by its path on first use, for tensors read on demand rather than through
   // the mapping: unbuffered on POSIX; on Windows through the file cache (kCached), because NTFS serializes unbuffered
   // reads of a file that has a mapping (a section), one read at a time whatever the number in flight.  Measured on an
@@ -313,14 +311,6 @@ struct ScopedHostMemoryForTest {
   ScopedHostMemoryForTest& operator=(const ScopedHostMemoryForTest&) = delete;
 };
 
-// Operating system name and kernel release (e.g. "Linux 7.0.0-43-generic", "Windows 10.0.26300"): distinguishes hosts
-// whose kernel memory accounting differs when persisting per-machine measurements.
-std::string os_release();
-
-// Installed GPU driver version string (Linux /sys/module/nvidia/version, Windows nvcuda.dll file version; empty when
-// unavailable): invalidates per-machine host-memory measurements across driver updates without touching the GPU.
-std::string gpu_driver_version();
-
 // The seconds the machine's processors have been busy since it started, all of them added up (a second of 16 busy
 // processors is 16): two readings give its load between them.  0 where the system does not say.
 double system_cpu_seconds();
@@ -338,10 +328,6 @@ DiskBytes system_disk_bytes();
 // backend reads NVML's free memory there and refuses an allocation that would leave less than Windows keeps free for
 // one of its size (backends/cuda: device_room), so the budget keeps its usual reserve.
 bool gpu_memory_paged();
-// Gives back the pages the process holds without needing them locked: on Windows its working set, so that the file
-// pages a load read count as available again (they stay cached; page-locked memory stays); elsewhere nothing (the
-// kernel counts clean file pages as available already).
-void release_working_set();
 // Whether a load reads the part of a model file the file cache cannot keep with unbuffered reads (DirectFile) rather
 // than through the file's mapping.  Windows: yes.  There a load's page faults through a view read a cold 18.5 GiB GGUF
 // at 2.2 GB/s with 17 s of CPU, and left 0.5 GB of RAM available; unbuffered reads of 16 MiB, two in flight, read it at

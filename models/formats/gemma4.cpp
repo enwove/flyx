@@ -6,6 +6,8 @@
 #include <cctype>
 #include <cstdlib>
 
+#include "models/formats/parse_util.h"
+
 namespace flyx::models::formats {
 namespace {
 
@@ -19,22 +21,9 @@ constexpr std::array kStops = {std::string_view("<turn|>"), std::string_view("<|
 
 bool has(std::string_view s, std::string_view what) { return s.find(what) != std::string_view::npos; }
 
-void push(std::vector<OutputEvent>* ev, OutputEvent::Kind k, std::string_view s) {
-  if (s.empty()) return;
-  if (!ev->empty() && ev->back().kind == k) ev->back().text.append(s);
-  else ev->push_back({k, std::string(s), {}});
-}
-
 // How much of s's end could begin one of the marks: held back until the next text says.
 size_t partial_mark(std::string_view s) {
-  size_t best = 0;
-  for (std::string_view t : {kChannelOpen, kChannelClose, kCallOpen, kCallClose, kStops[0], kStops[1]})
-    for (size_t l = std::min(s.size(), t.size() - 1); l > best; --l)
-      if (s.substr(s.size() - l) == t.substr(0, l)) {
-        best = l;
-        break;
-      }
-  return best;
+  return max_partial_tail(s, {kChannelOpen, kChannelClose, kCallOpen, kCallClose, kStops[0], kStops[1]});
 }
 
 // Gemma's values (the reader of a call's arguments).
@@ -176,9 +165,9 @@ class Gemma4Parser final : public interfaces::OutputParser {
         continue;
       }
       if (k == OutputEvent::kContent && !text_started_) nl_.clear();  // the answer's leading newlines
-      push(ev, k, nl_);
+      push_text(ev, k, nl_);
       nl_.clear();
-      push(ev, k, std::string_view(&c, 1));
+      push_text(ev, k, std::string_view(&c, 1));
       if (k == OutputEvent::kContent) text_started_ = true;
     }
   }
@@ -197,7 +186,7 @@ class Gemma4Parser final : public interfaces::OutputParser {
       interfaces::ToolCall start;
       start.name = name;
       ev->push_back({OutputEvent::kToolCallStart, {}, std::move(start)});
-      ev->push_back({OutputEvent::kToolCallDelta, args.dump(-1, ' ', false, ojson::error_handler_t::replace), {}});
+      ev->push_back({OutputEvent::kToolCallDelta, dump_safe(args), {}});
       interfaces::ToolCall tc;
       tc.name = name;
       tc.arguments = args;

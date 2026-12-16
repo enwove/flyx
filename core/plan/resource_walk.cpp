@@ -4,6 +4,7 @@
 #include "core/plan/manifest_keys.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/stream_arena.h"
+#include "core/plan/use_timeline.h"
 
 #include <algorithm>
 #include <span>
@@ -246,7 +247,8 @@ WalkPlan floor_plan(const ResourceManifest& m) {
   return p;
 }
 
-WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptions& options) {
+WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptions& options,
+                const UseTimeline* timeline) {
   const size_t n = m.steps.size();
   if (plan.keep.size() != m.objects.size()) return invalid("the plan has no placement for some object");
   if (!plan.hold_between_uses.empty() && plan.hold_between_uses.size() != m.objects.size())
@@ -279,53 +281,15 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
 
   WalkResult r;
   r.steps.resize(n);
-  auto is_weight_kind = [](ObjectKind k) {
-    return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-           k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
+  // Every candidate for one immutable manifest shares its visits. A projected pass has its own time axis.
+  std::optional<UseTimeline> local;
+  if (!options.detail && (!timeline || !timeline->indexes(m))) timeline = &local.emplace(m);
+  if (!options.detail && !timeline->valid_references()) return invalid("a use names no object");
+  auto whole_weight = [&](size_t id) {
+    return !options.detail && plan.keep[id] != Keep::lent && is_weight_kind(m.objects[id].kind) &&
+           (*timeline)[id].whole_reads;
   };
-  // Whole read-only weights need only the first and last step plus gaps.
-  // Partial, repeated in-step, sliced and diagnostic uses retain full intervals.
-  struct WeightRun {
-    int first = -1, last = -1;
-    int first_gap = -1, last_gap = -1;
-  };
-  struct Gap { int from, to, next; };
-  std::vector<Gap> gaps;
-  std::vector<WeightRun> weights(m.objects.size());
-  if (!options.detail) {
-    // The bytes of each object a whole read-only use may run (a weight with bytes the plan does not lend), else 0:
-    // read once per object here rather than from the object on every use.
-    std::vector<uint64_t> whole_weight_bytes(m.objects.size(), 0);
-    for (size_t id = 0; id < m.objects.size(); ++id) {
-      const ResourceObject& o = m.objects[id];
-      if (is_weight_kind(o.kind) && plan.keep[id] != Keep::lent) whole_weight_bytes[id] = o.bytes;
-    }
-    for (size_t s = 0; s < n; ++s) {
-      for (const auto& u : m.steps[s].uses) {
-        if (u.object < 0 || size_t(u.object) >= m.objects.size()) return invalid("a use names no object");
-        const size_t id = size_t(u.object);
-        auto& run = weights[id];
-        if (run.first == -2) continue;
-        const uint64_t whole = whole_weight_bytes[id];
-        if (!whole || u.slice != 0 || u.offset != 0 || u.bytes != whole || u.access != Access::read ||
-            run.last == int(s)) {
-          run.first = -2;
-          continue;
-        }
-        if (run.first < 0) run.first = int(s);
-        if (run.last >= 0 && run.last + 1 < int(s) && plan.keep[id] == Keep::streamed) {
-          const int idx = int(gaps.size());
-          gaps.push_back({run.last, int(s), -1});
-          if (run.last_gap < 0) run.first_gap = idx;
-          else gaps[size_t(run.last_gap)].next = idx;
-          run.last_gap = idx;
-        }
-        run.last = int(s);
-      }
-    }
-  }
 
-  // The pieces and their uses, in step order (uses of one piece inside one step merge).
   // Fast flat vector for slice==0 (~99.9% of objects) with std::map fallback for slice>0 to avoid RB-tree overhead.
   std::vector<std::vector<PieceUse>> slice0_pieces(m.objects.size());
   std::map<std::pair<int, int>, std::vector<PieceUse>> extra_pieces;
@@ -333,7 +297,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     for (const auto& u : m.steps[s].uses) {
       if (u.object < 0 || size_t(u.object) >= m.objects.size()) return invalid("a use names no object");
       const ResourceObject& o = m.objects[size_t(u.object)];
-      if (weights[size_t(u.object)].first >= 0) {
+      if (whole_weight(size_t(u.object))) {
         if (plan.keep[size_t(u.object)] == Keep::host_read) {
           const uint64_t bytes = u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes;
           r.steps[s].host_read_bytes += bytes;
@@ -603,7 +567,6 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   };
 
-  r.gaps.reserve(gaps.size());  // every weight gap, at least
   auto process_piece = [&](std::pair<int, int> key, const std::vector<PieceUse>& uses) {
     const ResourceObject& o = m.objects[size_t(key.first)];
     const Keep how = plan.keep[size_t(key.first)];
@@ -1054,29 +1017,29 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   };
   for (int oid = 0; oid < int(m.objects.size()); ++oid) {
-    const WeightRun run = weights[size_t(oid)];
-    if (run.first >= 0) {
+    if (whole_weight(size_t(oid))) {
       if (plan.keep[size_t(oid)] == Keep::streamed) {
         const uint64_t bytes = m.objects[size_t(oid)].bytes;
         const bool hold = !plan.hold_between_uses.empty() && plan.hold_between_uses[size_t(oid)];
-        int first = run.first;
+        const auto visits = timeline->uses(oid);
+        int first = visits.front();
         auto finish = [&](int last) {
           add(streamed, first, last, bytes);
           const Interval whole{0, bytes};
           emit_pull({oid, 0}, first, -1, std::span{&whole, 1});
           r.steps[size_t(last)].release.push_back({oid, 0, bytes, 0});
         };
-        for (int i = run.first_gap; i >= 0; i = gaps[size_t(i)].next) {
-          const auto& gap = gaps[size_t(i)];
-          r.gaps.push_back({{oid, 0, bytes, 0}, gap.from, gap.to,
-                            bytes * uint64_t(gap.to - gap.from - 1), bytes, 0});
+        for (size_t i = 1; i < visits.size(); ++i) {
+          const int from = visits[i - 1], to = visits[i];
+          if (to == from + 1) continue;
+          r.gaps.push_back({{oid, 0, bytes, 0}, from, to, bytes * uint64_t(to - from - 1), bytes, 0});
           // A new pull may only issue after the preceding binding is released.
-          if (!hold && gap.to - plan.pull_ahead > gap.from) {
-            finish(gap.from);
-            first = gap.to;
+          if (!hold && to - plan.pull_ahead > from) {
+            finish(from);
+            first = to;
           }
         }
-        finish(run.last);
+        finish(visits.back());
       }
       continue;
     }

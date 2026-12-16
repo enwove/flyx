@@ -94,7 +94,11 @@ void Grammar::init(const Tokenizer& tok, int vocab, std::vector<int32_t> stop_id
     if (id >= 0 && id < vocab) impl_->never[size_t(id)] = false;
   impl_->info = std::make_unique<xgrammar::TokenizerInfo>(text, xgrammar::VocabType::RAW, vocab, std::move(stop_ids),
                                                          /*add_prefix_space=*/false, atomic);
-  impl_->compiler = std::make_unique<xgrammar::GrammarCompiler>(*impl_->info, /*max_threads=*/4);
+  // Validate the entire tag up front, but build token masks only where sampling needs them. Most
+  // tokens are checked by accept() alone. Keep the masks with the compiled tag in our bounded LRU.
+  impl_->compiler = std::make_unique<xgrammar::GrammarCompiler>(
+      *impl_->info, /*max_threads=*/1, /*cache_enabled=*/false, /*max_memory_bytes=*/-1,
+      /*enable_dynamic_compilation=*/true);
   impl_->compiled.clear();  // compiled for the vocabulary before
   impl_->words = xgrammar::GetBitmaskSize(vocab);
 }

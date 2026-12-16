@@ -14,7 +14,6 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -263,13 +262,6 @@ bool MappedFile::open(const std::string& path, std::string* err) {
   }
   data_ = static_cast<const uint8_t*>(p);
   return true;
-}
-
-void MappedFile::release_pages() const {
-  if (data_ && size_) madvise(const_cast<uint8_t*>(data_), size_, MADV_DONTNEED);
-#ifdef POSIX_FADV_DONTNEED
-  if (fd_ >= 0) posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
-#endif
 }
 
 void MappedFile::read_ahead(size_t offset, size_t len) const {
@@ -524,44 +516,6 @@ SystemMemory system_memory() {
   return {m.total, m.available};
 }
 
-std::string os_release() {
-  utsname u{};
-  if (uname(&u) == 0) return std::string(u.sysname) + " " + u.release;
-  return "posix";
-}
-
-std::string gpu_driver_version() {
-#if defined(__linux__)
-  auto trim = [](std::string s) {
-    while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ' || s.back() == '\t')) s.pop_back();
-    size_t i = 0;
-    while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) ++i;
-    return s.substr(i);
-  };
-  if (std::ifstream f("/sys/module/nvidia/version"); f) {
-    std::string line;
-    if (std::getline(f, line)) {
-      line = trim(std::move(line));
-      if (!line.empty()) return line;
-    }
-  }
-  if (std::ifstream f("/proc/driver/nvidia/version"); f) {
-    std::string line;
-    if (std::getline(f, line)) {
-      const size_t pos = line.find("Module");
-      if (pos != std::string::npos) {
-        size_t i = pos + 6;
-        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-        size_t j = i;
-        while (j < line.size() && line[j] != ' ' && line[j] != '\t' && line[j] != '\r' && line[j] != '\n') ++j;
-        if (j > i) return line.substr(i, j - i);
-      }
-    }
-  }
-#endif
-  return "";
-}
-
 double system_cpu_seconds() {
 #if defined(__APPLE__)
   return 0;
@@ -596,8 +550,6 @@ DiskBytes system_disk_bytes() {
   });
 #endif
 }
-
-void release_working_set() {}
 
 bool load_reads_unbuffered() { return false; }
 

@@ -273,6 +273,8 @@ class PagedRuntime {
  private:
   friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t);
   friend class PhaseSwitch;
+  bool reclaim_pinned_weights(size_t target, const TranslatedPlan* incoming, const std::vector<int>& protect,
+                              bool allow_expert_gather);
   friend void preserve_and_release_direct_holds(PagedRuntime&, bool);
   friend void clear_active_plan(PagedRuntime&);
 

@@ -2038,7 +2038,7 @@ typedef struct {
 #define FLYX_ERR_HOST_OOM (-4)
 #define FLYX_ERR_BUSY (-5)
 
-/* ABI 90: narrow startup measurement probe structs (offload-plan.md Section 11b). */
+/* ABI 90: narrow startup measurement probe structs. */
 typedef struct {
   int32_t ok;
   int32_t vram_skipped;
@@ -2781,7 +2781,7 @@ typedef struct flyx_backend_api {
    * fields that keep a slot per sub-pass. */
   int (*prefill_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
                            uint64_t* carried_bytes_per_row);
-  /* ABI 90 optional startup measurement tail (offload-plan.md Section 11b / Section 5 item e).
+  /* ABI 90 optional startup measurement tail.
    * Size-checked separately; off unless startup measurement explicitly calls them; NULL when unimplemented;
    * changes zero serving paths. */
   int (*startup_query_switches)(flyx_bmodel* m, flyx_startup_switch_info* out);

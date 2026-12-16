@@ -22,7 +22,6 @@
 #include <psapi.h>
 #include <userenv.h>
 #pragma comment(lib, "userenv.lib")  // CreateEnvironmentBlock
-#pragma comment(lib, "version.lib")  // GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW
 
 #include <algorithm>
 #include <chrono>
@@ -581,11 +580,6 @@ bool MappedFile::open(const std::string& path, std::string* err) {
   return true;
 }
 
-void MappedFile::release_pages() const {
-  // For an unlocked mapping VirtualUnlock trims its pages from this process's working set (ERROR_NOT_LOCKED).
-  if (data_ && size_) VirtualUnlock(const_cast<uint8_t*>(data_), size_);
-}
-
 void MappedFile::read_ahead(size_t offset, size_t len) const {
   if (!data_ || offset >= size_) return;
   WIN32_MEMORY_RANGE_ENTRY range{const_cast<uint8_t*>(data_) + offset, std::min(len, size_ - offset)};
@@ -875,33 +869,6 @@ SystemMemory system_memory() {
   return {m.total, m.available};
 }
 
-std::string os_release() {
-  using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
-  if (HMODULE ntdll = GetModuleHandleW(L"ntdll.dll")) {
-    if (auto fn = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(ntdll, "RtlGetVersion"))) {
-      OSVERSIONINFOW vi{};
-      vi.dwOSVersionInfoSize = sizeof(vi);
-      if (fn(&vi) == 0 && vi.dwMajorVersion > 0)
-        return "Windows " + std::to_string(vi.dwMajorVersion) + "." + std::to_string(vi.dwMinorVersion) + "." +
-               std::to_string(vi.dwBuildNumber);
-    }
-  }
-  return "Windows";
-}
-
-std::string gpu_driver_version() {
-  DWORD handle = 0;
-  const DWORD sz = GetFileVersionInfoSizeW(L"nvcuda.dll", &handle);
-  if (sz == 0) return "";
-  std::vector<unsigned char> buf(sz);
-  if (!GetFileVersionInfoW(L"nvcuda.dll", 0, sz, buf.data())) return "";
-  VS_FIXEDFILEINFO* ffi = nullptr;
-  UINT len = 0;
-  if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void**>(&ffi), &len) || !ffi || len < sizeof(*ffi)) return "";
-  return std::to_string(HIWORD(ffi->dwFileVersionMS)) + "." + std::to_string(LOWORD(ffi->dwFileVersionMS)) + "." +
-         std::to_string(HIWORD(ffi->dwFileVersionLS)) + "." + std::to_string(LOWORD(ffi->dwFileVersionLS));
-}
-
 double system_cpu_seconds() {
   FILETIME idle, kernel, user;  // kernel's time counts the idle time in
   if (!GetSystemTimes(&idle, &kernel, &user)) return 0;
@@ -933,8 +900,6 @@ DiskBytes system_disk_bytes() {
   }
   return out;
 }
-
-void release_working_set() { SetProcessWorkingSetSize(GetCurrentProcess(), SIZE_T(-1), SIZE_T(-1)); }
 
 bool load_reads_unbuffered() { return true; }
 

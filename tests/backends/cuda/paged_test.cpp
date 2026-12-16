@@ -1341,6 +1341,44 @@ void test_map_mode_exclusivity() {
   EXPECT(dev_pool.lent_bytes() == 0);
 }
 
+// A repeated early reader, a later reader and a direct host read compete for one granule.
+void test_pressure_reclaims_farthest_read() {
+  PagedRuntime rt(-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.host_pool().granule();
+  flyx::plan::FlatResourcePlan flat;
+  for (int i = 0; i < 3; ++i) {
+    hand_add_object(flat, "weight", int(flyx::interfaces::ObjectKind::dense_weights), 501 + i, g);
+    flat.objects.back().host_tier = FLYX_RES_HOST_PINNED;
+  }
+  flat.objects[2].keep = FLYX_RES_KEEP_HOST_READ;
+  const auto early = hand_piece(0, g, 0, 0), late = hand_piece(1, g, 0, g);
+  flat.pull_before_first.push_back(early);
+  hand_step(flat, {}, {}, {}, {early});
+  hand_step(flat, {late}, {}, {}, {});
+  hand_step(flat, {early}, {}, {}, {late});
+  hand_step(flat, {}, {}, {}, {early});
+  hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/2 * g);
+  publish_flat(rt, flat);
+  std::vector<int> tids;
+  for (int i = 0; i < 3; ++i) {
+    const int tid = rt.find_object_by_key(501 + i);
+    tids.push_back(tid);
+    rt.objects().ensure_host_backing_range(tid, 0, g, HostTier::pinned);
+    std::memset(rt.objects().get(tid).host_ptr(), 0x31 + i, g);
+    rt.objects().add_host_valid_range(tid, 0, g);
+  }
+  const size_t initial = rt.host_pool().lent_bytes();
+  rt.reclaim_emergency_pinned_memory(g);
+  EXPECT(rt.host_pool().created_bytes() + g <= initial);
+  EXPECT(rt.objects().get(tids[0]).host_tier == HostTier::pinned);
+  EXPECT(rt.objects().get(tids[1]).host_tier == HostTier::pageable);
+  EXPECT(rt.objects().get(tids[2]).host_tier == HostTier::pinned);
+  const auto* data = rt.objects().get(tids[1]).host_ptr();
+  EXPECT(std::all_of(data, data + g, [](uint8_t b) { return b == 0x32; }));
+  rt.reclaim_emergency_pinned_memory(3 * g);
+  EXPECT(rt.objects().get(tids[2]).host_tier == HostTier::pinned);
+}
+
 // Case N-6: a plan whose simulated peak exceeds a pool cap is refused at load, naming the peak, its step, and
 // the shortfall (for both the device cap and the pinned-host cap).
 void test_prewarm_refuses_over_cap_plan() {
@@ -8953,6 +8991,7 @@ int main() {
   run("test_dirty_tracking_and_persistent_guard", test_dirty_tracking_and_persistent_guard);
   run("test_external_host_length_checked", test_external_host_length_checked);
   run("test_map_mode_exclusivity", test_map_mode_exclusivity);
+  run("test_pressure_reclaims_farthest_read", test_pressure_reclaims_farthest_read);
   run("test_prewarm_refuses_over_cap_plan", test_prewarm_refuses_over_cap_plan);
   run("test_pull_ahead_ring", test_pull_ahead_ring);
   run("test_finish_pass_refuses_unreleased_acquisitions", test_finish_pass_refuses_unreleased_acquisitions);

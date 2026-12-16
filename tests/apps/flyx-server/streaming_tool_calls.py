@@ -134,6 +134,15 @@ def check_all_apis(url, label):
     streamed_args = "".join(c["function"]["arguments"] for c in tc_chunks[1:])
     assert json.loads(streamed_args) == want_args, (label, streamed_args, want_args)
 
+    # Only the second request found a compiled tag on arrival. The scheduler's own lookup hits
+    # both times, so checking just that lookup would hide the cost on the first request.
+    history = client.get("/v1/requests?limit=2")[1]["requests"]
+    recent = client.get("/v1/telemetry?recent=2")[1]["recent"]
+    for i, cached in enumerate((True, False)):
+        timing = history[i]["timing"]
+        assert timing["grammar_cached"] is recent[i]["grammar_cached"] is cached, (label, timing)
+        assert timing["grammar_ms"] == recent[i]["grammar_ms"] >= 0, (label, timing)
+
     # 3. Anthropic /v1/messages: non-streaming reference + streaming equivalence
     anthropic_tool = {"name": "get_weather", "input_schema": WEATHER_SCHEMA}
     anthropic_body = {
