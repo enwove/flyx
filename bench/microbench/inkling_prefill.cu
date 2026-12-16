@@ -8,7 +8,7 @@
 // that short takes.  A sample is enough calls back to back to last 0.3 ms (one at least), three calls first; dense
 // weights come from copies in turn, so a call reads them as a layer visit does.  Ops that read the K/V cache take a
 // context of --ctx positions before the pass's rows (16384).  The two rules a series is judged by:
-// total time never falls with more rows, and time a row never grows (docs/design/2d-offload.md).
+// total time never falls with more rows, and time a row never grows.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
