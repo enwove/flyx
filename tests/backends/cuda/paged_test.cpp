@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/phase_switch.h"
 #include "backends/cuda/runtime/vmm_demand.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
@@ -8464,6 +8465,33 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   seq.st = nullptr;
 }
 
+void test_prefill_warm_trim_target_wddm_pressure() {
+  constexpr size_t kMiB = size_t(1) << 20;
+  constexpr size_t kGran = 2 * kMiB;
+  const size_t created = 13400 * kMiB;
+  const size_t target = 12600 * kMiB;  // 800 MiB excess above prefill's peak_dev_bytes
+  const size_t lent = 11000 * kMiB;
+  const size_t free_idle = created - lent;  // 2400 MiB idle in pool
+  const size_t min_idle = target - lent;    // 1600 MiB needed for prefill's own peak
+
+  // Healthy VRAM (>= WDDM floor): keep all warm granules, zero trim churn.
+  EXPECT(prefill_warm_trim_target(created, lent, free_idle, target, kGran, 900 * kMiB, 768 * kMiB) == free_idle);
+  EXPECT(prefill_warm_trim_target(created, lent, free_idle, target, kGran, 768 * kMiB, 768 * kMiB) == free_idle);
+
+  // Live free VRAM below WDDM floor by 565 MiB -> trim 566 MiB (rounded to 2 MiB granule), keeping remaining warm.
+  EXPECT(prefill_warm_trim_target(created, lent, free_idle, target, kGran, 203 * kMiB, 768 * kMiB) ==
+         free_idle - 566 * kMiB);
+
+  // Deficit larger than excess (e.g. DXGI overcommit floor=1200 MiB, free=100 MiB) -> clamp at min_idle.
+  EXPECT(prefill_warm_trim_target(created, lent, free_idle, target, kGran, 100 * kMiB, 1200 * kMiB) == min_idle);
+
+  // No excess above target (created <= target) -> never trims.
+  EXPECT(prefill_warm_trim_target(target, lent, min_idle, target, kGran, 100 * kMiB, 768 * kMiB) == min_idle);
+
+  // Guard against underflow when deficit exceeds free_idle.
+  EXPECT(prefill_warm_trim_target(created, lent, 100 * kMiB, lent, kGran, 0, 768 * kMiB) == 0);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -8570,6 +8598,7 @@ int main() {
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
   run("test_object_va_slab_suballoc_and_grow_coalescing", test_object_va_slab_suballoc_and_grow_coalescing);
   run("test_ple_prefetch_cross_pass_double_buffer", test_ple_prefetch_cross_pass_double_buffer);
+  run("test_prefill_warm_trim_target_wddm_pressure", test_prefill_warm_trim_target_wddm_pressure);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

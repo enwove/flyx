@@ -18,6 +18,13 @@ void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_
 // Drop all active plan state, resident pins, transient host spans, and stage ring (PagedRuntime::clear).
 void clear_active_plan(PagedRuntime& rt);
 
+// Target idle bytes to keep in DevicePool when keep_warm_in_prefill would otherwise skip trimming on phase 0:
+// returns free_bytes (no trim) while live_free_vram >= wddm_floor, otherwise trims enough excess idle granules
+// above total_dev_target (rounded up to gran) to restore live_free_vram up to wddm_floor without going below
+// total_dev_target.
+size_t prefill_warm_trim_target(size_t created_bytes, size_t lent_bytes, size_t free_bytes, size_t total_dev_target,
+                                size_t gran, size_t live_free_vram, size_t wddm_floor) noexcept;
+
 class PhaseSwitch {
  public:
   PhaseSwitch(PagedRuntime& rt, const PlanInput& plan, TranslatedPlan& tp, bool preserve_resident_kv,

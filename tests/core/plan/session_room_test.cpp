@@ -140,6 +140,21 @@ void check_steady_headroom_pad() {
         "remapping pad applies once and cannot wrap");
   check(plan::steady_headroom_pad(UINT64_MAX, true, true) == 512 * kMiB,
         "a kept reserve at the saturating top: dynamic only, never wraps");
+  // Tail session-room reserve keeps WDDM's 768 MiB floor out of ledger_budget so extra unbudgeted sessions cannot
+  // steal steady_headroom_pad's floor gap on paged/WDDM GPU memory, while leaving non-paged GPUs and larger reserves
+  // unchanged.
+  check(plan::session_room_device_reserve(324 * kMiB, true) == 768 * kMiB,
+        "WDDM session room keeps at least the 768 MiB floor");
+  check(plan::session_room_device_reserve(1536 * kMiB, true) == 1536 * kMiB,
+        "WDDM session room keeps an explicit reserve above the floor");
+  check(plan::session_room_device_reserve(324 * kMiB, false) == 324 * kMiB,
+        "non-paged session room preserves the kept reserve unchanged");
+  // Concrete regression: 1,299 MiB free after load with a 324 MiB live floor and 409 MiB/session admits 1 session
+  // (531 MiB room >= 409 MiB) without handing the 768 MiB WDDM floor to a 2nd unbudgeted session (818 > 531 MiB).
+  const uint64_t wddm_res = plan::session_room_device_reserve(324 * kMiB, true);
+  const plan::SessionRoom one_sess = plan::session_room(inputs(1299 * kMiB, wddm_res, 409 * kMiB, 0, 1));
+  check(one_sess.fits() && one_sess.room == 531 * kMiB && one_sess.room < 2 * 409 * kMiB,
+        "WDDM session ledger fits the committed session while refusing an unbudgeted 2nd session from stealing the floor");
 }
 
 void check_others_and_warmup() {

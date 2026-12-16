@@ -38,6 +38,10 @@ uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool decode_
   return floor_gap > UINT64_MAX - dynamic_headroom ? UINT64_MAX : floor_gap + dynamic_headroom;
 }
 
+uint64_t session_room_device_reserve(uint64_t kept_reserve, bool gpu_paged) {
+  return gpu_paged ? std::max(kept_reserve, kWddmMallocFloor) : kept_reserve;
+}
+
 uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool gpu_paged, bool has_live_floor) {
   const uint64_t growth = requested - std::min(requested, released);
   // Remapping and compositor allocations can consume memory between the quote and workspace allocation.

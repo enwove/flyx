@@ -2259,9 +2259,11 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   uint64_t final_device_reserve = 0;
   uint64_t final_total_room = 0;
   if (have_post_lower_mi && post_lower_mi.total > 0) {
-    final_device_reserve = plan::paged_prefill_device_reserve(
-        post_lower_mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
-        std::max(post_lower_mi.reserve_floor, device_.reserve_floor), post_lower_mi.granularity);
+    final_device_reserve = plan::session_room_device_reserve(
+        plan::paged_prefill_device_reserve(
+            post_lower_mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
+            std::max(post_lower_mi.reserve_floor, device_.reserve_floor), post_lower_mi.granularity),
+        os::gpu_memory_paged());
     final_total_room = post_lower_mi.total > final_device_reserve ? post_lower_mi.total - final_device_reserve : 0;
   }
   full_session_.layout = loaded_layout;
@@ -2390,8 +2392,10 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       plan::SessionRoomInputs base;
       base.total = live.total;
       base.free = live.free;
-      base.reserve = exec::session_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
-                                                  live.reserve_floor, device_.reserve_floor, live.granularity);
+      base.reserve = plan::session_room_device_reserve(
+          exec::session_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
+                                       live.reserve_floor, device_.reserve_floor, live.granularity),
+          os::gpu_memory_paged());
       base.leased = ledger_.used();
       const exec::CommittedRoom committed = exec::committed_session_room(base, bills, counts);
       const plan::SessionRoomInputs& in = committed.in;

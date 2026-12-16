@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/phase_switch.h"
 
+#include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/flat_key_set.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/paged_home.h"
@@ -107,6 +108,16 @@ void clear_active_plan(PagedRuntime& rt) {
   rt.lists_ = {};
   rt.manifest_to_table_.clear();
   rt.has_plan_ = false;
+}
+
+size_t prefill_warm_trim_target(size_t created_bytes, size_t lent_bytes, size_t free_bytes, size_t total_dev_target,
+                                size_t gran, size_t live_free_vram, size_t wddm_floor) noexcept {
+  if (created_bytes <= total_dev_target || live_free_vram >= wddm_floor) return free_bytes;
+  const size_t min_idle = total_dev_target > lent_bytes ? (total_dev_target - lent_bytes) : 0;
+  if (free_bytes <= min_idle) return free_bytes;
+  const size_t raw_deficit = wddm_floor - live_free_vram;
+  const size_t deficit = gran > 0 ? vmm::round_up(raw_deficit, gran) : raw_deficit;
+  return free_bytes > deficit ? std::max(min_idle, free_bytes - deficit) : min_idle;
 }
 
 PhaseSwitch::PhaseSwitch(PagedRuntime& rt, const PlanInput& plan, TranslatedPlan& tp, bool preserve_resident_kv,
@@ -1912,8 +1923,26 @@ void PhaseSwitch::issue_post_commit_copies() {
           : (tp_.peak_dev_bytes + ext_dev_lent);
   if (total_dev_target > rt_.dev_pool_.created_bytes()) {
     rt_.dev_pool_.prewarm(total_dev_target);
-  } else if (rt_.dev_pool_.created_bytes() > total_dev_target && (plan_.phase != 0u || !keep_warm_in_prefill)) {
-    rt_.dev_pool_.trim(total_dev_target > lent_now ? (total_dev_target - lent_now) : 0);
+  } else if (rt_.dev_pool_.created_bytes() > total_dev_target) {
+    const size_t min_idle = total_dev_target > lent_now ? (total_dev_target - lent_now) : 0;
+    if (plan_.phase != 0u || !keep_warm_in_prefill) {
+      rt_.dev_pool_.trim(min_idle);
+    } else {
+      // keep_warm_in_prefill avoids cuMemRelease/cuMemCreate churn across temporary prefill passes when VRAM has
+      // healthy headroom. On Windows WDDM, if live free VRAM has fallen below the allocation floor or DXGI's local
+      // budget (e.g., from desktop apps or concurrent sessions), honor the planner's shrink by releasing enough
+      // excess idle granules back to the driver before prefill kernels touch memory.
+#if defined(_WIN32)
+      size_t fr = 0, tot = 0;
+      if (gpu_memory(&fr, &tot)) {
+        const size_t floor = size_t(wddm_budget_reserve(fr, kPagedFloor));
+        const size_t free_now = rt_.dev_pool_.free_bytes();
+        const size_t keep_idle = prefill_warm_trim_target(rt_.dev_pool_.created_bytes(), lent_now, free_now,
+                                                          total_dev_target, gran, fr, floor);
+        if (keep_idle < free_now) rt_.dev_pool_.trim(keep_idle);
+      }
+#endif
+    }
   }
   const size_t host_cap = rt_.host_pool_.cap_bytes();
   const size_t host_pool_cap_after_stage =
