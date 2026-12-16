@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include "core/ascii.h"
+
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define FLYX_DOC_TEXT_SSE2 1
@@ -36,12 +38,7 @@ inline void put_utf8(uint32_t cp, std::string* out) {
   }
 }
 
-inline std::string ascii_lower(std::string_view s) {
-  std::string out(s);
-  for (char& c : out)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  return out;
-}
+using flyx::ascii_lower;
 
 inline std::string trim_blanks(std::string_view s) {
   while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);

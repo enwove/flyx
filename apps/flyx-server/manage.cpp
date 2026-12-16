@@ -1132,19 +1132,19 @@ void add_manage_routes(httplib::Server& http, Server* s) {
                       {"local_bytes", a.local_bytes},
                       {"processes", a.processes},
                       {"closable", a.closable},
-                      {"reason", a.reason.empty() ? ojson(nullptr) : ojson(a.reason)}});
+                      {"reason", or_null(a.reason)}});
     }
     return ojson{{"kind", kind},
                  {"supported", snap.supported},
                  {"can_close", can_close},
-                 {"device", snap.device_name.empty() ? ojson(nullptr) : ojson(snap.device_name)},
+                 {"device", or_null(snap.device_name)},
                  {"mem_total", snap.mem_total},
                  {"mem_used", snap.mem_used},
                  {"mem_free", snap.mem_free},
                  {"own_bytes", snap.own_bytes},
                  {"others_bytes", snap.others_bytes},
                  {"system_bytes", snap.system_bytes},
-                 {"idle_igpu", snap.idle_igpu.empty() ? ojson(nullptr) : ojson(snap.idle_igpu)},
+                 {"idle_igpu", or_null(snap.idle_igpu)},
                  {"apps", std::move(apps)}};
   };
   http.Get("/v1/device/processes", [s, device_hint, gpu_snapshot_json](const httplib::Request& q, httplib::Response& r) {

@@ -36,6 +36,8 @@ std::string naming(const std::string& model, const std::string& why) {
   return why.find(model) != std::string::npos ? why : model + ": " + why;
 }
 
+ojson str_or_null(const std::string& s) { return s.empty() ? ojson(nullptr) : ojson(s); }
+
 ojson want_json(const ModelHost::Want& w) {
   return {{"model", w.model},
           {"drafters", w.drafters},
@@ -51,10 +53,10 @@ ojson want_json(const ModelHost::Want& w) {
           {"width", w.eo.width < 0 ? ojson(nullptr) : ojson(w.eo.width)},
           {"draft_trees", w.eo.draft_trees_given ? ojson(w.eo.draft_trees) : ojson(nullptr)},  // null: the drafter's default
           {"lookup", w.eo.lookup},
-          {"draft_head", w.draft_head.empty() ? ojson(nullptr) : ojson(w.draft_head)},
-          {"draft_weights", w.draft_weights.empty() ? ojson(nullptr) : ojson(w.draft_weights)},
-          {"mmproj", w.eo.mmproj_file.empty() ? ojson(nullptr) : ojson(w.eo.mmproj_file)},
-          {"lora", w.eo.lora_file.empty() ? ojson(nullptr) : ojson(w.eo.lora_file)},
+          {"draft_head", str_or_null(w.draft_head)},
+          {"draft_weights", str_or_null(w.draft_weights)},
+          {"mmproj", str_or_null(w.eo.mmproj_file)},
+          {"lora", str_or_null(w.eo.lora_file)},
           {"shards", w.eo.shards},
           {"vision", w.eo.vision},
           {"vision_device", w.eo.vision_device.empty() ? ojson("disk") : ojson(w.eo.vision_device)},
@@ -334,21 +336,35 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
   out.eo.mmproj_file.clear();
   out.eo.lora_file.clear();
   out.eo.shards.clear();
+  auto parse_str_list = [&](const char* key, const char* desc, std::vector<std::string>* dst) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return true;
+    if (!it->is_array()) return *err = std::string("\"") + key + "\": " + desc, false;
+    for (const auto& item : *it) {
+      if (!item.is_string()) return *err = std::string("\"") + key + "\": " + desc, false;
+      const auto& s = item.get_ref<const std::string&>();
+      if (!s.empty()) dst->push_back(s);
+    }
+    return true;
+  };
+  auto parse_opt_bool = [&](const char* key, bool* dst, bool* given = nullptr) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return true;
+    if (!it->is_boolean()) return *err = std::string("\"") + key + "\": true or false", false;
+    *dst = it->get<bool>();
+    if (given) *given = true;
+    return true;
+  };
+  auto parse_opt_str = [&](const char* key, const char* desc, std::string* dst) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return true;
+    if (!it->is_string()) return *err = std::string("\"") + key + "\": " + desc, false;
+    *dst = it->get<std::string>();
+    return true;
+  };
   // More files of the model (--shard): paths on the server's machine; absent or null: none.
-  if (j.contains("shards") && !j["shards"].is_null()) {
-    if (!j["shards"].is_array()) return *err = "\"shards\": a list of paths of the model's other files", false;
-    for (const auto& f : j["shards"]) {
-      if (!f.is_string()) return *err = "\"shards\": a list of paths of the model's other files", false;
-      if (!f.get<std::string>().empty()) out.eo.shards.push_back(f.get<std::string>());
-    }
-  }
-  if (j.contains("drafters") && !j["drafters"].is_null()) {
-    if (!j["drafters"].is_array()) return *err = "\"drafters\": a list of paths or Hub names", false;
-    for (const auto& d : j["drafters"]) {
-      if (!d.is_string()) return *err = "\"drafters\": a list of paths or Hub names", false;
-      if (!d.get<std::string>().empty()) out.drafters.push_back(d.get<std::string>());
-    }
-  }
+  if (!parse_str_list("shards", "a list of paths of the model's other files", &out.eo.shards)) return false;
+  if (!parse_str_list("drafters", "a list of paths or Hub names", &out.drafters)) return false;
   if (j.contains("ctx")) {
     if (j["ctx"].is_null()) {
       out.eo.ctx_max = true;
@@ -373,10 +389,7 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
       return *err = "\"drafter\": " + interfaces::drafter_mode_words(), false;
     out.eo.drafter = j["drafter"].get<std::string>();
   }
-  if (j.contains("speculative") && !j["speculative"].is_null()) {
-    if (!j["speculative"].is_boolean()) return *err = "\"speculative\": true or false", false;
-    out.eo.speculative = j["speculative"].get<bool>();
-  }
+  if (!parse_opt_bool("speculative", &out.eo.speculative)) return false;
   // --prefer: the tier a repository's flyx-tiers.json picks; absent or null: the server's own (a settings file older
   // than it, too)
   if (j.contains("prefer") && !j["prefer"].is_null()) {
@@ -414,15 +427,9 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
   }
   if (!parse_gb_field("vram_reserve", "GB to keep free", &out.eo.vram_reserve)) return false;
   if (!parse_gb_field("ram_reserve", "GB to keep free", &out.eo.ram_reserve)) return false;
-  if (j.contains("name") && !j["name"].is_null()) {
-    if (!j["name"].is_string()) return *err = "\"name\": model id string", false;
-    out.name = j["name"].get<std::string>();
-  }
+  if (!parse_opt_str("name", "model id string", &out.name)) return false;
   // A LoRA adapter (--lora): a PEFT directory on the server's machine or a Hub name; absent or null: none.
-  if (j.contains("lora") && !j["lora"].is_null()) {
-    if (!j["lora"].is_string()) return *err = "\"lora\": a LoRA adapter's directory or Hugging Face name, or null", false;
-    out.eo.lora_file = j["lora"].get<std::string>();
-  }
+  if (!parse_opt_str("lora", "a LoRA adapter's directory or Hugging Face name, or null", &out.eo.lora_file)) return false;
   bool mmproj_given = false;
   if (j.contains("mmproj")) {
     if (j["mmproj"].is_null()) {
@@ -441,22 +448,20 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
     out.eo.vision = true;
   }
   if (!out.eo.vision) out.eo.mmproj_file.clear();
-  if (j.contains("vision_device") && !j["vision_device"].is_null()) {
-    if (!j["vision_device"].is_string()) return *err = "\"vision_device\": disk, host, gpu or auto", false;
-    const std::string vd = j["vision_device"].get<std::string>();
-    if (!interfaces::parse_vision_device(vd, nullptr, &out.eo.vision_device, err)) {
-      *err = "\"vision_device\": disk, host, gpu or auto";
+  auto parse_vision_enum = [&](const char* key, const char* desc, auto parse_fn, std::string* dst) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return true;
+    if (!it->is_string() || !parse_fn(it->get_ref<const std::string&>(), nullptr, dst, err)) {
+      *err = std::string("\"") + key + "\": " + desc;
       return false;
     }
-  }
-  if (j.contains("vision_quant") && !j["vision_quant"].is_null()) {
-    if (!j["vision_quant"].is_string()) return *err = "\"vision_quant\": q8, exact or nvfp4", false;
-    const std::string vq = j["vision_quant"].get<std::string>();
-    if (!interfaces::parse_vision_quant(vq, nullptr, &out.eo.vision_quant, err)) {
-      *err = "\"vision_quant\": q8, exact or nvfp4";
-      return false;
-    }
-  }
+    return true;
+  };
+  if (!parse_vision_enum("vision_device", "disk, host, gpu or auto", interfaces::parse_vision_device,
+                         &out.eo.vision_device))
+    return false;
+  if (!parse_vision_enum("vision_quant", "q8, exact or nvfp4", interfaces::parse_vision_quant, &out.eo.vision_quant))
+    return false;
   if (j.contains("vision_max_tokens")) {
     if (j["vision_max_tokens"].is_null()) {
       out.eo.vision_max_tokens = 0;
@@ -476,16 +481,8 @@ bool want_from_json(const ojson& j, const EngineOptions& base, ModelHost::Want* 
       return *err = "\"width\": drafts verified a round, 0 to 64, or null to choose each round", false;
     out.eo.width = j["width"].get<int>();
   }
-  if (j.contains("draft_trees") && !j["draft_trees"].is_null()) {
-    if (!j["draft_trees"].is_boolean()) return *err = "\"draft_trees\": true or false", false;
-    out.eo.draft_trees = j["draft_trees"].get<bool>();
-    out.eo.draft_trees_given = true;
-  }
-  if (j.contains("lookup") && !j["lookup"].is_null()) {
-    if (!j["lookup"].is_boolean()) return *err = "\"lookup\": true or false", false;
-    out.eo.lookup = j["lookup"].get<bool>();
-    out.eo.lookup_given = true;
-  }
+  if (!parse_opt_bool("draft_trees", &out.eo.draft_trees, &out.eo.draft_trees_given)) return false;
+  if (!parse_opt_bool("lookup", &out.eo.lookup, &out.eo.lookup_given)) return false;
   // The drafters' CUDA backend options (--backend-opt draft_head=..., draft_weights=...), overriding any value from
   // the server's command line. Explicit null/default resets to the default so the dashboard can clear CLI overrides.
   // Skip appending CUDA-only options when running on cpu_ref, which rejects unknown backend options.
@@ -705,10 +702,10 @@ std::shared_ptr<Scheduler> ModelHost::open(const std::string& model, const apps:
     return nullptr;
   }
   if (so.on_finished && sched->engine()) {  // the Hub drafters among those the engine drafts with ("mtp+dspark")
-    const std::string with = std::string("+") + sched->engine()->drafter() + "+";
+    const std::string_view active = sched->engine()->drafter();
     std::lock_guard<std::mutex> lock(*drafting_mu);
     for (const auto& [repo, kind] : hub_drafters)
-      if (with.find("+" + kind + "+") != std::string::npos) drafting->push_back(repo);
+      if (drafter_active(active, kind)) drafting->push_back(repo);
   }
   *load_s = (os::now_ms() - t0) / 1000;
   return sched;
@@ -837,8 +834,8 @@ ojson ModelHost::status() const {
     notes.push_back(unreserved_note(active_model.unreserved));
   ojson j = {{"state", state_},
              {"model", served_.sched ? ojson(served_.name) : ojson(nullptr)},
-             {"target", target_.empty() ? ojson(nullptr) : ojson(target_)},
-             {"error", error_.empty() ? ojson(nullptr) : ojson(error_)},
+             {"target", str_or_null(target_)},
+             {"error", str_or_null(error_)},
              {"notes", notes},
              {"fallback", ojson(nullptr)},
              {"degraded", ojson::array()},
