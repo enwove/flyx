@@ -3464,22 +3464,27 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
 
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
-    const interfaces::ResourceManifest& manifest, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
-    const std::unordered_set<uint64_t>& pageable_keys, int dec_rows, int64_t active_ctx,
+    const ExpertHeatTable& heat, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
+    int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
     double graph_recapture_ms) {
   RebalanceEval ev;
-  if (!cand_plan.ok || cur_layers.empty() || cand_plan.layers.empty() || manifest.objects.empty()) return ev;
+  if (!cand_plan.ok || !cand_plan.manifest || cur_layers.empty() || cand_plan.layers.empty()) return ev;
+  const auto& manifest = *cand_plan.manifest;
+  const int R = std::max(cand_plan.shape.rows, 1);
 
-  const int R = std::max(dec_rows, 1);
-  // Count physical layer visits and per-layer top_k + per-expert bytes directly from the manifest.
-  std::unordered_map<int, int> visits_by_phys;
-  std::unordered_map<int, int> topk_by_phys;
+  // A physical layer can be visited many times but moves its experts only once.
+  struct Layer {
+    int visits = 0, top_k = 0;
+    const LayerResidency2D* current = nullptr;
+    std::vector<const ResourceObject*> groups;
+  };
+  std::unordered_map<int, Layer> layers;
   for (size_t s = 0; s < manifest.steps.size(); ++s) {
     const auto& st = manifest.steps[s];
     if (st.kind != interfaces::StepKind::layer || st.physical_layer < 0) continue;
-    ++visits_by_phys[st.physical_layer];
-    if (topk_by_phys.find(st.physical_layer) == topk_by_phys.end()) {
+    auto& layer = layers[st.physical_layer];
+    if (++layer.visits == 1) {
       int tk = 0;
       if (estimate_step_work) {
         tk = estimate_step_work(manifest, int(s), 1, active_ctx).moe_top_k;
@@ -3499,31 +3504,18 @@ RebalanceEval evaluate_mid_decode_rebalance(
           tk = std::clamp(int(std::llround((read_b / full_b) * double(total_e) / double(R))), 1, total_e);
         }
       }
-      topk_by_phys[st.physical_layer] = std::max(tk, 1);
+      layer.top_k = std::max(tk, 1);
     }
   }
 
-  struct ExpertMeta {
-    uint64_t bytes = 0;
-    uint64_t key = 0;
-  };
-  std::unordered_map<int, std::unordered_map<int, ExpertMeta>> meta_by_layer;
   for (const auto& o : manifest.objects) {
-    if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || o.bytes == 0) continue;
-    const uint32_t ec = std::max<uint32_t>(o.expert_count, 1);
-    const uint64_t per_e = o.bytes / ec;
-    const uint64_t key = o.key != 0 ? o.key : default_object_key(o.kind, o.owner, o.part);
-    auto& lm = meta_by_layer[o.owner.index];
-    for (uint32_t k = 0; k < ec; ++k) {
-      lm[int(o.expert_first + k)] = ExpertMeta{per_e, key};
-    }
+    if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && o.bytes)
+      layers[o.owner.index].groups.push_back(&o);
   }
-
-  std::unordered_map<int, std::unordered_set<int>> cur_by_phys;
   for (const auto& lr : cur_layers) {
     if (lr.physical_layer < 0 || lr.total_experts <= 0) continue;
-    auto& s = cur_by_phys[lr.physical_layer];
-    if (s.empty()) s.insert(lr.resident_expert_ids.begin(), lr.resident_expert_ids.end());
+    auto& current = layers[lr.physical_layer].current;
+    if (!current || current->resident_expert_ids.empty()) current = &lr;
   }
 
   const double hbm_rate = std::max(speeds.gpu_hbm_bytes_per_ms, 1.0);
@@ -3539,19 +3531,32 @@ RebalanceEval evaluate_mid_decode_rebalance(
   double cur_hit_weighted = 0.0;
   double new_hit_weighted = 0.0;
   double total_weight = 0.0;
-  std::unordered_set<int> seen_phys;
+  struct Expert {
+    uint64_t bytes = 0, key = 0;
+    bool before = false, after = false;
+  };
+  std::vector<Expert> experts;
   for (const auto& lr : cand_plan.layers) {
     const int p = lr.physical_layer;
-    if (p < 0 || lr.total_experts <= 0 || !seen_phys.insert(p).second) continue;
-    const auto cit = cur_by_phys.find(p);
-    if (cit == cur_by_phys.end()) continue;
-    const auto mit = meta_by_layer.find(p);
-    if (mit == meta_by_layer.end()) continue;
+    if (p < 0 || lr.total_experts <= 0) continue;
+    auto& layer = layers[p];
+    if (!layer.current || layer.groups.empty()) continue;
 
-    std::unordered_set<int> cand_set(lr.resident_expert_ids.begin(), lr.resident_expert_ids.end());
-    const auto& cur_set = cit->second;
-    const int visits = std::max(1, visits_by_phys[p]);
-    const int top_k = std::max(1, topk_by_phys[p]);
+    // Expert IDs index the heat table. Reuse one row of scratch across physical layers.
+    experts.assign(size_t(lr.total_experts), {});
+    for (const auto* o : layer.groups) {
+      const uint32_t n = std::max<uint32_t>(o->expert_count, 1);
+      const uint64_t key = o->key ? o->key : default_object_key(o->kind, o->owner, o->part);
+      const size_t end = std::min(experts.size(), size_t(o->expert_first) + n);
+      for (size_t i = o->expert_first; i < end; ++i) experts[i] = {o->bytes / n, key};
+    }
+    for (int i : layer.current->resident_expert_ids)
+      if (size_t(i) < experts.size()) experts[size_t(i)].before = true;
+    for (int i : lr.resident_expert_ids)
+      if (size_t(i) < experts.size()) experts[size_t(i)].after = true;
+    layer.current = nullptr;  // charged for every visit below
+    const int visits = std::max(1, layer.visits);
+    const int top_k = std::max(1, layer.top_k);
     const double draws = double(R) * double(top_k);
     double per_byte_save = base_per_byte_save;
     if (lr.cold_on_cpu && speeds.cpu_cold_bytes_per_ms > host_rate) {
@@ -3561,15 +3566,11 @@ RebalanceEval evaluate_mid_decode_rebalance(
     total_weight += double(visits);
     for (int e = 0; e < lr.total_experts; ++e) {
       const double p_e = std::clamp(heat.expert_share(p, e, lr.total_experts), 0.0, 1.0);
-      const bool in_cur = cur_set.count(e) != 0;
-      const bool in_cand = cand_set.count(e) != 0;
+      const auto& [e_bytes, e_key, in_cur, in_cand] = experts[size_t(e)];
       if (in_cur) cur_hit_weighted += double(visits) * p_e;
       if (in_cand) new_hit_weighted += double(visits) * p_e;
       if (in_cur == in_cand) continue;
 
-      const auto em_it = mit->second.find(e);
-      const uint64_t e_bytes = (em_it != mit->second.end()) ? em_it->second.bytes : 0;
-      const uint64_t e_key = (em_it != mit->second.end()) ? em_it->second.key : 0;
       // Exact coupon-collector probability that expert e is routed at least once in an R-row round.
       const double q_e = 1.0 - std::pow(1.0 - p_e, draws);
       const double delta_ms = double(visits) * q_e * double(e_bytes) * per_byte_save;

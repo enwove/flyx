@@ -2666,18 +2666,12 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(cand_plan.ok);
   CHECK(planner.decode_layout_cache_misses() == misses_before);  // zero cache mutation!
 
-  ManifestRequest mr;
-  mr.phase = ManifestPhase::decode;
-  mr.rows = 4;
-  mr.pass_rows = 4;
-  mr.round_rows = 4;
-  mr.context = 4096;
-  const ResourceManifest manifest = build_moe(mr);
+  CHECK(cand_plan.manifest != nullptr && cand_plan.shape.rows == 4);
   const std::unordered_set<uint64_t> no_pg;
 
   // Too early (elapsed=1 round): Ski-Rental declines until rent paid >= swap_cost_ms.
   const RebalanceEval ev_early = evaluate_mid_decode_rebalance(
-      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/1.0, /*rem=*/200.0);
+      cur_plan.layers, cand_plan, preview, sp, no_pg, 256, nullptr, /*elapsed=*/1.0, /*rem=*/200.0);
   CHECK(ev_early.added_experts == 8 && ev_early.evicted_experts == 8);
   CHECK(ev_early.new_hit_rate > ev_early.cur_hit_rate + 0.30);
   CHECK(ev_early.saving_per_round_ms > 0.5);
@@ -2685,12 +2679,12 @@ void test_p4c_active_decode_heat_and_ski_rental() {
 
   // Near max_tokens (rem=2 rounds): Ski-Rental declines (cannot amortize 1.5x swap cost).
   const RebalanceEval ev_late = evaluate_mid_decode_rebalance(
-      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/200.0, /*rem=*/2.0);
+      cur_plan.layers, cand_plan, preview, sp, no_pg, 256, nullptr, /*elapsed=*/200.0, /*rem=*/2.0);
   CHECK(!ev_late.worth_swapping);
 
   // Rent paid + plenty of remaining rounds: Ski-Rental approves!
   const RebalanceEval ev_go = evaluate_mid_decode_rebalance(
-      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
+      cur_plan.layers, cand_plan, preview, sp, no_pg, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
   CHECK(ev_go.worth_swapping);
 
   // The engine supplies budgets only. A preview must read resident experts from the allocator,
@@ -2707,13 +2701,20 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   ctx.bmodel = reinterpret_cast<flyx_bmodel*>(&backend);
   ctx.speeds = &sp;
   ctx.expert_heat = &heat_prompt;
-  ctx.build_manifest = build_moe;
+  int builds = 0;
+  ctx.build_manifest = [&](const ManifestRequest& mr) {
+    ++builds;
+    return build_moe(mr);
+  };
   ctx.snapshot_state = [&](const WorkBatch&) { return req_cur.state; };
   UnifiedExecutionLoop loop;
   loop.bind(ctx, {});
   CHECK(loop.prepare_decode_launch(req_cur.work).ok);
   CHECK(loop.prepare_decode_launch(req_cur.work).already_active);
+  builds = 0;
   const auto swap = loop.evaluate_mid_decode_rebalance(req_cur.work, preview, 100.0, 200.0);
+  CHECK(builds == 1);  // A single candidate solve, no second manifest for pricing.
+  CHECK(swap.saving_per_round_ms == ev_go.saving_per_round_ms && swap.swap_cost_ms == ev_go.swap_cost_ms);
   CHECK(swap.added_experts == 8 && swap.evicted_experts == 8);
   CHECK(swap.worth_swapping);
   CHECK(backend.set_plan_calls == 1);

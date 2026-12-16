@@ -318,31 +318,10 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const pl
   const plan::UnifiedPlan cand = ctx_.planner->solve_decode_layout(preq, post_ctx, /*use_cache=*/false);
   if (!cand.ok || cand.layout_hash == state.active_layout_hash) return ev;
 
-  const int dec_rows = std::max(1, 1 + work.round_width);
-  const int64_t alloc_ctx = std::max<int64_t>({post_ctx, work.max_ctx, 1});
-  const int64_t active_ctx = std::clamp<int64_t>(std::max<int64_t>(post_ctx, 1), 1, alloc_ctx);
-  interfaces::ManifestRequest mr;
-  mr.phase = interfaces::ManifestPhase::decode;
-  mr.order = interfaces::ManifestOrder::pass_by_pass;
-  mr.rows = dec_rows;
-  mr.pass_rows = dec_rows;
-  mr.round_rows = dec_rows;
-  mr.sub_rows = 0;
-  mr.context = alloc_ctx;
-  mr.pos_begin = (active_ctx < alloc_ctx) ? std::max<int64_t>(active_ctx - dec_rows, 1)
-                                          : std::max<int64_t>(alloc_ctx - dec_rows, 0);
-  mr.session_id = work.session_id;
-  mr.kv_fp8 = work.kv_fp8;
-  mr.kv_draft = work.kv_draft;
-  mr.kv_indexed = cand.kv_indexed;
-  mr.speculation = work.speculation;
-  mr.expert_group = work.expert_group_size > 0 ? work.expert_group_size : 8;
-  mr.kv_geometry = bound_model_.session.kv_geometry;  // the round's caches as the session has them
-  const interfaces::ResourceManifest manifest = build_manifest(mr);
-  if (manifest.objects.empty()) return ev;
-
-  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, manifest, preview_heat, *ctx_.speeds,
-                                             state.fixed_host_pageable_keys, dec_rows, active_ctx,
+  // The solved layout owns its manifest, including the actual index mode and session binding.
+  const int64_t active_ctx = std::max<int64_t>(post_ctx, 1);
+  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, preview_heat, *ctx_.speeds,
+                                             state.fixed_host_pageable_keys, active_ctx,
                                              ctx_.estimate_step_work, elapsed_rounds, remaining_rounds_cap);
 }
 

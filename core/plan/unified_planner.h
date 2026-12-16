@@ -297,8 +297,8 @@ struct RebalanceEval {
 // candidate steady layout under updated per-expert heat.
 RebalanceEval evaluate_mid_decode_rebalance(
     const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
-    const interfaces::ResourceManifest& manifest, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
-    const std::unordered_set<uint64_t>& pageable_keys, int dec_rows, int64_t active_ctx,
+    const ExpertHeatTable& heat, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
+    int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
     double graph_recapture_ms = 5.0);
 
