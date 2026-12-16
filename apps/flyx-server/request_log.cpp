@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <optional>
@@ -19,6 +18,7 @@
 #endif
 
 #include "apps/flyx-server/server.h"
+#include "core/ascii.h"
 #include "core/os/os.h"
 #include "core/tokenizer/utf8.h"
 
@@ -180,25 +180,16 @@ size_t scalar_json_bytes(const ojson& v) {
   return dump_json(v).size();
 }
 
-bool iequals_prefix(std::string_view s, std::string_view pfx) {
-  if (s.size() < pfx.size()) return false;
-  for (size_t i = 0; i < pfx.size(); ++i)
-    if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(pfx[i])))
-      return false;
-  return true;
-}
-
 // Replace large inline base64 payloads (data:<type>;base64,... URIs of images and documents, Anthropic source.data,
 // OpenAI file_data) with a compact placeholder so request logs do not waste 64 KiB on base64 noise or crush text
 // clipping.
 std::optional<std::string> redact_image_string(const std::string& s, const ojson* parent_obj, std::string_view key) {
-  if (s.size() > 64 && iequals_prefix(s, "data:")) {
+  if (s.size() > 64 && ascii_iequals_prefix(s, "data:")) {
     const size_t comma = s.find(',');
     if (comma != std::string::npos && comma <= 128) {
       const std::string_view meta(s.data() + 5, comma - 5);
       const size_t last_semi = meta.rfind(';');
-      if (last_semi != std::string_view::npos && meta.size() - (last_semi + 1) == 6 &&
-          iequals_prefix(meta.substr(last_semi + 1), "base64")) {
+      if (last_semi != std::string_view::npos && ascii_iequals(meta.substr(last_semi + 1), "base64")) {
         const size_t first_semi = meta.find(';');
         const std::string_view mime = meta.substr(0, first_semi);
         return "<base64 " + std::string(mime) + ", " + std::to_string(s.size() - comma - 1) + " chars>";

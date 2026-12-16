@@ -10,10 +10,10 @@
 #include <windows.h>
 #include <winhttp.h>
 
-#include <cctype>
 #include <string>
 #include <vector>
 
+#include "core/ascii.h"
 #include "core/os/http.h"
 #include "core/os/win_utf8.h"
 
@@ -80,13 +80,8 @@ std::string follow(const Url& from, const std::string& location) {
   return origin + dir + location;
 }
 
-bool header_is(const std::string& line, const char* name) {
-  const size_t n = std::char_traits<char>::length(name);
-  if (line.size() <= n || line[n] != ':') return false;
-  for (size_t i = 0; i < n; ++i)
-    if (std::tolower(static_cast<unsigned char>(line[i])) != std::tolower(static_cast<unsigned char>(name[i])))
-      return false;
-  return true;
+bool header_is(const std::string& line, std::string_view name) {
+  return line.size() > name.size() && line[name.size()] == ':' && ascii_iequals_prefix(line, name);
 }
 
 }  // namespace

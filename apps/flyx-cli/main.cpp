@@ -725,6 +725,26 @@ bool report_shape_facts(const Engine& e, const Args& a, nlohmann::json* record) 
 // ring's, as `run --rounds` writes them; the round an index into the record's "rounds", -1 a lookup round), for
 // scoring the answers and counting rounds the way other implementations count theirs (tests/e2e/check_dv.py).  When
 // a prompt fails to run, the record still has the prompts before it, and the error.
+nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new, const nlohmann::json& shape_record) {
+  std::vector<std::string> round_names;
+  for (size_t i = 0; i < e.widths().size(); ++i) round_names.push_back(e.round_name(i));
+  nlohmann::json record = {{"model", a.model},
+                           {"backend", e.backend_name()},
+                           {"device", std::string(e.device().name)},
+                           {"max_new_tokens", max_new},
+                           {"ctx", e.options().max_ctx},
+                           {"drafter", e.drafter()},
+                           {"drafter_refused", e.refused()},
+                           {"widths", e.widths()},
+                           {"rounds", round_names},
+                           {"round_ms", e.round_ms()},
+                           {"load_adjustments", nlohmann::json::array()},
+                           {"plans_off", Engine::kPlannerName},
+                           {"device_before", print_device(e, "before")}};
+  for (const auto& [key, value] : shape_record.items()) record[key] = value;
+  return record;
+}
+
 int cmd_bench_prompts(const Args& a) {
   std::ifstream in(os::to_path(a.prompts), std::ios::binary);
   if (!in) return std::fprintf(stderr, "error: cannot read %s\n", a.prompts.c_str()), 1;
@@ -775,38 +795,23 @@ int cmd_bench_prompts(const Args& a) {
         return std::fprintf(stderr, "error: %s line %d: %s\n", a.prompts.c_str(), line_of[i], err.c_str()), 1;
     }
   }
-  std::vector<std::string> round_names;
-  for (size_t i = 0; i < e->widths().size(); ++i) round_names.push_back(e->round_name(i));
-  nlohmann::json record = {{"model", a.model},
-                           {"backend", e->backend_name()},
-                           {"device", std::string(e->device().name)},
-                           {"command", a.command},
-                           {"prompt_set", a.prompts},
-                           {"suffix", suffix},
-                           {"max_new_tokens", max_new},
-                           {"ignore_eos", a.ignore_eos},
-                           {"eos_ids", e->eos()},
-                           {"sampling", {{"temperature", a.sampling.temperature},
-                                         {"top_p", a.sampling.top_p},
-                                         {"top_k", a.sampling.top_k},
-                                         {"seed", a.sampling.seed},
-                                         {"presence_penalty", a.sampling.presence_penalty},
-                                         {"frequency_penalty", a.sampling.frequency_penalty},
-                                         {"accept_min_p", a.sampling.accept_min_p},
-                                         {"accept_typical", a.sampling.accept_typical}}},
-                           {"ctx", e->options().max_ctx},
-                           {"backend_options", e->options().backend_options},
-                           {"kv", kv_name(e->options().kv)},
-                           {"lookup", e->options().lookup},
-                           {"drafter", e->drafter()},
-                           {"drafter_refused", e->refused()},
-                           {"widths", e->widths()},
-                           {"rounds", round_names},
-                           {"round_ms", e->round_ms()},
-                           {"load_adjustments", nlohmann::json::array()},
-                           {"plans_off", Engine::kPlannerName},
-                           {"device_before", print_device(*e, "before")}};
-  for (auto& [key, value] : shape_record.items()) record[key] = value;
+  nlohmann::json record = base_bench_record(*e, a, max_new, shape_record);
+  record["command"] = a.command;
+  record["prompt_set"] = a.prompts;
+  record["suffix"] = suffix;
+  record["ignore_eos"] = a.ignore_eos;
+  record["eos_ids"] = e->eos();
+  record["sampling"] = {{"temperature", a.sampling.temperature},
+                        {"top_p", a.sampling.top_p},
+                        {"top_k", a.sampling.top_k},
+                        {"seed", a.sampling.seed},
+                        {"presence_penalty", a.sampling.presence_penalty},
+                        {"frequency_penalty", a.sampling.frequency_penalty},
+                        {"accept_min_p", a.sampling.accept_min_p},
+                        {"accept_typical", a.sampling.accept_typical}};
+  record["backend_options"] = e->options().backend_options;
+  record["kv"] = kv_name(e->options().kv);
+  record["lookup"] = e->options().lookup;
   {
     flyx_memory_info mem{};
     const flyx_backend_api* api = e->api();
@@ -951,23 +956,8 @@ int cmd_bench(const Args& a) {
   nlohmann::json shape_record = nlohmann::json::object();
   if (!report_shape_facts(*e, a, &shape_record)) return 1;
   if (a.shape_facts && !a.json) return 0;  // facts alone
-  std::vector<std::string> round_names;
-  for (size_t i = 0; i < e->widths().size(); ++i) round_names.push_back(e->round_name(i));
-  nlohmann::json record = {{"model", a.model},
-                           {"backend", e->backend_name()},
-                           {"device", std::string(e->device().name)},
-                           {"max_new_tokens", a.n},
-                           {"ctx", e->options().max_ctx},
-                           {"drafter", e->drafter()},
-                           {"drafter_refused", e->refused()},
-                           {"widths", e->widths()},
-                           {"rounds", round_names},
-                           {"round_ms", e->round_ms()},
-                           {"load_adjustments", nlohmann::json::array()},
-                           {"plans_off", Engine::kPlannerName},
-                           {"device_before", print_device(*e, "before")},
-                           {"prompts", nlohmann::json::array()}};
-  for (auto& [key, value] : shape_record.items()) record[key] = value;
+  nlohmann::json record = base_bench_record(*e, a, a.n, shape_record);
+  record["prompts"] = nlohmann::json::array();
   const char* prompts[] = {
       "Write a Python function that parses an ISO 8601 date string without using datetime, with tests.",
       "Explain how a CPU cache works to a new engineer, with a concrete example of a cache miss.",

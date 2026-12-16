@@ -16,6 +16,7 @@
 #include <set>
 #include <tuple>
 
+#include "core/ascii.h"
 #include "core/interfaces/json_depth.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/options.h"
@@ -73,11 +74,6 @@ std::optional<std::string> strip_single_quotes(const std::string& spec) {
   if (spec.size() >= 2 && spec.front() == '\'' && spec.back() == '\'')
     return spec.substr(1, spec.size() - 2);
   return std::nullopt;
-}
-
-std::string lower(std::string s) {
-  for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-  return s;
 }
 
 // The bytes of a file, or of a drafter's directory (its own files, not those below it).
@@ -143,7 +139,7 @@ GgufClassification gguf_identity(const flyx::GgufPeek& peek, const std::string& 
     if (hub::mmproj_gguf_name(name)) return {"mmproj", "", arch, mtp};
     if (hub::dspark_gguf_name(name)) return {"drafter", "dspark", arch, mtp};
     if (repo_arch == "dflash" && hub::model_gguf_name(name)) {
-      const auto base = lower(name.substr(name.rfind('/') + 1));
+      const auto base = ascii_lower(name.substr(name.rfind('/') + 1));
       return {"drafter", base.starts_with("dflash2-") ? "dflash2" : "", arch, mtp};
     }
   }
@@ -164,7 +160,7 @@ GgufClassification classify_gguf(const std::string& path, const std::string& rel
                                  fs::file_time_type modified, const PathAllowFn& allow_path) {
   std::string name = rel_name.empty() ? path : rel_name;
   std::replace(name.begin(), name.end(), '\\', '/');
-  const std::string base = lower(name.substr(name.rfind('/') + 1));
+  const std::string base = ascii_lower(name.substr(name.rfind('/') + 1));
   if (!base.ends_with(".gguf") || base.find("imatrix") != std::string::npos) return {};
   return gguf_identity(gguf_peek_cached(path, size, modified, allow_path), name);
 }
@@ -175,7 +171,7 @@ std::vector<HubGguf> ggufs_at(const hub::Repo& repo, const fs::path& root, const
   auto choices = hub::gguf_choices(repo, /*include_companions=*/true);
   std::map<std::string, int> labels;
   for (const auto& g : choices)
-    if (hub::model_gguf_name(g.file.path)) ++labels[lower(g.quant)];
+    if (hub::model_gguf_name(g.file.path)) ++labels[ascii_lower(g.quant)];
   std::vector<HubGguf> out;
   for (auto& g : choices) {
     HubGguf item;
@@ -201,7 +197,7 @@ std::vector<HubGguf> ggufs_at(const hub::Repo& repo, const fs::path& root, const
       }
     }
     item.cls = gguf_identity(peek, path, repo.info.gguf_architecture);
-    item.selector = hub::model_gguf_name(path) && labels[lower(g.quant)] == 1
+    item.selector = hub::model_gguf_name(path) && labels[ascii_lower(g.quant)] == 1
                         ? g.quant : from_path(to_path(path).filename());
     item.choice = std::move(g);
     out.push_back(std::move(item));
@@ -429,7 +425,7 @@ std::vector<LocalModel> scan_model_dirs(const std::vector<std::string>& dirs, in
               queue.emplace_back(child, cur_depth + 1);
               return more;
             }
-            const std::string low = lower(name);
+            const std::string low = ascii_lower(name);
             const bool gguf = low.ends_with(".gguf"), flyx = low.ends_with(".flyx");
             if (name == "adapter_config.json") {  // a LoRA adapter as PEFT saves it: listed by its folder
               const fs::path adir = child.parent_path(), weights = adir / "adapter_model.safetensors";
@@ -894,7 +890,7 @@ std::string model_name_of(const std::string& path, bool local) {
   SplitGguf sp;
   if (parse_split_gguf_name(from_path(file), &sp)) return sp.prefix;
   std::string extension = from_path(file.extension());
-  if (local) extension = lower(extension);
+  if (local) extension = ascii_lower(extension);
   return from_path(extension == ".gguf" || extension == ".flyx" ? file.stem() : file);
 }
 
@@ -1032,21 +1028,21 @@ std::vector<HubGguf> dspark_beside(const std::string& model_path, const PathAllo
   if (allow_path && !allow_path(model_path)) return {};
   std::error_code ec;
   const fs::path p = to_path(model_path);
-  if (lower(from_path(p.extension())) != ".gguf" || !fs::is_regular_file(p, ec)) return {};
+  if (!ascii_iequals(from_path(p.extension()), ".gguf") || !fs::is_regular_file(p, ec)) return {};
   // The model's name without its quantization: what a drafter made for it is named after.
   std::string name = model_name_of(model_path);
   const std::string quant = hub::quant_in_name(from_path(p.filename()));
-  if (!quant.empty() && name.size() > quant.size() && lower(name).ends_with(lower(quant))) {
+  if (!quant.empty() && name.size() > quant.size() && ascii_lower(name).ends_with(ascii_lower(quant))) {
     name.resize(name.size() - quant.size());
     while (!name.empty() && (name.back() == '-' || name.back() == '_' || name.back() == '.')) name.pop_back();
   }
   if (name.empty()) return {};
-  const std::string want = "dspark-" + lower(name);
+  const std::string want = "dspark-" + ascii_lower(name);
   hub::Repo siblings;
   const fs::path dir = p.has_parent_path() ? p.parent_path() : fs::path(".");
   if (allow_path && !allow_path(from_path(dir))) return {};
   for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-    const std::string low = lower(from_path(it->path().filename()));
+    const std::string low = ascii_lower(from_path(it->path().filename()));
     if (!low.ends_with(".gguf") || !low.starts_with(want) || low.size() <= want.size()) continue;
     if (const char next = low[want.size()]; next != '-' && next != '_' && next != '.') continue;  // another name
     const std::string cand = from_path(it->path());

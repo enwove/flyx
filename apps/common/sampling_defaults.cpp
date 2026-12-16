@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "apps/common/sampling_defaults.h"
+#include "core/ascii.h"
 
 #include <algorithm>
 #include <cctype>
@@ -15,12 +16,6 @@ using Origin = SamplingOrigin;
 std::string str(const json& obj, const char* key) {
   auto it = obj.find(key);
   return it != obj.end() && it->is_string() ? it->get<std::string>() : "";
-}
-
-std::string lower_ascii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return out;
 }
 
 std::pair<const std::string_view*, const std::string_view*> official_checkpoints(std::string_view arch) {
@@ -49,7 +44,7 @@ bool matches_quantized_name(std::string_view own_name, std::string_view official
   if (own_name.size() <= official_name.size() || !own_name.starts_with(official_name)) return false;
   std::string_view tail = own_name.substr(official_name.size());
   if ((tail.front() != '-' && tail.front() != '_') || tail.back() == '-' || tail.back() == '_') return false;
-  const std::string qfmt = lower_ascii(quant_format);
+  const std::string qfmt = ascii_lower(quant_format);
   static constexpr std::string_view kQuantTags[] = {"nvfp4", "fp4", "w4a4", "w4a16", "modelopt", "quantized"};
   size_t pos = 0;
   bool any_token = false;
@@ -59,7 +54,7 @@ bool matches_quantized_name(std::string_view own_name, std::string_view official
       continue;
     }
     const size_t end = tail.find_first_of("-_", pos);
-    const std::string token = lower_ascii(tail.substr(pos, end == std::string_view::npos ? tail.size() - pos : end - pos));
+    const std::string token = ascii_lower(tail.substr(pos, end == std::string_view::npos ? tail.size() - pos : end - pos));
     const bool known = (!qfmt.empty() && token == qfmt) ||
                        std::find(std::begin(kQuantTags), std::end(kQuantTags), token) != std::end(kQuantTags);
     if (!known) return false;

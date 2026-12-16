@@ -12,6 +12,7 @@
 #include "apps/common/engine_flags.h"
 #include "apps/flyx-server/model_host.h"
 #include "apps/flyx-server/request_log.h"
+#include "core/ascii.h"
 #include "core/document/document.h"
 #include "core/exec/scheduler.h"
 #include "httplib/httplib.h"
@@ -76,8 +77,6 @@ struct PathSafetyProbe {
   std::function<bool(char drive_letter)> is_remote_drive;
   std::function<ReparseResult(std::string_view path)> reparse_info;
 };
-
-std::string ascii_lower(std::string_view s);
 
 // Bearer token or x-api-key, when the server has a key.
 bool authorized(const Server& s, const httplib::Request& req);

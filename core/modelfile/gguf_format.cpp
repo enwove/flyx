@@ -24,6 +24,7 @@
 #include <xmmintrin.h>
 #endif
 
+#include "core/ascii.h"
 #include "core/os/path.h"
 
 namespace flyx::modelfile {
@@ -1106,8 +1107,7 @@ namespace flyx {
 bool parse_split_gguf_name(std::string_view path, SplitGguf* out) {
   if (path.size() < 20) return false;  // "-00001-of-00002.gguf"
   const auto ext = path.substr(path.size() - 5);
-  for (size_t i = 0; i < ext.size(); ++i)
-    if (std::tolower(static_cast<unsigned char>(ext[i])) != ".gguf"[i]) return false;
+  if (!ascii_iequals(ext, ".gguf")) return false;
   const auto stem = path.substr(0, path.size() - ext.size());
   const size_t of = stem.rfind("-of-");
   if (of == std::string_view::npos) return false;

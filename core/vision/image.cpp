@@ -2,13 +2,13 @@
 #include "core/vision/image.h"
 
 #include <algorithm>
-#include <cctype>
 #include <cstring>
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #define FLYX_VISION_IMAGE_SSE2 1
 #include <emmintrin.h>
 #endif
 
+#include "core/ascii.h"
 #include "core/base64.h"
 #include "core/hub/sha256.h"
 #include "core/interfaces/options.h"
@@ -37,23 +37,10 @@
 namespace flyx::vision {
 namespace {
 
-bool iequals_prefix(std::string_view s, std::string_view pfx) {
-  if (s.size() < pfx.size()) return false;
-  for (size_t i = 0; i < pfx.size(); ++i)
-    if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(pfx[i])))
-      return false;
-  return true;
-}
-
-bool iequals(std::string_view a, std::string_view b) {
-  return a.size() == b.size() && iequals_prefix(a, b);
-}
-
 std::string mime_from_path(const std::string& path) {
   const size_t dot = path.rfind('.');
   if (dot == std::string::npos) return "image/octet-stream";
-  std::string ext = path.substr(dot + 1);
-  for (char& c : ext) c = char(std::tolower(static_cast<unsigned char>(c)));
+  const std::string ext = ascii_lower(std::string_view(path).substr(dot + 1));
   if (ext == "jpg" || ext == "jpeg") return "image/jpeg";
   if (ext == "png") return "image/png";
   if (ext == "bmp") return "image/bmp";
@@ -233,11 +220,11 @@ bool make_image_from_bytes(std::vector<uint8_t> bytes, std::string mime, std::st
 }
 
 bool parse_image_data_uri(std::string_view uri, interfaces::ImageInput* out, std::string* err) {
-  if (iequals_prefix(uri, "http://") || iequals_prefix(uri, "https://")) {
+  if (ascii_iequals_prefix(uri, "http://") || ascii_iequals_prefix(uri, "https://")) {
     if (err) *err = "remote image URLs are not fetched; send a base64 data:image/... URI";
     return false;
   }
-  if (!iequals_prefix(uri, "data:")) {
+  if (!ascii_iequals_prefix(uri, "data:")) {
     if (err) *err = "image url must be a data:image/...;base64,... URI";
     return false;
   }
@@ -249,13 +236,13 @@ bool parse_image_data_uri(std::string_view uri, interfaces::ImageInput* out, std
   const std::string_view meta = uri.substr(5, comma - 5);
   const std::string_view payload = uri.substr(comma + 1);
   const size_t last_semi = meta.rfind(';');
-  if (last_semi == std::string_view::npos || !iequals(meta.substr(last_semi + 1), "base64")) {
+  if (last_semi == std::string_view::npos || !ascii_iequals(meta.substr(last_semi + 1), "base64")) {
     if (err) *err = "data URI must be base64-encoded (data:image/...;base64,...)";
     return false;
   }
   const size_t first_semi = meta.find(';');
   std::string mime(meta.substr(0, first_semi));
-  if (!iequals_prefix(mime, "image/")) {
+  if (!ascii_iequals_prefix(mime, "image/")) {
     if (err) *err = "data URI media type must be image/* (got '" + mime + "')";
     return false;
   }

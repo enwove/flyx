@@ -6,6 +6,7 @@
 #include <set>
 #include <string_view>
 
+#include "core/ascii.h"
 #include "core/document/document.h"
 #include "core/interfaces/options.h"
 #include "core/vision/image.h"
@@ -38,14 +39,6 @@ bool parse_arguments(const ojson& a, ojson* out, std::string* err) {
                   " levels deep", false;
   ojson j = ojson::parse(text, nullptr, false);
   if (!j.is_discarded() && j.is_object()) *out = std::move(j);
-  return true;
-}
-
-bool iequals_prefix(std::string_view s, std::string_view pfx) {
-  if (s.size() < pfx.size()) return false;
-  for (size_t i = 0; i < pfx.size(); ++i)
-    if (std::tolower(static_cast<unsigned char>(s[i])) != std::tolower(static_cast<unsigned char>(pfx[i])))
-      return false;
   return true;
 }
 
@@ -86,7 +79,7 @@ bool parse_image_part(const ojson& part, std::string_view type, std::shared_ptr<
       const std::string_view stype = str_view_or(*src, "type");
       if (stype == "base64") {
         const std::string_view media = str_view_or(*src, "media_type");
-        if (!media.empty() && !iequals_prefix(media, "image/"))
+        if (!media.empty() && !ascii_iequals_prefix(media, "image/"))
           return *err = "image source.media_type must be image/* (got '" + std::string(media) + "')", false;
         const std::string_view data = str_view_or(*src, "data");
         if (data.empty()) return *err = "image source missing base64 'data'", false;
@@ -127,9 +120,9 @@ bool read_pages(const ojson& holder, std::string* pages, std::string* err) {
 
 // A document's bytes from a URL: a data: URI only.  Remote URLs and local paths are never read, as for images.
 bool document_url(std::string_view url, document::Input* in, std::string* err) {
-  if (iequals_prefix(url, "http://") || iequals_prefix(url, "https://"))
+  if (ascii_iequals_prefix(url, "http://") || ascii_iequals_prefix(url, "https://"))
     return *err = "remote document URLs are not fetched; send the file's data (base64, or a data: URI)", false;
-  if (!iequals_prefix(url, "data:"))
+  if (!ascii_iequals_prefix(url, "data:"))
     return *err = "a document url must be a data: URI (local paths and other schemes are not read)", false;
   std::string media;
   if (!document::parse_data_uri(url, &in->bytes, &media, err)) return *err = "document data URI " + *err, false;
@@ -139,7 +132,7 @@ bool document_url(std::string_view url, document::Input* in, std::string* err) {
 
 // OpenAI's file data: a data: URI, or bare base64.
 bool document_data(std::string_view data, document::Input* in, std::string* err) {
-  if (iequals_prefix(data, "data:")) return document_url(data, in, err);
+  if (ascii_iequals_prefix(data, "data:")) return document_url(data, in, err);
   if (!document::decode_base64(data, &in->bytes, err)) return *err = "file_data is not base64: " + *err, false;
   return true;
 }

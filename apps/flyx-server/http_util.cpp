@@ -18,6 +18,7 @@
 #include "apps/common/model_source.h"
 #include "apps/common/numbers.h"
 #include "apps/flyx-server/server.h"
+#include "core/ascii.h"
 #include "core/document/inflate.h"
 #include "core/hub/sha256.h"
 #include "core/os/path.h"
@@ -85,17 +86,6 @@ bool sse_event(httplib::DataSink& sink, std::string_view event, const ojson& pay
   return sink.write(frame.data(), frame.size());
 }
 
-namespace {
-
-bool iequals(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i)
-    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
-  return true;
-}
-
-}  // namespace
-
 bool accepts_gzip(std::string_view accept_encoding) {
   auto trim = [](std::string_view v) {
     while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
@@ -109,7 +99,7 @@ bool accepts_gzip(std::string_view accept_encoding) {
     pos = comma == std::string_view::npos ? accept_encoding.size() : comma + 1;
     const size_t semi = item.find(';');
     const std::string_view coding = trim(item.substr(0, semi));
-    if (!iequals(coding, "gzip")) continue;
+    if (!ascii_iequals(coding, "gzip")) continue;
     if (semi == std::string_view::npos) return true;
     std::string_view params = item.substr(semi + 1);
     bool allowed = true;
@@ -119,7 +109,7 @@ bool accepts_gzip(std::string_view accept_encoding) {
       params = next == std::string_view::npos ? std::string_view{} : params.substr(next + 1);
       const size_t eq = p.find('=');
       if (eq == std::string_view::npos) continue;
-      if (!iequals(trim(p.substr(0, eq)), "q")) continue;
+      if (!ascii_iequals(trim(p.substr(0, eq)), "q")) continue;
       const std::string_view qv = trim(p.substr(eq + 1));
       bool nonzero = false;
       for (const char c : qv)
@@ -322,7 +312,7 @@ bool is_loopback_host(std::string_view authority) {
     if (!valid_port(host.substr(colon + 1))) return false;
     host = host.substr(0, colon);
   }
-  if (iequals(host, "localhost") || host == "::1") return true;
+  if (ascii_iequals(host, "localhost") || host == "::1") return true;
   if (host.size() >= 5 && host.substr(0, 4) == "127.") {
     for (size_t i = 4; i < host.size(); ++i)
       if (!std::isdigit(static_cast<unsigned char>(host[i])) && host[i] != '.') return false;
@@ -332,8 +322,8 @@ bool is_loopback_host(std::string_view authority) {
 }
 
 std::string_view origin_authority(std::string_view origin) {
-  if (origin.size() > 7 && iequals(origin.substr(0, 7), "http://")) origin.remove_prefix(7);
-  else if (origin.size() > 8 && iequals(origin.substr(0, 8), "https://")) origin.remove_prefix(8);
+  if (origin.size() > 7 && ascii_iequals_prefix(origin, "http://")) origin.remove_prefix(7);
+  else if (origin.size() > 8 && ascii_iequals_prefix(origin, "https://")) origin.remove_prefix(8);
   else return {};
   const size_t slash = origin.find('/');
   return slash == std::string_view::npos ? origin : origin.substr(0, slash);
@@ -399,12 +389,6 @@ std::string session_key(const httplib::Request& req, const ojson* body) {
   return h.hex().substr(0, 32);
 }
 
-std::string ascii_lower(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  return out;
-}
-
 std::string cors_origin_of(std::string_view value) {
   std::string o = ascii_lower(value);
   if (o == "null") return o;
@@ -459,7 +443,7 @@ bool admit_browser_request(const Server& s, const httplib::Request& req, httplib
     res.set_header("Access-Control-Allow-Headers",
                    asked.empty() || asked.size() > 1024 ? "authorization, content-type, x-api-key" : asked);
     // Chrome asks this too of a public page that calls a private address (Private Network Access).
-    if (iequals(req.get_header_value("Access-Control-Request-Private-Network"), "true"))
+    if (ascii_iequals(req.get_header_value("Access-Control-Request-Private-Network"), "true"))
       res.set_header("Access-Control-Allow-Private-Network", "true");
     res.set_header("Access-Control-Max-Age", "600");
     res.set_header("Vary", "Origin, Access-Control-Request-Headers, Access-Control-Request-Private-Network");
@@ -509,12 +493,12 @@ bool parse_host_authority(std::string_view authority, std::string* host_out, int
 }
 
 std::string_view strip_v4_mapped(std::string_view ip) {
-  if (ip.size() > 7 && iequals(ip.substr(0, 7), "::ffff:")) return ip.substr(7);
+  if (ip.size() > 7 && ascii_iequals_prefix(ip, "::ffff:")) return ip.substr(7);
   return ip;
 }
 
 bool same_host_literal(std::string_view a, std::string_view b) {
-  if (iequals(a, b)) return true;
+  if (ascii_iequals(a, b)) return true;
   if (a.find(':') != std::string_view::npos && b.find(':') != std::string_view::npos) {
     in6_addr ia{}, ib{};
     const std::string sa(a), sb(b);
@@ -707,7 +691,7 @@ ReparseResult probe_reparse_info(std::string_view path, const PathSafetyProbe* p
 // Convert NT reparse targets (\??\UNC\server\share, \??\Z:\dir) into Win32 syntax; returns false for other opaque
 // NT device paths (\Device\Mup\..., \??\Volume{...}) that remote callers must not traverse.
 bool normalize_reparse_target(std::string_view raw, std::string* out) {
-  if (raw.size() >= 8 && iequals(raw.substr(0, 8), "\\??\\UNC\\")) {
+  if (ascii_iequals_prefix(raw, "\\??\\UNC\\")) {
     *out = "\\\\" + std::string(raw.substr(8));
     return true;
   }
@@ -719,7 +703,7 @@ bool normalize_reparse_target(std::string_view raw, std::string* out) {
     }
     return false;
   }
-  if (raw.size() >= 8 && iequals(raw.substr(0, 8), "\\Device\\")) return false;
+  if (ascii_iequals_prefix(raw, "\\Device\\")) return false;
   *out = std::string(raw);
   return true;
 }
@@ -864,10 +848,10 @@ bool browser_request_safe(const Server& s, const httplib::Request& req) {
   const bool cors = cors_allowed(s, req);
   // A link to the dashboard followed from another site (a README, a chat) is a navigation to a static page: the
   // site that held the link reads nothing of it.  Its Host is still checked below for loopback peers.
-  const bool page_visit = req.method == "GET" && iequals(req.get_header_value("Sec-Fetch-Mode"), "navigate") &&
+  const bool page_visit = req.method == "GET" && ascii_iequals(req.get_header_value("Sec-Fetch-Mode"), "navigate") &&
                           (req.path == "/" || req.path == "/dashboard" || req.path == "/dashboard/");
   const std::string sfs = req.get_header_value("Sec-Fetch-Site");
-  if (!sfs.empty() && iequals(sfs, "cross-site") && !page_visit && !cors) return false;
+  if (!sfs.empty() && ascii_iequals(sfs, "cross-site") && !page_visit && !cors) return false;
   const std::string host = req.get_header_value("Host");
   // Enforce loopback Host for loopback peers (stops DNS rebinding against 127.0.0.1). Non-loopback LAN inference
   // clients may arrive via custom DNS, Tailscale MagicDNS, Docker port-mapping, or HTTP/1.0; keyless LAN management
@@ -875,9 +859,9 @@ bool browser_request_safe(const Server& s, const httplib::Request& req) {
   if (local && !host.empty() && !is_loopback_host(host)) return false;
   const std::string origin = req.get_header_value("Origin");
   if (!origin.empty() && !cors) {
-    if (iequals(origin, "null")) return false;
+    if (ascii_iequals(origin, "null")) return false;
     const std::string_view auth = origin_authority(origin);
-    if (auth.empty() || host.empty() || !iequals(auth, host)) return false;
+    if (auth.empty() || host.empty() || !ascii_iequals(auth, host)) return false;
   }
   return true;
 }
@@ -896,9 +880,9 @@ bool same_key(std::string_view given, std::string_view key) {
 // machine, though the connection comes from the loopback address.
 bool forwarded(const httplib::Request& req) {
   for (const auto& [k, _] : req.headers) {
-    if (k.size() >= 12 && iequals(std::string_view(k).substr(0, 12), "x-forwarded-")) return true;
-    if (iequals(k, "forwarded") || iequals(k, "cf-connecting-ip") || iequals(k, "true-client-ip") ||
-        iequals(k, "x-real-ip") || iequals(k, "via"))
+    if (ascii_iequals_prefix(k, "x-forwarded-")) return true;
+    if (ascii_iequals(k, "forwarded") || ascii_iequals(k, "cf-connecting-ip") || ascii_iequals(k, "true-client-ip") ||
+        ascii_iequals(k, "x-real-ip") || ascii_iequals(k, "via"))
       return true;
   }
   return false;
@@ -910,7 +894,7 @@ bool authorized(const Server& s, const httplib::Request& req) {
   if (s.cfg.api_key.empty()) return true;
   if (same_key(req.get_header_value("x-api-key"), s.cfg.api_key)) return true;
   const std::string auth = req.get_header_value("Authorization");
-  return auth.size() > 7 && iequals(std::string_view(auth).substr(0, 7), "Bearer ") &&
+  return auth.size() > 7 && ascii_iequals_prefix(auth, "Bearer ") &&
          same_key(std::string_view(auth).substr(7), s.cfg.api_key);
 }
 
