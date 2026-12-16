@@ -73,25 +73,21 @@ bool safe_path(const std::string& p) {
   return true;
 }
 
-std::string url_path(const std::string& p) {
-  static const char* hex = "0123456789ABCDEF";
+namespace {
+std::string url_encode(const std::string& s, bool keep_slash) {
+  static constexpr char kHex[] = "0123456789ABCDEF";
   std::string out;
-  for (unsigned char c : p) {
-    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || c == '/') out += char(c);
-    else out += '%', out += hex[c >> 4], out += hex[c & 15];
-  }
-  return out;
-}
-
-std::string url_query(const std::string& s) {
-  static const char* hex = "0123456789ABCDEF";
-  std::string out;
+  out.reserve(s.size());
   for (unsigned char c : s) {
-    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += char(c);
-    else out += '%', out += hex[c >> 4], out += hex[c & 15];
+    if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~' || (keep_slash && c == '/')) out += char(c);
+    else out += '%', out += kHex[c >> 4], out += kHex[c & 15];
   }
   return out;
 }
+}  // namespace
+
+std::string url_path(const std::string& p) { return url_encode(p, true); }
+std::string url_query(const std::string& s) { return url_encode(s, false); }
 
 std::string url_decode(const std::string& s) {
   auto hex_val = [](char c) -> int {

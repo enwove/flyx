@@ -14,6 +14,7 @@
 #include "core/plan/stream_arena.h"
 #include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
+#include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -28,47 +29,7 @@ using interfaces::StepKind;
 
 namespace {
 
-Layout small_layout(bool drafter) {
-  Layout L;
-  L.hidden = 64;
-  L.vocab = 100;
-  L.core_start = 2;
-  L.core_end = 4;
-  L.n_passes = 3;
-  const int physical = 5;
-  L.dense_bytes.assign(size_t(physical), 1000);
-  L.expert_bytes.assign(size_t(physical), 16000);
-  L.embed_bytes = 5000;
-  L.head_bytes = 6000;
-  auto visit = [&](int layer, int pass, bool push, int window, int loop) {
-    VisitShape v;
-    v.physical_layer = layer;
-    v.pass = pass;
-    v.res_push = push;
-    v.window = window;
-    v.loop_rank = loop;
-    v.n_heads = 4, v.n_kv = 2, v.head_dim = 16, v.d_rel = 4, v.conv = 4;
-    v.n_experts = 16, v.top_k = 2, v.inter = 32;
-    L.visits.push_back(v);
-  };
-  visit(0, 0, true, 8, 0);
-  visit(1, 0, false, 0, 0);
-  for (int pass = 0; pass < 3; ++pass) {
-    visit(2, pass, pass == 0, 8, pass > 0 ? 2 : 0);
-    visit(3, pass, false, 0, pass > 0 ? 2 : 0);
-  }
-  visit(4, 0, true, 0, 0);
-  if (drafter) {
-    L.taps = {{3, false}, {9, true}};
-    L.drafter.present = true;
-    L.drafter.hidden = 64, L.drafter.n_heads = 4, L.drafter.n_kv = 2, L.drafter.head_dim = 16, L.drafter.inter = 64;
-    L.drafter.layers = 2, L.drafter.block = 8, L.drafter.n_taps = 2, L.drafter.vocab_out = 100;
-    L.drafter.window = {0, 16};
-    // DFlash2-like: the shared part (its context step's) and two layers only the round reads.
-    L.drafter.parts = {{"drafter shared", 3000, true}, {"drafter layer 0", 2000, false}, {"drafter layer 1", 2000, false}};
-  }
-  return L;
-}
+Layout small_layout(bool drafter) { return flyx::test::small_inkling_layout(drafter, /*push_every_pass=*/false); }
 
 const interfaces::ResourceObject* find_object(const ResourceManifest& m, const std::string& name) {
   for (const auto& o : m.objects)

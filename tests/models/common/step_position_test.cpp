@@ -36,6 +36,7 @@
 #include "models/common/model_tree_builder.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"
+#include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -78,34 +79,33 @@ WeightBlock weight(const std::string& name, ObjectKind kind, uint64_t bytes) {
   return wb;
 }
 
-// embed, L0 (full attention + MLP), L1 (sliding-window attention + MLP), head, and a drafter.
-ModuleNode build_tree() {
+ModuleNode build_synth_tree(const char* name, const std::vector<int>& windows, const std::vector<int>& sinks,
+                            bool attach_draft_2bit, bool l0_non_rebuildable_draft,
+                            const std::vector<int>& drafter_windows) {
   models::common::ModelTreeBuilder tb;
-  ModuleNode root = tb.make_node("positions_synth", ModuleKind::model);
+  ModuleNode root = tb.make_node(name, ModuleKind::model);
   root.dims.hidden = kHidden;
   root.children.push_back(tb.make_embed(kHidden, 1024, 1ull << 20, FLYX_DT_GGML_Q8_0, no_ws));
   ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
   body.dims.hidden = kHidden;
-  for (int p = 0; p < 2; ++p) {
+  for (int p = 0; p < int(windows.size()); ++p) {
     const std::string lp = "L" + std::to_string(p);
     ModuleNode layer = tb.make_node(lp, ModuleKind::layer, p);
     layer.dims.hidden = kHidden;
     ModuleNode a = tb.make_node(lp + ".attn", ModuleKind::attention, p);
-    a.dims.hidden = kHidden;
-    a.dims.n_heads = 4;
-    a.dims.n_kv = kNkv;
-    a.dims.head_dim = kHeadDim;
+    a.dims.hidden = kHidden, a.dims.n_heads = 4, a.dims.n_kv = kNkv, a.dims.head_dim = kHeadDim;
     a.weights.push_back(weight(lp + " attn dense", ObjectKind::dense_weights, 2ull << 20));
     KvCache kv{};
-    kv.n_kv = kNkv;
-    kv.head_dim = kHeadDim;
-    kv.window = p == 0 ? 0 : kWindow;
-    models::common::ModelTreeBuilder::add_kv_states(a, kv, /*attach_rebuildable_draft_2bit=*/false);
+    kv.n_kv = kNkv, kv.head_dim = kHeadDim, kv.window = windows[size_t(p)], kv.sink = sinks[size_t(p)];
+    models::common::ModelTreeBuilder::add_kv_states(a, kv, attach_draft_2bit);
+    if (l0_non_rebuildable_draft && p == 0) {
+      for (auto& st : a.states)
+        if (st.object_kind == ObjectKind::kv_draft) std::get<KvCache>(st.data).rebuildable_from_kv = false;
+    }
     a.scratch_fn = no_ws;
     layer.children.push_back(std::move(a));
     ModuleNode mlp = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
-    mlp.dims.hidden = kHidden;
-    mlp.dims.inter = 512;
+    mlp.dims.hidden = kHidden, mlp.dims.inter = 512;
     mlp.weights.push_back(weight(lp + " mlp dense", ObjectKind::dense_weights, 3ull << 20));
     mlp.scratch_fn = no_ws;
     layer.children.push_back(std::move(mlp));
@@ -114,17 +114,20 @@ ModuleNode build_tree() {
   root.children.push_back(std::move(body));
   root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, 0, true, FLYX_DT_GGML_Q8_0, no_ws));
   ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
-  dr.dims.hidden = kHidden;
-  dr.dims.n_heads = 4;
-  dr.dims.n_kv = kNkv;
-  dr.dims.head_dim = kHeadDim;
-  dr.dims.inter = 512;
-  dr.dims.top_k = 4;
-  dr.dims.shared_inter = 1024;
+  dr.dims.hidden = kHidden, dr.dims.n_heads = 4, dr.dims.n_kv = kNkv, dr.dims.head_dim = kHeadDim;
+  dr.dims.inter = 512, dr.dims.top_k = 4, dr.dims.shared_inter = 1024;
   dr.weights.push_back(weight("drafter", ObjectKind::drafter_weights, 1ull << 20));
+  for (int i = 0; i < int(drafter_windows.size()); ++i) {
+    KvCache dkv{};
+    dkv.n_kv = kNkv, dkv.head_dim = kHeadDim, dkv.window = drafter_windows[size_t(i)], dkv.allow_fp8 = false;
+    dr.states.push_back({"drafter K/V " + std::to_string(i), dkv, ObjectKind::kv_exact, true, i});
+  }
   root.children.push_back(std::move(dr));
   return root;
 }
+
+// embed, L0 (full attention + MLP), L1 (sliding-window attention + MLP), head, and a drafter.
+ModuleNode build_tree() { return build_synth_tree("positions_synth", {0, kWindow}, {0, 0}, false, false, {}); }
 
 ManifestRequest prefill_request(ManifestOrder order, int rows, int pass_rows, int sub_rows, int64_t pos_begin) {
   ManifestRequest r;
@@ -336,66 +339,7 @@ std::shared_ptr<const SessionKvGeometry> geometry(int64_t kv_cap, int rows_cap, 
 // behind a 4-position sink, L3 global with a rebuildable draft, each with an MLP; head; a drafter with a global and a
 // 16-window cache.  The target's K/V in FP8, the drafter's in binary16.
 ModuleNode build_geometry_tree() {
-  models::common::ModelTreeBuilder tb;
-  ModuleNode root = tb.make_node("kv_geometry_synth", ModuleKind::model);
-  root.dims.hidden = kHidden;
-  root.children.push_back(tb.make_embed(kHidden, 1024, 1ull << 20, FLYX_DT_GGML_Q8_0, no_ws));
-  ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
-  body.dims.hidden = kHidden;
-  const int windows[4] = {0, kWin1, kWin2, 0};
-  const int sinks[4] = {0, 0, kSink2, 0};
-  for (int p = 0; p < 4; ++p) {
-    const std::string lp = "L" + std::to_string(p);
-    ModuleNode layer = tb.make_node(lp, ModuleKind::layer, p);
-    layer.dims.hidden = kHidden;
-    ModuleNode a = tb.make_node(lp + ".attn", ModuleKind::attention, p);
-    a.dims.hidden = kHidden;
-    a.dims.n_heads = 4;
-    a.dims.n_kv = kNkv;
-    a.dims.head_dim = kHeadDim;
-    a.weights.push_back(weight(lp + " attn dense", ObjectKind::dense_weights, 2ull << 20));
-    KvCache kv{};
-    kv.n_kv = kNkv;
-    kv.head_dim = kHeadDim;
-    kv.window = windows[p];
-    kv.sink = sinks[p];
-    models::common::ModelTreeBuilder::add_kv_states(a, kv, /*attach_rebuildable_draft_2bit=*/true);
-    if (p == 0) {
-      for (auto& st : a.states) {
-        if (st.object_kind == ObjectKind::kv_draft) std::get<KvCache>(st.data).rebuildable_from_kv = false;
-      }
-    }
-    a.scratch_fn = no_ws;
-    layer.children.push_back(std::move(a));
-    ModuleNode mlp = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
-    mlp.dims.hidden = kHidden;
-    mlp.dims.inter = 512;
-    mlp.weights.push_back(weight(lp + " mlp dense", ObjectKind::dense_weights, 3ull << 20));
-    mlp.scratch_fn = no_ws;
-    layer.children.push_back(std::move(mlp));
-    body.children.push_back(std::move(layer));
-  }
-  root.children.push_back(std::move(body));
-  root.children.push_back(tb.make_head(kHidden, 1024, 1ull << 20, /*tied=*/false, 0, true, FLYX_DT_GGML_Q8_0, no_ws));
-  ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
-  dr.dims.hidden = kHidden;
-  dr.dims.n_heads = 4;
-  dr.dims.n_kv = kNkv;
-  dr.dims.head_dim = kHeadDim;
-  dr.dims.inter = 512;
-  dr.dims.top_k = 4;
-  dr.dims.shared_inter = 1024;
-  dr.weights.push_back(weight("drafter", ObjectKind::drafter_weights, 1ull << 20));
-  for (int i = 0; i < 2; ++i) {
-    KvCache dkv{};
-    dkv.n_kv = kNkv;
-    dkv.head_dim = kHeadDim;
-    dkv.window = i == 0 ? 0 : kDrafterWin;
-    dkv.allow_fp8 = false;
-    dr.states.push_back({"drafter K/V " + std::to_string(i), dkv, ObjectKind::kv_exact, true, i});
-  }
-  root.children.push_back(std::move(dr));
-  return root;
+  return build_synth_tree("kv_geometry_synth", {0, kWin1, kWin2, 0}, {0, 0, kSink2, 0}, true, true, {0, kDrafterWin});
 }
 
 SessionBinding geometry_binding(std::shared_ptr<const SessionKvGeometry> g, int64_t pos_begin = 0) {
@@ -705,55 +649,7 @@ void test_bound_geometry_refusals(const ModuleNode& tree) {
 // Inkling-2 (its own manifest hooks over the shared generator): 9 visits each owning a cache, windows of 8, rebuildable
 // drafts on the global visits, a DSpark drafter with a global and a 16-window cache.
 models::inkling2::Layout inkling_layout() {
-  models::inkling2::Layout L;
-  L.hidden = 64;
-  L.vocab = 100;
-  L.core_start = 2;
-  L.core_end = 4;
-  L.n_passes = 3;
-  L.dense_bytes.assign(5, 1000);
-  L.expert_bytes.assign(5, 16000);
-  L.embed_bytes = 5000;
-  L.head_bytes = 6000;
-  auto visit = [&](int layer, int pass, bool push, int window, int loop) {
-    models::inkling2::VisitShape v;
-    v.physical_layer = layer;
-    v.pass = pass;
-    v.res_push = push;
-    v.window = window;
-    v.loop_rank = loop;
-    v.n_heads = 4;
-    v.n_kv = 2;
-    v.head_dim = 16;
-    v.d_rel = 4;
-    v.conv = 4;
-    v.n_experts = 16;
-    v.top_k = 2;
-    v.inter = 32;
-    L.visits.push_back(v);
-  };
-  visit(0, 0, true, 8, 0);
-  visit(1, 0, false, 0, 0);
-  for (int pass = 0; pass < 3; ++pass) {
-    visit(2, pass, true, 8, pass > 0 ? 2 : 0);
-    visit(3, pass, false, 0, pass > 0 ? 2 : 0);
-  }
-  visit(4, 0, true, 0, 0);
-  L.taps = {{3, false}, {9, true}};
-  L.drafter.present = true;
-  L.drafter.hidden = 64;
-  L.drafter.n_heads = 4;
-  L.drafter.n_kv = 2;
-  L.drafter.head_dim = 16;
-  L.drafter.inter = 64;
-  L.drafter.layers = 2;
-  L.drafter.block = 8;
-  L.drafter.n_taps = 2;
-  L.drafter.vocab_out = 100;
-  L.drafter.window = {0, 16};
-  // DSpark: its shared weights and two layers, every part read by the context step.
-  L.drafter.parts = {{"drafter shared", 3000, true}, {"drafter layer 0", 2000, true}, {"drafter layer 1", 2000, true}};
-  return L;
+  return flyx::test::small_inkling_layout(/*drafter=*/true, /*push_every_pass=*/true, /*all_parts_context=*/true);
 }
 
 void test_inkling_bound_geometry() {

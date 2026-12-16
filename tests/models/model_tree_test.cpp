@@ -27,6 +27,7 @@
 #include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"
+#include "tests/models/inkling2_test_layout.h"
 
 using namespace flyx;
 using flyx::test::check;
@@ -57,58 +58,26 @@ namespace inkling2 = flyx::models::inkling2;
 
 namespace {
 
-inkling2::Layout small_layout(bool drafter) {
-  inkling2::Layout L;
-  L.hidden = 64;
-  L.vocab = 100;
-  L.core_start = 2;
-  L.core_end = 4;
-  L.n_passes = 3;
-  const int physical = 5;
-  L.dense_bytes.assign(size_t(physical), 1000);
-  L.expert_bytes.assign(size_t(physical), 16000);
-  L.embed_bytes = 5000;
-  L.head_bytes = 6000;
-  auto visit = [&](int layer, int pass, bool push, int window, int loop) {
-    inkling2::VisitShape v;
-    v.physical_layer = layer;
-    v.pass = pass;
-    v.res_push = push;
-    v.window = window;
-    v.loop_rank = loop;
-    v.n_heads = 4;
-    v.n_kv = 2;
-    v.head_dim = 16;
-    v.d_rel = 4;
-    v.conv = 4;
-    v.n_experts = 16;
-    v.top_k = 2;
-    v.inter = 32;
-    L.visits.push_back(v);
-  };
-  visit(0, 0, true, 8, 0);
-  visit(1, 0, false, 0, 0);
-  for (int pass = 0; pass < 3; ++pass) {
-    visit(2, pass, true, 8, pass > 0 ? 2 : 0);
-    visit(3, pass, false, 0, pass > 0 ? 2 : 0);
+inkling2::Layout small_layout(bool drafter) { return flyx::test::small_inkling_layout(drafter); }
+
+ModuleNode make_mlp_layers(flyx::models::common::ModelTreeBuilder& tb, int hidden, int count) {
+  const auto no_ws = [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; };
+  ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
+  for (int p = 0; p < count; ++p) {
+    ModuleNode layer = tb.make_node("L" + std::to_string(p), ModuleKind::layer, p);
+    ModuleNode mlp = tb.make_node("L" + std::to_string(p) + ".mlp", ModuleKind::mlp, p);
+    mlp.dims.hidden = hidden;
+    mlp.dims.inter = 128;
+    WeightBlock w;
+    w.name = "L" + std::to_string(p) + " mlp dense";
+    w.kind = ObjectKind::dense_weights;
+    w.bytes = 4096;
+    mlp.weights.push_back(std::move(w));
+    mlp.scratch_fn = no_ws;
+    layer.children.push_back(std::move(mlp));
+    body.children.push_back(std::move(layer));
   }
-  visit(4, 0, true, 0, 0);
-  if (drafter) {
-    L.taps = {{3, false}, {9, true}};
-    L.drafter.present = true;
-    L.drafter.hidden = 64;
-    L.drafter.n_heads = 4;
-    L.drafter.n_kv = 2;
-    L.drafter.head_dim = 16;
-    L.drafter.inter = 64;
-    L.drafter.layers = 2;
-    L.drafter.block = 8;
-    L.drafter.n_taps = 2;
-    L.drafter.vocab_out = 100;
-    L.drafter.window = {0, 16};
-    L.drafter.parts = {{"drafter shared", 3000, true}, {"drafter layer 0", 2000, false}, {"drafter layer 1", 2000, false}};
-  }
-  return L;
+  return body;
 }
 
 const ModuleNode* find_layer_node(const ModuleNode& node, int physical_layer) {
@@ -681,22 +650,7 @@ void test_shared_embed_reads() {
     ModuleNode root = tb.make_node("embed_reads", ModuleKind::model);
     root.dims.hidden = kH;
     root.children.push_back(tb.make_embed(kH, kVocab, kEmbed, FLYX_DT_BF16, no_ws));
-    ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
-    for (int p = 0; p < 2; ++p) {
-      ModuleNode layer = tb.make_node("L" + std::to_string(p), ModuleKind::layer, p);
-      ModuleNode mlp = tb.make_node("L" + std::to_string(p) + ".mlp", ModuleKind::mlp, p);
-      mlp.dims.hidden = kH;
-      mlp.dims.inter = 128;
-      WeightBlock w;
-      w.name = "L" + std::to_string(p) + " mlp dense";
-      w.kind = ObjectKind::dense_weights;
-      w.bytes = 4096;
-      mlp.weights.push_back(std::move(w));
-      mlp.scratch_fn = no_ws;
-      layer.children.push_back(std::move(mlp));
-      body.children.push_back(std::move(layer));
-    }
-    root.children.push_back(std::move(body));
+    root.children.push_back(make_mlp_layers(tb, kH, 2));
     ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
     dr.dims.hidden = kH, dr.dims.n_heads = 2, dr.dims.n_kv = 1, dr.dims.head_dim = 32, dr.dims.inter = 128;
     dr.dims.top_k = kBlock, dr.dims.shared_inter = kVocab;
@@ -864,22 +818,7 @@ void test_window_drafter_tail_taps() {
     ModuleNode root = tb.make_node("window_taps", ModuleKind::model);
     root.dims.hidden = kH;
     root.children.push_back(tb.make_embed(kH, kVocab, uint64_t(kVocab) * kH * 2, FLYX_DT_BF16, no_ws));
-    ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
-    for (int p = 0; p < 2; ++p) {
-      ModuleNode layer = tb.make_node("L" + std::to_string(p), ModuleKind::layer, p);
-      ModuleNode mlp = tb.make_node("L" + std::to_string(p) + ".mlp", ModuleKind::mlp, p);
-      mlp.dims.hidden = kH;
-      mlp.dims.inter = 128;
-      WeightBlock w;
-      w.name = "L" + std::to_string(p) + " mlp dense";
-      w.kind = ObjectKind::dense_weights;
-      w.bytes = 4096;
-      mlp.weights.push_back(std::move(w));
-      mlp.scratch_fn = no_ws;
-      layer.children.push_back(std::move(mlp));
-      body.children.push_back(std::move(layer));
-    }
-    root.children.push_back(std::move(body));
+    root.children.push_back(make_mlp_layers(tb, kH, 2));
     ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
     dr.dims.hidden = kH, dr.dims.n_heads = 2, dr.dims.n_kv = 1, dr.dims.head_dim = 32, dr.dims.inter = 128;
     dr.dims.top_k = kBlock, dr.dims.lora_rank = 2, dr.dims.sliding_window = sliding_window;
