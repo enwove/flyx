@@ -101,7 +101,6 @@ class SparseKvFetcher {
   void release() noexcept;
 
   size_t device_bytes() const noexcept { return dev_bytes_; }
-  size_t materialize_bytes() const noexcept { return mat_bytes_; }
   size_t pinned_bytes() const noexcept { return pinned_bytes_; }
 
  private:

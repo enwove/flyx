@@ -93,7 +93,6 @@ class PagedRuntime {
   // drafter -> head -> tail layers; high offsets: single-copy early layers). Any candidate still open when an
   // executable or phase-4 plan publishes without weight binding is adopted as session-resident.
   bool is_first_pack_candidate(int tid) const { return first_pack_candidates_.count(tid) != 0; }
-  void adopt_first_pack_candidate(int tid);
   void adopt_first_pack_candidates();
   void place_first_pack_in_pool(const std::vector<std::pair<int, size_t>>& items);
   bool is_first_pack_pool_object(int tid) const { return first_pack_pool_tids_.count(tid) != 0; }
@@ -103,10 +102,7 @@ class PagedRuntime {
   void mark_dual_copy_host(int tid) {
     if (tid >= 0) dual_copy_host_tids_.insert(tid);
   }
-  void clear_dual_copy_host(int tid) { dual_copy_host_tids_.erase(tid); }
   bool is_dual_copy_host(int tid) const { return dual_copy_host_tids_.count(tid) != 0; }
-
-  cudaStream_t d2h_stream() const { return d2h_stream_; }
 
   // Async reverse-layer eviction fences (Cut 3b/3c): owned by PagedRuntime so they span across
   // enter_prefill -> bind_paged_weights -> tail_preload -> StepExecutor steps -> finish/abort/enter_decode.
@@ -136,7 +132,6 @@ class PagedRuntime {
   void mark_pool_contents_valid(int tid, size_t offset, size_t bytes);
   bool is_runtime_populated(int tid, size_t bytes) const;
   void mark_runtime_populated(int tid, size_t bytes);
-  void clear_runtime_populated(int tid);
   std::vector<PoolSlot> high_zone_decode_pool_weights() const;
   std::vector<PoolSlot> decode_pool_weights() const;
   uint8_t* decode_pool_ptr(int tid) const;
@@ -172,7 +167,6 @@ class PagedRuntime {
   // decode-resident weights asynchronously during the tail of subsequent prefill passes within VRAM headroom.
   const std::vector<StepPiece>& last_decode_resident_holds() const { return last_decode_resident_holds_; }
   int workspace_object() const { return workspace_id_; }
-  size_t workspace_va_bytes() const { return workspace_va_bytes_; }
   size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
   size_t stream_arena_live_bytes() const { return table_.stream_arena_live_bytes(); }
   struct LoadDiag {
@@ -205,7 +199,6 @@ class PagedRuntime {
   const LoadDiag& last_load_diag() const { return last_load_diag_; }
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
   void reset_load_vmm_stats() { load_vmm_stats_ = {}; }
-  uint64_t plan_peak_bytes() const { return peak_bytes_; }
   size_t simulated_peak_dev_bytes() const { return simulated_peak_dev_bytes_; }
   size_t reserved_host_pool_bytes() const { return reserved_host_pool_bytes_; }
   int plan_rows() const { return plan_rows_; }

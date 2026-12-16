@@ -179,7 +179,6 @@ struct ObjectRecord {
   bool is_host_gpu_accessible() const {
     return has_host_backing() && host_tier == HostTier::pinned && !host_pageable;
   }
-  bool is_mapped() const { return mapped_bytes > 0; }
   bool is_arena_bound() const { return !arena_bindings.empty(); }
   bool is_pool_resident() const { return resident_pool_offset != kNoPoolOffset && resident_pool_bytes > 0; }
   bool has_host_copy() const { return !host_valid.empty() && host_ptr() != nullptr; }
@@ -279,7 +278,6 @@ class ObjectTable {
   size_t pinned_span_live_bytes() const noexcept { return pinned_span_.live_bytes(); }
   size_t pinned_span_free_bytes() const noexcept;
   size_t pinned_span_idle_bytes() const noexcept;
-  size_t pageable_span_mapped_bytes() const noexcept { return pageable_span_.backed_bytes; }
   size_t pageable_span_live_bytes() const noexcept { return pageable_span_.live_bytes(); }
   size_t pageable_span_idle_bytes() const noexcept;
 
@@ -297,7 +295,6 @@ class ObjectTable {
   // Accounting helpers for unified 3-tier pools (weight objects vs total).
   size_t weight_pinned_host_bytes() const;
   size_t weight_pageable_host_bytes() const;
-  size_t total_pageable_host_bytes() const;
 
   // Pre-warm transient pinned scratch space at the top of the pinned HostSpanPool so per-step row_result write-backs
   // allocate/free spans in O(log N) CPU time with zero WDDM map/access/unmap calls during the pass.

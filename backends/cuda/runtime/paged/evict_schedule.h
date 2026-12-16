@@ -6,8 +6,7 @@
 // on in host memory are evictions.  Their D2H copies go in segments of at least min_segment_bytes (one event each),
 // each to one host tier:
 //   - pinned: a direct D2H into the object's pinned host span, when the pinned pool has room for it;
-//   - pageable: through a ring of slot_count x slot_bytes pinned staging slots (4 x 16 MiB), each chunk a D2H into a
-//     slot and then a CPU copy from the slot into the object's pageable span (PageableD2hRingState).
+//   - pageable: staged into pinned memory before copying into the object's pageable span.
 // A segment's fence step is the earliest first write of its items: every write into its bytes, from that step on, waits
 // for the segment's event, so no item is overwritten before its bytes have left.  validate_evict_fences checks a
 // translated pass against that: a step's write into an evicted range before its segment's fence, a preload into one
@@ -19,7 +18,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -367,7 +365,6 @@ class EvictFenceTracker {
     return n;
   }
   size_t armed_passes() const { return armed_.size(); }
-  uint64_t last_epoch() const { return last_epoch_; }
 
  private:
   struct Armed {
@@ -379,259 +376,6 @@ class EvictFenceTracker {
   };
   std::deque<Armed> armed_;
   uint64_t last_epoch_ = 0;
-};
-
-// ---- Decision 3's pageable ring ----
-
-enum class D2hSlotState : uint8_t { free, d2h_inflight, cpu_copy_pending };
-enum class D2hJobState : uint8_t { unknown, queued, in_flight, done, aborted };
-
-struct PageableD2hRingParams {
-  size_t slot_count = 4;
-  size_t slot_bytes = size_t(16) << 20;
-};
-
-// One chunk in a staging slot: bytes [job_offset, job_offset + bytes) of its job (an object's eviction), staged at
-// slot * slot_bytes.  `aborted`: its job was aborted, so its CPU copy may be skipped (finish_cpu_copy still frees it).
-struct D2hRingChunk {
-  size_t slot = 0;
-  uint64_t job = 0;
-  int64_t tag = -1;
-  size_t job_offset = 0;
-  size_t bytes = 0;
-  uint64_t seq = 0;  // issue order
-  bool aborted = false;
-};
-
-// The state of the ring of pinned staging slots a pageable eviction goes through; the caller does the copies.  Slots
-// are taken in ring order (0, 1, ..., n-1, 0, ...): a chunk is issued into the next slot once that slot is free.
-//   free -> d2h_inflight      issue_next(): the caller copies the chunk's device bytes into the slot and records its event
-//   d2h_inflight -> cpu_copy_pending
-//                             poll_d2h(event_done): in issue order (one copy stream), up to the first event not done
-//   cpu_copy_pending -> free  finish_cpu_copy(slot): the caller copied the slot into the job's pageable bytes
-// An aborted job issues no more chunks; its chunks in flight still finish their D2H (the device is writing the slot)
-// and then free the slot without a CPU copy, and its chunks waiting for a CPU copy are flagged aborted.  Nothing waits
-// on anything but an earlier slot, so a ring that is not drained can always make progress.
-class PageableD2hRingState {
- public:
-  explicit PageableD2hRingState(PageableD2hRingParams params = {})
-      : params_(params), slots_(std::max<size_t>(params.slot_count, 1)) {
-    if (params_.slot_count == 0) params_.slot_count = 1;
-    if (params_.slot_bytes == 0) params_.slot_bytes = 1;
-  }
-
-  size_t slot_count() const { return params_.slot_count; }
-  size_t slot_bytes() const { return params_.slot_bytes; }
-  size_t slot_offset(size_t slot) const { return slot * params_.slot_bytes; }
-
-  // A job of `bytes`, in ceil(bytes / slot_bytes) chunks.  An empty job is done at once.  Ids start at 1.
-  uint64_t enqueue(size_t bytes, int64_t tag = -1) {
-    const uint64_t id = ++last_job_;
-    Job job;
-    job.bytes = bytes;
-    job.tag = tag;
-    job.chunks = (bytes + params_.slot_bytes - 1) / params_.slot_bytes;
-    if (job.chunks == 0) {
-      job.state = D2hJobState::done;
-      completed_.push_back(id);
-    } else {
-      queue_.push_back(id);
-    }
-    jobs_.emplace(id, job);
-    return id;
-  }
-
-  // The next chunk into the next slot, when that slot is free and a chunk is queued.
-  std::optional<D2hRingChunk> issue_next() {
-    while (!queue_.empty() && jobs_.at(queue_.front()).issued_bytes >= jobs_.at(queue_.front()).bytes) {
-      queue_.pop_front();
-    }
-    if (queue_.empty()) return std::nullopt;
-    Slot& slot = slots_[next_slot_];
-    if (slot.state != D2hSlotState::free) return std::nullopt;
-    const uint64_t id = queue_.front();
-    Job& job = jobs_.at(id);
-    D2hRingChunk chunk;
-    chunk.slot = next_slot_;
-    chunk.job = id;
-    chunk.tag = job.tag;
-    chunk.job_offset = job.issued_bytes;
-    chunk.bytes = std::min(params_.slot_bytes, job.bytes - job.issued_bytes);
-    chunk.seq = ++last_seq_;
-    job.issued_bytes += chunk.bytes;
-    ++job.held_slots;
-    job.state = D2hJobState::in_flight;
-    if (job.issued_bytes >= job.bytes) queue_.pop_front();
-    slot.state = D2hSlotState::d2h_inflight;
-    slot.chunk = chunk;
-    inflight_.push_back(next_slot_);
-    next_slot_ = (next_slot_ + 1) % params_.slot_count;
-    return chunk;
-  }
-
-  // Moves the in-flight chunks whose events are done, in issue order, stopping at the first that is not.  A chunk of
-  // an aborted job frees its slot at once.  Returns how many moved.
-  size_t poll_d2h(const std::function<bool(const D2hRingChunk&)>& event_done) {
-    size_t moved = 0;
-    while (!inflight_.empty()) {
-      Slot& slot = slots_[inflight_.front()];
-      if (!event_done(slot.chunk)) break;
-      const size_t index = inflight_.front();
-      inflight_.pop_front();
-      ++moved;
-      if (jobs_.at(slot.chunk.job).state == D2hJobState::aborted) {
-        release(index);
-      } else {
-        slot.state = D2hSlotState::cpu_copy_pending;
-        cpu_pending_.push_back(index);
-      }
-    }
-    return moved;
-  }
-
-  // The oldest chunk waiting for its CPU copy.
-  std::optional<D2hRingChunk> next_cpu_copy() const {
-    if (cpu_pending_.empty()) return std::nullopt;
-    D2hRingChunk chunk = slots_[cpu_pending_.front()].chunk;
-    chunk.aborted = jobs_.at(chunk.job).state == D2hJobState::aborted;
-    return chunk;
-  }
-
-  // The CPU copy out of `slot` is done (or skipped for an aborted job): the slot is free again.  False when the slot
-  // was not waiting for one.
-  bool finish_cpu_copy(size_t slot) {
-    if (slot >= slots_.size() || slots_[slot].state != D2hSlotState::cpu_copy_pending) return false;
-    cpu_pending_.erase(std::find(cpu_pending_.begin(), cpu_pending_.end(), slot));
-    Job& job = jobs_.at(slots_[slot].chunk.job);
-    if (job.state != D2hJobState::aborted) job.copied_bytes += slots_[slot].chunk.bytes;
-    release(slot);
-    return true;
-  }
-
-  bool abort_job(uint64_t id) {
-    const auto it = jobs_.find(id);
-    if (it == jobs_.end() || it->second.state == D2hJobState::done || it->second.state == D2hJobState::aborted) {
-      return false;
-    }
-    it->second.state = D2hJobState::aborted;
-    queue_.erase(std::remove(queue_.begin(), queue_.end(), id), queue_.end());
-    return true;
-  }
-
-  // Aborts every job not yet done; returns how many.  The ring then drains: poll_d2h and finish_cpu_copy until drained().
-  size_t abort_all() {
-    size_t n = 0;
-    for (auto& [id, job] : jobs_) {
-      if (job.state == D2hJobState::queued || job.state == D2hJobState::in_flight) {
-        job.state = D2hJobState::aborted;
-        ++n;
-      }
-    }
-    queue_.clear();
-    return n;
-  }
-
-  D2hJobState job_state(uint64_t id) const {
-    const auto it = jobs_.find(id);
-    return it == jobs_.end() ? D2hJobState::unknown : it->second.state;
-  }
-  // The slots a job's chunks still hold (an aborted job is settled once this is 0).
-  size_t job_slots_held(uint64_t id) const {
-    const auto it = jobs_.find(id);
-    return it == jobs_.end() ? 0 : it->second.held_slots;
-  }
-  // The jobs done since the last call, in completion order (each job's pageable copy is then whole).
-  std::vector<uint64_t> take_completed_jobs() { return std::exchange(completed_, {}); }
-  // Forgets settled jobs (done, or aborted holding no slot).
-  void forget_settled() {
-    for (auto it = jobs_.begin(); it != jobs_.end();) {
-      const bool settled = it->second.state == D2hJobState::done ||
-                           (it->second.state == D2hJobState::aborted && it->second.held_slots == 0);
-      it = settled ? jobs_.erase(it) : std::next(it);
-    }
-  }
-
-  D2hSlotState slot_state(size_t slot) const { return slots_.at(slot).state; }
-  size_t next_slot() const { return next_slot_; }
-  size_t queued_jobs() const { return queue_.size(); }
-  size_t inflight_slots() const { return inflight_.size(); }
-  size_t cpu_pending_slots() const { return cpu_pending_.size(); }
-  bool drained() const {
-    if (!queue_.empty()) return false;
-    for (const Slot& s : slots_) {
-      if (s.state != D2hSlotState::free) return false;
-    }
-    return true;
-  }
-  // Something can move: a chunk can be issued, an event awaited, or a CPU copy done (true unless drained).
-  bool can_progress() const {
-    if (!inflight_.empty() || !cpu_pending_.empty()) return true;
-    return !queue_.empty() && slots_[next_slot_].state == D2hSlotState::free;
-  }
-
-  // The slot states agree with the two FIFOs, in-flight chunks are in ring order behind next_slot, and each job's held
-  // slots are the slots naming it.
-  bool check_invariants() const {
-    std::vector<int> seen(slots_.size(), 0);
-    for (size_t s : inflight_) {
-      if (s >= slots_.size() || slots_[s].state != D2hSlotState::d2h_inflight || seen[s]++) return false;
-    }
-    for (size_t s : cpu_pending_) {
-      if (s >= slots_.size() || slots_[s].state != D2hSlotState::cpu_copy_pending || seen[s]++) return false;
-    }
-    std::unordered_map<uint64_t, size_t> held;
-    for (size_t s = 0; s < slots_.size(); ++s) {
-      if ((slots_[s].state != D2hSlotState::free) != (seen[s] == 1)) return false;
-      if (slots_[s].state != D2hSlotState::free) ++held[slots_[s].chunk.job];
-    }
-    for (size_t i = 1; i < inflight_.size(); ++i) {
-      if (slots_[inflight_[i]].chunk.seq <= slots_[inflight_[i - 1]].chunk.seq) return false;
-    }
-    for (const auto& [id, job] : jobs_) {
-      const auto h = held.find(id);
-      if (job.held_slots != (h == held.end() ? 0 : h->second)) return false;
-      if (job.copied_bytes > job.issued_bytes || job.issued_bytes > job.bytes) return false;
-    }
-    return true;
-  }
-
- private:
-  struct Slot {
-    D2hSlotState state = D2hSlotState::free;
-    D2hRingChunk chunk;
-  };
-  struct Job {
-    size_t bytes = 0;
-    int64_t tag = -1;
-    size_t chunks = 0;
-    size_t issued_bytes = 0;
-    size_t copied_bytes = 0;
-    size_t held_slots = 0;
-    D2hJobState state = D2hJobState::queued;
-  };
-
-  void release(size_t index) {
-    Slot& slot = slots_[index];
-    Job& job = jobs_.at(slot.chunk.job);
-    --job.held_slots;
-    if (job.state != D2hJobState::aborted && job.copied_bytes == job.bytes) {
-      job.state = D2hJobState::done;
-      completed_.push_back(slot.chunk.job);
-    }
-    slot.state = D2hSlotState::free;
-    slot.chunk = D2hRingChunk{};
-  }
-
-  PageableD2hRingParams params_;
-  std::vector<Slot> slots_;
-  std::unordered_map<uint64_t, Job> jobs_;
-  std::deque<uint64_t> queue_;        // jobs with chunks not yet issued, oldest first
-  std::deque<size_t> inflight_;       // slots in d2h_inflight, issue order
-  std::deque<size_t> cpu_pending_;    // slots in cpu_copy_pending, issue order
-  std::vector<uint64_t> completed_;
-  size_t next_slot_ = 0;
-  uint64_t last_job_ = 0;
-  uint64_t last_seq_ = 0;
 };
 
 }  // namespace flyx::cuda::paged

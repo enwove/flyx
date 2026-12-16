@@ -28,7 +28,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
-#include <string>
 
 namespace flyx::cuda {
 
@@ -48,9 +47,6 @@ struct ColdLayerMechanics {
   bool has_hybrid_pool = false;
   int mapped_prefill_min_rows = INT_MAX;
 };
-
-// Concrete mechanic chosen by ColdWorkExecutor::select_mechanic / dispatch.
-enum class ColdMechanic { mapped_prefill, cpu_path, mapped_beside, mapped_direct, resident_only };
 
 // One layer's cold-execution policy: its path and the CPU's share of its cold pairs (of 255). The share is per layer
 // (see above), never one global scalar: 0 keeps every cold pair on the GPU, 255 hands the CPU every pair it can take.
@@ -94,9 +90,6 @@ class ColdWorkExecutor {
   void bind_hybrid_pool(HybridPool* pool);
   void bind_layer_hybrid_index(const void* layer_key, int hybrid_index);
   void bind_layer_mechanics(const void* layer_key, ColdLayerMechanics mechanics);
-  bool has_layer_mechanics(const void* layer_key) const {
-    return layer_key && mechanics_.find(layer_key) != mechanics_.end();
-  }
   ColdLayerMechanics layer_mechanics(const void* layer_key) const {
     if (layer_key) {
       const auto it = mechanics_.find(layer_key);
@@ -105,82 +98,20 @@ class ColdWorkExecutor {
     return {};
   }
 
-  // The load's default policy for layers without their own (from the backend options at open: mapped, hybrid, or CPU
-  // path).
-  void set_default_policy(ColdLayerSplit policy) { default_ = policy; }
-  ColdLayerSplit default_policy() const { return default_; }
   // Record an automatic load-time policy without overwriting HybridPool's startup seed (e.g. 128 on auto).
   void init_layer_policy(const void* layer_key, ColdLayerSplit policy);
   void set_layer_policy(const void* layer_key, ColdLayerSplit policy);
-  bool has_layer_policy(const void* layer_key) const {
-    return layer_key && layers_.find(layer_key) != layers_.end();
-  }
   ColdLayerSplit layer_policy(const void* layer_key) const {
     if (layer_key) {
       const auto it = layers_.find(layer_key);
       if (it != layers_.end()) return it->second.policy;
     }
-    return default_;
+    return {};
   }
   // The single entry point the runner/offload runtime calls for a layer's cold work.
   ColdWorkPlan plan_work(const ColdWorkItem& item) const;
-  // Resolve the single concrete execution mechanic for a cold-expert visit and explicitly reject unsupported
-  // mechanics (never falling through silently to an unrequested fallback path).
-  bool select_mechanic(const ColdWorkItem& item, bool has_mapped_pages, bool has_cpu_path, bool can_mapped_prefill,
-                       bool can_mapped_beside, ColdMechanic* mechanic_out, ColdWorkPlan* plan_out,
-                       std::string* error) const;
-  template <class MappedPrefillFn, class CpuPathFn, class MappedBesideFn, class MappedDirectFn, class ResidentFn>
-  bool dispatch(const ColdWorkItem& item, bool has_mapped_pages, bool has_cpu_path, bool can_mapped_prefill,
-                bool can_mapped_beside, MappedPrefillFn&& on_mapped_prefill, CpuPathFn&& on_cpu_path,
-                MappedBesideFn&& on_mapped_beside, MappedDirectFn&& on_mapped_direct, ResidentFn&& on_resident,
-                std::string* error) const {
-    ColdMechanic mechanic = ColdMechanic::resident_only;
-    ColdWorkPlan plan;
-    if (!select_mechanic(item, has_mapped_pages, has_cpu_path, can_mapped_prefill, can_mapped_beside, &mechanic, &plan,
-                         error)) {
-      return false;
-    }
-    switch (mechanic) {
-      case ColdMechanic::mapped_prefill: on_mapped_prefill(); return true;
-      case ColdMechanic::cpu_path: on_cpu_path(); return true;
-      case ColdMechanic::mapped_beside: on_mapped_beside(plan); return true;
-      case ColdMechanic::mapped_direct: on_mapped_direct(plan); return true;
-      case ColdMechanic::resident_only: on_resident(); return true;
-    }
-    if (error) *error = "unsupported cold mechanic";
-    return false;
-  }
-  // Per-layer vetoes for the publish/dispatch sites: an unset layer keeps the placement-driven dispatch.
-  bool takes_hybrid_for(const void* layer_key) const {
-    return plan_work(ColdWorkItem{CpuWorkKind::cold_expert, layer_key, 1}).hand_to_hybrid;
-  }
-  bool takes_cpu_for(const void* layer_key) const {
-    const ColdWorkPlan p = plan_work(ColdWorkItem{CpuWorkKind::cold_expert, layer_key, 1});
-    return p.run_cpu_path || p.hand_to_hybrid;
-  }
   // CPU attention plugs in later through this same mailbox and pool: today only cold experts dispatch.
   static bool supports_cpu_work(CpuWorkKind kind) { return kind == CpuWorkKind::cold_expert; }
-  static const char* path_name(ColdExpertPath path) {
-    switch (path) {
-      case ColdExpertPath::gpu_reads_ram: return "gpu_reads_ram";
-      case ColdExpertPath::gpu_and_cpu: return "gpu_and_cpu";
-      case ColdExpertPath::cpu: return "cpu";
-    }
-    return "gpu_reads_ram";
-  }
-  static const char* work_kind_name(CpuWorkKind kind) {
-    return kind == CpuWorkKind::cold_expert ? "cold_expert" : "attention";
-  }
-  // The mailbox completes inside whole-round CUDA Graphs (doorbell/ticket, no host handoff between graphs).
-  bool allows_graphs() const { return true; }
-  // No mid-pass preemption: a policy set takes effect at the next visit; a visit in flight runs to completion.
-  bool preemptible() const { return false; }
-  size_t layer_policies() const { return layers_.size(); }
-  int layer_hybrid_index(const void* layer_key) const {
-    if (!layer_key) return -1;
-    const auto it = hybrid_indices_.find(layer_key);
-    return it != hybrid_indices_.end() ? it->second : -1;
-  }
   void clear() {
     layers_.clear();
     hybrid_indices_.clear();
@@ -194,7 +125,6 @@ class ColdWorkExecutor {
   };
   void sync_layer(const void* layer_key) const;
 
-  ColdLayerSplit default_ = {};
   HybridPool* pool_ = nullptr;
   std::map<const void*, LayerEntry> layers_;
   std::map<const void*, int> hybrid_indices_;

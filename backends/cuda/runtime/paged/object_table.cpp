@@ -1773,10 +1773,6 @@ size_t ObjectTable::weight_pinned_host_bytes() const { return pinned_span_.persi
 
 size_t ObjectTable::weight_pageable_host_bytes() const { return pageable_span_.persistent_live_bytes(); }
 
-size_t ObjectTable::total_pageable_host_bytes() const {
-  return pageable_pool_ ? pageable_pool_->created_bytes() : 0;
-}
-
 void ObjectTable::set_host_scratch_hint(int id, size_t bytes) { get(id).host_scratch_hint_bytes = bytes; }
 
 void ObjectTable::prewarm_transient_pinned_scratch(size_t target_bytes, VmmStats* stats) {

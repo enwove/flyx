@@ -17,7 +17,6 @@
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "backends/cuda/runtime/offload/expert_store.h"
 
 namespace flyx::cuda {
 namespace {
@@ -152,44 +151,6 @@ void expert_path_times(const PathRates& r, int round_rows, double* mapped, doubl
 
 void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu) {
   expert_path_times(r, 1, mapped, hybrid, cpu);
-}
-
-std::string expert_choice_options(const ExpertChoice& c) {
-  static const char* rounds[] = {"mma", "vec", "q8"};
-  std::string s = std::string("expert_path=") + expert_path_name(c.path);
-  s += std::string(",moe_nvfp4_rounds=") + rounds[std::clamp(c.rounds, 0, 2)];
-  s += c.cpu_gpu_order ? ",expert_cpu_order=gpu" : ",expert_cpu_order=ggml";
-  s += c.exact_situ ? ",moe_situ=exact" : ",moe_situ=fast";
-  return s;
-}
-
-bool expert_choice_placement_invariant(const ExpertChoice& c) { return c.path == ExpertPath::mapped; }
-
-std::string expert_choice_caveat(const ExpertChoice& c) {
-  std::string s;
-  auto add = [&](const char* text) { s += (s.empty() ? "" : "; ") + std::string(text); };
-  if (c.path == ExpertPath::hybrid && c.rounds == 0)
-    add("the hybrid hands no NVFP4 gate|up to the CPU under the mma rounds (its workers take q8 and vec visits only)");
-  if (c.cpu_gpu_order) add("expert_cpu_order=gpu is a deprecated no-op (the GPU-order kernels were removed)");
-  if (c.exact_situ && c.rounds != 2) add("moe_situ=exact acts on 8-bit rounds only (GGML blocks, NVFP4 under q8)");
-  if (c.path == ExpertPath::cpu)
-    add("the CPU path uses its own arithmetic: the output depends on the placement (Gate 4: KL close, not bits)");
-  if (c.path == ExpertPath::hybrid)
-    add("the hybrid's answer depends on worker timing (Gate 4: KL close, not bits)");
-  return s;
-}
-
-double expert_choice_seconds_per_gb(const PathRates& r, const ExpertChoice& c, int round_rows, double gu_share) {
-  PathRates v = r;
-  v.cpu = c.cpu_gpu_order ? r.cpu_gpu : r.cpu_ggml;
-  v.cpu_r1 = c.cpu_gpu_order ? r.cpu_gpu_r1 : r.cpu_ggml_r1;
-  v.cpu_r4 = c.cpu_gpu_order ? r.cpu_gpu_r4 : r.cpu_ggml_r4;
-  v.exact = c.rounds == 2 ? r.exact_q8 : c.rounds == 1 ? r.exact_vec : 0;
-  v.hybrid_link = c.rounds == 2 ? r.hybrid_link_q8 : c.rounds == 1 ? r.hybrid_link_vec : 0;
-  v.hybrid_exact = c.rounds == 2 ? r.hybrid_exact_q8 : c.rounds == 1 ? r.hybrid_exact_vec : 0;
-  double mapped, hybrid, cpu;
-  expert_path_times(v, round_rows, &mapped, &hybrid, &cpu, gu_share);
-  return c.path == ExpertPath::cpu ? cpu : c.path == ExpertPath::hybrid ? hybrid : mapped;
 }
 
 ExpertPath choose_expert_path(const PathRates& r, int round_rows, bool cpu_allowed, double gu_share) {

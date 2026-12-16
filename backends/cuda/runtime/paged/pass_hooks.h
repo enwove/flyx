@@ -107,7 +107,6 @@ class PagedPassScope {
 
   bool active() const { return active_; }
   bool plan_active() const { return plan_active_; }
-  int active_step_index() const { return active_step_; }
   int plan_chunk() const {
     return (plan_active_ && !active_lists_.steps.empty()) ? active_lists_.steps[0].chunk : 0;
   }
@@ -120,8 +119,6 @@ class PagedPassScope {
   int pass_rows() const { return pass_rows_; }
   VmmStats* direct_vmm_stats() { return &direct_vmm_; }
   void set_strict_steps(bool strict) { strict_steps_ = strict; }
-  // What the pass's admission checked (nothing: no matching plan, or the unchecked constructor).
-  const StepPreflight& preflight_result() const { return preflight_; }
 
  private:
   // Whether the published plan matches a pass of this shape (decide()'s test).

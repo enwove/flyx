@@ -1,9 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A pass's evictions (backends/cuda/runtime/paged/evict_schedule.h): Decision 3's tier route, segments of at least
 // 64 MiB fenced at their earliest write, the translate-time fence check (early writes, unwaited preloads and host
-// reads), segments in flight across passes, and the 4 x 16 MiB pageable staging ring (chunking, wraparound, in-order
-// events, abort and drain), and a phase switch's in-place swap lanes (transfer_schedule.h's CopyLaneHazards: cross-lane
-// waits, deferred host work, every completion order of a sole-copy swap with a shared pinned span).  No GPU.
+// reads), segments in flight across passes, and a phase switch's in-place swap lanes (transfer_schedule.h's
+// CopyLaneHazards: cross-lane waits, deferred host work, every completion order of a sole-copy swap with a shared
+// pinned span).  No GPU.
 #include "backends/cuda/runtime/paged/evict_schedule.h"
 #include "backends/cuda/runtime/paged/transfer_schedule.h"
 
@@ -20,9 +20,6 @@
 
 using flyx::test::check;
 namespace paged = flyx::cuda::paged;
-using paged::D2hJobState;
-using paged::D2hRingChunk;
-using paged::D2hSlotState;
 using paged::EvictAccess;
 using paged::EvictAccessKind;
 using paged::EvictClobber;
@@ -193,179 +190,6 @@ void test_tracker_multi_pass() {
   check(t.arm({}) == e2 + 1 && t.armed_passes() == 0, "a pass with no evictions arms nothing");
   check(t.pending_for_object(1).empty(), "no pending host reads");
 }
-
-void test_ring_chunking_and_wraparound() {
-  paged::PageableD2hRingState ring;  // 4 x 16 MiB
-  check(ring.slot_count() == 4 && ring.slot_bytes() == 16 * MiB, "Decision 3's default ring");
-  const uint64_t a = ring.enqueue(40 * MiB, 101);  // 16 + 16 + 8
-  const uint64_t b = ring.enqueue(50 * MiB, 102);  // 16 + 16 + 16 + 2
-  const uint64_t z = ring.enqueue(0, 103);
-  check(ring.job_state(z) == D2hJobState::done, "an empty job is done at once");
-  std::vector<D2hRingChunk> issued;
-  while (auto ch = ring.issue_next()) issued.push_back(*ch);
-  check(issued.size() == 4, "four chunks fill the four slots");
-  check(issued[0].job == a && issued[0].bytes == 16 * MiB && issued[2].job == a && issued[2].bytes == 8 * MiB &&
-            issued[2].job_offset == 32 * MiB,
-        "the 40 MiB job in 16+16+8");
-  check(issued[3].job == b && issued[3].job_offset == 0 && issued[3].tag == 102, "the next job starts in slot 3");
-  for (size_t i = 0; i < 4; ++i) check(issued[i].slot == i, "slots in ring order");
-  check(ring.slot_offset(3) == 48 * MiB, "slot offsets");
-  check(!ring.issue_next() && ring.can_progress(), "the ring is full but can progress");
-
-  // Events complete in issue order: slot 1's done but slot 0's not -> nothing moves.
-  std::set<uint64_t> done_seq = {issued[1].seq};
-  auto event_done = [&](const D2hRingChunk& c) { return done_seq.count(c.seq) > 0; };
-  check(ring.poll_d2h(event_done) == 0, "an event after a pending one waits (one copy stream)");
-  done_seq.insert(issued[0].seq);
-  check(ring.poll_d2h(event_done) == 2 && ring.cpu_pending_slots() == 2, "both move once the first is done");
-  check(!ring.issue_next(), "slot 0 is still waiting for its CPU copy");
-  auto cpu = ring.next_cpu_copy();
-  check(cpu && cpu->slot == 0 && !cpu->aborted, "the oldest CPU copy first");
-  check(ring.finish_cpu_copy(0) && !ring.finish_cpu_copy(0), "a slot's CPU copy finishes once");
-  auto next = ring.issue_next();
-  check(next && next->slot == 0 && next->job == b && next->job_offset == 16 * MiB, "wraparound into slot 0");
-  check(!ring.issue_next(), "slot 1 still pending: the ring waits in order");
-  check(ring.check_invariants(), "invariants mid-flight");
-
-  // Drive everything to the end.
-  std::vector<uint64_t> completed;
-  std::vector<size_t> slot_order;
-  for (int guard = 0; guard < 1000 && !ring.drained(); ++guard) {
-    while (auto ch = ring.issue_next()) slot_order.push_back(ch->slot);
-    ring.poll_d2h([](const D2hRingChunk&) { return true; });
-    while (auto c = ring.next_cpu_copy()) ring.finish_cpu_copy(c->slot);
-    for (uint64_t j : ring.take_completed_jobs()) completed.push_back(j);
-    check(ring.check_invariants(), "invariants while draining");
-  }
-  check(ring.drained() && !ring.can_progress(), "the ring drains");
-  check(slot_order == std::vector<size_t>({1, 2}), "the remaining chunks wrap through slots 1, 2");
-  check(ring.job_state(a) == D2hJobState::done && ring.job_state(b) == D2hJobState::done, "both jobs done");
-  check(completed.size() == 3 && completed[0] == z && completed[1] == a && completed[2] == b,
-        "jobs complete in order");
-  ring.forget_settled();
-  check(ring.job_state(a) == D2hJobState::unknown, "settled jobs forgotten");
-}
-
-void test_ring_abort() {
-  paged::PageableD2hRingState ring;
-  const uint64_t a = ring.enqueue(64 * MiB);  // 4 chunks
-  const uint64_t b = ring.enqueue(64 * MiB);  // 4 chunks
-  std::vector<D2hRingChunk> issued;
-  while (auto ch = ring.issue_next()) issued.push_back(*ch);
-  check(issued.size() == 4 && issued.back().job == a, "job a fills the ring");
-  std::set<uint64_t> done_seq = {issued[0].seq, issued[1].seq};
-  auto event_done = [&](const D2hRingChunk& c) { return done_seq.count(c.seq) > 0; };
-  ring.poll_d2h(event_done);  // slots 0, 1 -> cpu pending; 2, 3 still in flight
-  check(ring.abort_job(a) && !ring.abort_job(a), "abort a once");
-  check(ring.job_state(a) == D2hJobState::aborted && ring.job_slots_held(a) == 4, "aborted, its slots still held");
-  check(ring.job_state(b) == D2hJobState::queued, "job b untouched");
-  auto cpu = ring.next_cpu_copy();
-  check(cpu && cpu->aborted, "a pending CPU copy of an aborted job is flagged");
-  check(ring.finish_cpu_copy(cpu->slot), "finishing (skipping) it frees the slot");
-  done_seq.insert(issued[2].seq);
-  done_seq.insert(issued[3].seq);
-  check(ring.poll_d2h(event_done) == 2 && ring.cpu_pending_slots() == 1, "in-flight aborted chunks free at once");
-  check(ring.slot_state(2) == D2hSlotState::free && ring.slot_state(3) == D2hSlotState::free, "slots 2, 3 free");
-  ring.finish_cpu_copy(ring.next_cpu_copy()->slot);
-  check(ring.job_slots_held(a) == 0, "the aborted job holds no slot");
-  // Job b runs to completion in the freed ring.
-  for (int guard = 0; guard < 100 && !ring.drained(); ++guard) {
-    while (ring.issue_next()) {
-    }
-    ring.poll_d2h([](const D2hRingChunk&) { return true; });
-    while (auto c = ring.next_cpu_copy()) ring.finish_cpu_copy(c->slot);
-  }
-  check(ring.drained() && ring.job_state(b) == D2hJobState::done, "b completes after a's abort");
-  auto completed = ring.take_completed_jobs();
-  check(completed.size() == 1 && completed[0] == b, "only b is reported complete");
-
-  // abort_all with work queued, in flight and CPU-pending: no deadlock, drains, nothing completes.
-  const uint64_t c = ring.enqueue(100 * MiB);
-  const uint64_t d = ring.enqueue(5 * MiB);
-  while (ring.issue_next()) {
-  }
-  ring.poll_d2h([](const D2hRingChunk& ch) { return ch.slot < 2; });  // slots 0, 1 copied; 2, 3 in flight
-  check(ring.abort_all() == 2 && ring.queued_jobs() == 0, "abort_all aborts both open jobs");
-  check(!ring.issue_next(), "nothing more is issued after abort_all");
-  int steps = 0;
-  while (!ring.drained() && steps++ < 100) {
-    check(ring.can_progress(), "an undrained ring can always progress");
-    ring.poll_d2h([](const D2hRingChunk&) { return true; });
-    if (auto cc = ring.next_cpu_copy()) {
-      check(cc->aborted, "every pending copy is flagged aborted");
-      ring.finish_cpu_copy(cc->slot);
-    }
-    check(ring.check_invariants(), "invariants while aborting");
-  }
-  check(ring.drained(), "the aborted ring drains");
-  check(ring.job_state(c) == D2hJobState::aborted && ring.job_state(d) == D2hJobState::aborted, "both aborted");
-  check(ring.take_completed_jobs().empty(), "no aborted job reports complete");
-  // The ring is reusable after the drain.
-  const uint64_t e = ring.enqueue(1 * MiB);
-  auto ch = ring.issue_next();
-  check(ch && ch->job == e && ch->bytes == 1 * MiB, "a new job after the drain");
-}
-
-// Seeded random driving of a small ring (3 x 1 MiB) with random event timing, CPU copy order and aborts.
-void test_ring_random() {
-  paged::PageableD2hRingParams p;
-  p.slot_count = 3;
-  p.slot_bytes = 1 * MiB;
-  paged::PageableD2hRingState ring(p);
-  uint64_t x = 0x243f6a8885a308d3ull;
-  auto rnd = [&]() {
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    return x;
-  };
-  std::vector<uint64_t> jobs;
-  bool ok = true;
-  for (int i = 0; i < 3000; ++i) {
-    switch (rnd() % 6) {
-      case 0:
-        jobs.push_back(ring.enqueue(size_t(rnd() % (5 * MiB))));
-        break;
-      case 1:
-        ring.issue_next();
-        break;
-      case 2:
-        ring.poll_d2h([&](const D2hRingChunk&) { return rnd() % 3 != 0; });
-        break;
-      case 3: {
-        // Any pending slot, not only the oldest (CPU copies on several threads).
-        std::vector<size_t> pend;
-        for (size_t s = 0; s < ring.slot_count(); ++s) {
-          if (ring.slot_state(s) == D2hSlotState::cpu_copy_pending) pend.push_back(s);
-        }
-        if (!pend.empty()) ok = ok && ring.finish_cpu_copy(pend[rnd() % pend.size()]);
-        break;
-      }
-      case 4:
-        if (!jobs.empty() && rnd() % 4 == 0) ring.abort_job(jobs[rnd() % jobs.size()]);
-        break;
-      default:
-        ring.take_completed_jobs();
-        break;
-    }
-    ok = ok && ring.check_invariants() && (ring.drained() || ring.can_progress());
-  }
-  int guard = 0;
-  while (!ring.drained() && guard++ < 100000) {
-    ok = ok && ring.can_progress();
-    ring.issue_next();
-    ring.poll_d2h([](const D2hRingChunk&) { return true; });
-    if (auto c = ring.next_cpu_copy()) ring.finish_cpu_copy(c->slot);
-  }
-  check(ok, "random driving keeps the invariants and never stalls");
-  check(ring.drained(), "and drains");
-  for (uint64_t j : jobs) {
-    const auto s = ring.job_state(j);
-    ok = ok && (s == D2hJobState::done || s == D2hJobState::aborted);
-  }
-  check(ok, "every job ends done or aborted");
-}
-
 
 // ---- In-place swap lanes (CopyLaneHazards) ----
 
@@ -640,9 +464,6 @@ int main() {
   test_index_queries();
   test_validator();
   test_tracker_multi_pass();
-  test_ring_chunking_and_wraparound();
-  test_ring_abort();
-  test_ring_random();
   test_lane_waits();
   test_lane_deferred_work();
   test_lane_epochs_and_rollback();

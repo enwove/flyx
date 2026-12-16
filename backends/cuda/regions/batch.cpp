@@ -563,18 +563,4 @@ void run_batch(const BatchPass& bp) {
   }
 }
 
-bool run_batch_block(const BatchPass& bp, const Block* blk, bool fused) {
-  if (!blk || bp.seq.empty() || bp.seq[0].s->m->need.hc_streams > 0) return false;
-  if (const auto* g = std::get_if<GdnBlock>(blk)) {
-    gdn_rows(bp, *g, fused);
-    return true;
-  }
-  if (const auto* a = std::get_if<AttnBlock>(blk)) {
-    if (a->index_state >= 0 || a->sinks || a->window) return false;
-    attn_rows(bp, *a, fused);
-    return true;
-  }
-  return false;
-}
-
 }  // namespace flyx::cuda

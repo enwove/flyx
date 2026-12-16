@@ -589,11 +589,6 @@ bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pa
   return true;
 }
 
-void PagedRuntime::adopt_first_pack_candidate(int tid) {
-  first_pack_planned_slots_.erase(tid);
-  if (first_pack_candidates_.erase(tid) != 0) session_resident_tids_.insert(tid);
-}
-
 void PagedRuntime::adopt_first_pack_candidates() {
   for (int tid : first_pack_candidates_) session_resident_tids_.insert(tid);
   first_pack_candidates_.clear();
@@ -768,11 +763,6 @@ void PagedRuntime::mark_runtime_populated(int tid, size_t bytes) {
   } else {
     runtime_populated_[tid] = bytes;
   }
-}
-
-void PagedRuntime::clear_runtime_populated(int tid) {
-  runtime_populated_.erase(tid);
-  erase_pool_valid_tid(tid);
 }
 
 std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights() const {

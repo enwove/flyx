@@ -37,6 +37,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
+#include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"

@@ -160,9 +160,6 @@ class StepExecutor {
   void add_trace_rebind_ms(size_t step_index, double ms) {
     if (trace_enabled_ && step_index < trace_steps_.size()) trace_steps_[step_index].rebind_ms += ms;
   }
-  void add_trace_kernel_launch_ms(size_t step_index, double ms) {
-    if (trace_enabled_ && step_index < trace_steps_.size()) trace_steps_[step_index].kernel_launch_ms += ms;
-  }
 
   // Finish step `i`: issue write_back(i) on the copy stream, drain streams before cuMemUnmap, verify persistent
   // cleanliness, release per-piece intervals back to PagePool, then free host backing for release_host(i) objects
@@ -215,13 +212,8 @@ class StepExecutor {
   }
   size_t stage_ring_bytes() const { return transfer_engine_->pass_stage_bytes(); }
   bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
-  bool stage_idle() const { return !in_pass() && !stage_busy(); }
   cudaStream_t copy_stream() const { return copy_stream_; }
 
-  using StageBytesCallback = std::function<void(int64_t)>;
-  void set_stage_bytes_callback(StageBytesCallback cb) {
-    if (owned_transfer_engine_) owned_transfer_engine_->set_pinned_bytes_callback(std::move(cb));
-  }
   void set_evict_fence_bridge(EvictFenceBridge* bridge) noexcept { evict_bridge_ = bridge; }
 
  private:

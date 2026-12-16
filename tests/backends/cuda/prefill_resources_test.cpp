@@ -1,6 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/device_budget.h"
-#include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
 #include "backends/cuda/runtime/prefill_width.h"
@@ -169,21 +168,6 @@ void gather_rows_probe_to_live() {
   }
 }
 
-void calibration_clear() {
-  std::array placements{std::pair{0, 9}, std::pair{1, 6}};
-  std::vector<std::function<void()>> clears;
-  size_t ready = 0;  // the event still points to the completed calibration pass
-  flyx::cuda::clear_calibration_routes(
-      placements, [&](int& counts) { clears.emplace_back([&counts] { counts = 0; }); },
-      [&] { ready = clears.size(); });
-  // A non-blocking stream waits only through the recorded event, then writes the first user's routes.
-  for (size_t i = 0; i < ready; ++i) clears[i]();
-  placements[0].second += 2;
-  placements[1].second += 3;
-  for (size_t i = ready; i < clears.size(); ++i) clears[i]();
-  check(placements[0].second == 2 && placements[1].second == 3, "the event orders all clears before new routes");
-}
-
 // A session arena allocated beside PagedRuntime's DevicePool (backends/cuda/runtime/device_budget.h): the pool's idle
 // granules go back to the driver only under pressure, only as many as the arena lacks, and only when that makes it fit.
 void arena_idle_reclaim() {
@@ -272,7 +256,6 @@ int main() {
   published_gather_reserve();
   pageable_stage();
   gather_rows_probe_to_live();
-  calibration_clear();
   arena_idle_reclaim();
   shared_device_budget();
   return flyx::test::finish("prefill_resources");

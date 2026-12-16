@@ -165,7 +165,6 @@ class PagedRowPassScope {
   bool rows_active() const { return !hidden_ids_.empty() && !row_states_.empty(); }
   bool taps_active() const { return !tap_ids_.empty() && !row_states_.empty(); }
   bool plan_active() const;
-  int resolved_chunk() const { return resolved_chunk_; }
   size_t direct_live_bytes() const { return direct_live_bytes_; }
   size_t direct_peak_bytes() const { return direct_peak_bytes_; }
 

@@ -55,34 +55,6 @@ struct PathRates {
   int cpu_threads = 0, hybrid_threads = 0;
 };
 
-// One choice of NVFP4 offload arithmetic (weight-offload.md, numerics.md), what a chooser picks per request
-// (unified-planner A3): where the cold experts compute, the NVFP4 rounds' kernels, and the 8-bit rounds' SiTU.  Each
-// combination is its own arithmetic contract: within one, the CPU path's output still depends on the placement (its
-// own arithmetic: Gate 4, KL close to the mapped path, not bits), and the hybrid's on worker timing; tokens change
-// between two.  Switching rounds or SiTU rebuilds the rounds' graphs; switching the path also moves the placement
-// (the CPU path ranks residents its own way).
-struct ExpertChoice {
-  ExpertPath path = ExpertPath::mapped;  // mapped, hybrid or cpu (not automatic)
-  int rounds = 0;                        // moe_nvfp4_rounds: 0 mma (tensor cores), 1 vec, 2 q8 (kNvfp4Rounds*)
-  bool cpu_gpu_order = false;            // deprecated no-op (expert_cpu_order=gpu; the GPU-order kernels were
-                                         // removed in Gate 4: the CPU path always uses its own arithmetic)
-  bool exact_situ = false;               // moe_situ=exact (the 8-bit rounds' kernels only)
-};
-// The backend options that pin c (comma-separated, for --backend-opt or a /v1/load field).
-std::string expert_choice_options(const ExpertChoice& c);
-// Whether c's output is the same at every placement of the resident experts: the mapped path only (the GPU computes
-// every expert the same way). The CPU path uses its own arithmetic (Gate 4), and the hybrid's answer depends on
-// worker timing, so neither is placement-invariant anymore.
-bool expert_choice_placement_invariant(const ExpertChoice& c);
-// What c leaves out ("" if nothing): the hybrid hands no NVFP4 gate|up to the CPU under tensor-core mma rounds
-// (its workers take q8 and vec visits only); expert_cpu_order=gpu is a deprecated no-op; the exact SiTU acts only on
-// 8-bit rounds (GGML blocks, NVFP4 under q8); the CPU path's output depends on the placement.
-std::string expert_choice_caveat(const ExpertChoice& c);
-// The predicted seconds per GB of a round's cold experts under c, from the rates (expert_path_times with c's own
-// CPU-side rates); infinity where a rate it needs is not measured.
-double expert_choice_seconds_per_gb(const PathRates& r, const ExpertChoice& c, int round_rows = 1,
-                                    double gu_share = 2.0 / 3.0);
-
 // The CPU path where its effective visit-level rate at the load's round row count clears its threshold against the
 // fastest non-CPU path (mapped or hybrid).  Against mapped it needs kCpuPathRatio of the mapped read rate: its cold
 // dots overlap the GPU's resident work instead of stalling it, and its placement by routes leaves it fewer cold bytes.

@@ -122,38 +122,4 @@ ColdWorkPlan ColdWorkExecutor::plan_work(const ColdWorkItem& item) const {
   return plan;
 }
 
-bool ColdWorkExecutor::select_mechanic(const ColdWorkItem& item, bool has_mapped_pages, bool has_cpu_path,
-                                       bool can_mapped_prefill, bool can_mapped_beside, ColdMechanic* mechanic_out,
-                                       ColdWorkPlan* plan_out, std::string* error) const {
-  const ColdWorkPlan plan = plan_work(item);
-  if (plan_out) *plan_out = plan;
-  auto fail = [&](const char* msg) {
-    if (error) *error = msg;
-    return false;
-  };
-  if (!plan.supported) return fail(plan.refusal ? plan.refusal : "unsupported cold work item");
-  if (!has_mapped_pages && !has_cpu_path) {
-    if (plan.run_cpu_path && has_layer_policy(item.layer_key)) {
-      return fail("cold cpu path requested for resident-only layer");
-    }
-    if (mechanic_out) *mechanic_out = ColdMechanic::resident_only;
-    return true;
-  }
-  if (has_mapped_pages && can_mapped_prefill) {
-    if (!plan.read_mapped_pages || !plan.stage_mapped_prefill) {
-      return fail("mapped prefill requested without mapped prefill permission");
-    }
-    if (mechanic_out) *mechanic_out = ColdMechanic::mapped_prefill;
-    return true;
-  }
-  if (has_cpu_path) {
-    if (!plan.run_cpu_path) return fail("cpu cold layer cannot execute without run_cpu_path permission");
-    if (mechanic_out) *mechanic_out = ColdMechanic::cpu_path;
-    return true;
-  }
-  if (!plan.read_mapped_pages) return fail("mapped cold layer cannot execute without read_mapped_pages permission");
-  if (mechanic_out) *mechanic_out = can_mapped_beside ? ColdMechanic::mapped_beside : ColdMechanic::mapped_direct;
-  return true;
-}
-
 }  // namespace flyx::cuda

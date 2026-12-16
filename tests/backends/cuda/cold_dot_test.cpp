@@ -601,44 +601,6 @@ int main() {
       }
     }
 
-    // A chooser's view (expert_path.h ExpertChoice): the options that pin a choice, which choices give the same
-    // output at every placement, what a choice leaves out, and the predicted cold time from that choice's own rates.
-    using cuda::ExpertChoice;
-    const ExpertChoice mapped{}, cpu_ggml{ExpertPath::cpu, 0, false, false},
-        cpu_gpu{ExpertPath::cpu, 2, true, true}, cpu_half{ExpertPath::cpu, 2, true, false},
-        hyb_mma{ExpertPath::hybrid, 0, false, false}, hyb_vec{ExpertPath::hybrid, 1, false, false},
-        hyb_q8{ExpertPath::hybrid, 2, false, false};
-    test::check(cuda::expert_choice_options(cpu_gpu) ==
-                        "expert_path=cpu,moe_nvfp4_rounds=q8,expert_cpu_order=gpu,moe_situ=exact" &&
-                    cuda::expert_choice_options(mapped) ==
-                        "expert_path=mapped,moe_nvfp4_rounds=mma,expert_cpu_order=ggml,moe_situ=fast",
-                "expert choice: the options that pin it (expert_cpu_order still prints; it is a deprecated no-op)");
-    test::check(cuda::expert_choice_placement_invariant(mapped) && !cuda::expert_choice_placement_invariant(hyb_q8) &&
-                    !cuda::expert_choice_placement_invariant(hyb_vec) &&
-                    !cuda::expert_choice_placement_invariant(cpu_gpu) &&
-                    !cuda::expert_choice_placement_invariant(cpu_ggml) &&
-                    !cuda::expert_choice_placement_invariant(cpu_half),
-                "expert choice: Gate 4 leaves only the mapped path placement-invariant (the CPU path uses its own "
-                "arithmetic, the hybrid's answer depends on worker timing)");
-    test::check(cuda::expert_choice_caveat(mapped).empty() && !cuda::expert_choice_caveat(cpu_gpu).empty() &&
-                    !cuda::expert_choice_caveat(hyb_mma).empty() &&
-                    cuda::expert_choice_caveat(hyb_vec) == cuda::expert_choice_caveat(hyb_q8) &&
-                    !cuda::expert_choice_caveat(hyb_q8).empty() &&
-                    !cuda::expert_choice_caveat(cpu_half).empty(),
-                "expert choice: what a choice leaves out (GPU order deprecated, hybrid timing, CPU placement)");
-    // Independent analytical hybrid formula: (2/3)/(hybrid_link + hybrid_exact) + (1/3)/link_mapped.
-    const double want_hyb_q8 = (2.0 / 3.0) / (r.hybrid_link_q8 + r.hybrid_exact_q8) + (1.0 / 3.0) / r.link_mapped;
-    const double want_hyb_vec = (2.0 / 3.0) / (r.hybrid_link_vec + r.hybrid_exact_vec) + (1.0 / 3.0) / r.link_mapped;
-    test::check(std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_gpu, 1) - 1 / r.cpu_gpu_r1) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_gpu, 4) - 1 / r.cpu_gpu_r4) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_gb(r, cpu_ggml, 1) - 1 / r.cpu_ggml_r1) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_q8, 1) - want_hyb_q8) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_vec, 1) - want_hyb_vec) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_gb(r, mapped, 1) - 1 / r.link_mapped) < 1e-12 &&
-                    std::abs(cuda::expert_choice_seconds_per_gb(r, hyb_mma, 1) - 1 / r.link_mapped) < 1e-12,
-                "expert choice: predicted cold time (s/GB) matches independent analytical formulas per choice and row "
-                "count");
-
     // The NVFP4 decode's auto (nvfp4_decode_for; options given as their values, -1 left to auto): the q8exact
     // bundle (q8 rounds, exact SiTU, always ggml order now) on an NVFP4 expert file, the tensor cores, fast SiTU and
     // ggml's order elsewhere; a given option keeps its value (expert_cpu_order=gpu is a deprecated no-op, always
@@ -679,46 +641,36 @@ int main() {
       const void* b = &layer_b;
       ColdWorkItem visit{CpuWorkKind::cold_expert, a, 4};
       auto plan = exec.plan_work(visit);
-      test::check(plan.read_mapped_pages && plan.run_cpu_path && plan.hand_to_hybrid &&
-                      exec.takes_cpu_for(a) && exec.takes_hybrid_for(a) && exec.layer_policies() == 0,
+      test::check(plan.read_mapped_pages && plan.run_cpu_path && plan.hand_to_hybrid,
                   "cold executor: a layer without a policy keeps every mechanic the placement allows");
       exec.set_layer_policy(a, {ColdExpertPath::gpu_reads_ram, 0});
       exec.set_layer_policy(b, {ColdExpertPath::cpu, 255});
       const auto pa = exec.plan_work(visit);
       const auto pb = exec.plan_work({CpuWorkKind::cold_expert, b, 1});
-      test::check(pa.read_mapped_pages && !pa.run_cpu_path && !pa.hand_to_hybrid && !exec.takes_hybrid_for(a) &&
-                      !exec.takes_cpu_for(a) && pb.run_cpu_path && !pb.read_mapped_pages && !pb.hand_to_hybrid &&
-                      exec.takes_cpu_for(b) && !exec.takes_hybrid_for(b),
+      test::check(pa.read_mapped_pages && !pa.run_cpu_path && !pa.hand_to_hybrid &&
+                      pb.run_cpu_path && !pb.read_mapped_pages && !pb.hand_to_hybrid,
                   "cold executor: per-layer policies decide independently (gpu_reads_ram vs cpu)");
       exec.set_layer_policy(a, {ColdExpertPath::gpu_and_cpu, 128});
       const auto ph = exec.plan_work(visit);
-      test::check(ph.read_mapped_pages && !ph.run_cpu_path && ph.hand_to_hybrid && exec.takes_cpu_for(a) &&
-                      exec.takes_hybrid_for(a) && exec.layer_policy(a).cpu_share_of_255 == 128 &&
+      test::check(ph.read_mapped_pages && !ph.run_cpu_path && ph.hand_to_hybrid &&
+                      exec.layer_policy(a).cpu_share_of_255 == 128 &&
                       exec.layer_policy(b).cpu_share_of_255 == 255,
                   "cold executor: gpu_and_cpu hands part of the visit to the mailbox; shares stay per layer");
       test::check(!ColdWorkExecutor::supports_cpu_work(CpuWorkKind::attention) &&
                       ColdWorkExecutor::supports_cpu_work(CpuWorkKind::cold_expert),
                   "cold executor: only cold experts dispatch today; attention plugs into the same mailbox later");
       const auto attn = exec.plan_work({CpuWorkKind::attention, b, 4});
-      test::check(!attn.read_mapped_pages && !attn.run_cpu_path && !attn.hand_to_hybrid,
-                  "cold executor: attention dispatches nothing (no kernels yet)");
-      exec.set_default_policy({ColdExpertPath::cpu, 200});
-      test::check(exec.default_policy().path == ColdExpertPath::cpu && exec.default_policy().cpu_share_of_255 == 200 &&
-                      exec.layer_policy(nullptr).cpu_share_of_255 == 200,
-                  "cold executor: the load default is recorded for later per-layer refinement");
-      test::check(exec.allows_graphs() && !exec.preemptible() &&
-                      std::string(ColdWorkExecutor::path_name(ColdExpertPath::gpu_and_cpu)) == "gpu_and_cpu" &&
-                      std::string(ColdWorkExecutor::work_kind_name(CpuWorkKind::attention)) == "attention",
-                  "cold executor: in-graph mailbox (graphs allowed), no mid-pass preemption, plain names");
+      test::check(!attn.supported && attn.refusal != nullptr &&
+                      !attn.read_mapped_pages && !attn.run_cpu_path && !attn.hand_to_hybrid,
+                  "cold executor: attention dispatches nothing and refuses explicitly (no kernels yet)");
       exec.clear();
-      test::check(exec.layer_policies() == 0 && exec.plan_work(visit).hand_to_hybrid,
+      test::check(exec.plan_work(visit).hand_to_hybrid,
                   "cold executor: cleared policies fall back to the placement-driven dispatch");
 
       // Bound mechanics, mapped_prefill routing, and explicit rejection of unsupported mechanics.
       using cuda::ColdLayerMechanics;
-      using cuda::ColdMechanic;
       ColdWorkExecutor mech_exec;
-      int mapped_layer = 0, cpu_layer = 0, no_pool_layer = 0, resident_layer = 0;
+      int mapped_layer = 0, cpu_layer = 0, no_pool_layer = 0;
       mech_exec.bind_layer_mechanics(&mapped_layer, ColdLayerMechanics{true, false, true, 4});
       mech_exec.set_layer_policy(&mapped_layer, {ColdExpertPath::gpu_and_cpu, 128});
       const auto mp_small = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 2, true});
@@ -730,250 +682,28 @@ int main() {
                       mp_decode.read_mapped_pages && !mp_decode.stage_mapped_prefill && mp_decode.hand_to_hybrid,
                   "cold executor: routes mapped_prefill by stage_min_rows and keeps prefill free of hybrid handoff");
 
-      std::string err;
-      int called = 0;
-      const bool ok_mp = mech_exec.dispatch(
-          ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true}, true, false, true, false,
-          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
-          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
-      test::check(ok_mp && called == 1 && err.empty(),
-                  "cold executor: dispatch routes mapped_prefill through the single ColdWorkExecutor seam");
-
       // Unsupported: ColdExpertPath::cpu on mapped-only layer (even for mapped_prefill) must refuse explicitly.
       mech_exec.set_layer_policy(&mapped_layer, {ColdExpertPath::cpu, 255});
       const auto bad_cpu = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true});
-      called = 0;
-      err.clear();
-      const bool ok_bad_cpu = mech_exec.dispatch(
-          ColdWorkItem{CpuWorkKind::cold_expert, &mapped_layer, 4, true}, true, false, true, false,
-          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
-          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
-      test::check(!bad_cpu.supported && bad_cpu.refusal != nullptr && !ok_bad_cpu && called == 0 && !err.empty(),
+      test::check(!bad_cpu.supported && bad_cpu.refusal != nullptr,
                   "cold executor: rejects cpu policy on mapped-only layer without silent fallback");
 
       // Unsupported: gpu_reads_ram on cpu-only cold layer must refuse explicitly.
       mech_exec.bind_layer_mechanics(&cpu_layer, ColdLayerMechanics{false, true, false, INT_MAX});
       mech_exec.set_layer_policy(&cpu_layer, {ColdExpertPath::gpu_reads_ram, 0});
-      called = 0;
-      err.clear();
-      const bool ok_bad_map = mech_exec.dispatch(
-          ColdWorkItem{CpuWorkKind::cold_expert, &cpu_layer, 4, true}, false, true, false, false,
-          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
-          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
-      test::check(!ok_bad_map && called == 0 && !err.empty(),
+      const auto bad_map = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &cpu_layer, 4, true});
+      test::check(!bad_map.supported && bad_map.refusal != nullptr,
                   "cold executor: rejects mapped policy on cpu-only cold layer without silent fallback");
 
       // Unsupported: gpu_and_cpu without hybrid pool support must refuse explicitly.
       mech_exec.bind_layer_mechanics(&no_pool_layer, ColdLayerMechanics{true, false, false, 4});
       mech_exec.set_layer_policy(&no_pool_layer, {ColdExpertPath::gpu_and_cpu, 128});
-      called = 0;
-      err.clear();
-      const bool ok_no_pool = mech_exec.dispatch(
-          ColdWorkItem{CpuWorkKind::cold_expert, &no_pool_layer, 2, false}, true, false, false, false,
-          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
-          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
-      test::check(!ok_no_pool && called == 0 && !err.empty(),
+      const auto bad_pool = mech_exec.plan_work(ColdWorkItem{CpuWorkKind::cold_expert, &no_pool_layer, 2, false});
+      test::check(!bad_pool.supported && bad_pool.refusal != nullptr,
                   "cold executor: rejects gpu_and_cpu on layer without hybrid pool support");
-
-      // Unsupported: CpuWorkKind::attention dispatches nothing and refuses explicitly.
-      called = 0;
-      err.clear();
-      const bool ok_attn = mech_exec.dispatch(
-          ColdWorkItem{CpuWorkKind::attention, &resident_layer, 1, false}, false, false, false, false,
-          [&] { called = 1; }, [&] { called = 2; }, [&](const cuda::ColdWorkPlan&) { called = 3; },
-          [&](const cuda::ColdWorkPlan&) { called = 4; }, [&] { called = 5; }, &err);
-      test::check(!attn.supported && attn.refusal != nullptr && !ok_attn && called == 0 && !err.empty(),
-                  "cold executor: attention refuses explicitly via dispatch");
     }
   }
   {
-    cuda::ExpertOrder o(8);
-    o.counts = {1, 1, 1, 1, 8, 7, 0, 0};
-    o.observe();
-    std::vector<std::pair<int, int>> swaps;
-    auto exchange = [&](int resident, int cold) { swaps.emplace_back(resident, cold); };
-    test::check(o.update(4, o.scores.data(), exchange) == 1 && swaps.front() == std::pair{3, 4},
-                "bounded promotion chooses the most frequent challenger and breaks ties by logical ID");
-    test::check(o.slot[4] == 3 && o.id[3] == 4 && o.slot[3] == 4, "both sides of an expert exchange");
-    o.counts.assign(8, 0);
-    o.observe();
-    test::check(o.scores[4] == 4 && o.update(4, o.scores.data(), exchange) == 1 && o.slot[5] < 4,
-                "decayed counts retain a frequent expert for the next epoch");
-    test::check(o.update(0, o.scores.data(), exchange) == 0 && o.update(8, o.scores.data(), exchange) == 0,
-                "empty and full resident sets have no swaps");
-  }
-  // The prompt-end ranking's weight, fitted to a request's decode: decode routed as its prompt gives 1, as the prior
-  // gives 0, as a 30/70 mix of them 0.3 (the likelihood's maximum, to the counts' rounding); an expert neither gives
-  // anything says nothing of it; no routes, nothing fitted.
-  {
-    const std::vector<double> prompt{0.5, 0.3, 0.2, 0.0, 0.0}, prior{0.1, 0.1, 0.2, 0.4, 0.2};
-    auto routed = [&](double lambda) {
-      std::vector<uint32_t> d(prompt.size());
-      for (size_t e = 0; e < d.size(); ++e) d[e] = uint32_t(std::lround(1e6 * (lambda * prompt[e] + (1 - lambda) * prior[e])));
-      return d;
-    };
-    const double mixed = cuda::fit_mixture(prompt, prior, routed(0.3));
-    test::check(cuda::fit_mixture(prompt, prior, routed(1)) == 1 && cuda::fit_mixture(prompt, prior, routed(0)) == 0 &&
-                    std::fabs(mixed - 0.3) < 1e-4,
-                "the mixture weight the decode's routes are most likely under (1, 0, " + std::to_string(mixed) + ")");
-    const std::vector<double> none{0.5, 0.5, 0.0}, also{0.5, 0.5, 0.0};
-    test::check(cuda::fit_mixture(none, also, std::vector<uint32_t>{0, 0, 7}) == -1 &&
-                    cuda::fit_mixture(prompt, prior, std::vector<uint32_t>(5, 0)) == -1,
-                "decode only where neither distribution routes, or none at all: nothing to fit");
-    // Pooled layers: a layer whose decode followed its prompt and one whose followed the prior weigh by their routes.
-    std::vector<double> p2 = prompt, q2 = prior;
-    p2.insert(p2.end(), prompt.begin(), prompt.end());
-    q2.insert(q2.end(), prior.begin(), prior.end());
-    auto d2 = routed(1);
-    const auto d0 = routed(0);
-    d2.insert(d2.end(), d0.begin(), d0.end());
-    const double pooled = cuda::fit_mixture(p2, q2, d2);
-    test::check(pooled > 0.2 && pooled < 0.8, "two layers pooled fit between their own fits");
-  }
-  // Fits learned by prompt length: an octave takes its own, else its nearest neighbour's (the shorter on a tie), else
-  // the stand-in; a second fit in an octave halves the first's weight.
-  {
-    cuda::PromptMixture m;
-    test::check(m.at(3000, 0.25) == 0.25, "nothing fitted: the stand-in");
-    m.learn(3000, 0.6);
-    m.learn(3000, -1);  // no decode: nothing learned
-    test::check(m.at(3000, 0.25) == 0.6 && m.at(1 << 20, 0.25) == 0.6, "one octave fitted: every length takes it");
-    m.learn(524288, 0.1);
-    test::check(m.at(400000, 0.25) == 0.1 && m.at(4096, 0.25) == 0.6 && m.at(2048, 0.25) == 0.6,
-                "the nearest fitted octave");
-    m.learn(3000, 0.2);
-    test::check(std::fabs(m.at(3000, 0.25) - 0.4) < 1e-12, "a later fit halves the earlier's weight");
-    cuda::PromptMixture tie;
-    tie.learn(1 << 10, 0.7);
-    tie.learn(1 << 14, 0.3);
-    test::check(tie.at(1 << 12, 0.25) == 0.7, "equally near octaves: the shorter prompts'");
-  }
-  // What a machine's requests taught, kept between loads: written and read back the same, every octave's weight and
-  // the decode rows; anything else (another version, a weight out of range, a stray word, nothing) read as nothing.
-  {
-    cuda::LearnedPlacement l;
-    l.rows = 412.5;
-    l.mixture.learn(3000, 0.6);
-    l.mixture.learn(524288, 0.125);
-    cuda::LearnedPlacement back;
-    const bool read = cuda::decode_learned(cuda::encode_learned(l), &back);
-    test::check(read && back.rows == 412.5 && back.mixture.at(3000, -1) == 0.6 &&
-                    back.mixture.at(400000, -1) == 0.125 && back.mixture.at(64, -1) == 0.6,
-                "the learned weights and decode rows read back as written");
-    cuda::LearnedPlacement kept;
-    kept.rows = 7;
-    test::check(!cuda::decode_learned("flyx-expert-learned 2\nrows 5\n", &kept) &&
-                    !cuda::decode_learned("flyx-expert-learned 1\noctave 3 1.5\n", &kept) &&
-                    !cuda::decode_learned("flyx-expert-learned 1\nrows 5\nmore 1\n", &kept) &&
-                    !cuda::decode_learned("", &kept) && kept.rows == 7,
-                "another version, a weight out of range, a stray word or nothing: not read, nothing changed");
-    cuda::LearnedPlacement none;
-    test::check(cuda::decode_learned(cuda::encode_learned(none), &back) && back.rows == -1 &&
-                    back.mixture.at(3000, -1) == -1,
-                "nothing learned yet reads back as nothing learned");
-
-    // Bounds on decode_learned: accept -1, 0, and values up to max_learned_rows(max_ctx); reject negative values
-    // other than -1, non-finite values, and values above the ceiling without modifying *l.
-    {
-      cuda::LearnedPlacement guard;
-      guard.rows = 19;
-      const double lim4k = cuda::max_learned_rows(4096);
-      test::check(!cuda::decode_learned("flyx-expert-learned 1\nrows 1e300\n", &guard) &&
-                      !cuda::decode_learned("flyx-expert-learned 1\nrows " +
-                                                std::to_string(cuda::max_learned_rows() * 2.0) + "\n",
-                                            &guard) &&
-                      !cuda::decode_learned("flyx-expert-learned 1\nrows " + std::to_string(lim4k + 1.0) + "\n",
-                                            &guard, lim4k) &&
-                      !cuda::decode_learned("flyx-expert-learned 1\nrows -5\n", &guard) &&
-                      !cuda::decode_learned("flyx-expert-learned 1\nrows -0.5\n", &guard) &&
-                      !cuda::decode_learned("flyx-expert-learned 1\nrows inf\n", &guard) &&
-                      !cuda::decode_learned("flyx-expert-learned 1\nrows nan\n", &guard) &&
-                      guard.rows == 19,
-                  "decode_learned rejects out-of-range, negative (other than -1), and non-finite rows");
-      cuda::LearnedPlacement ok_val;
-      test::check(cuda::decode_learned("flyx-expert-learned 1\nrows 0\n", &ok_val, lim4k) && ok_val.rows == 0 &&
-                      cuda::decode_learned("flyx-expert-learned 1\nrows -1\n", &ok_val, lim4k) && ok_val.rows == -1 &&
-                      cuda::decode_learned("flyx-expert-learned 1\nrows " + std::to_string(lim4k) + "\n", &ok_val,
-                                           lim4k) &&
-                      ok_val.rows == lim4k,
-                  "decode_learned accepts -1, 0, and max_learned_rows(max_ctx)");
-    }
-
-    // load_learned_file enforces the 4 KiB file-size cap without overwriting *out.
-    {
-      namespace fs = std::filesystem;
-      const fs::path cap_dir = fs::temp_directory_path() / "flyx_learned_cap_test";
-      std::error_code ec;
-      fs::remove_all(cap_dir, ec);
-      fs::create_directories(cap_dir, ec);
-      const fs::path ok_file = cap_dir / "ok.txt";
-      const fs::path big_file = cap_dir / "big.txt";
-      {
-        std::ofstream out(ok_file, std::ios::binary);
-        out << cuda::encode_learned(l);
-      }
-      {
-        std::ofstream out(big_file, std::ios::binary);
-        std::string padded = cuda::encode_learned(l);
-        padded.append(cuda::kMaxLearnedBytes + 1 - padded.size(), ' ');
-        out.write(padded.data(), std::streamsize(padded.size()));
-      }
-      cuda::LearnedPlacement loaded;
-      test::check(cuda::load_learned_file(ok_file, &loaded) && loaded.rows == 412.5,
-                  "load_learned_file loads valid file within 4 KiB cap");
-      loaded.rows = 77;
-      test::check(!cuda::load_learned_file(big_file, &loaded) && loaded.rows == 77,
-                  "load_learned_file rejects file exceeding 4 KiB cap without touching output");
-      // Cross-context sharing: a learned file written by a longer-context load (rows > 4096 * FLYX_MAX_WIDE_ROWS,
-      // still within INT_MAX * FLYX_MAX_WIDE_ROWS) loads intact under the default ABI ceiling (keeping its octave
-      // lambdas), rejects values above max_learned_rows(INT_MAX), and is capped at runtime by a shorter request's
-      // remaining context_room.
-      const fs::path long_ctx_file = cap_dir / "long_ctx.txt";
-      const fs::path over_abi_file = cap_dir / "over_abi.txt";
-      {
-        cuda::LearnedPlacement long_ctx;
-        long_ctx.rows = cuda::max_learned_rows(4096) + 128.0;
-        long_ctx.mixture.learn(1024, 0.75);
-        std::ofstream out(long_ctx_file, std::ios::binary);
-        out << cuda::encode_learned(long_ctx);
-      }
-      {
-        std::ofstream out(over_abi_file, std::ios::binary);
-        out << "flyx-expert-learned 1\nrows " << std::to_string(cuda::max_learned_rows() * 2.0) << "\n";
-      }
-      cuda::LearnedPlacement cross_ctx;
-      test::check(cuda::load_learned_file(long_ctx_file, &cross_ctx) &&
-                      cross_ctx.rows == cuda::max_learned_rows(4096) + 128.0 &&
-                      std::abs(cross_ctx.mixture.at(1024, -1.0) - 0.75) < 1e-6 &&
-                      cuda::expected_decode_rows(cross_ctx.rows, 2000.0, -1, 128, 4) == 512.0,
-                  "load_learned_file preserves cross-ctx file within INT_MAX * FLYX_MAX_WIDE_ROWS and runtime caps by context_room");
-      const double saved_rows = cross_ctx.rows;
-      test::check(!cuda::load_learned_file(over_abi_file, &cross_ctx) && cross_ctx.rows == saved_rows,
-                  "load_learned_file rejects rows above INT_MAX * FLYX_MAX_WIDE_ROWS without touching output");
-      fs::remove_all(cap_dir, ec);
-    }
-
-    // expected_decode_rows enforces remaining context_room even when decode_limit is unset (-1, i.e. sample->limit
-    // >= max_ctx), on both warm (measured replies) and cold (prompt-length fallback) paths.
-    {
-      // Warm: measured 500 rows, no explicit decode_limit (-1), only 6 tokens left before max_ctx.
-      test::check(cuda::expected_decode_rows(500.0, 4090.0, -1, 6, 1) == 6.0 &&
-                      cuda::expected_decode_rows(500.0, 4090.0, -1, 6, 4) == 24.0 &&
-                      cuda::expected_decode_rows(500.0, 4096.0, -1, 0, 4) == 0.0,
-                  "expected_decode_rows warm path caps replies by remaining context_room");
-      // Cold: no reply measured yet (-1), prompt 4090 rows, no explicit decode_limit (-1), only 6 tokens left.
-      test::check(cuda::expected_decode_rows(-1.0, 4090.0, -1, 6, 1) == 6.0 &&
-                      cuda::expected_decode_rows(-1.0, 4090.0, -1, 6, 4) == 24.0 &&
-                      cuda::expected_decode_rows(-1.0, 4096.0, -1, 0, 4) == 0.0,
-                  "expected_decode_rows cold path caps prompt fallback by remaining context_room");
-      // Tighter explicit decode_limit still wins over larger context_room and replies.
-      test::check(cuda::expected_decode_rows(500.0, 4000.0, 10, 100, 1) == 10.0 &&
-                      cuda::expected_decode_rows(500.0, 4000.0, 10, 100, 4) == 40.0 &&
-                      cuda::expected_decode_rows(-1.0, 4000.0, 10, 100, 4) == 10.0 &&
-                      cuda::expected_decode_rows(500.0, 4000.0, -1, -1, 4) == 500.0,
-                  "expected_decode_rows honors explicit decode_limit and unbounded (-1, -1)");
-    }
-
     // Shared atomic file writer and bounded reader: creates missing non-ASCII parent directories (wide-path safe on
     // Windows), stages via a unique sibling file (never touching a pre-existing .part), cleans up temp files on
     // failure, handles concurrent writers cleanly, retries transient Windows sharing violations, and bounds reads.
@@ -982,17 +712,13 @@ int main() {
     const fs::path target = uni_root / std::u8string(u8"子目录") / std::u8string(u8"learned-0123456789abcdef.txt");
     std::error_code ec;
     fs::remove_all(uni_root, ec);
-    const std::string payload_a = cuda::encode_learned(l);
-    cuda::LearnedPlacement l2;
-    l2.rows = 1024;
-    l2.mixture.learn(8192, 0.25);
-    const std::string payload_b = cuda::encode_learned(l2);
+    const std::string payload_a = "flyx-atomic-test 1\nrows 412.5\noctave 12 0.6\noctave 19 0.125\n";
+    const std::string payload_b = "flyx-atomic-test 1\nrows 1024\noctave 13 0.25\n";
     test::check(interfaces::write_file_atomic(target, payload_a),
                 "write_file_atomic creates missing nested non-ASCII directories and writes file");
     {
       const auto got = interfaces::read_small_file(target, 4096);
-      cuda::LearnedPlacement parsed;
-      test::check(got && *got == payload_a && cuda::decode_learned(*got, &parsed) && parsed.rows == 412.5,
+      test::check(got && *got == payload_a,
                   "write_file_atomic non-ASCII path reads back identical bytes via read_small_file");
       test::check(!interfaces::read_small_file(target, payload_a.size() - 1).has_value(),
                   "read_small_file rejects files exceeding max_bytes");
@@ -1129,48 +855,6 @@ int main() {
     }
 #endif
     fs::remove_all(uni_root, ec);
-  }
-  // The moves that pay: in the order of their gain, each saving gain ms a row over the rows expected against its cost.
-  {
-    const std::vector<double> gains{5, 3, 1, 0.5, 0.25};
-    test::check(cuda::moves_that_pay(gains, 10, 10) == 3 && cuda::moves_that_pay(gains, 0, 10) == 0 &&
-                    cuda::moves_that_pay(gains, 1e9, 10) == 5 && cuda::moves_that_pay(gains, 10, 0) == 5 &&
-                    cuda::moves_that_pay(std::vector<double>{2, 0}, 1e9, 0) == 1,
-                "moves go ahead while their gain over the expected rows covers their cost (none that gains nothing)");
-  }
-  // Swaps by the slots' host shares: the best expert in a slot of a larger share for the worst in one of a smaller,
-  // largest saving first, while it saves enough; a partly resident slot holds the next best.
-  {
-    cuda::ExpertOrder o(6);
-    o.scores = {10, 1, 5, 9, 2, 0};
-    const std::vector<double> share{0, 0, 0, 1, 1, 1};
-    std::vector<std::pair<int, int>> swaps;
-    auto exchange = [&](int out, int in) { swaps.emplace_back(out, in); };
-    test::check(o.exchange_by_share(share, o.scores.data(), exchange, 9) == 0 && swaps.empty(),
-                "a swap saving less than its least saving does not happen");
-    test::check(o.exchange_by_share(share, o.scores.data(), exchange) == 1 && swaps.front() == std::pair{1, 3} &&
-                    o.slot[3] == 1 && o.slot[1] == 3 && o.id[1] == 3 && o.id[3] == 1,
-                "the host slots' best expert comes in for the device slots' worst, once (then 5 > 2)");
-    cuda::ExpertOrder p(4);
-    p.scores = {1, 2, 3, 4};  // slots 0..3 hold experts 0..3; slot 2 half on the host
-    const std::vector<double> split{0, 0, 0.5, 1};
-    swaps.clear();
-    p.exchange_by_share(split, p.scores.data(), exchange);
-    test::check(p.slot[3] == 0 && p.slot[2] == 1 && p.slot[1] == 2 && p.slot[0] == 3,
-                "experts end in score order over the slots' shares: the half resident slot holds the third");
-  }
-  // A layer's rows with a host expert (top-4 routes, each on one as often as the host's share of the layer's routes),
-  // and the gather they decide: an 87% hit rate still has 43% of its rows read the host, which gathers (the model-wide
-  // test against half the rows had turned it off), and 5% of the routes on the host, 19% of the rows, does not.
-  {
-    auto same = [](double a, double b) { return std::fabs(a - b) < 1e-9; };
-    const double hits87 = cuda::host_row_share(100, 13, 4), few = cuda::host_row_share(100, 5, 4);
-    test::check(cuda::host_row_share(100, 0, 4) == 0 && cuda::host_row_share(100, 100, 4) == 1 &&
-                    cuda::host_row_share(0, 0, 4) == 0 && cuda::host_row_share(100, 150, 4) == 1 &&
-                    same(cuda::host_row_share(128, 57, 4), 1 - std::pow(71.0 / 128, 4)) &&
-                    same(hits87, 1 - std::pow(0.87, 4)) && hits87 >= cuda::kGatherRowShare && hits87 < 0.5 &&
-                    few < cuda::kGatherRowShare,
-                "the share of a layer's rows with a host expert, and the gather it decides");
   }
   // The rule the plan's prompt slots, the binding's staging and gather, and the plan's concentration of misses share:
   // a visit is expected to route to a cold expert from top_k * cold >= experts; and the pass that reaches every expert.
