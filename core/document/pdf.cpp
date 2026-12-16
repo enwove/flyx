@@ -81,6 +81,18 @@ inline bool delim(uint8_t c) { return kCharClass[c] == 2; }
 inline bool regular(uint8_t c) { return kCharClass[c] == 0; }
 inline int hexval(uint8_t c) { return kHexVal[c]; }
 
+const uint8_t* find_bytes(const uint8_t* p, const uint8_t* end, const char* needle, size_t nlen) {
+  if (nlen == 0) return p;
+  const uint8_t first = uint8_t(needle[0]);
+  while (p + nlen <= end) {
+    const auto* hit = static_cast<const uint8_t*>(std::memchr(p, first, size_t(end - p) - nlen + 1));
+    if (!hit) return end;
+    if (nlen == 1 || std::memcmp(hit + 1, needle + 1, nlen - 1) == 0) return hit;
+    p = hit + 1;
+  }
+  return end;
+}
+
 constexpr int kMaxDepth = 64;
 constexpr size_t kMaxArrayItems = size_t(1) << 16;  // elements of one array kept
 constexpr size_t kMaxDictKeys = size_t(1) << 12;    // keys of one dictionary kept (a lookup scans them)
@@ -122,28 +134,32 @@ struct Lexer {
     return true;
   }
   void skip() {
-    const size_t from = i;
-    while (i < n) {
-      if (ws(p[i])) {
-        ++i;
-      } else if (p[i] == '%') {
+    const uint8_t* const ptr = p;
+    const size_t len = n;
+    size_t pos = i;
+    const size_t from = pos;
+    while (pos < len) {
+      if (ws(ptr[pos])) {
+        ++pos;
+      } else if (ptr[pos] == '%') {
         // A comment, to its line's end: looked for a block at a time, so a long one is cheap (each byte is looked at
         // at most twice).
         for (;;) {
-          const size_t block = std::min<size_t>(n - i, 4096);
-          const auto* lf = static_cast<const uint8_t*>(std::memchr(p + i, '\n', block));
-          const size_t span = lf ? size_t(lf - (p + i)) : block;
-          if (const auto* cr = static_cast<const uint8_t*>(std::memchr(p + i, '\r', span))) {
-            i = size_t(cr - p);
+          const size_t block = std::min<size_t>(len - pos, 4096);
+          const auto* lf = static_cast<const uint8_t*>(std::memchr(ptr + pos, '\n', block));
+          const size_t span = lf ? size_t(lf - (ptr + pos)) : block;
+          if (const auto* cr = static_cast<const uint8_t*>(std::memchr(ptr + pos, '\r', span))) {
+            pos = size_t(cr - ptr);
             break;
           }
-          i += span;
-          if (lf || i >= n) break;
+          pos += span;
+          if (lf || pos >= len) break;
         }
       } else {
         break;
       }
     }
+    i = pos;
     scanned(from);
   }
   bool end() {
@@ -237,18 +253,30 @@ struct Lexer {
   }
   void hex(std::string* out) {
     const size_t from = i++;
+    const auto* end_ptr = static_cast<const uint8_t*>(std::memchr(p + i, '>', n - i));
+    const size_t end = end_ptr ? size_t(end_ptr - p) : n;
+    if (end > i) out->reserve(out->size() + std::min<size_t>((end - i + 1) / 2, 4096));
     int hi = -1;
-    while (i < n && p[i] != '>') {
+    while (i < end) {
+      if (hi < 0 && i + 1 < end) {
+        const int d0 = hexval(p[i]);
+        const int d1 = hexval(p[i + 1]);
+        if (d0 >= 0 && d1 >= 0) {
+          out->push_back(char((d0 << 4) | d1));
+          i += 2;
+          continue;
+        }
+      }
       const int d = hexval(p[i++]);
       if (d < 0) continue;
       if (hi < 0) {
         hi = d;
       } else {
-        out->push_back(char(hi * 16 + d));
+        out->push_back(char((hi << 4) | d));
         hi = -1;
       }
     }
-    if (hi >= 0) out->push_back(char(hi * 16));
+    if (hi >= 0) out->push_back(char(hi << 4));
     if (i < n) ++i;
     scanned(from);
   }
@@ -407,19 +435,32 @@ long long whole(double v, long long lo, long long hi) {
 // ---- streams ------------------------------------------------------------------------------------------------------
 
 bool ascii_hex(std::string_view in, std::string* out) {
+  const auto* p = reinterpret_cast<const uint8_t*>(in.data());
+  const auto* end_ptr = static_cast<const uint8_t*>(std::memchr(p, '>', in.size()));
+  const size_t end = end_ptr ? size_t(end_ptr - p) : in.size();
+  out->reserve(out->size() + std::min<size_t>((end + 1) / 2, 65536));
   int hi = -1;
-  for (const char ch : in) {
-    if (ch == '>') break;
-    const int d = hexval(uint8_t(ch));
+  size_t i = 0;
+  while (i < end) {
+    if (hi < 0 && i + 1 < end) {
+      const int d0 = hexval(p[i]);
+      const int d1 = hexval(p[i + 1]);
+      if (d0 >= 0 && d1 >= 0) {
+        out->push_back(char((d0 << 4) | d1));
+        i += 2;
+        continue;
+      }
+    }
+    const int d = hexval(p[i++]);
     if (d < 0) continue;
     if (hi < 0) {
       hi = d;
     } else {
-      out->push_back(char(hi * 16 + d));
+      out->push_back(char((hi << 4) | d));
       hi = -1;
     }
   }
-  if (hi >= 0) out->push_back(char(hi * 16));
+  if (hi >= 0) out->push_back(char(hi << 4));
   return true;
 }
 
@@ -542,15 +583,33 @@ void unpredict(const Obj* parms, std::string* data) {
     return;
   }
   const size_t head = std::min(bpp, row);
-  std::vector<uint8_t> prior(row, 0), cur(row);
-  std::string out;
-  out.reserve(data->size());
+  const size_t nrows = data->size() / (1 + row);
+  std::string out(nrows * row, '\0');
   const auto* raw_bytes = reinterpret_cast<const uint8_t*>(data->data());
-  for (size_t at = 0; at + 1 + row <= data->size(); at += 1 + row) {
-    const uint8_t type = raw_bytes[at];
-    const uint8_t* src = raw_bytes + at + 1;
-    uint8_t* dst = cur.data();
-    const uint8_t* up_row = prior.data();
+  auto* out_bytes = reinterpret_cast<uint8_t*>(out.data());
+  for (size_t r = 0; r < nrows; ++r) {
+    const uint8_t type = raw_bytes[r * (1 + row)];
+    const uint8_t* src = raw_bytes + r * (1 + row) + 1;
+    uint8_t* dst = out_bytes + r * row;
+    if (r == 0) {
+      // Prior row is all zeros: Up(2) is identity, Paeth(4) always selects left (pa=0 <= pb,pc).
+      switch (type) {
+        case 1:
+        case 4:
+          std::memcpy(dst, src, head);
+          for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + dst[x - bpp]);
+          break;
+        case 3:
+          std::memcpy(dst, src, head);
+          for (size_t x = head; x < row; ++x) dst[x] = uint8_t(src[x] + (dst[x - bpp] >> 1));
+          break;
+        default:
+          std::memcpy(dst, src, row);
+          break;
+      }
+      continue;
+    }
+    const uint8_t* up_row = dst - row;
     switch (type) {
       case 1:
         std::memcpy(dst, src, head);
@@ -575,8 +634,6 @@ void unpredict(const Obj* parms, std::string* data) {
         std::memcpy(dst, src, row);
         break;
     }
-    out.append(reinterpret_cast<const char*>(dst), row);
-    std::swap(prior, cur);
   }
   *data = std::move(out);
 }
@@ -585,7 +642,11 @@ void unpredict(const Obj* parms, std::string* data) {
 
 // A code point as text: ligatures spelled out, a no-break space as a space, controls, soft hyphens, replacement
 // characters and private-use symbols (a symbol font's glyphs) left out.
-void put_text(uint32_t cp, std::string* out) {
+inline void put_text(uint32_t cp, std::string* out) {
+  if (cp >= 0x20 && cp < 0x7f) {
+    out->push_back(char(cp));
+    return;
+  }
   switch (cp) {
     case 0xfb00: *out += "ff"; return;
     case 0xfb01: *out += "fi"; return;
@@ -633,19 +694,47 @@ struct CMap {
     uint32_t lo, hi;
     int bytes;
   };
+  // Compact UTF-16 sequence: 1-2 code units stored inline, longer sequences sliced out of `pool`.
+  struct Units {
+    uint32_t u0_or_off = 0;
+    uint16_t len = 0;
+    uint16_t u1 = 0;
+  };
   struct Range {
     uint32_t lo, hi;
-    std::vector<uint16_t> base;  // ToUnicode: the first code's UTF-16, the last unit counting up
+    Units base;                  // ToUnicode: the first code's UTF-16, the last unit counting up
     uint32_t cid = 0;            // an encoding CMap: the first code's CID
   };
   std::vector<Space> space;
-  std::unordered_map<uint32_t, std::vector<uint16_t>> chars;
+  std::vector<uint16_t> pool;
+  std::unordered_map<uint32_t, Units> chars;
   std::unordered_map<uint32_t, uint32_t> cid_chars;
   // Sorted by their first code once read (finish()); reach[k]: the highest last code of ranges[0..k].
   std::vector<Range> ranges, cid_ranges;
   std::vector<uint32_t> reach, cid_reach;
   size_t mappings = 0;
 
+  Units store_units(const uint16_t* u, size_t n) {
+    if (n == 0) return {};
+    if (n == 1) return {u[0], 1, 0};
+    if (n == 2) return {u[0], 2, u[1]};
+    const uint32_t off = uint32_t(pool.size());
+    pool.insert(pool.end(), u, u + n);
+    return {off, uint16_t(n), 0};
+  }
+  void put_units(const Units& u, std::string* out) const {
+    if (u.len == 0) return;
+    if (u.len == 1) {
+      put_text(u.u0_or_off, out);
+      return;
+    }
+    if (u.len == 2) {
+      const uint16_t pair[2] = {uint16_t(u.u0_or_off), u.u1};
+      put_utf16(pair, 2, out);
+      return;
+    }
+    put_utf16(pool.data() + u.u0_or_off, u.len, out);
+  }
   bool empty() const { return chars.empty() && ranges.empty() && cid_chars.empty() && cid_ranges.empty(); }
   // The code at bytes[i...] and its length, by the codespace ranges (else `fallback` bytes).
   int code_length(std::string_view bytes, size_t i, int fallback) const {
@@ -679,14 +768,23 @@ struct CMap {
   }
   bool unicode(uint32_t code, std::string* out) const {
     if (const auto it = chars.find(code); it != chars.end()) {
-      put_utf16(it->second.data(), it->second.size(), out);
+      put_units(it->second, out);
       return true;
     }
     const Range* r = range_of(ranges, reach, code);
-    if (!r || r->base.empty()) return false;
+    if (!r || r->base.len == 0) return false;
+    if (r->base.len == 1) {
+      put_text(uint16_t(r->base.u0_or_off + (code - r->lo)), out);
+      return true;
+    }
     uint16_t units[8];
-    const size_t n = std::min<size_t>(r->base.size(), 8);
-    std::copy(r->base.begin(), r->base.begin() + std::ptrdiff_t(n), units);
+    const size_t n = std::min<size_t>(r->base.len, 8);
+    if (r->base.len == 2) {
+      units[0] = uint16_t(r->base.u0_or_off);
+      units[1] = r->base.u1;
+    } else {
+      std::memcpy(units, pool.data() + r->base.u0_or_off, n * sizeof(uint16_t));
+    }
     units[n - 1] = uint16_t(units[n - 1] + (code - r->lo));
     put_utf16(units, n, out);
     return true;
@@ -700,12 +798,12 @@ struct CMap {
 
 // A ToUnicode mapping's text: at most kMaxUnits UTF-16 units (a ligature's few letters; a longer one is cut).
 constexpr size_t kMaxUnits = 32;
-std::vector<uint16_t> utf16_units(std::string_view s) {
-  std::vector<uint16_t> out;
+size_t utf16_units(std::string_view s, uint16_t* out) {
   s = s.substr(0, 2 * kMaxUnits);
-  for (size_t i = 0; i + 1 < s.size(); i += 2) out.push_back(uint16_t(uint8_t(s[i]) << 8 | uint8_t(s[i + 1])));
-  if (s.size() == 1) out.push_back(uint8_t(s[0]));
-  return out;
+  size_t n = 0;
+  for (size_t i = 0; i + 1 < s.size(); i += 2) out[n++] = uint16_t(uint8_t(s[i]) << 8 | uint8_t(s[i + 1]));
+  if (s.size() == 1) out[n++] = uint8_t(s[0]);
+  return n;
 }
 
 // A CMap's codespace, character and range mappings.  Its tokens are steps of b's work, the operands of each block an
@@ -715,21 +813,24 @@ void parse_cmap(std::string_view data, CMap* m, Budget* b) {
   Lexer L{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0, b, &allowance, false, false, false};
   std::vector<Obj> ops;
   ops.reserve(16);
-  Obj v;
+  size_t nops = 0;
+  Obj overflow;
   auto take = [&](auto&& each, size_t arity) {
-    for (size_t k = 0; k + arity <= ops.size() && b->ok(); k += arity) each(&ops[k]);
+    for (size_t k = 0; k + arity <= nops && b->ok(); k += arity) each(&ops[k]);
   };
   auto mapping = [&] { return m->mappings < kMaxMappings && b->take(&b->nodes, 1, Budget::kNodes) && ++m->mappings; };
+  uint16_t ubuf[kMaxUnits];
   for (;;) {
-    if (L.value(&v)) {
-      if (ops.size() < 3 * 10000) ops.push_back(std::move(v));
+    Obj* dst = nops < 3 * 10000 ? (nops == ops.size() ? &ops.emplace_back() : &ops[nops]) : &overflow;
+    if (L.value(dst)) {
+      if (nops < 3 * 10000) ++nops;
       continue;
     }
     if (L.stopped() || L.end()) break;
     const std::string_view w = L.word();
     if (w.empty()) {
       ++L.i;
-      ops.clear();
+      nops = 0;
       allowance = kMaxTransient;
       continue;
     }
@@ -743,21 +844,22 @@ void parse_cmap(std::string_view data, CMap* m, Budget* b) {
       take([&](Obj* o) {
         if (o[0].t != Obj::kStr || !mapping()) return;
         if (o[1].t == Obj::kStr) {
-          m->chars[code_of(o[0].s)] = utf16_units(o[1].s);
+          const size_t n = utf16_units(o[1].s, ubuf);
+          m->chars[code_of(o[0].s)] = m->store_units(ubuf, n);
         } else if (o[1].t == Obj::kName) {
           uint32_t cps[4];
           int k = 0;
           if (!glyph_unicode(o[1].s, cps, &k)) return;
-          std::vector<uint16_t> units;
+          size_t n = 0;
           for (int j = 0; j < k; ++j) {
             if (cps[j] >= 0x10000) {
-              units.push_back(uint16_t(0xd800 + ((cps[j] - 0x10000) >> 10)));
-              units.push_back(uint16_t(0xdc00 + ((cps[j] - 0x10000) & 0x3ff)));
+              ubuf[n++] = uint16_t(0xd800 + ((cps[j] - 0x10000) >> 10));
+              ubuf[n++] = uint16_t(0xdc00 + ((cps[j] - 0x10000) & 0x3ff));
             } else {
-              units.push_back(uint16_t(cps[j]));
+              ubuf[n++] = uint16_t(cps[j]);
             }
           }
-          m->chars[code_of(o[0].s)] = units;
+          m->chars[code_of(o[0].s)] = m->store_units(ubuf, n);
         }
       }, 2);
     } else if (w == "endbfrange") {
@@ -766,10 +868,16 @@ void parse_cmap(std::string_view data, CMap* m, Budget* b) {
         const uint32_t lo = code_of(o[0].s), hi = std::min(code_of(o[1].s), lo + 0xffffu);
         if (hi < lo) return;
         if (o[2].t == Obj::kStr) {
-          if (mapping()) m->ranges.push_back({lo, hi, utf16_units(o[2].s)});
+          if (mapping()) {
+            const size_t n = utf16_units(o[2].s, ubuf);
+            m->ranges.push_back({lo, hi, m->store_units(ubuf, n)});
+          }
         } else if (o[2].t == Obj::kArr) {
           for (size_t k = 0; k < o[2].a.size() && lo + k <= hi && mapping(); ++k)
-            if (o[2].a[k].t == Obj::kStr) m->chars[lo + uint32_t(k)] = utf16_units(o[2].a[k].s);
+            if (o[2].a[k].t == Obj::kStr) {
+              const size_t n = utf16_units(o[2].a[k].s, ubuf);
+              m->chars[lo + uint32_t(k)] = m->store_units(ubuf, n);
+            }
         }
       }, 3);
     } else if (w == "endcidrange") {
@@ -783,7 +891,7 @@ void parse_cmap(std::string_view data, CMap* m, Budget* b) {
           m->cid_chars[code_of(o[0].s)] = uint32_t(whole(o[1].n, 0, UINT32_MAX));
       }, 2);
     }
-    ops.clear();
+    nops = 0;
     allowance = kMaxTransient;
   }
   m->finish();
@@ -807,6 +915,21 @@ M matrix(const Obj* ops) {
 }
 
 // ---- the document -------------------------------------------------------------------------------------------------
+
+constexpr std::array<uint16_t, 128> make_ascii_width() {
+  std::array<uint16_t, 128> t{};
+  for (int c = 0; c < 128; ++c) {
+    if (c >= 'A' && c <= 'Z') t[size_t(c)] = 667;
+    else if (c >= '0' && c <= '9') t[size_t(c)] = 556;
+    else t[size_t(c)] = 500;
+  }
+  t[' '] = 278;
+  for (const char c : std::string_view("iljtfI!|.,:;'")) t[size_t(uint8_t(c))] = 278;
+  for (const char c : std::string_view("rs()[]-\"")) t[size_t(uint8_t(c))] = 333;
+  for (const char c : std::string_view("mwMW")) t[size_t(uint8_t(c))] = 833;
+  return t;
+}
+constexpr auto kDefaultAsciiWidth = make_ascii_width();
 
 struct Font {
   bool composite = false, identity = true, utf16 = false, mono = false, symbolic = false;
@@ -838,13 +961,7 @@ struct Font {
     if (missing > 0) return missing;
     // No widths (a standard font): a rough advance by the kind of character.
     if (mono) return 600;
-    if (cp == ' ') return 278;
-    if (cp < 0x80 && std::strchr("iljtfI!|.,:;'", int(cp))) return 278;
-    if (cp < 0x80 && std::strchr("rs()[]-\"", int(cp))) return 333;
-    if (cp == 'm' || cp == 'w' || cp == 'M' || cp == 'W') return 833;
-    if (cp >= 'A' && cp <= 'Z') return 667;
-    if (cp >= '0' && cp <= '9') return 556;
-    return 500;
+    return cp < 128 ? double(kDefaultAsciiWidth[cp]) : 500.0;
   }
 };
 
@@ -1021,7 +1138,7 @@ class Doc {
   bool encrypted() const {
     if (const Obj* e = trailer_.find("Encrypt"); e && e->t != Obj::kNull) return true;
     static constexpr char kKey[] = "/Encrypt";
-    return adopted_ && std::search(p_, p_ + n_, kKey, kKey + 8) != p_ + n_;
+    return adopted_ && find_bytes(p_, p_ + n_, kKey, 8) != p_ + n_;
   }
 
   // The trailer scanning found, as this document's (the old one kept aside).
@@ -1169,7 +1286,7 @@ class Doc {
       endstreams_found_ = true;
       b_->step(1 + n_ / 64);
       static constexpr char kEnd[] = "endstream";
-      for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kEnd, kEnd + 9)) != p_ + n_; ++q)
+      for (const uint8_t* q = p_; (q = find_bytes(q, p_ + n_, kEnd, 9)) != p_ + n_; ++q)
         endstreams_.push_back(size_t(q - p_));
     }
     const auto it = std::lower_bound(endstreams_.begin(), endstreams_.end(), from);
@@ -1242,7 +1359,7 @@ class Doc {
     static constexpr char kStart[] = "startxref";
     const size_t tail = n_ > 2048 ? n_ - 2048 : 0;
     const uint8_t* hit = nullptr;
-    for (const uint8_t* q = p_ + tail; (q = std::search(q, p_ + n_, kStart, kStart + 9)) != p_ + n_; ++q) hit = q;
+    for (const uint8_t* q = p_ + tail; (q = find_bytes(q, p_ + n_, kStart, 9)) != p_ + n_; ++q) hit = q;
     if (!hit) return false;
     Lexer L{p_, n_, size_t(hit - p_) + 9};
     long long offset = 0;
@@ -1334,7 +1451,7 @@ class Doc {
     std::vector<size_t>& starts = starts_;
     static constexpr char kObj[] = "obj";
     if (!b_->scan(n_)) return;
-    for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kObj, kObj + 3)) != p_ + n_; ++q) {
+    for (const uint8_t* q = p_; (q = find_bytes(q, p_ + n_, kObj, 3)) != p_ + n_; ++q) {
       const size_t at = size_t(q - p_);
       if (at + 3 < n_ && regular(p_[at + 3])) continue;
       size_t j = at;
@@ -1362,7 +1479,7 @@ class Doc {
     std::vector<size_t> trailers;
     static constexpr char kTrailer[] = "trailer";
     if (!b_->scan(n_)) return;
-    for (const uint8_t* q = p_; (q = std::search(q, p_ + n_, kTrailer, kTrailer + 7)) != p_ + n_; ++q)
+    for (const uint8_t* q = p_; (q = find_bytes(q, p_ + n_, kTrailer, 7)) != p_ + n_; ++q)
       trailers.push_back(size_t(q - p_));
     Obj last;
     for (size_t tried = 0; tried < kMaxTrailerTries && tried < trailers.size() && b_->ok(); ++tried) {
@@ -1623,38 +1740,62 @@ class PageReader {
           text.push_back(' ');
       }
     }
-    for (size_t i = 0; i < bytes.size();) {
-      if (!b_->step()) return;
-      if (text.size() > cap_) {
-        if (b_->ok()) b_->hit = Budget::kText;
-        return;
+    const double tm_a = st.tm.a, tm_b = st.tm.b;
+    if (!f.composite) {
+      const bool has_tu = f.to_unicode != nullptr;
+      for (size_t i = 0; i < bytes.size(); ++i) {
+        if (!b_->step()) return;
+        if (text.size() > cap_) {
+          if (b_->ok()) b_->hit = Budget::kText;
+          return;
+        }
+        const uint32_t code = uint8_t(bytes[i]);
+        uint32_t cp = 0;
+        if (has_tu) {
+          const size_t before = text.size();
+          if (f.to_unicode->unicode(code, &text)) {
+            cp = before < text.size() ? uint8_t(text[before]) : 0;
+          } else {
+            cp = f.simple[code];
+            if (cp) put_text(cp, &text);
+            else if (!f.symbolic && code >= 0x20 && code < 0x7f) put_text(cp = code, &text);
+          }
+        } else {
+          cp = f.simple[code];
+          if (cp) put_text(cp, &text);
+          else if (!f.symbolic && code >= 0x20 && code < 0x7f) put_text(cp = code, &text);
+        }
+        const double w = f.width(code, cp) * f.scale;
+        const double tx = (w * st.size + st.tc + (code == 32 ? st.tw : 0)) * st.th;
+        st.tm.e += tx * tm_a;
+        st.tm.f += tx * tm_b;
       }
-      // A simple font's codes are single bytes, whatever codespace its ToUnicode map declares (writers often give
-      // <0000> <FFFF> there).  A composite font's are its encoding CMap's: Identity's two bytes, an embedded CMap's
-      // codespace, else (a predefined CMap not read here) the ToUnicode map's codespace.
-      const int len = !f.composite                   ? 1
-                      : f.encoding                   ? f.encoding->code_length(bytes, i, f.code_bytes)
-                      : !f.identity && f.to_unicode ? f.to_unicode->code_length(bytes, i, f.code_bytes)
-                                                     : std::min<int>(f.code_bytes, int(bytes.size() - i));
-      const uint32_t code = code_of(std::string_view(bytes).substr(i, size_t(std::max(len, 1))));
-      i += size_t(std::max(len, 1));
-      uint32_t cp = 0;
-      const size_t before = text.size();
-      if (f.to_unicode && f.to_unicode->unicode(code, &text)) {
-        cp = before < text.size() ? uint8_t(text[before]) : 0;
-      } else if (f.composite) {
-        if (f.utf16) {
+    } else {
+      for (size_t i = 0; i < bytes.size();) {
+        if (!b_->step()) return;
+        if (text.size() > cap_) {
+          if (b_->ok()) b_->hit = Budget::kText;
+          return;
+        }
+        const int len = f.encoding                   ? f.encoding->code_length(bytes, i, f.code_bytes)
+                        : !f.identity && f.to_unicode ? f.to_unicode->code_length(bytes, i, f.code_bytes)
+                                                      : std::min<int>(f.code_bytes, int(bytes.size() - i));
+        const size_t step = size_t(std::max(len, 1));
+        const uint32_t code = code_of(std::string_view(bytes).substr(i, step));
+        i += step;
+        uint32_t cp = 0;
+        const size_t before = text.size();
+        if (f.to_unicode && f.to_unicode->unicode(code, &text)) {
+          cp = before < text.size() ? uint8_t(text[before]) : 0;
+        } else if (f.utf16) {
           cp = code;
           put_text(code, &text);
         }
-      } else if (code < 256) {
-        cp = f.simple[code];
-        if (cp) put_text(cp, &text);
-        else if (!f.symbolic && code >= 0x20 && code < 0x7f) put_text(cp = code, &text);
+        const double w = f.width(code, cp) * f.scale;
+        const double tx = (w * st.size + st.tc + (len == 1 && code == 32 ? st.tw : 0)) * st.th;
+        st.tm.e += tx * tm_a;
+        st.tm.f += tx * tm_b;
       }
-      const double w = f.width(code, cp) * f.scale;
-      const double tx = (w * st.size + st.tc + (len == 1 && code == 32 ? st.tw : 0)) * st.th;
-      st.tm = mul({1, 0, 0, 1, tx, 0}, st.tm);
     }
     const M end = rendering(st);
     last_x_ = end.e;
@@ -1664,7 +1805,8 @@ class PageReader {
   }
 
   void line(State& st, double tx, double ty) {
-    st.tlm = mul({1, 0, 0, 1, tx, ty}, st.tlm);
+    st.tlm.e += tx * st.tlm.a + ty * st.tlm.c;
+    st.tlm.f += tx * st.tlm.b + ty * st.tlm.d;
     st.tm = st.tlm;
   }
 
@@ -1681,11 +1823,16 @@ class PageReader {
     if (L.i < L.n) ++L.i;
     const size_t from = L.i;
     L.i = L.n;
-    for (size_t j = from; j + 1 < L.n; ++j)
-      if (L.p[j] == 'E' && L.p[j + 1] == 'I' && (j == 0 || ws(L.p[j - 1])) && (j + 2 >= L.n || ws(L.p[j + 2]))) {
+    for (size_t j = from; j + 1 < L.n;) {
+      const auto* hit = static_cast<const uint8_t*>(std::memchr(L.p + j, 'E', L.n - 1 - j));
+      if (!hit) break;
+      j = size_t(hit - L.p);
+      if (L.p[j + 1] == 'I' && (j == 0 || ws(L.p[j - 1])) && (j + 2 >= L.n || ws(L.p[j + 2]))) {
         L.i = j + 2;
         break;
       }
+      ++j;
+    }
     L.scanned(from);
   }
 
@@ -1696,105 +1843,156 @@ class PageReader {
     Lexer L{reinterpret_cast<const uint8_t*>(content.data()), content.size(), 0, b_, &allowance, false, false, false};
     std::vector<Obj> ops;
     ops.reserve(16);
+    size_t nops = 0;
     std::vector<State> saved;
-    Obj v;
-    auto nums = [&](size_t k) { return ops.size() >= k; };
+    Obj overflow;
+    auto nums = [&](size_t k) { return nops >= k; };
     for (;;) {
-      if (L.value(&v)) {
-        if (ops.size() < 64) ops.push_back(std::move(v));
+      Obj* dst = nops < 64 ? (nops == ops.size() ? &ops.emplace_back() : &ops[nops]) : &overflow;
+      if (L.value(dst)) {
+        if (nops < 64) ++nops;
         continue;
       }
       if (L.stopped() || L.end() || !b_->ok() || ++operators_ > kMaxOperators) break;
       const std::string_view op = L.word();
       if (op.empty()) {
         ++L.i;
-        ops.clear();
+        nops = 0;
         allowance = kMaxTransient;
         continue;
       }
-      if (op == "BI") {
-        inline_image(L);
-      } else if (op == "q") {
-        if (saved.size() < 64) saved.push_back(st);
-      } else if (op == "Q") {
-        if (!saved.empty()) {
-          const State back = saved.back();
-          saved.pop_back();
-          st.ctm = back.ctm;
-          st.font = back.font;
-          st.size = back.size;
-          st.tc = back.tc;
-          st.tw = back.tw;
-          st.th = back.th;
-          st.tl = back.tl;
-          st.ts = back.ts;
-        }
-      } else if (op == "cm" && nums(6)) {
-        st.ctm = mul(matrix(&ops[ops.size() - 6]), st.ctm);
-      } else if (op == "BT") {
-        st.tm = st.tlm = M{};
-      } else if (op == "Tf" && nums(2)) {
-        const Obj& name = ops[ops.size() - 2];
-        if (name.t == Obj::kName) st.font = doc_.font(resources, name.s);
-        st.size = num(ops.back());
-      } else if (op == "Tc" && nums(1)) {
-        st.tc = num(ops.back());
-      } else if (op == "Tw" && nums(1)) {
-        st.tw = num(ops.back());
-      } else if (op == "Tz" && nums(1)) {
-        st.th = num(ops.back(), 100) / 100;
-      } else if (op == "TL" && nums(1)) {
-        st.tl = num(ops.back());
-      } else if (op == "Ts" && nums(1)) {
-        st.ts = num(ops.back());
-      } else if (op == "Td" && nums(2)) {
-        line(st, num(ops[ops.size() - 2]), num(ops.back()));
-      } else if (op == "TD" && nums(2)) {
-        st.tl = -num(ops.back());
-        line(st, num(ops[ops.size() - 2]), num(ops.back()));
-      } else if (op == "Tm" && nums(6)) {
-        st.tm = st.tlm = matrix(&ops[ops.size() - 6]);
-      } else if (op == "T*") {
-        line(st, 0, -st.tl);
-      } else if (op == "Tj" && nums(1)) {
-        if (ops.back().t == Obj::kStr) show(st, ops.back().s);
-      } else if (op == "'" && nums(1)) {
-        line(st, 0, -st.tl);
-        if (ops.back().t == Obj::kStr) show(st, ops.back().s);
-      } else if (op == "\"" && nums(3)) {
-        st.tw = num(ops[ops.size() - 3]);
-        st.tc = num(ops[ops.size() - 2]);
-        line(st, 0, -st.tl);
-        if (ops.back().t == Obj::kStr) show(st, ops.back().s);
-      } else if (op == "TJ" && nums(1)) {
-        for (const auto& item : ops.back().a) {
-          if (item.t == Obj::kStr) show(st, item.s);
-          else if (item.t == Obj::kNum) st.tm = mul({1, 0, 0, 1, -item.n / 1000 * st.size * st.th, 0}, st.tm);
-        }
-      } else if (op == "Do" && nums(1) && ops.back().t == Obj::kName && b_->step()) {
-        const Obj& x = doc_.at(doc_.at(resources, "XObject"), ops.back().s);
-        const Obj& subtype = doc_.at(x, "Subtype");
-        if (subtype.s == "Image") {
-          const int w = int(whole(doc_.at(x, "Width"), 0, 0, 1000000));
-          const int h = int(whole(doc_.at(x, "Height"), 0, 0, 1000000));
-          if (int64_t(w) * h > int64_t(largest.w) * largest.h) largest = {&x, w, h};
-        } else if (subtype.s == "Form" && depth < 8 && active_.insert(&x).second) {
-          if (const std::string* form = doc_.form(x); form && b_->take(&b_->content, form->size(), Budget::kContent)) {
-            const std::string& data = *form;
-            State inner = st;
-            const Obj& fm = doc_.at(x, "Matrix");
-            if (fm.a.size() >= 6) {
-              Obj m6[6];
-              for (int k = 0; k < 6; ++k) m6[k] = doc_.get(fm.a[size_t(k)]);
-              inner.ctm = mul(matrix(m6), st.ctm);
+      if (op.size() <= 2) {
+        switch (op[0]) {
+          case 'T':
+            if (op.size() == 2) {
+              switch (op[1]) {
+                case 'j':
+                  if (nums(1) && ops[nops - 1].t == Obj::kStr) show(st, ops[nops - 1].s);
+                  break;
+                case 'J':
+                  if (nums(1)) {
+                    for (const auto& item : ops[nops - 1].a) {
+                      if (item.t == Obj::kStr) {
+                        show(st, item.s);
+                      } else if (item.t == Obj::kNum) {
+                        const double tx = -item.n / 1000 * st.size * st.th;
+                        st.tm.e += tx * st.tm.a;
+                        st.tm.f += tx * st.tm.b;
+                      }
+                    }
+                  }
+                  break;
+                case 'd':
+                  if (nums(2)) line(st, num(ops[nops - 2]), num(ops[nops - 1]));
+                  break;
+                case 'D':
+                  if (nums(2)) {
+                    st.tl = -num(ops[nops - 1]);
+                    line(st, num(ops[nops - 2]), num(ops[nops - 1]));
+                  }
+                  break;
+                case 'm':
+                  if (nums(6)) st.tm = st.tlm = matrix(&ops[nops - 6]);
+                  break;
+                case '*':
+                  line(st, 0, -st.tl);
+                  break;
+                case 'f':
+                  if (nums(2)) {
+                    const Obj& name = ops[nops - 2];
+                    if (name.t == Obj::kName) st.font = doc_.font(resources, name.s);
+                    st.size = num(ops[nops - 1]);
+                  }
+                  break;
+                case 'c':
+                  if (nums(1)) st.tc = num(ops[nops - 1]);
+                  break;
+                case 'w':
+                  if (nums(1)) st.tw = num(ops[nops - 1]);
+                  break;
+                case 'z':
+                  if (nums(1)) st.th = num(ops[nops - 1], 100) / 100;
+                  break;
+                case 'L':
+                  if (nums(1)) st.tl = num(ops[nops - 1]);
+                  break;
+                case 's':
+                  if (nums(1)) st.ts = num(ops[nops - 1]);
+                  break;
+                default: break;
+              }
             }
-            const Obj& own = doc_.at(x, "Resources");
-            interpret(data, own.dict() ? own : resources, inner, depth + 1);
-          }
-          active_.erase(&x);
+            break;
+          case 'q':
+            if (op.size() == 1 && saved.size() < 64) saved.push_back(st);
+            break;
+          case 'Q':
+            if (op.size() == 1 && !saved.empty()) {
+              const State back = saved.back();
+              saved.pop_back();
+              st.ctm = back.ctm;
+              st.font = back.font;
+              st.size = back.size;
+              st.tc = back.tc;
+              st.tw = back.tw;
+              st.th = back.th;
+              st.tl = back.tl;
+              st.ts = back.ts;
+            }
+            break;
+          case 'B':
+            if (op.size() == 2) {
+              if (op[1] == 'T') st.tm = st.tlm = M{};
+              else if (op[1] == 'I') inline_image(L);
+            }
+            break;
+          case 'c':
+            if (op.size() == 2 && op[1] == 'm' && nums(6)) st.ctm = mul(matrix(&ops[nops - 6]), st.ctm);
+            break;
+          case '\'':
+            if (op.size() == 1 && nums(1)) {
+              line(st, 0, -st.tl);
+              if (ops[nops - 1].t == Obj::kStr) show(st, ops[nops - 1].s);
+            }
+            break;
+          case '"':
+            if (op.size() == 1 && nums(3)) {
+              st.tw = num(ops[nops - 3]);
+              st.tc = num(ops[nops - 2]);
+              line(st, 0, -st.tl);
+              if (ops[nops - 1].t == Obj::kStr) show(st, ops[nops - 1].s);
+            }
+            break;
+          case 'D':
+            if (op.size() == 2 && op[1] == 'o' && nums(1) && ops[nops - 1].t == Obj::kName && b_->step()) {
+              const Obj& x = doc_.at(doc_.at(resources, "XObject"), ops[nops - 1].s);
+              const Obj& subtype = doc_.at(x, "Subtype");
+              if (subtype.s == "Image") {
+                const int w = int(whole(doc_.at(x, "Width"), 0, 0, 1000000));
+                const int h = int(whole(doc_.at(x, "Height"), 0, 0, 1000000));
+                if (int64_t(w) * h > int64_t(largest.w) * largest.h) largest = {&x, w, h};
+              } else if (subtype.s == "Form" && depth < 8 && active_.insert(&x).second) {
+                if (const std::string* form = doc_.form(x);
+                    form && b_->take(&b_->content, form->size(), Budget::kContent)) {
+                  const std::string& data = *form;
+                  State inner = st;
+                  const Obj& fm = doc_.at(x, "Matrix");
+                  if (fm.a.size() >= 6) {
+                    Obj m6[6];
+                    for (int k = 0; k < 6; ++k) m6[k] = doc_.get(fm.a[size_t(k)]);
+                    inner.ctm = mul(matrix(m6), st.ctm);
+                  }
+                  const Obj& own = doc_.at(x, "Resources");
+                  interpret(data, own.dict() ? own : resources, inner, depth + 1);
+                }
+                active_.erase(&x);
+              }
+            }
+            break;
+          default: break;
         }
       }
-      ops.clear();
+      nops = 0;
       allowance = kMaxTransient;
     }
   }
@@ -1812,13 +2010,9 @@ class PageReader {
 
 constexpr int kMaxSide = 2048;  // a page image's longest side once scaled down
 
-// An image of w x h pixels, pixel(x, y, rgb) giving each, as a 24-bit BMP scaled down by a whole factor (a box
-// average) to at most kMaxSide a side; the samples are read a band of rows at a time.
-template <class Pixel>
-std::shared_ptr<const interfaces::ImageInput> bmp(int w, int h, Pixel pixel) {
-  const int factor = std::max(1, (std::max(w, h) + kMaxSide - 1) / kMaxSide);
-  const int ow = std::max(1, w / factor), oh = std::max(1, h / factor);
+std::vector<uint8_t> init_bmp(int ow, int oh, size_t* stride_out) {
   const size_t stride = (size_t(ow) * 3 + 3) & ~size_t(3);
+  *stride_out = stride;
   std::vector<uint8_t> file(54 + stride * size_t(oh), 0);
   auto put32 = [&](size_t at, uint32_t v) {
     for (int k = 0; k < 4; ++k) file[at + size_t(k)] = uint8_t(v >> (8 * k));
@@ -1835,42 +2029,60 @@ std::shared_ptr<const interfaces::ImageInput> bmp(int w, int h, Pixel pixel) {
   put32(34, uint32_t(stride * size_t(oh)));
   put32(38, 2835);
   put32(42, 2835);
-  std::vector<uint32_t> sum(size_t(ow) * 3);
-  const uint32_t area = uint32_t(factor) * uint32_t(factor);
-  for (int y = 0; y < oh && factor == 1; ++y) {  // not scaled: each pixel as it is
-    uint8_t* row = file.data() + 54 + stride * size_t(oh - 1 - y);
-    for (int x = 0; x < ow; ++x) {
-      uint8_t rgb[3];
-      pixel(x, y, rgb);
-      row[x * 3] = rgb[2];
-      row[x * 3 + 1] = rgb[1];
-      row[x * 3 + 2] = rgb[0];
-    }
-  }
-  for (int y = 0; y < oh && factor > 1; ++y) {
-    std::fill(sum.begin(), sum.end(), 0u);
-    for (int dy = 0; dy < factor; ++dy) {
-      const int sy = y * factor + dy;
-      for (int ox = 0; ox < ow; ++ox) {
-        uint32_t* acc = sum.data() + size_t(ox) * 3;
-        const int x0 = ox * factor;
-        for (int dx = 0; dx < factor; ++dx) {
-          uint8_t rgb[3];
-          pixel(x0 + dx, sy, rgb);
-          acc[0] += rgb[0];
-          acc[1] += rgb[1];
-          acc[2] += rgb[2];
-        }
-      }
-    }
-    uint8_t* row = file.data() + 54 + stride * size_t(oh - 1 - y);  // BMP rows go bottom up, in BGR order
-    for (int x = 0; x < ow; ++x)
-      for (int c = 0; c < 3; ++c) row[x * 3 + c] = uint8_t(sum[size_t(x) * 3 + size_t(2 - c)] / area);
-  }
+  return file;
+}
+
+std::shared_ptr<const interfaces::ImageInput> finish_bmp(std::vector<uint8_t> file) {
   auto img = std::make_shared<interfaces::ImageInput>();
   std::string err;
   if (!vision::make_image_from_bytes(std::move(file), "image/bmp", "", img.get(), &err)) return nullptr;
   return img;
+}
+
+// An image of w x h pixels, pixel(x, y, rgb) giving each, as a 24-bit BMP scaled down by a whole factor (a box
+// average) to at most kMaxSide a side; the samples are read a band of rows at a time.
+template <class Pixel>
+std::shared_ptr<const interfaces::ImageInput> bmp(int w, int h, Pixel pixel) {
+  const int factor = std::max(1, (std::max(w, h) + kMaxSide - 1) / kMaxSide);
+  const int ow = std::max(1, w / factor), oh = std::max(1, h / factor);
+  size_t stride = 0;
+  std::vector<uint8_t> file = init_bmp(ow, oh, &stride);
+  if (factor == 1) {
+    for (int y = 0; y < oh; ++y) {  // not scaled: each pixel as it is
+      uint8_t* row = file.data() + 54 + stride * size_t(oh - 1 - y);
+      for (int x = 0; x < ow; ++x) {
+        uint8_t rgb[3];
+        pixel(x, y, rgb);
+        row[x * 3] = rgb[2];
+        row[x * 3 + 1] = rgb[1];
+        row[x * 3 + 2] = rgb[0];
+      }
+    }
+  } else {
+    std::vector<uint32_t> sum(size_t(ow) * 3);
+    const uint32_t area = uint32_t(factor) * uint32_t(factor);
+    for (int y = 0; y < oh; ++y) {
+      std::fill(sum.begin(), sum.end(), 0u);
+      for (int dy = 0; dy < factor; ++dy) {
+        const int sy = y * factor + dy;
+        for (int ox = 0; ox < ow; ++ox) {
+          uint32_t* acc = sum.data() + size_t(ox) * 3;
+          const int x0 = ox * factor;
+          for (int dx = 0; dx < factor; ++dx) {
+            uint8_t rgb[3];
+            pixel(x0 + dx, sy, rgb);
+            acc[0] += rgb[0];
+            acc[1] += rgb[1];
+            acc[2] += rgb[2];
+          }
+        }
+      }
+      uint8_t* row = file.data() + 54 + stride * size_t(oh - 1 - y);  // BMP rows go bottom up, in BGR order
+      for (int x = 0; x < ow; ++x)
+        for (int c = 0; c < 3; ++c) row[x * 3 + c] = uint8_t(sum[size_t(x) * 3 + size_t(2 - c)] / area);
+    }
+  }
+  return finish_bmp(std::move(file));
 }
 
 // The image an image XObject draws, or null (*why) where it is in a codec or color space not read here.
@@ -1956,6 +2168,47 @@ std::shared_ptr<const interfaces::ImageInput> page_image(Doc& doc, const Obj& x,
   uint8_t level[256];  // a sample's 8-bit value, inverted where the image says so
   for (uint32_t v = 0; v <= top; ++v) level[v] = uint8_t(invert ? 255 - v * 255 / top : v * 255 / top);
   if (!doc.budget()->step(1 + uint64_t(w) * uint64_t(h) / 64)) return *why = "too complex", nullptr;
+  // Direct row path for unscaled 8-bit non-indexed rasters (avoids per-pixel switches/LUTs on multi-MP scans).
+  if (!base_comps && bpc == 8 && w <= kMaxSide && h <= kMaxSide) {
+    size_t stride = 0;
+    std::vector<uint8_t> file = init_bmp(w, h, &stride);
+    for (int y = 0; y < h; ++y) {
+      const uint8_t* s = src + size_t(y) * row;
+      uint8_t* d = file.data() + 54 + stride * size_t(h - 1 - y);
+      if (comps == 3) {
+        if (!invert) {
+          for (int px = 0; px < w; ++px, s += 3, d += 3) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+          }
+        } else {
+          for (int px = 0; px < w; ++px, s += 3, d += 3) {
+            d[0] = uint8_t(255 - s[2]);
+            d[1] = uint8_t(255 - s[1]);
+            d[2] = uint8_t(255 - s[0]);
+          }
+        }
+      } else if (comps == 1) {
+        if (!invert) {
+          for (int px = 0; px < w; ++px, d += 3) d[0] = d[1] = d[2] = s[px];
+        } else {
+          for (int px = 0; px < w; ++px, d += 3) d[0] = d[1] = d[2] = uint8_t(255 - s[px]);
+        }
+      } else {  // comps == 4 (CMYK)
+        for (int px = 0; px < w; ++px, s += 4, d += 3) {
+          const int k = invert ? 255 - s[3] : s[3];
+          const int c0 = invert ? 255 - s[0] : s[0];
+          const int c1 = invert ? 255 - s[1] : s[1];
+          const int c2 = invert ? 255 - s[2] : s[2];
+          d[0] = uint8_t(255 - std::min(255, c2 + k));
+          d[1] = uint8_t(255 - std::min(255, c1 + k));
+          d[2] = uint8_t(255 - std::min(255, c0 + k));
+        }
+      }
+    }
+    return finish_bmp(std::move(file));
+  }
   return bmp(w, h, [&](int px, int y, uint8_t* o) {
       uint8_t c[4] = {};
       if (base_comps) {
@@ -1994,7 +2247,7 @@ bool read_pdf(const uint8_t* data, size_t n, std::string_view pages, const PdfOp
               std::string* err) {
   static constexpr char kMagic[] = "%PDF-";
   const size_t head = std::min<size_t>(n, 1024);
-  const uint8_t* magic = std::search(data, data + head, kMagic, kMagic + 5);
+  const uint8_t* magic = pdf::find_bytes(data, data + head, kMagic, 5);
   if (magic == data + head) return *err = "is not a PDF file (no %PDF- header)", false;
   // Offsets count from the header: bytes before it (a mail gateway's, say) are not the file's.
   const size_t skip = size_t(magic - data);
