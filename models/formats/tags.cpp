@@ -3,6 +3,8 @@
 
 #include <algorithm>
 
+#include "models/formats/parse_util.h"
+
 namespace flyx::models::formats {
 namespace {
 
@@ -10,13 +12,6 @@ constexpr std::string_view kThinkEnd = "</think>";
 constexpr std::string_view kThinkStart = "<think>";
 constexpr std::string_view kCallStart = "<tool_call>";
 constexpr std::string_view kCallEnd = "</tool_call>";
-
-// Length of the longest tail of s that is a proper prefix of tag.
-size_t partial_tail(std::string_view s, std::string_view tag) {
-  for (size_t l = std::min(s.size(), tag.size() - 1); l > 0; --l)
-    if (s.substr(s.size() - l) == tag.substr(0, l)) return l;
-  return 0;
-}
 
 }  // namespace
 
