@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -12,6 +13,12 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLYX_CHAT_SSE2 1
+#else
+#define FLYX_CHAT_SSE2 0
+#endif
 
 #include "core/modelfile/modelfile.h"
 #include "core/tokenizer/utf8.h"
@@ -984,5 +991,110 @@ std::unique_ptr<OutputParser> ChatTemplate::parser(const RenderedChat& r, const 
   if (!impl_) return nullptr;
   return impl_->chat->parser(r.in_reasoning, tools);
 }
+
+namespace interfaces {
+
+namespace {
+
+constexpr char kJsonHex[] = "0123456789abcdef";
+
+inline bool json_needs_special(uint8_t c) noexcept {
+  return static_cast<int8_t>(c) < 0x20 || c == '"' || c == '\\';
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void append_json_string_slow(std::string* out, const char* data, size_t n) {
+  const size_t orig = out->size();
+  const auto* p = reinterpret_cast<const uint8_t*>(data);
+  out->reserve(orig + n + 2);
+  out->push_back('"');
+#if FLYX_CHAT_SSE2
+  const __m128i v_sp = _mm_set1_epi8(0x20);
+  const __m128i v_quote = _mm_set1_epi8('"');
+  const __m128i v_slash = _mm_set1_epi8('\\');
+#endif
+  size_t i = 0;
+  size_t run = 0;
+  while (i < n) {
+#if FLYX_CHAT_SSE2
+    while (i + 16 <= n) {
+      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+      // Signed int8: 0x00..0x1F (0..31) and 0x80..0xFF (-128..-1) are all strictly < 0x20 (32).
+      const __m128i m =
+          _mm_or_si128(_mm_cmpgt_epi8(v_sp, v), _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_slash)));
+      const int mask = _mm_movemask_epi8(m);
+      if (mask != 0) {
+        i += size_t(std::countr_zero(unsigned(mask)));
+        goto handle_special;
+      }
+      i += 16;
+    }
+#endif
+    while (i < n && !json_needs_special(p[i])) ++i;
+#if FLYX_CHAT_SSE2
+  handle_special:
+#endif
+    if (i >= n) break;
+    const uint8_t c = p[i];
+    if (c < 0x80) {
+      if (i > run) out->append(data + run, i - run);
+      switch (c) {
+        case '"': out->append("\\\"", 2); break;
+        case '\\': out->append("\\\\", 2); break;
+        case '\b': out->append("\\b", 2); break;
+        case '\f': out->append("\\f", 2); break;
+        case '\n': out->append("\\n", 2); break;
+        case '\r': out->append("\\r", 2); break;
+        case '\t': out->append("\\t", 2); break;
+        default: {
+          const char esc[6] = {'\\', 'u', '0', '0', kJsonHex[c >> 4], kJsonHex[c & 0x0f]};
+          out->append(esc, 6);
+          break;
+        }
+      }
+      run = ++i;
+    } else {
+      // Valid UTF-8 runs copy verbatim without splitting `run`.
+      while (i < n && p[i] >= 0x80) {
+        const size_t len = decode_utf8_char(p + i, n - i);
+        if (!len) {
+          out->resize(orig);
+          out->append(ojson(std::string(data, n)).dump(-1, ' ', false, ojson::error_handler_t::replace));
+          return;
+        }
+        i += len;
+      }
+    }
+  }
+  if (n > run) out->append(data + run, n - run);
+  out->push_back('"');
+}
+
+}  // namespace
+
+void append_json_string(std::string* out, std::string_view s) {
+  const size_t n = s.size();
+  const char* data = s.data();
+  if (n < 16) {
+    const auto* p = reinterpret_cast<const uint8_t*>(data);
+    size_t i = 0;
+    while (i < n && !json_needs_special(p[i])) ++i;
+    if (i == n) {
+      char buf[18];
+      buf[0] = '"';
+      if (n) std::memcpy(buf + 1, data, n);
+      buf[n + 1] = '"';
+      out->append(buf, n + 2);
+      return;
+    }
+  }
+  append_json_string_slow(out, data, n);
+}
+
+}  // namespace interfaces
 
 }  // namespace flyx

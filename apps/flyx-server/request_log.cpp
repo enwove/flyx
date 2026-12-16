@@ -5,11 +5,18 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <optional>
 #include <string_view>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLYX_REQLOG_SSE2 1
+#else
+#define FLYX_REQLOG_SSE2 0
+#endif
 
 #include "apps/flyx-server/server.h"
 #include "core/os/os.h"
@@ -65,10 +72,34 @@ size_t decimal_digits(size_t n) {
   return d;
 }
 
+// Skip a run of unescaped printable ASCII bytes in [i, limit) directly; returns bytes skipped.
+inline size_t skip_plain_json_ascii(const uint8_t* p, size_t i, size_t limit) noexcept {
+  const size_t start = i;
+#if FLYX_REQLOG_SSE2
+  const __m128i v_sp = _mm_set1_epi8(0x20);
+  const __m128i v_quote = _mm_set1_epi8('"');
+  const __m128i v_slash = _mm_set1_epi8('\\');
+  while (i + 16 <= limit) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+    const __m128i m =
+        _mm_or_si128(_mm_cmpgt_epi8(v_sp, v), _mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_slash)));
+    const int mask = _mm_movemask_epi8(m);
+    if (mask != 0) return (i - start) + size_t(std::countr_zero(unsigned(mask)));
+    i += 16;
+  }
+#endif
+  while (i < limit) {
+    const uint8_t c = p[i];
+    if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') break;
+    ++i;
+  }
+  return i - start;
+}
+
 // Validate one UTF-8 character starting at s[i], adding its compact JSON escaped length
 // (matching nlohmann::json::dump(-1, ' ', false, replace)) to *acc and advancing *i.  Returns false on invalid UTF-8.
-bool step_json_utf8(std::string_view s, size_t* i, size_t* acc) {
-  const unsigned char c = static_cast<unsigned char>(s[*i]);
+bool step_json_utf8(const uint8_t* p, size_t limit, size_t* i, size_t* acc) {
+  const uint8_t c = p[*i];
   if (c < 0x80) {
     if (c == '"' || c == '\\' || c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') *acc += 2;
     else if (c < 0x20) *acc += 6;
@@ -76,7 +107,7 @@ bool step_json_utf8(std::string_view s, size_t* i, size_t* acc) {
     ++(*i);
     return true;
   }
-  const size_t len = utf8_char_bytes(s.substr(*i));
+  const size_t len = decode_utf8_char(p + *i, limit - *i);
   if (!len) return false;
   *i += len;
   *acc += len;
@@ -85,9 +116,14 @@ bool step_json_utf8(std::string_view s, size_t* i, size_t* acc) {
 
 // Exact compact JSON length (including quotes) of an unclipped object key.
 size_t escaped_key_bytes(const std::string& key) {
+  const auto* p = reinterpret_cast<const uint8_t*>(key.data());
+  const size_t n = key.size();
   size_t i = 0, acc = 0;
-  while (i < key.size()) {
-    if (!step_json_utf8(key, &i, &acc)) return dump_json(ojson(key)).size();
+  while (i < n) {
+    const size_t run = skip_plain_json_ascii(p, i, n);
+    i += run;
+    acc += run;
+    if (i < n && !step_json_utf8(p, n, &i, &acc)) return dump_json(ojson(key)).size();
   }
   return 2 + acc;
 }
@@ -99,16 +135,23 @@ void escaped_clipped_bytes(const std::string& s, std::array<size_t, 4>& out) {
   std::array<size_t, 4> esc{};
   int next_k = 3;
   while (next_k >= 0 && ends[size_t(next_k)] == 0) esc[size_t(next_k--)] = 0;
+  const auto* p = reinterpret_cast<const uint8_t*>(s.data());
   size_t i = 0, acc = 0;
   bool ok = true;
   while (i < ends[0]) {
-    if (!step_json_utf8({s.data(), ends[0]}, &i, &acc)) {
-      ok = false;
-      break;
-    }
-    if (next_k >= 0 && i > ends[size_t(next_k)]) {
-      ok = false;
-      break;
+    const size_t seg_end = next_k >= 0 ? ends[size_t(next_k)] : ends[0];
+    const size_t run = skip_plain_json_ascii(p, i, seg_end);
+    i += run;
+    acc += run;
+    if (i < seg_end) {
+      if (!step_json_utf8(p, ends[0], &i, &acc)) {
+        ok = false;
+        break;
+      }
+      if (next_k >= 0 && i > ends[size_t(next_k)]) {
+        ok = false;
+        break;
+      }
     }
     while (next_k >= 0 && i == ends[size_t(next_k)]) esc[size_t(next_k--)] = acc;
   }

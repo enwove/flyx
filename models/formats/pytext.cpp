@@ -28,81 +28,6 @@ size_t space_len(std::string_view s, size_t i) {
 
 bool is_cont(unsigned char c) { return (c & 0xC0) == 0x80; }
 
-// Valid UTF-8 sequence length starting at s[i] (RFC 3629), or 0 on invalid byte.
-size_t valid_utf8_len(const unsigned char* p, size_t n, size_t i) {
-  const unsigned char b0 = p[i];
-  if (b0 < 0x80) return 1;
-  if (b0 >= 0xC2 && b0 <= 0xDF) {
-    return (i + 1 < n && is_cont(p[i + 1])) ? 2 : 0;
-  }
-  if (b0 >= 0xE0 && b0 <= 0xEF) {
-    if (i + 2 >= n || !is_cont(p[i + 1]) || !is_cont(p[i + 2])) return 0;
-    const unsigned char b1 = p[i + 1];
-    if (b0 == 0xE0 && b1 < 0xA0) return 0;
-    if (b0 == 0xED && b1 >= 0xA0) return 0;
-    return 3;
-  }
-  if (b0 >= 0xF0 && b0 <= 0xF4) {
-    if (i + 3 >= n || !is_cont(p[i + 1]) || !is_cont(p[i + 2]) || !is_cont(p[i + 3])) return 0;
-    const unsigned char b1 = p[i + 1];
-    if (b0 == 0xF0 && b1 < 0x90) return 0;
-    if (b0 == 0xF4 && b1 >= 0x90) return 0;
-    return 4;
-  }
-  return 0;
-}
-
-// Appends `s` as a JSON string literal byte-identical to ojson(s).dump(-1, ' ', false, replace).
-void append_json_string(const std::string& s, std::string* out) {
-  static constexpr char kHex[] = "0123456789abcdef";
-  const size_t orig = out->size();
-  const auto* p = reinterpret_cast<const unsigned char*>(s.data());
-  const size_t n = s.size();
-  out->push_back('"');
-  size_t i = 0;
-  while (i < n) {
-    const size_t start = i;
-    while (i < n) {
-      const unsigned char c = p[i];
-      if (c < 0x20 || c >= 0x80 || c == '"' || c == '\\') break;
-      ++i;
-    }
-    if (i > start) out->append(s.data() + start, i - start);
-    if (i >= n) break;
-    const unsigned char c = p[i];
-    if (c < 0x80) {
-      switch (c) {
-        case '"': out->append("\\\"", 2); break;
-        case '\\': out->append("\\\\", 2); break;
-        case '\b': out->append("\\b", 2); break;
-        case '\f': out->append("\\f", 2); break;
-        case '\n': out->append("\\n", 2); break;
-        case '\r': out->append("\\r", 2); break;
-        case '\t': out->append("\\t", 2); break;
-        default: {
-          const char esc[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 0x0f]};
-          out->append(esc, 6);
-          break;
-        }
-      }
-      ++i;
-    } else {
-      const size_t mb_start = i;
-      while (i < n && p[i] >= 0x80) {
-        const size_t len = valid_utf8_len(p, n, i);
-        if (!len) {
-          out->resize(orig);
-          *out += ojson(s).dump(-1, ' ', false, ojson::error_handler_t::replace);
-          return;
-        }
-        i += len;
-      }
-      out->append(s.data() + mb_start, i - mb_start);
-    }
-  }
-  out->push_back('"');
-}
-
 void dump(const ojson& j, std::string* out) {
   switch (j.type()) {
     case ojson::value_t::object: {
@@ -115,7 +40,7 @@ void dump(const ojson& j, std::string* out) {
       for (auto it = j.begin(); it != j.end(); ++it) {
         if (!first) out->append(", ", 2);
         first = false;
-        append_json_string(it.key(), out);
+        interfaces::append_json_string(out, it.key());
         out->append(": ", 2);
         dump(it.value(), out);
       }
@@ -138,7 +63,7 @@ void dump(const ojson& j, std::string* out) {
       return;
     }
     case ojson::value_t::string:
-      append_json_string(j.get_ref<const std::string&>(), out);
+      interfaces::append_json_string(out, j.get_ref<const std::string&>());
       return;
     case ojson::value_t::null:
       out->append("null", 4);

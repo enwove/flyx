@@ -1,7 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/document/xml.h"
 
+#include <bit>
 #include <cstdint>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLYX_XML_SSE2 1
+#else
+#define FLYX_XML_SSE2 0
+#endif
 
 #include "core/document/text.h"
 
@@ -153,18 +160,39 @@ XmlReader::Event XmlReader::next() {
     }
     // A tag: '>' outside quoted attribute values ends it.
     size_t j = i_ + 1;
-    char quote = 0;
-    for (; j < s_.size(); ++j) {
-      const char c = s_[j];
-      if (quote) {
-        if (c == quote) quote = 0;
-      } else if (c == '"' || c == '\'') {
-        quote = c;
-      } else if (c == '>') {
-        break;
+    const char* const p = s_.data();
+    const size_t n = s_.size();
+#if FLYX_XML_SSE2
+    const __m128i v_gt = _mm_set1_epi8('>');
+    const __m128i v_dq = _mm_set1_epi8('"');
+    const __m128i v_sq = _mm_set1_epi8('\'');
+#endif
+    while (j < n) {
+#if FLYX_XML_SSE2
+      while (j + 16 <= n) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + j));
+        const __m128i m =
+            _mm_or_si128(_mm_cmpeq_epi8(v, v_gt), _mm_or_si128(_mm_cmpeq_epi8(v, v_dq), _mm_cmpeq_epi8(v, v_sq)));
+        const int mask = _mm_movemask_epi8(m);
+        if (mask != 0) {
+          j += size_t(std::countr_zero(unsigned(mask)));
+          goto tag_delim;
+        }
+        j += 16;
       }
+#endif
+      while (j < n && p[j] != '>' && p[j] != '"' && p[j] != '\'') ++j;
+      if (j >= n) break;
+#if FLYX_XML_SSE2
+    tag_delim:
+#endif
+      const char c = p[j];
+      if (c == '>') break;
+      const size_t close = s_.find(c, j + 1);
+      if (close == std::string_view::npos) return kError;
+      j = close + 1;
     }
-    if (j >= s_.size()) return kError;
+    if (j >= n) return kError;
     std::string_view tag = s_.substr(i_ + 1, j - i_ - 1);
     i_ = j + 1;
     const bool closing = !tag.empty() && tag.front() == '/';

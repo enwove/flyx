@@ -33,6 +33,10 @@ inline ojson parse_json(std::string_view s) {
   return json_depth_within(s) ? ojson::parse(s, nullptr, false) : ojson(ojson::value_t::discarded);
 }
 
+// Appends `s` as a compact JSON string literal (including quotes), byte-identical to
+// ojson(std::string(s)).dump(-1, ' ', false, ojson::error_handler_t::replace).
+void append_json_string(std::string* out, std::string_view s);
+
 // Bytes [begin, end) of a text.
 struct TextSpan {
   size_t begin = 0, end = 0;
