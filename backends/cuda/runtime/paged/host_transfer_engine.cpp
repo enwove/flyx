@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
@@ -32,6 +33,13 @@ HostTransferEngine::~HostTransferEngine() {
   release_wc_ring();
 }
 
+void HostTransferEngine::release_transient_buffers() noexcept {
+  release_transient_bounces();
+  release_wc_ring();
+  release_d2h_ring();
+  release_wb_bounce();
+}
+
 void HostTransferEngine::wc_store_fence() noexcept {
 #if FLYX_HAS_X86_SFENCE
   _mm_sfence();
@@ -42,11 +50,15 @@ void HostTransferEngine::wc_store_fence() noexcept {
 
 void HostTransferEngine::account_pinned(int64_t delta) noexcept {
   if (delta == 0) return;
+  // Buffers are allocated and freed from several threads (a lease on any, the D2H ring's worker, the executor).
   if (delta > 0) {
-    accounted_pinned_bytes_ += size_t(delta);
+    accounted_pinned_bytes_.fetch_add(size_t(delta), std::memory_order_relaxed);
   } else {
     const size_t sub = size_t(-delta);
-    accounted_pinned_bytes_ = accounted_pinned_bytes_ >= sub ? (accounted_pinned_bytes_ - sub) : 0;
+    size_t cur = accounted_pinned_bytes_.load(std::memory_order_relaxed);
+    while (!accounted_pinned_bytes_.compare_exchange_weak(cur, cur >= sub ? cur - sub : 0,
+                                                          std::memory_order_relaxed)) {
+    }
   }
   if (on_pinned_bytes_) {
     try {
@@ -54,6 +66,49 @@ void HostTransferEngine::account_pinned(int64_t delta) noexcept {
     } catch (...) {
     }
   }
+}
+
+void HostTransferEngine::set_transient_pin_limit(size_t bytes) noexcept {
+  transient_budget_.set_limit(bytes);
+  // Under a new limit, ask the driver again for the ring slots it refused before.
+  wc_alloc_refused_.store(false, std::memory_order_relaxed);
+}
+
+uint8_t* HostTransferEngine::alloc_pinned(size_t bytes, bool write_combined, PinUse use, StagingFallback* why) {
+  if (bytes == 0) return nullptr;
+  const bool budgeted = use != PinUse::planned;
+  if (budgeted && !transient_budget_.try_reserve(bytes)) {
+    if (why) *why = StagingFallback::pin_limit;
+    return nullptr;
+  }
+  uint8_t* ptr = nullptr;
+  const unsigned int flags = write_combined ? wc_alloc_flags() : cudaHostAllocDefault;
+  cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, flags);
+  if (err == cudaErrorMemoryAllocation && flags != cudaHostAllocDefault) {
+    (void)cudaGetLastError();
+    ptr = nullptr;
+    err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, cudaHostAllocDefault);
+  }
+  if (err != cudaSuccess) {
+    (void)cudaGetLastError();
+    if (budgeted) transient_budget_.release(bytes);
+    if (err == cudaErrorMemoryAllocation) staging_counter_.pin_alloc_failure();
+    // A planned buffer's caller has no fallback: it surfaces every error as before.
+    if (err == cudaErrorMemoryAllocation && use != PinUse::planned) {
+      if (why) *why = StagingFallback::pin_alloc_failed;
+      return nullptr;
+    }
+    CK(err);
+  }
+  account_pinned(int64_t(bytes));
+  return ptr;
+}
+
+void HostTransferEngine::free_pinned(uint8_t* ptr, size_t bytes, PinUse use) noexcept {
+  if (!ptr) return;
+  (void)cudaFreeHost(ptr);
+  if (bytes > 0) account_pinned(-int64_t(bytes));
+  if (use != PinUse::planned) transient_budget_.release(bytes);
 }
 
 void HostTransferEngine::run_stripe_copy(uint8_t* dst, const uint8_t* src, size_t bytes, size_t stripe,
@@ -279,63 +334,53 @@ uint8_t* HostTransferEngine::allocate_pass_stage_ring(size_t bytes, double* out_
   if (out_alloc_ms) *out_alloc_ms = 0.0;
   if (bytes == 0) return nullptr;
   if (pass_stage_buf_ && pass_stage_bytes_ == bytes) return pass_stage_buf_;
+  // The caller (StepExecutor) has retired every DMA and host copy that used the old ring.
   release_pass_stage_ring();
   const auto t0 = std::chrono::steady_clock::now();
-  uint8_t* ptr = nullptr;
-  const unsigned int flags = wc_alloc_flags();
-  cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, flags);
-  if (err == cudaErrorMemoryAllocation && flags != cudaHostAllocDefault) {
-    (void)cudaGetLastError();
-    ptr = nullptr;
-    err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, cudaHostAllocDefault);
-  }
-  if (err != cudaSuccess) CK(err);
+  uint8_t* ptr = alloc_pinned(bytes, /*write_combined=*/true, PinUse::planned);
   if (out_alloc_ms) {
     *out_alloc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   }
   pass_stage_buf_ = ptr;
   pass_stage_bytes_ = bytes;
-  account_pinned(int64_t(bytes));
   return pass_stage_buf_;
 }
 
 void HostTransferEngine::release_pass_stage_ring() noexcept {
   if (!pass_stage_buf_) return;
-  (void)cudaFreeHost(pass_stage_buf_);
+  free_pinned(pass_stage_buf_, pass_stage_bytes_, PinUse::planned);
   pass_stage_buf_ = nullptr;
-  const size_t freed = pass_stage_bytes_;
   pass_stage_bytes_ = 0;
-  if (freed > 0) account_pinned(-int64_t(freed));
 }
 
-void HostTransferEngine::ensure_wc_ring_locked() {
-  for (int s = 0; s < kWcRingSlots; ++s) {
-    if (!wc_buf_[s]) {
-      cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&wc_buf_[s]), kWcRingChunkBytes, wc_alloc_flags());
-      if (err == cudaErrorMemoryAllocation && wc_alloc_flags() != cudaHostAllocDefault) {
-        (void)cudaGetLastError();
-        err = cudaHostAlloc(reinterpret_cast<void**>(&wc_buf_[s]), kWcRingChunkBytes, cudaHostAllocDefault);
+int HostTransferEngine::ensure_wc_ring_locked(StagingFallback* why) {
+  int n = wc_slots_.load(std::memory_order_relaxed);
+  if (n < kWcRingSlots && !wc_alloc_refused_.load(std::memory_order_relaxed)) {
+    for (int s = n; s < kWcRingSlots; ++s) {
+      if (!wc_done_[s]) CK(cudaEventCreateWithFlags(&wc_done_[s], cudaEventDisableTiming));
+      StagingFallback r = StagingFallback::pin_limit;
+      uint8_t* buf = alloc_pinned(kWcRingChunkBytes, /*write_combined=*/true, PinUse::transient, &r);
+      if (!buf) {
+        if (r == StagingFallback::pin_alloc_failed) wc_alloc_refused_.store(true, std::memory_order_relaxed);
+        if (why) *why = r;
+        break;
       }
-      if (err != cudaSuccess) {
-        (void)cudaGetLastError();
-        if (err == cudaErrorMemoryAllocation) {
-          throw OutOfHostMemory("HostTransferEngine::ensure_wc_ring: cudaHostAlloc(" +
-                                std::to_string(kWcRingChunkBytes) + "): out of memory");
-        }
-        CK(err);
-      }
+      wc_buf_[s] = buf;
+      wc_pending_[s] = false;
       wc_ring_alloc_bytes_ += kWcRingChunkBytes;
-      account_pinned(int64_t(kWcRingChunkBytes));
+      n = s + 1;
+      wc_slots_.store(n, std::memory_order_relaxed);
     }
-    if (!wc_done_[s]) {
-      CK(cudaEventCreateWithFlags(&wc_done_[s], cudaEventDisableTiming));
-    }
+  } else if (n == 0 && why) {
+    *why = StagingFallback::pin_alloc_failed;
   }
+  return n;
 }
 
 void HostTransferEngine::ensure_wc_ring() {
+  // Best effort (a warm-up): a ring the budget or the driver keeps short serves with the slots it has.
   std::lock_guard<std::mutex> lk(wc_ring_mu_);
-  ensure_wc_ring_locked();
+  (void)ensure_wc_ring_locked();
 }
 
 void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes,
@@ -345,9 +390,14 @@ void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host
   if (!dev_dst || !host_src) {
     throw std::logic_error("HostTransferEngine::copy_pageable_h2d: null device or host pointer");
   }
-  std::lock_guard<std::mutex> lk(wc_ring_mu_);
-  ensure_wc_ring_locked();
-  copy_pageable_h2d_locked(dev_dst, host_src, bytes, stream, parallel, before_chunk, max_stripes);
+  std::unique_lock<std::mutex> lk(wc_ring_mu_);
+  const int n_slots = ensure_wc_ring_locked();
+  if (n_slots > 0) {
+    copy_pageable_h2d_locked(dev_dst, host_src, bytes, stream, parallel, before_chunk, max_stripes, n_slots);
+    return;
+  }
+  lk.unlock();  // no ring state to guard: let other copies try the ring meanwhile
+  copy_pageable_h2d_fallback(dev_dst, host_src, bytes, stream, before_chunk);
 }
 
 bool HostTransferEngine::try_copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes,
@@ -357,25 +407,61 @@ bool HostTransferEngine::try_copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* 
     throw std::logic_error("HostTransferEngine::try_copy_pageable_h2d: null device or host pointer");
   }
   std::unique_lock<std::mutex> lk(wc_ring_mu_, std::try_to_lock);
-  if (!lk.owns_lock()) return false;
-  try {
-    ensure_wc_ring_locked();
-  } catch (const OutOfHostMemory&) {
-    return false;  // slots already allocated stay accounted and serve the next copy
+  if (!lk.owns_lock()) {
+    record_ring_redirect(bytes);
+    return false;
   }
-  copy_pageable_h2d_locked(dev_dst, host_src, bytes, stream, /*parallel=*/true, {}, 0);
+  const int n_slots = ensure_wc_ring_locked();
+  if (n_slots == 0) {
+    record_ring_redirect(bytes);
+    return false;  // slots the budget admits later serve the next copy
+  }
+  copy_pageable_h2d_locked(dev_dst, host_src, bytes, stream, /*parallel=*/true, {}, 0, n_slots);
   return true;
+}
+
+void HostTransferEngine::copy_pageable_h2d_fallback(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes,
+                                                    cudaStream_t stream, const std::function<bool()>& before_chunk) {
+  record_ring_redirect(bytes);
+  const StagingLease lease = lease_staging(bytes);
+  const HostMemcpyFn stripe_copy = [this](uint8_t* d, const uint8_t* s, size_t n) {
+    parallel_memcpy(d, s, n, /*dst_write_combined=*/false);
+  };
+  // Chunked so before_chunk (tail preload's cancel / yield) is asked as often as with the ring.
+  const size_t chunk_cap = lease ? std::max(lease.bytes(), kWcRingChunkBytes) : kWcRingChunkBytes;
+  for (size_t off = 0; off < bytes;) {
+    if (before_chunk && !before_chunk()) return;
+    const size_t n = std::min(bytes - off, chunk_cap);
+    if (lease) {
+      // Finished at return: the lease's halves are reused only after their DMA completed.
+      (void)host_copy::copy_staged<cudaMemcpyHostToDevice>(dev_dst + off, host_src + off, n, stream, lease.data(),
+                                                           lease.bytes(), stripe_copy);
+    } else {
+      // The driver's pageable path: the source is consumed when the call returns, as with the ring.
+      CK(cudaMemcpyAsync(dev_dst + off, host_src + off, n, cudaMemcpyHostToDevice, stream));
+      record_unstaged(lease.fallback_reason(), n);
+    }
+    off += n;
+  }
 }
 
 void HostTransferEngine::copy_pageable_h2d_locked(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes,
                                                   cudaStream_t stream, bool parallel,
-                                                  const std::function<bool()>& before_chunk, size_t max_stripes) {
+                                                  const std::function<bool()>& before_chunk, size_t max_stripes,
+                                                  int n_slots) {
   size_t off = 0;
   while (off < bytes) {
     if (before_chunk && !before_chunk()) return;
-    const int slot = wc_next_slot_;
+    const int slot = wc_next_slot_ % n_slots;
     if (wc_pending_[slot]) {
-      CK(cudaEventSynchronize(wc_done_[slot]));
+      // A slot is overwritten only after the DMA that read it, whichever stream queued it, has completed.
+      const cudaError_t q = cudaEventQuery(wc_done_[slot]);
+      if (q == cudaErrorNotReady) {
+        staging_counter_.ring_slot_wait();
+        CK(cudaEventSynchronize(wc_done_[slot]));
+      } else {
+        CK(q);
+      }
       wc_pending_[slot] = false;
     }
     const size_t chunk = std::min(bytes - off, kWcRingChunkBytes);
@@ -383,7 +469,7 @@ void HostTransferEngine::copy_pageable_h2d_locked(uint8_t* dev_dst, const uint8_
       // DDR5 contention backoff (Design C): when other ring slots have active H2D DMA in flight, 1-thread WC copy
       // saturates pipelined DDR5 without colliding with the PCIe root complex (4-thread contention drops GPU DMA).
       bool dma_inflight = false;
-      for (int s = 0; s < kWcRingSlots; ++s) {
+      for (int s = 0; s < n_slots; ++s) {
         if (wc_pending_[s]) {
           dma_inflight = true;
           break;
@@ -404,7 +490,7 @@ void HostTransferEngine::copy_pageable_h2d_locked(uint8_t* dev_dst, const uint8_
       throw;
     }
     wc_pending_[slot] = true;
-    wc_next_slot_ = (slot + 1) % kWcRingSlots;
+    wc_next_slot_ = (slot + 1) % n_slots;
     off += chunk;
   }
 }
@@ -421,26 +507,26 @@ void HostTransferEngine::release_wc_ring() noexcept {
   std::lock_guard<std::mutex> lk(wc_ring_mu_);
   for (int s = 0; s < kWcRingSlots; ++s) {
     if (wc_done_[s]) {
+      // Never free a slot a queued DMA still reads.
       if (wc_pending_[s]) (void)cudaEventSynchronize(wc_done_[s]);
       (void)cudaEventDestroy(wc_done_[s]);
       wc_done_[s] = nullptr;
     }
     if (wc_buf_[s]) {
-      (void)cudaFreeHost(wc_buf_[s]);
+      free_pinned(wc_buf_[s], kWcRingChunkBytes, PinUse::transient);
       wc_buf_[s] = nullptr;
     }
     wc_pending_[s] = false;
   }
   wc_next_slot_ = 0;
-  if (wc_ring_alloc_bytes_ > 0) {
-    const size_t freed = wc_ring_alloc_bytes_;
-    wc_ring_alloc_bytes_ = 0;
-    account_pinned(-int64_t(freed));
-  }
+  wc_ring_alloc_bytes_ = 0;
+  wc_slots_.store(0, std::memory_order_relaxed);
+  wc_alloc_refused_.store(false, std::memory_order_relaxed);
 }
 
 uint8_t* HostTransferEngine::ensure_wb_bounce_slot(size_t slot, size_t need_bytes) {
   if (need_bytes == 0) return nullptr;
+  std::lock_guard<std::mutex> lk(wb_bounce_mu_);
   if (slot >= wb_bounce_slots_.size()) {
     wb_bounce_slots_.resize(slot + 1, nullptr);
     wb_bounce_slot_cap_.resize(slot + 1, 0);
@@ -448,75 +534,100 @@ uint8_t* HostTransferEngine::ensure_wb_bounce_slot(size_t slot, size_t need_byte
   const size_t aligned = (need_bytes + 4095u) & ~size_t(4095u);
   if (wb_bounce_slots_[slot] && wb_bounce_slot_cap_[slot] >= aligned) return wb_bounce_slots_[slot];
   if (wb_bounce_slots_[slot]) {
-    const size_t old_cap = wb_bounce_slot_cap_[slot];
-    (void)cudaFreeHost(wb_bounce_slots_[slot]);
+    // Free first so a grow never holds both blocks pinned (the caller retired this slot's write-back).
+    free_pinned(wb_bounce_slots_[slot], wb_bounce_slot_cap_[slot], PinUse::transient);
     wb_bounce_slots_[slot] = nullptr;
     wb_bounce_slot_cap_[slot] = 0;
-    if (old_cap > 0) account_pinned(-int64_t(old_cap));
   }
-  uint8_t* ptr = nullptr;
   // Write-back bounce is read by CPU -> MUST remain cached (cudaHostAllocDefault).
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), aligned, cudaHostAllocDefault));
+  StagingFallback why = StagingFallback::pin_limit;
+  uint8_t* ptr = alloc_pinned(aligned, /*write_combined=*/false, PinUse::transient, &why);
+  if (!ptr) {
+    throw OutOfHostMemory(std::string("HostTransferEngine::ensure_wb_bounce_slot(") + std::to_string(aligned) +
+                          "): " + staging_fallback_name(why));
+  }
   wb_bounce_slots_[slot] = ptr;
   wb_bounce_slot_cap_[slot] = aligned;
-  account_pinned(int64_t(aligned));
   return ptr;
 }
 
 void HostTransferEngine::release_wb_bounce() noexcept {
-  size_t total_freed = 0;
+  std::lock_guard<std::mutex> lk(wb_bounce_mu_);
   for (size_t i = 0; i < wb_bounce_slots_.size(); ++i) {
-    if (wb_bounce_slots_[i]) {
-      (void)cudaFreeHost(wb_bounce_slots_[i]);
-      wb_bounce_slots_[i] = nullptr;
-    }
-    total_freed += wb_bounce_slot_cap_[i];
+    free_pinned(wb_bounce_slots_[i], wb_bounce_slot_cap_[i], PinUse::transient);
+    wb_bounce_slots_[i] = nullptr;
     wb_bounce_slot_cap_[i] = 0;
   }
   wb_bounce_slots_.clear();
   wb_bounce_slot_cap_.clear();
-  if (total_freed > 0) account_pinned(-int64_t(total_freed));
 }
 
 HostTransferEngine::StagingLease HostTransferEngine::lease_staging(size_t want_bytes) {
-  std::unique_lock<std::mutex> lk(staging_mu_);
-  const size_t target = std::clamp(vmm::round_up(std::max<size_t>(want_bytes, 1), 4096), kStagingMinBytes,
-                                   kStagingMaxBytes);
-  if (staging_bytes_.load(std::memory_order_relaxed) < target) {
-    // Free first so a grow never holds both blocks pinned; on failure halve down to kStagingMinBytes.
-    if (staging_buf_) {
-      const size_t old = staging_bytes_.exchange(0, std::memory_order_relaxed);
-      (void)cudaFreeHost(staging_buf_);
-      staging_buf_ = nullptr;
-      account_pinned(-int64_t(old));
-    }
-    for (size_t try_bytes = target;;) {
-      uint8_t* ptr = nullptr;
-      // Cached (never write-combined): the CPU reads staged D2H bytes back out of this buffer.
-      const cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), try_bytes, cudaHostAllocDefault);
-      if (err == cudaSuccess) {
-        staging_buf_ = ptr;
-        staging_bytes_.store(try_bytes, std::memory_order_relaxed);
-        account_pinned(int64_t(try_bytes));
-        break;
+  uint64_t waited_ns = 0;
+  const LeaseGate::Result got =
+      staging_gate_.acquire(std::chrono::duration_cast<std::chrono::nanoseconds>(kLeaseWaitBound), &waited_ns);
+  if (waited_ns > 0) staging_counter_.lease_wait(waited_ns);
+  if (got == LeaseGate::Result::reentrant) return StagingLease(StagingFallback::lease_reentrant);
+  if (got == LeaseGate::Result::timed_out) return StagingLease(StagingFallback::lease_contended);
+  // The gate is held from here: hand it to the lease, or release it before returning an empty one.
+  StagingFallback why = StagingFallback::pin_limit;
+  try {
+    const size_t target = std::clamp(vmm::round_up(std::max<size_t>(want_bytes, 1), 4096), kStagingMinBytes,
+                                     kStagingMaxBytes);
+    const size_t have = staging_bytes_.load(std::memory_order_relaxed);
+    if (have < target) {
+      // What the budget admits once the current block is given back; keep the current block when that is no more.
+      const size_t room = transient_budget_.headroom();
+      const size_t fit = have + room >= have ? have + room : TransientPinBudget::kUnlimited;
+      const size_t grow_to = std::min(target, fit & ~size_t(4095));
+      if (grow_to > have && grow_to >= kStagingMinBytes) {
+        // Free first so a grow never holds both blocks pinned; on failure halve down to kStagingMinBytes.
+        if (staging_buf_) {
+          const size_t old = staging_bytes_.exchange(0, std::memory_order_relaxed);
+          free_pinned(staging_buf_, old, PinUse::transient);
+          staging_buf_ = nullptr;
+        }
+        for (size_t try_bytes = grow_to;;) {
+          // Cached (never write-combined): the CPU reads staged D2H bytes back out of this buffer.
+          uint8_t* ptr = alloc_pinned(try_bytes, /*write_combined=*/false, PinUse::transient, &why);
+          if (ptr) {
+            staging_buf_ = ptr;
+            staging_bytes_.store(try_bytes, std::memory_order_relaxed);
+            break;
+          }
+          if (try_bytes <= kStagingMinBytes) break;
+          try_bytes = std::max(kStagingMinBytes, vmm::round_up(try_bytes / 2u, 4096));
+        }
+      } else if (!staging_buf_) {
+        why = StagingFallback::pin_limit;
       }
-      (void)cudaGetLastError();
-      if (err != cudaErrorMemoryAllocation) CK(err);
-      if (try_bytes <= kStagingMinBytes) break;
-      try_bytes = std::max(kStagingMinBytes, vmm::round_up(try_bytes / 2u, 4096));
     }
+  } catch (...) {
+    staging_gate_.release();
+    throw;
   }
-  if (!staging_buf_) return {};
-  return StagingLease(std::move(lk), staging_buf_, staging_bytes_.load(std::memory_order_relaxed));
+  if (!staging_buf_) {
+    staging_gate_.release();
+    return StagingLease(why);
+  }
+  return StagingLease(&staging_gate_, staging_buf_, staging_bytes_.load(std::memory_order_relaxed));
 }
 
 void HostTransferEngine::release_transient_bounces() noexcept {
-  std::lock_guard<std::mutex> lk(staging_mu_);
-  if (!staging_buf_) return;
-  const size_t freed = staging_bytes_.exchange(0, std::memory_order_relaxed);
-  (void)cudaFreeHost(staging_buf_);
-  staging_buf_ = nullptr;
-  account_pinned(-int64_t(freed));
+  // The lease's own holder cannot free the buffer it is using; it keeps it until its lease ends.
+  LeaseGate::Result got = LeaseGate::Result::timed_out;
+  try {
+    got = staging_gate_.acquire(LeaseGate::kForever);
+  } catch (...) {
+    return;
+  }
+  if (got != LeaseGate::Result::acquired) return;
+  if (staging_buf_) {
+    const size_t freed = staging_bytes_.exchange(0, std::memory_order_relaxed);
+    free_pinned(staging_buf_, freed, PinUse::transient);
+    staging_buf_ = nullptr;
+  }
+  staging_gate_.release();
 }
 
 void HostTransferEngine::d2h_ring_worker_loop() {
@@ -565,6 +676,13 @@ void HostTransferEngine::d2h_ring_worker_loop() {
     std::vector<SlotSlice> slices;
   };
 
+  // The ring's slot count is fixed while this worker runs (submit allocates before starting it; release joins it
+  // before freeing).
+  int n_slots = 1;
+  {
+    std::lock_guard<std::mutex> lk(d2h_ring_mu_);
+    n_slots = d2h_ring_slots_;
+  }
   uint64_t next_jid = 1;
   std::deque<PendingJob> queue;
   std::unordered_map<uint64_t, JobDoneInfo> done_map;
@@ -604,10 +722,15 @@ void HostTransferEngine::d2h_ring_worker_loop() {
     }
 
     try {
-      // Handle leading zero-byte jobs immediately.
-      while (!queue.empty() && queue.front().job.bytes == 0) {
+      // Zero-slot worker: preserve queue and segment ordering without borrowing a pinned page.
+      while (!queue.empty() && (n_slots == 0 || queue.front().job.bytes == 0)) {
         PendingJob pj = std::move(queue.front());
         queue.pop_front();
+        if (pj.job.bytes) {
+          host_copy::copy_staged<cudaMemcpyDeviceToHost>(pj.job.pageable_dst, pj.job.dev_src, pj.job.bytes,
+                                                          d2h_ring_stream_, nullptr, 0, {});
+          record_unstaged(d2h_fallback_, pj.job.bytes);
+        }
         if (pj.job.seg_last && pj.job.seg_d2h_event) {
           CK(cudaEventRecord(pj.job.seg_d2h_event, d2h_ring_stream_));
           if (pj.job.on_seg_d2h_recorded) pj.job.on_seg_d2h_recorded(pj.job.seg_idx);
@@ -681,11 +804,11 @@ void HostTransferEngine::d2h_ring_worker_loop() {
         st.busy = true;
         st.d2h_done = false;
         ++inflight_slots;
-        issue_slot = (issue_slot + 1) % kD2hRingSlots;
+        issue_slot = (issue_slot + 1) % n_slots;
       }
 
       // 3. Non-blocking poll of in-flight slots.
-      for (int s = 0; s < kD2hRingSlots; ++s) {
+      for (int s = 0; s < n_slots; ++s) {
         if (!slots[s].busy || slots[s].d2h_done) continue;
         const cudaError_t q = cudaEventQuery(d2h_ring_ev_[s]);
         if (q == cudaSuccess) {
@@ -721,7 +844,7 @@ void HostTransferEngine::d2h_ring_worker_loop() {
         st.busy = false;
         st.d2h_done = false;
         --inflight_slots;
-        drain_slot = (drain_slot + 1) % kD2hRingSlots;
+        drain_slot = (drain_slot + 1) % n_slots;
         continue;
       }
 
@@ -762,15 +885,21 @@ void HostTransferEngine::submit_pageable_d2h_batch(int device, std::vector<Pagea
   if (jobs.empty()) return;
   {
     std::lock_guard<std::mutex> lk(d2h_ring_mu_);
-    for (int s = 0; s < kD2hRingSlots; ++s) {
-      if (!d2h_ring_buf_[s]) {
+    if (!d2h_ring_running_ && d2h_ring_slots_ == 0) {
+      // Slot count stays fixed until release joins the worker.
+      for (int s = 0; s < kD2hRingSlots; ++s) {
+        if (!d2h_ring_ev_[s]) {
+          CK(cudaEventCreateWithFlags(&d2h_ring_ev_[s], cudaEventDisableTiming | cudaEventBlockingSync));
+        }
         // Cached pinned staging (cudaHostAllocDefault) — NEVER write-combined (CPU reads from this ring!).
-        CK(cudaHostAlloc(reinterpret_cast<void**>(&d2h_ring_buf_[s]), kD2hRingChunkBytes, cudaHostAllocDefault));
+        StagingFallback why = StagingFallback::pin_limit;
+        d2h_ring_buf_[s] = alloc_pinned(kD2hRingChunkBytes, /*write_combined=*/false, PinUse::transient, &why);
+        if (!d2h_ring_buf_[s]) {
+          d2h_fallback_ = why;
+          break;
+        }
         d2h_ring_alloc_bytes_ += kD2hRingChunkBytes;
-        account_pinned(int64_t(kD2hRingChunkBytes));
-      }
-      if (!d2h_ring_ev_[s]) {
-        CK(cudaEventCreateWithFlags(&d2h_ring_ev_[s], cudaEventDisableTiming | cudaEventBlockingSync));
+        d2h_ring_slots_ = s + 1;
       }
     }
     if (!d2h_ring_stream_) {
@@ -831,15 +960,13 @@ void HostTransferEngine::release_d2h_ring() noexcept {
       d2h_ring_ev_[s] = nullptr;
     }
     if (d2h_ring_buf_[s]) {
-      (void)cudaFreeHost(d2h_ring_buf_[s]);
+      // The worker has been joined and the stream synchronized: no DMA reads or writes the slot.
+      free_pinned(d2h_ring_buf_[s], kD2hRingChunkBytes, PinUse::transient);
       d2h_ring_buf_[s] = nullptr;
     }
   }
-  if (d2h_ring_alloc_bytes_ > 0) {
-    const size_t freed = d2h_ring_alloc_bytes_;
-    d2h_ring_alloc_bytes_ = 0;
-    account_pinned(-int64_t(freed));
-  }
+  d2h_ring_alloc_bytes_ = 0;
+  d2h_ring_slots_ = 0;
 }
 
 }  // namespace flyx::cuda::paged

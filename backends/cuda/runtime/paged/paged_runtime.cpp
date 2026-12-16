@@ -157,10 +157,7 @@ void PagedRuntime::reclaim_transient_pinned_memory(bool release_stage_ring) noex
     } catch (...) {
     }
   }
-  transfer_engine_.release_transient_bounces();
-  transfer_engine_.release_wc_ring();
-  transfer_engine_.release_d2h_ring();
-  transfer_engine_.release_wb_bounce();
+  transfer_engine_.release_transient_buffers();
   trim_host_pool_reclaiming(0);
 }
 
@@ -185,6 +182,7 @@ void PagedRuntime::reclaim_emergency_pinned_memory(size_t target_free_bytes, boo
     const int tid = int(i);
     if (has_pending_eviction_for_object(tid)) continue;
     const auto& rec = table_.get(tid);
+    if (is_host_read_object(tid) && rec.kind != ObjectClass::expert_group) continue;
     if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
     if (rec.logical_bytes == 0 || !rec.host_range_valid(0, rec.logical_bytes)) continue;
     cands.push_back(tid);
@@ -226,27 +224,11 @@ void PagedRuntime::reclaim_emergency_pinned_memory(size_t target_free_bytes, boo
   }
 }
 
-size_t PagedRuntime::other_sessions_fixed_device_bytes(uint64_t session_id) const noexcept {
-  const size_t gran = dev_pool_.granule();
-  if (gran == 0 || fixed_resident_holds_.empty()) return 0;
-  std::unordered_map<int, std::vector<uint8_t>> counted;
-  size_t total = 0;
-  for (const auto& sp : fixed_resident_holds_) {
-    if (sp.object < 0 || sp.bytes == 0) continue;
-    const auto oit = session_of_.find(sp.object);
-    if (oit == session_of_.end() || oit->second == session_id) continue;
-    const size_t g0 = sp.offset / gran;
-    const size_t g1 = (sp.offset + sp.bytes + gran - 1) / gran;
-    auto& bits = counted[sp.object];
-    if (bits.size() < g1) bits.resize(g1, 0);
-    for (size_t g = g0; g < g1; ++g) {
-      if (!bits[g]) {
-        bits[g] = 1;
-        total += gran;
-      }
-    }
-  }
-  return total;
+size_t PagedRuntime::other_session_device_bytes(uint64_t id) const {
+  // Use the same mapping counts as the core quote. Aliased spans on a single page count only once.
+  uint64_t device = 0, pinned = 0, pageable = 0;
+  other_session_bytes(id, device, pinned, pageable);
+  return device;
 }
 
 void PagedRuntime::retire_resident_holds() noexcept {
@@ -978,6 +960,7 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
     TranslatedPlan tp = translate_plan(*this, *plan, phase0_pool_ceiling);
     PhaseSwitch sw(*this, *plan, tp, preserve_resident_kv, live_pinned_ceiling);
     sw.execute();
+    last_load_diag_.device = tp.device;
   } catch (...) {
     // A failed switch has no next pass to consume the warm pages. After
     // rollback only idle granules can leave the pool. Preserve the first error.
@@ -1227,6 +1210,8 @@ void PagedRuntime::drain_evictions() {
     CK(cudaStreamSynchronize(d2h_stream_));
   }
   transfer_engine_.drain_d2h_ring();
+  // A zero-slot worker used the driver fallback. Let the next pass try for pinned slots again.
+  if (!transfer_engine_.d2h_ring_bytes()) transfer_engine_.release_d2h_ring();
   poll_evictions();
   for (auto& seg : active_evict_segs_) {
     if (!seg->host_done) {

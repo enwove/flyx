@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -306,6 +307,8 @@ class Engine {
   const Tokenizer& tokenizer() const { return tok_; }
   // The chat template (check ok(): a file without one still runs raw prompts).
   const ChatTemplate& chat() const { return chat_; }
+  // A text as a document the model reads from its start (flyx::document_tokens, core/render/chat.h).
+  std::vector<int32_t> document_tokens(std::string_view text) const { return flyx::document_tokens(tok_, chat_, text); }
   // What a spent thinking budget refuses as this model's tokenizer has it (ChatTemplate::spent_budget with each
   // token's text, the vocabulary read once, at load), for a request whose reply may call tools (calls) or one whose
   // reply may not; null where the format refuses nothing.

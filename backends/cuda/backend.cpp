@@ -2406,19 +2406,11 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         reserve = std::max(reserve, core_res_floor);
         const size_t phase0_need_outside = reserve + extra_carried_ws + (carried_in_arena ? size_t(0) : (size_t(256) << 20));
         const size_t cur_created = m->paged->device_pool().created_bytes();
-        const size_t ext_dev = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
-                               m->prefill_vmm_bytes.load(std::memory_order_relaxed) +
-                               m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed) +
-                               m->paged->other_sessions_fixed_device_bytes(plan->session_id);
+        const size_t ext_dev = m->external_pool_bytes() + m->paged->other_session_device_bytes(plan->session_id);
         const size_t cur_plan_pool = cur_created > ext_dev ? (cur_created - ext_dev) : 0;
         phase0_pool_ceiling =
             (fr_before + cur_plan_pool > phase0_need_outside) ? (fr_before + cur_plan_pool - phase0_need_outside) : 0;
       }
-    }
-    if (!is_decode && plan->device_budget_bytes > 0) {
-      const size_t core_cap =
-          size_t(std::min<uint64_t>(plan->device_budget_bytes, std::numeric_limits<size_t>::max()));
-      phase0_pool_ceiling = std::min(phase0_pool_ceiling, core_cap);
     }
     const size_t live_pinned_ceiling = compute_live_pinned_ceiling(m);
     if (is_decode) {
@@ -2457,6 +2449,31 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       const double create_ms = vmm_after.create_ms - vmm_before.create_ms;
       const double release_ms = vmm_after.release_ms - vmm_before.release_ms;
       const auto& ld = m->paged->last_load_diag();
+      const auto dev = m->paged->device_pool().usage();
+      const auto pin = m->paged->host_pool().usage();
+      const auto& transfers = m->paged->transfer_engine();
+      const auto ts = transfers.staging_stats();
+      std::fprintf(stderr, "flyx-cuda: staging totals limit=%zu transient=%zu peak=%llu redirect=%llu "
+                           "ring_waits=%llu lease_wait_ns=%llu",
+                   transfers.transient_pin_limit(), transfers.transient_pinned_bytes(),
+                   (unsigned long long)ts.peak_transient_bytes, (unsigned long long)ts.ring_redirect_bytes,
+                   (unsigned long long)ts.ring_slot_waits, (unsigned long long)ts.lease_wait_ns);
+      for (size_t i = 0; i < ts.kReasons; ++i) {
+        std::fprintf(stderr, " %s=%llu", paged::staging_fallback_name(paged::StagingFallback(i)),
+                     (unsigned long long)ts.unstaged_bytes[i]);
+      }
+      std::fputc('\n', stderr);
+      std::fprintf(stderr,
+                   "flyx-cuda: publish bytes device=%d epoch=%llu session=%llu phase=%u walk=%llu budget=%llu limit=%zu "
+                   "required_arena=%zu outside=%zu mapped=%zu lent=%zu idle=%zu pinned_lent=%zu pinned_idle=%zu "
+                   "transfer=%zu stage=%zu evicting=%llu\n",
+                   m->paged->device_pool().device(), (unsigned long long)m->paged->backing_epoch(),
+                   (unsigned long long)plan->session_id, phase,
+                   (unsigned long long)plan->held_peak_bytes, (unsigned long long)plan->device_budget_bytes,
+                   ld.device.limit, ld.device.required_arena, ld.device.outside_arena,
+                   m->paged->stream_arena_mapped_bytes(),
+                   dev.lent, dev.idle, pin.lent, pin.idle, m->paged->transfer_engine().total_accounted_pinned_bytes(),
+                   m->paged->executor().stage_ring_bytes(), (unsigned long long)ld.async_evict_bytes);
       std::fprintf(stderr,
                    "flyx-cuda: paged publish (phase=%u): total=%.2f ms (drain=%.2f load=%.2f "
                    "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f rel=%.2f | "

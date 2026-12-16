@@ -89,7 +89,7 @@ std::string reply_with_call(const std::string& format, bool in_reasoning) {
 
 int main(int argc, char** argv) {
   if (argc < 4) {
-    std::fprintf(stderr, "usage: chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR\n");
+    std::fprintf(stderr, "usage: chat_test TINY.flyx CHAT_CASES.json TEMPLATES_DIR [GEMMA4_TOK.gguf]\n");
     return 2;
   }
   ModelFile file;
@@ -648,5 +648,30 @@ int main(int argc, char** argv) {
   }
 
   std::printf("chat: %d renders compared with transformers\n", n);
+  {
+    // A text as a document (document_tokens, what kld reads): the raw prompt's tokens where the template opens with
+    // no bos token (Qwen3.5's); Gemma 4's tokenizer (gemma4_tok.gguf: no <bos> of its own, as transformers') beside
+    // its template, which opens every conversation with {{ bos_token }}: <bos> first, once.
+    ChatTemplate q;
+    check(q.load(file, read_file(dir + "/qwen3.5.jinja"), &err), "qwen3.5.jinja: " + err);
+    const std::string text = "Hello, world";
+    check(q.opening_bos().empty() && document_tokens(tok, q, text) == tok.encode_prompt(text),
+          "a template opening with no bos token: a document's tokens are the raw prompt's");
+    if (argc > 4) {
+      ModelFile gfile;
+      Tokenizer gtok;
+      ChatTemplate g;
+      check(gfile.open(argv[4], &err) && gtok.load(gfile, &err) && g.load(gfile, read_file(dir + "/gemma4.jinja"), &err),
+            std::string(argv[4]) + ": " + err);
+      const int32_t bos = gtok.added_id("<bos>");
+      std::vector<int32_t> want = gtok.encode_prompt(text);
+      check(gtok.prefix().empty() && bos >= 0 && (want.empty() || want.front() != bos),
+            "Gemma 4's tokenizer puts no <bos> before a raw prompt, as transformers'");
+      want.insert(want.begin(), bos);
+      check(g.opening_bos() == "<bos>" && document_tokens(gtok, g, text) == want,
+            "Gemma 4's template opens with {{ bos_token }}: a document's tokens begin with <bos>");
+      check(document_tokens(gtok, g, "<bos>" + text) == want, "a document already beginning with <bos>: one <bos>");
+    }
+  }
   return flyx::test::finish("chat_test");
 }

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-#include "backends/cuda/runtime/idle_reclaim.h"
+#include "backends/cuda/runtime/device_budget.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
@@ -184,7 +184,7 @@ void calibration_clear() {
   check(placements[0].second == 2 && placements[1].second == 3, "the event orders all clears before new routes");
 }
 
-// A session arena allocated beside PagedRuntime's DevicePool (backends/cuda/runtime/idle_reclaim.h): the pool's idle
+// A session arena allocated beside PagedRuntime's DevicePool (backends/cuda/runtime/device_budget.h): the pool's idle
 // granules go back to the driver only under pressure, only as many as the arena lacks, and only when that makes it fit.
 void arena_idle_reclaim() {
   using flyx::cuda::idle_reclaim_bytes;
@@ -237,6 +237,31 @@ void arena_idle_reclaim() {
         "once it fits (the released room in spare), a second arena takes nothing more");
   check(reclaim_idle_for(warm, 1024 * kMiB, spare_of(0)) == 0 && warm.trims == 1 && warm.idle == 388 * kMiB,
         "a shortfall past every idle byte keeps the pool warm");
+  bool refused = false;
+  try {
+    reclaim_idle_for(warm, 300 * kMiB, spare_of(100 * kMiB), 190 * kMiB);
+  } catch (const flyx::cuda::OutOfDeviceMemory&) {
+    refused = true;
+  }
+  check(refused && warm.trims == 1 && warm.idle == 388 * kMiB, "a deferred loan and arena cannot spend the same page");
+  check(reclaim_idle_for(warm, 300 * kMiB, spare_of(100 * kMiB), 188 * kMiB) == 200 * kMiB &&
+            warm.idle == 188 * kMiB, "an exact fit preserves the deferred loan");
+}
+
+void shared_device_budget() {
+  using flyx::cuda::DeviceBudget;
+  using flyx::cuda::active_device_limit;
+  const DeviceBudget b{active_device_limit(64, 32, 23), 12, 6};
+  check(b.fits() && b.arena_target(32, 2) == 16, "retention can use only two additional whole pages");
+  check(b.idle_target(22, 16, 10, 2, true) == 0, "retained mappings consumed the warm-page budget");
+  check(b.idle_target(18, 12, 10, 2, true) == 4, "compact mappings leave room for warm pages");
+  check(b.idle_target(20, 12, 10, 2, true) == 2, "extra active loans reduce warm room");
+  check(b.idle_target(14, 12, 0, 2, false) == 4, "keep a pass's still-unmapped workspace");
+  check(b.idle_target(14, 12, 10, 2, true) == 8, "warm and mandatory idle pages share one cap");
+  check(!DeviceBudget{active_device_limit(64, 17, 32), 12, 6}.fits(), "a mandatory peak above live room is refused");
+  check(active_device_limit(64, 0, 0) == 0 && active_device_limit(64, SIZE_MAX, 0) == 64,
+        "a live zero is binding and an absent plan ceiling still honors the pool cap");
+  check(!DeviceBudget{SIZE_MAX, SIZE_MAX, 1}.fits(), "mandatory byte overflow cannot grant room");
 }
 
 }  // namespace
@@ -249,5 +274,6 @@ int main() {
   gather_rows_probe_to_live();
   calibration_clear();
   arena_idle_reclaim();
+  shared_device_budget();
   return flyx::test::finish("prefill_resources");
 }

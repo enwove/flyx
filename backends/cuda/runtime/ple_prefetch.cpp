@@ -3,6 +3,7 @@
 #include "backends/cuda/runtime/ple_prefetch.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <stdexcept>
 #include <variant>
@@ -165,21 +166,35 @@ bool PlePrefetcher::matches_range(const PassRows& p, int32_t history, int32_t po
   return true;
 }
 
-bool PlePrefetcher::ensure_collected(Lane& lane, PassRows& p, int64_t end, std::atomic<bool>* failed) noexcept {
+bool PlePrefetcher::ensure_collected(Lane& lane, PassRows& p, int64_t end) noexcept {
   // Wait for the slices up to the one the last needed row is in: every row it reads is a row of one of them (a row
   // lives in the first slice that uses it).  Each slice is waited for once, by the first sub-pass to need it.
   size_t need = std::max<size_t>(1, p.collected);
   while (need < p.slice_ends.size() && p.slice_ends[need - 1] < end) ++need;
   if (p.collected < need) {
     p.collected = need;
+    const auto t0 = std::chrono::steady_clock::now();
     try {
       lane.store->collect_slices(p.batch, need);
     } catch (...) {
-      p.collected = p.slice_ends.size();
-      failed->store(true, std::memory_order_release);
+      failed_->store(true, std::memory_order_release);
+      // Its rows are not all there: drop it now (waiting for the reads still in flight into it), so no later pass of
+      // this prompt, and no later request with the same tokens, takes them as read.
+      p.reset();
+      ++stats_.dropped_failed;
     }
+    ++stats_.consumer_waits;
+    stats_.consumer_wait_ns +=
+        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
   }
-  return !failed->load(std::memory_order_acquire);
+  return !failed_->load(std::memory_order_acquire);
+}
+
+void PlePrefetcher::wait_side_idle() {
+  if (!side_queued_ || !side_) return;
+  // A captured round queued nothing here (its graph runs on the round's stream), so this waits only for direct work.
+  CK(cudaStreamSynchronize(side_));
+  side_queued_ = false;
 }
 
 void PlePrefetcher::allocate(flyx_seq* s, const flyx_bmodel* m, std::atomic<bool>* failed) {
@@ -243,6 +258,7 @@ void PlePrefetcher::release() noexcept {
 void PlePrefetcher::synchronize() {
   if (!side_) return;
   CK(cudaStreamSynchronize(side_));
+  side_queued_ = false;
   for (auto& lane : lanes_) {
     lane->pending = {};
     lane->round_open = false;
@@ -317,6 +333,7 @@ void PlePrefetcher::prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const in
           issue_into(lane, lane.next, ids_, tail_pos, tail_n, tail_ends.empty() ? nullptr : tail_ends.data(),
                      int(tail_ends.size()));
           lane.next.early_prefetched = true;
+          ++stats_.early_issued;
         } catch (...) {
           lane.next.reset();
         }
@@ -334,6 +351,7 @@ void PlePrefetcher::prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const in
       if (history > 0) lane.pass.prefetched_prev.assign(prev_tokens + (given - history), prev_tokens + given);
       issue_into(lane, lane.pass, ids_, pos0, n, ends, n_ends);
       lane.pass.early_prefetched = true;
+      ++stats_.early_issued;
     } catch (...) {
       lane.pass.reset();
     }
@@ -360,7 +378,10 @@ void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int3
         int64_t(pos0) < lane.next.end_pos()) {
       lane.pass.move_from(lane.next);
     }
-    if (matches_range(lane.pass, history, pos0, tokens, n, prev_tokens, given)) continue;
+    if (matches_range(lane.pass, history, pos0, tokens, n, prev_tokens, given)) {
+      ++stats_.early_full_hits;
+      continue;
+    }
     // Reuse a contiguous `pass` + `next` pair when this pass straddles them, or keep a matching `pass` prefix and
     // issue only the uncovered tail [pass.end_pos(), pos0 + n) into `next` (e.g., when a single LBL pass grows wider
     // than the early prefetch window).
@@ -375,6 +396,7 @@ void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int3
         if (lane.next.active && lane.pass.end_pos() == int64_t(lane.next.pos0) &&
             matches_range(lane.next, tail_history, tail_pos, tokens + prefix_n, tail_n,
                           tail_history > 0 ? tail_prev.data() : nullptr, tail_history)) {
+          ++stats_.early_full_hits;
           continue;
         }
         if (!b.host_multipliers.empty()) {
@@ -396,6 +418,7 @@ void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int3
             issue_into(lane, lane.next, ids_, tail_pos, tail_n, tail_ends.empty() ? nullptr : tail_ends.data(),
                        int(tail_ends.size()));
             lane.next.early_prefetched = true;
+            ++stats_.early_tail_issues;
             continue;
           } catch (...) {
             lane.next.reset();
@@ -407,6 +430,7 @@ void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int3
     lane.pass.reset();
     if (b.host_multipliers.empty()) continue;
     if (given < history) continue;
+    ++stats_.misses;
     try {
       ids_.resize(size_mul(size_t(n), size_t(lane.heads)));
       ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), pos0, tokens,
@@ -490,8 +514,11 @@ void PlePrefetcher::stream_segment(const Pass& ps, Lane& lane, const PleBlock& b
     const size_t n = size_t(rows) * size_t(heads);
     // Only this chunk's I/O must precede the host gather. Later slices can still be
     // reading while the stream uploads and decodes this one, even across a pass split.
-    if (!ensure_collected(lane, seg, int64_t(pos) + r + rows, failed_)) return;
+    if (!ensure_collected(lane, seg, int64_t(pos) + r + rows)) return;
     Slot& slot = lane.slots[slot_cursor & 1];
+    // The slot's host side is written again only after every DMA that read it: this pass's earlier copy (`copied`)
+    // and, for slot 0, a round's copy on the side stream.
+    if ((slot_cursor & 1) == 0) wait_side_idle();
     CK(cudaEventSynchronize(slot.copied));
     const int32_t* at = local + size_t(r) * size_t(heads);
     for (size_t i = 0; i < n; ++i) std::memcpy(slot.host + i * stride, unique + size_t(at[i]) * stride, stride);
@@ -537,6 +564,7 @@ void PlePrefetcher::issue_round(const Pass& ps, Lane& lane, const PleBlock& b) {
   CK(cudaMemcpyAsync(lane.round_ids, lane.round_ids_dev, size_t(R) * size_t(lane.heads) * sizeof(int32_t),
                      cudaMemcpyDeviceToHost, side_));
   CK(cudaLaunchHostFunc(side_, issue_cb, &lane.ops[size_t(R)]));
+  side_queued_ = true;
   lane.round_open = true;
   lane.round_rows = R;
 }

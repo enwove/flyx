@@ -1224,6 +1224,11 @@ struct flyx_bmodel : ModelAllocations {
   size_t qsa_stage_cap_bytes = 0;
   std::atomic<size_t> qsa_stage_held{0};
   std::atomic<size_t> qsa_stage_vmm_bytes{0};
+  // These pool loans are already billed to their session or workspace.
+  size_t external_pool_bytes() const {
+    return paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
+           prefill_vmm_bytes.load(std::memory_order_relaxed) + qsa_stage_vmm_bytes.load(std::memory_order_relaxed);
+  }
   std::unique_ptr<flyx::cuda::paged::PoolVmmBuf, flyx::cuda::paged::PoolVmmBufDeleter> qsa_stage_vmm;
   void* qsa_stage_raw = nullptr;
   flyx::cuda::KvRef qsa_stage_kv[2]{};
