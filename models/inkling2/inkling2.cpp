@@ -41,19 +41,6 @@ const uint16_t* lookup_expert_prior(const flyx_tensor_view* router, const flyx_t
   return scores.empty() ? nullptr : scores.data();
 }
 
-int int_or_uniform_arr(const GgufMeta& m, const std::string& key, int expected_len, int min_v = 1) {
-  const auto& v = m.at(key);
-  if (v.is_number_integer()) return m.count(key, min_v);
-  if (!v.is_array() || v.size() != size_t(expected_len) || v.empty())
-    throw std::runtime_error("GGUF " + key + ": expected scalar or array of length " + std::to_string(expected_len));
-  if (!v[0].is_number_integer() || v[0] < min_v || v[0] > INT_MAX) throw std::runtime_error("GGUF " + key + ": value out of range");
-  const int first = v[0].get<int>();
-  for (int i = 1; i < expected_len; ++i)
-    if (!v[size_t(i)].is_number_integer() || v[size_t(i)] != first)
-      throw std::runtime_error("GGUF " + key + ": non-uniform per-layer dimensions are not supported");
-  return first;
-}
-
 struct Config {
   int hidden = 0, n_phys = 0, vocab_padded = 0, vocab_unpadded = 0, inter = 0;
   int n_heads = 0, n_kv = 0, head_dim = 0;
@@ -78,12 +65,12 @@ Config read_gguf_config(const ModelFile& file) {
   if (embed->shape[0] < 1 || embed->shape[0] > kMaxVocab) throw std::runtime_error("invalid token embedding rows");
   c.vocab_padded = m.count_or("vocab_size", int(embed->shape[0]));
   c.vocab_unpadded = m.count_or("vocab_size_unpadded", c.vocab_padded);
-  c.n_heads = int_or_uniform_arr(m, "attention.head_count", c.n_phys);
-  c.n_kv = int_or_uniform_arr(m, "attention.head_count_kv", c.n_phys);
+  c.n_heads = m.count_or_uniform("attention.head_count", c.n_phys);
+  c.n_kv = m.count_or_uniform("attention.head_count_kv", c.n_phys);
   c.head_dim = m.count_or("attention.key_length", c.hidden / c.n_heads);
   if (m.count_or("attention.value_length", c.head_dim) != c.head_dim)
     throw std::runtime_error("inkling2_loop: attention key and value head_dim must match");
-  c.inter = int_or_uniform_arr(m, "expert_feed_forward_length", c.n_phys);
+  c.inter = m.count_or_uniform("expert_feed_forward_length", c.n_phys);
   c.n_experts = m.count("expert_count");
   c.top_k = m.count("expert_used_count");
   c.eps = m.real_or("attention.layer_norm_rms_epsilon", 1e-6);
@@ -543,29 +530,21 @@ bool Inkling2::build(const ModelFile& file, const ModelOptions& o, std::string* 
 void Inkling2::add_body(std::vector<flyx_node>* p) const {
   p->push_back({FLYX_NODE_RES_RESET, -1, max_bank_, 0});
   int visit = 0;
-  for (int i = 0; i < core_start_; ++i, ++visit) {
+  auto emit_visit = [&]() {
     drafters_reg_.emit_pre_visit_taps(p, visit);
     p->push_back({FLYX_NODE_RUN, visits_[size_t(visit)].attn, 0, 0});
     p->push_back({FLYX_NODE_RUN, visits_[size_t(visit)].moe, 0, 0});
     drafters_reg_.emit_taps(p, visit + 1);
-  }
+    ++visit;
+  };
+  for (int i = 0; i < core_start_; ++i) emit_visit();
   p->push_back({FLYX_NODE_LOOP_PRELUDE, -1, 0, 0});
   const int core_len = core_end_ - core_start_;
   for (int pass = 0; pass < n_passes_; ++pass) {
     if (pass > 0) p->push_back({FLYX_NODE_LOOP_NEXT, -1, 0, 0});
-    for (int j = 0; j < core_len; ++j, ++visit) {
-      drafters_reg_.emit_pre_visit_taps(p, visit);
-      p->push_back({FLYX_NODE_RUN, visits_[size_t(visit)].attn, 0, 0});
-      p->push_back({FLYX_NODE_RUN, visits_[size_t(visit)].moe, 0, 0});
-      drafters_reg_.emit_taps(p, visit + 1);
-    }
+    for (int j = 0; j < core_len; ++j) emit_visit();
   }
-  for (int i = core_end_; i < n_phys_; ++i, ++visit) {
-    drafters_reg_.emit_pre_visit_taps(p, visit);
-    p->push_back({FLYX_NODE_RUN, visits_[size_t(visit)].attn, 0, 0});
-    p->push_back({FLYX_NODE_RUN, visits_[size_t(visit)].moe, 0, 0});
-    drafters_reg_.emit_taps(p, visit + 1);
-  }
+  for (int i = core_end_; i < n_phys_; ++i) emit_visit();
   p->push_back({FLYX_NODE_RES_MIX, -1, output_res_query_, 0});
   drafters_reg_.emit_post_norm_taps(p, visit);  // tap final output_norm(cur) for DSpark and DFlash2 (visit == 48)
 }
@@ -593,10 +572,7 @@ std::vector<flyx_node> Inkling2::round_program(int width, int d, bool given) con
 }
 
 interfaces::ModelPassLayers Inkling2::pass_layers() const {
-  const auto& d = desc();
-  const auto& embed = d.blocks[embed_].embed;
-  const auto& head = d.blocks[head_].head;
-  return {embed_, head_, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes, head.w == embed.table};
+  return common::make_pass_layers(desc(), embed_, head_);
 }
 
 }  // namespace
@@ -614,36 +590,22 @@ uint64_t view_numel_local(const flyx_tensor_view* t) {
   return n;
 }
 
-uint64_t packed_dense_weight_bytes(const flyx_weight& w, const char* suffix) {
-  auto a256 = [](uint64_t b) { return interfaces::op_sizing::align_up(b, interfaces::op_sizing::kBufferAlignBytes); };
-  uint64_t b = 0;
-  if (w.t) {
-    uint64_t payload = w.t->nbytes;
-    if (w.t->ndim == 1 && w.t->shape[0] > 0) {
-      payload = std::max(payload, uint64_t(w.t->shape[0]) * sizeof(float));
-    }
-    // Account for 256-byte plane alignment across packed payload + scale planes (up to 3 planes).
-    b += a256(payload);
-    if (w.t->ndim == 2 && w.t->shape[0] > 0 && w.t->shape[1] > 0 &&
-        (std::strstr(suffix, "ffn_gate_inp") != nullptr || std::strstr(suffix, "sink") != nullptr ||
-         std::strstr(suffix, "conv") != nullptr)) {
-      b += a256(uint64_t(w.t->shape[0]) * uint64_t(w.t->shape[1]) * sizeof(float));
-    }
+uint64_t align256(uint64_t b) { return interfaces::op_sizing::align_up(b, interfaces::op_sizing::kBufferAlignBytes); }
+
+uint64_t packed_dense_weight_bytes(const flyx_model_desc& d, int wi, const char* suffix) {
+  uint64_t b = common::packed_weight_bytes(d, wi);
+  const flyx_tensor_view* t = d.weights[wi].t;
+  if (t && t->ndim == 2 && t->shape[0] > 0 && t->shape[1] > 0 &&
+      (std::strstr(suffix, "ffn_gate_inp") != nullptr || std::strstr(suffix, "sink") != nullptr ||
+       std::strstr(suffix, "conv") != nullptr)) {
+    b += align256(uint64_t(t->shape[0]) * uint64_t(t->shape[1]) * sizeof(float));
   }
-  if (w.scale) b += a256(w.scale->nbytes);
-  if (w.scale2) b += a256(w.scale2->nbytes);
-  // Up to 2 extra aligned auxiliary planes (e.g. stacked scale / packed block scale buffers).
-  if (b > 0) b += 2 * interfaces::op_sizing::kBufferAlignBytes;
   return b;
 }
 
 bool is_moe_dense_suffix(const char* suffix) {
   return std::strncmp(suffix, "ffn_", 4) == 0 || std::strncmp(suffix, "exp_probs_", 10) == 0 ||
          std::strncmp(suffix, "loop_ffn_", 9) == 0;
-}
-
-bool is_q8_block_weight(int32_t dt) {
-  return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
 }
 
 // Fill per-physical-layer weight byte counts and dtypes from target "blk.<n>." weights only (excluding companion
@@ -655,7 +617,7 @@ void populate_layer_weights(const flyx_model_desc& d, const std::vector<uint8_t>
   for (int w = 0; w < d.n_weights; ++w) {
     const flyx_weight& weight = d.weights[w];
     if (!weight.t || !weight.t->name) continue;
-    if (is_q8_block_weight(weight.t->dtype)) model_has_q8 = true;
+    if (common::is_q8_block_dtype(weight.t->dtype)) model_has_q8 = true;
     if (size_t(w) >= is_target_layer_w.size() || !is_target_layer_w[size_t(w)]) continue;
     if (std::strncmp(weight.t->name, "blk.", 4) != 0) continue;
     char* dot = nullptr;
@@ -670,13 +632,10 @@ void populate_layer_weights(const flyx_model_desc& d, const std::vector<uint8_t>
           std::strstr(suffix, "gate_exps.weight") != nullptr) {
         ls.expert_dtype = static_cast<flyx_dtype>(weight.t->dtype);
       }
-      if (is_q8_block_weight(weight.t->dtype)) ls.has_q8_dense = true;
     } else if (is_moe_dense_suffix(suffix)) {
-      ls.moe_dense_bytes += packed_dense_weight_bytes(weight, suffix);
-      if (is_q8_block_weight(weight.t->dtype)) ls.has_q8_dense = true;
+      ls.moe_dense_bytes += packed_dense_weight_bytes(d, w, suffix);
     } else {
-      ls.attn_dense_bytes += packed_dense_weight_bytes(weight, suffix);
-      if (is_q8_block_weight(weight.t->dtype)) ls.has_q8_dense = true;
+      ls.attn_dense_bytes += packed_dense_weight_bytes(d, w, suffix);
     }
   }
   if (model_has_q8) {
@@ -757,7 +716,6 @@ void Inkling2::ensure_model_tree() const {
     }
     populate_layer_weights(d, is_target_layer_w, &spec.layers);
     const auto layers = pass_layers();
-    auto align256 = [](uint64_t b) { return (b + 255ull) & ~255ull; };
     uint64_t embed_norm = 0, head_norm = 0;
     for (int b = 0; b < d.n_blocks; ++b) {
       if (d.blocks[b].kind == FLYX_BLOCK_EMBED && d.blocks[b].embed.has_norm && d.blocks[b].embed.norm.w >= 0) {
@@ -788,30 +746,18 @@ void Inkling2::ensure_model_tree() const {
       if (!seen_tap) spec.taps.push_back(tap);
     }
     auto is_q8_weight = [&](int w) -> bool {
-      if (w < 0 || w >= d.n_weights || !d.weights[w].t) return false;
-      const int32_t dt = int32_t(d.weights[w].t->dtype);
-      return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
+      return w >= 0 && w < d.n_weights && d.weights[w].t && common::is_q8_block_dtype(d.weights[w].t->dtype);
     };
     auto merge_drafter_dims = [&](int hidden, int n_heads, int n_kv, int head_dim, int inter, int block_w, int n_taps) {
       DrafterShape& dr = spec.drafter;
-      if (!dr.present) {
-        dr.present = true;
-        dr.hidden = hidden;
-        dr.n_heads = n_heads;
-        dr.n_kv = n_kv;
-        dr.head_dim = head_dim;
-        dr.inter = inter;
-        dr.block = block_w;
-        dr.n_taps = n_taps;
-      } else {
-        dr.hidden = std::max(dr.hidden, hidden);
-        dr.n_heads = std::max(dr.n_heads, n_heads);
-        dr.n_kv = std::max(dr.n_kv, n_kv);
-        dr.head_dim = std::max(dr.head_dim, head_dim);
-        dr.inter = std::max(dr.inter, inter);
-        dr.block = std::max(dr.block, block_w);
-        dr.n_taps = std::max(dr.n_taps, n_taps);
-      }
+      dr.present = true;
+      dr.hidden = std::max(dr.hidden, hidden);
+      dr.n_heads = std::max(dr.n_heads, n_heads);
+      dr.n_kv = std::max(dr.n_kv, n_kv);
+      dr.head_dim = std::max(dr.head_dim, head_dim);
+      dr.inter = std::max(dr.inter, inter);
+      dr.block = std::max(dr.block, block_w);
+      dr.n_taps = std::max(dr.n_taps, n_taps);
     };
     for (int b = 0; b < d.n_blocks; ++b) {
       const flyx_block& blk = d.blocks[b];

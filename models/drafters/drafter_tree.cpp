@@ -83,6 +83,7 @@ std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b) {
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                                                     const std::function<uint64_t(int)>& bytes) {
   auto align256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
+  auto aligned_buf = [&](uint64_t b) { return align256(b) + 2 * op_sizing::kBufferAlignBytes; };
   auto sum = [&](std::initializer_list<int> ws) {
     uint64_t b = 0;
     for (int w : ws) b += bytes(w);
@@ -144,6 +145,26 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
     return tied ? EmbedRead::whole_table : EmbedRead::token_rows;
   };
   std::vector<DrafterWeightPart> out;
+  auto make_header = [&](int b, const char* label, uint64_t part_bytes, bool read_by_ctx) {
+    DrafterWeightPart h;
+    h.name = "drafter " + std::to_string(b) + " " + label;
+    h.header_block = h.block = b;
+    h.blocks = {b};
+    h.bytes = part_bytes;
+    h.read_by_context = read_by_ctx;
+    return h;
+  };
+  auto add_layer = [&](int b, const char* label, int i, int blk_idx, uint64_t part_bytes, bool read_by_ctx) {
+    DrafterWeightPart p;
+    p.name = "drafter " + std::to_string(b) + " " + label + " layer " + std::to_string(i) + " weights";
+    p.header_block = b;
+    p.block = blk_idx;
+    p.blocks = {blk_idx};
+    p.layer = i;
+    p.bytes = part_bytes;
+    p.read_by_context = read_by_ctx;
+    out.push_back(std::move(p));
+  };
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
     if (blk.kind == FLYX_BLOCK_MTP) {
@@ -214,13 +235,10 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       const bool own_head =
           g.head >= 0 && g.head < d.n_blocks && g.head != g.target_head && d.blocks[g.head].kind == FLYX_BLOCK_HEAD;
       const std::string at = "drafter " + std::to_string(b);
-      DrafterWeightPart h;
-      h.name = at + " KV-shared MTP header weights";
-      h.header_block = h.block = b;
-      h.blocks = {b};
-      h.bytes = sum({g.pre_proj, g.post_proj, g.centroids});
+      DrafterWeightPart h = make_header(b, "KV-shared MTP header weights",
+                                        sum({g.pre_proj, g.post_proj, g.centroids}), /*read_by_ctx=*/false);
       if (g.centroids >= 0 && g.vocab > 0) {
-        h.bytes += align256(uint64_t(g.vocab) * sizeof(int32_t)) + 2 * op_sizing::kBufferAlignBytes;
+        h.bytes += aligned_buf(uint64_t(g.vocab) * sizeof(int32_t));
       }
       if (own_head) {
         h.blocks.push_back(g.head);
@@ -228,7 +246,6 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       }
       std::sort(h.blocks.begin(), h.blocks.end());
       // kv_shared_mtp_context only calls head_norm(target_head) and puts it in the ring: zero drafter weights read.
-      h.read_by_context = false;
       h.context_reads_target_head = (g.target_head == target_head);
       h.draft_embed_read = own_head ? (reads_target_embed(g.embed) ? EmbedRead::token_rows : EmbedRead::none)
                                     : draft_read(g.embed, g.head);
@@ -248,139 +265,91 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       }
     } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
       const auto& e = blk.eagle4;
-      const std::string at = "drafter " + std::to_string(b);
-      DrafterWeightPart h;
-      h.name = at + " EAGLE-4 weights";
-      h.header_block = h.block = b;
-      h.blocks = {b};
-      for (int t = 0; t < e.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) h.bytes += norm(e.fc_norm[t]);
-      h.bytes += norm(e.in_norm) + norm(e.hidden_norm) + norm(e.post_norm) + norm(e.norm);
-      h.bytes += sum({e.fc, e.q, e.k, e.v, e.o, e.gate, e.up, e.down, e.cand_down, e.cand_up, e.head});
-      h.read_by_context = true;
+      uint64_t total = norm(e.in_norm) + norm(e.hidden_norm) + norm(e.post_norm) + norm(e.norm) +
+                       sum({e.fc, e.q, e.k, e.v, e.o, e.gate, e.up, e.down, e.cand_down, e.cand_up, e.head});
+      for (int t = 0; t < e.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) total += norm(e.fc_norm[t]);
+      DrafterWeightPart h = make_header(b, "EAGLE-4 weights", total, /*read_by_ctx=*/true);
       h.context_embed_read = reads_target_embed(e.embed) ? EmbedRead::token_rows : EmbedRead::none;
-      h.draft_embed_read = reads_target_embed(e.embed) ? EmbedRead::token_rows : EmbedRead::none;
+      h.draft_embed_read = h.context_embed_read;
       out.push_back(std::move(h));
     } else if (blk.kind == FLYX_BLOCK_DFLASH2) {
       const auto& df = blk.dflash2;
-      const std::string at = "drafter " + std::to_string(b);
-      DrafterWeightPart h;
-      h.name = at + " DFlash2 shared weights";
-      h.header_block = h.block = b;
-      h.blocks = {b};
-      h.bytes = sum({df.hidden_norm.w, df.norm.w, df.fc, df.sel_hid, df.sel_pred, df.sel_succ});
+      DrafterWeightPart h =
+          make_header(b, "DFlash2 shared weights",
+                      sum({df.hidden_norm.w, df.norm.w, df.fc, df.sel_hid, df.sel_pred, df.sel_succ}),
+                      /*read_by_ctx=*/true);
       if (df.layers > 0 && df.head_dim > 0)  // every layer's K norm, stacked for the context step
-        h.bytes += align256(uint64_t(df.layers) * uint64_t(df.head_dim) * sizeof(float)) +
-                   2 * op_sizing::kBufferAlignBytes;
+        h.bytes += aligned_buf(uint64_t(df.layers) * uint64_t(df.head_dim) * sizeof(float));
       if (df.sel_rank > 0 && df.sel_hid < 0)
-        h.bytes += align256(uint64_t(FLYX_MAX_ROWS) * uint64_t(df.sel_rank) * sizeof(float)) +
-                   2 * op_sizing::kBufferAlignBytes;
+        h.bytes += aligned_buf(uint64_t(FLYX_MAX_ROWS) * uint64_t(df.sel_rank) * sizeof(float));
       // The context step's projection stacks a second copy of every layer's K and V weights (DFlashBlock::ctx).
       for (int i = 0; i < df.layers; ++i) {
         const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
         h.bytes += bytes(l.k) + bytes(l.v);
       }
-      h.read_by_context = true;
       h.draft_embed_read = draft_read(df.embed, df.head);
       out.push_back(std::move(h));
       for (int i = 0; i < df.layers; ++i) {
         const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
-        DrafterWeightPart p;
-        p.name = at + " DFlash2 layer " + std::to_string(i) + " weights";
-        p.header_block = b;
-        p.block = df.first_layer + i;
-        p.blocks = {p.block};
-        p.layer = i;
-        p.bytes = sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.attn_conv_base, l.mlp_conv_base, l.q, l.k,
-                       l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj});
-        p.read_by_context = false;
-        out.push_back(std::move(p));
+        add_layer(b, "DFlash2", i, df.first_layer + i,
+                  sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.attn_conv_base, l.mlp_conv_base, l.q, l.k,
+                       l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj}),
+                  /*read_by_ctx=*/false);
       }
     } else if (blk.kind == FLYX_BLOCK_DSPINE) {
       const auto& sp = blk.dspine;
-      const std::string at = "drafter " + std::to_string(b);
-      DrafterWeightPart h;
-      h.name = at + " DSpine shared weights";
-      h.header_block = h.block = b;
-      h.blocks = {b};
-      h.bytes = sum({sp.hidden_norm.w, sp.norm.w, sp.fc, sp.codebook, sp.gate, sp.pred, sp.prev, sp.gate_bias});
+      DrafterWeightPart h =
+          make_header(b, "DSpine shared weights",
+                      sum({sp.hidden_norm.w, sp.norm.w, sp.fc, sp.codebook, sp.gate, sp.pred, sp.prev, sp.gate_bias}),
+                      /*read_by_ctx=*/true);
       if (sp.layers > 0 && sp.head_dim > 0)
-        h.bytes += align256(uint64_t(sp.layers) * uint64_t(sp.head_dim) * sizeof(float)) +
-                   2 * op_sizing::kBufferAlignBytes;
+        h.bytes += aligned_buf(uint64_t(sp.layers) * uint64_t(sp.head_dim) * sizeof(float));
       if (sp.hidden > 0 && sp.rank > 0)  // transposed last layer write_t [rank, hidden] bf16
-        h.bytes += align256(uint64_t(sp.hidden) * uint64_t(sp.rank) * sizeof(uint16_t)) +
-                   2 * op_sizing::kBufferAlignBytes;
+        h.bytes += aligned_buf(uint64_t(sp.hidden) * uint64_t(sp.rank) * sizeof(uint16_t));
       for (int i = 0; i < sp.layers; ++i) {
         const auto& l = d.blocks[sp.first_layer + i].dspine_layer;
         h.bytes += bytes(l.k) + bytes(l.v);
       }
-      h.read_by_context = true;
       h.draft_embed_read = draft_read(sp.embed, sp.head);
       out.push_back(std::move(h));
       for (int i = 0; i < sp.layers; ++i) {
         const auto& l = d.blocks[sp.first_layer + i].dspine_layer;
-        DrafterWeightPart p;
-        p.name = at + " DSpine layer " + std::to_string(i) + " weights";
-        p.header_block = b;
-        p.block = sp.first_layer + i;
-        p.blocks = {p.block};
-        p.layer = i;
-        p.bytes = sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.q, l.k, l.v, l.o, l.gate, l.up, l.down,
-                       l.read, l.write});
-        p.read_by_context = false;
-        out.push_back(std::move(p));
+        add_layer(b, "DSpine", i, sp.first_layer + i,
+                  sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.q, l.k, l.v, l.o, l.gate, l.up, l.down,
+                       l.read, l.write}),
+                  /*read_by_ctx=*/false);
       }
     } else if (blk.kind == FLYX_BLOCK_DSPARK) {
       const auto& sp = blk.dspark;
-      const std::string at = "drafter " + std::to_string(b);
-      DrafterWeightPart h;
-      h.name = at + " DSpark shared weights";
-      h.header_block = h.block = b;
-      h.blocks = {b};
-      h.bytes = sum({sp.tok_norm.w, sp.norm.w, sp.markov_ctx_norm.w, sp.mask_embd, sp.markov_ctx_mix, sp.markov_w1,
-                     sp.markov_w2, sp.markov_w2_b, sp.joint_proj, sp.joint_proj_b});
-      h.read_by_context = true;
-      out.push_back(std::move(h));
+      out.push_back(make_header(
+          b, "DSpark shared weights",
+          sum({sp.tok_norm.w, sp.norm.w, sp.markov_ctx_norm.w, sp.mask_embd, sp.markov_ctx_mix, sp.markov_w1,
+               sp.markov_w2, sp.markov_w2_b, sp.joint_proj, sp.joint_proj_b}),
+          /*read_by_ctx=*/true));
       for (int i = 0; i < sp.layers; ++i) {
         const auto& l = d.blocks[sp.first_layer + i].dspark_layer;
-        DrafterWeightPart p;
-        p.name = at + " DSpark layer " + std::to_string(i) + " weights";
-        p.header_block = b;
-        p.block = sp.first_layer + i;
-        p.blocks = {p.block};
-        p.layer = i;
-        p.bytes = sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.ctx_mix, l.q,
-                       l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down});
-        p.read_by_context = true;
-        out.push_back(std::move(p));
+        add_layer(b, "DSpark", i, sp.first_layer + i,
+                  sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.ctx_mix, l.q,
+                       l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down}),
+                  /*read_by_ctx=*/true);
       }
     } else if (blk.kind == FLYX_BLOCK_DV) {
       const auto& v = blk.dv;
-      const std::string at = "drafter " + std::to_string(b);
-      DrafterWeightPart h;
-      h.name = at + " DV shared weights";
-      h.header_block = h.block = b;
-      h.blocks = {b};
-      h.bytes = norm(v.norm) + sum({v.mask_emb, v.res_in, v.res_out, v.sel_a, v.sel_h, v.sel_b});
+      DrafterWeightPart h =
+          make_header(b, "DV shared weights",
+                      norm(v.norm) + sum({v.mask_emb, v.res_in, v.res_out, v.sel_a, v.sel_h, v.sel_b}),
+                      /*read_by_ctx=*/false);  // DV runs only in decode rounds (never during prefill)
       if (v.vocab > 0 && v.sel_rank > 0) {
         // Precomputed selector token tables sel_ta / sel_tb [2][vocab, sel_rank] float32.
-        h.bytes += align256(2 * uint64_t(v.vocab) * uint64_t(v.sel_rank) * sizeof(float)) +
-                   2 * op_sizing::kBufferAlignBytes;
+        h.bytes += aligned_buf(2 * uint64_t(v.vocab) * uint64_t(v.sel_rank) * sizeof(float));
       }
-      h.read_by_context = false;  // DV runs only in decode rounds (never during prefill)
       h.draft_embed_read = draft_read(v.embed, v.head);
       out.push_back(std::move(h));
       for (int i = 0; i < v.layers; ++i) {
         const auto& l = d.blocks[v.first_layer + i].dv_layer;
-        DrafterWeightPart p;
-        p.name = at + " DV layer " + std::to_string(i) + " weights";
-        p.header_block = b;
-        p.block = v.first_layer + i;
-        p.blocks = {p.block};
-        p.layer = i;
-        p.bytes = norm(l.norm) + norm(l.post_norm);
-        for (int li = 0; li < FLYX_LINS; ++li) p.bytes += bytes(l.lora[li].a) + bytes(l.lora[li].b);
-        p.read_by_context = false;
-        out.push_back(std::move(p));
+        uint64_t layer_bytes = norm(l.norm) + norm(l.post_norm);
+        for (int li = 0; li < FLYX_LINS; ++li) layer_bytes += bytes(l.lora[li].a) + bytes(l.lora[li].b);
+        add_layer(b, "DV", i, v.first_layer + i, layer_bytes, /*read_by_ctx=*/false);
       }
     }
   }

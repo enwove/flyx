@@ -30,15 +30,4 @@ void bind_qwen3_layer(Tables& T, Layer& y, const Name& dn, int j, int hidden, in
   y.down = T.weight(dn(p + "mlp.down"), {H, I});
 }
 
-// The drafter's context K/V: one cache a layer, of the drafter's heads.
-inline int draft_kv_state(Tables& T, int layers, int n_kv, int head_dim) {
-  flyx_state st{};
-  st.kind = FLYX_STATE_KV;
-  st.draft = 1;
-  st.layers = layers;
-  st.n_kv = n_kv;
-  st.head_dim = head_dim;
-  return T.state(st);
-}
-
 }  // namespace flyx::models::drafters

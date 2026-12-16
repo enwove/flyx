@@ -72,4 +72,24 @@ inline void check_config_target(const nlohmann::json& j, const TargetSpec& targe
     throw std::runtime_error(mismatch_msg(target));
 }
 
+// A drafter's context K/V state (one cache per layer, optional sliding window) or hidden-row ring state.
+inline int draft_kv_state(Tables& T, int layers, int n_kv, int head_dim, int window = 0) {
+  flyx_state st{};
+  st.kind = FLYX_STATE_KV;
+  st.draft = 1;
+  st.layers = layers;
+  st.n_kv = n_kv;
+  st.head_dim = head_dim;
+  st.window = window;
+  return T.state(st);
+}
+
+inline int draft_ring_state(Tables& T, int width) {
+  flyx_state ring{};
+  ring.kind = FLYX_STATE_RING;
+  ring.draft = 1;
+  ring.width = width;
+  return T.state(ring);
+}
+
 }  // namespace flyx::models::drafters

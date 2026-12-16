@@ -60,6 +60,20 @@ class GgufMeta {
   int count_or(const std::string& key, int fallback, int minimum = 1) const {
     return has(key) ? count(key, minimum) : fallback;
   }
+  // An integer scalar or uniform array of `expected_len` integers, each at least `minimum`.
+  int count_or_uniform(const std::string& key, int expected_len, int minimum = 1) const {
+    const auto& v = at(key);
+    if (v.is_number_integer()) return count(key, minimum);
+    if (!v.is_array() || v.size() != size_t(expected_len) || v.empty())
+      throw std::runtime_error("GGUF " + key + ": expected scalar or array of length " + std::to_string(expected_len));
+    if (!v[0].is_number_integer() || v[0] < minimum || v[0] > INT_MAX)
+      throw std::runtime_error("GGUF " + key + ": value out of range");
+    const int first = v[0].get<int>();
+    for (int i = 1; i < expected_len; ++i)
+      if (!v[size_t(i)].is_number_integer() || v[size_t(i)] != first)
+        throw std::runtime_error("GGUF " + key + ": non-uniform per-layer dimensions are not supported");
+    return first;
+  }
   // A positive number.
   double real_or(const std::string& key, double fallback) const {
     if (!has(key)) return fallback;

@@ -111,7 +111,8 @@ json dspark_config(const json& sc) {
   auto field = [&](const char* key) -> const json& { return dc.contains(key) ? dc.at(key) : sc.at(key); };
   const int64_t rank = field("markov_rank").get<int64_t>();
   std::string head = field("markov_head_type").get<std::string>();
-  std::transform(head.begin(), head.end(), head.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+  for (char& ch : head)
+    if (ch >= 'A' && ch <= 'Z') ch = char(ch - 'A' + 'a');
   if (rank <= 0 || head != "vanilla") throw std::runtime_error("DSpark: a vanilla Markov head (markov_rank > 0) is supported");
   std::vector<int64_t> taps;
   for (const auto& i : field("target_layer_ids")) {

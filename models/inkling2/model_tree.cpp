@@ -12,6 +12,7 @@
 
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/modelfile.h"
+#include "models/common/decoder_tree.h"
 #include "models/common/model_tree_builder.h"
 #include "models/gguf.h"
 
@@ -43,25 +44,11 @@ uint64_t items_total(const std::vector<WorkspaceItem>& items) {
   return sum;
 }
 
-int int_or_uniform_arr(const GgufMeta& m, const std::string& key, int expected_len, int min_v = 1) {
-  const auto& v = m.at(key);
-  if (v.is_number_integer()) return m.count(key, min_v);
-  if (!v.is_array() || v.size() != size_t(expected_len) || v.empty())
-    throw std::runtime_error("GGUF " + key + ": expected scalar or array of length " + std::to_string(expected_len));
-  const int first = v[0].get<int>();
-  for (int i = 1; i < expected_len; ++i)
-    if (v[size_t(i)].get<int>() != first)
-      throw std::runtime_error("GGUF " + key + ": non-uniform per-layer dimensions are not supported");
-  return first;
-}
+uint64_t a256(uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); }
 
 bool is_moe_dense_tensor(const char* suffix) {
   return std::strncmp(suffix, "ffn_", 4) == 0 || std::strncmp(suffix, "exp_probs_", 10) == 0 ||
          std::strncmp(suffix, "loop_ffn_", 9) == 0;
-}
-
-bool is_q8_block_dtype(int32_t dt) {
-  return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
 }
 
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
@@ -79,7 +66,6 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
   const uint64_t attn_k_max =
       looped ? std::max<uint64_t>({2 * H, q_dim, u(model_k_max)}) : std::max<uint64_t>(H, q_dim);
 
-  const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   std::vector<WorkspaceItem> loop_items;
   uint64_t ctrl_total_b = 0;
   if (looped) {
@@ -149,7 +135,6 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
       op_sizing::gemm_scratch_bytes(rows, int(moe_k_max), l.has_q8_dense || model_has_q8_gemm);
   const uint64_t moe_stage =
       op_sizing::moe_stage_bytes(mr, hidden, l.top_k, l.inter, prefill, l.expert_dtype, model_has_q8_experts);
-  const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   uint64_t ctrl_total_b = 0;
   if (looped) {
     const uint64_t ctrl_half = a256(r * 2 * H * sizeof(float));
@@ -234,10 +219,10 @@ bool read_inkling_tree_spec(const ModelFile& file, InklingTreeSpec* out, std::st
     out->head_tied = (head_w == nullptr);
     out->head_bytes = head_w ? head_w->nbytes : 0;
 
-    const int n_heads = int_or_uniform_arr(m, "attention.head_count", n_phys);
-    const int n_kv = int_or_uniform_arr(m, "attention.head_count_kv", n_phys);
+    const int n_heads = m.count_or_uniform("attention.head_count", n_phys);
+    const int n_kv = m.count_or_uniform("attention.head_count_kv", n_phys);
     const int head_dim = m.count_or("attention.key_length", out->hidden / n_heads);
-    const int inter = int_or_uniform_arr(m, "expert_feed_forward_length", n_phys);
+    const int inter = m.count_or_uniform("expert_feed_forward_length", n_phys);
     const int n_experts = m.count("expert_count");
     const int top_k = m.count("expert_used_count");
     const int d_rel = m.count("attention.relative_length");
@@ -287,18 +272,16 @@ bool read_inkling_tree_spec(const ModelFile& file, InklingTreeSpec* out, std::st
             std::strstr(suffix, "gate_exps.weight") != nullptr) {
           ls.expert_dtype = static_cast<flyx_dtype>(tv->dtype);
         }
-        // Any GGML block-quantized expert tensor (e.g. Q8_0 down alongside NVFP4 gate_up) makes
-        // backend RowNeeds::q8 true, adding 24 MiB kQ8PrefillPartsFloats to GEMM scratch.
-        if (is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
       } else if (is_moe_dense_tensor(suffix)) {
         ls.moe_dense_bytes += tv->nbytes;
-        if (is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
       } else {
         ls.attn_dense_bytes += tv->nbytes;
-        if (is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
       }
+      // Any GGML block-quantized tensor (dense or expert, e.g. Q8_0 down alongside NVFP4 gate_up) makes
+      // backend RowNeeds::q8 true, adding 24 MiB kQ8PrefillPartsFloats to GEMM scratch.
+      if (common::is_q8_block_dtype(tv->dtype)) ls.has_q8_dense = true;
     }
-    if (is_q8_block_dtype(embed->dtype) || (head_w && is_q8_block_dtype(head_w->dtype))) {
+    if (common::is_q8_block_dtype(embed->dtype) || (head_w && common::is_q8_block_dtype(head_w->dtype))) {
       for (auto& ls : out->layers) ls.has_q8_dense = true;
     }
     return true;
@@ -365,7 +348,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
   bool model_has_q8_gemm = spec.extra_q8_gemm;
   for (const auto& ls : spec.layers) {
     if (ls.expert_dtype != FLYX_DT_NVFP4 && ls.expert_dtype != FLYX_DT_GGML_NVFP4) model_has_q8_experts = true;
-    if (ls.has_q8_dense || is_q8_block_dtype(ls.expert_dtype)) model_has_q8_gemm = true;
+    if (ls.has_q8_dense || common::is_q8_block_dtype(ls.expert_dtype)) model_has_q8_gemm = true;
   }
 
   ModuleNode root = tb.make_node("Inkling-2", ModuleKind::model);
@@ -561,7 +544,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     if (!attn || !moe) continue;
     PhysicalLayerSpec ps = layer_spec_from_nodes(*layer_node, *attn, *moe);
     if (ps.expert_dtype != FLYX_DT_NVFP4 && ps.expert_dtype != FLYX_DT_GGML_NVFP4) model_has_q8_experts = true;
-    if (ps.has_q8_dense || is_q8_block_dtype(ps.expert_dtype)) model_has_q8_gemm = true;
+    if (ps.has_q8_dense || common::is_q8_block_dtype(ps.expert_dtype)) model_has_q8_gemm = true;
     phys_specs[p] = ps;
   }
 

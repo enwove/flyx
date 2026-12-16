@@ -241,18 +241,8 @@ int build_eagle4(Tables& T, const Eagle4Spec& spec, const TargetSpec& t) {
   b.head = T.weight(dn("draft.head"), {spec.rows, H});
   b.cand_down = T.weight(dn("draft.cand_down"), {b.cand_rank, H});
   b.cand_up = T.weight(dn("draft.cand_up"), {spec.rows, b.cand_rank});
-  flyx_state st{};
-  st.kind = FLYX_STATE_KV;
-  st.draft = 1;
-  st.layers = 1;
-  st.n_kv = b.n_kv;
-  st.head_dim = b.head_dim;
-  b.kv = T.state(st);  // every position's: its window is the attention's (flyx_eagle4_block.window)
-  flyx_state ring{};
-  ring.kind = FLYX_STATE_RING;
-  ring.draft = 1;
-  ring.width = H;
-  b.ring = T.state(ring);
+  b.kv = draft_kv_state(T, 1, b.n_kv, b.head_dim);  // every position's: its window is the attention's (flyx_eagle4_block.window)
+  b.ring = draft_ring_state(T, H);
   flyx_block blk{};
   blk.kind = FLYX_BLOCK_EAGLE4;
   blk.eagle4 = b;
