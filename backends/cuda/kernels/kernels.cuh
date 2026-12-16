@@ -2929,9 +2929,6 @@ struct ResidentRoutes {
 constexpr int kGatherPlanPairs = 1024;
 void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, int copies, int* out_ids,
                  int* copy_slot, cudaStream_t st);
-// Bytes from one expert page to another, copied by a kernel: once the CPU's workers may read a host-located page,
-// the driver can take a cudaMemcpy that touches it for a CPU copy and fault writing device memory.
-void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st);
 
 // ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
 // A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a

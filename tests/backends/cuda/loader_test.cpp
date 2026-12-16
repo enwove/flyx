@@ -683,162 +683,6 @@ void single_row_bank_and_gather() {
   }
 }
 
-// A page move the driver refuses part way (WDDM does, now and then): each remap of exchange_expert_backing,
-// relocate_expert_page and replace_expert_view_page refused in turn throws PageMoveRefused with the handles as before
-// the call; remap_expert_page then maps each page as those handles say, its bytes where they were; the same move again,
-// unrefused, goes through.
-void page_move_faults() {
-  const size_t gran = vmm_granularity();
-  DevicePieces first, second;  // page 0 device memory, page 1 host memory
-  auto* a = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &first));
-  auto* b = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &second));
-  if (!a || !b) {
-    std::printf("  skip page move faults: the driver maps no expert pages\n");
-    return;
-  }
-  std::vector<uint8_t> bytes(gran);
-  auto fill = [&](uint8_t* p, int v) {
-    CK(cudaMemset(p, v, gran));
-    CK(cudaDeviceSynchronize());
-  };
-  auto reads = [&](const uint8_t* p, int v) {
-    CK(cudaMemcpy(bytes.data(), p, gran, cudaMemcpyDeviceToHost));
-    return std::all_of(bytes.begin(), bytes.end(), [&](uint8_t x) { return x == v; });
-  };
-  auto refused = [](auto&& move) {
-    try {
-      move();
-    } catch (const PageMoveRefused&) {
-      vmm_fault_for_test(0, 0, 0);
-      return true;
-    }
-    vmm_fault_for_test(0, 0, 0);
-    return false;
-  };
-  constexpr int kRefusal = CUDA_ERROR_OUT_OF_MEMORY;
-  fill(a, 0x45);
-  fill(b, 0x11);
-  fill(b + gran, 0x98);
-  for (int call = 1; call <= 6; ++call) {  // two unmaps, two maps, two grants
-    const auto device = first.handles[0], host = second.handles[1];
-    vmm_fault_for_test(call, 1, kRefusal);
-    require(refused([&] { exchange_expert_backing(first, 0, second, 1); }) && first.handles[0] == device &&
-                second.handles[1] == host,
-            "a refused exchange keeps both handles");
-    require(remap_expert_page(first, 0, device) && remap_expert_page(second, 1, host) && reads(a, 0x45) &&
-                reads(b + gran, 0x98),
-            "the pages of a refused exchange mapped back read their bytes");
-  }
-  exchange_expert_backing(first, 0, second, 1);
-  require(reads(a, 0x98) && reads(b + gran, 0x45), "the exchange, unrefused, swaps the backings");
-  fill(a + gran, 0x33);
-  for (int call = 1; call <= 5; ++call) {  // the staging address's map and grant, the page's unmap, map and grant
-    const auto host = first.handles[1];
-    vmm_fault_for_test(call, 1, kRefusal);
-    require(refused([&] { relocate_expert_page(first, 1, true); }) && first.handles[1] == host,
-            "a refused relocation keeps the page's handle");
-    require(remap_expert_page(first, 1, host) && reads(a + gran, 0x33), "a refused relocation's page mapped back");
-  }
-  // A copy the device refuses for memory (WDDM, while the machine's memory is short): OutOfDeviceMemory to the device,
-  // OutOfHostMemory to host memory, the page's handle and bytes as they were with no remap, and no error left for a
-  // later call; any other error a plain failure (fail_exception's to tell).  Before, every one was a plain failure,
-  // which failed the mapped placement for good.
-  for (const bool to_device : {true, false}) {
-    const size_t pg = to_device ? 1 : 0;  // page 1 to the device, page 0 (the exchange's: 0x98) to host memory
-    const auto handle = first.handles[pg];
-    expert_copy_fault_for_test(1, 1, int(cudaErrorMemoryAllocation));
-    bool memory = false;
-    try {
-      relocate_expert_page(first, pg, to_device);
-    } catch (const OutOfDeviceMemory&) {
-      memory = to_device;
-    } catch (const OutOfHostMemory&) {
-      memory = !to_device;
-    }
-    expert_copy_fault_for_test(0, 0, 0);
-    require(memory && first.handles[pg] == handle && cudaGetLastError() == cudaSuccess &&
-                reads(a + pg * gran, pg ? 0x33 : 0x98),
-            "a copy refused for memory: the memory's refusal, the page's handle and bytes as they were");
-  }
-  {
-    const auto handle = first.handles[1];
-    expert_copy_fault_for_test(1, 1, int(cudaErrorLaunchOutOfResources));
-    bool plain = false;
-    try {
-      relocate_expert_page(first, 1, true);
-    } catch (const CudaError&) {
-    } catch (const PageMoveRefused&) {
-    } catch (const std::runtime_error&) {
-      plain = true;
-    }
-    expert_copy_fault_for_test(0, 0, 0);
-    require(plain && first.handles[1] == handle && reads(a + gran, 0x33), "a copy refused otherwise: a plain failure");
-  }
-  const auto host = first.handles[1];
-  relocate_expert_page(first, 1, true);
-  require(first.handles[1] != host && reads(a + gran, 0x33), "the relocation, unrefused, keeps the page's bytes");
-#ifdef _WIN32
-  DevicePieces batch;
-  auto* base = static_cast<uint8_t*>(expert_pages(3 * gran, 3 * gran, &batch));
-  require(base, "allocate three device pages for batched relocation");
-  for (size_t i = 0; i < 3; ++i) fill(base + i * gran, int(0x40 + i));
-  const std::array<size_t, 3> order{2, 0, 1};
-  std::vector<size_t> committed;
-  size_t changing = SIZE_MAX;
-  LentPages lent;
-  lent.set(true);
-  ExpertRelocationStaging staging;
-  relocate_expert_pages(batch, order, false, &lent, staging, changing, [](size_t) {});
-  require(lent.kept() == order.size(), "the batched lend keeps all three device handles");
-  const auto original = batch.handles;
-  auto move = [&](std::span<const size_t> pages) {
-    relocate_expert_pages(batch, pages, true, &lent, staging, changing,
-                          [&](size_t index) { committed.push_back(pages[index]); });
-  };
-  vmm_fault_for_test(3, 1, kRefusal);  // fail the second staging map, before any original VA is touched
-  require(refused([&] { move(order); }) && changing == SIZE_MAX && committed == std::vector<size_t>{2} &&
-              batch.handles[0] == original[0] && batch.handles[1] == original[1] && batch.handles[2] != original[2],
-          "a staging refusal still commits the copied prefix and leaves the other pages alone");
-  const auto rest = std::span<const size_t>(order).subspan(1);
-  vmm_fault_for_test(11, 1, kRefusal);  // four staging calls, two cleanup unmaps, three first-page calls, then unmap/map
-  require(refused([&] { move(rest); }) && changing == 1 && committed == std::vector<size_t>{2, 0} &&
-              batch.handles[0] != original[0] && batch.handles[1] == original[1],
-          "a commit refusal reports the page to repair and retains earlier commits");
-  require(remap_expert_page(batch, changing, original[changing]), "restore the refused page's original backing");
-  move(rest.subspan(1));
-  require(changing == SIZE_MAX && lent.kept() == 0 && committed == std::vector<size_t>{2, 0, 1},
-          "the refused page can be retried and all loan handles are used");
-  for (size_t i = 0; i < 3; ++i)
-    require(batch.handles[i] != original[i] && reads(base + i * gran, int(0x40 + i)), "batched relocation keeps bytes");
-  {  // A batch's copy refused for memory: OutOfHostMemory (to host memory), no page committed, the staging cleared.
-    const auto before = batch.handles;
-    std::vector<size_t> done;
-    expert_copy_fault_for_test(1, 1, int(cudaErrorMemoryAllocation));
-    bool memory = false;
-    try {
-      relocate_expert_pages(batch, order, false, nullptr, staging, changing, [&](size_t i) { done.push_back(i); });
-    } catch (const OutOfHostMemory&) {
-      memory = true;
-    }
-    expert_copy_fault_for_test(0, 0, 0);
-    require(memory && done.empty() && changing == SIZE_MAX && staging.address == 0 && batch.handles == before &&
-                cudaGetLastError() == cudaSuccess,
-            "a batch's copy refused for memory: the memory's refusal, no page committed, the staging cleared");
-    for (size_t i = 0; i < 3; ++i) require(reads(base + i * gran, int(0x40 + i)), "a refused batch's pages read");
-  }
-#endif
-  DevicePieces view;
-  auto* v = static_cast<uint8_t*>(expert_page_view({first.handles[0], first.handles[1]}, &view));
-  require(v != nullptr, "a view of the pages");
-  for (int call = 1; call <= 3; ++call) {  // the view page's unmap, map and grant
-    vmm_fault_for_test(call, 1, kRefusal);
-    require(refused([&] { replace_expert_view_page(view, 0, second.handles[0]); }), "a refused view page");
-    require(remap_expert_page(view, 0, first.handles[0]) && reads(v, 0x98), "a refused view page mapped back");
-  }
-  replace_expert_view_page(view, 0, second.handles[0]);
-  require(reads(v, 0x11) && reads(v + gran, 0x33), "the view page, unrefused, reads its new backing");
-}
-
 // The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
 // never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
 // Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
@@ -1017,11 +861,9 @@ int sticky_main() {
   require(cudaMalloc(&huge, size_t(1) << 50) != cudaSuccess, "a refused allocation");
   require(fail_exception(CudaError("cudaMalloc: out of memory"), "test: ") == -1 && !device_lost(),
           "an error the context does not keep: -1, nothing latched");
-  uint8_t* src = nullptr;
-  CK(cudaMalloc(&src, 4096));
-  copy_page_bytes(reinterpret_cast<void*>(uintptr_t(0x1000)), src, 4096, nullptr);
+  scale_rows(reinterpret_cast<float*>(uintptr_t(0x1000)), 1024, 1024, 2.f, 1, nullptr);
   const cudaError_t e = cudaDeviceSynchronize();
-  require(e != cudaSuccess, "a copy to an illegal address faults");
+  require(e != cudaSuccess, "a write to an illegal address faults");
   const int rc = fail_exception(CudaError(std::string("cudaStreamSynchronize: ") + cudaGetErrorString(e)), "test: ");
   require(rc == FLYX_ERR_DEVICE && device_lost() && g_error.find("restart flyx") != std::string::npos &&
               g_error.find("cudaStreamSynchronize") != std::string::npos,
@@ -8270,7 +8112,6 @@ int main(int argc, char** argv) {
     memory_figures();
     pieces_and_alias();
     arena_packing();
-    page_move_faults();
     round_planes_placement();
     explicit_pinned_cap_sessions();
     pinned_commit_bound();

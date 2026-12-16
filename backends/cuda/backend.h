@@ -324,7 +324,7 @@ struct BackendOptions {
   // The CPU cold-expert path queues a visit's weighted sum before the CPU computes, the sum waiting on the GPU for the
   // host's word that the CPU's rows are written, so no launch stands between the CPU's end and the sum.
   bool expert_cpu_handoff = true;
-  // ... and a decode round's visits leave that host side to a thread of its own (cold_driver.h), so the round's launch
+  // ... and a decode round's visits leave that host side to a thread of its own, so the round's launch
   // returns once its GPU work is queued and the engine reads the round before while the CPU computes this one.
   bool expert_cpu_driver = true;
   // The hybrid cold experts (weight-offload.md): rounds hand part of their host experts' gate|up to the CPU (1; 0
@@ -799,28 +799,6 @@ inline double load_clock() {
 // tensor's blocks at load is the CPU's work, and the threads' reads of the file keep the disk busy.
 void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn);
 
-// keep_lent_pages (ABI 75): the device pages a prefill loan's lend frees (relocate_expert_page), kept while on for
-// its temporary plan's buffers (lent_pages_range) and, once that plan is freed, for the grow that returns them, so a
-// loan neither frees nor takes device memory.  Windows gave back as free memory about half of what a lend freed (NVML's
-// and cudaMemGetInfo's alike, unchanged 5 s later), and placed the 8 MiB pieces of a workspace taken again past it in
-// host memory: Inkling-2-Mini NVFP4, a 32K-token prompt, 2048-row loan passes, RTX 5070 Ti 16 GB, driver 610.88: 17 and
-// 18 of the workspace's 39 chunks of 32 MiB written at 40 to 150 GB/s, not some 800, its first pass 41.7 s, not 0.2.
-// Each a granule's handle, unmapped; off frees them.  Its lock is taken last.
-struct LentPages {
-  std::mutex mu;
-  bool on = false;
-  std::vector<unsigned long long> handles;
-  LentPages() = default;
-  LentPages(const LentPages&) = delete;
-  LentPages& operator=(const LentPages&) = delete;
-  ~LentPages() { set(false); }
-  void set(bool keep);                // off: the kept pages freed
-  bool take(unsigned long long* h);   // a kept page, if any
-  bool keep(unsigned long long h);    // kept (while on); false: the caller frees it
-  size_t kept();                      // the pages kept
-  void free_kept();                   // the pages kept freed, keeping on (runtime/tiers.cpp, as the above)
-};
-
 // Device memory as one address range mapped from pieces of kPieceBytes (the last one shorter), so Windows places it
 // as it does allocations that small (kPiecesFloor); freed with the object.  alias: one piece of the granularity
 // mapped at every offset, for a sequence that is only captured, never run (graphs.cpp count_round_graphs).
@@ -830,7 +808,6 @@ struct DevicePieces {
   size_t mapped = 0;  // of it mapped so far (what release unmaps)
   std::vector<unsigned long long> handles;
   bool granule_mappings = false;
-  LentPages* lent = nullptr;  // release() gives the handles to it while it keeps pages (lent_pages_range)
   DevicePieces() = default;
   DevicePieces(const DevicePieces&) = delete;
   DevicePieces& operator=(const DevicePieces&) = delete;
@@ -845,11 +822,6 @@ void* device_pieces(size_t bytes, DevicePieces* out, const std::source_location&
 void* device_alias(size_t bytes, DevicePieces* out, const std::source_location& where = std::source_location::current());
 void* expert_pages(size_t total, size_t resident, DevicePieces* out, std::span<const uint8_t> placement = {},
                    const std::source_location& where = std::source_location::current());
-// `bytes` of device memory a granule a page, the pages `lent` keeps first, new ones for the rest (device_room's for
-// them); its release gives them back to `lent` while it keeps pages.  Null as device_pieces; throws as it does.
-void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent, const std::source_location& where = std::source_location::current());
-// A contiguous view of existing granule handles. The mappings borrow their backing.
-void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
 // Device memory a model's weights are carved from while it binds them (ModelAllocations::packing): one range of
 // addresses as large as the device, reserved at the first carve and mapped in pieces as the carving reaches them, so
 // each weight takes what it asks, 256-byte aligned.  cudaMalloc gives each allocation of 2 MiB or more whole 2 MiB
@@ -865,52 +837,12 @@ struct DeviceArena {
   // caller allocates the weight alone).  Throws OutOfDeviceMemory where a piece finds no room (device_room).
   void* carve(size_t bytes);  // runtime/tiers.cpp
 };
-// The page moves below remap expert pages at quiescence.  Where the driver refuses one of their remaps they throw
-// PageMoveRefused, the handles they keep as before the call (the page's mapping then maybe gone: remap_expert_page
-// puts the handle the caller's tables name back); another error (a copy's) a std::runtime_error.
-void replace_expert_view_page(DevicePieces& view, size_t page, unsigned long long handle);
-// The two pages' backings swapped (their handles, once both are mapped again).
-void exchange_expert_backing(DevicePieces& a, size_t ai, DevicePieces& b, size_t bi);
-// The page's backing moved to the device (to_device) or to pinned host memory, its bytes kept: a new piece at the other
-// location, the bytes copied into it, the page's own address remapped onto it and the old piece released.  The address
-// stays, so captured graphs stay valid.  Throws OutOfDeviceMemory where the device has no room for the piece.  Only
-// at quiescence (no round reads the page).  `lent` (keep_lent_pages): a page to the device takes a kept page before a
-// new one, and one to host memory leaves its device page kept, not freed, while it keeps pages.  A copy the device
-// refuses for memory throws OutOfDeviceMemory (to_device) or OutOfHostMemory with the page as it was, as a refused
-// piece does: CUDA keeps no such error, and WDDM refuses a copy while the machine's memory is short.
-void relocate_expert_page(DevicePieces& pieces, size_t page, bool to_device, LentPages* lent = nullptr);
-// The batch's VA remains owned by the model if cleanup is refused. Its mapped pages form a prefix.
-struct ExpertRelocationStaging {
-  unsigned long long address = 0;
-  size_t bytes = 0, mapped = 0;
-  ExpertRelocationStaging() = default;
-  ExpertRelocationStaging(const ExpertRelocationStaging&) = delete;
-  ExpertRelocationStaging& operator=(const ExpertRelocationStaging&) = delete;
-  ~ExpertRelocationStaging();
-  int clear();  // zero on success, otherwise the driver's result, with unfinished cleanup retained
-  void release();  // throws PageMoveRefused while unfinished cleanup is still owned
-};
-// Relocate a plane's pages in order, reducing the batch size if its staging reservation is refused.
-// The callback publishes a committed page's residency and prompt aliases.
-// On failure, changing is the page whose original VA or aliases need repair, or SIZE_MAX if none do.  A batch's copy
-// the device refuses for memory throws as relocate_expert_page's does, the batch's pages as they were.
-void relocate_expert_pages(DevicePieces& pieces, std::span<const size_t> pages, bool to_device, LentPages* lent,
-                           ExpertRelocationStaging& staging, size_t& changing,
-                           const std::function<void(size_t)>& committed);
-// The page mapped at its address to `handle` again, readable and writable by the device (whatever was there unmapped
-// first; a few tries): after a refused move, the handle the caller's tables name.  False where the driver still
-// refuses.  Its own driver calls take no injected fault (vmm_fault_for_test).
-bool remap_expert_page(DevicePieces& pieces, size_t page, unsigned long long handle) noexcept;
-// Testing (the moves above, as WDDM refuses a remap now and then): the driver calls of page moves, and those making the
-// host pages of expert_pages, numbered from 1 once armed, calls `first` to `first + count - 1` fail with `result` (a
-// CUresult) instead of reaching the driver; `count` 0 disarms.  Off unless a test arms it.
+// Testing: the driver calls making the host pages of expert_pages, numbered from 1 once armed, calls `first` to
+// `first + count - 1` fail with `result` (a CUresult) instead of reaching the driver; `count` 0 disarms.  Off unless a
+// test arms it.
 void vmm_fault_for_test(int first, int count, int result);
 // Testing: the driver calls vmm_fault_for_test has counted since it was last armed.
 int vmm_fault_calls_for_test();
-// Testing (a relocation's copy refused, as WDDM refuses one while the machine's memory is short): the waits for
-// relocate_expert_page's and relocate_expert_pages' copies, numbered from 1 once armed, waits `first` to
-// `first + count - 1` answer `error` (a cudaError_t) after the copies ran; `count` 0 disarms.
-void expert_copy_fault_for_test(int first, int count, int error);
 // Testing (a copy refused, as WDDM refuses one while the machine's memory is short): the next flyx_seq::qsa_collect
 // answers `error` (a cudaError_t) after its copies ran, once; 0 disarms.  cudaErrorMemoryAllocation and
 // cudaErrorInvalidValue come from calls the runtime refuses, so its last error is what a real refusal leaves (CK clears
@@ -1208,7 +1140,6 @@ struct flyx_bmodel : ModelAllocations {
   bool prefill_dirty = false;           // true when prefill workspace was written by vision or resized since last prefill
   size_t prefill_bytes = 0;
   std::atomic<size_t> owned_prefill_bytes{0}; // temporary plan-owned wide prefill buffers currently allocated
-  flyx::cuda::LentPages lent_pages;          // keep_lent_pages: a prefill loan's device pages between its moves
   int* prefill_tok_host = nullptr;           // pinned staging for passes wider than s->rows_cap (under prefill_mu)
   size_t prefill_tok_host_cap = 0;
   // Shared prefill staging for QSA layers' host K/V ([sink, base) in 1 or 2 slots, double-buffered across QSA layers):

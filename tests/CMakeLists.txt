@@ -1085,7 +1085,6 @@ if(TARGET flyx-cuda)
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_work_executor.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_driver.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
   if(MSVC)
@@ -1100,7 +1099,6 @@ if(TARGET flyx-cuda)
     target_sources(cuda_op_test PRIVATE backends/cuda/op_test_dv.cu)
   endif()
   target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)
-  target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid)
