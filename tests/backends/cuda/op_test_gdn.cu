@@ -61,7 +61,7 @@ struct TestKv {
   bool fp8 = false;
 };
 
-static TestKv make_test_kv(int positions, int nkv, int hd, bool fp8) {
+static TestKv make_test_kv(int positions, int nkv, int hd, bool fp8, int zero_scale_rows = 0) {
   TestKv out;
   out.fp8 = fp8;
   const size_t n = size_t(positions) * nkv * hd;
@@ -75,6 +75,7 @@ static TestKv make_test_kv(int positions, int nkv, int hd, bool fp8) {
     std::uniform_int_distribution<int> code(0, 0x7e);
     std::uniform_real_distribution<double> scale(0.01, 0.02);
     for (size_t i = 0; i < out.ks.size(); ++i) out.ks[i] = float(scale(rng)), out.vs[i] = float(scale(rng));
+    std::fill_n(out.vs.begin(), size_t(zero_scale_rows) * nkv, 0.f);
     for (size_t i = 0; i < n; ++i) {
       out.kc[i] = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
       out.vc[i] = uint8_t(code(rng) | (rng() & 1 ? 0x80 : 0));
@@ -753,11 +754,12 @@ void test_qsa_decode_tc() {
     for (int hd : {128, 256})
       for (int G : {1, 2, 4, 6, 8})
         for (bool fp8 : {false, true})
-          for (int base : {30, 8191}) {
+          // At 16 keys the first FP8 value tile has only zero scales. Then one and two live lanes follow.
+          for (const auto [base, zero_scale_rows] : {std::pair{15, 16}, std::pair{30, 0}, std::pair{8191, 0}}) {
             seed("qsa decode tc", hd, G, fp8, base);
             const int nh = G * nkv;
             const SparseIndex ix = make_ix(keep);
-            TestKv tkv = make_test_kv(base + R, nkv, hd, fp8);
+            TestKv tkv = make_test_kv(base + R, nkv, hd, fp8, zero_scale_rows);
             std::vector<int> sel(size_t(R) * keep);
             std::vector<std::vector<int>> keys(R);
             for (int r = 0; r < R; ++r) {

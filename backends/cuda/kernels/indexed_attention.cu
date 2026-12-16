@@ -32,10 +32,9 @@ __device__ __forceinline__ int axis(int pair, MRoPE rope) {
   return pair < rope.sec[0] ? 0 : pair < rope.sec[0] + rope.sec[1] ? 1 : 2;
 }
 
-__device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-  return v;
+// FP8 scales and absolute maxima are nonnegative. Their binary32 bit patterns have the same order.
+__device__ __forceinline__ float warp_max_nonnegative(float v) {
+  return __int_as_float(__reduce_max_sync(0xffffffffu, __float_as_int(v)));
 }
 
 __device__ float prepare_query(float raw, float* sh, SparseIndex ix, const float* weights, const int* coords) {
@@ -120,7 +119,7 @@ __device__ void store_group_key_warp(const IndexCache& cache, int g, int dim, co
 #pragma unroll
     for (int e = 0; e < E; ++e)
       if (lane + 32 * e < dim) amax = fmaxf(amax, fabsf(k[e]));
-    amax = warp_max(amax);
+    amax = warp_max_nonnegative(amax);
     const float sc = amax / 448.f;
     uint8_t* dst = static_cast<uint8_t*>(cache.groups) + size_t(g) * dim;
 #pragma unroll
@@ -144,7 +143,7 @@ __device__ void round_group_key_warp(int dim, float (&k)[E]) {
 #pragma unroll
     for (int e = 0; e < E; ++e)
       if (lane + 32 * e < dim) amax = fmaxf(amax, fabsf(k[e]));
-    amax = warp_max(amax);
+    amax = warp_max_nonnegative(amax);
     const float sc = amax / 448.f;
 #pragma unroll
     for (int e = 0; e < E; ++e) {
@@ -1564,9 +1563,7 @@ struct QsaProbabilities {
                                           float (&o)[KSW][4]) {
     float pscale = kQsaPScale, ocorr = 1.f;
     if constexpr (FP8) {
-      float big = (lane < KT && key0 + lane < k_end) ? scales[lane] : 0.f;
-#pragma unroll
-      for (int x = 16; x > 0; x >>= 1) big = fmaxf(big, __shfl_xor_sync(0xffffffffu, big, x));
+      const float big = warp_max_nonnegative(lane < KT && key0 + lane < k_end ? scales[lane] : 0.f);
       int eb = INT_MIN;
       if (big > 0.f) frexpf(big, &eb);
       if (eb > ve) {
