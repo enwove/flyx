@@ -1658,6 +1658,36 @@ void test_decode_pool_room_counts_against_padding() {
   }
 }
 
+// The budget published to the backend is the limit the layout was placed under: a decode pool that keeps a slot in its
+// swap room past the budget is admitted by the backend too, while a prefill pass gets no room on top of its budget.
+void test_decode_pool_room_published_to_backend() {
+  {
+    Fixture f;
+    f.alloc.set_decode_pool_fragment_bytes(16 * kMiB);
+    const UnifiedPlan p = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD007);
+    PoolLayout old;
+    old.slots.push_back({tiny_ids().embed, 56 * kMiB, 4 * kMiB, true});
+    old.end_bytes = 60 * kMiB;
+    f.alloc.seed_decode_pool_layout(*p.manifest, old);
+    AllocateRequest r = f.req(&p);
+    r.device_budget_ceiling_bytes = need_device(p.walk_result);
+    CHECK(f.alloc.prepare(r).ok);
+    CHECK(f.mock.pool_end <= f.mock.last_device_budget_bytes);
+    CHECK(f.mock.last_device_budget_bytes == r.device_budget_ceiling_bytes + 16 * kMiB);
+  }
+  {
+    Fixture f;
+    f.alloc.set_decode_pool_fragment_bytes(16 * kMiB);
+    const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xB121);
+    BudgetProbe probe;
+    probe.answer = device_budget(100 * kMiB);
+    AllocateRequest r = f.req(&pf);
+    r.budget_for_shape = probe.fn();
+    r.device_budget_ceiling_bytes = 80 * kMiB;
+    CHECK(f.alloc.prepare(r).ok && f.mock.last_device_budget_bytes == 80 * kMiB);
+  }
+}
+
 // Prefill on a roomy device raises soft_ceil (clamped to hard_ceil) when displaced decode slots exceed interior
 // holes above floor, keeping non-overlapping stationary decode weights at their exact decode offsets instead of
 // cascading a full-pool slide.
@@ -1782,6 +1812,7 @@ int main() {
   test_device_budget_bytes_forwarded_to_backend();
   test_pool_padding_obeys_live_budget();
   test_decode_pool_room_counts_against_padding();
+  test_decode_pool_room_published_to_backend();
   test_prefill_stationary_soft_ceil_no_cascade();
   test_multi_session_batched_decode_fast_path();
   std::printf("plan_allocator_facts_test: %d checks, %d failures\n", g_checks, g_fails);
