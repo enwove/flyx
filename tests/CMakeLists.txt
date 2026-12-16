@@ -912,6 +912,47 @@ set_property(TEST chat APPEND PROPERTY FIXTURES_REQUIRED gguf_assets)
 # Its section 14 packs a file from the GGUF assets.
 set_tests_properties(elastic_load PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets")
 
+# Pull-ahead depth x residency joint search (pure CPU, no CUDA).
+flyx_add_unit_test(residency_depth_test core/plan/residency_depth_test.cpp)
+add_test(NAME residency_depth COMMAND residency_depth_test)
+
+# The unified path's session admission (ABI 113; pure CPU: scripted ports over real ledgers, no engine).
+flyx_add_unit_test(paged_admission_test core/session/paged_admission_test.cpp)
+add_test(NAME paged_admission COMMAND paged_admission_test)
+
+# Prefill in-place reads leave device memory: roofline terms and per-object credits (pure CPU).
+flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
+add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
+
+# A session's hosted K/V fetch (KvHome::hosted_qsa, a model-level quote) on the prefill transfer timeline (pure CPU).
+flyx_add_unit_test(hosted_fetch_test core/plan/hosted_fetch_test.cpp)
+add_test(NAME hosted_fetch COMMAND hosted_fetch_test)
+
+# Qwen4's tree route as open_model gives it on the tiny qwen4exp fixtures.
+flyx_add_unit_test(qwen4exp_route_test models/qwen4exp_route_test.cpp)
+add_test(NAME qwen4exp_route COMMAND qwen4exp_route_test ${qwen4exp_assets})
+set_tests_properties(qwen4exp_route PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+
+# A session's K/V geometry from ABI 113's seq_kv_geometry, fixed objects, and adapter carve sizing (pure CPU).
+flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)
+add_test(NAME seq_geometry COMMAND seq_geometry_test)
+flyx_add_unit_test(fixed_objects_test core/interfaces/fixed_objects_test.cpp)
+add_test(NAME fixed_objects COMMAND fixed_objects_test)
+flyx_add_unit_test(adapter_sizing_test core/interfaces/adapter_sizing_test.cpp)
+add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
+
+# The committed sessions' budget (pure CPU, no CUDA).
+flyx_add_unit_test(committed_sessions_test core/exec/committed_sessions_test.cpp Threads::Threads)
+add_test(NAME committed_sessions COMMAND committed_sessions_test)
+
+# The bound session's K/V geometry through every runtime plan, projection and cache (pure CPU, no CUDA).
+flyx_add_unit_test(kv_geometry_identity_test core/exec/kv_geometry_identity_test.cpp)
+add_test(NAME kv_geometry_identity COMMAND kv_geometry_identity_test)
+
+# A visit's packed Strata copy (kv_draft) against the cache a sequence sizes (pure CPU, no CUDA).
+flyx_add_unit_test(kv_draft_fit_test backends/cuda/runtime/paged/kv_draft_fit_test.cpp)
+add_test(NAME kv_draft_fit COMMAND kv_draft_fit_test)
+
 # The tests that need the GPU (label gpu): the ones below, and those above that take the CUDA backend too.
 get_property(flyx_cpu_tests DIRECTORY PROPERTY TESTS)
 if(TARGET flyx-cuda)
@@ -1262,77 +1303,3 @@ if(TARGET flyx-cuda)
                     APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()
-
-# Pull-ahead depth x residency joint search: depth is not monotone, budgets/links flip the best depth, and
-# depth 1 fixed misses the joint optimum (pure CPU, no CUDA). Appended after flyx_finish_test_labels(), so
-# its labels are set by hand here.
-flyx_add_unit_test(residency_depth_test core/plan/residency_depth_test.cpp)
-add_test(NAME residency_depth COMMAND residency_depth_test)
-set_property(TEST residency_depth APPEND PROPERTY LABELS unit quick)
-
-# The unified path's session admission (ABI 113): an OWNER build at its exact bill, one the paged K/V slots refuse busy
-# re-admitted once as OFF, OFF over the budget refused with nothing leased, no promotion of an OFF session, and the
-# admitted geometry on every request of the binding (pure CPU: scripted ports over real ledgers, no engine).  Appended
-# after flyx_finish_test_labels(), so its labels are set by hand here.
-flyx_add_unit_test(paged_admission_test core/session/paged_admission_test.cpp)
-add_test(NAME paged_admission COMMAND paged_admission_test)
-set_property(TEST paged_admission APPEND PROPERTY LABELS unit quick)
-
-# Prefill in-place reads leave device memory: build_step_speeds_from_hardware's roofline terms and per-object credits,
-# priced by price_walk_pass (pure CPU). Appended after flyx_finish_test_labels(), so its labels are set by hand here.
-flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
-add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
-set_property(TEST hbm_dedupe APPEND PROPERTY LABELS unit quick)
-
-# A session's hosted K/V fetch (KvHome::hosted_qsa, a model-level quote) on the prefill transfer timeline: placed on the
-# native readers' steps by slice, priced by price_walk_pass beside pulls and write-backs, serial only without a reader
-# (pure CPU). Appended after flyx_finish_test_labels(), so its labels are set by hand here.
-flyx_add_unit_test(hosted_fetch_test core/plan/hosted_fetch_test.cpp)
-add_test(NAME hosted_fetch COMMAND hosted_fetch_test)
-set_property(TEST hosted_fetch APPEND PROPERTY LABELS unit quick)
-
-# Qwen4's tree route as open_model gives it (models/qwen4exp/qwen4exp.cpp: model_tree, generate_tree_manifest,
-# resource_manifest) on the tiny qwen4exp fixtures; a real Qwen4 GGUF's first shard as a second argument checks it too
-# (opt-in, by hand).  Appended after flyx_finish_test_labels(), so its labels are set by hand here.
-flyx_add_unit_test(qwen4exp_route_test models/qwen4exp_route_test.cpp)
-add_test(NAME qwen4exp_route COMMAND qwen4exp_route_test ${qwen4exp_assets})
-set_tests_properties(qwen4exp_route PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
-set_property(TEST qwen4exp_route APPEND PROPERTY LABELS tiny quick)
-
-# A session's K/V geometry from ABI 113's seq_kv_geometry (core/exec/seq_geometry.h): homes per cache, refusals and a
-# missing entry as errors, the load's snapshot asked again only on a layout change, the default a request without a
-# geometry gets (an explicit one kept), and the shared generator sized from it (pure CPU, a mock backend, no CUDA).
-# Appended after flyx_finish_test_labels(), so its labels are set by hand here.
-flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)
-add_test(NAME seq_geometry COMMAND seq_geometry_test)
-flyx_add_unit_test(fixed_objects_test core/interfaces/fixed_objects_test.cpp)
-add_test(NAME fixed_objects COMMAND fixed_objects_test)
-# Adapters: the carve's one size (core/interfaces/adapter_sizing.h).
-flyx_add_unit_test(adapter_sizing_test core/interfaces/adapter_sizing_test.cpp)
-add_test(NAME adapter_sizing COMMAND adapter_sizing_test)
-set_property(TEST adapter_sizing APPEND PROPERTY LABELS unit quick)
-set_property(TEST seq_geometry APPEND PROPERTY LABELS unit quick)
-
-# The committed sessions' budget: N = max(1, --sessions), B1 (OWNER's dry build) then Bn (OFF's), sessions made never
-# taken again from the live figures, leased or in flight still pending, the reserve one bound of the floors, the
-# owner count and the counts read without session_mu_ (pure CPU, no CUDA).  Appended after flyx_finish_test_labels(),
-# so its labels are set by hand here.
-flyx_add_unit_test(committed_sessions_test core/exec/committed_sessions_test.cpp Threads::Threads)
-add_test(NAME committed_sessions COMMAND committed_sessions_test)
-set_property(TEST committed_sessions APPEND PROPERTY LABELS unit quick)
-
-# The bound session's K/V geometry through every runtime plan, projection and cache: same session_id 0 with the paged
-# owner's, OFF's or another kv_cap's geometry never shares a decode layout, a wide plan, a compiled walk or the fast path;
-# rebinds and steady rounds resolve, build and publish nothing; a refused manifest is a refused bind (pure CPU, no
-# CUDA).  Appended after flyx_finish_test_labels(), so its labels are set by hand here.
-flyx_add_unit_test(kv_geometry_identity_test core/exec/kv_geometry_identity_test.cpp)
-add_test(NAME kv_geometry_identity COMMAND kv_geometry_identity_test)
-set_property(TEST kv_geometry_identity APPEND PROPERTY LABELS unit quick)
-
-# A visit's packed Strata copy (kv_draft) against the cache a sequence sizes
-# (backends/cuda/runtime/paged/kv_draft_fit.h): the binding's planes are always kv_draft_layout(cap)'s; a copy laid out
-# for the same planes or more positions binds, one for fewer, of another shape or short of VA is refused (pure CPU, no
-# CUDA).  Appended after flyx_finish_test_labels(), so its labels are set by hand here.
-flyx_add_unit_test(kv_draft_fit_test backends/cuda/runtime/paged/kv_draft_fit_test.cpp)
-add_test(NAME kv_draft_fit COMMAND kv_draft_fit_test)
-set_property(TEST kv_draft_fit APPEND PROPERTY LABELS unit quick)

@@ -11,7 +11,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <string_view>
 
 #include "models/drafters/qwen3_layer.h"
 #include "models/gguf.h"

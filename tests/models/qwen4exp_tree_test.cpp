@@ -75,6 +75,7 @@
 #include "models/common/model_tree_builder.h"
 #include "models/qwen4exp/model_tree.h"
 #include "tests/common/check.h"
+#include "tests/models/qwen4exp_ledger.h"
 
 using namespace flyx;
 using flyx::test::check;
