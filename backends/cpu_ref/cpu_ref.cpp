@@ -3465,11 +3465,6 @@ int memory(flyx_bmodel*, flyx_memory_info* out) {
   return 0;
 }
 
-int seq_bytes(flyx_bmodel*, int32_t, uint64_t* out) {
-  *out = 0;
-  return 0;
-}
-
 // Host memory only: a layout places nothing; every position exact, with FLYX_KV_AUTO too (0066).
 // A layout this backend reads: every position exact, so FLYX_KV_AUTO's switch is never reached, whatever the layout's
 // strata_from asks (ABI 60), though one it does not define is refused as the CUDA backend refuses it.
@@ -4020,10 +4015,10 @@ int cold_layer_caps(flyx_bmodel* bm, uint32_t* out_caps, uint32_t capacity, uint
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cpu_ref",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
-    prefill, launch, read_result, rewind, checkpoint, restore, set_oracle, last_error, memory, seq_bytes,
+    prefill, launch, read_result, rewind, checkpoint, restore, set_oracle, last_error, memory,
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
-    host_alloc, host_free, logits, seq_new_in, seq_size, nullptr,  // trim: nothing kept for speed
-    nullptr,                                                       // graph_stats: no graphs
+    host_alloc, host_free, logits, seq_new_in, seq_size,
+    nullptr,  // graph_stats: no graphs
     nullptr,  // prefill_snapshot: prefill_align 1, a pass crosses no boundary it keeps
     encode_vision,
     prefill_ex,
@@ -4031,54 +4026,31 @@ const flyx_backend_api kApi = {
     nullptr,  // draft_weights: CPU reference keeps exact float64 weights
     replay_head,
     nullptr,  // request_boundary
-    nullptr,  // set_expert_residency: it maps no experts
     nullptr,  // link_rate: CPU reference has no host-to-device bus
     nullptr,  // plan_facts: no offloaded experts
     nullptr,  // plan_apply
-    nullptr,  // prefill_rows_like: every pass runs as one
-    nullptr,  // expert_cold_routes: it maps no experts
-    nullptr,  // host_copy_rate: no device link
-    nullptr,  // estimate_cold_routes: no CPU path
     nullptr,  // qsa_fetch_rate: no host store
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
-    nullptr,  // keep_lent_pages: it moves no pages
     vision_room,
     nullptr,  // host_pinned: it pins no memory for a device
     warm_prefill_rows,
-    nullptr,  // free_pinned_ram_bytes: CPU reference reports no pinned room (unknown)
     layer_ready,
     opened_placement,
     expert_host_copy,
     router_hits,
-    nullptr,  // estimate_load_layout
-    nullptr,  // open_layout
-    nullptr,  // opened_expert_split
-    nullptr,  // estimate_load_layout_with_pinned_room
-    nullptr,  // open_layout_with_pinned_room
     nullptr,  // layer_residency: no device weights
     nullptr,  // residency_abilities
     nullptr,  // measure_layer_move
     nullptr,  // prefill_workspace: CPU reference does not quote a GPU workspace
-    nullptr,  // startup_query_switches: not implemented on cpu_ref
     nullptr,  // startup_measure_event_overhead
     nullptr,  // startup_measure_pcie
-    nullptr,  // startup_measure_stages
-    nullptr,  // startup_measure_cpu_moe
-    nullptr,  // startup_measure_graph_capture
-    nullptr,  // startup_measure_concurrent_ram
     nullptr,  // backend_abilities
     nullptr,  // prefill_workspace_budget
-    nullptr,  // set_expert_residency_layers
-    nullptr,  // expert_device_page_bytes
-    nullptr,  // expert_prefill_copy
-    nullptr,  // startup_measure_clocked_stages
-    nullptr,  // expert_move_room
     reserve_resources,
     place_weights,
     enter_prefill,
     enter_decode,
     clear_resources,
-    nullptr,  // legacy_migratable_host_bytes
     nullptr,  // prefill_carried_workspace
     nullptr,  // last_pass_telemetry
     cold_layer_caps,

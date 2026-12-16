@@ -448,7 +448,6 @@ bool mxfp4_inputs(const flyx_model_desc& desc, bool packed_blocks, std::string* 
 inline constexpr int kBackendDevice = 0;
 // runtime/device_stats.cpp: NVML figures of the device probe() chose.
 void remember_device(int device);
-flyx_startup_gpu_clocks device_clocks();
 int device_stats(flyx_device_stats* out);
 // The card as flyx_device_info names it (ABI 78): NVML's total memory (nvidia-smi's memory.total; 0 without NVML)
 // and whether a display is active on it (nvmlDeviceGetDisplayActive, else nvmlDeviceGetDisplayMode; -1 unknown).
@@ -985,7 +984,6 @@ struct LayerMajor {
   // The AttnRes bank's, the prelude's and the loop bank's entries the prefill program keeps (layer_major_depths).
   int res_depth = 0, prelude_depth = 0, loop_depth = 0;
   bool depths = false;          // the depths were counted (a prefill plan was lowered)
-  int auto_sub = 0;             // option auto: the sub-passes' rows prefill_rows_like chose (0: none yet)
   DevParams* params = nullptr;  // a sub-pass's device parameters (P moved to its first row), `slots` of them
 };
 // A layer-major pass cuts on the recurrence grid and keeps both sides on the prefill arithmetic path.
@@ -1172,7 +1170,6 @@ struct flyx_bmodel : ModelAllocations {
   // The rows the shared prefill buffers hold: the widest prefill plan alive (prefill_plans).  A wider plan replaces
   // them; with VMM (prefill_vmm) a narrower one replaces them too once no wider plan is alive (ensure_prefill_rows).
   int prefill_rows = 0;
-  bool startup_cold_probes = false;  // enabled by the measured pass planner
   std::multiset<int> prefill_plans;  // shared prefill widths (lower, plan_free; under prefill_mu)
   std::multiset<int> owned_prefill_widths;  // independent non-temporary plans' sub-pass widths, for new sequences
   int prefill_align = 1;  // gdn_chunk_align() when every GDN block takes the chunked prefill recurrence
@@ -1284,10 +1281,6 @@ struct flyx_bmodel : ModelAllocations {
   bool plan_rates_ready = false;
   flyx::cuda::PathRates plan_rates{};
   uint64_t plan_machine = 0;
-  // host_copy_rate's answer for this load, under plan_rates_mu: one attempt a load, so a measurement that failed (no
-  // device room) is not retried by every later caller; a later load can try again through the process's link cache.
-  bool host_copy_tried = false;
-  double host_copy_bytes = 0;
   // The pinned host-to-device rate a session's stage lane measured (copy_calendar's pieces, flyx_seq::pool_finish):
   // bytes a second, 0 until one did.
   std::atomic<double> lane_rate{0};
@@ -1722,7 +1715,6 @@ struct flyx_seq {
   // position reads ([pos - window + 1, pos)).  A rewind to before it is outside the rollback window.
   int rewind_floor() const;
   double round_wait_us = 0;            // moving average of the waits for round results
-  double* startup_graph_submit_ms = nullptr;  // only set on the startup probe's private sequence
   cudaEvent_t idle_ev = nullptr;       // recorded to wait for the stream without spinning
   cudaEvent_t ready_ev = nullptr;      // everything queued on the stream: a batch round waits for it (launch_batch)
   struct Meta {  // per round slot: the committed rows of the round that started from it
@@ -2283,11 +2275,6 @@ struct ResState {
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
 };
 
-struct StageProbeHook {
-  void (*enter)(void* ctx, const char* stage_id, cudaStream_t st) = nullptr;
-  void* ctx = nullptr;
-};
-
 struct Pass {
   flyx_plan* p;
   flyx_seq* s;
@@ -2333,15 +2320,6 @@ struct Pass {
   // each one's rows to host memory itself (flush_page_prefill): the caller's flush of the pass is done.
   bool* pages_flushed = nullptr;
   const AttnBlock* next_fused_attn = nullptr;  // the attention right after this node, on its fused producers
-  StageProbeHook stage_probe{};                // optional per-stage device-event probe (null in normal serving)
-  bool bypass_cold_cpu = false;                // startup probe: measure GPU expert kernels without CPU handoff
-  bool probe_moe_router_only = false;         // startup probe: stop before expert GEMMs or transfers
-  int moe_probe_k = 0;                         // startup probe: partial top_k override (0 = normal f.top_k)
-  // Startup probe of a mapped layer's MoE (bypass_cold_cpu): the [R, top_k] expert ids the GPU GEMMs take instead of the
-  // router's, naming only experts whose pages are on the device (null: the router's).  The probe's identical rows route
-  // every pair to the same few experts, and a cold one's pages are read over the host link, which is a transfer's time
-  // and not the kernel's.
-  const int* probe_routes = nullptr;
   // A prefill pass the plan returns to the decode layout after (flyx_prefill_input::return_to_decode, ABI 112): only
   // it starts the tail-of-pass decode preload.  False for every other pass, probes and calibration included.
   bool return_to_decode = false;
@@ -2362,11 +2340,6 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
 int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,
                           uint64_t* resident_bytes, std::vector<char>* vision_weights = nullptr);
 // Pre-flight device memory estimate (ABI 48: flyx_backend_api::estimate_load).
-int estimate_load_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, uint64_t free_vram,
-                         uint64_t total_vram, flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
-int estimate_load_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
-                                         uint64_t free_vram, uint64_t total_vram, uint64_t free_pinned_ram_bytes,
-                                         flyx_load_estimate* out, flyx_dense_stream_estimate* dense);
 int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
                   uint64_t total_vram, flyx_load_estimate* out);
 // The prefill buffers' quote estimate_load reports (prefill_fixed_bytes + rows x prefill_row_bytes) of a description
@@ -2405,9 +2378,6 @@ const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block*
 extern const RegionImpl kGeneric;  // every node's generic implementation
 std::string node_name(const flyx_node& n, const Block* b);
 void forward(const Pass& ps, int copy_prefix = 0);
-int startup_measure_pass_work(flyx_bmodel*, const flyx_startup_stage_req&, flyx_startup_stages_result&,
-                              flyx_startup_clock_sample_fn record = nullptr, void* clock_context = nullptr);
-std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows);
 void forward_target(const Pass& ps, int copy_prefix = 0);
 // A round's target pass in two parts around node `split` (adaptive_graph.cpp: the first PLE block whose rows are off
 // the device, read between the parts): the head runs [target_start, split) and leaves *carry as the pass's state stands
@@ -2451,15 +2421,11 @@ int backend_abilities(flyx_bmodel* m, flyx_backend_abilities* out);
 int loaded_cold_path(const flyx_bmodel* m);
 int prefill_workspace_budget(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out);
 void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out);
-flyx::cuda::RowBufs alloc_probe_round_rows(flyx_bmodel* m, int rows, flyx_seq* owner);
 // Whether the legacy opt-in layer-major prefill option can be used on this model.
 bool layer_major_takes(flyx_bmodel* m, std::string* why);
 // Sub-pass `slot` of a layer-major pass, its first row the pass's `first_row`: the prefill buffers with the ones a
 // node leaves to the next in its slot (LayerMajor).
 RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBufs& b, int slot, int first_row);
-// The ABI's prefill_rows_like (70): the rows of a layer-major pass whose buffers take no more than a plain pass of
-// `rows` rows; `rows` where passes run as one or no prefill plan was lowered yet.
-int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given);
 // The ABI's warm_prefill_rows (88): the prefill passes a load runs once after it, on a model of MXFP4 pass experts
 // (RowNeeds::moe_mxfp4) that keeps every expert and layer on the GPU (no OffloadRuntime), where CUDA loads a kernel's
 // module on its first launch (lazy_module_loading); none otherwise.
@@ -2524,15 +2490,10 @@ void release_qsa_stage(flyx_bmodel* m);
 bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
-int set_expert_residency(flyx_bmodel* m, int32_t experts_per_layer, flyx_residency_cost* out);
 int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t count,
                     flyx_layer_residency* observed, flyx_layer_residency_cost* cost);
 int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out);
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost);
-bool read_weight_residency_options(const flyx_open_layout_options* exact, BackendOptions* out);
-// ABI 91: the same with every target layer's own count (a layer without routed experts: 0); n_layers 0 asks only.
-int set_expert_residency_layers(flyx_bmodel* m, const int32_t* experts_per_layer, uint32_t n_layers,
-                                flyx_residency_cost* out);
 // The target layers' block indices in layer order (a mixer and the feed-forward it holds), draft blocks left out.
 std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m);
 // Lazily attach HybridMailbox + GPU buffers to `s` when HybridPool activates after seq_new (e.g. paged ComputeTarget::cpu).
@@ -2542,11 +2503,6 @@ void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 68).
 int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
-int32_t expert_cold_routes(flyx_bmodel* m, int32_t rows, double* out, int32_t n_out);
-int host_copy_rate(flyx_bmodel* m, double* bytes_per_ms);
-// loader/bind.cpp: estimate_load's companion (ABI 72).
-int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
-                             int32_t n_out);
 // loader/bind.cpp: the unstaged QSA fetch's rate under these options (ABI 74), measured by backend.cpp's
 // measure_qsa_fetch on the shape it gives.
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
@@ -2554,7 +2510,6 @@ int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int grou
                       double* bytes_per_ms);
 int seq_new(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 void seq_free(flyx_seq* s);
-int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out);
 int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 // A sequence of max_ctx tokens, every position on the device, whose rounds are only captured, never run
 // (flyx_seq::capture_only): its device arena takes one piece of physical memory where the driver maps memory.
@@ -2649,7 +2604,6 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor);
 int checkpoint(flyx_seq* s, int32_t c);
 int prefill_snapshot(flyx_seq* s, int32_t pos);
 int seq_limits(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out);
-int keep_lent_pages(flyx_bmodel* m, int32_t on);
 int restore(flyx_seq* s, int32_t c, int32_t anchor);
 // A checkpoint in host memory and back (runtime/runner.cpp).
 int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out);
@@ -2658,18 +2612,9 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
 int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample);
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n);
 
-// runtime/startup_probe.cpp (ABI 90 startup measurement probes)
-int startup_query_switches(flyx_bmodel* m, flyx_startup_switch_info* out);
+// runtime/startup_probe.cpp (device timing & PCIe/HBM bandwidth probes)
 int startup_measure_event_overhead(int32_t repeats, flyx_startup_point_result* out);
 int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int32_t repeats,
                          flyx_startup_point_result* out);
-int startup_measure_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out);
-int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out,
-                                   flyx_startup_clock_report* clocks, flyx_startup_clock_sample_fn record, void* context);
-int startup_measure_cpu_moe(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads, int32_t repeats,
-                            flyx_startup_point_result* out);
-int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_point_result* out);
-int startup_measure_concurrent_ram(int32_t pinned, uint64_t bytes, int32_t cpu_threads, int32_t repeats,
-                                   flyx_startup_concurrent_ram_result* out);
 
 }  // namespace flyx::cuda

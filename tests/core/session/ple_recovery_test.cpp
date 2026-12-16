@@ -63,23 +63,10 @@ int with_table_reader(const flyx_model_desc* d, const flyx_open_options* opts, O
   return open(&desc);
 }
 
-// The unified loader calls an exact open, with or without a pinned-room bound. Intercept
-// the actual call and leave every layout field and the bound untouched.
 void intercept_opens(flyx_backend_api& api) {
   api.open = [](const flyx_model_desc* d, const flyx_open_options* opts, flyx_bmodel** out) {
     return with_table_reader(d, opts, [&](const auto* desc) { return backend->open(desc, opts, out); });
   };
-  if (api.open_layout)
-    api.open_layout = [](const flyx_model_desc* d, const flyx_open_layout_options* opts, flyx_bmodel** out) {
-      return with_table_reader(d, &opts->open, [&](const auto* desc) { return backend->open_layout(desc, opts, out); });
-    };
-  if (api.open_layout_with_pinned_room)
-    api.open_layout_with_pinned_room = [](const flyx_model_desc* d, const flyx_open_layout_options* opts,
-                                          uint64_t room, flyx_bmodel** out) {
-      return with_table_reader(d, &opts->open, [&](const auto* desc) {
-        return backend->open_layout_with_pinned_room(desc, opts, room, out);
-      });
-    };
 }
 
 int rewind_checked(flyx_seq* seq, int32_t pos, int32_t anchor) {

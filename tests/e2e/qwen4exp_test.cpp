@@ -233,7 +233,6 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
             "qwen4exp zero-legacy guard: unified load & loop");
       check(!engine.forced_shape_active(),
             "qwen4exp zero-legacy guard: zero legacy forced_shape");
-      check(!engine.api()->legacy_migratable_host_bytes, "qwen4exp zero-legacy guard: no legacy migration callback");
       flyx_memory_info mi{};
       check(engine.api()->memory && engine.api()->memory(engine.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
                 !mi.reclaimable_pinned,

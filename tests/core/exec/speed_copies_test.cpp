@@ -25,20 +25,14 @@ constexpr uint64_t kTotal = 8ull << 30, kWeights = 1ull << 30, kFixed = 16 * kMi
 constexpr int kCtx = 8192;
 
 uint64_t g_room = 0;
-int g_trims = 0;
 
-// An older backend can still report optional copies and expose the ABI callback.
+// A backend reporting optional speed copies must not let them inflate available session VRAM.
 int fake_memory(flyx_bmodel*, flyx_memory_info* out) {
   *out = {};
   out->speed = out->trimmable = 640 * kMiB;
   out->weights = kWeights + out->speed;
   out->total = kTotal;
   out->free = plan::device_reserve(kTotal, os::gpu_memory_paged()) + g_room;
-  return 0;
-}
-
-uint64_t fake_trim(flyx_bmodel*, uint64_t) {
-  ++g_trims;
   return 0;
 }
 
@@ -84,7 +78,6 @@ void cuda_heads(const std::string& model) {
     Engine e;
     std::string err;
     if (!e.load(model, o, &err)) return check(false, "CUDA load: " + err);
-    check(!e.api()->trim, "production CUDA exposes no legacy head trim hook");
     auto check_heads = [&] {
       flyx_memory_info info{};
       check(e.api()->memory(e.bmodel(), &info) == 0 && !info.speed && !info.trimmable,
@@ -108,7 +101,6 @@ void budget_without_trim(const std::string& model) {
   if (!open_backend(o, &lib, &cpu, &info, &err)) return check(false, err);
   flyx_backend_api delegated = *cpu;
   delegated.memory = fake_memory;
-  delegated.trim = fake_trim;
   delegated.seq_size = fake_size;
   flyx_test_delegate(&delegated);
   o.backend = "test-host-kv";
@@ -123,7 +115,6 @@ void budget_without_trim(const std::string& model) {
   const bool loaded = e.load(model, o, &err);
   check(!loaded && !e.bmodel() && err.find("--ctx 8192") != std::string::npos &&
             err.find("session VRAM") != std::string::npos, "reject the shortfall without shrinking: " + err);
-  check(g_trims == 0, "capacity checking does not invoke the legacy trim hook");
 
   // Include room for the initial placement and workspace alongside the full session.
   g_room = kFixed + kCtx * kRow + 256 * kMiB;
@@ -138,7 +129,6 @@ void budget_without_trim(const std::string& model) {
   check(limited.kv_layout().max_ctx == kCtx && limited.kv_layout().device_positions == o.kv_gpu,
         "respect the explicit GPU limit");
   check(decode(limited) == baseline, "same tokens at both placements");
-  check(g_trims == 0, "neither placement depends on the legacy trim hook");
 }
 }  // namespace
 

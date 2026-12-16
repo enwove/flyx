@@ -15,8 +15,7 @@ int main() {
   flyx_backend_api without{};
   without.abi_version = FLYX_BACKEND_ABI_VERSION;
   without.struct_size = uint32_t(sizeof(without));
-  check(flyx_backend_abi_compatible(&without) && !flyx_backend_has_exact_load(&without),
-        "the exact-load hooks are optional: a table without them has no exact load");
+  check(flyx_backend_abi_compatible(&without), "current ABI table is compatible");
 
   std::array<flyx_block, 4> blocks{};
   for (int layer = 0; layer < 2; ++layer) {

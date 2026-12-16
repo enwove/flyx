@@ -2041,39 +2041,6 @@ static int observed_moe_experts(flyx_bmodel* /*m*/, const MoeBlock& moe) {
   return ready(moe.gate_up) && ready(moe.down) ? std::max(0, moe.n_experts) : -1;
 }
 
-int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
-  if (!m || !out || device_lost()) return fail("opened_expert_split: unavailable model or output");
-  std::shared_lock lock(m->residency_mu);
-  const auto layers = collect_target_layers(m);
-  if (layers.size() != count) return fail("opened_expert_split: wrong target layer count");
-  bool pending = false;
-  for (size_t l = 0; l < layers.size(); ++l) {
-    out[l] = 0;
-    for (int b : layers[l]) {
-      const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(b)]);
-      if (!moe) continue;
-      if (m->skeleton_mode && moe->described_experts && moe->paged_groups.empty()) {
-        out[l] = 0;
-        pending = true;
-      } else {
-        out[l] = observed_moe_experts(m, *moe);
-      }
-      if (out[l] < 0) return fail("opened_expert_split: unknown layer residency");
-    }
-  }
-  return pending ? FLYX_EXPERT_SPLIT_PENDING : 0;
-}
-
-int expert_device_page_bytes(flyx_bmodel* /*m*/, int32_t /*layer*/, int32_t /*count*/, uint64_t* /*out*/,
-                             uint64_t* /*unbacked*/) {
-  return 1;
-}
-
-int expert_prefill_copy(flyx_bmodel* /*m*/, int32_t /*layer*/, int32_t /*count*/, int32_t* /*min_rows*/,
-                        uint64_t /*bytes*/[3]) {
-  return 1;
-}
-
 // Authoritative post-open placement observation (ABI 90): inspects the open
 // model's live blocks, per-layer bound residency pages/matrices, layer-major
 // layout, device weight bytes, and backend-owned epoch (never falls back to
@@ -2151,10 +2118,6 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
   return 2;
 } catch (const std::exception& e) {
   return fail_exception(e, "layer_residency: ");
-}
-
-static int expert_move_room(flyx_bmodel* /*m*/, flyx_expert_move_room* /*room*/) {
-  return 1;
 }
 
 static void drain_model_weight_streams(flyx_bmodel* m) {
@@ -2670,44 +2633,29 @@ void prefill_prefetch(flyx_seq* s, int32_t pos, const int32_t* tokens, int32_t n
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
-    prefill, launch, read_result, rewind, checkpoint, restore, set_oracle, last_error, memory, seq_bytes,
+    prefill, launch, read_result, rewind, checkpoint, restore, set_oracle, last_error, memory,
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size,
-    nullptr,  // The paged loader never builds optional head copies. KV pool reclamation is independent.
     graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head,
-    request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
-    expert_cold_routes, host_copy_rate, estimate_cold_routes, qsa_fetch_rate, seq_limits,
-    keep_lent_pages, vision_room, host_pinned, warm_prefill_rows,
-    free_pinned_ram_bytes,
+    request_boundary, measure_link_rate, plan_facts, plan_apply,
+    qsa_fetch_rate, seq_limits,
+    vision_room, host_pinned, warm_prefill_rows,
     layer_ready,
     opened_placement,
     expert_host_copy,
     router_hits,
-    estimate_load_layout,
-    nullptr,  // open_layout
-    opened_expert_split,
-    estimate_load_layout_with_pinned_room,
-    nullptr,  // open_layout_with_pinned_room
     layer_residency,
     residency_abilities,
     measure_layer_move,
     prefill_workspace,
-    startup_query_switches, startup_measure_event_overhead, startup_measure_pcie,
-    startup_measure_stages, startup_measure_cpu_moe, startup_measure_graph_capture,
-    startup_measure_concurrent_ram,
+    startup_measure_event_overhead, startup_measure_pcie,
     backend_abilities, prefill_workspace_budget,
-    set_expert_residency_layers,
-    expert_device_page_bytes,
-    expert_prefill_copy,
-    startup_measure_clocked_stages,
-    expert_move_room,
     reserve_resources,
     place_weights,
     enter_prefill,
     enter_decode,
     clear_resources,
-    nullptr,
     prefill_carried_workspace,
     last_pass_telemetry,
     cold_layer_caps,

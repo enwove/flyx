@@ -4122,14 +4122,8 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     }
   }
   in.ram_available_bytes = os::system_memory().available;
-  // Only a backend performing legacy weight migration can release those three allocations.
-  if (api_->legacy_migratable_host_bytes) {
-    in.reclaimable_device_bytes = mi.reclaimable_device;
-    in.reclaimable_pinned_bytes = mi.reclaimable_pinned;
-    (void)api_->legacy_migratable_host_bytes(bm_, &in.legacy_freed_host_bytes);
-  }
   // The pending sessions' pageable host bytes off the RAM pool compute_prefill_budgets sums (the available figure, then
-  // the legacy and paged host bytes it adds to it), the available figure kept nonzero so the RAM stays checked.
+  // the paged host bytes it adds to it), the available figure kept nonzero so the RAM stays checked.
   if (in.ram_available_bytes > 0 && pending_pageable_host > 0) {
     uint64_t rest = pending_pageable_host;
     const auto take = [&rest](uint64_t* from, uint64_t keep) {
@@ -4138,7 +4132,6 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       rest -= t;
     };
     take(&in.ram_available_bytes, 1);
-    if (api_->legacy_migratable_host_bytes) take(&in.legacy_freed_host_bytes, 0);
     take(&in.live_paged_host_bytes, 0);
   }
   *out = plan::compute_prefill_budgets(in);

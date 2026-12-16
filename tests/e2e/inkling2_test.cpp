@@ -2836,8 +2836,6 @@ int main(int argc, char** argv) {
                 "inkling2 zero-legacy guard (" + tag + " plain): unified load & loop");
           check(!plain->forced_shape_active(),
                 "inkling2 zero-legacy guard (" + tag + " plain): zero legacy forced_shape");
-          check(!plain->api()->legacy_migratable_host_bytes,
-                "inkling2 zero-legacy guard (" + tag + " plain): no legacy migration callback");
           flyx_memory_info mi{};
           check(plain->api()->memory && plain->api()->memory(plain->bmodel(), &mi) == 0 && !mi.reclaimable_device &&
                     !mi.reclaimable_pinned,
@@ -2855,8 +2853,6 @@ int main(int argc, char** argv) {
           const std::string tag(c.tag);
           check(drafted->unified_manifest_load() && drafted->unified_loop_available(),
                 "inkling2 zero-legacy guard (" + tag + " dspark): unified load & loop");
-          check(!drafted->api()->legacy_migratable_host_bytes,
-                "inkling2 zero-legacy guard (" + tag + " dspark): no legacy migration callback");
           flyx_memory_info mi{};
           check(drafted->api()->memory && drafted->api()->memory(drafted->bmodel(), &mi) == 0 &&
                     !mi.reclaimable_device && !mi.reclaimable_pinned,

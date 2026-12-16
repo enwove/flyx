@@ -51,7 +51,6 @@ int main(int argc, char** argv) {
     check(false, err);
     return test::finish("unified_load");
   }
-  if (cuda) check(!host->legacy_migratable_host_bytes, "production CUDA must not credit retired weight migration");
   // The backend layout and both planner phases must use the same effective KV settings.
   {
     auto e = std::make_unique<Engine>();
@@ -94,7 +93,6 @@ int main(int argc, char** argv) {
   }
 
   if (cuda) {
-    check(!host->open_layout && !host->open_layout_with_pinned_room, "CUDA exposes no legacy open hooks");
     flyx_model_desc desc{};
     for (const char* options : {"", "paged_skeleton=0", "paged_skeleton=1,gpu_layers=1",
                                 "paged_skeleton=1,expert_path=cpu", "paged_skeleton=1,expert_hybrid_share=0",
@@ -169,7 +167,6 @@ int main(int argc, char** argv) {
   };
   probe.clear_resources = [](flyx_bmodel* m) { return host->clear_resources(m); };
   register_builtin_backend("unified-probe", entry);
-  check(!flyx_backend_has_exact_load(&probe), "fixture has no legacy exact-open hooks");
   bool without_tree = false;
   for (const auto path : {argv[1], argv[2]}) {
     auto e = std::make_unique<Engine>();

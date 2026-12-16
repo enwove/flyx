@@ -3872,9 +3872,8 @@ void test_unified_transient_arena_workspace_and_vmm_zero() {
   CK(cudaFreeHost(h2));
 }
 
-// B1 + S1 + S5: direct unaligned row pass acquires only live-root slices and releases dead slices on step exit
-// (never whole-segment 13*slice_bytes), S1 throws when max_bank > 0 lacks row objects, and S5 ProbeRowGuard
-// refuses inside an active pass and releases partial acquisitions on VA overflow.
+// B1 + S1: direct unaligned row pass acquires only live-root slices and releases dead slices on step exit
+// (never whole-segment 13*slice_bytes) and S1 throws when max_bank > 0 lacks row objects.
 void test_direct_unaligned_row_pass_bounded_by_live_roots() {
   flyx_bmodel bm;
   bm.hidden = 256;
@@ -3993,16 +3992,6 @@ void test_direct_unaligned_row_pass_bounded_by_live_roots() {
   // 12 visits pushing every 4 => at most 3 bank entries + x_cur + visit_out = 5 live objects (vs 13 whole-segment).
   EXPECT(observed_peak_direct > 0 && observed_peak_direct <= 5 * seg_bytes && observed_peak_direct < 13 * seg_bytes / 2);
   EXPECT(rt.device_pool().lent_bytes() == 0);
-
-  // S5: ProbeRowGuard partial-failure cleanup when requested rows exceed reserved VA.
-  {
-    ProbeRowGuard guard;
-    PagedRowState prs{};
-    float* px = nullptr;
-    const size_t huge_rows = (rt.device_pool().granule() / row_bytes) * 4;  // exceeds reserved 1-granule VA
-    EXPECT(!guard.init(&bm, int(huge_rows), 2, 1, &prs, &px, compute));
-    EXPECT(rt.device_pool().lent_bytes() == 0);  // released immediately before returning false, not at ~guard
-  }
 }
 
 // S2: decode plan publish sim ignores Keep::lent row_result pieces (decode rows live in seq round arena, never
@@ -6590,9 +6579,6 @@ void test_paged_skeleton_materialize_and_parity() {
     EXPECT(pf.exact_situ != 0 && pf.cpu_gpu_order != 0);
   }
   EXPECT(ms->bytes == 0);
-  EXPECT(api->legacy_migratable_host_bytes == nullptr);
-  EXPECT(api->open_layout == nullptr);
-  EXPECT(api->open_layout_with_pinned_room == nullptr);
 
   // 2. Open reference all-GPU-resident skeleton model to compare mixed-tier materialization byte-for-byte.
   flyx_open_options ref_opts{};

@@ -5929,7 +5929,6 @@ int main(int argc, char** argv) {
       check(e.unified_manifest_load(), label + ": took unified manifest load");
       check(e.unified_loop_available(), label + ": runs unified execution loop");
       check(!e.forced_shape_active(), label + ": zero legacy ForcedShape");
-      check(!e.api()->legacy_migratable_host_bytes, label + ": no legacy migration callback");
       flyx_memory_info mi{};
       check(e.api()->memory && e.api()->memory(e.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
                 !mi.reclaimable_pinned,

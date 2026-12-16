@@ -3843,29 +3843,8 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
 
 // The options an estimate prices: the open's, resolved as open_model resolves them (draft weights, the residency caps,
 // the core's CPU ledger, the NVFP4 decode and the cold-expert path).  -1 (with the error set) where they do not parse.
-bool read_weight_residency_options(const flyx_open_layout_options* exact, BackendOptions* out) {
-  if (!exact) return true;
-  if (exact->n_layer_residency) {
-    if (!exact->layer_residency || exact->n_layer_residency < 2 || exact->n_layer_gpu_experts) return false;
-    const auto* first = exact->layer_residency;
-    const auto* end = first + exact->n_layer_residency;
-    if (first->resident_experts || end[-1].resident_experts) return false;
-    for (auto* layer = first; layer != end; ++layer) {
-      if ((layer->dense_on_device != 0 && layer->dense_on_device != 1) || layer->resident_experts < 0) return false;
-      if (layer != first && layer != end - 1) out->layer_gpu_experts.push_back(layer->resident_experts);
-    }
-    out->layer_residency.assign(first, end);
-    out->gpu_layers = INT_MAX;
-  } else if (exact->n_layer_gpu_experts) {
-    if (!exact->layer_gpu_experts) return false;
-    out->layer_gpu_experts.assign(exact->layer_gpu_experts, exact->layer_gpu_experts + exact->n_layer_gpu_experts);
-  }
-  return true;
-}
-
 static int estimate_options(const flyx_model_desc& desc, const flyx_open_options* opts, BackendOptions* out,
-                            size_t held_pinned = 0, uint64_t free_vram = 0,
-                            const flyx_open_layout_options* exact = nullptr) {
+                            size_t held_pinned = 0, uint64_t free_vram = 0) {
   BackendOptions& bo = *out;
   if (opts) {
     bo.vision = opts->vision_device;
@@ -3882,7 +3861,6 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
   std::string err;
   if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
   if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
-  if (!read_weight_residency_options(exact, &bo)) return fail("invalid exact layer residency");
   if (opts) {  // the core's CPU ledger (ABI 65), as open_model takes it: the rates' machine key and threads
     bo.cpu_cap = opts->cpu_cap;
     bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
@@ -3896,23 +3874,20 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
   return 0;
 }
 
-static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
-                              uint64_t total_vram, flyx_load_estimate* out, const flyx_open_layout_options* exact,
-                              flyx_dense_stream_estimate* dense,
-                              std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt) try {
+int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
+                  uint64_t total_vram, flyx_load_estimate* out) try {
   if (!desc || !out) return -1;
   *out = {};
-  if (dense) *dense = {};
   if (opts && opts->verbose) set_commit_room_verbose(true);
   BackendOptions bo{};
   const size_t held_pinned = open_models_pinned();
-  if (estimate_options(*desc, opts, &bo, held_pinned, free_vram, exact) != 0) return -1;
+  if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
   // Draft-only experts as the open holds them (draft_experts.h): sized in their new type, the options resolved on it.
   DraftExperts held;
   if (draft_experts(*desc, bo, false, &held)) {
     desc = &held.desc;
     bo = BackendOptions{};
-    if (estimate_options(*desc, opts, &bo, held_pinned, free_vram, exact) != 0) return -1;
+    if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
   }
   // The open's tuning table: a session's round scratch holds its NVFP4 planes that far in (gemm_tuning_nvfp4_planes_at).
   std::string err;
@@ -3947,16 +3922,8 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
 
   // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
   // back in the budget, which Windows counts them against while they are open.
-  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram, free_pinned_ram_bytes);
+  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram);
   const auto& streamed = offload.stream;
-  if (dense) {
-    if (offload.bounce_layers) {
-      dense->pageable_weight_bytes = streamed.host_bytes;
-      dense->pinned_staging_bytes = streamed.ring_bytes;
-    } else {
-      dense->pinned_weight_bytes = streamed.host_bytes;
-    }
-  }
   const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
   const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);
   const DraftQuant hc_dq = resolve_hc_quant(bo, tq);
@@ -4470,11 +4437,6 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
   return fail_exception(error, "");
 }
 
-int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
-                  uint64_t total_vram, flyx_load_estimate* out) {
-  return estimate_load_impl(desc, opts, free_vram, total_vram, out, nullptr, nullptr);
-}
-
 bool estimate_prefill_quote(const flyx_model_desc& desc, const BackendOptions& bo, const flyx_open_options* opts,
                             uint64_t* fixed, uint64_t* row) {
   const DrafterBlocks drafters = drafter_blocks(desc);
@@ -4485,19 +4447,6 @@ bool estimate_prefill_quote(const flyx_model_desc& desc, const BackendOptions& b
   *fixed = shape->prefill_fixed;
   *row = shape->prefill_row;
   return true;
-}
-
-int estimate_load_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, uint64_t free_vram,
-                         uint64_t total_vram, flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
-  if (!opts || !dense) return fail("estimate_load_layout: missing options or dense stream output");
-  return estimate_load_impl(desc, &opts->open, free_vram, total_vram, out, opts, dense);
-}
-
-int estimate_load_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
-                                         uint64_t free_vram, uint64_t total_vram, uint64_t free_pinned_ram_bytes,
-                                         flyx_load_estimate* out, flyx_dense_stream_estimate* dense) {
-  if (!opts || !dense) return fail("estimate_load_layout_with_pinned_room: missing options or dense stream output");
-  return estimate_load_impl(desc, &opts->open, free_vram, total_vram, out, opts, dense, free_pinned_ram_bytes);
 }
 
 int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {
@@ -4525,55 +4474,6 @@ int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, d
   return measure_qsa_fetch(k_row, v_row, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
 } catch (const std::exception& error) {
   return fail_exception(error, "qsa_fetch_rate: ");
-}
-
-int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_options* opts, int32_t rows, double* out,
-                             int32_t n_out) try {
-  if (!desc || !out || n_out <= 0 || rows <= 0) return 0;
-  BackendOptions bo{};
-  const size_t held_pinned = open_models_pinned();
-  if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
-  DraftExperts held;  // as estimate_load
-  if (draft_experts(*desc, bo, false, &held)) {
-    desc = &held.desc;
-    bo = BackendOptions{};
-    if (estimate_options(*desc, opts, &bo, held_pinned) != 0) return 0;
-  }
-  const LoadLayout plan = plan_offload(*desc, bo, held_pinned);
-  // A fully resident split can still price mapped alternatives. Where the requested split fell back to the
-  // CPU, use the CPU placement's profile.
-  if (plan.direct || (bo.expert_direct && !plan.cold.pairs))
-    return mapped_profile_routes(*desc, bo, rows, out, n_out);
-  if (plan.cpu_profile.empty()) return 0;
-  // The layers the placement tracks (placement_weights: some of their experts resident and some not, after
-  // expert_cpu_profile's split across layers), each with the routes its profile gives every expert, its MoE visits a
-  // token (a program can visit one layer's weights again) and its routes a visit: the open model's own count
-  // (OffloadRuntime::expert_cold_routes).  A layer the split leaves wholly resident or wholly cold is not placed, so
-  // not counted there or here.
-  struct Layer {
-    int visits = 0, top_k = 0;
-    const std::vector<uint64_t>* routes = nullptr;
-  };
-  std::vector<Layer> layers;
-  int most = 0;
-  for (size_t k = 0; k < plan.placement_weights.size(); ++k) {
-    const auto it = plan.cpu_profile.find(plan.placement_weights[k]);
-    if (it == plan.cpu_profile.end()) continue;
-    layers.push_back({plan.placement_visits[k], desc->blocks[plan.placement_blocks[k]].moe.top_k, &it->second});
-    most = std::max(most, int(it->second.size()));
-  }
-  if (!most || layers.empty()) return 0;
-  const int n = std::min(n_out, most + 1);
-  std::fill(out, out + n, 0.0);
-  for (const Layer& l : layers) {
-    const std::vector<double> tail = route_tail(*l.routes, l.top_k, rows);
-    const int e = int(tail.size()) - 1;
-    for (int experts = 0; experts < n; ++experts) out[experts] += double(l.visits) * tail[size_t(std::min(experts, e))];
-  }
-  return n;
-} catch (const std::exception& error) {
-  g_error = error.what();
-  return 0;
 }
 
 #if FLYX_ENABLE_DV

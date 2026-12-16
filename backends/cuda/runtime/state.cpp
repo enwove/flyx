@@ -722,13 +722,6 @@ void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc) {
   c->count = static_cast<int*>(alloc(sizeof(int)));
 }
 
-RowBufs alloc_probe_round_rows(flyx_bmodel* m, int rows, flyx_seq* owner) {
-  RowBufs b{};
-  alloc_rows(m, rows, /*prefill=*/false, &b, [&](size_t bytes) -> void* { return owner->alloc<uint8_t>(bytes); });
-  if (b.part_floats) b.part = owner->alloc<float>(b.part_floats);
-  return b;
-}
-
 RowView rows_of(flyx_seq* s, RowBufs* bufs) {
   RowBufs& b = bufs ? *bufs : s->own;
   RowView v;
@@ -764,7 +757,7 @@ bool layer_major_takes(flyx_bmodel* m, std::string* why) {
 
 int layer_major_sub_rows(const flyx_bmodel* m) {
   const int o = m->opt.prefill_layer_major;
-  const int sub = o == kLayerMajorAuto ? m->layer_major.auto_sub : o;
+  const int sub = o == kLayerMajorAuto ? 0 : o;
   return std::clamp(sub, 0, m->prefill_launch_rows);
 }
 
@@ -1881,12 +1874,6 @@ int widest_prefill(const flyx_bmodel* m, int limit, int sub, uint64_t budget) {
 
 }  // namespace
 
-std::pair<uint64_t, uint64_t> startup_prefill_room(flyx_bmodel* m, int rows) {
-  std::lock_guard lock(m->prefill_mu);
-  const uint64_t bytes = rows > 0 && rows <= m->prefill_launch_rows ? workspace_bytes(m, rows, 0) : UINT64_MAX;
-  return {bytes, workspace_budget(m)};
-}
-
 void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
   std::lock_guard lock(m->prefill_mu);
   const uint64_t budget = workspace_budget(m);
@@ -2129,44 +2116,6 @@ int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_
   return n;
 }
 
-int32_t prefill_rows_like(flyx_bmodel* m, int32_t rows, int32_t given) {
-  try {
-    const int o = m ? m->opt.prefill_layer_major : 0;
-    if (!m || rows <= 0 || o == 0 || (given && o != kLayerMajorAuto) || !m->layer_major.depths ||
-        !layer_major_takes(m, nullptr))
-      return rows;
-    const size_t budget = prefill_set_bytes(m, rows, 0);
-    if (o == kLayerMajorAuto) {
-      // The widest sub-passes whose pass of kLayerMajorAutoSubs of them fits the plain pass's memory.
-      const int align = m->prefill_align;
-      const int minimum = layer_major_subs(kMinLayerMajorSubRows, align);
-      int lo = minimum - 1, hi = std::min(rows, kMaxPrefillRows) / align;
-      while (lo < hi) {
-        const int mid = lo + (hi - lo + 1) / 2;
-        const int sub = mid * align;
-        if (prefill_set_bytes(m, kLayerMajorAutoSubs * sub, sub) <= budget) lo = mid;
-        else hi = mid - 1;
-      }
-      const int sub = lo * align;
-      if (lo < minimum || kLayerMajorAutoSubs * sub <= rows) return rows;
-      m->layer_major.auto_sub = sub;
-      return std::min(kLayerMajorAutoSubs * sub, kMaxLayerMajorRows);
-    }
-    const int sub = layer_major_sub_rows(m);
-    if (sub <= 0 || sub % m->prefill_align) return rows;
-    int lo = rows, hi = kMaxLayerMajorRows;
-    if (lo >= hi || prefill_set_bytes(m, lo, sub) > budget) return rows;
-    while (lo < hi) {  // the bytes grow with the rows
-      const int mid = lo + (hi - lo + 1) / 2;
-      if (prefill_set_bytes(m, mid, sub) <= budget) lo = mid;
-      else hi = mid - 1;
-    }
-    return lo;
-  } catch (const std::exception&) {
-    return rows;
-  }
-}
-
 // The prefill buffers all sessions share, for passes of up to `rows` rows: a
 // wider plan replaces them; sessions only borrow them during a pass.  Allocated
 // from one VMM slab when the driver supports VMM so tiered strata pools can
@@ -2326,12 +2275,6 @@ void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p) {
   p->owned_prefill_alloc = nullptr;
   p->owned_prefill_bytes = 0;
   p->owned_prefill_bufs = {};
-}
-
-int keep_lent_pages(flyx_bmodel* m, int32_t on) {
-  if (!m) return fail("keep_lent_pages: no model");
-  m->lent_pages.set(on != 0);
-  return 0;
 }
 
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s);  // under prefill_mu
@@ -2801,14 +2744,6 @@ int seq_kv_geometry(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size
   return 0;
 } catch (const std::exception& e) {
   return fail_exception(e, "seq_kv_geometry: ");
-}
-
-int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
-  const flyx_seq_layout all{max_ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
-  flyx_seq_size size{};
-  if (const int r = seq_size(m, &all, &size); r != 0) return r;
-  *out = size.device;
-  return 0;
 }
 
 int memory(flyx_bmodel* m, flyx_memory_info* out) {

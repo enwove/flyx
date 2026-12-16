@@ -197,29 +197,4 @@ class PagedRowPassScope {
   size_t direct_peak_bytes_ = 0;
 };
 
-// Temporary RAII guard for non-round startup probes (isolated block timings without a manifest pass).
-// Precondition (S5): probes run strictly between passes (!m->paged->executor().in_pass()); init() asserts this
-// so 0x3d fills on fixed VAs never alias a live streaming-arena pass, and releases any acquired ranges before an
-// early return on failure. The temp_dev_ allocation path is probe-only, existing solely because startup_probe runs
-// during model load before Engine::publish_load_resource_manifest populates ObjectTable.
-class ProbeRowGuard {
- public:
-  ProbeRowGuard() = default;
-  ProbeRowGuard(const ProbeRowGuard&) = delete;
-  ProbeRowGuard& operator=(const ProbeRowGuard&) = delete;
-  ~ProbeRowGuard();
-
-  bool init(flyx_bmodel* m, int rows, int res_depth, int loop_depth, PagedRowState* row_state, float** x_cur_out,
-            cudaStream_t st);
-
- private:
-  void release_acquired() noexcept;
-
-  flyx_bmodel* m_ = nullptr;
-  cudaStream_t st_ = nullptr;
-  std::vector<int> mapped_ids_;
-  size_t mapped_bytes_ = 0;
-  void* temp_dev_ = nullptr;  // probe-only: used when startup_measure_clocked_stages runs before phase-2 publish
-};
-
 }  // namespace flyx::cuda
