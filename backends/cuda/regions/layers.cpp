@@ -275,17 +275,11 @@ void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, 
   else rmsnorm(v.b.x + size_t(r0) * H, H, h.norm.w, h.norm.offset, h.norm.eps, dst, H, n, H, v.L.st);
 }
 
-void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko,
-               const float* in) {
+void head_gemm(const HeadBlock& h, const RowView& v, int n, const KernelOptions& ko, const float* in) {
   const int H = h.hidden, V = h.vocab;
   const float* x = in ? in : v.b.h;
   if (h.w8 && n <= 16 && ko.head_fp8) {  // option head_fp8: the copy's scores
     gemm_fp8_skinny(x, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
-  } else if (h.cert && n <= 16 && cert && !ko.row_gemms) {  // option head_cert
-    gemm_fp8_skinny(x, H, h.w8, h.rs8, V, H, v.logits, V, n, false, v.L);
-    head_certify(x, H, h.w, h.cert, V, H, v.logits, V, n, cs.norms, cs.key, cs.cols, cs.count, v.L);
-  } else if (h.w12.hi && n <= 16 && !ko.row_gemms) {
-    gemm_w12_skinny(x, H, h.w12, V, H, v.logits, V, n, false, v.L);
   } else if (h.wb.data) {
     blocks_stage(x, H, H, n, v.L, h.wb.q8);
     gemm_blocks_staged(h.wb, H, v.logits, V, n, false, v.L);
@@ -303,14 +297,13 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const Cer
   }
 }
 
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16) {
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, const KernelOptions& ko, bool x16) {
   if (!h.norm.w && !x16) {
-    head_gemm(h, v, n, cert, cs, ko, v.b.x + size_t(r0) * h.hidden);
+    head_gemm(h, v, n, ko, v.b.x + size_t(r0) * h.hidden);
     return;
   }
   head_norm(h, v, r0, n, v.b.h, x16);
-  head_gemm(h, v, n, cert, cs, ko, nullptr);
+  head_gemm(h, v, n, ko, nullptr);
 }
 
 // A block drafter's rows (tok) embedded from the target's table, then its norm where it has one: out (tmp: scratch).
@@ -4005,7 +3998,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     const TreeRows* tree = tree_of(ps);
     for (int a = 0; a < n; a += FLYX_MAX_ROWS) {
       const int k = std::min(FLYX_MAX_ROWS, n - a);
-      head_logits(h, rv, a, k, ps.cert, s->cert, s->m->opt.kernels);
+      head_logits(h, rv, a, k, s->m->opt.kernels);
       if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, k, h.softcap, st);
       if (ps.pen) penalize_rows(rv.logits, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
       choose_rows(rv.logits, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
@@ -4017,7 +4010,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     }
     return;
   }
-  head_logits(h, rv, r0, n, ps.cert, s->cert, s->m->opt.kernels, residual16(ps));
+  head_logits(h, rv, r0, n, s->m->opt.kernels, residual16(ps));
   if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, n, h.softcap, st);
   // Penalties first (a request that has one): in a round, row r was given the
   // drafts before it, which count as the reply for it.

@@ -108,7 +108,7 @@ const tables::Rule* shape_rule(int sku, int fmt, int N, int K, int rows) {
   return nullptr;
 }
 
-// The rule for a bf16 (or W12) shape no table lists: the first of the family's that takes its rows and its shape, or
+// The rule for a bf16 shape no table lists: the first of the family's that takes its rows and its shape, or
 // null outside 1..16 rows.
 const tables::Bf16Rule* unlisted_bf16_rule(int sku, int N, int K, int rows) {
   const int s = tables::rules_sku(sku, tables::kFamilyBf16);
@@ -328,11 +328,6 @@ void gemm_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* y,
 // The tile and unroll are the first weight's shape's; the chunks, and so every weight's sums, K's.
 void gemm_draft(const bf16* x, int ldx, int K, const MtGroups& gs, int rows, const Launch& L) {
   gemm_draft_cfg(pick_config(opts(L).tuning, kFmtBf16Draft, gs.g[0].N, K, rows), x, ldx, K, gs, rows, L);
-}
-
-void gemm_w12_skinny(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                     const Launch& L) {
-  gemm_w12_skinny_cfg(pick_config(opts(L).tuning, 2, N, K, rows), x, ldx, W, N, K, y, ldy, rows, accumulate, L);
 }
 
 void gemm_presplit(const bf16* W, int N, int K, float* y, int ldy, int rows, bool accumulate, const Launch& L) {

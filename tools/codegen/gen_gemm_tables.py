@@ -13,7 +13,7 @@ which configuration serves which row counts:
     sku = "rtx5070ti"
     devices = ["NVIDIA GeForce RTX 5070 Ti"]
     [[gemm]]
-    format = "nvfp4"          # or "bf16", or "w12" (bf16 weights in W12: the bf16 configurations)
+    format = "nvfp4"          # or "bf16"
     n = 18432
     k = 2560
     rules = [{ rows = [1, 8], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 }, ...]
@@ -282,7 +282,7 @@ def skinny_l1_of(r: dict, where: str) -> int:
 
 
 def bf16_rules(rules, where, c: Compiled):
-    """The rules for bf16 (and W12) shapes no table lists: by the rows, and where a rule names a box of shapes
+    """The rules for bf16 shapes no table lists: by the rows, and where a rule names a box of shapes
     (BF16_BOX) by the shape too, the first rule that matches; at every row count of 1..16 one rule without a box, after
     that row count's boxes.  (lo, hi, n_min, n_max, k_min, k_max, cfg, l1)."""
     out, every = [], [0] * 17  # every[i]: the rules without a box that take i rows
@@ -660,7 +660,7 @@ def shape_rules(path, t, sid, c: Compiled):
     as their families' rules have them."""
     rules = []
     for g in t.get("gemm", []):
-        fmt = {"bf16": 0, "nvfp4": 1, "w12": 2, "bf16_rows": 3, "bf16_draft": 4}[g["format"]]
+        fmt = {"bf16": 0, "nvfp4": 1, "bf16_rows": 3, "bf16_draft": 4}[g["format"]]
         where = f"{path}: {g['format']} {g['n']}x{g['k']}"
         if fmt >= 3:
             rules += [(sid, fmt, g["n"], g["k"], lo, hi, cfg, -1)
@@ -672,7 +672,7 @@ def shape_rules(path, t, sid, c: Compiled):
             lo, hi = r["rows"]
             if not 1 <= lo <= hi <= 16:
                 raise SystemExit(f"{path}: rows {r['rows']} outside 1..16")
-            if "skinny_l1" in r and fmt != 0:  # W12 heads and NVFP4 weights launch their own kernels
+            if "skinny_l1" in r and fmt != 0:  # NVFP4 weights launch their own kernels
                 raise SystemExit(f"{where}: skinny_l1 is a bf16 rule's (k_gemm_skinny's carveout): {r}")
             for i in range(lo, hi + 1):
                 covered[i] += 1
@@ -957,7 +957,6 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
     blocks_q8 = [[0] * n_dt for _ in range(n_b)]
     blocks_skinny = [0] * n_b
     bf16_mask = [[0, 0] for _ in range(n_b)]
-    w12_mask = [[0, 0] for _ in range(n_b)]
     fp4_mask = [[0, 0] for _ in range(n_b)]
     mt_mask = [0] * n_b  # bf16_mt configurations (k_gemm_skinny_mt, 17..64 rows)
     # moe_dp4a configurations for fused gate|up and down by rows band (0: rows == 1, 1: rows >= 2);
@@ -973,15 +972,13 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
 
     for bi, bucket in enumerate(ARCH_BUCKETS):
         bskus = skus_for_bucket(bucket)
-        # bf16 / w12 / fp4 (a bf16 rule with a box of shapes: its configuration too, whatever the shapes)
+        # bf16 / fp4 (a bf16 rule with a box of shapes: its configuration too, whatever the shapes)
         for sid in bskus:
             for lo, hi, *_, cfg, _ in resolve(sid, "bf16"):
                 if lo <= 8:
                     bf16_mask[bi][0] |= 1 << cfg
-                    w12_mask[bi][0] |= 1 << cfg
                 if hi > 8:
                     bf16_mask[bi][1] |= 1 << cfg
-                    w12_mask[bi][1] |= 1 << cfg
             for cfg in resolve(sid, "nvfp4"):
                 fp4_mask[bi][0] |= 1 << cfg
                 fp4_mask[bi][1] |= 1 << cfg
@@ -1000,7 +997,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                         if fmt >= 3:
                             mt_mask[bi] |= 1 << cfg
                             continue
-                        target = bf16_mask if fmt == 0 else fp4_mask if fmt == 1 else w12_mask
+                        target = bf16_mask if fmt == 0 else fp4_mask
                         if lo <= 8:
                             target[bi][0] |= 1 << cfg
                         if hi > 8:
@@ -1071,7 +1068,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
     return {
         "round_dp4a": round_dp4a, "round_stack": round_stack, "round_glu": round_glu,
         "round_tc": round_tc, "blocks_q8": blocks_q8, "blocks_skinny": blocks_skinny,
-        "bf16": bf16_mask, "w12": w12_mask, "fp4": fp4_mask, "mt": mt_mask, "moe": moe, "moe_down": moe_down,
+        "bf16": bf16_mask, "fp4": fp4_mask, "mt": mt_mask, "moe": moe, "moe_down": moe_down,
     }
 
 
@@ -1139,7 +1136,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("    if (kSkus[s].families & family) return s;")
     out.append("  return -1;")
     out.append("}")
-    out.append("// fmt: 0 bf16, 1 nvfp4, 2 w12; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration).  l1, a")
+    out.append("// fmt: 0 bf16, 1 nvfp4; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration).  l1, a")
     out.append("// bf16 rule's carveout (skinny_l1): 1 the least shared memory that keeps its occupancy, 0 the driver's,")
     out.append("// -1 the table's default (Sku::skinny_l1 of the GPU that runs it).")
     out.append("struct Rule { int sku, fmt, n, k, lo, hi, cfg, l1; };")
@@ -1207,7 +1204,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
 
     def rows_of(family):
         return [(sku, r) for sku, fam in families if family in fam for r in fam[family]]
-    out.append("// bf16 (and W12) shapes no table lists: by the rows, and the shapes in a box (more than n_min and at")
+    out.append("// bf16 shapes no table lists: by the rows, and the shapes in a box (more than n_min and at")
     out.append("// most n_max columns, K more than k_min and at most k_max), the first rule that takes a GEMM; l1 as")
     out.append("// Rule's.")
     out.append("struct Bf16Rule { int sku, lo, hi, n_min, n_max, k_min, k_max, cfg, l1; };")
@@ -1354,7 +1351,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append(f"inline constexpr unsigned kReachBlocksSkinny[{n_buckets}] = {{" +
                ", ".join(f"{v:#x}u" for v in reach["blocks_skinny"]) + "};")
     out.append("inline constexpr unsigned kReachBf16Mt[7] = {" + ", ".join(f"{v:#x}u" for v in reach["mt"]) + "};")
-    for name, key_name in (("kReachBf16Skinny", "bf16"), ("kReachW12Skinny", "w12"), ("kReachFp4Skinny", "fp4")):
+    for name, key_name in (("kReachBf16Skinny", "bf16"), ("kReachFp4Skinny", "fp4")):
         out.append(f"inline constexpr unsigned {name}[{n_buckets}][2] = {{" +
                    ", ".join(f"{{{lo:#x}u, {hi:#x}u}}" for lo, hi in reach[key_name]) + "};")
     out.append("}  // namespace flyx::cuda::tables")

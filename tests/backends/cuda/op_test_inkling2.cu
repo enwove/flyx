@@ -80,7 +80,7 @@ void test_inkling2_softcap() {
   cudaFree(d);
 
   bool neg_inf_ok = std::isinf(got[0]) && got[0] < 0 && std::isinf(got.back()) && got.back() < 0;
-  std::printf("  %-4s %-48s\n", neg_inf_ok ? "ok" : "FAIL", "softcap preserves -inf (head_cert)");
+  std::printf("  %-4s %-48s\n", neg_inf_ok ? "ok" : "FAIL", "softcap preserves -inf");
   if (!neg_inf_ok) ++g_fail;
 
   Vec got_fin, want_fin;

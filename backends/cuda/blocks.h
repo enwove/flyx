@@ -222,13 +222,10 @@ struct HeadBlock {
   bf16* w = nullptr;           // [vocab, hidden]; the embedding table when tied; null when packed
   BlockMat wb;                 // the head as packed GGML blocks (data null: bf16); no copies below then
   Lin draft;                   // NVFP4 copy draft logits read; empty: w
-  uint8_t* w8 = nullptr;       // option head_fp8 / head_cert: an e4m3 copy [vocab, hidden]
+  uint8_t* w8 = nullptr;       // option head_fp8: an e4m3 copy [vocab, hidden]
   float* rs8 = nullptr;        // its row scales
-  W12 w12;                     // a lossless 12-bit copy the target's logits read (1..16 rows); hi null: none
-  int w12_escapes = 0;         // its escape list's length as allocated (what trim() gives back)
   SignHead coarse;             // drafts' 1-bit copy (draft_pick); bits null: none
   bool coarse_paged = false;   // true when coarse lives inside a paged drafter_weights object (not m->alloc)
-  float* cert = nullptr;       // head_cert_coef: bound coefficients followed by e4m3 weight norms, each [vocab]
   Adapters lora;               // its own adapter (ABI 92): a_out [rank, hidden], b[0] [vocab rows, rank]; no e4m3 copy
 };
 

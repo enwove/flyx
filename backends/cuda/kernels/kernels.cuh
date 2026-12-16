@@ -160,7 +160,7 @@ struct KernelOptions {
   bool prefill_fp4 = false;   // NVFP4 weights in prefill GEMMs take NVFP4 activations (W4A4, sm_120a; gemm_w4a4):
                               // set from the model's weights (FLYX_ACT_NVFP4_BF16), not an option
   bool head_fp8 = false;      // the target's output head in FP8 (e4m3 per row; gemm_fp8_skinny)
-  bool head_w12 = true;       // the target's output head in W12 for 1..16 rows (lossless; gemm_w12_skinny)
+  bool head_w12 = true;       // legacy no-op (accepted for compatibility; unified loader never builds W12)
   bool rows_mma = true;       // decode and verification attention on tensor cores, binary16 caches (attention_rows_mma)
   int rows_mma_from = 8192;   // ... for rows of this many keys or more (by the row's own position; fewer: float32)
   int rows_mma_parts = 0;     // ... q and p as this many binary16 parts (1 to 3; 0: one where llama.cpp rounds them
@@ -489,48 +489,6 @@ int gemm_draft_chunks(int K);
 // float32 rows x [rows][ldx] as bf16 (to nearest) in the launch's abuf, stride K: gemm_draft's input.
 const bf16* stage_bf16(const float* x, int ldx, int rows, int K, const Launch& L);
 
-// W12 (lossless 12-bit bf16 weights; gemm_decode.cu): a row's weights in an
-// exponent window e0 .. e0 + 15 as a byte (sign, offset, 3 mantissa bits) in
-// hi [N][K] and a nibble (4 mantissa bits) in lo [N][K / 2]; the others in
-// the row's escape list esc_start[n] .. esc_start[n + 1] (k, bf16 bits).
-struct W12 {
-  uint8_t* hi = nullptr;
-  uint8_t* lo = nullptr;
-  uint8_t* e0 = nullptr;       // [N]
-  int* esc_start = nullptr;    // [N + 1]
-  uint16_t* esc_k = nullptr;   // [escapes]
-  uint16_t* esc_v = nullptr;   // [escapes]
-};
-size_t w12_plane_bytes(int N, int K);
-// Encodes W [N][K] (K % 64 == 0, K < 65536) into w's planes, e0 and
-// esc_start (all allocated by the caller); esc_start_host: N + 1 ints of host
-// scratch.  Returns the number of escapes (allocate esc_k, esc_v for them).
-int w12_encode(const bf16* W, int N, int K, W12* w, int* esc_start_host, cudaStream_t st);
-// Fills the escape lists and decodes every weight as the GEMM does: returns
-// the number of 8-weight groups that differ from W (0: lossless; -1: a CUDA error).
-int w12_finish(const bf16* W, int N, int K, W12* w, cudaStream_t st);
-// The columns cols[0 .. *count) of gemm_skinny(x, W) for 1..16 rows, each with
-// gemm_skinny's bits, written to y's column cols[j] (K % 32 == 0).
-void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count, float* y,
-                      int ldy, int rows, const Launch& L);
-// The certified output head, greedy, 1..16 rows. logits holds the scores from gemm_fp8_skinny and coef
-// holds the two planes from head_cert_coef. Afterwards each surviving column holds gemm_skinny's bits
-// in every row and the others hold -inf. Each row's largest entry (lowest index on ties) matches
-// gemm_skinny(x, W) over the whole vocabulary. Scratch holds
-// norms [2 * rows] (input norms then input rounding-error norms), key [rows], cols [V], count [1].
-void head_certify(const float* x, int ldx, const bf16* W, const float* coef, int V, int K, float* logits, int ldl,
-                  int rows, float* norms, int* key, int* cols, int* count, const Launch& L);
-// The GEMMs' arithmetic allowance. coef[n] bounds ||w_n - q_n|| + kHeadCertRounding (||w_n|| + ||q_n||),
-// and coef[V + n] bounds ||q_n|| for the e4m3 row scaled by RS[n]. The score error is bounded by
-// ||x|| coef[n] + ||x - bf16(x)|| coef[V + n] on the sliced path and by ||x|| coef[n] on the three-part path.
-constexpr float kHeadCertRounding = 1e-3f;
-void head_cert_coef(const bf16* W, const uint8_t* Q, const float* RS, int V, int K, float* coef, cudaStream_t st);
-// 1..16 rows of x times W12 weights: the bits of gemm_skinny on the bf16 weights.
-void gemm_w12_skinny(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
-                     bool accumulate, const Launch& L);
-void gemm_w12_skinny_cfg(int cfg, const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
-                         bool accumulate, const Launch& L);
-
 // Tuning tables (backends/cuda/variants/<arch>/tables): the one for this
 // device (KernelOptions::tuning): its own by name, else the one that serves its
 // compute capability cc (major * 10 + minor; *by_arch then true),
@@ -582,11 +540,11 @@ int gemm_tuning_auto(const char* device_name, int device_cc, int code_cc, int* a
 // table by architecture which one: "(this architecture's: sm_120)" on a device of that architecture, "(the loaded
 // code's architecture's: sm_80)" on another.
 std::string gemm_tuning_label(int tuning, int arch_cc, int device_cc);
-// The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4, 2 = w12; 17..64 rows on k_gemm_skinny_mt, a
+// The configuration index a GEMM gets (fmt 0 = bf16, 1 = nvfp4; 17..64 rows on k_gemm_skinny_mt, a
 // kMtConfigs index: 3 = a round's, 4 = a drafting pass's) with a tuning table; listed = false, as a shape no table
 // lists (the rules for the rest, whatever the tables list: cuda_bench place).
 int gemm_config(int tuning, int fmt, int N, int K, int rows, bool listed = true);
-bool gemm_skinny_cfg_compiled(int cfg, int rows, bool w12 = false);
+bool gemm_skinny_cfg_compiled(int cfg, int rows);
 bool gemm_fp4_cfg_compiled(int cfg, int rows);
 bool gemm_mt_cfg_compiled(int cfg);  // a kMtConfigs index
 

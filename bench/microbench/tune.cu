@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // cuda_bench tune: this GPU's tuning table, measured (backends/cuda/variants/<arch>/tables/).
 //
-//   cuda_bench tune [FAMILIES] [FILE...] [[w12:]NxK...] > backends/cuda/variants/sm120/tables/<sku>.toml
+//   cuda_bench tune [FAMILIES] [FILE...] [NxK...] > backends/cuda/variants/sm120/tables/<sku>.toml
 //
-// FAMILIES, a comma-separated list (every one without): gemm (Qwen3.5-4B's bf16, NVFP4 and W12 GEMMs shape by shape,
+// FAMILIES, a comma-separated list (every one without): gemm (Qwen3.5-4B's bf16 and NVFP4 GEMMs shape by shape,
 // and from the same timings the bf16 and nvfp4 rules for shapes no table lists; with NxK arguments, those bf16 GEMMs
 // alone, shape by shape, for a table that inherits the rest: a model's GEMMs as the engine runs them,
-// --backend-opt log_shapes; w12:NxK, an output head in W12), rows (bf16 GEMMs of 17..64 rows on
+// --backend-opt log_shapes), rows (bf16 GEMMs of 17..64 rows on
 // MiniCPM5-1B's layers, DV's adapters and head: bf16_rows, a round's in three parts, and bf16_draft, a drafting pass's
 // in one, shape by shape and as rules), blocks, blocks_q8, blocks_q8_runs, blocks_round (the GGML block kernels'
 // rules: candidates.toml's families of those names), flash_gqa (FP8 grouped-query prefill on a full staged
@@ -626,9 +626,9 @@ void tune_exact(const std::vector<Mat>& mats, Bed& bed) {
   }
 }
 
-// ---- the bf16, NVFP4 and W12 GEMMs of Qwen3.5-4B, and Qwen3.8-27B's NVFP4 ones (gemm) ---------------------------------
+// ---- the bf16 and NVFP4 GEMMs of Qwen3.5-4B, and Qwen3.8-27B's NVFP4 ones (gemm) ---------------------------------
 struct GemmShape {
-  int fmt, N, K;  // fmt: 0 bf16, 1 nvfp4, 2 w12
+  int fmt, N, K;  // fmt: 0 bf16, 1 nvfp4
   const char* what;
 };
 const GemmShape kGemmShapes[] = {
@@ -638,13 +638,12 @@ const GemmShape kGemmShapes[] = {
     {0, 18432, 2560, "mtp / dflash2 mlp gate|up"}, {0, 2560, 9216, "mtp / dflash2 mlp down"},
     {0, 2560, 4096, "mtp / dflash2 attention out"}, {0, 2560, 5120, "mtp fc"}, {0, 6144, 2560, "dflash2 q|k|v"},
     {0, 640, 2560, "dflash2 conv proj"},  {0, 2560, 12800, "dflash2 fc"}, {0, 256, 2560, "dflash2 selector"},
-    {2, 248320, 2560, "lm head in W12 (the same bits as bf16)"},
     // Qwen3.8-27B in NVFP4 (GGML's, repacked), its stacks as the engine forms them.
     {1, 14336, 5120, "27B attention q|k|v"}, {1, 16480, 5120, "27B gdn in (qkv|z|b|a)"},
     {1, 34816, 5120, "27B mlp gate|up"},      {1, 5120, 17408, "27B mlp down"},
     {1, 5120, 6144, "27B attention / gdn out"}};
 const int kBands[4][3] = {{1, 1, 1}, {2, 4, 4}, {5, 8, 8}, {9, 16, 16}};  // lo, hi, rows measured
-const char* const kFmtName[] = {"bf16", "nvfp4", "w12"};
+const char* const kFmtName[] = {"bf16", "nvfp4"};
 
 // Per shape and row band the fastest configuration; for NVFP4 first the K partition with the best total over the
 // bands (one for all bands).  Returns ms[shape][configuration][band].
@@ -652,31 +651,13 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
   std::vector<std::vector<std::array<double, 4>>> all;
   for (const GemmShape& s : shapes) {
     const bool fp4 = s.fmt == 1;
-    const size_t bytes = fp4 ? size_t(s.N) * s.K / 2 + size_t(s.N) * s.K / 16
-                             : s.fmt == 2 ? w12_plane_bytes(s.N, s.K) : size_t(s.N) * s.K * 2;
+    const size_t bytes = fp4 ? size_t(s.N) * s.K / 2 + size_t(s.N) * s.K / 16 : size_t(s.N) * s.K * 2;
     const size_t copies = std::max<size_t>(1, (512ull << 20) / bytes + 1);
     std::vector<void*> wq(copies), ws(copies);
-    std::vector<W12> w12(copies);
     for (size_t i = 0; i < copies; ++i) {
       const size_t wbytes = fp4 ? size_t(s.N) * s.K / 2 : size_t(s.N) * s.K * 2;
       CK(cudaMalloc(&wq[i], wbytes));
       ws[i] = nullptr;
-      if (s.fmt == 2) {  // random bf16 weights (escapes included), their W12 copy
-        k_fill_bf16<<<1024, 256>>>(static_cast<bf16*>(wq[i]), size_t(s.N) * s.K, 101u + uint32_t(i), -0.05f, 0.1f);
-        W12& c = w12[i];
-        CK(cudaMalloc(&c.hi, size_t(s.N) * s.K));
-        CK(cudaMalloc(&c.lo, size_t(s.N) * s.K / 2));
-        CK(cudaMalloc(&c.e0, s.N));
-        CK(cudaMalloc(&c.esc_start, (size_t(s.N) + 1) * 4));
-        std::vector<int> starts(size_t(s.N) + 1);
-        const int esc = w12_encode(static_cast<bf16*>(wq[i]), s.N, s.K, &c, starts.data(), 0);
-        CK(cudaMalloc(&c.esc_k, std::max(esc, 1) * 2));
-        CK(cudaMalloc(&c.esc_v, std::max(esc, 1) * 2));
-        if (w12_finish(static_cast<bf16*>(wq[i]), s.N, s.K, &c, 0) != 0) std::abort();
-        CK(cudaFree(wq[i]));  // only the W12 planes are read
-        wq[i] = nullptr;
-        continue;
-      }
       CK(cudaMemset(wq[i], 0x11, wbytes));
       if (fp4) {
         CK(cudaMalloc(&ws[i], size_t(s.N) * s.K / 16));
@@ -705,8 +686,6 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
             if (fp4)
               gemm_fp4_skinny_cfg(c, x, s.K, static_cast<uint8_t*>(wq[i]), static_cast<uint8_t*>(ws[i]), rs, s.N,
                                   s.K, y, s.N, kBands[b][2], false, BL(0));
-            else if (s.fmt == 2)
-              gemm_w12_skinny_cfg(c, x, s.K, w12[i], s.N, s.K, y, s.N, kBands[b][2], false, BL(0));
             else
               gemm_skinny_cfg(c, x, s.K, static_cast<bf16*>(wq[i]), s.N, s.K, y, s.N, kBands[b][2], false, BL(0));
           }, 10));
@@ -756,9 +735,6 @@ std::vector<std::vector<std::array<double, 4>>> tune_gemm_shapes(const std::vect
     for (size_t i = 0; i < copies; ++i) {
       if (wq[i]) cudaFree(wq[i]);
       if (ws[i]) cudaFree(ws[i]);
-      for (void* q : {(void*)w12[i].hi, (void*)w12[i].lo, (void*)w12[i].e0, (void*)w12[i].esc_start,
-                      (void*)w12[i].esc_k, (void*)w12[i].esc_v})
-        if (q) cudaFree(q);
     }
     cudaFree(rs);
     cudaFree(x);
@@ -1278,20 +1254,18 @@ int tune(int argc, char** argv) {
   }
   std::set<std::string> families;
   std::vector<std::string> files;
-  std::vector<std::string> given;  // [w12:]NxK: bf16 GEMMs of a model, or its head in W12 (their comments' text)
+  std::vector<std::string> given;  // NxK: bf16 GEMMs of a model (their comments' text)
   std::vector<GemmShape> shapes;
   for (int i = 0; i < argc; ++i) {
     std::string a = argv[i];
-    const bool w12 = a.rfind("w12:", 0) == 0;
-    const std::string nk = w12 ? a.substr(4) : a;
     int n = 0, k = 0, used = 0;
-    if (std::sscanf(nk.c_str(), "%dx%d%n", &n, &k, &used) == 2 && used == int(nk.size()) && n > 0 && k > 0) {
-      if (k % (w12 ? 64 : 32)) {  // W12 lays a row out 64 values at a time (make_head_w12 takes such heads only)
-        std::fprintf(stderr, "cuda_bench tune: %s: K must be a multiple of %d\n", a.c_str(), w12 ? 64 : 32);
+    if (std::sscanf(a.c_str(), "%dx%d%n", &n, &k, &used) == 2 && used == int(a.size()) && n > 0 && k > 0) {
+      if (k % 32) {
+        std::fprintf(stderr, "cuda_bench tune: %s: K must be a multiple of 32\n", a.c_str());
         return 2;
       }
-      given.push_back((w12 ? "w12 " : "bf16 ") + nk);
-      shapes.push_back({w12 ? 2 : 0, n, k, nullptr});
+      given.push_back("bf16 " + a);
+      shapes.push_back({0, n, k, nullptr});
       continue;
     }
     bool named = i == 0 && a.find('/') == std::string::npos && a.find('.') == std::string::npos;

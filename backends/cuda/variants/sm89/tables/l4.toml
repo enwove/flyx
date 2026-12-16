@@ -175,17 +175,6 @@ rules = [
   { rows = [1, 8], nt = 1, warps = 16, unroll = 8 },  # r1 127 r4 127 r8 123
   { rows = [9, 16], nt = 1, warps = 16, unroll = 16 },  # r16 121
 ]
-
-[[gemm]]  # lm head in W12 (the same bits as bf16)
-format = "w12"
-n = 248320
-k = 2560
-rules = [
-  { rows = [1, 1], nt = 2, warps = 16, unroll = 4 },  # r1 214
-  { rows = [2, 8], nt = 4, warps = 16, unroll = 4 },  # r4 198 r8 196
-  { rows = [9, 16], nt = 4, warps = 8, unroll = 4 },  # r16 164
-]
-
 [[gemm]]  # 27B attention q|k|v
 format = "nvfp4"
 n = 14336

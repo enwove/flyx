@@ -91,7 +91,7 @@ void test_gemm() {
       same &= a == b;
     }
     for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {  // every compiled tuning configuration gives the same bits
-      if (!gemm_skinny_cfg_compiled(cfg, 1, false)) continue;
+      if (!gemm_skinny_cfg_compiled(cfg, 1)) continue;
       gemm_skinny_cfg(cfg, dx, K, dw, N, K, d1, N, 1, false, TL);
       same &= down(d1, N) == down(d16, N);
     }
@@ -112,7 +112,7 @@ void test_gemm() {
       gemm_skinny(dx, K, dw, N, K, d16, N, rows, false, TL);
       const Vec want = down(d16, size_t(rows) * N);
       for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {
-        if (!gemm_skinny_cfg_compiled(cfg, rows, false)) continue;
+        if (!gemm_skinny_cfg_compiled(cfg, rows)) continue;
         for (const Launch& on : by) {
           CK(cudaMemset(dy, 0xFF, size_t(rows) * N * 4));
           gemm_skinny_cfg(cfg, dx, K, dw, N, K, dy, N, rows, false, on);
@@ -586,7 +586,6 @@ void test_gemm_tables_compiled() {
         for (int rows = 1; rows <= 16; ++rows) {
           const int hi = rows > 8;
           has(t::kReachBf16Skinny[b][hi], gemm_config(tuning, 0, N, K, rows), "bf16", tuning, b, s, rows);
-          has(t::kReachW12Skinny[b][hi], gemm_config(tuning, 2, N, K, rows), "w12", tuning, b, s, rows);
           has(t::kReachFp4Skinny[b][hi], gemm_config(tuning, 1, N, K, rows), "nvfp4", tuning, b, s, rows);
         }
         // gemm_fp4_rows: a round's rows past 16 on the 16-row configuration, its last slice of 1..8 rows too

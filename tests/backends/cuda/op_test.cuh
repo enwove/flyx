@@ -413,10 +413,7 @@ void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const doubl
 void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows);
 void test_gemm_glu(int M, int I, int K);
 void test_gemm_w4a4(int M, int N, int K);
-void test_head_cert(int V, int K);
-void test_head_cert_input_rounding();
 void test_gemm_fp8(int N, int K);
-void test_gemm_w12(int N, int K);
 void test_draft_pick(int V, int K, bool plant, bool pick = true);
 void test_draft_pick_rough(int V, int K);
 void test_draft_pick_blocks();

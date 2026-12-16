@@ -508,14 +508,6 @@ void set_tree(flyx_seq* s, const flyx_plan* p, const flyx_gen_params* g) {
   CK(cudaMemcpyAsync(s->tree, t, sizeof(TreeRows), cudaMemcpyHostToDevice, s->st));
 }
 
-// The certified head chooses: option head_cert, greedy, no mask (a masked
-// choice reads the full head, whose scores of the survivors are the same
-// bits) and no penalty (the screen bounds the head's scores, not the
-// penalized ones).
-bool certified(const flyx_seq* s, const flyx_gen_params* g) {
-  return s->cert.cols && g->temperature <= 0.f && !g->mask && !penalized(g) && !relaxed(g);  // relaxed: every score
-}
-
 void check_ple_io(flyx_seq* s) {
   if (drain_failed_ple(s, sync_stream)) throw std::runtime_error("PLE packed row read failed");
 }
@@ -672,7 +664,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       s->meta[s->snap_slot].valid = false;
       s->snap_rope_delta = in->has_snap_rope_delta ? in->snap_rope_delta : s->rope_delta;
     }
-    Pass ps{p, s, n, false, sample_last != 0, sample && certified(s, sample), sample && penalized(sample)};
+    Pass ps{p, s, n, false, sample_last != 0, sample && penalized(sample)};
     ps.v = rows_of(s, bufs);  // the prefill buffers it borrows
     ps.return_to_decode = in->return_to_decode == 1;
     // A layer-major pass (LayerMajor): each sub-pass's embedding rows counted from its first row, the embeds of
@@ -1893,7 +1885,7 @@ void shape_round(RoundPass* r, flyx_seq* s) {
   const bool hosted = s->copy_ring > 0 && ps.strata == kStrataAll;
   r->prefix = hosted ? s->position / 16 * 16 : 0;
   copy_for(s, ps.strata, rows, r->prefix);
-  r->key = std::make_pair(p, (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
+  r->key = std::make_pair(p, (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
   if (p->adaptive() && !r->device_stops) r->key.second |= 1 << 10;  // its graph is a whole round's, not the conditional
   if (s->m->cpu_workers()) {
     ensure_seq_hybrid_box(s->m, s);
@@ -1925,7 +1917,7 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   set_drafts(s, g);
   if (p->tree) set_tree(s, p, g);
   const flyx_stop_policy* policy = p->adaptive() ? set_stop_policy(s, p, g) : nullptr;
-  RoundPass r{Pass{p, s, p->width + 1, true, false, certified(s, g), penalized(g)}, {}, 0};
+  RoundPass r{Pass{p, s, p->width + 1, true, false, penalized(g)}, {}, 0};
   r.policy = policy;
   r.device_stops = adaptive_graph::can_stop(s, p);
   r.ps.relaxed = p->width > 0 && relaxed(g);
@@ -2386,7 +2378,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     flyx_seq* lead = seqs[ord[0]];
     BatchPass bp;
     bp.rows = rows;
-    bp.cert = true;
     bp.v.b = lead->own;
     bp.v.logits = lead->logits;
     bp.v.ld_proj = m->need.proj;
@@ -2415,18 +2406,16 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       // The batch's stream after everything on the sequence's (its rounds in flight, the uploads above).
       CK(cudaEventRecord(s->ready_ev, s->st));
       CK(cudaStreamWaitEvent(B.st, s->ready_ev, 0));
-      Pass ps{plans[idx], s, seq_rows, true, false, certified(s, gens[idx]), penalized(gens[idx])};
+      Pass ps{plans[idx], s, seq_rows, true, false, penalized(gens[idx])};
       ps.strata = strata;
       ps.v = slice(bp.v, m, at);
-      bp.cert = bp.cert && ps.cert;
       bp.seq.push_back(ps);
       bp.first.push_back(at);
       at += ps.rows;
       key.seqs[i] = {uintptr_t(s), uintptr_t(plans[idx]),
-                     (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.strata << 2) | (s->copy_dev ? 16 : 0) |
+                     (ps.pen ? 2 : 0) | (ps.strata << 2) | (s->copy_dev ? 16 : 0) |
                          ((copy_epoch + 1) << 5)};
     }
-    key.cert = bp.cert;
     ++B.launched;
     B.rows += rows;
     B.sequences += n;
@@ -2480,7 +2469,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
             s->graph_held += share;
             note_graph(s, size);
           }
-          say_graph(m, "batch round", rows, int(key.cert), size);
+          say_graph(m, "batch round", rows, 0, size);
         } else if ((!ok || room) && !inline_canvas()) {  // refused (no room: this batch without); a conditional
           B.graphs_ok = false;                              // canvas pass: the next capture with it inline
           if (m->verbose) std::fprintf(stderr, "flyx-cuda: batch graph capture failed, running batches eagerly\n");
@@ -2579,12 +2568,10 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
   });
 }
 
-// Row `row` of the last round's head (bench/quality/kld.cpp): the certified head scores only the rows it must.
+// Row `row` of the last round's head (bench/quality/kld.cpp).
 int read_logits(flyx_seq* s, int32_t row, float* out) {
   if (!s) return no_sequence("logits");
   if (row < 0 || row >= FLYX_MAX_ROWS) return fail("logits: row out of range");
-  if (s->m->has_certified_head)
-    return fail("logits: the certified head scores only the rows it must (backend option head_cert=0)");
   return guarded([&] {
     sync_stream(s);
     check_ple_io(s);
@@ -3519,7 +3506,7 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
     RowView rv = rows_of(s, nullptr);
     CK(cudaMemcpyAsync(rv.b.h, s->head_h, size_t(hb->hidden) * sizeof(float), cudaMemcpyDeviceToDevice, s->st));
     const int V = hb->vocab;
-    head_gemm(*hb, rv, 1, certified(s, sample), s->cert, s->m->opt.kernels);
+    head_gemm(*hb, rv, 1, s->m->opt.kernels);
     if (hb->softcap > 0.f) softcap_rows(rv.logits, V, V, 1, hb->softcap, s->st);
     if (penalized(sample)) penalize_rows(rv.logits, V, V, 1, s->G, s->reply, nullptr, s->st, nullptr);
     choose_rows(rv.logits, V, V, 1, s->P, 0, s->G, s->mask, s->cz, s->ci, s->argv, s->argi, rv.b.choice, s->st,

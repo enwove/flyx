@@ -154,7 +154,7 @@ inline void destroy_side(SideStream& s) {
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
 //   skinny_l1=0|1         every 1..16-row bf16 GEMM with the driver's shared memory carveout / with the least that
 //                         keeps its blocks an SM, the rest L1 (the same bits; default: the GPU's table, by rule)
-//   head_cert=0 greedy choices read the whole head, not the certified head (a softcapped head is never certified)
+//   head_cert=0|1         deprecated no-op (accepted for compatibility; the unified loader keeps the planned head)
 //   wait=spin|poll|auto   wait for the device by spinning (lowest latency, one core busy), by polling with short sleeps
 //                         (the default on Linux), or (auto, the default on Windows) spinning while the last waits for a
 //                         round's result took under 1.5 ms (a sleep ends ~0.5 ms late), polling past that (runner.cpp)
@@ -626,13 +626,6 @@ struct RowNeeds {
   int decode_once_from = INT_MAX;
 };
 
-// option head_cert: head_certify's scratch (row norms, bound keys, surviving columns and their count), shared in shape
-// by each sequence and by batch rounds.
-struct CertScratch {
-  float* norms = nullptr;  // activation norms followed by input rounding residual norms, each [rows]
-  int *key = nullptr, *cols = nullptr, *count = nullptr;
-};
-
 // Where the load's time went (open_model reports it with verbose): GGML blocks read from the file and laid out
 // on the host, and copied to the device.
 struct LoadTimes {
@@ -726,7 +719,6 @@ constexpr unsigned long long kGraphRecent = 8;
 // Fixed-capacity graph cache key for a batch round (no heap allocation per launch).
 struct BatchKey {
   int n = 0;
-  bool cert = false;
   struct Entry {
     uintptr_t seq = 0;
     uintptr_t plan = 0;
@@ -741,7 +733,6 @@ struct BatchKey {
   Entry seqs[FLYX_MAX_ROWS]{};
   bool operator<(const BatchKey& o) const {
     if (n != o.n) return n < o.n;
-    if (cert != o.cert) return cert < o.cert;
     for (int i = 0; i < n; ++i)
       if (seqs[i] != o.seqs[i]) return seqs[i] < o.seqs[i];
     return false;
@@ -759,7 +750,7 @@ struct BatchDFlash {
 };
 
 // Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
-// rows after the one before it, at most FLYX_MAX_ROWS in all, borrowing the lead sequence's row/logits/cert buffers on
+// rows after the one before it, at most FLYX_MAX_ROWS in all, borrowing the lead sequence's row/logits buffers on
 // the batch stream (every participating sequence is synchronised on ready_ev / done).  Its graphs are kept by the
 // sequences and plans they ran, each in its sequences' rooms for graphs: an equal share of what it takes in each
 // one's graph_held.
@@ -1252,7 +1243,6 @@ struct flyx_bmodel : ModelAllocations {
   std::mutex qsa_mu;
   QsaReuse qsa_reuse, qsa_prompt_reuse;  // rounds' tiles (a row each), prompt passes' (rows: theirs)
   bool kv_fp8 = false;   // the target's K/V caches in e4m3 (open option)
-  bool has_certified_head = false;       // an optional head copy survived bind and trim
   const flyx::cuda::BackendOptions opt;  // open()'s options; opt.kernels is what every launch for this model consults
   std::string active_draft_weights;  // effective drafter precision ("nvfp4", "q8", "exact", or "" when none)
   std::shared_ptr<const void> draft_experts;  // the requantized draft-only experts' views (draft_experts.h)
@@ -1636,7 +1626,6 @@ struct flyx_seq {
     int ld_lora = 0, splits = 0, s0 = -1;
     flyx::cuda::Scratch scratch{};
   } dv;
-  flyx::cuda::CertScratch cert{};  // option head_cert: head_certify's scratch
   float *dx = nullptr, *dh = nullptr, *dhc = nullptr, *dtmp = nullptr, *dproj = nullptr, *dact = nullptr,
         *ddelta = nullptr, *dq = nullptr;
   // DSpark drafter scratch (null when m->dspark_block < 0).
@@ -2281,7 +2270,6 @@ struct Pass {
   int rows;              // target rows in this pass
   bool round;            // round (else prefill)
   bool sample_last;      // prefill: head on the last row
-  bool cert = false;     // the head chooses with the certified head (greedy, no mask, option head_cert)
   bool pen = false;      // the request has a penalty: the head's logits are penalized before the choice
   bool relaxed = false;  // the request asks for relaxed acceptance (a round with drafts)
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
@@ -2361,10 +2349,6 @@ bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int
                           bf16* dst_scales, bool to_device, const char* what);
 void make_draft_weights(flyx_bmodel* m);
 void make_head_fp8(flyx_bmodel* m);
-void make_head_w12(flyx_bmodel* m);
-uint64_t trim(flyx_bmodel* m, uint64_t bytes);  // the ABI's trim: speed-only copies of the head
-uint64_t head_speed_bytes(const flyx_bmodel* m);  // flyx_memory_info::speed: what trim() gives back first
-uint64_t draft_speed_bytes(const flyx_bmodel* m);  // trim() steps 3-4: optional draft-head copies (h.draft, h.coarse, markov_coarse)
 
 // regions/linear.cpp (gemm and gemm_presplit above)
 void draft_logits(const HeadBlock& h, const float* x, int ldx, float* y, int rows, const Launch& L);
@@ -2398,7 +2382,6 @@ struct BatchPass {
   std::vector<int> first;  // each sequence's first row in the batch
   RowView v;               // all the rows
   int rows = 0;
-  bool cert = false;       // every sequence chooses with the certified head
 };
 void run_batch(const BatchPass& bp);
 // Whether run_batch computes a plan's target nodes: embeddings, gated delta nets, attention without gpt-oss's biases,

@@ -21,14 +21,14 @@
 namespace flyx::cuda {
 namespace {
 
-template <int NT, bool R16, int WARPS, int UNROLL, bool W12_MODE>
+template <int NT, bool R16, int WARPS, int UNROLL>
 __host__ __device__ constexpr bool bf16_skinny_active(int cc) {
 #if FLYX_TUNE_CANDIDATES
   (void)cc;
   return true;
 #else
   const int b = tables::arch_bucket(cc);
-  const unsigned mask = W12_MODE ? tables::kReachW12Skinny[b][R16 ? 1 : 0] : tables::kReachBf16Skinny[b][R16 ? 1 : 0];
+  const unsigned mask = tables::kReachBf16Skinny[b][R16 ? 1 : 0];
   bool hit = false;
 #define X(i, nt, w, u) \
   if ((mask & (1u << i)) && nt == NT && w == WARPS && u == UNROLL) hit = true;
@@ -166,8 +166,7 @@ __global__ void __launch_bounds__(128) k_gemm_rows(const float* __restrict__ x, 
 // chunks added in order, whatever the number of warps; chunk c is every
 // kSkinnyChunks-th pair of 32-value spans from pair c (interleaved: a block's
 // warps stream neighbouring spans of its rows, which DRAM serves faster than 16
-// streams a row apart; 1.2 -> 1.4 TB/s at K = 17408 on an RTX PRO 6000; by pairs,
-// as W12's lanes load a pair's bytes at once and keep them): every configuration
+// streams a row apart; 1.2 -> 1.4 TB/s at K = 17408 on an RTX PRO 6000): every configuration
 // (tile, warps, unroll) gives bit-identical results, so a tuning table can
 // pick one per shape and row count freely.
 constexpr int kSkinnyChunks = 16;
@@ -232,7 +231,7 @@ __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, floa
 #pragma unroll
     for (int i = 0; i < NT; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
 #pragma unroll UNROLL
-    // the chunk's spans: every 16th pair of them, interleaved (a pair is the 64 values W12's lanes load at once)
+    // the chunk's spans: every 16th pair of them, interleaved
     for (int s = 2 * chunk; s < spans; s += (s & 1) ? 2 * kSkinnyChunks - 1 : 1) {
       const int k = s << 5;
       uint4 w[NT];
@@ -277,7 +276,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny(Parts x, int ldk, co
                                                             int K, float* __restrict__ y, int ldy, int rows,
                                                             int accumulate) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!bf16_skinny_active<NT, R16, WARPS, UNROLL, false>(__CUDA_ARCH__ / 10)) {
+  if constexpr (!bf16_skinny_active<NT, R16, WARPS, UNROLL>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
@@ -431,223 +430,6 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(Parts x, const float
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
 #endif
-}
-
-// The columns cols[0 .. *count) of k_gemm_skinny's result (the certified head's
-// survivors): each with the bits k_gemm_skinny gives it, written
-// to y's column cols[j].  A block takes groups of 8 NT listed columns in turn.
-template <int NT, bool R16, int WARPS, int UNROLL>
-__global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_cols(Parts x, int ldk,
-                                                                 const bf16* __restrict__ W, const int* cols,
-                                                                 const int* count, int K, float* __restrict__ y,
-                                                                 int ldy, int rows) {
-  pdl_trigger();
-  pdl_wait();  // the list comes from the kernel before
-  const int N = *count;
-  const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
-  for (int base = blockIdx.x * 8 * NT; base < N; base += gridDim.x * 8 * NT) {
-    __syncthreads();  // the previous group's partial sums are read
-    const bf16* wp[NT];
-    bool wv[NT];
-#pragma unroll
-    for (int i = 0; i < NT; ++i) {
-      const int j = base + i * 8 + g;
-      wv[i] = j < N;
-      wp[i] = W + size_t(wv[i] ? cols[j] : 0) * K + 8 * t;
-    }
-    skinny_body<NT, R16, WARPS, UNROLL>(x, ldk, N, K, y, ldy, rows, 0, [&](int i, int k) {
-      return wv[i] ? ldg_stream(wp[i] + k) : make_uint4(0, 0, 0, 0);
-    }, base, [&](int c) { return cols[c]; });
-  }
-}
-
-// ---- W12: bf16 weights in 12 bits, lossless (SpecPilot, arXiv 2611.02501) ---------------------
-// Per row n an exponent window e0[n] .. e0[n] + 15.  A weight in it is sign |
-// exponent - e0 (4 bits) | mantissa (7 bits): the high plane holds sign,
-// offset and the top 3 mantissa bits in a byte, the low plane the low 4
-// mantissa bits (two weights a byte, the lower k in the low nibble).  Both
-// planes are in lane order per 64 weights (two 32-wide spans): the 8 weights
-// lane t takes from span 2p and from span 2p + 1 sit together (w12_hi_at,
-// w12_lo_at), so a lane reads both spans in one 16-byte and one 8-byte load.  The
-// rest (zeros, denormals, exponents outside the window) and in-window weights
-// whose code is the marker (offset 15, mantissa 127) are escapes: the marker
-// in the planes, the exact bits in the row's escape list (k, bf16), sorted by
-// k.  Decoding gives the bf16 weights back bit for bit (make_head_w12 checks
-// every one at load), so the GEMM's products and sums are those of the bf16
-// kernel.  Qwen3.5-4B's head: 7.75e-5 of its weights are escapes, at most 5 a
-// row; 12 bits a weight instead of 16.
-// Where weight k of a row sits in its high-plane row (a byte) and low-plane row (a byte, nibble k & 1).
-__host__ __device__ __forceinline__ int w12_hi_at(int k) {
-  return (k & ~63) | ((k >> 3) & 3) << 4 | ((k >> 5) & 1) << 3 | (k & 7);
-}
-__host__ __device__ __forceinline__ int w12_lo_at(int k) { return w12_hi_at(k) >> 1; }
-
-__device__ __forceinline__ uint32_t w12_pair(uint32_t hb2, uint32_t nib2, uint32_t E2) {
-  // hb2: the two high-plane bytes in the low bytes of the two 16-bit halves; nib2 the low mantissa bits
-  return ((hb2 & 0x00800080u) << 8) | (((hb2 & 0x007F007Fu) << 4) + E2) | nib2;
-}
-
-// The 8 weights k0 .. k0 + 7 of a row from 8 high-plane bytes h and 4 low-plane bytes l.
-__device__ __forceinline__ uint4 w12_decode8(uint2 h, uint32_t l, uint32_t E2) {
-  uint4 w;
-  w.x = w12_pair(__byte_perm(h.x, 0, 0x4140), (l & 0xFu) | ((l & 0xF0u) << 12), E2);
-  w.y = w12_pair(__byte_perm(h.x, 0, 0x4342), ((l >> 8) & 0xFu) | ((l & 0xF000u) << 4), E2);
-  w.z = w12_pair(__byte_perm(h.y, 0, 0x4140), ((l >> 16) & 0xFu) | ((l >> 4) & 0xF0000u), E2);
-  w.w = w12_pair(__byte_perm(h.y, 0, 0x4342), ((l >> 24) & 0xFu) | ((l >> 12) & 0xF0000u), E2);
-  return w;
-}
-
-// Weights decoded as the marker (offset 15, mantissa 127): the exact bits from the row's escapes.
-__device__ __noinline__ uint4 w12_patch(uint4 w, const W12& W, int n, int k0) {
-  uint32_t* v = &w.x;
-  const int a = W.esc_start[n], b = W.esc_start[n + 1];
-#pragma unroll 1
-  for (int j = 0; j < 8; ++j) {
-    const uint32_t half = (v[j >> 1] >> (16 * (j & 1))) & 0x7FFFu;
-    if (half != ((uint32_t(W.e0[n]) + 15u) << 7 | 0x7Fu)) continue;
-#pragma unroll 1
-    for (int e = a; e < b; ++e)
-      if (W.esc_k[e] == k0 + j) {
-        const int sh = 16 * (j & 1);
-        v[j >> 1] = (v[j >> 1] & ~(0xFFFFu << sh)) | (uint32_t(W.esc_v[e]) << sh);
-        break;
-      }
-  }
-  return w;
-}
-
-// A high byte with offset 15 and mantissa bits 7 (escapes and the rare weights of the window's top
-// binade): w12_patch looks at the whole code.
-__device__ __forceinline__ bool w12_has_marker(uint2 h) {
-  return (__vcmpeq4(h.x & 0x7F7F7F7Fu, 0x7F7F7F7Fu) | __vcmpeq4(h.y & 0x7F7F7F7Fu, 0x7F7F7F7Fu)) != 0;
-}
-
-template <int NT, bool R16, int WARPS, int UNROLL>
-__global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_w12(Parts x, int ldk, W12 W, int N, int K,
-                                                                float* __restrict__ y, int ldy, int rows,
-                                                                int accumulate) {
-#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!bf16_skinny_active<NT, R16, WARPS, UNROLL, true>(__CUDA_ARCH__ / 10)) {
-    __trap();
-  } else {
-#endif
-  pdl_trigger();
-  const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
-  const uint8_t* hp[NT];
-  const uint8_t* lp[NT];
-  uint32_t E2[NT];
-  int nr[NT];
-  bool wv[NT];
-  uint4 hc[NT];  // the lane's bytes of the current span pair
-  uint2 lc[NT];
-  int pc = -1;   // that pair (the same for every i)
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
-    const int n = blockIdx.x * 8 * NT + i * 8 + g;
-    wv[i] = n < N;
-    nr[i] = wv[i] ? n : 0;
-    hp[i] = W.hi + size_t(nr[i]) * K + 16 * t;
-    lp[i] = W.lo + size_t(nr[i]) * (K >> 1) + 8 * t;
-    const uint32_t e = uint32_t(W.e0[nr[i]]) << 7;
-    E2[i] = e | e << 16;
-  }
-  skinny_body<NT, R16, WARPS, UNROLL>(x, ldk, N, K, y, ldy, rows, accumulate, [&](int i, int k) {
-    const int pair = k >> 6;
-    if (pair != pc) {  // uniform: the first span of a pair (a chunk's spans come in pairs)
-#pragma unroll
-      for (int j = 0; j < NT; ++j) {
-        hc[j] = wv[j] ? ldg_stream(hp[j] + 64 * size_t(pair)) : make_uint4(0, 0, 0, 0);
-        lc[j] = wv[j] ? ldg_stream2(lp[j] + 32 * size_t(pair)) : make_uint2(0, 0);
-      }
-      pc = pair;
-    }
-    if (!wv[i]) return make_uint4(0, 0, 0, 0);
-    const bool second = (k >> 5) & 1;
-    const uint2 h = second ? make_uint2(hc[i].z, hc[i].w) : make_uint2(hc[i].x, hc[i].y);
-    const uint32_t l = second ? lc[i].y : lc[i].x;
-    const uint4 w = w12_decode8(h, l, E2[i]);
-    return w12_has_marker(h) ? w12_patch(w, W, nr[i], k + 8 * t) : w;
-  }, blockIdx.x * 8 * NT);
-#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  }
-#endif
-}
-
-// Encoding, one block per row (256 threads): the window with the most weights
-// (the lowest e0 among equals), the planes, the row's escape count.
-__global__ void k_w12_encode(const bf16* __restrict__ W, int K, uint8_t* __restrict__ hi, uint8_t* __restrict__ lo,
-                             uint8_t* __restrict__ e0_out, int* __restrict__ esc_count) {
-  __shared__ int hist[256];
-  __shared__ int best_e0, n_esc;
-  const int n = blockIdx.x, tid = threadIdx.x;
-  const uint16_t* row = reinterpret_cast<const uint16_t*>(W) + size_t(n) * K;
-  hist[tid] = 0;
-  if (tid == 0) n_esc = 0;
-  __syncthreads();
-  for (int k = tid; k < K; k += blockDim.x) atomicAdd(&hist[(row[k] >> 7) & 0xFF], 1);
-  __syncthreads();
-  if (tid == 0) {  // exponents 1 .. 254 only: 0 (zero, denormal) and 255 (inf, nan) are escapes
-    int best = -1, b0 = 1;
-    for (int e0 = 1; e0 <= 239; ++e0) {
-      int c = 0;
-      for (int e = e0; e < e0 + 16; ++e) c += hist[e];
-      if (c > best) best = c, b0 = e0;
-    }
-    best_e0 = b0;
-    e0_out[n] = uint8_t(b0);
-  }
-  __syncthreads();
-  const int e0 = best_e0;
-  int mine = 0;
-  for (int k2 = tid; k2 < K / 2; k2 += blockDim.x) {  // weights 2 k2, 2 k2 + 1: one low-plane byte
-    uint8_t nib[2];
-    for (int j = 0; j < 2; ++j) {
-      const int k = 2 * k2 + j;
-      const uint32_t b = row[k], e = (b >> 7) & 0xFF, m = b & 0x7F, off = e - e0;
-      const bool in = e >= uint32_t(e0) && off < 16 && !(off == 15 && m == 0x7F);
-      const uint32_t code = in ? (((b >> 8) & 0x80) | (off << 3) | (m >> 4)) : (((b >> 8) & 0x80) | 0x7F);
-      hi[size_t(n) * K + w12_hi_at(k)] = uint8_t(code);
-      nib[j] = uint8_t(in ? (m & 0xF) : 0xF);
-      mine += !in;
-    }
-    lo[size_t(n) * (K / 2) + w12_lo_at(2 * k2)] = uint8_t(nib[0] | (nib[1] << 4));
-  }
-  atomicAdd(&n_esc, mine);
-  __syncthreads();
-  if (tid == 0) esc_count[n] = n_esc;
-}
-
-// The escape lists, one thread per row (few rows have any, few a row).
-__global__ void k_w12_escapes(const bf16* __restrict__ W, int N, int K, const uint8_t* __restrict__ e0,
-                              const int* __restrict__ esc_start, uint16_t* __restrict__ esc_k,
-                              uint16_t* __restrict__ esc_v) {
-  const int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n >= N || esc_start[n] == esc_start[n + 1]) return;
-  const uint16_t* row = reinterpret_cast<const uint16_t*>(W) + size_t(n) * K;
-  int at = esc_start[n];
-  for (int k = 0; k < K; ++k) {
-    const uint32_t b = row[k], e = (b >> 7) & 0xFF, m = b & 0x7F, off = e - e0[n];
-    if (!(e >= e0[n] && off < 16 && !(off == 15 && m == 0x7F))) {
-      esc_k[at] = uint16_t(k);
-      esc_v[at] = uint16_t(b);
-      ++at;
-    }
-  }
-}
-
-// Every weight decoded as the GEMM decodes it, against W: mismatches counted.
-__global__ void k_w12_check(const bf16* __restrict__ W, int N, int K, W12 w12, unsigned* __restrict__ bad) {
-  const size_t i = (size_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8;  // 8 weights
-  if (i >= size_t(N) * K) return;
-  const int n = int(i / K), k = int(i % K);
-  const size_t row_hi = size_t(n) * K, at = row_hi + w12_hi_at(k);
-  const uint2 h = *reinterpret_cast<const uint2*>(w12.hi + at);
-  const uint32_t l = *reinterpret_cast<const uint32_t*>(w12.lo + at / 2);
-  const uint32_t e = uint32_t(w12.e0[n]) << 7;
-  uint4 w = w12_decode8(h, l, e | e << 16);
-  if (w12_has_marker(h)) w = w12_patch(w, w12, n, k);
-  const uint4 ref = *reinterpret_cast<const uint4*>(W + i);
-  if (w.x != ref.x || w.y != ref.y || w.z != ref.z || w.w != ref.w) atomicAdd(bad, 1u);
 }
 
 // ---- NVFP4 weights (W4A16): e2m1 * e4m3 block scale, exact in bf16 --------------------------
@@ -1112,13 +894,13 @@ void launch_skinny(const float* x, int ldx, const bf16* W, int N, int K, float* 
   const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K);  // x == nullptr: a producer split it
   const dim3 grid(ceil_div(N, 8 * NT));
   if (rows <= 8) {
-    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, false>(0))
+    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL>(0))
       launch_dependent_carved(k_gemm_skinny<NT, false, WARPS, UNROLL>, grid, dim3(32 * WARPS), 0,
                               skinny_carveout<NT, false, WARPS, UNROLL>(l1), L, p, K, W, N, K, y, ldy, rows,
                               int(accumulate));
     else std::abort();
   } else {
-    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, false>(0))
+    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL>(0))
       launch_dependent_carved(k_gemm_skinny<NT, true, WARPS, UNROLL>, grid, dim3(32 * WARPS), 0,
                               skinny_carveout<NT, true, WARPS, UNROLL>(l1), L, p, K, W, N, K, y, ldy, rows,
                               int(accumulate));
@@ -1148,10 +930,10 @@ namespace {
 template <int NT, int WARPS, int UNROLL>
 int least_skinny_carveout(int rows) {
   if (rows <= 8) {
-    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, false>(0))
+    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL>(0))
       return skinny_carveout<NT, false, WARPS, UNROLL>(true);
   } else {
-    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, false>(0))
+    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL>(0))
       return skinny_carveout<NT, true, WARPS, UNROLL>(true);
   }
   return -1;  // not compiled for this GPU (a release build): never launched
@@ -1166,18 +948,6 @@ int gemm_skinny_least_carveout(int cfg, int rows) {
 #undef X
     default: return -1;
   }
-}
-
-void gemm_skinny_cols(const float* x, int ldx, const bf16* W, int K, const int* cols, const int* count, float* y,
-                      int ldy, int rows, const Launch& L) {
-  const Parts p = split_rows(L, x, ldx, rows, K);
-  // 8 columns a block, 16 warps; the grid covers a few hundred survivors in one
-  // pass and loops over more (any configuration gives the same bits).
-  constexpr int kBlocks = 256;
-  if (rows <= 8)
-    k_gemm_skinny_cols<1, false, 16, 8><<<kBlocks, 512, 0, L.st>>>(p, K, W, cols, count, K, y, ldy, rows);
-  else
-    k_gemm_skinny_cols<1, true, 16, 8><<<kBlocks, 512, 0, L.st>>>(p, K, W, cols, count, K, y, ldy, rows);
 }
 
 // ---- 17..64 rows: k_gemm_skinny_mt -----------------------------------------------------------
@@ -1243,74 +1013,6 @@ void gemm_draft_cfg(int cfg, const bf16* x, int ldx, int K, const MtGroups& gs, 
   skinny_mt(cfg, Parts{x, nullptr, nullptr}, nullptr, ldx, K, gs, rows, L);
 }
 
-template <int NT, int WARPS, int UNROLL>
-void launch_skinny_w12(const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
-                       bool accumulate, const Launch& L) {
-  const Parts p = x ? split_rows(L, x, ldx, rows, K) : presplit(L, rows, K);
-  const dim3 grid(ceil_div(N, 8 * NT));
-  if (rows <= 8) {
-    if constexpr (bf16_skinny_active<NT, false, WARPS, UNROLL, true>(0))
-      launch_dependent(k_gemm_skinny_w12<NT, false, WARPS, UNROLL>, grid, dim3(32 * WARPS), L, p, K, W, N, K, y, ldy,
-                       rows, int(accumulate));
-    else std::abort();
-  } else {
-    if constexpr (bf16_skinny_active<NT, true, WARPS, UNROLL, true>(0))
-      launch_dependent(k_gemm_skinny_w12<NT, true, WARPS, UNROLL>, grid, dim3(32 * WARPS), L, p, K, W, N, K, y, ldy,
-                       rows, int(accumulate));
-    else std::abort();
-  }
-}
-
-void gemm_w12_skinny_cfg(int cfg, const float* x, int ldx, const W12& W, int N, int K, float* y, int ldy, int rows,
-                         bool accumulate, const Launch& L) {
-  switch (cfg) {
-#define X(i, nt, w, u) \
-  case i: launch_skinny_w12<nt, w, u>(x, ldx, W, N, K, y, ldy, rows, accumulate, L); break;
-    FLYX_BF16_SKINNY(X)
-#undef X
-    default: std::abort();
-  }
-}
-
-size_t w12_plane_bytes(int N, int K) { return size_t(N) * K + size_t(N) * K / 2; }
-
-// Load-time helpers: CUDA errors come back as -1 / ~0u for the loader to report.
-int w12_encode(const bf16* W, int N, int K, W12* out, int* esc_start_host, cudaStream_t st) {
-  int* counts = out->esc_start;  // the device array (N + 1 ints) holds the counts first
-  k_w12_encode<<<N, 256, 0, st>>>(W, K, out->hi, out->lo, out->e0, counts);
-  if (cudaMemcpyAsync(esc_start_host, counts, sizeof(int) * N, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess)
-    return -1;
-  int total = 0;
-  for (int n = 0; n < N; ++n) {
-    const int c = esc_start_host[n];
-    esc_start_host[n] = total;
-    total += c;
-  }
-  esc_start_host[N] = total;
-  if (cudaMemcpyAsync(out->esc_start, esc_start_host, sizeof(int) * (N + 1), cudaMemcpyHostToDevice, st) !=
-          cudaSuccess ||
-      cudaStreamSynchronize(st) != cudaSuccess)
-    return -1;
-  return total;
-}
-
-int w12_finish(const bf16* W, int N, int K, W12* w, cudaStream_t st) {
-  k_w12_escapes<<<ceil_div(N, 128), 128, 0, st>>>(W, N, K, w->e0, w->esc_start, w->esc_k, w->esc_v);
-  unsigned* bad = nullptr;
-  unsigned h = 0;
-  if (cudaMalloc(&bad, sizeof(unsigned)) != cudaSuccess) return -1;
-  const size_t groups = size_t(N) * K / 8;
-  bool ok = cudaMemsetAsync(bad, 0, sizeof(unsigned), st) == cudaSuccess;
-  if (ok) {
-    k_w12_check<<<unsigned((groups + 255) / 256), 256, 0, st>>>(W, N, K, *w, bad);
-    ok = cudaMemcpyAsync(&h, bad, sizeof(unsigned), cudaMemcpyDeviceToHost, st) == cudaSuccess &&
-         cudaStreamSynchronize(st) == cudaSuccess;
-  }
-  cudaFree(bad);
-  return ok ? int(h) : -1;
-}
-
 const Bf16Config kBf16Configs[] = {
 #define X(i, nt, w, u) {nt, w, u},
     FLYX_BF16_SKINNY(X)
@@ -1319,15 +1021,15 @@ const Bf16Config kBf16Configs[] = {
 
 const int kSkinnyConfigs = FLYX_BF16_SKINNY_COUNT;
 
-bool gemm_skinny_cfg_compiled(int cfg, int rows, bool w12) {
+bool gemm_skinny_cfg_compiled(int cfg, int rows) {
 #if FLYX_TUNE_CANDIDATES
-  (void)cfg, (void)rows, (void)w12;
+  (void)cfg, (void)rows;
   return true;
 #else
   const int arch = compiled_arch();
   if (arch <= 0 || cfg < 0 || cfg >= FLYX_BF16_SKINNY_COUNT) return false;
   const int b = tables::arch_bucket(arch), hi = rows > 8 ? 1 : 0;
-  return ((w12 ? tables::kReachW12Skinny[b][hi] : tables::kReachBf16Skinny[b][hi]) & (1u << cfg)) != 0;
+  return (tables::kReachBf16Skinny[b][hi] & (1u << cfg)) != 0;
 #endif
 }
 

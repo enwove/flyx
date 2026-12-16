@@ -886,9 +886,10 @@ refusals = {
     "a bf16 rule's skinny_l1 that is not true or false": (
         "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, skinny_l1 = 1 }]\n",
         "skinny_l1 takes true or false"),
-    "skinny_l1 on a W12 rule": (
-        '[[gemm]]\nformat = "w12"\nn = 1024\nk = 1024\n'
-        "rules = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, skinny_l1 = true }]\n", "is a bf16 rule's"),
+    "skinny_l1 on an NVFP4 rule": (
+        '[[gemm]]\nformat = "nvfp4"\nn = 1024\nk = 1024\n'
+        "rules = [{ rows = [1, 16], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4, skinny_l1 = true }]\n",
+        "is a bf16 rule's"),
     "a bf16 rule with a key it does not take": (
         "[rules]\nbf16 = [{ rows = [1, 16], nt = 1, warps = 16, unroll = 8, n_mx = 4096 }]\n",
         "a bf16 rule takes rows"),

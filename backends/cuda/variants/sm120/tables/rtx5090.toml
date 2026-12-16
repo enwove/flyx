@@ -178,20 +178,6 @@ rules = [
   { rows = [1, 8], nt = 1, warps = 16, unroll = 8 },  # r1 267 r4 305 r8 256
   { rows = [9, 16], nt = 1, warps = 16, unroll = 4 },  # r16 213
 ]
-
-[[gemm]]  # lm head in W12 (the same bits as bf16)
-format = "w12"
-n = 248320
-k = 2560
-rules = [
-  { rows = [1, 4], nt = 1, warps = 16, unroll = 8 },  # r1 1660 r4 1577
-  { rows = [5, 8], nt = 4, warps = 16, unroll = 4 },  # r8 1507
-  { rows = [9, 16], nt = 4, warps = 8, unroll = 4 },  # r16 1373
-]
-
-# Qwen3.8-27B in NVFP4 (GGML's, repacked), the stacks as the engine forms them: `cuda_bench tune gemm`
-# with the 27B's shapes, 2026-11-12; before them the
-# generic nvfp4_k128 rule below took them.
 [[gemm]]  # 27B attention q|k|v
 format = "nvfp4"
 n = 14336

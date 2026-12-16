@@ -49,7 +49,7 @@ void ck(cudaError_t e, const char* what) {
   throw CudaError(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-// An ask in MiB, or in KiB below one (a W12 head's last parts are a few KB), a decimal below 10: not "0 MiB".
+// An ask in MiB, or in KiB below one, a decimal below 10: not "0 MiB".
 static std::string asked(size_t bytes) {
   const bool kib = bytes < (size_t(1) << 20);
   const double n = kib ? bytes / 1024.0 : bytes / 1048576.0;
@@ -1635,10 +1635,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     alloc_batch(m.get());
     CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
     t[4] = load_clock();
-    if (!m->skeleton_mode) {
-      make_head_fp8(m.get());
-      make_head_w12(m.get());
-    }
+    if (!m->skeleton_mode) make_head_fp8(m.get());
     CK(cudaDeviceSynchronize());
     t[5] = load_clock();
     if (m->verbose)

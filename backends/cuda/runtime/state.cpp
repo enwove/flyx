@@ -713,15 +713,6 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   }
 }
 
-template <class Alloc>
-void alloc_cert_scratch(const flyx_bmodel* m, CertScratch* c, Alloc&& alloc) {
-  if (!m->has_certified_head) return;
-  c->norms = static_cast<float*>(alloc(2 * FLYX_MAX_ROWS * sizeof(float)));
-  c->key = static_cast<int*>(alloc(FLYX_MAX_ROWS * sizeof(int)));
-  c->cols = static_cast<int*>(alloc(size_t(m->vocab) * sizeof(int)));
-  c->count = static_cast<int*>(alloc(sizeof(int)));
-}
-
 RowView rows_of(flyx_seq* s, RowBufs* bufs) {
   RowBufs& b = bufs ? *bufs : s->own;
   RowView v;
@@ -2770,8 +2761,6 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   // prefill allocations and the solver share the exact same live DXGI limit.
   if (m->opt.wddm_budget || m->skeleton_mode || !m->opt.layer_residency.empty() || m->paged)
     out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
-  out->speed = head_speed_bytes(m);
-  out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();
   // Exclude live external PoolVmmBuf allocations (session Strata scratch / SparseKvFetcher + persistent
   // workspace prefill_vmm / qsa_stage_vmm, already accounted in session / workspace) from reclaimable paged_device.
@@ -4472,7 +4461,6 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->ds_bias = s->alloc<float>(size_t(V));
     s->ds_prev = s->alloc<int>(1);
   }
-  alloc_cert_scratch(m, &s->cert, seq_bytes_alloc);
   // Drafts by position: the test oracle's and the given drafts of a round
   // (gen.drafts), which a model with no drafter takes too. Mapped host memory:
   // only read when a round carries given drafts or the test oracle.

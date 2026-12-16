@@ -15,11 +15,9 @@
 //   cuda_bench attn        decode attention by context length, against a read of the K/V
 //   cuda_bench flash       prefill attention of one long prompt in 1024-row passes, per pass and in all
 //   cuda_bench strata a round's strata attention over a long context, ms a layer
-//   cuda_bench w12         the output head in bf16 and in W12 (the same bits), per configuration and row count
-//   cuda_bench place KMAX [w12:|unlisted:]NxK...  the 1..16-row GEMMs at 8 placements of a scratch for 16 rows of
+//   cuda_bench place KMAX [unlisted:]NxK...  the 1..16-row GEMMs at 8 placements of a scratch for 16 rows of
 //                          KMAX values, in graphs: bf16 in the table's configuration (unlisted: as a shape no table
-//                          lists) with the driver's carveout and with skinny_l1, the table's marked; a W12 head in
-//                          every configuration compiled
+//                          lists) with the driver's carveout and with skinny_l1, the table's marked
 //   cuda_bench pick        the drafts' two-stage head (1-bit rough GEMM, draft_pick) against the NVFP4 head
 //   cuda_bench sample [V]  choose_rows (greedy and sampled: top_k/top_p/temp) by row count, stream and CUDA graph
 //   cuda_bench host_read the GPU reading pinned host memory in place, mapped and write-combined
@@ -2427,46 +2425,6 @@ void bench_strata(int argc, char** argv) {
                   (void*)sc.delta, (void*)sc.qr, (void*)P})
     cudaFree(p);
 }
-// The output head (248320 x 2560) in bf16 and in W12 (the same bits), per
-// skinny configuration and row count: us per GEMM.
-void bench_w12() {
-  header();
-  const int N = 248320, K = 2560;
-  bf16* w;
-  CK(cudaMalloc(&w, size_t(N) * K * 2));
-  k_fill_bf16<<<1024, 256>>>(w, size_t(N) * K, 101u, -0.05f, 0.1f);
-  W12 c;
-  CK(cudaMalloc(&c.hi, size_t(N) * K));
-  CK(cudaMalloc(&c.lo, size_t(N) * K / 2));
-  CK(cudaMalloc(&c.e0, N));
-  CK(cudaMalloc(&c.esc_start, (size_t(N) + 1) * 4));
-  std::vector<int> starts(size_t(N) + 1);
-  const int esc = w12_encode(w, N, K, &c, starts.data(), 0);
-  CK(cudaMalloc(&c.esc_k, std::max(esc, 1) * 2));
-  CK(cudaMalloc(&c.esc_v, std::max(esc, 1) * 2));
-  const int bad = w12_finish(w, N, K, &c, 0);
-  float *x, *y;
-  CK(cudaMalloc(&x, size_t(16) * K * 4));
-  k_fill_f<<<64, 256>>>(x, size_t(16) * K, 7u, -1.f, 2.f);
-  CK(cudaMalloc(&y, size_t(16) * N * 4));
-  std::printf("head %d x %d: %d escapes, %d bad groups; us per GEMM, bf16 | w12 (GB/s of bf16 / w12 bytes)\n", N, K,
-              esc, bad);
-  for (int cfg = 0; cfg < kSkinnyConfigs; ++cfg) {
-    const auto& b = kBf16Configs[cfg];
-    std::printf("cfg%d nt%d w%2d u%2d", cfg, b.nt, b.warps, b.unroll);
-    for (int rows : {1, 4, 8, 16}) {
-      const double a = time_ms([&] { gemm_skinny_cfg(cfg, x, K, w, N, K, y, N, rows, false, BL(0)); }, 20);
-      const double d = time_ms([&] { gemm_w12_skinny_cfg(cfg, x, K, c, N, K, y, N, rows, false, BL(0)); }, 20);
-      std::printf(" | r%-2d %6.0f %6.0f (%4.0f %4.0f)", rows, a * 1e3, d * 1e3, size_t(N) * K * 2 / (a * 1e6),
-                  w12_plane_bytes(N, K) / (d * 1e6));
-    }
-    std::printf("\n");
-  }
-  for (void* p : {(void*)w, (void*)c.hi, (void*)c.lo, (void*)c.e0, (void*)c.esc_start, (void*)c.esc_k, (void*)c.esc_v,
-                  (void*)x, (void*)y})
-    cudaFree(p);
-}
-
 // The 1..16-row GEMMs where a session's scratch lands.  Every block of them reads all of its rows' K values, a few
 // hundred lines of the scratch's three planes, and which L2 slices serve those lines follows their physical
 // addresses: here the planes of a round set's scratch for 16 rows of KMAX values (first in it, plane_gap(K) apart, as
@@ -2475,13 +2433,12 @@ void bench_w12() {
 // (unlisted:NxK, the rules for shapes no table lists whatever the tables list), timed as graphs of launches over
 // weights past the L2: us a launch, the best, median and worst placement, with the driver's carveout and with
 // skinny_l1 (the least carveout that keeps the blocks an SM, its percent), and the one the table's rule gives the
-// shape at those rows.  An output head in W12 (w12:NxK): every configuration the build compiled (a release build: the
-// ones a table gives), the table's marked.
+// shape at those rows.
 void bench_place(int argc, char** argv) {
   header();
   const int kmax = argc > 2 ? std::atoi(argv[2]) : 0;
   if (kmax <= 0 || kmax % 32) {
-    std::printf("usage: cuda_bench place KMAX [w12:|unlisted:]NxK...\n");
+    std::printf("usage: cuda_bench place KMAX [unlisted:]NxK...\n");
     return;
   }
   constexpr int kPlacements = 8;
@@ -2521,39 +2478,25 @@ void bench_place(int argc, char** argv) {
               "launch: best, median, worst placement\n", kmax, kPlacements);
   for (int a = 3; a < argc; ++a) {
     const std::string arg = argv[a];
-    const bool w12 = arg.rfind("w12:", 0) == 0, listed = arg.rfind("unlisted:", 0) != 0;
+    const bool listed = arg.rfind("unlisted:", 0) != 0;
     int N = 0, K = 0;
-    if (std::sscanf(arg.c_str() + (w12 ? 4 : listed ? 0 : 9), "%dx%d", &N, &K) != 2 || N <= 0 || K <= 0 || K > kmax ||
-        K % (w12 ? 64 : 32)) {
+    if (std::sscanf(arg.c_str() + (listed ? 0 : 9), "%dx%d", &N, &K) != 2 || N <= 0 || K <= 0 || K > kmax ||
+        K % 32) {
       std::printf("%s: not a shape this scratch takes\n", arg.c_str());
       continue;
     }
     CK(cudaMalloc(&y, size_t(16) * N * 4));
     std::vector<bf16*> W;  // bf16 copies past the L2
-    W12 head{};
     const size_t wbytes = size_t(N) * K * 2;
-    for (size_t i = 0, copies = w12 ? 1 : std::max<size_t>(2, (size_t(384) << 20) / wbytes + 1); i < copies; ++i) {
+    for (size_t i = 0, copies = std::max<size_t>(2, (size_t(384) << 20) / wbytes + 1); i < copies; ++i) {
       bf16* w = nullptr;
       CK(cudaMalloc(&w, wbytes));
       k_fill_bf16<<<1024, 256>>>(w, size_t(N) * K, 11u + uint32_t(i), -0.05f, 0.1f);
       W.push_back(w);
     }
-    if (w12) {
-      CK(cudaMalloc(&head.hi, size_t(N) * K));
-      CK(cudaMalloc(&head.lo, size_t(N) * K / 2));
-      CK(cudaMalloc(&head.e0, N));
-      CK(cudaMalloc(&head.esc_start, (size_t(N) + 1) * 4));
-      std::vector<int> starts(size_t(N) + 1);
-      const int esc = w12_encode(W[0], N, K, &head, starts.data(), 0);
-      CK(cudaMalloc(&head.esc_k, std::max(esc, 1) * 2));
-      CK(cudaMalloc(&head.esc_v, std::max(esc, 1) * 2));
-      if (w12_finish(W[0], N, K, &head, 0) != 0) std::abort();
-      CK(cudaFree(W[0]));
-      W.clear();
-    }
-    // times[rows][configuration (bf16: 0 the driver's carveout, 1 skinny_l1)][placement]
-    const int rows_of[] = {1, 4, 8, 16}, kinds = w12 ? kSkinnyConfigs : 2;
-    std::vector<std::vector<std::vector<double>>> times(4, std::vector<std::vector<double>>(kinds));
+    // times[rows][0 the driver's carveout, 1 skinny_l1][placement]
+    const int rows_of[] = {1, 4, 8, 16};
+    std::vector<std::vector<std::vector<double>>> times(4, std::vector<std::vector<double>>(2));
     for (int p = 0; p < kPlacements; ++p) {
       const Scratch sc = scratch_carve(reinterpret_cast<void*>(base + p * (page / kPlacements)), sbytes, 16, kmax,
                                        false, false, true, true, 0);
@@ -2561,16 +2504,6 @@ void bench_place(int argc, char** argv) {
       CK(cudaDeviceSynchronize());
       for (int r = 0; r < 4; ++r) {
         const int rows = rows_of[r];
-        if (w12) {
-          const Launch L{st, &sc, &g_bench_opts};
-          for (int c = 0; c < kSkinnyConfigs; ++c) {
-            if (!gemm_skinny_cfg_compiled(c, rows, true)) continue;  // its launch would abort
-            times[r][c].push_back(graph_us(20, [&](int) {
-              gemm_w12_skinny_cfg(c, nullptr, K, head, N, K, y, N, rows, false, L);
-            }));
-          }
-          continue;
-        }
         const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows, listed);
         const int launches = int(std::clamp<size_t>((size_t(2048) << 20) / wbytes, 20, 400));
         std::vector<double> t[2];
@@ -2590,16 +2523,6 @@ void bench_place(int argc, char** argv) {
     }
     for (int r = 0; r < 4; ++r) {
       const int rows = rows_of[r];
-      if (w12) {
-        const int picked = gemm_config(g_bench_opts.tuning, 2, N, K, rows);
-        for (int c = 0; c < kSkinnyConfigs; ++c) {
-          if (times[r][c].empty()) continue;
-          const Bf16Config& b = kBf16Configs[c];
-          std::printf("w12 %6d x %5d r%-2d cfg%d nt%d w%2d u%2d %s %s\n", N, K, rows, c, b.nt, b.warps, b.unroll,
-                      spread(times[r][c]).c_str(), c == picked ? "(the table's)" : "");
-        }
-        continue;
-      }
       const int cfg = gemm_config(g_bench_opts.tuning, 0, N, K, rows, listed);
       int slower = 0;  // placements where skinny_l1 takes over 1% longer
       for (int p = 0; p < kPlacements; ++p) slower += times[r][1][p] > 1.01 * times[r][0][p];
@@ -2610,9 +2533,7 @@ void bench_place(int argc, char** argv) {
     }
     std::fflush(stdout);
     for (bf16* w : W) cudaFree(w);
-    for (void* q : {(void*)head.hi, (void*)head.lo, (void*)head.e0, (void*)head.esc_start, (void*)head.esc_k,
-                    (void*)head.esc_v, (void*)y})
-      if (q) cudaFree(q);
+    cudaFree(y);
   }
   cudaStreamDestroy(st);
   cudaFree(region);
@@ -3946,7 +3867,7 @@ int main(int argc, char** argv) {
   if (what == "tune" && argc > 2 && std::string(argv[2]) == "strata_placement") return tune(argc - 2, argv + 2);
 #if !FLYX_TUNE_CANDIDATES
   if (what == "skinny" || what == "fp4" || what == "fp4cfgs" || what == "fp4rows" || what == "tune" ||
-      what == "w12" || (what == "blocks" && argc > 3) || what == "q8runs" || what == "rounds" || what == "glu") {
+      (what == "blocks" && argc > 3) || what == "q8runs" || what == "rounds" || what == "glu") {
     std::fprintf(stderr, "cuda_bench %s requires all tuning candidates; reconfigure with -DFLYX_TUNE_CANDIDATES=ON\n",
                  what.c_str());
     return 2;
@@ -4027,7 +3948,6 @@ int main(int argc, char** argv) {
   else if (what == "strata") bench_strata(argc, argv);
   else if (what == "attnhost") bench_attn_host(argc, argv);
   else if (what == "qsa") bench_qsa(argc, argv);
-  else if (what == "w12") bench_w12();
   else if (what == "place") bench_place(argc, argv);
   else if (what == "pick") bench_pick();
   else if (what == "dots") bench_dots();
@@ -4046,7 +3966,7 @@ int main(int argc, char** argv) {
   else if (what == "planes" || what == "planes4") bench_planes(argc, argv, what == "planes4");
   else {
     std::printf("usage: cuda_bench "
-                "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|w12|place|pick|"
+                "gemm|inkling|qwen4|skinny|fp4|fp4cfgs|fp4rows|tune|gdn|decode|tc|tcg|attn|flash|strata|mlp|w4a4|place|pick|"
                 "dots|"
                 "blocks|q8runs|rounds|"
                 "round|moe|moepf|cold_dot|moe_pass|route|moe_prefill|glu|pass|stack|mma|host_read|stream|graphs|paging|sample|mt|qsa|planes|planes4\n");

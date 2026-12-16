@@ -171,25 +171,6 @@ rules = [
 # at the best and the worst of 8 placements of the rows over four runs, and in brackets the rules for shapes no table
 # lists, which they took before.  Every block of a head reads all of its rows: nt = 4 reads them a quarter as often as
 # nt = 1 does.
-[[gemm]]  # gemma-4 E2B lm head in W12
-format = "w12"
-n = 262144
-k = 1536
-rules = [
-  { rows = [1, 4], nt = 2, warps = 8, unroll = 8 },  # r1 401-406 (419-430) r4 403-411 (431-440)
-  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 416-418 (483-498) r16 419-423 (537-550)
-]
-
-[[gemm]]  # gemma-4 E4B lm head in W12
-format = "w12"
-n = 262144
-k = 2560
-rules = [
-  { rows = [1, 1], nt = 1, warps = 16, unroll = 16 },  # r1 670-680 (the same)
-  { rows = [2, 4], nt = 1, warps = 16, unroll = 8 },  # r4 680-691 (the same; nt = 4 681-689, not faster everywhere)
-  { rows = [5, 16], nt = 4, warps = 16, unroll = 4 },  # r8 691-698 (791-805) r16 697-703 (836-845)
-]
-
 [rules]
 # The rules for bf16 shapes no table lists: the RTX 5090's configurations, the carveout by shape.  2026-11-29, driver
 # 620.70.06, CUDA 13.4, a round set's planes first in its arena, plane_gap(K) apart: `cuda_bench place` (8 placements)

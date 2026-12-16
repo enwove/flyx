@@ -46,45 +46,6 @@ BlockMat block_mat(const uint8_t* data, const uint16_t* scales, int dtype, int r
 
 namespace {
 
-// Gives back the certified head's copy (what of it was allocated: null fields were not).  Only the certified head's:
-// the copy option head_fp8 reads changes the logits and is the user's choice.
-void release_cert(flyx_bmodel* m, HeadBlock* h) {
-  if (h->w8) m->release(h->w8, size_t(h->vocab) * h->hidden);
-  if (h->rs8) m->release(h->rs8, size_t(h->vocab) * sizeof(float));
-  if (h->cert) m->release(h->cert, size_t(h->vocab) * 2 * sizeof(float));
-  h->w8 = nullptr, h->rs8 = nullptr, h->cert = nullptr;
-}
-
-// What release_cert() gives back.
-size_t cert_bytes(const HeadBlock& h) {
-  return (h.w8 ? size_t(h.vocab) * h.hidden : 0) + (h.rs8 ? size_t(h.vocab) * sizeof(float) : 0) +
-         (h.cert ? size_t(h.vocab) * 2 * sizeof(float) : 0);
-}
-
-// What release_w12() gives back.
-size_t w12_bytes(const W12& w, size_t N, size_t K, size_t E) {
-  return (w.hi ? N * K : 0) + (w.lo ? N * K / 2 : 0) + (w.e0 ? N : 0) + (w.esc_start ? (N + 1) * sizeof(int) : 0) +
-         (w.esc_k ? E * sizeof(uint16_t) : 0) + (w.esc_v ? E * sizeof(uint16_t) : 0);
-}
-
-// Gives back what of a W12 copy was allocated (null fields were not); E: the escape list's length as allocated.
-void release_w12(flyx_bmodel* m, W12* w, size_t N, size_t K, size_t E) {
-  if (w->hi) m->release(w->hi, N * K);
-  if (w->lo) m->release(w->lo, N * K / 2);
-  if (w->e0) m->release(w->e0, N);
-  if (w->esc_start) m->release(w->esc_start, (N + 1) * sizeof(int));
-  if (w->esc_k) m->release(w->esc_k, E * sizeof(uint16_t));
-  if (w->esc_v) m->release(w->esc_v, E * sizeof(uint16_t));
-  *w = W12{};
-}
-
-// What release_sign_head() gives back.
-size_t sign_head_held_bytes(const SignHead& sh, int N, int K) {
-  const size_t tiled = size_t(N + 255) / 256 * 256;
-  return (sh.bits ? tiled * size_t(K) / 32 * sizeof(uint32_t) : 0) +
-         (sh.scales ? tiled * size_t(K) / 64 * sizeof(bf16) : 0);
-}
-
 // Gives back a 1-bit SignHead copy (bits and scales; null fields were not allocated).
 void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
   const size_t tiled = size_t(N + 255) / 256 * 256;
@@ -93,19 +54,8 @@ void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
   *sh = SignHead{};
 }
 
-}  // namespace
-
-// Option head_fp8: the target's logits from an e4m3 copy of the head (half
-// the bytes of bf16; the bf16 stays, it may be the embedding table).  The
-// certified head's copy (head_cert) is for speed only: where the GPU has no room
-// for it (device_malloc) the whole head chooses, the same tokens.
-// A softcapped head (softcap > 0) chooses from cap * tanh(z / cap), and the certificate bounds z: two scores it
-// bounds apart can round or saturate to one capped score, where the choice is the lower token id, a column the screen
-// may have cut.  Such a head chooses from the whole head (no copy for it); with no head to certify, no session takes
-// head_certify's scratch.
-namespace {
 // A full MTP companion may carry its own lm_head block beside the target's; only target heads run head_logits()
-// (head_fp8/head_cert/head_w12), while drafters read draft_head_pick().
+// (head_fp8), while drafters read draft_head_pick().
 bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
   if (m->mtp_block < 0 || block<MtpBlock>(m, m->mtp_block).head != int(idx)) return false;
   for (size_t j = 0; j < m->blocks.size(); ++j)
@@ -116,11 +66,13 @@ bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
 bool movable_head(const flyx_bmodel* m, size_t /*idx*/) {
   return m->skeleton_mode;
 }
+
 }  // namespace
 
+// Option head_fp8: the target's logits from an e4m3 copy of the head (half
+// the bytes of bf16; the bf16 stays, it may be the embedding table).
 void make_head_fp8(flyx_bmodel* m) {
-  auto& ko = m->opt.kernels;
-  if (!ko.head_fp8 && !ko.head_cert) return;
+  if (!m->opt.kernels.head_fp8) return;
   for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
     if (is_drafter_only_head(m, bi) || movable_head(m, bi)) continue;
     Block& b = m->blocks[bi];
@@ -129,178 +81,12 @@ void make_head_fp8(flyx_bmodel* m) {
         if (m->verbose) std::fprintf(stderr, "flyx-cuda: no e4m3 head copy for a head with an adapter; the whole head\n");
         continue;
       }
-      if (!ko.head_fp8 && h->softcap > 0.f) {
-        if (m->verbose)
-          std::fprintf(stderr, "flyx-cuda: no certified head for a softcapped head (softcap %g); the whole head\n",
-                       double(h->softcap));
-        continue;
-      }
-      try {
-        h->w8 = m->alloc<uint8_t>(size_t(h->vocab) * h->hidden);
-        h->rs8 = m->alloc<float>(h->vocab);
-        if (ko.head_cert && !ko.head_fp8) h->cert = m->alloc<float>(size_t(h->vocab) * 2);
-      } catch (const OutOfDeviceMemory& e) {
-        if (ko.head_fp8) throw;
-        release_cert(m, h);
-        if (m->verbose)
-          std::fprintf(stderr, "flyx-cuda: no room for the certified head (%s); the whole head\n", e.what());
-        break;
-      }
+      h->w8 = m->alloc<uint8_t>(size_t(h->vocab) * h->hidden);
+      h->rs8 = m->alloc<float>(h->vocab);
       quantize_fp8_rows(h->w, h->vocab, h->hidden, h->w8, h->rs8, 0);
-      if (h->cert) {
-        m->has_certified_head = true;
-        head_cert_coef(h->w, h->w8, h->rs8, h->vocab, h->hidden, h->cert, 0);
-        if (m->verbose)
-          std::fprintf(stderr, "flyx-cuda: certified head: an e4m3 copy of %.0f MB screens the %d x %d head\n",
-                       double(h->vocab) * h->hidden / 1e6, h->vocab, h->hidden);
-      }
     }
   }
   CK(cudaDeviceSynchronize());
-}
-
-// The target's logits for 1..16 rows from a W12 copy of the head (SpecPilot's
-// lossless 12-bit format, gemm_decode.cu): three quarters of the bytes, the
-// same bits (every weight is decoded and compared here; a mismatch keeps the
-// bf16 path).  The bf16 stays: it is the embedding table (tied) and the head
-// of longer passes.  Option head_w12=0 leaves it out; so does a GPU without room
-// for it (device_malloc).
-void make_head_w12(flyx_bmodel* m) {
-  if (!m->opt.kernels.head_w12) return;
-  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
-    if (is_drafter_only_head(m, bi) || movable_head(m, bi)) continue;
-    Block& b = m->blocks[bi];
-    if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 64 == 0 && h->hidden < 65536 && !h->w12.hi) {
-      const int N = h->vocab, K = h->hidden;
-      W12 w;
-      int esc = 0;
-      try {  // a copy for speed only: no room for it leaves the bf16 path
-        w.hi = m->alloc<uint8_t>(size_t(N) * K);
-        w.lo = m->alloc<uint8_t>(size_t(N) * K / 2);
-        w.e0 = m->alloc<uint8_t>(N);
-        w.esc_start = m->alloc<int>(size_t(N) + 1);
-        std::vector<int> starts(size_t(N) + 1);
-        esc = w12_encode(h->w, N, K, &w, starts.data(), 0);
-        if (esc < 0) throw std::runtime_error("W12 encoding of the head failed");
-        w.esc_k = m->alloc<uint16_t>(std::max(esc, 1));
-        w.esc_v = m->alloc<uint16_t>(std::max(esc, 1));
-      } catch (const OutOfDeviceMemory& e) {
-        release_w12(m, &w, size_t(N), size_t(K), size_t(std::max(esc, 1)));
-        if (m->verbose)  // its parts come one at a time: the one refused may be a small one after the planes
-          std::fprintf(stderr, "flyx-cuda: no room for the W12 head's %.0f MiB (%s); the bf16 head\n",
-                       (w12_plane_bytes(N, K) + size_t(N) * 5) / 1048576.0, e.what());
-        continue;
-      }
-      const int bad = w12_finish(h->w, N, K, &w, 0);
-      if (bad < 0) throw std::runtime_error("W12 check of the head failed");
-      if (bad != 0) {
-        std::fprintf(stderr, "flyx-cuda: the W12 head decodes %d groups differently; using bf16\n", bad);
-        release_w12(m, &w, size_t(N), size_t(K), size_t(std::max(esc, 1)));  // does not happen on a correct build
-        continue;
-      }
-      h->w12 = w;
-      h->w12_escapes = std::max(esc, 1);
-      if (m->verbose)
-        std::fprintf(stderr, "flyx-cuda: head in W12: %.2f GB (bf16 %.2f GB), %d escapes\n",
-                     (w12_plane_bytes(N, K) + size_t(N) * 5 + size_t(esc) * 4) / 1e9, size_t(N) * K * 2 / 1e9, esc);
-    }
-  }
-  CK(cudaDeviceSynchronize());
-}
-
-// The engine's call when not even one session fits (the ABI's trim), step by
-// step until `bytes` are free: first the W12 copies of the head (the bf16 head
-// they were made from computes the same bits), then the certified head's e4m3
-// copy (the whole head chooses: the same tokens), then an NVFP4 copy drafts read
-// (option draft_head=full; drafts from the bf16 head: other drafts, the same
-// output, a draft being kept only when it is the target's choice), and finally
-// the 1-bit SignHead draft copy (h.coarse; drafts fall back to the full head).
-// Nothing that changes a result goes: head_fp8's copy, the user's choice, stays.
-uint64_t trim(flyx_bmodel* m, uint64_t bytes) {
-  try {
-    std::unique_lock residency(m->residency_mu);
-    CK(cudaDeviceSynchronize());
-    const size_t before = m->bytes;
-    auto heads = [&](const std::function<void(HeadBlock&)>& fn) {
-      for (Block& b : m->blocks)
-        if (auto* h = std::get_if<HeadBlock>(&b)) fn(*h);
-    };
-    heads([&](HeadBlock& h) {
-      if (!h.w12.hi) return;
-      release_w12(m, &h.w12, size_t(h.vocab), size_t(h.hidden), size_t(h.w12_escapes));
-      h.w12_escapes = 0;
-    });
-    const size_t w12 = before - m->bytes;
-    if (w12 && m->verbose)
-      std::fprintf(stderr, "flyx-cuda: the W12 head given back (%.2f GB): the bf16 head, the same bits\n", w12 / 1e9);
-    if (w12 >= bytes) return w12;
-    if (m->has_certified_head) {
-      heads([&](HeadBlock& h) { release_cert(m, &h); });
-      m->has_certified_head =
-          false;  // and no session takes head_certify's scratch (rounds of several borrow a session's)
-      if (m->verbose)
-        std::fprintf(stderr, "flyx-cuda: the certified head given back (%.2f GB): the whole head chooses, the same "
-                     "tokens\n", (before - m->bytes - w12) / 1e9);
-    }
-    if (before - m->bytes >= bytes) return before - m->bytes;
-    heads([&](HeadBlock& h) {
-      if (!h.draft.q) return;
-      const size_t VH = size_t(h.vocab) * size_t(h.hidden);
-      m->release(h.draft.q, VH / 2);
-      m->release(h.draft.s, VH / 16);
-      m->release(h.draft.rs, size_t(h.vocab) * sizeof(float));
-      h.draft = Lin{};
-      if (m->verbose) std::fprintf(stderr, "flyx-cuda: the NVFP4 draft head given back: drafts read the bf16 head\n");
-    });
-    if (before - m->bytes >= bytes) return before - m->bytes;
-    const size_t pre_coarse = m->bytes;
-    heads([&](HeadBlock& h) {
-      if (!h.coarse_paged && (h.coarse.bits || h.coarse.scales)) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
-    });
-    if (m->dspark_block >= 0) {  // read only beside the head's, and made only of a Markov head of the head's rows
-      auto& d = block<DSparkBlock>(m, m->dspark_block);
-      if (!d.markov_coarse_paged && (d.markov_coarse.bits || d.markov_coarse.scales))
-        release_sign_head(m, &d.markov_coarse, block<HeadBlock>(m, d.head).vocab, d.markov_rank);
-    }
-    if (m->verbose && pre_coarse != m->bytes)
-      std::fprintf(stderr, "flyx-cuda: 1-bit draft head given back (%.2f GB): drafts read the full head\n",
-                   double(pre_coarse - m->bytes) / 1e9);
-    return before - m->bytes;
-  } catch (const std::exception&) {
-    return 0;
-  }
-}
-
-// trim()'s first two steps: the head's W12 copies, then the certified head's (the target's rounds alone read them).
-uint64_t head_speed_bytes(const flyx_bmodel* m) {
-  uint64_t n = 0;
-  const auto& ko = m->opt.kernels;
-  for (const Block& b : m->blocks)
-    if (const auto* h = std::get_if<HeadBlock>(&b)) {
-      n += w12_bytes(h->w12, size_t(h->vocab), size_t(h->hidden), size_t(h->w12_escapes));
-      if (ko.head_cert && !ko.head_fp8) n += cert_bytes(*h);
-    }
-  return n;
-}
-
-// trim()'s steps 3 and 4: optional draft-head copies (NVFP4 h.draft, 1-bit h.coarse, and DSpark's 1-bit markov_coarse).
-// Kept separate from head_speed_bytes() (flyx_memory_info::speed, ABI 54) so speed_in_the_way() never trims draft heads.
-uint64_t draft_speed_bytes(const flyx_bmodel* m) {
-  uint64_t n = 0;
-  for (const Block& b : m->blocks)
-    if (const auto* h = std::get_if<HeadBlock>(&b)) {
-      if (h->draft.q) {
-        const size_t VH = size_t(h->vocab) * size_t(h->hidden);
-        n += VH / 2 + VH / 16 + size_t(h->vocab) * sizeof(float);
-      }
-      if (!h->coarse_paged) n += sign_head_held_bytes(h->coarse, h->vocab, h->hidden);
-    }
-  if (m->dspark_block >= 0) {
-    const auto& d = block<DSparkBlock>(m, m->dspark_block);
-    if (!d.markov_coarse_paged)
-      n += sign_head_held_bytes(d.markov_coarse, block<HeadBlock>(m, d.head).vocab, d.markov_rank);
-  }
-  return n;
 }
 
 // Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole

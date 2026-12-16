@@ -128,15 +128,14 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
   if (a.lora) lora_out_end(v, a.lora, FLYX_LIN_O, v.b.act, w, w, H, R, ldu, v.L);
 }
 
-// The head over all the rows; each sequence's penalties and choice on its rows.  The certified head when every
-// sequence chooses with it (it gives the token the full head gives), else the full head for all.
+// The head over all the rows; each sequence's penalties and choice on its rows.
 void head_rows(const BatchPass& bp, const HeadBlock& h) {
   const RowView& v = bp.v;
   flyx_seq* lead = bp.seq[0].s;
   flyx_bmodel* m = lead->m;
   const int V = h.vocab;
   cudaStream_t st = v.L.st;
-  head_logits(h, v, 0, bp.rows, bp.cert, lead->cert, m->opt.kernels);
+  head_logits(h, v, 0, bp.rows, m->opt.kernels);
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;
