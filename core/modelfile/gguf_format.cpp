@@ -20,6 +20,9 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 #include "core/os/path.h"
 
@@ -27,6 +30,26 @@ namespace flyx::modelfile {
 namespace {
 
 using json = nlohmann::json;
+
+inline void prefetch_ro(const void* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p, 0, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+  (void)p;
+#endif
+}
+
+inline void prefetch_rw(const void* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p, 1, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+  (void)p;
+#endif
+}
 
 [[noreturn]] void invalid(const std::string& message) { throw std::runtime_error(message); }
 
@@ -36,6 +59,8 @@ class Cursor {
   Cursor(const uint8_t* data, size_t size) : data_(data), size_(size) {}
   size_t position() const { return position_; }
   size_t remaining() const { return size_ - position_; }
+  const uint8_t* ptr() const { return data_ + position_; }
+  void advance(size_t bytes) { position_ += bytes; }
   template <class T>
   T read() {
     if (remaining() < sizeof(T)) invalid("truncated GGUF header at byte " + std::to_string(position_));
@@ -258,6 +283,9 @@ constexpr std::array<int16_t, 324> kGpt2ByteTable = make_gpt2_byte_table();
 void append_token_bytes(std::string_view encoded, std::vector<uint8_t>* out) {
   const auto* p = reinterpret_cast<const uint8_t*>(encoded.data());
   const size_t n = encoded.size();
+  const size_t old_sz = out->size();
+  out->resize(old_sz + n);
+  uint8_t* dst = out->data() + old_sz;
   for (size_t i = 0; i < n;) {
     const uint8_t c0 = p[i];
     int cp = -1;
@@ -275,8 +303,9 @@ void append_token_bytes(std::string_view encoded, std::vector<uint8_t>* out) {
     }
     if (cp < 0 || cp >= int(kGpt2ByteTable.size()) || kGpt2ByteTable[size_t(cp)] < 0)
       invalid("GGUF token is outside the GPT-2 byte alphabet");
-    out->push_back(static_cast<uint8_t>(kGpt2ByteTable[size_t(cp)]));
+    *dst++ = static_cast<uint8_t>(kGpt2ByteTable[size_t(cp)]);
   }
+  out->resize(size_t(dst - out->data()));
 }
 
 void write_u32(uint8_t* dst, uint32_t v) { std::memcpy(dst, &v, 4); }
@@ -323,17 +352,14 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   };
   std::vector<IdSlot> id_table(id_cap);
   const size_t id_mask = id_cap - 1;
-  auto hash_sv = [](std::string_view sv) -> uint64_t {
-    uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : sv) {
-      h ^= c;
-      h *= 1099511628211ULL;
-    }
-    h ^= h >> 33;
+  static constexpr uint64_t kFnvOffset = 14695981039346656037ULL;
+  static constexpr uint64_t kFnvPrime = 1099511628211ULL;
+  auto fnv_step = [](uint64_t h, std::string_view sv) -> uint64_t {
+    for (unsigned char c : sv) h = (h ^ c) * kFnvPrime;
     return h;
   };
-  auto insert_id = [&](std::string_view sv, uint32_t id) -> bool {
-    const uint64_t h = hash_sv(sv);
+  auto mix_hash = [](uint64_t h) -> uint64_t { return h ^ (h >> 33); };
+  auto insert_id = [&](std::string_view sv, uint32_t id, uint64_t h) -> bool {
     const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
     size_t slot = size_t(h) & id_mask;
     for (;;) {
@@ -346,14 +372,32 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
       slot = (slot + 1) & id_mask;
     }
   };
-  auto find_id = [&](std::string_view sv) -> uint32_t {
-    const uint64_t h = hash_sv(sv);
+  auto find_id_hashed = [&](std::string_view sv, uint64_t h) -> uint32_t {
     const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
     size_t slot = size_t(h) & id_mask;
     for (;;) {
       const IdSlot& e = id_table[slot];
       if (e.id == UINT32_MAX) return UINT32_MAX;
       if (e.hash == tag && raw.tokens[e.id] == sv) return e.id;
+      slot = (slot + 1) & id_mask;
+    }
+  };
+  auto find_id = [&](std::string_view sv) -> uint32_t {
+    return find_id_hashed(sv, mix_hash(fnv_step(kFnvOffset, sv)));
+  };
+  auto find_pair_hashed = [&](std::string_view left, std::string_view right, uint64_t h) -> uint32_t {
+    const uint32_t tag = static_cast<uint32_t>(h ^ (h >> 32));
+    const size_t total = left.size() + right.size();
+    size_t slot = size_t(h) & id_mask;
+    for (;;) {
+      const IdSlot& e = id_table[slot];
+      if (e.id == UINT32_MAX) return UINT32_MAX;
+      if (e.hash == tag) {
+        const std::string_view tok = raw.tokens[e.id];
+        if (tok.size() == total && std::memcmp(tok.data(), left.data(), left.size()) == 0 &&
+            std::memcmp(tok.data() + left.size(), right.data(), right.size()) == 0)
+          return e.id;
+      }
       slot = (slot + 1) & id_mask;
     }
   };
@@ -365,9 +409,22 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   const size_t offsets_bytes = (size_t(n) + 1) * 4;
   vocab_buf.reserve(offsets_bytes + size_t(n) * 8);
   vocab_buf.resize(offsets_bytes, 0);
+  constexpr int kTokPrefetch = 8;
+  uint64_t tok_hashes[kTokPrefetch];
+  const int tok_pre = std::min(n, kTokPrefetch);
+  for (int i = 0; i < tok_pre; ++i) {
+    tok_hashes[i] = mix_hash(fnv_step(kFnvOffset, raw.tokens[size_t(i)]));
+    prefetch_rw(id_table.data() + (size_t(tok_hashes[i]) & id_mask));
+  }
   for (int i = 0; i < n; ++i) {
+    const uint64_t h = tok_hashes[i & (kTokPrefetch - 1)];
+    if (i + kTokPrefetch < n) {
+      const uint64_t nh = mix_hash(fnv_step(kFnvOffset, raw.tokens[size_t(i + kTokPrefetch)]));
+      tok_hashes[i & (kTokPrefetch - 1)] = nh;
+      prefetch_rw(id_table.data() + (size_t(nh) & id_mask));
+    }
     const std::string_view s = raw.tokens[size_t(i)];
-    if (!insert_id(s, uint32_t(i))) invalid("duplicate GGUF tokenizer token");
+    if (!insert_id(s, uint32_t(i), h)) invalid("duplicate GGUF tokenizer token");
     // GGUF token types: 1 normal, 3 control (special), 4 user defined (added, not special), 6 byte.  Gemma 4's <eos>,
     // which some of its GGUF files name a normal token (unsloth's, converted from a tokenizer_config.json that names
     // <turn|> the eos token; a file converted from Google's own names <eos> a control token already, and this changes
@@ -386,15 +443,23 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
       byte_token[size_t(v)] = i;
       vocab_buf.push_back(uint8_t(v));
     } else if (metaspace) {  // its text, spaces written U+2581 as SentencePiece writes them
-      for (size_t k = 0; k < s.size();) {
-        if (s.compare(k, 3, "\xE2\x96\x81") == 0) {
-          vocab_buf.push_back(' ');
+      const size_t old_sz = vocab_buf.size();
+      const auto* p = reinterpret_cast<const uint8_t*>(s.data());
+      const size_t sn = s.size();
+      vocab_buf.resize(old_sz + sn);
+      uint8_t* dst = vocab_buf.data() + old_sz;
+      for (size_t k = 0; k < sn;) {
+        const uint8_t c = p[k];
+        if (c == 0xE2 && k + 2 < sn && p[k + 1] == 0x96 && p[k + 2] == 0x81) {
+          *dst++ = ' ';
           k += 3;
         } else {
-          if (s[k] == ' ') invalid("GGUF gemma4 token with a space in it");
-          vocab_buf.push_back(uint8_t(s[k++]));
+          if (c == ' ') invalid("GGUF gemma4 token with a space in it");
+          *dst++ = c;
+          ++k;
         }
       }
+      vocab_buf.resize(size_t(dst - vocab_buf.data()));
     } else {
       append_token_bytes(s, &vocab_buf);
     }
@@ -411,18 +476,40 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
   while (cap < n_merges * 2) cap <<= 1;
   std::vector<uint64_t> seen(cap, UINT64_MAX);
   const size_t mask = cap - 1;
-  std::string joined;
-  joined.reserve(64);
-  for (size_t idx = 0; idx < n_merges; ++idx) {
+  struct PendingMerge {
+    std::string_view left, right;
+    uint64_t hl = 0, hr = 0, hc = 0;
+    bool bad_format = false;
+  };
+  auto prep_merge = [&](size_t idx, PendingMerge* pm) {
     const std::string_view s = raw.merges[idx];
     const auto at = s.find(' ');
-    if (at == std::string_view::npos || at == 0 || at + 1 == s.size()) invalid("invalid GGUF BPE merge");
-    const std::string_view left = s.substr(0, at);
-    const std::string_view right = s.substr(at + 1);
-    joined.clear();
-    joined.append(left);
-    joined.append(right);
-    const uint32_t a = find_id(left), b = find_id(right), c = find_id(std::string_view(joined));
+    if (at == std::string_view::npos || at == 0 || at + 1 == s.size()) {
+      pm->bad_format = true;
+      return;
+    }
+    pm->bad_format = false;
+    pm->left = s.substr(0, at);
+    pm->right = s.substr(at + 1);
+    const uint64_t hl_raw = fnv_step(kFnvOffset, pm->left);
+    uint64_t hc_raw = hl_raw;
+    uint64_t hr_raw = kFnvOffset;
+    for (unsigned char ch : pm->right) {
+      hc_raw = (hc_raw ^ ch) * kFnvPrime;
+      hr_raw = (hr_raw ^ ch) * kFnvPrime;
+    }
+    pm->hl = mix_hash(hl_raw);
+    pm->hr = mix_hash(hr_raw);
+    pm->hc = mix_hash(hc_raw);
+    prefetch_ro(id_table.data() + (size_t(pm->hl) & id_mask));
+    prefetch_ro(id_table.data() + (size_t(pm->hr) & id_mask));
+    prefetch_ro(id_table.data() + (size_t(pm->hc) & id_mask));
+  };
+  auto commit_merge = [&](size_t idx, const PendingMerge& pm) {
+    if (pm.bad_format) invalid("invalid GGUF BPE merge");
+    const uint32_t a = find_id_hashed(pm.left, pm.hl);
+    const uint32_t b = find_id_hashed(pm.right, pm.hr);
+    const uint32_t c = find_pair_hashed(pm.left, pm.right, pm.hc);
     if (a == UINT32_MAX || b == UINT32_MAX || c == UINT32_MAX)
       invalid("GGUF BPE merge has missing tokens or duplicates");
     const uint64_t key = (uint64_t(a) << 32) | uint64_t(b);
@@ -442,6 +529,22 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
     write_u32(dst, a);
     write_u32(dst + 4, b);
     write_u32(dst + 8, c);
+  };
+  constexpr size_t kMergePrefetch = 16;
+  if (n_merges >= kMergePrefetch * 2) {
+    PendingMerge ring[kMergePrefetch];
+    for (size_t i = 0; i < kMergePrefetch; ++i) prep_merge(i, &ring[i]);
+    for (size_t i = 0; i < n_merges; ++i) {
+      const PendingMerge cur = ring[i & (kMergePrefetch - 1)];
+      if (i + kMergePrefetch < n_merges) prep_merge(i + kMergePrefetch, &ring[i & (kMergePrefetch - 1)]);
+      commit_merge(i, cur);
+    }
+  } else {
+    for (size_t i = 0; i < n_merges; ++i) {
+      PendingMerge pm;
+      prep_merge(i, &pm);
+      commit_merge(i, pm);
+    }
   }
   out->blobs["tokenizer.merges"] =
       std::string_view(reinterpret_cast<const char*>(merges_buf.data()), merges_buf.size());
@@ -537,8 +640,9 @@ ShardHeader parse_shard_header(const uint8_t* data, size_t size, bool allow_zero
     const size_t min_sz = Cursor::min_elem_bytes(element);
     if (!min_sz || n > r.remaining() / min_sz) invalid("invalid GGUF array type or length");
     if (element == 8 && n <= size_t(INT_MAX)) {
-      dst->reserve(size_t(n));
-      for (uint64_t j = 0; j < n; ++j) dst->push_back(r.view());
+      dst->resize(size_t(n));
+      std::string_view* out_p = dst->data();
+      for (uint64_t j = 0; j < n; ++j) out_p[j] = r.view();
       *valid = true;
     } else {
       r.skip_array(element, n, 0);
@@ -563,11 +667,20 @@ ShardHeader parse_shard_header(const uint8_t* data, size_t size, bool allow_zero
         const size_t min_sz = Cursor::min_elem_bytes(element);
         if (!min_sz || n > r.remaining() / min_sz) invalid("invalid GGUF array type or length");
         if (Cursor::is_int_type(element) && n <= size_t(INT_MAX)) {
-          h.tok.types.reserve(size_t(n));
-          for (uint64_t j = 0; j < n; ++j) {
-            const int64_t v = r.read_int(element);
-            if (v < 1 || v > 6) invalid("GGUF token type: integer out of range");
-            h.tok.types.push_back(int32_t(v));
+          h.tok.types.resize(size_t(n));
+          int32_t* tp = h.tok.types.data();
+          if (element == 4 || element == 5) {
+            std::memcpy(tp, r.ptr(), size_t(n) * 4);
+            r.advance(size_t(n) * 4);
+            for (size_t j = 0; j < size_t(n); ++j) {
+              if (uint32_t(tp[j]) - 1u >= 6u) invalid("GGUF token type: integer out of range");
+            }
+          } else {
+            for (size_t j = 0; j < size_t(n); ++j) {
+              const int64_t v = r.read_int(element);
+              if (v < 1 || v > 6) invalid("GGUF token type: integer out of range");
+              tp[j] = int32_t(v);
+            }
           }
           h.tok.has_types = true;
         } else {
