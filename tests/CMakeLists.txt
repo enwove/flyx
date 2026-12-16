@@ -319,18 +319,7 @@ set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_mode
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_tree PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
-flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
-target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
-                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
-                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
-                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_work_executor.cpp
-                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
-                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_path.cpp
-                                     ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
-if(NOT MSVC)
-  set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
-                              PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-endif()
+flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp flyx_cuda_cold_cpu)
 flyx_register_test(cold_expert_dot cold_dot_test)
 # cpu_gate_up_test was removed with the GPU-bits reproduction kernels in Gate 4 (its still-valid
 # assertions - the subnormal q8 truncation regression and float64 accuracy checks - moved into
@@ -1081,24 +1070,15 @@ if(TARGET flyx-cuda)
                  backends/cuda/op_test_vision.cu
                  backends/cuda/op_test_inkling2.cu backends/cuda/op_test_dspine.cu backends/cuda/op_test_separate.cu
                  backends/cuda/op_test_hybrid.cu backends/cuda/op_test_gpt_oss.cu backends/cuda/op_test_gemma4.cu
-                 backends/cuda/op_test_prefill_shapes.cu
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_pool.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_work_executor.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_pool.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp)
+                 backends/cuda/op_test_prefill_shapes.cu)
   if(MSVC)
     # The MSVC INFINITY macro triggers nvcc's overflow warning at every use, as in flyx_cuda_kernels.
     target_compile_options(cuda_op_test PRIVATE --diag-suppress=221)
-  else()
-    # As in backends/cuda: the CPU path's 8-bit dots' roundings as written.
-    set_source_files_properties(${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
-                                PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
   endif()
   if(FLYX_ENABLE_DV)
     target_sources(cuda_op_test PRIVATE backends/cuda/op_test_dv.cu)
   endif()
-  target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels)
+  target_link_libraries(cuda_op_test PRIVATE flyx_cuda_kernels flyx_cuda_cold_cpu)
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid)

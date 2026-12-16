@@ -127,27 +127,20 @@ set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
 set(FLYX_CUDA_HOST_SOURCES
   runtime/paged/page_pool.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/plan_translate.cpp runtime/paged/phase_switch.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
   loader/weight_layout.cpp loader/expert_planes.cpp
-  loader/draft_experts.cpp loader/weights.cpp runtime/offload/expert_profile.cpp runtime/offload/load_layout.cpp runtime/offload/expert_store.cpp runtime/offload/cold_dot.cpp runtime/offload/cold_q8.cpp
-  runtime/offload/cold_pool.cpp runtime/offload/expert_path.cpp runtime/offload/expert_path_rates.cpp
-  runtime/offload/hybrid_pool.cpp runtime/offload/ddr_envelope.cpp
-  runtime/cpu_execution.cpp runtime/offload/cold_work_executor.cpp
+  loader/draft_experts.cpp loader/weights.cpp runtime/offload/load_layout.cpp runtime/offload/expert_store.cpp
+  runtime/offload/expert_path_rates.cpp
+  runtime/offload/ddr_envelope.cpp
+  runtime/cpu_execution.cpp
   runtime/runner.cpp runtime/adaptive_graph.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp runtime/host_link.cpp runtime/ple_prefetch.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/paged_row_banks.cpp regions/plan.cpp)
-# The CPU path's ggml dots give their scalar form's bits only with their roundings as
-# written: GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements
-# (tests/CMakeLists.txt and bench/CMakeLists.txt set the same).
-if(NOT MSVC)
-  set_source_files_properties(runtime/offload/cold_q8.cpp
-                              PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
-endif()
 set(FLYX_CUDA_BIND_SOURCES
   loader/bind.cpp runtime/state.cpp runtime/startup_probe.cpp
   runtime/paged/paged_weights_state.cpp runtime/paged/cold_cpu_experts.cpp runtime/paged/gather_probe.cpp
   runtime/paged/weight_pack.cpp runtime/paged/weight_bind.cpp runtime/paged/phase_copies.cpp
   runtime/paged/weight_rebind.cpp runtime/paged/weight_profile.cpp)
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES} ${FLYX_CUDA_BIND_SOURCES})
-target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels CUDA::cudart_static ${CMAKE_DL_LIBS})
+target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels flyx_cuda_cold_cpu CUDA::cudart_static ${CMAKE_DL_LIBS})
 add_library(flyx-cuda MODULE backend.cpp)
 target_link_libraries(flyx-cuda PRIVATE flyx_cuda_host)
 set_target_properties(flyx-cuda PROPERTIES PREFIX "lib" CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")

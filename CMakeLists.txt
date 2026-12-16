@@ -356,6 +356,27 @@ target_precompile_headers(flyx_app_support PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_H
 target_precompile_headers(flyx_cli_objects PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
 
 # ---- backends: one loadable module each ---------------------------------------------
+# Pure-CPU SIMD and thread-pool routines shared by the CUDA backend's cold/hybrid expert offload,
+# unit tests (cold_dot_test, cuda_op_test), and microbenchmarks (cuda_bench). Built once instead of
+# up to 4x across targets (and usable in CPU-only builds without CUDA).
+add_library(flyx_cuda_cold_cpu STATIC
+    backends/cuda/runtime/offload/cold_dot.cpp
+    backends/cuda/runtime/offload/cold_q8.cpp
+    backends/cuda/runtime/offload/cold_pool.cpp
+    backends/cuda/runtime/offload/cold_work_executor.cpp
+    backends/cuda/runtime/offload/hybrid_pool.cpp
+    backends/cuda/runtime/offload/expert_path.cpp
+    backends/cuda/runtime/offload/expert_profile.cpp)
+target_include_directories(flyx_cuda_cold_cpu PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
+                           ${CMAKE_SOURCE_DIR}/third_party)
+target_link_libraries(flyx_cuda_cold_cpu PUBLIC Threads::Threads)
+# The CPU path's ggml dots give their scalar form's bits only with their roundings as written:
+# GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements.
+if(NOT MSVC)
+  set_source_files_properties(backends/cuda/runtime/offload/cold_q8.cpp
+                              PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+endif()
+
 add_library(flyx-cpu_ref MODULE backends/cpu_ref/cpu_ref.cpp)
 target_include_directories(flyx-cpu_ref PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
