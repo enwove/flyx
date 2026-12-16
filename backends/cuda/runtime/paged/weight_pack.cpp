@@ -49,7 +49,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   ObjectTable& tbl = rt.objects();
   SkeletonData& sk = *m->skeleton;
   const flyx_model_desc& sd = sk.desc;
-  const auto& wlayers = sk.weight_layers;
+  const auto& wlayers = m->weight_layers;
   st.owner_model = m;
   st.n_weight_layers = wlayers.size();
   CK(cudaGetDevice(&st.device));
@@ -1002,7 +1002,7 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
     WeightLoader L(m, sd);
     std::unordered_map<int, const EmbedBlock*> tied_embeds;
     if (sk.embed_wl >= 0) {
-      for (int bi : sk.weight_layers[size_t(sk.embed_wl)].blocks) {
+      for (int bi : m->weight_layers[size_t(sk.embed_wl)].blocks) {
         if (sd.blocks[bi].kind == FLYX_BLOCK_EMBED) {
           if (const auto* eb = std::get_if<EmbedBlock>(&m->blocks[size_t(bi)]))
             tied_embeds.emplace(sd.blocks[bi].embed.table, eb);
@@ -1046,14 +1046,14 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
     for (flyx_res_object& fo : *objects) {
       const auto kind = static_cast<ObjectClass>(fo.kind);
       if (kind == ObjectClass::embed_weights && sk.embed_wl >= 0) {
-        raise_bytes(fo, measure_blocks(sk.weight_layers[size_t(sk.embed_wl)].blocks, false));
+        raise_bytes(fo, measure_blocks(m->weight_layers[size_t(sk.embed_wl)].blocks, false));
       } else if (kind == ObjectClass::head_weights && sk.head_wl >= 0) {
-        raise_bytes(fo, measure_blocks(sk.weight_layers[size_t(sk.head_wl)].blocks, true));
+        raise_bytes(fo, measure_blocks(m->weight_layers[size_t(sk.head_wl)].blocks, true));
       } else if (kind == ObjectClass::dense_weights && fo.owner_kind == 1 && fo.owner_index >= 0 &&
                  size_t(fo.owner_index) < sk.phys_wls.size()) {
         std::vector<int> blks;
         for (int wl : sk.phys_wls[size_t(fo.owner_index)])
-          for (int bi : sk.weight_layers[size_t(wl)].blocks) blks.push_back(bi);
+          for (int bi : m->weight_layers[size_t(wl)].blocks) blks.push_back(bi);
         raise_bytes(fo, measure_blocks(blks, false));
       } else if (kind == ObjectClass::drafter_weights) {
         if (drafter_parts.empty()) {

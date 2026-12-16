@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -1959,55 +1960,35 @@ int measure_qsa_fetch(int k_row_bytes, int v_row_bytes, int lane_bytes, int grou
   return status ? *status : fail("qsa_fetch_rate: could not select the CUDA device");
 }
 
-// Per-layer residency/staging observation (ABI 90): checks that target layer `layer`
-// is bound with resident device weights or staged offload backing on the open model.
-std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m) {
-  // The core counts target layers the same way (its layer table) and compares: a drafter's layers are none of them
-  // (MTP's attention and MLP; a kv-shared MTP drafter's, an attention and an MLP block each), and the MLP an MoE
-  // block runs beside its experts is in that block's layer, no feed-forward block of its own.
-  std::unordered_set<int> draft_blocks, beside_experts;
-  for (const Block& blk : m->blocks) {
-    if (const auto* mtp = std::get_if<MtpBlock>(&blk)) {
-      if (mtp->attn >= 0) draft_blocks.insert(mtp->attn);
-      if (mtp->mlp >= 0) draft_blocks.insert(mtp->mlp);
-    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
-      for (int j = 0; j < 2 * g->layers; ++j) draft_blocks.insert(g->first_layer + j);
-    } else if (const auto* moe = std::get_if<MoeBlock>(&blk)) {
-      if (moe->mlp >= 0) beside_experts.insert(moe->mlp);
+// The loader fixes visit order once, with embedding and head as bookends. Read the live
+// blocks through that layout, including repeated visits to a shared physical layer.
+static std::span<const WeightLayer> target_layers(const flyx_bmodel* m) {
+  if (m->weight_layers.size() < 2) return {};
+  const std::span<const WeightLayer> all = m->weight_layers;
+  return all.subspan(1, all.size() - 2);
+}
+
+static const MoeBlock* target_moe(const flyx_bmodel* m, int layer, int* block = nullptr) {
+  const auto layers = target_layers(m);
+  if (size_t(layer) >= layers.size()) return nullptr;
+  for (int index : layers[size_t(layer)].blocks) {
+    if (const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(index)])) {
+      if (block) *block = index;
+      return moe;
     }
   }
-  std::vector<std::vector<int>> target_layers;
-  bool expecting_ffn = false;
-  for (int i = 0; i < int(m->blocks.size()); ++i) {
-    if (draft_blocks.count(i) || beside_experts.count(i)) continue;
-    const Block& blk = m->blocks[size_t(i)];
-    if (std::holds_alternative<AttnBlock>(blk) || std::holds_alternative<GdnBlock>(blk) ||
-        std::holds_alternative<RelAttnBlock>(blk)) {
-      target_layers.push_back({i});
-      expecting_ffn = true;
-    } else if (std::holds_alternative<MlpBlock>(blk) || std::holds_alternative<MoeBlock>(blk)) {
-      if (expecting_ffn && !target_layers.empty()) {
-        target_layers.back().push_back(i);
-        expecting_ffn = false;
-      } else {
-        target_layers.push_back({i});
-      }
-      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mlp >= 0)
-        target_layers.back().push_back(moe->mlp);
-    }
-  }
-  return target_layers;
+  return nullptr;
 }
 
 int layer_ready(flyx_bmodel* m, int32_t layer) {
   if (!m || layer < 0) return 0;
   if (device_lost()) return fail_device_lost();
   std::shared_lock lock(m->residency_mu);
-  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
-  if (layer >= int(target_layers.size())) return 0;
+  const auto layers = target_layers(m);
+  if (size_t(layer) >= layers.size()) return 0;
   auto lin_ready = [](const Lin& l) { return l.w != nullptr || l.q != nullptr || l.packed(); };
   auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
-  for (int bi : target_layers[size_t(layer)]) {
+  for (int bi : layers[size_t(layer)].blocks) {
     const Block& blk = m->blocks[size_t(bi)];
     if (const auto* a = std::get_if<AttnBlock>(&blk)) {
       if (!lin_ready(a->w_in) || !lin_ready(a->w_out)) return 0;
@@ -2047,14 +2028,13 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
   if (device_lost()) return fail_device_lost();
   std::shared_lock lock(m->residency_mu);
   *out = {};
-  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
-  const int resident_layers = int(target_layers.size());
+  const auto layers = target_layers(m);
   int moe_layers = 0;
   int first_resident = -1;
   bool uniform_resident = true;
   bool any_unknown = false;
-  for (const auto& layer_blocks : target_layers) {
-    for (int bi : layer_blocks) {
+  for (const auto& layer : layers) {
+    for (int bi : layer.blocks) {
       const Block& blk = m->blocks[size_t(bi)];
       const auto* moe = std::get_if<MoeBlock>(&blk);
       if (!moe) continue;
@@ -2069,7 +2049,7 @@ int opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
       }
     }
   }
-  out->gpu_layers = resident_layers;
+  out->gpu_layers = int(layers.size());
   if (moe_layers == 0) {
     out->gpu_experts_per_layer = 0;
   } else if (any_unknown || !uniform_resident || first_resident < 0) {
@@ -2514,15 +2494,7 @@ int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
   if (!m || layer < 0 || expert < 0) return -1;
   if (device_lost()) return -1;
   std::shared_lock lock(m->residency_mu);
-  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
-  if (layer >= int(target_layers.size())) return -1;
-  const MoeBlock* moe = nullptr;
-  for (int bi : target_layers[size_t(layer)]) {
-    if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
-      moe = blk;
-      break;
-    }
-  }
+  const MoeBlock* moe = target_moe(m, layer);
   if (!moe || expert >= moe->n_experts) return -1;
   if (paged::has_paged_weights(m) && !moe->paged_groups.empty()) {
     const int hc = paged::is_paged_expert_gpu_host_accessible(m, moe, expert);
@@ -2539,15 +2511,7 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
   if (n_per_expert < 0 || (n_per_expert > 0 && !per_expert)) return -1;
   if (device_lost()) return -1;
   std::shared_lock lock(m->residency_mu);
-  const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
-  if (layer >= int(target_layers.size())) return -1;
-  const MoeBlock* moe = nullptr;
-  for (int bi : target_layers[size_t(layer)]) {
-    if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
-      moe = blk;
-      break;
-    }
-  }
+  const MoeBlock* moe = target_moe(m, layer);
   if (!moe || moe->n_experts <= 0) return -1;
   if (!moe->paged_groups.empty() && moe->route_histogram != nullptr) {
     const int rc = paged::read_paged_router_hits(m, moe, out_distinct, out_rows, per_expert, n_per_expert);
@@ -2565,17 +2529,8 @@ int expert_prior_scores(flyx_bmodel* m, int32_t layer, double* out, int32_t n) {
     std::shared_lock lock(m->residency_mu);
     DecodeExpertProfile* profile = m->expert_profile();
     if (!profile) return -1;
-    const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
-    if (layer >= int(target_layers.size())) return -1;
-    const MoeBlock* moe = nullptr;
     int block = -1;
-    for (int bi : target_layers[size_t(layer)]) {
-      if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
-        moe = blk;
-        block = bi;
-        break;
-      }
-    }
+    const MoeBlock* moe = target_moe(m, layer, &block);
     if (!moe || moe->n_experts != n) return -1;
     std::pair<int, int> weights;
     if (!paged::paged_layer_profile_weights(m, block, &weights)) return -1;

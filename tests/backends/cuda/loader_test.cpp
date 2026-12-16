@@ -2923,6 +2923,28 @@ void qsa_free_refused(const char* path) {
     const flyx_res_layout place_layout = flat2.make_layout();
     require(api->place_weights(m, &place_layout) == 0,
             (std::string("materialize QSA model (place): ") + (api->last_error() ? api->last_error() : "")).c_str());
+
+    // The model tree and the live CUDA observations must address the same visits.
+    flyx_opened_placement opened{};
+    const int visits = int(gm.target_visits.size());
+    require(visits > 0 && api->opened_placement(m, &opened) == 0 && opened.gpu_layers == visits,
+            "the embedding and head have no target layer number");
+    int checked = 0;
+    for (int i = 0; i < visits; ++i) {
+      const int n = gm.target_visits[size_t(i)].experts;
+      require(api->expert_host_copy(m, i, n) < 0, "out-of-range expert refused");
+      if (n == 0) continue;
+      require(api->layer_ready(m, i) && api->expert_host_copy(m, i, n - 1) == 0,
+              "the resident target visit exposes its last expert after materialization");
+      // The fixture uses unpacked experts. A missing paged histogram must leave the caller's counts alone.
+      std::vector<uint64_t> hits(size_t(n), UINT64_MAX);
+      require(api->router_hits(m, i, nullptr, nullptr, hits.data(), n) < 0 &&
+                  std::all_of(hits.begin(), hits.end(), [](uint64_t h) { return h == UINT64_MAX; }),
+              "unavailable routing counters leave the output untouched");
+      ++checked;
+    }
+    require(checked > 0 && api->expert_host_copy(m, visits, 0) < 0 && !api->layer_ready(m, visits),
+            "target observations stop at the last visit");
   }
   flyx_seq* seq = nullptr;
   require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),

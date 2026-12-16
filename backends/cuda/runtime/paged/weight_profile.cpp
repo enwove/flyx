@@ -26,7 +26,7 @@ bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pai
   if (const SkeletonData* sk = m->skeleton.get()) {
     for (size_t p = 0; p < sk->phys_wls.size(); ++p)
       for (int wl : sk->phys_wls[p])
-        for (int bi : sk->weight_layers[size_t(wl)].blocks) {
+        for (int bi : m->weight_layers[size_t(wl)].blocks) {
           if (bi != block_index) continue;
           const auto it = sk->expert_weight_keys.find(int(p));
           if (it == sk->expert_weight_keys.end()) return false;

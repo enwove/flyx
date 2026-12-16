@@ -39,6 +39,7 @@
 
 #include "backends/cuda/runtime/paged/slot_owner.h"
 #include "backends/cuda/blocks.h"
+#include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/runtime/draft_ring.h"
@@ -1076,6 +1077,8 @@ struct flyx_bmodel : ModelAllocations {
   // The model as blocks (blocks.h), built by bind() at open: blocks[i] is the
   // description's block i, so program nodes name them by the same index.
   std::vector<flyx::cuda::Block> blocks;
+  // The same visit order is used for binding and live observations after the load skeleton is released.
+  std::vector<flyx::cuda::WeightLayer> weight_layers;
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
   int mtp_block = -1, dflash_block = -1;  // the drafters (at most one of each), -1: none
@@ -2407,8 +2410,6 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
                     flyx_layer_residency* observed, flyx_layer_residency_cost* cost);
 int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out);
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost);
-// The target layers' block indices in layer order (a mixer and the feed-forward it holds), draft blocks left out.
-std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m);
 // Lazily attach HybridMailbox + GPU buffers to `s` when HybridPool activates after seq_new (e.g. paged ComputeTarget::cpu).
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
 

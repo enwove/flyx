@@ -90,7 +90,6 @@ struct SkeletonData {
   flyx_model_desc desc{};
   std::vector<char> is_draft;
   std::vector<char> is_mtp;
-  std::vector<WeightLayer> weight_layers;
   std::vector<std::vector<int>> phys_wls;
   int embed_wl = -1;
   int head_wl = -1;

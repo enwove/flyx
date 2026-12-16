@@ -14,7 +14,7 @@ namespace flyx::cuda {
 
 // Expand target-layer counts into the weight slots used by both estimate and bind.
 inline std::vector<int> exact_expert_hot(const flyx_model_desc& desc, std::span<const int32_t> split) {
-  // Blocks that open no target layer and fill no layer's feed-forward slot, as collect_target_layers (backend.cpp)
+  // Blocks that open no target layer and fill no layer's feed-forward slot, as weight_layers (loader/weight_layout.cpp)
   // and the core count the layers: a drafter's (MTP's attention and MLP; a kv-shared MTP drafter's layers, an
   // attention and an MLP block each) and the MLP an MoE block runs beside its experts, which is in that block's layer.
   std::vector<bool> skipped(size_t(desc.n_blocks), false);

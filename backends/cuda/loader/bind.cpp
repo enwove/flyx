@@ -3058,7 +3058,7 @@ static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, 
     if (!sk.expert_layers.count(int(p))) continue;
     const flyx_moe_block* moe = nullptr;
     for (int wl : sk.phys_wls[p]) {
-      for (int bi : sk.weight_layers[size_t(wl)].blocks)
+      for (int bi : m->weight_layers[size_t(wl)].blocks)
         if (!moe && sk.blocks[size_t(bi)].kind == FLYX_BLOCK_MOE) moe = &sk.blocks[size_t(bi)].moe;
     }
     if (!moe) continue;
@@ -3110,17 +3110,17 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   sk.dq = resolve_draft_quant(sd, m->opt.draft_weights, tq);
   sk.hc_dq = resolve_hc_quant(m->opt, tq);
 
-  sk.weight_layers = weight_layers(sd, sk.is_draft);
+  m->weight_layers = weight_layers(sd, sk.is_draft);
   std::vector<int> dense_wl;
-  for (size_t i = 0; i < sk.weight_layers.size(); ++i) {
-    if (sk.weight_layers[i].kind == FLYX_WEIGHT_EMBED) sk.embed_wl = int(i);
-    else if (sk.weight_layers[i].kind == FLYX_WEIGHT_HEAD) sk.head_wl = int(i);
-    else if (sk.weight_layers[i].kind == FLYX_WEIGHT_DENSE_LAYER) dense_wl.push_back(int(i));
+  for (size_t i = 0; i < m->weight_layers.size(); ++i) {
+    if (m->weight_layers[i].kind == FLYX_WEIGHT_EMBED) sk.embed_wl = int(i);
+    else if (m->weight_layers[i].kind == FLYX_WEIGHT_HEAD) sk.head_wl = int(i);
+    else if (m->weight_layers[i].kind == FLYX_WEIGHT_DENSE_LAYER) dense_wl.push_back(int(i));
   }
   std::unordered_map<uint64_t, int> phys_key_map;
   for (int wl : dense_wl) {
     uint64_t key = 0;
-    for (int bi : sk.weight_layers[size_t(wl)].blocks) {
+    for (int bi : m->weight_layers[size_t(wl)].blocks) {
       const flyx_block& b = sd.blocks[bi];
       if (b.kind == FLYX_BLOCK_MOE) {
         const int gate = b.moe.gate_up >= 0 ? b.moe.gate_up : b.moe.gate;
@@ -3129,7 +3129,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       }
     }
     if (!key) {
-      for (int bi : sk.weight_layers[size_t(wl)].blocks) {
+      for (int bi : m->weight_layers[size_t(wl)].blocks) {
         const flyx_block& b = sd.blocks[bi];
         if (b.kind == FLYX_BLOCK_ATTN && b.attn.q >= 0) {
           key = (uint64_t(2u) << 61) | uint64_t(uint32_t(b.attn.q));
@@ -3166,9 +3166,9 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   // Classify which blocks belong to paged weight objects vs fixed (bound in skeleton).
   sk.block_is_paged.assign(size_t(sd.n_blocks), 0);
   if (sk.embed_wl >= 0)
-    for (int bi : sk.weight_layers[size_t(sk.embed_wl)].blocks) sk.block_is_paged[size_t(bi)] = 1;
+    for (int bi : m->weight_layers[size_t(sk.embed_wl)].blocks) sk.block_is_paged[size_t(bi)] = 1;
   if (sk.head_wl >= 0)
-    for (int bi : sk.weight_layers[size_t(sk.head_wl)].blocks) sk.block_is_paged[size_t(bi)] = 1;
+    for (int bi : m->weight_layers[size_t(sk.head_wl)].blocks) sk.block_is_paged[size_t(bi)] = 1;
   bool any_moe_block = false;
   for (int i = 0; i < sd.n_blocks; ++i)
     if (sd.blocks[i].kind == FLYX_BLOCK_MOE) any_moe_block = true;
@@ -3177,7 +3177,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
     bool packable_moe_checked = false;
     bool packable_moe_ok = true;
     for (int wl : sk.phys_wls[p]) {
-      for (int bi : sk.weight_layers[size_t(wl)].blocks) {
+      for (int bi : m->weight_layers[size_t(wl)].blocks) {
         const flyx_block& b = sd.blocks[bi];
         if (b.kind == FLYX_BLOCK_MOE && !packable_moe_checked) {
           packable_moe_checked = true;
@@ -3347,7 +3347,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         auto it = sk.expert_layers.find(int(p));
         if (it == sk.expert_layers.end()) continue;
         for (int wl : sk.phys_wls[p]) {
-          for (int wbi : sk.weight_layers[size_t(wl)].blocks) {
+          for (int wbi : m->weight_layers[size_t(wl)].blocks) {
             if (wbi == i) {
               f->described_experts = it->second;
               break;
