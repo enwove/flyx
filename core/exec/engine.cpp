@@ -2182,9 +2182,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
   const double t_skel0 = os::now_ms();
-  if (cuda && !model_->model_tree())
+  if (cuda && !model_->model_tree()) {
+    const std::string why = model_->model_tree_refusal();
     return fail_load("unified CUDA loading requires a ModelTree for " + file_.arch() +
+                     (why.empty() ? std::string() : " (" + why + ")") +
                      ". Use --backend cpu_ref for reference execution.");
+  }
   open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
   if (api_->open(&model_->desc(), &open_oo, &bm_) != 0) {
     const char* message = api_->last_error ? api_->last_error() : nullptr;

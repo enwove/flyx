@@ -3,7 +3,8 @@
 // then an FFN (a dense MLP or routed experts), read from the blocks the model built: each layer's weights as a backend
 // packs them, its K/V, one workspace every layer shares, the head's own, and the paged block drafters' node
 // (models/drafters/drafter_tree.h).  The architecture says only which blocks run in which order; the tree follows from
-// the blocks themselves.  Qwen3.5, the Llama family and gpt-oss build theirs here.
+// the blocks themselves.  Qwen3.5, the Llama family, gpt-oss and Gemma 4 (its dense and 26B-A4B's layers) build
+// theirs here.
 #pragma once
 
 #include <cstdint>
