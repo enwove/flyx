@@ -16,11 +16,6 @@ namespace flyx::hub {
 
 namespace detail {
 
-std::string lower(std::string s) {
-  for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
-  return s;
-}
-
 std::string fs_key(const std::string& path) {
   std::string key;
   size_t start = 0;
@@ -28,7 +23,7 @@ std::string fs_key(const std::string& path) {
     const size_t end = std::min(path.find('/', start), path.size());
     size_t keep = end;
     while (keep > start && (path[keep - 1] == ' ' || path[keep - 1] == '.')) --keep;
-    key += lower(path.substr(start, keep - start));
+    key += lower(std::string_view(path).substr(start, keep - start));
     if (end == path.size()) return key;
     key += '/';
     start = end + 1;
@@ -134,7 +129,7 @@ constexpr std::string_view kSep = "-._";
 
 // Whether a quantization's name starts at s ("Q4_K_M", "IQ3_XXS", "UD-Q4_K_XL", "BF16", ...), any case.
 bool quant_word(std::string_view s) {
-  const std::string w = detail::lower(std::string(s));
+  const std::string w = detail::lower(s);
   if (w.empty()) return false;
   auto digit = [&](size_t i) { return i < w.size() && std::isdigit(static_cast<unsigned char>(w[i])); };
   if (w.starts_with("ud-")) return quant_word(s.substr(3));
@@ -148,8 +143,7 @@ std::string strip_model_stem(const std::string& path) {
   SplitGguf sp;
   if (parse_split_gguf_name(path, &sp)) return detail::base_name(sp.prefix);
   std::string stem = detail::base_name(path);
-  const std::string low = detail::lower(stem);
-  if (low.ends_with(".gguf") || low.ends_with(".flyx")) stem.resize(stem.size() - 5);
+  if (ascii_iequals_suffix(stem, ".gguf") || ascii_iequals_suffix(stem, ".flyx")) stem.resize(stem.size() - 5);
   return stem;
 }
 
@@ -347,7 +341,7 @@ std::vector<GgufChoice> gguf_choices(const Repo& r, bool include_companions) {
 
 const RepoFile* mtp_file(const Repo& r) {
   for (const RepoFile& f : r.files)
-    if (f.path.starts_with("MTP/") && detail::lower(f.path).ends_with(".gguf")) return &f;
+    if (f.path.starts_with("MTP/") && ascii_iequals_suffix(f.path, ".gguf")) return &f;
   for (const RepoFile& f : r.files)
     if (mtp_gguf_name(f.path)) return &f;
   return nullptr;
@@ -443,7 +437,7 @@ std::vector<FlyxTier> tiers_of(const Repo& r, const Names& names) {
   if (config && safetensors) return out;
   std::map<std::string, int> carried;
   for (const RepoFile& f : r.files)
-    if (detail::lower(f.path).ends_with(".flyx") && no_tier_why(names, f.path).empty())
+    if (ascii_iequals_suffix(f.path, ".flyx") && no_tier_why(names, f.path).empty())
       out.push_back({f, quant_in_name(f.path), ""}), ++carried[detail::lower(out.back().quant)];
   // By its quantization when no other tier carries it and a name can take it as one: not a GGUF's file name, nor the
   // name of a file at the top (select() reads a name as a file's before a quantization, and refuses one no name
@@ -465,7 +459,7 @@ std::string listing_of(const Repo& r, const std::string& rev, const Names& names
   for (const FlyxTier& t : tiers) selector[t.file.path] = t.selector;
   std::string s;
   for (const RepoFile& f : r.files) {
-    if (!detail::lower(f.path).ends_with(".flyx")) continue;
+    if (!ascii_iequals_suffix(f.path, ".flyx")) continue;
     const auto t = selector.find(f.path);
     s += "\n  " + (t != selector.end() ? r.id + ":" + t->second + rev : f.path) + "  (" + detail::format_gb(f.size) +
          (t != selector.end() ? ")" : "; no name loads it: " + no_tier_why(names, f.path) + ")");
@@ -492,9 +486,9 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
   // A repository of .flyx files alone (flyx pack's, a quantization each) has its quantizations chosen below; a GGUF
   // named by its file name (a projector beside them) is still found here.
   const bool flyx_only = choices.empty() && std::any_of(r.files.begin(), r.files.end(), [](const RepoFile& f) {
-    return detail::lower(f.path).ends_with(".flyx");
+    return ascii_iequals_suffix(f.path, ".flyx");
   });
-  if (!name.quant.empty() && (!flyx_only || detail::lower(name.quant).ends_with(".gguf"))) {
+  if (!name.quant.empty() && (!flyx_only || ascii_iequals_suffix(name.quant, ".gguf"))) {
     const std::string want = detail::lower(name.quant);
     const GgufChoice* pick = nullptr;
     for (const GgufChoice& c : choices)
@@ -555,7 +549,7 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
       files->push_back(f);
       safetensors = safetensors || f.path.ends_with(".safetensors");
     }
-    if (detail::lower(f.path).ends_with(".flyx")) flyx.push_back(&f);
+    if (ascii_iequals_suffix(f.path, ".flyx")) flyx.push_back(&f);
   }
   if (safetensors && config && is_drafter(r)) {
     files->insert(files->begin(), *config);
@@ -589,7 +583,7 @@ bool select(const Repo& r, const Name& name, std::vector<RepoFile>* files, std::
     // say): refused as that, not read as another's quantization.
     if (const auto same = names.find(detail::fs_key(name.quant)); same != names.end()) {
       const auto top_flyx = [](const std::string& p) {
-        return p.find('/') == std::string::npos && detail::lower(p).ends_with(".flyx");
+        return p.find('/') == std::string::npos && ascii_iequals_suffix(p, ".flyx");
       };
       auto at = std::find(same->second.begin(), same->second.end(), name.quant);  // the name as asked, else any
       if (at == same->second.end() || !top_flyx(*at))
@@ -650,7 +644,7 @@ bool is_aliased(const Repo& r, const std::string& path) {
 }
 
 bool flyx_tier_path(const std::string& path) {
-  return path.find('/') == std::string::npos && detail::lower(path).ends_with(".flyx") && detail::valid_word(path);
+  return path.find('/') == std::string::npos && ascii_iequals_suffix(path, ".flyx") && detail::valid_word(path);
 }
 
 std::vector<FlyxTier> flyx_tiers(const Repo& r) { return tiers_of(r, names_of(r)); }

@@ -26,6 +26,10 @@ inline bool ascii_iequals_prefix(std::string_view s, std::string_view prefix) no
   return true;
 }
 
+inline bool ascii_iequals_suffix(std::string_view s, std::string_view suffix) noexcept {
+  return s.size() >= suffix.size() && ascii_iequals_prefix(s.substr(s.size() - suffix.size()), suffix);
+}
+
 inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
   return a.size() == b.size() && ascii_iequals_prefix(a, b);
 }

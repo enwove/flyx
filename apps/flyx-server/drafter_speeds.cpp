@@ -13,6 +13,7 @@
 #include <thread>
 #include <utility>
 
+#include "core/interfaces/atomic_file.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
@@ -76,22 +77,8 @@ std::optional<Sums> write_added(const fs::path& p, const Sums& add) {
   nlohmann::json speeds = nlohmann::json::array();
   for (const auto& [k, m] : all)
     speeds.push_back({{"model", k.first}, {"drafter", k.second}, {"tokens", m.tokens}, {"decode_ms", m.decode_ms}});
-  fs::path tmp = p;
-  tmp += ".tmp." + std::to_string(os::process_id());
-  {
-    std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-    f << nlohmann::json{{"version", 1}, {"speeds", speeds}}.dump(1);
-    f.close();
-    if (!f) {
-      fs::remove(tmp, ec);
-      return std::nullopt;
-    }
-  }
-  fs::rename(tmp, p, ec);
-  if (ec) {
-    fs::remove(tmp, ec);
+  if (!interfaces::write_file_atomic(p, nlohmann::json{{"version", 1}, {"speeds", speeds}}.dump(1)))
     return std::nullopt;
-  }
   return all;
 }
 

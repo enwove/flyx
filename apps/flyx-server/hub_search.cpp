@@ -6,6 +6,7 @@
 #include <set>
 #include <utility>
 
+#include "core/ascii.h"
 #include "nlohmann/json.hpp"
 
 namespace flyx::server {
@@ -62,12 +63,7 @@ std::string cursor_of(const Places& p) {
 
 }  // namespace
 
-std::string repo_key(std::string_view id) {
-  std::string k(id);
-  for (char& c : k)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  return k;
-}
+std::string repo_key(std::string_view id) { return ascii_lower(id); }
 
 bool search_page(const HubSearchFn& search, const std::string& query, const std::string& sort, int limit,
                  const std::string& cursor, std::vector<hub::Found>* out, std::string* next_cursor, std::string* err,

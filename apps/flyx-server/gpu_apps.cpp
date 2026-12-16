@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/ascii.h"
 #include "core/os/os.h"
 
 #if defined(_WIN32)
@@ -46,12 +47,6 @@ namespace flyx::server {
 
 namespace {
 
-std::string to_lower_ascii(std::string s) {
-  for (char& c : s)
-    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
-  return s;
-}
-
 std::string trim_copy(const std::string& s) {
   size_t a = 0;
   while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
@@ -61,7 +56,7 @@ std::string trim_copy(const std::string& s) {
 }
 
 std::string strip_exe_suffix(const std::string& name) {
-  if (name.size() > 4 && to_lower_ascii(name.substr(name.size() - 4)) == ".exe") return name.substr(0, name.size() - 4);
+  if (name.size() > 4 && ascii_iequals_suffix(name, ".exe")) return name.substr(0, name.size() - 4);
   return name;
 }
 
@@ -72,11 +67,11 @@ std::string basename_of(const std::string& path) {
 
 bool contains_ci(const std::string& haystack, const std::string& needle) {
   if (needle.empty()) return true;
-  return to_lower_ascii(haystack).find(to_lower_ascii(needle)) != std::string::npos;
+  return ascii_lower(haystack).find(ascii_lower(needle)) != std::string::npos;
 }
 
 bool generic_product_name(const std::string& s) {
-  const std::string lo = to_lower_ascii(s);
+  const std::string lo = ascii_lower(s);
   if (lo.empty()) return true;
   return lo.find("operating system") != std::string::npos || lo == "electron" || lo == "chromium" ||
          lo == "host process" || lo == "windows";
@@ -225,7 +220,7 @@ bool readings_unique(bool adapter_unique, std::optional<bool> nvml_unique) {
 }
 
 bool is_system_gpu_process(const std::string& proc_name, const std::string& exe_path) {
-  const std::string base = to_lower_ascii(strip_exe_suffix(proc_name));
+  const std::string base = ascii_lower(strip_exe_suffix(proc_name));
   static const std::unordered_set<std::string> kSystemNames = {
       // Windows desktop, shell, kernel, display driver, and core host services.
       "system", "registry", "memory compression", "dwm", "csrss", "winlogon", "wininit", "services", "lsass",
@@ -244,7 +239,7 @@ bool is_system_gpu_process(const std::string& proc_name, const std::string& exe_
   };
   if (base.empty() || kSystemNames.count(base) > 0) return true;
 
-  std::string path = to_lower_ascii(exe_path);
+  std::string path = ascii_lower(exe_path);
   std::replace(path.begin(), path.end(), '/', '\\');
   if (path.find("\\windows\\system32\\") != std::string::npos ||
       path.find("\\windows\\syswow64\\") != std::string::npos ||
@@ -263,7 +258,7 @@ std::string clean_gpu_app_name(const std::string& proc_name, const std::string& 
   if (!generic_product_name(desc)) return desc;
 
   const std::string base = strip_exe_suffix(trim_copy(proc_name));
-  const std::string lo = to_lower_ascii(base);
+  const std::string lo = ascii_lower(base);
   if (lo == "chrome") return "Google Chrome";
   if (lo == "msedge") return "Microsoft Edge";
   if (lo == "msedgewebview2") return "Edge WebView2";
@@ -275,7 +270,7 @@ std::string clean_gpu_app_name(const std::string& proc_name, const std::string& 
   if (lo == "widgetboard") return "Windows Widgets";
   if (lo == "lghub_system_tray" || lo == "lghub_agent") return "Logitech G HUB";
   if (lo == "wetype_update" || lo == "wetype") return "WeType";
-  if (base.size() > 5 && to_lower_ascii(base.substr(base.size() - 5)) == ".root") return base.substr(0, base.size() - 5);
+  if (base.size() > 5 && ascii_iequals_suffix(base, ".root")) return base.substr(0, base.size() - 5);
   return base.empty() ? "Unknown app" : base;
 }
 
@@ -332,14 +327,14 @@ struct AppGroups {
       return;
     }
 #ifdef _WIN32
-    const std::string path = to_lower_ascii(exe);
+    const std::string path = ascii_lower(exe);
     const std::string name = strip_exe_suffix(proc_name);
     same_user = same_user && !path.empty();
 #else
     const auto& path = exe;
     const auto& name = proc_name;
 #endif
-    const std::string key = path.empty() ? "name:" + to_lower_ascii(name) : path;
+    const std::string key = path.empty() ? "name:" + ascii_lower(name) : path;
     auto& g = by_exe[key];
     if (g.pids.empty()) {
 #ifdef _WIN32
@@ -467,16 +462,22 @@ struct AdapterChoice {
   std::string idle_igpu;
 };
 
-AdapterChoice find_target_adapter(const std::string& device_hint) {
-  AdapterChoice out;
+IDXGIFactory1* create_dxgi_factory() {
   using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-  static CreateFactoryFn create_factory = [] {
+  static const CreateFactoryFn create_factory = [] {
     HMODULE m = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     return m ? reinterpret_cast<CreateFactoryFn>(GetProcAddress(m, "CreateDXGIFactory1")) : nullptr;
   }();
-  if (!create_factory) return out;
   IDXGIFactory1* factory = nullptr;
-  if (FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) || !factory) return out;
+  if (!create_factory || FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))))
+    return nullptr;
+  return factory;
+}
+
+AdapterChoice find_target_adapter(const std::string& device_hint) {
+  AdapterChoice out;
+  IDXGIFactory1* factory = create_dxgi_factory();
+  if (!factory) return out;
 
   struct Cand {
     LUID luid{};
@@ -626,21 +627,15 @@ bool query_pdh_gpu_processes(LUID target_luid, std::unordered_map<DWORD, ProcMem
 
   const uint32_t want_hi = uint32_t(target_luid.HighPart);
   const uint32_t want_lo = uint32_t(target_luid.LowPart);
-  if (has_local) {
-    read_pdh_counter_array(pdh, c_local, [&](const wchar_t* name, uint64_t val) {
+  auto read_proc = [&](PDH_HCOUNTER counter, uint64_t ProcMem::*field) {
+    read_pdh_counter_array(pdh, counter, [&](const wchar_t* name, uint64_t val) {
       DWORD pid = 0;
       uint32_t hi = 0, lo = 0;
-      if (parse_pdh_gpu_instance(name, &pid, &hi, &lo) && hi == want_hi && lo == want_lo) (*by_pid)[pid].local += val;
+      if (parse_pdh_gpu_instance(name, &pid, &hi, &lo) && hi == want_hi && lo == want_lo) (*by_pid)[pid].*field += val;
     });
-  }
-  if (has_ded) {
-    read_pdh_counter_array(pdh, c_ded, [&](const wchar_t* name, uint64_t val) {
-      DWORD pid = 0;
-      uint32_t hi = 0, lo = 0;
-      if (parse_pdh_gpu_instance(name, &pid, &hi, &lo) && hi == want_hi && lo == want_lo)
-        (*by_pid)[pid].dedicated += val;
-    });
-  }
+  };
+  if (has_local) read_proc(c_local, &ProcMem::local);
+  if (has_ded) read_proc(c_ded, &ProcMem::dedicated);
   if (has_ad && adapter_dedicated_out) {
     wchar_t match[64];
     std::swprintf(match, sizeof(match) / sizeof(match[0]), L"luid_0x%08x_0x%08x", want_hi, want_lo);
@@ -723,7 +718,7 @@ ProcTreeInfo snapshot_process_tree() {
 std::string friendly_name_from_exe(const std::string& exe_path, const std::string& proc_name) {
   static std::mutex mu;
   static std::unordered_map<std::string, std::string> cache;
-  const std::string key = to_lower_ascii(exe_path.empty() ? proc_name : exe_path);
+  const std::string key = ascii_lower(exe_path.empty() ? proc_name : exe_path);
   {
     std::lock_guard<std::mutex> lock(mu);
     const auto it = cache.find(key);
@@ -799,7 +794,7 @@ void collect_apps(LiveScan& out, const std::unordered_map<DWORD, ProcMem>* gpu) 
   for (DWORD pid : out.ancestors) {
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) continue;
-    const auto path = to_lower_ascii(query_exe_path(h));
+    const auto path = ascii_lower(query_exe_path(h));
     if (!path.empty()) groups.ancestor_exes.insert(path);
     CloseHandle(h);
   }
@@ -882,7 +877,7 @@ std::vector<DWORD> find_same_user_pids_for_exe(const std::string& exe_path_lower
       if (pid == 0 || pid == self_pid || ancestors.count(pid) > 0) continue;
       HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
       if (!h) continue;
-      const std::string p = to_lower_ascii(query_exe_path(h));
+      const std::string p = ascii_lower(query_exe_path(h));
       const bool same = (p == exe_path_lower) && process_is_same_user(h);
       CloseHandle(h);
       if (same) pids.push_back(pid);
@@ -929,7 +924,7 @@ bool any_pid_alive(const std::vector<DWORD>& pids) {
 
 std::optional<CloseStatus> signal_group(const LiveScan& live, const LiveGroup& target, bool force, int& signaled) {
   if (target.exe_path.empty()) return CloseStatus::kForbidden;
-  const std::vector<DWORD> all_pids = find_same_user_pids_for_exe(to_lower_ascii(target.exe_path), live.ancestors);
+  const std::vector<DWORD> all_pids = find_same_user_pids_for_exe(ascii_lower(target.exe_path), live.ancestors);
   if (all_pids.empty()) return CloseStatus::kClosed;
 
   if (!force) {
@@ -959,15 +954,8 @@ std::optional<CloseStatus> signal_group(const LiveScan& live, const LiveGroup& t
 bool page_locked_memory(const std::string& device_hint, uint64_t* budget, uint64_t* usage) {
   const AdapterChoice ad = find_target_adapter(device_hint);
   if (!ad.found) return false;
-  using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-  static CreateFactoryFn create_factory = [] {
-    HMODULE m = LoadLibraryExA("dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    return m ? reinterpret_cast<CreateFactoryFn>(GetProcAddress(m, "CreateDXGIFactory1")) : nullptr;
-  }();
-  IDXGIFactory1* factory = nullptr;
-  if (!create_factory || FAILED(create_factory(__uuidof(IDXGIFactory1), reinterpret_cast<void**>(&factory))) ||
-      !factory)
-    return false;
+  IDXGIFactory1* factory = create_dxgi_factory();
+  if (!factory) return false;
   bool ok = false;
   IDXGIAdapter1* a = nullptr;
   for (UINT i = 0; !ok && factory->EnumAdapters1(i, &a) != DXGI_ERROR_NOT_FOUND; ++i) {
