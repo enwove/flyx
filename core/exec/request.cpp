@@ -486,8 +486,15 @@ GrammarWarmup warm_request(Engine& e, const Request& rq, const RenderedChat& rc)
   const double start = os::now_ms();
   GrammarWarmup warm;
   std::string why;
-  (void)e.grammar().matcher(tag, &why, &warm.cached);
+  Grammar& grammar = e.grammar();
+  auto matcher = grammar.matcher(tag, &why, &warm.cached);
   warm.ms = os::now_ms() - start;
+  // A prefill-only job is already running. Build the opening state's masks alongside its prompt
+  // so a follow-up reusing the entire prefix can sample immediately.
+  if (rq.gen.prefill_only && matcher) {
+    std::vector<uint32_t> bits(grammar.words());
+    matcher->allowed(bits.data());
+  }
   return warm;
 }
 
