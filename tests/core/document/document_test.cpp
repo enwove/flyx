@@ -439,6 +439,20 @@ void test_inflate() {
   check(inflate(reinterpret_cast<const uint8_t*>(bad.data()), bad.size(), true, 100, &out) == Inflated::kCorrupt,
         "an invalid block type is corrupt");
   check(crc32(reinterpret_cast<const uint8_t*>("123456789"), 9) == 0xcbf43926u, "CRC-32 check value");
+  auto ref_crc32 = [](const uint8_t* p, size_t n) {
+    uint32_t c = 0xffffffffu;
+    for (size_t i = 0; i < n; ++i) {
+      c ^= p[i];
+      for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
+    }
+    return c ^ 0xffffffffu;
+  };
+  uint8_t sample[35];
+  for (size_t i = 0; i < sizeof sample; ++i) sample[i] = uint8_t(i * 37u + 13u);
+  bool crc_ok = true;
+  for (size_t off = 0; off < 4; ++off)
+    for (size_t len = 0; len <= 31; ++len) crc_ok = crc_ok && crc32(sample + off, len) == ref_crc32(sample + off, len);
+  check(crc_ok, "CRC-32 slice-by-4 matches bitwise reference across offsets and tail lengths");
 }
 
 void test_zip() {

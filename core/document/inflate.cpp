@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 
 namespace flyx::document {
@@ -62,6 +63,18 @@ struct Bits {
   bool ended = false;  // a read asked for bits past the end of the input
 
   void fill() {
+    if constexpr (std::endian::native == std::endian::little) {
+      if (count <= 56 && pos + 8 <= n) {
+        uint64_t w = 0;
+        std::memcpy(&w, in + pos, sizeof w);
+        const int bytes = (64 - count) >> 3;
+        const uint64_t mask = bytes == 8 ? ~uint64_t(0) : ((uint64_t(1) << (bytes * 8)) - 1);
+        buf |= (w & mask) << count;
+        pos += size_t(bytes);
+        count += bytes * 8;
+        return;
+      }
+    }
     while (count <= 56 && pos < n) {
       buf |= uint64_t(in[pos++]) << count;
       count += 8;
@@ -248,7 +261,17 @@ Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vect
         const size_t distance = kDistBase[dsym] + extra;
         if (distance > out->size() - base) return Inflated::kCorrupt;
         const size_t take = room(len) ? len : limit - (out->size() - base);
-        for (size_t k = 0; k < take; ++k) out->push_back((*out)[out->size() - distance]);
+        const size_t pos = out->size();
+        out->resize(pos + take);
+        uint8_t* dst = out->data() + pos;
+        const uint8_t* src = dst - distance;
+        if (distance >= take) {
+          std::memcpy(dst, src, take);
+        } else if (distance == 1) {
+          std::memset(dst, src[0], take);
+        } else {
+          for (size_t k = 0; k < take; ++k) dst[k] = src[k];
+        }
         if (take < len) return Inflated::kLimit;
       }
     } else {
@@ -259,17 +282,29 @@ Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vect
 }
 
 uint32_t crc32(const uint8_t* p, size_t n) {
-  static const std::array<uint32_t, 256> table = [] {
-    std::array<uint32_t, 256> t{};
+  static const std::array<std::array<uint32_t, 256>, 4> table = [] {
+    std::array<std::array<uint32_t, 256>, 4> t{};
     for (uint32_t i = 0; i < 256; ++i) {
       uint32_t c = i;
       for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
-      t[i] = c;
+      t[0][i] = c;
+    }
+    for (uint32_t i = 0; i < 256; ++i) {
+      for (size_t s = 1; s < 4; ++s) t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 0xff];
     }
     return t;
   }();
   uint32_t c = 0xffffffffu;
-  for (size_t i = 0; i < n; ++i) c = table[(c ^ p[i]) & 0xff] ^ (c >> 8);
+  size_t i = 0;
+  if constexpr (std::endian::native == std::endian::little) {
+    for (; i + 4 <= n; i += 4) {
+      uint32_t w = 0;
+      std::memcpy(&w, p + i, 4);
+      c ^= w;
+      c = table[3][c & 0xff] ^ table[2][(c >> 8) & 0xff] ^ table[1][(c >> 16) & 0xff] ^ table[0][c >> 24];
+    }
+  }
+  for (; i < n; ++i) c = table[0][(c ^ p[i]) & 0xff] ^ (c >> 8);
   return c ^ 0xffffffffu;
 }
 

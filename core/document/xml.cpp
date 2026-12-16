@@ -18,11 +18,20 @@ std::string_view xml_local(std::string_view qname) {
 }
 
 std::string xml_unescape(std::string_view raw) {
+  const size_t first = raw.find('&');
+  if (first == std::string_view::npos) return std::string(raw);
   std::string out;
   out.reserve(raw.size());
-  for (size_t i = 0; i < raw.size();) {
+  out.append(raw.data(), first);
+  for (size_t i = first; i < raw.size();) {
     if (raw[i] != '&') {
-      out.push_back(raw[i++]);
+      const size_t next = raw.find('&', i);
+      if (next == std::string_view::npos) {
+        out.append(raw.data() + i, raw.size() - i);
+        break;
+      }
+      out.append(raw.data() + i, next - i);
+      i = next;
       continue;
     }
     // A reference ends within 12 bytes of its '&' (only those are looked at: text of many '&' and no ';' stays
