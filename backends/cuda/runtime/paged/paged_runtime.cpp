@@ -226,27 +226,11 @@ void PagedRuntime::reclaim_emergency_pinned_memory(size_t target_free_bytes, boo
   }
 }
 
-size_t PagedRuntime::other_sessions_fixed_device_bytes(uint64_t session_id) const noexcept {
-  const size_t gran = dev_pool_.granule();
-  if (gran == 0 || fixed_resident_holds_.empty()) return 0;
-  std::unordered_map<int, std::vector<uint8_t>> counted;
-  size_t total = 0;
-  for (const auto& sp : fixed_resident_holds_) {
-    if (sp.object < 0 || sp.bytes == 0) continue;
-    const auto oit = session_of_.find(sp.object);
-    if (oit == session_of_.end() || oit->second == session_id) continue;
-    const size_t g0 = sp.offset / gran;
-    const size_t g1 = (sp.offset + sp.bytes + gran - 1) / gran;
-    auto& bits = counted[sp.object];
-    if (bits.size() < g1) bits.resize(g1, 0);
-    for (size_t g = g0; g < g1; ++g) {
-      if (!bits[g]) {
-        bits[g] = 1;
-        total += gran;
-      }
-    }
-  }
-  return total;
+size_t PagedRuntime::other_session_device_bytes(uint64_t id) const {
+  // Use the same mapping counts as the core quote. Aliased spans on a single page count only once.
+  uint64_t device = 0, pinned = 0, pageable = 0;
+  other_session_bytes(id, device, pinned, pageable);
+  return device;
 }
 
 void PagedRuntime::retire_resident_holds() noexcept {
@@ -978,9 +962,7 @@ void PagedRuntime::apply_plan(const PlanInput* plan, bool preserve_resident_kv, 
     TranslatedPlan tp = translate_plan(*this, *plan, phase0_pool_ceiling);
     PhaseSwitch sw(*this, *plan, tp, preserve_resident_kv, live_pinned_ceiling);
     sw.execute();
-    last_load_diag_.device_limit = tp.device_limit;
-    last_load_diag_.required_arena = tp.required_arena;
-    last_load_diag_.outside_arena = tp.outside_arena;
+    last_load_diag_.device = tp.device;
   } catch (...) {
     // A failed switch has no next pass to consume the warm pages. After
     // rollback only idle granules can leave the pool. Preserve the first error.

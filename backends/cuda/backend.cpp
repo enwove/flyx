@@ -2406,19 +2406,11 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         reserve = std::max(reserve, core_res_floor);
         const size_t phase0_need_outside = reserve + extra_carried_ws + (carried_in_arena ? size_t(0) : (size_t(256) << 20));
         const size_t cur_created = m->paged->device_pool().created_bytes();
-        const size_t ext_dev = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
-                               m->prefill_vmm_bytes.load(std::memory_order_relaxed) +
-                               m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed) +
-                               m->paged->other_sessions_fixed_device_bytes(plan->session_id);
+        const size_t ext_dev = m->external_pool_bytes() + m->paged->other_session_device_bytes(plan->session_id);
         const size_t cur_plan_pool = cur_created > ext_dev ? (cur_created - ext_dev) : 0;
         phase0_pool_ceiling =
             (fr_before + cur_plan_pool > phase0_need_outside) ? (fr_before + cur_plan_pool - phase0_need_outside) : 0;
       }
-    }
-    if (!is_decode && plan->device_budget_bytes > 0) {
-      const size_t core_cap =
-          size_t(std::min<uint64_t>(plan->device_budget_bytes, std::numeric_limits<size_t>::max()));
-      phase0_pool_ceiling = std::min(phase0_pool_ceiling, core_cap);
     }
     const size_t live_pinned_ceiling = compute_live_pinned_ceiling(m);
     if (is_decode) {
@@ -2466,7 +2458,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
                    m->paged->device_pool().device(), (unsigned long long)m->paged->backing_epoch(),
                    (unsigned long long)plan->session_id, phase,
                    (unsigned long long)plan->held_peak_bytes, (unsigned long long)plan->device_budget_bytes,
-                   ld.device_limit, ld.required_arena, ld.outside_arena, m->paged->stream_arena_mapped_bytes(),
+                   ld.device.limit, ld.device.required_arena, ld.device.outside_arena,
+                   m->paged->stream_arena_mapped_bytes(),
                    dev.lent, dev.idle, pin.lent, pin.idle, m->paged->transfer_engine().total_accounted_pinned_bytes(),
                    m->paged->executor().stage_ring_bytes(), (unsigned long long)ld.async_evict_bytes);
       std::fprintf(stderr,

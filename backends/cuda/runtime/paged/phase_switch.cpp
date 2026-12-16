@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/phase_switch.h"
+#include "backends/cuda/runtime/checked_size.h"
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/flat_key_set.h"
@@ -1873,36 +1874,24 @@ void PhaseSwitch::issue_post_commit_copies() {
   if (!tp_.simulate_pools) return;
   const size_t gran = rt_.dev_pool_.granule();
   const bool rows_paged = (rt_.active_classes_mask_ & object_class_bit(ObjectClass::row_result)) != 0u;
-  const bool keep_warm_in_prefill = rows_paged || (tp_.ws_active && tp_.next_shared_pool_enabled);
-  const size_t lent_now = rt_.dev_pool_.lent_bytes();
-  const size_t table_dev_now = rt_.table_.total_mapped_device_bytes();
-  const size_t ext_dev_lent = lent_now > table_dev_now ? (lent_now - table_dev_now) : 0;
-  const size_t total_dev_target =
-      tp_.peak_dev_bytes > std::numeric_limits<size_t>::max() - ext_dev_lent
-          ? std::numeric_limits<size_t>::max()
-          : (tp_.peak_dev_bytes + ext_dev_lent);
-  if (total_dev_target > rt_.dev_pool_.created_bytes()) {
-    rt_.dev_pool_.prewarm(total_dev_target);
-  } else if (rt_.dev_pool_.created_bytes() > total_dev_target) {
-    const size_t min_idle = total_dev_target > lent_now ? (total_dev_target - lent_now) : 0;
-    if (plan_.phase != 0u || !keep_warm_in_prefill) {
-      rt_.dev_pool_.trim(min_idle);
-    } else {
-      // keep_warm_in_prefill avoids cuMemRelease/cuMemCreate churn across temporary prefill passes when VRAM has
-      // healthy headroom. On Windows WDDM, if live free VRAM has fallen below the allocation floor or DXGI's local
-      // budget (e.g., from desktop apps or concurrent sessions), honor the planner's shrink by releasing enough
-      // excess idle granules back to the driver before prefill kernels touch memory.
+  const bool warm = plan_.phase == 0u && (rows_paged || (tp_.ws_active && tp_.next_shared_pool_enabled));
+  const auto pool = rt_.dev_pool_.usage();
+  const size_t mapped = rt_.table_.total_mapped_device_bytes();
+  const size_t peers = rt_.other_session_device_bytes(plan_.session_id);
+  const size_t active = std::min(pool.lent, mapped - std::min(mapped, peers));
+  size_t keep = tp_.device.idle_target(active, tp_.arena_mapped_target, pool.idle, gran, warm);
+  if (keep > pool.idle) {
+    rt_.dev_pool_.prewarm(size_add(pool.lent, keep));
+  } else {
 #if defined(_WIN32)
-      size_t fr = 0, tot = 0;
-      if (gpu_memory(&fr, &tot)) {
-        const size_t floor = size_t(wddm_budget_reserve(fr, kPagedFloor));
-        const size_t free_now = rt_.dev_pool_.free_bytes();
-        const size_t keep_idle = prefill_warm_trim_target(rt_.dev_pool_.created_bytes(), lent_now, free_now,
-                                                          total_dev_target, gran, fr, floor);
-        if (keep_idle < free_now) rt_.dev_pool_.trim(keep_idle);
-      }
+    // Desktop pressure can increase even between translation and commit.
+    const size_t required = tp_.device.idle_target(active, tp_.arena_mapped_target, pool.idle, gran, false);
+    size_t fr = 0, tot = 0;
+    if (keep > required && gpu_memory(&fr, &tot))
+      keep = std::min(keep, prefill_warm_trim_target(pool.created(), pool.lent, pool.idle, pool.lent + required,
+                                                    gran, fr, wddm_budget_reserve(fr, kPagedFloor)));
 #endif
-    }
+    if (keep < pool.idle) rt_.dev_pool_.trim(keep);
   }
   const size_t host_cap = rt_.host_pool_.cap_bytes();
   const size_t host_pool_cap_after_stage =

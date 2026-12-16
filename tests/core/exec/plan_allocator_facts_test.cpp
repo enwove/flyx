@@ -873,6 +873,7 @@ void test_decode_pageable_stage_admitted() {
   probe.answer = device_budget(held2);
   const PreparedExecution fits = g.alloc.prepare(r);
   CHECK(fits.ok && fits.budget_checked && g.mock.calls == 1);
+  CHECK(g.mock.last_device_budget_bytes == pool);  // Keep the stage reserved until the backend takes it.
   CHECK(g.mock.bound.count(key_at(ids.exp[3])) && g.mock.bound[key_at(ids.exp[3])].host_tier == FLYX_RES_HOST_PAGEABLE);
 }
 

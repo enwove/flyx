@@ -875,6 +875,15 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   cplan.session_id = mr.session_id;
   cplan.out_active_classes_mask = &out_mask;
   cplan.device_budget_bytes = device_limit(live_device_budget, req.device_budget_ceiling_bytes);
+  // The expert stage is acquired after publication. Optional pool retention cannot spend its reservation.
+  if (cplan.device_budget_bytes && entry->peaks.pageable_stage_bytes) {
+    if (entry->peaks.pageable_stage_bytes >= cplan.device_budget_bytes) {
+      out.failure = PrepareFailure::rejected;
+      out.error = "PlanAllocator::prepare: pageable expert stage leaves no room for the device pool";
+      return out;
+    }
+    cplan.device_budget_bytes -= entry->peaks.pageable_stage_bytes;
+  }
   std::vector<uint8_t> live_host_tier;
   if (cplan.n_objects > 0) {
     live_host_tier.assign(cplan.n_objects, uint8_t(0xFFu));

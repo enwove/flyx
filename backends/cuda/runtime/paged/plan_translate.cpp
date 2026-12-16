@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/plan_translate.h"
 
+#include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/paged/flat_key_set.h"
 #include "backends/cuda/runtime/paged/span_overlap.h"
 #include "backends/cuda/runtime/paged/vmm.h"
@@ -141,12 +142,6 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
   // Report live GPU measured VMM costs and active ObjectClass bitmask back to core if requested.
   if (plan.out_vmm_cost) *plan.out_vmm_cost = rt.vmm_cost_;
   if (plan.out_active_classes_mask) *plan.out_active_classes_mask = rt.active_classes_mask_;
-
-  const size_t plan_dev_cap =
-      (plan.device_budget_bytes > 0)
-          ? size_t(std::min<uint64_t>(plan.device_budget_bytes, std::numeric_limits<size_t>::max()))
-          : std::numeric_limits<size_t>::max();
-  const size_t eff_phase0_ceiling = std::min(phase0_pool_ceiling, plan_dev_cap);
 
   // Phase 1: validate every object and step header BEFORE mutating ObjectTable or active lists.
   const bool is_load_va_phase = (plan.phase == 2u || plan.phase == 3u);
@@ -737,30 +732,23 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       }
     }
     const size_t dev_cap = rt.dev_pool_.cap_bytes();
-    const size_t eff_dev_cap =
-        (plan.phase == 0u) ? std::min(dev_cap, eff_phase0_ceiling) : std::min(dev_cap, plan_dev_cap);
-    size_t peak_non_arena_dev = fixed_dev + max_unarena_ws_bytes;
+    const size_t limit = active_device_limit(dev_cap, phase0_pool_ceiling, plan.device_budget_bytes);
+    size_t peak_non_arena_dev = size_add(fixed_dev, max_unarena_ws_bytes);
     if (has_unarena_step_pieces && plan.peak_bytes > min_pool_need) {
       peak_non_arena_dev = std::max(peak_non_arena_dev, size_t(plan.peak_bytes) - min_pool_need);
     }
-    tp.device_limit = eff_dev_cap;
-    tp.required_arena = min_pool_need;
-    tp.outside_arena = peak_non_arena_dev;
-    tp.arena_mapped_target = desired_pool_need;
-    if (eff_dev_cap < std::numeric_limits<size_t>::max() &&
-        peak_non_arena_dev + tp.arena_mapped_target > eff_dev_cap) {
-      const size_t avail = eff_dev_cap > peak_non_arena_dev ? ((eff_dev_cap - peak_non_arena_dev) / gran) * gran : 0;
-      tp.arena_mapped_target = std::max(min_pool_need, avail);
+    tp.device = {limit, min_pool_need, peak_non_arena_dev};
+    if (!tp.device.fits()) {
+      const size_t peak = size_add(min_pool_need, peak_non_arena_dev);
+      const auto detail = "paged PagedRuntime::load_plan: simulated device peak (" + std::to_string(peak) +
+                          " B at step " + std::to_string(max_unarena_ws_step) + ") exceeds device pool cap (" +
+                          std::to_string(limit) + " B) by " + std::to_string(peak - limit) + " B";
+      if (peak > dev_cap) throw std::out_of_range(detail);
+      // A live ceiling can shrink between planning and publication. No old slot has been overwritten yet.
+      throw OutOfDeviceMemory("out of memory: " + detail);
     }
+    tp.arena_mapped_target = tp.device.arena_target(desired_pool_need, gran);
     tp.peak_dev_bytes = peak_non_arena_dev + tp.arena_mapped_target;
-    if (dev_cap < std::numeric_limits<size_t>::max() && tp.peak_dev_bytes > dev_cap) {
-      throw std::out_of_range("paged PagedRuntime::load_plan: simulated device peak (" +
-                              std::to_string(tp.peak_dev_bytes) + " B at step " +
-                              std::to_string(max_unarena_ws_step) + ") exceeds device pool cap (" +
-                              std::to_string(dev_cap) + " B) by " + std::to_string(tp.peak_dev_bytes - dev_cap) +
-                              " B; the cap is the VRAM budget for the active classes, so raise it or shrink the "
-                              "plan's live bytes at the peak step");
-    }
 
     // Live host bytes and granule bitmaps per write-back object, by table id (0 / empty: none live).
     std::vector<size_t> host_live_by_obj(rt.table_.size(), 0);

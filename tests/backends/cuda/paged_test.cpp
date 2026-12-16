@@ -1342,6 +1342,25 @@ void test_map_mode_exclusivity() {
 void test_prewarm_refuses_over_cap_plan() {
   const size_t unlimited = std::numeric_limits<size_t>::max();
   {
+    PagedRuntime rt(-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+    const size_t g = rt.device_pool().granule();
+    rt.prewarm_pools(2 * g, 0, 8 * g, unlimited);
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "dense4", 0, 201, 4 * g);
+    flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, 0));
+    hand_step(flat, {}, {}, {}, {}, 2 * g);
+    hand_finish(flat, 1, 2 * g, 4 * g);
+    // The pool cap fits, but either the plan or the live ceiling can independently veto publication.
+    flat.mutable_c_pass()->device_budget_bytes = 5 * g;
+    EXPECT(throws_type<OutOfDeviceMemory>([&] { publish_flat(rt, flat); }));
+    EXPECT(!rt.has_plan() && rt.device_pool().created_bytes() == 0);
+    flat.mutable_c_pass()->device_budget_bytes = 6 * g;
+    EXPECT(throws_type<OutOfDeviceMemory>([&] { publish_flat(rt, flat, false, 5 * g); }));
+    EXPECT(!rt.has_plan() && rt.device_pool().created_bytes() == 0);
+    publish_flat(rt, flat, false, 6 * g);
+    EXPECT(rt.has_plan() && rt.device_pool().created_bytes() <= 6 * g);
+  }
+  {
     PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
     const size_t g = rt.device_pool().granule();
     rt.prewarm_pools(2 * g, 0, /*dev_cap=*/4 * g, unlimited);

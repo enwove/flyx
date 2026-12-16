@@ -3,7 +3,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/checked_size.h"
-#include "backends/cuda/runtime/idle_reclaim.h"
+#include "backends/cuda/runtime/device_budget.h"
 #include "backends/cuda/runtime/prefill_width.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
@@ -2550,6 +2550,24 @@ uint64_t query_pinned_budget(const BackendOptions& options) {
 }
 
 namespace {
+size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s);
+
+// build_sequence holds prefill_mu through the quote, optional trim and arena allocation.
+// The already-priced draft scratch is a future loan, not more bytes in the external arena.
+void admit_session_arena(flyx_bmodel* m, flyx_seq& probe, uint64_t session) {
+  auto& pool = m->paged->device_pool();
+  const size_t gran = vmm_supported() ? vmm_granularity() : 0;
+  const size_t need = gran ? vmm::round_up(probe.arena_dev_bytes, gran) : probe.arena_dev_bytes;
+  const size_t pooled = gran ? quote_paged_draft(m, &probe) : 0;
+  const size_t returned = reclaim_idle_for(pool, need, [] { return device_spare(pieces_floor()); }, pooled);
+  if (m->verbose) {
+    const auto usage = pool.usage();
+    std::fprintf(stderr, "flyx-cuda: session bytes device=%d epoch=%llu session=%llu arena=%zu deferred=%zu "
+                         "returned=%zu lent=%zu idle=%zu\n", pool.device(), (unsigned long long)m->paged->backing_epoch(),
+                 (unsigned long long)session, need, pooled, returned, usage.lent, usage.idle);
+  }
+}
+
 // The pinned host memory a session's K/V may take: none, unlimited or the pinned budget, by pageable_kv.
 uint64_t kv_pinned_budget(const BackendOptions& options) {
   if (options.pageable_kv == PageableKvMode::off) return UINT64_MAX;
@@ -2589,6 +2607,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   apply_layout_boundaries(layout, s.get());
   try {
     build_sequence(m->prefill_mu, probe, *s, [&](flyx_seq& seq) {
+      if (&seq == s.get() && !capture_only && m->paged) admit_session_arena(m, probe, layout->session_id);
       // The dry run sizes against the load template. Only a real sequence reserves private VAs.
       if (&seq == s.get() && allow_paged_kv && layout->session_id) {
         m->paged->attach_session(layout->session_id);
@@ -2672,7 +2691,6 @@ double qsa_fetched(const flyx_bmodel::QsaReuse& r, int slots, int keep, int grou
   return per_row * n * s;  // the cache outlasts every distance measured: the cold groups alone
 }
 
-size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s);
 
 // What a row of a decode round, and of a prompt pass, reads into the caches of the QSA layers in host memory
 // (flyx_seq_size::qsa_round_bytes, qsa_prompt_bytes).
@@ -2824,9 +2842,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   // workspace prefill_vmm / qsa_stage_vmm, already accounted in session / workspace) from reclaimable paged_device.
   // Non-VMM fallback pageable_stage_bytes (0 when backed by DevicePool) is added alongside.
   const size_t paged_dev = m->paged_dev_bytes.load(std::memory_order_relaxed);
-  const size_t ext_dev = m->paged_session_ext_dev_bytes.load(std::memory_order_relaxed) +
-                         m->prefill_vmm_bytes.load(std::memory_order_relaxed) +
-                         m->qsa_stage_vmm_bytes.load(std::memory_order_relaxed);
+  const size_t ext_dev = m->external_pool_bytes();
   out->paged_device = (paged_dev > ext_dev ? (paged_dev - ext_dev) : 0) +
                       m->pageable_stage_bytes.load(std::memory_order_relaxed);
   out->paged_pinned = m->paged ? (uint64_t(m->paged->host_pool().created_bytes()) +
@@ -2954,8 +2970,7 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
   return total;
 }
 
-// Only seq_size needs this reserve. Including it in build_seq's arena probe would allocate it twice and let the
-// arena's final VMM page hide part of the separate allocation from the quote.
+// Count separately from the arena. Adding this to the arena probe would allocate it twice.
 size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
   if (s->paged_strata_nh <= 0) return 0;
   int layers = 0, elem = 1;
@@ -4260,25 +4275,6 @@ static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   return box;
 }
 
-namespace {
-
-// The session arena bypasses DevicePool. Return idle granules against the
-// same floor as device_pieces before asking the driver for that arena.
-void reclaim_idle_for_arena(flyx_bmodel* m, size_t arena_bytes, uint64_t session) {
-  const size_t gran = vmm_supported() ? vmm_granularity() : 0;
-  const size_t need = gran ? vmm::round_up(arena_bytes, gran) : arena_bytes;
-  paged::PagePool& pool = m->paged->device_pool();
-  const size_t returned = reclaim_idle_for(pool, need, [] { return device_spare(pieces_floor()); });
-  if (m->verbose) {
-    const auto usage = pool.usage();
-    std::fprintf(stderr, "flyx-cuda: session bytes device=%d epoch=%llu session=%llu arena=%zu returned=%zu "
-                         "lent=%zu idle=%zu\n", pool.device(), (unsigned long long)m->paged->backing_epoch(),
-                 (unsigned long long)session, need, returned, usage.lent, usage.idle);
-  }
-}
-
-}  // namespace
-
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const audit::Scope audit_scope("session", "session arena");
   const RowNeeds& n = m->need;
@@ -4327,7 +4323,6 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     if (s->arena_dev_bytes > 0) {
       // In pieces where the driver maps memory (Windows places them as allocations that small: kPiecesFloor); a
       // sequence only captured, never run, over one piece; else one allocation.
-      if (!s->capture_only && m->paged) reclaim_idle_for_arena(m, s->arena_dev_bytes, s->session_id);
       void* p = s->capture_only ? device_alias(s->arena_dev_bytes, &s->arena_pieces)
                                 : device_pieces(s->arena_dev_bytes, &s->arena_pieces);
       if (!p) {
