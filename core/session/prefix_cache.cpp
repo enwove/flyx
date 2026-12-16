@@ -2,14 +2,25 @@
 #include "core/session/prefix_cache.h"
 
 #include <algorithm>
+#include <cstring>
 #include <tuple>
 
 namespace flyx {
 namespace {
 
 size_t common_text(const std::string& a, const std::string& b) {
-  size_t n = std::min(a.size(), b.size()), i = 0;
-  while (i < n && a[i] == b[i]) ++i;
+  const size_t n = std::min(a.size(), b.size());
+  const char* pa = a.data();
+  const char* pb = b.data();
+  size_t i = 0;
+  while (i + 8 <= n) {
+    uint64_t wa, wb;
+    std::memcpy(&wa, pa + i, 8);
+    std::memcpy(&wb, pb + i, 8);
+    if (wa != wb) break;
+    i += 8;
+  }
+  while (i < n && pa[i] == pb[i]) ++i;
   return i;
 }
 

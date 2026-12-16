@@ -4,8 +4,30 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <xmmintrin.h>
+#endif
 
 namespace flyx {
+namespace {
+
+constexpr uint64_t kFnvOffset = 0xcbf29ce484222325ull;
+constexpr uint64_t kFnvPrime = 0x100000001b3ull;
+
+inline uint64_t hash_step(uint64_t h, int32_t tok) { return (h ^ uint32_t(tok)) * kFnvPrime; }
+inline uint64_t finalize_key(uint64_t h, int n) { return (h ^ uint64_t(n)) * kFnvPrime; }
+
+inline void prefetch_slot(const void* p) {
+#if defined(__GNUC__) || defined(__clang__)
+  __builtin_prefetch(p, 1, 1);
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+  _mm_prefetch(static_cast<const char*>(p), _MM_HINT_T0);
+#else
+  (void)p;
+#endif
+}
+
+}  // namespace
 
 void LookupDrafter::reset() {
   refused_ = false;
@@ -21,12 +43,9 @@ void LookupDrafter::reset() {
 }
 
 uint64_t LookupDrafter::key(const int32_t* tokens, int n) {
-  uint64_t h = 0xcbf29ce484222325ull ^ uint64_t(n);  // FNV-1a over the tokens, the length mixed in
-  for (int i = 0; i < n; ++i) {
-    h ^= uint32_t(tokens[i]);
-    h *= 0x100000001b3ull;
-  }
-  return h;
+  uint64_t h = kFnvOffset;
+  for (int i = n - 1; i >= 0; --i) h = hash_step(h, tokens[i]);
+  return finalize_key(h, n);
 }
 
 void LookupDrafter::reserve(size_t additional) {
@@ -109,9 +128,75 @@ void LookupDrafter::sync(const std::vector<int32_t>& seq) {
     refused_ = true;
     return;
   }
-  for (size_t e = indexed_ + 1; e <= end; ++e) {
-    for (int n = kMinN; n <= kMaxN && size_t(n) <= e; ++n) put(key(seq.data() + e - n, n), int32_t(e));
-    if (size_t(kLocalN) <= e) prev_local_[e] = put(key(seq.data() + e - kLocalN, kLocalN), int32_t(e));
+  static_assert(kLocalN == 4 && kMinN == 6 && kMaxN == 8);
+  const int32_t* data = seq.data();
+  size_t e = indexed_ + 1;
+  const size_t small_end = std::min<size_t>(end, size_t(kMaxN - 1));
+  for (; e <= small_end; ++e) {
+    uint64_t h = kFnvOffset;
+    const int32_t* p = data + e;
+    for (int k = 1; k <= int(e); ++k) {
+      h = hash_step(h, p[-k]);
+      if (k == kLocalN) prev_local_[e] = put(finalize_key(h, kLocalN), int32_t(e));
+      else if (k >= kMinN && k <= kMaxN) put(finalize_key(h, k), int32_t(e));
+    }
+  }
+  if (e <= end) {
+    const size_t mask = slots_.size() - 1;
+    const Slot* slot_base = slots_.data();
+    auto compute_keys = [data](size_t pos, uint64_t keys[4]) {
+      const int32_t* p = data + pos;
+      uint64_t h = hash_step(hash_step(hash_step(hash_step(kFnvOffset, p[-1]), p[-2]), p[-3]), p[-4]);
+      keys[0] = finalize_key(h, kLocalN);
+      h = hash_step(hash_step(h, p[-5]), p[-6]);
+      keys[1] = finalize_key(h, 6);
+      h = hash_step(h, p[-7]);
+      keys[2] = finalize_key(h, 7);
+      h = hash_step(h, p[-8]);
+      keys[3] = finalize_key(h, 8);
+    };
+    const size_t bulk = end - e + 1;
+    if (bulk >= 32) {
+      constexpr size_t kDist = 8;
+      struct Pending {
+        uint64_t keys[4];
+        int32_t pos;
+      };
+      Pending ring[kDist];
+      for (size_t k = 0; k < kDist; ++k, ++e) {
+        ring[k].pos = int32_t(e);
+        compute_keys(e, ring[k].keys);
+        for (int j = 0; j < 4; ++j) prefetch_slot(slot_base + bucket(ring[k].keys[j], mask));
+      }
+      size_t head = 0;
+      for (; e <= end; ++e) {
+        const Pending cur = ring[head];
+        ring[head].pos = int32_t(e);
+        compute_keys(e, ring[head].keys);
+        for (int j = 0; j < 4; ++j) prefetch_slot(slot_base + bucket(ring[head].keys[j], mask));
+        head = (head + 1) & (kDist - 1);
+        put(cur.keys[1], cur.pos);
+        put(cur.keys[2], cur.pos);
+        put(cur.keys[3], cur.pos);
+        prev_local_[size_t(cur.pos)] = put(cur.keys[0], cur.pos);
+      }
+      for (size_t k = 0; k < kDist; ++k) {
+        const Pending& cur = ring[(head + k) & (kDist - 1)];
+        put(cur.keys[1], cur.pos);
+        put(cur.keys[2], cur.pos);
+        put(cur.keys[3], cur.pos);
+        prev_local_[size_t(cur.pos)] = put(cur.keys[0], cur.pos);
+      }
+    } else {
+      for (; e <= end; ++e) {
+        uint64_t keys[4];
+        compute_keys(e, keys);
+        put(keys[1], int32_t(e));
+        put(keys[2], int32_t(e));
+        put(keys[3], int32_t(e));
+        prev_local_[e] = put(keys[0], int32_t(e));
+      }
+    }
   }
   indexed_ = end;
 }
