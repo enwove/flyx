@@ -49,7 +49,7 @@ class LookupDrafter {
   static uint64_t key(const int32_t* tokens, int n);
   static size_t bucket(uint64_t k, size_t mask) { return size_t(k ^ (k >> 32)) & mask; }
   void reserve(size_t additional);
-  void put(uint64_t k, int32_t pos);
+  int32_t put(uint64_t k, int32_t pos);
   int32_t find(uint64_t k) const;
 
   std::vector<Slot> slots_;  // power-of-two capacity when non-empty

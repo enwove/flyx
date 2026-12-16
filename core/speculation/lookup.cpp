@@ -48,7 +48,7 @@ void LookupDrafter::reserve(size_t additional) {
   gen_ = 1;
 }
 
-void LookupDrafter::put(uint64_t k, int32_t pos) {
+int32_t LookupDrafter::put(uint64_t k, int32_t pos) {
   const size_t mask = slots_.size() - 1;
   size_t i = bucket(k, mask);
   for (;;) {
@@ -56,11 +56,12 @@ void LookupDrafter::put(uint64_t k, int32_t pos) {
     if (s.gen != gen_) {
       s = {k, pos, gen_};
       ++count_;
-      return;
+      return -1;
     }
     if (s.key == k) {
+      const int32_t prev = s.pos;
       s.pos = pos;
-      return;
+      return prev;
     }
     i = (i + 1) & mask;
   }
@@ -110,11 +111,7 @@ void LookupDrafter::sync(const std::vector<int32_t>& seq) {
   }
   for (size_t e = indexed_ + 1; e <= end; ++e) {
     for (int n = kMinN; n <= kMaxN && size_t(n) <= e; ++n) put(key(seq.data() + e - n, n), int32_t(e));
-    if (size_t(kLocalN) <= e) {
-      const uint64_t k = key(seq.data() + e - kLocalN, kLocalN);
-      prev_local_[e] = find(k);
-      put(k, int32_t(e));
-    }
+    if (size_t(kLocalN) <= e) prev_local_[e] = put(key(seq.data() + e - kLocalN, kLocalN), int32_t(e));
   }
   indexed_ = end;
 }
