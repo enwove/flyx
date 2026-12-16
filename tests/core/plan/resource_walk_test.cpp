@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/plan/hand_plan.h"
+#include "core/plan/piece_fifo.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/use_timeline.h"
@@ -1028,9 +1029,43 @@ void next_use_predicts_streamed_weight_liveness() {
   }
 }
 
+void piece_fifo_matches_exact_ranges() {
+  const auto m = three_layers();
+  plan::PieceFifo pending(m);
+  const plan::Piece full{0, 0, m.objects.at(0).bytes, 0};
+  const plan::Piece prefix{0, 0, full.bytes / 2, 0};
+  const plan::Piece tail{0, 0, prefix.bytes, prefix.bytes};
+  const plan::Piece slice{0, 1, full.bytes, 0};
+  const plan::Piece other{-1, 0, full.bytes, 0};
+  check(pending.empty() && pending.pop(full) < 0, "an unstaged pull has no dependency");
+  pending.push(prefix, 0);
+  check(pending.pop(full) < 0 && pending.pop(tail) < 0, "offset and length are part of a transfer key");
+  pending.push(full, 1);
+  pending.push(other, 4);
+  pending.push(slice, 5);
+  pending.push(full, 7);
+  pending.push(prefix, 8);
+  pending.push(other, 10);
+  check(pending.pop(full) == 1 && pending.pop(slice) == 5 && pending.pop(full) == 7 &&
+            pending.pop(full) < 0 && !pending.empty(),
+        "overlapping whole pieces and slices consume independent FIFO jobs");
+  pending.push(full, 14);
+  check(pending.pop(other) == 4 && pending.pop(prefix) == 0 && pending.pop(other) == 10 &&
+            pending.pop(prefix) == 8 && pending.pop(full) == 14 && pending.empty(),
+        "interleaved pieces and keys outside the manifest retain their oldest open job");
+  pending.push(other, 15);
+  check(pending.pop(full) < 0 && pending.pop(other) == 15, "an unrelated synthetic key cannot satisfy a pull");
+  pending.push(prefix, 16);
+  pending.push(tail, 17);
+  check(pending.pop(tail) == 17, "a later slice can close first");
+  pending.push(tail, 18);
+  check(pending.pop(prefix) == 16 && pending.pop(tail) == 18 && pending.empty(), "a closed tail can be reused");
+}
+
 }  // namespace
 
 int main() {
+  piece_fifo_matches_exact_ranges();
   whole_weight_runs_match_intervals();
   resident_is_the_sum();
   streamed_holds_this_and_the_next();

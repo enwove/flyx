@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/resource_walk.h"
-
 #include "core/plan/manifest_keys.h"
+#include "core/plan/piece_fifo.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/use_timeline.h"
@@ -78,7 +78,8 @@ uint64_t ceil_granules(uint64_t bytes, uint64_t gran) {
 // Simulate the contiguous pinned staging ring FIFO and cursor wrap across a walk to size stage_ring_bytes without
 // slot overwrites or mid-pass wrap stalls. Matches StepExecutor's slot reuse schedule: slot s completes before
 // step s's next stage (s >= 0, slot_for(s) reclaims slot_for(s - ring_slots)).
-uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t max_stage_piece_bytes) {
+uint64_t compute_stage_ring_bytes(const ResourceManifest& m, const WalkResult& r, int pull_ahead,
+                                  uint64_t max_stage_piece_bytes) {
   if (max_stage_piece_bytes == 0) return 0;
   const uint64_t align = max_stage_piece_bytes >= 256 ? 256 : 1;
   auto align_up = [&](uint64_t v) -> uint64_t { return align == 1 ? v : ((v + align - 1) & ~(align - 1)); };
@@ -93,28 +94,7 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     return int(s < 0 ? s + ring_slots : s);
   };
 
-  struct StageKey {
-    int object = -1;
-    int slice = 0;
-    uint64_t offset = 0;
-    uint64_t bytes = 0;
-    bool operator==(const StageKey& o) const = default;
-  };
-  struct StageKeyHash {
-    size_t operator()(const StageKey& k) const noexcept {
-      uint64_t h = uint64_t(uint32_t(k.object)) * 11400714819323198485ull;
-      h ^= uint64_t(uint32_t(k.slice)) * 14029467366897019727ull;
-      h ^= k.offset * 1609587929392839161ull;
-      h ^= k.bytes * 9650029242287828579ull;
-      return size_t(h ^ (h >> 33));
-    }
-  };
-
-  // Link identical pieces by their allocation index. A separate deque per expert
-  // would allocate several blocks just to hold a single pending pull.
-  struct Queue { int first = -1, last = -1; };
-  std::unordered_map<StageKey, Queue, StageKeyHash> pending;
-  std::vector<int> next;
+  PieceFifo pending(m);
   // Reclamation depends only on the event order. Record the oldest live
   // allocation at each insertion once, independently of the ring capacity.
   struct Allocation { uint64_t bytes; size_t front; };
@@ -134,11 +114,7 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
       const int id = int(allocs.size());
       allocs.push_back({len, front_idx});
       alloc_released.push_back(0);
-      auto& q = pending[{p.object, p.slice, p.offset, p.bytes}];
-      next.push_back(-1);
-      if (q.last >= 0) next[size_t(q.last)] = id;
-      else q.first = id;
-      q.last = id;
+      pending.push(p, id);
       live_now += len;
       peak_live = std::max(peak_live, live_now);
     }
@@ -147,13 +123,8 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     if (pending.empty()) return;
     for (const Piece& p : pieces) {
       if (p.bytes == 0) continue;
-      auto it = pending.find({p.object, p.slice, p.offset, p.bytes});
-      if (it != pending.end()) {
-        const int aid = it->second.first;
-        it->second.first = next[size_t(aid)];
-        if (it->second.first < 0) pending.erase(it);
-        slot_allocs[size_t(slot)].push_back(aid);
-      }
+      const int aid = pending.pop(p);
+      if (aid >= 0) slot_allocs[size_t(slot)].push_back(aid);
     }
   };
   auto emit_reclaim = [&](int slot) {
@@ -1109,7 +1080,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     // The pinned staging ring lives for the whole pass: sized from peak live staged pieces plus ring wrap margin,
     // floored at (pull_ahead + 1) slots of the largest staged piece (the depth capped at the step count), counted in
     // the pinned peak under staging.
-    r.stage_ring_bytes = compute_stage_ring_bytes(r, plan.pull_ahead, max_stage_piece_bytes);
+    r.stage_ring_bytes = compute_stage_ring_bytes(m, r, plan.pull_ahead, max_stage_piece_bytes);
     if (r.stage_ring_bytes > 0 && n > 0) {
       host_diff[0][size_t(ObjectKind::staging)] += int64_t(r.stage_ring_bytes);
       host_diff[n][size_t(ObjectKind::staging)] -= int64_t(r.stage_ring_bytes);

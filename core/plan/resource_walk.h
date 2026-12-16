@@ -73,6 +73,7 @@ struct Piece {
   int slice = 0;
   uint64_t bytes = 0;
   uint64_t offset = 0;
+  bool operator==(const Piece&) const = default;
 };
 
 struct LiveItem {

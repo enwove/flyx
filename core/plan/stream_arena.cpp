@@ -1,11 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/stream_arena.h"
+#include "core/plan/piece_fifo.h"
 
 #include <algorithm>
-#include <deque>
 #include <map>
 #include <numeric>
-#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -23,16 +22,6 @@ constexpr uint64_t align_up(uint64_t value, uint64_t align) {
 }
 
 bool is_power_of_two(uint64_t x) { return x > 0 && (x & (x - 1)) == 0; }
-
-struct PieceKey {
-  int object = -1;
-  int slice = 0;
-  uint64_t offset = 0;
-  uint64_t bytes = 0;
-  bool operator<(const PieceKey& o) const {
-    return std::tie(object, slice, offset, bytes) < std::tie(o.object, o.slice, o.offset, o.bytes);
-  }
-};
 
 struct AllocationBlock {
   int block_id = 0;
@@ -436,8 +425,6 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   }
 
   // ---- 2. Extract exact [acquire_step, release_step] lifetimes for every arena-packed piece in object_kind_mask
-  // Fast flat slot per object for single whole-object open lifetimes (covers ~99.9% of streamed weights/experts),
-  // falling back to open_by_key only for sliced/partial or overlapping same-object opens.
   size_t est_lifetimes = walk.pull_before_first.size();
   for (const StepWalk& sw : walk.steps) est_lifetimes += sw.allocate.size() + sw.pull_for_next.size();
   plan.lifetimes.reserve(est_lifetimes);
@@ -446,13 +433,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   std::vector<uint8_t> lifetime_has_wb;
   if (track_wb) lifetime_has_wb.reserve(est_lifetimes);
 
-  // Per-object whole-piece state: >= 0 open lifetime id, -1 closed & never in open_by_key, -2 sticky in open_by_key.
-  // Preserves strict FIFO without probing open_by_key on unrelated whole objects when another object has partial pieces.
-  std::vector<int> open_whole(m.objects.size(), -1);
-  std::map<PieceKey, std::deque<int>> open_by_key;
-  auto is_whole_piece = [&](const Piece& p) {
-    return p.slice == 0 && p.offset == 0 && p.bytes == m.objects[size_t(p.object)].bytes;
-  };
+  PieceFifo open(m);
   auto open_piece = [&](const Piece& p, int acquire_step, bool from_pull) -> bool {
     if (p.object < 0 || size_t(p.object) >= m.objects.size()) return false;
     if (!keep_in_arena(wp.keep[size_t(p.object)], options.include_lent)) return true;  // resident / host_read / unarena'd lent skip arena
@@ -471,20 +452,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     plan.lifetimes.push_back(lt);
     if (track_wb) lifetime_has_wb.push_back(0);
     if (from_pull) ++plan.raw_pull_pieces;
-    const bool whole = is_whole_piece(p);
-    if (whole) {
-      int& slot = open_whole[size_t(p.object)];
-      if (slot == -1) {
-        slot = lt.id;
-      } else {
-        auto& q = open_by_key[{p.object, 0, 0, p.bytes}];
-        if (slot >= 0) q.push_back(slot);
-        slot = -2;
-        q.push_back(lt.id);
-      }
-    } else {
-      open_by_key[{p.object, p.slice, p.offset, p.bytes}].push_back(lt.id);
-    }
+    open.push(p, lt.id);
     return true;
   };
 
@@ -505,20 +473,9 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       if (!keep_in_arena(wp.keep[size_t(p.object)], options.include_lent) ||
           !kind_in_mask(m.objects[size_t(p.object)].kind, options.object_kind_mask) || p.bytes == 0)
         continue;
-      int lid = -1;
-      if (is_whole_piece(p) && open_whole[size_t(p.object)] >= 0) {
-        lid = open_whole[size_t(p.object)];
-        open_whole[size_t(p.object)] = -1;
-      } else {
-        const PieceKey key{p.object, p.slice, p.offset, p.bytes};
-        const auto it = open_by_key.find(key);
-        if (it == open_by_key.end() || it->second.empty()) {
-          return fail_plan("release without matching open streamed lifetime on object " +
-                           m.objects[size_t(p.object)].name);
-        }
-        lid = it->second.front();
-        it->second.pop_front();
-      }
+      const int lid = open.pop(p);
+      if (lid < 0)
+        return fail_plan("release without matching open streamed lifetime on object " + m.objects[size_t(p.object)].name);
       auto& lt = plan.lifetimes[size_t(lid)];
       lt.release_step = s;
       if (check_wb) {
@@ -532,15 +489,10 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       }
     }
   }
-  for (size_t oid = 0; oid < open_whole.size(); ++oid) {
-    if (open_whole[oid] >= 0) {
-      return fail_plan("unreleased streamed lifetime at end of walk on object " + m.objects[oid].name);
-    }
-  }
-  for (const auto& [key, q] : open_by_key) {
-    if (!q.empty()) {
-      return fail_plan("unreleased streamed lifetime at end of walk on object " + m.objects[size_t(key.object)].name);
-    }
+  if (!open.empty()) {
+    for (const auto& lt : plan.lifetimes)
+      if (lt.release_step < 0)
+        return fail_plan("unreleased streamed lifetime at end of walk on object " + m.objects[size_t(lt.object)].name);
   }
 
   // ---- 2b. Compute walk lower bounds: peak streamed-only bytes and peak combined transient bytes (streamed +
