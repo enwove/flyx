@@ -46,6 +46,11 @@
                          rotary on 128 of the dims), v projected on them too; the last two layers reading the K/V of
                          the last of their kind before them (q and o alone) with MLPs twice as wide; its assistant's
                          head clustered (16 clusters of 32 tokens, the 4 best scored), as E4B's
+    tiny_gemma4_hd512_f32.gguf, golden_gemma4_hd512_f32.json
+                         the dense model in float32 with global heads of 512 as the dense and 26B-A4B checkpoints'
+                         (one K/V head, v k's projection): the CUDA backend's kernels of their own for heads of 512
+    tiny_gemma4_moe_hd512.gguf, golden_gemma4_moe_hd512.json
+                         tiny_gemma4_moe.gguf's model with those heads of 512 (26B-A4B's)
     hf_gemma4_nvfp4/, tiny_gemma4_nvfp4.flyx
                          the same with its MLPs' linears in NVFP4 as ModelOpt writes them (its attention left in
                          float, as NVIDIA's Gemma-4-31B-IT-NVFP4 leaves it), and its .flyx
@@ -150,10 +155,12 @@ def write_nvfp4(src: Path, dst: Path):
     save_file({k: t.contiguous() for k, t in out.items()}, str(dst / "model.safetensors"))
 
 
-def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False, nvfp4=None, e: bool = False):
+def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False, nvfp4=None, e: bool = False,
+          hd512: bool = False):
     """quant False: every tensor float32 (no input rounding anywhere); moe: experts beside every MLP; nvfp4: those
     experts in GGML's NVFP4, through this writer of its blocks (make_gguf.py's nvfp4_blocks).  Skipped where the files
-    are there, made from the same inputs (their stamp).  e: E2B's and E4B's layers (per-layer inputs, shared K/V)."""
+    are there, made from the same inputs (their stamp).  e: E2B's and E4B's layers (per-layer inputs, shared K/V).
+    hd512: global heads of 512 (every real Gemma 4's) without E2B's and E4B's layers."""
     with_assistant = quant and not moe  # the dense Q8 models': an assistant, the MLPs in NVFP4 (but E2B's and E4B's)
     # the HF directory and its .flyx file: theirs, and the float32 experts' (python/convert's MoE rules)
     with_flyx = with_assistant or (moe and not quant and nvfp4 is None)
@@ -174,7 +181,7 @@ def write(out: Path, quant: bool = True, stem: str = "gemma4", moe: bool = False
 
     torch.set_num_threads(min(4, os.cpu_count() or 1))  # a tiny model's products: more threads only spin
     nkv_full = NKV_SWA if e else NKV_FULL  # E2B's and E4B's global layers: the K/V heads of the others (v its own)
-    hd_full = HD_FULL_E if e else HD_FULL
+    hd_full = HD_FULL_E if e or hd512 else HD_FULL
     torch.manual_seed(20261128)
     rng = np.random.default_rng(20261128)
     layers = len(SLIDING)

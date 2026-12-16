@@ -1040,6 +1040,24 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   mo.fp4_inputs = device_.fp4_inputs != 0;
   model_ = interfaces::open_model(file_, mo, err);
   if (!model_) return false;
+  // A drafter the unified CUDA load has no ModelTree for: one AUTO chose (a companion `flyx pack` bundled or the Hub
+  // gave) is dropped, so the model loads without it; one the caller named is refused at the load's tree check.
+  interfaces::DrafterMode drafter_mode = interfaces::DrafterMode::kAuto;
+  if (backend_name_ == "cuda" && model_->drafters() > 0 && !model_->model_tree() &&
+      interfaces::parse_drafter_mode(opt_.drafter, &drafter_mode) && drafter_mode == interfaces::DrafterMode::kAuto) {
+    const std::string why = model_->model_tree_refusal();
+    interfaces::ModelOptions plain = mo;
+    plain.drafter = "none";
+    std::string plain_err;
+    if (auto without = interfaces::open_model(file_, plain, &plain_err); without && without->model_tree()) {
+      std::string names;
+      for (int d = 0; d < model_->drafters(); ++d) names += (d ? "+" : "") + std::string(model_->drafter_name(d));
+      const std::string note = "drafter " + names + " left out: the CUDA load has no ModelTree with it" +
+                               (why.empty() ? std::string() : " (" + why + ")") + "; naming it with --drafter refuses";
+      log::info("flyx: %s", note.c_str());
+      model_ = std::move(without);
+    }
+  }
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
   opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&

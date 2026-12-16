@@ -1245,12 +1245,16 @@ int main() {
                   bytes({dense.norm.w, dense.gate, dense.up, dense.down, dense.post_norm.w, dense.out_scale}),
           "Gemma 4's MLP: its norm after down and the layer's scalar counted");
     const ModuleNode& gx = gl[1].children[1];
+    const uint64_t router_part = bytes({e.norm.w, e.router, e.router_in, e.expert_scale, e.post_norm.w,
+                                        e.out_norm.w, e.out_scale}),
+                   beside_part = bytes({gm.norm.w, gm.gate, gm.up, gm.down, gm.post_norm.w});
     check(gx.kind == ModuleKind::moe && gx.dims.shared_inter == I &&
-              gx.weights.at(0).bytes == bytes({e.norm.w, e.router, e.router_in, e.expert_scale, e.post_norm.w,
-                                               e.out_norm.w, e.out_scale, gm.norm.w, gm.gate, gm.up, gm.down,
-                                               gm.post_norm.w}),
+              gx.weights.at(0).bytes == router_part + beside_part,
           "Gemma 4's experts: the MLP beside them, the router's scale, the experts' scales and the norms around both "
           "in the layer's dense bytes, the MLP an every-row FFN beside them");
+    check(gx.dims.moe_router_bytes == double(router_part) && gx.dims.moe_shared_bytes == double(beside_part),
+          "Gemma 4's experts: the MLP beside them priced once, in the shared stage, at its real bytes; the router "
+          "stage its own weights alone");
     check(gx.children.size() == size_t(kOssExperts), "Gemma 4's experts: an expert group an expert");
     for (const char* what : {"a layer on another's K/V", "per-layer inputs", "a per-layer MLP beside experts"}) {
       Model r = g;

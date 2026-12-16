@@ -363,22 +363,25 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       mn.dims.n_experts = e.n_experts;
       mn.dims.top_k = e.top_k;
       mn.dims.expert_inter = e.inter;
-      // The dense MLP beside the experts runs on every row, as a shared expert does.
-      mn.dims.shared_inter = beside ? std::max(e.shared_inter, beside->inter) : e.shared_inter;
+      // The dense MLP beside the experts runs on every row, as a shared expert does: both are the shared stage.
+      mn.dims.shared_inter = (e.has_shared ? e.shared_inter : 0) + (beside ? beside->inter : 0);
       mn.dims.lora_rank = uploaded_rank(max_rank(e.lora));
-      // The layer's own weights (norm, router, the experts' biases, a shared expert), then the experts', which the
-      // backend packs expert by expert and reports exactly (ABI 109) where its layout is larger.
+      // The layer's own weights (norm, router, the experts' biases; a shared expert and the MLP beside, read by the
+      // shared stage and priced there alone), then the experts', which the backend packs expert by expert and reports
+      // exactly (ABI 109) where its layout is larger.
       uint64_t own = node_bytes(d, {e.norm.w, e.router, e.router_bias, e.router_logit_b, e.gate_b, e.up_b, e.down_b},
                                 spec.ffns[i]);
-      if (e.has_shared) own += node_bytes(d, {e.shared_gate, e.shared_up, e.shared_down, e.shared_router}, -1);
+      uint64_t shared = 0;
+      if (e.has_shared) shared += node_bytes(d, {e.shared_gate, e.shared_up, e.shared_down, e.shared_router}, -1);
       own += node_bytes(d,
                         {e.has_router_norm ? e.router_norm.w : -1, e.has_router_norm ? e.router_in : -1,
                          e.has_expert_scale ? e.expert_scale : -1, e.has_post_norm ? e.post_norm.w : -1,
                          e.has_out_norm ? e.out_norm.w : -1, e.has_out_norm ? e.out_scale : -1},
                         -1);
-      if (beside) own += mlp_bytes(d, *beside, e.mlp);
+      if (beside) shared += mlp_bytes(d, *beside, e.mlp);
       mn.dims.moe_router_bytes = double(own);
-      add_dense_weights(mn, lp + " moe dense", own);
+      mn.dims.moe_shared_bytes = mn.dims.shared_inter > 0 ? double(shared) : 0;
+      add_dense_weights(mn, lp + " moe dense", own + shared);
       const int gu = e.gate_up >= 0 ? e.gate_up : e.gate;
       const uint64_t experts =
           tensor_bytes(d, gu) + tensor_bytes(d, e.gate_up >= 0 ? -1 : e.up) + tensor_bytes(d, e.down);
