@@ -1479,24 +1479,19 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
   const plan::RebalanceEval ev =
       unified_loop_.evaluate_mid_decode_rebalance(dec_work, prefix, previous_routes_, rem_rounds_cap);
-  if (!ev.worth_swapping) {
-    if (e_->options().verbose && ev.added_experts >= 8) {
-      log::info("flyx: ski-rental mid-decode check skipped at tok=%d (round=%d, +%d/-%d experts, "
-                "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r)",
-                emitted_, total_rounds, ev.added_experts, ev.evicted_experts, 100.0 * ev.cur_hit_rate,
-                100.0 * ev.new_hit_rate, ev.saving_per_round_ms, ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap);
-    }
-    return;
+  if (ev.worth_swapping) {
+    unified_replan_due_ = true;
+    pending_rebalance_transfer_ms_ = ev.transfer_ms;
+  } else {
+    previous_routes_.validated_ms = ev.validated_ms;
   }
-
-  unified_replan_due_ = true;
-  pending_rebalance_transfer_ms_ = ev.transfer_ms;
-  if (e_->options().verbose) {
-    log::info("flyx: ski-rental mid-decode rebalance triggered at tok=%d (round=%d, +%d/-%d experts, %.1f MiB, "
-              "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r)",
-              emitted_, total_rounds, ev.added_experts, ev.evicted_experts,
-              double(ev.added_bytes) / double(1ull << 20), 100.0 * ev.cur_hit_rate, 100.0 * ev.new_hit_rate,
-              ev.saving_per_round_ms, ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap);
+  if (e_->options().verbose && ev.added_experts >= 8) {
+    log::info("flyx: ski-rental mid-decode %s at tok=%d (round=%d, +%d/-%d experts, %.1f MiB, "
+              "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r, validated=%.1f ms)",
+              ev.worth_swapping ? "rebalance triggered" : "check skipped", emitted_, total_rounds,
+              ev.added_experts, ev.evicted_experts, double(ev.added_bytes) / double(1ull << 20),
+              100.0 * ev.cur_hit_rate, 100.0 * ev.new_hit_rate, ev.saving_per_round_ms,
+              ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap, ev.validated_ms);
   }
 }
 

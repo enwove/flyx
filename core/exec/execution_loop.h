@@ -38,6 +38,7 @@ struct DecodeRoutes {
   plan::RouterHits hits;
   int rounds = 0;
   uint64_t generation_epoch = 0, layout_epoch = 0;
+  double validated_ms = 0.0;  // savings through this cutoff, discarded with its counters
 
   plan::RouterHits since(const DecodeRoutes& prefix) const;
 };

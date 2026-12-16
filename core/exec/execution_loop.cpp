@@ -267,6 +267,10 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
     out.error = out.allocated.error;
     return out;
   }
+  // The first swap also needs a solve. Until a swap has run, use the last decode solve
+  // without charging it for the unrelated prefill-to-decode migration.
+  if (work.is_decode_round && !out.allocated.already_active && observed_swaps_ == 0)
+    publish_overhead_ms_ = out.plan_ms;
   if (out.plan.cache_hit && out.allocated.already_active) {
     ++steady_fast_path_hits_;
   }
@@ -355,7 +359,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, held_out, *ctx_.speeds,
                                              state.fixed_host_pageable_keys, active_ctx,
                                              ctx_.estimate_step_work, current.rounds - prefix.rounds,
-                                             remaining_rounds_cap, publish_overhead_ms_);
+                                             remaining_rounds_cap, publish_overhead_ms_, prefix.validated_ms);
 }
 
 bool UnifiedExecutionLoop::sample_decode_round(double round_ms) {

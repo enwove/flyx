@@ -3467,7 +3467,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
     const RouterHits& held_out, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double publish_overhead_ms) {
+    double publish_overhead_ms, double previous_savings_ms) {
   RebalanceEval ev;
   if (!cand_plan.ok || !cand_plan.manifest || cur_layers.empty() || cand_plan.layers.empty()) return ev;
   const auto& manifest = *cand_plan.manifest;
@@ -3616,11 +3616,12 @@ RebalanceEval evaluate_mid_decode_rebalance(
   ev.transfer_ms = speeds.price_transition_ms(tr);
   ev.swap_cost_ms = ev.transfer_ms + std::max(0.0, publish_overhead_ms) + graph_recapture_ms;
 
-  // Charge rent only for rounds after the proposal's sample cutoff. The remaining token
-  // budget is an upper bound on how long a swap has to pay off, not an output-length prediction.
+  // Accumulate only on disjoint validation windows. Reversals pay down earlier savings.
+  // The remaining token budget can rule out a move but cannot predict the output length.
   const bool enough_swaps = (ev.added_experts >= 8);
   const bool enough_saving = (ev.saving_per_round_ms > 0.05);
-  const bool rent_paid = (std::max(0.0, elapsed_rounds) * ev.saving_per_round_ms >= ev.swap_cost_ms);
+  ev.validated_ms = std::max(0.0, previous_savings_ms + std::max(0.0, elapsed_rounds) * ev.saving_per_round_ms);
+  const bool rent_paid = ev.validated_ms >= ev.swap_cost_ms;
   const bool remaining_ok =
       (remaining_rounds_cap <= 0.0) || (remaining_rounds_cap * ev.saving_per_round_ms >= 1.5 * ev.swap_cost_ms);
   ev.worth_swapping = enough_swaps && enough_saving && rent_paid && remaining_ok;

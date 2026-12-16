@@ -288,6 +288,7 @@ struct RebalanceEval {
   uint64_t evicted_bytes = 0;
   double transfer_ms = 0.0;         // modeled transfers and mappings for this particular exchange
   double swap_cost_ms = 0.0;        // full cost including plan, bind and graph recapture
+  double validated_ms = 0.0;        // cumulative savings on disjoint observations since the last swap
   double saving_per_round_ms = 0.0; // estimated cold-expert ms saved per round on held-out routes
   double cur_hit_rate = 0.0;
   double new_hit_rate = 0.0;
@@ -299,7 +300,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
     const RouterHits& held_out, const HardwareSpeeds& speeds, const std::unordered_set<uint64_t>& pageable_keys,
     int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double publish_overhead_ms = 0.0);
+    double publish_overhead_ms = 0.0, double previous_savings_ms = 0.0);
 
 uint64_t resident_key_hash(const std::unordered_set<uint64_t>& keys);
 

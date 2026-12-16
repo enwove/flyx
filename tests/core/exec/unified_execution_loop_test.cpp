@@ -2731,16 +2731,40 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   ctx.snapshot_state = [&](const WorkBatch&) { return req_cur.state; };
   UnifiedExecutionLoop loop;
   loop.bind(ctx, {});
-  CHECK(loop.prepare_decode_launch(req_cur.work).ok);
+  const auto home = loop.prepare_step(req_cur.work);
+  CHECK(home.ok);
   CHECK(loop.prepare_decode_launch(req_cur.work).already_active);
   builds = 0;
   CHECK(!loop.evaluate_mid_decode_rebalance(req_cur.work, {}, prefix, 200.0).worth_swapping);
   CHECK(builds == 0);
   const auto swap = loop.evaluate_mid_decode_rebalance(req_cur.work, prefix, now, 200.0);
   CHECK(builds == 1);  // A single candidate solve, no second manifest for pricing.
-  CHECK(swap.saving_per_round_ms == ev_go.saving_per_round_ms && swap.swap_cost_ms == ev_go.swap_cost_ms);
+  CHECK(swap.saving_per_round_ms == ev_go.saving_per_round_ms);
+  CHECK(std::abs(swap.swap_cost_ms - ev_go.swap_cost_ms - home.plan_ms) < 1e-9);
   CHECK(swap.added_experts == 8 && swap.evicted_experts == 8);
   CHECK(swap.worth_swapping);
+
+  // Short intervals can pay for a persistent change together. Quotes do not consume the sample.
+  auto first = now;
+  first.rounds = prefix.rounds + 1;
+  const auto one = loop.evaluate_mid_decode_rebalance(req_cur.work, prefix, first, 200.0);
+  CHECK(!one.worth_swapping && one.validated_ms == one.saving_per_round_ms);
+  CHECK(loop.evaluate_mid_decode_rebalance(req_cur.work, prefix, first, 200.0).validated_ms == one.validated_ms);
+  first.validated_ms = swap.swap_cost_ms - one.saving_per_round_ms / 2;
+  auto next = first;
+  ++next.rounds;
+  for (size_t e = 8; e < 16; ++e) next.hits[0][e] += 70;
+  const auto kept = loop.evaluate_mid_decode_rebalance(req_cur.work, first, next, 200.0);
+  CHECK(kept.worth_swapping && kept.validated_ms == first.validated_ms + kept.saving_per_round_ms);
+  first.validated_ms = 0;
+  CHECK(!loop.evaluate_mid_decode_rebalance(req_cur.work, first, next, 200.0).worth_swapping);
+  first.validated_ms = one.validated_ms;
+  ++next.layout_epoch;
+  CHECK(loop.evaluate_mid_decode_rebalance(req_cur.work, first, next, 200.0).validated_ms == 0.0);
+  next = first;
+  next.rounds += 100;
+  for (size_t e = 0; e < 8; ++e) next.hits[0][e] += 70;
+  CHECK(loop.evaluate_mid_decode_rebalance(req_cur.work, first, next, 200.0).validated_ms == 0.0);
 
   // Identical ranking, but the burst ended before it could repay the move.
   auto check = [&](const RouterHits& tail) {
@@ -2774,12 +2798,12 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   sample.allocated.already_active = false;
   loop.observe_rebalance(swap.transfer_ms, sample);
   const auto measured = quote();
-  CHECK(std::abs(measured.swap_cost_ms - swap.swap_cost_ms - expensive) < 1e-9 && !measured.worth_swapping);
+  CHECK(std::abs(measured.swap_cost_ms - ev_go.swap_cost_ms - expensive) < 1e-9 && !measured.worth_swapping);
   sample.plan_ms = sample.allocate_ms = 2.0;
   loop.observe_rebalance(4.0, sample);
-  CHECK(std::abs(quote().swap_cost_ms - swap.swap_cost_ms - expensive / 2) < 1e-9);
+  CHECK(std::abs(quote().swap_cost_ms - ev_go.swap_cost_ms - expensive / 2) < 1e-9);
   loop.bind(ctx, {});
-  CHECK(quote().swap_cost_ms == swap.swap_cost_ms);
+  CHECK(quote().swap_cost_ms == ev_go.swap_cost_ms);
   CHECK(backend.set_plan_calls == 1);
 }
 
