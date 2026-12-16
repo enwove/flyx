@@ -2,6 +2,7 @@
 #include "core/document/document.h"
 
 #include <algorithm>
+#include <array>
 #include <condition_variable>
 #include <list>
 #include <mutex>
@@ -402,24 +403,41 @@ bool parse_data_uri(std::string_view uri, std::vector<uint8_t>* bytes, std::stri
   if (media_type->empty()) *media_type = "text/plain";
   if (base64) return decode_base64(payload, bytes, err);
   bytes->clear();
-  for (size_t i = 0; i < payload.size(); ++i) {
-    if (payload[i] == '%' && i + 2 < payload.size()) {
-      auto hex = [](char c) {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-        return -1;
-      };
-      const int hi = hex(payload[i + 1]), lo = hex(payload[i + 2]);
+  const size_t n = payload.size();
+  const auto* src = reinterpret_cast<const uint8_t*>(payload.data());
+  if (payload.find('%') == std::string_view::npos) {
+    if (n > kMaxBytes) return *err = "larger than 64 MiB", false;
+    bytes->assign(src, src + n);
+    return true;
+  }
+  static constexpr auto kHexLut = [] {
+    std::array<int8_t, 256> t{};
+    t.fill(-1);
+    for (int c = '0'; c <= '9'; ++c) t[size_t(c)] = int8_t(c - '0');
+    for (int c = 'a'; c <= 'f'; ++c) t[size_t(c)] = int8_t(c - 'a' + 10);
+    for (int c = 'A'; c <= 'F'; ++c) t[size_t(c)] = int8_t(c - 'A' + 10);
+    return t;
+  }();
+  const size_t cap = std::min(n, kMaxBytes);
+  bytes->resize(cap);
+  uint8_t* dst = bytes->data();
+  size_t out_n = 0;
+  for (size_t i = 0; i < n;) {
+    const uint8_t c = src[i];
+    if (c == '%' && i + 2 < n) {
+      const int hi = kHexLut[src[i + 1]], lo = kHexLut[src[i + 2]];
       if (hi >= 0 && lo >= 0) {
-        bytes->push_back(uint8_t(hi * 16 + lo));
-        i += 2;
+        if (out_n >= kMaxBytes) return *err = "larger than 64 MiB", false;
+        dst[out_n++] = uint8_t((hi << 4) | lo);
+        i += 3;
         continue;
       }
     }
-    bytes->push_back(uint8_t(payload[i]));
-    if (bytes->size() > kMaxBytes) return *err = "larger than 64 MiB", false;
+    if (out_n >= kMaxBytes) return *err = "larger than 64 MiB", false;
+    dst[out_n++] = c;
+    ++i;
   }
+  bytes->resize(out_n);
   return true;
 }
 

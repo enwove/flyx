@@ -2,8 +2,15 @@
 // Office Open XML (ECMA-376): the text of Word documents (paragraphs, tables), PowerPoint presentations (the slides in
 // the presentation's order) and Excel workbooks (each sheet's rows, shared strings resolved).
 #include <algorithm>
+#include <bit>
 #include <cstdlib>
 #include <map>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLYX_OOXML_SSE2 1
+#else
+#define FLYX_OOXML_SSE2 0
+#endif
 
 #include "core/document/formats.h"
 #include "core/document/text.h"
@@ -92,21 +99,82 @@ std::string main_part(const Zip& zip, const char* usual, Budget* b) {
   return usual;
 }
 
+inline bool is_blank_char(char c) noexcept { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+#if FLYX_OOXML_SSE2
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+void squeeze_into_wide(const char* p, size_t n, std::string* out) {
+  size_t i = 0;
+  while (i < n && is_blank_char(p[i])) ++i;
+  if (i == n) return;
+  size_t end = n;
+  while (end > i && is_blank_char(p[end - 1])) --end;
+  const __m128i v_sp = _mm_set1_epi8(' ');
+  const __m128i v_tab = _mm_set1_epi8('\t');
+  const __m128i v_nl = _mm_set1_epi8('\n');
+  const __m128i v_cr = _mm_set1_epi8('\r');
+  auto next_blank = [&](size_t pos) noexcept -> size_t {
+    while (pos + 16 <= end) {
+      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + pos));
+      const __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_sp), _mm_cmpeq_epi8(v, v_tab)),
+                                     _mm_or_si128(_mm_cmpeq_epi8(v, v_nl), _mm_cmpeq_epi8(v, v_cr)));
+      const int mask = _mm_movemask_epi8(m);
+      if (mask != 0) return pos + size_t(std::countr_zero(unsigned(mask)));
+      pos += 16;
+    }
+    while (pos < end && !is_blank_char(p[pos])) ++pos;
+    return pos;
+  };
+  size_t pos = i;
+  while (pos < end) {
+    pos = next_blank(pos);
+    if (pos >= end) {
+      out->assign(p + i, end - i);
+      return;
+    }
+    if (p[pos] == ' ' && !is_blank_char(p[pos + 1])) {
+      ++pos;
+      continue;
+    }
+    break;
+  }
+  out->reserve(end - i);
+  out->append(p + i, pos - i);
+  i = pos;
+  while (i < end) {
+    while (i < end && is_blank_char(p[i])) ++i;
+    const size_t start = i;
+    i = next_blank(i);
+    out->push_back(' ');
+    out->append(p + start, i - start);
+  }
+}
+#endif
+
 void squeeze_into(std::string_view s, std::string* out) {
   out->clear();
   const char* p = s.data();
   const size_t n = s.size();
-  auto is_blank = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };
+#if FLYX_OOXML_SSE2
+  if (n >= 32) {
+    squeeze_into_wide(p, n, out);
+    return;
+  }
+#endif
   size_t i = 0;
-  while (i < n && is_blank(p[i])) ++i;
+  while (i < n && is_blank_char(p[i])) ++i;
   if (i == n) return;
   out->reserve(n - i);
   while (i < n) {
     const size_t start = i;
-    while (i < n && !is_blank(p[i])) ++i;
+    while (i < n && !is_blank_char(p[i])) ++i;
     if (!out->empty()) out->push_back(' ');
     out->append(p + start, i - start);
-    while (i < n && is_blank(p[i])) ++i;
+    while (i < n && is_blank_char(p[i])) ++i;
   }
 }
 

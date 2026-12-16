@@ -4,6 +4,8 @@
 // Extensions understood (as in vLLM): top_k; chat_template_kwargs.enable_thinking
 // (or enable_thinking at the top level); the reply's thinking comes back as
 // message.reasoning_content (delta.reasoning_content when streaming).
+#include <charconv>
+
 #include "apps/flyx-server/server.h"
 #include "core/render/chat_json.h"
 
@@ -212,12 +214,25 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
                   delta_base += ",\"choices\":[{\"index\":0,\"delta\":{";
                   const std::string content_prefix = delta_base + "\"content\":";
                   const std::string reasoning_prefix = delta_base + "\"reasoning_content\":";
+                  const std::string call_delta_prefix = delta_base + "\"tool_calls\":[{\"index\":";
                   constexpr std::string_view kDeltaSuffix = "},\"finish_reason\":null}]}\n\n";
                   std::string frame;
-                  frame.reserve(reasoning_prefix.size() + 128);
+                  frame.reserve(call_delta_prefix.size() + 128);
                   auto text_chunk = [&](const std::string& prefix, std::string_view text) {
                     frame.assign(prefix);
                     append_json_string(&frame, text);
+                    frame.append(kDeltaSuffix);
+                    return sink.write(frame.data(), frame.size());
+                  };
+                  auto tool_delta_chunk = [&](int index, std::string_view args_delta) {
+                    char num[16];
+                    const auto [ptr, ec] = std::to_chars(num, num + sizeof(num), index);
+                    frame.assign(call_delta_prefix);
+                    if (ec == std::errc{}) frame.append(num, size_t(ptr - num));
+                    else frame.append(std::to_string(index));
+                    frame.append(",\"function\":{\"arguments\":");
+                    append_json_string(&frame, args_delta);
+                    frame.append("}}]");
                     frame.append(kDeltaSuffix);
                     return sink.write(frame.data(), frame.size());
                   };
@@ -238,9 +253,7 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
                                                                 {"function", {{"name", ev.call.name}, {"arguments", ""}}}}})}},
                                  nullptr);
                     } else if (ev.kind == JobEvent::kToolCallDelta) {
-                      if (!ev.text.empty())
-                        ok = chunk({{"tool_calls", ojson::array({{{"index", calls}, {"function", {{"arguments", ev.text}}}}})}},
-                                   nullptr);
+                      if (!ev.text.empty()) ok = tool_delta_chunk(calls, ev.text);
                     } else if (ev.kind == JobEvent::kToolCall) {
                       if (call_open) {
                         call_open = false;
