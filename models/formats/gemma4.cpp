@@ -194,14 +194,10 @@ class Gemma4Parser final : public interfaces::OutputParser {
       args = parse_gemma4_value(body.substr(brace));
     }
     if (!name.empty() && args.is_object()) {
-      interfaces::ToolCall start;
-      start.name = name;
-      ev->push_back({OutputEvent::kToolCallStart, {}, std::move(start)});
-      ev->push_back({OutputEvent::kToolCallDelta, dump_safe(args), {}});
       interfaces::ToolCall tc;
-      tc.name = name;
-      tc.arguments = args;
-      ev->push_back({OutputEvent::kToolCall, {}, std::move(tc)});
+      tc.name = std::move(name);
+      tc.arguments = std::move(args);
+      emit_tool_call(ev, std::move(tc));
       ++n_calls_;
     } else {  // not a call: its text as written
       mode_ = kText;

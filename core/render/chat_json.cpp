@@ -679,12 +679,12 @@ bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, Rep
   return call_or_json(*out, "any", "output_config.format", err);
 }
 
+namespace {
+
 bool is_billing_line(std::string_view line) {
   static constexpr std::string_view kPrefix = "x-anthropic-billing-header:";
   return line.starts_with(kPrefix);
 }
-
-namespace {
 
 // The text without a leading billing line (a block of its own, or the first line of one).
 std::string_view without_billing_line(std::string_view text, bool* dropped) {

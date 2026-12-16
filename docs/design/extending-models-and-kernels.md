@@ -37,9 +37,9 @@ Use `models::common::ModelTreeBuilder` ([models/common/model_tree_builder.h](../
 
 ### Step 2: Emit the `ResourceManifest`
 
-Call `models::common::generate_tree_manifest(tree, request, options, placement, hooks)`:
+Call `models::common::generate_tree_manifest(tree, request, options, hooks)`:
 
-- **Standard decoder models (dense or MoE with linear residual chains)**: pass `hooks = nullptr`. `generate_tree_manifest` handles tree unfolding, object provenance, expert grouping, K/V + FP8 scale + `kv_draft` span slicing, `TreePlacementSpec` inheritance, `host_compute` CPU/GPU step splitting, and both Mode A (`layer_visit`) and Mode B (`leaf`) step emission automatically.
+- **Standard decoder models (dense or MoE with linear residual chains)**: pass `hooks = nullptr`. `generate_tree_manifest` handles tree unfolding, expert grouping, K/V + FP8 scale + `kv_draft` span slicing, and layer-visit step emission automatically.
 - **Architectures with custom cross-layer edges** (such as Inkling-2's AttnRes residual bank, looped core passes, or pending post-convolution carry): supply a small `models::common::ManifestHooks` struct. See [models/inkling2/model_tree.cpp](../../models/inkling2/model_tree.cpp) for the complete reference implementation.
 - **CUDA round graphs are not objects**: the session's quote (`flyx_seq_size.unpaged_device`'s graph room) pays them, so `generate_tree_manifest` states no `graph` object for a round and a model's own manifest must not add one (it would be charged twice).
 - **Session state the backend keeps at a fixed address** (state allocated with the session, outside the paged slots: Qwen4's GDN, indexer and PLE states, a hosted QSA cache's K and V): name it with `ResourceManifest::add_fixed_object` (`ResourceObject::fixed`, its description `state`, its floor in `bytes`), never with `add_object`. Fixed objects keep the usual keys (`scoped_object_key`) but stay out of `objects`, so no walk, plan, budget or VMM mapping takes them: the session's own quote (`flyx_seq_size.unpaged_device` and `host`) is their one payer. `interfaces::fixed_objects_refusal` checks the list, and `fixed_objects_quote_refusal` holds the floor to the quote the geometry carries (`SessionKvGeometry::own_device_bytes` / `own_host_bytes`). See [models/qwen4exp/model_tree.cpp](../../models/qwen4exp/model_tree.cpp).

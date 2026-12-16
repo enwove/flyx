@@ -20,6 +20,7 @@
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/op_sizing.h"
 #include "models/common/decoder_tree.h"
+#include "models/common/expert_prior.h"
 #include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
@@ -39,30 +40,8 @@ struct DefaultRow {
 };
 #include "models/inkling2/default_expert_scores.inc"
 
-constexpr uint64_t kFingerprintSeed = 14695981039346656037ull;
-
-// FNV-1a over 8-byte words, the tail's bytes zero-padded (matches bench/expert_profiles/generate.py).
-uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes) {
-  const auto* p = static_cast<const unsigned char*>(data);
-  for (size_t i = 0; i < bytes; i += 8) {
-    uint64_t word = 0;
-    std::memcpy(&word, p + i, std::min<size_t>(8, bytes - i));
-    h = (h ^ word) * 1099511628211ull;
-  }
-  return h;
-}
-
-uint64_t fingerprint_tensor_whole(uint64_t h, const flyx_tensor_view* v) {
-  if (!v) return h;
-  const int64_t meta[6] = {v->dtype, v->ndim, v->shape[0], v->shape[1], v->shape[2], int64_t(v->nbytes)};
-  h = fingerprint_bytes(h, meta, sizeof(meta));
-  if (!v->data) return h;
-  return fingerprint_bytes(h, v->data, v->nbytes);
-}
-
 const uint16_t* lookup_expert_prior(const flyx_tensor_view* router, const flyx_tensor_view* bias, size_t experts) {
-  const uint64_t fp = fingerprint_tensor_whole(fingerprint_tensor_whole(kFingerprintSeed, router), bias);
-  const auto scores = default_expert_scores(fp, experts);
+  const auto scores = default_expert_scores(common::fingerprint_expert_router(router, bias), experts);
   return scores.empty() ? nullptr : scores.data();
 }
 
@@ -951,9 +930,7 @@ std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::s
 }
 
 std::span<const uint16_t> default_expert_scores(uint64_t router, size_t experts) {
-  for (const auto& row : kDefaultRows)
-    if (router == row.router && experts == std::size(row.scores)) return row.scores;
-  return {};
+  return common::lookup_default_scores(kDefaultRows, router, experts);
 }
 
 }  // namespace flyx::models::inkling2

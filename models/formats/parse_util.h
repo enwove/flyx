@@ -36,4 +36,13 @@ inline void push_text(std::vector<interfaces::OutputEvent>* ev, interfaces::Outp
   else ev->push_back({k, std::string(s), {}});
 }
 
+inline void emit_tool_call(std::vector<interfaces::OutputEvent>* ev, interfaces::ToolCall tc) {
+  interfaces::ToolCall start;
+  start.name = tc.name;
+  ev->push_back({interfaces::OutputEvent::kToolCallStart, {}, std::move(start)});
+  const std::string args = dump_safe(tc.arguments);
+  if (!args.empty()) ev->push_back({interfaces::OutputEvent::kToolCallDelta, args, {}});
+  ev->push_back({interfaces::OutputEvent::kToolCall, {}, std::move(tc)});
+}
+
 }  // namespace flyx::models::formats

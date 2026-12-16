@@ -39,8 +39,6 @@ bool tools_from_openai(const ojson& tools, std::vector<ojson>* out, std::string*
 bool chat_from_anthropic(const ojson& request, std::vector<ChatMessage>* out, std::vector<ojson>* tools,
                          std::string* err, bool keep_billing_header = false, bool* dropped = nullptr,
                          std::vector<ChatCachePoint>* cache_points = nullptr, const document::Options& docs = {});
-// Whether a line is Claude Code's billing line.
-bool is_billing_line(std::string_view line);
 
 // Whether one of the tools ({"type": "function", "function": {...}} or the
 // function itself) is a function named `name`.

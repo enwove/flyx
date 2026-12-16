@@ -34,6 +34,9 @@ struct DecoderTreeSpec {
   // K/V gives other codes for a plain attention's rows, so an OWNER session would decode otherwise than a private one
   // past the switch: the Llama family and gpt-oss keep their own.
   bool paged_copy = true;
+  // Whether manifest() refuses requests without SessionKvGeometry (true for Llama/Gemma4/gpt-oss; Qwen3.5 also
+  // serves unbound requests used by cpu_ref and offline solve-plan tests).
+  bool require_kv_geometry = true;
 };
 
 // Throws std::invalid_argument where mixers and ffns differ in length or name a block of another kind.

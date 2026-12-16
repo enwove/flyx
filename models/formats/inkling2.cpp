@@ -74,12 +74,7 @@ class Inkling2Parser final : public interfaces::OutputParser {
   void emit_tool_json(std::vector<OutputEvent>* ev) {
     interfaces::ToolCall tc;
     if (allow_tools() && parse_inkling2_tool_call(call_buf_, recipient_, &tc)) {
-      interfaces::ToolCall start_tc;
-      start_tc.name = tc.name;
-      ev->push_back({OutputEvent::kToolCallStart, {}, std::move(start_tc)});
-      const std::string args_str = dump_safe(tc.arguments);
-      if (!args_str.empty()) ev->push_back({OutputEvent::kToolCallDelta, args_str, {}});
-      ev->push_back({OutputEvent::kToolCall, {}, std::move(tc)});
+      emit_tool_call(ev, std::move(tc));
       ++n_calls_;
     } else {
       push_text(ev, OutputEvent::kContent, call_buf_);

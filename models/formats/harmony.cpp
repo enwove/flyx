@@ -119,14 +119,10 @@ class HarmonyParser final : public interfaces::OutputParser {
   void end_call(std::vector<OutputEvent>* ev) {
     const ojson args = interfaces::parse_json(call_);
     if (args.is_object()) {
-      interfaces::ToolCall start;
-      start.name = tool_;
-      ev->push_back({OutputEvent::kToolCallStart, {}, std::move(start)});
-      ev->push_back({OutputEvent::kToolCallDelta, dump_safe(args), {}});
       interfaces::ToolCall tc;
       tc.name = tool_;
-      tc.arguments = args;
-      ev->push_back({OutputEvent::kToolCall, {}, std::move(tc)});
+      tc.arguments = std::move(args);
+      emit_tool_call(ev, std::move(tc));
       ++n_calls_;
     } else {
       push_text(ev, OutputEvent::kContent, call_);

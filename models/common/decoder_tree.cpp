@@ -427,7 +427,7 @@ const ModuleNode* DecoderTree::tree(const flyx_model_desc& d, const DecoderTreeS
 GeneratedManifest DecoderTree::manifest(const flyx_model_desc& d, const DecoderTreeSpec& spec,
                                         const ManifestRequest& request, const ManifestGenOptions& opts) const {
   // The load's unbound weight view (target_weights_only) states no K/V: it is taken before any session.
-  if (!request.kv_geometry && !opts.target_weights_only) {
+  if (spec.require_kv_geometry && !request.kv_geometry && !opts.target_weights_only) {
     GeneratedManifest refused;
     refused.manifest.refusal =
         "no session K/V geometry (ManifestRequest::kv_geometry): each cache's slots are the bound session's";

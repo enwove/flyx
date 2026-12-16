@@ -17,11 +17,9 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
-#include <mutex>
 #include <stdexcept>
 
 #include "models/common/decoder_tree.h"
-#include "models/common/model_tree_builder.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/vision/qwen3vl.h"
@@ -197,14 +195,16 @@ class Qwen35 final : public Model {
   std::vector<flyx_node> prefill_program() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   interfaces::ModelPassLayers pass_layers() const override;
-  const interfaces::ModuleNode* model_tree() const override;
+  const interfaces::ModuleNode* model_tree() const override { return tree_.tree(desc(), tree_spec()); }
   interfaces::GeneratedManifest generate_tree_manifest(const interfaces::ManifestRequest& request,
-                                                       const interfaces::ManifestGenOptions& opts = {}) const override;
-  interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
+                                                       const interfaces::ManifestGenOptions& opts = {}) const override {
+    return tree_.manifest(desc(), tree_spec(), request, opts);
+  }
+  interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override {
+    return generate_tree_manifest(request).manifest;
+  }
 
  private:
-  interfaces::ModuleNode build_model_tree(bool force_q8) const;
-  void ensure_model_tree() const;
   int attention(const std::string& p, const Config& c, bool draft);
   int gdn(const std::string& p, const Config& c);
   int mlp(const std::string& p, const Config& c);
@@ -223,10 +223,10 @@ class Qwen35 final : public Model {
   int embed_ = -1, head_ = -1;
   std::vector<int> mixer_, mlp_;
   drafters::DrafterRegistry drafters_reg_;
-  mutable std::once_flag tree_once_;
-  mutable interfaces::ModuleNode cached_tree_;
-  mutable std::once_flag tree_q8_once_;
-  mutable interfaces::ModuleNode cached_tree_q8_;
+  common::DecoderTree tree_;
+  common::DecoderTreeSpec tree_spec() const {
+    return {.name = "qwen35", .mixers = mixer_, .ffns = mlp_, .pass = pass_layers(), .require_kv_geometry = false};
+  }
 };
 
 // "<p>attn.*" (p = "target.L3." or "mtp.L0."): q carries the output gate.
@@ -438,36 +438,6 @@ interfaces::ModelPassLayers Qwen35::pass_layers() const {
   const auto& embed = d.blocks[embed_].embed;
   const auto& head = d.blocks[head_].head;
   return {embed_, head_, d.weights[embed.table].t->nbytes, d.weights[head.w].t->nbytes, head.w == embed.table};
-}
-
-interfaces::ModuleNode Qwen35::build_model_tree(bool force_q8) const {
-  return common::build_decoder_tree(
-      desc(), {.name = "qwen35", .mixers = mixer_, .ffns = mlp_, .pass = pass_layers(), .force_q8 = force_q8});
-}
-
-void Qwen35::ensure_model_tree() const {
-  std::call_once(tree_once_, [this] { cached_tree_ = build_model_tree(/*force_q8=*/false); });
-}
-
-const interfaces::ModuleNode* Qwen35::model_tree() const {
-  ensure_model_tree();
-  return &cached_tree_;
-}
-
-interfaces::GeneratedManifest Qwen35::generate_tree_manifest(const interfaces::ManifestRequest& request,
-                                                             const interfaces::ManifestGenOptions& opts) const {
-  interfaces::ManifestGenOptions o = opts;
-  o.drafter_context_before_head = true;
-  if (o.force_q8_workspace) {
-    std::call_once(tree_q8_once_, [this] { cached_tree_q8_ = build_model_tree(/*force_q8=*/true); });
-    return common::generate_tree_manifest(cached_tree_q8_, request, o, /*hooks=*/nullptr);
-  }
-  ensure_model_tree();
-  return common::generate_tree_manifest(cached_tree_, request, o, /*hooks=*/nullptr);
-}
-
-interfaces::ResourceManifest Qwen35::resource_manifest(const interfaces::ManifestRequest& request) const {
-  return generate_tree_manifest(request).manifest;
 }
 
 }  // namespace

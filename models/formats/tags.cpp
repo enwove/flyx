@@ -22,8 +22,7 @@ void TaggedParser::emit(std::vector<OutputEvent>* ev, OutputEvent::Kind k, const
   if (e > 0) {
     std::string out = nl_ + s.substr(0, e);
     nl_.clear();
-    if (!ev->empty() && ev->back().kind == k) ev->back().text += out;
-    else ev->push_back({k, out, {}});
+    push_text(ev, k, out);
   }
   nl_ += s.substr(e);
 }
