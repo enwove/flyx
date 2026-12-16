@@ -1,12 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/resources/cpu_budget.h"
+#include "core/os/cgroup_memory.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
-#include <set>
-#include <sstream>
+#include <iterator>
+#include <string_view>
 #include <thread>
 
 #if defined(_WIN32)
@@ -26,9 +27,7 @@ namespace flyx::resources {
 namespace {
 [[maybe_unused]] std::string read_text(const std::string& path) {
   std::ifstream in(path);
-  std::stringstream s;
-  s << in.rdbuf();
-  return s.str();
+  return in ? std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()) : std::string();
 }
 }  // namespace
 
@@ -39,33 +38,11 @@ double cgroup_quota(const std::string& cpu_max) {
 }
 
 std::string cgroup_path(const std::string& proc_self_cgroup, const std::string& controller) {
-  std::istringstream lines(proc_self_cgroup);
-  for (std::string line; std::getline(lines, line);) {
-    const size_t a = line.find(':'), b = a == std::string::npos ? a : line.find(':', a + 1);
-    if (b == std::string::npos) continue;
-    const std::string controllers = line.substr(a + 1, b - a - 1), path = line.substr(b + 1);
-    if (controller.empty()) {
-      if (controllers.empty() && line.compare(0, a, "0") == 0) return path;
-      continue;
-    }
-    std::istringstream names(controllers);
-    for (std::string name; std::getline(names, name, ',');)
-      if (name == controller) return path;
-  }
-  return "";
+  return os::cgroup_path(proc_self_cgroup, controller);
 }
 
 std::vector<std::string> cgroup_dirs(const std::string& mount, const std::string& path) {
-  std::vector<std::string> dirs;
-  std::string p = path;
-  while (!p.empty() && p.back() == '/') p.pop_back();
-  for (;;) {
-    dirs.push_back(mount + p);
-    if (p.empty()) break;
-    const size_t slash = p.rfind('/');
-    p = slash == std::string::npos ? std::string() : p.substr(0, slash);
-  }
-  return dirs;
+  return os::cgroup_dirs(mount, path);
 }
 
 double tightest_quota(const std::vector<double>& quotas) {
@@ -108,12 +85,19 @@ std::string cpu_brand() {
   brand.assign(reinterpret_cast<const char*>(regs), sizeof(regs));
   brand.resize(brand.find('\0') == std::string::npos ? brand.size() : brand.find('\0'));
 #elif defined(__linux__)
-  std::istringstream lines(read_text("/proc/cpuinfo"));
-  for (std::string line; std::getline(lines, line);)
-    if (line.rfind("model name", 0) == 0 || line.rfind("CPU part", 0) == 0) {
-      brand = line.substr(line.find(':') == std::string::npos ? 0 : line.find(':') + 1);
+  const std::string cpuinfo = read_text("/proc/cpuinfo");
+  for (size_t pos = 0; pos < cpuinfo.size();) {
+    const size_t nl = cpuinfo.find('\n', pos);
+    const std::string_view line =
+        nl == std::string::npos ? std::string_view(cpuinfo).substr(pos) : std::string_view(cpuinfo).substr(pos, nl - pos);
+    if (line.starts_with("model name") || line.starts_with("CPU part")) {
+      const size_t colon = line.find(':');
+      brand = std::string(colon == std::string_view::npos ? line : line.substr(colon + 1));
       break;
     }
+    if (nl == std::string::npos) break;
+    pos = nl + 1;
+  }
 #endif
   while (!brand.empty() && brand.back() == ' ') brand.pop_back();
   const size_t first = brand.find_first_not_of(' ');

@@ -39,7 +39,6 @@
 #include <filesystem>
 #include <fstream>
 #include <limits.h>
-#include <sstream>
 #include <unistd.h>
 #endif
 
@@ -1047,9 +1046,8 @@ bool proc_same_uid(int pid) {
   const uid_t me = geteuid();
   while (std::getline(f, line)) {
     if (line.compare(0, 4, "Uid:") == 0) {
-      std::istringstream is(line.substr(4));
       unsigned long real_uid = 0;
-      if (is >> real_uid) return uid_t(real_uid) == me;
+      if (std::sscanf(line.c_str() + 4, "%lu", &real_uid) == 1) return uid_t(real_uid) == me;
     }
   }
   return false;
@@ -1061,10 +1059,9 @@ int proc_ppid(int pid) {
   if (!std::getline(f, line)) return 0;
   const size_t rp = line.rfind(')');
   if (rp == std::string::npos || rp + 2 >= line.size()) return 0;
-  std::istringstream is(line.substr(rp + 2));
   char state = 0;
   int ppid = 0;
-  if (is >> state >> ppid) return ppid;
+  if (std::sscanf(line.c_str() + rp + 2, " %c %d", &state, &ppid) == 2) return ppid;
   return 0;
 }
 

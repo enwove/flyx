@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace flyx::os {
 
@@ -67,6 +69,12 @@ HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo);
 CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
                            const std::function<std::string(const std::string&)>& read,
                            HostKernelMisc host_kernel_misc = {});
+
+// The path of the process's cgroup in a hierarchy: v2's "0::/path" line (controller ""), or v1's line naming
+// `controller` among its comma-separated controllers.  Empty where none says.
+std::string cgroup_path(std::string_view proc_self_cgroup, std::string_view controller, bool* found = nullptr);
+// The cgroup's directory and its parents' up to the mount point, deepest first.
+std::vector<std::string> cgroup_dirs(const std::string& mount, std::string path);
 
 // Parses Linux /proc/zoneinfo and returns sum_zones(max(0, high - low)) * page_size.
 // /proc/meminfo MemAvailable already deducts totalreserve_pages (WMARK_HIGH + lowmem_reserve per zone, while counting

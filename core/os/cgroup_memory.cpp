@@ -2,8 +2,8 @@
 #include "core/os/cgroup_memory.h"
 
 #include <algorithm>
-#include <cstdlib>
-#include <sstream>
+#include <charconv>
+#include <string_view>
 #include <vector>
 
 namespace flyx::os {
@@ -11,57 +11,46 @@ namespace {
 
 uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
 
-// The path of the process's cgroup in a hierarchy: v2's "0::/path" line (controller ""), or v1's line naming
-// `controller` among its comma-separated controllers.  Empty where none says.
-std::string cgroup_path(const std::string& proc_self_cgroup, const std::string& controller, bool* found) {
-  std::istringstream lines(proc_self_cgroup);
-  for (std::string line; std::getline(lines, line);) {
-    const size_t a = line.find(':'), b = a == std::string::npos ? a : line.find(':', a + 1);
-    if (b == std::string::npos) continue;
-    const std::string controllers = line.substr(a + 1, b - a - 1), path = line.substr(b + 1);
-    if (controller.empty()) {
-      if (controllers.empty() && line.compare(0, a, "0") == 0) return *found = true, path;
-      continue;
-    }
-    std::istringstream names(controllers);
-    for (std::string name; std::getline(names, name, ',');)
-      if (name == controller) return *found = true, path;
+template <class Fn>
+void for_each_line(std::string_view text, Fn&& fn) {
+  size_t pos = 0;
+  while (pos < text.size()) {
+    const size_t nl = text.find('\n', pos);
+    const std::string_view line = nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos);
+    if (!fn(line)) return;
+    if (nl == std::string_view::npos) break;
+    pos = nl + 1;
   }
-  return "";
-}
-
-// The cgroup's directory and its parents' up to the mount point, the deepest first.
-std::vector<std::string> cgroup_dirs(const std::string& mount, std::string path) {
-  std::vector<std::string> dirs;
-  while (!path.empty() && path.back() == '/') path.pop_back();
-  for (;;) {
-    dirs.push_back(mount + path);
-    if (path.empty()) break;
-    const size_t slash = path.rfind('/');
-    path = slash == std::string::npos ? std::string() : path.substr(0, slash);
-  }
-  return dirs;
 }
 
 // A whole number at the start of `text` (a cgroup file's value); false for "max", empty text or no digits.
-bool number(const std::string& text, uint64_t* out) {
-  const char* s = text.c_str();
-  while (*s == ' ' || *s == '\n' || *s == '\t') ++s;
-  if (*s < '0' || *s > '9') return false;
-  char* end = nullptr;
-  *out = std::strtoull(s, &end, 10);
-  return end != s;
+bool number(std::string_view text, uint64_t* out) {
+  size_t i = 0;
+  while (i < text.size() && (text[i] == ' ' || text[i] == '\n' || text[i] == '\t')) ++i;
+  if (i >= text.size() || text[i] < '0' || text[i] > '9') return false;
+  uint64_t val = 0;
+  const auto res = std::from_chars(text.data() + i, text.data() + text.size(), val);
+  if (res.ec == std::errc::result_out_of_range) {
+    *out = UINT64_MAX;
+    return true;
+  }
+  if (res.ec != std::errc{}) return false;
+  *out = val;
+  return true;
 }
 
 // A "key value" line of a memory.stat file (0 where absent).
-uint64_t stat_value(const std::string& stat, const std::string& key) {
-  std::istringstream lines(stat);
-  for (std::string line; std::getline(lines, line);)
-    if (line.size() > key.size() && line.compare(0, key.size(), key) == 0 && line[key.size()] == ' ') {
+uint64_t stat_value(std::string_view stat, std::string_view key) {
+  uint64_t result = 0;
+  for_each_line(stat, [&](std::string_view line) {
+    if (line.size() > key.size() && line.starts_with(key) && line[key.size()] == ' ') {
       uint64_t v = 0;
-      return number(line.substr(key.size() + 1), &v) ? v : 0;
+      result = number(line.substr(key.size() + 1), &v) ? v : 0;
+      return false;
     }
-  return 0;
+    return true;
+  });
+  return result;
 }
 
 // v1 reports "no limit" as a page-rounded LONG_MAX; anything past half the address space is none.
@@ -76,20 +65,65 @@ void take(CgroupMemory* m, uint64_t limit, uint64_t used, uint64_t reclaimable) 
 
 }  // namespace
 
+std::string cgroup_path(std::string_view proc_self_cgroup, std::string_view controller, bool* found) {
+  std::string result;
+  for_each_line(proc_self_cgroup, [&](std::string_view line) {
+    const size_t a = line.find(':');
+    const size_t b = a == std::string_view::npos ? a : line.find(':', a + 1);
+    if (b == std::string_view::npos) return true;
+    const std::string_view controllers = line.substr(a + 1, b - a - 1);
+    const std::string_view path = line.substr(b + 1);
+    if (controller.empty()) {
+      if (controllers.empty() && line.substr(0, a) == "0") {
+        if (found) *found = true;
+        result = std::string(path);
+        return false;
+      }
+      return true;
+    }
+    size_t pos = 0;
+    while (pos <= controllers.size()) {
+      const size_t comma = controllers.find(',', pos);
+      const std::string_view name =
+          comma == std::string_view::npos ? controllers.substr(pos) : controllers.substr(pos, comma - pos);
+      if (name == controller) {
+        if (found) *found = true;
+        result = std::string(path);
+        return false;
+      }
+      if (comma == std::string_view::npos) break;
+      pos = comma + 1;
+    }
+    return true;
+  });
+  return result;
+}
+
+std::vector<std::string> cgroup_dirs(const std::string& mount, std::string path) {
+  std::vector<std::string> dirs;
+  while (!path.empty() && path.back() == '/') path.pop_back();
+  for (;;) {
+    dirs.push_back(mount + path);
+    if (path.empty()) break;
+    const size_t slash = path.rfind('/');
+    path = slash == std::string::npos ? std::string() : path.substr(0, slash);
+  }
+  return dirs;
+}
+
 HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo) {
   HostKernelMisc out;
   if (proc_meminfo.empty()) return out;
   uint64_t mem_total = 0, mem_free = 0, buffers = 0, cached = 0, anon_pages = 0;
   uint64_t k_reclaimable = 0, s_reclaimable = 0, s_unreclaim = 0, slab_field = 0;
   uint64_t kernel_stack = 0, page_tables = 0, sec_page_tables = 0, percpu = 0, hugetlb = 0, zswap = 0;
-  std::istringstream lines(proc_meminfo);
-  for (std::string line; std::getline(lines, line);) {
+  for_each_line(proc_meminfo, [&](std::string_view line) {
     const size_t colon = line.find(':');
-    if (colon == std::string::npos) continue;
+    if (colon == std::string_view::npos) return true;
     uint64_t kb = 0;
-    if (!number(line.substr(colon + 1), &kb)) continue;
+    if (!number(line.substr(colon + 1), &kb)) return true;
     const uint64_t bytes = kb > UINT64_MAX / 1024 ? UINT64_MAX : kb * 1024;
-    const std::string key = line.substr(0, colon);
+    const std::string_view key = line.substr(0, colon);
     if (key == "MemTotal") mem_total = bytes;
     else if (key == "MemFree") mem_free = bytes;
     else if (key == "Buffers") buffers = bytes;
@@ -105,7 +139,8 @@ HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo) {
     else if (key == "Percpu") percpu = bytes;
     else if (key == "Hugetlb") hugetlb = bytes;
     else if (key == "Zswap") zswap = bytes;
-  }
+    return true;
+  });
   out.reclaimable = k_reclaimable > s_reclaimable ? k_reclaimable - s_reclaimable : 0;
   if (mem_total == 0) return out;
   const uint64_t slab = slab_field > 0 ? slab_field : sat_add(s_reclaimable, s_unreclaim);
@@ -253,24 +288,23 @@ uint64_t zoneinfo_watermark_headroom(const std::string& proc_zoneinfo, uint64_t 
     have_high = false;
     low = high = 0;
   };
-  std::istringstream lines(proc_zoneinfo);
-  for (std::string line; std::getline(lines, line);) {
-    if (!line.empty() && line.back() == '\r') line.pop_back();
-    if (line.compare(0, 5, "Node ") == 0) {
+  for_each_line(proc_zoneinfo, [&](std::string_view line) {
+    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    if (line.starts_with("Node ")) {
       flush_zone();
-      continue;
+      return true;
     }
     size_t i = 0;
     while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) ++i;
-    if (i >= line.size()) continue;
-    if (line.compare(i, 10, "pages free") == 0) {
+    if (i >= line.size()) return true;
+    if (line.substr(i).starts_with("pages free")) {
       in_watermarks = true;
-      continue;
+      return true;
     }
-    if (!in_watermarks) continue;
+    if (!in_watermarks) return true;
     size_t j = i;
     while (j < line.size() && line[j] != ' ' && line[j] != '\t') ++j;
-    const std::string key = line.substr(i, j - i);
+    const std::string_view key = line.substr(i, j - i);
     // Zone watermarks use bare "low <N>" / "high <N>" before "spanned"/"protection:"/"pagesets";
     // per-CPU pagesets use "high: <N>" with a colon and are intentionally ignored.
     if (key == "low" && j < line.size()) {
@@ -280,7 +314,8 @@ uint64_t zoneinfo_watermark_headroom(const std::string& proc_zoneinfo, uint64_t 
     } else if (key == "spanned" || key == "protection:" || key == "pagesets") {
       in_watermarks = false;
     }
-  }
+    return true;
+  });
   flush_zone();
   if (total_pages > UINT64_MAX / page_size) return UINT64_MAX;
   return total_pages * page_size;
