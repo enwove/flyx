@@ -8,6 +8,7 @@
 // gray, RGB, CMYK or indexed color as a BMP), at most 2048 pixels a side.  A damaged cross-reference is rebuilt by
 // scanning the file for its objects.  Encrypted files are refused.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -38,6 +39,18 @@ struct Obj {
   size_t data = 0, len = 0;       // kStream: its bytes in the file (or in an object stream's data: never)
 
   bool dict() const { return t == kDict || t == kStream; }
+  void reset() {
+    t = kNull;
+    b = false;
+    ref = 0;
+    n = 0;
+    data = 0;
+    len = 0;
+    if (!s.empty()) s.clear();
+    if (!a.empty()) a.clear();
+    if (!keys.empty()) keys.clear();
+    if (!vals.empty()) vals.clear();
+  }
   const Obj* find(std::string_view key) const {
     for (size_t i = 0; i < keys.size(); ++i)
       if (keys[i] == key) return &vals[i];
@@ -46,18 +59,27 @@ struct Obj {
 };
 const Obj kNull;
 
-bool ws(uint8_t c) { return c == 0 || c == 9 || c == 10 || c == 12 || c == 13 || c == 32; }
-bool delim(uint8_t c) {
-  return c == '(' || c == ')' || c == '<' || c == '>' || c == '[' || c == ']' || c == '{' || c == '}' || c == '/' ||
-         c == '%';
+constexpr std::array<uint8_t, 256> make_char_class() {
+  std::array<uint8_t, 256> t{};
+  for (uint8_t c : {uint8_t(0), uint8_t(9), uint8_t(10), uint8_t(12), uint8_t(13), uint8_t(32)}) t[c] = 1;
+  for (uint8_t c : {'(', ')', '<', '>', '[', ']', '{', '}', '/', '%'}) t[c] = 2;
+  return t;
 }
-bool regular(uint8_t c) { return !ws(c) && !delim(c); }
-int hexval(uint8_t c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
+constexpr std::array<int8_t, 256> make_hex_val() {
+  std::array<int8_t, 256> t{};
+  for (auto& v : t) v = -1;
+  for (int c = '0'; c <= '9'; ++c) t[size_t(c)] = int8_t(c - '0');
+  for (int c = 'a'; c <= 'f'; ++c) t[size_t(c)] = int8_t(c - 'a' + 10);
+  for (int c = 'A'; c <= 'F'; ++c) t[size_t(c)] = int8_t(c - 'A' + 10);
+  return t;
 }
+constexpr auto kCharClass = make_char_class();
+constexpr auto kHexVal = make_hex_val();
+
+inline bool ws(uint8_t c) { return kCharClass[c] == 1; }
+inline bool delim(uint8_t c) { return kCharClass[c] == 2; }
+inline bool regular(uint8_t c) { return kCharClass[c] == 0; }
+inline int hexval(uint8_t c) { return kHexVal[c]; }
 
 constexpr int kMaxDepth = 64;
 constexpr size_t kMaxArrayItems = size_t(1) << 16;  // elements of one array kept
@@ -78,7 +100,7 @@ struct Lexer {
   size_t n = 0, i = 0;
   Budget* b = nullptr;
   uint64_t* nodes = nullptr;
-  bool soft = false, exhausted = false;
+  bool soft = false, exhausted = false, allow_refs = true;
 
   bool stopped() const { return exhausted || (b && !b->ok()); }
   void scanned(size_t from) {
@@ -233,6 +255,13 @@ struct Lexer {
   void name(std::string* out) {
     const size_t from = i++;
     while (i < n && regular(p[i])) {
+      size_t run = i;
+      while (run < n && regular(p[run]) && p[run] != '#') ++run;
+      if (run > i) {
+        out->append(reinterpret_cast<const char*>(p) + i, run - i);
+        i = run;
+        if (i >= n || !regular(p[i])) break;
+      }
       if (p[i] == '#' && i + 2 < n && hexval(p[i + 1]) >= 0 && hexval(p[i + 2]) >= 0) {
         out->push_back(char(hexval(p[i + 1]) * 16 + hexval(p[i + 2])));
         i += 3;
@@ -248,7 +277,7 @@ struct Lexer {
     skip();
     if (i >= n || depth > kMaxDepth || stopped() || !spend()) return false;
     const uint8_t c = p[i];
-    *out = Obj{};
+    out->reset();
     if (c == '/') {
       out->t = Obj::kName;
       name(&out->s);
@@ -319,25 +348,27 @@ struct Lexer {
       }
     }
     if (c == '+' || c == '-' || c == '.' || (c >= '0' && c <= '9')) {
-      const size_t start = i;
-      long long num = 0, gen = 0;
-      if (c >= '0' && c <= '9' && integer(&num)) {
-        const size_t after = i;
-        if (integer(&gen)) {
-          skip();
-          if (i < n && p[i] == 'R' && (i + 1 >= n || !regular(p[i + 1]))) {
-            ++i;
-            out->t = Obj::kRef;
-            out->ref = num < (1ll << 31) ? int(num) : 0;
-            return true;
+      if (allow_refs && c >= '0' && c <= '9') {
+        const size_t start = i;
+        long long num = 0, gen = 0;
+        if (integer(&num)) {
+          const size_t after = i;
+          if (integer(&gen)) {
+            skip();
+            if (i < n && p[i] == 'R' && (i + 1 >= n || !regular(p[i + 1]))) {
+              ++i;
+              out->t = Obj::kRef;
+              out->ref = num < (1ll << 31) ? int(num) : 0;
+              return true;
+            }
           }
+          i = after;
+          out->t = Obj::kNum;
+          out->n = double(num);
+          return true;
         }
-        i = after;
-        out->t = Obj::kNum;
-        out->n = double(num);
-        return true;
+        i = start;
       }
-      i = start;
       out->t = Obj::kNum;
       out->n = number();
       return true;
@@ -681,14 +712,15 @@ std::vector<uint16_t> utf16_units(std::string_view s) {
 // allowance of transient objects, and its entries kept nodes of b.
 void parse_cmap(std::string_view data, CMap* m, Budget* b) {
   uint64_t allowance = kMaxTransient;
-  Lexer L{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0, b, &allowance};
+  Lexer L{reinterpret_cast<const uint8_t*>(data.data()), data.size(), 0, b, &allowance, false, false, false};
   std::vector<Obj> ops;
+  ops.reserve(16);
+  Obj v;
   auto take = [&](auto&& each, size_t arity) {
     for (size_t k = 0; k + arity <= ops.size() && b->ok(); k += arity) each(&ops[k]);
   };
   auto mapping = [&] { return m->mappings < kMaxMappings && b->take(&b->nodes, 1, Budget::kNodes) && ++m->mappings; };
   for (;;) {
-    Obj v;
     if (L.value(&v)) {
       if (ops.size() < 3 * 10000) ops.push_back(std::move(v));
       continue;
@@ -1661,12 +1693,13 @@ class PageReader {
   // of transient objects (an operand of more objects than that stops the document).
   void interpret(std::string_view content, const Obj& resources, State st, int depth) {
     uint64_t allowance = kMaxTransient;
-    Lexer L{reinterpret_cast<const uint8_t*>(content.data()), content.size(), 0, b_, &allowance};
+    Lexer L{reinterpret_cast<const uint8_t*>(content.data()), content.size(), 0, b_, &allowance, false, false, false};
     std::vector<Obj> ops;
+    ops.reserve(16);
     std::vector<State> saved;
+    Obj v;
     auto nums = [&](size_t k) { return ops.size() >= k; };
     for (;;) {
-      Obj v;
       if (L.value(&v)) {
         if (ops.size() < 64) ops.push_back(std::move(v));
         continue;

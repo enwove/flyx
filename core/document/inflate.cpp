@@ -282,21 +282,29 @@ Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vect
 }
 
 uint32_t crc32(const uint8_t* p, size_t n) {
-  static const std::array<std::array<uint32_t, 256>, 4> table = [] {
-    std::array<std::array<uint32_t, 256>, 4> t{};
+  static const std::array<std::array<uint32_t, 256>, 8> table = [] {
+    std::array<std::array<uint32_t, 256>, 8> t{};
     for (uint32_t i = 0; i < 256; ++i) {
       uint32_t c = i;
       for (int k = 0; k < 8; ++k) c = (c & 1) ? 0xedb88320u ^ (c >> 1) : c >> 1;
       t[0][i] = c;
     }
     for (uint32_t i = 0; i < 256; ++i) {
-      for (size_t s = 1; s < 4; ++s) t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 0xff];
+      for (size_t s = 1; s < 8; ++s) t[s][i] = (t[s - 1][i] >> 8) ^ t[0][t[s - 1][i] & 0xff];
     }
     return t;
   }();
   uint32_t c = 0xffffffffu;
   size_t i = 0;
   if constexpr (std::endian::native == std::endian::little) {
+    for (; i + 8 <= n; i += 8) {
+      uint32_t lo = 0, hi = 0;
+      std::memcpy(&lo, p + i, 4);
+      std::memcpy(&hi, p + i + 4, 4);
+      c ^= lo;
+      c = table[7][c & 0xff] ^ table[6][(c >> 8) & 0xff] ^ table[5][(c >> 16) & 0xff] ^ table[4][c >> 24] ^
+          table[3][hi & 0xff] ^ table[2][(hi >> 8) & 0xff] ^ table[1][(hi >> 16) & 0xff] ^ table[0][hi >> 24];
+    }
     for (; i + 4 <= n; i += 4) {
       uint32_t w = 0;
       std::memcpy(&w, p + i, 4);

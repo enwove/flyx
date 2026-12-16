@@ -2,8 +2,7 @@
 #include "core/document/pdf_glyphs.h"
 
 #include <algorithm>
-#include <string>
-#include <unordered_map>
+#include <array>
 
 namespace flyx::document::pdf {
 namespace {
@@ -122,10 +121,23 @@ bool scalar(uint32_t cp) { return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && 
 
 // One component of a name ("eacute", "uni00E9", "u1F600", "A").
 bool component(std::string_view name, uint32_t out[4], int* n) {
-  static const std::unordered_map<std::string, uint32_t> names = [] {
-    std::unordered_map<std::string, uint32_t> m;
-    for (const auto& e : kNames) m.emplace(e.name, e.cp);
-    return m;
+  constexpr size_t kMask = 511;
+  auto hash_sv = [](std::string_view s) {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : s) {
+      h ^= c;
+      h *= 16777619u;
+    }
+    return h;
+  };
+  static const auto table = [&] {
+    std::array<Named, kMask + 1> t{};
+    for (const auto& e : kNames) {
+      size_t slot = hash_sv(e.name) & kMask;
+      while (t[slot].name) slot = (slot + 1) & kMask;
+      t[slot] = e;
+    }
+    return t;
   }();
   if (name.size() == 1 && ((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z'))) {
     if (*n >= 4) return false;
@@ -165,10 +177,16 @@ bool component(std::string_view name, uint32_t out[4], int* n) {
       return true;
     }
   }
-  const auto it = names.find(std::string(name));
-  if (it == names.end() || *n >= 4) return false;
-  out[(*n)++] = it->second;
-  return true;
+  size_t slot = hash_sv(name) & kMask;
+  while (table[slot].name) {
+    if (std::string_view(table[slot].name) == name) {
+      if (*n >= 4) return false;
+      out[(*n)++] = table[slot].cp;
+      return true;
+    }
+    slot = (slot + 1) & kMask;
+  }
+  return false;
 }
 
 }  // namespace

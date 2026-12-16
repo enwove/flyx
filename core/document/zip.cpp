@@ -73,12 +73,12 @@ bool Zip::has(std::string_view name) const { return find(name) != nullptr; }
 bool Zip::read(std::string_view name, std::string* out, Budget* b, std::string* err) const {
   const Member* m = find(name);
   if (!m) return *err = "the archive has no " + std::string(name), false;
-  const std::string what = "member " + std::string(name);
-  if (m->flags & 1) return *err = what + " is encrypted", false;
-  if (m->method != 0 && m->method != 8) return *err = what + " uses an unsupported compression method", false;
+  auto what = [&] { return "member " + std::string(name); };
+  if (m->flags & 1) return *err = what() + " is encrypted", false;
+  if (m->method != 0 && m->method != 8) return *err = what() + " uses an unsupported compression method", false;
   auto refuse = [&](const std::string& why) {
     if (b->ok()) b->hit = Budget::kExpand;
-    *err = what + " " + why;
+    *err = what() + " " + why;
     return false;
   };
   if (m->size > kMaxMember) return refuse("expands to more than " + mib(kMaxMember));
@@ -87,23 +87,26 @@ bool Zip::read(std::string_view name, std::string* out, Budget* b, std::string* 
     return refuse("expands " + std::to_string(m->size / std::max<uint64_t>(m->packed, 1)) +
                   " times its compressed size (a zip bomb)");
   if (m->offset > n_ || n_ - m->offset < 30 || u32(data_ + m->offset) != 0x04034b50u)
-    return *err = what + " is damaged (local header)", false;
+    return *err = what() + " is damaged (local header)", false;
   const uint8_t* local = data_ + m->offset;
   const uint64_t header = 30 + uint64_t(u16(local + 26)) + u16(local + 28);
-  if (n_ - m->offset < header || n_ - m->offset - header < m->packed) return *err = what + " is truncated", false;
+  if (n_ - m->offset < header || n_ - m->offset - header < m->packed) return *err = what() + " is truncated", false;
   const uint8_t* packed = local + header;
-  std::vector<uint8_t> bytes;
   if (m->method == 0) {
-    if (m->packed != m->size) return *err = what + " is damaged (stored sizes differ)", false;
-    bytes.assign(packed, packed + m->packed);
-  } else {
-    const Inflated r = inflate(packed, size_t(m->packed), false, size_t(m->size), &bytes, &b->work);
-    if (r == Inflated::kWork) return b->hit = Budget::kWork, *err = what, false;
-    if (r == Inflated::kLimit) return refuse("expands past the size it declares");
-    if (r != Inflated::kOk || bytes.size() != m->size) return *err = what + " is damaged (deflate data)", false;
+    if (m->packed != m->size) return *err = what() + " is damaged (stored sizes differ)", false;
+    if (crc32(packed, size_t(m->packed)) != m->crc) return *err = what() + " is damaged (CRC mismatch)", false;
+    if (!b->take(&b->expand, m->packed, Budget::kExpand)) return *err = what(), false;
+    out->append(reinterpret_cast<const char*>(packed), size_t(m->packed));
+    return true;
   }
-  if (crc32(bytes.data(), bytes.size()) != m->crc) return *err = what + " is damaged (CRC mismatch)", false;
-  if (!b->take(&b->expand, bytes.size(), Budget::kExpand)) return *err = what, false;
+  std::vector<uint8_t> bytes;
+  bytes.reserve(size_t(m->size));
+  const Inflated r = inflate(packed, size_t(m->packed), false, size_t(m->size), &bytes, &b->work);
+  if (r == Inflated::kWork) return b->hit = Budget::kWork, *err = what(), false;
+  if (r == Inflated::kLimit) return refuse("expands past the size it declares");
+  if (r != Inflated::kOk || bytes.size() != m->size) return *err = what() + " is damaged (deflate data)", false;
+  if (crc32(bytes.data(), bytes.size()) != m->crc) return *err = what() + " is damaged (CRC mismatch)", false;
+  if (!b->take(&b->expand, bytes.size(), Budget::kExpand)) return *err = what(), false;
   out->append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
   return true;
 }
