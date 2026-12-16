@@ -30,6 +30,17 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
+// Exact block_sum order for 512-thread (16-warp) blocks in a single barrier.
+__device__ __forceinline__ float block512_sum(float v) {
+  __shared__ float sh[16];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  v = warp_sum(v);
+  if (lane == 0) sh[warp] = v;
+  __syncthreads();
+  const float t = lane < 16 ? sh[lane] : 0.f;
+  return warp_sum(t);
+}
+
 // Sum over the block (blockDim.x a multiple of 32, <= 1024).  Every thread gets the result.
 __device__ inline float block_sum(float v) {
   __shared__ float sh[32];
@@ -652,6 +663,22 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t* r, const void* smem) {
 __device__ __forceinline__ void ldmatrix_x2(uint32_t* r, const void* smem) {
   const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
   asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(s));
+}
+
+__device__ __forceinline__ void ldmatrix_x2_trans(uint32_t* r, const void* smem) {
+  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(s));
+}
+
+__device__ __forceinline__ void mma_fp4(float* c, const uint32_t* a, const uint32_t* b, uint32_t sfa, uint32_t sfb) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+  asm volatile(
+      "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sfa), "h"(uint16_t(0)),
+        "h"(uint16_t(0)), "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
+#endif
 }
 
 // ldmatrix_x4 transposed on the way (the A operand of O^T += V^T P^T from a value tile of keys x dims).

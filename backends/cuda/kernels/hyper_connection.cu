@@ -5,23 +5,12 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/norm.cuh"
 
 namespace flyx::cuda {
 namespace {
 
-constexpr int kHcNormCache = 10;
 constexpr int kMaxGridY = 65535;
-
-// Exact block_sum order for 512-thread (16-warp) blocks (matches rows.cu block512_sum bit-for-bit).
-__device__ __forceinline__ float hc_block512_sum(float v) {
-  __shared__ float sh[16];
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  v = warp_sum(v);
-  if (lane == 0) sh[warp] = v;
-  __syncthreads();
-  const float t = lane < 16 ? sh[lane] : 0.f;
-  return warp_sum(t);
-}
 
 __global__ void k_hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain,
                           int streams, int hidden, float* wide_copy) {
@@ -71,27 +60,27 @@ __global__ void __launch_bounds__(512, 2)
   const float* xr = x + size_t(r) * ldx + size_t(c) * hidden;
   const float* wr = w + size_t(c) * hidden;
   float* yr = y + size_t(r) * ldy + size_t(c) * hidden;
-  float xv[kHcNormCache], wv[kHcNormCache];
+  float xv[kNormCache], wv[kNormCache];
 #pragma unroll
-  for (int u = 0; u < kHcNormCache; ++u) {
+  for (int u = 0; u < kNormCache; ++u) {
     const int i = threadIdx.x + u * 512;
     if (i < hidden) xv[u] = xr[i], wv[u] = wr[i];
   }
   float ss = 0.f;
 #pragma unroll
-  for (int u = 0; u < kHcNormCache; ++u)
+  for (int u = 0; u < kNormCache; ++u)
     if (threadIdx.x + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
-  for (int i = threadIdx.x + kHcNormCache * 512; i < hidden; i += 512) {
+  for (int i = threadIdx.x + kNormCache * 512; i < hidden; i += 512) {
     const float v = xr[i];
     ss = __fmaf_rn(v, v, ss);
   }
-  const float inv = rsqrtf(hc_block512_sum(ss) / hidden + eps);
+  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
 #pragma unroll
-  for (int u = 0; u < kHcNormCache; ++u) {
+  for (int u = 0; u < kNormCache; ++u) {
     const int i = threadIdx.x + u * 512;
     if (i < hidden) yr[i] = __fmul_rn(xv[u] * inv, offset + wv[u]);
   }
-  for (int i = threadIdx.x + kHcNormCache * 512; i < hidden; i += 512) yr[i] = __fmul_rn(xr[i] * inv, offset + wr[i]);
+  for (int i = threadIdx.x + kNormCache * 512; i < hidden; i += 512) yr[i] = __fmul_rn(xr[i] * inv, offset + wr[i]);
 }
 
 template <int Cache>
@@ -135,7 +124,7 @@ __global__ void __launch_bounds__(512, 2)
 #pragma unroll
   for (int u = 0; u < Cache; ++u)
     if (threadIdx.x + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
-  if constexpr (Cache >= kHcNormCache) {
+  if constexpr (Cache >= kNormCache) {
     for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512) {
       float v = wide[base + i];
       if (xr) {
@@ -146,7 +135,7 @@ __global__ void __launch_bounds__(512, 2)
       ss = __fmaf_rn(v, v, ss);
     }
   }
-  const float inv = rsqrtf(hc_block512_sum(ss) / hidden + eps);
+  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
   if (inv_rms_out && threadIdx.x == 0) inv_rms_out[size_t(r) * streams + c] = inv;
   if (o.q8) {
 #pragma unroll
@@ -154,7 +143,7 @@ __global__ void __launch_bounds__(512, 2)
       const int i = threadIdx.x + u * 512;
       if (i < hidden) put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(xv[u] * inv, offset + wv[u]));
     }
-    if constexpr (Cache >= kHcNormCache) {
+    if constexpr (Cache >= kNormCache) {
       for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512)
         put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(wide[base + i] * inv, offset + wr[i]));
     }
@@ -165,7 +154,7 @@ __global__ void __launch_bounds__(512, 2)
     const int i = threadIdx.x + u * 512;
     if (i < hidden) put<true>(o, base + i, base + i, __fmul_rn(xv[u] * inv, offset + wv[u]));
   }
-  if constexpr (Cache >= kHcNormCache) {
+  if constexpr (Cache >= kNormCache) {
     for (int i = threadIdx.x + Cache * 512; i < hidden; i += 512)
       put<true>(o, base + i, base + i, __fmul_rn(wide[base + i] * inv, offset + wr[i]));
   }
@@ -189,7 +178,7 @@ __global__ void __launch_bounds__(512, 2)
     if (j == i) xval = v;
     ss = __fmaf_rn(v, v, ss);
   }
-  const float inv = rsqrtf(hc_block512_sum(ss) / hidden + eps);
+  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
   if (inv_rms_out && seg == 0 && threadIdx.x == 0) inv_rms_out[size_t(r) * streams + c] = inv;
   if (o.q8) {
     // Launcher guarantees hidden % 32 == 0 when o.q8 is set, so every warp is wholly in-bounds or out-of-bounds.
@@ -644,7 +633,7 @@ __global__ void __launch_bounds__(512)
     dot = __fmaf_rn(iv.z, rv.z, dot);
     dot = __fmaf_rn(iv.w, rv.w, dot);
   }
-  const float gate = 1.f / (1.f + expf(-hc_block512_sum(dot)));
+  const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
   const float4* src4 = reinterpret_cast<const float4*>(base ? base : x) + row4;
   const float4* exp4 = reinterpret_cast<const float4*>(expert) + row4;
   float4* dst4 = reinterpret_cast<float4*>(x) + row4;
@@ -672,7 +661,7 @@ __global__ void __launch_bounds__(512)
   const size_t row = size_t(blockIdx.x) * hidden;
   float dot = 0.f;
   for (int i = threadIdx.x; i < hidden; i += 512) dot = __fmaf_rn(input[row + i], router[i], dot);
-  const float gate = 1.f / (1.f + expf(-hc_block512_sum(dot)));
+  const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
   const float* src = base ? base : x;
   for (int i = threadIdx.x; i < hidden; i += 512) x[row + i] = __fmaf_rn(gate, expert[row + i], src[row + i]);
 }
@@ -722,7 +711,7 @@ void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, f
     launch_dependent(k_hc_scatter_rmsnorm<5>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide, wide_copy, w,
                      offset, eps, o, streams, hidden, inv_rms_out);
   } else {
-    launch_dependent(k_hc_scatter_rmsnorm<kHcNormCache>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide,
+    launch_dependent(k_hc_scatter_rmsnorm<kNormCache>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide,
                      wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
   }
 }

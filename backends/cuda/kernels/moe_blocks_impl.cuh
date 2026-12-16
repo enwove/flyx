@@ -12,7 +12,6 @@
 //     * k_moe_blocks_q8_mma:  INT8 tensor cores (mma.m16n8k32), 16 rows x 8 cols per 4-warp tile, 2-buffer
 //       cp.async span pipeline, compacted per-expert 16-row work tiles in sufficiently dense prefill.
 //     * k_moe_blocks_q8_wide: the same MMAs, FMAs and tree from a task's 16 or 32 rows staged over all of K once.
-//     * k_moe_blocks_q8_nostage: fallback when sc==nullptr (unit tests), same 32-stream dp4a + xor tree.
 #pragma once
 
 #include <algorithm>
@@ -1071,30 +1070,7 @@ __global__ void __launch_bounds__(512 / MT)
   }
 }
 
-// ---- No-scratch fallback (sc == nullptr) & exact a16h kernels (exact same stream/tree bits) ----
-template <int BT>
-__device__ __forceinline__ void stage_q8_smem(const float* __restrict__ x, int ldx, const int* row_ids, int nb, int k0,
-                                              int kt, int8_t sm_q[BT][kMoeBlkKT], float sm_d[BT][kMoeBlkKT / 32],
-                                              float sm_s[BT][kMoeBlkKT / 16]) {
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
-  const int ng = kt >> 5, total_g = nb * ng;
-  for (int gi = warp; gi < total_g; gi += nw) {
-    const int b = gi / ng, g = gi - b * ng;
-    const float v = x[size_t(row_ids[b]) * ldx + k0 + g * 32 + lane];
-    float amax = fabsf(v);
-#pragma unroll
-    for (int s = 16; s > 0; s >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, s));
-    const float dg = amax / 127.f;
-    const int p = q8_of(v, dg);
-    sm_q[b][g * 32 + lane] = int8_t(p);
-    int s16 = p;
-#pragma unroll
-    for (int s = 8; s > 0; s >>= 1) s16 += __shfl_xor_sync(0xffffffffu, s16, s);
-    if ((lane & 15) == 0) sm_s[b][g * 2 + (lane >> 4)] = dg * float(s16);
-    if (lane == 0) sm_d[b][g] = dg;
-  }
-}
-
+// ---- Exact a16h kernels (W.blk.q8 == false) ----
 template <int BT>
 __device__ __forceinline__ void stage_a16h_smem(const float* __restrict__ x, int ldx, const int* row_ids,
                                                 const float* row_sc, int nb, int k0, int kt,
@@ -1104,54 +1080,6 @@ __device__ __forceinline__ void stage_a16h_smem(const float* __restrict__ x, int
     const float bf = __bfloat162float(__float2bfloat16(x[size_t(row_ids[b]) * ldx + k0 + j]));
     const float sc = row_sc[b];
     sm[b][j] = __half2float(__float2half_rn(bf / sc)) * sc;
-  }
-}
-
-template <class F, int BT>
-__device__ __forceinline__ void step_q8_smem(const Tables& T, const typename F::Local& local,
-                                             const uint8_t* __restrict__ w_row, const uint16_t* __restrict__ d_row,
-                                             int k0, int kt, int lane, int nb, const int8_t sm_q[BT][kMoeBlkKT],
-                                             const float sm_d[BT][kMoeBlkKT / 32],
-                                             const float sm_s[BT][kMoeBlkKT / 16], float acc[BT]) {
-  static constexpr int GROUPS = F::kValues / 32, SUB = F::kSub;
-  static constexpr bool MINS = F::kFlatRun != 0;
-  if (lane * 32 >= kt) return;
-  const int u = (k0 >> 5) + lane;
-  const int G = lane % GROUPS;
-  const size_t blk = size_t(u / GROUPS);
-  const typename F::Unit raw = block_unit<F>(w_row, d_row, blk, G);
-  const float d0 = scale_bits<F>(d_row[blk * F::kScales]);
-  const float d1 = F::kScales > 1 ? scale_bits<F>(d_row[blk * F::kScales + 1]) : 0.f;
-  uint32_t w[8];
-  float f[2], m[2];
-  F::unit_codes(T, local, raw, G, w);
-  F::unit_factors(raw, G, d0, d1, f, m);
-#pragma unroll
-  for (int b = 0; b < BT; ++b) {
-    if (b >= nb) break;
-    const uint4 x0 = *reinterpret_cast<const uint4*>(&sm_q[b][lane * 32]);
-    const uint4 x1 = *reinterpret_cast<const uint4*>(&sm_q[b][lane * 32 + 16]);
-    const float dx = sm_d[b][lane];
-    int s0 = 0;
-    s0 = __dp4a(int(w[0]), int(x0.x), s0);
-    s0 = __dp4a(int(w[1]), int(x0.y), s0);
-    s0 = __dp4a(int(w[2]), int(x0.z), s0);
-    s0 = __dp4a(int(w[3]), int(x0.w), s0);
-    int s1 = (SUB == 32) ? s0 : 0;
-    s1 = __dp4a(int(w[4]), int(x1.x), s1);
-    s1 = __dp4a(int(w[5]), int(x1.y), s1);
-    s1 = __dp4a(int(w[6]), int(x1.z), s1);
-    s1 = __dp4a(int(w[7]), int(x1.w), s1);
-    if constexpr (SUB == 32) s0 = s1;
-    acc[b] = fmaf(float(s0), dx * f[0], acc[b]);
-    if constexpr (MINS) {
-      const float ds0 = sm_s[b][lane * 2], ds1 = sm_s[b][lane * 2 + 1];
-      acc[b] = fmaf(SUB == 16 ? ds0 : (ds0 + ds1), m[0], acc[b]);
-    }
-    if constexpr (SUB == 16) {
-      acc[b] = fmaf(float(s1), dx * f[1], acc[b]);
-      if constexpr (MINS) acc[b] = fmaf(sm_s[b][lane * 2 + 1], m[1], acc[b]);
-    }
   }
 }
 
@@ -1196,7 +1124,7 @@ __device__ __forceinline__ void step_a16h_smem(const Tables& T, const typename F
   }
 }
 
-template <class F, bool FUSE_ACT, bool Q8, bool MACT = false>
+template <class F, bool FUSE_ACT, bool MACT = false>
 __global__ void __launch_bounds__(128)
     k_moe_blocks_gu_nostage(Tables T, const float* __restrict__ x, int ldx, const uint8_t* __restrict__ W,
                             const uint16_t* __restrict__ D, const float* __restrict__ RS, int N_exp, int I, int K,
@@ -1206,10 +1134,7 @@ __global__ void __launch_bounds__(128)
   pdl_trigger();
   __shared__ typename F::Local local;
   F::tables(T, local);
-  __shared__ int8_t sm_q[1][Q8 ? kMoeBlkKT : 1];
-  __shared__ float sm_d[1][Q8 ? kMoeBlkKT / 32 : 1];
-  __shared__ float sm_s[1][Q8 ? kMoeBlkKT / 16 : 1];
-  __shared__ float sm_f[1][Q8 ? 1 : kMoeBlkKT];
+  __shared__ float sm_f[1][kMoeBlkKT];
   __syncthreads();
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1226,28 +1151,19 @@ __global__ void __launch_bounds__(128)
   const uint8_t* w1 = FUSE_ACT ? (W + r1_idx * bpr * F::kStride) : nullptr;
   const uint16_t* d1 = FUSE_ACT ? (D + r1_idx * bpr * F::kScales) : nullptr;
 
-  float row_sc[1] = {1.f};
-  if constexpr (!Q8) {
-    float rm = 0.f;
-    for (int k = threadIdx.x; k < K; k += blockDim.x)
-      rm = fmaxf(rm, fabsf(__bfloat162float(__float2bfloat16(x[size_t(r) * ldx + k]))));
-    row_sc[0] = moe_a16h_scale(block_max(rm));
-  }
+  float rm = 0.f;
+  for (int k = threadIdx.x; k < K; k += blockDim.x)
+    rm = fmaxf(rm, fabsf(__bfloat162float(__float2bfloat16(x[size_t(r) * ldx + k]))));
+  const float row_sc[1] = {moe_a16h_scale(block_max(rm))};
   float ag[1] = {0.f}, au[1] = {0.f};
   const int rids[1] = {r};
   for (int k0 = 0; k0 < K; k0 += kMoeBlkKT) {
     const int kt = min(kMoeBlkKT, K - k0);
-    if constexpr (Q8) stage_q8_smem<1>(x, ldx, rids, 1, k0, kt, sm_q, sm_d, sm_s);
-    else stage_a16h_smem<1>(x, ldx, rids, row_sc, 1, k0, kt, sm_f);
+    stage_a16h_smem<1>(x, ldx, rids, row_sc, 1, k0, kt, sm_f);
     __syncthreads();
     if (col < N_work) {
-      if constexpr (Q8) {
-        step_q8_smem<F, 1>(T, local, w0, d0, k0, kt, lane, 1, sm_q, sm_d, sm_s, ag);
-        if constexpr (FUSE_ACT) step_q8_smem<F, 1>(T, local, w1, d1, k0, kt, lane, 1, sm_q, sm_d, sm_s, au);
-      } else {
-        step_a16h_smem<F, 1>(T, local, w0, d0, k0, kt, lane, 1, sm_f, ag);
-        if constexpr (FUSE_ACT) step_a16h_smem<F, 1>(T, local, w1, d1, k0, kt, lane, 1, sm_f, au);
-      }
+      step_a16h_smem<F, 1>(T, local, w0, d0, k0, kt, lane, 1, sm_f, ag);
+      if constexpr (FUSE_ACT) step_a16h_smem<F, 1>(T, local, w1, d1, k0, kt, lane, 1, sm_f, au);
     }
     __syncthreads();
   }
@@ -1266,7 +1182,7 @@ __global__ void __launch_bounds__(128)
 
 // BIAS: the down biases (bias [E, H]) added to each expert's row before its weight, as k_moe_weighted_sum adds them
 // (gpt-oss's instances); the others read no bias.
-template <class F, bool Q8, bool BIAS = false>
+template <class F, bool BIAS = false>
 __global__ void __launch_bounds__(128)
     k_moe_blocks_down_nostage(Tables T, const float* __restrict__ act, int ld_act, const uint8_t* __restrict__ W,
                               const uint16_t* __restrict__ D, const float* __restrict__ RS, int H, int K,
@@ -1275,10 +1191,7 @@ __global__ void __launch_bounds__(128)
   pdl_trigger();
   __shared__ typename F::Local local;
   F::tables(T, local);
-  __shared__ int8_t sm_q[1][Q8 ? kMoeBlkKT : 1];
-  __shared__ float sm_d[1][Q8 ? kMoeBlkKT / 32 : 1];
-  __shared__ float sm_s[1][Q8 ? kMoeBlkKT / 16 : 1];
-  __shared__ float sm_f[1][Q8 ? 1 : kMoeBlkKT];
+  __shared__ float sm_f[1][kMoeBlkKT];
   __syncthreads();
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1293,23 +1206,16 @@ __global__ void __launch_bounds__(128)
     const uint8_t* w0 = W + r0_idx * bpr * F::kStride;
     const uint16_t* d0 = D + r0_idx * bpr * F::kScales;
     const int rids[1] = {r * top_k + k_slot};
-    float row_sc[1] = {1.f};
-    if constexpr (!Q8) {
-      float rm = 0.f;
-      for (int k = threadIdx.x; k < K; k += blockDim.x)
-        rm = fmaxf(rm, fabsf(__bfloat162float(__float2bfloat16(act[size_t(rids[0]) * ld_act + k]))));
-      row_sc[0] = moe_a16h_scale(block_max(rm));
-    }
+    float rm = 0.f;
+    for (int k = threadIdx.x; k < K; k += blockDim.x)
+      rm = fmaxf(rm, fabsf(__bfloat162float(__float2bfloat16(act[size_t(rids[0]) * ld_act + k]))));
+    const float row_sc[1] = {moe_a16h_scale(block_max(rm))};
     float acc[1] = {0.f};
     for (int k0 = 0; k0 < K; k0 += kMoeBlkKT) {
       const int kt = min(kMoeBlkKT, K - k0);
-      if constexpr (Q8) stage_q8_smem<1>(act, ld_act, rids, 1, k0, kt, sm_q, sm_d, sm_s);
-      else stage_a16h_smem<1>(act, ld_act, rids, row_sc, 1, k0, kt, sm_f);
+      stage_a16h_smem<1>(act, ld_act, rids, row_sc, 1, k0, kt, sm_f);
       __syncthreads();
-      if (col < H) {
-        if constexpr (Q8) step_q8_smem<F, 1>(T, local, w0, d0, k0, kt, lane, 1, sm_q, sm_d, sm_s, acc);
-        else step_a16h_smem<F, 1>(T, local, w0, d0, k0, kt, lane, 1, sm_f, acc);
-      }
+      if (col < H) step_a16h_smem<F, 1>(T, local, w0, d0, k0, kt, lane, 1, sm_f, acc);
       __syncthreads();
     }
     if (col < H) {
@@ -2239,9 +2145,10 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
     }
     return;
   }
+  if (W.blk.q8) throw std::runtime_error("moe_gate_up: Q8 block experts require Q8 staging scratch");
   if (W_up) throw std::runtime_error("moe_gate_up: separate W_up requires Q8 staging scratch");
   const float beta = moe_blocks_beta(mact), lbeta = moe_situ_linear_beta(mact);
-  if (!W.blk.q8 && (rows > 1 || bank.first >= 0) && sc && sc->tasks && max_tiles > 0) {
+  if ((rows > 1 || bank.first >= 0) && sc && sc->tasks && max_tiles > 0) {
     const dim3 grid(ceil_div(N_work, 4), max_tiles);
     if (fuse_act)
       moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
@@ -2256,20 +2163,12 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
     return;
   }
   const dim3 grid(ceil_div(N_work, 4), top_k, rows);
-  auto nostage = [&](auto fuse, auto q8, auto o) {
-    k_moe_blocks_gu_nostage<F, fuse.value, q8.value, o.value><<<grid, 128, 0, st>>>(
+  auto nostage = [&](auto fuse, auto o) {
+    k_moe_blocks_gu_nostage<F, fuse.value, o.value><<<grid, 128, 0, st>>>(
         T, x, ldx, W.blk.data, W.blk.scales, W.rs, W.N, I, K, eidx, top_k, beta, lbeta, out, ld_out, mact);
   };
-  auto fused = [&](auto q8) {
-    moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) { nostage(std::true_type{}, q8, o); });
-  };
-  if (W.blk.q8) {
-    if (fuse_act) fused(std::true_type{});
-    else nostage(std::false_type{}, std::true_type{}, std::false_type{});
-  } else {
-    if (fuse_act) fused(std::false_type{});
-    else nostage(std::false_type{}, std::false_type{}, std::false_type{});
-  }
+  if (fuse_act) moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) { nostage(std::true_type{}, o); });
+  else nostage(std::false_type{}, std::false_type{});
 }
 
 template <class F>
@@ -2311,23 +2210,20 @@ bool moe_blocks_down(const float* act, int ld_act, const ExpertMat& W, const int
     }
     return true;
   }
-  if (!W.blk.q8 && (rows > 1 || bank.first >= 0) && sc && sc->tasks && sc->down_buf && max_tiles > 0) {
+  if (W.blk.q8) throw std::runtime_error("moe_down: Q8 block experts require Q8 staging scratch");
+  if ((rows > 1 || bank.first >= 0) && sc && sc->tasks && sc->down_buf && max_tiles > 0) {
     k_moe_blocks_a16h_grouped<F, false, true><<<dim3(ceil_div(H, 4), max_tiles), 128, 0, st>>>(
         T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, H, K, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f, 0.f,
         sc->down_buf, H, MoeAct{});
     return true;
   }
-  // Fallback (sc == nullptr or !down_buf): writes directly to out with weighted sum (the down biases gpt-oss's
-  // instances add).
+  // Exact a16h fallback (rows == 1 or no tasks/down_buf): writes directly to out with weighted sum (the down biases
+  // gpt-oss's instances add).
   const dim3 grid(ceil_div(H, 4), rows);
-  auto nostage = [&](auto q8) {
-    moe_blocks_own<F>(bias != nullptr, "moe_down", [&](auto b) {
-      k_moe_blocks_down_nostage<F, q8.value, b.value><<<grid, 128, 0, st>>>(
-          T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate), bias);
-    });
-  };
-  if (W.blk.q8) nostage(std::true_type{});
-  else nostage(std::false_type{});
+  moe_blocks_own<F>(bias != nullptr, "moe_down", [&](auto b) {
+    k_moe_blocks_down_nostage<F, b.value><<<grid, 128, 0, st>>>(
+        T, act, ld_act, W.blk.data, W.blk.scales, W.rs, H, K, eidx, ew, top_k, out, ld_out, int(accumulate), bias);
+  });
   return false;
 }
 

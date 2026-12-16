@@ -730,7 +730,6 @@ void gemm_q8_0_pass(const BlockMat& W, int K, float* y, int ldy, int rows, bool 
 // packed weight matrix once into Scratch::w_stage_q8 / w_stage_scale and multiplies with L2-swizzled 128x128 int8
 // tensor-core tiles, producing k_gemm_blocks_q8's exact bits (0 bit diffs).
 bool gemm_blocks_decode_once_supported(int dtype, int K);
-int gemm_blocks_decode_once_sub(int dtype);
 int gemm_blocks_decode_once_min_rows(int tuning, int dtype, int N, int K);
 bool gemm_blocks_decode_once_takes(int tuning, const BlockMat& W, int K, int rows, const Scratch* sc);
 size_t gemm_blocks_decode_once_codes_bytes(int dtype, int N, int K);
@@ -2923,17 +2922,6 @@ struct ResidentRoutes {
   uint32_t* ticket = nullptr;
   uint32_t generation = 0;
 };
-struct GatherPlane {
-  const uint8_t* source;
-  uint8_t* target;
-  size_t stride;
-  int blocks;
-};
-struct GatherPlanes {
-  GatherPlane plane[4]{};  // payload, scales, MXFP4's E8M0 exponents, per-expert gains
-  int count = 0, blocks = 0;
-};
-void gather_expert_planes(GatherPlanes planes, const int* ids, int* compact, int pairs, cudaStream_t stream);
 // A round's plan for gathering only its host-resident experts (ids: physical experts of `pairs` pairs, at most
 // kGatherPlanPairs).  Pair p keeps its id where resident[id], or once `copies` copies are taken; else its expert's
 // copy is `rank`, the experts' order of first occurrence, and p's id becomes split + rank.  copy_slot[p]: the copy pair
@@ -2941,12 +2929,9 @@ void gather_expert_planes(GatherPlanes planes, const int* ids, int* compact, int
 constexpr int kGatherPlanPairs = 1024;
 void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, int copies, int* out_ids,
                  int* copy_slot, cudaStream_t st);
-// Expert ids[p]'s planes to copy copy_slot[p] of the planes' targets, for each p with copy_slot[p] >= 0.
-void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st);
 // Bytes from one expert page to another, copied by a kernel: once the CPU's workers may read a host-located page,
 // the driver can take a cudaMemcpy that touches it for a CPU copy and fault writing device memory.
 void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st);
-void swap_page_bytes(void* a, void* b, size_t bytes, cudaStream_t st);  // nonoverlapping GPU-accessible ranges
 
 // ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
 // A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a
@@ -3054,14 +3039,8 @@ void hybrid_stage_q8_late(const HybridVisit* visit, const float* act, int ld_act
 // Whole-expert mode down landing: copy box->out()[q] into down_buf[pair] when !late, else compute down from sc.q8.
 void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_t st);
 
-// published (mapped host memory, or null): the kernel first waits until it holds `generation`, the host's word that
-// `cold` is written (expert_cpu_handoff: the sum is queued before the CPU computes), then reads `cold` uncached.
-void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
-                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st,
-                    const uint32_t* published = nullptr, uint32_t generation = 0);
 void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t* counts, int* invalid, cudaStream_t st,
                    ResidentRoutes resident = {});
-void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_t st);
 
 // What a MoE stage buffer (MoeScratch's aliased q8_a / bf16_a / a4 views) holds of one projection's inputs, whole:
 // nothing, the FP4 planes (moe_quant_a4), the bf16 rows, or the 8-bit rows without or with their 16-value sums.

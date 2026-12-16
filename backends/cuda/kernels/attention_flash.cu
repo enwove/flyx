@@ -25,10 +25,6 @@ namespace {
 // of the P V product.  Causal: row r (position base + r) sees keys up to it;
 // key tiles past a warp's last row are skipped.  The output gate
 // (sigmoid(gate)) is applied on the way out.
-__device__ __forceinline__ void ldmatrix_x2_trans(uint32_t* r, const void* smem) {
-  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(s));
-}
 __device__ __forceinline__ void ldmatrix_x4_s(uint32_t* r, uint32_t s) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])

@@ -39,17 +39,6 @@ __global__ void k_softcap_rows(float* logits, int ld, int V, float cap) {
 // One warp owns a state's dot products, one warp owns a query's softmax, and all threads mix the channels.
 constexpr int kMaxResStates = kAttnResMaxStates;
 
-// Exact block_sum order for 512-thread (16-warp) blocks in a single barrier (matches rows.cu::block512_sum).
-__device__ __forceinline__ float block512_sum(float v) {
-  __shared__ float sh[16];
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  v = warp_sum(v);
-  if (lane == 0) sh[warp] = v;
-  __syncthreads();
-  const float t = lane < 16 ? sh[lane] : 0.f;
-  return warp_sum(t);
-}
-
 // The 512-thread row spread over a cluster of CL blocks of 512 / CL threads (block rank b holds the row's warps
 // [b 16 / CL, (b + 1) 16 / CL)): a thread's row index, warp and barrier, so a kernel written for the 512-thread row
 // runs the same per-thread work across CL SMs.  CL == 1 is the one-block row (grid: rows; __syncthreads).
@@ -939,18 +928,13 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   }
 }
 
-// A warp: one output for NR rows; vectorized 8-element chunks when K % 8 == 0 and aligned (identical order for bf16/f32).
-template <int NR, typename Weight>
-__global__ void __launch_bounds__(kLoopLinearBlock)
-    k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
-                 int accumulate) {
-  pdl_trigger();
-  const int lane = threadIdx.x & 31, n = blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5);
-  const int r0 = blockIdx.y * NR;
-  if (n >= N) return;
+// Shared inner dot-product helper for k_linear_f32 (S=1) and k_linear_f32_split (S=kWarps), preserving exact FMA
+// order for both bf16 and f32 weights with zero shared-memory overhead when S == 1.
+template <int NR, int S, typename Weight>
+__device__ __forceinline__ void linear_f32_accum(const float* x, int ldx, const Weight* __restrict__ W, int n, int K,
+                                                 int r0, int rows, int lane, int part, float (&acc)[NR]) {
   const Weight* w = W + size_t(n) * K;
   const float* xr[NR];
-  float acc[NR];
 #pragma unroll
   for (int j = 0; j < NR; ++j) {
     xr[j] = x + size_t(min(r0 + j, rows - 1)) * ldx;
@@ -961,7 +945,7 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
       (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
   if (vec8) {
     const int K8 = K >> 3;
-    for (int k = lane; k < K8; k += 32) {
+    for (int k = part * 32 + lane; k < K8; k += 32 * S) {
       float wv[8];
       load_w8(w, k, wv);
 #pragma unroll
@@ -977,12 +961,25 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
       }
     }
   } else {
-    for (int k = lane; k < K; k += 32) {
+    for (int k = part * 32 + lane; k < K; k += 32 * S) {
       const float wk = in_value(w + k);
 #pragma unroll
       for (int j = 0; j < NR; ++j) acc[j] = __fmaf_rn(wk, xr[j][k], acc[j]);
     }
   }
+}
+
+// A warp: one output for NR rows; vectorized 8-element chunks when K % 8 == 0 and aligned (identical order for bf16/f32).
+template <int NR, typename Weight>
+__global__ void __launch_bounds__(kLoopLinearBlock)
+    k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
+                 int accumulate) {
+  pdl_trigger();
+  const int lane = threadIdx.x & 31, n = blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5);
+  const int r0 = blockIdx.y * NR;
+  if (n >= N) return;
+  float acc[NR];
+  linear_f32_accum<NR, 1>(x, ldx, W, n, K, r0, rows, lane, 0, acc);
 #pragma unroll
   for (int j = 0; j < NR; ++j) {
     const float v = warp_sum(acc[j]);
@@ -1006,43 +1003,10 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, part = warp % S;
   const int n = blockIdx.x * (kWarps / S) + warp / S;
   const int r0 = blockIdx.y * NR;
-  const Weight* w = W + size_t(min(n, N - 1)) * K;
-  const float* xr[NR];
   float acc[NR];
 #pragma unroll
-  for (int j = 0; j < NR; ++j) {
-    xr[j] = x + size_t(min(r0 + j, rows - 1)) * ldx;
-    acc[j] = 0.f;
-  }
-  const bool vec8 =
-      (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
-  if (n < N) {
-    if (vec8) {
-      const int K8 = K >> 3;
-      for (int k = part * 32 + lane; k < K8; k += 32 * S) {
-        float wv[8];
-        load_w8(w, k, wv);
-#pragma unroll
-        for (int j = 0; j < NR; ++j) {
-          const float4 x0 = reinterpret_cast<const float4*>(xr[j])[2 * k];
-          const float4 x1 = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
-          float a = acc[j];
-          a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
-          a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
-          a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
-          a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
-          acc[j] = a;
-        }
-      }
-    } else {
-      for (int k = part * 32 + lane; k < K; k += 32 * S) {
-        const float wk = in_value(w + k);
-#pragma unroll
-        for (int j = 0; j < NR; ++j) acc[j] = __fmaf_rn(wk, xr[j][k], acc[j]);
-      }
-    }
-  }
+  for (int j = 0; j < NR; ++j) acc[j] = 0.f;
+  if (n < N) linear_f32_accum<NR, S>(x, ldx, W, n, K, r0, rows, lane, part, acc);
   float v[NR];
 #pragma unroll
   for (int j = 0; j < NR; ++j) v[j] = warp_sum(acc[j]);
@@ -1893,11 +1857,6 @@ __device__ __forceinline__ int rel_splits_used(int span, int max_splits) {
   return min(max_splits, max(1, (span + 63) / 64));
 }
 
-__device__ __forceinline__ void rel_ldmatrix_x2_trans(uint32_t* r, const void* smem) {
-  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r[0]), "=r"(r[1]) : "r"(s));
-}
-
 template <int HD>
 __host__ __device__ constexpr int rel_flash_kt() {
   return HD >= 128 ? 32 : 64;
@@ -1906,12 +1865,10 @@ __host__ __device__ constexpr int rel_flash_kt() {
 // Option attn_rb_stage: a key tile's relative-bias rows (d_rel 16) staged in shared memory, one row a distance the
 // tile's 64 queries and KT keys span, padded to 20 floats so a quarter warp's eight distances fall in distinct banks.
 constexpr int kRelRbLd = 20;
-// HG: the query heads a block takes (option attn_gqa_block: a key/value head's whole group, so each key tile is read
-// and converted once for all of them), 64 rows each.
 template <int HD>
-constexpr size_t rel_flash_smem(int d_rel, bool rb_stage = false, int HG = 1) {
+constexpr size_t rel_flash_smem(int d_rel, bool rb_stage = false) {
   const int rs_ld = d_rel > 0 ? ((d_rel + 3) / 4) * 4 : 0;
-  return size_t(64 * HG + 2 * rel_flash_kt<HD>()) * (HD + 8) * sizeof(kv16) + size_t(64 * HG) * rs_ld * sizeof(float) +
+  return size_t(64 + 2 * rel_flash_kt<HD>()) * (HD + 8) * sizeof(kv16) + size_t(64) * rs_ld * sizeof(float) +
          (rb_stage ? size_t(64 + rel_flash_kt<HD>() - 1) * kRelRbLd * sizeof(float) : 0);
 }
 
@@ -2119,12 +2076,9 @@ __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh
 // Prefill relative-position-bias attention on tensor cores (mma.m16n8k16 binary16 in, fp32 accumulate).
 // Supports linear and SWA ring caches (kv.slot_of), binary16 and FP8 caches, windowed prefill (RelWindow),
 // exact fp32 relative-bias dot products, virtual 0 sink (m=0, l=(t==0?1:0)), and output sigmoid gate.
-// A block takes 64 positions of HG query heads (HG = 1, or a key/value head's whole group with option attn_gqa_block),
-// four warps a head, warp w the head's 16 rows (w % 4); every warp's rows go through the same key tiles and the same
-// arithmetic whatever HG is, so HG changes no bit.  FT: option attn_full_tiles (below), its own instances so that the
-// kernels without it keep their registers.
-template <int HD, bool FP8, int HG = 1, bool FT = false>
-__global__ void __launch_bounds__(128 * HG)
+// A block takes 64 positions of one query head (4 warps x 16 rows).
+template <int HD, bool FP8>
+__global__ void __launch_bounds__(128)
     k_rel_flash_prefill(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
                         const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink,
                         const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
@@ -2133,11 +2087,10 @@ __global__ void __launch_bounds__(128 * HG)
                         int rb_stage, int kv_prefetch) {
   pdl_trigger();
   constexpr int KT = rel_flash_kt<HD>(), LD = HD + 8, NT = HD / 8, ST = KT / 8;
-  constexpr int kThreads = 128 * HG, kRows = 64 * HG;  // a block's threads, and its (head, position) rows
+  constexpr int kThreads = 128, kRows = 64;
   constexpr float kLog2e = 1.4426950408889634f;
   const int rs_ld = d_rel > 0 ? ((d_rel + 3) / 4) * 4 : 0;
 
-  // Qs and Rs hold the block's heads one after another, 64 rows each: warp w's 16 rows start at row 16 w.
   extern __shared__ __align__(16) unsigned char sm_raw[];
   kv16(*Qs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw);
   kv16(*Ks)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw + size_t(kRows) * LD * sizeof(kv16));
@@ -2145,26 +2098,26 @@ __global__ void __launch_bounds__(128 * HG)
   float* Rs = reinterpret_cast<float*>(sm_raw + size_t(kRows + 2 * KT) * LD * sizeof(kv16));
 
   const int r0 = blockIdx.y * 64, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int h = blockIdx.x * HG + (warp >> 2);  // the warp's query head
+  const int h = blockIdx.x;
   const int g = lane >> 2, t = lane & 3;
   const int kvh = h / (nh / nkv);
   const int base = P->position + pos_add;
 
   for (int i = tid; i < kRows * HD / 2; i += kThreads) {
-    const int rr = i / (HD / 2), c = 2 * (i % (HD / 2)), r = rr % 64, hh = blockIdx.x * HG + rr / 64;
+    const int r = i / (HD / 2), c = 2 * (i % (HD / 2));
     float2 v = make_float2(0.f, 0.f);
-    if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + hh) * HD + c);
-    *reinterpret_cast<__half2*>(&Qs[rr][c]) = __floats2half2_rn(v.x, v.y);
+    if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + h) * HD + c);
+    *reinterpret_cast<__half2*>(&Qs[r][c]) = __floats2half2_rn(v.x, v.y);
   }
   const bool use_rel = d_rel > 0 && rel_extent > 0 && rel_bias != nullptr;
   if (use_rel) {
     for (int i = tid; i < kRows * d_rel; i += kThreads) {
-      const int rr = i / d_rel, dm = i - rr * d_rel, r = rr % 64, hh = blockIdx.x * HG + rr / 64;
-      Rs[rr * rs_ld + dm] = (r0 + r < rows) ? r_q[(size_t(r0 + r) * nh + hh) * d_rel + dm] : 0.f;
+      const int r = i / d_rel, dm = i - r * d_rel;
+      Rs[r * rs_ld + dm] = (r0 + r < rows) ? r_q[(size_t(r0 + r) * nh + h) * d_rel + dm] : 0.f;
     }
   }
 
-  const int wrow0 = r0 + (warp & 3) * 16;
+  const int wrow0 = r0 + warp * 16;
   const int last_row = min(rows, r0 + 64) - 1;
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
   // Skip whole key tiles so moving a row to another query block preserves its online softmax groups.
@@ -2286,15 +2239,7 @@ __global__ void __launch_bounds__(128 * HG)
     __syncthreads();
     if (wrow0 >= rows || base + wrow0 + 15 < k0 || (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1)) continue;
 
-    // FT (option attn_full_tiles): where every (row, key) pair of this warp's tile is in range and the bias applies to
-    // all of them (from the staged rows) or to none, the logits below are computed without a branch per pair: the same
-    // operations on the same values, so the same bits, but the pairs' bias chains can interleave.  Only the pass's own
-    // rows have to be in range: a pass's last warp may hold rows past its end, whose values no one reads (their queries
-    // are zeros, their outputs are not written), and one branchy warp would hold its whole block at its pace.
     const int q_lo = base + wrow0, q_hi = base + min(wrow0 + 15, rows - 1);
-    const bool full = FT && k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin && (window <= 0 || k0 >= q_hi - window + 1);
-    const bool full_bias = full && use_rel && stage_rb && q_hi - k0 < rel_extent;
-    const bool full_plain = full && (!use_rel || q_lo - (k0 + KT - 1) >= rel_extent);
 
     float s[ST][4];
 #pragma unroll
@@ -2313,8 +2258,7 @@ __global__ void __launch_bounds__(128 * HG)
 
     const bool tile_has_rel =
         use_rel && (base + wrow0) < (k0 + KT - 1 + rel_extent) && (base + wrow0 + 15) >= k0;
-    // every pair of the warp's own rows (FT: those of the pass alone, as above)
-    const bool tile_full_causal = (FT || wrow0 + 15 < rows) &&
+    const bool tile_full_causal = (wrow0 + 15 < rows) &&
                                   (k0 >= (window > 0 ? max(0, q_hi - window + 1) : 0)) && (k0 + KT - 1 <= q_lo) &&
                                   (k0 + KT <= kwin);
 
@@ -2324,26 +2268,7 @@ __global__ void __launch_bounds__(128 * HG)
       const int row_first = window > 0 ? max(0, qpos - window + 1) : 0;
       const float sv = sv_half[half];
       float mx = -INFINITY;
-      if (full_bias) {
-        const float* rq_ptr = &Rs[(warp * 16 + g + 8 * half) * rs_ld];
-        const float4 rq0 = *reinterpret_cast<const float4*>(rq_ptr);
-        const float4 rq1 = *reinterpret_cast<const float4*>(rq_ptr + 4);
-        const float4 rq2 = *reinterpret_cast<const float4*>(rq_ptr + 8);
-        const float4 rq3 = *reinterpret_cast<const float4*>(rq_ptr + 12);
-        // the staged bias row of distance qpos - key is RBs row qpos - key - d_lo
-        const float* rb_row = RBs + (qpos - d_lo - k0) * kRelRbLd;
-#pragma unroll
-        for (int j = 0; j < ST; ++j)
-#pragma unroll
-          for (int e = 0; e < 2; ++e) {
-            const float4* s4 = reinterpret_cast<const float4*>(rb_row - (j * 8 + 2 * t + e) * kRelRbLd);
-            const float4 b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
-            const float rb = rel_bias_dot16(rq0, rq1, rq2, rq3, b0, b1, b2, b3);
-            float& v = s[j][2 * half + e];
-            v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
-            mx = fmaxf(mx, v);
-          }
-      } else if ((tile_full_causal && !tile_has_rel) || full_plain) {
+      if (tile_full_causal && !tile_has_rel) {
 #pragma unroll
         for (int j = 0; j < ST; ++j)
 #pragma unroll
@@ -2353,8 +2278,6 @@ __global__ void __launch_bounds__(128 * HG)
             mx = fmaxf(mx, v);
           }
       } else {
-        // A pass's padding rows (row >= rows) have no query to load: their registers are zero and they take no bias
-        // (tile_full_causal holds for them too, so they reach the pair loop below).
         float4 rq0 = make_float4(0.f, 0.f, 0.f, 0.f), rq1 = rq0, rq2 = rq0, rq3 = rq0;
         const float* rq_ptr = tile_has_rel ? &Rs[(warp * 16 + g + 8 * half) * rs_ld] : nullptr;
         if (tile_has_rel && rb_aligned16 && row < rows) {
@@ -2386,13 +2309,7 @@ __global__ void __launch_bounds__(128 * HG)
                       b2 = __ldg(reinterpret_cast<const float4*>(br + 8));
                       b3 = __ldg(reinterpret_cast<const float4*>(br + 12));
                     }
-                    rb = __fmaf_rn(rq0.x, b0.x, __fmaf_rn(rq0.y, b0.y, __fmaf_rn(rq0.z, b0.z, __fmul_rn(rq0.w, b0.w))));
-                    rb = __fmaf_rn(rq1.x, b1.x,
-                                   __fmaf_rn(rq1.y, b1.y, __fmaf_rn(rq1.z, b1.z, __fmaf_rn(rq1.w, b1.w, rb))));
-                    rb = __fmaf_rn(rq2.x, b2.x,
-                                   __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
-                    rb = __fmaf_rn(rq3.x, b3.x,
-                                   __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
+                    rb = rel_bias_dot16(rq0, rq1, rq2, rq3, b0, b1, b2, b3);
                   } else {
                     for (int dm = 0; dm < d_rel; ++dm) rb = __fmaf_rn(rq_ptr[dm], __ldg(br + dm), rb);
                   }
@@ -2416,7 +2333,7 @@ __global__ void __launch_bounds__(128 * HG)
 #pragma unroll
       for (int n = 0; n < NT; ++n) {
         uint32_t b[2];
-        rel_ldmatrix_x2_trans(b, &Vs[kk + (lane & 15)][n * 8]);
+        ldmatrix_x2_trans(b, &Vs[kk + (lane & 15)][n * 8]);
         mma_f16(o[n], a, b);
       }
     }
@@ -2618,10 +2535,10 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
                              pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
       const int vr = kk + (lane & 15);
       uint32_t b_cur[2], b_nxt[2];
-      rel_ldmatrix_x2_trans(b_cur, &V_tile[vr][rel_swz_kv(vr, 0)]);
+      ldmatrix_x2_trans(b_cur, &V_tile[vr][rel_swz_kv(vr, 0)]);
 #pragma unroll
       for (int n = 0; n < NT; ++n) {
-        if (n + 1 < NT) rel_ldmatrix_x2_trans(b_nxt, &V_tile[vr][rel_swz_kv(vr, n + 1)]);
+        if (n + 1 < NT) ldmatrix_x2_trans(b_nxt, &V_tile[vr][rel_swz_kv(vr, n + 1)]);
         mma_f16(o[n], a, b_cur);
         b_cur[0] = b_nxt[0];
         b_cur[1] = b_nxt[1];
@@ -2982,10 +2899,10 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
                                      pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
               const int vr = kk + (lane & 15);
               uint32_t vb_cur[2], vb_nxt[2];
-              rel_ldmatrix_x2_trans(vb_cur, &V_cur[vr][rel_swz_kv(vr, 0)]);
+              ldmatrix_x2_trans(vb_cur, &V_cur[vr][rel_swz_kv(vr, 0)]);
 #pragma unroll
               for (int n = 0; n < NT; ++n) {
-                if (n + 1 < NT) rel_ldmatrix_x2_trans(vb_nxt, &V_cur[vr][rel_swz_kv(vr, n + 1)]);
+                if (n + 1 < NT) ldmatrix_x2_trans(vb_nxt, &V_cur[vr][rel_swz_kv(vr, n + 1)]);
                 mma_f16(o[n], a, vb_cur);
                 if (do_store) {
                   if (kk == 0 && n == 0) store_fp8_v_dst(V_nxt, c, true, 0);
@@ -3392,7 +3309,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
 #pragma unroll
       for (int n = 0; n < NT; ++n) {
         uint32_t b[2];
-        rel_ldmatrix_x2_trans(b, &Vs[buf][kk + (lane & 15)][n * 8]);
+        ldmatrix_x2_trans(b, &Vs[buf][kk + (lane & 15)][n * 8]);
         mma_f16(o[n], a, b);
       }
     }

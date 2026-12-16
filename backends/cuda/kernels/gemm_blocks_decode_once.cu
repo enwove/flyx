@@ -483,8 +483,6 @@ void launch_stage2(const int8_t* A, const float* d_a, const int8_t* W, const flo
                         rows, int(accumulate), runs, sw);
 }
 
-}  // namespace
-
 int gemm_blocks_decode_once_sub(int dtype) {
   switch (dtype) {
     case FLYX_DT_GGML_IQ3_XXS:
@@ -499,6 +497,8 @@ int gemm_blocks_decode_once_sub(int dtype) {
     default: return 0;
   }
 }
+
+}  // namespace
 
 bool gemm_blocks_decode_once_supported(int dtype, int K) {
   return gemm_blocks_decode_once_sub(dtype) > 0 && K > 0 && K % 256 == 0;

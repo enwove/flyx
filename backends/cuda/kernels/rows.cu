@@ -16,17 +16,6 @@ namespace {
 
 // ---- small elementwise / row kernels ------------------------------------------------------
 
-// Exact block_sum order for 512-thread (16-warp) blocks in a single barrier.
-__device__ __forceinline__ float block512_sum(float v) {
-  __shared__ float sh[16];
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  v = warp_sum(v);
-  if (lane == 0) sh[warp] = v;
-  __syncthreads();
-  const float t = lane < 16 ? sh[lane] : 0.f;
-  return warp_sum(t);
-}
-
 // A row's 1 / rms in block_sum's exact order for blocks of 512 threads, each thread its values tid, tid + 512, ...:
 // the first kNormCache of them loaded in parallel with their weights (xv, wv), then the rest.  Every rmsnorm kernel
 // takes the same order: same bits.
@@ -631,6 +620,60 @@ __global__ void k_ring_publish(const DevParams* P, const uint32_t* __restrict__ 
 
 void ring_publish(const flyx_round_result* ring, flyx_round_result* host, const DevParams* P, cudaStream_t st) {
   k_ring_publish<<<1, 256, 0, st>>>(P, reinterpret_cast<const uint32_t*>(ring), reinterpret_cast<uint32_t*>(host));
+}
+
+// ---- tree compaction (docs/design/tree-verification.md) -----------------------------------
+// After a tree round's accept: the accepted path's rows moved to rows 0 .. n, so the commit, the drafters' context and
+// the next rounds see what a chain round leaves.  A path's rows come in order (taken[d] >= d), so moving them in that
+// order reads every row before anything lands on it.
+namespace {
+
+// grid (ceil(most_row_bytes / 16 / 128), caches); block 128: a thread one 16-byte word of a position's keys and values.
+__global__ void k_compact_kv(const KvRows* table, const DevParams* P, const TreeRows* tree) {
+  pdl_trigger();
+  if (!tree_on(tree) || P->noop) return;
+  const KvRows c = table[blockIdx.y];
+  const int i = blockIdx.x * blockDim.x + threadIdx.x, words = c.row_bytes / 16, base = P->start;
+  uint4* K = static_cast<uint4*>(const_cast<void*>(c.where.k));
+  uint4* V = static_cast<uint4*>(const_cast<void*>(c.where.v));
+  for (int d = 1; d <= tree->n_taken; ++d) {
+    const int from = c.where.slot_of(base + tree->taken[d]), to = c.where.slot_of(base + d);
+    if (from == to) continue;
+    if (i < words) {
+      K[size_t(to) * words + i] = K[size_t(from) * words + i];
+      V[size_t(to) * words + i] = V[size_t(from) * words + i];
+    }
+    if (c.where.fp8() && i < c.nkv) {
+      c.where.kscales(to)[size_t(to) * c.nkv + i] = c.where.kscales(from)[size_t(from) * c.nkv + i];
+      c.where.vscales(to)[size_t(to) * c.nkv + i] = c.where.vscales(from)[size_t(from) * c.nkv + i];
+    }
+  }
+  if (c.where.host_writes) host_writes_done();  // rows past the device part: host memory the next kernel reads
+}
+
+// grid ceil(words / 256); block 256.
+__global__ void k_compact_rows(uint32_t* rows, size_t ld, int words, const DevParams* P, const TreeRows* tree) {
+  pdl_trigger();
+  if (!tree_on(tree) || P->noop) return;
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= words) return;
+  for (int d = 1; d <= tree->n_taken; ++d) {
+    const int from = tree->taken[d];
+    if (from != d) rows[size_t(d) * ld + i] = rows[size_t(from) * ld + i];
+  }
+}
+
+}  // namespace
+
+void compact_kv(const KvRows* table, int n, int most_row_bytes, const DevParams* P, const TreeRows* tree,
+                cudaStream_t st) {
+  if (n <= 0) return;
+  k_compact_kv<<<dim3(ceil_div(most_row_bytes / 16, 128), n), 128, 0, st>>>(table, P, tree);
+}
+
+void compact_rows(void* rows, size_t ld_words, int words, const DevParams* P, const TreeRows* tree, cudaStream_t st) {
+  if (!rows || words <= 0) return;
+  k_compact_rows<<<ceil_div(words, 256), 256, 0, st>>>(static_cast<uint32_t*>(rows), ld_words, words, P, tree);
 }
 
 }  // namespace flyx::cuda

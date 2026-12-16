@@ -50,15 +50,6 @@ __device__ __forceinline__ int swz(int r, int c) {
   return (KB == 64 ? c ^ ((r >> 1) & 3) : c ^ (r & 7)) << 4;
 }
 
-__device__ __forceinline__ void mma_fp4(float* c, const uint32_t* a, const uint32_t* b, uint32_t sfa, uint32_t sfb) {
-  asm volatile(
-      "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
-      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sfa), "h"(uint16_t(0)),
-        "h"(uint16_t(0)), "r"(sfb), "h"(uint16_t(0)), "h"(uint16_t(0)));
-}
-
 // y[M, N] (=|+=) (A x B^T): A the quantized activations [M][K/2] with block
 // scales As [M][K/16] and row factors Ar [M] (1 / g); B the NVFP4 weights.
 // grid (M / 128, N / 128) walking M first (consecutive blocks share a weight tile).

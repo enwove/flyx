@@ -2925,103 +2925,6 @@ void moe_place_ids(int* ids, int pairs, int experts, const int* slots, uint32_t*
   k_moe_place_ids<<<blocks, kPlaceThreads, smem, st>>>(ids, pairs, experts, slots, counts, invalid, resident, local);
 }
 
-__global__ void k_moe_resident_ids(const int* ids, int* safe, int pairs, int hot) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < pairs) safe[i] = unsigned(ids[i]) < unsigned(hot) ? ids[i] : 0;
-}
-
-void moe_resident_ids(const int* ids, int* safe, int pairs, int hot, cudaStream_t st) {
-  k_moe_resident_ids<<<ceil_div(pairs, 128), 128, 0, st>>>(ids, safe, pairs, hot);
-}
-
-// Cold output is published by the host before launch, or (published) before the host's word holds `generation`: then
-// each block waits for it, and reads the host's rows uncached. Each slot retains its original FMA position.
-__global__ void k_moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident,
-                                 const float* weights, int top_k, int hidden, float* out, bool accumulate,
-                                 const uint32_t* published, uint32_t generation) {
-  if (published) {
-    if (threadIdx.x == 0) {
-      ::cuda::atomic_ref<uint32_t, ::cuda::thread_scope_system> word(*const_cast<uint32_t*>(published));
-      while (int32_t(word.load(::cuda::memory_order_acquire) - generation) < 0) __nanosleep(64);
-    }
-    __syncthreads();
-  }
-  const int n = blockIdx.x * blockDim.x + threadIdx.x;
-  if (n >= hidden) return;
-  const size_t row = blockIdx.y;
-  float total = 0.f;
-  for (int k = 0; k < top_k; ++k) {
-    const size_t pair = row * top_k + k;
-    const bool host = ids[pair] >= resident;
-    const float* source = host ? cold : slots;
-    const float v = host && published ? __ldcv(source + pair * hidden + n) : source[pair * hidden + n];
-    total = __fmaf_rn(weights[pair], v, total);
-  }
-  float& result = out[row * hidden + n];
-  result = accumulate ? result + total : total;
-}
-
-// A launch's planes (GatherPlanes' first three, or its fourth alone: gather_launches), blocks their blocks' sum.
-struct GatherLaunch {
-  GatherPlane plane[3]{};
-  int count = 0, blocks = 0;
-};
-
-// This block's share of expert `id`'s planes, to copy `slot` of the planes' targets.
-__device__ __forceinline__ void copy_expert_planes(const GatherLaunch& planes, int id, int slot) {
-  int block = blockIdx.x, which = 0;
-  while (block >= planes.plane[which].blocks) block -= planes.plane[which++].blocks;
-  const auto plane = planes.plane[which];
-  const auto* src = plane.source + size_t(id) * plane.stride;
-  auto* dst = plane.target + size_t(slot) * plane.stride;
-  size_t i = size_t(block) * blockDim.x + threadIdx.x;
-  const size_t step = size_t(plane.blocks) * blockDim.x;
-  if (!(plane.stride % 16)) {
-    for (; i < plane.stride / 16; i += step) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
-  } else {
-    for (; i < plane.stride; i += step) dst[i] = src[i];
-  }
-}
-
-__global__ void k_gather_expert_planes(GatherLaunch planes, const int* ids, int* compact) {
-  const int pair = blockIdx.y, id = ids[pair];
-  int slot = 0;
-  while (ids[slot] != id) ++slot;
-  if (!blockIdx.x && !threadIdx.x) compact[pair] = slot;
-  if (slot != pair) return;
-  copy_expert_planes(planes, id, pair);
-}
-
-// GatherPlanes as the kernels take them: its planes in one launch where they are three or fewer (all but MXFP4 experts
-// whose payload, scales, E8M0 exponents and per-expert gains each take one), else its first three, then its fourth.
-// run(GatherLaunch) launches one.
-template <class Run>
-void gather_launches(const GatherPlanes& planes, Run&& run) {
-  if (planes.count <= 3) {
-    GatherLaunch g;
-    for (int i = 0; i < planes.count; ++i) g.plane[i] = planes.plane[i];
-    g.count = planes.count;
-    g.blocks = planes.blocks;
-    return run(g);
-  }
-  for (int first : {0, 3}) {
-    GatherLaunch g;
-    g.count = first ? 1 : 3;
-    for (int i = 0; i < g.count; ++i) {
-      g.plane[i] = planes.plane[first + i];
-      g.blocks += g.plane[i].blocks;
-    }
-    run(g);
-  }
-}
-
-// The second launch of four planes writes compact again, the same values.
-void gather_expert_planes(GatherPlanes planes, const int* ids, int* compact, int pairs, cudaStream_t st) {
-  gather_launches(planes, [&](const GatherLaunch& g) {
-    k_gather_expert_planes<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, ids, compact);
-  });
-}
-
 // The pairs' ids in shared memory once; each pair finds its expert's first pair there, not through global memory.
 __global__ void __launch_bounds__(256) k_gather_plan(const int* ids, int pairs, const uint8_t* resident, int split,
                                                      int copies, int* out_ids, int* copy_slot) {
@@ -3058,11 +2961,6 @@ void gather_plan(const int* ids, int pairs, const uint8_t* resident, int split, 
   k_gather_plan<<<1, 256, 0, st>>>(ids, pairs, resident, split, copies, out_ids, copy_slot);
 }
 
-__global__ void k_gather_copy(GatherLaunch planes, const int* ids, const int* copy_slot) {
-  const int pair = blockIdx.y, slot = copy_slot[pair];
-  if (slot >= 0) copy_expert_planes(planes, ids[pair], slot);
-}
-
 __global__ void k_copy_page_bytes(uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, size_t bytes, bool wide) {
   const size_t step = size_t(gridDim.x) * blockDim.x, first = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (wide) {
@@ -3081,26 +2979,6 @@ void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st) 
   const unsigned blocks = unsigned(std::clamp<size_t>(bytes / (16 * 256), 1, 2048));
   k_copy_page_bytes<<<blocks, 256, 0, st>>>(static_cast<uint8_t*>(dst), static_cast<const uint8_t*>(src), bytes, wide);
 
-}
-
-template <class T>
-__global__ void k_swap_page_bytes(T* __restrict__ a, T* __restrict__ b, size_t count) {
-  const size_t stride = size_t(gridDim.x) * blockDim.x;
-  for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
-    const T first = a[i], second = b[i];
-    a[i] = second;
-    b[i] = first;
-  }
-}
-
-void swap_page_bytes(void* a, void* b, size_t bytes, cudaStream_t st) {
-  if (!bytes) return;
-  const bool wide = (reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | bytes) % 16 == 0;
-  const unsigned blocks = unsigned(std::clamp<size_t>(bytes / (16 * 256), 1, 2048));
-  if (wide)
-    k_swap_page_bytes<<<blocks, 256, 0, st>>>(static_cast<uint4*>(a), static_cast<uint4*>(b), bytes / 16);
-  else
-    k_swap_page_bytes<<<blocks, 256, 0, st>>>(static_cast<uint8_t*>(a), static_cast<uint8_t*>(b), bytes);
 }
 
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
@@ -3178,13 +3056,6 @@ void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_
   if (pairs > 0) ops->hybrid_finish_down(a, pairs, st);
 }
 
-void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
-  if (planes.blocks)
-    gather_launches(planes, [&](const GatherLaunch& g) {
-      k_gather_copy<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, ids, copy_slot);
-    });
-}
-
 struct GroupedGatherLaunch {
   GroupedGatherPlane plane[3]{};
   int count = 0, blocks = 0;
@@ -3232,19 +3103,6 @@ void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* 
       g.blocks += g.plane[i].blocks;
     }
     launch(g);
-  }
-}
-
-void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
-                    int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st,
-                    const uint32_t* published, uint32_t generation) {
-  for (int at = 0; at < rows;) {
-    const int count = std::min(rows-at, kMaxGridY);
-    const size_t first = size_t(at)*top_k;
-    k_moe_sum_mapped<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(
-        slots + first*hidden, cold + first*hidden, ids + first, resident, weights + first, top_k, hidden,
-        out + size_t(at)*hidden, accumulate, published, generation);
-    at += count;
   }
 }
 

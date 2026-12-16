@@ -2613,11 +2613,7 @@ void test_inkling2_moe() {
   {
     const std::vector<int> ids = {2, 5, 0, 3, 4, 1};
     int* d = dev<int>(ids.size());
-    CK(cudaMemcpy(d, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-    moe_resident_ids(d, d, int(ids.size()), 3, 0);
     std::vector<int> actual(ids.size());
-    CK(cudaMemcpy(actual.data(), d, ids.size() * sizeof(int), cudaMemcpyDeviceToHost));
-    if (actual != std::vector<int>({2, 0, 0, 0, 0, 1})) throw std::runtime_error("resident MoE slot mapping");
     int* slots = dev<int>(ids.size());
     auto* histogram = dev<uint32_t>(ids.size());
     const std::vector<int> permutation = {4, 1, 2, 0, 5, 3};
@@ -2686,44 +2682,6 @@ void test_inkling2_moe() {
     cudaFree(d);
   }
   {
-    const std::vector<int> ids{4, 1, 4, 2, 1, 0};
-    const std::vector<int> first{0, 1, 0, 3, 1, 5};
-    auto* routes = dev<int>(ids.size());
-    auto* compact = dev<int>(ids.size());
-    CK(cudaMemcpy(routes, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
-    GatherPlanes planes;
-    const size_t strides[] = {4096, 33, 4, 8};  // four planes: the first three a launch, the fourth one of its own
-    std::vector<uint8_t> sources[4], expected[4];
-    uint8_t* inputs[4];
-    for (int j = 0; j < 4; ++j) {
-      const size_t stride = strides[j];
-      sources[j].resize(5 * stride);
-      for (size_t k = 0; k < sources[j].size(); ++k) sources[j][k] = uint8_t(k + 31 * (k / stride));
-      expected[j].assign(ids.size() * stride, 0xee);
-      for (size_t i = 0; i < ids.size(); ++i)
-        if (first[i] == int(i))
-          std::copy_n(sources[j].data() + ids[i] * stride, stride, expected[j].data() + i * stride);
-      auto* input = inputs[j] = dev<uint8_t>(sources[j].size());
-      auto* output = dev<uint8_t>(expected[j].size());
-      CK(cudaMemcpy(input, sources[j].data(), sources[j].size(), cudaMemcpyHostToDevice));
-      CK(cudaMemset(output, 0xee, expected[j].size()));
-      const int blocks = j ? 1 : 2;
-      planes.plane[planes.count++] = {input, output, stride, blocks};
-      planes.blocks += blocks;
-    }
-    gather_expert_planes(planes, routes, compact, int(ids.size()), 0);
-    if (down_i(compact, ids.size()) != first) throw std::runtime_error("first occurrence of each gathered expert");
-    for (int j = 0; j < 4; ++j) {
-      std::vector<uint8_t> got(expected[j].size());
-      CK(cudaMemcpy(got.data(), planes.plane[j].target, got.size(), cudaMemcpyDeviceToHost));
-      if (got != expected[j]) throw std::runtime_error("gathered expert plane bytes or duplicate slot");
-      cudaFree(inputs[j]);
-      cudaFree(planes.plane[j].target);
-    }
-    cudaFree(routes);
-    cudaFree(compact);
-  }
-  {
     // A gathered round's plan: resident experts and those past the copies keep their ids; the others take copies in
     // order of first occurrence, each copied once by its first pair.  An id outside the bank stays as it is.
     const std::vector<int> ids{5, 2, 5, 7, 2, 9, 1, 7, -1, 1};
@@ -2739,7 +2697,7 @@ void test_inkling2_moe() {
     gather_plan(routes, pairs, bank, split, copies, out, slot, 0);
     if (down_i(out, ids.size()) != want_ids || down_i(slot, ids.size()) != want_slot)
       throw std::runtime_error("gather plan ids or copy slots");
-    // The copies: experts 5 and 7 into slots 0 and 1, nothing else written.
+    // The copies via gather_copy_grouped: experts 5 and 7 into slots 0 and 1, nothing else written.
     const size_t stride = 4100;
     std::vector<uint8_t> source(size_t(split) * stride), want(size_t(copies) * stride);
     for (size_t k = 0; k < source.size(); ++k) source[k] = uint8_t(7 * k + k / stride);
@@ -2747,17 +2705,21 @@ void test_inkling2_moe() {
     std::copy_n(source.data() + 7 * stride, stride, want.data() + stride);
     auto* input = dev<uint8_t>(source.size());
     CK(cudaMemcpy(input, source.data(), source.size(), cudaMemcpyHostToDevice));
+    const uint8_t** base_table = dev<const uint8_t*>(1);
+    const uint8_t* h_base = input;
+    CK(cudaMemcpy(base_table, &h_base, sizeof(h_base), cudaMemcpyHostToDevice));
     for (int count : {1, 4}) {  // one plane; four (the first three a launch, the fourth one of its own)
-      GatherPlanes planes;
+      GroupedGatherPlanes planes;
+      planes.group_experts = split;
       uint8_t* targets[4];
       for (int j = 0; j < count; ++j) {
         targets[j] = dev<uint8_t>(want.size() + 64);
         CK(cudaMemset(targets[j], 0xee, want.size() + 64));
         const int blocks = j ? 1 : 3;
-        planes.plane[planes.count++] = {input, targets[j], stride, blocks};
+        planes.plane[planes.count++] = {base_table, 0, targets[j], stride, blocks};
         planes.blocks += blocks;
       }
-      gather_copy(planes, routes, slot, pairs, 0);  // the invalid id's pair has no copy slot: its id is never read
+      gather_copy_grouped(planes, routes, slot, pairs, 0);  // the invalid id's pair has no copy slot
       for (int j = 0; j < count; ++j) {
         std::vector<uint8_t> got(want.size() + 64);
         CK(cudaMemcpy(got.data(), targets[j], got.size(), cudaMemcpyDeviceToHost));
@@ -2767,7 +2729,7 @@ void test_inkling2_moe() {
         cudaFree(targets[j]);
       }
     }
-    for (void* q : {(void*)routes, (void*)bank, (void*)out, (void*)slot, (void*)input}) cudaFree(q);
+    for (void* q : {(void*)routes, (void*)bank, (void*)out, (void*)slot, (void*)input, (void*)base_table}) cudaFree(q);
   }
   test_inkling2_moe_norm();
   test_moe_gate_up_rules();
@@ -2795,37 +2757,6 @@ void test_inkling2_moe() {
         }
       moe_sum_slots(ds, dw, rows, top_k, hidden, out, accumulate, 0);
       expect("moe_sum_slots vs float64", down(out, rows * hidden), expected, 4e-7);
-      std::vector<int> route(rows * top_k);
-      Vec resident = slots, cold = slots;
-      for (int pair = 0; pair < rows * top_k; ++pair) {
-        route[pair] = pair % 3;
-        auto& unused = route[pair] < 2 ? cold : resident;
-        std::fill_n(unused.data() + pair * hidden, hidden, -100.);
-      }
-      auto* dr = dev<int>(route.size());
-      CK(cudaMemcpy(dr, route.data(), route.size() * sizeof(int), cudaMemcpyHostToDevice));
-      auto* hot = up(resident);
-      auto* host_values = up(cold);
-      auto* merged = up(residual);
-      moe_sum_mapped(hot, host_values, dr, 2, dw, rows, top_k, hidden, merged, accumulate, 0);
-      expect_bits("mixed CPU and GPU slot reduction", down(merged, rows * hidden), down(out, rows * hidden));
-      // Wrap-safe monotonic wait: published already ahead of generation (including uint32 wraparound) must not hang.
-      uint32_t *pub_h = nullptr, *pub_d = nullptr;
-      CK(cudaHostAlloc(reinterpret_cast<void**>(&pub_h), sizeof(uint32_t), cudaHostAllocMapped));
-      CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&pub_d), pub_h, 0));
-      for (const auto& [pub_val, gen_val] : {std::pair{uint32_t(10), uint32_t(9)},
-                                             std::pair{uint32_t(0), uint32_t(0xFFFFFFFFu)}}) {
-        *pub_h = pub_val;
-        auto* mono = up(residual);
-        moe_sum_mapped(hot, host_values, dr, 2, dw, rows, top_k, hidden, mono, accumulate, 0, pub_d, gen_val);
-        expect_bits("moe_sum_mapped monotonic published wait", down(mono, rows * hidden), down(out, rows * hidden));
-        cudaFree(mono);
-      }
-      CK(cudaFreeHost(pub_h));
-      cudaFree(merged);
-      cudaFree(host_values);
-      cudaFree(hot);
-      cudaFree(dr);
       cudaFree(out);
     }
     cudaFree(dw);
@@ -3819,11 +3750,13 @@ void test_inkling2_moe() {
     const int rr = 19;
     float* d_act_1 = dev<float>(size_t(top_k) * I);
     float* d_y_1 = dev<float>(size_t(H));
+    const MoeScratch* sc_gu_1 = (w_gu.packed() && w_gu.blk.q8) ? &msc : nullptr;
+    const MoeScratch* sc_dn_1 = (w_dn.packed() && w_dn.blk.q8) ? &msc : nullptr;
     moe_gate_up(d_x + size_t(rr) * H, H, w_gu, d_eidx + size_t(rr) * top_k, 1, top_k, I, H, MoeAct{FLYX_MOE_SITU,
                 beta, lb}, true, d_act_1, I,
-                nullptr, TL);
+                sc_gu_1, TL);
     moe_down(d_act_1, I, w_dn, d_eidx + size_t(rr) * top_k, d_ew + size_t(rr) * top_k, 1, top_k, H, I, d_y_1, H, false,
-             nullptr, TL);
+             sc_dn_1, TL);
     Vec got_y1 = down(d_y_1, size_t(H));
     Vec got_ygrp_rr(got_y_grp.begin() + ptrdiff_t(rr) * H, got_y_grp.begin() + ptrdiff_t(rr + 1) * H);
     if (!prefill_bf16) {
@@ -4010,9 +3943,11 @@ void test_inkling2_moe() {
       int* d_slot = dev<int>(pairs);
       gather_plan(d_eidx, pairs, d_resident, E, copies, d_ids, d_slot, TL.st);
       // The copies of a projection with K inputs, gather's layout: codes, scales, gains, each aligned.
-      auto copies_of = [&](const ExpertMat& w, int K, uint8_t** buffer, GatherPlanes* planes) {
+      std::vector<const uint8_t**> base_tables;
+      auto copies_of = [&](const ExpertMat& w, int K, uint8_t** buffer, GroupedGatherPlanes* planes) {
         ExpertMat c = w;
         *planes = {};
+        planes->group_experts = E;
         const size_t n = size_t(w.N) * K;
         size_t strides[3] = {}, at = 0;
         if (w.packed()) {
@@ -4030,7 +3965,11 @@ void test_inkling2_moe() {
         auto plane = [&](auto& ptr, size_t stride) {
           if (!ptr || !stride) return;
           const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
-          planes->plane[planes->count++] = {reinterpret_cast<const uint8_t*>(ptr), *buffer + at, stride, blocks};
+          const uint8_t** tbl = dev<const uint8_t*>(1);
+          const uint8_t* h_ptr = reinterpret_cast<const uint8_t*>(ptr);
+          CK(cudaMemcpy(tbl, &h_ptr, sizeof(h_ptr), cudaMemcpyHostToDevice));
+          base_tables.push_back(tbl);
+          planes->plane[planes->count++] = {tbl, 0, *buffer + at, stride, blocks};
           planes->blocks += blocks;
           ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(*buffer + at);
           at += (stride * copies + 255) / 256 * 256;
@@ -4046,11 +3985,11 @@ void test_inkling2_moe() {
         return c;
       };
       uint8_t *gu_buffer = nullptr, *dn_buffer = nullptr;
-      GatherPlanes gu_planes, dn_planes;
+      GroupedGatherPlanes gu_planes, dn_planes;
       const ExpertMat gu_copies = copies_of(w_gu, H, &gu_buffer, &gu_planes);
       const ExpertMat dn_copies = copies_of(w_dn, I, &dn_buffer, &dn_planes);
-      gather_copy(gu_planes, d_eidx, d_slot, pairs, TL.st);
-      gather_copy(dn_planes, d_eidx, d_slot, pairs, TL.st);
+      gather_copy_grouped(gu_planes, d_eidx, d_slot, pairs, TL.st);
+      gather_copy_grouped(dn_planes, d_eidx, d_slot, pairs, TL.st);
       float* act_one = dev<float>(size_t(pairs) * I);
       float* act_banks = dev<float>(size_t(pairs) * I);
       float* y_one = dev<float>(size_t(rows) * H);
@@ -4076,6 +4015,7 @@ void test_inkling2_moe() {
                   down(act_one, size_t(pairs) * I));
       expect_bits("gathered round down banks == one GEMM " + label, down(y_banks, size_t(rows) * H),
                   down(y_one, size_t(rows) * H));
+      for (const uint8_t** tbl : base_tables) cudaFree(tbl);
       for (void* q : {(void*)d_resident, (void*)d_ids, (void*)d_slot, (void*)gu_buffer, (void*)dn_buffer,
                       (void*)act_one, (void*)act_banks, (void*)y_one, (void*)y_banks})
         cudaFree(q);
@@ -4136,7 +4076,7 @@ void test_inkling2_moe() {
     Vec bias_y = randv(size_t(H), 0.5);
     float* d_y_acc = up(bias_y);
     moe_down(d_act_1, I, w_dn, d_eidx + size_t(rr) * top_k, d_ew + size_t(rr) * top_k, 1, top_k, H, I, d_y_acc, H, true,
-             nullptr, TL);
+             sc_dn_1, TL);
     Vec got_acc = down(d_y_acc, size_t(H));
     Vec want_acc(static_cast<size_t>(H));
     for (int c = 0; c < H; ++c) want_acc[c] = bias_y[c] + got_y1[c];
