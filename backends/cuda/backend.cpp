@@ -2451,6 +2451,18 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
       const auto& ld = m->paged->last_load_diag();
       const auto dev = m->paged->device_pool().usage();
       const auto pin = m->paged->host_pool().usage();
+      const auto& transfers = m->paged->transfer_engine();
+      const auto ts = transfers.staging_stats();
+      std::fprintf(stderr, "flyx-cuda: staging totals limit=%zu transient=%zu peak=%llu redirect=%llu "
+                           "ring_waits=%llu lease_wait_ns=%llu",
+                   transfers.transient_pin_limit(), transfers.transient_pinned_bytes(),
+                   (unsigned long long)ts.peak_transient_bytes, (unsigned long long)ts.ring_redirect_bytes,
+                   (unsigned long long)ts.ring_slot_waits, (unsigned long long)ts.lease_wait_ns);
+      for (size_t i = 0; i < ts.kReasons; ++i) {
+        std::fprintf(stderr, " %s=%llu", paged::staging_fallback_name(paged::StagingFallback(i)),
+                     (unsigned long long)ts.unstaged_bytes[i]);
+      }
+      std::fputc('\n', stderr);
       std::fprintf(stderr,
                    "flyx-cuda: publish bytes device=%d epoch=%llu session=%llu phase=%u walk=%llu budget=%llu limit=%zu "
                    "required_arena=%zu outside=%zu mapped=%zu lent=%zu idle=%zu pinned_lent=%zu pinned_idle=%zu "

@@ -477,6 +477,22 @@ void StepExecutor::drain_stage_workers() {
 
 void StepExecutor::release_stage_ring() {
   drain_stage_workers();
+  // Neither the stage ring nor a bounce slot is freed while a DMA on copy_stream_ may still read or write it, and a
+  // write-back still sitting in its bounce lands in host memory first (the bounce may hold the range's only copy).
+  // A failed synchronize (a sticky device error) leaves no DMA that could still run.
+  if (streams_ready_ && cudaStreamSynchronize(copy_stream_) != cudaSuccess) (void)cudaGetLastError();
+  for (size_t slot = 0; slot < wb_pending_.size(); ++slot) {
+    try {
+      commit_pending_wb(slot);
+    } catch (...) {
+      // The D2H did not complete: its bounce holds nothing to land, and the range stays dirty on the device. Forget
+      // it so nothing reads the bounce after it is freed.
+      for (const auto& wb : pending_wb_[slot])
+        wb_inflight_bytes_ = wb_inflight_bytes_ >= wb.bytes ? wb_inflight_bytes_ - wb.bytes : 0;
+      pending_wb_[slot].clear();
+      wb_pending_[slot] = 0;
+    }
+  }
   transfer_engine_->release_wb_bounce();
   transfer_engine_->release_pass_stage_ring();
   stage_head_ = 0;
@@ -1657,6 +1673,8 @@ void StepExecutor::end_step(size_t step_index) {
     if (has_wb) {
       CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[step_index], 0));
       if (record_events) CK(cudaEventRecord(timed_d2h_[step_index].start, copy_stream_));
+      // begin_step retired this slot's previous write-back; never drop one still in its bounce.
+      if (wb_pending_[cur]) commit_pending_wb(cur);
       pending_wb_[cur].clear();
       uint64_t step_d2h_bytes = 0;
       uint64_t step_d2h_ops = 0;
@@ -2167,6 +2185,8 @@ void StepExecutor::abort_pass() noexcept {
     commit_all_pull_clears();
   } catch (...) {
   }
+  // release_stage_ring lands every queued write-back (a pageable one may still sit in its bounce slot, the range's
+  // only copy) before it frees the bounces and the pass state reset forgets them.
   try {
     release_stage_ring();
   } catch (...) {

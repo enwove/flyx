@@ -12,7 +12,14 @@
 //     relocation cycles borrow the same exclusive staging buffer.
 //   - Single unified striped memcpy worker pool (`clamp(hw/4, 2, 4)` threads) shared across async staging tasks
 //     and synchronous `parallel_memcpy` calls, eliminating duplicate thread pools and supporting per-task stripe caps.
+//   - One allocation path for every pinned buffer: the planned pass ring is booked as before; the transient ones
+//     (staging lease, pageable H2D ring, D2H ring, write-back bounces) also draw on one bounded
+//     TransientPinBudget. Without room or pinned memory a copy degrades step by step and never stops: H2D ring with
+//     the slots it has -> staging lease -> the driver's pageable path, each fallback counted by reason in
+//     staging_stats(). No buffer is freed or shrunk while a DMA may still use it.
 #pragma once
+
+#include "backends/cuda/runtime/paged/transient_pin_budget.h"
 
 #include <cuda_runtime.h>
 
@@ -28,6 +35,7 @@
 #include <mutex>
 #include <queue>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace flyx::cuda::paged {
@@ -44,25 +52,42 @@ class HostTransferEngine {
   static constexpr size_t kStagingMaxBytes = size_t(32) << 20;
   static constexpr size_t kStagingMinBytes = size_t(256) << 10;
 
-  // Exclusive use of the engine's cached staging buffer until destroyed; empty when pinned memory ran out (the
-  // caller then copies unstaged). The lease also protects a staged relocation until its final copy.
+  // The longest a lease request waits for another thread's lease before its copy goes unstaged. A liveness bound,
+  // not a tuning value: a staged copy holds the lease for one chunk round trip (milliseconds), so only a lease held
+  // across other waits (a relocation cycle) reaches it, and the unstaged copy is correct, only slower.
+  static constexpr std::chrono::milliseconds kLeaseWaitBound{50};
+
+  // Exclusive use of the engine's cached staging buffer until destroyed; empty when no staging can be had (the
+  // caller then copies unstaged, and fallback_reason() says why). The lease also protects a staged relocation until
+  // its final copy. A thread holding a lease that asks again gets an empty one at once instead of waiting for itself.
   class StagingLease {
    public:
     StagingLease() = default;
-    StagingLease(StagingLease&&) = default;
+    StagingLease(StagingLease&& o) noexcept
+        : gate_(std::exchange(o.gate_, nullptr)),
+          data_(std::exchange(o.data_, nullptr)),
+          bytes_(std::exchange(o.bytes_, 0)),
+          reason_(o.reason_) {}
     StagingLease(const StagingLease&) = delete;
     StagingLease& operator=(const StagingLease&) = delete;
+    StagingLease& operator=(StagingLease&&) = delete;
+    ~StagingLease() {
+      if (gate_) gate_->release();
+    }
     uint8_t* data() const noexcept { return data_; }
     size_t bytes() const noexcept { return bytes_; }
     explicit operator bool() const noexcept { return data_ != nullptr; }
+    // Why the lease is empty (meaningful only when it is).
+    StagingFallback fallback_reason() const noexcept { return reason_; }
 
    private:
     friend class HostTransferEngine;
-    StagingLease(std::unique_lock<std::mutex> lock, uint8_t* data, size_t bytes) noexcept
-        : lock_(std::move(lock)), data_(data), bytes_(bytes) {}
-    std::unique_lock<std::mutex> lock_;
+    StagingLease(LeaseGate* gate, uint8_t* data, size_t bytes) noexcept : gate_(gate), data_(data), bytes_(bytes) {}
+    explicit StagingLease(StagingFallback reason) noexcept : reason_(reason) {}
+    LeaseGate* gate_ = nullptr;
     uint8_t* data_ = nullptr;
     size_t bytes_ = 0;
+    StagingFallback reason_ = StagingFallback::pin_limit;
   };
 
   // One asynchronous pageable D2H eviction job driven through the 4 x 16 MiB cached D2H ring.
@@ -100,6 +125,24 @@ class HostTransferEngine {
 
   void set_pinned_bytes_callback(BytesCallback cb) { on_pinned_bytes_ = std::move(cb); }
   bool write_combined_enabled() const noexcept { return use_write_combined_; }
+
+  // --- Transient pinned budget (staging lease, H2D ring, D2H ring, write-back bounces) ---
+  // Lowering the limit frees nothing by itself: idle buffers go at release_transient_bounces / release_wc_ring /
+  // release_d2h_ring / release_wb_bounce, and a buffer a DMA or a lease still uses is never freed early. Buffers
+  // allocate again only within the limit. TransientPinBudget::kUnlimited (the default) keeps the old behaviour.
+  void set_transient_pin_limit(size_t bytes) noexcept;
+  size_t transient_headroom() const noexcept { return transient_budget_.headroom(); }
+  size_t transient_pin_limit() const noexcept { return transient_budget_.limit(); }
+  size_t transient_pinned_bytes() const noexcept { return transient_budget_.used(); }
+  StagingStats staging_stats() const noexcept { return staging_counter_.snapshot(transient_budget_.peak()); }
+  void reset_staging_stats() noexcept {
+    staging_counter_.reset();
+    transient_budget_.reset_peak();
+  }
+  // A copy that went without staging (host_copy.h's unstaged fallbacks report here).
+  void record_unstaged(StagingFallback reason, size_t bytes) noexcept { staging_counter_.unstaged(reason, bytes); }
+  void record_ring_redirect(size_t bytes) noexcept { staging_counter_.ring_redirect(bytes); }
+  bool staging_lease_held_by_this_thread() const noexcept { return staging_gate_.held_by_this_thread(); }
 
   // Flush CPU Write-Combining buffers to global visibility before signalling completion or issuing GPU H2D DMA.
   static void wc_store_fence() noexcept;
@@ -139,23 +182,29 @@ class HostTransferEngine {
   void ensure_wc_ring();
   // Copy `bytes` from pageable `host_src` to device `dev_dst` on `stream` via the 4 x 16 MiB WC ring.
   // If `before_chunk` is set and returns false before a chunk, stops early cleanly (used by tail_preload cancel/yield).
+  // The source is consumed at return; the destination is written once `stream` reaches the copies. Never throws for
+  // want of pinned memory: with fewer ring slots it uses those it has, with none it goes through the staging lease
+  // or, without one, the driver's pageable path (staging_stats() counts each).
   void copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, cudaStream_t stream,
                          bool parallel = true, const std::function<bool()>& before_chunk = {},
                          size_t max_stripes = 0);
-  // Same copy, but only when the ring is free and can be allocated: returns false, having copied nothing, when
-  // another copy holds the ring (tail preload holds it while it waits for StepExecutor's staging to go idle, so a
-  // pass-time caller must not block on it) or its pinned memory cannot be allocated.
+  // Same copy, but only when the ring is free and has a slot: returns false, having copied nothing, when another
+  // copy holds the ring (tail preload holds it while it waits for StepExecutor's staging to go idle, so a pass-time
+  // caller must not block on it) or not one slot can be pinned.
   bool try_copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, cudaStream_t stream);
   // Forget slot events that have completed. A slot whose DMA still runs (another stream's copy) stays pending, so
   // a caller that synchronized only its own stream cannot hand a slot still being read to the next copy.
   void clear_wc_ring_pending() noexcept;
   void release_wc_ring() noexcept;
+  size_t wc_ring_slots() const noexcept { return wc_slots_.load(std::memory_order_relaxed); }
 
-  // Per-slot async write-back cached bounce buffers (StepExecutor end_step pageable D2H).
+  // Per-slot async write-back cached bounce buffers (StepExecutor end_step pageable D2H). Throws OutOfHostMemory
+  // when neither the budget nor the driver has room (the caller then writes back through copy_d2h_host_aware). The
+  // caller must have retired the slot's previous write-back: a grown slot frees its old buffer.
   uint8_t* ensure_wb_bounce_slot(size_t slot, size_t need_bytes);
   void release_wb_bounce() noexcept;
 
-  // Async 4 x 16 MiB cached D2H ring for direct eviction to PageablePool (Decision 3, cudaHostAllocDefault).
+  // The worker uses as many cached slots as fit, or copies directly to pageable destinations with no slots.
   void submit_pageable_d2h_batch(int device, std::vector<PageableD2hJob> jobs,
                                  std::function<void(std::exception_ptr)> on_error = {});
   void drain_d2h_ring();
@@ -163,17 +212,22 @@ class HostTransferEngine {
   void release_d2h_ring() noexcept;
 
   // Cached staging for synchronous staged copies: at least `want_bytes` (clamped to
-  //    [kStagingMinBytes, kStagingMaxBytes]) when memory allows, less when only a smaller block can be pinned,
-  //    empty when none can. Blocks while another copy holds the lease.
+  //    [kStagingMinBytes, kStagingMaxBytes]) when memory and the transient budget allow, less when only a smaller
+  //    block fits, empty when none does. Waits at most kLeaseWaitBound for another thread's lease, and not at all
+  //    when this thread holds it (empty lease, fallback_reason() says which).
   StagingLease lease_staging(size_t want_bytes);
 
-  // Release the shared staging buffer (waits for a held staging lease; does not touch
-  // pass_stage_buf_ or wc_ring_).
+  // Release the shared staging buffer (waits for another thread's staging lease; does not touch
+  // pass_stage_buf_ or wc_ring_). Called by the lease's own holder it frees nothing: the buffer is in use.
   void release_transient_bounces() noexcept;
+  // At a pass boundary, after pending host write-backs and eviction jobs have been retired.
+  void release_transient_buffers() noexcept;
   size_t transient_bounce_bytes() const noexcept {
     return staging_bytes_.load(std::memory_order_relaxed);
   }
-  size_t total_accounted_pinned_bytes() const noexcept { return accounted_pinned_bytes_; }
+  size_t total_accounted_pinned_bytes() const noexcept {
+    return accounted_pinned_bytes_.load(std::memory_order_relaxed);
+  }
 
  private:
   struct SyncCopyState {
@@ -199,9 +253,22 @@ class HostTransferEngine {
   unsigned int wc_alloc_flags() const noexcept {
     return use_write_combined_ ? cudaHostAllocWriteCombined : cudaHostAllocDefault;
   }
-  void ensure_wc_ring_locked();
+  enum class PinUse : uint8_t { planned, transient };
+  // One pinned allocation, booked in the accounting and (unless planned) the transient budget. nullptr when the
+  // budget has no room (pin_limit) or the driver is out of pinned memory (pin_alloc_failed, `*why` says which); any
+  // other CUDA error throws. `write_combined` falls back to cached memory when WC cannot be had.
+  uint8_t* alloc_pinned(size_t bytes, bool write_combined, PinUse use, StagingFallback* why = nullptr);
+  void free_pinned(uint8_t* ptr, size_t bytes, PinUse use) noexcept;
+  // Slots [0, n) of the H2D ring, pinned as the budget allows (a prefix: allocation stops at the first refusal);
+  // returns n, 0 when not one slot can be had (`*why` says why).
+  int ensure_wc_ring_locked(StagingFallback* why = nullptr);
   void copy_pageable_h2d_locked(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, cudaStream_t stream,
-                                bool parallel, const std::function<bool()>& before_chunk, size_t max_stripes);
+                                bool parallel, const std::function<bool()>& before_chunk, size_t max_stripes,
+                                int n_slots);
+  // copy_pageable_h2d without a ring slot: through the staging lease, chunk by chunk (before_chunk between them),
+  // or the driver's pageable path when no lease can be had.
+  void copy_pageable_h2d_fallback(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, cudaStream_t stream,
+                                  const std::function<bool()>& before_chunk);
   void account_pinned(int64_t delta) noexcept;
   void worker_loop();
   void d2h_ring_worker_loop();
@@ -210,7 +277,9 @@ class HostTransferEngine {
 
   BytesCallback on_pinned_bytes_;
   bool use_write_combined_ = false;
-  size_t accounted_pinned_bytes_ = 0;
+  std::atomic<size_t> accounted_pinned_bytes_{0};
+  TransientPinBudget transient_budget_;
+  StagingStatsCounter staging_counter_;
 
   // Unified striped memcpy worker pool.
   size_t n_workers_ = 2;
@@ -233,16 +302,21 @@ class HostTransferEngine {
   cudaEvent_t wc_done_[kWcRingSlots] = {nullptr, nullptr, nullptr, nullptr};
   bool wc_pending_[kWcRingSlots] = {false, false, false, false};
   int wc_next_slot_ = 0;
+  std::atomic<int> wc_slots_{0};  // slots [0, wc_slots_) allocated
+  // The driver refused a ring slot: do not retry on every copy (a refused cudaHostAlloc is slow on WDDM) until the
+  // ring is released or the limit changes.
+  std::atomic<bool> wc_alloc_refused_{false};
   size_t wc_ring_alloc_bytes_ = 0;
 
-  // Cached staging buffer behind StagingLease (staging_mu_ guards the pointer and every write of the size).
-  std::mutex staging_mu_;
+  // Cached staging buffer behind StagingLease (the gate guards the pointer and every write of the size).
+  LeaseGate staging_gate_;
   uint8_t* staging_buf_ = nullptr;
   std::atomic<size_t> staging_bytes_{0};
 
   // Per-slot cached write-back bounce buffers (StepExecutor).
   std::vector<uint8_t*> wb_bounce_slots_;
   std::vector<size_t> wb_bounce_slot_cap_;
+  std::mutex wb_bounce_mu_;
 
   // Async 4 x 16 MiB cached D2H ring (cudaHostAllocDefault, NEVER WC).
   std::mutex d2h_ring_mu_;
@@ -252,6 +326,8 @@ class HostTransferEngine {
   cudaEvent_t d2h_ring_ev_[kD2hRingSlots] = {nullptr, nullptr, nullptr, nullptr};
   cudaStream_t d2h_ring_stream_ = nullptr;
   int d2h_ring_device_ = 0;
+  StagingFallback d2h_fallback_ = StagingFallback::pin_limit;
+  int d2h_ring_slots_ = 0;  // slots [0, d2h_ring_slots_) allocated; the worker runs with these
   size_t d2h_ring_alloc_bytes_ = 0;
   std::deque<PageableD2hJob> d2h_ring_pending_jobs_;
   std::function<void(std::exception_ptr)> d2h_ring_on_error_;

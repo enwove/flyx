@@ -157,10 +157,7 @@ void PagedRuntime::reclaim_transient_pinned_memory(bool release_stage_ring) noex
     } catch (...) {
     }
   }
-  transfer_engine_.release_transient_bounces();
-  transfer_engine_.release_wc_ring();
-  transfer_engine_.release_d2h_ring();
-  transfer_engine_.release_wb_bounce();
+  transfer_engine_.release_transient_buffers();
   trim_host_pool_reclaiming(0);
 }
 
@@ -185,6 +182,7 @@ void PagedRuntime::reclaim_emergency_pinned_memory(size_t target_free_bytes, boo
     const int tid = int(i);
     if (has_pending_eviction_for_object(tid)) continue;
     const auto& rec = table_.get(tid);
+    if (is_host_read_object(tid) && rec.kind != ObjectClass::expert_group) continue;
     if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
     if (rec.logical_bytes == 0 || !rec.host_range_valid(0, rec.logical_bytes)) continue;
     cands.push_back(tid);
@@ -1212,6 +1210,8 @@ void PagedRuntime::drain_evictions() {
     CK(cudaStreamSynchronize(d2h_stream_));
   }
   transfer_engine_.drain_d2h_ring();
+  // A zero-slot worker used the driver fallback. Let the next pass try for pinned slots again.
+  if (!transfer_engine_.d2h_ring_bytes()) transfer_engine_.release_d2h_ring();
   poll_evictions();
   for (auto& seg : active_evict_segs_) {
     if (!seg->host_done) {

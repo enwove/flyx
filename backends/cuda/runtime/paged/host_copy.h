@@ -1,6 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // HostTransferEngine owns the pinned storage. A relocation holding a staging
 // lease can lend the unused part to a synchronous copy to break a cycle.
+//
+// One completion rule for every host-aware copy (HostCopyStatus): the source may be reused once the copy reports
+// source_released, the destination read once it reports destination_ready, and whatever it does not report is
+// finished once `stream` drains. A pinned staging buffer is reused only after the DMA that read or wrote it has
+// completed, and never handed to another copy while one of its DMAs is queued. Without pinned staging (no budget,
+// no pinned memory, or the lease held: see StagingFallback) a copy takes the driver's pageable path, which keeps
+// the same rule, and the engine counts its bytes by reason.
 #pragma once
 
 #include "backends/cuda/backend.h"
@@ -102,11 +109,12 @@ HostCopyStatus copy_staged(uint8_t* dst, const uint8_t* src, size_t bytes, cudaS
 }
 
 // Staged through the engine's cached staging lease (host copies striped across its workers when large), or
-// unstaged when no pinned block can be had.
+// unstaged when no pinned block can be had (counted under the lease's fallback reason). Finished at return.
 template<cudaMemcpyKind Direction>
 HostCopyStatus copy_staged_by_lease(HostTransferEngine& xfer, uint8_t* dst, const uint8_t* src, size_t bytes,
                                     cudaStream_t stream) {
   const HostTransferEngine::StagingLease lease = xfer.lease_staging(bytes);
+  if (!lease || lease.bytes() < kMinStagingBytes) xfer.record_unstaged(lease.fallback_reason(), bytes);
   // The staging buffer is cached, so no write-combining fence is needed before its H2D DMA.
   const HostMemcpyFn host_copy = [&xfer](uint8_t* d, const uint8_t* s, size_t n) {
     xfer.parallel_memcpy(d, s, n, /*dst_write_combined=*/false);

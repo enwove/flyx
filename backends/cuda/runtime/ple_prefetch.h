@@ -54,6 +54,13 @@ static_assert(kPleRoundRows <= kPleStageRows, "a round's rows stage in the first
 // hashes the widest branch's rows; fetch_decided, a branch of the root beside the target's nodes before the first PLE
 // block, copies the ids to the host, reads the decided branch's rows there and copies them to the device; that
 // branch's PLE blocks decode them (decode_preloaded).
+//
+// Completion rules (the same as HostTransferEngine's staging): a read-ahead batch is handed to a pass only when its
+// range, tokens and n-gram history match the pass's (matches_range), and a pass waits only for the slices its rows lie
+// in; a batch dropped (a changed prompt, end_prefill, a new session) first waits for its reads in flight; a batch
+// whose read failed is dropped at once, never handed to a later pass or request; a staging slot's host side is
+// written again only after every DMA that read it has completed (slot.copied for a pass's copies, the side stream for
+// a round's).
 class PlePrefetcher {
  public:
   PlePrefetcher() = default;
@@ -111,6 +118,19 @@ class PlePrefetcher {
   void fetch_decided(const flyx_plan* p, const int32_t* bucket_dev, int rows, cudaStream_t st);
   // The rows fetch_decided read for block b into ps.v.b.ple_embed (ps.rows of them): kernels only.
   void decode_preloaded(const Pass& ps, const PleBlock& b);
+
+  // What the read-ahead did for the passes since the last reset_stats (a session's; read on its thread).
+  struct Stats {
+    uint64_t early_issued = 0;        // lane ranges read ahead of planning (prefetch_prompt)
+    uint64_t early_full_hits = 0;     // lane passes served wholly by rows already read ahead
+    uint64_t early_tail_issues = 0;   // lane passes that kept a read-ahead prefix and read only their tail
+    uint64_t misses = 0;              // lane passes that read their rows anew (range, tokens or history changed)
+    uint64_t dropped_failed = 0;      // batches dropped after a failed read
+    uint64_t consumer_waits = 0;      // slice waits by the PLE block (each slice is waited for once)
+    uint64_t consumer_wait_ns = 0;
+  };
+  const Stats& stats() const noexcept { return stats_; }
+  void reset_stats() noexcept { stats_ = {}; }
 
   // A round's read for a host function on the side stream (a capture keeps its address): `count` ids into `packed`.
   struct Op {
@@ -185,7 +205,11 @@ class PlePrefetcher {
                          const int* ends, int n_ends);
   static bool matches_range(const PassRows& p, int32_t history, int32_t pos0, const int32_t* tokens, int32_t n,
                             const int32_t* prev_tokens, int32_t given) noexcept;
-  static bool ensure_collected(Lane& lane, PassRows& p, int64_t end, std::atomic<bool>* failed) noexcept;
+  // Waits for the slices of `p` up to the one row end - 1 lies in. False (the session's latch set, `p` dropped so no
+  // later pass can take its rows) when a read failed.
+  bool ensure_collected(Lane& lane, PassRows& p, int64_t end) noexcept;
+  // Before the host writes a staging slot for a pass: the side stream's round copies (which read slot 0) are done.
+  void wait_side_idle();
   void stream_segment(const Pass& ps, Lane& lane, const PleBlock& b, PassRows& seg, int32_t pos, int count,
                       int dst_row_off, int& slot_cursor);
 
@@ -199,6 +223,8 @@ class PlePrefetcher {
   bool allocated_ = false;
   cudaStream_t side_ = nullptr;
   cudaEvent_t fork_ = nullptr, join_ = nullptr;
+  bool side_queued_ = false;  // round work queued directly on side_ since it was last drained
+  Stats stats_;
   std::vector<int32_t> ids_;  // a pass's ids on the host (n * heads), reused
 };
 
