@@ -106,10 +106,12 @@ struct PreparedRequest {
 bool prepare_request(Engine& e, const Session& s, const Request& rq, const RenderedChat& rc, PreparedRequest* out,
                      std::string* err);
 
-// The reply's grammar compiled into the engine's cache (the vocabulary's
-// tables built on first use), for a prepare_request to come.  Any thread; a
-// failure here is prepare_request's to report.  (The tokens are left to
-// prepare_request: it encodes only what the session's history does not hold.)
-void warm_request(Engine& e, const Request& rq, const RenderedChat& rc);
+// Compile into the engine cache on the caller. Keep the cost even though the
+// subsequent prepare_request normally hits that cache. It reports any error.
+struct GrammarWarmup {
+  double ms = 0;
+  bool cached = true;  // no miss if the caller did no work
+};
+GrammarWarmup warm_request(Engine& e, const Request& rq, const RenderedChat& rc);
 
 }  // namespace flyx

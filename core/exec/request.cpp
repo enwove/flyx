@@ -479,11 +479,16 @@ bool prepare_request(Engine& e, const Session& s, const Request& rq, const Rende
   return true;
 }
 
-void warm_request(Engine& e, const Request& rq, const RenderedChat& rc) {
-  if (!rq.chat) return;
+GrammarWarmup warm_request(Engine& e, const Request& rq, const RenderedChat& rc) {
+  if (!rq.chat) return {};
   const std::string tag = e.chat().reply_grammar(rq.tools, reply_rules(rq), rc);
+  if (tag.empty()) return {};
+  const double start = os::now_ms();
+  GrammarWarmup warm;
   std::string why;
-  if (!tag.empty()) (void)e.grammar().matcher(tag, &why);
+  (void)e.grammar().matcher(tag, &why, &warm.cached);
+  warm.ms = os::now_ms() - start;
+  return warm;
 }
 
 }  // namespace flyx

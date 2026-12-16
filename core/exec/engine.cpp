@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -451,13 +452,15 @@ bool Engine::load_backend(std::string* err) {
 
 Grammar& Engine::grammar() {
   std::lock_guard<std::mutex> lock(grammar_mu_);
-  if (!grammar_.ready()) {
+  if (!grammar_) {
     std::vector<int32_t> markers;  // the special tokens the chat format writes replies with
     for (const std::string& text : chat_.reply_tokens())
       if (const int32_t id = tok_.added_id(text); tok_.special(id)) markers.push_back(id);
-    grammar_.init(tok_, model_->desc().vocab, eos_, markers);
+    auto grammar = std::make_unique<Grammar>();
+    grammar->init(tok_, model_->desc().vocab, eos_, markers);
+    grammar_ = std::move(grammar);
   }
-  return grammar_;
+  return *grammar_;
 }
 
 // The load's own prompt or plain decoding's round failed on the device (the calibration's first round, or its
@@ -909,6 +912,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     host_pageable_budget_ = 0;
   };
   if (api_) close_attempt();
+  grammar_.reset();  // a new tokenizer also invalidates every compiled tag and mask
   {
     std::lock_guard<std::mutex> lock(shape_mu_);
     residency_isolated_reason_.clear();
@@ -1107,9 +1111,21 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   }
   model_max_new_ = file_.max_new_tokens();
 
-  return load_unified(clean_backend_opts, to_abi_vision_device(vdev),
-                      to_abi_vision_quant(vquant), to_abi_draft_weights(cur_dw), ahead.started(), err);
-
+  // Token bytes, markers and stop ids are now fixed. Finish the CPU work before publishing the
+  // engine, including on failed loads. An optional warm-up must not prevent serving plain text.
+  std::future<void> vocab;
+  if (opt_.prepare_reply_vocab && chat_.writes_reply_grammars())
+    vocab = std::async([this] { grammar(); });
+  const bool loaded = load_unified(clean_backend_opts, to_abi_vision_device(vdev),
+                                   to_abi_vision_quant(vquant), to_abi_draft_weights(cur_dw), ahead.started(), err);
+  if (vocab.valid()) {
+    try {
+      vocab.get();
+    } catch (const std::exception& ex) {
+      log::warn("flyx: preparing the reply vocabulary: %s", ex.what());
+    }
+  }
+  return loaded;
 }
 
 std::string Engine::round_name(size_t i) const {

@@ -101,6 +101,7 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameters: `?recent=
       "finished_at": 1763499990.5, "label": "messages", "status": "stop", "id": "...",
       "session": 1, "prompt_tokens": 500, "reused_tokens": 420, "output_tokens": 80,
       "queue_ms": 0.2, "ttft_ms": 42.1, "prefill_ms": 38.0, "decode_ms": 510.0,
+      "grammar_ms": 1.3, "grammar_cached": false,
       "decode_tok_s": 156.9, "tokens_per_round": 3.4, "drafted": 69, "accepted_drafts": 56,
       "tool_calls": 1, "grammar_fixes": 0, "session_key": "3f9a01c2", "session_slot": "own"
     }
@@ -110,6 +111,7 @@ Read-only JSON snapshot (`Cache-Control: no-store`). Query parameters: `?recent=
 ```
 
 Field semantics (defined in `apps/flyx-server/telemetry.cpp`):
+- `recent[].grammar_ms` measures the reply grammar lookups before queueing and during session preparation, including compilation. `grammar_cached` is true when the request used a previously compiled grammar without a cache miss. Requests that skip both lookups report zero and false. Both fields also appear under `timing` in `/v1/requests`. Token masks are built as sampling needs them and are outside this measurement.
 - `model.draft_weights` reports the active drafter weight precision (`"nvfp4"`, `"q8"`, `"exact"`, or `null` when no neural drafter is active or on `cpu_ref`). The compatibility fields `model.degraded` and `load.degraded` always contain empty arrays. A load that cannot honor the selected configuration fails.
 - `model.vision`, `model.vision_device`, `model.vision_quant`, `model.vision_max_tokens`: Whether a vision encoder is loaded (`true`/`false`), where its weights live (`"disk"`, `"host"`, `"gpu"`, `"auto"`), its linear quantization mode (`"q8"`, `"exact"`, `"nvfp4"`), and any per-image token cap (`0` = auto). `load.vision_projector` reports `{"from", "size"}` for a companion `mmproj` file, or `null` when absent or vision is off.
 - `model.max_sessions` is the resident slot ceiling. `model.full_context_sessions` is the estimated number of simultaneous full contexts at load, capped by that ceiling. Paged sessions share physical capacity. The scheduler checks the actual request lengths and live mappings before admission.

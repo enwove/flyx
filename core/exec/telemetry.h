@@ -30,6 +30,8 @@ struct RequestRecord {
   int session = 0;                // the resident session it ran in (0 = none)
   int prompt_tokens = 0, reused_tokens = 0, output_tokens = 0;
   double queue_ms = 0, prefill_ms = 0, decode_ms = 0;
+  double grammar_ms = 0;           // admission and session matcher lookups, including cold compilation
+  bool grammar_cached = false;
   double ttft_ms = -1;            // receipt to first reasoning, content or tool event; -1 without output
   double tokens_per_round = 0;
   int drafted = 0, accepted_drafts = 0;  // drafts its rounds verified, and of them the ones accepted

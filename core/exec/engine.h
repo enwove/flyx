@@ -163,6 +163,7 @@ struct EngineOptions {
   // false: the Jinja engine always (FLYX_CHAT_NATIVE=0).
   bool chat_native = true;
   bool chat_native_given = false;
+  bool prepare_reply_vocab = false;  // prepare the grammar's vocabulary alongside the model upload
   // Drafts looked up in the sequence itself when the text just written
   // appeared before, verified 15 at a time with no drafter run;
   // FLYX_LOOKUP=0 turns it off.  The output is the same either way.
@@ -596,7 +597,7 @@ class Engine {
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
   // the context's end.
   int default_max_new_tokens() const { return opt_.max_new_tokens > 0 ? opt_.max_new_tokens : model_max_new_; }
-  // The model's vocabulary as grammars see it (core/grammar), built on first use.
+  // The model's vocabulary as grammars see it (core/grammar), built at load or on first use.
   Grammar& grammar();
 
   // The model leases weights and workspace once. session_bytes() is the full-context sequence bill.
@@ -818,7 +819,7 @@ class Engine {
   std::vector<int> round_trunks_;
   std::vector<int32_t> eos_;
   int model_max_new_ = 0;  // the model file's own (default_max_new_tokens)
-  Grammar grammar_;
+  std::unique_ptr<Grammar> grammar_;
   std::mutex grammar_mu_;
   mutable vision::VisionCache vision_cache_;
   // Resolve once after model defaults, before backend open. Session capacities can change

@@ -197,6 +197,7 @@ bool Scheduler::load(std::string* err) {
   auto e = std::make_unique<Engine>();
   const int wanted = opt_.max_sessions > 0 ? opt_.max_sessions : SchedulerOptions::kDefaultSessions;
   EngineOptions load_options = eo_;
+  load_options.prepare_reply_vocab = true;
   if (store_.disk_enabled()) {
     // Disk-only caching still uses a pinned header and a bounded set of bounce buffers.
     const uint64_t staging = (SnapshotStore::kBounce + 1) * SnapshotStore::kPieceBytes;
@@ -499,9 +500,9 @@ std::shared_ptr<Job> Scheduler::submit(Request in, std::string* err, int* status
   // warm_request asks it, and compiles nothing for a reply that has none.
   auto warm = [&] {
     std::shared_lock<std::shared_mutex> lock(engine_mu_);
-    if (engine_) warm_request(*engine_, job->in_, job->prompt_);
+    return engine_ ? warm_request(*engine_, job->in_, job->prompt_) : GrammarWarmup{};
   };
-  if (!prewarm) warm();
+  if (!prewarm) job->grammar_warmup_ = warm();
   job->queued_at_ = os::now_ms();
   {
     std::lock_guard<std::mutex> lock(mu_);
@@ -776,6 +777,9 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
       ev.invalid_request = r->prepared.invalid;
       return failed(*r, std::move(ev)), Start::kOver;
     }
+    // Count both lookups once, even when this prepared request waits for a slot.
+    r->prepared.grammar_ms += job->grammar_warmup_.ms;
+    r->prepared.grammar_cached &= job->grammar_warmup_.cached;
   }
   GenerateRequest& gen = r->prepared.gen;
   // A prompt the context cannot take is the request's error, told before anything runs (the generation would find the
@@ -1003,7 +1007,7 @@ void Scheduler::finish(Running& r) {
               u.rounds ? double(res.output_tokens() - 1) / u.rounds : 0.0, looked_up.c_str(), finish_name(u.finish_reason),
               tool_calls ? (", " + std::to_string(tool_calls) + " tool calls").c_str() : "",
               r.prepared.grammar ? (" | grammar " + std::to_string(int(r.prepared.grammar_ms + 0.5)) + " ms" +
-                                    (r.prepared.grammar_cached ? " (compiled ahead)" : "") + ", " +
+                                    (r.prepared.grammar_cached ? " (cached)" : " (cold)") + ", " +
                                     std::to_string(res.grammar_fixes) + " tokens corrected").c_str()
                                  : "",
               r.prepared.gen.thinking_budget > 0
@@ -1027,6 +1031,8 @@ void Scheduler::finish(Running& r) {
   rec.accepted_drafts = u.accepted_drafts;
   rec.tool_calls = tool_calls;
   rec.grammar_fixes = res.grammar_fixes;
+  rec.grammar_ms = r.prepared.grammar_ms;
+  rec.grammar_cached = r.prepared.grammar_cached;
   rec.images = r.prepared.images;
   rec.superseded = u.finish_reason == FLYX_FINISH_CANCEL && r.job->superseded_.load();
   rec.plan_device_positions = std::min(res.plan.layout.device_positions, res.plan.layout.max_ctx);
@@ -1042,6 +1048,8 @@ void Scheduler::finish(Running& r) {
   done.result.images = rec.images;
   done.tool_calls = tool_calls;
   done.queue_ms = rec.queue_ms;
+  done.grammar_ms = rec.grammar_ms;
+  done.grammar_cached = rec.grammar_cached;
   done.tokens_per_round = rec.tokens_per_round;
   done.superseded = rec.superseded;
   r.job->push(std::move(done));

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <future>
 #include <optional>
 #include <string>
 #include <vector>
@@ -82,9 +83,14 @@ const Ids markers{Open, Close, LongOpen};
 
 std::string structural_tag(const char* format) { return std::string("{\"format\":") + format + "}"; }
 
-void atomic_literals() {
+GrammarCompiler compiler_for(const TokenizerInfo& info, bool lazy) {
+  return GrammarCompiler(info, 1, /*cache_enabled=*/!lazy, /*max_memory_bytes=*/-1,
+                         /*enable_dynamic_compilation=*/lazy);
+}
+
+void atomic_literals(bool lazy) {
   TokenizerInfo info(vocab, VocabType::RAW, std::nullopt, Ids{Stop}, false, markers);
-  GrammarCompiler compiler(info, 1);
+  auto compiler = compiler_for(info, lazy);
   auto compile = [&](const char* format) { return compiler.CompileStructuralTag(structural_tag(format)); };
 
   const Ids text{X, Y, Quote, Close};
@@ -139,18 +145,18 @@ void atomic_literals() {
   refused("dispatch key", R"({"type":"dispatch","rules":[["!xx",{"type":"const_string","value":"x"}]]})");
 }
 
-void stop_marker() {
+void stop_marker(bool lazy) {
   TokenizerInfo info(vocab, VocabType::RAW, std::nullopt, Ids{Stop, Close}, false, markers);
-  GrammarCompiler compiler(info, 1);
+  auto compiler = compiler_for(info, lazy);
   // Both alternatives use the stop marker. Only the second can end on it.
   auto grammar = compiler.CompileStructuralTag(structural_tag(R"({"type":"or","elements":[
       {"type":"const_string","value":"yy!"},{"type":"const_string","value":"xyy"}]})"));
   reply("stop marker", grammar, {{X, {X}}, {Close, {Close}}}, {});
 }
 
-void byte_literals() {
+void byte_literals(bool lazy) {
   TokenizerInfo info(vocab, VocabType::RAW, std::nullopt, Ids{Stop});
-  GrammarCompiler compiler(info, 1);
+  auto compiler = compiler_for(info, lazy);
   auto tag = compiler.CompileStructuralTag(structural_tag(
       R"({"type":"tag","begin":"xx","end":"yy","content":{"type":"const_string","value":"!"}})"));
   reply("byte tag", tag, {{X, {X, Open}}, {X, {X}}, {Bang, {Bang}}, {Close, {Y, Close}}}, {Stop});
@@ -160,12 +166,12 @@ void byte_literals() {
   reply("byte trigger", triggered, {{Y, gap}, {Open, gap}, {Bang, {Bang}}, {Y, {Y, Close}}, {Y, {Y}}}, {Stop});
 }
 
-void subtree_ranges() {
+void subtree_ranges(bool lazy) {
   enum { Eos, A, B, C, Ab, Acab, Ac };
   std::vector<std::string> tokens{"", "a", "b", "c", "ab", "acab"};
   auto check = [&](const char* name, const Ids& atomic, const Ids& allowed) {
     TokenizerInfo info(tokens, VocabType::RAW, std::nullopt, Ids{Eos}, false, atomic);
-    GrammarCompiler compiler(info, 1);
+    auto compiler = compiler_for(info, lazy);
     reply(name, compiler.CompileGrammar(R"(root ::= "acab")"), {{Acab, allowed}}, {Eos});
   };
   check("subtree without ac", {}, {A, Acab});
@@ -174,14 +180,44 @@ void subtree_ranges() {
   check("subtree with atomic ac", {Ac}, {A, Acab});
 }
 
+// Independent sessions can first need a mask at different points in the same compiled tag. Compare
+// each complete bitmask with eager compilation, including inside a UTF-8 character and a repetition.
+void shared_masks() {
+  auto tokens = vocab;
+  enum { Lead = Stop + 1, Middle, Last, Whole };
+  tokens.insert(tokens.end(), {"\xe6", "\xb5", "\xb7", "\xe6\xb5\xb7", "xxx", "xy"});
+  TokenizerInfo info(tokens, VocabType::RAW, std::nullopt, Ids{Stop}, false, markers);
+  const auto tag = structural_tag(R"({"type":"tag","begin":"xx","end":"yy","content":{
+      "type":"json_schema","json_schema":{"type":"string","minLength":2,"maxLength":4}}})");
+  const auto eager = compiler_for(info, false).CompileStructuralTag(tag);
+  const auto lazy = compiler_for(info, true).CompileStructuralTag(tag);
+  auto compare = [&](Ids ids) {
+    GrammarMatcher reference(eager), actual(lazy);
+    for (int id : ids) {
+      if (mask(actual, info.GetVocabSize()) != mask(reference, info.GetVocabSize())) return false;
+      if (!reference.AcceptToken(id) || !actual.AcceptToken(id)) return false;
+    }
+    return actual.IsTerminated() && reference.IsTerminated();
+  };
+  auto split = std::async(std::launch::async, compare, Ids{Open, Quote, Lead, Middle, Last, X, Quote, Close, Stop});
+  const bool whole = compare({Open, Quote, Whole, X, Y, Y, Quote, Close, Stop});
+  if (!split.get() || !whole) {
+    std::printf("FAIL cached masks across sessions\n");
+    ++failures;
+  }
+}
+
 }  // namespace
 
 int main() {
   try {
-    subtree_ranges();
-    atomic_literals();
-    stop_marker();
-    byte_literals();
+    for (bool lazy : {false, true}) {
+      subtree_ranges(lazy);
+      atomic_literals(lazy);
+      stop_marker(lazy);
+      byte_literals(lazy);
+    }
+    shared_masks();
   } catch (const std::exception& e) {
     std::printf("FAIL %s\n", e.what());
     return 1;
