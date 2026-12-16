@@ -9,11 +9,18 @@
 // scanning the file for its objects.  Encrypted files are refused.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLYX_PDF_SSE2 1
+#else
+#define FLYX_PDF_SSE2 0
+#endif
 
 #include "core/document/formats.h"
 #include "core/document/inflate.h"
@@ -80,6 +87,94 @@ inline bool ws(uint8_t c) { return kCharClass[c] == 1; }
 inline bool delim(uint8_t c) { return kCharClass[c] == 2; }
 inline bool regular(uint8_t c) { return kCharClass[c] == 0; }
 inline int hexval(uint8_t c) { return kHexVal[c]; }
+
+// Decode PDF hex digits in [p, p + end), skipping whitespace/non-hex and padding an odd final nibble with 0.
+void decode_hex_bytes(const uint8_t* p, size_t end, std::string* out) {
+  constexpr size_t kBuf = 1024;
+  char buf[kBuf];
+  size_t bn = 0;
+  auto flush = [&]() {
+    if (bn) {
+      out->append(buf, bn);
+      bn = 0;
+    }
+  };
+  if (end >= 32) out->reserve(out->size() + std::min<size_t>((end + 1) / 2, 65536));
+  int hi = -1;
+  size_t i = 0;
+  while (i < end) {
+    if (hi < 0) {
+      while (i + 8 <= end && bn + 4 <= kBuf) {
+        const int d0 = kHexVal[p[i]], d1 = kHexVal[p[i + 1]];
+        const int d2 = kHexVal[p[i + 2]], d3 = kHexVal[p[i + 3]];
+        const int d4 = kHexVal[p[i + 4]], d5 = kHexVal[p[i + 5]];
+        const int d6 = kHexVal[p[i + 6]], d7 = kHexVal[p[i + 7]];
+        if ((d0 | d1 | d2 | d3 | d4 | d5 | d6 | d7) < 0) break;
+        buf[bn] = char((d0 << 4) | d1);
+        buf[bn + 1] = char((d2 << 4) | d3);
+        buf[bn + 2] = char((d4 << 4) | d5);
+        buf[bn + 3] = char((d6 << 4) | d7);
+        bn += 4;
+        i += 8;
+      }
+      while (i + 2 <= end && bn < kBuf) {
+        const int d0 = kHexVal[p[i]], d1 = kHexVal[p[i + 1]];
+        if ((d0 | d1) < 0) break;
+        buf[bn++] = char((d0 << 4) | d1);
+        i += 2;
+      }
+      if (bn >= kBuf - 4) flush();
+      if (i >= end) break;
+    }
+    const int d = kHexVal[p[i++]];
+    if (d < 0) continue;
+    if (hi < 0) {
+      hi = d;
+    } else {
+      if (bn == kBuf) flush();
+      buf[bn++] = char((hi << 4) | d);
+      hi = -1;
+    }
+  }
+  if (hi >= 0) {
+    if (bn == kBuf) flush();
+    buf[bn++] = char(hi << 4);
+  }
+  flush();
+}
+
+#if FLYX_PDF_SSE2
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+size_t scan_literal_run_wide(const uint8_t* p, size_t n) noexcept {
+  const __m128i v_bs = _mm_set1_epi8('\\');
+  const __m128i v_lp = _mm_set1_epi8('(');
+  const __m128i v_rp = _mm_set1_epi8(')');
+  size_t run = 0;
+  while (run + 16 <= n) {
+    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + run));
+    const __m128i m =
+        _mm_or_si128(_mm_cmpeq_epi8(v, v_bs), _mm_or_si128(_mm_cmpeq_epi8(v, v_lp), _mm_cmpeq_epi8(v, v_rp)));
+    const unsigned mask = unsigned(_mm_movemask_epi8(m));
+    if (mask != 0) return run + size_t(std::countr_zero(mask));
+    run += 16;
+  }
+  while (run < n && p[run] != '\\' && p[run] != '(' && p[run] != ')') ++run;
+  return run;
+}
+#endif
+
+inline size_t scan_literal_run(const uint8_t* p, size_t n) noexcept {
+#if FLYX_PDF_SSE2
+  if (n >= 16) return scan_literal_run_wide(p, n);
+#endif
+  size_t run = 0;
+  while (run < n && p[run] != '\\' && p[run] != '(' && p[run] != ')') ++run;
+  return run;
+}
 
 const uint8_t* find_bytes(const uint8_t* p, const uint8_t* end, const char* needle, size_t nlen) {
   if (nlen == 0) return p;
@@ -211,10 +306,11 @@ struct Lexer {
     int depth = 1;
     while (i < n) {
       // A run of ordinary bytes at once.
-      size_t run = i;
-      while (run < n && p[run] != '\\' && p[run] != '(' && p[run] != ')') ++run;
-      out->append(reinterpret_cast<const char*>(p) + i, run - i);
-      i = run;
+      const size_t span = scan_literal_run(p + i, n - i);
+      if (span > 0) {
+        out->append(reinterpret_cast<const char*>(p) + i, span);
+        i += span;
+      }
       if (i >= n) break;
       const uint8_t c = p[i++];
       if (c == '\\') {
@@ -255,29 +351,8 @@ struct Lexer {
     const size_t from = i++;
     const auto* end_ptr = static_cast<const uint8_t*>(std::memchr(p + i, '>', n - i));
     const size_t end = end_ptr ? size_t(end_ptr - p) : n;
-    if (end > i) out->reserve(out->size() + std::min<size_t>((end - i + 1) / 2, 4096));
-    int hi = -1;
-    while (i < end) {
-      if (hi < 0 && i + 1 < end) {
-        const int d0 = hexval(p[i]);
-        const int d1 = hexval(p[i + 1]);
-        if (d0 >= 0 && d1 >= 0) {
-          out->push_back(char((d0 << 4) | d1));
-          i += 2;
-          continue;
-        }
-      }
-      const int d = hexval(p[i++]);
-      if (d < 0) continue;
-      if (hi < 0) {
-        hi = d;
-      } else {
-        out->push_back(char((hi << 4) | d));
-        hi = -1;
-      }
-    }
-    if (hi >= 0) out->push_back(char(hi << 4));
-    if (i < n) ++i;
+    decode_hex_bytes(p + i, end - i, out);
+    i = end < n ? end + 1 : end;
     scanned(from);
   }
   void name(std::string* out) {
@@ -438,55 +513,72 @@ bool ascii_hex(std::string_view in, std::string* out) {
   const auto* p = reinterpret_cast<const uint8_t*>(in.data());
   const auto* end_ptr = static_cast<const uint8_t*>(std::memchr(p, '>', in.size()));
   const size_t end = end_ptr ? size_t(end_ptr - p) : in.size();
-  out->reserve(out->size() + std::min<size_t>((end + 1) / 2, 65536));
-  int hi = -1;
-  size_t i = 0;
-  while (i < end) {
-    if (hi < 0 && i + 1 < end) {
-      const int d0 = hexval(p[i]);
-      const int d1 = hexval(p[i + 1]);
-      if (d0 >= 0 && d1 >= 0) {
-        out->push_back(char((d0 << 4) | d1));
-        i += 2;
-        continue;
-      }
-    }
-    const int d = hexval(p[i++]);
-    if (d < 0) continue;
-    if (hi < 0) {
-      hi = d;
-    } else {
-      out->push_back(char((hi << 4) | d));
-      hi = -1;
-    }
-  }
-  if (hi >= 0) out->push_back(char(hi << 4));
+  decode_hex_bytes(p, end, out);
   return true;
 }
 
 bool ascii85(std::string_view in, std::string* out) {
+  const auto* p = reinterpret_cast<const uint8_t*>(in.data());
+  const auto* end_ptr = static_cast<const uint8_t*>(std::memchr(p, '~', in.size()));
+  const size_t n = end_ptr ? size_t(end_ptr - p) : in.size();
+  if (n >= 32) out->reserve(out->size() + std::min<size_t>((n / 5) * 4 + 4, 65536));
+  constexpr size_t kBuf = 1024;
+  char buf[kBuf];
+  size_t bn = 0;
+  auto flush = [&]() {
+    if (bn) {
+      out->append(buf, bn);
+      bn = 0;
+    }
+  };
+  auto put4 = [&](uint32_t v) {
+    if (bn + 4 > kBuf) flush();
+    buf[bn] = char(v >> 24);
+    buf[bn + 1] = char((v >> 16) & 0xff);
+    buf[bn + 2] = char((v >> 8) & 0xff);
+    buf[bn + 3] = char(v & 0xff);
+    bn += 4;
+  };
   uint32_t group = 0;
   int k = 0;
-  for (size_t i = 0; i < in.size(); ++i) {
-    const uint8_t c = uint8_t(in[i]);
-    if (c == '~') break;
+  size_t i = 0;
+  while (i < n) {
+    if (k == 0) {
+      while (i + 5 <= n) {
+        const uint32_t c0 = uint32_t(p[i]) - '!';
+        const uint32_t c1 = uint32_t(p[i + 1]) - '!';
+        const uint32_t c2 = uint32_t(p[i + 2]) - '!';
+        const uint32_t c3 = uint32_t(p[i + 3]) - '!';
+        const uint32_t c4 = uint32_t(p[i + 4]) - '!';
+        if (c0 >= 85u || c1 >= 85u || c2 >= 85u || c3 >= 85u || c4 >= 85u) break;
+        put4((((c0 * 85u + c1) * 85u + c2) * 85u + c3) * 85u + c4);
+        i += 5;
+      }
+      if (i >= n) break;
+    }
+    const uint8_t c = p[i++];
     if (ws(c)) continue;
     if (c == 'z' && k == 0) {
-      out->append(4, '\0');
+      put4(0);
       continue;
     }
-    if (c < '!' || c > 'u') return false;
-    group = group * 85 + (c - '!');
+    if (c < '!' || c > 'u') {
+      flush();
+      return false;
+    }
+    group = group * 85u + uint32_t(c - '!');
     if (++k == 5) {
-      for (int s = 24; s >= 0; s -= 8) out->push_back(char((group >> s) & 0xff));
+      put4(group);
       group = 0;
       k = 0;
     }
   }
   if (k > 1) {
-    for (int pad = k; pad < 5; ++pad) group = group * 85 + 84;
-    for (int b = 0; b < k - 1; ++b) out->push_back(char((group >> (24 - 8 * b)) & 0xff));
+    for (int pad = k; pad < 5; ++pad) group = group * 85u + 84u;
+    if (bn + 4 > kBuf) flush();
+    for (int b = 0; b < k - 1; ++b) buf[bn++] = char((group >> (24 - 8 * b)) & 0xff);
   }
+  flush();
   return true;
 }
 
@@ -510,53 +602,111 @@ bool run_length(std::string_view in, std::string* out, size_t limit) {
 
 // LZW as TIFF and PDF write it: 9 to 12 bit codes, 256 clears, 257 ends.
 bool lzw(std::string_view in, bool early, std::string* out, size_t limit) {
-  std::vector<std::pair<int, uint8_t>> table;  // prefix code, last byte
-  std::string entry, prev;
-  auto reset = [&] {
-    table.clear();
-    for (int c = 0; c < 258; ++c) table.push_back({-1, uint8_t(c)});
+  int16_t prefix[4096];
+  uint8_t suffix[4096];
+  char rev[4098];
+  for (int c = 0; c < 258; ++c) {
+    prefix[c] = -1;
+    suffix[c] = uint8_t(c);
+  }
+  int tbl_size = 258;
+  const auto* p = reinterpret_cast<const uint8_t*>(in.data());
+  const size_t n = in.size();
+  const size_t cap_left = limit - std::min(out->size(), limit);
+  out->reserve(out->size() + std::min<size_t>(n * 2, std::min<size_t>(cap_left, 65536)));
+  char obuf[1024];
+  size_t obn = 0;
+  size_t total = out->size();
+  auto flush = [&]() {
+    if (obn) {
+      out->append(obuf, obn);
+      obn = 0;
+    }
   };
-  auto spell = [&](int code, std::string* s) {
-    s->clear();
-    for (int c = code; c >= 0 && s->size() <= 4096; c = table[size_t(c)].first)
-      s->push_back(char(table[size_t(c)].second));
-    std::reverse(s->begin(), s->end());
-  };
-  reset();
-  uint32_t buf = 0;
+  uint64_t buf = 0;
   int bits = 0, width = 9, last = -1;
   size_t i = 0;
   for (;;) {
-    while (bits < width && i < in.size()) {
-      buf = (buf << 8) | uint8_t(in[i++]);
-      bits += 8;
+    if (bits < width) {
+      if (i + 4 <= n && bits <= 32) {
+        const uint32_t w = (uint32_t(p[i]) << 24) | (uint32_t(p[i + 1]) << 16) | (uint32_t(p[i + 2]) << 8) | p[i + 3];
+        buf = (buf << 32) | w;
+        bits += 32;
+        i += 4;
+      } else {
+        while (bits < width && i < n) {
+          buf = (buf << 8) | p[i++];
+          bits += 8;
+        }
+      }
+      if (bits < width) break;
     }
-    if (bits < width) break;
-    const int code = int((buf >> (bits - width)) & ((1u << width) - 1));
+    const int code = int((buf >> (bits - width)) & ((uint64_t(1) << width) - 1));
     bits -= width;
     if (code == 256) {
-      reset();
+      tbl_size = 258;
       width = 9;
       last = -1;
       continue;
     }
     if (code == 257) break;
-    if (code < int(table.size())) {
-      spell(code, &entry);
-      if (last >= 0 && table.size() < 4096) table.push_back({last, uint8_t(entry[0])});
-    } else if (code == int(table.size()) && last >= 0) {
-      spell(last, &entry);
-      entry.push_back(entry[0]);
-      if (table.size() < 4096) table.push_back({last, uint8_t(entry[0])});
+    if (code < 256) {
+      if (total + 1 > limit) {
+        flush();
+        return false;
+      }
+      if (obn == sizeof(obuf)) flush();
+      obuf[obn++] = char(code);
+      ++total;
+      if (last >= 0 && tbl_size < 4096) {
+        prefix[tbl_size] = int16_t(last);
+        suffix[tbl_size] = uint8_t(code);
+        ++tbl_size;
+      }
     } else {
-      return !out->empty();
+      const bool kw = (code == tbl_size && last >= 0);
+      if (code > tbl_size || (code == tbl_size && last < 0)) {
+        flush();
+        return total > 0;
+      }
+      char* end_r = rev + 4097;
+      char* cur = end_r;
+      int c = kw ? last : code;
+      while (c >= 0 && cur > rev) {
+        *--cur = char(suffix[c]);
+        c = prefix[c];
+      }
+      const uint8_t first_ch = uint8_t(*cur);
+      if (kw) *end_r++ = char(first_ch);
+      const size_t elen = size_t(end_r - cur);
+      if (last >= 0 && tbl_size < 4096) {
+        prefix[tbl_size] = int16_t(last);
+        suffix[tbl_size] = first_ch;
+        ++tbl_size;
+      }
+      if (total + elen > limit) {
+        flush();
+        return false;
+      }
+      total += elen;
+      if (elen <= sizeof(obuf) - obn) {
+        std::memcpy(obuf + obn, cur, elen);
+        obn += elen;
+      } else {
+        flush();
+        if (elen <= sizeof(obuf)) {
+          std::memcpy(obuf, cur, elen);
+          obn = elen;
+        } else {
+          out->append(cur, elen);
+        }
+      }
     }
-    if (out->size() + entry.size() > limit) return false;
-    *out += entry;
     last = code;
-    const size_t next = table.size() + (early ? 1 : 0);
-    width = next >= 4096 ? 12 : next >= 2048 ? 12 : next >= 1024 ? 11 : next >= 512 ? 10 : 9;
+    const int next = tbl_size + (early ? 1 : 0);
+    width = next >= 2048 ? 12 : next >= 1024 ? 11 : next >= 512 ? 10 : 9;
   }
+  flush();
   return true;
 }
 

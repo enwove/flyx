@@ -256,6 +256,32 @@ Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vect
         lit = &literal_code;
         dist = &distance_code;
       }
+      auto decode_slow_match = [&](int sym) -> Inflated {
+        sym -= 257;
+        if (sym >= 29) return Inflated::kCorrupt;
+        uint32_t extra = 0;
+        if (!bits.get(kLengthExtra[sym], &extra)) return Inflated::kTruncated;
+        const size_t len = kLengthBase[sym] + extra;
+        const int dsym = bits.decode(*dist);
+        if (dsym < 0) return stopped();
+        if (dsym >= 30) return Inflated::kCorrupt;
+        if (!bits.get(kDistExtra[dsym], &extra)) return Inflated::kTruncated;
+        const size_t distance = kDistBase[dsym] + extra;
+        if (distance > out->size() - base) return Inflated::kCorrupt;
+        const size_t take = room(len) ? len : limit - (out->size() - base);
+        const size_t pos = out->size();
+        out->resize(pos + take);
+        uint8_t* dst = out->data() + pos;
+        const uint8_t* src = dst - distance;
+        if (distance >= take) {
+          std::memcpy(dst, src, take);
+        } else if (distance == 1) {
+          std::memset(dst, src[0], take);
+        } else {
+          for (size_t k = 0; k < take; ++k) dst[k] = src[k];
+        }
+        return take < len ? Inflated::kLimit : Inflated::kOk;
+      };
       // Fast path: keep bitbuffer and direct output pointer in registers while >= 8 input bytes and >= 274 output
       // bytes of headroom remain (max match 258 + 16-byte wild-copy slack). Zero-overhead literal & SIMD-friendly LZ77
       // copies, with L2-sized chunks so std::vector::resize zero-fill never streams cold memory or overshoots output.
@@ -350,26 +376,8 @@ Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vect
                   break;
                 }
                 sync_out();
-                sym -= 257;
-                if (sym >= 29) return Inflated::kCorrupt;
-                uint32_t extra = 0;
-                if (!bits.get(kLengthExtra[sym], &extra)) return Inflated::kTruncated;
-                const size_t len = kLengthBase[sym] + extra;
-                const int dsym = bits.decode(*dist);
-                if (dsym < 0) return stopped();
-                if (dsym >= 30) return Inflated::kCorrupt;
-                if (!bits.get(kDistExtra[dsym], &extra)) return Inflated::kTruncated;
-                const size_t distance = kDistBase[dsym] + extra;
-                if (distance > out->size() - base) return Inflated::kCorrupt;
-                const size_t take = room(len) ? len : limit - (out->size() - base);
-                const size_t pos = out->size();
-                out->resize(pos + take);
-                uint8_t* dst = out->data() + pos;
-                const uint8_t* src = dst - distance;
-                if (distance >= take) std::memcpy(dst, src, take);
-                else if (distance == 1) std::memset(dst, src[0], take);
-                else for (size_t k = 0; k < take; ++k) dst[k] = src[k];
-                if (take < len) return Inflated::kLimit;
+                const Inflated st = decode_slow_match(sym);
+                if (st != Inflated::kOk) return st;
                 goto next_fast_chunk;
               }
             }
@@ -489,30 +497,8 @@ Inflated inflate(const uint8_t* in, size_t n, bool zlib, size_t limit, std::vect
           continue;
         }
         if (sym == 256) break;
-        sym -= 257;
-        if (sym >= 29) return Inflated::kCorrupt;
-        uint32_t extra = 0;
-        if (!bits.get(kLengthExtra[sym], &extra)) return Inflated::kTruncated;
-        const size_t len = kLengthBase[sym] + extra;
-        const int dsym = bits.decode(*dist);
-        if (dsym < 0) return stopped();
-        if (dsym >= 30) return Inflated::kCorrupt;
-        if (!bits.get(kDistExtra[dsym], &extra)) return Inflated::kTruncated;
-        const size_t distance = kDistBase[dsym] + extra;
-        if (distance > out->size() - base) return Inflated::kCorrupt;
-        const size_t take = room(len) ? len : limit - (out->size() - base);
-        const size_t pos = out->size();
-        out->resize(pos + take);
-        uint8_t* dst = out->data() + pos;
-        const uint8_t* src = dst - distance;
-        if (distance >= take) {
-          std::memcpy(dst, src, take);
-        } else if (distance == 1) {
-          std::memset(dst, src[0], take);
-        } else {
-          for (size_t k = 0; k < take; ++k) dst[k] = src[k];
-        }
-        if (take < len) return Inflated::kLimit;
+        const Inflated st = decode_slow_match(sym);
+        if (st != Inflated::kOk) return st;
       }
     } else {
       return Inflated::kCorrupt;
