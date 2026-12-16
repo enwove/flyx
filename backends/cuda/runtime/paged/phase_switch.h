@@ -1,6 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Phase transition executor for PagedRuntime: handles direct-hold preservation, fixed-VA/pool allocation with
-// atomic M-7 rollback, retiring D2H / D2D relocation / wave swaps, metadata commit, and post-commit H2D/host setup.
+// atomic M-7 rollback, retiring D2H / D2D relocation / in-place pool swaps (ordered per conflicting copy batch by
+// transfer_schedule.h's CopyLaneHazards, not by draining both streams per wave), metadata commit, and post-commit
+// H2D/host setup.
 #pragma once
 
 #include "backends/cuda/runtime/paged/plan_translate.h"
