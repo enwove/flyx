@@ -6,6 +6,13 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define FLYX_UTF8_SSE2 1
+#else
+#define FLYX_UTF8_SSE2 0
+#endif
+
 namespace flyx {
 
 // Decode one UTF-8 scalar from [p, p + len) per RFC 3629 (matching utf8proc_iterate).
@@ -62,27 +69,56 @@ inline size_t utf8_char_bytes(std::string_view text) noexcept {
   return decode_utf8_char(reinterpret_cast<const uint8_t*>(text.data()), text.size());
 }
 
-inline bool is_ascii(std::string_view text) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(text.data());
-  size_t i = 0;
-  const size_t n = text.size();
-  while (i + 8 <= n) {
-    uint64_t w;
-    std::memcpy(&w, p + i, 8);
-    if (w & 0x8080808080808080ULL) return false;
-    i += 8;
+namespace detail {
+
+inline bool is_ascii_small(const uint8_t* p, size_t n) noexcept {
+  if (n >= 8) {
+    uint64_t w0, w1;
+    std::memcpy(&w0, p, 8);
+    std::memcpy(&w1, p + n - 8, 8);
+    return ((w0 | w1) & 0x8080808080808080ULL) == 0;
   }
-  while (i < n) {
+  for (size_t i = 0; i < n; ++i)
     if (p[i] >= 0x80) return false;
-    ++i;
-  }
   return true;
 }
 
-inline bool valid_utf8(std::string_view text, size_t* bad_offset = nullptr) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(text.data());
-  const size_t n = text.size();
+// Precondition: n >= 16. Returns n if all bytes in [p, p + n) are ASCII; else an offset <= first non-ASCII byte.
+inline size_t ascii_prefix_floor_16(const uint8_t* p, size_t n) noexcept {
   size_t i = 0;
+#if FLYX_UTF8_SSE2
+  while (i + 64 <= n) {
+    const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+    const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 16));
+    const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 32));
+    const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 48));
+    if (_mm_movemask_epi8(_mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3))) != 0) return i;
+    i += 64;
+  }
+  while (i + 16 <= n) {
+    if (_mm_movemask_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i))) != 0) return i;
+    i += 16;
+  }
+  return _mm_movemask_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p + n - 16))) == 0 ? n : i;
+#else
+  while (i + 8 <= n) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    if (w & 0x8080808080808080ULL) return i;
+    i += 8;
+  }
+  uint64_t tail;
+  std::memcpy(&tail, p + n - 8, 8);
+  return (tail & 0x8080808080808080ULL) == 0 ? n : i;
+#endif
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+inline bool valid_utf8_slow(const uint8_t* p, size_t n, size_t i, size_t* bad_offset) noexcept {
   while (i < n) {
     while (i + 8 <= n) {
       uint64_t w;
@@ -92,14 +128,34 @@ inline bool valid_utf8(std::string_view text, size_t* bad_offset = nullptr) noex
     }
     while (i < n && p[i] < 0x80) ++i;
     if (i >= n) break;
-    const size_t step = decode_utf8_char(p + i, n - i);
-    if (!step) {
-      if (bad_offset) *bad_offset = i;
-      return false;
-    }
-    i += step;
+    do {
+      const size_t step = decode_utf8_char(p + i, n - i);
+      if (!step) {
+        if (bad_offset) *bad_offset = i;
+        return false;
+      }
+      i += step;
+    } while (i < n && p[i] >= 0x80);
   }
   return true;
 }
+
+}  // namespace detail
+
+inline bool is_ascii(std::string_view text) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(text.data());
+  const size_t n = text.size();
+  return n < 16 ? detail::is_ascii_small(p, n) : detail::ascii_prefix_floor_16(p, n) == n;
+}
+
+inline bool valid_utf8(std::string_view text, size_t* bad_offset = nullptr) noexcept {
+  const auto* p = reinterpret_cast<const uint8_t*>(text.data());
+  const size_t n = text.size();
+  if (n < 16) return detail::is_ascii_small(p, n) || detail::valid_utf8_slow(p, n, 0, bad_offset);
+  const size_t i = detail::ascii_prefix_floor_16(p, n);
+  return i == n || detail::valid_utf8_slow(p, n, i, bad_offset);
+}
+
+#undef FLYX_UTF8_SSE2
 
 }  // namespace flyx
