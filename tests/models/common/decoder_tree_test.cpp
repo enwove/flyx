@@ -1216,8 +1216,10 @@ int main() {
       flyx_mlp_block& f = d.blocks[size_t(b)].mlp;
       f.act = FLYX_MOE_GELU_TANH, f.has_post_norm = 1, f.post_norm = d.norm(H);
     }
-    flyx_mlp_block& dense = d.blocks[size_t(g.ffns[0])].mlp;
-    dense.has_out_scale = 1, dense.out_scale = d.w({1});
+    {
+      flyx_mlp_block& dense = d.blocks[size_t(g.ffns[0])].mlp;
+      dense.has_out_scale = 1, dense.out_scale = d.w({1});
+    }
     const int beside = g.ffns[1];
     g.ffns[1] = oss_moe(d);
     flyx_moe_block& e = d.blocks[size_t(g.ffns[1])].moe;
@@ -1237,6 +1239,8 @@ int main() {
     const auto& gl = t.children[1].children;
     const flyx_attn_block& ga = gd.blocks[size_t(g.global_attn)].attn;
     const flyx_mlp_block& gm = gd.blocks[size_t(beside)].mlp;
+    // Read after every append: oss_moe(d) may reallocate d.blocks.
+    const flyx_mlp_block& dense = gd.blocks[size_t(g.ffns[0])].mlp;
     check(gl.size() == 2 && gl[1].children[0].weights.at(0).bytes ==
                                 bytes({ga.norm.w, ga.q, ga.k, ga.o, ga.post_norm.w}),
           "Gemma 4's global attention: its norm after o counted, no v of its own");
