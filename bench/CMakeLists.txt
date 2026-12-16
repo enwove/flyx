@@ -9,12 +9,16 @@
 #   tree/        what a round verifying a tree of drafts costs, by width and shape (tree_bench)
 add_executable(tree_bench tree/tree_bench.cpp)
 target_link_libraries(tree_bench PRIVATE flyx_core)
+target_precompile_headers(tree_bench REUSE_FROM flyx_test_pch)
 add_executable(wide_rounds tree/wide_rounds.cpp)  # lookup rounds of more rows replayed on a reply
 target_link_libraries(wide_rounds PRIVATE flyx_core)
+target_precompile_headers(wide_rounds REUSE_FROM flyx_test_pch)
 add_executable(kld quality/kld.cpp)  # next-token distributions against a saved reference
 target_link_libraries(kld PRIVATE flyx_core)
+target_precompile_headers(kld REUSE_FROM flyx_test_pch)
 add_executable(resource_report resource/resource_report.cpp)  # a model's resource manifest walked on the CPU (JSON)
 target_link_libraries(resource_report PRIVATE flyx_core)
+target_precompile_headers(resource_report REUSE_FROM flyx_test_pch)
 
 if(FLYX_ENABLE_DV)
   # DV's rounds chosen by SpecController, replayed on pinned runs' rounds: core's controller, built with
