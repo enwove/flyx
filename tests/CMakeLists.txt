@@ -402,24 +402,21 @@ set_tests_properties(inkling2_cpu_ref PROPERTIES FIXTURES_SETUP inkling2_models)
 flyx_add_py_test(inkling2_vision_reference ${CMAKE_CURRENT_SOURCE_DIR}/e2e/inkling2_vision.py
                  ARGS ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref FIXTURES inkling2_models)
 
-flyx_add_unit_test(sampling_defaults_test apps/common/sampling_defaults_test.cpp)
-target_sources(sampling_defaults_test PRIVATE ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp)
+flyx_add_unit_test(sampling_defaults_test apps/common/sampling_defaults_test.cpp flyx_app_support)
 flyx_register_test(sampling_defaults sampling_defaults_test)
 
-add_executable(numbers_test apps/common/numbers_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp)
-target_include_directories(numbers_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
-add_executable(model_source_test apps/common/model_source_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp
-               ${CMAKE_SOURCE_DIR}/apps/common/engine_flags.cpp ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp
-               ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp)
-target_link_libraries(model_source_test PRIVATE flyx_core)
-add_executable(known_drafters_test apps/common/known_drafters_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
-target_link_libraries(known_drafters_test PRIVATE flyx_core)
-add_executable(pick_tier_test apps/common/pick_tier_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp)
-target_link_libraries(pick_tier_test PRIVATE flyx_core)
-add_executable(drafter_speeds_test apps/flyx-server/drafter_speeds_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp)
-target_link_libraries(drafter_speeds_test PRIVATE flyx_core)
-add_executable(hub_search_test apps/flyx-server/hub_search_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/hub_search.cpp)
-target_link_libraries(hub_search_test PRIVATE flyx_core Threads::Threads)
+add_executable(numbers_test apps/common/numbers_test.cpp)
+target_link_libraries(numbers_test PRIVATE flyx_app_support)
+add_executable(model_source_test apps/common/model_source_test.cpp)
+target_link_libraries(model_source_test PRIVATE flyx_app_support)
+add_executable(known_drafters_test apps/common/known_drafters_test.cpp)
+target_link_libraries(known_drafters_test PRIVATE flyx_app_support)
+add_executable(pick_tier_test apps/common/pick_tier_test.cpp)
+target_link_libraries(pick_tier_test PRIVATE flyx_app_support)
+add_executable(drafter_speeds_test apps/flyx-server/drafter_speeds_test.cpp)
+target_link_libraries(drafter_speeds_test PRIVATE flyx_app_support)
+add_executable(hub_search_test apps/flyx-server/hub_search_test.cpp)
+target_link_libraries(hub_search_test PRIVATE flyx_app_support)
 add_executable(strata_snapshot_test backends/cuda/strata_snapshot_test.cpp)
 target_include_directories(strata_snapshot_test PRIVATE ${CMAKE_SOURCE_DIR})
 add_executable(draft_ring_test backends/cuda/draft_ring_test.cpp)
@@ -444,24 +441,14 @@ target_link_libraries(host_link_test PRIVATE Threads::Threads)
 add_executable(response_store_test apps/flyx-server/response_store_test.cpp)
 target_include_directories(response_store_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(response_store_test PRIVATE Threads::Threads)
-add_executable(request_log_test apps/flyx-server/request_log_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/request_log.cpp)
-target_include_directories(request_log_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party)
-target_link_libraries(request_log_test PRIVATE flyx_core Threads::Threads)
-add_executable(agent_launch_test apps/flyx-server/agent_launch_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/agent_launch.cpp)
-target_include_directories(agent_launch_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/third_party)
-add_executable(gpu_apps_test apps/flyx-server/gpu_apps_test.cpp ${CMAKE_SOURCE_DIR}/apps/flyx-server/gpu_apps.cpp)
-target_include_directories(gpu_apps_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party)
-target_link_libraries(gpu_apps_test PRIVATE flyx_core)
-add_executable(http_util_test apps/flyx-server/http_util_test.cpp
-                              ${CMAKE_SOURCE_DIR}/apps/flyx-server/http_util.cpp
-                              ${CMAKE_SOURCE_DIR}/apps/flyx-server/model_host.cpp
-                              ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp
-                              ${CMAKE_SOURCE_DIR}/apps/flyx-server/request_log.cpp
-                              ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp
-                              ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp
-                              ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp)
-target_include_directories(http_util_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/third_party)
-target_link_libraries(http_util_test PRIVATE flyx_core Threads::Threads)
+add_executable(request_log_test apps/flyx-server/request_log_test.cpp)
+target_link_libraries(request_log_test PRIVATE flyx_app_support)
+add_executable(agent_launch_test apps/flyx-server/agent_launch_test.cpp)
+target_link_libraries(agent_launch_test PRIVATE flyx_app_support)
+add_executable(gpu_apps_test apps/flyx-server/gpu_apps_test.cpp)
+target_link_libraries(gpu_apps_test PRIVATE flyx_app_support)
+add_executable(http_util_test apps/flyx-server/http_util_test.cpp)
+target_link_libraries(http_util_test PRIVATE flyx_app_support)
 
 add_library(flyx-test-host-kv SHARED core/session/backend_adapter.cpp)
 target_include_directories(flyx-test-host-kv PRIVATE ${CMAKE_SOURCE_DIR}/include)
@@ -484,12 +471,7 @@ add_dependencies(speed_copies_test flyx-cpu_ref)
 flyx_add_unit_test(plans_test core/plan/plans_test.cpp)
 flyx_add_unit_test(scheduler_test core/exec/scheduler_test.cpp flyx-test-host-kv)
 # A model switch in flyx serve's host: the server's model host and model sources over the tiny model.
-flyx_add_unit_test(model_host_test apps/flyx-server/model_host_test.cpp flyx-test-host-kv)
-target_sources(model_host_test PRIVATE ${CMAKE_SOURCE_DIR}/apps/flyx-server/model_host.cpp
-                                       ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp
-                                       ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp
-                                       ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp
-                                       ${CMAKE_SOURCE_DIR}/apps/flyx-server/drafter_speeds.cpp)
+flyx_add_unit_test(model_host_test apps/flyx-server/model_host_test.cpp flyx-test-host-kv flyx_app_support)
 add_dependencies(model_host_test flyx-cpu_ref)
 
 add_executable(capi_test core/exec/capi_test.cpp ${CMAKE_SOURCE_DIR}/core/exec/capi.cpp)
@@ -952,8 +934,14 @@ if(TARGET flyx-cuda)
   # kernel of the backend runs there); skipped without nvidia-smi.
   add_test(NAME gpu_preflight COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/gpu_preflight.py)
   set_tests_properties(gpu_preflight PROPERTIES FIXTURES_SETUP gpu_preflight SKIP_RETURN_CODE 77)
-  add_executable(cuda_loader_test backends/cuda/loader_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
+  # Share compiled backend.cpp objects across the 7 CUDA runtime test executables (5 plain + 2 with
+  # FLYX_TEST_DEVICE_ALLOC) instead of recompiling backend.cpp seven times per build.
+  add_library(flyx_cuda_backend_test_obj OBJECT ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(flyx_cuda_backend_test_obj PRIVATE flyx_cuda_host flyx_core)
+  add_library(flyx_cuda_backend_test_alloc_obj OBJECT ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_compile_definitions(flyx_cuda_backend_test_alloc_obj PRIVATE FLYX_TEST_DEVICE_ALLOC)
+  target_link_libraries(flyx_cuda_backend_test_alloc_obj PRIVATE flyx_cuda_host flyx_core)
+  add_executable(cuda_loader_test backends/cuda/loader_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_alloc_obj>)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   add_dependencies(unified_load_test flyx-cuda)
@@ -976,23 +964,23 @@ if(TARGET flyx-cuda)
   # The round graphs' room before expert_pack=publish packs the experts (no device): a plan no session counted priced
   # at its ceiling, no capture, the plan left to the first count after the pack; sequences, rounds and passes refused.
   add_executable(cuda_graph_pending_test backends/cuda/graph_pending_test.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_graph_pending_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_graph_pending cuda_graph_pending_test)
   # Paged VMM pool, fixed-VA object table, and walk-driven step executor.
   add_executable(paged_test backends/cuda/paged_test.cpp backends/cuda/paged_test.cu
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(paged_test PRIVATE flyx_cuda_host flyx_core)
   set_target_properties(paged_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_paged paged_test)
   # The per-sequence paged slots' one owner on a real PagedRuntime: which passes map them.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(slot_owner_cuda_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_slot_owner slot_owner_cuda_test)
   # ABI 113 on the tiny model: seq_kv_geometry against the real build, paged_kv modes, FLYX_ERR_BUSY.
   add_executable(cuda_seq_geometry_test backends/cuda/seq_geometry_cuda_test.cpp
-                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_seq_geometry_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_seq_geometry cuda_seq_geometry_test ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_seq_geometry PROPERTIES FIXTURES_REQUIRED assets)
@@ -1002,7 +990,7 @@ if(TARGET flyx-cuda)
   # its builds overlap on an idle device (the assertions hold in any interleaving); 77 without a device or CUDA VMM.
   # The second file, the tiny Inkling-2 inkling2_cpu_ref writes, has ShortConv layers: an OWNER's rewind under an OFF
   # session's plan (its windows folded in their host copies) is tested on it.
-  add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
   target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_host flyx_core Threads::Threads)
   flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx
                      ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
@@ -1011,8 +999,8 @@ if(TARGET flyx-cuda)
   set_property(TEST cuda_seq_claim APPEND PROPERTY LABELS gpu_serial)
   set_tests_properties(cuda_paged PROPERTIES SKIP_RETURN_CODE 77)
   # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).
-  add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_compile_definitions(cuda_vision_room_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
+  add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_alloc_obj>)
   target_link_libraries(cuda_vision_room_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_vision_room cuda_vision_room_test)
   set_tests_properties(cuda_vision_room PROPERTIES SKIP_RETURN_CODE 77)

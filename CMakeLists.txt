@@ -309,18 +309,24 @@ add_custom_command(OUTPUT ${FLYX_DASHBOARD_CPP}
                    DEPENDS ${FLYX_DASHBOARD_DEPS} ${CMAKE_BINARY_DIR}/generated/dashboard_files.txt
                            ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
                    COMMENT "Building the dashboard in" VERBATIM)
+# Reusable app/server support library shared by flyx-cli, flyx-standalone, and app/server unit tests so these
+# translation units (which include nlohmann/json and cpp-httplib) compile once with PCH instead of per test target.
+add_library(flyx_app_support STATIC
+    apps/flyx-server/http_util.cpp apps/flyx-server/model_host.cpp
+    apps/flyx-server/request_log.cpp apps/flyx-server/agent_launch.cpp
+    apps/flyx-server/gpu_apps.cpp apps/flyx-server/drafter_speeds.cpp
+    apps/flyx-server/hub_search.cpp
+    apps/common/sampling_defaults.cpp apps/common/engine_flags.cpp apps/common/numbers.cpp apps/common/model_source.cpp)
+target_link_libraries(flyx_app_support PUBLIC flyx_core Threads::Threads)
 # Both executables share the commands, server and dashboard. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
     apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp apps/flyx-cli/shape_flags.cpp
-    apps/flyx-server/main.cpp apps/flyx-server/http_util.cpp apps/flyx-server/openai_chat.cpp
+    apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
-    apps/flyx-server/telemetry.cpp apps/flyx-server/model_host.cpp apps/flyx-server/manage.cpp
-    apps/flyx-server/request_log.cpp apps/flyx-server/system_log.cpp apps/flyx-server/agent_launch.cpp
-    apps/flyx-server/gpu_apps.cpp apps/flyx-server/network.cpp apps/flyx-server/drafter_speeds.cpp
-    apps/flyx-server/hub_search.cpp
-    ${FLYX_DASHBOARD_CPP}
-    apps/common/sampling_defaults.cpp apps/common/engine_flags.cpp apps/common/numbers.cpp apps/common/model_source.cpp)
-target_link_libraries(flyx_cli_objects PUBLIC flyx_core Threads::Threads)
+    apps/flyx-server/telemetry.cpp apps/flyx-server/manage.cpp
+    apps/flyx-server/system_log.cpp apps/flyx-server/network.cpp
+    ${FLYX_DASHBOARD_CPP})
+target_link_libraries(flyx_cli_objects PUBLIC flyx_app_support)
 if(WIN32)
   target_sources(flyx_cli_objects PRIVATE apps/flyx-cli/flyx.rc)
   target_link_libraries(flyx_cli_objects PUBLIC iphlpapi)
@@ -346,6 +352,7 @@ set(FLYX_PCH_JSON ${CMAKE_SOURCE_DIR}/third_party/nlohmann/json.hpp)
 set(FLYX_PCH_HTTP ${CMAKE_SOURCE_DIR}/third_party/httplib/httplib.h)
 target_precompile_headers(flyx_core PRIVATE ${FLYX_PCH_JSON})
 target_precompile_headers(flyx_models PRIVATE ${FLYX_PCH_JSON})
+target_precompile_headers(flyx_app_support PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
 target_precompile_headers(flyx_cli_objects PRIVATE ${FLYX_PCH_JSON} ${FLYX_PCH_HTTP})
 
 # ---- backends: one loadable module each ---------------------------------------------
