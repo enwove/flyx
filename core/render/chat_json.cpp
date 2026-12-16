@@ -4,6 +4,7 @@
 #include <cctype>
 #include <memory>
 #include <set>
+#include <string_view>
 
 #include "core/document/document.h"
 #include "core/interfaces/options.h"
@@ -12,9 +13,16 @@
 namespace flyx {
 namespace {
 
+std::string_view str_view_or(const ojson& j, const char* key, std::string_view dflt = {}) {
+  if (!j.is_object()) return dflt;
+  const auto it = j.find(key);
+  if (it == j.end() || !it->is_string()) return dflt;
+  return it->get_ref<const std::string&>();
+}
+
 std::string str_or(const ojson& j, const char* key, const std::string& dflt = "") {
-  if (!j.is_object() || !j.contains(key) || !j[key].is_string()) return dflt;
-  return j[key].get<std::string>();
+  const std::string_view sv = str_view_or(j, key);
+  return sv.data() ? std::string(sv) : dflt;
 }
 
 // Tool-call arguments: JSON text (OpenAI) or an object; anything else, text that is not an object's included, is
@@ -41,17 +49,18 @@ bool iequals_prefix(std::string_view s, std::string_view pfx) {
   return true;
 }
 
-bool parse_image_part(const ojson& part, const std::string& type, std::shared_ptr<const ImageInput>* out,
+bool parse_image_part(const ojson& part, std::string_view type, std::shared_ptr<const ImageInput>* out,
                       std::string* err) {
   ImageInput img;
   if (type == "image_url") {
     const auto it = part.find("image_url");
     if (it == part.end()) return *err = "image_url part missing 'image_url' field", false;
-    std::string url, detail;
+    std::string_view url;
+    std::string detail;
     if (it->is_string()) {
-      url = it->get<std::string>();
+      url = it->get_ref<const std::string&>();
     } else if (it->is_object()) {
-      url = str_or(*it, "url");
+      url = str_view_or(*it, "url");
       if (it->contains("detail") && !(*it)["detail"].is_null()) {
         if (!(*it)["detail"].is_string()) return *err = "image_url.detail must be a string", false;
         detail = (*it)["detail"].get<std::string>();
@@ -62,7 +71,7 @@ bool parse_image_part(const ojson& part, const std::string& type, std::shared_pt
     if (!vision::parse_image_data_uri(url, &img, err)) return false;
     if (!interfaces::normalize_image_detail(detail, &img.detail, err)) return false;
   } else if (type == "input_image") {
-    std::string url = str_or(part, "image_url");
+    const std::string_view url = str_view_or(part, "image_url");
     if (url.empty()) return *err = "input_image part missing 'image_url' data URI", false;
     if (!vision::parse_image_data_uri(url, &img, err)) return false;
     std::string detail;
@@ -74,29 +83,30 @@ bool parse_image_part(const ojson& part, const std::string& type, std::shared_pt
   } else if (type == "image") {
     const auto src = part.find("source");
     if (src != part.end() && src->is_object()) {
-      const std::string stype = str_or(*src, "type");
+      const std::string_view stype = str_view_or(*src, "type");
       if (stype == "base64") {
-        const std::string media = str_or(*src, "media_type");
+        const std::string_view media = str_view_or(*src, "media_type");
         if (!media.empty() && !iequals_prefix(media, "image/"))
-          return *err = "image source.media_type must be image/* (got '" + media + "')", false;
-        const std::string data = str_or(*src, "data");
+          return *err = "image source.media_type must be image/* (got '" + std::string(media) + "')", false;
+        const std::string_view data = str_view_or(*src, "data");
         if (data.empty()) return *err = "image source missing base64 'data'", false;
         std::vector<uint8_t> bytes;
         if (!vision::decode_base64(data, &bytes, err)) return false;
-        if (!vision::make_image_from_bytes(std::move(bytes), media.empty() ? "image/png" : media, "", &img, err))
+        if (!vision::make_image_from_bytes(std::move(bytes), media.empty() ? "image/png" : std::string(media), "",
+                                           &img, err))
           return false;
       } else if (stype == "url") {
         return *err = "remote image URLs are not fetched; send base64 image data", false;
       } else {
         return *err = "image source.type must be 'base64'", false;
       }
-    } else if (part.contains("url") && part["url"].is_string()) {
-      if (!vision::parse_image_data_uri(part["url"].get_ref<const std::string&>(), &img, err)) return false;
+    } else if (const std::string_view url = str_view_or(part, "url"); url.data()) {
+      if (!vision::parse_image_data_uri(url, &img, err)) return false;
     } else {
       return *err = "image part missing 'source' object or 'url' data URI", false;
     }
   } else {
-    return *err = "unsupported image part type '" + type + "'", false;
+    return *err = "unsupported image part type '" + std::string(type) + "'", false;
   }
   *out = std::make_shared<ImageInput>(std::move(img));
   return true;
@@ -116,7 +126,7 @@ bool read_pages(const ojson& holder, std::string* pages, std::string* err) {
 }
 
 // A document's bytes from a URL: a data: URI only.  Remote URLs and local paths are never read, as for images.
-bool document_url(const std::string& url, document::Input* in, std::string* err) {
+bool document_url(std::string_view url, document::Input* in, std::string* err) {
   if (iequals_prefix(url, "http://") || iequals_prefix(url, "https://"))
     return *err = "remote document URLs are not fetched; send the file's data (base64, or a data: URI)", false;
   if (!iequals_prefix(url, "data:"))
@@ -128,14 +138,15 @@ bool document_url(const std::string& url, document::Input* in, std::string* err)
 }
 
 // OpenAI's file data: a data: URI, or bare base64.
-bool document_data(const std::string& data, document::Input* in, std::string* err) {
+bool document_data(std::string_view data, document::Input* in, std::string* err) {
   if (iequals_prefix(data, "data:")) return document_url(data, in, err);
   if (!document::decode_base64(data, &in->bytes, err)) return *err = "file_data is not base64: " + *err, false;
   return true;
 }
 
-bool parse_content_parts(const ojson& content, std::string* text_out, std::vector<ContentPart>* parts_out,
-                         bool allow_images, std::string* err, const document::Options* docs = nullptr);
+bool parse_one_content_part(const ojson& part, std::string* text_out, std::vector<ContentPart>* parts,
+                            bool* has_image, bool allow_images, std::string* err,
+                            const document::Options* docs = nullptr);
 
 // A document's parts after the text before them: on a line of their own.
 void own_line(const std::string& before, std::vector<ContentPart>* doc) {
@@ -144,14 +155,9 @@ void own_line(const std::string& before, std::vector<ContentPart>* doc) {
 }
 
 // A document block of any API (Anthropic `document`, OpenAI `file`, Responses `input_file`) as its content parts.
-bool parse_document_part(const ojson& part, const std::string& type, const document::Options& docs,
+bool parse_document_part(const ojson& part, std::string_view type, const document::Options& docs,
                          std::vector<ContentPart>* out, std::string* err) {
   document::Input in;
-  // A string field by reference: a file's data can be tens of megabytes.
-  auto text_of = [](const ojson& j, const char* key) -> const std::string* {
-    const auto it = j.find(key);
-    return it != j.end() && it->is_string() ? &it->get_ref<const std::string&>() : nullptr;
-  };
   if (type == "file" || type == "input_file") {
     const ojson* f = &part;
     if (type == "file") {
@@ -159,18 +165,18 @@ bool parse_document_part(const ojson& part, const std::string& type, const docum
       if (it == part.end() || !it->is_object()) return *err = "file part missing its 'file' object", false;
       f = &*it;
     }
-    if (!str_or(*f, "file_id").empty())
+    if (!str_view_or(*f, "file_id").empty())
       return *err = "file_id references are not supported: this server keeps no uploaded files; send file_data", false;
     in.name = str_or(*f, "filename");
     if (!read_pages(*f, &in.pages, err) || !read_pages(part, &in.pages, err)) return false;
-    const std::string* data = text_of(*f, "file_data");
-    const std::string* url = text_of(*f, "file_url");
-    if (data && !data->empty()) {
-      if (!document_data(*data, &in, err)) return false;
-    } else if (url && !url->empty()) {
-      if (!document_url(*url, &in, err)) return false;
+    const std::string_view data = str_view_or(*f, "file_data");
+    const std::string_view url = str_view_or(*f, "file_url");
+    if (!data.empty()) {
+      if (!document_data(data, &in, err)) return false;
+    } else if (!url.empty()) {
+      if (!document_url(url, &in, err)) return false;
     } else {
-      return *err = type + " part needs file_data (base64 or a data: URI)", false;
+      return *err = std::string(type) + " part needs file_data (base64 or a data: URI)", false;
     }
     return document::to_parts(in, docs, out, err);
   }
@@ -180,12 +186,12 @@ bool parse_document_part(const ojson& part, const std::string& type, const docum
   in.name = str_or(part, "title");
   in.context = str_or(part, "context");
   if (!read_pages(part, &in.pages, err)) return false;
-  const std::string stype = str_or(*src, "type");
+  const std::string_view stype = str_view_or(*src, "type");
   in.media_type = str_or(*src, "media_type");
   if (stype == "base64") {
-    const std::string* data = text_of(*src, "data");
-    if (!data || data->empty()) return *err = "document source missing base64 'data'", false;
-    if (!document::decode_base64(*data, &in.bytes, err)) return *err = "document data is not base64: " + *err, false;
+    const std::string_view data = str_view_or(*src, "data");
+    if (data.empty()) return *err = "document source missing base64 'data'", false;
+    if (!document::decode_base64(data, &in.bytes, err)) return *err = "document data is not base64: " + *err, false;
   } else if (stype == "text") {
     const auto data = src->find("data");
     if (data == src->end() || !data->is_string()) return *err = "document text source needs a 'data' string", false;
@@ -204,11 +210,11 @@ bool parse_document_part(const ojson& part, const std::string& type, const docum
       for (const auto& b : *blocks) {
         std::string text;
         std::vector<ContentPart> one;
-        if (!parse_content_parts(ojson::array({b}), &text, &one, true, err)) return false;
-        if (one.empty()) one.push_back(ContentPart::make_text(text));
+        bool has_image = false;
+        if (!parse_one_content_part(b, &text, &one, &has_image, true, err)) return false;
         for (auto& p : one) {
           if (p.kind == ContentPart::kText && !parts.empty() && parts.back().kind == ContentPart::kText)
-            p.text = "\n" + p.text;
+            p.text.insert(0, "\n");
           parts.push_back(std::move(p));
         }
       }
@@ -218,7 +224,7 @@ bool parse_document_part(const ojson& part, const std::string& type, const docum
     if (!in.pages.empty()) return *err = "pages selects pages of a PDF, not of a content document", false;
     return document::blocks_to_parts(in.name, in.context, std::move(parts), docs, out, err);
   } else if (stype == "url") {
-    if (!document_url(str_or(*src, "url"), &in, err)) return false;
+    if (!document_url(str_view_or(*src, "url"), &in, err)) return false;
   } else if (stype == "file") {
     return *err = "file_id references are not supported: this server keeps no uploaded files; send base64 data", false;
   } else {
@@ -227,8 +233,57 @@ bool parse_document_part(const ojson& part, const std::string& type, const docum
   return document::to_parts(in, docs, out, err);
 }
 
+bool parse_one_content_part(const ojson& part, std::string* text_out, std::vector<ContentPart>* parts,
+                            bool* has_image, bool allow_images, std::string* err, const document::Options* docs) {
+  if (part.is_string()) {
+    const std::string& s = part.get_ref<const std::string&>();
+    *text_out += s;
+    if (parts) parts->push_back(ContentPart::make_text(s));
+    return true;
+  }
+  if (!part.is_object()) {
+    *err = "every content part must be a string or an object";
+    return false;
+  }
+  const std::string_view type = str_view_or(part, "type", "text");
+  if (type == "text" || type == "input_text" || type == "output_text") {
+    const std::string_view s = str_view_or(part, "text");
+    *text_out += s;
+    if (parts) parts->push_back(ContentPart::make_text(std::string(s)));
+  } else if (type == "image" || type == "image_url" || type == "input_image") {
+    if (!allow_images) {
+      *err = "content of type '" + std::string(type) + "' is not supported here";
+      return false;
+    }
+    std::shared_ptr<const ImageInput> img;
+    if (!parse_image_part(part, type, &img, err)) return false;
+    *has_image = true;
+    if (parts) parts->push_back(ContentPart::make_image(std::move(img)));
+  } else if (type == "file" || type == "input_file" || type == "document") {
+    if (!allow_images || !docs) {
+      *err = "content of type '" + std::string(type) + "' is not supported here";
+      return false;
+    }
+    std::vector<ContentPart> doc;
+    if (!parse_document_part(part, type, *docs, &doc, err)) return false;
+    own_line(*text_out, &doc);
+    for (auto& p : doc) {
+      if (p.kind == ContentPart::kImage) *has_image = true;
+      else *text_out += p.text;
+      if (parts) parts->push_back(std::move(p));
+    }
+  } else if (type == "video" || type == "input_audio") {
+    *err = "content of type '" + std::string(type) + "' is not supported";
+    return false;
+  } else {
+    *err = "unknown content part type '" + std::string(type) + "'";
+    return false;
+  }
+  return true;
+}
+
 bool parse_content_parts(const ojson& content, std::string* text_out, std::vector<ContentPart>* parts_out,
-                         bool allow_images, std::string* err, const document::Options* docs) {
+                         bool allow_images, std::string* err, const document::Options* docs = nullptr) {
   text_out->clear();
   if (parts_out) parts_out->clear();
   if (content.is_null()) return true;
@@ -242,52 +297,9 @@ bool parse_content_parts(const ojson& content, std::string* text_out, std::vecto
   }
   bool has_image = false;
   std::vector<ContentPart> parts;
-  for (const auto& part : content) {
-    if (part.is_string()) {
-      const std::string s = part.get<std::string>();
-      *text_out += s;
-      parts.push_back(ContentPart::make_text(s));
-      continue;
-    }
-    if (!part.is_object()) {
-      *err = "every content part must be a string or an object";
-      return false;
-    }
-    const std::string type = str_or(part, "type", "text");
-    if (type == "text" || type == "input_text" || type == "output_text") {
-      const std::string s = str_or(part, "text");
-      *text_out += s;
-      parts.push_back(ContentPart::make_text(s));
-    } else if (type == "image" || type == "image_url" || type == "input_image") {
-      if (!allow_images) {
-        *err = "content of type '" + type + "' is not supported here";
-        return false;
-      }
-      std::shared_ptr<const ImageInput> img;
-      if (!parse_image_part(part, type, &img, err)) return false;
-      has_image = true;
-      parts.push_back(ContentPart::make_image(std::move(img)));
-    } else if (type == "file" || type == "input_file" || type == "document") {
-      if (!allow_images || !docs) {
-        *err = "content of type '" + type + "' is not supported here";
-        return false;
-      }
-      std::vector<ContentPart> doc;
-      if (!parse_document_part(part, type, *docs, &doc, err)) return false;
-      own_line(*text_out, &doc);
-      for (auto& p : doc) {
-        if (p.kind == ContentPart::kImage) has_image = true;
-        else *text_out += p.text;
-        parts.push_back(std::move(p));
-      }
-    } else if (type == "video" || type == "input_audio") {
-      *err = "content of type '" + type + "' is not supported";
-      return false;
-    } else {
-      *err = "unknown content part type '" + type + "'";
-      return false;
-    }
-  }
+  std::vector<ContentPart>* dst = parts_out ? &parts : nullptr;
+  for (const auto& part : content)
+    if (!parse_one_content_part(part, text_out, dst, &has_image, allow_images, err, docs)) return false;
   if (has_image && parts_out) *parts_out = std::move(parts);
   return true;
 }
@@ -484,12 +496,12 @@ std::string reasoning_text(const ojson& item) {
     if (!item.contains(key) || !item[key].is_array()) continue;
     for (const auto& part : item[key]) {
       if (!text.empty() && key[0] == 's') text += "\n\n";
-      text += str_or(part, "text");
+      text += str_view_or(part, "text");
     }
     if (!text.empty()) break;
   }
-  const std::string sealed = str_or(item, "encrypted_content");
-  if (text.empty() && sealed.starts_with(kReasoningMark)) text = sealed.substr(kReasoningMark.size());
+  const std::string_view sealed = str_view_or(item, "encrypted_content");
+  if (text.empty() && sealed.starts_with(kReasoningMark)) text.assign(sealed.substr(kReasoningMark.size()));
   return text;
 }
 
@@ -675,11 +687,11 @@ bool is_billing_line(std::string_view line) {
 namespace {
 
 // The text without a leading billing line (a block of its own, or the first line of one).
-std::string without_billing_line(const std::string& text, bool* dropped) {
+std::string_view without_billing_line(std::string_view text, bool* dropped) {
   const size_t eol = text.find('\n');
-  if (!is_billing_line(std::string_view(text).substr(0, eol))) return text;
+  if (!is_billing_line(text.substr(0, eol))) return text;
   *dropped = true;
-  return eol == std::string::npos ? std::string() : text.substr(eol + 1);
+  return eol == std::string_view::npos ? std::string_view() : text.substr(eol + 1);
 }
 
 struct AnthropicCache {
@@ -688,7 +700,7 @@ struct AnthropicCache {
 
   bool marked(const ojson& block) const {
     return points && points->size() < kLimit && block.contains("cache_control") &&
-           block["cache_control"].is_object() && str_or(block["cache_control"], "type") == "ephemeral";
+           block["cache_control"].is_object() && str_view_or(block["cache_control"], "type") == "ephemeral";
   }
   void mark_end(const ojson& block, size_t count, const ChatMessage& m) const {
     if (marked(block))
@@ -705,11 +717,12 @@ bool parse_anthropic_system(const ojson& req, bool keep_billing_header, bool* bi
   std::string text;
   std::vector<size_t> marks;
   if (sys.is_string()) {
-    text = keep_billing_header ? sys.get<std::string>() : without_billing_line(sys.get<std::string>(), billing);
+    const std::string_view raw = sys.get_ref<const std::string&>();
+    text.assign(keep_billing_header ? raw : without_billing_line(raw, billing));
   } else if (sys.is_array()) {
     for (const auto& b : sys) {
       if (!b.is_object()) return *err = "every system block must be an object", false;
-      std::string part = str_or(b, "text");
+      std::string_view part = str_view_or(b, "text");
       if (!keep_billing_header && text.empty() && !*billing) {
         part = without_billing_line(part, billing);
         if (part.empty()) continue;  // the line was the whole block
@@ -733,11 +746,13 @@ bool parse_anthropic_assistant(const ojson& m, const ojson& content, const Anthr
                                std::vector<ChatMessage>* out, std::string* err) {
   ChatMessage cm{"assistant", "", std::nullopt, {}, ""};
   for (const auto& b : content) {
-    const std::string type = str_or(b, "type");
+    const std::string_view type = str_view_or(b, "type");
     if (type == "text") {
-      cm.content += str_or(b, "text");
+      cm.content += str_view_or(b, "text");
     } else if (type == "thinking") {
-      cm.reasoning = cm.reasoning.value_or("") + str_or(b, "thinking");
+      const std::string_view th = str_view_or(b, "thinking");
+      if (cm.reasoning) *cm.reasoning += th;
+      else cm.reasoning.emplace(th);
     } else if (type == "redacted_thinking") {
       // nothing the template can show
     } else if (type == "tool_use") {
@@ -747,7 +762,7 @@ bool parse_anthropic_assistant(const ojson& m, const ojson& content, const Anthr
       if (b.contains("input") && !parse_arguments(b["input"], &call.arguments, err)) return false;
       cm.tool_calls.push_back(std::move(call));
     } else {
-      return *err = "assistant content block of type '" + type + "' is not supported", false;
+      return *err = "assistant content block of type '" + std::string(type) + "' is not supported", false;
     }
     cache.mark_end(b, out->size() + 1, cm);
   }
@@ -768,14 +783,14 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
   };
   std::vector<UserMark> marked_blocks;
   for (const auto& b : content) {
-    const std::string type = str_or(b, "type");
+    const std::string_view type = str_view_or(b, "type");
     if (type == "tool_result") {
       std::string result;
       std::vector<ContentPart> tparts;
       if (b.contains("content") && !parse_content_parts(b["content"], &result, &tparts, true, err, &docs))
         return false;
       if (b.contains("is_error") && b["is_error"].is_boolean() && b["is_error"].get<bool>()) {
-        result = "Error: " + result;
+        result.insert(0, "Error: ");
         if (!tparts.empty()) tparts.insert(tparts.begin(), ContentPart::make_text("Error: "));
       }
       ChatMessage tm{"tool", std::move(result), std::nullopt, {}, str_or(b, "tool_use_id")};
@@ -783,9 +798,9 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
       out->push_back(std::move(tm));
       cache.mark_end(b, out->size(), out->back());
     } else if (type == "text") {
-      const std::string s = str_or(b, "text");
+      const std::string_view s = str_view_or(b, "text");
       text += s;
-      user_parts.push_back(ContentPart::make_text(s));
+      user_parts.push_back(ContentPart::make_text(std::string(s)));
       if (cache.marked(b) && marked_blocks.size() < AnthropicCache::kLimit)
         marked_blocks.push_back({out->size(), text.size(), user_parts.size()});
     } else if (type == "image") {
@@ -807,7 +822,7 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
       if (cache.marked(b) && marked_blocks.size() < AnthropicCache::kLimit)
         marked_blocks.push_back({out->size(), text.size(), user_parts.size()});
     } else {
-      return *err = "user content block of type '" + type +
+      return *err = "user content block of type '" + std::string(type) +
                     "' is not supported (text, image, document and tool results only)",
              false;
     }
@@ -840,10 +855,10 @@ bool parse_anthropic_system_turn(const ojson& m, const ojson& content, const Ant
   // stands (models/formats), so it keeps the place the client gave it.
   ChatMessage cm{"system", "", std::nullopt, {}, ""};
   for (const auto& b : content) {
-    const std::string type = str_or(b, "type");
-    if (type != "text") return *err = "system content block of type '" + type + "' is not supported", false;
+    const std::string_view type = str_view_or(b, "type");
+    if (type != "text") return *err = "system content block of type '" + std::string(type) + "' is not supported", false;
     if (!cm.content.empty()) cm.content += "\n";
-    cm.content += str_or(b, "text");
+    cm.content += str_view_or(b, "text");
     cache.mark_end(b, out->size() + 1, cm);
   }
   out->push_back(std::move(cm));

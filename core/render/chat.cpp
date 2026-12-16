@@ -10,6 +10,7 @@
 #include <exception>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 
 #include "core/modelfile/modelfile.h"
@@ -288,7 +289,7 @@ bool same_chat_message(const ChatMessage& a, const ChatMessage& b) {
   return true;
 }
 
-bool same_chat_messages(const std::vector<ChatMessage>& a, const std::vector<ChatMessage>& b) {
+bool same_chat_messages(std::span<const ChatMessage> a, std::span<const ChatMessage> b) {
   if (a.size() != b.size()) return false;
   for (size_t i = 0; i < a.size(); ++i)
     if (!same_chat_message(a[i], b[i])) return false;
@@ -335,7 +336,7 @@ struct ChatTemplate::Impl {
   } effort_caps;
 
   struct Conversation {
-    const std::vector<ChatMessage>& msgs;
+    std::span<const ChatMessage> msgs;
     const std::vector<ojson>& tools;
     const ChatOptions& opt;
   };
@@ -470,7 +471,7 @@ struct ChatTemplate::Impl {
   // The first `count` messages rendered (the generation prompt if asked):
   // text and literal spans.  false with *err where the template raises.
   bool render(const Conversation& c, size_t count, bool gen, RenderedChat* out, std::string* err) const {
-    if (native) return chat->render(std::span(c.msgs).first(count), c.tools, c.opt, gen, out, err);
+    if (native) return chat->render(c.msgs.first(count), c.tools, c.opt, gen, out, err);
     try {
       engine_render(c.msgs, count, c.tools, c.opt, gen, out);
       return true;
@@ -480,7 +481,7 @@ struct ChatTemplate::Impl {
     }
   }
 
-  void engine_render(const std::vector<ChatMessage>& msgs, size_t count, const std::vector<ojson>& tools,
+  void engine_render(std::span<const ChatMessage> msgs, size_t count, const std::vector<ojson>& tools,
                      const ChatOptions& opt, bool gen, RenderedChat* out) const {
     jinja::context ctx(chat->template_source());
     bool effective_thinking = opt.enable_thinking;
@@ -593,6 +594,8 @@ struct ChatTemplate::Impl {
   std::vector<Ending> endings;
   mutable std::vector<GenPromptEntry> gen_cache;
   mutable std::vector<PrefixEntry> prefix_cache;
+  mutable std::once_flag opening_bos_once;
+  mutable std::string opening_bos_cached;
 
   // The ends of remembered conversations that `text` continues, before `limit`.
   std::vector<size_t> continued(const std::string& text, size_t limit, Ending& prefix) {
@@ -693,7 +696,7 @@ struct ChatTemplate::Impl {
   }
 
   // Render a prefix without the generation prompt, reusing cached Jinja outputs when pure.
-  bool render_prefix_text(const std::vector<ChatMessage>& part, const std::vector<ojson>& definitions,
+  bool render_prefix_text(std::span<const ChatMessage> part, const std::vector<ojson>& definitions,
                           const ChatOptions& opt, std::string* out_text) const {
     const bool cacheable = !native && !uses_time;
     uint64_t h = 0;
@@ -730,7 +733,8 @@ struct ChatTemplate::Impl {
       }
       if (!exists) {
         if (prefix_cache.size() >= kPrefixCache) prefix_cache.erase(prefix_cache.begin());
-        prefix_cache.push_back({h, opt.enable_thinking, opt.kwargs, definitions, part, ok, ok ? r.text : ""});
+        prefix_cache.push_back(
+            {h, opt.enable_thinking, opt.kwargs, definitions, {part.begin(), part.end()}, ok, ok ? r.text : ""});
       }
     }
     if (ok) *out_text = std::move(r.text);
@@ -739,18 +743,23 @@ struct ChatTemplate::Impl {
 
   // A template can trim or rearrange fields, or reject a conversation without a user turn. Use only the
   // leading bytes shared with the real rendering; offsets of strings in the input JSON are not prompt offsets.
-  size_t probe_cache_prefix(const std::string& text, std::vector<ChatMessage> part,
+  size_t probe_cache_prefix(const std::string& text, std::span<const ChatMessage> part,
                             const std::vector<ojson>& definitions, const ChatOptions& opt) const {
-    if (part.empty() || part.back().role == "system") part.push_back({"user", "", std::nullopt, {}, ""});
     std::string rendered;
-    if (!render_prefix_text(part, definitions, opt, &rendered)) return 0;
+    if (part.empty() || part.back().role == "system") {
+      std::vector<ChatMessage> padded(part.begin(), part.end());
+      padded.push_back({"user", "", std::nullopt, {}, ""});
+      if (!render_prefix_text(padded, definitions, opt, &rendered)) return 0;
+    } else {
+      if (!render_prefix_text(part, definitions, opt, &rendered)) return 0;
+    }
     const auto common = std::mismatch(text.begin(), text.end(), rendered.begin(), rendered.end());
     return static_cast<size_t>(common.first - text.begin());
   }
 
   void resolve_cache_points(const Conversation& conv, std::optional<size_t> end,
                             const std::vector<ChatCachePoint>& cache_points, RenderedChat* out) {
-    const auto& msgs = conv.msgs;
+    const auto msgs = conv.msgs;
     const auto& tools = conv.tools;
     const auto& opt = conv.opt;
     const std::string& text = out->text;
@@ -758,13 +767,13 @@ struct ChatTemplate::Impl {
     size_t instructions = 0;
     while (instructions < n && msgs[instructions].role == "system") ++instructions;
     if (instructions || !tools.empty())
-      out->system_end = probe_cache_prefix(text, {msgs.begin(), msgs.begin() + instructions}, tools, opt);
+      out->system_end = probe_cache_prefix(text, msgs.first(instructions), tools, opt);
     for (const auto& h : cache_points) {
       size_t at = 0;
       if (!h.messages && h.tool_count && h.tool_count <= tools.size()) {
         at = h.tool_count == tools.size()
                  ? out->system_end
-                 : probe_cache_prefix(text, {msgs.begin(), msgs.begin() + instructions},
+                 : probe_cache_prefix(text, msgs.first(instructions),
                                       {tools.begin(), tools.begin() + h.tool_count}, opt);
       } else if (h.messages && h.messages <= n) {
         const auto& m = msgs[h.messages - 1];
@@ -773,6 +782,8 @@ struct ChatTemplate::Impl {
                            h.reasoning_bytes == (m.reasoning ? m.reasoning->size() : 0) && parts_whole;
         if (whole && h.messages == n && end) {
           at = *end;
+        } else if (whole && m.role != "system") {
+          at = probe_cache_prefix(text, msgs.first(h.messages), tools, opt);
         } else {
           std::vector<ChatMessage> part(msgs.begin(), msgs.begin() + h.messages);
           auto& last = part.back();
@@ -783,7 +794,7 @@ struct ChatTemplate::Impl {
           if (last.role == "system") last.content += '\x01';
           if (last.reasoning) last.reasoning->resize(std::min(last.reasoning->size(), h.reasoning_bytes));
           last.tool_calls.resize(std::min(last.tool_calls.size(), h.calls));
-          at = probe_cache_prefix(text, std::move(part), tools, opt);
+          at = probe_cache_prefix(text, part, tools, opt);
         }
       }
       if (at) out->cache_prefixes.push_back(at);
@@ -837,9 +848,8 @@ struct ChatTemplate::Impl {
       if (k == n && end) {
         out->first_user_end = *end;
       } else if (!native && !uses_time) {
-        std::vector<ChatMessage> first_part(msgs.begin(), msgs.begin() + k);
         std::string rendered;
-        if (render_prefix_text(first_part, conv.tools, conv.opt, &rendered) && text.starts_with(rendered))
+        if (render_prefix_text(msgs.first(k), conv.tools, conv.opt, &rendered) && text.starts_with(rendered))
           out->first_user_end = rendered.size();
       } else {
         RenderedChat r;
@@ -864,16 +874,18 @@ bool ChatTemplate::load(const ModelFile& file, const std::string& template_overr
   auto chat = interfaces::open_chat(file, template_override, &error_);
   if (!chat) return *err = error_, false;
   auto impl = std::make_unique<Impl>();
-  try {
-    jinja::lexer lexer;
-    impl->program = jinja::parse_from_tokens(lexer.tokenize(chat->template_source()));
-  } catch (const std::exception& e) {
-    error_ = "the chat template does not parse: " + short_error(e.what());
-    return *err = error_, false;
-  }
   impl->own_tokens = chat->template_tokens();
   impl->native = native && chat->native();
-  impl->uses_time = chat->template_source().find("strftime_now") != std::string::npos;
+  impl->uses_time = !impl->native && chat->template_source().find("strftime_now") != std::string::npos;
+  if (!impl->native) {
+    try {
+      jinja::lexer lexer;
+      impl->program = jinja::parse_from_tokens(lexer.tokenize(chat->template_source()));
+    } catch (const std::exception& e) {
+      error_ = "the chat template does not parse: " + short_error(e.what());
+      return *err = error_, false;
+    }
+  }
   impl->chat = std::move(chat);
   impl->probe_capabilities();
   impl_ = std::move(impl);
@@ -914,16 +926,21 @@ std::string ChatTemplate::reply_grammar(const std::vector<ojson>& tools, const R
 bool ChatTemplate::writes_reply_grammars() const { return impl_ && impl_->chat->writes_reply_grammars(); }
 
 std::string ChatTemplate::opening_bos() const {
-  if (!impl_ || !impl_->own_tokens.contains("bos_token") || !impl_->own_tokens["bos_token"].is_string()) return "";
-  const std::string bos = impl_->own_tokens["bos_token"].get<std::string>();
-  if (bos.empty()) return "";
-  RenderedChat r;
-  std::string err;
-  ChatMessage user;
-  user.role = "user";
-  user.content = "x";
-  if (!render({user}, {}, ChatOptions{}, &r, &err, /*branch_points=*/false)) return "";
-  return r.text.starts_with(bos) && !r.literal.empty() && r.literal.front().begin == 0 ? bos : "";
+  if (!impl_) return "";
+  std::call_once(impl_->opening_bos_once, [&] {
+    if (!impl_->own_tokens.contains("bos_token") || !impl_->own_tokens["bos_token"].is_string()) return;
+    const std::string bos = impl_->own_tokens["bos_token"].get<std::string>();
+    if (bos.empty()) return;
+    RenderedChat r;
+    std::string err;
+    ChatMessage user;
+    user.role = "user";
+    user.content = "x";
+    if (render({user}, {}, ChatOptions{}, &r, &err, /*branch_points=*/false) && r.text.starts_with(bos) &&
+        !r.literal.empty() && r.literal.front().begin == 0)
+      impl_->opening_bos_cached = bos;
+  });
+  return impl_->opening_bos_cached;
 }
 
 std::vector<int32_t> document_tokens(const Tokenizer& tok, const ChatTemplate& chat, std::string_view text) {
