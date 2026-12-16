@@ -35,9 +35,11 @@
 #include "nlohmann/json.hpp"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
+#include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
 using flyx::test::check;
+using flyx::test::require;
 namespace {
 using Json = nlohmann::json;
 
@@ -59,11 +61,6 @@ Json placement(bool dense, bool experts, int first_host = 0, int groups = 0) {
   return rules;
 }
 
-void require(bool ok, const std::string& message, std::source_location where = std::source_location::current()) {
-  if (!ok)
-    throw std::runtime_error(std::string(flyx::test::repo_path(where.file_name())) + ":" +
-                             std::to_string(where.line()) + ": " + message);
-}
 bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 }

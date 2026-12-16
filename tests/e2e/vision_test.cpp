@@ -34,6 +34,7 @@
 #include "tests/common/gpu.h"
 #include "tests/common/tiny_vlm.h"
 #include "tests/common/tiny_vlm_plans.h"
+#include "tests/e2e/e2e_common.h"
 
 namespace {
 
@@ -41,13 +42,8 @@ using namespace flyx;
 using flyx::test::f32_to_bf16;
 using flyx::test::TinyVlm;
 
-#define CHECK(cond, msg)                                                                           \
-  do {                                                                                             \
-    if (!(cond)) {                                                                                 \
-      std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, std::string(msg).c_str());   \
-      std::exit(1);                                                                                \
-    }                                                                                              \
-  } while (0)
+#undef CHECK
+#define CHECK(cond, msg) ::flyx::test::require_or_exit(static_cast<bool>(cond), (msg))
 
 // Build an uncompressed 24-bit BMP image in memory (bottom-up BGR, 4-byte padded rows).
 std::vector<uint8_t> make_bmp(int w, int h, uint8_t r, uint8_t g, uint8_t b) {

@@ -57,21 +57,18 @@
 #include "tests/common/placement_plan.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/batched_pair.h"
+#include "ops/dtype/ref.h"
 #include "tests/common/check.h"
+#include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
+using flyx::ops::bf16_bits;
+using flyx::test::same_tokens;
 using json = nlohmann::json;
 
 namespace {
 
-bool same_tokens(const std::vector<int32_t>& got, const std::vector<int32_t>& want) {
-  if (got == want) return true;
-  size_t i = 0;
-  while (i < got.size() && i < want.size() && got[i] == want[i]) ++i;
-  std::printf("    tokens diverge at %zu (got len %zu val %d vs want len %zu val %d)\n", i, got.size(),
-              i < got.size() ? got[i] : -1, want.size(), i < want.size() ? want[i] : -1);
-  return false;
-}
+inline uint16_t f32_to_bf16(float x) { return bf16_bits(x); }
 
 // ---- Minimal GGUF v3 binary writer ----------------------------------------------------------
 
@@ -88,13 +85,6 @@ constexpr uint32_t kGgmlMXFP4 = 39;
 constexpr uint32_t kGgmlNVFP4 = 40;
 constexpr uint32_t kGgmlQ2_0 = 42;
 constexpr uint32_t kGgmlIQ2_XXS = 16;
-
-uint16_t f32_to_bf16(float f) {
-  uint32_t u = 0;
-  std::memcpy(&u, &f, 4);
-  u += 0x7FFFu + ((u >> 16) & 1u);
-  return uint16_t(u >> 16);
-}
 
 uint16_t f32_to_f16(float f) {
   uint32_t u = 0;

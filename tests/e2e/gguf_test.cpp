@@ -59,20 +59,14 @@
 #include "tests/common/check.h"
 #include "tests/common/gpu.h"
 #include "tests/common/placement_plan.h"
+#include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
+using flyx::test::same_tokens;
 using json = nlohmann::json;
 
 namespace {
 std::string tested, tested_options;  // the backend under test and its options (the float64 backend takes none)
-// The same tokens; else where the two part, said.
-bool same_tokens(const std::vector<int32_t>& got, const std::vector<int32_t>& want) {
-  if (got == want) return true;
-  size_t i = 0;
-  while (i < got.size() && i < want.size() && got[i] == want[i]) ++i;
-  std::printf("  (the tokens part at %zu of %zu)\n", i, want.size());
-  return false;
-}
 
 // How a check loads its engine.
 struct Load {

@@ -14,13 +14,7 @@
 
 namespace flyx::test {
 
-inline uint16_t f32_to_bf16(float x) {
-  uint32_t u = 0;
-  std::memcpy(&u, &x, 4);
-  const uint32_t lsb = (u >> 16) & 1u;
-  u += 0x7FFFu + lsb;
-  return uint16_t(u >> 16);
-}
+inline uint16_t f32_to_bf16(float x) { return ops::bf16_bits(x); }
 
 // Build an in-memory tiny multimodal model (Vision encoder + MRoPE LLM + MTP drafter).
 struct TinyVlm {

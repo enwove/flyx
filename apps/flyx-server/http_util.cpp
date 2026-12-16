@@ -82,14 +82,17 @@ void append_json_string(std::string* out, std::string_view s) {
       }
       ++i;
     } else {
-      const size_t len = utf8_char_bytes(s.substr(i));
-      if (!len) {
-        out->resize(orig);
-        out->append(dump_json(ojson(std::string(s))));
-        return;
+      const size_t mb_start = i;
+      while (i < n && static_cast<unsigned char>(s[i]) >= 0x80) {
+        const size_t len = utf8_char_bytes(s.substr(i));
+        if (!len) {
+          out->resize(orig);
+          out->append(dump_json(ojson(std::string(s))));
+          return;
+        }
+        i += len;
       }
-      out->append(s.data() + i, len);
-      i += len;
+      out->append(s.data() + mb_start, i - mb_start);
     }
   }
   out->push_back('"');
@@ -131,18 +134,22 @@ bool sse_event(httplib::DataSink& sink, std::string_view event, const ojson& pay
   return sink.write(frame.data(), frame.size());
 }
 
+namespace {
+
+bool iequals(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i)
+    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
+  return true;
+}
+
+}  // namespace
+
 bool accepts_gzip(std::string_view accept_encoding) {
   auto trim = [](std::string_view v) {
     while (!v.empty() && (v.front() == ' ' || v.front() == '\t')) v.remove_prefix(1);
     while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.remove_suffix(1);
     return v;
-  };
-  auto ieq = [](std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i)
-      if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
-        return false;
-    return true;
   };
   size_t pos = 0;
   while (pos < accept_encoding.size()) {
@@ -151,7 +158,7 @@ bool accepts_gzip(std::string_view accept_encoding) {
     pos = comma == std::string_view::npos ? accept_encoding.size() : comma + 1;
     const size_t semi = item.find(';');
     const std::string_view coding = trim(item.substr(0, semi));
-    if (!ieq(coding, "gzip")) continue;
+    if (!iequals(coding, "gzip")) continue;
     if (semi == std::string_view::npos) return true;
     std::string_view params = item.substr(semi + 1);
     bool allowed = true;
@@ -161,7 +168,7 @@ bool accepts_gzip(std::string_view accept_encoding) {
       params = next == std::string_view::npos ? std::string_view{} : params.substr(next + 1);
       const size_t eq = p.find('=');
       if (eq == std::string_view::npos) continue;
-      if (!ieq(trim(p.substr(0, eq)), "q")) continue;
+      if (!iequals(trim(p.substr(0, eq)), "q")) continue;
       const std::string_view qv = trim(p.substr(eq + 1));
       bool nonzero = false;
       for (const char c : qv)
@@ -340,13 +347,6 @@ bool is_loopback_ip(const std::string& a) {
 }
 
 namespace {
-
-bool iequals(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i)
-    if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) return false;
-  return true;
-}
 
 bool is_loopback_host(std::string_view authority) {
   if (authority.empty()) return false;
