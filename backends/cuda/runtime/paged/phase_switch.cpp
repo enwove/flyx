@@ -320,25 +320,25 @@ bool PhaseSwitch::reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit
                                      /*allow_expert_gather=*/false) || freed != 0;
 }
 
+void PhaseSwitch::budget_transfers() {
+  const size_t cap = std::min(live_pinned_ceiling_, rt_.host_pool_.cap_bytes());
+  const size_t room = cap - std::min(cap, rt_.host_pool_.created_bytes());
+  const size_t ring = std::max(rt_.executor_.stage_ring_bytes(), tp_.sim_stage_ring_bytes);
+  const size_t limit = room - std::min(room, ring);
+  auto& xfer = rt_.transfer_engine_;
+  xfer.set_transient_pin_limit(limit);
+  if (xfer.transient_pinned_bytes() > limit) {
+    rt_.drain_evictions();
+    xfer.release_transient_buffers();
+  }
+}
+
 void PhaseSwitch::execute() {
   rt_.last_load_diag_ = {};
   rt_.last_load_diag_.high_zone_surviving_count = tp_.high_zone_surviving_count;
   rt_.last_load_diag_.high_zone_surviving_bytes = tp_.high_zone_surviving_bytes;
   auto& xfer = rt_.transfer_engine_;
   const auto failures = xfer.staging_stats().pin_alloc_failures;
-  // Take the residual after the host pool and the planned pass ring. Reprice at ownership changes only.
-  auto budget_transfers = [&] {
-    const size_t cap = std::min(live_pinned_ceiling_, rt_.host_pool_.cap_bytes());
-    const size_t pool = rt_.host_pool_.created_bytes();
-    const size_t ring = std::max(rt_.executor_.stage_ring_bytes(), tp_.sim_stage_ring_bytes);
-    const size_t room = cap - std::min(cap, pool);
-    const size_t limit = room - std::min(room, ring);
-    xfer.set_transient_pin_limit(limit);
-    if (xfer.transient_pinned_bytes() > limit) {
-      rt_.drain_evictions();
-      xfer.release_transient_buffers();
-    }
-  };
   budget_transfers();
   reserve_and_evict();
   commit_bindings();
@@ -2034,7 +2034,8 @@ void PhaseSwitch::issue_post_commit_copies() {
       live_pinned_ceiling_ < std::numeric_limits<size_t>::max()) {
     const size_t cur_pin =
         rt_.host_pool_.created_bytes() + rt_.transfer_engine_.total_accounted_pinned_bytes();
-    if (cur_pin + (size_t(64) << 20) > live_pinned_ceiling_) {
+    constexpr size_t wc_bytes = HostTransferEngine::kWcRingSlots * HostTransferEngine::kWcRingChunkBytes;
+    if (wc_bytes > live_pinned_ceiling_ - std::min(live_pinned_ceiling_, cur_pin)) {
       const auto t_sr0 = vmm::Clock::now();
       rt_.executor_.release_stage_ring();
       rt_.last_load_diag_.stage_ring_ms += vmm::elapsed_ms(t_sr0);
@@ -2042,6 +2043,9 @@ void PhaseSwitch::issue_post_commit_copies() {
   }
   try {
     if (!tp_.keep_resident_holds) {
+      // The old pass ring can have been returned here or during reservation for host-read KV.
+      // Its bytes are available to the incoming copies before the new layout is published.
+      if (plan_.phase == 1u) budget_transfers();
       const auto t_sc0 = vmm::Clock::now();
       std::vector<int> to_release_host;
       bool any_h2d_async = false;

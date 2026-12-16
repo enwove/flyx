@@ -7408,7 +7408,7 @@ static void test_stage_ring_headroom_and_pinned_reclaim() {
 
   // 2) Verify enter_prefill reserves sim_stage_ring_bytes out of live_pinned_ceiling during synchronous retirement
   //    so retiring single-copy weights spill to pageable instead of starving preallocate_stage_ring().
-  const size_t obj_b = vmm::round_up(size_t(4) << 20, gran);
+  const size_t obj_b = vmm::round_up(HostTransferEngine::kWcRingChunkBytes, gran);
   ResourceManifest m;
   for (int i = 0; i < 4; ++i) {
     ResourceObject o;
@@ -7497,6 +7497,22 @@ static void test_stage_ring_headroom_and_pinned_reclaim() {
     if (rt.objects().get(tid).host_tier == HostTier::pageable) ++spilled_to_pageable;
   }
   EXPECT(spilled_to_pageable >= 1);
+
+  // Give decode no space for an upload slot until the outgoing pass relinquishes its stage ring.
+  // The weights must come back through the ring under that same ceiling, with no stale pin-limit fallback.
+  const size_t ceiling = rt.host_pool().created_bytes() + rt.executor().stage_ring_bytes();
+  rt.transfer_engine().reset_staging_stats();
+  rt.enter_decode(*flat_dec.c_pass(), /*preserve_resident_kv=*/false, ceiling);
+  EXPECT(rt.executor().stage_ring_bytes() == 0);
+  EXPECT(rt.last_load_diag().stepc_bytes >= size_t(spilled_to_pageable) * obj_b);
+  EXPECT(rt.transfer_engine().staging_stats().ring_redirect_bytes == 0);
+  EXPECT(rt.host_pool().created_bytes() + rt.transfer_engine().total_accounted_pinned_bytes() <= ceiling);
+  for (int i = 0; i < 2; ++i) {
+    const int tid = rt.find_object_by_key(flat_dec.objects[size_t(i)].key);
+    uint8_t value = 0;
+    CK(cudaMemcpy(&value, rt.objects().current_device_ptr(tid, 0, obj_b), 1, cudaMemcpyDeviceToHost));
+    EXPECT(value == 0x20 + i);
+  }
   rt.clear();
 }
 

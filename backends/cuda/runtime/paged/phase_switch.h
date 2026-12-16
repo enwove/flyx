@@ -39,6 +39,7 @@ class PhaseSwitch {
   size_t host_pool_live_cap() const noexcept;
   bool reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit, const std::vector<int>& extra_keep_tids = {},
                                   bool record_oom = true);
+  void budget_transfers();
   void reserve_and_evict();
   void commit_bindings();
   void issue_post_commit_copies();
