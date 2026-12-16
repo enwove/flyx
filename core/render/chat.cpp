@@ -163,12 +163,24 @@ jinja::value message_to_jinja(const ChatMessage& m, const char* thinking_key, bo
   return obj;
 }
 
+inline void hash_u64(uint64_t& h, uint64_t v) { h = (h ^ v) * kFnvPrime; }
+
 void hash_bytes(uint64_t& h, const void* data, size_t n) {
   const auto* p = static_cast<const unsigned char*>(data);
-  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * kFnvPrime;
+  size_t i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint64_t w;
+    std::memcpy(&w, p + i, 8);
+    h = (h ^ w) * kFnvPrime;
+  }
+  if (i + 4 <= n) {
+    uint32_t w;
+    std::memcpy(&w, p + i, 4);
+    h = (h ^ w) * kFnvPrime;
+    i += 4;
+  }
+  for (; i < n; ++i) h = (h ^ p[i]) * kFnvPrime;
 }
-
-void hash_u64(uint64_t& h, uint64_t v) { hash_bytes(h, &v, sizeof(v)); }
 
 void hash_str(uint64_t& h, const std::string& s) {
   hash_u64(h, s.size());
