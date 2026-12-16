@@ -2,7 +2,8 @@
 #include "models/formats/calls.h"
 
 #include <algorithm>
-#include <cstdio>
+#include <array>
+#include <cstdint>
 
 #include "models/formats/parse_util.h"
 #include "models/formats/pytext.h"
@@ -28,30 +29,57 @@ size_t trailing_incomplete_utf8(std::string_view s) {
   return 0;
 }
 
-std::string json_escape_body(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8);
-  for (unsigned char c : s) {
+constexpr std::array<uint8_t, 256> make_json_escape_lut() {
+  std::array<uint8_t, 256> t{};
+  for (int c = 0; c < 0x20; ++c) t[size_t(c)] = 1;
+  t[static_cast<unsigned char>('"')] = 1;
+  t[static_cast<unsigned char>('\\')] = 1;
+  return t;
+}
+
+constexpr std::array<uint8_t, 256> kJsonEscapeLut = make_json_escape_lut();
+
+void append_json_escape_body(std::string* out, std::string_view s) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  const char* const p = s.data();
+  const size_t n = s.size();
+  out->reserve(out->size() + n);
+  size_t run = 0;
+  for (size_t i = 0; i < n; ++i) {
+    const unsigned char c = static_cast<unsigned char>(p[i]);
+    if (!kJsonEscapeLut[c]) continue;
+    if (i > run) out->append(p + run, i - run);
     switch (c) {
-      case '"': out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (c < 0x20) {
-          char hex[7];
-          std::snprintf(hex, sizeof(hex), "\\u%04x", unsigned(c));
-          out += hex;
-        } else {
-          out.push_back(char(c));
-        }
+      case '"': out->append("\\\"", 2); break;
+      case '\\': out->append("\\\\", 2); break;
+      case '\b': out->append("\\b", 2); break;
+      case '\f': out->append("\\f", 2); break;
+      case '\n': out->append("\\n", 2); break;
+      case '\r': out->append("\\r", 2); break;
+      case '\t': out->append("\\t", 2); break;
+      default: {
+        char hex[6] = {'\\', 'u', '0', '0', kHex[c >> 4], kHex[c & 15]};
+        out->append(hex, 6);
         break;
+      }
     }
+    run = i + 1;
   }
-  return out;
+  if (run < n) out->append(p + run, n - run);
+}
+
+void emit_escaped_delta(std::vector<OutputEvent>* out, std::string_view raw, bool close_quote = false) {
+  if (raw.empty() && !close_quote) return;
+  if (!out->empty() && out->back().kind == OutputEvent::kToolCallDelta) {
+    append_json_escape_body(&out->back().text, raw);
+    if (close_quote) out->back().text.push_back('"');
+    return;
+  }
+  std::string piece;
+  piece.reserve(raw.size() + (close_quote ? 9 : 8));
+  append_json_escape_body(&piece, raw);
+  if (close_quote) piece.push_back('"');
+  out->push_back({OutputEvent::kToolCallDelta, std::move(piece), {}});
 }
 
 void emit_start(std::vector<OutputEvent>* out, const std::string& name) {
@@ -268,12 +296,12 @@ class XmlCallStream final : public CallStream {
         const bool hit_pc = pc != std::string::npos && (fc == std::string::npos || pc <= fc);
         const bool hit_fc = !hit_pc && fc != std::string::npos;
         if (hit_pc || hit_fc || final) {
-          const size_t end = hit_pc ? pc : hit_fc ? fc : buf_.size();
-          std::string tail = buf_.substr(0, end);
+          size_t end = hit_pc ? pc : hit_fc ? fc : buf_.size();
           // Strip the single trailing newline before </parameter> or </function> (matching read_xml_call).
-          if (!tail.empty() && tail.back() == '\n') tail.pop_back();
-          emit_delta(out, json_escape_body(tail) + "\"");
-          val_raw_ += tail;
+          if (end > 0 && buf_[end - 1] == '\n') --end;
+          const std::string_view tail(buf_.data(), end);
+          emit_escaped_delta(out, tail, /*close_quote=*/true);
+          val_raw_.append(tail);
           args_[key_] = std::move(val_raw_);
           if (hit_pc) {
             buf_.erase(0, pc + kParamClose.size());
@@ -291,7 +319,7 @@ class XmlCallStream final : public CallStream {
         safe -= trailing_incomplete_utf8(std::string_view(buf_).substr(0, safe));
         if (safe > 0) {
           const std::string_view chunk(buf_.data(), safe);
-          emit_delta(out, json_escape_body(chunk));
+          emit_escaped_delta(out, chunk);
           val_raw_.append(chunk);
           buf_.erase(0, safe);
         }

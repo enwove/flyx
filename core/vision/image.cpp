@@ -4,6 +4,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define FLYX_VISION_IMAGE_SSE2 1
+#include <emmintrin.h>
+#endif
 
 #include "core/base64.h"
 #include "core/hub/sha256.h"
@@ -124,10 +128,50 @@ bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out
         dst[2] = div255_round(src[2] * alpha + bg_term);
       }
     };
+    auto blend_span = [&](const unsigned char* src, uint8_t* dst, size_t count, uint32_t bg_val) {
+      size_t i = 0;
+#ifdef FLYX_VISION_IMAGE_SSE2
+      // Exact branchless SSE2 implementation of div255_round(c * a + bg * (255 - a)):
+      // max v = 255 * 255 = 65025, max t = 65152, max (t + 1 + (t >> 8)) = 65407 <= 65535 (no uint16 overflow).
+      const __m128i zero = _mm_setzero_si128();
+      const __m128i kAlphaMask = _mm_set1_epi32(static_cast<int>(0xFF000000u));
+      const __m128i k255 = _mm_set1_epi16(255);
+      const __m128i k127 = _mm_set1_epi16(127);
+      const __m128i k1 = _mm_set1_epi16(1);
+      const __m128i bg16 = _mm_set1_epi16(static_cast<short>(bg_val));
+      auto blend2 = [&](__m128i px, __m128i a) {
+        const __m128i v = _mm_add_epi16(_mm_mullo_epi16(px, a), _mm_mullo_epi16(bg16, _mm_sub_epi16(k255, a)));
+        const __m128i t = _mm_add_epi16(v, k127);
+        return _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(t, k1), _mm_srli_epi16(t, 8)), 8);
+      };
+      for (; i + 4 <= count; i += 4) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 4 * i));
+        __m128i packed;
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(raw, kAlphaMask), kAlphaMask)) == 0xFFFF) {
+          packed = raw;
+        } else {
+          const __m128i lo = _mm_unpacklo_epi8(raw, zero);
+          const __m128i hi = _mm_unpackhi_epi8(raw, zero);
+          const __m128i alo = _mm_shufflehi_epi16(_mm_shufflelo_epi16(lo, 0xFF), 0xFF);
+          const __m128i ahi = _mm_shufflehi_epi16(_mm_shufflelo_epi16(hi, 0xFF), 0xFF);
+          packed = _mm_packus_epi16(blend2(lo, alo), blend2(hi, ahi));
+        }
+        alignas(16) uint32_t w[4];
+        _mm_store_si128(reinterpret_cast<__m128i*>(w), packed);
+        uint8_t* d = dst + 3 * i;
+        std::memcpy(d + 0, &w[0], 4);
+        std::memcpy(d + 3, &w[1], 4);
+        std::memcpy(d + 6, &w[2], 4);
+        d[9] = static_cast<uint8_t>(w[3]);
+        d[10] = static_cast<uint8_t>(w[3] >> 8);
+        d[11] = static_cast<uint8_t>(w[3] >> 16);
+      }
+#endif
+      for (; i < count; ++i) blend_px(src + 4 * i, dst + 3 * i, bg_val);
+    };
     uint8_t* dst_base = out->rgb.data();
     if (bg.tile_size <= 0) {
-      const uint32_t bg_val = bg.even;
-      for (size_t i = 0; i < npx; ++i) blend_px(rgba + 4 * i, dst_base + 3 * i, bg_val);
+      blend_span(rgba, dst_base, npx, bg.even);
     } else {
       const int tile = bg.tile_size;
       for (int y = 0; y < dh; ++y) {
@@ -136,8 +180,7 @@ bool decode_image_bytes(const uint8_t* data, size_t n, interfaces::RgbImage* out
         uint8_t* dst = dst_base + size_t(y) * size_t(dw) * 3;
         for (int x = 0; x < dw;) {
           const int span = std::min(tile, dw - x);
-          const uint32_t bg_val = odd ? bg.odd : bg.even;
-          for (int k = 0; k < span; ++k) blend_px(src + 4 * k, dst + 3 * k, bg_val);
+          blend_span(src, dst, size_t(span), odd ? bg.odd : bg.even);
           src += size_t(span) * 4;
           dst += size_t(span) * 3;
           x += span;
