@@ -516,6 +516,11 @@ def moe_rules(rules, where, c: Compiled, family: str = "moe_gate_up"):
     return out
 
 
+def _int_pair(v, lo: int, hi: int) -> bool:
+    """Whether v is a 2-element list of exact ints [a, b] with lo <= a <= b <= hi."""
+    return isinstance(v, list) and len(v) == 2 and all(type(x) is int for x in v) and lo <= v[0] <= v[1] <= hi
+
+
 def wide_prefill_rules(rules, where):
     """Prefill passes of an automatic size wider than the engine's own, for a model of MXFP4 pass experts: (lo, hi,
     rows, free bytes), the passes' rows where an expert gets lo..hi rows of such a pass on average (rows * top_k /
@@ -525,8 +530,7 @@ def wide_prefill_rules(rules, where):
         if not isinstance(r, dict) or set(r) != set(WIDE_PREFILL_KEYS):
             raise SystemExit(f"{where}: a wide_prefill rule names expert_rows, rows and free_gb: {r}")
         span, rows, free = r["expert_rows"], r["rows"], r["free_gb"]
-        if (not isinstance(span, list) or len(span) != 2 or any(type(v) is not int for v in span)
-                or not 1 <= span[0] <= span[1] or type(rows) is not int or not 256 <= rows <= MAX_PREFILL_ROWS
+        if (not _int_pair(span, 1, INF) or type(rows) is not int or not 256 <= rows <= MAX_PREFILL_ROWS
                 or rows % 256 or isinstance(free, bool) or not isinstance(free, (int, float)) or not 0 < free < 1e6):
             raise SystemExit(f"{where}: a wide_prefill rule takes expert_rows [lo, hi] (1 <= lo <= hi), rows a "
                              f"multiple of 256 up to {MAX_PREFILL_ROWS} and free_gb above 0: {r}")
@@ -560,8 +564,7 @@ def mxfp4_bf16_pass_rules(rules, where, default_rules=None):
         lo, hi = 0, INF
         if "rows" in r:
             span = r["rows"]
-            if (not isinstance(span, list) or len(span) != 2 or any(type(v) is not int for v in span)
-                    or not 17 <= span[0] <= span[1]):
+            if not _int_pair(span, 17, INF):
                 raise SystemExit(f"{where}: an mxfp4_bf16_pass rule's rows are a pass's, [lo, hi] with 17 <= lo <= "
                                  f"hi: {r}")
             lo, hi = span
@@ -713,8 +716,7 @@ def flash_gqa_rules(path, table, sid):
         if type(raw_rows) is int and 0 < raw_rows <= INF:
             exact_rows = raw_rows
             row_min, row_max = (1, 511) if raw_rows < 512 else (512, INF)
-        elif (isinstance(raw_rows, list) and len(raw_rows) == 2
-              and all(type(v) is int and 0 < v <= INF for v in raw_rows) and raw_rows[0] <= raw_rows[1]):
+        elif _int_pair(raw_rows, 1, INF):
             row_min, row_max = raw_rows
             exact_rows = row_min if row_min == row_max else 0
         else:
@@ -756,8 +758,7 @@ def attention_rows_rules(path, table, sid):
         if not isinstance(rule, dict) or set(rule) != {"rows", "max_warps", "min_blocks"}:
             raise SystemExit(f"{path}: attention_rows takes rows, max_warps and min_blocks")
         rows = rule["rows"]
-        if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
-                or not 1 <= rows[0] <= rows[1] <= 16):
+        if not _int_pair(rows, 1, 16):
             raise SystemExit(f"{path}: attention_rows takes a row range within 1..16")
         lo, hi = rows
         config = (rule["max_warps"], rule["min_blocks"])
@@ -777,8 +778,7 @@ def flash_gqa_split_rules(path, table, sid):
         if set(rule) != all_fields or any(type(rule[f]) is not int or not 0 < rule[f] <= INF for f in int_fields):
             raise SystemExit(f"{path}: flash_gqa_split takes positive integers for {', '.join(int_fields)} and rows = [lo, hi]")
         rows = rule["rows"]
-        if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
-                or not 17 <= rows[0] <= rows[1] <= INF):
+        if not _int_pair(rows, 17, INF):
             raise SystemExit(f"{path}: flash_gqa_split takes a row range within 17..{INF}")
         row_min, row_max = rows
         nh, nkv, hd, prefix_min, hb, splits = (rule[f] for f in int_fields)
@@ -855,8 +855,7 @@ def prefill_shape_rules(path, table, sid, section):
         if not isinstance(rule, dict) or set(rule) != set(fields):
             raise SystemExit(f"{path}: {section} takes {', '.join(fields)}")
         rows = rule["rows"]
-        if (not isinstance(rows, list) or len(rows) != 2 or any(type(r) is not int for r in rows)
-                or not rows_from <= rows[0] <= rows[1] <= INF):
+        if not _int_pair(rows, rows_from, INF):
             raise SystemExit(f"{path}: {section} takes rows = [lo, hi] within {rows_from}..{INF}")
         for f in shape_keys:
             if f in PREFILL_SHAPE_DTYPES and rule[f] not in PREFILL_SHAPE_DTYPES[f]:
@@ -1121,14 +1120,33 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     rows_by_sku = expert_prefill or [-1] * max(1, len(skus))
     out.append("inline constexpr int kExpertPrefillRows[] = {" + ", ".join(map(str, rows_by_sku)) + "};")
     out.append(f"inline constexpr int kSkuCount = {len(skus)};")
+    def emit_table(struct_name, fields, array_name, entries, *, qual="constexpr", empty=None, count=None,
+                   struct_comment="", array_comment=None):
+        if fields is not None:
+            suffix = f"  // {struct_comment}" if struct_comment else ""
+            out.append(f"struct {struct_name} {{ {fields}; }};{suffix}")
+        if array_comment:
+            out.append(array_comment)
+        out.append(f"inline {qual} {struct_name} {array_name}[] = {{")
+        out.extend(f"    {{{', '.join(str(v) for v in r)}}}," for r in entries)
+        if not entries and empty is not None:
+            out.append(f"    {{{empty}}},")
+        out.append("};")
+        if count is not None:
+            out.append(f"inline constexpr int {count} = {len(entries)};")
+
+    def rows_of(family):
+        return [(sku, r) for sku, fam in families if family in fam for r in fam[family]]
+
+    def typed_rows(family):
+        return [
+            (sku, f"FLYX_DT_GGML_{t}" if t is not None else -1, *rest)
+            for sku, (types, *rest) in rows_of(family)
+            for t in (types or (None,))
+        ]
+
     out.append("// The table of a GPU that has none of its own, by its compute capability (major * 10 + minor).")
-    out.append("struct ArchTable { int cc, sku; };")
-    out.append("inline const ArchTable kArchTables[] = {")
-    out += [f"    {{{cc}, {sku}}}," for cc, sku in archs]
-    if not archs:
-        out.append("    {-1, -1},")
-    out.append("};")
-    out.append(f"inline constexpr int kArchTableCount = {len(archs)};")
+    emit_table("ArchTable", "int cc, sku", "kArchTables", archs, qual="const", empty="-1, -1", count="kArchTableCount")
     out.append("// The sku whose rules of `family` serve a GPU of table `tuning`: its own, or the nearest it inherits that")
     out.append("// has them; -1: the defaults.")
     out.append("inline int rules_sku(int tuning, unsigned family) {")
@@ -1139,46 +1157,19 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("// fmt: 0 bf16, 1 nvfp4; 3 bf16_rows, 4 bf16_draft (cfg: a bf16_mt configuration).  l1, a")
     out.append("// bf16 rule's carveout (skinny_l1): 1 the least shared memory that keeps its occupancy, 0 the driver's,")
     out.append("// -1 the table's default (Sku::skinny_l1 of the GPU that runs it).")
-    out.append("struct Rule { int sku, fmt, n, k, lo, hi, cfg, l1; };")
-    out.append("inline const Rule kRules[] = {")
-    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in rules]
-    if not rules:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0, -1},")
-    out.append("};")
-    out.append(f"inline constexpr int kRuleCount = {len(rules)};")
-    out.append("struct FlashGqaRule { int sku, nh, nkv, hd, rows, keys, hb, row_min, row_max, partial_history; };  // FP8 staged key windows")
-    out.append("inline constexpr FlashGqaRule kFlashGqa[] = {")
-    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in flash_gqa]
-    if not flash_gqa:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0, 0, 0},")
-    out.append("};")
-    out.append("struct GdnRule { int sku, round_max_rows, prep_group_from, prep_group_step, gated_norm_group_from, gated_norm_group_step; };")
-    out.append("inline constexpr GdnRule kGdnRules[] = {")
-    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in gdn]
-    if not gdn:
-        out.append("    {-1, 0, 0, 0, 0, 0},")
-    out.append("};")
-    out.append(f"inline constexpr int kGdnRuleCount = {len(gdn)};")
-    out.append("struct AttentionRowsRule { int sku, lo, hi, max_warps, min_blocks; };")
-    out.append("inline constexpr AttentionRowsRule kAttentionRows[] = {")
-    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in attention_rows]
-    if not attention_rows:
-        out.append("    {-1, 0, 0, 0, 0},")
-    out.append("};")
-    out.append(f"inline constexpr int kAttentionRowsCount = {len(attention_rows)};")
-    out.append("struct FlashGqaSplitRule { int sku, nh, nkv, hd, prefix_min, row_min, row_max, hb, splits; };")
-    out.append("inline constexpr FlashGqaSplitRule kFlashGqaSplit[] = {")
-    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in flash_gqa_split]
-    if not flash_gqa_split:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0, 0},")
-    out.append("};")
-    out.append("struct BlocksDecodeOnceRule { int sku, dtype, n, k, min_rows; };")
-    out.append("inline constexpr BlocksDecodeOnceRule kBlocksDecodeOnce[] = {")
-    out += [f"    {{{sku}, FLYX_DT_GGML_{t}, {n}, {k}, {mr}}}," for sku, t, n, k, mr in blocks_decode_once]
-    if not blocks_decode_once:
-        out.append("    {-1, -1, 0, 0, 0},")
-    out.append("};")
-    out.append(f"inline constexpr int kBlocksDecodeOnceCount = {len(blocks_decode_once)};")
+    emit_table("Rule", "int sku, fmt, n, k, lo, hi, cfg, l1", "kRules", rules, qual="const",
+               empty="-1, 0, 0, 0, 0, 0, 0, -1", count="kRuleCount")
+    emit_table("FlashGqaRule", "int sku, nh, nkv, hd, rows, keys, hb, row_min, row_max, partial_history", "kFlashGqa",
+               flash_gqa, empty="-1, 0, 0, 0, 0, 0, 0, 0, 0, 0", struct_comment="FP8 staged key windows")
+    emit_table("GdnRule", "int sku, round_max_rows, prep_group_from, prep_group_step, gated_norm_group_from, gated_norm_group_step",
+               "kGdnRules", gdn, empty="-1, 0, 0, 0, 0, 0", count="kGdnRuleCount")
+    emit_table("AttentionRowsRule", "int sku, lo, hi, max_warps, min_blocks", "kAttentionRows", attention_rows,
+               empty="-1, 0, 0, 0, 0", count="kAttentionRowsCount")
+    emit_table("FlashGqaSplitRule", "int sku, nh, nkv, hd, prefix_min, row_min, row_max, hb, splits", "kFlashGqaSplit",
+               flash_gqa_split, empty="-1, 0, 0, 0, 0, 0, 0, 0, 0")
+    emit_table("BlocksDecodeOnceRule", "int sku, dtype, n, k, min_rows", "kBlocksDecodeOnce",
+               [(sku, f"FLYX_DT_GGML_{t}", n, k, mr) for sku, t, n, k, mr in blocks_decode_once],
+               empty="-1, -1, 0, 0, 0", count="kBlocksDecodeOnceCount")
     out.append("// A GPU's own choices between kernels or shapes that give the same bits, by shape and a pass's rows")
     out.append("// (variants/prefill_shapes.h).")
     for section, name, members in (
@@ -1186,36 +1177,19 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
             ("route_pass", "RoutePass", "sku, experts, k, bf16, lo, hi, rows_a_block"),
             ("prefill_tc", "PrefillTc", "sku, n, k, lo, hi, cfg"),
             ("q8_0_tiles", "Q8_0Tiles", "sku, n, k, lo, hi")):
-        entries = (prefill_shapes or {}).get(section, [])
-        struct = name + "Rule"
-        out.append(f"struct {struct} {{ int {members}; }};")
-        out.append(f"inline constexpr {struct} k{name}[] = {{")
-        out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in entries]
-        if not entries:
-            out.append("    {" + ", ".join(["-1"] + ["0"] * members.count(",")) + "},")
-        out.append("};")
-        out.append(f"inline constexpr int k{name}Count = {len(entries)};")
-    out.append("struct StrataPlacement { int sku, copies, host, bits, nkv, hd, min_capacity, edge_host; };")
-    out.append("inline constexpr StrataPlacement kStrataPlacement[] = {")
-    out += [f"    {{{', '.join(str(v) for v in r)}}}," for r in strata_placement]
-    if not strata_placement:
-        out.append("    {-1, 0, 0, 0, 0, 0, 0, 0},")
-    out.append("};")
+        emit_table(f"{name}Rule", f"int {members}", f"k{name}", (prefill_shapes or {}).get(section, []),
+                   empty=", ".join(["-1"] + ["0"] * members.count(",")), count=f"k{name}Count")
+    emit_table("StrataPlacement", "int sku, copies, host, bits, nkv, hd, min_capacity, edge_host", "kStrataPlacement",
+               strata_placement, empty="-1, 0, 0, 0, 0, 0, 0, 0")
 
-    def rows_of(family):
-        return [(sku, r) for sku, fam in families if family in fam for r in fam[family]]
     out.append("// bf16 shapes no table lists: by the rows, and the shapes in a box (more than n_min and at")
     out.append("// most n_max columns, K more than k_min and at most k_max), the first rule that takes a GEMM; l1 as")
     out.append("// Rule's.")
-    out.append("struct Bf16Rule { int sku, lo, hi, n_min, n_max, k_min, k_max, cfg, l1; };")
-    out.append("inline const Bf16Rule kBf16Rows[] = {")
-    out += [f"    {{{sku}, {', '.join(str(v) for v in r)}}}," for sku, r in rows_of("bf16")]
-    out.append("};")
+    emit_table("Bf16Rule", "int sku, lo, hi, n_min, n_max, k_min, k_max, cfg, l1", "kBf16Rows",
+               [(sku, *r) for sku, r in rows_of("bf16")], qual="const")
     out.append("// bf16 shapes no table lists, 17..64 rows (bf16_mt configurations): a round's")
-    out.append("struct RowsRule { int sku, lo, hi, cfg; };")
-    out.append("inline const RowsRule kBf16RowsRules[] = {")
-    out += [f"    {{{sku}, {lo}, {hi}, {cfg}}}," for sku, (lo, hi, cfg) in rows_of("bf16_rows")]
-    out.append("};")
+    emit_table("RowsRule", "int sku, lo, hi, cfg", "kBf16RowsRules",
+               [(sku, *r) for sku, r in rows_of("bf16_rows")], qual="const")
     out.append("// A drafting pass's K partition: its chunks by K alone, in every table and at every row count, so the")
     out.append("// weights one launch takes on the same rows each get the sums of a launch of their own.")
     out.append(f"inline constexpr int kDraftLongK = {DRAFT_LONG_K}, kDraftChunks = {DRAFT_CHUNKS[0]}, "
@@ -1224,84 +1198,47 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     out.append("  return K >= kDraftLongK ? kDraftChunksLong : kDraftChunks;")
     out.append("}")
     out.append("// bf16 shapes no table lists, 17..64 rows, a drafting pass's: the configuration of each partition")
-    out.append("struct DraftRule { int sku, lo, hi, cfg, cfg_long; };")
-    out.append("inline const DraftRule kBf16DraftRules[] = {")
-    out += [f"    {{{sku}, {lo}, {hi}, {cfg}, {cfg_long}}}," for sku, (lo, hi, cfg, cfg_long) in rows_of("bf16_draft")]
-    out.append("};")
+    emit_table("DraftRule", "int sku, lo, hi, cfg, cfg_long", "kBf16DraftRules",
+               [(sku, *r) for sku, r in rows_of("bf16_draft")], qual="const")
     out.append("// NVFP4 shapes no table lists: one configuration (one K partition) for K % 128 == 0, one for the rest")
-    out.append("struct Nvfp4Rule { int sku, k128, k64; };")
-    out.append("inline const Nvfp4Rule kNvfp4Rules[] = {")
-    out += [f"    {{{sku}, {fam['nvfp4'][0]}, {fam['nvfp4'][1]}}}," for sku, fam in families if "nvfp4" in fam]
-    out.append("};")
-    out.append("struct BlocksRule { int sku, n_max, lo, hi, cfg; };  // layers of up to n_max columns, rows lo..hi")
-    out.append("inline const BlocksRule kBlocks[] = {")
-    out += [f"    {{{sku}, {n}, {lo}, {hi}, {cfg}}}," for sku, (n, lo, hi, cfg) in rows_of("blocks")]
-    out.append("};")
+    emit_table("Nvfp4Rule", "int sku, k128, k64", "kNvfp4Rules",
+               [(sku, fam["nvfp4"][0], fam["nvfp4"][1]) for sku, fam in families if "nvfp4" in fam], qual="const")
+    emit_table("BlocksRule", "int sku, n_max, lo, hi, cfg", "kBlocks",
+               [(sku, *r) for sku, r in rows_of("blocks")], qual="const",
+               struct_comment="layers of up to n_max columns, rows lo..hi")
     out.append("// block type (-1: every type no rule names), passes of lo..hi rows, layers of up to n_max columns")
-    out.append("struct BlocksQ8Rule { int sku, dtype, lo, hi, n_max, cfg; };")
-    out.append("inline const BlocksQ8Rule kBlocksQ8[] = {")
-    for sku, (types, lo, hi, n, cfg) in rows_of("blocks_q8"):
-        out += ([f"    {{{sku}, FLYX_DT_GGML_{t}, {lo}, {hi}, {n}, {cfg}}}," for t in types]
-                or [f"    {{{sku}, -1, {lo}, {hi}, {n}, {cfg}}},"])
-    out.append("};")
-    out.append("struct BlocksQ8Runs { int sku, n_max, k_max, runs; };  // layers of up to n_max columns and k_max of K")
-    out.append("inline const BlocksQ8Runs kBlocksQ8Runs[] = {")
-    out += [f"    {{{sku}, {n}, {k}, {r}}}," for sku, (n, k, r) in rows_of("blocks_q8_runs")]
-    out.append("};")
+    emit_table("BlocksQ8Rule", "int sku, dtype, lo, hi, n_max, cfg", "kBlocksQ8", typed_rows("blocks_q8"), qual="const")
+    emit_table("BlocksQ8Runs", "int sku, n_max, k_max, runs", "kBlocksQ8Runs",
+               [(sku, *r) for sku, r in rows_of("blocks_q8_runs")], qual="const",
+               struct_comment="layers of up to n_max columns and k_max of K")
     out.append("// block type (-1: every type), rounds of lo..hi rows, layers of more than n_min and at most n_max columns;")
     out.append("// the first rule that matches.  kernel: 0 dp4a in configuration cfg; else tensor cores (cfg -1):")
     out.append("// 1 rows, 2 columns, 3 split, 4 split_columns, 5 warps.")
-    out.append("struct BlocksRoundRule { int sku, dtype, lo, hi, n_min, n_max, cfg, kernel; };")
-    out.append("// constexpr: a stack's kernels are compiled only in the configurations a rule gives (round_cfg_ruled)")
-    out.append("inline constexpr BlocksRoundRule kBlocksRound[] = {")
-    for sku, (types, lo, hi, n_min, n_max, cfg, e) in rows_of("blocks_round"):
-        out += ([f"    {{{sku}, FLYX_DT_GGML_{t}, {lo}, {hi}, {n_min}, {n_max}, {cfg}, {e}}}," for t in types]
-                or [f"    {{{sku}, -1, {lo}, {hi}, {n_min}, {n_max}, {cfg}, {e}}},"])
-    out.append("};")
+    emit_table("BlocksRoundRule", "int sku, dtype, lo, hi, n_min, n_max, cfg, kernel", "kBlocksRound",
+               typed_rows("blocks_round"),
+               array_comment="// constexpr: a stack's kernels are compiled only in the configurations a rule gives (round_cfg_ruled)")
     out.append("// MoE layers' packed expert dp4a GEMMs: the original tiles' configuration (FLYX_MOE_DP4A), every type's;")
     out.append("// the fused gate|up GEMM's rules: block type (-1: every type no rule names), passes of lo..hi rows, the")
     out.append("// first rule that matches.")
     out.append(f"inline constexpr int kMoeDp4aOriginal = {c.moe.index(MOE_ORIGINAL)};")
-    out.append("struct MoeGateUpRule { int sku, dtype, lo, hi, cfg; };")
-    out.append("inline constexpr MoeGateUpRule kMoeGateUp[] = {")
-    for sku, (types, lo, hi, cfg) in rows_of("moe_gate_up"):
-        out += ([f"    {{{sku}, FLYX_DT_GGML_{t}, {lo}, {hi}, {cfg}}}," for t in types]
-                or [f"    {{{sku}, -1, {lo}, {hi}, {cfg}}},"])
-    out.append("};")
-    out.append("inline constexpr MoeGateUpRule kMoeDown[] = {")
-    for sku, (types, lo, hi, cfg) in rows_of("moe_down"):
-        out += ([f"    {{{sku}, FLYX_DT_GGML_{t}, {lo}, {hi}, {cfg}}}," for t in types]
-                or [f"    {{{sku}, -1, {lo}, {hi}, {cfg}}},"])
-    out.append("};")
-    wide = rows_of("wide_prefill")
+    emit_table("MoeGateUpRule", "int sku, dtype, lo, hi, cfg", "kMoeGateUp", typed_rows("moe_gate_up"))
+    emit_table("MoeGateUpRule", None, "kMoeDown", typed_rows("moe_down"))
+    wide = [(sku, lo, hi, rows, f"{free}ull") for sku, (lo, hi, rows, free) in rows_of("wide_prefill")]
     out.append("// Prefill passes of an automatic size wider than the engine's own for a model of MXFP4 pass experts:")
     out.append("// an expert getting lo..hi rows of a pass of `rows` rows on average (rows * top_k / n_experts),")
     out.append("// passes of `rows` rows where the weights leave the device `free` bytes or more (wide_prefill; no")
     out.append("// two of a sku overlap).")
-    out.append("struct WidePrefillRule { int sku, lo, hi, rows; unsigned long long free; };")
-    out.append("inline constexpr WidePrefillRule kWidePrefill[] = {")
-    out += [f"    {{{sku}, {lo}, {hi}, {rows}, {free}ull}}," for sku, (lo, hi, rows, free) in wide]
-    if not wide:
-        out.append("    {-2, 0, 0, 0, 0ull},")
-    out.append("};")
-    out.append(f"inline constexpr int kWidePrefillCount = {len(wide)};")
-    bf16_pass = rows_of("mxfp4_bf16_pass")
+    emit_table("WidePrefillRule", "int sku, lo, hi, rows; unsigned long long free", "kWidePrefill", wide,
+               empty="-2, 0, 0, 0, 0ull", count="kWidePrefillCount")
     out.append("// The bf16 MXFP4 expert passes' tasks: a sku's first rule whose rows lo..hi hold the pass's and whose e_max")
     out.append("// the rows its experts average (pairs <= e_max * n_experts): tasks of `tasks` rows for every expert, 0 two")
     out.append("// classes (experts of up to 112 rows in tasks of 32, the others in tasks of 128: moe_mxfp4_bf16_pass_plan).")
-    out.append("struct Mxfp4Bf16PassRule { int sku, lo, hi, e_max, tasks; };")
-    out.append("inline constexpr Mxfp4Bf16PassRule kMxfp4Bf16Pass[] = {")
-    out += [f"    {{{sku}, {lo}, {hi}, {e_max}, {tasks}}}," for sku, (lo, hi, e_max, tasks) in bf16_pass]
-    out.append("};")
-    out.append(f"inline constexpr int kMxfp4Bf16PassCount = {len(bf16_pass)};")
-    q8_0_pass = rows_of("q8_0_pass")
+    emit_table("Mxfp4Bf16PassRule", "int sku, lo, hi, e_max, tasks", "kMxfp4Bf16Pass",
+               [(sku, *r) for sku, r in rows_of("mxfp4_bf16_pass")], count="kMxfp4Bf16PassCount")
     out.append("// Q8_0 linears' prompt passes with inputs in 8 bits on gemm_q8_0_pass's tiles from `rows` rows")
     out.append("// (q8_0_pass, gemm_q8_0_pass_takes; a sku's one rule).")
-    out.append("struct Q8_0PassRule { int sku, rows; };")
-    out.append("inline constexpr Q8_0PassRule kQ8_0Pass[] = {")
-    out += [f"    {{{sku}, {rows}}}," for sku, (rows,) in q8_0_pass]
-    out.append("};")
-    out.append(f"inline constexpr int kQ8_0PassCount = {len(q8_0_pass)};")
+    emit_table("Q8_0PassRule", "int sku, rows", "kQ8_0Pass",
+               [(sku, *r) for sku, r in rows_of("q8_0_pass")], count="kQ8_0PassCount")
     if sku_archs is None:
         sku_archs = [0] * len(skus)
     reach = compute_reachability(c, skus, sku_archs, rules, families)

@@ -434,15 +434,9 @@ _T_RULES = [
     (r"layers\.(\d+)\.linear_attn\.dt_bias", "L{0}.gdn.dt_bias"),
     (r"layers\.(\d+)\.linear_attn\.norm\.weight", "L{0}.gdn.norm"),
     (r"layers\.(\d+)\.linear_attn\.out_proj\.weight", "L{0}.gdn.out"),
-    (r"layers\.(\d+)\.self_attn\.q_proj\.weight", "L{0}.attn.q"),
-    (r"layers\.(\d+)\.self_attn\.k_proj\.weight", "L{0}.attn.k"),
-    (r"layers\.(\d+)\.self_attn\.v_proj\.weight", "L{0}.attn.v"),
-    (r"layers\.(\d+)\.self_attn\.o_proj\.weight", "L{0}.attn.o"),
-    (r"layers\.(\d+)\.self_attn\.q_norm\.weight", "L{0}.attn.q_norm"),
-    (r"layers\.(\d+)\.self_attn\.k_norm\.weight", "L{0}.attn.k_norm"),
-    (r"layers\.(\d+)\.mlp\.gate_proj\.weight", "L{0}.mlp.gate"),
-    (r"layers\.(\d+)\.mlp\.up_proj\.weight", "L{0}.mlp.up"),
-    (r"layers\.(\d+)\.mlp\.down_proj\.weight", "L{0}.mlp.down"),
+    (r"layers\.(\d+)\.self_attn\.(q|k|v|o)_proj\.weight", "L{0}.attn.{1}"),
+    (r"layers\.(\d+)\.self_attn\.(q|k)_norm\.weight", "L{0}.attn.{1}_norm"),
+    (r"layers\.(\d+)\.mlp\.(gate|up|down)_proj\.weight", "L{0}.mlp.{1}"),
 ]
 # Gemma 4's layer: a norm on either side of attention and of the MLP (its post_attention_layernorm is attention's
 # own, after it; pre_feedforward_layernorm the MLP's input norm, Qwen's post_attention_layernorm), the layer's scalar.
@@ -707,19 +701,14 @@ def _add_draft(w: Writer, draft_dir: str, target: dict | None, log) -> dict:
     """A block drafter's tensors as ``draft.`` names; its canonical config (canonical_draft_config)."""
     draft = canonical_draft_config(_read_config(os.path.join(draft_dir, "config.json")), target)
     dseen = set()
-    if draft["kind"] == "dspine":
+    custom = {"dspine": (dspine_tensors, check_dspine), "eagle4": (eagle4_tensors, check_eagle4)}.get(draft["kind"])
+    if custom is not None:
+        read_tensors, check_fn = custom
         with SafeTensors(draft_dir) as dst:
-            for canon, dt, arr in dspine_tensors(dst.names(), dst.read, draft, log):
+            for canon, dt, arr in read_tensors(dst.names(), dst.read, draft, log):
                 w.add_tensor("draft." + canon, dt, arr.shape, np.ascontiguousarray(arr))
                 dseen.add(canon)
-        check_dspine(draft, dseen)
-        return draft
-    if draft["kind"] == "eagle4":
-        with SafeTensors(draft_dir) as dst:
-            for canon, dt, arr in eagle4_tensors(dst.names(), dst.read, draft, log):
-                w.add_tensor("draft." + canon, dt, arr.shape, np.ascontiguousarray(arr))
-                dseen.add(canon)
-        check_eagle4(draft, dseen)
+        check_fn(draft, dseen)
         return draft
     with SafeTensors(draft_dir) as dst:
         for name in dst.names():

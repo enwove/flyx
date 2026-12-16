@@ -19,7 +19,7 @@ from __future__ import annotations
 import math
 import re
 
-from .rules import check_tensors
+from .rules import check_tensors, map_name
 
 ARCHITECTURE = "LlamaForCausalLMEagle4"
 # The taps a drafter may have: FLYX_EAGLE4_MAX_TAPS (include/flyx/backend_abi.h), which the engine holds every file to.
@@ -165,7 +165,7 @@ def eagle4_tensors(names, read, d: dict, log):
         if _SKIP.match(inner):
             log(f"draft: ignoring {name} (the engine uses the target's embedding)")
             continue
-        canon = next((o.format(*m.groups()) for p, o in _RULES if (m := re.fullmatch(p, inner))), None)
+        canon = map_name(inner, _RULES)
         _require(canon is not None and canon in shapes, f"unknown tensor {name!r}")
         arr, dt = read(name)
         _require(list(arr.shape) == shapes[canon], f"{name} {list(arr.shape)} ({shapes[canon]})")
