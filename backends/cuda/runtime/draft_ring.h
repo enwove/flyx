@@ -35,6 +35,7 @@ class DraftRing {
     slots_ = std::max(0, slots);
     reach_ = std::max(0, reach);
     floor_ = 0;
+    replay_ = -1;
     for (Kept& k : kept_) k = {};
   }
   int slots() const { return slots_; }
@@ -51,6 +52,8 @@ class DraftRing {
   // a draft block's rows included).
   void wrote(int from, int to) {
     if (slots_ == 0 || to <= from) return;
+    // Appending can overwrite the ring, but writing into the prefix changes the history itself.
+    if (replay_ >= 0 && from < kept_[replay_].end) replay_ = -1;
     floor_ = std::max(floor_, to - slots_);
     for (Kept& k : kept_)
       if (k.ok && (from < k.end || to - slots_ > k.low)) k.ok = false;
@@ -58,12 +61,19 @@ class DraftRing {
   // The sequence back at position 0: nothing before it to hold.  Checkpoints keep what they hold.
   void reset() { floor_ = 0; }
   // Checkpoint c taken at pos: its window, if the ring holds it now (else the checkpoint keeps none).
-  bool keep(int c, int pos) {
+  bool keep(int c, int pos, bool replay = false) {
+    if (c == replay_) replay_ = -1;
+    if (slots_ && replay && holds(pos)) replay_ = c;
     kept_[c] = {holds(pos), low(pos), pos};
     return kept_[c].ok;
   }
   // Checkpoint c's window is still in the ring: it may be restored or saved as a snapshot.
   bool kept(int c) const { return slots_ == 0 || kept_[c].ok; }
+  // One host copy belongs to the latest replayable prompt end. Only a local restore can consume
+  // it. A rewind has no checkpoint, and a snapshot reads the device window.
+  bool has_replay(int c) const { return replay_ == c; }
+  void forget_replay() { replay_ = -1; }
+
   // The sequence restored to checkpoint c: the ring holds its window, nothing before it.
   void restored(int c) {
     if (slots_) floor_ = kept_[c].low;
@@ -72,6 +82,7 @@ class DraftRing {
   // loaded() says what the slots hold.
   void replacing() {
     if (slots_ == 0) return;
+    replay_ = -1;
     for (Kept& k : kept_) k.ok = false;
     floor_ = INT_MAX;
   }
@@ -87,6 +98,7 @@ class DraftRing {
     int low = 0, end = 0;
   };
   int slots_ = 0, reach_ = 0, floor_ = 0;
+  int replay_ = -1;
   Kept kept_[FLYX_CHECKPOINTS]{};
 };
 

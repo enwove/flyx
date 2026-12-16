@@ -1479,10 +1479,9 @@ struct flyx_seq {
     int pos = 0;
     int rope_delta = 0;
   } ckp[FLYX_CHECKPOINTS];
-  // A sliding-window DFlash2 context cache kept as a ring (KvBuf::ring, alloc_state): the positions it still holds
-  // for the drafter's window, at the position and at each checkpoint.  A rewind, restore or snapshot whose window a
-  // later position overwrote is refused (runtime/runner.cpp: ring_wrote).
+  // The drafter's device window and one compact host copy for the last prompt with a replayable head.
   flyx::cuda::DraftRing dring;
+  uint8_t* draft_replay = nullptr;
 
   // drafter scratch
   float* mg = nullptr;                 // MTP normalized draft hidden

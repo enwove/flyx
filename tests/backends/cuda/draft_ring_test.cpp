@@ -57,6 +57,31 @@ void checkpoint_floor() {
   }
 }
 
+void replay() {
+  DraftRing r;
+  r.init(128, 8);
+  r.keep(0, 132, true);
+  r.wrote(132, 300);
+  check(!r.kept(0) && r.has_replay(0), "a long continuation overwrote only the device window");
+  r.keep(1, 300);
+  check(r.has_replay(0) && !r.has_replay(1), "an ordinary checkpoint does not consume the protected copy");
+  r.reset();
+  r.wrote(130, 145);
+  check(!r.has_replay(0), "a different prefix invalidates even a wrapped replay");
+  r.reset();
+  r.keep(0, 100, true);
+  r.keep(2, 112, true);
+  check(!r.has_replay(0) && r.has_replay(2), "only the last head owns the host window");
+  r.keep(2, 128);
+  check(!r.has_replay(2), "reusing the checkpoint slot drops its old head");
+  r.keep(1, 137, true);
+  r.forget_replay();
+  check(!r.has_replay(1), "an interrupted save leaves no replay");
+  r.keep(1, 137, true);
+  r.replacing();
+  check(!r.has_replay(1), "loading other history forgets the replay");
+}
+
 void history() {
   // A ring of 128 slots for a window of 8 (the drafter at X reads [X - 8, X)).
   DraftRing none;
@@ -148,6 +173,7 @@ int main() {
   flyx::test::print_passes = true;
   slots();
   checkpoint_floor();
+  replay();
   history();
   return flyx::test::finish("draft_ring_test");
 }

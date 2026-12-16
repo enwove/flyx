@@ -1642,13 +1642,13 @@ constexpr int ring_sizing_ctx = 32768;
 
 // The fixture reserves slots for 512 tokens. Compare the same independent allocation at each hypothetical
 // context length, including lengths beyond that reservation, and report a refused quote directly.
-uint64_t ring_session_bytes(Engine& e, int ctx) {
+flyx_seq_size ring_session_size(Engine& e, int ctx) {
   flyx_seq_layout layout{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   layout.paged_kv = FLYX_PAGED_KV_OFF;
   flyx_seq_size size{};
   if (e.api()->seq_size(e.bmodel(), &layout, &size) != 0)
     throw std::runtime_error(std::string("ring seq_size: ") + e.api()->last_error());
-  return size.device;
+  return size;
 }
 
 // A sliding-window DFlash2 drafter's context cache as a ring of slots (backend option dflash_ring, on by default)
@@ -1659,8 +1659,8 @@ uint64_t ring_session_bytes(Engine& e, int ctx) {
 //   decoding's tokens.  The same with the drafter cut to one layer beside FP8 caches: its cache binary16, as its
 //   kernels write and read it, not the FP8 of the MTP layer's (a one-layer cache too); and with the drafter whose
 //   block attends causally.
-// * The ring holds the drafter's window of the last positions only.  A checkpoint whose window later positions
-//   overwrote is neither restored nor saved; a rewind past prefill passes that overwrote the window there is refused
+// * Only the latest replayable prompt end has a host copy. Other overwritten windows cannot be restored
+//   or saved. A rewind past prefill passes that overwrote the window there is refused
 //   (the state reset, as outside the rollback window); a session then recomputes, with a fresh session's tokens and
 //   drafts.  A checkpoint or round the ring still holds is restored, saved after more rows, or rewound to, with the
 //   flat cache's tokens and drafts.
@@ -1683,15 +1683,17 @@ void dflash_ring(const std::string& dir, const std::string& backend, const std::
     flat_load.options = "dflash_ring=0";
     auto ring_eng = engine(model, backend, ring_load);
     auto flat_eng = engine(model, backend, flat_load);
-    const uint64_t ring_bytes = ring_session_bytes(*ring_eng, ring_sizing_ctx);
-    const uint64_t flat_bytes = ring_session_bytes(*flat_eng, ring_sizing_ctx);
-    check(ring_bytes > 0 && ring_bytes < flat_bytes,
-          which + ": the ring shrinks a session (" + std::to_string(ring_bytes) + " < " + std::to_string(flat_bytes) +
-              " bytes)");
+    const auto ring = ring_session_size(*ring_eng, ring_sizing_ctx);
+    const auto flat = ring_session_size(*flat_eng, ring_sizing_ctx);
+    check(ring.draft_ring_slots > 0 && flat.draft_ring_slots == 0 && ring.device > 0 && ring.device < flat.device,
+          which + ": only the smaller device cache reports ring slots");
+    check(ring.host > flat.host && ring.pinned == flat.pinned,
+          which + ": the replay window is charged to pageable memory");
     // The cache's max_ctx + 32 positions: at 96 no more than the ring's 128 slots, at 64 fewer.
     for (int ctx : {64, 96}) {
-      const uint64_t short_bytes = ring_session_bytes(*ring_eng, ctx);
-      check(short_bytes > 0 && short_bytes == ring_session_bytes(*flat_eng, ctx),
+      const auto a = ring_session_size(*ring_eng, ctx);
+      const auto b = ring_session_size(*flat_eng, ctx);
+      check(a.draft_ring_slots == 0 && a.device > 0 && a.device == b.device && a.host == b.host,
             "  at max_ctx " + std::to_string(ctx) + ", a cache no longer than the ring: no ring, the flat bytes");
     }
     std::vector<int32_t> tr_toks, fl_toks;
@@ -1730,6 +1732,22 @@ void dflash_ring(const std::string& dir, const std::string& backend, const std::
     auto [ring_eng, flat_eng] =
         against_flat(dir + "/tiny_draft_window.gguf", FLYX_KV_16, "sliding-window DFlash2 ring");
     const auto* api = ring_eng->api();
+    // A reply longer than the whole draft ring. Replaying the exact same input must restore
+    // both the target head and the draft window, including a window split across the ring boundary.
+    {
+      Session rs(ring_eng.get()), fresh(flat_eng.get());
+      std::string err;
+      if (!rs.init(&err) || !fresh.init(&err)) throw std::runtime_error(err);
+      std::vector<int32_t> prompt(wrap_p.begin(), wrap_p.begin() + 132);
+      std::vector<flyx_round_result> first, retry, ref;
+      const auto reply = generate_traced(rs, prompt, 290, {}, &first);
+      int reused = -1;
+      std::string how;
+      const auto got = generate_traced(rs, prompt, 24, {}, &retry, &reused, &how);
+      const auto want = generate_traced(fresh, prompt, 24, {}, &ref);
+      check(reply.size() == 290 && reused == int(prompt.size()) && same_tokens(got, want) && same_rounds(retry, ref),
+            "  long reply then exact retry: restored prompt, flat cache tokens and drafts (" + how + ")");
+    }
     // A checkpoint after the first pass, and one after the prompt; then 16 rows more.  The first one's window's slots
     // hold later positions by then; the second's still hold its window.
     {
@@ -1900,8 +1918,8 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
     auto ring_eng = engine(model, backend, ring_load);
     auto flat_eng = engine(model, backend, flat_load);
     const auto* api = ring_eng->api();
-    const uint64_t ring_bytes = ring_session_bytes(*ring_eng, ring_sizing_ctx);
-    const uint64_t flat_bytes = ring_session_bytes(*flat_eng, ring_sizing_ctx);
+    const uint64_t ring_bytes = ring_session_size(*ring_eng, ring_sizing_ctx).device;
+    const uint64_t flat_bytes = ring_session_size(*flat_eng, ring_sizing_ctx).device;
     check(ring_bytes > 0 && ring_bytes < flat_bytes,
           which + ": a ring of slots (" + std::to_string(ring_bytes) + " < " + std::to_string(flat_bytes) + " bytes)");
     // The flat cache's continuation of a fresh prefill of the prompt to `at`, in the same passes.

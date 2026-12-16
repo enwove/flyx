@@ -166,6 +166,31 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
   s->ckp_arena[c] = base;
 }
 
+// Pack just [low, pos) across all stacked layers. At a wrap each plane takes two pitched copies.
+// The checkpoint and the resume both order their other state on this stream.
+void copy_draft_window(flyx_seq* s, int pos, bool save) {
+  const auto& d = block<DFlashBlock>(s->m, s->m->dflash_block);
+  const auto& b = s->kv[size_t(d.kv)];
+  const auto& k = s->m->states.kv[size_t(d.kv)];
+  const size_t row = size_t(k.nkv) * k.hd * sizeof(kv16);
+  const size_t stride = b.layer_stride * sizeof(kv16);
+  const size_t pitch = size_t(d.window) * row;
+  const int lo = s->dring.low(pos);
+  auto plane = [&](void* device, uint8_t* host) {
+    for (int i = lo; i < pos;) {
+      const int slot = i % b.ring;
+      const int rows = std::min(pos - i, b.ring - slot);
+      auto* dev = static_cast<uint8_t*>(device) + size_t(slot) * row;
+      auto* mem = host + size_t(i - lo) * row;
+      CK(cudaMemcpy2DAsync(save ? mem : dev, save ? pitch : stride, save ? dev : mem, save ? stride : pitch,
+                           size_t(rows) * row, k.layers, cudaMemcpyDefault, s->st));
+      i += rows;
+    }
+  };
+  plane(b.k, s->draft_replay);
+  plane(b.v, s->draft_replay + size_t(k.layers) * pitch);
+}
+
 void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool snap = false) {
   auto move = [&](void* host, void* dev, size_t bytes) {
     if (bytes == 0) return;
@@ -2790,12 +2815,19 @@ int checkpoint(flyx_seq* s, int32_t c) {
         s->qsa_join();
       }
     }
+    const bool head = !snap && s->head_pos == pos && pos > 0 && s->head_h && s->head_ckp[c];
+    const bool replay = head && s->draft_replay;
+    s->ckp[c].valid = false;
+    if (replay) {
+      s->dring.forget_replay();  // a failed save must not expose a partial window
+      copy_draft_window(s, pos, true);
+    }
     copy_checkpoint_state(s, c, sl, pos, true, snap);
     sync_stream(s);  // the checkpoint's copies are done before its bytes are the caller's (as snapshot_save's), so
                      // a publish after this lock goes cannot unmap under a copy still reading the bindings
-    s->dring.keep(c, pos);
+    s->dring.keep(c, pos, replay);
     s->ckp[c].valid = true;
-    s->ckp[c].has_head = !snap && s->head_pos == pos && pos > 0 && s->head_h && s->head_ckp[c];
+    s->ckp[c].has_head = head;
     s->ckp[c].pos = pos;
     s->ckp[c].rope_delta = snap ? s->snap_rope_delta : s->rope_delta;
     return pos;
@@ -2821,8 +2853,9 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   if (!s) return no_sequence("restore");
   s->ple_prefetch.end_prefill();
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return -1;
-  // The checkpoint keeps no drafter window of its own: what the ring held of it, a later position overwrote.
-  if (!s->dring.kept(c)) return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
+  const bool reload = !s->dring.kept(c);
+  if (reload && !s->dring.has_replay(c))
+    return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
   std::shared_lock residency(s->m->residency_mu);  // as rewind
   return guarded([&] {
     check_idle(s, true);
@@ -2841,6 +2874,12 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     // Flush any uncommitted round rows to host memory and drop stale cached groups before restoring the
     // checkpoint's exact-window ring slots.
     s->qsa_resync(s->position, s->ckp[c].pos, s->ckp[c].pos);
+    if (reload) {
+      s->dring.replacing();
+      copy_draft_window(s, s->ckp[c].pos, false);
+      s->dring.loaded(s->ckp[c].pos);
+      s->dring.keep(c, s->ckp[c].pos, true);
+    }
     copy_checkpoint_state(s, c, flyx_round_slot(s->round), s->ckp[c].pos, false);
     for (auto& mt : s->meta) mt = {};
     s->rope_delta = s->ckp[c].rope_delta;
