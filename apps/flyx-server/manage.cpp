@@ -128,6 +128,16 @@ struct Listed {
 
 ojson or_null(const std::string& s) { return s.empty() ? ojson(nullptr) : ojson(s); }
 
+std::string json_str(const ojson& body, const char* key) {
+  return body.is_object() && body.contains(key) && body[key].is_string() ? body[key].get<std::string>() : std::string();
+}
+
+void refresh_probe_mem(Server* s, bool ram, const GpuAppSnapshot& snap) {
+  // Only a reading of the device itself (not of one of several of its name) refreshes the probe's.
+  if (!ram && snap.mem_total > 0 && snap.device_unique)
+    s->probe_mem_used.store(int64_t(snap.mem_used), std::memory_order_relaxed);
+}
+
 // A table the load reads from a GGUF's file (interfaces::ple_table_name; llama.cpp's PLE-only split, as Qwen4's GGUFs
 // keep their n-gram table in their last file) as its split's parts past the first say it: the bytes of the part that
 // holds nothing but it, and the largest part whose header was not read (that table or weights: plan::FileBytes).
@@ -510,7 +520,7 @@ std::string repo_of(const std::string& model) {
   if (!on_disk(model) && hub::parse_name(model, &n)) return n.repo;
   for (const fs::path& part : os::to_path(model)) {  // <cache>/models--org--name/snapshots/<commit>/...
     const std::string p = os::from_path(part);
-    if (p.rfind("models--", 0) != 0) continue;
+    if (!p.starts_with("models--")) continue;
     std::string repo = p.substr(8);
     const size_t dash = repo.find("--");
     if (dash == std::string::npos) return "";
@@ -621,8 +631,7 @@ ojson repo_json(const hub::Repo& r, const apps::PathAllowFn& allow = {}, const p
   bool config = false;
   for (const hub::RepoFile& f : r.files) {
     config = config || f.path == "config.json";
-    if (f.path.find('/') == std::string::npos && f.path.size() > 12 &&
-        f.path.compare(f.path.size() - 12, 12, ".safetensors") == 0)
+    if (f.path.find('/') == std::string::npos && f.path.size() > 12 && f.path.ends_with(".safetensors"))
       weights += f.size;
   }
   // What the Hub says of it; and, where it named the GGUFs' architecture, whether this build opens that one.
@@ -760,7 +769,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     std::set<std::string> here;  // repositories with an adapter's weights in the cache
     for (const hub::Cached& c : hub::cached(allow))
       for (const hub::RepoFile& f : c.files)
-        if (f.path.size() >= 25 && f.path.compare(f.path.size() - 25, 25, "adapter_model.safetensors") == 0) here.insert(c.repo);
+        if (f.path.ends_with("adapter_model.safetensors")) here.insert(c.repo);
     ojson models = ojson::array();
     for (const hub::Found& f : found)
       models.push_back({{"id", f.id}, {"downloads", f.downloads}, {"likes", f.likes}, {"updated", or_null(f.updated)},
@@ -981,12 +990,10 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     DialogGuard dialog;
     if (!dialog.acquire()) return error(r, 409, "a folder dialog is already open on the server's machine", "conflict");
     const ojson body = interfaces::parse_json(q.body);
-    auto text = [&](const char* key) {
-      return body.is_object() && body.contains(key) && body[key].is_string() ? body[key].get<std::string>() : std::string();
-    };
-    const std::string title = text("title");
+    const std::string title = json_str(body, "title");
     std::string path, err;
-    const os::Picked picked = os::pick_folder(title.empty() ? "Choose a folder of model files" : title, text("start"), &path, &err);
+    const os::Picked picked =
+        os::pick_folder(title.empty() ? "Choose a folder of model files" : title, json_str(body, "start"), &path, &err);
     if (picked == os::Picked::kUnavailable) return error(r, 501, err, "not_supported");
     if (picked == os::Picked::kCancelled) return send_json(r, 200, {{"path", nullptr}});
     ojson out;
@@ -1067,14 +1074,11 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     if (!require_access(*s, q, r, Access::kLocalOnly, "starting coding agents")) return;
     const ojson body = interfaces::parse_json(q.body);
     if (!body.is_object()) return error(r, 400, "request body is not a JSON object", "invalid_request_error");
-    auto text = [&](const char* key) {
-      return body.contains(key) && body[key].is_string() ? body[key].get<std::string>() : std::string();
-    };
-    const std::string agent = text("agent");
+    const std::string agent = json_str(body, "agent");
     const auto& agents = launch_agents();
     if (std::find(agents.begin(), agents.end(), agent) == agents.end())
       return error(r, 400, "agent must be one of: claude, codex", "invalid_request_error");
-    const std::string mode = text("permission_mode");
+    const std::string mode = json_str(body, "permission_mode");
     if (body.contains("permission_mode") &&
         (agent != "claude" || (mode != "default" && mode != "acceptEdits" && mode != "auto" && mode != "bypassPermissions")))
       return error(r, 400, "permission_mode is for Claude Code and must be default, acceptEdits, auto or bypassPermissions",
@@ -1092,7 +1096,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     if (command.empty())
       return error(r, 409, "the model id has one of \" & | < > ^ % in it, which cannot be passed to Codex from "
                            "PowerShell: run the command on the page", "conflict");
-    std::string dir = text("dir"), err;
+    std::string dir = json_str(body, "dir"), err;
     if (dir.empty()) {
       DialogGuard dialog;
       if (!dialog.acquire()) return error(r, 409, "a folder dialog is already open on the server's machine", "conflict");
@@ -1154,9 +1158,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     r.set_header("Cache-Control", "no-store");
     const bool ram = kind == "ram";
     const GpuAppSnapshot snap = ram ? list_ram_apps() : list_gpu_apps(device_hint());
-    // Only a reading of the device itself (not of one of several of its name) refreshes the probe's.
-    if (!ram && snap.mem_total > 0 && snap.device_unique)
-      s->probe_mem_used.store(int64_t(snap.mem_used), std::memory_order_relaxed);
+    refresh_probe_mem(s, ram, snap);
     send_json(r, 200, gpu_snapshot_json(snap, ram ? "ram" : "vram", from_this_machine(q)));
   });
   http.Post("/v1/device/close", [s, device_hint, gpu_snapshot_json](const httplib::Request& q, httplib::Response& r) {
@@ -1179,8 +1181,7 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     const bool ram = kind == "ram";
     const GpuCloseResult res =
         ram ? close_ram_app(body["id"].get<std::string>(), force) : close_gpu_app(device_hint(), body["id"].get<std::string>(), force);
-    if (!ram && res.snapshot.mem_total > 0 && res.snapshot.device_unique)
-      s->probe_mem_used.store(int64_t(res.snapshot.mem_used), std::memory_order_relaxed);
+    refresh_probe_mem(s, ram, res.snapshot);
     if (res.status == CloseStatus::kUnsupported)
       return error(r, 501, "closing applications is not supported on this system", "not_supported");
     if (res.status == CloseStatus::kNotFound)

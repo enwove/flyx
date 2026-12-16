@@ -10,6 +10,7 @@
 #include <string_view>
 #include <type_traits>
 
+#include "core/ascii.h"
 #include "core/os/http.h"
 
 namespace flyx::os {
@@ -118,18 +119,6 @@ struct HeaderSink {
   std::string* retry_after = nullptr;
 };
 
-bool header_starts_with(std::string_view line, std::string_view prefix) {
-  if (line.size() < prefix.size()) return false;
-  for (size_t i = 0; i < prefix.size(); ++i) {
-    const unsigned char a = static_cast<unsigned char>(line[i]);
-    const unsigned char b = static_cast<unsigned char>(prefix[i]);
-    const unsigned char la = (a >= 'A' && a <= 'Z') ? static_cast<unsigned char>(a - 'A' + 'a') : a;
-    const unsigned char lb = (b >= 'A' && b <= 'Z') ? static_cast<unsigned char>(b - 'A' + 'a') : b;
-    if (la != lb) return false;
-  }
-  return true;
-}
-
 std::string_view header_value(std::string_view line, size_t prefix_len) {
   size_t s = prefix_len;
   while (s < line.size() && (line[s] == ' ' || line[s] == '\t')) ++s;
@@ -147,11 +136,11 @@ size_t on_header(char* data, size_t size, size_t count, void* user) {
     if (sink->retry_after) sink->retry_after->clear();
     return n;
   }
-  if (sink->link && header_starts_with(line, "link:")) {
+  if (sink->link && ascii_iequals_prefix(line, "link:")) {
     const std::string_view val = header_value(line, 5);
     if (!sink->link->empty()) *sink->link += ", ";
     sink->link->append(val);
-  } else if (sink->retry_after && header_starts_with(line, "retry-after:")) {
+  } else if (sink->retry_after && ascii_iequals_prefix(line, "retry-after:")) {
     *sink->retry_after = std::string(header_value(line, 12));
   }
   return n;

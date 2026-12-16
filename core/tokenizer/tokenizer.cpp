@@ -6,7 +6,6 @@
 #include <climits>
 #include <cstring>
 #include <mutex>
-#include <queue>
 #include <shared_mutex>
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <xmmintrin.h>
@@ -119,6 +118,35 @@ void decode_and_classify_utf8(std::string_view s, std::vector<int32_t>* cps, std
 
 int32_t ascii_lower(int32_t c) { return (c >= 'A' && c <= 'Z') ? c + 32 : c; }
 
+// Matches (?i:'s|'t|'re|'ve|'m|'ll|'d) at position `p`; returns the end position (> p) on match, else `p`.
+template <class CpAt>
+inline size_t match_contraction(size_t p, size_t n, CpAt&& cp) {
+  if (p + 1 < n && cp(p) == '\'') {
+    const int32_t a = ascii_lower(cp(p + 1));
+    if (a == 's' || a == 't' || a == 'm' || a == 'd') return p + 2;
+    if (p + 2 < n) {
+      const int32_t b = ascii_lower(cp(p + 2));
+      if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return p + 3;
+    }
+  }
+  return p;
+}
+
+// Matches the shared whitespace tail rules: \s*[\r\n]+ | \s+(?!\S) | \s+ starting at `i` (where k(i) & kWS).
+template <class ClsAt>
+inline size_t match_whitespace(size_t i, size_t n, ClsAt&& k) {
+  size_t r = i;
+  size_t last_nl = SIZE_MAX;
+  while (r < n && (k(r) & kWS)) {
+    if (k(r) & kCRLF) last_nl = r;
+    ++r;
+  }
+  if (last_nl != SIZE_MAX) return last_nl + 1;  // \s*[\r\n]+
+  if (r == n) return r;                         // \s+(?!\S) at end of text
+  if (r - i >= 2) return r - 1;                 // \s+(?!\S): leave one space for the next word
+  return r;                                     // \s+
+}
+
 // Hand-written equivalent of the split regexes of the Qwen family, on the code points [begin, end) of s, which the
 // regex sees as the whole text:
 //   Qwen3.5   (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ | \p{N}
@@ -139,7 +167,6 @@ void pretokenize_impl(std::string_view s, size_t begin, size_t end, SplitRules r
   const size_t n = end;
   const uint8_t letters = rules.marks_in_words ? (kL | kM) : kL;
   auto LM = [&](size_t i) { return i < n && (k(i) & letters); };
-  auto WS = [&](size_t i) { return i < n && (k(i) & kWS); };
   auto P = [&](size_t i) { return i < n && !(k(i) & (kWS | letters | kN)); };
 
   size_t i = begin;
@@ -152,15 +179,7 @@ void pretokenize_impl(std::string_view s, size_t begin, size_t end, SplitRules r
       while (LM(e)) ++e;
     } else {
       // 1. contractions
-      if (cp(i) == '\'' && i + 1 < n) {
-        const int32_t a = ascii_lower(cp(i + 1));
-        if (a == 's' || a == 't' || a == 'm' || a == 'd') {
-          e = i + 2;
-        } else if (i + 2 < n) {
-          const int32_t b = ascii_lower(cp(i + 2));
-          if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) e = i + 3;
-        }
-      }
+      if (const size_t ce = match_contraction(i, n, cp); ce > i) e = ce;
       // 2. optional non-letter/number/newline char, then letters/marks
       if (!e) {
         const bool lead = !(ki & (kN | kCRLF));
@@ -187,23 +206,7 @@ void pretokenize_impl(std::string_view s, size_t begin, size_t end, SplitRules r
         }
       }
       // 5-7. whitespace
-      if (!e && (ki & kWS)) {
-        size_t r = i;
-        size_t last_nl = SIZE_MAX;
-        while (WS(r)) {
-          if (k(r) & kCRLF) last_nl = r;
-          ++r;
-        }
-        if (last_nl != SIZE_MAX) {
-          e = last_nl + 1;                 // \s*[\r\n]+
-        } else if (r == n) {
-          e = r;                           // \s+(?!\S) at end of text
-        } else if (r - i >= 2) {
-          e = r - 1;                       // \s+(?!\S): leave one space for the next word
-        } else {
-          e = r;                           // \s+
-        }
-      }
+      if (!e && (ki & kWS)) e = match_whitespace(i, n, k);
       if (!e) e = i + 1;
     }
     emit(s.substr(off(i), off(e) - off(i)));
@@ -221,19 +224,8 @@ void pretokenize_gpt4o(std::string_view s, size_t n, CpAt&& cp, ClsAt&& k, OffAt
   constexpr uint8_t kLower = kLl | kLo | kM;
   auto is_U = [&](size_t i) { return i < n && (k(i) & kUpper); };
   auto is_L = [&](size_t i) { return i < n && (k(i) & kLower); };
-  auto WS = [&](size_t i) { return i < n && (k(i) & kWS); };
   auto P = [&](size_t i) { return i < n && !(k(i) & (kWS | kL | kN)); };
-  auto contraction = [&](size_t p) -> size_t {
-    if (p < n && cp(p) == '\'' && p + 1 < n) {
-      const int32_t a = ascii_lower(cp(p + 1));
-      if (a == 's' || a == 't' || a == 'm' || a == 'd') return p + 2;
-      if (p + 2 < n) {
-        const int32_t b = ascii_lower(cp(p + 2));
-        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return p + 3;
-      }
-    }
-    return p;
-  };
+  auto contraction = [&](size_t p) -> size_t { return match_contraction(p, n, cp); };
   // Single forward pass from `st` returning {alt1_end, alt2_end} (0 where an alternative fails).
   auto match_both = [&](size_t st) -> std::pair<size_t, size_t> {
     size_t u = st;
@@ -287,23 +279,7 @@ void pretokenize_gpt4o(std::string_view s, size_t n, CpAt&& cp, ClsAt&& k, OffAt
       }
     }
     // 5-7. whitespace
-    if (!e && WS(i)) {
-      size_t r = i;
-      size_t last_nl = SIZE_MAX;
-      while (WS(r)) {
-        if (k(r) & kCRLF) last_nl = r;
-        ++r;
-      }
-      if (last_nl != SIZE_MAX) {
-        e = last_nl + 1;
-      } else if (r == n) {
-        e = r;
-      } else if (r - i >= 2) {
-        e = r - 1;
-      } else {
-        e = r;
-      }
-    }
+    if (!e && (ki & kWS)) e = match_whitespace(i, n, k);
     if (!e) e = i + 1;
     emit(s.substr(off(i), off(e) - off(i)));
     i = e;

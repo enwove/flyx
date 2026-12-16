@@ -100,6 +100,25 @@ struct EventPool {
   }
 };
 
+uint64_t filetime_ticks(const FILETIME& t) {
+  return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+}
+
+bool check_desktop_session(const char* action, std::string* err) {
+  if (env_exists(env::kSshConnection) || env_exists(env::kSshTty)) {
+    set_err(err, std::string("no desktop to ") + action + " on: this is a session over SSH");
+    return false;
+  }
+  USEROBJECTFLAGS station{};
+  DWORD needed = 0;
+  if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &station, sizeof station, &needed) &&
+      !(station.dwFlags & WSF_VISIBLE)) {
+    set_err(err, std::string("no desktop to ") + action + " on: flyx runs as a service");
+    return false;
+  }
+  return true;
+}
+
 bool is_direct_unsupported(DWORD code) {
   return code == ERROR_INVALID_PARAMETER || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_FUNCTION;
 }
@@ -283,19 +302,7 @@ bool DirectFile::open(const std::string& path, std::string* err, Mode mode) {
 
 bool DirectFile::read_pages(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes,
                             size_t* bytes_read, std::string* err) const {
-  if (handle_ == -1 || !aligned_buf || aligned_bytes == 0) {
-    set_err(err, path_ + ": invalid direct read arguments");
-    return false;
-  }
-  if (aligned_offset >= size_) {
-    set_err(err, path_ + ": read past end of file");
-    return false;
-  }
-  if ((aligned_offset % alignment_) != 0 || (aligned_bytes % alignment_) != 0 ||
-      (reinterpret_cast<uintptr_t>(aligned_buf) % alignment_) != 0) {
-    set_err(err, path_ + ": unaligned direct page read");
-    return false;
-  }
+  if (!validate_page_read(aligned_offset, aligned_buf, aligned_bytes, err)) return false;
   thread_local EventPool pool;
   if (!pool.ensure(1)) {
     set_err(err, path_ + ": CreateEvent failed: " + last_error());
@@ -317,19 +324,7 @@ bool DirectFile::begin_read(uint64_t aligned_offset, void* aligned_buf, size_t a
     set_err(err, path_ + ": a read already in flight");
     return false;
   }
-  if (handle_ == -1 || !aligned_buf || aligned_bytes == 0) {
-    set_err(err, path_ + ": invalid direct read arguments");
-    return false;
-  }
-  if (aligned_offset >= size_) {
-    set_err(err, path_ + ": read past end of file");
-    return false;
-  }
-  if ((aligned_offset % alignment_) != 0 || (aligned_bytes % alignment_) != 0 ||
-      (reinterpret_cast<uintptr_t>(aligned_buf) % alignment_) != 0) {
-    set_err(err, path_ + ": unaligned direct page read");
-    return false;
-  }
+  if (!validate_page_read(aligned_offset, aligned_buf, aligned_bytes, err)) return false;
   DirectRead::State& s = *r->s_;
   if (!s.ev && !(s.ev = CreateEventW(nullptr, TRUE, FALSE, nullptr))) {
     set_err(err, path_ + ": CreateEvent failed: " + last_error());
@@ -788,10 +783,8 @@ bool env_exists(const char* name) {
 ProcessUsage process_usage() {
   ProcessUsage u;
   FILETIME created, exited, kernel, user;
-  if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
-    auto ticks = [](const FILETIME& t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
-    u.cpu_seconds = double(ticks(kernel) + ticks(user)) * 1e-7;  // 100 ns ticks
-  }
+  if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user))
+    u.cpu_seconds = double(filetime_ticks(kernel) + filetime_ticks(user)) * 1e-7;  // 100 ns ticks
   PROCESS_MEMORY_COUNTERS pm{};
   if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof(pm))) u.rss_bytes = pm.WorkingSetSize;
   return u;
@@ -849,16 +842,10 @@ HostMemory platform_host_memory() {
   return m;
 }
 
-SystemMemory system_memory() {
-  const HostMemory m = host_memory();
-  return {m.total, m.available};
-}
-
 double system_cpu_seconds() {
   FILETIME idle, kernel, user;  // kernel's time counts the idle time in
   if (!GetSystemTimes(&idle, &kernel, &user)) return 0;
-  auto ticks = [](const FILETIME& t) { return (uint64_t(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
-  return double(ticks(kernel) + ticks(user) - ticks(idle)) * 1e-7;  // 100 ns ticks
+  return double(filetime_ticks(kernel) + filetime_ticks(user) - filetime_ticks(idle)) * 1e-7;  // 100 ns ticks
 }
 
 DiskBytes system_disk_bytes() {
@@ -916,13 +903,7 @@ bool open_url(const std::string& url) {
 }
 
 Picked pick_folder(const std::string& title, const std::string& start, std::string* path, std::string* err) {
-  if (env_exists(env::kSshConnection) || env_exists(env::kSshTty))
-    return *err = "no desktop to show a folder dialog on: this is a session over SSH", Picked::kUnavailable;
-  USEROBJECTFLAGS station{};
-  DWORD needed = 0;
-  if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &station, sizeof station, &needed) &&
-      !(station.dwFlags & WSF_VISIBLE))
-    return *err = "no desktop to show a folder dialog on: flyx runs as a service", Picked::kUnavailable;
+  if (!check_desktop_session("show a folder dialog", err)) return Picked::kUnavailable;
   Picked result = Picked::kUnavailable;
   // On a thread of its own, in a single-threaded apartment as the dialog needs: the caller's thread may use COM
   // another way.
@@ -1041,13 +1022,7 @@ std::wstring environment_with(const std::vector<std::pair<std::string, std::stri
 
 bool open_shell_window(const std::string& dir, const std::string& command,
                        const std::vector<std::pair<std::string, std::string>>& env, std::string* err) {
-  if (env_exists(env::kSshConnection) || env_exists(env::kSshTty))
-    return *err = "no desktop to open a window on: this is a session over SSH", false;
-  USEROBJECTFLAGS station{};
-  DWORD needed = 0;
-  if (GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &station, sizeof station, &needed) &&
-      !(station.dwFlags & WSF_VISIBLE))
-    return *err = "no desktop to open a window on: flyx runs as a service", false;
+  if (!check_desktop_session("open a window", err)) return false;
   // Windows' own PowerShell, by its place under System32 rather than by a search of PATH.
   wchar_t system[MAX_PATH];
   const UINT n = GetSystemDirectoryW(system, MAX_PATH);

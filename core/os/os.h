@@ -92,6 +92,8 @@ class DirectFile {
   static void free_aligned(void* ptr);
 
  private:
+  bool validate_page_read(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes, std::string* err) const;
+
   std::string path_;
   uint64_t size_ = 0;
   size_t alignment_ = kDefaultAlignment;

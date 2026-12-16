@@ -1,4 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/ascii.h"
 #include "core/os/cgroup_memory.h"
 #include "core/os/disk_bytes.h"
 #include "core/os/env.h"
@@ -23,7 +24,6 @@
 #include <iterator>
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -162,19 +162,7 @@ bool DirectFile::open(const std::string& path, std::string* err, Mode mode) {
 
 bool DirectFile::read_pages(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes,
                             size_t* bytes_read, std::string* err) const {
-  if (fd_ < 0 || !aligned_buf || aligned_bytes == 0) {
-    set_err(err, path_ + ": invalid direct read arguments");
-    return false;
-  }
-  if (aligned_offset >= size_) {
-    set_err(err, path_ + ": read past end of file");
-    return false;
-  }
-  if ((aligned_offset % alignment_) != 0 || (aligned_bytes % alignment_) != 0 ||
-      (reinterpret_cast<uintptr_t>(aligned_buf) % alignment_) != 0) {
-    set_err(err, path_ + ": unaligned direct page read");
-    return false;
-  }
+  if (!validate_page_read(aligned_offset, aligned_buf, aligned_bytes, err)) return false;
   const size_t want = static_cast<size_t>(std::min<uint64_t>(aligned_bytes, size_ - aligned_offset));
   auto* p = static_cast<uint8_t*>(aligned_buf);
   size_t done = 0;
@@ -500,11 +488,6 @@ HostMemory platform_host_memory() {
   return m;
 }
 
-SystemMemory system_memory() {
-  const HostMemory m = host_memory();
-  return {m.total, m.available};
-}
-
 double system_cpu_seconds() {
 #if defined(__APPLE__)
   return 0;
@@ -607,7 +590,7 @@ bool is_wsl() {
   std::ifstream f("/proc/sys/kernel/osrelease");
   std::string release;
   std::getline(f, release);
-  for (char& c : release) c = char(std::tolower(static_cast<unsigned char>(c)));
+  release = ascii_lower(release);
   return release.find("microsoft") != std::string::npos || release.find("wsl") != std::string::npos;
 }
 

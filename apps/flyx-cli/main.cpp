@@ -17,7 +17,6 @@
 // flyx serve; sampling: --temperature T, --top-p P, --top-k K, --seed S, --presence-penalty P,
 // --frequency-penalty F; relaxed acceptance of drafts (lossy): --accept-min-p P, --accept-typical E
 #include <algorithm>
-#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -41,6 +40,7 @@
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-cli/pack.h"
 #include "apps/flyx-cli/shape_flags.h"
+#include "core/ascii.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
@@ -557,8 +557,7 @@ std::vector<std::filesystem::path> files_read(const Args& a) {
       continue;
     }
     for (fs::directory_iterator it(p, ec), end; !ec && it != end; it.increment(ec)) {
-      std::string file = os::from_path(it->path().filename());
-      std::transform(file.begin(), file.end(), file.begin(), [](unsigned char c) { return char(std::tolower(c)); });
+      const std::string file = ascii_lower(os::from_path(it->path().filename()));
       if (file.ends_with(".safetensors") || file.ends_with(".gguf") || file.ends_with(".flyx") ||
           file == "config.json" || file == "adapter_config.json")
         files.push_back(it->path());
