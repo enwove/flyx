@@ -812,6 +812,45 @@ bool identical(const PoolLayout& a, const PoolLayout& b) {
          a.dual_copy_bytes == b.dual_copy_bytes && same_layout(a, b);
 }
 
+// The bytes of `l`'s slots that `prev` held at another offset (moved), 0 for none or no prev.
+uint64_t moved_bytes(const PoolLayout* prev, const PoolLayout& l) {
+  if (!prev) return 0;
+  uint64_t b = 0;
+  for (const auto& s : l.slots)
+    if (const auto* p = prev->find(s.object_id); p && p->offset != s.offset) b += s.bytes;
+  return b;
+}
+
+// Where the earlier algorithm moved kept slots (closing holes, sliding the tail, a fresh pack), the current one places
+// the incoming objects by size first and keeps a prefix in place last: a layout of its own, valid, holding the same
+// objects within the same extent, that moves no more bytes.
+bool as_good(const ResourceManifest& m, const PoolLayout* prev, const PoolLayout& want, const PoolLayout& got,
+             uint64_t ceiling, uint64_t align) {
+  if (!want.valid || !got.valid || !plan::validate_pool_layout(m, got, align).empty()) return false;
+  if (want.fixed_objects != got.fixed_objects || want.slots.size() != got.slots.size()) return false;
+  std::vector<int> a, b;
+  for (const auto& s : want.slots) a.push_back(s.object_id);
+  for (const auto& s : got.slots) b.push_back(s.object_id);
+  std::sort(a.begin(), a.end());
+  std::sort(b.begin(), b.end());
+  // A zero ceiling is the previous end or the packed bytes, whichever is larger (update_pool_layout's).
+  uint64_t top = ceiling;
+  if (top == 0) {
+    uint64_t packed = 0;
+    for (const auto& s : want.slots) packed += (s.bytes + align - 1) & ~(align - 1);
+    top = std::max(prev ? prev->end_bytes : 0, packed);
+  }
+  return a == b && got.end_bytes <= std::max(want.end_bytes, top) && moved_bytes(prev, got) <= moved_bytes(prev, want);
+}
+
+// The current update against the earlier one: the same layout where that one placed without moving a kept slot.
+bool matches_earlier(const ResourceManifest& m, const PoolLayout* prev, int path, const PoolLayout& want,
+                     const PoolLayout& got, uint64_t ceiling, uint64_t align) {
+  if (path == old::kHoleClosed || path == old::kTailSlid || path == old::kFellBack)
+    return as_good(m, prev, want, got, ceiling, align);
+  return identical(want, got);
+}
+
 struct Rng {
   std::mt19937_64 g;
   explicit Rng(uint64_t seed) : g(seed) {}
@@ -1039,7 +1078,7 @@ void differential_update() {
     const PoolLayout want = old::update_pool_layout(f.m, req, prevp, ceiling, &path);
     const PoolLayout got = plan::update_pool_layout(f.m, req, prevp, ceiling);
     ++paths[path];
-    if (!identical(want, got)) {
+    if (!matches_earlier(f.m, prevp, path, want, got, ceiling, f.align)) {
       if (++mismatches <= 3) std::printf("update case %d (path %d) differs from the earlier algorithm\n", c, path);
     }
   }
@@ -1094,7 +1133,7 @@ void differential_update() {
     const PoolLayout want = old::update_pool_layout(m, req, &prev, ceiling, &path);
     const PoolLayout got = plan::update_pool_layout(m, req, &prev, ceiling);
     ++paths[path];
-    if (!identical(want, got)) {
+    if (!matches_earlier(m, &prev, path, want, got, ceiling, align)) {
       if (++mismatches <= 3) std::printf("swap case %d (path %d) differs from the earlier algorithm\n", c, path);
     }
   }
@@ -1102,7 +1141,9 @@ void differential_update() {
               "slides, %d fallbacks\n",
               kCases + kSwaps, paths[old::kRebuilt], paths[old::kEarly], paths[old::kPlacedFirst],
               paths[old::kHoleClosed], paths[old::kTailSlid], paths[old::kFellBack]);
-  check(mismatches == 0, "update_pool_layout gives the earlier layout on every random case");
+  check(mismatches == 0,
+        "update_pool_layout gives the earlier layout on every random case it placed without moves, and one as good "
+        "(valid, the same objects and extent, no more bytes moved) on the rest");
   check(paths[old::kPlacedFirst] > 500 && paths[old::kHoleClosed] > 300 && paths[old::kTailSlid] > 50 &&
             paths[old::kFellBack] > 50,
         "the random cases reach first placements, hole closings, tail slides and fallbacks");
@@ -1294,7 +1335,8 @@ void moe_scale() {
     std::printf("update_pool_layout (odd layers %zu hot, even layers 1 in %zu out: path %d, %zu slots): %.2f ms -> "
                 "%.3f ms (%.0fx)\n",
                 odd_hot, stride, path, got.slots.size(), t_old, t_new, t_old / std::max(t_new, 1e-6));
-    check(identical(want, got) && got.valid, "the MoE-scale decode update matches the earlier one");
+    check(matches_earlier(m, &prev, path, want, got, ceil, dreq.alignment),
+          "the MoE-scale decode update matches the earlier one, or moves no more");
   }
   check(update_paths[old::kHoleClosed] > 0, "a MoE-scale decode update closes holes");
 
@@ -1323,6 +1365,52 @@ void moe_scale() {
 
 }  // namespace
 
+// An expert swap on a full pool whose sizes do not match the holes one for one: two 3-unit experts leave a 6-unit
+// hole, two 4-unit ones an 8-unit hole, and two of each come in.  Largest-first best fit puts a 4 in the 6 and strands
+// a 3; filled by size (two 3s in the 6, two 4s in the 8) nothing that stays moves.  Then a swap whose incoming object
+// no hole holds: with room past the ceiling (the hard ceiling) it goes to the tail, again moving nothing.
+void swap_fills_holes_by_size() {
+  constexpr uint64_t u = 64 * 1024;  // one unit
+  ResourceManifest m;
+  auto expert = [&](const char* name, int layer, uint64_t units) {
+    return add(m, name, ObjectKind::expert_group, OwnerKind::layer, layer, units * u);
+  };
+  const int x1 = expert("x1", 0, 4), s1 = expert("s1", 1, 3), s2 = expert("s2", 1, 3), x2 = expert("x2", 0, 4);
+  const int l1 = expert("l1", 0, 4), l2 = expert("l2", 0, 4), x3 = expert("x3", 0, 4);
+  const int n1 = expert("n1", 0, 4), n2 = expert("n2", 0, 4), n3 = expert("n3", 1, 3), n4 = expert("n4", 1, 3);
+  PoolLayout prev;
+  uint64_t at = 0;
+  for (int id : {x1, s1, s2, x2, l1, l2, x3}) {
+    prev.slots.push_back({id, at, m.objects[size_t(id)].bytes, false});
+    at += m.objects[size_t(id)].bytes;
+  }
+  prev.end_bytes = at;
+  PoolLayoutRequest req;
+  req.objects = {x1, x2, x3, n1, n2, n3, n4};
+  const PoolLayout got = plan::update_pool_layout(m, req, &prev, prev.end_bytes);
+  check(got.valid && plan::validate_pool_layout(m, got).empty() && got.slots.size() == 7,
+        "a size-mismatched swap on a full pool lays out every object");
+  check(moved_bytes(&prev, got) == 0 && got.end_bytes <= prev.end_bytes,
+        "filled by size, the swap moves no slot that stays and stays inside the pool");
+  check(got.find(n3) && got.find(n4) && got.find(n3)->offset >= 4 * u && got.find(n4)->offset < 10 * u &&
+            got.find(n1)->offset >= 14 * u && got.find(n2)->offset < 22 * u,
+        "the 3-unit experts take the 6-unit hole and the 4-unit ones the 8-unit hole");
+
+  // x2 (4 units) out, a 5-unit expert in: no hole holds it.
+  const int big = expert("big", 2, 5);
+  PoolLayoutRequest req2;
+  req2.objects = {x1, x3, n1, n2, n3, n4, big};
+  const uint64_t ceiling = got.end_bytes + u;  // the packed bytes: one unit more than before
+  const PoolLayout tight = plan::update_pool_layout(m, req2, &got, ceiling);
+  const PoolLayout room = plan::update_pool_layout(m, req2, &got, ceiling, ceiling + 8 * u);
+  check(tight.valid && plan::validate_pool_layout(m, tight).empty() && tight.end_bytes <= ceiling,
+        "without room past the ceiling the swap still lays out every object");
+  check(room.valid && plan::validate_pool_layout(m, room).empty() && moved_bytes(&got, room) == 0 &&
+            room.find(big) && room.find(big)->offset >= got.end_bytes && room.end_bytes > ceiling &&
+            room.end_bytes <= ceiling + 8 * u,
+        "with room past the ceiling the object no hole holds goes to the tail and nothing moves");
+}
+
 int main() {
   reverse_layer_order();
   heat_orders_experts();
@@ -1335,5 +1423,6 @@ int main() {
   differential_update();
   differential_promotions();
   moe_scale();
+  swap_fills_holes_by_size();
   return test::finish("pool_layout_test");
 }

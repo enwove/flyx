@@ -280,6 +280,141 @@ bool best_fit_into(const ResourceManifest& m, std::span<const PoolSlotLayout> ke
   return true;
 }
 
+// Places what it can of `ids` (largest first, each in the shortest gap that holds it) in `gaps`: `added` gets the placed
+// slots, `left` the ids no gap held, largest first.
+void best_fit_some(const ResourceManifest& m, const std::vector<Gap>& gaps, std::vector<int> ids, uint64_t align,
+                   std::vector<PoolSlotLayout>* added, std::vector<int>* left) {
+  std::sort(ids.begin(), ids.end(), [&](int a, int b) {
+    const uint64_t ba = m.objects[size_t(a)].bytes, bb = m.objects[size_t(b)].bytes;
+    return ba != bb ? ba > bb : a < b;
+  });
+  std::set<std::tuple<uint64_t, uint64_t, uint64_t>> by_length;  // (hi - lo, lo, hi)
+  for (const auto& [lo, hi] : gaps)
+    if (hi > lo) by_length.insert({hi - lo, lo, hi});
+  added->clear();
+  left->clear();
+  for (int id : ids) {
+    const uint64_t bytes = m.objects[size_t(id)].bytes;
+    const auto it = by_length.lower_bound({bytes, 0, 0});
+    if (it == by_length.end()) {
+      left->push_back(id);
+      continue;
+    }
+    const auto [len, lo, hi] = *it;
+    by_length.erase(it);
+    added->push_back({id, lo, bytes, false});
+    const uint64_t next_lo = align_up(lo + bytes, align);
+    if (next_lo < hi) by_length.insert({hi - next_lo, next_lo, hi});
+  }
+}
+
+// Fills each gap, the shortest first, with the set of `ids` that leaves the least of it free, so that objects of
+// several sizes go where they fit whole (two 1.86 MiB experts in a 3.72 MiB hole, a 2.23 MiB one in its own), where
+// largest-first best fit puts the larger object in the first hole that takes it and strands the rest as pieces too
+// short for anything.  The search for a gap's set is over the distinct sizes left and stops at kMaxNodes visits (then
+// the best set found so far); a gap that holds more than kMaxCount of the shortest object takes the largest first.
+// `added` gets the placed slots (each gap's from its start), `left` the ids no gap held.
+void fill_gaps_by_size(const ResourceManifest& m, std::vector<Gap> gaps, const std::vector<int>& ids, uint64_t align,
+                       std::vector<PoolSlotLayout>* added, std::vector<int>* left) {
+  constexpr int kMaxNodes = 4096;
+  constexpr uint64_t kMaxCount = 16;
+  added->clear();
+  left->clear();
+  std::map<uint64_t, std::vector<int>, std::greater<uint64_t>> by_size;  // bytes -> ids, largest first
+  for (int id : ids) by_size[m.objects[size_t(id)].bytes].push_back(id);
+  for (auto& [bytes, v] : by_size) std::sort(v.begin(), v.end(), std::greater<int>());  // pop_back takes the lowest id
+  std::stable_sort(gaps.begin(), gaps.end(), [](const Gap& a, const Gap& b) { return a.second - a.first < b.second - b.first; });
+  for (const auto& [lo, hi] : gaps) {
+    if (by_size.empty()) break;
+    const uint64_t cap = hi - lo;
+    std::vector<std::pair<uint64_t, uint64_t>> sizes;  // (bytes, available), largest first
+    for (const auto& [bytes, v] : by_size)
+      if (!v.empty() && bytes <= cap) sizes.push_back({bytes, v.size()});
+    if (sizes.empty()) continue;
+    std::vector<uint64_t> take(sizes.size(), 0);
+    if (cap / align_up(sizes.back().first, align) > kMaxCount) {
+      uint64_t used = 0;  // aligned bytes taken so far (the next object starts there)
+      for (size_t i = 0; i < sizes.size(); ++i) {
+        const uint64_t a = align_up(sizes[i].first, align);
+        while (take[i] < sizes[i].second && used + sizes[i].first <= cap) {
+          ++take[i];
+          used += a;
+        }
+      }
+    } else {
+      std::vector<uint64_t> cur(sizes.size(), 0);
+      uint64_t best_used = 0;
+      int nodes = 0;
+      // `used`: the aligned bytes the objects taken so far span (each object's own bytes rounded up to `align`).
+      auto dfs = [&](auto&& self, size_t k, uint64_t used) -> void {
+        if (++nodes > kMaxNodes || best_used == cap) return;
+        if (used > best_used) {
+          best_used = used;
+          take = cur;
+        }
+        if (k == sizes.size()) return;
+        const uint64_t a = align_up(sizes[k].first, align);
+        const uint64_t most = std::min<uint64_t>(sizes[k].second, used <= cap ? (cap - used) / a : 0);
+        for (uint64_t c = most + 1; c-- > 0;) {
+          cur[k] = c;
+          self(self, k + 1, used + c * a);
+          if (best_used == cap) break;
+        }
+        cur[k] = 0;
+      };
+      dfs(dfs, 0, 0);
+    }
+    uint64_t at = lo;
+    for (size_t i = 0; i < sizes.size(); ++i) {
+      std::vector<int>& v = by_size[sizes[i].first];
+      for (uint64_t c = 0; c < take[i]; ++c) {
+        added->push_back({v.back(), at, sizes[i].first, false});
+        v.pop_back();
+        at = align_up(at + sizes[i].first, align);
+      }
+      if (v.empty()) by_size.erase(sizes[i].first);
+    }
+  }
+  for (const auto& [bytes, v] : by_size) left->insert(left->end(), v.rbegin(), v.rend());
+}
+
+// The layout that keeps kept[0, k) (ascending offsets) where it is and lays out the rest again above it: the incoming
+// objects first fill the holes among the kept prefix where they fit, then the slots past the prefix, in their order,
+// and the incoming objects no hole held pack one after another from the prefix's aligned end, so a slot past the
+// prefix that already sits where the packing puts it does not move.  False where they pass `ceiling`.  k = 0 packs
+// every object from 0, which fits whenever their aligned bytes do.
+bool keep_prefix_pack_rest(const ResourceManifest& m, const std::vector<PoolSlotLayout>& kept, size_t k,
+                           const std::vector<int>& incoming, uint64_t align, uint64_t ceiling,
+                           std::vector<PoolSlotLayout>* out) {
+  std::vector<Gap> occ;
+  occ.reserve(k);
+  for (size_t i = 0; i < k; ++i) occ.push_back({kept[i].offset, kept[i].offset + kept[i].bytes});
+  const uint64_t start = k > 0 ? align_up(kept[k - 1].offset + kept[k - 1].bytes, align) : 0;
+  if (start > ceiling) return false;
+  std::vector<PoolSlotLayout> in_holes;
+  std::vector<int> left;
+  best_fit_some(m, start > 0 ? free_gaps(occ, 0, start, align) : std::vector<Gap>{}, incoming, align, &in_holes,
+                &left);
+  std::vector<PoolSlotLayout> slots(kept.begin(), kept.begin() + std::ptrdiff_t(k));
+  slots.reserve(kept.size() + incoming.size());
+  uint64_t cursor = start;
+  auto pack = [&](int id, uint64_t bytes) {
+    const uint64_t offset = align_up(cursor, align);
+    if (offset < cursor || offset > ceiling || bytes > ceiling - offset) return false;
+    slots.push_back({id, offset, bytes, false});
+    cursor = offset + bytes;
+    return true;
+  };
+  for (size_t i = k; i < kept.size(); ++i)
+    if (!pack(kept[i].object_id, kept[i].bytes)) return false;
+  for (int id : left)
+    if (!pack(id, m.objects[size_t(id)].bytes)) return false;
+  std::sort(in_holes.begin(), in_holes.end(),
+            [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
+  merge_by_offset(slots, std::move(in_holes), out);
+  return true;
+}
+
 // Conditions best_fit needs of a set of gaps to place `ids`, kept current as gaps come and go, so a placement bound
 // to fail is not tried: the gaps hold the objects' bytes, and for each of the largest object sizes t, they have room
 // for every object at least t long (a gap of length len holds at most (len - t) / align_up(t) + 1 of them, each
@@ -366,7 +501,7 @@ PoolLayout build_pool_layout(const ResourceManifest& m, const PoolLayoutRequest&
 }
 
 PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest& req, const PoolLayout* prev,
-                              uint64_t ceiling_bytes) {
+                              uint64_t ceiling_bytes, uint64_t hard_ceiling_bytes) {
   if (!prev || !prev->valid || prev->slots.empty()) return build_pool_layout(m, req);
   PoolLayout out;
   std::vector<PackEntry> entries;
@@ -431,6 +566,27 @@ PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest
 
   std::vector<PoolSlotLayout> merged;
   if (try_place(kept, incoming, &merged)) return finish(std::move(merged));
+  // The kept slots as `prev` placed them, for the last resort below (the passes in between move some).
+  const std::vector<PoolSlotLayout> kept_as_placed = kept;
+  const std::vector<int> incoming_as_given = incoming;
+  // Before moving any kept slot: the holes filled by size (fill_gaps_by_size) under the ceiling, then up to the hard
+  // ceiling, whose room past the ceiling the caller holds for this (an expert swap on a full pool whose sizes do not
+  // match the holes it leaves; kDecodePoolFragmentBytes).
+  const uint64_t eff_hard = std::max(eff_ceiling, hard_ceiling_bytes);
+  std::vector<uint64_t> tops{eff_ceiling};
+  if (eff_hard > eff_ceiling) tops.push_back(eff_hard);
+  for (const uint64_t top : tops) {
+    std::vector<Gap> occ;
+    occ.reserve(kept.size());
+    for (const PoolSlotLayout& sl : kept) occ.push_back({sl.offset, sl.offset + sl.bytes});
+    std::vector<PoolSlotLayout> added;
+    std::vector<int> left;
+    fill_gaps_by_size(m, free_gaps(occ, 0, top, align), incoming, align, &added, &left);
+    if (left.empty()) {
+      merge_by_offset(kept, std::move(added), &merged);
+      return finish(std::move(merged));
+    }
+  }
 
   // Same-size interior hole closing: pull tail kept slots down into same-size interior holes so scattered holes
   // coalesce into one contiguous free span at the slab boundary (handles cross-size MoE swaps in O(delta) moves).
@@ -530,7 +686,40 @@ PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest
     if (try_place(kept, incoming, &merged)) return finish(std::move(merged));
   }
 
-  return build_pool_layout(m, req);
+  // Last resort: keep the longest prefix of the kept slots in place and pack the rest above it (keep_prefix_pack_rest),
+  // instead of packing every object again from 0.  On a pool filled to within a few MiB, an expert swap whose sizes do
+  // not match the holes it leaves (other layers' experts, other counts a layer) reaches here; a fresh pack moved
+  // nearly every slot, which a phase switch then reloaded from host memory (GiB over PCIe a swap).  Prefix length k is
+  // binary searched over [0, kept]: k = 0 always fits (it is the fresh pack in the kept order), and only a k that was
+  // tried and fit is taken, so the result is a valid layout even where fitting is not monotone in k.
+  {
+    size_t lo = 0, hi = kept_as_placed.size();
+    std::vector<PoolSlotLayout> best;
+    if (!keep_prefix_pack_rest(m, kept_as_placed, 0, incoming_as_given, align, eff_hard, &best))
+      return build_pool_layout(m, req);
+    while (lo < hi) {
+      const size_t mid = lo + (hi - lo + 1) / 2;
+      std::vector<PoolSlotLayout> trial;
+      if (keep_prefix_pack_rest(m, kept_as_placed, mid, incoming_as_given, align, eff_hard, &trial)) {
+        lo = mid;
+        best.swap(trial);
+      } else {
+        hi = mid - 1;
+      }
+    }
+    // Never more moves than the fresh pack this replaces: of the two, the one that leaves more bytes in place.
+    PoolLayout fresh = build_pool_layout(m, req);
+    auto stayed = [&](const std::vector<PoolSlotLayout>& slots) {
+      uint64_t b = 0;
+      for (const PoolSlotLayout& sl : slots)
+        if (const auto it = prev_by_id.find(sl.object_id);
+            it != prev_by_id.end() && it->second->offset == sl.offset && it->second->bytes == sl.bytes)
+          b += sl.bytes;
+      return b;
+    };
+    if (fresh.valid && stayed(fresh.slots) > stayed(best)) return fresh;
+    return finish(std::move(best));
+  }
 }
 
 PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLayoutRequest& req, uint64_t arena_bytes,

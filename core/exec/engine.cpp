@@ -46,6 +46,7 @@
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/host_keep.h"
 #include "core/plan/pageable_stage.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/walk_projection.h"
@@ -2389,7 +2390,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
         return fail_load("the committed sessions' bills at the end of the load: " + bills_why);
       plan::SessionRoomInputs base;
       base.total = live.total;
-      base.free = live.free;
+      // Less the room the decode pool may still grow into (decode_pool_fragment_room): an expert swap's, not a
+      // session's.
+      base.free = live.free - std::min(live.free, decode_pool_fragment_room());
       base.reserve = exec::session_device_reserve(live.total, os::gpu_memory_paged(), opt_.vram_reserve,
                                                   live.reserve_floor, device_.reserve_floor, live.granularity);
       base.leased = ledger_.used();
@@ -3979,8 +3982,10 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   {
     const uint64_t kept = exec::session_device_reserve(mi.total, in.gpu_memory_paged, opt_.vram_reserve,
                                                        mi.reserve_floor, device_.reserve_floor, mi.granularity);
-    const uint64_t pad =
-        plan::steady_headroom_pad(kept, in.gpu_memory_paged, shape.rows == 0);
+    // A decode budget also leaves out the room its pool may take past what the plan packs
+    // (decode_pool_fragment_room), so the expert swaps that use it stay inside this budget.
+    const uint64_t frag = shape.rows == 0 ? decode_pool_fragment_room() : 0;
+    const uint64_t pad = plan::steady_headroom_pad(kept, in.gpu_memory_paged, shape.rows == 0) + frag;
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
     if (opt_.verbose && shape.rows == 0)
@@ -4289,6 +4294,14 @@ int Engine::unified_decode_round_width() const {
     if (plans_.drafters[i] >= 0 && plans_.widths[i] > max_w) max_w = plans_.widths[i];
   }
   return std::min(max_w, 4);
+}
+
+uint64_t Engine::decode_pool_fragment_room() const {
+  if (!model_) return 0;
+  const flyx_model_desc& d = model_->desc();
+  for (int i = 0; i < d.n_blocks; ++i)
+    if (d.blocks[i].kind == FLYX_BLOCK_MOE && d.blocks[i].moe.n_experts > 1) return plan::kDecodePoolFragmentBytes;
+  return 0;
 }
 
 int Engine::default_expert_group_size() const {

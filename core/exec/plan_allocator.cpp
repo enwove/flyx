@@ -679,10 +679,17 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     const uint64_t prev_ceil = prev_end > 0 ? (((prev_end + gran - 1) / gran) * gran) : 0;
     const uint64_t pack_ceil = packable_sum > 0 ? (((packable_sum + gran - 1) / gran) * gran) : 0;
     if (p.phase == 1) {
+      // Past the packed bytes the pool may take kDecodePoolFragmentBytes more (left out of the steady decode budget),
+      // anchored to what this plan packs so that swap after swap it never grows past it.
+      bool routed = false;  // the engine leaves the room out only for a model that routes experts
+      for (const auto& o : manifest.objects) routed |= o.kind == interfaces::ObjectKind::expert_group;
+      const uint64_t frag_ceil =
+          routed && pack_ceil > 0 ? ((pack_ceil + plan::kDecodePoolFragmentBytes + gran - 1) / gran) * gran : 0;
       active_pool_layout = cur_decode_layout.slots.empty()
                                ? plan::build_pool_layout(manifest, lreq)
                                : plan::update_pool_layout(manifest, lreq, &cur_decode_layout,
-                                                          std::max(prev_ceil, pack_ceil));
+                                                          std::max(prev_ceil, pack_ceil),
+                                                          std::max(prev_ceil, frag_ceil));
       if (active_pool_layout.valid) {
         active_pool_layout.dual_copy_bytes = 0;
         active_pool_layout.dual_copy_boundary = 0;
