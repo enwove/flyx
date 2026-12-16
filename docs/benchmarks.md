@@ -668,6 +668,9 @@ faster than SGLang; at 128K tokens each 19-27% faster.
 
 ## 5. Gemma 4 against llama.cpp, vLLM and SGLang (RTX PRO 6000)
 
+Measured before the unified loader (#263); Gemma 4 does not load on CUDA at present
+([models](models.md#gemma-4-on-cuda)), so these rows cannot be rerun on today's `main`.
+
 An RTX PRO 6000 Blackwell Server Edition in the cloud for each run (96 GB, driver `620.70.06`); flyx built with
 `cmake --preset dev -DFLYX_CUDA_ARCHS=120-real -DFLYX_STATIC_RUNTIME=ON -DFLYX_CUDA_LINEINFO=OFF`, CUDA 13.4's
 `nvcc` and GCC 13.3, one build for every row; greedy, up to 512 new tokens a prompt, each prompt

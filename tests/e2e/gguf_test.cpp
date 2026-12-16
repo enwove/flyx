@@ -34,6 +34,8 @@
 //   samples nothing (none where it skipped E2B's shared-K/V layers).
 // * Gemma 4 asked for fewer experts or layers on the GPU (CUDA): no offload path takes its layers, so the load keeps
 //   every weight there, with the resident load's device memory and tokens.
+// The Gemma 4 checks above run on CUDA only once Gemma 4 has a ModelTree; until then a CUDA load of each tiny Gemma 4
+// is checked to be refused for the missing tree (docs/models.md, Gemma 4 on CUDA).
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
