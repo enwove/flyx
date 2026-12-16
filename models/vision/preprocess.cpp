@@ -3,7 +3,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#define FLYX_VISION_SSE2 1
+#endif
 
 namespace flyx::models::vision {
 namespace {
@@ -16,42 +21,190 @@ double cubic_weight(double x) {
   return 0.0;
 }
 
-struct Tap {
+struct TapSpan {
   int start = 0;
   int count = 0;
-  std::vector<double> w;
+  int offset = 0;
 };
 
-std::vector<Tap> build_bicubic_taps(int src_len, int dst_len, bool byte_output) {
-  std::vector<Tap> taps(static_cast<size_t>(dst_len));
+struct BicubicTaps {
+  std::vector<TapSpan> spans;
+  std::vector<double> weights;
+};
+
+BicubicTaps build_bicubic_taps(int src_len, int dst_len, bool byte_output) {
+  BicubicTaps out;
+  out.spans.resize(static_cast<size_t>(dst_len));
   const double scale = double(src_len) / double(dst_len);
   const double filter_scale = scale > 1.0 ? scale : 1.0;  // antialias when downsampling
   const double support = 2.0 * filter_scale;
+  out.weights.reserve(static_cast<size_t>(dst_len) * static_cast<size_t>(std::ceil(2.0 * support) + 2));
   for (int o = 0; o < dst_len; ++o) {
     const double center = (double(o) + 0.5) * scale - 0.5;
     const int left = std::max(0, int(std::ceil(center - support - 1e-9)));
     const int right = std::min(src_len - 1, int(std::floor(center + support + 1e-9)));
-    Tap& t = taps[size_t(o)];
-    t.start = left;
-    t.count = std::max(1, right - left + 1);
-    t.w.resize(size_t(t.count));
+    const int count = std::max(1, right - left + 1);
+    const int offset = int(out.weights.size());
+    out.spans[size_t(o)] = {left, count, offset};
+    out.weights.resize(size_t(offset + count));
+    double* w = out.weights.data() + offset;
     double sum = 0.0;
-    for (int i = 0; i < t.count; ++i) {
+    for (int i = 0; i < count; ++i) {
       const int idx = std::min(src_len - 1, left + i);
-      const double w = cubic_weight((double(idx) - center) / filter_scale);
-      t.w[size_t(i)] = w;
-      sum += w;
+      const double wi = cubic_weight((double(idx) - center) / filter_scale);
+      w[i] = wi;
+      sum += wi;
     }
     if (sum != 0.0) {
-      for (double& w : t.w) {
-        w /= sum;
-        if (byte_output) w = std::round(w * (1 << 22)) / (1 << 22);
+      for (int i = 0; i < count; ++i) {
+        w[i] /= sum;
+        if (byte_output) w[i] = std::round(w[i] * (1 << 22)) / (1 << 22);
       }
     } else {
-      t.w[0] = 1.0;
+      w[0] = 1.0;
     }
   }
-  return taps;
+  return out;
+}
+
+inline float round_clamp_u8(double v) noexcept {
+  const double u = v + 0.5;
+  if (u <= 0.0) return 0.0f;
+  if (u >= 255.0) return 255.0f;
+  return float(int(u));
+}
+
+template <bool ByteOut>
+void bicubic_horiz_pass(const uint8_t* src, int sw, int sh, int dw, const TapSpan* xspans, const double* xw_all,
+                        float* tmp) {
+  const size_t sstride = size_t(sw) * 3;
+  const size_t dstride = size_t(dw) * 3;
+  int y = 0;
+#if defined(FLYX_VISION_SSE2)
+  // Process 4 rows at a time (two SSE2 pairs) while >= 1 trailing row remains so 4-byte loads stay strictly in-bounds.
+  const __m128i zero_i = _mm_setzero_si128();
+  auto store_pair = [](float* d0, float* d1, size_t off, __m128d c0, __m128d c1, __m128d c2) {
+    alignas(16) double r0[2], r1[2], r2[2];
+    _mm_store_pd(r0, c0);
+    _mm_store_pd(r1, c1);
+    _mm_store_pd(r2, c2);
+    if constexpr (ByteOut) {
+      d0[off + 0] = round_clamp_u8(r0[0]);
+      d0[off + 1] = round_clamp_u8(r1[0]);
+      d0[off + 2] = round_clamp_u8(r2[0]);
+      d1[off + 0] = round_clamp_u8(r0[1]);
+      d1[off + 1] = round_clamp_u8(r1[1]);
+      d1[off + 2] = round_clamp_u8(r2[1]);
+    } else {
+      d0[off + 0] = float(r0[0]);
+      d0[off + 1] = float(r1[0]);
+      d0[off + 2] = float(r2[0]);
+      d1[off + 0] = float(r0[1]);
+      d1[off + 1] = float(r1[1]);
+      d1[off + 2] = float(r2[1]);
+    }
+  };
+  for (; y + 4 < sh; y += 4) {
+    const uint8_t* s0 = src + size_t(y) * sstride;
+    const uint8_t* s1 = s0 + sstride;
+    const uint8_t* s2 = s1 + sstride;
+    const uint8_t* s3 = s2 + sstride;
+    float* d0 = tmp + size_t(y) * dstride;
+    float* d1 = d0 + dstride;
+    float* d2 = d1 + dstride;
+    float* d3 = d2 + dstride;
+    for (int x = 0; x < dw; ++x) {
+      const TapSpan t = xspans[x];
+      const double* tw = xw_all + t.offset;
+      const size_t soff = size_t(t.start) * 3;
+      const uint8_t *p0 = s0 + soff, *p1 = s1 + soff, *p2 = s2 + soff, *p3 = s3 + soff;
+      __m128d c0a = _mm_setzero_pd(), c1a = _mm_setzero_pd(), c2a = _mm_setzero_pd();
+      __m128d c0b = _mm_setzero_pd(), c1b = _mm_setzero_pd(), c2b = _mm_setzero_pd();
+      for (int i = 0; i < t.count; ++i, p0 += 3, p1 += 3, p2 += 3, p3 += 3) {
+        int32_t u0, u1, u2, u3;
+        std::memcpy(&u0, p0, 4);
+        std::memcpy(&u1, p1, 4);
+        std::memcpy(&u2, p2, 4);
+        std::memcpy(&u3, p3, 4);
+        const __m128d wv = _mm_set1_pd(tw[i]);
+        const __m128i u16a = _mm_unpacklo_epi8(_mm_unpacklo_epi8(_mm_cvtsi32_si128(u0), _mm_cvtsi32_si128(u1)), zero_i);
+        const __m128i rg32a = _mm_unpacklo_epi16(u16a, zero_i);
+        const __m128i b32a = _mm_unpackhi_epi16(u16a, zero_i);
+        c0a = _mm_add_pd(c0a, _mm_mul_pd(wv, _mm_cvtepi32_pd(rg32a)));
+        c1a = _mm_add_pd(c1a, _mm_mul_pd(wv, _mm_cvtepi32_pd(_mm_srli_si128(rg32a, 8))));
+        c2a = _mm_add_pd(c2a, _mm_mul_pd(wv, _mm_cvtepi32_pd(b32a)));
+        const __m128i u16b = _mm_unpacklo_epi8(_mm_unpacklo_epi8(_mm_cvtsi32_si128(u2), _mm_cvtsi32_si128(u3)), zero_i);
+        const __m128i rg32b = _mm_unpacklo_epi16(u16b, zero_i);
+        const __m128i b32b = _mm_unpackhi_epi16(u16b, zero_i);
+        c0b = _mm_add_pd(c0b, _mm_mul_pd(wv, _mm_cvtepi32_pd(rg32b)));
+        c1b = _mm_add_pd(c1b, _mm_mul_pd(wv, _mm_cvtepi32_pd(_mm_srli_si128(rg32b, 8))));
+        c2b = _mm_add_pd(c2b, _mm_mul_pd(wv, _mm_cvtepi32_pd(b32b)));
+      }
+      const size_t off = size_t(x) * 3;
+      store_pair(d0, d1, off, c0a, c1a, c2a);
+      store_pair(d2, d3, off, c0b, c1b, c2b);
+    }
+  }
+#endif
+  for (; y < sh; ++y) {
+    const uint8_t* srow = src + size_t(y) * sstride;
+    float* drow = tmp + size_t(y) * dstride;
+    for (int x = 0; x < dw; ++x) {
+      const TapSpan t = xspans[x];
+      const double* tw = xw_all + t.offset;
+      const uint8_t* p = srow + size_t(t.start) * 3;
+      double a0 = 0.0, a1 = 0.0, a2 = 0.0;
+      for (int i = 0; i < t.count; ++i, p += 3) {
+        const double w = tw[i];
+        a0 += w * double(p[0]);
+        a1 += w * double(p[1]);
+        a2 += w * double(p[2]);
+      }
+      const size_t off = size_t(x) * 3;
+      if constexpr (ByteOut) {
+        drow[off + 0] = round_clamp_u8(a0);
+        drow[off + 1] = round_clamp_u8(a1);
+        drow[off + 2] = round_clamp_u8(a2);
+      } else {
+        drow[off + 0] = float(a0);
+        drow[off + 1] = float(a1);
+        drow[off + 2] = float(a2);
+      }
+    }
+  }
+}
+
+void bicubic_vert_tile(const float* tmp, size_t row_floats, size_t col_off, const TapSpan& t, const double* tw, int n3,
+                       double* acc) {
+  const float* p0 = tmp + size_t(t.start) * row_floats + col_off;
+  const double w0 = tw[0];
+  int k = 0;
+#if defined(FLYX_VISION_SSE2)
+  const __m128d wv0 = _mm_set1_pd(w0);
+  const __m128d zero = _mm_setzero_pd();
+  for (; k + 4 <= n3; k += 4) {
+    const __m128 f4 = _mm_loadu_ps(p0 + k);
+    _mm_store_pd(acc + k, _mm_add_pd(zero, _mm_mul_pd(wv0, _mm_cvtps_pd(f4))));
+    _mm_store_pd(acc + k + 2, _mm_add_pd(zero, _mm_mul_pd(wv0, _mm_cvtps_pd(_mm_movehl_ps(f4, f4)))));
+  }
+#endif
+  for (; k < n3; ++k) acc[k] = 0.0 + w0 * double(p0[k]);
+  for (int i = 1; i < t.count; ++i) {
+    const double w = tw[i];
+    const float* pi = tmp + size_t(t.start + i) * row_floats + col_off;
+    int j = 0;
+#if defined(FLYX_VISION_SSE2)
+    const __m128d wv = _mm_set1_pd(w);
+    for (; j + 4 <= n3; j += 4) {
+      const __m128 f4 = _mm_loadu_ps(pi + j);
+      const __m128d lo = _mm_add_pd(_mm_load_pd(acc + j), _mm_mul_pd(wv, _mm_cvtps_pd(f4)));
+      const __m128d hi = _mm_add_pd(_mm_load_pd(acc + j + 2), _mm_mul_pd(wv, _mm_cvtps_pd(_mm_movehl_ps(f4, f4))));
+      _mm_store_pd(acc + j, lo);
+      _mm_store_pd(acc + j + 2, hi);
+    }
+#endif
+    for (; j < n3; ++j) acc[j] += w * double(pi[j]);
+  }
 }
 
 }  // namespace
@@ -62,48 +215,36 @@ std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw
     for (size_t i = 0; i < out.size(); ++i) out[i] = float(src[i]);
     return out;
   }
-  auto channel = [byte_output](double v) {
-    return float(byte_output ? std::clamp(std::floor(v + 0.5), 0.0, 255.0) : v);
-  };
-  // Horizontal pass: [sh, sw, 3] -> [sh, dw, 3]
-  const auto x_taps = build_bicubic_taps(sw, dw, byte_output);
-  std::vector<float> tmp(size_t(sh) * size_t(dw) * 3, 0.0f);
-  for (int y = 0; y < sh; ++y) {
-    const uint8_t* srow = src + size_t(y) * size_t(sw) * 3;
-    float* drow = tmp.data() + size_t(y) * size_t(dw) * 3;
-    for (int x = 0; x < dw; ++x) {
-      const Tap& t = x_taps[size_t(x)];
-      double c0 = 0.0, c1 = 0.0, c2 = 0.0;
-      for (int i = 0; i < t.count; ++i) {
-        const double w = t.w[size_t(i)];
-        const uint8_t* p = srow + size_t(t.start + i) * 3;
-        c0 += w * double(p[0]);
-        c1 += w * double(p[1]);
-        c2 += w * double(p[2]);
-      }
-      drow[size_t(x) * 3 + 0] = channel(c0);
-      drow[size_t(x) * 3 + 1] = channel(c1);
-      drow[size_t(x) * 3 + 2] = channel(c2);
-    }
+  // Horizontal pass: [sh, sw, 3] -> [sh, dw, 3].
+  const BicubicTaps x_taps = build_bicubic_taps(sw, dw, byte_output);
+  std::vector<float> tmp(size_t(sh) * size_t(dw) * 3);
+  if (byte_output) {
+    bicubic_horiz_pass<true>(src, sw, sh, dw, x_taps.spans.data(), x_taps.weights.data(), tmp.data());
+  } else {
+    bicubic_horiz_pass<false>(src, sw, sh, dw, x_taps.spans.data(), x_taps.weights.data(), tmp.data());
   }
-  // Vertical pass: [sh, dw, 3] -> [dh, dw, 3]
-  const auto y_taps = build_bicubic_taps(sh, dh, byte_output);
-  std::vector<float> out(size_t(dh) * size_t(dw) * 3, 0.0f);
+  // Vertical pass: [sh, dw, 3] -> [dh, dw, 3], tiled along x so the accumulator stays in L1 and row reads are stride-1.
+  const BicubicTaps y_taps = build_bicubic_taps(sh, dh, byte_output);
+  std::vector<float> out(size_t(dh) * size_t(dw) * 3);
+  const TapSpan* yspans = y_taps.spans.data();
+  const double* yw_all = y_taps.weights.data();
+  const size_t row_floats = size_t(dw) * 3;
+  constexpr int kTile = 64;
+  alignas(64) double acc[kTile * 3];
   for (int y = 0; y < dh; ++y) {
-    const Tap& t = y_taps[size_t(y)];
-    float* drow = out.data() + size_t(y) * size_t(dw) * 3;
-    for (int x = 0; x < dw; ++x) {
-      double c0 = 0.0, c1 = 0.0, c2 = 0.0;
-      for (int i = 0; i < t.count; ++i) {
-        const double w = t.w[size_t(i)];
-        const float* p = tmp.data() + (size_t(t.start + i) * size_t(dw) + size_t(x)) * 3;
-        c0 += w * double(p[0]);
-        c1 += w * double(p[1]);
-        c2 += w * double(p[2]);
+    const TapSpan t = yspans[y];
+    const double* tw = yw_all + t.offset;
+    float* drow = out.data() + size_t(y) * row_floats;
+    for (int x0 = 0; x0 < dw; x0 += kTile) {
+      const int n3 = std::min(kTile, dw - x0) * 3;
+      const size_t col_off = size_t(x0) * 3;
+      bicubic_vert_tile(tmp.data(), row_floats, col_off, t, tw, n3, acc);
+      float* dst = drow + col_off;
+      if (byte_output) {
+        for (int k = 0; k < n3; ++k) dst[k] = round_clamp_u8(acc[k]);
+      } else {
+        for (int k = 0; k < n3; ++k) dst[k] = float(std::clamp(acc[k], 0.0, 255.0));
       }
-      drow[size_t(x) * 3 + 0] = channel(std::clamp(c0, 0.0, 255.0));
-      drow[size_t(x) * 3 + 1] = channel(std::clamp(c1, 0.0, 255.0));
-      drow[size_t(x) * 3 + 2] = channel(std::clamp(c2, 0.0, 255.0));
     }
   }
   return out;
