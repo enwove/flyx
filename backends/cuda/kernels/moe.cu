@@ -705,11 +705,14 @@ __device__ __forceinline__ void route_warp8(const float (&logit)[8], int E, cons
   }
 }
 
-// A prefill pass's router of 129 to 256 experts (bf16 weights), 32 rows a block through the bf16 tensor cores and its
-// routing in the same launch: the logits as rows_to_bf16 then k_gemm_tc's bf16 MMA would sum them (x rounded once to
-// bf16, two stages of 32 k values by cp.async for W and a float4 conversion for x, each stage swizzled so ldmatrix's
-// eight rows hit eight bank groups), then the same memory holds the 32 x 256 logits and a warp a row routes as
-// k_moe_route_512 does.  Two blocks an SM (36,864 B shared memory).
+// A prefill pass's router of 129 to 256 experts (bf16 weights), through the bf16 tensor cores and its routing in the
+// same launch: the logits as rows_to_bf16 then k_gemm_tc's bf16 MMA would sum them (x rounded once to bf16, two stages
+// of K by cp.async for W and a float4 conversion for x, each stage swizzled so ldmatrix's eight rows hit eight bank
+// groups), then the same memory holds the rows x 256 logits and a warp a row routes as k_moe_route_512 does.  Passes
+// of 512 rows or more with K % 64 == 0 take the 64-row block (64 k values a stage, 512 threads: 4 x 4 warps of 16 rows
+// x 64 experts, 81,920 B shared memory, one block an SM: half the blocks and half the k steps, so half the L2 reads of
+// W and half the barriers a block); shorter passes or K % 64 != 0 take the 32-row block (32 k values a stage, 256
+// threads: two blocks an SM, 36,864 B shared memory).  Both sum the same MMA sequence, the same bits.
 constexpr int kRoute256Rows = 32, kRoute256Experts = 256, kRoute256BK = 32, kRoute256Stages = 2;
 constexpr int kRoute256LogitLd = 260;  // padded from 256: the float2 stores of the accumulator scatter spread over banks
 struct Route256Stage {
@@ -798,6 +801,127 @@ __global__ void __launch_bounds__(256, 2)
   }
   __syncthreads();
   for (int rr = warp; rr < kRoute256Rows && r0 + rr < rows; rr += 8) {
+    float lg[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) lg[j] = logits[rr][lane + 32 * j];
+    const size_t at = size_t(r0 + rr) * top_k;
+    route_warp8(lg, E, logit_bias, bias, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out + at,
+                w_out + at);
+  }
+}
+
+// The 64-row block for passes of 512 rows or more with K % 64 == 0: 512 threads (4 x 4 warps, 16 rows x 64 experts a
+// warp, 32 accumulator registers), two stages of 64 k values (81,920 B shared memory, one block an SM), the next
+// stage's W copies and x float4 loads issued while this stage's MMAs read the other buffer, and the epilogue reuses the
+// stages for all 64 x 256 logits at once (66,560 B).
+constexpr int kRoute256x64Rows = 64, kRoute256x64BK = 64, kRoute256x64Stages = 2, kRoute256x64LogitLd = 260;
+struct Route256x64Stage {
+  alignas(16) bf16 x[kRoute256x64Rows][kRoute256x64BK];
+  alignas(16) bf16 w[kRoute256Experts][kRoute256x64BK];
+};
+constexpr size_t kRoute256x64StageBytes = sizeof(Route256x64Stage);
+constexpr size_t kRoute256x64LogitsBytes = size_t(kRoute256x64Rows) * kRoute256x64LogitLd * sizeof(float);
+constexpr size_t kRoute256x64SmemBytes =
+    std::max(kRoute256x64StageBytes * kRoute256x64Stages, kRoute256x64LogitsBytes);
+static_assert(kRoute256x64StageBytes == 40960 && kRoute256x64SmemBytes == 81920 &&
+                  kRoute256x64SmemBytes <= 101376,
+              "route256 64-row shared memory");
+// The 16-byte chunk c (0..7) of a 64-bf16 row r lives at chunk c ^ (r & 7): the eight rows an ldmatrix phase reads
+// land in eight different bank groups.
+__device__ __forceinline__ int route256_swz64(int r, int c) {
+  return ((((c >> 3) ^ (r & 7)) & 7) << 3) | (c & 7);
+}
+__global__ void __launch_bounds__(512, 1)
+    k_moe_route_pass256_x64(const float* x, int ldx, const bf16* __restrict__ W, int E, int K, int rows,
+                            const float* __restrict__ logit_bias, const float* __restrict__ bias, int top_k,
+                            int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
+                            int* __restrict__ idx_out, float* __restrict__ w_out) {
+  pdl_trigger();
+  extern __shared__ __align__(16) unsigned char sm_raw[];  // [2] stages, then the 64 x 256 logits
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wm = warp >> 2, wn = warp & 3;  // 4 x 4 warps: 16 rows x 64 experts a warp
+  const int r0 = int(blockIdx.x) * kRoute256x64Rows;
+  const int ktiles = K / kRoute256x64BK;
+  const int tr = tid >> 3, tc = tid & 7;  // this thread's row and 16-byte chunk (of 8) of the tile's 64 rows
+  const bool okr = r0 + tr < rows;
+  auto load_x = [&](int kt, float4 (&xv)[2]) {
+    const float* xr = x + size_t(okr ? r0 + tr : r0) * ldx + kt * kRoute256x64BK + 8 * tc;
+    xv[0] = okr ? *reinterpret_cast<const float4*>(xr) : make_float4(0.f, 0.f, 0.f, 0.f);
+    xv[1] = okr ? *reinterpret_cast<const float4*>(xr + 4) : make_float4(0.f, 0.f, 0.f, 0.f);
+  };
+  auto store_x = [&](int s, const float4 (&xv)[2]) {
+    Route256x64Stage& st = *reinterpret_cast<Route256x64Stage*>(sm_raw + size_t(s) * kRoute256x64StageBytes);
+    *reinterpret_cast<uint4*>(&st.x[tr][route256_swz64(tr, 8 * tc)]) =
+        make_uint4(pack_bf16(xv[0].x, xv[0].y), pack_bf16(xv[0].z, xv[0].w), pack_bf16(xv[1].x, xv[1].y),
+                   pack_bf16(xv[1].z, xv[1].w));
+  };
+  auto stage_w = [&](int s, int kt) {
+    Route256x64Stage& st = *reinterpret_cast<Route256x64Stage*>(sm_raw + size_t(s) * kRoute256x64StageBytes);
+    const int k0 = kt * kRoute256x64BK;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int e = tr + 64 * j;  // 4 of the 256 weight rows, 8 chunks a row
+      const bool ok = e < E;
+      cp_async16(&st.w[e][route256_swz64(e, tc << 3)], W + size_t(ok ? e : 0) * K + k0 + (tc << 3), ok);
+    }
+    cp_async_commit();
+  };
+  pdl_wait();
+  {
+    float4 xv[2];
+    load_x(0, xv);
+    store_x(0, xv);
+    stage_w(0, 0);
+  }
+  const int g = lane >> 2, t = lane & 3;
+  float acc[8][4];
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[ni][e] = 0.f;
+  for (int kt = 0; kt < ktiles; ++kt) {
+    cp_async_wait<0>();
+    __syncthreads();  // this stage landed; the previous stage's buffer was read by every warp
+    const int kn = kt + 1;
+    float4 xv[2];
+    if (kn < ktiles) {  // the next stage's copies go out while this one is read
+      stage_w(kn & 1, kn);
+      load_x(kn, xv);
+    }
+    const Route256x64Stage& st =
+        *reinterpret_cast<const Route256x64Stage*>(sm_raw + size_t(kt & 1) * kRoute256x64StageBytes);
+    const int m0 = wm * 16, n0 = wn * 64;
+#pragma unroll
+    for (int ks = 0; ks < kRoute256x64BK; ks += 16) {
+      uint32_t a[4];
+      {
+        const int r = m0 + (lane & 15), c = ks + ((lane >> 4) << 3);
+        ldmatrix_x4(a, &st.x[r][route256_swz64(r, c)]);
+      }
+#pragma unroll
+      for (int nj = 0; nj < 8; nj += 2) {
+        uint32_t b[4];
+        const int r = n0 + nj * 8 + (lane & 7) + ((lane >> 4) << 3);
+        const int c = ks + (((lane >> 3) & 1) << 3);
+        ldmatrix_x4(b, &st.w[r][route256_swz64(r, c)]);
+        mma_bf16(acc[nj], a, b);
+        mma_bf16(acc[nj + 1], a, b + 2);
+      }
+    }
+    if (kn < ktiles) store_x(kn & 1, xv);
+  }
+  cp_async_wait<0>();
+  __syncthreads();  // all stage reads done before the same shared memory holds the logits
+  float (*logits)[kRoute256x64LogitLd] = reinterpret_cast<float (*)[kRoute256x64LogitLd]>(sm_raw);
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni) {
+    const int cc = wn * 64 + ni * 8 + 2 * t;
+    const int rr = wm * 16 + g;
+    *reinterpret_cast<float2*>(&logits[rr][cc]) = make_float2(acc[ni][0], acc[ni][1]);
+    *reinterpret_cast<float2*>(&logits[rr + 8][cc]) = make_float2(acc[ni][2], acc[ni][3]);
+  }
+  __syncthreads();
+  for (int rr = warp; rr < kRoute256x64Rows && r0 + rr < rows; rr += 16) {
     float lg[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) lg[j] = logits[rr][lane + 32 * j];
@@ -3137,6 +3261,15 @@ bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, int n_e
                        const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
                        int* idx_out, float* w_out, const Launch& L, const float* logit_bias) {
   if (!moe_route_pass256_takes(x, ldx, W, rows, n_experts, K, top_k, L)) return false;
+  if (rows >= 512 && K % 64 == 0) {
+    static const bool ready = set_dynamic_smem(k_moe_route_pass256_x64, kRoute256x64SmemBytes);
+    if (ready) {
+      launch_dependent_smem(k_moe_route_pass256_x64, dim3(ceil_div(rows, kRoute256x64Rows)), dim3(512),
+                            kRoute256x64SmemBytes, L, x, ldx, W.b16, n_experts, K, rows, logit_bias, bias, top_k,
+                            int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
+      return true;
+    }
+  }
   launch_dependent(k_moe_route_pass256, dim3(ceil_div(rows, kRoute256Rows)), dim3(256), L, x, ldx, W.b16, n_experts, K,
                    rows, logit_bias, bias, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
                    idx_out, w_out);
