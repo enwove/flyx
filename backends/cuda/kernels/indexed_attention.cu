@@ -2367,6 +2367,476 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
   }
 }
 
+// A prompt pass's BlockUnion (HD 256, G <= 8, FP8 K/V, groups of 4, no rounded host store, kQsaUnionMinRows rows a
+// pass or more: launch_prefill_tc): a block takes 8 adjacent rows, warp w row w with its <= 8 query heads over all 256
+// columns.  Adjacent rows select mostly the same groups, so the block walks the ascending union of its rows' groups
+// once, copying each union tile's K and V bytes into shared memory a single time for all 8 warps; a warp masks to
+// -inf the keys its row did not select.
+//
+// The union.  A row's groups are ascending (the select emits them in group order; a row that sees no more groups than
+// kept takes 0 .. groups - 1).  The block merges them in windows of kQsaUnionWindow group IDs from the smallest group
+// not yet taken: each warp marks its row's groups in the window in a shared bitmap (a bit a row), then the block
+// compacts the bitmap, in ascending order, into a ring of entries (group, rows reading it).  No hash table, no
+// capacity to overflow and no global scratch: a window makes at most 2 * kQsaUnionWindow entries, the ring keeps
+// them until their tile's cells are resolved.  The windows run in parallel over the block's threads, so no group's
+// merge waits on a load of the group before it.  A row past keep reads a group below `base` through group_to_slot,
+// one within keep reads its keys in place (KvRef::slot_of), as resolve_qsa_cell says; where both kinds share a block
+// (one block a pass at most) they read the group as two entries.  The rows' trailing partial groups (at most 10
+// consecutive positions over 8 rows) are one last tile, each key kept for exactly the rows whose tail holds it.
+//
+// Arithmetic.  E4M3 (kQsaUnionFp8Mma, code for sm_90 or later): 32-key tiles (8 groups).  The query is e4m3 with a
+// scale a head (its largest |q| maps to 448), the scores mma.m16n8k32 e4m3 x e4m3 -> float32 straight from the
+// cache's bytes; P times the keys' V scales is e4m3 with a scale a tile and head (the tile's largest maps to 448),
+// O^T += V^T P^T on mma.m16n8k32 straight from the cache's bytes, a tile's sums folded into float32 O as
+// o * alpha + sums * scale.  Key 4 t + i of P's B fragment is key (2 t, 2 t + 8, 2 t + 1, 2 t + 9)[i] of the tile (+16
+// for the second half) so that movmatrix leaves P's bytes where m16n8k32 takes them, and V's A fragment reads the
+// same keys (two byte_perms of ldmatrix.trans words a fragment register pair); A rows g and g + 8 are columns 2 g and
+// 2 g + 1 of a 16-column tile, undone at the store.  Without E4M3 (kQsaUnionFp8Mma false): the same block and union on
+// mma.m16n8k16 with 16-key tiles, binary16 Q times 2^sh, K and V converted exactly from e4m3 in registers (K's 16
+// columns of a step in the order ldmatrix leaves them, Q's B fragment in the same order), P times the V scales in
+// binary16 with a power-of-two scale a tile and head.
+//
+// Not Contract K: a row's tiles, the order of its sums and its probabilities' scales follow the rows beside it (the
+// owner accepts this for prompt passes of kQsaUnionMinRows rows or more on KL; fewer rows, rounds and every other
+// shape keep k_qsa_attend_prefill_tc_cols).
+constexpr bool kQsaUnionFp8Mma = true;
+constexpr int kQsaUnionRows = 8;       // a block's rows, a warp each
+constexpr int kQsaUnionMinRows = 128;  // a pass's rows from which launch_prefill_tc takes the union kernel
+constexpr int kQsaUnionGroup = 4;      // positions a group
+constexpr int kQsaUnionWindow = 512;   // group IDs a merge window spans (a bitmap word, two groups, a thread)
+constexpr int kQsaUnionRing = 2048;    // union entries kept: a window's 2 * 512 past the tile being resolved
+constexpr float kQsaUnionFloor = 1e-30f;  // a largest |value| below it scales as zero (its inverse stays finite)
+
+template <int HD, bool FP8_MMA>
+__global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_union(
+    SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
+    const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv, const float* __restrict__ gate, int ld,
+    float* __restrict__ out, int first, int n, const DevParams* p) {
+  static_assert(HD == 256, "BlockUnion prefill: head dim 256");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  constexpr bool E4M3 = FP8_MMA;
+#else
+  constexpr bool E4M3 = false;  // never launched so (qsa_union_e4m3_loaded): sm_89's e4m3 sums are not float32's
+#endif
+  constexpr unsigned kAll = 0xffffffffu;
+  constexpr int NT = kQsaUnionRows * 32;
+  constexpr int KT = E4M3 ? 32 : 16;       // keys a tile
+  constexpr int GT = KT / kQsaUnionGroup;  // union entries a tile
+  constexpr int MP = KT / 16;              // 16-key score MMAs a K step
+  constexpr int CH = HD / 16;              // 16-byte chunks of a key's row; 16-column output tiles
+  constexpr int QB = E4M3 ? HD / 32 : HD / 16;  // Q's B fragments (a K step each)
+  constexpr int kRingMask = kQsaUnionRing - 1;
+  static_assert(kQsaUnionWindow == 2 * NT, "a thread compacts one bitmap word");
+  static_assert((kQsaUnionRing & kRingMask) == 0 && kQsaUnionRing >= 2 * kQsaUnionWindow + 2 * GT, "entry ring");
+  static_assert(KT * CH % NT == 0 && KT <= 32, "whole copy steps; a tile's keys a lane each");
+
+  struct Smem {
+    uint8_t k[2][KT][HD];               // a tile's bytes: chunk c of key j at chunk c ^ (j & 7)
+    uint8_t v[2][KT][HD];
+    int uid[kQsaUnionRing];             // entries: group (| INT_MIN: rows reading it in place)
+    uint8_t umask[kQsaUnionRing];       //   and the rows reading it
+    uint32_t bm[kQsaUnionWindow / 2];   // group g0 + 2 i + h: word i, bits 16 h + w (via the map), 16 h + 8 + w
+    int cell[4][KT];                    // a tile's keys: cell (-1 - cell: far's), K and V scales, rows
+    float2 kvs[4][KT];
+    uint8_t kmask[4][KT];
+    int next[kQsaUnionRows];
+    int wsum[kQsaUnionRows];
+  };
+  __shared__ __align__(16) Smem sm;
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int g_lane = lane >> 2, t_lane = lane & 3;
+  const int G = nh / nkv, kvh = blockIdx.y;
+  const int r0 = blockIdx.x * kQsaUnionRows;
+  const int base = p->position;
+  const int pos0 = base + first + r0;  // row 0's position; row w's is pos0 + w
+  auto row_ok = [&](int w) { return r0 + w < n; };
+  const int local_r = r0 + warp, r = first + local_r;
+  const bool my_ok = row_ok(warp);
+  const int my_groups = (pos0 + warp + 1) / kQsaUnionGroup;
+  const bool in_place = my_groups <= ix.keep;
+  const int my_len = my_ok ? min(my_groups, ix.keep) : 0;
+  const int* my_sel = selected + size_t(my_ok ? local_r : 0) * ix.keep;
+  auto id_at = [&](int i) { return in_place ? i : __ldg(my_sel + i); };
+  int cur = 0;                                     // this warp's row: its groups taken
+  int next_id = my_len > 0 ? id_at(0) : INT_MAX;   //   and the next one
+  const int tail_lo = (pos0 + 1) / kQsaUnionGroup * kQsaUnionGroup;
+  bool has_tail = false;
+#pragma unroll
+  for (int w = 0; w < kQsaUnionRows; ++w) has_tail |= row_ok(w) && (pos0 + w + 1) % kQsaUnionGroup != 0;
+  sm.bm[tid] = 0u;  // ordered before the first marks by the first window's barrier
+
+  // The row's query heads as Q^T's B fragments: lane (g, t) holds head g, columns 16 s + 4 t .. + 3 (step s of 16).
+  uint32_t bq[QB][2];
+  float q_unscale;
+  {
+    const bool qok = my_ok && g_lane < G;
+    const float* qp = q + (size_t(qok ? r : 0) * nh + kvh * G + (qok ? g_lane : 0)) * HD + 4 * t_lane;
+    float qx[CH][4];
+    float mx = 0.f;
+#pragma unroll
+    for (int s = 0; s < CH; ++s)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        qx[s][i] = qok ? __ldg(qp + 16 * s + i) : 0.f;
+        mx = fmaxf(mx, fabsf(qx[s][i]));
+      }
+    mx = fmaxf(mx, __shfl_xor_sync(kAll, mx, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(kAll, mx, 2));
+    if constexpr (E4M3) {
+      // m16n8k32 B: b0 rows 4 t .. + 3, b1 rows 16 + 4 t .. + 3 of a 32-column step, column g.
+      // A largest |q| near the float32 floor counts as zero: 448 / mx must stay finite (0 * inf in the zeros).
+      const float inv = mx > kQsaUnionFloor ? 448.f / mx : 0.f;
+      q_unscale = mx * (1.f / 448.f);
+#pragma unroll
+      for (int s = 0; s < CH; ++s) {
+        const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(qx[s][0] * inv, qx[s][1] * inv), __NV_SATFINITE,
+                                                     __NV_E4M3);
+        const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(qx[s][2] * inv, qx[s][3] * inv), __NV_SATFINITE,
+                                                     __NV_E4M3);
+        bq[s >> 1][s & 1] = (lo & 0xffffu) | (hi << 16);
+      }
+    } else {
+      // m16n8k16 B: b0 rows (2 t, 2 t + 1), b1 rows (2 t + 8, 2 t + 9) stand for columns 4 t .. 4 t + 3 of the step,
+      // where the K fragment (ldmatrix of the raw bytes) has them too.
+      int ex = 0;
+      frexpf(mx, &ex);
+      const int sh = kQsaQueryTop - ex;
+      q_unscale = ldexpf(1.f, -sh);
+#pragma unroll
+      for (int s = 0; s < CH; ++s) {
+        bq[s][0] = pack_f16(ldexpf(qx[s][0], sh), ldexpf(qx[s][1], sh));
+        bq[s][1] = pack_f16(ldexpf(qx[s][2], sh), ldexpf(qx[s][3], sh));
+      }
+    }
+  }
+  // Score scale of the lane's heads 2 t + j (log2 domain): softmax by exp2.
+  float cs[2];
+  bool cok[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int h = 2 * t_lane + j;
+    cok[j] = h < G;
+    cs[j] = __shfl_sync(kAll, q_unscale, 4 * h) * (rsqrtf(float(HD)) * 1.4426950408889634f);
+  }
+
+  // ---- The union of the rows' groups: windows into the entry ring (block-wide, uniform) ----
+  int made = 0;         // entries made
+  bool merged = false;  // every row's groups made
+  auto window = [&]() {
+    if (lane == 0) sm.next[warp] = next_id;
+    __syncthreads();
+    int g0 = INT_MAX;
+#pragma unroll
+    for (int w = 0; w < kQsaUnionRows; ++w) g0 = min(g0, sm.next[w]);
+    if (g0 == INT_MAX) {
+      merged = true;
+      return;
+    }
+    const int g_end = g0 + kQsaUnionWindow;
+    if (next_id < g_end) {
+      const int bit = (in_place ? 8 : 0) + warp;
+      for (;;) {
+        const int i = cur + lane;
+        const int v = i < my_len ? id_at(i) : INT_MAX;
+        const bool in = v < g_end;  // and >= g0: ascending from next_id
+        if (in) atomicOr(&sm.bm[(v - g0) >> 1], 1u << ((((v - g0) & 1) << 4) + bit));
+        const unsigned took = __ballot_sync(kAll, in);
+        cur += __popc(took);
+        if (took != kAll) {
+          next_id = __shfl_sync(kAll, v, __ffs(~took) - 1);
+          break;
+        }
+      }
+    }
+    __syncthreads();
+    const uint32_t word = sm.bm[tid];
+    sm.bm[tid] = 0u;  // the next window marks after its first barrier
+    const int cnt = int((word & 0xffu) != 0) + int((word & 0xff00u) != 0) + int((word & 0xff0000u) != 0) +
+                    int((word >> 24) != 0);
+    int incl = cnt;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+      const int u = __shfl_up_sync(kAll, incl, o);
+      if (lane >= o) incl += u;
+    }
+    if (lane == 31) sm.wsum[warp] = incl;
+    __syncthreads();
+    int at = made + incl - cnt, total = 0;
+#pragma unroll
+    for (int w = 0; w < kQsaUnionRows; ++w) {
+      const int c = sm.wsum[w];
+      if (w < warp) at += c;
+      total += c;
+    }
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const uint32_t rows = (word >> (8 * b)) & 0xffu;
+      if (rows) {
+        sm.uid[at & kRingMask] = (g0 + 2 * tid + (b >> 1)) | ((b & 1) ? INT_MIN : 0);
+        sm.umask[at & kRingMask] = uint8_t(rows);
+        ++at;
+      }
+    }
+    made += total;
+  };
+  // Entries through tile X's made (or every one): its cells can be resolved.
+  auto make_through = [&](int X) {
+    while (!merged && made < GT * (X + 1)) window();
+  };
+  // Tiles: the union's, then the tails' (once every entry is made).
+  auto exists = [&](int X) {
+    const int u = (made + GT - 1) / GT;
+    return X < u || (merged && has_tail && X == u);
+  };
+
+  // ---- A tile's keys (a lane a key): cells, scales, rows; resolved over an iteration, published by a barrier ----
+  struct Res {
+    int at = -1, pos = 0, off = 0, cell = 0;
+    uint32_t rows = 0;
+    float ks = 0.f, vs = 0.f;
+  };
+  auto res_begin = [&](int X, Res& R) {  // the entry and its group_to_slot load
+    if (X * GT < made) {
+      const int e = X * GT + (lane >> 2);
+      if (e < made) {
+        const int id = sm.uid[e & kRingMask];
+        const int g = id & INT_MAX;
+        R.rows = sm.umask[e & kRingMask];
+        R.off = lane & 3;
+        R.pos = g * kQsaUnionGroup + R.off;
+        if (id >= 0 && group_to_slot && R.pos < base) R.at = __ldg(group_to_slot + g);
+      }
+    } else {
+      R.pos = tail_lo + lane;
+#pragma unroll
+      for (int w = 0; w < kQsaUnionRows; ++w) {
+        const int qw = pos0 + w;
+        if (row_ok(w) && R.pos >= (qw + 1) / kQsaUnionGroup * kQsaUnionGroup && R.pos <= qw) R.rows |= 1u << w;
+      }
+    }
+  };
+  auto res_mid = [&](Res& R) {  // the cell and its scale loads
+    if (!R.rows) return;
+    R.cell = R.at >= 0 ? R.at + R.off : R.at <= -2 ? -1 - (-2 - R.at + R.off) : kv.slot_of(R.pos);
+    const size_t c = size_t(R.cell >= 0 ? R.cell : -1 - R.cell) * nkv + kvh;
+    const KvRef& from = R.cell >= 0 ? kv : far;
+    R.ks = __ldg(from.ks + c);
+    R.vs = __ldg(from.vs + c);
+  };
+  auto res_end = [&](int X, const Res& R) {
+    const int s = X & 3;
+    sm.cell[s][lane] = R.cell;
+    sm.kvs[s][lane] = make_float2(R.ks, R.vs);
+    sm.kmask[s][lane] = uint8_t(R.rows);
+  };
+  // Tile X's K and V bytes into buffer X & 1 (zeros for a key no row reads).
+  auto issue = [&](int X) {
+    const int b = X & 1, s = X & 3;
+#pragma unroll
+    for (int it = 0; it < KT * CH / NT; ++it) {
+      const int i = tid + NT * it, j = i / CH, c = i % CH;
+      const int cell = sm.cell[s][j];
+      const bool ok = sm.kmask[s][j] != 0;
+      const KvRef& from = cell >= 0 ? kv : far;
+      const size_t at = (size_t(cell >= 0 ? cell : -1 - cell) * nkv + kvh) * HD + 16 * c;
+      const int dc = 16 * (c ^ (j & 7));
+      cp_async16(&sm.k[b][j][dc], static_cast<const uint8_t*>(from.k) + at, ok);
+      cp_async16(&sm.v[b][j][dc], static_cast<const uint8_t*>(from.v) + at, ok);
+    }
+    cp_async_commit();
+  };
+
+  float o[CH][4];
+#pragma unroll
+  for (int mt = 0; mt < CH; ++mt) o[mt][0] = o[mt][1] = o[mt][2] = o[mt][3] = 0.f;
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+
+  make_through(1);
+  __syncthreads();
+  if (warp < 2 && lane < KT && exists(warp)) {
+    Res R;
+    res_begin(warp, R);
+    res_mid(R);
+    res_end(warp, R);
+  }
+  __syncthreads();
+  if (exists(0)) issue(0);
+
+  // Iteration T: tile T's bytes in buffer T & 1 and cells in slot T & 3; T + 1's cells published (its copy issued
+  // here, after the barrier frees its buffer); T + 2 resolved by warp T % 8 and published by the next barrier.
+  for (int T = 0; exists(T); ++T) {
+    make_through(T + 2);
+    cp_async_wait<0>();
+    __syncthreads();
+    if (exists(T + 1)) issue(T + 1);
+    const bool resolver = warp == (T & (kQsaUnionRows - 1)) && lane < KT && exists(T + 2);
+    Res R;
+    if (resolver) res_begin(T + 2, R);
+    const int b = T & 1, s = T & 3;
+
+    // S^T = K Q^T: lane (g, t) keys 16 mp + g (+ 8) x heads 2 t (+ 1).
+    float sc[MP][4];
+#pragma unroll
+    for (int mp = 0; mp < MP; ++mp) sc[mp][0] = sc[mp][1] = sc[mp][2] = sc[mp][3] = 0.f;
+#pragma unroll
+    for (int ks = 0; ks < HD / 32; ++ks) {
+      const int ch = 2 * ks + (lane >> 4);
+      if constexpr (E4M3) {
+#pragma unroll
+        for (int mp = 0; mp < MP; ++mp) {
+          const int kr = 16 * mp + (lane & 15);
+          uint32_t a[4];
+          ldmatrix_x4(a, &sm.k[b][kr][16 * (ch ^ (kr & 7))]);
+          mma_e4m3(sc[mp], a, bq[ks]);
+        }
+      } else {
+        const int kr = lane & 15;
+        uint32_t rk[4], x0[2], x1[2];
+        ldmatrix_x4(rk, &sm.k[b][kr][16 * (ch ^ (kr & 7))]);
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+          e4m3x4_to_f16bits(rk[2 * hf], x0);
+          e4m3x4_to_f16bits(rk[2 * hf + 1], x1);
+          const uint32_t a[4] = {x0[0], x1[0], x0[1], x1[1]};
+          mma_f16(sc[0], a, bq[2 * ks + hf]);
+        }
+      }
+    }
+    if (resolver) res_mid(R);
+
+    // Online softmax over the keys this warp's row reads; P times the keys' V scales.
+    float pv[MP][2][2], vsk[MP][2];
+    float tm[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+    for (int mp = 0; mp < MP; ++mp)
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int key = 16 * mp + g_lane + 8 * h;
+        const bool mine = (sm.kmask[s][key] >> warp) & 1u;
+        const float2 sv = sm.kvs[s][key];
+        vsk[mp][h] = sv.y;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const float x = mine ? sc[mp][2 * h + j] * cs[j] * sv.x : -INFINITY;
+          pv[mp][h][j] = x;
+          tm[j] = fmaxf(tm[j], x);
+        }
+      }
+    float alpha[2], ps[2], pinv[2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+      for (int x = 4; x < 32; x <<= 1) tm[j] = fmaxf(tm[j], __shfl_xor_sync(kAll, tm[j], x));
+      const float mn = fmaxf(m[j], tm[j]);
+      alpha[j] = mn == -INFINITY ? 1.f : exp2f(m[j] - mn);
+      m[j] = mn;
+      float sum = 0.f, big = 0.f;
+#pragma unroll
+      for (int mp = 0; mp < MP; ++mp)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const float e = pv[mp][h][j] == -INFINITY ? 0.f : exp2f(pv[mp][h][j] - mn);
+          sum += e;
+          pv[mp][h][j] = e * vsk[mp][h];
+          big = fmaxf(big, pv[mp][h][j]);
+        }
+      l[j] = fmaf(l[j], alpha[j], sum);
+#pragma unroll
+      for (int x = 4; x < 32; x <<= 1) big = fmaxf(big, __shfl_xor_sync(kAll, big, x));
+      // A tile whose largest p * vs is below kQsaUnionFloor is dropped (beside the row's largest key, p = 1, it is
+      // nothing): its inverse scale stays finite.
+      if constexpr (E4M3) {
+        pinv[j] = big > kQsaUnionFloor ? 448.f / big : 0.f;
+        ps[j] = big * (1.f / 448.f);
+      } else {
+        int eb = 0;
+        frexpf(big, &eb);  // big < 2^eb: big * 2^(15 - eb) < 2^15, binary16's
+        pinv[j] = big > kQsaUnionFloor ? ldexpf(1.f, 15 - eb) : 0.f;
+        ps[j] = ldexpf(1.f, eb - 15);
+      }
+    }
+
+    // P^T as the B fragment: an 8 x 8 transpose of (key, head) pairs.
+    uint32_t bp[2];
+    if constexpr (E4M3) {
+      // Lane (g, t): halves (keys g, g + 8) x heads 2 t, 2 t + 1 -> after movmatrix head g, bytes keys
+      // (2 t, 2 t + 8, 2 t + 1, 2 t + 9): b0 for keys 0..15, b1 for 16..31.
+#pragma unroll
+      for (int mp = 0; mp < MP; ++mp) {
+        const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(pv[mp][0][0] * pinv[0], pv[mp][1][0] * pinv[0]),
+                                                     __NV_SATFINITE, __NV_E4M3);
+        const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(pv[mp][0][1] * pinv[1], pv[mp][1][1] * pinv[1]),
+                                                     __NV_SATFINITE, __NV_E4M3);
+        bp[mp] = movmatrix_trans((lo & 0xffffu) | (hi << 16));
+      }
+    } else {
+      bp[0] = movmatrix_trans(pack_f16(pv[0][0][0] * pinv[0], pv[0][0][1] * pinv[1]));
+      bp[1] = movmatrix_trans(pack_f16(pv[0][1][0] * pinv[0], pv[0][1][1] * pinv[1]));
+    }
+
+    // O^T += V^T P^T: A rows g, g + 8 = columns 16 mt + 2 g, + 1; a tile's sums folded into o at the tile's scale.
+    if constexpr (E4M3) {
+#pragma unroll
+      for (int mt = 0; mt < CH; ++mt) {
+        // ldmatrix.trans of keys 8 i .. 8 i + 7 (lanes 8 i ..), columns 16 mt ..: word i bytes
+        // (key 8 i + 2 t, cols 2 g, 2 g + 1), (key 8 i + 2 t + 1, cols 2 g, 2 g + 1).
+        uint32_t rv[4];
+        ldmatrix_x4_t(rv, &sm.v[b][lane][16 * (mt ^ (lane & 7))]);
+        const uint32_t a[4] = {__byte_perm(rv[0], rv[1], 0x6240u), __byte_perm(rv[0], rv[1], 0x7351u),
+                               __byte_perm(rv[2], rv[3], 0x6240u), __byte_perm(rv[2], rv[3], 0x7351u)};
+        float c[4] = {0.f, 0.f, 0.f, 0.f};
+        mma_e4m3(c, a, bp);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) o[mt][e] = fmaf(c[e], ps[e & 1], o[mt][e] * alpha[e & 1]);
+      }
+    } else {
+#pragma unroll
+      for (int mt2 = 0; mt2 < CH / 2; ++mt2) {
+        const int kr = lane & 15, ch = 2 * mt2 + (lane >> 4);
+        uint32_t rv[4];
+        ldmatrix_x4_t(rv, &sm.v[b][kr][16 * (ch ^ (kr & 7))]);
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+          uint32_t x[2], y[2];
+          e4m3x4_to_f16bits(__byte_perm(rv[2 * hf], 0u, 0x3120u), x);
+          e4m3x4_to_f16bits(__byte_perm(rv[2 * hf + 1], 0u, 0x3120u), y);
+          const uint32_t a[4] = {x[0], x[1], y[0], y[1]};
+          float c[4] = {0.f, 0.f, 0.f, 0.f};
+          mma_f16(c, a, bp);
+          const int mt = 2 * mt2 + hf;
+#pragma unroll
+          for (int e = 0; e < 4; ++e) o[mt][e] = fmaf(c[e], ps[e & 1], o[mt][e] * alpha[e & 1]);
+        }
+      }
+    }
+    if (resolver) res_end(T + 2, R);
+  }
+
+#pragma unroll
+  for (int j = 0; j < 2; ++j)
+#pragma unroll
+    for (int x = 4; x < 32; x <<= 1) l[j] += __shfl_xor_sync(kAll, l[j], x);
+  if (!my_ok) return;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    if (!cok[j]) continue;
+    const int h = kvh * G + 2 * t_lane + j;
+    const float inv = l[j] > 0.f ? 1.f / l[j] : 0.f;
+    float* orow = out + (size_t(r) * nh + h) * HD;
+    const float* grow = gate ? gate + size_t(r) * ld + size_t(h) * HD : nullptr;
+#pragma unroll
+    for (int mt = 0; mt < CH; ++mt)
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int d = 16 * mt + 2 * g_lane + half;
+        float val = o[mt][2 * half + j] * inv;
+        if (grow) val *= 1.f / (1.f + expf(-grow[d]));
+        orow[d] = val;
+      }
+  }
+}
+
 // Decode / narrow GQA Split-K selected attention on the tensor cores (KernelOptions::rows_mma; G <= 8, HD 128 or 256):
 // k_qsa_attend_prefill_tc_cols's column split (W = HD / 64 warps, warp w owning columns [64 w, 64 w + 64) of Q, K, V
 // and O; a tile's scores the warps' partial dot products added in shared memory in the fixed order (w0 + w1) +
@@ -2792,6 +3262,20 @@ void launch_decode_gqa_gh(SparseIndex ix, const int* selected, const float* q, K
   else run(std::integral_constant<int, 8>{});
 }
 
+// Whether the BlockUnion kernel's loaded code takes the e4m3 tensor cores (code for sm_90 or later: sm_89's e4m3 sums
+// are not float32's, KernelOptions::fp8_mma).  Queried once (single-GPU backend).
+bool qsa_union_e4m3_loaded() {
+  static const bool loaded = [] {
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, k_qsa_attend_prefill_union<256, true>) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    return fa.ptxVersion >= 90;
+  }();
+  return loaded;
+}
+
 template <int HD, bool FP8>
 void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRef kv, const int* group_to_slot,
                        const KvRef& far, int nh, int nkv, const float* gate, int ld, float* out, int first, int n,
@@ -2806,6 +3290,16 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
   const int HT = (G + 7) / 8;
   // Rows fastest (blockIdx.x), KV heads after (blockIdx.y): one KV head's cells at a time in L2.
   if (HT == 1) {
+    if constexpr (HD == 256 && FP8) {
+      // A prompt pass's rows 8 a block on the union of their keys (k_qsa_attend_prefill_union: not Contract K).
+      if (n >= kQsaUnionMinRows && ix.group == kQsaUnionGroup && !ew.host_store &&
+          (!kQsaUnionFp8Mma || qsa_union_e4m3_loaded())) {
+        k_qsa_attend_prefill_union<HD, kQsaUnionFp8Mma>
+            <<<dim3((n + kQsaUnionRows - 1) / kQsaUnionRows, nkv), kQsaUnionRows * 32, 0, st>>>(
+                ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n, p);
+        return;
+      }
+    }
     if constexpr (HD >= 128) {
       k_qsa_attend_prefill_tc_cols<HD, FP8><<<dim3(n, nkv), HD / 2, 0, st>>>(ix, selected, q, kv, group_to_slot, far,
                                                                              nh, nkv, gate, ld, out, first, p, ew);
