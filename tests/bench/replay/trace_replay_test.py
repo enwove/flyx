@@ -1,6 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 """bench/replay/trace_replay.py against a stand-in Messages server (no model): every replayed request rewritten to a
-fixed-length greedy stream (max_tokens, ignore_eos, temperature 0, top_k 1, stream) with its kept headers; TTFT from
+fixed-length seeded stream (max_tokens, ignore_eos, fixed seed, stream — keeping recorded/default sampling and thinking,
+with optional --greedy) with its kept headers; TTFT from
 the stream, prefill and decode from the request log by message id (or the client's clock without it); the same reply
 digest run after run, another reply's digest told apart; --only-main-turns; ABBA order and runs on spawned servers;
 and the comparator's verdicts: identical replies pass, a differing one fails (exit 1) unless allowed, a slower side B
@@ -74,7 +75,9 @@ def test_replay(tmp: Path):
     assert [s["path"] for s in sent] == ["/v1/messages", "/v1/messages", "/v1/messages/count_tokens", "/v1/messages"]
     for s in (sent[0], sent[1], sent[3]):
         b = s["body"]
-        assert (b["max_tokens"], b["ignore_eos"], b["temperature"], b["top_k"], b["stream"]) == (16, True, 0, 1, True), b
+        assert (b["max_tokens"], b["ignore_eos"], b["seed"], b["stream"]) == (16, True, 42, True), b
+    assert sent[0]["body"]["temperature"] == 1 and sent[0]["body"]["top_p"] == 0.95
+    assert "temperature" not in sent[3]["body"] and "top_k" not in sent[3]["body"]
     assert sent[0]["body"]["thinking"] == {"type": "adaptive"} and sent[0]["body"]["tools"] == TOOLS
     assert sent[2]["body"] == trace_rows()[2]["body"], "a count is sent as recorded"
     assert sent[0]["headers"]["x-claude-code-session-id"] == "s1"
@@ -189,10 +192,13 @@ def test_compare(tmp: Path):
 
 
 def test_rewrite():
-    body = {"max_tokens": 32000, "temperature": 1, "stream": False, "messages": []}
+    body = {"max_tokens": 32000, "temperature": 1, "thinking": {"type": "adaptive"}, "stream": False, "messages": []}
     out = trace_replay.rewrite(body, 64)
-    assert out == {"max_tokens": 64, "temperature": 0, "stream": True, "messages": [], "ignore_eos": True,
-                   "top_k": 1}, out
+    assert out == {"max_tokens": 64, "temperature": 1, "thinking": {"type": "adaptive"}, "stream": True,
+                   "messages": [], "ignore_eos": True, "seed": 42}, out
+    out_greedy = trace_replay.rewrite(body, 64, seed=7, greedy=True)
+    assert out_greedy == {"max_tokens": 64, "temperature": 0, "top_k": 1, "thinking": {"type": "adaptive"},
+                          "stream": True, "messages": [], "ignore_eos": True, "seed": 7}, out_greedy
     assert body["max_tokens"] == 32000, "the recorded body is left as it was"
 
 

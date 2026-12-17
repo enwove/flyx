@@ -11,9 +11,11 @@
 
 The trace is bench/replay/record_proxy.py's: a real session's /v1/messages requests in the order Claude Code sent them
 (each turn's whole conversation, so a replay needs no model reply of its own).  Every request is sent again as
-recorded (its headers in record_proxy.KEPT_HEADERS too) with these fields set, so that every run does the same work
-and gives the same reply token for token: "max_tokens" (--max-tokens, 128), "ignore_eos": true (flyx's: the reply
-does not end at the model's end-of-sequence), "temperature": 0, "top_k": 1, "stream": true.  --only-main-turns
+recorded (its headers in record_proxy.KEPT_HEADERS too — preserving real `thinking` and sampling parameters or model
+defaults rather than forcing greedy `temperature: 0`) with these fields set, so that every run does the same realistic
+work and gives the same reply token for token: "max_tokens" (--max-tokens, 128), "ignore_eos": true (flyx's: the reply
+does not end at the model's end-of-sequence), "seed" (--seed, 42: fixed-seed sampled decoding reproduces identical
+tokens across builds and drafters), and "stream": true (pass --greedy to force temperature 0, top_k 1).  --only-main-turns
 replays the main turns alone (record_proxy's `kind`); count_tokens requests are sent as recorded, timed and checked
 but not rewritten.
 
@@ -56,6 +58,7 @@ from http_api import api_request  # noqa: E402
 from record_proxy import KEPT_HEADERS  # noqa: E402
 
 DEFAULT_MAX_TOKENS = 128
+DEFAULT_SEED = 42
 # The session metrics compared: (key, label, higher is better).
 METRICS = (("ttft_ms", "TTFT total (ms)", False), ("prefill_ms", "prefill total (ms)", False),
            ("decode_tok_s", "decode tok/s", True), ("e2e_ms", "e2e total (ms)", False))
@@ -89,10 +92,13 @@ def load_trace(path, only_main=False, limit=0):
     return turns
 
 
-def rewrite(body: dict, max_tokens: int) -> dict:
-    """A recorded Messages request as the benchmark sends it: a fixed-length greedy streamed reply."""
+def rewrite(body: dict, max_tokens: int, seed: int = DEFAULT_SEED, greedy: bool = False) -> dict:
+    """A recorded Messages request as the benchmark sends it: fixed length, fixed seed, preserving realistic sampling
+    and thinking settings (set greedy=True to override to temperature=0, top_k=1)."""
     out = copy.deepcopy(body)
-    out.update(max_tokens=max_tokens, ignore_eos=True, temperature=0, top_k=1, stream=True)
+    out.update(max_tokens=max_tokens, ignore_eos=True, stream=True, seed=seed)
+    if greedy:
+        out.update(temperature=0, top_k=1)
     return out
 
 
@@ -192,7 +198,7 @@ def engine_timing(url, message_id, wait_s=3.0):
         time.sleep(0.02)
 
 
-def replay_turn(url, record, max_tokens, use_engine_timing=True):
+def replay_turn(url, record, max_tokens, use_engine_timing=True, seed=DEFAULT_SEED, greedy=False):
     """One recorded request sent again: its metrics row."""
     headers = {k: v for k, v in (record.get("headers") or {}).items() if k in KEPT_HEADERS}
     path = record.get("path", "/v1/messages")
@@ -203,8 +209,8 @@ def replay_turn(url, record, max_tokens, use_engine_timing=True):
         row.update(e2e_ms=round(ms, 3), input_tokens=answer.get("input_tokens", 0),
                    reply_sha256=hashlib.sha256(text.encode()).hexdigest())
         return row
-    blocks, usage, stop, message_id, ttft, e2e = stream_messages(url, path, rewrite(record["body"], max_tokens),
-                                                                 headers)
+    blocks, usage, stop, message_id, ttft, e2e = stream_messages(
+        url, path, rewrite(record["body"], max_tokens, seed=seed, greedy=greedy), headers)
     output = int(usage.get("output_tokens", 0))
     timing = engine_timing(url, message_id) if use_engine_timing else None
     if timing and timing.get("prefill_ms") is not None:
@@ -238,13 +244,14 @@ def session_totals(rows):
             "prefill_source": sorted({r["prefill_source"] for r in gen})}
 
 
-def replay(url, turns, max_tokens, out=None, run="run", use_engine_timing=True, quiet=False):
+def replay(url, turns, max_tokens, out=None, run="run", use_engine_timing=True, quiet=False,
+           seed=DEFAULT_SEED, greedy=False):
     """Replay the turns in order; each row (and the session line) written to `out` as it is made."""
     rows = []
     f = open(out, "w", encoding="utf-8", newline="\n") if out else None
     try:
         for record in turns:
-            row = replay_turn(url, record, max_tokens, use_engine_timing)
+            row = replay_turn(url, record, max_tokens, use_engine_timing, seed=seed, greedy=greedy)
             row["run"] = run
             rows.append(row)
             if f:
@@ -252,7 +259,7 @@ def replay(url, turns, max_tokens, out=None, run="run", use_engine_timing=True, 
                 f.flush()
             if not quiet:
                 print(json.dumps(row), flush=True)
-        total = dict(session_totals(rows), run=run, max_tokens=max_tokens)
+        total = dict(session_totals(rows), run=run, max_tokens=max_tokens, seed=seed, greedy=greedy)
         if f:
             f.write(json.dumps(total) + "\n")
         if not quiet:
@@ -336,7 +343,7 @@ def run_abba(a):
         try:
             wait_ready(url, proc, a.ready_timeout)
             _, total = replay(url, turns, a.max_tokens, out_dir / side / f"run_{n:02d}.jsonl", f"{side}{n}",
-                              not a.no_engine_timing, quiet=True)
+                              not a.no_engine_timing, quiet=True, seed=a.seed, greedy=a.greedy)
             print(f"    {total['turns']} turns: TTFT {total['ttft_ms']:.0f} ms, prefill {total['prefill_ms']:.0f} ms,"
                   f" decode {total['decode_tok_s'] or 0:.1f} tok/s, e2e {total['e2e_ms']:.0f} ms", flush=True)
         finally:
@@ -498,6 +505,10 @@ def main(argv=None):
     ap.add_argument("--ready-timeout", type=float, default=900, help="seconds a server may take to load (900)")
     ap.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
                     help=f"tokens every reply runs to (ignore_eos; default {DEFAULT_MAX_TOKENS})")
+    ap.add_argument("--seed", type=int, default=DEFAULT_SEED,
+                    help=f"fixed RNG seed for realistic sampled replay (default {DEFAULT_SEED})")
+    ap.add_argument("--greedy", action="store_true",
+                    help="override sampling to greedy (temperature=0, top_k=1) instead of keeping recorded/default sampling")
     ap.add_argument("--only-main-turns", action="store_true", help="replay the main turns alone")
     ap.add_argument("--limit", type=int, default=0, help="the first N requests only")
     ap.add_argument("--no-engine-timing", action="store_true",
@@ -527,7 +538,7 @@ def main(argv=None):
     turns = load_trace(a.trace, a.only_main_turns, a.limit)
     if not turns:
         raise SystemExit(f"{a.trace}: no requests to replay")
-    replay(a.url, turns, a.max_tokens, a.out, "run", not a.no_engine_timing)
+    replay(a.url, turns, a.max_tokens, a.out, "run", not a.no_engine_timing, seed=a.seed, greedy=a.greedy)
     return 0
 
 
