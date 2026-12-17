@@ -2008,6 +2008,7 @@ void prewarm_round_graphs(flyx_seq* s) {
     flyx_plan* widest_lookup = nullptr;
     flyx_plan* widest_draft = nullptr;
     flyx_plan* plain_plan = nullptr;
+    std::vector<flyx_plan*> narrow_lookups;
     std::vector<flyx_plan*> short_drafts;
     for (const auto& [plan, g] : m->round_graphs) {
       if (!plan || plan->phase != FLYX_PHASE_ROUND) continue;
@@ -2015,6 +2016,7 @@ void prewarm_round_graphs(flyx_seq* s) {
         if (adaptive_graph::can_stop(s, plan)) plans.push_back(const_cast<flyx_plan*>(plan));
       } else if (!plan->has_draft && !plan->tree && plan->width > 0) {
         if (!widest_lookup || plan->width > widest_lookup->width) widest_lookup = const_cast<flyx_plan*>(plan);
+        if (plan->width <= FLYX_MAX_ROWS - 1) narrow_lookups.push_back(const_cast<flyx_plan*>(plan));
       } else if (plan->has_draft && !plan->tree && plan->width > 0) {
         if (!widest_draft || plan->width > widest_draft->width) widest_draft = const_cast<flyx_plan*>(plan);
         if (plan->width <= 7) short_drafts.push_back(const_cast<flyx_plan*>(plan));
@@ -2023,6 +2025,10 @@ void prewarm_round_graphs(flyx_seq* s) {
       }
     }
     if (widest_lookup) plans.push_back(widest_lookup);
+    std::sort(narrow_lookups.begin(), narrow_lookups.end(),
+              [](const flyx_plan* a, const flyx_plan* b) { return a->width > b->width; });
+    for (flyx_plan* p : narrow_lookups)
+      if (p != widest_lookup) plans.push_back(p);
     if (widest_draft) plans.push_back(widest_draft);
     if (plain_plan) plans.push_back(plain_plan);
     std::sort(short_drafts.begin(), short_drafts.end(),
