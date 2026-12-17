@@ -516,18 +516,35 @@ __device__ __forceinline__ float ld_stream_f32(const float* ptr, uint64_t pol) {
                : "l"(ptr), "l"(pol));
   return v;
 }
-// Two bf16 stream values (4-byte aligned) and one, with the same streaming hints, converted exactly to float32.  A
-// CTA's 64 bf16 columns of a stream row are 128 bytes: L2::128B fetches exactly that (L2::256B doubled the overfetch).
-__device__ __forceinline__ float2 ld_stream_bf16x2(const bf16* ptr, uint64_t pol) {
+// Two bf16 stream values (4-byte aligned) and one, with the same streaming hints, kept packed in 32 bits across the
+// MMA loop so KEEP_A stays well under 64 regs/thread (0 spills).  A CTA's 64 bf16 columns of a stream row are 128
+// bytes: L2::128B fetches exactly that (L2::256B doubled the overfetch).
+__device__ __forceinline__ uint32_t ld_stream_b32(const bf16* ptr, uint64_t pol) {
   uint32_t u;
   asm volatile("ld.global.L1::no_allocate.L2::128B.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(u) : "l"(ptr), "l"(pol));
-  return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000u));
+  return u;
 }
-__device__ __forceinline__ float ld_stream_bf16(const bf16* ptr, uint64_t pol) {
-  unsigned short u;
+__device__ __forceinline__ uint16_t ld_stream_b16(const bf16* ptr, uint64_t pol) {
+  uint16_t u;
   asm volatile("ld.global.L1::no_allocate.L2::128B.L2::cache_hint.b16 %0, [%1], %2;" : "=h"(u) : "l"(ptr), "l"(pol));
-  return __uint_as_float(uint32_t(u) << 16);
+  return u;
 }
+// Fast sigmoid mix term for bf16-stream prefill passes (WIDE16): ex2.approx + rcp.approx (~2e-7 rel err, 5000x finer
+// than bf16, 4 instructions vs ~34 for IEEE expf + div.rn).
+__device__ __forceinline__ float hc_mix_term_fast(float norm, float gain) {
+  float e, r;
+  asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-gain * 1.4426950408889634f));
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
+  return norm * r;
+}
+template <bool WIDE16>
+struct HcWpType {
+  using type = float2;
+};
+template <>
+struct HcWpType<true> {
+  using type = uint32_t;
+};
 __device__ __forceinline__ float ld_nc_f32(const float* ptr) {
   float v;
   asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
@@ -650,7 +667,9 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     if (lane == 0) mb_arrive(&sm.empty[s]);
   };
 
-  auto prefetch_stream = [&](int c, float2 (&wp)[2][NI], float (&inv)[2]) {
+  using WpPair = typename HcWpType<WIDE16>::type;
+
+  auto prefetch_stream = [&](int c, WpPair (&wp)[2][NI], float (&inv)[2]) {
     const uint64_t pol = l2_evict_first_policy();
     const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
     if constexpr (WIDE16) {
@@ -671,66 +690,81 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
         for (int ni = 0; ni < NI; ++ni) {
           const int col = col0 + ni * 8;
           if (fast16) {
-            wp[h][ni] = ld_stream_bf16x2(row_ptr + col, pol);
+            wp[h][ni] = ld_stream_b32(row_ptr + col, pol);
             continue;
           }
           if (col >= p.H) continue;
           const bf16* ptr = row_ptr + col;
           const bool pair = col + 1 < p.H;
           if (pair && (reinterpret_cast<uintptr_t>(ptr) & 3) == 0) {
-            wp[h][ni] = ld_stream_bf16x2(ptr, pol);
+            wp[h][ni] = ld_stream_b32(ptr, pol);
           } else {
-            wp[h][ni].x = ld_stream_bf16(ptr, pol);
-            wp[h][ni].y = pair ? ld_stream_bf16(ptr + 1, pol) : 0.f;
+            const uint32_t lo = ld_stream_b16(ptr, pol);
+            const uint32_t hi = pair ? ld_stream_b16(ptr + 1, pol) : 0u;
+            wp[h][ni] = lo | (hi << 16);
           }
         }
       }
       return;
-    }
-    const float* src = FROM_INV ? p.wide : p.hc_norm;
-    const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                      ((reinterpret_cast<uintptr_t>(src) & 7) == 0);
-    if (fast) {
-#pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const size_t st_idx = size_t(r0 + 8 * h) * p.streams + c;
-        if constexpr (FROM_INV) inv[h] = ld_nc_f32(p.inv_rms + st_idx);
-        const float* row_ptr = src + st_idx * p.H + col0;
-#pragma unroll
-        for (int ni = 0; ni < NI; ++ni) wp[h][ni] = ld_stream_v2(row_ptr + ni * 8, pol);
-      }
     } else {
+      const float* src = FROM_INV ? p.wide : p.hc_norm;
+      const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(src) & 7) == 0);
+      if (fast) {
 #pragma unroll
-      for (int h = 0; h < 2; ++h) {
-        const int r = r0 + 8 * h;
-        if (r >= p.M) {
-          if constexpr (FROM_INV) inv[h] = 0.f;
-          continue;
+        for (int h = 0; h < 2; ++h) {
+          const size_t st_idx = size_t(r0 + 8 * h) * p.streams + c;
+          if constexpr (FROM_INV) inv[h] = ld_nc_f32(p.inv_rms + st_idx);
+          const float* row_ptr = src + st_idx * p.H + col0;
+#pragma unroll
+          for (int ni = 0; ni < NI; ++ni) wp[h][ni] = ld_stream_v2(row_ptr + ni * 8, pol);
         }
-        const size_t st_idx = size_t(r) * p.streams + c;
-        if constexpr (FROM_INV) inv[h] = ld_nc_f32(p.inv_rms + st_idx);
-        const float* row_ptr = src + st_idx * p.H;
+      } else {
 #pragma unroll
-        for (int ni = 0; ni < NI; ++ni) {
-          const int col = col0 + ni * 8;
-          if (col >= p.H) continue;
-          const float* ptr = row_ptr + col;
-          const bool pair = col + 1 < p.H;
-          if (pair && (reinterpret_cast<uintptr_t>(ptr) & 7) == 0) {
-            wp[h][ni] = ld_stream_v2(ptr, pol);
-          } else {
-            wp[h][ni].x = ld_stream_f32(ptr, pol);
-            wp[h][ni].y = pair ? ld_stream_f32(ptr + 1, pol) : 0.f;
+        for (int h = 0; h < 2; ++h) {
+          const int r = r0 + 8 * h;
+          if (r >= p.M) {
+            if constexpr (FROM_INV) inv[h] = 0.f;
+            continue;
+          }
+          const size_t st_idx = size_t(r) * p.streams + c;
+          if constexpr (FROM_INV) inv[h] = ld_nc_f32(p.inv_rms + st_idx);
+          const float* row_ptr = src + st_idx * p.H;
+#pragma unroll
+          for (int ni = 0; ni < NI; ++ni) {
+            const int col = col0 + ni * 8;
+            if (col >= p.H) continue;
+            const float* ptr = row_ptr + col;
+            const bool pair = col + 1 < p.H;
+            if (pair && (reinterpret_cast<uintptr_t>(ptr) & 7) == 0) {
+              wp[h][ni] = ld_stream_v2(ptr, pol);
+            } else {
+              wp[h][ni].x = ld_stream_f32(ptr, pol);
+              wp[h][ni].y = pair ? ld_stream_f32(ptr + 1, pol) : 0.f;
+            }
           }
         }
       }
     }
   };
 
-  auto epilogue_stream = [&](int c, const float2 (&wp)[2][NI], const float (&inv)[2]) {
+  auto epilogue_stream = [&](int c, const WpPair (&wp)[2][NI], const float (&inv)[2]) {
     const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
     const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
                       (!FROM_INV || (reinterpret_cast<uintptr_t>(p.norm_w) & 7) == 0);
+    auto unpack = [](const WpPair& v, float& x, float& y) {
+      if constexpr (WIDE16) {
+        x = __uint_as_float(v << 16);
+        y = __uint_as_float(v & 0xffff0000u);
+      } else {
+        x = v.x;
+        y = v.y;
+      }
+    };
+    auto mix_term = [](float n, float gval) {
+      if constexpr (WIDE16) return hc_mix_term_fast(n, gval);
+      else return hc_mix_term(n, gval);
+    };
     if (fast) {
       const float* nw_row = FROM_INV ? (p.norm_w + size_t(c) * p.H + col0) : nullptr;
 #pragma unroll
@@ -743,12 +777,14 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
         }
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          const float n0 = FROM_INV ? __fmul_rn(wp[h][ni].x * inv[h], s0) : wp[h][ni].x;
-          const float n1 = FROM_INV ? __fmul_rn(wp[h][ni].y * inv[h], s1) : wp[h][ni].y;
+          float wx, wy;
+          unpack(wp[h][ni], wx, wy);
+          const float n0 = FROM_INV ? __fmul_rn(wx * inv[h], s0) : wx;
+          const float n1 = FROM_INV ? __fmul_rn(wy * inv[h], s1) : wy;
           const float g0 = RUNS ? total[ni][2 * h] : acc[ni][2 * h];
           const float g1 = RUNS ? total[ni][2 * h + 1] : acc[ni][2 * h + 1];
-          sum[ni][2 * h] += hc_mix_term(n0, g0);
-          sum[ni][2 * h + 1] += hc_mix_term(n1, g1);
+          sum[ni][2 * h] += mix_term(n0, g0);
+          sum[ni][2 * h + 1] += mix_term(n1, g1);
         }
       }
     } else {
@@ -772,13 +808,15 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
           if (r0 + 8 * h >= p.M) continue;
-          const float n0 = FROM_INV ? __fmul_rn(wp[h][ni].x * inv[h], s0) : wp[h][ni].x;
+          float wx, wy;
+          unpack(wp[h][ni], wx, wy);
+          const float n0 = FROM_INV ? __fmul_rn(wx * inv[h], s0) : wx;
           const float g0 = RUNS ? total[ni][2 * h] : acc[ni][2 * h];
-          sum[ni][2 * h] += hc_mix_term(n0, g0);
+          sum[ni][2 * h] += mix_term(n0, g0);
           if (pair) {
-            const float n1 = FROM_INV ? __fmul_rn(wp[h][ni].y * inv[h], s1) : wp[h][ni].y;
+            const float n1 = FROM_INV ? __fmul_rn(wy * inv[h], s1) : wy;
             const float g1 = RUNS ? total[ni][2 * h + 1] : acc[ni][2 * h + 1];
-            sum[ni][2 * h + 1] += hc_mix_term(n1, g1);
+            sum[ni][2 * h + 1] += mix_term(n1, g1);
           }
         }
       }
@@ -787,7 +825,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
 
   if constexpr (KEEP_A) {
     for (int c = 0; c < p.streams; ++c) {
-      float2 wp[2][NI];
+      WpPair wp[2][NI];
       float inv[2];
       prefetch_stream(c, wp, inv);
 #pragma unroll 1
@@ -808,7 +846,7 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     // (c * (ktiles / 2) + (kt >> 1)) & 1.
     const int half_kt = ktiles >> 1;
     for (int c = 0; c < p.streams; ++c) {
-      float2 wp[2][NI];
+      WpPair wp[2][NI];
       float inv[2];
       const int c_phase = c * half_kt;
 #pragma unroll 1
