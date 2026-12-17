@@ -101,6 +101,7 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
   }
   decode_cadence_.configure(/*measured_event_overhead_ms=*/0.02, /*initial_round_ms=*/5.0);
   decode_round_counter_ = 0;
+  decode_drain_due_ = false;
   publish_overhead_ms_ = 0.0;
   observed_swaps_ = 0;
 }
@@ -131,11 +132,8 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   // Keep BoundModelTree's SessionBinding synchronized with the active WorkBatch position & flags.
   sync_session(work, &bound_model_.session);
 
-  // Stage 0: Drain any asynchronously collected ExecutionMetrics into HardwareSpeeds before planning a wide pass
-  // (never mutate speeds mid-steady-decode to avoid invalidating steady CUDA Graph caches).
-  if (!work.is_decode_round && ctx_.feedback_queue && ctx_.speeds) {
-    metrics_ingested_ += ctx_.feedback_queue->drain_into(ctx_.speeds);
-  }
+  // Stage 0: drain asynchronously collected ExecutionMetrics into HardwareSpeeds.
+  drain_feedback(work.is_decode_round);
 
   const plan::BuildManifestForRequestFn build_manifest = manifest_builder(ctx_, bound_model_.session.kv_geometry);
 
@@ -278,6 +276,20 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   return out;
 }
 
+size_t UnifiedExecutionLoop::drain_feedback(bool decode_round) {
+  if (!ctx_.feedback_queue || !ctx_.speeds) return 0;
+  size_t applied = 0;
+  if (!decode_round) {
+    applied = ctx_.feedback_queue->drain_into(ctx_.speeds);
+    decode_drain_due_ = false;
+  } else if (decode_drain_due_) {
+    decode_drain_due_ = false;
+    applied = ctx_.feedback_queue->drain_into(ctx_.speeds, kMaxDecodeDrain, /*allow_version_bump=*/false);
+  }
+  metrics_ingested_ += applied;
+  return applied;
+}
+
 PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBatch& work,
                                                              const plan::UnifiedPlan& solved,
                                                              const plan::PrefillPass& pass) {
@@ -381,6 +393,7 @@ void UnifiedExecutionLoop::push_decode_sample(const plan::ExecutionMetrics& metr
   if (!decode_sample_open_ || !ctx_.feedback_queue || !metrics.is_decode_round) return;
   decode_sample_open_ = false;
   ctx_.feedback_queue->push(metrics);
+  decode_drain_due_ = true;  // the next decode prepare ingests it in place
 }
 
 void UnifiedExecutionLoop::observe_step(const plan::ExecutionMetrics& metrics) {

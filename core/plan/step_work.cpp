@@ -6,6 +6,7 @@
 #include <unordered_map>
 
 #include "core/interfaces/op_sizing.h"
+#include "core/plan/expert_heat.h"
 
 namespace flyx::plan {
 namespace {
@@ -518,6 +519,74 @@ double ExactStepWorkModel::active_decode_weight_bytes(int rows) const {
     }
   }
   return bytes;
+}
+
+DecodeRoundReads ExactStepWorkModel::decode_round_reads(int rows, int64_t ctx_pos,
+                                                       std::span<const LayerResidency2D> layers,
+                                                       const ExpertHeatTable* heat, int64_t kv_device_positions) const {
+  DecodeRoundReads out;
+  const int r = std::max(rows, 1);
+  // The embedding and head entries frame the layers' (UnifiedPlan::layers); with fewer than two there is no frame.
+  const bool framed = layers.size() >= 2;
+  std::unordered_map<int, const LayerResidency2D*> by_phys;
+  for (size_t i = framed ? 1 : 0; i < (framed ? layers.size() - 1 : layers.size()); ++i) {
+    if (layers[i].physical_layer >= 0) by_phys.emplace(layers[i].physical_layer, &layers[i]);
+  }
+  auto place = [&out](double bytes, bool on_device, bool on_cpu) {
+    (on_device ? out.hbm_bytes : (on_cpu ? out.cpu_cold_bytes : out.host_read_bytes)) += bytes;
+  };
+  place(head_bytes_, !framed || layers.back().dense_on_device, false);
+
+  const double raw_ctx = double(std::max<int64_t>(ctx_pos, 1));
+  for (const auto& g : visits_) {
+    const auto it = by_phys.find(g.physical_layer);
+    const LayerResidency2D* l = it != by_phys.end() ? it->second : nullptr;
+    place(g.dense_weight_bytes + g.moe_router_and_shared_bytes, !l || l->dense_on_device, false);
+
+    if (g.has_moe && g.moe_n_experts > 0) {
+      const double total = g.moe_total_weight_bytes;
+      if (!l || l->total_experts <= 0 || l->resident_experts >= l->total_experts) {
+        place(total * interfaces::op_sizing::expected_expert_touch_share(r, g.moe_top_k, g.moe_n_experts), true, false);
+      } else {
+        // Each expert is touched by a round with 1 - (1 - top_k * share)^rows, its share the router's (heat), else
+        // uniform; the resident ones are read from the device, the others where the layer's cold experts run.
+        const double one = total / double(g.moe_n_experts);
+        const bool skewed = heat && heat->has_signal(g.physical_layer);
+        auto touched = [&](int e) {
+          const double share = skewed ? heat->expert_share(g.physical_layer, e, g.moe_n_experts)
+                                      : 1.0 / double(g.moe_n_experts);
+          const double q = std::clamp(double(g.moe_top_k) * share, 0.0, 1.0);
+          return 1.0 - std::pow(1.0 - q, double(r));
+        };
+        const double uniform = interfaces::op_sizing::expected_expert_touch_share(r, g.moe_top_k, g.moe_n_experts);
+        double dev = 0.0, host = 0.0;
+        if (!l->resident_expert_ids.empty() || !l->host_expert_ids.empty()) {
+          for (int e : l->resident_expert_ids) dev += one * touched(e);
+          for (int e : l->host_expert_ids) host += one * touched(e);
+        } else {  // counts alone: the resident ones taken as an average share
+          dev = one * uniform * double(l->resident_experts);
+          host = one * uniform * double(l->total_experts - l->resident_experts);
+        }
+        place(dev, true, false);
+        place(host, false, l->cold_on_cpu);
+      }
+    }
+
+    if (g.has_attn) {
+      const double full = g.sliding_window > 0 ? std::min(raw_ctx, double(g.sliding_window)) : raw_ctx;
+      const NativeRead nr = native_read(&g.native_indexer, g, ctx_pos, 1);
+      const double bytes = g.kv_bytes_per_token * (nr.sparse ? std::min(full, nr.union_tokens) : full);
+      // The positions this visit reads are the last `full` ones; those past the device's part are in host memory.
+      double host_share = 0.0;
+      if (kv_device_positions >= 0 && full > 0.0) {
+        const double lo = std::max(raw_ctx - full, double(kv_device_positions));
+        host_share = std::clamp((raw_ctx - lo) / full, 0.0, 1.0);
+      }
+      place(bytes * (1.0 - host_share), true, false);
+      place(bytes * host_share, false, false);
+    }
+  }
+  return out;
 }
 
 EstimateWorkForStepFn ExactStepWorkModel::make_planner_callback() const {

@@ -934,6 +934,10 @@ add_test(NAME paged_admission COMMAND paged_admission_test)
 flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
 add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
 
+# Online speed calibration: provenance, the decode round regression, prediction reconciliation (pure CPU).
+flyx_add_unit_test(online_calibration_test core/plan/online_calibration_test.cpp)
+add_test(NAME online_calibration COMMAND online_calibration_test)
+
 # A session's hosted K/V fetch (KvHome::hosted_qsa, a model-level quote) on the prefill transfer timeline (pure CPU).
 flyx_add_unit_test(hosted_fetch_test core/plan/hosted_fetch_test.cpp)
 add_test(NAME hosted_fetch COMMAND hosted_fetch_test)

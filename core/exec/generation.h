@@ -386,6 +386,15 @@ class Generation {
   int unified_prefill_pass_rows_ = 0;
   int64_t unified_prefill_pass_pos_ = 0;
   bool unified_prefill_timing_pending_ = false;
+  // What the plans priced, reconciled against what ran (ExecutionMetrics::predicted_ms): the latest prompt solve's
+  // pass where it was one pass from unified_prefill_predicted_pos_ (0: no such pass), and the decode home's round at
+  // its priced rows (1 + the work's round width).
+  double unified_prefill_predicted_ms_ = 0.0;
+  int64_t unified_prefill_predicted_pos_ = -1;
+  int unified_prefill_predicted_rows_ = 0;
+  uint64_t unified_prefill_host_read_bytes_ = 0;  // that pass's in-place reads (its solve's walk)
+  double unified_decode_predicted_ms_ = 0.0;
+  int unified_decode_predicted_rows_ = 0;
   int64_t unified_decode_replan_at_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;

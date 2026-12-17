@@ -412,9 +412,53 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   CHECK(loop.borrowed_decode_launches() == 1);
   allocator.clear();
   CHECK(allocator.last_decode_resident_hash() == 0);
-  CHECK(feedback_q.pending() >= 1);    // async feedback queued without mutating speeds mid-decode!
-  CHECK(feedback_q.drain_into(&speeds) >= 1);
-  CHECK(speeds.online_samples >= 1);   // async feedback queue refined HardwareSpeeds for next request!
+  // The sampled round's push was ingested in place by the next decode prepare (bounded, its version bump held): the
+  // steady rounds above still borrowed the home and published nothing.
+  CHECK(feedback_q.pending() == 0);
+  CHECK(loop.metrics_ingested() >= 1);
+  CHECK(speeds.online_samples >= 1);
+}
+
+// A decode round's prepare drains only after a sampled round's push, at most kMaxDecodeDrain samples, with the version
+// bump held; the next wide pass's drain commits what was held.
+void test_decode_drain_bounded_and_version_held() {
+  HardwareSpeeds speeds = make_test_speeds();
+  SpeedFeedbackQueue q;
+  UnifiedExecutionLoop loop;
+  LoopContext lctx;
+  lctx.speeds = &speeds;
+  lctx.feedback_queue = &q;
+  loop.bind(lctx, SessionBinding{});
+  // Nine clean H2D windows at twice the rate: past the 15% drift a version bump needs.
+  ExecutionMetrics c;
+  c.h2d_bytes = 400ull << 20;
+  c.h2d_ms = double(c.h2d_bytes) / (2.0 * speeds.pcie_h2d_bytes_per_ms);
+  for (int i = 0; i < 9; ++i) q.push(c);
+  const uint64_t v0 = speeds.version;
+  const double h2d0 = speeds.pcie_h2d_bytes_per_ms;
+  // No sampled round pushed yet: a decode round's drain takes nothing.
+  CHECK(loop.drain_feedback(/*decode_round=*/true) == 0);
+  CHECK(q.pending() == 9);
+  // A sampled round pushed: the next decode prepare ingests at most kMaxDecodeDrain, version held.
+  ExecutionMetrics m;
+  m.rows = 1;
+  m.is_decode_round = true;
+  m.compute_ms = 5.0;
+  while (!loop.sample_decode_round(m.compute_ms)) {
+  }
+  loop.push_decode_sample(m);
+  CHECK(q.pending() == 10);
+  CHECK(loop.drain_feedback(/*decode_round=*/true) == UnifiedExecutionLoop::kMaxDecodeDrain);
+  CHECK(q.pending() == 10 - UnifiedExecutionLoop::kMaxDecodeDrain);
+  CHECK(speeds.pcie_h2d_bytes_per_ms > h2d0 * 1.15);  // refined in place
+  CHECK(speeds.version == v0);                         // the replanning signal held mid-decode
+  // Nothing more until another sampled round.
+  CHECK(loop.drain_feedback(/*decode_round=*/true) == 0);
+  CHECK(q.pending() == 10 - UnifiedExecutionLoop::kMaxDecodeDrain);
+  // A wide pass's drain takes the rest and commits the held drift.
+  loop.drain_feedback(/*decode_round=*/false);
+  CHECK(q.pending() == 0);
+  CHECK(speeds.version > v0);
 }
 
 void test_feedback_queue_bounded_and_ewma() {
@@ -4113,6 +4157,7 @@ int main() {
   test_2d_decode_layout_prioritizes_high_density_layers();
   test_unified_loop_prefill_to_steady_decode_no_horizon();
   test_feedback_queue_bounded_and_ewma();
+  test_decode_drain_bounded_and_version_held();
   test_kv_indexer_auto_switch_and_hysteresis();
   test_object_level_compute_target_propagation();
   test_physics_ranker_and_online_compute_convergence();

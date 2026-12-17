@@ -1294,6 +1294,12 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_prefill_schedule_.clear();
   unified_prefill_handle_ = nullptr;
   unified_prefill_timing_pending_ = false;
+  unified_prefill_predicted_ms_ = 0.0;
+  unified_prefill_predicted_pos_ = -1;
+  unified_prefill_predicted_rows_ = 0;
+  unified_prefill_host_read_bytes_ = 0;
+  unified_decode_predicted_ms_ = 0.0;
+  unified_decode_predicted_rows_ = 0;
   unified_decode_replan_at_ = -1;
   unified_decode_bucket_pos_ = 0;
   unified_replan_due_ = false;
@@ -1315,6 +1321,9 @@ bool Generation::ensure_decode_home(std::string* err) {
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
+  // The home's round price (UnifiedPlan::exec_ms, at 1 + round_width rows): sampled rounds of that width reconcile it.
+  unified_decode_predicted_ms_ = prep.plan.exec_ms;
+  unified_decode_predicted_rows_ = 1 + std::max(0, dec_work.round_width);
   if (pending_rebalance_transfer_ms_) {
     unified_loop_.observe_rebalance(*pending_rebalance_transfer_ms_, prep);
     pending_rebalance_transfer_ms_.reset();
@@ -1537,6 +1546,12 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
                 prep.plan.prefill_depth_probe_truncated ? 1 : 0, prep.plan.prefill_depth_probe_won ? 1 : 0,
                 home_tail.c_str());
     }
+    // A one-pass solve prices exactly the pass it binds (its walk is the pass's): reconciled when that pass is timed.
+    const bool one_pass = prep.passes->passes() == 1 && !prep.passes->first().narrowed;
+    unified_prefill_predicted_ms_ = one_pass ? prep.plan.exec_ms : 0.0;
+    unified_prefill_predicted_pos_ = one_pass ? int64_t(pos_) : -1;
+    unified_prefill_predicted_rows_ = one_pass ? prep.passes->first().rows : 0;
+    unified_prefill_host_read_bytes_ = one_pass ? prep.plan.walk_result.host_read_total : 0;
     unified_prefill_plan_ = std::move(prep.plan);
     sched.begin(*prep.passes);
     if (!sched.next(&pass)) return fail("unified prefill pass schedule exhausted", false);
@@ -1575,12 +1590,27 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
                       loc == interfaces::ObjectLocation::host_compute;
   }
 
+  bool cpu_in_kernels = !placed.host_compute_keys.empty();
+  for (const interfaces::ObjectLocation loc : placed.object_locations) {
+    cpu_in_kernels = cpu_in_kernels || loc == interfaces::ObjectLocation::host_compute;
+  }
+  // The one pass a one-pass solve priced: its price and its walk's in-place reads are this pass's own.
+  const bool predicted = unified_prefill_predicted_ms_ > 0.0 && pos_begin == unified_prefill_predicted_pos_ &&
+                         rows == unified_prefill_predicted_rows_;
+
   plan::ExecutionMetrics m;
   m.rows = slice;
   m.ctx_pos = pos_begin;
   m.is_decode_round = false;
   m.step_count = pt.steps_executed;
   m.host_in_kernels = host_in_kernels;
+  m.cpu_in_kernels = cpu_in_kernels;
+  if (predicted) {
+    m.predicted_ms = unified_prefill_predicted_ms_;
+    m.actual_ms = elapsed_ms;
+    m.host_read_bytes = double(unified_prefill_host_read_bytes_);
+    unified_prefill_predicted_ms_ = 0.0;  // reconciled once
+  }
   // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
   m.h2d_bytes = pt.h2d_bytes;
   m.h2d_ms = pt.h2d_ms;
@@ -1605,25 +1635,39 @@ void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, doub
   if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
   // Sampling is decided first, once per round: the rounds not sampled (>= 99%) pay nothing below.
   if (!unified_loop_.sample_decode_round(elapsed_ms)) return;
-  // Device-memory bandwidth is measured only by a plain round (one row, on a session with no drafter whose work would
-  // run inside it) that reads all its weights and its exact K/V from the device: draft work, mapped host reads, CPU
-  // cold experts and a K/V indexer's partial reads are not HBM time.
-  const plan::ExactStepWorkModel* sw = e_->step_work_model();
-  if (rows != 1 || !sw || unified_loop_.bound_model().session.speculation) return;
-  const flyx_seq_size& seq = s_->bytes();
-  if (seq.host_mapped != 0 || seq.copies != 0) return;
-  std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());  // the allocator's state, as solves hold it
-  const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
-  if (!alloc || alloc->active_phase() != 1 || alloc->active_kv_indexed() || alloc->active_layers().empty()) return;
-  for (const auto& l : alloc->active_layers()) {
-    if (!l.dense_on_device || l.cold_on_cpu || (l.total_experts > 0 && l.resident_experts < l.total_experts)) return;
-  }
   plan::ExecutionMetrics m;
   m.rows = rows;
   m.ctx_pos = pos_begin;
   m.is_decode_round = true;
   m.compute_ms = elapsed_ms;
-  m.total_weight_bytes = sw->active_decode_weight_bytes(rows) + sw->decode_kv_read_bytes(pos_begin);
+  // The home's price at the width it priced (a round of another width ran other work).
+  if (rows == unified_decode_predicted_rows_ && unified_decode_predicted_ms_ > 0.0) {
+    m.predicted_ms = unified_decode_predicted_ms_;
+    m.actual_ms = elapsed_ms;
+  }
+  // The round's reads by where they happen, from the step work model over the active decode placement: resident,
+  // offloaded (weights or K/V read in place from host memory), CPU-cold and multi-row (speculative) rounds alike, for
+  // HardwareSpeeds' round regression (which fits only the rates the samples identify).  None where the reads are not
+  // the model's to say: a K/V indexer's partial reads or a low-bit K/V copy.
+  const plan::ExactStepWorkModel* sw = e_->step_work_model();
+  const flyx_seq_size& seq = s_->bytes();
+  {
+    std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());  // the allocator's state, as solves hold it
+    const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
+    if (sw && seq.copies == 0 && alloc && alloc->active_phase() == 1 && !alloc->active_kv_indexed() &&
+        !alloc->active_layers().empty()) {
+      const int64_t kv_device_positions = seq.host_mapped != 0 ? int64_t(std::max(seq.device_positions, 0)) : -1;
+      const plan::DecodeRoundReads reads = sw->decode_round_reads(rows, pos_begin, alloc->active_layers(),
+                                                                 unified_loop_.context().expert_heat,
+                                                                 kv_device_positions);
+      m.decode_features = true;
+      m.hbm_bytes = reads.hbm_bytes;
+      m.host_read_bytes = reads.host_read_bytes;
+      m.cpu_cold_bytes = reads.cpu_cold_bytes;
+      m.host_in_kernels = reads.host_read_bytes > 0.0 || reads.cpu_cold_bytes > 0.0;
+      m.cpu_in_kernels = reads.cpu_cold_bytes > 0.0;
+    }
+  }
   unified_loop_.push_decode_sample(m);  // the round sample_decode_round granted above, counted once
 }
 

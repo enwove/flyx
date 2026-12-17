@@ -193,8 +193,13 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     out.gpu_launch_overhead_ms = 0.001;
     out.kv_index_scan_overhead_ms = 0.005;
     out.version = 1;
+    for (size_t i = 0; i < plan::kSpeedParamCount; ++i) out.stamp_prior(plan::SpeedParam(i));  // fixed, never measured
     return out;
   }
+
+  // Which rates a measurement gave (ParamProvenance::kProbe); the rest are defaults or seeds (kPrior), stamped below.
+  bool probed_h2d = false, probed_d2h = false, probed_hbm = false, probed_stage = false;
+  bool probed_host_read = false, probed_cpu_cold = false;
 
   flyx_device_info dev{};
   const bool have_dev = (req.api->probe && req.api->probe(&dev) == 0 && dev.mem_total > 0);
@@ -211,6 +216,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     out.stage_bytes_per_ms = static_hw.stage_bytes_per_ms;
     out.decode_copy_bytes_per_ms = static_hw.decode_copy_bytes_per_ms;
     out.host_pin_alloc_bytes_per_ms = static_hw.host_pin_alloc_bytes_per_ms;
+    probed_h2d = probed_d2h = probed_hbm = probed_stage = true;  // an earlier load's measurement of this machine
   } else {
     // probe_group = "pcie_dma": measure pinned H2D & D2H ceiling once (32 MiB x 3 reps).
     if (req.api->startup_measure_pcie) {
@@ -219,11 +225,13 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
       if (req.api->startup_measure_pcie(/*direction=h2d*/ 0, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
           pm.min_ms > 0.0) {
         out.pcie_h2d_bytes_per_ms = double(kPcieBytes) / pm.min_ms;
+        probed_h2d = true;
       }
       pm = {};
       if (req.api->startup_measure_pcie(/*direction=d2h*/ 1, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
           pm.min_ms > 0.0) {
         out.pcie_d2h_bytes_per_ms = double(kPcieBytes) / pm.min_ms;
+        probed_d2h = true;
       }
 
       // probe_group = "gpu_hbm": measure real GPU HBM bandwidth via 64 MiB D2D copy (~2 ms, 2 * bytes read+write).
@@ -233,11 +241,15 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
           pm.min_ms > 0.0) {
         // Read + write = 2 * kHbmBytes traversed over HBM.
         out.gpu_hbm_bytes_per_ms = std::clamp(2.0 * double(kHbmBytes) / pm.min_ms, 50.0e6, 8.0e9);
+        probed_hbm = true;
       }
     }
     if (!(out.pcie_h2d_bytes_per_ms > 0.0) && req.api->link_rate) {
       double lr = 0.0;
-      if (req.api->link_rate(&lr) == 0 && lr > 0.0) out.pcie_h2d_bytes_per_ms = lr;
+      if (req.api->link_rate(&lr) == 0 && lr > 0.0) {
+        out.pcie_h2d_bytes_per_ms = lr;
+        probed_h2d = true;
+      }
     }
     if (!(out.pcie_h2d_bytes_per_ms > 0.0)) out.pcie_h2d_bytes_per_ms = 24.0e6;
     if (!(out.pcie_d2h_bytes_per_ms > 0.0)) out.pcie_d2h_bytes_per_ms = out.pcie_h2d_bytes_per_ms * 0.9;
@@ -248,6 +260,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     double alloc_free_solo_ms = 0.0, alloc_free_mt_ms = 0.0;
     const double solo_stage = measure_cpu_stage_rate(req.api, 1, &alloc_free_solo_ms);
     out.stage_bytes_per_ms = solo_stage * (2.0 / 3.0);
+    probed_stage = solo_stage > 0.0;
     out.decode_copy_bytes_per_ms = measure_cpu_stage_rate(req.api, mt_threads, &alloc_free_mt_ms);
     const double alloc_free_ms = alloc_free_mt_ms > 0.0 ? alloc_free_mt_ms : alloc_free_solo_ms;
     out.host_pin_alloc_bytes_per_ms = (alloc_free_ms > 0.0) ? double(kStageProbeBytes) / alloc_free_ms : 0.0;
@@ -268,6 +281,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     if (req.api->plan_facts(req.bmodel, &pf) == 0) {
       // Mapped zero-copy read rate: prefer actual measured in-place kernel rate, then link_mapped, then raw DMA link.
       if (pf.link_mapped > 0.0) out.pcie_mapped_bytes_per_ms = pf.link_mapped / 1000.0;
+      probed_host_read = pf.host_read_measured > 0.0 || pf.link_mapped > 0.0 || pf.link > 0.0;
       if (pf.host_read_measured > 0.0) {
         out.host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
         if (!(out.pcie_mapped_bytes_per_ms > 0.0)) out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
@@ -289,6 +303,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
       const double active_hyb_dot = (rounds_idx >= 0) ? pf.hybrid_dot[rounds_idx] : 0.0;
       const double active_cpu_flops = (rounds_idx >= 0) ? pf.cpu_cold_flops[rounds_idx] : 0.0;
       const double all_cpu_dot = std::max(pf.cpu_dot[0], pf.cpu_dot[1]);
+      probed_cpu_cold = active_hyb_dot > 0.0 || all_cpu_dot > 0.0;
       if (active_hyb_dot > 0.0) {
         out.cpu_cold_bytes_per_ms = active_hyb_dot / 1000.0;
       } else if (all_cpu_dot > 0.0) {
@@ -350,6 +365,7 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
       have_dev && total_weight_bytes > 0 && double(total_weight_bytes) <= double(dev.mem_total) * 0.80;
   if (!(out.gpu_hbm_bytes_per_ms > 0.0) && likely_all_resident && req.plain_round_ms > 0.5 && active_dec_bytes > 0.0) {
     out.gpu_hbm_bytes_per_ms = std::clamp(active_dec_bytes / req.plain_round_ms, 50.0e6, 8.0e9);
+    probed_hbm = true;  // timed on this device's plain round
   }
   if (!(out.gpu_hbm_bytes_per_ms > 0.0)) {
     out.gpu_hbm_bytes_per_ms = have_dev ? 600.0e6 : 400.0e6;
@@ -392,6 +408,17 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
     }
   }
   out.kv_index_scan_overhead_ms = std::max(0.05, out.gpu_launch_overhead_ms * 4.0);
+
+  // Probes stamped kProbe, the defaults and heuristic seeds (the GEMM peak is seeded from HBM) kPrior: either is the
+  // anchor online calibration starts from and stays within bounds of.
+  auto stamp = [&out](plan::SpeedParam p, bool probed) { probed ? out.stamp_probe(p) : out.stamp_prior(p); };
+  stamp(plan::SpeedParam::hbm, probed_hbm);
+  stamp(plan::SpeedParam::pcie_h2d, probed_h2d);
+  stamp(plan::SpeedParam::pcie_d2h, probed_d2h);
+  stamp(plan::SpeedParam::host_read, probed_host_read);
+  stamp(plan::SpeedParam::stage, probed_stage);
+  stamp(plan::SpeedParam::cpu_cold, probed_cpu_cold);
+  stamp(plan::SpeedParam::gpu_compute, false);
 
   out.version = 1;
   out.version_anchor_h2d = out.pcie_h2d_bytes_per_ms;

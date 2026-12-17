@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 #include "core/interfaces/model.h"
@@ -13,6 +14,16 @@
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {
+
+class ExpertHeatTable;
+
+// One decode round's reads by where they happen (ExecutionMetrics' decode features, HardwareSpeeds' round regression).
+struct DecodeRoundReads {
+  double hbm_bytes = 0.0;        // weights and K/V read from device memory
+  double host_read_bytes = 0.0;  // read over the link from host memory: weights placed there, K/V positions past the
+                                 // device's part
+  double cpu_cold_bytes = 0.0;   // cold expert weights the CPU reads (a layer whose cold experts run there)
+};
 
 struct LayerStepGeometry {
   int physical_layer = -1;
@@ -88,6 +99,15 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
   // K/V bytes one decode round reads at live context `ctx_pos` (exact K/V; a K/V indexer reads less): one row's, a
   // native indexer's visit its exact_read_tokens (estimate_step's one-row read).
   double decode_kv_read_bytes(int64_t ctx_pos) const;
+
+  // A decode round of `rows` rows at live context `ctx_pos` over a decode placement (`layers`: UnifiedPlan::layers'
+  // form, the embedding first, the head last, a layer's visit in between by its physical layer), its bytes split by
+  // where they are read.  The total is active_decode_weight_bytes(rows) + decode_kv_read_bytes(ctx_pos) where `heat`
+  // has no signal (a routed expert is touched with its share of the router: `heat`'s, else uniform).  K/V positions at
+  // or past `kv_device_positions` are in host memory (< 0: all on the device).  A visit whose layer `layers` does not
+  // name reads from the device.
+  DecodeRoundReads decode_round_reads(int rows, int64_t ctx_pos, std::span<const LayerResidency2D> layers,
+                                      const ExpertHeatTable* heat, int64_t kv_device_positions) const;
 
   // Adapter callback matching PlanRequest::estimate_step_work.
   EstimateWorkForStepFn make_planner_callback() const;

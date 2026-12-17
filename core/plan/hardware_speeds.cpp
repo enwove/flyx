@@ -2,7 +2,9 @@
 #include "core/plan/hardware_speeds.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <numeric>
 
@@ -34,7 +36,229 @@ double blend_rate(double cur, double obs, double alpha) {
   return std::max(cur * std::exp(step), kMinRate);
 }
 
+// Solves the n x n system a x = b in place (Gaussian elimination, partial pivoting).  False when a pivot vanishes.
+template <size_t N>
+bool solve_dense(std::array<std::array<double, N>, N> a, std::array<double, N> b, std::array<double, N>* x) {
+  for (size_t c = 0; c < N; ++c) {
+    size_t piv = c;
+    for (size_t r = c + 1; r < N; ++r)
+      if (std::fabs(a[r][c]) > std::fabs(a[piv][c])) piv = r;
+    if (!(std::fabs(a[piv][c]) > 1e-300)) return false;
+    std::swap(a[c], a[piv]);
+    std::swap(b[c], b[piv]);
+    for (size_t r = c + 1; r < N; ++r) {
+      const double f = a[r][c] / a[c][c];
+      if (f == 0.0) continue;
+      for (size_t k = c; k < N; ++k) a[r][k] -= f * a[c][k];
+      b[r] -= f * b[c];
+    }
+  }
+  for (size_t c = N; c-- > 0;) {
+    double s = b[c];
+    for (size_t k = c + 1; k < N; ++k) s -= a[c][k] * (*x)[k];
+    (*x)[c] = s / a[c][c];
+    if (!std::isfinite((*x)[c])) return false;
+  }
+  return true;
+}
+
 }  // namespace
+
+bool PredictionReconciler::observe(double predicted_ms, double actual_ms) {
+  if (!(predicted_ms > 0.0) || !(actual_ms > 0.0) || !std::isfinite(predicted_ms) || !std::isfinite(actual_ms)) {
+    return false;
+  }
+  constexpr double kMaxLogRatio = 1.3862943611198906;  // log 4: one stall moves the mean a bounded step
+  const double r = std::clamp(std::log(actual_ms / predicted_ms), -kMaxLogRatio, kMaxLogRatio);
+  ewma_log_ratio_ = since_reset_ == 0 ? r : ewma_log_ratio_ + kAlpha * (r - ewma_log_ratio_);
+  ++since_reset_;
+  ++reconciled_;
+  return true;
+}
+
+double PredictionReconciler::ewma_rel_error() const {
+  return since_reset_ == 0 ? 0.0 : std::expm1(ewma_log_ratio_);
+}
+
+bool PredictionReconciler::drift_detected() const {
+  return since_reset_ >= kMinSamples && std::fabs(ewma_rel_error()) >= kDriftRelError;
+}
+
+namespace {
+
+// One decode round's terms: the rates' bytes in GB (coefficients in ms per GB), then the constant.
+constexpr double kBytesPerGb = 1.0e9;
+
+// The prior coefficient of a rate: ms per GB at that rate (0 when it has none, so its ridge pulls to "free").
+double prior_coefficient(double rate_bytes_per_ms) {
+  return (rate_bytes_per_ms > kMinRate && std::isfinite(rate_bytes_per_ms)) ? kBytesPerGb / rate_bytes_per_ms : 0.0;
+}
+
+}  // namespace
+
+DecodeRoundRegression::Fit DecodeRoundRegression::observe(const std::array<double, kRates>& bytes, double ms,
+                                                          const std::array<double, kRates>& prior_rates) {
+  bool ok = ms > 0.0 && std::isfinite(ms);
+  for (double b : bytes) ok = ok && b >= 0.0 && std::isfinite(b);
+  if (!ok) return fit(prior_rates);
+  std::array<double, kTerms> x{};
+  for (int j = 0; j < kRates; ++j) x[size_t(j)] = bytes[size_t(j)] / kBytesPerGb;
+  x[kRates] = 1.0;
+
+  // Huber on the relative residual against the fit so far: a round far off it (a stall, a preemption) still counts,
+  // with a weight that keeps its pull bounded.
+  double w = 1.0;
+  if (n_eff_ >= kMinSamples) {
+    const Fit cur = fit(prior_rates);
+    double pred = cur.intercept_ms;
+    for (int j = 0; j < kRates; ++j) {
+      const double r = cur.rate_bytes_per_ms[size_t(j)];
+      if (r > 0.0) pred += bytes[size_t(j)] / r;
+    }
+    if (pred > 0.0 && std::isfinite(pred)) {
+      const double rel = std::fabs(ms - pred) / pred;
+      if (rel > kHuberRel) w = kHuberRel / rel;
+    }
+  }
+  const double keep = 1.0 - 1.0 / kWindow;
+  for (size_t j = 0; j < size_t(kTerms); ++j) {
+    for (size_t k = 0; k < size_t(kTerms); ++k) sxx_[j][k] = keep * sxx_[j][k] + w * x[j] * x[k];
+    sxy_[j] = keep * sxy_[j] + w * x[j] * ms;
+  }
+  n_eff_ = keep * n_eff_ + w;
+  return fit(prior_rates);
+}
+
+DecodeRoundRegression::Fit DecodeRoundRegression::fit(const std::array<double, kRates>& prior_rates) const {
+  Fit out;
+  out.n_eff = n_eff_;
+  constexpr size_t T = size_t(kTerms);
+  constexpr size_t kConst = size_t(kRates);
+  std::array<double, T> theta0{};
+  for (size_t j = 0; j < size_t(kRates); ++j) theta0[j] = prior_coefficient(prior_rates[j]);
+  // A rate's feature is present once its mean square is above a byte's: a term never seen is held at its prior.
+  std::array<bool, T> present{};
+  std::array<double, T> mean_sq{};
+  for (size_t j = 0; j < T; ++j) {
+    mean_sq[j] = n_eff_ > 0.0 ? sxx_[j][j] / n_eff_ : 0.0;
+    present[j] = j == kConst ? n_eff_ > 0.0 : mean_sq[j] > 1.0e-18;
+  }
+
+  // Ridge to the priors: (S + L) theta = s + L theta0, L kRidgeWeight samples of each term's mean square (the
+  // constant's: of 1, pulled to 0).  Equilibrated to a unit diagonal before the solve.
+  std::array<std::array<double, T>, T> a{};
+  std::array<double, T> b{};
+  for (size_t j = 0; j < T; ++j) {
+    if (!present[j]) {
+      a[j][j] = 1.0;
+      b[j] = theta0[j];
+      continue;
+    }
+    for (size_t k = 0; k < T; ++k)
+      if (present[k]) a[j][k] = sxx_[j][k];
+    const double ridge = kRidgeWeight * mean_sq[j];  // the constant's mean square is 1
+    a[j][j] += ridge;
+    b[j] = sxy_[j] + ridge * theta0[j];
+  }
+  std::array<double, T> d{};
+  for (size_t j = 0; j < T; ++j) d[j] = std::sqrt(a[j][j]);
+  for (size_t j = 0; j < T; ++j) {
+    for (size_t k = 0; k < T; ++k) a[j][k] /= d[j] * d[k];
+    b[j] /= d[j];
+  }
+  std::array<double, T> theta{};
+  if (!solve_dense(a, b, &theta)) return out;  // nothing identified
+  for (size_t j = 0; j < T; ++j) theta[j] /= d[j];
+  out.intercept_ms = theta[kConst];
+  for (size_t j = 0; j < size_t(kRates); ++j) {
+    out.rate_bytes_per_ms[j] = (theta[j] > 0.0 && std::isfinite(theta[j])) ? kBytesPerGb / theta[j] : 0.0;
+  }
+  if (n_eff_ < kMinSamples) return out;
+
+  // Identification: each present rate's standardized partial variance given the other present terms and the constant
+  // (1 / the diagonal of the inverse standardized Gram matrix).  Its root is the rate's own coefficient of variation:
+  // what of its feature no other term explains.
+  for (size_t j = 0; j < size_t(kRates); ++j) {
+    if (!present[j]) continue;
+    std::array<std::array<double, T>, T> g{};
+    std::array<double, T> e{};
+    for (size_t r = 0; r < T; ++r) {
+      for (size_t c = 0; c < T; ++c) {
+        if (r == c) {
+          g[r][c] = 1.0 + 1.0e-12;
+        } else if (present[r] && present[c]) {
+          g[r][c] = (sxx_[r][c] / n_eff_) / std::sqrt(mean_sq[r] * mean_sq[c]);  // the constant's mean square is 1
+        }
+      }
+    }
+    e[j] = 1.0;
+    std::array<double, T> col{};
+    if (!solve_dense(g, e, &col) || !(col[j] > 0.0)) continue;
+    const double cv = std::sqrt(std::max(0.0, 1.0 / col[j] - 1.0e-12));
+    out.partial_cv[j] = cv;
+    out.identified[j] = cv >= kMinPartialCv && out.rate_bytes_per_ms[j] > 0.0;
+  }
+  return out;
+}
+
+double HardwareSpeeds::param_value(SpeedParam p) const {
+  switch (p) {
+    case SpeedParam::hbm: return gpu_hbm_bytes_per_ms;
+    case SpeedParam::pcie_h2d: return pcie_h2d_bytes_per_ms;
+    case SpeedParam::pcie_d2h: return pcie_d2h_bytes_per_ms;
+    case SpeedParam::host_read: return host_read_bytes_per_ms;
+    case SpeedParam::stage: return stage_bytes_per_ms;
+    case SpeedParam::cpu_cold: return cpu_cold_bytes_per_ms;
+    case SpeedParam::gpu_compute: return gpu_compute_flops_per_ms;
+    case SpeedParam::count: break;
+  }
+  return 0.0;
+}
+
+double HardwareSpeeds::param_estimate(SpeedParam p) const {
+  if (p == SpeedParam::host_read && fitted_host_read_bytes_per_ms > 0.0) return fitted_host_read_bytes_per_ms;
+  if (p == SpeedParam::cpu_cold && fitted_cpu_cold_bytes_per_ms > 0.0) return fitted_cpu_cold_bytes_per_ms;
+  return param_value(p);
+}
+
+double HardwareSpeeds::param_anchor(SpeedParam p) const {
+  const double a = param_stamps[size_t(p)].anchor;
+  return a > 0.0 ? a : param_value(p);
+}
+
+void HardwareSpeeds::stamp_probe(SpeedParam p) {
+  ParamStamp& s = param_stamps[size_t(p)];
+  s.source = ParamProvenance::kProbe;
+  s.samples = 0;
+  s.anchor = param_value(p);
+  ++param_version;
+}
+
+void HardwareSpeeds::stamp_prior(SpeedParam p) {
+  ParamStamp& s = param_stamps[size_t(p)];
+  s.source = ParamProvenance::kPrior;
+  s.samples = 0;
+  s.anchor = param_value(p);
+  ++param_version;
+}
+
+void HardwareSpeeds::stamp_observed(SpeedParam p) {
+  ParamStamp& s = param_stamps[size_t(p)];
+  if (!(s.anchor > 0.0)) s.anchor = param_value(p);  // a rate never stamped keeps its first value as its centre
+  s.source = ParamProvenance::kObserved;
+  ++s.samples;
+  ++param_version;
+}
+
+ParamSnapshot HardwareSpeeds::snapshot() const {
+  ParamSnapshot out;
+  out.version = param_version;
+  for (size_t i = 0; i < kSpeedParamCount; ++i) {
+    const SpeedParam p = SpeedParam(i);
+    out.params[i] = {param_estimate(p), param_stamps[i].source, param_stamps[i].samples};
+  }
+  return out;
+}
 
 bool HardwareSpeeds::cold_cpu_executable(int physical_layer) const {
   if (physical_layer < 0 || size_t(physical_layer) >= cold_layer_caps.size()) return false;
@@ -61,6 +285,7 @@ HardwareSpeeds HardwareSpeeds::conservative_defaults() {
   sp.gpu_compute_flops_per_ms = 120.0e9;
   sp.gpu_launch_overhead_ms = 0.015;
   sp.kv_index_scan_overhead_ms = 0.05;
+  for (size_t i = 0; i < kSpeedParamCount; ++i) sp.stamp_prior(SpeedParam(i));
   return sp;
 }
 
@@ -446,7 +671,7 @@ bool anchors_drifted(const std::vector<ComputeAnchor>& cur, const std::vector<Co
 
 }  // namespace
 
-bool HardwareSpeeds::ingest(const ExecutionMetrics& m) {
+bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) {
   // Version anchors not yet set take the rates before this sample, so the sample's own change counts as drift.
   auto seed = [](double cur, double* anchor) {
     if (!(*anchor > 0.0)) *anchor = cur;
@@ -458,36 +683,110 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m) {
   seed(gpu_compute_flops_per_ms, &version_anchor_compute);
   for (const auto& a : gemm_anchors) note_version_price(&version_anchor_gemm, a.rows, a.flops_per_ms);
 
+  // The plan's price against the measured time: reconciled whatever else the window identifies (it moves no price).
+  if (m.predicted_ms > 0.0 && m.actual_ms > 0.0) {
+    (m.is_decode_round ? decode_reconciler : prefill_reconciler).observe(m.predicted_ms, m.actual_ms);
+  }
+
   // A sample revises prices only where a fit moved what pricing reads (a blend landing where it started moved
   // nothing), and once per window however many of its fits did.
   bool updated = false;
-  auto refit = [&updated](double* rate, double next) {
+  auto refit = [&](double* rate, double next, SpeedParam p) {
     if (next != *rate) {
       *rate = next;
       updated = true;
+      stamp_observed(p);
     }
   };
+  // A fitted rate the decode layout key reads live (host_read, cpu_cold) moves its estimate, which the live rate takes
+  // at the next version bump: no price moves now.
+  bool fitted_moved = false;
+  auto refit_fitted = [&](double* fitted, double live, double target, SpeedParam p) {
+    const double base = *fitted > 0.0 ? *fitted : live;
+    const double next = blend_rate(base, target, kOnlineEwmaAlpha);
+    if (next != *fitted) {
+      *fitted = next;
+      fitted_moved = true;
+      stamp_observed(p);
+    }
+  };
+  // An observed rate stays within [kObservedFloor, kObservedCeil] of the prior or probe it is anchored to.
+  auto sane = [&](double obs, SpeedParam p) {
+    const double anchor = param_anchor(p);
+    return anchor > kMinRate ? std::clamp(obs, anchor * kObservedFloor, anchor * kObservedCeil) : obs;
+  };
   // Copies: H2D/D2H only from a window where no staging shared host DDR with them and no kernel's mapped reads shared
-  // the link; staging only from its pipeline's exclusive wall window.
+  // the link (or, for D2H, the host DDR the reads stream from: the window's copies stay unidentified beside them);
+  // staging only from its pipeline's exclusive wall window.
   const bool link_alone = m.stage_bytes == 0 && !m.host_in_kernels;
   if (link_alone && m.h2d_bytes >= (1ull << 20) && m.h2d_ms > 0.05) {
     const double obs = safe_rate(double(m.h2d_bytes), m.h2d_ms);
-    if (obs > 0.0) refit(&pcie_h2d_bytes_per_ms, blend_rate(pcie_h2d_bytes_per_ms, obs, kOnlineEwmaAlpha));
+    if (obs > 0.0) {
+      refit(&pcie_h2d_bytes_per_ms, blend_rate(pcie_h2d_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::pcie_h2d);
+    }
   }
   if (link_alone && m.d2h_bytes >= (1ull << 20) && m.d2h_ms > 0.05) {
     const double obs = safe_rate(double(m.d2h_bytes), m.d2h_ms);
-    if (obs > 0.0) refit(&pcie_d2h_bytes_per_ms, blend_rate(pcie_d2h_bytes_per_ms, obs, kOnlineEwmaAlpha));
+    if (obs > 0.0) {
+      refit(&pcie_d2h_bytes_per_ms, blend_rate(pcie_d2h_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::pcie_d2h);
+    }
   }
   if (m.stage_exclusive && m.stage_bytes >= (1ull << 20) && m.stage_ms > 0.05) {
     const double obs = safe_rate(double(m.stage_bytes), m.stage_ms);
-    if (obs > 0.0) refit(&stage_bytes_per_ms, blend_rate(stage_bytes_per_ms, obs, kOnlineEwmaAlpha));
+    if (obs > 0.0) refit(&stage_bytes_per_ms, blend_rate(stage_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::stage);
   }
 
-  if (m.is_decode_round) {
-    // The producer sets bytes only for a plain round with weights and K/V all on the device.
+  if (m.is_decode_round && m.decode_features) {
+    // The round regression (DecodeRoundRegression): every sampled round, wherever it read its bytes, adds a row; a
+    // rate moves only once its feature identifies it, toward its fitted value held within its anchor's bounds.
+    const std::array<double, DecodeRoundRegression::kRates> priors = {
+        param_anchor(SpeedParam::hbm), param_anchor(SpeedParam::host_read), param_anchor(SpeedParam::cpu_cold)};
+    const DecodeRoundRegression::Fit fit =
+        decode_regression.observe({m.hbm_bytes, m.host_read_bytes, m.cpu_cold_bytes}, m.compute_ms, priors);
+    ++decode_regression_samples;
+    if (fit.identified[0]) {
+      const double target = sane(fit.rate_bytes_per_ms[0], SpeedParam::hbm);
+      refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, target, kOnlineEwmaAlpha), SpeedParam::hbm);
+    }
+    if (fit.identified[1]) {
+      refit_fitted(&fitted_host_read_bytes_per_ms, host_read_bytes_per_ms,
+                   sane(fit.rate_bytes_per_ms[1], SpeedParam::host_read), SpeedParam::host_read);
+    }
+    if (fit.identified[2]) {
+      refit_fitted(&fitted_cpu_cold_bytes_per_ms, cpu_cold_bytes_per_ms,
+                   sane(fit.rate_bytes_per_ms[2], SpeedParam::cpu_cold), SpeedParam::cpu_cold);
+    }
+  } else if (m.is_decode_round) {
+    // A producer without features: bytes only for a plain round with weights and K/V all on the device.
     if (!m.host_in_kernels && m.total_weight_bytes > 0.0 && m.compute_ms > 0.1 && m.rows > 0) {
       const double obs_bw = safe_rate(m.total_weight_bytes, m.compute_ms);
-      if (obs_bw > 0.0) refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, obs_bw, kOnlineEwmaAlpha));
+      if (obs_bw > 0.0) {
+        refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, obs_bw, kOnlineEwmaAlpha), SpeedParam::hbm);
+      }
+    }
+  } else if (m.compute_events && m.host_in_kernels && !m.cpu_in_kernels && m.host_read_bytes >= double(1ull << 20) &&
+             m.compute_ms > 0.1 && m.rows > 0 && m.total_flops >= 0.0 && std::isfinite(m.total_flops) &&
+             std::isfinite(m.compute_ms) && std::isfinite(m.host_read_bytes)) {
+    // Mapped reads inside the window and nothing on the CPU: the reads' rate from what is left once the window's GEMM,
+    // attention and memory-bound bytes are held at their current prices, fitted only where the held part is at most
+    // kMaxHeldShare of the window.  A kernel's reads overlap its arithmetic, so the serial split understates the reads'
+    // time by at most the held part: the fit is at most 1 / (1 - kMaxHeldShare) of the window's whole-window rate.
+    const double attn = std::clamp(m.attn_flops, 0.0, m.total_flops);
+    const double gemm = m.total_flops - attn;
+    const bool has_tail = m.tail_rows > 0 && m.tail_rows < m.rows;
+    const double tail = has_tail ? std::clamp(m.tail_flops, 0.0, gemm) : 0.0;
+    const double gemm_rate = std::max(effective_flops_per_ms(m.rows), kMinRate);
+    const double attn_rate = (gpu_attn_flops_per_ms > kMinRate) ? gpu_attn_flops_per_ms : gemm_rate;
+    const double held_ms = (gemm - tail) / gemm_rate +
+                           (tail > 0.0 ? tail / std::max(effective_flops_per_ms(m.tail_rows), kMinRate) : 0.0) +
+                           attn / std::max(attn_rate, kMinRate) +
+                           std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
+    if (held_ms <= kMaxHeldShare * m.compute_ms) {
+      const double obs = safe_rate(m.host_read_bytes, m.compute_ms - held_ms);
+      if (obs > 0.0) {
+        refit_fitted(&fitted_host_read_bytes_per_ms, host_read_bytes_per_ms, sane(obs, SpeedParam::host_read),
+                     SpeedParam::host_read);
+      }
     }
   } else if (m.compute_events && !m.host_in_kernels && m.compute_ms > 0.1 && m.rows > 0 && m.total_flops > 0.0 &&
              std::isfinite(m.total_flops) && std::isfinite(m.compute_ms)) {
@@ -522,9 +821,15 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m) {
                                std::clamp(implied_peak, old_compute * 0.25, old_compute * 4.0) * alpha,
                            kMinRate)
                 : std::max(blend_rate(old_compute, implied_peak, alpha), kMinRate);
-        refit(&gpu_compute_flops_per_ms, new_compute);
+        refit(&gpu_compute_flops_per_ms, new_compute, SpeedParam::gpu_compute);
         const double ratio = new_compute / old_compute;
-        for (auto& a : gemm_anchors) refit(&a.flops_per_ms, std::max(a.flops_per_ms * ratio, kMinRate));
+        for (auto& a : gemm_anchors) {
+          const double next = std::max(a.flops_per_ms * ratio, kMinRate);
+          if (next != a.flops_per_ms) {
+            a.flops_per_ms = next;
+            updated = true;
+          }
+        }
         ++online_wide_samples;  // a wide pass seen, whether or not it moved the curve
       } else if (!has_tail) {
         // Narrow pass: refine the anchor at its width.  A new anchor only inside the measured curve: past the widest
@@ -553,32 +858,53 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m) {
           gemm_anchors[i].flops_per_ms = std::max(std::min(std::max(gemm_anchors[i].flops_per_ms, lo), hi), kMinRate);
           // A new anchor is a new knot, a revision at any rate: the curve beside it is now interpolated from it (equal
           // to before only up to rounding).  An existing one revises only if it moved; held at a neighbour, it did not.
-          if (inserted || gemm_anchors[i].flops_per_ms != before) updated = true;
+          if (inserted || gemm_anchors[i].flops_per_ms != before) {
+            updated = true;
+            stamp_observed(SpeedParam::gpu_compute);  // the curve's shape at a width, its peak unchanged
+          }
         }
       }
     }
   }
 
-  if (updated) {
-    ++online_samples;
-    ++price_revision;
-    const bool significant = rate_drifted(pcie_h2d_bytes_per_ms, version_anchor_h2d) ||
-                             rate_drifted(pcie_d2h_bytes_per_ms, version_anchor_d2h) ||
-                             rate_drifted(stage_bytes_per_ms, version_anchor_stage) ||
-                             rate_drifted(gpu_hbm_bytes_per_ms, version_anchor_hbm) ||
-                             rate_drifted(gpu_compute_flops_per_ms, version_anchor_compute) ||
-                             anchors_drifted(gemm_anchors, version_anchor_gemm);
-    if (significant) {
-      version_anchor_h2d = pcie_h2d_bytes_per_ms;
-      version_anchor_d2h = pcie_d2h_bytes_per_ms;
-      version_anchor_stage = stage_bytes_per_ms;
-      version_anchor_hbm = gpu_hbm_bytes_per_ms;
-      version_anchor_compute = gpu_compute_flops_per_ms;
-      version_anchor_gemm = gemm_anchors;
-      ++version;
-    }
+  if (updated || fitted_moved) ++online_samples;
+  if (updated) ++price_revision;
+  if (allow_version_bump && (updated || fitted_moved)) commit_version_if_drifted();
+  return updated || fitted_moved;
+}
+
+bool HardwareSpeeds::commit_version_if_drifted() {
+  const bool significant = rate_drifted(pcie_h2d_bytes_per_ms, version_anchor_h2d) ||
+                           rate_drifted(pcie_d2h_bytes_per_ms, version_anchor_d2h) ||
+                           rate_drifted(stage_bytes_per_ms, version_anchor_stage) ||
+                           rate_drifted(gpu_hbm_bytes_per_ms, version_anchor_hbm) ||
+                           rate_drifted(gpu_compute_flops_per_ms, version_anchor_compute) ||
+                           anchors_drifted(gemm_anchors, version_anchor_gemm) ||
+                           rate_drifted(fitted_host_read_bytes_per_ms, host_read_bytes_per_ms) ||
+                           rate_drifted(fitted_cpu_cold_bytes_per_ms, cpu_cold_bytes_per_ms);
+  if (!significant) return false;
+  // The fitted rates the decode layout key reads live are taken now, with the bump that re-keys every plan.
+  bool repriced = false;
+  if (fitted_host_read_bytes_per_ms > 0.0 && fitted_host_read_bytes_per_ms != host_read_bytes_per_ms) {
+    host_read_bytes_per_ms = fitted_host_read_bytes_per_ms;
+    repriced = true;
   }
-  return updated;
+  if (fitted_cpu_cold_bytes_per_ms > 0.0 && fitted_cpu_cold_bytes_per_ms != cpu_cold_bytes_per_ms) {
+    cpu_cold_bytes_per_ms = fitted_cpu_cold_bytes_per_ms;
+    repriced = true;
+  }
+  if (repriced) ++price_revision;
+  version_anchor_h2d = pcie_h2d_bytes_per_ms;
+  version_anchor_d2h = pcie_d2h_bytes_per_ms;
+  version_anchor_stage = stage_bytes_per_ms;
+  version_anchor_hbm = gpu_hbm_bytes_per_ms;
+  version_anchor_compute = gpu_compute_flops_per_ms;
+  version_anchor_gemm = gemm_anchors;
+  ++version;
+  // Plans are re-priced at the new rates: their predictions start over against measurement.
+  decode_reconciler.reset();
+  prefill_reconciler.reset();
+  return true;
 }
 
 double HardwareSpeeds::pcie_transfer_ms(uint64_t bytes, bool host_to_device, bool pinned) const {
@@ -600,17 +926,25 @@ bool SpeedFeedbackQueue::push(const ExecutionMetrics& m) {
   return true;
 }
 
-size_t SpeedFeedbackQueue::drain_into(HardwareSpeeds* speeds) {
+size_t SpeedFeedbackQueue::drain_into(HardwareSpeeds* speeds, size_t max_items, bool allow_version_bump) {
   std::deque<ExecutionMetrics> local;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    local.swap(q_);
+    if (max_items >= q_.size()) {
+      local.swap(q_);
+    } else {
+      const auto cut = q_.begin() + std::ptrdiff_t(max_items);
+      local.assign(std::make_move_iterator(q_.begin()), std::make_move_iterator(cut));
+      q_.erase(q_.begin(), cut);
+    }
   }
   size_t applied = 0;
   if (speeds) {
     for (const auto& m : local) {
-      if (speeds->ingest(m)) ++applied;
+      if (speeds->ingest(m, allow_version_bump)) ++applied;
     }
+    // A bump an earlier held drain deferred is committed at the first drain allowed to.
+    if (allow_version_bump) speeds->commit_version_if_drifted();
   }
   return applied;
 }

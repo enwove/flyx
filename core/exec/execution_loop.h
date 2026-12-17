@@ -106,7 +106,7 @@ class UnifiedExecutionLoop {
   interfaces::SessionBinding& mutable_session_binding() { return bound_model_.session; }
 
   // Stages 1-3 of the unified loop for one WorkBatch:
-  //   1. Drain pending async speed feedback + snapshot live RuntimeState
+  //   1. Drain pending async speed feedback (a decode round: bounded, version held) + snapshot live RuntimeState
   //   2. plan      = planner.plan(bound_model, state, speeds, work)
   //   3. exec_plan = allocator.prepare(bound_model, plan, state)
   // A prompt's work (work.prefill_passes) binds the real first pass of the solve's split, checked whole before
@@ -137,10 +137,21 @@ class UnifiedExecutionLoop {
   // one round in max(kMinDecodeSampleInterval, the event-overhead stride) is, counted across every request the
   // feedback queue serves (SpeedFeedbackQueue::claim_decode_sample); never a request's first round.
   static constexpr uint64_t kMinDecodeSampleInterval = 100;  // <= 1% of decode rounds
+  // The most queued samples one decode round's prepare ingests (after a sampled round's push): a bounded, in-place
+  // refinement that never bumps HardwareSpeeds::version mid-decode (prepare's stage 0).
+  static constexpr size_t kMaxDecodeDrain = 4;
   bool sample_decode_round(double round_ms);
   // Pushes the round sample_decode_round just granted (once); anything else is dropped, so a refused or
   // already-pushed claim never carries into another round.
   void push_decode_sample(const plan::ExecutionMetrics& metrics);
+
+  // Stage 0 of every prepare: queued feedback into HardwareSpeeds.  Before a wide pass: everything, committing any
+  // version bump.  On a decode round: only after this loop pushed a sampled round (<= 1% of rounds; the others pay one
+  // flag test), at most kMaxDecodeDrain samples, with the version bump held: the rates refine in place, but neither
+  // the version nor a rate the decode layout key reads live moves, so the steady home is still the cached one (no
+  // solve, no publish, its graphs kept).  The held drift commits at the next wide pass's drain; a mid-decode rebalance
+  // prices with the refined rates and replans only if it chooses to.  Returns the samples that moved a rate.
+  size_t drain_feedback(bool decode_round);
 
   uint64_t steps_planned() const { return steps_planned_; }
   uint64_t steady_fast_path_hits() const { return steady_fast_path_hits_; }
@@ -157,6 +168,7 @@ class UnifiedExecutionLoop {
   int observed_swaps_ = 0;
   uint64_t decode_round_counter_ = 0;  // this request's decode rounds (the sampling interval counts across requests)
   bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
+  bool decode_drain_due_ = false;    // a sampled round was pushed: the next decode prepare drains it (bounded)
   uint64_t steps_planned_ = 0;
   uint64_t steady_fast_path_hits_ = 0;
   uint64_t borrowed_decode_launches_ = 0;

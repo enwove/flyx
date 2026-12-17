@@ -7,6 +7,7 @@
 // predictions for subsequent plans without ever blocking the hot path or changing execution math.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -129,6 +130,129 @@ struct ExecutionMetrics {
   uint64_t stage_bytes = 0;
   double stage_ms = 0.0;
   bool stage_exclusive = false;
+
+  // In-place reads inside a prefill compute window (host_in_kernels): the bytes its kernels read from host memory over
+  // the link, set only where the producer knows them for this very pass.  With no CPU work in the window
+  // (!cpu_in_kernels), a window the reads dominate fits host_read_bytes_per_ms the way a GEMM window fits the curve.
+  bool cpu_in_kernels = false;  // CPU cold experts ran inside the compute window
+  double host_read_bytes = 0.0;
+
+  // Decode round features (decode_features): what the round read, by where it read it, from the step work model over
+  // the active decode placement.  They feed HardwareSpeeds' round regression (DecodeRoundRegression), never a rate
+  // directly: hbm_bytes from device memory (weights and K/V), host_read_bytes in place from host memory (mapped
+  // weights and host K/V), cpu_cold_bytes the cold expert weights the CPU read.  compute_ms is the round's time.
+  bool decode_features = false;
+  double hbm_bytes = 0.0;
+  double cpu_cold_bytes = 0.0;
+
+  // Prediction against measurement: the plan's price for this window (0: none stated) and the measured time it is
+  // compared with (decode: the round; prefill: the pass's wall time).  Reconciled (PredictionReconciler), never fitted.
+  double predicted_ms = 0.0;
+  double actual_ms = 0.0;
+};
+
+// Where a rate's current value came from.  A prior is a built-in default or a heuristic seed, a probe a measurement
+// taken for it (at load, or the cached one of an earlier load), an observation the online calibration's.
+enum class ParamProvenance : uint8_t { kPrior = 0, kProbe = 1, kObserved = 2 };
+
+// The calibrated rates a snapshot reports (HardwareSpeeds::snapshot), each one HardwareSpeeds field:
+//   hbm gpu_hbm_bytes_per_ms, pcie_h2d / pcie_d2h the DMA rates, host_read host_read_bytes_per_ms (a kernel's in-place
+//   read of host memory), stage stage_bytes_per_ms, cpu_cold cpu_cold_bytes_per_ms, gpu_compute
+//   gpu_compute_flops_per_ms (the GEMM curve's peak; a narrow anchor's refinement counts as its observation).
+enum class SpeedParam : uint8_t { hbm = 0, pcie_h2d, pcie_d2h, host_read, stage, cpu_cold, gpu_compute, count };
+inline constexpr size_t kSpeedParamCount = size_t(SpeedParam::count);
+
+struct ParamEstimate {
+  double value = 0.0;
+  ParamProvenance source = ParamProvenance::kPrior;
+  uint64_t samples = 0;  // online observations that moved it since its last probe (0 for a prior or a fresh probe)
+};
+
+// The calibrated rates at one moment, each with its provenance.  version increases with every stamp (a probe or an
+// observation), so two snapshots with the same version hold the same estimates.
+struct ParamSnapshot {
+  uint64_t version = 0;
+  std::array<ParamEstimate, kSpeedParamCount> params{};
+  const ParamEstimate& operator[](SpeedParam p) const { return params[size_t(p)]; }
+  const ParamEstimate& hbm() const { return (*this)[SpeedParam::hbm]; }
+  const ParamEstimate& pcie_h2d() const { return (*this)[SpeedParam::pcie_h2d]; }
+  const ParamEstimate& pcie_d2h() const { return (*this)[SpeedParam::pcie_d2h]; }
+  const ParamEstimate& host_read() const { return (*this)[SpeedParam::host_read]; }
+  const ParamEstimate& stage() const { return (*this)[SpeedParam::stage]; }
+  const ParamEstimate& cpu_cold() const { return (*this)[SpeedParam::cpu_cold]; }
+  const ParamEstimate& gpu_compute() const { return (*this)[SpeedParam::gpu_compute]; }
+};
+
+// Persistent disagreement between what plans price and what runs take.  Each reconciled step adds log(actual /
+// predicted) (clamped to +/- log 4, so one stall cannot dominate) to an exponentially weighted mean; the relative error
+// is exp(mean) - 1 (> 0: steps run slower than priced).  Drift: at least kMinSamples steps since the last reset and a
+// relative error of kDriftRelError or more either way.  Scale-free: no GPU's times are in it.
+class PredictionReconciler {
+ public:
+  static constexpr double kAlpha = 0.1;
+  static constexpr uint64_t kMinSamples = 8;
+  static constexpr double kDriftRelError = 0.25;
+
+  // False (and nothing recorded) for a pair that is not finite and positive.
+  bool observe(double predicted_ms, double actual_ms);
+  double ewma_rel_error() const;
+  uint64_t reconciled_count() const { return reconciled_; }  // every reconciled step, resets included
+  uint64_t samples_since_reset() const { return since_reset_; }
+  bool drift_detected() const;
+  // Recalibrated: predictions made from now on are priced at the new rates; the old disagreement no longer applies.
+  void reset() {
+    ewma_log_ratio_ = 0.0;
+    since_reset_ = 0;
+  }
+
+ private:
+  double ewma_log_ratio_ = 0.0;
+  uint64_t since_reset_ = 0;
+  uint64_t reconciled_ = 0;
+};
+
+// Online ridge regression of a sampled decode round's time on what it read:
+//   t_ms = a * hbm_GB + b * host_read_GB + c * cpu_cold_GB + d
+// over exponentially forgotten normal equations (kWindow samples' memory).  A small ridge pulls each coefficient to its
+// prior (1e9 / the rate it was probed or seeded at; d to 0) with kRidgeWeight samples of its feature's mean square:
+// enough to keep a one-regime system solvable, too little to bias an identified rate (what a rate learns from a round
+// is its feature's variance, not its mean square: at kMinPartialCv a round's information is 1/400 of the mean square,
+// so a ridge of a whole sample's would outweigh hundreds of rounds).  Unidentified rates are protected by the
+// identification test below, not by the ridge.  A sample far
+// from the current fit is Huber-downweighted on its relative residual.  A rate is identified only once kMinSamples
+// rounds were seen and its feature varies on its own: the standardized partial variance of its feature given the
+// others and the constant (its share of the Fisher information) is at least kMinPartialCv^2.  A feature that never
+// appeared, or stayed constant (one placement, one width), or moved only in step with another identifies nothing.
+class DecodeRoundRegression {
+ public:
+  static constexpr int kRates = 3;  // hbm, host_read, cpu_cold
+  static constexpr int kTerms = kRates + 1;
+  static constexpr double kWindow = 256.0;
+  static constexpr double kRidgeWeight = 1.0e-3;
+  static constexpr double kMinSamples = 8.0;
+  static constexpr double kMinPartialCv = 0.05;
+  static constexpr double kHuberRel = 0.5;
+
+  struct Fit {
+    std::array<double, kRates> rate_bytes_per_ms{};  // 1e9 / coefficient, where that coefficient is positive
+    std::array<bool, kRates> identified{};
+    std::array<double, kRates> partial_cv{};
+    double intercept_ms = 0.0;
+    double n_eff = 0.0;
+  };
+
+  // Adds one round (bytes by where they were read, its time) against priors (bytes/ms, each > 0) and returns the
+  // fit after it.  A sample that is not finite and non-negative, or has no time, is refused: the fit is unchanged.
+  Fit observe(const std::array<double, kRates>& bytes, double ms, const std::array<double, kRates>& prior_rates);
+  Fit fit(const std::array<double, kRates>& prior_rates) const;
+  double n_eff() const { return n_eff_; }
+  void reset() { *this = DecodeRoundRegression{}; }
+
+ private:
+  // Sums over x = (hbm_GB, host_read_GB, cpu_cold_GB, 1): sxx_ = sum w x x^T, sxy_ = sum w x t, n_eff_ = sum w.
+  std::array<std::array<double, kTerms>, kTerms> sxx_{};
+  std::array<double, kTerms> sxy_{};
+  double n_eff_ = 0.0;
 };
 
 // Measured hardware capabilities for one loaded device + host pair.
@@ -197,6 +321,49 @@ class HardwareSpeeds final {
   std::vector<ComputeAnchor> version_anchor_gemm;  // each anchor's rate at the last bump (an inserted one: the price
                                                    // its width had before it)
 
+  // Online estimates of the rates the decode layout cache key reads at their live value (host_read_bytes_per_ms,
+  // cpu_cold_bytes_per_ms): the decode round regression moves these, and the live rates take them only at a version
+  // bump (one of them >= 15% from its live rate, or any other drift), so steady decode never re-solves on calibration
+  // noise.  0: no estimate yet.
+  double fitted_host_read_bytes_per_ms = 0.0;
+  double fitted_cpu_cold_bytes_per_ms = 0.0;
+
+  // Provenance of each SpeedParam (snapshot()).  anchor: the value the last prior or probe stamp gave it, the centre
+  // online fits are pulled to and held within [kObservedFloor, kObservedCeil] of.
+  struct ParamStamp {
+    ParamProvenance source = ParamProvenance::kPrior;
+    uint64_t samples = 0;
+    double anchor = 0.0;
+  };
+  static constexpr double kObservedFloor = 0.25;
+  static constexpr double kObservedCeil = 4.0;
+  std::array<ParamStamp, kSpeedParamCount> param_stamps{};
+  uint64_t param_version = 0;  // ParamSnapshot::version: bumped by every stamp
+
+  // The live value of `p` (its HardwareSpeeds field), and the estimate a snapshot reports: the fitted value where one
+  // is waiting for a version bump (host_read, cpu_cold), else the live one.
+  double param_value(SpeedParam p) const;
+  double param_estimate(SpeedParam p) const;
+  // The centre of p's online fits: its anchor, else (never stamped) its live value.
+  double param_anchor(SpeedParam p) const;
+  // A probe measured p (its value is already in the field): kProbe, anchored there, samples restart.
+  void stamp_probe(SpeedParam p);
+  // A prior (default or heuristic seed) set p: kPrior, anchored there.
+  void stamp_prior(SpeedParam p);
+  // An online observation moved p: kObserved, one more sample.
+  void stamp_observed(SpeedParam p);
+  ParamSnapshot snapshot() const;
+
+  // Plans' prices against measured times (ExecutionMetrics::predicted_ms / actual_ms), decode rounds and prefill passes
+  // apart.  Both reset at every version bump: plans re-priced at new rates.
+  PredictionReconciler decode_reconciler;
+  PredictionReconciler prefill_reconciler;
+  bool drift_detected() const { return decode_reconciler.drift_detected() || prefill_reconciler.drift_detected(); }
+
+  // The sampled decode rounds' regression (ExecutionMetrics::decode_features).
+  DecodeRoundRegression decode_regression;
+  uint64_t decode_regression_samples = 0;
+
   bool valid() const {
     return pcie_h2d_bytes_per_ms > 0.0 && gpu_hbm_bytes_per_ms > 0.0 && gpu_compute_flops_per_ms > 0.0;
   }
@@ -250,8 +417,14 @@ class HardwareSpeeds final {
   double pcie_transfer_ms(uint64_t bytes, bool host_to_device, bool pinned) const;
 
   // Online EWMA refinement from observed execution metrics: only the rates a clean window identifies (see
-  // ExecutionMetrics), Huber-bounded steps; bumps price_revision on any change, version on >= 15% drift.
-  bool ingest(const ExecutionMetrics& m);
+  // ExecutionMetrics), Huber-bounded steps; bumps price_revision on any change, version on >= 15% drift.  With
+  // allow_version_bump false (a drain during steady decode) the drift is left for a later commit: the live rates the
+  // decode layout key reads at their value, and the version, stay as they are, so no steady decode home re-solves.
+  // A sample's prediction is reconciled either way (it moves no price).
+  bool ingest(const ExecutionMetrics& m, bool allow_version_bump = true);
+  // The version bump ingest deferred (or any drift since the last one): commits the fitted rates waiting for one and
+  // re-anchors.  True when the version moved.
+  bool commit_version_if_drifted();
 };
 
 // Bounded thread-safe queue decoupling hot execution paths from HardwareSpeeds updates.
@@ -260,7 +433,9 @@ class SpeedFeedbackQueue {
   explicit SpeedFeedbackQueue(size_t capacity = 1024) : capacity_(capacity > 0 ? capacity : 1) {}
 
   bool push(const ExecutionMetrics& m);
-  size_t drain_into(HardwareSpeeds* speeds);
+  // Ingests up to max_items queued samples, oldest first (the rest stay queued).  allow_version_bump: as
+  // HardwareSpeeds::ingest's; when true, a bump an earlier held drain deferred is committed here too.
+  size_t drain_into(HardwareSpeeds* speeds, size_t max_items = SIZE_MAX, bool allow_version_bump = true);
   size_t pending() const;
   uint64_t dropped() const { return dropped_.load(std::memory_order_relaxed); }
 
