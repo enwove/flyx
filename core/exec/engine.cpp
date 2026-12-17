@@ -1290,6 +1290,9 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
     return false;
   }
   const uint64_t session_dev_bill = plan::session_device_bill(plan.size, unified_manifest_ready_);
+  // The device lease and its in-flight count appear together to session_counts(): a refusal below drops the lease
+  // before the lock is given back.
+  std::lock_guard counts(session_counts_mu_);
   Lease device = ledger_.reserve("session", owner, session_dev_bill, err);
   if (!device) {
     *err = "not enough GPU memory for another session: " + *err;
@@ -1302,6 +1305,7 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   *host = std::move(total_host);
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
+  session_allocations_.fetch_add(1, std::memory_order_acq_rel);  // the caller's build lands it (Session)
   return true;
 }
 
@@ -1323,10 +1327,7 @@ CommittedSessionBills committed_session_bills(const flyx_seq_size& owner, const 
   return b;
 }
 
-int sessions_in_live_free(const SessionCounts& c) {
-  if (!c.admission_locked) return 0;
-  return std::max(0, c.leased - std::max(0, c.in_flight));
-}
+int sessions_in_live_free(const SessionCounts& c) { return std::max(0, c.leased - std::max(0, c.in_flight)); }
 
 PendingSessions pending_sessions(const CommittedSessionBills& bills, int committed, int counted, bool owner_taken) {
   PendingSessions p;
@@ -1401,18 +1402,10 @@ void Engine::note_paged_owner(bool live) {
 
 exec::SessionCounts Engine::session_counts() const {
   exec::SessionCounts c;
-  // Tried for a moment, never waited on: prefill_budgets runs under resource_plan_mu_, which session_mu_'s holders may
-  // take.  A holder that keeps it past the moment (a plan move on another thread) leaves the counts unlocked: nothing
-  // then counts as made.
-  std::unique_lock<std::recursive_mutex> admission(session_mu_, std::try_to_lock);
-  const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
-  while (!admission.owns_lock() && std::chrono::steady_clock::now() < until) {
-    std::this_thread::yield();
-    (void)admission.try_lock();
-  }
-  c.admission_locked = admission.owns_lock();
+  std::lock_guard counts(session_counts_mu_);
   c.committed = std::max(1, committed_sessions_.load(std::memory_order_acquire));
   c.leased = ledger_.reservations("session");
+  // In flight before owners: a build notes its owner before its count drops, so a count read as dropped has its owner.
   c.in_flight = session_allocations_.load(std::memory_order_acquire);
   c.paged_owners = paged_owners_.load(std::memory_order_acquire);
   return c;
@@ -2166,8 +2159,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
   if (opt_.prefill_chunk > 0) {
     std::string width_why;
-    if (plan::user_prefill_width_refused(api_, bm_, opt_.backend_options, opt_.prefill_chunk,
-                                         /*allow_layered=*/true, &width_why)) {
+    if (plan::user_prefill_width_refused(api_, bm_, opt_.prefill_chunk, /*allow_layered=*/true, &width_why)) {
       return fail_load(width_why);
     }
     prefill_chunk_ = std::max(actual_align, opt_.prefill_chunk / actual_align * actual_align);
@@ -2726,8 +2718,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
 
   decode_layout_published_ = false;
   active_resource_phase_ = -1;
-  active_resource_session_ = 0;
-  active_resource_kv_geometry_.reset();
   // A newly loaded engine starts at pos = 0 (one token of active KV, matching load_dec_work below); sizing initial
   // decode residency for max_ctx / 4 strands GiB of empty KV space under --ctx max and forces multi-GiB expert
   // relocation on the first short prompt.
@@ -3195,83 +3185,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   return true;
 }
 
-void Engine::note_resource_phase(int phase, uint64_t session_id) {
+void Engine::note_resource_phase(int phase) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   active_resource_phase_ = phase;
-  active_resource_session_ = session_id;
-  active_resource_kv_geometry_.reset();
-}
-
-bool Engine::ensure_decode_resource_plan(std::string* err, const Session* session) {
-  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
-  if (!unified_loop_available()) return true;  // no resource plans to publish (a backend without them)
-  if (generations() <= 1) release_unified_prefill_plans();
-  const uint64_t sid = session ? session->plan_session_id() : 0;
-  const auto kv_geom = session ? (unified_manifest_load_ ? session->kv_geometry() : nullptr)
-                               : (unified_manifest_load_ ? load_kv_geometry_.get() : nullptr);
-  const int64_t sess_cap = session ? session->capacity() : 0;
-  if (session && active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0 &&
-      active_resource_session_ == sid && active_resource_kv_geometry_ == kv_geom) {
-    return true;
-  }
-  if (!session && plan_allocator_.active_phase() == 1) {
-    active_resource_phase_ = 1;
-    return true;
-  }
-  const int64_t live_pos =
-      session ? std::max<int64_t>({int64_t(session->state_pos()), int64_t(session->tokens().size()), 1}) : 0;
-  const plan::WorkBatch dec_work = unified_session_work_batch(
-      make_unified_work_batch(/*rows=*/1, live_pos, /*is_decode_round=*/true, sid), kv_geom.get(), sess_cap);
-  const exec::LoopContext lctx = make_unified_loop_context(sid);
-  interfaces::BoundModelTree load_binding;
-  const interfaces::BoundModelTree* binding_ptr = nullptr;
-  if (unified_manifest_load_ && kv_geom) {
-    load_binding.session.session_id = sid;
-    load_binding.session.pos_begin = int(live_pos);
-    load_binding.session.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-    load_binding.session.kv_draft = uses_kv_indexer();
-    load_binding.session.speculation = (drafter_ != "none" && model_->drafters() > 0);
-    load_binding.session.expert_group_size = default_expert_group_size();
-    load_binding.session.kv_geometry = kv_geom;
-    load_binding.session.context_cap = unified_session_context_cap(kv_geom.get(), sess_cap, opt_.max_ctx);
-    binding_ptr = &load_binding;
-  }
-  plan::PlanRequest hreq;
-  hreq.bound_model = binding_ptr;
-  hreq.state = exec::snapshot_runtime_state(lctx, dec_work);
-  hreq.speeds = &hardware_speeds_;
-  hreq.expert_heat = &expert_heat_;
-  hreq.work = dec_work;
-  hreq.build_manifest = lctx.build_manifest;
-  hreq.estimate_step_work = lctx.estimate_step_work;
-  hreq.model_name = model_file().arch();
-  const plan::UnifiedPlan home = unified_planner_.solve_decode_layout(hreq, dec_work.post_ctx(), /*use_cache=*/true);
-  if (!home.ok) {
-    if (err) *err = home.error.empty() ? "unified decode home solve failed" : home.error;
-    return false;
-  }
-  exec::AllocateRequest areq;
-  areq.api = api_;
-  areq.bmodel = bm_;
-  areq.bound_model = binding_ptr;
-  areq.plan = &home;
-  areq.work = dec_work;
-  areq.include_lent_in_arena = false;
-  areq.active_classes_mask = resource_active_classes_mask_;
-  areq.vmm_cost = resource_vmm_cost_;
-  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
-    areq.held_granule_bytes = resource_vmm_cost_->granule_bytes;
-  }
-  areq.build_manifest = lctx.build_manifest;
-  const exec::PreparedExecution prep = plan_allocator_.prepare(areq);
-  if (!prep.ok) {
-    if (err) *err = prep.error.empty() ? "unified decode home prepare failed" : prep.error;
-    return false;
-  }
-  active_resource_phase_ = 1;
-  active_resource_session_ = sid;
-  active_resource_kv_geometry_ = kv_geom;
-  return true;
 }
 
 bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err) const {

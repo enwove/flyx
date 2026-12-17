@@ -3,7 +3,7 @@
 // B1 (FLYX_PAGED_KV_OWNER's dry build, the paged K/V slots' owner) and each other at Bn (FLYX_PAGED_KV_OFF's), every
 // session already made off a live figure and never taken from it again, one leased or in flight still pending, all at
 // Bn once an owner holds the slots; the reserve one bound of --vram-reserve and both floors.  Then the Engine's side:
-// the owner count the Session side notes, and the counts it reads (none made where session_mu_ is held elsewhere).
+// the owner count the Session side notes, and the counts it reads (the same where session_mu_ is held elsewhere).
 #include <cstdint>
 #include <future>
 #include <string>
@@ -39,13 +39,12 @@ exec::CommittedSessionBills bills_300_900() {
   return exec::committed_session_bills(owner, off);
 }
 
-exec::SessionCounts counts(int committed, int leased, int in_flight, int owners, bool locked = true) {
+exec::SessionCounts counts(int committed, int leased, int in_flight, int owners) {
   exec::SessionCounts c;
   c.committed = committed;
   c.leased = leased;
   c.in_flight = in_flight;
   c.paged_owners = owners;
-  c.admission_locked = locked;
   return c;
 }
 
@@ -107,10 +106,6 @@ void check_leased_not_made() {
   c = counts(2, 0, 1, 0);
   check(exec::sessions_in_live_free(c) == 0 && pending_of(c).device == 1200 * kMiB,
         "lease back, count not yet dropped: none made, both pending");
-  // Read without session_mu_: an admission or refused build may fall between the reads, so none counts as made.
-  c = counts(2, 2, 0, 1, /*locked=*/false);
-  check(exec::sessions_in_live_free(c) == 0, "unlocked read: none counted made");
-  check(pending_of(c).device == 1800 * kMiB, "unlocked read with an owner: both pending at Bn (more, never less)");
 }
 
 void check_owner_released() {
@@ -242,17 +237,18 @@ void check_engine_counts() {
   auto e = std::make_unique<Engine>();
   check(!e->committed_session_bills().known, "an unloaded engine: no bills");
   exec::SessionCounts c = e->session_counts();
-  check(c.committed == 1 && c.leased == 0 && c.in_flight == 0 && c.paged_owners == 0 && c.admission_locked,
-        "an unloaded engine: one committed, nothing leased, read under the lock");
+  check(c.committed == 1 && c.leased == 0 && c.in_flight == 0 && c.paged_owners == 0,
+        "an unloaded engine: one committed, nothing leased");
   std::string why;
   Lease first = e->ledger().reserve("session", "a", 300 * kMiB, &why);
   Lease second = e->ledger().reserve("session", "b", 900 * kMiB, &why);
   Lease weights = e->ledger().reserve("weights", "engine", 4 * kGiB, &why);
   e->note_paged_owner(true);
   c = e->session_counts();
-  check(c.leased == 2 && c.paged_owners == 1 && c.admission_locked, "two session leases (weights apart), one owner");
+  check(c.leased == 2 && c.paged_owners == 1, "two session leases (weights apart), one owner");
   check(exec::sessions_in_live_free(c) == 2, "two leases, none in flight: two made");
-  // session_mu_ held on another thread (as an admission holds it): the counts are read without it, none made.
+  // session_mu_ held on another thread (as an admission holds it while it waits for resource_plan_mu_): the counts
+  // are read without waiting for it, and the same as with it free.
   std::promise<void> held, done;
   std::thread holder([&] {
     auto admission = e->acquire_admission_lock(true);
@@ -263,10 +259,9 @@ void check_engine_counts() {
   c = e->session_counts();
   done.set_value();
   holder.join();
-  check(!c.admission_locked && c.leased == 2, "session_mu_ held elsewhere: read unlocked");
-  check(exec::sessions_in_live_free(c) == 0, "read unlocked: none counted made, both pending");
+  check(c.leased == 2 && exec::sessions_in_live_free(c) == 2, "session_mu_ held elsewhere: read at once, two made");
   c = e->session_counts();
-  check(c.admission_locked && exec::sessions_in_live_free(c) == 2, "the lock given back: two made again");
+  check(exec::sessions_in_live_free(c) == 2, "the lock given back: two made");
   second.release();
   c = e->session_counts();
   check(c.leased == 1 && exec::sessions_in_live_free(c) == 1, "one lease back: one made");

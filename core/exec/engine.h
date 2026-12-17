@@ -247,20 +247,19 @@ CommittedSessionBills committed_session_bills(const flyx_seq_size& owner, const 
 
 // The committed sessions and what holds them now.  `leased` is the device ledger's session leases (one per Session
 // from reserve_session until its leases go back: made, or between its lease and the end of its build); `in_flight` is
-// Engine::session_allocations_ (a Session counts one from just after its lease, under session_mu_, until its build
-// made the sequence, or until the lease went back where none was made).  Leases come and go only under session_mu_
-// and the count only rises there, so under it every lease read is either made or counted in flight; without it an
-// admission or a refused build can fall between the two reads, any number of them.
+// Engine::session_allocations_ (a Session counts one from its lease until its build made the sequence, or until the
+// lease went back where none was made).  Engine::reserve_session takes the lease and counts it in flight in one step
+// under Engine::session_counts_mu_, and session_counts() reads both under it, so every lease read is either made or
+// counted in flight.  What changes outside that lock only lowers what counts as made: a refused build gives its lease
+// back before its count drops, and a build that made its sequence drops its count after noting its owner.
 struct SessionCounts {
-  int committed = 1;             // N = max(1, the load's session limit)
+  int committed = 1;     // N = max(1, the load's session limit)
   int leased = 0;
   int in_flight = 0;
-  bool admission_locked = true;  // read under session_mu_
-  int paged_owners = 0;          // made sequences holding the paged K/V slots (Engine::note_paged_owner)
+  int paged_owners = 0;  // made sequences holding the paged K/V slots (Engine::note_paged_owner)
 };
 // Sessions a live figure (the device's free memory, the process's pinned usage, the RAM available) already holds:
-// leased less in flight, read under session_mu_ (none where it was not: every committed session stays pending, more
-// kept than needed, never a session leased or in flight taken as made).  A live figure read after the counts holds
+// leased less in flight (never a session leased or in flight taken as made).  A live figure read after the counts holds
 // each of them.  The one moment it counts one made that is not: a Session frees its sequence before its leases go back.
 int sessions_in_live_free(const SessionCounts& c);
 
@@ -395,34 +394,21 @@ class Engine {
   int generations() const { return generations_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
   std::string round_name(size_t i) const;
-  int current_resource_phase() const {
-    const int alloc_phase = plan_allocator_.active_phase();
-    return alloc_phase >= 0 ? alloc_phase : active_resource_phase_;
-  }
-  flyx_plan* round_plan(size_t i) const {
-    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
-    return plans_.rounds[i];
-  }
+  // The round plans the load lowered: handles only, no resource-plan side effect.  A round launches under its
+  // session's decode home, which the caller publishes first (Generation::ensure_decode_home and its launch's
+  // prepare_decode_launch, a Scheduler batch through Generation::ensure_decode_home, or publish_session_decode_home
+  // outside a request).
+  flyx_plan* round_plan(size_t i) const { return plans_.rounds[i]; }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
-  flyx_plan* lookup_plan(size_t i) const {
-    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
-    return plans_.given[i];
-  }
+  flyx_plan* lookup_plan(size_t i) const { return plans_.given[i]; }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.
   const std::vector<int>& tree_widths() const { return plans_.tree_widths; }
-  flyx_plan* tree_plan(size_t i) const {
-    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
-    return plans_.trees[i];
-  }
+  flyx_plan* tree_plan(size_t i) const { return plans_.trees[i]; }
   // Optional intra-round adaptive stopping plan per drafter (null if unavailable).
   flyx_plan* adaptive_plan(int d) const {
-    if (d >= 0 && size_t(d) < plans_.adaptive.size() && plans_.adaptive[size_t(d)]) {
-      if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
-      return plans_.adaptive[size_t(d)];
-    }
-    return nullptr;
+    return d >= 0 && size_t(d) < plans_.adaptive.size() ? plans_.adaptive[size_t(d)] : nullptr;
   }
   const std::vector<std::vector<int>>& adaptive_checkpoints() const { return plans_.adaptive_checkpoints; }
   // Whether session `s` runs adaptive plan `p` with its stopping on the device now (the backend's seq_stops_on_device):
@@ -431,9 +417,9 @@ class Engine {
   bool seq_stops_on_device(const flyx_seq* s, const flyx_plan* p) const {
     return api_ && api_->seq_stops_on_device && s && p && api_->seq_stops_on_device(s, p) != 0;
   }
-  // The same for drafter d's adaptive plan (false: it has none), without adaptive_plan()'s move to the decode plan.
+  // The same for drafter d's adaptive plan (false: it has none).
   bool drafter_stops_on_device(const flyx_seq* s, int d) const {
-    return d >= 0 && size_t(d) < plans_.adaptive.size() && seq_stops_on_device(s, plans_.adaptive[size_t(d)]);
+    return seq_stops_on_device(s, adaptive_plan(d));
   }
   flyx_bmodel* bmodel() const { return bm_; }
   flyx_plan* prefill_plan() const { return plans_.prefill; }
@@ -512,13 +498,11 @@ class Engine {
   // keeps no snapshot (its manifests keep the static sizing).  false: *err says why; nothing may be reserved or
   // published from a manifest without it.
   bool refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err);
-  // The unified decode home of `session` (null: the load's binding) at its live position, through the engine's planner
-  // and allocator; true with nothing published off the unified loop (a backend without resource plans).
-  bool ensure_decode_resource_plan(std::string* err = nullptr, const Session* session = nullptr);
   // The load solved a decode layout and published it (the paged weights path).
   bool has_paged_resource_plan() const { return decode_layout_published_; }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
-  void note_resource_phase(int phase, uint64_t session_id = 0);
+  // The phase of the resource plan just published (0 prefill, 1 decode); set at every publish through the loop.
+  void note_resource_phase(int phase);
 
   // Unified execution loop entry points (core/exec/execution_loop.h):
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
@@ -602,7 +586,8 @@ class Engine {
   // Count live sessions with paged state from successful creation through completed teardown.
   void note_paged_owner(bool live);
   int paged_owners() const { return paged_owners_.load(std::memory_order_acquire); }
-  // The committed sessions and what holds them now (session_mu_ tried, never waited on: exec::SessionCounts).
+  // The committed sessions and what holds them now (exec::SessionCounts): never waits on session_mu_, so a solve under
+  // resource_plan_mu_ (prefill_budgets) reads them while an admission holding session_mu_ waits for that lock.
   exec::SessionCounts session_counts() const;
   // Fixed session prices cached per layout and sizing epoch.
   exec::CommittedSessionBills committed_session_bills() const;
@@ -792,6 +777,9 @@ class Engine {
   // Serializes session sizing and reservation with replanning and request admission. A move can
   // reenter it to attach the replacement sequence. Pending allocations keep their width after reserving.
   mutable std::recursive_mutex session_mu_;
+  // A leaf: reserve_session's session lease and its in-flight count are taken together under it, and session_counts()
+  // reads them under it.  Nothing else is locked while it is held but the ledger's own mutex.
+  mutable std::mutex session_counts_mu_;
   std::atomic<int> session_allocations_{0};
   // The committed sessions' budget (exec::CommittedSessionBills): N from the load's session limit, the owners the
   // Session side notes, and B1/Bn cached per sizing.  session_bills_mu_ is a leaf: taken after session_mu_ (tried) and
@@ -840,8 +828,6 @@ class Engine {
   mutable std::recursive_mutex resource_plan_mu_;
   const flyx_bmodel* resource_plan_bm_ = nullptr;
   int active_resource_phase_ = -1;
-  uint64_t active_resource_session_ = 0;
-  std::shared_ptr<const interfaces::SessionKvGeometry> active_resource_kv_geometry_;
 
   // Unified 2D offload planner + exact step work + compiled PlanAllocator.
   plan::HardwareSpeeds hardware_speeds_;

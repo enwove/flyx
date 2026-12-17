@@ -240,8 +240,10 @@ class Generation {
   bool round_ready() const;
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
-  // Ensure the backend's active resource plan is in decode phase (phase 1) for this generation.
-  bool ensure_decode_resource_plan(std::string* err = nullptr);
+  // Publish this generation's decode home at its live position (UnifiedExecutionLoop::prepare_step on a 1-row decode
+  // work; a home already active publishes nothing): after the prompt, at a K/V bucket crossing or a mid-decode
+  // rebalance, and before each Scheduler batch.  True with nothing to publish off the unified loop.
+  bool ensure_decode_home(std::string* err = nullptr);
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
   // Follow with commit_round() for the selected candidate before launching.
   bool round_candidates(std::vector<RoundCandidate>* out);
@@ -394,12 +396,10 @@ class Generation {
   // else the engine's global: every unified step of this generation (prefill, continuation, decode, rebalance) asks
   // through here, so the session's layout is the one place its manifests are sized for.
   plan::WorkBatch unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const;
-  // Bind the unified loop to this session's K/V geometry and capacity from pos_begin.
-  // Every request that reaches a pass, a replayed head or a round binds before it: the backend's bound plan may be
-  // another session's, even when its geometry and capacity are identical.
-  bool unified_bindable() const;
+  // Bind the unified loop to this session's K/V geometry and capacity from pos_begin (where
+  // Engine::unified_loop_available).  Every request that reaches a pass, a replayed head or a round binds before it:
+  // the backend's bound plan may be another session's, even when its geometry and capacity are identical.
   void unified_bind_session(int pos_begin);
-  bool unified_ensure_decode_home(std::string* err);
   void unified_check_mid_decode_heat_rebalance();
   bool unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out);
   // What decides where the remaining prompt's passes end, besides the solved shape (the unified prefill's split).
@@ -423,9 +423,9 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
 // each of its rounds. The caller holds resource_plan_mu() from publication through launch.
 //
 //   publish_session_decode_home   `s`'s own decode home: bound to its geometry and capacity at its live position,
-//                                 through the engine's planner and allocator (a home already active publishes
-//                                 nothing), or the engine's decode plan where the session's requests do not run
-//                                 through the unified loop (Generation::unified_bindable).
+//                                 through the engine's planner and allocator as Generation::ensure_decode_home does
+//                                 (a home already active publishes nothing); nothing where the engine runs no unified
+//                                 loop (Engine::unified_loop_available: the rounds run under the load's plan).
 //   publish_batch_decode_home     map each member's ranges in order, retaining all earlier bindings.
 // false: nothing to launch under, *err says why.
 bool publish_session_decode_home(Session& s, std::string* err);

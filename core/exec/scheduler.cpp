@@ -959,7 +959,7 @@ bool Scheduler::launch_rounds() {
       const auto gen_at = [&](size_t i) { return batch_ready_[b.items[i].session]; };
       const exec::FusedBatchLaunch fl = exec::launch_fused_batch(
           n,
-          [&](size_t i, std::string* err) { return gen_at(i)->ensure_decode_resource_plan(err); },
+          [&](size_t i, std::string* err) { return gen_at(i)->ensure_decode_home(err); },
           [&] {
             const bool all = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
                                                static_cast<int32_t>(n)) == 0;

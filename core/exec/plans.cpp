@@ -30,8 +30,8 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
   return api->lower(bm, &pp, out);
 }
 
-bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, const std::string& /*backend_options*/,
-                                int rows, bool allow_layered, std::string* err) {
+bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, int rows, bool allow_layered,
+                                std::string* err) {
   if (rows <= 0 || !api || !bm) return false;
   flyx_backend_abilities raw{};
   if (flyx_backend_query_abilities(api, bm, &raw) != 0) return false;
@@ -50,7 +50,7 @@ bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, co
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,
            int fixed_width, bool given, bool draft_trees, Plans* out, std::string* err, bool adaptive) {
   out->oom = false;
-  if (user_prefill_width_refused(api, bm, "", prefill_chunk, /*allow_layered=*/false, err)) return false;
+  if (user_prefill_width_refused(api, bm, prefill_chunk, /*allow_layered=*/false, err)) return false;
   // Load plans start with GPU reads and pass-by-pass order. A request can lower its own prefill shape later.
   auto lower = [&](flyx_program& program, flyx_plan** plan) {
     program.cold_path = FLYX_PROGRAM_COLD_GPU_READS_RAM;

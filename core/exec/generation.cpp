@@ -244,19 +244,14 @@ bool Generation::admit(bool wait) {
     bool replay_ok = true;
     // The whole prompt is reused: no pass runs, so nothing below would publish this session's plan before the replayed
     // head, the read, the prompt-end checkpoint and the first round.  The backend's bound plan is whatever the last
-    // request published, possibly another session's. Engine::ensure_decode_resource_plan sees only that some
-    // decode plan is active.  Bind this session and settle its own decode_layout(n_) first: the allocator keys its bound
-    // state by the binding's geometry and capacity, so the same session's replay again is its fast path (no publish),
-    // and finish_prefill's own unified_ensure_decode_home then is too.
+    // request published, possibly another session's.  Bind this session and settle its own decode_layout(n_) first:
+    // the allocator keys its bound state by the binding's geometry and capacity, so the same session's replay again is
+    // its fast path (no publish), and finish_prefill's own ensure_decode_home then is too.
     // (No replay_head: the request falls back to a prefill below, whose passes bind and publish as any other.)
-    if (unified_bindable() && (req_.prefill_only || api_->replay_head)) {
+    if ((req_.prefill_only || api_->replay_head) && e_->unified_loop_available()) {
       unified_bind_session(n_);
       std::string home_err;
-      if (!unified_ensure_decode_home(&home_err))
-        return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false);
-    } else if (req_.prefill_only || api_->replay_head) {
-      std::string home_err;
-      if (!e_->ensure_decode_resource_plan(&home_err, s_))
+      if (!ensure_decode_home(&home_err))
         return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false);
     }
     if (!req_.prefill_only) {
@@ -298,7 +293,7 @@ bool Generation::admit(bool wait) {
   }
   result_.usage.prompt_tokens = n_;
   result_.usage.reused_tokens = reused;
-  if (unified_bindable()) unified_bind_session(reused);
+  if (e_->unified_loop_available()) unified_bind_session(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   for (int32_t at : req_.checkpoints) {
     // A boundary at the prompt's very end: a template that opens the reply with nothing of its own (Inkling-2's), so
@@ -793,11 +788,7 @@ bool Generation::finish_prefill() {
     // reused prompt ran no prefill (its pins are already resident with the live state).
     if (result_.usage.reused_tokens < n_) {
       std::string dec_err;
-      if (unified_active_) {
-        if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
-      } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
-        return fail(dec_err, false);
-      }
+      if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
     }
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
@@ -822,14 +813,8 @@ bool Generation::finish_prefill() {
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
     // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
     // prefill_ms (off the unified loop there is no resource plan to publish).
-    if (unified_active_) {
-      if (result_.usage.reused_tokens < n_) {
-        e_->ingest_router_hits(/*is_decode=*/false);
-      }
-      if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
-    } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
-      return fail(dec_err, false);
-    }
+    if (unified_active_ && result_.usage.reused_tokens < n_) e_->ingest_router_hits(/*is_decode=*/false);
+    if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   // The first token goes out before the checkpoint: nothing is in flight until the rounds below, so the checkpoint
@@ -952,25 +937,19 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
   int launch_rc = 0;
   {
     std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
-    std::string dec_err;
     if (unified_active_) {
-      // Unified loop stage 1-3 for decode/speculative round:
-      // Steady rounds #2..#N hit UnifiedPlanner + PlanAllocator fast-path cache in microseconds (0 moves, 0 VMM).
-      // Bucket-crossing replans are drained cleanly in Generation::round() when in_flight_ == 0.
+      // Steady rounds borrow the active decode home (UnifiedExecutionLoop::prepare_decode_launch): no solve, no copy,
+      // no publish.  Bucket-crossing replans are drained in Generation::round() when in_flight_ == 0.
       const int64_t dec_pos =
           unified_decode_bucket_pos_ > 0 ? unified_decode_bucket_pos_ : static_cast<int64_t>(s_->tokens().size());
-      // Always query decode layout with canonical decode rows=1 so speculative width changes (DSpark 1..7, lookup 3..15)
-      // hit decode_layout_cache_ + PlanAllocator already_active in microseconds with zero weight moves or Gate 4 drift.
-      const plan::WorkBatch dec_work = unified_work_batch(1, dec_pos, true);
-      const exec::PreparedExecution prep = unified_loop_.prepare_decode_launch(dec_work);
+      // Always the canonical decode rows=1, so speculative width changes (DSpark 1..7, lookup 3..15) keep the same
+      // home: zero weight moves, no Gate 4 drift.
+      const exec::PreparedExecution prep = unified_loop_.prepare_decode_launch(unified_work_batch(1, dec_pos, true));
       if (!prep.ok) {
         fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
         return false;
       }
-      e_->note_resource_phase(prep.phase, s_->plan_session_id());
-    } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
-      fail(dec_err.empty() ? "decode resource plan is not active before round launch" : dec_err, false);
-      return false;
+      e_->note_resource_phase(prep.phase);
     }
     launch_epoch_[in_flight_] = e_->generation_epoch();
     launch_rc = api_->launch(plan, s_->seq(), &params);
@@ -1009,19 +988,13 @@ bool Generation::round_ready() const {
 
 bool Generation::next_round(NextRound* out) {
   if (!round_ready()) return false;
-  (void)ensure_decode_resource_plan();
+  (void)ensure_decode_home();
   sync_device_stops();
   RoundChoice round = s_->rounds().next(s_->tokens(), in_flight_);
   prepare_round(&round, every_, false, &out->g, &out->plan);
   out->round = round;
   out->rows = round.width + 1;
   return true;
-}
-
-bool Generation::ensure_decode_resource_plan(std::string* err) {
-  std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
-  if (unified_active_) return unified_ensure_decode_home(err);
-  return e_->ensure_decode_resource_plan(err, s_);
 }
 
 bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
@@ -1065,7 +1038,7 @@ bool Generation::round(bool wait, bool* busy) {
     }
     previous_routes_ = {};
     std::string dec_err;
-    if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
+    if (!ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
   // Rounds in flight (two, FLYX_MAX_IN_FLIGHT): the device runs round k + 1 while the host handles round k.
   bool launched = false;
@@ -1231,15 +1204,30 @@ bool Generation::finish_up() {
   return false;
 }
 
-plan::WorkBatch Generation::unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const {
-  // The bound geometry is the loop's (sync_session never replaces it), so the gate is the binding's own; the
-  // capacity is the session's actual layout, read from the session (no backend ask on this path).
-  return unified_session_work_batch(e_->make_unified_work_batch(rows, pos_begin, is_decode_round, s_->plan_session_id()),
-                                    unified_loop_.bound_model().session.kv_geometry.get(), s_->capacity());
+namespace {
+
+// A step of `s`'s on `loop` (bound to `s`): the bound geometry is the loop's (sync_session never replaces it), so the
+// gate is the binding's own; the capacity is the session's actual layout, read from the session (no backend ask).
+plan::WorkBatch session_work_batch(Engine& e, const exec::UnifiedExecutionLoop& loop, const Session& s, int rows,
+                                   int64_t pos_begin, bool is_decode_round) {
+  return unified_session_work_batch(e.make_unified_work_batch(rows, pos_begin, is_decode_round, s.plan_session_id()),
+                                    loop.bound_model().session.kv_geometry.get(), s.capacity());
 }
 
-bool Generation::unified_bindable() const {
-  return e_->unified_loop_available();
+// The decode home of `work`'s position through `loop`: the one decode-home prepare, of a request
+// (Generation::ensure_decode_home) and of a caller outside one (publish_session_decode_home).  A home already active is
+// the allocator's fast path (no publish).  The caller holds resource_plan_mu().
+exec::PreparedStep prepare_decode_home(Engine& e, exec::UnifiedExecutionLoop& loop, const plan::WorkBatch& work) {
+  if (e.generations() <= 1) e.release_unified_prefill_plans();
+  exec::PreparedStep prep = loop.prepare_step(work);
+  if (prep.ok) e.note_resource_phase(prep.allocated.phase);
+  return prep;
+}
+
+}  // namespace
+
+plan::WorkBatch Generation::unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const {
+  return session_work_batch(*e_, unified_loop_, *s_, rows, pos_begin, is_decode_round);
 }
 
 interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin) {
@@ -1266,23 +1254,18 @@ bool publish_session_decode_home(Session& s, std::string* err) {
     if (err) *err = "decode home: the session has no sequence";
     return false;
   }
+  if (!e->unified_loop_available()) return true;  // no resource plans to publish: rounds run under the load's plan
   std::lock_guard<std::recursive_mutex> rlock(e->resource_plan_mu());
-  if (e->generations() <= 1) e->release_unified_prefill_plans();
-  // Generation::unified_bindable: a session whose requests run elsewhere launches under the engine's decode plan.
-  if (!e->unified_loop_available()) return true;  // no resource plans to publish
-  // Generation::unified_ensure_decode_home at the session's live position, outside any request: the same binding,
-  // work batch and engine-owned planner/allocator, so a home already active is the allocator's fast path.
+  // Generation::ensure_decode_home at the session's live position, outside any request: the same binding, work batch
+  // and engine-owned planner/allocator.
   const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});
   exec::UnifiedExecutionLoop loop;
   loop.bind(e->make_unified_loop_context(s.plan_session_id()), unified_session_binding(*e, s, int(live_pos)));
-  const plan::WorkBatch work = unified_session_work_batch(e->make_unified_work_batch(1, live_pos, true, s.plan_session_id()),
-                                                          loop.bound_model().session.kv_geometry.get(), s.capacity());
-  const exec::PreparedStep prep = loop.prepare_step(work);
+  const exec::PreparedStep prep = prepare_decode_home(*e, loop, session_work_batch(*e, loop, s, 1, live_pos, true));
   if (!prep.ok) {
     if (err) *err = prep.error.empty() ? "decode home: unified decode resource plan failed" : prep.error;
     return false;
   }
-  e->note_resource_phase(prep.allocated.phase, s.plan_session_id());
   return true;
 }
 
@@ -1318,19 +1301,17 @@ void Generation::unified_bind_session(int pos_begin) {
   pending_rebalance_transfer_ms_.reset();
 }
 
-bool Generation::unified_ensure_decode_home(std::string* err) {
-  if (!unified_active_) return true;
+bool Generation::ensure_decode_home(std::string* err) {
+  if (!unified_active_) return true;  // no resource plans to publish: rounds run under the load's plan
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
-  if (e_->generations() <= 1) e_->release_unified_prefill_plans();
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
-  const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
+  const exec::PreparedStep prep = prepare_decode_home(*e_, unified_loop_, dec_work);
   if (!prep.ok) {
     if (err) *err = prep.error;
     return false;
   }
-  e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
@@ -1464,7 +1445,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
 
   // Records the bound state's epoch and lowers the pass's prefill plan with the shape it was bound with.
   auto adopt = [&](const exec::PreparedExecution& prep) -> bool {
-    e_->note_resource_phase(prep.phase, s_->plan_session_id());
+    e_->note_resource_phase(prep.phase);
     sched.epoch = live_epoch();
     unified_prefill_pass_shape_ = prep.shape;
     std::string low_err;

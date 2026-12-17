@@ -1,21 +1,22 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// UnifiedExecutionLoop: the single execution loop for every model and every request phase.
+// UnifiedExecutionLoop: the step preparation every request phase goes through, for every model.
 //
-// Every step — whether 32K prefill, 128K chunked prefill, 64K+32K continuation prefill, 1-token decode, or
-// 1+k speculative verification — executes the exact same 4-stage pipeline:
+// A request (Generation, core/exec/generation.cpp) binds one loop to its session and drives it step by step:
 //
-//   bound_model = model.bind_session(session)
-//   while (!work.done()) {
-//     1. state     = snapshot_state(bound_model)
-//     2. plan      = planner.plan(bound_model, state, speeds, work)   // unified 2D offload, default return decode layout
-//     3. exec_plan = allocator.prepare(bound_model, plan, state)      // resident diff + walk/StreamArena cache / Graph
-//     4. result    = execute_step(exec_plan, bound_model, work)       // 3-timeline async StepExecutor / CUDA Graph
-//     5. speeds.ingest_async(result.metrics)                          // low-cadence async feedback (<=1% overhead)
-//     6. work      = advance(result)
-//   }
+//   bind(ctx, session)                          ModelTree::bind_session: the session's binding, zero copy
+//   prefill:  prepare_step(prompt work)         solve the remaining prompt once, bind its first pass
+//             prepare_prefill_pass(pass)        bind each later pass of that solve (no solve)
+//             -> backend prefill / prefill_ex   Generation executes the pass
+//   decode:   prepare_step(1-row decode work)   the decode home at the live position (after the prompt, at a K/V
+//                                               bucket crossing, after a mid-decode rebalance, and for each member
+//                                               of a Scheduler batch before launch_batch)
+//             prepare_decode_launch(work)       a round launched alone: the steady home borrowed in O(1), else bound
+//             -> backend launch / launch_batch
+//   observe:  observe_step / sample_decode_round + push_decode_sample   async speed feedback
 //
-// Generation (core/exec/generation.cpp) delegates both wide prompt passes and narrow decode/speculative rounds to
-// UnifiedExecutionLoop so CLI, bench, HTTP server, C API, and golden tests all execute one unified path.
+// Each prepare is the same pipeline: snapshot the runtime state, plan = planner.plan(bound model, state, speeds,
+// work), allocator.prepare(plan) (resident diff, cached walk/StreamArena, the backend publish only on change).
+// Outside a request, publish_session_decode_home (generation.h) runs the same decode prepare on a loop of its own.
 #pragma once
 
 #include <cstdint>
@@ -92,18 +93,6 @@ struct PreparedStep {
   double allocate_ms = 0.0;
 };
 
-struct StepExecutionResult {
-  bool ok = false;
-  bool done = false;
-  std::string error;
-  plan::ExecutionMetrics metrics;
-};
-
-// Callback executing one prepared step against the backend (prefill pass or decode/speculative round).
-using ExecutePreparedStepFn = std::function<StepExecutionResult(const PreparedStep&, const plan::WorkBatch&)>;
-// Callback advancing WorkBatch to the next step (e.g. prompt -> next chunk -> decode round -> done).
-using AdvanceWorkBatchFn = std::function<bool(const StepExecutionResult&, plan::WorkBatch*)>;
-
 class UnifiedExecutionLoop {
  public:
   UnifiedExecutionLoop() = default;
@@ -152,15 +141,6 @@ class UnifiedExecutionLoop {
   // Pushes the round sample_decode_round just granted (once); anything else is dropped, so a refused or
   // already-pushed claim never carries into another round.
   void push_decode_sample(const plan::ExecutionMetrics& metrics);
-
-  // Execute one full iteration (prepare_step -> execute -> observe_step).
-  StepExecutionResult run_step(const plan::WorkBatch& work, const ExecutePreparedStepFn& execute_fn,
-                               PreparedStep* out_prepared = nullptr);
-
-  // The canonical unified while(!done) execution loop:
-  //   while (!done) { plan -> prepare -> execute -> observe_async -> advance }
-  bool run_while_not_done(plan::WorkBatch initial_work, const ExecutePreparedStepFn& execute_fn,
-                          const AdvanceWorkBatchFn& advance_fn, std::string* err = nullptr);
 
   uint64_t steps_planned() const { return steps_planned_; }
   uint64_t steady_fast_path_hits() const { return steady_fast_path_hits_; }

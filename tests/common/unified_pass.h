@@ -31,7 +31,7 @@ inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n
     if (!ok) throw std::runtime_error(pass + ": " + what);
   };
   require(engine.unified_loop_available(),
-          "the session's prompt passes run through the unified loop (Generation::unified_bindable)");
+          "the session's prompt passes run through the unified loop (Engine::unified_loop_available)");
   exec::UnifiedExecutionLoop loop;
   loop.bind(engine.make_unified_loop_context(s.plan_session_id(), int64_t(at) + n),
             unified_session_binding(engine, s, at));

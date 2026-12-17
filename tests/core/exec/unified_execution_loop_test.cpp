@@ -315,7 +315,8 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   UnifiedExecutionLoop loop;
   loop.bind(lctx, sb);
 
-  // Run one unified while(!done) loop: 1 wide prefill pass (4096 rows) followed by 10 decode rounds!
+  // One request through the loop as Generation drives it: 1 wide prefill pass (4096 rows), then 10 decode rounds,
+  // each step prepared, executed (here: its metrics made up) and observed.
   WorkBatch init;
   init.rows = 4096;
   init.pos_begin = 0;
@@ -332,56 +333,52 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   CHECK(mock_bm.set_plan_calls == 0);
   planner.clear_cache();  // require an independent solve when comparing the real step
   int set_plans_after_first_decode = 0;
-  std::string err;
 
-  const bool ok = loop.run_while_not_done(
-      init,
-      [&](const PreparedStep& prep, const WorkBatch& w) -> StepExecutionResult {
-        StepExecutionResult res;
-        res.ok = prep.ok;
-        if (!w.is_decode_round) {
-          ++prefill_steps;
-          CHECK(prep.plan.layout_hash == dry.plan.layout_hash);
-          CHECK(prep.plan.walk_plan.keep == dry.plan.walk_plan.keep);
-          CHECK(prep.plan.total_cost_ms == dry.plan.total_cost_ms);
-          CHECK(prep.plan.phase == 0);
-          CHECK(prep.plan.exec_ms > 0.0);
-          CHECK(prep.plan.move_to_decode_ms >= 0.0);
-          res.metrics.rows = w.rows;
-          res.metrics.is_decode_round = false;
-          res.metrics.total_flops = 1e12;
-          res.metrics.total_weight_bytes = 1e9;
-          res.metrics.compute_ms = 25.0;
-          res.metrics.h2d_bytes = 512ull << 20;
-          res.metrics.h2d_ms = 22.0;
-        } else {
-          ++decode_steps;
-          CHECK(prep.plan.phase == 1);
-          if (decode_steps == 1) {
-            set_plans_after_first_decode = mock_bm.set_plan_calls;
-          } else {
-            // Steady decode rounds 2..10 MUST hit fast path: 0 new set_resource_plan calls, 0 moves!
-            CHECK(prep.allocated.already_active);
-            CHECK(mock_bm.set_plan_calls == set_plans_after_first_decode);
-          }
-          res.metrics.rows = 1;
-          res.metrics.is_decode_round = true;
-          res.metrics.total_weight_bytes = 256ull << 20;
-          res.metrics.compute_ms = 5.0;
-        }
-        res.done = (decode_steps >= 10);
-        return res;
-      },
-      [&](const StepExecutionResult& res, WorkBatch* w) -> bool {
-        if (res.done) return false;
-        w->pos_begin += w->rows;
-        w->rows = 1;
-        w->is_decode_round = true;
-        return true;
-      },
-      &err);
+  bool ok = true;
+  for (WorkBatch w = init; ok && decode_steps < 10;) {
+    const PreparedStep prep = loop.prepare_step(w);
+    if (!prep.ok) {
+      std::fprintf(stderr, "prepare_step error: %s\n", prep.error.c_str());
+      ok = false;
+      break;
+    }
+    ExecutionMetrics m;
+    if (!w.is_decode_round) {
+      ++prefill_steps;
+      CHECK(prep.plan.layout_hash == dry.plan.layout_hash);
+      CHECK(prep.plan.walk_plan.keep == dry.plan.walk_plan.keep);
+      CHECK(prep.plan.total_cost_ms == dry.plan.total_cost_ms);
+      CHECK(prep.plan.phase == 0);
+      CHECK(prep.plan.exec_ms > 0.0);
+      CHECK(prep.plan.move_to_decode_ms >= 0.0);
+      m.rows = w.rows;
+      m.is_decode_round = false;
+      m.total_flops = 1e12;
+      m.total_weight_bytes = 1e9;
+      m.compute_ms = 25.0;
+      m.h2d_bytes = 512ull << 20;
+      m.h2d_ms = 22.0;
+    } else {
+      ++decode_steps;
+      CHECK(prep.plan.phase == 1);
+      if (decode_steps == 1) {
+        set_plans_after_first_decode = mock_bm.set_plan_calls;
+      } else {
+        // Steady decode rounds 2..10 MUST hit fast path: 0 new set_resource_plan calls, 0 moves!
+        CHECK(prep.allocated.already_active);
+        CHECK(mock_bm.set_plan_calls == set_plans_after_first_decode);
+      }
+      m.rows = 1;
+      m.is_decode_round = true;
+      m.total_weight_bytes = 256ull << 20;
+      m.compute_ms = 5.0;
+    }
+    loop.observe_step(m);
+    w.pos_begin += w.rows;
+    w.rows = 1;
+    w.is_decode_round = true;
+  }
 
-  if (!ok) std::fprintf(stderr, "run_while_not_done error: %s\n", err.c_str());
   CHECK(ok);
   CHECK(prefill_steps == 1);
   CHECK(decode_steps == 10);

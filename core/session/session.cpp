@@ -87,11 +87,10 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     return refused(std::move(why));
   }
   const auto hk_before = e_->begin_host_keep_measure(plan);
-  struct PendingAllocation {
+  struct PendingAllocation {  // reserve_session counted the lease in flight: the build lands it, made or refused
     std::atomic<int>& count;
-    explicit PendingAllocation(std::atomic<int>& n) : count(n) { ++count; }
     ~PendingAllocation() { --count; }
-  } pending(e_->session_allocations_);
+  } pending{e_->session_allocations_};
   admission_lock.unlock();
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     release_leases(plan.size);
@@ -213,8 +212,8 @@ Session::Admitted Session::admit(AdmissionPorts& ports, std::unique_lock<std::re
 
 // AdmissionPorts over the session's engine and backend: the quote ABI 113's (seq_kv_geometry, under the admission
 // lock as Engine::session_plan's seq_size), the leases the session's own (Engine::reserve_session), the build seq_new_in.
-// A lease is counted in flight (Engine::session_allocations_, exec::SessionCounts) from just after it is taken, under
-// the lock, until its build made the sequence, or until the lease went back where none was made (as the old path's:
+// A lease is counted in flight (Engine::session_allocations_, exec::SessionCounts) from the moment reserve_session
+// takes it until its build made the sequence, or until the lease went back where none was made (as the old path's:
 // never a lease counted made that no build made).
 struct Session::EngineAdmission final : AdmissionPorts {
   Session& s;
@@ -254,10 +253,9 @@ struct Session::EngineAdmission final : AdmissionPorts {
     return true;
   }
   bool reserve(const plan::SessionPlan& bill, std::string* err) override {
+    // In flight from the lease on (reserve_session counts it), as the old path's: a replan meanwhile keeps the pass
+    // width the bill was quoted at, and a budget reading the counts sees the lease pending.
     if (!e.reserve_session(bill, &s.lease_, &s.host_lease_, &s.pageable_lease_, err)) return false;
-    // In flight under the admission lock, as the old path's: a replan meanwhile keeps the pass width the bill was
-    // quoted at, and a budget reading the counts sees the lease pending.
-    ++e.session_allocations_;
     in_flight = true;
     host_keep_before = e.begin_host_keep_measure(bill);
     return true;

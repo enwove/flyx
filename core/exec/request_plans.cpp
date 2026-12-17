@@ -87,7 +87,7 @@ bool Engine::apply_per_request_prefill_chunk(int rows, std::string* err) {
     if (err) *err = "prefill_chunk_override must be in 1..INT_MAX";
     return false;
   }
-  if (plan::user_prefill_width_refused(api_, bm_, opt_.backend_options, rows, /*allow_layered=*/true, err))
+  if (plan::user_prefill_width_refused(api_, bm_, rows, /*allow_layered=*/true, err))
     return false;
   std::string why;
   if (!set_pass_rows(rows, &why)) {

@@ -155,8 +155,8 @@ int main() {
     };
     flyx_bmodel bm{};
     Built b;
-    check(!plan::user_prefill_width_refused(&limited, &bm, "", 128, /*allow_layered=*/true, &b.err) &&
-              plan::user_prefill_width_refused(&limited, &bm, "", 129, /*allow_layered=*/true, &b.err),
+    check(!plan::user_prefill_width_refused(&limited, &bm, 128, /*allow_layered=*/true, &b.err) &&
+              plan::user_prefill_width_refused(&limited, &bm, 129, /*allow_layered=*/true, &b.err),
           "automatic order can use the reported layer-major limit");
     b.err.clear();
     b.ok = plan::build(&limited, &bm, chain, 64, -1, true, false, &b.plans, &b.err);
