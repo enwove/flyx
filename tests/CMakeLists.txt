@@ -456,6 +456,9 @@ flyx_add_unit_test(speed_copies_test core/exec/speed_copies_test.cpp flyx-test-h
 add_dependencies(speed_copies_test flyx-cpu_ref)
 flyx_add_unit_test(plans_test core/plan/plans_test.cpp)
 flyx_add_unit_test(scheduler_test core/exec/scheduler_test.cpp flyx-test-host-kv)
+# The backend ABI calls of tiny scenarios, recorded through libflyx-test-host-kv (tests/common/abi_recorder.h).
+flyx_add_unit_test(abi_trace_test core/exec/abi_trace_test.cpp flyx-test-host-kv)
+add_dependencies(abi_trace_test flyx-cpu_ref)
 # A model switch in flyx serve's host: the server's model host and model sources over the tiny model.
 flyx_add_unit_test(model_host_test apps/flyx-server/model_host_test.cpp flyx-test-host-kv flyx_app_support)
 add_dependencies(model_host_test flyx-cpu_ref)
@@ -841,6 +844,10 @@ add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.fly
 # of it on its own thread while the backend's close is held up there, and the backend holds one model at a time.
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
 add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
+# The calls the core makes of a backend in plain, MTP, DFlash2 and DSpark decoding, two sessions in turns, rollback
+# into checkpoints and edited prompts: the lifecycle each must go through, the same in two runs.  With --dump DIR /
+# --compare DIR, the evidence that a refactor of the core asks a backend for the same calls.
+add_test(NAME abi_trace COMMAND abi_trace_test ${ASSETS})
 flyx_register_test(elastic_load elastic_load_test ${ASSETS}/tiny.flyx)
 # Unified request splits, placement and token parity on the tiny Inkling-2 MoE model.
 add_test(NAME request_plans
@@ -909,7 +916,7 @@ set_tests_properties(tokenizer tokenizer_minicpm5 chat chat_qwen35 reply_grammar
                      scheduler_interrupted_prewarm scheduler_session_budget scheduler_mixed_capacity
                      scheduler_reassigned_prewarm scheduler_repeated_prewarm scheduler_marked_system scheduler_session_keys
                      scheduler_device_failure scheduler_seq_refused
-                     session_host_budget generation_edges elastic_load speed_copies capi
+                     session_host_budget generation_edges abi_trace elastic_load speed_copies capi
                      model_host
                      llama_models PROPERTIES FIXTURES_REQUIRED assets)
 # chat's document tokens read Gemma 4's tokenizer (gemma4_tok.gguf).
