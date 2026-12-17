@@ -712,6 +712,7 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
     const int total = causal ? P->position + pos_add + at + 1 : P->position + pos_add + extra;
     used = total >= from ? attn_split_used(total, splits) : short_per_head ? cores : attn_split_used(total, cores);
   }
+  pdl_wait();
   float L = 0.f, A = 0.f;
   if (used > 16 && used <= kFastSplits && blockDim.x >= 32) {
     // Load every split's (m, l) in parallel across the block, then compute M and exp factors once in warp 0.
@@ -1152,9 +1153,9 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
   const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd, q8);
   const int used_from = from == INT_MAX ? -1 : from;
   auto combine = [&](auto tree_tag, auto sinks_tag) {
-    k_attention_combine<decltype(tree_tag)::value, decltype(sinks_tag)::value><<<dim3(nh, rows), hd, 0, st>>>(
-        partial, nh, hd, splits, gate, ld_gate, o, ld_out, P, causal, extra, pos_add, used_from, tree, sinks,
-        int(short_per_head));
+    launch_dependent(k_attention_combine<decltype(tree_tag)::value, decltype(sinks_tag)::value>, dim3(nh, rows),
+                     dim3(hd), L, partial, nh, hd, splits, gate, ld_gate, o, ld_out, P, causal, extra, pos_add,
+                     used_from, tree, sinks, int(short_per_head));
   };
   if (tree && sinks) combine(std::true_type{}, std::true_type{});
   else if (tree) combine(std::true_type{}, std::false_type{});

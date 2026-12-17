@@ -2410,7 +2410,7 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
 // order, then their tree; where N <= 128 an output 8 warps, each every 8th run of K, their trees summed in order.  A
 // row has the same bits whatever rows run with it.
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                cudaStream_t st);
+                cudaStream_t st, const Launch* L = nullptr);
 // A prefill pass's float32 linear of any N (the routers of up to 128 experts moe_route_pass takes, and theirs with
 // fusion=0): ops::linear on W as linear_f32 reads it, a row's bits the same in a pass of any length (numerics.md K), not
 // linear_f32's.

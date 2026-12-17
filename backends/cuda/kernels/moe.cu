@@ -723,7 +723,7 @@ __device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, 
 
 template <bool Filter>
 __global__ void __launch_bounds__(kGroupThreads)
-    k_moe_group_tasks(const int* __restrict__ eidx, int M, int E, int bm, int first, int* __restrict__ pairs,
+    k_moe_group_tasks(const int* eidx, int M, int E, int bm, int first, int* __restrict__ pairs,
                       MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
   pdl_trigger();
   extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
@@ -732,6 +732,7 @@ __global__ void __launch_bounds__(kGroupThreads)
   const int tid = threadIdx.x;
   for (int e = tid; e < E; e += kGroupThreads) cnt[e] = 0;
   __syncthreads();
+  pdl_wait();
   for (int i = tid; i < M; i += kGroupThreads) {
     int e = eidx[i] - (Filter ? first : 0);
     if (!Filter || unsigned(e) < unsigned(E)) atomicAdd(&cnt[e], 1);
@@ -872,7 +873,7 @@ __global__ void __launch_bounds__(kGroupWideThreads)
 }
 
 void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cudaStream_t st, int first,
-                 bool wide = false) {
+                 bool wide = false, const Launch* L = nullptr) {
   const size_t bytes = size_t(2) * E * sizeof(int);
   if (wide && M > kGroupThreads * 4) {  // a prompt pass's pairs; a round's few keep the 256 threads
     if (first < 0)
@@ -881,6 +882,15 @@ void group_tasks(const int* eidx, int M, int E, int bm, const MoeScratch* sc, cu
     else
       k_moe_group_tasks_wide<true><<<1, kGroupWideThreads, bytes, st>>>(eidx, M, E, bm, first, sc->pairs, sc->tasks,
                                                                         sc->n_tasks);
+    return;
+  }
+  if (L) {
+    if (first < 0)
+      launch_dependent_smem(k_moe_group_tasks<false>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm, 0,
+                            sc->pairs, sc->tasks, sc->n_tasks);
+    else
+      launch_dependent_smem(k_moe_group_tasks<true>, dim3(1), dim3(kGroupThreads), bytes, *L, eidx, M, E, bm, first,
+                            sc->pairs, sc->tasks, sc->n_tasks);
     return;
   }
   if (first < 0)
@@ -3886,7 +3896,7 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
   if (rows > 1) {
     const int bm = 4;
     mt = max_work_tiles(M, W.n_experts, bm);
-    group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide);
+    group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L);
     grouped = bm;
   }
   ops->gu(x, ldx, W, eidx, rows, top_k, I, K, mact, fuse_act, act_bf16 ? nullptr : out, ld_out, sc, mt, 0, dp4a, L,
@@ -3946,7 +3956,7 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
   if (rows > 1) {
     const int bm = 4;
     mt = max_work_tiles(M, W.n_experts, bm);
-    group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide);
+    group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L);
     grouped = bm;
   }
   ops->gu_q8out(x, ldx, W, eidx, rows, top_k, I, K, mact, q8_out, sc, mt, L,
@@ -3978,7 +3988,7 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
     const int bm = 4;
     mt = max_work_tiles(M, W.n_experts, bm);
     if (!tiles_serve(grouped, bm, rows))
-      group_tasks(eidx, M, W.n_experts, bm, sc, L.st, dispatch.range.first, opts(L).moe_group_wide);
+      group_tasks(eidx, M, W.n_experts, bm, sc, L.st, dispatch.range.first, opts(L).moe_group_wide, &L);
   }
   const bool wrote_buf =
       ops->down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, mt, 0, dp4a, L,

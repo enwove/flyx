@@ -933,6 +933,7 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
 template <int NR, int S, typename Weight>
 __device__ __forceinline__ void linear_f32_accum(const float* x, int ldx, const Weight* __restrict__ W, int n, int K,
                                                  int r0, int rows, int lane, int part, float (&acc)[NR]) {
+  pdl_wait();
   const Weight* w = W + size_t(n) * K;
   const float* xr[NR];
 #pragma unroll
@@ -4683,29 +4684,35 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
 }
 
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                cudaStream_t st) {
+                cudaStream_t st, const Launch* L) {
   if (rows <= 0 || N <= 0) return;
-  const int nr = loop_rows(rows), acc = accumulate ? 1 : 0;
+  const int acc = accumulate ? 1 : 0;
   // Few outputs (a router's): a block's 8 warps on one (k_linear_f32_split), else a few blocks would read all of W one
   // warp at a time (gpt-oss's router, 32 x 2880: 32 blocks, where a warp an output makes 4).  N alone decides, so a
-  // row's bits are the same in every row count.
+  // row's bits are the same in every row count.  For N > 128 and 5..8 rows, NR = 8 reads W once instead of twice.
   const bool split = N <= 128;
+  const int nr = loop_rows(rows);
   const int warps = (!split && N <= 512) ? 2 : (kLoopLinearBlock / 32);
   const int threads = split ? kLoopLinearBlock : (warps * 32);
   const dim3 grid(split ? N : ceil_div(N, warps), ceil_div(rows, nr));
+  auto run = [&](auto kernel, const auto* w) {
+    if (L) launch_dependent(kernel, grid, dim3(threads), *L, x, ldx, w, N, K, y, ldy, rows, acc);
+    else kernel<<<grid, threads, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc);
+  };
   auto launch = [&](const auto* w) {
+    using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
     if (split) {
       switch (nr) {
-        case 1: k_linear_f32_split<1><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-        case 2: k_linear_f32_split<2><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-        default: k_linear_f32_split<4><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+        case 1: run(k_linear_f32_split<1, Weight>, w); break;
+        case 2: run(k_linear_f32_split<2, Weight>, w); break;
+        default: run(k_linear_f32_split<4, Weight>, w); break;
       }
       return;
     }
     switch (nr) {
-      case 1: k_linear_f32<1><<<grid, threads, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-      case 2: k_linear_f32<2><<<grid, threads, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-      default: k_linear_f32<4><<<grid, threads, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+      case 1: run(k_linear_f32<1, Weight>, w); break;
+      case 2: run(k_linear_f32<2, Weight>, w); break;
+      default: run(k_linear_f32<4, Weight>, w); break;
     }
   };
   if (W.b16) launch(W.b16);
