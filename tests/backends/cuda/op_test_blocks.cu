@@ -143,8 +143,8 @@ void q8_0_bias_case(int N, int K, int R) {
 
 // gemm_q8_0_tma (option q8_tma, sm_120a's TMA-fed tiles) against k_gemm_blocks_q8 at the same runs of K, bit for bit
 // (memcmp: a zero's sign too) and the whole of y, into it and onto it (y random: ((y + run 0) + run 1) + ...), on
-// each tile (64 x 64; 128 x 128, its one run's stages of 128 values and its runs' of 64 with the totals in shared
-// memory) and the wave estimate's: rows and columns past whole tiles, from 1 row, K of one window to 32 in 1, 2, 3, 4
+// each tile (64 x 64, 128 x 128 for one run or 128 x 64 for multiple runs) and the wave estimate's, from a
+// single row or a single valid column of a pair to partial final tiles, K of one window to 32 in 1, 2, 3, 4
 // and 8 runs (Qwen4's shared expert's, out projection's and HC block's stacked down | inject shapes at their runs
 // among them), y's rows ldy N apart, N + 1 (8-byte stores then a column at a time on every other row), and N from a y
 // off 4 bytes (a column at a time where N is even).  K of half a window, more runs than windows or a tile of 32:
@@ -176,7 +176,7 @@ void q8_0_tma_cases() {
   bool refused_checked = false;
   for (const Shape sh : {Shape{65, 65, 256}, Shape{1, 129, 512}, Shape{129, 130, 512}, Shape{130, 129, 2048},
                          Shape{200, 1030, 768}, Shape{8200, 1030, 2048}, Shape{777, 1024, 2048},
-                         Shape{300, 2048, 512}, Shape{333, 2048, 4096}, Shape{1000, 260, 8192}}) {
+                         Shape{300, 2048, 512}, Shape{333, 2048, 4096}, Shape{1000, 260, 8192}, Shape{17, 1, 1280}}) {
     const size_t sbytes = scratch_bytes(sh.M, sh.K, false);
     unsigned char* smem = dev<unsigned char>(sbytes);
     Scratch sc = scratch_in(smem, sbytes, sh.M, sh.K, false);

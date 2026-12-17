@@ -15,7 +15,7 @@
 // sums into them (from y's values when the GEMM adds onto y, read once before the K loop) and y is written once, after
 // the last run, with the same float32 additions in the same order as folding each run onto y in place.  CTAs walk the
 // tiles in groups of kGroupM row tiles (column tiles inside a group, row tiles fastest) so a wave shares A's and W's
-// tiles in L2.  Two tiles, both 2 stages:
+// tiles in L2.  Three tile shapes:
 //   - 128 x 128 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=4, 2 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
 //     73 KiB SMEM): long one-run passes, twice the A and W reuse a byte of the 64 x 64 tile.
 //   - 128 x 64 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=2, 3 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
@@ -179,10 +179,6 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
   constexpr int MI = BT / (16 * WM), NI = BN / (8 * WN);
   constexpr int kWarps = WM * WN, kProducers = BT + BN, kThreads = 32 * kWarps;
   constexpr int kTot = MI * NI * 4;
-  // Block u + 1's fragments load while block u's MMAs run where the registers hold both (the 64 x 64 tile's 16 x 32
-  // and the 128 x 64 tile's 32 x 16 warp tiles); the 32 x 32 warp tile of the 128 x 128 tile loads a block's just
-  // before its MMAs (as gemm_q8_0_pass does), its 16 warps a SM hiding the latency.
-  constexpr int kFragBufs = MI * NI > 4 ? 1 : 2;
   static_assert(BT == 16 * MI * WM && BN == 8 * NI * WN && (NI % 2) == 0 && (BT % 64) == 0 && (BN % 64) == 0 &&
                 STAGES >= 2 && kProducers <= kThreads && (BT % 32) == 0 && (BN % 32) == 0);
   using Smem = USmem<BT, BN, STAGES>;
@@ -360,7 +356,8 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     const int s = kt % STAGES;
     mb_wait(&sm.full[s], (kt / STAGES) & 1);
     const unsigned a_s = a_ld + unsigned(s * BT * kBK), b_s = b_ld + unsigned(s * BN * kBK);
-    uint32_t af[kFragBufs][MI][4], bf[kFragBufs][NI][2];
+    // Read the next block's fragments while the current block feeds the tensor cores.
+    uint32_t af[2][MI][4], bf[2][NI][2];
     auto load = [&](int u, int buf) {  // block u's fragments
       const unsigned a_col = unsigned(((2 * u + ha) ^ x7) << 4), b_col = unsigned(((2 * u + hb) ^ x7) << 4);
 #pragma unroll
@@ -385,27 +382,23 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
-          for (int e = 0; e < 4; ++e)
-            acc[mi][ni][e] =
-                fmaf(__int2float_rn(c[ni][e]), da[2 * mi + (e >> 1)] * dw[2 * ni + (e & 1)], acc[mi][ni][e]);
+          for (int h = 0; h < 2; ++h) {
+            // Adjacent columns share the row scale. Each lane keeps its own FP32 rounding and K order.
+            const float a = da[2 * mi + h];
+            const float2 scale = __fmul2_rn(make_float2(a, a), make_float2(dw[2 * ni], dw[2 * ni + 1]));
+            const float2 d = make_float2(__int2float_rn(c[ni][2 * h]), __int2float_rn(c[ni][2 * h + 1]));
+            float* v = acc[mi][ni] + 2 * h;
+            const float2 r = __ffma2_rn(d, scale, make_float2(v[0], v[1]));
+            v[0] = r.x, v[1] = r.y;
+          }
       }
     };
-    if constexpr (kFragBufs == 1) {
-      // Rolled: ptxas would otherwise hoist block u + 1's loads into block u and spill.
-#pragma unroll 1
-      for (int u = 0; u < 4; ++u) {
-        load(u, 0);
-        if (u == 3 && issue_next) store_scales(kt + STAGES - 1);
-        mma_block(u, 0);
-      }
-    } else {
-      load(0, 0);
+    load(0, 0);
 #pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        if (u + 1 < 4) load(u + 1, (u & 1) ^ 1);
-        if (u == 3 && issue_next) store_scales(kt + STAGES - 1);
-        mma_block(u, u & 1);
-      }
+    for (int u = 0; u < 4; ++u) {
+      if (u + 1 < 4) load(u + 1, (u & 1) ^ 1);
+      if (u == 3 && issue_next) store_scales(kt + STAGES - 1);
+      mma_block(u, u & 1);
     }
     // The stage's generic-proxy reads are ordered before the next TMA (async-proxy) writes into it.
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
