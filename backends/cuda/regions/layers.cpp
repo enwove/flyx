@@ -981,17 +981,24 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
     const bf16 *b16 = p16 + C + vd, *a16 = b16 + gd.nv;
     const bool wide = fused_mixer && R > FLYX_MAX_ROWS;
-    // O in bf16 too where the out projection takes 8-bit inputs (gdn_chunk_in16_out16, gdn_gated_norm_split_o16: O
-    // rounded once to bf16, the gated norm's arithmetic on it unchanged; a prefill pass of more than 16 rows only).
+    // O in bf16 too where the out projection takes 8-bit inputs (gdn_gated_norm_split_o16: O rounded once to bf16,
+    // the gated norm's arithmetic on it unchanged; a prefill pass of more than 16 rows only), and with it v in bf16
+    // between the convolution and the recurrence (gdn_conv_prep_all16, gdn_chunk_all16: v rounded once to bf16, the
+    // state a warp's own in the scan).
+    const bool o16_out = !ps.round && g.w_out.q8_inputs() && gdn_gated_norm_o16_takes(gd);
     bool o16 = false;
     if (wide && gdn_chunk_fits(sb.S, sb.s_stride, bf, rv.b.gdn_o, R) &&
-        gdn_conv_prep_out16(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur,
-                            bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row)) {
-      o16 = !ps.round && g.w_out.q8_inputs() && gdn_gated_norm_o16_takes(gd);
+        (o16_out ? gdn_conv_prep_all16(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride,
+                                       kSlotCur, kSlotCur, bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel,
+                                       snap_row)
+                 : gdn_conv_prep_out16(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride,
+                                       kSlotCur, kSlotCur, bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel,
+                                       snap_row))) {
+      o16 = o16_out;
       if (o16) {
-        if (!gdn_chunk_in16_out16(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position,
-                                  reinterpret_cast<bf16*>(rv.b.gdn_o), R, st, snap_sel, snap_row))
-          throw std::logic_error("cuda: the chunked recurrence refused bf16 q, k and O of a pass it takes");
+        if (!gdn_chunk_all16(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, reinterpret_cast<bf16*>(rv.b.gdn_o),
+                             R, st, snap_sel, snap_row))
+          throw std::logic_error("cuda: the chunked recurrence refused bf16 q, k, v and O of a pass it takes");
       } else if (!gdn_chunk_in16(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel,
                                  snap_row)) {
         throw std::logic_error("cuda: the chunked recurrence refused bf16 q and k of a pass it takes");
