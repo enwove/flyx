@@ -489,8 +489,6 @@ bool generic_impl(const RegionImpl* r) { return r == &kGeneric; }
 
 bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p) {
   if (!m || !p) return false;
-  for (const Block& b : m->blocks)
-    if (std::holds_alternative<MtpBlock>(b) || std::holds_alternative<KvSharedMtpBlock>(b)) return false;
   auto row_kernel_shape = [](int streams, int hidden) {
     return streams >= 1 && streams <= kHcRowMaxStreams && hidden > 0 && hidden % 32 == 0 && hidden <= kHcRowMaxHidden;
   };
@@ -498,7 +496,9 @@ bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p) {
   for (size_t i = 0; i < p->nodes.size(); ++i) {
     const flyx_node& nd = p->nodes[i];
     const Block* blk = p->block[i];
-    if (nd.kind != FLYX_NODE_RUN || !blk) continue;
+    if (!blk) continue;
+    if (std::holds_alternative<MtpBlock>(*blk) || std::holds_alternative<KvSharedMtpBlock>(*blk)) return false;
+    if (nd.kind != FLYX_NODE_RUN) continue;
     if (const auto* hc = std::get_if<HcBlock>(blk)) {
       if (p->impl[i] == &kGeneric || !row_kernel_shape(hc->streams, hc->hidden)) return false;
       any_hc = true;
@@ -1281,7 +1281,8 @@ void forward_layer_major(const Pass& ps) {
   };
   auto before_node = [&](Pass& cur, size_t i) {
     if (!node_takes_post_conv(ps.p, i)) flush_pending_post_conv(cur, true);
-    if (!node_takes_hc_scatter(ps.p, i)) flush_pending_hc_scatter(cur);
+    if (!node_takes_hc_scatter(ps.p, i) && !(cur.res->pending_moe.active && node_is_hc_scatter(ps.p, i)))
+      flush_pending_hc_scatter(cur);
     if (!node_takes_staged_x(ps.p, i)) {
       cur.res->x_staged = false;
       cur.res->x_staged_moe_q8 = false;
@@ -1293,6 +1294,7 @@ void forward_layer_major(const Pass& ps) {
     cur.next_moe = nullptr;
     cur.next_attn = nullptr;
     cur.next_fused_attn = nullptr;
+    cur.res->next_in_step = false;
     const LayerMajorLookahead la = layer_major_lookahead(
         i, nodes, steps.plan.span_of, allow_same_span, row_scope.rows_active(), node_is_hc_scatter(ps.p, i),
         [&](size_t k) { return node_runs_for_sub(k, j); },
@@ -1305,6 +1307,7 @@ void forward_layer_major(const Pass& ps) {
       const bool next_streamed = paged::has_paged_weights(m) && !paged::is_paged_block_dense_resident(m, next_nd.block);
       cur.next_block = next_blk;
       cur.next_fused = ps.p->impl[la.next_node] != &kGeneric;
+      cur.res->next_in_step = !row_scope.rows_active();
       cur.next_moe = (!next_streamed && std::holds_alternative<MoeBlock>(*next_blk))
                          ? &std::get<MoeBlock>(*next_blk)
                          : nullptr;
@@ -1383,6 +1386,7 @@ void forward_layer_major(const Pass& ps) {
         if (i == pull_after) paged_pass.issue_next_pull();
       }
       flush_pending_post_conv(cur, false);
+      flush_pending_moe_sum(cur);
       if (row_scope.rows_active()) flush_pending_hc_scatter(cur);
       cur.res->x_staged = false;
       cur.res->x_staged_moe_q8 = false;

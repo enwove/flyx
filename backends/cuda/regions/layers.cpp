@@ -2500,7 +2500,7 @@ bool wide16(const Pass& ps) { return ps.res && ps.res->hc_wide16; }
 // read the streams only through the bf16 launchers (plan_takes_hc_wide16: no MTP layer, every HC block fused), under
 // option hc_wide16.  Every row of such a pass rounds the streams the same way, whatever drafter the session has.
 bool hc_wide16_pass(const Pass& ps, bool fused, int streams, int hidden) {
-  return fused && ps.res && !ps.round && ps.sub < 0 && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows &&
+  return fused && ps.res && !ps.round && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows &&
          ps.s->m->opt.fusion && ps.s->m->opt.hc_wide16 && ps.v.b.hc_wide &&
          hc_row_kernel_takes(ps.rows, streams, hidden, ps.v.L) && plan_takes_hc_wide16(ps.s->m, ps.p);
 }
@@ -3702,7 +3702,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       // routing still bound there): the binary16 pairs stay in down16 and hc_layer's SCATTER sums them into the
       // streams (hc_moe_scatter), or writes the sum to x as here (flush_pending_moe_sum) where it cannot.
       bool keep_sum = false;
-      if (shared_pass && slice_cap >= R && fused && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS &&
+      if (shared_pass && slice_cap >= R && fused && ps.res && !ps.round && R > FLYX_MAX_ROWS &&
           !L.round_rows && ps.res->next_in_step && !ps.res->paged_rows && ps.next_block && ps.next_fused &&
           msc->down16) {
         const auto* nhc = std::get_if<HcBlock>(ps.next_block);
@@ -3925,8 +3925,35 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                         paged_act_bf16, grouped_blocks, {BankRange{}, /*defer_reduce=*/false}, f.down_b, false, &gt_dn,
                         paged_act8);
         } else if (dn_nvfp4) {
-          moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
-                                      msc, L, grouped_blocks, shared_pass.offset(size_t(r0) * H));
+          bool keep_sum_sep = false;
+          if (shared_pass && r0 == 0 && rc == R && fused && ps.res && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows &&
+              ps.res->next_in_step && !ps.res->paged_rows && ps.next_block && ps.next_fused && msc->down16) {
+            const auto* nhc = std::get_if<HcBlock>(ps.next_block);
+            keep_sum_sep = nhc && nhc->phase == FLYX_HC_SCATTER && nhc->hidden == H &&
+                           hc_moe_scatter_takes(HcMoeSum{msc->down16, rv.b.moe_w, moe_in, f.shared_router,
+                                                         rv.b.post_raw, K},
+                                                R, nhc->streams, H, L);
+          }
+          if (keep_sum_sep) {
+            if (moe_bank_down_grouped_nvfp4_keep(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
+                                                 moe_sum_adds(f), msc, L, grouped_blocks, shared_pass)) {
+              auto& pm = ps.res->pending_moe;
+              pm.active = true;
+              pm.slots = msc->down_buf;
+              pm.down16 = msc->down16;
+              pm.ew = rv.b.moe_w;
+              pm.input = moe_in;
+              pm.router = f.shared_router;
+              pm.expert = rv.b.post_raw;
+              pm.x = rv.b.x;
+              pm.rows = R;
+              pm.top_k = K;
+              pm.hidden = H;
+            }
+          } else {
+            moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
+                                        moe_sum_adds(f), msc, L, grouped_blocks, shared_pass.offset(size_t(r0) * H));
+          }
         } else if (dn_blocks) {
           moe_bank_down(rv.b.moe_act, I, f.down, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc, L, nullptr,
                         grouped_blocks, {BankRange{}, /*defer_reduce=*/false}, nullptr, down_q8_ready, &gt_dn);

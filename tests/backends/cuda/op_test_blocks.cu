@@ -255,8 +255,7 @@ void q8_0_tma_cases() {
               same16 = in ? got16[e] == bf16_rn(want[e]) : got16[e] == 0xffffu;
             }
             if (!same16)
-              std::printf("    Q8_0 TMA bf16 %d x %d x %d, tile %d, ldy %d, y off %d, %d run%s: %s
-", sh.M, sh.N,
+              std::printf("    Q8_0 TMA bf16 %d x %d x %d, tile %d, ldy %d, y off %d, %d run%s: %s\n", sh.M, sh.N,
                           sh.K, tile, ldy, lay.off, runs, runs > 1 ? "s" : "", ran ? "different bits" : "not launched");
             bits = bits && same16;
           }
