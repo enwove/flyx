@@ -328,12 +328,25 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   cudaStream_t st = L.st;
   // Token-conditioned convolutions around attention and MLP where the block has them; plain layers add straight back.
   const bool conv = b.conv();
-  rmsnorm(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, s->dh, H, B, H, st);
   if (conv) {
-    gemm(s->dh, H, l.attn_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
-    grouped_conv(s->dh, H, s->ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, s->dhc, H, B, false, st);
+    if (fused && can_stage_lin(l.attn_proj, H, B, L)) {
+      rmsnorm_split(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), s->dh);
+      gemm_presplit(l.attn_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+    } else {
+      rmsnorm(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, s->dh, H, B, H, st);
+      gemm(s->dh, H, l.attn_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+    }
+    if (fused && can_stage_lin(l.w_qkv, H, B, L)) {
+      grouped_conv_split(s->dh, H, s->ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, B, L, l.w_qkv.q8_inputs());
+      gemm_presplit(l.w_qkv, nqkv, H, s->dproj, s->ld_dproj, B, false, L);
+    } else {
+      grouped_conv(s->dh, H, s->ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, s->dhc, H, B, false, st);
+      gemm(s->dhc, H, l.w_qkv, nqkv, H, s->dproj, s->ld_dproj, B, false, L);
+    }
+  } else {
+    rmsnorm(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, s->dh, H, B, H, st);
+    gemm(s->dh, H, l.w_qkv, nqkv, H, s->dproj, s->ld_dproj, B, false, L);
   }
-  gemm(conv ? s->dhc : s->dh, H, l.w_qkv, nqkv, H, s->dproj, s->ld_dproj, B, false, L);
   attn_prep(s->dproj, s->ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
             l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, s->dq, kvr, st);
   const bool split_o = fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0;
@@ -345,12 +358,26 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   if (conv)
     grouped_conv(s->dtmp, H, s->ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group, s->dx, H,
                  B, true, st);
-  rmsnorm(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->dh, H, B, H, st);
   if (conv) {
-    gemm(s->dh, H, l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
-    grouped_conv(s->dh, H, s->ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, s->dhc, H, B, false, st);
+    if (fused && can_stage_lin(l.mlp_proj, H, B, L)) {
+      rmsnorm_split(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, B, H, L, l.mlp_proj.q8_inputs(),
+                    s->dh);
+      gemm_presplit(l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+    } else {
+      rmsnorm(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->dh, H, B, H, st);
+      gemm(s->dh, H, l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+    }
+    if (fused && can_stage_lin(l.w_gu, H, B, L)) {
+      grouped_conv_split(s->dh, H, s->ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, B, L, l.w_gu.q8_inputs());
+      gemm_presplit(l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
+    } else {
+      grouped_conv(s->dh, H, s->ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, s->dhc, H, B, false, st);
+      gemm(s->dhc, H, l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
+    }
+  } else {
+    rmsnorm(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->dh, H, B, H, st);
+    gemm(s->dh, H, l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
   }
-  gemm(conv ? s->dhc : s->dh, H, l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
   if (fused) {
     swiglu_split(s->dproj, s->ld_dproj, I, B, L, l.w_down.q8_inputs());
     gemm_presplit(l.w_down, H, I, o_out, H, B, !conv, L);

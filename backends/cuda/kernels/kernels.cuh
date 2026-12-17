@@ -1888,6 +1888,10 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 //   y (=|+=) conv(x) with coef[t][c] = base[t][c] + delta[r][t][c / group]
 void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
                   int group, float* y, int ldy, int rows, bool accumulate, cudaStream_t st);
+// Fused producer form of non-accumulating grouped_conv writing straight into L's split/q8 GEMM staging buffer
+// (q8 requires H % 32 == 0), bit-identical to grouped_conv(accumulate=false) followed by staging.
+void grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
+                        int group, int rows, const Launch& L, bool q8 = false);
 // Candidate walk over k <= kWalkMax candidates a row; writes `width` drafts.  Uses oracle tokens when
 // P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
 // at position P->position + 1 + s coupled to the target's noise there; else the best score.

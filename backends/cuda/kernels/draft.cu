@@ -27,6 +27,24 @@ __global__ void k_grouped_conv(const float* x, int ldx, const float* delta, int 
   *dst = accumulate ? *dst + acc : acc;
 }
 
+__global__ void k_grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base,
+                                     int H, int taps, int group, Out out) {
+  pdl_trigger();
+  const int r = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= H) return;
+  const int G = H / group;
+  float acc = 0.f;
+  for (int t = 0; t < taps && t <= r; ++t)
+    acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) * x[size_t(r - t) * ldx + c];
+  if (out.q8) {
+    put_q8(out, r, c >> 5, acc);
+  } else {
+    const size_t at = size_t(r) * H + c;
+    put(out, at, at, acc);
+  }
+}
+
 __device__ __forceinline__ float dflash2_score(float u, float e, float softcap, int softcap_mode) {
   if (softcap > 0.f) {
     return softcap_mode == FLYX_DFLASH2_SOFTCAP_AFTER ? softcap * tanhf((u + e) / softcap)
@@ -477,6 +495,14 @@ void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, con
                   int group, float* y, int ldy, int rows, bool accumulate, cudaStream_t st) {
   k_grouped_conv<<<dim3(ceil_div(H, 256), rows), 256, 0, st>>>(x, ldx, delta, ld_delta, base, H, taps, group, y, ldy,
                                                                accumulate);
+}
+
+void grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
+                        int group, int rows, const Launch& L, bool q8) {
+  if (q8 && H % 32 != 0) throw std::runtime_error("grouped_conv_split: q8 requires H % 32 == 0");
+  const Out out = split_out(L, rows, H, q8);
+  k_grouped_conv_split<<<dim3(ceil_div(H, 256), rows), 256, 0, L.st>>>(x, ldx, delta, ld_delta, base, H, taps, group,
+                                                                       out);
 }
 
 void selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,

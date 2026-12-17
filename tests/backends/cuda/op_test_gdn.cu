@@ -3941,6 +3941,52 @@ void test_grouped_conv() {
   float *dx = up(x), *dd = up(delta), *db = up(base), *dy = up(y0);
   grouped_conv(dx, H, dd + taps * G, ld_delta, db, H, taps, group, dy, H, B, true, 0);
   expect("side 1, accumulate", down(dy, want.size()), want, 1e-6);
+
+  // Gate 1/2/4: grouped_conv_split (q8=true and q8=false 3-plane bf16) matches grouped_conv + staging bit-for-bit.
+  float* dy0 = dev<float>(size_t(B) * H);
+  grouped_conv(dx, H, dd, ld_delta, db, H, taps, group, dy0, H, B, false, 0);
+  blocks_stage(dy0, H, H, B, TL, true);
+  const Q8Rows ref_q8 = q8_rows(B, H);
+  grouped_conv_split(dx, H, dd, ld_delta, db, H, taps, group, B, TL, true);
+  const bool q8_ok = q8_rows(B, H) == ref_q8;
+  std::printf("  %-4s %-48s\n", q8_ok ? "ok" : "FAIL", "grouped_conv_split q8 == grouped_conv + blocks_stage");
+  g_fail += !q8_ok;
+
+  // Row-independence (Gate 4): shorter block prefix matches first rows bit-for-bit.
+  const int B_sub = 5;
+  grouped_conv_split(dx, H, dd, ld_delta, db, H, taps, group, B_sub, TL, true);
+  const Q8Rows sub_q8 = q8_rows(B_sub, H);
+  blocks_stage(dy0, H, H, B_sub, TL, true);
+  const bool sub_ok = sub_q8 == q8_rows(B_sub, H);
+  std::printf("  %-4s %-48s\n", sub_ok ? "ok" : "FAIL", "grouped_conv_split q8 prefix row-independent");
+  g_fail += !sub_ok;
+
+  // 3-plane bf16 split (q8=false): bit-identical to grouped_conv output split into (hi, mid, lo).
+  grouped_conv_split(dx, H, dd, ld_delta, db, H, taps, group, B, TL, false);
+  const Vec ref_f = down(dy0, size_t(B) * H);
+  const size_t n = size_t(B) * H;
+  std::vector<uint16_t> hi(n), mid(n), lo(n);
+  CK(cudaMemcpy(hi.data(), TL.scratch->plane(0, B, H, "test"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(mid.data(), TL.scratch->plane(1, B, H, "test"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(lo.data(), TL.scratch->plane(2, B, H, "test"), n * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+  bool split_ok = true;
+  for (size_t i = 0; i < n; ++i) {
+    const float v = static_cast<float>(ref_f[i]);
+    const bf16 h = __float2bfloat16_rn(v);
+    const float r1 = v - __bfloat162float(h);
+    const bf16 m = __float2bfloat16_rn(r1);
+    const bf16 l = __float2bfloat16_rn(r1 - __bfloat162float(m));
+    uint16_t hb, mb, lb;
+    std::memcpy(&hb, &h, 2);
+    std::memcpy(&mb, &m, 2);
+    std::memcpy(&lb, &l, 2);
+    if (hi[i] != hb || mid[i] != mb || lo[i] != lb) {
+      split_ok = false;
+      break;
+    }
+  }
+  std::printf("  %-4s %-48s\n", split_ok ? "ok" : "FAIL", "grouped_conv_split bf16 3-plane exact");
+  g_fail += !split_ok;
 }
 
 
