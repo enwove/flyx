@@ -687,6 +687,26 @@ void test_session_key() {
   check(session_key(request({}), &metadata).empty(), "Anthropic's metadata.user_id is not a session");
 }
 
+// "ignore_eos" (bench replays' fixed-length replies, /v1/messages and /v1/chat/completions): true reaches the job's
+// GenerateRequest; absent, null and false keep the model's end-of-sequence ending the reply; any other type is refused
+// with the field named (HTTP 400) and leaves the request as it was.
+void test_read_ignore_eos() {
+  using flyx::ojson;
+  std::string err;
+  flyx::Request in;
+  check(read_ignore_eos(ojson::object(), &in, &err) && !in.gen.ignore_eos, "absent ignore_eos keeps the default");
+  check(read_ignore_eos({{"ignore_eos", nullptr}}, &in, &err) && !in.gen.ignore_eos, "null ignore_eos keeps it too");
+  check(read_ignore_eos({{"ignore_eos", true}}, &in, &err) && in.gen.ignore_eos, "ignore_eos true reaches the job");
+  check(read_ignore_eos({{"ignore_eos", false}}, &in, &err) && !in.gen.ignore_eos, "ignore_eos false clears it");
+  in.gen.ignore_eos = false;
+  for (const ojson& bad : {ojson("true"), ojson(1), ojson::array(), ojson::object()}) {
+    err.clear();
+    check(!read_ignore_eos({{"ignore_eos", bad}}, &in, &err) && err == "ignore_eos must be a boolean" &&
+              !in.gen.ignore_eos,
+          "a non-boolean ignore_eos is refused: " + bad.dump());
+  }
+}
+
 void test_read_sampling() {
   using flyx::ojson;
   using Mode = flyx::apps::SamplingMode;
@@ -799,6 +819,7 @@ int main() {
   test_remote_unc_and_device_paths();
   test_session_key();
   test_read_sampling();
+  test_read_ignore_eos();
   test_append_json_string();
   test_gzip_embedded();
   return flyx::test::finish("http_util_test");

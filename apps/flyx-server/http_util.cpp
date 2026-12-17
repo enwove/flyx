@@ -165,6 +165,10 @@ bool read_optional_bool(const ojson& body, const char* key, bool* value, std::st
   return true;
 }
 
+bool read_ignore_eos(const ojson& body, Request* in, std::string* err) {
+  return read_optional_bool(body, "ignore_eos", &in->gen.ignore_eos, err);
+}
+
 bool read_optional_string(const ojson& body, const char* key, std::string* value, std::string* err) {
   const auto field = body.find(key);
   if (field == body.end() || field->is_null()) return true;

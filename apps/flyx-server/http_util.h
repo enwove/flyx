@@ -150,6 +150,9 @@ bool read_optional_token_limit(const ojson& body, const char* key, bool allow_ze
 // When explicit_profile is non-null, sets *explicit_profile = true if the request named a sampling_profile.
 bool read_sampling(const ojson& body, bool thinking, apps::SamplingOverrides* out, apps::SamplingMode* mode,
                    std::string* err, bool* explicit_profile = nullptr);
+// "ignore_eos" (a benchmark's fixed-length reply): true goes on past the model's end-of-sequence tokens, so a reply
+// ends only at its token limit or a stop string.  Missing, null or false keeps the default: the model's end ends it.
+bool read_ignore_eos(const ojson& body, Request* in, std::string* err);
 // "stop": a string or a list of strings.
 bool read_stop(const ojson& v, std::vector<std::string>* out, std::string* err);
 

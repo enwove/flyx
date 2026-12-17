@@ -135,7 +135,7 @@ bool read_common(const ojson& body, Request* in, bool* stream, bool* include_usa
   }
   if (has_limit) in->gen.max_new_tokens = limit;
   if (body.contains("stop") && !read_stop(body["stop"], &in->gen.stop, err)) return false;
-  return true;
+  return read_ignore_eos(body, in, err);
 }
 
 void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res) {

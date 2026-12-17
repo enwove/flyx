@@ -161,6 +161,7 @@ bool read_request(Server* s, const ojson& body, Request* in, std::string* err) {
   if (!read_optional_token_limit(body, "max_tokens", true, &in->gen.prefill_only, &in->gen.max_new_tokens, err))
     return false;
   if (body.contains("stop_sequences") && !read_stop(body["stop_sequences"], &in->gen.stop, err)) return false;
+  if (!read_ignore_eos(body, in, err)) return false;
   // A JSON answer cannot go on from an assistant message the client wrote: the payload's fault, count_tokens's too.
   if (in->rules.json && !in->messages.empty() && in->messages.back().role == "assistant")
     return *err = "output_config.format cannot be combined with an assistant message prefill", false;
