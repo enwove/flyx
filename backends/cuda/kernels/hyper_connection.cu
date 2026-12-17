@@ -88,7 +88,6 @@ __global__ void __launch_bounds__(512, 2)
     k_hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy,
                          const float* __restrict__ w, float offset, float eps, Out o, int streams, int hidden,
                          float* inv_rms_out) {
-  pdl_trigger();
   const int c = blockIdx.x, r = blockIdx.y;
   const int W = streams * hidden;
   const size_t base = size_t(r) * W + size_t(c) * hidden;
@@ -102,6 +101,7 @@ __global__ void __launch_bounds__(512, 2)
     if (i < hidden) wv[u] = wr[i];
   }
   pdl_wait();
+  pdl_trigger();
 
   const float* xr = x_scat ? (x_scat + size_t(r) * hidden) : nullptr;
   const float inj_scale = xr ? (2.f / (1.f + expf(-inject[size_t(r) * streams + c] / streams))) : 0.f;
@@ -230,7 +230,6 @@ __global__ void __launch_bounds__(512, 2)
                              const float* __restrict__ shared_router, const float* shared_expert, const float* inject,
                              float* wide, float* wide_copy, const float* __restrict__ w, float offset, float eps, Out o,
                              int streams, int hidden, float* inv_rms_out) {
-  pdl_trigger();
   const int tid = threadIdx.x;
   const int c = blockIdx.x, r = blockIdx.y;
   const int H4 = hidden >> 2;
@@ -248,6 +247,7 @@ __global__ void __launch_bounds__(512, 2)
   }
   const float4 r0 = tid < H4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
   pdl_wait();
+  pdl_trigger();
 
   __shared__ float s_w[kMoeRouteMaxTopK];
   __shared__ float s_x[2048];
@@ -321,13 +321,13 @@ __global__ void __launch_bounds__(512, 2)
 __global__ void __launch_bounds__(512, 2)
     k_hc_rmsnorm_spread(const float* wide, const float* __restrict__ w, float offset, float eps, Out o, int streams,
                         int hidden, float* inv_rms_out) {
-  pdl_trigger();
   const int c = blockIdx.x, seg = blockIdx.y, r = blockIdx.z;
   const int i = seg * 512 + threadIdx.x;
   const int W = streams * hidden;
   const size_t base = size_t(r) * W + size_t(c) * hidden;
   const float wval = i < hidden ? w[size_t(c) * hidden + i] : 0.f;
   pdl_wait();
+  pdl_trigger();
 
   float ss = 0.f, xval = 0.f;
   for (int j = threadIdx.x; j < hidden; j += 512) {
@@ -403,7 +403,6 @@ __global__ void __launch_bounds__(256, 2)
                       int rows, int streams, int W, int rank, int act_ctas) {
   static_assert((NC * RB & (NC * RB - 1)) == 0 && NC * RB <= 32, "NC * RB: a power of two up to 32");
   constexpr int NV = NC * RB;
-  pdl_trigger();
   const int r0 = int(blockIdx.y) * RB;
   const int nb = min(RB, rows - r0);
   const int tid = threadIdx.x;
@@ -423,6 +422,7 @@ __global__ void __launch_bounds__(256, 2)
     const uint4* w16 = reinterpret_cast<const uint4*>(inj_bf16 + size_t(first) * W);
     uint4 w_cur = tid < n8 ? w16[tid] : make_uint4(0u, 0u, 0u, 0u);
     pdl_wait();
+    pdl_trigger();
     for (int k8 = tid; k8 < n8; k8 += 256) {
       const int k8_next = k8 + 256;
       const uint4 w_next = k8_next < n8 ? w16[k8_next] : make_uint4(0u, 0u, 0u, 0u);
@@ -476,6 +476,7 @@ __global__ void __launch_bounds__(256, 2)
     load(wa, sa, g0);
     load(wb, sb, g0 + 128);
     pdl_wait();
+    pdl_trigger();
     for (int g = g0; g < nblk; g += 256) {
       const int g1 = g + 128;
       const bool has1 = g1 < nblk;
@@ -611,7 +612,6 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
   static_assert(SINGLE_C || NW == 32, "multi-stream path uses 32 warps");
   static_assert(RB <= NW, "epilogue assigns one warp per row");
   constexpr int CPW = 32 / NW;
-  pdl_trigger();
   extern __shared__ uint4 smem_u4[];
   const int nblk = rank >> 5;
   const int row_u4 = rank >> 4;
@@ -641,17 +641,18 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
     const uint4* w16_0 = reinterpret_cast<const uint4*>(up_data + row0 * rank);
     const uint16_t* sc_0 = up_scales + row0 * nblk;
     if (g0 < nblk) {
-      w0 = w16_0[sub];
-      ws0 = sc_0[g0];
+      w0 = ldg_stream(w16_0 + sub);
+      ws0 = __ldg(sc_0 + g0);
     }
     if constexpr (SINGLE_C) {
       if (4 + g0 < nblk) {
-        w1 = w16_0[8 + sub];
-        ws1 = sc_0[4 + g0];
+        w1 = ldg_stream(w16_0 + 8 + sub);
+        ws1 = __ldg(sc_0 + 4 + g0);
       }
     }
   }
   pdl_wait();
+  pdl_trigger();
 
   const int total_blks = nb * nblk;
   for (int idx = warp; idx < total_blks; idx += NW) {
@@ -683,10 +684,10 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
         const size_t row = size_t(c) * hidden + i;
         const uint4* w16 = reinterpret_cast<const uint4*>(up_data + row * rank);
         const uint16_t* sc = up_scales + row * nblk;
-        uint4 w_cur = (t == 0) ? w0 : (g0 < nblk ? w16[sub] : make_uint4(0u, 0u, 0u, 0u));
-        uint16_t ws_cur = (t == 0) ? ws0 : (g0 < nblk ? sc[g0] : uint16_t(0));
-        uint4 w_nxt = (t == 0) ? w1 : (4 + g0 < nblk ? w16[8 + sub] : make_uint4(0u, 0u, 0u, 0u));
-        uint16_t ws_nxt = (t == 0) ? ws1 : (4 + g0 < nblk ? sc[4 + g0] : uint16_t(0));
+        uint4 w_cur = (t == 0) ? w0 : (g0 < nblk ? ldg_stream(w16 + sub) : make_uint4(0u, 0u, 0u, 0u));
+        uint16_t ws_cur = (t == 0) ? ws0 : (g0 < nblk ? __ldg(sc + g0) : uint16_t(0));
+        uint4 w_nxt = (t == 0) ? w1 : (4 + g0 < nblk ? ldg_stream(w16 + 8 + sub) : make_uint4(0u, 0u, 0u, 0u));
+        uint16_t ws_nxt = (t == 0) ? ws1 : (4 + g0 < nblk ? __ldg(sc + 4 + g0) : uint16_t(0));
 #pragma unroll 4
         for (int b = 0; b < nblk; b += 4) {
           const int g = b + g0;
@@ -708,8 +709,8 @@ __global__ void __launch_bounds__(NW * 32, NW == 32 ? 1 : 2)
           ws_cur = ws_nxt;
           const int g_pf = b + 8 + g0;
           if (g_pf < nblk) {
-            w_nxt = w16[2 * g_pf + h];
-            ws_nxt = sc[g_pf];
+            w_nxt = ldg_stream(w16 + 2 * g_pf + h);
+            ws_nxt = __ldg(sc + g_pf);
           }
         }
       }
@@ -1089,13 +1090,14 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
       // 16 warps (512 threads) leaves SM room for PDL co-scheduling behind hc_down_silu_q8.
       run(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 16>{});
     } else if (rows == 2 && 2u * row_smem_sc <= kMaxStaticSmem) {
+      // 32 warps (1 col/warp, single-pass grid.y = 1) preloads 100% of rank <= 256 weights before pdl_wait().
       run(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 32>{});
-    } else if (rows <= 4 && 2u * row_smem_sc <= kMaxStaticSmem) {
-      // 16 warps (2 cols/warp) x 2 rows/CTA doubles CTAs (128 at R=3..4, H=2048) with 2 CTAs/SM and PDL overlap.
-      run(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 16>{});
+    } else if (rows <= 4 && 4u * row_smem_sc <= kMaxStaticSmem) {
+      run(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 32>{});
+    } else if (8u * row_smem_sc <= kMaxStaticSmem) {
+      run(std::integral_constant<int, 8>{}, std::true_type{}, std::integral_constant<int, 32>{});
     } else if (4u * row_smem_sc <= kMaxStaticSmem) {
-      // 16 warps (2 cols/warp) x 4 rows/CTA doubles CTA count (128 CTAs at R=8, H=2048) with 2 CTAs/SM and no spills.
-      run(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 16>{});
+      run(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 32>{});
     } else {
       run(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 32>{});
     }
