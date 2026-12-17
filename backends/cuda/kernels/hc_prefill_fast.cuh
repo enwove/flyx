@@ -68,8 +68,13 @@ void hc_moe_scatter(const HcMoeSum& moe, const float* inject, float* wide, bf16*
 // gemm_q8_0_tma_hc_mix on bf16 streams, the normalized values recomputed from wide16 and inv_rms (as
 // hc_scatter_rmsnorm_bf16 rounds them: the converted stream value times inv_rms, times offset + norm_w): the gains and
 // mix of the float32 kernel on those values.  false (nothing launched): the shapes or pointers do not fit it.
+// q8_out non-null: x's rows also staged in 8 bits there as blocks_stage stages them for a prefill GEMM with options
+// act_group <= 32 and act_fp4 = 0 (k_stage_q8's bits: codes [M][H] into q8_out, d [M][H / 32] into q8_scale_out),
+// so the next block's GEMM reads them as staged (gemm_presplit); only on one run of K (runs == 1 or K == 256), H a
+// multiple of 32, and outputs whose bytes are disjoint from A's and a_scale's (else false).
 bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
                                  const bf16* wide16, const float* norm_w, float norm_offset, const float* inv_rms,
-                                 float* x, int M, int streams, int H, int K, int runs, cudaStream_t st);
+                                 float* x, int M, int streams, int H, int K, int runs, cudaStream_t st,
+                                 int8_t* q8_out = nullptr, float* q8_scale_out = nullptr);
 
 }  // namespace flyx::cuda

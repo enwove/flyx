@@ -32,7 +32,8 @@
 // 32 warps/SM, <= 64 regs/thread, 0 spills) when RUNS=false and 8 warps (256 threads, WM=4, WN=2, NI=4, 2 CTAs/SM =
 // 16 warps/SM, <= 128 regs/thread, 0 spills) when RUNS=true; prefetches each stream's wide / hc_norm and inv_rms
 // ahead of the MMA loop with L1::no_allocate + L2::256B (L2::128B for WIDE16's 64 bf16 columns) + L2::evict_first
-// streaming hints.
+// streaming hints.  Its one-run bf16-stream instances may also stage x's rows in 8 bits for the next block's GEMM
+// (STAGE_Q8: k_stage_q8's bits, no second read of x), still <= 64 regs/thread with 0 spills.
 #include <cuda.h>
 
 #include <atomic>
@@ -488,6 +489,10 @@ struct HcMixParams {
   const float* inv_rms;    // [M][streams], or null: norm from hc_norm
   const float* hc_norm;    // [M][streams][H] (inv_rms null)
   float* x;                // [M][H]
+  // STAGE_Q8: x's rows in 8 bits as k_stage_q8 stages them (act_group 32, no act_fp4): codes [M][H], one d = (the
+  // group's largest magnitude) / 127 a group of 32, [M][H / 32].  Neither overlaps A or a_scale (the launcher).
+  int8_t* q8_out;
+  float* q8_scale_out;
   float norm_offset;
   int M, streams, H, K, runs;
 };
@@ -539,11 +544,15 @@ __device__ __forceinline__ float ld_nc_f32(const float* ptr) {
 // stream and reused across both MMA row halves.  KEEP_A (K = 256: A's
 // two K tiles fill the ring's two A stages) loads A and its scales once before the stream loop.  Streams add up in
 // ascending c, each element's sum k_hc_rows's.  WIDE16 (FROM_INV): the streams in bf16 (wide16), each value converted
-// exactly to float32 where it is loaded; everything after is the float32 kernel's.
-template <bool RUNS, bool KEEP_A, bool FROM_INV, bool WIDE16 = false>
+// exactly to float32 where it is loaded; everything after is the float32 kernel's.  STAGE_Q8 (one run, 16 warps):
+// x's rows also in 8 bits for the next block's GEMM, k_stage_q8's bits from the values stored into x: a group of 32
+// columns is the 16 of warps wn = 2 q and 2 q + 1 (same wm), each warp's row maxima over its 4 lanes t by two
+// shuffles, then across the pair through 1 KiB of the A scales' shared memory (free once every warp's MMAs are done).
+template <bool RUNS, bool KEEP_A, bool FROM_INV, bool WIDE16 = false, bool STAGE_Q8 = false>
 __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     k_gemm_q8_0_tma_hc_mix(const __grid_constant__ HcMixParams p) {
   static_assert(!WIDE16 || FROM_INV, "bf16 streams: the norm recomputed from them");
+  static_assert(!STAGE_Q8 || (!RUNS && WIDE16), "x staged in 8 bits: the one-run bf16-stream kernels alone");
   constexpr int BT = 64, BN = 64, WM = 4, WN = RUNS ? 2 : 4, STAGES = 2, kScaleThreads = 64;
   constexpr int NI = BN / (8 * WN);
   constexpr int kWarps = WM * WN;
@@ -844,6 +853,11 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
   }
 
   const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+  // x's values, kept in sum (STAGE_Q8 stages them below).
+#pragma unroll
+  for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) sum[ni][e] = sum[ni][e] / p.streams;
   const bool fast_out = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
                         ((reinterpret_cast<uintptr_t>(p.x) & 7) == 0);
   if (fast_out) {
@@ -851,10 +865,8 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     for (int h = 0; h < 2; ++h) {
       float* row_dst = p.x + size_t(r0 + 8 * h) * p.H + col0;
 #pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const float v0 = sum[ni][2 * h] / p.streams, v1 = sum[ni][2 * h + 1] / p.streams;
-        *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(v0, v1);
-      }
+      for (int ni = 0; ni < NI; ++ni)
+        *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(sum[ni][2 * h], sum[ni][2 * h + 1]);
     }
   } else {
 #pragma unroll
@@ -866,13 +878,51 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
         const int col = col0 + ni * 8;
         if (col >= p.H) continue;
         float* dst = p.x + size_t(r) * p.H + col;
-        const float v0 = sum[ni][2 * h] / p.streams, v1 = sum[ni][2 * h + 1] / p.streams;
+        const float v0 = sum[ni][2 * h], v1 = sum[ni][2 * h + 1];
         if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
           *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
         } else {
           dst[0] = v0;
           if (col + 1 < p.H) dst[1] = v1;
         }
+      }
+    }
+  }
+  if constexpr (STAGE_Q8) {
+    // H % 32 == 0 (the launcher): a group lies wholly inside or past H.  The last tile issued was waited for by every
+    // thread, so past this barrier no MMA reads sm.as and no copy writes it.
+    static_assert(WN == 4 && NI == 2, "a group of 32 columns: two warps' 16");
+    __syncthreads();
+    float(*row_max)[4] = sm.as[0];  // [BT][WN]: each warp's 16-column maxima of each row
+    float m[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      m[h] = fmaxf(fmaxf(fabsf(sum[0][2 * h]), fabsf(sum[0][2 * h + 1])),
+                   fmaxf(fabsf(sum[1][2 * h]), fabsf(sum[1][2 * h + 1])));
+      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 1));
+      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 2));
+    }
+    if (t == 0) {
+      row_max[wm * 16 + g][wn] = m[0];
+      row_max[wm * 16 + g + 8][wn] = m[1];
+    }
+    __syncthreads();
+    const int gw = wn & ~1, col_g = i0 + gw * 16;  // the group's first warp and first column
+    if (col_g < p.H) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + 8 * h;
+        if (r >= p.M) continue;
+        const float* rm = row_max[wm * 16 + g + 8 * h];
+        const float dg = fmaxf(rm[gw], rm[gw + 1]) / 127.f;  // k_stage_q8's d
+        int8_t* q_row = p.q8_out + size_t(r) * p.H;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          const uint32_t q0 = uint8_t(int8_t(q8_of(sum[ni][2 * h], dg)));
+          const uint32_t q1 = uint8_t(int8_t(q8_of(sum[ni][2 * h + 1], dg)));
+          *reinterpret_cast<uint16_t*>(q_row + col0 + ni * 8) = uint16_t(q0 | (q1 << 8));
+        }
+        if (wn == gw && t == 0) p.q8_scale_out[size_t(r) * (p.H >> 5) + (col_g >> 5)] = dg;
       }
     }
   }
@@ -949,7 +999,9 @@ bool gemm_q8_0_tma_supported() {
                               has(k_gemm_q8_0_tma_hc_mix<false, true, false>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, true, true>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, false, true, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, true, true, true>)
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, true, true>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>)
                         : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
                               has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
                               has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>) &&
@@ -971,7 +1023,9 @@ bool gemm_q8_0_tma_supported() {
                               set(k_gemm_q8_0_tma_hc_mix<false, true, false>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, false, true, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, true, true, true>, kSmemBytes<64, 64, 2>)
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, true, true>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>, kSmemBytes<64, 64, 2>)
                         : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
                               set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
@@ -1081,23 +1135,48 @@ bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* 
 
 bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
                                  const bf16* wide16, const float* norm_w, float norm_offset, const float* inv_rms,
-                                 float* x, int M, int streams, int H, int K, int runs, cudaStream_t st) {
+                                 float* x, int M, int streams, int H, int K, int runs, cudaStream_t st, int8_t* q8_out,
+                                 float* q8_scale_out) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
   const int64_t N = int64_t(streams) * H;
   if (M < 1 || streams < 1 || H < 1 || K < kWindowK || K % kWindowK || runs < 1 || runs > K / kWindowK || !x ||
       !wide16 || !norm_w || !inv_rms || N + 64 > INT32_MAX || (M + 63) / 64 > 65535 || !al16(A) || !al16(W) ||
       !al16(a_scale) || (reinterpret_cast<uintptr_t>(w_scale) & 7) || !gemm_q8_0_tma_supported())
     return false;
+  // x staged in 8 bits: the one-run kernels (16 warps), whole groups of 32, and outputs no CTA reads as A or its
+  // scales while another writes them (disjoint byte ranges).
+  const bool stage = q8_out != nullptr;
+  if (stage) {
+    const auto disjoint = [](const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+      const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
+      return pa + a_bytes <= pb || pb + b_bytes <= pa;
+    };
+    const size_t codes = size_t(M) * size_t(H), a_codes = size_t(M) * size_t(K);
+    if (!q8_scale_out || H % 32 || (K != 2 * kBK && runs > 1) || (reinterpret_cast<uintptr_t>(q8_out) & 1) ||
+        (reinterpret_cast<uintptr_t>(q8_scale_out) & 3) || !disjoint(q8_out, codes, A, a_codes) ||
+        !disjoint(q8_scale_out, codes / 32 * sizeof(float), a_scale, a_codes / 32 * sizeof(float)) ||
+        !disjoint(q8_out, codes, a_scale, a_codes / 32 * sizeof(float)) ||
+        !disjoint(q8_scale_out, codes / 32 * sizeof(float), A, a_codes))
+      return false;
+  }
   HcMixParams p{};
   if (!map_codes(&p.a, A, K, M) || !map_codes(&p.w, W, K, int(N))) return false;
   p.a_scale = a_scale, p.w_scale = w_scale, p.wide16 = wide16, p.norm_w = norm_w, p.inv_rms = inv_rms;
   p.x = x, p.norm_offset = norm_offset;
+  p.q8_out = q8_out, p.q8_scale_out = q8_scale_out;
   p.M = M, p.streams = streams, p.H = H, p.K = K, p.runs = runs;
   const dim3 grid((H + 63) / 64, (M + 63) / 64);
   constexpr size_t smem = kSmemBytes<64, 64, 2>;
-  if (K == 2 * kBK) k_gemm_q8_0_tma_hc_mix<false, true, true, true><<<grid, 512, smem, st>>>(p);  // one window
-  else if (runs > 1) k_gemm_q8_0_tma_hc_mix<true, false, true, true><<<grid, 256, smem, st>>>(p);
-  else k_gemm_q8_0_tma_hc_mix<false, false, true, true><<<grid, 512, smem, st>>>(p);
+  if (K == 2 * kBK) {  // one window
+    if (stage) k_gemm_q8_0_tma_hc_mix<false, true, true, true, true><<<grid, 512, smem, st>>>(p);
+    else k_gemm_q8_0_tma_hc_mix<false, true, true, true><<<grid, 512, smem, st>>>(p);
+  } else if (runs > 1) {
+    k_gemm_q8_0_tma_hc_mix<true, false, true, true><<<grid, 256, smem, st>>>(p);
+  } else if (stage) {
+    k_gemm_q8_0_tma_hc_mix<false, false, true, true, true><<<grid, 512, smem, st>>>(p);
+  } else {
+    k_gemm_q8_0_tma_hc_mix<false, false, true, true><<<grid, 512, smem, st>>>(p);
+  }
   return true;
 }
 }  // namespace flyx::cuda
