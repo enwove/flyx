@@ -3338,7 +3338,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           !(R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
       if (moe_route_counted(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                             f.route_scale, rv.b.moe_idx, rv.b.moe_w, f.route_histogram + (ps.round ? E : 0), L,
-                            can_group ? msc : nullptr, can_group ? 4 : 0))
+                            can_group ? msc : nullptr, can_group ? 4 : 0,
+                            can_group && !f.paged_all_resident ? f.paged_resident_dev : nullptr))
         route_pregrouped = 4;
       histogram_done = true;
     } else {

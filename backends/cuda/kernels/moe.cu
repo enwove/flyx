@@ -790,42 +790,60 @@ __global__ void __launch_bounds__(256)
 constexpr int kGroupThreads = 256;
 
 template <int Threads>
-__device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, int bm, MoeTask* tasks, int* n_tasks) {
-  __shared__ int s_warp_pairs[Threads / 32], s_warp_tiles[Threads / 32];
+__device__ __forceinline__ void emit_moe_tasks(const int* cnt, int* cur, int E, int bm, MoeTask* tasks, int* n_tasks,
+                                               const uint8_t* resident = nullptr) {
+  __shared__ int s_warp_pairs[Threads / 32], s_warp_cold[Threads / 32], s_warp_hot[Threads / 32];
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int per = (E + Threads - 1) / Threads;
   const int e0 = min(E, tid * per), e1 = min(E, e0 + per);
-  int my_pairs = 0, my_tiles = 0;
+  int my_pairs = 0, my_cold = 0, my_hot = 0;
   for (int e = e0; e < e1; ++e) {
-    my_pairs += cnt[e];
-    my_tiles += (cnt[e] + bm - 1) / bm;
+    const int c = cnt[e];
+    my_pairs += c;
+    if (c > 0) {
+      const int nt = (c + bm - 1) / bm;
+      if (resident && !resident[e]) my_cold += nt;
+      else my_hot += nt;
+    }
   }
-  int in_pairs = my_pairs, in_tiles = my_tiles;  // inclusive scans within the warp
+  int in_pairs = my_pairs, in_cold = my_cold, in_hot = my_hot;  // inclusive scans within the warp
 #pragma unroll
   for (int o = 1; o < 32; o <<= 1) {
-    const int a = __shfl_up_sync(0xffffffffu, in_pairs, o), b = __shfl_up_sync(0xffffffffu, in_tiles, o);
+    const int a = __shfl_up_sync(0xffffffffu, in_pairs, o);
+    const int b = __shfl_up_sync(0xffffffffu, in_cold, o);
+    const int d = __shfl_up_sync(0xffffffffu, in_hot, o);
     if (lane >= o) {
       in_pairs += a;
-      in_tiles += b;
+      in_cold += b;
+      in_hot += d;
     }
   }
   if (lane == 31) {
     s_warp_pairs[warp] = in_pairs;
-    s_warp_tiles[warp] = in_tiles;
+    s_warp_cold[warp] = in_cold;
+    s_warp_hot[warp] = in_hot;
   }
   __syncthreads();
-  int p = in_pairs - my_pairs, t = in_tiles - my_tiles;
-  for (int w = 0; w < warp; ++w) {
-    p += s_warp_pairs[w];
-    t += s_warp_tiles[w];
+  int p = in_pairs - my_pairs, tc = in_cold - my_cold, th = in_hot - my_hot, total_cold = 0;
+  for (int w = 0; w < Threads / 32; ++w) {
+    if (w < warp) {
+      p += s_warp_pairs[w];
+      tc += s_warp_cold[w];
+      th += s_warp_hot[w];
+    }
+    total_cold += s_warp_cold[w];
   }
+  th += total_cold;
   for (int e = e0; e < e1; ++e) {
     const int c = cnt[e];
     cur[e] = p;
-    for (int off = 0; off < c; off += bm) tasks[t++] = MoeTask{e, p + off, min(bm, c - off)};
+    if (c > 0) {
+      int& dst = (resident && !resident[e]) ? tc : th;
+      for (int off = 0; off < c; off += bm) tasks[dst++] = MoeTask{e, p + off, min(bm, c - off)};
+    }
     p += c;
   }
-  if (tid == Threads - 1) *n_tasks = t;  // its run is the last: its end is the total
+  if (tid == Threads - 1) *n_tasks = th;  // its run is the last: its end is total_cold + total_hot
   __syncthreads();
 }
 
@@ -862,7 +880,8 @@ __global__ void __launch_bounds__(Threads)
     k_moe_route_group_256(const float* logits, const float* __restrict__ bias, int rows, int E, int top_k,
                           int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
                           int* __restrict__ idx_out, float* __restrict__ w_out, uint32_t* __restrict__ route_counts,
-                          int bm, int* __restrict__ pairs, MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
+                          int bm, int* __restrict__ pairs, MoeTask* __restrict__ tasks, int* __restrict__ n_tasks,
+                          const uint8_t* __restrict__ resident) {
   pdl_trigger();
   __shared__ int cnt[256];
   __shared__ int cur[256];
@@ -876,7 +895,7 @@ __global__ void __launch_bounds__(Threads)
                         w_out, route_counts, cnt, s_eidx);
   }
   __syncthreads();
-  emit_moe_tasks<Threads>(cnt, cur, E, bm, tasks, n_tasks);
+  emit_moe_tasks<Threads>(cnt, cur, E, bm, tasks, n_tasks, resident);
   const int M = rows * top_k;
   for (int i = tid; i < M; i += Threads) {
     const int e = s_eidx[i];
@@ -2964,7 +2983,8 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
 
 bool moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                        bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out,
-                       uint32_t* route_counts, const Launch& L, const MoeScratch* group_sc, int group_bm) {
+                       uint32_t* route_counts, const Launch& L, const MoeScratch* group_sc, int group_bm,
+                       const uint8_t* resident) {
   if (rows <= 0 || n_experts <= 0 || n_experts > 512 || top_k <= 0 || top_k > n_experts || top_k > kRouteTop)
     throw std::runtime_error("moe_route_counted: invalid dimensions");
   if (rows >= 2 && rows <= FLYX_MAX_ROWS && n_experts <= 256 && top_k <= 16 && group_sc && group_sc->tasks &&
@@ -2972,11 +2992,11 @@ bool moe_route_counted(const float* logits, const float* bias, int rows, int n_e
     if (rows <= 8)
       launch_dependent(k_moe_route_group_256<256>, dim3(1), dim3(256), L, logits, bias, rows, n_experts, top_k,
                        int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out, route_counts,
-                       group_bm, group_sc->pairs, group_sc->tasks, group_sc->n_tasks);
+                       group_bm, group_sc->pairs, group_sc->tasks, group_sc->n_tasks, resident);
     else
       launch_dependent(k_moe_route_group_256<512>, dim3(1), dim3(512), L, logits, bias, rows, n_experts, top_k,
                        int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out, route_counts,
-                       group_bm, group_sc->pairs, group_sc->tasks, group_sc->n_tasks);
+                       group_bm, group_sc->pairs, group_sc->tasks, group_sc->n_tasks, resident);
     return true;
   }
   if (rows <= FLYX_MAX_ROWS && n_experts <= 256 && top_k <= 16) {

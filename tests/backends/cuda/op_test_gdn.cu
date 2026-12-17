@@ -4041,6 +4041,59 @@ void test_hc() {
           std::snprintf(msg, sizeof(msg), "moe_route_counted(R=%d, E=%d, K=%d, sig=%d, grp=%d) bit-exact", test_r, rc_e,
                         rc_k, sig, int(grouped));
           check_flag(ok, msg);
+          if (grouped) {
+            // Verify cold-first task emission with resident mask: all-cold, all-resident, and mixed (every 3rd cold).
+            for (const int mode : {0, 1, 2}) {
+              std::vector<uint8_t> h_res(rc_e, uint8_t(mode == 1 ? 1 : 0));
+              if (mode == 2)
+                for (int e = 0; e < rc_e; ++e) h_res[e] = uint8_t((e % 3) != 0);
+              auto* d_res = dev<uint8_t>(rc_e);
+              CK(cudaMemcpy(d_res, h_res.data(), rc_e, cudaMemcpyHostToDevice));
+              CK(cudaMemcpy(dc1, h_init.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+              CK(cudaMemset(gsc.n_tasks, 0, sizeof(int)));
+              const bool grp_r = moe_route_counted(dl, db, test_r, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di1, dw1,
+                                                   dc1, TL, &gsc, 4, d_res);
+              int nt_r = 0;
+              CK(cudaMemcpy(&nt_r, gsc.n_tasks, sizeof(int), cudaMemcpyDeviceToHost));
+              std::vector<MoeTask> tasks_r(size_t(std::max(nt_r, 0)));
+              std::vector<int> pairs_r(M);
+              if (nt_r > 0)
+                CK(cudaMemcpy(tasks_r.data(), gsc.tasks, size_t(nt_r) * sizeof(MoeTask), cudaMemcpyDeviceToHost));
+              CK(cudaMemcpy(pairs_r.data(), gsc.pairs, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+              std::vector<int> seen_r(M, 0), exp_cnt_r(rc_e, 0);
+              for (int id : i0)
+                if (id >= 0 && id < rc_e) ++exp_cnt_r[id];
+              bool ok_r = grp_r && same_f32_bits(dw0, dw1, size_t(M));
+              bool seen_hot = false;
+              int prev_cold = -1, prev_hot = -1, total_nb_r = 0;
+              for (const MoeTask& tk : tasks_r) {
+                ok_r &= tk.expert >= 0 && tk.expert < rc_e && tk.nb > 0 && tk.nb <= 4 && tk.p0 >= 0 &&
+                        tk.p0 + tk.nb <= M;
+                const bool is_hot = h_res[tk.expert] != 0;
+                if (is_hot) {
+                  seen_hot = true;
+                  ok_r &= tk.expert >= prev_hot;
+                  prev_hot = tk.expert;
+                } else {
+                  ok_r &= !seen_hot && tk.expert >= prev_cold;
+                  prev_cold = tk.expert;
+                }
+                total_nb_r += tk.nb;
+                for (int j = 0; j < tk.nb; ++j) {
+                  const int pid = pairs_r[tk.p0 + j];
+                  ok_r &= pid >= 0 && pid < M && i0[pid] == tk.expert && ++seen_r[pid] == 1;
+                }
+              }
+              int want_nt_r = 0;
+              for (int c : exp_cnt_r) want_nt_r += (c + 3) / 4;
+              ok_r &= (nt_r == want_nt_r) && (total_nb_r == M);
+              char msg_r[128];
+              std::snprintf(msg_r, sizeof(msg_r), "moe_route_counted cold-first(R=%d, sig=%d, mode=%d)", test_r, sig,
+                            mode);
+              check_flag(ok_r, msg_r);
+              CK(cudaFree(d_res));
+            }
+          }
           for (void* p : std::initializer_list<void*>{dl, db, di0, di1, dw0, dw1, dc0, dc1, gsc.pairs, gsc.tasks,
                                                       gsc.n_tasks})
             if (p) CK(cudaFree(p));

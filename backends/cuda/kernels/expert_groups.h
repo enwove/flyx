@@ -133,9 +133,11 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
 // or expert_scale: bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts).
 // When group_sc && group_bm > 0 on small decode shapes (2 <= rows <= 16, E <= 256, top_k <= 16), also fuses
 // k_moe_group_tasks into the same single-CTA launch and returns true so the downstream MoE GEMM skips grouping.
+// When resident != nullptr, non-resident (cold) expert tasks are emitted ahead of resident tasks in tasks[] so
+// column-fast MoE grids overlap host-memory transfers with resident VRAM work (0-ULP bit-identical).
 bool moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                        bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out,
                        uint32_t* route_counts, const Launch& L, const MoeScratch* group_sc = nullptr,
-                       int group_bm = 0);
+                       int group_bm = 0, const uint8_t* resident = nullptr);
 
 }  // namespace flyx::cuda
