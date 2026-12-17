@@ -84,20 +84,25 @@ __device__ __forceinline__ uint32_t compact3_code(const uint32_t* tile, int pos,
   return code;
 }
 
-template <int HD, int G, int BITS, bool Compact = false>
+template <int HD, int BITS, bool Compact = false>
 __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q, KvRef kv, int nh, int nkv,
                                                      float scale, const DevParams* P, float* __restrict__ part,
                                                      int slots, __half* __restrict__ lse, int lse_stride,
                                                      RelStrata rel = {}, int first_split = 0, int total_splits = 0) {
   pdl_trigger();
+  // G = nh / nkv query heads a KV head at run time (the measurement scan: one kernel a head dim and copy), up to GM
+  // (strata_supported's); every loop over them unrolled to GM with the heads past G skipped, so a head's arithmetic
+  // and order are those of a kernel compiled for its G.
+  constexpr int GM = HD == 256 ? 8 : 4;
+  const int G = nh / nkv;
   constexpr int DPL = HD / 32, VB = 4;
   constexpr StrataLayout SL(HD, BITS);
   constexpr int W = SL.kwords();
   constexpr uint32_t FULL = 0xffffffffu;
-  __shared__ __align__(16) float Qs[G][HD];
-  __shared__ float s_qsum[G];
-  __shared__ float s_m[4][G], s_l[4][G];
-  __shared__ float s_acc[4][G][HD];
+  __shared__ __align__(16) float Qs[GM][HD];
+  __shared__ float s_qsum[GM];
+  __shared__ float s_m[4][GM], s_l[4][GM];
+  __shared__ float s_acc[4][GM][HD];
   // A grid of some of the splits (a chunk of a copy in host memory, StrataChunks): split `first_split` its first.
   const int r = blockIdx.x, kvh = blockIdx.y, split = int(blockIdx.z) + first_split;
   const int splits = total_splits ? total_splits : int(gridDim.z);
@@ -116,9 +121,9 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
     s_qsum[threadIdx.x] = s;
   }
   __syncthreads();
-  float acc[G][DPL], m[G], lp[G];
+  float acc[GM][DPL], m[GM], lp[GM];
 #pragma unroll
-  for (int g = 0; g < G; ++g) {
+  for (int g = 0; g < GM; ++g) {
     m[g] = -INFINITY;
     lp[g] = 0.f;
 #pragma unroll
@@ -130,7 +135,7 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
     for (int t = t0 + ((warp - t0) & 3); t <= t1; t += 4) {
       const int j = (t << 5) + lane;
       const int kn = min(32, ke - (t << 5));
-      float sc[G];
+      float sc[GM];
       if (j < ke) {
         const uint32_t* kw = kv.kq + strata_words_at(j, kvh, nkv, int(words));
         const float2 sl = __half22float2(kv.kqs[size_t(j) * nkv + kvh]);
@@ -144,14 +149,15 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
           SL.k_at((d >> 1) & 3, d >> 3, &w, &s);
           return code_mant<BITS>(wv[w], (d & 1) * 16 + s * BITS);
         };
-        float dot[G];
+        float dot[GM];
 #pragma unroll
-        for (int g = 0; g < G; ++g) dot[g] = 0.f;
+        for (int g = 0; g < GM; ++g) dot[g] = 0.f;
 #pragma unroll
         for (int d = 0; d < HD; d += 4) {  // four codes against a float4 of each query (one shared load, not four)
           const float c0 = kcode(d), c1 = kcode(d + 1), c2 = kcode(d + 2), c3 = kcode(d + 3);
 #pragma unroll
-          for (int g = 0; g < G; ++g) {
+          for (int g = 0; g < GM; ++g) {
+            if (g >= G) break;
             const float4 a = *reinterpret_cast<const float4*>(&Qs[g][d]);
             float s = dot[g];
             s = __fmaf_rn(a.x, c0, s);
@@ -164,7 +170,8 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
         const float a = __fmul_rn(sl.y, float(1 << BITS)), b = __fsub_rn(__fmaf_rn(0.5f, sl.y, sl.x), a);
         const int dist = P->position + r - j;
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
+        for (int g = 0; g < GM; ++g) {
+          if (g >= G) break;
           float s = __fmul_rn(__fmaf_rn(a, dot[g], __fmul_rn(b, s_qsum[g])), scale);
           if (rel.btab && dist >= 0 && dist < rel.extent)
             s = __fadd_rn(s, __ldg(rel.btab + (size_t(r) * nh + kvh * G + g) * rel.extent + dist));
@@ -172,12 +179,13 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
         }
       } else {
 #pragma unroll
-        for (int g = 0; g < G; ++g) sc[g] = -INFINITY;
+        for (int g = 0; g < GM; ++g) sc[g] = -INFINITY;
       }
       // The pair's log-sum-exp per query head, from its even lane.
       if (lse) {
 #pragma unroll
-        for (int g = 0; g < G; ++g) {
+        for (int g = 0; g < GM; ++g) {
+          if (g >= G) break;
           const float o = __shfl_xor_sync(FULL, sc[g], 1);
           if (!(lane & 1) && j < ke) {
             const float mx = fmaxf(sc[g], o);
@@ -186,9 +194,10 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
           }
         }
       }
-      float pj[G];
+      float pj[GM];
 #pragma unroll
-      for (int g = 0; g < G; ++g) {
+      for (int g = 0; g < GM; ++g) {
+        if (g >= G) break;
         float mt = sc[g];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(FULL, mt, o));
@@ -227,7 +236,8 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
 #pragma unroll
           for (int e = 0; e < DPL; ++e) vf[e] = __fmaf_rn(va_, code_mant<BITS>(vc[b][e], vat[e]), vb_);
 #pragma unroll
-          for (int g = 0; g < G; ++g) {
+          for (int g = 0; g < GM; ++g) {
+            if (g >= G) break;
             const float p = __shfl_sync(FULL, pj[g], k0 + b);
 #pragma unroll
             for (int e = 0; e < DPL; ++e) acc[g][e] = __fmaf_rn(p, vf[e], acc[g][e]);
@@ -238,7 +248,8 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
   }
   // The warps' partial sums in order, as the grouped kernel.
 #pragma unroll
-  for (int g = 0; g < G; ++g) {
+  for (int g = 0; g < GM; ++g) {
+    if (g >= G) break;
     float l = lp[g];
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) l += __shfl_xor_sync(FULL, l, o);
@@ -250,7 +261,7 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
     for (int e = 0; e < DPL; ++e) s_acc[warp][g][lane * DPL + e] = acc[g][e];
   }
   __syncthreads();
-  __shared__ float s_f[4][G], s_M[G], s_L[G];
+  __shared__ float s_f[4][GM], s_M[GM], s_L[GM];
   if (threadIdx.x < G) {
     const int g = threadIdx.x;
     float M = -INFINITY;
@@ -2352,7 +2363,7 @@ void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, in
       v.kqs = chunks->view[c].kqs;
       v.vqs = chunks->view[c].vqs;
       if (n > 0 && cores)
-        k_strata_scan<HD, G, BITS, Compact><<<dim3(rows, nkv, n), 128, 0, st>>>(q, v, nh, nkv, scale, P, partial, slots,
+        k_strata_scan<HD, BITS, Compact><<<dim3(rows, nkv, n), 128, 0, st>>>(q, v, nh, nkv, scale, P, partial, slots,
                                                                           sc.lse, sc.lse_stride, rel, s0, splits);
       else if (n > 0)
         launch_scan_mma(v, s0, n, true);
@@ -2360,7 +2371,7 @@ void launch_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh, in
     }
   } else if (cores) {  // the float32 scan (measurement): 64 splits measured slower than 32 (3.03 against 2.70 ms a step)
     splits = std::min(slots, kAttnCoresSplits);
-    k_strata_scan<HD, G, BITS, Compact><<<dim3(rows, nkv, splits), 128, 0, st>>>(q, kv, nh, nkv, scale, P, partial, slots,
+    k_strata_scan<HD, BITS, Compact><<<dim3(rows, nkv, splits), 128, 0, st>>>(q, kv, nh, nkv, scale, P, partial, slots,
                                                                          sc.lse, sc.lse_stride, rel);
   } else if (second_ready) {
     // Each block keeps the original split, key order and partial output slot. The first grid can read its
