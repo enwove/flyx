@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/pool_layout.h"
+#include "core/plan/manifest_objects.h"
 
 #include <algorithm>
 #include <climits>
@@ -20,11 +21,6 @@ using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
 
 namespace {
-
-bool packable_kind(ObjectKind k) {
-  return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-         k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
-}
 
 // Watermark zones, lowest offset first.
 enum Zone : int { kDrafter = 0, kHead = 1, kLayer = 2, kEmbed = 3 };
@@ -79,7 +75,7 @@ std::string collect_entries(const ResourceManifest& m, const PoolLayoutRequest& 
       fixed_objects->push_back(id);
       continue;
     }
-    if (!packable_kind(o.kind)) return "object '" + o.name + "' is not a kind a decode phase pool holds";
+    if (!is_weight_object_kind(o.kind)) return "object '" + o.name + "' is not a kind a decode phase pool holds";
     if (o.bytes == 0) continue;
     const Zone z = zone_of(o);
     entries->push_back({id, z, z == kLayer ? o.owner.index : 0, o.kind == ObjectKind::expert_group ? 0 : 1,
@@ -1024,7 +1020,7 @@ std::string validate_pool_layout(const ResourceManifest& m, const PoolLayout& la
     if (seen[size_t(s.object_id)]++) return at + " repeats object " + std::to_string(s.object_id);
     const ResourceObject& o = m.objects[size_t(s.object_id)];
     if (pool_layout_fixed_kind(o.kind)) return at + " packs persistent state '" + o.name + "' that keeps a fixed VA";
-    if (!packable_kind(o.kind)) return at + " packs '" + o.name + "', not a decode pool kind";
+    if (!is_weight_object_kind(o.kind)) return at + " packs '" + o.name + "', not a decode pool kind";
     if (s.bytes != o.bytes || s.bytes == 0) return at + " bytes differ from object '" + o.name + "'";
     if (s.offset % alignment != 0) return at + " is not aligned";
     if (s.offset < prev_end) return at + " overlaps or precedes the slot before it";

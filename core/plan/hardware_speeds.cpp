@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/manifest_objects.h"
 
 #include <algorithm>
 #include <array>
@@ -1041,12 +1042,6 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
 
 namespace {
 
-bool is_weight_read_kind(interfaces::ObjectKind k) {
-  using interfaces::ObjectKind;
-  return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-         k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
-}
-
 bool is_kv_read_kind(interfaces::ObjectKind k) {
   return k == interfaces::ObjectKind::kv_exact || k == interfaces::ObjectKind::kv_draft;
 }
@@ -1074,7 +1069,7 @@ bool append_step_hbm_credits(const interfaces::ResourceManifest& m, const interf
   if (w.use_read_bytes.empty()) {
     for (const auto& u : st.uses) {
       interfaces::ObjectKind k;
-      if (kind_of(u, &k) && (is_weight_read_kind(k) || is_kv_read_kind(k))) {
+      if (kind_of(u, &k) && (is_weight_object_kind(k) || is_kv_read_kind(k))) {
         ++out->hbm_unattributed_steps;
         break;
       }
@@ -1092,7 +1087,7 @@ bool append_step_hbm_credits(const interfaces::ResourceManifest& m, const interf
     if (!std::isfinite(b) || b < 0.0) return refuse("a use_read_bytes entry is negative or not finite");
     if (b == 0.0) continue;
     interfaces::ObjectKind k;
-    if (kind_of(st.uses[i], &k) && is_weight_read_kind(k)) {
+    if (kind_of(st.uses[i], &k) && is_weight_object_kind(k)) {
       weight_sum += b;
     } else if (kind_of(st.uses[i], &k) && is_kv_read_kind(k)) {
       kv_sum += b;

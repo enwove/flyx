@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/hand_plan.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/pageable_stage.h"
 
 #include <algorithm>
@@ -474,8 +475,7 @@ void apply_pinned_object_keys(const ResourceManifest& manifest, const std::unord
   if (!wp || wp->host_pageable.empty() || pinned_keys.empty()) return;
   for (const auto& o : manifest.objects) {
     if (size_t(o.id) >= wp->host_pageable.size()) continue;
-    const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-    if (pinned_keys.count(k) > 0) wp->host_pageable[size_t(o.id)] = 0;
+    if (pinned_keys.count(unscoped_object_key_of(o)) > 0) wp->host_pageable[size_t(o.id)] = 0;
   }
 }
 

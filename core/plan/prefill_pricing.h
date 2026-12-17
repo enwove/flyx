@@ -57,7 +57,7 @@ inline uint64_t decode_placement_key(const interfaces::ResourceObject& o, std::o
     const auto key = [&](uint64_t id) { return interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, id); };
     if (!o.key || o.key == key(o.session_id)) return key(*session);
   }
-  return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
+  return object_key_of(o);
 }
 
 // Everything one (work, shape) is priced against, read once.

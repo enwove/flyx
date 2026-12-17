@@ -21,6 +21,7 @@
 #include "core/interfaces/op_sizing.h"
 #include "models/common/decoder_tree.h"
 #include "models/common/expert_prior.h"
+#include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
@@ -581,16 +582,7 @@ interfaces::ModelPassLayers Inkling2::pass_layers() const {
 
 namespace {
 
-uint64_t view_bytes(const flyx_tensor_view* t) { return t ? t->nbytes : 0; }
-
-uint64_t view_numel_local(const flyx_tensor_view* t) {
-  if (!t) return 0;
-  uint64_t n = 1;
-  for (int di = 0; di < t->ndim; ++di) n *= uint64_t(t->shape[di]);
-  return n;
-}
-
-uint64_t align256(uint64_t b) { return interfaces::op_sizing::align_up(b, interfaces::op_sizing::kBufferAlignBytes); }
+using common::sizing::align256;
 
 uint64_t packed_dense_weight_bytes(const flyx_model_desc& d, int wi, const char* suffix) {
   uint64_t b = common::packed_weight_bytes(d, wi);
@@ -625,7 +617,7 @@ void populate_layer_weights(const flyx_model_desc& d, const std::vector<uint8_t>
     if (!dot || *dot != '.' || p < 0 || p >= n_phys) continue;
     PhysicalLayerSpec& ls = (*layers)[size_t(p)];
     const char* suffix = dot + 1;
-    const uint64_t bytes = view_bytes(weight.t) + view_bytes(weight.scale) + view_bytes(weight.scale2);
+    const uint64_t bytes = common::tensor_bytes(d, w);
     if (std::strstr(suffix, "_exps") != nullptr) {
       ls.expert_bytes += bytes;
       if (std::strstr(suffix, "gate_up_exps.weight") != nullptr ||
@@ -700,12 +692,8 @@ void Inkling2::ensure_model_tree() const {
       ls.top_k = m.top_k;
       ls.inter = m.inter;
       ls.has_q8_dense = false;
-      int a_rank = 0;
-      for (const auto& lr : a.lora) a_rank = std::max(a_rank, lr.rank);
-      int m_rank = 0;
-      for (const auto& lr : m.lora) m_rank = std::max(m_rank, lr.rank);
-      ls.lora_rank = a_rank;
-      ls.moe_lora_rank = m_rank;
+      ls.lora_rank = common::max_lora_rank(a.lora);
+      ls.moe_lora_rank = common::max_lora_rank(m.lora);
       // The physical layer's adapters (every visit reads the same ones; the carve holds them once) as the backend carves
       // them: the padded rank, zeros for the block's unadapted linears (adapter_sizing).  The carve pins their blocks.
       ls.attn_dense_bytes += interfaces::adapter_sizing::block_bytes(d, visits_[v].attn);
@@ -719,12 +707,10 @@ void Inkling2::ensure_model_tree() const {
     uint64_t embed_norm = 0, head_norm = 0;
     for (int b = 0; b < d.n_blocks; ++b) {
       if (d.blocks[b].kind == FLYX_BLOCK_EMBED && d.blocks[b].embed.has_norm && d.blocks[b].embed.norm.w >= 0) {
-        const auto* t = d.weights[d.blocks[b].embed.norm.w].t;
-        embed_norm = align256(std::max(view_bytes(t), view_numel_local(t) * sizeof(float)));
+        embed_norm = common::norm_vector_bytes(d.weights[d.blocks[b].embed.norm.w].t);
       }
       if (d.blocks[b].kind == FLYX_BLOCK_HEAD && d.blocks[b].head.norm.w >= 0) {
-        const auto* t = d.weights[d.blocks[b].head.norm.w].t;
-        head_norm = align256(std::max(view_bytes(t), view_numel_local(t) * sizeof(float)));
+        head_norm = common::norm_vector_bytes(d.weights[d.blocks[b].head.norm.w].t);
       }
     }
     spec.embed_bytes = align256(layers.embed_bytes) + embed_norm;

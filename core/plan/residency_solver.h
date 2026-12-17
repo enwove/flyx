@@ -35,6 +35,7 @@
 #include "core/interfaces/layer_work.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
@@ -269,8 +270,6 @@ bool export_hand_plan(const interfaces::ResourceManifest& manifest, const WalkPl
                       const std::string& name, const std::string& model, const std::string& description,
                       HandPlan* plan, std::string* json, std::string* err);
 
-// True for weight object kinds whose residency/host-tier the solver decides.
-bool is_weight_object_kind(interfaces::ObjectKind kind);
 
 class HardwareSpeeds;
 

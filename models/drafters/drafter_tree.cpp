@@ -82,8 +82,7 @@ std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b) {
 
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                                                     const std::function<uint64_t(int)>& bytes) {
-  auto align256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
-  auto aligned_buf = [&](uint64_t b) { return align256(b) + 2 * op_sizing::kBufferAlignBytes; };
+  auto aligned_buf = [](uint64_t b) { return common::sizing::align256(b) + 2 * op_sizing::kBufferAlignBytes; };
   auto sum = [&](std::initializer_list<int> ws) {
     uint64_t b = 0;
     for (int w : ws) b += bytes(w);
@@ -371,13 +370,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
   bool window_ctx_only = true;
   int window_ctx = 0;
   auto add_kv = [&](int n_kv, int head_dim, int window) {
-    KvCache kv{};
-    kv.n_kv = n_kv;
-    kv.head_dim = head_dim;
-    kv.window = window;
-    kv.allow_fp8 = false;
-    const int i = int(dr.states.size());
-    dr.states.push_back({"drafter K/V " + std::to_string(i), kv, ObjectKind::kv_exact, true, i});
+    common::ModelTreeBuilder::add_drafter_kv_state(dr, n_kv, head_dim, window);
   };
   auto merge_dims = [&](int hidden, int n_heads, int n_kv, int head_dim, int inter, int layers, int top_k, int vocab) {
     any = true;
@@ -449,21 +442,8 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
   dr.dims.lora_rank = stage_taps;
   dr.dims.sliding_window = window_ctx_only ? window_ctx : 0;
   const flyx_dtype dtype = ws.q8_parts ? FLYX_DT_GGML_Q8_0 : embed_dtype;
-  const std::vector<DrafterWeightPart> parts =
-      drafter_weight_parts(d, [&d](int w) { return common::packed_weight_bytes(d, w); });
-  for (size_t k = 0; k < parts.size(); ++k) {
-    WeightBlock w;
-    w.name = parts[k].name;
-    w.kind = ObjectKind::drafter_weights;
-    w.bytes = parts[k].bytes;
-    w.dtype = dtype;
-    w.part = int(k);
-    w.read_by_context = parts[k].read_by_context;
-    w.context_reads_target_head = parts[k].context_reads_target_head;
-    w.embed_read = parts[k].draft_embed_read;
-    w.context_embed_read = parts[k].context_embed_read;
-    dr.weights.push_back(std::move(w));
-  }
+  common::ModelTreeBuilder::add_drafter_weight_blocks(
+      dr, drafter_weight_parts(d, [&d](int w) { return common::packed_weight_bytes(d, w); }), dtype);
   dr.scratch_fn = [ws, stage_taps, generic_ctx](int rows, bool) -> std::vector<WorkspaceOp> {
     uint64_t b = op_sizing::drafter_context_workspace_bytes(rows, ws, stage_taps);
     if (generic_ctx) b = std::max(b, op_sizing::generic_workspace_bytes(rows, ws, /*prefill=*/true));

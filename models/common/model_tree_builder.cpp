@@ -41,7 +41,7 @@ using interfaces::WeightBlock;
 using interfaces::WorkspaceOp;
 namespace op_sizing = interfaces::op_sizing;
 
-uint64_t u(int64_t v) { return v > 0 ? uint64_t(v) : 0; }
+using sizing::u;
 
 EmbedRead wider_embed_read(EmbedRead a, EmbedRead b) { return uint8_t(a) >= uint8_t(b) ? a : b; }
 
@@ -51,11 +51,6 @@ std::vector<int> slice_rows(int rows, int sub) {
   for (int at = 0; at < rows; at += sub) out.push_back(std::min(sub, rows - at));
   return out;
 }
-
-struct EncodedTap {
-  int after_visits = 0;
-  bool normed = false;
-};
 
 }  // namespace
 
@@ -174,11 +169,48 @@ void ModelTreeBuilder::add_recurrent_state(ModuleNode& attn, std::string name, c
   attn.states.push_back({std::move(name), state, ObjectKind::recurrent_state, true, 0});
 }
 
+void ModelTreeBuilder::add_dense_weights(ModuleNode& node, std::string name, uint64_t bytes, flyx_dtype dtype,
+                                         int part) {
+  WeightBlock w;
+  w.name = std::move(name);
+  w.kind = ObjectKind::dense_weights;
+  w.bytes = bytes;
+  w.dtype = dtype;
+  w.part = part;
+  node.weights.push_back(std::move(w));
+}
+
+void ModelTreeBuilder::add_drafter_kv_state(ModuleNode& drafter, int n_kv, int head_dim, int window) {
+  KvCache kv;
+  kv.n_kv = n_kv;
+  kv.head_dim = head_dim;
+  kv.window = window;
+  kv.allow_fp8 = false;  // drafter K/V stays binary16
+  const int i = int(drafter.states.size());
+  drafter.states.push_back({"drafter K/V " + std::to_string(i), kv, ObjectKind::kv_exact, true, i});
+}
+
+void ModelTreeBuilder::add_feature_tap_input(ModuleNode& drafter, std::string name, int hidden, int after_visits,
+                                             bool normed) {
+  drafter.inputs.push_back({std::move(name), HiddenVector{hidden, FLYX_DT_F32}, ObjectKind::feature_tap, false,
+                            encode_feature_tap(after_visits, normed)});
+}
+
 const ModuleNode* find_child(const ModuleNode& node, ModuleKind kind) {
   for (const auto& c : node.children) {
     if (c.kind == kind) return &c;
   }
   return nullptr;
+}
+
+const ModuleNode* layer_mixer(const ModuleNode& layer) {
+  const ModuleNode* m = find_child(layer, ModuleKind::attention);
+  return m ? m : find_child(layer, ModuleKind::gdn);
+}
+
+const ModuleNode* layer_ffn(const ModuleNode& layer) {
+  const ModuleNode* f = find_child(layer, ModuleKind::moe);
+  return f ? f : find_child(layer, ModuleKind::mlp);
 }
 
 uint64_t sum_node_weight_bytes(const ModuleNode& node) {
@@ -187,15 +219,32 @@ uint64_t sum_node_weight_bytes(const ModuleNode& node) {
   return total;
 }
 
+std::vector<WorkspaceOp> drafter_context_workspace_ops(const ModuleNode& tree, const ModuleNode& drafter, int rows,
+                                                       int gemm_k, bool q8_gemm) {
+  const auto& dd = drafter.dims;
+  const uint64_t H = u(tree.dims.hidden);
+  const uint64_t eff_cx = std::max(u(dd.hidden), u(tree.dims.gdn_nk));
+  const uint64_t eff_ckv = std::max(2 * u(dd.n_kv) * u(dd.head_dim), u(tree.dims.gdn_nv));
+  const uint64_t cx_b = sizing::align256(u(rows) * eff_cx * sizeof(float));
+  const uint64_t ckv_b = sizing::align256(u(rows) * eff_ckv * sizeof(float));
+  const uint64_t hp_b = sizing::align256(u(rows) * H * sizeof(float));
+  const uint64_t stage_b =
+      dd.lora_rank > 0
+          ? sizing::align256(std::min<uint64_t>(u(rows), 256) * u(dd.lora_rank) * H * sizeof(float))
+          : 0;
+  const uint64_t ctx_bufs = cx_b + ckv_b + hp_b + stage_b;
+  const uint64_t ctx_scratch = op_sizing::gemm_scratch_bytes(rows, gemm_k, q8_gemm);
+  const uint64_t ws_b = ctx_bufs + ctx_scratch;
+  return {{"context", ws_b, {{"context", ctx_bufs}, {"GEMM staging", ctx_scratch}}}};
+}
+
 UnfoldedTree unfold_model_tree(const ModuleNode& tree) {
   UnfoldedTree out;
 
   auto record_layer_visit = [&](const ModuleNode& layer, int pass, bool in_loop, bool is_prelude_entry,
                                 bool is_next_entry) {
-    const ModuleNode* attn = find_child(layer, ModuleKind::attention);
-    if (!attn) attn = find_child(layer, ModuleKind::gdn);
-    const ModuleNode* ffn = find_child(layer, ModuleKind::moe);
-    if (!ffn) ffn = find_child(layer, ModuleKind::mlp);
+    const ModuleNode* attn = layer_mixer(layer);
+    const ModuleNode* ffn = layer_ffn(layer);
     if (!attn && !ffn) return;
 
     UnfoldedVisit uv;
@@ -367,12 +416,10 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   std::vector<int> drafter_kv;
   std::vector<uint64_t> drafter_row_bytes;
   int64_t tap_ring_rows = 0;
-  std::vector<EncodedTap> taps_spec;
+  std::vector<FeatureTap> taps_spec;
   if (unfolded.drafter_node) {
     for (const auto& inp : unfolded.drafter_node->inputs) {
-      if (inp.object_kind == ObjectKind::feature_tap) {
-        taps_spec.push_back({inp.part / 2, (inp.part & 1) != 0});
-      }
+      if (inp.object_kind == ObjectKind::feature_tap) taps_spec.push_back(decode_feature_tap(inp.part));
     }
   }
   if (!opts.target_weights_only && req.speculation && unfolded.drafter_node && !unfolded.drafter_node->weights.empty()) {
@@ -453,10 +500,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   m.objects.reserve(estimate);
 
   for (const auto& [p, layer_node] : unfolded.phys_layer_nodes) {
-    const ModuleNode* attn_node = find_child(*layer_node, ModuleKind::attention);
-    if (!attn_node) attn_node = find_child(*layer_node, ModuleKind::gdn);
-    const ModuleNode* ffn_node = find_child(*layer_node, ModuleKind::moe);
-    if (!ffn_node) ffn_node = find_child(*layer_node, ModuleKind::mlp);
+    const ModuleNode* attn_node = layer_mixer(*layer_node);
+    const ModuleNode* ffn_node = layer_ffn(*layer_node);
 
     const uint64_t attn_dense_bytes = attn_node ? sum_node_weight_bytes(*attn_node) : 0;
     const uint64_t ffn_dense_bytes = ffn_node ? sum_node_weight_bytes(*ffn_node) : 0;
@@ -533,9 +578,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       // K and V are separate objects (part 0/1), each [data plane slots][scale plane slots]: the backend's
       // KvRef holds one pointer per plane, so the walk's ranges and the kernels' slot indexing name the same bytes.
       const bool fp8 = uv.kv_spec.uses_fp8(req);
-      const uint64_t prow =
-          uint64_t(std::max(uv.kv_spec.n_kv, 0)) * uint64_t(std::max(uv.kv_spec.head_dim, 0)) * (fp8 ? 1 : 2);
-      const uint64_t srow = fp8 ? uint64_t(std::max(uv.kv_spec.n_kv, 0)) * sizeof(float) : 0;
+      const auto [prow, srow] = kv_plane_rows(uv.kv_spec.n_kv, uv.kv_spec.head_dim, fp8);
       const int64_t slots = std::max<int64_t>(uv.kv_spec.total_slots(req), 0);
       const uint64_t plane_bytes = uint64_t(slots) * (prow + srow);
       const int slices = 1;
@@ -632,6 +675,11 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       }
     }
   }
+
+  // A use of the whole object (a weight read every step, the mover's staging).
+  auto add_whole_use = [&](ResourceStep& st, int obj, Access acc = Access::read) {
+    st.uses.push_back({obj, 0, m.objects[size_t(obj)].bytes, acc, 0, 0, 0, 0});
+  };
 
   auto add_experts = [&](ResourceStep& st, int layer, const StepContext& ctx) {
     const auto& uses = experts[layer];
@@ -750,10 +798,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           visit_indexed ? kv_draft_specs[size_t(v)].sparse_read_ratio(std::max<int64_t>(ctx.pos_end, 1)) : 1.0;
       if (uv.has_kv && kv_obj[size_t(v)] >= 0) {
         const uint64_t rb = uv.kv_spec.row_bytes(req);
-        const bool fp8 = uv.kv_spec.uses_fp8(req);
-        const uint64_t prow =
-            uint64_t(std::max(uv.kv_spec.n_kv, 0)) * uint64_t(std::max(uv.kv_spec.head_dim, 0)) * (fp8 ? 1 : 2);
-        const uint64_t srow = fp8 ? uint64_t(std::max(uv.kv_spec.n_kv, 0)) * sizeof(float) : 0;
+        const auto [prow, srow] = kv_plane_rows(uv.kv_spec.n_kv, uv.kv_spec.head_dim, uv.kv_spec.uses_fp8(req));
         const uint64_t scale_base = uint64_t(std::max<int64_t>(uv.kv_spec.total_slots(req), 0)) * prow;
         for (const ValidSpan& sp : uv.kv_spec.valid_spans(req, ctx)) {
           if (rb == 0) continue;
@@ -805,8 +850,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       st.kind = StepKind::drafter_round;
       st.name = "drafter round";
       st.rows = B;
-      for (int w : drafter_w)  // the round runs every drafter layer: it reads every part
-        st.uses.push_back({w, 0, m.objects[size_t(w)].bytes, Access::read, 0, 0, 0, 0});
+      for (int w : drafter_w) add_whole_use(st, w);  // the round runs every drafter layer: it reads every part
       for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
         const uint64_t d_row = drafter_row_bytes[ki];
         const uint64_t d_bytes = m.objects[size_t(drafter_kv[ki])].bytes;
@@ -866,8 +910,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.rows = ctx.rows;
         stamp_position(st, ctx);
 
-        const int d_obj = dense_combined_obj[p];
-        st.uses.push_back({d_obj, 0, m.objects[size_t(d_obj)].bytes, Access::read, 0, 0, 0, 0});
+        add_whole_use(st, dense_combined_obj[p]);
 
         add_experts(st, p, ctx);
 
@@ -885,8 +928,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         }
         add_tap_uses(st, v + 1, false, ctx);
 
-        if (gather >= 0) st.uses.push_back({gather, 0, m.objects[size_t(gather)].bytes, Access::read_write, 0, 0, 0, 0});
-        if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
+        if (gather >= 0) add_whole_use(st, gather, Access::read_write);
+        if (ring >= 0) add_whole_use(st, ring, Access::read_write);
 
         st.workspace_ops = compute_attn_ws(uv, ctx.rows);
         for (auto& op : compute_ffn_ws(uv, ctx.rows)) st.workspace_ops.push_back(std::move(op));
@@ -922,9 +965,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           add_hv_use(st, co.pending[size_t(V) - 1], hv_hidden, ctx, Access::read);
         }
         add_tap_uses(st, V, true, ctx);
-        if ((ctx.is_last_slice || has_post_norm_tap) && head_w >= 0) {
-          st.uses.push_back({head_w, 0, head_weight_bytes, Access::read, 0, 0, 0, 0});
-        }
+        if ((ctx.is_last_slice || has_post_norm_tap) && head_w >= 0) add_whole_use(st, head_w);
         if (ctx.is_last_slice) add_embed_read(st, head_embed_read, ctx.rows);
         std::vector<WorkspaceOp> ops;
         if (unfolded.head_node->scratch_fn) ops = unfolded.head_node->scratch_fn(ctx.rows, prefill);
@@ -944,10 +985,6 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       if (!(prefill && req.speculation && unfolded.drafter_node && !drafter_w.empty())) return;
       if (!any_drafter_context_part && !drafter_context_reads_target_head && drafter_kv.empty() && co.taps.empty())
         return;
-      const auto& dd = unfolded.drafter_node->dims;
-      const int dh = dd.hidden;
-      const int dnkv = dd.n_kv;
-      const int dhd = dd.head_dim;
       for (int s = 0; s < S; ++s) {
         StepContext ctx = make_step_ctx(s, -1, 0);
         // A slice before the rows the taps hold runs no context (the ring keeps none of its rows); one across their
@@ -963,14 +1000,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.slice = s;
         st.rows = ctx.rows;
         stamp_position(st, ctx);
-        for (size_t k = 0; k < drafter_w.size(); ++k) {  // only the parts the context step reads
-          if (!drafter_w_context[k]) continue;
-          const int w = drafter_w[k];
-          st.uses.push_back({w, 0, m.objects[size_t(w)].bytes, Access::read, 0, 0, 0, 0});
-        }
-        if (drafter_context_reads_target_head && head_w >= 0) {
-          st.uses.push_back({head_w, 0, m.objects[size_t(head_w)].bytes, Access::read, 0, 0, 0, 0});
-        }
+        for (size_t k = 0; k < drafter_w.size(); ++k)  // only the parts the context step reads
+          if (drafter_w_context[k]) add_whole_use(st, drafter_w[k]);
+        if (drafter_context_reads_target_head && head_w >= 0) add_whole_use(st, head_w);
         add_embed_read(st, drafter_context_embed_read, ctx.rows);  // an MTP context gathers its rows' tokens
         for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
           const uint64_t d_row = drafter_row_bytes[ki];
@@ -984,22 +1016,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         } else if (unfolded.drafter_node->scratch_fn) {
           st.workspace_ops = unfolded.drafter_node->scratch_fn(ctx.rows, prefill);
         } else {
-          const uint64_t eff_cx = std::max(u(dh), u(tree.dims.gdn_nk));
-          const uint64_t eff_ckv = std::max(2 * u(dnkv) * u(dhd), u(tree.dims.gdn_nv));
-          const uint64_t cx_b = op_sizing::align_up(u(ctx.rows) * eff_cx * sizeof(float), op_sizing::kBufferAlignBytes);
-          const uint64_t ckv_b =
-              op_sizing::align_up(u(ctx.rows) * eff_ckv * sizeof(float), op_sizing::kBufferAlignBytes);
-          const uint64_t hp_b = op_sizing::align_up(u(ctx.rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
-          const uint64_t stage_b =
-              dd.lora_rank > 0 ? op_sizing::align_up(std::min<uint64_t>(u(ctx.rows), 256) * u(dd.lora_rank) * u(H) *
-                                                         sizeof(float),
-                                                     op_sizing::kBufferAlignBytes)
-                               : 0;
-          const uint64_t ctx_bufs = cx_b + ckv_b + hp_b + stage_b;
-          const uint64_t ctx_scratch =
-              op_sizing::gemm_scratch_bytes(ctx.rows, std::max(dh, H), tree.dims.hc);
-          const uint64_t ws_b = ctx_bufs + ctx_scratch;
-          st.workspace_ops = {{"context", ws_b, {{"context", ctx_bufs}, {"GEMM staging", ctx_scratch}}}};
+          st.workspace_ops = drafter_context_workspace_ops(tree, *unfolded.drafter_node, ctx.rows,
+                                                           std::max(unfolded.drafter_node->dims.hidden, H),
+                                                           tree.dims.hc);
         }
         m.steps.push_back(std::move(st));
       }

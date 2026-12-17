@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "core/plan/manifest_keys.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/unified_planner.h"
 
 namespace flyx::plan {
@@ -16,10 +17,6 @@ namespace {
 using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
-
-uint64_t key_of(const ResourceObject& o) {
-  return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
-}
 
 bool has(const std::unordered_set<uint64_t>* s, uint64_t k) { return s && s->count(k) != 0; }
 
@@ -107,7 +104,7 @@ bool project_by_manifest(const WalkSource& src, const ResourceManifest& target, 
       out->error = "walk projection: source manifest object ids are not positions";
       return false;
     }
-    if (!source_id.insert(key_of(o), int(i))) {
+    if (!source_id.insert(object_key_of(o), int(i))) {
       out->error = "walk projection: two source objects share one stable key (" + o.name + ")";
       return false;
     }
@@ -349,7 +346,7 @@ PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManif
         out.error = "walk projection: target manifest object ids are not positions";
         return out;
       }
-      tkeys[i] = key_of(o);
+      tkeys[i] = object_key_of(o);
       if (!seen.insert(tkeys[i])) {
         out.error = "walk projection: two target objects share one stable key (" + o.name + ")";
         return out;
@@ -369,7 +366,7 @@ PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManif
                          (src.manifest == &target ||
                           std::equal(objects.begin(), objects.end(), target.objects.begin(),
                                      [](const auto& a, const auto& b) {
-                                       return a.id == b.id && key_of(a) == key_of(b);
+                                       return a.id == b.id && object_key_of(a) == object_key_of(b);
                                      }));
     if (aligned) {
       out.source = ProjectionSource::own;

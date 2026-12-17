@@ -213,6 +213,17 @@ struct WalkResult {
   const char* error = nullptr;
 };
 
+// The device pool a walk holds at its peak: the granule-rounded held peak, else the arena peak (a walk without held
+// accounting), else the logical peak.  walk_device_need (core/plan/pageable_stage.h) adds the decode stage beside it.
+inline uint64_t walk_pool_need(const WalkResult& w) {
+  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
+}
+
+// The VRAM a walk holds: its held peak, else its arena peak.
+inline uint64_t walk_held_vram(const WalkResult& w) {
+  return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.arena_peak_bytes;
+}
+
 WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {},
                 const UseTimeline* timeline = nullptr);
 

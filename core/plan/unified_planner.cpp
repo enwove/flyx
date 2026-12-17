@@ -2,6 +2,7 @@
 #include "core/plan/unified_planner.h"
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/host_tier_allocator.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/prefill_equations.h"
 #include "core/plan/prefill_pricing.h"
 #include "core/plan/steady_knapsack_dp.h"
@@ -36,14 +37,8 @@ uint64_t fnv1a_mix(uint64_t h, uint64_t v) {
   return h;
 }
 
-uint64_t object_key_of(const ResourceObject& o) {
-  return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
-}
-
-bool is_weight_kind(ObjectKind k) {
-  return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-         k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
-}
+// object_key_of and the weight kinds: core/plan/manifest_objects.h.
+constexpr auto is_weight_kind = is_weight_object_kind;
 
 std::vector<LayerResidency2D> summarize_layers(const ResourceManifest& m, const WalkPlan& wp,
                                                const std::vector<ObjectLocation>& locs,

@@ -16,13 +16,6 @@ using interfaces::SessionKvGeometry;
 
 constexpr double kMsEps = 1e-9;  // better_plan's tie band
 
-// What check_hand_plan_fit compares with the device budget.
-uint64_t device_need_of(const WalkResult& w) {
-  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
-}
-
-uint64_t held_vram_of(const WalkResult& w) { return w.held_peak_bytes > 0 ? w.held_peak_bytes : w.arena_peak_bytes; }
-
 uint64_t private_ram_of(const WalkResult& w) { return w.host_peak_bytes + w.private_pageable_bytes; }
 
 bool same_shape(const HandPlanShape& a, const HandPlanShape& b) {
@@ -204,7 +197,7 @@ PrefillQuoteKeys keys_of(const PassTiming& t, const WalkResult& w) {
   k.traffic_bytes = w.h2d_total + w.d2h_total + t.stage_bytes_total + t.move_in.h2d_pinned_bytes +
                     t.move_in.h2d_pageable_bytes + t.move_in.d2h_bytes + t.move_in.d2h_pageable_bytes;
   k.private_ram_bytes = private_ram_of(w);
-  k.held_vram_bytes = held_vram_of(w);
+  k.held_vram_bytes = walk_held_vram(w);
   k.pinned_peak_bytes = w.host_peak_bytes;
   return k;
 }
@@ -416,8 +409,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
     // The three peaks against this pass's own budgets.
     PrefillPassPrice pp;
     pp.pass = pf.pass;
-    pp.device_need_bytes = device_need_of(wr);
-    pp.held_vram_bytes = held_vram_of(wr);
+    pp.device_need_bytes = walk_pool_need(wr);  // what check_hand_plan_fit compares with the device budget
+    pp.held_vram_bytes = walk_held_vram(wr);
     pp.pinned_peak_bytes = wr.host_peak_bytes;
     pp.private_ram_bytes = private_ram_of(wr);
     pp.fits = check_hand_plan_fit(wr, m, pf.budgets, nullptr);

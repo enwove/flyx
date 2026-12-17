@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/resource_walk.h"
 #include "core/plan/manifest_keys.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/piece_fifo.h"
 #include "core/plan/pool_layout.h"
 #include "core/plan/stream_arena.h"
@@ -21,11 +22,6 @@ using interfaces::Access;
 using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
-
-bool is_weight_kind(ObjectKind k) {
-  return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-         k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
-}
 
 struct SubUseRange {
   uint64_t r_begin = 0;
@@ -68,11 +64,6 @@ WalkResult invalid(const char* why) {
   r.valid = false;
   r.error = why;
   return r;
-}
-
-uint64_t ceil_granules(uint64_t bytes, uint64_t gran) {
-  if (bytes == 0 || gran == 0) return 0;
-  return (bytes + gran - 1) / gran;
 }
 
 // Simulate the contiguous pinned staging ring FIFO and cursor wrap across a walk to size stage_ring_bytes without
@@ -245,8 +236,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   {
     ManifestKeys seen(m.objects.size());
     for (const ResourceObject& o : m.objects) {
-      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-      if (!seen.insert(k)) return invalid("two objects share the same identity key");
+      if (!seen.insert(unscoped_object_key_of(o))) return invalid("two objects share the same identity key");
     }
   }
 
@@ -257,7 +247,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   if (!options.detail && (!timeline || !timeline->indexes(m))) timeline = &local.emplace(m);
   if (!options.detail && !timeline->valid_references()) return invalid("a use names no object");
   auto whole_weight = [&](size_t id) {
-    return !options.detail && plan.keep[id] != Keep::lent && is_weight_kind(m.objects[id].kind) &&
+    return !options.detail && plan.keep[id] != Keep::lent && is_weight_object_kind(m.objects[id].kind) &&
            (*timeline)[id].whole_reads;
   };
 
@@ -435,7 +425,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   };
   for (const ResourceObject& o : m.objects) {
-    if (!o.persistent || is_weight_kind(o.kind) || o.bytes == 0) continue;
+    if (!o.persistent || is_weight_object_kind(o.kind) || o.bytes == 0) continue;
     if (!slice0_pieces[size_t(o.id)].empty()) collect_piece_uses(o.id, slice0_pieces[size_t(o.id)]);
     if (!extra_pieces.empty()) {
       for (auto it = extra_pieces.lower_bound({o.id, 1}); it != extra_pieces.end() && it->first.first == o.id; ++it) {
@@ -1040,7 +1030,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       // the sparse host granules actually touched (matching ObjectTable::ensure_host_backing_range) across ALL
       // placements (streamed, host_read, and resident host mirrors), rather than full max_ctx VA capacity.
       uint64_t obj_host_bytes = o.bytes;
-      if (o.persistent && !is_weight_kind(o.kind)) {
+      if (o.persistent && !is_weight_object_kind(o.kind)) {
         if (plan.keep[size_t(o.id)] == Keep::streamed && !host_touched_intervals[size_t(o.id)].empty()) {
           obj_host_bytes = granule_union_bytes(host_touched_intervals[size_t(o.id)], host_gran, o.bytes);
         } else if (active_state_partial[size_t(o.id)]) {
@@ -1050,7 +1040,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       r.host_bytes_ever_needed += obj_host_bytes;
       const bool pageable = is_obj_pageable(size_t(o.id));
       int b = 0, e = int(n) - 1;
-      if (!o.persistent && !is_weight_kind(o.kind)) {
+      if (!o.persistent && !is_weight_object_kind(o.kind)) {
         if (host_first_wb[size_t(o.id)] < kNoStep) {
           b = host_first_wb[size_t(o.id)];
           e = std::max(host_last_pull[size_t(o.id)], host_last_wb[size_t(o.id)]);
@@ -1393,10 +1383,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
 namespace {
 
 bool is_active_state_object(const ResourceObject& o) {
-  const bool is_w = o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
-                    o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights ||
-                    o.kind == ObjectKind::drafter_weights;
-  return o.persistent && !is_w && o.bytes > 0;
+  return o.persistent && !is_weight_object_kind(o.kind) && o.bytes > 0;
 }
 
 // Appends the read and write intervals of one use of a state object of `object_bytes` bytes (clamped).
@@ -1545,7 +1532,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   for (const auto& o : manifest.objects) out.names.push_back(o.name);
   for (size_t i = 0; i < manifest.objects.size(); ++i) {
     const auto& o = manifest.objects[i];
-    const uint64_t key = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+    const uint64_t key = unscoped_object_key_of(o);
     uint64_t max_b = o.bytes;
     if (max_object_bytes) {
       const auto it = max_object_bytes->find(key);
@@ -1776,7 +1763,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       const flyx_res_object& fo = out.objects[i];
       if (fo.resident == 0 || fo.bytes == 0) continue;
       lreq.objects.push_back(int(i));
-      if (!is_weight_kind(static_cast<ObjectKind>(fo.kind))) lreq.fixed_va[i] = 1;
+      if (!is_weight_object_kind(static_cast<ObjectKind>(fo.kind))) lreq.fixed_va[i] = 1;
     }
     if (!lreq.objects.empty()) {
       derived_layout = (req.phase == interfaces::ManifestPhase::prefill)
@@ -1911,15 +1898,10 @@ TransitionHostDeltas transition_host_deltas(const interfaces::ResourceManifest& 
   };
   check_plan(outgoing, "outgoing");
   check_plan(incoming, "incoming");
-  auto is_weight = [](interfaces::ObjectKind k) {
-    using interfaces::ObjectKind;
-    return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-           k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
-  };
   TransitionHostDeltas d;
   for (const ResourceObject& o : manifest.objects) {
     const size_t id = size_t(o.id);
-    if (o.bytes == 0 || !is_weight(o.kind)) continue;
+    if (o.bytes == 0 || !is_weight_object_kind(o.kind)) continue;
     if (id < outgoing.host_file_backed.size() && outgoing.host_file_backed[id] != 0) continue;
     const int8_t tier_out = resolved_host_tier(outgoing, o.id);
     const int8_t tier_in = resolved_host_tier(incoming, o.id);

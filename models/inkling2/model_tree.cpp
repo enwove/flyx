@@ -31,12 +31,12 @@ using interfaces::ObjectKind;
 using interfaces::Probabilities;
 using interfaces::RecurrentState;
 using interfaces::TokenIds;
-using interfaces::WeightBlock;
 using interfaces::WorkspaceItem;
 using interfaces::WorkspaceOp;
 namespace op_sizing = interfaces::op_sizing;
 
-uint64_t u(int64_t v) { return v > 0 ? uint64_t(v) : 0; }
+using common::sizing::align256;
+using common::sizing::u;
 
 uint64_t items_total(const std::vector<WorkspaceItem>& items) {
   uint64_t sum = 0;
@@ -44,7 +44,24 @@ uint64_t items_total(const std::vector<WorkspaceItem>& items) {
   return sum;
 }
 
-uint64_t a256(uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); }
+// A looped visit's loop control on `rows` rows: its concatenated and gated inputs, the gate and the gate's scratch.
+std::vector<WorkspaceItem> loop_control_items(int rows, int hidden, int loop_rank) {
+  const uint64_t ctrl_half = align256(u(rows) * 2 * u(hidden) * sizeof(float));
+  return {
+      {"concatenated inputs", ctrl_half},
+      {"gated inputs", ctrl_half},
+      {"gate", align256(u(rows) * u(loop_rank) * sizeof(float))},
+      {"gate scratch", align256(op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank))},
+  };
+}
+
+// The model's adapters (LoRA) on `r` rows: their projections, and their partials (at most 128 rows at a time).
+void add_adapter_items(std::vector<WorkspaceItem>* items, uint64_t r, int lora_floats, int lora_part_floats) {
+  if (lora_floats > 0) items->push_back({"adapter projections", align256(r * u(lora_floats) * sizeof(float))});
+  if (lora_part_floats > 0)
+    items->push_back(
+        {"adapter partials", align256(std::min<uint64_t>(r, 128) * u(lora_part_floats) * sizeof(float))});
+}
 
 bool is_moe_dense_tensor(const char* suffix) {
   return std::strncmp(suffix, "ffn_", 4) == 0 || std::strncmp(suffix, "exp_probs_", 10) == 0 ||
@@ -67,32 +84,24 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
       looped ? std::max<uint64_t>({2 * H, q_dim, u(model_k_max)}) : std::max<uint64_t>(H, q_dim);
 
   std::vector<WorkspaceItem> loop_items;
-  uint64_t ctrl_total_b = 0;
-  if (looped) {
-    const uint64_t ctrl_half = a256(r * 2 * H * sizeof(float));
-    loop_items = {
-        {"concatenated inputs", ctrl_half},
-        {"gated inputs", ctrl_half},
-        {"gate", a256(r * u(loop_rank) * sizeof(float))},
-        {"gate scratch", a256(op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank))},
-    };
-    ctrl_total_b = items_total(loop_items);
-  }
-  const uint64_t proj_b = a256(r * proj * sizeof(float));
-  const uint64_t act_b = a256(r * q_dim * sizeof(float));
-  const uint64_t sk_b = a256(r * nh * sizeof(float));
-  const uint64_t kc_b = a256(r * 2 * kv_dim * sizeof(float));
-  const uint64_t kd_b = global ? a256(r * 2 * u(l.n_kv) * u(l.conv) * sizeof(float)) : 0;
+  if (looped) loop_items = loop_control_items(rows, hidden, loop_rank);
+  const uint64_t ctrl_total_b = items_total(loop_items);
+  const uint64_t proj_b = align256(r * proj * sizeof(float));
+  const uint64_t act_b = align256(r * q_dim * sizeof(float));
+  const uint64_t sk_b = align256(r * nh * sizeof(float));
+  const uint64_t kc_b = align256(r * 2 * kv_dim * sizeof(float));
+  const uint64_t kd_b = global ? align256(r * 2 * u(l.n_kv) * u(l.conv) * sizeof(float)) : 0;
   const uint64_t lm_dead_b = 3 * r * H * sizeof(float);
   const bool reuse_lm_dead = looped && (act_b + sk_b + kc_b + kd_b <= lm_dead_b);
   const uint64_t shared_proj_b = std::max(reuse_lm_dead ? proj_b : (proj_b + act_b), ctrl_total_b);
-  const uint64_t ai_b = a256(r * nq * H * sizeof(float));
+  const uint64_t ai_b = align256(r * nq * H * sizeof(float));
   const uint64_t post_qkv_b =
-      a256(op_sizing::rel_attention_partial_bytes(rows, l.n_heads, l.head_dim, l.d_rel, prefill)) +
-      a256(op_sizing::flash_state_bytes(rows, l.n_heads, l.head_dim)) + a256(r * nh * u(l.d_rel) * sizeof(float));
+      align256(op_sizing::rel_attention_partial_bytes(rows, l.n_heads, l.head_dim, l.d_rel, prefill)) +
+      align256(op_sizing::flash_state_bytes(rows, l.n_heads, l.head_dim)) +
+      align256(r * nh * u(l.d_rel) * sizeof(float));
   std::vector<WorkspaceItem> attn_items = {
       {"projections and output rows (or loop control)", shared_proj_b},
-      {"queries", a256(r * q_buf_dim * sizeof(float))},
+      {"queries", align256(r * q_buf_dim * sizeof(float))},
       {"mixed inputs (or post-QKV attention scratch)", std::max(ai_b, post_qkv_b)},
   };
   if (!reuse_lm_dead) {
@@ -100,13 +109,7 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
     attn_items.push_back({"K/V shortconv inputs", kc_b});
     if (global) attn_items.push_back({"dynamic shortconv taps", kd_b});
   }
-  if (model_lora_floats > 0) {
-    attn_items.push_back({"adapter projections", a256(r * u(model_lora_floats) * sizeof(float))});
-  }
-  if (model_lora_part_floats > 0) {
-    attn_items.push_back(
-        {"adapter partials", a256(std::min<uint64_t>(r, 128) * u(model_lora_part_floats) * sizeof(float))});
-  }
+  add_adapter_items(&attn_items, r, model_lora_floats, model_lora_part_floats);
   // Backend scratch_bytes uses model-wide RowNeeds::q8 (true whenever any dense or expert weight is a GGML block type).
   attn_items.push_back(
       {"GEMM staging", op_sizing::gemm_scratch_bytes(rows, int(attn_k_max), l.has_q8_dense || model_has_q8_gemm)});
@@ -135,24 +138,19 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
       op_sizing::gemm_scratch_bytes(rows, int(moe_k_max), l.has_q8_dense || model_has_q8_gemm);
   const uint64_t moe_stage =
       op_sizing::moe_stage_bytes(mr, hidden, l.top_k, l.inter, prefill, l.expert_dtype, model_has_q8_experts);
-  uint64_t ctrl_total_b = 0;
-  if (looped) {
-    const uint64_t ctrl_half = a256(r * 2 * H * sizeof(float));
-    ctrl_total_b = ctrl_half + ctrl_half + a256(r * u(loop_rank) * sizeof(float)) +
-                   a256(op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank));
-  }
-  const uint64_t gu_b = a256(mru * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float));
-  const uint64_t act_b = a256(mru * top_k * inter * sizeof(float));
+  const uint64_t ctrl_total_b = looped ? items_total(loop_control_items(rows, hidden, loop_rank)) : 0;
+  const uint64_t gu_b = align256(mru * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float));
+  const uint64_t act_b = align256(mru * top_k * inter * sizeof(float));
   const uint64_t pt_b = op_sizing::moe_pairs_and_tasks_bytes(mr, l.top_k);
-  const uint64_t stage_b = a256(moe_stage);
+  const uint64_t stage_b = align256(moe_stage);
   const uint64_t moe_exec_b = gu_b + act_b + pt_b + stage_b;
-  const uint64_t ai_b = a256(r * H * sizeof(float));
-  const uint64_t hp_b = a256(r * H * sizeof(float));
-  const uint64_t rproj_b = a256(r * u(l.n_experts) * sizeof(float));
+  const uint64_t ai_b = align256(r * H * sizeof(float));
+  const uint64_t hp_b = align256(r * H * sizeof(float));
+  const uint64_t rproj_b = align256(r * u(l.n_experts) * sizeof(float));
   const bool reuse_lm_dead = looped && (ai_b + hp_b + rproj_b <= 3 * r * H * sizeof(float));
   std::vector<WorkspaceItem> moe_items = {
-      {"expert ids", a256(r * top_k * sizeof(int32_t))},
-      {"expert weights", a256(r * top_k * sizeof(float))},
+      {"expert ids", align256(r * top_k * sizeof(int32_t))},
+      {"expert weights", align256(r * top_k * sizeof(float))},
       {"MoE execution buffers (or loop control)", std::max(moe_exec_b, ctrl_total_b)},
       {"GEMM staging", moe_scratch},
   };
@@ -161,14 +159,8 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
     moe_items.push_back({"mixed input", ai_b});
     moe_items.push_back({"normed input", hp_b});
   }
-  if (model_has_moe_lora) moe_items.push_back({"expert adapter ids", a256(r * top_k * sizeof(int32_t))});
-  if (model_lora_floats > 0) {
-    moe_items.push_back({"adapter projections", a256(r * u(model_lora_floats) * sizeof(float))});
-  }
-  if (model_lora_part_floats > 0) {
-    moe_items.push_back(
-        {"adapter partials", a256(std::min<uint64_t>(r, 128) * u(model_lora_part_floats) * sizeof(float))});
-  }
+  if (model_has_moe_lora) moe_items.push_back({"expert adapter ids", align256(r * top_k * sizeof(int32_t))});
+  add_adapter_items(&moe_items, r, model_lora_floats, model_lora_part_floats);
   return {"moe", items_total(moe_items), std::move(moe_items)};
 }
 
@@ -389,13 +381,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     attn.dims.hc = ls.has_q8_dense;
     attn.dims.attn_qkv_bytes = double(ls.attn_dense_bytes);
 
-    WeightBlock attn_w;
-    attn_w.name = lp + " attn dense";
-    attn_w.kind = ObjectKind::dense_weights;
-    attn_w.bytes = ls.attn_dense_bytes;
-    attn_w.dtype = ls.has_q8_dense ? FLYX_DT_GGML_Q8_0 : FLYX_DT_BF16;
-    attn_w.part = 0;
-    attn.weights.push_back(std::move(attn_w));
+    const flyx_dtype dense_dtype = ls.has_q8_dense ? FLYX_DT_GGML_Q8_0 : FLYX_DT_BF16;
+    common::ModelTreeBuilder::add_dense_weights(attn, lp + " attn dense", ls.attn_dense_bytes, dense_dtype, 0);
 
     KvCache kv;
     kv.n_kv = ls.n_kv;
@@ -429,13 +416,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     moe.dims.moe_router_bytes = double(ls.moe_dense_bytes);
     if (ls.n_experts > 0) moe.dims.moe_expert_one_bytes = double(ls.expert_bytes) / double(ls.n_experts);
 
-    WeightBlock moe_w;
-    moe_w.name = lp + " moe dense";
-    moe_w.kind = ObjectKind::dense_weights;
-    moe_w.bytes = ls.moe_dense_bytes;
-    moe_w.dtype = ls.has_q8_dense ? FLYX_DT_GGML_Q8_0 : FLYX_DT_BF16;
-    moe_w.part = 1;
-    moe.weights.push_back(std::move(moe_w));
+    common::ModelTreeBuilder::add_dense_weights(moe, lp + " moe dense", ls.moe_dense_bytes, dense_dtype, 1);
 
     moe.inputs.push_back({"attn_out", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 2});
     moe.outputs.push_back({"hidden_out", HiddenVector{H, FLYX_DT_F32}, ObjectKind::row_result, false, 0});
@@ -492,34 +473,13 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     dr.dims.loop_rank = d.markov_rank;
     dr.dims.lora_rank = d.stage_taps;
 
-    for (size_t k = 0; k < d.parts.size(); ++k) {
-      WeightBlock dw;
-      dw.name = d.parts[k].name;
-      dw.kind = ObjectKind::drafter_weights;
-      dw.bytes = d.parts[k].bytes;
-      dw.dtype = FLYX_DT_GGML_Q8_0;
-      dw.part = int(k);
-      dw.read_by_context = d.parts[k].read_by_context;
-      dw.context_reads_target_head = d.parts[k].context_reads_target_head;
-      dw.embed_read = d.parts[k].draft_embed_read;
-      dw.context_embed_read = d.parts[k].context_embed_read;
-      dr.weights.push_back(std::move(dw));
-    }
-
-    for (int i = 0; i < d.layers; ++i) {
-      KvCache dkv;
-      dkv.n_kv = d.n_kv;
-      dkv.head_dim = d.head_dim;
-      dkv.window = i < int(d.window.size()) ? d.window[size_t(i)] : 0;
-      dkv.ring_session_rows_cap = op_sizing::kDefaultRingSessionRowsCap;
-      dkv.allow_fp8 = false;  // drafter K/V stays binary16
-      dr.states.push_back({"drafter K/V " + std::to_string(i), dkv, ObjectKind::kv_exact, true, i});
-    }
-    for (size_t t = 0; t < spec.taps.size(); ++t) {
-      const int encoded = spec.taps[t].after_visits * 2 + (spec.taps[t].normed ? 1 : 0);
-      dr.inputs.push_back({"tap_" + std::to_string(t), HiddenVector{H, FLYX_DT_F32}, ObjectKind::feature_tap, false,
-                           encoded});
-    }
+    common::ModelTreeBuilder::add_drafter_weight_blocks(dr, d.parts, FLYX_DT_GGML_Q8_0);
+    for (int i = 0; i < d.layers; ++i)
+      common::ModelTreeBuilder::add_drafter_kv_state(dr, d.n_kv, d.head_dim,
+                                                     i < int(d.window.size()) ? d.window[size_t(i)] : 0);
+    for (size_t t = 0; t < spec.taps.size(); ++t)
+      common::ModelTreeBuilder::add_feature_tap_input(dr, "tap_" + std::to_string(t), H, spec.taps[t].after_visits,
+                                                      spec.taps[t].normed);
     dr.outputs.push_back({"draft_tokens", TokenIds{d.block, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
     root.children.push_back(std::move(dr));
   }
@@ -635,41 +595,16 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
                                                                                 bool is_last_slice,
                                                                                 std::vector<WorkspaceOp>& ops) {
     if (!is_last_slice || ops.size() <= 1) return;
-    const int head_rows = prefill ? 1 : rows;
-    if (model_lora_floats > 0) {
-      const uint64_t b =
-          op_sizing::align_up(u(head_rows) * u(model_lora_floats) * sizeof(float), op_sizing::kBufferAlignBytes);
-      ops[1].items.push_back({"adapter projections", b});
-      ops[1].bytes += b;
-    }
-    if (model_lora_part_floats > 0) {
-      const uint64_t b = op_sizing::align_up(
-          std::min<uint64_t>(u(head_rows), 128) * u(model_lora_part_floats) * sizeof(float),
-          op_sizing::kBufferAlignBytes);
-      ops[1].items.push_back({"adapter partials", b});
-      ops[1].bytes += b;
-    }
+    const size_t first = ops[1].items.size();
+    add_adapter_items(&ops[1].items, u(prefill ? 1 : rows), model_lora_floats, model_lora_part_floats);
+    for (size_t i = first; i < ops[1].items.size(); ++i) ops[1].bytes += ops[1].items[i].bytes;
   };
 
-  hooks.drafter_context_workspace_ops = [H, model_k_max, model_has_q8_gemm](
-                                            const ModuleNode& t, const ModuleNode& dr,
-                                            int rows) -> std::vector<WorkspaceOp> {
-    const auto& dd = dr.dims;
-    const uint64_t eff_cx = std::max(u(dd.hidden), u(t.dims.gdn_nk));
-    const uint64_t eff_ckv = std::max(2 * u(dd.n_kv) * u(dd.head_dim), u(t.dims.gdn_nv));
-    const uint64_t cx_b = op_sizing::align_up(u(rows) * eff_cx * sizeof(float), op_sizing::kBufferAlignBytes);
-    const uint64_t ckv_b = op_sizing::align_up(u(rows) * eff_ckv * sizeof(float), op_sizing::kBufferAlignBytes);
-    const uint64_t hp_b = op_sizing::align_up(u(rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
-    const uint64_t stage_b =
-        dd.lora_rank > 0 ? op_sizing::align_up(std::min<uint64_t>(u(rows), 256) * u(dd.lora_rank) * u(H) *
-                                                   sizeof(float),
-                                               op_sizing::kBufferAlignBytes)
-                         : 0;
-    const uint64_t ctx_bufs = cx_b + ckv_b + hp_b + stage_b;
-    const uint64_t ctx_scratch =
-        op_sizing::gemm_scratch_bytes(rows, std::max({dd.hidden, H, model_k_max}), model_has_q8_gemm);
-    const uint64_t ws_b = ctx_bufs + ctx_scratch;
-    return {{"context", ws_b, {{"context", ctx_bufs}, {"GEMM staging", ctx_scratch}}}};
+  // A block drafter's context, its GEMMs over the model's widest inputs.
+  hooks.drafter_context_workspace_ops = [H, model_k_max, model_has_q8_gemm](const ModuleNode& t, const ModuleNode& dr,
+                                                                            int rows) {
+    return common::drafter_context_workspace_ops(t, dr, rows, std::max({dr.dims.hidden, H, model_k_max}),
+                                                 model_has_q8_gemm);
   };
 
   return common::generate_tree_manifest(tree, req, opts, &hooks);

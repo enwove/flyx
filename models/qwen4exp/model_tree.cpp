@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "core/interfaces/op_sizing.h"
+#include "models/common/decoder_tree.h"
 #include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
 
@@ -20,13 +21,12 @@ using interfaces::ManifestRequest;
 using interfaces::ModuleKind;
 using interfaces::ModuleNode;
 using interfaces::ObjectKind;
-using interfaces::WeightBlock;
 using interfaces::WorkspaceItem;
 using interfaces::WorkspaceOp;
 namespace op_sizing = interfaces::op_sizing;
 
-uint64_t u(int64_t v) { return v > 0 ? uint64_t(v) : 0; }
-uint64_t a256(uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); }
+using common::sizing::align256;
+using common::sizing::u;
 
 // Claims description weights for the trunk, each once.
 class Reader {
@@ -40,13 +40,7 @@ class Reader {
   const std::string& error() const { return err_; }
   bool ok() const { return err_.empty(); }
 
-  uint64_t bytes(int w) const {
-    const flyx_weight& x = d_.weights[w];
-    uint64_t b = 0;
-    for (const flyx_tensor_view* v : {x.t, x.scale, x.scale2})
-      if (v) b += v->nbytes;
-    return b;
-  }
+  uint64_t bytes(int w) const { return common::tensor_bytes(d_, w); }
   std::string name(int w) const {
     return w >= 0 && w < d_.n_weights && d_.weights[w].t && d_.weights[w].t->name ? d_.weights[w].t->name
                                                                                    : "#" + std::to_string(w);
@@ -217,10 +211,10 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
   if (n.moe_experts > 0) {
     const uint64_t tk = u(n.moe_topk);
     parts.moe_exec =
-        a256(r * tk * std::max<uint64_t>(2 * u(n.moe_inter), u(n.hidden)) * sizeof(float)) +  // gate|up or down
-        a256(r * tk * u(n.moe_inter) * sizeof(float)) +                                       // activations
+        align256(r * tk * std::max<uint64_t>(2 * u(n.moe_inter), u(n.hidden)) * sizeof(float)) +  // gate|up or down
+        align256(r * tk * u(n.moe_inter) * sizeof(float)) +                                       // activations
         op_sizing::moe_pairs_and_tasks_bytes(rows, n.moe_topk) +
-        a256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype));
+        align256(op_sizing::moe_stage_bytes(rows, n.hidden, n.moe_topk, n.moe_inter, prefill, n.moe_dtype));
   }
   add(prefill ? (parts.overlay ? "GEMM scratch and adapters (op_sizing::generic_workspace_parts)"
                                : "GEMM scratch, adapters and index projection (op_sizing::generic_workspace_parts)")
@@ -335,9 +329,7 @@ void stamp_native_indexers(const Qwen4Trunk& trunk, const std::vector<Qwen4KvHom
       continue;
     const interfaces::KvIndexerSpec& s = m->kv_indexers[size_t(id)];
     // A plane's row as KvCache sizes it (reconcile_qwen4_manifest's kv_row): data, then the FP8 scales.
-    const bool fp8 = kv_fp8;  // a full-context cache: FP8 whenever the request asks
-    const uint64_t prow = u(L.n_kv) * u(L.head_dim) * (fp8 ? 1 : 2);
-    const uint64_t srow = fp8 ? u(L.n_kv) * sizeof(float) : 0;
+    const auto [prow, srow] = common::kv_plane_rows(L.n_kv, L.head_dim, kv_fp8);  // full context: FP8 when asked
     if (prow == 0) continue;
     for (interfaces::StepUse& use : st.uses) {
       if (use.object < 0 || size_t(use.object) >= m->objects.size()) continue;
@@ -679,21 +671,9 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
     mixer.dims.gdn_dk = L.gdn_dk;
     mixer.dims.gdn_dv = L.gdn_dv;
     mixer.dims.gdn_conv = L.gdn_conv;
-    {
-      WeightBlock w;
-      w.name = at + " mixer dense";
-      w.kind = ObjectKind::dense_weights;
-      w.bytes = L.mixer_bytes;
-      mixer.weights.push_back(std::move(w));
-    }
+    common::ModelTreeBuilder::add_dense_weights(mixer, at + " mixer dense", L.mixer_bytes);
     // The layer's PLE weights run in the mixer's half, before its HC mix (the table is the model's, no object).
-    if (L.ple >= 0) {
-      WeightBlock w;
-      w.name = at + " PLE dense";
-      w.kind = ObjectKind::dense_weights;
-      w.bytes = L.ple_bytes;
-      mixer.weights.push_back(std::move(w));
-    }
+    if (L.ple >= 0) common::ModelTreeBuilder::add_dense_weights(mixer, at + " PLE dense", L.ple_bytes);
     if (L.attention) {
       KvCache kv;
       kv.n_kv = L.n_kv;
@@ -710,13 +690,7 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
     ffn.dims.top_k = L.top_k;
     ffn.dims.expert_inter = L.expert_inter;
     ffn.dims.shared_inter = L.shared_inter;
-    {
-      WeightBlock w;
-      w.name = at + " FFN dense";
-      w.kind = ObjectKind::dense_weights;
-      w.bytes = L.ffn_bytes;
-      ffn.weights.push_back(std::move(w));
-    }
+    common::ModelTreeBuilder::add_dense_weights(ffn, at + " FFN dense", L.ffn_bytes);
     if (L.moe)
       b.add_packed_experts(ffn, L.layer, at, L.n_experts, L.top_k, L.expert_bytes, L.expert_dtype,
                            std::span<const uint16_t>(L.expert_prior));
@@ -738,7 +712,7 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
       [needs, q8, H](int rows, bool prefill) -> std::vector<WorkspaceOp> {
         const int head_rows = prefill ? 1 : rows;
         const uint64_t gemm = op_sizing::gemm_scratch_bytes(head_rows, H, q8);
-        const uint64_t mixed = a256(u(rows) * u(H) * sizeof(float));
+        const uint64_t mixed = align256(u(rows) * u(H) * sizeof(float));
         WorkspaceOp collapse = needs.hc ? generic_workspace(needs, rows, prefill, "output_hc collapse: generic workspace (estimate)")
                                         : WorkspaceOp{"final norm", 0, {}};
         return {std::move(collapse),
@@ -749,9 +723,8 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
     if (drafters::paged_drafter_node(*desc, workspace_dims(needs), t.vocab, t.embed_dtype, b, &dr)) {
       for (size_t ti = 0; ti < t.taps.size(); ++ti) {
         const auto& tap = t.taps[ti];
-        const std::string name = tap.normed ? "post_norm_tap" : ("tap_" + std::to_string(ti));
-        dr.inputs.push_back({name, interfaces::HiddenVector{t.hidden, FLYX_DT_F32}, ObjectKind::feature_tap, false,
-                             tap.after_visits * 2 + (tap.normed ? 1 : 0)});
+        common::ModelTreeBuilder::add_feature_tap_input(
+            dr, tap.normed ? "post_norm_tap" : ("tap_" + std::to_string(ti)), t.hidden, tap.after_visits, tap.normed);
       }
       root.children.push_back(std::move(dr));
     }
@@ -915,9 +888,9 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
     // A round's hc_norm sits in its session arena beside hc_wide (alloc_rows); a pass's in each step's generic
     // workspace (slot b), written and read within one HC block, PLE gate or MTP context, so no carry of the pass.
     const uint64_t r_wide = u(pass), wide = u(trunk.streams) * u(trunk.hidden);
-    out.hc_pass_carry_bytes = a256(r_wide * wide * sizeof(float)) +
-                              (decode ? a256(u(slice) * wide * sizeof(float)) : 0) +
-                              a256(r_wide * u(trunk.streams) * sizeof(float));
+    out.hc_pass_carry_bytes = align256(r_wide * wide * sizeof(float)) +
+                              (decode ? align256(u(slice) * wide * sizeof(float)) : 0) +
+                              align256(r_wide * u(trunk.streams) * sizeof(float));
   }
   out.estimates = {
       "workspace: the generic carve priced from the description (row_needs mirrored; q8 from weight activations, glu "

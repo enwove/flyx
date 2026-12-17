@@ -86,11 +86,6 @@ double staged_byte_ms(double r_stage, double ddr_cap) {
   return std::isfinite(ddr_ms) ? std::max(stage_ms, ddr_ms) : stage_ms;
 }
 
-uint64_t ceil_granules(uint64_t bytes, uint64_t gran) {
-  if (bytes == 0 || gran == 0) return 0;
-  return (bytes + gran - 1) / gran;
-}
-
 // The one-time publish map priced out of step 0: the streaming arena plus each resident object rounded to granules
 // on its own (never the resident total rounded once). price_walk_pass publishes exactly this and the depth replay
 // subtracts exactly this, so the two never disagree about how much of step 0's VMM is publish rather than pass
@@ -106,10 +101,6 @@ double publish_vmm_ms(const ResourceManifest& manifest, const WalkPlan& plan, co
     }
   }
   return double(pub_granules) * (speeds.vmm->map_ms_per_granule + speeds.vmm->access_ms_per_granule);
-}
-
-uint64_t held_vram_of(const WalkResult& wr) {
-  return wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
 }
 
 bool fits_budgets(const ResourceManifest& m, const WalkResult& wr, const PrefillBudgets& budgets) {
@@ -146,7 +137,7 @@ CandidateMeasure measure_walk(const WalkResult& wr, const PassTiming& t, const P
   c.walked = wr.valid;
   c.priced = t.valid;
   c.keys = keys_of(t, wr);
-  c.held_vram_bytes = held_vram_of(wr);
+  c.held_vram_bytes = walk_held_vram(wr);
   c.pinned_peak_bytes = wr.host_peak_bytes;
   c.private_ram_bytes = private_ram_of(wr);
   c.stage_ring_bytes = wr.stage_ring_bytes;
@@ -913,12 +904,6 @@ const char* keep_word(Keep k) {
 }
 
 }  // namespace
-
-bool is_weight_object_kind(ObjectKind kind) {
-  return kind == ObjectKind::dense_weights || kind == ObjectKind::expert_group ||
-         kind == ObjectKind::embed_weights || kind == ObjectKind::head_weights ||
-         kind == ObjectKind::drafter_weights;
-}
 
 uint64_t move_in_granule_bytes(const std::optional<VmmCostModel>& vmm, uint64_t held_granule_bytes) {
   if (vmm && vmm->valid()) return vmm->granule_bytes;
@@ -2230,7 +2215,8 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     if (pricing) return ev.quote ? ev.quote->fail_kind : ResidencyFailKind::other;
     const WalkResult& wr = ev.wr;
     if (!wr.valid) return ResidencyFailKind::other;
-    if (input.budgets.device_bytes > 0 && held_vram_of(wr) > input.budgets.device_bytes) return ResidencyFailKind::vram;
+    if (input.budgets.device_bytes > 0 && walk_held_vram(wr) > input.budgets.device_bytes)
+      return ResidencyFailKind::vram;
     if (input.budgets.pinned_bytes > 0 && wr.host_peak_bytes > input.budgets.pinned_bytes)
       return ResidencyFailKind::pinned;
     if (input.budgets.ram_bytes > 0 && private_ram_of(wr) > input.budgets.ram_bytes) return ResidencyFailKind::ram;
@@ -2396,7 +2382,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
   out.walk_plan = std::move(global_best.wp);
   out.walk_result = std::move(global_best.wr);
   out.timing = std::move(global_best.timing);
-  out.held_vram_bytes = held_vram_of(out.walk_result);
+  out.held_vram_bytes = walk_held_vram(out.walk_result);
   out.pinned_peak_bytes = out.walk_result.host_peak_bytes;
   out.private_host_ram_bytes = private_ram_of(out.walk_result);
   out.row_result_pinned_peak_bytes = out.walk_result.host_peak_by_kind[size_t(ObjectKind::row_result)];

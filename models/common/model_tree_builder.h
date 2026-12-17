@@ -12,11 +12,41 @@
 #include <map>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
+#include "core/interfaces/op_sizing.h"
 
 namespace flyx::models::common {
+
+// The sizing arithmetic every tree's workspace and state formulas share: a count as bytes (a negative one as 0), and
+// a buffer rounded up to the backend's buffer alignment (op_sizing::kBufferAlignBytes).
+namespace sizing {
+inline uint64_t u(int64_t v) { return v > 0 ? uint64_t(v) : 0; }
+inline uint64_t align256(uint64_t b) {
+  return interfaces::op_sizing::align_up(b, interfaces::op_sizing::kBufferAlignBytes);
+}
+}  // namespace sizing
+
+// A feature tap a drafter reads, as the `part` of its ModuleKind::drafter input port encodes it: the rows after
+// `after_visits` visits (0: the embedding's output), through the output norm where `normed` (then in the head's step).
+struct FeatureTap {
+  int after_visits = 0;
+  bool normed = false;
+};
+inline int encode_feature_tap(int after_visits, bool normed) { return after_visits * 2 + (normed ? 1 : 0); }
+inline FeatureTap decode_feature_tap(int part) { return {part / 2, (part & 1) != 0}; }
+
+// One slot's row in each plane of an exact K/V object (K or V): the data plane (FP8, else binary16), then the FP8
+// scales (one float per K/V head; none in binary16).  The backend's KvRef holds one pointer per plane.
+struct KvPlaneRows {
+  uint64_t data = 0;
+  uint64_t scale = 0;
+};
+inline KvPlaneRows kv_plane_rows(int n_kv, int head_dim, bool fp8) {
+  return {sizing::u(n_kv) * sizing::u(head_dim) * (fp8 ? 1 : 2), fp8 ? sizing::u(n_kv) * sizeof(float) : 0};
+}
 
 // One logical visit unfolded from a ModuleNode tree (sequence, region, loop x iterations, or direct layer).
 struct UnfoldedVisit {
@@ -116,6 +146,39 @@ class ModelTreeBuilder {
   static void add_recurrent_state(interfaces::ModuleNode& attn, std::string name,
                                   const interfaces::RecurrentState& state);
 
+  // Attach a dense_weights block (a module's projections, norms and adapters, one object of its layer).
+  static void add_dense_weights(interfaces::ModuleNode& node, std::string name, uint64_t bytes,
+                                flyx_dtype dtype = FLYX_DT_BF16, int part = 0);
+
+  // Attach the drafter's next K/V state ("drafter K/V i", part i = the states it holds so far): binary16, of
+  // `window` rows (0: full context).
+  static void add_drafter_kv_state(interfaces::ModuleNode& drafter, int n_kv, int head_dim, int window);
+
+  // Declare a feature tap the drafter reads (encode_feature_tap in the port's part).
+  static void add_feature_tap_input(interfaces::ModuleNode& drafter, std::string name, int hidden, int after_visits,
+                                    bool normed);
+
+  // Attach one drafter_weights block per drafter weight part (part = its index), in `dtype`.  Part: any type with
+  // the fields of drafters::DrafterWeightPart the manifest reads (name, bytes, read_by_context,
+  // context_reads_target_head, draft_embed_read, context_embed_read).
+  template <class Part>
+  static void add_drafter_weight_blocks(interfaces::ModuleNode& drafter, const std::vector<Part>& parts,
+                                        flyx_dtype dtype) {
+    for (size_t k = 0; k < parts.size(); ++k) {
+      interfaces::WeightBlock w;
+      w.name = parts[k].name;
+      w.kind = interfaces::ObjectKind::drafter_weights;
+      w.bytes = parts[k].bytes;
+      w.dtype = dtype;
+      w.part = int(k);
+      w.read_by_context = parts[k].read_by_context;
+      w.context_reads_target_head = parts[k].context_reads_target_head;
+      w.embed_read = parts[k].draft_embed_read;
+      w.context_embed_read = parts[k].context_embed_read;
+      drafter.weights.push_back(std::move(w));
+    }
+  }
+
   int next_id() const { return next_id_; }
 
  private:
@@ -125,8 +188,20 @@ class ModelTreeBuilder {
 // Utility: find first direct child of `node` with matching kind (nullptr if none).
 const interfaces::ModuleNode* find_child(const interfaces::ModuleNode& node, interfaces::ModuleKind kind);
 
+// Utility: a layer's mixer (its ModuleKind::attention child, else its ModuleKind::gdn one) and FFN (its
+// ModuleKind::moe child, else its ModuleKind::mlp one); nullptr where it has none.
+const interfaces::ModuleNode* layer_mixer(const interfaces::ModuleNode& layer);
+const interfaces::ModuleNode* layer_ffn(const interfaces::ModuleNode& layer);
+
 // Utility: sum bytes across all WeightBlocks directly attached to `node`.
 uint64_t sum_node_weight_bytes(const interfaces::ModuleNode& node);
+
+// A block drafter's prefill context step workspace (one "context" op): its context inputs and K/V rows (at least the
+// tree's GDN-sized carve, tree.dims.gdn_nk / gdn_nv), the target's normed rows, the stage-tap rows of a drafter that
+// stacks them (dims.lora_rank) and the GEMM staging of `rows` over `gemm_k` inputs (8-bit inputs where `q8_gemm`).
+std::vector<interfaces::WorkspaceOp> drafter_context_workspace_ops(const interfaces::ModuleNode& tree,
+                                                                   const interfaces::ModuleNode& drafter, int rows,
+                                                                   int gemm_k, bool q8_gemm);
 
 // Unfold a ModuleNode tree into execution-order visits (expanding sequence/region/loop nodes).
 UnfoldedTree unfold_model_tree(const interfaces::ModuleNode& tree);

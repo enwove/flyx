@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/load_placement.h"
+#include "core/plan/manifest_objects.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,15 +32,6 @@ uint64_t pinned_budget_limit(uint64_t available, int64_t explicit_mb) {
 
 namespace {
 
-uint64_t key(const ResourceObject& o) {
-  return o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-}
-
-bool weight(ObjectKind k) {
-  return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
-         k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
-}
-
 struct HostHeadroom {
   uint64_t max_layer = 0;
   uint64_t lbl_pinned = 0;
@@ -49,7 +41,7 @@ struct HostHeadroom {
 uint64_t pinned_weight_bytes(const ResourceManifest& m, const WalkPlan& wp) {
   uint64_t sum = 0;
   for (const auto& o : m.objects) {
-    if (!weight(o.kind) || !o.bytes) continue;
+    if (!is_weight_object_kind(o.kind) || !o.bytes) continue;
     const size_t id = size_t(o.id);
     if (id < wp.host_pageable.size() && wp.host_pageable[id]) continue;
     const bool pinned_host =
@@ -67,7 +59,7 @@ HostHeadroom manifest_host_headroom(const LoadPlacementInput& in, const WalkOpti
   std::map<int, uint64_t> layer_weights;
   for (const auto& o : m.objects) {
     if (!o.bytes) continue;
-    if (weight(o.kind) && o.owner.kind == OwnerKind::layer) {
+    if (is_weight_object_kind(o.kind) && o.owner.kind == OwnerKind::layer) {
       layer_weights[o.owner.index] += o.bytes;
     }
   }
@@ -80,7 +72,7 @@ HostHeadroom manifest_host_headroom(const LoadPlacementInput& in, const WalkOpti
     lp.host_pageable.assign(lm.objects.size(), 0);
     for (const auto& o : lm.objects) {
       const size_t id = size_t(o.id);
-      if (weight(o.kind)) {
+      if (is_weight_object_kind(o.kind)) {
         lp.keep[id] = Keep::streamed;
         lp.host_pageable[id] = 1;  // stream through pinned stage ring without double-counting weight pins
       } else if (o.kind == ObjectKind::recurrent_state || (o.kind == ObjectKind::kv_exact && in.full_device_kv)) {
@@ -139,8 +131,8 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const ExpertOrder& or
   const auto& m = in.manifest;
   std::vector<int> priority, protected_ids;
   for (const auto& o : m.objects) {
-    if (!weight(o.kind) || !o.bytes || out.plan.keep[size_t(o.id)] == Keep::resident) continue;
-    (in.pinned.count(key(o)) ? protected_ids : priority).push_back(o.id);
+    if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[size_t(o.id)] == Keep::resident) continue;
+    (in.pinned.count(unscoped_object_key_of(o)) ? protected_ids : priority).push_back(o.id);
   }
   // Keep dense/non-expert weights pinned ahead of experts; among experts, keep colder streamed ones pinned last.
   std::sort(priority.begin(), priority.end(), [&](int a, int b) {
@@ -191,7 +183,8 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const ExpertOrder& or
     if (fits(mid)) lo = mid;
     else hi = mid - 1;
   }
-  for (size_t i = lo; i < priority.size(); ++i) out.pinned.erase(key(m.objects[size_t(priority[i])]));
+  for (size_t i = lo; i < priority.size(); ++i)
+    out.pinned.erase(unscoped_object_key_of(m.objects[size_t(priority[i])]));
   out.plan = std::move(best);
   out.walk = std::move(best_walk);
   out.spilled = priority.size() - lo;
@@ -207,9 +200,10 @@ HandLoadPlacement hand_load_placement(const ResourceManifest& manifest, const Wa
   hand.stage_ahead = walk.stage_ahead;
   for (const auto& o : manifest.objects) {
     const size_t id = size_t(o.id);
-    if (id < walk.host_pageable.size()) hand.pageable[key(o)] = walk.host_pageable[id];
-    if (decode_known && weight(o.kind) && walk.keep.at(id) == Keep::resident && !decode_off_gpu.count(key(o)))
-      hand.resident.insert(key(o));
+    if (id < walk.host_pageable.size()) hand.pageable[unscoped_object_key_of(o)] = walk.host_pageable[id];
+    if (decode_known && is_weight_object_kind(o.kind) && walk.keep.at(id) == Keep::resident &&
+        !decode_off_gpu.count(unscoped_object_key_of(o)))
+      hand.resident.insert(unscoped_object_key_of(o));
   }
   return hand;
 }
@@ -239,10 +233,10 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     out.plan.stage_ahead = hand.stage_ahead;
     for (const auto& o : m.objects) {
       const size_t id = size_t(o.id);
-      const uint64_t k = key(o);
+      const uint64_t k = unscoped_object_key_of(o);
       if (auto it = hand.pageable.find(k); it != hand.pageable.end()) out.plan.host_pageable[id] = it->second;
       if (in.decode_off_gpu.count(k)) out.plan.moves_off_device_in_other_phase[id] = 1;
-      if (weight(o.kind) && hand.resident.count(k)) {
+      if (is_weight_object_kind(o.kind) && hand.resident.count(k)) {
         out.plan.keep[id] = Keep::resident;
         if (o.kind == ObjectKind::expert_group) out.plan.ownership[id] = OwnershipPolicy::single_copy;
       }
@@ -259,15 +253,15 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       const size_t id = size_t(o.id);
       if (out.plan.keep[id] == Keep::resident && o.bytes > 0) {
         hreq.objects.push_back(o.id);
-        if (!weight(o.kind)) hreq.fixed_va[id] = 1;
+        if (!is_weight_object_kind(o.kind)) hreq.fixed_va[id] = 1;
       }
     }
     out.pool_layout = build_pool_layout(m, hreq);
     for (const auto& o : m.objects) {
       const size_t id = size_t(o.id);
-      const uint64_t k = key(o);
-      if (weight(o.kind) && out.plan.host_pageable[id]) out.pageable.insert(k);
-      if (weight(o.kind) && out.plan.keep[id] == Keep::resident) {
+      const uint64_t k = unscoped_object_key_of(o);
+      if (is_weight_object_kind(o.kind) && out.plan.host_pageable[id]) out.pageable.insert(k);
+      if (is_weight_object_kind(o.kind) && out.plan.keep[id] == Keep::resident) {
         ++out.direct_weights;
         if (out.plan.ownership[id] == OwnershipPolicy::single_copy) {
           out.single_copy_keys.insert(k);
@@ -287,7 +281,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
   // 1. Place KV & recurrent state directly from the solved decode layout (no device_total/4 rule).
   for (const auto& o : m.objects) {
     const size_t id = size_t(o.id);
-    const uint64_t k = key(o);
+    const uint64_t k = unscoped_object_key_of(o);
     if (o.kind == ObjectKind::recurrent_state) {
       out.plan.keep[id] = Keep::resident;
     } else if (o.kind == ObjectKind::kv_exact) {
@@ -307,7 +301,8 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     reservation.objects = m.objects;
     WalkPlan base_plan = out.plan;
     for (auto& o : reservation.objects) {
-      if (const auto it = in.capacity.find(key(o)); it != in.capacity.end()) o.bytes = std::max(o.bytes, it->second);
+      if (const auto it = in.capacity.find(unscoped_object_key_of(o)); it != in.capacity.end())
+        o.bytes = std::max(o.bytes, it->second);
       // Phase-2 maps no KV pages (KV commits sparsely per token, already budgeted by decode_plan at load_home_ctx);
       // do not subtract full max_ctx KV capacity from phase-2 weight pool room.
       if (o.kind == ObjectKind::kv_exact) base_plan.keep[size_t(o.id)] = Keep::lent;
@@ -320,8 +315,8 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
 
     std::vector<int> candidates;
     for (const auto& o : m.objects) {
-      if (!weight(o.kind) || !o.bytes) continue;
-      if (decode_plan->resident_keys.count(key(o)) == 0) continue;
+      if (!is_weight_object_kind(o.kind) || !o.bytes) continue;
+      if (decode_plan->resident_keys.count(unscoped_object_key_of(o)) == 0) continue;
       candidates.push_back(o.id);
     }
     // Keep highest decode-priority weights first (drafter/head/dense before MoE experts, hottest experts first) so any
@@ -345,7 +340,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     uint64_t pool_bytes = 0;
     for (int id : candidates) {
       const auto& o = m.objects[size_t(id)];
-      const auto cap = in.capacity.find(key(o));
+      const auto cap = in.capacity.find(unscoped_object_key_of(o));
       const uint64_t obj_bytes = cap != in.capacity.end() ? std::max(o.bytes, cap->second) : o.bytes;
       const uint64_t aligned = (obj_bytes + 255ull) & ~255ull;
       const uint64_t next_pool = pool_bytes + aligned;
@@ -367,7 +362,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       const size_t id = size_t(o.id);
       if (out.plan.keep[id] != Keep::resident || !o.bytes) continue;
       preq.objects.push_back(o.id);
-      if (!weight(o.kind)) {
+      if (!is_weight_object_kind(o.kind)) {
         preq.fixed_va[id] = 1;
       } else if (use_heat && o.kind == ObjectKind::expert_group) {
         preq.heat[id] = order.density_of(o.id);
@@ -387,16 +382,16 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     tag_dual_copy(out.pool_layout, 0);
     for (const auto& o : m.objects) {
       const size_t id = size_t(o.id);
-      if (!weight(o.kind) || !o.bytes || out.plan.keep[id] == Keep::resident) continue;
+      if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[id] == Keep::resident) continue;
       out.plan.host_pageable[id] = 1;
-      out.pinned.erase(key(o));
+      out.pinned.erase(unscoped_object_key_of(o));
       ++out.spilled;
     }
   } else {
     uint64_t host_only_bytes = 0;
     for (const auto& o : m.objects) {
       const size_t id = size_t(o.id);
-      if (!weight(o.kind) || !o.bytes || out.plan.keep[id] == Keep::resident) continue;
+      if (!is_weight_object_kind(o.kind) || !o.bytes || out.plan.keep[id] == Keep::resident) continue;
       host_only_bytes += o.bytes;
     }
     const HostHeadroom h = manifest_host_headroom(in, walk_opts);
@@ -496,8 +491,8 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
 
   for (const auto& o : m.objects) {
     const size_t id = size_t(o.id);
-    const uint64_t k = key(o);
-    if (!weight(o.kind) || !o.bytes) continue;
+    const uint64_t k = unscoped_object_key_of(o);
+    if (!is_weight_object_kind(o.kind) || !o.bytes) continue;
     if (out.plan.keep[id] == Keep::resident) {
       ++out.direct_weights;
       if (out.plan.ownership[id] == OwnershipPolicy::single_copy) {
@@ -530,8 +525,8 @@ void apply_load_ownership(const ResourceManifest& manifest, const std::unordered
   if (walk_plan->host_tier.size() != N) walk_plan->host_tier.assign(N, int8_t(FLYX_RES_HOST_UNSPECIFIED));
   for (const auto& o : manifest.objects) {
     const size_t id = size_t(o.id);
-    if (!weight(o.kind) || walk_plan->keep[id] != Keep::resident) continue;
-    const uint64_t k = key(o);
+    if (!is_weight_object_kind(o.kind) || walk_plan->keep[id] != Keep::resident) continue;
+    const uint64_t k = unscoped_object_key_of(o);
     if (dual_copy_keys.count(k) != 0) {
       walk_plan->ownership[id] = OwnershipPolicy::keep_host_for_streaming;
       walk_plan->moves_off_device_in_other_phase[id] = 1;

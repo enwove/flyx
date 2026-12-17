@@ -68,8 +68,7 @@ inline uint64_t decode_pageable_stage_bytes(const interfaces::ResourceManifest& 
 // The device bytes a plan's walk is admitted with: the pool's held peak (or the arena or logical peak a walk without
 // one states) and the decode stage beside it, saturating.
 inline uint64_t walk_device_need(const WalkResult& w) {
-  const uint64_t pool =
-      w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
+  const uint64_t pool = walk_pool_need(w);
   return w.pageable_stage_bytes > UINT64_MAX - pool ? UINT64_MAX : pool + w.pageable_stage_bytes;
 }
 
