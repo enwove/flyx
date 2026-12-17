@@ -37,6 +37,7 @@
 #include "apps/common/model_source.h"
 #include "apps/common/numbers.h"
 #include "apps/common/version.h"
+#include "apps/flyx-cli/dry_run.h"
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-cli/pack.h"
 #include "apps/flyx-cli/shape_flags.h"
@@ -108,6 +109,7 @@ constexpr int kPromptSetMaxNew = 512;
                "                       the Hugging Face cache\n"
                "       flyx monitor [URL] [--key KEY] [--interval S] [--once]   (a running server)\n"
                "       flyx pack MODEL -o FILE.flyx [options]   (a GGUF and its drafters in one file; flyx pack --help)\n"
+               "       flyx dry-run MODEL [options]             (metadata-only ModelTree + planner JSON; flyx dry-run --help)\n"
                "  -p TEXT              prompt (run)\n"
                "  -f FILE              the prompt from a file (run; a long one: a command line holds 128 KB at most)\n"
                "  --image FILE         attach an image file to the prompt (run, repeatable; implies --chat)\n"
@@ -1207,6 +1209,7 @@ int run_command(int argc, char** argv) {
   if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return flyx::server::run(argc - 1, argv + 1);
   if (argc >= 2 && std::strcmp(argv[1], "monitor") == 0) return flyx::monitor::run(argc, argv);
   if (argc >= 2 && std::strcmp(argv[1], "pack") == 0) return flyx::pack::run(argc, argv);
+  if (argc >= 2 && std::strcmp(argv[1], "dry-run") == 0) return flyx::dry_run::run(argc, argv);
   Args a = parse(argc, argv);
   if (!writes_no_input(a)) return 1;  // the files named here, before a Hub model is fetched; again for what it adds
   {  // a Hugging Face name: its files fetched; the drafters only for the commands that draft
