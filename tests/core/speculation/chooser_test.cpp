@@ -626,13 +626,31 @@ int main() {
     check(!cands.empty() && !cands.front().choice.lookup && c.in_flight_limit() == 2,
           "2/3 accepted on lookup width 3 triggers lookup rest");
 
-    // Solo next() still picks the widest lookup width (15) on a match.
+    // Solo next() still picks the widest lookup width (15) on a match when it maximizes tokens/ms.
     RoundChooser cs;
     cs.configure(&kWidths, &kDrafters, &kCost, &multi_lookup, nullptr, &lookup_ms);
     cs.begin(true);
     const RoundChoice solo_lk = cs.next(text, 0);
     check(solo_lk.lookup && solo_lk.width == 15 && solo_lk.index == 2,
           "solo next() still picks widest lookup width (15) when {3, 7, 15} are configured");
+
+    // When a wider narrow lookup width (15) is significantly dearer than 7 and observed lookup acceptance
+    // makes lookup_rate(7) > lookup_rate(15), lookup_pick() prefers 7 instead of paying for 15.
+    const std::vector<double> steep_ms = {9.0, 12.0, 19.5};
+    RoundChooser cost_aware;
+    cost_aware.configure(&kWidths, &kDrafters, &kCost, &multi_lookup, nullptr, &steep_ms);
+    cost_aware.begin(true);
+    // Warm up lookup acceptance around ~0.78 (partial acceptance: 3/15 then 4/15; let rest expire)
+    const RoundChoice p1 = cost_aware.next(text, 0);
+    check(p1.lookup, "cost-aware lookup: probe triggers");
+    cost_aware.result(p1, true, 4, text, 0, true);
+    std::vector<int32_t> resumed = text;
+    append(&resumed, range(9000, 40));
+    append(&resumed, passage, 0, 8);
+    const RoundChoice p2 = cost_aware.next(resumed, 0);
+    check(p2.lookup && p2.width == 7 && p2.index == 1,
+          "cost-aware narrow lookup picks width 7 over dearer 15 when expected tokens/ms is higher (got " +
+              std::to_string(p2.width) + ")");
   }
 
   // Wide lookup rounds ({15, 31, 63}): after two 15-draft rounds accepted whole, the widest (alone, never in a batch);
