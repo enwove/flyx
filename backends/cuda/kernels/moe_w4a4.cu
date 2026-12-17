@@ -25,8 +25,18 @@ namespace {
 
 constexpr int kBN = 256;                  // weight rows a block: 8 consumer warps (64x256: 1x8, 128x256: 2x4)
 constexpr int kConsumerWarps = 8;
-constexpr int kProducerThreads = 128;     // one producer warpgroup (setmaxnreg 48 -> consumers 224; 128*48+256*224=63488)
+constexpr int kProducerThreads = 128;     // one producer warpgroup
 constexpr int kThreads = kConsumerWarps * 32 + kProducerThreads;
+// setmaxnreg moves registers within the block's launch allocation: kLaunchRegs a thread (ptxas sizes a kernel that
+// uses setmaxnreg for whole warpgroups: 65536 / 384 in steps of 8).  The producers give theirs up to the consumers,
+// whose 4 x 8 accumulators (128-row tiles) and fragments need far more; what the producers free must cover what the
+// consumers take, or the consumers' setmaxnreg.inc never returns.
+constexpr int kLaunchRegs = 168;
+constexpr int kProducerRegs = 24;
+constexpr int kConsumerRegs = 240;
+static_assert(kThreads == 384 && kLaunchRegs == 65536 / kThreads / 8 * 8);
+static_assert(kProducerThreads * (kLaunchRegs - kProducerRegs) >= kConsumerWarps * 32 * (kConsumerRegs - kLaunchRegs));
+static_assert(kProducerRegs >= 24 && kProducerRegs % 8 == 0 && kConsumerRegs % 8 == 0 && kConsumerRegs <= 256);
 constexpr int kKB = 64;                   // bytes of K a row and stage: 128 values, two 64-value MMA steps
 
 struct EmptyArg {};
@@ -38,31 +48,58 @@ OptArg<Enabled, T> opt_arg(const T& v) {
   else return EmptyArg{};
 }
 
-constexpr int kOut16PadCols = kBN + 8;  // +8 halfs (16 B = 4 banks) eliminates bank conflicts on SMEM epilogue writes
+constexpr int kSmemMax = 101376;          // sm_120a's 99 KB of shared memory a block
+
+// One (task, weight column tile) of the persistent tiles kernel as the producer warpgroup leaves it for the consumer
+// warps: the task's rows and the expert's planes and scales.  Two of them (Smem::meta), so the producer fills the
+// next tile's while the consumers still read this one's in their epilogue.
+template <int M_ROWS>
+struct TileMeta {
+  int pid[M_ROWS];
+  int row[M_ROWS];        // the planes' row of each (-1: none)
+  const uint8_t* q_exp;   // the expert's codes and scales in the weight planes (GROUPED: its group's)
+  const uint8_t* s_exp;
+  const uint8_t* q_up;    // the up half's (SEP_UP: the separately stored up expert's; else q_exp, s_exp)
+  const uint8_t* s_up;
+  float rs;               // the expert's scale
+  float rs_up;            // SEP_UP: the up expert's scale
+  int e;                  // the expert (MACT's)
+  int nb;                 // the task's rows
+  int n0;                 // the tile's first output column
+};
 
 template <int TERMS, int M_ROWS>
 struct Smem {
   // One term moves half the A bytes a stage, which buys a stage more in the same 99 KB.
   static constexpr int kStages = (TERMS == 1) ? ((M_ROWS >= 128) ? 3 : 4) : ((M_ROWS >= 128) ? 2 : 3);
+  static constexpr int kWarpN = M_ROWS >= 128 ? 64 : 32;  // a consumer warp's weight rows (64x256: 1x8, 128x256: 2x4)
+  // A warp's epilogue stages 8 output rows at a time in its own buffer: binary16 (OUT16, kWarpN columns), float32
+  // (FUSE, kWarpN / 2 columns) or bf16 (FUSE ACT_BF16, kWarpN / 2 columns), each row padded so the fragment writes
+  // (row g, column 8 i + 2 t4) hit distinct banks and every row starts at a 16-byte boundary.
+  static constexpr int kEpiH = kWarpN + 8;
+  static constexpr int kEpiF = kWarpN / 2 + 8;
+  static constexpr int kEpiB = kWarpN / 2 + 8;
+  static constexpr int kEpiBytesH = 8 * kEpiH * 2, kEpiBytesF = 8 * kEpiF * 4, kEpiBytesB = 8 * kEpiB * 2;
+  static constexpr int kEpiWarpBytes = kEpiBytesF > kEpiBytesH ? (kEpiBytesF > kEpiBytesB ? kEpiBytesF : kEpiBytesB)
+                                                               : (kEpiBytesH > kEpiBytesB ? kEpiBytesH : kEpiBytesB);
   alignas(16) uint8_t a[kStages][TERMS][M_ROWS][kKB];
   alignas(16) uint8_t b[kStages][kBN][kKB];
   alignas(16) uint8_t sa[kStages][TERMS][M_ROWS][kKB / 8];
   alignas(16) uint8_t sb[kStages][kBN][kKB / 8];
+  // A warp's own: the stages above stay the producer's while the consumers run a tile's epilogue.
+  alignas(16) uint8_t epi[kConsumerWarps][kEpiWarpBytes];
   alignas(8) uint64_t full[kStages];
   alignas(8) uint64_t empty[kStages];
-  int pid[M_ROWS];
-  int row[M_ROWS];  // the planes' row of each (-1: none)
-  // CTA-uniform grouped-expert lookup (populated by tid == 0 only when GROUPED == true; consumed by producer only).
-  const uint8_t* g_q;
-  const uint8_t* g_s;
-  // SEP_UP: the separately stored up experts' group (populated by tid == 0 with the gate's).
-  const uint8_t* g_q_up;
-  const uint8_t* g_s_up;
-  // CTA-uniform scalar expert scales cached once by tid == 0 so consumer keeps no RS/gt pointers live.
-  float g_rs_val;
-  float g_rs_up_val;
-  int g_e;
+  alignas(8) uint64_t meta_full[2];   // meta[b] written (every producer thread)
+  alignas(8) uint64_t meta_empty[2];  // meta[b] read (the 8 consumer warps)
+  TileMeta<M_ROWS> meta[2];
+  int total_tiles;  // the live (task, column tile) pairs of the launch
+  int n_tiles;      // the column tiles of a task
 };
+static_assert(Smem<2, 128>::kEpiWarpBytes % 16 == 0 && Smem<2, 64>::kEpiWarpBytes % 16 == 0);
+static_assert((Smem<2, 128>::kEpiH * 2) % 16 == 0 && (Smem<2, 64>::kEpiH * 2) % 16 == 0);
+static_assert((Smem<2, 128>::kEpiF * 4) % 16 == 0 && (Smem<2, 64>::kEpiF * 4) % 16 == 0);
+static_assert((Smem<2, 128>::kEpiB * 2) % 16 == 0 && (Smem<2, 64>::kEpiB * 2) % 16 == 0);
 
 __device__ __forceinline__ uint32_t saddr_u32(const void* p) { return uint32_t(__cvta_generic_to_shared(p)); }
 __device__ __forceinline__ void cp_async16_l2(void* smem, const void* gmem, bool pred) {
@@ -94,6 +131,33 @@ __device__ __forceinline__ void mbar_wait(uint64_t* b, uint32_t phase) {
 }
 __device__ __forceinline__ void mbar_arrive(uint64_t* b) {
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(saddr_u32(b)) : "memory");
+}
+// The block's index, the thread's and the grid's blocks, read where they are used (volatile: neither carried in a
+// register across a setmaxnreg, which spills it, nor hoisted with what derives from it out of the loops that use it).
+__device__ __forceinline__ int cta_x() {
+  int v;
+  asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(v));
+  return v;
+}
+__device__ __forceinline__ int tid_x() {
+  int v;
+  asm volatile("mov.u32 %0, %%tid.x;" : "=r"(v));
+  return v;
+}
+__device__ __forceinline__ int grid_x() {
+  int v;
+  asm volatile("mov.u32 %0, %%nctaid.x;" : "=r"(v));
+  return v;
+}
+// The ring's stage and the parity of its use for the persistent tiles' K stage kt of their it-th tile: the kernel's
+// stage g = it * ktiles + kt, in the order the producer and the consumers both walk.
+template <int kStages>
+__device__ __forceinline__ int ring_stage(int it, int ktiles, int kt) {
+  return int((uint32_t(it) * uint32_t(ktiles) + uint32_t(kt)) % uint32_t(kStages));
+}
+template <int kStages>
+__device__ __forceinline__ uint32_t ring_phase(int it, int ktiles, int kt) {
+  return ((uint32_t(it) * uint32_t(ktiles) + uint32_t(kt)) / uint32_t(kStages)) & 1u;
 }
 __device__ __forceinline__ void mbar_arrive_copies(uint64_t* b) {
   asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(saddr_u32(b)) : "memory");
@@ -185,19 +249,26 @@ __global__ void __launch_bounds__(128) k_moe_quant_a4(const float* x, int ldx, i
   }
 }
 
-// A task's up to 64 routed rows of one expert against 256 weight rows (8 warps of 32; PAIRED: the block's 128 gate
-// rows and the same 128 up rows, 16 of each a warp, so 128 outputs), K in stages of 128 values.  Every output adds
-// its 64-value steps in ascending K, each step the first term's product then the second's, into one float32 sum;
-// then the expert's and the row's scales.  A row's bits depend on its inputs, the weights and K only (numerics
-// classes R and K).  Rows: the planes' row of a pair (gate|up: its token row, down: the
-// pair).  K % 128 == 0.
+// A task's up to 64 (M_ROWS 128: 128) routed rows of one expert against 256 weight rows (8 warps of 32 or 2x4 warps
+// of 64; PAIRED: the block's 128 gate rows and the same 128 up rows, so 128 outputs), K in stages of 128 values.
+// Every output adds its 64-value steps in ascending K, each step the first term's product then the second's, into one
+// float32 sum; then the expert's and the row's scales.  A row's bits depend on its inputs, the weights and K only
+// (numerics classes R and K): not on the block that computes it, nor on the tiles before it in that block.  Rows: the
+// planes' row of a pair (gate|up: its token row, down: the pair).  K % 128 == 0.
+//
+// Persistent: a grid of at most one block an SM walks the live (task, column tile) pairs, tile t = task * n_tiles +
+// column tile, block x taking t = x, x + grid, ...  (a task's column tiles run side by side, its A rows hot in L2).
+// The producer warpgroup and the consumer warps walk the same tiles: one ring of kStages stages over every tile's
+// K stages (the producer loads the next tile's first stages while the consumers finish this one's), and two TileMeta
+// slots handed over through meta_full / meta_empty.  No block-wide barrier after the mbarriers' set-up; a warp with
+// nothing of a tile still waits on and releases its every stage and its meta slot.
+//
 // OUT16 (down, option moe_pairs_f16): the pairs in binary16 at out (MoeScratch::down16), each rounded once and
-// streamed in 128-bit coalesced bursts (st.global.cs.v4.u32) via the K-loop's shared memory after the final stage.
-// FUSE (PAIRED): apply activation in registers instead of writing raw gate|up.  MACT: the fused activation mact's
+// streamed in 128-bit bursts (st.global.cs.v4.u32) through the warp's own epilogue staging, 8 rows at a time.
+// FUSE (PAIRED): apply activation in registers instead of writing raw gate|up, staged the same way (float32 or, with
+// ACT_BF16, bf16 [pairs][ld_out] at half the bytes) and written in 128-bit bursts.  MACT: the fused activation mact's
 // (moe_act_of: gpt-oss's or GELU's).  Unused optional arguments (mact, gt, gt_up) collapse to EmptyArg so they cost
-// zero parameter space or register pressure on instances that do not read them.  PAIRED && FUSE stages the activated
-// block in the freed K-loop shared memory (float32 or, with ACT_BF16, bf16) and streams it in coalesced 128-bit
-// bursts after two consumer barriers; ACT_BF16 writes [pairs][ld_out] bf16 into out at half the bytes.
+// zero parameter space or register pressure on instances that do not read them.
 // SEP_UP (PAIRED, FUSE, GROUPED): separately stored gate and up experts ([E, I, K] each, N_exp == I_or_H): the block's
 // 128 gate rows from gt's planes and its 128 up rows from gt_up's, each with its own expert scale, so an output's bits
 // are those of the gate and up GEMMs run apart (non-paired instances) then moe_act_rows.
@@ -206,266 +277,192 @@ template <int TERMS, bool PAIRED, bool OUT16 = false, bool MACT = false, bool GR
 __global__ void __launch_bounds__(kThreads, 1)
     k_moe_w4a4_tiles(const uint8_t* Aq, const uint8_t* As, const float* Ar, int a_rows,
                      const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S, const float* __restrict__ RS,
-                     int N_exp, int I_or_H, int K, const MoeTask* tasks, const int* n_tasks, const int* pairs,
-                     int pairs_a_row, float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
-                     OptArg<MACT, MoeAct> mact, OptArg<GROUPED, ExpertGroupTable> gt,
-                     OptArg<SEP_UP, ExpertGroupTable> gt_up) {
+                     int N_exp, int I_or_H, int K, const MoeTask* tasks, const int* n_tasks, int max_tasks,
+                     const int* pairs, int pairs_a_row, float situ_beta, float situ_linear_beta,
+                     float* __restrict__ out, int ld_out, OptArg<MACT, MoeAct> mact,
+                     OptArg<GROUPED, ExpertGroupTable> gt, OptArg<SEP_UP, ExpertGroupTable> gt_up) {
   static_assert(!MACT || (PAIRED && FUSE && !OUT16));
   static_assert(!SEP_UP || (PAIRED && FUSE && GROUPED && !OUT16));
   static_assert(!FUSE || PAIRED);
+  static_assert(!OUT16 || !PAIRED);
   static_assert(!ACT_BF16 || (PAIRED && FUSE && !OUT16));
   static_assert(M_ROWS == 64 || M_ROWS == 128);
   using SmemT = Smem<TERMS, M_ROWS>;
-  static_assert(!OUT16 || offsetof(SmemT, full) >= size_t(M_ROWS) * kOut16PadCols * sizeof(__half));
-  constexpr int kEpiFp32Cols = kBN / 2 + 4;  // PAIRED FUSE float32 staging row: 128 outputs + 4 floats (16 B) pad
-  constexpr int kEpiBf16Cols = kBN / 2 + 8;  // PAIRED FUSE bf16 staging row: 128 outputs + 8 bf16 (16 B) pad
-  static_assert(!(PAIRED && FUSE) || offsetof(SmemT, full) >= size_t(M_ROWS) * kEpiFp32Cols * sizeof(float));
-  static_assert(!(PAIRED && FUSE && ACT_BF16) ||
-                offsetof(SmemT, full) >= size_t(M_ROWS) * kEpiBf16Cols * sizeof(bf16));
-  constexpr int kStages = Smem<TERMS, M_ROWS>::kStages;
+  using Meta = TileMeta<M_ROWS>;
+  constexpr int kStages = SmemT::kStages;
   constexpr int kWM = (M_ROWS >= 128) ? 2 : 1;
   constexpr int kWN = kConsumerWarps / kWM;
   constexpr int kWarpN = kBN / kWN;           // 32 for 64x256, 64 for 128x256
+  static_assert(kWarpN == SmemT::kWarpN);
   constexpr int kNT = kWarpN / 8;             // 4 for 64x256, 8 for 128x256
   constexpr int kBPairs = kNT / 2;            // 2 for 64x256, 4 for 128x256
-  constexpr int kARowsPerTid = M_ROWS / 32;   // 2 for 64x256, 4 for 128x256
+  constexpr int kTileN = PAIRED ? kBN / 2 : kBN;  // outputs a tile
 
   pdl_trigger();
   pdl_wait();  // the planes, the experts and the tasks: the kernels before
-  const int task = int(blockIdx.y);
-  if (task >= *n_tasks) return;  // dead CTA: no shared-memory or mbarrier set-up before the early exit
-  const MoeTask tk = tasks[task];
-  const int e = tk.expert, nb = tk.nb;
   extern __shared__ __align__(16) unsigned char smem_raw[];
-  auto& sm = *reinterpret_cast<Smem<TERMS, M_ROWS>*>(smem_raw);
-  const int tid = int(threadIdx.x);
-  if (tid < M_ROWS) {
-    const int pid = tid < nb ? pairs[tk.p0 + tid] : -1;
-    sm.pid[tid] = pid;
-    sm.row[tid] = pid < 0 ? -1 : pid / pairs_a_row;
-  }
-  if (tid == 0) {
+  auto& sm = *reinterpret_cast<SmemT*>(smem_raw);
+  {
+    const int n_tiles = ((PAIRED ? I_or_H : N_exp) + kTileN - 1) / kTileN;
+    const int total_tiles = min(*n_tasks, max_tasks) * n_tiles;
+    if (cta_x() >= total_tiles) return;  // the whole block: no tile, no shared memory or mbarrier touched
+    if (threadIdx.x == 0) {
 #pragma unroll
-    for (int s = 0; s < kStages; ++s) {
-      mbar_init(&sm.full[s], kProducerThreads);
-      mbar_init(&sm.empty[s], kConsumerWarps);
-    }
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-    if constexpr (GROUPED) {
-      const int grp = e / gt.group_experts;
-      const int local_e = e - grp * gt.group_experts;
-      const uint8_t* base = gt.group_base[grp];
-      sm.g_q = base + gt.data_off;
-      sm.g_s = base + gt.scales_off;
-      sm.g_rs_val = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off)[local_e] : 1.f;
-      sm.g_e = local_e;
-      if constexpr (SEP_UP) {
-        const uint8_t* base_up = gt_up.group_base[grp];
-        sm.g_q_up = base_up + gt_up.data_off;
-        sm.g_s_up = base_up + gt_up.scales_off;
-        sm.g_rs_up_val = gt_up.has_rs ? reinterpret_cast<const float*>(base_up + gt_up.rs_off)[local_e] : 1.f;
+      for (int s = 0; s < kStages; ++s) {
+        mbar_init(&sm.full[s], kProducerThreads);
+        mbar_init(&sm.empty[s], kConsumerWarps);
       }
-    } else {
-      sm.g_rs_val = RS ? RS[e] : 1.f;
+#pragma unroll
+      for (int b = 0; b < 2; ++b) {
+        mbar_init(&sm.meta_full[b], kProducerThreads);
+        mbar_init(&sm.meta_empty[b], kConsumerWarps);
+      }
+      sm.total_tiles = total_tiles;
+      sm.n_tiles = n_tiles;
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
   }
-  __syncthreads();
+  __syncthreads();  // the only block-wide barrier
 
-  const int N_work = PAIRED ? I_or_H : N_exp;
-  const int n0 = int(blockIdx.x) * (PAIRED ? kBN / 2 : kBN);
-  const int RB = K / 2, KS = K / 16, ktiles = K / (2 * kKB);
-
-  // Producer warpgroup (tid 0..127, 48 regs/thread): feeds the mbarrier ring via non-blocking
-  // cp.async.mbarrier.arrive with hoisted per-row A and per-column B indices so all kStages stay in flight.
-  if (tid < kProducerThreads) {
-    asm volatile("setmaxnreg.dec.sync.aligned.u32 48;" ::: "memory");
-    const uint8_t* pQ = GROUPED ? sm.g_q : Q;
-    const uint8_t* pS = GROUPED ? sm.g_s : S;
-    const int we = GROUPED ? sm.g_e : e;
-    const size_t plane_q = size_t(a_rows) * RB, plane_s = size_t(a_rows) * KS;
+  // Producer warpgroup (tid 0..127, kProducerRegs regs/thread): for each tile, its TileMeta, then its K stages into the
+  // ring via non-blocking cp.async.mbarrier.arrive, all kStages in flight.  A thread's sources are worked out again
+  // each stage from the tile's TileMeta, read past the stage's mbar_wait (whose memory clobber keeps the compiler from
+  // hoisting a stage's addresses out of the loop into registers the producer does not have).  Nothing lives across the
+  // setmaxnreg split: the block index is read again past it.
+  if (tid_x() < kProducerThreads) {
+    asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;" ::"n"(kProducerRegs) : "memory");
+    const int N_work = PAIRED ? I_or_H : N_exp;
+    const int RB = K / 2, KS = K / 16, ktiles = K / (2 * kKB);
     const uint64_t b_pol = l2_evict_first_policy();
-
-    const int r0 = tid >> 2, c = tid & 3;  // 32 rows x 4 coalesced 16B chunks = 128 threads
-    // Every wave r0 + k*32 shares the exact same swizzle offset because ((k*32) >> 1) & 3 == 0.
-    const int sw = swz(r0, c);
-    const int sa_r = tid < M_ROWS ? tid : 0;
-    const int sa_ar = tid < M_ROWS ? sm.row[sa_r] : -1;
-    const uint8_t* as_ptr = sa_ar >= 0 ? (As + size_t(sa_ar) * KS) : nullptr;
-
-    int a_ar[kARowsPerTid];
-#pragma unroll
-    for (int j = 0; j < kARowsPerTid; ++j) a_ar[j] = sm.row[r0 + j * 32];
-
-    const uint8_t* Q_exp = pQ + size_t(we) * size_t(N_exp) * RB;
-    const uint8_t* S_exp = pS + size_t(we) * size_t(N_exp) * KS;
-    // Rows br >= kBN / 2 (i >= 4 below, sb_br1): the up half.  SEP_UP: from the up experts' own planes, at the same
-    // column as the gate's; else from the packed gate|up at I_or_H past it.
-    const uint8_t* Q_up_exp = Q_exp;
-    const uint8_t* S_up_exp = S_exp;
-    const uint8_t* Q_up = pQ;
-    const uint8_t* S_up = pS;
-    if constexpr (SEP_UP) {
-      Q_up = sm.g_q_up;
-      S_up = sm.g_s_up;
-      Q_up_exp = Q_up + size_t(we) * size_t(N_exp) * RB;
-      S_up_exp = S_up + size_t(we) * size_t(N_exp) * KS;
-    }
+    constexpr int kRowStep = kProducerThreads / 4;  // 32 rows x 4 coalesced 16-byte chunks a pass
+    // Every row r0 + k * kRowStep shares the same swizzle offset because ((k * kRowStep) >> 1) & 3 == 0.
+    static_assert(kRowStep % 8 == 0);
     constexpr int kUpOff = SEP_UP ? 0 : 1;  // the up half's column: I_or_H past the gate's in packed gate|up alone
-
-    int b_col[8];
-    uint32_t b_ok_mask = 0u;
+    // Only it (and a tile's kt) live through the tiles: the tile, the launch's tiles and the ring's stage are worked
+    // out again where used.
+#pragma unroll 1
+    for (int it = 0; cta_x() + it * grid_x() < sm.total_tiles; ++it) {
+      const int mb = it & 1;
+      Meta& mt = sm.meta[mb];
+      // meta[mb]'s use it >> 1 waits for the consumers' reads of use (it >> 1) - 1 (parity 1 on a fresh barrier:
+      // passes at once for it 0 and 1).
+      mbar_wait(&sm.meta_empty[mb], 1u ^ (uint32_t(it >> 1) & 1u));
+      {
+        const int tid = tid_x();
+        const int tile = cta_x() + it * grid_x(), n_tiles = sm.n_tiles;
+        const int task = tile / n_tiles;
+        const MoeTask tk = tasks[task];
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int br = r0 + i * 32;  // r0 < 32: i < 4 is br < kBN / 2 (gate), i >= 4 is br >= kBN / 2 (up)
-      const int oc = n0 + (PAIRED ? (br & (kBN / 2 - 1)) : br);
-      const int col = PAIRED && br >= kBN / 2 ? kUpOff * I_or_H + oc : oc;
-      const bool ok = oc < N_work && col < N_exp;
-      b_col[i] = ok ? col : 0;
-      if (ok) b_ok_mask |= (1u << i);
-    }
-
-    const int sb_br0 = tid, sb_br1 = tid + 128;
-    const int sb_oc0 = n0 + (PAIRED ? (sb_br0 & (kBN / 2 - 1)) : sb_br0);
-    const int sb_col0 = PAIRED && sb_br0 >= kBN / 2 ? I_or_H + sb_oc0 : sb_oc0;
-    const bool sb_ok0 = sb_oc0 < N_work && sb_col0 < N_exp;
-    const uint8_t* sb_ptr0 = sb_ok0 ? (S_exp + size_t(sb_col0) * KS) : pS;
-
-    // sb_br1 = tid + 128 >= kBN / 2: the up half when PAIRED
-    const int sb_oc1 = n0 + (PAIRED ? (sb_br1 & (kBN / 2 - 1)) : sb_br1);
-    const int sb_col1 = PAIRED && sb_br1 >= kBN / 2 ? kUpOff * I_or_H + sb_oc1 : sb_oc1;
-    const bool sb_ok1 = sb_oc1 < N_work && sb_col1 < N_exp;
-    const uint8_t* sb_ptr1 = sb_ok1 ? ((PAIRED ? S_up_exp : S_exp) + size_t(sb_col1) * KS) : (PAIRED ? S_up : pS);
+        for (int r = tid; r < M_ROWS; r += kProducerThreads) {
+          const int pid = r < tk.nb ? pairs[tk.p0 + r] : -1;
+          mt.pid[r] = pid;
+          mt.row[r] = pid < 0 ? -1 : pid / pairs_a_row;
+        }
+        if (tid == 0) {
+          mt.e = tk.expert;
+          mt.nb = tk.nb;
+          mt.n0 = (tile - task * n_tiles) * kTileN;
+          const uint8_t* pQ = Q;
+          const uint8_t* pS = S;
+          int we = tk.expert;  // the expert's index in the planes read (GROUPED: within its group)
+          if constexpr (GROUPED) {
+            const int grp = tk.expert / gt.group_experts;
+            we = tk.expert - grp * gt.group_experts;
+            const uint8_t* base = gt.group_base[grp];
+            pQ = base + gt.data_off;
+            pS = base + gt.scales_off;
+            mt.rs = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off)[we] : 1.f;
+          } else {
+            mt.rs = RS ? RS[tk.expert] : 1.f;
+          }
+          const size_t eq = size_t(we) * size_t(N_exp) * RB, es = size_t(we) * size_t(N_exp) * KS;
+          mt.q_exp = pQ + eq;
+          mt.s_exp = pS + es;
+          mt.q_up = pQ + eq;
+          mt.s_up = pS + es;
+          if constexpr (SEP_UP) {
+            const uint8_t* base_up = gt_up.group_base[tk.expert / gt.group_experts];
+            mt.q_up = base_up + gt_up.data_off + eq;
+            mt.s_up = base_up + gt_up.scales_off + es;
+            mt.rs_up = gt_up.has_rs ? reinterpret_cast<const float*>(base_up + gt_up.rs_off)[we] : 1.f;
+          }
+        }
+      }
+      mbar_arrive(&sm.meta_full[mb]);  // releases this thread's writes of meta[mb] to the consumers
+      // The producer's own reads of meta[mb] below see every producer thread's writes.  A thread writes meta[mb]
+      // again only at it + 2, past the next tile's barrier, which every thread reaches after these reads.
+      asm volatile("bar.sync 2, %0;" ::"n"(kProducerThreads) : "memory");
 
 #pragma unroll 1
-    for (int kt = 0; kt < ktiles; ++kt) {
-      const int st = kt % kStages;
-      const uint32_t empty_phase = 1u ^ ((uint32_t(kt) / kStages) & 1u);
-      mbar_wait(&sm.empty[st], empty_phase);
+      for (int kt = 0; kt < ktiles; ++kt) {
+        // The stage's previous use read by every consumer warp (parity 1 on a fresh barrier: the first kStages
+        // stages of the kernel pass at once).
+        const int st = ring_stage<kStages>(it, ktiles, kt);
+        mbar_wait(&sm.empty[st], ring_phase<kStages>(it, ktiles, kt) ^ 1u);
 
-      const size_t k_off = size_t(kt) * kKB + size_t(16 * c);
-      const size_t ks_off = size_t(kt) * (kKB / 8);
+        const int tid = tid_x();
+        const int r0 = tid >> 2, c = tid & 3;
+        const int sw = swz(r0, c);
+        const int n0 = mt.n0;
+        // Weight row br of the tile (0..kBN-1): its column of the expert's planes, or -1 past the outputs.
+        auto b_col = [&](int br) {
+          const bool up = PAIRED && br >= kBN / 2;
+          const int oc = n0 + (PAIRED ? (br & (kBN / 2 - 1)) : br);
+          const int col = up ? kUpOff * I_or_H + oc : oc;
+          return oc < N_work && col < N_exp ? col : -1;
+        };
+        const size_t k_off = size_t(kt) * kKB + size_t(16 * c);
+        const size_t ks_off = size_t(kt) * (kKB / 8);
 #pragma unroll
-      for (int j = 0; j < kARowsPerTid; ++j) {
-        const int r = r0 + j * 32;
-        const int ar = a_ar[j];
-        const uint8_t* a_base = ar >= 0 ? (Aq + size_t(ar) * RB + k_off) : Aq;
+        for (int j = 0; j < M_ROWS / kRowStep; ++j) {
+          const int r = r0 + j * kRowStep;
+          const int ar = mt.row[r];
+          const uint8_t* a_base = ar >= 0 ? (Aq + size_t(ar) * RB + k_off) : Aq;
 #pragma unroll
-        for (int t = 0; t < TERMS; ++t) {
-          cp_async16_l2(&sm.a[st][t][r][sw], ar >= 0 ? a_base + size_t(t) * plane_q : Aq, ar >= 0);
+          for (int t = 0; t < TERMS; ++t) {
+            cp_async16_l2(&sm.a[st][t][r][sw], ar >= 0 ? a_base + size_t(t) * size_t(a_rows) * RB : Aq, ar >= 0);
+          }
         }
-      }
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const int br = r0 + i * 32;
-        const bool ok = (b_ok_mask & (1u << i)) != 0u;
-        const bool up = PAIRED && i >= 4;
-        const uint8_t* bsrc = ok ? ((up ? Q_up_exp : Q_exp) + size_t(b_col[i]) * RB + k_off) : (up ? Q_up : pQ);
-        cp_async16_evict_first(&sm.b[st][br][sw], bsrc, ok, b_pol);
-      }
-      if (tid < M_ROWS) {
-#pragma unroll
-        for (int t = 0; t < TERMS; ++t) {
-          cp_async8(&sm.sa[st][t][sa_r][0], as_ptr ? as_ptr + size_t(t) * plane_s + ks_off : As, as_ptr != nullptr);
+        for (int i = 0; i < kBN / kRowStep; ++i) {
+          const int br = r0 + i * kRowStep;
+          const int col = b_col(br);
+          const uint8_t* qb = PAIRED && br >= kBN / 2 ? mt.q_up : mt.q_exp;
+          cp_async16_evict_first(&sm.b[st][br][sw], col >= 0 ? qb + size_t(col) * RB + k_off : qb, col >= 0, b_pol);
         }
-      }
-      cp_async8_evict_first(&sm.sb[st][sb_br0][0], sb_ptr0 + ks_off, sb_ok0, b_pol);
-      cp_async8_evict_first(&sm.sb[st][sb_br1][0], sb_ptr1 + ks_off, sb_ok1, b_pol);
+#pragma unroll
+        for (int r = tid; r < M_ROWS; r += kProducerThreads) {
+          const int ar = mt.row[r];
+#pragma unroll
+          for (int t = 0; t < TERMS; ++t) {
+            const uint8_t* src = ar >= 0 ? As + (size_t(t) * a_rows + size_t(ar)) * KS + ks_off : As;
+            cp_async8(&sm.sa[st][t][r][0], src, ar >= 0);
+          }
+        }
+#pragma unroll
+        for (int br = tid; br < kBN; br += kProducerThreads) {
+          const int col = b_col(br);
+          const uint8_t* sb = PAIRED && br >= kBN / 2 ? mt.s_up : mt.s_exp;
+          cp_async8_evict_first(&sm.sb[st][br][0], col >= 0 ? sb + size_t(col) * KS + ks_off : sb, col >= 0, b_pol);
+        }
 
-      mbar_arrive_copies(&sm.full[st]);
+        mbar_arrive_copies(&sm.full[st]);
+      }
     }
     return;
   }
 
-  // Consumer warps (8 warps = 256 threads, 224 regs/thread): double-buffered ldmatrix + back-to-back MMA.
-  asm volatile("setmaxnreg.inc.sync.aligned.u32 224;" ::: "memory");
-  const int ctid = tid - kProducerThreads;
-  const int lane = ctid & 31, warp = ctid >> 5, g = lane >> 2, t4 = lane & 3;
+  // Consumer warps (8 warps = 256 threads, kConsumerRegs regs/thread): ldmatrix + back-to-back MMA, then a warp's own
+  // epilogue.
+  asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;" ::"n"(kConsumerRegs) : "memory");
+  const int N_work = PAIRED ? I_or_H : N_exp;
+  const int ktiles = K / (2 * kKB);
+  const int ctid = tid_x() - kProducerThreads;
+  const int lane = ctid & 31, warp = ctid >> 5, g = lane >> 2;
   const int wm = warp / kWN, wn = warp - wm * kWN;
   const int m_base = wm * 64;
   const int w0 = PAIRED ? (kWarpN / 2) * wn : kWarpN * wn;
-  const bool live = n0 + w0 < N_work;
-  const int rem_rows = nb - m_base;
-  const int slices = rem_rows > 0 ? min(4, (rem_rows + 15) >> 4) : 0;
-
-  // Cooperative 128-bit streaming drain of the OUT16 shared-memory epilogue buffer (all 8 consumer warps).
-  auto drain_out16 = [&]() {
-    const __half (*sm_out)[kOut16PadCols] = reinterpret_cast<const __half (*)[kOut16PadCols]>(smem_raw);
-    const bool vec16 = ((ld_out & 7) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0);
-    for (int r = warp; r < nb; r += kConsumerWarps) {
-      const int col = lane * 8;
-      if (n0 + col >= N_work) continue;
-      __half* dst = reinterpret_cast<__half*>(out) + size_t(sm.pid[r]) * ld_out + n0 + col;
-      if (vec16 && n0 + col + 7 < N_work) {
-        st_cs_u4(reinterpret_cast<uint4*>(dst), *reinterpret_cast<const uint4*>(&sm_out[r][col]));
-      } else {
-        const int rem = min(8, N_work - (n0 + col));
-        for (int j = 0; j < rem; ++j) dst[j] = sm_out[r][col + j];
-      }
-    }
-  };
-  // Cooperative 512 B/row streaming drain of a PAIRED && FUSE float32 epilogue buffer: a warp a row, all 32 lanes a
-  // 16-byte store (4 floats).
-  auto drain_fused_f32 = [&]() {
-    const float (*sm_out)[kEpiFp32Cols] = reinterpret_cast<const float (*)[kEpiFp32Cols]>(smem_raw);
-    const bool vec16 = ((ld_out & 3) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0);
-    for (int r = warp; r < nb; r += kConsumerWarps) {
-      const int col = lane * 4;
-      if (n0 + col >= N_work) continue;
-      float* dst = out + size_t(sm.pid[r]) * ld_out + n0 + col;
-      if (vec16 && n0 + col + 3 < N_work) {
-        st_cs_u4(reinterpret_cast<uint4*>(dst), *reinterpret_cast<const uint4*>(&sm_out[r][col]));
-      } else {
-        const int rem = min(4, N_work - (n0 + col));
-        for (int j = 0; j < rem; ++j) dst[j] = sm_out[r][col + j];
-      }
-    }
-  };
-  // Cooperative 256 B/row streaming drain of a PAIRED && FUSE bf16 epilogue buffer: 16 lanes a row (8 bf16 = 16 bytes a
-  // lane), two rows a warp a step.
-  auto drain_fused_bf16 = [&]() {
-    const bf16 (*sm_out)[kEpiBf16Cols] = reinterpret_cast<const bf16 (*)[kEpiBf16Cols]>(smem_raw);
-    const bool vec16 = ((ld_out & 7) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0);
-    const int half = lane >> 4, ch = lane & 15, col = ch * 8;
-    for (int r0 = warp * 2; r0 < nb; r0 += kConsumerWarps * 2) {
-      const int r = r0 + half;
-      if (r >= nb || n0 + col >= N_work) continue;
-      bf16* dst = reinterpret_cast<bf16*>(out) + size_t(sm.pid[r]) * ld_out + n0 + col;
-      if (vec16 && n0 + col + 7 < N_work) {
-        st_cs_u4(reinterpret_cast<uint4*>(dst), *reinterpret_cast<const uint4*>(&sm_out[r][col]));
-      } else {
-        const int rem = min(8, N_work - (n0 + col));
-        for (int j = 0; j < rem; ++j) dst[j] = sm_out[r][col + j];
-      }
-    }
-  };
-
-  if (!live || slices <= 0) {
-#pragma unroll 1
-    for (int kt = 0; kt < ktiles; ++kt) {
-      const int st = kt % kStages;
-      mbar_wait(&sm.full[st], (uint32_t(kt) / kStages) & 1u);
-      __syncwarp();
-      if (lane == 0) mbar_arrive(&sm.empty[st]);
-    }
-    // Participate in both consumer barriers so all 8 warps safely reuse smem_raw and cooperatively stream the rows.
-    if constexpr (OUT16) {
-      asm volatile("bar.sync 1, 256;" ::: "memory");
-      asm volatile("bar.sync 1, 256;" ::: "memory");
-      drain_out16();
-    } else if constexpr (PAIRED && FUSE) {
-      asm volatile("bar.sync 1, 256;" ::: "memory");
-      asm volatile("bar.sync 1, 256;" ::: "memory");
-      if constexpr (ACT_BF16) drain_fused_bf16();
-      else drain_fused_f32();
-    }
-    return;
-  }
-
-  float acc[4][kNT][4];
-#pragma unroll
-  for (int mi = 0; mi < 4; ++mi)
-#pragma unroll
-    for (int i = 0; i < kNT; ++i) acc[mi][i][0] = acc[mi][i][1] = acc[mi][i][2] = acc[mi][i][3] = 0.f;
+  auto n0_live = [&](int n0) { return n0 + w0 < N_work; };
   int bt[kBPairs];
 #pragma unroll
   for (int p = 0; p < kBPairs; ++p) {
@@ -477,244 +474,281 @@ __global__ void __launch_bounds__(kThreads, 1)
     }
   }
 
-  const auto consume = [&](const auto live_slices) {
-    constexpr int kLive = decltype(live_slices)::value;
-#pragma unroll 1
-    for (int kt = 0; kt < ktiles; ++kt) {
-      const int st = kt % kStages;
-      mbar_wait(&sm.full[st], (uint32_t(kt) / kStages) & 1u);
-#pragma unroll
-      for (int ks = 0; ks < kKB / 32; ++ks) {  // the stage's 64-value steps, in ascending K order
-        uint32_t bf[kNT][2], sfb[kNT];
-#pragma unroll
-        for (int p = 0; p < kBPairs; ++p) {
-          const int r = bt[p] + (lane & 7) + 8 * (lane >> 4), c = 2 * ks + ((lane >> 3) & 1);
-          uint32_t b4[4];
-          ldmatrix_x4(b4, &sm.b[st][r][swz(r, c)]);
-          bf[2 * p][0] = b4[0], bf[2 * p][1] = b4[1], bf[2 * p + 1][0] = b4[2], bf[2 * p + 1][1] = b4[3];
-        }
-#pragma unroll
-        for (int i = 0; i < kNT; ++i)
-          sfb[i] = *reinterpret_cast<const uint32_t*>(&sm.sb[st][bt[i >> 1] + 8 * (i & 1) + g][4 * ks]);
-
-        if constexpr (M_ROWS >= 128) {
-          // 128-row tile: one A fragment live at a time (no double buffer: no local-memory spills with 4x8 accumulators).
-#pragma unroll
-          for (int mi = 0; mi < kLive; ++mi) {
-            uint32_t af[TERMS][4], sfa[TERMS];
-#pragma unroll
-            for (int t = 0; t < TERMS; ++t) {
-              const int r = m_base + mi * 16 + (lane & 15), c = 2 * ks + (lane >> 4);
-              ldmatrix_x4(af[t], &sm.a[st][t][r][swz(r, c)]);
-              sfa[t] = *reinterpret_cast<const uint32_t*>(
-                  &sm.sa[st][t][m_base + mi * 16 + g + 8 * (lane & 1)][4 * ks]);
-            }
-#pragma unroll
-            for (int t = 0; t < TERMS; ++t)
-#pragma unroll
-              for (int i = 0; i < kNT; ++i) mma_fp4(acc[mi][i], af[t], bf[i], sfa[t], sfb[i]);
-          }
-        } else {
-          // 64-row tile: double-buffered A fragments overlap the next slice's load with this slice's MMAs.
-          uint32_t af[2][TERMS][4], sfa[2][TERMS];
-          auto load_a = [&](int mi, int slot) {
-#pragma unroll
-            for (int t = 0; t < TERMS; ++t) {
-              const int r = m_base + mi * 16 + (lane & 15), c = 2 * ks + (lane >> 4);
-              ldmatrix_x4(af[slot][t], &sm.a[st][t][r][swz(r, c)]);
-              sfa[slot][t] = *reinterpret_cast<const uint32_t*>(
-                  &sm.sa[st][t][m_base + mi * 16 + g + 8 * (lane & 1)][4 * ks]);
-            }
-          };
-          load_a(0, 0);
-#pragma unroll
-          for (int mi = 0; mi < kLive; ++mi) {
-            const int cur = mi & 1;
-            if (mi + 1 < kLive) load_a(mi + 1, cur ^ 1);
-#pragma unroll
-            for (int t = 0; t < TERMS; ++t)
-#pragma unroll
-              for (int i = 0; i < kNT; ++i) mma_fp4(acc[mi][i], af[cur][t], bf[i], sfa[cur][t], sfb[i]);
-          }
-        }
-      }
-      __syncwarp();
-      if (lane == 0) mbar_arrive(&sm.empty[st]);
-    }
+  // A tile's row slices of 16 this warp computes (0: none of its rows, or none of its columns), from its TileMeta.
+  auto warp_slices = [&](const Meta& mt) {
+    const int rem_rows = mt.nb - m_base;
+    return n0_live(mt.n0) && rem_rows > 0 ? min(4, (rem_rows + 15) >> 4) : 0;
   };
-  with_slices<4>(slices, consume);
+  // Only it (and kt) live through a tile's K stages (the 128-row tiles' accumulators and fragments fill the
+  // registers): the tile, the launch's tiles, the ring's stage and the TileMeta fields are worked out again where used.
+#pragma unroll 1
+  for (int it = 0; cta_x() + it * grid_x() < sm.total_tiles; ++it) {
+    const int mb = it & 1;
+    const Meta& mt = sm.meta[mb];
+    mbar_wait(&sm.meta_full[mb], uint32_t(it >> 1) & 1u);
+    const int slices = warp_slices(mt);
 
-  const float rs = sm.g_rs_val;
-  if constexpr (OUT16) {
-    // Stage rounded binary16 outputs into the freed K-loop shared memory so each warp streams 512 B/row coalesced.
-    asm volatile("bar.sync 1, 256;" ::: "memory");
-    __half (*sm_out)[kOut16PadCols] = reinterpret_cast<__half (*)[kOut16PadCols]>(smem_raw);
-    auto clamp_f16 = [](float x) { return isfinite(x) ? fminf(fmaxf(x, -65504.f), 65504.f) : x; };
-#pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
-      if (mi >= slices) break;
-#pragma unroll
-      for (int hr = 0; hr < 2; ++hr) {
-        const int r = m_base + mi * 16 + g + 8 * hr;
-        if (r >= nb) continue;
-        const float ar = Ar[sm.row[r]];
-#pragma unroll
-        for (int i = 0; i < kNT; ++i) {
-          const int lc = w0 + 8 * i + 2 * t4;
-          const int col0 = n0 + lc;
-          if (col0 >= N_work) continue;
-          const float v0 = acc[mi][i][2 * hr] * rs * ar;
-          if (col0 + 1 < N_work) {
-            const float v1 = acc[mi][i][2 * hr + 1] * rs * ar;
-            *reinterpret_cast<__half2*>(&sm_out[r][lc]) = __floats2half2_rn(clamp_f16(v0), clamp_f16(v1));
-          } else {
-            sm_out[r][lc] = __float2half_rn(clamp_f16(v0));
-          }
-        }
-      }
-    }
-    asm volatile("bar.sync 1, 256;" ::: "memory");
-    drain_out16();
-    return;
-  }
-
-  float rs_u = rs;  // the up half's expert scale
-  if constexpr (SEP_UP) rs_u = sm.g_rs_up_val;
-  if constexpr (PAIRED && FUSE) {
-    // Stage the activated outputs in the freed K-loop shared memory: all 8 consumer warps first finish reading the
-    // stages, the live warps stage, then every warp (including early-exit ones) streams the rows coalesced.
-    asm volatile("bar.sync 1, 256;" ::: "memory");
-    constexpr int kOutCols = kNT / 2;
-    if constexpr (ACT_BF16) {
-      bf16 (*so)[kEpiBf16Cols] = reinterpret_cast<bf16 (*)[kEpiBf16Cols]>(smem_raw);
-#pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
-        if (mi >= slices) break;
-#pragma unroll
-        for (int hr = 0; hr < 2; ++hr) {
-          const int r = m_base + mi * 16 + g + 8 * hr;
-          if (r >= nb) continue;
-          const float ar = Ar[sm.row[r]];
-#pragma unroll
-          for (int i = 0; i < kOutCols; ++i) {
-            const int lc = w0 + 8 * i + 2 * t4;
-            const int col0 = n0 + lc;
-            if (col0 >= N_work) continue;
-            const float v0 = acc[mi][i][2 * hr] * rs * ar;
-            const bool has1 = col0 + 1 < N_work;
-            const float v1 = has1 ? (acc[mi][i][2 * hr + 1] * rs * ar) : 0.f;
-            const float u0 = acc[mi][i + kOutCols][2 * hr] * rs_u * ar;
-            const float u1 = has1 ? (acc[mi][i + kOutCols][2 * hr + 1] * rs_u * ar) : 0.f;
-            auto act_of = [&](float gv, float uv, int c) {
-              if constexpr (MACT) return moe_act_val(mact, gv, uv, e, c, I_or_H);
-              else return situ_val(gv, uv, situ_beta, situ_linear_beta);
-            };
-            const float a0 = act_of(v0, u0, col0);
-            if (has1) {
-              const __nv_bfloat162 p = __floats2bfloat162_rn(a0, act_of(v1, u1, col0 + 1));
-              *reinterpret_cast<__nv_bfloat162*>(&so[r][lc]) = p;
-            } else {
-              so[r][lc] = __float2bfloat16_rn(a0);
-            }
-          }
-        }
+    if (slices <= 0) {
+      // Nothing of this warp's: release the tile's stages all the same (every warp arrives on every stage).
+#pragma unroll 1
+      for (int kt = 0; kt < ktiles; ++kt) {
+        const int st = ring_stage<kStages>(it, ktiles, kt);
+        mbar_wait(&sm.full[st], ring_phase<kStages>(it, ktiles, kt));
+        __syncwarp();
+        if (lane == 0) mbar_arrive(&sm.empty[st]);
       }
     } else {
-      float (*so)[kEpiFp32Cols] = reinterpret_cast<float (*)[kEpiFp32Cols]>(smem_raw);
+      float acc[4][kNT][4];
 #pragma unroll
-      for (int mi = 0; mi < 4; ++mi) {
-        if (mi >= slices) break;
+      for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-        for (int hr = 0; hr < 2; ++hr) {
-          const int r = m_base + mi * 16 + g + 8 * hr;
-          if (r >= nb) continue;
-          const float ar = Ar[sm.row[r]];
+        for (int i = 0; i < kNT; ++i) acc[mi][i][0] = acc[mi][i][1] = acc[mi][i][2] = acc[mi][i][3] = 0.f;
+
+      const auto consume = [&](const auto live_slices) {
+        constexpr int kLive = decltype(live_slices)::value;
+#pragma unroll 1
+        for (int kt = 0; kt < ktiles; ++kt) {
+          const int st = ring_stage<kStages>(it, ktiles, kt);
+          mbar_wait(&sm.full[st], ring_phase<kStages>(it, ktiles, kt));
 #pragma unroll
-          for (int i = 0; i < kOutCols; ++i) {
-            const int lc = w0 + 8 * i + 2 * t4;
-            const int col0 = n0 + lc;
-            if (col0 >= N_work) continue;
-            const float v0 = acc[mi][i][2 * hr] * rs * ar;
-            const bool has1 = col0 + 1 < N_work;
-            const float v1 = has1 ? (acc[mi][i][2 * hr + 1] * rs * ar) : 0.f;
-            const float u0 = acc[mi][i + kOutCols][2 * hr] * rs_u * ar;
-            const float u1 = has1 ? (acc[mi][i + kOutCols][2 * hr + 1] * rs_u * ar) : 0.f;
-            auto act_of = [&](float gv, float uv, int c) {
-              if constexpr (MACT) return moe_act_val(mact, gv, uv, e, c, I_or_H);
-              else return situ_val(gv, uv, situ_beta, situ_linear_beta);
-            };
-            const float a0 = act_of(v0, u0, col0);
-            if (has1) *reinterpret_cast<float2*>(&so[r][lc]) = make_float2(a0, act_of(v1, u1, col0 + 1));
-            else so[r][lc] = a0;
+          for (int ks = 0; ks < kKB / 32; ++ks) {  // the stage's 64-value steps, in ascending K order
+            uint32_t bf[kNT][2], sfb[kNT];
+#pragma unroll
+            for (int p = 0; p < kBPairs; ++p) {
+              const int r = bt[p] + (lane & 7) + 8 * (lane >> 4), c = 2 * ks + ((lane >> 3) & 1);
+              uint32_t b4[4];
+              ldmatrix_x4(b4, &sm.b[st][r][swz(r, c)]);
+              bf[2 * p][0] = b4[0], bf[2 * p][1] = b4[1], bf[2 * p + 1][0] = b4[2], bf[2 * p + 1][1] = b4[3];
+            }
+#pragma unroll
+            for (int i = 0; i < kNT; ++i)
+              sfb[i] = *reinterpret_cast<const uint32_t*>(&sm.sb[st][bt[i >> 1] + 8 * (i & 1) + g][4 * ks]);
+
+            if constexpr (M_ROWS >= 128) {
+              // 128-row tile: one A fragment live at a time (4 x 8 accumulators fill the registers).
+#pragma unroll
+              for (int mi = 0; mi < kLive; ++mi) {
+                uint32_t af[TERMS][4], sfa[TERMS];
+#pragma unroll
+                for (int t = 0; t < TERMS; ++t) {
+                  const int r = m_base + mi * 16 + (lane & 15), c = 2 * ks + (lane >> 4);
+                  ldmatrix_x4(af[t], &sm.a[st][t][r][swz(r, c)]);
+                  sfa[t] = *reinterpret_cast<const uint32_t*>(
+                      &sm.sa[st][t][m_base + mi * 16 + g + 8 * (lane & 1)][4 * ks]);
+                }
+#pragma unroll
+                for (int t = 0; t < TERMS; ++t)
+#pragma unroll
+                  for (int i = 0; i < kNT; ++i) mma_fp4(acc[mi][i], af[t], bf[i], sfa[t], sfb[i]);
+              }
+            } else {
+              // 64-row tile: double-buffered A fragments overlap the next slice's load with this slice's MMAs.
+              uint32_t af[2][TERMS][4], sfa[2][TERMS];
+              auto load_a = [&](int mi, int slot) {
+#pragma unroll
+                for (int t = 0; t < TERMS; ++t) {
+                  const int r = m_base + mi * 16 + (lane & 15), c = 2 * ks + (lane >> 4);
+                  ldmatrix_x4(af[slot][t], &sm.a[st][t][r][swz(r, c)]);
+                  sfa[slot][t] = *reinterpret_cast<const uint32_t*>(
+                      &sm.sa[st][t][m_base + mi * 16 + g + 8 * (lane & 1)][4 * ks]);
+                }
+              };
+              load_a(0, 0);
+#pragma unroll
+              for (int mi = 0; mi < kLive; ++mi) {
+                const int cur = mi & 1;
+                if (mi + 1 < kLive) load_a(mi + 1, cur ^ 1);
+#pragma unroll
+                for (int t = 0; t < TERMS; ++t)
+#pragma unroll
+                  for (int i = 0; i < kNT; ++i) mma_fp4(acc[mi][i], af[cur][t], bf[i], sfa[cur][t], sfb[i]);
+              }
+            }
+          }
+          __syncwarp();
+          if (lane == 0) mbar_arrive(&sm.empty[st]);
+        }
+      };
+      with_slices<4>(slices, consume);
+
+      // The epilogue's tile and lane values read again: none kept (or hoisted) through the K stages.
+      const int n0 = mt.n0, nb = mt.nb, slices_e = warp_slices(mt);
+      const int lane = tid_x() & 31, warp = (tid_x() - kProducerThreads) >> 5, g = lane >> 2, t4 = lane & 3;
+      const int m_base = (warp / kWN) * 64;
+      const int w0 = PAIRED ? (kWarpN / 2) * (warp % kWN) : kWarpN * (warp % kWN);
+      const float rs = mt.rs;
+      if constexpr (OUT16) {
+        // Rounded binary16 outputs staged 8 rows at a time in the warp's own buffer, then streamed: kChunks lanes a
+        // row, 16 B each, so kRowsPass rows of 64 or 128 contiguous bytes a store.
+        __half (*ep)[SmemT::kEpiH] = reinterpret_cast<__half (*)[SmemT::kEpiH]>(sm.epi[warp]);
+        const bool vec16 = ((ld_out & 7) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0);
+        constexpr int kChunks = kWarpN / 8;      // a staged row's 16-byte chunks: 8 (128x256) or 4 (64x256)
+        constexpr int kRowsPass = 32 / kChunks;  // rows a warp writes at once: 4 or 8
+        const int ep_rr = lane / kChunks, ep_ch = lane % kChunks;
+        auto clamp_f16 = [](float x) { return isfinite(x) ? fminf(fmaxf(x, -65504.f), 65504.f) : x; };
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) {
+          if (mi >= slices_e) break;
+#pragma unroll
+          for (int hr = 0; hr < 2; ++hr) {
+            const int rb = m_base + mi * 16 + 8 * hr;  // the sub-slice's first row (warp-uniform)
+            if (rb >= nb) break;
+            const int r = rb + g;
+            if (r < nb) {
+              const float ar = Ar[mt.row[r]];
+#pragma unroll
+              for (int i = 0; i < kNT; ++i) {
+                const int lc = 8 * i + 2 * t4;
+                const int col0 = n0 + w0 + lc;
+                if (col0 >= N_work) continue;
+                const float v0 = acc[mi][i][2 * hr] * rs * ar;
+                if (col0 + 1 < N_work) {
+                  const float v1 = acc[mi][i][2 * hr + 1] * rs * ar;
+                  *reinterpret_cast<__half2*>(&ep[g][lc]) = __floats2half2_rn(clamp_f16(v0), clamp_f16(v1));
+                } else {
+                  ep[g][lc] = __float2half_rn(clamp_f16(v0));
+                }
+              }
+            }
+            __syncwarp();
+#pragma unroll
+            for (int p = 0; p < 8; p += kRowsPass) {
+              const int rr = p + ep_rr, rw = rb + rr;
+              const int col = n0 + w0 + 8 * ep_ch;
+              if (rw < nb && col < N_work) {
+                __half* dst = reinterpret_cast<__half*>(out) + size_t(mt.pid[rw]) * ld_out + col;
+                if (vec16 && col + 7 < N_work) {
+                  st_cs_u4(reinterpret_cast<uint4*>(dst), *reinterpret_cast<const uint4*>(&ep[rr][8 * ep_ch]));
+                } else {
+                  const int rem = min(8, N_work - col);
+                  for (int j = 0; j < rem; ++j) dst[j] = ep[rr][8 * ep_ch + j];
+                }
+              }
+            }
+            __syncwarp();  // the buffer's reads before the next sub-slice's writes
           }
         }
-      }
-    }
-    asm volatile("bar.sync 1, 256;" ::: "memory");
-    if constexpr (ACT_BF16) drain_fused_bf16();
-    else drain_fused_f32();
-    return;
-  }
-  const bool out_f2 = ((ld_out & 1) == 0) && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0);
+      } else {
+        [[maybe_unused]] float rs_u = rs;  // the up half's expert scale (PAIRED)
+        if constexpr (SEP_UP) rs_u = mt.rs_up;
+        if constexpr (FUSE) {
+          // The activations staged 8 rows at a time in the warp's own buffer (float32, or bf16 with ACT_BF16), then
+          // written kChunks lanes a row, 16 B each.
+          using OutT = std::conditional_t<ACT_BF16, bf16, float>;
+          constexpr int kEpiCols = ACT_BF16 ? SmemT::kEpiB : SmemT::kEpiF;
+          constexpr int kPerChunk = 16 / int(sizeof(OutT));  // outputs in a 16-byte chunk: 8 bf16 or 4 float32
+          OutT (*ep)[kEpiCols] = reinterpret_cast<OutT (*)[kEpiCols]>(sm.epi[warp]);
+          const bool vec16 = ((ld_out & (kPerChunk - 1)) == 0) && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0);
+          constexpr int kChunks = (kWarpN / 2) / kPerChunk;  // a staged row's chunks: 8 or 4 (float32), 4 or 2 (bf16)
+          constexpr int kRowsPass = 32 / kChunks;            // rows the warp's lanes cover at once: 4..16
+          const int ep_rr = lane / kChunks, ep_ch = lane % kChunks;
+          constexpr int kOutCols = kNT / 2;
+          OutT* const out_t = reinterpret_cast<OutT*>(out);
 #pragma unroll
-  for (int mi = 0; mi < 4; ++mi) {
-    if (mi >= slices) break;
+          for (int mi = 0; mi < 4; ++mi) {
+            if (mi >= slices_e) break;
 #pragma unroll
-    for (int hr = 0; hr < 2; ++hr) {
-      const int r = m_base + mi * 16 + g + 8 * hr;
-      if (r >= nb) continue;
-      const float ar = Ar[sm.row[r]];
-      float* o = out + size_t(sm.pid[r]) * ld_out;
-      constexpr int kOutCols = PAIRED ? (kNT / 2) : kNT;
+            for (int hr = 0; hr < 2; ++hr) {
+              const int rb = m_base + mi * 16 + 8 * hr;  // the sub-slice's first row (warp-uniform)
+              if (rb >= nb) break;
+              const int r = rb + g;
+              if (r < nb) {
+                const float ar = Ar[mt.row[r]];
 #pragma unroll
-      for (int i = 0; i < kOutCols; ++i) {
-        const int col0 = n0 + w0 + 8 * i + 2 * t4;
-        if (col0 >= N_work) continue;
-        const float v0 = acc[mi][i][2 * hr] * rs * ar;
-        const bool has1 = col0 + 1 < N_work;
-        const float v1 = has1 ? (acc[mi][i][2 * hr + 1] * rs * ar) : 0.f;
-        if constexpr (PAIRED) {
-          const float u0 = acc[mi][i + kOutCols][2 * hr] * rs_u * ar;
-          const float u1 = has1 ? (acc[mi][i + kOutCols][2 * hr + 1] * rs_u * ar) : 0.f;
-          if constexpr (FUSE) {
-            auto act_of = [&](float gv, float uv, int c) {
-              if constexpr (MACT) return moe_act_val(mact, gv, uv, e, c, I_or_H);
-              else return situ_val(gv, uv, situ_beta, situ_linear_beta);
-            };
-            const float a0 = act_of(v0, u0, col0);
-            if (has1) {
-              const float a1 = act_of(v1, u1, col0 + 1);
-              if (out_f2) *reinterpret_cast<float2*>(o + col0) = make_float2(a0, a1);
-              else {
-                o[col0] = a0;
-                o[col0 + 1] = a1;
+                for (int i = 0; i < kOutCols; ++i) {
+                  const int lc = 8 * i + 2 * t4;
+                  const int col0 = n0 + w0 + lc;
+                  if (col0 >= N_work) continue;
+                  const float v0 = acc[mi][i][2 * hr] * rs * ar;
+                  const bool has1 = col0 + 1 < N_work;
+                  const float v1 = has1 ? (acc[mi][i][2 * hr + 1] * rs * ar) : 0.f;
+                  const float u0 = acc[mi][i + kOutCols][2 * hr] * rs_u * ar;
+                  const float u1 = has1 ? (acc[mi][i + kOutCols][2 * hr + 1] * rs_u * ar) : 0.f;
+                  auto act_of = [&](float gv, float uv, int cc) {
+                    if constexpr (MACT) return moe_act_val(mact, gv, uv, mt.e, cc, I_or_H);
+                    else return situ_val(gv, uv, situ_beta, situ_linear_beta);
+                  };
+                  const float a0 = act_of(v0, u0, col0);
+                  if constexpr (ACT_BF16) {
+                    if (has1)
+                      *reinterpret_cast<__nv_bfloat162*>(&ep[g][lc]) =
+                          __floats2bfloat162_rn(a0, act_of(v1, u1, col0 + 1));
+                    else ep[g][lc] = __float2bfloat16_rn(a0);
+                  } else {
+                    if (has1) *reinterpret_cast<float2*>(&ep[g][lc]) = make_float2(a0, act_of(v1, u1, col0 + 1));
+                    else ep[g][lc] = a0;
+                  }
+                }
               }
-            } else {
-              o[col0] = a0;
-            }
-          } else {
-            if (has1 && out_f2 && ((I_or_H & 1) == 0)) {
-              *reinterpret_cast<float2*>(o + col0) = make_float2(v0, v1);
-              *reinterpret_cast<float2*>(o + col0 + I_or_H) = make_float2(u0, u1);
-            } else {
-              o[col0] = v0;
-              o[col0 + I_or_H] = u0;
-              if (has1) {
-                o[col0 + 1] = v1;
-                o[col0 + 1 + I_or_H] = u1;
+              __syncwarp();
+#pragma unroll
+              for (int p = 0; p < 8; p += kRowsPass) {
+                const int rr = p + ep_rr, rw = rb + rr;
+                const int col = n0 + w0 + kPerChunk * ep_ch;
+                if (rr < 8 && rw < nb && col < N_work) {
+                  OutT* dst = out_t + size_t(mt.pid[rw]) * ld_out + col;
+                  if (vec16 && col + kPerChunk - 1 < N_work) {
+                    st_cs_u4(reinterpret_cast<uint4*>(dst),
+                             *reinterpret_cast<const uint4*>(&ep[rr][kPerChunk * ep_ch]));
+                  } else {
+                    const int rem = min(kPerChunk, N_work - col);
+                    for (int j = 0; j < rem; ++j) dst[j] = ep[rr][kPerChunk * ep_ch + j];
+                  }
+                }
               }
+              __syncwarp();  // the buffer's reads before the next sub-slice's writes
             }
           }
         } else {
-          if (has1 && out_f2) {
-            *reinterpret_cast<float2*>(o + col0) = make_float2(v0, v1);
-          } else {
-            o[col0] = v0;
-            if (has1) o[col0 + 1] = v1;
+          const bool out_f2 = ((ld_out & 1) == 0) && ((reinterpret_cast<uintptr_t>(out) & 7u) == 0);
+#pragma unroll
+          for (int mi = 0; mi < 4; ++mi) {
+            if (mi >= slices_e) break;
+#pragma unroll
+            for (int hr = 0; hr < 2; ++hr) {
+              const int r = m_base + mi * 16 + g + 8 * hr;
+              if (r >= nb) continue;
+              const float ar = Ar[mt.row[r]];
+              float* o = out + size_t(mt.pid[r]) * ld_out;
+              constexpr int kOutCols = PAIRED ? (kNT / 2) : kNT;
+#pragma unroll
+              for (int i = 0; i < kOutCols; ++i) {
+                const int col0 = n0 + w0 + 8 * i + 2 * t4;
+                if (col0 >= N_work) continue;
+                const float v0 = acc[mi][i][2 * hr] * rs * ar;
+                const bool has1 = col0 + 1 < N_work;
+                const float v1 = has1 ? (acc[mi][i][2 * hr + 1] * rs * ar) : 0.f;
+                if constexpr (PAIRED) {  // raw gate|up
+                  const float u0 = acc[mi][i + kOutCols][2 * hr] * rs_u * ar;
+                  const float u1 = has1 ? (acc[mi][i + kOutCols][2 * hr + 1] * rs_u * ar) : 0.f;
+                  if (has1 && out_f2 && ((I_or_H & 1) == 0)) {
+                    *reinterpret_cast<float2*>(o + col0) = make_float2(v0, v1);
+                    *reinterpret_cast<float2*>(o + col0 + I_or_H) = make_float2(u0, u1);
+                  } else {
+                    o[col0] = v0;
+                    o[col0 + I_or_H] = u0;
+                    if (has1) {
+                      o[col0 + 1] = v1;
+                      o[col0 + 1 + I_or_H] = u1;
+                    }
+                  }
+                } else {
+                  if (has1 && out_f2) {
+                    *reinterpret_cast<float2*>(o + col0) = make_float2(v0, v1);
+                  } else {
+                    o[col0] = v0;
+                    if (has1) o[col0 + 1] = v1;
+                  }
+                }
+              }
+            }
           }
         }
       }
     }
+    // This warp's reads of meta[mb] done: the producer may refill it for tile it + 2.
+    __syncwarp();
+    if (lane == 0) mbar_arrive(&sm.meta_empty[mb]);
   }
 }
 
@@ -1215,7 +1249,11 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
                   const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr,
                   bool act16 = false) {
   const int N_work = paired ? I_or_H : W.N;
-  const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles);
+  // Persistent: one block an SM (their shared memory fits one), never more than the column tiles of max_tiles tasks;
+  // the blocks walk the live tiles of *n_tasks (the kernel's count, which the host does not know) on the device.
+  const int max_tasks = max_tiles > 0 ? max_tiles : 0;
+  const long long tiles = (long long)ceil_div(N_work, paired ? kBN / 2 : kBN) * max_tasks;
+  const dim3 grid(unsigned(tiles < 1 ? 1 : (tiles < device_sm_count() ? tiles : device_sm_count())));
   const size_t smem = sizeof(Smem<TERMS, M_ROWS>);
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   const ExpertGroupTable tbl = gt ? *gt : ExpertGroupTable{};
@@ -1229,8 +1267,8 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
     constexpr bool F = decltype(f_tag)::value;
     constexpr bool AB = decltype(ab_tag)::value;
     launch_dependent_smem(k_moe_w4a4_tiles<TERMS, P, O16, MA, G, M_ROWS, SU, F, AB>, grid, dim3(kThreads), smem, L, q,
-                          s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, sc->pairs,
-                          is_down ? 1 : top_k, beta, lbeta, out, ld_out, opt_arg<MA>(mact), opt_arg<G>(tbl),
+                          s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K, sc->tasks, sc->n_tasks, max_tasks,
+                          sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out, opt_arg<MA>(mact), opt_arg<G>(tbl),
                           opt_arg<SU>(tbl_up));
   };
   auto dispatch = [&](auto grp, auto ab_tag) {
@@ -1275,8 +1313,9 @@ bool moe_w4a4_supported() {
 }
 
 // The tiles' shared memory within sm_120a's 99 KB a block (cudaFuncAttributeMaxDynamicSharedMemorySize).
-static_assert(sizeof(Smem<kMoeA4Terms, kMoeA4Rows>) <= 101376 && sizeof(Smem<kMoeA4Terms, kMoeA4RowsWide>) <= 101376);
-static_assert(sizeof(Smem<1, kMoeA4Rows>) <= 101376 && sizeof(Smem<1, kMoeA4RowsWide>) <= 101376);
+static_assert(sizeof(Smem<kMoeA4Terms, kMoeA4Rows>) <= kSmemMax &&
+              sizeof(Smem<kMoeA4Terms, kMoeA4RowsWide>) <= kSmemMax);
+static_assert(sizeof(Smem<1, kMoeA4Rows>) <= kSmemMax && sizeof(Smem<1, kMoeA4RowsWide>) <= kSmemMax);
 
 size_t moe_a4_bytes(int rows, int K) {
   const size_t codes = size_t(kMoeA4Terms) * rows * (K / 2), scales = size_t(kMoeA4Terms) * rows * (K / 16);
