@@ -9,6 +9,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
@@ -962,6 +963,23 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   }
 }
 
+namespace {
+// Carve 256-byte aligned (w_row, w_rs) from the unused Scratch tail (strictly past sc.q8_scale, so safe even when the
+// kernel also writes sc.q8_scale).  Returns false if scratch doesn't hold it.
+bool carve_i8_row_w(const Scratch& sc, size_t w_bytes, size_t ws_bytes, int8_t*& w_row, float*& w_rs) {
+  if (!sc.q8_scale || !sc.run_sums || sc.abuf_cap == 0) return false;
+  auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+  const size_t nw = up256(w_bytes), nws = up256(ws_bytes);
+  const uintptr_t tail_lo = up256(reinterpret_cast<uintptr_t>(sc.q8_scale) + (sc.abuf_cap / 32) * sizeof(float));
+  uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc.run_sums) + (sc.abuf_cap / 16) * sizeof(float);
+  if (sc.glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc.glu) + sc.glu_cap * sizeof(bf16));
+  if (tail_hi <= tail_lo || tail_hi - tail_lo < nw + nws) return false;
+  w_row = reinterpret_cast<int8_t*>(tail_lo);
+  w_rs = reinterpret_cast<float*>(tail_lo + nw);
+  return true;
+}
+}  // namespace
+
 // fused: the producers write the next GEMM's input already rounded (split for 1..16 rows,
 // bf16 for more), so the GEMM reads it as is.
 void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
@@ -1030,14 +1048,41 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
         gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
     }
-    if (o16)
-      gdn_gated_norm_split_o16(reinterpret_cast<const bf16*>(rv.b.gdn_o), p16 + C, rv.ld_proj, g.gated.w, g.gated.eps,
-                               R, gd, L, true);
-    else
+    bool gdn_out_done = false;
+    if (o16) {
+      // Wave 13B: direct per-row INT8 output from gated norm into sc.q8 + sc.row_scale, followed immediately by
+      // gemm_i8_row_tma (skipping q8_scale writes and i8_row_repack_a_q8_0).
+      if (!x16 && R >= 512 && !ps.round && !L.round_rows && opts(L).q8_tma && opts(L).act_group <= 32 &&
+          opts(L).act_fp4 == 0 && gemm_i8_row_tma_supported() && g.w_out.packed() && g.w_out.blk.size() == 1 &&
+          g.w_out.blk[0].dtype == FLYX_DT_GGML_Q8_0 && g.w_out.blk[0].q8 && g.w_out.blk[0].rows == H &&
+          g.w_out.blk[0].data && g.w_out.blk[0].scales &&
+          (reinterpret_cast<uintptr_t>(g.w_out.blk[0].data) & 15u) == 0 && vd >= 64 && (vd & 63) == 0 &&
+          vd <= 131008 && gdn_gated_norm_o16_row_i8_takes(gd, R, L)) {
+        const Scratch& sc = *L.scratch;
+        int8_t* w_row = nullptr;
+        float* w_rs = nullptr;
+        if (carve_i8_row_w(sc, size_t(H) * size_t(vd), size_t(H) * sizeof(float), w_row, w_rs)) {
+          gdn_gated_norm_split_o16_row_i8(reinterpret_cast<const bf16*>(rv.b.gdn_o), p16 + C, rv.ld_proj, g.gated.w,
+                                          g.gated.eps, R, gd, L);
+          if (!i8_row_repack_w_q8_0(g.w_out.blk[0].data, g.w_out.blk[0].scales, H, vd, w_row, w_rs, st) ||
+              !gemm_i8_row_tma(sc.q8, sc.row_scale, w_row, w_rs, H, vd, rv.b.x, H, R, !g.body_only, st))
+            throw std::logic_error("cuda: per-row INT8 GDN out projection refused a pass it takes");
+          gdn_out_done = true;
+        }
+      }
+      if (!gdn_out_done)
+        gdn_gated_norm_split_o16(reinterpret_cast<const bf16*>(rv.b.gdn_o), p16 + C, rv.ld_proj, g.gated.w, g.gated.eps,
+                                 R, gd, L, true);
+    } else {
       gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
-    if (!x16) gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
-    else if (!gemm_staged_bf16(g.w_out.q, g.w_out.s, g.w_out.rs, H, vd, x16_of(rv), H, R, L, true))
+    }
+    if (gdn_out_done) {
+      // g.w_out already ran on sc.q8 / sc.row_scale above
+    } else if (!x16) {
+      gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
+    } else if (!gemm_staged_bf16(g.w_out.q, g.w_out.s, g.w_out.rs, H, vd, x16_of(rv), H, R, L, true)) {
       throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
+    }
   };
   // q8_in16 on rows staged in 8 bits (blocks_stage, or the fused norm's): the bf16 rows and the rest of the pass
   // (true), else the float32 rows rounded to bf16 in place (false; the pass goes on below).
@@ -2767,20 +2812,65 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     const bool skip_norm = pass_stage && !(hc.phase == FLYX_HC_MIX && !stacked_di && !inject_staged);
     const bool stage_down =
         pass_up ? pass_stage : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
-    if (w16)
+    // Wave 13A-1 + 13A-2: on large bf16-stream HC_MIX passes with stacked Q8_0 down_inject (rank = 256, streams <= 4),
+    // scatter+norm writes per-row INT8 straight into sc->q8 / sc->row_scale (0 q8_scale writes, 0 repack_a), then the
+    // 10-warp single-read-A TMA kernel computes both act (optionally quantized directly to per-row INT8 inside b.act)
+    // and inject in one pass, so pass_up skips blocks_stage(b.act) and A repack completely.
+    int8_t *down_w_row = nullptr, *mix_w_row = nullptr;
+    float *down_w_rs = nullptr, *mix_w_rs = nullptr;
+    const bool fast_hc_down_i8 =
+        w16 && skip_norm && pass_up && stacked_di && R >= 512 && !L.round_rows && opts(L).q8_tma &&
+        opts(L).act_group <= 32 && opts(L).act_fp4 == 0 && gemm_i8_row_tma_supported() && hc.rank == 256 && C >= 1 &&
+        C <= 4 && W >= 64 && (W & 63) == 0 && W <= 131008 && down_w.packed() && down_w.blk.size() == 1 &&
+        down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 && down_w.blk[0].rows == down_n &&
+        down_w.blk[0].data && down_w.blk[0].scales &&
+        (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0 &&
+        hc_scatter_rmsnorm_bf16_row_i8_takes(do_scat ? b.x : nullptr, wide16_of(b), hc.norm.w, R, C, H, L, wide_copy) &&
+        carve_i8_row_w(*sc, size_t(down_n) * size_t(W), size_t(down_n) * sizeof(float), down_w_row, down_w_rs);
+    bool act_prepacked_i8 = false;
+    int8_t* act_i8_ptr = nullptr;
+    float* act_rs_ptr = nullptr;
+    if (fast_hc_down_i8) {
+      hc_scatter_rmsnorm_bf16_row_i8(do_scat ? b.x : nullptr, b.hc_inject, wide16_of(b), hc.norm.w, hc.norm.offset,
+                                     hc.norm.eps, R, C, H, L, b.hc_norm, wide_copy);
+      const auto up256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+      const size_t act_i8_off = up256(size_t(R) * 256);
+      const size_t act_total = act_i8_off + size_t(R) * sizeof(float);
+      const auto disjoint = [](const void* a, size_t ab, const void* c, size_t cb) {
+        const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pc = reinterpret_cast<uintptr_t>(c);
+        return pa + ab <= pc || pc + cb <= pa;
+      };
+      const bool can_act_i8 =
+          (reinterpret_cast<uintptr_t>(b.act) & 15u) == 0 && act_total <= size_t(R) * 256 * sizeof(float) &&
+          disjoint(b.act, act_total, sc->q8, size_t(R) * size_t(H)) &&
+          disjoint(b.act, act_total, sc->q8_scale, size_t(R) * size_t(H / 32) * sizeof(float)) &&
+          carve_i8_row_w(*sc, size_t(W) * 256, size_t(W) * sizeof(float), mix_w_row, mix_w_rs);
+      if (can_act_i8) {
+        act_i8_ptr = reinterpret_cast<int8_t*>(b.act);
+        act_rs_ptr = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(b.act) + act_i8_off);
+      }
+      if (!i8_row_repack_w_q8_0(down_w.blk[0].data, down_w.blk[0].scales, down_n, W, down_w_row, down_w_rs, st) ||
+          !gemm_i8_row_tma_hc_down_split(sc->q8, sc->row_scale, down_w_row, down_w_rs, hc.rank, C, W,
+                                         can_act_i8 ? nullptr : b.act, act_i8_ptr, act_rs_ptr, b.hc_inject, R, st))
+        throw std::logic_error("cuda: per-row INT8 HC down_inject refused a pass it takes");
+      act_prepacked_i8 = can_act_i8;
+    } else if (w16) {
       hc_scatter_rmsnorm_bf16(do_scat ? b.x : nullptr, b.hc_inject, wide16_of(b), hc.norm.w, hc.norm.offset,
                               hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
                               skip_norm ? b.hc_norm : nullptr, wide_copy);
-    else
+    } else {
       hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
                          hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
                          skip_norm ? b.hc_norm : nullptr);
-    const bool down_q8 = stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 && L.scratch->q8 &&
-                         L.scratch->q8_scale && L.scratch->q8_sums &&
+    }
+    const bool down_q8 = !fast_hc_down_i8 && stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 &&
+                         L.scratch->q8 && L.scratch->q8_scale && L.scratch->q8_sums &&
                          (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
                          down_w.blk.size() == 1 && down_w.blk[0].dtype == FLYX_DT_GGML_Q8_0 && down_w.blk[0].q8 &&
                          (reinterpret_cast<uintptr_t>(down_w.blk[0].data) & 15u) == 0;
-    if (down_q8) {
+    if (fast_hc_down_i8) {
+      // down_inject + split (+ optional act_i8) already ran above
+    } else if (down_q8) {
       if (stacked_di) {
         hc_down_silu_q8(down_w.blk[0], nullptr, nullptr, nullptr, b.act, b.hc_inject, R, C, H, hc.rank, L);
       } else if (hc.phase == FLYX_HC_MIX) {
@@ -2832,6 +2922,20 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       const bool stage_x = w16 && skip_norm && hc.phase == FLYX_HC_MIX && (hc.rank == 256 || runs == 1) &&
                            a_at + size_t(R) * size_t(hc.rank) <= sc->abuf_cap && next_reads_pass_q8(ps, H, R, L);
       const bool skip_x = stage_x && next_skips_pass_x(ps);
+      if (act_prepacked_i8) {
+        if (!gemm_i8_row_tma_hc_mix_wide16(nullptr, nullptr, u.data, u.scales, wide16_of(b), hc.norm.w, hc.norm.offset,
+                                           b.hc_norm, skip_x ? nullptr : b.x, R, C, H, hc.rank, act_i8_ptr, act_rs_ptr,
+                                           mix_w_row, mix_w_rs, st, stage_x ? sc->q8 : nullptr,
+                                           stage_x ? sc->q8_scale : nullptr))
+          throw std::logic_error("cuda: prepacked per-row INT8 hc_mix refused a pass it takes");
+        if (stage_x && ps.res) {
+          ps.res->x_staged = true;
+          ps.res->x_staged_q8 = true;
+          ps.res->x_staged_moe_q8 = false;
+          ps.res->x_staged_moe_mins = false;
+        }
+        return;
+      }
       Scratch a_sc = *sc;
       Launch a_launch = L;
       if (stage_x) {

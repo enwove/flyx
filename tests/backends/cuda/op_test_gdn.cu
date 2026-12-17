@@ -3,6 +3,7 @@
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "ops/attention/ref.h"
 #include "ops/dtype/ref.h"
@@ -4781,6 +4782,329 @@ void test_hc_prefill_tma_mix() {
                     static_cast<void*>(d_inv), static_cast<void*>(d_x), static_cast<void*>(d_q8_a),
                     static_cast<void*>(d_q8_sa), static_cast<void*>(d_q8_b), static_cast<void*>(d_q8_sb)})
       CK(cudaFree(p));
+  }
+
+  // Gate 1 tests for Wave 12A/12B/13A/13B per-row INT8 prefill kernels against float64 references.
+  if (gemm_i8_row_tma_supported()) {
+    seed("i8_row_tma_wave12_13");
+    // 1. gemm_i8_row_tma (tile 128 vs 64, accumulate false/true) & gemm_i8_row_tma_bf16 + quant/repack
+    {
+      const int M = 131, N = 263, K = 192;
+      const Vec xf = randv(size_t(M) * K), wf = randv(size_t(N) * K), y0f = randv(size_t(M) * N);
+      float* d_xf = up(xf);
+      float* d_wf = up(wf);
+      int8_t* d_a = dev<int8_t>(size_t(M) * K);
+      int8_t* d_w = dev<int8_t>(size_t(N) * K);
+      float* d_as = dev<float>(size_t(M));
+      float* d_ws = dev<float>(size_t(N));
+      check_flag(i8_row_quant_f32(d_xf, M, K, d_a, d_as, 0) && i8_row_quant_f32(d_wf, N, K, d_w, d_ws, 0),
+                 "i8_row_quant_f32 takes valid shapes");
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> ha(size_t(M) * K), hw(size_t(N) * K);
+      std::vector<float> has(M), hws(N);
+      CK(cudaMemcpy(ha.data(), d_a, ha.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hw.data(), d_w, hw.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(has.data(), d_as, has.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hws.data(), d_ws, hws.size() * 4, cudaMemcpyDeviceToHost));
+
+      Vec ref0(size_t(M) * N, 0.0), ref1(size_t(M) * N, 0.0);
+      for (int m = 0; m < M; ++m)
+        for (int n = 0; n < N; ++n) {
+          int64_t acc = 0;
+          for (int k = 0; k < K; ++k) acc += int64_t(ha[size_t(m) * K + k]) * int64_t(hw[size_t(n) * K + k]);
+          const double v = double(acc) * double(has[m]) * double(hws[n]);
+          ref0[size_t(m) * N + n] = v;
+          ref1[size_t(m) * N + n] = y0f[size_t(m) * N + n] + v;
+        }
+      float* d_y128 = dev<float>(size_t(M) * N);
+      float* d_y64 = dev<float>(size_t(M) * N);
+      bf16* d_y16 = dev<bf16>(size_t(M) * N);
+      for (bool acc : {false, true}) {
+        if (acc) {
+          std::vector<float> y0h(y0f.begin(), y0f.end());
+          CK(cudaMemcpy(d_y128, y0h.data(), y0h.size() * 4, cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(d_y64, y0h.data(), y0h.size() * 4, cudaMemcpyHostToDevice));
+        }
+        const bool t1 = gemm_i8_row_tma(d_a, d_as, d_w, d_ws, N, K, d_y128, N, M, acc, 0, 128);
+        const bool t2 = gemm_i8_row_tma(d_a, d_as, d_w, d_ws, N, K, d_y64, N, M, acc, 0, 64);
+        CK(cudaDeviceSynchronize());
+        std::vector<float> g128(size_t(M) * N), g64(size_t(M) * N);
+        CK(cudaMemcpy(g128.data(), d_y128, g128.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(g64.data(), d_y64, g64.size() * 4, cudaMemcpyDeviceToHost));
+        check_flag(t1 && t2 && std::memcmp(g128.data(), g64.data(), g128.size() * 4) == 0,
+                   std::string("gemm_i8_row_tma tile 128 == tile 64 (acc=") + (acc ? "1)" : "0)"));
+        expect(std::string("gemm_i8_row_tma vs float64 (acc=") + (acc ? "1)" : "0)"),
+               Vec(g128.begin(), g128.end()), acc ? ref1 : ref0, 1e-5);
+      }
+      check_flag(gemm_i8_row_tma_bf16(d_a, d_as, d_w, d_ws, d_y16, N, M, N, K, 0, 128),
+                 "gemm_i8_row_tma_bf16 takes valid shapes");
+      CK(cudaDeviceSynchronize());
+      std::vector<uint16_t> h16(size_t(M) * N);
+      CK(cudaMemcpy(h16.data(), d_y16, h16.size() * 2, cudaMemcpyDeviceToHost));
+      Vec g16(h16.size());
+      for (size_t i = 0; i < h16.size(); ++i) g16[i] = from_bf16(h16[i]);
+      expect("gemm_i8_row_tma_bf16 vs float64", g16, ref0, 5e-2);
+
+      // Test Q8_0 -> per-row INT8 repack (W and A, including in-place A)
+      const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+      const BlockLayout bl = blocks_layout(bt.dtype);
+      const std::vector<uint8_t> wb = random_blocks(bt, size_t(N) * K / 32);
+      std::vector<uint8_t> wpay(size_t(N) * K / 32 * bl.stride);
+      std::vector<uint16_t> wsc(size_t(N) * K / 32 * bl.scales);
+      blocks_pack(bt.dtype, wb.data(), size_t(N) * K / 32, wpay.data(), wsc.data());
+      uint8_t* d_wpay = dev<uint8_t>(wpay.size());
+      uint16_t* d_wsc = dev<uint16_t>(wsc.size());
+      CK(cudaMemcpy(d_wpay, wpay.data(), wpay.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_wsc, wsc.data(), wsc.size() * 2, cudaMemcpyHostToDevice));
+      check_flag(i8_row_repack_w_q8_0(d_wpay, d_wsc, N, K, d_w, d_ws, 0), "i8_row_repack_w_q8_0 takes valid shapes");
+      const size_t sc_b = scratch_bytes(M, K, true, false, false, false, kPlanesStaged);
+      void* sc_m = dev<uint8_t>(sc_b);
+      Scratch sc = scratch_in(sc_m, sc_b, M, K, true, false, kPlanesStaged);
+      Launch L = TL;
+      L.scratch = &sc;
+      blocks_stage(d_xf, K, K, M, L, true);
+      int8_t* d_a_oob = dev<int8_t>(size_t(M) * K);
+      float* d_as_oob = dev<float>(size_t(M));
+      check_flag(i8_row_repack_a_q8_0(sc.q8, sc.q8_scale, M, K, d_a_oob, d_as_oob, 0) &&
+                     i8_row_repack_a_q8_0(sc.q8, sc.q8_scale, M, K, sc.q8, d_as, 0),
+                 "i8_row_repack_a_q8_0 out-of-place and in-place take valid shapes");
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> qa_in(size_t(M) * K), qa_oo(size_t(M) * K);
+      std::vector<float> sa_in(M), sa_oo(M);
+      CK(cudaMemcpy(qa_in.data(), sc.q8, qa_in.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qa_oo.data(), d_a_oob, qa_oo.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(sa_in.data(), d_as, sa_in.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(sa_oo.data(), d_as_oob, sa_oo.size() * 4, cudaMemcpyDeviceToHost));
+      check_flag(qa_in == qa_oo && std::memcmp(sa_in.data(), sa_oo.data(), sa_in.size() * 4) == 0,
+                 "i8_row_repack_a_q8_0 in-place == out-of-place (bit-identical)");
+      for (void* p : {static_cast<void*>(d_xf), static_cast<void*>(d_wf), static_cast<void*>(d_a),
+                      static_cast<void*>(d_w), static_cast<void*>(d_as), static_cast<void*>(d_ws),
+                      static_cast<void*>(d_y128), static_cast<void*>(d_y64), static_cast<void*>(d_y16),
+                      static_cast<void*>(d_wpay), static_cast<void*>(d_wsc), static_cast<void*>(sc_m),
+                      static_cast<void*>(d_a_oob), static_cast<void*>(d_as_oob)})
+        CK(cudaFree(p));
+    }
+
+    // 2. Wave 13A-1: gemm_i8_row_tma_hc_down_split (rank=256, streams=4, act_f32 + act_i8 + inject)
+    {
+      const int M = 133, rank = 256, streams = 4, N = rank + streams, K = 256;
+      const Vec xf = randv(size_t(M) * K), wf = randv(size_t(N) * K);
+      float* d_xf = up(xf);
+      float* d_wf = up(wf);
+      int8_t* d_a = dev<int8_t>(size_t(M) * K);
+      int8_t* d_w = dev<int8_t>(size_t(N) * K);
+      float* d_as = dev<float>(size_t(M));
+      float* d_ws = dev<float>(size_t(N));
+      i8_row_quant_f32(d_xf, M, K, d_a, d_as, 0);
+      i8_row_quant_f32(d_wf, N, K, d_w, d_ws, 0);
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> ha(size_t(M) * K), hw(size_t(N) * K);
+      std::vector<float> has(M), hws(N);
+      CK(cudaMemcpy(ha.data(), d_a, ha.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hw.data(), d_w, hw.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(has.data(), d_as, has.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hws.data(), d_ws, hws.size() * 4, cudaMemcpyDeviceToHost));
+      Vec ref_act(size_t(M) * rank, 0.0), ref_inj(size_t(M) * streams, 0.0);
+      for (int m = 0; m < M; ++m)
+        for (int n = 0; n < N; ++n) {
+          int64_t acc = 0;
+          for (int k = 0; k < K; ++k) acc += int64_t(ha[size_t(m) * K + k]) * int64_t(hw[size_t(n) * K + k]);
+          const double v = double(acc) * double(has[m]) * double(hws[n]);
+          if (n < rank) {
+            const double s = v / double(streams);
+            ref_act[size_t(m) * rank + n] = s / (1.0 + std::exp(-s));
+          } else {
+            ref_inj[size_t(m) * streams + (n - rank)] = v;
+          }
+        }
+      float* d_act = dev<float>(size_t(M) * rank);
+      float* d_inj = dev<float>(size_t(M) * streams);
+      int8_t* d_acti8 = dev<int8_t>(size_t(M) * rank);
+      int8_t* d_acti8_ref = dev<int8_t>(size_t(M) * rank);
+      float* d_actrs = dev<float>(size_t(M));
+      float* d_actrs_ref = dev<float>(size_t(M));
+      const bool ok1 = gemm_i8_row_tma_hc_down_split(d_a, d_as, d_w, d_ws, rank, streams, K, d_act, nullptr, nullptr,
+                                                     d_inj, M, 0);
+      CK(cudaDeviceSynchronize());
+      expect("hc_down_split f32 act vs float64", down(d_act, size_t(M) * rank), ref_act, 1e-5);
+      expect("hc_down_split inject vs float64", down(d_inj, size_t(M) * streams), ref_inj, 1e-5);
+      i8_row_quant_f32(d_act, M, rank, d_acti8_ref, d_actrs_ref, 0);
+      const bool ok2 = gemm_i8_row_tma_hc_down_split(d_a, d_as, d_w, d_ws, rank, streams, K, nullptr, d_acti8, d_actrs,
+                                                     d_inj, M, 0);
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> qi(size_t(M) * rank), qr(size_t(M) * rank);
+      std::vector<float> si(M), sr(M);
+      CK(cudaMemcpy(qi.data(), d_acti8, qi.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qr.data(), d_acti8_ref, qr.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(si.data(), d_actrs, si.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(sr.data(), d_actrs_ref, sr.size() * 4, cudaMemcpyDeviceToHost));
+      check_flag(ok1 && ok2 && qi == qr && std::memcmp(si.data(), sr.data(), si.size() * 4) == 0,
+                 "hc_down_split direct act_i8 == i8_row_quant_f32(act_f32) (bit-identical)");
+      expect("hc_down_split(i8) inject vs float64", down(d_inj, size_t(M) * streams), ref_inj, 1e-5);
+      for (void* p : {static_cast<void*>(d_xf), static_cast<void*>(d_wf), static_cast<void*>(d_a),
+                      static_cast<void*>(d_w), static_cast<void*>(d_as), static_cast<void*>(d_ws),
+                      static_cast<void*>(d_act), static_cast<void*>(d_inj), static_cast<void*>(d_acti8),
+                      static_cast<void*>(d_acti8_ref), static_cast<void*>(d_actrs), static_cast<void*>(d_actrs_ref)})
+        CK(cudaFree(p));
+    }
+
+    // 3. Wave 12B/13C: gemm_i8_row_tma_hc_mix_wide16 (repacked & prepacked A, STAGE_Q8 & dead-x skip)
+    //    + Wave 13A-2: hc_scatter_rmsnorm_bf16_row_i8
+    {
+      const int rows = 67, streams = 4, H = 128, W = streams * H, rank = 256;
+      const double eps = 1e-6, offset = 0.0;
+      const Vec x0 = randv(size_t(rows) * H), xs = randv(size_t(rows) * H), inj = randv(size_t(rows) * streams);
+      const Vec nw = randv(size_t(W)), act = randv(size_t(rows) * rank);
+      const BlockType& bt = block_type(FLYX_DT_GGML_Q8_0);
+      const BlockLayout bl = blocks_layout(bt.dtype);
+      const std::vector<uint8_t> upb = random_blocks(bt, size_t(W) * rank / 32);
+      std::vector<uint8_t> uppay(size_t(W) * rank / 32 * bl.stride);
+      std::vector<uint16_t> upsc(size_t(W) * rank / 32 * bl.scales);
+      blocks_pack(bt.dtype, upb.data(), size_t(W) * rank / 32, uppay.data(), upsc.data());
+      const size_t sc_b = scratch_bytes(rows, W, true, false, false, false, kPlanesStaged);
+      void* sc_m = dev<uint8_t>(sc_b);
+      Scratch sc = scratch_in(sc_m, sc_b, rows, W, true, false, kPlanesStaged);
+      Launch L = TL;
+      L.scratch = &sc;
+      float *d_x0 = up(x0), *d_xs = up(xs), *d_inj = up(inj), *d_nw = up(nw), *d_act = up(act);
+      bf16 *d_w16_a = dev<bf16>(size_t(rows) * W), *d_w16_b = dev<bf16>(size_t(rows) * W);
+      float *d_norm = dev<float>(size_t(rows) * W), *d_inv_a = dev<float>(size_t(rows) * streams),
+            *d_inv_b = dev<float>(size_t(rows) * streams);
+      hc_rows_bf16(FLYX_HC_EXPAND, d_x0, d_w16_a, nullptr, rows, streams, H, 0);
+      hc_rows_bf16(FLYX_HC_EXPAND, d_x0, d_w16_b, nullptr, rows, streams, H, 0);
+      hc_scatter_rmsnorm_bf16(d_xs, d_inj, d_w16_a, d_nw, float(offset), float(eps), d_norm, rows, streams, H, L, false,
+                              false, d_inv_a);
+      int8_t* d_q_ref = dev<int8_t>(size_t(rows) * W);
+      float* d_rs_ref = dev<float>(size_t(rows));
+      i8_row_quant_f32(d_norm, rows, W, d_q_ref, d_rs_ref, 0);
+      check_flag(hc_scatter_rmsnorm_bf16_row_i8_takes(d_xs, d_w16_b, d_nw, rows, streams, H, L),
+                 "hc_scatter_rmsnorm_bf16_row_i8_takes holds");
+      hc_scatter_rmsnorm_bf16_row_i8(d_xs, d_inj, d_w16_b, d_nw, float(offset), float(eps), rows, streams, H, L,
+                                     d_inv_b);
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> q_got(size_t(rows) * W), q_ref(size_t(rows) * W);
+      std::vector<float> rs_got(rows), rs_ref(rows), inv_a(size_t(rows) * streams),
+          inv_b(size_t(rows) * streams);
+      CK(cudaMemcpy(q_got.data(), sc.q8, q_got.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(q_ref.data(), d_q_ref, q_ref.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(rs_got.data(), sc.row_scale, rs_got.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(rs_ref.data(), d_rs_ref, rs_ref.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(inv_a.data(), d_inv_a, inv_a.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(inv_b.data(), d_inv_b, inv_b.size() * 4, cudaMemcpyDeviceToHost));
+      check_flag(q_got == q_ref && std::memcmp(rs_got.data(), rs_ref.data(), rs_got.size() * 4) == 0 &&
+                     std::memcmp(inv_a.data(), inv_b.data(), inv_a.size() * 4) == 0,
+                 "hc_scatter_rmsnorm_bf16_row_i8 == hc_scatter_rmsnorm_bf16 + i8_row_quant_f32 (bit-identical)");
+
+      // gemm_i8_row_tma_hc_mix_wide16: prepacked A == repacked A, STAGE_Q8 dead-x skip, and vs float64
+      uint8_t* d_uppay = dev<uint8_t>(uppay.size());
+      uint16_t* d_upsc = dev<uint16_t>(upsc.size());
+      CK(cudaMemcpy(d_uppay, uppay.data(), uppay.size(), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_upsc, upsc.data(), upsc.size() * 2, cudaMemcpyHostToDevice));
+      int8_t *d_ta = dev<int8_t>(size_t(rows) * rank), *d_tw = dev<int8_t>(size_t(W) * rank),
+             *d_qo1 = dev<int8_t>(size_t(rows) * H), *d_qo2 = dev<int8_t>(size_t(rows) * H);
+      float *d_tas = dev<float>(size_t(rows)), *d_tws = dev<float>(size_t(W)),
+            *d_qs1 = dev<float>(size_t(rows) * (H / 32)), *d_qs2 = dev<float>(size_t(rows) * (H / 32)),
+            *d_xa = dev<float>(size_t(rows) * H), *d_xb = dev<float>(size_t(rows) * H);
+      blocks_stage(d_act, rank, rank, rows, L, true);
+      const bool m1 = gemm_i8_row_tma_hc_mix_wide16(sc.q8, sc.q8_scale, d_uppay, d_upsc, d_w16_b, d_nw, float(offset),
+                                                    d_inv_b, d_xa, rows, streams, H, rank, d_ta, d_tas, d_tw, d_tws, 0,
+                                                    d_qo1, d_qs1);
+      const bool m2 = gemm_i8_row_tma_hc_mix_wide16(nullptr, nullptr, d_uppay, d_upsc, d_w16_b, d_nw, float(offset),
+                                                    d_inv_b, d_xb, rows, streams, H, rank, d_ta, d_tas, d_tw, d_tws, 0,
+                                                    d_qo2, d_qs2);
+      CK(cudaDeviceSynchronize());
+      std::vector<float> xa(size_t(rows) * H), xb(size_t(rows) * H);
+      std::vector<int8_t> qo1(size_t(rows) * H), qo2(size_t(rows) * H);
+      CK(cudaMemcpy(xa.data(), d_xa, xa.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(xb.data(), d_xb, xb.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qo1.data(), d_qo1, qo1.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(qo2.data(), d_qo2, qo2.size(), cudaMemcpyDeviceToHost));
+      check_flag(m1 && m2 && std::memcmp(xa.data(), xb.data(), xa.size() * 4) == 0 && qo1 == qo2,
+                 "gemm_i8_row_tma_hc_mix_wide16 prepacked A == repacked A (bit-identical)");
+      // Gate 1 float64 check on the repacked per-row A and W
+      std::vector<int8_t> hta(size_t(rows) * rank), htw(size_t(W) * rank);
+      std::vector<float> htas(rows), htws(W), hnorm(size_t(rows) * W);
+      CK(cudaMemcpy(hta.data(), d_ta, hta.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(htw.data(), d_tw, htw.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(htas.data(), d_tas, htas.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(htws.data(), d_tws, htws.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hnorm.data(), d_norm, hnorm.size() * 4, cudaMemcpyDeviceToHost));
+      Vec mix_ref(size_t(rows) * H, 0.0);
+      for (int r = 0; r < rows; ++r)
+        for (int c = 0; c < streams; ++c)
+          for (int i = 0; i < H; ++i) {
+            int64_t acc = 0;
+            const size_t wn = size_t(c * H + i) * rank;
+            for (int k = 0; k < rank; ++k) acc += int64_t(hta[size_t(r) * rank + k]) * int64_t(htw[wn + k]);
+            const double g = double(acc) * double(htas[r]) * double(htws[c * H + i]);
+            mix_ref[size_t(r) * H + i] += double(hnorm[size_t(r) * W + size_t(c) * H + i]) * ops::sigmoid(g) / streams;
+          }
+      expect("gemm_i8_row_tma_hc_mix_wide16 vs float64", Vec(xa.begin(), xa.end()), mix_ref, 2e-4);
+      for (void* p : {static_cast<void*>(sc_m), static_cast<void*>(d_x0), static_cast<void*>(d_xs),
+                      static_cast<void*>(d_inj), static_cast<void*>(d_nw), static_cast<void*>(d_act),
+                      static_cast<void*>(d_w16_a), static_cast<void*>(d_w16_b), static_cast<void*>(d_norm),
+                      static_cast<void*>(d_inv_a), static_cast<void*>(d_inv_b), static_cast<void*>(d_q_ref),
+                      static_cast<void*>(d_rs_ref), static_cast<void*>(d_uppay), static_cast<void*>(d_upsc),
+                      static_cast<void*>(d_ta), static_cast<void*>(d_tw), static_cast<void*>(d_qo1),
+                      static_cast<void*>(d_qo2), static_cast<void*>(d_tas), static_cast<void*>(d_tws),
+                      static_cast<void*>(d_qs1), static_cast<void*>(d_qs2), static_cast<void*>(d_xa),
+                      static_cast<void*>(d_xb)})
+        CK(cudaFree(p));
+    }
+
+    // 4. Wave 13B: gdn_gated_norm_split_o16_row_i8 (nv=32, dv=128, both sigmoid and silu)
+    for (bool sig : {false, true}) {
+      const GdnDims gd{16, 32, 128, 128, 4, 0, sig};
+      const int rows = 33, vd = gd.nv * gd.dv, ld_z = vd + 64;
+      const double eps = 1e-6;
+      const Vec of = randv(size_t(rows) * vd), zf = randv(size_t(rows) * ld_z), wf = randv(size_t(gd.dv));
+      std::vector<uint16_t> o16(of.size()), z16(zf.size());
+      for (size_t i = 0; i < of.size(); ++i) o16[i] = to_bf16(of[i]);
+      for (size_t i = 0; i < zf.size(); ++i) z16[i] = to_bf16(zf[i]);
+      bf16* d_o16 = reinterpret_cast<bf16*>(upload_values(o16.data(), o16.size()));
+      bf16* d_z16 = reinterpret_cast<bf16*>(upload_values(z16.data(), z16.size()));
+      float* d_w = up(wf);
+      const size_t sc_b = scratch_bytes(rows, vd, true, false, false, false, kPlanesStaged);
+      void* sc_m = dev<uint8_t>(sc_b);
+      Scratch sc = scratch_in(sc_m, sc_b, rows, vd, true, false, kPlanesStaged);
+      Launch L = TL;
+      L.scratch = &sc;
+      check_flag(gdn_gated_norm_o16_row_i8_takes(gd, rows, L),
+                 std::string("gdn_gated_norm_o16_row_i8_takes holds (sig=") + (sig ? "1)" : "0)"));
+      gdn_gated_norm_split_o16_row_i8(d_o16, d_z16, ld_z, d_w, float(eps), rows, gd, L);
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> qgot(size_t(rows) * vd);
+      std::vector<float> rsgot(rows);
+      CK(cudaMemcpy(qgot.data(), sc.q8, qgot.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(rsgot.data(), sc.row_scale, rsgot.size() * 4, cudaMemcpyDeviceToHost));
+      Vec ref_y(size_t(rows) * vd, 0.0), got_y(size_t(rows) * vd, 0.0);
+      for (int r = 0; r < rows; ++r) {
+        double rmax = 0.0;
+        for (int h = 0; h < gd.nv; ++h) {
+          Vec oh(gd.dv), nh(gd.dv);
+          for (int j = 0; j < gd.dv; ++j) oh[j] = from_bf16(o16[size_t(r) * vd + h * gd.dv + j]);
+          ops::rmsnorm(oh.data(), wf.data(), gd.dv, eps, 0.0, nh.data());
+          for (int j = 0; j < gd.dv; ++j) {
+            const double zv = from_bf16(z16[size_t(r) * ld_z + h * gd.dv + j]);
+            const double sz = sig ? ops::sigmoid(zv) : zv * ops::sigmoid(zv);
+            const double yv = nh[j] * sz;
+            ref_y[size_t(r) * vd + h * gd.dv + j] = yv;
+            rmax = std::max(rmax, std::abs(yv));
+          }
+        }
+        const float dg = float(rmax) / 127.f;
+        for (int j = 0; j < vd; ++j) {
+          const int q_ref = std::max(-127, std::min(127, int(std::nearbyint(ref_y[size_t(r) * vd + j] / dg))));
+          ref_y[size_t(r) * vd + j] = double(q_ref) * double(dg);
+          got_y[size_t(r) * vd + j] = double(qgot[size_t(r) * vd + j]) * double(rsgot[r]);
+        }
+      }
+      expect(std::string("gdn_gated_norm_split_o16_row_i8 vs float64 (sig=") + (sig ? "1)" : "0)"), got_y, ref_y,
+             2e-2);
+      for (void* p : {static_cast<void*>(d_o16), static_cast<void*>(d_z16), static_cast<void*>(d_w),
+                      static_cast<void*>(sc_m)})
+        CK(cudaFree(p));
+    }
   }
 }
 

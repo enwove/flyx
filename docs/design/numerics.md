@@ -236,15 +236,20 @@ one, keeps binary16 by default). Where the two stand, from llama.cpp's sources
 
 The [Flash-Next QSA capacity example](../models.md#measured-flash-next-qsa-capacity) reports execution with binary16 K/V and packed Q4_0 at a configured context of 352,256 tokens. The KL and top-1 comparison above covers up to 256K.
 
-Per-row INT8 prompt GEMM (`gemm_i8_row_tma`, `gemm_i8_row_tma_bf16`, sm_120a, declared in
-`backends/cuda/kernels/gemm_i8_row_tma.cuh`; no pass calls it yet): A and W in int8 with one float32 scale a row,
-every product's sum over the whole of K exact in int32 (K up to 131,008), each output `rn(float(sum) *
-rn(a_scale * w_scale))`, the same bits whatever the tile or the grid. Its inputs come from Q8_0 by
-`i8_row_repack_w_q8_0` / `i8_row_repack_a_q8_0` (a row's scale the largest of its blocks' magnitudes, each code
-`rn(q * rn(s_b * rn(1 / d)))`: a second rounding, and a block whose scale is far under its row's largest loses
-most of its codes' bits) or from float32 rows by `i8_row_quant_f32` (`k_stage_q8`'s rounding with one group a row).
-Both are coarser than Q8_0's scale a block of 32 that llama.cpp keeps: before any pass takes them by default they
-need their op tests against float64 (gate 1) and KL and top-1 on a real model against the Q8_0 path (gate 5).
+Per-row INT8 prompt GEMM (`gemm_i8_row_tma`, `gemm_i8_row_tma_bf16`, `gemm_i8_row_tma_hc_down_split`,
+`gemm_i8_row_tma_hc_mix_wide16`, sm_120a, declared in `backends/cuda/kernels/gemm_i8_row_tma.cuh` and
+`backends/cuda/kernels/hc_prefill_fast.cuh`): wired for large fused prefill passes (`rows >= 512`, non-round,
+`q8_tma=1`, `act_group <= 32`, `act_fp4 = 0`, `K % 64 == 0`, zero extra VRAM via unused `Scratch` tail). A and W are
+int8 with one float32 scale a row, every product's sum over the whole of K exact in int32 (K up to 131,008), each
+output `rn(float(sum) * rn(a_scale * w_scale))`, bit-identical across tile sizes (`128x256` and `64x128`) and grid
+counts. Inputs come directly from float32 rows via `i8_row_quant_f32` (`gemm_blocks` non-staged passes), from direct
+per-row INT8 producers (`hc_scatter_rmsnorm_bf16_row_i8`, `gdn_gated_norm_split_o16_row_i8`, and
+`gemm_i8_row_tma_hc_down_split`'s fused `act_i8` epilogue), or from `Q8_0` weights/staged activations via single-pass
+`i8_row_repack_w_q8_0` / `i8_row_repack_a_q8_0`. Rounds (`rows <= 16` / `L.round_rows`), narrow passes (`rows < 512`),
+and `q8_tma=0` keep `Q8_0` block-32 scales unchanged. Gate 1 float64 op tests live in `test_hc_prefill_tma_mix`
+(`tests/backends/cuda/op_test_gdn.cu`). Measured on Qwen4-35B-A3B-NVFP4 (`kld --start 4096 --tokens 128 --kv fp8`,
+256 positions `en_docs` + `zh_mix` against baseline `Q8_0` ref): KL mean 0.04918 (`en_docs` 0.04730, `zh_mix` 0.05107),
+p90 0.11417, p99 0.98169, same top-1 91.41%, ppl 4.1332 vs ref 4.2560.
 
 ## Launchers
 
