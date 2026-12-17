@@ -975,7 +975,7 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
     k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
                  int accumulate) {
   pdl_trigger();
-  const int lane = threadIdx.x & 31, n = blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5);
+  const int lane = threadIdx.x & 31, n = blockIdx.x * int(blockDim.x >> 5) + (threadIdx.x >> 5);
   const int r0 = blockIdx.y * NR;
   if (n >= N) return;
   float acc[NR];
@@ -4690,7 +4690,9 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
   // warp at a time (gpt-oss's router, 32 x 2880: 32 blocks, where a warp an output makes 4).  N alone decides, so a
   // row's bits are the same in every row count.
   const bool split = N <= 128;
-  const dim3 grid(split ? N : ceil_div(N, kLoopLinearBlock / 32), ceil_div(rows, nr));
+  const int warps = (!split && N <= 512) ? 2 : (kLoopLinearBlock / 32);
+  const int threads = split ? kLoopLinearBlock : (warps * 32);
+  const dim3 grid(split ? N : ceil_div(N, warps), ceil_div(rows, nr));
   auto launch = [&](const auto* w) {
     if (split) {
       switch (nr) {
@@ -4701,9 +4703,9 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
       return;
     }
     switch (nr) {
-      case 1: k_linear_f32<1><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-      case 2: k_linear_f32<2><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
-      default: k_linear_f32<4><<<grid, kLoopLinearBlock, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+      case 1: k_linear_f32<1><<<grid, threads, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+      case 2: k_linear_f32<2><<<grid, threads, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
+      default: k_linear_f32<4><<<grid, threads, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc); break;
     }
   };
   if (W.b16) launch(W.b16);

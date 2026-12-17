@@ -3828,6 +3828,36 @@ void test_hc() {
       CK(cudaFree(d_r1));
       CK(cudaFree(d_r1_8b));
     }
+    // moe_route_counted: Gate 2 bit-exact vs moe_route + moe_place_ids(slots=nullptr), including UINT_MAX saturation.
+    {
+      const int rc_r = 8, rc_e = 256, rc_k = 8;
+      seed("moe_route_counted", rc_r, rc_e);
+      const Vec logits = randv(size_t(rc_r) * rc_e, 1.0);
+      auto* d_lg = up(logits);
+      auto* d_i0 = dev<int>(size_t(rc_r) * rc_k);
+      auto* d_i1 = dev<int>(size_t(rc_r) * rc_k);
+      auto* d_w0 = dev<float>(size_t(rc_r) * rc_k);
+      auto* d_w1 = dev<float>(size_t(rc_r) * rc_k);
+      std::vector<uint32_t> h_init(rc_e, 0u);
+      h_init[0] = UINT_MAX;
+      h_init[1] = UINT_MAX - 1u;
+      auto* d_c0 = dev<uint32_t>(rc_e);
+      auto* d_c1 = dev<uint32_t>(rc_e);
+      CK(cudaMemcpy(d_c0, h_init.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(d_c1, h_init.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+      moe_route(d_lg, nullptr, rc_r, rc_e, rc_k, false, true, 1e-6f, 1.f, d_i0, d_w0, TL);
+      moe_place_ids(d_i0, rc_r * rc_k, rc_e, nullptr, d_c0, nullptr, 0);
+      moe_route_counted(d_lg, nullptr, rc_r, rc_e, rc_k, false, true, 1e-6f, 1.f, d_i1, d_w1, d_c1, TL);
+      std::vector<int> hi0(size_t(rc_r) * rc_k), hi1(size_t(rc_r) * rc_k);
+      std::vector<uint32_t> hc0(rc_e), hc1(rc_e);
+      CK(cudaMemcpy(hi0.data(), d_i0, hi0.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hi1.data(), d_i1, hi1.size() * sizeof(int), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hc0.data(), d_c0, hc0.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(hc1.data(), d_c1, hc1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      check_flag(hi0 == hi1 && same_f32_bits(d_w0, d_w1, size_t(rc_r) * rc_k) && hc0 == hc1,
+                 "moe_route_counted(E=256, K=8, R=8) == moe_route + moe_place_ids bit-exact");
+      for (void* p : std::initializer_list<void*>{d_lg, d_i0, d_i1, d_w0, d_w1, d_c0, d_c1}) CK(cudaFree(p));
+    }
   }
 }
 

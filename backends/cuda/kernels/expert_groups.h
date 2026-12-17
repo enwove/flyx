@@ -128,4 +128,10 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
                            bool q8_ready = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
                            const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr);
 
+// Fused top-k routing + saturating expert histogram increment for E <= 512 without slot remapping, logit bias,
+// or expert_scale: bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts).
+void moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
+                       bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out,
+                       uint32_t* route_counts, const Launch& L);
+
 }  // namespace flyx::cuda

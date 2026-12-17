@@ -138,13 +138,24 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
   }
 }
 
+// counts[e] += n, saturating at UINT_MAX (the same result as n saturating increments).
+__device__ __forceinline__ void saturating_add(uint32_t* count, uint32_t n) {
+  unsigned old = atomicAdd(count, 0u);
+  while (old != UINT_MAX) {
+    const unsigned next = old > UINT_MAX - n ? UINT_MAX : old + n;
+    const unsigned prior = atomicCAS(count, old, next);
+    if (prior == old) break;
+    old = prior;
+  }
+}
+
 // Fast 1-pass routing for E <= 512 (1..16 warps, 1 thread per expert): exact register bitonic sort per warp
 // (descending by score_better) followed by a warp-0 nw-way merge over top_k.  Preserves exact tie-breaking,
 // NaN ordering (valid experts use id < E, sentinels use id >= E), and Gate 4 row independence.
 __global__ void __launch_bounds__(512)
     k_moe_route_512(const float* logits, const float* __restrict__ bias, int E, int top_k, int gating_sigmoid,
                     int norm_weights, float norm_eps, float route_scale, int* __restrict__ idx_out,
-                    float* __restrict__ w_out) {
+                    float* __restrict__ w_out, uint32_t* __restrict__ route_counts = nullptr) {
   pdl_trigger();
   pdl_wait();
   const int r = blockIdx.x, tid = threadIdx.x;
@@ -269,8 +280,10 @@ __global__ void __launch_bounds__(512)
     int* out_i = idx_out + size_t(r) * top_k;
     float* out_w = w_out + size_t(r) * top_k;
     for (int k = lane; k < top_k; k += 32) {
-      out_i[k] = s_top_i[k];
+      const int id = s_top_i[k];
+      out_i[k] = id;
       out_w[k] = s_top_w[k] * norm;
+      if (route_counts && unsigned(id) < unsigned(E)) saturating_add(route_counts + id, 1u);
     }
   }
 }
@@ -2790,13 +2803,24 @@ void moe_route(const float* logits, const float* bias, int rows, int n_experts, 
   if (!force_generic && !logit_bias && !expert_scale && n_experts <= 512) {
     const int threads = ceil_div(n_experts, 32) * 32;
     launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
-                     int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out);
+                     int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out,
+                     static_cast<uint32_t*>(nullptr));
     return;
   }
   const size_t smem = size_t(2) * size_t(n_experts) * sizeof(float);
   launch_dependent_smem(logit_bias ? k_moe_route<true> : k_moe_route<false>, dim3(rows), dim3(kRouteThreads), smem, L,
                         logits, bias, n_experts, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
                         idx_out, w_out, logit_bias, expert_scale);
+}
+
+void moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
+                       bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out,
+                       uint32_t* route_counts, const Launch& L) {
+  if (rows <= 0 || n_experts <= 0 || n_experts > 512 || top_k <= 0 || top_k > n_experts || top_k > kRouteTop)
+    throw std::runtime_error("moe_route_counted: invalid dimensions");
+  const int threads = ceil_div(n_experts, 32) * 32;
+  launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
+                   int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out, route_counts);
 }
 
 bool moe_route_pass_takes(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
@@ -2918,17 +2942,6 @@ void moe_act_rows(const float* gu, int ld_gu, int I, const MoeAct& act, const in
                                                                   eidx ? eidx + at : nullptr,
                                                                   out + size_t(at) * ld_out, ld_out);
     at += count;
-  }
-}
-
-// counts[e] += n, saturating at UINT_MAX (the same result as n saturating increments).
-__device__ __forceinline__ void saturating_add(uint32_t* count, uint32_t n) {
-  unsigned old = atomicAdd(count, 0u);
-  while (old != UINT_MAX) {
-    const unsigned next = old > UINT_MAX - n ? UINT_MAX : old + n;
-    const unsigned prior = atomicCAS(count, old, next);
-    if (prior == old) break;
-    old = prior;
   }
 }
 

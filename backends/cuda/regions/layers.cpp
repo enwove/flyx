@@ -3147,6 +3147,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // experts in a pass of up to 256 rows (fusion=0 always: linear_f32_pass's logits, then moe_route, the same experts
   // and weights); else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route
   const bool route_pass = !f.expert_scale && moe_route_pass_takes(router_x, H, f.router.round, R, E, H, K, L);
+  bool histogram_done = false;
   if (route_pass && fused) {
     moe_route_pass(router_x, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                    f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
@@ -3154,8 +3155,17 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     if (route_pass) linear_f32_pass(router_x, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
     else if (router_presplit || router_staged) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
     else gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
-    moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
-              rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, false, f.expert_scale);
+    const bool route_counted =
+        fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram && !f.router_logit_b && !f.expert_scale &&
+        E <= 512;
+    if (route_counted) {
+      moe_route_counted(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
+                        rv.b.moe_idx, rv.b.moe_w, f.route_histogram + (ps.round ? E : 0), L);
+      histogram_done = true;
+    } else {
+      moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
+                rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, false, f.expert_scale);
+    }
   }
   const bool router_kept_scratch =
       router_staged || ((f.router.round.f32 || f.router.round.b16) && (R <= 16 || L.round_rows));
@@ -3163,7 +3173,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // The adapters' experts by their ids, which a mapped layer's routes are no longer once placed in slots
   if (f.lora)
     CK(cudaMemcpyAsync(rv.b.lora_ids, rv.b.moe_idx, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
-  if (f.route_histogram)
+  if (f.route_histogram && !histogram_done)
     moe_place_ids(rv.b.moe_idx, R * K, E, f.route_slots, f.route_histogram + (ps.round ? E : 0), nullptr, st);
   float* residual = ps.res && ps.res->x_cur ? ps.res->x_cur : rv.b.x;
   // (Gemma 4's experts beside an MLP: their sum into h, free past their gate|up GEMMs, for the norm after them)
