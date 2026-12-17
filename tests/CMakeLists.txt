@@ -805,6 +805,12 @@ endif()
 flyx_add_py_test(agent_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/agent_replay_test.py)
 flyx_add_py_test(trace_layer_roles ${CMAKE_CURRENT_SOURCE_DIR}/bench/trace/layer_roles_test.py)
 flyx_add_py_test(two_at_once ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/two_at_once_test.py TIMEOUT 15)
+# bench/replay/record_proxy.py and trace_replay.py against a stand-in Messages server (no model): a stream passed on
+# event by event and recorded, replayed requests rewritten to fixed-length greedy streams, reply digests, ABBA runs on
+# spawned servers and the comparator's verdicts; fetch_prompts.py's pinned prompt cache without the network.
+flyx_add_py_test(record_proxy ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/record_proxy_test.py TIMEOUT 60)
+flyx_add_py_test(trace_replay ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/trace_replay_test.py TIMEOUT 120)
+flyx_add_py_test(fetch_prompts ${CMAKE_CURRENT_SOURCE_DIR}/bench/replay/fetch_prompts_test.py TIMEOUT 30)
 if(UNIX)
   flyx_add_py_test(drafter_captures ${CMAKE_CURRENT_SOURCE_DIR}/bench/drafter_captures.py)
   flyx_add_py_test(external_comparisons ${CMAKE_CURRENT_SOURCE_DIR}/bench/external_comparisons.py)
