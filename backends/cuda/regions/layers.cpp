@@ -3245,10 +3245,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     warm_side(ps, ctrl);
     warm_side(ps, small);
   }
-  // The router's bf16 rows written by the norm where gemm would stage them: not where moe_route_pass takes the
-  // router's exact weights, which read float32 rows (up to 128 experts, as gpt-oss's and Inkling-2's, in passes of any
-  // length).  Not a body_only block's, so its rows are rv.b.h (moe_in below); nor a router's with an input of its own.
+  // The router's bf16 rows written by the norm where gemm would stage them: not where moe_route_pass or
+  // moe_route_pass256 takes the router's weights, which read float32 rows (exact weights up to 128 experts, as
+  // gpt-oss's and Inkling-2's, in passes of any length; bf16 weights of 129 to 256 experts in passes of 256 rows or
+  // more).  Not a body_only block's, so its rows are rv.b.h (moe_in below); nor a router's with an input of its own.
+  const bool router_route256 = !f.expert_scale && moe_route_pass256_takes(rv.b.h, H, f.router.round, R, E, H, K, L);
   const bool router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only && !f.router_in &&
+                               !router_route256 &&
                                !moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L) &&
                                can_bf16_presplit(f.router, R, H, L);
   if (f.loop_rank > 0) {
@@ -3306,9 +3309,15 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
   // A pass's router on exact weights where moe_route_pass takes it, its routing in the same launch but for 33 to 128
   // experts in a pass of up to 256 rows (fusion=0 always: linear_f32_pass's logits, then moe_route, the same experts
-  // and weights); else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route
+  // and weights); bf16 weights of 129 to 256 experts in passes of 256 rows or more, fused, through k_moe_route_pass256;
+  // else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route
+  const bool route_pass256 =
+      !ps.round && fused && !f.expert_scale && moe_route_pass256_takes(router_x, H, f.router.round, R, E, H, K, L);
   const bool route_pass = !f.expert_scale && moe_route_pass_takes(router_x, H, f.router.round, R, E, H, K, L);
-  if (route_pass && fused) {
+  if (route_pass256) {
+    moe_route_pass256(router_x, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights,
+                      f.norm_eps, f.route_scale, rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
+  } else if (route_pass && fused) {
     moe_route_pass(router_x, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                    f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
   } else {

@@ -44,6 +44,24 @@ void moe_w4a4_fast_grouped(bool paired, bool is_down, const uint8_t* planes, int
                            bool act16 = false, bool out16 = false, int tile_rows = kMoeA4Rows,
                            const ExpertGroupTable* gt_up = nullptr);
 
+// A prefill pass's router of 129 to 256 experts with bf16 weights (W.b16, no W.f32): rows >= 256, not a round's rows
+// (Launch::round_rows false), top_k 1 .. min(n_experts, 32), K % 32 == 0, ldx % 4 == 0, x and W 16-byte aligned.
+// k_moe_route_pass256 computes the logits (the bits of rows_to_bf16 and k_gemm_tc's bf16 tensor-core sums) and routes
+// as k_moe_route_512 in one launch over all 256 experts, 32 rows a block, without logits scratch.
+bool moe_route_pass256_takes(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                             const Launch& L);
+bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                       const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps, float route_scale,
+                       int* idx_out, float* w_out, const Launch& L, const float* logit_bias = nullptr);
+// moe_route_pass's call shape, its logits scratch unused (the logits stay in shared memory).
+inline bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, int n_experts, int K, int top_k,
+                              const float* bias, bool gating_sigmoid, bool norm_weights, float norm_eps,
+                              float route_scale, int* idx_out, float* w_out, float* /*logits*/, const Launch& L,
+                              const float* logit_bias = nullptr) {
+  return moe_route_pass256(x, ldx, W, rows, n_experts, K, top_k, bias, gating_sigmoid, norm_weights, norm_eps,
+                           route_scale, idx_out, w_out, L, logit_bias);
+}
+
 // A fused gate|up grouped NVFP4 prefill pass writing its I activation columns in bf16 into `out` [pairs][ld_out], and
 // the down pass on those bf16 activation rows: terms == 1 quantizes with moe_quant_a4_4over6, terms == 2 with
 // moe_quant_a4 (gate|up) or moe_quant_a4_bf16 (down).  Both keep moe_bank_*_grouped_nvfp4's float32 activations as the
