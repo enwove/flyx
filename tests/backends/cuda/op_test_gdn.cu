@@ -3746,6 +3746,88 @@ void test_hc() {
       CK(cudaFree(d_fused));
       CK(cudaFree(d_r1));
     }
+
+    // moe_sum_slots_shared with binary16 pairs (prefill down16 path): Gate 1 float64, Gate 2 bit-exact vs
+    // moe_sum_slots(fast=true/false, pairs16) + shared_expert_add (in-place and out-of-place/SPREAD), Gate 4 R=1 == R=37,
+    // and 8-byte alignment acceptance/rejection in moe_sum_slots_shared_takes.
+    for (const int ms_h : {2048, 2560}) {
+      const int ms_r = 37, ms_k = 8;
+      seed("moe_sum_slots_shared_f16", ms_r, ms_h);
+      Vec slots = randv(size_t(ms_r) * ms_k * ms_h);
+      round_f16(slots);
+      Vec ew = randv(size_t(ms_r) * ms_k, 0.25);
+      Vec sx = randv(size_t(ms_r) * ms_h), srot = randv(ms_h, 0.25), sexp = randv(size_t(ms_r) * ms_h);
+      Vec sref(size_t(ms_r) * ms_h);
+      for (int r = 0; r < ms_r; ++r) {
+        double g = 0.0;
+        for (int i = 0; i < ms_h; ++i) g += sx[size_t(r) * ms_h + i] * srot[i];
+        const double sg = ops::sigmoid(g);
+        for (int i = 0; i < ms_h; ++i) {
+          double sum = 0.0;
+          for (int k = 0; k < ms_k; ++k) sum += ew[size_t(r) * ms_k + k] * slots[(size_t(r) * ms_k + k) * ms_h + i];
+          sref[size_t(r) * ms_h + i] = sum + sg * sexp[size_t(r) * ms_h + i];
+        }
+      }
+      auto* d_sl16 = up_f16(slots);
+      auto* d_ew = up(ew);
+      auto* d_sx = up(sx);
+      auto* d_srot = up(srot);
+      auto* d_sexp = up(sexp);
+      auto* d_base_fast = dev<float>(size_t(ms_r) * ms_h);
+      auto* d_base_slow = dev<float>(size_t(ms_r) * ms_h);
+      auto* d_unfused_fast = up(sx);
+      auto* d_unfused_slow = up(sx);
+      auto* d_unfused_oop = dev<float>(size_t(ms_r) * ms_h);
+      auto* d_fused_ip = up(sx);
+      auto* d_fused_oop = dev<float>(size_t(ms_r) * ms_h);
+      auto* d_r1 = up(Vec(sx.begin(), sx.begin() + ms_h));
+      moe_sum_slots(nullptr, d_ew, ms_r, ms_k, ms_h, d_base_fast, false, 0, true, d_sl16);
+      moe_sum_slots(nullptr, d_ew, ms_r, ms_k, ms_h, d_base_slow, false, 0, false, d_sl16);
+      shared_expert_add(d_unfused_fast, d_unfused_fast, d_srot, d_sexp, ms_r, ms_h, 0, d_base_fast, &TL);
+      shared_expert_add(d_unfused_slow, d_unfused_slow, d_srot, d_sexp, ms_r, ms_h, 0, d_base_slow, &TL);
+      shared_expert_add(d_unfused_oop, d_sx, d_srot, d_sexp, ms_r, ms_h, 0, d_base_fast, &TL);
+      moe_sum_slots_shared(nullptr, d_ew, ms_r, ms_k, ms_h, d_fused_ip, d_fused_ip, d_srot, d_sexp, TL, d_sl16);
+      moe_sum_slots_shared(nullptr, d_ew, ms_r, ms_k, ms_h, d_fused_oop, d_sx, d_srot, d_sexp, TL, d_sl16);
+      moe_sum_slots_shared(nullptr, d_ew, 1, ms_k, ms_h, d_r1, d_r1, d_srot, d_sexp, TL, d_sl16);
+      const std::string mtag = "moe_sum_slots_shared_f16(H=" + std::to_string(ms_h) + ")";
+      expect(mtag + " vs float64", down(d_fused_ip, sref.size()), sref, 1e-5);
+      check_flag(same_f32_bits(d_fused_ip, d_unfused_fast, size_t(ms_r) * ms_h),
+                 mtag + " in-place == moe_sum_slots(fast,f16) + shared_expert_add bit-exact");
+      check_flag(same_f32_bits(d_fused_ip, d_unfused_slow, size_t(ms_r) * ms_h),
+                 mtag + " in-place == moe_sum_slots(slow,f16) + shared_expert_add bit-exact");
+      check_flag(same_f32_bits(d_fused_oop, d_unfused_oop, size_t(ms_r) * ms_h),
+                 mtag + " out-of-place == moe_sum_slots(f16) + shared_expert_add(SPREAD) bit-exact");
+      check_flag(same_f32_bits(d_r1, d_fused_ip, size_t(ms_h)), mtag + " Gate 4 R=1 == R=37 bit-exact");
+      // 8-byte aligned pairs16 (+4 halves) accepted and bit-exact; 4-byte aligned (+2 halves) rejected.
+      auto* d_sl16_pad = dev<kv16>(size_t(ms_k) * ms_h + 4);
+      CK(cudaMemcpy(d_sl16_pad + 4, d_sl16, size_t(ms_k) * ms_h * sizeof(kv16), cudaMemcpyDeviceToDevice));
+      check_flag(moe_sum_slots_shared_takes(nullptr, d_r1, d_r1, d_srot, d_sexp, ms_k, ms_h, d_sl16_pad + 4),
+                 mtag + " accepts 8-byte aligned pairs16");
+      check_flag(!moe_sum_slots_shared_takes(nullptr, d_r1, d_r1, d_srot, d_sexp, ms_k, ms_h, d_sl16_pad + 2),
+                 mtag + " rejects 4-byte aligned pairs16");
+      check_flag(!moe_sum_slots_shared_takes(nullptr, d_r1, d_r1, d_srot, d_sexp, kMoeRouteMaxTopK + 1, ms_h, d_sl16),
+                 mtag + " rejects top_k > kMoeRouteMaxTopK");
+      check_flag(!moe_sum_slots_shared_takes(nullptr, d_r1, d_r1, d_srot, d_sexp, ms_k, ms_h + 2, d_sl16),
+                 mtag + " rejects H % 4 != 0");
+      auto* d_r1_8b = up(Vec(sx.begin(), sx.begin() + ms_h));
+      moe_sum_slots_shared(nullptr, d_ew, 1, ms_k, ms_h, d_r1_8b, d_r1_8b, d_srot, d_sexp, TL, d_sl16_pad + 4);
+      check_flag(same_f32_bits(d_r1_8b, d_r1, size_t(ms_h)), mtag + " 8-byte aligned pairs16 bit-exact");
+      CK(cudaFree(d_sl16));
+      CK(cudaFree(d_sl16_pad));
+      CK(cudaFree(d_ew));
+      CK(cudaFree(d_sx));
+      CK(cudaFree(d_srot));
+      CK(cudaFree(d_sexp));
+      CK(cudaFree(d_base_fast));
+      CK(cudaFree(d_base_slow));
+      CK(cudaFree(d_unfused_fast));
+      CK(cudaFree(d_unfused_slow));
+      CK(cudaFree(d_unfused_oop));
+      CK(cudaFree(d_fused_ip));
+      CK(cudaFree(d_fused_oop));
+      CK(cudaFree(d_r1));
+      CK(cudaFree(d_r1_8b));
+    }
   }
 }
 

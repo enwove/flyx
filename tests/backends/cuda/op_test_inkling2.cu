@@ -4431,6 +4431,54 @@ void test_inkling2_moe() {
                         down(raw_u, M_all * 2 * I));
             expect_bits("grouped gate|up SiTU == unified " + gt_tag, down(act_g, M_all * I), down(act_u, M_all * I));
             expect_bits("grouped down == unified " + gt_tag, down(y_g, size_t(R) * H), down(y_u, size_t(R) * H));
+            if (use_down16) {
+              // Fused binary16 prefill routed sum + scalar-gated shared expert add through actual
+              // moe_bank_down_grouped_nvfp4 dispatch: in-place (x == input), out-of-place, internal multi-chunk
+              // (reusing down16 at offset 0), and multi-slice (matching layers.cpp slice loop).
+              const std::mt19937 saved_rng = rng;
+              seed("grouped_nvfp4_down16_shared", R, H, G);
+              const Vec s_in = randv(size_t(R) * H), s_rot = randv(H, 0.25), s_exp = randv(size_t(R) * H);
+              rng = saved_rng;
+              float* d_sin = up(s_in);
+              float* d_srot = up(s_rot);
+              float* d_sexp = up(s_exp);
+              float* x_ref = up(s_in);
+              shared_expert_add(x_ref, x_ref, d_srot, d_sexp, R, H, lm.st, y_g, &lm);
+              const Vec want_sh = down(x_ref, size_t(R) * H);
+              float* x_fused = up(s_in);
+              moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
+                                          &sc_local, lm, gtok, SharedExpertSum{x_fused, x_fused, d_srot, d_sexp});
+              expect_bits("grouped down16 shared fused in-place == unfused " + gt_tag, down(x_fused, size_t(R) * H),
+                          want_sh);
+              float* x_oop = dev<float>(size_t(R) * H);
+              moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
+                                          &sc_local, lm, gtok, SharedExpertSum{x_oop, d_sin, d_srot, d_sexp});
+              expect_bits("grouped down16 shared fused out-of-place == unfused " + gt_tag, down(x_oop, size_t(R) * H),
+                          want_sh);
+              MoeScratch sc_chunk = sc_local;
+              sc_chunk.group_rows = 19;
+              sc_chunk.chunk_rows = 19;
+              float* x_chunk = up(s_in);
+              moe_bank_down_grouped_nvfp4(act_g, I, nvfp4_down, dn_gt, d_eidx, d_ew, R, top_k, H, I, nullptr, H, false,
+                                          &sc_chunk, lm, gtok, SharedExpertSum{x_chunk, x_chunk, d_srot, d_sexp});
+              expect_bits("grouped down16 shared fused chunked == unfused " + gt_tag, down(x_chunk, size_t(R) * H),
+                          want_sh);
+              float* x_slice = up(s_in);
+              Launch lm_slice = lm;
+              lm_slice.pass_rows = R;
+              for (const auto& [r0, rc] : {std::pair{0, 19}, std::pair{19, R - 19}}) {
+                const size_t off = size_t(r0) * H;
+                const size_t pair0 = size_t(r0) * top_k;
+                moe_bank_down_grouped_nvfp4(act_g + pair0 * I, I, nvfp4_down, dn_gt, d_eidx + pair0, d_ew + pair0, rc,
+                                            top_k, H, I, nullptr, H, false, &sc_local, lm_slice, 0,
+                                            SharedExpertSum{x_slice + off, x_slice + off, d_srot, d_sexp + off});
+              }
+              expect_bits("grouped down16 shared fused sliced == unfused " + gt_tag, down(x_slice, size_t(R) * H),
+                          want_sh);
+              for (void* q : {(void*)d_sin, (void*)d_srot, (void*)d_sexp, (void*)x_ref, (void*)x_fused, (void*)x_oop,
+                              (void*)x_chunk, (void*)x_slice})
+                cudaFree(q);
+            }
             for (void* q : {(void*)raw_g, (void*)act_g, (void*)y_g, (void*)d_bases}) cudaFree(q);
             for (uint8_t* p : d_grps) cudaFree(p);
           }

@@ -62,9 +62,24 @@ int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_m
                                    const ExpertGroupTable* gt_up = nullptr, MoeStaged* staged = nullptr,
                                    int grouped_in = 0);
 
+// Scalar-gated shared expert addition fused into the per-chunk weighted sum of a grouped NVFP4 down pass
+// (replaces the intermediate routed buffer write + shared_expert_add(x, input, router, expert, base=down_out)).
+// Safe in-place when x == input: each row CTA finishes reading input[r] before block512_sum's barrier.
+struct SharedExpertSum {
+  float* x = nullptr;
+  const float* input = nullptr;
+  const float* router = nullptr;
+  const float* expert = nullptr;
+  explicit operator bool() const { return x || input || router || expert; }
+  SharedExpertSum offset(size_t elements) const {
+    return *this ? SharedExpertSum{x + elements, input + elements, router, expert + elements} : SharedExpertSum{};
+  }
+};
+
 void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                  const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
-                                 int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0);
+                                 int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0,
+                                 SharedExpertSum shared = {});
 
 // Whether single-launch grouped MXFP4 prefill/rounds (Q8 pass or BF16 pass/MMA) handles this shape through gt
 // (bit-identical to unified moe_gate_up / moe_down, including biased gpt-oss experts and act8 / act_bf16 staging).
@@ -82,12 +97,13 @@ void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, c
                           const uint8_t* resident, int planes, int guess_k, cudaStream_t st);
 
 // Fused routed slot weighted sum + scalar-gated shared expert addition (bit-identical to moe_sum_slots(fast=true,
-// accumulate=false) + shared_expert_add(base=out)): x[r] = sum_k weights[r, k] * slots[r, k] +
+// accumulate=false, pairs16) + shared_expert_add(base=out)): x[r] = sum_k weights[r, k] * slots[r, k] +
 // sigmoid(dot(input[r], router)) * expert[r], eliminating the intermediate routed buffer write/read and launch.
 bool moe_sum_slots_shared_takes(const float* slots, const float* x, const float* input, const float* router,
-                                const float* expert, int top_k, int hidden);
+                                const float* expert, int top_k, int hidden, const __half* pairs16 = nullptr);
 void moe_sum_slots_shared(const float* slots, const float* weights, int rows, int top_k, int hidden, float* x,
-                          const float* input, const float* router, const float* expert, const Launch& L);
+                          const float* input, const float* router, const float* expert, const Launch& L,
+                          const __half* pairs16 = nullptr);
 
 // Q8 activation output carved inside rv.b.moe_act (4 * M * I bytes) by a fused gate/up dp4a kernel, eliminating the
 // float32 moe_act round-trip and separate k_moe_stage_q8 launch ahead of the down projection.
