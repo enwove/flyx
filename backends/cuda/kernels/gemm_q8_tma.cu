@@ -852,46 +852,52 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     }
   }
 
-  const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
-  // x's values, kept in sum (STAGE_Q8 stages them below).
+  int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+  asm volatile("" : "+r"(r0), "+r"(col0));
+  // x's values, kept in sum (STAGE_Q8 stages them below; x may be null when the next block reads only q8_out).
 #pragma unroll
   for (int ni = 0; ni < NI; ++ni)
 #pragma unroll
     for (int e = 0; e < 4; ++e) sum[ni][e] = sum[ni][e] / p.streams;
-  const bool fast_out = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
-                        ((reinterpret_cast<uintptr_t>(p.x) & 7) == 0);
-  if (fast_out) {
+  if (!STAGE_Q8 || p.x) {
+    const bool fast_out = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(p.x) & 7) == 0);
+    if (fast_out) {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      float* row_dst = p.x + size_t(r0 + 8 * h) * p.H + col0;
+      for (int h = 0; h < 2; ++h) {
+        float* row_dst = p.x + size_t(r0 + 8 * h) * p.H + col0;
 #pragma unroll
-      for (int ni = 0; ni < NI; ++ni)
-        *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(sum[ni][2 * h], sum[ni][2 * h + 1]);
-    }
-  } else {
+        for (int ni = 0; ni < NI; ++ni)
+          *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(sum[ni][2 * h], sum[ni][2 * h + 1]);
+      }
+    } else {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int r = r0 + 8 * h;
-      if (r >= p.M) continue;
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + 8 * h;
+        if (r >= p.M) continue;
 #pragma unroll
-      for (int ni = 0; ni < NI; ++ni) {
-        const int col = col0 + ni * 8;
-        if (col >= p.H) continue;
-        float* dst = p.x + size_t(r) * p.H + col;
-        const float v0 = sum[ni][2 * h], v1 = sum[ni][2 * h + 1];
-        if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
-          *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
-        } else {
-          dst[0] = v0;
-          if (col + 1 < p.H) dst[1] = v1;
+        for (int ni = 0; ni < NI; ++ni) {
+          const int col = col0 + ni * 8;
+          if (col >= p.H) continue;
+          float* dst = p.x + size_t(r) * p.H + col;
+          const float v0 = sum[ni][2 * h], v1 = sum[ni][2 * h + 1];
+          if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+          } else {
+            dst[0] = v0;
+            if (col + 1 < p.H) dst[1] = v1;
+          }
         }
       }
     }
   }
   if constexpr (STAGE_Q8) {
-    // H % 32 == 0 (the launcher): a group lies wholly inside or past H.  The last tile issued was waited for by every
-    // thread, so past this barrier no MMA reads sm.as and no copy writes it.
+    // H % 32 == 0 and q8_out 16-byte aligned (the launcher): a group lies wholly inside or past H.  The last tile
+    // issued was waited for by every thread, so past the first barrier no MMA reads sm.a / sm.as and no copy writes
+    // them.  Stage quantized bytes in sm.a[0] using 32-bit shared addresses and drain with coalesced 16-byte uint4
+    // stores so every 32-byte L2 sector is written whole.
     static_assert(WN == 4 && NI == 2, "a group of 32 columns: two warps' 16");
+    static_assert(sizeof(sm.a[0]) >= BT * BN);
     __syncthreads();
     float(*row_max)[4] = sm.as[0];  // [BT][WN]: each warp's 16-column maxima of each row
     float m[2];
@@ -907,22 +913,39 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
       row_max[wm * 16 + g + 8][wn] = m[1];
     }
     __syncthreads();
-    const int gw = wn & ~1, col_g = i0 + gw * 16;  // the group's first warp and first column
+    const unsigned sm_q = saddr(sm.a[0]);
+    const int gw = wn & ~1, col_g = i0 + gw * 16;
     if (col_g < p.H) {
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int r = r0 + 8 * h;
         if (r >= p.M) continue;
-        const float* rm = row_max[wm * 16 + g + 8 * h];
+        const int lr = wm * 16 + g + 8 * h;
+        const float* rm = row_max[lr];
         const float dg = fmaxf(rm[gw], rm[gw + 1]) / 127.f;  // k_stage_q8's d
-        int8_t* q_row = p.q8_out + size_t(r) * p.H;
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni) {
           const uint32_t q0 = uint8_t(int8_t(q8_of(sum[ni][2 * h], dg)));
           const uint32_t q1 = uint8_t(int8_t(q8_of(sum[ni][2 * h + 1], dg)));
-          *reinterpret_cast<uint16_t*>(q_row + col0 + ni * 8) = uint16_t(q0 | (q1 << 8));
+          const uint16_t pack = uint16_t(q0 | (q1 << 8));
+          const unsigned addr = sm_q + unsigned(lr * BN + wn * 16 + ni * 8 + 2 * t);
+          asm volatile("st.shared.u16 [%0], %1;" ::"r"(addr), "h"(pack) : "memory");
         }
         if (wn == gw && t == 0) p.q8_scale_out[size_t(r) * (p.H >> 5) + (col_g >> 5)] = dg;
+      }
+    }
+    __syncthreads();
+    const int etid = int(threadIdx.x);
+    if (etid < 256) {
+      const int lr = etid >> 2, c4 = etid & 3;
+      const int r = int(blockIdx.y) * BT + lr, col = int(blockIdx.x) * BN + (c4 << 4);
+      if (r < p.M && col < p.H) {
+        uint4 v;
+        const unsigned addr = sm_q + unsigned(lr * BN + (c4 << 4));
+        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "r"(addr));
+        *reinterpret_cast<uint4*>(p.q8_out + size_t(r) * p.H + col) = v;
       }
     }
   }
@@ -1139,9 +1162,9 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const ui
                                  float* q8_scale_out) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
   const int64_t N = int64_t(streams) * H;
-  if (M < 1 || streams < 1 || H < 1 || K < kWindowK || K % kWindowK || runs < 1 || runs > K / kWindowK || !x ||
-      !wide16 || !norm_w || !inv_rms || N + 64 > INT32_MAX || (M + 63) / 64 > 65535 || !al16(A) || !al16(W) ||
-      !al16(a_scale) || (reinterpret_cast<uintptr_t>(w_scale) & 7) || !gemm_q8_0_tma_supported())
+  if (M < 1 || streams < 1 || H < 1 || K < kWindowK || K % kWindowK || runs < 1 || runs > K / kWindowK ||
+      (!x && !q8_out) || !wide16 || !norm_w || !inv_rms || N + 64 > INT32_MAX || (M + 63) / 64 > 65535 || !al16(A) ||
+      !al16(W) || !al16(a_scale) || (reinterpret_cast<uintptr_t>(w_scale) & 7) || !gemm_q8_0_tma_supported())
     return false;
   // x staged in 8 bits: the one-run kernels (16 warps), whole groups of 32, and outputs no CTA reads as A or its
   // scales while another writes them (disjoint byte ranges).
@@ -1152,7 +1175,7 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const ui
       return pa + a_bytes <= pb || pb + b_bytes <= pa;
     };
     const size_t codes = size_t(M) * size_t(H), a_codes = size_t(M) * size_t(K);
-    if (!q8_scale_out || H % 32 || (K != 2 * kBK && runs > 1) || (reinterpret_cast<uintptr_t>(q8_out) & 1) ||
+    if (!q8_scale_out || H % 32 || (K != 2 * kBK && runs > 1) || !al16(q8_out) ||
         (reinterpret_cast<uintptr_t>(q8_scale_out) & 3) || !disjoint(q8_out, codes, A, a_codes) ||
         !disjoint(q8_scale_out, codes / 32 * sizeof(float), a_scale, a_codes / 32 * sizeof(float)) ||
         !disjoint(q8_out, codes, a_scale, a_codes / 32 * sizeof(float)) ||

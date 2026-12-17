@@ -1383,9 +1383,11 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   if (a.body_only) {
     const bool staged = fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == a.w_in.q8_inputs() &&
                         can_stage_lin(a.w_in, H, R, L);
-    const bool staged_ix = staged && a.index_state >= 0 && ps.res->x_staged_q8 == a.index_in.q8_inputs() &&
-                           can_stage_lin(a.index_in, H, R, L);
     const bool staged_pass = a.w_in.q8_inputs() && x_staged_pass_q8(ps, fused, L);  // by the HC MIX before
+    const bool staged_ix = a.index_state >= 0 &&
+                           ((staged && ps.res->x_staged_q8 == a.index_in.q8_inputs() &&
+                             can_stage_lin(a.index_in, H, R, L)) ||
+                            (staged_pass && a.index_in.q8_inputs()));
     if (ps.res) {
       ps.res->x_staged = false;
       ps.res->x_staged_moe_q8 = false;
@@ -2562,6 +2564,17 @@ bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
            moe_route_pass256_takes(ps.v.b.x, H, nm->router.round, R, nm->n_experts, H, nm->top_k, L);
   return false;
 }
+
+// Whether the next block (already confirmed by next_reads_pass_q8) consumes x solely through L.scratch->q8 and then
+// overwrites b.x (accumulate = false): a body_only GDN or attention layer with no adapters and (if QSA) 8-bit
+// index_in.  Then gemm_q8_0_tma_hc_mix_wide16 may skip writing the float32 b.x rows entirely (zero readers).
+bool next_skips_pass_x(const Pass& ps) {
+  if (!ps.next_block || residual16(ps)) return false;
+  if (const auto* ng = std::get_if<GdnBlock>(ps.next_block)) return ng->body_only && !ng->lora;
+  if (const auto* na = std::get_if<AttnBlock>(ps.next_block))
+    return na->body_only && !na->lora && !na->post_norm.w && (na->index_state < 0 || na->index_in.q8_inputs());
+  return false;
+}
 }  // namespace
 
 void flush_pending_moe_sum(const Pass& ps) {
@@ -2815,6 +2828,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       const size_t a_at = (size_t(R) * size_t(H) + 511) / 512 * 512;
       const bool stage_x = w16 && skip_norm && hc.phase == FLYX_HC_MIX && (hc.rank == 256 || runs == 1) &&
                            a_at + size_t(R) * size_t(hc.rank) <= sc->abuf_cap && next_reads_pass_q8(ps, H, R, L);
+      const bool skip_x = stage_x && next_skips_pass_x(ps);
       Scratch a_sc = *sc;
       Launch a_launch = L;
       if (stage_x) {
@@ -2828,8 +2842,8 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       // hc_scatter_rmsnorm_bf16 wrote from the rounded streams; the float32 kernel reads no stream in the latter.
       if (w16 && skip_norm
               ? gemm_q8_0_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b), hc.norm.w,
-                                            hc.norm.offset, b.hc_norm, b.x, R, C, H, hc.rank, runs, st,
-                                            stage_x ? sc->q8 : nullptr, stage_x ? sc->q8_scale : nullptr)
+                                            hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R, C, H, hc.rank, runs,
+                                            st, stage_x ? sc->q8 : nullptr, stage_x ? sc->q8_scale : nullptr)
               : gemm_q8_0_tma_hc_mix(a_sc.q8, a_sc.q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w, hc.norm.offset,
                                      skip_norm ? b.hc_norm : nullptr, skip_norm ? nullptr : b.hc_norm, b.x, R, C, H,
                                      hc.rank, runs, st)) {
