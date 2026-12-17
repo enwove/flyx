@@ -15,7 +15,7 @@ struct BlockOps {
              int spread, int runs);
   void (*embed)(const int* tokens, const BlockMat& W, int H, float* x, int rows, cudaStream_t st);
   void (*dots)(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
-               const float* x, int ldx, int rows, cudaStream_t st);
+               const float* x, int ldx, int rows, cudaStream_t st, const Launch* L);
 };
 
 // A group's types' kernels; nullptr for another type.

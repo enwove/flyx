@@ -710,8 +710,8 @@ void embed_blocks(const int* tokens, const BlockMat& W, int H, float* x, int row
 }
 
 void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
-                 const float* x, int ldx, int rows, cudaStream_t st) {
-  ops_of(W.dtype, "dots with rows of a table").dots(W, K, idx, count, out, ld, cap, x, ldx, rows, st);
+                 const float* x, int ldx, int rows, cudaStream_t st, const Launch* L) {
+  ops_of(W.dtype, "dots with rows of a table").dots(W, K, idx, count, out, ld, cap, x, ldx, rows, st, L);
 }
 
 }  // namespace flyx::cuda

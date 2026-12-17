@@ -80,18 +80,19 @@ void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, c
   int* cand_i = reinterpret_cast<int*>(cand_row);
   if (head.wb.data) {
     dots_blocks(head.wb, H, cand_i, cand_i + 2 * kDraftCandCap, cand_row + kDraftCandCap, size_t(ld), kDraftCandCap,
-                x_base, H, 1, st);
+                x_base, H, 1, st, &L);
   } else {
-    draft_score_bf16(x_base, H, head.w, nullptr, H, 1, cand_row, ld, false, 0.f, st);
+    draft_score_bf16(x_base, H, head.w, nullptr, H, 1, cand_row, ld, false, 0.f, st, kDraftCandCap, &L);
   }
   if (extra.w) {
-    draft_score_bf16(x_extra, K_extra, extra.w, extra_bias, K_extra, 1, cand_row, ld, true, softcap, st);
+    draft_score_bf16(x_extra, K_extra, extra.w, extra_bias, K_extra, 1, cand_row, ld, true, softcap, st, kDraftCandCap,
+                     &L);
   } else {
     dots_blocks(extra.blk[0], K_extra, cand_i, cand_i + 2 * kDraftCandCap, scratch_add, 0, kDraftCandCap, x_extra,
-                K_extra, 1, st);
-    draft_combine_cands(scratch_add, 0, extra_bias, softcap, 1, cand_row, ld, st);
+                K_extra, 1, st, &L);
+    draft_combine_cands(scratch_add, 0, extra_bias, softcap, 1, cand_row, ld, st, &L);
   }
-  draft_pick_topk(cand_row, ld, 1, k, idx_out, val_out, st, prob_out, margin_out, P, pos_add, G);
+  draft_pick_topk(cand_row, ld, 1, k, idx_out, val_out, st, prob_out, margin_out, P, pos_add, G, kDraftCandCap, &L);
 }
 
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
@@ -495,6 +496,18 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   cudaStream_t st = L.st;
   build_rows(s->P, nullptr, b.mask_token, s->dtok, B, st);
   embed_block_rows(E, s->dtok, s->dh, s->dx, H, B, st);
+  // Selector hidden projection (when present and not unit_hid):
+  // - Q8_0 on L.side->st with glu_inputs(side_scratch) overlaps draft_head_pick with disjoint scratch (q8_glu +
+  //   side_parts/side_count vs draft_head_pick's planes + q8).
+  // - Otherwise when stageable (e.g. BF16), stage alongside b.norm and run gemm_presplit before draft_head_pick.
+  const bool has_sel_hid = b.selector() && !b.unit_hid;
+  const bool sel_side_q8 = fused && has_sel_hid && b.sel_hid.q8_inputs() && b.sel_rank <= kSideColumns &&
+                           L.side && L.side->st && opts(L).side_stream && L.scratch && L.scratch->q8_glu &&
+                           L.scratch->side_parts && can_stage_lin(b.sel_hid, H, nr, L);
+  const bool sel_presplit = fused && has_sel_hid && !sel_side_q8 && can_stage_lin(b.sel_hid, H, nr, L);
+  const Scratch sel_side_scr = sel_side_q8 ? glu_inputs(side_scratch(*L.scratch)) : Scratch{};
+  Launch L_sel_stage = L;
+  if (sel_side_q8) L_sel_stage.scratch = &sel_side_scr;
   const bool conv_fuse = b.conv() && fused;
   bool final_norm_done = false;
   for (int j = 0; j < b.layers(); ++j) {
@@ -507,7 +520,8 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
         next = {&nl.norm, 0, B, s->dh, can_stage_lin(nl.attn_proj, H, B, L), nl.attn_proj.q8_inputs(), nullptr};
         next_ptr = &next;
       } else {
-        next = {&b.norm, off, nr, s->dh, false, false, nullptr};
+        next = {&b.norm, off, nr, s->dh, sel_side_q8 || sel_presplit,
+                (sel_side_q8 || sel_presplit) && b.sel_hid.q8_inputs(), sel_side_q8 ? &L_sel_stage : nullptr};
         next_ptr = &next;
         final_norm_done = true;
       }
@@ -517,12 +531,32 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   // Rows draft_from.. predict tokens (width of them): unary top-k from the target head, then the
   // selector walk (or tree).  The block's layers above run all B rows, the head only the rows whose drafts are
   // used.
-  if (!final_norm_done)
-    rmsnorm(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
+  if (!final_norm_done) {
+    if (sel_side_q8) {
+      rmsnorm_split(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L_sel_stage, true, s->dh);
+    } else if (sel_presplit) {
+      rmsnorm_split(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L,
+                    b.sel_hid.q8_inputs(), s->dh);
+    } else {
+      rmsnorm(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
+    }
+  }
+  if (sel_presplit) gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
+  if (sel_side_q8) {
+    Launch on = L_sel_stage;
+    on.st = L.side->st;
+    on.side = nullptr;
+    CK(cudaEventRecord(L.side->fork, st));
+    CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
+    gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, on);
+    CK(cudaEventRecord(L.side->join, on.st));
+  }
   draft_head_pick(head, s->dh, nr, b.sel_topk, s->cand, s->unary, s, L, s->draft_prob, s->draft_margin);
+  if (sel_side_q8) CK(cudaStreamWaitEvent(st, L.side->join, 0));
   // no sel_hid: the selector's score with a unit gate; no selector (rank 0): the head's logits alone
   const float* hid = b.unit_hid ? b.unit_hid : s->hid;
-  if (b.selector() && !b.unit_hid) gemm(s->dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
+  if (has_sel_hid && !sel_side_q8 && !sel_presplit)
+    gemm(s->dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
   if (tree)
     selector_tree(s->P, s->cand, s->unary, b.sel_topk, hid, b.sel_rank, b.sel_pred, b.sel_succ, width, nr,
                   s->oracle, s->drafts, s->tree, st, b.softcap, b.softcap_mode, s->G);

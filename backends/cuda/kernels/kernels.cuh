@@ -738,7 +738,7 @@ void embed_blocks(const int* tokens, const BlockMat& W, int H, float* x, int row
 // weights (W: [vocab, K], its values as embed_blocks gives them) with rows of x, lanes over K 4 values at a time in
 // order, then a fixed tree; idx, count and out at the same stride ld (elements).
 void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
-                 const float* x, int ldx, int rows, cudaStream_t st);
+                 const float* x, int ldx, int rows, cudaStream_t st, const Launch* L = nullptr);
 
 // Draft tokens from a two-stage head (draft_head.cu): a 1-bit copy of the
 // head W [N][K] (K % 128 == 0, K <= 4096) gives rough scores of every token, the
@@ -782,12 +782,13 @@ void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, 
 void draft_pick_rough(const float* x, int ldx, const bf16* W, int V, int K, int rows, int want, int k, int* idx,
                       float* val, float* rough, const Launch& L, float* prob = nullptr, float* margin = nullptr);
 void draft_score_bf16(const float* x, int ldx, const bf16* W, const float* bias, int K, int rows, float* rough, int ld,
-                      bool accumulate, float softcap, cudaStream_t st, int cap = kDraftCandCap);
+                      bool accumulate, float softcap, cudaStream_t st, int cap = kDraftCandCap,
+                      const Launch* L = nullptr);
 void draft_combine_cands(const float* add, int ld_add, const float* bias, float softcap, int rows, float* rough, int ld,
-                         cudaStream_t st);
+                         cudaStream_t st, const Launch* L = nullptr);
 void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val, cudaStream_t st,
                      float* prob = nullptr, float* margin = nullptr, const DevParams* P = nullptr, int pos_add = 0,
-                     const DevGen* G = nullptr, int cap = kDraftCandCap);
+                     const DevGen* G = nullptr, int cap = kDraftCandCap, const Launch* L = nullptr);
 // k past kDraftCands (a wide walk's, up to kWalkMax): that many candidates scored exactly, as far as the rows' room
 // allows.
 void draft_pick(const float* x, int ldx, const SignHead& h, const bf16* W, int V, int K, int rows, int k, int* idx,
