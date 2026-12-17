@@ -1040,11 +1040,17 @@ __global__ void __launch_bounds__(512, 2) k_hc_row16v(const HcRowArgs a) {
           m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
           m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
           if (in) {
-            const float dg = m / 127.f;
-            const uint32_t q = uint32_t(uint8_t(int8_t(q8_of(yv.x, dg)))) |
-                               (uint32_t(uint8_t(int8_t(q8_of(yv.y, dg)))) << 8) |
-                               (uint32_t(uint8_t(int8_t(q8_of(yv.z, dg)))) << 16) |
-                               (uint32_t(uint8_t(int8_t(q8_of(yv.w, dg)))) << 24);
+            const float dg = q8_scale_of(m);
+            const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+            bool ok = rcp_d > 0.f;
+            int q0 = q8_of_rcp(yv.x, rcp_d, ok), q1 = q8_of_rcp(yv.y, rcp_d, ok);
+            int q2 = q8_of_rcp(yv.z, rcp_d, ok), q3 = q8_of_rcp(yv.w, rcp_d, ok);
+            if (!ok) {
+              q0 = q8_of(yv.x, dg), q1 = q8_of(yv.y, dg);
+              q2 = q8_of(yv.z, dg), q3 = q8_of(yv.w, dg);
+            }
+            const uint32_t q = uint32_t(uint8_t(int8_t(q0))) | (uint32_t(uint8_t(int8_t(q1))) << 8) |
+                               (uint32_t(uint8_t(int8_t(q2))) << 16) | (uint32_t(uint8_t(int8_t(q3))) << 24);
             const size_t at = size_t(r) * a.o.q8_k + i;
             *reinterpret_cast<uint32_t*>(a.o.q8 + at) = q;
             if (!(lane & 7)) a.o.q8_d[size_t(r) * (a.o.q8_k / 32) + (i >> 5)] = dg;

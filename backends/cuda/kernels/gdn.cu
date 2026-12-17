@@ -100,7 +100,18 @@ struct GdnConvStream {
       for (int j = 0; j < ck - 1; ++j) w[j] = w_cur[size_t(j) * C + c];
     }
   }
+  template <bool FAST_SILU = false>
   __device__ __forceinline__ float step(float x, int ck) {
+    auto act = [](float a) {
+      if constexpr (FAST_SILU) {
+        float e, r;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-a * 1.4426950408889634f));
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.f + e));
+        return a * r;
+      } else {
+        return silu(a);
+      }
+    };
     if constexpr (CK > 0) {
       float acc = __fmul_rn(x, cw[CK - 1]);
 #pragma unroll
@@ -108,13 +119,13 @@ struct GdnConvStream {
 #pragma unroll
       for (int j = 0; j < CK - 2; ++j) w[j] = w[j + 1];
       if constexpr (CK > 1) w[CK - 2] = x;
-      return silu(acc);
+      return act(acc);
     } else {
       float acc = __fmul_rn(x, cw[ck - 1]);
       for (int j = 0; j < ck - 1; ++j) acc = __fmaf_rn(w[j], cw[j], acc);
       for (int j = 0; j < ck - 2; ++j) w[j] = w[j + 1];
       if (ck > 1) w[ck - 2] = x;
-      return silu(acc);
+      return act(acc);
     }
   }
   __device__ __forceinline__ void store_window(float* w_out, int C, int ck, int c) const {
@@ -409,7 +420,7 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       for (int k = 0; k < kPipe; ++k) {
         const int r = rb + k;
         if (r < n) {
-          if constexpr (V16) out[size_t(r) * vd] = __float2bfloat16_rn(st.step(xv[k], ck));
+          if constexpr (V16) out[size_t(r) * vd] = __float2bfloat16_rn(st.template step<true>(xv[k], ck));
           else out[size_t(r) * vd] = st.step(xv[k], ck);
           if (r + 1 == snap_local) st.store_window(ws, C, ck, c);
         }
@@ -462,8 +473,8 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       if (r < n) {
         float q = 0.f, kv = 0.f;
         if (dim) {
-          q = sq_st.step(xq[k], ck);
-          kv = sk_st.step(xk[k], ck);
+          q = sq_st.template step<V16>(xq[k], ck);
+          kv = sk_st.template step<V16>(xk[k], ck);
           if (r + 1 == snap_local) {
             sq_st.store_window(ws, C, ck, cq);
             sk_st.store_window(ws, C, ck, ckey);
@@ -905,10 +916,28 @@ __global__ void __launch_bounds__(128)
   const float inv = rsqrtf(block4_sum(part) / dv + eps);
 #pragma unroll
   for (int u = 0; u < U; ++u) {
-    const float sz = sigmoid_output ? 1.f / (1.f + expf(-zv[u])) : silu(zv[u]);
+    float e, rcp_e;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-zv[u] * 1.4426950408889634f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rcp_e) : "f"(1.f + e));
+    const float sz = sigmoid_output ? rcp_e : zv[u] * rcp_e;
     const float val = v[u] * inv * wj[u] * sz;
-    if (y.q8) put_q8<false, true>(y, r, (h * dv + 32 * u) >> 5, val);
-    else put<true>(y, at + 32 * u, at + 32 * u, val);
+    if (y.q8 && !y.q8_sums) {
+      float m = fabsf(val);
+#pragma unroll
+      for (int s = 16; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+      const float dg = q8_scale_of(m);
+      const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+      bool ok = rcp_d > 0.f;
+      int qi = q8_of_rcp(val, rcp_d, ok);
+      if (!ok) qi = q8_of(val, dg);
+      const int grp = (h * dv + 32 * u) >> 5;
+      y.q8[size_t(r) * y.q8_k + 32 * grp + lane] = int8_t(qi);
+      if (!lane) y.q8_d[size_t(r) * (y.q8_k / 32) + grp] = dg;
+    } else if (y.q8) {
+      put_q8<false, true>(y, r, (h * dv + 32 * u) >> 5, val);
+    } else {
+      put<true>(y, at + 32 * u, at + 32 * u, val);
+    }
   }
 }
 

@@ -960,12 +960,14 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
         if (r >= p.M) continue;
         const int lr = wm * 16 + g + 8 * h;
         const float* rm = row_max[lr];
-        const float dg = fmaxf(rm[gw], rm[gw + 1]) / 127.f;  // k_stage_q8's d
+        const float dg = q8_scale_of(fmaxf(rm[gw], rm[gw + 1]));
+        const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni) {
-          const uint32_t q0 = uint8_t(int8_t(q8_of(sum[ni][2 * h], dg)));
-          const uint32_t q1 = uint8_t(int8_t(q8_of(sum[ni][2 * h + 1], dg)));
-          const uint16_t pack = uint16_t(q0 | (q1 << 8));
+          bool ok = rcp_d > 0.f;
+          int i0q = q8_of_rcp(sum[ni][2 * h], rcp_d, ok), i1q = q8_of_rcp(sum[ni][2 * h + 1], rcp_d, ok);
+          if (!ok) i0q = q8_of(sum[ni][2 * h], dg), i1q = q8_of(sum[ni][2 * h + 1], dg);
+          const uint16_t pack = uint16_t(uint8_t(int8_t(i0q)) | (uint32_t(uint8_t(int8_t(i1q))) << 8));
           const unsigned addr = sm_q + unsigned(lr * BN + wn * 16 + ni * 8 + 2 * t);
           asm volatile("st.shared.u16 [%0], %1;" ::"r"(addr), "h"(pack) : "memory");
         }

@@ -2936,7 +2936,11 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
       for (int half = 0; half < 2; ++half) {
         const int d = 16 * mt + 2 * g_lane + half;
         float val = o[mt][2 * half + j] * inv;
-        if (grow) val *= 1.f / (1.f + expf(-grow[d]));
+        if (grow) {
+          float rg;
+          asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rg) : "f"(1.f + qsa_union_exp2(-grow[d] * 1.4426950408889634f)));
+          val *= rg;
+        }
         orow[d] = val;
       }
   }
