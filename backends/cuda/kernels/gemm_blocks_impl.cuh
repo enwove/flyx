@@ -1167,8 +1167,9 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
   const int runs =
       want_runs > 0 ? std::min(want_runs, (K + kWindow - 1) / kWindow) : gemm_blocks_q8_runs(opts(L).tuning, W.rows, K);
   if constexpr (std::is_same_v<F, FQ8_0>) {  // option q8_tma: the same bits from TMA-fed tiles where it runs
+    const int tma_runs = (want_runs == 0 && rows >= 512 && !L.round_rows) ? 1 : runs;
     if (opts(L).q8_tma && gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, W.rows, K, y, ldy, rows, accumulate,
-                                        runs, L.st))
+                                        tma_runs, L.st))
       return;
   }
   const int m_tiles = ceil_div(rows, BM), n_tiles = ceil_div(W.rows, BN);

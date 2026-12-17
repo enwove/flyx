@@ -553,7 +553,7 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   // its 4K-, 16K- and 64K-token prompts 4%, 3% and 2% longer (RTX PRO 6000).
   // The GPU table may keep a shape's passes on these tiles where the TMA kernel would run them (q8_0_tiles).
   if (rows > 16 && W.q8 && gemm_q8_0_pass_takes(tuning, W, K, rows) &&
-      (bias || q8_0_tiles(tuning, W.rows, K, rows) ||
+      (bias || (q8_0_tiles(tuning, W.rows, K, rows) && (rows < 512 || L.round_rows)) ||
        !(opts(L).q8_tma && K % kWindow == 0 && gemm_q8_0_tma_supported())))
     return gemm_q8_0_pass(W, K, y, ldy, rows, accumulate, L, -1, 0, bias);
   if (rows > 16 && W.q8 && gemm_blocks_decode_once_takes(tuning, W, K, rows, L.scratch))

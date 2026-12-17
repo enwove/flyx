@@ -16,7 +16,7 @@
 // the last run, with the same float32 additions in the same order as folding each run onto y in place.  CTAs walk the
 // tiles in groups of kGroupM row tiles (column tiles inside a group, row tiles fastest) so a wave shares A's and W's
 // tiles in L2.  OUT_BF16 instances (gemm_q8_0_tma_bf16: a GDN in-projection's rows in a fused prefill pass) store each
-// output rounded once to bf16, never onto y.  Three tile shapes:
+// output rounded once to bf16, never onto y.  Four tile shapes:
 //   - 128 x 128 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=4, 2 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
 //     73 KiB SMEM): long one-run passes, twice the A and W reuse a byte of the 64 x 64 tile.
 //   - 128 x 64 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=2, 3 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
@@ -24,11 +24,15 @@
 //   - 64 x 64 x 128 (8 warps = 256 threads, WM=4, WN=2, MI=1, NI=4, 2 stages, 37 KiB SMEM, 2 CTAs/SM = 16 warps/SM,
 //     <= 128 regs/thread): grids whose wider waves would leave SMs idle (gemm_q8_0_tma's wave estimate).  RUNS: a
 //     thread's 16 totals in registers.
+// k_gemm_q8_0_tma_u hands a stage back right after block 3's scales are read (before block 3's MMAs), stores the next
+// stage's scales after block kStoreU, and lets warps whose whole output tile lies past M or N skip fragment and
+// scale reads and MMAs while keeping their producer and barrier duties.
 // k_gemm_q8_0_tma_hc_mix: the 64 x 64 tile for a Hyper-Connection block's up projection in a prefill pass, its
 // streams' gains mixed in the epilogue (gemm_q8_0_tma_hc_mix): 16 warps (512 threads, WM=4, WN=4, NI=2, 2 CTAs/SM =
 // 32 warps/SM, <= 64 regs/thread, 0 spills) when RUNS=false and 8 warps (256 threads, WM=4, WN=2, NI=4, 2 CTAs/SM =
 // 16 warps/SM, <= 128 regs/thread, 0 spills) when RUNS=true; prefetches each stream's wide / hc_norm and inv_rms
-// ahead of the MMA loop with L1::no_allocate + L2::256B + L2::evict_first streaming hints.
+// ahead of the MMA loop with L1::no_allocate + L2::256B (L2::128B for WIDE16's 64 bf16 columns) + L2::evict_first
+// streaming hints.
 #include <cuda.h>
 
 #include <atomic>
@@ -123,6 +127,11 @@ __device__ __forceinline__ void mma_s8_zero(int (&c)[4], const uint32_t (&a)[4],
 __device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], unsigned addr) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+__device__ __forceinline__ void ldsm_x2(uint32_t (&r)[2], unsigned addr) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
+               : "=r"(r[0]), "=r"(r[1])
                : "r"(addr));
 }
 
@@ -267,6 +276,9 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
   }
 
   const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
+  // A warp whose whole output tile lies past M or N stores nothing: it keeps its producer and barrier duties, but
+  // skips the stage's fragment and scale reads and MMAs (a partial tail tile then costs only its valid warps).
+  const bool warp_active = t0 + wm * (16 * MI) < p.M && n0 + wn * (8 * NI) < p.N;
   float acc[MI][NI][4];
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi)
@@ -386,40 +398,54 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
         bf[buf][2 * np + 1][0] = b4[2], bf[buf][2 * np + 1][1] = b4[3];
       }
     };
-    auto mma_block = [&](int u, int cur) {  // block u's MMAs on fragments buffer cur, its scales read here
-      float da[2 * MI], dw[2 * NI];  // da[2 mi + h]: row g + 8 h of tile mi; dw[2 ni + j]: column 2 t + j of tile ni
-      lds_floats<2 * MI>(&sm.as[s][u][da_at], da);
-      lds_floats<2 * NI>(&sm.ws[s][u][dw_at], dw);
+    auto mma_block = [&](int cur, const float (&da)[2 * MI], const float (&dw)[2 * NI]) {
+      // da[2 mi + h]: row g + 8 h of tile mi; dw[2 ni + j]: column 2 t + j of tile ni
 #pragma unroll
-      for (int mi = 0; mi < MI; ++mi) {
-        int c[NI][4];
+      for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
-        for (int ni = 0; ni < NI; ++ni) mma_s8_zero(c[ni], af[cur][mi], bf[cur][ni][0], bf[cur][ni][1]);
+        for (int np = 0; np < NI / 2; ++np) {
+          int c[2][4];
+          mma_s8_zero(c[0], af[cur][mi], bf[cur][2 * np][0], bf[cur][2 * np][1]);
+          mma_s8_zero(c[1], af[cur][mi], bf[cur][2 * np + 1][0], bf[cur][2 * np + 1][1]);
 #pragma unroll
-        for (int ni = 0; ni < NI; ++ni)
+          for (int j = 0; j < 2; ++j)
 #pragma unroll
-          for (int h = 0; h < 2; ++h) {
-            // Adjacent columns share the row scale. Each lane keeps its own FP32 rounding and K order.
-            const float a = da[2 * mi + h];
-            const float2 scale = __fmul2_rn(make_float2(a, a), make_float2(dw[2 * ni], dw[2 * ni + 1]));
-            const float2 d = make_float2(__int2float_rn(c[ni][2 * h]), __int2float_rn(c[ni][2 * h + 1]));
-            float* v = acc[mi][ni] + 2 * h;
-            const float2 r = __ffma2_rn(d, scale, make_float2(v[0], v[1]));
-            v[0] = r.x, v[1] = r.y;
-          }
-      }
+            for (int h = 0; h < 2; ++h) {
+              const int ni = 2 * np + j;
+              // Adjacent columns share the row scale. Each lane keeps its own FP32 rounding and K order.
+              const float a = da[2 * mi + h];
+              const float2 scale = __fmul2_rn(make_float2(a, a), make_float2(dw[2 * ni], dw[2 * ni + 1]));
+              const float2 d = make_float2(__int2float_rn(c[j][2 * h]), __int2float_rn(c[j][2 * h + 1]));
+              float* v = acc[mi][ni] + 2 * h;
+              const float2 r = __ffma2_rn(d, scale, make_float2(v[0], v[1]));
+              v[0] = r.x, v[1] = r.y;
+            }
+        }
     };
-    load(0, 0);
+    constexpr int kStoreU = (MI * NI >= 8) ? 1 : 2;
+    if (warp_active) load(0, 0);
 #pragma unroll
     for (int u = 0; u < 4; ++u) {
-      if (u + 1 < 4) load(u + 1, (u & 1) ^ 1);
-      if (u == 3 && issue_next) store_scales(kt + STAGES - 1);
-      mma_block(u, u & 1);
+      if (warp_active && u + 1 < 4) load(u + 1, (u & 1) ^ 1);
+      if (u == kStoreU && issue_next) store_scales(kt + STAGES - 1);
+      if (warp_active) {
+        float da[2 * MI], dw[2 * NI];
+        lds_floats<2 * MI>(&sm.as[s][u][da_at], da);
+        lds_floats<2 * NI>(&sm.ws[s][u][dw_at], dw);
+        if (u == 3) {
+          // This warp's reads of the stage are done: hand it back before block 3's MMAs (from registers), so the
+          // refill overlaps them.  The stage's generic-proxy reads are ordered before the next TMA's writes.
+          asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+          __syncwarp();
+          if (lane == 0) mb_arrive(&sm.empty[s]);
+        }
+        mma_block(u & 1, da, dw);
+      } else if (u == 3) {
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncwarp();
+        if (lane == 0) mb_arrive(&sm.empty[s]);
+      }
     }
-    // The stage's generic-proxy reads are ordered before the next TMA (async-proxy) writes into it.
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-    __syncwarp();
-    if (lane == 0) mb_arrive(&sm.empty[s]);
     if constexpr (RUNS) {
       if (kt + 1 == run_end && run + 1 < p.runs) {
         // A run before the last ends with this stage: its sums into the totals (y + run 0 + run 1 + ..., or
@@ -444,6 +470,7 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     store_y(!OUT_BF16 && p.accumulate, acc_at);
   }
 }
+
 
 
 // A Hyper-Connection block's up projection fused with its stream mix, for prefill passes (regions/layers.cpp
@@ -484,15 +511,16 @@ __device__ __forceinline__ float ld_stream_f32(const float* ptr, uint64_t pol) {
                : "l"(ptr), "l"(pol));
   return v;
 }
-// Two bf16 stream values (4-byte aligned) and one, with the same streaming hints, converted exactly to float32.
+// Two bf16 stream values (4-byte aligned) and one, with the same streaming hints, converted exactly to float32.  A
+// CTA's 64 bf16 columns of a stream row are 128 bytes: L2::128B fetches exactly that (L2::256B doubled the overfetch).
 __device__ __forceinline__ float2 ld_stream_bf16x2(const bf16* ptr, uint64_t pol) {
   uint32_t u;
-  asm volatile("ld.global.L1::no_allocate.L2::256B.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(u) : "l"(ptr), "l"(pol));
+  asm volatile("ld.global.L1::no_allocate.L2::128B.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(u) : "l"(ptr), "l"(pol));
   return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000u));
 }
 __device__ __forceinline__ float ld_stream_bf16(const bf16* ptr, uint64_t pol) {
   unsigned short u;
-  asm volatile("ld.global.L1::no_allocate.L2::256B.L2::cache_hint.b16 %0, [%1], %2;" : "=h"(u) : "l"(ptr), "l"(pol));
+  asm volatile("ld.global.L1::no_allocate.L2::128B.L2::cache_hint.b16 %0, [%1], %2;" : "=h"(u) : "l"(ptr), "l"(pol));
   return __uint_as_float(uint32_t(u) << 16);
 }
 __device__ __forceinline__ float ld_nc_f32(const float* ptr) {
@@ -506,8 +534,9 @@ __device__ __forceinline__ float ld_nc_f32(const float* ptr) {
 // <= 128 regs/thread) when RUNS is true.  For stream c it multiplies W's rows c H + i0 .. + 63: where i0 + 64 > H the
 // box reads stream c + 1's first rows (or zeros past the matrix), columns that are never stored.  Each stream's
 // cold wide / hc_norm (and inv_rms) are prefetched into registers ahead of its last two K tiles with L1::no_allocate
-// + L2::256B + L2::evict_first streaming hints so DRAM latency overlaps MMA/TMA without thrashing L1/L2 where A, W,
-// norm_w, and x live; norm_w is loaded once per stream and reused across both MMA row halves.  KEEP_A (K = 256: A's
+// + L2::256B (L2::128B for WIDE16's 64 bf16 columns, exactly one row's bytes) + L2::evict_first streaming hints so
+// DRAM latency overlaps MMA/TMA without thrashing L1/L2 where A, W, norm_w, and x live; norm_w is loaded once per
+// stream and reused across both MMA row halves.  KEEP_A (K = 256: A's
 // two K tiles fill the ring's two A stages) loads A and its scales once before the stream loop.  Streams add up in
 // ascending c, each element's sum k_hc_rows's.  WIDE16 (FROM_INV): the streams in bf16 (wide16), each value converted
 // exactly to float32 where it is loaded; everything after is the float32 kernel's.
