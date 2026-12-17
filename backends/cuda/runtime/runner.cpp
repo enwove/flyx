@@ -25,6 +25,7 @@
 #include "backends/cuda/runtime/adaptive_graph.h"
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/ple_io.h"
+#include "backends/cuda/runtime/state_parts.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
 #include "backends/cuda/runtime/vmm_demand.h"
 #include "backends/cuda/runtime/window_ring.h"
@@ -133,36 +134,50 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
     return ptr;
   };
   auto take = [&](size_t bytes) -> float* { return static_cast<float*>(take_raw(bytes)); };
-  for (auto& g : s->gdn) {
-    g.ckp_S[c] = take(size_mul(g.s_stride, sizeof(float)));
-    g.ckp_win[c] = take(size_mul(g.w_stride, sizeof(float)));
-  }
-  for (auto& sc : s->sconv) sc.ckp_win[c] = take(size_mul(sc.w_stride, sizeof(float)));
-  for (auto& ib : s->index_bufs)
-    ib.ckp_tail[c] = take(size_mul(size_mul(size_t(ib.group), size_t(ib.dim + 3)), sizeof(float)));
-  for (size_t i = 0; i < s->kv.size(); ++i) {
-    auto& kb = s->kv[i];
-    const int rows = kb.swa_ring ? kb.ring : kb.qsa_ckp_rows();
-    if (rows <= 0) continue;
-    const KvSpec& ks = s->m->states.kv[i];
-    const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-    const size_t bytes = size_mul(size_mul(size_mul(rows, ks.nkv), ks.hd), elem);
-    kb.ckp_k[c] = take_raw(bytes);
-    kb.ckp_v[c] = take_raw(bytes);
-    if (ks.fp8) {
-      const size_t sbytes = size_mul(size_mul(rows, ks.nkv), sizeof(float));
-      kb.ckp_ks[c] = take(sbytes);
-      kb.ckp_vs[c] = take(sbytes);
+  for_each_state_part(s->m, kCheckpointOrder, [&](StatePart part, size_t i) {
+    switch (part) {
+      case StatePart::gdn: {
+        GdnBuf& g = s->gdn[i];
+        g.ckp_S[c] = take(size_mul(g.s_stride, sizeof(float)));
+        g.ckp_win[c] = take(size_mul(g.w_stride, sizeof(float)));
+        break;
+      }
+      case StatePart::sconv: s->sconv[i].ckp_win[c] = take(size_mul(s->sconv[i].w_stride, sizeof(float))); break;
+      case StatePart::index: {
+        IndexBuf& ib = s->index_bufs[i];
+        ib.ckp_tail[c] = take(size_mul(size_mul(size_t(ib.group), size_t(ib.dim + 3)), sizeof(float)));
+        break;
+      }
+      case StatePart::kv: {
+        KvBuf& kb = s->kv[i];
+        const int rows = kb.swa_ring ? kb.ring : kb.qsa_ckp_rows();
+        if (rows <= 0) break;
+        const KvSpec& ks = s->m->states.kv[i];
+        const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
+        const size_t bytes = size_mul(size_mul(size_mul(rows, ks.nkv), ks.hd), elem);
+        kb.ckp_k[c] = take_raw(bytes);
+        kb.ckp_v[c] = take_raw(bytes);
+        if (ks.fp8) {
+          const size_t sbytes = size_mul(size_mul(rows, ks.nkv), sizeof(float));
+          kb.ckp_ks[c] = take(sbytes);
+          kb.ckp_vs[c] = take(sbytes);
+        }
+        break;
+      }
+      case StatePart::ring:
+        if (const int w = s->m->states.ring_width) {
+          s->ring_ckp[c] = take(size_t(w) * sizeof(float));
+          std::memset(s->ring_ckp[c], 0, size_t(w) * sizeof(float));
+        }
+        break;
+      case StatePart::head:
+        if (const int h = s->m->hidden; h > 0) {
+          s->head_ckp[c] = take(size_t(h) * sizeof(float));
+          std::memset(s->head_ckp[c], 0, size_t(h) * sizeof(float));
+        }
+        break;
     }
-  }
-  if (const int w = s->m->states.ring_width) {
-    s->ring_ckp[c] = take(size_t(w) * sizeof(float));
-    std::memset(s->ring_ckp[c], 0, size_t(w) * sizeof(float));
-  }
-  if (const int h = s->m->hidden; h > 0) {
-    s->head_ckp[c] = take(size_t(h) * sizeof(float));
-    std::memset(s->head_ckp[c], 0, size_t(h) * sizeof(float));
-  }
+  });
   s->ckp_arena[c] = base;
 }
 
@@ -204,53 +219,40 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   auto move_paged = [&](int tid, size_t offset, void* ckpt_host, size_t bytes) {
     paged::paged_move(s->m, tid, offset, ckpt_host, bytes, save, s->st);
   };
-  for (auto& g : s->gdn) {
-    move(g.ckp_S[c], g.S + sl * g.s_stride, g.s_stride * sizeof(float));
-    move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
-  }
+  // The paged bindings the ShortConv and K/V parts read (no gated delta net's state is paged).
   if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
     paged::sync_paged_kv_pointers(s->m, s);
   }
   bool zeroed_synced = false;
-  for (auto& sc : s->sconv) {
+  auto sconv_part = [&](ShortConvBuf& sc) {
     const size_t bytes = size_t(sc.w_stride) * sizeof(float);
-    if (sc.paged && sc.paged_obj_id >= 0 && s->m->paged) {
-      if (save && pos == 0) {
-        // Position 0's window is the zero state whatever the object holds: an unmapped window may have no home yet (a
-        // fresh owner's) or another sequence's committed copy.  The checkpoint's host bytes are written once nothing
-        // queued on the stream still reads them (a restore of this slot).
-        if (!std::exchange(zeroed_synced, true)) CK(cudaStreamSynchronize(s->st));
-        std::memset(sc.ckp_win[c], 0, bytes);
-        continue;
-      }
-      const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * bytes;
-      if (!save && !s->m->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, size_t(sl) * bytes, bytes))
-        paged::paged_fill_host_window(s->m, sc.paged_obj_id, 0, win_bytes);  // the next pass pulls the whole window
-      move_paged(sc.paged_obj_id, size_t(sl) * bytes, sc.ckp_win[c], bytes);
-    } else {
-      move(sc.ckp_win[c], sc.win + sl * sc.w_stride, bytes);
+    if (!sc.paged || sc.paged_obj_id < 0 || !s->m->paged) return move(sc.ckp_win[c], sc.win + sl * sc.w_stride, bytes);
+    if (save && pos == 0) {
+      // Position 0's window is the zero state whatever the object holds: an unmapped window may have no home yet (a
+      // fresh owner's) or another sequence's committed copy.  The checkpoint's host bytes are written once nothing
+      // queued on the stream still reads them (a restore of this slot).
+      if (!std::exchange(zeroed_synced, true)) CK(cudaStreamSynchronize(s->st));
+      std::memset(sc.ckp_win[c], 0, bytes);
+      return;
     }
-  }
-  for (auto& ib : s->index_bufs) {
-    const int tail = pos % ib.group;
-    if (tail <= 0) continue;
-    const int slot0 = ((pos / ib.group) * ib.group) % ib.raw_ring;
-    const size_t w = size_t(ib.dim + 3);
-    move(ib.ckp_tail[c], ib.raw + size_t(slot0) * w, size_t(tail) * w * sizeof(float));
-  }
-  for (size_t i = 0; i < s->kv.size(); ++i) {
-    auto& kb = s->kv[i];
+    const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * bytes;
+    if (!save && !s->m->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, size_t(sl) * bytes, bytes))
+      paged::paged_fill_host_window(s->m, sc.paged_obj_id, 0, win_bytes);  // the next pass pulls the whole window
+    move_paged(sc.paged_obj_id, size_t(sl) * bytes, sc.ckp_win[c], bytes);
+  };
+  auto kv_part = [&](size_t i) {
+    KvBuf& kb = s->kv[i];
+    const KvSpec& ks = s->m->states.kv[i];
     if (kb.swa_ring) {
       const int n_slots = std::min(pos, kb.ring);
-      if (n_slots <= 0) continue;
-      const KvSpec& ks = s->m->states.kv[i];
+      if (n_slots <= 0) return;
       const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
       const size_t bytes = size_t(n_slots) * size_t(ks.nkv) * size_t(ks.hd) * elem;
+      const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
       if (kb.paged_k_id >= 0 && kb.paged_v_id >= 0 && s->m->paged) {
         move_paged(kb.paged_k_id, 0, kb.ckp_k[c], bytes);
         move_paged(kb.paged_v_id, 0, kb.ckp_v[c], bytes);
         if (ks.fp8) {
-          const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
           move_paged(kb.paged_k_id, kb.paged_k_scale_off, kb.ckp_ks[c], sbytes);
           move_paged(kb.paged_v_id, kb.paged_v_scale_off, kb.ckp_vs[c], sbytes);
         }
@@ -258,7 +260,6 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
         move(kb.ckp_k[c], kb.k, bytes);
         move(kb.ckp_v[c], kb.v, bytes);
         if (ks.fp8) {
-          const size_t sbytes = size_t(n_slots) * size_t(ks.nkv) * sizeof(float);
           move(kb.ckp_ks[c], kb.ks, sbytes);
           move(kb.ckp_vs[c], kb.vs, sbytes);
         }
@@ -267,8 +268,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
       const QsaCache& qc = kb.qsa;
       const int win_lo = std::max(qc.sink, pos - qc.exact_window);
       const int win_n = std::max(0, pos - win_lo);
-      if (win_n <= 0) continue;
-      const KvSpec& ks = s->m->states.kv[i];
+      if (win_n <= 0) return;
       // The exact window [win_lo, pos) between the checkpoint's page-locked rows (a position a row from win_lo) and
       // the device ring past the slots (kb.ref()'s cells: sink + slots * group on, `tail` of them), through the mover
       // a QSA home's own copies take; the scales of an FP8 cache beside them.
@@ -287,15 +287,41 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
         throw std::logic_error("a QSA checkpoint without its planes");
       paged::move_home_rows(ckp, cells, win_lo, pos, /*to_host=*/save, s->st);
     }
-  }
-  const size_t w = size_t(s->m->states.ring_width);
-  if (s->ring && pos > 0) {  // snap: saved before hring_put overwrote kHring slots; else the ring holds pos - 1
-    float* dev = (save && snap && s->ring_snap) ? s->ring_snap : s->ring + size_t((pos - 1) % kHring) * w;
-    move(s->ring_ckp[c], dev, sizeof(float) * w);
-  }
-  const bool copy_head = save ? (!snap && s->head_pos == pos && pos > 0) : s->ckp[c].has_head;
-  if (copy_head && s->head_h && s->head_ckp[c])
-    move(s->head_ckp[c], s->head_h, size_t(s->m->hidden) * sizeof(float));
+  };
+  for_each_state_part(s->m, kCheckpointOrder, [&](StatePart part, size_t i) {
+    switch (part) {
+      case StatePart::gdn: {
+        GdnBuf& g = s->gdn[i];
+        move(g.ckp_S[c], g.S + sl * g.s_stride, g.s_stride * sizeof(float));
+        move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
+        break;
+      }
+      case StatePart::sconv: sconv_part(s->sconv[i]); break;
+      case StatePart::index: {
+        IndexBuf& ib = s->index_bufs[i];
+        const int tail = pos % ib.group;
+        if (tail <= 0) break;
+        const int slot0 = ((pos / ib.group) * ib.group) % ib.raw_ring;
+        const size_t w = size_t(ib.dim + 3);
+        move(ib.ckp_tail[c], ib.raw + size_t(slot0) * w, size_t(tail) * w * sizeof(float));
+        break;
+      }
+      case StatePart::kv: kv_part(i); break;
+      case StatePart::ring:
+        if (s->ring && pos > 0) {  // snap: saved before hring_put overwrote kHring slots; else the ring holds pos - 1
+          const size_t w = size_t(s->m->states.ring_width);
+          float* dev = (save && snap && s->ring_snap) ? s->ring_snap : s->ring + size_t((pos - 1) % kHring) * w;
+          move(s->ring_ckp[c], dev, sizeof(float) * w);
+        }
+        break;
+      case StatePart::head: {
+        const bool copy_head = save ? (!snap && s->head_pos == pos && pos > 0) : s->ckp[c].has_head;
+        if (copy_head && s->head_h && s->head_ckp[c])
+          move(s->head_ckp[c], s->head_h, size_t(s->m->hidden) * sizeof(float));
+        break;
+      }
+    }
+  });
 }
 
 }  // namespace
@@ -2985,66 +3011,70 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
   const flyx_bmodel* m = s->m;
   uint64_t h = flyx::backends::kFnv1aOffset;  // FNV-1a over the dimensions, eight bytes each
   auto mix = [&](uint64_t v) { flyx::backends::fnv1a64_mix(&h, v); };
-  for (size_t i = 0; i < m->states.kv.size(); ++i) {
-    const KvSpec& k = m->states.kv[i];
-    mix(uint64_t(k.layers));
-    mix(uint64_t(k.nkv));
-    mix(uint64_t(k.hd));
-    mix(k.fp8);
-    const KvBuf& b = s->kv[i];
-    if (k.window) mix(uint64_t(k.window) << 32 | 79);
-    if (b.ring) mix(uint64_t(b.ring) << 32 | 75);  // a ring of slots: saved as its slots are
-    if (k.sparse) {
-      // Legacy emulated stores shared the untagged exact payload. Tag exact QSA as well so it cannot load them.
-      const int store = b.qsa_host() ? b.qsa.host_store : 0;
-      mix(0x515350ull);
-      mix(uint64_t(store));
-      mix(uint64_t(store ? b.qsa.exact_window : 0));
+  bool caches_closed = false;
+  for_each_state_part(m, kLayoutOrder, [&](StatePart part, size_t i) {
+    if (part != StatePart::kv && !std::exchange(caches_closed, true)) mix(~0ull);  // the caches' end
+    switch (part) {
+      case StatePart::kv: {
+        const KvSpec& k = m->states.kv[i];
+        mix(uint64_t(k.layers));
+        mix(uint64_t(k.nkv));
+        mix(uint64_t(k.hd));
+        mix(k.fp8);
+        const KvBuf& b = s->kv[i];
+        if (k.window) mix(uint64_t(k.window) << 32 | 79);
+        if (b.ring) mix(uint64_t(b.ring) << 32 | 75);  // a ring of slots: saved as its slots are
+        if (k.sparse) {
+          // Legacy emulated stores shared the untagged exact payload. Tag exact QSA as well so it cannot load them.
+          const int store = b.qsa_host() ? b.qsa.host_store : 0;
+          mix(0x515350ull);
+          mix(uint64_t(store));
+          mix(uint64_t(store ? b.qsa.exact_window : 0));
+        }
+        if (s->kv_method == FLYX_KV_STRATA && (b.paged_draft_id >= 0 || b.rebuild_private_draft)) {
+          mix(0x53545232ull);  // derived 2-bit codes, identical for the slot owner and private sessions
+          mix(uint64_t(m->opt.kernels.strata_grid));
+        }
+        if (saved_copy(b)) {  // the strata copy, saved with the cache: its format too
+          mix(uint64_t(b.bits));
+          mix(uint64_t(strata_words(k.hd, b.bits)));
+          mix(uint64_t(b.grid));
+          mix(71);  // strata copy layout version
+        }
+        break;
+      }
+      case StatePart::gdn: {
+        const GdnDims& g = m->states.gdn[i];
+        mix(uint64_t(g.nv));
+        mix(uint64_t(g.dv));
+        mix(uint64_t(g.dk));
+        mix(uint64_t(g.ck));
+        mix(uint64_t(g.C()));
+        break;
+      }
+      case StatePart::sconv: {
+        if (i == 0) mix(0x53434f4e56ull);  // ShortConvs present
+        const ShortConvSpec& sc = m->states.sconv[i];
+        mix(uint64_t(sc.conv));
+        mix(uint64_t(sc.channels));
+        break;
+      }
+      case StatePart::index: {
+        const IndexBuf& ib = s->index_bufs[i];
+        mix((uint64_t(ib.dim) << 32) | (uint64_t(ib.group) << 16) | (uint64_t(ib.prec) << 8) | 0x515342ull);
+        break;
+      }
+      case StatePart::ring: mix(uint64_t(m->states.ring_width)); break;
+      case StatePart::head: break;  // not in the layout: a snapshot's flags say whether it holds one
     }
-    if (s->kv_method == FLYX_KV_STRATA && (b.paged_draft_id >= 0 || b.rebuild_private_draft)) {
-      mix(0x53545232ull);  // derived 2-bit codes, identical for the slot owner and private sessions
-      mix(uint64_t(m->opt.kernels.strata_grid));
-    }
-    if (saved_copy(b)) {  // the strata copy, saved with the cache: its format too
-      mix(uint64_t(b.bits));
-      mix(uint64_t(strata_words(k.hd, b.bits)));
-      mix(uint64_t(b.grid));
-      mix(71);  // strata copy layout version
-    }
-  }
-  mix(~0ull);
-  for (const GdnDims& g : m->states.gdn) {
-    mix(uint64_t(g.nv));
-    mix(uint64_t(g.dv));
-    mix(uint64_t(g.dk));
-    mix(uint64_t(g.ck));
-    mix(uint64_t(g.C()));
-  }
-  if (!m->states.sconv.empty()) {
-    mix(0x53434f4e56ull);
-    for (const ShortConvSpec& sc : m->states.sconv) {
-      mix(uint64_t(sc.conv));
-      mix(uint64_t(sc.channels));
-    }
-  }
-  for (const IndexBuf& ib : s->index_bufs)
-    mix((uint64_t(ib.dim) << 32) | (uint64_t(ib.group) << 16) | (uint64_t(ib.prec) << 8) | 0x515342ull);
-  mix(uint64_t(m->states.ring_width));
+  });
   mix(0x5357ull << 48 | uint64_t(snapshot_exact_rows(s->kv_method != FLYX_KV_STRATA, s->strata_from, pos)));
   return h;
 }
 
 uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
   uint64_t n = sizeof(SnapshotHeader);
-  for (const IndexBuf& ib : s->index_bufs) {
-    const int g_begin = begin / ib.group, g_end = pos / ib.group;
-    const int tail = pos % ib.group;
-    const uint64_t ng = g_end > g_begin ? uint64_t(g_end - g_begin) : 0;
-    n += ng * ib.group_bytes();
-    if (ib.prec == kIndexFp8) n += ng * sizeof(float);
-    n += uint64_t(tail) * uint64_t(ib.dim + 3) * sizeof(float);
-  }
-  for (size_t i = 0; i < s->m->states.kv.size(); ++i) {
+  auto kv_part = [&](size_t i) {
     const KvSpec& k = s->m->states.kv[i];
     const KvBuf& b = s->kv[i];
     const uint64_t per_pos = uint64_t(k.nkv) * k.hd * (k.fp8 ? 1 : sizeof(kv16)) + (k.fp8 ? k.nkv * sizeof(float) : 0);
@@ -3067,11 +3097,28 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
       n += 2 * uint64_t(strata_span(pos) - begin / 16 * 16) * k.nkv * strata_words(k.hd, b.bits) * sizeof(uint32_t);
       n += 2 * uint64_t(pos - begin) * k.nkv * sizeof(__half2);
     }
-  }
-  for (const GdnBuf& g : s->gdn) n += (g.s_stride + g.w_stride) * sizeof(float);
-  for (const ShortConvBuf& sc : s->sconv) n += sc.w_stride * sizeof(float);
-  n += uint64_t(s->m->states.ring_width) * sizeof(float);
-  if (flags & kSnapshotHasHead) n += uint64_t(s->m->hidden) * sizeof(float);
+  };
+  for_each_state_part(s->m, kSnapshotOrder, [&](StatePart part, size_t i) {
+    switch (part) {
+      case StatePart::index: {
+        const IndexBuf& ib = s->index_bufs[i];
+        const int g_begin = begin / ib.group, g_end = pos / ib.group;
+        const int tail = pos % ib.group;
+        const uint64_t ng = g_end > g_begin ? uint64_t(g_end - g_begin) : 0;
+        n += ng * ib.group_bytes();
+        if (ib.prec == kIndexFp8) n += ng * sizeof(float);
+        n += uint64_t(tail) * uint64_t(ib.dim + 3) * sizeof(float);
+        break;
+      }
+      case StatePart::kv: kv_part(i); break;
+      case StatePart::gdn: n += (s->gdn[i].s_stride + s->gdn[i].w_stride) * sizeof(float); break;
+      case StatePart::sconv: n += s->sconv[i].w_stride * sizeof(float); break;
+      case StatePart::ring: n += uint64_t(s->m->states.ring_width) * sizeof(float); break;
+      case StatePart::head:
+        if (flags & kSnapshotHasHead) n += uint64_t(s->m->hidden) * sizeof(float);
+        break;
+    }
+  });
   return n;
 }
 
@@ -3140,7 +3187,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
     });
   };
   const bool unmapped = probe != nullptr;  // the walk's host-memory parts below copy nothing in a probe
-  for (const IndexBuf& ib : s->index_bufs) {
+  auto index_part = [&](const IndexBuf& ib) {
     const int g_begin = begin / ib.group, g_end = pos / ib.group;
     const int tail = pos % ib.group;
     if (g_end > g_begin) {
@@ -3153,9 +3200,9 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
       const int slot0 = (g_end * ib.group) % ib.raw_ring;
       copy(save ? ib.ckp_tail[c] : (ib.raw + size_t(slot0) * w), size_t(tail) * w * sizeof(float));
     }
-  }
+  };
   bool host_synced = false;
-  for (size_t i = 0; i < s->kv.size(); ++i) {
+  auto kv_part = [&](size_t i) {
     const KvSpec& k = s->m->states.kv[i];
     const KvBuf& b = s->kv[i];
     // A ring as its slots are: position p in slot p % ring, the last ring positions there.
@@ -3228,7 +3275,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
             }
           }
         }
-        continue;
+        return;
       }
       auto part = [&](void* base, size_t unit) {
         copy_page(static_cast<uint8_t*>(base) + size_t(first) * unit, size_t(end - first) * unit);
@@ -3239,7 +3286,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
         part(qc.host_ks, k.nkv * sizeof(float));
         part(qc.host_vs, k.nkv * sizeof(float));
       }
-      continue;
+      return;
     }
     if (b.swa_ring && save) {
       const size_t bytes = size_t(end - first) * width * elem;
@@ -3331,27 +3378,41 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
       copy(b.kqs + size_t(begin) * k.nkv, scales);
       copy(b.vqs + size_t(begin) * k.nkv, scales);
     }
-  }
+  };
   const int sl = flyx_round_slot(s->round);
-  for (GdnBuf& g : s->gdn) {
-    copy(save ? g.ckp_S[c] : g.S + sl * g.s_stride, g.s_stride * sizeof(float));
-    copy(save ? g.ckp_win[c] : g.win + sl * g.w_stride, g.w_stride * sizeof(float));
-  }
-  for (ShortConvBuf& sc : s->sconv) {
+  auto sconv_part = [&](ShortConvBuf& sc) {
     const size_t bytes = sc.w_stride * sizeof(float);
     if (!save && sconv_routed(s, sc)) {  // the current round slot of the window's object
       copy(sc.win + sl * sc.w_stride, bytes, {sc.paged_obj_id, size_t(sl) * bytes});
       if (probe) probe->windows.push_back({sc.paged_obj_id, size_t(sl) * bytes, bytes});
-      continue;
+      return;
     }
     copy(save ? sc.ckp_win[c] : sc.win + sl * sc.w_stride, bytes);
-  }
-  const size_t w = size_t(s->m->states.ring_width) * sizeof(float);
-  if (w && pos > 0) copy(save ? s->ring_ckp[c] : s->ring + size_t((pos - 1) % kHring) * (w / sizeof(float)), w);
-  else if (w && save && !unmapped)  // no row before position 0
-    host.take(w, [](uint8_t* h, uint64_t, uint64_t len) { std::memset(h, 0, len); });
-  if ((flags & kSnapshotHasHead) && s->m->hidden > 0)
-    copy(save ? s->head_ckp[c] : s->head_h, size_t(s->m->hidden) * sizeof(float));
+  };
+  for_each_state_part(s->m, kSnapshotOrder, [&](StatePart part, size_t i) {
+    switch (part) {
+      case StatePart::index: index_part(s->index_bufs[i]); break;
+      case StatePart::kv: kv_part(i); break;
+      case StatePart::gdn: {
+        GdnBuf& g = s->gdn[i];
+        copy(save ? g.ckp_S[c] : g.S + sl * g.s_stride, g.s_stride * sizeof(float));
+        copy(save ? g.ckp_win[c] : g.win + sl * g.w_stride, g.w_stride * sizeof(float));
+        break;
+      }
+      case StatePart::sconv: sconv_part(s->sconv[i]); break;
+      case StatePart::ring: {
+        const size_t w = size_t(s->m->states.ring_width) * sizeof(float);
+        if (w && pos > 0) copy(save ? s->ring_ckp[c] : s->ring + size_t((pos - 1) % kHring) * (w / sizeof(float)), w);
+        else if (w && save && !unmapped)  // no row before position 0
+          host.take(w, [](uint8_t* h, uint64_t, uint64_t len) { std::memset(h, 0, len); });
+        break;
+      }
+      case StatePart::head:
+        if ((flags & kSnapshotHasHead) && s->m->hidden > 0)
+          copy(save ? s->head_ckp[c] : s->head_h, size_t(s->m->hidden) * sizeof(float));
+        break;
+    }
+  });
 }
 
 // snapshot_bytes with residency_mu shared already held: snapshot_save takes that one lock for its size call and

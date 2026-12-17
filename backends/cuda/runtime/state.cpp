@@ -5,6 +5,7 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/device_budget.h"
 #include "backends/cuda/runtime/prefill_width.h"
+#include "backends/cuda/runtime/state_parts.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/backend.h"
 #include "backends/cuda/kernels/attention_prefill.h"
@@ -2921,6 +2922,23 @@ int64_t live_manifest_ring(const flyx_bmodel* m, const flyx_seq* s, size_t i, in
                                               k.fp8, k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
   return slots > 0 ? slots : -1;
 }
+
+// The execution visit of each target K/V cache across the mixer blocks (RelAttn, Attn, GDN): ModelTreeBuilder's
+// {OwnerKind::visit, v}, even on hybrid GDN+Attention architectures (Qwen3.5/3.8); -1 for a drafter's cache or one no
+// block reads.
+std::vector<int> target_kv_visits(const flyx_bmodel* m) {
+  std::vector<int> visit(m->states.kv.size(), -1);
+  int visit_ord = 0;
+  auto take = [&](int kv) {
+    if (kv >= 0 && size_t(kv) < visit.size() && !m->states.kv[size_t(kv)].draft) visit[size_t(kv)] = visit_ord++;
+  };
+  for (const Block& blk : m->blocks) {
+    if (const auto* r = std::get_if<RelAttnBlock>(&blk)) take(r->kv);
+    else if (const auto* a = std::get_if<AttnBlock>(&blk)) take(a->kv);
+    else if (std::holds_alternative<GdnBlock>(blk)) ++visit_ord;
+  }
+  return visit;
+}
 }  // namespace
 
 // The bytes of a checkpoint's slot in host memory (ensure_checkpoint_slot lays it out): per gated delta net its
@@ -2930,37 +2948,9 @@ int64_t live_manifest_ring(const flyx_bmodel* m, const flyx_seq* s, size_t i, in
 size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   size_t n = 0;
   auto add = [&](size_t bytes, size_t copies = 1) { n = size_add(n, size_mul(copies, checkpoint_align(bytes))); };
-  for (const GdnDims& gd : m->states.gdn) {
-    const size_t values = size_mul(gd.nv, gd.dv);
-    add(size_mul(size_mul(values, gd.dk), sizeof(float)));
-    const size_t channels = size_add(size_mul(2, size_mul(gd.nk, gd.dk)), values);
-    add(size_mul(size_mul(gd.ck - 1, channels), sizeof(float)));
-  }
-  for (const ShortConvSpec& sc : m->states.sconv)
-    add(size_mul(size_mul(sc.conv - 1, sc.channels), sizeof(float)));
-  for (const IndexSpec& ix : m->states.index) {
-    const int g = std::max(1, ix.group);
-    add(size_mul(size_mul(size_t(g), size_t(ix.dim + 3)), sizeof(float)));
-  }
-  // Map each target KV cache index to its execution visit index across all mixer blocks (RelAttn, Attn, GDN),
-  // matching ModelTreeBuilder's {OwnerKind::visit, v} even on hybrid GDN+Attention architectures (Qwen3.5/3.8).
-  std::vector<int> ckpt_kv_visit(m->states.kv.size(), -1);
-  {
-    int visit_ord = 0;
-    for (const Block& blk : m->blocks) {
-      if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
-        if (r->kv >= 0 && size_t(r->kv) < ckpt_kv_visit.size() && !m->states.kv[size_t(r->kv)].draft)
-          ckpt_kv_visit[size_t(r->kv)] = visit_ord++;
-      } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-        if (a->kv >= 0 && size_t(a->kv) < ckpt_kv_visit.size() && !m->states.kv[size_t(a->kv)].draft)
-          ckpt_kv_visit[size_t(a->kv)] = visit_ord++;
-      } else if (std::holds_alternative<GdnBlock>(blk)) {
-        ++visit_ord;
-      }
-    }
-  }
+  const std::vector<int> ckpt_kv_visit = target_kv_visits(m);
   int target_ord = 0;
-  for (size_t i = 0; i < m->states.kv.size(); ++i) {
+  auto kv_part = [&](size_t i) {
     // A LIVE-bound window cache's ring is the manifest's slot count (alloc_state takes it, linear at or past the
     // cap), so its checkpoint slot is sized by the same count; any other ring is swa_ring_slots' (live_manifest_ring).
     int ring = swa_ring_slots(m, s, i);
@@ -2990,30 +2980,45 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
         if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
       }
     }
-  }
-  if (m->states.ring_width) add(size_mul(m->states.ring_width, sizeof(float)));
-  if (m->hidden > 0) add(size_mul(size_t(m->hidden), sizeof(float)));
+  };
+  for_each_state_part(m, kCheckpointOrder, [&](StatePart part, size_t i) {
+    switch (part) {
+      case StatePart::gdn: {
+        const GdnDims& gd = m->states.gdn[i];
+        const size_t values = size_mul(gd.nv, gd.dv);
+        add(size_mul(size_mul(values, gd.dk), sizeof(float)));
+        const size_t channels = size_add(size_mul(2, size_mul(gd.nk, gd.dk)), values);
+        add(size_mul(size_mul(gd.ck - 1, channels), sizeof(float)));
+        break;
+      }
+      case StatePart::sconv: {
+        const ShortConvSpec& sc = m->states.sconv[i];
+        add(size_mul(size_mul(sc.conv - 1, sc.channels), sizeof(float)));
+        break;
+      }
+      case StatePart::index: {
+        const IndexSpec& ix = m->states.index[i];
+        add(size_mul(size_mul(size_t(std::max(1, ix.group)), size_t(ix.dim + 3)), sizeof(float)));
+        break;
+      }
+      case StatePart::kv: kv_part(i); break;
+      case StatePart::ring:
+        if (m->states.ring_width) add(size_mul(m->states.ring_width, sizeof(float)));
+        break;
+      case StatePart::head:
+        if (m->hidden > 0) add(size_mul(size_t(m->hidden), sizeof(float)));
+        break;
+    }
+  });
   return n;
 }
 
 // The state the table declares, for positions [0, s->cap).
 void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   std::vector<int> target_ord_of(m->states.kv.size(), -1);
-  std::vector<int> kv_visit(m->states.kv.size(), -1);
+  const std::vector<int> kv_visit = target_kv_visits(m);
   std::vector<int> cache_dev_pos(m->states.kv.size(), s->device_positions);
   {
-    int visit_ord = 0;
-    for (const Block& blk : m->blocks) {
-      if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
-        if (r->kv >= 0 && size_t(r->kv) < kv_visit.size() && !m->states.kv[size_t(r->kv)].draft)
-          kv_visit[size_t(r->kv)] = visit_ord++;
-      } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-        if (a->kv >= 0 && size_t(a->kv) < kv_visit.size() && !m->states.kv[size_t(a->kv)].draft)
-          kv_visit[size_t(a->kv)] = visit_ord++;
-      } else if (std::holds_alternative<GdnBlock>(blk)) {
-        ++visit_ord;
-      }
-    }
     int ord = 0;
     for (size_t i = 0; i < m->states.kv.size(); ++i) {
       // checkpoint_slot_bytes reads a cache's device part by the same rule (QSA hosting).
