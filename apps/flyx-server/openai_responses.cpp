@@ -15,7 +15,6 @@
 // response it continued (a chain, not a copy of the conversation per
 // response), the oldest dropped past a byte budget.
 #include <algorithm>
-#include <charconv>
 #include <functional>
 #include <optional>
 #include <unordered_map>
@@ -60,10 +59,6 @@ bool superseded_as_cancelled(JobEvent* ev) {
   ev->result = {};
   ev->result.usage.finish_reason = FLYX_FINISH_CANCEL;
   return true;
-}
-
-std::string str(const ojson& j, const char* key) {
-  return j.contains(key) && j[key].is_string() ? j[key].get<std::string>() : "";
 }
 
 // Output items as the reply arrives, in the order the model wrote them, and
@@ -254,14 +249,14 @@ ojson stored_input(ojson input) {
   // A list cursor names one item. Reserve every supplied id before minting any for missing or repeated ids.
   std::unordered_map<std::string, size_t> owner;
   for (size_t i = 0; i < input.size(); ++i) {
-    const auto id = str(input[i], "id");
+    const auto id = json_str(input[i], "id");
     if (!id.empty()) owner.try_emplace(id, i);
   }
   for (size_t i = 0; i < input.size(); ++i) {
     auto& item = input[i];
     if (!item.contains("type")) item["type"] = "message";  // a role and content are enough on input
-    const auto type = str(item, "type");
-    auto id = str(item, "id");
+    const auto type = json_str(item, "type");
+    auto id = json_str(item, "id");
     if (id.empty() || owner.at(id) != i) {
       const char* prefix = type == "function_call_output" ? "fco_" : type == "function_call" ? "fc_"
                            : type == "reasoning" ? "rs_" : "msg_";
@@ -433,12 +428,6 @@ void handle_responses(Server* s, ResponseStore* store, const httplib::Request& r
     };
     std::string delta_frame;
     delta_frame.reserve(256);
-    auto append_int = [](std::string* dst, int v) {
-      char buf[16];
-      const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
-      if (ec == std::errc{}) dst->append(buf, size_t(ptr - buf));
-      else dst->append(std::to_string(v));
-    };
     auto write_delta = [&](std::string_view type, std::string_view item_id, int output_index, bool has_content_index,
                            std::string_view delta, bool with_logprobs) {
       delta_frame.assign("event: ");

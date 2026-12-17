@@ -2,7 +2,6 @@
 #include "apps/common/model_source.h"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <deque>
@@ -36,6 +35,18 @@ namespace fs = std::filesystem;
 using os::from_path;
 using os::to_path;
 
+bool check_allowed(const PathAllowFn& allow_path, const std::string& p, std::string* err) {
+  if (!allow_path || allow_path(p)) return true;
+  if (err) *err = p + ": path is not allowed by remote path policy";
+  return false;
+}
+
+bool check_all_allowed(const PathAllowFn& allow_path, const std::vector<std::string>& paths, std::string* err) {
+  for (const std::string& p : paths)
+    if (!check_allowed(allow_path, p, err)) return false;
+  return true;
+}
+
 bool exists_on_disk(const std::string& path) {
   std::error_code ec;
   return fs::exists(to_path(path), ec);
@@ -47,24 +58,12 @@ enum class LocalPathResult { kNotFound, kFound, kDenied };
 // Enforces allow_path BEFORE any filesystem probe on both raw and tilde-expanded candidates.
 LocalPathResult local_path_if_exists(const std::string& spec, const PathAllowFn& allow_path, std::string* resolved,
                                      std::string* err) {
-  if (allow_path && !allow_path(spec)) {
-    if (err) *err = spec + ": path is not allowed by remote path policy";
-    return LocalPathResult::kDenied;
-  }
-  if (exists_on_disk(spec)) {
-    *resolved = spec;
-    return LocalPathResult::kFound;
-  }
+  if (!check_allowed(allow_path, spec, err)) return LocalPathResult::kDenied;
+  if (exists_on_disk(spec)) return *resolved = spec, LocalPathResult::kFound;
   const std::string expanded = expand_user_path(spec);
   if (expanded != spec) {
-    if (allow_path && !allow_path(expanded)) {
-      if (err) *err = expanded + ": path is not allowed by remote path policy";
-      return LocalPathResult::kDenied;
-    }
-    if (exists_on_disk(expanded)) {
-      *resolved = expanded;
-      return LocalPathResult::kFound;
-    }
+    if (!check_allowed(allow_path, expanded, err)) return LocalPathResult::kDenied;
+    if (exists_on_disk(expanded)) return *resolved = expanded, LocalPathResult::kFound;
   }
   return LocalPathResult::kNotFound;
 }
@@ -74,6 +73,24 @@ std::optional<std::string> strip_single_quotes(const std::string& spec) {
   if (spec.size() >= 2 && spec.front() == '\'' && spec.back() == '\'')
     return spec.substr(1, spec.size() - 2);
   return std::nullopt;
+}
+
+enum class SpecKind { kLocal, kHub, kDenied, kInvalid };
+
+template <class ParseFn>
+SpecKind resolve_spec(const std::string& spec, const PathAllowFn& allow_path, ParseFn parse_hub, std::string* local,
+                      hub::Name* name, std::string* active, std::string* err) {
+  const LocalPathResult r1 = local_path_if_exists(spec, allow_path, local, err);
+  if (r1 == LocalPathResult::kDenied) return SpecKind::kDenied;
+  if (r1 == LocalPathResult::kFound) return SpecKind::kLocal;
+  if (parse_hub(spec, name)) return *active = spec, SpecKind::kHub;
+  if (const auto unquoted = strip_single_quotes(spec); unquoted && !unquoted->empty()) {
+    const LocalPathResult r2 = local_path_if_exists(*unquoted, allow_path, local, err);
+    if (r2 == LocalPathResult::kDenied) return SpecKind::kDenied;
+    if (r2 == LocalPathResult::kFound) return SpecKind::kLocal;
+    if (parse_hub(*unquoted, name)) return *active = *unquoted, SpecKind::kHub;
+  }
+  return SpecKind::kInvalid;
 }
 
 // The bytes of a file, or of a drafter's directory (its own files, not those below it).
@@ -792,8 +809,7 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
   at_commit.revision = r.commit;
   std::vector<std::string> paths;
   if (!hub::fetch(at_commit, {*manifest}, &paths, {}, stop, err, allow_path)) return false;
-  if (allow_path && !allow_path(paths[0]))
-    return *err = paths[0] + ": path is not allowed by remote path policy", false;
+  if (!check_allowed(allow_path, paths[0], err)) return false;
   std::ifstream in(to_path(paths[0]), std::ios::binary);
   const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   std::vector<std::string> names;  // empty from the cache: its tiers are the ones fetched, not the repository's
@@ -825,21 +841,12 @@ bool choose_tier(const hub::Repo& r, const TierChoice& choice, const std::atomic
 bool one(const std::string& spec, const hub::ProgressFn& progress, const std::atomic<bool>* stop, std::string* path,
          hub::Repo* repo, std::string* err, const PathAllowFn& allow_path = {}, const TierChoice* tier = nullptr,
          std::string* note = nullptr, std::string* drafter = nullptr) {
-  std::string local;
-  const LocalPathResult r1 = local_path_if_exists(spec, allow_path, &local, err);
-  if (r1 == LocalPathResult::kDenied) return false;
-  if (r1 == LocalPathResult::kFound) return *path = local, true;
+  std::string local, active;
   hub::Name name;
-  bool parsed = hub::parse_name(spec, &name);
-  if (!parsed) {
-    if (const auto unquoted = strip_single_quotes(spec); unquoted && !unquoted->empty()) {
-      const LocalPathResult r2 = local_path_if_exists(*unquoted, allow_path, &local, err);
-      if (r2 == LocalPathResult::kDenied) return false;
-      if (r2 == LocalPathResult::kFound) return *path = local, true;
-      parsed = hub::parse_name(*unquoted, &name);
-    }
-  }
-  if (!parsed)
+  const SpecKind kind = resolve_spec(spec, allow_path, hub::parse_name, &local, &name, &active, err);
+  if (kind == SpecKind::kDenied) return false;
+  if (kind == SpecKind::kLocal) return *path = local, true;
+  if (kind != SpecKind::kHub)
     return *err = spec + ": no such file, and not a Hugging Face name (org/name, org/name:QUANT)", false;
   std::vector<hub::RepoFile> files;
   std::vector<std::string> paths;
@@ -850,11 +857,7 @@ bool one(const std::string& spec, const hub::ProgressFn& progress, const std::at
     return false;
   // A drafter's config and safetensors: its directory; else the (first) model file.
   const std::string resolved = files[0].path == "config.json" ? hub::snapshot_dir(*repo) : paths[0];
-  if (allow_path) {
-    if (!allow_path(resolved)) return *err = resolved + ": path is not allowed by remote path policy", false;
-    for (const std::string& p : paths)
-      if (!allow_path(p)) return *err = p + ": path is not allowed by remote path policy", false;
-  }
+  if (!check_allowed(allow_path, resolved, err) || !check_all_allowed(allow_path, paths, err)) return false;
   *path = resolved;
   return true;
 }
@@ -1004,7 +1007,7 @@ void suggest_drafters(const hub::Repo& repo, const std::vector<std::string>& dra
   // A Hub model's load talks to the Hub anyway; a path's reads the cache's copy alone.
   const bool hub_model = !repo.id.empty();
   for (const KnownDrafter& known : known_drafters(hub_model ? repo.id : origin.repo, bases, hub_model, allow_path)) {
-    const auto named = [&](const std::string& d) { return d.rfind(known.repo, 0) == 0; };
+    const auto named = [&](const std::string& d) { return d.starts_with(known.repo); };
     if (std::any_of(drafters.begin(), drafters.end(), named)) continue;
     out->notes.push_back("a " + known.kind + " drafter verified for " +
                          (known.exact ? std::string("this model")
@@ -1120,13 +1123,12 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
                  const TierChoice& tier) {
   *out = {};
   for (const std::string& f : shards) {  // a path as given where it is one, else with its "~" expanded
-    if (allow_path && !allow_path(f)) return *err = f + ": path is not allowed by remote path policy", false;
+    if (!check_allowed(allow_path, f, err)) return false;
     std::string resolved = f;
     if (!exists_on_disk(f)) {
       const std::string expanded = expand_user_path(f);
       if (expanded != f) {
-        if (allow_path && !allow_path(expanded))
-          return *err = expanded + ": path is not allowed by remote path policy", false;
+        if (!check_allowed(allow_path, expanded, err)) return false;
         resolved = expanded;
       }
     }
@@ -1188,19 +1190,14 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
   // A companion no name serves (hub::fetch refuses it) is passed over for the next of its kind, as GET /v1/hub/files
   // lists none, rather than failing the load.
   if (!local) std::erase_if(ggufs, [&](const HubGguf& item) { return aliased(repo, item); });
-  auto check_paths = [&](const std::vector<std::string>& paths) -> bool {
-    if (!allow_path) return true;
-    for (const std::string& p : paths)
-      if (!allow_path(p)) return *err = p + ": path is not allowed by remote path policy", false;
-    return true;
-  };
   if (need_mmproj) {
     const std::string own_arch = classify_gguf(out->model, "", 0, fs::file_time_type::min(), allow_path).arch;
     const auto* mm = reads_vision(own_arch.empty() ? repo.info.gguf_architecture : own_arch)
                          ? preferred_companion(ggufs, "mmproj") : nullptr;
     if (mm) {
       std::vector<std::string> paths;
-      if (!hub::fetch(repo, mm->choice.parts, &paths, progress, stop, err, allow_path) || !check_paths(paths))
+      if (!hub::fetch(repo, mm->choice.parts, &paths, progress, stop, err, allow_path) ||
+          !check_all_allowed(allow_path, paths, err))
         return false;
       out->mmproj = paths[0];
       out->mmproj_source = repo.id + "/" + mm->choice.file.path;
@@ -1212,7 +1209,8 @@ bool fetch_model(const std::string& model, const std::vector<std::string>& draft
   const auto* mtp = need_mtp ? preferred_companion(ggufs, "mtp") : nullptr;
   if (mtp) {
     std::vector<std::string> paths;
-    if (!hub::fetch(repo, mtp->choice.parts, &paths, progress, stop, err, allow_path) || !check_paths(paths))
+    if (!hub::fetch(repo, mtp->choice.parts, &paths, progress, stop, err, allow_path) ||
+        !check_all_allowed(allow_path, paths, err))
       return false;
     out->drafters.push_back(paths[0]);
     out->drafter_sources.push_back({"mtp", repo.id + "/" + mtp->choice.file.path, mtp->choice.total_size});
@@ -1252,30 +1250,16 @@ bool fetch_lora(const std::string& spec, const hub::ProgressFn& progress, const 
       }
       resolved = file.has_parent_path() ? from_path(dir) : std::string(".");
     }
-    if (allow_path && !allow_path(resolved))
-      return *err = resolved + ": path is not allowed by remote path policy", false;
+    if (!check_allowed(allow_path, resolved, err)) return false;
     *path = resolved;
     return true;
   };
-  std::string local;
-  const LocalPathResult r1 = local_path_if_exists(spec, allow_path, &local, err);
-  if (r1 == LocalPathResult::kDenied) return false;
-  if (r1 == LocalPathResult::kFound) return take_local(local);
+  std::string local, active;
   hub::Name name;
-  std::string active = spec;
-  bool parsed = hub::parse_adapter_name(spec, &name);
-  if (!parsed) {
-    if (const auto unquoted = strip_single_quotes(spec); unquoted && !unquoted->empty()) {
-      const LocalPathResult r2 = local_path_if_exists(*unquoted, allow_path, &local, err);
-      if (r2 == LocalPathResult::kDenied) return false;
-      if (r2 == LocalPathResult::kFound) return take_local(local);
-      if (hub::parse_adapter_name(*unquoted, &name)) {
-        parsed = true;
-        active = *unquoted;
-      }
-    }
-  }
-  if (!parsed)
+  const SpecKind kind = resolve_spec(spec, allow_path, hub::parse_adapter_name, &local, &name, &active, err);
+  if (kind == SpecKind::kDenied) return false;
+  if (kind == SpecKind::kLocal) return take_local(local);
+  if (kind != SpecKind::kHub)
     return *err = spec + ": no such directory, and not a Hugging Face name (org/name, org/name:FOLDER)", false;
   hub::Repo repo;
   if (!hub::describe(name.repo, name.revision, &repo, err, nullptr, allow_path)) return false;
@@ -1323,11 +1307,7 @@ bool fetch_lora_in(const hub::Repo& repo, const std::string& spec, const std::st
   std::vector<std::string> paths;
   if (!hub::fetch(repo, files, &paths, progress, stop, err, allow_path)) return false;
   const std::string dir = from_path(to_path(paths[0]).parent_path());
-  if (allow_path) {
-    if (!allow_path(dir)) return *err = dir + ": path is not allowed by remote path policy", false;
-    for (const std::string& p : paths)
-      if (!allow_path(p)) return *err = p + ": path is not allowed by remote path policy", false;
-  }
+  if (!check_allowed(allow_path, dir, err) || !check_all_allowed(allow_path, paths, err)) return false;
   *path = dir;
   return true;
 }

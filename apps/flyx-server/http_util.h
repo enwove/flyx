@@ -2,6 +2,7 @@
 // Shared HTTP, JSON, SSE, auth, security, query-parameter, and job-admission helpers for flyx-server routes.
 #pragma once
 
+#include <charconv>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,6 +33,17 @@ long long unix_now();
 std::string dump_json(const ojson& body);
 // Appends `s` as a compact JSON string literal (including quotes), byte-identical to dump_json(ojson(s)).
 void append_json_string(std::string* out, std::string_view s);
+inline void append_int(std::string* dst, int v) {
+  char buf[16];
+  const auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+  if (ec == std::errc{}) dst->append(buf, size_t(ptr - buf));
+  else dst->append(std::to_string(v));
+}
+inline std::string json_str(const ojson& j, const char* key) {
+  if (!j.is_object()) return {};
+  const auto it = j.find(key);
+  return (it != j.end() && it->is_string()) ? it->get<std::string>() : std::string();
+}
 void send_json(httplib::Response& res, int status, const ojson& body);
 void send_openai_error(httplib::Response& res, int status, const std::string& msg,
                        const char* type = "invalid_request_error", const ojson& param = nullptr,

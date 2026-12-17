@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "apps/flyx-server/server.h"
 
-#include <cctype>
 #include <set>
 #ifdef _WIN32
 #include <iphlpapi.h>

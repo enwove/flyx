@@ -427,6 +427,22 @@ HubError error_for_status(int status) {
   return HubError::kUnreachable;
 }
 
+std::vector<std::string> config_architectures(const nlohmann::json& j) {
+  std::vector<std::string> out;
+  if (const auto cfg = j.find("config"); cfg != j.end() && cfg->is_object()) {
+    if (const auto arch = cfg->find("architectures"); arch != cfg->end() && arch->is_array()) {
+      for (const auto& a : *arch)
+        if (a.is_string()) out.push_back(a.get<std::string>());
+    }
+  }
+  return out;
+}
+
+std::string write_aliased_error(const std::string& repo, const fs::path& repo_root, const std::string& commit) {
+  return repo + ": cannot keep beside the cache which of its paths are one name on a case-insensitive file system (" +
+         from_path(repo_root / "flyx-aliased" / to_path(commit)) + ")";
+}
+
 }  // namespace
 
 bool detail::has_room(const std::string& repo, const std::vector<BlobFile>& files, uint64_t available,
@@ -540,11 +556,7 @@ bool describe(const std::string& repo, const std::string& revision, Repo* out, s
               r.files.push_back(std::move(f));
             }
           }
-          if (const auto cfg = j.find("config"); cfg != j.end() && cfg->is_object()) {
-            if (const auto arch = cfg->find("architectures"); arch != cfg->end() && arch->is_array())
-              for (const auto& a : *arch)
-                if (a.is_string()) r.architectures.push_back(a.get<std::string>());
-          }
+          r.architectures = config_architectures(j);
           if (const auto card = j.find("cardData"); card != j.end() && card->is_object()) {
             r.info.license = str_field(*card, "license");
             if (const auto bm = card->find("base_model"); bm != card->end()) {
@@ -568,8 +580,7 @@ bool describe(const std::string& repo, const std::string& revision, Repo* out, s
         // offline with what this leaves: where it cannot be kept, the repository is refused, not left to be misread.
         std::error_code ec;
         if (!detail::write_aliased(r, allow_path) && fs::is_directory(to_path(snapshot_dir(r)), ec)) {
-          *err = repo + ": cannot keep beside the cache which of its paths are one name on a case-insensitive file "
-                        "system (" + from_path(detail::repo_dir(repo) / "flyx-aliased" / to_path(r.commit)) + ")";
+          *err = write_aliased_error(repo, detail::repo_dir(repo), r.commit);
           return set_outcome(outcome, HubError::kNone);  // the cache's, not the Hub's
         }
         *out = std::move(r);
@@ -684,14 +695,7 @@ bool search(const std::string& query, const std::string& sort, int limit, std::v
     if (!found_of(m, &f)) continue;
     if (const auto gg = m.find("gguf"); gg != m.end() && gg->is_object()) f.architecture = str_field(*gg, "architecture");
     if (f.architecture == "dflash") f.is_drafter = true;
-    if (const auto cfg = m.find("config"); cfg != m.end() && cfg->is_object()) {
-      if (const auto archs = cfg->find("architectures"); archs != cfg->end() && archs->is_array()) {
-        std::vector<std::string> names;
-        for (const auto& a : *archs)
-          if (a.is_string()) names.push_back(a.get<std::string>());
-        if (!drafter_kind_of(names).empty()) f.is_drafter = true;
-      }
-    }
+    if (!drafter_kind_of(config_architectures(m)).empty()) f.is_drafter = true;
     out->push_back(std::move(f));
   }
   return true;
@@ -742,18 +746,25 @@ bool readable(const Repo& r, const RepoFile& f, const fs::path& local, const Pat
   *entry = placed(r, local, f, blob);
   return true;
 }
+// Shared setup for read_text and safetensors_header: resolve local path + Hub GET, check optional max byte cap,
+// allow_path, and whether the cached entry is already placed (without fetching).
+bool prepare_file_read(const Repo& r, const RepoFile& f, const PathAllowFn& allow_path, fs::path* local, os::HttpGet* g,
+                       bool* entry, std::string* err, uint64_t max_bytes = UINT64_MAX) {
+  if (!file_of(r, f, local, g, err)) return false;
+  if (f.size > max_bytes)
+    return *err = f.path + ": " + std::to_string(f.size) + " bytes, more than " + std::to_string(max_bytes), false;
+  if (allow_path && !allow_path(from_path(*local)))
+    return *err = from_path(*local) + ": path is not allowed by remote path policy", false;
+  return readable(r, f, *local, allow_path, entry, err);
+}
 }  // namespace
 
 bool read_text(const Repo& r, const RepoFile& f, uint64_t max, std::string* text, std::string* err,
                const PathAllowFn& allow_path) {
   fs::path local;
   os::HttpGet g;
-  if (!file_of(r, f, &local, &g, err)) return false;
-  if (f.size > max) return *err = f.path + ": " + std::to_string(f.size) + " bytes, more than " + std::to_string(max), false;
-  if (allow_path && !allow_path(from_path(local)))
-    return *err = from_path(local) + ": path is not allowed by remote path policy", false;
   bool entry = false;
-  if (!readable(r, f, local, allow_path, &entry, err)) return false;
+  if (!prepare_file_read(r, f, allow_path, &local, &g, &entry, err, max)) return false;
   if (entry) {
     std::ifstream in(local, std::ios::binary);
     text->assign(size_t(f.size), '\0');
@@ -787,11 +798,8 @@ bool safetensors_header(const Repo& r, const RepoFile& f, std::string* header, s
                         const PathAllowFn& allow_path) {
   fs::path local;
   os::HttpGet file;
-  if (!file_of(r, f, &local, &file, err)) return false;
-  if (allow_path && !allow_path(from_path(local)))
-    return *err = from_path(local) + ": path is not allowed by remote path policy", false;
   bool entry = false;
-  if (!readable(r, f, local, allow_path, &entry, err)) return false;
+  if (!prepare_file_read(r, f, allow_path, &local, &file, &entry, err)) return false;
   constexpr uint64_t kMax = modelfile::kSafetensorsHeaderMaxBytes;  // what a load of the file reads
   if (entry) {
     std::ifstream in(local, std::ios::binary);
@@ -907,10 +915,7 @@ bool fetch(const Repo& r, const std::vector<RepoFile>& files, std::vector<std::s
   // The Hub's names that are one on a case-insensitive file system, kept before a file of this revision is placed:
   // offline, where the cache shows one of them, they are refused too.
   if (!r.from_cache && !detail::write_aliased(r, allow_path))
-    return paths->clear(),
-           *err = r.id + ": cannot keep beside the cache which of its paths are one name on a case-insensitive file "
-                         "system (" + from_path(repo_root / "flyx-aliased" / r.commit) + ")",
-           false;
+    return paths->clear(), *err = write_aliased_error(r.id, repo_root, r.commit), false;
   bool checked_space = false;
   for (const auto& [f, blob] : missing) {
     os::FileLock lock(from_path(blob) + ".flyx-lock");

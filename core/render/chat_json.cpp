@@ -1,7 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/render/chat_json.h"
 
-#include <cctype>
 #include <memory>
 #include <set>
 #include <string_view>
@@ -42,6 +41,15 @@ bool parse_arguments(const ojson& a, ojson* out, std::string* err) {
   return true;
 }
 
+bool read_image_detail(const ojson& holder, const char* label, ImageInput* img, std::string* err) {
+  std::string detail;
+  if (const auto d = holder.find("detail"); d != holder.end() && !d->is_null()) {
+    if (!d->is_string()) return *err = std::string(label) + ".detail must be a string", false;
+    detail = d->get<std::string>();
+  }
+  return interfaces::normalize_image_detail(detail, &img->detail, err);
+}
+
 bool parse_image_part(const ojson& part, std::string_view type, std::shared_ptr<const ImageInput>* out,
                       std::string* err) {
   ImageInput img;
@@ -49,30 +57,21 @@ bool parse_image_part(const ojson& part, std::string_view type, std::shared_ptr<
     const auto it = part.find("image_url");
     if (it == part.end()) return *err = "image_url part missing 'image_url' field", false;
     std::string_view url;
-    std::string detail;
     if (it->is_string()) {
       url = it->get_ref<const std::string&>();
     } else if (it->is_object()) {
       url = str_view_or(*it, "url");
-      if (it->contains("detail") && !(*it)["detail"].is_null()) {
-        if (!(*it)["detail"].is_string()) return *err = "image_url.detail must be a string", false;
-        detail = (*it)["detail"].get<std::string>();
-      }
     } else {
       return *err = "image_url must be a string or an object with 'url'", false;
     }
     if (!vision::parse_image_data_uri(url, &img, err)) return false;
-    if (!interfaces::normalize_image_detail(detail, &img.detail, err)) return false;
+    if (it->is_object() && !read_image_detail(*it, "image_url", &img, err)) return false;
+    if (!it->is_object() && !interfaces::normalize_image_detail("", &img.detail, err)) return false;
   } else if (type == "input_image") {
     const std::string_view url = str_view_or(part, "image_url");
     if (url.empty()) return *err = "input_image part missing 'image_url' data URI", false;
     if (!vision::parse_image_data_uri(url, &img, err)) return false;
-    std::string detail;
-    if (part.contains("detail") && !part["detail"].is_null()) {
-      if (!part["detail"].is_string()) return *err = "input_image.detail must be a string", false;
-      detail = part["detail"].get<std::string>();
-    }
-    if (!interfaces::normalize_image_detail(detail, &img.detail, err)) return false;
+    if (!read_image_detail(part, "input_image", &img, err)) return false;
   } else if (type == "image") {
     const auto src = part.find("source");
     if (src != part.end() && src->is_object()) {
@@ -141,10 +140,16 @@ bool parse_one_content_part(const ojson& part, std::string* text_out, std::vecto
                             bool* has_image, bool allow_images, std::string* err,
                             const document::Options* docs = nullptr);
 
-// A document's parts after the text before them: on a line of their own.
-void own_line(const std::string& before, std::vector<ContentPart>* doc) {
-  if (!before.empty() && before.back() != '\n' && !doc->empty() && doc->front().kind == ContentPart::kText)
-    doc->front().text.insert(0, "\n");
+// A document's parts after the text before them: on a line of their own, appended to text + parts.
+void append_doc_parts(std::vector<ContentPart>& doc, std::string* text, std::vector<ContentPart>* parts,
+                      bool* has_image) {
+  if (!text->empty() && text->back() != '\n' && !doc.empty() && doc.front().kind == ContentPart::kText)
+    doc.front().text.insert(0, "\n");
+  for (auto& p : doc) {
+    if (p.kind == ContentPart::kImage) *has_image = true;
+    else *text += p.text;
+    if (parts) parts->push_back(std::move(p));
+  }
 }
 
 // A document block of any API (Anthropic `document`, OpenAI `file`, Responses `input_file`) as its content parts.
@@ -259,12 +264,7 @@ bool parse_one_content_part(const ojson& part, std::string* text_out, std::vecto
     }
     std::vector<ContentPart> doc;
     if (!parse_document_part(part, type, *docs, &doc, err)) return false;
-    own_line(*text_out, &doc);
-    for (auto& p : doc) {
-      if (p.kind == ContentPart::kImage) *has_image = true;
-      else *text_out += p.text;
-      if (parts) parts->push_back(std::move(p));
-    }
+    append_doc_parts(doc, text_out, parts, has_image);
   } else if (type == "video" || type == "input_audio") {
     *err = "content of type '" + std::string(type) + "' is not supported";
     return false;
@@ -390,26 +390,33 @@ bool tools_from_openai(const ojson& tools, std::vector<ojson>* out, std::string*
   return true;
 }
 
+namespace {
+std::string_view tool_function_name(const ojson& t) {
+  const auto fn = t.is_object() ? t.find("function") : t.end();
+  return str_view_or((fn != t.end() && fn->is_object()) ? *fn : t, "name");
+}
+}  // namespace
+
 bool has_tool(const std::vector<ojson>& tools, const std::string& name) {
-  for (const auto& t : tools) {
-    const auto fn = t.is_object() ? t.find("function") : t.end();
-    const ojson& f = (fn != t.end() && fn->is_object()) ? *fn : t;
-    const std::string_view n = str_view_or(f, "name");
-    if (n.data() && n == name) return true;
-  }
+  for (const auto& t : tools)
+    if (const std::string_view n = tool_function_name(t); n.data() && n == name) return true;
   return false;
 }
 
 bool has_function(const std::vector<ojson>& tools) {
-  for (const auto& t : tools) {
-    const auto fn = t.is_object() ? t.find("function") : t.end();
-    const ojson& f = (fn != t.end() && fn->is_object()) ? *fn : t;
-    if (str_view_or(f, "name").data()) return true;
-  }
+  for (const auto& t : tools)
+    if (tool_function_name(t).data()) return true;
   return false;
 }
 
 namespace {
+
+bool require_function_tool(const ReplyRules& r, const std::vector<ojson>& tools, std::string* err) {
+  if ((r.tools != ReplyRules::kRequired && r.tools != ReplyRules::kForced) || has_function(tools)) return true;
+  return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
+                              : "tool_choice requires a tool call, but none of the tools is a function",
+         false;
+}
 
 // A reply that must call a tool (tool_choice "required", Anthropic's "any", or a named tool) and a JSON answer: a reply
 // is one or the other, so asking for both is the request's fault (SGLang's rule), whatever the format could hold.
@@ -450,10 +457,7 @@ bool chat_rules(const ojson& req, const std::vector<ojson>& tools, ReplyRules* o
   }
   if (out->tools == ReplyRules::kForced && !has_tool(tools, out->forced))
     return *err = "tool_choice names the function '" + out->forced + "', which is not among the tools", false;
-  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && !has_function(tools))
-    return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
-                                : "tool_choice requires a tool call, but none of the tools is a function",
-           false;
+  if (!require_function_tool(*out, tools, err)) return false;
   // response_format: a JSON answer (when the reply is not a tool call).
   const std::string named = format;
   if (const auto rf_it = req.find("response_format"); rf_it != req.end() && !rf_it->is_null()) {
@@ -675,10 +679,7 @@ bool rules_from_anthropic(const ojson& req, const std::vector<ojson>& tools, Rep
   } else {
     return *err = "tool_choice type must be auto, any, tool or none", false;
   }
-  if ((out->tools == ReplyRules::kRequired || out->tools == ReplyRules::kForced) && !has_function(tools))
-    return *err = tools.empty() ? "tool_choice requires a tool call, but no tools are given"
-                                : "tool_choice requires a tool call, but none of the tools is a function",
-           false;
+  if (!require_function_tool(*out, tools, err)) return false;
   return call_or_json(*out, "any", "output_config.format", err);
 }
 
@@ -705,10 +706,11 @@ struct AnthropicCache {
     return points && points->size() < kLimit && block.contains("cache_control") &&
            block["cache_control"].is_object() && str_view_or(block["cache_control"], "type") == "ephemeral";
   }
+  static ChatCachePoint point_of(size_t count, const ChatMessage& m) {
+    return {count, m.content.size(), m.reasoning ? m.reasoning->size() : 0, m.tool_calls.size(), 0, m.parts.size()};
+  }
   void mark_end(const ojson& block, size_t count, const ChatMessage& m) const {
-    if (marked(block))
-      points->push_back(
-          {count, m.content.size(), m.reasoning ? m.reasoning->size() : 0, m.tool_calls.size(), 0, m.parts.size()});
+    if (marked(block)) points->push_back(point_of(count, m));
   }
 };
 
@@ -785,6 +787,10 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
     size_t prior = 0, text_bytes = 0, part_count = 0;
   };
   std::vector<UserMark> marked_blocks;
+  auto record_mark = [&](const ojson& b) {
+    if (cache.marked(b) && marked_blocks.size() < AnthropicCache::kLimit)
+      marked_blocks.push_back({out->size(), text.size(), user_parts.size()});
+  };
   for (const auto& b : content) {
     const std::string_view type = str_view_or(b, "type");
     if (type == "tool_result") {
@@ -804,26 +810,18 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
       const std::string_view s = str_view_or(b, "text");
       text += s;
       user_parts.push_back(ContentPart::make_text(std::string(s)));
-      if (cache.marked(b) && marked_blocks.size() < AnthropicCache::kLimit)
-        marked_blocks.push_back({out->size(), text.size(), user_parts.size()});
+      record_mark(b);
     } else if (type == "image") {
       std::shared_ptr<const ImageInput> img;
       if (!parse_image_part(b, type, &img, err)) return false;
       has_user_image = true;
       user_parts.push_back(ContentPart::make_image(std::move(img)));
-      if (cache.marked(b) && marked_blocks.size() < AnthropicCache::kLimit)
-        marked_blocks.push_back({out->size(), text.size(), user_parts.size()});
+      record_mark(b);
     } else if (type == "document") {
       std::vector<ContentPart> doc;
       if (!parse_document_part(b, type, docs, &doc, err)) return false;
-      own_line(text, &doc);
-      for (auto& p : doc) {
-        if (p.kind == ContentPart::kImage) has_user_image = true;
-        else text += p.text;
-        user_parts.push_back(std::move(p));
-      }
-      if (cache.marked(b) && marked_blocks.size() < AnthropicCache::kLimit)
-        marked_blocks.push_back({out->size(), text.size(), user_parts.size()});
+      append_doc_parts(doc, &text, &user_parts, &has_user_image);
+      record_mark(b);
     } else {
       return *err = "user content block of type '" + std::string(type) +
                     "' is not supported (text, image, document and tool results only)",
@@ -841,9 +839,7 @@ bool parse_anthropic_user(const ojson& m, const ojson& content, const AnthropicC
       } else if (mk.prior > 0) {
         // A later tool result renders before this text. Only the messages ahead of that tool belong
         // to the stable prefix; the full rendered input remains exactly as for an unmarked request.
-        const auto& last = (*out)[mk.prior - 1];
-        cache.points->push_back({mk.prior, last.content.size(), last.reasoning ? last.reasoning->size() : 0,
-                                 last.tool_calls.size(), 0, last.parts.size()});
+        cache.points->push_back(AnthropicCache::point_of(mk.prior, (*out)[mk.prior - 1]));
       }
     }
   }

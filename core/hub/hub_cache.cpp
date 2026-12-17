@@ -3,7 +3,6 @@
 #include "core/hub/hub_internal.h"
 
 #include <algorithm>
-#include <cctype>
 #include <deque>
 #include <fstream>
 #include <map>
@@ -26,6 +25,15 @@ using os::to_path;
 
 namespace {
 
+constexpr bool is_ascii_space(char c) noexcept {
+  return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+}
+fs::path repo_dir_under(const std::string& root, const std::string& repo) {
+  const size_t slash = repo.find('/');
+  return to_path(root) / to_path("models--" + repo.substr(0, slash) + "--" + repo.substr(slash + 1));
+}
+bool is_blob_id(const std::string& id) { return (id.size() == 40 || id.size() == 64) && detail::hex_id(id); }
+
 ResolvedSetting resolve_hf_home() {
   const std::string home = os::getenv_str(env::kHfHome);
   if (!home.empty()) return {home, env::kHfHome};
@@ -40,7 +48,7 @@ std::string token() {
     std::ifstream f(to_path(detail::hf_home() + "/token"));
     std::getline(f, t);
   }
-  while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) t.pop_back();
+  while (!t.empty() && is_ascii_space(t.back())) t.pop_back();
   return t;
 }
 
@@ -105,6 +113,7 @@ CacheFs resolve_cache_fs(const CacheFs* fs_ops) {
   ops.root_override = fs_ops->root_override;
   return ops;
 }
+std::string cache_root(const CacheFs& ops) { return ops.root_override.empty() ? cache_dir() : ops.root_override; }
 
 // The files of a snapshot on disk (file links followed, directory symlinks/junctions never descended into), sizes only.
 // Every child is authorized via allow_path BEFORE any target-following stat, size lookup, or directory descent.
@@ -221,16 +230,13 @@ std::string hf_home() { return resolve_hf_home().value; }
 std::vector<std::string> auth_headers(const ResolvedSetting& ep) {
   // Send the host's Hugging Face token only over HTTPS and only to the official Hub origin or an operator-configured
   // HF_ENDPOINT environment mirror—never over cleartext HTTP or to an arbitrary runtime-configured mirror.
-  if (ep.value.rfind("https://", 0) != 0) return {};
+  if (!ep.value.starts_with("https://")) return {};
   if (ep.value != kDefaultEndpoint && ep.source != env::kHfEndpoint) return {};
   const std::string t = token();
   return t.empty() ? std::vector<std::string>{} : std::vector<std::string>{"Authorization: Bearer " + t};
 }
 
-fs::path repo_dir(const std::string& repo) {
-  const size_t slash = repo.find('/');
-  return to_path(cache_dir()) / to_path("models--" + repo.substr(0, slash) + "--" + repo.substr(slash + 1));
-}
+fs::path repo_dir(const std::string& repo) { return repo_dir_under(cache_dir(), repo); }
 
 std::string read_text(const fs::path& p) {
   std::ifstream f(p, std::ios::binary | std::ios::ate);
@@ -238,7 +244,7 @@ std::string read_text(const fs::path& p) {
   if (size < 0 || uint64_t(size) > interfaces::kMaxConfigBytes) return {};
   std::string s(size_t(size), '\0');
   if (!f.seekg(0).read(s.data(), size)) return {};
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.pop_back();
+  while (!s.empty() && is_ascii_space(s.back())) s.pop_back();
   return s;
 }
 
@@ -266,10 +272,9 @@ bool from_cache(const std::string& repo, const std::string& revision, Repo* out,
                 const CacheFs* fs_ops, std::string* why) {
   if (!valid_repo(repo) || !valid_word(revision)) return false;
   const CacheFs ops = resolve_cache_fs(fs_ops);
-  const std::string root_str = ops.root_override.empty() ? cache_dir() : ops.root_override;
+  const std::string root_str = cache_root(ops);
   if (root_str.empty() || (allow_path && !allow_path(root_str))) return false;
-  const size_t slash = repo.find('/');
-  const fs::path dir = to_path(root_str) / to_path("models--" + repo.substr(0, slash) + "--" + repo.substr(slash + 1));
+  const fs::path dir = repo_dir_under(root_str, repo);
   if (allow_path && !allow_path(from_path(dir))) return false;
   if (!is_real_dir(dir, ops)) return false;
   const fs::path snaps = dir / "snapshots";
@@ -406,8 +411,8 @@ std::string& endpoint_override() {
 
 bool normalize_endpoint(const std::string& raw, std::string* normalized, std::string* err) {
   size_t a = 0, b = raw.size();
-  while (a < b && std::isspace(static_cast<unsigned char>(raw[a]))) ++a;
-  while (b > a && std::isspace(static_cast<unsigned char>(raw[b - 1]))) --b;
+  while (a < b && is_ascii_space(raw[a])) ++a;
+  while (b > a && is_ascii_space(raw[b - 1])) --b;
   std::string s = raw.substr(a, b - a);
   if (s.empty()) {
     if (normalized) normalized->clear();
@@ -435,8 +440,8 @@ bool normalize_endpoint(const std::string& raw, std::string* normalized, std::st
       const size_t slash = s.find('/');
       if (slash == std::string::npos || colon < slash) {
         const std::string port = s.substr(colon + 1, slash == std::string::npos ? std::string::npos : slash - colon - 1);
-        const bool numeric = !port.empty() && std::all_of(port.begin(), port.end(),
-                                                          [](unsigned char c) { return std::isdigit(c) != 0; });
+        const bool numeric =
+            !port.empty() && std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; });
         if (!numeric) {
           if (err) *err = "endpoint: URL must use http:// or https://";
           return false;
@@ -491,7 +496,7 @@ bool in_cache(const std::string& repo, const std::string& revision, Repo* out, c
 
 std::vector<Cached> cached(const PathAllowFn& allow_path, const CacheFs* fs_ops) {
   const CacheFs ops = resolve_cache_fs(fs_ops);
-  const std::string root_str = ops.root_override.empty() ? cache_dir() : ops.root_override;
+  const std::string root_str = cache_root(ops);
   if (root_str.empty() || (allow_path && !allow_path(root_str))) return {};
   std::vector<Cached> out;
   std::error_code ec;
@@ -563,15 +568,14 @@ bool remove_cached(const std::string& repo, const std::string& commit, const std
   if (!detail::valid_repo(repo) || !detail::is_commit(commit))
     return *err = "not a cached snapshot: " + repo + "@" + commit, false;
   const CacheFs ops = resolve_cache_fs(fs_ops);
-  const std::string root_str = ops.root_override.empty() ? cache_dir() : ops.root_override;
+  const std::string root_str = cache_root(ops);
   if (root_str.empty()) return *err = "cache directory is not configured", false;
   auto check_allow = [&](const fs::path& p) -> bool {
     if (!allow_path || allow_path(from_path(p))) return true;
     *err = from_path(p) + ": path is not allowed by remote path policy";
     return false;
   };
-  const size_t slash = repo.find('/');
-  const fs::path dir = to_path(root_str) / to_path("models--" + repo.substr(0, slash) + "--" + repo.substr(slash + 1));
+  const fs::path dir = repo_dir_under(root_str, repo);
   const fs::path snaps = dir / "snapshots", snap = snaps / commit, blobs = dir / "blobs";
   if (!check_allow(to_path(root_str)) || !check_allow(dir) || !check_allow(snaps) || !check_allow(snap) ||
       !check_allow(blobs))
@@ -675,7 +679,7 @@ bool remove_cached(const std::string& repo, const std::string& commit, const std
       std::error_code st_ec;
       if (ec || bec || blob == blobs_canon || blob.parent_path() != blobs_canon || !inside(blob, blobs) ||
           (allow_path && !allow_path(from_path(blob))) || !fs::is_regular_file(fs::symlink_status(blob, st_ec)) ||
-          st_ec || (id.size() != 40 && id.size() != 64) || !detail::hex_id(id))
+          st_ec || !is_blob_id(id))
         blob.clear();  // only delete an existing allowed hashed regular blob directly inside blobs/
     } else if (blobs_dir && !fs::is_symlink(st)) {
       const bool hard = fs::hard_link_count(entry, ec) > 1;
@@ -683,8 +687,7 @@ bool remove_cached(const std::string& repo, const std::string& commit, const std
         if (allow_path && !allow_path(from_path(b->path()))) continue;
         std::error_code e2;
         const std::string id = from_path(b->path().filename());
-        if ((id.size() != 40 && id.size() != 64) || !detail::hex_id(id) ||
-            !fs::is_regular_file(b->symlink_status(e2)) || b->file_size(e2) != size)
+        if (!is_blob_id(id) || !fs::is_regular_file(b->symlink_status(e2)) || b->file_size(e2) != size)
           continue;
         const bool same = ops.equivalent(entry, b->path(), e2);
         if (!e2 && (hard ? same : !same && detail::same_contents(entry, b->path(), size))) blob = b->path();
