@@ -80,4 +80,16 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const ui
                                  float* x, int M, int streams, int H, int K, int runs, cudaStream_t st,
                                  int8_t* q8_out = nullptr, float* q8_scale_out = nullptr);
 
+// Wave 12B: the same fused HC mix on per-row INT8 rows for K = 256 (gemm_q8_tma.cu).  A_q8 / W_q8 (Q8_0 codes and
+// scales) are repacked in one pass into per-row INT8 tmp_a [M][256] / tmp_w [streams H][256] with one float scale a row
+// (tmp_as [M], tmp_ws [streams H]); the 64 x 64 TMA kernel then accumulates exact int32 dots (eight k = 32 MMAs a
+// stream) and converts float(sum) * a_scale * w_scale once per stream before the bf16-stream mix.  K must be 256; all
+// four tmp buffers 16-byte aligned and sized as above.  q8_out non-null stages x's rows in 8 bits as
+// gemm_q8_0_tma_hc_mix_wide16 (x may then be null); false (nothing launched): the shapes or pointers do not fit it.
+bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, const uint8_t* W_q8,
+                                   const uint16_t* w_scale, const bf16* wide16, const float* norm_w,
+                                   float norm_offset, const float* inv_rms, float* x, int M, int streams, int H,
+                                   int K, int8_t* tmp_a, float* tmp_as, int8_t* tmp_w, float* tmp_ws,
+                                   cudaStream_t st, int8_t* q8_out = nullptr, float* q8_scale_out = nullptr);
+
 }  // namespace flyx::cuda

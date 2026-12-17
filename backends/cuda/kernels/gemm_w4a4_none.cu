@@ -38,6 +38,11 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, co
                                  const float*, float, const float*, float*, int, int, int, int, int, cudaStream_t) {
   return false;
 }
+bool gemm_i8_row_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, const uint16_t*, const bf16*,
+                                   const float*, float, const float*, float*, int, int, int, int, int8_t*, float*,
+                                   int8_t*, float*, cudaStream_t, int8_t*, float*) {
+  return false;
+}
 size_t moe_a4_bytes(int, int) { return 0; }
 void moe_quant_a4(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_quant_a4_bf16(const bf16*, int, int, int, uint8_t*, const Launch&) { std::abort(); }

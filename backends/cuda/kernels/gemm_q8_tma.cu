@@ -34,6 +34,11 @@
 // ahead of the MMA loop with L1::no_allocate + L2::256B (L2::128B for WIDE16's 64 bf16 columns) + L2::evict_first
 // streaming hints.  Its one-run bf16-stream instances may also stage x's rows in 8 bits for the next block's GEMM
 // (STAGE_Q8: k_stage_q8's bits, no second read of x), still <= 64 regs/thread with 0 spills.
+// k_gemm_i8_row_tma_hc_mix (Wave 12B, gemm_i8_row_tma_hc_mix_wide16): the K = 256 per-row INT8 variant of the same
+// 64 x 64 hc_mix tile.  A one-pass warp-per-row converter (k_q8_row_i8_repack) turns each Q8_0 row into 256 int8 codes
+// and one float scale; the kernel accumulates exact int32 sums over the eight k = 32 MMAs and scales each stream's
+// gains once in the epilogue, keeping the same bf16-stream prefetch, mix term, STAGE_Q8 staging and dead-x skip
+// (16 warps, 512 threads, 2 CTAs/SM = 32 warps/SM, <= 64 regs/thread, 0 spills, 33 KiB SMEM).
 #include <cuda.h>
 
 #include <atomic>
@@ -122,6 +127,13 @@ __device__ __forceinline__ void mma_s8_zero(int (&c)[4], const uint32_t (&a)[4],
       "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
       : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(0));
+}
+// D += A B on mma.m16n8k32: signed 8-bit inputs, exact int32 sums.
+__device__ __forceinline__ void mma_s8_acc(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
 
@@ -991,6 +1003,397 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
   }
 }
 
+// ---- Wave 12B: per-row INT8 K = 256 HC mix (gemm_i8_row_tma_hc_mix_wide16) ----
+// A Q8_0 row (8 blocks of 32 values, one block scale each) is repacked in one pass to a single per-row scale d = m / 127
+// (m the row's largest dequantized magnitude) and int8 codes round(code * block_scale / d).  The 64 x 64 tile then
+// accumulates exact int32 dot products with eight k = 32 MMAs per stream and multiplies float(sum) * d_a * d_w once in
+// the epilogue, before the same bf16-stream mix term, STAGE_Q8 staging and dead-x skip as k_gemm_q8_0_tma_hc_mix.
+template <bool F16_SCALE>
+__global__ void __launch_bounds__(256) k_q8_row_i8_repack(const void* __restrict__ codes,
+                                                          const void* __restrict__ scales, int rows,
+                                                          int8_t* __restrict__ out_codes,
+                                                          float* __restrict__ out_scale) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int row = int(blockIdx.x) * 8 + warp;
+  if (row >= rows) return;
+  const int blk = lane >> 2;  // each lane's 8 bytes lie in one block of 32 values
+  const uint2 c = *reinterpret_cast<const uint2*>(static_cast<const int8_t*>(codes) + size_t(row) * 256 + lane * 8);
+  float s;
+  if constexpr (F16_SCALE)
+    s = __half2float(__ushort_as_half(static_cast<const uint16_t*>(scales)[size_t(row) * 8 + blk]));
+  else
+    s = static_cast<const float*>(scales)[size_t(row) * 8 + blk];
+  int v[8];
+  v[0] = int(int8_t(uint8_t(c.x))), v[1] = int(int8_t(uint8_t(c.x >> 8)));
+  v[2] = int(int8_t(uint8_t(c.x >> 16))), v[3] = int(int8_t(uint8_t(c.x >> 24)));
+  v[4] = int(int8_t(uint8_t(c.y))), v[5] = int(int8_t(uint8_t(c.y >> 8)));
+  v[6] = int(int8_t(uint8_t(c.y >> 16))), v[7] = int(int8_t(uint8_t(c.y >> 24)));
+  int amax = 0;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int a = v[i] < 0 ? -v[i] : v[i];
+    amax = max(amax, a);
+  }
+  float m = fabsf(s) * float(amax);
+#pragma unroll
+  for (int off = 16; off; off >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+  const bool live = (m > 0.f) && (m <= 3.402823466e38f) && isfinite(s);
+  const float d0 = live ? q8_scale_of(m) : 0.f;
+  const bool ok = live && d0 > 0.f && isfinite(d0);
+  const float d = ok ? d0 : 0.f;
+  const float ratio = ok ? s / d : 0.f;
+  uint32_t lo = 0, hi = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const int q = max(-127, min(127, __float2int_rn(float(v[i]) * ratio)));
+    lo |= uint32_t(uint8_t(int8_t(q))) << (8 * i);
+  }
+#pragma unroll
+  for (int i = 4; i < 8; ++i) {
+    const int q = max(-127, min(127, __float2int_rn(float(v[i]) * ratio)));
+    hi |= uint32_t(uint8_t(int8_t(q))) << (8 * (i - 4));
+  }
+  *reinterpret_cast<uint2*>(out_codes + size_t(row) * 256 + lane * 8) = make_uint2(lo, hi);
+  if (lane == 0) out_scale[row] = d;
+}
+
+struct HcI8MixParams {
+  TmaMap a, w;             // per-row INT8 codes [M][256] and [streams H][256], boxes of 64 rows x 128 bytes
+  const float* a_scale;    // [M]
+  const float* w_scale;    // [streams H]
+  const bf16* wide16;      // [M][streams][H] in bf16
+  const float* norm_w;     // [streams][H]
+  const float* inv_rms;    // [M][streams]
+  float* x;                // [M][H] (may be null with STAGE_Q8: the next block reads only q8_out)
+  int8_t* q8_out;          // STAGE_Q8: k_stage_q8's bits [M][H], disjoint from tmp_a / tmp_as (the launcher)
+  float* q8_scale_out;     // [M][H / 32]
+  float norm_offset;
+  int M, streams, H;
+};
+
+struct I8MixSmem {
+  uint8_t a[2][64 * kBK];  // A's two K tiles, kept across all streams
+  uint8_t w[2][64 * kBK];  // W's ping-pong K tiles per stream
+  unsigned long long full[2], empty[2];
+};
+constexpr size_t kI8MixSmemBytes = sizeof(I8MixSmem) + 1024;
+
+// A CTA computes a 64 x 64 tile of x: 16 warps (WM = 4, WN = 4, NI = 2, 2 CTAs/SM = 32 warps/SM, <= 64 regs/thread,
+// 0 spills).  K is always 256 (two 128-byte TMA stages, four k = 32 blocks a stage); A's stages stay resident while W's
+// stages ping-pong from stream to stream, with no scale cp.async and no I2F/FMA inside the K loop.  The wide16 / inv_rms
+// prefetch, streaming hints, mix term, STAGE_Q8 staging and dead-x skip are those of k_gemm_q8_0_tma_hc_mix.
+template <bool STAGE_Q8>
+__global__ void __launch_bounds__(512, 2) k_gemm_i8_row_tma_hc_mix(const __grid_constant__ HcI8MixParams p) {
+  constexpr int BT = 64, BN = 64, WM = 4, WN = 4, STAGES = 2, NI = 2;
+  constexpr int kWarps = WM * WN;
+  static_assert(BT == 16 * WM && BN == 8 * NI * WN && (NI % 2) == 0);
+  using Smem = I8MixSmem;
+  extern __shared__ unsigned char raw[];
+  // Keep shared-space address provenance on sm so fragment reads stay 32-bit shared loads.
+  const unsigned raw_off = (1024u - (saddr(raw) & 1023u)) & 1023u;
+  Smem& sm = *reinterpret_cast<Smem*>(raw + raw_off);
+
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int i0 = blockIdx.x * BN, t0 = blockIdx.y * BT;
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      mb_init(&sm.full[s], 1);
+      mb_init(&sm.empty[s], kWarps);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  pdl_trigger();
+  pdl_wait();
+
+  auto issue_stage = [&](int s, int c, int kt, bool with_a, bool wait_empty, unsigned empty_phase) {
+    if (tid == 0) {
+      if (wait_empty) mb_wait(&sm.empty[s], empty_phase);
+      mb_expect_tx(&sm.full[s], with_a ? unsigned(BT + BN) * kBK : unsigned(BN) * kBK);
+      if (with_a) tma_2d(sm.a[s], &p.a, kt * kBK, t0, &sm.full[s]);
+      tma_2d(sm.w[s], &p.w, kt * kBK, c * p.H + i0, &sm.full[s]);
+    }
+  };
+  issue_stage(0, 0, 0, true, false, 0);
+  issue_stage(1, 0, 1, true, false, 0);
+
+  const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
+  int cacc[NI][4];
+  float sum[NI][4];
+#pragma unroll
+  for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+      cacc[ni][e] = 0;
+      sum[ni][e] = 0.f;
+    }
+
+  const int a_row = wm * 16 + (lane & 15), ha = lane >> 4, x7 = lane & 7;
+  const int b_row0 = wn * (8 * NI) + (lane & 7) + ((lane >> 4) << 3), hb = (lane >> 3) & 1;
+  // A's row scales are constant across streams; plain loads after pdl_wait (tmp_as is the repack kernel's output).
+  float da[2];
+  {
+    const int r = t0 + wm * 16 + g;
+    da[0] = r < p.M ? p.a_scale[r] : 0.f;
+    da[1] = r + 8 < p.M ? p.a_scale[r + 8] : 0.f;
+  }
+
+  auto mma_stage = [&](int s) {
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+      uint32_t af[4], bf[NI][2];
+      const int a_col = ((2 * u + ha) ^ x7) << 4;
+      const int b_col = ((2 * u + hb) ^ x7) << 4;
+      ldmatrix_x4(af, sm.a[s] + a_row * kBK + a_col);
+#pragma unroll
+      for (int np = 0; np < NI / 2; ++np) {
+        uint32_t b4[4];
+        ldmatrix_x4(b4, sm.w[s] + (b_row0 + np * 16) * kBK + b_col);
+        bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1], bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
+      }
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) mma_s8_acc(cacc[ni], af, bf[ni][0], bf[ni][1]);
+    }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncwarp();
+    if (lane == 0) mb_arrive(&sm.empty[s]);
+  };
+
+  auto prefetch_stream = [&](int c, uint32_t (&wp)[2][NI], float (&inv)[2], float (&dw)[NI][2]) {
+    const uint64_t pol = l2_evict_first_policy();
+    const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+    const bool fast16 = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(p.wide16) & 3) == 0);
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = r0 + 8 * h;
+      if (!fast16 && r >= p.M) {
+        inv[h] = 0.f;
+        continue;
+      }
+      const size_t st_idx = size_t(r) * p.streams + c;
+      inv[h] = ld_nc_f32(p.inv_rms + st_idx);
+      const bf16* row_ptr = p.wide16 + st_idx * p.H;
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const int col = col0 + ni * 8;
+        if (fast16) {
+          wp[h][ni] = ld_stream_b32(row_ptr + col, pol);
+          continue;
+        }
+        if (col >= p.H) continue;
+        const bf16* ptr = row_ptr + col;
+        const bool pair = col + 1 < p.H;
+        if (pair && (reinterpret_cast<uintptr_t>(ptr) & 3) == 0) {
+          wp[h][ni] = ld_stream_b32(ptr, pol);
+        } else {
+          const uint32_t lo = ld_stream_b16(ptr, pol);
+          const uint32_t hi = pair ? ld_stream_b16(ptr + 1, pol) : 0u;
+          wp[h][ni] = lo | (hi << 16);
+        }
+      }
+    }
+    const bool fast_w = (i0 + BN <= p.H) && ((p.H & 1) == 0);
+    if (fast_w) {
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const float2 v = *reinterpret_cast<const float2*>(p.w_scale + size_t(c) * p.H + col0 + ni * 8);
+        dw[ni][0] = v.x, dw[ni][1] = v.y;
+      }
+    } else {
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const int col = col0 + ni * 8;
+        if (col >= p.H) {
+          dw[ni][0] = 0.f, dw[ni][1] = 0.f;
+          continue;
+        }
+        const float* ptr = p.w_scale + size_t(c) * p.H + col;
+        dw[ni][0] = ptr[0];
+        dw[ni][1] = col + 1 < p.H ? ptr[1] : 0.f;
+      }
+    }
+  };
+
+  auto epilogue_stream = [&](int c, const uint32_t (&wp)[2][NI], const float (&inv)[2],
+                             const float (&dw)[NI][2]) {
+    const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+    const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                      ((reinterpret_cast<uintptr_t>(p.norm_w) & 7) == 0);
+    auto unpack = [](uint32_t v, float& x, float& y) {
+      x = __uint_as_float(v << 16);
+      y = __uint_as_float(v & 0xffff0000u);
+    };
+    if (fast) {
+      const float* nw_row = p.norm_w + size_t(c) * p.H + col0;
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const float2 gv = __ldg(reinterpret_cast<const float2*>(nw_row + ni * 8));
+        const float s0 = p.norm_offset + gv.x, s1 = p.norm_offset + gv.y;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          float wx, wy;
+          unpack(wp[h][ni], wx, wy);
+          const float n0 = __fmul_rn(wx * inv[h], s0);
+          const float n1 = __fmul_rn(wy * inv[h], s1);
+          const float g0 = float(cacc[ni][2 * h]) * da[h] * dw[ni][0];
+          const float g1 = float(cacc[ni][2 * h + 1]) * da[h] * dw[ni][1];
+          sum[ni][2 * h] += hc_mix_term_fast(n0, g0);
+          sum[ni][2 * h + 1] += hc_mix_term_fast(n1, g1);
+        }
+      }
+    } else {
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const int col = col0 + ni * 8;
+        if (col >= p.H) continue;
+        const bool pair = col + 1 < p.H;
+        const float* ptr = p.norm_w + size_t(c) * p.H + col;
+        float s0, s1 = 0.f;
+        if (pair && (reinterpret_cast<uintptr_t>(ptr) & 7) == 0) {
+          const float2 gv = __ldg(reinterpret_cast<const float2*>(ptr));
+          s0 = p.norm_offset + gv.x;
+          s1 = p.norm_offset + gv.y;
+        } else {
+          s0 = p.norm_offset + __ldg(ptr);
+          if (pair) s1 = p.norm_offset + __ldg(ptr + 1);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          if (r0 + 8 * h >= p.M) continue;
+          float wx, wy;
+          unpack(wp[h][ni], wx, wy);
+          const float n0 = __fmul_rn(wx * inv[h], s0);
+          const float g0 = float(cacc[ni][2 * h]) * da[h] * dw[ni][0];
+          sum[ni][2 * h] += hc_mix_term_fast(n0, g0);
+          if (pair) {
+            const float n1 = __fmul_rn(wy * inv[h], s1);
+            const float g1 = float(cacc[ni][2 * h + 1]) * da[h] * dw[ni][1];
+            sum[ni][2 * h + 1] += hc_mix_term_fast(n1, g1);
+          }
+        }
+      }
+    }
+  };
+
+  for (int c = 0; c < p.streams; ++c) {
+    uint32_t wp[2][NI];
+    float inv[2], dw[NI][2];
+    prefetch_stream(c, wp, inv, dw);
+#pragma unroll 1
+    for (int kt = 0; kt < 2; ++kt) {
+      const bool do_issue = (kt == 0) ? (c > 0) : (c + 1 < p.streams);
+      if (do_issue) issue_stage(kt ^ 1, c + kt, kt ^ 1, false, true, unsigned(c - 1 + kt) & 1u);
+      mb_wait(&sm.full[kt], unsigned(c) & 1u);
+      mma_stage(kt);
+    }
+    epilogue_stream(c, wp, inv, dw);
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) cacc[ni][e] = 0;
+  }
+
+  int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+  asm volatile("" : "+r"(r0), "+r"(col0));
+  // x's values, kept in sum (STAGE_Q8 stages them below; x may be null when the next block reads only q8_out).
+#pragma unroll
+  for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) sum[ni][e] = sum[ni][e] / p.streams;
+  if (!STAGE_Q8 || p.x) {
+    const bool fast_out = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(p.x) & 7) == 0);
+    if (fast_out) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        float* row_dst = p.x + size_t(r0 + 8 * h) * p.H + col0;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni)
+          *reinterpret_cast<float2*>(row_dst + ni * 8) = make_float2(sum[ni][2 * h], sum[ni][2 * h + 1]);
+      }
+    } else {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + 8 * h;
+        if (r >= p.M) continue;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          const int col = col0 + ni * 8;
+          if (col >= p.H) continue;
+          float* dst = p.x + size_t(r) * p.H + col;
+          const float v0 = sum[ni][2 * h], v1 = sum[ni][2 * h + 1];
+          if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+            *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+          } else {
+            dst[0] = v0;
+            if (col + 1 < p.H) dst[1] = v1;
+          }
+        }
+      }
+    }
+  }
+  if constexpr (STAGE_Q8) {
+    // Same staging as k_gemm_q8_0_tma_hc_mix: a group of 32 columns is two warps' 16, maxima shared through 1 KiB of
+    // sm.w[0] (free once every warp's MMAs are done), bytes staged in sm.a[0] and drained as coalesced uint4 stores.
+    static_assert(WN == 4 && NI == 2, "a group of 32 columns: two warps' 16");
+    static_assert(sizeof(sm.a[0]) >= BT * BN);
+    __syncthreads();
+    float(*row_max)[4] = reinterpret_cast<float(*)[4]>(sm.w[0]);  // [BT][WN]
+    float m[2];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      m[h] = fmaxf(fmaxf(fabsf(sum[0][2 * h]), fabsf(sum[0][2 * h + 1])),
+                   fmaxf(fabsf(sum[1][2 * h]), fabsf(sum[1][2 * h + 1])));
+      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 1));
+      m[h] = fmaxf(m[h], __shfl_xor_sync(0xffffffffu, m[h], 2));
+    }
+    if (t == 0) {
+      row_max[wm * 16 + g][wn] = m[0];
+      row_max[wm * 16 + g + 8][wn] = m[1];
+    }
+    __syncthreads();
+    const unsigned sm_q = saddr(sm.a[0]);
+    const int gw = wn & ~1, col_g = i0 + gw * 16;
+    if (col_g < p.H) {
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + 8 * h;
+        if (r >= p.M) continue;
+        const int lr = wm * 16 + g + 8 * h;
+        const float* rm = row_max[lr];
+        const float dg = q8_scale_of(fmaxf(rm[gw], rm[gw + 1]));
+        const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          bool ok = rcp_d > 0.f;
+          int i0q = q8_of_rcp(sum[ni][2 * h], rcp_d, ok), i1q = q8_of_rcp(sum[ni][2 * h + 1], rcp_d, ok);
+          if (!ok) i0q = q8_of(sum[ni][2 * h], dg), i1q = q8_of(sum[ni][2 * h + 1], dg);
+          const uint16_t pack = uint16_t(uint8_t(int8_t(i0q)) | (uint32_t(uint8_t(int8_t(i1q))) << 8));
+          const unsigned addr = sm_q + unsigned(lr * BN + wn * 16 + ni * 8 + 2 * t);
+          asm volatile("st.shared.u16 [%0], %1;" ::"r"(addr), "h"(pack) : "memory");
+        }
+        if (wn == gw && t == 0) p.q8_scale_out[size_t(r) * (p.H >> 5) + (col_g >> 5)] = dg;
+      }
+    }
+    __syncthreads();
+    const int etid = int(threadIdx.x);
+    if (etid < 256) {
+      const int lr = etid >> 2, c4 = etid & 3;
+      const int r = int(blockIdx.y) * BT + lr, col = int(blockIdx.x) * BN + (c4 << 4);
+      if (r < p.M && col < p.H) {
+        uint4 v;
+        const unsigned addr = sm_q + unsigned(lr * BN + (c4 << 4));
+        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                     : "r"(addr));
+        *reinterpret_cast<uint4*>(p.q8_out + size_t(r) * p.H + col) = v;
+      }
+    }
+  }
+}
+
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
                               const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
                               CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -1064,7 +1467,9 @@ bool gemm_q8_0_tma_supported() {
                               has(k_gemm_q8_0_tma_hc_mix<false, false, true, true>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, true, true, true>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>)
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>) &&
+                              has(k_gemm_i8_row_tma_hc_mix<false>) &&
+                              has(k_gemm_i8_row_tma_hc_mix<true>)
                         : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
                               has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
                               has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>) &&
@@ -1088,7 +1493,9 @@ bool gemm_q8_0_tma_supported() {
                               set(k_gemm_q8_0_tma_hc_mix<false, false, true, true>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, true, true, true>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, false, true, true, true>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>, kSmemBytes<64, 64, 2>)
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, true, true, true>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_i8_row_tma_hc_mix<false>, kI8MixSmemBytes) &&
+                              set(k_gemm_i8_row_tma_hc_mix<true>, kI8MixSmemBytes)
                         : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
                               set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
@@ -1240,6 +1647,55 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const ui
   } else {
     k_gemm_q8_0_tma_hc_mix<false, false, true, true><<<grid, 512, smem, st>>>(p);
   }
+  return true;
+}
+
+// Wave 12B: K = 256 per-row INT8 HC mix.  Repacks A (float32 block scales) and W (binary16 block scales) in one pass
+// each into tmp_a / tmp_as and tmp_w / tmp_ws, then launches the 64 x 64 TMA kernel.  STAGE_Q8 instances handle both
+// writing x and skipping dead x when only q8_out is read by the next block.
+bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, const uint8_t* W_q8,
+                                   const uint16_t* w_scale, const bf16* wide16, const float* norm_w,
+                                   float norm_offset, const float* inv_rms, float* x, int M, int streams, int H,
+                                   int K, int8_t* tmp_a, float* tmp_as, int8_t* tmp_w, float* tmp_ws,
+                                   cudaStream_t st, int8_t* q8_out, float* q8_scale_out) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  const int64_t N = int64_t(streams) * H;
+  if (K != 256 || M < 1 || streams < 1 || H < 1 || (!x && !q8_out) || !A_q8 || !a_scale || !W_q8 || !w_scale ||
+      !wide16 || !norm_w || !inv_rms || !tmp_a || !tmp_as || !tmp_w || !tmp_ws || N + 64 > INT32_MAX ||
+      (M + 63) / 64 > 65535 || !al16(A_q8) || !al16(W_q8) || !al16(a_scale) ||
+      (reinterpret_cast<uintptr_t>(w_scale) & 7) || !al16(tmp_a) || !al16(tmp_as) || !al16(tmp_w) ||
+      !al16(tmp_ws) || !gemm_q8_0_tma_supported())
+    return false;
+  // x staged in 8 bits: whole groups of 32, and outputs disjoint from the per-row A codes / scales the kernel reads
+  // while other CTAs write them (tmp_a / tmp_as, not the original Q8_0 inputs the repack already consumed).
+  const bool stage = q8_out != nullptr;
+  if (stage) {
+    const auto disjoint = [](const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+      const uintptr_t pa = reinterpret_cast<uintptr_t>(a), pb = reinterpret_cast<uintptr_t>(b);
+      return pa + a_bytes <= pb || pb + b_bytes <= pa;
+    };
+    const size_t codes = size_t(M) * size_t(H), a_codes = size_t(M) * size_t(K);
+    if (!q8_scale_out || H % 32 || !al16(q8_out) || (reinterpret_cast<uintptr_t>(q8_scale_out) & 3) ||
+        !disjoint(q8_out, codes, tmp_a, a_codes) ||
+        !disjoint(q8_scale_out, codes / 32 * sizeof(float), tmp_as, a_codes / 32 * sizeof(float)) ||
+        !disjoint(q8_out, codes, tmp_as, a_codes / 32 * sizeof(float)) ||
+        !disjoint(q8_scale_out, codes / 32 * sizeof(float), tmp_a, a_codes))
+      return false;
+  }
+  HcI8MixParams p{};
+  if (!map_codes(&p.a, tmp_a, K, M) || !map_codes(&p.w, tmp_w, K, int(N))) return false;
+  p.a_scale = tmp_as, p.w_scale = tmp_ws, p.wide16 = wide16, p.norm_w = norm_w, p.inv_rms = inv_rms;
+  p.x = x, p.q8_out = q8_out, p.q8_scale_out = q8_scale_out, p.norm_offset = norm_offset;
+  p.M = M, p.streams = streams, p.H = H;
+  const int rw = int(N);
+  k_q8_row_i8_repack<false><<<unsigned((M + 7) / 8), 256, 0, st>>>(A_q8, a_scale, M, tmp_a, tmp_as);
+  k_q8_row_i8_repack<true><<<unsigned((rw + 7) / 8), 256, 0, st>>>(W_q8, w_scale, rw, tmp_w, tmp_ws);
+  const dim3 grid((H + 63) / 64, (M + 63) / 64);
+  constexpr size_t smem = kI8MixSmemBytes;
+  if (stage)
+    k_gemm_i8_row_tma_hc_mix<true><<<grid, 512, smem, st>>>(p);
+  else
+    k_gemm_i8_row_tma_hc_mix<false><<<grid, 512, smem, st>>>(p);
   return true;
 }
 }  // namespace flyx::cuda
