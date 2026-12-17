@@ -111,6 +111,9 @@ class RoundChooser {
   // (acceptance, the index of its tokens) is kept; no drafter's state follows a
   // round now.
   void begin(bool lookup, bool wide = true, bool adaptive = true);
+  // Pre-index `tokens` in the lookup table ahead of the first round (overlapped with the final async prefill pass) so
+  // r00 does not pay the full prompt indexing latency inside decode_ms.
+  void warm_lookup(const std::vector<int32_t>& tokens) { lookup_.sync(tokens); }
   // Whether drafter d's adaptive round stops on the device on this session now (the backend's seq_stops_on_device):
   // where it does not, no adaptive round is chosen for it and the controller's fixed widths run in its place, each
   // teaching its cost (an adaptive round no device stops would run at its widest checkpoint whatever its policy says).

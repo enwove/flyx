@@ -1709,5 +1709,27 @@ int main() {
     check(probed_w15, "widths past stopper max_width() (w=15 > 7) remain eligible for wider_probe");
   }
 
+  // warm_lookup() before configure()/begin() preserves exact lookup proposals after the first generated token.
+  {
+    std::vector<int32_t> prompt = passage;
+    append(&prompt, filler);
+    append(&prompt, passage, 0, LookupDrafter::kMinN);  // ends right before the first generated token
+    std::vector<int32_t> after_first = prompt;
+    after_first.push_back(passage[LookupDrafter::kMinN]);  // first generated token completes a 7-gram repeat
+
+    RoundChooser cold, warm;
+    warm.warm_lookup(prompt);  // called before configure()/begin(), as during a fresh session's first prefill
+    cold.configure(&kWidths, &kDrafters, &kCost, &kLookupWidths);
+    warm.configure(&kWidths, &kDrafters, &kCost, &kLookupWidths);
+    cold.begin(true);
+    warm.begin(true);
+
+    const RoundChoice rc_cold = cold.next(after_first, 0);
+    const RoundChoice rc_warm = warm.next(after_first, 0);
+    check(rc_warm.lookup == rc_cold.lookup && rc_warm.width == rc_cold.width && warm.drafts() == cold.drafts() &&
+              rc_warm.lookup && !warm.drafts().empty(),
+          "warm_lookup() before configure()/begin() matches lazy sync proposals exactly");
+  }
+
   return flyx::test::finish("chooser_test");
 }
