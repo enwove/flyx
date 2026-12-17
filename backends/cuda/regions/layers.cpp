@@ -3452,19 +3452,38 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           }
         } else {
           start_shared_side();
-          const int grouped = moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act,
-                                                       fused, fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I,
-                                                       msc, L, q8_in, nullptr, BankRange{});
-          if (!fused)
-            moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
-                         moe_situ_exact(L, R, f.gate_up));
+          MoeScratch dn_q8_sc;
+          const MoeScratch* dn_msc = msc;
+          bool down_q8_ready = false;
+          int grouped = 0;
+          if (fused && !f.lora && !f.act.bias && rv.b.moe_act && moe_act_base(f.act) &&
+              moe_dp4a_q8out_takes(f.gate_up, R, K, I, H, msc, L)) {
+            const MoeQ8Out q8_out = moe_q8_out_in(rv.b.moe_act, R * K, I, moe_q8_mins(f.down));
+            grouped = moe_bank_gate_up_q8out(moe_in, H, f.gate_up, rv.b.moe_idx, R, K, I, H, f.act, q8_out, msc, L,
+                                             q8_in, BankRange{}, nullptr, &gt_gu, nullptr);
+            dn_q8_sc = *msc;
+            dn_q8_sc.q8_a = q8_out.q8_a;
+            dn_q8_sc.q8_d = q8_out.q8_d;
+            dn_q8_sc.q8_s = q8_out.q8_s;
+            dn_q8_sc.stage_elems = size_t(R) * size_t(K) * size_t(I);
+            dn_q8_sc.prompt_q8_elems = 0;
+            dn_msc = &dn_q8_sc;
+            down_q8_ready = true;
+          } else {
+            grouped = moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act, fused,
+                                               fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, q8_in,
+                                               nullptr, BankRange{});
+            if (!fused)
+              moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
+                           moe_situ_exact(L, R, f.gate_up));
+          }
           const bool fuse_shared_sum =
               fused && f.shared_inter > 0 && zero_copy_body && !moe_sum_adds(f) && !f.down_b && !f.lora &&
               !f.post_conv && !mlp_y && msc && msc->down_buf && !msc->down16 &&
               moe_sum_slots_shared_takes(msc->down_buf, rv.b.x, moe_in, f.shared_router, rv.b.post_raw, K, H);
           moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
-                                moe_sum_adds(f), msc, L, nullptr, grouped, {BankRange{}, fuse_shared_sum}, false,
-                                f.down_b);
+                                moe_sum_adds(f), dn_msc, L, nullptr, grouped, {BankRange{}, fuse_shared_sum},
+                                down_q8_ready, f.down_b);
           shared_sum_deferred = fuse_shared_sum;
         }
       }
@@ -3570,6 +3589,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         };
         int grouped_blocks = 0;
         bool down_q8_ready = false;
+        MoeScratch dn_q8_sc;
+        const MoeScratch* dn_msc = msc;
         bf16* paged_act_bf16 = nullptr;
         uint8_t* paged_act8 = nullptr;
         bool act_after = !fused && !f.separate_gate_up;
@@ -3604,8 +3625,22 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                  moe_grouped_nvfp4_takes(f.gate_up, rc, K, H, msc, L) &&
                                  moe_grouped_nvfp4_takes(f.up, rc, K, H, msc, L);
           if (sep_fuse) {
-            grouped_blocks = moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, true, rv.b.moe_act, I, msc,
-                                              L, q8_in, nullptr, BankRange{}, nullptr, &f.up, &gt_gu, &gt_up);
+            if (dn_dp4a && rv.b.moe_act && moe_dp4a_q8out_takes(f.gate_up, rc, K, I, H, msc, L, &f.up)) {
+              const MoeQ8Out q8_out = moe_q8_out_in(rv.b.moe_act, rc * K, I, moe_q8_mins(f.down));
+              grouped_blocks = moe_bank_gate_up_q8out(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, q8_out, msc, L,
+                                                      q8_in, BankRange{}, &f.up, &gt_gu, &gt_up);
+              dn_q8_sc = *msc;
+              dn_q8_sc.q8_a = q8_out.q8_a;
+              dn_q8_sc.q8_d = q8_out.q8_d;
+              dn_q8_sc.q8_s = q8_out.q8_s;
+              dn_q8_sc.stage_elems = size_t(rc) * size_t(K) * size_t(I);
+              dn_q8_sc.prompt_q8_elems = 0;
+              dn_msc = &dn_q8_sc;
+              down_q8_ready = true;
+            } else {
+              grouped_blocks = moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, true, rv.b.moe_act, I,
+                                                msc, L, q8_in, nullptr, BankRange{}, nullptr, &f.up, &gt_gu, &gt_up);
+            }
           } else if (sep_mmq_fuse) {
             grouped_blocks = moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, true, rv.b.moe_act, I, msc,
                                               L, /*q8_ready=*/false, nullptr, BankRange{}, nullptr, &f.up, &gt_gu,
@@ -3707,8 +3742,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
               fused && f.shared_inter > 0 && zero_copy_body && !moe_sum_adds(f) && !f.down_b && !f.lora &&
               !f.post_conv && !mlp_y && r0 == 0 && rc == R && msc && msc->down_buf && !msc->down16 &&
               moe_sum_slots_shared_takes(msc->down_buf, rv.b.x, moe_in, f.shared_router, rv.b.post_raw, K, H);
-          moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc,
-                                L, nullptr, grouped_blocks, {BankRange{}, fuse_shared_sum}, down_q8_ready, f.down_b);
+          moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
+                                dn_msc, L, nullptr, grouped_blocks, {BankRange{}, fuse_shared_sum}, down_q8_ready,
+                                f.down_b);
           shared_sum_deferred = fuse_shared_sum;
         } else if (dn_mxfp4) {
           moe_bank_down(rv.b.moe_act, I, f.down, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc, L,

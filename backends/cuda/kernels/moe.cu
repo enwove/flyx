@@ -3862,6 +3862,66 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
   return grouped;
 }
 
+bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
+                          const Launch& L, const ExpertMat* W_up) {
+  if (rows <= 0 || rows > FLYX_MAX_ROWS || I <= 0 || (I % 32) != 0) return false;
+  if (opts(L).moe_dp4a >= 0) return false;
+  const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
+  if (!W_meta.packed() && W_meta.q && moe_nvfp4_rounds_kind(L, rows) != kNvfp4RoundsQ8) return false;
+  if (!W.packed() || !W.blk.q8 || W.blk.mxfp8 || W.blk.bf16) return false;
+  if (!moe_round_q8(W, rows, top_k, K, sc)) return false;
+  if (W_up) {
+    const ExpertMat Wu = (!W_up->packed() && W_up->q) ? nvfp4_q8_view(*W_up) : *W_up;
+    if (!W_up->packed() && W_up->q && moe_nvfp4_rounds_kind(L, rows) != kNvfp4RoundsQ8) return false;
+    if (!Wu.packed() || !Wu.blk.q8 || Wu.blk.dtype != W.blk.dtype || W.N != I || Wu.N != I ||
+        Wu.n_experts != W.n_experts || !moe_round_q8(Wu, rows, top_k, K, sc))
+      return false;
+  } else if (W.N != 2 * I) {
+    return false;
+  }
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
+  return ops && ops->gu_q8out != nullptr;
+}
+
+int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
+                           int I, int K, const MoeAct& mact, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
+                           bool q8_ready, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
+                           const ExpertGroupTable* gt_up) {
+  if (gt && (!gt->group_base || gt->group_experts <= 0))
+    throw std::logic_error("moe_bank_gate_up_q8out: invalid ExpertGroupTable");
+  if (gt_up && (!gt || !gt_up->group_base || gt_up->group_experts != gt->group_experts))
+    throw std::logic_error("moe_bank_gate_up_q8out: gt_up requires matching gt ExpertGroupTable");
+  if (rows <= 0 || rows > FLYX_MAX_ROWS || I <= 0 || (I % 32) != 0 || !q8_out.q8_a || !q8_out.q8_d)
+    throw std::logic_error("moe_bank_gate_up_q8out: invalid shape or Q8 output buffer");
+  if (!moe_act_base(mact))
+    throw std::logic_error("moe_bank_gate_up_q8out: requires base activation (SwiGLU or SiTU without biases)");
+  const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
+  ExpertMat Wu_view;
+  const ExpertMat* Wu = nullptr;
+  if (W_up) {
+    Wu_view = (!W_up->packed() && W_up->q) ? nvfp4_q8_view(*W_up) : *W_up;
+    Wu = &Wu_view;
+  }
+  check_bank(bank, W, rows, top_k, sc, L);
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
+  if (!ops || !ops->gu_q8out) throw std::runtime_error("moe_bank_gate_up_q8out: unsupported block dtype");
+  if (!q8_ready && stage_inputs(bank.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows))
+    stage_q8_dependent(x, ldx, K, rows, *sc, ops->mins, L);
+  const int M = rows * top_k;
+  int mt = 0, grouped = 0;
+  if (rows > 1) {
+    const int bm = 4;
+    mt = max_work_tiles(M, W.n_experts, bm);
+    group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide);
+    grouped = bm;
+  }
+  ops->gu_q8out(x, ldx, W, eidx, rows, top_k, I, K, mact, q8_out, sc, mt, L,
+                moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, Wu, gt, gt_up);
+  return grouped;
+}
+
 void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                            const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out, int ld_out,
                            bool accumulate, const MoeScratch* sc, const Launch& L, const bf16* act_bf16, int grouped,

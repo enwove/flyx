@@ -5,6 +5,7 @@
 // its types, the 16-row one on the others), and writes nothing past the rows: a guard after them stays as it was.
 #include "tests/backends/cuda/op_test.cuh"
 
+#include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/regions/paged_separate_gather.h"
 
 namespace flyx::optest {
@@ -295,6 +296,67 @@ void separate_nvfp4_exact_case(int R, int I) {
     std::printf("  %-4s separate NVFP4 R=%d I=%d exact %s fused == unfused == stacked\n", same ? "ok" : "FAIL", R, I,
                 what);
     if (!same) ++g_fail;
+    if (I % 32 == 0) {
+      // Gate 2 + Gate 4: moe_bank_gate_up_q8out matches moe_gate_up + moe_stage_q8 bit-for-bit (stacked & separate,
+      // with and without minima) and row r at R > 1 matches R = 1 bit-for-bit.
+      const int iu = I / 32;
+      float* q8_buf = dev<float>(size_t(M) * I);
+      MoeScratch ref_sc = sc;
+      ref_sc.stage_elems = size_t(M) * I;
+      ref_sc.q8_a = dev<int8_t>(size_t(M) * I);
+      ref_sc.q8_d = dev<float>(size_t(M) * iu);
+      ref_sc.q8_s = dev<float>(size_t(M) * iu * 2);
+      for (const bool mins : {false, true}) {
+        moe_stage_q8(want_act, I, I, M, ref_sc, mins, L.st);
+        std::vector<int8_t> ra(size_t(M) * I), ga_s(size_t(M) * I), ga_p(size_t(M) * I);
+        std::vector<float> rd(size_t(M) * iu), gd_s(size_t(M) * iu), gd_p(size_t(M) * iu);
+        std::vector<float> rs(mins ? size_t(M) * iu * 2 : 0), gs_s(rs.size()), gs_p(rs.size());
+        CK(cudaMemcpy(ra.data(), ref_sc.q8_a, ra.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(rd.data(), ref_sc.q8_d, rd.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (mins) CK(cudaMemcpy(rs.data(), ref_sc.q8_s, rs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        const MoeQ8Out qo = moe_q8_out_in(q8_buf, M, I, mins);
+        const MoeAct act{FLYX_MOE_SITU, beta, lbeta};
+        moe_bank_gate_up_q8out(x, K, stacked, eidx, R, top_k, I, K, act, qo, &sc, L, false);
+        CK(cudaMemcpy(ga_s.data(), qo.q8_a, ga_s.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(gd_s.data(), qo.q8_d, gd_s.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (mins) CK(cudaMemcpy(gs_s.data(), qo.q8_s, gs_s.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        CK(cudaMemset(q8_buf, 0, size_t(M) * I * sizeof(float)));
+        moe_bank_gate_up_q8out(x, K, gate, eidx, R, top_k, I, K, act, qo, &sc, L, false, BankRange{}, &upm);
+        CK(cudaMemcpy(ga_p.data(), qo.q8_a, ga_p.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(gd_p.data(), qo.q8_d, gd_p.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        if (mins) CK(cudaMemcpy(gs_p.data(), qo.q8_s, gs_p.size() * sizeof(float), cudaMemcpyDeviceToHost));
+
+        bool ok8 = ra == ga_s && ra == ga_p &&
+                   std::memcmp(rd.data(), gd_s.data(), rd.size() * sizeof(float)) == 0 &&
+                   std::memcmp(rd.data(), gd_p.data(), rd.size() * sizeof(float)) == 0 &&
+                   (!mins || (std::memcmp(rs.data(), gs_s.data(), rs.size() * sizeof(float)) == 0 &&
+                              std::memcmp(rs.data(), gs_p.data(), rs.size() * sizeof(float)) == 0));
+        if (R > 1) {
+          float* r1_buf = dev<float>(size_t(top_k) * I);
+          const MoeQ8Out qo1 = moe_q8_out_in(r1_buf, top_k, I, mins);
+          std::vector<int8_t> a1(size_t(top_k) * I);
+          std::vector<float> d1(size_t(top_k) * iu), s1(mins ? size_t(top_k) * iu * 2 : 0);
+          for (int r = 0; r < R; ++r) {
+            moe_bank_gate_up_q8out(x + size_t(r) * K, K, gate, eidx + size_t(r) * top_k, 1, top_k, I, K, act, qo1, &sc,
+                                   L, false, BankRange{}, &upm);
+            CK(cudaMemcpy(a1.data(), qo1.q8_a, a1.size(), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(d1.data(), qo1.q8_d, d1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            if (mins) CK(cudaMemcpy(s1.data(), qo1.q8_s, s1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            ok8 &= std::memcmp(a1.data(), ga_p.data() + size_t(r) * top_k * I, a1.size()) == 0;
+            ok8 &= std::memcmp(d1.data(), gd_p.data() + size_t(r) * top_k * iu, d1.size() * sizeof(float)) == 0;
+            if (mins)
+              ok8 &= std::memcmp(s1.data(), gs_p.data() + size_t(r) * top_k * iu * 2, s1.size() * sizeof(float)) == 0;
+          }
+          CK(cudaFree(r1_buf));
+        }
+        std::printf("  %-4s moe_bank_gate_up_q8out NVFP4 R=%d I=%d %s mins=%d: bit-exact & row-independent\n",
+                    ok8 ? "ok" : "FAIL", R, I, what, int(mins));
+        if (!ok8) ++g_fail;
+      }
+      for (void* p : std::initializer_list<void*>{q8_buf, ref_sc.q8_a, ref_sc.q8_d, ref_sc.q8_s}) CK(cudaFree(p));
+    }
   }
 
   for (void* p : std::initializer_list<void*>{eidx, x, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s, raw_d,
@@ -1207,8 +1269,8 @@ void test_moe_separate_gate_up() {
   for (const BlockType& bt : kBlockTypes)
     for (int R : {1, 4, 37})
       for (int I : {64, 128, 35}) separate_case(bt.dtype, R, I);
-  for (int R : {1, 4})
-    for (int I : {64, 35}) separate_nvfp4_exact_case(R, I);
+  for (int R : {1, 4, 8})
+    for (int I : {64, 35, 512}) separate_nvfp4_exact_case(R, I);
   for (int R : {1, 4, 37})
     for (int I : {64, 35})
       for (bool gains : {false, true}) separate_nvfp4_grouped_case(R, I, gains);

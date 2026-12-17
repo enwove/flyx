@@ -89,4 +89,27 @@ bool moe_sum_slots_shared_takes(const float* slots, const float* x, const float*
 void moe_sum_slots_shared(const float* slots, const float* weights, int rows, int top_k, int hidden, float* x,
                           const float* input, const float* router, const float* expert, const Launch& L);
 
+// Q8 activation output carved inside rv.b.moe_act (4 * M * I bytes) by a fused gate/up dp4a kernel, eliminating the
+// float32 moe_act round-trip and separate k_moe_stage_q8 launch ahead of the down projection.
+struct MoeQ8Out {
+  int8_t* q8_a = nullptr;  // [M * I]
+  float* q8_d = nullptr;   // [M * (I / 32)]
+  float* q8_s = nullptr;   // [M * (I / 16)] when down takes minima (optional; null when MINS=false)
+};
+inline MoeQ8Out moe_q8_out_in(float* moe_act, int M, int I, bool mins) {
+  auto* base = reinterpret_cast<uint8_t*>(moe_act);
+  const size_t a_bytes = size_t(M) * size_t(I);
+  const size_t d_off = (a_bytes + 15u) & ~size_t(15u);
+  const size_t d_bytes = size_t(M) * size_t(I / 32) * sizeof(float);
+  const size_t s_off = d_off + ((d_bytes + 15u) & ~size_t(15u));
+  return {reinterpret_cast<int8_t*>(base), reinterpret_cast<float*>(base + d_off),
+          mins ? reinterpret_cast<float*>(base + s_off) : nullptr};
+}
+bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
+                          const Launch& L, const ExpertMat* W_up = nullptr);
+int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
+                           int I, int K, const MoeAct& mact, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
+                           bool q8_ready = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
+                           const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr);
+
 }  // namespace flyx::cuda
