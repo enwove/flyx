@@ -565,6 +565,62 @@ rules = [
   { rows = [9, 16], span = 128, chunks = 4, nt = 4, warps = 4, unroll = 2 },  # r16 521
 ]
 
+# Qwen4-35B-A3B DFlash2 NVFP4 shapes (`cuda_bench fp4cfgs`, RTX 5070 Ti, driver 610.88, CUDA 13.0; fixed K partition per shape).
+[[gemm]]  # Qwen4-35B DFlash2 mlp down
+format = "nvfp4"
+n = 2048
+k = 6144
+rules = [
+  { rows = [1, 4], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 792 r2 785 r4 776 (vs 534/531/522)
+  { rows = [5, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 738 r16 545 (vs 471/337)
+]
+
+[[gemm]]  # Qwen4-35B DFlash2 fc
+format = "nvfp4"
+n = 2048
+k = 10240
+rules = [
+  { rows = [1, 2], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 822 r2 808 (vs 548/549)
+  { rows = [3, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r4 800 r8 764 r16 538 (vs 538/483/316)
+]
+
+[[gemm]]  # Qwen4-35B DFlash2 attn out
+format = "nvfp4"
+n = 2048
+k = 2048
+rules = [
+  { rows = [1, 8], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 616 r4 607 r8 576 (vs 463/439/391)
+  { rows = [9, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r16 452 (vs 316)
+]
+
+[[gemm]]  # Qwen4-35B DFlash2 q|k|v and ctx k|v
+format = "nvfp4"
+n = 2560
+k = 2048
+rules = [
+  { rows = [1, 4], span = 128, chunks = 8, nt = 1, warps = 8, unroll = 4 },  # r1 566 r4 550 (vs 519/514)
+  { rows = [5, 16], span = 128, chunks = 8, nt = 2, warps = 8, unroll = 4 },  # r8 491 r16 349 (vs 466/384)
+]
+
+[[gemm]]  # Qwen4-35B DFlash2 mlp gate|up
+format = "nvfp4"
+n = 12288
+k = 2048
+rules = [
+  { rows = [1, 4], span = 128, chunks = 4, nt = 1, warps = 4, unroll = 4 },  # r1 845 r4 830
+  { rows = [5, 8], span = 128, chunks = 4, nt = 2, warps = 4, unroll = 4 },  # r8 799 (vs 797)
+  { rows = [9, 16], span = 128, chunks = 4, nt = 4, warps = 4, unroll = 2 },  # r16 734 (vs 584)
+]
+
+[[gemm]]  # Qwen4-35B DFlash2 conv proj
+format = "nvfp4"
+n = 512
+k = 2048
+rules = [
+  { rows = [1, 4], span = 128, chunks = 16, nt = 1, warps = 16, unroll = 2 },  # r1 288 r4 276 (vs 300/273)
+  { rows = [5, 16], span = 128, chunks = 16, nt = 2, warps = 16, unroll = 2 },  # r8 256 r16 223 (vs 238/175)
+]
+
 [[gemm]]  # MiniCPM5-1B q|k|v
 format = "bf16_rows"
 n = 2560
