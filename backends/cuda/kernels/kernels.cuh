@@ -1922,10 +1922,13 @@ void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int l
                               const Launch& L, bool stage = false, bool q8 = false);
 // Candidate walk over k <= kWalkMax candidates a row; writes `width` drafts.  Uses oracle tokens when
 // P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
-// at position P->position + 1 + s coupled to the target's noise there; else the best score.
+// at position P->position + 1 + s coupled to the target's noise there; else the best score.  When prob_out or
+// margin_out is non-null, writes each step's post-selector truncated softmax probability and top-2 score margin
+// (for s < FLYX_MAX_ROWS).
 void selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, const int* oracle, int* drafts, cudaStream_t st,
-                   float softcap, int softcap_mode, const DevGen* G);
+                   float softcap, int softcap_mode, const DevGen* G, float* prob_out = nullptr,
+                   float* margin_out = nullptr);
 // The candidates (k <= kWalkMax a position) as a tree of `width` drafts, best first by the selector's scores
 // (ops/draft/ref.h), candidates at `depths` positions: drafts and the round's TreeRows.  Its trunk is the walk's
 // chain (selector_walk; sampling, the coupled choices).  The oracle tokens as a chain when P->oracle_len > 0.

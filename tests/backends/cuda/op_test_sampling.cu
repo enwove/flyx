@@ -723,28 +723,43 @@ void test_select() {
   hp.anchor = 1234;
   CK(cudaMemcpy(P, &hp, sizeof(hp), cudaMemcpyHostToDevice));
   int* dr = dev<int>(16);
-  selector_walk(P, ti, tv, k, up(hid), rank, up_bf16(pred), up_bf16(succ), width, nullptr, dr, 0, 0.f, FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr);
+  float *dp_walk = dev<float>(16), *dm_walk = dev<float>(16);
+  selector_walk(P, ti, tv, k, up(hid), rank, up_bf16(pred), up_bf16(succ), width, nullptr, dr, 0, 0.f,
+                FLYX_DFLASH2_SOFTCAP_BEFORE, nullptr, dp_walk, dm_walk);
   auto drafts = down_i(dr, width);
+  auto got_wp = down(dp_walk, width), got_wm = down(dm_walk, width);
   int prev = 1234;
   std::vector<int> want;
+  Vec want_wp(width), want_wm(width);
   for (int s = 0; s < width; ++s) {
     int best = 0;
     double bs = -1e300;
+    std::vector<double> scs(k);
     for (int c = 0; c < k; ++c) {
       double e = 0;
       for (int i = 0; i < rank; ++i)
         e += pred[size_t(prev) * rank + i] * hid[size_t(s) * rank + i] * succ[size_t(want_idx[s * k + c]) * rank + i];
       double sc = want_val[s * k + c] + e;
+      scs[size_t(c)] = sc;
       if (sc > bs) {
         bs = sc;
         best = c;
       }
     }
+    double z = 0.0, s2 = -1e300;
+    for (int c = 0; c < k; ++c) {
+      z += std::exp(scs[size_t(c)] - bs);
+      if (c != best && scs[size_t(c)] > s2) s2 = scs[size_t(c)];
+    }
+    want_wp[size_t(s)] = 1.0 / z;
+    want_wm[size_t(s)] = k > 1 ? std::max(0.0, bs - s2) : 12.0;
     prev = want_idx[s * k + best];
     want.push_back(prev);
   }
   std::printf("  %-4s candidate walk\n", drafts == want ? "ok" : "FAIL");
   g_fail += drafts != want;
+  expect("candidate walk post-selector prob", got_wp, want_wp, 1e-4);
+  expect("candidate walk post-selector margin", got_wm, want_wm, 1e-4);
   {  // no selector (rank 0, DFlash's): no selector weights read, each row's draft its best candidate
     selector_walk(P, ti, tv, k, nullptr, 0, nullptr, nullptr, width, nullptr, dr, 0, 0.f, 0, nullptr);
     const auto bare = down_i(dr, width);

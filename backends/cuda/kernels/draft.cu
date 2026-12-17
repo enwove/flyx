@@ -127,7 +127,8 @@ __device__ __forceinline__ float dflash2_score(float u, float e, float softcap, 
 // on ties).  Sampling (G's temperature > 0): the scores coupled to the target's noise (ops::coupled_draft_score).
 __global__ void k_selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
                                 int rank, const bf16* pred, const bf16* succ, int width, const int* oracle,
-                                int* drafts, float softcap, int softcap_mode, const DevGen* G) {
+                                int* drafts, float softcap, int softcap_mode, const DevGen* G, float* prob_out,
+                                float* margin_out) {
   pdl_trigger();
   const float T = G ? G->temperature : 0.f;
   __shared__ float score[kWalkMax];
@@ -137,6 +138,10 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
     if (threadIdx.x < width) {
       const int pos = P->position + 1 + threadIdx.x;
       drafts[threadIdx.x] = pos < P->oracle_len ? oracle[pos] : 0;
+      if (threadIdx.x < FLYX_MAX_ROWS) {
+        if (prob_out) prob_out[threadIdx.x] = 0.f;
+        if (margin_out) margin_out[threadIdx.x] = 0.f;
+      }
     }
     return;
   }
@@ -164,6 +169,16 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
         if (score[c] > score[best]) best = c;
       prev = cand[s * k + best];
       drafts[s] = prev;
+      if ((prob_out || margin_out) && s < FLYX_MAX_ROWS) {
+        const float s1 = score[best];
+        float zsum = 0.f, s2 = -INFINITY;
+        for (int c = 0; c < k; ++c) {
+          zsum += expf(score[c] - s1);
+          if (c != best && score[c] > s2) s2 = score[c];
+        }
+        if (prob_out) prob_out[s] = zsum > 0.f ? (1.f / zsum) : 0.f;
+        if (margin_out) margin_out[s] = (k > 1 && isfinite(s2)) ? fmaxf(0.f, s1 - s2) : 12.f;
+      }
     }
     __syncthreads();
   }
@@ -595,11 +610,11 @@ void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int l
 
 void selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, const int* oracle, int* drafts, cudaStream_t st,
-                   float softcap, int softcap_mode, const DevGen* G) {
+                   float softcap, int softcap_mode, const DevGen* G, float* prob_out, float* margin_out) {
   if (k < 1 || k > kWalkMax || width < 1 || width > FLYX_MAX_WIDE_ROWS)
     throw std::runtime_error("selector_walk: candidates or width out of range");
   k_selector_walk<<<1, 32 * std::min(k, 32), 0, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, oracle,
-                                                      drafts, softcap, softcap_mode, G);
+                                                      drafts, softcap, softcap_mode, G, prob_out, margin_out);
 }
 
 namespace {
