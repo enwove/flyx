@@ -1079,8 +1079,8 @@ template <bool MINS>
 __global__ void __launch_bounds__(256)
     k_moe_stage_q8(const float* __restrict__ x, int ldx, int K, int8_t* __restrict__ q8_a, float* __restrict__ q8_d,
                    float* __restrict__ q8_s) {
-  pdl_trigger();
   pdl_wait();
+  pdl_trigger();
   const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int units = K >> 5;
   const int sub = lane & 7, g_in_warp = lane >> 3;
@@ -1118,8 +1118,8 @@ template <bool MINS>
 __global__ void __launch_bounds__(256)
     k_swiglu_moe_q8(const float* __restrict__ gu, int ld_gu, int I, int8_t* __restrict__ q8_a,
                     float* __restrict__ q8_d, float* __restrict__ q8_s) {
-  pdl_trigger();
   pdl_wait();
+  pdl_trigger();
   const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int units = I >> 5;
   const int sub = lane & 7, g_in_warp = lane >> 3;
@@ -3923,20 +3923,24 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       float* oc = out + size_t(r0) * ld_out;
       const int M = rc * top_k;
       const bool can_q8 = W.blk.q8 && sc && sc->q8_a && sc->down_buf && sc->q8_capacity() >= size_t(M) * size_t(K);
-      if (can_q8 && !q8_ready &&
-          stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
-        stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
+      const bool staged_q8 =
+          can_q8 && !q8_ready &&
+          stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows);
+      if (staged_q8) stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
       const int mma =
           can_q8 && has_sc && !ops->rounds_only
               ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq, *ops, K)
               : 0;
       const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false, true);
       int mt = 0;
+      bool ran_group = false;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
         const int bm = mma ? mma : 4;
         mt = max_work_tiles(M, W.n_experts, bm);
-        if (rc != rows || !tiles_serve(grouped, bm, rc))
+        if (rc != rows || !tiles_serve(grouped, bm, rc)) {
           group_tasks(ec, M, W.n_experts, bm, sc, st, first, opts(L).moe_group_wide);
+          ran_group = true;
+        }
       }
       // A deferred reduction reads every pair of the call's rows from down_buf: this chunk's at their own place.
       MoeScratch chunk_sc;
@@ -3947,8 +3951,9 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
         if (chunk_sc.down16) chunk_sc.down16 += size_t(r0) * top_k * H;
         csc = &chunk_sc;
       }
+      const bool pdl_preload = !ran_group && (q8_ready || staged_q8);
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt, mma,
-                                       dp4a, L, dispatch.range, bias, gt);
+                                       dp4a, L, dispatch.range, bias, gt, pdl_preload);
       if (wrote_buf && !dispatch.defer_reduce)
         launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L), sc->down16,
                             ec, bias);
@@ -4139,19 +4144,24 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
   const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
   if (!ops) throw std::runtime_error("moe_bank_down_grouped: unsupported block dtype");
   const int M = rows * top_k;
-  if (!q8_ready && stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows))
-    stage_q8_dependent(act, ld_act, K, M, *sc, ops->mins, L);
+  const bool staged_q8 =
+      !q8_ready && stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows);
+  if (staged_q8) stage_q8_dependent(act, ld_act, K, M, *sc, ops->mins, L);
   const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rows, false, true);
   int mt = 0;
+  bool ran_group = false;
   if (rows > 1) {
     const int bm = 4;
     mt = max_work_tiles(M, W.n_experts, bm);
-    if (!tiles_serve(grouped, bm, rows))
+    if (!tiles_serve(grouped, bm, rows)) {
       group_tasks(eidx, M, W.n_experts, bm, sc, L.st, dispatch.range.first, opts(L).moe_group_wide, &L);
+      ran_group = true;
+    }
   }
+  const bool pdl_preload = !ran_group && (q8_ready || staged_q8);
   const bool wrote_buf =
       ops->down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, mt, 0, dp4a, L,
-                dispatch.range, bias, &gt);
+                dispatch.range, bias, &gt, pdl_preload);
   if (wrote_buf && !dispatch.defer_reduce)
     launch_weighted_sum(sc->down_buf, ew, rows, top_k, H, out, ld_out, accumulate, L, packed_pdl(L), nullptr, eidx,
                         bias);
