@@ -393,7 +393,6 @@ if(MSVC)
   target_link_options(inkling2_test PRIVATE /STACK:8388608)
 endif()
 flyx_add_unit_test(strata_copy_bytes_test e2e/strata_copy_bytes_test.cpp)  # strata_copy_bytes_cuda: the GPU's tests
-flyx_add_unit_test(runtime_estimate_test e2e/runtime_estimate_test.cpp)  # runtime_estimate_cuda: the GPU's tests
 add_dependencies(inkling2_test flyx-cpu_ref)
 # Each run writes the models it reads: a directory of its own, so the two can run at once (ctest -j).
 flyx_register_test(inkling2_cpu_ref inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref cpu_ref)
@@ -630,10 +629,6 @@ flyx_register_test(copy_calendar copy_calendar_test)
 flyx_register_test(working_set working_set_test)
 flyx_register_test(file_reads file_reads_test)
 flyx_register_test(gemm_q8_tma_probe gemm_q8_tma_probe_test)
-# The exact expert selection and alignment checks use plain host data.
-add_executable(exact_expert_split_host_test backends/cuda/exact_expert_split_test.cpp)
-target_include_directories(exact_expert_split_host_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
-flyx_register_test(exact_expert_split_host exact_expert_split_host_test)
 flyx_register_test(host_link host_link_test)
 add_test(NAME parked_edit COMMAND parked_edit_test ${ASSETS}/tiny.flyx)
 set_tests_properties(parked_edit PROPERTIES FIXTURES_REQUIRED assets)
@@ -785,6 +780,8 @@ flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/d
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
+# Every backend ABI callback has a caller in core/ or apps/, and nothing compares abi_version but for equality.
+flyx_add_py_test(abi ${CMAKE_SOURCE_DIR}/tools/check_abi.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.
@@ -996,7 +993,7 @@ if(TARGET flyx-cuda)
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_draft_experts draft_experts_test)
-  # The round graphs' room before expert_pack=publish packs the experts (no device): a plan no session counted priced
+  # The round graphs' room before the unified load packs the experts (no device): a plan no session counted priced
   # at its ceiling, no capture, the plan left to the first count after the pack; sequences, rounds and passes refused.
   add_executable(cuda_graph_pending_test backends/cuda/graph_pending_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
@@ -1060,31 +1057,6 @@ if(TARGET flyx-cuda)
                      ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
                      ${qwen4exp_assets}/qwen4exp_coder.gguf)
   set_tests_properties(strata_copy_bytes_cuda PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models;qwen4exp_models")
-  # The load estimate's session and prefill buffers (ABI 63) against the opened model's: the tiny Qwen3.5 (gated delta
-  # net layers among attention ones, alone and with its MTP layer), the tiny Llama in NVFP4, Inkling-2 (sliding
-  # windows), Qwen4Exp (with and without per-layer embeddings; its wide one at 8 of 32 experts, the rest mapped),
-  # gpt-oss (MXFP4 experts; sliding windows whose caches stay binary16 beside FP8 ones) and Gemma 4 (sliding layers
-  # beside global ones whose v is k's projection; with experts beside every MLP; with its assistant, whose layers
-  # read the target's K/V; E2B's and E4B's layers, per-layer inputs and global heads of 512, alone and with their
-  # assistant: the last three with binary16 caches only, which is all their open takes).
-  add_dependencies(runtime_estimate_test flyx-cuda)
-  flyx_register_test(runtime_estimate_cuda runtime_estimate_test cuda ${ASSETS}/tiny.flyx ${ASSETS}/tiny.flyx:mtp
-                     ${ASSETS}/tiny.flyx:dflash2 ${ASSETS}/tiny_dspine.flyx:dspine ${ASSETS}/tiny_eagle4.flyx:eagle4
-                     ${ASSETS}/tiny_llama_nvfp4.flyx
-                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf
-                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf+${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/dspark-tiny-q8.gguf:dspark
-                     ${qwen4exp_assets}/qwen4_plain.gguf
-                     ${qwen4exp_assets}/qwen4exp_coder.gguf
-                     ${qwen4exp_assets}/qwen4exp_coder.gguf+${qwen4exp_assets}/qwen4exp_dspark.gguf:dspark
-                     ${qwen4exp_assets}/qwen4exp_parent.gguf
-                     ${qwen4exp_assets}/qwen4exp_wide.gguf@8
-                     ${ASSETS}/tiny_gpt_oss_hd64.gguf
-                     ${ASSETS}/tiny_gemma4.gguf ${ASSETS}/tiny_gemma4_moe.gguf
-                     ${ASSETS}/tiny_gemma4.gguf+${ASSETS}/tiny_gemma4_assistant:mtp
-                     ${ASSETS}/tiny_gemma4_e.gguf
-                     ${ASSETS}/tiny_gemma4_e.gguf+${ASSETS}/tiny_gemma4_e_assistant:mtp)
-  set_tests_properties(runtime_estimate_cuda PROPERTIES FIXTURES_REQUIRED "assets;gguf_assets;inkling2_models;qwen4exp_models")
-
   # Packed block weights against the float64 backend on the same files; the generic regions too.  Programmatic
   # dependent launch (each kernel starts while the one before finishes) on and off: the same tokens.  Whatever the
   # GPU's table makes the default is one of the two, so neither these nor the golden tests below run it a third time.

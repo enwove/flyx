@@ -206,14 +206,13 @@ class WeightLoader {
   // Several linears with the same K stacked by rows (one GEMM computes them all; packed blocks: one GEMM per run
   // of neighbouring tensors of one block type, each run one matrix, on the shared input).
   Lin lin_stack(const std::vector<int>& ws, int* rows_out = nullptr, const std::vector<RowOrder>& orders = {});
-  // A 3D stacked MoE expert weight [E, N, K] (NVFP4 with optional per-expert scale2, packed GGML blocks, or bf16).
-  ExpertMat expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive = true,
-                       size_t layer_max_stride = 0);
+  // A 3D stacked MoE expert weight [E, N, K] (NVFP4 with optional per-expert scale2, packed GGML blocks, or bf16),
+  // every expert on the device (a drafter's: the target's experts bind through the paged slab).
+  ExpertMat expert_mat(int w) { return expert_mat(std::vector<int>{w}); }
   // [E, N_i, K] weights stacked expert by expert (gate and up stored apart, as one gate|up matrix).  first_scales:
   // parts with per-expert scales of their own are stacked under the first's, the caller taking the others' ratios to
   // them elsewhere.
-  ExpertMat expert_mat(const std::vector<int>& ws, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold,
-                       bool pinned_archive = true, size_t layer_max_stride = 0, bool first_scales = false);
+  ExpertMat expert_mat(const std::vector<int>& ws, bool first_scales = false);
   // The same packed experts (NVFP4 or GGML blocks, every expert of the layer, one weight or a stack as expert_mat's)
   // laid straight into the paged expert_group objects `dest` names (expert_group_destination: paged_group_offsets'
   // planes, each group's experts at its plane + (e - first) x stride, logical order), without a whole-layer plane:
@@ -320,7 +319,6 @@ class WeightLoader {
     std::map<std::vector<int>, Lin> lins;     // linears uploaded once (shared across loop passes)
   };
   DenseCache dense_;
-  std::unordered_map<int, std::shared_ptr<ColdMatrix>> cold_experts_;
   std::map<std::vector<int>, std::string> mixed_;  // lin_stack's stacks of several formats, for finish()'s report
   std::map<std::vector<int>, ExpertMat> experts_;  // 3D expert tensors uploaded once (shared across loop passes)
   std::unique_ptr<PackedQuantScratch> packed_scratch_;

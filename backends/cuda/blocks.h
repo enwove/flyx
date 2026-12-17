@@ -512,7 +512,6 @@ enum RelLora { kRelLoraQ = 0, kRelLoraGate, kRelLoraRel, kRelLoraK, kRelLoraV, k
 
 // Sparse MoE block (Inkling-2's with AttnRes, optional cross-pass loop control, SiTU activation and post ShortConv;
 // gpt-oss's with biases and its own activation).
-struct ColdMatrix;
 struct PagedExpertLayer;
 // One paged expert_group object (Class 4) bound to a MoeBlock: fixed-VA device views (or host_read pointers)
 // for a contiguous slice of physical expert slots [first_expert, first_expert + count).
@@ -568,7 +567,7 @@ struct MoeBlock {
   // a_out down's, an expert's own [E, rank, inter]; b gate's and up's an expert's own [E, inter, rank], down's shared
   // [hidden, rank]; experts in their logical order (RowBufs::lora_ids, never a mapped layer's slots).  Its experts run
   // unfused (its sublayer boundaries fused: moe_layer) and on the GPU (resident or read from their mapped pages), never
-  // on the CPU (load_layout.cpp cpu_refusal).
+  // on the CPU.
   Adapters lora;
   // Paged Class 4 (expert_group) state, populated by paged::bind_paged_weights:
   // when non-empty, moe_layer executes exclusively through paged_groups (no MappedExpertPair / prefill_ring_).

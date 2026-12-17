@@ -1145,10 +1145,10 @@ void gemma4_placed(const std::string& dir) {
       {"gemma4_moe", json::array({streamed, host_experts}), "its dense weights streamed, 2 of 8 experts on the host"},
       {"gemma4", json::array({streamed}), "its dense weights streamed"},
   };
-  // The load's prompt-pass layout (the allocator's layers, prepared at load from the plan) and what the open model
-  // holds on the card (opened_placement): the plan applied, not only its tokens kept.
+  // The load's prompt-pass layout (the allocator's layers, prepared at load from the plan): the plan applied, not only
+  // its tokens kept.
   struct Placed {
-    int streamed_layers = 0, host_expert_layers = 0, gpu_experts = -1;
+    int streamed_layers = 0, host_expert_layers = 0;
   };
   auto placed_of = [](Engine& e) {
     Placed out;
@@ -1156,9 +1156,6 @@ void gemma4_placed(const std::string& dir) {
       out.streamed_layers += !l.dense_on_device;
       out.host_expert_layers += l.total_experts > 0 && l.resident_experts < l.total_experts;
     }
-    flyx_opened_placement p{};
-    if (e.api()->opened_placement && e.api()->opened_placement(e.bmodel(), &p) == 0)
-      out.gpu_experts = p.gpu_experts_per_layer;
     return out;
   };
   for (const Case& c : cases) {
@@ -1176,11 +1173,10 @@ void gemma4_placed(const std::string& dir) {
       const Placed got = placed_of(*placed);
       const int layers = int(placed->plan_allocator().active_layers().size());
       // The rules name every layer; the load's walk may keep a few whole (6 of 8 placed on the tiny models).
-      check(layers > 0 && (got.streamed_layers > 0) == streamed_rule && (got.host_expert_layers > 0) == host_rule &&
-                (!host_rule || got.gpu_experts == 6),
+      check(layers > 0 && (got.streamed_layers > 0) == streamed_rule && (got.host_expert_layers > 0) == host_rule,
             what + ": the plan applied (of " + std::to_string(layers) + " layers " +
                 std::to_string(got.streamed_layers) + " streamed, " + std::to_string(got.host_expert_layers) +
-                " with experts on the host; " + std::to_string(got.gpu_experts) + " experts a layer on the card)");
+                " with experts on the host)");
       check(tokens(*placed) == want, what + (lookup ? ", prompt lookup's rounds" : "") + ": full residency's tokens");
     }
   }
@@ -1343,22 +1339,11 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
 // host memory in the prompts' passes (then prompt lookup's rounds, decode returning to the solved layout), and the
 // attention layers streamed beside every expert on the GPU (the prompt passes in which Pass::next_fused_attn leaves a
 // streamed attention its own norm; the norm the MoE layer would compute gives the same bits, so this holds the
-// tokens, not which of the two ran) and beside the host experts.  The prefill warm-up the backend names
-// (warm_prefill_rows, ABI 88): passes of 256 rows, then twice as many up to the longest, past the rows prefilled,
-// where the live plan keeps every weight on the GPU; none where it leaves one off (asked before the first request,
-// whose decode moves to the solved layout).
+// tokens, not which of the two ran) and beside the host experts.
 void gpt_oss_placed(const std::string& dir) {
   const std::string path = dir + "/tiny_gpt_oss_wide.gguf";
   const auto prompts = make_repeated_prompts(0, 256);
   auto tokens = [&](Engine& e) { return tokens_for_prompts(e, prompts); };
-  // The passes the backend names for a load's warm-up, given the longest pass, the alignment and the rows prefilled.
-  auto warm = [](Engine& e, int32_t longest, int32_t align, int32_t prefilled) {
-    int32_t out[32] = {};
-    const auto* api = e.api();
-    const int32_t n = api->warm_prefill_rows ? api->warm_prefill_rows(e.bmodel(), longest, align, prefilled, out, 32)
-                                             : -1;
-    return n < 0 ? std::vector<int32_t>{-1} : std::vector<int32_t>(out, out + n);
-  };
   // A load whose prompt passes keep the objects `rules` name as they say (the rest resident), in passes of `how`'s rows.
   auto placed = [&](const json& rules, Load how) {
     flyx::test::PlacementPlan plan(how.prefill_chunk, rules);
@@ -1368,22 +1353,12 @@ void gpt_oss_placed(const std::string& dir) {
     if (!e) throw std::runtime_error("tiny gpt_oss wide, placed by " + rules.dump() + ": " + why);
     return e;
   };
-  const std::vector<int32_t> doubling = {256, 512, 1024, 2048, 4096, 8192};
-  {
-    auto resident = engine(path, "cuda", {.prefill_chunk = 64});
-    check(warm(*resident, 8192, 1, 64) == doubling && warm(*resident, 300, 1, 40) == std::vector<int32_t>({256, 300}) &&
-              warm(*resident, 3000, 64, 256) == std::vector<int32_t>({512, 1024, 2048, 2944}) &&
-              warm(*resident, 64, 1, 64).empty(),
-          "tiny gpt_oss wide, every weight on the GPU: the backend names the warm-up's passes, 256 rows doubling to "
-          "the longest, aligned, past the rows prefilled");
-  }
   const auto want = tokens(*engine(path, "cuda", {.prefill_chunk = 64}));
   // A hand plan's expert groups are of 8 experts (Engine::default_expert_group_size): part 1 is experts 8 to 15.
   const json host_experts = {{"kind", "expert_group"}, {"parts", {1}}, {"keep", "host_read"}};
   const json streamed_layers = {{"kind", "dense_weights"}, {"keep", "streamed"}};
   {
     auto e = placed(json::array({host_experts}), {.prefill_chunk = 64});
-    check(warm(*e, 8192, 1, 64).empty(), "tiny gpt_oss wide, 8 of 16 experts read from host memory: no warm-up named");
     check(tokens(*e) == want,
           "tiny gpt_oss wide, 8 of 16 experts read from host memory in its prompt passes: full residency's tokens");
   }
@@ -1396,7 +1371,6 @@ void gpt_oss_placed(const std::string& dir) {
                              (host ? "8 of 16 experts on the GPU" : "every expert on the GPU");
     auto e = placed(host ? json::array({streamed_layers, host_experts}) : json::array({streamed_layers}),
                     {.prefill_chunk = 64});
-    check(warm(*e, 8192, 1, 64).empty(), what + ": no warm-up named");
     check(tokens(*e) == want, what + ": full residency's tokens");
   }
 }

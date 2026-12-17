@@ -60,15 +60,23 @@ inline TinyVlmPlans materialize_tiny_vlm(const flyx_backend_api* api, flyx_bmode
   req.phase = ManifestPhase::prefill;
   req.rows = req.pass_rows = 64;
   req.context = 256;
-  flyx_prefill_workspace ws{};
-  check(api->prefill_workspace_budget(bm, 128, FLYX_PROGRAM_ORDER_PASS_BY_PASS, &ws) == 0,
-        name + ": prefill workspace");
+  // The row buffers of a 128-row pass-by-pass prefill (the quote reads the program's width and order alone).
+  const flyx_node embed{FLYX_NODE_RUN, 0, 0, 0};
+  flyx_program pass{};
+  pass.phase = FLYX_PHASE_PREFILL;
+  pass.max_rows = 128;
+  pass.n_nodes = 1;
+  pass.nodes = &embed;
+  pass.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  uint64_t workspace = 0, carried_per_row = 0;
+  check(api->prefill_workspace(bm, &pass, &workspace, &carried_per_row) == 0,
+        name + ": prefill workspace: " + std::string(api->last_error()));
   ResourceManifest m0 = make_manifest(nullptr);
   flyx::plan::WalkPlan wp0 = flyx::plan::floor_plan(m0);
   wp0.keep.assign(m0.objects.size(), flyx::plan::Keep::resident);
   const auto wr0 = flyx::plan::walk(m0, wp0);
   std::vector<uint64_t> probed(m0.objects.size(), 0);
-  auto flat3 = flyx::plan::flatten_resource_plan(m0, wr0, req, ws.workspace_bytes, nullptr, &wp0, nullptr);
+  auto flat3 = flyx::plan::flatten_resource_plan(m0, wr0, req, workspace, nullptr, &wp0, nullptr);
   flyx_res_layout reserve_layout = flat3.make_layout();
   reserve_layout.out_object_bytes = probed.data();
   check(api->reserve_resources(bm, &reserve_layout) == 0,
@@ -78,7 +86,7 @@ inline TinyVlmPlans materialize_tiny_vlm(const flyx_backend_api* api, flyx_bmode
   wp.keep.assign(m.objects.size(), flyx::plan::Keep::resident);
   const auto wr = flyx::plan::walk(m, wp);
   TinyVlmPlans out;
-  out.prefill = flyx::plan::flatten_resource_plan(m, wr, req, ws.workspace_bytes, nullptr, &wp, nullptr);
+  out.prefill = flyx::plan::flatten_resource_plan(m, wr, req, workspace, nullptr, &wp, nullptr);
   const flyx_res_layout place_layout = out.prefill.make_layout();
   check(api->place_weights(bm, &place_layout) == 0,
         name + ": place_weights: " + std::string(api->last_error()));

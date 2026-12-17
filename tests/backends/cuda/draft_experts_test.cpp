@@ -4,7 +4,6 @@
 // is fewer bits; an estimate's views size them (the file's data, the new type's bytes), an open's hold blocks that
 // decode near the file's values, the same bits on any number of threads, released after bind with the views kept;
 // auto holds them so only where the load sheds experts.
-#include <climits>
 #include <cmath>
 #include <cstring>
 #include <new>
@@ -97,10 +96,9 @@ struct Desc {
   }
 };
 
-BackendOptions with(int draft_experts, int gpu_experts = INT_MAX) {
+BackendOptions with(int draft_experts) {
   BackendOptions o{};
   o.draft_experts = draft_experts;
-  o.gpu_experts = gpu_experts;
   return o;
 }
 
@@ -114,16 +112,16 @@ int main() {
   check(draft_expert_weights(d, FLYX_DT_GGML_Q5_K).empty(), "a type that is not written: none");
 
   // auto: as stored where every expert stays on the GPU, the measured type where the load sheds some
-  check(draft_expert_dtype(d, with(-1)) == 0, "auto with every expert resident: as stored");
-  check(draft_expert_dtype(d, with(-1, 2)) == kDraftExpertsAutoType, "auto beside a split: the measured type");
-  check(draft_expert_dtype(d, with(0, 2)) == 0, "exact: as stored");
+  check(draft_expert_dtype(d, with(-1), false) == 0, "auto with every expert resident: as stored");
+  check(draft_expert_dtype(d, with(-1), true) == kDraftExpertsAutoType, "auto beside a split: the measured type");
+  check(draft_expert_dtype(d, with(0), true) == 0, "exact: as stored");
   DraftExperts none;
-  check(!draft_experts(d, with(0, 2), true, &none) && none.tensors == 0, "exact: nothing held");
+  check(!draft_experts(d, with(0), true, true, &none) && none.tensors == 0, "exact: nothing held");
 
   for (int dtype : {FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ4_XS}) {
     const std::string name = dtype == FLYX_DT_GGML_Q4_K ? "Q4_K" : "IQ4_XS";
     DraftExperts sized, held, again;
-    check(draft_experts(d, with(dtype), false, &sized), name + ": an estimate's views");
+    check(draft_experts(d, with(dtype), false, false, &sized), name + ": an estimate's views");
     check(sized.tensors == 3 && sized.dtype == dtype && sized.bytes.empty(), name + ": three tensors, sized only");
     check(sized.desc.weights == sized.weights.data() && sized.desc.n_weights == d.n_weights &&
               sized.desc.blocks == d.blocks,
@@ -143,7 +141,7 @@ int main() {
     for (int w : {0, 1, 2, 6, 7}) others = others && sized.desc.weights[w].t == d.weights[w].t;
     check(others, name + ": the target's weights and the routers untouched");
 
-    check(draft_experts(d, with(dtype), true, &held) && draft_experts(d, with(dtype), true, &again),
+    check(draft_experts(d, with(dtype), false, true, &held) && draft_experts(d, with(dtype), false, true, &again),
           name + ": an open's blocks");
     bool same = held.bytes.size() == 3;
     for (size_t i = 0; same && i < 3; ++i) same = held.bytes[i] == again.bytes[i];
@@ -168,8 +166,8 @@ int main() {
     const flyx_tensor_view* file = d.weights[3].t;
     const uint64_t want = fingerprint_tensor(kFingerprintSeed, file, false);
     DraftExperts sized, held;
-    draft_experts(d, with(FLYX_DT_GGML_IQ4_XS), false, &sized);
-    draft_experts(d, with(FLYX_DT_GGML_IQ4_XS), true, &held);
+    draft_experts(d, with(FLYX_DT_GGML_IQ4_XS), false, false, &sized);
+    draft_experts(d, with(FLYX_DT_GGML_IQ4_XS), false, true, &held);
     check(fingerprint_tensor(kFingerprintSeed, sized.desc.weights[3].t, false) == want &&
               fingerprint_tensor(kFingerprintSeed, held.desc.weights[3].t, false) == want,
           "an estimate's and an open's views fingerprint as the file's");

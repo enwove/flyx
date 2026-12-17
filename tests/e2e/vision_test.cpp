@@ -435,9 +435,6 @@ void test_chat_json_and_media_prefix() {
 }
 
 struct BackendRun {
-  uint64_t granularity = 0;
-  uint64_t estimated_gpu = 0;
-  uint64_t estimated_disk = 0;
   uint64_t weights_bytes = 0;
   std::vector<float> vision_embeds;
   std::vector<int32_t> plain_tokens;
@@ -459,7 +456,6 @@ uint64_t measure_weights_bytes(const char* name, const TinyVlm& vlm, int32_t vis
   CHECK(open_backend(eo, &lib, &api, &info, &err), std::string(name) + ": " + err);
   flyx_open_options oo{};
   oo.max_ctx = 256;
-  if (std::string(name) == "cuda") oo.options = "paged_skeleton=1";
   oo.kv_fp8 = 0;
   oo.vision_device = vision_dev;
   oo.vision_quant = vision_quant;
@@ -488,8 +484,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   flyx_open_options oo{};
   oo.max_ctx = 256;
   oo.kv_fp8 = 0;
-  const std::string options = (std::string(name) == "cuda" ? "paged_skeleton=1," : "") + eo.backend_options;
-  oo.options = options.c_str();
+  oo.options = eo.backend_options.c_str();
   oo.vision_device = vision_dev;
   oo.vision_quant = vision_quant;
   flyx_bmodel* bm = nullptr;
@@ -551,21 +546,6 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
 
   BackendRun res;
   res.weights_bytes = mem.weights;
-  res.granularity = mem.granularity;
-  if (api->estimate_load && vision_dev == FLYX_VISION_DEV_GPU) {
-    auto estimate = [&](int placement, uint64_t free) {
-      auto opts = oo;
-      opts.vision_device = placement;
-      flyx_load_estimate e{};
-      CHECK(api->estimate_load(&vlm.desc, &opts, free, info.mem_total, &e) == 0, "vision estimate");
-      return e;
-    };
-    res.estimated_gpu = estimate(FLYX_VISION_DEV_GPU, info.mem_free).weights_bytes;
-    res.estimated_disk = estimate(FLYX_VISION_DEV_DISK, info.mem_free).weights_bytes;
-    CHECK(estimate(FLYX_VISION_DEV_AUTO, 0).vision_device == FLYX_VISION_DEV_DISK &&
-              estimate(FLYX_VISION_DEV_AUTO, 16000000000ull).vision_device == FLYX_VISION_DEV_GPU,
-          "AUTO placement reflects room after the model and vision weights");
-  }
   if (api->vision_room) {  // ABI 82: CUDA's tiny encoder fits whole (every row its plan was lowered with); cpu_ref's
     int32_t room = -1;      // buffers are host memory (no bound without its option vision_room)
     const int32_t whole = std::string(name) == "cpu_ref" ? INT32_MAX : 64;
@@ -884,7 +864,6 @@ void test_invalid_vision_modes(const char* backend) {
     attn.rope_mode = rope;
     flyx_open_options opts{};
     opts.max_ctx = 256;
-    if (std::string(backend) == "cuda") opts.options = "paged_skeleton=1";
     flyx_bmodel* model = nullptr;
     flyx_plan* plan = nullptr;
     CHECK(api->open(&vlm.desc, &opts, &model) == 0, api->last_error());
@@ -1010,16 +989,9 @@ void test_tiny_vlm_backends() {
   CHECK(disk_preq8.vision_embeds == gpu_preq8.vision_embeds, "pre-quantized Q8_0 disk != gpu");
   CHECK(gpu_preq8.plain_tokens == ref_preq8.plain_tokens, "pre-quantized Q8_0 greedy tokens differ");
 
-  // The estimate packs text and vision in one arena. Skeletons page text separately, so
-  // the vision-only arena can cost one additional allocation granule.
   for (const BackendRun* run : {&gpu, &gpu_q8, &gpu_fp4, &gpu_preq8})
-    CHECK(run->weights_bytes >= text_vram && run->estimated_gpu >= run->estimated_disk &&
-              run->weights_bytes > text_vram && run->weights_bytes - text_vram <=
-                  run->estimated_gpu - run->estimated_disk + run->granularity &&
-              run->weights_bytes - text_vram >= run->estimated_gpu - run->estimated_disk,
-          "resident vision weight delta matches estimate_load: " + std::to_string(run->weights_bytes) + " - " +
-              std::to_string(text_vram) + " vs " + std::to_string(run->estimated_gpu) + " - " +
-              std::to_string(run->estimated_disk));
+    CHECK(run->weights_bytes > text_vram, "resident vision weights take device memory beside the text's: " +
+                                              std::to_string(run->weights_bytes) + " vs " + std::to_string(text_vram));
 
   // Hybrid GDN + MRoPE Attn + Vision (exercises prefill_align=64, intra-pass snap_rope_delta, FLYX_PREFILL_SNAP_NONE)
   TinyVlm hybrid(false, true, /*include_gdn=*/true);

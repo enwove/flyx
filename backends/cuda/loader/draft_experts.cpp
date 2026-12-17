@@ -146,12 +146,13 @@ void requantize(const flyx_tensor_view& src, int dtype, uint8_t* out, size_t thr
   if (failed) std::rethrow_exception(failed);
 }
 
-int draft_expert_dtype(const flyx_model_desc& d, const BackendOptions& o) {
+int draft_expert_dtype(const flyx_model_desc& d, const BackendOptions& o, bool sheds_experts) {
   if (o.draft_experts >= 0) return o.draft_experts;
   // auto: only a load that sheds target experts for the drafter gains from a smaller one; where every expert stays on
   // the GPU the file's bits draft best.
+  if (!sheds_experts) return 0;
   for (int i = 0; i < d.n_blocks; ++i)
-    if (d.blocks[i].kind == FLYX_BLOCK_MOE && o.gpu_experts < d.blocks[i].moe.n_experts) return kDraftExpertsAutoType;
+    if (d.blocks[i].kind == FLYX_BLOCK_MOE && d.blocks[i].moe.n_experts > 0) return kDraftExpertsAutoType;
   return 0;
 }
 
@@ -182,8 +183,9 @@ std::vector<int> draft_expert_weights(const flyx_model_desc& d, int dtype) {
   return out;
 }
 
-bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill, DraftExperts* out) {
-  const int dtype = draft_expert_dtype(d, o);
+bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool sheds_experts, bool fill,
+                   DraftExperts* out) {
+  const int dtype = draft_expert_dtype(d, o, sheds_experts);
   const std::vector<int> ws = draft_expert_weights(d, dtype);
   if (ws.empty()) return false;
   DraftExperts& de = *out;

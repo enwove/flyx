@@ -89,10 +89,12 @@ void expert_path_times(const PathRates& r, int round_rows, double* mapped, doubl
                        double gu_share = 2.0 / 3.0);
 void expert_path_times(const PathRates& r, double* mapped, double* hybrid, double* cpu);
 
-// What of an MoE layer no cold-expert path takes, with commas between; empty where one may take it (load_layout.h,
-// which declares it too, names the texts and says why).  Its definition is expert_path.cpp's, which the device-free
-// tests compile without load_layout.cpp: declared here so that file sees its own declaration.  Such a layer has no
-// cold expert at any split, so nvfp4_expert_offload, nvfp4_expert_gu_share and expert_path_ticket_eligible count none.
+// What of an MoE layer no cold-expert path takes: "GELU experts", "a per-expert route scale", "a router norm of its
+// own", "an MLP beside the experts", "a norm after the experts", "a norm after their sum", with commas between them;
+// empty where a cold path may take the layer.  The cold paths' kernels and the CPU's arithmetic were written for
+// SwiGLU's kinds, routes weighted as the router gives them from the experts' own normed rows, and a sum that is the
+// block's output; none has run a layer with one of these.  Such a layer has no cold expert at any split, so
+// nvfp4_expert_offload and nvfp4_expert_gu_share count none.
 std::string cold_refusal(const flyx_moe_block& f);
 // Whether NVFP4 planes (GGUF NVFP4 experts) hold at least half of the bytes of the model's offloadable experts, gate|up
 // and down, and some experts are left past the residency cap: the layers the CPU path computes (a stored gate|up, or
@@ -143,17 +145,8 @@ PathRates expert_path_rates(const BackendOptions& o, const char** source = nullp
 uint64_t expert_path_machine_key(const BackendOptions& o);
 
 // o's NVFP4 decode options where left to auto (nvfp4_decode_for over nvfp4_expert_file(d)); the given ones as they
-// are.  Before resolve_expert_path, whose auto reads the CPU-side rates of the order and rounds this gives.  why: what
-// auto chose, for the verbose report ("" where nothing was left to auto).
+// are.  why: what auto chose, for the verbose report ("" where nothing was left to auto).
 void resolve_nvfp4_decode(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr);
-
-// Removed with the GPU-bits reproduction kernels in Gate 4: no CPU arithmetic reproduces the mapped path's bits
-// anymore (cpu_path_bit_identical was its check). The CPU path always uses its own arithmetic; see cpu_path_moves_tokens
-// (loader/bind.cpp) and resolve_expert_path's plain-shape pricing (expert_path_rates.cpp).
-
-// Whether this model, option set, and decode round width can actually use the deferred ticketed CPU handoff at
-// runtime (matching load_layout.cpp placement_blocks and hybrid_moe.cpp direct/ticketed/deferred gates).
-bool expert_path_ticket_eligible(const flyx_model_desc& d, const BackendOptions& o, int round_rows);
 
 // Test hook: when non-null, expert_path_rates returns *rates (with active order/round selection applied) without
 // probing or touching disk.  Pass nullptr to restore normal behavior.
@@ -175,17 +168,13 @@ void expert_path_probe_cap_error_for_test(int cuda_error);
 uint64_t expert_path_rates_key_for_test(const BackendOptions& o);
 
 // Check whether a CPU cold-expert plan of `bytes` host memory fits the host-room and (on Windows) commit-headroom
-// guards (device_vram: hypothetical VRAM budget for estimate_load, 0 queries live free VRAM).  Returns true when
+// guards (device_vram: a hypothetical VRAM budget, 0 queries live free VRAM).  Returns true when
 // allowed; false when refused (populating *why if non-null).
 bool check_cpu_path_host_commit(const BackendOptions& o, uint64_t bytes, uint64_t device_vram = 0,
                                 std::string* why = nullptr);
 
-// o's path: expert_path, or with auto (neither expert_direct nor expert_hybrid given) the choice above where the
-// model's offload is NVFP4 expert offload over mapped pages; it sets expert_direct and expert_hybrid.  why: what was
-// chosen and from what, for the verbose report ("" where auto left the options as they were).  held_pinned: pinned
-// bytes held by already-open models that will close before this load; device_vram: hypothetical VRAM budget for
-// estimate_load (0 queries live free VRAM).
-void resolve_expert_path(const flyx_model_desc& d, BackendOptions* o, std::string* why = nullptr,
-                         size_t held_pinned = 0, uint64_t device_vram = 0);
+// o's path: expert_path=mapped clears expert_hybrid, hybrid sets it (at least 1); auto leaves it as given.  why: what
+// the option chose, for the verbose report ("" under auto).
+void resolve_expert_path(BackendOptions* o, std::string* why = nullptr);
 
 }  // namespace flyx::cuda

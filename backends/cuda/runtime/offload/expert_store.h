@@ -6,56 +6,14 @@
 #include <vector>
 
 #include "backends/cuda/kernels/hybrid_mailbox.h"
-#include "backends/cuda/runtime/offload/expert_archive.h"
+#include "backends/cuda/loader/layout.h"
 
 struct flyx_bmodel;
 namespace flyx::cuda {
-class RowPool;
-struct Pass;
-struct MoeBlock;
-struct MoeScratch;
-struct ExpertMat;
 
 struct ColdQ8 {
   int8_t q[32];
   float d;
-};
-
-// Bound the pinned buffers and scratch by chunk size, independently of prompt length.
-struct ColdShape {
-  static constexpr int chunk = FLYX_MAX_ROWS;
-  size_t bank_bytes = 0, archive_bytes = 0;
-  // Option prefill_layer_major: the largest cold bank for gate or stacked gate|up (0), down (1), and separate up
-  // (2), each staged whole for all of the pass's sub-passes (hybrid_hold_prefill).
-  size_t layer_bytes[3] = {};
-  size_t slot_bytes(int i) const {
-    if (i == 2) return bounce ? 0 : layer_bytes[i];
-    return bounce ? bank_bytes : std::max(bank_bytes, layer_bytes[i]);
-  }
-  size_t staging_bytes() const { return size_add(size_add(slot_bytes(0), slot_bytes(1)), slot_bytes(2)); }
-  bool bounce = false;
-  size_t inputs = 0, pairs = 0, outputs = 0, activations = 0;
-  void include(int hidden, int inter, int top_k) {
-    size_t count = size_mul(chunk, size_t(top_k));
-    pairs = std::max(pairs, count);
-    inputs = std::max(inputs, size_mul(chunk, size_t(hidden)));
-    outputs = std::max(outputs, size_mul(count, size_t(hidden)));
-    activations = std::max(activations, size_mul(count, size_t(inter)));
-  }
-  size_t device_bytes() const {
-    return size_add(size_mul(size_add(outputs, size_mul(2, pairs)), sizeof(float)), staging_bytes());
-  }
-  size_t quant_bytes() const { return size_mul((inputs + 31) / 32 + (activations + 31) / 32, sizeof(ColdQ8)); }
-  size_t pinned_bytes() const {
-    const size_t staging_host = bounce ? staging_bytes() : archive_bytes;
-    return size_add(pairs ? sizeof(uint32_t) : 0,
-                    size_add(size_mul(size_add(inputs, outputs), sizeof(float)),
-                             size_add(size_mul(pairs, sizeof(int)), staging_host)));
-  }
-  size_t pageable_bytes() const {
-    return size_add(bounce ? archive_bytes : 0,
-                    size_add(quant_bytes(), size_add(size_mul(activations, sizeof(float)), size_mul(pairs, sizeof(int)))));
-  }
 };
 
 enum class CpuIsa { scalar, avx2, avx512 };
@@ -133,78 +91,6 @@ inline size_t cold_split_scratch_bytes(int cols) { return size_t((cols + 31) / 3
 // The CPU path's gate|up activation of n columns as situ_exact.h computes it (moe_situ=exact: within 8 ulp of float64);
 // built where nothing fuses its roundings (cold_q8.cpp).
 void cold_situ_exact(const float* gate, const float* up, int n, float beta, float linear_beta, float* out);
-
-// Pageable, model-owned copy of the cold experts' file blocks and per-expert scales. The ABI caller may
-// unmap the source immediately after open.
-struct ColdMatrix {
-  int first, cold_count, rows, cols, dtype;
-  size_t stride;
-  bool q8, a16h, nvfp4;
-  CpuIsa max_isa = CpuIsa::avx512;
-  QuantDot quant_dot = nullptr;
-  FloatDot float_dot = nullptr;
-  ExpertKernel kernel = nullptr, shared_kernel = nullptr;
-  // ggml: GGUF NVFP4, and Q8_0 on 8-bit inputs, in llama.cpp's CPU arithmetic (cold_ggml_kernel), the default with
-  // expert_cpu_kernels; the inputs then go through quantize_ggml_q8_0 rather than prepare.
-  bool ggml = false;
-  // exact_situ: the gate|up activation as situ_exact.h computes it (moe_situ=exact, within 8 ulp of float64).
-  bool exact_situ = false;
-  bool uses_quant() const { return quant_dot != nullptr; }
-  // fast: expert_cpu_kernels; exact: moe_situ=exact. (expert_cpu_order=gpu and expert_cpu_planes were removed with
-  // the GPU-bits reproduction kernels in Gate 4: the options still parse as deprecated no-ops, the CPU path always
-  // uses its own arithmetic now.)
-  void resolve(int simd, bool integer, bool fast = false, bool exact = false);
-  std::vector<uint8_t> data;
-  std::vector<float> scales;
-  struct DevicePlanes {
-    void* payload = nullptr;
-    void* scale = nullptr;
-    float* gains = nullptr;
-  } resident;
-  void exchange(int hot_slot, int cold_slot, int total, uint8_t* bounce);
-  ColdMatrix(const flyx_weight& w, int hot, const ExpertLayout& layout, bool keep_data = true);
-  size_t bytes() const { return data.size() + scales.size() * sizeof(float); }
-  void prepare(float* input, bool vector_nvfp4) const;
-  // The 8-bit inputs of quant_dot: ggml's Q8_0 blocks (ggml) or the GPU's q8 groups (prepare_cold_q8).
-  void quantize(const float* input, ColdQ8* out) const;
-  struct Groups {
-    const int* ids;      // physical expert for each routed slot
-    const int* slots;    // cold slots grouped by expert
-    const int* offsets;  // group count plus one entries
-    int count, top_k;
-  };
-  void project_tile(int expert, int r0, int r1, const int* slots, int count, int divisor, const float* values,
-                    const ColdQ8* quant, float* out, size_t ld_out) const;
-  void project(RowPool& pool, const Groups& groups, bool gate_up, float beta, float linear_beta, const float* values,
-               const ColdQ8* quant, float* output, const ColdMatrix* up = nullptr, const float* up_values = nullptr,
-               const ColdQ8* up_quant = nullptr) const;
-  // Output columns [j0, j1) of one group's expert (SiTU columns for gate|up), for every row of the group.
-  void project_columns(const Groups& groups, int group, int j0, int j1, bool gate_up, float beta, float linear_beta,
-                       const float* values, const ColdQ8* quant, float* output, const ColdMatrix* up = nullptr,
-                       const float* up_values = nullptr, const ColdQ8* up_quant = nullptr) const;
-};
-
-// One layer visit's cold experts on ColdPool (expert_cpu_pool): every expert's gate|up columns, then its down rows,
-// in small tasks of one batch; an expert's down tasks start once its gate|up tasks are done and the last of them has
-// prepared the down inputs (prepare_down(slot) for each of its slots), so the visit has no barrier between the two
-// projections.  Each output is the one ColdMatrix::project computes.
-struct ColdVisit {
-  const ColdMatrix* gate_up;
-  const ColdMatrix* down;
-  ColdMatrix::Groups groups;
-  float beta, linear_beta;
-  const float* values;
-  const ColdQ8* quant;
-  float* act;  // gate|up's output, down's input
-  const ColdQ8* down_quant;
-  float* output;
-  std::function<void(int slot)> prepare_down;
-  const ColdMatrix* up = nullptr;
-  const float* up_values = nullptr;
-  const ColdQ8* up_quant = nullptr;
-};
-class ColdPool;
-void cold_visit(ColdPool& pool, const ColdVisit& visit);
 
 float cold_dot_limited(int dtype, const uint8_t* row, const float* input, int cols, CpuIsa max_isa);
 float cold_dot(int dtype, const uint8_t* row, const float* input, int cols);

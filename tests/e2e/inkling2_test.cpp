@@ -1906,8 +1906,7 @@ void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const s
       }
     }
   }
-  for (const std::string option : {"gpu_experts=4", "expert_path=cpu", "expert_adapt=1", "expert_hybrid_share=100",
-                                   "expert_profile=learned", "prefill_layer_major=auto"}) {
+  for (const std::string option : {"expert_path=cpu", "expert_profile=learned"}) {
     Engine e;
     EngineOptions opt;
     opt.backend = "cuda";
@@ -1915,6 +1914,18 @@ void test_paged_experts(const std::filesystem::path& dir, TinySpec spec, const s
     std::string err;
     check(!e.load(model.string(), opt, &err) && err.find(option.substr(0, option.find('='))) != std::string::npos,
           "explicit refusal of " + option + ": " + err);
+  }
+  // The retired loaders' options: no backend takes them.
+  for (const std::string option :
+       {"gpu_experts=4", "expert_adapt=1", "expert_hybrid_share=100", "prefill_layer_major=auto"}) {
+    Engine e;
+    EngineOptions opt;
+    opt.backend = "cuda";
+    opt.backend_options = option;
+    std::string err;
+    check(!e.load(model.string(), opt, &err) && err.find("unknown option") != std::string::npos &&
+              err.find(option.substr(0, option.find('='))) != std::string::npos,
+          "retired " + option + " is an unknown option: " + err);
   }
 }
 
@@ -2827,8 +2838,7 @@ int main(int argc, char** argv) {
           check(!plain->forced_shape_active(),
                 "inkling2 zero-legacy guard (" + tag + " plain): zero legacy forced_shape");
           flyx_memory_info mi{};
-          check(plain->api()->memory && plain->api()->memory(plain->bmodel(), &mi) == 0 && !mi.reclaimable_device &&
-                    !mi.reclaimable_pinned,
+          check(plain->api()->memory && plain->api()->memory(plain->bmodel(), &mi) == 0 && !mi.reclaimable_device,
                 "inkling2 zero-legacy guard (" + tag + " plain): zero legacy migration credits");
         }
         // Passes of 32 rows, where some restarts have no passes longer than a round's rows: the first case only.
@@ -2845,7 +2855,7 @@ int main(int argc, char** argv) {
                 "inkling2 zero-legacy guard (" + tag + " dspark): unified load & loop");
           flyx_memory_info mi{};
           check(drafted->api()->memory && drafted->api()->memory(drafted->bmodel(), &mi) == 0 &&
-                    !mi.reclaimable_device && !mi.reclaimable_pinned,
+                    !mi.reclaimable_device,
                 "inkling2 zero-legacy guard (" + tag + " dspark): zero legacy migration credits");
         }
         test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
@@ -2872,8 +2882,8 @@ int main(int argc, char** argv) {
         test_fused_rounds(path, "mixed experts", prompt, 3e-4, kCpuKlMixed);
       }
       // The q8 rounds with the exact SiTU on every NVFP4 and Q8_0 layer: the mapped path gives the resident bits at
-      // every placement, fused or not (Gate 4 removed the GPU-order CPU kernels: expert_cpu_order still parses but no
-      // longer moves the CPU path's arithmetic, which takes its own, covered below).
+      // every placement, fused or not (Gate 4 removed the GPU-order CPU kernels: the CPU path takes its own
+      // arithmetic, covered below).
       {
         TinySpec experts = spec;
         experts.gguf_experts = true;
@@ -2922,28 +2932,16 @@ int main(int argc, char** argv) {
       }
       if (run_section("core")) {
       {
-        auto held = [&](RoundMatrixCase round_case, const char* filename, uint64_t* estimated) {
+        auto held = [&](RoundMatrixCase round_case, const char* filename) {
           const auto path = dir / filename;
           write_tiny_inkling2(path, spec, false, 1001, round_case);
           auto e = load_engine(path.string(), "cuda");
-          flyx_device_info di{};
-          flyx_open_options oo{};
-          oo.max_ctx = e->options().max_ctx;
-          flyx_load_estimate est{};
-          check(e->api()->probe(&di) == 0 &&
-                    e->api()->estimate_load(&e->model().desc(), &oo, di.mem_free, di.mem_total, &est) == 0,
-                "estimate_load for tiny inkling2 round case");
-          *estimated = est.weights_bytes;
           return weight_bytes(*e);
         };
-        uint64_t est_exact = 0, est_inexact = 0;
-        const uint64_t exact = held(RoundMatrixCase::ExactBf16, "tiny_inkling2_exact_round.gguf", &est_exact);
-        const uint64_t inexact = held(RoundMatrixCase::OneLowBit, "tiny_inkling2_inexact_round.gguf", &est_inexact);
-        check(exact >= est_exact && inexact >= est_inexact && inexact >= exact &&
-                  exact - est_exact == inexact - est_inexact && exact - est_exact < (1ull << 20),
-              "tiny inkling2 exact and inexact round matrices match estimate_load (" + std::to_string(exact) + " vs " +
-                  std::to_string(est_exact) + ", " + std::to_string(inexact) + " vs " + std::to_string(est_inexact) +
-                  ")");
+        const uint64_t exact = held(RoundMatrixCase::ExactBf16, "tiny_inkling2_exact_round.gguf");
+        const uint64_t inexact = held(RoundMatrixCase::OneLowBit, "tiny_inkling2_inexact_round.gguf");
+        check(exact > 0 && inexact >= exact, "tiny inkling2 inexact round matrices hold at least the exact ones (" +
+                                                 std::to_string(inexact) + " vs " + std::to_string(exact) + ")");
       }
       // A softcap small enough to saturate: cap * tanh(z / cap) is the cap itself for every score well above the
       // cap, and the greedy choice the lowest token id of those, which a screen bounding z apart would have cut.  A

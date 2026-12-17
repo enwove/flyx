@@ -26,11 +26,10 @@ constexpr int kCtx = 8192;
 
 uint64_t g_room = 0;
 
-// A backend reporting optional speed copies must not let them inflate available session VRAM.
+// Weights the backend reports (640 MiB of them once optional copies) must not inflate available session VRAM.
 int fake_memory(flyx_bmodel*, flyx_memory_info* out) {
   *out = {};
-  out->speed = out->trimmable = 640 * kMiB;
-  out->weights = kWeights + out->speed;
+  out->weights = kWeights + 640 * kMiB;
   out->total = kTotal;
   out->free = plan::device_reserve(kTotal, os::gpu_memory_paged()) + g_room;
   return 0;
@@ -78,14 +77,7 @@ void cuda_heads(const std::string& model) {
     Engine e;
     std::string err;
     if (!e.load(model, o, &err)) return check(false, "CUDA load: " + err);
-    auto check_heads = [&] {
-      flyx_memory_info info{};
-      check(e.api()->memory(e.bmodel(), &info) == 0 && !info.speed && !info.trimmable,
-            std::string("no optional head copies with ") + opts);
-    };
-    check_heads();
     const auto tokens = decode(e);
-    check_heads();
     if (baseline.empty()) baseline = tokens;
     else check(tokens == baseline, "legacy head flags preserve tokens");
   }
@@ -110,7 +102,7 @@ void budget_without_trim(const std::string& model) {
   o.kv_method = "exact";
   o.kv_ram = int64_t(2) << 30;
   Engine e;
-  // 528 MiB required, 300 MiB free. A reported 640 MiB of copies cannot close this gap.
+  // 528 MiB required, 300 MiB free. The 640 MiB of reported weights beyond the model cannot close this gap.
   g_room = 300 * kMiB;
   const bool loaded = e.load(model, o, &err);
   check(!loaded && !e.bmodel() && err.find("--ctx 8192") != std::string::npos &&

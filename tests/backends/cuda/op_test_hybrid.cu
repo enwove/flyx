@@ -661,7 +661,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
 
   const size_t payload_bytes = experts.payload_bytes, scale_bytes = experts.scale_bytes;
   HybridPool pool(shape.threads, cold_fast_isa());
-  uint8_t* held_host = nullptr;  // held: the online share, in mapped host memory as the pool keeps it
+  uint8_t* held_host = nullptr;  // held: a live share (KernelArgs share), in mapped host memory
   const volatile uint8_t* held_share = nullptr;
   if (mode == HybridMode::held) {
     CK(cudaHostAlloc(reinterpret_cast<void**>(&held_host), kHybridSlots, cudaHostAllocMapped));
@@ -907,174 +907,6 @@ void hybrid_awake_case() {
 // Rounds longer than kAwakeMs (a narrow link's): launches 120 ms apart, then one visit 100 ms after the last launch,
 // past kAwakeMs from it and from any visit, is answered at once: the launch keeps the workers watching for twice the
 // rounds' length.  Before, the lead was asleep by then and answered only at its sleep's end, 150 ms later.
-// A live plan's restart of the online take (HybridPool::restart, plan_apply): every slot at the start share within the
-// ceiling asked (never above the load's), the arm's revision moved (an observation from before is discarded), and a
-// per-token controller restarted at zero on its plain rounds; nothing to restart without an online take.
-void hybrid_restart_case() {
-  bool ok = true;
-  {
-    HybridPool idle(1, cold_fast_isa());
-    ok &= !idle.tuned() && !idle.restart(0, -1);
-  }
-  for (bool per_token : {false, true}) {
-    HybridPool pool(1, cold_fast_isa());
-    std::vector<uint8_t> shares(kHybridSlots, 0);
-    pool.tune(shares.data(), 128, 160, per_token, false);
-    auto all = [&](int v) { return std::all_of(shares.begin(), shares.end(), [&](uint8_t s) { return s == v; }); };
-    const uint64_t r0 = pool.revision(1), w0 = pool.revision(64);
-    ok &= pool.tuned() && pool.ceiling() == 160 && all(128) && !HybridPool::plain_arm(r0);
-    ok &= pool.restart(0, -1) && all(0) && pool.revision(1) != r0 && pool.revision(64) != w0 &&
-          HybridPool::plain_arm(pool.revision(1)) == per_token && pool.tune_stats().cap == (per_token ? 0 : 160);
-    ok &= pool.restart(255, -1) && all(160) && !HybridPool::plain_arm(pool.revision(1));
-    ok &= pool.restart(64, 100) && all(64) && pool.tune_stats().cap == 100;
-    ok &= pool.restart(-1, -1) && all(128) && pool.tune_stats().cap == 160;
-  }
-  // A prior (seed): a measured slot keeps its share; an unmeasured one takes the seed, at least the probe step and at
-  // most the ceiling.
-  {
-    HybridTuner t(128, 160);
-    int share = 0;
-    t.measured(0, 0, 1000000, &share);  // slot 0 answered in time: measured
-    const int learned = t.share(0);
-    t.seed(0);
-    ok &= t.share(0) == learned && t.share(2) == HybridTuner::kStep;
-    t.seed(255);
-    ok &= t.share(0) == learned && t.share(2) == 160;
-    HybridPool pool(1, cold_fast_isa());
-    std::vector<uint8_t> shares(kHybridSlots, 0);
-    ok &= !pool.seed(64);
-    pool.tune(shares.data(), 128, 160, false, false);
-    const uint64_t r0 = pool.revision(1);
-    ok &= pool.seed(64) && shares[3] == 64 && pool.revision(1) != r0;
-  }
-  // Dual-mode live restart: restart(..., mode) overrides a previously settled mode_decided_ and rejects invalid modes.
-  {
-    HybridPool pool(1, cold_fast_isa());
-    std::vector<uint8_t> shares(kHybridSlots, 0);
-    pool.tune(shares.data(), 128, 160, true, false, false, true);
-    ok &= pool.modes() == ((1 << 1) | (1 << 2)) && !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows);
-    ok &= !pool.restart(64, 100, 3) && !pool.restart(64, 100, -1);
-    ok &= pool.restart(64, 100, 2) && pool.down_mode(1) && pool.down_mode(kHybridTakeWideRows);
-    // Drive observations until a mode trial starts or settles; restart(..., 1) must still switch back to gate|up.
-    for (int i = 0; i < 400; ++i) {
-      const uint64_t rev = pool.revision(1);
-      const bool whole = HybridPool::down_arm(rev);
-      pool.completed(1, 1, whole ? 9000000LL : 11000000LL, rev);
-    }
-    ok &= pool.restart(64, 100, 1) && !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows);
-    ok &= pool.restart(64, 100, 2) && pool.down_mode(1) && pool.down_mode(kHybridTakeWideRows);
-    // Single-mode pool rejects the unsupported mode on restart.
-    HybridPool single(1, cold_fast_isa());
-    single.tune(shares.data(), 128, 160, false, false, false, false);
-    ok &= single.modes() == (1 << 1) && !single.restart(64, 100, 2) && single.restart(64, 100, 1);
-  }
-  check(ok, "hybrid restart and seed: a restart starts at the share asked within the load's ceiling, its arm's "
-            "revision moves, a per-token controller at zero runs plain rounds, dual-mode restart switches mode priors "
-            "past settlement, and invalid modes are refused; a seed sets only unmeasured slots, at least the probe "
-            "step; neither without an online take");
-}
-
-// K5's two modes, chosen by the take with the share (HybridTuner::set_modes), each run started by a prior in the worse
-// mode: where whole pairs make the rounds 10% shorter the controller moves to them and keeps them; where they make them
-// 10% longer it moves to gate|up and keeps it, its mode trials growing rarer.  Either way the trials stay within the exploration budget, and a prior (seed_mode) moves the
-// mode only before a mode trial has decided.  Both per token and per round (the online share).
-void hybrid_mode_tuner_case() {
-  bool ok = true;
-  std::string detail;
-  for (bool per_token : {true, false})
-    for (bool faster : {true, false}) {
-      HybridTuner t(160, 160, per_token, false);
-      t.set_modes(true, false);
-      t.seed_mode(!faster);  // a prior: the worse mode first
-      const bool seeded = t.whole_pair() == !faster;
-      int share = 0;
-      int64_t elapsed = 0, extra = 0;
-      for (int i = 0; i < 20000; ++i) {
-        t.measured(0, 0, i * 10000000LL, &share);
-        const bool whole = t.whole_pair();
-        const int64_t ns = whole ? (faster ? 9000000 : 11000000) : 10000000;
-        elapsed += ns;
-        extra += ns - (faster ? 9000000 : 10000000);  // beyond the better mode's rounds
-        t.round(ns, 1);
-      }
-      const auto& s = t.stats();
-      const bool chose = t.whole_pair() == faster && s.mode_trials >= 1 && s.mode_moves >= 1;
-      t.seed_mode(!t.whole_pair());  // a prior after a decision: ignored
-      const bool kept = t.whole_pair() == faster;
-      // The rounds spent beyond the better mode's: the trials' share (and the seeded start's, before the first trial).
-      const double spent = double(extra) / double(elapsed);
-      ok &= seeded && chose && kept && (!per_token || spent < 0.02);
-      detail += std::string(per_token ? " per token" : " per round") + (faster ? ", whole faster: " : ", whole slower: ") +
-                std::to_string(s.mode_trials) + " trials, " + std::to_string(s.mode_moves) + " moves, " +
-                std::to_string(100 * spent).substr(0, 4) + "% spent;";
-    }
-  {
-    // The other mode's graph captured on a mode trial's first switch (5 ms, its round that much longer, the budget spent
-    // early in a load): that pair is not counted and the trial still reaches its verdict, moving at the first trial.
-    HybridTuner c(160, 160, true, false);
-    c.set_modes(true, false);
-    int share = 0;
-    bool was_whole = false, recaptured = false;
-    for (int i = 0; i < 4000 && !c.stats().mode_moves; ++i) {
-      c.measured(0, 0, i * 10000000LL, &share);
-      const bool whole = c.whole_pair();
-      int64_t ns = whole ? 9000000 : 10000000;
-      if (whole && !was_whole && !recaptured) {
-        recaptured = true;
-        c.captured(5000000, false);
-        ns += 5000000;
-      }
-      was_whole = whole;
-      c.round(ns, 1);
-    }
-    const auto& s = c.stats();
-    const bool first = recaptured && s.mode_moves == 1 && s.mode_trials == 1 && c.whole_pair();
-    ok &= first;
-    detail += std::string(" recaptured on the first switch: ") + std::to_string(s.mode_trials) + " trials, " +
-              std::to_string(s.mode_moves) + " moves, last " + std::to_string(s.mode_pairs) + " pairs;";
-  }
-  {
-    // Each mode at its own cap: whole pairs (the CPU's larger part a visit) settle lower, where gate|up ties with them,
-    // while gate|up at the ceiling is 7% faster.  Whole pairs alone first (their cap's search), then both modes open:
-    // the mode trial runs gate|up at the ceiling (it has no cap of its own yet) and the take moves there.
-    auto ms = [](bool whole, int cap) {
-      if (cap == 0) return 12.0;
-      return whole ? (cap > 128 ? 10.0 + (cap - 128) / 127.0 : 10.0 + (128 - cap) / 64.0) : 9.5 + (255 - cap) / 127.0;
-    };
-    HybridTuner m(255, 255, true, false);
-    m.set_modes(false, true);
-    int share = 0, i = 0;
-    for (; i < 6000; ++i) {
-      m.measured(0, 0, i * 10000000LL, &share);
-      m.round(int64_t(1e6 * ms(m.whole_pair(), m.cap())), 1);
-    }
-    const int whole_cap = m.cap();
-    m.set_modes(true, true);
-    for (; i < 20000 && !m.stats().mode_moves; ++i) {
-      m.measured(0, 0, i * 10000000LL, &share);
-      m.round(int64_t(1e6 * ms(m.whole_pair(), m.cap())), 1);
-    }
-    const bool own_cap = whole_cap < 223 && m.stats().mode_moves == 1 && !m.whole_pair() && m.cap() == 255;
-    ok &= own_cap;
-    detail += " whole pairs settled at cap " + std::to_string(whole_cap) + ", then " +
-              std::to_string(m.stats().mode_trials) + " mode trials, " + std::to_string(m.stats().mode_moves) +
-              " moves, cap " + std::to_string(m.cap()) + (own_cap ? ";" : " (NOT ITS OWN CAP);");
-  }
-  {
-    // A slot's take in each mode: slow whole-pair answers lower whole pairs' share alone; the gate|up arm's stays.
-    HybridTuner u(160, 160, false, false);
-    u.set_modes(true, false);
-    int sh = 0;
-    for (int i = 0; i < 4; ++i) u.measured(2, HybridTuner::kSlowNs + 1, i, &sh, 1);
-    const bool gate_up_kept = u.share(2) == 160;
-    u.seed_mode(true);
-    ok &= gate_up_kept && u.share(2) == 160 - 4 * HybridTuner::kStep;
-    detail += std::string(" per-mode shares ") + (gate_up_kept && u.share(2) == 160 - 4 * HybridTuner::kStep ? "kept apart;" : "MIXED;");
-  }
-  check(ok, "hybrid mode tuner: the take moves to the mode whose rounds are shorter and keeps it, a prior moves it only "
-            "before a mode trial decides, trials within budget:" + detail);
-}
-
 void hybrid_long_round_case() {
   // A Q8_0 visit the fast workers take (the wake policy is dtype-independent).
   constexpr int K = 256, N = 64, dtype = FLYX_DT_GGML_Q8_0;
@@ -1923,38 +1755,27 @@ void hybrid_separate_whole_expert_case(int dtype, int R, bool late) {
 }
 
 void hybrid_pool_mode_case() {
-  volatile uint8_t shares[kHybridSlots]{};
   HybridPool pool(2, cold_fast_isa());
-  // Initially mode 1 on both row classes, plain_arm false before tune.
-  bool ok = !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows) && !HybridPool::plain_arm(pool.revision(1));
-  // tune() with per_token + spin_first sets plain_arm=true and whole_pair=false on both row classes.
-  pool.tune(shares, 128, 160, true, true, false);
+  // Initially mode 1 on both row classes.
   const uint64_t n0 = pool.revision(1), w0 = pool.revision(kHybridTakeWideRows);
-  ok &= HybridPool::plain_arm(n0) && !HybridPool::down_arm(n0) && HybridPool::plain_arm(w0) && !HybridPool::down_arm(w0);
-  // Setting narrow to whole-pair bumps only narrow's revision and preserves plain_arm; wide untouched.
+  bool ok = !pool.down_mode(1) && !pool.down_mode(kHybridTakeWideRows) && !HybridPool::down_arm(n0) &&
+            !HybridPool::down_arm(w0);
+  // Setting narrow to whole-pair bumps only narrow's revision; wide untouched.
   pool.set_mode(1, true);
   const uint64_t n1 = pool.revision(1), w1 = pool.revision(kHybridTakeWideRows);
-  ok &= n1 != n0 && (n1 >> 2) == (n0 >> 2) + 1 && HybridPool::plain_arm(n1) && HybridPool::down_arm(n1) && w1 == w0;
+  ok &= n1 != n0 && (n1 >> 2) == (n0 >> 2) + 1 && HybridPool::down_arm(n1) && w1 == w0;
   // Re-applying the same mode is a no-op (no spurious revision bump).
   pool.set_mode(1, true);
   ok &= pool.revision(1) == n1;
   // Setting wide independently bumps only wide's revision.
   pool.set_mode(kHybridTakeWideRows, true);
   const uint64_t w2 = pool.revision(kHybridTakeWideRows);
-  ok &= w2 != w1 && (w2 >> 2) == (w1 >> 2) + 1 && HybridPool::plain_arm(w2) && HybridPool::down_arm(w2) &&
-        pool.revision(1) == n1;
-  // Re-tuning with whole_pair=true, spin_first=false sets down_arm=true and plain_arm=false cleanly.
-  pool.tune(shares, 128, 255, true, false, true);
-  const uint64_t n2 = pool.revision(1), w3 = pool.revision(kHybridTakeWideRows);
-  ok &= !HybridPool::plain_arm(n2) && HybridPool::down_arm(n2) && !HybridPool::plain_arm(w3) && HybridPool::down_arm(w3);
+  ok &= w2 != w1 && (w2 >> 2) == (w1 >> 2) + 1 && HybridPool::down_arm(w2) && pool.revision(1) == n1;
   // Flipping narrow back to mode 1 bumps narrow only and preserves wide=mode 2.
   pool.set_mode(1, false);
-  const uint64_t n3 = pool.revision(1);
-  ok &= n3 != n2 && !HybridPool::plain_arm(n3) && !HybridPool::down_arm(n3) && pool.down_mode(kHybridTakeWideRows);
-  // Stale observation from pre-switch revision is ignored cleanly.
-  pool.completed(1, 1, 10000000, n2);
-  ok &= pool.revision(1) == n3;
-  check(ok, "HybridPool::set_mode: per-row-class mode in revision, atomic with plain_arm, no spurious bump");
+  const uint64_t n2 = pool.revision(1);
+  ok &= n2 != n1 && (n2 >> 2) == (n1 >> 2) + 1 && !HybridPool::down_arm(n2) && pool.down_mode(kHybridTakeWideRows);
+  check(ok, "HybridPool::set_mode: per-row-class mode in revision, no spurious bump");
 }
 
 void hybrid_mode_switch_case(int dtype, int R) {
@@ -2237,180 +2058,6 @@ void sweep_hybrid_split() {
 }
 
 void test_hybrid_gate_up() {
-  // The online take's controller: kEarlyVisits answers in time raise a slot's share by kStep, a slow one lowers it by
-  // kStep, a late one by a quarter (both double its probe interval); a share with no answer for its interval is tried
-  // kStep higher; shares stay within 0 and 255; other slots untouched.
-  {
-    HybridTuner t(128);
-    constexpr int64_t ms = 1000000;
-    constexpr int step = HybridTuner::kStep;
-    int share = 0, raised = 0;
-    for (int i = 0; i < HybridTuner::kEarlyVisits; ++i) raised += t.measured(5, 0, i * ms, &share);
-    const bool up = raised == 1 && t.share(5) == 128 + step && share == 128 + step;  // the CPU kept ahead: more
-    const bool slow = t.measured(5, HybridTuner::kSlowNs + 1, 10 * ms, &share) && t.share(5) == 128;
-    const bool late = t.measured(5, kHybridWaitedLate, 11 * ms, &share) && t.share(5) == 128 - 32;
-    for (int i = 0; i < HybridTuner::kEarlyVisits - 1; ++i) raised += t.measured(5, 0, (12 + i) * ms, &share);
-    const bool streak = raised == 1 && t.share(5) == 96;  // a slow or late answer restarts the streak
-    const bool wait = t.probe(120 * ms).empty();  // the slow and late answers doubled the interval to 200 ms
-    const auto probed = t.probe(230 * ms);
-    const bool probe = probed.size() == 1 && probed[0] == std::pair{5, 96 + step} && t.share(4) == 128;
-    for (int i = 0; i < 40; ++i) t.measured(6, kHybridWaitedLate, (200 + i) * ms, &share);
-    for (int i = 0; i < 40 * HybridTuner::kEarlyVisits; ++i) t.measured(7, 0, (300 + i) * ms, &share);
-    const bool bounded = t.share(6) == 0 && t.share(7) == 255;
-    check(up && slow && late && streak && wait && probe && bounded && t.stats().late == 41 && t.stats().slow == 1 &&
-              t.stats().low == 0 && t.stats().high == 255,
-          "HybridTuner: answers in time raise a slot's share, slow and late ones lower it, an idle one is probed");
-  }
-  // The cap, tuned by the rounds' length: 24 slots whose answers are always in time, rounds of modelled length with
-  // 3% noise (a fixed generator).  Where a larger share costs the rounds what the GPU's wait does not show (shortest at
-  // 128, 8% longer at 255) the cap comes down near 128 from 255; where any share costs them (off is best: 3% at 128),
-  // to off; where more is always better (a narrow link) it never moves; rounds of no known length decide nothing.
-  {
-    struct Sim {
-      HybridTuner t;
-      uint64_t rng = 1;
-      int below = 0;
-      explicit Sim(int start) : t(start) {}
-      void run(int rounds, double (*cost)(double)) {
-        int64_t now = 0, last = 0;
-        for (int r = 0; r < rounds; ++r) {
-          t.round(last);
-          double e = 0;
-          for (int s = 0; s < 24; ++s) {
-            int share = 0;
-            e += t.share(2 * s);
-            t.measured(2 * s, 0, now, &share);
-          }
-          below += t.cap() < 255;
-          rng = rng * 6364136223846793005ull + 1442695040888963407ull;
-          const double noise = 0.03 * (double(rng >> 11) / double(1ull << 52) - 1.0);
-          last = int64_t(cost(e / 24) * (1 + noise));
-          now += last;
-        }
-      }
-    };
-    Sim contention(255);
-    contention.run(1024, [](double e) { return 1e7 * (1 + 0.08 * std::fabs(e - 128) / 127 - 0.03 * std::min(e, 128.0) / 128); });
-    const int cap = contention.t.stats().cap;
-    const bool down = cap >= 96 && cap <= 160 && contention.t.stats().moves >= 3;
-    Sim busy(128);
-    busy.run(1024, [](double e) { return 1e7 * (1 + 0.03 * e / 128); });
-    const bool off = busy.t.stats().cap <= 16;
-    Sim narrow(128);
-    narrow.run(1024, [](double e) { return 1e8 * (1 - 0.16 * e / 255); });
-    const bool kept = narrow.t.stats().cap == 255 && narrow.t.stats().moves == 0 && narrow.below <= 96 &&
-                      narrow.t.share(0) == narrow.t.cap();
-    HybridTuner unknown(255);
-    int share = 0;
-    for (int i = 0; i < 24; ++i) unknown.measured(0, 0, 0, &share);
-    for (int r = 0; r < 4096; ++r) unknown.round(0);
-    const bool none = unknown.stats().trials > 0 && unknown.stats().moves == 0 && unknown.cap() == 255;
-    // A slow answer at a share above the cap lowers it from the cap it came at.
-    const int at = contention.t.cap();
-    contention.t.measured(0, HybridTuner::kSlowNs + 1, 0, &share);
-    const bool from_cap = contention.t.share(0) == at - HybridTuner::kStep && share == at - HybridTuner::kStep;
-    check(down && off && kept && none && from_cap,
-          "HybridTuner: the cap comes down to " + std::to_string(cap * 100 / 255) + "% where rounds grow with the share "
-          "the GPU's wait misses, to " + std::to_string(busy.t.stats().cap * 100 / 255) + "% where any share costs, "
-          "stays at 100% on a narrow link (" + std::to_string(narrow.below) + " rounds of 1024 tried lower), never "
-          "moves without round lengths");
-  }
-  {
-    // Zero share has shorter rounds but commits half as many tokens. The per-token trial
-    // must reject it, then adopt it when it has the smaller cost for the same output.
-    HybridTuner timed(160, 160, true);
-    int share = 0;
-    bool saw_spin = false, exceeded = false;
-    for (int i = 0; i < 512; ++i) {
-      timed.measured(0, 0, i * 10000000LL, &share);
-      const int cap = timed.cap();
-      exceeded |= cap > 160;
-      saw_spin |= cap == 0;
-      timed.round(cap ? 18000000 : 10000000, cap ? 2 : 1);
-    }
-    const bool held = timed.stats().cap == 160;
-    HybridTuner from_spin(128, 160, true, true);
-    const bool started_at_zero = from_spin.share(0) == 0;
-    for (int i = 0; i < 512; ++i) {
-      if (from_spin.cap()) from_spin.measured(0, 0, i * 10000000LL, &share);
-      from_spin.round(10000000, from_spin.cap() ? 2 : 1);
-    }
-    check(started_at_zero && from_spin.stats().cap > 0,
-          "hybrid can restore productive work after the DDR prior selected spinning");
-    HybridTuner expensive(160, 160, true);
-    for (int i = 0; i < 8192; ++i) {
-      expensive.measured(0, 0, i * 10000000LL, &share);
-      expensive.round(10000000 + 50000 * expensive.cap(), 1);
-    }
-    check(saw_spin && !exceeded && held && expensive.stats().cap == 0,
-          "hybrid per-token trial compares equal-output costs at the DDR ceiling and the spinning control");
-  }
-  {
-    // Per token, an incumbent at zero runs the plain round (no hand-off kernels); a spin reference against a positive
-    // incumbent keeps the hybrid's graph.  Probes of a positive share from zero spend at most kExploreBudget of the
-    // rounds' time, the hybrid graph's capture (predicted by the plain graph's) included, and still find a share that
-    // pays.
-    HybridTuner zero(128, 160, true, true), positive(160, 160, true, false), online(128);
-    int share = 0;
-    const bool states = zero.plain() && !positive.plain() && !online.plain() && zero.cap() == 0;
-    bool reference = false, reference_plain = false;
-    for (int i = 0; i < 64 && !reference; ++i) {
-      positive.measured(0, 0, i * 10000000LL, &share);
-      positive.round(10000000, 1);
-      reference = positive.spin_trial() && positive.cap() == 0;
-      reference_plain = positive.plain();
-    }
-    reference_plain = reference && !reference_plain;  // the reference's zero-share round keeps the hybrid's graph
-    // Probes lose 30% of a 10 ms round; the plain graph took 20 ms to capture, so did the hybrid one.
-    constexpr int64_t round_ns = 10000000, capture_ns = 20000000;
-    zero.captured(capture_ns, true);
-    int64_t plain_ns = 0, probe_extra_ns = capture_ns;
-    bool captured = false;
-    for (int i = 0; i < 20000; ++i) {
-      const bool plain = zero.plain();
-      if (!plain && !captured) {
-        zero.captured(capture_ns, false);
-        captured = true;
-      }
-      if (!plain) zero.measured(0, 0, i * round_ns, &share);
-      const int64_t ns = plain ? round_ns : round_ns * 13 / 10;
-      plain_ns += plain ? ns : 0;
-      probe_extra_ns += plain ? 0 : ns - round_ns;
-      zero.round(ns, 1);
-    }
-    const bool bounded = zero.stats().cap == 0 && zero.stats().zero_probes > 0 &&
-                         double(probe_extra_ns) <= 1.5 * HybridTuner::kExploreBudget * double(plain_ns) + round_ns;
-    HybridTuner pays(128, 160, true, true);
-    pays.captured(capture_ns, true);
-    for (int i = 0; i < 20000 && pays.plain(); ++i) pays.round(round_ns, 1);
-    const bool waited = pays.stats().zero_probes == 0 &&
-                        pays.stats().plain_ns >= int64_t(double(capture_ns) / HybridTuner::kExploreBudget) - round_ns;
-    for (int i = 0; i < 4096; ++i) {
-      if (pays.cap()) pays.measured(0, 0, i * round_ns, &share);
-      pays.round(round_ns, pays.cap() ? 2 : 1);
-    }
-    // At its optimum a positive incumbent's trials only lose (any lower cap 4% longer): what they cost stays within the
-    // budget of the rounds' time, one trial pair over at most, and the cap stays.
-    HybridTuner optimum(255, 255, true, false);
-    int64_t elapsed_ns = 0, trial_extra_ns = 0;
-    for (int i = 0; i < 4096; ++i) {
-      optimum.measured(0, 0, i * round_ns, &share);
-      const int64_t ns = optimum.cap() < 255 ? round_ns * 104 / 100 : round_ns;
-      elapsed_ns += ns;
-      trial_extra_ns += ns - round_ns;
-      optimum.round(ns, 1);
-    }
-    const bool positive_bounded = optimum.stats().cap == 255 && optimum.stats().trials > 1 &&
-                                  double(trial_extra_ns) <= HybridTuner::kExploreBudget * double(elapsed_ns) +
-                                                                2 * round_ns * 4 / 100;
-    check(states && reference_plain && bounded && waited && pays.stats().cap > 0 && positive_bounded,
-          "hybrid per token: plain rounds at zero, probes from zero within " +
-              std::to_string(HybridTuner::kExploreBudget * 100) + "% of the plain rounds' time (spent " +
-              std::to_string(100.0 * double(probe_extra_ns) / double(std::max<int64_t>(plain_ns, 1))) +
-              "%), trials at an optimum within it (" +
-              std::to_string(100.0 * double(trial_extra_ns) / double(std::max<int64_t>(elapsed_ns, 1))) +
-              "%), a share that pays still found");
-  }
   // A visit's generation: 31 bits from 1, wrapping past 0x7fffffff to 1; its refusal never equals it.
   {
     bool apart = true;
@@ -2424,8 +2071,6 @@ void test_hybrid_gate_up() {
   }
   hybrid_act_interval_case();
   hybrid_awake_case();
-  hybrid_restart_case();
-  hybrid_mode_tuner_case();
   hybrid_long_round_case();
   // How many candidates the CPU takes: a table by their count (a share's, or as measured), at most kHybridMaxJobs; a
   // round is recorded with the hybrid only where its table hands the CPU any.
@@ -2572,7 +2217,6 @@ void test_hybrid_gate_up() {
     CK(cudaHostAlloc(reinterpret_cast<void**>(&share_host), kHybridSlots, cudaHostAllocMapped));
     std::memset(share_host, 0, kHybridSlots);
     CK(cudaHostGetDevicePointer(&share_dev, share_host, 0));
-    pool.tune(share_host, 0, 255);
     ColdWorkExecutor exec;
     exec.bind_hybrid_pool(&pool);
     int layer_key = 1;
@@ -2679,6 +2323,7 @@ void test_hybrid_gate_up() {
 
     // Replay 2 (same captured graph, NO recapture): lift live share 0 -> 255 -> CPU answers in time!
     exec.set_layer_policy(&layer_key, {ColdExpertPath::gpu_and_cpu, 255});
+    share_host[0] = uint8_t(pool.layer_share(0, R));  // the slot the graph's publish reads (a.share[a.slot])
     pool.wake();
     CK(cudaMemsetAsync(out_d, 0xff, size_t(M) * I * sizeof(float), st));
     CK(cudaGraphLaunch(exec_graph, st));

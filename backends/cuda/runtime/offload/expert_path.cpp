@@ -179,8 +179,7 @@ bool cpu_path_fits_commit(uint64_t cpu_host_bytes, uint64_t device_bytes, uint64
          double(cpu_host_bytes) + double(device_bytes) <= kCpuPathHostShare * double(commit_headroom);
 }
 
-// What of an MoE layer no cold-expert path takes (expert_path.h; load_layout.h declares it too and says why; here for
-// this file's device-free users): by what the block is, never by its model.
+// What of an MoE layer no cold-expert path takes (expert_path.h says why): by what the block is, never by its model.
 std::string cold_refusal(const flyx_moe_block& f) {
   std::string why;
   auto add = [&](const char* what) { why += (why.empty() ? "" : ", ") + std::string(what); };
@@ -193,9 +192,9 @@ std::string cold_refusal(const flyx_moe_block& f) {
   return why;
 }
 
-// A layer the CPU path computes (load_layout.h cpu_computes_experts): one a cold path takes (cold_refusal), a stored
-// gate|up, or gate and up run apart, of SiTU or SwiGLU with no expert bias, its experts taking their format's inputs or
-// 8-bit ones.  The others (gpt-oss's) keep every expert on the GPU off mapped pages (LoadLayout::kept_whole).
+// A layer the CPU path computes: one a cold path takes (cold_refusal), a stored gate|up, or gate and up run apart, of
+// SiTU or SwiGLU with no expert bias, its experts taking their format's inputs or 8-bit ones.  The others (gpt-oss's)
+// keep every expert on the GPU.
 static bool cpu_path_layer(const flyx_model_desc& d, const flyx_moe_block& f) {
   auto inputs = [&](int w) {
     const int a = w >= 0 && w < d.n_weights ? d.weights[w].activations : FLYX_ACT_FORMAT;
@@ -234,7 +233,7 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
   auto layer_bytes = [&](const flyx_moe_block& f) -> size_t {
     return (f.separate_gate_up ? (wbytes(f.gate) + wbytes(f.up)) : wbytes(f.gate_up)) + wbytes(f.down);
   };
-  // Mirror load_layout.cpp:440-479: group distinct MoE layers by (n_experts, top_k), sort descending by total
+  // Group distinct MoE layers by (n_experts, top_k), sort descending by total
   // projection bytes (larger layers evicted first), and compute mapped_cold_split per group.  A layer no cold path
   // takes (cold_refusal) has no cold expert there, so none here.
   std::set<int> seen;

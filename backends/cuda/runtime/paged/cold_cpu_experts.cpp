@@ -2,7 +2,7 @@
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/runtime/checked_size.h"
-#include "backends/cuda/runtime/offload/load_layout.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 
 #include <algorithm>
 #include <cstdio>

@@ -177,7 +177,13 @@ extern "C" {
  * open_layout/cold-route/lent-page/migration hooks, free_pinned_ram_bytes, and retired startup probes beyond
  * startup_measure_event_overhead / startup_measure_pcie) along with their structs and legacy version/size checks. */
 /* ABI 128: seq_size reports the block drafter's actual context ring, including a flat cache. */
-#define FLYX_BACKEND_ABI_VERSION 128u
+/* ABI 129: remove the callbacks no core or app called (plan_apply, qsa_fetch_rate, warm_prefill_rows, layer_ready,
+ * opened_placement, prefill_workspace_budget, clear_resources) with their structs (flyx_cold_plan, flyx_cold_state,
+ * flyx_opened_placement, flyx_prefill_workspace); replace estimate_load and flyx_load_estimate with
+ * qsa_host_bytes_per_position, the one figure the core read; drop flyx_open_options::gpu_experts_plus_one /
+ * gpu_layers_plus_one (with flyx_encode_cap / flyx_decode_cap) and flyx_memory_info::speed, trimmable,
+ * workspace_kept and reclaimable_pinned. */
+#define FLYX_BACKEND_ABI_VERSION 129u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -288,10 +294,6 @@ static inline int32_t flyx_block_bytes(int32_t dtype) {
     default: return 0;
   }
 }
-
-/* Residency caps use zero for automatic, one for all-cold. */
-FLYX_ABI_INLINE uint32_t flyx_encode_cap(int32_t cap) { return cap < 0 ? 0u : (uint32_t)cap + 1u; }
-FLYX_ABI_INLINE int32_t flyx_decode_cap(uint32_t value) { return value ? (int32_t)(value - 1u) : -1; }
 
 /* One aligned page read of flyx_tensor_view::read_batch (ABI 122): offset, dst and bytes multiples of 4096; bytes past
  * the end of the file read as zeros. */
@@ -1475,7 +1477,7 @@ typedef struct {
   /* On the mapped path, of its decode pairs the ones the CPU path's placement would have missed on the same routes
    * (its planned residents first by decode heat, else the shipped prior); 0 elsewhere. */
   uint64_t decode_cold_cpu_path;
-  /* ABI 68: the hybrid's mode now (flyx_cold_plan::hybrid_mode's numbering; 0 where the path is not the hybrid), for
+  /* ABI 68: the hybrid's mode now (1 gate|up, 2 whole pairs; 0 where the path is not the hybrid), for
    * rounds of fewer rows than a wide round and for wide ones (the online take may choose it per row class). */
   int32_t hybrid_mode, hybrid_mode_wide;
   /* ABI 111: measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
@@ -1486,43 +1488,6 @@ typedef struct {
   double gather_save_per_cold_ms; /* measured side-stream gather saving per cold expert (ms) */
   int32_t cold_worker_threads; /* ABI 118: worker count used to select a concurrent DDR measurement */
 } flyx_plan_facts;
-
-/* ABI 68: a cold-expert plan applied to a loaded model between requests (plan_apply), only what the loaded
- * representation computes with the same bits: the hybrid's online take seeded (or restarted) from a share.  -1 keeps
- * a field. */
-typedef struct {
-  int32_t hybrid_start;  /* every slot's share at the restart (0..255, of a visit's host candidates) */
-  int32_t hybrid_cap;    /* the take's ceiling (0..255) */
-  int32_t hybrid_mode;   /* what a share hands the CPU: 1 gate|up, 2 whole pairs (gate|up, SiTU and down); where the
-                            load takes both modes a prior the online take keeps until its first mode trial decides */
-  /* 0: a prior, the share of every slot the take has not measured yet (at least its probe step); what it learned
-   * stays.  1: the take restarted from hybrid_start within hybrid_cap, what it learned forgotten (tests). */
-  int32_t hybrid_restart;
-  uint64_t epoch;        /* the engine's plan epoch, reported back in flyx_cold_state */
-} flyx_cold_plan;
-
-/* What runs (plan_apply's report). The expert arithmetic field occupies former zeroed ABI 75 padding.
- * Under ABI 90, PLACEMENT_INVARIANT denotes non-split-pinned cold execution (mapped and Gate 4 KL-equivalent
- * hybrid); SPLIT_DEPENDENT denotes the CPU cold path whose arithmetic changes with the resident expert split.
- * A separate timing-dependent enum value for hybrid is deferred to ABI 91. */
-enum {
-  FLYX_EXPERT_ARITHMETIC_UNKNOWN = 0,
-  FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT = 1,
-  FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT = 2,
-};
-typedef struct {
-  uint64_t epoch;               /* the last plan applied (0: none) */
-  int32_t path;                 /* flyx_plan_facts::path */
-  int32_t tuned;                /* the hybrid's take is online (a plan can restart it) */
-  int32_t hybrid_cap, hybrid_ceiling;  /* the take's cap now and its ceiling (-1: no hybrid) */
-  int32_t hybrid_low, hybrid_high;     /* the lowest and highest share a slot took since the last restart */
-  uint64_t hybrid_visits, hybrid_plain_rounds;  /* since the last restart */
-  int32_t hybrid_mode;                 /* flyx_cold_plan::hybrid_mode's numbering (0: no hybrid), narrow rounds */
-  int32_t hybrid_modes;                /* the modes this load can take, bit m for mode m */
-  int32_t hybrid_mode_wide;           /* ... wide rounds' */
-  int32_t expert_arithmetic;         /* FLYX_EXPERT_ARITHMETIC_* of the bound target's cold experts */
-  uint64_t hybrid_mode_trials, hybrid_mode_moves;  /* the online take's mode trials and the moves they made */
-} flyx_cold_state;
 
 /* The device's live figures, for monitoring (device_stats); -1 = unknown. */
 typedef struct {
@@ -1615,9 +1580,6 @@ typedef struct {
   /* ple_host_room: the host memory the load may take, available memory less the core's reserves (0: unknown); a PLE
    * table's placement reads it, and the CUDA backend's expert_path=auto keeps its CPU path inside it. */
   uint64_t ple_hot_bytes, ple_host_room;
-  /* ABI 62: an elastic placement chosen from estimate_load. Zero keeps the backend option/default.
-   * A nonzero value is one plus the number of experts per layer or dense layers retained on device. */
-  uint32_t gpu_experts_plus_one, gpu_layers_plus_one;
   /* ABI 69: what this process's core ledger gives the backend's CPU pools (core/resources/core_ledger.h).  cpu_cap
    * points at the threads they may keep busy now, their submitting thread included: the ledger lowers it while other
    * clients run beside them, and the pools read it as they start work (NULL: no ledger; the backend sizes its pools
@@ -1636,72 +1598,6 @@ typedef struct {
   int32_t dense_on_device;  /* 0: streamed from host, 1: resident */
   int32_t resident_experts;
 } flyx_layer_residency;
-
-/* Pre-flight device memory estimate before open() allocates (ABI 48).
- * Storage estimates are in bytes for the current device, model and open options. */
-typedef struct {
-  uint64_t weights_bytes;         /* total target + active drafter + resident vision weights on device */
-  uint64_t draft_weights_bytes;   /* portion of weights_bytes belonging to neural drafter blocks */
-  uint64_t draft_compact_savings; /* device bytes saved by stepping draft_weights to NVFP4 (0 if none) */
-  uint64_t min_runtime_bytes;     /* minimum non-weight device overhead (context, workspace, tiny KV/graphs) */
-  uint64_t comfort_margin_bytes;  /* headroom above weights + min_runtime to keep full auto drafter precision */
-  uint64_t target_kv_bytes_per_position; /* resident exact target K/V, including scales, before placement (ABI 48) */
-  /* ABI 60: the target's sliding-window K/V a position below its windows' length, which target_kv_bytes_per_position
-   * leaves out (a window's cache is a ring of fixed size past it).  FLYX_KV_AUTO's compatibility switch counts it as
-   * the estimate did before. */
-  uint64_t window_kv_bytes_per_position;
-  int32_t vision_device;                 /* resolved flyx_vision_device for this estimate (ABI 48) */
-  int32_t ple_placement;                 /* resolved table placement, AUTO when no PLE table (ABI 56) */
-  /* ABI 62: supported placement axes and additional host storage required for the requested split (a PLE table the
-   * load keeps in host memory included, in the pageable bytes). Zero for both counts means that this backend/model
-   * cannot offload weights.  One count is zero where the description's blocks take no such split (CUDA: an MoE layer
-   * no cold-expert path takes is not counted in experts_per_layer, and dense_layers is 0 where layer streaming does
-   * not take the description): a cap given on that axis keeps the model whole, and no fit asks for one. */
-  int32_t experts_per_layer, dense_layers;
-  uint64_t offload_pinned_bytes, offload_pageable_bytes;
-  /* ABI 62: nonzero where this split leaves cold experts to the CPU's own arithmetic, so the tokens depend on the
-   * split (CUDA without mapped expert pages); zero where every split gives the same tokens. */
-  int32_t cpu_experts;
-  /* ABI 63: what the open takes beside the weights, sized by the backend's own session code on the description's
-   * shapes: session_bytes, a session's device bytes at opts->max_ctx with its K/V and low-bit copies in host memory
-   * (read through the open's switch where lock_auto_from, else every position exactly) beside prefill passes of 256
-   * rows: its fixed state (a gated delta net's states and their round slots, rings, stagings) and round buffers;
-   * session_row_bytes, its growth for each row passes take past 256 (its window rings and stagings hold a pass's rows);
-   * and the prefill buffers sessions share for passes of R rows, prefill_fixed_bytes + R * prefill_row_bytes.  Zero
-   * where not sized (min_runtime_bytes, a coarser figure the AUTO switch's rule keeps reading, stands in). */
-  uint64_t session_bytes, session_row_bytes, prefill_fixed_bytes, prefill_row_bytes;
-  /* ABI 64: where the split maps experts, the expert gather buffers a session keeps for each row of the widest round
-   * the load lowers (single-row decode and multi-row verification rounds can gather the cold experts their rows route
-   * to): a session whose rounds reach R rows (R >= 1) takes R * gather_row_bytes more.  Zero where no expert is
-   * mapped. */
-  uint64_t gather_row_bytes;
-  /* ABI 72: the cold-expert path (1 mapped, 2 hybrid, 3 the CPU path; 0: no cold experts or unknown) and the streaming
-   * reference rates in bytes/s (0: not measured): pinned host-to-device copies (`link_rate`) and streaming CPU
-   * cold-expert dots in the options' order (`cold_dot_rate`). `expert_path=auto` also uses visit-level (1-row/4-row)
-   * and concurrent hybrid rates internally to choose `cold_path`, which describes the allocations as resolved,
-   * placement fallbacks included.  cold_pad: padding, zero. */
-  int32_t cold_path, cold_pad;
-  double link_rate, cold_dot_rate;
-  /* ABI 74: for QSA layers, host K/V bytes per position under the active qsa_host_store (0 when QSA host offload is
-   * disabled or absent) and device grouped index-key bytes per position under the active index_prec. */
-  uint64_t qsa_host_bytes_per_position;
-  uint64_t qsa_index_bytes_per_position;
-  /* ABI 74: the rows of a prompt pass whose selected QSA groups one fetch from host memory gathers (a scoring tile;
-   * 0 where no QSA layer is hosted). */
-  int32_t qsa_tile_rows;
-  /* K/V's mapping granularity in bytes (0: unknown), in the former zeroed qsa_tile_pad field. */
-  uint32_t kv_mapping_granularity;
-  /* ABI 88: the backend's recommendation for wider prefill passes on this model and device.
-   * wide_prefill_rows rows, where the weights leave the device wide_prefill_free bytes or more (rows 0: none; CUDA:
-   * the GPU's tuning table, backends/cuda/variants).  The same bits at any pass length (numerics.md: K). */
-  int32_t wide_prefill_rows;
-  /* ABI 119: 1 where FLYX_KV_AUTO keeps a low-bit copy for this model (the copy's kernels take every attention block
-   * that reads a cache in tiers; CUDA: none with sinks or rotary of its own, and the shapes its kernels are built
-   * for), 0 where auto's sequences read every position exactly whatever switch the layout asks, -1 where not sized
-   * (session_bytes 0). */
-  int32_t strata_copy;
-  uint64_t wide_prefill_free;
-} flyx_load_estimate;
 
 typedef enum {
   FLYX_WEIGHT_DENSE_LAYER = 0,
@@ -1743,27 +1639,6 @@ typedef struct {
   int32_t checkpoint_floor;
 } flyx_seq_limits;
 
-/* ABI 90 (PR 4): authoritative post-open placement observed from an open model handle (opened_placement). */
-typedef enum {
-  FLYX_OBSERVED_ORDER_PASS_BY_PASS = 0,
-  FLYX_OBSERVED_ORDER_LAYER_BY_LAYER = 1
-} flyx_observed_prefill_order;
-
-typedef enum {
-  FLYX_OBSERVED_COLD_GPU_READS_RAM = 0,
-  FLYX_OBSERVED_COLD_GPU_AND_CPU = 1,
-  FLYX_OBSERVED_COLD_CPU = 2
-} flyx_observed_cold_path;
-
-typedef struct {
-  int32_t gpu_layers;            /* actual target layers resident on device (0 for host-only / all-offloaded) */
-  int32_t gpu_experts_per_layer; /* actual routed experts per layer resident on device (0 for dense / all-cold) */
-  int32_t prefill_order;         /* flyx_observed_prefill_order */
-  int32_t cold_path;             /* flyx_observed_cold_path */
-  uint64_t device_weight_bytes;  /* actual model weight bytes resident on device (matches memory().weights) */
-  uint64_t placement_epoch;      /* backend-owned monotonic placement epoch (> 0 on valid open) */
-} flyx_opened_placement;
-
 /* Device memory as the backend sees it (0 = unknown, e.g. a CPU backend). */
 typedef struct {
   uint64_t weights;     /* taken by the model (weights, norms, tables) */
@@ -1777,25 +1652,15 @@ typedef struct {
    * the process is over that budget: free - reserve_floor is then the (negative) room, which releasing n backed
    * device bytes raises by n. */
   uint64_t reserve_floor;
-  /* Deprecated Speed Copies counters, retained for ABI compatibility. Of `weights`, `speed` (ABI 54)
-   * reports optional target-head copies and `trimmable` (ABI 66) also includes optional draft-head
-   * copies. Unified loading does not credit these bytes toward session capacity. */
-  uint64_t speed;
-  uint64_t trimmable;
   /* Device memory allocation piece granularity in bytes (ABI 66, e.g. VMM piece size): small session-room variations
    * attributable to allocator rounding scale with this granularity rather than a hardcoded constant.  0: unknown. */
   uint64_t granularity;
-  /* ABI 71: of `workspace`, what narrower prefill passes keep on the device: the shared prefill buffers' memory a
-   * session's own use maps (CUDA: the strata pools over the prefill slab).  A narrower width gives back the workspace
-   * past max(its own, this).  0: all of it. */
-  uint64_t workspace_kept;
   /* ABI 106: live PagedRuntime pool + HostSlab footprint already excluded from `free`, and legacy weight allocations
    * about to be freed by paged weight migration (0 once migrated or when PagedRuntime is inactive). */
   uint64_t paged_device;
   uint64_t paged_pinned;
   uint64_t paged_pageable;
   uint64_t reclaimable_device;
-  uint64_t reclaimable_pinned;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;
@@ -2050,11 +1915,6 @@ typedef struct {
    * give them up through set_expert_residency_layers (it refuses before moving a page). */
   int32_t whole_layer_experts_fixed;
 } flyx_backend_abilities;
-
-typedef struct {
-  uint64_t workspace_bytes; /* full shared workspace at the requested width/order */
-  uint64_t workspace_budget_bytes; /* live free memory over the allocator floor plus the shared slab */
-} flyx_prefill_workspace;
 
 /* ABI 100: manifest-driven paged execution (flat C structs for the resource object table and walk step lists). */
 typedef enum {
@@ -2436,11 +2296,11 @@ typedef struct flyx_backend_api {
   /* Extended prefill pass (ABI 44) supporting external embeddings (vision/audio) and 3D MRoPE positions.
    * NULL: text-only backend (engine falls back to prefill() when inputs are text-only). */
   int (*prefill_ex)(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample);
-  /* Pre-flight device memory estimate (ABI 48): estimates device bytes for `model` + `opts` before open() allocates,
-   * given `free_vram` and `total_vram` (0 = unknown).  Returns 0 on success, non-zero if unavailable.
-   * NULL when the backend has no device memory budget (e.g. a CPU backend). */
-  int (*estimate_load)(const flyx_model_desc* model, const flyx_open_options* opts, uint64_t free_vram,
-                       uint64_t total_vram, flyx_load_estimate* out);
+  /* ABI 129: optional, before any open.  The host bytes a position of the target's QSA layers takes in host memory
+   * under `opts` (its options' qsa_host and qsa_host_store, its kv_fp8): *out_bytes 0 where no QSA layer is hosted
+   * (none in the description, or qsa_host=0).  Pure host: no device work or allocation.  0 on success, negative where
+   * the options do not parse.  NULL: the backend hosts no QSA layer. */
+  int (*qsa_host_bytes_per_position)(const flyx_model_desc* model, const flyx_open_options* opts, uint64_t* out_bytes);
   /* Effective drafter linear weight precision active on `m` (ABI 48), as the drafter's linears are held (not the
    * policy asked): "nvfp4", "q8" (Q8_0 blocks), "exact" (the file's own precision: bf16, or GGML blocks of another
    * type kept as stored), or "" when no neural drafter is active.  NULL: backend does not report it. */
@@ -2470,17 +2330,6 @@ typedef struct flyx_backend_api {
   /* ABI 67: the plan chooser's figures (flyx_plan_facts) of a loaded model; 0 on success.  NULL: the backend has no
    * cold-expert choice to report. */
   int (*plan_facts)(flyx_bmodel* m, flyx_plan_facts* out);
-  /* ABI 68: apply `plan` (NULL: none, only the report) and report what runs in *state; 0 on success.  The caller
-   * applies a plan only with no request in flight on the model.  Negative where this model's representation has no
-   * such plan (nothing changed).  NULL: the backend applies no plans. */
-  int (*plan_apply)(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* state);
-  /* ABI 74: optional, before any open.  The rate, in bytes of host K/V a millisecond, at which a prompt pass that does
-   * not stage its QSA layers' host K/V fetches a scoring tile's selected groups (flyx_load_estimate::qsa_tile_rows) from
-   * page-locked host memory, under these options' store (qsa_host_store, --kv): measured with the fetch's own access
-   * pattern on a tile's worth of groups at scattered places, once a process for each shape (some milliseconds).  0 with
-   * *bytes_per_ms set; non-zero where the model hosts no QSA layer or it could not be measured.  NULL: not reported
-   * (the planner then prices the fetch at the link's rate). */
-  int (*qsa_fetch_rate)(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms);
   /* Optional. Session limits for a prompt ending at prompt_end (0 to query only pass limits).
    * NULL: a pass is bounded by its plan's rows only, and a snapshot asked for anywhere in a pass is kept. */
   int (*seq_limits)(flyx_seq* s, int32_t prompt_end, flyx_seq_limits* out);
@@ -2497,27 +2346,6 @@ typedef struct flyx_backend_api {
    * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
    * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
-  /* ABI 88: optional.  The prefill passes the engine runs once on the open model after its load, untimed, on a scratch
-   * sequence (core/speculation/calibrate.h: warm_prefill), given the load's longest pass (`longest`: its passes' rows,
-   * or the context's longest prompt where that is shorter), the passes' alignment (`align`) and the rows the load's
-   * rounds already prefilled (`prefilled`): their rows into out[0 .. n_out - 1], ascending, each a multiple of align,
-   * more than prefilled and at most longest.  A backend names passes where its kernels for this model change with a
-   * pass's rows and load their modules on their first launch, and only under a placement in which such a pass costs
-   * what a request's would (no expert or layer a pass moves over the link).  Returns the passes written (0: none).
-   * NULL: none. */
-  int32_t (*warm_prefill_rows)(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
-                               int32_t n_out);
-  /* ABI 90: optional.  Per-layer residency/staging observation on an open model: returns 1 if target layer `layer`
-   * (0-based target attention/GDN/MLP/MoE layer) is resident or staged and ready to run on `m`; returns 0 if `layer`
-   * is out of range, not resident, or not staged; returns < 0 when unknown or on error.  NULL = backend does not
-   * report per-layer readiness (unknown). */
-  int (*layer_ready)(flyx_bmodel* m, int32_t layer);
-  /* ABI 90: optional.  Authoritative post-open placement observation on an open model (flyx_opened_placement):
-   * actual device-resident target layers, actual device-resident routed experts per layer, actual prefill pass
-   * order, actual cold-expert path, actual device weight bytes, and backend-owned placement epoch (> 0).
-   * Returns 0 with *out filled on success; non-zero when unknown or on error.  NULL = backend does not report
-   * observed placement (unknown). */
-  int (*opened_placement)(flyx_bmodel* m, flyx_opened_placement* out);
   /* ABI 90 (PR 4): optional, read-only. Whether routed expert `expert` of target MoE layer `layer` (both 0-based)
    * has a host copy (1 = yes, eviction is 0 bytes; 0 = no host copy, eviction copies device to host; < 0 =
    * unknown/error). NULL = unknown, never assumed. Zero decisions: the backend only observes and reports. */
@@ -2552,14 +2380,12 @@ typedef struct flyx_backend_api {
                               uint64_t bytes, int32_t repeats, flyx_startup_point_result* out);
   /* Optional read-only queries. Query after lowering round plans to see their graph widths. */
   int (*backend_abilities)(flyx_bmodel* m, flyx_backend_abilities* out);
-  int (*prefill_workspace_budget)(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out);
-  /* ABI 124: explicit resource-plan operations (replaces phase-multiplexed set_resource_plan). All five are set
+  /* ABI 124: explicit resource-plan operations (replaces phase-multiplexed set_resource_plan). All four are set
    * together (or all NULL on backends without manifest execution). Returns 0 on success, negative on error. */
   int (*reserve_resources)(flyx_bmodel* m, const flyx_res_layout* layout);
   int (*place_weights)(flyx_bmodel* m, const flyx_res_layout* layout);
   int (*enter_prefill)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
   int (*enter_decode)(flyx_bmodel* m, const flyx_res_pass_plan* plan);
-  int (*clear_resources)(flyx_bmodel* m);
   /* ABI 106: optional. Quote carried-only prefill workspace assuming per-step workspace lives in the streaming arena. */
   int (*prefill_carried_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
                                    uint64_t* carried_bytes_per_row);
@@ -2622,12 +2448,6 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   return api && api->abi_version == FLYX_BACKEND_ABI_VERSION && api->struct_size == (uint32_t)sizeof(flyx_backend_api);
 }
 /* Whether the backend matches this ABI and exposes these optional hooks (NULL: not offered). */
-static inline int flyx_backend_has_layer_ready(const flyx_backend_api* api) {
-  return flyx_backend_abi_compatible(api) && api->layer_ready != 0;
-}
-static inline int flyx_backend_has_opened_placement(const flyx_backend_api* api) {
-  return flyx_backend_abi_compatible(api) && api->opened_placement != 0;
-}
 static inline int flyx_backend_has_expert_host_copy(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->expert_host_copy != 0;
 }
@@ -2637,12 +2457,9 @@ static inline int flyx_backend_has_router_hits(const flyx_backend_api* api) {
 static inline int flyx_backend_has_abilities(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->backend_abilities != 0;
 }
-static inline int flyx_backend_has_prefill_workspace_budget(const flyx_backend_api* api) {
-  return flyx_backend_abi_compatible(api) && api->prefill_workspace_budget != 0;
-}
 static inline int flyx_backend_has_resource_plan(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->reserve_resources != 0 && api->place_weights != 0 &&
-         api->enter_prefill != 0 && api->enter_decode != 0 && api->clear_resources != 0;
+         api->enter_prefill != 0 && api->enter_decode != 0;
 }
 static inline int flyx_backend_has_prefill_workspace_minimum(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->prefill_workspace_minimum != 0;

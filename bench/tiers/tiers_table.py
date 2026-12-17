@@ -231,7 +231,7 @@ def order(out, tier, drafters, choosers=(), files=()):
 CTX = re.compile(r"--ctx max: context (\d+) tokens")
 OWN = re.compile(r"--ctx max: context (\d+) tokens, the model's own|\(the model's own: (\d+)\)")
 GPU_PART = re.compile(r"K/V of the first (\d+) on the GPU")
-# flyx streamed the rest of the layers from RAM to fit (engine.cpp's "gpu_layers" adjustment)
+# flyx streamed the rest of the layers from RAM to fit (the retired layer cap's adjustment, in older logs)
 LAYERS = re.compile(r"(\d+) target layers resident on GPU")
 DROPPED = "skipped due to tight VRAM"  # flyx dropped the drafter named (engine.cpp's "drafter" adjustment)
 NVFP4 = "weights quantized to NVFP4 (4-bit) to save VRAM"  # flyx kept the drafter with 4-bit layers

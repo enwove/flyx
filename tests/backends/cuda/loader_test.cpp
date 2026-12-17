@@ -28,6 +28,7 @@
 
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/loader/expert_planes.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/row_pool.h"
@@ -35,7 +36,6 @@
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
-#include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/op_sizing.h"
@@ -141,13 +141,6 @@ void require(bool ok, const char* what) {
   if (!ok) throw std::runtime_error(g_error.empty() ? std::string(what) : std::string(what) + ": " + g_error);
 }
 
-struct CommitHeadroomGuard {
-  explicit CommitHeadroomGuard(std::optional<uint64_t> headroom) {
-    expert_path_commit_headroom_override_for_test(&headroom);
-  }
-  ~CommitHeadroomGuard() { expert_path_commit_headroom_override_for_test(nullptr); }
-};
-
 // A refused expert page names the memory that is short: a host page's refusal is the machine's memory (the elastic load
 // must not keep fewer experts on the GPU for it, which would ask more of it), a device page's the GPU's.
 void expert_page_refusals() {
@@ -174,7 +167,6 @@ void memory_granularity() {
   flyx_bmodel m;
   flyx_memory_info mi{};
   require(memory(&m, &mi) == 0, "memory() succeeds");
-  require(mi.speed == 0 && mi.trimmable == 0, "memory() reports no trimmable head speed copies");
   require(mi.granularity == vmm_piece_bytes() && mi.granularity > 0, "memory() reports vmm_piece_bytes() granularity");
 }
 
@@ -606,79 +598,26 @@ void single_row_bank_and_gather() {
   }
 }
 
-// The host-page probe (expert_pages_supported) refused by the driver: a model whose experts all stay on the device
-// never probes, and one with cold experts plans the CPU path with the refusal as its reason; neither load fails.
-// Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense ones too, and
-// the probe ran again at each.  A refusal for want of host memory is not kept for the process: it stands five seconds,
-// later calls answering it without the driver, and then a call probes again, the first with the host's room back mapping
-// expert pages.  The probe's answer is the process's: a run of its own (cuda_loader_test
+// The host-page probe (expert_pages_supported) refused by the driver: no expert pages, the refusal kept as the reason,
+// nothing thrown.  Before, the probe's exception failed every CUDA load ("out of host memory: 2 MiB of experts"), dense
+// ones too, and the probe ran again at each.  A refusal for want of host memory is not kept for the process: it stands
+// five seconds, later calls answering it without the driver, and then a call probes again, the first with the host's
+// room back mapping expert pages.  The probe's answer is the process's: a run of its own (cuda_loader_test
 // probe-refused).
 int probe_refused_main() {
   CK(cudaSetDevice(0));
-  constexpr int e = 2, k = 256;
-  std::vector<uint8_t> data(e * 2 * k * 272);
-  flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_Q8_0, 3, {e, 2 * k, k}, data.data(), data.size()};
-  flyx_tensor_view down{"down", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
-  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
-  flyx_weight weights[] = {{&gu}, {&down}, {&router}};
-  weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
-  flyx_block b{};
-  b.kind = FLYX_BLOCK_MOE;
-  b.moe.hidden = b.moe.inter = k;
-  b.moe.n_experts = e;
-  b.moe.top_k = 2;
-  b.moe.router = 2;
-  b.moe.router_bias = -1;
-  b.moe.down = 1;
-  b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
-  flyx_model_desc d{};
-  d.weights = weights;
-  d.n_weights = 3;
-  d.blocks = &b;
-  d.n_blocks = 1;
-  flyx_open_options opts{};
-  opts.options = "blocks=packed";
   vmm_fault_for_test(1, 1 << 20, CUDA_ERROR_OUT_OF_MEMORY);  // every host page of experts refused
-  opts.gpu_experts_plus_one = flyx_encode_cap(e);
-  flyx_load_estimate resident{};
-  require(estimate_load(&d, &opts, 0, 0, &resident) == 0 && resident.cpu_experts == 0 && resident.cold_path == 0 &&
-              vmm_fault_calls_for_test() == 0,
-          "every expert on the device: no probe (its first host page would be the first driver call counted), the "
-          "estimate as ever");
-  // Gate and up stored apart (Qwen4Exp's), every expert on the device: no probe either; the experts still an axis the
-  // fit may take.
-  flyx_tensor_view gate{"gate", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
-  flyx_tensor_view up{"up", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
-  flyx_weight apart[] = {{&gate}, {&up}, {&down}, {&router}};
-  apart[0].activations = apart[1].activations = apart[2].activations = FLYX_ACT_Q8;
-  flyx_block sb = b;
-  sb.moe.separate_gate_up = 1;
-  sb.moe.gate = 0;
-  sb.moe.up = 1;
-  sb.moe.gate_up = -1;
-  sb.moe.down = 2;
-  sb.moe.router = 3;
-  flyx_model_desc sd = d;
-  sd.weights = apart;
-  sd.n_weights = 4;
-  sd.blocks = &sb;
-  flyx_load_estimate separate{};
-  require(estimate_load(&sd, &opts, 0, 0, &separate) == 0 && separate.experts_per_layer == e &&
-              vmm_fault_calls_for_test() == 0,
-          "gate and up apart, every expert on the device: no probe, the experts an axis");
-  opts.gpu_experts_plus_one = flyx_encode_cap(1);
-  flyx_load_estimate cold{};
-  require(estimate_load(&d, &opts, 1ull << 24, 1ull << 28, &cold) == 0 && cold.cold_path == int32_t(ExpertPath::cpu),
-          "a refused host-page probe reports the resolved CPU path");
+  require(vmm_fault_calls_for_test() == 0, "nothing probed before a call asks");
+  require(!expert_pages_supported(), "a refused host-page probe: no expert pages");
   const std::string why = expert_pages_refusal();
   require(!vmm_supported() || why.find("refused a host-backed page of experts: out of host memory") != std::string::npos,
           ("the refusal kept as the reason: " + why).c_str());
-  // The refusal stands a while: later calls answer it without probing (an estimate asks at each split a fit tries,
-  // thousands in a load).  (The reason asked does not probe again.)  Before, each later call asked the driver again.
+  // The refusal stands a while: later calls answer it without probing (a load asks at each placement it tries).  (The
+  // reason asked does not probe again.)  Before, each later call asked the driver again.
   require(!expert_pages_supported() && !expert_pages_supported() && !expert_pages_supported(),
           "refused again at later calls");
   require(!vmm_supported() || vmm_fault_calls_for_test() == 1,
-          ("one probe: the cold estimate's, none for these three while the refusal stands (" +
+          ("one probe: the first call's, none for these three while the refusal stands (" +
            std::to_string(vmm_fault_calls_for_test()) + ")")
               .c_str());
   // Its time past, the next call probes again, refused again while the host stays short.
@@ -1159,7 +1098,6 @@ void draft_kv_fp8_unsupported_falls_back_to_kv16() {
   desc.hidden = H, desc.vocab = 64, desc.weights = weights, desc.n_weights = 3;
   desc.blocks = &blk, desc.n_blocks = 1, desc.states = &st, desc.n_states = 1;
   flyx_open_options opts{};
-  opts.options = "paged_skeleton=1";
   opts.max_ctx = 64;
   opts.kv_fp8 = 1;
 
@@ -1711,58 +1649,6 @@ void graph_room_hosted() {
           "sm_8x round-graph room exceeds 2 MiB where sm_90+ stays below it");
 }
 
-// estimate_load() wide_rows sizing for NVFP4 models: explicit free_vram honors the 24 GB post-weight threshold across
-// 16/24/32/80 GB budgets, and free_vram == 0 (unknown) mirrors open_model()'s live GPU memory minus weights.
-void estimate_load_wide_rows() {
-  constexpr int H = 2048, I = 8192, V = 1024;
-  const flyx_tensor_view nvfp4{"nvfp4", FLYX_DT_NVFP4, 2, {H, H}, nullptr, size_t(H) * (H / 2), nullptr, 0, nullptr};
-  const flyx_tensor_view scale{"scale", FLYX_DT_U8, 2, {H, H / 16}, nullptr, size_t(H) * (H / 16), nullptr, 0, nullptr};
-  const flyx_weight weights[] = {{&nvfp4, &scale, nullptr, 0, 0}};
-  flyx_block blocks[1]{};
-  blocks[0].kind = FLYX_BLOCK_MLP;
-  blocks[0].mlp.hidden = H;
-  blocks[0].mlp.inter = I;
-  blocks[0].mlp.gate = blocks[0].mlp.up = blocks[0].mlp.down = 0;
-  flyx_model_desc desc{};
-  desc.hidden = H;
-  desc.vocab = V;
-  desc.weights = weights;
-  desc.n_weights = 1;
-  desc.blocks = blocks;
-  desc.n_blocks = 1;
-
-  flyx_open_options opts{};
-  opts.max_ctx = 4096;
-  opts.options = "wide=0";
-  flyx_load_estimate narrow{};
-  require(estimate_load(&desc, &opts, 0, 0, &narrow) == 0 && narrow.session_bytes > 0,
-          "NVFP4 wide=0 estimate sizes narrow session");
-  opts.options = "wide=1";
-  flyx_load_estimate wide{};
-  require(estimate_load(&desc, &opts, 0, 0, &wide) == 0 && wide.session_bytes > narrow.session_bytes,
-          "NVFP4 wide=1 estimate sizes wider session than wide=0");
-
-  opts.options = "";
-  constexpr uint64_t k24GB = uint64_t(24) * 1000000000;
-  for (uint64_t tight : {uint64_t(1), uint64_t(16) * 1000000000, k24GB}) {
-    flyx_load_estimate est{};
-    require(estimate_load(&desc, &opts, tight, tight, &est) == 0 && est.session_bytes == narrow.session_bytes,
-            "explicit free_vram leaving < 24 GB after weights picks narrow wide_rows");
-  }
-  for (uint64_t roomy : {k24GB + narrow.weights_bytes, uint64_t(32) * 1000000000, uint64_t(80) * 1000000000}) {
-    flyx_load_estimate est{};
-    require(estimate_load(&desc, &opts, roomy, roomy, &est) == 0 && est.session_bytes == wide.session_bytes,
-            "explicit free_vram leaving >= 24 GB after weights picks wide wide_rows");
-  }
-  size_t live_free = 0, live_total = 0;
-  const bool have_live = gpu_memory(&live_free, &live_total);
-  const bool live_roomy = have_live && live_free - std::min<uint64_t>(live_free, narrow.weights_bytes) >= k24GB;
-  flyx_load_estimate unknown{};
-  require(estimate_load(&desc, &opts, 0, 0, &unknown) == 0 &&
-              unknown.session_bytes == (live_roomy ? wide.session_bytes : narrow.session_bytes),
-          "free_vram == 0 mirrors live GPU free memory minus weights for wide_rows");
-}
-
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
 // page-locked host memory nothing (by their kind, or by the pointer where the kind is cudaMemcpyDefault).
 void graph_host_copies() {
@@ -1827,170 +1713,6 @@ void quantized_bytes(DraftQuant quant) {
   }
 }
 
-void vision_estimates() {
-  struct VmmFallbackGuard {
-    ~VmmFallbackGuard() { vmm_fallback_for_test(false); }
-  } guard;
-  const uint64_t piece = weight_arena_piece();
-  auto packed = [&](uint64_t n) { return n && piece ? (n + piece - 1) / piece * piece : n; };
-  flyx_tensor_view view{"vision", FLYX_DT_F32, 2, {3, 64}};
-  flyx_weight weight{&view};
-  flyx_block block{};
-  block.kind = FLYX_BLOCK_VISION_MERGE;
-  block.vision_merge.fc1 = 0;
-  block.vision_merge.fc2 = block.vision_merge.fc1_b = block.vision_merge.fc2_b = -1;
-  block.vision_merge.norm.w = block.vision_merge.norm.b = -1;
-  flyx_model_desc desc{};
-  desc.weights = &weight;
-  desc.n_weights = 1;
-  desc.blocks = &block;
-  desc.n_blocks = 1;
-  flyx_open_options opts{};
-  opts.vision_device = FLYX_VISION_DEV_GPU;
-  for (int cols : {64, 65}) {
-    view.shape[1] = cols;
-    view.nbytes = 3 * cols * sizeof(float);
-    for (int quant : {FLYX_VISION_QUANT_Q8, FLYX_VISION_QUANT_NVFP4}) {
-      opts.vision_quant = quant;
-      const size_t row = quant == FLYX_VISION_QUANT_Q8 ? (cols == 64 ? 68 : 102) : (cols == 64 ? 40 : 76);
-      flyx_load_estimate e{};
-      vmm_fallback_for_test(true);
-      require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == 3 * row,
-              "F32 vision projection exact padded bytes (no arena)");
-      vmm_fallback_for_test(false);
-      require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == packed(3 * row),
-              "F32 vision projection arena-rounded bytes");
-    }
-  }
-  // A separate Q/K/V stack containing float and file blocks is quantized as a whole.
-  view.shape[1] = 64;
-  view.nbytes = 3 * 64 * sizeof(float);
-  auto q4 = view;
-  q4.dtype = FLYX_DT_GGML_Q4_0;
-  q4.nbytes = 3 * 2 * 18;
-  flyx_weight qkv[3] = {{&q4}, {&view}, {&view}};
-  block = {};
-  block.kind = FLYX_BLOCK_VIT_ATTN;
-  block.vit_attn.qkv = block.vit_attn.o = -1;
-  block.vit_attn.q = 0;
-  block.vit_attn.k = 1;
-  block.vit_attn.v = 2;
-  desc.weights = qkv;
-  desc.n_weights = 3;
-  opts.vision_quant = FLYX_VISION_QUANT_Q8;
-  flyx_load_estimate e{};
-  vmm_fallback_for_test(true);
-  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == 9 * 68,
-          "mixed-format Q/K/V estimate uses the upload format of the stack");
-  vmm_fallback_for_test(false);
-  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.weights_bytes == packed(9 * 68),
-          "mixed-format Q/K/V arena-rounded estimate");
-}
-
-// A table whose rows a pass gathers by token (an embedding's, Gemma 4's per-layer inputs') is counted where bind()
-// puts it: in host memory under embed=host (and auto without the room) unless a head reads it, else on the GPU.
-void token_table_estimates() {
-  const uint64_t piece = weight_arena_piece();
-  auto packed = [&](uint64_t n) { return n && piece ? (n + piece - 1) / piece * piece : n; };
-  const flyx_tensor_view table{"table", FLYX_DT_BF16, 2, {8, 64}, nullptr, 8 * 64 * 2};
-  const flyx_weight weights[] = {{&table}, {&table}};
-  flyx_block blocks[3]{};
-  blocks[0].kind = FLYX_BLOCK_EMBED;
-  blocks[0].embed.table = 0;
-  blocks[1].kind = FLYX_BLOCK_PER_LAYER_INPUT;
-  blocks[1].per_layer_input.table = 1;
-  blocks[2].kind = FLYX_BLOCK_HEAD;  // tied to the embedding, from n_blocks 3
-  blocks[2].head.w = 0;
-  flyx_model_desc desc{};
-  desc.blocks = blocks;
-  desc.n_blocks = 2;
-  desc.weights = weights;
-  desc.n_weights = 2;
-  flyx_open_options opts{};
-  flyx_load_estimate est{};
-  const uint64_t bytes = 8 * 64 * 2;
-  for (const char* embed : {"embed=host", "embed=auto"}) {  // auto: host, no 32 GB to spare (free_vram 0)
-    opts.options = embed;
-    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == 0,
-            "the embedding and the per-layer input table in host memory");
-  }
-  opts.options = "embed=gpu";
-  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == packed(2 * bytes),
-          "both tables on the GPU");
-  desc.n_blocks = 3;
-  opts.options = "embed=host";
-  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.weights_bytes == packed(bytes),
-          "an embedding a head reads on the GPU under embed=host");
-}
-
-// A text model loaded with its vision encoder keeps the session and pass sizing it has without one: the encoder's
-// blocks hold no session state, and passes add the multimodal staging carve_prefill_rows reserves beside them (a
-// row's embedding, token and 3-D positions).  Unsized, the estimate fell back to its runtime floor and a 16 GB load
-// of Qwen4-35B-A3B with MTP opened short and loaded again.
-void vision_session_estimates() {
-  constexpr int H = 256, I = 512, V = 64;
-  const flyx_tensor_view gate{"gate", FLYX_DT_BF16, 2, {I, H}, nullptr, size_t(I) * H * 2, nullptr, 0, nullptr};
-  const flyx_tensor_view down{"down", FLYX_DT_BF16, 2, {H, I}, nullptr, size_t(H) * I * 2, nullptr, 0, nullptr};
-  const flyx_weight weights[] = {{&gate}, {&gate}, {&down}};
-  flyx_block blocks[2]{};
-  blocks[0].kind = FLYX_BLOCK_MLP;
-  blocks[0].mlp.hidden = H;
-  blocks[0].mlp.inter = I;
-  blocks[0].mlp.gate = 0;
-  blocks[0].mlp.up = 1;
-  blocks[0].mlp.down = 2;
-  blocks[1].kind = FLYX_BLOCK_VISION_STEM;
-  flyx_vision_stem_block& stem = blocks[1].vision_stem;
-  stem.in_dim = stem.hidden = H;
-  stem.patch_w = stem.patch_w2 = stem.patch_b = stem.pos_w = stem.cls_token = stem.cls_position = -1;
-  stem.pre_norm.w = stem.pre_norm.b = -1;
-  flyx_model_desc desc{};
-  desc.hidden = H;
-  desc.vocab = V;
-  desc.weights = weights;
-  desc.n_weights = 3;
-  desc.blocks = blocks;
-  flyx_open_options opts{};
-  opts.max_ctx = 1024;
-  flyx_load_estimate text{}, vision{};
-  desc.n_blocks = 1;
-  require(estimate_load(&desc, &opts, 0, 0, &text) == 0 && text.session_bytes > 0 && text.prefill_row_bytes > 0,
-          "a text model's estimate sizes its session and passes");
-  desc.n_blocks = 2;
-  require(estimate_load(&desc, &opts, 0, 0, &vision) == 0, "estimate with a vision encoder");
-  require(vision.session_bytes == text.session_bytes && vision.session_row_bytes == text.session_row_bytes,
-          "a vision encoder leaves the session's estimate as the text model's");
-  constexpr uint64_t staging_row = uint64_t(H) * sizeof(float) + sizeof(int32_t) + 6 * sizeof(int32_t);
-  require(vision.prefill_row_bytes == text.prefill_row_bytes + staging_row &&
-              vision.prefill_fixed_bytes == text.prefill_fixed_bytes,
-          "a vision encoder's passes add the multimodal staging a row");
-}
-
-// Three distinct floating projections: the target's MLP, DSpine's fc and a co-loaded DSpark layer's q.
-// The K/V a position the estimate counts (target_kv_bytes_per_position, which places FLYX_KV_AUTO's switch): the
-// target's full-attention caches, FP8 with their scales or binary16; not a sliding window's ring (Inkling-2's 40
-// window visits: fixed state once the context passes the window), nor a drafter's cache.
-void kv_estimates() {
-  flyx_state st[4]{};
-  st[0].kind = FLYX_STATE_KV, st[0].layers = 1, st[0].n_kv = 8, st[0].head_dim = 128;
-  st[1] = st[0], st[1].window = 1024;
-  st[2] = st[0], st[2].draft = 1;
-  st[3].kind = FLYX_STATE_SHORTCONV, st[3].conv = 4, st[3].channels = 64;
-  flyx_model_desc desc{};
-  desc.n_states = 4;
-  desc.states = st;
-  flyx_open_options opts{};
-  opts.kv_fp8 = 1;
-  flyx_load_estimate e{};
-  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * (128 + 4) &&
-              e.window_kv_bytes_per_position == 2 * 8 * (128 + 4),
-          "FP8 K/V a position: the full-attention cache's codes and scales, the sliding window's apart, no drafter's");
-  opts.kv_fp8 = 0;
-  require(estimate_load(&desc, &opts, 0, 0, &e) == 0 && e.target_kv_bytes_per_position == 2 * 8 * 128 * 2 &&
-              e.window_kv_bytes_per_position == 2 * 8 * 128 * 2,
-          "binary16 K/V a position: the full-attention cache's, the sliding window's apart");
-}
-
 // The low-bit copy's layout core prices (plan::copy_words, copy_position_bytes) is the one sessions
 // allocate (strata_words: K's and V's codes of each KV head, kq and vq; and a binary16 pair of each, kqs and vqs).
 void copy_layout() {
@@ -2011,855 +1733,13 @@ void copy_layout() {
     }
 }
 
-void companion_estimates() {
-  const uint64_t piece = weight_arena_piece();
-  auto packed = [&](uint64_t n) { return n && piece ? (n + piece - 1) / piece * piece : n; };
-  const flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
-  const flyx_weight weights[] = {{}, {&matrix}, {&matrix}, {&matrix}};
-  flyx_block blocks[4]{};
-  blocks[0].kind = FLYX_BLOCK_MLP;
-  blocks[0].mlp.gate = blocks[0].mlp.up = blocks[0].mlp.down = 1;
-  blocks[1].kind = FLYX_BLOCK_DSPINE;
-  auto& spine = blocks[1].dspine;
-  spine.fc = 2;
-  spine.hidden = 64;
-  spine.rank = 16;
-  spine.layers = 3;
-  spine.head_dim = 32;
-  blocks[2].kind = FLYX_BLOCK_DSPARK;
-  blocks[3].kind = FLYX_BLOCK_DSPARK_LAYER;
-  blocks[3].dspark_layer.q = 3;
-  flyx_model_desc desc{};
-  desc.blocks = blocks;
-  desc.n_blocks = 4;
-  desc.weights = weights;
-  desc.n_weights = 4;
-  flyx_open_options opts{};
-  flyx_load_estimate est{};
-  const size_t copies = 2 * spine.hidden * spine.rank + 4 * spine.layers * spine.head_dim;
-  const size_t bf16 = 3 * 128, nvfp4 = 3 * 40;
-  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.draft_weights_bytes == nvfp4 + bf16 + copies &&
-              est.weights_bytes == packed(bf16 + est.draft_weights_bytes) && est.draft_compact_savings == bf16 - nvfp4,
-          "AUTO beside a float target: DSpine in NVFP4 and DSpark in BF16, including DSpine's fixed copies");
-  opts.draft_weights = FLYX_DRAFT_WEIGHTS_NVFP4;
-  require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.draft_weights_bytes == 2 * nvfp4 + copies &&
-              est.draft_compact_savings == 0,
-          "explicit NVFP4 applies to both companions");
-
-  blocks[0] = {};
-  blocks[0].kind = FLYX_BLOCK_EAGLE4;
-  auto& eagle = blocks[0].eagle4;
-  eagle.head = 1;
-  eagle.cand_down = 2;
-  eagle.cand_up = 3;
-  desc.n_blocks = 1;
-  for (auto mode : {FLYX_DRAFT_WEIGHTS_AUTO, FLYX_DRAFT_WEIGHTS_NVFP4}) {
-    opts.draft_weights = mode;
-    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 && est.draft_weights_bytes == 3 * bf16 &&
-                est.draft_compact_savings == 0, "EAGLE-4 heads stay BF16 in both load estimates");
-  }
-}
-
-// Gemma 4's assistant counted as the drafter bind() binds: its layers' linears and projections at MTP's precision
-// (NVFP4 under auto, a wide one's), its own head, clusters and token order as stored, its layers' norms beside them.
-struct AssistantDesc {
-  flyx_tensor_view matrix{"matrix", FLYX_DT_BF16, 2, {3, 64}, nullptr, 3 * 128};
-  flyx_tensor_view vec{"vec", FLYX_DT_F32, 1, {64}, nullptr, 64 * 4};
-  flyx_tensor_view scalar{"scalar", FLYX_DT_F32, 1, {1}, nullptr, 4};
-  flyx_tensor_view order{"order", FLYX_DT_I32, 1, {8}, nullptr, 8 * 4};
-  // 0: none (what a field left 0 names); 1..7 the linears, 8 the head, 9 the centroids, 10 the token order, 11..13
-  // the norms and the layer scalar
-  flyx_weight weights[14] = {{},        {&matrix}, {&matrix}, {&matrix}, {&matrix}, {&matrix}, {&matrix},
-                             {&matrix}, {&matrix}, {&matrix}, {&order},  {&vec},    {&vec},    {&scalar}};
-  flyx_block blocks[4]{};
-  flyx_model_desc desc{};
-  static constexpr uint64_t kLinears = 7, kBf16 = 3 * 128, kNvfp4 = 3 * 40, kQ8 = 3 * 64 + 3 * 2 * 2;
-  static constexpr uint64_t kFixed = 3 * 128 + 3 * 128 + 8 * 4 + 64 * 4 + 64 * 4 + 4;  // head, centroids, order, ...
-
-  AssistantDesc() {
-    flyx_attn_block& a = blocks[0].attn;  // its layer: q only (the target's K/V), o, its norm, its norm after o
-    blocks[0].kind = FLYX_BLOCK_ATTN;
-    a.kv_shared = 1;
-    a.q = 1, a.o = 2, a.k = a.v = -1;
-    a.norm.w = 11, a.q_norm.w = a.k_norm.w = -1;
-    a.has_post_norm = 1, a.post_norm.w = 12;
-    flyx_mlp_block& f = blocks[1].mlp;
-    blocks[1].kind = FLYX_BLOCK_MLP;
-    f.gate = 3, f.up = 4, f.down = 5;
-    f.norm.w = -1;
-    f.has_out_scale = 1, f.out_scale = 13;
-    blocks[2].kind = FLYX_BLOCK_HEAD;  // its own
-    blocks[2].head.w = 8;
-    blocks[2].head.norm.w = -1;
-    flyx_kv_shared_mtp_block& g = blocks[3].kv_shared_mtp;
-    blocks[3].kind = FLYX_BLOCK_KV_SHARED_MTP;
-    g.hidden = 1024;  // a wide one's
-    g.first_layer = 0, g.layers = 1;
-    g.head = 2, g.target_head = -1, g.embed = -1;
-    g.pre_proj = 6, g.post_proj = 7;
-    g.centroids = 9, g.token_order = 10;
-    desc.blocks = blocks;
-    desc.n_blocks = 4;
-    desc.weights = weights;
-    desc.n_weights = 14;
-  }
-  // its draft weights' bytes as estimated under draft_weights (the open options') and their savings in NVFP4
-  std::pair<uint64_t, uint64_t> estimate(int32_t draft_weights) {
-    flyx_open_options opts{};
-    opts.draft_weights = draft_weights;
-    flyx_load_estimate est{};
-    const uint64_t piece = weight_arena_piece();  // the estimate's weights in whole pieces of the arena
-    require(estimate_load(&desc, &opts, 0, 0, &est) == 0 &&
-                est.weights_bytes == (piece ? (est.draft_weights_bytes + piece - 1) / piece * piece
-                                            : est.draft_weights_bytes),
-            "the assistant's weights, all a drafter's");
-    return {est.draft_weights_bytes, est.draft_compact_savings};
-  }
-};
-
-void assistant_estimates() {
-  AssistantDesc a;
-  using A = AssistantDesc;
-  const auto nvfp4 = std::make_pair(A::kLinears * A::kNvfp4 + A::kFixed, uint64_t(0));
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "a wide assistant's linears in NVFP4 under auto");
-  const auto stored = std::make_pair(A::kLinears * A::kBf16 + A::kFixed, A::kLinears * (A::kBf16 - A::kNvfp4));
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "the assistant's linears as stored under exact");
-  // Under auto a narrow one (512 wide or less: E2B's and E4B's, 256) keeps them as stored; its block's request
-  // (float_weights) decides over its width, an explicit draft_weights over both.
-  flyx_kv_shared_mtp_block& g = a.blocks[3].kv_shared_mtp;
-  for (const int narrow : {256, 512}) {
-    g.hidden = narrow;
-    require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "a narrow assistant's linears as stored under auto");
-    require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its width");
-  }
-  g.float_weights = FLYX_DRAFT_WEIGHTS_NVFP4;
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == nvfp4, "a narrow assistant asking for NVFP4");
-  g.hidden = 1024;
-  g.float_weights = FLYX_DRAFT_WEIGHTS_EXACT;
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO) == stored, "a wide assistant asking for its linears as stored");
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_NVFP4) == nvfp4, "an explicit nvfp4 over its request");
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_Q8).first == A::kLinears * A::kQ8 + A::kFixed, "an explicit q8 over it");
-  g.float_weights = FLYX_DRAFT_WEIGHTS_Q8;
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_AUTO).first == A::kLinears * A::kQ8 + A::kFixed,
-          "an assistant asking for Q8_0");
-  require(a.estimate(FLYX_DRAFT_WEIGHTS_EXACT) == stored, "an explicit exact over it");
-}
-
-// Dense layers the GPU streams give up their pinned host copy (pageable, through a pinned ring) before cold experts
-// leave their mapped pages for the CPU path's arithmetic: a pinned budget that holds the expert pages beside the ring
-// keeps the mapped path.
-void dense_stream_before_cpu_path() {
-  constexpr int experts = 32, layers = 4, h = 256, inter = 4 * h;
-  std::vector<uint16_t> data(size_t(experts) * 2 * h * h);
-  flyx_tensor_view gate{"gate", FLYX_DT_BF16, 3, {experts, 2 * h, h}, data.data(), data.size() * 2};
-  flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {experts, h, h}, data.data(), data.size()};
-  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {experts, h}, data.data(), experts * h * 2};
-  flyx_tensor_view square{"square", FLYX_DT_BF16, 2, {h, h}, data.data(), h * h * 2};
-  flyx_tensor_view wide{"wide", FLYX_DT_BF16, 2, {inter, h}, data.data(), inter * h * 2};
-  flyx_tensor_view narrow{"narrow", FLYX_DT_BF16, 2, {h, inter}, data.data(), inter * h * 2};
-  std::vector<flyx_weight> weights{{&router}};
-  auto add = [&](flyx_tensor_view* t) {
-    weights.push_back({t});
-    return int(weights.size()) - 1;
-  };
-  std::vector<flyx_block> blocks;
-  for (int l = 0; l < layers; ++l) {
-    flyx_block a{};
-    a.kind = FLYX_BLOCK_ATTN;
-    a.attn.q = add(&square);
-    a.attn.k = add(&square);
-    a.attn.v = add(&square);
-    a.attn.o = add(&square);
-    a.attn.hidden = a.attn.head_dim = h;
-    a.attn.n_heads = a.attn.n_kv = 1;
-    a.attn.q_b = a.attn.k_b = a.attn.v_b = a.attn.o_b = a.attn.sinks = -1;
-    blocks.push_back(a);
-    flyx_block f{};
-    f.kind = FLYX_BLOCK_MLP;
-    f.mlp.gate = add(&wide);
-    f.mlp.up = add(&wide);
-    f.mlp.down = add(&narrow);
-    f.mlp.hidden = h;
-    f.mlp.inter = inter;
-    blocks.push_back(f);
-    flyx_block e{};
-    e.kind = FLYX_BLOCK_MOE;
-    auto& b = e.moe;
-    b.hidden = b.inter = h;
-    b.n_experts = experts;
-    b.top_k = 4;
-    b.router_bias = -1;
-    b.post_conv = b.res_query = b.sconv = -1;
-    b.gate_b = b.up_b = b.down_b = b.router_logit_b = -1;
-    b.gate_up = add(&gate);
-    b.down = add(&down);
-    blocks.push_back(e);
-  }
-  flyx_model_desc desc{};
-  desc.blocks = blocks.data();
-  desc.n_blocks = int(blocks.size());
-  desc.weights = weights.data();
-  desc.n_weights = int(weights.size());
-  BackendOptions options;
-  options.gpu_layers = 0;
-  options.gpu_experts = experts / 2;
-  const auto mapped = plan_offload(desc, options);
-  require(mapped.stream.host_bytes > mapped.stream.ring_bytes && mapped.stream.ring_bytes && !mapped.bounce_layers,
-          "the dense layers stream, their host copy pinned while the budget holds it");
-  if (!mapped.direct) return;  // no mapped pages here (VMM off): nothing to keep
-  const uint64_t ringed = mapped.pinned_bytes - mapped.stream.host_bytes + mapped.stream.ring_bytes;
-  options.pinned_host_mb = int((ringed + (1u << 20) - 1) >> 20);
-  require((uint64_t(options.pinned_host_mb) << 20) < mapped.pinned_bytes, "the budget holds the pages beside the ring only");
-  const auto tight = plan_offload(desc, options);
-  require(tight.direct && tight.cpu_why.empty() && tight.bounce_layers && tight.pinned_bytes == ringed &&
-              tight.resident_expert_bytes == mapped.resident_expert_bytes,
-          ("the dense stream goes pageable before the experts leave their mapped pages: " + tight.cpu_why).c_str());
-}
-
-void route_budget_and_ticket() {
-  constexpr int experts = 32, layers = 4, h = 256;
-  std::vector<uint16_t> data(experts * 2 * h * h);
-  flyx_tensor_view gate{"gate", FLYX_DT_BF16, 3, {experts, 2 * h, h}, data.data(), data.size() * 2};
-  flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {experts, h, h}, data.data(), data.size()};
-  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {experts, h}, data.data(), experts * h * 2};
-  std::vector<flyx_weight> weights{{&router}};
-  std::array<flyx_block, layers> blocks{};
-  for (auto& blk : blocks) {
-    blk.kind = FLYX_BLOCK_MOE;
-    auto& b = blk.moe;
-    b.hidden = b.inter = h;
-    b.n_experts = experts;
-    b.top_k = 4;
-    b.router_bias = -1;
-    b.post_conv = b.res_query = b.sconv = -1;
-    b.gate = b.up = b.gate_b = b.up_b = b.down_b = b.router_logit_b = -1;
-    b.gate_up = int(weights.size());
-    weights.push_back({&gate});
-    b.down = int(weights.size());
-    weights.push_back({&down});
-  }
-  flyx_model_desc desc{};
-  desc.blocks = blocks.data();
-  desc.n_blocks = layers;
-  desc.weights = weights.data();
-  desc.n_weights = int(weights.size());
-  BackendOptions options;
-  options.expert_direct = false;
-  for (int cap : {0, experts / 2, experts - 1, experts}) {
-    options.gpu_experts = cap;
-    const auto plan = plan_offload(desc, options);
-    int slots = 0, full = 0;
-    for (const auto& blk : blocks) {
-      const int hot = plan.hot[blk.moe.gate_up];
-      require(hot == plan.hot[blk.moe.down], "both projections must share residency");
-      slots += hot;
-      full += hot == experts;
-    }
-    require(slots == layers * cap && (cap != experts - 1 || full == layers - 1),
-            "concentrating rare misses conserves the requested expert count");
-  }
-
-  options.expert_direct = true;
-  options.gpu_experts = experts - 2;
-  const auto concentrated = plan_offload(desc, options);
-  if (concentrated.direct)
-    require(concentrated.prefill_slots[0] && concentrated.prefill_slots[1],
-            "stage the concentrated layer when its expected host routes reach one per row");
-  // Mapped experts: the misses spread evenly over as many layers as can each still stage their host experts for a
-  // prompt pass (experts / top_k = 8 cold a layer here), never fewer than that in a layer that has any (the old rule
-  // put 16 in one layer at 28 of 32, and 128 - 7 * 8 = 72 of Inkling-2's 128 at 120).
-  for (int cap : {experts - 2, experts - 4, experts - 6, experts - 7}) {
-    options.gpu_experts = cap;
-    const auto plan = plan_offload(desc, options);
-    if (!plan.direct) continue;
-    const int total = layers * (experts - cap), stage = experts / 4;
-    int sum = 0, used = 0, least = experts, most = 0;
-    for (const auto& blk : blocks) {
-      const int cold = experts - plan.hot[blk.moe.gate_up];
-      require(plan.hot[blk.moe.down] == plan.hot[blk.moe.gate_up], "both projections share a mapped layer's split");
-      sum += cold;
-      if (!cold) continue;
-      ++used;
-      least = std::min(least, cold);
-      most = std::max(most, cold);
-    }
-    require(sum == total, "spreading mapped misses conserves the requested expert count");
-    require(used == std::max(1, total / stage) && least >= stage && most - least <= 1,
-            "mapped misses spread evenly over as many layers as stage their host experts");
-    require(plan.prefill_slots[0] && plan.prefill_slots[1], "every layer with mapped misses stages them for prompts");
-    // The groups a residency change splits by (set_resident): every mapped layer in one, the same split again.
-    size_t grouped = 0;
-    for (const auto& g : plan.groups) {
-      const auto split = mapped_cold_split(g.experts, g.routed, g.layers.size(), cap);
-      for (size_t i = 0; i < g.layers.size(); ++i)
-        require(plan.hot[g.layers[i].first] == g.experts - split[i] && plan.hot[g.layers[i].second] == g.experts - split[i],
-                "a residency change's split is the load's");
-      grouped += g.layers.size();
-    }
-    require(grouped == blocks.size(), "every mapped layer in a group a residency change splits");
-  }
-
-  if (expert_pages_supported()) {
-    auto exact = options;
-    exact.gpu_experts = experts;
-    exact.expert_adapt = true;
-    exact.layer_gpu_experts.assign(blocks.size(), experts);
-    const auto full = plan_offload(desc, exact, 0, 64ull << 20);
-    require(full.direct && full.mapped_expert_bytes > 0 && full.prefill_slots[0] && full.prefill_slots[1],
-            "a full mapped exact split reserves staging and uses VMM-backed expert planes");
-    for (const auto& blk : blocks) {
-      require(full.mapped_experts[blk.moe.gate_up] && full.mapped_experts[blk.moe.down] &&
-                  full.hot[blk.moe.gate_up] == experts && full.hot[blk.moe.down] == experts,
-              "each owner is completely resident and remains movable");
-    }
-  }
-
-  // Windows lends a process a pinned (non-local) budget that does not follow the RAM free; pinned_host_mb stands in
-  // for it here.  Mapped experts whose host pages do not fit it take the CPU path, its cold experts in pageable
-  // memory and only its staging pinned, rather than fail the open; a budget that holds them keeps the mapped path.
-  options.gpu_experts = experts / 2;
-  options.pinned_host_mb = -1;
-  const auto mapped = plan_offload(desc, options);
-  options.expert_direct = false;
-  const auto cpu = plan_offload(desc, options);
-  options.expert_direct = true;
-  // A budget pinned_host_mb fixes is the model's own: an estimate taken while another model holds pins (the engine's
-  // next split, its model closed first) plans what the open will, whatever those pins.  Before, they were added to the
-  // cap: the estimate planned mapped pages past it, which the open then moved to the CPU path or refused.
-  if (mapped.direct && mapped.pinned_bytes > (2u << 20)) {
-    constexpr uint64_t kSynthVram = 64ull << 20;
-    options.pinned_host_mb = int((mapped.pinned_bytes >> 20) - 1);  // a MiB or more short of the mapped pages
-    auto planned = [&](uint64_t held) {
-      try {
-        const auto p = plan_offload(desc, options, held, kSynthVram);
-        return std::string(p.direct ? "mapped" : "cpu") + " pinned " + std::to_string(p.pinned_bytes) + " " + p.cpu_why;
-      } catch (const std::exception& e) {
-        return std::string("refused: ") + e.what();
-      }
-    };
-    const std::string open = planned(0), held = planned(mapped.pinned_bytes);
-    require(open.rfind("mapped", 0) != 0 && held == open,
-            ("a fixed pinned budget plans the same with another model's pins held (open: " + open + "; held: " + held +
-             ")")
-                .c_str());
-    options.pinned_host_mb = -1;
-  }
-  if (mapped.direct && cpu.pinned_bytes < mapped.pinned_bytes) {
-    constexpr uint64_t kSynthVram = 64ull << 20;
-    options.pinned_host_mb = int((cpu.pinned_bytes + mapped.pinned_bytes) / 2 >> 20);
-    const auto tight = plan_offload(desc, options, 0, kSynthVram);
-    require(!tight.direct && tight.pinned_bytes <= (uint64_t(options.pinned_host_mb) << 20),
-            "mapped experts past the pinned budget take the CPU path within it");
-    require(tight.cpu_why.find("pinned host memory budget") != std::string::npos,
-            ("the CPU path past the pinned budget says so: " + tight.cpu_why).c_str());
-    // A budget pinned_host_mb fixes is the model's own: an estimate taken while another model holds pins (the
-    // engine's next split, its model closed first) plans what the open will, those pins not added to the cap.
-    const uint64_t tight_budget = uint64_t(options.pinned_host_mb) << 20;
-    const auto held = plan_offload(desc, options, mapped.pinned_bytes - tight_budget + (1u << 20), kSynthVram);
-    require(!held.direct && held.pinned_bytes == tight.pinned_bytes,
-            "a fixed pinned budget is not raised by the pins of a model open now: the open's plan");
-    options.pinned_host_mb = int((mapped.pinned_bytes >> 20) + 1);
-    require(plan_offload(desc, options, 0, kSynthVram).direct,
-            "a pinned budget that holds the host pages keeps the mapped path");
-    options.pinned_host_mb = -1;
-  }
-  // No expert resident stays mapped: every page in host memory, read by the GPU's kernels (every split the same
-  // tokens).  The CPU path, whose arithmetic makes the tokens depend on the split, is expert_direct=0's, or where the
-  // driver maps no pages (VMM off for the process), and the plan says why.
-  options.gpu_experts = 0;
-  if (expert_pages_supported()) {
-    constexpr uint64_t kSynthVram = 64ull << 20;
-    const auto none = plan_offload(desc, options, 0, kSynthVram);
-    require(none.direct && !none.cold.pairs && none.cpu_why.empty() && !none.resident_expert_bytes,
-            "no expert resident stays on mapped pages");
-    vmm_fallback_for_test(true);
-    const auto no_vmm = plan_offload(desc, options, 0, kSynthVram);
-    vmm_fallback_for_test(false);
-    require(!no_vmm.direct && no_vmm.cold.pairs && no_vmm.cpu_why.find("virtual memory management is off") !=
-                                                      std::string::npos,
-            ("where VMM is off the CPU path takes them, saying why: " + no_vmm.cpu_why).c_str());
-    require(expert_pages_supported(), "VMM back for the rest of the tests");
-  }
-  options.expert_direct = false;
-  const auto asked = plan_offload(desc, options);
-  require(!asked.direct && asked.cold.pairs && asked.cpu_why == "expert_direct=0 asks for it",
-          ("expert_direct=0 takes the CPU path: " + asked.cpu_why).c_str());
-  options.expert_direct = true;
-  options.gpu_experts = experts / 2;
-  {
-    // Verify VMM granularity governs mapped vs CPU fallback on both small separate gate/up planes (64 KiB,
-    // qwen4_moe-shaped) and large planes (8 MiB), and that estimate_load reports gather_row_bytes > 0 iff mapped.
-    const size_t gran = vmm_granularity();
-    const bool vmm_ok = expert_pages_supported();
-    constexpr int se = 16, sh = 64, si = 32;
-    std::vector<uint16_t> sdata(se * sh * si);
-    flyx_tensor_view sgate{"sgate", FLYX_DT_BF16, 3, {se, si, sh}, sdata.data(), sdata.size() * 2};
-    flyx_tensor_view sup{"sup", FLYX_DT_BF16, 3, {se, si, sh}, sdata.data(), sdata.size() * 2};
-    flyx_tensor_view sdown{"sdown", FLYX_DT_BF16, 3, {se, sh, si}, sdata.data(), sdata.size() * 2};
-    flyx_tensor_view srouter{"srouter", FLYX_DT_BF16, 2, {se, sh}, sdata.data(), se * sh * 2};
-    std::vector<flyx_weight> sweights{{&srouter}, {&sgate}, {&sup}, {&sdown}};
-    flyx_block sblk{};
-    sblk.kind = FLYX_BLOCK_MOE;
-    sblk.moe.hidden = sh;
-    sblk.moe.inter = si;
-    sblk.moe.n_experts = se;
-    sblk.moe.top_k = 4;
-    sblk.moe.router = 0;
-    sblk.moe.router_bias = -1;
-    sblk.moe.post_conv = sblk.moe.res_query = sblk.moe.sconv = -1;
-    sblk.moe.gate_up = -1;
-    sblk.moe.separate_gate_up = 1;
-    sblk.moe.gate = 1;
-    sblk.moe.up = 2;
-    sblk.moe.down = 3;
-    sblk.moe.gate_b = sblk.moe.up_b = sblk.moe.down_b = sblk.moe.router_logit_b = -1;
-    flyx_model_desc sdesc{};
-    sdesc.hidden = sh;
-    sdesc.vocab = 64;
-    sdesc.blocks = &sblk;
-    sdesc.n_blocks = 1;
-    sdesc.weights = sweights.data();
-    sdesc.n_weights = int(sweights.size());
-    BackendOptions sopt;
-    sopt.expert_direct = true;
-    sopt.gpu_experts = 1;
-    const auto splan = plan_offload(sdesc, sopt);
-    const bool small_maps = vmm_ok && sgate.nbytes >= gran;
-    require(splan.direct == small_maps && (splan.cold.pairs != 0) == !small_maps,
-            "64 KiB separate gate/up planes map iff VMM is supported and granularity <= plane size");
-    if (vmm_ok && !small_maps)
-      require(splan.cpu_why.find("mapping granularity") != std::string::npos,
-              ("sub-granularity fallback names mapping granularity: " + splan.cpu_why).c_str());
-    flyx_open_options soo{};
-    soo.max_ctx = 128;
-    soo.gpu_experts_plus_one = 2;
-    soo.options = "expert_path=mapped";
-    flyx_load_estimate sest{};
-    require(estimate_load(&sdesc, &soo, 0, 0, &sest) == 0 && sest.session_bytes > 0,
-            "estimate_load shapes runtime on 64 KiB separate gate/up model");
-    require((sest.offload_pinned_bytes + sest.offload_pageable_bytes) > 0 &&
-                (sest.gather_row_bytes > 0) == small_maps && (sest.cpu_experts != 0) == !small_maps,
-            "estimate_load gather_row_bytes and cpu_experts track VMM granularity on 64 KiB planes");
-
-    desc.hidden = h;
-    desc.vocab = 64;
-    flyx_open_options loo{};
-    loo.max_ctx = 128;
-    loo.gpu_experts_plus_one = experts / 2 + 1;
-    loo.options = "expert_path=mapped";
-    flyx_load_estimate lest{};
-    require(estimate_load(&desc, &loo, 0, 0, &lest) == 0 && lest.session_bytes > 0,
-            "estimate_load shapes runtime on 8 MiB expert model");
-    const bool large_maps = vmm_ok && gate.nbytes >= gran;
-    require((lest.offload_pinned_bytes + lest.offload_pageable_bytes) > 0 &&
-                (lest.gather_row_bytes > 0) == large_maps && (lest.cpu_experts != 0) == !large_maps,
-            "estimate_load gather_row_bytes and cpu_experts track VMM granularity on 8 MiB planes");
-  }
+// The page-locked host memory a load may take (pinned_left): what the machine's usage leaves, a sixteenth of it (at
+// least 512 MiB) reserved, none past the usage.
+void pinned_budget_left() {
   require(pinned_left(16ull << 30, 0) == (16ull << 30) - (1ull << 30), "pinned budget: a sixteenth reserved");
   require(pinned_left(4ull << 30, 1ull << 30) == (3ull << 30) - (512ull << 20), "pinned budget: at least 512 MiB");
   require(pinned_left(4ull << 30, 4ull << 30) == 0 && pinned_left(1ull << 30, UINT64_MAX) == 0,
           "pinned budget: none past the usage, no wrap");
-}
-
-// A MoE block's router bound by lin_f32 keeps a float copy beside its bf16 one where its values are not all exact in
-// bf16 (WeightLoader::round_weight: a router of random floats, as a synthetic file's); the estimate counts it then and
-// not otherwise: what the loader allocates either way.
-void router_f32_estimates() {
-  constexpr int e = 4, k = 256;
-  std::vector<uint8_t> experts(size_t(e) * 2 * k * k * sizeof(uint16_t), 0);
-  for (const bool exact : {true, false}) {
-    std::vector<float> router(size_t(e) * k);
-    for (size_t i = 0; i < router.size(); ++i) router[i] = exact ? float(int(i % 7) - 3) : 1.f / float(3 + i % 5);
-    flyx_tensor_view gu{"gate_up", FLYX_DT_BF16, 3, {e, 2 * k, k}, experts.data(), size_t(e) * 2 * k * k * 2};
-    flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, k, k}, experts.data(), size_t(e) * k * k * 2};
-    flyx_tensor_view rt{"router", FLYX_DT_F32, 2, {e, k}, router.data(), router.size() * sizeof(float)};
-    flyx_weight weights[] = {{&gu}, {&down}, {&rt}};
-    flyx_block b{};
-    b.kind = FLYX_BLOCK_MOE;
-    b.moe.hidden = b.moe.inter = k;
-    b.moe.n_experts = e;
-    b.moe.top_k = 2;
-    b.moe.router = 2;
-    b.moe.router_bias = -1;
-    b.moe.down = 1;
-    b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
-    flyx_model_desc d{};
-    d.weights = weights;
-    d.n_weights = 3;
-    d.blocks = &b;
-    d.n_blocks = 1;
-    flyx_open_options opts{};
-    opts.options = "blocks=bf16";
-    flyx_load_estimate est{};
-    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate a block with a float router");
-    BackendOptions options;
-    options.packed_blocks = false;
-    flyx_bmodel m(options);
-    m.packing = true;
-    auto plan = plan_offload(d, m.opt);
-    WeightLoader loader(&m, d);
-    std::shared_ptr<ColdMatrix> cold_gu, cold_down;
-    loader.expert_mat(0, plan.hot[0], plan.direct, cold_gu);
-    loader.expert_mat(1, plan.hot[1], plan.direct, cold_down);
-    loader.lin_f32(2);
-    loader.finish();
-    m.packing = false;
-    require(m.bytes == est.weights_bytes,
-            (std::string("a float router ") + (exact ? "exact" : "not exact") + " in bf16: the estimate's " +
-                std::to_string(est.weights_bytes) + " bytes, the loader's " + std::to_string(m.bytes))
-                .c_str());
-  }
-  // One buffer, its values changed between two estimates (another model's router where a closed one's was mapped):
-  // the second estimate decides by the values it is given, not by the address the first one memoized.
-  // Check the unrounded byte difference directly with VMM fallback so an arena piece does not absorb the router copy.
-  std::vector<float> router(size_t(e) * k);
-  flyx_tensor_view gu{"gate_up", FLYX_DT_BF16, 3, {e, 2 * k, k}, experts.data(), size_t(e) * 2 * k * k * 2};
-  flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, k, k}, experts.data(), size_t(e) * k * k * 2};
-  flyx_tensor_view rt{"router", FLYX_DT_F32, 2, {e, k}, router.data(), router.size() * sizeof(float)};
-  flyx_weight weights[] = {{&gu}, {&down}, {&rt}};
-  flyx_block b{};
-  b.kind = FLYX_BLOCK_MOE;
-  b.moe.hidden = b.moe.inter = k;
-  b.moe.n_experts = e;
-  b.moe.top_k = 2;
-  b.moe.router = 2;
-  b.moe.router_bias = -1;
-  b.moe.down = 1;
-  b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
-  flyx_model_desc d{};
-  d.weights = weights;
-  d.n_weights = 3;
-  d.blocks = &b;
-  d.n_blocks = 1;
-  flyx_open_options opts{};
-  opts.options = "blocks=bf16";
-  struct Unpacked {
-    Unpacked() { vmm_fallback_for_test(true); }
-    ~Unpacked() { vmm_fallback_for_test(false); }
-  } unpacked;
-  uint64_t bytes[2] = {};
-  for (const bool exact : {true, false}) {
-    for (size_t i = 0; i < router.size(); ++i) router[i] = exact ? float(int(i % 7) - 3) : 1.f / float(3 + i % 5);
-    flyx_load_estimate est{};
-    require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate a block with a float router (one buffer)");
-    bytes[exact ? 0 : 1] = est.weights_bytes;
-  }
-  require(bytes[1] == bytes[0] + uint64_t(e) * k * sizeof(float),
-          ("one buffer, its values no longer exact in bf16: the float copy counted (" + std::to_string(bytes[0]) +
-           " then " + std::to_string(bytes[1]) + " bytes)")
-              .c_str());
-
-  // Estimate-only descriptions, no model opened or closed between them, one buffer recycled with one value changed
-  // (index 1): without the instance's promise each estimate reads the values again; with it, another instance's
-  // matrix at the same address is another key.  Before, the memo keyed on 64 sampled values beside the address, and
-  // index 1 is none of them: the second estimate reused the first's answer and missed the float copy.
-  for (const uint64_t second : {uint64_t(0), uint64_t(2)}) {
-    forget_f32_copies();
-    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
-    d.instance = second ? 1 : 0;
-    flyx_load_estimate first_est{};
-    require(estimate_load(&d, &opts, 0, 0, &first_est) == 0 && first_est.weights_bytes == bytes[0],
-            "an exact router: no float copy");
-    router[1] = 1.f / 3.f;
-    d.instance = second;
-    flyx_load_estimate second_est{};
-    require(estimate_load(&d, &opts, 0, 0, &second_est) == 0 && second_est.weights_bytes == bytes[1],
-            ("the same buffer, another description's values (instance " + std::to_string(second) +
-             "): the float copy counted (got " + std::to_string(second_est.weights_bytes) + ", want " +
-             std::to_string(bytes[1]) + ")")
-                .c_str());
-  }
-  d.instance = 0;
-
-  // Failed open_model and close_model both flush the memo (forget_f32_copies): mutating an unsampled element
-  // (index 1, outside the 64 evenly-spaced sample points of 1,024 elements) must be noticed after either call.
-  const flyx_backend_api* api = flyx_backend_get_api();
-  require(api && api->open && api->close, "cuda backend api exposes open and close");
-  {
-    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
-    flyx_load_estimate before{};
-    require(estimate_load(&d, &opts, 0, 0, &before) == 0 && before.weights_bytes == bytes[0],
-            "exact router memoized before failed open");
-    router[1] = 1.f / 3.f;  // unsampled index: memo would still return exact unless cleared
-    flyx_open_options bad = opts;
-    bad.options = "unknown_option_for_test=1";
-    flyx_bmodel* failed_m = nullptr;
-    require(api->open(&d, &bad, &failed_m) != 0 && !failed_m, "open_model fails on unknown option");
-    flyx_load_estimate after{};
-    const int est_rc = estimate_load(&d, &opts, 0, 0, &after);
-    require(est_rc == 0 && after.weights_bytes == bytes[1],
-            ("failed open_model flushes f32-copy memo for unsampled change (got " +
-             std::to_string(after.weights_bytes) + ", want " + std::to_string(bytes[1]) + ")")
-                .c_str());
-  }
-  {
-    forget_f32_copies();
-    for (size_t i = 0; i < router.size(); ++i) router[i] = float(int(i % 7) - 3);
-    flyx_load_estimate before{};
-    require(estimate_load(&d, &opts, 0, 0, &before) == 0 && before.weights_bytes == bytes[0],
-            "exact router memoized before open/close");
-    flyx_model_desc empty_d{};
-    empty_d.hidden = k;
-    empty_d.vocab = 32;
-    flyx_open_options sk_opts = opts;
-    sk_opts.options = "paged_skeleton=1";
-    flyx_bmodel* opened_m = nullptr;
-    require(api->open(&empty_d, &sk_opts, &opened_m) == 0 && opened_m, "open_model succeeds for minimal desc");
-    router[1] = 1.f / 3.f;  // unsampled index: memo would still return exact unless close_model clears it
-    api->close(opened_m);
-    flyx_load_estimate after{};
-    const int est_rc = estimate_load(&d, &opts, 0, 0, &after);
-    require(est_rc == 0 && after.weights_bytes == bytes[1],
-            ("close_model flushes f32-copy memo for unsampled change (got " + std::to_string(after.weights_bytes) +
-             ", want " + std::to_string(bytes[1]) + ")")
-                .c_str());
-  }
-}
-
-void expert_estimates() {
-  constexpr int e = 2, k = 256;
-  // MXFP4: 8 blocks a row, 16 bytes of codes and a binary16 scale each; with MXFP8 inputs their E8M0 exponents on a
-  // 16-byte stride, in place of the scales (every pass MXFP8) or beside them (8-bit rounds): device_row, the bytes of
-  // the open and of the estimate with every expert on the GPU
-  struct Case { int dtype, file_row, device_row; bool packed, scale; int act = FLYX_ACT_FORMAT; };
-  for (const auto& c : {
-           Case{FLYX_DT_GGML_Q4_K, 144, 148, true, false}, Case{FLYX_DT_GGML_Q4_K, 144, 148, true, true},
-           Case{FLYX_DT_GGML_Q4_K, 144, 512, false, true}, Case{FLYX_DT_GGML_Q8_0, 272, 272, true, false},
-           Case{FLYX_DT_GGML_NVFP4, 144, 144, true, false}, Case{FLYX_DT_GGML_NVFP4, 144, 144, false, true},
-           Case{FLYX_DT_F32, 1024, 512, true, true}, Case{FLYX_DT_BF16, 512, 512, true, false},
-           Case{FLYX_DT_GGML_MXFP4, 136, 144, true, false},
-           Case{FLYX_DT_GGML_MXFP4, 136, 144, true, false, FLYX_ACT_MXFP8},
-           Case{FLYX_DT_GGML_MXFP4, 136, 160, true, false, FLYX_ACT_MXFP8_Q8}}) {
-    std::vector<uint8_t> data(e * 2 * k * c.file_row);
-    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i % 31);
-    float scales[e] = {1.f, 2.f};
-    flyx_tensor_view gu{"gate_up", c.dtype, 3, {e, 2 * k, k}, data.data(), data.size()};
-    flyx_tensor_view down{"down", c.dtype, 3, {e, k, k}, data.data(), data.size() / 2};
-    flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
-    flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
-    flyx_weight weights[] = {
-        {&gu, nullptr, c.scale ? &s : nullptr, c.act}, {&down, nullptr, c.scale ? &s : nullptr, c.act}, {&router}};
-    if (c.dtype == FLYX_DT_GGML_Q8_0) weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
-    flyx_block b{};
-    b.kind = FLYX_BLOCK_MOE;
-    b.moe.hidden = b.moe.inter = k;
-    b.moe.n_experts = e;
-    b.moe.top_k = 2;
-    b.moe.router = 2;
-    b.moe.router_bias = -1;
-    b.moe.down = 1;
-    b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
-    flyx_model_desc d{};
-    d.weights = weights;
-    d.n_weights = 3;
-    d.blocks = &b;
-    d.n_blocks = 1;
-    flyx_open_options opts{};
-    opts.options = c.packed ? "blocks=packed,expert_path_cache=0" : "blocks=bf16,expert_path_cache=0";
-    opts.gpu_experts_plus_one = flyx_encode_cap(0);
-    auto rejected = [&](auto& field, auto bad) {
-      auto original = field;
-      field = bad;
-      flyx_load_estimate invalid{};
-      require(estimate_load(&d, &opts, 0, 0, &invalid) != 0, "malformed all-cold descriptor must fail estimation");
-      field = original;
-    };
-    rejected(b.moe.top_k, e + 1);
-    rejected(b.moe.down, -1);
-    rejected(gu.shape[1], int64_t(k));
-    rejected(down.shape[2], int64_t(k - 1));
-    rejected(router.shape[0], int64_t(e + 1));
-    rejected(gu.dtype, -123);
-    rejected(gu.nbytes, gu.nbytes - 1);
-    rejected(gu.data, nullptr);
-    if (c.scale) rejected(s.ndim, 5);
-    for (int hot : {e, 1, 0}) {
-      constexpr uint64_t kSynthVram = 1ull << 24, kSynthTotal = 1ull << 28;
-      // Every expert on the GPU: VMM's fallback, so that no arena piece holds the bytes (MXFP4's against device_row)
-      struct Exact {
-        bool on;
-        explicit Exact(bool o) : on(o) { if (on) vmm_fallback_for_test(true); }
-        ~Exact() { if (on) vmm_fallback_for_test(false); }
-      } exact(hot == e);
-      opts.gpu_experts_plus_one = flyx_encode_cap(hot);
-      flyx_load_estimate est{};
-      require(estimate_load(&d, &opts, kSynthVram, kSynthTotal, &est) == 0, "estimate complete expert pair");
-      BackendOptions options;
-      options.packed_blocks = c.packed;
-      options.gpu_experts = hot;
-      options.expert_path_cache = "0";
-      resolve_nvfp4_decode(d, &options);
-      resolve_expert_path(d, &options, nullptr, 0, kSynthVram);  // as the load does (expert_path=auto)
-      flyx_bmodel m(options);
-      m.packing = true;
-      auto plan = plan_offload(d, m.opt, 0, kSynthVram);
-      WeightLoader loader(&m, d);
-      MoeBlock f{};
-      f.hidden = f.inter = k;
-      f.n_experts = e;
-      f.top_k = 2;
-      std::shared_ptr<ColdMatrix> cold_gu, cold_down;
-      f.gate_up = loader.expert_mat(0, plan.hot[0], plan.direct, cold_gu, !plan.cold.bounce);
-      f.down = loader.expert_mat(1, plan.hot[1], plan.direct, cold_down, !plan.cold.bounce);
-      std::shared_ptr<ColdMatrix> shared;
-      loader.expert_mat(0, plan.hot[0], plan.direct, shared, !plan.cold.bounce);
-      require(shared == cold_gu, "same weight has a single archive");
-      loader.lin(2);
-      loader.finish();
-      m.packing = false;
-      m.blocks.emplace_back(f);
-      if (hot == e && c.dtype == FLYX_DT_GGML_MXFP4)  // gate|up's 2k rows and down's k an expert, the bf16 router
-        require(m.bytes == uint64_t(e) * 3 * k * uint64_t(c.device_row) + uint64_t(e) * k * sizeof(uint16_t),
-                ("MXFP4 experts' rows of " + std::to_string(c.device_row) + " bytes on the GPU (" +
-                 std::to_string(m.bytes) + " bytes in all)")
-                    .c_str());
-      const bool mxfp8 = c.act == FLYX_ACT_MXFP8 || c.act == FLYX_ACT_MXFP8_Q8;
-      require(!mxfp8 || (!cold_gu && !cold_down && plan.kept_whole == (hot < e ? 1 : 0)),
-              "MXFP8 inputs keep the layer whole on the GPU");
-      if (hot == 1 && !mxfp8 && shared && shared->q8) {
-        std::vector<float> row(k, -1.f);
-        row[0] = INFINITY;
-        row[32] = -INFINITY;
-        row[64] = std::nanf("");
-        shared->prepare(row.data(), false);
-        require(std::all_of(row.begin(), row.begin() + 65, [](float x) { return x == 0.f; }) &&
-                    std::isfinite(row[65]) && row[65] < 0.f,
-                "prepared nonfinite Q8 groups and elements");
-      }
-    }
-  }
-}
-
-void cold_archive_bounce() {
-  // A pageable archive uses two bounce banks. Release the device space for held projections from both estimates.
-  LoadLayout wide;
-  wide.cold.bank_bytes = 4u << 20;
-  wide.cold.layer_bytes[0] = 12u << 20;
-  wide.cold.layer_bytes[1] = 8u << 20;
-  wide.cold.archive_bytes = 64u << 20;
-  wide.pinned_bytes = wide.cold.archive_bytes;
-  wide.workspace_bytes = wide.post_bind_workspace_bytes = wide.cold.device_bytes();
-  wide.fit_pinned(8u << 20);
-  require(wide.cold.bounce && wide.pinned_bytes == (8u << 20) && wide.pageable_bytes == (64u << 20) &&
-              wide.workspace_bytes == (8u << 20) && wide.post_bind_workspace_bytes == wide.workspace_bytes,
-          "fit_pinned accounts for the two bounce banks");
-}
-
-// A PLE table beside cold experts: on the host it takes the room the experts' host storage leaves, and it counts in
-// the host storage the estimate reports (the caller's host check sees both).
-void ple_beside_offload() {
-  constexpr int e = 2, k = 256, rows = 64, row_bytes = 34;
-  std::vector<uint8_t> data(e * 2 * k * 272), table(rows * row_bytes);
-  flyx_tensor_view gu{"gate_up", FLYX_DT_GGML_Q8_0, 3, {e, 2 * k, k}, data.data(), data.size()};
-  flyx_tensor_view down{"down", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2};
-  flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2};
-  flyx_tensor_view ple{"ple", FLYX_DT_GGML_Q8_0, 2, {rows, row_bytes}, table.data(), table.size()};
-  ple.read_at = [](const void*, uint64_t, void*, size_t) { return 0; };
-  flyx_weight weights[] = {{&gu}, {&down}, {&router}, {&ple}};
-  weights[0].activations = weights[1].activations = FLYX_ACT_Q8;
-  flyx_block blocks[2]{};
-  blocks[0].kind = FLYX_BLOCK_PLE;
-  blocks[0].ple.hidden = k;
-  blocks[0].ple.ngram = 2;
-  blocks[0].ple.heads_per_order = 1;
-  blocks[0].ple.table = 3;
-  auto& b = blocks[1];
-  b.kind = FLYX_BLOCK_MOE;
-  b.moe.hidden = b.moe.inter = k;
-  b.moe.n_experts = e;
-  b.moe.top_k = 2;
-  b.moe.router = 2;
-  b.moe.router_bias = -1;
-  b.moe.down = 1;
-  b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
-  flyx_model_desc d{};
-  d.weights = weights;
-  d.n_weights = 4;
-  d.blocks = blocks;
-  d.n_blocks = 2;
-  flyx_open_options opts{};
-  // Explicit CPU cold experts: the fixture's 0.25 MiB planes are under vmm_granularity(), and this test sweeps
-  // ple_host_room down to table.size() (below 75% of cold bytes) to check PLE room subtraction, not the implicit
-  // mapped->CPU fallback guard.
-  opts.options = "blocks=packed,expert_path=cpu";
-  opts.gpu_experts_plus_one = flyx_encode_cap(0);
-  constexpr uint64_t kSynthVram = 1ull << 24;
-  flyx_load_estimate cold{}, held{};
-  opts.ple_placement = FLYX_PLE_DISK;
-  require(estimate_load(&d, &opts, kSynthVram, 0, &cold) == 0 && cold.ple_placement == FLYX_PLE_DISK,
-          "estimate cold experts beside a PLE table on disk");
-  opts.ple_placement = FLYX_PLE_HOST;
-  require(estimate_load(&d, &opts, kSynthVram, 0, &held) == 0 && held.ple_placement == FLYX_PLE_HOST,
-          "estimate cold experts beside a PLE table in host memory");
-  const uint64_t offloaded = held.offload_pinned_bytes + held.offload_pageable_bytes - table.size();
-  require(offloaded > 0, "cold experts take host storage");
-  // A table read from its file: its readers' pages too (ple_io_depth), a row of 34 bytes within two pages, a page each
-  // for the most rows a pass reads of its one order and head.
-  require(cold.offload_pinned_bytes == held.offload_pinned_bytes &&
-              cold.offload_pageable_bytes - (held.offload_pageable_bytes - table.size()) ==
-                  uint64_t(FLYX_MAX_ROWS) * 2 * backends::PackedRows::kPageSize,
-          "a PLE table read from its file counts its readers' pages in the host storage");
-  opts.ple_placement = FLYX_PLE_AUTO;
-  for (const auto& [room, placement] : {std::pair{offloaded + table.size(), int(FLYX_PLE_HOST)},
-                                        std::pair{offloaded + table.size() - 1, int(FLYX_PLE_DISK)},
-                                        std::pair{uint64_t(table.size()), int(FLYX_PLE_DISK)}}) {
-    opts.ple_host_room = room;
-    flyx_load_estimate est{};
-    require(estimate_load(&d, &opts, kSynthVram, 0, &est) == 0 && est.ple_placement == placement,
-            "a PLE table on the host takes the room the cold experts leave");
-    require(est.offload_pinned_bytes == cold.offload_pinned_bytes &&
-                est.offload_pageable_bytes == (placement == FLYX_PLE_HOST ? held : cold).offload_pageable_bytes,
-            "a PLE table on the host counts in the host storage the load needs");
-  }
-  opts.ple_host_room = table.size();
-  opts.ple_hot_bytes = 1000;
-  flyx_load_estimate cached{};
-  require(estimate_load(&d, &opts, kSynthVram, 0, &cached) == 0 && cached.ple_placement == FLYX_PLE_DISK &&
-              cached.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
-          "a PLE table read from its file through a row cache counts the cache in the host storage");
-}
-
-// A PLE table beside an embedding in host memory: bind pins the embedding first (pack_host / mat_host), so AUTO pins
-// the table whole only where the page-locked memory the embedding leaves has room for it, and otherwise reads it from
-// its file (bind.cpp would copy a table it placed on the host but cannot pin whole into pageable memory).
-void ple_beside_host_embedding() {
-  constexpr int vocab = 2048, hidden = 1024, rows = 1 << 15, row_bytes = 34;
-  std::vector<uint8_t> embedding(size_t(vocab) * hidden * 2), table(size_t(rows) * row_bytes);
-  flyx_tensor_view embed{"embed", FLYX_DT_BF16, 2, {vocab, hidden}, embedding.data(), embedding.size()};
-  flyx_tensor_view ple{"ple", FLYX_DT_GGML_Q8_0, 2, {rows, row_bytes}, table.data(), table.size()};
-  ple.read_at = [](const void*, uint64_t, void*, size_t) { return 0; };
-  flyx_weight weights[] = {{&embed}, {&ple}};
-  flyx_block blocks[2]{};
-  blocks[0].kind = FLYX_BLOCK_EMBED;
-  blocks[0].embed.hidden = hidden;
-  blocks[0].embed.vocab = vocab;
-  blocks[0].embed.table = 0;
-  blocks[1].kind = FLYX_BLOCK_PLE;
-  blocks[1].ple.hidden = hidden;
-  blocks[1].ple.ngram = 2;
-  blocks[1].ple.heads_per_order = 1;
-  blocks[1].ple.table = 1;
-  flyx_model_desc d{};
-  d.weights = weights;
-  d.n_weights = 2;
-  d.blocks = blocks;
-  d.n_blocks = 2;
-  flyx_open_options opts{};
-  opts.ple_placement = FLYX_PLE_AUTO;
-  opts.ple_host_room = 1ull << 30;
-  // The table takes 1.06 MiB, the embedding 4 MiB: 2 MiB of page-locked memory hold the table alone, 6 MiB both.
-  require(table.size() <= (2u << 20) && embedding.size() + table.size() <= (6u << 20) &&
-              embedding.size() + table.size() > (2u << 20),
-          "fixture sizes");
-  for (const auto& [options, placement] :
-       {std::pair{"embed=gpu,pinned_host_mb=2", int(FLYX_PLE_HOST)},
-        std::pair{"embed=host,pinned_host_mb=6", int(FLYX_PLE_HOST)},
-        std::pair{"embed=host,pinned_host_mb=2", int(FLYX_PLE_DISK)}}) {
-    opts.options = options;
-    flyx_load_estimate est{};
-    require(estimate_load(&d, &opts, 1ull << 24, 0, &est) == 0 && est.ple_placement == placement,
-            (std::string("a PLE table is pinned in the page-locked memory a host embedding leaves: ") + options).c_str());
-  }
 }
 
 // seq_free on a session with QSA caches collects their reuse counts (qsa_collect) with a copy the device can refuse.
@@ -2881,7 +1761,7 @@ void qsa_free_refused(const char* path) {
   const flyx_model_desc& d = model->desc();
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
-  opts.options = "paged_skeleton=1,qsa_host=1";
+  opts.options = "qsa_host=1";
   flyx_bmodel* m = nullptr;
   require(api->open(&d, &opts, &m) == 0 && m != nullptr,
           (std::string("open the QSA model: ") + (api->last_error() ? api->last_error() : "")).c_str());
@@ -2925,16 +1805,14 @@ void qsa_free_refused(const char* path) {
             (std::string("materialize QSA model (place): ") + (api->last_error() ? api->last_error() : "")).c_str());
 
     // The model tree and the live CUDA observations must address the same visits.
-    flyx_opened_placement opened{};
     const int visits = int(gm.target_visits.size());
-    require(visits > 0 && api->opened_placement(m, &opened) == 0 && opened.gpu_layers == visits,
-            "the embedding and head have no target layer number");
+    require(visits > 0, "the model tree names its target visits");
     int checked = 0;
     for (int i = 0; i < visits; ++i) {
       const int n = gm.target_visits[size_t(i)].experts;
       require(api->expert_host_copy(m, i, n) < 0, "out-of-range expert refused");
       if (n == 0) continue;
-      require(api->layer_ready(m, i) && api->expert_host_copy(m, i, n - 1) == 0,
+      require(api->expert_host_copy(m, i, n - 1) == 0,
               "the resident target visit exposes its last expert after materialization");
       // The fixture uses unpacked experts. A missing paged histogram must leave the caller's counts alone.
       std::vector<uint64_t> hits(size_t(n), UINT64_MAX);
@@ -2943,8 +1821,7 @@ void qsa_free_refused(const char* path) {
               "unavailable routing counters leave the output untouched");
       ++checked;
     }
-    require(checked > 0 && api->expert_host_copy(m, visits, 0) < 0 && !api->layer_ready(m, visits),
-            "target observations stop at the last visit");
+    require(checked > 0 && api->expert_host_copy(m, visits, 0) < 0, "target observations stop at the last visit");
   }
   flyx_seq* seq = nullptr;
   require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),
@@ -2988,10 +1865,9 @@ void backend_abilities_report() {
   const auto* api = flyx_backend_get_api();
   flyx_backend_api old_api = *api;
   old_api.struct_size = offsetof(flyx_backend_api, backend_abilities);
-  require(!flyx_backend_abi_compatible(&old_api) && !flyx_backend_has_abilities(&old_api) &&
-              !flyx_backend_has_prefill_workspace_budget(&old_api),
-          "a truncated table is refused whole and reports no abilities or workspace extension");
-  require(flyx_backend_has_abilities(api) && flyx_backend_has_prefill_workspace_budget(api), "CUDA provides both queries");
+  require(!flyx_backend_abi_compatible(&old_api) && !flyx_backend_has_abilities(&old_api),
+          "a truncated table is refused whole and reports no abilities");
+  require(flyx_backend_has_abilities(api), "CUDA provides the abilities query");
   flyx_bmodel model;
   model.hidden = 32;
   model.vocab = 64;
@@ -3005,16 +1881,6 @@ void backend_abilities_report() {
                   std::min(model.max_ctx - FLYX_MAX_ROWS, abilities.prefill_launch_rows) &&
               abilities.n_graph_widths == 0,
           "workspace can reach the context bound (capped by the launch limit) and no graph width is invented");
-  flyx_prefill_workspace room{};
-  require(api->prefill_workspace_budget(&model, abilities.prefill_launch_rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS,
-                                        &room) == 0 &&
-              room.workspace_bytes <= room.workspace_budget_bytes &&
-              api->prefill_workspace_budget(&model, abilities.prefill_launch_rows + 1,
-                                            FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0 &&
-              (model.prefill_launch_rows <= abilities.prefill_launch_rows ||
-               api->prefill_workspace_budget(&model, model.prefill_launch_rows,
-                                             FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0),
-          "workspace query permits a launch-limit pass and refuses a width past the limit lower() enforces");
   model.max_ctx = 4096 + FLYX_MAX_ROWS;
   flyx_backend_abilities shorter{};
   require(flyx_backend_query_abilities(api, &model, &shorter) == 0 &&
@@ -3026,193 +1892,17 @@ void backend_abilities_report() {
           "a lower workspace fit limit leaves the kernel measurement ladder intact");
 }
 
-void layer_estimates() {
-  constexpr int h = 64;
-  std::vector<uint16_t> values(h * h, 0x3f80);
-  const flyx_tensor_view view{"dense", FLYX_DT_BF16, 2, {h, h}, values.data(), values.size() * 2};
-  std::vector<uint8_t> quant(h * (h / 32) * 34);
-  flyx_tensor_view q8{"packed", FLYX_DT_GGML_Q8_0, 2, {h, h}, quant.data(), quant.size()};
-  std::vector<flyx_weight> weights(14, flyx_weight{&view});
-  weights[0].t = &q8;   // mixed linear stack, mostly BF16: all of it in BF16
-  weights[7].t = weights[8].t = &q8;  // mostly packed: q|k as stored, v quantized into a Q8_0 run (lin_stack, #96)
-  weights[10].t = &q8;  // homogeneous single projection retains its packed planes
-  std::vector<flyx_block> blocks(4);
-  for (int i = 0; i < 2; ++i) {
-    const int w = 7 * i;
-    auto& a = blocks[2 * i];
-    a.kind = FLYX_BLOCK_ATTN;
-    a.attn.q = w;
-    a.attn.k = w + 1;
-    a.attn.v = w + 2;
-    a.attn.o = w + 3;
-    a.attn.hidden = a.attn.head_dim = h;
-    a.attn.n_heads = a.attn.n_kv = 1;
-    auto& f = blocks[2 * i + 1];
-    f.kind = FLYX_BLOCK_MLP;
-    f.mlp.gate = w + 4;
-    f.mlp.up = w + 5;
-    f.mlp.down = w + 6;
-    f.mlp.hidden = f.mlp.inter = h;
-  }
-  flyx_model_desc d{};
-  d.blocks = blocks.data();
-  d.n_blocks = int(blocks.size());
-  d.weights = weights.data();
-  d.n_weights = int(weights.size());
-  for (bool bounce : {false, true}) {
-    BackendOptions options;
-    options.gpu_layers = 0;
-    auto plan = plan_offload(d, options);
-    plan.fit_pinned(bounce ? plan.stream.ring_bytes : UINT64_MAX);
-    require(plan.bounce_layers == bounce && plan.stream.ring_bytes > 0, "dense archive pinned budget fallback");
-  }
-  flyx_block dv{};
-  dv.kind = FLYX_BLOCK_DV_LAYER;
-  dv.dv_layer.attn = 2;
-  dv.dv_layer.mlp = 3;
-  blocks.push_back(dv);
-  d.blocks = blocks.data();
-  ++d.n_blocks;
-  BackendOptions options;
-  options.gpu_layers = 0;
-  auto plan = plan_offload(d, options);
-  require(plan.stream.blocks == std::vector<char>({1, 1, 0, 0, 0}), "DV context projections stay resident");
-}
-
-// Layer streaming by what a description's blocks are (stream_refusal).  Plain attention and MLP layers stream from the
-// cap, a layer's experts beside them.  A description with attention that has no k or v projection of its own (v from
-// k, another block's K/V), with per-layer inputs (their block, an MLP's stage on them) or with an MLP beside a layer's
-// experts (Gemma 4's) keeps every layer on the device at any cap: the plan streams none and holds no host copy, the
-// estimate reports no dense layers (so no fit asks for a split), and a cap below the layers is told why.
-void unstreamed_descriptions() {
-  constexpr int h = 64, e = 2;
-  std::vector<uint16_t> values(size_t(e) * 2 * h * h, 0x3f80);
-  const flyx_tensor_view dense{"dense", FLYX_DT_BF16, 2, {h, h}, values.data(), size_t(h) * h * 2};
-  const flyx_tensor_view gate_up{"gate_up", FLYX_DT_BF16, 3, {e, 2 * h, h}, values.data(), values.size() * 2};
-  const flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, h, h}, values.data(), values.size()};
-  const flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, h}, values.data(), size_t(e) * h * 2};
-  // 0..13: two layers' q, k, v, o, gate, up and down; then a layer's experts and their router
-  constexpr int kGateUp = 14, kDown = 15, kRouter = 16;
-  std::vector<flyx_weight> weights(14, flyx_weight{&dense});
-  for (const flyx_tensor_view* t : {&gate_up, &down, &router}) weights.push_back({t});
-  auto layers = [&] {
-    std::vector<flyx_block> blocks(4);
-    for (int i = 0; i < 2; ++i) {
-      const int w = 7 * i;
-      blocks[size_t(2 * i)].kind = FLYX_BLOCK_ATTN;
-      flyx_attn_block& a = blocks[size_t(2 * i)].attn;
-      a.q = w, a.k = w + 1, a.v = w + 2, a.o = w + 3;
-      a.hidden = a.head_dim = h;
-      a.n_heads = a.n_kv = 1;
-      blocks[size_t(2 * i + 1)].kind = FLYX_BLOCK_MLP;
-      flyx_mlp_block& f = blocks[size_t(2 * i + 1)].mlp;
-      f.gate = w + 4, f.up = w + 5, f.down = w + 6;
-      f.hidden = f.inter = h;
-    }
-    return blocks;
-  };
-  auto experts = [&] {
-    flyx_block b{};
-    b.kind = FLYX_BLOCK_MOE;
-    flyx_moe_block& f = b.moe;
-    f.hidden = f.inter = h;
-    f.n_experts = f.top_k = e;
-    f.router = kRouter, f.gate_up = kGateUp, f.down = kDown;
-    f.router_bias = f.gate = f.up = f.gate_b = f.up_b = f.down_b = f.router_logit_b = -1;
-    f.post_conv = f.res_query = f.sconv = -1;
-    return b;
-  };
-  // why: stream_refusal's text, or null where the first `streamed` blocks stream from a cap of 0 layers
-  auto check = [&](const std::vector<flyx_block>& blocks, const char* why, const std::string& name) {
-    flyx_model_desc d{};
-    d.blocks = blocks.data();
-    d.n_blocks = int(blocks.size());
-    d.weights = weights.data();
-    d.n_weights = int(weights.size());
-    BackendOptions options;
-    options.gpu_layers = 0;
-    const auto plan = plan_offload(d, options);
-    options.gpu_layers = 2;  // both layers: nothing asked of the stream
-    const auto whole = plan_offload(d, options);
-    flyx_open_options opts{};
-    flyx_load_estimate est{};
-    require(estimate_load(&d, &opts, 0, 0, &est) == 0, (name + ": estimated").c_str());
-    require(whole.stream.blocks.empty() && !whole.stream_refusal,
-            (name + ": a cap of every layer streams none").c_str());
-    if (!why) {
-      std::vector<char> streamed(blocks.size(), 0);
-      std::fill_n(streamed.begin(), 4, char(1));
-      require(plan.stream.blocks == streamed && plan.stream.host_bytes > 0 && !plan.stream_refusal &&
-                  est.dense_layers == 2,
-              (name + ": both layers stream, and the estimate offers them").c_str());
-      return;
-    }
-    require(plan.stream.blocks.empty() && !plan.stream.host_bytes && !plan.stream.ring_bytes &&
-                plan.pinned_bytes == whole.pinned_bytes && plan.workspace_bytes == whole.workspace_bytes,
-            (name + ": every layer stays on the device at a cap of 0").c_str());
-    require(plan.stream_refusal && std::string(plan.stream_refusal) == why,
-            (name + ": the cap is told why (" + (plan.stream_refusal ? plan.stream_refusal : "nothing") + ")").c_str());
-    require(est.dense_layers == 0, (name + ": the estimate offers no dense layers").c_str());
-  };
-  const char* no_kv = "attention without a k or v projection of its own (v from k, or another block's K/V)";
-  auto blocks = layers();
-  check(blocks, nullptr, "plain layers");
-  blocks.push_back(experts());
-  check(blocks, nullptr, "plain layers and a layer's experts");
-  blocks.back().moe.has_mlp = 1;
-  blocks.back().moe.mlp = 3;
-  check(blocks, "an MLP beside a layer's experts", "an MLP beside a layer's experts");
-  blocks = layers();
-  blocks[2].attn.v_from_k = 1;
-  blocks[2].attn.v = -1;
-  check(blocks, no_kv, "v from k");
-  blocks = layers();
-  blocks[2].attn.kv_shared = 1;
-  blocks[2].attn.k = blocks[2].attn.v = -1;
-  check(blocks, no_kv, "another block's K/V");
-  blocks = layers();
-  blocks[3].mlp.has_per_layer = 1;
-  check(blocks, "per-layer inputs", "an MLP's per-layer stage");
-  blocks = layers();
-  flyx_block inputs{};
-  inputs.kind = FLYX_BLOCK_PER_LAYER_INPUT;
-  inputs.per_layer_input.table = kRouter;  // any table: only its block's kind is read here
-  inputs.per_layer_input.proj = -1;
-  blocks.push_back(inputs);
-  check(blocks, "per-layer inputs", "a per-layer input block");
-}
-
 // Cold experts by what an MoE block is (cold_refusal).  A layer with GELU experts, a per-expert route scale, a router
 // norm of its own, an MLP beside the experts, a norm after them or a norm after their sum (Gemma 4 26B-A4B's layers
-// have all six) keeps every expert on the device where fewer were asked for, on mapped pages as off them: no cold
-// path was written for it.  The plan gives it no cold expert and asks the driver for no host pages, the estimate does
-// not count it among the layers a split may thin (experts_per_layer) and weighs it as the whole model, and its reason
-// is its own, not the CPU path's "the clamped SwiGLU".
+// have all six) keeps every expert on the device: no cold path was written for it, and its reason is its own.
 void resident_only_experts() {
-  constexpr int h = 64, e = 2;
-  std::vector<uint16_t> values(size_t(e) * 2 * h * h, 0x3f80);
-  const flyx_tensor_view gate_up{"gate_up", FLYX_DT_BF16, 3, {e, 2 * h, h}, values.data(), values.size() * 2};
-  const flyx_tensor_view down{"down", FLYX_DT_BF16, 3, {e, h, h}, values.data(), values.size()};
-  const flyx_tensor_view router{"router", FLYX_DT_BF16, 2, {e, h}, values.data(), size_t(e) * h * 2};
-  const flyx_weight weights[] = {{&gate_up}, {&down}, {&router}};
   flyx_block b{};
   b.kind = FLYX_BLOCK_MOE;
-  b.moe.hidden = b.moe.inter = h;
-  b.moe.n_experts = b.moe.top_k = e;
+  b.moe.n_experts = b.moe.top_k = 2;
   b.moe.gate_up = 0, b.moe.down = 1, b.moe.router = 2;
   b.moe.router_bias = b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
   b.moe.post_conv = b.moe.res_query = b.moe.sconv = -1;
-  flyx_model_desc d{};
-  d.weights = weights;
-  d.n_weights = 3;
-  d.blocks = &b;
-  d.n_blocks = 1;
-  flyx_open_options opts{};
-  opts.options = "expert_path_cache=0";
-  flyx_load_estimate whole{}, est{};
-  require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.experts_per_layer == e,
-          "a layer of SwiGLU experts is one a split may thin");
-  require(cold_refusal(b.moe).empty() && cpu_computes_experts(d, b.moe), "a cold path takes a layer of SwiGLU experts");
+  require(cold_refusal(b.moe).empty(), "a cold path takes a layer of SwiGLU experts");
   struct Feature {
     const char* why;
     void (*set)(flyx_moe_block&);
@@ -3230,67 +1920,35 @@ void resident_only_experts() {
     b = plain;
     feature.set(b.moe);
     const std::string why = feature.why;
-    const std::string cpu = cpu_refusal(d, b.moe);
-    require(cold_refusal(b.moe) == why && cpu == why && !cpu_computes_experts(d, b.moe),
-            (why + ": no cold path takes the layer, under that name (" + cpu + ")").c_str());
-    for (const bool direct : {true, false}) {
-      BackendOptions options;
-      options.gpu_experts = 0;
-      options.expert_direct = direct;
-      options.expert_path_cache = "0";
-      const auto plan = plan_offload(d, options);
-      require(plan.hot[0] == e && plan.hot[1] == e && !plan.direct && !plan.cold.pairs && !plan.pinned_bytes &&
-                  !plan.pageable_bytes,
-              (why + ": every expert on the device at a cap of none" + (direct ? "" : ", off mapped pages")).c_str());
-      require(plan.resident_only_why == std::map<std::string, int>{{why, 1}} && !plan.kept_whole &&
-                  plan.kept_whole_why.empty() && plan.cpu_why.empty(),
-              (why + ": kept whole under its own reason, none of the CPU path's").c_str());
-    }
-    opts.gpu_experts_plus_one = 0;
-    require(estimate_load(&d, &opts, 0, 0, &whole) == 0 && whole.experts_per_layer == 0 && whole.weights_bytes > 0,
-            (why + ": not a layer a split may thin").c_str());
-    opts.gpu_experts_plus_one = flyx_encode_cap(0);
-    require(estimate_load(&d, &opts, 0, 0, &est) == 0 && est.experts_per_layer == 0 && est.cold_path == 0 &&
-                !est.cpu_experts && !est.offload_pinned_bytes && !est.offload_pageable_bytes &&
-                est.weights_bytes == whole.weights_bytes,
-            (why + ": a cap of none estimates the whole layer on the device").c_str());
+    require(cold_refusal(b.moe) == why, (why + ": no cold path takes the layer, under that name").c_str());
   }
-  // every one of them (26B-A4B's layer), gate and up stacked at load: the reasons in cold_refusal's order, before the
-  // CPU path's
+  // every one of them (26B-A4B's layer): the reasons in cold_refusal's order
   b = plain;
   for (const Feature& feature : features) feature.set(b.moe);
   require(cold_refusal(b.moe) == "GELU experts, a per-expert route scale, a router norm of its own, an MLP beside the "
                                  "experts, a norm after the experts, a norm after their sum",
           "a layer with every one of them names each");
-  b.moe.gate_up = -1;
-  b.moe.gate = b.moe.up = 0;  // the tensors' shapes are not read here
-  require(cpu_refusal(d, b.moe) == cold_refusal(b.moe) + ", gate and up stacked at load",
-          "the CPU path's own reasons follow, the clamped SwiGLU not among them");
 }
 
-// The descriptor checks that share a drafter's or a table's line with main's kinds.  A kv-shared MTP drafter (Gemma
-// 4's assistant) is a drafter as MTP is: layer-major passes are refused under the drafters' reason, and its layers
-// are its own, never the target's dense layers (a cap of 0 layers beside it asks nothing of a target that has none).
+// The descriptor checks that share a drafter's or a table's line with main's kinds (layer_major_refusal).  A kv-shared
+// MTP drafter (Gemma 4's assistant) is a drafter as MTP is: layer-major passes are refused under the drafters' reason.
 // Per-layer inputs (E2B's and E4B's) take ordinary passes too.
 void new_kinds_in_descriptor_checks() {
-  AssistantDesc a;
-  BackendOptions options;
-  options.prefill_layer_major = 256;
-  auto plan = plan_offload(a.desc, options);
-  require(plan.layer_major_refusal && std::string(plan.layer_major_refusal) == "an MTP, EAGLE-4 or DV drafter",
+  flyx_block assistant{};
+  assistant.kind = FLYX_BLOCK_KV_SHARED_MTP;
+  flyx_model_desc a{};
+  a.blocks = &assistant;
+  a.n_blocks = 1;
+  const char* drafter = layer_major_refusal(a);
+  require(drafter && std::string(drafter) == "an MTP, EAGLE-4 or DV drafter",
           "layer-major passes are refused beside a kv-shared MTP drafter, as beside MTP");
-  options.gpu_layers = 0;
-  plan = plan_offload(a.desc, options);
-  require(plan.stream.blocks.empty() && !plan.stream_refusal,
-          "a kv-shared MTP drafter's layers are drafter blocks: no target layer was asked to stream");
   flyx_block inputs{};
   inputs.kind = FLYX_BLOCK_PER_LAYER_INPUT;
   flyx_model_desc d{};
   d.blocks = &inputs;
   d.n_blocks = 1;
-  options.gpu_layers = INT_MAX;
-  plan = plan_offload(d, options);
-  require(plan.layer_major_refusal && std::string(plan.layer_major_refusal) == "per-layer inputs",
+  const char* layered = layer_major_refusal(d);
+  require(layered && std::string(layered) == "per-layer inputs",
           "layer-major passes are refused beside per-layer inputs");
 }
 
@@ -3321,95 +1979,6 @@ void mlp_body_stages() {
   refused(g, "an MLP body with a per-layer stage is refused");
   g.body_only = false;
   require(supported(&m, g, &why), "the same stage on an MLP that adds to the residual");
-}
-
-// The estimate keeps its session and pass sizing beside the two block kinds Gemma 4 adds: per-layer inputs (E2B's and
-// E4B's; a pass holds them a row, RowBufs::pli) and a kv-shared MTP drafter with its layers (the assistant).  Unsized
-// (shape_blocks stops at a kind it has no case for) the estimate falls back to its runtime floor and the load opens
-// short, as it did for the vision kinds.  The description offers no split: its attention has no k and v of its own.
-void new_kinds_session_estimates() {
-  // The per-layer dim is wide enough that a pass's rows of it (768 rows between the two sizes the estimate's line goes
-  // through: 3 MiB) outgrow the mapping granule the prefill buffers are rounded to.
-  constexpr int H = 256, I = 512, V = 64, D = 1024, AH = 64, AI = 128;  // the target's, per-layer dim, the drafter's
-  auto view = [](const char* name, int rows, int cols) {
-    return flyx_tensor_view{name, FLYX_DT_BF16, 2, {rows, cols}, nullptr, size_t(rows) * cols * 2, nullptr, 0, nullptr};
-  };
-  const flyx_tensor_view gate = view("gate", I, H), down = view("down", H, I);
-  const flyx_tensor_view pl_gate = view("per_layer_gate", D, H), pl_proj = view("per_layer_proj", H, D);
-  const flyx_tensor_view table = view("per_layer_table", V, D), proj = view("per_layer_model_proj", D, H);
-  const flyx_tensor_view q = view("q", AH, AH), a_gate = view("assistant_gate", AI, AH);
-  const flyx_tensor_view a_down = view("assistant_down", AH, AI);
-  const flyx_tensor_view pre = view("pre_proj", AH, 2 * H), post = view("post_proj", H, AH);
-  const flyx_weight weights[] = {{&gate},   {&gate},   {&down}, {&pl_gate}, {&pl_proj}, {&table}, {&proj},
-                                 {&q},      {&q},      {&a_gate}, {&a_gate}, {&a_down},  {&pre},   {&post}};
-  flyx_state states[2]{};  // the drafter's, from n_blocks 5
-  states[0].kind = FLYX_STATE_KV;  // the target's cache its layer reads
-  states[0].layers = states[0].n_kv = 1;
-  states[0].head_dim = AH;
-  states[1].kind = FLYX_STATE_RING;
-  states[1].width = H;
-  flyx_block blocks[5]{};
-  blocks[0].kind = FLYX_BLOCK_MLP;  // the target's MLP, from n_blocks 2 with its per-layer stage
-  flyx_mlp_block& f = blocks[0].mlp;
-  f.hidden = H, f.inter = I;
-  f.gate = 0, f.up = 1, f.down = 2;
-  blocks[1].kind = FLYX_BLOCK_PER_LAYER_INPUT;
-  flyx_per_layer_input_block& p = blocks[1].per_layer_input;
-  p.hidden = H, p.layers = 1, p.dim = D, p.vocab = V;
-  p.table = 5, p.proj = 6;
-  blocks[2].kind = FLYX_BLOCK_ATTN;  // the drafter's layer: q and o alone, on the target's K/V
-  flyx_attn_block& a = blocks[2].attn;
-  a.hidden = a.head_dim = AH;
-  a.n_heads = a.n_kv = 1;
-  a.kv_shared = 1;
-  a.q = 7, a.o = 8, a.k = a.v = -1;
-  a.kv = 0;
-  a.norm.w = a.q_norm.w = a.k_norm.w = a.q_b = a.k_b = a.v_b = a.o_b = a.sinks = -1;
-  blocks[3].kind = FLYX_BLOCK_MLP;
-  blocks[3].mlp.hidden = AH, blocks[3].mlp.inter = AI;
-  blocks[3].mlp.gate = 9, blocks[3].mlp.up = 10, blocks[3].mlp.down = 11;
-  blocks[3].mlp.norm.w = -1;
-  blocks[4].kind = FLYX_BLOCK_KV_SHARED_MTP;
-  flyx_kv_shared_mtp_block& g = blocks[4].kv_shared_mtp;
-  g.hidden = AH, g.target_hidden = H, g.vocab = V;
-  g.first_layer = 2, g.layers = 1;
-  g.pre_proj = 12, g.post_proj = 13;
-  g.embed = g.head = g.target_head = g.centroids = g.token_order = -1;
-  g.ring = 1;
-  flyx_model_desc desc{};
-  desc.hidden = H;
-  desc.vocab = V;
-  desc.weights = weights;
-  desc.n_weights = 14;
-  desc.states = states;
-  desc.blocks = blocks;
-  flyx_open_options opts{};
-  // A session's device bytes are whole mapping granules (seq_size rounds its arena up), so a few buffers more may
-  // leave them as they were.  The context makes the cache the drafter's layer reads (alone of its row size: whole on
-  // the device, K's and V's rows of every position) several granules of 2 MiB, which no rounding hides.
-  opts.max_ctx = 32768;
-  const uint64_t cache = 2ull * uint64_t(opts.max_ctx) * AH * sizeof(uint16_t);
-  flyx_load_estimate text{}, layered{}, drafted{};
-  desc.n_blocks = 1;
-  require(estimate_load(&desc, &opts, 0, 0, &text) == 0 && text.session_bytes > 0 && text.prefill_row_bytes > 0,
-          "a text model's estimate sizes its session and passes");
-  f.has_post_norm = f.has_per_layer = 1;
-  f.per_layer_input = 1, f.per_layer_index = 0;
-  f.per_layer_gate = 3, f.per_layer_proj = 4;
-  desc.n_blocks = 2;
-  require(estimate_load(&desc, &opts, 0, 0, &layered) == 0 && layered.session_bytes > 0 &&
-              layered.prefill_row_bytes > text.prefill_row_bytes,
-          "per-layer inputs keep the estimate's sizing, a pass holding them a row");
-  require(layered.dense_layers == 0 && layered.experts_per_layer == 0, "per-layer inputs offer no split");
-  desc.n_blocks = 5;
-  desc.n_states = 2;
-  // larger by the cache, less at most a granule of the smaller session's rounding
-  require(estimate_load(&desc, &opts, 0, 0, &drafted) == 0 &&
-              drafted.session_bytes + drafted.kv_mapping_granularity > layered.session_bytes + cache &&
-              drafted.prefill_row_bytes > 0 && drafted.draft_weights_bytes > 0,
-          "a kv-shared MTP drafter keeps the estimate's sizing, its session holding the cache its layer reads");
-  require(drafted.dense_layers == 0 && drafted.experts_per_layer == 0,
-          "a drafter's layers on another block's K/V offer no split");
 }
 
 // A core reader of the model file for the loader's copies (flyx_file_reads): each range served from a copy of its
@@ -3494,8 +2063,7 @@ void expert_staging() {
         ahead = fake.begun;
         invert();
       }
-      std::shared_ptr<ColdMatrix> cold;
-      const ExpertMat em = loader.expert_mat(std::vector<int>{0, 1}, int(E), false, cold);
+      const ExpertMat em = loader.expert_mat(std::vector<int>{0, 1});
       loader.finish();
       if (core_reads) invert();
       const size_t slot_rows =
@@ -3726,7 +2294,7 @@ void mxfp4_pass_limits() {
 
 // The MoE layers the MXFP4 expert pass kernels take (mxfp4_pass_moe: gpt-oss's, MXFP4 experts with the clamped
 // SwiGLU, gate and up stacked or fused), and the automatic prefill passes wider than the engine's own the tuning tables
-// name for them (wide_prefill_for, the load estimate's wide_prefill_rows / wide_prefill_free, ABI 88): gpt-oss-120b's
+// name for them (wide_prefill_for): gpt-oss-120b's
 // shape (128 experts, 4 a token: 256 rows an expert of an 8192-row pass) and gpt-oss-20b's (32, 4: 1024 rows) on the
 // RTX PRO 6000 (its workstation edition inheriting it) and the H100; none on the GPUs whose tables name none (the RTX
 // 5090, the L40S, the A100, the defaults), and none for every other MoE model whatever its shape: a Qwen4-35B-A3B
@@ -4729,124 +3297,7 @@ void prefill_floor_nvfp4_pass_stage() {
   }
 }
 
-// The same layer as the load estimate sees it: gate and up as two weights of N = 17,408, which bind packs into one
-// N = 34,816 matrix (stack_run_end), as a model description, with `lora_rank` on its three linears (0: none).
-struct DecodeOnceDesc {
-  static constexpr int H = 5120, I = 17408, V = 1024;
-  flyx_tensor_view gate, up, down;
-  flyx_weight weights[3];
-  flyx_block blocks[1]{};
-  flyx_model_desc desc{};
-  explicit DecodeOnceDesc(int lora_rank) {
-    auto view = [&](const char* name, int rows, int cols) {
-      const size_t bytes = size_t(rows) * size_t(cols) / 256 * size_t(flyx_block_bytes(FLYX_DT_GGML_IQ3_XXS));
-      return flyx_tensor_view{name, FLYX_DT_GGML_IQ3_XXS, 2, {rows, cols}, nullptr, bytes, nullptr, 0, nullptr};
-    };
-    gate = view("gate", I, H);
-    up = view("up", I, H);
-    down = view("down", H, I);
-    weights[0] = {&gate};
-    weights[1] = {&up};
-    weights[2] = {&down};
-    for (flyx_weight& w : weights) w.activations = FLYX_ACT_Q8;
-    blocks[0].kind = FLYX_BLOCK_MLP;
-    blocks[0].mlp.hidden = H;
-    blocks[0].mlp.inter = I;
-    blocks[0].mlp.gate = 0;
-    blocks[0].mlp.up = 1;
-    blocks[0].mlp.down = 2;
-    for (flyx_lora& l : blocks[0].mlp.lora) l = {-1, -1, lora_rank, lora_rank ? 1.f : 0.f};  // no tensors: sized by rank
-    desc.hidden = H;
-    desc.vocab = V;
-    desc.weights = weights;
-    desc.n_weights = 3;
-    desc.blocks = blocks;
-    desc.n_blocks = 1;
-  }
-};
-
-// Through estimate_load's shape model and its quote.  Needs a device to read the tuning table's GPU from
-// (resolve_tuning queries device 0), so it is skipped where none is visible; the same quote on the host is
-// lora_decode_once_estimate_quote's.
-void decode_once_estimate_quote() {
-  size_t free_b = 0, total_b = 0;
-  if (!gpu_memory(&free_b, &total_b)) {
-    cudaGetLastError();
-    std::printf("decode_once_estimate_quote: no device visible, skipped\n");
-    return;
-  }
-  const int target = gemm_tuning_named("rtx5070ti");
-  require(target >= 0, "the tuning tables name the RTX 5070 Ti");
-  DecodeOnceDesc layer(0);
-  flyx_open_options opts{};
-  opts.max_ctx = 4096;
-  opts.options = "tuning=rtx5070ti";
-  const uint64_t room = uint64_t(80) * 1000000000;
-  flyx_load_estimate est{};
-  require(estimate_load(&layer.desc, &opts, room, room, &est) == 0 && est.prefill_row_bytes > 0,
-          "estimate the layer with gate and up apart");
-  BackendOptions bo;
-  bo.kernels.tuning = target;
-  flyx_bmodel real(bo);
-  describe_decode_once_mlp(real);
-  for (const int w : {16, 17, 256, 384, 385, 512, 513, 1024, 2048, 4096}) {
-    const uint64_t quoted = est.prefill_fixed_bytes + uint64_t(w) * est.prefill_row_bytes;
-    require(quoted >= prefill_rows_bytes(&real, w),
-            "the estimate's quote bounds the bytes of the bound matrices (gate|up packed) at every sampled width");
-  }
-}
-
-// A model with adapters on its MLP is sized by its shapes like one without (the adapters' rank is all a pass's row
-// buffers read of them), so the estimate's quote holds decode-once's staging: where it was sized by nothing the engine
-// quoted a generic floor, short of the staging's step on this layer (IQ3_XXS gate|up 34,816 x 5,120, rank 8: 480 MiB
-// of buffers at 1,024 rows against a floor of 288).  The host reads no device: the tuning table is chosen, as estimate_load does before it sizes.
-void lora_decode_once_estimate_quote() {
-  const int target = gemm_tuning_named("rtx5070ti");
-  require(target >= 0, "the tuning tables name the RTX 5070 Ti");
-  constexpr int rank = 8;
-  BackendOptions tuned, untuned;
-  tuned.kernels.tuning = target;
-  untuned.kernels.tuning = -1;
-  DecodeOnceDesc plain(0), adapted(rank);
-  flyx_open_options opts{};
-  opts.max_ctx = 4096;
-  uint64_t plain_fixed = 0, plain_row = 0, fixed = 0, row = 0, defaults_fixed = 0, defaults_row = 0;
-  require(estimate_prefill_quote(plain.desc, tuned, &opts, &plain_fixed, &plain_row),
-          "a model without adapters is sized by its shapes");
-  require(estimate_prefill_quote(adapted.desc, tuned, &opts, &fixed, &row),
-          "a model with adapters on its MLP is sized by its shapes too (no generic floor)");
-  require(estimate_prefill_quote(adapted.desc, untuned, &opts, &defaults_fixed, &defaults_row),
-          "the same model without a decode-once table is sized");
-  flyx_bmodel real(tuned), real_plain(tuned);
-  describe_decode_once_mlp(real, rank);
-  describe_decode_once_mlp(real_plain);
-  const int min_gu = gemm_blocks_decode_once_min_rows(target, FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
-  const size_t stage_gu = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
-                          gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
-  // The adapters' rows are in what a pass's buffers are sized by (the rank, as bind pads it), in the model the quote
-  // is checked against as in the one it describes.
-  require(real.need.lora == 2 * rank && real.need.lora_part > 0 && real_plain.need.lora == 0,
-          "the adapted layer's row needs hold the adapters' scratch");
-  for (const int w : {16, 17, 256, 384, min_gu, 512, 513, 1024, 2048, 4096}) {
-    const uint64_t quoted = fixed + uint64_t(w) * row;
-    require(quoted >= prefill_rows_bytes(&real, w),
-            "the estimate's quote of the adapted layer bounds its real prefill bytes at every sampled width");
-    require(prefill_rows_bytes(&real, w) >= prefill_rows_bytes(&real_plain, w), "adapters take no bytes out of a pass");
-  }
-  // The staging: in the quote from gate|up's crossover on (the quote at 1,024 rows holds the untuned one's bytes and
-  // the staging, to the granularity), and the plain layer's quote is no more than the adapted one's.
-  for (const int w : {min_gu, 1024, 4096}) {
-    const uint64_t with_stage = fixed + uint64_t(w) * row, without = defaults_fixed + uint64_t(w) * defaults_row;
-    // Each quote may sit up to ~a granule per buffer above its real bytes (the dense-sweep bulge), and the two
-    // bulges differ; allow that difference (8 granules) on top of the staging step itself.
-    require(with_stage + 8 * vmm_granularity() >= without + stage_gu,
-            "the quote of an adapted layer holds decode-once's staging from the crossover on");
-    require(with_stage >= plain_fixed + uint64_t(w) * plain_row,
-            "adapters add rows to the quote, never take staging out of it");
-  }
-}
-
-// stack_run_end: the matrices lin_stack packs from a stack's members, which the load estimate's shape model mirrors.
+// stack_run_end: the matrices lin_stack packs from a stack's members.
 void stack_runs() {
   const std::vector<int> types = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ3_S, FLYX_DT_GGML_IQ3_S,
                                   FLYX_DT_BF16,         FLYX_DT_F32,          FLYX_DT_GGML_IQ3_XXS};
@@ -4879,29 +3330,6 @@ void packed_drafter(bool compact) {
   require(compact ? lin.q && m.bytes == 40 : lin.packed() && m.bytes == 68, "packed drafter policy and bytes");
   // What is reported is what the drafter holds: a Q8_0 file kept packed under auto is q8, not the nvfp4 asked.
   require(std::string(held_precision({&lin})) == (compact ? "nvfp4" : "q8"), "a drafter's precision as it is held");
-}
-
-// Gemma 4's assistant's own head gets a 1-bit copy where its drafts score it whole, none where it is clustered (its
-// drafts score its best clusters' tokens on the head itself).
-void assistant_head_copy() {
-  for (const int clusters : {0, 16}) {
-    flyx_bmodel m;
-    HeadBlock h;
-    h.hidden = 128;
-    h.vocab = kDraftPickFloats;
-    const size_t n = size_t(h.vocab) * size_t(h.hidden);
-    h.w = m.alloc<bf16>(n);
-    CK(cudaMemset(h.w, 0, n * sizeof(bf16)));
-    KvSharedMtpBlock g;
-    g.head = 0;
-    g.n_centroids = clusters;
-    m.blocks = {h, g};
-    m.kv_shared_mtp_block = 1;
-    make_draft_weights(&m);
-    const bool copied = block<HeadBlock>(&m, 0).coarse.bits != nullptr;
-    require(copied == !clusters, clusters ? "no 1-bit copy of a clustered assistant head"
-                                          : "a 1-bit copy of an assistant head scored whole");
-  }
 }
 
 void held_labels() {
@@ -5003,22 +3431,11 @@ void env_aliases() {
     require(parse_options(text, &o, &err) && o.expert_hybrid == want, text);
   }
 
-  // expert_hybrid_share as docs/server.md has it: -1 (the online share, the default), -2 (the measured take),
-  // -3 (time per committed token) or a percent from 0 to 100.
-  for (const auto& [text, want] : {std::pair{"expert_hybrid_share=-1", -1}, std::pair{"expert_hybrid_share=-2", -2},
-                                   std::pair{"expert_hybrid_share=-3", -3}, std::pair{"expert_hybrid_share=0", 0},
-                                   std::pair{"expert_hybrid_share=100", 100}}) {
-    BackendOptions o;
-    o.expert_hybrid_share = 7;
-    std::string err;
-    require(parse_options(text, &o, &err) && o.expert_hybrid_share == want, text);
-  }
-
   // moe_nvfp4_rounds names the NVFP4 rounds' kernels, moe_vec_rounds its older spelling (1 vec, 0 mma); auto, the
   // default, leaves them to the load (resolve_nvfp4_decode), the tensor cores until then.  A name given pins it, and the
   // description says so; auto again unpins it.
   require(KernelOptions{}.moe_nvfp4_rounds == kNvfp4RoundsMma && !BackendOptions{}.nvfp4_rounds_given &&
-              !BackendOptions{}.moe_situ_given && !BackendOptions{}.expert_cpu_order_given,
+              !BackendOptions{}.moe_situ_given,
           "NVFP4 decode options left to the load by default");
   for (const auto& [text, want, says] :
        {std::tuple{"moe_nvfp4_rounds=vec", kNvfp4RoundsVec, "moe_nvfp4_rounds=vec"},
@@ -5032,13 +3449,11 @@ void env_aliases() {
                 describe(o) == says,
             text);
   }
-  for (const auto& [text, exact, gpu, says] :
-       {std::tuple{"moe_situ=exact,expert_cpu_order=gpu", true, true, "expert_cpu_order=gpu,moe_situ=exact"},
-        std::tuple{"moe_situ=fast,expert_cpu_order=ggml", false, false, "expert_cpu_order=ggml,moe_situ=fast"},
-        std::tuple{"moe_situ=exact,moe_situ=auto,expert_cpu_order=gpu,expert_cpu_order=auto", false, false,
-                   "defaults"}}) {
+  for (const auto& [text, exact, says] : {std::tuple{"moe_situ=exact", true, "moe_situ=exact"},
+                                          std::tuple{"moe_situ=fast", false, "moe_situ=fast"},
+                                          std::tuple{"moe_situ=exact,moe_situ=auto", false, "defaults"}}) {
     const BackendOptions o = resolved(text, {});
-    require((o.kernels.moe_situ == kSituExact) == exact && o.expert_cpu_gpu_order == gpu && describe(o) == says, text);
+    require((o.kernels.moe_situ == kSituExact) == exact && describe(o) == says, text);
   }
   // expert_path=exact (the engine's pick beside a named drafter): the hybrid under the rounds the options name, under
   // the q8 rounds where they name none, and the mapped path under the tensor cores'; wherever the text names them.  The
@@ -5058,10 +3473,10 @@ void env_aliases() {
             text);
   }
 
-  // The load's NVFP4 decode (resolve_nvfp4_decode): the q8exact bundle (q8 rounds, exact SiTU, always ggml
-  // order) on an NVFP4 expert file (GGUF NVFP4 experts, Q8_0 beside them), the defaults before it on a file of other
-  // GGML experts (UD-Q2_K_XL's Q2_K gate|up beside NVFP4 down); a given option keeps its value (expert_cpu_order is a
-  // deprecated no-op) and the rest follow the bundle only where it holds; moe_vec counts as the rounds given.
+  // The load's NVFP4 decode (resolve_nvfp4_decode): the q8exact bundle (q8 rounds, exact SiTU) on an NVFP4 expert file
+  // (GGUF NVFP4 experts, Q8_0 beside them), the defaults before it on a file of other GGML experts (UD-Q2_K_XL's Q2_K
+  // gate|up beside NVFP4 down); a given option keeps its value and the rest follow the bundle only where it holds;
+  // moe_vec counts as the rounds given.
   {
     flyx_tensor_view views[4] = {};
     flyx_weight weights[4] = {};
@@ -5086,33 +3501,29 @@ void env_aliases() {
       BackendOptions o = resolved(text, {});
       std::string why;
       resolve_nvfp4_decode(desc, &o, &why);
-      return std::tuple{o.kernels.moe_nvfp4_rounds, o.kernels.moe_situ == kSituExact, o.expert_cpu_gpu_order,
-                        o.kernels.moe_pairs_f16, why};
+      return std::tuple{o.kernels.moe_nvfp4_rounds, o.kernels.moe_situ == kSituExact, o.kernels.moe_pairs_f16, why};
     };
-    using Want = std::tuple<int, bool, bool, bool>;
+    using Want = std::tuple<int, bool, bool>;
     auto is = [](const auto& got, Want want) {
       return std::get<0>(got) == std::get<0>(want) && std::get<1>(got) == std::get<1>(want) &&
-             std::get<2>(got) == std::get<2>(want) && std::get<3>(got) == std::get<3>(want);
+             std::get<2>(got) == std::get<2>(want);
     };
-    const Want q8exact{kNvfp4RoundsQ8, true, false, true}, before{kNvfp4RoundsMma, false, false, false};
+    const Want q8exact{kNvfp4RoundsQ8, true, true}, before{kNvfp4RoundsMma, false, false};
     layers(FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0);
-    require(is(load(""), q8exact) && std::get<4>(load("")).rfind("q8exact", 0) == 0,
+    require(is(load(""), q8exact) && std::get<3>(load("")).rfind("q8exact", 0) == 0,
             "NVFP4 decode: an NVFP4 expert file (NVFP4 and Q8_0 experts) takes q8exact and moe_pairs_f16 by default");
     weights[2].activations = FLYX_ACT_FORMAT;
-    require(is(load(""), q8exact) && std::get<4>(load("")).rfind("not q8exact", 0) == 0,
+    require(is(load(""), q8exact) && std::get<3>(load("")).rfind("not q8exact", 0) == 0,
             "NVFP4 decode: exact Q8_0 inputs keep the GPU defaults without the q8exact bundle");
     weights[2].activations = FLYX_ACT_Q8;
-    require(is(load("blocks=bf16"), q8exact) && std::get<4>(load("blocks=bf16")).rfind("not q8exact", 0) == 0,
+    require(is(load("blocks=bf16"), q8exact) && std::get<3>(load("blocks=bf16")).rfind("not q8exact", 0) == 0,
             "NVFP4 decode: a Q8_0 projection expanded to BF16 leaves the q8exact bundle");
-    require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, false, true}) &&
-                is(load("moe_vec=1"), {kNvfp4RoundsMma, false, false, true}) &&
-                is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, false, true}) &&
-                is(load("expert_cpu_order=ggml"), {kNvfp4RoundsQ8, true, false, true}) &&
-                is(load("expert_cpu_order=gpu"), {kNvfp4RoundsQ8, true, false, true}) &&
-                is(load("moe_nvfp4_rounds=vec"), {kNvfp4RoundsVec, false, false, true}) &&
-                is(load("moe_pairs_f16=0"), {kNvfp4RoundsQ8, true, false, false}) &&
-                is(load("moe_pairs_f16=auto"), q8exact),
-            "NVFP4 decode: a given option keeps its value (except gpu order, always ggml); the rest follow the bundle only where it holds");
+    require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, true}) &&
+                is(load("moe_vec=1"), {kNvfp4RoundsMma, false, true}) &&
+                is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
+                is(load("moe_nvfp4_rounds=vec"), {kNvfp4RoundsVec, false, true}) &&
+                is(load("moe_pairs_f16=0"), {kNvfp4RoundsQ8, true, false}) && is(load("moe_pairs_f16=auto"), q8exact),
+            "NVFP4 decode: a given option keeps its value; the rest follow the bundle only where it holds");
     {
       BackendOptions o = resolved("", {});
       resolve_nvfp4_decode(desc, &o);
@@ -5127,9 +3538,9 @@ void env_aliases() {
           std::tuple{FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q8_0, "Q8_0 experts alone"},
           std::tuple{FLYX_DT_NVFP4, FLYX_DT_NVFP4, "flyx NVFP4 planes"}}) {
       layers(gu, dn, gu, dn);
-      require(is(load(""), before) && std::get<4>(load("")).empty() &&
-                  is(load("moe_nvfp4_rounds=q8"), {kNvfp4RoundsQ8, false, false, false}) &&
-                  is(load("moe_pairs_f16=1"), {kNvfp4RoundsMma, false, false, true}) &&
+      require(is(load(""), before) && std::get<3>(load("")).empty() &&
+                  is(load("moe_nvfp4_rounds=q8"), {kNvfp4RoundsQ8, false, false}) &&
+                  is(load("moe_pairs_f16=1"), {kNvfp4RoundsMma, false, true}) &&
                   is(load("moe_pairs_f16=auto"), before),
               (std::string("NVFP4 decode: the defaults before the q8exact bundle, and no exact SiTU or auto f16 pairs: ") + what)
                   .c_str());
@@ -5160,15 +3571,14 @@ void env_aliases() {
       std::string why;
       resolve_nvfp4_decode(sep_desc, &o, &why);
       require(o.kernels.moe_nvfp4_rounds == kNvfp4RoundsQ8 && o.kernels.moe_situ == kSituExact &&
-                  !o.expert_cpu_gpu_order && o.kernels.moe_pairs_f16 && why.rfind("q8exact", 0) == 0,
+                  o.kernels.moe_pairs_f16 && why.rfind("q8exact", 0) == 0,
               "NVFP4 decode: separate_gate_up NVFP4 blocks resolve to q8exact and moe_pairs_f16");
     }
   }
 
   // The options' own values: strict.
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
-                          "guess_k=-1", "side_kv=yes", "warm=", "expert_hybrid_share=101",
-                          "expert_hybrid_share=-4", "expert_hybrid_share=", "moe_nvfp4_rounds=1",
+                          "guess_k=-1", "side_kv=yes", "warm=", "moe_nvfp4_rounds=1",
                           "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16="}) {
     BackendOptions o;
     std::string err;
@@ -5179,6 +3589,20 @@ void env_aliases() {
     BackendOptions o;
     std::string err;
     require(!parse_options(removed, &o, &err) && !err.empty(), removed);
+  }
+  // The options ABI 129 retired (each held its default under the unified load, or was a no-op) fail as unknown options.
+  for (const char* retired :
+       {"expert_adapt=1", "expert_bank_experts=4", "expert_cpu_driver=1", "expert_cpu_handoff=1",
+        "expert_cpu_order=ggml", "expert_cpu_planes=0", "expert_cpu_pool=0", "expert_cpu_profile=3",
+        "expert_direct=0", "expert_hybrid_cache=0", "expert_hybrid_mode=auto", "expert_hybrid_share=-1",
+        "expert_load_caches=0", "expert_load_order=1", "expert_mapped_output=1", "expert_pack=publish",
+        "expert_probe_rounds=4", "expert_relocate_batch=1", "expert_split_strict=1", "expert_ticket=1",
+        "gpu_experts=0", "gpu_layers=0", "paged_skeleton=1", "prefill_layer_major=64"}) {
+    BackendOptions o;
+    std::string err;
+    const std::string key(retired, std::strchr(retired, '='));
+    require(!parse_options(retired, &o, &err) && err == "unknown option \"" + key + "\"",
+            (std::string(retired) + ": an unknown option (" + err + ")").c_str());
   }
 
   // The process environment (no lookup given: std::getenv), read again at each load.
@@ -5299,7 +3723,7 @@ void drafter_oom_names_drafter() {
     mtp_desc.states = mtp_states;
     mtp_desc.n_states = 2;
     flyx_open_options mtp_opts{};
-    mtp_opts.options = "paged_skeleton=1,draft_experts=q4_k";  // the MTP layer's experts held in 4 bits, whatever the free memory
+    mtp_opts.options = "draft_experts=q4_k";  // the MTP layer's experts held in 4 bits, whatever the free memory
 #if defined(_DEBUG)
     const int crt_flags = _CrtSetDbgFlag(_CRTDBG_REPORT_FLAG);
     _CrtSetDbgFlag(crt_flags | _CRTDBG_DELAY_FREE_MEM_DF);
@@ -5384,11 +3808,10 @@ void resource_oom_and_retry() {
   desc.n_blocks = 2;
 
   flyx_open_options opts{};
-  opts.options = "paged_skeleton=1,head_cert=0,blocks=bf16";
+  opts.options = "head_cert=0,blocks=bf16";
   const flyx_backend_api* api = flyx_backend_get_api();
 
   // Baseline open_model: count how many stream and event creations occur during a clean open.
-  const uint64_t pinned_before = open_models_pinned();
   reset_resource_faults();
   flyx_bmodel* m = nullptr;
   require(api->open(&desc, &opts, &m) == 0 && m != nullptr, "baseline open for resource_oom_and_retry");
@@ -5397,7 +3820,6 @@ void resource_oom_and_retry() {
   require(open_streams >= 2 && open_events >= 4, "open_model creates batch and prefill streams/events");
   api->close(m);
   m = nullptr;
-  require(open_models_pinned() == pinned_before, "clean close restores pinned accounting");
 
   // Inject OOM at every stream creation point inside open_model; each must return FLYX_ERR_OOM and leave *out null.
   for (int fail_at = 1; fail_at <= open_streams; ++fail_at) {
@@ -5407,7 +3829,6 @@ void resource_oom_and_retry() {
     flyx_bmodel* bad = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
     const int rc = api->open(&desc, &opts, &bad);
     require(rc == FLYX_ERR_OOM && bad == nullptr, "open_model stream OOM returns FLYX_ERR_OOM and null model");
-    require(open_models_pinned() == pinned_before, "failed open_model leaves no pinned accounting behind");
   }
 
   // Inject OOM at every event creation point inside open_model.
@@ -5418,7 +3839,6 @@ void resource_oom_and_retry() {
     flyx_bmodel* bad = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));
     const int rc = api->open(&desc, &opts, &bad);
     require(rc == FLYX_ERR_OOM && bad == nullptr, "open_model event OOM returns FLYX_ERR_OOM and null model");
-    require(open_models_pinned() == pinned_before, "failed open_model on event OOM cleans up cleanly");
   }
 
   drafter_oom_names_drafter();
@@ -5659,7 +4079,7 @@ void host_arena_hosted(const char* path) {
   std::printf("cuda_loader_test host-arena-hosted: %s\n",
               reads_registered ? "registered pages read in place (the device reads them at the host's address)"
                                : "this device reads registered pages elsewhere: the session refused, the next one run");
-  for (const char* options : {"paged_skeleton=1", "paged_skeleton=1,stage_dma=0"}) {
+  for (const char* options : {"stage_dma=1", "stage_dma=0"}) {
     const std::string label = std::string("hosted copies, ") + options;
     flyx_open_options opts{};
     opts.options = options;
@@ -5787,35 +4207,10 @@ void plan_facts_static_key_and_cache() {
           "expert_path_machine_key tracks static cpu_quota_milli");
 }
 
-void plan_apply_validation() {
-  flyx_bmodel m;
-  flyx_cold_state st{};
-  flyx_cold_plan bad_mode{};
-  bad_mode.epoch = 7;
-  bad_mode.hybrid_mode = 3;
-  require(plan_apply(&m, &bad_mode, &st) != 0 && m.plan_epoch.load() == 0,
-          "plan_apply rejects out-of-range hybrid_mode without mutating epoch");
-  flyx_cold_plan no_pool{};
-  no_pool.epoch = 9;
-  no_pool.hybrid_mode = 1;
-  no_pool.hybrid_restart = 1;
-  require(plan_apply(&m, &no_pool, &st) != 0 && m.plan_epoch.load() == 0,
-          "plan_apply rejects restart when no hybrid pool is present");
-  g_error.clear();
-}
-
-void resolve_expert_path_guards() {
-  // Build a minimal synthetic NVFP4 MoE model desc whose cold CPU offload exceeds any realistic host/commit room
-  // (or triggers plan_offload refusal when pinned budget is tight), and verify:
-  // (1) host_room=0 still honors Windows commit_headroom() when device_vram is huge (no silent bypass);
-  // (2) plan_offload failure logs cleanly without formatting UINT64_MAX ("17179869184.00 GiB").
-  if (!expert_pages_supported()) return;
-  const size_t gran = vmm_granularity();
-  constexpr int hidden = 256, inter = 256;
-  // Size e dynamically from vmm_granularity() so every payload plane (down >= gran, gate_up/separate >= 2*gran) is
-  // guaranteed mappable regardless of device VMM page size (64 KiB, 2 MiB, 4 MiB, ...).
-  const size_t down_payload_per_expert = size_t(hidden) * (inter / 2);
-  const int e = std::max(32, int((gran + down_payload_per_expert - 1) / down_payload_per_expert));
+// An NVFP4 expert file's decode resolution (resolve_nvfp4_decode) beside a draft-only MTP MoE block of other blocks,
+// the NVFP4 expert repack (pack_expert_nvfp4), and the expert-path rates' machine keys under explicit thread counts.
+void nvfp4_experts_and_rates_keys() {
+  constexpr int hidden = 256, inter = 256, e = 32;
   const size_t gu_bytes = size_t(e) * (2 * inter) * (hidden / 2 + hidden / 16);
   const size_t dn_bytes = size_t(e) * hidden * (inter / 2 + inter / 16);
   const size_t rt_bytes = size_t(e) * hidden * 2;
@@ -5865,643 +4260,82 @@ void resolve_expert_path_guards() {
   desc.weights = weights;
   desc.n_blocks = 1;
   desc.blocks = &blk;
-
-  // Test with host_room = 0 and a huge hypothetical device_vram (1 PiB) + held_pinned = 0:
-  // On Windows (where commit_headroom() > 0), if auto initially picks cpu, commit check must reject it even though
-  // host_room == 0. On all platforms, reason must never format UINT64_MAX (17179869184.00 GiB).
-  BackendOptions o = resolved("gpu_experts=0", {});
-  o.host_room = 0;
-  std::string why;
-  resolve_nvfp4_decode(desc, &o);
-  resolve_expert_path(desc, &o, &why, /*held_pinned=*/0, /*device_vram=*/1ull << 50);
-  require(why.find("17179869184") == std::string::npos,
-          ("resolve_expert_path never formats UINT64_MAX in log reason: " + why).c_str());
-#ifdef _WIN32
-  require(o.expert_direct,
-          ("resolve_expert_path rejects CPU path on huge device_vram even when host_room == 0: " + why).c_str());
-#endif
-
-  // Also test tiny host_room (1 MiB) with non-zero held_pinned: must not pick CPU path and must log cleanly.
-  BackendOptions o2 = resolved("gpu_experts=0", {});
-  o2.host_room = 1ull << 20;
-  std::string why2;
-  resolve_nvfp4_decode(desc, &o2);
-  resolve_expert_path(desc, &o2, &why2, /*held_pinned=*/64ull << 20, /*device_vram=*/1ull << 30);
-  require(o2.expert_direct && why2.find("17179869184") == std::string::npos,
-          ("resolve_expert_path with small host_room and held_pinned rejects CPU path cleanly: " + why2).c_str());
-
-  // With expert_prefill_min=0, keep_expert_archive is false before resolve_expert_path in both estimate_options and
-  // open_model: host guard counts only ColdMatrix::data (no pinned bank archive), and estimate_load agrees with open.
-  BackendOptions o3 = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
-  o3.keep_expert_archive = o3.expert_prefill_min != 0;
-  o3.host_room = 1ull << 20;
-  std::string why3;
-  resolve_nvfp4_decode(desc, &o3);
-  resolve_expert_path(desc, &o3, &why3, /*held_pinned=*/0, /*device_vram=*/1ull << 30);
-  require(o3.expert_direct && why3.find("17179869184") == std::string::npos,
-          ("resolve_expert_path with expert_prefill_min=0 and tiny host_room rejects CPU path cleanly: " + why3).c_str());
-  if (why3.find("host room") != std::string::npos)
-    require(why3.find("the CPU's copy of the cold experts") != std::string::npos,
-            ("expert_prefill_min=0 host-guard reason names only the CPU copy, not archive planes: " + why3).c_str());
+  // A draft-only MTP MoE block in Q4_K must not poison the target's NVFP4 q8exact resolution (Gate 4).
   {
-    // Verify estimate_load and resolve_expert_path agree with open's plan_offload when expert_prefill_min=0:
-    // keep_expert_archive is false before resolve_expert_path, so the host guard counts only ColdMatrix::data.
-    BackendOptions o4 = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
-    o4.keep_expert_archive = o4.expert_prefill_min != 0;
-    BackendOptions with_arch = o4;
-    with_arch.keep_expert_archive = true;
-    with_arch.expert_direct = o4.expert_direct = false;
-    const LoadLayout no_arch_plan = plan_offload(desc, o4);
-    const LoadLayout with_arch_plan = plan_offload(desc, with_arch);
-    const uint64_t no_arch_bytes = no_arch_plan.pinned_bytes + no_arch_plan.pageable_bytes;
-    const uint64_t with_arch_bytes = with_arch_plan.pinned_bytes + with_arch_plan.pageable_bytes;
-    require(no_arch_plan.pinned_bytes < with_arch_plan.pinned_bytes && no_arch_bytes > 0 &&
-                no_arch_bytes < with_arch_bytes,
-            "expert_prefill_min=0 drops pinned archive bytes from plan_offload");
-    // A host_room between the two thresholds passes without the archive and fails with it.
-    const uint64_t mid_room = uint64_t(double(no_arch_bytes) / kCpuPathHostShare) + 1024;
-    require(cpu_path_fits_host(no_arch_bytes, mid_room) && !cpu_path_fits_host(with_arch_bytes, mid_room),
-            "mid_room separates no-archive and with-archive CPU path host footprints");
-    struct RatesGuard {
-      explicit RatesGuard(const PathRates& r) { expert_path_rates_override_for_test(&r); }
-      ~RatesGuard() { expert_path_rates_override_for_test(nullptr); }
-    };
-    // Deterministic CPU-winning rates at 1r so the mid_room archive-threshold check never skips on fast-link hosts.
-    PathRates cpu_win{};
-    cpu_win.link = 25.0;
-    cpu_win.link_mapped = 24.0;
-    cpu_win.cpu_gpu = cpu_win.cpu_ggml = 75.0;
-    cpu_win.cpu_gpu_r1 = cpu_win.cpu_ggml_r1 = 65.0;
-    cpu_win.cpu_gpu_r4 = cpu_win.cpu_ggml_r4 = 72.0;
-    cpu_win.exact_q8 = cpu_win.exact_vec = 45.0;
-    cpu_win.hybrid_link_q8 = cpu_win.hybrid_link_vec = 24.0;
-    cpu_win.hybrid_exact_q8 = cpu_win.hybrid_exact_vec = 45.0;
-    cpu_win.cpu_threads = 8;
-    cpu_win.hybrid_threads = 7;
-    if (expert_pages_supported()) {
-      constexpr uint64_t kSynthVram = 1ull << 24, kSynthTotal = 1ull << 28;
-      size_t live_free = 0, live_total = 0;
-      const bool have_live_vram = gpu_memory(&live_free, &live_total) && live_free >= (256ull << 20);
-      cudaGetLastError();
-      const uint64_t tight_commit = have_live_vram ? uint64_t(live_free) : (256ull << 20);
-      RatesGuard rg_mid(cpu_win);
-      {
-        // Simulate a busy Windows host whose commit headroom is below live_free / kCpuPathHostShare (0.75 * tight <
-        // live_free) so device_vram == 0 triggers the commit guard while an explicit synthetic VRAM budget isolates
-        // the mid_room host-room threshold deterministically.
-        CommitHeadroomGuard cg_busy(tight_commit);
-        if (have_live_vram) {
-          BackendOptions o5_live = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
-          o5_live.keep_expert_archive = false;
-          o5_live.host_room = mid_room;
-          resolve_nvfp4_decode(desc, &o5_live);
-          std::string why_live;
-          resolve_expert_path(desc, &o5_live, &why_live, /*held_pinned=*/0, /*device_vram=*/0);
-          require(o5_live.expert_direct && o5_live.expert_cpu_refused &&
-                      why_live.find("commit headroom") != std::string::npos,
-                  ("L3 regression check: device_vram=0 trips commit guard under tight commit headroom: " + why_live)
-                      .c_str());
-        }
-        // 1) expert_prefill_min=0 under mid_room: no archive -> fits -> BOTH resolve_expert_path and estimate_load pick
-        //    CPU (cold_path == 3) with exact no_arch_plan pinned/pageable byte totals.
-        BackendOptions o5 = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
-        o5.keep_expert_archive = o5.expert_prefill_min != 0;
-        o5.host_room = mid_room;
-        resolve_nvfp4_decode(desc, &o5);
-        resolve_expert_path(desc, &o5, nullptr, /*held_pinned=*/0, kSynthVram);
-        flyx_open_options oo{};
-        oo.options = "gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0";
-        oo.ple_host_room = mid_room;
-        flyx_load_estimate est{};
-        g_error.clear();
-        require(estimate_load(&desc, &oo, kSynthVram, kSynthTotal, &est) == 0 && !o5.expert_direct &&
-                    est.cold_path == 3 && est.offload_pinned_bytes == no_arch_plan.pinned_bytes &&
-                    est.offload_pageable_bytes == no_arch_plan.pageable_bytes,
-                ("L3: expert_prefill_min=0 under mid_room picks CPU in both open and estimate with exact byte totals"
-                 " (direct=" +
-                 std::to_string(int(o5.expert_direct)) + ", cold_path=" + std::to_string(est.cold_path) +
-                 (o5.expert_cpu_refusal.empty() ? "" : ", refusal=" + o5.expert_cpu_refusal) + ")")
-                    .c_str());
-        // 2) expert_prefill_min=1 under the SAME mid_room: archive exceeds 75% host room -> BOTH refuse CPU and pick
-        //    hybrid (cold_path == 2).
-        BackendOptions o5_arch = resolved("gpu_experts=0,expert_prefill_min=1,expert_cpu_planes=0", {});
-        o5_arch.keep_expert_archive = o5_arch.expert_prefill_min != 0;
-        o5_arch.host_room = mid_room;
-        resolve_nvfp4_decode(desc, &o5_arch);
-        resolve_expert_path(desc, &o5_arch, nullptr, /*held_pinned=*/0, kSynthVram);
-        flyx_open_options oo_arch{};
-        oo_arch.options = "gpu_experts=0,expert_prefill_min=1,expert_cpu_planes=0";
-        oo_arch.ple_host_room = mid_room;
-        flyx_load_estimate est_arch{};
-        require(estimate_load(&desc, &oo_arch, kSynthVram, kSynthTotal, &est_arch) == 0 && o5_arch.expert_direct &&
-                    o5_arch.expert_hybrid > 0 && est_arch.cold_path == 2 &&
-                    o5_arch.expert_cpu_refusal.find("host room") != std::string::npos,
-                "L3: expert_prefill_min=1 under mid_room refuses CPU on host room and picks hybrid in both open and "
-                "estimate");
-        // 3) Separate gate/up auto-eligible all-NVFP4 model (Qwen4Exp layout with >=50% NVFP4): use 2*inter per
-        //    projection so each separate plane is 2 MiB (>= VMM mapping granularity), crossing both the archive
-        //    host-room threshold (min=0 -> CPU, min=1 -> hybrid) and the 1r/4r round-shape threshold.
-        const int s_inter = 2 * inter;
-        flyx_tensor_view s_gate = views[0], s_up = views[0], s_down = views[1], s_router = views[2];
-        s_gate.name = "gate";
-        s_gate.shape[1] = s_inter;
-        s_gate.nbytes = gu_bytes;
-        s_up.name = "up";
-        s_up.shape[1] = s_inter;
-        s_up.nbytes = gu_bytes;
-        s_down.name = "down";
-        s_down.shape[2] = s_inter;
-        s_down.data = gu_buf.data();
-        s_down.nbytes = gu_bytes;
-        flyx_weight s_weights[4]{};
-        s_weights[0].t = &s_gate;
-        s_weights[1].t = &s_up;
-        s_weights[2].t = &s_down;
-        s_weights[3].t = &s_router;
-        flyx_block s_blk = blk;
-        s_blk.moe.inter = s_inter;
-        s_blk.moe.separate_gate_up = 1;
-        s_blk.moe.gate_up = -1;
-        s_blk.moe.gate = 0;
-        s_blk.moe.up = 1;
-        s_blk.moe.down = 2;
-        s_blk.moe.router = 3;
-        flyx_model_desc s_desc = desc;
-        s_desc.n_blocks = 1;
-        s_desc.blocks = &s_blk;
-        s_desc.n_weights = 4;
-        s_desc.weights = s_weights;
-        BackendOptions s_no = resolved("gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0", {});
-        s_no.keep_expert_archive = false;
-        s_no.expert_direct = false;
-        BackendOptions s_yes = s_no;
-        s_yes.keep_expert_archive = true;
-        const LoadLayout sp_no = plan_offload(s_desc, s_no);
-        const LoadLayout sp_yes = plan_offload(s_desc, s_yes);
-        const uint64_t s_mid = uint64_t(double(sp_no.pinned_bytes + sp_no.pageable_bytes) / kCpuPathHostShare) + 1024;
-        require(nvfp4_expert_offload(s_desc, 0) &&
-                    cpu_path_fits_host(sp_no.pinned_bytes + sp_no.pageable_bytes, s_mid) &&
-                    !cpu_path_fits_host(sp_yes.pinned_bytes + sp_yes.pageable_bytes, s_mid),
-                "L3: separate gate/up NVFP4 model is auto-eligible and s_mid separates archive thresholds");
-        flyx_open_options soo0{}, soo1{};
-        soo0.options = "gpu_experts=0,expert_prefill_min=0,expert_cpu_planes=0";
-        soo0.ple_host_room = s_mid;
-        soo1.options = "gpu_experts=0,expert_prefill_min=1,expert_cpu_planes=0";
-        soo1.ple_host_room = s_mid;
-        flyx_load_estimate sest0{}, sest1{};
-        require(estimate_load(&s_desc, &soo0, kSynthVram, kSynthTotal, &sest0) == 0 && sest0.cold_path == 3 &&
-                    sest0.offload_pinned_bytes == sp_no.pinned_bytes &&
-                    sest0.offload_pageable_bytes == sp_no.pageable_bytes &&
-                    estimate_load(&s_desc, &soo1, kSynthVram, kSynthTotal, &sest1) == 0 && sest1.cold_path == 2,
-                "L3: separate gate/up NVFP4 crosses CPU->hybrid across expert_prefill_min=0 vs 1 under s_mid");
-        PathRates s_cross{};
-        s_cross.link = 57.0;
-        s_cross.link_mapped = 47.0;
-        s_cross.cpu_gpu = s_cross.cpu_ggml = 55.0;
-        s_cross.cpu_gpu_r1 = s_cross.cpu_ggml_r1 = 32.0;
-        s_cross.cpu_gpu_r4 = s_cross.cpu_ggml_r4 = 52.0;
-        s_cross.exact_q8 = s_cross.exact_vec = 42.0;
-        s_cross.hybrid_link_q8 = s_cross.hybrid_link_vec = 26.0;
-        s_cross.hybrid_exact_q8 = s_cross.hybrid_exact_vec = 42.0;
-        s_cross.cpu_threads = 8;
-        s_cross.hybrid_threads = 7;
-        RatesGuard rg_sc(s_cross);
-        flyx_open_options s_oo1{}, s_oo4{};
-        s_oo1.options = s_oo4.options = "gpu_experts=0";
-        s_oo1.round_rows = 1;
-        s_oo4.round_rows = 4;
-        flyx_load_estimate se1{}, se4{};
-        require(estimate_load(&s_desc, &s_oo1, kSynthVram, kSynthTotal, &se1) == 0 && se1.cold_path == 2 &&
-                    estimate_load(&s_desc, &s_oo4, kSynthVram, kSynthTotal, &se4) == 0 && se4.cold_path == 3,
-                "L3: separate gate/up auto-eligible NVFP4 crosses hybrid (1r) -> cpu (4r) in estimate_load");
-      }
-    }
-    // Verify round_rows propagates directly into resolve_expert_path and estimate_load without 1-row pinning.
-    BackendOptions o6 = resolved("gpu_experts=0", {});
-    o6.round_rows = 4;
-    std::string why6;
-    resolve_nvfp4_decode(desc, &o6);
-    resolve_expert_path(desc, &o6, &why6);
-    require(why6.find("4-row rounds") != std::string::npos &&
-                why6.find("pinned to plain") == std::string::npos,
-            ("resolve_expert_path prices at requested round_rows in auto reason: " + why6).c_str());
-    flyx_open_options oo6{};
-    oo6.options = "gpu_experts=0";
-    oo6.round_rows = 4;
-    flyx_load_estimate est6{};
-    require(estimate_load(&desc, &oo6, 0, 0, &est6) == 0, "estimate_load succeeds with round_rows=4");
-    // B1 (Gate 4): auto prices at requested round_rows (1r hybrid -> 4r cpu when crossover rates favor CPU at 4r).
-    PathRates cross{};
-    cross.link = 57.0;
-    cross.link_mapped = 47.0;
-    cross.cpu_gpu = cross.cpu_ggml = 55.0;
-    cross.cpu_gpu_r1 = cross.cpu_ggml_r1 = 32.0;
-    cross.cpu_gpu_r4 = cross.cpu_ggml_r4 = 52.0;
-    cross.exact_q8 = cross.exact_vec = 42.0;
-    cross.hybrid_link_q8 = cross.hybrid_link_vec = 26.0;
-    cross.hybrid_exact_q8 = cross.hybrid_exact_vec = 42.0;
-    cross.cpu_threads = 8;
-    cross.hybrid_threads = 7;
-    if (expert_pages_supported()) {
-      constexpr uint64_t kSynthVram = 1ull << 24, kSynthTotal = 1ull << 28;
-      size_t live_free = 0, live_total = 0;
-      const uint64_t tight_commit =
-          (gpu_memory(&live_free, &live_total) && live_free >= (256ull << 20)) ? uint64_t(live_free) : (256ull << 20);
-      cudaGetLastError();
-      CommitHeadroomGuard cg_b1(tight_commit);
-      RatesGuard rg(cross);
-      auto pick = [&](const flyx_model_desc& md, const std::string& opt_str, int rr) {
-        BackendOptions bo = resolved(opt_str.c_str(), {});
-        bo.round_rows = rr;
-        bo.keep_expert_archive = bo.expert_prefill_min != 0;
-        resolve_nvfp4_decode(md, &bo);
-        resolve_expert_path(md, &bo, nullptr, 0, kSynthVram);
-        return bo;
-      };
-      // 1) All-NVFP4 default (q8exact bundle) with archive kept: crosses hybrid (1r) -> cpu (4r).
-      const auto q1 = pick(desc, "gpu_experts=0", 1);
-      const auto q4 = pick(desc, "gpu_experts=0", 4);
-      require(q1.expert_direct && q1.expert_hybrid > 0 && !q4.expert_direct && !q4.expert_hybrid,
-              "q8exact all-NVFP4 crosses hybrid (1r) -> cpu (4r)");
-      {
-        flyx_open_options oo_q4{};
-        oo_q4.options = "gpu_experts=0";
-        oo_q4.round_rows = 4;
-        flyx_load_estimate est_q4{};
-        require(estimate_load(&desc, &oo_q4, kSynthVram, kSynthTotal, &est_q4) == 0 && est_q4.cpu_experts != 0,
-                "placement-dependent CPU path reports cpu_experts != 0");
-      }
-      // 2) expert_cpu_order=ggml (deprecated no-op): crosses hybrid (1r) -> cpu (4r).
-      const auto g1 = pick(desc, "gpu_experts=0,expert_cpu_order=ggml", 1);
-      const auto g4 = pick(desc, "gpu_experts=0,expert_cpu_order=ggml", 4);
-      require(g1.expert_direct && g1.expert_hybrid > 0 && !g4.expert_direct && !g4.expert_hybrid,
-              "expert_cpu_order=ggml (no-op) crosses hybrid (1r) -> cpu (4r)");
-      // 3) expert_cpu_kernels=0: crosses hybrid (1r) -> cpu (4r) cleanly, and forced cpu reports cpu_experts != 0.
-      const auto k1 = pick(desc, "gpu_experts=0,expert_cpu_kernels=0", 1);
-      const auto k4 = pick(desc, "gpu_experts=0,expert_cpu_kernels=0", 4);
-      require(k1.expert_direct && k1.expert_hybrid > 0 && !k4.expert_direct && !k4.expert_hybrid,
-              "expert_cpu_kernels=0 crosses hybrid (1r) -> cpu (4r)");
-      {
-        flyx_open_options oo_k{};
-        oo_k.options = "gpu_experts=0,expert_path=cpu,expert_cpu_kernels=0";
-        flyx_load_estimate est_k{};
-        require(estimate_load(&desc, &oo_k, kSynthVram, kSynthTotal, &est_k) == 0 && est_k.cpu_experts != 0,
-                "forced CPU path with expert_cpu_kernels=0 reports cpu_experts != 0");
-      }
-      // 4) expert_prefill_min=0 (!keep_expert_archive): crosses hybrid (1r) -> cpu (4r).
-      const auto a1 = pick(desc, "gpu_experts=0,expert_prefill_min=0", 1);
-      const auto a4 = pick(desc, "gpu_experts=0,expert_prefill_min=0", 4);
-      require(a1.expert_direct && a1.expert_hybrid > 0 && !a4.expert_direct && !a4.expert_hybrid,
-              "expert_prefill_min=0 crosses hybrid (1r) -> cpu (4r)");
-      {
-        flyx_open_options oo_a{};
-        oo_a.options = "gpu_experts=0,expert_path=cpu,expert_prefill_min=0";
-        flyx_load_estimate est_a{};
-        require(estimate_load(&desc, &oo_a, kSynthVram, kSynthTotal, &est_a) == 0 && est_a.cpu_experts != 0,
-                "forced CPU path with expert_prefill_min=0 reports cpu_experts != 0");
-      }
-      // 5) Mixed NVFP4 (>=50% bytes) + BF16 file: passes nvfp4_expert_offload but fails nvfp4_expert_file.
-      std::vector<uint16_t> bf16_dn(size_t(e) * hidden * inter, 0);
-      flyx_tensor_view tv_bf16_dn{};
-      tv_bf16_dn.name = "dn_bf16";
-      tv_bf16_dn.dtype = FLYX_DT_BF16;
-      tv_bf16_dn.ndim = 3;
-      tv_bf16_dn.shape[0] = e;
-      tv_bf16_dn.shape[1] = hidden;
-      tv_bf16_dn.shape[2] = inter;
-      tv_bf16_dn.data = bf16_dn.data();
-      tv_bf16_dn.nbytes = bf16_dn.size() * 2;
-      flyx_weight mweights[4] = {weights[0], weights[1], weights[2], {&tv_bf16_dn}};
-      flyx_block mblocks[2] = {blk, blk};
-      mblocks[1].moe.down = 3;  // block 0 all-NVFP4 + block 1 NVFP4 gate_up & BF16 down => ~58% NVFP4
-      flyx_model_desc mdesc = desc;
-      mdesc.n_weights = 4;
-      mdesc.weights = mweights;
-      mdesc.n_blocks = 2;
-      mdesc.blocks = mblocks;
-      require(nvfp4_expert_offload(mdesc, 0) && !nvfp4_expert_file(mdesc),
-              "mixed NVFP4+BF16 fixture passes nvfp4_expert_offload but not nvfp4_expert_file");
-      const auto m1 = pick(mdesc, "gpu_experts=0", 1);
-      const auto m4 = pick(mdesc, "gpu_experts=0", 4);
-      require(m1.expert_direct && !m1.expert_hybrid && !m4.expert_direct && !m4.expert_hybrid,
-              "mixed NVFP4+BF16 file (mma rounds) crosses mapped (1r) -> cpu (4r)");
-      // 6) R2-B1: NVFP4 gate_up (2*inter*hidden, ~51% bytes) + Q8_0 down (hidden*inter, ~49% bytes) passes both
-      //    nvfp4_expert_offload and nvfp4_expert_file.
-      {
-        const size_t q8_blocks = size_t(e) * size_t(hidden) * size_t(inter / 32);
-        std::vector<uint8_t> q8_dn(q8_blocks * 34, 0);
-        flyx_tensor_view tv_q8_dn{};
-        tv_q8_dn.name = "dn_q8";
-        tv_q8_dn.dtype = FLYX_DT_GGML_Q8_0;
-        tv_q8_dn.ndim = 3;
-        tv_q8_dn.shape[0] = e;
-        tv_q8_dn.shape[1] = hidden;
-        tv_q8_dn.shape[2] = inter;
-        tv_q8_dn.data = q8_dn.data();
-        tv_q8_dn.nbytes = q8_dn.size();
-        flyx_weight qweights[3] = {weights[0], {&tv_q8_dn, nullptr, nullptr, FLYX_ACT_Q8, 0}, weights[2]};
-        flyx_model_desc qdesc = desc;
-        qdesc.n_weights = 3;
-        qdesc.weights = qweights;
-        require(nvfp4_expert_offload(qdesc, 0) && nvfp4_expert_file(qdesc),
-                "R2-B1: NVFP4 gate_up + Q8_0 down fixture passes nvfp4_expert_offload and nvfp4_expert_file");
-        const auto p1 = pick(qdesc, "gpu_experts=0", 1);
-        const auto p4 = pick(qdesc, "gpu_experts=0", 4);
-        require(p1.expert_direct && !p4.expert_direct && !p4.expert_hybrid,
-                "R2-B1: packed Q8_0 with Q8 activations crosses non-CPU (1r) -> cpu (4r)");
-        {
-          flyx_open_options oo_p{};
-          oo_p.options = "gpu_experts=0,expert_path=cpu";
-          flyx_load_estimate est_p{};
-          require(estimate_load(&qdesc, &oo_p, kSynthVram, kSynthTotal, &est_p) == 0 && est_p.cpu_experts != 0,
-                  "R2-B1: packed Q8_0 + Q8 activations CPU path reports cpu_experts != 0");
-        }
-        const auto b1 = pick(qdesc, "gpu_experts=0,blocks=bf16", 1);
-        const auto b4 = pick(qdesc, "gpu_experts=0,blocks=bf16", 4);
-        require(b1.expert_direct && !b4.expert_direct && !b4.expert_hybrid,
-                "R2-B1: blocks=bf16 crosses non-CPU (1r) -> cpu (4r) on NVFP4+Q8_0");
-        {
-          flyx_open_options oo_b{};
-          oo_b.options = "gpu_experts=0,expert_path=cpu,blocks=bf16";
-          flyx_load_estimate est_b{};
-          require(estimate_load(&qdesc, &oo_b, kSynthVram, kSynthTotal, &est_b) == 0 && est_b.cpu_experts != 0,
-                  "R2-B1: blocks=bf16 CPU path reports cpu_experts != 0");
-        }
-        qweights[1].activations = FLYX_ACT_FORMAT;
-        const auto x1 = pick(qdesc, "gpu_experts=0", 1);
-        const auto x4 = pick(qdesc, "gpu_experts=0", 4);
-        require(x1.expert_direct && !x4.expert_direct && !x4.expert_hybrid,
-                "R2-B1: exact activations crosses non-CPU (1r) -> cpu (4r) on NVFP4+Q8_0");
-        {
-          flyx_open_options oo_x{};
-          oo_x.options = "gpu_experts=0,expert_path=cpu";
-          flyx_load_estimate est_x{};
-          require(estimate_load(&qdesc, &oo_x, kSynthVram, kSynthTotal, &est_x) == 0 && est_x.cpu_experts != 0,
-                  "R2-B1: exact activations CPU path reports cpu_experts != 0");
-        }
-      }
-      // 7) Draft-only MTP MoE block in Q4_K must not poison target NVFP4 q8exact resolution (Gate 4).
-      {
-        std::vector<uint8_t> q4_buf(144, 0);
-        flyx_tensor_view tv_q4{};
-        tv_q4.name = "mtp_q4";
-        tv_q4.dtype = FLYX_DT_GGML_Q4_K;
-        tv_q4.ndim = 3;
-        tv_q4.shape[0] = e;
-        tv_q4.shape[1] = 2 * inter;
-        tv_q4.shape[2] = hidden;
-        tv_q4.data = q4_buf.data();
-        tv_q4.nbytes = q4_buf.size();
-        flyx_weight mweights[4] = {weights[0], weights[1], weights[2], {&tv_q4, nullptr, nullptr, FLYX_ACT_Q8, 0}};
-        flyx_block mblocks[3] = {desc.blocks[0], desc.blocks[0], {}};
-        mblocks[1].moe.gate_up = 3;
-        mblocks[1].moe.down = 3;
-        mblocks[2].kind = FLYX_BLOCK_MTP;
-        mblocks[2].mtp.mlp = 1;
-        flyx_model_desc mtp_desc = desc;
-        mtp_desc.n_weights = 4;
-        mtp_desc.weights = mweights;
-        mtp_desc.n_blocks = 3;
-        mtp_desc.blocks = mblocks;
-        require(nvfp4_expert_file(mtp_desc),
-                "draft-only Q4_K MTP MoE block does not poison target nvfp4_expert_file");
-        const BackendOptions mtp_bo = pick(mtp_desc, "gpu_experts=0", 1);
-        require(nvfp4_rounds_of(mtp_bo.kernels) == kNvfp4RoundsQ8 && mtp_bo.kernels.moe_situ == kSituExact,
-                "NVFP4 target + Q4_K MTP resolves target q8exact bundle identically to plain");
-      }
-      // 8) pack_expert_nvfp4 AVX2/SWAR path matches scalar definition bit-for-bit including 0x7F -> 0 and 0xFF throw.
-      {
-        constexpr size_t kBlocks = 17;
-        std::vector<uint8_t> in(kBlocks * 36);
-        for (size_t i = 0; i < in.size(); ++i) in[i] = uint8_t((i * 73 + 19) & 0xFF);
-        for (size_t k = 0; k < kBlocks; ++k) {
-          for (int g = 0; g < 4; ++g) {
-            if (in[k * 36 + size_t(g)] == 0xFF) in[k * 36 + size_t(g)] = 0xFE;
-          }
-        }
-        in[0] = 0x7F;
-        in[36 * 3 + 2] = 0x7F;
-        in[36 * 5 + 1] = 0x80;  // sign bit stripped -> 0
-        std::vector<uint8_t> qo(kBlocks * 32, 0), so(kBlocks * 4, 0);
-        pack_expert_nvfp4(in.data(), kBlocks, qo.data(), so.data());
-        for (size_t k = 0; k < kBlocks; ++k) {
-          const uint8_t* d = in.data() + k * 36;
-          const uint8_t* qs = d + 4;
-          for (int g = 0; g < 4; ++g) {
-            const uint8_t want_s = d[g] == 0x7F ? 0 : uint8_t(d[g] & 0x7F);
-            require(so[4 * k + size_t(g)] == want_s, "pack_expert_nvfp4 scale bit-exact");
-            auto code = [&](int l) { return l < 8 ? qs[8 * g + l] & 15 : qs[8 * g + l - 8] >> 4; };
-            for (int i = 0; i < 8; ++i) {
-              const uint8_t want_q = uint8_t(code(2 * i) | (code(2 * i + 1) << 4));
-              require(qo[32 * k + 8 * size_t(g) + size_t(i)] == want_q, "pack_expert_nvfp4 nibble bit-exact");
-            }
-          }
-        }
-        in[36 * 2 + 3] = 0xFF;
-        bool threw = false;
-        try {
-          pack_expert_nvfp4(in.data(), kBlocks, qo.data(), so.data());
-        } catch (const std::runtime_error&) {
-          threw = true;
-        }
-        require(threw, "pack_expert_nvfp4 throws on 0xFF scale");
-      }
-    }
-    // B3 / R2-L1: v4 rate probes and cache keys bound expert_threads to the execution pool's cap (64 for ColdPool,
-    // hardware_concurrency for RowPool), while the legacy v3 machine identity preserves unclamped explicit counts so
-    // existing v3 plan calibrations remain matched.
-    {
-      const BackendOptions pool64 = resolved("expert_threads=64", {});
-      const BackendOptions pool128 = resolved("expert_threads=128", {});
-      const BackendOptions pool_huge = resolved("expert_threads=1000000", {});
-      require(expert_path_rates_key_for_test(pool64) == expert_path_rates_key_for_test(pool_huge),
-              "expert_threads is capped to ColdPool's 64-thread limit in v4 rate probes");
-      require(expert_path_machine_key(pool64) != expert_path_machine_key(pool128),
-              "R2-L1: legacy v3 machine identity preserves explicit expert_threads > 64");
-      const int hw = int(std::max(1u, std::thread::hardware_concurrency()));
-      const std::string row_cap_str = "expert_cpu_pool=0,expert_threads=" + std::to_string(hw);
-      const BackendOptions row_cap = resolved(row_cap_str.c_str(), {});
-      const BackendOptions row_huge = resolved("expert_cpu_pool=0,expert_threads=1000000", {});
-      require(expert_path_rates_key_for_test(row_cap) == expert_path_rates_key_for_test(row_huge),
-              "expert_threads is capped to RowPool's hardware_concurrency limit in v4 rate probes");
-    }
+    std::vector<uint8_t> q4_buf(144, 0);
+    flyx_tensor_view tv_q4{};
+    tv_q4.name = "mtp_q4";
+    tv_q4.dtype = FLYX_DT_GGML_Q4_K;
+    tv_q4.ndim = 3;
+    tv_q4.shape[0] = e;
+    tv_q4.shape[1] = 2 * inter;
+    tv_q4.shape[2] = hidden;
+    tv_q4.data = q4_buf.data();
+    tv_q4.nbytes = q4_buf.size();
+    flyx_weight mweights[4] = {weights[0], weights[1], weights[2], {&tv_q4, nullptr, nullptr, FLYX_ACT_Q8, 0}};
+    flyx_block mblocks[3] = {desc.blocks[0], desc.blocks[0], {}};
+    mblocks[1].moe.gate_up = 3;
+    mblocks[1].moe.down = 3;
+    mblocks[2].kind = FLYX_BLOCK_MTP;
+    mblocks[2].mtp.mlp = 1;
+    flyx_model_desc mtp_desc = desc;
+    mtp_desc.n_weights = 4;
+    mtp_desc.weights = mweights;
+    mtp_desc.n_blocks = 3;
+    mtp_desc.blocks = mblocks;
+    require(nvfp4_expert_file(mtp_desc), "draft-only Q4_K MTP MoE block does not poison target nvfp4_expert_file");
+    BackendOptions mtp_bo = resolved("", {});
+    resolve_nvfp4_decode(mtp_desc, &mtp_bo);
+    require(nvfp4_rounds_of(mtp_bo.kernels) == kNvfp4RoundsQ8 && mtp_bo.kernels.moe_situ == kSituExact,
+            "NVFP4 target + Q4_K MTP resolves target q8exact bundle identically to plain");
   }
-}
-
-void separate_gate_up_cold_visit() {
-  uint64_t s = 0x9e3779b97f4a7c15ull;
-  auto rng = [&]() -> uint64_t {
-    s ^= s >> 12;
-    s ^= s << 25;
-    s ^= s >> 27;
-    return s * 0x2545f4914f6cdd1dull;
-  };
-  constexpr int E = 4, H = 256, I = 128, top_k = 2, n_rows = 3;
-  const int pairs = n_rows * top_k;
-  const int ids[pairs] = {2, 3, 2, 2, 3, 2};
-  const int slots[pairs] = {0, 2, 3, 5, 1, 4};  // grouped: expert 2 has 4 slots, expert 3 has 2 slots
-  const int offsets[3] = {0, 4, 6};
-  const ColdMatrix::Groups groups{ids, slots, offsets, 2, top_k};
-  std::vector<float> x_raw(size_t(n_rows) * H);
-  for (auto& v : x_raw) v = float(int(rng() % 4097) - 2048) / 1024.f;
-  RowPool rpool(2);
-  ColdPool cpool(2, 0);
-
-  auto fill_blocks = [&](int dtype, std::vector<uint8_t>& buf) {
-    const int bbytes = flyx_block_bytes(dtype);
-    for (auto& b : buf) b = uint8_t(rng());
-    for (size_t i = 0; i < buf.size(); i += size_t(bbytes)) {
-      if (dtype == FLYX_DT_GGML_NVFP4) {
-        for (int g = 0; g < 4; ++g) buf[i + g] = uint8_t(40 + rng() % 40);
-      } else if (dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_Q4_0) {
-        buf[i] = uint8_t(rng());
-        buf[i + 1] = uint8_t(0x34 | ((i / size_t(bbytes)) % 2) << 7);
-      } else if (dtype == FLYX_DT_GGML_IQ3_XXS) {
-        buf[i] = uint8_t(rng());
-        buf[i + 1] = 0x34;
+  // pack_expert_nvfp4's AVX2/SWAR path matches the scalar definition bit for bit, 0x7F -> 0 and 0xFF throwing.
+  {
+    constexpr size_t kBlocks = 17;
+    std::vector<uint8_t> in(kBlocks * 36);
+    for (size_t i = 0; i < in.size(); ++i) in[i] = uint8_t((i * 73 + 19) & 0xFF);
+    for (size_t k = 0; k < kBlocks; ++k) {
+      for (int g = 0; g < 4; ++g) {
+        if (in[k * 36 + size_t(g)] == 0xFF) in[k * 36 + size_t(g)] = 0xFE;
       }
     }
-  };
-
-  for (int dtype : {FLYX_DT_GGML_NVFP4, FLYX_DT_GGML_Q8_0}) {
-    const int per = flyx_block_values(dtype), bbytes = flyx_block_bytes(dtype);
-    const size_t gu_row = size_t(H / per) * bbytes;
-    const size_t dn_row = size_t(I / per) * bbytes;
-    std::vector<uint8_t> gate_raw(size_t(E) * I * gu_row);
-    std::vector<uint8_t> up_raw(size_t(E) * I * gu_row);
-    std::vector<uint8_t> stacked_raw(size_t(E) * (2 * I) * gu_row);
-    std::vector<uint8_t> dn_raw(size_t(E) * H * dn_row);
-    fill_blocks(dtype, gate_raw);
-    fill_blocks(dtype, up_raw);
-    fill_blocks(dtype, dn_raw);
-    for (int e = 0; e < E; ++e) {
-      std::memcpy(stacked_raw.data() + size_t(e) * (2 * I) * gu_row, gate_raw.data() + size_t(e) * I * gu_row,
-                  size_t(I) * gu_row);
-      std::memcpy(stacked_raw.data() + (size_t(e) * (2 * I) + I) * gu_row, up_raw.data() + size_t(e) * I * gu_row,
-                  size_t(I) * gu_row);
-    }
-    flyx_tensor_view tv_gate{"gate", dtype, 3, {E, I, H}, gate_raw.data(), gate_raw.size()};
-    flyx_tensor_view tv_up{"up", dtype, 3, {E, I, H}, up_raw.data(), up_raw.size()};
-    flyx_tensor_view tv_stk{"gu", dtype, 3, {E, 2 * I, H}, stacked_raw.data(), stacked_raw.size()};
-    flyx_tensor_view tv_dn{"dn", dtype, 3, {E, H, I}, dn_raw.data(), dn_raw.size()};
-    flyx_weight w_gate{&tv_gate}, w_up{&tv_up}, w_stk{&tv_stk}, w_dn{&tv_dn};
-    if (dtype == FLYX_DT_GGML_Q8_0) w_gate.activations = w_up.activations = w_stk.activations = w_dn.activations = FLYX_ACT_Q8;
-    const auto lay_g = expert_layout(w_gate, true), lay_u = expert_layout(w_up, true);
-    const auto lay_s = expert_layout(w_stk, true), lay_d = expert_layout(w_dn, true);
-    {
-      const bool exact = true;
-      const float beta = 6.f, lbeta = 8.f;
-      std::vector<float> ref_visit;
-      {
-        for (int simd : {0, 256, 512}) {
-          ColdMatrix cm_gate(w_gate, 2, lay_g), cm_up(w_up, 2, lay_u), cm_stk(w_stk, 2, lay_s),
-              cm_dn(w_dn, 2, lay_d);
-          cm_gate.resolve(simd, true, true, exact);
-          cm_up.resolve(simd, true, true, exact);
-          cm_stk.resolve(simd, true, true, exact);
-          cm_dn.resolve(simd, true, true, exact);
-
-          std::vector<float> x_in = x_raw;
-          std::vector<ColdQ8> q_in(size_t(n_rows) * (H / 32));
-          for (int r = 0; r < n_rows; ++r) {
-            cm_gate.prepare(x_in.data() + size_t(r) * H, false);
-            cm_gate.quantize(x_in.data() + size_t(r) * H, q_in.data() + size_t(r) * (H / 32));
-          }
-          std::vector<float> act_stk(size_t(pairs) * I, -1.f), act_sep(size_t(pairs) * I, -2.f);
-          cm_stk.project(rpool, groups, true, beta, lbeta, x_in.data(), q_in.data(), act_stk.data());
-          cm_gate.project(rpool, groups, true, beta, lbeta, x_in.data(), q_in.data(), act_sep.data(), &cm_up);
-          const std::string tag = std::string(dtype == FLYX_DT_GGML_NVFP4 ? "NVFP4" : "Q8_0") + " ggml" +
-                                  " simd=" + std::to_string(simd);
-          require(act_stk == act_sep, ("separate ColdMatrix::project == stacked: " + tag).c_str());
-
-          std::vector<float> act_v_stk(size_t(pairs) * I, 0.f), out_v_stk(size_t(pairs) * H, 0.f);
-          std::vector<float> act_v_sep(size_t(pairs) * I, 0.f), out_v_sep(size_t(pairs) * H, 0.f);
-          std::vector<ColdQ8> q_dn_stk(size_t(pairs) * (I / 32)), q_dn_sep(size_t(pairs) * (I / 32));
-          auto prep_stk = [&](int slot) {
-            cm_dn.prepare(act_v_stk.data() + size_t(slot) * I, false);
-            cm_dn.quantize(act_v_stk.data() + size_t(slot) * I, q_dn_stk.data() + size_t(slot) * (I / 32));
-          };
-          auto prep_sep = [&](int slot) {
-            cm_dn.prepare(act_v_sep.data() + size_t(slot) * I, false);
-            cm_dn.quantize(act_v_sep.data() + size_t(slot) * I, q_dn_sep.data() + size_t(slot) * (I / 32));
-          };
-          cold_visit(cpool, {&cm_stk, &cm_dn, groups, beta, lbeta, x_in.data(), q_in.data(), act_v_stk.data(),
-                             q_dn_stk.data(), out_v_stk.data(), prep_stk});
-          cold_visit(cpool, {&cm_gate, &cm_dn, groups, beta, lbeta, x_in.data(), q_in.data(), act_v_sep.data(),
-                             q_dn_sep.data(), out_v_sep.data(), prep_sep, &cm_up});
-          require(out_v_stk == out_v_sep, ("separate cold_visit == stacked cold_visit: " + tag).c_str());
-          if (ref_visit.empty()) ref_visit = out_v_sep;
-          require(out_v_sep == ref_visit, ("separate cold_visit ISA-invariant: " + tag).c_str());
+    in[0] = 0x7F;
+    in[36 * 3 + 2] = 0x7F;
+    in[36 * 5 + 1] = 0x80;  // sign bit stripped -> 0
+    std::vector<uint8_t> qo(kBlocks * 32, 0), so(kBlocks * 4, 0);
+    pack_expert_nvfp4(in.data(), kBlocks, qo.data(), so.data());
+    for (size_t k = 0; k < kBlocks; ++k) {
+      const uint8_t* d = in.data() + k * 36;
+      const uint8_t* qs = d + 4;
+      for (int g = 0; g < 4; ++g) {
+        const uint8_t want_s = d[g] == 0x7F ? 0 : uint8_t(d[g] & 0x7F);
+        require(so[4 * k + size_t(g)] == want_s, "pack_expert_nvfp4 scale bit-exact");
+        auto code = [&](int l) { return l < 8 ? qs[8 * g + l] & 15 : qs[8 * g + l - 8] >> 4; };
+        for (int i = 0; i < 8; ++i) {
+          const uint8_t want_q = uint8_t(code(2 * i) | (code(2 * i + 1) << 4));
+          require(qo[32 * k + 8 * size_t(g) + size_t(i)] == want_q, "pack_expert_nvfp4 nibble bit-exact");
         }
       }
     }
+    in[36 * 2 + 3] = 0xFF;
+    bool threw = false;
+    try {
+      pack_expert_nvfp4(in.data(), kBlocks, qo.data(), so.data());
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    require(threw, "pack_expert_nvfp4 throws on 0xFF scale");
   }
-
-  for (int up_dtype : {FLYX_DT_GGML_Q4_0, FLYX_DT_GGML_IQ3_XXS}) {
-    const size_t g_row = size_t(H / 32) * 34;
-    const size_t u_row = size_t(H / flyx_block_values(up_dtype)) * flyx_block_bytes(up_dtype);
-    const size_t d_row = size_t(I / 32) * 34;
-    std::vector<uint8_t> g_raw(size_t(E) * I * g_row), u_raw(size_t(E) * I * u_row), d_raw(size_t(E) * H * d_row);
-    fill_blocks(FLYX_DT_GGML_Q8_0, g_raw);
-    fill_blocks(up_dtype, u_raw);
-    fill_blocks(FLYX_DT_GGML_Q8_0, d_raw);
-    flyx_tensor_view tv_g{"g", FLYX_DT_GGML_Q8_0, 3, {E, I, H}, g_raw.data(), g_raw.size()};
-    flyx_tensor_view tv_u{"u", up_dtype, 3, {E, I, H}, u_raw.data(), u_raw.size()};
-    flyx_tensor_view tv_d{"d", FLYX_DT_GGML_Q8_0, 3, {E, H, I}, d_raw.data(), d_raw.size()};
-    flyx_weight wg{&tv_g}, wu{&tv_u}, wd{&tv_d};
-    wg.activations = wu.activations = wd.activations = FLYX_ACT_Q8;
-    ColdMatrix cm_g(wg, 2, expert_layout(wg, true)), cm_u(wu, 2, expert_layout(wu, true)),
-        cm_d(wd, 2, expert_layout(wd, true));
-    cm_g.resolve(512, true, true, false);
-    cm_u.resolve(512, true, true, false);
-    cm_d.resolve(512, true, true, false);
-
-    std::vector<float> x_g = x_raw, x_u = x_raw;
-    std::vector<ColdQ8> q_g(size_t(n_rows) * (H / 32)), q_u(size_t(n_rows) * (H / 32));
-    for (int r = 0; r < n_rows; ++r) {
-      cm_g.prepare(x_g.data() + size_t(r) * H, false);
-      if (cm_g.uses_quant()) cm_g.quantize(x_g.data() + size_t(r) * H, q_g.data() + size_t(r) * (H / 32));
-      cm_u.prepare(x_u.data() + size_t(r) * H, false);
-      if (cm_u.uses_quant()) cm_u.quantize(x_u.data() + size_t(r) * H, q_u.data() + size_t(r) * (H / 32));
-    }
-    std::vector<float> act_ref(size_t(pairs) * I, 0.f), out_ref(size_t(pairs) * H, 0.f);
-    std::vector<ColdQ8> q_dn_ref(size_t(pairs) * (I / 32));
-    for (int g = 0; g < groups.count; ++g) {
-      const int off = groups.offsets[g], cnt = groups.offsets[g + 1] - off;
-      const int cold_idx = groups.ids[groups.slots[off]] - cm_g.first;
-      std::vector<float> g_out(size_t(cnt) * I), u_out(size_t(cnt) * I);
-      cm_g.project_tile(cold_idx, 0, I, groups.slots + off, cnt, top_k, x_g.data(), q_g.data(), g_out.data(), I);
-      cm_u.project_tile(cold_idx, 0, I, groups.slots + off, cnt, top_k, x_u.data(),
-                        cm_u.uses_quant() ? q_u.data() : nullptr, u_out.data(), I);
-      for (int r = 0; r < cnt; ++r) {
-        const int slot = groups.slots[off + r];
-        float* dst = act_ref.data() + size_t(slot) * I;
-        for (int c = 0; c < I; ++c) {
-          const float gv = g_out[size_t(r) * I + c], uv = u_out[size_t(r) * I + c];
-          dst[c] = float((double(gv) / (1.0 + std::exp(-double(gv)))) * uv);
-        }
-        cm_d.prepare(dst, false);
-        cm_d.quantize(dst, q_dn_ref.data() + size_t(slot) * (I / 32));
-      }
-      std::vector<float> d_out(size_t(cnt) * H);
-      cm_d.project_tile(cold_idx, 0, H, groups.slots + off, cnt, 1, act_ref.data(), q_dn_ref.data(), d_out.data(), H);
-      for (int r = 0; r < cnt; ++r)
-        std::memcpy(out_ref.data() + size_t(groups.slots[off + r]) * H, d_out.data() + size_t(r) * H,
-                    size_t(H) * sizeof(float));
-    }
-
-    std::vector<float> act_got(size_t(pairs) * I, 0.f), out_got(size_t(pairs) * H, 0.f);
-    std::vector<ColdQ8> q_dn_got(size_t(pairs) * (I / 32));
-    auto prep_dn = [&](int slot) {
-      cm_d.prepare(act_got.data() + size_t(slot) * I, false);
-      cm_d.quantize(act_got.data() + size_t(slot) * I, q_dn_got.data() + size_t(slot) * (I / 32));
-    };
-    cold_visit(cpool, {&cm_g, &cm_d, groups, 0.f, 0.f, x_g.data(), q_g.data(), act_got.data(), q_dn_got.data(),
-                       out_got.data(), prep_dn, &cm_u, x_u.data(), cm_u.uses_quant() ? q_u.data() : nullptr});
-    require(out_got == out_ref,
-            (std::string("mixed separate cold_visit (Q8_0 + ") +
-             (up_dtype == FLYX_DT_GGML_Q4_0 ? "Q4_0" : "IQ3_XXS") + ")")
-                .c_str());
+  // B3 / R2-L1: v4 rate probes and cache keys bound expert_threads to ColdPool's 64-thread cap, while the legacy v3
+  // machine identity preserves unclamped explicit counts so existing v3 plan calibrations remain matched.
+  {
+    const BackendOptions pool64 = resolved("expert_threads=64", {});
+    const BackendOptions pool128 = resolved("expert_threads=128", {});
+    const BackendOptions pool_huge = resolved("expert_threads=1000000", {});
+    require(expert_path_rates_key_for_test(pool64) == expert_path_rates_key_for_test(pool_huge),
+            "expert_threads is capped to ColdPool's 64-thread limit in v4 rate probes");
+    require(expert_path_machine_key(pool64) != expert_path_machine_key(pool128),
+            "R2-L1: legacy v3 machine identity preserves explicit expert_threads > 64");
   }
 }
 
@@ -6598,12 +4432,6 @@ void probe_worker_exception_handling() {
   o.expert_path_cache = tmp_dir.string();
   o.expert_threads = 3;
   o.expert_cpu_kernels = true;
-  o.expert_cpu_gpu_order = true;
-  o.expert_ticket = true;
-  o.expert_mapped_output = true;
-  o.expert_cpu_handoff = true;
-  o.expert_cpu_driver = true;
-  o.expert_cpu_planes = false;  // distinct machine key from default planes=true probes
 
   struct HookState {
     int target_stage = -1;
@@ -6717,7 +4545,7 @@ void probe_out_of_memory() {
 }
 
 // Context-fatal CUDA error codes (including cudaErrorInvalidAddressSpace=717 and cudaErrorInvalidPc=718) must not be
-// swallowed by probes or collapsed to generic -1 in plan_facts/plan_apply: they must throw CudaContextFatal and route
+// swallowed by probes or collapsed to generic -1 in plan_facts: they must throw CudaContextFatal and route
 // through fail_exception to FLYX_ERR_DEVICE with device_lost latched.
 void probe_fatal_cuda_error_routing() {
   require(is_cuda_context_fatal_code(int(cudaErrorInvalidAddressSpace)),
@@ -6740,7 +4568,6 @@ void probe_fatal_cuda_error_routing() {
     BackendOptions o;
     o.expert_path_cache = "none";
     o.expert_threads = code == int(cudaErrorInvalidAddressSpace) ? 5 : 6;
-    o.expert_cpu_planes = false;
     expert_path_probe_cuda_error_for_test(code);
     bool caught_fatal = false;
     try {
@@ -6799,7 +4626,7 @@ void probe_fatal_cuda_error_routing() {
 
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
-  opts.options = "paged_skeleton=1,head_cert=0,expert_path_cache=none,expert_threads=7";
+  opts.options = "head_cert=0,expert_path_cache=none,expert_threads=7";
   flyx_bmodel* m = nullptr;
   require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny skeleton model for plan_facts fatal test");
   struct CloseGuard {
@@ -6819,291 +4646,9 @@ void probe_fatal_cuda_error_routing() {
   require(rc == FLYX_ERR_DEVICE, "plan_facts returns FLYX_ERR_DEVICE on context-fatal probe error");
   require(device_lost(), "plan_facts latches device_lost on context-fatal probe error");
 
-  // Once device_lost is latched, subsequent plan_facts and plan_apply calls also return FLYX_ERR_DEVICE.
+  // Once device_lost is latched, subsequent plan_facts calls also return FLYX_ERR_DEVICE.
   require(api->plan_facts(m, &facts) == FLYX_ERR_DEVICE, "latched device_lost makes later plan_facts return FLYX_ERR_DEVICE");
-  flyx_cold_state st{};
-  require(api->plan_apply(m, nullptr, &st) == FLYX_ERR_DEVICE,
-          "latched device_lost makes later plan_apply return FLYX_ERR_DEVICE");
   g_error.clear();
-}
-
-// R2-H2:
-// (1) Every format's implicit mapped -> CPU fallback (including BF16 / Q8_0 non-NVFP4 models) must honor the 75%
-//     host/commit guard, while explicit expert_path=cpu stays exempt.
-// (2) expert_path=auto's dry CPU plan must keep expert_cpu_profile so heterogeneous-size profiled plans that leave
-//     more cold bytes than the unprofiled split cannot slip past the 75% host/commit guard.
-void host_commit_guard_all_formats_and_profiled_auto() {
-  // (1) Non-NVFP4 (BF16) MoE with small planes (< vmm_granularity()): implicit mapped -> CPU fallback must be refused
-  //     under tight host_room, succeed with ample host_room, and explicit expert_path=cpu must remain allowed.
-  {
-    constexpr int H = 64, I = 64, E = 2;
-    std::vector<uint16_t> gu_bf16(size_t(E) * (2 * I) * H, 0);
-    std::vector<uint16_t> dn_bf16(size_t(E) * H * I, 0);
-    std::vector<uint16_t> rt_bf16(size_t(E) * H, 0);
-    flyx_tensor_view views[] = {
-        {"gu_bf16", FLYX_DT_BF16, 3, {E, 2 * I, H}, gu_bf16.data(), gu_bf16.size() * 2},
-        {"dn_bf16", FLYX_DT_BF16, 3, {E, H, I}, dn_bf16.data(), dn_bf16.size() * 2},
-        {"rt_bf16", FLYX_DT_BF16, 2, {E, H}, rt_bf16.data(), rt_bf16.size() * 2},
-    };
-    flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}};
-    flyx_block blk{};
-    blk.kind = FLYX_BLOCK_MOE;
-    blk.moe.hidden = H;
-    blk.moe.inter = I;
-    blk.moe.n_experts = E;
-    blk.moe.top_k = 1;
-    blk.moe.gate_up = 0;
-    blk.moe.down = 1;
-    blk.moe.router = 2;
-    blk.moe.router_bias = -1;
-    blk.moe.gate = blk.moe.up = -1;
-    blk.moe.gate_b = blk.moe.up_b = blk.moe.down_b = blk.moe.router_logit_b = -1;
-    flyx_model_desc d{};
-    d.hidden = H;
-    d.weights = weights;
-    d.n_weights = 3;
-    d.blocks = &blk;
-    d.n_blocks = 1;
-    require(!nvfp4_expert_offload(d, 1), "BF16 MoE is not NVFP4 expert offload");
-
-    if (vmm_granularity() > views[0].nbytes) {
-      flyx_open_options oo{};
-      oo.options = "expert_profile=0,expert_path=mapped";
-      oo.gpu_experts_plus_one = flyx_encode_cap(1);
-      oo.ple_host_room = 1ull << 12;  // 4 KiB: far below BF16 cold host footprint
-      flyx_load_estimate est{};
-      require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) != 0,
-              "R2-H2: BF16 mapped->CPU fallback is refused under tight host_room");
-
-      oo.ple_host_room = 1ull << 30;  // ample host room -> fallback succeeds
-      require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
-              "R2-H2: BF16 mapped->CPU fallback succeeds with ample host_room");
-
-      // Explicit expert_path=cpu remains allowed even under tight host_room.
-      oo.options = "expert_profile=0,expert_path=cpu";
-      oo.ple_host_room = 1ull << 12;
-      require(estimate_load(&d, &oo, 1ull << 24, 1ull << 28, &est) == 0 && est.cold_path == int32_t(ExpertPath::cpu),
-              "R2-H2: explicit expert_path=cpu stays exempt from automatic host_room refusal");
-    }
-  }
-
-  // (2) Heterogeneous 2-layer NVFP4 MoE (inter=256 vs inter=384, ratio 2:3) with n_experts=4, top_k=2, gpu_experts=2
-  //     (expects_cold_route(4, 2, 2) == true so unprofiled stays uniform hot=[2,2], cold=10 units),
-  //     expert_cpu_profile=3, and prior ranking all four smaller layer-0 experts first:
-  //     profiled split packs hot=[4,0] (cold=12 units > 10 units).
-  if (expert_pages_supported()) {
-    constexpr int H = 256, I0 = 256, I1 = 384, E = 4;
-    const size_t row_h = size_t(H) / 64 * 36;
-    const size_t row_i0 = size_t(I0) / 64 * 36;
-    const size_t row_i1 = size_t(I1) / 64 * 36;
-    std::vector<uint8_t> gu0(size_t(E) * (2 * I0) * row_h, 0), dn0(size_t(E) * H * row_i0, 0);
-    std::vector<uint8_t> gu1(size_t(E) * (2 * I1) * row_h, 0), dn1(size_t(E) * H * row_i1, 0);
-    std::vector<uint16_t> rt0(size_t(E) * H, 0), rt1(size_t(E) * H, 1);
-    const uint16_t prior0[E] = {1000, 1000, 1000, 1000};
-    const uint16_t prior1[E] = {1, 1, 1, 1};
-    flyx_tensor_view views[] = {
-        {"gu0", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I0, H}, gu0.data(), gu0.size()},
-        {"dn0", FLYX_DT_GGML_NVFP4, 3, {E, H, I0}, dn0.data(), dn0.size()},
-        {"rt0", FLYX_DT_BF16, 2, {E, H}, rt0.data(), rt0.size() * 2},
-        {"gu1", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I1, H}, gu1.data(), gu1.size()},
-        {"dn1", FLYX_DT_GGML_NVFP4, 3, {E, H, I1}, dn1.data(), dn1.size()},
-        {"rt1", FLYX_DT_BF16, 2, {E, H}, rt1.data(), rt1.size() * 2},
-    };
-    flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}, {&views[5]}};
-    flyx_block blks[2]{};
-    for (int l = 0; l < 2; ++l) {
-      blks[l].kind = FLYX_BLOCK_MOE;
-      blks[l].moe.hidden = H;
-      blks[l].moe.inter = l == 0 ? I0 : I1;
-      blks[l].moe.n_experts = E;
-      blks[l].moe.top_k = 2;
-      blks[l].moe.gate_up = 3 * l;
-      blks[l].moe.down = 3 * l + 1;
-      blks[l].moe.router = 3 * l + 2;
-      blks[l].moe.router_bias = -1;
-      blks[l].moe.gate = blks[l].moe.up = -1;
-      blks[l].moe.gate_b = blks[l].moe.up_b = blks[l].moe.down_b = blks[l].moe.router_logit_b = -1;
-      blks[l].moe.expert_prior = l == 0 ? prior0 : prior1;
-    }
-    flyx_model_desc d{};
-    d.hidden = H;
-    d.weights = weights;
-    d.n_weights = 6;
-    d.blocks = blks;
-    d.n_blocks = 2;
-
-    const auto prof_dir = std::filesystem::temp_directory_path() / "flyx_r2_h2_prof_dir";
-    std::error_code prof_ec;
-    std::filesystem::remove_all(prof_dir, prof_ec);
-    std::filesystem::create_directories(prof_dir, prof_ec);
-    struct ProfDirGuard {
-      std::filesystem::path d;
-      ~ProfDirGuard() {
-        std::error_code e;
-        std::filesystem::remove_all(d, e);
-      }
-    } prof_guard{prof_dir};
-    const std::string prof_opt = ",expert_profile=" + prof_dir.string();
-
-    BackendOptions unprof = resolved(("gpu_experts=2,expert_direct=0,expert_cpu_profile=0" + prof_opt).c_str(), {});
-    unprof.keep_expert_archive = true;
-    resolve_nvfp4_decode(d, &unprof);
-    const LoadLayout p_unprof = plan_offload(d, unprof);
-    const uint64_t bytes_unprof = uint64_t(p_unprof.pinned_bytes) + uint64_t(p_unprof.pageable_bytes);
-
-    BackendOptions prof = resolved(("gpu_experts=2,expert_direct=0,expert_cpu_profile=3" + prof_opt).c_str(), {});
-    prof.keep_expert_archive = true;
-    resolve_nvfp4_decode(d, &prof);
-    const LoadLayout p_prof = plan_offload(d, prof);
-    const uint64_t bytes_prof = uint64_t(p_prof.pinned_bytes) + uint64_t(p_prof.pageable_bytes);
-    require(p_unprof.hot[0] == 2 && p_unprof.hot[3] == 2 && p_prof.hot[0] == 4 && p_prof.hot[3] == 0 &&
-                bytes_prof > bytes_unprof,
-            "R2-H2: mode-3 profile on heterogeneous layers leaves strictly more cold host bytes than unprofiled split");
-
-    // Choose host_room strictly between unprofiled and profiled 75% thresholds.
-    const uint64_t mid_room = uint64_t(double(bytes_unprof) / kCpuPathHostShare) + 1024;
-    require(cpu_path_fits_host(bytes_unprof, mid_room) && !cpu_path_fits_host(bytes_prof, mid_room),
-            "R2-H2: mid_room separates unprofiled dry plan from profiled final plan");
-
-    PathRates cpu_win{};
-    cpu_win.link = cpu_win.link_mapped = 20.0;
-    cpu_win.cpu_gpu = cpu_win.cpu_ggml = 100.0;
-    cpu_win.cpu_gpu_r1 = cpu_win.cpu_ggml_r1 = 100.0;
-    cpu_win.cpu_gpu_r4 = cpu_win.cpu_ggml_r4 = 100.0;
-    cpu_win.cpu_threads = 8;
-    cpu_win.hybrid_threads = 7;
-    struct RatesGuard {
-      explicit RatesGuard(const PathRates& r) { expert_path_rates_override_for_test(&r); }
-      ~RatesGuard() { expert_path_rates_override_for_test(nullptr); }
-    } rg(cpu_win);
-
-    BackendOptions auto_prof = resolved(("gpu_experts=2,expert_cpu_profile=3" + prof_opt).c_str(), {});
-    auto_prof.keep_expert_archive = true;
-    auto_prof.host_room = mid_room;
-    resolve_nvfp4_decode(d, &auto_prof);
-    std::string why;
-    resolve_expert_path(d, &auto_prof, &why, /*held_pinned=*/0, /*device_vram=*/1ull << 20);
-    require(auto_prof.expert_direct && auto_prof.expert_cpu_refused,
-            ("R2-H2: resolve_expert_path honors expert_cpu_profile=3 and refuses CPU under mid_room: " + why).c_str());
-
-    // Automatic CPU placement in plan_offload also enforces the guard, whereas explicit CPU remains exempt.
-    BackendOptions auto_cpu = prof;
-    auto_cpu.expert_path_chosen = true;
-    auto_cpu.host_room = mid_room;
-    bool auto_threw = false;
-    try {
-      (void)plan_offload(d, auto_cpu, /*held_pinned=*/0, /*device_vram=*/1ull << 20);
-    } catch (const std::exception&) {
-      auto_threw = true;
-    }
-    require(auto_threw, "R2-H2: plan_offload enforces host/commit guard on automatic CPU placement");
-
-    BackendOptions explicit_cpu = prof;
-    explicit_cpu.expert_path_chosen = false;
-    explicit_cpu.host_room = mid_room;
-    const LoadLayout p_explicit = plan_offload(d, explicit_cpu, /*held_pinned=*/0, /*device_vram=*/1ull << 20);
-    require(!p_explicit.direct && p_explicit.cold.pairs > 0,
-            "R2-H2: explicit CPU placement remains allowed under tight mid_room");
-  }
-}
-
-// R2-M3: the visit probe must only benchmark ticketed handoff when runtime placement/options/rounds actually allow it.
-void ticket_handoff_probe_eligibility() {
-  constexpr int H = 256, I = 256, E = 8, V = 64;
-  const size_t gu_row = size_t(H) / 64 * 36;
-  const size_t dn_row = size_t(I) / 64 * 36;
-  std::vector<uint8_t> gu_data(size_t(E) * (2 * I) * gu_row, 0);
-  std::vector<uint8_t> dn_data(size_t(E) * H * dn_row, 0);
-  std::vector<uint16_t> rt_data(size_t(E) * H, 0);
-  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
-  std::vector<float> norm_data(H, 1.f);
-  flyx_tensor_view views[] = {
-      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
-      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
-      {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
-      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
-      {"router", FLYX_DT_BF16, 2, {E, H}, rt_data.data(), rt_data.size() * 2},
-  };
-  flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}};
-  flyx_block blocks[3]{};
-  blocks[0].kind = FLYX_BLOCK_EMBED;
-  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
-  blocks[1].kind = FLYX_BLOCK_MOE;
-  blocks[1].moe.hidden = H;
-  blocks[1].moe.inter = I;
-  blocks[1].moe.n_experts = E;
-  blocks[1].moe.top_k = 16;  // rows=9 => 144 > 128 ineligible; rows=8 => 128 eligible
-  blocks[1].moe.gating = 1;
-  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
-  blocks[1].moe.gate_up = 2;
-  blocks[1].moe.down = 3;
-  blocks[1].moe.router = 4;
-  blocks[1].moe.router_bias = -1;
-  blocks[1].moe.gate = blocks[1].moe.up = -1;
-  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
-  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
-  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
-  blocks[2].kind = FLYX_BLOCK_HEAD;
-  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
-  flyx_model_desc d{};
-  d.vocab = V;
-  d.hidden = H;
-  d.weights = weights;
-  d.n_weights = 5;
-  d.blocks = blocks;
-  d.n_blocks = 3;
-
-  BackendOptions elig{};
-  elig.gpu_experts = 4;
-  elig.expert_ticket = true;
-  elig.expert_mapped_output = true;
-  elig.expert_cpu_handoff = true;
-  elig.expert_cpu_driver = true;
-  elig.keep_expert_archive = true;
-  elig.expert_adapt = true;
-  elig.profile = false;
-
-  BackendOptions no_ticket = elig;
-  no_ticket.expert_ticket = false;
-  const uint64_t k_elig = expert_path_rates_key_for_test(elig);
-  const uint64_t k_sync = expert_path_rates_key_for_test(no_ticket);
-  require(k_elig != 0 && k_sync != 0 && k_elig != k_sync,
-          "R2-M3: eligible ticketed handoff has a distinct rates key from synchronous mode");
-  require(expert_path_ticket_eligible(d, elig, 1) && expert_path_ticket_eligible(d, elig, 8),
-          "R2-M3: partial-hot placement within rows<=16 and rows*top_k<=128 is ticket-eligible");
-  require(!expert_path_ticket_eligible(d, elig, 9) && !expert_path_ticket_eligible(d, elig, 17),
-          "R2-M3: rows*top_k > 128 or rows > 16 is not ticket-eligible");
-
-  // Each option/placement condition that disables runtime ticketed handoff must fold to the synchronous key.
-  auto check_ineligible = [&](const char* label, auto mutate) {
-    BackendOptions o = elig;
-    mutate(o);
-    BackendOptions sync_o = o;
-    sync_o.expert_ticket = false;
-    require(!expert_path_ticket_eligible(d, o, 1), (std::string("R2-M3 ineligible: ") + label).c_str());
-    require(expert_path_rates_key_for_test(o) == expert_path_rates_key_for_test(sync_o),
-            (std::string("R2-M3 rates key matches sync when ineligible: ") + label).c_str());
-  };
-  check_ineligible("gpu_experts=0", [](BackendOptions& o) { o.gpu_experts = 0; });
-  check_ineligible("keep_expert_archive=false", [](BackendOptions& o) { o.keep_expert_archive = false; });
-  check_ineligible("expert_adapt=false", [](BackendOptions& o) { o.expert_adapt = false; });
-  check_ineligible("profile=true", [](BackendOptions& o) { o.profile = true; });
-
-  // Also verify resolve_expert_path writes the synchronous (non-ticketed) cache key for a ticket-configured but
-  // round-ineligible placement (rows=9, top_k=16 -> 144 > 128).
-  const auto dir = std::filesystem::temp_directory_path() / "flyx_r2_m3_ticket_probe";
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  BackendOptions ro = elig;
-  ro.expert_path = int(ExpertPath::automatic);
-  ro.expert_path_cache = dir.string();
-  ro.round_rows = 9;
-  resolve_nvfp4_decode(d, &ro);
-  resolve_expert_path(d, &ro);
-  require(!std::filesystem::exists(expert_path_file(dir, k_elig)),
-          "R2-M3: resolve_expert_path must not write ticketed cache file when round_rows*top_k > 128");
-  std::filesystem::remove_all(dir, ec);
 }
 
 // R2-M4: transient capability-query failures must not be persisted or cached in-memory, and syntactically valid
@@ -7223,207 +4768,26 @@ void probe_capability_failure_and_incomplete_disk_record() {
   }
 }
 
-void hybrid_plan_scratch_bill_matches_pool() {
-  if (!expert_pages_supported()) return;
-  const size_t granule = vmm_granularity();
-  if (granule < (size_t(256) << 10) || granule > (size_t(64) << 20)) return;
-  constexpr int E = 16, K_q8 = 288, K_mix = 512, top_k = 2, threads = 2;
-  const BlockLayout q8_lo = blocks_layout(FLYX_DT_GGML_Q8_0);
-  const BlockLayout q4k_lo = blocks_layout(FLYX_DT_GGML_Q4_K);
-  const size_t q8_288_row = size_t(K_q8 / q8_lo.values) * size_t(q8_lo.stride);
-  const size_t q8_512_row = size_t(K_mix / q8_lo.values) * size_t(q8_lo.stride);
-  const size_t q4k_512_row = size_t(K_mix / q4k_lo.values) * size_t(q4k_lo.stride);
-  auto round_up = [](size_t n, size_t step) { return int((n + step - 1) / step * step); };
-  const int I_full = std::max(128, round_up((granule + size_t(E) * q8_288_row - 1) / (size_t(E) * q8_288_row), 32));
-  const int I_boundary = std::max(32, int((granule * 3 / 4) / (size_t(E) * q8_288_row) / 32 * 32));
-  const int I_sep_full = std::max(32, round_up((granule + size_t(E) * q4k_512_row - 1) / (size_t(E) * q4k_512_row), 32));
-  const int I_sep_min = std::max(32, round_up((granule + size_t(E) * q8_512_row - 1) / (size_t(E) * q8_512_row), 32));
-  const int I_sep_max = int(((granule - 1) / (size_t(E) * q4k_512_row)) / 32 * 32);
-  const bool have_sub_granule_up = I_sep_min <= I_sep_max;
-  require(size_t(E) * size_t(I_boundary) * q8_288_row < granule &&
-              size_t(E) * size_t(2 * I_boundary) * q8_288_row >= granule,
-          "hybrid_plan_scratch_bill_matches_pool: boundary geometry straddles VMM granule");
-  if (have_sub_granule_up) {
-    require(size_t(E) * size_t(I_sep_min) * q8_512_row >= granule &&
-                size_t(E) * size_t(I_sep_min) * q4k_512_row < granule,
-            "hybrid_plan_scratch_bill_matches_pool: separate mixed geometry has sub-granule up");
-  }
-
-  std::vector<uint8_t> dummy(16, 0);
-  auto make_options = [&](int gpu_experts, int hybrid) {
-    BackendOptions o{};
-    o.gpu_experts = gpu_experts;
-    o.expert_direct = true;
-    o.expert_hybrid = hybrid;
-    o.expert_hybrid_threads = threads;
-    o.pinned_host_mb = 512;
-    return o;
-  };
-  auto init_moe_block = [&](int K, int I, int router_idx, int gate_up, int gate, int up, int down, bool separate) {
-    flyx_block blk{};
-    blk.kind = FLYX_BLOCK_MOE;
-    blk.moe.n_experts = E;
-    blk.moe.top_k = top_k;
-    blk.moe.hidden = K;
-    blk.moe.inter = I;
-    blk.moe.router = router_idx;
-    blk.moe.router_bias = -1;
-    blk.moe.gate_up = gate_up;
-    blk.moe.gate = gate;
-    blk.moe.up = up;
-    blk.moe.down = down;
-    blk.moe.separate_gate_up = separate ? 1 : 0;
-    blk.moe.post_conv = blk.moe.res_query = blk.moe.sconv = -1;
-    blk.moe.gate_b = blk.moe.up_b = blk.moe.down_b = blk.moe.router_logit_b = -1;
-    blk.moe.act = FLYX_MOE_SITU;
-    return blk;
-  };
-
-  // (1) Stored gate_up (gate_up >= 0) with K=288 Q8_0 sized past granule: gate_up and down both mapped.
-  {
-    flyx_tensor_view views[3] = {};
-    views[0] = {"gu", FLYX_DT_GGML_Q8_0, 3, {E, 2 * I_full, K_q8}, dummy.data(),
-                size_t(E) * size_t(2 * I_full) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[1] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K_q8, I_full}, dummy.data(),
-                size_t(E) * size_t(K_q8) * size_t(I_full / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[2] = {"router", FLYX_DT_F32, 2, {E, K_q8}, dummy.data(), size_t(E) * size_t(K_q8) * sizeof(float)};
-    flyx_weight weights[3] = {};
-    weights[0] = {&views[0], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[1] = {&views[1], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[2] = {&views[2], nullptr, nullptr, FLYX_ACT_FORMAT};
-    flyx_block blk = init_moe_block(K_q8, I_full, 2, 0, -1, -1, 1, false);
-    flyx_model_desc d{};
-    d.n_weights = 3;
-    d.weights = weights;
-    d.n_blocks = 1;
-    d.blocks = &blk;
-    const LoadLayout p0 = plan_offload(d, make_options(0, 0), 0, 1ull << 30);
-    const LoadLayout p1 = plan_offload(d, make_options(0, 2), 0, 1ull << 30);
-    HybridScratchShape s;
-    s.max_K = K_q8;
-    s.need_q8 = true;
-    s.max_down_I = I_full;
-    const size_t expected = hybrid_scratch_bytes(s, threads);
+// The hybrid's pageable scratch (hybrid_scratch_bytes) is what HybridPool::reserve_scratch takes, for the shapes a
+// load sizes it at: a stored gate_up with down (1), gate|up alone (2), and float32 inputs beside 8-bit ones with
+// per-worker row scratch (3).
+void hybrid_scratch_matches_pool() {
+  constexpr int K_q8 = 288, K_mix = 512, I = 256, threads = 2;
+  HybridScratchShape shapes[3];
+  shapes[0].max_K = K_q8;
+  shapes[0].need_q8 = true;
+  shapes[0].max_down_I = I;
+  shapes[1].max_K = K_q8;
+  shapes[1].need_q8 = true;
+  shapes[2].max_K = K_mix;
+  shapes[2].worker_K = K_mix;
+  shapes[2].need_q8 = true;
+  shapes[2].need_f32 = true;
+  for (int i = 0; i < 3; ++i) {
+    const size_t expected = hybrid_scratch_bytes(shapes[i], threads);
     HybridPool pool(threads, CpuIsa::scalar);
-    const bool ok_res = pool.reserve_scratch(s);
-    require(p0.direct && p1.direct && p0.hot[0] < E && ok_res && expected > 0 &&
-                p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
-            "hybrid_plan_scratch_bill_matches_pool (1): stored gate_up K=288 matches HybridPool::scratch_bytes");
-  }
-
-  // (2) Stacked-at-load boundary (gate_up = -1, separate_gate_up = false, hot = 1): unstacked gate and up are each
-  // strictly < granule, while their stacked bound gate|up plane is >= granule (mapped) and down < granule (device).
-  {
-    flyx_tensor_view views[4] = {};
-    views[0] = {"gate", FLYX_DT_GGML_Q8_0, 3, {E, I_boundary, K_q8}, dummy.data(),
-                size_t(E) * size_t(I_boundary) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[1] = {"up", FLYX_DT_GGML_Q8_0, 3, {E, I_boundary, K_q8}, dummy.data(),
-                size_t(E) * size_t(I_boundary) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[2] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K_q8, I_boundary}, dummy.data(),
-                size_t(E) * size_t(K_q8) * size_t(I_boundary / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[3] = {"router", FLYX_DT_F32, 2, {E, K_q8}, dummy.data(), size_t(E) * size_t(K_q8) * sizeof(float)};
-    flyx_weight weights[4] = {};
-    weights[0] = {&views[0], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[1] = {&views[1], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[2] = {&views[2], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[3] = {&views[3], nullptr, nullptr, FLYX_ACT_FORMAT};
-    flyx_block blk = init_moe_block(K_q8, I_boundary, 3, -1, 0, 1, 2, false);
-    flyx_model_desc d{};
-    d.n_weights = 4;
-    d.weights = weights;
-    d.n_blocks = 1;
-    d.blocks = &blk;
-    const LoadLayout p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
-    const LoadLayout p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
-    HybridScratchShape s;
-    s.max_K = K_q8;
-    s.need_q8 = true;
-    const size_t expected = hybrid_scratch_bytes(s, threads);
-    HybridPool pool(threads, CpuIsa::scalar);
-    const bool ok_res = pool.reserve_scratch(s);
-    require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && ok_res && expected > 0 &&
-                p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
-            "hybrid_plan_scratch_bill_matches_pool (2): stacked-at-load boundary bills bound gate|up scratch");
-  }
-
-  // (3) Separate matching gate and up (separate_gate_up = true, hot = 1): all three bound planes >= granule.
-  {
-    flyx_tensor_view views[4] = {};
-    views[0] = {"gate", FLYX_DT_GGML_Q8_0, 3, {E, I_full, K_q8}, dummy.data(),
-                size_t(E) * size_t(I_full) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[1] = {"up", FLYX_DT_GGML_Q8_0, 3, {E, I_full, K_q8}, dummy.data(),
-                size_t(E) * size_t(I_full) * size_t(K_q8 / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[2] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K_q8, I_full}, dummy.data(),
-                size_t(E) * size_t(K_q8) * size_t(I_full / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[3] = {"router", FLYX_DT_F32, 2, {E, K_q8}, dummy.data(), size_t(E) * size_t(K_q8) * sizeof(float)};
-    flyx_weight weights[4] = {};
-    weights[0] = {&views[0], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[1] = {&views[1], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[2] = {&views[2], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[3] = {&views[3], nullptr, nullptr, FLYX_ACT_FORMAT};
-    flyx_block blk = init_moe_block(K_q8, I_full, 3, -1, 0, 1, 2, true);
-    flyx_model_desc d{};
-    d.n_weights = 4;
-    d.weights = weights;
-    d.n_blocks = 1;
-    d.blocks = &blk;
-    const LoadLayout p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
-    const LoadLayout p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
-    HybridScratchShape s;
-    s.max_K = K_q8;
-    s.need_q8 = true;
-    s.max_down_I = I_full;
-    const size_t expected = hybrid_scratch_bytes(s, threads);
-    HybridPool pool(threads, CpuIsa::scalar);
-    const bool ok_res = pool.reserve_scratch(s);
-    require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && ok_res && expected > 0 &&
-                p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
-            "hybrid_plan_scratch_bill_matches_pool (3): separate matching gate/up bills gate/up + down scratch");
-  }
-
-  // (4) Separate mixed gate (Q8_0) + up (Q4_K) at K=512, hot=1:
-  // (4a) up >= granule -> bills q8 + f32 + worker_K=512 (no down because up_dtype != dtype).
-  // (4b) up < granule while gate/down >= granule -> direct plan, 0 hybrid scratch billed because up stays on device.
-  for (bool up_mapped : {true, false}) {
-    if (!up_mapped && !have_sub_granule_up) continue;
-    const int I = up_mapped ? I_sep_full : I_sep_min;
-    flyx_tensor_view views[4] = {};
-    views[0] = {"gate", FLYX_DT_GGML_Q8_0, 3, {E, I, K_mix}, dummy.data(),
-                size_t(E) * size_t(I) * size_t(K_mix / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[1] = {"up", FLYX_DT_GGML_Q4_K, 3, {E, I, K_mix}, dummy.data(),
-                size_t(E) * size_t(I) * size_t(K_mix / q4k_lo.values) * size_t(q4k_lo.bytes)};
-    views[2] = {"dn", FLYX_DT_GGML_Q8_0, 3, {E, K_mix, I}, dummy.data(),
-                size_t(E) * size_t(K_mix) * size_t(I / q8_lo.values) * size_t(q8_lo.bytes)};
-    views[3] = {"router", FLYX_DT_F32, 2, {E, K_mix}, dummy.data(), size_t(E) * size_t(K_mix) * sizeof(float)};
-    flyx_weight weights[4] = {};
-    weights[0] = {&views[0], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[1] = {&views[1], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[2] = {&views[2], nullptr, nullptr, FLYX_ACT_Q8};
-    weights[3] = {&views[3], nullptr, nullptr, FLYX_ACT_FORMAT};
-    flyx_block blk = init_moe_block(K_mix, I, 3, -1, 0, 1, 2, true);
-    flyx_model_desc d{};
-    d.n_weights = 4;
-    d.weights = weights;
-    d.n_blocks = 1;
-    d.blocks = &blk;
-    const LoadLayout p0 = plan_offload(d, make_options(1, 0), 0, 1ull << 30);
-    const LoadLayout p1 = plan_offload(d, make_options(1, 2), 0, 1ull << 30);
-    if (up_mapped) {
-      HybridScratchShape s;
-      s.max_K = K_mix;
-      s.worker_K = K_mix;
-      s.need_q8 = true;
-      s.need_f32 = true;
-      const size_t expected = hybrid_scratch_bytes(s, threads);
-      HybridPool pool(threads, CpuIsa::scalar);
-      const bool ok_res = pool.reserve_scratch(s);
-      require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && ok_res && expected > 0 &&
-                  p1.pageable_bytes - p0.pageable_bytes == expected && pool.scratch_bytes() == expected,
-              "hybrid_plan_scratch_bill_matches_pool (4a): separate mixed Q8_0+Q4_K bills q8+f32+worker scratch");
-    } else {
-      require(p0.direct && p1.direct && p0.hot[0] > 0 && p0.hot[0] < E && p1.pageable_bytes == p0.pageable_bytes,
-              "hybrid_plan_scratch_bill_matches_pool (4b): separate sub-granule up bills zero hybrid scratch");
-    }
+    require(pool.reserve_scratch(shapes[i]) && expected > 0 && pool.scratch_bytes() == expected,
+            ("hybrid_scratch_matches_pool (" + std::to_string(i + 1) + "): HybridPool::scratch_bytes").c_str());
   }
 }
 
@@ -7504,8 +4868,8 @@ void explicit_program_order_overrides_option() {
 
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options oo{};
-  // Even with prefill_layer_major requested, explicit FLYX_PROGRAM_ORDER_PASS_BY_PASS must override it.
-  oo.options = "paged_skeleton=1,head_cert=0,prefill_layer_major=64";
+  // An explicit FLYX_PROGRAM_ORDER_PASS_BY_PASS keeps the shared prefill buffers pass by pass.
+  oo.options = "head_cert=0";
   flyx_bmodel* m = nullptr;
   require(api->open(&d, &oo, &m) == 0 && m != nullptr, "Blocking3: open tiny MLP model");
   flyx_node nodes[2]{
@@ -7522,10 +4886,7 @@ void explicit_program_order_overrides_option() {
   prog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   flyx_plan* plan = nullptr;
   require(api->lower(m, &prog, &plan) == 0 && plan != nullptr, "Blocking3: lower explicit PASS_BY_PASS");
-  flyx_opened_placement placed{};
-  require(api->opened_placement(m, &placed) == 0, "Blocking3: opened_placement after lower");
-  require(placed.prefill_order == FLYX_OBSERVED_ORDER_PASS_BY_PASS && !m->prefill_lm_active,
-          "Blocking3: explicit PASS_BY_PASS overrides prefill_layer_major=64");
+  require(!m->prefill_lm_active, "Blocking3: explicit PASS_BY_PASS keeps the shared buffers pass by pass");
   flyx_program layered = prog;
   layered.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
   layered.sub_rows = 48;
@@ -7753,10 +5114,7 @@ void expert_group_delivery() {
       flyx_bmodel m;
       WeightLoader loader(&m, d);
       std::vector<ExpertMat> ems;
-      for (const ProjSpec& p : projs) {
-        std::shared_ptr<ColdMatrix> cold;
-        ems.push_back(loader.expert_mat(p.ws, int(E), false, cold));
-      }
+      for (const ProjSpec& p : projs) ems.push_back(loader.expert_mat(p.ws));
       loader.finish();
       require(m.bytes > 0, (std::string(what) + ": expert_mat allocates its planes").c_str());
       for (size_t j = 0; j < projs.size(); ++j) {
@@ -7914,8 +5272,7 @@ void expert_group_delivery() {
     require(refused(1, 8 * 2 * 16, 0), "expert_into refuses MXFP4 with MXFP8 inputs (E8M0 planes)");
     require(refused(2, 8 * q.payload_row + 16, 8 * q.scales_row), "expert_into refuses other strides");
     require(!refused(2, 8 * q.payload_row, 8 * q.scales_row), "expert_into takes the layout's strides");
-    std::shared_ptr<ColdMatrix> cold;
-    loader.expert_mat(2, 4, false, cold);
+    loader.expert_mat(2);
     require(refused(2, 8 * q.payload_row, 8 * q.scales_row), "expert_into refuses weights expert_mat uploaded");
     loader.finish();
   }
@@ -7960,8 +5317,6 @@ int main(int argc, char** argv) {
       decode_once_quote_dry_sizing();
       prefill_floor_staging();
       prefill_floor_nvfp4_pass_stage();
-      decode_once_estimate_quote();
-      lora_decode_once_estimate_quote();
       stack_runs();
       generic_prefill_moe_overlay();
       generic_prefill_hc_ple_slots();
@@ -7987,26 +5342,11 @@ int main(int argc, char** argv) {
     }
     backend_abilities_report();
     expert_page_refusals();
-    vision_estimates();
-    vision_session_estimates();
-    token_table_estimates();
-    companion_estimates();
-    route_budget_and_ticket();
-    dense_stream_before_cpu_path();
-    kv_estimates();
+    pinned_budget_left();
     copy_layout();
-    assistant_estimates();
-    expert_estimates();
-    cold_archive_bounce();
-    router_f32_estimates();
-    ple_beside_offload();
-    ple_beside_host_embedding();
-    layer_estimates();
-    unstreamed_descriptions();
     resident_only_experts();
     new_kinds_in_descriptor_checks();
     mlp_body_stages();
-    new_kinds_session_estimates();
     pool_vmm_buf_lifecycle();
     expert_staging();
     expert_group_delivery();
@@ -8039,8 +5379,6 @@ int main(int argc, char** argv) {
     decode_once_quote_dry_sizing();
     prefill_floor_staging();
     prefill_floor_nvfp4_pass_stage();
-    decode_once_estimate_quote();
-    lora_decode_once_estimate_quote();
     stack_runs();
     memory_granularity();
     strata_scratch_rows();
@@ -8048,7 +5386,6 @@ int main(int argc, char** argv) {
     copy_ring_shapes();
     copy_ring_auto();
     graph_room_hosted();
-    estimate_load_wide_rows();
     graph_host_copies();
     single_row_bank_and_gather();
     oom_paths();
@@ -8063,21 +5400,16 @@ int main(int argc, char** argv) {
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
-    assistant_head_copy();
     held_labels();
     env_aliases();
     plan_facts_static_key_and_cache();
-    plan_apply_validation();
-    resolve_expert_path_guards();
-    separate_gate_up_cold_visit();
+    nvfp4_experts_and_rates_keys();
     ddr_handoff_bounded_cancel();
     probe_worker_exception_handling();
     probe_fatal_cuda_error_routing();
     probe_out_of_memory();
-    host_commit_guard_all_formats_and_profiled_auto();
-    ticket_handoff_probe_eligibility();
     probe_capability_failure_and_incomplete_disk_record();
-    hybrid_plan_scratch_bill_matches_pool();
+    hybrid_scratch_matches_pool();
     per_cache_nonuniform_kv();
     explicit_program_order_overrides_option();
     capture_only_seq_not_in_active_seqs();

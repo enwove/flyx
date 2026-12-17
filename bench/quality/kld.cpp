@@ -75,14 +75,7 @@ double percentile(std::vector<double> v, double q) {
 int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std::vector<int>& depths, int width,
                     int sub_rows, int ref_width, int ctx, int tokens, const std::string& workspace_csv) {
   const auto* api = e.api();
-  if (!api->prefill_workspace || !api->opened_placement)
-    throw std::runtime_error("backend cannot quote explicit prefill workspace or report placement");
-  flyx_opened_placement placement{};
-  if (api->opened_placement(e.bmodel(), &placement)) throw std::runtime_error(api->last_error());
-  std::printf("gpu_layers=%d gpu_experts_per_layer=%d device_weight_bytes=%llu cold_path=%d placement_epoch=%llu\n",
-              placement.gpu_layers, placement.gpu_experts_per_layer,
-              static_cast<unsigned long long>(placement.device_weight_bytes), placement.cold_path,
-              static_cast<unsigned long long>(placement.placement_epoch));
+  if (!api->prefill_workspace) throw std::runtime_error("backend cannot quote explicit prefill workspace");
   const auto nodes = e.model().prefill_program();
   flyx_program prog{FLYX_PHASE_PREFILL, 0, width, int32_t(nodes.size()), nodes.data()};
   prog.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
@@ -163,9 +156,6 @@ int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std:
         throw std::runtime_error("prompt or context too short for " + std::to_string(depth) + " rows");
       const Result base = run(pass.get(), pass_width, prompt, depth),
                    candidate = run(layer.get(), width, prompt, depth);
-      flyx_opened_placement after{};
-      if (api->opened_placement(e.bmodel(), &after)) throw std::runtime_error(api->last_error());
-      if (after.placement_epoch != placement.placement_epoch) throw std::runtime_error("placement changed during comparison");
       double total_kl = 0, max_logit_diff = 0;
       int exact = 0, same_tokens = 0;
       std::vector<float> ref, lp;

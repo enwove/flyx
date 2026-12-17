@@ -37,7 +37,6 @@
 #include "core/exec/plans.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
-#include "core/interfaces/paged_expert_options.h"
 #include "core/modelfile/load_reads.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
@@ -838,8 +837,8 @@ int Engine::prefill_end(int pos, int tokens, int next_cut, int most) const {
 // None where the options fix the hosting (qsa_host) or an exact store, the context stays within the sink, there is no
 // device, or --kv-ram 0 keeps every position on the GPU.  Else the store the backend sizes for the hosted positions:
 // none (no QSA cache it would host) never rounds, and an automatic store rounds where the backend sizes it otherwise
-// than an exact one (it resolves auto to exact over FP8 K/V or head sizes its packed stores do not take).  An estimate
-// the backend does not give cannot rule a rounded store out.
+// than an exact one (it resolves auto to exact over FP8 K/V or head sizes its packed stores do not take).  A size the
+// backend does not give cannot rule a rounded store out.
 int Engine::qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_options opened,
                                    const std::string& backend_options, int ctx) const {
   const auto qsa_host = interfaces::backend_opt_get(backend_options, "qsa_host");
@@ -850,18 +849,16 @@ int Engine::qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_opti
     return 0;
   bool rounds = true;
   opened.max_ctx = ctx;
-  flyx_load_estimate est{};
-  if (api_->estimate_load &&
-      api_->estimate_load(&target, &opened, device_.mem_free, device_.mem_total, &est) == 0) {
-    rounds = est.qsa_host_bytes_per_position > 0;
+  uint64_t bytes = 0;
+  if (api_->qsa_host_bytes_per_position && api_->qsa_host_bytes_per_position(&target, &opened, &bytes) == 0) {
+    rounds = bytes > 0;
     if (rounds && (qsa_store.empty() || qsa_store == "auto")) {
       // The backend resolves auto to either an exact or a packed store. Ask it to size both.
       const std::string base = interfaces::backend_opt_strip(backend_options, "qsa_host_store");
       const std::string exact = base.empty() ? "qsa_host_store=exact" : base + ",qsa_host_store=exact";
       opened.options = exact.c_str();
-      flyx_load_estimate exact_est{};
-      if (api_->estimate_load(&target, &opened, device_.mem_free, device_.mem_total, &exact_est) == 0)
-        rounds = est.qsa_host_bytes_per_position != exact_est.qsa_host_bytes_per_position;
+      uint64_t exact_bytes = 0;
+      if (api_->qsa_host_bytes_per_position(&target, &opened, &exact_bytes) == 0) rounds = bytes != exact_bytes;
     }
   }
   return rounds ? sink : 0;
@@ -1776,22 +1773,6 @@ std::string fit_refusal_reason(const std::string& resource, const std::string& d
   return res + ": " + detail;
 }
 
-std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load,
-                                         bool allow_publish) {
-  if (!cuda_backend || !unified_manifest_load) return options;
-  std::string result = options;
-  const auto add_default = [&](const char* key, const char* value) {
-    if (!interfaces::backend_opt_get(options, key).empty()) return;
-    if (!result.empty() && result.back() != ',') result += ',';
-    result += key;
-    result += '=';
-    result += value;
-  };
-  add_default("expert_load_caches", "0");
-  if (allow_publish) add_default("expert_pack", "publish");
-  return result;
-}
-
 bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_started, bool cpu_cold,
                                 uint64_t copied_bytes, uint64_t pinned_bytes, uint64_t pageable_bytes,
                                 uint64_t available_bytes) {
@@ -1817,12 +1798,10 @@ std::string unsupported_load_option(const EngineOptions& opt) {
   const auto value = [&](const char* key) { return interfaces::backend_opt_get(opt.backend_options, key); };
   if (os::env_bool(env::kUseNewPlanner).value_or(false))
     return "FLYX_USE_NEW_PLANNER=1 selected the retired Track A loader. Unset it to use unified planning.";
-  if (opt.gpu_layers >= 0 || !value("gpu_layers").empty())
-    return "--gpu-layers (gpu_layers) is retired. Remove the cap or specify dense weights in --resource-plan-file.";
-  if (opt.gpu_experts >= 0 || !value("gpu_experts").empty())
-    return "--gpu-experts (gpu_experts) is retired. Remove the cap or specify expert groups in --resource-plan-file.";
-  for (const auto* key : interfaces::kRetiredExpertOptions)
-    if (!value(key).empty()) return std::string(key) + interfaces::kRetiredExpertAdvice;
+  if (opt.gpu_layers >= 0)
+    return "--gpu-layers is retired. Remove the cap or specify dense weights in --resource-plan-file.";
+  if (opt.gpu_experts >= 0)
+    return "--gpu-experts is retired. Remove the cap or specify expert groups in --resource-plan-file.";
   const auto hybrid = value("expert_hybrid");
   const auto path = value("expert_path");
   if (!hybrid.empty() && hybrid != "0" && hybrid != "1" && hybrid != "2")
@@ -1831,16 +1810,8 @@ std::string unsupported_load_option(const EngineOptions& opt) {
     return "expert_path and expert_hybrid conflict. Set only one to choose GPU or hybrid computation.";
   if (path == "cpu")
     return "expert_path=cpu is unavailable with paged weights. Use expert_path=mapped or expert_hybrid=1.";
-  if (value("expert_direct") == "0")
-    return "expert_direct=0 requires the retired loader. Remove it or use expert_path=mapped.";
   if (const auto v = value("expert_profile"); !v.empty() && v != "0")
     return "expert_profile requires the retired loader. Remove it to use the unified planner's expert heat.";
-  if (const auto v = value("expert_pack"); !v.empty() && v != "publish")
-    return "expert_pack requires publish with unified loading. Remove the option or use expert_pack=publish.";
-  if (const auto v = value("paged_skeleton"); !v.empty() && v != "1")
-    return "paged_skeleton cannot be disabled. Remove the option or use paged_skeleton=1.";
-  if (const auto v = value("prefill_layer_major"); !v.empty() && v != "0")
-    return "prefill_layer_major overrides unified execution. Use --resource-plan-file to specify the pass order.";
   if (opt.plan_live || !opt.plan_calibration.empty())
     return "FLYX_PLAN=live and FLYX_PLAN_CALIBRATION require the retired planner. Unset them to use unified planning.";
   if (!value("cost_fit").empty() || !value("cost_fit_long").empty() || !value("cost_switch").empty())
@@ -2153,8 +2124,6 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   // The selected model, including its drafters, is fixed before backend open.
   std::string open_text = clean_backend_opts;
   if (cuda) {
-    open_text = interfaces::backend_opt_strip(open_text, "expert_pack");
-    open_text = interfaces::backend_opt_set(open_text, "paged_skeleton", "1");
     // Paged plans choose CPU work per expert group, independently of the legacy open-time split.
     if (interfaces::backend_opt_get(open_text, "expert_path").empty() &&
         interfaces::backend_opt_get(open_text, "expert_hybrid").empty())
@@ -4065,10 +4034,9 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       }
       return false;
     }
-    const std::string lm = interfaces::backend_opt_get(opt_.backend_options, "prefill_layer_major");
-    const bool perm_is_layer_major = !lm.empty() && lm != "0";
+    // The permanent prefill plan is lowered pass by pass.
     const bool fits_perm =
-        ord == interfaces::PrefillOrder::pass_by_pass && !perm_is_layer_major && pass_rows <= prefill_chunk_ &&
+        ord == interfaces::PrefillOrder::pass_by_pass && pass_rows <= prefill_chunk_ &&
         plans_.prefill != nullptr;
     const int eff_sub_rows =
         (ord == interfaces::PrefillOrder::layer_by_layer && sub_rows > 0 && sub_rows < pass_rows) ? sub_rows : 0;
@@ -4470,11 +4438,9 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
                            ? shape.sub_rows
                            : 0;
 
-  // Reuse the permanent prefill plan whenever pass_by_pass fits within its lowered max_rows (0 lowering cost!),
-  // unless the permanent plan was lowered as layer-by-layer (prefill_layer_major!=0).
-  const std::string lm = interfaces::backend_opt_get(opt_.backend_options, "prefill_layer_major");
-  const bool perm_is_layer_major = !lm.empty() && lm != "0";
-  if (order == interfaces::PrefillOrder::pass_by_pass && !perm_is_layer_major && width <= prefill_chunk_ &&
+  // Reuse the permanent (pass-by-pass) prefill plan whenever pass_by_pass fits within its lowered max_rows
+  // (0 lowering cost!).
+  if (order == interfaces::PrefillOrder::pass_by_pass && width <= prefill_chunk_ &&
       plans_.prefill) {
     return plans_.prefill;
   }

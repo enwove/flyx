@@ -148,7 +148,6 @@ struct MockBackend {
 
 int mock_reserve(flyx_bmodel*, const flyx_res_layout*) { return 0; }
 int mock_place(flyx_bmodel*, const flyx_res_layout*) { return 0; }
-int mock_clear(flyx_bmodel*) { return 0; }
 int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
   auto* mock = reinterpret_cast<MockBackend*>(bm);
   ++mock->calls;
@@ -195,7 +194,6 @@ struct Fixture {
     api.place_weights = mock_place;
     api.enter_prefill = mock_enter_prefill;
     api.enter_decode = mock_enter_decode;
-    api.clear_resources = mock_clear;
     api.last_error = mock_last_error;
     LoopContext ctx;
     ctx.api = &api;
@@ -475,7 +473,7 @@ void test_epoch_recompute_from_position() {
 // Prefetch is optional. Require the current ABI regardless of which optional hooks are present.
 void test_optional_prefill_prefetch() {
   Fixture f;
-  CHECK(FLYX_BACKEND_ABI_VERSION == 128u);
+  CHECK(FLYX_BACKEND_ABI_VERSION == 129u);
   CHECK(f.api.prefill_prefetch == nullptr);
   CHECK(flyx_backend_abi_compatible(&f.api) != 0);
 

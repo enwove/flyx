@@ -22,10 +22,20 @@ const flyx_backend_api* host;
 flyx_backend_api probe;
 int opens, closes, reserves, publishes;
 int reject_phase;
-bool skeleton;
 const flyx_model_desc* opened_desc;
 int reads_offered, tickets;
 const flyx_backend_api* entry() { return &probe; }
+
+// Options of the retired loaders: no backend takes them, so they fail as unknown options.
+constexpr const char* kRetiredOptions[] = {
+    "gpu_layers=1",          "gpu_experts=1",         "expert_direct=0",      "expert_pack=legacy",
+    "paged_skeleton=0",      "paged_skeleton=1",      "prefill_layer_major=1", "expert_hybrid_share=0",
+    "expert_hybrid_mode=fixed", "expert_hybrid_cache=0", "expert_split_strict=1", "expert_cpu_order=gpu",
+    "expert_cpu_planes=1",   "expert_cpu_profile=1",  "expert_cpu_pool=0",    "expert_cpu_handoff=0",
+    "expert_cpu_driver=1",   "expert_ticket=0",       "expert_mapped_output=1", "expert_adapt=1",
+    "expert_load_order=0",   "expert_load_caches=1",  "expert_relocate_batch=0", "expert_bank_experts=2",
+    "expert_probe_rounds=8",
+};
 
 void planner_env(bool on) {
 #ifdef _WIN32
@@ -95,16 +105,22 @@ int main(int argc, char** argv) {
 
   if (cuda) {
     flyx_model_desc desc{};
-    for (const char* options : {"", "paged_skeleton=0", "paged_skeleton=1,gpu_layers=1",
-                                "paged_skeleton=1,expert_path=cpu", "paged_skeleton=1,expert_hybrid_share=0",
-                                "paged_skeleton=1,expert_hybrid=3", "paged_skeleton=1,expert_hybrid_cache=0",
-                                "paged_skeleton=1,expert_hybrid=1,expert_path=mapped"}) {
+    for (const char* options : kRetiredOptions) {
+      flyx_open_options oo{};
+      oo.options = options;
+      flyx_bmodel* m = nullptr;
+      const int rc = host->open(&desc, &oo, &m);
+      check(rc != 0 && !m && std::string(host->last_error()).find("unknown option") != std::string::npos,
+            std::string("CUDA refuses a retired option as unknown: ") + options);
+      if (m) host->close(m);
+    }
+    for (const char* options : {"expert_path=cpu", "expert_hybrid=3", "expert_hybrid=1,expert_path=mapped"}) {
       flyx_open_options oo{};
       oo.options = options;
       flyx_bmodel* m = nullptr;
       const int rc = host->open(&desc, &oo, &m);
       check(rc != 0 && !m && std::string(host->last_error()).find("CUDA") != std::string::npos,
-            std::string("production CUDA rejects legacy open with ") + options);
+            std::string("CUDA rejects ") + options);
       if (m) host->close(m);
     }
     return test::finish("cuda_unified_load");
@@ -120,7 +136,6 @@ int main(int argc, char** argv) {
           "open is given the process ledger's CPU cap word");
     check(opts && opts->cpu_brand && cores.brand() == opts->cpu_brand, "open is given the ledger's CPU brand");
     check(opts && opts->cpu_quota_milli == cores.quota_milli(), "open is given the ledger's CPU quota");
-    skeleton = opts && opts->options && interfaces::backend_opt_get(opts->options, "paged_skeleton") == "1";
     if (reject_phase == -1) return -1;
     auto copy = *opts;
     copy.options = nullptr;
@@ -171,7 +186,6 @@ int main(int argc, char** argv) {
     if (reject_phase == 1) return -1;
     return host->enter_decode(m, plan);
   };
-  probe.clear_resources = [](flyx_bmodel* m) { return host->clear_resources(m); };
   register_builtin_backend("unified-probe", entry);
   bool without_tree = false;
   for (const auto path : {argv[1], argv[2]}) {
@@ -227,21 +241,18 @@ int main(int argc, char** argv) {
     check(!ok && !e->bmodel() && err.find(why) != std::string::npos, "expected " + why + ", got " + err);
   };
   if (without_tree) reject(argv[2], o, "ModelTree");
-  for (const char* opt : {"gpu_layers=0", "gpu_experts=1", "expert_direct=0", "expert_profile=auto",
-                          "cost_fit=on", "cost_switch=on", "cost_fit_long=1", "expert_path=cpu",
-                          "expert_hybrid_share=-3", "expert_hybrid_share=-2", "expert_hybrid_share=-1",
-                          "expert_hybrid_share=0", "expert_hybrid_share=50", "expert_hybrid_share=100",
-                          "expert_hybrid_mode=fixed", "expert_hybrid_cache=0", "expert_hybrid=3",
-                          "expert_hybrid=0,expert_path=hybrid", "expert_path=mapped,expert_hybrid=2",
-                          "expert_split_strict=1", "expert_cpu_order=gpu", "expert_cpu_planes=1",
-                          "expert_cpu_profile=1", "expert_cpu_pool=0", "expert_cpu_handoff=0",
-                          "expert_cpu_driver=1", "expert_mapped_output=1", "expert_ticket=0",
-                          "expert_adapt=1", "expert_relocate_batch=0", "expert_load_order=0", "expert_load_caches=1",
-                          "expert_bank_experts=2", "expert_probe_rounds=8",
-                          "expert_pack=legacy", "paged_skeleton=0", "prefill_layer_major=1"}) {
+  for (const char* opt : {"expert_profile=auto", "cost_fit=on", "cost_switch=on", "cost_fit_long=1",
+                          "expert_path=cpu", "expert_hybrid=3", "expert_hybrid=0,expert_path=hybrid",
+                          "expert_path=mapped,expert_hybrid=2"}) {
     auto options = o;
     options.backend_options = opt;
     reject(argv[1], options, std::string(opt).substr(0, std::string(opt).find('=')));
+  }
+  for (const char* opt : kRetiredOptions) {
+    auto options = o;
+    options.backend = "cpu_ref";
+    options.backend_options = opt;
+    reject(argv[1], options, "unknown option \"" + std::string(opt) + "\"");
   }
   auto cap = o;
   cap.gpu_layers = 0;
@@ -280,10 +291,9 @@ int main(int argc, char** argv) {
   }
   for (int phase : {3, 2}) {
     opens = closes = reserves = publishes = 0;
-    skeleton = false;
     reject_phase = phase;
     reject(argv[1], o, "injected plan rejection");
-    check(opens == 1 && skeleton && closes == 1, "one skeleton open, one close, no fallback");
+    check(opens == 1 && closes == 1, "one skeleton open, one close, no fallback");
     check(reserves == 1 && publishes == (phase == 2 ? 1 : 0), "stop at the failed publish");
   }
   for (const int enabled : {1, -1}) {

@@ -13,7 +13,6 @@
 #include <span>
 
 #include "backends/cuda/loader/exact_bf16.h"
-#include "backends/cuda/runtime/offload/load_layout.h"
 
 namespace flyx::cuda {
 
@@ -42,51 +41,6 @@ BlockMat block_mat(const uint8_t* data, const uint16_t* scales, int dtype, int r
   b.mxfp8 = activations == FLYX_ACT_MXFP8;
   b.mxfp8_q8 = activations == FLYX_ACT_MXFP8_Q8;
   return b;
-}
-
-namespace {
-
-// Gives back a 1-bit SignHead copy (bits and scales; null fields were not allocated).
-void release_sign_head(flyx_bmodel* m, SignHead* sh, int N, int K) {
-  const size_t tiled = size_t(N + 255) / 256 * 256;
-  if (sh->bits) m->release(sh->bits, tiled * size_t(K) / 32 * sizeof(uint32_t));
-  if (sh->scales) m->release(sh->scales, tiled * size_t(K) / 64 * sizeof(bf16));
-  *sh = SignHead{};
-}
-
-// A full MTP companion may carry its own lm_head block beside the target's; only target heads run head_logits()
-// (head_fp8), while drafters read draft_head_pick().
-bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
-  if (m->mtp_block < 0 || block<MtpBlock>(m, m->mtp_block).head != int(idx)) return false;
-  for (size_t j = 0; j < m->blocks.size(); ++j)
-    if (j != idx && std::holds_alternative<HeadBlock>(m->blocks[j])) return true;
-  return false;
-}
-
-bool movable_head(const flyx_bmodel* m, size_t /*idx*/) {
-  return m->skeleton_mode;
-}
-
-}  // namespace
-
-// Option head_fp8: the target's logits from an e4m3 copy of the head (half
-// the bytes of bf16; the bf16 stays, it may be the embedding table).
-void make_head_fp8(flyx_bmodel* m) {
-  if (!m->opt.kernels.head_fp8) return;
-  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
-    if (is_drafter_only_head(m, bi) || movable_head(m, bi)) continue;
-    Block& b = m->blocks[bi];
-    if (auto* h = std::get_if<HeadBlock>(&b); h && h->w && h->hidden % 32 == 0 && !h->w8) {
-      if (h->lora) {  // its scores w's alone, which the adapter moves: the whole head
-        if (m->verbose) std::fprintf(stderr, "flyx-cuda: no e4m3 head copy for a head with an adapter; the whole head\n");
-        continue;
-      }
-      h->w8 = m->alloc<uint8_t>(size_t(h->vocab) * h->hidden);
-      h->rs8 = m->alloc<float>(h->vocab);
-      quantize_fp8_rows(h->w, h->vocab, h->hidden, h->w8, h->rs8, 0);
-    }
-  }
-  CK(cudaDeviceSynchronize());
 }
 
 // Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole
@@ -153,100 +107,6 @@ bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int
     std::fprintf(stderr, "flyx-cuda: 1-bit %s (%.1f MB) for two-stage draft screening\n", what,
                  sign_head_bytes(N, K) / 1e6);
   return true;
-}
-
-namespace {
-
-// Unified 1-bit SignHead builder for either a bf16 matrix (w) or a packed GGML BlockMat (wb).
-// Returns false without throwing if the GPU lacks room (caller falls back cleanly to the full matrix).
-bool make_sign_head_for(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N, int K, SignHead* out,
-                        const char* what) {
-  if ((!w && !(wb && wb->data)) || N < kDraftPickFloats || K % 128 != 0) return false;
-  const size_t tiled = size_t(N + 255) / 256 * 256;  // whole tiles of 256 rows
-  try {
-    out->bits = m->alloc<uint32_t>(tiled * size_t(K) / 32);
-    out->scales = m->alloc<bf16>(tiled * size_t(K) / 64);
-  } catch (const OutOfDeviceMemory& e) {
-    release_sign_head(m, out, N, K);
-    if (m->verbose)
-      std::fprintf(stderr, "flyx-cuda: no room for 1-bit %s (%.0f MiB: %s); reading full matrix\n", what,
-                   sign_head_bytes(N, K) / 1048576.0, e.what());
-    return false;
-  }
-  if (!build_sign_head_into(m, w, wb, N, K, out->bits, out->scales, /*to_device=*/true, what)) {
-    release_sign_head(m, out, N, K);
-    return false;
-  }
-  return true;
-}
-
-}  // namespace
-
-// Drafter linears were stream-quantized as Pass 2 of bind() uploaded them (WeightLoader::lin_stack_quant); what is
-// left here are the head copies drafts pick candidates from: the heads MTP, DFlash2 and DSpark read (the target's, or
-// one of their own), and the 1-bit copy of the kv-shared MTP drafter's own head where its drafts score it whole
-// (a clustered head scores only its best clusters' tokens, on the head itself: no copy).
-void make_draft_weights(flyx_bmodel* m) {
-  if (m->opt.draft_weights == interfaces::DraftWeightsMode::kExact) return;
-  if (m->kv_shared_mtp_block >= 0) {
-    const auto& g = block<KvSharedMtpBlock>(m, m->kv_shared_mtp_block);
-    auto& h = block<HeadBlock>(m, g.head);
-    if (!g.n_centroids && !h.coarse_paged && !h.coarse.bits && want_sign_head(h, m->opt))
-      make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
-                         "kv-shared mtp head");
-  }
-  if (m->mtp_block < 0 && m->dflash_block < 0 && m->dspark_block < 0) return;
-
-  std::vector<int> head_ids;
-  auto add_head = [&](int hid) {
-    if (hid >= 0 && std::find(head_ids.begin(), head_ids.end(), hid) == head_ids.end()) head_ids.push_back(hid);
-  };
-  if (m->mtp_block >= 0) add_head(block<MtpBlock>(m, m->mtp_block).head);
-  if (m->dflash_block >= 0) add_head(block<DFlashBlock>(m, m->dflash_block).head);
-  if (m->dspark_block >= 0) add_head(block<DSparkBlock>(m, m->dspark_block).head);
-
-  for (int hid : head_ids) {
-    auto& h = block<HeadBlock>(m, hid);
-    if (h.coarse_paged || h.coarse.bits) continue;
-    if (want_sign_head(h, m->opt)) {
-      make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
-                         "draft head");
-    } else if (!h.wb.data && h.w && h.hidden % 32 == 0) {
-      const size_t VH = size_t(h.vocab) * size_t(h.hidden);
-      try {
-        h.draft.q = m->alloc<uint8_t>(VH / 2);
-        h.draft.s = m->alloc<uint8_t>(VH / 16);
-        h.draft.rs = m->alloc<float>(h.vocab);
-      } catch (const OutOfDeviceMemory& e) {
-        if (h.draft.q) m->release(h.draft.q, VH / 2);
-        if (h.draft.s) m->release(h.draft.s, VH / 16);
-        if (h.draft.rs) m->release(h.draft.rs, size_t(h.vocab) * sizeof(float));
-        h.draft = Lin{};
-        if (m->verbose)
-          std::fprintf(stderr, "flyx-cuda: no room for NVFP4 draft head (%s); reading bf16 head\n", e.what());
-        continue;
-      }
-      quantize_nvfp4(h.w, h.vocab, h.hidden, h.draft.q, h.draft.s, h.draft.rs, 0);
-    }
-  }
-  // DSpark's drafts add its Markov head's logits to the target head's: the candidates are picked from both heads'
-  // 1-bit copies together (draft_head_pick_additive_step), so the Markov head gets a copy when the target head has
-  // one.  Without it DSpark reads both heads whole, and a copy of the target head no other drafter reads goes back.
-  if (m->dspark_block >= 0) {
-    auto& d = block<DSparkBlock>(m, m->dspark_block);
-    if (!d.markov_coarse_paged && !d.markov_coarse.bits) {
-      auto& h = block<HeadBlock>(m, d.head);
-      const BlockMat* packed = d.markov_w2.packed() && d.markov_w2.blk.size() == 1 ? &d.markov_w2.blk[0] : nullptr;
-      const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab;
-      const bool made = h.coarse.bits && same_rows &&
-                        make_sign_head_for(m, d.markov_w2.w, packed, h.vocab, d.markov_rank, &d.markov_coarse,
-                                           "DSpark Markov head");
-      const bool other_uses_h =
-          (m->mtp_block >= 0 && block<MtpBlock>(m, m->mtp_block).head == d.head) ||
-          (m->dflash_block >= 0 && block<DFlashBlock>(m, m->dflash_block).head == d.head);
-      if (!made && !other_uses_h && !h.coarse_paged) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
-    }
-  }
 }
 
 namespace {
@@ -816,11 +676,6 @@ void WeightLoader::expert_ahead(const std::vector<int>& ws, int hot, bool mapped
   queue_expert_reads(expert_copy(ws, hot, mapped));
 }
 
-ExpertMat WeightLoader::expert_mat(int w, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold, bool pinned_archive,
-                                   size_t layer_max_stride) {
-  return expert_mat(std::vector<int>{w}, hot, mapped, cold, pinned_archive, layer_max_stride);
-}
-
 // A 3D weight's per-expert scales, every expert's in the file's order: 1 where it has none.
 std::vector<float> WeightLoader::expert_scales(int w) const {
   const size_t E = size_t(t(w)->shape[0]);
@@ -987,41 +842,23 @@ void WeightLoader::pack_expert_chunks(const std::vector<int>& ws, const ExpertCo
 }
 
 // Weights [E, N_i, K] of one dtype stacked expert by expert: expert e's rows of the first, then its rows of the
-// next (gpt-oss's gate and up, stored apart, as the fused [E, 2 I, K] the kernels read).  The first names the stack's
-// mapped planes; only a single weight leaves cold experts to the CPU.  first_scales: parts with per-expert scales of
-// their own are stacked under the first's (the caller takes the others' ratios to them elsewhere); refused otherwise.
-ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold,
-                                   bool pinned_archive, size_t layer_max_stride, bool first_scales) {
+// next (gpt-oss's gate and up, stored apart, as the fused [E, 2 I, K] the kernels read).  Every expert is copied to
+// the device.  first_scales: parts with per-expert scales of their own are stacked under the first's (the caller takes
+// the others' ratios to them elsewhere); refused otherwise.
+ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, bool first_scales) {
   const int w = ws.front();
-  if (auto it = experts_.find(ws); it != experts_.end()) {
-    if (auto c = cold_experts_.find(w); ws.size() == 1 && c != cold_experts_.end()) cold = c->second;
-    return it->second;
-  }
+  if (auto it = experts_.find(ws); it != experts_.end()) return it->second;
   const auto* v = t(w);
   auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
   const size_t all = size_t(v->shape[0]), K = size_t(v->shape[2]);
   std::vector<size_t> part_rows;                    // N_i
   std::vector<const flyx_tensor_view*> part_views;  // each part's view
   expert_parts(ws, first_scales, part_rows, part_views);
-  const ExpertCopy copy = expert_copy(ws, hot, mapped);
+  const ExpertCopy copy = expert_copy(ws, int(all), false);
   const size_t E = copy.E, N = copy.N;
-  const bool direct = copy.direct;
   const auto order = copy.order;
-  auto plane = [&]<class T>(size_t count) -> T* {
-    if (direct) throw std::logic_error("legacy mapped expert allocation is retired");
-    return m_->alloc<T>(count);
-  };
+  auto plane = [&]<class T>(size_t count) -> T* { return m_->alloc<T>(count); };
   layout.rows = all * N;
-  if (E < all) {
-    if (ws.size() > 1) throw std::logic_error("experts stacked at load leave no cold expert to the CPU");
-    auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout, true);
-    matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels,
-                    m_->opt.kernels.moe_situ == kSituExact);
-    cold = cold_experts_[w] = std::move(matrix);
-    m_->host_bytes += cold->bytes();
-    layout.rows = E * N;
-    if (layout.expert_scales) layout.expert_scales = E;
-  }
   const size_t total_rows = layout.rows;
   if (copy.chunk && copy.rows != total_rows)
     throw std::logic_error(std::string(v->name) + ": the expert copy's rows differ from the layout's");
@@ -1065,7 +902,6 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
     }
     auto* gains = upload_expert_scales();
     em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N), {q_dev, s_dev, nullptr, gains});
-    if (cold) cold->resident = {q_dev, s_dev, gains};
     if (measure_only) return em;
     return experts_[ws] = em;
   }
@@ -1098,7 +934,6 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
     auto* gains = upload_expert_scales();
     em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N),
                        {data, reinterpret_cast<const uint8_t*>(scales), e8, gains});
-    if (cold) cold->resident = {data, scales, gains};
     if (measure_only) return em;
     return experts_[ws] = em;
   }
@@ -1153,7 +988,6 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   auto* gains = upload_expert_scales();
   em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N),
                      {reinterpret_cast<const uint8_t*>(dst), nullptr, nullptr, gains});
-  if (cold) cold->resident = {dst, nullptr, gains};
   if (measure_only) return em;
   return experts_[ws] = em;
 }

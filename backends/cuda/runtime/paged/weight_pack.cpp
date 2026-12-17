@@ -5,7 +5,8 @@
 #include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/commit_room.h"
-#include "backends/cuda/runtime/offload/load_layout.h"
+#include "backends/cuda/loader/weight_layout.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/paged/deferred_expert_pack.h"
 
 #include <algorithm>

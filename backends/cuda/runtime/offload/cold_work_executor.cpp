@@ -41,8 +41,7 @@ void ColdWorkExecutor::sync_layer(const void* layer_key) const {
   if (p_it == layers_.end() || !p_it->second.sync_pool || i_it == hybrid_indices_.end() || i_it->second < 0) return;
   const ColdLayerSplit& policy = p_it->second.policy;
   const uint8_t share = policy.path == ColdExpertPath::gpu_and_cpu ? policy.cpu_share_of_255 : uint8_t(0);
-  const bool pin_ceiling = policy.path != ColdExpertPath::gpu_and_cpu || policy.cpu_share_of_255 < 255;
-  pool_->set_layer_share(i_it->second, share, pin_ceiling);
+  pool_->set_layer_share(i_it->second, share);
 }
 
 ColdWorkPlan ColdWorkExecutor::plan_work(const ColdWorkItem& item) const {

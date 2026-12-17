@@ -4,8 +4,7 @@
 // with every position on the GPU (so no host part: no staging pool, no hot-pair cache), at 2, 3 and 4 bits.  The
 // difference also holds strata attention's scratch (by the selection's denominator: one at 2 bits, another at 3 and
 // 4) and the arena's rounding to the VMM granularity; so the copies are a floor of it at every width, and 4 bits less
-// 3 bits is their difference alone, which also says the 3-bit words' padding is the backend's.  The K/V a position the
-// estimate counts (target_kv_bytes_per_position) is the full-attention caches', the sliding windows' apart.  And
+// 3 bits is their difference alone, which also says the 3-bit words' padding is the backend's.  And
 // FLYX_KV_AUTO's switch as the backend resolves it for a layout (ABI 60): each strata_from, the advice, the open's
 // lock and a backend option above all of them.
 //   strata_copy_bytes_test BACKEND MODEL...   (tiny Qwen3.5 .flyx, tiny Inkling-2 GGUF, tiny Qwen4Exp GGUF)
@@ -41,8 +40,7 @@ void resolved_switch(const flyx_backend_api* api, const flyx_model_desc& desc, f
   auto open = [&](int lock, const char* options) {
     oo.lock_auto_from = lock >= 0;
     oo.auto_from = lock;
-    const std::string skeleton = std::string("paged_skeleton=1,") + options;
-    oo.options = skeleton.c_str();
+    oo.options = options;
     flyx_bmodel* bm = nullptr;
     if (api->open(&desc, &oo, &bm) != 0) check(false, path + ": open: " + api->last_error());
     return bm;
@@ -99,26 +97,6 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
   flyx_open_options oo{};
   oo.max_ctx = kCtx;
   oo.kv_fp8 = 1;
-  oo.options = "paged_skeleton=1";
-
-  // The estimate's K/V a position: every full-attention target cache, FP8 with its scales; a window's apart.
-  flyx_load_estimate est{};
-  uint64_t want_kv = 0, want_window = 0;
-  for (int i = 0; i < desc.n_states; ++i) {
-    const flyx_state& st = desc.states[i];
-    if (st.kind == FLYX_STATE_INDEXER) want_kv += uint64_t(st.head_dim + 3) * sizeof(float);
-    if (st.kind == FLYX_STATE_KV && !st.draft)
-      (st.window > 0 ? want_window : want_kv) +=
-          2ull * st.layers * st.n_kv * (st.layers == 1 ? st.head_dim + sizeof(float) : 2 * st.head_dim);
-  }
-  // The estimate first: a message built in the same call could read est before estimate_load fills it (GCC
-  // evaluates check()'s arguments right to left).
-  const bool estimated = api->estimate_load(&desc, &oo, 0, 0, &est) == 0;
-  check(estimated && est.target_kv_bytes_per_position == want_kv && est.window_kv_bytes_per_position == want_window,
-        path + ": K/V a position by the estimate " + std::to_string(est.target_kv_bytes_per_position) + ", want " +
-            std::to_string(want_kv) + " (the full-attention caches'), the windows' " +
-            std::to_string(est.window_kv_bytes_per_position) + ", want " + std::to_string(want_window));
-
   flyx_bmodel* bm = nullptr;
   if (api->open(&desc, &oo, &bm) != 0) return check(false, path + ": open: " + api->last_error());
   const flyx_seq_layout exact{kCtx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};

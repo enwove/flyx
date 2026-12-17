@@ -1885,17 +1885,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     *out = p.release();
     return 0;
   }
-  // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
-  // An explicit order overrides the legacy option. Explicit layer-major plans keep their exact layout
-  // alongside shared legacy buffers so lowering or running another plan cannot reconfigure them.
-  const bool layer_major_auto = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_takes(m, nullptr);
-  const bool layer_major = prog->phase == FLYX_PHASE_PREFILL &&
-                           (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER ||
-                            (prog->order == FLYX_PROGRAM_ORDER_AUTO && layer_major_auto));
-  const int legacy_sub_rows = layer_major_sub_rows(m);
-  const bool layered = layer_major && (explicit_layer || legacy_sub_rows > 0);
-  if (!explicit_layer && layered && !prefill_sub_rows_valid(prog->max_rows, legacy_sub_rows, m->prefill_align))
-    return fail("lower: prefill_layer_major sub-pass width does not fit the recurrence alignment");
+  // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.  Only an
+  // explicit layer-by-layer program runs one; its plan keeps its exact layout alongside the shared buffers so lowering
+  // or running another plan cannot reconfigure them.
+  const bool layer_major = prog->phase == FLYX_PHASE_PREFILL && prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+  const bool layered = layer_major;
   if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
                 std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
@@ -2061,13 +2055,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
           if (m->layer_major.sub_rows) m->prefill_rows = 0;  // laid out for shallower banks: ensure_prefill_rows again
         }
         m->layer_major.depths = true;
-      } else if (m->opt.prefill_layer_major != 0 && m->verbose) {
-        std::string why;
-        if (!layer_major_takes(m, &why))
-          std::fprintf(stderr, "flyx-cuda: prefill passes run as one, not layer-major: %s\n", why.c_str());
       }
-      const std::optional<bool> force_lm = p->pass_by_pass ? std::optional<bool>(false) : std::nullopt;
-      if (const int rc = ensure_prefill_rows(m, prog->max_rows, force_lm); rc != 0) return rc;
+      if (const int rc = ensure_prefill_rows(m, prog->max_rows); rc != 0) return rc;
       if (m->verbose && m->layer_major.sub_rows)
         std::fprintf(stderr,
                      "flyx-cuda: prefill passes of up to %d rows layer-major in sub-passes of %d rows (banks %d/%d/%d)\n",

@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <optional>
 
-#include "core/interfaces/options.h"
 
 namespace flyx::plan {
 
@@ -31,7 +30,7 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
   return api->lower(bm, &pp, out);
 }
 
-bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, const std::string& backend_options,
+bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, const std::string& /*backend_options*/,
                                 int rows, bool allow_layered, std::string* err) {
   if (rows <= 0 || !api || !bm) return false;
   flyx_backend_abilities raw{};
@@ -41,8 +40,6 @@ bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, co
   if (allow_layered) {
     const bool layered_reported = (raw.orders & (1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)) != 0;
     if (layered_reported && rows <= raw.max_layer_by_layer_rows) return false;
-    const std::string layer_major = interfaces::backend_opt_get(backend_options, "prefill_layer_major");
-    if (!layer_major.empty() && layer_major != "0") return false;
   }
   if (err)
     *err = "--prefill-chunk " + std::to_string(rows) + " rows exceeds the limit of " + std::to_string(launch) +

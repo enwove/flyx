@@ -2,7 +2,6 @@
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/runtime/commit_room.h"
-#include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>

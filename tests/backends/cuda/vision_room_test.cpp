@@ -154,7 +154,6 @@ void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm 
   oo.kv_fp8 = 0;
   oo.vision_device = vision_device;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
-  oo.options = "paged_skeleton=1";
   if (v.api->open(&vlm.desc, &oo, &v.bm) != 0) {
     check(false, v.name + ": open: " + v.api->last_error());
     return;
@@ -227,7 +226,6 @@ void borrow_keeps_session() {
   oo.kv_fp8 = 0;
   oo.vision_device = FLYX_VISION_DEV_GPU;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
-  oo.options = "paged_skeleton=1";
   if (api->open(&vlm.desc, &oo, &v.bm) != 0) {
     check(false, v.name + ": open: " + api->last_error());
     return;
@@ -316,7 +314,6 @@ void inputs_in_row_buffers() {
       oo.vision_device = FLYX_VISION_DEV_GPU;
       oo.vision_quant = FLYX_VISION_QUANT_EXACT;
     }
-    oo.options = "paged_skeleton=1";
     flyx_bmodel* bm = nullptr;
     if (api->open(&vlm.desc, &oo, &bm) != 0) {
       check(false, name + ": open: " + api->last_error());

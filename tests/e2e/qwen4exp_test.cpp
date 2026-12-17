@@ -231,8 +231,7 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
       check(!engine.forced_shape_active(),
             "qwen4exp zero-legacy guard: zero legacy forced_shape");
       flyx_memory_info mi{};
-      check(engine.api()->memory && engine.api()->memory(engine.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
-                !mi.reclaimable_pinned,
+      check(engine.api()->memory && engine.api()->memory(engine.bmodel(), &mi) == 0 && !mi.reclaimable_device,
             "qwen4exp zero-legacy guard: zero legacy migration credits");
     }
     const auto& desc = engine.model().desc();
@@ -1336,41 +1335,37 @@ void check_expert_load_reads(const Engine& e, const std::string& what) {
                             std::to_string(r.untaken_bytes) + " bytes, never taken)");
 }
 
-// Compare explicit and default packing, including refusal of the retired packer.
-// require direct packing and compare each destination plane, including the short tail.
+// Pack experts at publish (the only packer; the retired expert_pack option is unknown) and compare the tokens of the
+// core's reads with the mapping's.
 void test_expert_publish(const std::string& dir) {
   std::vector<int32_t> prompt;
   for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
   for (const std::string stem : {"qwen4exp_wide", "qwen4exp_nvfp4"}) {
     std::vector<int32_t> greedy, sampled;
-    for (const std::string pack : {"publish", "auto", "legacy"}) {
+    {
       Engine e;
       EngineOptions opt;
       opt.backend = "cuda";
       opt.backend_options = "head_cert=0,expert_profile=0";
-      if (pack != "auto") opt.backend_options += ",expert_pack=" + pack;
       opt.max_ctx = 128;
       opt.prefill_chunk = 32;
       opt.verbose = 1;
-      if (pack == "legacy") {
-        std::string err;
-        require(!e.load(dir + "/" + stem + ".gguf", opt, &err) && err.find("expert_pack") != std::string::npos,
-                stem + ": legacy packing must be refused");
-        continue;
-      }
       load_or_throw(e, dir + "/" + stem + ".gguf", opt, stem + " " + opt.backend_options);
       require(e.unified_manifest_load() && e.unified_loop_available(), stem + ": automatic tree load");
       require(e.packed_experts_at_publish(), stem + ": exercised the requested expert loading path");
-      auto g = fresh_generate(e, make_text_req(prompt, 24, false));
-      auto s = fresh_generate(e, make_text_req(prompt, 24, true));
-      require(!g.empty() && !s.empty(), stem + ": both requests generated tokens");
-      if (pack == "publish") {
-        greedy = std::move(g);
-        sampled = std::move(s);
-      } else {
-        check(g == greedy, stem + ": greedy with default and explicit expert publish");
-        check(s == sampled, stem + ": sampled with default and explicit expert publish");
-      }
+      greedy = fresh_generate(e, make_text_req(prompt, 24, false));
+      sampled = fresh_generate(e, make_text_req(prompt, 24, true));
+      require(!greedy.empty() && !sampled.empty(), stem + ": both requests generated tokens");
+    }
+    {
+      Engine e;
+      EngineOptions opt;
+      opt.backend = "cuda";
+      opt.backend_options = "head_cert=0,expert_profile=0,expert_pack=publish";
+      opt.max_ctx = 128;
+      std::string err;
+      require(!e.load(dir + "/" + stem + ".gguf", opt, &err) && err.find("unknown option") != std::string::npos,
+              stem + ": the retired expert_pack option is unknown: " + err);
     }
     // ABI 114: the core's reads of the file (EngineOptions::load_reads = 1, every range from the disk) kept from the
     // open that deferred the experts to the publish that packs them, the open's and the packing's reads one record:
@@ -1389,7 +1384,7 @@ void test_expert_publish(const std::string& dir) {
       Engine e;
       EngineOptions opt;
       opt.backend = "cuda";
-      opt.backend_options = "head_cert=0,expert_profile=0,expert_pack=publish";
+      opt.backend_options = "head_cert=0,expert_profile=0";
       opt.max_ctx = 128;
       opt.prefill_chunk = 32;
       opt.load_reads = reads;
@@ -1419,15 +1414,6 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     opt.prefill_chunk = 32;
     opt.max_ctx = 128;
     load_or_throw(e, path, opt, "qwen4exp_wide" + options);
-  };
-  auto estimate = [&](Engine& e, const std::string& options) {
-    const std::string all = base + options;
-    flyx_open_options oo{};
-    oo.options = all.c_str();
-    flyx_load_estimate est{};
-    require(e.api()->estimate_load && e.api()->estimate_load(&e.model().desc(), &oo, 8ull << 30, 16ull << 30, &est) == 0,
-            "estimate_load (" + options + ")");
-    return est;
   };
   const auto greedy = make_text_req(prompt, 24, false), sampled = make_text_req(prompt, 24, true);
   std::vector<int32_t> want, want_sampled;
@@ -1459,9 +1445,6 @@ void test_mapped_separate(const std::string& dir, bool fused) {
               std::to_string(sz1m.device - sz4.device) + " B <= " + std::to_string(kv_1m_aligned) +
               " B, host delta " + std::to_string(sz1m.host - sz4.host) + " B >= " +
               std::to_string(oracle_delta) + " B");
-    const auto est = estimate(full, "");
-    check(est.experts_per_layer == 32 && !est.cpu_experts,
-          "the estimate counts the separately stored experts (" + std::to_string(est.experts_per_layer) + " a layer)");
     // Non-NVFP4 Q8_0-down MoE GGUF (I=256, R=32 > 16): default moe_pairs_f16=auto stays off so prompt-pass logits
     // match moe_pairs_f16=0 (float32 pairs) bit for bit, while explicit moe_pairs_f16=1 rounds down pairs to binary16.
     auto pass_logits = [&](Engine& e) {
@@ -2327,8 +2310,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
     auto host_at_sink = [&](const char* options) {
       flyx_open_options sizing{};
       sizing.max_ctx = at_sink.max_ctx;
-      const auto skeleton = std::string("paged_skeleton=1,") + options;
-      sizing.options = skeleton.c_str();
+      sizing.options = options;
       flyx_bmodel* model = nullptr;
       require(api->open(&emulated.model().desc(), &sizing, &model) == 0, api->last_error());
       const std::unique_ptr<flyx_bmodel, decltype(api->close)> cleanup(model, api->close);
@@ -2431,8 +2413,7 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   auto size = [&](const std::string& options) {
     flyx_open_options open{};
     open.max_ctx = 32768;
-    const auto skeleton = "paged_skeleton=1," + options;
-    open.options = skeleton.c_str();
+    open.options = options.c_str();
     flyx_bmodel* m = nullptr;
     require(api->open(&mixed, &open, &m) == 0, api->last_error());
     const std::unique_ptr<flyx_bmodel, decltype(api->close)> owned(m, api->close);
@@ -2476,17 +2457,23 @@ void test_qsa_host(const std::string& dir, bool fused) {
   {
     const auto* api = full.api();
     const auto& desc = full.model().desc();
-    auto est_prec = [&](const char* opt_str) {
+    // The group keys' device bytes at a context long enough for their precision to outgrow the allocation granularity.
+    auto device_bytes = [&](const char* opt_str) {
       flyx_open_options oo{};
-      oo.max_ctx = 512;
+      oo.max_ctx = 1 << 20;
       oo.options = opt_str;
-      flyx_load_estimate est{};
-      require(api->estimate_load(&desc, &oo, 0, 0, &est) == 0, api->last_error());
-      return est.target_kv_bytes_per_position;
+      flyx_bmodel* m = nullptr;
+      require(api->open(&desc, &oo, &m) == 0, api->last_error());
+      const std::unique_ptr<flyx_bmodel, decltype(api->close)> owned(m, api->close);
+      const flyx_seq_layout l{oo.max_ctx, oo.max_ctx, FLYX_KV_READ_ALL};
+      flyx_seq_size size{};
+      require(api->seq_size(m, &l, &size) == 0, api->last_error());
+      return size.device;
     };
-    const uint64_t def_b = est_prec(""), fp8_b = est_prec("index_prec=fp8"), fp32_b = est_prec("index_prec=fp32");
+    const uint64_t def_b = device_bytes("qsa_host=0"), fp8_b = device_bytes("qsa_host=0,index_prec=fp8"),
+                   fp32_b = device_bytes("qsa_host=0,index_prec=fp32");
     check(def_b == fp8_b && def_b < fp32_b,
-          "default QSA group-key precision is fp8 (estimate " + std::to_string(def_b) + " B/pos == fp8 " +
+          "default QSA group-key precision is fp8 (" + std::to_string(def_b) + " device bytes == fp8 " +
               std::to_string(fp8_b) + " < fp32 " + std::to_string(fp32_b) + ")");
   }
   const auto want = fresh_generate(full, greedy), want_sampled = fresh_generate(full, sampled);
@@ -2650,7 +2637,7 @@ void test_qsa_host(const std::string& dir, bool fused) {
       eo.prefill_chunk = 32;
       load_or_throw(exact_kv, moe, eo, "qwen4_moe " + tag + " exact");
     }
-    // Packed host store actually reduces host RAM (both seq_size::host and estimate_load::qsa_host_bytes_per_position).
+    // Packed host store actually reduces host RAM (both seq_size::host and qsa_host_bytes_per_position).
     {
       const flyx_seq_layout lay{2048, 0, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
       flyx_seq_size sz_pk{}, sz_ex{};
@@ -2666,14 +2653,14 @@ void test_qsa_host(const std::string& dir, bool fused) {
       oo_pk.kv_fp8 = oo_ex.kv_fp8 = kv == FLYX_KV_FP8 ? 1 : 0;
       oo_pk.options = opt_pk.c_str();
       oo_ex.options = opt_ex.c_str();
-      flyx_load_estimate e_pk{}, e_ex{};
-      require(st_def.api()->estimate_load(&st_def.model().desc(), &oo_pk, 0, 0, &e_pk) == 0, st_def.api()->last_error());
-      require(exact_kv.api()->estimate_load(&exact_kv.model().desc(), &oo_ex, 0, 0, &e_ex) == 0,
+      uint64_t b_pk = 0, b_ex = 0;
+      require(st_def.api()->qsa_host_bytes_per_position(&st_def.model().desc(), &oo_pk, &b_pk) == 0,
+              st_def.api()->last_error());
+      require(exact_kv.api()->qsa_host_bytes_per_position(&exact_kv.model().desc(), &oo_ex, &b_ex) == 0,
               exact_kv.api()->last_error());
-      check(e_pk.qsa_host_bytes_per_position > 0 && e_pk.qsa_host_bytes_per_position < e_ex.qsa_host_bytes_per_position,
-            pfx + "estimate_load reports smaller qsa_host_bytes_per_position (" +
-                std::to_string(e_pk.qsa_host_bytes_per_position) + " < " +
-                std::to_string(e_ex.qsa_host_bytes_per_position) + ")");
+      check(b_pk > 0 && b_pk < b_ex,
+            pfx + "qsa_host_bytes_per_position is smaller for the packed store (" + std::to_string(b_pk) + " < " +
+                std::to_string(b_ex) + ")");
     }
     const auto g_small = fresh_generate(st_small, greedy), s_small = fresh_generate(st_small, sampled);
     check(fresh_generate(st_def, greedy) == g_small && fresh_generate(st_def, sampled) == s_small,
@@ -2786,49 +2773,13 @@ void test_qsa_host(const std::string& dir, bool fused) {
     o_auto.kv_fp8 = o_want.kv_fp8 = kv_mode == FLYX_KV_FP8 ? 1 : 0;
     o_auto.options = "qsa_host=1";
     o_want.options = s_want.c_str();
-    flyx_load_estimate est_auto{}, est_want{};
-    require(e_auto.api()->estimate_load(&e_auto.model().desc(), &o_auto, 0, 0, &est_auto) == 0,
+    uint64_t b_auto = 0, b_want = 0;
+    require(e_auto.api()->qsa_host_bytes_per_position(&e_auto.model().desc(), &o_auto, &b_auto) == 0,
             e_auto.api()->last_error());
-    require(e_want.api()->estimate_load(&e_want.model().desc(), &o_want, 0, 0, &est_want) == 0,
+    require(e_want.api()->qsa_host_bytes_per_position(&e_want.model().desc(), &o_want, &b_want) == 0,
             e_want.api()->last_error());
-    check(est_auto.qsa_host_bytes_per_position > 0 &&
-              est_auto.qsa_host_bytes_per_position == est_want.qsa_host_bytes_per_position,
-          "auto's host bytes a position are " + std::string(want) + "'s over a " + kv_name + " cache (" +
-              std::to_string(est_auto.qsa_host_bytes_per_position) + ")");
-    // The unstaged fetch's pricing comes from the backend: its scoring tile and its measured rate (ABI 74).
-    double fetch = 0;
-    const int fetched = e_auto.api()->qsa_fetch_rate
-                            ? e_auto.api()->qsa_fetch_rate(&e_auto.model().desc(), &o_auto, &fetch)
-                            : -1;
-    check(est_auto.qsa_tile_rows > 0 && fetched == 0 && fetch > 0,
-          "estimate_load reports the QSA fetch's tile (" + std::to_string(est_auto.qsa_tile_rows) +
-              " rows) and qsa_fetch_rate measures it (" + std::to_string(fetch / 1e6) + " GB/s, " + kv_name + ")");
-  }
-  // Unified transient scratch pool: own.gathered, index_scores/select_scratch, qsa_spill+own.part, and logits/cz/ci
-  // share one pool (not summed). On qwen4_moe (group=4, nh=16, hd=64 -> own.part ~4.1 MiB; kIndexTileMax=512 capped
-  // at 32 MiB -> tile=512 at 4K = 2.0 MiB, tile=511 at 64K = 31.9 MiB), growing ctx from 4K to 64K grows index_scores
-  // alone by ~29.9 MiB; without pooling, session_bytes must grow by strictly more than that, while with pooling
-  // own.part already covers the first ~4.1 MiB of the pool.
-  {
-    auto est_ctx = [&](int ctx) {
-      flyx_open_options oo{};
-      oo.max_ctx = ctx;
-      oo.kv_fp8 = 1;
-      flyx_load_estimate est{};
-      require(full.api()->estimate_load(&full.model().desc(), &oo, 0, 0, &est) == 0, full.api()->last_error());
-      return est.session_bytes;
-    };
-    auto idx_scores_bytes = [](int ctx) {
-      const uint64_t stride = uint64_t(ctx / 4) + 1;
-      const uint64_t fit = (32ull << 20) / (stride * sizeof(float));
-      const uint64_t tile = std::clamp<uint64_t>(fit, 16, 512);
-      return tile * stride * sizeof(float);
-    };
-    const uint64_t s4 = est_ctx(4096), s64 = est_ctx(65536);
-    const uint64_t idx_score_delta = idx_scores_bytes(65536) - idx_scores_bytes(4096);
-    check(s64 > s4 && (s64 - s4) < idx_score_delta,
-          "transient scratch pool aliases own.part with index_scores on qwen4_moe (64K - 4K = " +
-              std::to_string(s64 - s4) + " B < index_scores delta " + std::to_string(idx_score_delta) + " B)");
+    check(b_auto > 0 && b_auto == b_want, "auto's host bytes a position are " + std::string(want) + "'s over a " +
+                                              kv_name + " cache (" + std::to_string(b_auto) + ")");
   }
   {
     auto mo = opts(small + ",head_cert=0,expert_path=mapped", "mtp");

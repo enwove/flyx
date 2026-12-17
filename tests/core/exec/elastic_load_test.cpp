@@ -227,7 +227,6 @@ int main(int argc, char** argv) {
   delegated.place_weights = nullptr;
   delegated.enter_prefill = nullptr;
   delegated.enter_decode = nullptr;
-  delegated.clear_resources = nullptr;
   delegated.open = refuse_dflash;
   delegated.last_error = [] { return "Not enough VRAM for DFlash2"; };
   flyx_test_delegate(&delegated);

@@ -113,12 +113,9 @@ inline bool session_kv_geometry_from(const flyx_seq_size& size, const int32_t* h
   return true;
 }
 
-// The backend offers ABI 113's seq_kv_geometry (its table is of that ABI or later, long enough, and the entry is set).
+// The backend offers seq_kv_geometry (its table is of this ABI, whole, and the entry is set).
 inline bool seq_kv_geometry_available(const flyx_backend_api* api) {
-  return api && api->abi_version >= 113u &&
-         api->struct_size >=
-             uint32_t(offsetof(flyx_backend_api, seq_kv_geometry) + sizeof(api->seq_kv_geometry)) &&
-         api->seq_kv_geometry != nullptr;
+  return flyx_backend_abi_compatible(api) && api->seq_kv_geometry != nullptr;
 }
 
 // The geometry of a session of `layout` (its paged_kv as the caller set it), from the backend's dry build: *out its

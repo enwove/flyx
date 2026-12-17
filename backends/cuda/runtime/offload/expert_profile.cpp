@@ -285,15 +285,15 @@ bool merge_expert_profile(const std::filesystem::path& file, uint64_t fingerprin
   }
 }
 
-void DecodeExpertProfile::describe_layer(bool enabled, const std::string& profile_option, bool verbose, bool log_router,
-                                         int gate, int down, size_t n_experts,
+void DecodeExpertProfile::describe_layer(const std::string& profile_option, bool verbose, bool log_router, int gate,
+                                         int down, size_t n_experts,
                                          const std::array<const flyx_tensor_view*, 4>& views,
                                          const flyx_tensor_view* up_view, const uint16_t* expert_prior) {
   verbose_ = verbose;
   auto [it, added] = layers_.try_emplace({gate, down}, n_experts);
   if (!added) return;
   LayerState& h = it->second;
-  enabled_ = enabled && profile_option != "0";
+  enabled_ = profile_option != "0";
   if (enabled_) {
     folder_ = expert_profile_folder(profile_option);
     if (expert_prior && std::any_of(expert_prior, expert_prior + n_experts, [](uint16_t v) { return v != 0; }))

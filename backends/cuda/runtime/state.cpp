@@ -318,7 +318,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({f->hidden, f->inter, f->lora.rank});
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       has_rel_attn = true;
-      if ((m->skeleton_mode || !m->opt.layer_residency.empty()) && r->post_conv)
+      if (r->post_conv)
         n.pending_post_conv_weights = std::max(n.pending_post_conv_weights, size_t(r->hidden) * r->conv);
       const int q_dim = r->nh * r->hd, kv_dim = r->nkv * r->hd;
       n.proj = std::max({n.proj, 2 * q_dim + r->nh * r->d_rel, kv_dim, r->nh});
@@ -337,7 +337,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       lora_part(3, r->lora.rank, r->hidden, q_dim);
       ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank, r->lora.rank});
     } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
-      if ((m->skeleton_mode || !m->opt.layer_residency.empty()) && e->post_conv)
+      if (e->post_conv)
         n.pending_post_conv_weights = std::max(n.pending_post_conv_weights, size_t(e->hidden) * e->conv);
       n.proj = std::max({n.proj, e->n_experts, 2 * e->shared_inter});
       n.act = std::max(n.act, e->shared_inter);
@@ -729,6 +729,25 @@ RowView rows_of(flyx_seq* s, RowBufs* bufs) {
 
 bool residual16_model(flyx_bmodel* m);  // regions/layers.cpp
 
+const char* layer_major_refusal(const flyx_model_desc& d) {
+  auto adapted = [](const auto& linears) {
+    return std::any_of(std::begin(linears), std::end(linears), [](const flyx_lora& lora) { return lora.rank > 0; });
+  };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    if ((b.kind == FLYX_BLOCK_MTP && !b.mtp.has_hc) || b.kind == FLYX_BLOCK_KV_SHARED_MTP ||
+        b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV)
+      return "an MTP, EAGLE-4 or DV drafter";
+    // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
+    // at a time.
+    if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";
+    if ((b.kind == FLYX_BLOCK_ATTN && adapted(b.attn.lora)) || (b.kind == FLYX_BLOCK_MLP && adapted(b.mlp.lora)) ||
+        (b.kind == FLYX_BLOCK_REL_ATTN && adapted(b.rel_attn.lora)) || (b.kind == FLYX_BLOCK_MOE && adapted(b.moe.lora)))
+      return "adapters";
+  }
+  return nullptr;
+}
+
 bool layer_major_model_takes(flyx_bmodel* m, std::string* why) {
   auto no = [&](const char* reason) {
     if (why) *why = reason;
@@ -736,33 +755,6 @@ bool layer_major_model_takes(flyx_bmodel* m, std::string* why) {
   };
   if (m->layer_major_model_refusal) return no(m->layer_major_model_refusal);
   return true;
-}
-
-bool layer_major_takes(flyx_bmodel* m, std::string* why) {
-  if (m->opt.prefill_layer_major == 0) {
-    if (why) *why = "option prefill_layer_major is off";
-    return false;
-  }
-  return layer_major_model_takes(m, why);
-}
-
-int layer_major_sub_rows(const flyx_bmodel* m) {
-  const int o = m->opt.prefill_layer_major;
-  const int sub = o == kLayerMajorAuto ? 0 : o;
-  return std::clamp(sub, 0, m->prefill_launch_rows);
-}
-
-int layer_major_group_limit(const flyx_bmodel* m) {
-  // Outer groups use the sequence's position range. The context must still leave room for a decode round.
-  return std::max(m->prefill_launch_rows, std::max(0, m->max_ctx) - FLYX_MAX_ROWS);
-}
-
-int explicit_layer_major_sub_rows(flyx_bmodel* m) {
-  if (!layer_major_takes(m, nullptr)) return 0;
-  for (const Block& block : m->blocks)
-    if (const auto* a = std::get_if<RelAttnBlock>(&block); a && a->window) return 0;
-  const int sub = layer_major_sub_rows(m);
-  return sub >= kMinLayerMajorSubRows ? sub : 0;
 }
 
 RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBufs& b, int slot, int first_row) {
@@ -1681,11 +1673,8 @@ size_t qsa_stage_layout_bytes(const flyx_bmodel* m) {
   return qsa_stage_parts(m).bytes;
 }
 
-LayerMajor layer_major_for_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt) {
-  if (force_layer_major == false || !layer_major_takes(m, nullptr))
-    return prefill_layout(m, rows, 0, m->layer_major);
-  return prefill_layout(m, rows, layer_major_sub_rows(m), m->layer_major);
-}
+// The shared prefill buffers run passes as one: no layer-major sub-passes.
+LayerMajor layer_major_for_rows(flyx_bmodel* m, int rows) { return prefill_layout(m, rows, 0, m->layer_major); }
 
 // The buffers of `rows` rows carved from `base` (a vision model's multimodal inputs among them), the scratch header a
 // strata session's use dirties noted.
@@ -1725,9 +1714,9 @@ constexpr int kSlabRows = 4096;
 // PagedRuntime's DevicePool: shrinking returns excess granules to DevicePool immediately; growing reuses idle pool
 // granules before asking the driver for more, and reserves VA for kSlabRows so request plans resize in place.
 // Without VMM, falls back to cudaMalloc.
-void make_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt) {
+void make_prefill_rows(flyx_bmodel* m, int rows) {
   const audit::Scope audit_scope("workspace", "prefill rows");
-  const LayerMajor lm = layer_major_for_rows(m, rows, force_layer_major);
+  const LayerMajor lm = layer_major_for_rows(m, rows);
   const size_t total = prefill_carried_bytes(m, rows, lm, nullptr);
   const size_t need_all = prefill_layout_bytes(m, rows, lm, nullptr);
   if (vmm_supported()) {
@@ -1872,32 +1861,6 @@ void report_prefill_widths(flyx_bmodel* m, flyx_backend_abilities& out) {
   out.orders = 1u << FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   out.prefill_launch_rows = std::min(m->prefill_launch_rows, kMaxPrefillRows);
   out.max_pass_by_pass_rows = widest_prefill(m, std::min(ctx_limit, out.prefill_launch_rows), 0, budget);
-  out.layer_by_layer_sub_pass_rows = explicit_layer_major_sub_rows(m);
-  if (out.layer_by_layer_sub_pass_rows > 0) {
-    out.orders |= 1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
-    out.max_layer_by_layer_rows = widest_prefill(m, ctx_limit, out.layer_by_layer_sub_pass_rows, budget);
-  }
-}
-
-int prefill_workspace_budget(flyx_bmodel* m, int32_t rows, int32_t order, flyx_prefill_workspace* out) try {
-  if (!m || !out) return fail("prefill_workspace: null argument");
-  *out = {};
-  std::lock_guard lock(m->prefill_mu);
-  int sub = 0;
-  if (order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER) {
-    sub = explicit_layer_major_sub_rows(m);
-    if (sub <= 0 || rows <= sub || rows > layer_major_group_limit(m))
-      return fail("prefill_workspace: unsupported layer_by_layer width");
-  } else if (order != FLYX_PROGRAM_ORDER_PASS_BY_PASS || rows <= 0 ||
-             rows > std::min(m->prefill_launch_rows, kMaxPrefillRows)) {
-    // The pass-by-pass limit lower() enforces (also abilities' prefill_launch_rows), so a
-    // successful quote implies lower() accepts the width.
-    return fail("prefill_workspace: unsupported order or pass width");
-  }
-  *out = {workspace_bytes(m, rows, sub), workspace_budget(m)};
-  return 0;
-} catch (const std::exception& e) {
-  return fail(e.what());
 }
 
 void init_qsa_stage_shape(flyx_bmodel* m) {
@@ -2064,58 +2027,15 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
       [&](int w) -> uint64_t { return uint64_t(prefill_rows_bytes(m, w)); }, out_fixed, out_row);
 }
 
-namespace {
-// Whether a prefill pass moves weights over the link, or hands experts to the CPU, before it computes.  Where the paged
-// runtime holds the weights (a skeleton load's: every MoE skeleton has CPU workers, which serve host-tier experts
-// alone), the live plan says: a weight object it leaves off the device.  Elsewhere any CPU dispatch does (the offload
-// runtime's streamed layers, cold experts on the CPU or on mapped pages).  An embedding table in host memory is no
-// such weight (a pass gathers its tokens' rows alone).
-bool passes_move_weights(const flyx_bmodel* m) {
-  if (!m->skeleton_mode || !m->paged || !m->paged->has_plan()) return m->cpu_dispatch() != nullptr;
-  const auto& table = m->paged->objects();
-  for (size_t i = 0; i < table.size(); ++i) {
-    const auto& rec = table.get(int(i));
-    using paged::ObjectClass;
-    const bool weight = rec.kind == ObjectClass::dense_weights || rec.kind == ObjectClass::expert_group ||
-                        rec.kind == ObjectClass::head_weights || rec.kind == ObjectClass::drafter_weights;
-    if (rec.active && weight && !m->paged->is_resident_object(int(i))) return true;
-  }
-  return false;
-}
-}  // namespace
-
-int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
-                          int32_t n_out) {
-  // The MXFP4 expert pass kernels' tiles change with the rows an expert gets, and CUDA loads a kernel's module on its
-  // first launch (gpt-oss-20b on an RTX PRO 6000: 106.6 ms for its first pass of more than 384 rows, 32.5 ms once
-  // loaded): passes of 256 rows, then twice as many up to the longest, past the rows already prefilled.  None where
-  // the driver loaded every module with the context (CUDA_MODULE_LOADING=EAGER: lazy_module_loading), a first launch
-  // then waiting for none.  None where a pass moves weights over the link first (passes_move_weights: seconds a pass
-  // for gpt-oss-120b's experts beside a 32 GB GPU, for tens of ms of a first prompt's).  Other models' kernels change
-  // with the rows too (the tuning tables' GEMM tiles past 128 rows; at 512 the GEMMs' of NVFP4 inputs and, over FP8
-  // caches, the grouped flash kernel's), but their first prompt gains 0 to 3 ms for seconds of load (Qwen3.8-27B
-  // UD-IQ3_XXS: 3.6 s on an RTX PRO 6000, 12.3 s on an A100 80GB).
-  if (!m || !out || n_out < 1 || longest < 1 || align < 1 || !m->need.moe_mxfp4 || passes_move_weights(m) ||
-      !lazy_module_loading())
-    return 0;
-  longest = std::min(longest, m->prefill_launch_rows);
-  int32_t n = 0;
-  for (int64_t rows = 256; rows < 2 * int64_t(longest) && n < n_out; rows *= 2) {
-    const int32_t len = int32_t(std::min<int64_t>(rows, longest)) / align * align;
-    if (len > prefilled && (n == 0 || len > out[n - 1])) out[n++] = len;
-  }
-  return n;
-}
-
 // The prefill buffers all sessions share, for passes of up to `rows` rows: a
 // wider plan replaces them; sessions only borrow them during a pass.  Allocated
 // from one VMM slab when the driver supports VMM so tiered strata pools can
 // share the same physical memory during decode.
-int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major) {
+int ensure_prefill_rows(flyx_bmodel* m, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
   if (device_lost()) return fail_device_lost();
   if (!m->prefill_plans.empty()) rows = std::max(rows, *m->prefill_plans.rbegin());
-  const bool want_lm = layer_major_for_rows(m, rows, force_layer_major).sub_rows > 0;
+  const bool want_lm = layer_major_for_rows(m, rows).sub_rows > 0;
   // Wider: always.  Narrower: only over VMM, in place via PoolVmmBuf (make_prefill_rows); without it the
   // buffers stay as wide as the widest plan lowered (one allocation). Mode changes (layer_major vs pass_by_pass)
   // always rebuild to honor explicit program order.
@@ -2124,7 +2044,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_laye
     return 0;
   const int had = m->prefill_rows;
   try {
-    make_prefill_rows(m, rows, force_layer_major);
+    make_prefill_rows(m, rows);
     if (m->qsa_stage_cap_bytes > 0) ensure_qsa_stage(m, /*allow_oom=*/false);
   } catch (const InvalidDeviceMapping& e) {
     return fail_exception(e);
@@ -2133,7 +2053,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_laye
     // Refused: the buffers the plans alive had, made again where they were (a request plan's width refused while
     // serving left none, and the next prefill read a null buffer); none where even those find no room now.
     if (had > 0 && had != rows) try {
-        make_prefill_rows(m, had, force_layer_major);
+        make_prefill_rows(m, had);
       } catch (const InvalidDeviceMapping& rollback) {
         return fail_exception(rollback);
       } catch (const std::exception&) {
@@ -2501,7 +2421,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   if (device_lost()) return fail_device_lost();
   // Every sequence, a capture-only one (count_round_graphs) too: its rounds would visit MoE layers that hold no planes
   // yet.  seq_size prices the plans no session counted at their ceiling until the pack (graphs.cpp), never asking.
-  if (!m->deferred_expert_weights.empty() || m->skeleton != nullptr)
+  if (m->skeleton != nullptr)
     return fail("seq_new: publish the load resource plan to pack expert weights before opening a sequence");
   // Sample the WDDM pinned budget once so dry-run sizing and real allocation choose the identical hybrid split.
   const uint64_t pinned_budget = kv_pinned_budget(m->opt);
@@ -2738,7 +2658,6 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
                      m->prefill_embeds_cap * sizeof(float) +
                      m->prefill_embed_rows_cap * sizeof(int32_t) +
                      m->prefill_pos3d_cap * sizeof(int32_t);
-    out->workspace_kept = 0;
   }
   size_t fr = 0, tot = 0;
   if (!gpu_memory(&fr, &tot)) return fail("cudaMemGetInfo failed");
@@ -2746,10 +2665,9 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->total = tot;
   out->process = gpu_process_memory();
   out->reserve_floor = device_reserve_floor();
-  // Query live WDDM local-segment headroom whenever WDDM budget or paged residency/Pool is active so temporary
-  // prefill allocations and the solver share the exact same live DXGI limit.
-  if (m->opt.wddm_budget || m->skeleton_mode || !m->opt.layer_residency.empty() || m->paged)
-    out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
+  // Live WDDM local-segment headroom (every load's paged residency) so temporary prefill allocations and the solver
+  // share the exact same live DXGI limit.
+  out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
   out->granularity = vmm_piece_bytes();
   // Exclude live external PoolVmmBuf allocations (session Strata scratch / SparseKvFetcher + persistent
   // workspace prefill_vmm / qsa_stage_vmm, already accounted in session / workspace) from reclaimable paged_device.
@@ -2762,7 +2680,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
                                   uint64_t(m->paged->transfer_engine().total_accounted_pinned_bytes()))
                                : m->pinned_weight_bytes.load(std::memory_order_relaxed);
   out->paged_pageable = m->pageable_weight_bytes.load(std::memory_order_relaxed);
-  out->reclaimable_device = out->reclaimable_pinned = 0;
+  out->reclaimable_device = 0;
   return 0;
 }
 
@@ -4234,10 +4152,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     }
     if (dv) CK(create_stream_flags(&s->dv.body, cudaStreamNonBlocking));
     s->dv.skip_noop = m->opt.dv_conditional;
-    const bool time_hybrid = m->opt.expert_hybrid_share == -3 && m->cpu_workers() &&
-                             !m->ddr.points.empty();
-    if (time_hybrid) s->hybrid_timing = std::make_unique<flyx_seq::TimedHybridRound[]>(kRing);
-    for (auto& e : s->ev) CK(create_event_flags(&e, time_hybrid ? cudaEventDefault : cudaEventDisableTiming));
+    for (auto& e : s->ev) CK(create_event_flags(&e, cudaEventDisableTiming));
     CK(create_event_flags(&s->idle_ev, cudaEventDisableTiming));
     CK(create_event_flags(&s->ready_ev, cudaEventDisableTiming));
     if (s->arena_dev_bytes > 0) {
@@ -4285,9 +4200,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     int g_rows = 0;
     if (m->opt.expert_gather && paged_gather_bytes(m, 1) > 0) {
       const int planned = std::min(FLYX_MAX_ROWS, std::max(1, m->round_rows));
-      if (paged::has_paged_weights(m) || m->skeleton_mode) {
-        g_rows = paged::max_paged_gather_rows(m, planned);
-      }
+      g_rows = paged::max_paged_gather_rows(m, planned);
     }
     s->own.gather_rows = g_rows;
   }

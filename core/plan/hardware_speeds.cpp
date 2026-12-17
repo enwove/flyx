@@ -349,10 +349,7 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
       const double t_g = hot + (1.0 - alpha) * t_gpu_full;
       const double t_c = alpha * t_cpu_work_full + handoff_base;
       const double t_split = std::max(t_g, t_c) + serial_hybrid_gpu_ms;
-      if (t_split < out.hybrid_split_ms) {
-        out.hybrid_split_ms = t_split;
-        out.hybrid_cpu_share = alpha;
-      }
+      out.hybrid_split_ms = std::min(out.hybrid_split_ms, t_split);
     }
   }
 

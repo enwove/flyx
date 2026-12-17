@@ -25,15 +25,8 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   *out = {};
   out->graph_captures = m->graph_captures.load(std::memory_order_relaxed);
   out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
-  bool has_paged_moe = false;
-  if (m->paged || m->skeleton_mode) {
-    for (const auto& b : m->blocks) {
-      if (std::holds_alternative<MoeBlock>(b)) {
-        has_paged_moe = true;
-        break;
-      }
-    }
-  }
+  const bool has_paged_moe =
+      std::any_of(m->blocks.begin(), m->blocks.end(), [](const Block& b) { return std::holds_alternative<MoeBlock>(b); });
   if (!has_paged_moe) return 0;  // nothing offloaded: no choice to report
   try {
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
@@ -107,63 +100,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     return 0;
   } catch (const std::exception& e) {
     return fail_exception(e, "plan_facts: ");
-  }
-}
-
-int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out) {
-  if (!m || !out) return -1;
-  if (device_lost()) return fail_device_lost();
-  *out = {};
-  out->hybrid_cap = out->hybrid_ceiling = -1;
-  HybridPool* pool = m->cpu_workers();
-  try {
-    if (plan) {
-      if (plan->hybrid_mode < -1) return fail("plan_apply: hybrid_mode must be -1 (keep), 0, 1, or 2");
-      if (plan->hybrid_mode > 0) {
-        if (plan->hybrid_mode != 1 && plan->hybrid_mode != 2)
-          return fail("plan_apply: hybrid_mode must be 0, 1, or 2");
-        if (!pool || !(pool->modes() & (1 << plan->hybrid_mode)))
-          return fail("plan_apply: this load does not hand visits in that hybrid mode (another needs another load)");
-      }
-      const bool needs_tuned = plan->hybrid_restart || plan->hybrid_start >= 0;
-      if (!pool || (needs_tuned && !pool->tuned()))
-        return fail("plan_apply: this load has no online hybrid take to seed or restart");
-      if (plan->hybrid_restart) {
-        if (!pool->restart(plan->hybrid_start, plan->hybrid_cap, plan->hybrid_mode > 0 ? plan->hybrid_mode : 0))
-          return fail("plan_apply: this load has no online hybrid take to seed or restart");
-      } else {
-        if (plan->hybrid_mode > 0)
-          for (int rows : {1, int(kHybridTakeWideRows)}) pool->set_mode(rows, plan->hybrid_mode == 2);
-        if (plan->hybrid_start >= 0 && !pool->seed(plan->hybrid_start))
-          return fail("plan_apply: this load has no online hybrid take to seed or restart");
-      }
-      m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
-    }
-    out->epoch = m->plan_epoch.load(std::memory_order_relaxed);
-    out->path = pool ? 2 : 0;
-    // Under ABI 90, FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT means cold execution does not pin the
-    // gpu_experts split (true for both mapped and Gate 4 hybrid; hybrid is timing-dependent rather than
-    // bit-invariant, with any dedicated enum value deferred to ABI 91).
-    out->expert_arithmetic = m->cpu_expert_arithmetic ? FLYX_EXPERT_ARITHMETIC_SPLIT_DEPENDENT
-                                                     : FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT;
-    if (pool) {
-      const HybridTuner::Stats s = pool->tune_stats();
-      out->tuned = pool->tuned();
-      out->hybrid_cap = s.cap;
-      out->hybrid_ceiling = pool->ceiling();
-      out->hybrid_low = s.low;
-      out->hybrid_high = s.high;
-      out->hybrid_visits = s.visits;
-      out->hybrid_plain_rounds = s.plain_rounds;
-      out->hybrid_mode = hybrid_mode_of(pool, 1);
-      out->hybrid_mode_wide = hybrid_mode_of(pool, kHybridTakeWideRows);
-      out->hybrid_modes = pool->modes();
-      out->hybrid_mode_trials = s.mode_trials;
-      out->hybrid_mode_moves = s.mode_moves;
-    }
-    return 0;
-  } catch (const std::exception& e) {
-    return fail_exception(e, "plan_apply: ");
   }
 }
 

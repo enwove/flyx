@@ -185,9 +185,9 @@ void test_over_load_reads(const std::filesystem::path& path) {
   check(rep.repeated == 1 && rep.repeated_bytes == 4096, "and counted the bytes it read twice");
 }
 
-// expert_pack=publish (ABI 114): one LoadReads given to the open (its loader's FileReads, gone when the open returns),
-// kept with its idle buffers released, and given again, the same object, to the phase-2 publish whose packer (a
-// FileReads of its own) reads the experts the open deferred.  Each phase's bytes are the file's, a buffer a ticket
+// One LoadReads kept across two load phases: given to the first (its loader's FileReads, gone when it returns), kept
+// with its idle buffers released, and given again, the same object, to the phase-2 publish whose packer (a
+// FileReads of its own) reads the rest.  Each phase's bytes are the file's, a buffer a ticket
 // holds outlives a release, the one record has both phases' bytes with none read twice, and a packer unwound by an
 // exception mid-layer ends every ticket it began (the queued ones untaken, the one in hand served).
 void test_kept_from_open_to_publish(const std::filesystem::path& path) {

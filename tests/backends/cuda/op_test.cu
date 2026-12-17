@@ -47,7 +47,6 @@ void test_qsa_all() {
   test_qsa_score_tc_bits();
   test_qsa_score_vec();
   test_qsa_store_bits();
-  test_qsa_fetch_probe();
   for (bool overflow : {false, true}) {
     test_qsa_cache(false, overflow);
     test_qsa_cache(true, overflow);

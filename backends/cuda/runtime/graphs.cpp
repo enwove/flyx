@@ -202,22 +202,6 @@ GraphSize graph_size(cudaGraph_t g, const GraphPrices& price) {
   return out;
 }
 
-bool lazy_module_loading() {
-  static const bool lazy = [] {
-    using LoadingMode = CUresult (*)(CUmoduleLoadingMode*);
-    void* p = nullptr;
-    cudaDriverEntryPointQueryResult q{};
-    if (cudaGetDriverEntryPointByVersion("cuModuleGetLoadingMode", &p, 12000, cudaEnableDefault, &q) != cudaSuccess ||
-        q != cudaDriverEntryPointSuccess || !p) {
-      cudaGetLastError();
-      return true;
-    }
-    CUmoduleLoadingMode mode{};
-    return reinterpret_cast<LoadingMode>(p)(&mode) != CUDA_SUCCESS || mode != CU_MODULE_EAGER_LOADING;
-  }();
-  return lazy;
-}
-
 void load_graph_kernels(cudaGraph_t g) {
   static std::mutex mu;
   static std::unordered_set<void*> loaded;  // a module loads once a process: each kernel asked once
@@ -312,7 +296,7 @@ void count_round_graphs(flyx_bmodel* m) {
 // captures the real graphs, and load checks the committed session budget again with those counts.
 constexpr size_t kPendingNodeKernels = 16, kPendingNodeForks = 2, kPendingNodeCopies = 1, kPendingGraphOthers = 4;
 
-bool experts_pending(const flyx_bmodel* m) { return !m->deferred_expert_weights.empty() || m->skeleton != nullptr; }
+bool experts_pending(const flyx_bmodel* m) { return m->skeleton != nullptr; }
 
 size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const PlanGraph& g) {
   const GraphPrices price = m->graph_prices.kernel ? m->graph_prices : graph_prices(0);
@@ -420,12 +404,10 @@ size_t graph_keep(const flyx_seq& s, bool count) {
       round = bytes + (branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
               branches * (others * kGraphOtherBytes + fork_bytes);
     }
-    // Keep room for the round's plain graph (when per-token timed) and both gate|up-only and whole-pair graphs
-    // (when dynamic hybrid tuning can switch modes) beside each other without evicting during mode switches.
+    // Keep room for both gate|up-only and whole-pair graphs (where the load can switch modes) beside each other
+    // without evicting during mode switches.
     const bool hybrid_down = m->hybrid_down();
-    const bool hybrid_timed =
-        m->opt.expert_hybrid_share == -3 && m->cpu_workers() && !m->ddr.points.empty();
-    room += (1 + size_t(hybrid_timed) + size_t(hybrid_down)) * round;
+    room += (1 + size_t(hybrid_down)) * round;
     most = std::max(most, round);
   }
   // And a share of a batch graph beside them, so that a session going from rounds alone to rounds with another and

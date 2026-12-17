@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
   }
 
   check(api->memory(bm, &after) == 0 && before.workspace == after.workspace &&
-            before.workspace_kept == after.workspace_kept && before.weights == after.weights,
+            before.weights == after.weights,
         "probes preserve live model memory");
   const auto graph_after = capture_round();
   check(graph_after.held == graph_before.held && graph_after.params_most == graph_before.params_most &&

@@ -2309,7 +2309,7 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
       pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true);
   CHECK(r1_p3.best == ColdStrategy::cpu_overlap || r1_p3.best == ColdStrategy::hybrid_split);
   CHECK(r1_p3.cpu_overlap_ms < r1_p3.gpu_mapped_ms * 0.5);
-  CHECK(std::isfinite(r1_p3.hybrid_split_ms) && r1_p3.hybrid_cpu_share > 0.0 && r1_p3.hybrid_cpu_share < 1.0);
+  CHECK(std::isfinite(r1_p3.hybrid_split_ms));
 
   const ColdMoeCost r8_p3 =
       pcie3.price_cold_moe_ms(8, 0.12, 16.2e6, 94.4e6, 6.0, 65536, /*allow_cpu=*/true);

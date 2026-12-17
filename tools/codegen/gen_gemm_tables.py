@@ -115,7 +115,7 @@ are compiled for MOE_DP4A_TYPES alone, so only the rules naming those types may
 pick another.  Every one gives the same bits.
 
 Prefill passes of an automatic size wider than the engine's own
-(``wide_prefill``, flyx_load_estimate::wide_prefill_rows): for a model whose
+(``wide_prefill``, backend.h wide_prefill_for): for a model whose
 MoE layers' experts take the MXFP4 expert pass kernels (backend.h:
 mxfp4_pass_model), passes of ``rows`` rows where an expert gets ``expert_rows``
 = [lo, hi] rows of such a pass on average (rows * top_k / n_experts), from

@@ -406,7 +406,6 @@ void test_qsa_score_tc_bits();
 void test_qsa_score_vec();
 void test_qsa_cache(bool fp8, bool overflow);
 void test_qsa_store_bits();
-void test_qsa_fetch_probe();
 void test_ple();
 void test_gdn(const GdnDims d, const int rows, const double tol);
 void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const double tol);

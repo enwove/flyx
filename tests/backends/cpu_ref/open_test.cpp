@@ -5,8 +5,8 @@
 // 43) on any MLP but a plain one (SwiGLU added as it is) and on an attention block with a norm after o, and a layer
 // scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
 // MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
-// own), an adapter of rank 4 on each of its linears where asked.  And what it counts as a target layer once open
-// (layer_ready), on a model of several blocks (BesideExpertsModel).
+// own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
+// once open (BesideExpertsModel).
 #include <cstdio>
 #include <memory>
 #include <string>
@@ -65,9 +65,8 @@ struct AttnModel : OneBlock {
 };
 
 // A target layer whose MoE block runs an MLP beside its experts (attention, that MLP, the experts), one that reads
-// the first's K/V (attention, an MLP), and a kv-shared MTP drafter of one layer on that K/V: what layer_ready counts
-// as the target's layers, as the core's layer table and the CUDA backend count them, and that a layer is ready
-// without the k or v its attention does not have.  Opened and counted, never run: an expert stack is a matrix here.
+// the first's K/V (attention, an MLP), and a kv-shared MTP drafter of one layer on that K/V: what the reference reports
+// of its cold experts once open.  Opened, never run: an expert stack is a matrix here.
 struct BesideExpertsModel : OneBlock {
   static constexpr int kVocab = 16, kExperts = 4;
   enum {
@@ -117,7 +116,7 @@ struct BesideExpertsModel : OneBlock {
     blocks[kAttn] = attention(false);
     blocks[kMlp] = mlp();
     blocks[kMoe].kind = FLYX_BLOCK_MOE;
-    flyx_moe_block& e = blocks[kMoe].moe;  // what open and layer_ready read of it
+    flyx_moe_block& e = blocks[kMoe].moe;  // what open reads of it
     e.hidden = kHidden;
     e.inter = kInter;
     e.n_experts = kExperts;
@@ -224,10 +223,6 @@ int main() {
     if (api->open(&model.desc, &opts, &bm) != 0) {
       check(false, what + ": opens (refused: " + api->last_error() + ")");
     } else {
-      check(flyx_backend_has_layer_ready(api) && api->layer_ready(bm, 0) == 1 && api->layer_ready(bm, 1) == 1 &&
-                api->layer_ready(bm, 2) == 0,
-            what + ": two target layers, each ready (the MLP in its experts' layer, no v where it is k's projection, "
-                   "no k or v on another's K/V; the drafter's layer no target's)");
       // ABI 112: no layer of the reference splits its experts between devices: it reports none, and refuses a plan
       // that hands the CPU cold experts while still taking the same plan without that.
       uint32_t caps[4] = {7u, 7u, 7u, 7u}, n_layers = 9u;

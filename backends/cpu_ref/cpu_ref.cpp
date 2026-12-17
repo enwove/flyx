@@ -81,11 +81,6 @@ struct RefModel {
   // Option vision_room=N (tests): the encoder holds N patches of one image, as a GPU short of memory would, so a test
   // caps an image without one (vision_room).  -1: no bound, its buffers being host memory.
   int vision_room = -1;
-  // Option warm_prefill=R:R:... (tests): the prefill passes the load runs once after it (warm_prefill_rows), as a GPU
-  // backend names them for a model whose kernels load on their first launch; none without it, there being nothing to
-  // load here.
-  std::vector<int32_t> warm_prefill;
-  uint64_t placement_epoch = 0;  // ABI 90: backend-owned monotonic epoch assigned at open_model
   bool resource_plan_active = false;
   uint32_t resource_plan_phase = 0;
   uint32_t resource_plan_objects = 0;
@@ -2261,7 +2256,7 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
-// Backend options, "K=V,K=V": profile=0|1, vision_room=N, warm_prefill=R:R:...
+// Backend options, "K=V,K=V": profile=0|1, vision_room=N
 bool read_options(const char* options, RefModel* m) {
   const std::string all = options ? options : "";
   for (size_t at = 0; at < all.size();) {
@@ -2278,22 +2273,8 @@ bool read_options(const char* options, RefModel* m) {
         return false;
       }
       m->vision_room = std::stoi(n);
-    } else if (kv.rfind("warm_prefill=", 0) == 0) {
-      m->warm_prefill.clear();
-      const std::string rows = kv.substr(13);
-      for (size_t from = 0; from <= rows.size();) {
-        size_t to = rows.find(':', from);
-        if (to == std::string::npos) to = rows.size();
-        const std::string n = rows.substr(from, to - from);
-        if (n.empty() || n.size() > 9 || n.find_first_not_of("0123456789") != std::string::npos || std::stoi(n) < 1) {
-          fail("cpu_ref: warm_prefill takes the rows of passes, R:R:..., not \"" + rows + "\"");
-          return false;
-        }
-        m->warm_prefill.push_back(std::stoi(n));
-        from = to + 1;
-      }
     } else if (!kv.empty()) {
-      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N, warm_prefill=R:R:...)");
+      fail("cpu_ref: unknown option \"" + kv + "\" (it takes profile=0|1, vision_room=N)");
       return false;
     }
   }
@@ -2308,10 +2289,8 @@ inline RefSeq* as_s(flyx_seq* p) { return reinterpret_cast<RefSeq*>(p); }
 inline const RefSeq* as_s(const flyx_seq* p) { return reinterpret_cast<const RefSeq*>(p); }
 
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
-  static std::atomic<uint64_t> g_placement_epoch{0};
   auto m = std::make_unique<RefModel>();
   if (!read_options(opts ? opts->options : nullptr, m.get())) return -1;
-  m->placement_epoch = g_placement_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
   m->hidden = desc->hidden;
   m->vocab = desc->vocab;
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
@@ -3238,16 +3217,6 @@ int vision_room(flyx_plan* bp, int32_t* out_patches) {
   return 0;
 }
 
-// The passes a load runs after it: the option warm_prefill's, as given (none without it).
-int32_t warm_prefill_rows(flyx_bmodel* bm, int32_t /*longest*/, int32_t /*align*/, int32_t /*prefilled*/, int32_t* out,
-                          int32_t n_out) {
-  const RefModel* m = as_m(bm);
-  if (!m || !out || n_out < 1) return 0;
-  const int32_t n = std::min<int32_t>(n_out, int32_t(m->warm_prefill.size()));
-  std::copy_n(m->warm_prefill.begin(), n, out);
-  return n;
-}
-
 int encode_vision(flyx_plan* bp, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows) {
   RefPlan* p = as_p(bp);
@@ -3771,86 +3740,6 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
 void* host_alloc(uint64_t) { return nullptr; }
 void host_free(void*) {}
 
-// Per-layer residency observation (ABI 90): maps 0-based target layer index to its target blocks
-// (excluding MTP sub-blocks, PLE, vision, and drafter blocks) and verifies every weight tensor of
-// that exact layer is loaded in RefModel::W.  The layers as the core and the CUDA backend count them: a kv-shared
-// MTP drafter's layers (an attention and an MLP block each) are a drafter's, and the MLP an MoE block runs beside
-// its experts is in that block's layer, no feed-forward block of its own (both checked at open).
-int layer_ready(flyx_bmodel* bm, int32_t layer) {
-  if (!bm || layer < 0) return 0;
-  const RefModel* m = as_m(bm);
-  std::unordered_set<int> draft_blocks, beside_experts;
-  for (const flyx_block& b : m->blocks) {
-    if (b.kind == FLYX_BLOCK_MTP) {
-      if (b.mtp.attn >= 0) draft_blocks.insert(b.mtp.attn);
-      if (b.mtp.mlp >= 0) draft_blocks.insert(b.mtp.mlp);
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      for (int j = 0; j < 2 * b.kv_shared_mtp.layers; ++j) draft_blocks.insert(b.kv_shared_mtp.first_layer + j);
-    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
-      beside_experts.insert(b.moe.mlp);
-    }
-  }
-  std::vector<std::vector<int>> target_layers;
-  bool expecting_ffn = false;
-  for (int i = 0; i < int(m->blocks.size()); ++i) {
-    if (draft_blocks.count(i) || beside_experts.count(i)) continue;
-    const flyx_block& b = m->blocks[size_t(i)];
-    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
-      target_layers.push_back({i});
-      expecting_ffn = true;
-    } else if (b.kind == FLYX_BLOCK_MLP || b.kind == FLYX_BLOCK_MOE) {
-      if (expecting_ffn && !target_layers.empty()) {
-        target_layers.back().push_back(i);
-        expecting_ffn = false;
-      } else {
-        target_layers.push_back({i});
-      }
-      if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) target_layers.back().push_back(b.moe.mlp);
-    }
-  }
-  if (layer >= int(target_layers.size())) return 0;
-  auto weight_present = [&](int idx) -> bool {
-    if (idx < 0 || idx >= int(m->W.size())) return false;
-    const flyx_tensor_view* tv = m->W[size_t(idx)];
-    return tv != nullptr && tv->data != nullptr;
-  };
-  auto opt_weight_ok = [&](int idx) -> bool { return idx < 0 || weight_present(idx); };
-  for (int bi : target_layers[size_t(layer)]) {
-    const flyx_block& b = m->blocks[size_t(bi)];
-    if (b.kind == FLYX_BLOCK_ATTN) {
-      // no k or v of its own where it reads another block's K/V (kv_shared), no v where v is k's projection
-      // (v_from_k): attention runs without them, so their absence is not a weight that failed to load
-      const bool has_k = !b.attn.kv_shared, has_v = has_k && !b.attn.v_from_k;
-      if (!weight_present(b.attn.q) || (has_k && !weight_present(b.attn.k)) || (has_v && !weight_present(b.attn.v)) ||
-          !weight_present(b.attn.o) || !opt_weight_ok(b.attn.norm.w) || !opt_weight_ok(b.attn.q_norm.w) ||
-          !opt_weight_ok(b.attn.k_norm.w))
-        return 0;
-    } else if (b.kind == FLYX_BLOCK_GDN) {
-      if (!weight_present(b.gdn.qkv) || !weight_present(b.gdn.z) || !weight_present(b.gdn.b) ||
-          !weight_present(b.gdn.a) || !weight_present(b.gdn.out) || !weight_present(b.gdn.conv_w) ||
-          !weight_present(b.gdn.A_log) || !opt_weight_ok(b.gdn.dt_bias) || !opt_weight_ok(b.gdn.norm.w) ||
-          !opt_weight_ok(b.gdn.out_norm.w))
-        return 0;
-    } else if (b.kind == FLYX_BLOCK_REL_ATTN) {
-      if (!weight_present(b.rel_attn.q) || !weight_present(b.rel_attn.k) || !weight_present(b.rel_attn.v) ||
-          !weight_present(b.rel_attn.o))
-        return 0;
-    } else if (b.kind == FLYX_BLOCK_MLP) {
-      if (!weight_present(b.mlp.gate) || !weight_present(b.mlp.up) || !weight_present(b.mlp.down) ||
-          !opt_weight_ok(b.mlp.norm.w))
-        return 0;
-    } else if (b.kind == FLYX_BLOCK_MOE) {
-      if (!weight_present(b.moe.router) || !weight_present(b.moe.down) || !opt_weight_ok(b.moe.norm.w)) return 0;
-      if (b.moe.gate_up >= 0) {
-        if (!weight_present(b.moe.gate_up)) return 0;
-      } else {
-        if (!weight_present(b.moe.gate) || !weight_present(b.moe.up)) return 0;
-      }
-    }
-  }
-  return 1;
-}
-
 // ABI 90 (PR 4) read-only observation hooks: cpu_ref keeps every weight in host RAM, so a host copy always
 // exists (eviction is 0 bytes); it tracks no router hits, so router_hits reports unknown (never guessed).
 int expert_host_copy(flyx_bmodel* bm, int32_t layer, int32_t expert) {
@@ -3859,31 +3748,6 @@ int expert_host_copy(flyx_bmodel* bm, int32_t layer, int32_t expert) {
 }
 
 int router_hits(flyx_bmodel*, int32_t, uint64_t*, uint64_t*, uint64_t*, int32_t) { return -1; }
-
-// Authoritative post-open placement observation (ABI 90): cpu_ref is host-only
-// (0 device-resident layers/experts, 0 device weight bytes, pass-by-pass order).
-int opened_placement(flyx_bmodel* bm, flyx_opened_placement* out) {
-  if (!bm || !out) return fail("opened_placement: null model or output");
-  const RefModel* m = as_m(bm);
-  *out = {};
-  out->gpu_layers = 0;
-  out->gpu_experts_per_layer = 0;
-  out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
-  out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
-  out->device_weight_bytes = 0;
-  out->placement_epoch = m->placement_epoch;
-  return 0;
-}
-
-int clear_resources(flyx_bmodel* bm) {
-  auto* m = reinterpret_cast<RefModel*>(bm);
-  if (!m) return fail("clear_resources: null model");
-  m->resource_plan_active = false;
-  m->resource_plan_phase = 0;
-  m->resource_plan_objects = 0;
-  m->resource_plan_steps = 0;
-  return 0;
-}
 
 int check_cpu_ref_objects(const flyx_res_object* objects, uint32_t n_objects, const char* op) {
   if (n_objects > 0 && !objects) return fail(std::string(op) + ": null objects array");
@@ -4023,20 +3887,15 @@ const flyx_backend_api kApi = {
     nullptr,  // prefill_snapshot: prefill_align 1, a pass crosses no boundary it keeps
     encode_vision,
     prefill_ex,
-    nullptr,  // estimate_load: CPU reference has no GPU VRAM budget
+    nullptr,  // qsa_host_bytes_per_position: no host store
     nullptr,  // draft_weights: CPU reference keeps exact float64 weights
     replay_head,
     nullptr,  // request_boundary
     nullptr,  // link_rate: CPU reference has no host-to-device bus
     nullptr,  // plan_facts: no offloaded experts
-    nullptr,  // plan_apply
-    nullptr,  // qsa_fetch_rate: no host store
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     vision_room,
     nullptr,  // host_pinned: it pins no memory for a device
-    warm_prefill_rows,
-    layer_ready,
-    opened_placement,
     expert_host_copy,
     router_hits,
     nullptr,  // layer_residency: no device weights
@@ -4046,12 +3905,10 @@ const flyx_backend_api kApi = {
     nullptr,  // startup_measure_event_overhead
     nullptr,  // startup_measure_pcie
     nullptr,  // backend_abilities
-    nullptr,  // prefill_workspace_budget
     reserve_resources,
     place_weights,
     enter_prefill,
     enter_decode,
-    clear_resources,
     nullptr,  // prefill_carried_workspace
     nullptr,  // last_pass_telemetry
     cold_layer_caps,

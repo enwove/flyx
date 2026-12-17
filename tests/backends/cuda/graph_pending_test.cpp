@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The round graphs' room seq_size leases while expert_pack=publish's experts wait to be packed
-// (flyx_bmodel::deferred_expert_weights), on the host alone (no device, no model):
+// The round graphs' room seq_size leases while a skeleton load's experts wait to be packed
+// (flyx_bmodel::skeleton), on the host alone (no device, no model):
 //   pending:  graph_room(count) prices a plan no session counted at its ceiling (graphs.cpp pending_round_graph_bytes),
 //             never at nothing, and asks no capture (a capture-only sequence is refused then, which the count would
 //             report as "sizing the round graphs"); the plan stays uncounted: the first count after the pack is real.
@@ -9,12 +9,13 @@
 //   shapes:   the ceiling grows with MTP steps, a drafter's own layers (the model's blocks no node runs), each drafting
 //             node's body and other node, and an adaptive plan's checkpoints.
 //   packed:   with the experts packed, the counted path alone (the first launch's count, plan_counted), as before.
-//   refusals: every sequence (capture-only too), a prompt pass and a round are refused while the experts wait.
+//   refusals: every sequence (capture-only too) is refused while the experts wait.
 #include <cstdio>
 #include <stdexcept>
 #include <string>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/loader.h"
 
 using namespace flyx::cuda;
 
@@ -48,6 +49,8 @@ void make_dry(flyx_seq& s, flyx_bmodel* m) {
   s.m = m;
 }
 
+void make_skeleton(flyx_bmodel& m) { m.skeleton.reset(new SkeletonData()); }  // bind_skeleton's, before the pack
+
 bool counted(flyx_bmodel& m, const flyx_plan* p) {
   std::lock_guard<std::mutex> lock(m.graph_mu);
   const auto it = m.round_graphs.find(p);
@@ -59,7 +62,7 @@ void pending_and_packed() {
   options.graphs = true;
   flyx_bmodel m(options);
   m.graph_prices = graph_prices(120);
-  m.deferred_expert_weights.resize(1);  // open deferred a layer's experts
+  make_skeleton(m);  // the experts wait for the plan
   flyx_plan round{};
   make_round(round, &m, 10);
   plan_lowered(&m, &round);
@@ -80,8 +83,8 @@ void pending_and_packed() {
   plan_counted(&m, &other, size_t(1) << 20);
   require(graph_keep(s, true) == keep + (size_t(1) << 20) + heads, "pending: a counted plan at its count");
 
-  // The experts packed (migrate_weights), the plan counted by its first launch: the count alone.
-  m.clear_deferred_expert_weights();
+  // The experts packed (materialize_from_disk frees the skeleton), the plan counted by its first launch: the count alone.
+  m.skeleton.reset();
   plan_counted(&m, &round, size_t(3) << 20);
   require(counted(m, &round), "packed: the first launch counts the plan");
   require(graph_keep(s, true) == (size_t(3) << 20) + (size_t(1) << 20) + 2 * heads,
@@ -96,7 +99,7 @@ void ceiling_shapes() {
   // Before the device's prices are known: sm_8x's.
   {
     flyx_bmodel m(options);
-    m.deferred_expert_weights.resize(1);
+    make_skeleton(m);
     flyx_plan round{};
     make_round(round, &m, 4);
     plan_lowered(&m, &round);
@@ -108,7 +111,7 @@ void ceiling_shapes() {
   }
   flyx_bmodel m(options);
   m.graph_prices = graph_prices(120);
-  m.deferred_expert_weights.resize(1);
+  make_skeleton(m);
   m.blocks.resize(8);  // blocks 0..3 run by the plans, 4 the drafter, 5..7 its layers (or another's)
   flyx_seq s;
   make_dry(s, &m);
@@ -146,7 +149,7 @@ void ceiling_shapes() {
 void refusals() {
   flyx_bmodel m;
   m.hidden = m.vocab = m.need.k_max = 64;
-  m.deferred_expert_weights.resize(1);
+  make_skeleton(m);
   const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   auto refused = [](int rc, const char* what) {
     require(rc != 0 && g_error.find("publish the load resource plan") != std::string::npos, what);
@@ -157,21 +160,6 @@ void refusals() {
   require(!seq, "no session made");
   refused(seq_new_capture(&m, kGraphCountCtx, &seq), "a capture-only sequence is refused before the pack");
   require(!seq, "no capture sequence made");
-  flyx_seq s;
-  make_dry(s, &m);
-  flyx_plan round{};
-  make_round(round, &m, 1);
-  const flyx_gen_params greedy{};
-  require(launch(&round, &s, &greedy) != 0 && g_error.find("have not been packed") != std::string::npos,
-          "a round is refused before the pack");
-  g_error.clear();
-  const int32_t token = 1;
-  flyx_plan prompt{};
-  make_round(prompt, &m, 1);
-  prompt.phase = FLYX_PHASE_PREFILL;
-  require(prefill(&prompt, &s, &token, 1, nullptr) != 0 && g_error.find("have not been packed") != std::string::npos,
-          "a prompt pass is refused before the pack");
-  g_error.clear();
 }
 
 }  // namespace

@@ -11,7 +11,6 @@
 #include <vector>
 
 #include "core/exec/engine.h"
-#include "core/interfaces/options.h"
 #include "core/modelfile/load_reads.h"
 #include "core/os/os.h"
 #include "tests/common/check.h"
@@ -50,38 +49,6 @@ void test_unified_gate() {
         "auto: every term huge still exceeds a huge available");
   check(!unified_load_reads_offered(0, true, false, false, UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX),
         "auto: saturated need equals a maximal available, no offer");
-}
-
-// The unified load's open options: the CUDA backend keeps no load-time host copies of its device-resident expert
-// pages (expert_load_caches=0), which the unified load's first resource plan would free unread; an explicit value,
-// another backend or a load off the unified manifest path leaves the options as given.
-void test_unified_open_options() {
-  using flyx::unified_open_backend_options;
-  check(unified_open_backend_options("", true, true, true) == "expert_load_caches=0,expert_pack=publish",
-        "automatic CUDA open requests direct packing");
-  check(unified_open_backend_options("expert_pack=legacy", true, true, true) ==
-            "expert_pack=legacy,expert_load_caches=0",
-        "explicit legacy packing survives automatic CUDA open");
-  check(unified_open_backend_options("expert_load_caches=1,", true, true, true) ==
-            "expert_load_caches=1,expert_pack=publish",
-        "cache and packing preferences are independent");
-  check(unified_open_backend_options("", false, true, true).empty() &&
-            unified_open_backend_options("", true, false, true).empty(),
-        "other backends and non-manifest opens do not inherit CUDA packing options");
-  check(unified_open_backend_options("", true, true) == "expert_load_caches=0", "empty options take the key alone");
-  check(unified_open_backend_options("head_cert=0", true, true) == "head_cert=0,expert_load_caches=0",
-        "the key follows the given options");
-  check(unified_open_backend_options("head_cert=0,", true, true) == "head_cert=0,expert_load_caches=0",
-        "a trailing comma takes no second one");
-  check(unified_open_backend_options("expert_load_caches=1", true, true) == "expert_load_caches=1",
-        "an explicit 1 is kept");
-  check(unified_open_backend_options("a=1,expert_load_caches=0,b=2", true, true) == "a=1,expert_load_caches=0,b=2",
-        "an explicit 0 is kept in place, not repeated");
-  check(unified_open_backend_options("head_cert=0", false, true) == "head_cert=0", "another backend: unchanged");
-  check(unified_open_backend_options("head_cert=0", true, false) == "head_cert=0", "not the unified load: unchanged");
-  check(flyx::interfaces::backend_opt_get(unified_open_backend_options("expert_load_caches_x=1", true, true),
-                                          "expert_load_caches") == "0",
-        "a longer key of the same prefix is not the key");
 }
 
 void test_page_resident() {
@@ -296,7 +263,6 @@ void test_longest(const std::filesystem::path& path) {
 
 int main() {
   test_unified_gate();
-  test_unified_open_options();
   test_page_resident();
   const auto dir = std::filesystem::temp_directory_path();
   const auto pid = std::to_string(flyx::os::process_id());

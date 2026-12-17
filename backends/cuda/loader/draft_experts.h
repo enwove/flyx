@@ -40,8 +40,9 @@ struct DraftExperts {
 inline constexpr int kDraftExpertsAutoType = FLYX_DT_GGML_Q4_K;
 
 // The block type draft-only experts are held in under o (0: as stored): draft_experts=q4_k|iq4_xs names one, exact
-// none, and auto the measured choice (BackendOptions::draft_experts).
-int draft_expert_dtype(const flyx_model_desc& d, const BackendOptions& o);
+// none, and auto the measured choice (BackendOptions::draft_experts) where the load sheds target experts
+// (sheds_experts: the device short of room for the raw weights and 2 GiB beside them), else as stored.
+int draft_expert_dtype(const flyx_model_desc& d, const BackendOptions& o, bool sheds_experts);
 
 // The weights only an MTP layer's MoE block reads (its routed experts) that draft_expert_dtype would hold in fewer
 // bits than stored.
@@ -59,6 +60,7 @@ void requantize(const flyx_tensor_view& src, int dtype, uint8_t* out, size_t thr
 
 // *out (a fresh one) for d under o when it has such weights (false: none, *out untouched).  fill: quantize them (an open);
 // without, the views only size them (an estimate: their data is still the file's and never read as the new type).
-bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill, DraftExperts* out);
+bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool sheds_experts, bool fill,
+                   DraftExperts* out);
 
 }  // namespace flyx::cuda

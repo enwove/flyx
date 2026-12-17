@@ -201,15 +201,13 @@ The CUDA backend also reads, at each model load, the environment spellings nine 
 
 ## 5. Backend Options (`--backend-opt K=V`)
 
-CUDA loads require a ModelTree and use the paged skeleton loader. If the model does not yet declare a tree, use --backend cpu_ref for reference checks. Options that require the retired loader fail before the backend opens the model. The engine applies the same checks to FLYX_BACKEND_OPTIONS and --backend-opt.
+CUDA loads require a ModelTree and use the paged skeleton loader. If the model does not yet declare a tree, use --backend cpu_ref for reference checks. The engine applies the same checks to FLYX_BACKEND_OPTIONS and --backend-opt.
 
-The unified loader rejects the following legacy expert options even when given their old defaults.
-Remove them for [automatic routing](design/weight-offload.md#routed-experts). Use `expert_hybrid=0`
-to keep computation on the GPU, or `expert_hybrid_threads` to set the worker count.
-
-- Fixed split and cache options include `expert_hybrid_share`, `expert_hybrid_mode`, `expert_hybrid_cache` and `expert_split_strict`.
-- CPU-only options include `expert_cpu_order`, `expert_cpu_planes`, `expert_cpu_profile`, `expert_cpu_pool`, `expert_cpu_handoff`, `expert_cpu_driver`, `expert_ticket`, `expert_mapped_output` and `expert_bank_experts`.
-- Legacy placement options include `expert_adapt`, `expert_relocate_batch`, `expert_load_order`, `expert_load_caches` and `expert_probe_rounds`.
+The retired loader's options (`gpu_layers`, `gpu_experts`, `expert_direct`, `expert_pack`, `paged_skeleton`,
+`prefill_layer_major`, and its fixed hybrid split, CPU-path and placement options) are no longer options: the backend
+refuses each as an unknown option. Leave them out for [automatic routing](design/weight-offload.md#routed-experts);
+use `expert_hybrid=0` to keep computation on the GPU, `expert_hybrid_threads` to set the worker count, and
+`--resource-plan-file` for an explicit placement or a layer-by-layer pass order.
 
 ### Execution, Fusion, and Profiling
 
@@ -218,16 +216,12 @@ to keep computation on the GPU, or `expert_hybrid_threads` to set the worker cou
 | `profile` | `0` \| `1` | `0` | Print per-node GPU time (disables CUDA graphs). Also supported by `cpu_ref`. |
 | `expert_simd` | nonnegative integer | 512 | Maximum cold-dot SIMD width in bits. Zero forces scalar. Values below the next implementation width use the narrower available path. |
 | `expert_integer` | `0` or `1` | 1 | Use integer products for supported IQ weights with Q8 inputs. |
-| `expert_cpu_spin_us` | `0` or more | 2000 | With `expert_cpu_pool`: how long the threads spin after a visit before they sleep; with `expert_cpu_driver`, how long the driver spins for a visit's routes before it yields between looks. |
+| `expert_cpu_spin_us` | `0` or more | 2000 | How long the CPU path's threads spin after a visit before they sleep. |
 | `expert_cpu_kernels` | `0` or `1` | 1 | CPU cold-expert path: GGUF NVFP4 and Q8_0 experts in llama.cpp's CPU arithmetic, as Basalt computes its RAM experts: inputs rounded to ggml's 8-bit Q8_0 blocks, exact integer dots (AVX-512 VNNI, AVX-512 BW, AVX2 or scalar, the same bits on each), float32 sums in ggml's order; a weight block decoded once for up to 8 rows. `0`: the generic float32 dots on inputs rounded as the GPU's rounds round them. Another arithmetic contract ([numerics](design/numerics.md), `cold_expert_dot`). |
 | `expert_gather` | `0` or `1` | 1 | Gather repeated mapped expert reads in multirow rounds, each layer where its recent decode routes (else its routing scores) predict that at least a fifth of its verification rows need host weights. |
 | `expert_overlap` | `0` or `1` | 1 | In a gathered round, copy only the experts with host pages, on a second stream, while the device-resident experts' GEMMs run in place. `0` copies every selected expert before the GEMMs. Same results. |
-| `expert_direct` | 1 | 1 | The unified loader rejects 0. Use expert_path=mapped for GPU reads of host weights. |
 | `expert_profile` | 0 | unset | The legacy routing profile is retired. Omit this option to use the unified planner's expert heat. |
-| `expert_pack` | publish | automatic | Unified loading packs weights when publishing the plan. Remove this option or set it to publish. The legacy packer is unavailable. |
-| `paged_skeleton` | `1` | 1 | Required by CUDA. Disabling it is an error. |
 | `expert_prefill_min` | nonnegative integer | GPU table, otherwise one routed slot per expert | The least prompt pass that copies a layer's host experts to the GPU in bulk (staged banks) rather than reading them where they are; a layer whose visits are expected to route to a host expert less than once never stages. With mapped experts both ways give the same bits. On the CPU path a pass of more than 16 rows stages whatever the value, so its rows keep numerics class K. Zero stages none and keeps no packed archive: mapped experts are then read in place, and on the CPU path the CPU computes every prompt's cold experts, so a prompt row's bits depend on its pass. |
-| `prefill_layer_major` | 0 | 0 | The planner selects the pass order. To force layer-major passes, specify layer_by_layer in --resource-plan-file. |
 | `expert_threads` | nonnegative integer | 0 | Maximum CPU threads for cold experts, including the submitting thread. Zero takes the physical cores within the process's affinity and CPU quota (via `CoreLedger`: on Linux the cgroup `cpu.max` along its cgroups, on Windows a job's hard CPU rate cap), at most 64. An explicit maximum is bounded by the reported logical CPU count. |
 | `expert_hybrid` | `0`, `1`, or `2` | automatic when omitted | Use 0 for GPU-only execution. Both 1 and 2 request CPU work for eligible pinned experts. Automatic scheduling prices the actual routed rows. A conflicting `expert_path` is rejected. |
 | `alloc_audit` | path | none | Write every device allocation the backend makes, with its size, owner tag and source line, and the live set at the start of each layer step, to this file as JSON lines (for the paged-model resource audit). Off by default; each hook is then one flag test on allocation paths. |
@@ -239,8 +233,6 @@ to keep computation on the GPU, or `expert_hybrid_threads` to set the worker cou
 | `expert_hybrid_wait_us` | nonnegative integer | 2000 | How long a round waits for the CPU's answer before computing those experts itself. |
 | `expert_path` | auto, mapped, hybrid, exact | auto | Use mapped for GPU reads of cold weights or hybrid for CPU assistance on eligible layers. Pure cpu requires the retired loader and is refused. |
 | `expert_path_cache` | `auto`, `0` or a directory | `auto` | Persist the machine rates `expert_path=auto` measured across processes in a `v5-*` file keyed by the GPU, its PCI slot and driver, the CPU, thread counts, and runtime mode flags (rates are also kept in process memory once measured, while the resolved path still depends on each load's round shape and host/commit headroom); `auto` is `flyx/expert_paths` beside the decode profiles, `0` disables disk reads and writes (measuring once per process for each machine configuration). |
-| `gpu_experts` | retired | unset | Refused like --gpu-experts. Use --resource-plan-file for explicit placement. |
-| `gpu_layers` | retired | unset | Refused like --gpu-layers. Use --resource-plan-file for explicit placement. |
 | `joint_fit` | retired | unset | Remove this legacy fitter option. Use automatic planning or --resource-plan-file. |
 | `cost_fit` | retired | unset | Remove this legacy fitter option to use automatic placement. |
 | `cost_fit_long` | retired | unset | Remove this legacy workload weight to use automatic placement. |

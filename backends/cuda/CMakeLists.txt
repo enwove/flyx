@@ -128,7 +128,7 @@ set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
 set(FLYX_CUDA_HOST_SOURCES
   runtime/paged/page_pool.cpp runtime/paged/pageable_pool.cpp runtime/paged/host_span_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/plan_translate.cpp runtime/paged/phase_switch.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp
   loader/weight_layout.cpp loader/expert_planes.cpp
-  loader/draft_experts.cpp loader/weights.cpp runtime/offload/load_layout.cpp runtime/offload/expert_store.cpp
+  loader/draft_experts.cpp loader/weights.cpp
   runtime/offload/expert_path_rates.cpp
   runtime/offload/ddr_envelope.cpp
   runtime/cpu_execution.cpp

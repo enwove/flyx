@@ -66,7 +66,6 @@ int main(int argc, char** argv) {
   const flyx_model_desc& d = model->desc();
   flyx_open_options opts{};
   opts.max_ctx = 1024;
-  opts.options = "paged_skeleton=1";
   flyx_bmodel* m = nullptr;
   if (api->open(&d, &opts, &m) != 0) return std::fprintf(stderr, "open: %s\n", api->last_error()), 2;
   check(api->seq_kv_geometry != nullptr, "the CUDA backend offers seq_kv_geometry");
@@ -96,7 +95,7 @@ int main(int argc, char** argv) {
     }
     flyx_open_options split_opts{};
     split_opts.max_ctx = 1024;
-    split_opts.options = "paged_skeleton=1,attention=split";
+    split_opts.options = "attention=split";
     flyx_bmodel* split_m = nullptr;
     check(api->open(&d, &split_opts, &split_m) == 0 && split_m, "a split-attention model opens");
     if (split_m) {
@@ -142,7 +141,7 @@ int main(int argc, char** argv) {
     // rows) included (tests/e2e/qwen4exp_test.cpp asks the floor of a model that has them).
     flyx_open_options hcq_opts{};
     hcq_opts.max_ctx = 1024;
-    hcq_opts.options = "paged_skeleton=1,hc_quant=1";
+    hcq_opts.options = "hc_quant=1";
     flyx_bmodel* hcq_m = nullptr;
     check(api->open(&d, &hcq_opts, &hcq_m) == 0 && hcq_m, "an hc_quant=1 model opens");
     if (hcq_m) {
@@ -165,7 +164,7 @@ int main(int argc, char** argv) {
     with_dflash.drafter = "dflash2";
     const auto draft_model = flyx::models::open(file, with_dflash, &err);
     if (!draft_model) return std::fprintf(stderr, "open DFlash2: %s\n", err.c_str()), 2;
-    for (const char* dw : {"paged_skeleton=1,draft_weights=q8", "paged_skeleton=1,draft_weights=nvfp4"}) {
+    for (const char* dw : {"draft_weights=q8", "draft_weights=nvfp4"}) {
       const bool q8 = std::string_view(dw).find("draft_weights=q8") != std::string_view::npos;
       flyx_open_options dw_opts{};
       dw_opts.max_ctx = 1024;

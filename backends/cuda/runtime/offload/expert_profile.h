@@ -69,8 +69,8 @@ class DecodeExpertProfile {
  public:
   static constexpr uint64_t kPriorWeight = 2;
 
-  void describe_layer(bool enabled, const std::string& profile_option, bool verbose, bool log_router, int gate,
-                      int down, size_t n_experts, const std::array<const flyx_tensor_view*, 4>& views,
+  void describe_layer(const std::string& profile_option, bool verbose, bool log_router, int gate, int down,
+                      size_t n_experts, const std::array<const flyx_tensor_view*, 4>& views,
                       const flyx_tensor_view* up_view, const uint16_t* expert_prior);
   void load_profile();
   bool profile_scores(std::pair<int, int> weights, double* out, size_t n) const;

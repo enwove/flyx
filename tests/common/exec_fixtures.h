@@ -240,7 +240,6 @@ inline plan::PrefillBudgets device_budget(uint64_t bytes) {
 
 inline int noop_reserve_resources(flyx_bmodel*, const flyx_res_layout*) { return 0; }
 inline int noop_place_weights(flyx_bmodel*, const flyx_res_layout*) { return 0; }
-inline int noop_clear_resources(flyx_bmodel*) { return 0; }
 
 inline flyx_backend_api make_mock_resource_api(int (*enter_prefill)(flyx_bmodel*, const flyx_res_pass_plan*),
                                                int (*enter_decode)(flyx_bmodel*, const flyx_res_pass_plan*),
@@ -252,7 +251,6 @@ inline flyx_backend_api make_mock_resource_api(int (*enter_prefill)(flyx_bmodel*
   api.place_weights = noop_place_weights;
   api.enter_prefill = enter_prefill;
   api.enter_decode = enter_decode;
-  api.clear_resources = noop_clear_resources;
   api.last_error = last_error;
   return api;
 }

@@ -3282,7 +3282,6 @@ static bool hybrid_q8_rows(const Pass& ps, const ExpertMat& g) { return !cold_sp
 static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc, const ColdWorkPlan& cold_plan) {
   const RowView& rv = ps.v;
   if (!ps.round || !rv.b.hybrid_box) return false;
-  if ((ps.hybrid_plain >> int(ps.rows >= kHybridTakeWideRows)) & 1) return false;
   if (ps.rows > kHybridMaxRows || ps.rows * f.top_k > kHybridPublishPairs || rv.L.st != ps.s->st) return false;
   if (!hybrid_kernel(ps, f, msc)) return false;
   if (!f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&

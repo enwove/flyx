@@ -4269,18 +4269,9 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
         want += n * (norm || t->dtype == FLYX_DT_F32 ? 4 : 2);
         if (name == "dv.sel.A") dv_tables += 2 * uint64_t(desc.vocab) * uint64_t(t->shape[0]) * 4;
       }
-      flyx_device_info di{};
-      flyx_open_options opts{};
-      opts.max_ctx = 512;
-      flyx_load_estimate est_with{}, est_without{};
-      const bool measured =
-          a.api()->memory && a.api()->estimate_load && a.api()->memory(a.bmodel(), &with) == 0 &&
-          b.api()->memory(b.bmodel(), &without) == 0 && a.api()->probe(&di) == 0 &&
-          a.api()->estimate_load(&a.model().desc(), &opts, di.mem_free, di.mem_total, &est_with) == 0 &&
-          b.api()->estimate_load(&b.model().desc(), &opts, di.mem_free, di.mem_total, &est_without) == 0;
-      check(measured && est_with.draft_weights_bytes == want + dv_tables,
-            "DV weights and selector tables: estimated " + std::to_string(est_with.draft_weights_bytes) +
-                ", expected " + std::to_string(want + dv_tables));
+      const bool measured = a.api()->memory && a.api()->memory(a.bmodel(), &with) == 0 &&
+                            b.api()->memory(b.bmodel(), &without) == 0;
+      check(measured, "DV and plain memory reports");
       // DV's tables move with its paged weights. Only fixed allocations (e.g. target LoRA) count in memory().weights.
       if (with.paged_device || without.paged_device) {
         const auto [target, draft] = pool_weights(a, true);
@@ -4291,9 +4282,10 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
               "DV adds only its paged weights and selector tables: " + std::to_string(draft) +
                   " bytes, expected " + std::to_string(want + dv_tables));
       } else {
-        check(with.weights == est_with.weights_bytes && without.weights == est_without.weights_bytes &&
-                  with.weights >= without.weights,
-              "DV and plain device allocations match their estimates");
+        check(with.weights >= without.weights + want + dv_tables,
+              "DV adds at least its weights and selector tables to the device allocations: " +
+                  std::to_string(with.weights - without.weights) + " bytes, expected " +
+                  std::to_string(want + dv_tables));
       }
     }
   }
@@ -4956,20 +4948,11 @@ int device_memory(const std::string& model, const std::string& backend, const st
   graph_count_capture(model, backend, prompt, true);
   if (g_block == "dspine") {
     flyx_memory_info with{}, without{};
-    flyx_load_estimate estimate{}, plain_est{};
-    flyx_device_info di{};
-    flyx_open_options opts{};
     const auto* api = spec->api();
-    // Compare live weights directly. Unified loads have no optional head copies to release.
-    const bool measured = api->probe(&di) == 0 &&
-                          api->estimate_load(&spec->model().desc(), &opts, di.mem_free, di.mem_total, &estimate) == 0 &&
-                          api->estimate_load(&plain->model().desc(), &opts, di.mem_free, di.mem_total, &plain_est) == 0 &&
-                          api->memory(spec->bmodel(), &with) == 0 && api->memory(plain->bmodel(), &without) == 0;
-    check(measured && !with.speed && !without.speed && !with.trimmable && !without.trimmable,
-          "DSpine and plain decoding report no optional head copies");
+    const bool measured = api->memory(spec->bmodel(), &with) == 0 && api->memory(plain->bmodel(), &without) == 0;
     // Where the weights live in the paged runtime (flyx_memory_info::paged_device > 0), both the target weights and
     // DSpine's drafter weights are objectified into the paged pool (memory().weights == 0 for both, spec_pool_draft > 0
-    // for DSpine's drafter_weights objects).  In the legacy non-paged arena, memory().weights equals estimate.weights_bytes.
+    // for DSpine's drafter_weights objects).
     const bool paged = with.paged_device > 0 || without.paged_device > 0;
     const auto [spec_pool, spec_pool_draft] = paged ? pool_weights(*spec, true) : std::pair<uint64_t, uint64_t>{};
     const auto [plain_pool, plain_pool_draft] = paged ? pool_weights(*plain, false) : std::pair<uint64_t, uint64_t>{};
@@ -4977,17 +4960,15 @@ int device_memory(const std::string& model, const std::string& backend, const st
     const uint64_t plain_held = without.weights + plain_pool + plain_pool_draft;
     const bool weights_ok =
         paged ? (with.paged_device > 0 && without.paged_device > 0 && with.weights == 0 && without.weights == 0 &&
-                 plain_pool > 0 && plain_pool_draft == 0 && spec_pool_draft >= estimate.draft_weights_bytes &&
-                 spec_pool == plain_pool && plain_pool <= without.paged_device &&
-                 spec_pool + spec_pool_draft <= with.paged_device && plain_held <= plain_est.weights_bytes)
-              : (with.weights == estimate.weights_bytes && without.weights == plain_est.weights_bytes);
-    check(measured && estimate.draft_weights_bytes > 0 && weights_ok && with_held >= plain_held,
-          "DSpine weights: " + std::to_string(with_held) + " bytes held (estimated " +
-              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(plain_held) + " estimated " +
-              std::to_string(plain_est.weights_bytes) + "; legacy " + std::to_string(with.weights) + " and " +
-              std::to_string(without.weights) + ", paged weights " + std::to_string(spec_pool) + " and " +
-              std::to_string(plain_pool) + " of pools " + std::to_string(with.paged_device) + " and " +
-              std::to_string(without.paged_device) + "), draft " + std::to_string(estimate.draft_weights_bytes));
+                 plain_pool > 0 && plain_pool_draft == 0 && spec_pool_draft > 0 && spec_pool == plain_pool &&
+                 plain_pool <= without.paged_device && spec_pool + spec_pool_draft <= with.paged_device)
+              : with.weights > without.weights;
+    check(measured && weights_ok && with_held >= plain_held,
+          "DSpine weights: " + std::to_string(with_held) + " bytes held (plain " + std::to_string(plain_held) +
+              "; legacy " + std::to_string(with.weights) + " and " + std::to_string(without.weights) +
+              ", paged weights " + std::to_string(spec_pool) + " and " + std::to_string(plain_pool) + " of pools " +
+              std::to_string(with.paged_device) + " and " + std::to_string(without.paged_device) + "), draft " +
+              std::to_string(spec_pool_draft));
   }
   return flyx::test::finish("golden_test");
 }
@@ -5930,8 +5911,7 @@ int main(int argc, char** argv) {
       check(e.unified_loop_available(), label + ": runs unified execution loop");
       check(!e.forced_shape_active(), label + ": zero legacy ForcedShape");
       flyx_memory_info mi{};
-      check(e.api()->memory && e.api()->memory(e.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
-                !mi.reclaimable_pinned,
+      check(e.api()->memory && e.api()->memory(e.bmodel(), &mi) == 0 && !mi.reclaimable_device,
             label + ": zero legacy migration credits");
     };
     check_zero_legacy(*plain, "zero-legacy guard (plain)");

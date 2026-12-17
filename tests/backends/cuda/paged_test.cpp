@@ -6481,7 +6481,7 @@ void test_direct_kv_replays_host_valid_per_span() {
   rt.clear();
 }
 
-// Unified Disk->Final skeleton loader (paged_skeleton=1): verifies that opening a model in skeleton mode allocates
+// Unified Disk->Final skeleton loader (every CUDA open): verifies that opening a model in skeleton mode allocates
 // zero target weight GPU memory and zero legacy offload structures (no LayerRing, no MappedExperts), reports exact
 // packed object sizes via phase=3 out_object_bytes, and materializes resident/pinned/pageable objects in phase=2
 // bit-for-bit identical to the legacy open_layout + migrate_weights path.
@@ -6558,18 +6558,17 @@ void test_paged_skeleton_materialize_and_parity() {
 
   // 1. Open in skeleton mode: 0 target GPU weight bytes, 0 LayerRing, 0 MappedExperts.
   flyx_open_options sk_opts{};
-  sk_opts.options = "paged_skeleton=1,head_cert=0,moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
+  sk_opts.options = "head_cert=0,moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
   CloseGuard sk_g{api, nullptr};
   const int sk_rc = api->open(&d, &sk_opts, &sk_g.m);
   if (sk_rc != 0 || !sk_g.m) {
-    std::fprintf(stderr, "paged_skeleton open failed rc=%d err=%s\n", sk_rc,
+    std::fprintf(stderr, "skeleton open failed rc=%d err=%s\n", sk_rc,
                  api->last_error ? api->last_error() : "(null)");
   }
   EXPECT(sk_rc == 0 && sk_g.m != nullptr);
   if (!sk_g.m) return;
   flyx_bmodel* ms = sk_g.m;
   EXPECT(ms->skeleton != nullptr);
-  EXPECT(ms->skeleton_mode);
   EXPECT(ms->cpu_execution != nullptr);
   EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
   // Skeleton plan_facts must already report bit-exact CPU order from described_experts metadata before Phase 2.
@@ -6582,7 +6581,7 @@ void test_paged_skeleton_materialize_and_parity() {
 
   // 2. Open reference all-GPU-resident skeleton model to compare mixed-tier materialization byte-for-byte.
   flyx_open_options ref_opts{};
-  ref_opts.options = "paged_skeleton=1,head_cert=0";
+  ref_opts.options = "head_cert=0";
   CloseGuard lg_g{api, nullptr};
   const int lg_rc = api->open(&d, &ref_opts, &lg_g.m);
   if (lg_rc != 0 || !lg_g.m) {
@@ -6888,12 +6887,12 @@ void test_paged_separate_gate_up(bool swap_groups) {
     }
   };
   flyx_open_options sk_opts{};
-  sk_opts.options = "paged_skeleton=1,head_cert=0,moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
+  sk_opts.options = "head_cert=0,moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
   CloseGuard sk_g{api, nullptr};
   EXPECT(api->open(&d, &sk_opts, &sk_g.m) == 0 && sk_g.m != nullptr);
   if (!sk_g.m) return;
   flyx_bmodel* ms = sk_g.m;
-  EXPECT(ms->skeleton != nullptr && ms->skeleton_mode);
+  EXPECT(ms->skeleton != nullptr);
   EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
   {
     flyx_plan_facts pf{};
@@ -8612,17 +8611,17 @@ void test_hybrid_pool_quiesce_sleeps_immediately() {
     return pool.all_sleeping() == want;
   };
   EXPECT(wait_sleeping(true, 200));
-  pool.wake(true);
+  pool.wake();
   EXPECT(wait_sleeping(false, 200));
   pool.quiesce();
   EXPECT(pool.paused());
   EXPECT(wait_sleeping(true, 25));  // much faster than kAwakeMs (50 ms)
-  pool.wake(true);
+  pool.wake();
   std::this_thread::sleep_for(std::chrono::milliseconds(5));
   EXPECT(pool.all_sleeping());
   pool.resume();
   EXPECT(!pool.paused());
-  pool.wake(true);
+  pool.wake();
   EXPECT(wait_sleeping(false, 200));
   pool.quiesce();
   EXPECT(wait_sleeping(true, 25));

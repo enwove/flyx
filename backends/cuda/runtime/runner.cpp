@@ -425,8 +425,6 @@ void reset_state(flyx_seq* s, int anchor) {
   s->want_snap = -1;
   s->ple_failed.store(false, std::memory_order_release);
   s->unread_dropped = false;
-  if (s->hybrid_timing)
-    for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
 }
 
 namespace {
@@ -552,10 +550,6 @@ void check_idle(flyx_seq* s, bool recover = false) {
     s->read_no = s->seq_no;
     s->unread_dropped = true;
   }
-  // A round that failed after marking its hybrid timing slot but before it was queued in pending leaves the slot
-  // marked with pending empty: recovery clears every slot either way.
-  if (recover && s->hybrid_timing)
-    for (int i = 0; i < kRing; ++i) s->hybrid_timing[i].pending = false;
   if (!s->pending.empty()) throw std::runtime_error("rounds still in flight");
   sync_stream(s);
   if (!recover) check_ple_io(s);
@@ -576,7 +570,6 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   } ple_rows{s};
   std::shared_lock residency(s->m->residency_mu);
   if (s->m->residency_failed) return fail("prefill: unusable weight residency");
-  if (!s->m->deferred_expert_weights.empty()) return fail("prefill: expert weights have not been packed");
   s->m->residency_barrier.store(nullptr);
   if (!in || !in->tokens) return fail("prefill_ex: missing tokens");
   const int32_t n = in->n;
@@ -842,20 +835,15 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 int request_boundary(flyx_seq* s, int32_t begin) {
   if (!s) return begin == 2 ? 1 : 0;
   if (begin == 0) s->ple_prefetch.end_prefill();
-  std::unique_lock residency(s->m->residency_mu, std::defer_lock);
-  const bool exact = s->m->skeleton_mode || !s->m->opt.layer_residency.empty();
-  if (exact) residency.lock();
+  std::unique_lock residency(s->m->residency_mu);
   if (begin == 2) {  // the sole open request's prefill quiescence barrier (ABI 75): it moves and bills nothing itself
-    if (exact) {
-      if (s->m->open_requests != 1 || !s->residency_request_open || s->m->residency_failed) return 1;
-      s->m->residency_barrier.store(s);
-      return 0;
-    }
-    return 1;  // no barrier: nothing here moves residency
+    if (s->m->open_requests != 1 || !s->residency_request_open || s->m->residency_failed) return 1;
+    s->m->residency_barrier.store(s);
+    return 0;
   }
   if (!s->qsa_layers.empty()) guarded([&] { return s->qsa_collect(), 0; });  // the last request's reuse distances
   return guarded([&] {
-    if (exact && (begin != 0) == s->residency_request_open)
+    if ((begin != 0) == s->residency_request_open)
       return fail("request_boundary: duplicate request begin or end");
     if (begin && s->m->opt.bus_bill) {
       const uint32_t path = paged::has_paged_weights(s->m) ? (s->m->cpu_workers() ? 2u : 1u) : 0u;
@@ -868,13 +856,10 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       s->bus_bill->mark(s);
     }
     paged::profile_request_boundary(s->m, s, s->st, begin != 0);
-    s->expert_probe_rounds = 0;
-    if (exact) {
-      s->m->residency_barrier.store(nullptr);
-      s->residency_request_open = begin != 0;
-      if (begin) ++s->m->open_requests;
-      else if (s->m->open_requests) --s->m->open_requests;
-    }
+    s->m->residency_barrier.store(nullptr);
+    s->residency_request_open = begin != 0;
+    if (begin) ++s->m->open_requests;
+    else if (s->m->open_requests) --s->m->open_requests;
     if (s->bus_bill) s->bus_bill->charge(s, FLYX_BUS_MAINTENANCE);
     if (!begin && s->bus_bill) {
       s->bus_bill->publish(s->m->verbose);
@@ -1897,8 +1882,8 @@ const flyx_stop_policy* set_stop_policy(flyx_seq* s, const flyx_plan* p, const f
   return slot;
 }
 
-// Round r's parts that follow its rows (r->ps.rows): the strata phase, its copies, its graph's key and the per-token
-// hybrid's row classes, both of them where the device picks the rows an adaptive round verifies.
+// Round r's parts that follow its rows (r->ps.rows): the strata phase, its copies, its graph's key and the hybrid's
+// row classes, both of them where the device picks the rows an adaptive round verifies.
 void shape_round(RoundPass* r, flyx_seq* s) {
   Pass& ps = r->ps;
   const flyx_plan* p = ps.p;
@@ -1917,20 +1902,14 @@ void shape_round(RoundPass* r, flyx_seq* s) {
     r->ps.v.b.hybrid_box = s->own.hybrid_box;
   }
   if (const HybridPool* pool = s->m->cpu_workers()) {
-    // One revision read per row class so a round's graph key, wake and timing arm always agree:
-    // bit 0 = plain (per-token hybrid at zero), bit 1 = whole-pair (gate|up + exact SiTU + down).
+    // One revision read per row class so a round's graph key and its visits always agree:
+    // bit 1 = whole-pair (gate|up + exact SiTU + down).
     r->hybrid_arm[0] = pool->revision(1);
     r->hybrid_arm[1] = pool->revision(kHybridTakeWideRows);
     const int classes = r->device_stops ? 3 : 1 << int(rows >= kHybridTakeWideRows);
-    if (s->hybrid_timing) {
-      ps.hybrid_plain = uint8_t(int(HybridPool::plain_arm(r->hybrid_arm[0])) |
-                                int(HybridPool::plain_arm(r->hybrid_arm[1])) << 1);
-      r->key.second |= int(ps.hybrid_plain & classes) << 6;
-    }
     if (s->m->hybrid_down()) {
-      ps.hybrid_down = uint8_t((int(HybridPool::down_arm(r->hybrid_arm[0])) |
-                                int(HybridPool::down_arm(r->hybrid_arm[1])) << 1) &
-                               ~int(ps.hybrid_plain));
+      ps.hybrid_down = uint8_t(int(HybridPool::down_arm(r->hybrid_arm[0])) |
+                               int(HybridPool::down_arm(r->hybrid_arm[1])) << 1);
       r->key.second |= int(ps.hybrid_down & classes) << 8;
     }
   }
@@ -1975,7 +1954,6 @@ GraphSize flat_round_graph_size(flyx_seq* s, const RoundPass& r) {
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
   RoundPass r = round_pass(p, s, &greedy);
-  r.ps.hybrid_plain = 0;  // the hybrid's graph: the larger of the per-token hybrid's two (graph_keep)
   if (s->m->hybrid_down()) r.ps.hybrid_down = 3;
 #if CUDART_VERSION >= 12040
   if (adaptive_graph::can_stop(s, p)) {
@@ -1997,7 +1975,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
 void prewarm_round_graphs(flyx_seq* s) {
   if (!s || !s->m || s->capture_only || !s->session_id || !s->graphs || !s->m->allows_graphs()) return;
   flyx_bmodel* m = s->m;
-  if (!m->deferred_expert_weights.empty() || m->skeleton != nullptr) return;
+  if (m->skeleton != nullptr) return;
   if (s->copies > 0 || s->copy_ring > 0 || !s->page_layers.empty() || m->paged_any_pageable_decode) return;
   if (m->paged && (!m->paged->has_plan() || m->paged->plan_phase() != 1u)) return;
   if (device_lost()) return;
@@ -2091,7 +2069,6 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!s) return no_sequence("launch");
   if (!p || !g || p->m != s->m) return fail("launch: missing inputs or plan belongs to another model");
   if (p->phase != FLYX_PHASE_ROUND) return fail("not a round plan");
-  if (!s->m->deferred_expert_weights.empty()) return fail("launch: expert weights have not been packed");
   // Decode rounds (and captured CUDA graphs) require fixed-VA resident/host_read pointers: never enter a decode
   // round while a prefill plan (phase 0) is active, or with migrated paged weights under any non-decode plan.
   if (s->m->paged && s->m->paged->has_plan()) {
@@ -2185,14 +2162,9 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       paged::ensure_active_paged_kv(s->m, s, exact_round_end, s->st, /*lock_prefill=*/true);
     }
     flyx::cuda::audit::step("round", 0, ps.rows);
-    const int row_class = ps.rows >= kHybridTakeWideRows;
-    // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
-    // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.
+    // Its MoE layers may ring the CPU's workers.
     auto wake = [&] {
-      auto* pool = s->m->cpu_workers();
-      if (!pool) return;
-      const int classes = device_stops ? 3 : 1 << row_class;
-      pool->wake((ps.hybrid_plain & classes) != classes);
+      if (auto* pool = s->m->cpu_workers()) pool->wake();
     };
     wake();
     const auto& key = r.key;
@@ -2223,7 +2195,6 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     };
     uint64_t direct_expert_epoch = 0;
     const bool missing = it == s->graph.end();
-    const auto capture_start = std::chrono::steady_clock::now();
     auto record_capture_time = [&](auto start) {
       p->m->graph_captures.fetch_add(1, std::memory_order_relaxed);
       p->m->graph_capture_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2296,19 +2267,6 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       }
       record_capture_time(capture_started);
     }
-    if (missing && it != s->graph.end() && s->hybrid_timing) {
-      // The per-token hybrid prices its probes from zero by what their graph costs to capture.
-      const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
-                                                                            capture_start).count();
-      s->m->cpu_workers()->captured(ps.rows, int64_t(ns), (ps.hybrid_plain >> row_class) & 1);
-    }
-    flyx_seq::TimedHybridRound* timed = nullptr;
-    if (s->hybrid_timing && !audit) {
-      timed = &s->hybrid_timing[(s->seq_no + 1) % kRing];
-      if (!timed->begin) CK(cudaEventCreate(&timed->begin));
-      timed->revision = r.hybrid_arm[row_class];
-      CK(cudaEventRecord(timed->begin, s->st));
-    }
     if (it != s->graph.end()) {
       CK(cudaGraphLaunch(it->second.exec, s->st));
       it->second.used = s->seq_no + 1;
@@ -2317,7 +2275,6 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       record();
       ++s->graph_stats.without_graph;
     }
-    if (timed) timed->pending = true;  // the ring's own completion event ends this timing interval
     ++s->seq_no;
     CK(cudaEventRecord(s->ev[s->seq_no % kRing], s->st));
     s->pending.push_back({'R', ps.rows});
@@ -2647,18 +2604,6 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     // A round writes its rows from the position it started at (its accepted ones, then the rest), stopped or not.
     if (kind == 'R') s->ring_hi = std::max(s->ring_hi, out->position - out->n_tokens + rows);
     s->pending.pop_front();
-    if (kind == 'R' && s->hybrid_timing) {
-      auto& timed = s->hybrid_timing[seq % kRing];
-      if (timed.pending) {
-        timed.pending = false;
-        const int actual = out->n_drafts + 1;
-        if ((actual >= kHybridTakeWideRows) == (rows >= kHybridTakeWideRows)) {
-          float ms = 0;
-          CK(cudaEventElapsedTime(&ms, timed.begin, s->ev[seq % kRing]));
-          s->m->cpu_workers()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
-        }
-      }
-    }
     if (kind == 'R' && s->bus_bill) s->bus_bill->committed(out->position, out->n_tokens);
     if (kind == 'R' && out->n_tokens > 0) {
       s->drain_page_host(seq, out->position, out->n_tokens);

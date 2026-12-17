@@ -308,16 +308,9 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   return cuda_backend || late_member_failure(engine, err);
 }
 
-// The engine resolves AUTO itself (the backend's estimate, or the host's room where the backend has none) and opens
+// The engine resolves AUTO itself (from the host's room) and opens
 // with AUTO where that put the table in host memory: the backend then pins it where page-locked memory has room and
 // otherwise reads it from its file, where a table the options keep in host memory is copied whole (CUDA's bind.cpp).
-// A device short of room for the table: AUTO's estimate puts it in host memory.
-int estimate_on_host(const flyx_model_desc* d, const flyx_open_options* opts, uint64_t free, uint64_t total,
-                     flyx_load_estimate* out) {
-  const int rc = backend->estimate_load(d, opts, free, total, out);
-  if (rc == 0 && opts && opts->ple_placement == FLYX_PLE_AUTO) out->ple_placement = FLYX_PLE_HOST;
-  return rc;
-}
 bool auto_keeps_fallback(const char* file, const char* backend_name, std::string* err) {
   EngineOptions options;
   options.backend = backend_name;
@@ -326,7 +319,6 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
   if (!open_backend(options, &lib, &backend, &device, err)) return false;
   auto delegated = *backend;
   intercept_opens(delegated);
-  if (delegated.estimate_load) delegated.estimate_load = estimate_on_host;
   flyx_test_delegate(&delegated);
   options.backend = "test-host-kv";
   options.max_ctx = 128;

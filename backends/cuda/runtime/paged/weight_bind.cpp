@@ -7,7 +7,8 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
-#include "backends/cuda/runtime/offload/load_layout.h"
+#include "backends/cuda/loader/weight_layout.h"
+#include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
 #include "backends/cuda/runtime/working_set.h"
 

@@ -71,7 +71,6 @@ struct ColdMoeCost {
   double gpu_gather_ms = 0.0;
   double cpu_overlap_ms = 0.0;
   double hybrid_split_ms = 0.0;
-  double hybrid_cpu_share = 0.0;
 };
 
 // Single authoritative phase-transition byte summary (P9): shared by UnifiedPlanner, Eq 3 ranker & ResidencySolver.

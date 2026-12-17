@@ -4,6 +4,9 @@
 #include "backends/cuda/blocks.h"
 
 namespace flyx::cuda {
+// GGUF NVFP4 blocks (36 bytes: four E4M3 scales, then 32 bytes of codes, per 64 values) split into the kernels'
+// planes: `blocks` blocks' codes at qo, their scales at so (AVX2 where the CPU has it, the same bytes either way).
+void pack_expert_nvfp4(const uint8_t* in, size_t blocks, uint8_t* qo, uint8_t* so);
 // The planes an ExpertMat holds, which its pointers say once bound: NVFP4's q and s, packed blocks' data, scales and
 // E8M0 exponents, bf16 rows' w, and the per-expert float32 scales rs.  A paged group's binding sets these and no other.
 struct ExpertMatPlanes {

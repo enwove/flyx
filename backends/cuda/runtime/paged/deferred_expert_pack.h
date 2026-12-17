@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Where migrate_weights packs a deferred MoE layer (expert_pack=publish: bind registered its experts without loading
+// Where migrate_weights packs a deferred MoE layer (the unified load: bind registered its experts without loading
 // them) straight from the file: each projection's destination (WeightLoader::expert_into) in the expert_group
 // objects the plan made, built from the groups as migrate_weights laid them (each group's own offsets, a short or
 // uneven group among them), checked against the layer's description before a byte is written.  Plain C++: no CUDA.

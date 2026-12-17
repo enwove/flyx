@@ -224,11 +224,6 @@ bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_star
 // unified manifest load, whose first published resource plan migrates every mapped expert layer into the paged runtime
 // and so frees load-time host copies of the device-resident expert pages unread (backends/cuda: cache_movable_pages,
 // migrate_weights).  An expert_load_caches the options already give is kept; any other backend or load is unchanged.
-// Where calibration can follow the automatic resource plan, prefer packing eligible experts
-// into the planned objects. Explicit user choices always win.
-std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load,
-                                         bool allow_publish = false);
-
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.
 bool open_backend(const EngineOptions& o, std::unique_ptr<os::DynLib>* lib, const flyx_backend_api** api,
@@ -753,7 +748,7 @@ class Engine {
                            std::string* why_out = nullptr, bool* fatal_out = nullptr);
   bool reconcile_post_publish_context(int initial_copy_host, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
-  // opens a metadata-only backend skeleton (paged_skeleton=1, zero target weight I/O, zero LayerRing/MappedExperts),
+  // opens a metadata-only backend skeleton (zero target weight I/O, zero LayerRing/MappedExperts),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
   // placement from Tier::Disk via UnifiedPlanner, materializes all weights in a single sequential file sweep directly
   // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.

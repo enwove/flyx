@@ -161,7 +161,6 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
   flyx_open_options opts{};
   opts.max_ctx = kCtx;
   opts.kv_fp8 = fp8 ? 1 : 0;  // the target caches' format: the manifest asks the same (ManifestRequest::kv_fp8)
-  opts.options = "paged_skeleton=1";
   if (api->open(&model.desc(), &opts, &p->m) != 0 || !p->m) {
     *why = std::string("open: ") + api->last_error();
     return false;

@@ -201,13 +201,4 @@ struct KvIndexerSpec {
   }
 };
 
-// Per-visit metadata describing active sparse KV fetching state.
-struct SparseKvSelectionMeta {
-  int visit = -1;
-  int64_t active_ctx = 0;
-  int selected_blocks = 0;
-  int block_tokens = 2;
-  SparseKvTier tier = SparseKvTier::vram;
-};
-
 }  // namespace flyx::interfaces

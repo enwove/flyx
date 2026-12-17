@@ -13,7 +13,7 @@
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
-#include "backends/cuda/runtime/offload/load_layout.h"
+#include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "core/interfaces/adapter_sizing.h"
@@ -1066,21 +1066,9 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-// A fixed projection packs all experts. A paged projection describes its planes until materialization.
-// Only the old binder supplies partial residency or a pre-existing mapping.
-struct MoePacking {
-  std::span<const int> resident;
-  std::span<const size_t> strides;
-  bool mapped = false;
-  bool movable = false;
-  bool pin_archive = true;
-};
-
+// A fixed projection (a drafter's) packs all experts. A paged projection describes its planes until materialization.
 MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, AdapterCarve& carve,
-             const flyx_model_desc& d, std::shared_ptr<const PagedExpertLayer> deferred = nullptr,
-             MoePacking pack = {}) {
-  auto resident = [&](int w) { return pack.resident.empty() ? b.n_experts : pack.resident[size_t(w)]; };
-  auto stride = [&](int w) { return pack.strides.empty() ? size_t(0) : pack.strides[size_t(w)]; };
+             const flyx_model_desc& d, std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -1105,7 +1093,6 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
          "an MoE block names its gate and up fused or apart, one way");
   const bool slab = L.model()->slab_sink != nullptr;
   const bool measure_only = slab && L.model()->slab_sink->measure_only;
-  const bool mapped = pack.mapped;
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
   // Gate and up apart with per-expert scales of their own (GGML's NVFP4 experts), stacked into one GEMM: under
   // gate's, each expert's routed weight times up's over gate's, as SiLU(gate) up and GELU(gate) up are linear in up.
@@ -1166,22 +1153,18 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   } else if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
-    std::shared_ptr<ColdMatrix> unused_cold;
-    f.gate_up = L.expert_mat(b.gate, b.n_experts, false, unused_cold, false, stride(b.gate));
-    f.up = L.expert_mat(b.up, b.n_experts, false, unused_cold, false, stride(b.up));
-    f.down = L.expert_mat(b.down, b.n_experts, false, unused_cold, false, stride(b.down));
+    f.gate_up = L.expert_mat(b.gate);
+    f.up = L.expert_mat(b.up);
+    f.down = L.expert_mat(b.down);
     biases();
   } else if (b.gate_up >= 0) {
-    std::shared_ptr<ColdMatrix> unused_cold;
-    f.gate_up = L.expert_mat(b.gate_up, b.n_experts, false, unused_cold, false, stride(b.gate_up));
-    f.down = L.expert_mat(b.down, b.n_experts, false, unused_cold, false, stride(b.down));
+    f.gate_up = L.expert_mat(b.gate_up);
+    f.down = L.expert_mat(b.down);
     biases();
   } else {
     // Gate and up stored apart, stacked here as one gate|up matrix (all experts resident).
-    std::shared_ptr<ColdMatrix> gate_cold, down_cold;
-    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, b.n_experts, false, gate_cold, false,
-                             stride(b.gate), true);
-    f.down = L.expert_mat(b.down, b.n_experts, false, down_cold, false, stride(b.down));
+    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, true);
+    f.down = L.expert_mat(b.down);
     biases();
   }
   // NVFP4 rounds on Q8 inputs use the block kernels even when every weight in the file is
@@ -1291,7 +1274,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
 
 // A DSpark layer; its linears stream-quantized to `dq` as DFlash2's are (a file in GGML blocks keeps them unless
 // nvfp4 is asked for and smaller).  Its block's Markov head and joint projection stay as stored: the head's 1-bit
-// copy is made of them (make_draft_weights).
+// copy is made of them (weight_pack.cpp, build_sign_head_into).
 DSparkLayer dspark_layer(WeightLoader& L, const flyx_dspark_layer_block& b, const StateMap& sm, DraftQuant dq) {
   DSparkLayer l;
   l.window = b.window;
@@ -1522,7 +1505,7 @@ bool head_reads(const flyx_model_desc& d, int table) {
 // Where a table whose rows a pass gathers by token lives (an embedding's, Gemma 4's per-layer inputs'), with embed
 // the option as resolved (open_model: auto is host unless the GPU has room).  Every kernel that reads it gathers the
 // rows of a pass's tokens, a few kilobytes: in host memory it frees its size on the GPU, unless a head reads it whole.
-// bind() puts it there and estimate_load counts it there.
+// bind() puts it there.
 bool token_table_on_host(const flyx_model_desc& d, int table, int embed) {
   return embed == 1 && !head_reads(d, table);
 }
@@ -1546,7 +1529,7 @@ void place_token_table(WeightLoader& L, const flyx_model_desc& d, int table, Emb
 
 // The drafters' blocks (draft: what bind() binds in its Pass 2, after the target's blocks), and of those the ones
 // whose linears take MTP's precision (mtp, DraftQuants::mtp: MTP's block and layer, the kv-shared MTP block and its
-// layers).  bind() and estimate_load both read them: what the load binds as a drafter's the estimate counts as one.
+// layers).
 struct DrafterBlocks {
   std::vector<char> draft, mtp;  // by block index
 };
@@ -1829,12 +1812,9 @@ std::vector<const Lin*> drafter_lins(const flyx_bmodel* m, int block) {
   return out;
 }
 
-// ---- Sizing a model's runtime from its shapes (estimate_load) -------------------------------------------------------
-// The load estimate's runtime: what a session at the context keeps on the device with its K/V and low-bit copies in
-// host memory, and the shared prefill buffers, sized by the session code itself (seq_size's dry build, alloc_rows) on a
-// model of the description's shapes: its states as bind_states declares them and every block with the dimensions and
-// weight kinds its binder reads from the description, no weight allocated.  A block kind sized otherwise (DV, vision)
-// or an adapter leaves the estimate to min_runtime_bytes.
+// ---- A model of the description's shapes (shape_blocks) ----------------------------------------------------------
+// Every block with the dimensions and weight kinds its binder reads from the description, no weight allocated: the
+// skeleton load's blocks before its weights are placed (the sessions' and passes' sizing reads them).
 
 // An address nothing reads: a weight the shape model has, of the kind the sizing asks about (packed GGML blocks and
 // their 8-bit inputs, NVFP4 planes), no bytes behind it.
@@ -2415,133 +2395,6 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
   return true;
 }
 
-struct RuntimeShape {
-  uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0;
-  size_t gather_pool = 0, gather_lse = 0;
-  bool strata_copy = false;  // FLYX_KV_AUTO keeps a low-bit copy (auto_keeps_copy)
-};
-
-// The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
-// window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
-// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  nullopt: not sized this
-// way.
-std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
-                                          int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
-                                          const std::vector<char>& is_mtp_blk,
-                                          std::optional<uint64_t> free_after_weights) try {
-  if (!opts || opts->max_ctx <= 0) return std::nullopt;
-  std::string why;
-  if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
-  bo.keep_expert_archive = bo.expert_prefill_min != 0;
-  flyx_bmodel m(bo);
-  m.hidden = d.hidden;
-  m.vocab = d.vocab;
-  m.kv_fp8 = opts->kv_fp8 != 0;
-  m.max_ctx = opts->max_ctx;
-  m.auto_from = opts->lock_auto_from ? std::max(0, opts->auto_from) : -1;
-  m.ple_placement = ple_placement;
-  const StateMap sm = bind_states(&m, d);
-  m.blocks.resize(size_t(d.n_blocks));
-  if (!shape_blocks(&m, d, sm, dq, hc_dq, is_mtp_blk)) return std::nullopt;
-  settle_rows(&m, d, free_after_weights);
-  init_qsa_stage_shape(&m);
-  // A session with its K/V and copies in host memory, read through the open's switch (lock_auto_from: --kv-method
-  // auto's) or every position exactly.
-  const int ctx = opts->max_ctx;
-  const flyx_seq_layout least{ctx, 0, opts->lock_auto_from ? FLYX_KV_AUTO : FLYX_KV_READ_ALL, 0, INT32_MAX,
-                              FLYX_STRATA_INHERIT};
-  size_t gather_pool = 0, gather_lse = 0;
-  auto session_at = [&](int rows) -> std::optional<uint64_t> {
-    m.prefill_rows = rows;
-    flyx_seq_size size{};
-    if (seq_size_with_reuse(&m, &least, &size, &gather_pool, &gather_lse) != 0) return std::nullopt;
-    return size.device;
-  };
-  const auto at_narrow = session_at(256), at_wide = session_at(1024);
-  m.prefill_rows = 0;
-  if (!at_narrow || !at_wide) return std::nullopt;
-  RuntimeShape r;
-  r.session = *at_narrow;
-  r.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
-  r.gather_pool = gather_pool;
-  r.gather_lse = gather_lse;
-  r.strata_copy = auto_keeps_copy(&m);
-  prefill_rows_quote(&m, &r.prefill_fixed, &r.prefill_row);
-  return r;
-} catch (const std::exception&) {
-  return std::nullopt;
-}
-
-// Whether lin_f32 keeps a float copy of matrix `w` beside its bf16 one (WeightLoader::round_weight): a float matrix
-// (f32, f16, f64) whose values, with the weight's gain, are not all exact in bf16 (a router of random floats; one
-// converted from bf16 keeps none).  Decided once a tensor of a model that promises its weights (flyx_model_desc::
-// instance, nonzero: its bytes do not change while it lives, and no other model has had it): the fit asks the estimate
-// for every split, and a matrix exact in bf16 is read whole each time.  The memo's key is the instance beside the
-// matrix's address, size, type and gain; a description without the promise (instance 0) is read again every time, since
-// another matrix may lie at the same address with other values.  The memo is emptied when a model closes or fails to
-// open (forget_f32_copies) and bounded to 4,096 entries so estimate-only callers do not grow it unboundedly.
-std::mutex g_f32_copies_mu;
-std::map<std::tuple<uint64_t, const void*, uint64_t, int, double>, bool> g_f32_copies;
-
-bool keeps_f32_copy(const flyx_weight& w, uint64_t instance) {
-  const flyx_tensor_view* v = w.t;
-  if (!v || !v->data || v->ndim != 2 || (v->dtype != FLYX_DT_F32 && v->dtype != FLYX_DT_F16 && v->dtype != FLYX_DT_F64))
-    return false;
-  const flyx_tensor_view* s2 = w.scale2;
-  const double g = s2 && s2->ndim >= 0 && s2->data && s2->nbytes == sizeof(float) ? flyx::ops::load(s2, 0) : 1;
-  const size_t n = size_t(v->shape[0]) * size_t(v->shape[1]);
-  const auto key = std::make_tuple(instance, static_cast<const void*>(v->data), v->nbytes, v->dtype, g);
-  if (instance) {
-    std::lock_guard<std::mutex> lock(g_f32_copies_mu);
-    if (const auto it = g_f32_copies.find(key); it != g_f32_copies.end()) return it->second;
-  }
-  bool exact = true;
-  for (size_t i = 0; i < n && exact; ++i) {
-    const float f = static_cast<float>(flyx::ops::load(v, i) * g);
-    uint32_t word;
-    std::memcpy(&word, &f, sizeof(word));
-    exact = (word & 0xffffu) == 0;
-  }
-  if (!instance) return !exact;
-  std::lock_guard<std::mutex> lock(g_f32_copies_mu);
-  if (g_f32_copies.size() >= 4096) g_f32_copies.clear();
-  return g_f32_copies[key] = !exact;
-}
-
-// The expert gather buffers a session keeps where the split maps experts (alloc_rows: gather_rows, the widest round
-// the load lowers, up to FLYX_MAX_ROWS rows, times top_k pairs of the largest mapped projection's experts, as
-// ExpertAddressSpace's gather_bytes lays them out from the projection's planes, then their ids and slots), a round
-// row's share at FLYX_MAX_ROWS rows.  0 where no expert is mapped (or expert_gather=0); a layer with expert biases
-// gathers none (MappedExpertPair::biased).
-uint64_t gather_row_bytes(const flyx_model_desc& d, const LoadLayout& plan, const BackendOptions& bo,
-                          size_t gather_pool, size_t gather_lse) {
-  if (!plan.direct || !bo.expert_gather) return 0;
-  int topk = 0;
-  for (int i = 0; i < d.n_blocks; ++i)
-    if (d.blocks[i].kind == FLYX_BLOCK_MOE) topk = std::max(topk, d.blocks[i].moe.top_k);
-  const size_t pairs = size_t(FLYX_MAX_ROWS) * size_t(std::max(topk, 0));
-  size_t most = 0;
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
-    const flyx_moe_block& f = d.blocks[i].moe;
-    if (f.gate_b >= 0 || f.up_b >= 0 || f.down_b >= 0) continue;  // expert biases: never gathers
-    const int first = f.gate_up >= 0 ? f.gate_up : f.gate;
-    if (first < 0 || size_t(first) >= plan.hot.size() || plan.hot[size_t(first)] >= f.n_experts) continue;
-    for (const auto& bound : bound_experts(d, f, bo.packed_blocks)) {
-      const ExpertLayout& l = bound.layout;
-      const size_t e = size_t(f.n_experts);
-      most = std::max(most, checkpoint_align(size_mul(pairs, l.payload_bytes() / e)) +
-                                checkpoint_align(size_mul(pairs, l.scale_bytes() / e)) +
-                                checkpoint_align(size_mul(pairs, l.e8_bytes() / e)) + pairs * sizeof(float));
-    }
-  }
-  if (!most) return 0;
-  const size_t buf = checkpoint_align(most);
-  const size_t extra = gather_lse >= buf ? 0 : (buf > gather_pool ? buf - gather_pool : 0);
-  const size_t total = extra + 2 * checkpoint_align(pairs * sizeof(int));
-  return (total + FLYX_MAX_ROWS - 1) / FLYX_MAX_ROWS;
-}
-
 }  // namespace
 
 const char* held_precision(const std::vector<const Lin*>& lins) {
@@ -3065,7 +2918,7 @@ static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, 
     const flyx_moe_block& b = *moe;
     const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
     const std::array views{t(b.router), b.router_bias >= 0 ? t(b.router_bias) : nullptr, t(gate), t(b.down)};
-    profile.describe_layer(m->opt.expert_adapt, m->opt.expert_profile, m->verbose != 0, m->opt.profile, gate, b.down,
+    profile.describe_layer(m->opt.expert_profile, m->verbose != 0, m->opt.profile, gate, b.down,
                            size_t(b.n_experts), views, b.gate_up < 0 ? t(b.up) : nullptr, b.expert_prior);
   }
   profile.load_profile();
@@ -3748,7 +3601,6 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   m->can_place_dense_layers = !sk.phys_wls.empty();
   m->can_place_embed = sk.embed_wl >= 0;
   m->can_place_experts = !sk.expert_layers.empty();
-  m->skeleton_mode = true;
   m->skeleton = std::move(sk_ptr);
 }
 
@@ -3841,639 +3693,39 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
   return placement;
 }
 
-// The options an estimate prices: the open's, resolved as open_model resolves them (draft weights, the residency caps,
-// the core's CPU ledger, the NVFP4 decode and the cold-expert path).  -1 (with the error set) where they do not parse.
-static int estimate_options(const flyx_model_desc& desc, const flyx_open_options* opts, BackendOptions* out,
-                            size_t held_pinned = 0, uint64_t free_vram = 0) {
-  BackendOptions& bo = *out;
-  if (opts) {
-    bo.vision = opts->vision_device;
-    bo.vision_quant = opts->vision_quant;
-    if (opts->draft_weights == FLYX_DRAFT_WEIGHTS_NVFP4)
-      bo.draft_weights = interfaces::DraftWeightsMode::kNvfp4;
-    else if (opts->draft_weights == FLYX_DRAFT_WEIGHTS_Q8)
-      bo.draft_weights = interfaces::DraftWeightsMode::kQ8;
-    else if (opts->draft_weights == FLYX_DRAFT_WEIGHTS_EXACT)
-      bo.draft_weights = interfaces::DraftWeightsMode::kExact;
-    else
-      bo.draft_weights = interfaces::DraftWeightsMode::kAuto;
-  }
-  std::string err;
-  if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
-  if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
-  if (opts) {  // the core's CPU ledger (ABI 65), as open_model takes it: the rates' machine key and threads
-    bo.cpu_cap = opts->cpu_cap;
-    bo.cpu_brand = opts->cpu_brand ? opts->cpu_brand : "";
-    bo.cpu_quota_milli = opts->cpu_quota_milli;
-    bo.host_room = opts->ple_host_room;
-    bo.round_rows = opts->round_rows > 0 ? opts->round_rows : 1;
-  }
-  bo.keep_expert_archive = bo.expert_prefill_min != 0;
-  resolve_nvfp4_decode(desc, &bo);  // the load's own choices (expert_path.h): the same options, rates and path
-  resolve_expert_path(desc, &bo, nullptr, held_pinned, free_vram);
-  return 0;
-}
-
-int estimate_load(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t free_vram,
-                  uint64_t total_vram, flyx_load_estimate* out) try {
-  if (!desc || !out) return -1;
-  *out = {};
-  if (opts && opts->verbose) set_commit_room_verbose(true);
+// The host bytes a position of the target's QSA layers takes (backend.h): K's and V's rows in the store
+// qsa_host_store resolves to, and an 8-bit cache's scales, for each KV state a QSA attention block reads.
+int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_options* opts, uint64_t* out_bytes) try {
+  if (!desc || !out_bytes) return fail("qsa_host_bytes_per_position: null argument");
+  *out_bytes = 0;
   BackendOptions bo{};
-  const size_t held_pinned = open_models_pinned();
-  if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
-  // Draft-only experts as the open holds them (draft_experts.h): sized in their new type, the options resolved on it.
-  DraftExperts held;
-  if (draft_experts(*desc, bo, false, &held)) {
-    desc = &held.desc;
-    bo = BackendOptions{};
-    if (estimate_options(*desc, opts, &bo, held_pinned, free_vram) != 0) return -1;
-  }
-  // The open's tuning table: a session's round scratch holds its NVFP4 planes that far in (gemm_tuning_nvfp4_planes_at).
   std::string err;
-  if (!resolve_tuning(&bo, &err)) return fail(err);
-
-  if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
-      (desc->n_blocks && !desc->blocks))
-    return fail("invalid model tables");
-  if (!nvfp4_inputs(*desc, &bo.kernels.prefill_fp4, &err)) return fail(err);
-  // The automatic prefill passes wider than the engine's own that this GPU's table names for the model (ABI 88).
-  int32_t wide_rows = 0;
-  uint64_t wide_free = 0;
-  if (wide_prefill_for(*desc, bo, &wide_rows, &wide_free)) {
-    out->wide_prefill_rows = wide_rows;
-    out->wide_prefill_free = wide_free;
-  }
-  const int nw = desc->n_weights;
-  std::vector<char> is_vis, is_drafter(size_t(nw), 0), is_dv_w(size_t(nw), 0), is_host_embed(size_t(nw), 0);
-  std::vector<std::optional<DraftQuant>> linear_quant(static_cast<size_t>(nw));
-  // DV's weights dv() holds otherwise than tensor_dev_bytes() counts them (a vector float32, a matrix bf16): their
-  // device bytes.
-  std::vector<std::optional<uint64_t>> dv_held(static_cast<size_t>(nw));
-  auto mark = [&](std::vector<char>& vec, int w) {
-    if (w >= 0 && w < nw) vec[size_t(w)] = 1;
-  };
-  auto mark_norm = [&](std::vector<char>& vec, const flyx_norm& n) { mark(vec, n.w); };
-
-  // The drafters' blocks as bind() binds them, their weights accounted as drafter weights rather than target weights.
-  const DrafterBlocks drafters = drafter_blocks(*desc);
-  const std::vector<char>& is_draft_blk = drafters.draft;
-  const std::vector<char>& is_mtp_blk = drafters.mtp;
-
-  // The open this estimates follows the close of the models open now (an engine's next split): their expert pages' pins
-  // back in the budget, which Windows counts them against while they are open.
-  auto offload = plan_offload(*desc, bo, open_models_pinned(), free_vram);
-  const auto& streamed = offload.stream;
-  const TargetQuant tq = target_quant(*desc, is_draft_blk, bo.packed_blocks);
-  const DraftQuants q = resolve_draft_quant(*desc, bo.draft_weights, tq);
-  const DraftQuant hc_dq = resolve_hc_quant(bo, tq);
-  std::vector<DraftQuant> hc_q(size_t(nw), DraftQuant::kNone);
-  auto mark_linear = [&](int w, DraftQuant quant) {
-    if (w >= 0 && w < nw) {
-      is_drafter[size_t(w)] = 1;
-      linear_quant[size_t(w)] = quant;
-    }
-  };
-
-  // Resolve embed=auto (same 32 GB rule as open_model) and vision=auto (same 8 GB rule as open_model).
-  uint64_t raw_weights = 0;
-  for (int i = 0; i < nw; ++i)
-    if (desc->weights[i].t) raw_weights += desc->weights[i].t->nbytes;
-  if (bo.embed == 0) {
-    const bool roomy = free_vram > raw_weights && free_vram - raw_weights >= uint64_t(32) * 1000000000;
-    bo.embed = roomy ? 2 : 1;
-  }
-  uint64_t vision_gpu_bytes = 0;
-  out->vision_device = resolve_vision_device(*desc, bo, free_vram, &vision_gpu_bytes, &is_vis);
-
-  // A target stack's members held in another format than their own: the stack's (stack_format).
-  std::vector<std::optional<TargetQuant>> held_as(static_cast<size_t>(nw));
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    if (is_draft_blk[size_t(i)]) continue;
-    const auto& b = desc->blocks[i];
-    auto stack = [&](std::initializer_list<int> ws) {
-      const TargetQuant q = stack_format(*desc, ws, bo.packed_blocks);
-      for (int w : ws)
-        if (w >= 0 && w < nw && linear_format(*desc, w, bo.packed_blocks) != q) held_as[size_t(w)] = q;
-    };
-    flyx::backends::for_each_target_stack(b, stack);
-  }
-
-  const auto& is_expert = offload.experts;
-  uint64_t dv_extra = 0, block_extra = 0, ple_bytes = 0, ple_tables = 0, ple_reader_pages = 0;
-  std::vector<char> is_moe_bias(static_cast<size_t>(nw), 0);  // an MoE block's expert biases, counted with the block
-  uint64_t moe_bias_target = 0, moe_bias_draft = 0;
-  bool file_backed = true;
-  // the token tables bind pins in host memory (place_token_table: an embedding's, the per-layer inputs')
-  std::vector<int> host_embeds;
-  std::vector<int> dflash_ctx_ws;  // stacked second copy of each DFlash2 or DSpine layer's k|v (f.ctx)
-  // The dense layers a split may stream: none where layer streaming does not take the description (stream_refusal),
-  // so no fit asks for a split the load would keep whole.
-  const bool stream_offered = !stream_refusal(*desc);
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    const flyx_block& b = desc->blocks[i];
-    if (stream_offered && !is_draft_blk[size_t(i)] && (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN))
-      ++out->dense_layers;
-    if (b.kind == FLYX_BLOCK_EMBED) {
-      if (token_table_on_host(*desc, b.embed.table, bo.embed)) {
-        mark(is_host_embed, b.embed.table);
-        host_embeds.push_back(b.embed.table);
-      }
-    } else if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) {
-      const int table = b.per_layer_input.table;
-      if (token_table_on_host(*desc, table, bo.embed)) {
-        mark(is_host_embed, table);
-        host_embeds.push_back(table);
-      }
-    } else if (b.kind == FLYX_BLOCK_PLE) {
-      mark(is_host_embed, b.ple.table);
-      const auto& table = *desc->weights[b.ple.table].t;
-      ple_tables = size_add(ple_tables, table.nbytes);
-      const bool has_read_batch = table.read_batch != nullptr;
-      const size_t stride = size_t(table.nbytes / uint64_t(std::max<int64_t>(1, table.shape[0])));
-      ple_reader_pages +=
-          backends::PackedRows::pool_pages_for(has_read_batch, ple_io_options(b.ple, stride, has_read_batch, bo));
-      file_backed = file_backed && table.read_at;
-      ple_bytes += sizeof(uint64_t) * (b.ple.ngram + 2ull * (b.ple.ngram - 1) * b.ple.heads_per_order);
-    } else if (b.kind == FLYX_BLOCK_MTP) {
-      mark_norm(is_drafter, b.mtp.norm_emb), mark_norm(is_drafter, b.mtp.norm_hidden), mark_norm(is_drafter, b.mtp.norm);
-      mark_linear(b.mtp.fc, q.mtp);
-    } else if (b.kind == FLYX_BLOCK_HC) {
-      if (is_mtp_blk[size_t(i)]) {
-        mark_norm(is_drafter, b.hc.norm);
-        for (int w : {b.hc.down, b.hc.up, b.hc.inject}) mark(is_drafter, w);
-      }
-      if (hc_dq != DraftQuant::kNone) {
-        for (int w : {b.hc.down, b.hc.up, b.hc.inject})
-          if (w >= 0 && w < nw) hc_q[size_t(w)] = hc_dq;
-      }
-    } else if (b.kind == FLYX_BLOCK_ATTN) {
-      if (is_mtp_blk[size_t(i)]) {
-        mark_norm(is_drafter, b.attn.norm), mark_norm(is_drafter, b.attn.q_norm), mark_norm(is_drafter, b.attn.k_norm);
-        if (b.attn.has_post_norm) mark_norm(is_drafter, b.attn.post_norm);
-        for (int w : {b.attn.q, b.attn.k, b.attn.v, b.attn.o}) mark_linear(w, q.mtp);
-      }
-    } else if (b.kind == FLYX_BLOCK_MLP) {
-      if (is_mtp_blk[size_t(i)]) {
-        mark_norm(is_drafter, b.mlp.norm);
-        if (b.mlp.has_post_norm) mark_norm(is_drafter, b.mlp.post_norm);
-        if (b.mlp.has_out_scale) mark(is_drafter, b.mlp.out_scale);
-        for (int w : {b.mlp.gate, b.mlp.up, b.mlp.down}) mark_linear(w, q.mtp);
-      }
-    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      // Its projections at its layers' precision; its own head (bound with the target's, as stored), its clusters'
-      // centroids (as stored) and their token order (int32 on the device) beside them.
-      const flyx_kv_shared_mtp_block& g = b.kv_shared_mtp;
-      mark_linear(g.pre_proj, q.mtp), mark_linear(g.post_proj, q.mtp);
-      const bool own_head = g.head >= 0 && g.head < desc->n_blocks && g.head != g.target_head &&
-                            desc->blocks[g.head].kind == FLYX_BLOCK_HEAD;
-      if (own_head) {
-        const flyx_head_block& h = desc->blocks[g.head].head;
-        mark(is_drafter, h.w), mark_norm(is_drafter, h.norm);
-      }
-      mark(is_drafter, g.centroids), mark(is_drafter, g.token_order);
-    } else if (b.kind == FLYX_BLOCK_MOE) {
-      // The experts' biases go up as float32 (moe(): the gate's and up's as one [E, 2 I] table, the down's [E, H]),
-      // in model memory whether the layer maps experts or not (ExpertAddressSpace::rows carves them there too).
-      const uint64_t gu = b.moe.gate_b >= 0 || b.moe.up_b >= 0 ? 2 * uint64_t(b.moe.inter) : 0;
-      const uint64_t E = uint64_t(b.moe.n_experts), dn = b.moe.down_b >= 0 ? uint64_t(b.moe.hidden) : 0;
-      (is_mtp_blk[size_t(i)] ? moe_bias_draft : moe_bias_target) += E * (gu + dn) * sizeof(float);
-      for (int w : {b.moe.gate_b, b.moe.up_b, b.moe.down_b})
-        if (w >= 0 && w < nw) is_moe_bias[size_t(w)] = 1;
-      // The experts are the offload plan's (offload.experts: every MoE block's, an MTP drafter's included).
-      // A layer the CPU path does not compute (gpt-oss's) gives up experts on mapped pages only
-      // (LoadLayout::kept_whole); whether the driver maps them is asked only where the split leaves the layer cold
-      // experts, as make_plan asks it.  A layer no cold path takes (cold_refusal) gives up none at any split: it is
-      // not an axis of the fit.
-      if (cold_refusal(b.moe).empty() &&
-          (cpu_computes_experts(*desc, b.moe) || bo.gpu_experts >= b.moe.n_experts ||
-           (bo.expert_direct && expert_pages_supported())))
-        out->experts_per_layer = std::max(out->experts_per_layer, b.moe.n_experts);
-      if (is_mtp_blk[size_t(i)]) {
-        mark_norm(is_drafter, b.moe.norm);
-        for (int w : {b.moe.router, b.moe.router_bias, b.moe.shared_router, b.moe.shared_gate, b.moe.shared_up,
-                      b.moe.shared_down})
-          mark(is_drafter, w);
-      }
-    } else if (b.kind == FLYX_BLOCK_DSPARK) {
-      // Its block's norms, vectors, Markov head and joint projection stay as stored (dspark(): not quantized).
-      mark_norm(is_drafter, b.dspark.tok_norm), mark_norm(is_drafter, b.dspark.norm),
-          mark_norm(is_drafter, b.dspark.markov_ctx_norm);
-      for (int w : {b.dspark.mask_embd, b.dspark.markov_ctx_mix, b.dspark.markov_w1, b.dspark.markov_w2,
-                    b.dspark.markov_w2_b, b.dspark.joint_proj, b.dspark.joint_proj_b})
-        mark(is_drafter, w);
-    } else if (b.kind == FLYX_BLOCK_DSPARK_LAYER) {
-      const flyx_dspark_layer_block& l = b.dspark_layer;
-      for (const flyx_norm& n : {l.norm, l.post_norm, l.q_norm, l.k_norm, l.k_ctx_norm, l.ctx_norm})
-        mark_norm(is_drafter, n);
-      mark(is_drafter, l.ctx_mix);
-      for (int w : {l.q, l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down})
-        mark_linear(w, q.dspark);
-    } else if (b.kind == FLYX_BLOCK_DFLASH2) {
-      block_extra += uint64_t(b.dflash2.layers) * b.dflash2.head_dim * sizeof(float);  // stacked context K norms
-      mark_norm(is_drafter, b.dflash2.hidden_norm), mark_norm(is_drafter, b.dflash2.norm);
-      for (int w : {b.dflash2.fc, b.dflash2.sel_hid}) mark_linear(w, q.dflash);
-      // sel_pred / sel_succ are uploaded via L.mat() as BF16 tables (never quantized).
-      mark(is_drafter, b.dflash2.sel_pred), mark(is_drafter, b.dflash2.sel_succ);
-    } else if (b.kind == FLYX_BLOCK_DFLASH2_LAYER) {
-      mark_norm(is_drafter, b.dflash2_layer.norm), mark_norm(is_drafter, b.dflash2_layer.q_norm),
-          mark_norm(is_drafter, b.dflash2_layer.k_norm), mark_norm(is_drafter, b.dflash2_layer.post_norm);
-      mark(is_drafter, b.dflash2_layer.attn_conv_base), mark(is_drafter, b.dflash2_layer.mlp_conv_base);
-      for (int w : {b.dflash2_layer.attn_conv_proj, b.dflash2_layer.q, b.dflash2_layer.k, b.dflash2_layer.v,
-                    b.dflash2_layer.o, b.dflash2_layer.mlp_conv_proj, b.dflash2_layer.gate, b.dflash2_layer.up,
-                    b.dflash2_layer.down})
-        mark_linear(w, q.dflash);
-      dflash_ctx_ws.push_back(b.dflash2_layer.k);
-      dflash_ctx_ws.push_back(b.dflash2_layer.v);
-    } else if (b.kind == FLYX_BLOCK_DSPINE) {
-      block_extra += uint64_t(b.dspine.hidden) * b.dspine.rank * sizeof(bf16);  // transposed last write
-      block_extra += uint64_t(b.dspine.layers) * b.dspine.head_dim * sizeof(float);  // stacked context K norms
-      // Its fc is quantized as the block's; the bridge's tables stay bf16 (dspine()).
-      mark_norm(is_drafter, b.dspine.hidden_norm), mark_norm(is_drafter, b.dspine.norm);
-      mark_linear(b.dspine.fc, q.dspine);
-      for (int w : {b.dspine.codebook, b.dspine.gate, b.dspine.pred, b.dspine.prev, b.dspine.gate_bias})
-        mark(is_drafter, w);
-    } else if (b.kind == FLYX_BLOCK_DSPINE_LAYER) {
-      const flyx_dspine_layer_block& l = b.dspine_layer;
-      for (const flyx_norm& n : {l.norm, l.post_norm, l.q_norm, l.k_norm}) mark_norm(is_drafter, n);
-      for (int w : {l.q, l.k, l.v, l.o, l.gate, l.up, l.down}) mark_linear(w, q.dspine);
-      mark(is_drafter, l.read), mark(is_drafter, l.write);
-      dflash_ctx_ws.push_back(l.k);
-      dflash_ctx_ws.push_back(l.v);
-    } else if (b.kind == FLYX_BLOCK_EAGLE4) {
-      // Its layer's linears and fc quantized as asked (eagle4()); its head and candidate head stay bf16.
-      const flyx_eagle4_block& e = b.eagle4;
-      for (int t = 0; t < e.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) mark_norm(is_drafter, e.fc_norm[t]);
-      for (const flyx_norm& n : {e.in_norm, e.hidden_norm, e.post_norm, e.norm}) mark_norm(is_drafter, n);
-      for (int w : {e.fc, e.q, e.k, e.v, e.o, e.gate, e.up, e.down}) mark_linear(w, q.eagle4);
-      for (int w : {e.head, e.cand_down, e.cand_up}) mark(is_drafter, w);
-#if FLYX_ENABLE_DV
-    } else if (b.kind == FLYX_BLOCK_DV) {
-      mark_norm(is_dv_w, b.dv.norm);
-      for (int w : {b.dv.mask_emb, b.dv.res_in, b.dv.res_out, b.dv.sel_a, b.dv.sel_h, b.dv.sel_b, b.dv.sel_alpha})
-        mark(is_dv_w, w);
-      // As dv() holds them: the MASK embedding bf16 as stored (mat), the selector's A, H and B float32 (vec), alpha a
-      // number on the host (host_f32).
-      auto hold = [&](int w, uint64_t value_bytes) {
-        if (w >= 0 && w < nw && desc->weights[w].t)
-          dv_held[size_t(w)] = uint64_t(WeightLoader::numel(desc->weights[w].t)) * value_bytes;
-      };
-      hold(b.dv.mask_emb, sizeof(bf16));
-      for (int w : {b.dv.sel_a, b.dv.sel_h, b.dv.sel_b}) hold(w, sizeof(float));
-      hold(b.dv.sel_alpha, 0);
-      dv_extra += uint64_t(b.dv.vocab) * uint64_t(b.dv.sel_rank) * 2 * sizeof(float);
-    } else if (b.kind == FLYX_BLOCK_DV_LAYER) {
-      mark_norm(is_dv_w, b.dv_layer.norm), mark_norm(is_dv_w, b.dv_layer.post_norm);
-      for (int l = 0; l < FLYX_LINS; ++l) mark(is_dv_w, b.dv_layer.lora[l].a), mark(is_dv_w, b.dv_layer.lora[l].b);
-#endif
-    }
-  }
-
-  // Exact device byte formula mirroring WeightLoader::lin_stack / lin_stack_quant / mat / vec.
-  auto tensor_dev_bytes = [&](const flyx_tensor_view* v, bool is_lin, DraftQuant q, bool compact = false) -> uint64_t {
-    if (!v) return 0;
-    uint64_t nel = 1;
-    for (int d = 0; d < v->ndim; ++d) nel *= uint64_t(v->shape[d]);
-    if (nel == 0) return 0;
-    if (v->dtype == FLYX_DT_NVFP4 || v->dtype == FLYX_DT_GGML_NVFP4) {
-      if (v->ndim == 2) {
-        const uint64_t R = uint64_t(v->shape[0]), K = uint64_t(v->shape[1]);
-        return R * K / 2 + R * K / 16 + R * sizeof(float);
-      }
-      return v->nbytes;
-    }
-    if (v->ndim >= 3) return v->nbytes;
-    if (is_lin && v->ndim == 2) {
-      const uint64_t R = uint64_t(v->shape[0]), K = uint64_t(v->shape[1]);
-      const uint64_t nvfp4_b = R * K / 2 + R * K / 16 + R * sizeof(float);
-      const uint64_t q8_b = R * K + R * (K / 32) * sizeof(uint16_t);
-      if (bo.packed_blocks && blocks_supported(v->dtype, int(K))) {
-        const BlockLayout lo = blocks_layout(v->dtype);
-        const uint64_t per_row = K / uint64_t(lo.values);
-        const uint64_t packed_b = R * per_row * (uint64_t(lo.stride) + uint64_t(lo.scales) * sizeof(uint16_t));
-        if (compact && K % 64 == 0 && packed_b * 10 >= nvfp4_b * 11) return nvfp4_b;
-        return packed_b;
-      }
-      if (q == DraftQuant::kNvfp4 && K % 64 == 0) return nvfp4_b;
-      if (q == DraftQuant::kQ8 && K % 32 == 0) return q8_b;
-      return R * K * sizeof(uint16_t);
-    }
-    if (v->ndim == 1) return nel * sizeof(float);
-    if (v->ndim == 2 && bo.packed_blocks && blocks_supported(v->dtype, int(v->shape[1]))) {
-      const BlockLayout lo = blocks_layout(v->dtype);
-      const uint64_t R = uint64_t(v->shape[0]), K = uint64_t(v->shape[1]);
-      const uint64_t per_row = K / uint64_t(lo.values);
-      return R * per_row * (uint64_t(lo.stride) + uint64_t(lo.scales) * sizeof(uint16_t));
-    }
-    return nel * sizeof(uint16_t);
-  };
-  // The device bytes of a matrix quantized into a stack's format: Q8_0 beside packed blocks, NVFP4 beside NVFP4,
-  // bf16 beside floats.
-  auto held_bytes = [](const flyx_tensor_view& v, TargetQuant q) -> uint64_t {
-    const uint64_t R = uint64_t(v.shape[0]), K = uint64_t(v.shape[1]);
-    return q == TargetQuant::kPacked  ? R * K + R * (K / 32) * sizeof(uint16_t)
-           : q == TargetQuant::kNvfp4 ? R * K / 2 + R * K / 16 + R * sizeof(float)
-                                      : R * K * sizeof(uint16_t);
-  };
-  // A drafter's stack with an NVFP4 member among others is held as a target's is, in its stack's format whatever
-  // draft_weights asks (lin_stack_quant hands it to lin_stack): each member costs the same in either mode. (DSpark's
-  // layer stacks only members that agree, can_stack.)
-  auto drafter_stack_bytes = [&](const std::vector<int>& ws) -> std::optional<std::vector<uint64_t>> {
-    bool fp4 = false, other = false;
-    for (int w : ws) {
-      if (w < 0 || w >= nw || !desc->weights[w].t || desc->weights[w].t->ndim != 2) return std::nullopt;
-      (linear_format(*desc, w, bo.packed_blocks) == TargetQuant::kNvfp4 ? fp4 : other) = true;
-    }
-    if (!fp4 || !other) return std::nullopt;
-    const TargetQuant q = stack_format(*desc, ws, bo.packed_blocks);
-    std::vector<uint64_t> bytes;
-    for (int w : ws) {
-      const flyx_tensor_view& v = *desc->weights[w].t;
-      bytes.push_back(linear_format(*desc, w, bo.packed_blocks) == q ? tensor_dev_bytes(&v, true, DraftQuant::kNone)
-                                                                     : held_bytes(v, q));
-    }
-    return bytes;
-  };
-  std::vector<std::optional<uint64_t>> drafter_held(static_cast<size_t>(nw));
-  auto drafter_stack = [&](const std::vector<int>& ws) {
-    if (const auto bytes = drafter_stack_bytes(ws))
-      for (size_t j = 0; j < ws.size(); ++j) drafter_held[size_t(ws[j])] = (*bytes)[j];
-  };
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    if (!is_draft_blk[size_t(i)]) continue;
-    const auto& b = desc->blocks[i];
-    flyx::backends::for_each_target_stack(b, [&](std::initializer_list<int> ws) { drafter_stack(ws); });
-    if (b.kind == FLYX_BLOCK_DFLASH2_LAYER) {
-      drafter_stack({b.dflash2_layer.q, b.dflash2_layer.k, b.dflash2_layer.v});
-      drafter_stack({b.dflash2_layer.gate, b.dflash2_layer.up});
-    } else if (b.kind == FLYX_BLOCK_DSPINE_LAYER) {
-      drafter_stack({b.dspine_layer.q, b.dspine_layer.k, b.dspine_layer.v});
-      drafter_stack({b.dspine_layer.gate, b.dspine_layer.up});
-    } else if (b.kind == FLYX_BLOCK_EAGLE4) {
-      drafter_stack({b.eagle4.q, b.eagle4.k, b.eagle4.v});
-      drafter_stack({b.eagle4.gate, b.eagle4.up});
-    }
-  }
-
-  // The adapters bind carves (every block's but DV's canvas adapters, which DV's bytes hold as stored): their carve's
-  // elements at the padded rank, a linear without one as zeros (adapter_sizing, which bind checks its carve against),
-  // in model memory whether their layer streams or not -- never their stored tensors' bytes.
-  std::vector<char> is_adapter(size_t(nw), 0);
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    if (desc->blocks[i].kind == FLYX_BLOCK_DV_LAYER) continue;
-    for (const auto& piece : interfaces::adapter_sizing::block_pieces(*desc, i))
-      for (const auto& part : piece) mark(is_adapter, part.w);
-  }
-  uint64_t target_bytes = moe_bias_target + interfaces::adapter_sizing::carve_bytes(*desc, /*include_dv=*/false),
-           dv_bytes = dv_extra, cur_draft_bytes = moe_bias_draft, nvfp4_draft_bytes = moe_bias_draft;
-  const bool compact = bo.draft_weights == interfaces::DraftWeightsMode::kNvfp4;
-  for (int i = 0; i < nw; ++i) {
-    const flyx_tensor_view* v = desc->weights[i].t;
-    if (!v || is_vis[size_t(i)] || is_moe_bias[size_t(i)] || is_adapter[size_t(i)]) continue;
-    if (!streamed.host_weight.empty() && streamed.host_weight[size_t(i)] && !is_drafter[size_t(i)] &&
-        !is_dv_w[size_t(i)] && !is_expert[size_t(i)]) continue;
-    if (is_expert[size_t(i)]) {
-      continue;
-    } else if (is_drafter[size_t(i)] && drafter_held[size_t(i)]) {
-      cur_draft_bytes += *drafter_held[size_t(i)];
-      nvfp4_draft_bytes += *drafter_held[size_t(i)];
-    } else if (is_drafter[size_t(i)]) {
-      const auto quant = linear_quant[size_t(i)];
-      const DraftQuant dq_i = quant.value_or(hc_q[size_t(i)]);
-      const bool is_lin = quant.has_value() || hc_q[size_t(i)] != DraftQuant::kNone;
-      cur_draft_bytes += tensor_dev_bytes(v, is_lin, dq_i, compact && quant.has_value());
-      nvfp4_draft_bytes += tensor_dev_bytes(v, is_lin, quant.has_value() ? DraftQuant::kNvfp4 : hc_q[size_t(i)],
-                                            quant.has_value());
-    } else if (is_dv_w[size_t(i)]) {
-      dv_bytes += dv_held[size_t(i)] ? *dv_held[size_t(i)] : tensor_dev_bytes(v, false, DraftQuant::kNone);
-    } else if (const auto held = held_as[size_t(i)]; held && v->ndim == 2) {
-      target_bytes += held_bytes(*v, *held);
-    } else if (!is_host_embed[size_t(i)]) {
-      target_bytes += tensor_dev_bytes(v, v->ndim == 2, hc_q[size_t(i)]);
-    }
-  }
-  // lin_f32's float copies (a MoE block's router, a relative attention's sink and conv projections) beside the bf16
-  // copies counted above, where their values are not all exact in bf16; none of a streamed layer's (host memory).
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    const flyx_block& b = desc->blocks[i];
-    std::vector<int> ws;
-    if (b.kind == FLYX_BLOCK_MOE) ws = {b.moe.router};
-    if (b.kind == FLYX_BLOCK_REL_ATTN) ws = {b.rel_attn.sink_proj, b.rel_attn.k_conv_proj, b.rel_attn.v_conv_proj};
-    for (const int w : ws) {
-      if (w < 0 || w >= nw || !desc->weights[w].t || is_vis[size_t(w)] ||
-          (!streamed.host_weight.empty() && streamed.host_weight[size_t(w)] && !is_drafter[size_t(w)]) ||
-          !keeps_f32_copy(desc->weights[w], desc->instance))
-        continue;
-      const uint64_t bytes = uint64_t(desc->weights[w].t->shape[0]) * uint64_t(desc->weights[w].t->shape[1]) *
-                             sizeof(float);
-      if (is_drafter[size_t(w)]) {
-        cur_draft_bytes += bytes;
-        nvfp4_draft_bytes += bytes;
-      } else {
-        target_bytes += bytes;
-      }
-    }
-  }
-  if (const auto held = drafter_stack_bytes(dflash_ctx_ws)) {  // the context k|v stack, as the layers' above
-    for (uint64_t bytes : *held) cur_draft_bytes += bytes, nvfp4_draft_bytes += bytes;
-  } else {
-    for (int w : dflash_ctx_ws) {
-      if (w < 0 || w >= nw || !desc->weights[w].t) continue;
-      cur_draft_bytes += tensor_dev_bytes(desc->weights[w].t, true, *linear_quant[size_t(w)], compact);
-      nvfp4_draft_bytes += tensor_dev_bytes(desc->weights[w].t, true, DraftQuant::kNvfp4, true);
-    }
-  }
-  std::vector<int> index_group(size_t(desc->n_states), 0);
-  std::vector<bool> qsa_kv(size_t(desc->n_states), false);
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    const flyx_block& b = desc->blocks[i];
-    if (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer) {
-      if (b.attn.index_state >= 0 && b.attn.index_state < desc->n_states)
-        index_group[size_t(b.attn.index_state)] = b.attn.group_size;
-      if (b.attn.group_size > 0 && b.attn.token_budget > 0 && b.attn.kv >= 0 && b.attn.kv < desc->n_states)
-        qsa_kv[size_t(b.attn.kv)] = true;
-    }
-  }
+  if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return fail("options: " + err);
+  if (bo.qsa_host == 0) return 0;
+  std::vector<char> qsa_kv(size_t(std::max(0, desc->n_states)), 0);
   // The caches attention() keeps binary16 under --kv fp8: an attention block's window's (its per-head kernel's).
   std::vector<char> window16(size_t(std::max(0, desc->n_states)), 0);
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
-    if (b.kind == FLYX_BLOCK_ATTN && b.attn.window > 0 && b.attn.kv >= 0 && b.attn.kv < desc->n_states)
-      window16[size_t(b.attn.kv)] = 1;
+    if (b.kind != FLYX_BLOCK_ATTN || b.attn.kv < 0 || b.attn.kv >= desc->n_states) continue;
+    if (b.attn.has_indexer && b.attn.group_size > 0 && b.attn.token_budget > 0) qsa_kv[size_t(b.attn.kv)] = 1;
+    if (b.attn.window > 0) window16[size_t(b.attn.kv)] = 1;
   }
+  uint64_t bytes = 0;
   for (int i = 0; i < desc->n_states; ++i) {
     const flyx_state& state = desc->states[i];
-    if (state.kind == FLYX_STATE_INDEXER) {
-      const int g = std::max(1, index_group[size_t(i)]);
-      const uint64_t gbytes = bo.kernels.index_prec == kIndexFp8
-                                  ? uint64_t(state.head_dim) + sizeof(float)
-                                  : uint64_t(state.head_dim) *
-                                        (bo.kernels.index_prec == kIndexFp16 ? sizeof(kv16) : sizeof(float));
-      const uint64_t per_pos = (gbytes + uint64_t(g) - 1) / uint64_t(g);
-      out->target_kv_bytes_per_position += per_pos;
-      out->qsa_index_bytes_per_position += per_pos;
-    }
-    if (state.kind != FLYX_STATE_KV || state.draft) continue;
+    if (state.kind != FLYX_STATE_KV || state.draft || !qsa_kv[size_t(i)]) continue;
     const bool fp8 = opts && opts->kv_fp8 && state.layers == 1 && !window16[size_t(i)];
-    const uint64_t head_bytes = fp8 ? state.head_dim + sizeof(float) : state.head_dim * sizeof(uint16_t);
-    // A sliding window's cache is a ring of its window's slots once the context passes them (KvBuf::swa_ring): fixed
-    // state, as a gated delta net's, not a position's K/V (Inkling-2's 40 window visits beside its 8 global ones).
-    // AUTO's compatibility switch counts it as the estimate did before ABI 60 (window_kv_bytes_per_position).
-    (state.window > 0 ? out->window_kv_bytes_per_position : out->target_kv_bytes_per_position) +=
-        2ull * state.layers * state.n_kv * head_bytes;
-    if (qsa_kv[size_t(i)] && bo.qsa_host != 0) {
-      const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
-      const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fp8));
-      const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));
-      const uint64_t sc = fp8 ? 2ull * uint64_t(state.n_kv) * sizeof(float) : 0;
-      out->qsa_host_bytes_per_position += uint64_t(std::max(1, state.layers)) * (k_row + v_row + sc);
-      out->qsa_tile_rows = kQsaCacheTile;
-    }
+    const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
+    const uint64_t k_row = uint64_t(qsa_host_k_row(mode, state.n_kv, state.head_dim, fp8));
+    const uint64_t v_row = uint64_t(qsa_host_v_row(mode, state.n_kv, state.head_dim, fp8));
+    const uint64_t sc = fp8 ? 2ull * uint64_t(state.n_kv) * sizeof(float) : 0;
+    bytes += uint64_t(std::max(1, state.layers)) * (k_row + v_row + sc);
   }
-  target_bytes = size_add(target_bytes, ple_bytes);
-  out->draft_weights_bytes = cur_draft_bytes + dv_bytes + block_extra;
-  out->draft_compact_savings = cur_draft_bytes > nvfp4_draft_bytes ? cur_draft_bytes - nvfp4_draft_bytes : 0;
-  out->offload_pinned_bytes = offload.pinned_bytes;
-  out->offload_pageable_bytes = offload.pageable_bytes;
-  // ColdShape::include: a layer's cold experts on the CPU, whose own arithmetic makes the tokens depend on the split
-  // (Gate 4: the GPU-bits reproduction is gone, so the estimate always reports them).
-  out->cpu_experts = offload.cold.pairs != 0;
-  // DeviceArena maps physical VRAM in weight_arena_piece() chunks for weights carved while m->packing is true;
-  // mapped expert pages and post-packing allocations bypass the arena.
-  const uint64_t arena_base = size_add(
-      size_add(target_bytes, vision_gpu_bytes),
-      size_add(out->draft_weights_bytes - dv_extra,
-               size_add(offload.resident_expert_bytes - offload.mapped_expert_bytes,
-                        offload.workspace_bytes - offload.post_bind_workspace_bytes)));
-  const uint64_t direct_bytes =
-      size_add(dv_extra, size_add(offload.mapped_expert_bytes, offload.post_bind_workspace_bytes));
-  const uint64_t piece = weight_arena_piece();
-  auto packed_total = [&](uint64_t arena) {
-    if (arena > 0 && piece > 0) arena = size_add(arena, piece - 1) / piece * piece;
-    return size_add(arena, direct_bytes);
-  };
-  out->weights_bytes = packed_total(arena_base);
-  // Minimum non-weight device headroom: CUDA context + kernel modules + workspace + minimal KV/graphs.
-  if (ple_tables) {
-    const uint64_t resident = packed_total(size_add(arena_base, ple_tables));
-    const uint64_t hot_bytes = opts ? opts->ple_hot_bytes : 0;
-    out->ple_placement = opts ? opts->ple_placement : FLYX_PLE_AUTO;
-    if (out->ple_placement == FLYX_PLE_AUTO) {
-      const int ctx = std::max<int>(FLYX_MAX_ROWS, opts ? opts->max_ctx : 0);
-      // On the host the table takes the room the split's offloaded weights leave, and whole there it is pinned (bind):
-      // out of the page-locked memory the split's pinned pages and a host embedding's leave, as the load gives it
-      // (ple_pinned_room; bind pins the embedding before the table).
-      const uint64_t room = opts ? opts->ple_host_room : 0;
-      const uint64_t left = room - std::min(room, size_add(offload.pinned_bytes, offload.pageable_bytes));
-      uint64_t embed_pins = 0;
-      for (const int w : host_embeds)
-        embed_pins = size_add(embed_pins, tensor_dev_bytes(desc->weights[w].t, false, DraftQuant::kNone));
-      uint64_t pinned_left =
-          ple_pinned_room(query_pinned_budget(bo), bo.pinned_host_mb >= 0 ? 0 : held_pinned,
-                          size_add(offload.pinned_bytes, embed_pins));
-      // Where device memory is charged to host commit (Windows), the pinned copy is too: the CPU path's commit guard,
-      // its host-room share aside (the room is checked above), with the table beside the split's host bytes.
-      BackendOptions commit_only = bo;
-      commit_only.host_room = 0;
-      if (!check_cpu_path_host_commit(commit_only, size_add(size_add(offload.pinned_bytes, offload.pageable_bytes),
-                                                            ple_tables),
-                                      free_vram))
-        pinned_left = 0;
-      out->ple_placement = ple_fits_gpu(free_vram, total_vram, resident, out->target_kv_bytes_per_position, ctx)
-                               ? FLYX_PLE_GPU
-                               : interfaces::host_ple_placement(ple_tables, file_backed, left, hot_bytes, pinned_left);
-    }
-    if (out->ple_placement == FLYX_PLE_GPU) out->weights_bytes = resident;
-    // And beside them, it is host storage the load needs: the caller's host check counts both.
-    out->offload_pageable_bytes = size_add(out->offload_pageable_bytes,
-                                           interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
-    // A table read from its file: its readers' pages (PackedRows::pool_pages_for), as the load counts them.
-    if (out->ple_placement == FLYX_PLE_DISK)
-      out->offload_pageable_bytes =
-          size_add(out->offload_pageable_bytes, ple_reader_pages * backends::PackedRows::kPageSize);
-  }
-  out->min_runtime_bytes = min_runtime(out->weights_bytes);
-  std::optional<uint64_t> free_after_weights;
-  if (free_vram > 0) {
-    free_after_weights = free_vram - std::min(free_vram, out->weights_bytes);
-  } else if (opts && opts->max_ctx > 0) {
-    // 0 means unknown VRAM (ABI 48): mirror open_model()'s post-weight live query so wide_rows matches open().
-    size_t live_free = 0, live_total = 0;
-    if (gpu_memory(&live_free, &live_total)) {
-      free_after_weights = live_free - std::min<uint64_t>(live_free, out->weights_bytes);
-    } else {
-      cudaGetLastError();
-    }
-  }
-  out->strata_copy = -1;
-  if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
-                                   is_mtp_blk, free_after_weights)) {
-    out->strata_copy = r->strata_copy ? 1 : 0;
-    out->session_bytes = r->session;
-    out->session_row_bytes = r->session_row;
-    out->prefill_fixed_bytes = r->prefill_fixed;
-    out->prefill_row_bytes = r->prefill_row;
-    out->gather_row_bytes = gather_row_bytes(*desc, offload, bo, r->gather_pool, r->gather_lse);
-  }
-  out->kv_mapping_granularity = uint32_t(vmm_granularity());
-  // ABI 72: the path this plan actually takes (0 when all experts are resident, else mapped/hybrid/cpu including any
-  // mapped -> CPU fallback in plan_offload) and, where auto chose from the machine's rates (kept: no probe here), them.
-  out->cold_path = offload.cold.pairs ? int32_t(ExpertPath::cpu)
-                   : offload.direct   ? int32_t(bo.expert_hybrid ? ExpertPath::hybrid : ExpertPath::mapped)
-                                      : 0;
-  if (bo.expert_path_chosen) {
-    const int round_rows = std::max(1, bo.round_rows);
-    BackendOptions probe_o = bo;
-    if (!expert_path_ticket_eligible(*desc, bo, round_rows)) probe_o.expert_ticket = false;
-    const PathRates r = expert_path_rates(probe_o);
-    out->link_rate = r.link * 1e9;
-    out->cold_dot_rate = r.cpu_ggml * 1e9;
-  }
-  // Extra headroom above hard_need to keep drafter weights at full auto precision (vs compacting to NVFP4).
-  out->comfort_margin_bytes =
-      total_vram > 0 ? std::clamp<uint64_t>(total_vram / 8, 1ull << 30, 2560ull << 20) : (1536ull << 20);
+  *out_bytes = bytes;
   return 0;
 } catch (const std::exception& error) {
-  return fail_exception(error, "");
-}
-
-bool estimate_prefill_quote(const flyx_model_desc& desc, const BackendOptions& bo, const flyx_open_options* opts,
-                            uint64_t* fixed, uint64_t* row) {
-  const DrafterBlocks drafters = drafter_blocks(desc);
-  const TargetQuant tq = target_quant(desc, drafters.draft, bo.packed_blocks);
-  const auto shape = shape_runtime(desc, bo, opts, FLYX_PLE_GPU, resolve_draft_quant(desc, bo.draft_weights, tq),
-                                   resolve_hc_quant(bo, tq), drafters.mtp, /*free_after_weights=*/uint64_t(0));
-  if (!shape) return false;
-  *fixed = shape->prefill_fixed;
-  *row = shape->prefill_row;
-  return true;
-}
-
-int qsa_fetch_rate(const flyx_model_desc* desc, const flyx_open_options* opts, double* bytes_per_ms) try {
-  if (!desc || !bytes_per_ms) return fail("qsa_fetch_rate: null argument");
-  *bytes_per_ms = 0;
-  BackendOptions bo{};
-  if (estimate_options(*desc, opts, &bo, open_models_pinned()) != 0) return -1;
-  if (bo.qsa_host == 0) return fail("qsa_fetch_rate: QSA host memory off (qsa_host=0)");
-  // The widest QSA layer's tile: its kept groups, each its positions of every KV head (K's and V's rows apart).
-  int group = 0, keep = 0, kv = -1;
-  for (int i = 0; i < desc->n_blocks; ++i) {
-    const flyx_block& b = desc->blocks[i];
-    if (b.kind != FLYX_BLOCK_ATTN || !b.attn.has_indexer || b.attn.group_size <= 0 || b.attn.token_budget <= 0 ||
-        b.attn.kv < 0 || b.attn.kv >= desc->n_states)
-      continue;
-    const int k = b.attn.token_budget / b.attn.group_size;
-    if (k * b.attn.group_size > keep * group) group = b.attn.group_size, keep = k, kv = b.attn.kv;
-  }
-  if (kv < 0) return fail("qsa_fetch_rate: no QSA layer");
-  const flyx_state& state = desc->states[kv];
-  const bool fp8 = opts && opts->kv_fp8 && state.layers == 1;
-  const int mode = qsa_store_resolve(bo.qsa_host_store, state.head_dim, fp8);
-  const int k_row = qsa_host_k_row(mode, 1, state.head_dim, fp8), v_row = qsa_host_v_row(mode, 1, state.head_dim, fp8);
-  const int lane_bytes = qsa_store_packed(mode) || fp8 ? 1 : 2;
-  return measure_qsa_fetch(k_row, v_row, lane_bytes, group * state.n_kv, keep, bytes_per_ms);
-} catch (const std::exception& error) {
-  return fail_exception(error, "qsa_fetch_rate: ");
+  return fail_exception(error, "qsa_host_bytes_per_position: ");
 }
 
 #if FLYX_ENABLE_DV
@@ -4561,10 +3813,5 @@ bool build_dv_tables_into(flyx_bmodel* m, int i, float* dst_ta, float* dst_tb, b
   return true;
 }
 #endif
-
-void forget_f32_copies() {
-  std::lock_guard<std::mutex> lock(g_f32_copies_mu);
-  g_f32_copies.clear();
-}
 
 }  // namespace flyx::cuda
