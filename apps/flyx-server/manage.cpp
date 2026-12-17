@@ -128,10 +128,6 @@ struct Listed {
 
 ojson or_null(const std::string& s) { return s.empty() ? ojson(nullptr) : ojson(s); }
 
-std::string json_str(const ojson& body, const char* key) {
-  return body.is_object() && body.contains(key) && body[key].is_string() ? body[key].get<std::string>() : std::string();
-}
-
 void refresh_probe_mem(Server* s, bool ram, const GpuAppSnapshot& snap) {
   // Only a reading of the device itself (not of one of several of its name) refreshes the probe's.
   if (!ram && snap.mem_total > 0 && snap.device_unique)
