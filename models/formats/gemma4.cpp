@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
-#include <cstdlib>
 
 #include "models/formats/parse_util.h"
 
@@ -19,8 +17,6 @@ constexpr std::string_view kChannelOpen = "<|channel>", kChannelClose = "<channe
 // The stop tokens, should their text reach the parser (they end the reply; nothing of them is the reply's)
 constexpr std::array kStops = {std::string_view("<turn|>"), std::string_view("<|tool_response>")};
 
-bool has(std::string_view s, std::string_view what) { return s.find(what) != std::string_view::npos; }
-
 // How much of s's end could begin one of the marks: held back until the next text says.
 size_t partial_mark(std::string_view s) {
   return max_partial_tail(s, {kChannelOpen, kChannelClose, kCallOpen, kCallClose, kStops[0], kStops[1]});
@@ -33,10 +29,10 @@ struct ValueReader {
   bool ok = true;
 
   void ws() {
-    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) ++i;
+    while (i < s.size() && is_ascii_space(s[i])) ++i;
   }
   bool eat(std::string_view t) {
-    if (s.substr(i, t.size()) != t) return false;
+    if (!s.substr(i).starts_with(t)) return false;
     i += t.size();
     return true;
   }
@@ -73,7 +69,7 @@ struct ValueReader {
     ws();
     if (string(out)) return true;
     const size_t start = i;
-    while (i < s.size() && s[i] != ':' && s[i] != ',' && s[i] != '}' && !std::isspace(static_cast<unsigned char>(s[i])))
+    while (i < s.size() && s[i] != ':' && s[i] != ',' && s[i] != '}' && !is_ascii_space(s[i]))
       ++i;
     if (i == start) return false;
     out->assign(s.substr(start, i - start));
@@ -125,8 +121,8 @@ struct ValueReader {
     if (eat("null")) return ojson(nullptr);
     // a number, as JSON writes one
     const size_t start = i;
-    while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '-' || s[i] == '+' ||
-                            s[i] == '.' || s[i] == 'e' || s[i] == 'E'))
+    while (i < s.size() &&
+           (is_ascii_digit(s[i]) || s[i] == '-' || s[i] == '+' || s[i] == '.' || s[i] == 'e' || s[i] == 'E'))
       ++i;
     const ojson n = i > start ? interfaces::parse_json(s.substr(start, i - start)) : ojson();
     if (!n.is_number()) return ok = false, ojson();
@@ -185,7 +181,7 @@ class Gemma4Parser final : public interfaces::OutputParser {
 
   void end_call(std::vector<OutputEvent>* ev, bool closed) {
     std::string_view body = call_;
-    const bool named = body.substr(0, kCallPrefix.size()) == kCallPrefix;
+    const bool named = body.starts_with(kCallPrefix);
     const size_t brace = body.find('{');
     ojson args;
     std::string name;

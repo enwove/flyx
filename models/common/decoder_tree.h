@@ -18,6 +18,11 @@
 
 namespace flyx::models::common {
 
+// Whether a tensor dtype is a GGML block-quantized weight requiring 8-bit quantized GEMM inputs.
+inline bool is_q8_block_dtype(int32_t dt) {
+  return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
+}
+
 // The bytes weight `wi` of `d` takes on the device: each of its tensors 256-byte aligned (a 1-D one as float32), and
 // the allocator's two alignment pads; 0 for none.
 uint64_t packed_weight_bytes(const flyx_model_desc& d, int wi);

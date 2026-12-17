@@ -239,6 +239,29 @@ inline void norm_rgb_row_sse2(const float* srow, int P, float inv255, const floa
 }
 #endif
 
+template <class Fn>
+void for_each_merged_patch(int bh_n, int bw_n, int M, int P, float* dst, int patch_dim, Fn&& fn) {
+  for (int bh = 0; bh < bh_n; ++bh) {
+    for (int bw = 0; bw < bw_n; ++bw) {
+      for (int mh = 0; mh < M; ++mh) {
+        for (int mw = 0; mw < M; ++mw) {
+          fn((bh * M + mh) * P, (bw * M + mw) * P, dst);
+          dst += patch_dim;
+        }
+      }
+    }
+  }
+}
+
+inline void copy_u8_lut_row(const uint8_t* srow, int n, const float lut[3][256], float* d0, float* d1,
+                            float* d2) noexcept {
+  for (int px = 0; px < n; ++px, srow += 3) {
+    d0[px] = lut[0][srow[0]];
+    d1[px] = lut[1][srow[1]];
+    d2[px] = lut[2][srow[2]];
+  }
+}
+
 }  // namespace
 
 std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw, int dh, bool byte_output) {
@@ -364,27 +387,14 @@ bool Qwen35VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_to
   const float inv_std[3] = {1.0f / p_.image_std[0], 1.0f / p_.image_std[1], 1.0f / p_.image_std[2]};
   const int bh_n = grid_h / M, bw_n = grid_w / M;
   auto pack_patches = [&](auto&& fill_row) {
-    int p_idx = 0;
-    for (int bh = 0; bh < bh_n; ++bh) {
-      for (int bw = 0; bw < bw_n; ++bw) {
-        for (int mh = 0; mh < M; ++mh) {
-          for (int mw = 0; mw < M; ++mw) {
-            const int y0 = (bh * M + mh) * P;
-            const int x0 = (bw * M + mw) * P;
-            float* dst = out->patches.data() + size_t(p_idx) * size_t(patch_dim);
-            for (int py = 0; py < P; ++py) {
-              float* d0 = dst + size_t(py) * size_t(P);
-              float* d1 = d0 + pp;
-              float* d2 = d1 + pp;
-              fill_row(size_t(y0 + py) * size_t(rw) + size_t(x0), d0, d1, d2);
-            }
-            for (int t = 1; t < T_p; ++t)
-              std::memcpy(dst + size_t(t) * size_t(slice_dim), dst, size_t(slice_dim) * sizeof(float));
-            ++p_idx;
-          }
-        }
+    for_each_merged_patch(bh_n, bw_n, M, P, out->patches.data(), patch_dim, [&](int y0, int x0, float* dst) {
+      for (int py = 0; py < P; ++py) {
+        float* d0 = dst + size_t(py) * size_t(P);
+        fill_row(size_t(y0 + py) * size_t(rw) + size_t(x0), d0, d0 + pp, d0 + 2 * pp);
       }
-    }
+      for (int t = 1; t < T_p; ++t)
+        std::memcpy(dst + size_t(t) * size_t(slice_dim), dst, size_t(slice_dim) * sizeof(float));
+    });
   };
   if (direct_u8) {
     float lut[3][256];
@@ -392,12 +402,7 @@ bool Qwen35VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_to
       for (int v = 0; v < 256; ++v) lut[c][v] = (float(v) * inv255 - mean[c]) * inv_std[c];
     const uint8_t* rgb = img.rgb.data();
     pack_patches([&](size_t offset, float* d0, float* d1, float* d2) {
-      const uint8_t* srow = rgb + offset * 3;
-      for (int px = 0; px < P; ++px, srow += 3) {
-        d0[px] = lut[0][srow[0]];
-        d1[px] = lut[1][srow[1]];
-        d2[px] = lut[2][srow[2]];
-      }
+      copy_u8_lut_row(rgb + offset * 3, P, lut, d0, d1, d2);
     });
   } else {
     const float* rdata = resized.data();
@@ -525,87 +530,53 @@ bool Inkling2VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_
     for (int v = 0; v < 256; ++v) lut[c][v] = (float(v) - m255) / s255;
     pad[c] = (-1.f - m255) / s255;
   }
-  float* dst = out->patches.data();
   if (resized.empty()) {
     const uint8_t* rgb = img.rgb.data();
-    for (int by = 0; by < rows; ++by) {
-      for (int bx = 0; bx < cols; ++bx) {
-        for (int my = 0; my < M; ++my) {
-          for (int mx = 0; mx < M; ++mx) {
-            const int y0 = by * tile + my * P;
-            const int x0 = bx * tile + mx * P;
-            if (x0 + P <= w && y0 + P <= h) {
-              for (int py = 0; py < P; ++py) {
-                const uint8_t* srow = rgb + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3;
-                float* d0 = dst + size_t(py) * size_t(P);
-                float* d1 = d0 + pp;
-                float* d2 = d1 + pp;
-                for (int px = 0; px < P; ++px) {
-                  d0[px] = lut[0][srow[0]];
-                  d1[px] = lut[1][srow[1]];
-                  d2[px] = lut[2][srow[2]];
-                  srow += 3;
-                }
-              }
-            } else {
-              const int y_valid = std::clamp(h - y0, 0, P);
-              const int x_valid = std::clamp(w - x0, 0, P);
-              for (int py = 0; py < y_valid; ++py) {
-                const uint8_t* srow = rgb + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3;
-                float* d0 = dst + size_t(py) * size_t(P);
-                float* d1 = d0 + pp;
-                float* d2 = d1 + pp;
-                for (int px = 0; px < x_valid; ++px) {
-                  d0[px] = lut[0][srow[0]];
-                  d1[px] = lut[1][srow[1]];
-                  d2[px] = lut[2][srow[2]];
-                  srow += 3;
-                }
-                for (int px = x_valid; px < P; ++px) {
-                  d0[px] = pad[0];
-                  d1[px] = pad[1];
-                  d2[px] = pad[2];
-                }
-              }
-              if (y_valid < P) {
-                const size_t tail = size_t(P - y_valid) * size_t(P);
-                const size_t row_off = size_t(y_valid) * size_t(P);
-                std::fill_n(dst + row_off, tail, pad[0]);
-                std::fill_n(dst + pp + row_off, tail, pad[1]);
-                std::fill_n(dst + 2 * pp + row_off, tail, pad[2]);
-              }
-            }
-            dst += out->patch_dim;
+    for_each_merged_patch(rows, cols, M, P, out->patches.data(), out->patch_dim, [&](int y0, int x0, float* dst) {
+      if (x0 + P <= w && y0 + P <= h) {
+        for (int py = 0; py < P; ++py) {
+          float* d0 = dst + size_t(py) * size_t(P);
+          copy_u8_lut_row(rgb + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3, P, lut, d0, d0 + pp, d0 + 2 * pp);
+        }
+      } else {
+        const int y_valid = std::clamp(h - y0, 0, P);
+        const int x_valid = std::clamp(w - x0, 0, P);
+        for (int py = 0; py < y_valid; ++py) {
+          float* d0 = dst + size_t(py) * size_t(P);
+          float* d1 = d0 + pp;
+          float* d2 = d1 + pp;
+          copy_u8_lut_row(rgb + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3, x_valid, lut, d0, d1, d2);
+          for (int px = x_valid; px < P; ++px) {
+            d0[px] = pad[0];
+            d1[px] = pad[1];
+            d2[px] = pad[2];
           }
         }
+        if (y_valid < P) {
+          const size_t tail = size_t(P - y_valid) * size_t(P);
+          const size_t row_off = size_t(y_valid) * size_t(P);
+          std::fill_n(dst + row_off, tail, pad[0]);
+          std::fill_n(dst + pp + row_off, tail, pad[1]);
+          std::fill_n(dst + 2 * pp + row_off, tail, pad[2]);
+        }
       }
-    }
+    });
   } else {
     // resize_bicubic_rgb(..., /*byte_output=*/true) produces exact integers in [0, 255] with w == cols*tile, h == rows*tile.
     const float* rdata = resized.data();
-    for (int by = 0; by < rows; ++by) {
-      for (int bx = 0; bx < cols; ++bx) {
-        for (int my = 0; my < M; ++my) {
-          for (int mx = 0; mx < M; ++mx) {
-            const int y0 = by * tile + my * P;
-            const int x0 = bx * tile + mx * P;
-            for (int py = 0; py < P; ++py) {
-              const float* srow = rdata + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3;
-              float* d0 = dst + size_t(py) * size_t(P);
-              float* d1 = d0 + pp;
-              float* d2 = d1 + pp;
-              for (int px = 0; px < P; ++px) {
-                d0[px] = lut[0][int(srow[0])];
-                d1[px] = lut[1][int(srow[1])];
-                d2[px] = lut[2][int(srow[2])];
-                srow += 3;
-              }
-            }
-            dst += out->patch_dim;
-          }
+    for_each_merged_patch(rows, cols, M, P, out->patches.data(), out->patch_dim, [&](int y0, int x0, float* dst) {
+      for (int py = 0; py < P; ++py) {
+        const float* srow = rdata + (size_t(y0 + py) * size_t(w) + size_t(x0)) * 3;
+        float* d0 = dst + size_t(py) * size_t(P);
+        float* d1 = d0 + pp;
+        float* d2 = d1 + pp;
+        for (int px = 0; px < P; ++px, srow += 3) {
+          d0[px] = lut[0][int(srow[0])];
+          d1[px] = lut[1][int(srow[1])];
+          d2[px] = lut[2][int(srow[2])];
         }
       }
-    }
+    });
   }
   out->grid_thw = {1, rows * M, cols * M};
   out->cu_seqlens = {0, out->n_patches};

@@ -5,13 +5,15 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <vector>
 
+#include "core/ascii.h"
 #include "core/hub/hub.h"
 
 namespace flyx::hub::detail {
 
-std::string lower(std::string s);
+inline std::string lower(std::string_view s) { return ascii_lower(s); }
 // A path as a case-insensitive file system (Windows', macOS's) names it: lowercase, each part's trailing spaces and
 // dots gone (Win32's): paths of one key are one file there.
 std::string fs_key(const std::string& path);

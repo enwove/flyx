@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -279,34 +278,31 @@ constexpr std::array<int16_t, 324> make_gpt2_byte_table() {
 
 constexpr std::array<int16_t, 324> kGpt2ByteTable = make_gpt2_byte_table();
 
-// Appends a vocabulary entry of a byte-level BPE as its raw bytes: GGUF stores it in
+// Decodes a vocabulary entry of a byte-level BPE directly into `dst`: GGUF stores it in
 // GPT-2's printable alphabet, one Unicode scalar (code points 33..323, 1 or 2 UTF-8 bytes) per byte.
-void append_token_bytes(std::string_view encoded, std::vector<uint8_t>* out) {
+// Writes at most `encoded.size()` bytes and returns the advanced output pointer.
+uint8_t* decode_gpt2_token_bytes(std::string_view encoded, uint8_t* dst) {
   const auto* p = reinterpret_cast<const uint8_t*>(encoded.data());
   const size_t n = encoded.size();
-  const size_t old_sz = out->size();
-  out->resize(old_sz + n);
-  uint8_t* dst = out->data() + old_sz;
   for (size_t i = 0; i < n;) {
     const uint8_t c0 = p[i];
-    int cp = -1;
     if (c0 < 0x80) {
-      cp = c0;
+      if (c0 < 33 || c0 > 126) invalid("GGUF token is outside the GPT-2 byte alphabet");
+      *dst++ = c0;
       ++i;
-    } else if ((c0 & 0xE0) == 0xC0 && i + 1 < n) {
+    } else if (c0 >= 0xC2 && c0 <= 0xC5 && i + 1 < n) {
       const uint8_t c1 = p[i + 1];
       if ((c1 & 0xC0) != 0x80) invalid("GGUF token is outside the GPT-2 byte alphabet");
-      cp = ((c0 & 0x1F) << 6) | (c1 & 0x3F);
-      if (cp < 0x80) invalid("GGUF token is outside the GPT-2 byte alphabet");
+      const int cp = ((c0 & 0x1F) << 6) | (c1 & 0x3F);
+      if (cp >= int(kGpt2ByteTable.size()) || kGpt2ByteTable[size_t(cp)] < 0)
+        invalid("GGUF token is outside the GPT-2 byte alphabet");
+      *dst++ = static_cast<uint8_t>(kGpt2ByteTable[size_t(cp)]);
       i += 2;
     } else {
       invalid("GGUF token is outside the GPT-2 byte alphabet");
     }
-    if (cp < 0 || cp >= int(kGpt2ByteTable.size()) || kGpt2ByteTable[size_t(cp)] < 0)
-      invalid("GGUF token is outside the GPT-2 byte alphabet");
-    *dst++ = static_cast<uint8_t>(kGpt2ByteTable[size_t(cp)]);
   }
-  out->resize(size_t(dst - out->data()));
+  return dst;
 }
 
 void write_u32(uint8_t* dst, uint32_t v) { std::memcpy(dst, &v, 4); }
@@ -408,8 +404,19 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
 
   auto& vocab_buf = out->owned["tokenizer.vocab"];
   const size_t offsets_bytes = (size_t(n) + 1) * 4;
-  vocab_buf.reserve(offsets_bytes + size_t(n) * 8);
-  vocab_buf.resize(offsets_bytes, 0);
+  // Every decoded token writes <= s.size() bytes (raw added: s.size(), <0xNN> byte: 1 <= 6, metaspace/GPT-2: <= s.size()).
+  size_t max_data_bytes = 0;
+  for (const std::string_view s : raw.tokens) {
+    if (s.size() > size_t(UINT32_MAX) * 3 || max_data_bytes > size_t(UINT32_MAX) * 3 - s.size())
+      invalid("GGUF tokenizer byte table is too large");
+    max_data_bytes += s.size();
+  }
+  vocab_buf.clear();
+  vocab_buf.resize(offsets_bytes + max_data_bytes);
+  uint8_t* const offsets = vocab_buf.data();
+  uint8_t* const data_base = offsets + offsets_bytes;
+  uint8_t* dst = data_base;
+  write_u32(offsets, 0);
   constexpr int kTokPrefetch = 8;
   uint64_t tok_hashes[kTokPrefetch];
   const int tok_pre = std::min(n, kTokPrefetch);
@@ -434,21 +441,20 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
     const int type = metaspace && s == "<eos>" ? 3 : raw.types[size_t(i)];
     const bool is_added = type != 1 && type != 6;
     if (is_added) {
-      vocab_buf.insert(vocab_buf.end(), reinterpret_cast<const uint8_t*>(s.data()),
-                       reinterpret_cast<const uint8_t*>(s.data() + s.size()));
+      if (!s.empty()) {
+        std::memcpy(dst, s.data(), s.size());
+        dst += s.size();
+      }
       added.push_back({{"id", i}, {"content", std::string(s)}, {"special", type != 4}});
     } else if (metaspace && type == 6) {  // <0xNN>: the byte
       const int v = byte_token_value(s);
       if (v < 0) invalid("GGUF gemma4 byte token is not <0xNN>");
       if (byte_token[size_t(v)] >= 0) invalid("GGUF gemma4 byte token twice");
       byte_token[size_t(v)] = i;
-      vocab_buf.push_back(uint8_t(v));
+      *dst++ = uint8_t(v);
     } else if (metaspace) {  // its text, spaces written U+2581 as SentencePiece writes them
-      const size_t old_sz = vocab_buf.size();
       const auto* p = reinterpret_cast<const uint8_t*>(s.data());
       const size_t sn = s.size();
-      vocab_buf.resize(old_sz + sn);
-      uint8_t* dst = vocab_buf.data() + old_sz;
       for (size_t k = 0; k < sn;) {
         const uint8_t c = p[k];
         if (c == 0xE2 && k + 2 < sn && p[k + 1] == 0x96 && p[k + 2] == 0x81) {
@@ -460,14 +466,14 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
           ++k;
         }
       }
-      vocab_buf.resize(size_t(dst - vocab_buf.data()));
     } else {
-      append_token_bytes(s, &vocab_buf);
+      dst = decode_gpt2_token_bytes(s, dst);
     }
-    const size_t data_bytes = vocab_buf.size() - offsets_bytes;
+    const size_t data_bytes = size_t(dst - data_base);
     if (data_bytes > UINT32_MAX) invalid("GGUF tokenizer byte table is too large");
-    write_u32(vocab_buf.data() + size_t(i + 1) * 4, uint32_t(data_bytes));
+    write_u32(offsets + size_t(i + 1) * 4, uint32_t(data_bytes));
   }
+  vocab_buf.resize(offsets_bytes + size_t(dst - data_base));
   out->blobs["tokenizer.vocab"] = std::string_view(reinterpret_cast<const char*>(vocab_buf.data()), vocab_buf.size());
 
   const size_t n_merges = raw.merges.size();
@@ -837,9 +843,10 @@ std::string file_name_of(const std::string& path) {
   const size_t slash = path.find_last_of("/\\");
   std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
 #ifdef _WIN32
-  for (char& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
-#endif
+  return ascii_lower(name);
+#else
   return name;
+#endif
 }
 
 // Opens `path` when the policy allows it; false with *why where it cannot be opened.

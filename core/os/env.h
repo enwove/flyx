@@ -3,11 +3,11 @@
 #pragma once
 
 #include <algorithm>
-#include <cctype>
 #include <charconv>
 #include <optional>
 #include <string>
 
+#include "core/ascii.h"
 #include "core/os/os.h"
 
 namespace flyx::env {
@@ -64,9 +64,8 @@ inline constexpr const char* kWaylandDisplay = "WAYLAND_DISPLAY";
 namespace flyx::os {
 
 inline std::optional<bool> env_bool(const char* name) {
-  std::string v = getenv_str(name);
+  std::string v = ascii_lower(getenv_str(name));
   if (v.empty()) return std::nullopt;
-  for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   if (v == "1" || v == "true" || v == "yes" || v == "on") return true;
   if (v == "0" || v == "false" || v == "no" || v == "off") return false;
   return std::nullopt;
@@ -86,40 +85,29 @@ inline std::string home_dir() {
   return h.empty() ? getenv_str(env::kUserProfile) : h;
 }
 
+inline std::string env_dir_or_home(const char* var, const char* home_suffix) {
+  std::string base = getenv_str(var);
+  if (base.empty()) {
+    const std::string h = home_dir();
+    if (!h.empty()) base = h + home_suffix;
+  }
+  return base;
+}
+
 inline std::string config_dir() {
 #if defined(_WIN32)
-  std::string base = getenv_str(env::kAppData);
-  if (base.empty()) {
-    const std::string h = home_dir();
-    if (!h.empty()) base = h + "/AppData/Roaming";
-  }
-  return base;
+  return env_dir_or_home(env::kAppData, "/AppData/Roaming");
 #else
-  std::string base = getenv_str(env::kXdgConfigHome);
-  if (base.empty()) {
-    const std::string h = home_dir();
-    if (!h.empty()) base = h + "/.config";
-  }
-  return base;
+  return env_dir_or_home(env::kXdgConfigHome, "/.config");
 #endif
 }
 
 // The user's cache directory: %LOCALAPPDATA% on Windows, $XDG_CACHE_HOME or ~/.cache elsewhere ("" when none).
 inline std::string cache_home() {
 #if defined(_WIN32)
-  std::string base = getenv_str(env::kLocalAppData);
-  if (base.empty()) {
-    const std::string h = home_dir();
-    if (!h.empty()) base = h + "/AppData/Local";
-  }
-  return base;
+  return env_dir_or_home(env::kLocalAppData, "/AppData/Local");
 #else
-  std::string base = getenv_str(env::kXdgCacheHome);
-  if (base.empty()) {
-    const std::string h = home_dir();
-    if (!h.empty()) base = h + "/.cache";
-  }
-  return base;
+  return env_dir_or_home(env::kXdgCacheHome, "/.cache");
 #endif
 }
 

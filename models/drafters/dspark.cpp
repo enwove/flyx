@@ -110,15 +110,8 @@ int build_dspark(Tables& T, const ModelFile& file, const DSparkSpec& spec, const
     flyx_block lb{};
     lb.kind = FLYX_BLOCK_DSPARK_LAYER;
     auto& y = lb.dspark_layer;
-    flyx_state lkv{};
-    lkv.kind = FLYX_STATE_KV;
-    lkv.draft = 1;
-    lkv.layers = 1;
-    lkv.n_kv = nkv;
-    lkv.head_dim = hd;
-    lkv.window = spec.swa_pattern[size_t(l)] ? spec.swa_window : 0;
-    y.window = lkv.window;
-    y.kv = T.state(lkv);
+    y.window = spec.swa_pattern[size_t(l)] ? spec.swa_window : 0;
+    y.kv = draft_kv_state(T, 1, nkv, hd, y.window);
     y.norm = T.norm(p + "attn_norm.weight", H, 0.0, eps);
     y.post_norm = T.norm(p + "ffn_norm.weight", H, 0.0, eps);
     y.q_norm = T.norm(p + "attn_q_norm.weight", hd, 0.0, eps);
@@ -148,11 +141,7 @@ int build_dspark(Tables& T, const ModelFile& file, const DSparkSpec& spec, const
   d.joint_proj = T.weight(cn("joint_proj.weight"), {3 * rank, 2 * H + 2 * rank});
   d.joint_proj_b = T.weight(cn("joint_proj.bias"), {3 * rank});
 
-  flyx_state ring{};
-  ring.kind = FLYX_STATE_RING;
-  ring.draft = 1;
-  ring.width = H;
-  d.ring = T.state(ring);
+  d.ring = draft_ring_state(T, H);
 
   flyx_block db{};
   db.kind = FLYX_BLOCK_DSPARK;

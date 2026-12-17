@@ -35,32 +35,63 @@ namespace {
 // ---- objects ------------------------------------------------------------------------------------------------------
 
 struct Obj {
+  struct Dict {
+    std::vector<std::string> keys;
+    std::vector<Obj> vals;
+    size_t data = 0, len = 0;  // kStream: its bytes in the file
+  };
   enum Type : uint8_t { kNull, kBool, kNum, kName, kStr, kArr, kDict, kRef, kStream } t = kNull;
   bool b = false;
   int ref = 0;
   double n = 0;
-  std::string s;                  // kName (without the slash), kStr (bytes)
-  std::vector<Obj> a;             // kArr
-  std::vector<std::string> keys;  // kDict, kStream: the dictionary's keys and values
-  std::vector<Obj> vals;
-  size_t data = 0, len = 0;       // kStream: its bytes in the file (or in an object stream's data: never)
+  std::string s;            // kName (without the slash), kStr (bytes)
+  std::vector<Obj> a;       // kArr
+  std::unique_ptr<Dict> d;  // kDict, kStream: allocated only for dictionaries/streams
+
+  Obj() = default;
+  Obj(Obj&&) noexcept = default;
+  Obj& operator=(Obj&&) noexcept = default;
+  Obj(const Obj& o)
+      : t(o.t), b(o.b), ref(o.ref), n(o.n), s(o.s), a(o.a), d(o.d ? std::make_unique<Dict>(*o.d) : nullptr) {}
+  Obj& operator=(const Obj& o) {
+    if (this == &o) return *this;
+    t = o.t;
+    b = o.b;
+    ref = o.ref;
+    n = o.n;
+    s = o.s;
+    a = o.a;
+    if (o.d) d = std::make_unique<Dict>(*o.d);
+    else d.reset();
+    return *this;
+  }
 
   bool dict() const { return t == kDict || t == kStream; }
+  Dict& ensure_dict() {
+    if (!d) d = std::make_unique<Dict>();
+    return *d;
+  }
+  size_t dict_size() const { return d ? d->keys.size() : 0; }
+  size_t stream_data() const { return d ? d->data : 0; }
+  size_t stream_len() const { return d ? d->len : 0; }
   void reset() {
     t = kNull;
     b = false;
     ref = 0;
     n = 0;
-    data = 0;
-    len = 0;
     if (!s.empty()) s.clear();
     if (!a.empty()) a.clear();
-    if (!keys.empty()) keys.clear();
-    if (!vals.empty()) vals.clear();
+    if (d) {
+      d->keys.clear();
+      d->vals.clear();
+      d->data = 0;
+      d->len = 0;
+    }
   }
   const Obj* find(std::string_view key) const {
-    for (size_t i = 0; i < keys.size(); ++i)
-      if (keys[i] == key) return &vals[i];
+    if (!d) return nullptr;
+    for (size_t i = 0; i < d->keys.size(); ++i)
+      if (d->keys[i] == key) return &d->vals[i];
     return nullptr;
   }
 };
@@ -143,35 +174,29 @@ void decode_hex_bytes(const uint8_t* p, size_t end, std::string* out) {
   flush();
 }
 
-#if FLYX_PDF_SSE2
-#if defined(_MSC_VER)
-__declspec(noinline)
-#elif defined(__GNUC__) || defined(__clang__)
-__attribute__((noinline))
-#endif
-size_t scan_literal_run_wide(const uint8_t* p, size_t n) noexcept {
-  const __m128i v_bs = _mm_set1_epi8('\\');
-  const __m128i v_lp = _mm_set1_epi8('(');
-  const __m128i v_rp = _mm_set1_epi8(')');
-  size_t run = 0;
-  while (run + 16 <= n) {
-    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + run));
-    const __m128i m =
-        _mm_or_si128(_mm_cmpeq_epi8(v, v_bs), _mm_or_si128(_mm_cmpeq_epi8(v, v_lp), _mm_cmpeq_epi8(v, v_rp)));
-    const unsigned mask = unsigned(_mm_movemask_epi8(m));
-    if (mask != 0) return run + size_t(std::countr_zero(mask));
-    run += 16;
-  }
-  while (run < n && p[run] != '\\' && p[run] != '(' && p[run] != ')') ++run;
-  return run;
-}
-#endif
-
 inline size_t scan_literal_run(const uint8_t* p, size_t n) noexcept {
+  // Fast inline check for the very common 1..7-byte PDF TJ kerning literal strings before touching SSE2.
+  const size_t short_lim = n < 8 ? n : 8;
+  for (size_t k = 0; k < short_lim; ++k) {
+    const uint8_t c = p[k];
+    if (c == '\\' || c == '(' || c == ')') return k;
+  }
+  size_t run = short_lim;
 #if FLYX_PDF_SSE2
-  if (n >= 16) return scan_literal_run_wide(p, n);
+  if (n - run >= 16) {
+    const __m128i v_bs = _mm_set1_epi8('\\');
+    const __m128i v_lp = _mm_set1_epi8('(');
+    const __m128i v_rp = _mm_set1_epi8(')');
+    while (run + 16 <= n) {
+      const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + run));
+      const __m128i m =
+          _mm_or_si128(_mm_cmpeq_epi8(v, v_bs), _mm_or_si128(_mm_cmpeq_epi8(v, v_lp), _mm_cmpeq_epi8(v, v_rp)));
+      const unsigned mask = unsigned(_mm_movemask_epi8(m));
+      if (mask != 0) return run + size_t(std::countr_zero(mask));
+      run += 16;
+    }
+  }
 #endif
-  size_t run = 0;
   while (run < n && p[run] != '\\' && p[run] != '(' && p[run] != ')') ++run;
   return run;
 }
@@ -218,7 +243,7 @@ struct Lexer {
   }
   bool spend() {
     if (!b) return true;
-    if (!b->step()) return false;
+    if (!b->step_fast()) return false;
     if (!nodes) return true;
     if (*nodes == 0) {
       exhausted = true;
@@ -284,7 +309,14 @@ struct Lexer {
     const size_t from = i;
     bool neg = false, any = false;
     while (i < n && (p[i] == '+' || p[i] == '-')) neg = p[i++] == '-' ? !neg : neg;
-    double v = 0, scale = 0;
+    uint64_t iv = 0;
+    int idigits = 0;
+    while (i < n && p[i] >= '0' && p[i] <= '9' && idigits < 15) {
+      iv = iv * 10 + uint64_t(p[i++] - '0');
+      ++idigits;
+      any = true;
+    }
+    double v = double(iv), scale = 0;
     for (; i < n && ((p[i] >= '0' && p[i] <= '9') || p[i] == '.'); ++i) {
       if (p[i] == '.') {
         if (scale) break;
@@ -303,15 +335,19 @@ struct Lexer {
   }
   void literal(std::string* out) {
     const size_t from = i++;
+    const size_t first = scan_literal_run(p + i, n - i);
+    if (i + first < n && p[i + first] == ')') {
+      out->assign(reinterpret_cast<const char*>(p) + i, first);
+      i += first + 1;
+      scanned(from);
+      return;
+    }
+    if (first > 0) {
+      out->append(reinterpret_cast<const char*>(p) + i, first);
+      i += first;
+    }
     int depth = 1;
     while (i < n) {
-      // A run of ordinary bytes at once.
-      const size_t span = scan_literal_run(p + i, n - i);
-      if (span > 0) {
-        out->append(reinterpret_cast<const char*>(p) + i, span);
-        i += span;
-      }
-      if (i >= n) break;
       const uint8_t c = p[i++];
       if (c == '\\') {
         if (i >= n) break;
@@ -343,6 +379,11 @@ struct Lexer {
         out->push_back(')');
       } else {
         out->push_back(char(c));
+      }
+      const size_t span = scan_literal_run(p + i, n - i);
+      if (span > 0) {
+        out->append(reinterpret_cast<const char*>(p) + i, span);
+        i += span;
       }
     }
     scanned(from);
@@ -378,77 +419,16 @@ struct Lexer {
   // budget ran out (stopped()).
   bool value(Obj* out, int depth = 0) {
     skip();
+    return value_at(out, depth, /*fresh=*/false);
+  }
+  bool value_at(Obj* out, int depth, bool fresh) {
     if (i >= n || depth > kMaxDepth || stopped() || !spend()) return false;
     const uint8_t c = p[i];
-    out->reset();
-    if (c == '/') {
-      out->t = Obj::kName;
-      name(&out->s);
-      return keep(out->s);
-    }
+    if (!fresh) out->reset();
     if (c == '(') {
       out->t = Obj::kStr;
       literal(&out->s);
       return keep(out->s);
-    }
-    if (c == '<') {
-      if (i + 1 < n && p[i + 1] == '<') {
-        i += 2;
-        out->t = Obj::kDict;
-        for (;;) {
-          skip();
-          if (i >= n || stopped()) return true;
-          if (p[i] == '>') {
-            i += (i + 1 < n && p[i + 1] == '>') ? 2 : 1;
-            return true;
-          }
-          if (p[i] != '/') {
-            Obj ignored;
-            const size_t at = i;
-            if (!value(&ignored, depth + 1) && i == at && !stopped()) {
-              if (word().empty()) ++i;
-            }
-            continue;
-          }
-          std::string key;
-          name(&key);
-          if (!keep(key)) return true;
-          Obj v;
-          const size_t at = i;
-          if (!value(&v, depth + 1)) {
-            if (stopped()) return true;
-            skip();
-            if (i < n && p[i] == '>') v = Obj{};
-            else if (i == at && word().empty() && i < n) ++i;
-          }
-          if (out->keys.size() < kMaxDictKeys) {
-            out->keys.push_back(std::move(key));
-            out->vals.push_back(std::move(v));
-          }
-        }
-      }
-      out->t = Obj::kStr;
-      hex(&out->s);
-      return keep(out->s);
-    }
-    if (c == '[') {
-      ++i;
-      out->t = Obj::kArr;
-      for (;;) {
-        skip();
-        if (i >= n || stopped()) return true;
-        if (p[i] == ']') {
-          ++i;
-          return true;
-        }
-        Obj v;
-        const size_t at = i;
-        if (value(&v, depth + 1)) {
-          if (out->a.size() < kMaxArrayItems) out->a.push_back(std::move(v));
-        } else if (i == at && !stopped() && word().empty() && i < n) {
-          ++i;
-        }
-      }
     }
     if (c == '+' || c == '-' || c == '.' || (c >= '0' && c <= '9')) {
       if (allow_refs && c >= '0' && c <= '9') {
@@ -475,6 +455,74 @@ struct Lexer {
       out->t = Obj::kNum;
       out->n = number();
       return true;
+    }
+    if (c == '/') {
+      out->t = Obj::kName;
+      name(&out->s);
+      return keep(out->s);
+    }
+    if (c == '<') {
+      if (i + 1 < n && p[i + 1] == '<') {
+        i += 2;
+        out->t = Obj::kDict;
+        Obj::Dict& dict = out->ensure_dict();
+        for (;;) {
+          skip();
+          if (i >= n || stopped()) return true;
+          if (p[i] == '>') {
+            i += (i + 1 < n && p[i + 1] == '>') ? 2 : 1;
+            return true;
+          }
+          if (p[i] != '/') {
+            Obj ignored;
+            const size_t at = i;
+            if (!value_at(&ignored, depth + 1, /*fresh=*/true) && i == at && !stopped()) {
+              if (word().empty()) ++i;
+            }
+            continue;
+          }
+          std::string key;
+          name(&key);
+          if (!keep(key)) return true;
+          Obj v;
+          const size_t at = i;
+          if (!value(&v, depth + 1)) {
+            if (stopped()) return true;
+            skip();
+            if (i < n && p[i] == '>') v = Obj{};
+            else if (i == at && word().empty() && i < n) ++i;
+          }
+          if (dict.keys.size() < kMaxDictKeys) {
+            dict.keys.push_back(std::move(key));
+            dict.vals.push_back(std::move(v));
+          }
+        }
+      }
+      out->t = Obj::kStr;
+      hex(&out->s);
+      return keep(out->s);
+    }
+    if (c == '[') {
+      ++i;
+      out->t = Obj::kArr;
+      for (;;) {
+        skip();
+        if (i >= n || stopped()) return true;
+        if (p[i] == ']') {
+          ++i;
+          return true;
+        }
+        const size_t at = i;
+        if (out->a.size() < kMaxArrayItems) {
+          Obj& elem = out->a.emplace_back();
+          if (value_at(&elem, depth + 1, /*fresh=*/true)) continue;
+          out->a.pop_back();
+        } else {
+          Obj discarded;
+          if (value_at(&discarded, depth + 1, /*fresh=*/true)) continue;
+        }
+        if (i == at && !stopped() && word().empty() && i < n) ++i;
+      }
     }
     if (c == ')' || c == '>' || c == ']' || c == '{' || c == '}') {
       ++i;
@@ -863,6 +911,9 @@ struct CMap {
   std::vector<Range> ranges, cid_ranges;
   std::vector<uint32_t> reach, cid_reach;
   size_t mappings = 0;
+  // Direct lookup table for codes 0..255 populated by finish() to bypass unordered_map/range search per glyph.
+  Units fast_units[256] = {};
+  uint64_t fast_hit[4] = {};
 
   Units store_units(const uint16_t* u, size_t n) {
     if (n == 0) return {};
@@ -904,6 +955,31 @@ struct CMap {
   void finish() {
     sort(&ranges, &reach);
     sort(&cid_ranges, &cid_reach);
+    std::memset(fast_hit, 0, sizeof(fast_hit));
+    for (uint32_t code = 0; code < 256; ++code) {
+      if (const auto it = chars.find(code); it != chars.end()) {
+        fast_units[code] = it->second;
+        fast_hit[code >> 6] |= uint64_t(1) << (code & 63);
+        continue;
+      }
+      const Range* r = range_of(ranges, reach, code);
+      if (!r || r->base.len == 0) continue;
+      if (r->base.len == 1) {
+        fast_units[code] = {uint16_t(r->base.u0_or_off + (code - r->lo)), 1, 0};
+      } else {
+        uint16_t units[8];
+        const size_t n = std::min<size_t>(r->base.len, 8);
+        if (r->base.len == 2) {
+          units[0] = uint16_t(r->base.u0_or_off);
+          units[1] = r->base.u1;
+        } else {
+          std::memcpy(units, pool.data() + r->base.u0_or_off, n * sizeof(uint16_t));
+        }
+        units[n - 1] = uint16_t(units[n - 1] + (code - r->lo));
+        fast_units[code] = store_units(units, n);
+      }
+      fast_hit[code >> 6] |= uint64_t(1) << (code & 63);
+    }
   }
   // The range holding `code`: the last that starts at or before it, else (overlapping ranges) one of the few before
   // that whose reach still covers it.
@@ -917,9 +993,16 @@ struct CMap {
     return nullptr;
   }
   bool unicode(uint32_t code, std::string* out) const {
-    if (const auto it = chars.find(code); it != chars.end()) {
-      put_units(it->second, out);
+    if (code < 256) {
+      if (!(fast_hit[code >> 6] & (uint64_t(1) << (code & 63)))) return false;
+      put_units(fast_units[code], out);
       return true;
+    }
+    if (!chars.empty()) {
+      if (const auto it = chars.find(code); it != chars.end()) {
+        put_units(it->second, out);
+        return true;
+      }
     }
     const Range* r = range_of(ranges, reach, code);
     if (!r || r->base.len == 0) return false;
@@ -1155,7 +1238,7 @@ class Doc {
   }
   // A dictionary's value, resolved; a step of work, and more for a dictionary of many keys (the lookup scans them).
   const Obj& at(const Obj& dict, std::string_view key) {
-    if (!dict.dict() || !b_->step(1 + dict.keys.size() / 8)) return kNull;
+    if (!dict.dict() || !b_->step_fast(1 + dict.dict_size() / 8)) return kNull;
     const Obj* v = dict.find(key);
     return v ? get(*v) : kNull;
   }
@@ -1167,8 +1250,8 @@ class Doc {
     out->clear();
     if (codec) codec->clear();
     if (s.t != Obj::kStream) return *why = "not a stream", false;
-    if (!b_->take(&b_->expand, s.len, Budget::kExpand)) return *why = "expands past the limit", false;
-    const std::string_view raw_stream(reinterpret_cast<const char*>(p_ + s.data), s.len);
+    if (!b_->take(&b_->expand, s.stream_len(), Budget::kExpand)) return *why = "expands past the limit", false;
+    const std::string_view raw_stream(reinterpret_cast<const char*>(p_ + s.stream_data()), s.stream_len());
     std::vector<const Obj*> filters, parms;
     const Obj& f = at(s, "Filter");
     const Obj& dp = at(s, s.find("DecodeParms") ? "DecodeParms" : "DP");
@@ -1463,7 +1546,8 @@ class Doc {
     if (start < n_ && p_[start] == '\r') ++start;
     if (start < n_ && p_[start] == '\n') ++start;
     out->t = Obj::kStream;
-    out->data = start;
+    Obj::Dict& sd = out->ensure_dict();
+    sd.data = start;
     const Obj* length = out->find("Length");
     double len = -1;
     if (length && length->t == Obj::kNum) len = length->n;
@@ -1477,14 +1561,14 @@ class Doc {
              (k + kEnd.size() == n_ || !regular(p_[k + kEnd.size()]));
     };
     if (len >= 0 && double(start) + len <= double(n_) && ends_at(start + size_t(len))) {
-      out->len = size_t(len);
+      sd.len = size_t(len);
       return true;
     }
     // A wrong or missing /Length: the data runs to "endstream".
     size_t end = endstream_after(start);
     if (end > start && p_[end - 1] == '\n') --end;
     if (end > start && p_[end - 1] == '\r') --end;
-    out->len = end - start;
+    sd.len = end - start;
     return true;
   }
 
@@ -1495,10 +1579,12 @@ class Doc {
   }
 
   void merge_trailer(const Obj& t) {
-    for (size_t k = 0; k < t.keys.size(); ++k)
-      if (!trailer_.find(t.keys[k]) && t.keys[k] != "Prev" && t.keys[k] != "XRefStm") {
-        trailer_.keys.push_back(t.keys[k]);
-        trailer_.vals.push_back(t.vals[k]);
+    if (!t.d) return;
+    Obj::Dict& dst = trailer_.ensure_dict();
+    for (size_t k = 0; k < t.d->keys.size(); ++k)
+      if (!trailer_.find(t.d->keys[k]) && t.d->keys[k] != "Prev" && t.d->keys[k] != "XRefStm") {
+        dst.keys.push_back(t.d->keys[k]);
+        dst.vals.push_back(t.d->vals[k]);
       }
   }
 
@@ -1667,8 +1753,9 @@ class Doc {
         Obj ref;
         ref.t = Obj::kRef;
         ref.ref = number;
-        last.keys.push_back("Root");
-        last.vals.push_back(ref);
+        Obj::Dict& ld = last.ensure_dict();
+        ld.keys.push_back("Root");
+        ld.vals.push_back(ref);
       } else if (type->s == "XRef" && !last.find("Root") && o.find("Root")) {
         last = o;
         last.t = Obj::kDict;
@@ -1870,46 +1957,46 @@ class PageReader {
     const Font* font = nullptr;
   };
 
-  M rendering(const State& st) const { return mul(mul({st.size * st.th, 0, 0, st.size, 0, st.ts}, st.tm), st.ctm); }
+  double glyph_height(const State& st) const {
+    const double bc = st.size * st.tm.c, bd = st.size * st.tm.d;
+    const double start_c = bc * st.ctm.a + bd * st.ctm.c;
+    const double start_d = bc * st.ctm.b + bd * st.ctm.d;
+    const double h = start_c == 0 ? std::abs(start_d) : start_d == 0 ? std::abs(start_c) : std::hypot(start_c, start_d);
+    return h > 1e-9 ? h : std::max(1e-3, std::abs(st.size));
+  }
 
   // The text of a string shown in the current font, each glyph a step of work; the page's text stops the document
   // (kText) the moment it passes what the document's text budget has left.
-  void show(State& st, const std::string& bytes) {
+  void show_with_height(State& st, const std::string& bytes, double height) {
     if (!st.font || bytes.empty()) return;
     const Font& f = *st.font;
-    const M start = rendering(st);
-    double height = std::hypot(start.c, start.d);
-    if (!(height > 1e-9)) height = std::max(1e-3, std::abs(st.size));
+    const double be = st.ts * st.tm.c + st.tm.e, bf = st.ts * st.tm.d + st.tm.f;
+    const double start_e = be * st.ctm.a + bf * st.ctm.c + st.ctm.e;
+    const double start_f = be * st.ctm.b + bf * st.ctm.d + st.ctm.f;
     if (have_last_) {
-      const double dy = start.f - last_y_, scale = std::max(height, last_h_);
+      const double dy = start_f - last_y_, scale = std::max(height, last_h_);
       if (std::abs(dy) > 0.5 * scale) {
         if (!text.empty() && text.back() != '\n') text.push_back('\n');
       } else {
-        const double dx = start.e - last_x_;
+        const double dx = start_e - last_x_;
         if ((dx > 0.15 * height || dx < -0.5 * scale) && !text.empty() && text.back() != ' ' && text.back() != '\n')
           text.push_back(' ');
       }
     }
     const double tm_a = st.tm.a, tm_b = st.tm.b;
+    const CMap* const tu = f.to_unicode.get();
     if (!f.composite) {
-      const bool has_tu = f.to_unicode != nullptr;
       for (size_t i = 0; i < bytes.size(); ++i) {
-        if (!b_->step()) return;
+        if (!b_->step_fast()) return;
         if (text.size() > cap_) {
           if (b_->ok()) b_->hit = Budget::kText;
           return;
         }
         const uint32_t code = uint8_t(bytes[i]);
         uint32_t cp = 0;
-        if (has_tu) {
-          const size_t before = text.size();
-          if (f.to_unicode->unicode(code, &text)) {
-            cp = before < text.size() ? uint8_t(text[before]) : 0;
-          } else {
-            cp = f.simple[code];
-            if (cp) put_text(cp, &text);
-            else if (!f.symbolic && code >= 0x20 && code < 0x7f) put_text(cp = code, &text);
-          }
+        const size_t before = text.size();
+        if (tu && tu->unicode(code, &text)) {
+          cp = before < text.size() ? uint8_t(text[before]) : 0;
         } else {
           cp = f.simple[code];
           if (cp) put_text(cp, &text);
@@ -1922,20 +2009,20 @@ class PageReader {
       }
     } else {
       for (size_t i = 0; i < bytes.size();) {
-        if (!b_->step()) return;
+        if (!b_->step_fast()) return;
         if (text.size() > cap_) {
           if (b_->ok()) b_->hit = Budget::kText;
           return;
         }
         const int len = f.encoding                   ? f.encoding->code_length(bytes, i, f.code_bytes)
-                        : !f.identity && f.to_unicode ? f.to_unicode->code_length(bytes, i, f.code_bytes)
-                                                      : std::min<int>(f.code_bytes, int(bytes.size() - i));
+                        : !f.identity && tu          ? tu->code_length(bytes, i, f.code_bytes)
+                                                     : std::min<int>(f.code_bytes, int(bytes.size() - i));
         const size_t step = size_t(std::max(len, 1));
         const uint32_t code = code_of(std::string_view(bytes).substr(i, step));
         i += step;
         uint32_t cp = 0;
         const size_t before = text.size();
-        if (f.to_unicode && f.to_unicode->unicode(code, &text)) {
+        if (tu && tu->unicode(code, &text)) {
           cp = before < text.size() ? uint8_t(text[before]) : 0;
         } else if (f.utf16) {
           cp = code;
@@ -1947,11 +2034,16 @@ class PageReader {
         st.tm.f += tx * tm_b;
       }
     }
-    const M end = rendering(st);
-    last_x_ = end.e;
-    last_y_ = start.f;
+    const double end_be = st.ts * st.tm.c + st.tm.e, end_bf = st.ts * st.tm.d + st.tm.f;
+    last_x_ = end_be * st.ctm.a + end_bf * st.ctm.c + st.ctm.e;
+    last_y_ = start_f;
     last_h_ = height;
     have_last_ = true;
+  }
+
+  void show(State& st, const std::string& bytes) {
+    if (!st.font || bytes.empty()) return;
+    show_with_height(st, bytes, glyph_height(st));
   }
 
   void line(State& st, double tx, double ty) {
@@ -2021,9 +2113,10 @@ class PageReader {
                   break;
                 case 'J':
                   if (nums(1)) {
+                    const double h = st.font ? glyph_height(st) : 0;
                     for (const auto& item : ops[nops - 1].a) {
                       if (item.t == Obj::kStr) {
-                        show(st, item.s);
+                        show_with_height(st, item.s, h);
                       } else if (item.t == Obj::kNum) {
                         const double tx = -item.n / 1000 * st.size * st.th;
                         st.tm.e += tx * st.tm.a;

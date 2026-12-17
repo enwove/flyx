@@ -108,6 +108,8 @@ size_t common_rendered(const interfaces::RenderedChat& prompt, const std::string
 // hold it and which takes some 7 ms to compute again.
 constexpr size_t kSharedWorth = 256;
 
+uint64_t unmapped_bytes(uint64_t host, uint64_t host_mapped) { return host > host_mapped ? host - host_mapped : 0; }
+
 }  // namespace
 
 std::vector<PrefixCache::SlotInfo> PrefixCache::slots() const {
@@ -236,13 +238,19 @@ void PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, con
   // SnapshotStore allocates HostBuffer (cudaHostAlloc / new[]), never cuMemCreate(HOST), so cap it by pageable room too.
   const uint64_t pg_room = e_->host_pageable_room();
   const uint64_t pg_available = pg_room - std::min(pg_room, e_->host_unmapped_in_use());
-  const uint64_t pending_unmapped = pending_host > pending_mapped ? pending_host - pending_mapped : 0;
+  const uint64_t pending_unmapped = unmapped_bytes(pending_host, pending_mapped);
   const uint64_t left_pg = pg_available - std::min(pg_available, pending_unmapped);
   const uint64_t left = std::min(left_total, left_pg);
   // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
   const uint64_t budget = std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
   // Try to keep or spill the incoming checkpoint. If it cannot coexist with the sequence, admit it cold.
   if (!restore || !store_->set_budget(budget, restore)) store_->set_budget(budget);
+}
+
+void PrefixCache::save_if_resident(Session& s, const SnapshotStore::Entry* restore) {
+  if (!store_ || !store_->keeps() || !s.resident_tokens()) return;
+  std::string why;
+  s.save_to(*store_, &why, restore);
 }
 
 bool PrefixCache::release_idle_prefix(const Session* keep) {
@@ -252,10 +260,7 @@ bool PrefixCache::release_idle_prefix(const Session* keep) {
     if (victim == slots_.end() || it->used < victim->used) victim = it;
   }
   if (victim == slots_.end()) return false;
-  if (store_ && store_->keeps() && victim->s->resident_tokens()) {
-    std::string why;
-    victim->s->save_to(*store_, &why, nullptr);
-  }
+  save_if_resident(*victim->s);
   slots_.erase(victim);
   cache_room(0);
   return true;
@@ -275,12 +280,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
         return end;
     return store_->find(prompt, prompt.size() - 1, 0, &media);
   };
-  auto park = [&](auto victim) {
-    if (store_ && store_->keeps() && victim->s->resident_tokens()) {
-      std::string why;
-      victim->s->save_to(*store_, &why, restore());
-    }
-  };
+  auto park = [&](auto victim) { save_if_resident(*victim->s, restore()); };
   auto release = [&](auto victim) {
     if (victim->id == reserved_) reserved_ = 0;
     slots_.erase(victim);
@@ -327,8 +327,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   auto preferred = by_id(previous);
   if (preferred != slots_.end() && preferred->s->capacity() >= plan.layout.max_ctx) return give(*preferred);
 
-  const uint64_t need_unmapped =
-      plan.size.host > plan.size.host_mapped ? plan.size.host - plan.size.host_mapped : 0;
+  const uint64_t need_unmapped = unmapped_bytes(plan.size.host, plan.size.host_mapped);
   for (;;) {
     const uint64_t device = e_->ledger().budget() ? e_->ledger().available() : UINT64_MAX - e_->ledger().used();
     const uint64_t host = e_->host_room() - std::min(e_->host_room(), e_->host_in_use());
@@ -382,7 +381,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     for (auto it = slots_.begin(); it != slots_.end(); ++it) {
       if (it->s->in_use()) continue;
       const auto& bytes = it->s->bytes();
-      const uint64_t unmapped = bytes.host > bytes.host_mapped ? bytes.host - bytes.host_mapped : 0;
+      const uint64_t unmapped = unmapped_bytes(bytes.host, bytes.host_mapped);
       possible_device += std::min(bytes.device, UINT64_MAX - possible_device);
       possible_host += std::min(bytes.host, UINT64_MAX - possible_host);
       possible_pg += std::min(unmapped, UINT64_MAX - possible_pg);
@@ -414,7 +413,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     // reservation was refused, else the requested one.  Below it, wait with every idle session intact; at or
     // above it, release a victim and retry (each release shrinks the slots, so the retry ends).
     const flyx_seq_size& need = off_budget ? refused.size : plan.size;
-    const uint64_t need_pg = need.host > need.host_mapped ? need.host - need.host_mapped : 0;
+    const uint64_t need_pg = unmapped_bytes(need.host, need.host_mapped);
     if (possible_device < need.device || possible_host < need.host || possible_pg < need_pg)
       return wait(possible_device, possible_host < need.host ? possible_host : possible_pg, need);
     if (victim == slots_.end()) {
@@ -427,7 +426,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   }
 }
 
-Session* PrefixCache::hold(const plan::SessionPlan& plan, std::string* err) {
+std::unique_ptr<Session> PrefixCache::make_initial(const plan::SessionPlan& plan, std::string* err) {
   if (!slots_.empty() || held_) return *err = "sessions already made", nullptr;
   cache_room(plan.size.host, plan.size.host_mapped);
   auto session = std::make_unique<Session>(e_);
@@ -435,18 +434,17 @@ Session* PrefixCache::hold(const plan::SessionPlan& plan, std::string* err) {
     cache_room(0);
     return nullptr;
   }
-  held_ = std::move(session);
+  return session;
+}
+
+Session* PrefixCache::hold(const plan::SessionPlan& plan, std::string* err) {
+  held_ = make_initial(plan, err);
   return held_.get();
 }
 
 Session* PrefixCache::reserve(const plan::SessionPlan& plan, std::string* err) {
-  if (!slots_.empty() || held_) return *err = "sessions already made", nullptr;
-  cache_room(plan.size.host, plan.size.host_mapped);
-  auto session = std::make_unique<Session>(e_);
-  if (!session->init(plan, err)) {
-    cache_room(0);
-    return nullptr;
-  }
+  auto session = make_initial(plan, err);
+  if (!session) return nullptr;
   session->set_store(store_);
   // Its use is a number no request's resume_assignment holds (history() matches those), the oldest of the slots.
   slots_.push_back({std::move(session), ++clock_, next_id_++, {}});
@@ -455,12 +453,8 @@ Session* PrefixCache::reserve(const plan::SessionPlan& plan, std::string* err) {
 }
 
 void PrefixCache::clear() {
-  for (auto& slot : slots_) {
-    if (store_ && store_->keeps() && !slot.s->in_use() && slot.s->resident_tokens()) {
-      std::string kept;
-      slot.s->save_to(*store_, &kept);
-    }
-  }
+  for (auto& slot : slots_)
+    if (!slot.s->in_use()) save_if_resident(*slot.s);
   slots_.clear();
   reserved_ = 0;
   held_.reset();

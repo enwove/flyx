@@ -104,6 +104,8 @@ class PrefixCache {
     std::string owner;  // the session key of the request it last ran (empty: none)
   };
   void cache_room(uint64_t pending_host, uint64_t pending_mapped = 0, const SnapshotStore::Entry* restore = nullptr);
+  void save_if_resident(Session& s, const SnapshotStore::Entry* restore = nullptr);
+  std::unique_ptr<Session> make_initial(const plan::SessionPlan& plan, std::string* err);
   Engine* e_;
   int max_;
   SnapshotStore* store_ = nullptr;

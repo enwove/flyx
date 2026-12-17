@@ -386,7 +386,7 @@ bool decode_base64(std::string_view in, std::vector<uint8_t>* out, std::string* 
 }
 
 bool parse_data_uri(std::string_view uri, std::vector<uint8_t>* bytes, std::string* media_type, std::string* err) {
-  if (uri.size() < 5 || lower(uri.substr(0, 5)) != "data:")
+  if (!flyx::ascii_iequals_prefix(uri, "data:"))
     return *err = "must be a data: URI (remote URLs and local paths are not read)", false;
   const size_t comma = uri.find(',');
   if (comma == std::string_view::npos) return *err = "is a malformed data URI (no comma)", false;

@@ -20,9 +20,6 @@ using op_sizing::GenericWorkspaceDims;
 
 uint64_t align256(uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); }
 
-bool is_q8_block(int32_t dt) {
-  return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
-}
 bool is_float(int32_t dt) { return dt == FLYX_DT_BF16 || dt == FLYX_DT_F16 || dt == FLYX_DT_F32; }
 bool is_nvfp4(int32_t dt) { return dt == FLYX_DT_NVFP4 || dt == FLYX_DT_GGML_NVFP4; }
 
@@ -118,7 +115,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
   for (int w = 0; w < d.n_weights; ++w) {
     const flyx_weight& wt = d.weights[w];
     if (!wt.t) continue;
-    if (is_q8_block(wt.t->dtype)) ws.q8_parts = true;
+    if (is_q8_block_dtype(wt.t->dtype)) ws.q8_parts = true;
     if ((wt.t->dtype == FLYX_DT_NVFP4 || wt.t->dtype == FLYX_DT_GGML_NVFP4) && wt.activations == FLYX_ACT_NVFP4_BF16)
       ws.f32_rows = true;
   }
@@ -159,7 +156,7 @@ GenericWorkspaceDims target_workspace(const flyx_model_desc& d, bool force_q8) {
       ws.k_max = std::max({ws.k_max, f.hidden, f.inter});
       const flyx_tensor_view* gate = tensor(d, f.gate);
       const flyx_tensor_view* down = tensor(d, f.down);
-      if (!(gate && is_q8_block(gate->dtype)) && !(down && is_q8_block(down->dtype))) ws.need_glu = true;
+      if (!(gate && is_q8_block_dtype(gate->dtype)) && !(down && is_q8_block_dtype(down->dtype))) ws.need_glu = true;
       add_decode_once(ws, d, {f.gate, f.up}, f.hidden);
       add_decode_once(ws, d, {f.down}, f.inter);
       add_lora_part(ws, 2, max_rank(f.lora), f.hidden, f.inter);

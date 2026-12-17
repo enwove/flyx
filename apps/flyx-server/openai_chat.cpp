@@ -4,13 +4,26 @@
 // Extensions understood (as in vLLM): top_k; chat_template_kwargs.enable_thinking
 // (or enable_thinking at the top level); the reply's thinking comes back as
 // message.reasoning_content (delta.reasoning_content when streaming).
-#include <charconv>
-
 #include "apps/flyx-server/server.h"
 #include "core/render/chat_json.h"
 
 namespace flyx::server {
 namespace {
+
+ojson error_body(const std::string& msg, const char* type, const ojson& param = nullptr, const ojson& code = nullptr) {
+  return {{"error", {{"message", msg}, {"type", type}, {"param", param}, {"code", code}}}};
+}
+
+std::string make_sse_prefix(const std::string& id, std::string_view object_type, long long created,
+                            const std::string& model, std::string_view choices_tail) {
+  std::string out = "data: {\"id\":";
+  append_json_string(&out, id);
+  out += ",\"object\":\"" + std::string(object_type) + "\",\"created\":" + std::to_string(created) + ",\"model\":";
+  append_json_string(&out, model);
+  out += ",\"choices\":[{\"index\":0,";
+  out += choices_tail;
+  return out;
+}
 
 // A job's error and its status: a prompt longer than the context is the request's (400, context_length_exceeded,
 // worded as OpenAI words it: clients look for either to shorten the conversation), as tools or a schema no grammar
@@ -19,24 +32,15 @@ namespace {
 // `what` is what the prompt came in ("messages", "prompt").
 int job_error(const JobEvent& ev, const char* what, ojson* body) {
   if (ev.prompt_tokens > 0) {
-    *body = {{"error",
-              {{"message", "This model's maximum context length is " + std::to_string(ev.prompt_limit) +
-                               " tokens. However, your " + what + " resulted in " + std::to_string(ev.prompt_tokens) +
-                               " tokens. Please reduce the length of the " + what + "."},
-               {"type", "invalid_request_error"},
-               {"param", what},
-               {"code", "context_length_exceeded"}}}};
+    *body = error_body("This model's maximum context length is " + std::to_string(ev.prompt_limit) +
+                           " tokens. However, your " + what + " resulted in " + std::to_string(ev.prompt_tokens) +
+                           " tokens. Please reduce the length of the " + what + ".",
+                       "invalid_request_error", what, "context_length_exceeded");
     return 400;
   }
-  if (ev.superseded) {
-    *body = {{"error", {{"message", ev.text}, {"type", "conflict_error"}, {"param", nullptr}, {"code", nullptr}}}};
-    return 409;
-  }
-  if (ev.invalid_request) {
-    *body = {{"error", {{"message", ev.text}, {"type", "invalid_request_error"}, {"param", nullptr}, {"code", nullptr}}}};
-    return 400;
-  }
-  *body = {{"error", {{"message", ev.text}, {"type", "server_error"}, {"param", nullptr}, {"code", nullptr}}}};
+  if (ev.superseded) return *body = error_body(ev.text, "conflict_error"), 409;
+  if (ev.invalid_request) return *body = error_body(ev.text, "invalid_request_error"), 400;
+  *body = error_body(ev.text, "server_error");
   return ev.unavailable ? 503 : 500;
 }
 
@@ -205,13 +209,8 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
                                            {"model", model},
                                            {"choices", ojson::array({{{"index", 0}, {"delta", delta}, {"finish_reason", finish}}})}});
                   };
-                  std::string delta_base = "data: {\"id\":";
-                  append_json_string(&delta_base, id);
-                  delta_base += ",\"object\":\"chat.completion.chunk\",\"created\":";
-                  delta_base += std::to_string(created);
-                  delta_base += ",\"model\":";
-                  append_json_string(&delta_base, model);
-                  delta_base += ",\"choices\":[{\"index\":0,\"delta\":{";
+                  const std::string delta_base =
+                      make_sse_prefix(id, "chat.completion.chunk", created, model, "\"delta\":{");
                   const std::string content_prefix = delta_base + "\"content\":";
                   const std::string reasoning_prefix = delta_base + "\"reasoning_content\":";
                   const std::string call_delta_prefix = delta_base + "\"tool_calls\":[{\"index\":";
@@ -225,11 +224,8 @@ void handle_chat(Server* s, const httplib::Request& req, httplib::Response& res)
                     return sink.write(frame.data(), frame.size());
                   };
                   auto tool_delta_chunk = [&](int index, std::string_view args_delta) {
-                    char num[16];
-                    const auto [ptr, ec] = std::to_chars(num, num + sizeof(num), index);
                     frame.assign(call_delta_prefix);
-                    if (ec == std::errc{}) frame.append(num, size_t(ptr - num));
-                    else frame.append(std::to_string(index));
+                    append_int(&frame, index);
                     frame.append(",\"function\":{\"arguments\":");
                     append_json_string(&frame, args_delta);
                     frame.append("}}]");
@@ -323,13 +319,8 @@ void handle_completions(Server* s, const httplib::Request& req, httplib::Respons
                                                                       {"logprobs", nullptr},
                                                                       {"finish_reason", finish}}})}});
                   };
-                  std::string text_prefix = "data: {\"id\":";
-                  append_json_string(&text_prefix, id);
-                  text_prefix += ",\"object\":\"text_completion\",\"created\":";
-                  text_prefix += std::to_string(created);
-                  text_prefix += ",\"model\":";
-                  append_json_string(&text_prefix, model);
-                  text_prefix += ",\"choices\":[{\"index\":0,\"text\":";
+                  const std::string text_prefix =
+                      make_sse_prefix(id, "text_completion", created, model, "\"text\":");
                   constexpr std::string_view kTextSuffix = ",\"logprobs\":null,\"finish_reason\":null}]}\n\n";
                   std::string frame;
                   frame.reserve(text_prefix.size() + 128);

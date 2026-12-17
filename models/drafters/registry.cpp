@@ -73,22 +73,14 @@ void DrafterRegistry::scan(const ModelFile& file, const TargetSpec& target, cons
         throw std::runtime_error(what + "a DSpark drafter, which a " + target.arch + " model does not run");
       if (sources_.dspark_gguf || sources_.block == Drafter::kDSpark)
         throw std::runtime_error(what + "the model has a DSpark drafter already");
-      try {
-        check_made_for(h, target);
-      } catch (const std::exception& e) {
-        throw std::runtime_error(what + e.what());
-      }
+      in_companion(i, [&] { check_made_for(h, target); });
       sources_.dspark_gguf = true;
       dspark_companion_ = i;
     } else if (is_block_companion(h)) {
       if (sources_.block != Drafter::kNone)
         throw std::runtime_error(what + "the model has a block drafter already (DFlash2's, DFlash's, DSpine's or "
                                         "EAGLE-4's: one drafter of its taps)");
-      try {
-        check_made_for(h, target);
-      } catch (const std::exception& e) {
-        throw std::runtime_error(what + e.what());
-      }
+      in_companion(i, [&] { check_made_for(h, target); });
       sources_.block = GgufMeta::is_header(h) ? Drafter::kDFlash2 : block_drafter_kind(h.at("draft"));
       if (sources_.block == Drafter::kDSpark && sources_.dspark_gguf)
         throw std::runtime_error(what + "the model has a DSpark drafter already");
@@ -135,22 +127,23 @@ const DSparkSpec& DrafterRegistry::ensure_dspark_spec(const ModelFile& file, con
   return dspark_spec_.emplace(in_companion(i, [&] { return parse_dspark_gguf(file, h, target, i); }));
 }
 
-const DSpineSpec& DrafterRegistry::ensure_dspine_spec(const ModelFile& file, const TargetSpec& target) {
-  if (dspine_spec_) return *dspine_spec_;
-  const int i = block_companion_;
-  if (i < 0) return dspine_spec_.emplace(parse_dspine_json(file.header().at("draft"), target, -1));
-  return dspine_spec_.emplace(in_companion(i, [&] {
-    return parse_dspine_json(directory_ ? directory_->config : file.header().at("companions").at(size_t(i)).at("draft"), target, i);
+template <class Spec, class ParseFn>
+const Spec& ensure_draft_spec(std::optional<Spec>* slot, int companion, const std::optional<DirectoryDraft>& directory,
+                              const ModelFile& file, const TargetSpec& target, ParseFn&& parse) {
+  if (*slot) return **slot;
+  if (companion < 0) return slot->emplace(parse(file.header().at("draft"), target, -1));
+  return slot->emplace(in_companion(companion, [&] {
+    return parse(directory ? directory->config : file.header().at("companions").at(size_t(companion)).at("draft"),
+                 target, companion);
   }));
 }
 
+const DSpineSpec& DrafterRegistry::ensure_dspine_spec(const ModelFile& file, const TargetSpec& target) {
+  return ensure_draft_spec(&dspine_spec_, block_companion_, directory_, file, target, parse_dspine_json);
+}
+
 const Eagle4Spec& DrafterRegistry::ensure_eagle4_spec(const ModelFile& file, const TargetSpec& target) {
-  if (eagle4_spec_) return *eagle4_spec_;
-  const int i = block_companion_;
-  if (i < 0) return eagle4_spec_.emplace(parse_eagle4_json(file.header().at("draft"), target, -1));
-  return eagle4_spec_.emplace(in_companion(i, [&] {
-    return parse_eagle4_json(directory_ ? directory_->config : file.header().at("companions").at(size_t(i)).at("draft"), target, i);
-  }));
+  return ensure_draft_spec(&eagle4_spec_, block_companion_, directory_, file, target, parse_eagle4_json);
 }
 
 void DrafterRegistry::validate_selected(const ModelFile& file, const std::vector<Drafter>& selected,
@@ -212,11 +205,7 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
     m.hc_attn = mtp->has_hc ? lb.hc_attn : -1;
     m.hc_ffn = mtp->has_hc ? lb.hc_ffn : -1;
     m.hc_head = mtp->has_hc ? lb.hc_head : -1;
-    flyx_state ring{};
-    ring.kind = FLYX_STATE_RING;
-    ring.draft = 1;
-    ring.width = ring_width;
-    m.ring = T.state(ring);
+    m.ring = draft_ring_state(T, ring_width);
     const int blk = T.block(b);
     context_blocks_.push_back(blk);
     *reach = {FLYX_MAX_ROWS - 1, false};

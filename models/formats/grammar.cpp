@@ -7,6 +7,7 @@
 // arguments that fit its schema.
 #include <utility>
 
+#include "models/formats/parse_util.h"
 #include "models/formats/tags.h"
 
 namespace flyx::models::formats {
@@ -33,18 +34,10 @@ ojson thinking(const TagSyntax& s, bool in_reasoning) {
   return {{"type", "optional"}, {"content", seq}};
 }
 
-// The arguments' schema: the tool's parameters; anything when it opts out of strictness.
-ojson arguments_schema(const ojson& fn) {
-  if (fn.contains("strict") && fn["strict"].is_boolean() && !fn["strict"].get<bool>()) return {{"type", "object"}};
-  for (const char* key : {"parameters", "input_schema"})
-    if (fn.contains(key) && (fn[key].is_object() || fn[key].is_boolean())) return fn[key];
-  return {{"type", "object"}};
-}
-
 ojson call_tag(const CallSyntax& w, const ojson& fn) {
-  std::string name = fn.contains("name") && fn["name"].is_string() ? fn["name"].get<std::string>() : "";
+  std::string name = fn_name(fn);
   if (std::string_view(w.style) == "json") {
-    const std::string dumped = ojson(name).dump(-1, ' ', false, ojson::error_handler_t::replace);
+    const std::string dumped = dump_safe(ojson(name));
     if (dumped.size() >= 2) name = dumped.substr(1, dumped.size() - 2);
   }
   return {{"type", "tag"},
@@ -66,9 +59,7 @@ std::string reply_grammar(const TagSyntax& syntax, const std::vector<ojson>& too
     ojson tags = ojson::array();
     for (const auto& t : tools) {
       const ojson* fn = function_of(t);
-      const std::string fname =
-          fn && fn->contains("name") && (*fn)["name"].is_string() ? (*fn)["name"].get<std::string>() : "";
-      if (!fn || (rules.tools == Rules::kForced && fname != rules.forced)) continue;
+      if (!fn || (rules.tools == Rules::kForced && fn_name(*fn) != rules.forced)) continue;
       tags.push_back(call_tag(w, *fn));
     }
     // None of the tools a call can name (none of them a function): a call required or forced has nothing to hold the
@@ -129,7 +120,7 @@ std::string reply_grammar(const TagSyntax& syntax, const std::vector<ojson>& too
   ojson format = think
                      ? ojson{{"type", "sequence"}, {"elements", ojson::array({thinking(syntax, in_reasoning), answer})}}
                      : answer;
-  return ojson{{"type", "structural_tag"}, {"format", format}}.dump(-1, ' ', false, ojson::error_handler_t::replace);
+  return dump_safe({{"type", "structural_tag"}, {"format", format}});
 }
 
 }  // namespace flyx::models::formats

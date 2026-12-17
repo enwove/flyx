@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "models/drafters/config.h"
 #include "models/gemma4/layer.h"
 #include "models/gguf.h"
 
@@ -287,11 +288,7 @@ int build_assistant(Tables& T, const ModelFile& file, int comp, const drafters::
     g.centroids = T.weight(n("draft.centroids"), {g.n_centroids, H});
     g.token_order = T.weight(n("draft.token_order"), {V});
   }
-  flyx_state ring{};
-  ring.kind = FLYX_STATE_RING;
-  ring.draft = 1;
-  ring.width = target.hidden;
-  g.ring = T.state(ring);
+  g.ring = drafters::draft_ring_state(T, target.hidden);
   return T.block(b);
 }
 

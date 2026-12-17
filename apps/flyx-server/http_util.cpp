@@ -561,7 +561,7 @@ bool normalize_drive_components(std::string_view raw, char* drive_out, std::vect
   out->clear();
   if (!has_drive_letter(raw)) return false;
   if (raw.size() >= 3 && !is_sep(raw[2])) return false;  // drive-relative X:foo
-  *drive_out = static_cast<char>(std::tolower(static_cast<unsigned char>(raw[0])));
+  *drive_out = static_cast<char>(ascii_lower_byte(static_cast<unsigned char>(raw[0])));
   size_t i = 2;
   while (i < raw.size() && is_sep(raw[i])) ++i;
   while (i < raw.size()) {
@@ -718,13 +718,13 @@ bool resolve_windows_reparse_target(std::string_view link_prefix, std::string_vi
   if (!has_drive_letter(link_prefix)) return false;
   const std::string drive(link_prefix.substr(0, 2));
   std::vector<std::string> comps;
-  if (!is_sep(norm[0])) {
-    size_t i = 2;
-    while (i < link_prefix.size() && is_sep(link_prefix[i])) ++i;
-    while (i < link_prefix.size()) {
+  auto push_components = [&](std::string_view part) -> bool {
+    size_t i = 0;
+    while (i < part.size() && is_sep(part[i])) ++i;
+    while (i < part.size()) {
       size_t j = i;
-      while (j < link_prefix.size() && !is_sep(link_prefix[j])) ++j;
-      const std::string_view seg = link_prefix.substr(i, j - i);
+      while (j < part.size() && !is_sep(part[j])) ++j;
+      const std::string_view seg = part.substr(i, j - i);
       if (seg == "..") {
         if (comps.empty()) return false;
         comps.pop_back();
@@ -732,25 +732,15 @@ bool resolve_windows_reparse_target(std::string_view link_prefix, std::string_vi
         comps.emplace_back(seg);
       }
       i = j;
-      while (i < link_prefix.size() && is_sep(link_prefix[i])) ++i;
+      while (i < part.size() && is_sep(part[i])) ++i;
     }
+    return true;
+  };
+  if (!is_sep(norm[0])) {
+    if (!push_components(link_prefix.substr(2))) return false;
     if (!comps.empty()) comps.pop_back();  // parent directory of the link itself
   }
-  size_t i = 0;
-  while (i < norm.size() && is_sep(norm[i])) ++i;
-  while (i < norm.size()) {
-    size_t j = i;
-    while (j < norm.size() && !is_sep(norm[j])) ++j;
-    const std::string_view seg = norm.substr(i, j - i);
-    if (seg == "..") {
-      if (comps.empty()) return false;
-      comps.pop_back();
-    } else if (!seg.empty() && seg != ".") {
-      comps.emplace_back(seg);
-    }
-    i = j;
-    while (i < norm.size() && is_sep(norm[i])) ++i;
-  }
+  if (!push_components(norm)) return false;
   *resolved = drive + "\\";
   for (size_t k = 0; k < comps.size(); ++k) {
     if (k > 0) resolved->push_back('\\');

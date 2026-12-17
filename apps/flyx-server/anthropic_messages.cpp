@@ -6,7 +6,6 @@
 // cache_read_input_tokens.
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <climits>
 #include <cstdio>
 #include <initializer_list>
@@ -24,31 +23,33 @@ void conflict(httplib::Response& res) {
   send_anthropic_error(res, 409, kSupersededMessage, "conflict_error");
 }
 
+ojson error_body(const char* type, const std::string& msg) {
+  return {{"type", "error"}, {"error", {{"type", type}, {"message", msg}}}};
+}
+
 // A job's error and its status: a prompt longer than the context is the request's (400, worded as the Messages API
 // words it: clients look for "prompt is too long" to compact the conversation), as tools or a schema no grammar can
 // be made from are (400); one the server stopped serving before it ran is to be sent again (503); any other is the
 // server's (500).
 int job_error(const JobEvent& ev, ojson* body) {
   if (ev.superseded) {
-    *body = {{"type", "error"}, {"error", {{"type", "conflict_error"}, {"message", kSupersededMessage}}}};
+    *body = error_body("conflict_error", kSupersededMessage);
     return 409;
   }
   if (ev.prompt_tokens > 0) {
-    *body = {{"type", "error"},
-             {"error", {{"type", "invalid_request_error"},
-                        {"message", "prompt is too long: " + std::to_string(ev.prompt_tokens) + " tokens > " +
-                                        std::to_string(ev.prompt_limit) + " maximum"}}}};
+    *body = error_body("invalid_request_error", "prompt is too long: " + std::to_string(ev.prompt_tokens) +
+                                                    " tokens > " + std::to_string(ev.prompt_limit) + " maximum");
     return 400;
   }
   if (ev.invalid_request) {
-    *body = {{"type", "error"}, {"error", {{"type", "invalid_request_error"}, {"message", ev.text}}}};
+    *body = error_body("invalid_request_error", ev.text);
     return 400;
   }
   if (ev.unavailable) {
-    *body = {{"type", "error"}, {"error", {{"type", "overloaded_error"}, {"message", ev.text}}}};
+    *body = error_body("overloaded_error", ev.text);
     return 503;
   }
-  *body = {{"type", "error"}, {"error", {{"type", "api_error"}, {"message", ev.text}}}};
+  *body = error_body("api_error", ev.text);
   return 500;
 }
 
@@ -233,11 +234,8 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
         std::string delta_frame;
         delta_frame.reserve(256);
         auto block_delta = [&](int idx, std::string_view delta_prefix, std::string_view val) {
-          char num[16];
-          const auto [ptr, ec] = std::to_chars(num, num + sizeof(num), idx);
           delta_frame.assign("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":");
-          if (ec == std::errc{}) delta_frame.append(num, size_t(ptr - num));
-          else delta_frame.append(std::to_string(idx));
+          append_int(&delta_frame, idx);
           delta_frame.append(delta_prefix);
           append_json_string(&delta_frame, val);
           delta_frame.append("}}\n\n", 4);
@@ -304,6 +302,11 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
           }
           return next(out);
         };
+        auto begin_tool = [&](const std::string& name) {
+          ++calls;
+          return begin("tool_use",
+                       {{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", name}, {"input", ojson::object()}});
+        };
         JobEvent ev;
         while (ok && poll(&ev)) {
           if (ev.kind == JobEvent::kReasoning) {
@@ -313,10 +316,8 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
             ok = begin("text", {{"type", "text"}, {"text", ""}}) &&
                  block_delta(index, ",\"delta\":{\"type\":\"text_delta\",\"text\":", ev.text);
           } else if (ev.kind == JobEvent::kToolCallStart) {
-            ++calls;
             call_open = true;
-            ok = begin("tool_use",
-                       {{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", ev.call.name}, {"input", ojson::object()}});
+            ok = begin_tool(ev.call.name);
           } else if (ev.kind == JobEvent::kToolCallDelta) {
             if (!ev.text.empty())
               ok = block_delta(index, ",\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":", ev.text);
@@ -325,9 +326,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
               call_open = false;
               ok = close();
             } else {
-              ++calls;
-              ok = begin("tool_use",
-                         {{"type", "tool_use"}, {"id", new_id("toolu_")}, {"name", ev.call.name}, {"input", ojson::object()}}) &&
+              ok = begin_tool(ev.call.name) &&
                    event("content_block_delta",
                          {{"type", "content_block_delta"},
                           {"index", index},
@@ -344,8 +343,7 @@ void handle_messages(Server* s, const httplib::Request& req, httplib::Response& 
             // A superseded live stream ends with the normal message_delta + message_stop terminal sequence
             // (not an SSE error event) so Anthropic SDK clients do not auto-retry the replaced request.
             if (r.usage.finish_reason == FLYX_FINISH_CANCEL && !ev.superseded) {
-              event("error", {{"type", "error"},
-                              {"error", {{"type", "overloaded_error"}, {"message", "request cancelled"}}}});
+              event("error", error_body("overloaded_error", "request cancelled"));
               return true;
             }
             ok = close() &&

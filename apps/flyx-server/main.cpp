@@ -399,7 +399,7 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
       msg = e.what();
     } catch (...) {
     }
-    if (req.path.rfind("/v1/messages", 0) == 0)
+    if (req.path.starts_with("/v1/messages"))
       send_json(res, 500, {{"type", "error"}, {"error", {{"type", "api_error"}, {"message", msg}}}});
     else
       send_json(res, 500, {{"error", {{"message", msg}, {"type", "server_error"}}}});
@@ -627,7 +627,7 @@ int run(int argc, char** argv) {
       case 413:
         // httplib parses a body named a form into fields before any handler (or the API key's check) runs, so such a
         // body keeps its 8 KiB limit (CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH); curl -d names one so.
-        message = req.get_header_value("Content-Type").rfind("application/x-www-form-urlencoded", 0) == 0
+        message = req.get_header_value("Content-Type").starts_with("application/x-www-form-urlencoded")
                       ? "a body sent as application/x-www-form-urlencoded is read up to " +
                             std::to_string(CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH >> 10) +
                             " KiB: send JSON with Content-Type: application/json"
@@ -641,7 +641,7 @@ int run(int argc, char** argv) {
                                    : "internal server error";
         if (res.status >= 500) type = "api_error";
     }
-    if (req.path.rfind("/v1/messages", 0) == 0) flyx::server::send_anthropic_error(res, res.status, message, type);
+    if (req.path.starts_with("/v1/messages")) flyx::server::send_anthropic_error(res, res.status, message, type);
     else flyx::server::send_openai_error(res, res.status, message, type);
     return httplib::Server::HandlerResponse::Handled;
   });

@@ -58,6 +58,7 @@ const char* phase_name(TelemetrySnapshot::Phase p) {
 
 ojson known(double v) { return v < 0 ? ojson(nullptr) : ojson(v); }
 ojson known(int v) { return v < 0 ? ojson(nullptr) : ojson(v); }
+ojson or_null(const std::string& s) { return s.empty() ? ojson(nullptr) : ojson(s); }
 
 // The host memory the process holds: what its resident figure counts (`rss`: Linux's resident set, Windows' working
 // set), and what it does not: the sessions' K/V mapped for the device only (`mapped`, from the engine's books).
@@ -110,7 +111,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
     model["device"] = m.device;
     model["backend"] = m.backend;
     model["drafter"] = m.drafter;
-    model["draft_weights"] = m.draft_weights.empty() ? ojson(nullptr) : ojson(m.draft_weights);
+    model["draft_weights"] = or_null(m.draft_weights);
     model["max_width"] = m.width;
     model["chat_format"] = m.chat_format;
     model["vision"] = m.vision;
@@ -161,7 +162,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
   for (const auto& sl : t.sessions)
     sessions.push_back({{"id", sl.id}, {"tokens", sl.tokens}, {"capacity", sl.capacity},
                         {"device_bytes", sl.device_bytes}, {"host_bytes", sl.host_bytes},
-                        {"session_key", sl.session_key.empty() ? ojson(nullptr) : ojson(sl.session_key)}});
+                        {"session_key", or_null(sl.session_key)}});
   ojson device = served.sched ? ojson(nullptr) : s.device_probe;  // no model: what the start-up probe found
   if (!served.sched && device.is_object()) {
     const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);  // -1: no reading (0 is one)
@@ -266,7 +267,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
                  {"device_positions", known(r.plan_device_positions)},
                  {"prefill_rows", known(r.plan_prefill_rows)},
                  {"copies_host", known(r.plan_copies_host)},
-                 {"note", r.plan_note.empty() ? ojson(nullptr) : ojson(r.plan_note)}};
+                 {"note", or_null(r.plan_note)}};
     records.push_back(std::move(j));
   }
   const auto& tt = t.totals;
@@ -321,9 +322,6 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
           {"load", s.host->status()}};
 }
 
-}  // namespace
-
-namespace {
 // The page-locked memory the next load may pin on the GPU `hint` names (Windows: what DXGI's non-local segment lends,
 // as the CUDA backend's pinned budget counts it, interfaces::pinned_left), with the served model's pins (of
 // `served_host`, what it holds in host memory) given back as a switch does (plan_offload's held_pinned).  UINT64_MAX
@@ -333,6 +331,7 @@ uint64_t page_locked_room(const std::string& hint, uint64_t served_host) {
   if (!page_locked_memory(hint, &budget, &usage)) return UINT64_MAX;
   return interfaces::pinned_left(budget, usage - std::min(usage, served_host));
 }
+
 }  // namespace
 
 plan::FitRoom fit_room(const Server& s) {
@@ -371,8 +370,7 @@ plan::FitRoom fit_room(const Server& s) {
     if (mem_total != s.device_probe.end() && mem_total->is_number_unsigned()) total = mem_total->get<uint64_t>();
     const int64_t fresh = s.probe_mem_used.load(std::memory_order_relaxed);
     if (fresh >= 0) used = uint64_t(fresh), used_known = true;
-    const auto name = s.device_probe.find("name");
-    if (name != s.device_probe.end() && name->is_string()) hint = name->get<std::string>();
+    hint = json_str(s.device_probe, "name");
   }
   room.pinned = page_locked_room(hint, 0);
   flyx_device_stats d{};

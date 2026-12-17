@@ -59,25 +59,18 @@ void read_qwen3vl_mmproj(const json& h, int companion_idx, int target_hidden, Qw
     v.eps = g["clip.vision.attention.layer_norm_epsilon"].get<double>();
   if (!(v.eps > 0.0) || !std::isfinite(v.eps))
     throw std::runtime_error(what + "invalid mmproj layer_norm_epsilon");
-  if (g.contains("clip.vision.image_mean") && g["clip.vision.image_mean"].is_array() &&
-      g["clip.vision.image_mean"].size() == 3) {
+  auto read_rgb_triple = [&](const char* key, const char* label, float dst[3], bool positive) {
+    if (!g.contains(key) || !g[key].is_array() || g[key].size() != 3) return;
     for (int c = 0; c < 3; ++c) {
-      if (!g["clip.vision.image_mean"][size_t(c)].is_number())
-        throw std::runtime_error(what + "invalid mmproj image_mean");
-      v.mean[c] = g["clip.vision.image_mean"][size_t(c)].get<float>();
-      if (!std::isfinite(v.mean[c])) throw std::runtime_error(what + "non-finite mmproj image_mean");
+      if (!g[key][size_t(c)].is_number()) throw std::runtime_error(what + "invalid mmproj " + label);
+      dst[c] = g[key][size_t(c)].get<float>();
+      if (!std::isfinite(dst[c]))
+        throw std::runtime_error(what + (positive ? "invalid mmproj " : "non-finite mmproj ") + label);
+      if (positive && !(dst[c] > 0.0f)) throw std::runtime_error(what + "invalid mmproj " + label);
     }
-  }
-  if (g.contains("clip.vision.image_std") && g["clip.vision.image_std"].is_array() &&
-      g["clip.vision.image_std"].size() == 3) {
-    for (int c = 0; c < 3; ++c) {
-      if (!g["clip.vision.image_std"][size_t(c)].is_number())
-        throw std::runtime_error(what + "invalid mmproj image_std");
-      v.std[c] = g["clip.vision.image_std"][size_t(c)].get<float>();
-      if (!(v.std[c] > 0.0f) || !std::isfinite(v.std[c]))
-        throw std::runtime_error(what + "invalid mmproj image_std");
-    }
-  }
+  };
+  read_rgb_triple("clip.vision.image_mean", "image_mean", v.mean, false);
+  read_rgb_triple("clip.vision.image_std", "image_std", v.std, true);
   if (g.contains("clip.vision.is_deepstack_layers") && g["clip.vision.is_deepstack_layers"].is_array()) {
     for (const auto& flag : g["clip.vision.is_deepstack_layers"]) {
       const bool on = (flag.is_boolean() && flag.get<bool>()) ||
@@ -91,6 +84,10 @@ void read_qwen3vl_mmproj(const json& h, int companion_idx, int target_hidden, Qw
 Qwen3VlBuilt build_qwen3vl_vision(const ModelFile& file, Tables& T, const Qwen3VlConfig& v, int target_vocab) {
   auto vn = [&](const std::string& name) -> std::string {
     return v.companion >= 0 ? ModelFile::companion_name(v.companion, name) : name;
+  };
+  auto opt_weight = [&](const std::string& name, std::vector<int64_t> shape) -> int {
+    const std::string k = vn(name);
+    return T.has(k) ? T.weight(k, std::move(shape)) : -1;
   };
   const int H = v.hidden, I = v.inter, P = v.patch_size, M = v.merge_size;
   const int slice_dim = 3 * P * P;
@@ -115,7 +112,7 @@ Qwen3VlBuilt build_qwen3vl_vision(const ModelFile& file, Tables& T, const Qwen3V
     st.hidden = H;
     st.patch_w = T.weight(vn("v.patch_embd.weight"), {H, 3, P, P});
     st.patch_w2 = has_t1 ? T.weight(vn("v.patch_embd.weight.1"), {H, 3, P, P}) : -1;
-    st.patch_b = T.has(vn("v.patch_embd.bias")) ? T.weight(vn("v.patch_embd.bias"), {H}) : -1;
+    st.patch_b = opt_weight("v.patch_embd.bias", {H});
     st.pos_mode = FLYX_VPOS_BILINEAR_2D;
     st.pos_w = T.weight(vn("v.position_embd.weight"), {num_pos, H});
     st.pos_grid_h = pos_side;
@@ -142,10 +139,10 @@ Qwen3VlBuilt build_qwen3vl_vision(const ModelFile& file, Tables& T, const Qwen3V
       a.q_norm = {FLYX_NORM_LAYER, -1, -1, 0, 0.0, v.eps};
       a.k_norm = {FLYX_NORM_LAYER, -1, -1, 0, 0.0, v.eps};
       a.qkv = T.weight(vn(p + "attn_qkv.weight"), {3 * H, H});
-      a.qkv_b = T.has(vn(p + "attn_qkv.bias")) ? T.weight(vn(p + "attn_qkv.bias"), {3 * H}) : -1;
+      a.qkv_b = opt_weight(p + "attn_qkv.bias", {3 * H});
       a.q = a.k = a.v = a.q_b = a.k_b = a.v_b = -1;
       a.o = T.weight(vn(p + "attn_out.weight"), {H, H});
-      a.o_b = T.has(vn(p + "attn_out.bias")) ? T.weight(vn(p + "attn_out.bias"), {H}) : -1;
+      a.o_b = opt_weight(p + "attn_out.bias", {H});
       a.layer_scale = -1;
       vnodes.push_back({FLYX_NODE_RUN, T.block(b), 0, 0});
     }
@@ -159,10 +156,10 @@ Qwen3VlBuilt build_qwen3vl_vision(const ModelFile& file, Tables& T, const Qwen3V
       f.act = FLYX_VACT_GELU_TANH;
       f.norm = T.vnorm(FLYX_NORM_LAYER, vn(p + "ln2.weight"), vn(p + "ln2.bias"), H, 0.0, v.eps);
       f.fc1 = T.weight(vn(p + "ffn_up.weight"), {I, H});
-      f.fc1_b = T.has(vn(p + "ffn_up.bias")) ? T.weight(vn(p + "ffn_up.bias"), {I}) : -1;
+      f.fc1_b = opt_weight(p + "ffn_up.bias", {I});
       f.gate = f.gate_b = -1;
       f.fc2 = T.weight(vn(p + "ffn_down.weight"), {H, I});
-      f.fc2_b = T.has(vn(p + "ffn_down.bias")) ? T.weight(vn(p + "ffn_down.bias"), {H}) : -1;
+      f.fc2_b = opt_weight(p + "ffn_down.bias", {H});
       f.layer_scale = -1;
       vnodes.push_back({FLYX_NODE_RUN, T.block(b), 0, 0});
     }
@@ -182,9 +179,9 @@ Qwen3VlBuilt build_qwen3vl_vision(const ModelFile& file, Tables& T, const Qwen3V
     mg.act = FLYX_VACT_GELU;
     mg.norm = T.vnorm(FLYX_NORM_LAYER, vn("v.post_ln.weight"), vn("v.post_ln.bias"), H, 0.0, v.eps);
     mg.fc1 = T.weight(vn("mm.0.weight"), {merged, merged});
-    mg.fc1_b = T.has(vn("mm.0.bias")) ? T.weight(vn("mm.0.bias"), {merged}) : -1;
+    mg.fc1_b = opt_weight("mm.0.bias", {merged});
     mg.fc2 = T.weight(vn("mm.2.weight"), {v.out_hidden, merged});
-    mg.fc2_b = T.has(vn("mm.2.bias")) ? T.weight(vn("mm.2.bias"), {v.out_hidden}) : -1;
+    mg.fc2_b = opt_weight("mm.2.bias", {v.out_hidden});
     vnodes.push_back({FLYX_NODE_RUN, T.block(b), 0, 0});
   }
 

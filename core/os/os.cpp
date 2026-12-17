@@ -42,6 +42,20 @@ std::atomic<NowMsFn> g_now_ms_override{nullptr};
 
 DirectFile::~DirectFile() { close(); }
 
+bool DirectFile::validate_page_read(uint64_t aligned_offset, void* aligned_buf, size_t aligned_bytes,
+                                    std::string* err) const {
+  auto fail = [&](const char* message) {
+    if (err) *err = path_ + message;
+    return false;
+  };
+  if (!is_open() || !aligned_buf || aligned_bytes == 0) return fail(": invalid direct read arguments");
+  if (aligned_offset >= size_) return fail(": read past end of file");
+  if ((aligned_offset % alignment_) != 0 || (aligned_bytes % alignment_) != 0 ||
+      (reinterpret_cast<uintptr_t>(aligned_buf) % alignment_) != 0)
+    return fail(": unaligned direct page read");
+  return true;
+}
+
 bool DirectFile::read_at(uint64_t offset, void* dst, size_t bytes, std::string* err) const {
   auto fail = [&](const char* message) {
     if (err) *err = path_ + message;
@@ -137,6 +151,11 @@ HostMemory host_memory() {
     fn = state.fn;
   }
   return fn ? fn() : platform_host_memory();
+}
+
+SystemMemory system_memory() {
+  const HostMemory m = host_memory();
+  return {m.total, m.available};
 }
 
 }  // namespace flyx::os
