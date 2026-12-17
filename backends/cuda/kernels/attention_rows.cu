@@ -36,6 +36,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/variants/attention_rows.h"
 
@@ -62,6 +63,26 @@ constexpr size_t rows_mma_smem() {
   return FP8 ? (Q8 ? 1 : 2) * tile + staged : 4 * tile;
 }
 
+// Whether the code for compute capability cc holds the kernel of a configuration (table_reach.cuh): the default
+// warps and blocks always, a GPU table's where a GPU of that table runs the code; q in e4m3 (Q8) from sm_89's code on
+// (KernelOptions::fp8_mma: the FP8 tensor cores, code for sm_89 or later).
+template <bool Q8, int MAX_WARPS, int MIN_BLKS>
+constexpr bool rows_mma_compiled(int cc) {
+  if (Q8 && cc < 89) return false;
+#if FLYX_TUNE_CANDIDATES
+  return true;
+#else
+  bool held = MAX_WARPS == kAttentionRowsDefault.max_warps && MIN_BLKS == kAttentionRowsDefault.min_blocks;
+  for (int i = 0; i < tables::kAttentionRowsCount; ++i) {
+    const auto& r = tables::kAttentionRows[i];
+    held = held || (r.max_warps == MAX_WARPS && r.min_blocks == MIN_BLKS && table_runs_on(r.sku, cc));
+  }
+  return held;
+#endif
+}
+template <bool Q8, int MAX_WARPS, int MIN_BLKS, int CC>
+inline constexpr bool kRowsMmaCompiled = rows_mma_compiled<Q8, MAX_WARPS, MIN_BLKS>(CC);
+
 // grid (ceil(rows / rows a block), nkv, splits): the blocks of a round's rows for one split next to each other.
 // Q8 (FP8 caches only): a query vector as e4m3 (times a power of two: its largest |value| below 2^8), the scores
 // on mma.m16n8k32 with the keys' bytes as they are. q_e4m3 (not Q8): the same e4m3 query vector, held
@@ -72,6 +93,11 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
     const DevParams* P, float* __restrict__ part, int pos_add, int from, const TreeRows* __restrict__ tree,
     int q_e4m3, SplitWindow sw = {}) {
   static_assert(FP8 || !Q8, "q in e4m3 needs an FP8 cache");
+#ifdef __CUDA_ARCH__
+  if constexpr (!kRowsMmaCompiled<Q8, MAX_WARPS, MIN_BLKS, __CUDA_ARCH__ / 10>) {
+    __trap();
+  } else {
+#endif
   pdl_trigger();
   constexpr int KS = HD / 16, LD = HD + 8;  // 16-dim steps of the scores, and 16-dim tiles of the output
   constexpr int K8 = HD / 32;               // Q8: 32-dim steps of the scores
@@ -448,6 +474,9 @@ __global__ void __launch_bounds__(32 * MAX_WARPS, MIN_BLKS) k_attention_rows_mma
 #pragma unroll
       for (int h = 0; h < 2; ++h) pr[2 + 16 * mt + g + 8 * h] = __fmul_rn(o[mt][2 * h + j], back);
   }
+#ifdef __CUDA_ARCH__
+  }
+#endif
 }
 
 template <int HD, bool FP8, int MAX_WARPS, int MIN_BLKS>
@@ -494,16 +523,23 @@ void launch_rows_mma(const float* q, KvRef kv, int nh, int nkv, int rows, bool c
                      const TreeRows* tree, const SplitWindow& sw) {
   if constexpr (FP8) {
     if (!sw.state && attention_rows_one_warp(nh, nkv)) {
+      // The table's configuration where the loaded code holds it (every one a picked table names): the same bits as
+      // the default's, which a row gets whatever rows share its block.
       const auto cfg = attention_rows_config(opts(L).tuning, rows);
-      if (cfg.max_warps == 6)
-        return launch_rows_mma_cfg<HD, FP8, 6, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                 pos_add, from, tree, sw);
-      if (cfg.min_blocks == 2)
-        return launch_rows_mma_cfg<HD, FP8, 8, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                 pos_add, from, tree, sw);
-      if (cfg.min_blocks == 1)
-        return launch_rows_mma_cfg<HD, FP8, 8, 1>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
-                                                 pos_add, from, tree, sw);
+      const int cc = compiled_arch();
+      if (cfg.max_warps == 6) {
+        if (rows_mma_compiled<false, 6, 2>(cc))
+          return launch_rows_mma_cfg<HD, FP8, 6, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                   pos_add, from, tree, sw);
+      } else if (cfg.min_blocks == 2) {
+        if (rows_mma_compiled<false, 8, 2>(cc))
+          return launch_rows_mma_cfg<HD, FP8, 8, 2>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                   pos_add, from, tree, sw);
+      } else if (cfg.min_blocks == 1) {
+        if (rows_mma_compiled<false, 8, 1>(cc))
+          return launch_rows_mma_cfg<HD, FP8, 8, 1>(q, kv, nh, nkv, rows, causal, extra, scale, P, partial, splits, L,
+                                                   pos_add, from, tree, sw);
+      }
     }
   }
   launch_rows_mma_cfg<HD, FP8, kMaxWarps, kAttentionRowsDefault.min_blocks>(

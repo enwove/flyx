@@ -10,6 +10,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/common/table_reach.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "flyx/gemm_tables.inc"
 
@@ -815,11 +816,41 @@ struct FlashSplit {
   int count, chunk;
 };
 
+// Whether the code for compute capability cc holds k_flash_gqa of these heads a block (table_reach.cuh): the instances
+// launch_flash_general takes for every shape (4 heads a block, 3, and the 27B's 24 over 4 on FP8 caches: 2 or 3, a
+// window of history too), and those only a GPU table names (kFlashGqa: its heads a block, kFlashGqaSplit: the split
+// prefill's) where a GPU of that table runs the code.
+template <int HD, int HB, bool FP8, bool History, bool Split>
+constexpr bool flash_gqa_compiled(int cc) {
+  if (!Split && !History && (HB == 4 || HB == 3)) return true;
+  if (!Split && HD == 256 && FP8 && (HB == 2 || HB == 3)) return true;
+#if FLYX_TUNE_CANDIDATES
+  (void)cc;
+  return true;
+#else
+  if (!Split) {
+    for (const auto& r : tables::kFlashGqa)
+      if (r.hd == HD && r.hb == HB && FP8 && table_runs_on(r.sku, cc)) return true;
+  } else if (!History) {
+    for (const auto& r : tables::kFlashGqaSplit)
+      if (r.hd == HD && r.hb == HB && FP8 && table_runs_on(r.sku, cc)) return true;
+  }
+  return false;
+#endif
+}
+template <int HD, int HB, bool FP8, bool History, bool Split, int CC>
+inline constexpr bool kFlashGqaCompiled = flash_gqa_compiled<HD, HB, FP8, History, Split>(CC);
+
 template <int HD, int HB, bool FP8, bool History = false, bool Split = false>
 __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__ q, KvRef kv, int nh, int nkv,
                                                        int rows, float scale, const DevParams* P, int pos_add,
                                                        const float* __restrict__ gate, int ld_gate, Out out,
                                                        int ld_out, FlashKeys win, FlashSplit split_k = {}) {
+#ifdef __CUDA_ARCH__
+  if constexpr (!kFlashGqaCompiled<HD, HB, FP8, History, Split, __CUDA_ARCH__ / 10>) {
+    __trap();
+  } else {
+#endif
   static_assert(HD % 128 == 0, "gqa_swiz16 spans 8 16-byte chunks");
   pdl_trigger();
   constexpr int KT = kGqaKeys, LD = FP8 ? HD : HD + 8, NT = HD / 8, ST = KT / 8, KQ = HD / 16, QR = kGqaRows;
@@ -1175,6 +1206,9 @@ __global__ void __launch_bounds__(32 * HB) k_flash_gqa(const float* __restrict__
         }
       }
   }
+#ifdef __CUDA_ARCH__
+  }
+#endif
 }
 
 // Each thread sums one output column in ascending key-partition order. The maxima and denominators
@@ -1226,6 +1260,11 @@ bool attention_flash_gqa_split(int hb, const float* q, KvRef kv, int nh, int nkv
       nkv <= 0 || nh < nkv || nh % nkv || !partial ||
       (hb != 2 && hb != 3 && hb != 6) ||
       splits < 2 || splits > kFlashGqaMaxSplits || prefix < splits * kAttnMinSplitKeys)
+    return false;
+  const int cc = compiled_arch();  // a table's heads a block the loaded code holds (every one a picked table names)
+  if (!(hb == 2   ? flash_gqa_compiled<256, 2, true, false, true>(cc)
+        : hb == 3 ? flash_gqa_compiled<256, 3, true, false, true>(cc)
+                  : flash_gqa_compiled<256, 6, true, false, true>(cc)))
     return false;
   const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);
   // Subdivide the last chunk so short CTAs can fill the slots left at the end of a wave.
@@ -1318,10 +1357,24 @@ void launch_flash(const float* q, KvRef kv, int nh, int nkv, int rows, float sca
   }
 }
 
+namespace {
+// Whether the loaded code holds both instances of a table's heads a block (every one a picked table names).
+bool flash_gqa_hb_compiled(int hb) {
+  const int cc = compiled_arch();
+  switch (hb) {
+    case 2: return flash_gqa_compiled<256, 2, true, false, false>(cc) && flash_gqa_compiled<256, 2, true, true, false>(cc);
+    case 3: return flash_gqa_compiled<256, 3, true, false, false>(cc) && flash_gqa_compiled<256, 3, true, true, false>(cc);
+    case 6: return flash_gqa_compiled<256, 6, true, false, false>(cc) && flash_gqa_compiled<256, 6, true, true, false>(cc);
+    default: return false;
+  }
+}
+}  // namespace
+
 bool attention_flash_gqa_cfg(int hb, const float* q, KvRef kv, int nh, int nkv, int hd, int rows, float scale,
                              const DevParams* P, const float* gate, int ld_gate, float* out_f, int ld_out,
                              const Launch& L, int pos_add, const FlashWindow& win, bool partial_history) {
   if (!kv.fp8() || nh != 24 || nkv != 4 || hd != 256 || win.sinks) return false;  // the grouped kernels take no sinks
+  if (!flash_gqa_hb_compiled(hb)) return false;
   const Out out = out_f ? Out{out_f, nullptr, nullptr} : split_out(L, rows, nh * hd);
   // A complete historical window uses one set of scales and has no partial or causal tile.
   // Non-target GPUs keep the whole-row-block guard (rows % kGqaRows == 0) unless enabled by their table rule.
@@ -1369,12 +1422,14 @@ bool attention_flash(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
     const int sku = opts(L).tuning, keys = win.k_hi - win.k_lo;
     if (win.state) {
       for (const auto& r : tables::kFlashGqa)
-        if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && r.rows == rows && r.keys == keys)
+        if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && r.rows == rows && r.keys == keys &&
+            flash_gqa_hb_compiled(r.hb))
           return attention_flash_gqa_cfg(r.hb, q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out_f, ld_out, L,
                                          pos_add, win, r.partial_history != 0);
     }
     for (const auto& r : tables::kFlashGqa)
-      if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && rows >= r.row_min && rows <= r.row_max)
+      if (r.sku == sku && r.nh == nh && r.nkv == nkv && r.hd == hd && rows >= r.row_min && rows <= r.row_max &&
+          flash_gqa_hb_compiled(r.hb))
         return attention_flash_gqa_cfg(r.hb, q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out_f, ld_out, L,
                                        pos_add, win, r.partial_history != 0);
   }

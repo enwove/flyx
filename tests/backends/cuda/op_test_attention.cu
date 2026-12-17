@@ -10,6 +10,15 @@
 namespace flyx::optest {
 
 namespace {
+
+// A release build (FLYX_TUNE_CANDIDATES off) compiles a grouped flash configuration that only a GPU table names
+// (attention_flash.cu: flash_gqa_compiled) only into the code of that table's GPUs: elsewhere attention_flash_gqa_cfg
+// and attention_flash_gqa_split refuse it, and the tests skip it.  Any other build holds them all.
+#if defined(FLYX_TUNE_CANDIDATES) && !FLYX_TUNE_CANDIDATES
+constexpr bool kEveryFlashConfig = false;
+#else
+constexpr bool kEveryFlashConfig = true;
+#endif
 // Decode and verification attention against the reference: the float32 sums over the keys; with q and p as one
 // binary16 (the tensor-core kernel's default where llama.cpp rounds them so) prefill attention's.
 double rows_tolerance(bool mma, int parts, int nh, int nkv, int hd, int ctx) {
@@ -89,6 +98,7 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
   }
   const float sc = float(1.0 / std::sqrt(hd));
   int windows = 0;
+  bool refused = false;  // a configuration this build does not hold here (kEveryFlashConfig)
   for (int w0 = 0; w0 < total; w0 = w0 == 0 ? first : w0 + W) {
     const int w1 = std::min(total, w0 == 0 ? first : w0 + W);
     KvRef kv{const_cast<T*>(dK), const_cast<T*>(dV), const_cast<float*>(dKs), const_cast<float*>(dVs)};
@@ -115,6 +125,11 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
     // The first and last windows keep the usual grouping. The candidate reads and writes the same softmax state.
     if (hb && !fw.first && !fw.last) {
       if (!attention_flash_gqa_cfg(hb, dq, kv, nh, nkv, hd, rows, sc, P, gate, ld, dw, nh * hd, TL, 0, fw)) {
+        if (!kEveryFlashConfig) {
+          std::printf("  skip %s: configuration %d not compiled for this GPU\n", what.c_str(), hb);
+          refused = true;
+          break;
+        }
         std::printf("  FAIL %s: configuration %d unavailable\n", what.c_str(), hb);
         ++g_fail;
         break;
@@ -123,6 +138,10 @@ void expect_windows(const std::string& what, const float* dq, const T* dK, const
       attention_flash(dq, kv, nh, nkv, hd, rows, sc, P, gate, ld, dw, nh * hd, TL, 0, fw);
     }
     ++windows;
+  }
+  if (refused) {
+    for (void* x : std::initializer_list<void*>{state, dw, sk, sv, scale_buf}) CK(cudaFree(x));
+    return;
   }
   std::vector<float> actual(whole.size());
   const auto expected = as_f32(whole);
@@ -743,6 +762,10 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
             const std::string what = std::string("attention, fp8 grouped, ") + std::to_string(hb) +
                                      " heads/block, history window [0,16) of a short tail tile, " +
                                      (partial_history ? "partial_history rule" : "no rule (the plain kernel)") + " " + tag;
+            if (!ran && !kEveryFlashConfig) {
+              std::printf("  skip %s: configuration not compiled for this GPU\n", what.c_str());
+              continue;
+            }
             if (!ran) {
               std::printf("  FAIL %s: configuration unavailable\n", what.c_str());
               ++g_fail;
@@ -801,24 +824,28 @@ void test_attention_fp8(int hd, int rot, int nh, int nkv, int rows, int ctx, dou
         for (int nsplit : {7, 2}) {
           auto run = [&](int hb, int first, int count, const KvRef& cache) {
             const size_t offset = size_t(first) * nh * hd;
-            if (!attention_flash_gqa_split(hb, dq + offset, cache, nh, nkv, hd, count, ctx, nsplit, scale, P,
-                                           dqkv + size_t(first) * ld + nh * hd, ld, dout + offset, nh * hd,
-                                           scratch, TL, first))
-              ++g_fail;
+            return attention_flash_gqa_split(hb, dq + offset, cache, nh, nkv, hd, count, ctx, nsplit, scale, P,
+                                             dqkv + size_t(first) * ld + nh * hd, ld, dout + offset, nh * hd,
+                                             scratch, TL, first);
           };
           Vec first_config;
           for (int hb : {2, 3, 6}) {
-            run(hb, 0, rows, kv);
+            if (!run(hb, 0, rows, kv)) {
+              std::printf("  %-4s attention, FP8 split-KV s%d, %d heads/block: %s %s\n",
+                          kEveryFlashConfig ? "FAIL" : "skip", nsplit, hb,
+                          kEveryFlashConfig ? "refused" : "not compiled for this GPU", tag.c_str());
+              if (kEveryFlashConfig) ++g_fail;
+              continue;
+            }
             const Vec split_all = down(dout, out.size());
             expect("attention, FP8 grouped split-KV s" + std::to_string(nsplit) + " " + tag, split_all, out, 3e-3);
             if (first_config.empty()) first_config = split_all;
             else expect_bits("attention, FP8 split-KV head packing: same bits", split_all, first_config);
             for (int cut : {16, 17, 32, 33}) {
-              run(hb, 0, cut, kv);
-              run(hb, cut, rows - cut, kv);
+              if (!run(hb, 0, cut, kv) || !run(hb, cut, rows - cut, kv)) ++g_fail;
               expect_bits("attention, FP8 split-KV across row tiles: same bits", down(dout, out.size()), split_all);
             }
-            run(hb, 0, rows, kv_edge);
+            if (!run(hb, 0, rows, kv_edge)) ++g_fail;
             expect("attention, FP8 split-KV s" + std::to_string(nsplit) + " masked large V scale " + tag,
                    down(dout, out.size()), out_edge, 3e-3);
           }
