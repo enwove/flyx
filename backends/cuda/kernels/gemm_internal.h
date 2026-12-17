@@ -73,12 +73,12 @@ size_t block_table_device_bytes();
 int gemm_blocks_q8_band_tiles(int dtype, int n_tiles, int K, int bm, int bn, int slots, size_t local_per_cta);
 
 // Host-side summary of the most recent launch_q8() dispatch (used by op_test_blocks to verify
-// that banded + predicated-tail tests actually trigger bands > 1 and Tail=true simultaneously).
+// that banded + short-last-tile tests actually trigger bands > 1 and a short last tile together).
 struct GemmBlocksQ8LaunchInfo {
   int bands = 0;
   int bm = 0;
   int final_band_rows = 0;
-  bool tail_kernel = false;
+  bool short_last_tile = false;  // the last band's last tile skips 16-row groups past its rows
 };
 void gemm_blocks_q8_record_launch(const GemmBlocksQ8LaunchInfo& info);
 GemmBlocksQ8LaunchInfo gemm_blocks_q8_last_launch();

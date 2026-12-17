@@ -766,7 +766,7 @@ __device__ __forceinline__ void gemm_blocks_q8_step_one(const Q8Smem<F, BN, QK, 
   }
 }
 
-template <class F, int BN, int QK, int BM, bool Tail = false>
+template <class F, int BN, int QK, int BM>
 __global__ void __launch_bounds__(4 * BN, BN == 64 ? 2 : 1)
 k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __restrict__ W,
                  const uint16_t* __restrict__ D, int N, int K, float* __restrict__ y, int ldy, int M, int accumulate,
@@ -792,7 +792,8 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
   const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
   const int m0 = blockIdx.x * BM, n0 = blockIdx.y * BN, blocks = K / UNIT;  // the tiles of rows side by side
   const int staged_rows = (M - m0 + 15) & ~15;
-  auto live_group = [&](int mi) { return !Tail || wm * RW + mi * 16 < staged_rows; };
+  // The tile's 16-row groups with rows of the pass (all of a whole tile; a short last tile's first few).
+  auto live_group = [&](int mi) { return wm * RW + mi * 16 < staged_rows; };
   float acc[MI][4][4];
 #pragma unroll
   for (int mi = 0; mi < MI; ++mi)
@@ -854,8 +855,7 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
 #pragma unroll
     for (int i = 0; i < PIECES; ++i) {
       const int idx = tid + i * THREADS, pr = idx / PR, pc = idx % PR;
-      if constexpr (Tail)
-        if (pr >= staged_rows) continue;
+      if (pr >= staged_rows) continue;
       *reinterpret_cast<uint4*>(&sm.a[pr][q8_row_at<QK>(pr, pc)]) = piece[i];
       if (!(pc & 1)) sm.da[pr][pc >> 1] = pd[i];
       if constexpr (MINS) {  // d times the sum of the piece's 16 values
@@ -906,9 +906,9 @@ k_gemm_blocks_q8(Tables T, const uint8_t* A, const float* d_a, const uint8_t* __
       }
       __syncthreads();
       if (kq < ke && live_group(0)) {
-        if constexpr (Tail && MI > 1)
+        if constexpr (MI > 1)
           if (!live_group(1)) gemm_blocks_q8_step_one<F, BN, QK, BM>(sm, acc[0], kq, ke, q, wm, wn, g, t, lane);
-        if (!Tail || MI == 1 || live_group(1)) {
+        if (MI == 1 || live_group(1)) {
 #pragma unroll
           for (int s = 0; s < QK / 32; ++s) {
             if (kq + 32 * s >= ke) break;
@@ -1253,7 +1253,7 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
   const int tiles_per_band = m_tiles / bands, extra_tiles = m_tiles % bands;
   const auto tables = block_tables();
   int last_count = 0;
-  bool last_tail = false;
+  bool last_short = false;
   for (int band = 0, first = 0; first < rows; ++band) {
     const int band_tiles = tiles_per_band + (band < extra_tiles);
     const int count = band == bands - 1 ? rows - first : band_tiles * BM;
@@ -1261,22 +1261,13 @@ void launch_q8(const BlockMat& W, int K, float* y, int ldy, int rows, bool accum
     const auto* a = reinterpret_cast<const uint8_t*>(sc.q8) + size_t(first) * K;
     const auto* da = sc.q8_scale + size_t(first) * (K / 32);
     auto* out = y + size_t(first) * ldy;
-    const int tail_rows = count % BM;
-    const bool use_tail = tail_rows && tail_rows <= BM - 16;
-    if (use_tail) {
-      static const bool tail_attr = set_dynamic_smem(k_gemm_blocks_q8<F, BN, QK, BM, true>, sizeof(S));
-      (void)tail_attr;
-      k_gemm_blocks_q8<F, BN, QK, BM, true><<<grid, 4 * BN, sizeof(S), L.st>>>(
-          tables, a, da, W.data, W.scales, W.rows, K, out, ldy, count, int(accumulate), runs, parts, sc.q8_count);
-    } else {
-      k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
-          tables, a, da, W.data, W.scales, W.rows, K, out, ldy, count, int(accumulate), runs, parts, sc.q8_count);
-    }
+    k_gemm_blocks_q8<F, BN, QK, BM><<<grid, 4 * BN, sizeof(S), L.st>>>(
+        tables, a, da, W.data, W.scales, W.rows, K, out, ldy, count, int(accumulate), runs, parts, sc.q8_count);
     last_count = count;
-    last_tail = use_tail;
+    last_short = count % BM && count % BM <= BM - 16;  // its last tile skips 16-row groups past its rows
     first += count;
   }
-  gemm_blocks_q8_record_launch({bands, BM, last_count, last_tail});
+  gemm_blocks_q8_record_launch({bands, BM, last_count, last_short});
 }
 
 template <class F>

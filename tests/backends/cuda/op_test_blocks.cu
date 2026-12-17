@@ -840,8 +840,8 @@ void test_blocks() {
     }
   }
 
-  // Combined Fix #1 (L2 CTA banding >= 1024 rows) + Fix #4A (predicated tail CTA):
-  // Run a real >= 1024-row unaligned shape where bands > 1 AND Tail=true execute simultaneously,
+  // Combined Fix #1 (L2 CTA banding >= 1024 rows) + Fix #4A (predicated short last tile):
+  // Run a real >= 1024-row unaligned shape where bands > 1 AND a short last tile execute together,
   // verifying 0.00e+00 bitwise drift for both overwrite and residual accumulation against both
   // the aligned banded pass and an unbanded 129-row pass.
   {
@@ -902,14 +902,14 @@ void test_blocks() {
         for (int rows : {band_rows + 1, band_rows + 33}) {
           GemmBlocksQ8LaunchInfo info{};
           const auto out = pass(rows, &info);
-          const bool triggered = info.bands > 1 && info.tail_kernel && unbanded_info.bands == 1;
+          const bool triggered = info.bands > 1 && info.short_last_tile && unbanded_info.bands == 1;
           const bool same_ref = std::memcmp(out.data(), reference.data(), out.size() * sizeof(float)) == 0;
           const bool same_unbanded = std::memcmp(out.data(), unbanded.data(), unbanded.size() * sizeof(float)) == 0;
           const bool ok = triggered && same_ref && same_unbanded;
           std::printf("  %-4s IQ3_XXS banded+tail q8 %d rows (bands=%d, final=%d, tail=%d), %s, bitwise vs %d & 129: %s\n",
-                      ok ? "ok" : "FAIL", rows, info.bands, info.final_band_rows, int(info.tail_kernel),
+                      ok ? "ok" : "FAIL", rows, info.bands, info.final_band_rows, int(info.short_last_tile),
                       accumulate ? "residual" : "overwrite", full_rows,
-                      !triggered      ? "did not trigger bands>1 + Tail=true"
+                      !triggered      ? "did not trigger bands>1 + short last tile"
                       : !same_ref     ? "different bits vs aligned banded"
                       : !same_unbanded ? "different bits vs unbanded 129"
                                       : "0.00e+00 drift");
