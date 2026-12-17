@@ -494,6 +494,16 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
     if constexpr (MINS) x.ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
     return x;
   };
+  // For single-row tasks (nb == 1, >80% of decode MoE tasks) with K <= 2048 (units <= 64), hold the row's two
+  // per-lane Q8 activation blocks in registers across all PASSES instead of reloading q8_a/q8_d every pass.
+  Activation cached[BT == 1 ? 2 : 1];
+  const bool cache_act = (BT == 1) && (units <= 64);
+  if constexpr (BT == 1) {
+    if (cache_act) {
+      if (lane < units) cached[0] = activation(rids[0], lane);
+      if (lane + 32 < units) cached[1] = activation(rids[0], lane + 32);
+    }
+  }
 
 #pragma unroll 1
   for (int p = 0; p < PASSES; ++p) {
@@ -542,8 +552,14 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
       for (int i = 0; i < U; ++i) {
         const int u = u0 + 32 * i;
         if (u >= units) break;
-        Activation single{};
-        if constexpr (BT == 1) single = activation(rids[0], u);
+        Activation xs[BT];
+        if constexpr (BT == 1) {
+          xs[0] = cache_act ? (u < 32 ? cached[0] : cached[1]) : activation(rids[0], u);
+        } else {
+#pragma unroll
+          for (int b = 0; b < BT; ++b)
+            if (b < nb) xs[b] = activation(rids[b], u);
+        }
 #pragma unroll
         for (int c = 0; c < NC; ++c) {
           uint32_t w[8];
@@ -558,7 +574,7 @@ __device__ __forceinline__ void moe_dp4a_tile_q8out(
 #pragma unroll
           for (int b = 0; b < BT; ++b) {
             if (b >= nb) break;
-            const Activation x = BT == 1 ? single : activation(rids[b], u);
+            const Activation& x = xs[b];
             int s0 = 0;
             s0 = __dp4a(int(w[0]), int(x.lo.x), s0);
             s0 = __dp4a(int(w[1]), int(x.lo.y), s0);
@@ -703,91 +719,101 @@ __device__ __forceinline__ void moe_dp4a_tile_half(const Tables& T, const int8_t
   const int col0 = warp_col0 + half * C;
   const int units = K >> 5;
   const float rs = RS ? RS[e] : 1.f;
+  static constexpr int CS = (BT > 1 && C > 2) ? 2 : C;
+  static_assert(C % CS == 0, "moe_dp4a_tile_half sub-chunk must divide C");
 
-  float acc[BT][C];
-#pragma unroll
-  for (int b = 0; b < BT; ++b)
-#pragma unroll
-    for (int c = 0; c < C; ++c) acc[b][c] = 0.f;
-
-  if (hlane < units) {  // a lane past K's units keeps +0.f sums, as moe_dp4a_tile's lanes past them do
-    const EmptyLocal local{};
+  struct Activation {
+    uint4 lo, hi;
+    float dx;
+    float2 ds;
+  };
+  Activation xs[BT];
+  if (hlane < units) {
     const int u = hlane;
-    typename F::Unit raw[C];
-    [[maybe_unused]] uint32_t d0[EXT_SCALE ? C : 1];
-    [[maybe_unused]] uint32_t d1[EXT_SCALE && F::kScales > 1 ? C : 1];
 #pragma unroll
-    for (int c = 0; c < C; ++c) {
-      const int n0 = min(col0 + c, N_exp - 1);
-      const size_t r0 = size_t(e) * N_exp + n0;
-      const uint8_t* wn = W + r0 * size_t(units) * F::kStride;
-      const uint16_t* dn = D + r0 * size_t(units) * F::kScales;
-      raw[c] = block_unit<F>(wn, dn, size_t(u), 0);
-      if constexpr (EXT_SCALE) {
-        d0[c] = dn[size_t(u) * F::kScales];
-        if constexpr (F::kScales > 1) d1[c] = dn[size_t(u) * F::kScales + 1];
-      }
-    }
-
-    struct Activation {
-      uint4 lo, hi;
-      float dx;
-      float2 ds;
-    };
-    auto activation = [&](int rid) {
+    for (int b = 0; b < BT; ++b) {
+      if (b >= nb) break;
+      const int rid = pids[b];
       const size_t group = size_t(rid) * units + u;
       const int8_t* ar = q8_a + size_t(rid) * K + size_t(u) * 32;
-      Activation x{*reinterpret_cast<const uint4*>(ar), *reinterpret_cast<const uint4*>(ar + 16), q8_d[group], {}};
-      if constexpr (MINS) x.ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
-      return x;
-    };
-    Activation single{};
-    if constexpr (BT == 1) single = activation(pids[0]);
-#pragma unroll
-    for (int c = 0; c < C; ++c) {
-      uint32_t w[8];
-      float f[2], m[2];
-      F::unit_codes(T, local, raw[c], 0, w);
-      float sd0 = 0.f, sd1 = 0.f;
-      if constexpr (EXT_SCALE) {
-        sd0 = scale_bits<F>(d0[c]);
-        if constexpr (F::kScales > 1) sd1 = scale_bits<F>(d1[c]);
-      }
-      F::unit_factors(raw[c], 0, sd0, sd1, f, m);
-#pragma unroll
-      for (int b = 0; b < BT; ++b) {
-        if (b >= nb) break;
-        const Activation x = BT == 1 ? single : activation(pids[b]);
-        int s0 = 0;
-        s0 = __dp4a(int(w[0]), int(x.lo.x), s0);
-        s0 = __dp4a(int(w[1]), int(x.lo.y), s0);
-        s0 = __dp4a(int(w[2]), int(x.lo.z), s0);
-        s0 = __dp4a(int(w[3]), int(x.lo.w), s0);
-        int s1 = (SUB == 32) ? s0 : 0;
-        s1 = __dp4a(int(w[4]), int(x.hi.x), s1);
-        s1 = __dp4a(int(w[5]), int(x.hi.y), s1);
-        s1 = __dp4a(int(w[6]), int(x.hi.z), s1);
-        s1 = __dp4a(int(w[7]), int(x.hi.w), s1);
-        if constexpr (SUB == 32) s0 = s1;
-        float& ac = acc[b][c];
-        ac = fmaf(float(s0), x.dx * f[0], ac);
-        if constexpr (MINS) ac = fmaf(SUB == 16 ? x.ds.x : (x.ds.x + x.ds.y), m[0], ac);
-        if constexpr (SUB == 16) {
-          ac = fmaf(float(s1), x.dx * f[1], ac);
-          if constexpr (MINS) ac = fmaf(x.ds.y, m[1], ac);
-        }
-      }
+      xs[b] = {*reinterpret_cast<const uint4*>(ar), *reinterpret_cast<const uint4*>(ar + 16), q8_d[group], {}};
+      if constexpr (MINS) xs[b].ds = *reinterpret_cast<const float2*>(q8_s + group * 2);
     }
   }
 
 #pragma unroll
-  for (int b = 0; b < BT; ++b) {
-    if (b >= nb) break;
-    const size_t out_row = size_t(pids[b]) * ld_out;
+  for (int cg = 0; cg < C; cg += CS) {
+    float acc[BT][CS];
 #pragma unroll
-    for (int c = 0; c < C; ++c) {
-      const float g = half_warp_tree_sum(acc[b][c]) * rs;
-      if (hlane == 0 && col0 + c < N_exp) out[out_row + col0 + c] = g;
+    for (int b = 0; b < BT; ++b)
+#pragma unroll
+      for (int c = 0; c < CS; ++c) acc[b][c] = 0.f;
+
+    if (hlane < units) {  // a lane past K's units keeps +0.f sums, as moe_dp4a_tile's lanes past them do
+      const EmptyLocal local{};
+      const int u = hlane;
+      typename F::Unit raw[CS];
+      [[maybe_unused]] uint32_t d0[EXT_SCALE ? CS : 1];
+      [[maybe_unused]] uint32_t d1[EXT_SCALE && F::kScales > 1 ? CS : 1];
+#pragma unroll
+      for (int c = 0; c < CS; ++c) {
+        const int n0 = min(col0 + cg + c, N_exp - 1);
+        const size_t r0 = size_t(e) * N_exp + n0;
+        const uint8_t* wn = W + r0 * size_t(units) * F::kStride;
+        const uint16_t* dn = D + r0 * size_t(units) * F::kScales;
+        raw[c] = block_unit<F>(wn, dn, size_t(u), 0);
+        if constexpr (EXT_SCALE) {
+          d0[c] = dn[size_t(u) * F::kScales];
+          if constexpr (F::kScales > 1) d1[c] = dn[size_t(u) * F::kScales + 1];
+        }
+      }
+
+#pragma unroll
+      for (int c = 0; c < CS; ++c) {
+        uint32_t w[8];
+        float f[2], m[2];
+        F::unit_codes(T, local, raw[c], 0, w);
+        float sd0 = 0.f, sd1 = 0.f;
+        if constexpr (EXT_SCALE) {
+          sd0 = scale_bits<F>(d0[c]);
+          if constexpr (F::kScales > 1) sd1 = scale_bits<F>(d1[c]);
+        }
+        F::unit_factors(raw[c], 0, sd0, sd1, f, m);
+#pragma unroll
+        for (int b = 0; b < BT; ++b) {
+          if (b >= nb) break;
+          const Activation& x = xs[b];
+          int s0 = 0;
+          s0 = __dp4a(int(w[0]), int(x.lo.x), s0);
+          s0 = __dp4a(int(w[1]), int(x.lo.y), s0);
+          s0 = __dp4a(int(w[2]), int(x.lo.z), s0);
+          s0 = __dp4a(int(w[3]), int(x.lo.w), s0);
+          int s1 = (SUB == 32) ? s0 : 0;
+          s1 = __dp4a(int(w[4]), int(x.hi.x), s1);
+          s1 = __dp4a(int(w[5]), int(x.hi.y), s1);
+          s1 = __dp4a(int(w[6]), int(x.hi.z), s1);
+          s1 = __dp4a(int(w[7]), int(x.hi.w), s1);
+          if constexpr (SUB == 32) s0 = s1;
+          float& ac = acc[b][c];
+          ac = fmaf(float(s0), x.dx * f[0], ac);
+          if constexpr (MINS) ac = fmaf(SUB == 16 ? x.ds.x : (x.ds.x + x.ds.y), m[0], ac);
+          if constexpr (SUB == 16) {
+            ac = fmaf(float(s1), x.dx * f[1], ac);
+            if constexpr (MINS) ac = fmaf(x.ds.y, m[1], ac);
+          }
+        }
+      }
+    }
+
+#pragma unroll
+    for (int b = 0; b < BT; ++b) {
+      if (b >= nb) break;
+      const size_t out_row = size_t(pids[b]) * ld_out;
+#pragma unroll
+      for (int c = 0; c < CS; ++c) {
+        const float g = half_warp_tree_sum(acc[b][c]) * rs;
+        if (hlane == 0 && col0 + cg + c < N_exp) out[out_row + col0 + cg + c] = g;
+      }
     }
   }
 }
@@ -2268,7 +2294,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
       if constexpr (CFG == tables::kMoeDp4aOriginal && !FUSE_ACT && IS_DOWN && !MACT && F::kValues == 32 &&
                     kNoLocalTable<F>) {
         if (K <= 32 * 16) {
-          constexpr int C = DIRECT_R1 ? 1 : 2;
+          constexpr int C = 2;
           constexpr int WARPS = DIRECT_R1 ? 4 : kMoeDp4aWarps;
           const int nx = ceil_div(N_exp, WARPS * 2 * C), ny = DIRECT_R1 ? top_k : max_tiles;
           launch_dependent(k_moe_blocks_q8_dp4a_half<F, DIRECT_R1, C>, dim3(ny, nx), dim3(32 * WARPS), L, T,
