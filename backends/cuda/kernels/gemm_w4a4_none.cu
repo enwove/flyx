@@ -35,7 +35,8 @@ bool gemm_q8_0_tma_hc_mix(const int8_t*, const float*, const uint8_t*, const uin
   return false;
 }
 bool gemm_q8_0_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, const uint16_t*, const bf16*,
-                                 const float*, float, const float*, float*, int, int, int, int, int, cudaStream_t) {
+                                 const float*, float, const float*, float*, int, int, int, int, int, cudaStream_t,
+                                 int8_t*, float*) {
   return false;
 }
 bool gemm_i8_row_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, const uint16_t*, const bf16*,

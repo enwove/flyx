@@ -2843,13 +2843,34 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       blocks_stage(b.act, hc.rank, hc.rank, R, a_launch, true);
       // bf16 streams: the normalized values recomputed from them (skip_norm) or read from hc_norm, which
       // hc_scatter_rmsnorm_bf16 wrote from the rounded streams; the float32 kernel reads no stream in the latter.
-      if (w16 && skip_norm
-              ? gemm_q8_0_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b), hc.norm.w,
-                                            hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R, C, H, hc.rank, runs,
-                                            st, stage_x ? sc->q8 : nullptr, stage_x ? sc->q8_scale : nullptr)
-              : gemm_q8_0_tma_hc_mix(a_sc.q8, a_sc.q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w, hc.norm.offset,
-                                     skip_norm ? b.hc_norm : nullptr, skip_norm ? nullptr : b.hc_norm, b.x, R, C, H,
-                                     hc.rank, runs, st)) {
+      bool launched_mix = false;
+      if (w16 && skip_norm && hc.rank == 256 && R >= 128 && sc->q8_scale && sc->run_sums && sc->abuf_cap > 0) {
+        auto up256 = [](size_t v) { return (v + 255) / 256 * 256; };
+        const uintptr_t tail_lo =
+            up256(reinterpret_cast<uintptr_t>(sc->q8_scale) + (sc->abuf_cap / 32) * sizeof(float));
+        uintptr_t tail_hi = reinterpret_cast<uintptr_t>(sc->run_sums) + (sc->abuf_cap / 16) * sizeof(float);
+        if (sc->glu) tail_hi = std::max(tail_hi, reinterpret_cast<uintptr_t>(sc->glu) + sc->glu_cap * sizeof(bf16));
+        const size_t na = up256(size_t(R) * 256), nas = up256(size_t(R) * sizeof(float));
+        const size_t nw = up256(size_t(W) * 256), nws = up256(size_t(W) * sizeof(float));
+        if (tail_hi > tail_lo && tail_hi - tail_lo >= na + nas + nw + nws) {
+          auto* tmp_a = reinterpret_cast<int8_t*>(tail_lo);
+          auto* tmp_as = reinterpret_cast<float*>(tail_lo + na);
+          auto* tmp_w = reinterpret_cast<int8_t*>(tail_lo + na + nas);
+          auto* tmp_ws = reinterpret_cast<float*>(tail_lo + na + nas + nw);
+          launched_mix = gemm_i8_row_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b),
+                                                       hc.norm.w, hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R,
+                                                       C, H, hc.rank, tmp_a, tmp_as, tmp_w, tmp_ws, st,
+                                                       stage_x ? sc->q8 : nullptr, stage_x ? sc->q8_scale : nullptr);
+        }
+      }
+      if (launched_mix ||
+          (w16 && skip_norm
+               ? gemm_q8_0_tma_hc_mix_wide16(a_sc.q8, a_sc.q8_scale, u.data, u.scales, wide16_of(b), hc.norm.w,
+                                             hc.norm.offset, b.hc_norm, skip_x ? nullptr : b.x, R, C, H, hc.rank, runs,
+                                             st, stage_x ? sc->q8 : nullptr, stage_x ? sc->q8_scale : nullptr)
+               : gemm_q8_0_tma_hc_mix(a_sc.q8, a_sc.q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w, hc.norm.offset,
+                                      skip_norm ? b.hc_norm : nullptr, skip_norm ? nullptr : b.hc_norm, b.x, R, C, H,
+                                      hc.rank, runs, st))) {
         if (stage_x && ps.res) {  // x_staged_pass_q8 for the next block (plan.cpp's before_node clears it otherwise)
           ps.res->x_staged = true;
           ps.res->x_staged_q8 = true;
