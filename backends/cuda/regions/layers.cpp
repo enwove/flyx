@@ -4780,7 +4780,9 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     }
     return;
   }
-  head_logits(h, rv, r0, n, s->m->opt.kernels, residual16(ps), s->m->opt.fusion);
+  // When last_only is set (prefill head), plan.cpp copies rv.b.h into s->head_h for prompt-end replay, so keep the
+  // non-fused head_norm -> rv.b.h path there; decode rounds (last_only=false) take the fused Q8 head path.
+  head_logits(h, rv, r0, n, s->m->opt.kernels, residual16(ps), s->m->opt.fusion && !last_only);
   if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, n, h.softcap, st);
   // Penalties first (a request that has one): in a round, row r was given the
   // drafts before it, which count as the reply for it.
