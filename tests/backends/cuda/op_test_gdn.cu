@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: gated delta nets: the round kernel, the chunked prefill recurrence, the grouped conv.
 #include "tests/backends/cuda/op_test.cuh"
+#include "backends/cuda/kernels/expert_groups.h"
 #include "ops/attention/ref.h"
 #include "ops/dtype/ref.h"
 #include "ops/ple/ref.h"
@@ -3491,6 +3492,53 @@ void test_hc() {
       CK(cudaFree(d_ubase_raw));
       CK(cudaFree(d_uout_raw));
       CK(cudaFree(d_ur1_raw));
+    }
+
+    // moe_sum_slots_shared: Gate 1 float64, Gate 2 bit-exact vs moe_sum_slots + shared_expert_add, Gate 4 R=1 == R=8,
+    // and in-place x == input (zero-copy MoE body path).
+    for (const int ms_h : {2048, 2560}) {
+      const int ms_r = 8, ms_k = 8;
+      seed("moe_sum_slots_shared", ms_r, ms_h);
+      Vec slots = randv(size_t(ms_r) * ms_k * ms_h), ew = randv(size_t(ms_r) * ms_k, 0.25);
+      Vec sx = randv(size_t(ms_r) * ms_h), srot = randv(ms_h, 0.25), sexp = randv(size_t(ms_r) * ms_h);
+      Vec sref(size_t(ms_r) * ms_h);
+      for (int r = 0; r < ms_r; ++r) {
+        double g = 0.0;
+        for (int i = 0; i < ms_h; ++i) g += sx[size_t(r) * ms_h + i] * srot[i];
+        const double sg = ops::sigmoid(g);
+        for (int i = 0; i < ms_h; ++i) {
+          double sum = 0.0;
+          for (int k = 0; k < ms_k; ++k) sum += ew[size_t(r) * ms_k + k] * slots[(size_t(r) * ms_k + k) * ms_h + i];
+          sref[size_t(r) * ms_h + i] = sum + sg * sexp[size_t(r) * ms_h + i];
+        }
+      }
+      auto* d_sl = up(slots);
+      auto* d_ew = up(ew);
+      auto* d_sx = up(sx);
+      auto* d_srot = up(srot);
+      auto* d_sexp = up(sexp);
+      auto* d_base = dev<float>(size_t(ms_r) * ms_h);
+      auto* d_unfused = up(sx);
+      auto* d_fused = up(sx);
+      auto* d_r1 = up(Vec(sx.begin(), sx.begin() + ms_h));
+      moe_sum_slots(d_sl, d_ew, ms_r, ms_k, ms_h, d_base, false, 0, true);
+      shared_expert_add(d_unfused, d_unfused, d_srot, d_sexp, ms_r, ms_h, 0, d_base, &TL);
+      moe_sum_slots_shared(d_sl, d_ew, ms_r, ms_k, ms_h, d_fused, d_fused, d_srot, d_sexp, TL);
+      moe_sum_slots_shared(d_sl, d_ew, 1, ms_k, ms_h, d_r1, d_r1, d_srot, d_sexp, TL);
+      const std::string mtag = "moe_sum_slots_shared(H=" + std::to_string(ms_h) + ")";
+      expect(mtag + " vs float64", down(d_fused, sref.size()), sref, 1e-5);
+      check_flag(same_f32_bits(d_fused, d_unfused, size_t(ms_r) * ms_h),
+                 mtag + " == moe_sum_slots + shared_expert_add bit-exact");
+      check_flag(same_f32_bits(d_r1, d_fused, size_t(ms_h)), mtag + " Gate 4 R=1 == R=8 bit-exact");
+      CK(cudaFree(d_sl));
+      CK(cudaFree(d_ew));
+      CK(cudaFree(d_sx));
+      CK(cudaFree(d_srot));
+      CK(cudaFree(d_sexp));
+      CK(cudaFree(d_base));
+      CK(cudaFree(d_unfused));
+      CK(cudaFree(d_fused));
+      CK(cudaFree(d_r1));
     }
   }
 }

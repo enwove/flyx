@@ -81,4 +81,12 @@ void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, c
                           const ExpertMat& down, const ExpertGroupTable& gt_gu, const ExpertGroupTable& gt_dn,
                           const uint8_t* resident, int planes, int guess_k, cudaStream_t st);
 
+// Fused routed slot weighted sum + scalar-gated shared expert addition (bit-identical to moe_sum_slots(fast=true,
+// accumulate=false) + shared_expert_add(base=out)): x[r] = sum_k weights[r, k] * slots[r, k] +
+// sigmoid(dot(input[r], router)) * expert[r], eliminating the intermediate routed buffer write/read and launch.
+bool moe_sum_slots_shared_takes(const float* slots, const float* x, const float* input, const float* router,
+                                const float* expert, int top_k, int hidden);
+void moe_sum_slots_shared(const float* slots, const float* weights, int rows, int top_k, int hidden, float* x,
+                          const float* input, const float* router, const float* expert, const Launch& L);
+
 }  // namespace flyx::cuda

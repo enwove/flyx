@@ -1095,6 +1095,54 @@ __global__ void __launch_bounds__(256)
   *dst = total;
 }
 
+// Fused routed slot weighted sum + scalar-gated shared expert add (bit-identical to k_moe_weighted_sum_vec4<false>
+// with accumulate=0 followed by k_shared_add_vec4<false> with base=routed_out).  Safe in-place when x == input:
+// every thread finishes reading input[r] before block512_sum's barrier and writes x[r] after.
+__global__ void __launch_bounds__(512)
+    k_moe_weighted_sum_shared_vec4(const float* down_buf, const float* ew, int top_k, int H4, float* x,
+                                   const float* input, const float* __restrict__ router, const float* expert) {
+  pdl_trigger();
+  const int tid = threadIdx.x;
+  const int r = int(blockIdx.x);
+  const float4* r4 = reinterpret_cast<const float4*>(router);
+  const float4 r0 = tid < H4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
+  pdl_wait();
+
+  __shared__ float s_w[kMoeRouteMaxTopK];
+  if (tid < top_k) s_w[tid] = ew[size_t(r) * top_k + tid];
+
+  const size_t row4 = size_t(r) * H4;
+  const float4* in4 = reinterpret_cast<const float4*>(input) + row4;
+  float dot = 0.f;
+  for (int i4 = tid; i4 < H4; i4 += 512) {
+    const float4 iv = in4[i4];
+    const float4 rv = i4 == tid ? r0 : r4[i4];
+    dot = __fmaf_rn(iv.x, rv.x, dot);
+    dot = __fmaf_rn(iv.y, rv.y, dot);
+    dot = __fmaf_rn(iv.z, rv.z, dot);
+    dot = __fmaf_rn(iv.w, rv.w, dot);
+  }
+  // block512_sum synchronizes the CTA, making s_w visible to all threads before the weighted sum.
+  const float gate = 1.f / (1.f + expf(-block512_sum(dot)));
+  const float4* db4 = reinterpret_cast<const float4*>(down_buf) + size_t(r) * top_k * H4;
+  const float4* exp4 = reinterpret_cast<const float4*>(expert) + row4;
+  float4* dst4 = reinterpret_cast<float4*>(x) + row4;
+  for (int i4 = tid; i4 < H4; i4 += 512) {
+    float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (int k = 0; k < top_k; ++k) {
+      const float wk = s_w[k];
+      const float4 v = db4[size_t(k) * H4 + i4];
+      total.x = __fmaf_rn(wk, v.x, total.x);
+      total.y = __fmaf_rn(wk, v.y, total.y);
+      total.z = __fmaf_rn(wk, v.z, total.z);
+      total.w = __fmaf_rn(wk, v.w, total.w);
+    }
+    const float4 ev = exp4[i4];
+    dst4[i4] = make_float4(__fmaf_rn(gate, ev.x, total.x), __fmaf_rn(gate, ev.y, total.y),
+                           __fmaf_rn(gate, ev.z, total.z), __fmaf_rn(gate, ev.w, total.w));
+  }
+}
+
 // Whether the GGML block (packed) path launches its 8-bit staging and its weighted sum as programmatic dependents
 // (launch_dependent).  It pays under an NVFP4 expert file's q8 rounds (measured as q8x in f78df819, A5's K1).  Elsewhere the early
 // launches sit resident, waiting, beside the large dp4a gate|up kernels and take their SM slots: UD-Q2_K_XL's plain
@@ -3109,6 +3157,32 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
                                                                  out + size_t(at) * hidden, hidden, int(accumulate),
                                                                  bias ? eidx + first : nullptr, bias);
     }
+    at += count;
+  }
+}
+
+bool moe_sum_slots_shared_takes(const float* slots, const float* x, const float* input, const float* router,
+                                const float* expert, int top_k, int hidden) {
+  if (!slots || !x || !input || !router || !expert) return false;
+  if (hidden <= 0 || (hidden & 3) != 0 || top_k <= 0 || top_k > kMoeRouteMaxTopK) return false;
+  const uintptr_t bits = reinterpret_cast<uintptr_t>(slots) | reinterpret_cast<uintptr_t>(x) |
+                         reinterpret_cast<uintptr_t>(input) | reinterpret_cast<uintptr_t>(router) |
+                         reinterpret_cast<uintptr_t>(expert);
+  return (bits & 15u) == 0;
+}
+
+void moe_sum_slots_shared(const float* slots, const float* weights, int rows, int top_k, int hidden, float* x,
+                          const float* input, const float* router, const float* expert, const Launch& L) {
+  if (rows <= 0) return;
+  if (!moe_sum_slots_shared_takes(slots, x, input, router, expert, top_k, hidden))
+    throw std::invalid_argument("moe_sum_slots_shared: unaligned pointers or unsupported dimensions");
+  const int H4 = hidden >> 2;
+  for (int at = 0; at < rows;) {
+    const int count = std::min(rows - at, kMaxGridY);
+    const size_t first = size_t(at) * top_k;
+    const size_t off = size_t(at) * hidden;
+    launch_dependent(k_moe_weighted_sum_shared_vec4, dim3(count), dim3(512), L, slots + first * hidden,
+                     weights + first, top_k, H4, x + off, input + off, router, expert + off);
     at += count;
   }
 }
