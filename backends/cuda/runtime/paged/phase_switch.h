@@ -5,6 +5,7 @@
 // H2D/host setup.
 #pragma once
 
+#include "backends/cuda/runtime/paged/host_tier_spill.h"
 #include "backends/cuda/runtime/paged/plan_translate.h"
 
 #include <cstddef>
@@ -39,6 +40,12 @@ class PhaseSwitch {
   size_t host_pool_live_cap() const noexcept;
   bool reclaim_pinned_for_prefill(size_t need_bytes, bool post_commit, const std::vector<int>& extra_keep_tids = {},
                                   bool record_oom = true);
+  // The retry reclaims of host_tier_spill.h: a prefill phase's reclaim keeping one object (false outside prefill: a
+  // refusal there stands), and one keeping a batch's objects for its bytes.
+  bool reclaim_pinned_in_prefill(size_t need_bytes, int keep_tid);
+  bool reclaim_pinned_for_batch(const std::vector<std::pair<int, size_t>>& batch);
+  // Pinned backing that spills to pageable memory, counted in the load's statistics and recorded (note_pinned_oom).
+  PinnedSpill load_spill() const { return {rt_.table_, &rt_.load_vmm_stats_, &rt_.load_vmm_stats_, &rt_}; }
   void budget_transfers();
   void reserve_and_evict();
   void commit_bindings();

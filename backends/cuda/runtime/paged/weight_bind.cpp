@@ -9,6 +9,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/runtime/paged/host_tier_spill.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
 #include "backends/cuda/runtime/working_set.h"
 
@@ -20,6 +21,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace flyx::cuda::paged {
@@ -236,9 +238,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
           rt.wait_evict_for_object(obj.tid, nullptr, /*host_cpu_read=*/true);
           tbl.retier_host_backing(obj.tid, HostTier::pinned);
         };
-        try {
-          promote_req();
-        } catch (const OutOfHostMemory&) {
+        retry_after_reclaim(promote_req, [&] {
           rt.reclaim_emergency_pinned_memory(need_gran + (size_t(128) << 20),
                                              /*release_stage_ring=*/rt.plan_phase() != 0u);
           // Refresh cached host_ptr / gpu_accessible for any expert_group demoted above so later
@@ -250,8 +250,8 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
               ge.gpu_accessible = erec.is_host_gpu_accessible();
             }
           }
-          promote_req();
-        }
+          return true;
+        });
         st.last_retier_bytes += copy_bytes;
         ++st.last_retier_moves;
       }
@@ -310,26 +310,22 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
           rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
           tbl.retier_host_backing(ge.tid, HostTier::pinned);
         };
+        // A refusal: one reclaim of transient pinned memory a layer, and a retry where the cap then has room; the
+        // group stays pageable otherwise (as do the layer's later ones).
+        bool promoted = false;
         try {
-          try_promote_one();
-        } catch (const OutOfHostMemory&) {
-          (void)cudaGetLastError();
-          rt.note_pinned_oom();
-          if (!reclaimed_once) {
-            reclaimed_once = true;
+          promoted = pinned_after_reclaim(try_promote_one, [&] {
+            (void)cudaGetLastError();
+            rt.note_pinned_oom();
+            if (std::exchange(reclaimed_once, true)) return false;
             rt.reclaim_transient_pinned_memory();
-            if (!fits_observed_cap(compute_need_gran())) break;
-            try {
-              try_promote_one();
-            } catch (const OutOfHostMemory&) {
-              (void)cudaGetLastError();
-              rt.note_pinned_oom();
-              break;
-            }
-          } else {
-            break;
-          }
+            return fits_observed_cap(compute_need_gran());
+          });
+          if (!promoted) rt.note_pinned_oom();  // the retry refused too
+        } catch (const OutOfHostMemory&) {
+          // refused, with this layer's reclaim spent or no room under the cap after it
         }
+        if (!promoted) break;
         const auto& rec = tbl.get(ge.tid);
         ge.host_ptr = rec.host_ptr();
         ge.gpu_accessible = rec.is_host_gpu_accessible();
