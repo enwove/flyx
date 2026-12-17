@@ -1047,7 +1047,7 @@ void gdn_conv(const float* mixed, int ld_mixed, const float* conv_w, float* win,
 namespace {
 bool gdn_round_supported(const KernelOptions& opt, const GdnDims& d, int rows, const float* S, size_t s_stride) {
   const bool aligned = reinterpret_cast<uintptr_t>(S) % 16 == 0 && s_stride % 4 == 0;
-  const int max_rows = std::min(kGdnRoundRows, gdn_tuning(opt.tuning).round_max_rows);
+  const int max_rows = std::min(kGdnRoundRows, gdn_round_max_rows(opt.tuning, d.nv));
   return opt.gdn_round && sm90_or_newer() && aligned && rows >= 1 && rows <= max_rows && d.nk > 0 && d.nv % d.nk == 0 &&
          (d.dk == 16 || d.dk == 32 || d.dk == 64 || d.dk == 128) && d.dv <= 8 * kGdnJB && d.ck >= 1 && d.ck <= 8;
 }

@@ -44,9 +44,11 @@ void test_non_target_gpu_isolation() {
   check(s_5090 >= 0, "rtx5090 SKU present in generated tables");
   check(s_h100 >= 0, "h100sxm SKU present in generated tables");
 
-  // RTX 5070 Ti gets its measured [gdn] thresholds.
+  // RTX 5070 Ti gets its measured [gdn] thresholds and nv=32 [[gdn_round]] override.
   const auto t5070 = gdn_tuning(s_5070ti);
   check(t5070.round_max_rows == 3, "RTX 5070 Ti GDN round_max_rows == 3");
+  check(gdn_round_max_rows(s_5070ti, 48) == 3, "RTX 5070 Ti GDN nv=48 keeps round_max_rows == 3");
+  check(gdn_round_max_rows(s_5070ti, 32) == 8, "RTX 5070 Ti GDN nv=32 gets round_max_rows == 8");
   check(gdn_prep_row_step(s_5070ti, 27) == 1 && gdn_prep_row_step(s_5070ti, 28) == 2,
         "RTX 5070 Ti gdn_prep groups 2 rows from 28");
   check(gdn_gated_norm_row_step(s_5070ti, 11) == 1 && gdn_gated_norm_row_step(s_5070ti, 12) == 2,

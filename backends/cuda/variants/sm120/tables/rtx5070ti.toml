@@ -204,15 +204,21 @@ rows = [737, 1048576]
 hb = 2
 splits = 2
 
-# Measured RTX 5070 Ti GDN decode/prefill switch thresholds (Qwen3.8-27B):
-# split gdn_conv + gdn_prep + gdn_recur overtakes fused gdn_round past 3 rows,
-# gdn_prep 2-row grouping overtakes 1-row at 28 rows, and gdn_gated_norm at 12 rows.
+# Measured RTX 5070 Ti GDN decode/prefill switch thresholds (Qwen3.8-27B, nv=48):
+# split gdn_conv + gdn_prep + gdn_recur overtakes fused gdn_round past 3 rows (r4 13.32 vs 13.51 us, r8 17.28 vs
+# 22.91 us), gdn_prep 2-row grouping overtakes 1-row at 28 rows, and gdn_gated_norm at 12 rows.
 [gdn]
 round_max_rows = 3
 prep_group_from = 28
 prep_group_step = 2
 gated_norm_group_from = 12
 gated_norm_group_step = 2
+
+# At nv=32 (Qwen4-35B-A3B / Qwen3.5-4B: 128 CTAs across 70 SMs), fused k_gdn_round beats the 4 split kernels through
+# 8 rows (`cuda_bench gdn`: r4 8.21 vs 10.25 us [-20%], r8 11.94 vs 12.80 us [-7%]).
+[[gdn_round]]
+nv = 32
+round_max_rows = 8
 
 # cuda_bench tune flash_gqa
 [[flash_gqa]]

@@ -31,6 +31,16 @@ inline constexpr GdnTuning gdn_tuning(int sku) {
   return kGdnTuningDefault;
 }
 
+inline constexpr int gdn_round_max_rows(int sku, int nv) {
+  if (sku >= 0) {
+    for (int i = 0; i < tables::kGdnRoundRuleCount; ++i) {
+      const auto& rule = tables::kGdnRoundRules[i];
+      if (rule.sku == sku && rule.nv == nv) return rule.round_max_rows;
+    }
+  }
+  return gdn_tuning(sku).round_max_rows;
+}
+
 inline constexpr int gdn_prep_row_step(int sku, int rows) {
   const auto cfg = gdn_tuning(sku);
   return rows >= cfg.prep_group_from ? cfg.prep_group_step : 1;
