@@ -27,7 +27,9 @@ namespace {
 // next head's writes.
 // CANVAS: a DV canvas pass's rows (CanvasKeys): row r at P->start + 1 + pos_add + r, its K/V at slot
 // canvas_s0 + pos_add + r.
-template <bool Compact, bool CANVAS, bool MROPE = false, bool BIAS = false>
+// M-RoPE (mrope.active()) and the q/k/v bias (bias set) are read at run time: a launch's few uniform branches, one
+// kernel's code for every model's prep (the same values as a kernel compiled for them).
+template <bool Compact, bool CANVAS>
 __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const float* q_norm,
                             const float* k_norm, float norm_offset, float eps, double theta, int rot_dim, int nh,
                             int nkv, int hd, const DevParams* P, int pos_sel, int skip_if_noop, float* q_out, KvRef kv,
@@ -44,7 +46,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
   float* cs = sh + hd;
   if (d < half) {  // the pair's factor from rope_table, or its pow (a pair never registered)
     int rpos = pos;
-    if constexpr (MROPE) {
+    if (mrope.active()) {
       int pt, ph, pw;
       if (!CANVAS && mrope.pos_3d) {
         pt = mrope.pos_3d[3 * r + 0];
@@ -74,7 +76,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
     const float* src = qkv + size_t(r) * ld + (is_q ? q_off : k_off) + head * hd;
     const float* norm_w = is_q ? q_norm : k_norm;  // null: no norm (block-uniform, like is_q)
     float nv = src[d];
-    if constexpr (BIAS) nv += bias[(is_q ? q_off : k_off) + head * hd + d];  // the row's q or k bias
+    if (bias) nv += bias[(is_q ? q_off : k_off) + head * hd + d];  // the row's q or k bias
     if (norm_w) {
       const float v = nv, nw = norm_w[d];  // the weight loads with v, not after the sum
       const float inv = rsqrtf(block_sum(v * v) / hd + eps);
@@ -98,7 +100,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
       const int cell = kv.slot_of(slot);  // a ring's slot
       const size_t at = (size_t(cell) * nkv + head) * hd + d;
       float vv = qkv[size_t(r) * ld + v_off + head * hd + d];
-      if constexpr (BIAS) vv += bias[v_off + head * hd + d];
+      if (bias) vv += bias[v_off + head * hd + d];
       if (v_eps > 0.f) vv *= rsqrtf(block_sum(vv * vv) / hd + v_eps);  // v normed without a weight (Gemma 4)
       if (kv.fp8()) {  // e4m3 with the row's scale amax / 448
         float amax[2] = {fabsf(out), fabsf(vv)};
@@ -788,16 +790,9 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
       std::fprintf(stderr, "flyx-cuda: attn_prep of a canvas pass with a tree or a low-bit copy\n");
       std::abort();
     }
-    if (use_mrope)
-      k_attn_prep<false, true, true><<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset,
-                                                               eps, theta, rot_dim, nh, nkv, hd, P, pos_sel, skip_if_noop,
-                                                               q_out, kv, pos_add, hpb, nullptr, rtab, 0, canvas.s0,
-                                                               mrope);
-    else
-      k_attn_prep<false, true, false><<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset,
-                                                                eps, theta, rot_dim, nh, nkv, hd, P, pos_sel, skip_if_noop,
-                                                                q_out, kv, pos_add, hpb, nullptr, rtab, 0, canvas.s0,
-                                                                mrope);
+    k_attn_prep<false, true><<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps,
+                                                       theta, rot_dim, nh, nkv, hd, P, pos_sel, skip_if_noop, q_out, kv,
+                                                       pos_add, hpb, nullptr, rtab, 0, canvas.s0, mrope);
     return false;
   }
   // A pass's heads of 64 with no norm (of q, k or v), rotated whole into a binary16 cache from a registered table
@@ -809,21 +804,14 @@ bool attn_prep(const float* qkv, int ld, int q_off, int k_off, int v_off, const 
                                                                 mrope.yarn.mscale(), bias, rope_cs);
     return rope_cs != nullptr;
   }
-  auto run = [&](auto compact_tag, auto mrope_tag) {
-    auto go = [&](auto bias_tag) {
-      k_attn_prep<decltype(compact_tag)::value, false, decltype(mrope_tag)::value, decltype(bias_tag)::value>
-          <<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim,
-                                     nh, nkv, hd, P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab,
-                                     strata_base, -1, mrope, bias, v_eps);
-    };
-    if (bias) go(std::true_type{});
-    else go(std::false_type{});
+  auto run = [&](auto compact_tag) {
+    k_attn_prep<decltype(compact_tag)::value, false>
+        <<<grid, hd, shared, st>>>(qkv, ld, q_off, k_off, v_off, q_norm, k_norm, norm_offset, eps, theta, rot_dim, nh,
+                                   nkv, hd, P, pos_sel, skip_if_noop, q_out, kv, pos_add, hpb, tree, rtab, strata_base,
+                                   -1, mrope, bias, v_eps);
   };
-  const bool compact = hd == 256 && kv.bits == 3 && kv.words == 24;
-  if (compact && use_mrope) run(std::true_type{}, std::true_type{});
-  else if (compact) run(std::true_type{}, std::false_type{});
-  else if (use_mrope) run(std::false_type{}, std::true_type{});
-  else run(std::false_type{}, std::false_type{});
+  if (hd == 256 && kv.bits == 3 && kv.words == 24) run(std::true_type{});
+  else run(std::false_type{});
   return false;
 }
 
