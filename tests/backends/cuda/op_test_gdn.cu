@@ -3856,6 +3856,78 @@ void test_hc() {
       CK(cudaMemcpy(hc1.data(), d_c1, hc1.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
       check_flag(hi0 == hi1 && same_f32_bits(d_w0, d_w1, size_t(rc_r) * rc_k) && hc0 == hc1,
                  "moe_route_counted(E=256, K=8, R=8) == moe_route + moe_place_ids bit-exact");
+      // Also verify single-warp R=1 and fused single-CTA task grouping across R=1, 2, 8, 16, softmax & sigmoid + bias.
+      for (const int test_r : {1, 2, 8, 16}) {
+        for (const int sig : {0, 1}) {
+          seed("moe_route_group", test_r * 10 + sig, rc_e);
+          Vec lg = randv(size_t(test_r) * rc_e, 1.0);
+          // Inject ties and a NaN to verify exact tie-breaking and NaN-to-bottom ordering vs moe_route.
+          if (test_r >= 2) {
+            lg[3] = lg[7];
+            lg[size_t(rc_e) + 11] = std::numeric_limits<double>::quiet_NaN();
+          }
+          const Vec bvec = sig ? randv(rc_e, 0.25) : Vec{};
+          auto* dl = up(lg);
+          auto* db = sig ? up(bvec) : nullptr;
+          const int M = test_r * rc_k;
+          auto* di0 = dev<int>(M);
+          auto* di1 = dev<int>(M);
+          auto* dw0 = dev<float>(M);
+          auto* dw1 = dev<float>(M);
+          auto* dc0 = dev<uint32_t>(rc_e);
+          auto* dc1 = dev<uint32_t>(rc_e);
+          CK(cudaMemcpy(dc0, h_init.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+          CK(cudaMemcpy(dc1, h_init.data(), size_t(rc_e) * sizeof(uint32_t), cudaMemcpyHostToDevice));
+          MoeScratch gsc{};
+          gsc.pairs = dev<int>(M);
+          gsc.tasks = dev<MoeTask>(M);
+          gsc.n_tasks = dev<int>(1);
+          CK(cudaMemset(gsc.n_tasks, 0, sizeof(int)));
+          moe_route(dl, db, test_r, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di0, dw0, TL);
+          moe_place_ids(di0, M, rc_e, nullptr, dc0, nullptr, 0);
+          const bool grouped = moe_route_counted(dl, db, test_r, rc_e, rc_k, sig != 0, true, 1e-6f, 1.f, di1, dw1, dc1,
+                                                 TL, test_r >= 2 ? &gsc : nullptr, test_r >= 2 ? 4 : 0);
+          std::vector<int> i0(M), i1(M);
+          std::vector<uint32_t> c0(rc_e), c1(rc_e);
+          CK(cudaMemcpy(i0.data(), di0, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(i1.data(), di1, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(c0.data(), dc0, size_t(rc_e) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+          CK(cudaMemcpy(c1.data(), dc1, size_t(rc_e) * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+          bool ok = (i0 == i1) && same_f32_bits(dw0, dw1, size_t(M)) && (c0 == c1) && (grouped == (test_r >= 2));
+          if (grouped) {
+            int nt = 0;
+            CK(cudaMemcpy(&nt, gsc.n_tasks, sizeof(int), cudaMemcpyDeviceToHost));
+            std::vector<MoeTask> tasks(size_t(std::max(nt, 0)));
+            std::vector<int> pairs(M);
+            if (nt > 0) CK(cudaMemcpy(tasks.data(), gsc.tasks, size_t(nt) * sizeof(MoeTask), cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(pairs.data(), gsc.pairs, size_t(M) * sizeof(int), cudaMemcpyDeviceToHost));
+            std::vector<int> seen(M, 0), exp_cnt(rc_e, 0);
+            for (int id : i1)
+              if (id >= 0 && id < rc_e) ++exp_cnt[id];
+            int total_nb = 0, prev_e = -1;
+            for (const MoeTask& tk : tasks) {
+              ok &= tk.expert >= prev_e && tk.expert < rc_e && tk.nb > 0 && tk.nb <= 4 && tk.p0 >= 0 &&
+                    tk.p0 + tk.nb <= M;
+              prev_e = tk.expert;
+              total_nb += tk.nb;
+              for (int j = 0; j < tk.nb; ++j) {
+                const int pid = pairs[tk.p0 + j];
+                ok &= pid >= 0 && pid < M && i1[pid] == tk.expert && ++seen[pid] == 1;
+              }
+            }
+            int want_nt = 0;
+            for (int c : exp_cnt) want_nt += (c + 3) / 4;
+            ok &= (nt == want_nt) && (total_nb == M);
+          }
+          char msg[128];
+          std::snprintf(msg, sizeof(msg), "moe_route_counted(R=%d, E=%d, K=%d, sig=%d, grp=%d) bit-exact", test_r, rc_e,
+                        rc_k, sig, int(grouped));
+          check_flag(ok, msg);
+          for (void* p : std::initializer_list<void*>{dl, db, di0, di1, dw0, dw1, dc0, dc1, gsc.pairs, gsc.tasks,
+                                                      gsc.n_tasks})
+            if (p) CK(cudaFree(p));
+        }
+      }
       for (void* p : std::initializer_list<void*>{d_lg, d_i0, d_i1, d_w0, d_w1, d_c0, d_c1}) CK(cudaFree(p));
     }
   }

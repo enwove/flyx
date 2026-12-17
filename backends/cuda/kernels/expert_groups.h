@@ -35,7 +35,7 @@ bool moe_grouped_dp4a_takes(const ExpertMat& W_meta, int rows, int top_k, int K,
 int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                              const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact, bool fuse_act,
                              float* out, int ld_out, const MoeScratch* sc, const Launch& L, bool q8_ready = false,
-                             bf16* act_bf16 = nullptr, BankRange bank = {});
+                             bf16* act_bf16 = nullptr, BankRange bank = {}, int grouped_in = 0);
 
 void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                            const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out, int ld_out,
@@ -126,12 +126,16 @@ bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, i
 int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
                            int I, int K, const MoeAct& mact, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
                            bool q8_ready = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
-                           const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr);
+                           const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr,
+                           int grouped_in = 0);
 
 // Fused top-k routing + saturating expert histogram increment for E <= 512 without slot remapping, logit bias,
 // or expert_scale: bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts).
-void moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
+// When group_sc && group_bm > 0 on small decode shapes (2 <= rows <= 16, E <= 256, top_k <= 16), also fuses
+// k_moe_group_tasks into the same single-CTA launch and returns true so the downstream MoE GEMM skips grouping.
+bool moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                        bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out,
-                       uint32_t* route_counts, const Launch& L);
+                       uint32_t* route_counts, const Launch& L, const MoeScratch* group_sc = nullptr,
+                       int group_bm = 0);
 
 }  // namespace flyx::cuda

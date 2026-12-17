@@ -3266,6 +3266,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // and weights); else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route
   const bool route_pass = !f.expert_scale && moe_route_pass_takes(router_x, H, f.router.round, R, E, H, K, L);
   bool histogram_done = false;
+  int route_pregrouped = 0;
   if (route_pass && fused) {
     moe_route_pass(router_x, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                    f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
@@ -3277,8 +3278,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram && !f.router_logit_b && !f.expert_scale &&
         E <= 512;
     if (route_counted) {
-      moe_route_counted(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
-                        rv.b.moe_idx, rv.b.moe_w, f.route_histogram + (ps.round ? E : 0), L);
+      const bool can_group =
+          ps.round && R >= 2 && E <= 256 && K <= 16 && msc && msc->tasks && !f.paged_any_cpu_compute && !f.lora &&
+          !(R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
+      if (moe_route_counted(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps,
+                            f.route_scale, rv.b.moe_idx, rv.b.moe_w, f.route_histogram + (ps.round ? E : 0), L,
+                            can_group ? msc : nullptr, can_group ? 4 : 0))
+        route_pregrouped = 4;
       histogram_done = true;
     } else {
       moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
@@ -3599,7 +3605,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
               moe_dp4a_q8out_takes(f.gate_up, R, K, I, H, msc, L)) {
             const MoeQ8Out q8_out = moe_q8_out_in(rv.b.moe_act, R * K, I, moe_q8_mins(f.down));
             grouped = moe_bank_gate_up_q8out(moe_in, H, f.gate_up, rv.b.moe_idx, R, K, I, H, f.act, q8_out, msc, L,
-                                             q8_in, BankRange{}, nullptr, &gt_gu, nullptr);
+                                             q8_in, BankRange{}, nullptr, &gt_gu, nullptr, route_pregrouped);
             dn_q8_sc = *msc;
             dn_q8_sc.q8_a = q8_out.q8_a;
             dn_q8_sc.q8_d = q8_out.q8_d;
@@ -3611,7 +3617,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           } else {
             grouped = moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act, fused,
                                                fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, q8_in,
-                                               nullptr, BankRange{});
+                                               nullptr, BankRange{}, route_pregrouped);
             if (!fused)
               moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
                            moe_situ_exact(L, R, f.gate_up));
@@ -3764,7 +3770,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             if (dn_dp4a && rv.b.moe_act && moe_dp4a_q8out_takes(f.gate_up, rc, K, I, H, msc, L, &f.up)) {
               const MoeQ8Out q8_out = moe_q8_out_in(rv.b.moe_act, rc * K, I, moe_q8_mins(f.down));
               grouped_blocks = moe_bank_gate_up_q8out(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, q8_out, msc, L,
-                                                      q8_in, BankRange{}, &f.up, &gt_gu, &gt_up);
+                                                      q8_in, BankRange{}, &f.up, &gt_gu, &gt_up,
+                                                      whole_slice ? route_pregrouped : 0);
               dn_q8_sc = *msc;
               dn_q8_sc.q8_a = q8_out.q8_a;
               dn_q8_sc.q8_d = q8_out.q8_d;
