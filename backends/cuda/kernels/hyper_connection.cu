@@ -750,6 +750,26 @@ __device__ __forceinline__ float row512_sum(float v, float (&sh)[2][16], int& pa
   parity ^= 1;
   return warp_sum(t);
 }
+// row512_sum's two-barrier maximum: warp shuffle maximum, per-warp partials in sh[buf], warp 0 reduces the 16 warps
+// and broadcasts through sh[buf][0].  All threads of the 512-thread CTA get the result.
+__device__ __forceinline__ float row512_max(float v, float (&sh)[2][16], int& parity) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int buf = parity;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  if (lane == 0) sh[buf][warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    float t = lane < 16 ? sh[buf][lane] : 0.f;
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, o));
+    if (lane == 0) sh[buf][0] = t;
+  }
+  __syncthreads();
+  const float m = sh[buf][0];
+  parity ^= 1;
+  return m;
+}
 
 struct HcRowArgs {
   const float* x_scat;  // [rows][hidden], or null (MOE: computed in the CTA)
@@ -1063,6 +1083,90 @@ __global__ void __launch_bounds__(512, 2) k_hc_row16v(const HcRowArgs a) {
           put<true>(a.o, base + 4 * i4 + 2, base + 4 * i4 + 2, yv.z);
           put<true>(a.o, base + 4 * i4 + 3, base + 4 * i4 + 3, yv.w);
         }
+      }
+    }
+  }
+}
+
+// k_hc_row16v on a prefill pass's rows writing the per-row INT8 input the per-row TMA GEMMs read: one float scale a
+// row (q8_scale_of of the largest |y| across its streams * hidden values) and an int8 code a value (q8_of_rcp from
+// __frcp_rn(dg), q8_of where ok clears), stored in q8_out [rows][streams * hidden] and row_scale [rows] (no q8_scale).
+// A thread owns one float4 of each stream (hidden <= 2048, 512 threads), the stream's values yv from k_hc_row16v's
+// arithmetic; up to 4 streams (streams <= 4).  The stream loops unroll over four slots so yv stays in registers; a
+// skipped slot is uniform across the CTA (the barrier in row512_sum is reached by every thread or by none).
+__global__ void __launch_bounds__(512, 2)
+    k_hc_row16v_row_i8(const float* x_scat, const float* inject, bf16* wide16, const float* w, float offset, float eps,
+                        float* inv_rms_out, float* wide_copy, int streams, int hidden, int8_t* q8_out,
+                        float* row_scale) {
+  pdl_trigger();
+  const int r = int(blockIdx.x), tid = int(threadIdx.x);
+  const int H = hidden, C = streams, H4 = H >> 2;
+  __shared__ float sh[2][16];
+  int parity = 0;
+  const bool in = tid < H4;
+  pdl_wait();
+
+  float4 xv = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (x_scat != nullptr && in) xv = reinterpret_cast<const float4*>(x_scat + size_t(r) * H)[tid];
+  const size_t row_base = size_t(r) * size_t(C) * size_t(H);
+  uint2 nxt = make_uint2(0u, 0u);
+  if (in) nxt = reinterpret_cast<const uint2*>(wide16 + row_base)[tid];
+  float4 yv[4];
+  float rmax = 0.f;
+#pragma unroll
+  for (int c = 0; c < 4; ++c) {
+    if (c < C) {
+      const size_t base = row_base + size_t(c) * size_t(H);
+      uint2* w4 = reinterpret_cast<uint2*>(wide16 + base);
+      float4 v = bf16x4_to_float4(nxt);
+      if (c + 1 < C && in) nxt = reinterpret_cast<const uint2*>(wide16 + base + size_t(H))[tid];
+      if (x_scat != nullptr && in) {
+        const float inj_scale = 2.f / (1.f + expf(-inject[size_t(r) * C + c] / C));
+        const uint2 packed = float4_to_bf16x4(hc_scatter4(v, inj_scale, xv));
+        w4[tid] = packed;
+        v = bf16x4_to_float4(packed);
+        if (wide_copy) reinterpret_cast<float4*>(wide_copy + base)[tid] = v;
+      }
+      float ss = 0.f;
+      if (in) {
+        ss = __fmaf_rn(v.x, v.x, ss);
+        ss = __fmaf_rn(v.y, v.y, ss);
+        ss = __fmaf_rn(v.z, v.z, ss);
+        ss = __fmaf_rn(v.w, v.w, ss);
+      }
+      const float inv = rsqrtf(row512_sum(ss, sh, parity) / H + eps);
+      if (inv_rms_out && tid == 0) inv_rms_out[size_t(r) * C + c] = inv;
+      const float4* wr4 = reinterpret_cast<const float4*>(w + size_t(c) * H);
+      float4 y = make_float4(0.f, 0.f, 0.f, 0.f);
+      if (in) {
+        const float4 wv = __ldg(wr4 + tid);
+        y = make_float4(__fmul_rn(v.x * inv, offset + wv.x), __fmul_rn(v.y * inv, offset + wv.y),
+                        __fmul_rn(v.z * inv, offset + wv.z), __fmul_rn(v.w * inv, offset + wv.w));
+        rmax = fmaxf(rmax, fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w))));
+      }
+      yv[c] = y;
+    }
+  }
+  const float row_max = row512_max(rmax, sh, parity);
+  const float dg = q8_scale_of(row_max);
+  if (tid == 0) row_scale[r] = dg;
+  const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+  if (in) {
+    const size_t row_at = size_t(r) * size_t(C * H);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+      if (c < C) {
+        const float4 y = yv[c];
+        bool ok = rcp_d > 0.f;
+        int q0 = q8_of_rcp(y.x, rcp_d, ok), q1 = q8_of_rcp(y.y, rcp_d, ok);
+        int q2 = q8_of_rcp(y.z, rcp_d, ok), q3 = q8_of_rcp(y.w, rcp_d, ok);
+        if (!ok) {
+          q0 = q8_of(y.x, dg), q1 = q8_of(y.y, dg);
+          q2 = q8_of(y.z, dg), q3 = q8_of(y.w, dg);
+        }
+        const uint32_t q = uint32_t(uint8_t(int8_t(q0))) | (uint32_t(uint8_t(int8_t(q1))) << 8) |
+                           (uint32_t(uint8_t(int8_t(q2))) << 16) | (uint32_t(uint8_t(int8_t(q3))) << 24);
+        *reinterpret_cast<uint32_t*>(q8_out + row_at + size_t(c) * H + 4 * tid) = q;
       }
     }
   }
@@ -1448,6 +1552,29 @@ void hc_scatter_rmsnorm_bf16(const float* x_scat, const float* inject, bf16* wid
     o.y = hc_norm;
   }
   launch_hc_row_norm(x_scat, inject, wide16, wide_copy, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
+}
+
+bool hc_scatter_rmsnorm_bf16_row_i8_takes(const float* x_scat, const bf16* wide16, const float* w, int rows,
+                                          int streams, int hidden, const Launch& L, const float* wide_copy) {
+  auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & (m - 1)) != 0; };
+  if (!hc_row_kernel_takes(rows, streams, hidden, L) || streams > 4 || hidden > 2048) return false;
+  if (!wide16 || !w || !L.scratch || !L.scratch->q8 || !L.scratch->row_scale ||
+      size_t(rows) * size_t(streams) * size_t(hidden) > L.scratch->abuf_cap)
+    return false;
+  if (mis(wide16, 8) || mis(w, 16) || mis(L.scratch->q8, 16)) return false;
+  if (x_scat && mis(x_scat, 16)) return false;
+  if (wide_copy && mis(wide_copy, 16)) return false;
+  return true;
+}
+
+void hc_scatter_rmsnorm_bf16_row_i8(const float* x_scat, const float* inject, bf16* wide16, const float* w,
+                                    float offset, float eps, int rows, int streams, int hidden, const Launch& L,
+                                    float* inv_rms_out, float* wide_copy) {
+  if (!hc_scatter_rmsnorm_bf16_row_i8_takes(x_scat, wide16, w, rows, streams, hidden, L, wide_copy) ||
+      (x_scat != nullptr && inject == nullptr))
+    throw std::logic_error("hc_scatter_rmsnorm_bf16_row_i8: shapes, pointers or streams it does not take");
+  launch_dependent(k_hc_row16v_row_i8, dim3(rows), dim3(512), L, x_scat, inject, wide16, w, offset, eps, inv_rms_out,
+                   wide_copy, streams, hidden, L.scratch->q8, L.scratch->row_scale);
 }
 
 namespace {

@@ -76,5 +76,12 @@ bool gdn_gated_norm_o16_takes(const GdnDims& d);
 // O values, the bits gdn_gated_norm_split writes from float32 O holding them (the same sums in the same order).
 void gdn_gated_norm_split_o16(const bf16* o16, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
                               const Launch& L, bool q8 = false);
+// Whether gdn_gated_norm_split_o16_row_i8 takes these dims and scratch: fused prefill (> FLYX_MAX_ROWS, not a
+// round), dv in {32, 64, 96, 128}, 1 <= nv <= 64, and L.scratch q8 + row_scale sized for rows * nv * dv.
+bool gdn_gated_norm_o16_row_i8_takes(const GdnDims& d, int rows, const Launch& L);
+// k_gdn_gated_norm_o16 fused with per-row INT8 output into L.scratch->q8 [rows][nv * dv] and
+// L.scratch->row_scale [rows] (1 CTA/row, 512 threads = 16 warps, zero q8_scale writes).
+void gdn_gated_norm_split_o16_row_i8(const bf16* o16, const bf16* z, int ld_z, const float* w, float eps, int rows,
+                                     GdnDims d, const Launch& L);
 
 }  // namespace flyx::cuda

@@ -47,6 +47,18 @@ void hc_scatter_rmsnorm_bf16(const float* x_scat, const float* inject, bf16* wid
                              float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
                              bool stage = false, bool q8 = false, float* inv_rms_out = nullptr,
                              float* wide_copy = nullptr);
+// Whether hc_scatter_rmsnorm_bf16_row_i8 takes these arguments: fused prefill (> FLYX_MAX_ROWS, not a round),
+// 1 <= streams <= 4, hidden multiple of 32 up to 2048, 16-byte/8-byte aligned pointers, and L.scratch q8 + row_scale
+// sized for rows * streams * hidden.
+bool hc_scatter_rmsnorm_bf16_row_i8_takes(const float* x_scat, const bf16* wide16, const float* w, int rows,
+                                          int streams, int hidden, const Launch& L, const float* wide_copy = nullptr);
+// Fused scatter (if x_scat non-null) + per-stream RMSNorm on bf16 streams writing per-row INT8 directly into
+// L.scratch->q8 [rows][streams * hidden] and L.scratch->row_scale [rows] (one scale across all streams * hidden
+// elements of the row, using q8_scale_of(max|y|) and q8_of_rcp / q8_of; zero q8_scale writes).
+// Writes inv_rms_out [rows][streams] if non-null, and wide_copy if non-null.
+void hc_scatter_rmsnorm_bf16_row_i8(const float* x_scat, const float* inject, bf16* wide16, const float* w,
+                                    float offset, float eps, int rows, int streams, int hidden, const Launch& L,
+                                    float* inv_rms_out = nullptr, float* wide_copy = nullptr);
 // Widen bf16 streams [n] to float32 [n] (used once at mtp_context entry when a pass ran with hc_wide16).
 void hc_widen_bf16(const bf16* src, float* dst, size_t n, cudaStream_t st);
 

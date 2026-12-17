@@ -941,6 +941,87 @@ __global__ void __launch_bounds__(128)
   }
 }
 
+// k_gdn_gated_norm_o16 for a prefill pass's rows with the per-row INT8 input the per-row TMA GEMMs read: one CTA a
+// row (16 warps, 512 threads), a warp a head h = warp + 16 hp of up to MAX_HPW (2 for nv <= 32, 4 to 64), the head's
+// U = dv / 32 values a lane as k_gdn_gated_norm_o16 computes them, then one scale a row (q8_scale_of of the largest
+// |val| across nv * dv, row_scale[r]) and the int8 codes q8_of_rcp (q8_of where ok clears) in q8_out [rows][nv * dv]
+// (no q8_scale).  The weights w[j] are static: loaded once with __ldg before pdl_wait; o and z come from the kernel
+// before it.
+template <int U, int MAX_HPW>
+__global__ void __launch_bounds__(512, 2)
+    k_gdn_gated_norm_o16_row_i8(const bf16* o, const bf16* z, int ld_z, const float* w, float eps, int nv, int dv,
+                                bool sigmoid_output, int8_t* q8_out, float* row_scale) {
+  pdl_trigger();
+  const int r = int(blockIdx.x), warp = int(threadIdx.x >> 5), lane = int(threadIdx.x & 31);
+  float wj[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) wj[u] = __ldg(w + lane + 32 * u);
+  pdl_wait();
+
+  float val[MAX_HPW][U];
+  float rmax = 0.f;
+#pragma unroll
+  for (int hp = 0; hp < MAX_HPW; ++hp) {
+    const int h = warp + 16 * hp;
+    if (h < nv) {
+      const size_t at = size_t(r) * nv * dv + size_t(h) * dv + lane;
+      const size_t zat = size_t(r) * ld_z + size_t(h) * dv + lane;
+      float v[U], zv[U];
+      float part[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        v[u] = __bfloat162float(o[at + 32 * u]);
+        zv[u] = __bfloat162float(z[zat + 32 * u]);
+      }
+#pragma unroll
+      for (int u = 0; u < U; ++u) part[u] = warp_sum(__fmul_rn(v[u], v[u]));
+      const float inv = rsqrtf(block4_sum(part) / dv + eps);
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        float e, rcp_e;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(-zv[u] * 1.4426950408889634f));
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rcp_e) : "f"(1.f + e));
+        const float sz = sigmoid_output ? rcp_e : zv[u] * rcp_e;
+        const float yv = v[u] * inv * wj[u] * sz;
+        val[hp][u] = yv;
+        rmax = fmaxf(rmax, fabsf(yv));
+      }
+    }
+  }
+#pragma unroll
+  for (int s = 16; s; s >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, s));
+  __shared__ float sh[16];
+  if (lane == 0) sh[warp] = rmax;
+  __syncthreads();
+  if (warp == 0) {
+    float m = lane < 16 ? sh[lane] : 0.f;
+#pragma unroll
+    for (int s = 8; s; s >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, s));
+    if (lane == 0) {
+      const float dg = q8_scale_of(m);
+      sh[0] = dg;
+      row_scale[r] = dg;
+    }
+  }
+  __syncthreads();
+  const float dg = sh[0];
+  const float rcp_d = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+  const size_t row_at = size_t(r) * (nv * dv);
+#pragma unroll
+  for (int hp = 0; hp < MAX_HPW; ++hp) {
+    const int h = warp + 16 * hp;
+    if (h < nv) {
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        bool ok = rcp_d > 0.f;
+        int qi = q8_of_rcp(val[hp][u], rcp_d, ok);
+        if (!ok) qi = q8_of(val[hp][u], dg);
+        q8_out[row_at + size_t(h) * dv + 32 * u + lane] = int8_t(qi);
+      }
+    }
+  }
+}
+
 // A round of up to RT rows (kGdnRoundFew or kGdnRoundRows) of one layer: k_gdn_conv, k_gdn_prep,
 // k_gdn_recur_lanes and k_gdn_gated_norm in one kernel, every value from the
 // same operations in the same order as there (the same bits; cuda_op_test
@@ -1461,6 +1542,37 @@ void gdn_gated_norm_split_o16(const bf16* o16, const bf16* z, int ld_z, const fl
     default:
       k_gdn_gated_norm_o16<4><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
       break;
+  }
+}
+
+bool gdn_gated_norm_o16_row_i8_takes(const GdnDims& d, int rows, const Launch& L) {
+  return rows > FLYX_MAX_ROWS && !L.round_rows && gdn_gated_norm_o16_takes(d) && d.nv <= 64 && L.scratch &&
+         L.scratch->q8 && L.scratch->row_scale &&
+         size_t(rows) * size_t(d.nv) * size_t(d.dv) <= L.scratch->abuf_cap &&
+         (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0;
+}
+
+void gdn_gated_norm_split_o16_row_i8(const bf16* o16, const bf16* z, int ld_z, const float* w, float eps, int rows,
+                                     GdnDims d, const Launch& L) {
+  if (!gdn_gated_norm_o16_row_i8_takes(d, rows, L))
+    throw std::logic_error("gdn_gated_norm_split_o16_row_i8: dims or scratch it does not take");
+  int8_t* q8_out = L.scratch->q8;
+  float* row_scale = L.scratch->row_scale;
+  const bool sig = d.sigmoid_output != 0;
+  auto launch = [&](auto u_tag) {
+    constexpr int U = decltype(u_tag)::value;
+    if (d.nv <= 32)
+      launch_dependent(k_gdn_gated_norm_o16_row_i8<U, 2>, dim3(rows), dim3(512), L, o16, z, ld_z, w, eps, d.nv, d.dv,
+                       sig, q8_out, row_scale);
+    else
+      launch_dependent(k_gdn_gated_norm_o16_row_i8<U, 4>, dim3(rows), dim3(512), L, o16, z, ld_z, w, eps, d.nv, d.dv,
+                       sig, q8_out, row_scale);
+  };
+  switch (d.dv / 32) {
+    case 1: launch(std::integral_constant<int, 1>{}); break;
+    case 2: launch(std::integral_constant<int, 2>{}); break;
+    case 3: launch(std::integral_constant<int, 3>{}); break;
+    default: launch(std::integral_constant<int, 4>{}); break;
   }
 }
 
