@@ -208,9 +208,9 @@ __device__ __forceinline__ uint32_t pack_q8_four(int p0, int p1, int p2, int p3)
 
 template <bool FLOATS>
 __global__ void __launch_bounds__(256) k_stage_q8(const void* x, int ldx, int K, int8_t* q, float* d, int group, int fp4) {
-  pdl_trigger();
   const int r = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31, units = K / 32;
   pdl_wait();
+  pdl_trigger();
   if (group <= 32 && fp4 == 0) {
     // 4 groups of 32 per warp (8 lanes/group, 4 values/lane): vectorized loads and 128-byte coalesced int8 stores.
     const int sub = lane & 7, g_in_warp = lane >> 3;
@@ -256,11 +256,11 @@ constexpr int kStageGroups = 4;
 template <bool FLOATS>
 __global__ void __launch_bounds__(32) k_stage_q8_round_fast(const void* x, int ldx, int K, int8_t* q, float* d,
                                                             float* sums) {
-  pdl_trigger();
   const int r = blockIdx.y, lane = threadIdx.x, sub = lane & 7, units = K / 32;
   const int grp = blockIdx.x * kStageGroups + (lane >> 3);
   const bool aligned4 = (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(x) & (FLOATS ? 15u : 7u)) == 0;
   pdl_wait();
+  pdl_trigger();
   const float4 v = grp < units ? load_four<FLOATS>(x, size_t(r) * ldx + 32 * grp + 4 * sub, aligned4)
                                : make_float4(0.f, 0.f, 0.f, 0.f);
   float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -285,10 +285,10 @@ __global__ void __launch_bounds__(32) k_stage_q8_round_fast(const void* x, int l
 template <bool FLOATS>
 __global__ void __launch_bounds__(32 * kStageGroups) k_stage_q8_round(const void* x, int ldx, int K, int8_t* q, float* d,
                                                                       float* sums, int group, int fp4) {
-  pdl_trigger();
   const int r = blockIdx.y, lane = threadIdx.x & 31, units = K / 32;
   const int grp = blockIdx.x * kStageGroups + int(threadIdx.x >> 5);
   pdl_wait();
+  pdl_trigger();
   const float gs = fp4 == 1 ? nvfp4_row_scale<FLOATS>(x, size_t(r) * ldx, K) : 1.f;
   if (grp < units) {
     float a = one_value<FLOATS>(x, size_t(r) * ldx + 32 * grp + lane);

@@ -91,8 +91,8 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_sign_cols(const bf16* xh, i
   constexpr int SPAN = 128, CPW = CH / WARPS, VPL = 32, STEPS = 8, BW = 16;
   static_assert(CH % WARPS == 0, "warps must divide the chunks");
   static_assert(256 % (16 * NT) == 0, "block columns must stay within one 256-row sign tile");
-  pdl_trigger();
   pdl_wait();
+  pdl_trigger();
   __shared__ float red[CH][NT][32][4];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int n_base = blockIdx.x * 16 * NT, spans = K / SPAN;
@@ -170,8 +170,8 @@ __global__ void __launch_bounds__(32 * WARPS)
   constexpr int SPAN = 128, CPW = CH / WARPS, VPL = 32, STEPS = 8, BW = 16;
   static_assert(CH % WARPS == 0, "warps must divide the chunks");
   static_assert(256 % (16 * NT) == 0, "block columns must stay within one 256-row sign tile");
-  pdl_trigger();
   pdl_wait();
+  pdl_trigger();
   __shared__ float red[CH][2][NT][32][4];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int n_base = blockIdx.x * 16 * NT, spans = K / SPAN;
@@ -267,7 +267,6 @@ template <int R, int T, int TILE_G2, bool ACCUM_BIAS = false>
 __global__ void __launch_bounds__(kSign1Rows)
 k_sign_rough_lut(const float* x, int ldx, const uint32_t* __restrict__ bits, const bf16* __restrict__ scales,
                  const float* __restrict__ bias, int N, int K, float* y, int ldy) {
-  pdl_trigger();
   constexpr int kTileQ = TILE_G2 * 32;
   __shared__ float tab[R][kTileQ][16];
 
@@ -290,6 +289,7 @@ k_sign_rough_lut(const float* x, int ldx, const uint32_t* __restrict__ bits, con
   }
 
   pdl_wait();
+  pdl_trigger();
   const int total_g2 = K / 128;
   for (int g2_base = 0; g2_base < total_g2; g2_base += TILE_G2) {
     const int ng2 = min(TILE_G2, total_g2 - g2_base);
@@ -458,12 +458,12 @@ __device__ __forceinline__ void draft_select_radix(uint32_t* keys, int* pool_i, 
 }
 
 __global__ void __launch_bounds__(kPickThreads) k_draft_select(float* rough, int ld_rough, int V, int want, int cap) {
-  pdl_trigger();
   __shared__ uint32_t keys[kPool];
   __shared__ int pool_i[kPool];
   const int r = blockIdx.x, tid = threadIdx.x;
   float* row = rough + size_t(r) * ld_rough;
   pdl_wait();
+  pdl_trigger();
   uint32_t lk[kPerThread];
   int li[kPerThread];
   const int valid = draft_select_scan_thread(row, ld_rough, V, tid, lk, li);
@@ -478,13 +478,13 @@ __global__ void __launch_bounds__(kPickThreads) k_draft_select(float* rough, int
 __global__ void __launch_bounds__(kSelPartBlockThreads)
 k_draft_select_part(const float* rough, int ld_rough, int V, uint32_t* __restrict__ part_keys,
                     int* __restrict__ part_idx) {
-  pdl_trigger();
   const int r = blockIdx.y;
   const int gtid = blockIdx.x * kSelPartBlockThreads + threadIdx.x;
   const float* row = rough + size_t(r) * ld_rough;
   uint32_t* pk = part_keys + size_t(r) * kPool;
   int* pi = part_idx + size_t(r) * kPool;
   pdl_wait();
+  pdl_trigger();
   uint32_t lk[kPerThread];
   int li[kPerThread];
   (void)draft_select_scan_thread(row, ld_rough, V, gtid, lk, li);
@@ -497,13 +497,13 @@ k_draft_select_part(const float* rough, int ld_rough, int V, uint32_t* __restric
 
 __global__ void __launch_bounds__(kPickThreads)
 k_draft_select_finish(float* rough, int ld_rough, const uint32_t* part_keys, const int* part_idx, int want, int cap) {
-  pdl_trigger();
   __shared__ uint32_t keys[kPool];
   __shared__ int pool_i[kPool];
   const int r = blockIdx.x, tid = threadIdx.x;
   const uint32_t* pk = part_keys + size_t(r) * kPool;
   const int* pi = part_idx + size_t(r) * kPool;
   pdl_wait();
+  pdl_trigger();
   int valid = 0;
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
@@ -538,11 +538,11 @@ void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L,
 // fixed tree across the warp.
 __global__ void __launch_bounds__(256) k_draft_score(float* rough, int ld_rough, const bf16* __restrict__ W, int K,
                                                      const float* x, int ldx, int cap) {
-  pdl_trigger();
   const int r = blockIdx.x, lane = threadIdx.x & 31, c = blockIdx.y * 8 + (threadIdx.x >> 5);
   float* row = rough + size_t(r) * ld_rough;
   const int* cand_i = reinterpret_cast<const int*>(row);
   pdl_wait();
+  pdl_trigger();
   if (c >= reinterpret_cast<const int*>(row)[2 * cap]) return;
   const uint4* wr = reinterpret_cast<const uint4*>(W + size_t(cand_i[c]) * K);
   const float* xr = x + size_t(r) * ldx;
@@ -577,11 +577,11 @@ __global__ void __launch_bounds__(256) k_draft_score(float* rough, int ld_rough,
 __global__ void __launch_bounds__(256)
 k_draft_score_gen(float* rough, int ld_rough, const bf16* __restrict__ W, const float* __restrict__ bias, int K,
                   const float* x, int ldx, bool accumulate, float softcap, int cap) {
-  pdl_trigger();
   const int r = blockIdx.x, lane = threadIdx.x & 31, c = blockIdx.y * 8 + (threadIdx.x >> 5);
   float* row = rough + size_t(r) * ld_rough;
   const int* cand_i = reinterpret_cast<const int*>(row);
   pdl_wait();
+  pdl_trigger();
   if (c >= cand_i[2 * cap]) return;
   const int vid = cand_i[c];
   const float* xr = x + size_t(r) * ldx;
@@ -622,11 +622,11 @@ k_draft_score_gen(float* rough, int ld_rough, const bf16* __restrict__ W, const 
 __global__ void __launch_bounds__(kCandCap)
 k_draft_combine_cands(const float* add, int ld_add, const float* __restrict__ bias, float softcap, float* rough,
                       int ld_rough) {
-  pdl_trigger();
   const int r = blockIdx.x, c = threadIdx.x;
   float* row = rough + size_t(r) * ld_rough;
   const int* cand_i = reinterpret_cast<const int*>(row);
   pdl_wait();
+  pdl_trigger();
   if (c >= cand_i[2 * kCandCap]) return;
   const int vid = cand_i[c];
   float z = row[kCandCap + c] + (add ? add[size_t(r) * ld_add + c] : 0.f) + (bias ? bias[vid] : 0.f);
@@ -644,12 +644,12 @@ k_draft_combine_cands(const float* add, int ld_add, const float* __restrict__ bi
 __global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restrict__ idx_out,
                              float* __restrict__ val_out, float* __restrict__ prob_out,
                              float* __restrict__ margin_out, const DevParams* P, int pos_add, const DevGen* G, int cap) {
-  pdl_trigger();
   const int r = blockIdx.x, lane = threadIdx.x;
   float* row = rough + size_t(r) * ld_rough;
   int* cand_i = reinterpret_cast<int*>(row);
   const float* cand_v = row + cap;
   pdl_wait();
+  pdl_trigger();
   const int count = cand_i[2 * cap];
   if (G && P && G->temperature > 0.f && k_out == 1 && cap == kCandCap) {  // MTP's sampled draft: the narrow layout
     __shared__ float s_z[kCandCap];
@@ -873,7 +873,6 @@ __global__ void __launch_bounds__(kPickThreads) k_draft_sort_topk(float* rough, 
                                                                   int* __restrict__ idx_out, float* __restrict__ val_out,
                                                                   float* __restrict__ prob_out,
                                                                   float* __restrict__ margin_out, int cap) {
-  pdl_trigger();
   __shared__ float sv[kSortMax];
   __shared__ int si[kSortMax];
   const int r = blockIdx.x, tid = threadIdx.x;
@@ -881,6 +880,7 @@ __global__ void __launch_bounds__(kPickThreads) k_draft_sort_topk(float* rough, 
   const int* cand_i = reinterpret_cast<const int*>(row);
   const float* cand_v = row + cap;
   pdl_wait();
+  pdl_trigger();
   const int count = min(cand_i[2 * cap], kSortMax);
   int n = 1;
   while (n < count) n <<= 1;

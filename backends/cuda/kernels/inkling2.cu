@@ -1009,7 +1009,6 @@ template <int NR, int WARPS, typename Weight>
 __global__ void __launch_bounds__(WARPS * 32)
     k_linear_f32_smem(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
                       int accumulate) {
-  pdl_trigger();
   constexpr int kThreads = WARPS * 32;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int n = int(blockIdx.x) * WARPS + warp;
@@ -1020,6 +1019,7 @@ __global__ void __launch_bounds__(WARPS * 32)
   RawW8<Weight> w_cur{};
   if (w && lane < K8) w_cur = RawW8<Weight>::load(w, lane);
   pdl_wait();
+  pdl_trigger();
 
   __shared__ float4 sx0[2][NR][32];
   __shared__ float4 sx1[2][NR][32];

@@ -224,6 +224,7 @@ __device__ __forceinline__ void skinny_body(Parts x, int ldk, int N, int K, floa
   const bool ra = g < rows, rb = R16 && g + 8 < rows;
   const size_t oa = size_t(g) * ldk + 8 * t, ob = size_t(g + 8) * ldk + 8 * t;
   pdl_wait();  // the activations come from the kernel before
+  pdl_trigger();
 #pragma unroll 1
   for (int c = 0; c < CPW; ++c) {
     const int chunk = warp * CPW + c;
@@ -280,7 +281,6 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny(Parts x, int ldk, co
     __trap();
   } else {
 #endif
-  pdl_trigger();
   const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
   const bf16* wp[NT];
   bool wv[NT];
@@ -331,7 +331,6 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(Parts x, const float
     __trap();
   } else {
 #endif
-  pdl_trigger();
   static_assert(PARTS == 1 || (PARTS == 3 && CH == kSkinnyChunks), "the three parts keep k_gemm_skinny's chunks");
   __shared__ float red[CH][NT][32][4];
   int gi = 0;  // the block's weight (uniform)
@@ -354,6 +353,7 @@ __global__ void __launch_bounds__(32 * CH) k_gemm_skinny_mt(Parts x, const float
   const bf16* xh = PARTS == 1 ? x.hi + o.x_col + r0 * ldk : nullptr;
   const float* x32 = PARTS == 3 ? xf + o.x_col + r0 * ldk : nullptr;
   pdl_wait();  // the activations come from the kernel before
+  pdl_trigger();
   float acc[MT][NT][4];
 #pragma unroll
   for (int m = 0; m < MT; ++m)
@@ -464,7 +464,6 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
     __trap();
   } else {
 #endif
-  pdl_trigger();
   static_assert(CH % WARPS == 0, "warps must divide the chunks");
   // per lane: VPL values, STEPS k16 steps, WORDS fp4 words (8 values), BW bf16x2 words
   constexpr int CPW = CH / WARPS, VPL = SPAN / 4, STEPS = VPL / 4, WORDS = VPL / 8, BW = VPL / 2;
@@ -486,6 +485,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4(const bf16* xh, 
     sp[i] = S + row * (K >> 4) + (VPL / 16) * t;
   }
   pdl_wait();  // the activations come from the kernel before
+  pdl_trigger();
 #pragma unroll 1
   for (int c = 0; c < CPW; ++c) {
     const int chunk = warp * CPW + c;
@@ -571,7 +571,6 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_mt(const bf16* x
     __trap();
   } else {
 #endif
-  pdl_trigger();
   static_assert(CH == WARPS, "one chunk a warp");
   constexpr int VPL = SPAN / 4, WORDS = VPL / 8;
   __shared__ float red[CH][NT][32][4];
@@ -590,6 +589,7 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp4_mt(const bf16* x
     sp[i] = S + row * (K >> 4) + (VPL / 16) * t;
   }
   pdl_wait();  // the activations come from the kernel before
+  pdl_trigger();
   const int chunk = warp;
   const int s0 = chunk * spans / CH, s1 = (chunk + 1) * spans / CH;
   float acc[MT][NT][4];
@@ -682,7 +682,6 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_skinny_fp8(Parts x, int ldk
                                                                 const float* __restrict__ RS, int N, int K,
                                                                 float* __restrict__ y, int ldy, int rows,
                                                                 int accumulate) {
-  pdl_trigger();
   const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
   const int n_base = blockIdx.x * 8 * NT;
   const uint8_t* wp[NT];
@@ -716,7 +715,6 @@ __global__ void __launch_bounds__(128) k_gemm_fp8_sliced(const bf16* xh, int ldk
                                                          const uint8_t* __restrict__ W, const float* __restrict__ RS,
                                                          int N, int K, float* __restrict__ y, int ldy, int rows,
                                                          int accumulate) {
-  pdl_trigger();
   constexpr int KW = 4, PS = 20;  // warps (K slices); floats a column of a warp's sums (16 rows, padded)
   __shared__ float part[KW][8 * NT][PS];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
@@ -730,6 +728,7 @@ __global__ void __launch_bounds__(128) k_gemm_fp8_sliced(const bf16* xh, int ldk
   for (int i = 0; i < AHEAD; ++i)
     if (i < groups) q0[i] = ldg_stream(w0 + size_t(i) * 256), q1[i] = ldg_stream(w1 + size_t(i) * 256);
   pdl_wait();  // the input rows come from the kernel before
+  pdl_trigger();
   bool live[NT];
   const bf16* xr[NT];
 #pragma unroll

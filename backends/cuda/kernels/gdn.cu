@@ -883,7 +883,6 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   __trap();  // clusters are sm_90's: below it gdn_round_supported() runs the layer's kernels one by one instead
 #else
-  pdl_trigger();
   __shared__ __align__(16) float sq[RT][DK], sk[RT][DK];
   __shared__ float sv[RT][kGdnJB], so[RT][kGdnJB], sbeta[RT], sg[RT], skq[RT];
   __shared__ float ssq[RT][4], ssk[RT][4], spart[RT];
@@ -920,6 +919,7 @@ __global__ void __launch_bounds__(128) k_gdn_round(const float* proj, int ld, co
   const float gate_w = lane < jn ? gw[j0 + lane] : 0.f;
   const float a_log = A_log[h], dt_b = dt_bias[h];
   pdl_wait();  // the projection rows come from the kernel before
+  pdl_trigger();
   // The gated norm's z for row `warp` (each warp's only row up to 4 rows), loaded now rather than after the
   // recurrence.
   const float gate_z = warp < rows && lane < jn ? proj[size_t(warp) * ld + C + h * d.dv + j0 + lane] : 0.f;

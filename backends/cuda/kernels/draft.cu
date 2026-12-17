@@ -30,12 +30,12 @@ __global__ void k_grouped_conv(const float* x, int ldx, const float* delta, int 
 
 __global__ void k_grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base,
                                      int H, int taps, int group, Out out) {
-  pdl_trigger();
   const int r = blockIdx.y;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= H) return;
   const int G = H / group;
   pdl_wait();
+  pdl_trigger();
   float acc = 0.f;
   for (int t = 0; t < taps && t <= r; ++t)
     acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) * x[size_t(r - t) * ldx + c];
@@ -55,13 +55,13 @@ __global__ void __launch_bounds__(512, 2)
 k_grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
                            int taps, int group, float* y, int ldy, const float* norm_w, float norm_offset,
                            float norm_eps, int norm_from, int norm_rows, Out o, int ld_norm) {
-  pdl_trigger();
   const int r = blockIdx.x;
   const int tid = threadIdx.x;
   const int G = H / group;
   float* yr = y + size_t(r) * ldy;
   const bool do_norm = r >= norm_from && r < norm_from + norm_rows;
   pdl_wait();
+  pdl_trigger();
   float xv[kNormCache], wv[kNormCache];
   float ss = 0.f;
 #pragma unroll

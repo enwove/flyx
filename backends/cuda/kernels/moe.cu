@@ -833,7 +833,6 @@ template <bool Filter>
 __global__ void __launch_bounds__(kGroupThreads)
     k_moe_group_tasks(const int* eidx, int M, int E, int bm, int first, int* __restrict__ pairs,
                       MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
-  pdl_trigger();
   extern __shared__ int s_group[];  // [E] pairs an expert has, then [E] where its next pair goes
   int* cnt = s_group;
   int* cur = s_group + E;
@@ -841,6 +840,7 @@ __global__ void __launch_bounds__(kGroupThreads)
   for (int e = tid; e < E; e += kGroupThreads) cnt[e] = 0;
   __syncthreads();
   pdl_wait();
+  pdl_trigger();
   for (int i = tid; i < M; i += kGroupThreads) {
     int e = eidx[i] - (Filter ? first : 0);
     if (!Filter || unsigned(e) < unsigned(E)) atomicAdd(&cnt[e], 1);
@@ -863,7 +863,6 @@ __global__ void __launch_bounds__(Threads)
                           int gating_sigmoid, int norm_weights, float norm_eps, float route_scale,
                           int* __restrict__ idx_out, float* __restrict__ w_out, uint32_t* __restrict__ route_counts,
                           int bm, int* __restrict__ pairs, MoeTask* __restrict__ tasks, int* __restrict__ n_tasks) {
-  pdl_trigger();
   __shared__ int cnt[256];
   __shared__ int cur[256];
   __shared__ int s_eidx[256];
@@ -871,6 +870,7 @@ __global__ void __launch_bounds__(Threads)
   for (int e = tid; e < E; e += Threads) cnt[e] = 0;
   __syncthreads();
   pdl_wait();
+  pdl_trigger();
   if (warp < rows) {
     route_warp256<true>(logits, bias, warp, E, top_k, gating_sigmoid, norm_weights, norm_eps, route_scale, idx_out,
                         w_out, route_counts, cnt, s_eidx);
@@ -1193,8 +1193,8 @@ template <bool H16 = false, bool BIAS = false>
 __global__ void k_moe_weighted_sum(const float* down_buf, const float* ew, int top_k, int H, float* out, int ld_out,
                                    int accumulate, const int* eidx, const float* bias) {
   static_assert(!(H16 && BIAS));
-  pdl_trigger();
   pdl_wait();
+  pdl_trigger();
   const int n = blockIdx.x * blockDim.x + threadIdx.x;
   const int r = blockIdx.y;
   if (n >= H) return;
@@ -1244,8 +1244,8 @@ template <bool H16 = false>
 __global__ void __launch_bounds__(256)
     k_moe_weighted_sum_vec4(const float* down_buf, const float* ew, int top_k, int H4, float* out, int ld_out4,
                             int accumulate) {
-  pdl_trigger();
   pdl_wait();
+  pdl_trigger();
   __shared__ float s_w[kMoeRouteMaxTopK];
   const int r = blockIdx.y;
   if (threadIdx.x < top_k) s_w[threadIdx.x] = ew[size_t(r) * top_k + threadIdx.x];
@@ -1271,12 +1271,12 @@ template <bool H16 = false>
 __global__ void __launch_bounds__(512)
     k_moe_weighted_sum_shared_vec4(const float* down_buf, const float* ew, int top_k, int H4, float* x,
                                    const float* input, const float* __restrict__ router, const float* expert) {
-  pdl_trigger();
   const int tid = threadIdx.x;
   const int r = int(blockIdx.x);
   const float4* r4 = reinterpret_cast<const float4*>(router);
   const float4 r0 = tid < H4 ? r4[tid] : make_float4(0.f, 0.f, 0.f, 0.f);
   pdl_wait();
+  pdl_trigger();
 
   __shared__ float s_w[kMoeRouteMaxTopK];
   if (tid < top_k) s_w[tid] = ew[size_t(r) * top_k + tid];
