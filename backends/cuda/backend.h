@@ -2192,6 +2192,19 @@ struct ResState {
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
+  // Deferred MoE routed weighted sum + scalar-gated shared expert add (decode rounds, hidden <= 2048): fused into the
+  // immediately following HC scatter (hc_moe_scatter) or HC scatter+rmsnorm (hc_moe_scatter_rmsnorm).
+  struct PendingMoeSumShared {
+    const float* down_buf = nullptr;
+    const float* ew = nullptr;
+    const float* moe_input = nullptr;
+    const float* shared_router = nullptr;
+    const float* shared_expert = nullptr;
+    int top_k = 0;
+    int hidden = 0;
+    explicit operator bool() const { return down_buf != nullptr; }
+  };
+  PendingMoeSumShared pending_moe_sum{};
   bool x_staged = false;        // L.scratch holds rv.b.x staged for the immediate next body block
   bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout

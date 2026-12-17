@@ -3747,6 +3747,124 @@ void test_hc() {
       CK(cudaFree(d_r1));
     }
 
+    // hc_moe_scatter & hc_moe_scatter_rmsnorm: Gate 1 float64, Gate 2 bit-exact vs moe_sum_slots_shared +
+    // hc_rows(FLYX_HC_SCATTER) / hc_scatter_rmsnorm (stage=false, stage=true q8, wide_copy, inv_rms_out), Gate 4 R=1 == R=8.
+    for (const int ms_h : {512, 2048}) {
+      const int ms_r = 8, ms_k = 8, ms_c = 4, ms_w = ms_c * ms_h;
+      seed("hc_moe_scatter", ms_r, ms_h);
+      Vec slots = randv(size_t(ms_r) * ms_k * ms_h), ew = randv(size_t(ms_r) * ms_k, 0.25);
+      Vec sx = randv(size_t(ms_r) * ms_h), srot = randv(ms_h, 0.25), sexp = randv(size_t(ms_r) * ms_h);
+      Vec wide0 = randv(size_t(ms_r) * ms_w), inj = randv(size_t(ms_r) * ms_c, 0.5), rmsw = randv(ms_w, 0.5);
+      auto* d_sl = up(slots);
+      auto* d_ew = up(ew);
+      auto* d_srot = up(srot);
+      auto* d_sexp = up(sexp);
+      auto* d_inj = up(inj);
+      auto* d_rmsw = up(rmsw);
+
+      // 1) hc_moe_scatter vs moe_sum_slots_shared + hc_rows(FLYX_HC_SCATTER), in-place x == moe_input + wide_copy.
+      auto* d_x_ref = up(sx);
+      auto* d_w_ref = up(wide0);
+      auto* d_wc_ref = dev<float>(size_t(ms_r) * ms_w);
+      moe_sum_slots_shared(d_sl, d_ew, ms_r, ms_k, ms_h, d_x_ref, d_x_ref, d_srot, d_sexp, TL);
+      hc_rows(FLYX_HC_SCATTER, d_x_ref, d_w_ref, nullptr, d_inj, nullptr, ms_r, ms_c, ms_h, 0, d_wc_ref);
+
+      auto* d_x_fus = up(sx);
+      auto* d_w_fus = up(wide0);
+      auto* d_wc_fus = dev<float>(size_t(ms_r) * ms_w);
+      hc_moe_scatter(d_sl, d_ew, ms_k, d_x_fus, d_srot, d_sexp, d_x_fus, d_inj, d_w_fus, d_wc_fus, ms_r, ms_c, ms_h,
+                     TL);
+      auto* d_x_r1 = up(Vec(sx.begin(), sx.begin() + ms_h));
+      auto* d_w_r1 = up(Vec(wide0.begin(), wide0.begin() + ms_w));
+      hc_moe_scatter(d_sl, d_ew, ms_k, d_x_r1, d_srot, d_sexp, d_x_r1, d_inj, d_w_r1, nullptr, 1, ms_c, ms_h, TL);
+
+      const std::string htag = "hc_moe_scatter(H=" + std::to_string(ms_h) + ")";
+      check_flag(same_f32_bits(d_x_fus, d_x_ref, size_t(ms_r) * ms_h), htag + " x bit-exact");
+      check_flag(same_f32_bits(d_w_fus, d_w_ref, size_t(ms_r) * ms_w), htag + " wide bit-exact");
+      check_flag(same_f32_bits(d_wc_fus, d_wc_ref, size_t(ms_r) * ms_w), htag + " wide_copy bit-exact");
+      check_flag(same_f32_bits(d_x_r1, d_x_fus, size_t(ms_h)), htag + " Gate 4 x R=1 == R=8 bit-exact");
+      check_flag(same_f32_bits(d_w_r1, d_w_fus, size_t(ms_w)), htag + " Gate 4 wide R=1 == R=8 bit-exact");
+
+      // 2) hc_moe_scatter_rmsnorm vs moe_sum_slots_shared + hc_scatter_rmsnorm (stage=true q8 + hc_norm + wide_copy).
+      auto* d_w_nref = up(wide0);
+      auto* d_wc_nref = dev<float>(size_t(ms_r) * ms_w);
+      auto* d_norm_ref = dev<float>(size_t(ms_r) * ms_w);
+      auto* d_inv_ref = dev<float>(size_t(ms_r) * ms_c);
+      const size_t sc_b = scratch_bytes(ms_r, ms_w, true);
+      auto* sc_ref_mem = dev<unsigned char>(sc_b);
+      auto* sc_fus_mem = dev<unsigned char>(sc_b);
+      Scratch sc_ref = scratch_in(sc_ref_mem, sc_b, ms_r, ms_w, true);
+      Scratch sc_fus = scratch_in(sc_fus_mem, sc_b, ms_r, ms_w, true);
+      Launch L_ref = TL, L_fus = TL;
+      L_ref.scratch = &sc_ref;
+      L_fus.scratch = &sc_fus;
+      hc_scatter_rmsnorm(d_x_ref, d_inj, d_w_nref, d_wc_nref, d_rmsw, 1.f, 1e-6f, d_norm_ref, ms_r, ms_c, ms_h, L_ref,
+                         true, true, d_inv_ref);
+
+      auto* d_in_orig = up(sx);
+      auto* d_w_nfus = up(wide0);
+      auto* d_wc_nfus = dev<float>(size_t(ms_r) * ms_w);
+      auto* d_norm_fus = dev<float>(size_t(ms_r) * ms_w);
+      auto* d_inv_fus = dev<float>(size_t(ms_r) * ms_c);
+      hc_moe_scatter_rmsnorm(d_sl, d_ew, ms_k, d_in_orig, d_srot, d_sexp, d_inj, d_w_nfus, d_wc_nfus, d_rmsw, 1.f,
+                             1e-6f, d_norm_fus, ms_r, ms_c, ms_h, L_fus, true, true, d_inv_fus);
+
+      // Gate 4: R=1 vs R=8 bit-exact.
+      auto* d_w_nr1 = up(Vec(wide0.begin(), wide0.begin() + ms_w));
+      auto* d_norm_r1 = dev<float>(size_t(ms_w));
+      const size_t sc1_b = scratch_bytes(1, ms_w, true);
+      auto* sc_r1_mem = dev<unsigned char>(sc1_b);
+      Scratch sc_r1 = scratch_in(sc_r1_mem, sc1_b, 1, ms_w, true);
+      Launch L_r1 = TL;
+      L_r1.scratch = &sc_r1;
+      hc_moe_scatter_rmsnorm(d_sl, d_ew, ms_k, d_in_orig, d_srot, d_sexp, d_inj, d_w_nr1, nullptr, d_rmsw, 1.f, 1e-6f,
+                             d_norm_r1, 1, ms_c, ms_h, L_r1, true, true, nullptr);
+
+      const std::string ntag = "hc_moe_scatter_rmsnorm(H=" + std::to_string(ms_h) + ")";
+      check_flag(same_f32_bits(d_w_nfus, d_w_nref, size_t(ms_r) * ms_w), ntag + " wide bit-exact");
+      check_flag(same_f32_bits(d_wc_nfus, d_wc_nref, size_t(ms_r) * ms_w), ntag + " wide_copy bit-exact");
+      check_flag(same_f32_bits(d_norm_fus, d_norm_ref, size_t(ms_r) * ms_w), ntag + " hc_norm bit-exact");
+      check_flag(same_f32_bits(d_inv_fus, d_inv_ref, size_t(ms_r) * ms_c), ntag + " inv_rms bit-exact");
+      check_flag(same_f32_bits(d_w_nr1, d_w_nfus, size_t(ms_w)), ntag + " Gate 4 wide R=1 == R=8 bit-exact");
+      check_flag(same_f32_bits(d_norm_r1, d_norm_fus, size_t(ms_w)), ntag + " Gate 4 hc_norm R=1 == R=8 bit-exact");
+      std::vector<int8_t> q8_ref(size_t(ms_r) * ms_w), q8_fus(size_t(ms_r) * ms_w);
+      std::vector<float> q8d_ref(size_t(ms_r) * (ms_w / 32)), q8d_fus(size_t(ms_r) * (ms_w / 32));
+      CK(cudaMemcpy(q8_ref.data(), sc_ref.q8, q8_ref.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(q8_fus.data(), sc_fus.q8, q8_fus.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(q8d_ref.data(), sc_ref.q8_scale, q8d_ref.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(q8d_fus.data(), sc_fus.q8_scale, q8d_fus.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      check_flag(q8_ref == q8_fus && q8d_ref == q8d_fus, ntag + " Q8 staged bit-exact");
+
+      CK(cudaFree(sc_ref_mem));
+      CK(cudaFree(sc_fus_mem));
+      CK(cudaFree(sc_r1_mem));
+      CK(cudaFree(d_sl));
+      CK(cudaFree(d_ew));
+      CK(cudaFree(d_srot));
+      CK(cudaFree(d_sexp));
+      CK(cudaFree(d_inj));
+      CK(cudaFree(d_rmsw));
+      CK(cudaFree(d_x_ref));
+      CK(cudaFree(d_w_ref));
+      CK(cudaFree(d_wc_ref));
+      CK(cudaFree(d_x_fus));
+      CK(cudaFree(d_w_fus));
+      CK(cudaFree(d_wc_fus));
+      CK(cudaFree(d_x_r1));
+      CK(cudaFree(d_w_r1));
+      CK(cudaFree(d_w_nref));
+      CK(cudaFree(d_wc_nref));
+      CK(cudaFree(d_norm_ref));
+      CK(cudaFree(d_inv_ref));
+      CK(cudaFree(d_in_orig));
+      CK(cudaFree(d_w_nfus));
+      CK(cudaFree(d_wc_nfus));
+      CK(cudaFree(d_norm_fus));
+      CK(cudaFree(d_inv_fus));
+      CK(cudaFree(d_w_nr1));
+      CK(cudaFree(d_norm_r1));
+    }
+
     // moe_sum_slots_shared with binary16 pairs (prefill down16 path): Gate 1 float64, Gate 2 bit-exact vs
     // moe_sum_slots(fast=true/false, pairs16) + shared_expert_add (in-place and out-of-place/SPREAD), Gate 4 R=1 == R=37,
     // and 8-byte alignment acceptance/rejection in moe_sum_slots_shared_takes.

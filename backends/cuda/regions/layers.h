@@ -127,6 +127,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
 void ple_layer(const Pass& ps, const PleBlock& b, bool fused = false);
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
+void flush_pending_moe_sum(const Pass& ps);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused = false, int start = 0,

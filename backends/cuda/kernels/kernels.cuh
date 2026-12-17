@@ -1680,6 +1680,20 @@ void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
                         float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
                         bool stage = false, bool q8 = false, float* inv_rms_out = nullptr);
+// Fused MoE routed slot weighted sum + scalar-gated shared expert add + HC scatter (safe in-place when x == moe_input):
+// updates both x and wide (and optional wide_copy), bit-identical to moe_sum_slots_shared + hc_rows(FLYX_HC_SCATTER).
+void hc_moe_scatter(const float* down_buf, const float* ew, int top_k, const float* moe_input,
+                    const float* shared_router, const float* shared_expert, float* x, const float* inject, float* wide,
+                    float* wide_copy, int rows, int streams, int hidden, const Launch& L);
+// Fused MoE routed slot weighted sum + scalar-gated shared expert add + HC scatter + per-stream RMSNorm (optional
+// Q8 staging, wide_copy, inv_rms_out) for decode rounds (hidden <= 2048, hidden % 4 == 0, top_k <= kMoeRouteMaxTopK):
+// eliminates the rv.b.x global write/4x-read round-trip and is bit-identical to moe_sum_slots_shared +
+// hc_scatter_rmsnorm.
+void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, const float* moe_input,
+                            const float* shared_router, const float* shared_expert, const float* inject, float* wide,
+                            float* wide_copy, const float* w, float offset, float eps, float* hc_norm, int rows,
+                            int streams, int hidden, const Launch& L, bool stage = false, bool q8 = false,
+                            float* inv_rms_out = nullptr);
 // Fused Q8_0 HC down-projection + scaled SiLU(v / streams) + optional inject projection (stacked Q8_0, separate
 // Q8_0, or BF16 reading float32 hc_norm) for 1..16 rows (W = streams * hidden multiple of 32).  Reads pre-staged
 // Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).

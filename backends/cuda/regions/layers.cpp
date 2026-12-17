@@ -2564,6 +2564,7 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
   const int R = ps.rows, H = b.dims.hidden, C = b.dims.streams, W = C * H, heads = b.heads(), D = b.dims.row_width,
             Z = heads * D;
+  if (ps.res && ps.res->pending_moe_sum) flush_pending_moe_sum(ps);
   const bool do_scat = fused && ps.res && ps.res->pending_hc_scatter && ps.res->pending_hc_streams == C &&
                        ps.res->pending_hc_hidden == H;
   float* wide_copy = nullptr;
@@ -2604,13 +2605,32 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
                snap, s->pass_snap - s->position, st);
 }
 
+void flush_pending_moe_sum(const Pass& ps) {
+  if (!ps.res || !ps.res->pending_moe_sum) return;
+  const auto pm = ps.res->pending_moe_sum;
+  ps.res->pending_moe_sum = {};
+  moe_sum_slots_shared(pm.down_buf, pm.ew, ps.rows, pm.top_k, pm.hidden, ps.v.b.x, pm.moe_input, pm.shared_router,
+                       pm.shared_expert, ps.v.L);
+}
+
 void flush_pending_hc_scatter(const Pass& ps) {
   if (!ps.res || !ps.res->pending_hc_scatter) return;
   const auto& v = ps.v;
-  hc_rows(FLYX_HC_SCATTER, v.b.x, v.b.hc_wide, nullptr, v.b.hc_inject, nullptr, ps.rows, ps.res->pending_hc_streams,
-          ps.res->pending_hc_hidden, v.L.st, ps.res->pending_hc_wide_copy);
+  const int C = ps.res->pending_hc_streams, H = ps.res->pending_hc_hidden;
+  float* wide_copy = ps.res->pending_hc_wide_copy;
   ps.res->pending_hc_scatter = false;
   ps.res->pending_hc_wide_copy = nullptr;
+  if (ps.res->pending_moe_sum && ps.res->pending_moe_sum.hidden == H &&
+      (reinterpret_cast<uintptr_t>(v.b.hc_wide) & 15u) == 0 &&
+      (!wide_copy || (reinterpret_cast<uintptr_t>(wide_copy) & 15u) == 0)) {
+    const auto pm = ps.res->pending_moe_sum;
+    ps.res->pending_moe_sum = {};
+    hc_moe_scatter(pm.down_buf, pm.ew, pm.top_k, pm.moe_input, pm.shared_router, pm.shared_expert, v.b.x,
+                   v.b.hc_inject, v.b.hc_wide, wide_copy, ps.rows, C, H, v.L);
+    return;
+  }
+  if (ps.res->pending_moe_sum) flush_pending_moe_sum(ps);
+  hc_rows(FLYX_HC_SCATTER, v.b.x, v.b.hc_wide, nullptr, v.b.hc_inject, nullptr, ps.rows, C, H, v.L.st, wide_copy);
 }
 
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
@@ -2621,20 +2641,41 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   const int R = ps.rows, H = hc.hidden, C = hc.streams, W = C * H;
   if (hc.phase == FLYX_HC_EXPAND) {
     if (ps.res && ps.res->pending_hc_scatter) flush_pending_hc_scatter(ps);
+    if (ps.res && ps.res->pending_moe_sum) flush_pending_moe_sum(ps);
     hc_rows(hc.phase, b.x, b.hc_wide, nullptr, b.hc_inject, nullptr, R, C, H, st);
     return;
   }
   if (hc.phase == FLYX_HC_SCATTER) {
     if (ps.res && ps.res->pending_hc_scatter) flush_pending_hc_scatter(ps);
+    const auto* nhc =
+        (fused && ps.res && ps.next_block && ps.next_fused) ? std::get_if<HcBlock>(ps.next_block) : nullptr;
+    const bool defer_hc =
+        nhc && (nhc->phase == FLYX_HC_MIX || nhc->phase == FLYX_HC_COLLAPSE) && nhc->streams == C && nhc->hidden == H;
+    if (ps.res && ps.res->pending_moe_sum) {
+      if (defer_hc && ps.res->pending_moe_sum.hidden == H) {
+        ps.res->pending_hc_scatter = true;
+        ps.res->pending_hc_streams = C;
+        ps.res->pending_hc_hidden = H;
+        ps.res->pending_hc_wide_copy = nullptr;
+        return;
+      }
+      const auto pm = ps.res->pending_moe_sum;
+      ps.res->pending_moe_sum = {};
+      if (fused && pm.hidden == H && (reinterpret_cast<uintptr_t>(b.hc_wide) & 15u) == 0) {
+        hc_moe_scatter(pm.down_buf, pm.ew, pm.top_k, pm.moe_input, pm.shared_router, pm.shared_expert, b.x, b.hc_inject,
+                       b.hc_wide, nullptr, R, C, H, L);
+        return;
+      }
+      moe_sum_slots_shared(pm.down_buf, pm.ew, R, pm.top_k, pm.hidden, b.x, pm.moe_input, pm.shared_router,
+                           pm.shared_expert, L);
+    }
     if (fused && ps.res && ps.next_block && ps.next_fused) {
-      bool defer = false;
-      if (const auto* nhc = std::get_if<HcBlock>(ps.next_block);
-          nhc && (nhc->phase == FLYX_HC_MIX || nhc->phase == FLYX_HC_COLLAPSE) && nhc->streams == C &&
-          nhc->hidden == H) {
-        defer = true;
-      } else if (const auto* nple = std::get_if<PleBlock>(ps.next_block);
-                 nple && nple->dims.streams == C && nple->dims.hidden == H) {
-        defer = true;
+      bool defer = defer_hc;
+      if (!defer) {
+        if (const auto* nple = std::get_if<PleBlock>(ps.next_block);
+            nple && nple->dims.streams == C && nple->dims.hidden == H) {
+          defer = true;
+        }
       }
       if (defer) {
         ps.res->pending_hc_scatter = true;
@@ -2650,12 +2691,20 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   const bool do_scat = fused && ps.res && ps.res->pending_hc_scatter && ps.res->pending_hc_streams == C &&
                        ps.res->pending_hc_hidden == H;
   float* wide_copy = nullptr;
+  ResState::PendingMoeSumShared pm{};
   if (do_scat) {
     wide_copy = ps.res->pending_hc_wide_copy;
     ps.res->pending_hc_scatter = false;
     ps.res->pending_hc_wide_copy = nullptr;
-  } else if (ps.res && ps.res->pending_hc_scatter) {
-    flush_pending_hc_scatter(ps);
+    if (ps.res->pending_moe_sum && ps.res->pending_moe_sum.hidden == H) {
+      pm = ps.res->pending_moe_sum;
+      ps.res->pending_moe_sum = {};
+    } else if (ps.res->pending_moe_sum) {
+      flush_pending_moe_sum(ps);
+    }
+  } else {
+    if (ps.res && ps.res->pending_hc_scatter) flush_pending_hc_scatter(ps);
+    if (ps.res && ps.res->pending_moe_sum) flush_pending_moe_sum(ps);
   }
   const bool stacked_di = hc.phase == FLYX_HC_MIX && lin_present(hc.down_inject);
   const Lin& down_w = stacked_di ? hc.down_inject : hc.down;
@@ -2686,9 +2735,15 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     const bool skip_norm = pass_stage && !(hc.phase == FLYX_HC_MIX && !stacked_di && !inject_staged);
     const bool stage_down =
         pass_up ? pass_stage : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
-    hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
-                       hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
-                       skip_norm ? b.hc_norm : nullptr);
+    if (pm)
+      hc_moe_scatter_rmsnorm(pm.down_buf, pm.ew, pm.top_k, pm.moe_input, pm.shared_router, pm.shared_expert,
+                             b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset, hc.norm.eps,
+                             skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
+                             skip_norm ? b.hc_norm : nullptr);
+    else
+      hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
+                         hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
+                         skip_norm ? b.hc_norm : nullptr);
     const bool down_q8 = stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 && L.scratch->q8 &&
                          L.scratch->q8_scale && L.scratch->q8_sums &&
                          (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
@@ -4063,11 +4118,21 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   if (f.shared_inter && !shared_pass) {
     if (shared_side_active) CK(cudaStreamWaitEvent(st, L.side->join, 0));
     else run_shared_body();
-    if (shared_sum_deferred)
-      moe_sum_slots_shared(msc->down_buf, rv.b.moe_w, R, K, H, rv.b.x, moe_in, f.shared_router, rv.b.post_raw, L);
-    else
+    if (shared_sum_deferred) {
+      const auto* next_hc = (fused && ps.round && R <= FLYX_MAX_ROWS && !msc->down16 && ps.res && ps.next_block &&
+                             ps.next_fused && H <= 2048 && (H & 3) == 0 &&
+                             (reinterpret_cast<uintptr_t>(rv.b.hc_wide) & 15u) == 0)
+                                ? std::get_if<HcBlock>(ps.next_block)
+                                : nullptr;
+      if (next_hc && next_hc->phase == FLYX_HC_SCATTER && next_hc->hidden == H) {
+        ps.res->pending_moe_sum = {msc->down_buf, rv.b.moe_w, moe_in, f.shared_router, rv.b.post_raw, K, H};
+      } else {
+        moe_sum_slots_shared(msc->down_buf, rv.b.moe_w, R, K, H, rv.b.x, moe_in, f.shared_router, rv.b.post_raw, L);
+      }
+    } else {
       shared_expert_add(rv.b.x, moe_in, f.shared_router, rv.b.post_raw, R, H, st, zero_copy_body ? down_out : nullptr,
                         &L);
+    }
   }
 }
 
