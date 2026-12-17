@@ -928,12 +928,34 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   }
 }
 
+template <typename Weight>
+struct RawW8;
+template <>
+struct RawW8<bf16> {
+  uint4 v;
+  static __device__ __forceinline__ RawW8 load(const bf16* w, int idx8) {
+    return {__ldg(reinterpret_cast<const uint4*>(w) + idx8)};
+  }
+  __device__ __forceinline__ void unpack(float (&out)[8]) const { unpack8(v, out); }
+};
+template <>
+struct RawW8<float> {
+  float4 a, b;
+  static __device__ __forceinline__ RawW8 load(const float* w, int idx8) {
+    return {__ldg(reinterpret_cast<const float4*>(w) + 2 * idx8),
+            __ldg(reinterpret_cast<const float4*>(w) + 2 * idx8 + 1)};
+  }
+  __device__ __forceinline__ void unpack(float (&out)[8]) const {
+    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+    out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+  }
+};
+
 // Shared inner dot-product helper for k_linear_f32 (S=1) and k_linear_f32_split (S=kWarps), preserving exact FMA
 // order for both bf16 and f32 weights with zero shared-memory overhead when S == 1.
 template <int NR, int S, typename Weight>
 __device__ __forceinline__ void linear_f32_accum(const float* x, int ldx, const Weight* __restrict__ W, int n, int K,
                                                  int r0, int rows, int lane, int part, float (&acc)[NR]) {
-  pdl_wait();
   const Weight* w = W + size_t(n) * K;
   const float* xr[NR];
 #pragma unroll
@@ -946,9 +968,16 @@ __device__ __forceinline__ void linear_f32_accum(const float* x, int ldx, const 
       (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
   if (vec8) {
     const int K8 = K >> 3;
-    for (int k = part * 32 + lane; k < K8; k += 32 * S) {
+    const int k_start = part * 32 + lane;
+    RawW8<Weight> w_cur{};
+    if (k_start < K8) w_cur = RawW8<Weight>::load(w, k_start);
+    pdl_wait();
+    for (int k = k_start; k < K8; k += 32 * S) {
+      const int k_next = k + 32 * S;
+      RawW8<Weight> w_next{};
+      if (k_next < K8) w_next = RawW8<Weight>::load(w, k_next);
       float wv[8];
-      load_w8(w, k, wv);
+      w_cur.unpack(wv);
 #pragma unroll
       for (int j = 0; j < NR; ++j) {
         const float4 x0 = reinterpret_cast<const float4*>(xr[j])[2 * k];
@@ -960,12 +989,90 @@ __device__ __forceinline__ void linear_f32_accum(const float* x, int ldx, const 
         a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
         acc[j] = a;
       }
+      w_cur = w_next;
     }
   } else {
+    pdl_wait();
     for (int k = part * 32 + lane; k < K; k += 32 * S) {
       const float wk = in_value(w + k);
 #pragma unroll
       for (int j = 0; j < NR; ++j) acc[j] = __fmaf_rn(wk, xr[j][k], acc[j]);
+    }
+  }
+}
+
+// Shared-memory activation-reusing linear_f32 for vec8-aligned shapes (N > 128): WARPS outputs per CTA share
+// cooperatively loaded [NR][256] float tiles of x via bank-conflict-free sx0/sx1[NR][32] float4 arrays while
+// double-buffering the next 8-element weight vector in registers.  Exact same FMA order and warp_sum as k_linear_f32
+// (0-ULP bit-identical across NR = 1, 2, 4, 8 and bf16/f32 weights).
+template <int NR, int WARPS, typename Weight>
+__global__ void __launch_bounds__(WARPS * 32)
+    k_linear_f32_smem(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
+                      int accumulate) {
+  pdl_trigger();
+  constexpr int kThreads = WARPS * 32;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int n = int(blockIdx.x) * WARPS + warp;
+  const int r0 = int(blockIdx.y) * NR;
+  const int K8 = K >> 3;
+  const Weight* w = (n < N) ? (W + size_t(n) * K) : nullptr;
+
+  RawW8<Weight> w_cur{};
+  if (w && lane < K8) w_cur = RawW8<Weight>::load(w, lane);
+  pdl_wait();
+
+  __shared__ float4 sx0[2][NR][32];
+  __shared__ float4 sx1[2][NR][32];
+  float acc[NR];
+#pragma unroll
+  for (int j = 0; j < NR; ++j) acc[j] = 0.f;
+
+  int buf = 0;
+  for (int k0 = 0; k0 < K8; k0 += 32) {
+    const int tile_f4 = min(64, 2 * (K8 - k0));
+#pragma unroll
+    for (int idx = tid; idx < NR * 64; idx += kThreads) {
+      const int j = idx >> 6;
+      const int c = idx & 63;
+      if (c < tile_f4) {
+        const int rr = min(r0 + j, rows - 1);
+        const float4 v = reinterpret_cast<const float4*>(x + size_t(rr) * ldx)[2 * k0 + c];
+        if ((c & 1) == 0) sx0[buf][j][c >> 1] = v;
+        else sx1[buf][j][c >> 1] = v;
+      }
+    }
+    __syncthreads();
+
+    const int k = k0 + lane;
+    const int k_next = k + 32;
+    RawW8<Weight> w_next{};
+    if (w && k_next < K8) w_next = RawW8<Weight>::load(w, k_next);
+    if (w && k < K8) {
+      float wv[8];
+      w_cur.unpack(wv);
+#pragma unroll
+      for (int j = 0; j < NR; ++j) {
+        const float4 x0 = sx0[buf][j][lane];
+        const float4 x1 = sx1[buf][j][lane];
+        float a = acc[j];
+        a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
+        a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
+        a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
+        a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
+        acc[j] = a;
+      }
+    }
+    w_cur = w_next;
+    buf ^= 1;
+  }
+
+  if (n >= N) return;
+#pragma unroll
+  for (int j = 0; j < NR; ++j) {
+    const float v = warp_sum(acc[j]);
+    if (lane == 0 && r0 + j < rows) {
+      float* out = y + (size_t(r0) + j) * ldy + n;
+      *out = accumulate ? *out + v : v;
     }
   }
 }
@@ -4691,6 +4798,32 @@ void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, 
   // warp at a time (gpt-oss's router, 32 x 2880: 32 blocks, where a warp an output makes 4).  N alone decides, so a
   // row's bits are the same in every row count.  For N > 128 and 5..8 rows, NR = 8 reads W once instead of twice.
   const bool split = N <= 128;
+  const void* wp = W.b16 ? static_cast<const void*>(W.b16) : static_cast<const void*>(W.f32);
+  const bool vec8 = !split && (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(wp) & 15u) == 0 &&
+                    (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+  if (vec8 && rows >= 3) {
+    const int nr = rows <= 4 ? 4 : 8;
+    const int warps = N <= 512 ? 4 : 8;
+    const dim3 grid(ceil_div(N, warps), ceil_div(rows, nr));
+    const dim3 block(warps * 32);
+    auto run_s = [&](auto kernel, const auto* w) {
+      if (L) launch_dependent(kernel, grid, block, *L, x, ldx, w, N, K, y, ldy, rows, acc);
+      else kernel<<<grid, block, 0, st>>>(x, ldx, w, N, K, y, ldy, rows, acc);
+    };
+    auto launch_s = [&](const auto* w) {
+      using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
+      if (warps == 4) {
+        if (nr == 4) run_s(k_linear_f32_smem<4, 4, Weight>, w);
+        else run_s(k_linear_f32_smem<8, 4, Weight>, w);
+      } else {
+        if (nr == 4) run_s(k_linear_f32_smem<4, 8, Weight>, w);
+        else run_s(k_linear_f32_smem<8, 8, Weight>, w);
+      }
+    };
+    if (W.b16) launch_s(W.b16);
+    else launch_s(W.f32);
+    return;
+  }
   const int nr = loop_rows(rows);
   const int warps = (!split && N <= 512) ? 2 : (kLoopLinearBlock / 32);
   const int threads = split ? kLoopLinearBlock : (warps * 32);
