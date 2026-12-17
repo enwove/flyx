@@ -7068,26 +7068,38 @@ void test_paged_separate_gate_up(bool swap_groups) {
       return logits;
     };
     place(0);
-    const auto table_logits = run1(s_gpu.get(), 0, 0);
+    const auto table_first = run1(s_gpu.get(), 0, 0);  // at position 0
+    bank_round();
+    const auto table_logits = run1(s_gpu.get(), 0, 0);  // at position 1, the same graph
     const auto bank_logits = bank_round();
     EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 1);
     const auto* previous = moe.paged_groups.front().gate_up.q;
     place(2);
     EXPECT(previous != moe.paged_groups.front().gate_up.q);
-    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
-    EXPECT(api->rewind(s_cpu.get(), 0, 0) == 1);
+    // Within a conversation (a rewind inside the rollback window) the table readers' graph outlives the swap; the bank
+    // loop's is captured again (expert_base_epoch).
+    EXPECT(api->rewind(s_gpu.get(), 1, 0) == 1);
+    EXPECT(api->rewind(s_cpu.get(), 1, 0) == 1);
     EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
     EXPECT(bank_round() == bank_logits);
     EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 2);
-    // A graph captured past position 0 is captured again after a restart from 0 (drop_round_graphs_after), though no
-    // epoch moved: here the bank loop's graph of the swap back, captured at position 1, after a rewind to 0.
-    const int at = s_cpu->position;
-    place(0);
-    bank_round();
-    EXPECT(at > 0 && s_cpu->graph_stats.captured == 3);
-    EXPECT(api->rewind(s_cpu.get(), 0, 0) == 1);
-    EXPECT(bank_round() == bank_logits);
-    EXPECT(s_cpu->graph_stats.captured == 4);
+    // A restart captures every graph again, though no epoch moved (restart_gen, #431), the one captured at position 0
+    // included: a rewind to 0, and a rewind outside the rollback window, which falls back to reset_state.
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(s_gpu->graph_stats.captured == 2);
+    for (int i = 0; i < 4; ++i) run1(s_gpu.get(), 0, 0);  // positions 1..4: position 1 leaves the rollback window
+    EXPECT(s_gpu->position == 5 && s_gpu->graph_stats.captured == 2);
+    EXPECT(api->rewind(s_gpu.get(), 1, 0) == 0 && s_gpu->position == 0);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(s_gpu->graph_stats.captured == 3);
+    // A session at 0 that has run nothing since its restart keeps its graphs (seq_new's prewarmed ones are such).
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);  // from position 1: a restart
+    const uint64_t gen = s_gpu->restart_gen;
+    EXPECT(api->rewind(s_gpu.get(), 0, 0) == 1);  // at 0: none
+    EXPECT(s_gpu->restart_gen == gen);
+    EXPECT(run1(s_gpu.get(), 0, 0) == table_first);
+    EXPECT(s_gpu->graph_stats.captured == 4);
     return;
   }
 

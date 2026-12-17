@@ -350,23 +350,6 @@ void sync_stream(flyx_seq* s) {
   s->ple_prefetch.synchronize();
 }
 
-// A session restarted from position 0 (a reused session's next conversation, recomputed from the start) captures again
-// the round graphs it captured past position 0.  No epoch moves when it does, so a graph captured in its last
-// conversation would be replayed in the next at a position far past its capture; under heavy expert offload with
-// several sessions that launch lost the GPU's context (illegal address).  Rewinds within a conversation keep them.
-static void drop_round_graphs_after(flyx_seq* s, int position) {
-  sync_stream(s);  // none in flight
-  for (auto it = s->graph.begin(); it != s->graph.end();) {
-    if (it->second.captured_pos <= position) {
-      ++it;
-      continue;
-    }
-    if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec));
-    s->graph_held -= it->second.bytes;
-    it = s->graph.erase(it);
-  }
-}
-
 // The session's stream does not wait for the legacy default stream, and a
 // cudaMemcpy from pageable memory may return before its data lands: anything
 // the stream's kernels read is written through the stream itself.  (A reset
@@ -410,6 +393,10 @@ void forget_canvas(flyx_seq* s, cudaStream_t st) {
 void reset_state(flyx_seq* s, int anchor) {
   s->ple_prefetch.end_prefill();
   sync_stream(s);
+  // Every restart comes here (rewind to 0, its fallbacks outside the rollback window, a failed call): the graphs the
+  // history before it captured are captured again (restart_gen).  A session still at 0 with no failed call has run no
+  // round since its last restart, so the graphs it holds (seq_new's prewarmed ones) were captured with no history.
+  if (s->position > 0 || s->state_unknown()) ++s->restart_gen;
   for (auto& g : s->gdn) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
     CK(cudaMemsetAsync(g.win, 0, FLYX_ROUND_SLOTS * g.w_stride * sizeof(float), s->st));
@@ -2083,7 +2070,8 @@ void prewarm_round_graphs(flyx_seq* s) {
       cudaGraphExec_t exec = nullptr;
       if (!instantiate(c, &exec)) continue;
       if (cudaGraphUpload(exec, s->st) != cudaSuccess) cudaGetLastError();
-      s->graph.emplace(r.key, flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch});
+      s->graph.emplace(r.key,
+                       flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch, s->restart_gen});
       s->graph_held += size.bytes;
       note_graph(s, size);
       say_graph(m, use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows, r.key.second, size);
@@ -2214,12 +2202,13 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
     const uint64_t ggen = paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0;
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
-    // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  The old
+    // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  A restart
+    // since its capture (restart_gen) captures it again too, as a relayout of the paged weights does.  The old
     // graph goes once its launches are done: destroyed in flight, what it holds would stay the driver's beside the new
     // one's until they end.
     if (it != s->graph.end() &&
         (prefix < it->second.copy_prefix || prefix - it->second.copy_prefix >= kCopyPrefixSpan ||
-         it->second.gather_gen != ggen ||
+         it->second.gather_gen != ggen || it->second.restart_gen != s->restart_gen ||
          (it->second.expert_base_epoch &&
           it->second.expert_base_epoch != s->m->expert_base_epoch.load(std::memory_order_relaxed)))) {
       if (it->second.used > s->read_no) sync_stream(s);
@@ -2283,7 +2272,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
           } else if (instantiate(c, &exec)) {
             it = s->graph
                      .emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch,
-                                                        s->position})
+                                                        s->restart_gen})
                      .first;
             s->graph_held += size.bytes;
             note_graph(s, size);
@@ -2556,6 +2545,15 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
+    if (it != B.graphs.end()) {  // a member restarted since its capture (restart_gen): captured again, as its own rounds
+      bool restarted = false;
+      for (int i = 0; i < n; ++i) restarted = restarted || it->second.restart_gen[i] != seqs[ord[i]]->restart_gen;
+      if (restarted) {
+        bool synced = false;
+        drop_batch_graph(B, it, &synced);
+        it = B.graphs.end();
+      }
+    }
     if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs() && !m->paged_any_pageable_decode) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
@@ -2597,6 +2595,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
         }
         if (room && instantiate(c, &exec)) {
           it = B.graphs.emplace(key, BatchRounds::CachedGraph{exec, uint64_t(B.launched), share}).first;
+          for (int i = 0; i < n; ++i) it->second.restart_gen[i] = seqs[ord[i]]->restart_gen;
           for (flyx_seq* s : members) {
             s->graph_held += share;
             note_graph(s, size);
@@ -2770,7 +2769,6 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
     if (s->state_unknown()) {
       for (auto& ck : s->ckp) ck.valid = false;
       reset_state(s, anchor);
-      drop_round_graphs_after(s, 0);
       shrink_seq_demand_buffers(s, 0);
       if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
         std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
@@ -2781,7 +2779,6 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
     if (pos > s->position) return fail("cannot rewind forward");
     if (pos == 0) {
       reset_state(s, anchor);  // a failed snapshot load may have written state before advancing the position
-      drop_round_graphs_after(s, 0);
       return 1;
     }
     if (pos == s->position) {
@@ -3574,6 +3571,9 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
       for (const auto& [tid, win_bytes] : fill) paged::paged_fill_host_window(s->m, tid, 0, win_bytes);
     }
     s->failed_launch.clear();
+    // A whole snapshot replaces the history the session held, as a restart does (reset_state): its graphs from before
+    // are captured again.  A delta (h.begin > 0) goes on from the history it holds.
+    if (h.begin == 0 && (s->position > 0 || s->kept_state)) ++s->restart_gen;
     s->kept_state = true;  // the load writes the slots before set_params settles the position
     HostCursor host{src, sizeof h};
     s->copy_home(false);  // the copy loaded to its host home, every position changed

@@ -764,6 +764,7 @@ struct BatchRounds {
     uint64_t used = 0;   // `launched` at its last launch
     size_t share = 0;    // in each of its sequences' graph_held
     unsigned long long ran[FLYX_MAX_ROWS]{};  // each sequence's seq_no at its last launch (BatchKey::seqs' order)
+    uint64_t restart_gen[FLYX_MAX_ROWS]{};    // each sequence's restart_gen at capture (BatchKey::seqs' order)
   };
   cudaStream_t st = nullptr;
   SideStream side{};  // the round's narrow GEMMs of a stack beside its wide ones (Launch::side)
@@ -1658,9 +1659,14 @@ struct flyx_seq {
     unsigned long long used = 0;  // its last launch's seq_no
     uint64_t gather_gen = 0;      // opened_epoch when this graph was captured
     uint64_t expert_base_epoch = 0;
-    int captured_pos = 0;  // the session's position at capture: a restart from 0 drops it past 0 (rewind)
+    uint64_t restart_gen = 0;     // the session's restart_gen when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
+  // Bumped where the session's history is replaced (reset_state, a whole snapshot_load) after it held one: its round
+  // graphs and its batch graphs captured before are captured again at their next launch.  A graph captured in a
+  // session's last conversation and replayed in its next, far past the position it was captured at, lost the GPU's
+  // context under heavy expert offload with several sessions (illegal address), though no epoch had moved (#431).
+  uint64_t restart_gen = 0;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
   // by another batch's capture, on whatever thread drives that batch, gives its share back to every sequence it held.
   std::atomic<size_t> graph_held{0};
