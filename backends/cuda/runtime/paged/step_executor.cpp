@@ -916,6 +916,8 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
   };
   auto emit_resolved_h2d = [&]() {
     if (resolved.empty()) return;
+    // A critical pull: the tail preload's background chunks wait until these copies are queued (restore_pacing.h).
+    const CriticalTransferGate::Hold critical(&critical_gate_);
     if (evict_bridge_) {
       for (const auto& r : resolved) {
         evict_bridge_->wait_evict_fences_for_range(copy_stream_, r.piece->arena_offset,

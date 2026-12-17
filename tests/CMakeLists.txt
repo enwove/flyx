@@ -371,6 +371,9 @@ flyx_register_test(evict_schedule evict_schedule_test)
 # The runtime's span-overlap indexes against the scans they replace: tail preload, release/pull, validity (pure CPU).
 flyx_add_unit_test(span_overlap_test backends/cuda/runtime/paged/span_overlap_test.cpp)
 flyx_register_test(span_overlap span_overlap_test)
+# The tail preload's chunks against critical pulls: link-rate chunk sizes, the gate, deadline order (pure CPU).
+flyx_add_unit_test(restore_pacing_test backends/cuda/runtime/paged/restore_pacing_test.cpp Threads::Threads)
+flyx_register_test(restore_pacing restore_pacing_test)
 # Flat key and table-id membership sets for per-plan object work against std::unordered_set (pure CPU).
 flyx_add_unit_test(flat_key_set_test backends/cuda/runtime/paged/flat_key_set_test.cpp)
 flyx_register_test(flat_key_set flat_key_set_test)

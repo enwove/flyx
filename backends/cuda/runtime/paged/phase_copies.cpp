@@ -28,10 +28,71 @@ void ensure_tail_worker(flyx_bmodel* m, PagedWeightsState& st) {
       st.tail_err = std::current_exception();
       return;
     }
-    constexpr size_t kLowZoneBurstBytes = size_t(128) << 20;
-    size_t low_burst_bytes = 0;
+    // Background chunks (restore_pacing.h): the pinned copies go out in bursts of one chunk (a large copy cut, small
+    // ones gathered), each burst's start and end timed on copy_stream: the link rate the chunk follows.  At most two
+    // bursts are queued (the worker waits for the older before closing a third), and no copy is issued while a
+    // critical pull is being issued.
+    auto runtime = [&st]() -> PagedRuntime* { return st.tail_owner ? st.tail_owner->paged.get() : nullptr; };
+    LinkRateMeter link;
+    RestoreTelemetry& tel = st.tail_telemetry;
     int pace_slot = 0;
     bool pace_armed[2] = {false, false};
+    size_t pace_bytes[2] = {0, 0};  // a closed burst's bytes; 0: not timed (it waited on compute or a pull)
+    size_t burst = 0;               // bytes of the open burst (slot pace_slot)
+    bool burst_timed = true;        // nothing but its own copies between its start and end
+    size_t min_timed = 0;           // the granule: shorter bursts time their launch, not the link
+    // Waits for the burst in slot `slot` (the older of the two queued) and takes its timing.
+    auto settle = [&](int slot) {
+      if (!pace_armed[slot]) return;
+      const auto t0 = std::chrono::steady_clock::now();
+      CK(cudaEventSynchronize(st.tail_pace_ev[slot]));
+      tel.pace_waits.fetch_add(1, std::memory_order_relaxed);
+      tel.pace_wait_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - t0)
+                                              .count()),
+                                 std::memory_order_relaxed);
+      float ms = 0;
+      if (pace_bytes[slot] >= min_timed && pace_bytes[slot] > 0) {
+        if (cudaEventElapsedTime(&ms, st.tail_pace_start_ev[slot], st.tail_pace_ev[slot]) == cudaSuccess)
+          link.add(pace_bytes[slot], double(ms));
+        else
+          (void)cudaGetLastError();
+        tel.link_bytes_per_ms.store(uint64_t(link.bytes_per_ms()), std::memory_order_relaxed);
+      }
+      pace_armed[slot] = false;
+    };
+    auto gate_wait = [&] {
+      PagedRuntime* rt = runtime();
+      if (!rt) return;
+      if (const uint64_t ns = rt->executor().critical_gate().wait_clear()) {
+        tel.gate_waits.fetch_add(1, std::memory_order_relaxed);
+        tel.gate_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+        if (burst > 0) burst_timed = false;  // the stream idled inside the open burst
+      }
+    };
+    // Closes the open burst: its end recorded, then the older queued burst waited for (at most two queued).
+    auto close_burst = [&] {
+      CK(cudaEventRecord(st.tail_pace_ev[pace_slot], st.copy_stream));
+      pace_armed[pace_slot] = true;
+      pace_bytes[pace_slot] = burst_timed ? burst : 0;
+      tel.chunks.fetch_add(1, std::memory_order_relaxed);
+      burst = 0;
+      burst_timed = true;
+      pace_slot ^= 1;
+      settle(pace_slot);
+    };
+    // One pinned copy of at most `chunk` - burst bytes: opens a burst if none is open, closes it at `chunk` bytes.
+    auto burst_copy = [&](uint8_t* dst, const uint8_t* src, size_t n, size_t chunk) {
+      for (int i = 0; i < 2; ++i) {
+        if (!st.tail_pace_ev[i]) CK(cudaEventCreateWithFlags(&st.tail_pace_ev[i], cudaEventBlockingSync));
+        if (!st.tail_pace_start_ev[i]) CK(cudaEventCreateWithFlags(&st.tail_pace_start_ev[i], cudaEventDefault));
+      }
+      if (burst == 0) CK(cudaEventRecord(st.tail_pace_start_ev[pace_slot], st.copy_stream));
+      CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, st.copy_stream));
+      burst += n;
+      tel.bytes.fetch_add(n, std::memory_order_relaxed);
+      if (burst >= chunk) close_burst();
+    };
     for (;;) {
       TailCopyJob job;
       {
@@ -61,51 +122,58 @@ void ensure_tail_worker(flyx_bmodel* m, PagedWeightsState& st) {
                    !(job.low_zone && st.tail_stop_low_zone.load(std::memory_order_acquire));
           };
           if (wait_until_stage_idle()) {
-            // Double-buffered 256 MiB pacing on low-zone preload keeps PCIe saturated at full Gen5 bandwidth during
-            // late prefill + CPU planning without Windows timer-tick sleep stalls while still capping cancel overshoot.
-            if (job.low_zone && low_burst_bytes >= kLowZoneBurstBytes) {
-              if (!st.tail_pace_ev[pace_slot]) {
-                CK(cudaEventCreateWithFlags(&st.tail_pace_ev[pace_slot],
-                                            cudaEventDisableTiming | cudaEventBlockingSync));
-              }
-              CK(cudaEventRecord(st.tail_pace_ev[pace_slot], st.copy_stream));
-              pace_armed[pace_slot] = true;
-              pace_slot ^= 1;
-              if (pace_armed[pace_slot] && st.tail_pace_ev[pace_slot]) {
-                if (!st.tail_cancel.load(std::memory_order_acquire) &&
-                    !st.tail_stop_low_zone.load(std::memory_order_acquire)) {
-                  CK(cudaEventSynchronize(st.tail_pace_ev[pace_slot]));
-                }
-                pace_armed[pace_slot] = false;
-              }
-              low_burst_bytes = 0;
+            if (job.wait_event) {
+              CK(cudaStreamWaitEvent(st.copy_stream, job.wait_event, 0));
             }
-            if (!st.tail_cancel.load(std::memory_order_acquire) &&
-                !(job.low_zone && st.tail_stop_low_zone.load(std::memory_order_acquire))) {
-              if (job.wait_event) {
-                CK(cudaStreamWaitEvent(st.copy_stream, job.wait_event, 0));
-              }
-              if (job.wait_wb_event) {
-                CK(cudaStreamWaitEvent(st.copy_stream, job.wait_wb_event, 0));
-              }
-              for (cudaEvent_t ev : job.wait_evict_events) {
-                if (ev) CK(cudaStreamWaitEvent(st.copy_stream, ev, 0));
-              }
-              if (job.gpu_accessible) {
-                CK(cudaMemcpyAsync(job.dev_dst, job.host_src, job.bytes, cudaMemcpyHostToDevice, st.copy_stream));
-              } else {
-                // Staging is idle right now (or pass has finished and tail_flush is set); 4-thread striped WC copy on
-                // 16 MiB chunks finishes each chunk in ~0.3-0.4 ms and yields to wait_until_stage_idle between chunks.
-                if (st.tail_owner && st.tail_owner->paged) {
-                  st.tail_owner->paged->transfer_engine().copy_pageable_h2d(
-                      job.dev_dst, job.host_src, job.bytes, st.copy_stream, /*parallel=*/true, wait_until_stage_idle);
+            if (job.wait_wb_event) {
+              CK(cudaStreamWaitEvent(st.copy_stream, job.wait_wb_event, 0));
+            }
+            for (cudaEvent_t ev : job.wait_evict_events) {
+              if (ev) CK(cudaStreamWaitEvent(st.copy_stream, ev, 0));
+            }
+            bool whole = true;
+            // Waits inside an open burst would be timed as its copies (a burst opened after them starts after them).
+            if (burst > 0 && (job.wait_event || job.wait_wb_event || !job.wait_evict_events.empty()))
+              burst_timed = false;
+            if (job.gpu_accessible) {
+              // A job once begun runs to its end unless the preload is cancelled, or, before its first copy, a
+              // low-zone stop takes it back (as the one copy it was before it was cut).
+              if (job.low_zone && st.tail_stop_low_zone.load(std::memory_order_acquire)) whole = false;
+              PagedRuntime* rt = runtime();
+              const RestoreChunking chunking = restore_chunking(rt ? rt->objects().granule() : 0);
+              min_timed = chunking.granule;
+              const size_t chunk = chunking.granule > 1
+                                       ? restore_chunk_bytes(link.bytes_per_ms(), kRestoreLatencyBudgetMs, chunking)
+                                       : job.bytes;
+              tel.chunk_bytes.store(chunk, std::memory_order_relaxed);
+              for (size_t off = 0; whole && off < job.bytes;) {
+                if (st.tail_cancel.load(std::memory_order_acquire)) {
+                  whole = false;
+                  break;
                 }
+                if (burst >= chunk) close_burst();  // the chunk shrank under an open burst
+                const size_t n = std::min(chunk - burst, job.bytes - off);
+                gate_wait();
+                burst_copy(job.dev_dst + off, job.host_src + off, n, chunk);
+                off += n;
               }
-              if (job.low_zone) low_burst_bytes += job.bytes;
-              if (!st.tail_cancel.load(std::memory_order_acquire)) {
-                std::lock_guard<std::mutex> lk(st.tail_mu);
-                st.tail_completed.push_back(TailCompleted{job.tid, job.bytes, job.pool_offset});
+            } else {
+              // Staging is idle right now (or pass has finished and tail_flush is set); 4-thread striped WC copy on
+              // 16 MiB chunks finishes each chunk in ~0.3-0.4 ms and yields to wait_until_stage_idle between chunks
+              // (and to a critical pull being issued).  Its CPU-staged copies are not the link's rate: an open
+              // burst they fall in is not timed.
+              if (burst > 0) burst_timed = false;
+              if (st.tail_owner && st.tail_owner->paged) {
+                st.tail_owner->paged->transfer_engine().copy_pageable_h2d(
+                    job.dev_dst, job.host_src, job.bytes, st.copy_stream, /*parallel=*/true, [&] {
+                      gate_wait();
+                      return wait_until_stage_idle();
+                    });
               }
+            }
+            if (whole && !st.tail_cancel.load(std::memory_order_acquire)) {
+              std::lock_guard<std::mutex> lk(st.tail_mu);
+              st.tail_completed.push_back(TailCompleted{job.tid, job.bytes, job.pool_offset});
             }
           }
         }
@@ -117,8 +185,10 @@ void ensure_tail_worker(flyx_bmodel* m, PagedWeightsState& st) {
         std::lock_guard<std::mutex> lk(st.tail_mu);
         if (st.tail_inflight > 0) --st.tail_inflight;
         if (st.tail_queue.empty() && st.tail_inflight == 0) {
-          low_burst_bytes = 0;
+          // Idle: what is queued drains by itself; the next copy opens a new burst (an open one would time the gap).
           pace_armed[0] = pace_armed[1] = false;
+          burst = 0;
+          burst_timed = true;
           st.tail_done_cv.notify_all();
         }
       }
@@ -230,6 +300,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     cancel_tail_decode_preload(m);
   }
   if (rt.plan_phase() != 0u || active_lists.steps.empty() || rt.last_decode_resident_holds().empty()) return;
+  st.tail_telemetry.reset();  // the worker is idle here (cancel_tail_decode_preload waited for it, or none ran)
 
   // Shared phase pool mode:
   //   1) High-zone decode weights (disjoint from [0, prefill_arena_end) and other active phase-0 pool residents)
@@ -645,7 +716,8 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t t
       }
       st.tail_preloaded_bytes += item.bytes;
       batch.push_back({item.tid, arena_base + item.pool_offset, item.host_src, item.bytes, item.pool_offset,
-                       item.gpu_accessible, item.low_zone, wait_ev, wait_wb_ev, std::move(wait_evict_evs)});
+                       item.gpu_accessible, item.low_zone, wait_ev, wait_wb_ev, std::move(wait_evict_evs),
+                       TransferTicket{false, item.ready_after_step, ++st.tail_seq}});
       continue;
     }
     const auto& rec = tbl.get(item.tid);
@@ -660,12 +732,14 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t t
     st.tail_pinned_tids.push_back(item.tid);
     st.tail_preloaded_bytes += item.bytes;
     mapped_this_step += item.gran_bytes;
-    batch.push_back({item.tid, dev_dst, item.host_src, item.bytes, ObjectRecord::kNoPoolOffset, item.gpu_accessible});
+    TailCopyJob job{item.tid, dev_dst, item.host_src, item.bytes, ObjectRecord::kNoPoolOffset, item.gpu_accessible};
+    job.ticket = TransferTicket{false, item.ready_after_step, ++st.tail_seq};
+    batch.push_back(std::move(job));
   }
   if (!batch.empty()) {
     {
       std::lock_guard<std::mutex> lk(st.tail_mu);
-      for (const auto& job : batch) st.tail_queue.push_back(job);
+      for (auto& job : batch) push_by_deadline(st.tail_queue, std::move(job));
     }
     st.tail_cv.notify_one();
   }

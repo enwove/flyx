@@ -10,6 +10,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
+#include "backends/cuda/runtime/paged/restore_pacing.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -162,6 +163,7 @@ struct TailCopyJob {
   cudaEvent_t wait_event = nullptr;
   cudaEvent_t wait_wb_event = nullptr;
   std::vector<cudaEvent_t> wait_evict_events;
+  TransferTicket ticket;  // the queue's order (push_by_deadline): background, deadline = the step it is ready after
 };
 
 struct TailCompleted {
@@ -307,7 +309,12 @@ struct PagedWeightsState {
   std::vector<uint8_t> tail_step_needs_event;
   std::vector<cudaEvent_t> tail_wb_events;
   std::vector<uint8_t> tail_wb_needs_event;
+  // The tail worker's two chunks in flight (restore_pacing.h): each one's start and end on copy_stream (timed: the
+  // link rate its chunk sizes follow), the older one's end waited for before a third is issued.
   cudaEvent_t tail_pace_ev[2] = {};
+  cudaEvent_t tail_pace_start_ev[2] = {};
+  uint64_t tail_seq = 0;  // TransferTicket::seq of the jobs queued
+  RestoreTelemetry tail_telemetry;
   cudaStream_t hist_stream = nullptr;
   uint32_t* host_hist_pinned = nullptr;
   size_t host_hist_cap = 0;
@@ -369,6 +376,7 @@ struct PagedWeightsState {
     }
     for (int i = 0; i < 2; ++i) {
       if (tail_pace_ev[i]) (void)cudaEventDestroy(tail_pace_ev[i]);
+      if (tail_pace_start_ev[i]) (void)cudaEventDestroy(tail_pace_start_ev[i]);
     }
   }
 };

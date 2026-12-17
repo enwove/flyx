@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/paged/transfer_schedule.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
+#include "backends/cuda/runtime/paged/restore_pacing.h"
 
 #include <atomic>
 #include <algorithm>
@@ -213,6 +214,9 @@ class StepExecutor {
   size_t stage_ring_bytes() const { return transfer_engine_->pass_stage_bytes(); }
   bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
   cudaStream_t copy_stream() const { return copy_stream_; }
+  // Held while a pull's copies are issued (issue_pull_timed): the tail preload issues no background chunk meanwhile,
+  // so a pull and a chunk issued at once reach the copy engine pull first (restore_pacing.h).
+  const CriticalTransferGate& critical_gate() const noexcept { return critical_gate_; }
 
   void set_evict_fence_bridge(EvictFenceBridge* bridge) noexcept { evict_bridge_ = bridge; }
 
@@ -427,6 +431,7 @@ class StepExecutor {
   std::mutex trace_stage_mu_;
   std::vector<StageTimingRec> trace_stage_recs_;
 
+  CriticalTransferGate critical_gate_;
   StepExecStats stats_;
   StepExecStats pass_start_stats_;
   StepExecStats last_pass_stats_;

@@ -809,6 +809,14 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
                    double(st.tail_preloaded_bytes) / double(1 << 20),
                    double(st.tail_total_decode_only_bytes) / double(1 << 20),
                    double(st.tail_headroom_bytes) / double(1 << 20));
+      const RestoreTelemetry& tel = st.tail_telemetry;
+      std::fprintf(stderr,
+                   "flyx-cuda: tail preload chunks %llu (%.1f MiB, last %.1f MiB at %.2f GB/s measured), waits: %llu "
+                   "behind critical pulls %.2f ms, %llu pacing %.2f ms\n",
+                   (unsigned long long)tel.chunks.load(), double(tel.bytes.load()) / double(1 << 20),
+                   double(tel.chunk_bytes.load()) / double(1 << 20), double(tel.link_bytes_per_ms.load()) / 1e6,
+                   (unsigned long long)tel.gate_waits.load(), double(tel.gate_wait_ns.load()) / 1e6,
+                   (unsigned long long)tel.pace_waits.load(), double(tel.pace_wait_ns.load()) / 1e6);
       st.tail_preloaded_bytes = 0;
       st.tail_total_decode_only_bytes = 0;
       st.tail_scheduled_bytes = 0;
