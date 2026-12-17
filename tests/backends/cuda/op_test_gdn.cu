@@ -464,6 +464,8 @@ void test_sparse_index_indirection() {
     }
 }
 
+static void test_qsa_prefill_tc_cols_bits();
+
 // Wide prefill TC (k_score_groups_tc + k_qsa_attend_prefill_tc / _cols) against float64 ref, Contract K chunk
 // invariance, and Gate 4 decode row-count invariance (R=8 vs R=1 bit-identical).  Shapes: G = 1, 2, 4, 6, 8 (the column
 // split at HD 128 and 256, the split-tile kernel at HD 64), 12 and 40 (one and five blocks a KV head), with and without
@@ -559,6 +561,7 @@ void test_sparse_index_prefill_tc() {
     expect("Gate 4 decode R=8 vs R=1 (" + tag + ")", down(out_b, size_t(RD) * s.nh * s.hd),
            down(out_1, size_t(RD) * s.nh * s.hd), 0);
   }
+  test_qsa_prefill_tc_cols_bits();
 }
 
 void test_qsa_dynamic_tiling() {
@@ -723,6 +726,209 @@ static void free_kv(KvRef& kv) {
   CK(cudaFree(kv.ks));
   CK(cudaFree(kv.vs));
   kv = KvRef{};
+}
+
+// `n` device floats against `want`'s, bit for bit (including signed zero and NaN patterns): how many differ.
+static size_t differing_bits(const float* got, const float* want, size_t n) {
+  std::vector<uint32_t> a(n), b(n);
+  CK(cudaMemcpy(a.data(), got, n * sizeof(float), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(b.data(), want, n * sizeof(float), cudaMemcpyDeviceToHost));
+  size_t bad = 0;
+  for (size_t i = 0; i < n; ++i) bad += a[i] != b[i];
+  return bad;
+}
+
+static void expect_bits(const std::string& what, const float* got, const float* want, size_t n) {
+  const size_t bad = differing_bits(got, want, n);
+  std::printf("  %-4s %-64s %zu of %zu differ\n", bad ? "FAIL" : "ok", what.c_str(), bad, n);
+  if (bad) ++g_fail;
+}
+
+// Focused seeded bitwise verification of k_qsa_attend_prefill_tc_cols (direct FP8 ldmatrix register unpack, 4-slot
+// cell/scale ring, and early probs.rescale/pack): bit-identical to the untouched 1-part single-split decode TC
+// reference (k_qsa_attend_decode_tc_cols<1>) across irregular key boundaries (1..67 and 2048..2051 keys), zero-scale
+// FP8 value tiles followed by partial tails, HD 128/256, G in {1, 3, 4, 6, 8}, gated/ungated and padded gate stride,
+// Contract K slices/splits, QSA cache cells (slots, spill, ring), and float64 reference (3e-3).
+static void test_qsa_prefill_tc_cols_bits() {
+  std::printf("QSA prefill TC cols direct FP8 & scale-ring bitwise checks\n");
+  constexpr int D = 128, Q = 4, nkv = 2;
+  float* ones = up(Vec(D, 1));
+  auto make_ix = [&](int group, int keep) {
+    return SparseIndex{D, Q, group, keep, 64, 10000000.0, MRoPE{{11, 11, 10}, 1, nullptr}, ones, ones, 1e-6f, 0.f};
+  };
+
+  struct Shape {
+    int hd, G;
+    bool fp8, gated;
+    int ld_pad;
+  };
+  const Shape shapes[] = {
+      {256, 8, true, true, 0},       {256, 8, true, false, 0}, {256, 8, false, true, 0},
+      {256, 6, true, true, 2 * 256}, {256, 3, true, false, 0}, {256, 1, true, true, 0},
+      {128, 8, true, true, 0},       {128, 8, false, false, 0}, {128, 4, true, true, 128},
+  };
+  struct BoundaryCase {
+    int base, R, keep, group, zero_scale_rows;
+  };
+  // Covers 1-tile tails (count 1..16), 2-tile transition (16..20) with all-zero tile-0 FP8 V scales, 4-slot ring
+  // wrap (61..67), and multi-wrap sparse rows (208..211, irregular R = 21).
+  const BoundaryCase cases[] = {
+      {0, 20, 4, 4, 0},
+      {15, 5, 4, 4, 16},
+      {60, 12, 16, 4, 0},
+      {240, 21, 52, 4, 0},
+  };
+
+  for (const Shape& s : shapes) {
+    const int nh = s.G * nkv, hd = s.hd, ld = nh * hd + s.ld_pad;
+    const size_t row = size_t(nh) * hd;
+    for (const BoundaryCase& c : cases) {
+      seed("qsa prefill tc cols bits", hd, s.G, s.fp8, s.gated, s.ld_pad, c.base, c.R, c.zero_scale_rows);
+      const SparseIndex ix = make_ix(c.group, c.keep);
+      TestKv tkv = make_test_kv(c.base + c.R, nkv, hd, s.fp8, c.zero_scale_rows);
+      std::vector<int> sel(size_t(c.R) * c.keep);
+      std::vector<std::vector<int>> keys(size_t(c.R));
+      for (int r = 0; r < c.R; ++r) {
+        const int q_pos = c.base + r, groups = (q_pos + 1) / c.group;
+        const std::vector<int> g = random_groups(groups, c.keep, std::max(0, groups - 1));
+        std::copy(g.begin(), g.end(), sel.begin() + ptrdiff_t(r) * c.keep);
+        keys[size_t(r)] = qsa_row_keys(q_pos, c.group, c.keep, &sel[size_t(r) * c.keep]);
+      }
+      const size_t n = size_t(c.R) * row;
+      const Vec q = randv(n), gate = randv(size_t(c.R) * ld);
+      float* dq = up(q);
+      float* dg = s.gated ? up(gate) : nullptr;
+      int* dsel = upload_values(sel.data(), sel.size());
+      float* out_tc = dev<float>(n);
+      float* out_ref = dev<float>(n);
+      DevParams* p = params(c.base);
+
+      CK(cudaMemset(out_tc, 0xff, n * sizeof(float)));
+      CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
+      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_tc, 0, c.R, p, nullptr, 0, nullptr, 1,
+                             true);
+      // Untouched 1-part single-split decode TC kernel shares the exact 16-key tile arithmetic.
+      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, c.R, p, nullptr, 0, nullptr, 1,
+                             false, nullptr, {}, {}, 1);
+      const std::string tag = std::to_string(nh) + "/" + std::to_string(nkv) + "x" + std::to_string(hd) +
+                              (s.fp8 ? " FP8" : " FP16") + (s.gated ? "" : " nogate") +
+                              (s.ld_pad ? " pad" : "") + " base=" + std::to_string(c.base) +
+                              " R=" + std::to_string(c.R) + (c.zero_scale_rows ? " zsc" : "");
+      expect_bits("prefill TC cols == 1-part ref (" + tag + ")", out_tc, out_ref, n);
+
+      // Float64 reference on boundary rows (first, last, tile edges, dense/sparse cut).
+      std::vector<int> sample;
+      for (int r = 0; r < c.R; ++r) {
+        const int cnt = int(keys[size_t(r)].size()), grps = (c.base + r + 1) / c.group;
+        if (r == 0 || r == c.R - 1 || cnt % 16 <= 1 || cnt % 16 == 15 || grps == c.keep || grps == c.keep + 1)
+          sample.push_back(r);
+      }
+      std::vector<std::vector<int>> skeys;
+      Vec sq, sg, got_s;
+      const Vec got_all = down(out_tc, n);
+      for (int r : sample) {
+        skeys.push_back(keys[size_t(r)]);
+        sq.insert(sq.end(), q.begin() + ptrdiff_t(size_t(r) * row), q.begin() + ptrdiff_t(size_t(r + 1) * row));
+        if (s.gated)
+          sg.insert(sg.end(), gate.begin() + ptrdiff_t(size_t(r) * ld),
+                    gate.begin() + ptrdiff_t(size_t(r) * ld + row));
+        got_s.insert(got_s.end(), got_all.begin() + ptrdiff_t(size_t(r) * row),
+                     got_all.begin() + ptrdiff_t(size_t(r + 1) * row));
+      }
+      const Vec want_f64 = qsa_attend_ref(tkv, nh, nkv, hd, sq, s.gated ? &sg : nullptr, skeys);
+      expect("prefill TC cols vs float64 (" + tag + ")", got_s, want_f64, 3e-3);
+
+      free_kv(tkv.ref);
+      for (float* b : {dq, dg, out_tc, out_ref})
+        if (b) CK(cudaFree(b));
+      CK(cudaFree(dsel));
+      CK(cudaFree(p));
+    }
+  }
+
+  // Long sparse rows (keep = 512, count = 2048..2051, n_tiles = 128..129): exact bitwise match against 1-part ref,
+  // Contract K across single rows and irregular slices/splits, and exact parity through QSA cache cells (slots, spill,
+  // ring).
+  struct LongShape {
+    int hd, G;
+    bool fp8;
+  };
+  constexpr int keep = 512, group = 4, base = 2200, R = 67;
+  for (const LongShape& s : {LongShape{256, 8, true}, LongShape{256, 8, false}, LongShape{128, 6, true},
+                             LongShape{256, 4, true}}) {
+    seed("qsa prefill tc cols slices", s.hd, s.G, s.fp8);
+    const int nh = s.G * nkv, hd = s.hd, ld = nh * hd;
+    const size_t row = size_t(nh) * hd, n = size_t(R) * row;
+    const SparseIndex ix = make_ix(group, keep);
+    TestKv tkv = make_test_kv(base + R, nkv, hd, s.fp8);
+    std::vector<int> sel(size_t(R) * keep);
+    for (int r = 0; r < R; ++r) {
+      const int groups = (base + r + 1) / group;
+      const std::vector<int> g = random_groups(groups, keep, groups - 1);
+      std::copy(g.begin(), g.end(), sel.begin() + ptrdiff_t(r) * keep);
+    }
+    float* dq = up(randv(n));
+    float* dg = up(randv(n));
+    int* dsel = upload_values(sel.data(), sel.size());
+    float* out_full = dev<float>(n);
+    float* out_ref = dev<float>(n);
+    float* out_other = dev<float>(n);
+    DevParams* p = params(base);
+    const std::string tag =
+        std::to_string(nh) + "/" + std::to_string(nkv) + "x" + std::to_string(hd) + (s.fp8 ? " FP8" : " FP16");
+
+    CK(cudaMemset(out_full, 0xff, n * sizeof(float)));
+    CK(cudaMemset(out_ref, 0xff, n * sizeof(float)));
+    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_full, 0, R, p, nullptr, 0, nullptr, 1, true);
+    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_ref, 0, R, p, nullptr, 0, nullptr, 1, false,
+                           nullptr, {}, {}, 1);
+    expect_bits("prefill TC cols keep=512 == 1-part ref (" + tag + ")", out_full, out_ref, n);
+
+    size_t slice_bad = 0;
+    for (int r : {0, 1, 2, 3, 15, 16, 33, R - 1}) {
+      CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
+      qsa_selected_attention(ix, dsel + size_t(r) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, r, 1, p, nullptr,
+                             0, nullptr, 1, true);
+      slice_bad += differing_bits(out_other + size_t(r) * row, out_full + size_t(r) * row, row);
+    }
+    const int slices[][2] = {{0, 17}, {3, 19}, {17, 29}, {46, 21}};
+    for (const auto& sl : slices) {
+      CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
+      qsa_selected_attention(ix, dsel + size_t(sl[0]) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, sl[0], sl[1],
+                             p, nullptr, 0, nullptr, 1, true);
+      slice_bad += differing_bits(out_other + size_t(sl[0]) * row, out_full + size_t(sl[0]) * row, size_t(sl[1]) * row);
+    }
+    CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
+    qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, 0, 32, p, nullptr, 0, nullptr, 1,
+                           true);
+    qsa_selected_attention(ix, dsel + size_t(32) * keep, dq, tkv.ref, nh, nkv, hd, dg, ld, out_other, 32, R - 32, p,
+                           nullptr, 0, nullptr, 1, true);
+    slice_bad += differing_bits(out_other, out_full, n);
+    std::printf("  %-4s %-64s %zu differ\n", slice_bad ? "FAIL" : "ok",
+                ("prefill TC cols slices/splits 1..67 (" + tag + ")").c_str(), slice_bad);
+    if (slice_bad) ++g_fail;
+
+    QsaCells cells = qsa_cells(tkv, nkv, hd, group, (keep + 1) * group, 2 * group, base, R, sel);
+    CK(cudaMemset(out_other, 0xff, n * sizeof(float)));
+    qsa_selected_attention(ix, dsel, dq, cells.kv, nh, nkv, hd, dg, ld, out_other, 0, R, p, nullptr, 0, nullptr, 1,
+                           true, cells.map, cells.far);
+    expect_bits("prefill TC cols cache cells (" + tag + ": " + std::to_string(cells.slotted) + " slots " +
+                    std::to_string(cells.spilled) + " spill " + std::to_string(cells.ringed) + " ring)",
+                out_other, out_full, n);
+    if (!cells.slotted || !cells.spilled) {
+      std::printf("  FAIL prefill TC cols cache cells (%s): expected both slots and spill\n", tag.c_str());
+      ++g_fail;
+    }
+
+    free_kv(cells.kv);
+    free_kv(cells.far);
+    CK(cudaFree(cells.map));
+    free_kv(tkv.ref);
+    for (float* b : {dq, dg, out_full, out_ref, out_other}) CK(cudaFree(b));
+    CK(cudaFree(dsel));
+    CK(cudaFree(p));
+  }
+  CK(cudaFree(ones));
 }
 
 // The decode / narrow selected attention on the tensor cores (k_qsa_attend_decode_tc_cols: qsa_selected_attention's
