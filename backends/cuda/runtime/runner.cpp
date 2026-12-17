@@ -586,11 +586,18 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   if (!s) return no_sequence("prefill_ex");
   // The pass's PLE rows off the device (including any early prefetch from prefill_prefetch, ABI 125) are released
   // however this call ends, except when an intermediate pass completes cleanly and keeps an early-prefetched tail
-  // alive for the next pass of the same prompt (finish_prefill_pass).
+  // alive for the next pass of the same prompt (finish_prefill_pass).  `taken`: the offer the pass took from the
+  // read-ahead (PlePrefetcher::offer: its rows' key, the positions they cover, their completion and host lease), whose
+  // lease ends here with the rows (or passes to the kept tail).
   struct PleRows {
     flyx_seq* s;
     bool keep_tail = false;
+    flyx::cuda::PlePrefetcher::Offer taken{};
     ~PleRows() {
+      if (s->m->verbose && taken.rows > 0)
+        std::fprintf(stderr, "flyx-cuda: PLE offer [%d, +%d): cover %d, %d rows read ahead (io %d), %.1f KiB lease\n",
+                     int(taken.pos0), int(taken.rows), int(taken.cover), int(taken.covered), int(taken.io),
+                     double(taken.host_lease_bytes) / 1024.0);
       if (keep_tail) s->ple_prefetch.finish_prefill_pass(s->position);
       else s->ple_prefetch.end_prefill();
     }
@@ -633,9 +640,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     std::vector<int> boundaries;
     if (layout_known && layer_major_rows_of(p) > 0 && n > layer_major_rows_of(p))
       boundaries = layer_major_boundaries(n, layer_major_of(p), s->position);
-    s->ple_prefetch.begin_prefill(s->m, s->position, in->tokens, n, in->prev_tokens, in->n_prev_tokens,
-                                  boundaries.empty() ? nullptr : boundaries.data(),
-                                  boundaries.empty() ? 0 : int(boundaries.size()) - 1);
+    ple_rows.taken = s->ple_prefetch.begin_prefill(s->m, s->position, in->tokens, n, in->prev_tokens,
+                                                   in->n_prev_tokens, boundaries.empty() ? nullptr : boundaries.data(),
+                                                   boundaries.empty() ? 0 : int(boundaries.size()) - 1);
     if (!lock.owns_lock()) lock.lock();
     if (device_lost()) return fail_device_lost();  // A slab resize may have failed while we waited.
     const int sub_rows = layer_major_rows_of(p);

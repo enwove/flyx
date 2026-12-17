@@ -86,13 +86,49 @@ class PlePrefetcher {
   // begin_prefill reuses matching batches with zero re-hash or re-read.  Best-effort: never throws.
   void prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
                        const int32_t* prev_tokens, int32_t n_prev) noexcept;
+
+  // ---- The offer a read-ahead makes a consumer (MEMORY_SCHEDULE.md §3: offer(rows_key, positions, io_completion,
+  // host_lease)) ----
+  // Which rows a read holds: the table (a lane's block), the read (a generation stamped when it was issued: a later
+  // read of the same positions is another) and the input it hashed (its tokens and n-gram history, FNV-1a).  Matching
+  // still compares the positions, tokens and history themselves (matches_range): the key names, it proves nothing.
+  struct RowsKey {
+    int block = -1;
+    uint64_t generation = 0;
+    uint64_t content = 0;
+    bool operator==(const RowsKey&) const = default;
+  };
+  // A covering read's completion as the host knows it without waiting: none (no read), reading (issued, not every
+  // slice yet waited for), complete (every slice waited for, rows on the host), failed (the session's latch is set).
+  enum class IoStatus : uint8_t { none = 0, reading = 1, complete = 2, failed = 3 };
+  // How much of a range a read-ahead covers: none of it, a prefix (the consumer reads the rest), or all of it.
+  enum class Cover : uint8_t { miss = 0, prefix = 1, full = 2 };
+  // What the read-ahead offers a prefill range [pos0, pos0 + rows): the rows [pos0, pos0 + covered) it holds (all of
+  // them for full, a prefix for prefix, none for a miss), their completion, and the host bytes their reads hold
+  // (host_lease_bytes: the lease goes with the rows, never a bare pointer; a dropped offer still waits for its reads
+  // in flight before those bytes are given back: PassRows::reset).  Over several lanes: the least cover and the
+  // furthest-behind completion of any lane, their leases summed, the first lane's key.
+  struct Offer {
+    RowsKey key;
+    Cover cover = Cover::miss;
+    IoStatus io = IoStatus::none;
+    int32_t pos0 = 0, rows = 0, covered = 0;
+    size_t host_lease_bytes = 0;
+  };
+  // The offer for a prefill of n rows at pos0 (tokens, prev_tokens as begin_prefill takes them), without changing
+  // anything: a lookahead read not yet promoted counts where it continues the current one.  Never throws.
+  Offer offer(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
+              int32_t n_prev) const noexcept;
+  // The host bytes every read the prefetcher holds takes (a pass's and its lookahead's, every lane).
+  size_t host_lease_bytes() const noexcept;
   // A prefill pass of n rows at pos0: tokens[0 .. n), prev_tokens the n_prev tokens right before pos0 (the last at
   // pos0 - 1; may be null).  A lane whose rows the host cannot hash (pos0 > 0 with fewer than its n-gram history) is
   // left to materialize's device hash.  sub_bounds: a layer-major pass's sub-passes, n_subs + 1 row offsets from 0 to n
   // (layer_major_boundaries), its rows then read sub-pass by sub-pass; null (or bounds that are not) reads them as one.
   // Where the reads are cut changes only when a sub-pass waits for its rows, never which rows it gets.
-  void begin_prefill(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
-                     int32_t n_prev, const int* sub_bounds = nullptr, int n_subs = 0);
+  // Returns the offer it took (offer(), before any read it issued itself): what the read-ahead gave the pass.
+  Offer begin_prefill(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
+                      int32_t n_prev, const int* sub_bounds = nullptr, int n_subs = 0);
   // The PLE rows of a prefill pass or sub-pass (ps.rows at the session's position) into ps.v.b.ple_embed.  A failed
   // read sets the session's latch and leaves the rows as they were: the pass's caller reports it.
   void materialize(const Pass& ps, const PleBlock& b);
@@ -133,6 +169,8 @@ class PlePrefetcher {
     uint64_t dropped_failed = 0;      // batches dropped after a failed read
     uint64_t consumer_waits = 0;      // slice waits by the PLE block (each slice is waited for once)
     uint64_t consumer_wait_ns = 0;
+    uint64_t offered_rows = 0;        // lane rows passes took from read-ahead offers (begin_prefill)
+    uint64_t offered_lease_bytes = 0; // the host bytes those offers' reads held when taken
   };
   const Stats& stats() const noexcept { return stats_; }
   void reset_stats() noexcept { stats_ = {}; }
@@ -173,6 +211,8 @@ class PlePrefetcher {
     bool active = false;
     bool early_prefetched = false;
     int32_t pos0 = 0, rows = 0;
+    uint64_t generation = 0;  // stamped at issue (RowsKey)
+    uint64_t content = 0;     // the hashed input's digest, early reads only (RowsKey)
     std::vector<int32_t> prefetched_tokens;  // tokens [pos0, pos0 + rows) hashed by prefetch_prompt
     std::vector<int32_t> prefetched_prev;    // last min(pos0, ngram - 1) preceding tokens hashed by prefetch_prompt
     std::vector<int32_t> local_ids;
@@ -213,6 +253,16 @@ class PlePrefetcher {
                          const int* ends, int n_ends);
   static bool matches_range(const PassRows& p, int32_t history, int32_t pos0, const int32_t* tokens, int32_t n,
                             const int32_t* prev_tokens, int32_t given) noexcept;
+  // One lane's offer for [pos0, pos0 + n) (history: the n-gram history its rows need, given: what the caller gave):
+  // `pass` alone, or `pass`'s prefix continued by `next` (contiguous), or `pass`'s prefix only.  Changes nothing.
+  Offer lane_offer(const Lane& lane, int32_t history, int32_t ngram, int32_t pos0, const int32_t* tokens, int32_t n,
+                   const int32_t* prev_tokens, int32_t given) const noexcept;
+  IoStatus io_of(const PassRows& p) const noexcept;
+  // Folds one lane's offer into `all` (first: the first lane's): the least cover and covered rows, the furthest-behind
+  // completion, the leases summed, the first lane's key.
+  static void merge_offer(Offer& all, const Offer& o, bool first) noexcept;
+  // Promotes `next` to `pass` where `pass` no longer reaches pos0 and `next` does.
+  static void promote_next(Lane& lane, int32_t pos0) noexcept;
   // Waits for the slices of `p` up to the one row end - 1 lies in. False (the session's latch set, `p` dropped so no
   // later pass can take its rows) when a read failed.
   bool ensure_collected(Lane& lane, PassRows& p, int64_t end) noexcept;
@@ -233,6 +283,7 @@ class PlePrefetcher {
   cudaEvent_t fork_ = nullptr, join_ = nullptr;
   bool side_queued_ = false;  // round work queued directly on side_ since it was last drained
   Stats stats_;
+  uint64_t generation_ = 0;   // the last read's RowsKey::generation
   std::vector<int32_t> ids_;  // a pass's ids on the host (n * heads), reused
 };
 

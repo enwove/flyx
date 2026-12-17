@@ -8822,21 +8822,44 @@ void test_ple_prefetch_cross_pass_double_buffer() {
 
   // Case A: 2-pass reuse — prefetch [0, 64), run Pass 1 [0, 32) in two sub-passes, keep tail via finish_prefill_pass,
   // then prefetch+run Pass 2 [32, 64) with ZERO extra PackedRows batches or disk reads.
+  using Offer = PlePrefetcher::Offer;
   store->reset_stats();
+  EXPECT(seq.ple_prefetch.offer(&m, 0, tokens.data(), 32, nullptr, 0).cover == PlePrefetcher::Cover::miss);
   seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 64, nullptr, 0);
   EXPECT(store->stats().batches == 1);
+  // The read-ahead's offer: [0, 32) whole, its read's key and lease; [0, 80) only its first 64 rows; other tokens none.
+  const Offer early = seq.ple_prefetch.offer(&m, 0, tokens.data(), 32, nullptr, 0);
+  EXPECT(early.cover == PlePrefetcher::Cover::full && early.covered == 32 && early.pos0 == 0 && early.rows == 32);
+  EXPECT(early.key.block == 0 && early.key.generation != 0 && early.key.content != 0);
+  EXPECT(early.io == PlePrefetcher::IoStatus::reading && early.host_lease_bytes > 0);
+  EXPECT(early.host_lease_bytes == seq.ple_prefetch.host_lease_bytes());
+  const Offer longer = seq.ple_prefetch.offer(&m, 0, tokens.data(), kTotalToks, nullptr, 0);
+  EXPECT(longer.cover == PlePrefetcher::Cover::prefix && longer.covered == 64 && longer.key == early.key);
+  std::vector<int32_t> other(tokens.begin(), tokens.begin() + 32);
+  other[5] ^= 1;
+  const Offer changed = seq.ple_prefetch.offer(&m, 0, other.data(), 32, nullptr, 0);
+  EXPECT(changed.cover == PlePrefetcher::Cover::miss && changed.covered == 0 && changed.host_lease_bytes == 0);
+  EXPECT(store->stats().batches == 1);  // offers read nothing
   const int subs_a[3] = {0, 16, 32};
-  seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 32, nullptr, 0, subs_a, 2);
+  const Offer taken = seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 32, nullptr, 0, subs_a, 2);
+  EXPECT(taken.cover == PlePrefetcher::Cover::full && taken.key == early.key);
   EXPECT(store->stats().batches == 1);
   verify_materialize(0, 16, tokens.data(), nullptr, 0);
   verify_materialize(16, 16, tokens.data() + 16, tokens.data(), 16);
   seq.ple_prefetch.finish_prefill_pass(32);
+  // The kept tail: the same read, now waited for.
+  const Offer kept = seq.ple_prefetch.offer(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
+  EXPECT(kept.cover == PlePrefetcher::Cover::full && kept.key == early.key &&
+         kept.io == PlePrefetcher::IoStatus::complete);
 
   seq.ple_prefetch.prefetch_prompt(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
   seq.ple_prefetch.begin_prefill(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
   EXPECT(store->stats().batches == 1);  // zero re-read on Pass 2!
   verify_materialize(32, 32, tokens.data() + 32, tokens.data() + 24, 8);
   seq.ple_prefetch.end_prefill();
+  EXPECT(seq.ple_prefetch.host_lease_bytes() == 0);  // the lease ends with the rows
+  EXPECT(seq.ple_prefetch.offer(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8).cover ==
+         PlePrefetcher::Cover::miss);
 
   // Case B: 3-pass double-buffered lookahead (`pass` + `next`) with boundary straddling and promotion.
   // Prefetch [0, 48) -> Pass 1 [0, 24) -> finish(24) -> prefetch [24, 72) queues ONLY [48, 72) into `next` ->
@@ -8851,6 +8874,10 @@ void test_ple_prefetch_cross_pass_double_buffer() {
 
   seq.ple_prefetch.prefetch_prompt(&m, 24, tokens.data() + 24, 48, tokens.data() + 16, 8);
   EXPECT(store->stats().batches == 2);  // `pass` kept [24, 48), `next` queued [48, 72)
+  // The straddling pass's offer: `pass`'s prefix continued by `next`, both leases.
+  const Offer straddle = seq.ple_prefetch.offer(&m, 24, tokens.data() + 24, 32, tokens.data() + 16, 8);
+  EXPECT(straddle.cover == PlePrefetcher::Cover::full && straddle.covered == 32);
+  EXPECT(straddle.host_lease_bytes == seq.ple_prefetch.host_lease_bytes());
   seq.ple_prefetch.begin_prefill(&m, 24, tokens.data() + 24, 32, tokens.data() + 16, 8);
   EXPECT(store->stats().batches == 2);  // straddling [24, 56) reuses `pass` + `next` with zero extra batch!
   verify_materialize(24, 32, tokens.data() + 24, tokens.data() + 16, 8);
