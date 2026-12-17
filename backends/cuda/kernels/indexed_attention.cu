@@ -2460,17 +2460,20 @@ __device__ __forceinline__ void qsa_union_cp_async4(void* smem, const void* gmem
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(s), "l"(gmem));
 }
 
+// FP8_MMA's code below sm_90 is never launched (qsa_union_e4m3_loaded: sm_89's e4m3 sums are not float32's): a trap
+// there.  The binary16 body (FP8_MMA false, kQsaUnionFp8Mma) is compiled for every code.
 template <int HD, bool FP8_MMA>
 __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_union(
     SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
     const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv, const float* __restrict__ gate, int ld,
     float* __restrict__ out, int first, int n, const DevParams* p) {
   static_assert(HD == 256, "BlockUnion prefill: head dim 256");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  constexpr bool E4M3 = FP8_MMA;
-#else
-  constexpr bool E4M3 = false;  // never launched so (qsa_union_e4m3_loaded): sm_89's e4m3 sums are not float32's
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  if constexpr (FP8_MMA) {
+    __trap();
+  } else {
 #endif
+  constexpr bool E4M3 = FP8_MMA;
   constexpr unsigned kAll = 0xffffffffu;
   constexpr int NT = kQsaUnionRows * 32;
   constexpr int KT = E4M3 ? 32 : 16;       // keys a tile
@@ -2972,6 +2975,9 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
         orow[d] = val;
       }
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+  }
+#endif
 }
 
 // Decode / narrow GQA Split-K selected attention on the tensor cores (KernelOptions::rows_mma; G <= 8, HD 128 or 256):
