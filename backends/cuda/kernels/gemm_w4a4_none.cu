@@ -57,6 +57,10 @@ bool gemm_i8_row_tma_bf16(const int8_t*, const float*, const int8_t*, const floa
                           cudaStream_t, int) {
   return false;
 }
+bool gemm_i8_row_tma_hc_down_split(const int8_t*, const float*, const int8_t*, const float*, int, int, int, float*,
+                                   int8_t*, float*, float*, int, cudaStream_t) {
+  return false;
+}
 size_t moe_a4_bytes(int, int) { return 0; }
 void moe_quant_a4(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_quant_a4_bf16(const bf16*, int, int, int, uint8_t*, const Launch&) { std::abort(); }

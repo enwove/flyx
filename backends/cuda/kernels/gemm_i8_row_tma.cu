@@ -22,6 +22,9 @@
 //   - k_gemm_i8_row_64x128: 5 warps (160 threads), 2 x 2 consumer warps of 32 x 64 (MI=2, NI=8), 4 stages of 12 KiB,
 //     2 CTAs/SM: narrow N (a Hyper-Connection's down/inject, QSA's index projection) and grids too small for the wide
 //     tile's waves.
+//   - k_gemm_i8_row_hc_down_split: a Hyper-Connection's down/inject (256 + streams columns) as one 128 x 264 tile,
+//     10 warps (the wide tile's 8, an inject warp, the producer), A read once, hc_down_split's silu and act's per-row
+//     INT8 in the epilogue.
 // Also here: Q8_0 -> per-row INT8 repacking of W and of A (one pass over the codes, a warp a row), and float32 rows to
 // per-row INT8.
 #include <cuda.h>
@@ -54,8 +57,8 @@ static_assert(sizeof(TmaMap) == sizeof(CUtensorMap), "a map argument is the driv
 struct Params {
   TmaMap a, w;               // A [M][K] (boxes of BT rows x 64 bytes), W [N][K] (BN rows x 64 bytes)
   const float* a_rs;         // [M], written by the kernel before (plain loads after pdl_wait)
-  const float* w_rs;         // [N]
-  float* y;                  // [M][ldy] (!OUT_BF16)
+  const float* w_rs;         // [N], possibly also from the kernel before (plain loads too)
+  float* y;                 // [M][ldy] (!OUT_BF16)
   bf16* y16;                 // [M][ldy] (OUT_BF16)
   int ldy, M, N, K, tiles_m, tiles_n, accumulate;
 };
@@ -108,6 +111,14 @@ __device__ __forceinline__ int tid_now() {
   int v;
   asm volatile("mov.u32 %0, %%tid.x;" : "=r"(v));
   return v;
+}
+// The 128 threads of row half wm (warps 4 wm..4 wm + 3) meet at named barrier 1 + wm, an immediate (a register id
+// would make ptxas reserve all 16).  wm is warp-uniform.
+__device__ __forceinline__ void half_bar(int wm) {
+  if (wm == 0)
+    asm volatile("bar.sync 1, 128;" ::: "memory");
+  else
+    asm volatile("bar.sync 2, 128;" ::: "memory");
 }
 // c += a b (16 x 32 int8 by 32 x 8 int8, int32 sums in place)
 __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -266,7 +277,8 @@ __device__ __forceinline__ void gemm_i8_row_body(const Params& p) {
       const int c = c0 + ni * 8;
       if (c >= p.N) continue;
       const bool pair = c + 1 < p.N;
-      const float dw0 = __ldg(p.w_rs + c), dw1 = pair ? __ldg(p.w_rs + c + 1) : 0.f;
+      // Plain loads, never __ldg: w_rs may come from the kernel before (i8_row_repack_w_q8_0 in the same stream).
+      const float dw0 = p.w_rs[c], dw1 = pair ? p.w_rs[c + 1] : 0.f;
 #pragma unroll
       for (int mi = 0; mi < MI; ++mi)
 #pragma unroll
@@ -311,6 +323,283 @@ __global__ void __launch_bounds__(160, 2) k_gemm_i8_row_64x128(const __grid_cons
   gemm_i8_row_body<64, 128, 2, 2, 4, OUT_BF16>(p);
 }
 constexpr size_t kSmemWide = kSmemBytes<128, 256, 4>, kSmemNarrow = kSmemBytes<64, 128, 4>;
+
+// ---- a Hyper-Connection's down/inject projection with its split fused ----
+// W [256 + streams][K] in one pass over A: 128-row tiles of all 256 + streams columns, so A is read once (the
+// 64 x 128 tile reads it three times for N = 260).  10 warps (320 threads, 168 registers a thread as 9 warps get:
+// two of the SM's register-file quarters hold 3 of them): warps 0..7 the 128 x 256 tile's consumers exactly as
+// k_gemm_i8_row_128x256's (2 x 4 of 64 x 64), warp 8 the inject columns (128 x 8, its A fragments from the same
+// stage, W's 8 inject rows one ldmatrix.x4 a stage), warp 9's lane 0 the TMA producer (A's 128 rows, W's 256 rank
+// rows, its 8 inject rows: past streams they land as zeros).  The epilogue writes act = silu(val / streams) (float32
+// and/or per-row INT8, k_i8_row_quant_f32's rounding over the row's 256 values) and inject = val.
+constexpr int kDownRank = 256, kDownMaxStreams = 8, kDownStages = 4;
+struct DownSplitParams {
+  TmaMap a, w, w_inj;    // A [M][K] (128-row boxes), W's rank rows [256][K] (256-row boxes), inject rows (8-row boxes)
+  const float* a_rs;     // [M]
+  const float* w_rs;     // [256 + streams]
+  float* act;            // [M][256] or null
+  int8_t* act_i8;        // [M][256] or null (WRITE_I8)
+  float* act_rs;         // [M] (WRITE_I8)
+  float* inject;         // [M][streams] or null
+  int M, K, streams, tiles_m;
+};
+struct DownSplitSmem {
+  uint8_t a[kDownStages][128 * kBK];
+  uint8_t w[kDownStages][kDownRank * kBK];
+  uint8_t w_inj[kDownStages][kDownMaxStreams * kBK];  // 512 bytes a stage: the swizzle's period
+  unsigned long long full[kDownStages], empty[kDownStages];
+  float row_max[2][8][4];  // [wm][g][wn]: a consumer warp's largest |act| of its 16 columns of row g of a step
+};
+constexpr size_t kSmemDownSplit = sizeof(DownSplitSmem) + kAlign;
+static_assert(kSmemDownSplit <= 101376, "the fused down/inject tile fits in a block's shared memory");
+static_assert(offsetof(DownSplitSmem, w_inj) % kAlign == 0 && offsetof(DownSplitSmem, row_max) % 16 == 0,
+              "the inject stages start on the swizzle's period; a row's four maxima load as one float4");
+
+template <bool WRITE_I8>
+__global__ void __launch_bounds__(320, 1) k_gemm_i8_row_hc_down_split(const __grid_constant__ DownSplitParams p) {
+  constexpr int BT = 128, BN = kDownRank, WN = 4, MI = 4, NI = 8, kConsumers = 8, STAGES = kDownStages;
+  using S = DownSplitSmem;
+  extern __shared__ unsigned char raw[];
+  S& sm = *reinterpret_cast<S*>(raw + ((kAlign - (saddr(raw) & (kAlign - 1))) & (kAlign - 1)));
+  const unsigned sbase = saddr(&sm);
+  const int warp = int(threadIdx.x) >> 5, lane = int(threadIdx.x) & 31;
+  const int tiles = p.tiles_m, ktiles = p.K / kBK;
+
+  if (threadIdx.x == 0) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      mb_init(&sm.full[s], 1);
+      mb_init(&sm.empty[s], kConsumers + 1);  // the 8 rank warps and the inject warp
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  pdl_trigger();
+  pdl_wait();
+
+  if (warp == kConsumers + 1) {  // the producer warp
+    if (lane != 0) return;
+    int stage = 0;
+    unsigned phase = 0;
+    for (int i = int(blockIdx.x); i < tiles; i += int(gridDim.x)) {
+      for (int kt = 0; kt < ktiles; ++kt) {
+        mb_wait(&sm.empty[stage], phase ^ 1u);
+        mb_expect_tx(&sm.full[stage], unsigned(BT + BN + kDownMaxStreams) * kBK);
+        tma_2d(sm.a[stage], &p.a, kt * kBK, i * BT, &sm.full[stage]);
+        tma_2d(sm.w[stage], &p.w, kt * kBK, 0, &sm.full[stage]);
+        tma_2d(sm.w_inj[stage], &p.w_inj, kt * kBK, 0, &sm.full[stage]);
+        stage = (stage + 1) & (STAGES - 1);
+        phase ^= stage == 0 ? 1u : 0u;
+      }
+    }
+    return;
+  }
+
+  if (warp == kConsumers) {  // the inject warp: all 128 rows (MI = 8) by the 8 inject columns (NI = 1)
+    // A as the rank warps read it (rows mi 16 + (lane & 15), chunk 2 ks + (lane >> 4)); W's 8 inject rows as one
+    // ldmatrix.x4 a stage: lanes 8 j..8 j + 7 give matrix j's rows (lane & 7) at chunk j, so b4[0], b4[1] are step
+    // ks = 0's two k16 halves and b4[2], b4[3] step 1's.  Row r's chunk c sits at 16 (c ^ ((r >> 1) & 3)).
+    const unsigned xs = unsigned(lane >> 1) & 3u;
+    const unsigned a0 = sbase + unsigned(offsetof(S, a)) + unsigned(lane & 15) * kBK + ((unsigned(lane >> 4) ^ xs) << 4);
+    const unsigned bi = sbase + unsigned(offsetof(S, w_inj)) + unsigned(lane & 7) * kBK +
+                        ((unsigned(lane >> 3) ^ xs) << 4);
+    unsigned it = 0;
+    for (int i = int(blockIdx.x); i < tiles; i += int(gridDim.x)) {
+      int acc[8][4];
+#pragma unroll
+      for (int mi = 0; mi < 8; ++mi)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[mi][e] = 0;
+      for (int kt = 0; kt < ktiles; ++kt, ++it) {
+        const unsigned stage = it & unsigned(STAGES - 1);
+        mb_wait(&sm.full[stage], (it / STAGES) & 1u);
+        uint32_t b4[4];
+        ldsm_x4(b4, bi + stage * unsigned(kDownMaxStreams * kBK));
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+          const unsigned a_s = (a0 + stage * unsigned(BT * kBK)) ^ unsigned(32 * ks);
+#pragma unroll
+          for (int mi = 0; mi < 8; ++mi) {
+            uint32_t af[4];
+            ldsm_x4(af, a_s + unsigned(mi * 16 * kBK));
+            if (ks == 1 && mi == 7) {
+              asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+              __syncwarp();
+              if ((tid_now() & 31) == 0) mb_arrive(&sm.empty[stage]);
+            }
+            mma_s8(acc[mi], af, b4[2 * ks], b4[2 * ks + 1]);
+          }
+        }
+      }
+      if (!p.inject) continue;
+      // Thread (g, t): rows 16 mi + g (+ 8), columns 2 t, 2 t + 1; w_rs read only within its 256 + streams entries.
+      const int l = tid_now() & 31, g = l >> 2, t = l & 3, c = 2 * t;
+      const float dw0 = c < p.streams ? p.w_rs[kDownRank + c] : 0.f;
+      const float dw1 = c + 1 < p.streams ? p.w_rs[kDownRank + c + 1] : 0.f;
+#pragma unroll
+      for (int mi = 0; mi < 8; ++mi)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int r = i * BT + mi * 16 + 8 * h + g;
+          if (r >= p.M) continue;
+          const float da = p.a_rs[r];
+          float* dst = p.inject + size_t(r) * p.streams + c;
+          if (c < p.streams) dst[0] = __fmul_rn(__int2float_rn(acc[mi][2 * h]), __fmul_rn(da, dw0));
+          if (c + 1 < p.streams) dst[1] = __fmul_rn(__int2float_rn(acc[mi][2 * h + 1]), __fmul_rn(da, dw1));
+        }
+    }
+    return;
+  }
+
+  // The rank warps: k_gemm_i8_row_128x256's K loop (gemm_i8_row_body's addressing, n0 = 0).
+  unsigned a0, b0;
+  {
+    const int w = warp, l = lane, wm = w / WN, wn = w % WN;
+    const unsigned xs = unsigned(l >> 1) & 3u;
+    a0 = sbase + unsigned(offsetof(S, a)) + unsigned(wm * (16 * MI) + (l & 15)) * kBK + ((unsigned(l >> 4) ^ xs) << 4);
+    b0 = sbase + unsigned(offsetof(S, w)) + unsigned(wn * (8 * NI) + (l & 7) + ((l >> 4) << 3)) * kBK +
+         ((unsigned((l >> 3) & 1) ^ xs) << 4);
+  }
+
+  unsigned it = 0;
+  int acc[MI][NI][4];
+  for (int i = int(blockIdx.x); i < tiles; i += int(gridDim.x)) {
+    // A row half wholly past M stores nothing (its 4 warps alike: the tile spans every column), barrier duty only.
+    const bool active = i * BT + ((tid_now() >> 5) / WN) * (16 * MI) < p.M;
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) acc[mi][ni][e] = 0;
+
+    for (int kt = 0; kt < ktiles; ++kt, ++it) {
+      const unsigned stage = it & unsigned(STAGES - 1);
+      mb_wait(&sm.full[stage], (it / STAGES) & 1u);
+      if (active) {
+#pragma unroll
+        for (int ks = 0; ks < 2; ++ks) {
+          const unsigned a_s = (a0 + stage * unsigned(BT * kBK)) ^ unsigned(32 * ks);
+          const unsigned b_s = (b0 + stage * unsigned(BN * kBK)) ^ unsigned(32 * ks);
+          uint32_t bf[NI][2];
+#pragma unroll
+          for (int np = 0; np < NI / 2; ++np) {
+            uint32_t b4[4];
+            ldsm_x4(b4, b_s + unsigned(np * 16 * kBK));
+            bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1];
+            bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
+          }
+#pragma unroll
+          for (int mi = 0; mi < MI; ++mi) {
+            uint32_t af[4];
+            ldsm_x4(af, a_s + unsigned(mi * 16 * kBK));
+            if (ks == 1 && mi == MI - 1) {
+              asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+              __syncwarp();
+              if ((tid_now() & 31) == 0) mb_arrive(&sm.empty[stage]);
+            }
+#pragma unroll
+            for (int ni = 0; ni < NI; ++ni) mma_s8(acc[mi][ni], af, bf[ni][0], bf[ni][1]);
+          }
+        }
+      } else {
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncwarp();
+        if ((tid_now() & 31) == 0) mb_arrive(&sm.empty[stage]);
+      }
+    }
+    if (!active) continue;
+
+    // Thread (g, t) of warp (wm, wn): rows wm 64 + 16 mi + g (+ 8), columns wn 64 + 8 ni + 2 t (+ 1).  val as
+    // gemm_i8_row_body rounds it, act = silu(val / streams) as k_hc_down_split computes it.
+    const int te = tid_now(), wm = (te >> 5) / WN, wn = (te >> 5) % WN, g = (te & 31) >> 2, t = te & 3;
+    int r0 = i * BT + wm * (16 * MI) + g, c0 = wn * (8 * NI) + 2 * t;
+    asm volatile("" : "+r"(r0), "+r"(c0));
+    const float fs = float(p.streams);
+    if constexpr (!WRITE_I8) {
+      float da[MI][2];
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int r = r0 + mi * 16 + 8 * h;
+          da[mi][h] = r < p.M ? p.a_rs[r] : 0.f;
+        }
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const int c = c0 + ni * 8;
+        const float dw0 = p.w_rs[c], dw1 = p.w_rs[c + 1];
+#pragma unroll
+        for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            const int r = r0 + mi * 16 + 8 * h;
+            if (r >= p.M) continue;
+            const float v0 = __fmul_rn(__int2float_rn(acc[mi][ni][2 * h]), __fmul_rn(da[mi][h], dw0));
+            const float v1 = __fmul_rn(__int2float_rn(acc[mi][ni][2 * h + 1]), __fmul_rn(da[mi][h], dw1));
+            float* dst = p.act + size_t(r) * kDownRank + c;
+            const float2 o = make_float2(silu(v0 / fs), silu(v1 / fs));
+            if ((reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+              *reinterpret_cast<float2*>(dst) = o;
+            } else {
+              dst[0] = o.x, dst[1] = o.y;
+            }
+          }
+      }
+    } else {
+      // A step (mi, h) at a time: the row's 256 values lie across the 4 warps of this row half (16 each, 4 threads a
+      // warp), so the largest magnitude goes t through shuffles, wn through row_max, the 4 warps alone meeting at a
+      // named barrier (1 + wm; the inject and producer warps never wait on it).  The second barrier keeps row_max
+      // until every warp of the half has read it.
+#pragma unroll
+      for (int mi = 0; mi < MI; ++mi)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int r = r0 + mi * 16 + 8 * h;
+          const float da = r < p.M ? p.a_rs[r] : 0.f;
+          float v[NI][2];
+          float m = 0.f;
+#pragma unroll
+          for (int ni = 0; ni < NI; ++ni) {
+            const int c = c0 + ni * 8;
+            const float dw0 = p.w_rs[c], dw1 = p.w_rs[c + 1];
+            v[ni][0] = silu(__fmul_rn(__int2float_rn(acc[mi][ni][2 * h]), __fmul_rn(da, dw0)) / fs);
+            v[ni][1] = silu(__fmul_rn(__int2float_rn(acc[mi][ni][2 * h + 1]), __fmul_rn(da, dw1)) / fs);
+            m = fmaxf(m, fmaxf(fabsf(v[ni][0]), fabsf(v[ni][1])));
+          }
+          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+          if (t == 0) sm.row_max[wm][g][wn] = m;
+          half_bar(wm);
+          const float4 rm = *reinterpret_cast<const float4*>(sm.row_max[wm][g]);
+          const float dg = q8_scale_of(fmaxf(fmaxf(rm.x, rm.y), fmaxf(rm.z, rm.w)));
+          const float rcp = (dg > 0.f && dg <= 3.402823466e38f) ? __frcp_rn(dg) : 0.f;
+          if (r < p.M) {
+            if (wn == 0 && t == 0) p.act_rs[r] = dg;
+#pragma unroll
+            for (int ni = 0; ni < NI; ++ni) {
+              const int c = c0 + ni * 8;
+              bool ok0 = rcp > 0.f, ok1 = ok0;
+              int n0 = q8_of_rcp(v[ni][0], rcp, ok0), n1 = q8_of_rcp(v[ni][1], rcp, ok1);
+              if (!ok0) n0 = q8_of(v[ni][0], dg);
+              if (!ok1) n1 = q8_of(v[ni][1], dg);
+              *reinterpret_cast<uint16_t*>(p.act_i8 + size_t(r) * kDownRank + c) =
+                  uint16_t(uint32_t(uint8_t(int8_t(n0))) | (uint32_t(uint8_t(int8_t(n1))) << 8));
+              if (p.act) {
+                float* dst = p.act + size_t(r) * kDownRank + c;
+                if ((reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+                  *reinterpret_cast<float2*>(dst) = make_float2(v[ni][0], v[ni][1]);
+                } else {
+                  dst[0] = v[ni][0], dst[1] = v[ni][1];
+                }
+              }
+            }
+          }
+          half_bar(wm);
+        }
+    }
+  }
+}
 
 // ---- Q8_0 -> per-row INT8 ----
 
@@ -503,20 +792,24 @@ bool gemm_i8_row_tma_supported() {
       cudaGetLastError();
       return false;
     }
-    // Image 0 the wide tile's kernels, image 1 the narrow tile's, each given the shared memory it launches with.
+    // Image 0 the wide tile's kernels (and the fused down/inject ones), image 1 the narrow tile's, each given the
+    // shared memory it launches with.
     return gemm_q8_0_tma_probe_ok(
         major, minor, [] { return encode_fn() != nullptr; },
         [](int i) {
           cudaFuncAttributes a{};
           auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
-          return i == 0 ? has(k_gemm_i8_row_128x256<false>) && has(k_gemm_i8_row_128x256<true>)
+          return i == 0 ? has(k_gemm_i8_row_128x256<false>) && has(k_gemm_i8_row_128x256<true>) &&
+                              has(k_gemm_i8_row_hc_down_split<false>) && has(k_gemm_i8_row_hc_down_split<true>)
                         : has(k_gemm_i8_row_64x128<false>) && has(k_gemm_i8_row_64x128<true>);
         },
         [](int i) {
           auto set = [](auto k, size_t sm) {
             return cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(sm)) == cudaSuccess;
           };
-          return i == 0 ? set(k_gemm_i8_row_128x256<false>, kSmemWide) && set(k_gemm_i8_row_128x256<true>, kSmemWide)
+          return i == 0 ? set(k_gemm_i8_row_128x256<false>, kSmemWide) && set(k_gemm_i8_row_128x256<true>, kSmemWide) &&
+                              set(k_gemm_i8_row_hc_down_split<false>, kSmemDownSplit) &&
+                              set(k_gemm_i8_row_hc_down_split<true>, kSmemDownSplit)
                         : set(k_gemm_i8_row_64x128<false>, kSmemNarrow) &&
                               set(k_gemm_i8_row_64x128<true>, kSmemNarrow);
         },
@@ -579,6 +872,30 @@ bool gemm_i8_row_tma(const int8_t* A, const float* a_row_scale, const int8_t* W,
 bool gemm_i8_row_tma_bf16(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, bf16* y16,
                           int ld_y, int M, int N, int K, cudaStream_t st, int tile) {
   return launch_i8_row<true>(A, a_row_scale, W, w_row_scale, N, K, nullptr, y16, ld_y, M, false, st, tile);
+}
+
+bool gemm_i8_row_tma_hc_down_split(const int8_t* A, const float* a_row_scale, const int8_t* W,
+                                   const float* w_row_scale, int rank, int streams, int K, float* act_f32,
+                                   int8_t* act_i8, float* act_row_scale, float* inject_out, int M, cudaStream_t st) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  if (M < 1 || rank != kDownRank || streams < 1 || streams > kDownMaxStreams || K < kBK || K % kBK != 0 ||
+      K > kMaxK || !A || !W || !a_row_scale || !w_row_scale || !al16(A) || !al16(W) || (!act_f32 && !act_i8) ||
+      (act_i8 && (!act_row_scale || (reinterpret_cast<uintptr_t>(act_i8) & 3) != 0)) || !gemm_i8_row_tma_supported())
+    return false;
+  DownSplitParams p{};
+  // W's inject rows start 256 K bytes in: 16-byte aligned as W is (K a multiple of 64).
+  if (!map_codes(&p.a, A, K, M, 128) || !map_codes(&p.w, W, K, kDownRank, kDownRank) ||
+      !map_codes(&p.w_inj, W + size_t(kDownRank) * K, K, streams, kDownMaxStreams))
+    return false;
+  p.a_rs = a_row_scale, p.w_rs = w_row_scale;
+  p.act = act_f32, p.act_i8 = act_i8, p.act_rs = act_row_scale, p.inject = inject_out;
+  p.M = M, p.K = K, p.streams = streams, p.tiles_m = (M + 127) / 128;
+  const unsigned grid = unsigned(std::min<int64_t>(p.tiles_m, device_sm_count()));
+  if (act_i8)
+    k_gemm_i8_row_hc_down_split<true><<<grid, 320, kSmemDownSplit, st>>>(p);
+  else
+    k_gemm_i8_row_hc_down_split<false><<<grid, 320, kSmemDownSplit, st>>>(p);
+  return true;
 }
 
 }  // namespace flyx::cuda

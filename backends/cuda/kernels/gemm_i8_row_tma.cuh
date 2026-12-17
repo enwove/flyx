@@ -49,4 +49,15 @@ bool gemm_i8_row_tma(const int8_t* A, const float* a_row_scale, const int8_t* W,
 bool gemm_i8_row_tma_bf16(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, bf16* y16,
                           int ld_y, int M, int N, int K, cudaStream_t st, int tile = 0);
 
+// A Hyper-Connection's down/inject projection with hc_down_split fused, A read once: W [rank + streams][K] (rank rows
+// first, then the inject rows), w_row_scale [rank + streams], and val[r][c] the product gemm_i8_row_tma rounds.  For
+// c < rank: act = silu(val / streams) (k_hc_down_split's arithmetic) into act_f32 [M][rank] if given, and into
+// act_i8 [M][rank] with act_row_scale [M] if given, as i8_row_quant_f32 would quantize act_f32's rows.  For
+// c < streams: inject_out [M][streams] = val[r][rank + c], if given.  rank 256, 1 <= streams <= 8; K a multiple of
+// 64; A, W 16-byte aligned, act_i8 4-byte aligned.  One 10-warp CTA an SM over 128-row tiles of all rank + streams
+// columns.  false (nothing launched): the shape, the alignment or the GPU is not taken, or neither act output given.
+bool gemm_i8_row_tma_hc_down_split(const int8_t* A, const float* a_row_scale, const int8_t* W,
+                                   const float* w_row_scale, int rank, int streams, int K, float* act_f32,
+                                   int8_t* act_i8, float* act_row_scale, float* inject_out, int M, cudaStream_t st);
+
 }  // namespace flyx::cuda
