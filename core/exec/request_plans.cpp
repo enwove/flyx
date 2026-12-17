@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A request's prefill plan on the engine: its pass width (a per-request width override, set_pass_rows), the prefill
-// plan and pass ends it runs (a forced shape's or the load's), its admission (open_request, a forced shape's residency
-// moved first) and the facts its records carry.  The per-request plan switch and the prefill expert borrow are
-// retired: the unified paged resource planner owns every load's plan.
+// plan and pass ends it runs off the unified loop (the load's), its admission (open_request) and the facts its records
+// carry.  The per-request plan switch and the prefill expert borrow are retired: the unified paged resource planner
+// owns every load's plan.
 #include <algorithm>
 #include <climits>
 #include <optional>
@@ -14,12 +14,6 @@
 #include "core/session/session.h"
 
 namespace flyx {
-
-void Engine::isolate_plan_residency(std::string reason) {
-  // The caller holds the shape lock (shape_mu_) or is still loading the engine.
-  residency_isolated_reason_ = std::move(reason);
-  residency_isolated_.store(true, std::memory_order_release);
-}
 
 bool Engine::set_pass_rows(int rows, std::string* err) {
   if (rows == prefill_chunk_) return true;
@@ -123,22 +117,13 @@ void Engine::plan_update_session_room() {
   budget_.sessions_room = uint64_t(std::max<int64_t>(0, int64_t(room_at_load_) - weights - workspace));
 }
 
-flyx_plan* Engine::active_prefill_plan(const Session& s) const {
-  return owns_forced_shape(s) ? forced_.plan : plans_.prefill;
-}
+flyx_plan* Engine::active_prefill_plan(const Session&) const { return plans_.prefill; }
 
 int Engine::active_prefill_chunk(const Session& s) const {
-  if (owns_forced_shape(s)) return forced_.width;  // exactly the shape's width, narrower or wider than the load's
   return s.pass_rows();  // the engine's passes, no wider than the session's sequence was made for
 }
 
 int Engine::active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const {
-  if (owns_forced_shape(s)) {
-    // Passes of at most the shape's width from the alignment grid; the width is a multiple of the alignment
-    // (set_forced_shape), so every pass after the first starts where a fresh prefill would reproduce it.
-    const int start = pos / prefill_align_ * prefill_align_;
-    return std::min(tokens, start + forced_.width);
-  }
   return prefill_end(pos, tokens, next_cut, s.pass_rows());
 }
 
@@ -149,60 +134,17 @@ flyx_seq_limits Engine::pass_limits(Session& s, int prompt_end) const {
   return lim;
 }
 
-Engine::ShapeSessionLocks Engine::acquire_shape_session_locks(bool wait) {
-  ShapeSessionLocks out;
-  if (wait) {
-    out.shape = std::unique_lock<std::mutex>(shape_mu_);
-    out.session = std::unique_lock<std::recursive_mutex>(session_mu_);
-    return out;
-  }
-  out.shape = std::unique_lock<std::mutex>(shape_mu_, std::try_to_lock);
-  if (!out.shape.owns_lock()) return out;
-  out.session = std::unique_lock<std::recursive_mutex>(session_mu_, std::try_to_lock);
-  return out;
+std::unique_lock<std::recursive_mutex> Engine::acquire_admission_lock(bool wait) {
+  if (wait) return std::unique_lock<std::recursive_mutex>(session_mu_);
+  return std::unique_lock<std::recursive_mutex>(session_mu_, std::try_to_lock);
 }
 
-bool Engine::residency_isolated(std::string* reason) const {
-  if (!residency_isolated_.load(std::memory_order_acquire)) return false;
-  if (reason) {
-    std::lock_guard<std::mutex> lock(shape_mu_);
-    *reason = residency_isolated_reason_.empty() ? "residency isolated: torn residency split"
-                                                 : residency_isolated_reason_;
-  }
-  return true;
-}
-
-std::optional<int> Engine::open_request(Session& s, bool wait, std::string* note) {
-  // Holds the shape lock, then admission's, through a forced shape's move and the boundary.
-  ShapeSessionLocks locks = acquire_shape_session_locks(wait);
-  if (!locks.session.owns_lock()) return std::nullopt;
-  if (residency_isolated_.load(std::memory_order_acquire)) {
-    if (note) *note = residency_isolated_reason_;
-    s.discard_after_isolation(residency_isolated_reason_);
-    return FLYX_ERR_DEVICE;
-  }
-  if (forced_shape_active() && !owns_forced_shape(s)) {
-    if (forced_.return_due) {  // a return the last close could not make comes first (no request is open here)
-      std::string settle_note;
-      if (!settle_forced_return_locked(&settle_note)) {
-        if (note) *note = settle_note;
-        return FLYX_ERR_DEVICE;
-      }
-    }
-    if (const auto rc = begin_forced_shape_locked(s, note); rc && *rc != 0) return *rc;
-  }
+std::optional<int> Engine::open_request(Session& s, bool wait) {
+  const auto admission = acquire_admission_lock(wait);
+  if (!admission.owns_lock()) return std::nullopt;
   // Null-safe for tests driving admission on an unloaded engine; loaded
   // engines always have api_ here (identical behavior when loaded).
   return api_ && api_->request_boundary ? api_->request_boundary(s.seq(), 1) : 0;
-}
-
-bool Engine::settle_forced_return() {
-  ShapeSessionLocks locks = acquire_shape_session_locks(true);
-  if (forced_.return_due && forced_.owner.load(std::memory_order_acquire) == nullptr) {
-    std::string forced_note;
-    if (!settle_forced_return_locked(&forced_note)) log::warn("flyx: %s", forced_note.c_str());
-  }
-  return !residency_isolated_.load(std::memory_order_acquire);
 }
 
 }  // namespace flyx

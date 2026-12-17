@@ -60,23 +60,13 @@ void test_load_reservation() {
   check(!flat.pinned_peak_bytes && flat.device_pool_va_bytes == 128, "hand plan overrides even with zero pinned bytes");
 }
 
-void test_decode_keys() {
+void test_decode_pinned_reads() {
   Fixture f;
-  const auto cold = f.add(ObjectKind::expert_group, MiB);
+  f.add(ObjectKind::expert_group, MiB);
   const auto hot = f.add(ObjectKind::expert_group, MiB);
-  std::vector<double> prior{1, 100};
-  f.heat.set_layer_prior(0, prior);
   auto walk = plan::floor_plan(f.manifest);
   walk.keep = {plan::Keep::resident, plan::Keep::host_read};
-  auto keys = plan::load_decode_keys(f.manifest, walk, &f.heat);
-  check(keys.pinned.size() == 1 && keys.pinned.count(cold) && keys.off_gpu == keys.pinned,
-        "only the cold group needs pinned storage after ranking");
-  keys = plan::load_decode_keys(f.manifest, walk, nullptr);
-  check(keys.pinned.size() == 1 && keys.pinned.count(hot) && keys.off_gpu == keys.pinned,
-        "an explicit layout keeps the requested group on the device");
   walk.host_tier = {FLYX_RES_HOST_NONE, FLYX_RES_HOST_PAGEABLE};
-  keys = plan::load_decode_keys(f.manifest, walk, nullptr);
-  check(keys.pinned.empty() && keys.off_gpu.count(hot), "staged host reads are off-device without requiring pins");
   plan::UnifiedPlan decode;
   decode.manifest = std::make_shared<ResourceManifest>(f.manifest);
   decode.walk_plan = walk;
@@ -380,7 +370,7 @@ void test_manual_projection() {
 
 int main() {
   test_load_reservation();
-  test_decode_keys();
+  test_decode_pinned_reads();
   test_monotonic_dual_and_single_copy_split();
   test_kv_follows_decode_without_quarter_rule();
   test_host_tiers_and_caps();

@@ -60,7 +60,7 @@ rc, out, err = run("run", "--help")
 assert rc == 0 and "--plan-trace" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("bench", "--help")
 assert rc == 0 and "--strict" not in out and not err, (rc, out[:200], err[:200])
-assert "--shape-facts " in out and "--shape-facts-file " in out and "--resource-plan-file" in out
+assert "--shape-facts" not in out and "--resource-plan-file" in out
 for flag in ("--shape-width", "--shape-order", "--shape-sub-rows", "--shape-stream",
              "--shape-stream-last", "--shape-experts", "--shape-decode"):
     assert flag not in out, flag
@@ -69,8 +69,9 @@ for flag in ("--shape-width", "--shape-order", "--shape-sub-rows", "--shape-stre
     assert rc == 2 and not stdout and f"{flag} is retired" in stderr and "--resource-plan-file" in stderr, (flag, stderr)
 rc, out, err = run("bench", model, "--shape-unknown")
 assert rc == 2 and "unknown option --shape-unknown" in err, err
-rc, out, err = run("bench", model, "--backend", "cpu_ref", "--shape-facts")
-assert rc == 0 and "prefill_workspace" in json.loads(out), (rc, out[:200], err[:200])
+for flag in ("--shape-facts", "--shape-facts-file"):  # the layer-move and workspace diagnostics went with ShapeExecutor
+    rc, out, err = run("bench", model, "--backend", "cpu_ref", flag, "facts.json")
+    assert rc == 2 and not out and f"{flag} is retired" in err and "solve-plan" in err, (flag, rc, err)
 
 
 for cmd in ("run", "chat", "template", "serve"):
@@ -107,18 +108,11 @@ with tempfile.TemporaryDirectory(prefix="flyx-cli-outputs-") as tmp:
     cases += [(("run", copy, "-f", prompt, "--rounds", prompt, "-n", "1"), prompt, prompt),
               (("bench", copy, "--prompts", prompts, "--json", prompts, "-n", "1"), prompts, prompts),
               (("run", copy, "-p", "hello", "--chat-template", prompt, "--rounds", prompt), prompt, prompt)]
-    cases += [(("bench", copy, "--shape-facts-file", copy), copy, copy),
-              (("bench", copy, "--resource-plan-file", prompt, "--shape-facts-file", prompt), prompt, prompt)]
     for args, out_path, input_path in cases:
         before = input_path.read_bytes()
         rc, out, err = run(*args, "--backend", "cpu_ref")
         assert rc == 1 and "a file this command reads" in err and str(out_path) in err, (args, rc, out, err)
         assert input_path.read_bytes() == before, (args, "the input changed")
-    facts = tmp / "facts.json"
-    rc, out, err = run("bench", copy, "--backend", "cpu_ref", "--json", facts, "--shape-facts-file", facts)
-    assert rc == 1 and "different files" in err and not facts.exists(), (rc, err)
-    rc, out, err = run("bench", copy, "--backend", "cpu_ref", "--shape-facts-file", facts)
-    assert rc == 0 and not out and "prefill_workspace" in json.loads(facts.read_text(encoding="utf-8")), (rc, out, err)
     # A Hub model's own files are known once it is fetched; one named on the command line is refused before that.
     offline = {"HF_HUB_OFFLINE": "1", "HF_HUB_CACHE": str(tmp / "hub"), "HF_HOME": str(tmp / "hf")}
     rc, out, err = run("run", "acme/tiny-GGUF", "-f", prompt, "--rounds", prompt, "-n", "1", "--backend", "cpu_ref",

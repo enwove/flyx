@@ -20,7 +20,6 @@
 #include "core/exec/execution_loop.h"
 #include "core/exec/plan_allocator.h"
 #include "core/exec/seq_geometry.h"
-#include "core/exec/shape_executor.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
 #include "core/grammar/grammar.h"
@@ -490,8 +489,8 @@ class Engine {
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
   flyx_seq_limits pass_limits(Session& s, int prompt_end = 0) const;
-  // The prefill plan, pass width and pass ends `s` runs: a forced shape's for the session whose request runs it
-  // (set_forced_shape), else the load's plan at the session's own pass rows.
+  // The prefill plan, pass width and pass ends `s` runs off the unified loop (a backend without resource plans): the
+  // load's plan at the session's own pass rows.
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
@@ -513,22 +512,11 @@ class Engine {
   // keeps no snapshot (its manifests keep the static sizing).  false: *err says why; nothing may be reserved or
   // published from a manifest without it.
   bool refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err);
-  // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
-  // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
-  // that reason rather than run on stale lists.  True when nothing was published because no backend hook or
-  // manifest applies (the pass runs as it always did).
-  bool publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, std::string* err = nullptr,
-                                     int request_rows = 0);
-  bool publish_prefill_resource_plan_for_shape(
-      int width, interfaces::PrefillOrder order, int sub_rows, std::span<const LayerShape> layers,
-      std::string* err = nullptr, int64_t pos_begin = 0, int request_rows = 0, uint64_t session_id = 0,
-      std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr, int64_t session_capacity = 0);
-  bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr,
-                                    uint64_t session_id = 0,
-                                    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
-                                    int64_t session_capacity = 0);
+  // The unified decode home of `session` (null: the load's binding) at its live position, through the engine's planner
+  // and allocator; true with nothing published off the unified loop (a backend without resource plans).
   bool ensure_decode_resource_plan(std::string* err = nullptr, const Session* session = nullptr);
-  bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
+  // The load solved a decode layout and published it (the paged weights path).
+  bool has_paged_resource_plan() const { return decode_layout_published_; }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
   void note_resource_phase(int phase, uint64_t session_id = 0);
 
@@ -563,32 +551,9 @@ class Engine {
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
   bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
-  // Admits a prepared request on `s`: opens its request boundary, a forced shape's residency moved first
-  // (set_forced_shape).  No result means the caller should retry admission.
-  std::optional<int> open_request(Session& s, bool wait, std::string* note);
-  // Settles a forced shape's return to the default residency that its request could not make (another request was
-  // open), now that none is.  False once the residency is isolated (residency_isolated).
-  bool settle_forced_return();
-  // A forced shape's residency move that could not be undone left the split torn: no prefill or decode runs on it.
-  bool residency_isolated(std::string* reason = nullptr) const;
-
-  // ---- Executor: a request forced to a 2D shape (core/exec/shape_executor.h, core/exec/forced_shape.cpp) ----
-  //
-  // set_forced_shape names the shape the next requests run as; the executor chooses nothing.  At each request's
-  // open (before its request boundary) the residency moves from where it is to the shape's layers in one backend
-  // transaction, the prefill plan is lowered for the shape's width, order and sub_rows, and the request prefills on
-  // it; at the end of the prefill the plan is freed and, for DecodeLayout::return_to_default, the residency moves back
-  // to what it was before the first forced request.  A shape the backend cannot land exactly is refused at once, or
-  // at the request's open, before anything has moved.  The planner does not run while a shape is forced.
-  bool set_forced_shape(const ForcedShape& shape, std::string* err);
-  bool forced_shape_active() const { return forced_.active.load(std::memory_order_acquire); }
-  bool owns_forced_shape(const Session& s) const { return forced_.owner.load(std::memory_order_acquire) == &s; }
-  // The executor over the loaded model's prefill program, and the facts the planner reads through it (valid until
-  // the engine is destroyed).
-  ShapeExecutor shape_executor() const;
-  // Ends a request's forced shape: frees its plan, then moves back where its decode layout says (every exit of a
-  // generation calls it).  False if the return was refused or torn, or the residency is isolated.
-  bool end_forced_shape(Session& s, bool inside_request);
+  // Admits a prepared request on `s`: opens its request boundary under admission's lock.  No result means the caller
+  // should retry admission.
+  std::optional<int> open_request(Session& s, bool wait);
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   const std::vector<int32_t>& eos() const { return eos_; }
   // A reply's limit where its request names none (EngineOptions::max_new_tokens, else the model file's); 0: none,
@@ -673,21 +638,15 @@ class Engine {
   };
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
 
-  // The forced shape's lock, then admission's (session_mu_): the order open_request, end_forced_shape and
-  // settle_forced_return take them in.  Public so tests can hold admission as a shape move does.
-  struct ShapeSessionLocks {
-    std::unique_lock<std::mutex> shape;
-    std::unique_lock<std::recursive_mutex> session;
-  };
-  ShapeSessionLocks acquire_shape_session_locks(bool wait);
+  // Admission's lock (session_mu_), as open_request takes it: waited for, or tried (not owned: busy).  Public so tests
+  // can hold admission on another thread.
+  std::unique_lock<std::recursive_mutex> acquire_admission_lock(bool wait);
 
  private:
   struct LoadResources;
   bool read_hand_plan(std::string* err);
   bool build_load_resources(int context, const flyx_seq_layout* layout, const char* phase,
                             LoadResources& out, std::string* err);
-  // A forced shape's move that could not be undone: the residency split is torn (residency_isolated).
-  void isolate_plan_residency(std::string reason);
   // The sessions' room after the shared workspace changed with the prefill passes (set_pass_rows): the room at load
   // less the weights' and the workspace's leases.
   void plan_update_session_room();
@@ -700,37 +659,7 @@ class Engine {
   mutable std::mutex plan_mu_;  // load_pass_rows_ and room_at_load_
   int load_pass_rows_ = 0;      // the prefill passes' rows the load lowered (set_pass_rows' base grid)
   uint64_t room_at_load_ = 0;   // the sessions' room at load (plan_update_session_room)
-  // A forced shape's torn move (isolate_plan_residency): no further prefill or decode runs on the torn split.
-  std::atomic<bool> residency_isolated_{false};
-  std::string residency_isolated_reason_;  // guarded by shape_mu_
-  mutable std::mutex shape_mu_;
 
-  // The request forced to a shape (set_forced_shape): the shape, the session whose request runs it, its plan and the
-  // residency to return to.  Guarded by shape_mu_; owner and active are atomic.
-  struct ForcedShapeState {
-    std::atomic<bool> active{false};
-    std::atomic<const Session*> owner{nullptr};
-    ForcedShape shape;
-    flyx_plan* plan = nullptr;
-    int width = 0;
-    // Cached forced prefill plan reused across requests under a paged resource plan (when Class 5 owns row banks,
-    // owned_prefill_alloc holds only DevParams/token indices, <= 2 MiB, avoiding per-request lower + plan_free).
-    flyx_plan* cached_plan = nullptr;
-    const flyx_bmodel* cached_plan_bm = nullptr;
-    int cached_width = 0;
-    interfaces::PrefillOrder cached_order = interfaces::PrefillOrder::pass_by_pass;
-    int cached_sub_rows = 0;
-    std::vector<LayerShape> default_layers;  // the residency before the first forced request
-    bool has_default = false;
-    bool return_due = false;  // a return end_forced_shape could not make inside its request
-  };
-  ForcedShapeState forced_;
-  mutable std::vector<flyx_node> shape_nodes_;
-  // The forced shape's open and return, under shape_mu_ then session_mu_ (open_request's locks).
-  std::optional<int> begin_forced_shape_locked(Session& s, std::string* note);
-  bool settle_forced_return_locked(std::string* note, uint64_t session_id = 0,
-                                   std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
-                                   int64_t session_capacity = 0);
   // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
   // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
   // keeps in host memory, else 0.
@@ -860,7 +789,7 @@ class Engine {
   ResourceLedger pageable_ledger_;  // the pageable subset of each host lease
   uint64_t host_pageable_budget_ = 0;
   friend class Session;
-  // Serializes session sizing and reservation with replanning and forced-shape moves. A move can
+  // Serializes session sizing and reservation with replanning and request admission. A move can
   // reenter it to attach the replacement sequence. Pending allocations keep their width after reserving.
   mutable std::recursive_mutex session_mu_;
   std::atomic<int> session_allocations_{0};
@@ -907,49 +836,12 @@ class Engine {
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
   std::string resource_plan_error_;
-  std::vector<LayerShape> default_resource_layers_;
+  bool decode_layout_published_ = false;  // has_paged_resource_plan
   mutable std::recursive_mutex resource_plan_mu_;
   const flyx_bmodel* resource_plan_bm_ = nullptr;
   int active_resource_phase_ = -1;
   uint64_t active_resource_session_ = 0;
   std::shared_ptr<const interfaces::SessionKvGeometry> active_resource_kv_geometry_;
-  int active_prefill_res_rows_ = 0;
-  int64_t active_prefill_res_pos_ = 0;
-  bool active_prefill_pos_invariant_ = false;
-  int active_prefill_res_sub_ = 0;
-  interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
-  std::vector<LayerShape> active_prefill_res_layers_;
-  struct ResourcePlanKey {
-    const flyx_bmodel* bm;
-    uint64_t session_id;
-    int64_t context;
-    bool speculation, kv_fp8, kv_draft;
-    uint32_t active_classes_mask;
-    uint64_t vmm_granule_bytes;
-    bool operator==(const ResourcePlanKey&) const = default;
-  };
-  ResourcePlanKey resource_plan_key(const interfaces::ManifestRequest& req) const;
-
-  struct CachedResourcePlan {
-    std::optional<ResourcePlanKey> key;
-    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
-    std::vector<LayerShape> layers;
-    plan::FlatResourcePlan flat;
-  };
-  struct CachedDecodeResourcePlan : CachedResourcePlan {
-    std::vector<uint64_t> host_read_keys;
-  };
-  struct CachedPrefillResourcePlan : CachedResourcePlan {
-    int width = 0;
-    interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
-    int sub_rows = 0;
-    int64_t pos_begin = 0;
-    bool pos_invariant = false;
-    bool has_hand_plan = false;
-    size_t session_pinned_count = 0;
-  };
-  CachedDecodeResourcePlan cached_decode_plan_;
-  CachedPrefillResourcePlan cached_prefill_plan_;
 
   // Unified 2D offload planner + exact step work + compiled PlanAllocator.
   plan::HardwareSpeeds hardware_speeds_;
@@ -963,6 +855,11 @@ class Engine {
   plan::UnifiedPlanner unified_planner_;
   exec::PlanAllocator plan_allocator_;
   std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;
+  // A temporary prefill plan of `width` rows in `order` (sub-passes of `sub_rows`), lowered only where the backend's
+  // workspace quote for it fits the device's room now; false with *err otherwise.
+  bool lower_temporary_prefill(int width, interfaces::PrefillOrder order, int sub_rows, flyx_plan** out,
+                               std::string* err);
+  mutable std::vector<flyx_node> prefill_nodes_;  // the model's prefill program the temporary plans lower (prefill_program)
   uint64_t unified_prefill_plan_ws_bytes_ = 0;
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;
   bool unified_manifest_ready_ = false;

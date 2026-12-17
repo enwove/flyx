@@ -39,7 +39,6 @@
 #include "apps/common/version.h"
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-cli/pack.h"
-#include "apps/flyx-cli/shape_flags.h"
 #include "core/ascii.h"
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
@@ -83,8 +82,6 @@ struct Args {
   int solve_sub_rows = 0;     // solve-plan --solve-sub-rows N
   std::string solve_order;    // solve-plan --solve-order lbl|pbp
   std::string solve_plan_name; // solve-plan --plan-name NAME
-  bool shape_facts = false;
-  std::string shape_facts_file;
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
   SamplingParams sampling;  // greedy unless --temperature
@@ -146,8 +143,6 @@ constexpr int kPromptSetMaxNew = 512;
                "  --limit N            bench --prompts: the set's first N prompts\n"
                "  --rounds FILE        run: every round the device gave, a JSON line each (position, tokens, drafts,\n"
                "                       accepted)\n"
-               "  --shape-facts        bench: report layer movement costs and prefill workspace sizes as JSON\n"
-               "  --shape-facts-file F bench: write these diagnostics to F\n"
                "  -v                   verbose\n"
                "the engine:\n%s",
                apps::engine_flags_help().c_str());
@@ -227,9 +222,7 @@ Args parse(int argc, char** argv) {
       }
     } else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
     else if (s == "--shape-facts" || s == "--shape-facts-file") {
-      if (a.cmd != "bench") bad_usage(s + " applies to bench");
-      a.shape_facts = true;
-      if (s == "--shape-facts-file") a.shape_facts_file = next();
+      bad_usage(s + " is retired. flyx solve-plan shows the prefill placement the planner chooses.");
     } else if (s == "--shape-width" || s == "--shape-order" || s == "--shape-sub-rows" ||
                s == "--shape-stream" || s == "--shape-stream-last" || s == "--shape-experts" ||
                s == "--shape-decode") {
@@ -569,25 +562,13 @@ std::vector<std::filesystem::path> files_read(const Args& a) {
 // Check output paths before truncating any file, including aliases of an input.
 bool writes_no_input(const Args& a) {
   const std::string out = a.cmd == "bench" ? a.json_file : a.cmd == "run" ? a.rounds : a.out_file;
-  if (out.empty() && a.shape_facts_file.empty()) return true;
-  if (!out.empty() && !a.shape_facts_file.empty()) {
-    const auto record = os::to_path(out), facts = os::to_path(a.shape_facts_file);
+  if (out.empty()) return true;
+  for (const auto& in : files_read(a)) {
     std::error_code ec;
-    if (record.lexically_normal() == facts.lexically_normal() || std::filesystem::equivalent(record, facts, ec)) {
-      std::fprintf(stderr, "error: --json and --shape-facts-file must use different files\n");
+    if (std::filesystem::equivalent(in, os::to_path(out), ec)) {
+      std::fprintf(stderr, "error: %s is %s, a file this command reads: not written over\n", out.c_str(),
+                   os::from_path(in).c_str());
       return false;
-    }
-  }
-  const auto inputs = files_read(a);
-  for (const auto& path : {out, a.shape_facts_file}) {
-    if (path.empty()) continue;
-    for (const auto& in : inputs) {
-      std::error_code ec;
-      if (std::filesystem::equivalent(in, os::to_path(path), ec)) {
-        std::fprintf(stderr, "error: %s is %s, a file this command reads: not written over\n", path.c_str(),
-                     os::from_path(in).c_str());
-        return false;
-      }
     }
   }
   return true;
@@ -702,29 +683,13 @@ bool last_token_drafted(const flyx_round_result& r) {
   return true;
 }
 
-bool report_shape_facts(const Engine& e, const Args& a, nlohmann::json* record) {
-  if (!a.shape_facts) return true;
-  const nlohmann::json facts = apps::shape_facts_json(e);
-  if (record) (*record)["shape_facts"] = facts;
-  const std::string text = facts.dump(1) + "\n";
-  if (!a.shape_facts_file.empty()) {
-    std::ofstream f(os::to_path(a.shape_facts_file), std::ios::binary);
-    f << text;
-    if (!f) return std::fprintf(stderr, "error: cannot write %s\n", a.shape_facts_file.c_str()), false;
-  } else if (!a.json) {
-    std::fwrite(text.data(), 1, text.size(), stdout);
-    std::fflush(stdout);
-  }
-  return true;
-}
-
 // bench --prompts FILE.jsonl: every prompt of a set in a fresh session, one after another, until the model's end
 // token (or -n).  A line a prompt on stderr, then the totals; the JSON record (--json) has every prompt's tokens and
 // the generated ones, and every round's [tokens, accepted drafts, its last token a draft, the round it was] (the
 // ring's, as `run --rounds` writes them; the round an index into the record's "rounds", -1 a lookup round), for
 // scoring the answers and counting rounds the way other implementations count theirs (tests/e2e/check_dv.py).  When
 // a prompt fails to run, the record still has the prompts before it, and the error.
-nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new, const nlohmann::json& shape_record) {
+nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new) {
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e.widths().size(); ++i) round_names.push_back(e.round_name(i));
   nlohmann::json record = {{"model", a.model},
@@ -740,7 +705,6 @@ nlohmann::json base_bench_record(const Engine& e, const Args& a, int max_new, co
                            {"load_adjustments", nlohmann::json::array()},
                            {"plans_off", Engine::kPlannerName},
                            {"device_before", print_device(e, "before")}};
-  for (const auto& [key, value] : shape_record.items()) record[key] = value;
   return record;
 }
 
@@ -773,8 +737,6 @@ int cmd_bench_prompts(const Args& a) {
   if (!open_record(a, &out)) return 1;
 
   auto e = load(a);
-  nlohmann::json shape_record = nlohmann::json::object();
-  if (!report_shape_facts(*e, a, &shape_record)) return 1;
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
   // The prompts as tokens (a fresh session's: no history to continue), each one the engine can run.  Each stays with
   // its PreparedRequest, which owns the reply grammar its GenerateRequest points to: a chat without thinking has one
@@ -794,7 +756,7 @@ int cmd_bench_prompts(const Args& a) {
         return std::fprintf(stderr, "error: %s line %d: %s\n", a.prompts.c_str(), line_of[i], err.c_str()), 1;
     }
   }
-  nlohmann::json record = base_bench_record(*e, a, max_new, shape_record);
+  nlohmann::json record = base_bench_record(*e, a, max_new);
   record["command"] = a.command;
   record["prompt_set"] = a.prompts;
   record["suffix"] = suffix;
@@ -952,10 +914,7 @@ int cmd_bench(const Args& a) {
   std::ofstream out;
   if (!open_record(a, &out)) return 1;
   auto e = load(a);
-  nlohmann::json shape_record = nlohmann::json::object();
-  if (!report_shape_facts(*e, a, &shape_record)) return 1;
-  if (a.shape_facts && !a.json) return 0;  // facts alone
-  nlohmann::json record = base_bench_record(*e, a, a.n, shape_record);
+  nlohmann::json record = base_bench_record(*e, a, a.n);
   record["prompts"] = nlohmann::json::array();
   const char* prompts[] = {
       "Write a Python function that parses an ISO 8601 date string without using datetime, with tests.",

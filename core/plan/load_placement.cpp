@@ -200,41 +200,6 @@ bool spill_host_only_weights(const LoadPlacementInput& in, const ExpertOrder& or
 
 }  // namespace
 
-LoadDecodeKeys load_decode_keys(const ResourceManifest& manifest, WalkPlan walk, const ExpertHeatTable* heat) {
-  if (heat && heat->has_any_signal()) {
-    std::map<int, std::vector<const ResourceObject*>> groups;
-    for (const auto& o : manifest.objects) {
-      if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && heat->has_signal(o.owner.index))
-        groups[o.owner.index].push_back(&o);
-    }
-    for (auto& [layer, objects] : groups) {
-      uint64_t remaining = 0;
-      for (const auto* o : objects)
-        if (walk.keep[size_t(o->id)] == Keep::resident) remaining += o->expert_count;
-      auto score = [&](const ResourceObject& o) {
-        return heat->heat_share(layer, int(o.expert_first), int(o.expert_count)) /
-               double(std::max<uint64_t>(o.bytes, 1));
-      };
-      std::sort(objects.begin(), objects.end(), [&](const auto* a, const auto* b) {
-        const double x = score(*a), y = score(*b);
-        return x != y ? x > y : a->expert_first < b->expert_first;
-      });
-      for (const auto* o : objects) {
-        const bool keep = o->expert_count <= remaining;
-        walk.keep[size_t(o->id)] = keep ? Keep::resident : Keep::host_read;
-        if (keep) remaining -= o->expert_count;
-      }
-    }
-  }
-  LoadDecodeKeys keys;
-  for (const auto& o : manifest.objects) {
-    const auto keep = walk.keep[size_t(o.id)];
-    if (keep == Keep::host_read && !pageable_host_read(walk, size_t(o.id))) keys.pinned.insert(key(o));
-    if (weight(o.kind) && keep != Keep::resident) keys.off_gpu.insert(key(o));
-  }
-  return keys;
-}
-
 HandLoadPlacement hand_load_placement(const ResourceManifest& manifest, const WalkPlan& walk, bool decode_known,
                                       const std::unordered_set<uint64_t>& decode_off_gpu) {
   HandLoadPlacement hand;

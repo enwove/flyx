@@ -2966,9 +2966,9 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   m->weight_layers = weight_layers(sd, sk.is_draft);
   std::vector<int> dense_wl;
   for (size_t i = 0; i < m->weight_layers.size(); ++i) {
-    if (m->weight_layers[i].kind == FLYX_WEIGHT_EMBED) sk.embed_wl = int(i);
-    else if (m->weight_layers[i].kind == FLYX_WEIGHT_HEAD) sk.head_wl = int(i);
-    else if (m->weight_layers[i].kind == FLYX_WEIGHT_DENSE_LAYER) dense_wl.push_back(int(i));
+    if (m->weight_layers[i].kind == WeightLayerKind::embed) sk.embed_wl = int(i);
+    else if (m->weight_layers[i].kind == WeightLayerKind::head) sk.head_wl = int(i);
+    else if (m->weight_layers[i].kind == WeightLayerKind::dense_layer) dense_wl.push_back(int(i));
   }
   std::unordered_map<uint64_t, int> phys_key_map;
   for (int wl : dense_wl) {

@@ -578,35 +578,10 @@ inline int host_pinned(uint64_t* usage, uint64_t* cap) {
   count_volatile("host_pinned");
   return real().host_pinned(usage, cap);
 }
-inline int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
-  const std::string a = handle("bm", m) + " layer=" + std::to_string(layer) + " expert=" + std::to_string(expert);
-  const int r = real().expert_host_copy(m, layer, expert);
-  push("expert_host_copy", a + rc(r));
-  return r;
-}
 inline int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* distinct, uint64_t* rows, uint64_t* per, int32_t n) {
   const std::string a = handle("bm", m) + " layer=" + std::to_string(layer) + " n=" + std::to_string(n);
   const int r = real().router_hits(m, layer, distinct, rows, per, n);
   push("router_hits", a + rc(r));
-  return r;
-}
-inline int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t count,
-                           flyx_layer_residency* observed, flyx_layer_residency_cost* cost) {
-  const std::string a = handle("bm", m) + " target=" + (target ? "1" : "0") + " count=" + std::to_string(count);
-  const int r = real().layer_residency(m, target, count, observed, cost);
-  push("layer_residency", a + rc(r));
-  return r;
-}
-inline int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out) {
-  const std::string a = handle("bm", m);
-  const int r = real().residency_abilities(m, out);
-  push("residency_abilities", a + rc(r));
-  return r;
-}
-inline int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost) {
-  const std::string a = handle("bm", m) + " layer=" + std::to_string(layer);
-  const int r = real().measure_layer_move(m, layer, cost);
-  push("measure_layer_move", a + rc(r));
   return r;
 }
 inline int prefill_workspace(flyx_bmodel* m, const flyx_program* p, uint64_t* dev, uint64_t* carried) {
@@ -780,11 +755,7 @@ class AbiRecorder {
     FLYX_ABI_RECORD(seq_limits);
     FLYX_ABI_RECORD(vision_room);
     FLYX_ABI_RECORD(host_pinned);
-    FLYX_ABI_RECORD(expert_host_copy);
     FLYX_ABI_RECORD(router_hits);
-    FLYX_ABI_RECORD(layer_residency);
-    FLYX_ABI_RECORD(residency_abilities);
-    FLYX_ABI_RECORD(measure_layer_move);
     FLYX_ABI_RECORD(prefill_workspace);
     FLYX_ABI_RECORD(startup_measure_event_overhead);
     FLYX_ABI_RECORD(startup_measure_pcie);

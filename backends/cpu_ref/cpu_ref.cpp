@@ -3740,13 +3740,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
 void* host_alloc(uint64_t) { return nullptr; }
 void host_free(void*) {}
 
-// ABI 90 (PR 4) read-only observation hooks: cpu_ref keeps every weight in host RAM, so a host copy always
-// exists (eviction is 0 bytes); it tracks no router hits, so router_hits reports unknown (never guessed).
-int expert_host_copy(flyx_bmodel* bm, int32_t layer, int32_t expert) {
-  if (!bm || layer < 0 || expert < 0) return -1;
-  return 1;
-}
-
+// ABI 90 (PR 4) read-only observation hook: cpu_ref tracks no router hits, so router_hits reports unknown (never
+// guessed).
 int router_hits(flyx_bmodel*, int32_t, uint64_t*, uint64_t*, uint64_t*, int32_t) { return -1; }
 
 int check_cpu_ref_objects(const flyx_res_object* objects, uint32_t n_objects, const char* op) {
@@ -3896,11 +3891,7 @@ const flyx_backend_api kApi = {
     nullptr,  // seq_limits: a pass is bounded by its plan's rows only
     vision_room,
     nullptr,  // host_pinned: it pins no memory for a device
-    expert_host_copy,
     router_hits,
-    nullptr,  // layer_residency: no device weights
-    nullptr,  // residency_abilities
-    nullptr,  // measure_layer_move
     nullptr,  // prefill_workspace: CPU reference does not quote a GPU workspace
     nullptr,  // startup_measure_event_overhead
     nullptr,  // startup_measure_pcie

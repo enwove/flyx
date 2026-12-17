@@ -6,7 +6,7 @@
 //       [--gather-rows N] [--drafter FILE] --json OUT
 //
 // The walk (core/plan/resource_walk.h) goes through the manifest's steps in order under a placement:
-//   today     what the CUDA backend does after a forced shape: dense weights, K/V, head and drafter on the card, the
+//   today     the CUDA backend's fixed placement: dense weights, K/V, head and drafter on the card, the
 //             first N experts of every layer resident (--experts, a multiple of the residency grid) and the others
 //             read in place from host memory, the embedding read from host memory, row results lent between producer
 //             and last reader.

@@ -2322,10 +2322,6 @@ void release_qsa_stage(flyx_bmodel* m);
 bool nvfp4_inputs(const flyx_model_desc& desc, bool* on, std::string* err);
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows);
 int request_boundary(flyx_seq* s, int32_t begin);
-int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t count,
-                    flyx_layer_residency* observed, flyx_layer_residency_cost* cost);
-int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out);
-int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost);
 // Lazily attach HybridMailbox + GPU buffers to `s` when HybridPool activates after seq_new (e.g. paged ComputeTarget::cpu).
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
 

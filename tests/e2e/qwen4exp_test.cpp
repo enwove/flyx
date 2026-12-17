@@ -35,6 +35,7 @@
 #include "nlohmann/json.hpp"
 #include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
+#include "tests/common/unified_pass.h"
 #include "tests/e2e/e2e_common.h"
 
 using namespace flyx;
@@ -228,8 +229,6 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     if (backend == "cuda" && engine.model().model_tree() != nullptr) {
       check(engine.unified_manifest_load() && engine.unified_loop_available(),
             "qwen4exp zero-legacy guard: unified load & loop");
-      check(!engine.forced_shape_active(),
-            "qwen4exp zero-legacy guard: zero legacy forced_shape");
       flyx_memory_info mi{};
       check(engine.api()->memory && engine.api()->memory(engine.bmodel(), &mi) == 0 && !mi.reclaimable_device,
             "qwen4exp zero-legacy guard: zero legacy migration credits");
@@ -1495,7 +1494,8 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     }
   }
 }
-// Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).
+// Every prompt position's logits, a row a pass, as `backend` gives them for `file` (and `shards` beside it).  With a
+// hand plan (`plan`), each 1-row pass runs under the plan the unified loop publishes for it.
 std::vector<float> trace_of(const std::string& file, const std::vector<std::string>& shards, const std::string& backend,
                             bool fused, int tier, const std::vector<int32_t>& prompt, const std::string& extra = "",
                             const std::string& plan = "") {
@@ -1517,10 +1517,15 @@ std::vector<float> trace_of(const std::string& file, const std::vector<std::stri
   flyx_gen_params gen{};
   for (size_t i = 0; i < prompt.size(); ++i) {
     flyx_round_result result{};
-    if (!plan.empty() && !engine.publish_prefill_resource_plan(session, 1, int(i), &error))
-      throw std::runtime_error(error);
-    if (api->prefill(engine.prefill_plan(), session.seq(), &prompt[i], 1, &gen))
-      throw std::runtime_error(file + " " + extra + " trace: " + api->last_error());
+    int rc = 0;
+    if (plan.empty()) {
+      rc = api->prefill(engine.prefill_plan(), session.seq(), &prompt[i], 1, &gen);
+    } else {
+      std::lock_guard<std::recursive_mutex> rlock(engine.resource_plan_mu());
+      flyx_plan* pass = test::publish_unified_pass(engine, session, int(i), 1, file + " " + extra + " trace");
+      rc = api->prefill(pass, session.seq(), &prompt[i], 1, &gen);
+    }
+    if (rc) throw std::runtime_error(file + " " + extra + " trace: " + api->last_error());
     require(api->read(session.seq(), &result) == 0, api->last_error());
     require(api->logits(session.seq(), 0, trace.data() + i * vocab) == 0, api->last_error());
   }
@@ -1974,53 +1979,6 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
         "qwen4_wide MTP sampled == plain (Gate 4)");
 }
 
-// One prompt pass of exactly `n` rows from `at`, published the way a request's unified prefill pass is
-// (Generation::unified_bind_session, unified_prepare_prefill_pass): the session's own binding (its K/V geometry and
-// capacity) at `at`, the engine's work batch for those rows with their pass inputs, the planner's solve and the
-// allocator's publish, then the prefill plan lowered for the shape bound.  The backend runs a pass under the published
-// plan only where its rows match it (PagedPassScope::decide), so the pass must be the whole work batch: a split into
-// more passes, or a bound shape of any other width, is refused here, never run.  The caller holds
-// engine.resource_plan_mu() from this call through the pass's submission, as Generation::prefill does.
-flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const std::string& where) {
-  const std::string pass = where + ", pass of " + std::to_string(n) + " rows at " + std::to_string(at);
-  require(engine.unified_loop_available() && !engine.owns_forced_shape(s),
-          pass + ": the session's prompt passes run through the unified loop (Generation::unified_bindable)");
-  exec::UnifiedExecutionLoop loop;
-  loop.bind(engine.make_unified_loop_context(s.plan_session_id(), int64_t(at) + n),
-            unified_session_binding(engine, s, at));
-  plan::WorkBatch work = unified_session_work_batch(
-      engine.make_unified_work_batch(n, at, /*is_decode_round=*/false, s.plan_session_id()),
-      loop.bound_model().session.kv_geometry.get(), s.capacity());
-  plan::PrefillPassInputs in;  // Generation::unified_prefill_inputs, for a prompt that ends with this pass
-  in.begin = at;
-  in.end = int64_t(at) + n;
-  in.align = std::max(engine.prefill_align(), 1);
-  in.explicit_chunk = engine.options().prefill_chunk;
-  in.base_chunk = engine.prefill_base();
-  in.prefill_snapshot = engine.api()->prefill_snapshot != nullptr;
-  work.prefill_passes = in;
-  const plan::PrefillPassLimitsReader read_limits = [&engine, &s] {
-    const flyx_seq_limits lim = engine.pass_limits(s);
-    return plan::PrefillPassLimits{lim.max_rows, lim.max_snap_lag};
-  };
-  const exec::PreparedStep prep = loop.prepare_step(work, read_limits);
-  require(prep.ok, pass + ": the unified loop's prefill publish: " + prep.error);
-  require(prep.passes && prep.passes->passes() == 1 && prep.passes->first().pos == at &&
-              prep.passes->first().rows == n && !prep.passes->first().narrowed,
-          pass + ": the solve's split is this one whole pass (" +
-              std::to_string(prep.passes ? prep.passes->passes() : 0) + " passes, the first " +
-              std::to_string(prep.passes ? prep.passes->first().rows : 0) + " rows)");
-  const plan::HandPlanShape& shape = prep.bound_shape;
-  require(shape.rows == n && (shape.pass_rows <= 0 || shape.pass_rows >= n) && prep.allocated.shape.rows == n,
-          pass + ": the plan bound and published is this pass's (" + std::to_string(shape.rows) + " rows, pass " +
-              std::to_string(shape.pass_rows) + ", published " + std::to_string(prep.allocated.shape.rows) + ")");
-  engine.note_resource_phase(prep.allocated.phase);
-  std::string err;
-  flyx_plan* lowered = engine.acquire_unified_prefill_plan(shape, &err);
-  require(lowered != nullptr, pass + ": the prefill plan for the bound shape: " + err);
-  return lowered;
-}
-
 // Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, with and without a row cache), their rows go
 // through the side stream's two staging buffers in turn, each chunk read while the one before it decodes.  The same
 // last logits, bit for bit, as from the table on the device, for each way of passing the prompt (passes that split
@@ -2064,7 +2022,7 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
         int prefilled = 0;
         {
           std::lock_guard<std::recursive_mutex> rlock(engine.resource_plan_mu());
-          flyx_plan* pass_plan = publish_unified_pass(engine, s, at, n, where);
+          flyx_plan* pass_plan = test::publish_unified_pass(engine, s, at, n, where);
           prefilled = api->prefill(pass_plan, s.seq(), prompt.data() + at, n, &gen);
         }
         require_ok(prefilled, "prefill", n);
@@ -2098,7 +2056,7 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
           int rc = 0;
           {
             std::lock_guard<std::recursive_mutex> rlock(engine.resource_plan_mu());
-            flyx_plan* pass_plan = publish_unified_pass(engine, s_ex, at_ex, n, where + " (prefill_ex)");
+            flyx_plan* pass_plan = test::publish_unified_pass(engine, s_ex, at_ex, n, where + " (prefill_ex)");
             rc = api->prefill_ex(pass_plan, s_ex.seq(), &in, &gen);
           }
           require_ok(rc, "prefill_ex", n);
@@ -3591,21 +3549,33 @@ void test_load_reads(const std::string& dir) {
   }
 }
 
-// Qwen4 layer_by_layer prefill + 2D offload (dense layer + MoE expert streaming, PLE fixed on disk):
+// Qwen4 layer_by_layer prefill + 2D offload (dense layer + MoE expert streaming, PLE fixed on disk), set by a hand
+// plan (EngineOptions::resource_plan_file: layer_by_layer, 128-row sub-batches, decode back to the planner's home):
 // verifies Gate 2 (fused == fusion=0) and Gate 4 (plain, DFlash2 with post-norm tap, HC-MTP, and prefix reuse
 // all match pass_by_pass bit-for-bit).
 void test_layer_by_layer(const std::string& dir, bool fused) {
   const std::string model_path = dir + "/qwen4exp_parent.gguf";
   const std::string tag = fused ? "qwen4exp lbl fused" : "qwen4exp lbl unfused";
-  auto make_opts = [&](const std::string& drafter, std::vector<std::string> dfiles) {
+  constexpr int kWidth = 384, kSubRows = 128;
+  // layer_by_layer with everything resident.
+  test::PlacementPlan lbl_plan(kWidth, Json::array(), /*group=*/8, kSubRows);
+  // 2D offload: the parent's two target layers (the last two) stream their dense weights, and every layer keeps one
+  // expert (one expert a group) resident and streams the rest.
+  test::PlacementPlan lbl_2d_plan(kWidth,
+                                  Json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}},
+                                               {{"kind", "expert_group"}, {"keep", "streamed"}},
+                                               {{"kind", "expert_group"}, {"parts", {0}}, {"keep", "resident"}}}),
+                                  /*group=*/1, kSubRows);
+  auto make_opts = [&](const std::string& drafter, std::vector<std::string> dfiles, const std::string& plan = "") {
     EngineOptions opt;
     opt.backend = "cuda";
     opt.backend_options = fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0";
     opt.max_ctx = 512;
-    opt.prefill_chunk = 384;
+    opt.prefill_chunk = kWidth;
     opt.ple_placement = FLYX_PLE_DISK;
     opt.drafter = drafter;
     opt.drafter_files = std::move(dfiles);
+    opt.resource_plan_file = plan;
     return opt;
   };
 
@@ -3653,31 +3623,26 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
     require(eng.api()->logits(s.seq(), 0, logits.data()) == 0, label + " logits: " + eng.api()->last_error());
     return logits;
   };
-  auto apply_lbl_shape = [&](Engine& eng, bool stream_2d, const std::string& label) {
-    ForcedShape fs;
-    fs.width = 384;
-    fs.order = interfaces::PrefillOrder::layer_by_layer;
-    fs.sub_rows = 128;
-    fs.decode = DecodeLayout::return_to_default;
-    if (stream_2d) {
-      ResidencyFacts rf;
-      std::string rf_err;
-      require(eng.shape_executor().residency_facts(&rf, &rf_err), label + " residency_facts: " + rf_err);
-      if (!rf.current.empty()) {
-        fs.layers = rf.current;
-        // Stream the last two target layers' dense weights and shed experts to 1/layer (2D offload).
-        int streamed = 0;
-        for (int li = int(fs.layers.size()) - 2; li >= 1; --li) {
-          if (streamed < 2) {
-            fs.layers[size_t(li)].dense_on_device = false;
-            ++streamed;
-          }
-          if (fs.layers[size_t(li)].resident_experts > 1) fs.layers[size_t(li)].resident_experts = 1;
-        }
+  // The prompt's prefill plan is the hand plan's: layer_by_layer in 128-row sub-batches, and for the 2D case dense
+  // weights off the device and one resident expert a layer.  Without this the gates below could pass on pass_by_pass.
+  auto check_lbl_plan = [&](Engine& eng, bool stream_2d, const std::string& label) {
+    exec::PrefillPreview preview;
+    const exec::PreparedStep step = Generation::preview_prefill(eng, int(prompt.size()), preview);
+    require(step.ok, label + " prefill plan: " + step.error);
+    check(step.plan.manual_origin, label + ": the prefill plan is the hand plan");
+    check(step.plan.shape.order == interfaces::ManifestOrder::layer_by_layer && step.plan.shape.sub_rows == kSubRows,
+          label + ": the prefill plan runs layer_by_layer in 128-row sub-batches");
+    if (!stream_2d) return;
+    int streamed_dense = 0, one_expert = 0, moe_layers = 0;
+    for (const auto& layer : step.plan.layers) {
+      if (!layer.dense_on_device) ++streamed_dense;
+      if (layer.total_experts > 0) {
+        ++moe_layers;
+        if (layer.resident_experts == 1) ++one_expert;
       }
     }
-    std::string err;
-    require(eng.set_forced_shape(fs, &err), label + " set_forced_shape: " + err);
+    check(streamed_dense >= 2, label + ": the last two target layers stream their dense weights");
+    check(moe_layers > 0 && one_expert == moe_layers, label + ": one resident expert a layer");
   };
   // Direct Gate 2 bit-exact prefill check (fusion=1 vs fusion=0) on both pass_by_pass (HC_SCATTER -> PleBlock) and
   // layer_by_layer (intra-span HC_SCATTER -> HC_MIX, cross-span HC_SCATTER -> PleBlock/HC_COLLAPSE, FLYX_TAP_HC_MEAN
@@ -3694,15 +3659,16 @@ void test_layer_by_layer(const std::string& dir, bool fused) {
           tag + " pass_by_pass fused == fusion=0 prefill logits bit for bit (HC_SCATTER -> PleBlock)");
   }
   for (const LblCase& c : cases) {
+    const std::string plan = c.stream_2d ? lbl_2d_plan.path() : lbl_plan.path();
     Engine eng;
-    load_or_throw(eng, model_path, make_opts(c.drafter, c.dfiles), tag + "/" + c.name + " load");
-    apply_lbl_shape(eng, c.stream_2d, tag + "/" + c.name);
+    load_or_throw(eng, model_path, make_opts(c.drafter, c.dfiles, plan), tag + "/" + c.name + " load");
+    check_lbl_plan(eng, c.stream_2d, tag + "/" + c.name);
     if (fused && (c.name == "plain_lbl" || c.name == "dspark_lbl" || c.name == "mtp_lbl")) {
-      EngineOptions uopt = make_opts(c.drafter, c.dfiles);
+      EngineOptions uopt = make_opts(c.drafter, c.dfiles, plan);
       uopt.backend_options = "head_cert=0,index_prec=fp32,fusion=0";
       Engine ueng;
       load_or_throw(ueng, model_path, uopt, tag + "/" + c.name + " unfused load");
-      apply_lbl_shape(ueng, c.stream_2d, tag + "/" + c.name + " unfused");
+      check_lbl_plan(ueng, c.stream_2d, tag + "/" + c.name + " unfused");
       const auto f_logits = prefill_logits(eng, tag + "/" + c.name + " fused");
       const auto u_logits = prefill_logits(ueng, tag + "/" + c.name + " unfused");
       check(same_bits(f_logits, u_logits),

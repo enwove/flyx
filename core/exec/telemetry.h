@@ -45,7 +45,6 @@ struct RequestRecord {
   // Placement and prefill width reported by Engine::plan_facts for this request.
   int plan_device_positions = -1, plan_copies_host = -1;
   int plan_prefill_rows = -1;  // the rows a prefill pass of the request took at most
-  std::string plan_note;
 };
 
 // The loaded model, as of its load.

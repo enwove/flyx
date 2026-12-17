@@ -96,10 +96,11 @@ At load (`Engine::publish_load_resource_manifest`), the engine walks the plan's 
 and refuses the load if it does not fit: peak live bytes against the device budget (device total less the
 reserve floor), host-backed bytes (`WalkResult::host_bytes_needed`) against the backend's pinned capacity.
 A refusal names the peak step, what is live there (by kind and by placement), the need, the budget and the
-shortfall. At each prefill publish, the request's actual shape must be the plan's shape
-(`check_hand_plan_shape`); a mismatch — like any refused publish (invalid walk, backend-rejected plan) —
-fails the request with that reason (review finding F-12: `publish_prefill_resource_plan` returns the
-refusal to `generation.cpp`, which fails the request instead of running on stale lists). An explicit plan failure never triggers automatic replanning.
+shortfall. At each prefill publish, the unified planner applies the plan's order and sub-batch rows to the
+request's own rows (`UnifiedPlanner`'s hand-plan override; a pass no wider than `sub_rows` is one sub-batch a
+visit) and `PlanAllocator` publishes it; any refused publish (invalid walk, backend-rejected plan) fails the
+request with that reason (review finding F-12: `generation.cpp` fails the request instead of running on stale
+lists). An explicit plan failure never triggers automatic replanning.
 
 Read-after-write pulls: a streamed run pulls only the part of its read union that was host-valid before
 the run started (ranges an earlier run pulled or wrote back, plus `[read_begin, first_write_begin)`), and

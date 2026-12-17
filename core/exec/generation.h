@@ -154,10 +154,8 @@ struct GenerateResult {
   // Its prompt's images: what the GPU's memory left them (Engine::encode_image), which a reply whose image was
   // capped gives in its usage (PreparedRequest::images; the scheduler sets it as the request finishes).
   ImageRows images;
-  // The plan it ran on (Engine::plan_facts: the epoch, resident experts, the session's layout) and a note on it (a
-  // forced shape's, or why its open was refused).
+  // The plan it ran on (Engine::plan_facts: the epoch, resident experts, the session's layout).
   Engine::PlanFacts plan;
-  std::string plan_note;
   std::string parked;                     // checkpoints kept when this request displaced a conversation
   int grammar_fixes = 0;                  // tokens the grammar rejected and that were chosen again
   // Tokens the thinking budget refused (the model's choice where only its closing marker's next token may come, or a

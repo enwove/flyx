@@ -55,6 +55,7 @@
 #include "flyx/backend_abi.h"
 #include "models/inkling2/inkling2.h"
 #include "tests/common/placement_plan.h"
+#include "tests/common/unified_pass.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/batched_pair.h"
 #include "ops/dtype/ref.h"
@@ -1665,13 +1666,16 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
       Session s(e.get());
       std::string err;
       if (!s.init(&err)) throw std::runtime_error("session init: " + err);
-      if (!e->publish_prefill_resource_plan(s, prefix, 0, &err)) throw std::runtime_error(err);
       const auto* api = e->api();
       flyx_gen_params plain{};
       plain.top_p = 1.f;
       flyx_round_result r{};
-      if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
-        throw std::runtime_error(api->last_error());
+      {
+        std::lock_guard<std::recursive_mutex> rlock(e->resource_plan_mu());
+        flyx_plan* pass = test::publish_unified_pass(*e, s, 0, prefix, "inkling2 fused rounds prompt");
+        if (api->prefill(pass, s.seq(), prompt.data(), prefix, &plain)) throw std::runtime_error(api->last_error());
+      }
+      if (api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
       if (!e->ensure_decode_resource_plan(&err, &s)) throw std::runtime_error(err);
       bool matches = r.n_tokens == 1 && r.tokens[0] == want[0];
       std::vector<float> logits;
@@ -2835,8 +2839,6 @@ int main(int argc, char** argv) {
           const std::string tag(c.tag);
           check(plain->unified_manifest_load() && plain->unified_loop_available(),
                 "inkling2 zero-legacy guard (" + tag + " plain): unified load & loop");
-          check(!plain->forced_shape_active(),
-                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy forced_shape");
           flyx_memory_info mi{};
           check(plain->api()->memory && plain->api()->memory(plain->bmodel(), &mi) == 0 && !mi.reclaimable_device,
                 "inkling2 zero-legacy guard (" + tag + " plain): zero legacy migration credits");

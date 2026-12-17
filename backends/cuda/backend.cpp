@@ -1759,38 +1759,6 @@ static const MoeBlock* target_moe(const flyx_bmodel* m, int layer, int* block = 
   return nullptr;
 }
 
-int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out) {
-  if (!m || !out) return fail("residency_abilities: null model or output");
-  std::shared_lock lock(m->residency_mu);
-  *out = {};
-  if (!m->residency_failed && paged::has_paged_weights(m)) {
-    const auto cur = paged::read_paged_weight_residency(m);
-    out->layer_count = uint32_t(cur.size());
-    out->can_move_at_runtime[FLYX_WEIGHT_EMBED] = m->can_place_embed;
-    out->can_move_at_runtime[FLYX_WEIGHT_DENSE_LAYER] = m->can_place_dense_layers;
-    out->can_move_at_runtime[FLYX_WEIGHT_HEAD] = true;
-    out->can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT] = m->can_place_experts;
-  }
-  return 0;
-}
-
-int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t count,
-                    flyx_layer_residency* observed, flyx_layer_residency_cost* cost) try {
-  if (!m || (target ? !cost : !observed)) return fail("layer_residency: missing input or output");
-  if (cost) *cost = {};
-  if (device_lost()) return fail_device_lost();
-  std::unique_lock lock(m->residency_mu);
-  if (!target && paged::has_paged_weights(m)) {
-    const auto current = paged::read_paged_weight_residency(m);
-    if (count != current.size()) return fail("layer_residency: wrong layer count");
-    std::copy(current.begin(), current.end(), observed);
-    return 0;
-  }
-  return 2;
-} catch (const std::exception& e) {
-  return fail_exception(e, "layer_residency: ");
-}
-
 static void drain_model_weight_streams(flyx_bmodel* m) {
   if (!m) return;
   if (m->paged) m->paged->executor().drain();
@@ -2158,29 +2126,7 @@ static int enter_decode(flyx_bmodel* m, const flyx_res_pass_plan* plan) {
   return enter_pass_plan(m, plan, /*is_decode=*/true);
 }
 
-int measure_layer_move(flyx_bmodel* m, uint32_t /*layer*/, flyx_layer_residency_cost* cost) {
-  if (!m || !cost) return fail("measure_layer_move: missing model or output");
-  *cost = {};
-  if (device_lost()) return fail_device_lost();
-  return 2;
-}
-
-// ABI 90 (PR 4) read-only observation hooks: inspect actual per-layer/per-expert backing and router hit counters.
-int expert_host_copy(flyx_bmodel* m, int32_t layer, int32_t expert) {
-  if (!m || layer < 0 || expert < 0) return -1;
-  if (device_lost()) return -1;
-  std::shared_lock lock(m->residency_mu);
-  const MoeBlock* moe = target_moe(m, layer);
-  if (!moe || expert >= moe->n_experts) return -1;
-  if (paged::has_paged_weights(m) && !moe->paged_groups.empty()) {
-    const int hc = paged::is_paged_expert_gpu_host_accessible(m, moe, expert);
-    if (hc >= 0) return hc;
-  }
-  auto exp_ready = [](const ExpertMat& e) { return e.w != nullptr || e.q != nullptr || e.packed(); };
-  if (exp_ready(moe->gate_up) && exp_ready(moe->down)) return 0;
-  return -1;
-}
-
+// ABI 90 (PR 4) read-only observation hook: a target MoE layer's router hit counters.
 int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows, uint64_t* per_expert,
                 int32_t n_per_expert) {
   if (!m || layer < 0) return -1;
@@ -2269,11 +2215,7 @@ const flyx_backend_api kApi = {
     request_boundary, measure_link_rate, plan_facts,
     seq_limits,
     vision_room, host_pinned,
-    expert_host_copy,
     router_hits,
-    layer_residency,
-    residency_abilities,
-    measure_layer_move,
     prefill_workspace,
     startup_measure_event_overhead, startup_measure_pcie,
     backend_abilities,

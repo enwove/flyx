@@ -35,13 +35,7 @@ Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
 
 Generation::~Generation() {
   restore_forced_width();
-  const bool clean_end = e_->end_forced_shape(*s_, request_started_);
   if (request_started_ && s_->seq()) api_->request_boundary(s_->seq(), 0);
-  const bool clean_settle = e_->settle_forced_return();  // a forced shape's return refused while this request was open
-  if (!clean_end || !clean_settle) {
-    std::string iso_why;
-    if (e_->residency_isolated(&iso_why)) s_->discard_after_isolation(iso_why);
-  }
   e_->generation_ended();
   s_->set_in_use(false);
 }
@@ -109,18 +103,9 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
 bool Generation::fail(std::string msg, bool reset) {
   if (unified_active_) e_->clear_active_decode_heat();
   restore_forced_width();
-  const bool clean_end = e_->end_forced_shape(*s_, request_started_);
   error_ = std::move(msg);
   failed_ = true;
-  if (!clean_end || e_->residency_isolated()) {
-    if (request_started_ && s_->seq()) {
-      api_->request_boundary(s_->seq(), 0);
-      request_started_ = false;
-    }
-    s_->discard_after_isolation(error_);
-  } else if (reset && s_->seq()) {
-    s_->reset_after_error();
-  }
+  if (reset && s_->seq()) s_->reset_after_error();
   phase_ = Phase::kDone;
   return false;
 }
@@ -152,10 +137,6 @@ bool prompt_runs(const Engine& e, const std::vector<int32_t>& prompt, std::strin
 
 bool Generation::start() {
   s_->clear_cancel();
-  if (std::string iso_why; e_->residency_isolated(&iso_why)) {
-    s_->discard_after_isolation(iso_why);
-    return fail(iso_why, false);
-  }
   // A session the engine refused has no sequence to run on: nothing goes to the backend.
   if (!s_->seq())
     return fail("the session has no sequence (" +
@@ -225,12 +206,6 @@ bool Generation::start() {
   fresh_ = fresh_passes();
   int reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_, req_.prefix_reuse);
   if (reused < 0) return fail(err, true);
-  // The request runs on the load's plan (no per-request plan switch); a forced shape says so in its note.
-  result_.plan_note = e_->forced_shape_active() ? "forced shape" : "";
-  if (std::string iso_why; e_->residency_isolated(&iso_why)) {
-    s_->discard_after_isolation(iso_why);
-    return fail(iso_why, false);
-  }
   if (!encode_held(reused)) return false;
   result_.plan = e_->plan_facts(s_->plan());
   pos_ = reused;
@@ -239,25 +214,16 @@ bool Generation::start() {
 }
 
 bool Generation::admit(bool wait) {
-  std::string shape_note;
-  const auto opened = e_->open_request(*s_, wait, &shape_note);
+  const auto opened = e_->open_request(*s_, wait);
   if (!opened) {
     if (wait) os::sleep_us(1000);
     return false;
   }
   if (*opened != 0) {
-    if (std::string iso_why; e_->residency_isolated(&iso_why)) {
-      s_->discard_after_isolation(iso_why);
-      return fail(iso_why, false);
-    }
     const char* detail = api_->last_error();
-    return fail(!shape_note.empty() ? shape_note : (detail && *detail ? detail : "open_request failed"), false);
+    return fail(detail && *detail ? detail : "open_request failed", false);
   }
   request_started_ = api_->request_boundary != nullptr;
-  if (!shape_note.empty()) {
-    if (!result_.plan_note.empty()) result_.plan_note += "; ";
-    result_.plan_note += shape_note;
-  }
   int reused = pos_;
   const auto& prompt = req_.prompt;
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
@@ -432,31 +398,9 @@ FreshPasses Generation::fresh_passes() const {
 }
 
 bool Generation::prefill(bool wait) {
-  if (std::string iso_why; e_->residency_isolated(&iso_why)) {
-    if (request_started_ && s_->seq()) {
-      api_->request_boundary(s_->seq(), 0);
-      request_started_ = false;
-    }
-    s_->discard_after_isolation(iso_why);
-    return fail(iso_why, false);
-  }
   const auto& prompt = req_.prompt;
   const auto* media = req_.media_spans.empty() ? nullptr : &req_.media_spans;
   if (cancelled()) {  // between passes: only expose live state if it does not split a MediaSpan
-    const bool clean = e_->end_forced_shape(*s_, request_started_);
-    if (!clean) {
-      std::string iso_why;
-      (void)e_->residency_isolated(&iso_why);
-      if (request_started_ && s_->seq()) {
-        api_->request_boundary(s_->seq(), 0);
-        request_started_ = false;
-      }
-      s_->discard_after_isolation(iso_why);
-      error_ = iso_why;
-      failed_ = true;
-      phase_ = Phase::kDone;
-      return false;
-    }
     if (vision::inside_media_span(req_.media_spans, pos_)) {
       s_->reset_after_error();
     } else {
@@ -473,7 +417,7 @@ bool Generation::prefill(bool wait) {
   while (cut_ < cuts_.size() && cuts_[cut_] <= pos_) ++cut_;
   int end = 0;
   int crossed = -1;
-  const bool use_unified_prefill = unified_active_ && !e_->owns_forced_shape(*s_);
+  const bool use_unified_prefill = unified_active_;
   if (api_->prefill_prefetch && s_->seq() && pos_ < n_ && req_.prompt_embed_rows.empty() && held_rows_.empty()) {
     // ABI 125: start host-side off-device table prefetch (e.g. PLE on disk) before resource_lock, UnifiedPlanner::plan()
     // and enter_prefill so SSD reads overlap with prompt planning, phase-0 publish, and consecutive passes of a
@@ -621,13 +565,6 @@ bool Generation::prefill(bool wait) {
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   flyx_plan* active_pf_plan = use_unified_prefill ? unified_handle : e_->active_prefill_plan(*s_);
   if (!active_pf_plan) return fail("prefill refused: no lowered prefill plan handle", false);
-  if (!use_unified_prefill) {
-    resource_lock.lock();
-    std::string publish_err;
-    if (!e_->publish_prefill_resource_plan(*s_, end - pos_, pos_,
-                                           &publish_err, n_))
-      return fail(publish_err, false);  // F-12: a refused resource plan fails the request, never stale lists
-  }
   if (use_unified_prefill) {
     unified_prefill_pass_t0_ = os::now_ms();
     unified_prefill_pass_rows_ = end - pos_;
@@ -637,9 +574,8 @@ bool Generation::prefill(bool wait) {
   // ABI 112: the plan goes back to the decode layout right after this pass, so the backend may preload decode weights
   // during it.  Only the prompt's last pass: finish_prefill publishes the decode home after it, prefill_only's too
   // (its end checkpoint reads that layout), whether the pass samples or not.  An earlier pass is followed by another
-  // prefill pass, or by none where the request is cancelled before it; a pass on a forced plan gives that plan back
-  // first (end_forced_shape).
-  const bool return_to_decode = last && !e_->owns_forced_shape(*s_);
+  // prefill pass, or by none where the request is cancelled before it.
+  const bool return_to_decode = last;
   // ABI 122: the tokens just before a pass that starts past 0, so that a backend knows every n-gram row (PLE) the pass
   // reads before it runs and can fetch the ones on disk ahead of it.  kMaxPrev covers the n-gram orders models use.
   constexpr int kMaxPrev = 8;
@@ -864,16 +800,6 @@ bool Generation::finish_prefill() {
       }
     }
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
-    if (!e_->end_forced_shape(*s_, request_started_)) {
-      std::string iso_why;
-      (void)e_->residency_isolated(&iso_why);
-      if (request_started_ && s_->seq()) {
-        api_->request_boundary(s_->seq(), 0);
-        request_started_ = false;
-      }
-      s_->discard_after_isolation(iso_why);
-      return fail(iso_why, false);
-    }
     result_.usage.prefill_ms = os::now_ms() - started_ms_;
     result_.usage.finish_reason = cancelled() ? FLYX_FINISH_CANCEL : FLYX_FINISH_LENGTH;
     s_->publish(req_.prompt, {}, 0, -1, req_.media_spans.empty() ? nullptr : &req_.media_spans,
@@ -891,25 +817,11 @@ bool Generation::finish_prefill() {
   }
   s_->record(r, -2);
   if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
-  // Free a forced shape's plan and move back to the default residency before decode begins; the return time
-  // counts in prefill_ms rather than decode_ms.
-  if (e_->owns_forced_shape(*s_)) {
-    if (!e_->end_forced_shape(*s_, request_started_)) {
-      std::string iso_why;
-      (void)e_->residency_isolated(&iso_why);
-      if (request_started_ && s_->seq()) {
-        api_->request_boundary(s_->seq(), 0);
-        request_started_ = false;
-      }
-      s_->discard_after_isolation(iso_why);
-      return fail(iso_why, false);
-    }
-  }
   {
     std::string dec_err;
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
-    // them again. Transition to the canonical steady decode layout(n_) via the unified loop
-    // (or legacy ensure_decode_resource_plan when unified loop is inactive) so its cost rides in prefill_ms.
+    // them again. Transition to the canonical steady decode layout(n_) via the unified loop so its cost rides in
+    // prefill_ms (off the unified loop there is no resource plan to publish).
     if (unified_active_) {
       if (result_.usage.reused_tokens < n_) {
         e_->ingest_router_hits(/*is_decode=*/false);
@@ -1130,14 +1042,6 @@ void Generation::commit_round(const RoundChoice& choice, NextRound* out) {
 }
 
 bool Generation::round(bool wait, bool* busy) {
-  if (std::string iso_why; e_->residency_isolated(&iso_why)) {
-    if (request_started_ && s_->seq()) {
-      api_->request_boundary(s_->seq(), 0);
-      request_started_ = false;
-    }
-    s_->discard_after_isolation(iso_why);
-    return fail(iso_why, false);
-  }
   RoundChooser& rounds = s_->rounds();
   if (stage_due_ && !in_flight_) {
     // All the device's rows have now been read and checked against the grammar. Only published tokens
@@ -1335,7 +1239,7 @@ plan::WorkBatch Generation::unified_work_batch(int rows, int64_t pos_begin, bool
 }
 
 bool Generation::unified_bindable() const {
-  return e_->unified_loop_available() && !e_->owns_forced_shape(*s_);
+  return e_->unified_loop_available();
 }
 
 interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin) {
@@ -1365,8 +1269,7 @@ bool publish_session_decode_home(Session& s, std::string* err) {
   std::lock_guard<std::recursive_mutex> rlock(e->resource_plan_mu());
   if (e->generations() <= 1) e->release_unified_prefill_plans();
   // Generation::unified_bindable: a session whose requests run elsewhere launches under the engine's decode plan.
-  if (!e->unified_loop_available() || e->owns_forced_shape(s))
-    return e->ensure_decode_resource_plan(err, &s);
+  if (!e->unified_loop_available()) return true;  // no resource plans to publish
   // Generation::unified_ensure_decode_home at the session's live position, outside any request: the same binding,
   // work batch and engine-owned planner/allocator, so a home already active is the allocator's fast path.
   const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});

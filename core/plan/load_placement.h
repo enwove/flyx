@@ -20,15 +20,6 @@ void set_load_reservation(flyx_res_layout& result, const LoadReservation* hand, 
 // A positive model limit can only tighten a system quote. Zero forces pageable weights separately.
 uint64_t pinned_budget_limit(uint64_t available, int64_t explicit_mb);
 
-struct LoadDecodeKeys {
-  std::unordered_set<uint64_t> pinned;
-  std::unordered_set<uint64_t> off_gpu;
-};
-
-// Project a backend's existing decode layout. Preserve explicit expert choices when heat is null.
-LoadDecodeKeys load_decode_keys(const interfaces::ResourceManifest& manifest, WalkPlan walk,
-                                const ExpertHeatTable* heat);
-
 // A hand plan and the load manifest can use different object IDs. Carry only stable keys between them.
 struct HandLoadPlacement {
   int pull_ahead = 0;

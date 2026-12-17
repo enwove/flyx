@@ -75,7 +75,7 @@ extern "C" {
  *         bytes, placement epoch > 0); flyx_program gains cold_path/order (0 = auto/old path, else the exact path
  *         the backend executes); flyx_seq_layout carries per-KV-cache device_positions/copy_host (count + array,
  *         0/NULL = scalar broadcast); optional flyx_backend_api::expert_host_copy (per routed expert host-copy
- *         existence) and flyx_backend_api::router_hits (per MoE layer D/T plus per-expert counts).
+ *         existence; removed in ABI 130) and flyx_backend_api::router_hits (per MoE layer D/T plus per-expert counts).
  * ABI 91 (Gemma 4): flyx_embed_block::scale; flyx_rope_kind and flyx_attn_block::rope_kind
  *         (FLYX_ROPE_PROPORTIONAL), scale, v_norm, v_from_k, has_post_norm / post_norm and kv_shared;
  *         flyx_mlp_block::act (a flyx_moe_act: FLYX_MOE_GELU_TANH), has_post_norm / post_norm, has_out_scale /
@@ -183,7 +183,10 @@ extern "C" {
  * qsa_host_bytes_per_position, the one figure the core read; drop flyx_open_options::gpu_experts_plus_one /
  * gpu_layers_plus_one (with flyx_encode_cap / flyx_decode_cap) and flyx_memory_info::speed, trimmable,
  * workspace_kept and reclaimable_pinned. */
-#define FLYX_BACKEND_ABI_VERSION 129u
+/* ABI 130: remove layer_residency, residency_abilities, measure_layer_move and expert_host_copy (no core or app
+ * called them once the engine's forced shapes and their decode-key walk went) with flyx_layer_residency,
+ * flyx_layer_residency_cost, flyx_weight_move, flyx_weight_kind and flyx_residency_abilities. */
+#define FLYX_BACKEND_ABI_VERSION 130u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1594,37 +1597,6 @@ typedef struct {
   const flyx_file_reads* file_reads;
 } flyx_open_options;
 
-typedef struct {
-  int32_t dense_on_device;  /* 0: streamed from host, 1: resident */
-  int32_t resident_experts;
-} flyx_layer_residency;
-
-typedef enum {
-  FLYX_WEIGHT_DENSE_LAYER = 0,
-  FLYX_WEIGHT_EMBED = 1,
-  FLYX_WEIGHT_HEAD = 2,
-  FLYX_WEIGHT_ROUTED_EXPERT = 3,
-  FLYX_WEIGHT_KINDS = 4
-} flyx_weight_kind;
-
-typedef struct {
-  uint64_t bytes;
-  double ms;
-  uint64_t backing_bytes;  /* nonzero when virtual backing changes, including bytes with an existing host copy */
-  double host_materialize_ms;
-} flyx_weight_move;
-
-typedef struct {
-  flyx_weight_move to_host[FLYX_WEIGHT_KINDS], to_device[FLYX_WEIGHT_KINDS];
-  double ms;  /* wall time, including synchronization and publishing */
-} flyx_layer_residency_cost;
-
-typedef struct {
-  /* Indexed by flyx_weight_kind. Actual availability on this open model. */
-  uint8_t can_move_at_runtime[FLYX_WEIGHT_KINDS];
-  uint32_t layer_count;
-} flyx_residency_abilities;
-
 /* ABI 75 (see the version note): what a session's own state lets one prefill pass take
  * (seq_limits).  max_rows: the most rows a prefill / prefill_ex pass may take on the session, whatever rows its plan
  * was lowered for (a host K/V layer read through a ring of pageable slots holds that many: CUDA's
@@ -2346,28 +2318,12 @@ typedef struct flyx_backend_api {
    * Callable before any open.  0 with both set; *cap 0: nothing caps it (pinned_short is then always 0).  NULL: nothing
    * caps it. */
   int (*host_pinned)(uint64_t* usage, uint64_t* cap);
-  /* ABI 90 (PR 4): optional, read-only. Whether routed expert `expert` of target MoE layer `layer` (both 0-based)
-   * has a host copy (1 = yes, eviction is 0 bytes; 0 = no host copy, eviction copies device to host; < 0 =
-   * unknown/error). NULL = unknown, never assumed. Zero decisions: the backend only observes and reports. */
-  int (*expert_host_copy)(flyx_bmodel* m, int32_t layer, int32_t expert);
   /* ABI 90 (PR 4): optional, read-only router hit counters for target MoE layer `layer` (0-based). On success
    * (0) fills *out_distinct (distinct non-resident experts touched) and *out_rows (non-resident rows), plus the
    * per-expert hit counts into per_expert[0..n_per_expert) where per_expert != NULL and n_per_expert covers the
    * layer's experts (hot-expert ranking); returns non-zero when unknown or on error. NULL = unknown. */
   int (*router_hits)(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t* out_rows,
                      uint64_t* per_expert, int32_t n_per_expert);
-  /* ABI 93: query with target NULL and an observed array of layer_count entries.
-   * With a target, count must equal the full ordered layer count and cost must
-   * be non-null. The model must be quiescent, as for request_boundary(2).
-   * Success publishes the exact target and the actual transfer cost.
-   * Refusal leaves every layer and all existing execution state as it was.
-   * For asynchronous graph recapture, plan_facts reports capture separately. */
-  int (*layer_residency)(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t count,
-                        flyx_layer_residency* observed, flyx_layer_residency_cost* cost);
-  int (*residency_abilities)(flyx_bmodel* m, flyx_residency_abilities* out);
-  /* Startup probe: measure one real movable layer's transfer bytes and time
-   * in both directions using its bound representation, without publishing. */
-  int (*measure_layer_move)(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost);
   /* ABI 93: quote the exact prefill row layout of a loaded model and explicit program, without allocating.
    * device_bytes includes per-buffer alignment and device page rounding for one row buffer set. Separately shared
    * staging, per-sequence caches and other live plans are billed independently. carried_bytes_per_row counts the
@@ -2448,9 +2404,6 @@ static inline int flyx_backend_abi_compatible(const flyx_backend_api* api) {
   return api && api->abi_version == FLYX_BACKEND_ABI_VERSION && api->struct_size == (uint32_t)sizeof(flyx_backend_api);
 }
 /* Whether the backend matches this ABI and exposes these optional hooks (NULL: not offered). */
-static inline int flyx_backend_has_expert_host_copy(const flyx_backend_api* api) {
-  return flyx_backend_abi_compatible(api) && api->expert_host_copy != 0;
-}
 static inline int flyx_backend_has_router_hits(const flyx_backend_api* api) {
   return flyx_backend_abi_compatible(api) && api->router_hits != 0;
 }

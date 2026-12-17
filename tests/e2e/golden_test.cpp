@@ -5909,7 +5909,6 @@ int main(int argc, char** argv) {
     auto check_zero_legacy = [&](const Engine& e, const std::string& label) {
       check(e.unified_manifest_load(), label + ": took unified manifest load");
       check(e.unified_loop_available(), label + ": runs unified execution loop");
-      check(!e.forced_shape_active(), label + ": zero legacy ForcedShape");
       flyx_memory_info mi{};
       check(e.api()->memory && e.api()->memory(e.bmodel(), &mi) == 0 && !mi.reclaimable_device,
             label + ": zero legacy migration credits");
@@ -5918,7 +5917,7 @@ int main(int argc, char** argv) {
     if (spec) check_zero_legacy(*spec, "zero-legacy guard (spec)");
 
     // Unified --resource-plan-file (hand plan) guard: must route through UnifiedPlanner + PlanAllocator
-    // without activating legacy ForcedShape and must reproduce plain greedy tokens bit-for-bit.
+    // and must reproduce plain greedy tokens bit-for-bit.
     if (!g["cases"].empty()) {
       const auto& c0 = g["cases"][0];
       const auto prompt = c0["prompt"].get<std::vector<int32_t>>();

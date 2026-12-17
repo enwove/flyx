@@ -12,8 +12,9 @@
 namespace flyx::cuda {
 
 // Describes staged nodes independently of model architecture or execution width.
+enum class WeightLayerKind : uint8_t { dense_layer, embed, head };
 struct WeightLayer {
-  flyx_weight_kind kind;
+  WeightLayerKind kind;
   std::vector<int> blocks;
 };
 std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<const char> draft);

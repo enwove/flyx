@@ -46,8 +46,8 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   if (!any_weight_obj) return;
 
   // Phase 3 (early load VA reservation + VMM cost probe) populates ObjectTable fixed VAs only: defer
-  // weight migration until phase 2 (final load publish after startup probes/layer-move measurements) or
-  // an executable plan (phase 0/1) so load calibration rounds and measure_layer_move still see WeightPages.
+  // weight migration until phase 2 (final load publish after the startup probes) or an executable plan
+  // (phase 0/1) so load calibration rounds still see WeightPages.
   if (rt.plan_phase() == 3u) return;
 
   if (!m->paged_weights) {
@@ -918,37 +918,6 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
   return false;
 }
 
-int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* moe, int expert) {
-  if (!has_paged_weights(m) || !moe || expert < 0) return -1;
-  const auto& st = *m->paged_weights;
-  for (const auto& el : st.expert_layers) {
-    bool match = false;
-    for (int blk : el.moe_blocks) {
-      if (&std::get<MoeBlock>(m->blocks[size_t(blk)]) == moe) {
-        match = true;
-        break;
-      }
-    }
-    if (!match) continue;
-    if (el.group_experts > 0) {
-      const int gi = expert / el.group_experts;
-      if (gi >= 0 && size_t(gi) < el.groups.size()) {
-        const auto& ge = el.groups[size_t(gi)];
-        if (expert >= ge.first_expert && expert < ge.first_expert + ge.count) {
-          return ge.gpu_accessible ? 1 : 0;
-        }
-      }
-    }
-    for (const auto& ge : el.groups) {
-      if (expert >= ge.first_expert && expert < ge.first_expert + ge.count) {
-        return ge.gpu_accessible ? 1 : 0;
-      }
-    }
-    return -1;
-  }
-  return -1;
-}
-
 int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* out_distinct, uint64_t* out_rows,
                            uint64_t* per_expert, int32_t n_per_expert) {
   if (!has_paged_weights(m) || !moe || !moe->route_histogram || moe->n_experts <= 0) return -1;
@@ -1034,28 +1003,6 @@ bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index) {
   auto it = st.block_to_dense.find(block_index);
   if (it == st.block_to_dense.end()) return true;
   return st.dense_objs[it->second].currently_resident;
-}
-
-std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel* m) {
-  std::vector<flyx_layer_residency> out;
-  if (!has_paged_weights(m)) return out;
-  const auto& st = *m->paged_weights;
-  out.assign(st.n_weight_layers, flyx_layer_residency{1, 0});
-  for (const auto& d : st.dense_objs) {
-    for (int wl : d.weight_layers) {
-      if (wl >= 0 && size_t(wl) < out.size()) {
-        out[size_t(wl)].dense_on_device = d.currently_resident ? 1 : 0;
-      }
-    }
-  }
-  for (const auto& el : st.expert_layers) {
-    for (int wl : el.weight_layers) {
-      if (wl >= 0 && size_t(wl) < out.size()) {
-        out[size_t(wl)].resident_experts = el.resident_experts;
-      }
-    }
-  }
-  return out;
 }
 
 void release_pageable_stage(flyx_bmodel* m) {

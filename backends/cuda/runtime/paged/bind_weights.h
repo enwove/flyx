@@ -52,10 +52,6 @@ bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);
 // step (regions/plan.cpp), whatever the weights' migration: the manifest names that step whenever it names the parts.
 int paged_mtp_part_block(const flyx_bmodel* m);
 
-// 1 if `expert` on `moe` has a GPU-accessible pinned host slab, 0 if its host slab is pageable (cannot host_read),
-// -1 if `moe` is not a paged expert layer (B5).
-int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* moe, int expert);
-
 // Read per-logical-expert routing hits from a migrated paged MoE layer's route_histogram (prefill + decode counters).
 // Returns 0 on success, -1 if `moe` is not a migrated paged expert layer with a histogram.
 int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* out_distinct, uint64_t* out_rows,
@@ -69,9 +65,6 @@ bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pai
 // routes the requests' rounds decoded between the first open request's start and the last one's end, merged into the
 // profile file (bind_weights.cpp).  No-op unless migrated with profiles on; never throws: a failure stops recording.
 void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept;
-
-// Observed per-layer residency (dense_on_device, resident_experts) in LayerRing::weight_layers() order.
-std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel* m);
 
 // A migrated paged MoE block whose gate and up are stored apart, as paged_separate_gather.h's functions take it (its
 // bound group tables, its projections' planes; the whole-layer matrices bind_paged_layer_mats left on it).  The layer

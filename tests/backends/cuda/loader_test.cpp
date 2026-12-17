@@ -1810,10 +1810,7 @@ void qsa_free_refused(const char* path) {
     int checked = 0;
     for (int i = 0; i < visits; ++i) {
       const int n = gm.target_visits[size_t(i)].experts;
-      require(api->expert_host_copy(m, i, n) < 0, "out-of-range expert refused");
       if (n == 0) continue;
-      require(api->expert_host_copy(m, i, n - 1) == 0,
-              "the resident target visit exposes its last expert after materialization");
       // The fixture uses unpacked experts. A missing paged histogram must leave the caller's counts alone.
       std::vector<uint64_t> hits(size_t(n), UINT64_MAX);
       require(api->router_hits(m, i, nullptr, nullptr, hits.data(), n) < 0 &&
@@ -1821,7 +1818,9 @@ void qsa_free_refused(const char* path) {
               "unavailable routing counters leave the output untouched");
       ++checked;
     }
-    require(checked > 0 && api->expert_host_copy(m, visits, 0) < 0, "target observations stop at the last visit");
+    std::vector<uint64_t> past(1, UINT64_MAX);
+    require(checked > 0 && api->router_hits(m, visits, nullptr, nullptr, past.data(), 1) < 0 && past[0] == UINT64_MAX,
+            "target observations stop at the last visit");
   }
   flyx_seq* seq = nullptr;
   require(api->seq_new(m, 1024, &seq) == 0 && seq != nullptr && !seq->qsa_layers.empty(),

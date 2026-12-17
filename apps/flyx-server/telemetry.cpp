@@ -267,7 +267,7 @@ ojson snapshot_json(const Server& s, int recent, bool pcie_wanted) {
                  {"device_positions", known(r.plan_device_positions)},
                  {"prefill_rows", known(r.plan_prefill_rows)},
                  {"copies_host", known(r.plan_copies_host)},
-                 {"note", or_null(r.plan_note)}};
+                 {"note", nullptr}};  // kept for the record's schema: no request runs a forced shape any more
     records.push_back(std::move(j));
   }
   const auto& tt = t.totals;

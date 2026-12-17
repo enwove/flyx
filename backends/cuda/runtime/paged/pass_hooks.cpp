@@ -313,7 +313,7 @@ PagedPassScope::~PagedPassScope() {
       if (has_paged_weights(m_)) restore_fixed_weight_pointers(m_, st_);
       if (direct_grows_ > 0) unmap_prefill_workspace(m_, st_, false);
       // When Class 5 (row_result) is paged (or on linear-residual models with max_bank == 0 where workspace is paged),
-      // keep decode's pre-created device granules warm across temporary prefill passes so publish_decode_resource_plan
+      // keep decode's pre-created device granules warm across temporary prefill passes so the next decode publish
       // does not re-run cuMemCreate on thousands of granules every request.
       const bool rows_paged =
           (m_->paged->active_classes_mask() & object_class_bit(ObjectClass::row_result)) != 0u;

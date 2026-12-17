@@ -156,7 +156,7 @@ struct PrefillBudgetInputs {
   uint64_t live_paged_host_bytes = 0;         // current PagedRuntime host pool + HostSlab pinned + pageable weights
 };
 
-// Device reserve used by both paged prefill planning/budgeting and ShapeExecutor::lower_prefill: when the backend
+// Device reserve used by both paged prefill planning/budgeting and Engine::lower_temporary_prefill: when the backend
 // allocates in VMM pieces and reports its real allocator + DXGI WDDM floor (`granularity > 0 && live_reserve_floor > 0`),
 // honors `live_reserve_floor` directly without adding un-derived total/40 or +64 MiB margins.
 uint64_t paged_prefill_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,

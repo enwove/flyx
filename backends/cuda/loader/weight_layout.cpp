@@ -5,7 +5,7 @@
 
 namespace flyx::cuda {
 std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<const char> draft) {
-  std::vector<WeightLayer> layers{{FLYX_WEIGHT_EMBED, {}}};
+  std::vector<WeightLayer> layers{{WeightLayerKind::embed, {}}};
   std::vector<int> heads;
   std::vector<bool> beside(size_t(desc.n_blocks));
   for (int i = 0; i < desc.n_blocks; ++i) {
@@ -48,7 +48,7 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
     } else {
       const bool mixer = b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN;
       if (!mixer && b.kind != FLYX_BLOCK_MLP && b.kind != FLYX_BLOCK_MOE) continue;
-      if (mixer || !awaiting_ffn) layers.push_back({FLYX_WEIGHT_DENSE_LAYER, {}});
+      if (mixer || !awaiting_ffn) layers.push_back({WeightLayerKind::dense_layer, {}});
       // A mixer's leads, in block order: the layer's PLE (its per-layer embedding's weights; the table is the
       // model's) right before the HC MIX, or before the mixer itself without one.
       const int mix = target_hc(i - 1, FLYX_HC_MIX) ? i - 1 : -1;
@@ -61,7 +61,7 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
       awaiting_ffn = mixer;
     }
   }
-  layers.push_back({FLYX_WEIGHT_HEAD, std::move(heads)});
+  layers.push_back({WeightLayerKind::head, std::move(heads)});
   return layers;
 }
 

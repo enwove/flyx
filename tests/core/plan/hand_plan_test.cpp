@@ -1316,7 +1316,7 @@ void ownership_field_in_plan_files(const std::string& plans_dir) {
 }
 
 // A manual publish binds through project_pass_walk_plan with an explicit manual source (the shape
-// Engine::publish_prefill_resource_plan_for_shape now takes): the file's own decisions stand, and the session's
+// PlanAllocator::prepare binds a manual plan with): the file's own decisions stand, and the session's
 // host-tier facts complete exactly the tiers the file left to the session -- a streamed pageable weight another
 // phase reads in place is pinned, a resident another phase moves off the device keeps its host copy, the tiers
 // fixed at load are restored, and the file's stage depth is neither raised nor dropped while a streamed
