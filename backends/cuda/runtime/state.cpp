@@ -3549,6 +3549,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
           strata && nh_most > 0 && cache_dp >= 0 && cache_dp < s->cap && is_pageable(layer_i);
       if (use_pageable)
         s->max_pass_rows = std::min(s->max_pass_rows, std::max(s->rows_cap, page_ring_tail - 64));
+      // Shadow accounting of a pageable home (reconcile_home_bytes): its planes as allocated, dry or live.
+      const size_t page_bytes_before = s->dry_pageable_bytes;
+      const size_t page_allocs_before = s->pageable_allocs.size();
       const flyx_seq::Tiered tk =
           s->tiered_alloc(s->cap, b.row, 0, parity, scale_floats, use_pageable, page_ring_tail, page_eligible, cache_dp);
       const flyx_seq::Tiered tv =
@@ -3571,6 +3574,11 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         b.page_ring = tk.page_ring;
         b.page_safe = page_ring_safe;
         s->page_layers.push_back(int(s->kv.size()));
+        size_t planes = s->dry_pageable_bytes - page_bytes_before;
+        for (size_t i = page_allocs_before; !s->dry && i < s->pageable_allocs.size(); ++i)
+          planes += s->pageable_allocs[i].second;
+        paged::reconcile_home_bytes(paged::strata_page_home(b), paged::HomeAllocated{planes, paged::kUnknownBytes},
+                                    m->verbose, "Strata pageable home");
       }
       if (strata && nh_most > 0) {  // the low-bit copy
         b.bits = s->kv_bits;
@@ -3668,12 +3676,23 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       QsaCache& c = b.qsa;
       // The parts the pinned budget's split counted (qsa_home_bytes: one count for both).
       const paged::QsaHomeBytes home = paged::qsa_home_bytes(s->cap, c.host_k_row, c.host_v_row, k.nkv, k.fp8);
+      // Shadow accounting (reconcile_home_bytes): what the parts took of the dry count or the host arena; a part the
+      // arena could not hold leaves the live count unmeasured.
+      const size_t taken_before = s->dry ? s->dry_host_bytes : s->host_arena_off;
+      const size_t outside_before = s->host_allocs.size();
       c.host_k = s->host_alloc<uint8_t>(home.k);
       c.host_v = s->host_alloc<uint8_t>(home.v);
       if (home.scale_floats) {
         c.host_ks = s->host_alloc<float>(home.scale_floats);
         c.host_vs = s->host_alloc<float>(home.scale_floats);
       }
+      const bool measured = s->dry || (s->host_arena && s->host_allocs.size() == outside_before);
+      paged::reconcile_home_bytes(
+          paged::qsa_exact_home(c, s->cap),
+          paged::HomeAllocated{measured ? (s->dry ? s->dry_host_bytes : s->host_arena_off) - taken_before
+                                        : paged::kUnknownBytes,
+                               paged::kUnknownBytes},
+          m->verbose, "QSA home");
       if (c.packed_host()) {
         if (!(c.host_store == kQsaStoreK8V4 && k.fp8))
           max_qsa_enc_k_row = std::max(max_qsa_enc_k_row, c.host_k_row);

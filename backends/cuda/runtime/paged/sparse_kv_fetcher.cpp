@@ -21,6 +21,8 @@ inline size_t align256(size_t n) noexcept { return sparse_align(n); }
 
 // move_home_rows' calls by the home's tier (home_moves_for_test): relaxed counters, a call each, never per row.
 std::atomic<uint64_t> g_home_moves[3]{};
+// reconcile_home_bytes' checks and mismatches (home_reconcile_for_test): at allocation, never on a hot path.
+std::atomic<uint64_t> g_home_checked{0}, g_home_mismatched{0};
 
 }  // namespace
 
@@ -34,10 +36,12 @@ SparseKvHome strata_page_home(const KvBuf& b) {
   h.nkv = b.nkv;
   h.origin = b.device_positions;  // k_page's first row is the device part's end
   h.tier = SparseKvFetcher::tier_of(b);
+  h.indexer = strata_home_traits(b.cap, b.device_positions, b.row, b.nkv, b.ks_page != nullptr,
+                                 b.pageable ? b.page_ring - b.page_ring_base : 0);
   return h;
 }
 
-SparseKvHome qsa_exact_home(const QsaCache& c) {
+SparseKvHome qsa_exact_home(const QsaCache& c, int cap) {
   SparseKvHome h;
   h.k = static_cast<uint8_t*>(c.host_k);
   h.v = static_cast<uint8_t*>(c.host_v);
@@ -47,7 +51,36 @@ SparseKvHome qsa_exact_home(const QsaCache& c) {
   h.nkv = c.nkv;
   h.origin = 0;  // every position, the sink's included
   h.tier = home_tier(/*pageable=*/false, /*host_in_place=*/true);
+  h.indexer = qsa_home_traits(cap, c.host_k_row, c.host_v_row, c.nkv, c.host_ks != nullptr);
   return h;
+}
+
+SparseHomeBudget sparse_home_budget(const flyx_seq* s) {
+  SparseHomeBudget budget;
+  if (!s) return budget;
+  for (const KvBuf& b : s->kv) {
+    if (b.qsa_host()) budget.add(qsa_exact_home(b.qsa, s->cap).indexer);
+    else if (b.pageable && b.k_page) budget.add(strata_page_home(b).indexer);
+  }
+  return budget;
+}
+
+void reconcile_home_bytes(const SparseKvHome& home, const HomeAllocated& allocated, bool verbose,
+                          const char* where) noexcept {
+  g_home_checked.fetch_add(1, std::memory_order_relaxed);
+  if (home_bytes_match(home.indexer, allocated)) return;
+  g_home_mismatched.fetch_add(1, std::memory_order_relaxed);
+  if (!verbose) return;
+  auto side = [](size_t v) { return v == kUnknownBytes ? -1.0 : double(v); };
+  std::fprintf(stderr,
+               "flyx-cuda: sparse home accounting (%s, indexer %d): reports host %zu / device %zu bytes, allocated "
+               "host %.0f / device %.0f (-1: not measured)\n",
+               where ? where : "?", int(home.indexer.kind), home.indexer.host_bytes, home.indexer.device_bytes,
+               side(allocated.host), side(allocated.device));
+}
+
+HomeReconcileCounts home_reconcile_for_test() {
+  return {g_home_checked.load(std::memory_order_relaxed), g_home_mismatched.load(std::memory_order_relaxed)};
 }
 
 void move_home_rows(const SparseKvHome& home, const KvRef& cells, int lo, int hi, bool to_host, cudaStream_t st) {
@@ -466,6 +499,9 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
     kb.ks_page = fp8 ? reinterpret_cast<float*>(kh + kb.paged_k_scale_off) : nullptr;
     kb.vs_page = fp8 ? reinterpret_cast<float*>(vh + kb.paged_v_scale_off) : nullptr;
     kb.paged_kv_host_read = false;  // writes go to VRAM tail ring; drained via kv_drain_pageable -> drain_page_host
+    // Shadow accounting: the home's tail ring as its traits report it against the ring carved for it.
+    reconcile_home_bytes(strata_page_home(kb), HomeAllocated{kUnknownBytes, tr.bytes}, m->verbose,
+                         "paged Strata tail ring");
 
     PageGatherCtx ctx{};
     ctx.k_page = kb.k_page;

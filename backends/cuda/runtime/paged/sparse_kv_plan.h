@@ -53,6 +53,31 @@ void for_each_cell_run(const Cells& cells, int lo, int hi, F&& f) {
   }
 }
 
+// ---- An indexer's traits ----------------------------------------------------------------------------
+// Which indexer a home serves and what follows from it, beside the bytes it holds, as plain data the hot paths copy
+// with the home:
+//   - rebuildable: whether its index can be made again from the exact K/V alone.  Strata's low-bit codes are encoded
+//     from the exact K (SparseKvFetcher::materialize_from_pageable, a restore's re-encode): a checkpoint or snapshot
+//     may leave them out.  QSA's group keys are the model's own computation (StatePart::index, state_parts.h): every
+//     checkpoint and snapshot keeps them.
+//   - host_bytes: the exact rows the home keeps off the device, as allocated for it (a QSA home: qsa_home_bytes'
+//     pinned parts; a Strata pageable home: its K's and V's planes from its origin to the capacity, and scales where
+//     the home holds them).  0: not known (a view made without the capacity).
+//   - device_bytes: the device cells the home moves its rows through that are its own (a Strata pageable home's tail
+//     ring: tail_ring_bytes); 0 where they are the cache's own cells (a QSA layer's sink, slots and ring).
+enum class KvIndexerKind : uint8_t { kNone = 0, kStrata = 1, kQsa = 2 };
+constexpr bool indexer_rebuildable(KvIndexerKind kind) { return kind == KvIndexerKind::kStrata; }
+struct KvIndexerTraits {
+  KvIndexerKind kind = KvIndexerKind::kNone;
+  bool rebuildable = false;
+  size_t host_bytes = 0;
+  size_t device_bytes = 0;
+};
+constexpr KvIndexerTraits indexer_traits(KvIndexerKind kind, size_t host_bytes, size_t device_bytes) {
+  return {kind, indexer_rebuildable(kind), host_bytes, device_bytes};
+}
+static_assert(std::is_trivially_copyable_v<KvIndexerTraits>, "traits travel with the home by value");
+
 // ---- A home --------------------------------------------------------------------------------------
 // A sparse KV layer's exact rows off the device, as one view both homes give (SparseKvFetcher's strata_page_home,
 // qsa_exact_home): positions from `origin` on, `row` bytes a position of K and of V, and for FP8 caches `nkv` scales a
@@ -67,6 +92,7 @@ struct SparseKvHome {
   int nkv = 0;
   int origin = 0;
   interfaces::SparseKvTier tier = interfaces::SparseKvTier::vram;
+  KvIndexerTraits indexer;
   size_t at(int pos) const { return size_t(pos - origin) * row; }                 // a position's row, in bytes
   size_t scale_at(int pos) const { return size_t(pos - origin) * size_t(nkv); }  // its scales, in floats
 };
@@ -164,6 +190,54 @@ inline QsaHomeBytes qsa_home_bytes(int cap, int k_row, int v_row, int nkv, bool 
   h.scale_floats = fp8 ? size_mul(size_t(std::max(cap, 0)), size_t(std::max(nkv, 0))) : 0;
   return h;
 }
+
+// A Strata pageable home's bytes (KvIndexerTraits): K's and V's planes for positions [origin, cap) of `row` bytes
+// (flyx_seq::tiered_alloc's pageable_alloc_raw, each plane its own allocation), their scales where the home holds them
+// (`scales_in_home`: the paged runtime's objects hold them beside the rows; the legacy tiers keep them in ks_host), and
+// its VRAM tail ring of `ring_slots` positions (tail_ring_bytes).
+inline KvIndexerTraits strata_home_traits(int cap, int origin, size_t row, int nkv, bool scales_in_home,
+                                          int ring_slots) {
+  const size_t positions = size_t(std::max(cap - origin, 0));
+  size_t host = size_mul(2, size_mul(positions, row));
+  if (scales_in_home) host = size_add(host, size_mul(2, size_mul(size_mul(positions, size_t(std::max(nkv, 0))),
+                                                                  sizeof(float))));
+  const size_t device = ring_slots > 0 ? tail_ring_bytes(ring_slots, row, nkv, scales_in_home).total() : 0;
+  return indexer_traits(KvIndexerKind::kStrata, cap > 0 ? host : 0, device);
+}
+
+// A QSA home's bytes (KvIndexerTraits): qsa_home_bytes' pinned parts at the capacity; its device cells are the cache's.
+inline KvIndexerTraits qsa_home_traits(int cap, int host_k_row, int host_v_row, int nkv, bool fp8) {
+  const size_t host = cap > 0 ? qsa_home_bytes(cap, host_k_row, host_v_row, nkv, fp8).pinned() : 0;
+  return indexer_traits(KvIndexerKind::kQsa, host, 0);
+}
+
+// ---- Shadow accounting: what a home reports against what was allocated -------------------------------
+// The bytes an allocation took for a home where they are known (kUnknownBytes: that side not measured).  A home
+// matches where every measured side equals its traits; nothing is changed either way (the shadow step before the
+// homes' own allocation moves here: the tiers' VMM and stage lane, QsaCache in alloc_state).
+inline constexpr size_t kUnknownBytes = ~size_t(0);
+struct HomeAllocated {
+  size_t host = kUnknownBytes;
+  size_t device = kUnknownBytes;
+};
+inline bool home_bytes_match(const KvIndexerTraits& t, const HomeAllocated& a) {
+  return (a.host == kUnknownBytes || a.host == t.host_bytes) &&
+         (a.device == kUnknownBytes || a.device == t.device_bytes);
+}
+
+// A session's sparse homes summed by indexer: the budget query both homes answer the same way.
+struct SparseHomeBudget {
+  size_t host[3] = {}, device[3] = {};  // by KvIndexerKind
+  size_t homes[3] = {};
+  void add(const KvIndexerTraits& t) {
+    const size_t k = size_t(t.kind) % 3;
+    host[k] = size_add(host[k], t.host_bytes);
+    device[k] = size_add(device[k], t.device_bytes);
+    ++homes[k];
+  }
+  size_t host_total() const { return size_add(size_add(host[0], host[1]), host[2]); }
+  size_t device_total() const { return size_add(size_add(device[0], device[1]), device[2]); }
+};
 
 // A wide prefill pass's QSA staging (flyx_bmodel::qsa_stage_*): per slot K's and V's rows, an FP8 cache's scales, and a
 // packed store's encoded chunks; then the stage map.  Offsets from the block's start (kNoPart: a part of 0 bytes, no

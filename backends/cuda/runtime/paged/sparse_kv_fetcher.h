@@ -39,8 +39,20 @@ class PoolVmmBuf;
 
 // A Strata pageable layer's home (KvBuf::k_page ...: positions from its device part on, pageable_staged) and a QSA
 // layer's exact home (QsaCache::host_k ...: every position, its device row a position, pinned_zero_copy).
+// Each carries its KvIndexerTraits (strata_home_traits; qsa_home_traits at `cap`, the session's capacity: 0 leaves
+// its bytes unknown).
 SparseKvHome strata_page_home(const KvBuf& b);
-SparseKvHome qsa_exact_home(const QsaCache& c);
+SparseKvHome qsa_exact_home(const QsaCache& c, int cap = 0);
+// A session's sparse homes (every pageable Strata layer's, every hosted QSA layer's), summed by indexer.
+SparseHomeBudget sparse_home_budget(const flyx_seq* s);
+// Shadow accounting: `home`'s traits against what was allocated for it (home_bytes_match).  Counts the check and any
+// mismatch (home_reconcile_for_test); a mismatch is reported on stderr when `verbose`.  Changes nothing.
+void reconcile_home_bytes(const SparseKvHome& home, const HomeAllocated& allocated, bool verbose,
+                          const char* where) noexcept;
+struct HomeReconcileCounts {
+  uint64_t checked = 0, mismatched = 0;
+};
+HomeReconcileCounts home_reconcile_for_test();
 
 // Positions [lo, hi) (none before the home's origin) between a home and the device cells `cells` (KvRef::slot_of's
 // ring: KvBuf::ref()), run by run (for_each_cell_run): K, V, then the scales of an FP8 home, on stream `st`.  Strata's

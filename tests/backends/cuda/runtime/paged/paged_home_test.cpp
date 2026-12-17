@@ -26,7 +26,9 @@
 //   - a QSA layer's group and keep are the planner's grouped_indexer_of_budget spec (sink, windows, an unwhole budget
 //     no selection), and the pinned split quotes the page gather's laid-out head while the packed count stays the gate;
 //   - a QSA wide pass's staging schedule is the stage lane's calendar: two layers in flight, each copy after the layer
-//     that last held its slot, the same items, slots and waits the two-slot ring issued.
+//     that last held its slot, the same items, slots and waits the two-slot ring issued;
+//   - each home's KvIndexerTraits: Strata rebuildable, QSA not; host and device bytes as the allocations count them,
+//     the same for the same rows in either home; the shadow check and the budget query by indexer.
 // No GPU.
 #include "backends/cuda/runtime/paged/paged_home.h"
 #include "backends/cuda/runtime/paged/sparse_kv_plan.h"
@@ -794,6 +796,71 @@ void tiered_visit_kv_left_out() {
   check(!paged_pass_keeps_visit_kv(true, k_of(0), {}), "tiered visits: a sequence binding nothing keeps no visit plane");
 }
 
+// KvIndexerTraits: which indexer a home serves, whether its index can be rebuilt from the exact K/V (Strata) or must be
+// saved with the state (QSA), and the bytes each home reports, counted as the allocations take them.
+void sparse_indexer_traits() {
+  check(indexer_rebuildable(KvIndexerKind::kStrata) && !indexer_rebuildable(KvIndexerKind::kQsa) &&
+            !indexer_rebuildable(KvIndexerKind::kNone),
+        "traits: Strata's codes are rebuilt from exact K; QSA's group keys and no indexer are not");
+  constexpr int kCap = 4096, kOrigin = 1024, kNkv = 4, kRing = 512;
+  constexpr size_t kRow = 4 * 128;  // nkv * hd * one byte
+  const KvIndexerTraits strata = strata_home_traits(kCap, kOrigin, kRow, kNkv, /*scales_in_home=*/true, kRing);
+  check(strata.kind == KvIndexerKind::kStrata && strata.rebuildable, "traits: a Strata home is rebuildable");
+  // Its planes as tiered_alloc's pageable_alloc_raw takes them (one a plane, the positions past the device part) and
+  // the scales the paged objects hold beside them; its tail ring as the fetcher carves it.
+  const size_t plane = size_t(kCap - kOrigin) * kRow, scales = size_t(kCap - kOrigin) * kNkv * sizeof(float);
+  check(strata.host_bytes == 2 * plane + 2 * scales, "traits: a Strata home's host bytes are its planes and scales");
+  check(strata.device_bytes == tail_ring_bytes(kRing, kRow, kNkv, true).total(),
+        "traits: a Strata home's device bytes are its tail ring");
+  check(strata_home_traits(kCap, kOrigin, kRow, kNkv, false, kRing).host_bytes == 2 * plane,
+        "traits: the legacy tiers keep Strata's scales outside the home");
+  check(strata_home_traits(0, 0, kRow, kNkv, true, kRing).host_bytes == 0 &&
+            strata_home_traits(kCap, kOrigin, kRow, kNkv, true, 0).device_bytes == 0,
+        "traits: no capacity, no host bytes known; no ring, no device bytes");
+
+  const KvIndexerTraits qsa = qsa_home_traits(kCap, int(kRow), int(kRow), kNkv, /*fp8=*/true);
+  check(qsa.kind == KvIndexerKind::kQsa && !qsa.rebuildable, "traits: a QSA home must be checkpointed");
+  check(qsa.host_bytes == qsa_home_bytes(kCap, int(kRow), int(kRow), kNkv, true).pinned() && qsa.device_bytes == 0,
+        "traits: a QSA home's host bytes are qsa_home_bytes' pinned parts; its cells are the cache's");
+  // The dry count host_alloc keeps: each part checkpoint_align'd.
+  const size_t dry = flyx::cuda::checkpoint_align(size_t(kCap) * kRow) * 2 +
+                     flyx::cuda::checkpoint_align(size_t(kCap) * kNkv * sizeof(float)) * 2;
+  check(qsa.host_bytes == dry, "traits: a QSA home reports what alloc_state's host_alloc parts take");
+  check(qsa_home_traits(0, int(kRow), int(kRow), kNkv, true).host_bytes == 0, "traits: no capacity, no bytes known");
+  // Sizing parity: the same positions, rows and scales in either home report the same host bytes (rows here whole
+  // 256-byte multiples: the QSA parts' alignment adds nothing), packed QSA rows fewer.
+  check(strata_home_traits(kCap, 0, kRow, kNkv, true, kRing).host_bytes == qsa.host_bytes,
+        "traits: Strata and QSA homes of the same exact rows report the same host bytes");
+  check(qsa_home_traits(kCap, int(kRow) / 2, int(kRow) / 4, kNkv, true).host_bytes < qsa.host_bytes,
+        "traits: a packed QSA store reports its packed rows");
+
+  // The shadow check: unmeasured sides pass, measured ones must be equal.
+  check(home_bytes_match(strata, {}), "reconcile: nothing measured, nothing to differ");
+  check(home_bytes_match(strata, {strata.host_bytes, strata.device_bytes}), "reconcile: equal bytes match");
+  check(!home_bytes_match(strata, {strata.host_bytes + 1, kUnknownBytes}) &&
+            !home_bytes_match(qsa, {kUnknownBytes, 256}),
+        "reconcile: a byte off on either side is a mismatch");
+
+  // The budget query sums each indexer's homes.
+  SparseHomeBudget budget;
+  budget.add(strata);
+  budget.add(strata);
+  budget.add(qsa);
+  const size_t s = size_t(KvIndexerKind::kStrata), q = size_t(KvIndexerKind::kQsa);
+  check(budget.homes[s] == 2 && budget.homes[q] == 1 && budget.host[s] == 2 * strata.host_bytes &&
+            budget.host[q] == qsa.host_bytes && budget.device[s] == 2 * strata.device_bytes && budget.device[q] == 0,
+        "budget: by indexer");
+  check(budget.host_total() == 2 * strata.host_bytes + qsa.host_bytes &&
+            budget.device_total() == 2 * strata.device_bytes,
+        "budget: totals");
+  // A home carries its traits by value.
+  SparseKvHome home;
+  home.indexer = qsa;
+  const SparseKvHome copy = home;
+  check(copy.indexer.kind == KvIndexerKind::kQsa && copy.indexer.host_bytes == qsa.host_bytes,
+        "traits: copied with the home");
+}
+
 }  // namespace
 
 int main() {
@@ -811,6 +878,7 @@ int main() {
   sparse_qsa_shape_is_the_spec();
   sparse_page_bounce_quote();
   sparse_stage_schedule();
+  sparse_indexer_traits();
   direct_ranges_saved_whole();
   tiered_visit_kv_left_out();
   return flyx::test::finish("paged_home_test");
