@@ -1894,6 +1894,14 @@ void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, con
 // (q8 requires H % 32 == 0), bit-identical to grouped_conv(accumulate=false) followed by staging.
 void grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
                         int group, int rows, const Launch& L, bool q8 = false);
+// Fused accumulating grouped_conv (y += conv(x) for all `rows` rows) + downstream RMSNorm over rows
+// [norm_from, norm_from + norm_rows) into norm_y (stride ld_norm) and, when `stage` is true, L's split/q8 GEMM staging
+// buffer (q8 requires H % 32 == 0; staged norm_y requires ld_norm == H).  Bit-identical (0 ULP) to
+// grouped_conv(accumulate=true) followed by rmsnorm / rmsnorm_split.
+void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
+                              int taps, int group, float* y, int ldy, int rows, const float* norm_w, float norm_offset,
+                              float norm_eps, int norm_from, int norm_rows, float* norm_y, int ld_norm,
+                              const Launch& L, bool stage = false, bool q8 = false);
 // Candidate walk over k <= kWalkMax candidates a row; writes `width` drafts.  Uses oracle tokens when
 // P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
 // at position P->position + 1 + s coupled to the target's noise there; else the best score.

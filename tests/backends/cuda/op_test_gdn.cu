@@ -4305,6 +4305,108 @@ void test_grouped_conv() {
   }
   std::printf("  %-4s %-48s\n", split_ok ? "ok" : "FAIL", "grouped_conv_split bf16 3-plane exact");
   g_fail += !split_ok;
+
+  // Gate 1/2/4: grouped_conv_add_rmsnorm matches grouped_conv(accumulate=true) + rmsnorm / rmsnorm_split bit-for-bit
+  // across stage=false, stage=true (q8 and bf16 3-plane), norm_from > 0 (DFlash2 draft_from), prefix B_sub, and wide
+  // H > 5120 (post-kNormCache tail loop).
+  auto same_f32 = [](const float* a, const float* b, size_t count) {
+    CK(cudaDeviceSynchronize());
+    std::vector<uint32_t> ha(count), hb(count);
+    CK(cudaMemcpy(ha.data(), a, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(hb.data(), b, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    return ha == hb;
+  };
+  auto check_add_norm = [&](int rows, int h_dim, int grp, int n_from, int n_rows, bool stage, bool q8,
+                            const char* label) {
+    const int g_cnt = h_dim / grp, ld_d = 2 * taps * g_cnt;
+    seed("grouped conv add norm", rows, h_dim, n_from, stage ? (q8 ? 2 : 1) : 0);
+    Vec vx = randv(size_t(rows) * h_dim), vd = randv(size_t(rows) * ld_d, 0.3),
+        vb = randv(size_t(taps) * h_dim, 0.5), vy0 = randv(size_t(rows) * h_dim), vw = randv(h_dim, 0.4);
+    const float offset = 1.f, eps = 1e-6f;
+    float *d_x = up(vx), *d_d = up(vd), *d_b = up(vb), *d_w = up(vw);
+    float *d_y_ref = up(vy0), *d_y_got = up(vy0);
+    float *d_n_ref = dev<float>(size_t(n_rows) * h_dim), *d_n_got = dev<float>(size_t(n_rows) * h_dim);
+
+    const size_t sc_bytes = scratch_bytes(16, h_dim, false);
+    auto* sc_mem = dev<uint8_t>(sc_bytes);
+    const Scratch sc = scratch_in(sc_mem, sc_bytes, 16, h_dim, false);
+    Launch L = TL;
+    L.scratch = &sc;
+
+    grouped_conv(d_x, h_dim, d_d + taps * g_cnt, ld_d, d_b, h_dim, taps, grp, d_y_ref, h_dim, rows, true, 0);
+    if (stage) {
+      rmsnorm_split(d_y_ref + size_t(n_from) * h_dim, h_dim, d_w, offset, eps, n_rows, h_dim, L, q8, d_n_ref);
+    } else {
+      rmsnorm(d_y_ref + size_t(n_from) * h_dim, h_dim, d_w, offset, eps, d_n_ref, h_dim, n_rows, h_dim, 0);
+    }
+    CK(cudaDeviceSynchronize());
+    std::vector<int8_t> ref_q;
+    std::vector<float> ref_d, ref_s;
+    std::vector<uint16_t> ref_hi, ref_mid, ref_lo;
+    if (stage && q8) {
+      const size_t nq = size_t(n_rows) * h_dim;
+      ref_q.resize(nq), ref_d.resize(nq / 32), ref_s.resize(nq / 16);
+      CK(cudaMemcpy(ref_q.data(), sc.q8, nq, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ref_d.data(), sc.q8_scale, ref_d.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ref_s.data(), sc.q8_sums, ref_s.size() * 4, cudaMemcpyDeviceToHost));
+    } else if (stage && !q8) {
+      const size_t np = size_t(n_rows) * h_dim;
+      ref_hi.resize(np), ref_mid.resize(np), ref_lo.resize(np);
+      CK(cudaMemcpy(ref_hi.data(), sc.plane(0, n_rows, h_dim, "ref"), np * 2, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ref_mid.data(), sc.plane(1, n_rows, h_dim, "ref"), np * 2, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(ref_lo.data(), sc.plane(2, n_rows, h_dim, "ref"), np * 2, cudaMemcpyDeviceToHost));
+    }
+
+    CK(cudaMemset(d_n_got, 0xFF, size_t(n_rows) * h_dim * sizeof(float)));
+    grouped_conv_add_rmsnorm(d_x, h_dim, d_d + taps * g_cnt, ld_d, d_b, h_dim, taps, grp, d_y_got, h_dim, rows, d_w,
+                             offset, eps, n_from, n_rows, d_n_got, h_dim, L, stage, q8);
+    bool ok = same_f32(d_y_got, d_y_ref, size_t(rows) * h_dim) &&
+              same_f32(d_n_got, d_n_ref, size_t(n_rows) * h_dim);
+    if (stage && q8) {
+      const size_t nq = size_t(n_rows) * h_dim;
+      std::vector<int8_t> got_q(nq);
+      std::vector<float> got_d(nq / 32), got_s(nq / 16);
+      CK(cudaMemcpy(got_q.data(), sc.q8, nq, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(got_d.data(), sc.q8_scale, got_d.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(got_s.data(), sc.q8_sums, got_s.size() * 4, cudaMemcpyDeviceToHost));
+      ok = ok && got_q == ref_q &&
+           std::memcmp(got_d.data(), ref_d.data(), ref_d.size() * 4) == 0 &&
+           std::memcmp(got_s.data(), ref_s.data(), ref_s.size() * 4) == 0;
+    } else if (stage && !q8) {
+      const size_t np = size_t(n_rows) * h_dim;
+      std::vector<uint16_t> got_hi(np), got_mid(np), got_lo(np);
+      CK(cudaMemcpy(got_hi.data(), sc.plane(0, n_rows, h_dim, "got"), np * 2, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(got_mid.data(), sc.plane(1, n_rows, h_dim, "got"), np * 2, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(got_lo.data(), sc.plane(2, n_rows, h_dim, "got"), np * 2, cudaMemcpyDeviceToHost));
+      ok = ok && got_hi == ref_hi && got_mid == ref_mid && got_lo == ref_lo;
+    }
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", label);
+    g_fail += !ok;
+    if (!stage && n_from == 0) {
+      // Gate 1: float64 reference on the fused output.
+      Vec vd1(size_t(rows) * taps * g_cnt);
+      for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < taps * g_cnt; ++i)
+          vd1[size_t(r) * taps * g_cnt + i] = vd[size_t(r) * ld_d + taps * g_cnt + i];
+      Vec y64(size_t(rows) * h_dim), n64(size_t(n_rows) * h_dim);
+      ops::grouped_conv(vx.data(), vd1.data(), vb.data(), rows, h_dim, taps, grp, rows, y64.data());
+      for (size_t i = 0; i < y64.size(); ++i) y64[i] += vy0[i];
+      for (int r = 0; r < n_rows; ++r)
+        ops::rmsnorm(&y64[size_t(r) * h_dim], vw.data(), h_dim, eps, offset, &n64[size_t(r) * h_dim]);
+      expect(std::string(label) + " vs float64", down(d_n_got, n64.size()), n64, 1e-5);
+    }
+    for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_d), static_cast<void*>(d_b), static_cast<void*>(d_w),
+                    static_cast<void*>(d_y_ref), static_cast<void*>(d_y_got), static_cast<void*>(d_n_ref),
+                    static_cast<void*>(d_n_got), static_cast<void*>(sc_mem)})
+      CK(cudaFree(p));
+  };
+  check_add_norm(8, 2048, 32, 0, 8, false, false, "grouped_conv_add_rmsnorm f32 (H=2048)");
+  check_add_norm(8, 2048, 32, 0, 8, true, true, "grouped_conv_add_rmsnorm q8 (H=2048)");
+  check_add_norm(8, 2048, 32, 0, 8, true, false, "grouped_conv_add_rmsnorm bf16 3-plane (H=2048)");
+  check_add_norm(8, 2048, 32, 1, 7, true, true, "grouped_conv_add_rmsnorm draft_from=1 q8");
+  check_add_norm(8, 2048, 32, 1, 7, false, false, "grouped_conv_add_rmsnorm draft_from=1 f32");
+  check_add_norm(4, 5632, 32, 0, 4, true, true, "grouped_conv_add_rmsnorm tail q8 (H=5632)");
+  check_add_norm(4, 5632, 32, 0, 4, true, false, "grouped_conv_add_rmsnorm tail bf16 (H=5632)");
 }
 
 

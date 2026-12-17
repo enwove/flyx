@@ -327,11 +327,21 @@ void embed_block_rows(const EmbedBlock& E, const int* tok, float* tmp, float* ou
 
 namespace {
 
+struct NextDFlashNorm {
+  const Norm* norm = nullptr;
+  int from = 0;
+  int rows = 0;
+  float* y = nullptr;
+  bool stage = false;
+  bool q8 = false;
+  const Launch* stage_L = nullptr;  // null -> L
+};
+
 // One layer of a block drafter (DFlash2's, DSpine's) over the block's B rows in s->dx: attention to its context
 // and the block (both ways; causal: each row its own and those before it) and the MLP, the token-conditioned
 // convolutions around both where the block has them.
 void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const KvRef& kvr, int B, bool causal,
-                 const Launch& L, bool fused) {
+                 const Launch& L, bool fused, bool norm_ready = false, const NextDFlashNorm* next_norm = nullptr) {
   const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter;
   const int Tp = b.conv_taps, TG = b.conv() ? Tp * (H / b.conv_group) : 0, nqkv = (nh + 2 * nkv) * hd;
   cudaStream_t st = L.st;
@@ -341,10 +351,11 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
     norm_project(s->dx, s->dh, s->dproj, s->ld_dproj, B, l.norm, l.w_qkv, nqkv, H, L, true);
   } else if (conv) {
     if (fused && can_stage_lin(l.attn_proj, H, B, L)) {
-      rmsnorm_split(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), s->dh);
+      if (!norm_ready)
+        rmsnorm_split(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), s->dh);
       gemm_presplit(l.attn_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
     } else {
-      rmsnorm(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, s->dh, H, B, H, st);
+      if (!norm_ready) rmsnorm(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, s->dh, H, B, H, st);
       gemm(s->dh, H, l.attn_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
     }
     if (fused && can_stage_lin(l.w_qkv, H, B, L)) {
@@ -368,17 +379,17 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   float* const o_out = conv ? s->dtmp : s->dx;  // without convolutions the projection adds into the residual
   if (split_o) gemm_presplit(l.w_o, H, nh * hd, o_out, H, B, !conv, L);
   else gemm(s->dact, s->ld_dact, l.w_o, H, nh * hd, o_out, H, B, !conv, L);
-  if (conv)
-    grouped_conv(s->dtmp, H, s->ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group, s->dx, H,
-                 B, true, st);
-  if (!conv && fused && can_stage_lin(l.w_gu, H, B, L)) {
-    norm_project(s->dx, s->dh, s->dproj, s->ld_dproj, B, l.post_norm, l.w_gu, 2 * I, H, L, true);
-  } else if (conv) {
-    if (fused && can_stage_lin(l.mlp_proj, H, B, L)) {
-      rmsnorm_split(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, B, H, L, l.mlp_proj.q8_inputs(),
-                    s->dh);
-      gemm_presplit(l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+  if (conv) {
+    if (fused) {
+      const bool stage_mlp_proj = can_stage_lin(l.mlp_proj, H, B, L);
+      grouped_conv_add_rmsnorm(s->dtmp, H, s->ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group,
+                               s->dx, H, B, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, 0, B, s->dh, H, L,
+                               stage_mlp_proj, l.mlp_proj.q8_inputs());
+      if (stage_mlp_proj) gemm_presplit(l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+      else gemm(s->dh, H, l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
     } else {
+      grouped_conv(s->dtmp, H, s->ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group, s->dx, H, B,
+                   true, st);
       rmsnorm(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->dh, H, B, H, st);
       gemm(s->dh, H, l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
     }
@@ -389,6 +400,8 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
       grouped_conv(s->dh, H, s->ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, s->dhc, H, B, false, st);
       gemm(s->dhc, H, l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
     }
+  } else if (fused && can_stage_lin(l.w_gu, H, B, L)) {
+    norm_project(s->dx, s->dh, s->dproj, s->ld_dproj, B, l.post_norm, l.w_gu, 2 * I, H, L, true);
   } else {
     rmsnorm(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->dh, H, B, H, st);
     gemm(s->dh, H, l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
@@ -400,9 +413,18 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
     swiglu(s->dproj, s->ld_dproj, I, s->dact, s->ld_dact, B, st);
     gemm(s->dact, s->ld_dact, l.w_down, H, I, o_out, H, B, !conv, L);
   }
-  if (conv)
-    grouped_conv(s->dtmp, H, s->ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, s->dx, H,
-                 B, true, st);
+  if (conv) {
+    if (fused && next_norm && next_norm->norm) {
+      const Launch& norm_L = next_norm->stage_L ? *next_norm->stage_L : L;
+      grouped_conv_add_rmsnorm(s->dtmp, H, s->ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group,
+                               s->dx, H, B, next_norm->norm->w, next_norm->norm->offset, next_norm->norm->eps,
+                               next_norm->from, next_norm->rows, next_norm->y, H, norm_L, next_norm->stage,
+                               next_norm->q8);
+    } else {
+      grouped_conv(s->dtmp, H, s->ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, s->dx, H, B,
+                   true, st);
+    }
+  }
 }
 
 }  // namespace
@@ -468,17 +490,35 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   // every row drafts, so width rows.  Trees keep the block they were made for.
   const int off = b.draft_from;
   const int B = tree ? b.block : std::min(FLYX_MAX_ROWS, std::max(b.block, width + off));
+  const int nr = std::min(width, B - off);
   const int H = b.hidden;
   cudaStream_t st = L.st;
   build_rows(s->P, nullptr, b.mask_token, s->dtok, B, st);
   embed_block_rows(E, s->dtok, s->dh, s->dx, H, B, st);
-  for (int j = 0; j < b.layers(); ++j)
-    block_layer(s, b, block<DFlashLayer>(m, b.first_layer + j), kv.draft_ref(j), B, b.causal, L, fused);
+  const bool conv_fuse = b.conv() && fused;
+  bool final_norm_done = false;
+  for (int j = 0; j < b.layers(); ++j) {
+    const auto& l = block<DFlashLayer>(m, b.first_layer + j);
+    NextDFlashNorm next{};
+    const NextDFlashNorm* next_ptr = nullptr;
+    if (conv_fuse) {
+      if (j + 1 < b.layers()) {
+        const auto& nl = block<DFlashLayer>(m, b.first_layer + j + 1);
+        next = {&nl.norm, 0, B, s->dh, can_stage_lin(nl.attn_proj, H, B, L), nl.attn_proj.q8_inputs(), nullptr};
+        next_ptr = &next;
+      } else {
+        next = {&b.norm, off, nr, s->dh, false, false, nullptr};
+        next_ptr = &next;
+        final_norm_done = true;
+      }
+    }
+    block_layer(s, b, l, kv.draft_ref(j), B, b.causal, L, fused, conv_fuse && j > 0, next_ptr);
+  }
   // Rows draft_from.. predict tokens (width of them): unary top-k from the target head, then the
   // selector walk (or tree).  The block's layers above run all B rows, the head only the rows whose drafts are
   // used.
-  const int nr = std::min(width, B - off);
-  rmsnorm(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
+  if (!final_norm_done)
+    rmsnorm(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
   draft_head_pick(head, s->dh, nr, b.sel_topk, s->cand, s->unary, s, L, s->draft_prob, s->draft_margin);
   // no sel_hid: the selector's score with a unit gate; no selector (rank 0): the head's logits alone
   const float* hid = b.unit_hid ? b.unit_hid : s->hid;
