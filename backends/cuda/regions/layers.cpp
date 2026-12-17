@@ -11,6 +11,7 @@
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 #include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 
@@ -3724,21 +3725,33 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                    hc_moe_scatter_takes(HcMoeSum{msc->down16, rv.b.moe_w, moe_in, f.shared_router, rv.b.post_raw, K},
                                         R, nhc->streams, H, L);
       }
+      const bool use_act16 = fused && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && opts(L).moe_nvfp4 == 2 &&
+                             moe_w4a4_supported() && s->m->opt.moe_act16 && f.gate_up.N == 2 * I;
       for (int r0 = 0; r0 < R; r0 += slice_cap) {
         const int rc = std::min(slice_cap, R - r0);
         const float* in_s = moe_in + size_t(r0) * H;
         const int* idx_s = rv.b.moe_idx + size_t(r0) * K;
         const float* w_s = rv.b.moe_w + size_t(r0) * K;
         float* out_s = down_out + size_t(r0) * H;
-        const int grouped = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
-                                                           fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc,
-                                                           L);
+        const int grouped =
+            use_act16
+                ? moe_bank_gate_up_grouped_nvfp4_act16(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act,
+                                                       reinterpret_cast<bf16*>(rv.b.moe_act), I, msc, L, nullptr,
+                                                       nullptr, 0, s->m->opt.moe_a4_gu_terms)
+                : moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
+                                                 fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L);
         if (!fused)
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
                        moe_situ_exact(L, R, f.gate_up));
         if (keep_sum) {
-          if (moe_bank_down_grouped_nvfp4_keep(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
-                                               moe_sum_adds(f), msc, L, grouped, shared_pass)) {
+          const bool kept =
+              use_act16
+                  ? moe_bank_down_grouped_nvfp4_act16_keep(reinterpret_cast<const bf16*>(rv.b.moe_act), I, f.down,
+                                                           gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
+                                                           msc, L, grouped, shared_pass, s->m->opt.moe_a4_dn_terms)
+                  : moe_bank_down_grouped_nvfp4_keep(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
+                                                     moe_sum_adds(f), msc, L, grouped, shared_pass);
+          if (kept) {
             auto& pm = ps.res->pending_moe;
             pm.active = true;
             pm.slots = msc->down_buf;
@@ -3752,6 +3765,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             pm.top_k = K;
             pm.hidden = H;
           }
+        } else if (use_act16) {
+          moe_bank_down_grouped_nvfp4_act16(reinterpret_cast<const bf16*>(rv.b.moe_act), I, f.down, gt_dn, idx_s, w_s,
+                                            rc, K, H, I, out_s, H, moe_sum_adds(f), msc, L, grouped,
+                                            shared_pass.offset(size_t(r0) * H), s->m->opt.moe_a4_dn_terms);
         } else {
           moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
                                       moe_sum_adds(f), msc, L, grouped, shared_pass.offset(size_t(r0) * H));
@@ -3784,6 +3801,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         const MoeScratch* dn_msc = msc;
         bf16* paged_act_bf16 = nullptr;
         uint8_t* paged_act8 = nullptr;
+        bool nvfp4_act16 = false;
         bool act_after = !fused && !f.separate_gate_up;
         if (f.separate_gate_up) {
           // Separately stored gate and up (each group's object holds planes of both):
@@ -3838,7 +3856,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                               &gt_up);
           } else if (sep_nvfp4) {
             const bool sep_nvfp4_fuse = fused && f.gate_up.N == I && f.up.N == I;
-            if (sep_nvfp4_fuse) {
+            const bool sep_act16 = sep_nvfp4_fuse && dn_nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows &&
+                                   opts(L).moe_nvfp4 == 2 && moe_w4a4_supported() && s->m->opt.moe_act16;
+            if (sep_act16) {
+              grouped_blocks = moe_bank_gate_up_grouped_nvfp4_act16(
+                  in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, reinterpret_cast<bf16*>(rv.b.moe_act), I, msc,
+                  L, &gt_up, nullptr, 0, s->m->opt.moe_a4_gu_terms);
+              nvfp4_act16 = true;
+            } else if (sep_nvfp4_fuse) {
               grouped_blocks = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act,
                                                               true, rv.b.moe_act, I, msc, L, &gt_up);
             } else {
@@ -3949,8 +3974,15 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                                 R, nhc->streams, H, L);
           }
           if (keep_sum_sep) {
-            if (moe_bank_down_grouped_nvfp4_keep(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
-                                                 moe_sum_adds(f), msc, L, grouped_blocks, shared_pass)) {
+            const bool kept =
+                nvfp4_act16
+                    ? moe_bank_down_grouped_nvfp4_act16_keep(reinterpret_cast<const bf16*>(rv.b.moe_act), I, f.down,
+                                                             gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
+                                                             msc, L, grouped_blocks, shared_pass,
+                                                             s->m->opt.moe_a4_dn_terms)
+                    : moe_bank_down_grouped_nvfp4_keep(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s,
+                                                       H, moe_sum_adds(f), msc, L, grouped_blocks, shared_pass);
+            if (kept) {
               auto& pm = ps.res->pending_moe;
               pm.active = true;
               pm.slots = msc->down_buf;
@@ -3964,6 +3996,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
               pm.top_k = K;
               pm.hidden = H;
             }
+          } else if (nvfp4_act16) {
+            moe_bank_down_grouped_nvfp4_act16(reinterpret_cast<const bf16*>(rv.b.moe_act), I, f.down, gt_dn, idx_s, w_s,
+                                              rc, K, H, I, out_s, H, moe_sum_adds(f), msc, L, grouped_blocks,
+                                              shared_pass.offset(size_t(r0) * H), s->m->opt.moe_a4_dn_terms);
           } else {
             moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
                                         moe_sum_adds(f), msc, L, grouped_blocks, shared_pass.offset(size_t(r0) * H));

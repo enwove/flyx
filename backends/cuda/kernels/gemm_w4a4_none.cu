@@ -5,7 +5,9 @@
 
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/moe_prefill_fast.cuh"
 
 namespace flyx::cuda {
 
@@ -32,8 +34,15 @@ bool gemm_q8_0_tma_hc_mix(const int8_t*, const float*, const uint8_t*, const uin
                           float, const float*, const float*, float*, int, int, int, int, int, cudaStream_t) {
   return false;
 }
+bool gemm_q8_0_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, const uint16_t*, const bf16*,
+                                 const float*, float, const float*, float*, int, int, int, int, int, cudaStream_t) {
+  return false;
+}
 size_t moe_a4_bytes(int, int) { return 0; }
 void moe_quant_a4(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
+void moe_quant_a4_bf16(const bf16*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
+void moe_quant_a4_4over6(const float*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
+void moe_quant_a4_4over6(const bf16*, int, int, int, uint8_t*, const Launch&) { std::abort(); }
 void moe_w4a4(bool, bool, const uint8_t*, int, const ExpertMat&, int, int, int, const MoeAct&, bool, float*, int,
               const MoeScratch*, int, const Launch&, bool, int) {
   std::abort();
@@ -41,6 +50,11 @@ void moe_w4a4(bool, bool, const uint8_t*, int, const ExpertMat&, int, int, int, 
 void moe_w4a4_grouped(bool, bool, const uint8_t*, int, const ExpertMat&, const ExpertGroupTable&, int, int, int,
                       const MoeAct&, bool, float*, int, const MoeScratch*, int, const Launch&, bool, int,
                       const ExpertGroupTable*) {
+  std::abort();
+}
+void moe_w4a4_fast_grouped(bool, bool, const uint8_t*, int, const ExpertMat&, const ExpertGroupTable&, int, int, int,
+                           const MoeAct&, bool, float*, int, const MoeScratch*, int, const Launch&, int, bool, bool,
+                           int, const ExpertGroupTable*) {
   std::abort();
 }
 

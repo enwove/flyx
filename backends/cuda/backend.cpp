@@ -904,6 +904,25 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),
       flag_opt("hc_wide16", &BackendOptions::hc_wide16),
+      flag_opt("moe_act16", &BackendOptions::moe_act16),
+      {"moe_a4_gu_terms",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"1", "2"}, err)) return false;
+         o->moe_a4_gu_terms = std::stoi(val);
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.moe_a4_gu_terms != def.moe_a4_gu_terms ? "moe_a4_gu_terms=" + std::to_string(o.moe_a4_gu_terms) : "";
+       }},
+      {"moe_a4_dn_terms",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"1", "2"}, err)) return false;
+         o->moe_a4_dn_terms = std::stoi(val);
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.moe_a4_dn_terms != def.moe_a4_dn_terms ? "moe_a4_dn_terms=" + std::to_string(o.moe_a4_dn_terms) : "";
+       }},
       flag_opt("strata_compact", &BackendOptions::strata_compact),
       flag_opt("copy_calendar", &BackendOptions::copy_calendar),
       flag_opt("strata_copy_timing", &BackendOptions::strata_copy_timing),
