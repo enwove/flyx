@@ -4425,6 +4425,19 @@ bool moe_bank_down_grouped_nvfp4_keep(const float* act, int ld_act, const Expert
   return kept;
 }
 
+bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
+                           int gu_terms, int dn_terms) {
+  if (rows <= 0 || !nvfp4_prompt(L, rows) || opts(L).moe_nvfp4 != 2 || !moe_w4a4_supported()) return false;
+  if (gu_terms < 1 || gu_terms > kMoeA4Terms || dn_terms < 1 || dn_terms > kMoeA4Terms) return false;
+  if (!sc || !sc->down_buf || !sc->tasks || !sc->n_tasks || !sc->pairs || n_experts > sc->max_experts ||
+      top_k > sc->max_top_k)
+    return false;
+  bool a4_gu = false, a4_dn = false;
+  nvfp4_chunk_rows(L, rows, n_experts, top_k, H, size_t(H), sc, true, &a4_gu, gu_terms);
+  nvfp4_chunk_rows(L, rows, n_experts, top_k, I, size_t(top_k) * size_t(I), sc, true, &a4_dn, dn_terms);
+  return a4_gu && a4_dn;
+}
+
 int moe_bank_gate_up_grouped_nvfp4_act16(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                          const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
                                          bf16* out, int ld_out, const MoeScratch* sc, const Launch& L,

@@ -62,6 +62,12 @@ inline bool moe_route_pass256(const float* x, int ldx, RoundWeight W, int rows, 
                            route_scale, idx_out, w_out, L, logit_bias);
 }
 
+// Whether a grouped NVFP4 prefill call will take the W4A4 prompt path on both gate|up (K = H) and down (K = I), so
+// the caller can safely pass bf16 activations between moe_bank_gate_up_grouped_nvfp4_act16 and
+// moe_bank_down_grouped_nvfp4_act16[_keep].
+bool moe_nvfp4_act16_takes(const Launch& L, int rows, int n_experts, int top_k, int H, int I, const MoeScratch* sc,
+                           int gu_terms, int dn_terms);
+
 // A fused gate|up grouped NVFP4 prefill pass writing its I activation columns in bf16 into `out` [pairs][ld_out], and
 // the down pass on those bf16 activation rows: terms == 1 quantizes with moe_quant_a4_4over6, terms == 2 with
 // moe_quant_a4 (gate|up) or moe_quant_a4_bf16 (down).  Both keep moe_bank_*_grouped_nvfp4's float32 activations as the

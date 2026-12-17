@@ -839,6 +839,13 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
   if (b.has_hc) {
     const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
     const int C = hc_attn.streams, W = C * H;
+    if (ps.res && ps.res->hc_wide16) {
+      // Target ran with bf16 streams in the first half of rv.b.hc_wide: widen into float32 via dead rv.b.hc_norm.
+      hc_widen_bf16(reinterpret_cast<const bf16*>(rv.b.hc_wide), rv.b.hc_norm, size_t(R) * size_t(W), st);
+      CK(cudaMemcpyAsync(rv.b.hc_wide, rv.b.hc_norm, size_t(R) * size_t(W) * sizeof(float), cudaMemcpyDeviceToDevice,
+                         st));
+      ps.res->hc_wide16 = false;
+    }
     if (E.blk.data) {
       embed_blocks(rv.b.tokens, E.blk, H, rv.b.h, R, st);
       if (ps.n_embeds > 0) embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
@@ -2536,10 +2543,10 @@ bool wide16(const Pass& ps) { return ps.res && ps.res->hc_wide16; }
 // than FLYX_MAX_ROWS rows of its own (no round, no layer-major sub-pass, no round_rows bits) whose model and plan
 // read the streams only through the bf16 launchers (plan_takes_hc_wide16: no MTP layer, every HC block fused), under
 // option hc_wide16.  Every row of such a pass rounds the streams the same way, whatever drafter the session has.
-bool hc_wide16_pass(const Pass& ps, bool fused, int streams, int hidden) {
-  return fused && ps.res && !ps.round && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows &&
-         ps.s->m->opt.fusion && ps.s->m->opt.hc_wide16 && ps.v.b.hc_wide &&
-         hc_row_kernel_takes(ps.rows, streams, hidden, ps.v.L) && plan_takes_hc_wide16(ps.s->m, ps.p);
+bool hc_wide16_pass(const Pass& ps, bool /*fused*/, int streams, int hidden) {
+  return ps.res && !ps.round && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows && ps.s->m->opt.hc_wide16 &&
+         ps.v.b.hc_wide && hc_row_kernel_takes(ps.rows, streams, hidden, ps.v.L) &&
+         plan_takes_hc_wide16(ps.s->m, ps.p);
 }
 
 // Whether the block right after a fused prefill pass's HC MIX takes x staged in 8 bits by the MIX's up projection
@@ -2620,15 +2627,15 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
   gemm(buf.ple_embed, Z, b.value, H, Z, buf.h, H, R, false, rv.L);
   hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, st);
-  if (w16 && wide_copy) throw std::logic_error("ple_layer: a stream copy (an MTP layer's) of bf16 streams");
   if (do_scat && w16)
     hc_scatter_rmsnorm_bf16(buf.x, buf.hc_inject, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
-                            rv.L);
+                            rv.L, false, false, nullptr, wide_copy);
   else if (do_scat)
     hc_scatter_rmsnorm(buf.x, buf.hc_inject, buf.hc_wide, wide_copy, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C,
                        H, rv.L, false, false, nullptr);
   else if (w16)
-    hc_rmsnorm_bf16(wide16_of(buf), W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
+    hc_scatter_rmsnorm_bf16(nullptr, nullptr, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
+                            rv.L);
   else
     hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
   ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
@@ -2650,10 +2657,8 @@ void flush_pending_hc_scatter(const Pass& ps) {
   if (!ps.res || !ps.res->pending_hc_scatter) return;
   const auto& v = ps.v;
   if (wide16(ps)) {
-    if (ps.res->pending_hc_wide_copy)
-      throw std::logic_error("flush_pending_hc_scatter: a stream copy (an MTP layer's) of bf16 streams");
     hc_rows_bf16(FLYX_HC_SCATTER, v.b.x, wide16_of(v.b), v.b.hc_inject, ps.rows, ps.res->pending_hc_streams,
-                 ps.res->pending_hc_hidden, v.L.st);
+                 ps.res->pending_hc_hidden, v.L.st, ps.res->pending_hc_wide_copy);
   } else {
     hc_rows(FLYX_HC_SCATTER, v.b.x, v.b.hc_wide, nullptr, v.b.hc_inject, nullptr, ps.rows, ps.res->pending_hc_streams,
             ps.res->pending_hc_hidden, v.L.st, ps.res->pending_hc_wide_copy);
@@ -2732,9 +2737,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   } else if (ps.res && (ps.res->pending_hc_scatter || ps.res->pending_moe.active)) {
     flush_pending_hc_scatter(ps);
   }
-  // bf16 streams: a fused pass's alone (hc_wide16_pass), whose norm hc_scatter_rmsnorm_bf16 takes (one CTA a row).
   const bool w16 = wide16(ps);
-  if (w16 && (!fused || wide_copy)) throw std::logic_error("hc_layer: bf16 streams outside a fused pass's HC block");
   const bool stacked_di = hc.phase == FLYX_HC_MIX && lin_present(hc.down_inject);
   const Lin& down_w = stacked_di ? hc.down_inject : hc.down;
   const int down_n = stacked_di ? (hc.rank + C) : hc.rank;
@@ -2767,7 +2770,7 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     if (w16)
       hc_scatter_rmsnorm_bf16(do_scat ? b.x : nullptr, b.hc_inject, wide16_of(b), hc.norm.w, hc.norm.offset,
                               hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
-                              skip_norm ? b.hc_norm : nullptr);
+                              skip_norm ? b.hc_norm : nullptr, wide_copy);
     else
       hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
                          hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
@@ -2917,8 +2920,12 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st);
     return;
   }
-  for (int c = 0; c < C; ++c)
-    rmsnorm(b.hc_wide + c * H, W, hc.norm.w + c * H, hc.norm.offset, hc.norm.eps, b.hc_norm + c * H, W, R, H, st);
+  if (w16)
+    hc_scatter_rmsnorm_bf16(nullptr, nullptr, wide16_of(b), hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, R, C, H,
+                            L);
+  else
+    for (int c = 0; c < C; ++c)
+      rmsnorm(b.hc_wide + c * H, W, hc.norm.w + c * H, hc.norm.offset, hc.norm.eps, b.hc_norm + c * H, W, R, H, st);
   if (stacked_di) {
     gemm(b.hc_norm, W, down_w, down_n, W, b.proj, down_n, R, false, L);
     hc_down_silu_split(b.proj, down_n, b.act, b.hc_inject, R, hc.rank, C, st);
@@ -3824,8 +3831,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                    hc_moe_scatter_takes(HcMoeSum{msc->down16, rv.b.moe_w, moe_in, f.shared_router, rv.b.post_raw, K},
                                         R, nhc->streams, H, L);
       }
-      const bool use_act16 = fused && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && opts(L).moe_nvfp4 == 2 &&
-                             moe_w4a4_supported() && s->m->opt.moe_act16 && f.gate_up.N == 2 * I;
+      const bool use_act16 =
+          fused && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows && s->m->opt.moe_act16 && f.gate_up.N == 2 * I &&
+          gt_gu.group_base && gt_dn.group_base &&
+          moe_nvfp4_act16_takes(L, std::min(R, slice_cap), f.gate_up.n_experts, K, H, I, msc,
+                                s->m->opt.moe_a4_gu_terms, s->m->opt.moe_a4_dn_terms);
       for (int r0 = 0; r0 < R; r0 += slice_cap) {
         const int rc = std::min(slice_cap, R - r0);
         const float* in_s = moe_in + size_t(r0) * H;
@@ -3955,8 +3965,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                               &gt_up);
           } else if (sep_nvfp4) {
             const bool sep_nvfp4_fuse = fused && f.gate_up.N == I && f.up.N == I;
-            const bool sep_act16 = sep_nvfp4_fuse && dn_nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows &&
-                                   opts(L).moe_nvfp4 == 2 && moe_w4a4_supported() && s->m->opt.moe_act16;
+            const bool sep_act16 =
+                sep_nvfp4_fuse && dn_nvfp4 && !ps.round && R > FLYX_MAX_ROWS && !L.round_rows &&
+                s->m->opt.moe_act16 && gt_gu.group_base && gt_up.group_base && gt_dn.group_base &&
+                moe_nvfp4_act16_takes(L, rc, f.gate_up.n_experts, K, H, I, msc, s->m->opt.moe_a4_gu_terms,
+                                      s->m->opt.moe_a4_dn_terms);
             if (sep_act16) {
               grouped_blocks = moe_bank_gate_up_grouped_nvfp4_act16(
                   in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, reinterpret_cast<bf16*>(rv.b.moe_act), I, msc,

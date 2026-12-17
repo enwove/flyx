@@ -496,14 +496,12 @@ bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p) {
   for (size_t i = 0; i < p->nodes.size(); ++i) {
     const flyx_node& nd = p->nodes[i];
     const Block* blk = p->block[i];
-    if (!blk) continue;
-    if (std::holds_alternative<MtpBlock>(*blk) || std::holds_alternative<KvSharedMtpBlock>(*blk)) return false;
-    if (nd.kind != FLYX_NODE_RUN) continue;
+    if (!blk || nd.kind != FLYX_NODE_RUN) continue;
     if (const auto* hc = std::get_if<HcBlock>(blk)) {
-      if (p->impl[i] == &kGeneric || !row_kernel_shape(hc->streams, hc->hidden)) return false;
+      if (!row_kernel_shape(hc->streams, hc->hidden)) return false;
       any_hc = true;
     } else if (const auto* ple = std::get_if<PleBlock>(blk)) {
-      if (p->impl[i] == &kGeneric || !row_kernel_shape(ple->dims.streams, ple->dims.hidden)) return false;
+      if (!row_kernel_shape(ple->dims.streams, ple->dims.hidden)) return false;
     }
   }
   return any_hc;

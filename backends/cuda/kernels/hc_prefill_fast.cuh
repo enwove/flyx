@@ -42,10 +42,13 @@ constexpr int kHcRowMaxStreams = 8, kHcRowMaxHidden = 4096;
 bool hc_row_kernel_takes(int rows, int streams, int hidden, const Launch& L);
 // hc_scatter_rmsnorm on bf16 streams (hc_row_kernel_takes must hold): the scatter's sum rounded to bf16 once, the norm
 // from the rounded values (and inv_rms_out, which gemm_q8_0_tma_hc_mix_wide16 recomputes the normalized values from).
-// wide_copy is not taken (only an MTP layer's scatter keeps one, and its passes keep float32 streams).
+// wide_copy (optional): float32 copy of the rounded streams when an MTP layer needs them.
 void hc_scatter_rmsnorm_bf16(const float* x_scat, const float* inject, bf16* wide16, const float* w, float offset,
                              float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
-                             bool stage = false, bool q8 = false, float* inv_rms_out = nullptr);
+                             bool stage = false, bool q8 = false, float* inv_rms_out = nullptr,
+                             float* wide_copy = nullptr);
+// Widen bf16 streams [n] to float32 [n] (used once at mtp_context entry when a pass ran with hc_wide16).
+void hc_widen_bf16(const bf16* src, float* dst, size_t n, cudaStream_t st);
 
 // A prefill MoE's sum as moe_sum_slots_shared computes it (k_moe_weighted_sum_shared_vec4<true>'s arithmetic):
 // x[r] = sum_k ew[r][k] down16[r][k] + sigmoid(dot(input[r], router)) expert[r], folded into the FLYX_HC_SCATTER after

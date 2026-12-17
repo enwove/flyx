@@ -1009,6 +1009,7 @@ __global__ void __launch_bounds__(512, 2) k_hc_row16v(const HcRowArgs a) {
           const uint2 packed = float4_to_bf16x4(hc_scatter4(v[k], inj_scale, xv[k]));
           w4[i4] = packed;
           v[k] = bf16x4_to_float4(packed);  // the rounded values, as wide_st keeps them
+          if (a.wide_copy) reinterpret_cast<float4*>(a.wide_copy + base)[i4] = v[k];
         }
       }
     }
@@ -1161,7 +1162,7 @@ __global__ void k_tap_hc_mean16(const bf16* x, int H, int streams, float* feats,
 // 8-bit rows in the prefill layout (no half sums).
 bool hc_row16v_takes(const HcRowArgs& a, bool moe, bool norm) {
   auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & (m - 1)) != 0; };
-  if (a.wide_copy || a.hidden % 32 != 0 || a.hidden > 8 * 512 || mis(a.wide, 8)) return false;
+  if (mis(a.wide_copy, 16) || a.hidden % 32 != 0 || a.hidden > 8 * 512 || mis(a.wide, 8)) return false;
   if (moe) {
     if (mis(a.moe.down16, 8) || mis(a.moe.expert, 16) || mis(a.moe.input, 16) || mis(a.moe.router, 16)) return false;
   } else if (mis(a.x_scat, 16)) {
@@ -1434,7 +1435,7 @@ bool hc_row_kernel_takes(int rows, int streams, int hidden, const Launch& L) {
 
 void hc_scatter_rmsnorm_bf16(const float* x_scat, const float* inject, bf16* wide16, const float* w, float offset,
                              float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L, bool stage,
-                             bool q8, float* inv_rms_out) {
+                             bool q8, float* inv_rms_out, float* wide_copy) {
   if (!hc_row_kernel_takes(rows, streams, hidden, L) || !wide16)
     throw std::logic_error("hc_scatter_rmsnorm_bf16: bf16 streams outside a pass's row kernel");
   if (!stage && !hc_norm)
@@ -1446,7 +1447,20 @@ void hc_scatter_rmsnorm_bf16(const float* x_scat, const float* inject, bf16* wid
   } else {
     o.y = hc_norm;
   }
-  launch_hc_row_norm(x_scat, inject, wide16, nullptr, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
+  launch_hc_row_norm(x_scat, inject, wide16, wide_copy, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
+}
+
+namespace {
+__global__ void k_hc_widen_bf16(const bf16* __restrict__ src, float* __restrict__ dst, size_t n) {
+  const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = __bfloat162float(src[i]);
+}
+}  // namespace
+
+void hc_widen_bf16(const bf16* src, float* dst, size_t n, cudaStream_t st) {
+  if (n == 0) return;
+  const int blocks = int((n + 255) / 256);
+  k_hc_widen_bf16<<<blocks, 256, 0, st>>>(src, dst, n);
 }
 
 bool hc_moe_scatter_takes(const HcMoeSum& moe, int rows, int streams, int hidden, const Launch& L) {
