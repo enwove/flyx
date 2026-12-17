@@ -1994,6 +1994,79 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   return flat_round_graph_size(s, r);
 }
 
+void prewarm_round_graphs(flyx_seq* s) {
+  if (!s || !s->m || s->capture_only || !s->session_id || !s->graphs || !s->m->allows_graphs()) return;
+  flyx_bmodel* m = s->m;
+  if (!m->deferred_expert_weights.empty() || m->skeleton != nullptr) return;
+  if (s->copies > 0 || s->copy_ring > 0 || !s->page_layers.empty() || m->paged_any_pageable_decode) return;
+  if (m->paged && (!m->paged->has_plan() || m->paged->plan_phase() != 1u)) return;
+  if (device_lost()) return;
+
+  std::vector<flyx_plan*> plans;
+  {
+    std::lock_guard<std::mutex> lock(m->graph_mu);
+    flyx_plan* widest_lookup = nullptr;
+    flyx_plan* plain_plan = nullptr;
+    for (const auto& [plan, g] : m->round_graphs) {
+      if (!plan || plan->phase != FLYX_PHASE_ROUND) continue;
+      if (plan->adaptive()) {
+        if (adaptive_graph::can_stop(s, plan)) plans.push_back(const_cast<flyx_plan*>(plan));
+      } else if (!plan->has_draft && !plan->tree && plan->width > 0) {
+        if (!widest_lookup || plan->width > widest_lookup->width) widest_lookup = const_cast<flyx_plan*>(plan);
+      } else if (!plan->has_draft && !plan->tree && plan->width == 0) {
+        plain_plan = const_cast<flyx_plan*>(plan);
+      }
+    }
+    if (widest_lookup) plans.push_back(widest_lookup);
+    if (plans.empty() && plain_plan) plans.push_back(plain_plan);
+  }
+  if (plans.empty()) return;
+
+  try {
+    if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+      paged::sync_paged_kv_pointers(m, s, /*materialize_draft=*/false, 1);
+    }
+    const flyx_gen_params greedy{};
+    for (flyx_plan* p : plans) {
+      if (s->has_page_exact(s->strata_phase(p->width + 1), p->width + 1)) continue;
+      RoundPass r = round_pass(p, s, &greedy);
+      if (s->graph.count(r.key)) continue;
+      const uint64_t ggen = paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0;
+      uint64_t direct_expert_epoch = 0;
+      r.ps.direct_expert_epoch = &direct_expert_epoch;
+      Captured c;
+      GraphSize size{};
+      bool captured = false;
+      const bool use_cond = r.device_stops;
+#if CUDART_VERSION >= 12040
+      if (use_cond) {
+        captured = adaptive_graph::capture(p, s, r, &c.graph, &size);
+      } else
+#endif
+      {
+        captured = capture_graph(s->st, [&] {
+          forward(r.ps, r.prefix);
+          copy_ring(s);
+        }, &c.graph);
+        if (captured) size = graph_size(c.graph, m->graph_prices);
+      }
+      if (!captured || (size.bodies_unknown && s->dv.body && s->dv.skip_noop)) continue;
+      plan_counted(m, p, size.bytes);
+      if (!make_graph_room(s, size.bytes)) continue;
+      cudaGraphExec_t exec = nullptr;
+      if (!instantiate(c, &exec)) continue;
+      if (cudaGraphUpload(exec, s->st) != cudaSuccess) cudaGetLastError();
+      s->graph.emplace(r.key, flyx_seq::RoundGraph{exec, r.prefix, size.bytes, 0, ggen, direct_expert_epoch});
+      s->graph_held += size.bytes;
+      note_graph(s, size);
+      say_graph(m, use_cond ? "prewarmed adaptive round" : "prewarmed round", r.ps.rows, r.key.second, size);
+    }
+    CK(cudaStreamSynchronize(s->st));
+  } catch (const std::exception&) {
+    cudaGetLastError();
+  }
+}
+
 int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p) {
   return s && p && adaptive_graph::can_stop(s, p) ? 1 : 0;
 }

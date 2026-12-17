@@ -2512,6 +2512,10 @@ int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p);
 // A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).  An adaptive
 // plan's: its conditional graph where s's rounds stop on the device, else none (the core runs fixed widths there).
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s);
+// Pre-capture and instantiate the session's primary greedy round graphs (adaptive and widest lookup, or plain when
+// non-adaptive) once the session is opened under a ready decode layout, keeping them inside the session's budgeted
+// graph room so request 0's first decode rounds launch directly from graph without a cold-start capture stall.
+void prewarm_round_graphs(flyx_seq* s);
 int graph_stats(flyx_seq* s, flyx_graph_stats* out);  // the ABI's
 int read_result(flyx_seq* s, flyx_round_result* out);
 int read_logits(flyx_seq* s, int32_t row, float* out);
