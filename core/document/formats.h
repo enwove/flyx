@@ -52,12 +52,21 @@ struct Budget {
   }
   // n steps of work; now and then the clock too.
   bool step(uint64_t n = 1);
+  // Inline fast path for step(n): delegates to step(n) only on exhaustion or clock-check boundaries.
+  bool step_fast(uint64_t n = 1) {
+    if (hit == kNone && n <= work && since_clock_ + n < 4096) {
+      work -= n;
+      since_clock_ += n;
+      return true;
+    }
+    return step(n);
+  }
   // n bytes scanned: a step of work for every kBytesPerStep of them.
   bool scan(uint64_t n) {
     bytes_ += n;
     const uint64_t steps = bytes_ / kBytesPerStep;
     bytes_ %= kBytesPerStep;
-    return steps ? step(steps) : ok();
+    return steps ? step_fast(steps) : ok();
   }
   // Markup or tables nested past what is read: the document is refused (kDepth).
   bool too_deep() { return hit == kNone ? (hit = kDepth, false) : false; }
