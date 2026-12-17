@@ -2179,6 +2179,12 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
+  // The backend's CPU pools follow the process's core ledger (its quota and the leases beside them); the ledger is
+  // process-lived, so its cap word and brand outlive the model.
+  const resources::CoreLedger& cores = resources::CoreLedger::process();
+  open_oo.cpu_cap = cores.cap();
+  open_oo.cpu_brand = cores.brand().c_str();
+  open_oo.cpu_quota_milli = cores.quota_milli();
   const double t_skel0 = os::now_ms();
   if (cuda && !model_->model_tree()) {
     const std::string why = model_->model_tree_refusal();

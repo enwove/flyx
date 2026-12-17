@@ -11,6 +11,7 @@
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/plan/hand_plan.h"
+#include "core/resources/core_ledger.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -114,6 +115,11 @@ int main(int argc, char** argv) {
     ++opens;
     opened_desc = desc;
     check(opts && !opts->file_reads, "the skeleton does not consume materialization reads");
+    const auto& cores = resources::CoreLedger::process();
+    check(opts && opts->cpu_cap && opts->cpu_cap == cores.cap() && *opts->cpu_cap == cores.pools(),
+          "open is given the process ledger's CPU cap word");
+    check(opts && opts->cpu_brand && cores.brand() == opts->cpu_brand, "open is given the ledger's CPU brand");
+    check(opts && opts->cpu_quota_milli == cores.quota_milli(), "open is given the ledger's CPU quota");
     skeleton = opts && opts->options && interfaces::backend_opt_get(opts->options, "paged_skeleton") == "1";
     if (reject_phase == -1) return -1;
     auto copy = *opts;
