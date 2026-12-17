@@ -7079,6 +7079,15 @@ void test_paged_separate_gate_up(bool swap_groups) {
     EXPECT(run1(s_gpu.get(), 0, 0) == table_logits);
     EXPECT(bank_round() == bank_logits);
     EXPECT(s_gpu->graph_stats.captured == 1 && s_cpu->graph_stats.captured == 2);
+    // A graph captured past position 0 is captured again after a restart from 0 (drop_round_graphs_after), though no
+    // epoch moved: here the bank loop's graph of the swap back, captured at position 1, after a rewind to 0.
+    const int at = s_cpu->position;
+    place(0);
+    bank_round();
+    EXPECT(at > 0 && s_cpu->graph_stats.captured == 3);
+    EXPECT(api->rewind(s_cpu.get(), 0, 0) == 1);
+    EXPECT(bank_round() == bank_logits);
+    EXPECT(s_cpu->graph_stats.captured == 4);
     return;
   }
 

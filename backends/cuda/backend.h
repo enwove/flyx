@@ -1658,6 +1658,7 @@ struct flyx_seq {
     unsigned long long used = 0;  // its last launch's seq_no
     uint64_t gather_gen = 0;      // opened_epoch when this graph was captured
     uint64_t expert_base_epoch = 0;
+    int captured_pos = 0;  // the session's position at capture: a restart from 0 drops it past 0 (rewind)
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped

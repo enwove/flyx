@@ -350,6 +350,23 @@ void sync_stream(flyx_seq* s) {
   s->ple_prefetch.synchronize();
 }
 
+// A session restarted from position 0 (a reused session's next conversation, recomputed from the start) captures again
+// the round graphs it captured past position 0.  No epoch moves when it does, so a graph captured in its last
+// conversation would be replayed in the next at a position far past its capture; under heavy expert offload with
+// several sessions that launch lost the GPU's context (illegal address).  Rewinds within a conversation keep them.
+static void drop_round_graphs_after(flyx_seq* s, int position) {
+  sync_stream(s);  // none in flight
+  for (auto it = s->graph.begin(); it != s->graph.end();) {
+    if (it->second.captured_pos <= position) {
+      ++it;
+      continue;
+    }
+    if (it->second.exec) CK(cudaGraphExecDestroy(it->second.exec));
+    s->graph_held -= it->second.bytes;
+    it = s->graph.erase(it);
+  }
+}
+
 // The session's stream does not wait for the legacy default stream, and a
 // cudaMemcpy from pageable memory may return before its data lands: anything
 // the stream's kernels read is written through the stream itself.  (A reset
@@ -2181,7 +2198,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
                            double(s->graph_held) / 1048576.0, graph_keep(*s) / 1048576.0);
             s->graph_short = true;
           } else if (instantiate(c, &exec)) {
-            it = s->graph.emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch}).first;
+            it = s->graph
+                     .emplace(key, flyx_seq::RoundGraph{exec, prefix, size.bytes, 0, ggen, direct_expert_epoch,
+                                                        s->position})
+                     .first;
             s->graph_held += size.bytes;
             note_graph(s, size);
             say_graph(s->m, use_cond ? "adaptive round" : "round", ps.rows, key.second, size);
@@ -2667,6 +2687,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
     if (s->state_unknown()) {
       for (auto& ck : s->ckp) ck.valid = false;
       reset_state(s, anchor);
+      drop_round_graphs_after(s, 0);
       shrink_seq_demand_buffers(s, 0);
       if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
         std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
@@ -2677,6 +2698,7 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
     if (pos > s->position) return fail("cannot rewind forward");
     if (pos == 0) {
       reset_state(s, anchor);  // a failed snapshot load may have written state before advancing the position
+      drop_round_graphs_after(s, 0);
       return 1;
     }
     if (pos == s->position) {
