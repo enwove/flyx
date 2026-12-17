@@ -1415,11 +1415,14 @@ void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache
 // qsa_decode_tc_parts takes the shape and exact_win.host_store is 0 (a rounded host store keeps the float32 kernel at
 // every row count, its on-the-fly rounding the float32 kernel's alone), q and p in that many binary16 parts:
 // 0 the float32 kernel, -1 the default (three parts, 33-bit precision), 1 to 3 that many (rows_attention_parts).
+// Split-K partition count for QSA decode / narrow attention (depends only on keep, group, and max_splits).
+int qsa_decode_splits(int keep, int group, int max_splits);
 void qsa_selected_attention(SparseIndex index, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
                             const float* gate, int gate_stride, float* out, int first, int n, const DevParams* p,
                             const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
                             bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
-                            QsaExactWindow exact_win = {}, int decode_tc_parts = 0);
+                            QsaExactWindow exact_win = {}, int decode_tc_parts = 0, const Launch* L = nullptr,
+                            bool stage_q8 = false);
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).
@@ -1433,7 +1436,7 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                        int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
                        void* select_scratch = nullptr, const QsaCache* qsa = nullptr, int decode_tc_parts = 0,
-                       int attend_tile = 0);
+                       int attend_tile = 0, const Launch* L = nullptr, bool stage_q8 = false);
 // Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.

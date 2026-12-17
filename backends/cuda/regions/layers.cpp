@@ -1533,6 +1533,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         attention_split(rv.b.qbuf, kb.ref(), nh, nkv, hd, dense, true, 0, scale, s->P, gate, rv.ld_proj, rv.b.act,
                         nh * hd, rv.b.part, kPrefillSplits, L);
     }
+    bool qsa_stage_q8 = false;
     if (dense < R) {
       const DevParams* P = s->P;
       if (dense > 0) {
@@ -1548,6 +1549,10 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       const int decode_tc = !prefill_tc && opts(L).rows_mma && opts(L).attention != kAttnPerHead
                                 ? (opts(L).rows_mma_parts ? opts(L).rows_mma_parts : -1)
                                 : 0;
+      const int qsa_splits = rv.b.part ? qsa_decode_splits(ix.keep, ix.group, max_splits) : 1;
+      qsa_stage_q8 = fused && ps.round && !prefill_tc && dense == 0 && !a.lora && a.w_out.q8_inputs() && hd % 32 == 0 &&
+                     hd <= 256 && qsa_splits > 1 && can_stage_lin(a.w_out, nh * hd, R, L);
+      const Launch* qsa_L = ps.round ? &L : nullptr;
       const int cap_stride = s->cap / s->m->need.index_group + 1;
       const QsaPassTiling tiling = qsa_pass_tiling(cap_stride, s->index_tile, s->index_scores_bytes,
                                                    s->index_selected_cap, ix.group, s->position + R,
@@ -1580,7 +1585,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
           qsa_selected_attention(ix, s->index_selected, rv.b.qbuf, kv, nh, nkv, hd,
                                  a.gate ? rv.b.proj + nh * hd : nullptr, rv.ld_proj, rv.b.act, first, n, P, nullptr,
                                  st, rv.b.part, max_splits, prefill_tc, s->m->qsa_stage_map,
-                                 s->m->qsa_stage_kv[slot], ew, decode_tc);
+                                 s->m->qsa_stage_kv[slot], ew, decode_tc, qsa_L, qsa_stage_q8);
         }
         s->qsa_stage_after(st);
       } else {
@@ -1588,10 +1593,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
                           s->index_selected, rv.b.qbuf + dense * q_row, kv, nh, nkv, hd,
                           a.gate ? rv.b.proj + size_t(dense) * rv.ld_proj + nh * hd : nullptr, rv.ld_proj,
                           rv.b.act + dense * q_row, R - dense, P, tree, st, tiling.score_tile, rv.b.part, max_splits,
-                          prefill_tc, s->index_select_scratch, qsa, decode_tc, tiling.attend_tile);
+                          prefill_tc, s->index_select_scratch, qsa, decode_tc, tiling.attend_tile, qsa_L,
+                          qsa_stage_q8);
       }
     }
-    gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
+    if (qsa_stage_q8) gemm_presplit(a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
+    else gemm(rv.b.act, nh * hd, a.w_out, H, nh * hd, rv.b.x, H, R, !a.body_only, L);
     return;
   }
   // The attention writes the out projection's input itself where split_out puts it: for weights that take no 8-bit

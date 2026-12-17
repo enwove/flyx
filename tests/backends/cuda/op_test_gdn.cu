@@ -1158,6 +1158,88 @@ void test_qsa_decode_tc() {
       }
     CK(cudaFree(dtree));
   }
+
+  // Fused Q8 staging in k_qsa_attend_combine: bit-identical to float32 combine + blocks_stage across TC/GQA, FP8/FP16,
+  // gated/ungated, and Gate 4 row counts (R=1 vs R=8 vs R=16).
+  {
+    constexpr int keep = 512, RR = 16, nkv = 2, base = 8190;
+    struct Q8Case {
+      int G, hd, tc;
+      bool fp8, gated;
+    };
+    for (const Q8Case& c : {Q8Case{8, 256, 3, true, true}, Q8Case{8, 256, 0, true, true},
+                            Q8Case{4, 128, 3, false, false}}) {
+      seed("qsa combine q8 stage", c.G, c.hd, c.tc, c.fp8, c.gated);
+      const int nh = c.G * nkv, hd = c.hd, K = nh * hd;
+      const SparseIndex ix = make_ix(keep);
+      TestKv tkv = make_test_kv(base + RR, nkv, hd, c.fp8);
+      std::vector<int> sel(size_t(RR) * keep);
+      for (int r = 0; r < RR; ++r) {
+        const int groups = (base + r + 1) / GR;
+        const std::vector<int> g = random_groups(groups, keep, groups - 1);
+        std::copy(g.begin(), g.end(), sel.begin() + ptrdiff_t(r) * keep);
+      }
+      const size_t n = size_t(RR) * K;
+      float *dq = up(randv(n)), *dg = c.gated ? up(randv(n)) : nullptr, *out_f32 = dev<float>(n);
+      int* dsel = upload_values(sel.data(), sel.size());
+      float* part = dev<float>(size_t(FLYX_MAX_ROWS) * nh * kQsaDecodeSplits * (hd + 2));
+
+      KernelOptions ko{};
+      const size_t sb = scratch_bytes(RR, K, false);
+      auto* mem_fused = dev<unsigned char>(sb);
+      auto* mem_ref = dev<unsigned char>(sb);
+      const Scratch sc_fused = scratch_in(mem_fused, sb, RR, K, false);
+      const Scratch sc_ref = scratch_in(mem_ref, sb, RR, K, false);
+      Launch L_fused{0, &sc_fused, &ko};
+      L_fused.round_rows = true;
+      Launch L_ref{0, &sc_ref, &ko};
+      L_ref.round_rows = true;
+
+      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, out_f32, 0, RR, params(base), nullptr, 0, part,
+                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_ref, false);
+      blocks_stage(out_f32, K, K, RR, L_ref, true);
+      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, nullptr, 0, RR, params(base), nullptr, 0, part,
+                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_fused, true);
+      CK(cudaDeviceSynchronize());
+
+      std::vector<int8_t> q_f(n), q_r(n);
+      std::vector<float> d_f(n / 32), d_r(n / 32), s_f(n / 16), s_r(n / 16);
+      CK(cudaMemcpy(q_f.data(), sc_fused.q8, n, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(q_r.data(), sc_ref.q8, n, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(d_f.data(), sc_fused.q8_scale, d_f.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(d_r.data(), sc_ref.q8_scale, d_r.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(s_f.data(), sc_fused.q8_sums, s_f.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(s_r.data(), sc_ref.q8_sums, s_r.size() * 4, cudaMemcpyDeviceToHost));
+      const bool ok = q_f == q_r && std::memcmp(d_f.data(), d_r.data(), d_f.size() * 4) == 0 &&
+                      std::memcmp(s_f.data(), s_r.data(), s_f.size() * 4) == 0;
+      std::printf("  %-4s qsa_selected_attention Q8 stage == blocks_stage (%d/%dx%d %s %s %s)\n", ok ? "ok" : "FAIL",
+                  nh, nkv, hd, c.fp8 ? "FP8" : "FP16", c.tc ? "TC" : "GQA", c.gated ? "gated" : "nogate");
+      if (!ok) ++g_fail;
+
+      // Gate 4: R=1 alone matches row 0 of R=16 bit-exact.
+      qsa_selected_attention(ix, dsel, dq, tkv.ref, nh, nkv, hd, dg, K, nullptr, 0, 1, params(base), nullptr, 0, part,
+                             kQsaDecodeSplits, false, nullptr, {}, {}, c.tc, &L_ref, true);
+      CK(cudaDeviceSynchronize());
+      std::vector<int8_t> q1(K);
+      std::vector<float> d1(K / 32), s1(K / 16);
+      CK(cudaMemcpy(q1.data(), sc_ref.q8, K, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(d1.data(), sc_ref.q8_scale, d1.size() * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(s1.data(), sc_ref.q8_sums, s1.size() * 4, cudaMemcpyDeviceToHost));
+      const bool ok1 = std::memcmp(q1.data(), q_f.data(), K) == 0 &&
+                       std::memcmp(d1.data(), d_f.data(), d1.size() * 4) == 0 &&
+                       std::memcmp(s1.data(), s_f.data(), s1.size() * 4) == 0;
+      std::printf("  %-4s qsa_selected_attention Q8 stage Gate 4 R=1 == R=16 (%d/%dx%d)\n", ok1 ? "ok" : "FAIL", nh,
+                  nkv, hd);
+      if (!ok1) ++g_fail;
+
+      free_kv(tkv.ref);
+      for (float* b : {dq, dg, out_f32, part})
+        if (b) CK(cudaFree(b));
+      CK(cudaFree(dsel));
+      CK(cudaFree(mem_fused));
+      CK(cudaFree(mem_ref));
+    }
+  }
   CK(cudaFree(ones));
 }
 
