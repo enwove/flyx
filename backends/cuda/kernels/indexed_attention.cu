@@ -2367,6 +2367,299 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
   }
 }
 
+// cp.async through L1 (.ca): the rows of a warp-row block read mostly the same selected groups, so the block's later
+// warps find the cells its first warp brought in. Zero-fills where !pred.
+__device__ __forceinline__ void cp_async16_ca(void* smem, const void* gmem, bool pred) {
+  const uint32_t s = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  const int n = pred ? 16 : 0;
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(n));
+}
+
+// A warp-row block: kQsaRowWarps adjacent rows of one KV head, a warp each.
+constexpr int kQsaRowWarps = 4;
+// 168 registers a thread: o (64) and the query fragments (32) stay resident with no spills.
+constexpr int kQsaRowBlocksPerSm = 3;
+
+// A warp's shared memory in k_qsa_attend_prefill_warp_row: a ring of four 1 KiB slices (16 keys x 64 columns of raw
+// FP8 K or V, k_qsa_attend_prefill_tc_cols's swizzled layout) and its row's 4-slot cell and FP8 scale rings.
+struct alignas(16) QsaRowWarpSmem {
+  uint8_t kv[4][16][64];
+  int slot[4][16];
+  float ks[4][16];
+  float vs[4][16];
+};
+
+// The wide pass for G <= 8, FP8 K/V at HD 256 (HD 128 compiles too) when a pass has more than FLYX_MAX_ROWS rows:
+// a warp takes a whole (row, KV head), all HD columns, so the K/V loop has no __syncthreads, no shared-memory score
+// exchange and no softmax repeated across warps. A block holds kQsaRowWarps adjacent rows of one KV head (grid
+// (ceil(n / kQsaRowWarps), nkv), rows fastest): adjacent rows select mostly the same groups, and the cells come
+// through L1 (cp.async.ca). A warp streams its tile's K then V as HD / 64 slices of 16 keys x 64 columns through its
+// own 4-slice ring, four slices in flight (V of a tile copying while its K is read, the next tile's K while its V is).
+// Bit for bit k_qsa_attend_prefill_tc_cols: slice s's MMAs add into their own partial in tc_cols's warp s's order
+// from zero, the partials then added as tc_cols adds its warps' ((s0 + s1) + (s2 + s3), or s0 + s1 at HD 128); the
+// query scale, cells, FP8 unpacking, softmax, value rescaling, output order and gate are tc_cols's, so which of the
+// two kernels takes a pass changes no bits (Contract K: a row's bits never depend on the pass's other rows).
+template <int HD>
+__global__ void __launch_bounds__(kQsaRowWarps * 32, kQsaRowBlocksPerSm) k_qsa_attend_prefill_warp_row(
+    SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
+    const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv, const float* __restrict__ gate, int ld,
+    float* __restrict__ out, int first, int n, const DevParams* p, QsaExactWindow ew) {
+  static_assert(HD == 128 || HD == 256, "warp-row wide pass: HD 128 or 256");
+  constexpr int KT = 16;
+  constexpr int CW = 64;          // a slice's columns (tc_cols's warp's)
+  constexpr int NS = HD / CW;     // slices a tile's K (and V)
+  constexpr int KSW = CW / 16;    // a slice's 16-column MMA steps
+  constexpr int KS = HD / 16;     // a row's 16-column MMA steps
+  constexpr int kRing = 4;        // slices in flight
+  constexpr int kSlotRing = 4;    // tiles of cells and scales: resolved two tiles ahead
+  static_assert(KSW % 2 == 0, "direct FP8 ldmatrix loads two 16-column MMA steps at a time");
+  auto sw_raw = [](int row, int col) { return col ^ (((row >> 1) & 3) << 4); };
+
+  __shared__ QsaRowWarpSmem sm_all[kQsaRowWarps];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int local_r = blockIdx.x * kQsaRowWarps + warp;
+  if (local_r >= n) return;  // a whole warp: nothing below synchronizes past it
+  QsaRowWarpSmem& sm = sm_all[warp];
+  const int r = first + local_r, kvh = blockIdx.y;
+  const int g_lane = lane >> 2, t_lane = lane & 3;
+  const int G = nh / nkv;
+
+  const int base = p->position;
+  const int q_pos = base + r;
+  const int visible = q_pos + 1;
+  const int groups = visible / ix.group;
+  const int complete = min(groups, ix.keep) * ix.group;
+  const int count = complete + visible % ix.group;
+  const int n_tiles = (count + KT - 1) / KT;
+  const int store_lo = ew.host_store ? ew.sink : 0;
+  const int store_hi = ew.host_store ? (q_pos - ew.window) : base;
+  const uint32_t store_len = group_to_slot && store_hi > store_lo ? uint32_t(store_hi - store_lo) : 0u;
+
+  // Key k's cell (0 past count: its loads zero-fill) and FP8 scales (0 past count), as tc_cols's.
+  auto resolve = [&](int k) {
+    return k < count ? resolve_qsa_cell<false>(ix, selected, group_to_slot, kv, local_r, r, base, store_lo, store_len,
+                                               groups, complete, k, nullptr)
+                     : 0;
+  };
+  auto load_scales = [&](int s, int k, float& ks_out, float& vs_out) {
+    if (k < count) {
+      const size_t cell = size_t(s >= 0 ? s : -1 - s) * nkv + kvh;
+      const KvRef& from = s >= 0 ? kv : far;
+      ks_out = __ldg(from.ks + cell);
+      vs_out = __ldg(from.vs + cell);
+    } else {
+      ks_out = 0.f;
+      vs_out = 0.f;
+    }
+  };
+
+  // The first two tiles' cells and FP8 scales (lanes 0..15 tile 0, 16..31 tile 1).
+  {
+    const int t01 = lane >> 4, j01 = lane & 15;
+    const int s01 = resolve(lane);
+    float ks01 = 0.f, vs01 = 0.f;
+    load_scales(s01, lane, ks01, vs01);
+    sm.slot[t01][j01] = s01;
+    sm.ks[t01][j01] = ks01;
+    sm.vs[t01][j01] = vs01;
+  }
+
+  // The <= 8 query heads as MMA B fragments over all HD columns, scaled by 2^sh so max|q| < 2^14: the max over the
+  // head's HD columns (tc_cols's per-warp maxima then their max; fmaxf is exact, so the same sh).
+  uint32_t bq[KS][2];
+  int sh = 0;
+  {
+    const bool qok = g_lane < G;
+    const float* qp = q + (size_t(r) * nh + kvh * G + (qok ? g_lane : 0)) * HD;
+    auto q_at = [&](int ks, int e) { return qok ? qp[16 * ks + 2 * t_lane + (e & 1) + 8 * (e >> 1)] : 0.f; };
+    float mx = 0.f;
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) mx = fmaxf(mx, fabsf(q_at(ks, e)));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    int ex = 0;
+    frexpf(mx, &ex);
+    sh = kQsaQueryTop - ex;
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks) {
+      bq[ks][0] = pack_f16(ldexpf(q_at(ks, 0), sh), ldexpf(q_at(ks, 1), sh));
+      bq[ks][1] = pack_f16(ldexpf(q_at(ks, 2), sh), ldexpf(q_at(ks, 3), sh));
+    }
+  }
+  const float scale = rsqrtf(float(HD));
+  float cs[2];
+  bool cok[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    cok[j] = 2 * t_lane + j < G;
+    cs[j] = ldexpf(scale, -__shfl_sync(0xffffffffu, sh, 4 * (2 * t_lane + j)));
+  }
+  __syncwarp();  // the first two tiles' cells visible to every lane
+
+  // Slice i of the warp's stream (tile i / (2 NS): its K's NS slices, then its V's) into ring entry i % kRing. Past
+  // the last tile an empty group keeps the count of groups in flight, so a slice is waited for by
+  // cp_async_wait<kRing - 1> everywhere.
+  auto issue_slice = [&](int i) {
+    const int tile = i / (2 * NS), part = i % (2 * NS);
+    if (tile < n_tiles) {
+      const bool is_v = part >= NS;
+      const int col0 = (part % NS) * CW;
+      const int* slots = sm.slot[tile & (kSlotRing - 1)];
+      uint8_t(*dst)[CW] = sm.kv[i & (kRing - 1)];
+      constexpr int kChunks = CW / 16;  // 16-byte chunks a key
+#pragma unroll
+      for (int it = 0; it < KT * kChunks / 32; ++it) {
+        const int c_i = lane + 32 * it, j = c_i / kChunks, c = (c_i % kChunks) * 16;
+        const bool ok = tile * KT + j < count;
+        const int s = slots[j];
+        const uint8_t* src = static_cast<const uint8_t*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
+        cp_async16_ca(&dst[j][sw_raw(j, c)], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
+      }
+    }
+    cp_async_commit();
+  };
+
+  // ldmatrix_x4 on raw bytes leaves bytes [4*t_lane .. 4*t_lane + 3] in each lane; shuffle within the 4-lane t_lane
+  // group to assemble exact mma.m16n8k16 A-fragment order (2*t_lane, 2*t_lane + 1, 2*t_lane + 8, +9), as tc_cols.
+  const int sh_lo = (lane & ~3) | (t_lane >> 1);
+  const int sh_hi = sh_lo | 2;
+  const uint32_t perm_k = (t_lane & 1) ? 0x7632u : 0x5410u;
+  auto unpack_k = [&](uint32_t r_lo, uint32_t r_hi, uint32_t (&a)[4]) {
+    const uint32_t u0 = __shfl_sync(0xffffffffu, r_lo, sh_lo);
+    const uint32_t u2 = __shfl_sync(0xffffffffu, r_lo, sh_hi);
+    const uint32_t v0 = __shfl_sync(0xffffffffu, r_hi, sh_lo);
+    const uint32_t v2 = __shfl_sync(0xffffffffu, r_hi, sh_hi);
+    uint32_t hw0[2], hw1[2];
+    e4m3x4_to_f16bits(__byte_perm(u0, u2, perm_k), hw0);
+    e4m3x4_to_f16bits(__byte_perm(v0, v2, perm_k), hw1);
+    a[0] = hw0[0];
+    a[1] = hw1[0];
+    a[2] = hw0[1];
+    a[3] = hw1[1];
+  };
+
+  float o[KS][4];
+#pragma unroll
+  for (int mt = 0; mt < KS; ++mt) o[mt][0] = o[mt][1] = o[mt][2] = o[mt][3] = 0.f;
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+  int ve = INT_MIN;
+
+#pragma unroll
+  for (int i = 0; i < kRing; ++i) issue_slice(i);
+  for (int tile = 0; tile < n_tiles; ++tile) {
+    const int ring = tile & (kSlotRing - 1);
+    const int ahead_tile = tile + 2;
+    const int i0 = tile * 2 * NS;
+    // Cells and FP8 scales of tile + 2 (their ring entry's previous tile, tile - 2, is done with them), stored after
+    // the scores: the first reader, the copy of tile + 2's first slice, comes in tile + 1.
+    const bool resolver = lane < KT && ahead_tile < n_tiles;
+    int ahead = 0;
+    float ks_ahead = 0.f, vs_ahead = 0.f;
+    if (resolver) {
+      const int ak = ahead_tile * KT + lane;
+      ahead = resolve(ak);
+      load_scales(ahead, ak, ks_ahead, vs_ahead);
+    }
+
+    // S^T = K @ Q^T: slice s's KSW steps into partial t from zero (tc_cols's warp s), the partials added
+    // (s0 + s1) + (s2 + s3) (HD 128: s0 + s1) as qsa_reduce_scores adds tc_cols's warps'.
+    float sp[4] = {0.f, 0.f, 0.f, 0.f}, sp_hi[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+      cp_async_wait<kRing - 1>();
+      __syncwarp();
+      uint8_t(*kt)[CW] = sm.kv[(i0 + s) & (kRing - 1)];
+      float t[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int pair = 0; pair < KSW / 2; ++pair) {
+        uint32_t r_k[4], a[4];
+        const int kr = lane & 15, kc = 32 * pair + (lane >> 4) * 16;
+        ldmatrix_x4(r_k, &kt[kr][sw_raw(kr, kc)]);
+        unpack_k(r_k[0], r_k[1], a);
+        mma_f16(t, a, bq[KSW * s + 2 * pair]);
+        unpack_k(r_k[2], r_k[3], a);
+        mma_f16(t, a, bq[KSW * s + 2 * pair + 1]);
+      }
+      __syncwarp();  // the warp's reads of this slice done: its ring entry may take the next copy
+      issue_slice(i0 + s + kRing);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        if (s == 0) sp[e] = t[e];
+        else if (s == 1) sp[e] = __fadd_rn(sp[e], t[e]);
+        else if (s == 2) sp_hi[e] = t[e];
+        else sp_hi[e] = __fadd_rn(sp_hi[e], t[e]);
+      }
+    }
+    if constexpr (NS == 4) {
+#pragma unroll
+      for (int e = 0; e < 4; ++e) sp[e] = __fadd_rn(sp[e], sp_hi[e]);
+    }
+
+    if (resolver) {
+      const int ahead_ring = ahead_tile & (kSlotRing - 1);
+      sm.slot[ahead_ring][lane] = ahead;
+      sm.ks[ahead_ring][lane] = ks_ahead;
+      sm.vs[ahead_ring][lane] = vs_ahead;
+    }
+
+    const float ksc[2] = {sm.ks[ring][g_lane], sm.ks[ring][g_lane + 8]};
+    QsaProbabilities<true> probs;
+    probs.update(sp, g_lane, tile * KT, count, cok, cs, ksc, m, l);
+    probs.rescale(g_lane, sm.vs[ring], ve, o);
+    uint32_t bp[2];
+    probs.pack(bp);
+
+    // O^T += V^T @ P^T, slice s's 64 columns (even and odd columns paired, undone at the store, as tc_cols).
+#pragma unroll
+    for (int s = 0; s < NS; ++s) {
+      cp_async_wait<kRing - 1>();
+      __syncwarp();
+      uint8_t(*vt)[CW] = sm.kv[(i0 + NS + s) & (kRing - 1)];
+#pragma unroll
+      for (int pair = 0; pair < KSW / 2; ++pair) {
+        uint32_t r_v[4], a[4];
+        const int vr = (lane & 7) + ((lane >> 4) << 3), vc = 32 * pair + ((lane >> 3) & 1) * 16;
+        ldmatrix_x4_t(r_v, &vt[vr][sw_raw(vr, vc)]);
+        e4m3x4_to_f16bits(__byte_perm(r_v[0], 0u, 0x3120u), a);
+        e4m3x4_to_f16bits(__byte_perm(r_v[2], 0u, 0x3120u), a + 2);
+        mma_f16(o[KSW * s + 2 * pair], a, bp);
+        e4m3x4_to_f16bits(__byte_perm(r_v[1], 0u, 0x3120u), a);
+        e4m3x4_to_f16bits(__byte_perm(r_v[3], 0u, 0x3120u), a + 2);
+        mma_f16(o[KSW * s + 2 * pair + 1], a, bp);
+      }
+      __syncwarp();  // the warp's reads of this slice done: its ring entry may take the next copy
+      issue_slice(i0 + NS + s + kRing);
+    }
+  }
+  cp_async_wait<0>();  // only empty groups remain; leave none behind
+
+  // Reduce l[j] across the 8 key-lanes of each column.
+#pragma unroll
+  for (int j = 0; j < 2; ++j)
+#pragma unroll
+    for (int x = 4; x < 32; x <<= 1) l[j] = __fadd_rn(l[j], __shfl_xor_sync(0xffffffffu, l[j], x));
+
+  const float unscale = ve != INT_MIN ? ldexpf(1.f, ve - kQsaQueryTop) : 0.f;
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    if (!cok[j]) continue;
+    const int h = kvh * G + 2 * t_lane + j;
+    const float inv = l[j] > 0.f ? (unscale / l[j]) : 0.f;
+#pragma unroll
+    for (int mt = 0; mt < KS; ++mt) {
+#pragma unroll
+      for (int half = 0; half < 2; ++half) {
+        const int d = 16 * mt + 2 * g_lane + half;
+        float val = o[mt][2 * half + j] * inv;
+        if (gate) val *= 1.f / (1.f + expf(-gate[size_t(r) * ld + h * HD + d]));
+        out[(size_t(r) * nh + h) * HD + d] = val;
+      }
+    }
+  }
+}
+
 // Decode / narrow GQA Split-K selected attention on the tensor cores (KernelOptions::rows_mma; G <= 8, HD 128 or 256):
 // k_qsa_attend_prefill_tc_cols's column split (W = HD / 64 warps, warp w owning columns [64 w, 64 w + 64) of Q, K, V
 // and O; a tile's scores the warps' partial dot products added in shared memory in the fixed order (w0 + w1) +
@@ -2806,6 +3099,16 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
   const int HT = (G + 7) / 8;
   // Rows fastest (blockIdx.x), KV heads after (blockIdx.y): one KV head's cells at a time in L2.
   if (HT == 1) {
+    if constexpr (HD == 256 && FP8) {
+      // Wide passes take a warp a row (bit for bit tc_cols, so the row count picking the kernel changes no bits);
+      // narrower ones keep tc_cols's block a row, which spreads their few rows over more SMs.
+      if (n > FLYX_MAX_ROWS) {
+        k_qsa_attend_prefill_warp_row<HD><<<dim3((n + kQsaRowWarps - 1) / kQsaRowWarps, nkv), kQsaRowWarps * 32, 0,
+                                            st>>>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
+                                                  first, n, p, ew);
+        return;
+      }
+    }
     if constexpr (HD >= 128) {
       k_qsa_attend_prefill_tc_cols<HD, FP8><<<dim3(n, nkv), HD / 2, 0, st>>>(ix, selected, q, kv, group_to_slot, far,
                                                                              nh, nkv, gate, ld, out, first, p, ew);
