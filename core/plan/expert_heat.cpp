@@ -21,6 +21,10 @@ constexpr double kEmpiricalInitialPromptMixCap = 0.05;
 // Sample-size cap on the in-flight reply's weight, N / (N + kActiveDecodeMinHits): a reply's first few tokens never
 // take more than their own size can carry even when they look far from the blend.
 constexpr double kActiveDecodeMinHits = 64.0;
+// Stronger prior pseudocount for in-flight decode shrinkage when the layer's prior is a measured empirical decode
+// profile (empirical_prior): prevents an opening reasoning phase (~300-500 tokens) from overwriting 90% of a
+// multi-million-route empirical profile and evicting general/code experts before a sustained regime shift is proven.
+constexpr double kEmpiricalActivePseudoHits = 4096.0;
 // Largest weight the in-flight reply's routes take in the planning blend.
 constexpr double kActiveDecodeMaxWeight = 0.90;
 // Minimum L1 probability-mass shift across a layer before bumping version() to trigger a decode layout update.
@@ -211,7 +215,11 @@ double ExpertHeatTable::recompute_blended(LayerState& ls) {
   ls.active_weight = 0.0;
   if (ls.active_decode_hits > 0 && ls.active_decode_counts.size() == n) {
     // ls.blended_share is the pre-reply blend (prior + decode EMA + prompt) here.
-    const double w_act = active_decode_weight(ls.active_decode_counts, ls.blended_share);
+    double w_act = active_decode_weight(ls.active_decode_counts, ls.blended_share);
+    if (ls.empirical_prior && w_act > 0.0) {
+      const double n_act = double(ls.active_decode_hits);
+      w_act = std::min(w_act, n_act / (n_act + kEmpiricalActivePseudoHits));
+    }
     ls.active_weight = w_act;
     if (w_act > 0.0) {
       std::vector<double> raw_active(n, 0.0);
