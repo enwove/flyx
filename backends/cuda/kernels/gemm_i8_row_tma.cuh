@@ -1,0 +1,52 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Per-row INT8 prefill GEMM (sm_120a, gemm_i8_row_tma.cu): y = A W^T with one float32 scale a row of A and one a row
+// of W, so the whole of K adds up exactly in int32 on the tensor cores and each output is scaled once in the epilogue;
+// and the kernels that put A and W in that form (from Q8_0's codes and scales, or from float32 rows).  Not wired into
+// any pass yet: kept apart from kernels.cuh so its users alone rebuild.
+#pragma once
+
+#include <cstdint>
+
+#include "backends/cuda/kernels/kernels.cuh"
+
+namespace flyx::cuda {
+
+// Whether this GPU runs gemm_i8_row_tma / gemm_i8_row_tma_bf16 (compute capability 12.0 exactly, the driver's tensor
+// map encoder, the kernels' shared memory).  Per device, probed once.
+bool gemm_i8_row_tma_supported();
+
+// ---- Q8_0 -> per-row INT8 (one pass over the codes) ----
+// A row's per-row scale d = max over its blocks of |block scale|, and each code q' = rn(q * (s_b * rn(1 / d))) (each
+// product rounded to nearest, ties to even), so |q'| <= |q| (|s_b / d| <= 1 to within one rounding): no code
+// overflows int8 and nothing is read twice.  A zero row (d = 0) gives zero codes.  K a multiple of 32; one warp a row,
+// 16-byte loads and stores where src, dst are 16-byte aligned (else 4 bytes a lane), 128 or 512 bytes a warp step.
+// false (nothing launched): the shape is not taken, or this build has no sm_120a kernels.
+//
+// W [N][K] Q8_0 codes, w_scale [N][K / 32] binary16 -> W_out [N][K] int8, w_row_scale [N].
+bool i8_row_repack_w_q8_0(const uint8_t* W, const uint16_t* w_scale, int N, int K, int8_t* W_out, float* w_row_scale,
+                          cudaStream_t st);
+// A [M][K] codes, a_scale [M][K / 32] float32 (blocks_stage's layout) -> A_out [M][K], a_row_scale [M].  In place is
+// safe (A_out == A): a row is one warp's, which reads all of its block scales before any code and then reads and
+// writes each lane's own bytes only.  A_out must otherwise not overlap A, and a_row_scale must not overlap a_scale.
+bool i8_row_repack_a_q8_0(const int8_t* A, const float* a_scale, int M, int K, int8_t* A_out, float* a_row_scale,
+                          cudaStream_t st);
+// x [M][K] float32 -> out [M][K] int8 with one scale a row: d = q8_scale_of(max |x|) (that magnitude / 127 to
+// nearest) and q = q8_of(x, d) (rn(x / d), clamped to +-127; non-finite values 0), k_stage_q8's rounding with one
+// group a row.  K a multiple of 4, x 16-byte aligned, out 4-byte aligned; out must not overlap x.
+bool i8_row_quant_f32(const float* x, int M, int K, int8_t* out, float* row_scale, cudaStream_t st);
+
+// ---- the GEMM ----
+// y [M][ldy] (= or +=) a_row_scale[m] w_row_scale[n] sum_k A[m][k] W[n][k]: the sum exact in int32 (K <= 131,008:
+// 16384 K fits), converted to float32 to nearest and multiplied by rn(a_row_scale * w_row_scale), rounded once; the
+// same bits whatever the tile, the grid or the GPU's SM count.  Persistent, warp-specialized: a TMA producer warp
+// (64-byte swizzle, 4 stages of 64 values of K, one mbarrier ring across all of a CTA's tiles) beside 8 consumer warps
+// (128 x 256 tiles, 1 CTA/SM) or 4 (64 x 128 tiles, 2 CTAs/SM).  K a multiple of 64; A, W 16-byte aligned.  tile: 0
+// the wave estimate's choice, 128 or 64 to force one (tests, benchmarks).  false (nothing launched): the shape, the
+// alignment or the GPU is not taken.
+bool gemm_i8_row_tma(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, int N, int K,
+                     float* y, int ldy, int M, bool accumulate, cudaStream_t st, int tile = 0);
+// The same products rounded once to bf16 (to nearest) into y16 [M][ld_y], never onto it.
+bool gemm_i8_row_tma_bf16(const int8_t* A, const float* a_row_scale, const int8_t* W, const float* w_row_scale, bf16* y16,
+                          int ld_y, int M, int N, int K, cudaStream_t st, int tile = 0);
+
+}  // namespace flyx::cuda

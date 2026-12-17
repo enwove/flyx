@@ -236,6 +236,16 @@ one, keeps binary16 by default). Where the two stand, from llama.cpp's sources
 
 The [Flash-Next QSA capacity example](../models.md#measured-flash-next-qsa-capacity) reports execution with binary16 K/V and packed Q4_0 at a configured context of 352,256 tokens. The KL and top-1 comparison above covers up to 256K.
 
+Per-row INT8 prompt GEMM (`gemm_i8_row_tma`, `gemm_i8_row_tma_bf16`, sm_120a, declared in
+`backends/cuda/kernels/gemm_i8_row_tma.cuh`; no pass calls it yet): A and W in int8 with one float32 scale a row,
+every product's sum over the whole of K exact in int32 (K up to 131,008), each output `rn(float(sum) *
+rn(a_scale * w_scale))`, the same bits whatever the tile or the grid. Its inputs come from Q8_0 by
+`i8_row_repack_w_q8_0` / `i8_row_repack_a_q8_0` (a row's scale the largest of its blocks' magnitudes, each code
+`rn(q * rn(s_b * rn(1 / d)))`: a second rounding, and a block whose scale is far under its row's largest loses
+most of its codes' bits) or from float32 rows by `i8_row_quant_f32` (`k_stage_q8`'s rounding with one group a row).
+Both are coarser than Q8_0's scale a block of 32 that llama.cpp keeps: before any pass takes them by default they
+need their op tests against float64 (gate 1) and KL and top-1 on a real model against the Q8_0 path (gate 5).
+
 ## Launchers
 
 QSA’s score scratch targets 32 MiB. Its sizing loop stops at a 16-row floor even if the score matrix then exceeds the target. Packed staging decodes up to 8,192 positions per chunk and encodes up to 2,048 at once. Narrow selection uses the two-stage selector above 16,384 groups when its scratch is available, with 32 selection chunks. The hosted cache uses eight-row tiles. Split attention targets one partition per 64 selected positions (up to 32), with the count determined by the shape so other rows cannot change a row’s reduction. These scratch and dispatch sizes describe the current CUDA implementation. Packed block sizes follow the [host store formats](../server.md#qsa-storage-sizes).

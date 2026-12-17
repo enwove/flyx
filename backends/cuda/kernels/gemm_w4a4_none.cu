@@ -1,10 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Builds without sm_120: no W4A4 prefill GEMM, no FP4-input expert GEMM and no TMA Q8_0 GEMM (gemm_w4a4.cu,
-// moe_w4a4.cu, gemm_q8_tma.cu need sm_120a).
+// Builds without sm_120: no W4A4 prefill GEMM, no FP4-input expert GEMM, no TMA Q8_0 GEMM and no per-row INT8 GEMM
+// (gemm_w4a4.cu, moe_w4a4.cu, gemm_q8_tma.cu, gemm_i8_row_tma.cu need sm_120a).
 #include <cstdlib>
 
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/gemm_i8_row_tma.cuh"
 #include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/moe_prefill_fast.cuh"
@@ -42,6 +43,18 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, co
 bool gemm_i8_row_tma_hc_mix_wide16(const int8_t*, const float*, const uint8_t*, const uint16_t*, const bf16*,
                                    const float*, float, const float*, float*, int, int, int, int, int8_t*, float*,
                                    int8_t*, float*, cudaStream_t, int8_t*, float*) {
+  return false;
+}
+bool gemm_i8_row_tma_supported() { return false; }
+bool i8_row_repack_w_q8_0(const uint8_t*, const uint16_t*, int, int, int8_t*, float*, cudaStream_t) { return false; }
+bool i8_row_repack_a_q8_0(const int8_t*, const float*, int, int, int8_t*, float*, cudaStream_t) { return false; }
+bool i8_row_quant_f32(const float*, int, int, int8_t*, float*, cudaStream_t) { return false; }
+bool gemm_i8_row_tma(const int8_t*, const float*, const int8_t*, const float*, int, int, float*, int, int, bool,
+                     cudaStream_t, int) {
+  return false;
+}
+bool gemm_i8_row_tma_bf16(const int8_t*, const float*, const int8_t*, const float*, bf16*, int, int, int, int,
+                          cudaStream_t, int) {
   return false;
 }
 size_t moe_a4_bytes(int, int) { return 0; }
