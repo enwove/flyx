@@ -125,13 +125,7 @@ __global__ void __launch_bounds__(32 * WM * WN)
   auto& sm = *reinterpret_cast<S_t*>(smem_raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, wm = warp / WN, wn = warp % WN;
   const int g = lane >> 2, t = lane & 3;
-  // Row tiles in groups of kGroupM, column tiles in turn inside a group, row tiles fastest (L2 reuse of W's tiles).
-  constexpr int kGroupM = 8;
-  const int tiles_m = (M + BM - 1) / BM, tiles_n = (N + BN - 1) / BN;
-  const int per_group = kGroupM * tiles_n, group = int(blockIdx.x) / per_group;
-  const int first_m = group * kGroupM, group_m = min(tiles_m - first_m, kGroupM);
-  const int in_group = int(blockIdx.x) - group * per_group;
-  const int m0 = (first_m + in_group % group_m) * BM, n0 = (in_group / group_m) * BN;
+  const int m0 = int(blockIdx.y) * BM, n0 = int(blockIdx.x) * BN;  // the column tiles fastest
   const int units = K >> 5, spans = (units + SU - 1) / SU;
   float acc[MI][NI][4];
 #pragma unroll
@@ -377,7 +371,7 @@ void launch_cfg(const BlockMat& W, int K, float* y, int ldy, int rows, bool accu
   static const bool ready = set_dynamic_smem(kernel, sizeof(S_t));
   if (!ready) throw std::runtime_error("gemm_q8_0_pass: the device refused its shared memory");
   const Scratch& sc = scratch(L);
-  launch_dependent_smem(kernel, dim3(ceil_div(W.rows, BN) * ceil_div(rows, BM)), dim3(32 * WM * WN), sizeof(S_t), L,
+  launch_dependent_smem(kernel, dim3(ceil_div(W.rows, BN), ceil_div(rows, BM)), dim3(32 * WM * WN), sizeof(S_t), L,
                         static_cast<const int8_t*>(sc.q8), static_cast<const float*>(sc.q8_scale),
                         reinterpret_cast<const int8_t*>(W.data), W.scales, W.rows, K, y, ldy, rows, int(accumulate),
                         runs, bias);
