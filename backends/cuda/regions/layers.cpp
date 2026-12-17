@@ -3177,45 +3177,67 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   MoeScratch msc16;
   msc = moe_pairs16_view(f, msc, ps.round, R, L, msc16);
   bool shared_body_done = false;
-  auto run_shared_body = [&]() {
+  auto run_shared_body_on = [&](const Launch& L_sh) {
     if (!f.shared_inter || shared_body_done) return;
     shared_body_done = true;
     const int I_shared = f.shared_inter;
     if (fused) {
       const bool sh_staged = staged_ok && x_staged_lin && router_kept_scratch &&
-                             x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L);
+                             x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L_sh);
       if (sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
-          gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L)) {
+          gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L_sh)) {
         const RoundGlu glu{rv.b.proj, 2 * I_shared, I_shared};
-        Launch gu = L;
+        Launch gu = L_sh;
         gu.glu = &glu;
         gemm_presplit(f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, gu);
-        const Scratch act_q8 = glu_inputs(*L.scratch);
-        Launch down = L;
+        const Scratch act_q8 = glu_inputs(*L_sh.scratch);
+        Launch down = L_sh;
         down.scratch = &act_q8;
         gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, down);
       } else {
-        if (sh_staged) gemm_presplit(f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
-        else gemm(moe_in, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
-        if (can_stage_lin(f.shared_down, I_shared, R, L) && I_shared % 64 == 0) {
-          swiglu_split(rv.b.proj, 2 * I_shared, I_shared, R, L, f.shared_down.q8_inputs());
-          gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
+        if (sh_staged) gemm_presplit(f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L_sh);
+        else gemm(moe_in, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L_sh);
+        if (can_stage_lin(f.shared_down, I_shared, R, L_sh) && I_shared % 64 == 0) {
+          swiglu_split(rv.b.proj, 2 * I_shared, I_shared, R, L_sh, f.shared_down.q8_inputs());
+          gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
         } else {
-          swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, st);
-          gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
+          swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, L_sh.st);
+          gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
         }
       }
     } else {
-      gemm(moe_in, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
-      swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, st);
-      gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
+      gemm(moe_in, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L_sh);
+      swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, L_sh.st);
+      gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L_sh);
     }
   };
+  auto run_shared_body = [&]() { run_shared_body_on(L); };
   const bool can_overlap_shared =
       f.shared_inter > 0 && ps.round && !f.post_conv && !mlp_y && !f.lora &&
       rv.b.post_raw && rv.b.proj && rv.b.act &&
       rv.b.post_raw != rv.b.moe_act && rv.b.proj != rv.b.moe_act && rv.b.act != rv.b.moe_act &&
       rv.b.post_raw != rv.b.moe_gu && rv.b.proj != rv.b.moe_gu && rv.b.act != rv.b.moe_gu;
+  // Fork the Q8 shared expert onto L.side beside the routed experts on st: their outputs (post_raw vs down_out) and
+  // scratch (side_scratch q8/side_parts/side_count vs MoeScratch/round_count) are disjoint, hiding the shared expert
+  // inside routed MoE launch/PCIe stalls with bit-identical results (Gate 4; fusion=0 stays sequential for Gate 2).
+  const bool shared_on_side =
+      fused && can_overlap_shared && R <= FLYX_MAX_ROWS && L.side && L.side->st && opts(L).side_stream && L.scratch &&
+      down_out != moe_in && rv.b.post_raw != down_out && rv.b.proj != down_out && rv.b.act != down_out &&
+      f.shared_gu.q8_inputs() && f.shared_down.q8_inputs();
+  bool shared_side_active = false;
+  auto start_shared_side = [&]() {
+    if (!shared_on_side || shared_body_done) return;
+    const Scratch side_scr = side_scratch(*L.scratch);
+    Launch on = L;
+    on.st = L.side->st;
+    on.scratch = &side_scr;
+    on.side = nullptr;
+    CK(cudaEventRecord(L.side->fork, st));
+    CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
+    run_shared_body_on(on);
+    CK(cudaEventRecord(L.side->join, on.st));
+    shared_side_active = true;
+  };
   if (!f.paged_groups.empty()) {
     // Paged Class 4 (expert_group) execution path: sole path for paged MoE layers (no MappedExpertPair / prefill_ring_).
     // Hybrid cold-expert execution (cold_plan.hand_to_hybrid) dispatches directly to paged pinned HostSlabs via
@@ -3428,6 +3450,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                   moe_sum_adds(f), msc, L, nullptr, 0, {BankRange{}, false}, false);
           }
         } else {
+          start_shared_side();
           const int grouped = moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act,
                                                        fused, fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I,
                                                        msc, L, q8_in, nullptr, BankRange{});
@@ -3498,6 +3521,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         }
       }
     } else if (use_grouped_nvfp4) {
+      start_shared_side();
       // Single-launch grouped NVFP4 prefill across all E experts (W4A4 on sm_120a with moe_nvfp4=2, else BF16-MMA;
       // bit-identical to unified moe_gate_up/down, eliminating the 32-launch / 32-group_tasks per-group loop).
       const int slice_cap = (!ps.round && msc && msc->group_rows > 0 && R > msc->group_rows) ? msc->group_rows : R;
@@ -3517,6 +3541,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                     msc, L, grouped);
       }
     } else {
+      start_shared_side();
       // Mixed-dtype layers (e.g. GGML IQ2/IQ3 gate_up + NVFP4 MMA down in UD-IQ3_XXS) or non-NVFP4 prefill:
       // dispatch each projection via its single-launch grouped kernel whenever eligible (preserving compact CUDA
       // round graphs), falling back to the per-group loop only for projections without a grouped kernel.
@@ -3707,6 +3732,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   } else {
     // Non-paged resident MoE layer (e.g. tiny/dense-resident or drafter MoE): execute directly on device.
     auto run_gpu_moe = [&]() {
+    start_shared_side();
     const auto& gate = f.gate_up;
     const int* ids = rv.b.moe_idx;
     const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
@@ -3847,7 +3873,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
   }
   if (f.shared_inter) {
-    run_shared_body();
+    if (shared_side_active) CK(cudaStreamWaitEvent(st, L.side->join, 0));
+    else run_shared_body();
     shared_expert_add(rv.b.x, moe_in, f.shared_router, rv.b.post_raw, R, H, st, zero_copy_body ? down_out : nullptr,
                       &L);
   }
