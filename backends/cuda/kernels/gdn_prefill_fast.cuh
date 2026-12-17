@@ -47,4 +47,17 @@ bool gdn_chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const 
 bool gdn_chunk_in16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, float* out,
                     int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1);
 
+// ---- O in bf16 between the chunked recurrence and the gated norm ----
+// gdn_chunk_in16 writing O as bf16 [rows][nv dv] into the first half of out16's float32 buffer (the one gdn_chunk_in16
+// would write): each value gdn_chunk_in16 writes, rounded once to nearest; the state and the snapshot are its bits.
+// false (nothing launched) where gdn_chunk_fits says no.
+bool gdn_chunk_in16_out16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, bf16* out16,
+                          int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1);
+// Whether gdn_gated_norm_split_o16 takes these dims (dv a multiple of 32 up to 128: one warp a row's head).
+bool gdn_gated_norm_o16_takes(const GdnDims& d);
+// gdn_gated_norm_split (bf16 z) on gdn_chunk_in16_out16's bf16 O: one warp a (row, head), no barrier; on the converted
+// O values, the bits gdn_gated_norm_split writes from float32 O holding them (the same sums in the same order).
+void gdn_gated_norm_split_o16(const bf16* o16, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
+                              const Launch& L, bool q8 = false);
+
 }  // namespace flyx::cuda

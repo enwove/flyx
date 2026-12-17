@@ -888,6 +888,202 @@ __global__ void __launch_bounds__(512, 2) k_hc_row(const HcRowArgs a) {
   }
 }
 
+// Four bf16 values (8 bytes, a uint2) to float32, exactly, and four float32 values to bf16 (each rounded to nearest).
+__device__ __forceinline__ float4 bf16x4_to_float4(uint2 raw) {
+  const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+  const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+  return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+__device__ __forceinline__ uint2 float4_to_bf16x4(float4 v) {
+  return make_uint2(pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
+}
+// v = wide + s x, element by element (k_hc_row's `t += inj_scale * x`, k_hc_rows16's `wide + s * x`).
+__device__ __forceinline__ float4 hc_scatter4(float4 v, float s, float4 x) {
+  v.x += s * x.x;
+  v.y += s * x.y;
+  v.z += s * x.z;
+  v.w += s * x.w;
+  return v;
+}
+
+// k_hc_row on bf16 streams with each thread's values four consecutive ones: thread t owns elements 4 i4 .. 4 i4 + 3,
+// i4 = t + 512 k (k < K4, i4 < hidden / 4), read and written 8 bytes (streams), 16 bytes (x, weights, also) at a
+// time.  Every value is k_hc_row's (the scatter source, the scatter's sum rounded once to bf16, the normalized
+// (v inv) * (offset + w), put_q8's d = m / 127 and q8_of), so MOE (no norm) writes k_hc_row's bits.  NORM: a stream's
+// ss is an fma chain over the thread's values in ascending order, then block512_sum's tree: the sum k_hc_row takes in
+// another order (a prefill pass of more than FLYX_MAX_ROWS rows only, whatever rows share it: Gate 4 holds).  8-bit
+// rows (prefill layout, q8_sums null): lanes 8 q .. 8 q + 7 hold one whole group of 32, its largest magnitude by three
+// shuffles inside them, one 4-byte store of integers a lane and the group's d from its first lane.
+template <bool MOE, bool NORM, int K4>
+__global__ void __launch_bounds__(512, 2) k_hc_row16v(const HcRowArgs a) {
+  pdl_trigger();
+  const int r = int(blockIdx.x), tid = int(threadIdx.x), lane = tid & 31;
+  const int H = a.hidden, C = a.streams, H4 = H >> 2;
+  __shared__ float sh[2][16];
+  int parity = 0;
+  float4 router0 = make_float4(0.f, 0.f, 0.f, 0.f);
+  if constexpr (MOE) {
+    if (tid < H4) router0 = reinterpret_cast<const float4*>(a.moe.router)[tid];
+  }
+  pdl_wait();
+
+  float4 xv[K4];
+#pragma unroll
+  for (int k = 0; k < K4; ++k) xv[k] = make_float4(0.f, 0.f, 0.f, 0.f);
+  const bool has_x = MOE || a.x_scat != nullptr;
+  if constexpr (MOE) {
+    __shared__ float s_w[kMoeRouteMaxTopK];
+    const int top_k = a.moe.top_k;
+    if (tid < top_k) s_w[tid] = a.moe.ew[size_t(r) * top_k + tid];
+    const float4* in4 = reinterpret_cast<const float4*>(a.moe.input) + size_t(r) * H4;
+    const float4* r4 = reinterpret_cast<const float4*>(a.moe.router);
+    float dot = 0.f;
+    for (int i4 = tid; i4 < H4; i4 += 512) {
+      const float4 iv = in4[i4];
+      const float4 rv = i4 == tid ? router0 : r4[i4];
+      dot = __fmaf_rn(iv.x, rv.x, dot);
+      dot = __fmaf_rn(iv.y, rv.y, dot);
+      dot = __fmaf_rn(iv.z, rv.z, dot);
+      dot = __fmaf_rn(iv.w, rv.w, dot);
+    }
+    // row512_sum's barrier makes s_w visible to every thread before the weighted sums.
+    const float gate = 1.f / (1.f + expf(-row512_sum(dot, sh, parity)));
+    const __half* dr = a.moe.down16 + size_t(r) * top_k * H;
+    const float4* er4 = reinterpret_cast<const float4*>(a.moe.expert + size_t(r) * H);
+#pragma unroll
+    for (int k = 0; k < K4; ++k) {
+      const int i4 = tid + k * 512;
+      if (i4 < H4) {
+        float4 total = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int e = 0; e < top_k; ++e) {
+          const uint2 raw = *reinterpret_cast<const uint2*>(dr + size_t(e) * H + 4 * i4);
+          const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&raw.x));
+          const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&raw.y));
+          const float we = s_w[e];
+          total.x = __fmaf_rn(we, lo.x, total.x);
+          total.y = __fmaf_rn(we, lo.y, total.y);
+          total.z = __fmaf_rn(we, hi.x, total.z);
+          total.w = __fmaf_rn(we, hi.y, total.w);
+        }
+        const float4 ev = er4[i4];
+        xv[k] = make_float4(__fmaf_rn(gate, ev.x, total.x), __fmaf_rn(gate, ev.y, total.y),
+                            __fmaf_rn(gate, ev.z, total.z), __fmaf_rn(gate, ev.w, total.w));
+      }
+    }
+  } else if (has_x) {
+    const float4* xr4 = reinterpret_cast<const float4*>(a.x_scat + size_t(r) * H);
+#pragma unroll
+    for (int k = 0; k < K4; ++k) {
+      const int i4 = tid + k * 512;
+      if (i4 < H4) xv[k] = xr4[i4];
+    }
+  }
+
+  bf16* wide = static_cast<bf16*>(a.wide);
+  const size_t row_base = size_t(r) * size_t(C) * size_t(H);
+  uint2 nxt[K4];
+#pragma unroll
+  for (int k = 0; k < K4; ++k) {
+    const int i4 = tid + k * 512;
+    nxt[k] = i4 < H4 ? reinterpret_cast<const uint2*>(wide + row_base)[i4] : make_uint2(0u, 0u);
+  }
+  for (int c = 0; c < C; ++c) {
+    const size_t base = row_base + size_t(c) * size_t(H);
+    uint2* w4 = reinterpret_cast<uint2*>(wide + base);  // base: a multiple of 32 values, 8-byte aligned (launcher)
+    float4 v[K4];
+#pragma unroll
+    for (int k = 0; k < K4; ++k) v[k] = bf16x4_to_float4(nxt[k]);
+    if (c + 1 < C) {
+#pragma unroll
+      for (int k = 0; k < K4; ++k) {
+        const int i4 = tid + k * 512;
+        if (i4 < H4) nxt[k] = reinterpret_cast<const uint2*>(wide + base + size_t(H))[i4];
+      }
+    }
+    if (has_x) {
+      const float inj_scale = 2.f / (1.f + expf(-a.inject[size_t(r) * C + c] / C));
+#pragma unroll
+      for (int k = 0; k < K4; ++k) {
+        const int i4 = tid + k * 512;
+        if (i4 < H4) {
+          const uint2 packed = float4_to_bf16x4(hc_scatter4(v[k], inj_scale, xv[k]));
+          w4[i4] = packed;
+          v[k] = bf16x4_to_float4(packed);  // the rounded values, as wide_st keeps them
+        }
+      }
+    }
+    if constexpr (NORM) {
+      float ss = 0.f;
+#pragma unroll
+      for (int k = 0; k < K4; ++k)
+        if (tid + k * 512 < H4) {
+          ss = __fmaf_rn(v[k].x, v[k].x, ss);
+          ss = __fmaf_rn(v[k].y, v[k].y, ss);
+          ss = __fmaf_rn(v[k].z, v[k].z, ss);
+          ss = __fmaf_rn(v[k].w, v[k].w, ss);
+        }
+      const float inv = rsqrtf(row512_sum(ss, sh, parity) / H + a.eps);
+      if (a.inv_rms_out && tid == 0) a.inv_rms_out[size_t(r) * C + c] = inv;
+      const float4* wr4 = reinterpret_cast<const float4*>(a.w + size_t(c) * H);
+#pragma unroll
+      for (int k = 0; k < K4; ++k) {
+        const int i4 = tid + k * 512;
+        const bool in = i4 < H4;  // whole groups of 8 lanes (hidden % 32 == 0); every lane runs the shuffles
+        const float4 wv = in ? __ldg(wr4 + i4) : make_float4(0.f, 0.f, 0.f, 0.f);
+        const float4 yv =
+            make_float4(__fmul_rn(v[k].x * inv, a.offset + wv.x), __fmul_rn(v[k].y * inv, a.offset + wv.y),
+                        __fmul_rn(v[k].z * inv, a.offset + wv.z), __fmul_rn(v[k].w * inv, a.offset + wv.w));
+        const int i = c * H + 4 * i4;  // the value's place in the row's streams x hidden
+        if (a.o.q8) {
+          float m = fmaxf(fmaxf(fabsf(yv.x), fabsf(yv.y)), fmaxf(fabsf(yv.z), fabsf(yv.w)));
+          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+          m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+          if (in) {
+            const float dg = m / 127.f;
+            const uint32_t q = uint32_t(uint8_t(int8_t(q8_of(yv.x, dg)))) |
+                               (uint32_t(uint8_t(int8_t(q8_of(yv.y, dg)))) << 8) |
+                               (uint32_t(uint8_t(int8_t(q8_of(yv.z, dg)))) << 16) |
+                               (uint32_t(uint8_t(int8_t(q8_of(yv.w, dg)))) << 24);
+            const size_t at = size_t(r) * a.o.q8_k + i;
+            *reinterpret_cast<uint32_t*>(a.o.q8 + at) = q;
+            if (!(lane & 7)) a.o.q8_d[size_t(r) * (a.o.q8_k / 32) + (i >> 5)] = dg;
+            if (a.o.also) *reinterpret_cast<float4*>(a.o.also + at) = yv;
+          }
+        } else if (in) {
+          put<true>(a.o, base + 4 * i4, base + 4 * i4, yv.x);
+          put<true>(a.o, base + 4 * i4 + 1, base + 4 * i4 + 1, yv.y);
+          put<true>(a.o, base + 4 * i4 + 2, base + 4 * i4 + 2, yv.z);
+          put<true>(a.o, base + 4 * i4 + 3, base + 4 * i4 + 3, yv.w);
+        }
+      }
+    }
+  }
+}
+
+// k_hc_rows16 four consecutive values a thread (x and wide_copy 16 bytes, the streams 8 bytes at a time): the same
+// arithmetic value by value, the same bits.
+__global__ void k_hc_rows16v(int phase, const float* x, bf16* wide, const float* inject, int streams, int hidden,
+                             float* wide_copy) {
+  pdl_trigger();
+  const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+  const int r = blockIdx.y, H4 = hidden >> 2;
+  if (i4 >= H4) return;
+  const float4 xv = reinterpret_cast<const float4*>(x + size_t(r) * hidden)[i4];
+  for (int c = 0; c < streams; ++c) {
+    const size_t stream = size_t(r) * streams + c, j = stream * hidden;
+    uint2* w4 = reinterpret_cast<uint2*>(wide + j);
+    if (phase == FLYX_HC_EXPAND) {
+      w4[i4] = float4_to_bf16x4(xv);
+    } else {
+      const float s = 2.f / (1.f + expf(-inject[stream] / streams));
+      const uint2 packed = float4_to_bf16x4(hc_scatter4(bf16x4_to_float4(w4[i4]), s, xv));
+      w4[i4] = packed;
+      if (wide_copy) reinterpret_cast<float4*>(wide_copy + j)[i4] = bf16x4_to_float4(packed);
+    }
+  }
+}
+
 // hc_rows' EXPAND and SCATTER on bf16 streams (k_hc_rows' arithmetic, each sum rounded once where it is stored).
 __global__ void k_hc_rows16(int phase, const float* x, bf16* wide, const float* inject, int streams, int hidden,
                             float* wide_copy) {
@@ -953,8 +1149,36 @@ __global__ void k_tap_hc_mean16(const bf16* x, int H, int streams, float* feats,
   }
 }
 
+// Whether k_hc_row16v takes these arguments: bf16 streams with no float32 copy, hidden a multiple of 32 (so of 4) up
+// to 4096, and every pointer it reads or writes in wide pieces aligned for them (8-byte streams and binary16 pairs,
+// 16-byte x, weights, MoE inputs and float32 copies, 4-byte 8-bit rows; their row strides keep that: hidden % 32 == 0);
+// 8-bit rows in the prefill layout (no half sums).
+bool hc_row16v_takes(const HcRowArgs& a, bool moe, bool norm) {
+  auto mis = [](const void* p, uintptr_t m) { return (reinterpret_cast<uintptr_t>(p) & (m - 1)) != 0; };
+  if (a.wide_copy || a.hidden % 32 != 0 || a.hidden > 8 * 512 || mis(a.wide, 8)) return false;
+  if (moe) {
+    if (mis(a.moe.down16, 8) || mis(a.moe.expert, 16) || mis(a.moe.input, 16) || mis(a.moe.router, 16)) return false;
+  } else if (mis(a.x_scat, 16)) {
+    return false;
+  }
+  if (norm) {
+    if (mis(a.w, 16)) return false;
+    if (a.o.q8) {
+      if (a.o.q8_sums || a.o.q8_k != a.streams * a.hidden || mis(a.o.q8, 4) || mis(a.o.also, 16)) return false;
+    }
+  }
+  return true;
+}
+
 template <bool WIDE16, bool MOE, bool NORM>
 void launch_hc_row(const HcRowArgs& a, int rows, const Launch& L) {
+  if constexpr (WIDE16) {
+    if (hc_row16v_takes(a, MOE, NORM)) {  // four consecutive values a thread (k_hc_row16v)
+      if (a.hidden <= 2048) launch_dependent(k_hc_row16v<MOE, NORM, 1>, dim3(rows), dim3(512), L, a);
+      else launch_dependent(k_hc_row16v<MOE, NORM, 2>, dim3(rows), dim3(512), L, a);
+      return;
+    }
+  }
   if (a.hidden <= 2048) launch_dependent(k_hc_row<WIDE16, MOE, NORM, 4>, dim3(rows), dim3(512), L, a);
   else launch_dependent(k_hc_row<WIDE16, MOE, NORM, 8>, dim3(rows), dim3(512), L, a);
 }
@@ -1248,9 +1472,21 @@ void hc_rows_bf16(int phase, const float* x, bf16* wide16, const float* inject, 
   if (phase != FLYX_HC_EXPAND && phase != FLYX_HC_SCATTER)
     throw std::logic_error("hc_rows_bf16: MIX and COLLAPSE read no streams (hc_rows runs them)");
   if (rows <= 0) return;
+  // Four values a thread where hidden % 4 == 0 and x (16 bytes), the streams (8) and wide_copy (16) are aligned for
+  // them (every row's start then is too).
+  const bool vec = hidden % 4 == 0 && (reinterpret_cast<uintptr_t>(x) & 15u) == 0 &&
+                   (reinterpret_cast<uintptr_t>(wide16) & 7u) == 0 &&
+                   (reinterpret_cast<uintptr_t>(wide_copy) & 15u) == 0;
   for (int at = 0; at < rows;) {
     const int count = std::min(rows - at, kMaxGridY);
     const size_t wide_at = size_t(at) * size_t(streams) * size_t(hidden);
+    if (vec) {
+      k_hc_rows16v<<<dim3((hidden / 4 + 255) / 256, count), 256, 0, st>>>(
+          phase, x + size_t(at) * hidden, wide16 + wide_at, inject ? inject + size_t(at) * streams : nullptr, streams,
+          hidden, wide_copy ? wide_copy + wide_at : nullptr);
+      at += count;
+      continue;
+    }
     k_hc_rows16<<<dim3((hidden + 255) / 256, count), 256, 0, st>>>(
         phase, x + size_t(at) * hidden, wide16 + wide_at, inject ? inject + size_t(at) * streams : nullptr, streams,
         hidden, wide_copy ? wide_copy + wide_at : nullptr);

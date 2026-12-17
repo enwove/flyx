@@ -872,6 +872,42 @@ __global__ void k_gdn_gated_norm(const float* o, const TZ* z, int ld_z, const fl
 // with the same shuffles, which for values in lanes 0..3 (zeros above) is this.
 __device__ __forceinline__ float block4_sum(const float (&w)[4]) { return (w[0] + w[2]) + (w[1] + w[3]); }
 
+// k_gdn_gated_norm on bf16 o ([rows][nv dv], gdn_chunk_in16_out16's), one warp a (row, head) and no barrier: lane l
+// holds values l + 32 u (u < dv / 32), the values thread l + 32 u of k_gdn_gated_norm holds, so each u's warp_sum is
+// that kernel's warp u's sum and block4_sum (zeros past dv / 32, which add nothing) its block_sum's order of the
+// warps: on the converted o values, the float32 kernel's bits (the same inv, products and put_q8 groups).  Four warps a
+// block, warp w the pair 4 blockIdx.x + w in row-major (row, head) order, so a block's warps read adjacent heads.
+template <int U>
+__global__ void __launch_bounds__(128)
+    k_gdn_gated_norm_o16(const bf16* __restrict__ o, const bf16* __restrict__ z, int ld_z, const float* __restrict__ w,
+                         float eps, Out y, int nv, int dv, int rows, bool sigmoid_output) {
+  pdl_trigger();
+  const int lane = threadIdx.x & 31;
+  const int pair = int(blockIdx.x) * 4 + int(threadIdx.x >> 5);
+  if (pair >= rows * nv) return;  // whole warps: every lane of a live warp reaches the shuffles below
+  const int r = pair / nv, h = pair - r * nv;
+  const size_t at = size_t(r) * nv * dv + size_t(h) * dv + lane;
+  const size_t zat = size_t(r) * ld_z + size_t(h) * dv + lane;
+  float v[U], zv[U], wj[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    v[u] = __bfloat162float(o[at + 32 * u]);
+    zv[u] = __bfloat162float(z[zat + 32 * u]);
+    wj[u] = w[lane + 32 * u];
+  }
+  float part[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+  for (int u = 0; u < U; ++u) part[u] = warp_sum(__fmul_rn(v[u], v[u]));
+  const float inv = rsqrtf(block4_sum(part) / dv + eps);
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    const float sz = sigmoid_output ? 1.f / (1.f + expf(-zv[u])) : silu(zv[u]);
+    const float val = v[u] * inv * wj[u] * sz;
+    if (y.q8) put_q8<false, true>(y, r, (h * dv + 32 * u) >> 5, val);
+    else put<true>(y, at + 32 * u, at + 32 * u, val);
+  }
+}
+
 // A round of up to RT rows (kGdnRoundFew or kGdnRoundRows) of one layer: k_gdn_conv, k_gdn_prep,
 // k_gdn_recur_lanes and k_gdn_gated_norm in one kernel, every value from the
 // same operations in the same order as there (the same bits; cuda_op_test
@@ -1358,6 +1394,32 @@ void gdn_gated_norm_split(const float* o, const bf16* z, int ld_z, const float* 
   const int r_step = gdn_gated_norm_row_step(opts(L).tuning, rows);
   k_gdn_gated_norm<bf16><<<dim3(d.nv, ceil_div(rows, r_step)), (d.dv + 31) / 32 * 32, 0, L.st>>>(
       o, z, ld_z, w, eps, split_out(L, rows, d.nv * d.dv, q8), d.nv, d.dv, rows, r_step, d.sigmoid_output);
+}
+
+bool gdn_gated_norm_o16_takes(const GdnDims& d) { return d.dv >= 32 && d.dv <= 128 && d.dv % 32 == 0 && d.nv >= 1; }
+
+void gdn_gated_norm_split_o16(const bf16* o16, const bf16* z, int ld_z, const float* w, float eps, int rows, GdnDims d,
+                              const Launch& L, bool q8) {
+  if (!gdn_gated_norm_o16_takes(d) || rows <= 0)
+    throw std::logic_error("gdn_gated_norm_split_o16: a value dim it does not take (gdn_gated_norm_o16_takes)");
+  if (int64_t(rows) * d.nv > 0x7ffffff0LL)
+    throw std::runtime_error("gdn_gated_norm_split_o16: too many (row, head) pairs");
+  const Out y = split_out(L, rows, d.nv * d.dv, q8);
+  const dim3 grid(unsigned(ceil_div(rows * d.nv, 4)));
+  switch (d.dv / 32) {
+    case 1:
+      k_gdn_gated_norm_o16<1><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
+      break;
+    case 2:
+      k_gdn_gated_norm_o16<2><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
+      break;
+    case 3:
+      k_gdn_gated_norm_o16<3><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
+      break;
+    default:
+      k_gdn_gated_norm_o16<4><<<grid, 128, 0, L.st>>>(o16, z, ld_z, w, eps, y, d.nv, d.dv, rows, d.sigmoid_output);
+      break;
+  }
 }
 
 }  // namespace flyx::cuda

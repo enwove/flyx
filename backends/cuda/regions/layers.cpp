@@ -980,11 +980,21 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
     const bf16 *b16 = p16 + C + vd, *a16 = b16 + gd.nv;
     const bool wide = fused_mixer && R > FLYX_MAX_ROWS;
+    // O in bf16 too where the out projection takes 8-bit inputs (gdn_chunk_in16_out16, gdn_gated_norm_split_o16: O
+    // rounded once to bf16, the gated norm's arithmetic on it unchanged; a prefill pass of more than 16 rows only).
+    bool o16 = false;
     if (wide && gdn_chunk_fits(sb.S, sb.s_stride, bf, rv.b.gdn_o, R) &&
         gdn_conv_prep_out16(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur,
                             bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row)) {
-      if (!gdn_chunk_in16(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
+      o16 = !ps.round && g.w_out.q8_inputs() && gdn_gated_norm_o16_takes(gd);
+      if (o16) {
+        if (!gdn_chunk_in16_out16(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position,
+                                  reinterpret_cast<bf16*>(rv.b.gdn_o), R, st, snap_sel, snap_row))
+          throw std::logic_error("cuda: the chunked recurrence refused bf16 q, k and O of a pass it takes");
+      } else if (!gdn_chunk_in16(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel,
+                                 snap_row)) {
         throw std::logic_error("cuda: the chunked recurrence refused bf16 q and k of a pass it takes");
+      }
     } else {
       if (!(wide && gdn_conv_prep(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur,
                                   kSlotCur, bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))) {
@@ -995,7 +1005,11 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
         gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
     }
-    gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
+    if (o16)
+      gdn_gated_norm_split_o16(reinterpret_cast<const bf16*>(rv.b.gdn_o), p16 + C, rv.ld_proj, g.gated.w, g.gated.eps,
+                               R, gd, L, true);
+    else
+      gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
     if (!x16) gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
     else if (!gemm_staged_bf16(g.w_out.q, g.w_out.s, g.w_out.rs, H, vd, x16_of(rv), H, R, L, true))
       throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
