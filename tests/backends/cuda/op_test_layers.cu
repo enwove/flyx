@@ -326,6 +326,32 @@ void fused_producers(const std::string& layout) {
       gemm_blocks_staged(qv, vd, y2, N, rows, false, TL);
       same("gated norm in 8 bits, Q4_K GEMM");
     }
+    if (rows <= 16) {  // attention_split in 8 bits -> out projection (gated and ungated)
+      const int nh = 4, nkv = 2, hd = H / nh, ctx = 32;
+      const int total = ctx + rows;
+      const float sc = 1.f / std::sqrt(float(hd));
+      float *dq = up(randv(size_t(rows) * H)), *dg = up(randv(size_t(rows) * H));
+      float *act = dev<float>(size_t(rows) * H);
+      float *part = dev<float>(attention_partial_floats(rows, nh, hd, kRoundSplits));
+      kv16 *dK = up_f16(randv(size_t(total) * nkv * hd)), *dV = up_f16(randv(size_t(total) * nkv * hd));
+      DevParams* P = params(ctx);
+      for (const bool gated : {false, true}) {
+        const float* gate = gated ? dg : nullptr;
+        const std::string gt = gated ? "attention_split (gated) in 8 bits" : "attention_split in 8 bits";
+        attention_split(dq, dK, dV, nh, nkv, hd, rows, true, 0, sc, P, gate, H, act, H, part, kRoundSplits, TL);
+        blocks_stage(act, H, H, rows, TL, true);
+        const Q8Rows staged = q8_rows(rows, H);
+        gemm_blocks_staged(qg, H, y1, N, rows, false, TL);
+        attention_split(dq, dK, dV, nh, nkv, hd, rows, true, 0, sc, P, gate, H, nullptr, H, part, kRoundSplits, TL, 0, 0,
+                        true);
+        const bool same8 = q8_rows(rows, H) == staged;
+        std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", (gt + ": blocks_stage's rows" + tag).c_str());
+        g_fail += !same8;
+        gemm_blocks_staged(qg, H, y2, N, rows, false, TL);
+        same(gt + ", Q4_K GEMM");
+      }
+      for (void* p : std::initializer_list<void*>{dq, dg, act, part, dK, dV, P}) CK(cudaFree(p));
+    }
   }
 }
 

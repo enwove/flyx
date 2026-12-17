@@ -1485,7 +1485,7 @@ void params_at(const DevParams* P, DevParams* P_out, int pos_add, cudaStream_t s
 // out[r, h*hd + d] = softmax(q k^T * scale) v, times sigmoid(gate[r, h*hd + d]) if gate.
 void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
-               float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0);
+               float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0, bool q8 = false);
 // tree (rows <= FLYX_MAX_WIDE_ROWS, causal): row r at position base + its depth, its round's keys its ancestors'
 // (TreeRows); never the prefill kernels.
 // canvas (no tree, no window): a canvas pass's rows (CanvasKeys; base = P->start + 1 + pos_add), on the float32 kernels
@@ -1504,7 +1504,7 @@ struct FlashForms {
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-               CanvasKeys canvas = {}, const float* sinks = nullptr, FlashForms forms = {});
+               CanvasKeys canvas = {}, const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false);
 // Whether attention() gives a pass's causal rows (no canvas) to the tensor-core prefill kernels: more rows than a round
 // has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
 // (attention_head_dim's head dims on binary16 or FP8 caches, a sliding window on binary16 ones that keep no first
@@ -1540,11 +1540,13 @@ struct SplitWindow {
 };
 void attention_split(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                      int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out,
-                     int ld_out, float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0);
+                     int ld_out, float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0,
+                     bool q8 = false);
 void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial,
                      int splits, const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-                     CanvasKeys canvas = {}, const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr);
+                     CanvasKeys canvas = {}, const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr,
+                     bool q8 = false);
 bool attention_flash(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                      int pos_add = 0);

@@ -240,7 +240,9 @@ static bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
   if (!L.scratch || R <= 0 || R > FLYX_MAX_ROWS) return false;
   if (w.round.f32 || w.round.b16) return false;
   const size_t need = size_t(R) * size_t(K);
-  if (w.packed()) return w.q8_inputs() && K % 32 == 0 && need <= L.scratch->q8_round_cap;
+  if (w.packed())
+    return w.q8_inputs() && K % 32 == 0 && opts(L).act_group <= 32 && opts(L).act_fp4 == 0 &&
+           need <= L.scratch->q8_round_cap;
   if (opts(L).row_gemms || R > L.scratch->planes_rows || K > L.scratch->planes_k) return false;
   if (w.q) return K % 64 == 0;
   return w.w != nullptr && K % 64 == 0 && (reinterpret_cast<uintptr_t>(w.w) & 15) == 0;
@@ -297,9 +299,16 @@ void head_gemm(const HeadBlock& h, const RowView& v, int n, const KernelOptions&
   }
 }
 
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, const KernelOptions& ko, bool x16) {
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, const KernelOptions& ko, bool x16, bool fused) {
   if (!h.norm.w && !x16) {
     head_gemm(h, v, n, ko, v.b.x + size_t(r0) * h.hidden);
+    return;
+  }
+  if (fused && h.norm.w && !x16 && !h.lora && !(h.w8 && n <= 16 && ko.head_fp8) && h.wb.data && h.wb.q8 &&
+      n <= FLYX_MAX_ROWS && h.hidden % 32 == 0 && opts(v.L).act_group <= 32 && opts(v.L).act_fp4 == 0 &&
+      v.L.scratch && size_t(n) * size_t(h.hidden) <= v.L.scratch->q8_round_cap) {
+    rmsnorm_split(v.b.x + size_t(r0) * h.hidden, h.hidden, h.norm.w, h.norm.offset, h.norm.eps, n, h.hidden, v.L, true);
+    gemm_blocks_staged(h.wb, h.hidden, v.logits, h.vocab, n, false, v.L);
     return;
   }
   head_norm(h, v, r0, n, v.b.h, x16);
@@ -328,7 +337,9 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   cudaStream_t st = L.st;
   // Token-conditioned convolutions around attention and MLP where the block has them; plain layers add straight back.
   const bool conv = b.conv();
-  if (conv) {
+  if (!conv && fused && can_stage_lin(l.w_qkv, H, B, L)) {
+    norm_project(s->dx, s->dh, s->dproj, s->ld_dproj, B, l.norm, l.w_qkv, nqkv, H, L, true);
+  } else if (conv) {
     if (fused && can_stage_lin(l.attn_proj, H, B, L)) {
       rmsnorm_split(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), s->dh);
       gemm_presplit(l.attn_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
@@ -349,16 +360,20 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
   }
   attn_prep(s->dproj, s->ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
             l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, s->dq, kvr, st);
-  const bool split_o = fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0;
+  const bool split_o_q8 = fused && l.w_o.q8_inputs() && hd % 32 == 0 && can_stage_lin(l.w_o, nh * hd, B, L);
+  const bool split_o = (fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
   attention(s->dq, kvr, nh, nkv, hd, B, causal, causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
-            split_o ? nullptr : s->dact, s->ld_dact, s->own.part, kRoundSplits, L, 0, b.window);
+            split_o ? nullptr : s->dact, s->ld_dact, s->own.part, kRoundSplits, L, 0, b.window, nullptr, CanvasKeys{},
+            nullptr, FlashForms{}, split_o_q8);
   float* const o_out = conv ? s->dtmp : s->dx;  // without convolutions the projection adds into the residual
   if (split_o) gemm_presplit(l.w_o, H, nh * hd, o_out, H, B, !conv, L);
   else gemm(s->dact, s->ld_dact, l.w_o, H, nh * hd, o_out, H, B, !conv, L);
   if (conv)
     grouped_conv(s->dtmp, H, s->ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group, s->dx, H,
                  B, true, st);
-  if (conv) {
+  if (!conv && fused && can_stage_lin(l.w_gu, H, B, L)) {
+    norm_project(s->dx, s->dh, s->dproj, s->ld_dproj, B, l.post_norm, l.w_gu, 2 * I, H, L, true);
+  } else if (conv) {
     if (fused && can_stage_lin(l.mlp_proj, H, B, L)) {
       rmsnorm_split(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, B, H, L, l.mlp_proj.q8_inputs(),
                     s->dh);
@@ -1512,10 +1527,12 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   // its float32 rows), in 8 bits for those that do where it takes FlashForms; else float32 rows, which the out
   // projection's GEMM stages.
   forms.q8 = forms_take && !a.lora && a.w_out.q8_inputs();
+  const bool split_q8 = fused && ps.round && !a.lora && !ps.reads_copy(kb) && a.w_out.q8_inputs() &&
+                        hd % 32 == 0 && can_stage_lin(a.w_out, nh * hd, R, L);
   const bool split = (fused && !a.w_out.q8_inputs() && !a.lora &&
                       (R <= FLYX_MAX_ROWS || attention_head_dim(hd) ||
                        attention_flash_takes(kb.ref(), hd, R, a.window, L))) ||
-                     forms.q8;
+                     forms.q8 || split_q8;
   if (ps.reads_cache(kb)) {
     if (const int windows = ps.round ? 0 : s->windows(kb, R)) {
       attn_windows(ps, a, kb, windows, q_rows, split ? nullptr : rv.b.act, nh * hd, forms);
@@ -1548,7 +1565,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       if (!split_prefill)
         attention(q_rows, kv, nh, nkv, hd, R, true, 0, scale, s->P, gate, rv.ld_proj, out, nh * hd, rv.b.part,
                   ps.round ? round_splits(hd, nkv) : kPrefillSplits, L, 0, a.window, tree, CanvasKeys{}, a.sinks,
-                  forms);
+                  forms, split_q8);
       if (!direct) s->stage_after(kb, st);
     }
   }
@@ -4121,7 +4138,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     const TreeRows* tree = tree_of(ps);
     for (int a = 0; a < n; a += FLYX_MAX_ROWS) {
       const int k = std::min(FLYX_MAX_ROWS, n - a);
-      head_logits(h, rv, a, k, s->m->opt.kernels);
+      head_logits(h, rv, a, k, s->m->opt.kernels, false, s->m->opt.fusion);
       if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, k, h.softcap, st);
       if (ps.pen) penalize_rows(rv.logits, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
       choose_rows(rv.logits, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
@@ -4133,7 +4150,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     }
     return;
   }
-  head_logits(h, rv, r0, n, s->m->opt.kernels, residual16(ps));
+  head_logits(h, rv, r0, n, s->m->opt.kernels, residual16(ps), s->m->opt.fusion);
   if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, n, h.softcap, st);
   // Penalties first (a request that has one): in a round, row r was given the
   // drafts before it, which count as the reply for it.

@@ -763,7 +763,8 @@ __global__ void k_attention_combine(const float* part, int nh, int hd, int split
   }
   float o = L > 0.f ? A / L : 0.f;
   if (gate) o *= sigm(g);
-  put(out, size_t(r) * ld_out + h * hd + d, size_t(r) * nh * hd + h * hd + d, o);
+  if (out.q8) put_q8(out, r, (h * hd + d) >> 5, o);
+  else put(out, size_t(r) * ld_out + h * hd + d, size_t(r) * nh * hd + h * hd + d, o);
 }
 
 }  // namespace
@@ -950,9 +951,10 @@ bool attention_block_head_dim(int hd) { return attention_head_dim(hd) || hd == 5
 
 void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
-               float* partial, int splits, const Launch& L, int pos_add, int window) {
+               float* partial, int splits, const Launch& L, int pos_add, int window, bool q8) {
   attention(q, KvRef{const_cast<kv16*>(Kc), const_cast<kv16*>(Vc), nullptr, nullptr}, nh, nkv, hd, rows, causal, extra,
-            scale, P, gate, ld_gate, out, ld_out, partial, splits, L, pos_add, window);
+            scale, P, gate, ld_gate, out, ld_out, partial, splits, L, pos_add, window, nullptr, CanvasKeys{}, nullptr,
+            FlashForms{}, q8);
 }
 
 // The rows attention() gives the tensor-core prefill kernels (with no canvas): more causal rows than a round has,
@@ -972,7 +974,7 @@ bool attention_takes_forms(const KvRef& kv, int hd, int rows, int window, const 
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add, int window, const TreeRows* tree, CanvasKeys canvas,
-               const float* sinks, FlashForms forms) {
+               const float* sinks, FlashForms forms, bool q8) {
   // Prefill (more causal rows than a round has): tensor cores, unless the options ask for the float32 kernel, a
   // sliding window's too (gpt-oss's even layers at 145 rows, RTX PRO 6000: 10 us a layer, against 58 on the float32
   // kernel).  A canvas's rows read their keys through its map, which only the float32 kernels have.
@@ -980,7 +982,7 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
   one.sinks = sinks;
   one.sliding = window;
   one.ring = window > 0 ? kv.ring : 0;
-  if (causal && canvas.s0 < 0 && attention_flash_takes(kv, hd, rows, window, L) &&
+  if (!q8 && causal && canvas.s0 < 0 && attention_flash_takes(kv, hd, rows, window, L) &&
       attention_flash(q, kv, nh, nkv, hd, rows, scale, P, gate, ld_gate, out, ld_out, L, pos_add, one, forms))
     return;
   if (forms.cs || forms.q8) throw std::logic_error("attention: FlashForms on the tensor-core prefill kernel alone");
@@ -1002,7 +1004,7 @@ void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool
     return;
   }
   attention_split(q, kv, nh, nkv, hd, rows, causal, extra, scale, P, gate, ld_gate, out, ld_out, partial, splits, L,
-                  pos_add, window, tree, canvas, SplitWindow{}, sinks);
+                  pos_add, window, tree, canvas, SplitWindow{}, sinks, q8);
 }
 
 template <int HD, int G, bool FP8>
@@ -1083,15 +1085,18 @@ bool attention_gqa(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, 
 
 void attention_split(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                      int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out,
-                     int ld_out, float* partial, int splits, const Launch& L, int pos_add, int window) {
+                     int ld_out, float* partial, int splits, const Launch& L, int pos_add, int window, bool q8) {
   attention_split(q, KvRef{const_cast<kv16*>(Kc), const_cast<kv16*>(Vc), nullptr, nullptr}, nh, nkv, hd, rows, causal,
-                  extra, scale, P, gate, ld_gate, out, ld_out, partial, splits, L, pos_add, window);
+                  extra, scale, P, gate, ld_gate, out, ld_out, partial, splits, L, pos_add, window, nullptr,
+                  CanvasKeys{}, SplitWindow{}, nullptr, q8);
 }
 
 void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial,
                      int splits, const Launch& L, int pos_add, int window, const TreeRows* tree, CanvasKeys canvas,
-                     const SplitWindow& sw, const float* sinks) {
+                     const SplitWindow& sw, const float* sinks, bool q8) {
+  if (q8 && (out || hd % 32 != 0))
+    throw std::logic_error("attention_split: 8-bit staged output needs null out and hd % 32 == 0");
   const cudaStream_t st = L.st;
   const bool on_canvas = canvas.s0 >= 0;
   if (on_canvas && (tree || window > 0)) {
@@ -1144,7 +1149,7 @@ void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows
     }
   }
   if (sw.state && !sw.last) return;
-  const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd);
+  const Out o = out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * hd, q8);
   const int used_from = from == INT_MAX ? -1 : from;
   auto combine = [&](auto tree_tag, auto sinks_tag) {
     k_attention_combine<decltype(tree_tag)::value, decltype(sinks_tag)::value><<<dim3(nh, rows), hd, 0, st>>>(
