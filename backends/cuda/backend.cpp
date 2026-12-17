@@ -903,6 +903,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_flag_opt("strata_cta2", &KernelOptions::strata_cta2),
       kernel_flag_opt("stage_ahead", &KernelOptions::stage_ahead),
       flag_opt("stage_dma", &BackendOptions::stage_dma),
+      flag_opt("hc_wide16", &BackendOptions::hc_wide16),
       flag_opt("strata_compact", &BackendOptions::strata_compact),
       flag_opt("copy_calendar", &BackendOptions::copy_calendar),
       flag_opt("strata_copy_timing", &BackendOptions::strata_copy_timing),

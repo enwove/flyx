@@ -1,0 +1,75 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Hyper-Connection launchers of fused prefill passes (more than FLYX_MAX_ROWS rows, never a round): the streams in
+// bf16 (ResState::hc_wide16, regions/layers.cpp hc_wide16_pass), one CTA a row for the scatter + per-stream norm, and
+// a prefill MoE's sum folded into the scatter after it.  Kept outside kernels.cuh so only the translation units that
+// use them include it (hyper_connection.cu, ple.cu, gemm_q8_tma.cu, regions/layers.cpp, regions/plan.cpp).
+//
+// The streams in bf16: wide16 is [rows][streams][hidden] bf16 values from RowBufs::hc_wide's first byte (half the
+// floats it holds).  A value is rounded to bf16 once where it is written (EXPAND's copy, SCATTER's sum, PLE's
+// convolution add); every reader converts it back exactly and computes in float32 from there, as the float32 streams'
+// kernels do (each launcher below names the float32 kernel whose arithmetic it repeats on the rounded values).
+#pragma once
+
+#include <cuda_fp16.h>
+
+#include "backends/cuda/kernels/kernels.cuh"
+
+namespace flyx::cuda {
+
+// hc_rows' FLYX_HC_EXPAND (wide16 = x, each stream) and FLYX_HC_SCATTER (wide16 = wide16 + (2 / (1 + exp(-inject /
+// streams))) x, the float32 sum rounded once; wide_copy, if non-null, the rounded values in float32) on bf16 streams.
+// MIX and COLLAPSE read no streams (hc_rows reads hc_norm and the gains alone): hc_rows itself runs them.
+void hc_rows_bf16(int phase, const float* x, bf16* wide16, const float* inject, int rows, int streams, int hidden,
+                  cudaStream_t st, float* wide_copy = nullptr);
+// hc_rmsnorm (k_hc_rmsnorm's arithmetic) on bf16 streams: ldx in elements of wide16.
+void hc_rmsnorm_bf16(const bf16* wide16, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
+                     int streams, int hidden, cudaStream_t st);
+// tap_copy's HC mean (k_tap_hc_mean's arithmetic: the streams summed in ascending order, times 1 / streams) of bf16
+// streams [rows][streams][H] into feats' slot.
+void tap_hc_mean_bf16(const bf16* wide16, int H, int streams, float* feats, int ld_feats, int slot, int rows,
+                      cudaStream_t st);
+// ple_convolve on bf16 streams: wide16 = wide16 + (y + silu(conv)), the float32 sum rounded once.
+void ple_convolve_bf16(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, bf16* wide16,
+                       const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
+                       int snap, int snap_rows, cudaStream_t st);
+
+// The one-CTA-a-row scatter + per-stream norm (k_hc_row): a pass's rows (more than FLYX_MAX_ROWS, no round), up to
+// kHcRowMaxStreams streams of a hidden width that is a multiple of 32 up to kHcRowMaxHidden.  A row's CTA reads its
+// scatter source once for every stream (k_hc_scatter_rmsnorm's grid reads it once a stream) and runs the streams in
+// ascending order; each stream's sums are k_hc_scatter_rmsnorm's (the same values a thread, in the same order, the
+// same block512_sum), so on float32 streams it writes k_hc_scatter_rmsnorm's bits (hc_scatter_rmsnorm takes it there).
+constexpr int kHcRowMaxStreams = 8, kHcRowMaxHidden = 4096;
+bool hc_row_kernel_takes(int rows, int streams, int hidden, const Launch& L);
+// hc_scatter_rmsnorm on bf16 streams (hc_row_kernel_takes must hold): the scatter's sum rounded to bf16 once, the norm
+// from the rounded values (and inv_rms_out, which gemm_q8_0_tma_hc_mix_wide16 recomputes the normalized values from).
+// wide_copy is not taken (only an MTP layer's scatter keeps one, and its passes keep float32 streams).
+void hc_scatter_rmsnorm_bf16(const float* x_scat, const float* inject, bf16* wide16, const float* w, float offset,
+                             float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
+                             bool stage = false, bool q8 = false, float* inv_rms_out = nullptr);
+
+// A prefill MoE's sum as moe_sum_slots_shared computes it (k_moe_weighted_sum_shared_vec4<true>'s arithmetic):
+// x[r] = sum_k ew[r][k] down16[r][k] + sigmoid(dot(input[r], router)) expert[r], folded into the FLYX_HC_SCATTER after
+// it: the streams take wide = wide + (2 / (1 + exp(-inject / streams))) x with no x written or read (the residual's
+// round trip).  On float32 streams, the bits of moe_sum_slots_shared then hc_rows' SCATTER; on bf16 ones, the sum
+// rounded once as hc_rows_bf16 rounds it.
+struct HcMoeSum {
+  const __half* down16 = nullptr;  // [rows][top_k][hidden] binary16 pairs
+  const float* ew = nullptr;       // [rows][top_k]
+  const float* input = nullptr;    // [rows][hidden] (16-byte aligned)
+  const float* router = nullptr;   // [hidden] (16-byte aligned)
+  const float* expert = nullptr;   // [rows][hidden]
+  int top_k = 0;
+};
+bool hc_moe_scatter_takes(const HcMoeSum& moe, int rows, int streams, int hidden, const Launch& L);
+// One of wide (float32 streams) and wide16 (bf16 streams) non-null.
+void hc_moe_scatter(const HcMoeSum& moe, const float* inject, float* wide, bf16* wide16, int rows, int streams,
+                    int hidden, const Launch& L);
+
+// gemm_q8_0_tma_hc_mix on bf16 streams, the normalized values recomputed from wide16 and inv_rms (as
+// hc_scatter_rmsnorm_bf16 rounds them: the converted stream value times inv_rms, times offset + norm_w): the gains and
+// mix of the float32 kernel on those values.  false (nothing launched): the shapes or pointers do not fit it.
+bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
+                                 const bf16* wide16, const float* norm_w, float norm_offset, const float* inv_rms,
+                                 float* x, int M, int streams, int H, int K, int runs, cudaStream_t st);
+
+}  // namespace flyx::cuda

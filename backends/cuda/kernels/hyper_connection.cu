@@ -4,6 +4,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/norm.cuh"
 
@@ -721,6 +722,262 @@ __global__ void __launch_bounds__(512)
   for (int i = threadIdx.x; i < hidden; i += 512) x[row + i] = __fmaf_rn(gate, expert[row + i], src[row + i]);
 }
 
+// ---- fused prefill passes (hc_prefill_fast.cuh) -------------------------------------------------------------------
+
+__device__ __forceinline__ float wide_ld(const float* p, size_t i) { return p[i]; }
+__device__ __forceinline__ float wide_ld(const bf16* p, size_t i) { return __bfloat162float(p[i]); }
+// Stores v and returns the value stored, as a float (bf16: v rounded to nearest once).
+__device__ __forceinline__ float wide_st(float* p, size_t i, float v) {
+  p[i] = v;
+  return v;
+}
+__device__ __forceinline__ float wide_st(bf16* p, size_t i, float v) {
+  const bf16 h = __float2bfloat16_rn(v);
+  p[i] = h;
+  return __bfloat162float(h);
+}
+
+// block512_sum's arithmetic (the same warp_sum trees, the same 16 partials) for a kernel that sums more than once:
+// the partials alternate between two arrays, so a call's stores never meet the reads of the call before it (a thread
+// stores into sh[p] again two calls later, past the barrier of the call between, which every thread reaches only
+// after its reads of sh[p]).
+__device__ __forceinline__ float row512_sum(float v, float (&sh)[2][16], int& parity) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  v = warp_sum(v);
+  if (lane == 0) sh[parity][warp] = v;
+  __syncthreads();
+  const float t = lane < 16 ? sh[parity][lane] : 0.f;
+  parity ^= 1;
+  return warp_sum(t);
+}
+
+struct HcRowArgs {
+  const float* x_scat;  // [rows][hidden], or null (MOE: computed in the CTA)
+  const float* inject;  // [rows][streams]
+  void* wide;           // [rows][streams][hidden]: float, or bf16 (WIDE16)
+  float* wide_copy;     // or null
+  const float* w;       // [streams][hidden] (NORM)
+  float offset, eps;
+  Out o;                // NORM: where the normalized values go (hc_scatter_rmsnorm's Out)
+  float* inv_rms_out;   // NORM: [rows][streams], or null
+  HcMoeSum moe;         // MOE
+  int streams, hidden;
+};
+
+// One CTA (512 threads, 16 warps) a row.  Thread t owns the row's elements i = t + 512 u (u < Cache, i < hidden), as
+// k_hc_scatter_rmsnorm's threads own a stream's: the scatter source x (x_scat's row, or MOE: the MoE's sum, which
+// k_moe_weighted_sum_shared_vec4 computes element by element) is read or computed once into registers, then each
+// stream c in ascending order: wide's values (prefetched while the stream before is reduced), the scatter's sum
+// v = wide + (2 / (1 + exp(-inject / streams))) x stored (WIDE16: rounded to bf16, the rounded value kept), and NORM:
+// ss = fma chain of v v over u, block512_sum's tree, inv = rsqrt(ss / hidden + eps), each value
+// (v inv) * (offset + w) written as k_hc_scatter_rmsnorm writes it (put_q8 a warp's 32 values a group, or put).
+// MOE: the shared expert's gate from float4 partials of input . router over i4 = t + 512 k (the vec4 kernel's).
+template <bool WIDE16, bool MOE, bool NORM, int Cache>
+__global__ void __launch_bounds__(512, 2) k_hc_row(const HcRowArgs a) {
+  using WT = std::conditional_t<WIDE16, bf16, float>;
+  pdl_trigger();
+  const int r = int(blockIdx.x), tid = int(threadIdx.x);
+  const int H = a.hidden, C = a.streams;
+  __shared__ float sh[2][16];
+  int parity = 0;
+  float4 router0 = make_float4(0.f, 0.f, 0.f, 0.f);
+  if constexpr (MOE) {
+    if (tid < (H >> 2)) router0 = reinterpret_cast<const float4*>(a.moe.router)[tid];
+  }
+  pdl_wait();
+
+  float xv[Cache];
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) xv[u] = 0.f;
+  const bool has_x = MOE || a.x_scat != nullptr;
+  if constexpr (MOE) {
+    __shared__ float s_w[kMoeRouteMaxTopK];
+    const int top_k = a.moe.top_k;
+    if (tid < top_k) s_w[tid] = a.moe.ew[size_t(r) * top_k + tid];
+    const int H4 = H >> 2;
+    const float4* in4 = reinterpret_cast<const float4*>(a.moe.input) + size_t(r) * H4;
+    const float4* r4 = reinterpret_cast<const float4*>(a.moe.router);
+    float dot = 0.f;
+    for (int i4 = tid; i4 < H4; i4 += 512) {
+      const float4 iv = in4[i4];
+      const float4 rv = i4 == tid ? router0 : r4[i4];
+      dot = __fmaf_rn(iv.x, rv.x, dot);
+      dot = __fmaf_rn(iv.y, rv.y, dot);
+      dot = __fmaf_rn(iv.z, rv.z, dot);
+      dot = __fmaf_rn(iv.w, rv.w, dot);
+    }
+    // row512_sum's barrier makes s_w visible to every thread before the weighted sums.
+    const float gate = 1.f / (1.f + expf(-row512_sum(dot, sh, parity)));
+    const __half* dr = a.moe.down16 + size_t(r) * top_k * H;
+    const float* er = a.moe.expert + size_t(r) * H;
+#pragma unroll
+    for (int u = 0; u < Cache; ++u) {
+      const int i = tid + u * 512;
+      if (i < H) {
+        float total = 0.f;
+        for (int k = 0; k < top_k; ++k) total = __fmaf_rn(s_w[k], __half2float(dr[size_t(k) * H + i]), total);
+        xv[u] = __fmaf_rn(gate, er[i], total);
+      }
+    }
+  } else if (has_x) {
+    const float* xr = a.x_scat + size_t(r) * H;
+#pragma unroll
+    for (int u = 0; u < Cache; ++u) {
+      const int i = tid + u * 512;
+      if (i < H) xv[u] = xr[i];
+    }
+  }
+
+  WT* wide = static_cast<WT*>(a.wide);
+  const size_t row_base = size_t(r) * size_t(C) * size_t(H);
+  float nxt[Cache];
+#pragma unroll
+  for (int u = 0; u < Cache; ++u) {
+    const int i = tid + u * 512;
+    nxt[u] = i < H ? wide_ld(wide, row_base + i) : 0.f;
+  }
+  for (int c = 0; c < C; ++c) {
+    const size_t base = row_base + size_t(c) * size_t(H);
+    float v[Cache];
+#pragma unroll
+    for (int u = 0; u < Cache; ++u) v[u] = nxt[u];
+    if (c + 1 < C) {
+#pragma unroll
+      for (int u = 0; u < Cache; ++u) {
+        const int i = tid + u * 512;
+        if (i < H) nxt[u] = wide_ld(wide, base + size_t(H) + i);
+      }
+    }
+    if (has_x) {
+      const float inj_scale = 2.f / (1.f + expf(-a.inject[size_t(r) * C + c] / C));
+#pragma unroll
+      for (int u = 0; u < Cache; ++u) {
+        const int i = tid + u * 512;
+        if (i < H) {
+          float t = v[u];
+          t += inj_scale * xv[u];
+          t = wide_st(wide, base + i, t);
+          if (a.wide_copy) a.wide_copy[base + i] = t;
+          v[u] = t;
+        }
+      }
+    }
+    if constexpr (NORM) {
+      float ss = 0.f;
+#pragma unroll
+      for (int u = 0; u < Cache; ++u)
+        if (tid + u * 512 < H) ss = __fmaf_rn(v[u], v[u], ss);
+      const float inv = rsqrtf(row512_sum(ss, sh, parity) / H + a.eps);
+      if (a.inv_rms_out && tid == 0) a.inv_rms_out[size_t(r) * C + c] = inv;
+      const float* wr = a.w + size_t(c) * H;
+      if (a.o.q8) {
+        // hidden % 32 == 0 (hc_row_kernel_takes): each warp's 32 values are one whole group, in bounds or not.
+#pragma unroll
+        for (int u = 0; u < Cache; ++u) {
+          const int i = tid + u * 512;
+          if (i < H) put_q8<false, true>(a.o, r, (c * H + i) >> 5, __fmul_rn(v[u] * inv, a.offset + wr[i]));
+        }
+      } else {
+#pragma unroll
+        for (int u = 0; u < Cache; ++u) {
+          const int i = tid + u * 512;
+          if (i < H) put<true>(a.o, base + i, base + i, __fmul_rn(v[u] * inv, a.offset + wr[i]));
+        }
+      }
+    }
+  }
+}
+
+// hc_rows' EXPAND and SCATTER on bf16 streams (k_hc_rows' arithmetic, each sum rounded once where it is stored).
+__global__ void k_hc_rows16(int phase, const float* x, bf16* wide, const float* inject, int streams, int hidden,
+                            float* wide_copy) {
+  pdl_trigger();
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  const int r = blockIdx.y;
+  if (i >= hidden) return;
+  const size_t x_at = size_t(r) * hidden + i;
+  for (int c = 0; c < streams; ++c) {
+    const size_t stream = size_t(r) * streams + c, j = stream * hidden + i;
+    if (phase == FLYX_HC_EXPAND) {
+      wide[j] = __float2bfloat16_rn(x[x_at]);
+    } else {
+      const float v = __bfloat162float(wide[j]) + (2.f / (1.f + expf(-inject[stream] / streams))) * x[x_at];
+      const float stored = wide_st(wide, j, v);
+      if (wide_copy) wide_copy[j] = stored;
+    }
+  }
+}
+
+// k_hc_rmsnorm on bf16 streams: the same values a thread (converted exactly), the same sums.
+__global__ void __launch_bounds__(512, 2)
+    k_hc_rmsnorm16(const bf16* x, int ldx, const float* w, float offset, float eps, float* y, int ldy, int hidden) {
+  pdl_trigger();
+  const int c = blockIdx.x, r = blockIdx.y;
+  const bf16* xr = x + size_t(r) * ldx + size_t(c) * hidden;
+  const float* wr = w + size_t(c) * hidden;
+  float* yr = y + size_t(r) * ldy + size_t(c) * hidden;
+  float xv[kNormCache], wv[kNormCache];
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < hidden) xv[u] = __bfloat162float(xr[i]), wv[u] = wr[i];
+  }
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u)
+    if (threadIdx.x + u * 512 < hidden) ss = __fmaf_rn(xv[u], xv[u], ss);
+  for (int i = threadIdx.x + kNormCache * 512; i < hidden; i += 512) {
+    const float v = __bfloat162float(xr[i]);
+    ss = __fmaf_rn(v, v, ss);
+  }
+  const float inv = rsqrtf(block512_sum(ss) / hidden + eps);
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = threadIdx.x + u * 512;
+    if (i < hidden) yr[i] = __fmul_rn(xv[u] * inv, offset + wv[u]);
+  }
+  for (int i = threadIdx.x + kNormCache * 512; i < hidden; i += 512)
+    yr[i] = __fmul_rn(__bfloat162float(xr[i]) * inv, offset + wr[i]);
+}
+
+// k_tap_hc_mean (draft.cu) on bf16 streams.
+__global__ void k_tap_hc_mean16(const bf16* x, int H, int streams, float* feats, int ld, int slot) {
+  pdl_trigger();
+  const bf16* row = x + size_t(blockIdx.x) * size_t(streams) * H;
+  float* dst = feats + size_t(blockIdx.x) * ld + size_t(slot) * H;
+  const float inv = 1.f / float(streams);
+  for (int i = threadIdx.x; i < H; i += blockDim.x) {
+    float s = 0.f;
+    for (int c = 0; c < streams; ++c) s += __bfloat162float(row[size_t(c) * H + i]);
+    dst[i] = s * inv;
+  }
+}
+
+template <bool WIDE16, bool MOE, bool NORM>
+void launch_hc_row(const HcRowArgs& a, int rows, const Launch& L) {
+  if (a.hidden <= 2048) launch_dependent(k_hc_row<WIDE16, MOE, NORM, 4>, dim3(rows), dim3(512), L, a);
+  else launch_dependent(k_hc_row<WIDE16, MOE, NORM, 8>, dim3(rows), dim3(512), L, a);
+}
+// The scatter (x_scat non-null) and norm of a pass's rows on float32 streams (wide) or bf16 ones (wide16).
+template <class WT>
+void launch_hc_row_norm(const float* x_scat, const float* inject, WT* wide, float* wide_copy, const float* w,
+                        float offset, float eps, const Out& o, float* inv_rms_out, int rows, int streams, int hidden,
+                        const Launch& L) {
+  HcRowArgs a{};
+  a.x_scat = x_scat;
+  a.inject = inject;
+  a.wide = wide;
+  a.wide_copy = wide_copy;
+  a.w = w;
+  a.offset = offset;
+  a.eps = eps;
+  a.o = o;
+  a.inv_rms_out = inv_rms_out;
+  a.streams = streams;
+  a.hidden = hidden;
+  launch_hc_row<std::is_same_v<WT, bf16>, false, true>(a, rows, L);
+}
+
 }  // namespace
 
 void hc_rows(int phase, float* x, float* wide, const float* norm, const float* inject, const float* gain, int rows,
@@ -760,6 +1017,10 @@ void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, f
   if (!x_scat && rows <= 16) {
     launch_dependent(k_hc_rmsnorm_spread, dim3(streams, ceil_div(hidden, 512), rows), dim3(512), L, wide, w, offset,
                      eps, o, streams, hidden, inv_rms_out);
+    return;
+  }
+  if (hc_row_kernel_takes(rows, streams, hidden, L)) {  // a pass's rows: one CTA a row, the same bits
+    launch_hc_row_norm(x_scat, inject, wide, wide_copy, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
     return;
   }
   if (hidden <= 2048) {
@@ -934,5 +1195,82 @@ void shared_expert_add(float* x, const float* input, const float* router, const 
     return;
   }
   run(k_shared_add_scalar, dim3(rows), x, input, expert, base);
+}
+
+bool hc_row_kernel_takes(int rows, int streams, int hidden, const Launch& L) {
+  return rows > FLYX_MAX_ROWS && !L.round_rows && streams >= 1 && streams <= kHcRowMaxStreams && hidden > 0 &&
+         hidden % 32 == 0 && hidden <= kHcRowMaxHidden;
+}
+
+void hc_scatter_rmsnorm_bf16(const float* x_scat, const float* inject, bf16* wide16, const float* w, float offset,
+                             float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L, bool stage,
+                             bool q8, float* inv_rms_out) {
+  if (!hc_row_kernel_takes(rows, streams, hidden, L) || !wide16)
+    throw std::logic_error("hc_scatter_rmsnorm_bf16: bf16 streams outside a pass's row kernel");
+  if (!stage && !hc_norm)
+    throw std::runtime_error("hc_scatter_rmsnorm_bf16: no output (hc_norm null and nothing staged)");
+  Out o{};
+  if (stage) {
+    o = split_out(L, rows, streams * hidden, q8);
+    o.also = hc_norm;
+  } else {
+    o.y = hc_norm;
+  }
+  launch_hc_row_norm(x_scat, inject, wide16, nullptr, w, offset, eps, o, inv_rms_out, rows, streams, hidden, L);
+}
+
+bool hc_moe_scatter_takes(const HcMoeSum& moe, int rows, int streams, int hidden, const Launch& L) {
+  const uintptr_t vec = reinterpret_cast<uintptr_t>(moe.input) | reinterpret_cast<uintptr_t>(moe.router);
+  return hc_row_kernel_takes(rows, streams, hidden, L) && moe.down16 && moe.ew && moe.input && moe.router &&
+         moe.expert && moe.top_k >= 1 && moe.top_k <= kMoeRouteMaxTopK && (hidden & 3) == 0 && (vec & 15u) == 0;
+}
+
+void hc_moe_scatter(const HcMoeSum& moe, const float* inject, float* wide, bf16* wide16, int rows, int streams,
+                    int hidden, const Launch& L) {
+  if (!hc_moe_scatter_takes(moe, rows, streams, hidden, L) || !inject || (wide != nullptr) == (wide16 != nullptr))
+    throw std::logic_error("hc_moe_scatter: shapes, pointers or streams it does not take");
+  HcRowArgs a{};
+  a.inject = inject;
+  a.moe = moe;
+  a.streams = streams;
+  a.hidden = hidden;
+  if (wide16) {
+    a.wide = wide16;
+    launch_hc_row<true, true, false>(a, rows, L);
+  } else {
+    a.wide = wide;
+    launch_hc_row<false, true, false>(a, rows, L);
+  }
+}
+
+void hc_rows_bf16(int phase, const float* x, bf16* wide16, const float* inject, int rows, int streams, int hidden,
+                  cudaStream_t st, float* wide_copy) {
+  if (phase != FLYX_HC_EXPAND && phase != FLYX_HC_SCATTER)
+    throw std::logic_error("hc_rows_bf16: MIX and COLLAPSE read no streams (hc_rows runs them)");
+  if (rows <= 0) return;
+  for (int at = 0; at < rows;) {
+    const int count = std::min(rows - at, kMaxGridY);
+    const size_t wide_at = size_t(at) * size_t(streams) * size_t(hidden);
+    k_hc_rows16<<<dim3((hidden + 255) / 256, count), 256, 0, st>>>(
+        phase, x + size_t(at) * hidden, wide16 + wide_at, inject ? inject + size_t(at) * streams : nullptr, streams,
+        hidden, wide_copy ? wide_copy + wide_at : nullptr);
+    at += count;
+  }
+}
+
+void hc_rmsnorm_bf16(const bf16* wide16, int ldx, const float* w, float offset, float eps, float* y, int ldy, int rows,
+                     int streams, int hidden, cudaStream_t st) {
+  for (int at = 0; at < rows;) {
+    const int count = std::min(rows - at, kMaxGridY);
+    k_hc_rmsnorm16<<<dim3(streams, count), 512, 0, st>>>(wide16 + size_t(at) * ldx, ldx, w, offset, eps,
+                                                         y + size_t(at) * ldy, ldy, hidden);
+    at += count;
+  }
+}
+
+void tap_hc_mean_bf16(const bf16* wide16, int H, int streams, float* feats, int ld_feats, int slot, int rows,
+                      cudaStream_t st) {
+  if (rows <= 0) return;
+  k_tap_hc_mean16<<<rows, 256, 0, st>>>(wide16, H, streams, feats, ld_feats, slot);
 }
 }  // namespace flyx::cuda

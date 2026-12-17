@@ -9,6 +9,7 @@
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -2489,6 +2490,30 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 }
 
+namespace {
+// A pass's streams in bf16 (ResState::hc_wide16): RowBufs::hc_wide's bytes as [rows][streams][hidden] bf16 values.
+bf16* wide16_of(const RowBufs& b) { return reinterpret_cast<bf16*>(b.hc_wide); }
+bool wide16(const Pass& ps) { return ps.res && ps.res->hc_wide16; }
+
+// Whether a pass keeps its hyper-connection streams in bf16 from its FLYX_HC_EXPAND on: a fused prefill pass of more
+// than FLYX_MAX_ROWS rows of its own (no round, no layer-major sub-pass, no round_rows bits) whose model and plan
+// read the streams only through the bf16 launchers (plan_takes_hc_wide16: no MTP layer, every HC block fused), under
+// option hc_wide16.  Every row of such a pass rounds the streams the same way, whatever drafter the session has.
+bool hc_wide16_pass(const Pass& ps, bool fused, int streams, int hidden) {
+  return fused && ps.res && !ps.round && ps.sub < 0 && ps.rows > FLYX_MAX_ROWS && !ps.v.L.round_rows &&
+         ps.s->m->opt.fusion && ps.s->m->opt.hc_wide16 && ps.v.b.hc_wide &&
+         hc_row_kernel_takes(ps.rows, streams, hidden, ps.v.L) && plan_takes_hc_wide16(ps.s->m, ps.p);
+}
+}  // namespace
+
+void flush_pending_moe_sum(const Pass& ps) {
+  if (!ps.res || !ps.res->pending_moe.active) return;
+  const auto pm = ps.res->pending_moe;
+  ps.res->pending_moe = {};
+  moe_sum_slots_shared(pm.slots, pm.ew, pm.rows, pm.top_k, pm.hidden, pm.x, pm.input, pm.router, pm.expert, ps.v.L,
+                       pm.down16);
+}
+
 void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   auto* s = ps.s;
   const auto& rv = ps.v;
@@ -2497,6 +2522,8 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   const PleWindow window{sc.win, sc.replay, sc.w_stride, sc.r_stride};
   const int R = ps.rows, H = b.dims.hidden, C = b.dims.streams, W = C * H, heads = b.heads(), D = b.dims.row_width,
             Z = heads * D;
+  flush_pending_moe_sum(ps);  // (none reaches a PLE block: hc_layer's SCATTER takes it)
+  const bool w16 = wide16(ps);
   const bool do_scat = fused && ps.res && ps.res->pending_hc_scatter && ps.res->pending_hc_streams == C &&
                        ps.res->pending_hc_hidden == H;
   float* wide_copy = nullptr;
@@ -2522,9 +2549,15 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   gemm(buf.ple_embed, Z, b.key, W, Z, buf.proj, W, R, false, rv.L);
   gemm(buf.ple_embed, Z, b.value, H, Z, buf.h, H, R, false, rv.L);
   hc_rmsnorm(buf.proj, W, b.nk.w, b.nk.offset, b.nk.eps, buf.act, W, R, C, H, st);
-  if (do_scat)
+  if (w16 && wide_copy) throw std::logic_error("ple_layer: a stream copy (an MTP layer's) of bf16 streams");
+  if (do_scat && w16)
+    hc_scatter_rmsnorm_bf16(buf.x, buf.hc_inject, wide16_of(buf), b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C, H,
+                            rv.L);
+  else if (do_scat)
     hc_scatter_rmsnorm(buf.x, buf.hc_inject, buf.hc_wide, wide_copy, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, R, C,
                        H, rv.L, false, false, nullptr);
+  else if (w16)
+    hc_rmsnorm_bf16(wide16_of(buf), W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
   else
     hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
   ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
@@ -2533,15 +2566,27 @@ void ple_layer(const Pass& ps, const PleBlock& b, bool fused) {
   // As every state's: a plain round writes the next window in the pass, a round with drafts at commit (an adaptive
   // round's verify of its anchor's row alone, checkpoint 0, included).
   const int next = !ps.round ? kSlotCur : ps.p->width == 0 ? kSlotNext : -1;
-  ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round, next,
-               snap, s->pass_snap - s->position, st);
+  if (w16)
+    ple_convolve_bf16(b.dims, window, b.conv, buf.proj, buf.ple_input, wide16_of(buf), buf.tokens, R, s->P, tree,
+                      ps.round, next, snap, s->pass_snap - s->position, st);
+  else
+    ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round,
+                 next, snap, s->pass_snap - s->position, st);
 }
 
 void flush_pending_hc_scatter(const Pass& ps) {
+  flush_pending_moe_sum(ps);  // (never pending with a scatter: the MoE's node flushed the scatter before it)
   if (!ps.res || !ps.res->pending_hc_scatter) return;
   const auto& v = ps.v;
-  hc_rows(FLYX_HC_SCATTER, v.b.x, v.b.hc_wide, nullptr, v.b.hc_inject, nullptr, ps.rows, ps.res->pending_hc_streams,
-          ps.res->pending_hc_hidden, v.L.st, ps.res->pending_hc_wide_copy);
+  if (wide16(ps)) {
+    if (ps.res->pending_hc_wide_copy)
+      throw std::logic_error("flush_pending_hc_scatter: a stream copy (an MTP layer's) of bf16 streams");
+    hc_rows_bf16(FLYX_HC_SCATTER, v.b.x, wide16_of(v.b), v.b.hc_inject, ps.rows, ps.res->pending_hc_streams,
+                 ps.res->pending_hc_hidden, v.L.st);
+  } else {
+    hc_rows(FLYX_HC_SCATTER, v.b.x, v.b.hc_wide, nullptr, v.b.hc_inject, nullptr, ps.rows, ps.res->pending_hc_streams,
+            ps.res->pending_hc_hidden, v.L.st, ps.res->pending_hc_wide_copy);
+  }
   ps.res->pending_hc_scatter = false;
   ps.res->pending_hc_wide_copy = nullptr;
 }
@@ -2553,12 +2598,37 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   cudaStream_t st = L.st;
   const int R = ps.rows, H = hc.hidden, C = hc.streams, W = C * H;
   if (hc.phase == FLYX_HC_EXPAND) {
-    if (ps.res && ps.res->pending_hc_scatter) flush_pending_hc_scatter(ps);
-    hc_rows(hc.phase, b.x, b.hc_wide, nullptr, b.hc_inject, nullptr, R, C, H, st);
+    if (ps.res && (ps.res->pending_hc_scatter || ps.res->pending_moe.active)) flush_pending_hc_scatter(ps);
+    // The pass's streams' format, decided here for the pass (ResState lives as long as the pass): every later reader
+    // (HC blocks, PLE blocks, HC-mean taps after the COLLAPSE too) follows it.
+    if (ps.res) ps.res->hc_wide16 = hc_wide16_pass(ps, fused, C, H);
+    if (wide16(ps)) hc_rows_bf16(hc.phase, b.x, wide16_of(b), nullptr, R, C, H, st);
+    else hc_rows(hc.phase, b.x, b.hc_wide, nullptr, b.hc_inject, nullptr, R, C, H, st);
     return;
   }
   if (hc.phase == FLYX_HC_SCATTER) {
     if (ps.res && ps.res->pending_hc_scatter) flush_pending_hc_scatter(ps);
+    if (ps.res && ps.res->pending_moe.active) {
+      // The MoE before it left its sum to this node (moe_layer: same step, so its pairs and routing are still bound):
+      // where the next node overwrites x without reading it (a fused MIX or COLLAPSE of these streams), the sum goes
+      // straight into the streams (hc_moe_scatter: x neither written nor read back); else it is written to x here.
+      auto& pm = ps.res->pending_moe;
+      const HcMoeSum moe{pm.down16, pm.ew, pm.input, pm.router, pm.expert, pm.top_k};
+      bool fold = fused && ps.next_block && ps.next_fused && pm.rows == R && pm.hidden == H && pm.x == b.x &&
+                  hc_moe_scatter_takes(moe, R, C, H, L);
+      if (fold) {
+        const auto* nhc = std::get_if<HcBlock>(ps.next_block);
+        fold = nhc && (nhc->phase == FLYX_HC_MIX || nhc->phase == FLYX_HC_COLLAPSE) && nhc->streams == C &&
+               nhc->hidden == H;
+      }
+      if (fold) {
+        pm = {};
+        if (wide16(ps)) hc_moe_scatter(moe, b.hc_inject, nullptr, wide16_of(b), R, C, H, L);
+        else hc_moe_scatter(moe, b.hc_inject, b.hc_wide, nullptr, R, C, H, L);
+        return;
+      }
+      flush_pending_moe_sum(ps);
+    }
     if (fused && ps.res && ps.next_block && ps.next_fused) {
       bool defer = false;
       if (const auto* nhc = std::get_if<HcBlock>(ps.next_block);
@@ -2577,7 +2647,8 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
         return;
       }
     }
-    hc_rows(hc.phase, b.x, b.hc_wide, nullptr, b.hc_inject, nullptr, R, C, H, st);
+    if (wide16(ps)) hc_rows_bf16(hc.phase, b.x, wide16_of(b), b.hc_inject, R, C, H, st);
+    else hc_rows(hc.phase, b.x, b.hc_wide, nullptr, b.hc_inject, nullptr, R, C, H, st);
     return;
   }
   const bool do_scat = fused && ps.res && ps.res->pending_hc_scatter && ps.res->pending_hc_streams == C &&
@@ -2587,9 +2658,12 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     wide_copy = ps.res->pending_hc_wide_copy;
     ps.res->pending_hc_scatter = false;
     ps.res->pending_hc_wide_copy = nullptr;
-  } else if (ps.res && ps.res->pending_hc_scatter) {
+  } else if (ps.res && (ps.res->pending_hc_scatter || ps.res->pending_moe.active)) {
     flush_pending_hc_scatter(ps);
   }
+  // bf16 streams: a fused pass's alone (hc_wide16_pass), whose norm hc_scatter_rmsnorm_bf16 takes (one CTA a row).
+  const bool w16 = wide16(ps);
+  if (w16 && (!fused || wide_copy)) throw std::logic_error("hc_layer: bf16 streams outside a fused pass's HC block");
   const bool stacked_di = hc.phase == FLYX_HC_MIX && lin_present(hc.down_inject);
   const Lin& down_w = stacked_di ? hc.down_inject : hc.down;
   const int down_n = stacked_di ? (hc.rank + C) : hc.rank;
@@ -2619,9 +2693,14 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
     const bool skip_norm = pass_stage && !(hc.phase == FLYX_HC_MIX && !stacked_di && !inject_staged);
     const bool stage_down =
         pass_up ? pass_stage : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
-    hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
-                       hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
-                       skip_norm ? b.hc_norm : nullptr);
+    if (w16)
+      hc_scatter_rmsnorm_bf16(do_scat ? b.x : nullptr, b.hc_inject, wide16_of(b), hc.norm.w, hc.norm.offset,
+                              hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
+                              skip_norm ? b.hc_norm : nullptr);
+    else
+      hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
+                         hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
+                         skip_norm ? b.hc_norm : nullptr);
     const bool down_q8 = stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 && L.scratch->q8 &&
                          L.scratch->q8_scale && L.scratch->q8_sums &&
                          (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
@@ -2672,13 +2751,22 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       // while the kernel reads it (the next block stages b.x itself: ps.res->x_staged stays clear).
       const BlockMat& u = hc.up.blk[0];
       blocks_stage(b.act, hc.rank, hc.rank, R, L, true);
-      if (gemm_q8_0_tma_hc_mix(sc->q8, sc->q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w, hc.norm.offset,
-                               skip_norm ? b.hc_norm : nullptr, skip_norm ? nullptr : b.hc_norm, b.x, R, C, H,
-                               hc.rank, gemm_blocks_q8_runs(opts(L).tuning, u.rows, hc.rank), st))
+      const int runs = gemm_blocks_q8_runs(opts(L).tuning, u.rows, hc.rank);
+      // bf16 streams: the normalized values recomputed from them (skip_norm) or read from hc_norm, which
+      // hc_scatter_rmsnorm_bf16 wrote from the rounded streams; the float32 kernel reads no stream in the latter.
+      if (w16 && skip_norm
+              ? gemm_q8_0_tma_hc_mix_wide16(sc->q8, sc->q8_scale, u.data, u.scales, wide16_of(b), hc.norm.w,
+                                            hc.norm.offset, b.hc_norm, b.x, R, C, H, hc.rank, runs, st)
+              : gemm_q8_0_tma_hc_mix(sc->q8, sc->q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w, hc.norm.offset,
+                                     skip_norm ? b.hc_norm : nullptr, skip_norm ? nullptr : b.hc_norm, b.x, R, C, H,
+                                     hc.rank, runs, st))
         return;
       // The kernel refused the shapes (no tensor map): the unfused GEMM and mix, hc_norm first where it was skipped
       // (hc_rmsnorm: hc_scatter_rmsnorm's bits from the scattered wide).
-      if (skip_norm) hc_rmsnorm(b.hc_wide, W, hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, W, R, C, H, st);
+      if (skip_norm && w16)
+        hc_rmsnorm_bf16(wide16_of(b), W, hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, W, R, C, H, st);
+      else if (skip_norm)
+        hc_rmsnorm(b.hc_wide, W, hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, W, R, C, H, st);
       gemm(b.act, hc.rank, hc.up, W, hc.rank, b.proj, W, R, false, L);
       hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st);
       return;
@@ -3610,6 +3698,18 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       // Single-launch grouped NVFP4 prefill across all E experts (W4A4 on sm_120a with moe_nvfp4=2, else BF16-MMA;
       // bit-identical to unified moe_gate_up/down, eliminating the 32-launch / 32-group_tasks per-group loop).
       const int slice_cap = (!ps.round && msc && msc->group_rows > 0 && R > msc->group_rows) ? msc->group_rows : R;
+      // A prefill pass whose sum the next node takes (the HC SCATTER after the MoE, in the same step: its pairs and
+      // routing still bound there): the binary16 pairs stay in down16 and hc_layer's SCATTER sums them into the
+      // streams (hc_moe_scatter), or writes the sum to x as here (flush_pending_moe_sum) where it cannot.
+      bool keep_sum = false;
+      if (shared_pass && slice_cap >= R && fused && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS &&
+          !L.round_rows && ps.res->next_in_step && !ps.res->paged_rows && ps.next_block && ps.next_fused &&
+          msc->down16) {
+        const auto* nhc = std::get_if<HcBlock>(ps.next_block);
+        keep_sum = nhc && nhc->phase == FLYX_HC_SCATTER && nhc->hidden == H &&
+                   hc_moe_scatter_takes(HcMoeSum{msc->down16, rv.b.moe_w, moe_in, f.shared_router, rv.b.post_raw, K},
+                                        R, nhc->streams, H, L);
+      }
       for (int r0 = 0; r0 < R; r0 += slice_cap) {
         const int rc = std::min(slice_cap, R - r0);
         const float* in_s = moe_in + size_t(r0) * H;
@@ -3622,8 +3722,26 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         if (!fused)
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
                        moe_situ_exact(L, R, f.gate_up));
-        moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
-                                    msc, L, grouped, shared_pass.offset(size_t(r0) * H));
+        if (keep_sum) {
+          if (moe_bank_down_grouped_nvfp4_keep(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
+                                               moe_sum_adds(f), msc, L, grouped, shared_pass)) {
+            auto& pm = ps.res->pending_moe;
+            pm.active = true;
+            pm.slots = msc->down_buf;
+            pm.down16 = msc->down16;
+            pm.ew = rv.b.moe_w;
+            pm.input = moe_in;
+            pm.router = f.shared_router;
+            pm.expert = rv.b.post_raw;
+            pm.x = rv.b.x;
+            pm.rows = R;
+            pm.top_k = K;
+            pm.hidden = H;
+          }
+        } else {
+          moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H,
+                                      moe_sum_adds(f), msc, L, grouped, shared_pass.offset(size_t(r0) * H));
+        }
       }
     } else {
       start_shared_side();

@@ -80,6 +80,14 @@ void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& 
                                  const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
                                  int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0,
                                  SharedExpertSum shared = {});
+// moe_bank_down_grouped_nvfp4 with `shared` for a prefill pass whose next node, in the same step, takes the sum
+// (regions/layers.cpp: the HC SCATTER after the MoE, hc_moe_scatter): where one chunk of the W4A4 path holds every
+// row, its binary16 pairs stay in sc->down16 and nothing is summed (true: the caller owes moe_sum_slots_shared's sum
+// of them, or a fused consumer's of the same bits); else the sum is done as moe_bank_down_grouped_nvfp4 does it (false).
+bool moe_bank_down_grouped_nvfp4_keep(const float* act, int ld_act, const ExpertMat& W_meta,
+                                      const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows, int top_k,
+                                      int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
+                                      const Launch& L, int grouped, SharedExpertSum shared);
 
 // Whether single-launch grouped MXFP4 prefill/rounds (Q8 pass or BF16 pass/MMA) handles this shape through gt
 // (bit-identical to unified moe_gate_up / moe_down, including biased gpt-oss experts and act8 / act_bf16 staging).

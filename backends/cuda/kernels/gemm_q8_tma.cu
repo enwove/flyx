@@ -41,6 +41,7 @@
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
 #include "backends/cuda/kernels/gdn_prefill_fast.cuh"
+#include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -455,6 +456,7 @@ struct HcMixParams {
   const float* a_scale;    // [M][K / 32]
   const uint16_t* w_scale; // [streams H][K / 32] binary16
   const float* wide;       // [M][streams][H] (inv_rms non-null)
+  const bf16* wide16;      // [M][streams][H] in bf16 (WIDE16, inv_rms non-null; gemm_q8_0_tma_hc_mix_wide16)
   const float* norm_w;     // [streams][H] (inv_rms non-null)
   const float* inv_rms;    // [M][streams], or null: norm from hc_norm
   const float* hc_norm;    // [M][streams][H] (inv_rms null)
@@ -482,6 +484,17 @@ __device__ __forceinline__ float ld_stream_f32(const float* ptr, uint64_t pol) {
                : "l"(ptr), "l"(pol));
   return v;
 }
+// Two bf16 stream values (4-byte aligned) and one, with the same streaming hints, converted exactly to float32.
+__device__ __forceinline__ float2 ld_stream_bf16x2(const bf16* ptr, uint64_t pol) {
+  uint32_t u;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.L2::cache_hint.b32 %0, [%1], %2;" : "=r"(u) : "l"(ptr), "l"(pol));
+  return make_float2(__uint_as_float(u << 16), __uint_as_float(u & 0xffff0000u));
+}
+__device__ __forceinline__ float ld_stream_bf16(const bf16* ptr, uint64_t pol) {
+  unsigned short u;
+  asm volatile("ld.global.L1::no_allocate.L2::256B.L2::cache_hint.b16 %0, [%1], %2;" : "=h"(u) : "l"(ptr), "l"(pol));
+  return __uint_as_float(uint32_t(u) << 16);
+}
 __device__ __forceinline__ float ld_nc_f32(const float* ptr) {
   float v;
   asm volatile("ld.global.nc.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
@@ -496,10 +509,12 @@ __device__ __forceinline__ float ld_nc_f32(const float* ptr) {
 // + L2::256B + L2::evict_first streaming hints so DRAM latency overlaps MMA/TMA without thrashing L1/L2 where A, W,
 // norm_w, and x live; norm_w is loaded once per stream and reused across both MMA row halves.  KEEP_A (K = 256: A's
 // two K tiles fill the ring's two A stages) loads A and its scales once before the stream loop.  Streams add up in
-// ascending c, each element's sum k_hc_rows's.
-template <bool RUNS, bool KEEP_A, bool FROM_INV>
+// ascending c, each element's sum k_hc_rows's.  WIDE16 (FROM_INV): the streams in bf16 (wide16), each value converted
+// exactly to float32 where it is loaded; everything after is the float32 kernel's.
+template <bool RUNS, bool KEEP_A, bool FROM_INV, bool WIDE16 = false>
 __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
     k_gemm_q8_0_tma_hc_mix(const __grid_constant__ HcMixParams p) {
+  static_assert(!WIDE16 || FROM_INV, "bf16 streams: the norm recomputed from them");
   constexpr int BT = 64, BN = 64, WM = 4, WN = RUNS ? 2 : 4, STAGES = 2, kScaleThreads = 64;
   constexpr int NI = BN / (8 * WN);
   constexpr int kWarps = WM * WN;
@@ -600,6 +615,40 @@ __global__ void __launch_bounds__(RUNS ? 256 : 512, 2)
   auto prefetch_stream = [&](int c, float2 (&wp)[2][NI], float (&inv)[2]) {
     const uint64_t pol = l2_evict_first_policy();
     const int r0 = t0 + wm * 16 + g, col0 = i0 + wn * (8 * NI) + 2 * t;
+    if constexpr (WIDE16) {
+      // col0 is even: with H even and wide16 4-byte aligned every pair is one aligned 32-bit load.
+      const bool fast16 = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(p.wide16) & 3) == 0);
+#pragma unroll
+      for (int h = 0; h < 2; ++h) {
+        const int r = r0 + 8 * h;
+        if (!fast16 && r >= p.M) {
+          inv[h] = 0.f;
+          continue;
+        }
+        const size_t st_idx = size_t(r) * p.streams + c;
+        inv[h] = ld_nc_f32(p.inv_rms + st_idx);
+        const bf16* row_ptr = p.wide16 + st_idx * p.H;
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+          const int col = col0 + ni * 8;
+          if (fast16) {
+            wp[h][ni] = ld_stream_bf16x2(row_ptr + col, pol);
+            continue;
+          }
+          if (col >= p.H) continue;
+          const bf16* ptr = row_ptr + col;
+          const bool pair = col + 1 < p.H;
+          if (pair && (reinterpret_cast<uintptr_t>(ptr) & 3) == 0) {
+            wp[h][ni] = ld_stream_bf16x2(ptr, pol);
+          } else {
+            wp[h][ni].x = ld_stream_bf16(ptr, pol);
+            wp[h][ni].y = pair ? ld_stream_bf16(ptr + 1, pol) : 0.f;
+          }
+        }
+      }
+      return;
+    }
     const float* src = FROM_INV ? p.wide : p.hc_norm;
     const bool fast = (t0 + BT <= p.M) && (i0 + BN <= p.H) && ((p.H & 1) == 0) &&
                       ((reinterpret_cast<uintptr_t>(src) & 7) == 0);
@@ -869,13 +918,16 @@ bool gemm_q8_0_tma_supported() {
                               has(k_gemm_q8_0_tma_hc_mix<false, false, false>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, false, true>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, true, false>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<false, true, true>)
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, true>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, false, true, true>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<false, true, true, true>)
                         : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
                               has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
                               has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>) &&
                               has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, true>) &&
                               has(k_gemm_q8_0_tma_hc_mix<true, false, false>) &&
-                              has(k_gemm_q8_0_tma_hc_mix<true, false, true>);
+                              has(k_gemm_q8_0_tma_hc_mix<true, false, true>) &&
+                              has(k_gemm_q8_0_tma_hc_mix<true, false, true, true>);
         },
         [](int i) {
           auto set = [](auto k, size_t sm) {
@@ -888,13 +940,16 @@ bool gemm_q8_0_tma_supported() {
                               set(k_gemm_q8_0_tma_hc_mix<false, false, false>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, false, true>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, true, false>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>)
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, false, true, true>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<false, true, true, true>, kSmemBytes<64, 64, 2>)
                         : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
                               set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, true>, kUSmemBytes<128, 64, 3>) &&
                               set(k_gemm_q8_0_tma_hc_mix<true, false, false>, kSmemBytes<64, 64, 2>) &&
-                              set(k_gemm_q8_0_tma_hc_mix<true, false, true>, kSmemBytes<64, 64, 2>);
+                              set(k_gemm_q8_0_tma_hc_mix<true, false, true>, kSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_hc_mix<true, false, true, true>, kSmemBytes<64, 64, 2>);
         },
         [] { cudaGetLastError(); });
   }();
@@ -994,4 +1049,26 @@ bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* 
   return true;
 }
 
+
+bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
+                                 const bf16* wide16, const float* norm_w, float norm_offset, const float* inv_rms,
+                                 float* x, int M, int streams, int H, int K, int runs, cudaStream_t st) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  const int64_t N = int64_t(streams) * H;
+  if (M < 1 || streams < 1 || H < 1 || K < kWindowK || K % kWindowK || runs < 1 || runs > K / kWindowK || !x ||
+      !wide16 || !norm_w || !inv_rms || N + 64 > INT32_MAX || (M + 63) / 64 > 65535 || !al16(A) || !al16(W) ||
+      !al16(a_scale) || (reinterpret_cast<uintptr_t>(w_scale) & 7) || !gemm_q8_0_tma_supported())
+    return false;
+  HcMixParams p{};
+  if (!map_codes(&p.a, A, K, M) || !map_codes(&p.w, W, K, int(N))) return false;
+  p.a_scale = a_scale, p.w_scale = w_scale, p.wide16 = wide16, p.norm_w = norm_w, p.inv_rms = inv_rms;
+  p.x = x, p.norm_offset = norm_offset;
+  p.M = M, p.streams = streams, p.H = H, p.K = K, p.runs = runs;
+  const dim3 grid((H + 63) / 64, (M + 63) / 64);
+  constexpr size_t smem = kSmemBytes<64, 64, 2>;
+  if (K == 2 * kBK) k_gemm_q8_0_tma_hc_mix<false, true, true, true><<<grid, 512, smem, st>>>(p);  // one window
+  else if (runs > 1) k_gemm_q8_0_tma_hc_mix<true, false, true, true><<<grid, 256, smem, st>>>(p);
+  else k_gemm_q8_0_tma_hc_mix<false, false, true, true><<<grid, 512, smem, st>>>(p);
+  return true;
+}
 }  // namespace flyx::cuda

@@ -3,6 +3,7 @@
 #include <algorithm>
 
 #include "backends/cuda/kernels/common/device.cuh"
+#include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -77,7 +78,15 @@ __global__ void gates(const float* k, const float* q, const float* v, int h, int
   for (int i = threadIdx.x; i < h; i += blockDim.x) y[off + i] = scale * v[size_t(r) * h + i];
 }
 
-__global__ void convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, float* wide,
+__device__ __forceinline__ float wide_value(const float* p) { return *p; }
+__device__ __forceinline__ float wide_value(const bf16* p) { return __bfloat162float(*p); }
+__device__ __forceinline__ void wide_store(float* p, float v) { *p = v; }
+__device__ __forceinline__ void wide_store(bf16* p, float v) { *p = __float2bfloat16_rn(v); }
+
+// WideT: float32 streams, or a fused prefill pass's bf16 ones (ple_convolve_bf16): wide + (y + silu(sum)) in float32,
+// stored once (bf16: rounded to nearest).
+template <class WideT>
+__global__ void convolve(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, WideT* wide,
                          const int* tokens, const DevParams* p, const TreeRows* tree, bool round) {
   const int d = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y, W = b.hidden * b.streams, S = W + 1;
   if (d > W) return;
@@ -93,7 +102,8 @@ __global__ void convolve(flyx_ple_block b, PleWindow w, const float* weights, co
       const float v = at < 0 ? old[size_t(hist + at) * S + d] : u[size_t(tree_row(tree, r, at)) * S + d];
       sum += weights[size_t(d) * b.taps + tap] * v;
     }
-    wide[size_t(r) * W + d] += y[size_t(r) * W + d] + silu(sum);
+    WideT* dst = wide + size_t(r) * W + d;
+    wide_store(dst, wide_value(dst) + (y[size_t(r) * W + d] + silu(sum)));
   }
   if (round && !p->stopped) w.replay[size_t(replay_slot_of(p, kSlotCur)) * w.r_stride + size_t(r) * S + d] = val;
 }
@@ -136,7 +146,15 @@ void ple_convolve(flyx_ple_block b, PleWindow w, const float* weights, const flo
                   const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next, int snap,
                   int snap_rows, cudaStream_t st) {
   const int stride = b.hidden * b.streams + 1, blocks = (stride + 255) / 256, hist = (b.taps - 1) * b.dilation;
-  convolve<<<dim3(blocks, rows), 256, 0, st>>>(b, w, weights, y, u, wide, tokens, p, tree, round);
+  convolve<float><<<dim3(blocks, rows), 256, 0, st>>>(b, w, weights, y, u, wide, tokens, p, tree, round);
+  if (snap >= 0) save_window<<<blocks, 256, 0, st>>>(w, u, stride, hist, snap_rows, snap, p, false);
+  if (next >= 0) save_window<<<blocks, 256, 0, st>>>(w, u, stride, hist, rows, next, p, round);
+}
+void ple_convolve_bf16(flyx_ple_block b, PleWindow w, const float* weights, const float* y, float* u, bf16* wide16,
+                       const int* tokens, int rows, const DevParams* p, const TreeRows* tree, bool round, int next,
+                       int snap, int snap_rows, cudaStream_t st) {
+  const int stride = b.hidden * b.streams + 1, blocks = (stride + 255) / 256, hist = (b.taps - 1) * b.dilation;
+  convolve<bf16><<<dim3(blocks, rows), 256, 0, st>>>(b, w, weights, y, u, wide16, tokens, p, tree, round);
   if (snap >= 0) save_window<<<blocks, 256, 0, st>>>(w, u, stride, hist, snap_rows, snap, p, false);
   if (next >= 0) save_window<<<blocks, 256, 0, st>>>(w, u, stride, hist, rows, next, p, round);
 }

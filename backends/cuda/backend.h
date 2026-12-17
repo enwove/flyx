@@ -174,6 +174,8 @@ inline void destroy_side(SideStream& s) {
 //                         layers before it; stage_blocks=N: the blocks that copy beside them;
 //                         stage_window=N: with strata or auto, a staging's positions (16384)
 //   stage_dma=0           use staging kernels for host Strata prefixes and historical prefill KV windows
+//   hc_wide16=0           a fused prefill pass of more than 16 rows keeps its hyper-connection streams (hc_wide) in
+//                         float32, not bf16 (regions/layers.cpp hc_wide16_pass): an off switch for measurement
 //   strata_copy_slots=2|3 host Strata copies staged at once with stage_ahead=1 (default 2, no more than there are): the
 //                         copy ring's buffers, twice as many (and more where the pool holds them anyway) when they
 //                         hold chunks of a copy
@@ -243,6 +245,9 @@ struct BackendOptions {
   int draft_experts = -1;  // draft_experts: -1 auto, 0 exact (as stored), else the GGML block type (draft_experts.h)
   bool dv_conditional = true;  // option dv_conditional=0 clears it: DV's canvas pass inline in a round's graph
   bool stage_dma = true;
+  // A fused prefill pass of more than FLYX_MAX_ROWS rows keeps its hyper-connection streams in bf16 (hc_wide16_pass):
+  // option hc_wide16=0 clears it (float32 streams, the bits of every other pass).
+  bool hc_wide16 = true;
   // How a thread waits for the device (runner.cpp; on WSL2 every CUDA wait spins a core, so the default polls).  On
   // Windows a sleep ends on a high-resolution timer, about 0.5 ms after it is asked to, so a round's result that the
   // last waits say comes within 1.5 ms (kSpinBelowUs) is spun for (auto).
@@ -2197,6 +2202,27 @@ struct ResState {
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
   bool x_staged_moe_mins = false;
   const AttnBlock* normed = nullptr;  // the attention whose norm's 8-bit rows the node before it wrote (moe_layer)
+  // A fused prefill pass of more than FLYX_MAX_ROWS rows whose program reads its streams only through the fused HC and
+  // PLE blocks and HC-mean taps (hc_wide16_pass, decided at its FLYX_HC_EXPAND): RowBufs::hc_wide holds them in bf16,
+  // [rows][streams][hidden] from its first byte (half its floats), until the pass ends.
+  bool hc_wide16 = false;
+  // Set by forward_nodes ahead of each node: the node after it runs in the same step (step_spans.h), so what this
+  // node leaves in the step's workspace (L.scratch, the MoE overlay) is still there when it runs.
+  bool next_in_step = false;
+  // A prefill MoE's routed pairs (binary16, in the step's MoE overlay) and its shared expert, left by moe_layer for the
+  // FLYX_HC_SCATTER right after it in the same step (hc_moe_scatter: the sum folded into the streams, no residual round
+  // trip).  Any other node first materializes the sum into x (flush_pending_hc_scatter: moe_sum_slots_shared).
+  struct PendingMoeSum {
+    bool active = false;
+    const float* slots = nullptr;   // down_buf (moe_sum_slots_shared's check)
+    const __half* down16 = nullptr; // [rows][top_k][hidden]
+    const float* ew = nullptr;      // [rows][top_k]
+    const float* input = nullptr;   // [rows][hidden]: the MoE's input (x itself: x == input)
+    const float* router = nullptr;  // [hidden]: the shared expert's gate
+    const float* expert = nullptr;  // [rows][hidden]: the shared expert's output
+    float* x = nullptr;             // [rows][hidden]: where the sum belongs
+    int rows = 0, top_k = 0, hidden = 0;
+  } pending_moe{};
 };
 
 struct Pass {

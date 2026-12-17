@@ -2,6 +2,7 @@
 // Plans: which block a node runs, which blocks the kernels take, and the
 // implementation of each node (the generic one or a fused override that fits);
 // lower() resolves a program into a plan, forward() executes its nodes on a sequence (a prefill pass or a round).
+#include "backends/cuda/kernels/hc_prefill_fast.cuh"
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -485,6 +486,28 @@ const RegionImpl kOverrides[] = {
 };
 
 bool generic_impl(const RegionImpl* r) { return r == &kGeneric; }
+
+bool plan_takes_hc_wide16(const flyx_bmodel* m, const flyx_plan* p) {
+  if (!m || !p) return false;
+  for (const Block& b : m->blocks)
+    if (std::holds_alternative<MtpBlock>(b) || std::holds_alternative<KvSharedMtpBlock>(b)) return false;
+  auto row_kernel_shape = [](int streams, int hidden) {
+    return streams >= 1 && streams <= kHcRowMaxStreams && hidden > 0 && hidden % 32 == 0 && hidden <= kHcRowMaxHidden;
+  };
+  bool any_hc = false;
+  for (size_t i = 0; i < p->nodes.size(); ++i) {
+    const flyx_node& nd = p->nodes[i];
+    const Block* blk = p->block[i];
+    if (nd.kind != FLYX_NODE_RUN || !blk) continue;
+    if (const auto* hc = std::get_if<HcBlock>(blk)) {
+      if (p->impl[i] == &kGeneric || !row_kernel_shape(hc->streams, hc->hidden)) return false;
+      any_hc = true;
+    } else if (const auto* ple = std::get_if<PleBlock>(blk)) {
+      if (p->impl[i] == &kGeneric || !row_kernel_shape(ple->dims.streams, ple->dims.hidden)) return false;
+    }
+  }
+  return any_hc;
+}
 
 const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block* b, int max_rows) {
   const bool generic_only = !m->opt.fusion;
@@ -1004,6 +1027,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   auto close_step = [&] {
     paged_pass.issue_next_pull();
     flush_pending_post_conv(cur, false);
+    flush_pending_moe_sum(cur);  // its pairs live in this step's workspace (none pending: the SCATTER took it)
     if (row_scope.rows_active()) flush_pending_hc_scatter(cur);
     paged_pass.end_step();
     row_scope.on_step_end(0);
@@ -1011,9 +1035,11 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   };
   // Ahead of node i: the deferred work no node of its kind takes, flushed (a split round's head ends so before the
   // tail's first node).
+  // (a MoE's sum left for the HC SCATTER right after it, ResState::pending_moe, waits for that node: hc_layer)
   auto before_node = [&](size_t i) {
     if (!node_takes_post_conv(ps.p, i)) flush_pending_post_conv(cur, true);
-    if (!node_takes_hc_scatter(ps.p, i)) flush_pending_hc_scatter(cur);
+    if (!node_takes_hc_scatter(ps.p, i) && !(res_state.pending_moe.active && node_is_hc_scatter(ps.p, i)))
+      flush_pending_hc_scatter(cur);
     if (!node_takes_staged_x(ps.p, i)) {
       res_state.x_staged = false;
       res_state.x_staged_moe_q8 = false;
@@ -1077,6 +1103,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
         !paged::is_paged_block_dense_resident(s->m, ps.p->nodes[i + 1].block);
     cur.next_block = next_is_run ? ps.p->block[i + 1] : nullptr;
     cur.next_fused = next_is_run && ps.p->impl[i + 1] != &kGeneric;
+    // The next node in this node's step with no step boundary (and no paged rows' rebinding) between: what this node
+    // leaves in the step's workspace is still bound when it runs (moe_layer's sum left for the HC SCATTER).
+    res_state.next_in_step = next_is_run && sp && i + 1 < begin + sp->end && !row_scope.rows_active();
     cur.next_moe = (next_is_run && !next_streamed && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
                        ? &std::get<MoeBlock>(*ps.p->block[i + 1])
                        : nullptr;
@@ -1523,7 +1552,12 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       const int tap_slot = paged_tap.paged ? 0 : n.arg0;
       if (n.arg1 == FLYX_TAP_HC_MEAN) {
         const int streams = s->m->need.hc_streams;
-        tap_copy(rv.b.hc_wide + row0 * size_t(std::max(streams, 1)), H, tap_dst, tap_ld, tap_slot, count, st, streams);
+        if (ps.res && ps.res->hc_wide16)  // the pass's streams in bf16 (hc_wide16_pass)
+          tap_hc_mean_bf16(reinterpret_cast<const bf16*>(rv.b.hc_wide) + row0 * size_t(std::max(streams, 1)), H,
+                           streams, tap_dst, tap_ld, tap_slot, count, st);
+        else
+          tap_copy(rv.b.hc_wide + row0 * size_t(std::max(streams, 1)), H, tap_dst, tap_ld, tap_slot, count, st,
+                   streams);
       } else if (n.arg1 == FLYX_TAP_NORMED) {
         const auto& hb = block<HeadBlock>(s->m, head_idx);
         if (hb.norm.w) {

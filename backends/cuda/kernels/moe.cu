@@ -2138,7 +2138,7 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
                        int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                        const Launch& L, const bf16* act_bf16, int grouped, int first, bool defer_reduce,
                        MoeStaged* staged = nullptr, const float* bias = nullptr, ExpertGroupTable gt = {},
-                       SharedExpertSum shared = {}) {
+                       SharedExpertSum shared = {}, bool* kept_pairs = nullptr) {
   cudaStream_t st = L.st;
   const bool has_down = sc && sc->down_buf && sc->tasks && sc->n_tasks && sc->pairs &&
                         W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
@@ -2167,6 +2167,10 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
   // pairs at their own place.
   auto pairs_out = [&](int r0) { return defer_reduce ? sc->down_buf + size_t(r0) * top_k * H : sc->down_buf; };
   auto pairs16_out = [&](int r0) { return defer_reduce ? sc->down16 + size_t(r0) * top_k * H : sc->down16; };
+  // kept_pairs (moe_bank_down_grouped_nvfp4_keep): one chunk holds every row, so its binary16 pairs stay in down16 for
+  // the caller's consumer, and the shared sum is left to it.
+  const bool keep = kept_pairs && shared && a4 && capacity >= rows;
+  if (kept_pairs) *kept_pairs = keep;
   if (a4) {  // a prompt pass's groups on NVFP4 inputs, as moe_gate_up's
     for (int r0 = 0; r0 < rows; r0 += capacity) {
       const int rc = std::min(capacity, rows - r0), M = rc * top_k;
@@ -2185,7 +2189,9 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
         moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, MoeAct{}, false,
                  out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16, a4_rows);
       if (!defer_reduce) {
-        if (shared) {
+        if (keep) {
+          // the pairs stay in down16: the caller sums them (moe_sum_slots_shared, or hc_moe_scatter)
+        } else if (shared) {
           const auto dst = shared.offset(size_t(r0) * H);
           moe_sum_slots_shared(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, dst.x, dst.input, dst.router,
                                dst.expert, L, sc->down16);
@@ -4023,6 +4029,25 @@ void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& 
                           grouped, -1, false, nullptr, nullptr, gt, shared);
   else
     throw std::runtime_error("moe_bank_down_grouped_nvfp4: K must be multiple of 64");
+}
+
+bool moe_bank_down_grouped_nvfp4_keep(const float* act, int ld_act, const ExpertMat& W_meta,
+                                      const ExpertGroupTable& gt, const int* eidx, const float* ew, int rows, int top_k,
+                                      int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
+                                      const Launch& L, int grouped, SharedExpertSum shared) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_down_grouped_nvfp4_keep: missing ExpertGroupTable");
+  if (!shared) throw std::logic_error("moe_bank_down_grouped_nvfp4_keep: no shared expert sum to leave");
+  bool kept = false;
+  if (K % 128 == 0)
+    launch_nvfp4_down<128>(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr,
+                           grouped, -1, false, nullptr, nullptr, gt, shared, &kept);
+  else if (K % 64 == 0)
+    launch_nvfp4_down<64>(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr,
+                          grouped, -1, false, nullptr, nullptr, gt, shared, &kept);
+  else
+    throw std::runtime_error("moe_bank_down_grouped_nvfp4_keep: K must be multiple of 64");
+  return kept;
 }
 
 bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
