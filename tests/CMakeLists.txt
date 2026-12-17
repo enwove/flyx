@@ -527,6 +527,10 @@ flyx_add_py_test(kv_method_flags ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/kv_me
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(cli_solve_plan ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/solve_plan_test.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
+flyx_add_py_test(cli_dry_run ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/dry_run_test.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx ${CMAKE_SOURCE_DIR}/tools/plan_viz.py
+                      ${qwen4exp_assets}/qwen4exp_parent.gguf
+                 FIXTURES assets qwen4exp_models)
 flyx_add_py_test(cli_usage ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/usage.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(cli_monitor_frame ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/monitor_frame.py
@@ -789,6 +793,7 @@ flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.
 flyx_add_py_test(check_ptx ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ptx_test.py LABELS tools smoke)
+flyx_add_py_test(plan_viz ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_viz_test.py LABELS tools smoke)
 # The release ZIP, made by the first PowerShell found (Windows PowerShell, which packaging/package_windows.ps1 runs in),
 # expands with the Expand-Archive of each one installed.
 set(FLYX_POWERSHELLS)

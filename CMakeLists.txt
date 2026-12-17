@@ -322,7 +322,7 @@ set(FLYX_VERSION_DEFS FLYX_VERSION="${PROJECT_VERSION}"
 target_compile_definitions(flyx_app_support PRIVATE ${FLYX_VERSION_DEFS})
 # Both executables share the commands, server and dashboard. Only the entry point registers built-in backends.
 add_library(flyx_cli_objects OBJECT
-    apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp apps/flyx-cli/shape_flags.cpp
+    apps/flyx-cli/main.cpp apps/flyx-cli/dry_run.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp apps/flyx-cli/shape_flags.cpp
     apps/flyx-server/main.cpp apps/flyx-server/openai_chat.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
     apps/flyx-server/telemetry.cpp apps/flyx-server/manage.cpp
