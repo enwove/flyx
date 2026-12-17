@@ -1920,15 +1920,16 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
   constexpr int CW = 64;          // a warp's columns
   constexpr int W = HD / CW;      // warps
   constexpr int KSW = CW / 16;    // a warp's 16-column MMA steps
-  constexpr int kSlotRing = 4;    // 4-slot ring: s_slot, s_ks and s_vs stay live through probs.rescale without races
+  // Cells expire at the score barrier. FP8 scales are still needed afterwards, through probs.rescale.
+  constexpr int kSlotRing = FP8 ? 4 : 3;
+  auto ring_index = [](int tile) { return FP8 ? (tile & (kSlotRing - 1)) : tile % kSlotRing; };
   static_assert(KSW % 2 == 0, "direct FP8 ldmatrix loads two 16-column MMA steps at a time");
-  static_assert((W & (W - 1)) == 0 && (kSlotRing & (kSlotRing - 1)) == 0, "power-of-two warp count and ring");
   // Bank-conflict-free 16-byte chunk XOR swizzles (0 row padding): kv16 [KT][CW] and raw FP8 [KT][CW].
   [[maybe_unused]] auto sw = [](int row, int col) { return col ^ ((row & 7) << 3); };
   [[maybe_unused]] auto sw_raw = [](int row, int col) { return col ^ (((row >> 1) & 3) << 4); };
 
   // Shared memory, per warp: FP16 swizzled K and V tiles [KT][CW]; FP8 raw K and V bytes [2][KT][CW] only (no kv16
-  // staging tile).  Per block: one partial-score buffer (reused for prologue query maxima), the 4-slot cell ring, and
+  // staging tile).  Per block: one partial-score buffer (reused for prologue query maxima), the cell ring, and
   // (FP8) the 4-slot K and V scale rings filled once per tile by the resolver warp.
   constexpr size_t kTile = size_t(KT) * CW * sizeof(kv16);
   constexpr size_t kRaw = size_t(KT) * CW;
@@ -2047,7 +2048,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 
   // This warp's columns of tile `tile`'s K (buffer 0) or V (buffer 1); cells from the ring.
   auto issue_load = [&](int tile, bool is_v) {
-    const int* slots = s_slot[tile & (kSlotRing - 1)];
+    const int* slots = s_slot[ring_index(tile)];
     const int buf = is_v ? 1 : 0;
     if constexpr (FP8) {
       constexpr int kChunks = CW / 16;  // 16-byte chunks a key
@@ -2082,11 +2083,11 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 
   if (n_tiles > 0) issue_load(0, false);
   for (int tile = 0; tile < n_tiles; ++tile) {
-    const int ring = tile & (kSlotRing - 1);
+    const int ring = ring_index(tile);
     const int ahead_tile = tile + 2;
     // Cells and FP8 scales of tile + 2, resolved by one warp (in turn) and published by this tile's barrier.  Its
-    // 4-slot ring entry last held tile - 2's, whose reads finished before tile - 1's barrier.
-    const bool resolver = warp == (tile & (W - 1)) && lane < KT && ahead_tile < n_tiles;
+    // previous use finished before the preceding barrier (tile - 2 for FP8 scales, tile - 1 for FP16 cells).
+    const bool resolver = warp == tile % W && lane < KT && ahead_tile < n_tiles;
     int ahead = 0;
     [[maybe_unused]] float ks_ahead = 0.f, vs_ahead = 0.f;
     if (resolver) {
@@ -2144,7 +2145,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 
     s_sp[warp][lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
     if (resolver) {
-      const int ahead_ring = ahead_tile & (kSlotRing - 1);
+      const int ahead_ring = ring_index(ahead_tile);
       s_slot[ahead_ring][lane] = ahead;
       if constexpr (FP8) {
         s_ks[ahead_ring][lane] = ks_ahead;
@@ -2167,16 +2168,19 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     }
     QsaProbabilities<FP8> probs;
     probs.update(sp, g_lane, tile * KT, count, cok, cs, ksc, m, l);
+    // FP8 can hide the scale reduction behind V's copy. Keep the FP16 schedule and fragment lifetimes.
+    auto wait_v = [&]() {
+      if (tile + 1 < n_tiles) cp_async_wait<1>();
+      else cp_async_wait<0>();
+      __syncwarp();
+    };
+    if constexpr (!FP8) wait_v();
     probs.rescale(g_lane, FP8 ? s_vs[ring] : nullptr, ve, o);
     uint32_t bp[2];
     probs.pack(bp);
 
-    // V of this tile (the next tile's K may still be in flight).
-    if (tile + 1 < n_tiles) cp_async_wait<1>();
-    else cp_async_wait<0>();
-    __syncwarp();
-
     if constexpr (FP8) {
+      wait_v();
 #pragma unroll
       for (int pair = 0; pair < KSW / 2; ++pair) {
         uint32_t r_v[4], a[4];
