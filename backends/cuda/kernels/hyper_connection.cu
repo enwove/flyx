@@ -1028,7 +1028,7 @@ void hc_down_silu_q8(const BlockMat& down_q8, const BlockMat* inject_q8, const b
                      L.scratch->q8, L.scratch->q8_scale, hc_norm, down_q8.data, down_q8.scales, inj_data, inj_scales,
                      inject_out ? inject_bf16 : nullptr, act, inject_out, rows, streams, W, rank, act_ctas);
   };
-  if (rows == 1) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 1>{});
+  if (rows == 1) run(std::integral_constant<int, 1>{}, std::integral_constant<int, 2>{});
   else if (rows == 2) run(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{});
   else if (rows <= 4) run(std::integral_constant<int, 4>{}, std::integral_constant<int, 2>{});
   else run(std::integral_constant<int, 8>{}, std::integral_constant<int, 2>{});
@@ -1086,11 +1086,13 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
   };
   if (streams <= 4) {
     if (rows == 1) {
-      run(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 32>{});
+      // 16 warps (512 threads) leaves SM room for PDL co-scheduling behind hc_down_silu_q8.
+      run(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 16>{});
     } else if (rows == 2 && 2u * row_smem_sc <= kMaxStaticSmem) {
       run(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 32>{});
-    } else if (rows <= 4 && 4u * row_smem_sc <= kMaxStaticSmem) {
-      run(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 32>{});
+    } else if (rows <= 4 && 2u * row_smem_sc <= kMaxStaticSmem) {
+      // 16 warps (2 cols/warp) x 2 rows/CTA doubles CTAs (128 at R=3..4, H=2048) with 2 CTAs/SM and PDL overlap.
+      run(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 16>{});
     } else if (4u * row_smem_sc <= kMaxStaticSmem) {
       // 16 warps (2 cols/warp) x 4 rows/CTA doubles CTA count (128 CTAs at R=8, H=2048) with 2 CTAs/SM and no spills.
       run(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 16>{});
