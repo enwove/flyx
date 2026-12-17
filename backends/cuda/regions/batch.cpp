@@ -164,7 +164,7 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
   int max_w = 0;
   for (size_t idx : members) {
     const Pass& ps = bp.seq[idx];
-    build_rows(ps.s->P, nullptr, 0, ps.s->mtok, 1, st);  // mtok[0] = anchor
+    build_rows(ps.s->P, nullptr, 0, ps.s->drafter.step.mtok, 1, st);  // mtok[0] = anchor
     max_w = std::max(max_w, ps.p->nodes[0].arg0);
   }
 
@@ -177,9 +177,10 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
     const int A = static_cast<int>(active.size());
     for (int j = 0; j < A; ++j) {
       flyx_seq* s = bp.seq[active[size_t(j)]].s;
+      auto& sd = s->drafter.step;
       float* hj = v.b.h + size_t(j) * H;
-      if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, hj, 1, st);
-      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, hj,
+      if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, hj, 1, st);
+      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, hj,
                  b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1,
                  v.b.mcat + size_t(j) * 2 * H, st);
     }
@@ -203,26 +204,28 @@ void mtp_draft_rows(const BatchPass& bp, const MtpBlock& b, const std::vector<si
       for (int j = 0; j < A; ++j) {
         const Pass& ps = bp.seq[active[size_t(j)]];
         flyx_seq* s = ps.s;
+        auto& sd = s->drafter.step;
         if (i + 1 < ps.p->nodes[0].arg0)
-          CK(cudaMemcpyAsync(s->mg, v.b.h + size_t(j) * H, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+          CK(cudaMemcpyAsync(sd.mg, v.b.h + size_t(j) * H, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
         // each sequence's own sampling and position
         mtp_choose(s->P, s->G, s->reply.count, v.b.mcand + size_t(j) * K, v.b.mval + size_t(j) * K, K, head.vocab, i,
-                   s->mtok, st);
-        mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+                   sd.mtok, st);
+        mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
       }
     } else {
       const Pass& ps = bp.seq[active[0]];
       flyx_seq* s = ps.s;
+      auto& sd = s->drafter.step;
       if (i + 1 < ps.p->nodes[0].arg0)
-        CK(cudaMemcpyAsync(s->mg, v.b.h, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
-      draft_head_pick(head, v.b.h, 1, K, s->mcand, s->mval, s, L);
-      mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
-      mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+        CK(cudaMemcpyAsync(sd.mg, v.b.h, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+      draft_head_pick(head, v.b.h, 1, K, sd.mcand, sd.mval, s, L);
+      mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
+      mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
     }
   }
   for (size_t idx : members) {
     const Pass& ps = bp.seq[idx];
-    copy_ints(ps.s->mtok + 1, ps.s->drafts, ps.p->nodes[0].arg0, st);
+    copy_ints(ps.s->drafter.step.mtok + 1, ps.s->drafts, ps.p->nodes[0].arg0, st);
   }
 }
 
@@ -351,9 +354,10 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
       flyx_seq* s = ps.s;
       const int width = ps.p->nodes[0].arg0;
       const int nr = std::min(width, B - 1);
-      rmsnorm(df.dx + (g * B + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
-      draft_head_pick(head, s->dh, nr, b.sel_topk, s->cand, s->unary, s, L);
-      gemm(s->dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
+      float* own_dh = s->drafter.block.dflash.dh;
+      rmsnorm(df.dx + (g * B + 1) * H, H, b.norm.w, b.norm.offset, b.norm.eps, own_dh, H, nr, H, st);
+      draft_head_pick(head, own_dh, nr, b.sel_topk, s->cand, s->unary, s, L);
+      gemm(own_dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
       selector_walk(s->P, s->cand, s->unary, b.sel_topk, s->hid, b.sel_rank, b.sel_pred, b.sel_succ, width, s->oracle,
                     s->drafts, st, b.softcap, b.softcap_mode, s->G);
     }

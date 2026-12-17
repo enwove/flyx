@@ -579,21 +579,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     }
     // Re-assign disjoint per-row tap offsets across materialized tap-consuming drafters (bind_single_block creates
     // fresh DFlashBlock/DSparkBlock structs with feats_offset=0).
-    {
-      int64_t tap_off = 0;
-      for (Block& blk : m->blocks) {
-        if (auto* df = std::get_if<DFlashBlock>(&blk)) {
-          df->feats_offset = int(tap_off);
-          tap_off += int64_t(df->n_taps) * df->target_hidden;
-        } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
-          ds->feats_offset = int(tap_off);
-          tap_off += int64_t(ds->n_taps) * m->hidden;
-        } else if (auto* e = std::get_if<Eagle4Block>(&blk)) {
-          e->feats_offset = int(tap_off);
-          tap_off += int64_t(e->n_taps) * e->target_hidden;
-        }
-      }
-    }
+    assign_feature_taps(m->blocks, m->hidden);
     if (st.embed_obj_idx >= 0) {
       st.embed_tied_heads = tied_heads;
       st.embed_drafters = embed_drafter_readers(m, st.embed_block);
@@ -860,8 +846,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
               dense_bytes_total += b_bytes + s_bytes;
             }
           }
-          if (sh_plan.dspark_markov && dspark_gpu_ok && m->dspark_block >= 0) {
-            auto& ds = std::get<DSparkBlock>(m->blocks[size_t(m->dspark_block)]);
+          if (sh_plan.dspark_markov && dspark_gpu_ok && m->drafters.has(DrafterKind::kDSpark)) {
+            auto& ds = std::get<DSparkBlock>(m->blocks[size_t(m->drafters.block_of(DrafterKind::kDSpark))]);
             const auto& h = std::get<HeadBlock>(m->blocks[size_t(ds.head)]);
             const BlockMat* packed =
                 ds.markov_w2.packed() && ds.markov_w2.blk.size() == 1 ? &ds.markov_w2.blk[0] : nullptr;

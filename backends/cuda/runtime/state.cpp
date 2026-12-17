@@ -460,10 +460,7 @@ int max_drafts(const Block& drafter) {
     return d->dspine ? d->block - 1 : std::max(d->block, FLYX_MAX_ROWS) - 1;
   if (const auto* ds = std::get_if<DSparkBlock>(&drafter)) return ds->block - 1;
   if (const auto* v = std::get_if<DvBlock>(&drafter)) return v->tree_width;
-  return std::holds_alternative<MtpBlock>(drafter) || std::holds_alternative<Eagle4Block>(drafter) ||
-                 std::holds_alternative<KvSharedMtpBlock>(drafter)
-             ? FLYX_MAX_ROWS - 1
-             : 0;
+  return drafter_paradigm(drafter) == DrafterParadigm::kStep ? FLYX_MAX_ROWS - 1 : 0;  // a step a draft
 }
 
 namespace {
@@ -1157,8 +1154,8 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     float* ckv = n.ckv ? f(size_t(R) * size_t(n.ckv)) : nullptr;
     float* hp = f(size_t(R) * size_t(H));
     float* tap_stage = nullptr;
-    if (m->dflash_block >= 0) {
-      const auto& df = block<DFlashBlock>(m, m->dflash_block);
+    if (const int at = m->drafters.dflash_block(); at >= 0) {
+      const auto& df = block<DFlashBlock>(m, at);
       if (df.n_taps > 0 && df.target_hidden > 0) {
         tap_stage = f(size_t(std::min(R, 256)) * size_t(df.n_taps) * size_t(df.target_hidden));
       }
@@ -1549,7 +1546,7 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
                                                false, 0, nullptr, nullptr));
     // MTP and EAGLE-4 drafters run their context in StepKind::drafter_context on the generic carve (classify_node_workspace).
     if ((any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) &&
-        (paged::paged_mtp_part_block(m) >= 0 || m->eagle4_block >= 0))
+        (paged::paged_mtp_part_block(m) >= 0 || m->drafters.has(DrafterKind::kEagle4)))
       floor_bytes = std::max(floor_bytes, generic());
   }
   *out_bytes = floor_bytes;
@@ -2873,8 +2870,8 @@ struct MtpPart {
 MtpPart mtp_part(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
   const auto& ko = m->opt.kernels;
   MtpPart p;
-  if (m->mtp_block < 0 || ko.mtp_window <= 0 || (long long)s->cap <= 8ll * ko.mtp_window) return p;
-  const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->mtp_block).attn);
+  if (!m->drafters.has(DrafterKind::kMtp) || ko.mtp_window <= 0 || (long long)s->cap <= 8ll * ko.mtp_window) return p;
+  const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->drafters.block_of(DrafterKind::kMtp)).attn);
   if (int(i) != a.kv) return p;
   p.on = true;
   p.copy = ko.mtp_copy > 0 && strata_supported(a.nh, a.nkv, a.hd, ko.mtp_copy);
@@ -2900,8 +2897,8 @@ int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
     sink = mp.sink;
   } else if (k.window > 0) {
     window = k.window;
-  } else if (m->dspark_block >= 0 && k.draft && k.layers == 1 && long_ctx && ko.mtp_ring) {
-    const auto& ds = block<DSparkBlock>(m, m->dspark_block);
+  } else if (m->drafters.has(DrafterKind::kDSpark) && k.draft && k.layers == 1 && long_ctx && ko.mtp_ring) {
+    const auto& ds = block<DSparkBlock>(m, m->drafters.block_of(DrafterKind::kDSpark));
     for (int j = 0; j < ds.layers(); ++j)
       if (block<DSparkLayer>(m, ds.first_layer + j).kv == int(i)) window = ko.mtp_window;
   }
@@ -3104,7 +3101,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // Two host copies can stage during the draft. With enough consecutive host layers, placing the resident
   // copies further inside the pass reduces waits for the next transfer.
   int edge = 0;
-  if (m->mtp_block >= 0 && m->opt.stage_dma && m->opt.kernels.stage_ahead)
+  if (m->drafters.has(DrafterKind::kMtp) && m->opt.stage_dma && m->opt.kernels.stage_ahead)
     for (const auto& rule : tables::kStrataPlacement) {
       if (rule.sku != m->opt.kernels.tuning || rule.copies != s->copies || rule.host != in_host ||
           rule.bits != s->kv_bits || s->max_ctx < rule.min_capacity) continue;
@@ -3354,7 +3351,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   int copy_i = 0, copy_streamed = 0;
   s->max_pass_rows = m->prefill_launch_rows;
   int max_qsa_enc_k_row = 0, max_qsa_enc_v_row = 0;
-  const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
+  const int dflash_at = m->drafters.dflash_block();
+  const DFlashBlock* dflash = dflash_at >= 0 ? &block<DFlashBlock>(m, dflash_at) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;
   s->kv_home.clear();  // one a cache, pushed with it below
   for (const KvSpec& k : m->states.kv) {
@@ -3398,10 +3396,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         }
         s->ring_snap_cap = std::min(s->ring_snap_cap, std::max(s->rows_cap, ring - dflash->window - dflash->block));
       }
-    } else if (m->dspark_block >= 0 && k.draft && k.layers == 1 && m->opt.kernels.mtp_window > 0 &&
+    } else if (m->drafters.has(DrafterKind::kDSpark) && k.draft && k.layers == 1 && m->opt.kernels.mtp_window > 0 &&
                (long long)s->cap > 8ll * m->opt.kernels.mtp_window) {
       bool is_dspark_kv = false;
-      const auto& ds = block<DSparkBlock>(m, m->dspark_block);
+      const auto& ds = block<DSparkBlock>(m, m->drafters.block_of(DrafterKind::kDSpark));
       for (int j = 0; j < ds.layers(); ++j)
         if (block<DSparkLayer>(m, ds.first_layer + j).kv == int(s->kv.size())) is_dspark_kv = true;
       if (is_dspark_kv) {
@@ -3465,7 +3463,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         throw std::runtime_error("qsa_host_store: power-of-two head dims 32 to 256");
       c.exact_window = c.host_store ? qs.keep * qs.group : 0;
       const int rows = std::max({s->rows_cap, FLYX_ROUND_SLOTS * m->wide_rows, m->wide_rows, FLYX_MAX_ROWS,
-                                 m->eagle4_block >= 0 ? kEagleSlots : 0});
+                                 m->drafters.tree_slots()});
       c.tail = (rows + c.exact_window + 3 * qs.group - 1) / qs.group * qs.group;
       // A pass of more rows than rows_cap would write past the ring's tail: a temporary plan's passes (a prefill
       // loan's) run as one only up to it here.
@@ -3728,7 +3726,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       s->qsa_layers.push_back(int(s->kv.size()));
     }
     if (mtp.copy) {  // every position's copy (strata's layout), read by strata attention
-      const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->mtp_block).attn);
+      const auto& a = block<AttnBlock>(m, block<MtpBlock>(m, m->drafters.block_of(DrafterKind::kMtp)).attn);
       b.bits = m->opt.kernels.mtp_copy;
       b.words = strata_words(k.hd, b.bits);
       b.grid = m->opt.kernels.strata_grid;
@@ -3747,8 +3745,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.vqs = static_cast<__half2*>(
           alloc_demand_dev(qs_row_bytes, s->cap, /*group=*/1, /*pad_slots=*/32, /*zero_on_grow=*/true,
                            "mtp strata V scales"));
-      s->P_window = s->alloc<DevParams>(1);
-      StrataScratch& st = s->mtp_strata;  // the last `window` positions' pairs, and none other (the ring has no others)
+      s->drafter.step.P_window = s->alloc<DevParams>(1);
+      // the last `window` positions' pairs, and none other (the ring has no others)
+      StrataScratch& st = s->drafter.step.mtp_strata;
       st.how.denom = 1 << 20;
       st.how.least = 0;
       st.how.recent = b.window;
@@ -3757,9 +3756,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     } else if (mtp.on) {  // the draft step's gathered positions
       const size_t w = size_mul(size_add(b.sink, b.window), k.nkv);
       const size_t bytes = size_mul(size_mul(w, k.hd), elem);
-      s->mtp_window = KvRef{s->alloc<uint8_t>(bytes), s->alloc<uint8_t>(bytes),
-                            k.fp8 ? s->alloc<float>(w) : nullptr, k.fp8 ? s->alloc<float>(w) : nullptr};
-      s->P_window = s->alloc<DevParams>(1);
+      s->drafter.step.mtp_window = KvRef{s->alloc<uint8_t>(bytes), s->alloc<uint8_t>(bytes),
+                                         k.fp8 ? s->alloc<float>(w) : nullptr, k.fp8 ? s->alloc<float>(w) : nullptr};
+      s->drafter.step.P_window = s->alloc<DevParams>(1);
     }
     // Where it went (ABI 113): the slots' planes, a QSA layer's host store, tiers (a view past the device's part, the
     // dry build's too), else the arena.
@@ -4146,13 +4145,14 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const int plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
   const int sub_rows = m->layer_major.sub_rows;
   const int prefill_rows = std::max(plan_rows > 0 ? plan_rows : 256, FLYX_MAX_ROWS);
-  const DFlashBlock* d = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
-  const DSparkBlock* ds = m->dspark_block >= 0 ? &block<DSparkBlock>(m, m->dspark_block) : nullptr;
+  const int dflash_at = m->drafters.dflash_block(), dspark_at = m->drafters.block_of(DrafterKind::kDSpark);
+  const DFlashBlock* d = dflash_at >= 0 ? &block<DFlashBlock>(m, dflash_at) : nullptr;
+  const DSparkBlock* ds = dspark_at >= 0 ? &block<DSparkBlock>(m, dspark_at) : nullptr;
   const DvBlock* dv = FLYX_ENABLE_DV && m->dv_block >= 0 ? &block<DvBlock>(m, m->dv_block) : nullptr;
   s->m = m;
   s->max_ctx = max_ctx;
   // past the context: a round's rows, and EAGLE-4's tree nodes (P->position - 1 + node, eagle4_draft_tree)
-  s->cap = max_ctx + std::max({2 * FLYX_MAX_ROWS, m->wide_rows, m->eagle4_block >= 0 ? kEagleSlots : 0});
+  s->cap = max_ctx + std::max({2 * FLYX_MAX_ROWS, m->wide_rows, m->drafters.tree_slots()});
   if (dv) {  // DV's canvas K/V: scratch slots past every position a round writes
     s->dv.s0 = s->cap;
     s->cap += dv->slots;
@@ -4256,8 +4256,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
   s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
-  const int logit_cols = std::max(
-      V, (d || ds || m->mtp_block >= 0 || m->eagle4_block >= 0 || m->kv_shared_mtp_block >= 0) ? kDraftPickFloats : 0);
+  const int logit_cols = std::max(V, m->drafters.any() ? kDraftPickFloats : 0);
   const int chunks = (V + 4095) / 4096;
   s->argv = s->alloc<float>(size_t(head_rows) * chunks);
   s->argi = s->alloc<int>(size_t(head_rows) * chunks);
@@ -4341,6 +4340,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   }
   if (!lse_base && part_b > 0) s->own.part = reinterpret_cast<float*>(pool + spill_b);
   if (gather_b > 0) s->own.gathered = gather_in_lse ? lse_base : pool;
+  auto floats = [s](size_t count) { return s->alloc<float>(count); };
+  BlockDrafterScratch& blk = s->drafter.block;
   if (d) {
     const int B = std::max(d->block, FLYX_MAX_ROWS), DH = d->hidden;  // a wide block's rows
     s->ld_feats = n.feats;
@@ -4348,21 +4349,12 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->cand = s->alloc<int>(size_t(B) * d->sel_topk);
     s->unary = s->alloc<float>(size_t(B) * d->sel_topk);
     s->hid = s->alloc<float>(size_t(B) * d->sel_rank);
-    s->dx = s->alloc<float>(size_t(B) * DH);
-    s->dh = s->alloc<float>(size_t(B) * DH);
-    s->dhc = s->alloc<float>(size_t(B) * DH);
-    s->dtmp = s->alloc<float>(size_t(B) * DH);
-    s->ld_dproj = std::max((d->nh + 2 * d->nkv) * d->hd, 2 * d->inter);
-    s->ld_dact = std::max(d->nh * d->hd, d->inter);
-    s->dproj = s->alloc<float>(size_t(B) * s->ld_dproj);
-    s->dact = s->alloc<float>(size_t(B) * s->ld_dact);
-    s->ddelta = s->alloc<float>(size_t(B) * 2 * d->conv_cols());
-    s->dq = s->alloc<float>(size_t(B) * d->nh * d->hd);
+    blk.dflash.alloc(*d, size_t(B), floats);
     s->ld_ckv = n.ckv;
     if (const DSpineBridge& br = d->dspine) {
       const size_t n_rows = size_t(d->block), c = size_t(d->sel_topk), C = size_t(br.code), Rk = size_t(br.rank);
       const size_t cands = (n_rows - 1) * c, senders = 1 + (n_rows - 2) * c;
-      auto& dsp = s->dsp;
+      DSpineRows& dsp = blk.dspine;
       dsp.codes = s->alloc<float>(std::max(n_rows, senders) * C);
       dsp.gates = s->alloc<float>(std::max(n_rows * 3 * Rk, senders * 2 * Rk));
       dsp.msg = s->alloc<float>(n_rows * Rk);
@@ -4380,20 +4372,21 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     s->ld_feats = n.feats;
     s->ld_ckv = n.ckv;
     if (!s->dtok) s->dtok = s->alloc<int>(B);
-    s->ds_x = s->alloc<float>(size_t(B) * DH);
-    s->ds_h = s->alloc<float>(size_t(B) * DH);
-    s->ld_ds_proj = std::max((ds->nh + 2 * ds->nkv) * ds->hd, 2 * ds->inter);
-    s->ld_ds_act = std::max(ds->nh * ds->hd, ds->inter);
-    s->ds_proj = s->alloc<float>(size_t(B) * s->ld_ds_proj);
-    s->ds_act = s->alloc<float>(size_t(B) * s->ld_ds_act);
-    s->ds_q = s->alloc<float>(size_t(B) * ds->nh * ds->hd);
-    s->ds_hn = s->alloc<float>(size_t(B) * DH);
-    s->ds_state = s->alloc<float>(size_t(Rk));
-    s->ds_joint = s->alloc<float>(size_t(2 * Rk + 2 * DH));
-    s->ds_jout = s->alloc<float>(size_t(3 * Rk));
-    s->ds_markov = s->alloc<float>(size_t(Rk));
-    s->ds_bias = s->alloc<float>(size_t(V));
-    s->ds_prev = s->alloc<int>(1);
+    DSparkRows& dk = blk.dspark;
+    dk.x = s->alloc<float>(size_t(B) * DH);
+    dk.h = s->alloc<float>(size_t(B) * DH);
+    dk.ld_proj = std::max((ds->nh + 2 * ds->nkv) * ds->hd, 2 * ds->inter);
+    dk.ld_act = std::max(ds->nh * ds->hd, ds->inter);
+    dk.proj = s->alloc<float>(size_t(B) * dk.ld_proj);
+    dk.act = s->alloc<float>(size_t(B) * dk.ld_act);
+    dk.q = s->alloc<float>(size_t(B) * ds->nh * ds->hd);
+    dk.hn = s->alloc<float>(size_t(B) * DH);
+    dk.state = s->alloc<float>(size_t(Rk));
+    dk.joint = s->alloc<float>(size_t(2 * Rk + 2 * DH));
+    dk.jout = s->alloc<float>(size_t(3 * Rk));
+    dk.markov = s->alloc<float>(size_t(Rk));
+    dk.bias = s->alloc<float>(size_t(V));
+    dk.prev = s->alloc<int>(1);
   }
   // Drafts by position: the test oracle's and the given drafts of a round
   // (gen.drafts), which a model with no drafter takes too. Mapped host memory:
@@ -4404,23 +4397,24 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     CK(cudaHostGetDevicePointer(reinterpret_cast<void**>(&s->oracle), oracle_host, 0));
   else
     s->oracle = oracle_host;
-  if (m->eagle4_block >= 0) {
+  StepDrafterScratch& step = s->drafter.step;
+  if (m->drafters.has(DrafterKind::kEagle4)) {
     s->ld_feats = n.feats;
-    const auto& e = block<Eagle4Block>(m, m->eagle4_block);
-    s->ez = s->alloc<float>(size_t(kEagleBeamMax) * e.cand_rank);
-    s->etree = s->alloc<EagleTree>(1);
-    s->egnode = s->alloc<float>(size_t(kEagleSlots) * H);
-    s->ehbuf = s->alloc<float>(size_t(kEagleBeamMax) * H);
+    const auto& e = block<Eagle4Block>(m, m->drafters.block_of(DrafterKind::kEagle4));
+    step.ez = s->alloc<float>(size_t(kEagleBeamMax) * e.cand_rank);
+    step.etree = s->alloc<EagleTree>(1);
+    step.egnode = s->alloc<float>(size_t(kEagleSlots) * H);
+    step.ehbuf = s->alloc<float>(size_t(kEagleBeamMax) * H);
     const size_t cands = size_t(kEagleBeamMax) * std::max(kEagleBeamMax, ops::kMtpCands);  // eagle4_tree_cands
-    s->ecand = s->alloc<int>(cands);
-    s->eval = s->alloc<float>(cands);
-    s->eprob = s->alloc<float>(size_t(kEagleBeamMax));
+    step.ecand = s->alloc<int>(cands);
+    step.eval = s->alloc<float>(cands);
+    step.eprob = s->alloc<float>(size_t(kEagleBeamMax));
   }
-  if (m->mtp_block >= 0 || m->eagle4_block >= 0 || m->kv_shared_mtp_block >= 0) {
-    s->mg = s->alloc<float>(std::max(H, m->states.ring_width));
-    s->mtok = s->alloc<int>(FLYX_MAX_ROWS + 1);
-    s->mcand = s->alloc<int>(ops::kMtpCands);
-    s->mval = s->alloc<float>(ops::kMtpCands);
+  if (m->drafters.has_paradigm(DrafterParadigm::kStep)) {  // MTP's step loop, which every step drafter runs
+    step.mg = s->alloc<float>(std::max(H, m->states.ring_width));
+    step.mtok = s->alloc<int>(FLYX_MAX_ROWS + 1);
+    step.mcand = s->alloc<int>(ops::kMtpCands);
+    step.mval = s->alloc<float>(ops::kMtpCands);
   }
   // Tree rounds and relaxed acceptance (runner.cpp), last: the buffers above keep the addresses they have without them.
   s->tree = s->alloc<TreeRows>(1);
@@ -4575,19 +4569,9 @@ void alloc_batch(flyx_bmodel* m) {
       break;
     }
   if (d && d->groups()) {  // DSpine's and a block without convolutions draft a sequence at a time
-    const int DH = d->hidden;
     auto af = [&](size_t count) { return static_cast<float*>(alloc(count * sizeof(float))); };
     B->dflash.dtok = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * sizeof(int)));
-    B->dflash.dx = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dh = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dhc = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.dtmp = af(size_t(FLYX_MAX_ROWS) * DH);
-    B->dflash.ld_dproj = std::max((d->nh + 2 * d->nkv) * d->hd, 2 * d->inter);
-    B->dflash.ld_dact = std::max(d->nh * d->hd, d->inter);
-    B->dflash.dproj = af(size_t(FLYX_MAX_ROWS) * B->dflash.ld_dproj);
-    B->dflash.dact = af(size_t(FLYX_MAX_ROWS) * B->dflash.ld_dact);
-    B->dflash.ddelta = af(size_t(FLYX_MAX_ROWS) * 2 * d->conv_cols());
-    B->dflash.dq = af(size_t(FLYX_MAX_ROWS) * d->nh * d->hd);
+    B->dflash.alloc(*d, size_t(FLYX_MAX_ROWS), af);
     B->dflash.cand = static_cast<int*>(alloc(size_t(FLYX_MAX_ROWS) * d->sel_topk * sizeof(int)));
     B->dflash.unary = af(size_t(FLYX_MAX_ROWS) * d->sel_topk);
     B->dflash.hid = af(size_t(FLYX_MAX_ROWS) * d->sel_rank);

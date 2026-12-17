@@ -334,9 +334,7 @@ const Block* block_of(const flyx_bmodel* m, const flyx_node& n, std::string* err
     return nullptr;
   }
   const Block* b = &m->blocks[size_t(n.block)];
-  const bool drafter = std::holds_alternative<MtpBlock>(*b) || std::holds_alternative<DFlashBlock>(*b) ||
-                       std::holds_alternative<DvBlock>(*b) || std::holds_alternative<DSparkBlock>(*b) ||
-                       std::holds_alternative<Eagle4Block>(*b) || std::holds_alternative<KvSharedMtpBlock>(*b);
+  const bool drafter = drafter_of(*b) || std::holds_alternative<DvBlock>(*b);
   bool fits = false;
   switch (n.kind) {
     case FLYX_NODE_RUN:
@@ -521,8 +519,7 @@ namespace {
 bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0 && !f.router_in; }
 
 bool is_paged_drafter_context(const flyx_node& nd, const Block* blk) {
-  if (nd.kind != FLYX_NODE_CONTEXT || !blk) return false;
-  return std::holds_alternative<DSparkBlock>(*blk) || std::holds_alternative<DFlashBlock>(*blk);
+  return nd.kind == FLYX_NODE_CONTEXT && blk && drafter_paradigm(*blk) == DrafterParadigm::kBlock;
 }
 
 void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int R, int enclosing_rows,
@@ -1948,8 +1945,9 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
       // most); MTP drafts one token a step, DSpine and DFlash (one candidate a row) chains.
       const auto* v = std::get_if<DvBlock>(b);
       const auto* f = std::get_if<DFlashBlock>(b);
-      const bool eagle = std::holds_alternative<Eagle4Block>(*b);
-      if (!v && !eagle && !(f && !f->dspine && f->sel_topk > 1))
+      const DrafterTraits* t = drafter_of(*b);
+      const bool eagle = t && t->kind == DrafterKind::kEagle4;
+      if (!v && !(t && t->has_tree && (!f || f->sel_topk > 1)))
         return fail("lower: only DFlash2's block (of more than one candidate a row), EAGLE-4 and DV draft trees");
       // EAGLE-4's trees verify its chain of kEagleTrunk and branches beside it: of 15 drafts (narrower ones are its
       // chain with a branch or none, which its chains price better)

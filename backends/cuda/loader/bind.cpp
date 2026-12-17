@@ -1496,6 +1496,15 @@ void put_block(flyx_bmodel* m, int i, B b) {
   m->blocks[size_t(i)].emplace<B>(std::move(b));
 }
 
+// A tap-reading drafter bound again in place of block i keeps the feature offset assign_feature_taps gave the block
+// bound there before (none: the one it was bound with).
+template <class B>
+B keep_feats_offset(const flyx_bmodel* m, int i, B b) {
+  if (size_t(i) < m->blocks.size())
+    if (const auto* prev = std::get_if<B>(&m->blocks[size_t(i)])) b.feats_offset = prev->feats_offset;
+  return b;
+}
+
 // Whether a head reads this table too (a tied head reads all of it every token).
 bool head_reads(const flyx_model_desc& d, int table) {
   for (int i = 0; i < d.n_blocks; ++i)
@@ -1928,6 +1937,45 @@ Adapters shape_adapters(const flyx_lora* l, int n) {
 }
 
 // Every block of `d` by its shape alone (into m->blocks, sized to the description); false at a kind not sized so.
+// What DFlash2's block and DSpine's shape alike (block_common's header): dimensions, taps, embedding, head, layers, the
+// context cache and fc.
+template <class B>
+void shape_block_header(const flyx_model_desc& d, const BackendOptions& o, const StateMap& sm, const B& x, DraftQuant q,
+                        DFlashBlock& f) {
+  f.hidden = x.hidden;
+  f.nh = x.n_heads;
+  f.nkv = x.n_kv;
+  f.hd = x.head_dim;
+  f.inter = x.inter;
+  f.block = x.block;
+  f.window = x.window;
+  f.n_taps = x.n_taps;
+  f.target_hidden = d.hidden;
+  f.embed = x.embed;
+  f.head = x.head;
+  f.first_layer = x.first_layer;
+  f.n_layers = x.layers;
+  f.kv = state_of(sm.kv, x.kv, "K/V");
+  f.fc = shape_lin_quant(d, o, {x.fc}, q);
+}
+
+// And its context: every layer's k|v in one stack (layer(j): its layer block j, of kind layer_kind); false where its
+// layers are not its layer blocks.
+template <class LayerOf>
+bool shape_block_context(const flyx_model_desc& d, const BackendOptions& o, DraftQuant q, int layer_kind,
+                         DFlashBlock& f, LayerOf layer) {
+  std::vector<int> ctx;
+  for (int j = 0; j < f.n_layers; ++j) {
+    if (f.first_layer < 0 || f.first_layer + j >= d.n_blocks || d.blocks[f.first_layer + j].kind != layer_kind)
+      return false;
+    const auto& l = layer(j);
+    ctx.push_back(l.k);
+    ctx.push_back(l.v);
+  }
+  f.ctx = shape_lin_quant(d, o, ctx, q);
+  return true;
+}
+
 bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, const DraftQuants& dq,
                   DraftQuant hc_dq, const std::vector<char>& is_mtp_blk) {
   const BackendOptions& o = m->opt;
@@ -2146,7 +2194,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         t.hc_ffn = x.hc_ffn;
         t.hc_head = x.hc_head;
         t.fc = shape_lin_quant(d, o, {x.fc}, dq.mtp);
-        m->mtp_block = i;
+        m->drafters.set(DrafterKind::kMtp, i);
         if (m->head_block < 0) m->head_block = t.head;
         put_block(m, i, std::move(t));
         break;
@@ -2173,7 +2221,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           t.n_centroids = x.n_centroids;
           t.top_k = x.top_k;
         }
-        m->kv_shared_mtp_block = i;
+        m->drafters.set(DrafterKind::kKvSharedMtp, i);
         put_block(m, i, std::move(t));
         break;
       }
@@ -2213,7 +2261,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         f.n_layers = x.layers;
         f.markov_w2 = shape_lin(d, o, {x.markov_w2});
         f.joint_proj = shape_lin(d, o, {x.joint_proj});
-        m->dspark_block = i;
+        m->drafters.set(DrafterKind::kDSpark, i);
         if (m->head_block < 0) m->head_block = f.head;
         put_block(m, i, std::move(f));
         break;
@@ -2245,71 +2293,33 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         const bool spine = b.kind == FLYX_BLOCK_DSPINE;
         const DraftQuant q = spine ? dq.dspine : dq.dflash;
         DFlashBlock f;
-        std::vector<int> ctx;
+        bool layers_ok = false;
         if (spine) {
           const flyx_dspine_block& x = b.dspine;
-          f.hidden = x.hidden;
-          f.nh = x.n_heads;
-          f.nkv = x.n_kv;
-          f.hd = x.head_dim;
-          f.inter = x.inter;
-          f.block = x.block;
-          f.window = x.window;
-          f.n_taps = x.n_taps;
-          f.target_hidden = d.hidden;
-          f.embed = x.embed;
-          f.head = x.head;
-          f.first_layer = x.first_layer;
-          f.n_layers = x.layers;
-          f.kv = state_of(sm.kv, x.kv, "K/V");
-          f.fc = shape_lin_quant(d, o, {x.fc}, q);
+          shape_block_header(d, o, sm, x, q, f);
           f.sel_topk = x.topk;
           f.causal = true;
           f.dspine.code = x.code;
           f.dspine.rank = x.rank;
-          for (int j = 0; j < x.layers; ++j) {
-            if (x.first_layer < 0 || x.first_layer + j >= d.n_blocks ||
-                d.blocks[x.first_layer + j].kind != FLYX_BLOCK_DSPINE_LAYER)
-              return false;
-            const auto& l = d.blocks[x.first_layer + j].dspine_layer;
-            ctx.push_back(l.k);
-            ctx.push_back(l.v);
-          }
+          layers_ok = shape_block_context(d, o, q, FLYX_BLOCK_DSPINE_LAYER, f, [&](int j) -> const auto& {
+            return d.blocks[x.first_layer + j].dspine_layer;
+          });
         } else {
           const flyx_dflash2_block& x = b.dflash2;
           f.causal = x.causal != 0;
-          f.hidden = x.hidden;
-          f.nh = x.n_heads;
-          f.nkv = x.n_kv;
-          f.hd = x.head_dim;
-          f.inter = x.inter;
-          f.block = x.block;
-          f.window = x.window;
-          f.n_taps = x.n_taps;
-          f.target_hidden = d.hidden;
-          f.embed = x.embed;
-          f.head = x.head;
-          f.first_layer = x.first_layer;
-          f.n_layers = x.layers;
-          f.kv = state_of(sm.kv, x.kv, "K/V");
-          f.fc = shape_lin_quant(d, o, {x.fc}, q);
+          shape_block_header(d, o, sm, x, q, f);
           f.conv_taps = x.conv_taps;
           f.conv_group = x.conv_group;
           f.sel_rank = x.sel_rank;
           f.sel_topk = x.sel_topk;
           f.draft_from = x.draft_from;
           if (x.sel_hid >= 0) f.sel_hid = shape_lin_quant(d, o, {x.sel_hid}, q);
-          for (int j = 0; j < x.layers; ++j) {
-            if (x.first_layer < 0 || x.first_layer + j >= d.n_blocks ||
-                d.blocks[x.first_layer + j].kind != FLYX_BLOCK_DFLASH2_LAYER)
-              return false;
-            const auto& l = d.blocks[x.first_layer + j].dflash2_layer;
-            ctx.push_back(l.k);
-            ctx.push_back(l.v);
-          }
+          layers_ok = shape_block_context(d, o, q, FLYX_BLOCK_DFLASH2_LAYER, f, [&](int j) -> const auto& {
+            return d.blocks[x.first_layer + j].dflash2_layer;
+          });
         }
-        f.ctx = shape_lin_quant(d, o, ctx, q);
-        m->dflash_block = i;
+        if (!layers_ok) return false;
+        m->drafters.set(spine ? DrafterKind::kDSpine : DrafterKind::kDFlash, i);
         if (m->head_block < 0) m->head_block = f.head;
         put_block(m, i, std::move(f));
         break;
@@ -2338,7 +2348,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         e.mlp.w_gu = shape_lin_quant(d, o, {x.gate, x.up}, dq.eagle4);
         e.mlp.w_down = shape_lin_quant(d, o, {x.down}, dq.eagle4);
         e.fc = shape_lin_quant(d, o, {x.fc}, dq.eagle4);
-        m->eagle4_block = i;
+        m->drafters.set(DrafterKind::kEagle4, i);
         put_block(m, i, std::move(e));
         break;
       }
@@ -2529,40 +2539,20 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
       t.fc = L.lin_quant(b.mtp.fc, dq.mtp);
       return Block{std::move(t)};
     }
-    case FLYX_BLOCK_DFLASH2: {
-      DFlashBlock f = dflash(L, d, b.dflash2, sm, dq.dflash);
-      if (size_t(block_index) < m->blocks.size())
-        if (const auto* prev = std::get_if<DFlashBlock>(&m->blocks[size_t(block_index)]))
-          f.feats_offset = prev->feats_offset;
-      return Block{std::move(f)};
-    }
+    case FLYX_BLOCK_DFLASH2:
+      return Block{keep_feats_offset(m, block_index, dflash(L, d, b.dflash2, sm, dq.dflash))};
     case FLYX_BLOCK_DFLASH2_LAYER:
       return Block{dflash_layer(L, b.dflash2_layer, dq.dflash)};
-    case FLYX_BLOCK_DSPARK: {
-      DSparkBlock f = dspark(L, d, b.dspark, sm);
-      if (size_t(block_index) < m->blocks.size())
-        if (const auto* prev = std::get_if<DSparkBlock>(&m->blocks[size_t(block_index)]))
-          f.feats_offset = prev->feats_offset;
-      return Block{std::move(f)};
-    }
+    case FLYX_BLOCK_DSPARK:
+      return Block{keep_feats_offset(m, block_index, dspark(L, d, b.dspark, sm))};
     case FLYX_BLOCK_DSPARK_LAYER:
       return Block{dspark_layer(L, b.dspark_layer, sm, dq.dspark)};
-    case FLYX_BLOCK_DSPINE: {
-      DFlashBlock f = dspine(L, d, b.dspine, sm, dq.dspine);
-      if (size_t(block_index) < m->blocks.size())
-        if (const auto* prev = std::get_if<DFlashBlock>(&m->blocks[size_t(block_index)]))
-          f.feats_offset = prev->feats_offset;
-      return Block{std::move(f)};
-    }
+    case FLYX_BLOCK_DSPINE:
+      return Block{keep_feats_offset(m, block_index, dspine(L, d, b.dspine, sm, dq.dspine))};
     case FLYX_BLOCK_DSPINE_LAYER:
       return Block{dspine_layer(L, b.dspine_layer, dq.dspine)};
-    case FLYX_BLOCK_EAGLE4: {
-      Eagle4Block e = eagle4(L, d, b.eagle4, sm, dq.eagle4);
-      if (size_t(block_index) < m->blocks.size())
-        if (const auto* prev = std::get_if<Eagle4Block>(&m->blocks[size_t(block_index)]))
-          e.feats_offset = prev->feats_offset;
-      return Block{std::move(e)};
-    }
+    case FLYX_BLOCK_EAGLE4:
+      return Block{keep_feats_offset(m, block_index, eagle4(L, d, b.eagle4, sm, dq.eagle4))};
     case FLYX_BLOCK_KV_SHARED_MTP: {
       const auto& g = b.kv_shared_mtp;
       KvSharedMtpBlock t;
@@ -3309,32 +3299,18 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   // Initialize GGML block lookup tables before any graph capture if needed.
   if (m->opt.packed_blocks || nvfp4_rounds_of(m->opt.kernels) == kNvfp4RoundsQ8) blocks_init();
 
-  // Assign disjoint per-row tap offsets (same loop as bind()).
-  int64_t tap_off = 0;
-  for (Block& blk : m->blocks) {
-    if (auto* df = std::get_if<DFlashBlock>(&blk)) {
-      df->feats_offset = int(tap_off);
-      tap_off += int64_t(df->n_taps) * df->target_hidden;
-    } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
-      ds->feats_offset = int(tap_off);
-      tap_off += int64_t(ds->n_taps) * m->hidden;
-    } else if (auto* e = std::get_if<Eagle4Block>(&blk)) {
-      e->feats_offset = int(tap_off);
-      tap_off += int64_t(e->n_taps) * e->target_hidden;
-    }
-  }
+  // Assign disjoint per-row tap offsets (weight_pack.cpp assigns them again after it binds the paged drafters).
+  assign_feature_taps(m->blocks, m->hidden);
 
-  // Record active_draft_weights from shaped drafter linears.
-  const std::string mtp_held = held_precision(drafter_lins(m, m->mtp_block));
-  const std::string dflash_held = held_precision(drafter_lins(m, m->dflash_block));
-  const std::string dspark_held = held_precision(drafter_lins(m, m->dspark_block));
-  const std::string eagle4_held = held_precision(drafter_lins(m, m->eagle4_block));
-  const std::string kv_shared_mtp_held = held_precision(drafter_lins(m, m->kv_shared_mtp_block));
-  if (m->kv_shared_mtp_block >= 0) m->active_draft_weights = kv_shared_mtp_held;
-  else if (m->eagle4_block >= 0) m->active_draft_weights = eagle4_held;
-  else if (m->dflash_block >= 0) m->active_draft_weights = dflash_held;
-  else if (m->dspark_block >= 0) m->active_draft_weights = dspark_held;
-  else if (m->mtp_block >= 0) m->active_draft_weights = mtp_held;
+  // Record active_draft_weights from shaped drafter linears: the first drafter the model holds of KV-shared MTP,
+  // EAGLE-4, DFlash2 or DSpine, DSpark, MTP (a model drafts with one of them beside an MTP layer), else DV's.
+  const ModelDrafters& dr = m->drafters;
+  const int active_draft = dr.has(DrafterKind::kKvSharedMtp) ? dr.block_of(DrafterKind::kKvSharedMtp)
+                           : dr.has(DrafterKind::kEagle4)    ? dr.block_of(DrafterKind::kEagle4)
+                           : dr.dflash_block() >= 0          ? dr.dflash_block()
+                           : dr.has(DrafterKind::kDSpark)    ? dr.block_of(DrafterKind::kDSpark)
+                                                             : dr.block_of(DrafterKind::kMtp);
+  if (active_draft >= 0) m->active_draft_weights = held_precision(drafter_lins(m, active_draft));
   else if (m->dv_block >= 0) m->active_draft_weights = "exact";
 
   // Bind fixed (non-paged) weights and stores immediately so free VRAM is exact before solving plan_0.
@@ -3464,25 +3440,13 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         put_block(m, i, std::move(p));
         break;
       }
-      case FLYX_BLOCK_DSPINE: {
-        DFlashBlock f = dspine(L, sd, b.dspine, sk.sm, sk.dq.dspine);
-        if (const auto* prev = std::get_if<DFlashBlock>(&m->blocks[size_t(i)])) f.feats_offset = prev->feats_offset;
-        put_block(m, i, std::move(f));
-        break;
-      }
-      case FLYX_BLOCK_DSPINE_LAYER: put_block(m, i, dspine_layer(L, b.dspine_layer, sk.dq.dspine)); break;
-      case FLYX_BLOCK_EAGLE4: {
-        Eagle4Block e = eagle4(L, sd, b.eagle4, sk.sm, sk.dq.eagle4);
-        if (const auto* prev = std::get_if<Eagle4Block>(&m->blocks[size_t(i)])) e.feats_offset = prev->feats_offset;
-        put_block(m, i, std::move(e));
-        break;
-      }
 #if FLYX_ENABLE_DV
       case FLYX_BLOCK_DV: put_block(m, i, dv(L, sd, b.dv, sk.sm)); break;
       case FLYX_BLOCK_DV_LAYER: put_block(m, i, dv_layer(L, sd, b.dv_layer, *carve_sp)); break;
 #endif
       default:
-        // Any remaining non-paged block (e.g. non-paged ATTN/MLP/HC of an unpaged MTP) bound directly.
+        // Any remaining non-paged block (e.g. non-paged ATTN/MLP/HC of an unpaged MTP, DSpine's and EAGLE-4's blocks)
+        // bound directly.
         m->blocks[size_t(i)] = bind_single_block(L, sd, i, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(i)] != 0,
                                                  nullptr, nullptr, -1, nullptr);
         break;

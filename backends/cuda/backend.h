@@ -39,6 +39,7 @@
 
 #include "backends/cuda/runtime/paged/slot_owner.h"
 #include "backends/cuda/blocks.h"
+#include "backends/cuda/drafter_family.h"
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -676,14 +677,12 @@ struct BatchKey {
   }
 };
 
-// Scratch buffers for batched DFlash2 drafting (2+ sequences sharing DFlash2 weight reads, up to FLYX_MAX_ROWS).
-struct BatchDFlash {
+// Scratch buffers for batched DFlash2 drafting (2+ sequences sharing DFlash2 weight reads, up to FLYX_MAX_ROWS): the
+// grouped block's layer buffers (a sequence's own: flyx_seq::drafter.block.dflash), its tokens and selector's inputs.
+struct BatchDFlash : DFlashLayerScratch {
   int* dtok = nullptr;
-  float *dx = nullptr, *dh = nullptr, *dhc = nullptr, *dtmp = nullptr;
-  float *dproj = nullptr, *dact = nullptr, *ddelta = nullptr, *dq = nullptr;
   int* cand = nullptr;
   float *unary = nullptr, *hid = nullptr;
-  int ld_dproj = 0, ld_dact = 0;
 };
 
 // Rounds of several sequences (runtime/runner.cpp launch_batch, regions/batch.cpp): each sequence's
@@ -1002,11 +1001,9 @@ struct flyx_bmodel : ModelAllocations {
   std::vector<flyx::cuda::WeightLayer> weight_layers;
   flyx::cuda::StateTable states;
   int hidden = 0, vocab = 0;  // the residual stream's width, the vocabulary
-  int mtp_block = -1, dflash_block = -1;  // the drafters (at most one of each), -1: none
-  int dv_block = -1, dspark_block = -1;   // DV and DSpark drafters, -1: none
-  int eagle4_block = -1;                  // the EAGLE-4 drafter (it drafts a step a draft, as MTP), -1: none
-  int kv_shared_mtp_block = -1;           // the kv-shared MTP drafter (a step a draft, as MTP), -1: none
-  int head_block = -1;                    // the head they read
+  flyx::cuda::ModelDrafters drafters;  // the step and block drafters' head blocks (drafter_family.h)
+  int dv_block = -1;                   // the DV drafter, -1: none
+  int head_block = -1;                 // the head they read
   // The MTP layer's own device allocations: those bind() made while it bound the blocks of the MTP layer's
   // drafter_weights parts unpacked (paged weights; mtp_part_blocks_of).  The only planes bind_weights moves into
   // those parts: an allocation another block made (a shared table, an earlier binding) is never moved with them.
@@ -1398,17 +1395,8 @@ struct flyx_seq {
   flyx::cuda::DraftRing dring;
   uint8_t* draft_replay = nullptr;
 
-  // drafter scratch
-  float* mg = nullptr;                 // MTP normalized draft hidden
-  int* mtok = nullptr;                 // MTP: [anchor, d1, ..., dK]
-  int* mcand = nullptr;                // MTP: a draft step's kMtpCands candidates and their logits (mtp_choose)
-  float* mval = nullptr;
-  float* ez = nullptr;                 // EAGLE-4: cand_down g, its candidate head's low-rank code (kEagleBeamMax rows)
-  // EAGLE-4's draft trees: the tree, every frontier node's normed output by K/V slot [kEagleSlots][hidden], a step's
-  // rows' hidden inputs [kEagleBeamMax][hidden], and their candidates (eagle4_tree_cands each) and best's probability
-  flyx::cuda::EagleTree* etree = nullptr;
-  float *egnode = nullptr, *ehbuf = nullptr, *eval = nullptr, *eprob = nullptr;
-  int* ecand = nullptr;
+  // The step and block drafters' scratch (drafter_family.h), each null where the model has no such drafter.
+  flyx::cuda::SeqDrafterState drafter;
   int* oracle = nullptr;
   int oracle_cap = 0;
   // gen.drafts: written where the oracle is read, through a ring of pinned
@@ -1471,30 +1459,7 @@ struct flyx_seq {
     int ld_lora = 0, splits = 0, s0 = -1;
     flyx::cuda::Scratch scratch{};
   } dv;
-  float *dx = nullptr, *dh = nullptr, *dhc = nullptr, *dtmp = nullptr, *dproj = nullptr, *dact = nullptr,
-        *ddelta = nullptr, *dq = nullptr;
-  // DSpark drafter scratch (null when m->dspark_block < 0).
-  float *ds_x = nullptr, *ds_h = nullptr, *ds_proj = nullptr, *ds_act = nullptr, *ds_q = nullptr;
-  float *ds_hn = nullptr, *ds_state = nullptr, *ds_joint = nullptr, *ds_jout = nullptr, *ds_markov = nullptr,
-        *ds_bias = nullptr;
-  int* ds_prev = nullptr;
-  int ld_proj = 0, ld_act = 0, ld_feats = 0, ld_dproj = 0, ld_dact = 0, ld_ckv = 0;
-  int ld_ds_proj = 0, ld_ds_act = 0;
-  // DSpine's bridge and walk (regions/layers.cpp dspine_block); null without a DSpine drafter.  n = the block's rows,
-  // c = topk of the walk's candidates a row, senders = 1 + (n - 2) c (the anchor, then each candidate of a row but
-  // the last's).
-  struct DSpineRows {
-    float* codes = nullptr;   // the rows' codes [n][code]; the walk's senders' [senders][code]
-    float* gates = nullptr;   // their gate | pred | prev [n][3 rank]; the senders' pred | prev [senders][2 rank]
-    float* msg = nullptr;     // the rows' messages [n][rank]
-    float* rms = nullptr;     // the rows' rms before the write [n] (the last layer's after the block)
-    float* before = nullptr;  // the last layer's rows before its write [n][hidden]
-    float* g = nullptr;       // and their gate projections [n][rank]
-    float* heads = nullptr;   // the candidates' head rows times the final norm's weight [(n - 1) c][hidden]
-    float* tg = nullptr;      // those through the last write [(n - 1) c][rank]
-    float* base = nullptr;    // each candidate's score from its row alone [(n - 1) c]
-    int* pick = nullptr;      // each sender's best candidate of the row after it [senders]
-  } dsp;
+  int ld_proj = 0, ld_act = 0, ld_feats = 0, ld_ckv = 0;
 
   // host mirror (valid whenever nothing is in flight)
   int position = 0, round = 0;
@@ -1742,11 +1707,6 @@ struct flyx_seq {
   // (stage_reach: auto's switch plus the rows of the rounds in flight); a prefill whose keys go past it reads them a
   // window at a time, carrying each row's softmax state in prefill_bufs.attn_state.
   int stage_window = 0, stage_reach = 0;
-  // The MTP layer's last positions a draft step attends to, gathered in order, and the parameters
-  // that make its attention read exactly them.
-  flyx::cuda::KvRef mtp_window{};
-  flyx::cuda::DevParams* P_window = nullptr;
-  flyx::cuda::StrataScratch mtp_strata;  // strata attention over the MTP layer's copy: one row
   std::vector<Mapped> mapped;
   struct Staging {
     int role = 0;    // 0 K, 1 V

@@ -352,91 +352,92 @@ struct NextDFlashNorm {
   const Launch* stage_L = nullptr;  // null -> L
 };
 
-// One layer of a block drafter (DFlash2's, DSpine's) over the block's B rows in s->dx: attention to its context
+// One layer of a block drafter (DFlash2's, DSpine's) over the block's B rows in its dx: attention to its context
 // and the block (both ways; causal: each row its own and those before it) and the MLP, the token-conditioned
 // convolutions around both where the block has them.
 void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const KvRef& kvr, int B, bool causal,
                  const Launch& L, bool fused, bool norm_ready = false, const NextDFlashNorm* next_norm = nullptr) {
+  auto& df = s->drafter.block.dflash;
   const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter;
   const int Tp = b.conv_taps, TG = b.conv() ? Tp * (H / b.conv_group) : 0, nqkv = (nh + 2 * nkv) * hd;
   cudaStream_t st = L.st;
   // Token-conditioned convolutions around attention and MLP where the block has them; plain layers add straight back.
   const bool conv = b.conv();
   if (!conv && fused && can_stage_lin(l.w_qkv, H, B, L)) {
-    norm_project(s->dx, s->dh, s->dproj, s->ld_dproj, B, l.norm, l.w_qkv, nqkv, H, L, true);
+    norm_project(df.dx, df.dh, df.dproj, df.ld_dproj, B, l.norm, l.w_qkv, nqkv, H, L, true);
   } else if (conv) {
     if (fused && can_stage_lin(l.attn_proj, H, B, L)) {
       if (!norm_ready)
-        rmsnorm_split(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), s->dh);
-      gemm_presplit(l.attn_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+        rmsnorm_split(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, B, H, L, l.attn_proj.q8_inputs(), df.dh);
+      gemm_presplit(l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
     } else {
-      if (!norm_ready) rmsnorm(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, s->dh, H, B, H, st);
-      gemm(s->dh, H, l.attn_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+      if (!norm_ready) rmsnorm(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, df.dh, H, B, H, st);
+      gemm(df.dh, H, l.attn_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
     }
     if (fused && can_stage_lin(l.w_qkv, H, B, L)) {
-      grouped_conv_split(s->dh, H, s->ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, B, L, l.w_qkv.q8_inputs());
-      gemm_presplit(l.w_qkv, nqkv, H, s->dproj, s->ld_dproj, B, false, L);
+      grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, B, L, l.w_qkv.q8_inputs());
+      gemm_presplit(l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, B, false, L);
     } else {
-      grouped_conv(s->dh, H, s->ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, s->dhc, H, B, false, st);
-      gemm(s->dhc, H, l.w_qkv, nqkv, H, s->dproj, s->ld_dproj, B, false, L);
+      grouped_conv(df.dh, H, df.ddelta, 2 * TG, l.attn_base, H, Tp, b.conv_group, df.dhc, H, B, false, st);
+      gemm(df.dhc, H, l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, B, false, L);
     }
   } else {
-    rmsnorm(s->dx, H, l.norm.w, l.norm.offset, l.norm.eps, s->dh, H, B, H, st);
-    gemm(s->dh, H, l.w_qkv, nqkv, H, s->dproj, s->ld_dproj, B, false, L);
+    rmsnorm(df.dx, H, l.norm.w, l.norm.offset, l.norm.eps, df.dh, H, B, H, st);
+    gemm(df.dh, H, l.w_qkv, nqkv, H, df.dproj, df.ld_dproj, B, false, L);
   }
-  attn_prep(s->dproj, s->ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
-            l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, s->dq, kvr, st);
+  attn_prep(df.dproj, df.ld_dproj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
+            l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, df.dq, kvr, st);
   const bool split_o_q8 = fused && l.w_o.q8_inputs() && hd % 32 == 0 && can_stage_lin(l.w_o, nh * hd, B, L);
   const bool split_o = (fused && !l.w_o.q8_inputs() && (nh * hd) % 64 == 0) || split_o_q8;
-  attention(s->dq, kvr, nh, nkv, hd, B, causal, causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
-            split_o ? nullptr : s->dact, s->ld_dact, s->own.part, kRoundSplits, L, 0, b.window, nullptr, CanvasKeys{},
+  attention(df.dq, kvr, nh, nkv, hd, B, causal, causal ? 0 : B, 1.f / std::sqrt(float(hd)), s->P, nullptr, 0,
+            split_o ? nullptr : df.dact, df.ld_dact, s->own.part, kRoundSplits, L, 0, b.window, nullptr, CanvasKeys{},
             nullptr, FlashForms{}, split_o_q8);
-  float* const o_out = conv ? s->dtmp : s->dx;  // without convolutions the projection adds into the residual
+  float* const o_out = conv ? df.dtmp : df.dx;  // without convolutions the projection adds into the residual
   if (split_o) gemm_presplit(l.w_o, H, nh * hd, o_out, H, B, !conv, L);
-  else gemm(s->dact, s->ld_dact, l.w_o, H, nh * hd, o_out, H, B, !conv, L);
+  else gemm(df.dact, df.ld_dact, l.w_o, H, nh * hd, o_out, H, B, !conv, L);
   if (conv) {
     if (fused) {
       const bool stage_mlp_proj = can_stage_lin(l.mlp_proj, H, B, L);
-      grouped_conv_add_rmsnorm(s->dtmp, H, s->ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group,
-                               s->dx, H, B, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, 0, B, s->dh, H, L,
+      grouped_conv_add_rmsnorm(df.dtmp, H, df.ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group,
+                               df.dx, H, B, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, 0, B, df.dh, H, L,
                                stage_mlp_proj, l.mlp_proj.q8_inputs());
-      if (stage_mlp_proj) gemm_presplit(l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
-      else gemm(s->dh, H, l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+      if (stage_mlp_proj) gemm_presplit(l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
+      else gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
     } else {
-      grouped_conv(s->dtmp, H, s->ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group, s->dx, H, B,
+      grouped_conv(df.dtmp, H, df.ddelta + TG, 2 * TG, l.attn_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx, H, B,
                    true, st);
-      rmsnorm(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->dh, H, B, H, st);
-      gemm(s->dh, H, l.mlp_proj, 2 * TG, H, s->ddelta, 2 * TG, B, false, L);
+      rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, B, H, st);
+      gemm(df.dh, H, l.mlp_proj, 2 * TG, H, df.ddelta, 2 * TG, B, false, L);
     }
     if (fused && can_stage_lin(l.w_gu, H, B, L)) {
-      grouped_conv_split(s->dh, H, s->ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, B, L, l.w_gu.q8_inputs());
-      gemm_presplit(l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
+      grouped_conv_split(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, B, L, l.w_gu.q8_inputs());
+      gemm_presplit(l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, B, false, L);
     } else {
-      grouped_conv(s->dh, H, s->ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, s->dhc, H, B, false, st);
-      gemm(s->dhc, H, l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
+      grouped_conv(df.dh, H, df.ddelta, 2 * TG, l.mlp_base, H, Tp, b.conv_group, df.dhc, H, B, false, st);
+      gemm(df.dhc, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, B, false, L);
     }
   } else if (fused && can_stage_lin(l.w_gu, H, B, L)) {
-    norm_project(s->dx, s->dh, s->dproj, s->ld_dproj, B, l.post_norm, l.w_gu, 2 * I, H, L, true);
+    norm_project(df.dx, df.dh, df.dproj, df.ld_dproj, B, l.post_norm, l.w_gu, 2 * I, H, L, true);
   } else {
-    rmsnorm(s->dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->dh, H, B, H, st);
-    gemm(s->dh, H, l.w_gu, 2 * I, H, s->dproj, s->ld_dproj, B, false, L);
+    rmsnorm(df.dx, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, df.dh, H, B, H, st);
+    gemm(df.dh, H, l.w_gu, 2 * I, H, df.dproj, df.ld_dproj, B, false, L);
   }
   if (fused) {
-    swiglu_split(s->dproj, s->ld_dproj, I, B, L, l.w_down.q8_inputs());
+    swiglu_split(df.dproj, df.ld_dproj, I, B, L, l.w_down.q8_inputs());
     gemm_presplit(l.w_down, H, I, o_out, H, B, !conv, L);
   } else {
-    swiglu(s->dproj, s->ld_dproj, I, s->dact, s->ld_dact, B, st);
-    gemm(s->dact, s->ld_dact, l.w_down, H, I, o_out, H, B, !conv, L);
+    swiglu(df.dproj, df.ld_dproj, I, df.dact, df.ld_dact, B, st);
+    gemm(df.dact, df.ld_dact, l.w_down, H, I, o_out, H, B, !conv, L);
   }
   if (conv) {
     if (fused && next_norm && next_norm->norm) {
       const Launch& norm_L = next_norm->stage_L ? *next_norm->stage_L : L;
-      grouped_conv_add_rmsnorm(s->dtmp, H, s->ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group,
-                               s->dx, H, B, next_norm->norm->w, next_norm->norm->offset, next_norm->norm->eps,
+      grouped_conv_add_rmsnorm(df.dtmp, H, df.ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group,
+                               df.dx, H, B, next_norm->norm->w, next_norm->norm->offset, next_norm->norm->eps,
                                next_norm->from, next_norm->rows, next_norm->y, H, norm_L, next_norm->stage,
                                next_norm->q8);
     } else {
-      grouped_conv(s->dtmp, H, s->ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, s->dx, H, B,
+      grouped_conv(df.dtmp, H, df.ddelta + TG, 2 * TG, l.mlp_base + size_t(Tp) * H, H, Tp, b.conv_group, df.dx, H, B,
                    true, st);
     }
   }
@@ -450,32 +451,33 @@ void block_layer(flyx_seq* s, const DFlashBlock& b, const DFlashLayer& l, const 
 // the last write with the drafted token's code: every sender's message at once (the anchor's and every candidate's but
 // the last row's), its scores against the next row's candidates, the chain through the picks.
 void dspine_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, bool fused) {
+  auto& df = s->drafter.block.dflash;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
   const KvBuf& kv = s->kv[size_t(b.kv)];
   const DSpineBridge& br = b.dspine;
-  auto& d = s->dsp;
+  auto& d = s->drafter.block.dspine;
   const int B = std::min(b.block, width + 1), nr = B - 1;
   const int H = b.hidden, C = br.code, R = br.rank, K = b.sel_topk, senders = 1 + (nr - 1) * K;
   cudaStream_t st = L.st;
   build_rows(s->P, nullptr, b.mask_token, s->dtok, B, st);
-  embed_block_rows(E, s->dtok, s->dh, s->dx, H, B, st);
+  embed_block_rows(E, s->dtok, df.dh, df.dx, H, B, st);
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DFlashLayer>(m, b.first_layer + j);
     block_layer(s, b, l, kv.draft_ref(j), B, b.causal, L, fused);  // causal within the block
     // The bridge's write; the last one's rows before it, their rms and gate projections are what the walk redoes.
     const bool last = j == b.layers() - 1;
-    dspine_normalize(s->dx, H, br.eps, B, s->dh, d.rms, st);
-    gemm(s->dh, H, l.read, C, H, d.codes, C, B, false, L);
+    dspine_normalize(df.dx, H, br.eps, B, df.dh, d.rms, st);
+    gemm(df.dh, H, l.read, C, H, d.codes, C, B, false, L);
     dspine_codes(d.codes, C, br.codebook, s->P, br.eps, B, st);
     gemm(d.codes, C, br.packed, 3 * R, C, d.gates, 3 * R, B, false, L);
     dspine_message(d.gates, R, br.gate_bias, B, d.msg, last ? d.g : nullptr, st);
-    gemm(d.msg, R, l.write, H, R, s->dtmp, H, B, false, L);
-    dspine_apply(s->dx, s->dtmp, d.rms, H, B, last ? d.before : nullptr, st);
+    gemm(d.msg, R, l.write, H, R, df.dtmp, H, B, false, L);
+    dspine_apply(df.dx, df.dtmp, d.rms, H, B, last ? d.before : nullptr, st);
   }
-  rmsnorm(s->dx + H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
-  draft_head_pick(head, s->dh, nr, K, s->cand, s->unary, s, L, s->draft_prob, s->draft_margin);
+  rmsnorm(df.dx + H, H, b.norm.w, b.norm.offset, b.norm.eps, df.dh, H, nr, H, st);
+  draft_head_pick(head, df.dh, nr, K, s->cand, s->unary, s, L, s->draft_prob, s->draft_margin);
   // The walk's GEMMs, up to (block - 1) topk rows: a round's kernel, every 64 rows at once in one launch, each row's
   // inputs as three bf16 parts (float32's precision: the scores' differences are a message's against another's; bf16
   // inputs moved them by 5e-4 of a score, more than a near tie).
@@ -496,6 +498,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
     if (tree) throw std::logic_error("cuda: DSpine drafts chains, not trees");  // lower refuses its tree rounds
     return dspine_block(s, b, width, L, fused);
   }
+  auto& df = s->drafter.block.dflash;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
@@ -509,7 +512,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   const int H = b.hidden;
   cudaStream_t st = L.st;
   build_rows(s->P, nullptr, b.mask_token, s->dtok, B, st);
-  embed_block_rows(E, s->dtok, s->dh, s->dx, H, B, st);
+  embed_block_rows(E, s->dtok, df.dh, df.dx, H, B, st);
   // Selector hidden projection (when present and not unit_hid):
   // - Q8_0 on L.side->st with glu_inputs(side_scratch) overlaps draft_head_pick with disjoint scratch (q8_glu +
   //   side_parts/side_count vs draft_head_pick's planes + q8).
@@ -531,10 +534,10 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
     if (conv_fuse) {
       if (j + 1 < b.layers()) {
         const auto& nl = block<DFlashLayer>(m, b.first_layer + j + 1);
-        next = {&nl.norm, 0, B, s->dh, can_stage_lin(nl.attn_proj, H, B, L), nl.attn_proj.q8_inputs(), nullptr};
+        next = {&nl.norm, 0, B, df.dh, can_stage_lin(nl.attn_proj, H, B, L), nl.attn_proj.q8_inputs(), nullptr};
         next_ptr = &next;
       } else {
-        next = {&b.norm, off, nr, s->dh, sel_side_q8 || sel_presplit,
+        next = {&b.norm, off, nr, df.dh, sel_side_q8 || sel_presplit,
                 (sel_side_q8 || sel_presplit) && b.sel_hid.q8_inputs(), sel_side_q8 ? &L_sel_stage : nullptr};
         next_ptr = &next;
         final_norm_done = true;
@@ -547,12 +550,12 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   // used.
   if (!final_norm_done) {
     if (sel_side_q8) {
-      rmsnorm_split(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L_sel_stage, true, s->dh);
+      rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L_sel_stage, true, df.dh);
     } else if (sel_presplit) {
-      rmsnorm_split(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L,
-                    b.sel_hid.q8_inputs(), s->dh);
+      rmsnorm_split(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, nr, H, L,
+                    b.sel_hid.q8_inputs(), df.dh);
     } else {
-      rmsnorm(s->dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, s->dh, H, nr, H, st);
+      rmsnorm(df.dx + size_t(off) * H, H, b.norm.w, b.norm.offset, b.norm.eps, df.dh, H, nr, H, st);
     }
   }
   if (sel_presplit) gemm_presplit(b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
@@ -566,13 +569,13 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
     CK(cudaEventRecord(L.side->join, on.st));
   }
   const bool sel_prob = !tree && b.selector();
-  draft_head_pick(head, s->dh, nr, b.sel_topk, s->cand, s->unary, s, L, sel_prob ? nullptr : s->draft_prob,
+  draft_head_pick(head, df.dh, nr, b.sel_topk, s->cand, s->unary, s, L, sel_prob ? nullptr : s->draft_prob,
                   sel_prob ? nullptr : s->draft_margin);
   if (sel_side_q8) CK(cudaStreamWaitEvent(st, L.side->join, 0));
   // no sel_hid: the selector's score with a unit gate; no selector (rank 0): the head's logits alone
   const float* hid = b.unit_hid ? b.unit_hid : s->hid;
   if (has_sel_hid && !sel_side_q8 && !sel_presplit)
-    gemm(s->dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
+    gemm(df.dh, H, b.sel_hid, b.sel_rank, H, s->hid, b.sel_rank, nr, false, L);
   if (tree)
     selector_tree(s->P, s->cand, s->unary, b.sel_topk, hid, b.sel_rank, b.sel_pred, b.sel_succ, width, nr,
                   s->oracle, s->drafts, s->tree, st, b.softcap, b.softcap_mode, s->G);
@@ -587,6 +590,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
 // of it).  out null: the result stays in the split scratch for a fused output projection (gemm_presplit).
 void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int pos_offset, const float* proj,
                          int ld_proj, float* q, float* out, float* part, const Launch& L) {
+  auto& sd = s->drafter.step;
   const int nh = a.nh, nkv = a.nkv, hd = a.hd;
   const float* gate = a.gate ? proj + a.nh * a.hd : nullptr;
   attn_prep(proj, ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
@@ -594,18 +598,18 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
             nullptr, 0, CanvasKeys{}, a.mrope());
   s->stage_before(kv, pos_offset, 1, L.st);
   if (kv.kq) {  // its copy of every position, the last ones exact
-    params_at(s->P, s->P_window, pos_offset, L.st);
-    attention_strata(q, kv.ref(), s->mtp_strata, nh, nkv, hd, 1, 1.f / std::sqrt(float(hd)), s->P_window, gate,
+    params_at(s->P, sd.P_window, pos_offset, L.st);
+    attention_strata(q, kv.ref(), sd.mtp_strata, nh, nkv, hd, 1, 1.f / std::sqrt(float(hd)), sd.P_window, gate,
                      ld_proj, out, nh * hd, part, kRoundSplits, L, 0, nullptr, s->P);
   } else if (kv.window > 0) {  // its last positions, gathered
-    kv_window(kv.ref(), s->mtp_window, nkv, hd, kv.window, s->P, s->P_window, pos_offset, L.st);
+    kv_window(kv.ref(), sd.mtp_window, nkv, hd, kv.window, s->P, sd.P_window, pos_offset, L.st);
     // Not a programmatic dependent: the attention kernels read a row's position before they wait for the kernel
     // before, and that kernel (kv_window) wrote it.
     KernelOptions in_order = *L.opt;
     in_order.pdl = false;
     Launch after = L;
     after.opt = &in_order;
-    attention(q, s->mtp_window, nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P_window, gate, ld_proj,
+    attention(q, sd.mtp_window, nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), sd.P_window, gate, ld_proj,
               out, nh * hd, part, kRoundSplits, after, pos_offset);
   } else {
     attention(q, kv.staged(), nh, nkv, hd, 1, true, 0, 1.f / std::sqrt(float(hd)), s->P, gate, ld_proj, out, nh * hd,
@@ -617,6 +621,7 @@ void mtp_draft_attention(flyx_seq* s, const AttnBlock& a, const KvBuf& kv, int p
 // Draft step i runs at position P->position - 1 + i.
 void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int start) {
   auto* s = ps.s;
+  auto& sd = s->drafter.step;
   const auto& L = ps.v.L;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
@@ -628,7 +633,7 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
   const bool split_o = fused && !a.w_out.q8_inputs() && (nh * hd) % 64 == 0;
   const int K = std::min(ops::kMtpCands, head.vocab);
   cudaStream_t st = L.st;
-  if (start == 0) build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
+  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
   if (b.has_hc) {
     const auto& hc_attn = block<HcBlock>(m, b.hc_attn);
     const auto& hc_ffn = block<HcBlock>(m, b.hc_ffn);
@@ -643,8 +648,8 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
     mp.v.L = L;
     mp.res = &mres;
     for (int i = start; i < width; ++i) {
-      if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);
-      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
+      if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);
+      mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
                  b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st, C, 0);
       gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.hc_wide, H, C, false, L);
       mp.next_block = &m->blocks[size_t(b.attn)];
@@ -683,14 +688,14 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
         swiglu(own.proj, s->ld_proj, f.inter, own.act, s->ld_act, 1, st);
         gemm(own.act, s->ld_act, f.w_down, H, f.inter, own.x, H, 1, false, L);
       }
-      // Update s->mg unconditionally: adaptive rounds invoke mtp_draft in segments and the next segment reads s->mg.
+      // Update sd.mg unconditionally: adaptive rounds invoke mtp_draft in segments and the next segment reads sd.mg.
       if (fused) {
         mres.pending_hc_scatter = true;
         mres.pending_hc_streams = C;
         mres.pending_hc_hidden = H;
-        mres.pending_hc_wide_copy = s->mg;
+        mres.pending_hc_wide_copy = sd.mg;
       } else {
-        hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st, s->mg);
+        hc_rows(FLYX_HC_SCATTER, own.x, own.hc_wide, nullptr, own.hc_inject, nullptr, 1, C, H, st, sd.mg);
       }
       mp.next_block = nullptr;
       mp.next_fused = false;
@@ -700,17 +705,17 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
         rmsnorm(own.x, H, b.norm.w, b.norm.offset, b.norm.eps, own.h, H, 1, H, st);
         head_in = own.h;
       }
-      draft_head_pick(head, head_in, 1, K, s->mcand, s->mval, s, L, s->draft_prob + i, s->draft_margin + i);
-      mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
-      mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+      draft_head_pick(head, head_in, 1, K, sd.mcand, sd.mval, s, L, s->draft_prob + i, s->draft_margin + i);
+      mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
+      mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
     }
-    copy_ints(s->mtok + 1 + start, s->drafts + start, width - start, st);
+    copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
     return;
   }
   const auto& f = block<MlpBlock>(m, b.mlp);
   for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
-    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
+    if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the layer's norm
+    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
                b.norm_emb.w, b.norm_hidden.w, b.norm_emb.offset, b.norm_emb.eps, H, 1, own.mcat, st);
     gemm(own.mcat, 2 * H, b.fc, H, 2 * H, own.mx, H, 1, false, L);
     norm_project(own.mx, own.h, own.proj, s->ld_proj, 1, a.norm, a.w_in, a.n_in(), H, L, fused);
@@ -718,20 +723,21 @@ void mtp_draft(const Pass& ps, const MtpBlock& b, int width, bool fused, int sta
     if (split_o) gemm_presplit(a.w_out, H, nh * hd, own.mx, H, 1, true, L);
     else gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
     mlp_body(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
-    rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, s->mg, H, 1, H, st);
+    rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
     // the head's best kMtpCands (at most its vocabulary), then the draft: the best, or sampling the one coupled to the
     // target's noise
-    draft_head_pick(head, s->mg, 1, K, s->mcand, s->mval, s, L, s->draft_prob + i, s->draft_margin + i);
-    mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
-    mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+    draft_head_pick(head, sd.mg, 1, K, sd.mcand, sd.mval, s, L, s->draft_prob + i, s->draft_margin + i);
+    mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
+    mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
   }
-  copy_ints(s->mtok + 1 + start, s->drafts + start, width - start, st);
+  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
 }
 
 // EAGLE-4: one layer a draft step from (h, the token before), see python/reference/flyx_ref/eagle4.py.  Draft step i
 // runs at position P->position - 1 + i: h is the ring's at P->position - 1 for the first step, the step before's
-// normed output s->mg after it.
+// normed output (StepDrafterScratch::mg) after it.
 void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused, int start) {
+  auto& sd = s->drafter.step;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const AttnBlock& a = b.attn;
@@ -741,13 +747,13 @@ void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L,
   const int ld = std::max(V, kDraftPickFloats);
   const int K = std::min(ops::kMtpCands, V);
   cudaStream_t st = L.st;
-  if (start == 0) build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
+  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
   for (int i = start; i < width; ++i) {
-    if (E.blk.data) embed_blocks(s->mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the step's norm
+    if (E.blk.data) embed_blocks(sd.mtok + i, E.blk, H, own.h, 1, st);  // own.h is free until the step's norm
     // [in_norm(embed[token]) | hidden_norm(h)], and h itself: the residual the attention and MLP add to
-    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : s->mg, s->ring, nullptr, 0, s->mtok + i, E.table, own.h,
+    mtp_gather(s->P, kPosPosition, false, i == 0 ? nullptr : sd.mg, s->ring, nullptr, 0, sd.mtok + i, E.table, own.h,
                b.in_norm.w, b.hidden_norm.w, b.in_norm.offset, b.in_norm.eps, H, 1, own.mcat, st);
-    pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : s->mg, s->ring, H, own.mx, st);
+    pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : sd.mg, s->ring, H, own.mx, st);
     gemm(own.mcat, 2 * H, a.w_in, a.n_in(), 2 * H, own.proj, s->ld_proj, 1, false, L);
     attn_prep(own.proj, s->ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, nullptr, nullptr, 0.f, 0.f, a.theta,
               a.rot, nh, nkv, hd, 1, s->P, kPosPosition, false, own.qbuf, kv.ref(), st, i - 1, nullptr, 0,
@@ -757,17 +763,17 @@ void eagle4_draft(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L,
               nh * hd, own.part, kRoundSplits, L, i - 1, b.window);
     gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, 1, true, L);
     mlp_body(own.mx, b.mlp, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
-    rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, s->mg, H, 1, H, st);
+    rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, sd.mg, H, 1, H, st);
     // The candidate head: its low-rank scores over the vocabulary, their n_cands best scored exactly by the head, the
     // best kMtpCands of those; then the draft as MTP's (mtp_choose).
-    gemm(s->mg, H, b.cand_down, b.cand_rank, H, s->ez, b.cand_rank, 1, false, L);
-    gemm(s->ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, 1, false, L);
-    draft_pick_rough(s->mg, H, b.head, V, H, 1, b.n_cands, K, s->mcand, s->mval, s->logits, L,
+    gemm(sd.mg, H, b.cand_down, b.cand_rank, H, sd.ez, b.cand_rank, 1, false, L);
+    gemm(sd.ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, 1, false, L);
+    draft_pick_rough(sd.mg, H, b.head, V, H, 1, b.n_cands, K, sd.mcand, sd.mval, s->logits, L,
                      s->draft_prob + i, s->draft_margin + i);
-    mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, V, i, s->mtok, st);
-    mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+    mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, V, i, sd.mtok, st);
+    mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
   }
-  copy_ints(s->mtok + 1 + start, s->drafts + start, width - start, st);
+  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
 }
 
 int eagle4_tree_steps(const flyx_bmodel* m, int width) {
@@ -786,6 +792,7 @@ int eagle4_tree_steps(const flyx_bmodel* m, int width) {
 static void eagle4_tree_step(flyx_seq* s, const Eagle4Block& b, const int* tok, const float* h, int rows, int f0,
                              const TreeRows* prep, const TreeRows* att, float* g, int kc, const Launch& L,
                              bool fused) {
+  auto& sd = s->drafter.step;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const AttnBlock& a = b.attn;
@@ -807,48 +814,50 @@ static void eagle4_tree_step(flyx_seq* s, const Eagle4Block& b, const int* tok, 
   gemm(own.act, nh * hd, a.w_out, H, nh * hd, own.mx, H, rows, true, L);
   mlp_body(own.mx, b.mlp, rows, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
   rmsnorm(own.mx, H, b.norm.w, b.norm.offset, b.norm.eps, g, H, rows, H, st);
-  gemm(g, H, b.cand_down, b.cand_rank, H, s->ez, b.cand_rank, rows, false, L);
-  gemm(s->ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, rows, false, L);
-  draft_pick_rough(g, H, b.head, V, H, rows, b.n_cands, kc, s->ecand, s->eval, s->logits, L, s->eprob);
+  gemm(g, H, b.cand_down, b.cand_rank, H, sd.ez, b.cand_rank, rows, false, L);
+  gemm(sd.ez, b.cand_rank, b.cand_up, V, b.cand_rank, s->logits, ld, rows, false, L);
+  draft_pick_rough(g, H, b.head, V, H, rows, b.n_cands, kc, sd.ecand, sd.eval, s->logits, L, sd.eprob);
 }
 
 void eagle4_draft_tree(flyx_seq* s, const Eagle4Block& b, int width, const Launch& L, bool fused) {
+  auto& sd = s->drafter.step;
   const auto* m = s->m;
   const int H = b.hidden, V = b.vocab, beam = m->opt.eagle4_beam, steps = eagle4_tree_steps(m, width);
   const int kc = eagle4_tree_cands(beam, V);  // a node's beam children, and its chain's candidates where a trunk's
   cudaStream_t st = L.st;
-  build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
+  build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
   // the root: (the ring's h at P->position - 1, the anchor) at P->position - 1, its K/V at that slot (node 0's)
-  pair_hidden(s->P, kPosPosition, nullptr, s->ring, H, s->ehbuf, st);
-  eagle4_tree_step(s, b, s->mtok, s->ehbuf, 1, 0, nullptr, nullptr, s->egnode, kc, L, fused);
-  eagle_tree_start(s->etree, s->P, s->G, s->reply.count, s->oracle, s->mtok, s->ecand, s->eval, s->eprob, kc, beam, V,
-                   s->egnode, s->ehbuf, H, st);
+  pair_hidden(s->P, kPosPosition, nullptr, s->ring, H, sd.ehbuf, st);
+  eagle4_tree_step(s, b, sd.mtok, sd.ehbuf, 1, 0, nullptr, nullptr, sd.egnode, kc, L, fused);
+  eagle_tree_start(sd.etree, s->P, s->G, s->reply.count, s->oracle, sd.mtok, sd.ecand, sd.eval, sd.eprob, kc, beam, V,
+                   sd.egnode, sd.ehbuf, H, st);
   for (int d = 1; d < steps; ++d) {  // the frontier: nodes 1 + beam (d - 1) .. at depth d
     const int f0 = 1 + beam * (d - 1);
-    eagle4_tree_step(s, b, s->etree->tokbuf, s->ehbuf, beam, f0, &s->etree->prep, &s->etree->att,
-                     s->egnode + size_t(f0) * H, kc, L, fused);
-    eagle_tree_grow(s->etree, s->P, s->G, s->reply.count, s->oracle, s->ecand, s->eval, s->eprob, kc, beam, V,
-                    s->egnode, s->ehbuf, H, st);
+    eagle4_tree_step(s, b, sd.etree->tokbuf, sd.ehbuf, beam, f0, &sd.etree->prep, &sd.etree->att,
+                     sd.egnode + size_t(f0) * H, kc, L, fused);
+    eagle_tree_grow(sd.etree, s->P, s->G, s->reply.count, s->oracle, sd.ecand, sd.eval, sd.eprob, kc, beam, V,
+                    sd.egnode, sd.ehbuf, H, st);
   }
-  eagle_tree_finish(s->etree, width, kEagleTrunk, s->drafts, s->tree, st);
+  eagle_tree_finish(sd.etree, width, kEagleTrunk, s->drafts, s->tree, st);
 }
 
 // MTP on the target's K/V (Gemma 4's assistant): draft step i from [embed(t) * scale | h] at the anchor's position
 // P->position, its layers' queries there reading the target's K/V before it (a sliding layer's from P->position -
 // window + 1: the attention at P->position - 1 over window - 1 keys), none written; h the ring's at P->position - 1
-// for the first step, the step before's post_proj output (s->mg) after it.  The draft as MTP's: its head's best
+// for the first step, the step before's post_proj output (mg) after it.  The draft as MTP's: its head's best
 // kMtpCands, then mtp_choose.
 void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, const Launch& L, bool fused, int start) {
+  auto& sd = s->drafter.step;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
   const RowBufs& own = s->own;
   const int H = b.hidden, Ht = b.target_hidden;
   cudaStream_t st = L.st;
-  if (start == 0) build_rows(s->P, nullptr, 0, s->mtok, 1, st);  // mtok[0] = anchor
+  if (start == 0) build_rows(s->P, nullptr, 0, sd.mtok, 1, st);  // mtok[0] = anchor
   for (int i = start; i < width; ++i) {
-    embed_tokens(E, s->mtok + i, own.mcat, 1, st);
-    pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : s->mg, s->ring, Ht, own.mcat + Ht, st);
+    embed_tokens(E, sd.mtok + i, own.mcat, 1, st);
+    pair_hidden(s->P, kPosPosition, i == 0 ? nullptr : sd.mg, s->ring, Ht, own.mcat + Ht, st);
     gemm(own.mcat, 2 * Ht, b.pre_proj, H, 2 * Ht, own.mx, H, 1, false, L);
     for (int j = 0; j < b.layers; ++j) {
       const auto& a = block<AttnBlock>(m, b.first_layer + 2 * j);
@@ -867,15 +876,15 @@ void kv_shared_mtp_draft(flyx_seq* s, const KvSharedMtpBlock& b, int width, cons
       mlp_body(own.mx, f, 1, own.h, own.proj, s->ld_proj, own.act, s->ld_act, L, fused);
     }
     rmsnorm(own.mx, H, head.norm.w, head.norm.offset, head.norm.eps, own.h, H, 1, H, st);
-    gemm(own.h, H, b.post_proj, Ht, H, s->mg, Ht, 1, false, L);  // the next step's h
+    gemm(own.h, H, b.post_proj, Ht, H, sd.mg, Ht, 1, false, L);  // the next step's h
     const int K = std::min(ops::kMtpCands, head.vocab);
-    if (b.n_centroids) cluster_head_pick(b, head, own.h, K, s->mcand, s->mval, pick_scratch(s), L, s->draft_prob + i,
+    if (b.n_centroids) cluster_head_pick(b, head, own.h, K, sd.mcand, sd.mval, pick_scratch(s), L, s->draft_prob + i,
                                          s->draft_margin + i);
-    else draft_head_pick(head, own.h, 1, K, s->mcand, s->mval, s, L, s->draft_prob + i, s->draft_margin + i);
-    mtp_choose(s->P, s->G, s->reply.count, s->mcand, s->mval, K, head.vocab, i, s->mtok, st);
-    mtp_oracle(s->P, s->oracle, i, s->mtok, st);
+    else draft_head_pick(head, own.h, 1, K, sd.mcand, sd.mval, s, L, s->draft_prob + i, s->draft_margin + i);
+    mtp_choose(s->P, s->G, s->reply.count, sd.mcand, sd.mval, K, head.vocab, i, sd.mtok, st);
+    mtp_oracle(s->P, s->oracle, i, sd.mtok, st);
   }
-  copy_ints(s->mtok + 1 + start, s->drafts + start, width - start, st);
+  copy_ints(sd.mtok + 1 + start, s->drafts + start, width - start, st);
 }
 
 namespace {
@@ -4627,8 +4636,9 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
   const Launch& L = rv.L;
 
   const bool paged_taps = !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty();
+  const int at = m->drafters.block_of(DrafterKind::kDSpark);
   const std::vector<const float*> taps =
-      paged_taps ? ps.res->paged_rows->taps_for_block(m->dspark_block) : std::vector<const float*>{};
+      paged_taps ? ps.res->paged_rows->taps_for_block(at) : std::vector<const float*>{};
   const float* const* tap_ptrs = paged_taps ? taps.data() : nullptr;
   const float* feats = paged_taps ? nullptr : (rv.b.feats + b.feats_offset);
   auto mix_norm = [&](const float* mix, const Norm& nm) {
@@ -4666,6 +4676,7 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
 
 void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L, bool fused, int start,
                   int total_width) {
+  auto& dk = s->drafter.block.dspark;
   const auto* m = s->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
@@ -4682,9 +4693,8 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
   if (start == 0) {
     // Row 0: raw anchor embedding -> DSpark tok_norm; rows 1..B-1: mask_embd[0..B-2]; init prev & Markov state.
     build_rows(s->P, nullptr, 0, s->dtok, 1, st);
-    embed_tokens(E, s->dtok, s->ds_h, 1, st);
-    dspark_prep_block(s->P, s->ds_h, b.tok_norm.w, b.tok_norm.eps, b.mask_embd, B, H, s->ds_x, s->ds_prev, s->ds_state,
-                      Rk, st);
+    embed_tokens(E, s->dtok, dk.h, 1, st);
+    dspark_prep_block(s->P, dk.h, b.tok_norm.w, b.tok_norm.eps, b.mask_embd, B, H, dk.x, dk.prev, dk.state, Rk, st);
 
     const float scale = 1.f / std::sqrt(float(hd));
     for (int j = 0; j < b.layers(); ++j) {
@@ -4692,31 +4702,31 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
       const KvBuf& kv = s->kv[size_t(l.kv)];
       const int eff_win = l.window > 0 ? l.window : kv.window;
       if (l.stacked_qkv) {
-        norm_project(s->ds_x, s->ds_h, s->ds_proj, s->ld_ds_proj, B, l.norm, l.w_qkv, nqkv, H, L, fused);
+        norm_project(dk.x, dk.h, dk.proj, dk.ld_proj, B, l.norm, l.w_qkv, nqkv, H, L, fused);
       } else {
-        rmsnorm(s->ds_x, H, l.norm.w, l.norm.offset, l.norm.eps, s->ds_h, H, B, H, st);
-        gemm(s->ds_h, H, l.w_q, nh * hd, H, s->ds_proj, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_k, nkv * hd, H, s->ds_proj + nh * hd, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_v, nkv * hd, H, s->ds_proj + (nh + nkv) * hd, s->ld_ds_proj, B, false, L);
+        rmsnorm(dk.x, H, l.norm.w, l.norm.offset, l.norm.eps, dk.h, H, B, H, st);
+        gemm(dk.h, H, l.w_q, nh * hd, H, dk.proj, dk.ld_proj, B, false, L);
+        gemm(dk.h, H, l.w_k, nkv * hd, H, dk.proj + nh * hd, dk.ld_proj, B, false, L);
+        gemm(dk.h, H, l.w_v, nkv * hd, H, dk.proj + (nh + nkv) * hd, dk.ld_proj, B, false, L);
       }
-      attn_prep(s->ds_proj, s->ld_ds_proj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
-                l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, s->ds_q, kv.draft_ref(0), st);
-      dspark_block_attention(s->ds_q, kv.k16(0), kv.v16(0), nh, nkv, hd, B, eff_win, scale, s->P, s->ds_act, nh * hd,
+      attn_prep(dk.proj, dk.ld_proj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
+                l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, dk.q, kv.draft_ref(0), st);
+      dspark_block_attention(dk.q, kv.k16(0), kv.v16(0), nh, nkv, hd, B, eff_win, scale, s->P, dk.act, nh * hd,
                              s->own.part, kRoundSplits, L, kv.ring);
-      gemm(s->ds_act, nh * hd, l.w_o, H, nh * hd, s->ds_x, H, B, true, L);
+      gemm(dk.act, nh * hd, l.w_o, H, nh * hd, dk.x, H, B, true, L);
       if (l.stacked_gu) {
-        norm_project(s->ds_x, s->ds_h, s->ds_proj, s->ld_ds_proj, B, l.post_norm, l.w_gu, 2 * I, H, L, fused);
+        norm_project(dk.x, dk.h, dk.proj, dk.ld_proj, B, l.post_norm, l.w_gu, 2 * I, H, L, fused);
       } else {
-        rmsnorm(s->ds_x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->ds_h, H, B, H, st);
-        gemm(s->ds_h, H, l.w_gate, I, H, s->ds_proj, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_up, I, H, s->ds_proj + I, s->ld_ds_proj, B, false, L);
+        rmsnorm(dk.x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, dk.h, H, B, H, st);
+        gemm(dk.h, H, l.w_gate, I, H, dk.proj, dk.ld_proj, B, false, L);
+        gemm(dk.h, H, l.w_up, I, H, dk.proj + I, dk.ld_proj, B, false, L);
       }
       if (fused) {
-        swiglu_split(s->ds_proj, s->ld_ds_proj, I, B, L, l.w_down.q8_inputs());
-        gemm_presplit(l.w_down, H, I, s->ds_x, H, B, true, L);
+        swiglu_split(dk.proj, dk.ld_proj, I, B, L, l.w_down.q8_inputs());
+        gemm_presplit(l.w_down, H, I, dk.x, H, B, true, L);
       } else {
-        swiglu(s->ds_proj, s->ld_ds_proj, I, s->ds_act, s->ld_ds_act, B, st);
-        gemm(s->ds_act, s->ld_ds_act, l.w_down, H, I, s->ds_x, H, B, true, L);
+        swiglu(dk.proj, dk.ld_proj, I, dk.act, dk.ld_act, B, st);
+        gemm(dk.act, dk.ld_act, l.w_down, H, I, dk.x, H, B, true, L);
       }
     }
 
@@ -4725,29 +4735,29 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
     // each step adds its rough Markov scores, picks its candidates from the sum and scores only those exactly on both
     // heads (draft_head_pick_additive_step); picked from the head's rough scores alone, the drafts the Markov head
     // moves up were lost.  Otherwise both heads are read whole: the head once for every row, the Markov head a step.
-    rmsnorm(s->ds_x + H, H, b.norm.w, b.norm.offset, b.norm.eps, s->ds_hn, H, nr_total, H, st);
-    if (two_stage) gemm_sign_rough(s->ds_hn, H, head.coarse, V, H, s->logits, ld, nr_total, L);
-    else draft_logits(head, s->ds_hn, H, s->logits, nr_total, L);
+    rmsnorm(dk.x + H, H, b.norm.w, b.norm.offset, b.norm.eps, dk.hn, H, nr_total, H, st);
+    if (two_stage) gemm_sign_rough(dk.hn, H, head.coarse, V, H, s->logits, ld, nr_total, L);
+    else draft_logits(head, dk.hn, H, s->logits, nr_total, L);
   }
   for (int step = start; step < nr_end; ++step) {
-    if (b.markov_w1_blk.data) embed_blocks(s->ds_prev, b.markov_w1_blk, Rk, s->ds_joint + Rk, 1, st);
-    else embed(s->ds_prev, b.markov_w1, Rk, s->ds_joint + Rk, 1, st);
-    dspark_markov_pack(s->P, s->ds_state, nullptr, s->ds_hn + size_t(step) * H, s->ring, Rk, H, s->ds_joint, st);
-    gemm(s->ds_joint, 2 * Rk + 2 * H, b.joint_proj, 3 * Rk, 2 * Rk + 2 * H, s->ds_jout, 3 * Rk, 1, false, L);
-    dspark_markov_gate(s->ds_jout, b.joint_proj_b, Rk, s->ds_state, s->ds_markov, st);
+    if (b.markov_w1_blk.data) embed_blocks(dk.prev, b.markov_w1_blk, Rk, dk.joint + Rk, 1, st);
+    else embed(dk.prev, b.markov_w1, Rk, dk.joint + Rk, 1, st);
+    dspark_markov_pack(s->P, dk.state, nullptr, dk.hn + size_t(step) * H, s->ring, Rk, H, dk.joint, st);
+    gemm(dk.joint, 2 * Rk + 2 * H, b.joint_proj, 3 * Rk, 2 * Rk + 2 * H, dk.jout, 3 * Rk, 1, false, L);
+    dspark_markov_gate(dk.jout, b.joint_proj_b, Rk, dk.state, dk.markov, st);
     float* row_logits = s->logits + size_t(step) * ld;
     if (two_stage) {
-      draft_head_pick_additive_step(head, s->ds_hn + size_t(step) * H, b.markov_w2, b.markov_coarse, b.markov_w2_b,
-                                    s->ds_markov, Rk, b.softcap, row_logits, ld, s->ds_bias, 1, s->ds_prev, nullptr,
+      draft_head_pick_additive_step(head, dk.hn + size_t(step) * H, b.markov_w2, b.markov_coarse, b.markov_w2_b,
+                                    dk.markov, Rk, b.softcap, row_logits, ld, dk.bias, 1, dk.prev, nullptr,
                                     s->draft_prob + step, s->draft_margin + step, L, s->P, 1 + step, s->G);
     } else {
-      gemm(s->ds_markov, Rk, b.markov_w2, V, Rk, s->ds_bias, V, 1, false, L);
-      dspark_combine_logits(row_logits, s->ds_bias, b.markov_w2_b, V, b.softcap, row_logits, st);
-      topk_rows(row_logits, V, V, 1, s->ds_prev, nullptr, 1, st, s->topv, s->topi, s->top_rows, s->draft_prob + step,
+      gemm(dk.markov, Rk, b.markov_w2, V, Rk, dk.bias, V, 1, false, L);
+      dspark_combine_logits(row_logits, dk.bias, b.markov_w2_b, V, b.softcap, row_logits, st);
+      topk_rows(row_logits, V, V, 1, dk.prev, nullptr, 1, st, s->topv, s->topi, s->top_rows, s->draft_prob + step,
                 s->draft_margin + step);
-      sample_rows(row_logits, V, V, 1, s->P, 1 + step, s->G, nullptr, s->cz, s->ci, s->ds_prev, st);
+      sample_rows(row_logits, V, V, 1, s->P, 1 + step, s->G, nullptr, s->cz, s->ci, dk.prev, st);
     }
-    dspark_pick_step(s->P, s->oracle, step, s->ds_prev, s->drafts, st);
+    dspark_pick_step(s->P, s->oracle, step, dk.prev, s->drafts, st);
   }
 }
 
@@ -4809,7 +4819,7 @@ void draft_context(const Pass& ps, const DFlashBlock& b, bool fused) {
   if (!ps.round && kv.ring > 0 && R - first > kv.ring) first = R - kv.ring;
   const int n = R - first;
   if (paged) {
-    const auto taps = paged->taps_for_block(s->m->dflash_block);
+    const auto taps = paged->taps_for_block(s->m->drafters.dflash_block());
     if (int(taps.size()) != b.n_taps) {
       throw std::logic_error("draft_context: paged tap pointer count mismatch");
     }

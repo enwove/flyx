@@ -110,8 +110,9 @@ void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, si
 // every valid MTP block (HC or non-HC, dense MLP or MoE, shared or own embed/head).  The CUDA bind unpacks the same
 // blocks (loader/bind.cpp, mtp_part_blocks_of), and the prefill traversal opens its context as a drafter context step.
 int mtp_part_block(const flyx_bmodel* m) {
-  if (!m || m->mtp_block < 0 || size_t(m->mtp_block) >= m->blocks.size()) return -1;
-  const auto* t = std::get_if<MtpBlock>(&m->blocks[size_t(m->mtp_block)]);
+  const int at = m ? m->drafters.block_of(DrafterKind::kMtp) : -1;
+  if (at < 0 || size_t(at) >= m->blocks.size()) return -1;
+  const auto* t = std::get_if<MtpBlock>(&m->blocks[size_t(at)]);
   if (!t) return -1;
   auto is_hc = [&](int j) {
     return j >= 0 && size_t(j) < m->blocks.size() && std::holds_alternative<HcBlock>(m->blocks[size_t(j)]);
@@ -123,7 +124,7 @@ int mtp_part_block(const flyx_bmodel* m) {
       (!std::holds_alternative<MlpBlock>(m->blocks[size_t(t->mlp)]) &&
        !std::holds_alternative<MoeBlock>(m->blocks[size_t(t->mlp)])))
     return -1;
-  return m->mtp_block;
+  return at;
 }
 
 // The blocks of each drafter_weights part, in the models' binding order (models/drafters/drafter_tree.h,
@@ -136,11 +137,10 @@ std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
     if (target_head < 0 && std::holds_alternative<HeadBlock>(m->blocks[size_t(j)])) target_head = j;
   }
   std::vector<int> heads;
-  if (m->dspark_block >= 0) heads.push_back(m->dspark_block);
-  if (m->dflash_block >= 0) heads.push_back(m->dflash_block);
-  if (const int mtp = mtp_part_block(m); mtp >= 0) heads.push_back(mtp);
-  if (m->kv_shared_mtp_block >= 0) heads.push_back(m->kv_shared_mtp_block);
-  if (m->eagle4_block >= 0) heads.push_back(m->eagle4_block);
+  m->drafters.for_each_active([&](const DrafterTraits& t, int at) {
+    if (t.kind == DrafterKind::kMtp) at = mtp_part_block(m);  // an MTP layer whose weights are parts, else none
+    if (at >= 0) heads.push_back(at);
+  });
   if (m->dv_block >= 0) heads.push_back(m->dv_block);
   std::sort(heads.begin(), heads.end());
   std::vector<std::vector<int>> out;
@@ -228,16 +228,16 @@ PagedSignHeadPlan plan_paged_sign_heads(const flyx_bmodel* m) {
       out.head_ids.push_back(hid);
   };
   if (const int mtp = mtp_part_block(m); mtp >= 0) add_head(std::get<MtpBlock>(m->blocks[size_t(mtp)]).head);
-  if (m->kv_shared_mtp_block >= 0) {
-    const auto& g = std::get<KvSharedMtpBlock>(m->blocks[size_t(m->kv_shared_mtp_block)]);
+  if (const int at = m->drafters.block_of(DrafterKind::kKvSharedMtp); at >= 0) {
+    const auto& g = std::get<KvSharedMtpBlock>(m->blocks[size_t(at)]);
     if (!g.n_centroids) add_head(g.head);
   }
-  if (m->dflash_block >= 0) {
-    const auto& df = std::get<DFlashBlock>(m->blocks[size_t(m->dflash_block)]);
+  if (const int at = m->drafters.dflash_block(); at >= 0) {
+    const auto& df = std::get<DFlashBlock>(m->blocks[size_t(at)]);
     add_head(df.head);
   }
-  if (m->dspark_block >= 0) {
-    const auto& ds = std::get<DSparkBlock>(m->blocks[size_t(m->dspark_block)]);
+  if (const int at = m->drafters.block_of(DrafterKind::kDSpark); at >= 0) {
+    const auto& ds = std::get<DSparkBlock>(m->blocks[size_t(at)]);
     if (ds.head >= 0 && size_t(ds.head) < m->blocks.size()) {
       if (const auto* h = std::get_if<HeadBlock>(&m->blocks[size_t(ds.head)]); h && want_sign_head(*h, m->opt)) {
         const bool has_w =
@@ -268,8 +268,8 @@ size_t advance_paged_sign_head_tail(const flyx_bmodel* m, size_t base_cursor, co
     cursor = align256(cursor) + b_bytes;
     cursor = align256(cursor) + s_bytes;
   }
-  if (plan.dspark_markov && m->dspark_block >= 0) {
-    const auto& ds = std::get<DSparkBlock>(m->blocks[size_t(m->dspark_block)]);
+  if (const int at = m->drafters.block_of(DrafterKind::kDSpark); plan.dspark_markov && at >= 0) {
+    const auto& ds = std::get<DSparkBlock>(m->blocks[size_t(at)]);
     const auto& h = std::get<HeadBlock>(m->blocks[size_t(ds.head)]);
     const auto [b_bytes, s_bytes] = sign_head_plane_bytes(h.vocab, ds.markov_rank);
     cursor = align256(cursor) + b_bytes;

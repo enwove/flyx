@@ -185,7 +185,7 @@ void ensure_checkpoint_slot(flyx_seq* s, int c) {
 // Pack just [low, pos) across all stacked layers. At a wrap each plane takes two pitched copies.
 // The checkpoint and the resume both order their other state on this stream.
 void copy_draft_window(flyx_seq* s, int pos, bool save) {
-  const auto& d = block<DFlashBlock>(s->m, s->m->dflash_block);
+  const auto& d = block<DFlashBlock>(s->m, s->m->drafters.dflash_block());
   const auto& b = s->kv[size_t(d.kv)];
   const auto& k = s->m->states.kv[size_t(d.kv)];
   const size_t row = size_t(k.nkv) * k.hd * sizeof(kv16);
@@ -2416,7 +2416,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // run_batch's row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory), MoE or PLE: such
   // models' rounds run one after the other, as do those of a block batch_takes refuses.
   const bool serial = !m->batch || m->need.max_bank > 0 ||
-                      m->need.hc_streams > 0 || m->dspark_block >= 0 || m->need.index_proj > 0 ||
+                      m->need.hc_streams > 0 || m->drafters.has(DrafterKind::kDSpark) || m->need.index_proj > 0 ||
                       m->need.index_group || m->need.moe_experts > 0 || m->need.ple_embed > 0 ||
                       !batch_takes(plans[0]);
   // One by one, submit_round maps a load-time sequence's planes itself (phase 2, no paged weights) before its round.

@@ -288,10 +288,10 @@ PagedTapWindow paged_tap_window(const flyx_bmodel* m, const flyx_seq* s, const f
   if (w.start == 0) return w;
   // Only the last `kept` rows tapped: right only where one reader alone reads the taps, a block drafter's context,
   // whose cache's ring keeps no more rows than that (the rows before them it would overwrite within the pass).
-  if (m->dflash_block < 0 || m->dspark_block >= 0 || m->eagle4_block >= 0)
+  if (m->drafters.dflash_block() < 0 || m->drafters.has(DrafterKind::kDSpark) || m->drafters.has(DrafterKind::kEagle4))
     throw std::logic_error("paged_tap_window: feature taps of " + std::to_string(kept) + " rows for a pass of " +
                            std::to_string(pass_rows) + ", beside a drafter that reads every row's taps");
-  const DFlashBlock& b = block<DFlashBlock>(m, m->dflash_block);
+  const DFlashBlock& b = block<DFlashBlock>(m, m->drafters.dflash_block());
   const int ring = s && b.kv >= 0 && size_t(b.kv) < s->kv.size() ? s->kv[size_t(b.kv)].ring : 0;
   if (b.window <= 0 || ring <= 0 || kept < ring)
     throw std::logic_error(

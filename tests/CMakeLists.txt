@@ -1007,6 +1007,10 @@ if(TARGET flyx-cuda)
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_draft_experts draft_experts_test)
+  # The drafters by paradigm (no device): traits, the model's table of drafter blocks, taps, a block drafter's scratch.
+  add_executable(drafter_family_test backends/cuda/drafter_family_test.cpp)
+  target_link_libraries(drafter_family_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_drafter_family drafter_family_test)
   # The round graphs' room before the unified load packs the experts (no device): a plan no session counted priced
   # at its ceiling, no capture, the plan left to the first count after the pack; sequences, rounds and passes refused.
   add_executable(cuda_graph_pending_test backends/cuda/graph_pending_test.cpp
