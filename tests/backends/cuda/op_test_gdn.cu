@@ -2855,6 +2855,26 @@ void test_ple() {
   ple_hash(b, w, tokens, keys, R, p, nullptr, 0);
   int hits[R * 2];
   CK(cudaMemcpy(hits, keys, sizeof hits, cudaMemcpyDeviceToHost));
+  {  // Row 0 anchor-only hash (tokens == nullptr) must match tokens[0] bit-for-bit, with history too.
+    DevParams dp{};
+    dp.position = 2;
+    dp.anchor = ids[0];
+    auto* dp_dev = dev<DevParams>(1);
+    CK(cudaMemcpy(dp_dev, &dp, sizeof dp, cudaMemcpyHostToDevice));
+    std::vector<float> win_h(FLYX_ROUND_SLOTS * 9 * S, 0.f);
+    std::memcpy(&win_h[size_t(7) * S + (S - 1)], &ids[1], sizeof(int));
+    std::memcpy(&win_h[size_t(8) * S + (S - 1)], &ids[2], sizeof(int));
+    CK(cudaMemcpy(w.win, win_h.data(), win_h.size() * sizeof(float), cudaMemcpyHostToDevice));
+    auto* k_tok = dev<int>(2);
+    auto* k_anc = dev<int>(2);
+    ple_hash(b, w, tokens, k_tok, 1, dp_dev, nullptr, 0);
+    ple_hash(b, w, nullptr, k_anc, 1, dp_dev, nullptr, 0);
+    int ht[2], ha[2];
+    CK(cudaMemcpy(ht, k_tok, sizeof ht, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ha, k_anc, sizeof ha, cudaMemcpyDeviceToHost));
+    if (ht[0] != ha[0] || ht[1] != ha[1]) ++g_fail;
+    CK(cudaMemset(w.win, 0, win_h.size() * sizeof(float)));
+  }
   b.multipliers = m;
   b.moduli = mod;
   b.offsets = of;

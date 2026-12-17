@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 
 #include <algorithm>
+#include <stdexcept>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -19,7 +20,8 @@ __global__ void hash_rows(flyx_ple_block b, PleWindow w, const int* tokens, int*
   if (head >= heads) return;
   const int depth = tree_depth(tree, r), width = b.streams * b.hidden, hist = (b.taps - 1) * b.dilation;
   const float* old = w.win + size_t(slot_of(p, kSlotCur)) * w.w_stride;
-  uint64_t hash = uint64_t(tokens[r]) * b.multipliers[0];
+  const int tok0 = tokens ? tokens[r] : p->anchor;
+  uint64_t hash = uint64_t(tok0) * b.multipliers[0];
   bool ended = false;
   for (int i = 1; i <= head / b.heads_per_order + 1; ++i) {
     const int at = depth - i;
@@ -121,6 +123,7 @@ __global__ void compact_replay(PleWindow w, int channels, const DevParams* p, co
 
 void ple_hash(flyx_ple_block b, PleWindow w, const int* tokens, int* ids, int rows, const DevParams* p,
               const TreeRows* tree, cudaStream_t st) {
+  if (!tokens && rows != 1) throw std::logic_error("ple_hash: null tokens requires rows == 1");
   hash_rows<<<dim3(((b.ngram - 1) * b.heads_per_order + 31) / 32, rows), 32, 0, st>>>(b, w, tokens, ids, p, tree);
 }
 void ple_decode(const uint8_t* table, size_t stride, int dtype, int width, const int* ids, int count, float* out,

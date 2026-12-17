@@ -39,12 +39,27 @@ void CUDART_CB collect_cb(void* data) noexcept {
 // decided branch and of the ids; the copy of the rows to the device follows it.
 void CUDART_CB read_decided_cb(void* data) noexcept {
   auto& op = *static_cast<PlePrefetcher::DecidedOp*>(data);
-  if (op.failed->load(std::memory_order_acquire)) return;
+  if (op.failed->load(std::memory_order_acquire)) {
+    if (op.pending) *op.pending = {};
+    return;
+  }
   try {
     const int32_t b = *op.bucket;
     if (b < 0 || size_t(b) >= op.rows.size()) throw std::out_of_range("PLE: an adaptive round decided no branch");
-    op.store->gather(op.ids, size_t(op.rows[size_t(b)]) * op.heads, op.packed);
+    const int32_t n_rows = op.rows[size_t(b)];
+    if (op.pending) {
+      backends::PackedRows::AsyncBatch tail;
+      if (n_rows > 1) {
+        tail = op.store->issue(op.ids + op.heads, size_t(n_rows - 1) * op.heads,
+                               op.packed + op.heads * op.stride);
+      }
+      op.store->collect(*op.pending);
+      op.store->collect(tail);
+    } else {
+      op.store->gather(op.ids, size_t(n_rows) * op.heads, op.packed);
+    }
   } catch (...) {
+    if (op.pending) *op.pending = {};
     op.failed->store(true, std::memory_order_release);
   }
 }
@@ -605,6 +620,17 @@ void PlePrefetcher::end_pass(const Pass& ps) {
 
 // ---- adaptive rounds --------------------------------------------------------------------------
 
+void PlePrefetcher::prefetch_anchor(const Pass& ps, cudaStream_t st) {
+  for (auto& lp : lanes_) {
+    Lane& lane = *lp;
+    const auto& b = std::get<PleBlock>(ps.s->m->blocks[size_t(lane.block)]);
+    ple_hash(b.dims, window_of(ps.s, b), nullptr, lane.round_ids_dev, 1, ps.s->P, nullptr, st);
+    CK(cudaMemcpyAsync(lane.round_ids, lane.round_ids_dev, size_t(lane.heads) * sizeof(int32_t),
+                       cudaMemcpyDeviceToHost, st));
+    CK(cudaLaunchHostFunc(st, issue_cb, &lane.ops[1]));
+  }
+}
+
 // A row's ids read only its own token and those before it (ple_hash): the widest branch's ids hold every narrower
 // branch's, and rows past the drafts a stopped step drafted hash stale drafts into ids no branch reads.
 void PlePrefetcher::hash_widest(const Pass& ps, int rows) {
@@ -616,7 +642,8 @@ void PlePrefetcher::hash_widest(const Pass& ps, int rows) {
   }
 }
 
-void PlePrefetcher::fetch_decided(const flyx_plan* p, const int32_t* bucket_dev, int rows, cudaStream_t st) {
+void PlePrefetcher::fetch_decided(const flyx_plan* p, const int32_t* bucket_dev, int rows, cudaStream_t st,
+                                  bool anchor_prefetched) {
   if (rows < 1 || rows > kPleRoundRows) throw std::logic_error("cuda: an adaptive round of " + std::to_string(rows) +
                                                                " PLE rows");
   std::vector<int32_t> branch_rows;
@@ -627,16 +654,25 @@ void PlePrefetcher::fetch_decided(const flyx_plan* p, const int32_t* bucket_dev,
   CK(cudaMemcpyAsync(decided_bucket_, bucket_dev, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
   for (auto& lp : lanes_) {
     Lane& lane = *lp;
+    backends::PackedRows::AsyncBatch* pending = anchor_prefetched ? &lane.pending : nullptr;
     DecidedOp* op = nullptr;
     for (DecidedOp& o : decided_ops_)
-      if (o.ids == lane.round_ids && o.rows == branch_rows) op = &o;
+      if (o.ids == lane.round_ids && o.rows == branch_rows && o.pending == pending) op = &o;
     if (!op) {
-      decided_ops_.push_back({lane.store, lane.round_ids, lane.slots[0].host, size_t(lane.heads), decided_bucket_,
-                              branch_rows, failed_});
+      decided_ops_.push_back({lane.store, lane.round_ids, lane.slots[0].host, size_t(lane.heads), lane.stride,
+                              decided_bucket_, branch_rows, pending, failed_});
       op = &decided_ops_.back();
     }
     const size_t n = size_t(rows) * size_t(lane.heads);
-    CK(cudaMemcpyAsync(lane.round_ids, lane.round_ids_dev, n * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    if (anchor_prefetched) {
+      if (rows > 1) {
+        const size_t tail_n = size_t(rows - 1) * size_t(lane.heads);
+        CK(cudaMemcpyAsync(lane.round_ids + lane.heads, lane.round_ids_dev + lane.heads, tail_n * sizeof(int32_t),
+                           cudaMemcpyDeviceToHost, st));
+      }
+    } else {
+      CK(cudaMemcpyAsync(lane.round_ids, lane.round_ids_dev, n * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    }
     CK(cudaLaunchHostFunc(st, read_decided_cb, op));
     CK(cudaMemcpyAsync(lane.slots[0].device, lane.slots[0].host, n * lane.stride, cudaMemcpyHostToDevice, st));
   }

@@ -109,13 +109,18 @@ class PlePrefetcher {
   // The round's stream waits for every read the pass began and did not use (a capture must end joined).
   void end_pass(const Pass& ps);
 
+  // An adaptive round's graph: pre-hashes row 0 (P->anchor, already known before drafting) and issues its off-device
+  // table read asynchronously on st so row 0's I/O overlaps the drafting branch; fetch_decided collects it alongside
+  // rows 1 .. decided - 1.
+  void prefetch_anchor(const Pass& ps, cudaStream_t st);
   // An adaptive round's graph: the ids of its first `rows` rows (ps.v.b.tokens built) of every lane, on ps.v.L.st.
   void hash_widest(const Pass& ps, int rows);
   // Queued on st, in a capture of the round graph's root: the decided branch (*bucket_dev, an index of p's
-  // checkpoints, as stop_decide wrote it) and the ids of `rows` rows to the host, the branch's checkpoint + 1 rows of
-  // every lane read there into its first slot (a host function), and `rows` rows of the slot to the device.  A read
-  // that fails sets the session's latch and leaves the slot as it was.
-  void fetch_decided(const flyx_plan* p, const int32_t* bucket_dev, int rows, cudaStream_t st);
+  // checkpoints, as stop_decide wrote it) and the ids of `rows` rows (or rows 1..rows-1 when anchor_prefetched) to the
+  // host, the branch's checkpoint + 1 rows of every lane read there into its first slot (a host function), and `rows`
+  // rows of the slot to the device.  A read that fails sets the session's latch and leaves the slot as it was.
+  void fetch_decided(const flyx_plan* p, const int32_t* bucket_dev, int rows, cudaStream_t st,
+                     bool anchor_prefetched = false);
   // The rows fetch_decided read for block b into ps.v.b.ple_embed (ps.rows of them): kernels only.
   void decode_preloaded(const Pass& ps, const PleBlock& b);
 
@@ -142,14 +147,18 @@ class PlePrefetcher {
     std::atomic<bool>* failed = nullptr;
   };
   // fetch_decided's host function (a captured graph keeps its address): the rows of the branch *bucket decided, by
-  // rows[*bucket] rows of `heads` ids each, from `ids` into `packed`.
+  // rows[*bucket] rows of `heads` ids each, from `ids` into `packed`.  When `pending` is non-null, row 0 was already
+  // issued asynchronously into `packed[0 .. heads * stride)` by prefetch_anchor(), so only rows 1..rows[*bucket]-1 are
+  // issued here before collecting both batches.
   struct DecidedOp {
     backends::PackedRows* store = nullptr;
     const int32_t* ids = nullptr;
     uint8_t* packed = nullptr;
     size_t heads = 0;
+    size_t stride = 0;
     const int32_t* bucket = nullptr;
     std::vector<int32_t> rows;
+    backends::PackedRows::AsyncBatch* pending = nullptr;
     std::atomic<bool>* failed = nullptr;
   };
 

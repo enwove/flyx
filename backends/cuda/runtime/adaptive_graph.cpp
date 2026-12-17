@@ -159,7 +159,8 @@ size_t first_offloaded_ple(const flyx_plan* p) {
 //   IF(h_ver[j]) { the pass's nodes before the split }; once both are done, IF(h_tail[j]) { the rest; the ring }.
 //   A split at the target's first node has no head: IF(h_ver[j]) { the pass; the ring } after the fetch.
 bool capture_verify_branches(Graph& g, const RoundPass& r, const std::vector<cudaGraphConditionalHandle>& h_ver,
-                             const std::vector<cudaGraphConditionalHandle>& h_tail, size_t split, const Nodes& prev) {
+                             const std::vector<cudaGraphConditionalHandle>& h_tail, size_t split, const Nodes& prev,
+                             bool anchor_prefetched) {
   flyx_seq* s = g.s;
   flyx_plan* p = r.ps.p;
   const std::vector<int>& cps = p->checkpoints;
@@ -192,7 +193,7 @@ bool capture_verify_branches(Graph& g, const RoundPass& r, const std::vector<cud
     return false;
   Nodes join;
   if (!g.capture_into(g.root, fork, [&] {
-        s->ple_prefetch.fetch_decided(p, &s->stop_state->verify_bucket, widest, s->st);
+        s->ple_prefetch.fetch_decided(p, &s->stop_state->verify_bucket, widest, s->st, anchor_prefetched);
       }, &join))
     return false;
   const bool has_head = split > target_start(p);
@@ -250,7 +251,17 @@ bool capture(flyx_plan* p, flyx_seq* s, const RoundPass& r, cudaGraph_t* out, Gr
   Nodes prev;
   const bool drafted = p->stop_mode == FLYX_STOP_BLOCK ? capture_block_draft(g, r, ver, &prev)
                                                          : capture_step_draft(g, r, ver, &prev);
-  if (!drafted || !capture_verify_branches(g, r, h_ver, h_tail, split, prev)) return false;
+  // Row 0's token (P->anchor) and n-gram history window are already known before drafting runs: prefetch row 0's
+  // off-device PLE pages in parallel with drafting so only rows 1..decided-1 remain when drafting finishes.
+  bool anchor_prefetched = false;
+  if (drafted && split != kNoSplit) {
+    Nodes anchor_nodes;
+    if (!g.capture_into(g.root, {}, [&] { s->ple_prefetch.prefetch_anchor(r.ps, s->st); }, &anchor_nodes))
+      return false;
+    prev.insert(prev.end(), anchor_nodes.begin(), anchor_nodes.end());
+    anchor_prefetched = true;
+  }
+  if (!drafted || !capture_verify_branches(g, r, h_ver, h_tail, split, prev, anchor_prefetched)) return false;
   // graph_size reads each conditional node's body, a graph of its own; a driver that gives none of them
   // (bodies_unknown) gets them priced as captured, so each body is counted once.
   GraphSize total = graph_size(g.root, s->m->graph_prices);
