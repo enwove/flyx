@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Kernel tests: GGML block weights, packed: every type and kernel against their float64 values.
 #include "tests/backends/cuda/op_test.cuh"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/gemm_internal.h"
 
 #include <cstring>
@@ -148,7 +149,8 @@ void q8_0_bias_case(int N, int K, int R) {
 // and 8 runs (Qwen4's shared expert's, out projection's and HC block's stacked down | inject shapes at their runs
 // among them), y's rows ldy N apart, N + 1 (8-byte stores then a column at a time on every other row), and N from a y
 // off 4 bytes (a column at a time where N is even).  K of half a window, more runs than windows or a tile of 32:
-// refused, y untouched.
+// refused, y untouched.  gemm_q8_0_tma_bf16 (into y, never onto it) on every tile: each output those bits rounded once
+// to bf16 (to nearest even), 4-byte pairs or a column at a time (a y16 off 2 bytes), the rest of y16 untouched.
 void q8_0_tma_cases() {
   if (!gemm_q8_0_tma_supported()) {
     std::printf("  skip gemm_q8_0_tma: it runs on sm_120a only\n");
@@ -166,6 +168,12 @@ void q8_0_tma_cases() {
     std::vector<float> h(n);
     CK(cudaMemcpy(h.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost));
     return h;
+  };
+  auto bf16_rn = [](float f) {  // finite f to bf16 (round to nearest even): __float2bfloat16_rn's bits
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
   };
   struct Shape {
     int M, N, K;
@@ -232,12 +240,34 @@ void q8_0_tma_cases() {
                           ran ? "different bits" : "not launched");
             bits = bits && same;
           }
+          if (acc) continue;
+          bf16* d16 = dev<bf16>(span);
+          for (const int tile : {0, 64, 128}) {
+            CK(cudaMemset(d16, 0xff, span * sizeof(bf16)));
+            const bool ran = gemm_q8_0_tma_bf16(sc.q8, sc.q8_scale, W.data, W.scales, d16 + lay.off, ldy, sh.M, sh.N,
+                                                sh.K, runs, L.st, tile);
+            CK(cudaGetLastError());
+            std::vector<uint16_t> got16(span);
+            CK(cudaMemcpy(got16.data(), d16, span * sizeof(bf16), cudaMemcpyDeviceToHost));
+            bool same16 = ran;
+            for (size_t e = 0; e < span && same16; ++e) {
+              const bool in = e >= size_t(lay.off) && int((e - lay.off) % ldy) < sh.N;
+              same16 = in ? got16[e] == bf16_rn(want[e]) : got16[e] == 0xffffu;
+            }
+            if (!same16)
+              std::printf("    Q8_0 TMA bf16 %d x %d x %d, tile %d, ldy %d, y off %d, %d run%s: %s
+", sh.M, sh.N,
+                          sh.K, tile, ldy, lay.off, runs, runs > 1 ? "s" : "", ran ? "different bits" : "not launched");
+            bits = bits && same16;
+          }
+          CK(cudaFree(d16));
         }
       CK(cudaFree(dy));
       CK(cudaFree(dz));
     }
     std::printf("  %-4s Q8_0 TMA %d rows x %d columns, K %d: k_gemm_blocks_q8's bits in %d to %d runs on tiles 64, "
-                "128 and the estimate's, into y and onto it, ldy N, N + 1 and y off 4 bytes\n",
+                "128 and the estimate's, into y and onto it, ldy N, N + 1 and y off 4 bytes; bf16 outputs those bits "
+                "rounded\n",
                 bits ? "ok" : "FAIL", sh.M, sh.N, sh.K, runs_list.front(), runs_list.back());
     g_fail += !bits;
     CK(cudaFree(dx));

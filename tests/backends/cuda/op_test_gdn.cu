@@ -2,6 +2,7 @@
 // Kernel tests: gated delta nets: the round kernel, the chunked prefill recurrence, the grouped conv.
 #include "tests/backends/cuda/op_test.cuh"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "ops/attention/ref.h"
 #include "ops/dtype/ref.h"
 #include "ops/ple/ref.h"
@@ -3989,6 +3990,14 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
 // every buffer they write (v, normalised q and k, beta, g), the advanced window and a snapshot's window (before the
 // first row, inside a block, at a block's end, after the last row), float32 and bf16 rows; against float64 too; and
 // a row's bits do not depend on the rows after it or on the rows a block takes (Gate 4).
+// A finite float32 value's bf16 (round to nearest even): __float2bfloat16_rn's bits.
+static uint16_t bf16_bits_rn(float f) {
+  uint32_t u;
+  std::memcpy(&u, &f, sizeof(u));
+  u += 0x7fffu + ((u >> 16) & 1u);
+  return uint16_t(u >> 16);
+}
+
 void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows) {
   std::printf("gdn conv + prep in one kernel (nk %d, nv %d, dk %d, dv %d, ck %d, %s rows)\n", d.nk, d.nv, d.dk, d.dv,
               d.ck, bf16_rows ? "bf16" : "float32");
@@ -4011,11 +4020,22 @@ void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows) {
   struct Run {
     std::vector<float> bufs, win;
   };
-  auto run = [&](int rows, int snap_row, bool fused, int r_step = 0) {
+  auto run = [&](int rows, int snap_row, bool fused, int r_step = 0, bool out16 = false) {
     CK(cudaMemset(bf.base, 0xff, bf.floats() * 4));  // NaN: what is not written stays so in both
     CK(cudaMemcpy(dW, W4f.data(), W4f.size() * 4, cudaMemcpyHostToDevice));
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + 2 : -1;
-    if (fused) {
+    if (out16) {  // gdn_conv_prep_out16: q and k in bf16
+      const bool took =
+          bf16_rows
+              ? gdn_conv_prep_out16(dproj16, ld, dproj16 + C + vd, dproj16 + C + vd + d.nv, ld, dcw, dW, w_stride,
+                                    kSlotCur, kSlotCur, bf, kSlotCur, dal, ddt, P, rows, 0, snap_sel, snap_row, r_step)
+              : gdn_conv_prep_out16(dproj, ld, dproj + C + vd, dproj + C + vd + d.nv, ld, dcw, dW, w_stride, kSlotCur,
+                                    kSlotCur, bf, kSlotCur, dal, ddt, P, rows, 0, snap_sel, snap_row, r_step);
+      if (!took) {
+        std::printf("  FAIL gdn_conv_prep_out16 does not take these shapes\n");
+        ++g_fail;
+      }
+    } else if (fused) {
       const bool took =
           bf16_rows ? gdn_conv_prep(dproj16, ld, dproj16 + C + vd, dproj16 + C + vd + d.nv, ld, dcw, dW, w_stride,
                                     kSlotCur, kSlotCur, bf, kSlotCur, dal, ddt, P, rows, 0, snap_sel, snap_row, r_step)
@@ -4076,6 +4096,21 @@ void test_gdn_conv_prep(const GdnDims d, const bool bf16_rows) {
     check(prefix, "the first 65 rows of 257: the bits of 65 rows alone");
     check(same(shorter.win.data() + w_stride, longer.win.data() + 2 * w_stride, w_stride),
           "the window after 65 rows: the snapshot before row 65 of 257");
+  }
+  // q and k in bf16 (gdn_conv_prep_out16): each the float32 kernel's value rounded once to nearest, in the first half
+  // of its region; v, beta, g, the snapshot and the advanced window the float32 kernel's bits.
+  for (const int rows : {17, 257, 1024}) {
+    const int snap = rows / 2 + 1;
+    const Run f32 = run(rows, snap, true), h = run(rows, snap, true, 0, true);
+    bool ok = same(h.win.data(), f32.win.data(), h.win.size());
+    for (const auto& [off, width] : regions)
+      if (off != bf.o_qn() && off != bf.o_kn())
+        ok = ok && same(h.bufs.data() + off, f32.bufs.data() + off, size_t(rows) * width);
+    for (const size_t off : {bf.o_qn(), bf.o_kn()}) {
+      const auto* got = reinterpret_cast<const uint16_t*>(h.bufs.data() + off);
+      for (size_t i = 0; i < size_t(rows) * kd && ok; ++i) ok = got[i] == bf16_bits_rn(f32.bufs[off + i]);
+    }
+    check(ok, std::to_string(rows) + " rows, q and k in bf16: the float32 kernel's values rounded, the rest its bits");
   }
   // Against float64: v, normalised q (with 1/sqrt(dk)) and k, beta, g of 257 rows; the advanced window.
   {
@@ -4163,14 +4198,22 @@ void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const doubl
     float *S, *out;
     GdnBufs bf;
   };
-  auto pass = [&](int r0, int r1, float* dS) {
+  auto pass = [&](int r0, int r1, float* dS, bool in16 = false) {
     const int n = r1 - r0;
     GdnBufs bf = GdnBufs::prefill(std::max(n, gdn_chunk_rows()), d);  // a prefill set is never smaller
     std::vector<float> host(bf.floats(), 0.f);
+    auto* q16 = reinterpret_cast<uint16_t*>(host.data() + bf.o_qn());
+    auto* k16 = reinterpret_cast<uint16_t*>(host.data() + bf.o_kn());
     for (int r = 0; r < n; ++r) {
       for (int i = 0; i < kd; ++i) {
-        host[bf.o_qn() + size_t(r) * kd + i] = float(q[size_t(r0 + r) * kd + i]);
-        host[bf.o_kn() + size_t(r) * kd + i] = float(k[size_t(r0 + r) * kd + i]);
+        const float qv = float(q[size_t(r0 + r) * kd + i]), kv = float(k[size_t(r0 + r) * kd + i]);
+        if (in16) {  // gdn_conv_prep_out16's layout: bf16 in the first half of each region
+          q16[size_t(r) * kd + i] = bf16_bits_rn(qv);
+          k16[size_t(r) * kd + i] = bf16_bits_rn(kv);
+        } else {
+          host[bf.o_qn() + size_t(r) * kd + i] = qv;
+          host[bf.o_kn() + size_t(r) * kd + i] = kv;
+        }
       }
       for (int i = 0; i < vd; ++i) host[bf.o_v() + size_t(r) * vd + i] = float(v[size_t(r0 + r) * vd + i]);
       for (int h = 0; h < d.nv; ++h) {
@@ -4181,8 +4224,14 @@ void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const doubl
     bf.base = dev<float>(host.size());
     CK(cudaMemcpy(bf.base, host.data(), host.size() * 4, cudaMemcpyHostToDevice));
     float* dout = dev<float>(size_t(n) * vd);
-    if (!gdn_chunk(dS, s_stride, kSlotCur, bf, params(pos0 + r0, 1), pos0 + r0, dout, n, 0)) {
-      std::printf("  FAIL gdn_chunk does not take these shapes\n");
+    if (!gdn_chunk_fits(dS, s_stride, bf, dout, n)) {
+      std::printf("  FAIL gdn_chunk_fits does not take these shapes\n");
+      ++g_fail;
+    }
+    const bool took = in16 ? gdn_chunk_in16(dS, s_stride, kSlotCur, bf, params(pos0 + r0, 1), pos0 + r0, dout, n, 0)
+                           : gdn_chunk(dS, s_stride, kSlotCur, bf, params(pos0 + r0, 1), pos0 + r0, dout, n, 0);
+    if (!took) {
+      std::printf("  FAIL gdn_chunk%s does not take these shapes\n", in16 ? "_in16" : "");
       ++g_fail;
     }
     return Pass{dS, dout, bf};
@@ -4193,6 +4242,12 @@ void test_gdn_chunk(const GdnDims d, const int rows, const int pos0, const doubl
   const Vec out1 = down(one.out, size_t(rows) * vd), state1 = down(one.S, 4 * s_stride);
   expect("outputs", out1, o, tol);
   expect("state", Vec(state1.begin() + s_stride, state1.begin() + 2 * s_stride), S, tol);
+  // q and k in bf16 (gdn_chunk_in16 on gdn_conv_prep_out16's layout): the bits of the float32 rows (rounded so anyway).
+  {
+    const Pass h = pass(0, rows, up(S4), true);
+    expect("q and k in bf16: the float32 rows' output bits", down(h.out, size_t(rows) * vd), out1, 0);
+    expect("q and k in bf16: the float32 rows' state bits", down(h.S, 4 * s_stride), state1, 0);
+  }
   // Two passes split where an aligned chunk starts: the bits of one pass.
   const int A = gdn_chunk_align();
   const int cut = (pos0 / A + 1) * A - pos0 + A;  // the second aligned position after pos0

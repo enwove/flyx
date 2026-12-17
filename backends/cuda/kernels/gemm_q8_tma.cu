@@ -15,7 +15,8 @@
 // sums into them (from y's values when the GEMM adds onto y, read once before the K loop) and y is written once, after
 // the last run, with the same float32 additions in the same order as folding each run onto y in place.  CTAs walk the
 // tiles in groups of kGroupM row tiles (column tiles inside a group, row tiles fastest) so a wave shares A's and W's
-// tiles in L2.  Three tile shapes:
+// tiles in L2.  OUT_BF16 instances (gemm_q8_0_tma_bf16: a GDN in-projection's rows in a fused prefill pass) store each
+// output rounded once to bf16, never onto y.  Three tile shapes:
 //   - 128 x 128 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=4, 2 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
 //     73 KiB SMEM): long one-run passes, twice the A and W reuse a byte of the 64 x 64 tile.
 //   - 128 x 64 (16 warps = 512 threads, WM=4, WN=4, MI=2, NI=2, 3 stages, 1 CTA/SM = 16 warps/SM, <= 128 regs/thread,
@@ -39,6 +40,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/common/sm120a_probe.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -57,6 +59,7 @@ struct Params {
   const float* a_scale;    // [M][K / 32]
   const uint16_t* w_scale; // [N][K / 32] binary16
   float* y;
+  bf16* y16;               // OUT_BF16: the outputs rounded to bf16 here instead of y (never onto y)
   int ldy, M, N, K, runs, accumulate;
 };
 
@@ -173,8 +176,9 @@ __device__ __forceinline__ void lds_floats(const float* p, float* v) {
 // 128 values of K (128-byte swizzle).  A 1D grid of tiles_m x tiles_n CTAs in groups of kGroupM row tiles.  Every warp
 // computes; tid == 0 issues the stage's TMA code loads and threads tid < BT + BN its scales (the scale loads go out
 // when the stage is issued, their stores before the stage's last block's MMAs, ahead of the ring handing it over).
-// RUNS: the runs' totals stay in registers, and y is written once.
-template <bool RUNS, int BT, int BN, int WM, int WN, int STAGES, int MIN_CTAS>
+// RUNS: the runs' totals stay in registers, and y is written once.  OUT_BF16: each output rounded once to bf16 (to
+// nearest) as it is stored, into y16 (the same float32 values; p.accumulate is 0).
+template <bool RUNS, int BT, int BN, int WM, int WN, int STAGES, int MIN_CTAS, bool OUT_BF16 = false>
 __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(const __grid_constant__ Params p) {
   constexpr int MI = BT / (16 * WM), NI = BN / (8 * WN);
   constexpr int kWarps = WM * WN, kProducers = BT + BN, kThreads = 32 * kWarps;
@@ -305,6 +309,17 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
 #pragma unroll
         for (int ni = 0; ni < NI; ++ni) {
           const int c = c0 + ni * 8, i = (mi * NI + ni) * 4 + 2 * h;
+          if constexpr (OUT_BF16) {  // a bf16 pair, 4-byte stores where aligned
+            bf16* dst = p.y16 + size_t(r) * p.ldy + c;
+            const float v0 = v(i), v1 = v(i + 1);
+            if (c + 1 < p.N && (reinterpret_cast<uintptr_t>(dst) & 3) == 0) {
+              *reinterpret_cast<uint32_t*>(dst) = pack_bf16(v0, v1);
+            } else {
+              if (c < p.N) dst[0] = __float2bfloat16_rn(v0);
+              if (c + 1 < p.N) dst[1] = __float2bfloat16_rn(v1);
+            }
+            continue;
+          }
           float* dst = p.y + size_t(r) * p.ldy + c;
           float v0 = v(i), v1 = v(i + 1);
           if (c + 1 < p.N && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
@@ -321,7 +336,7 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
       }
   };
 
-  if constexpr (RUNS) {
+  if constexpr (RUNS && !OUT_BF16) {
     if (p.accumulate) {
       // Onto y: the totals start from y's values, read once here (8-byte loads where aligned) while the first stages
       // land; outputs past the matrix are neither read nor stored.  The row and column are opaque as in store_y.
@@ -425,7 +440,7 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     const bool add = p.runs > 1 || p.accumulate;
     store_y(false, [&](int i) { return add ? __fadd_rn(tot[i], acc_at(i)) : acc_at(i); });
   } else {
-    store_y(p.accumulate, acc_at);
+    store_y(!OUT_BF16 && p.accumulate, acc_at);
   }
 }
 
@@ -849,12 +864,16 @@ bool gemm_q8_0_tma_supported() {
           auto has = [&](auto k) { return cudaFuncGetAttributes(&a, k) == cudaSuccess; };
           return i == 0 ? has(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>) &&
                               has(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>) &&
+                              has(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2, true>) &&
+                              has(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1, true>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, false, false>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, false, true>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, true, false>) &&
                               has(k_gemm_q8_0_tma_hc_mix<false, true, true>)
                         : has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>) &&
                               has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>) &&
+                              has(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>) &&
+                              has(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, true>) &&
                               has(k_gemm_q8_0_tma_hc_mix<true, false, false>) &&
                               has(k_gemm_q8_0_tma_hc_mix<true, false, true>);
         },
@@ -864,12 +883,16 @@ bool gemm_q8_0_tma_supported() {
           };
           return i == 0 ? set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1>, kUSmemBytes<128, 128, 2>) &&
+                              set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1, true>, kUSmemBytes<128, 128, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, false, false>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, false, true>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, true, false>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<false, true, true>, kSmemBytes<64, 64, 2>)
                         : set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>, kUSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1>, kUSmemBytes<128, 64, 3>) &&
+                              set(k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, true>, kUSmemBytes<64, 64, 2>) &&
+                              set(k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, true>, kUSmemBytes<128, 64, 3>) &&
                               set(k_gemm_q8_0_tma_hc_mix<true, false, false>, kSmemBytes<64, 64, 2>) &&
                               set(k_gemm_q8_0_tma_hc_mix<true, false, true>, kSmemBytes<64, 64, 2>);
         },
@@ -879,12 +902,15 @@ bool gemm_q8_0_tma_supported() {
   return ok;
 }
 
-bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
-                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st, int tile) {
+namespace {
+// gemm_q8_0_tma's launch, into y (float32, onto y or not) or y16 (OUT_BF16: bf16, never onto it).
+template <bool OUT_BF16>
+bool launch_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
+                     float* y, bf16* y16, int ldy, int M, bool accumulate, int runs, cudaStream_t st, int tile) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
   if (M < 1 || N < 1 || K % kWindowK || runs < 1 || runs > K / kWindowK || !al16(A) || !al16(W) || !al16(a_scale) ||
       (reinterpret_cast<uintptr_t>(w_scale) & 7) || (tile != 0 && tile != 64 && tile != 128) ||
-      !gemm_q8_0_tma_supported())
+      (OUT_BF16 && (accumulate || !y16)) || !gemm_q8_0_tma_supported())
     return false;
   // Choose the wide tile (128 x 128 for one run, 128 x 64 x 3-stage for RUNS; 1 CTA/SM) unless its waves leave enough
   // SMs idle that the 64 x 64 tile (2 CTAs/SM) finishes sooner.  Estimated time in units of a 64 x 64 tile's stage:
@@ -911,21 +937,32 @@ bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, cons
   }
   Params p{};
   if (!map_codes(&p.a, A, K, M) || !map_codes(&p.w, W, K, N)) return false;
-  p.a_scale = a_scale, p.w_scale = w_scale, p.y = y;
+  p.a_scale = a_scale, p.w_scale = w_scale, p.y = y, p.y16 = y16;
   p.ldy = ldy, p.M = M, p.N = N, p.K = K, p.runs = runs, p.accumulate = int(accumulate);
   if (large) {
     const dim3 grid{unsigned(tiles_l)}, block{512};
     if (runs > 1)
-      k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1><<<grid, block, kUSmemBytes<128, 64, 3>, st>>>(p);
+      k_gemm_q8_0_tma_u<true, 128, 64, 4, 4, 3, 1, OUT_BF16><<<grid, block, kUSmemBytes<128, 64, 3>, st>>>(p);
     else
-      k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1><<<grid, block, kUSmemBytes<128, 128, 2>, st>>>(p);
+      k_gemm_q8_0_tma_u<false, 128, 128, 4, 4, 2, 1, OUT_BF16><<<grid, block, kUSmemBytes<128, 128, 2>, st>>>(p);
   } else {
     const dim3 grid{unsigned(tiles_s)}, block{256};
     constexpr size_t smem = kUSmemBytes<64, 64, 2>;
-    if (runs > 1) k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2><<<grid, block, smem, st>>>(p);
-    else k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2><<<grid, block, smem, st>>>(p);
+    if (runs > 1) k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2, OUT_BF16><<<grid, block, smem, st>>>(p);
+    else k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2, OUT_BF16><<<grid, block, smem, st>>>(p);
   }
   return true;
+}
+}  // namespace
+
+bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
+                   float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st, int tile) {
+  return launch_q8_0_tma<false>(A, a_scale, W, w_scale, N, K, y, nullptr, ldy, M, accumulate, runs, st, tile);
+}
+
+bool gemm_q8_0_tma_bf16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, bf16* y16,
+                        int ld_y, int M, int N, int K, int runs, cudaStream_t st, int tile) {
+  return launch_q8_0_tma<true>(A, a_scale, W, w_scale, N, K, nullptr, y16, ld_y, M, false, runs, st, tile);
 }
 
 bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,

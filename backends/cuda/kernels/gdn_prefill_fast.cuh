@@ -1,0 +1,50 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// A gated delta net's prefill pass in fewer bytes (fused passes of more than FLYX_MAX_ROWS rows only; rounds and
+// fusion=0 never call these): the Q8_0 in-projection's rows written in bf16 by option q8_tma's kernel, and q and k
+// between the convolution and the chunked recurrence in bf16 (the rounding the chunk kernels' products take anyway).
+// Kept apart from kernels.cuh so its users alone rebuild.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "backends/cuda/kernels/kernels.cuh"
+
+namespace flyx::cuda {
+
+// ---- Q8_0 GEMM with bf16 outputs (sm_120a; KernelOptions::q8_tma) ----
+// y16 [M][ld_y] = bf16(A W^T): gemm_q8_0_tma's float32 sums at the same runs (not onto y), each rounded once to
+// nearest as it is stored.  false (nothing launched): the shape, the alignment or the GPU is not taken.  tile: as
+// gemm_q8_0_tma's (0 the wave estimate's; 64 or 128 for tests).
+bool gemm_q8_0_tma_bf16(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, bf16* y16,
+                        int ld_y, int M, int N, int K, int runs, cudaStream_t st, int tile = 0);
+// Whether gemm_blocks_staged_q8_0_bf16 takes W on `rows` rows (a pass of more than 16 rows, Q8_0 weights with 8-bit
+// inputs, option q8_tma, K in whole windows, the TMA kernel's alignment and GPU).  A query: no launch.
+bool gemm_blocks_q8_0_bf16_takes(const BlockMat& W, int K, int rows, const Launch& L);
+// The rows blocks_stage (or a producer's 8-bit staging) left in the scratch on W into y16, rounded to bf16: the bits
+// of gemm_blocks_staged (every route of a Q8_0 pass gives them) followed by round_rows_bf16.  false (nothing
+// launched) where gemm_blocks_q8_0_bf16_takes says no.
+bool gemm_blocks_staged_q8_0_bf16(const BlockMat& W, int K, bf16* y16, int ld_y, int rows, const Launch& L);
+
+// ---- q and k in bf16 between the convolution and the chunked recurrence ----
+// gdn_conv_prep (either input type) writing the normalised q and k as bf16 into the first half of their float32
+// regions (bufs.o_qn(), bufs.o_kn(): the same offsets, half the bytes), each value the float32 one rounded to nearest;
+// v, beta and g in float32 as gdn_conv_prep writes them.  Read only by gdn_chunk_in16.  false (nothing launched) where
+// gdn_conv_prep would refuse the pass.
+bool gdn_conv_prep_out16(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba,
+                         const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
+                         GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
+                         int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1, int r_step = 0);
+bool gdn_conv_prep_out16(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a, int ld_ba,
+                         const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
+                         GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
+                         int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1, int r_step = 0);
+// Whether gdn_chunk (and gdn_chunk_in16) take this pass: gdn_chunk's every condition, checked before anything is
+// written, so a caller that writes bf16 q and k only where this holds never needs the float32 recurrence on them.
+bool gdn_chunk_fits(const float* S, size_t s_stride, const GdnBufs& bufs, const float* out, int rows);
+// gdn_chunk on gdn_conv_prep_out16's bf16 q and k: the same bits as gdn_chunk on gdn_conv_prep's float32 ones (both
+// round q and k to bf16 before every product).  false (nothing launched) where gdn_chunk_fits says no.
+bool gdn_chunk_in16(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams* P, int pos0, float* out,
+                    int rows, cudaStream_t st, int snap_sel = -1, int snap_row = -1);
+
+}  // namespace flyx::cuda

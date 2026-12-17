@@ -8,6 +8,7 @@
 
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -962,6 +963,54 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
   // convolution, the gates and the gated norm; the proj buffer holds them (half its bytes).
   const bool x16 = residual16(ps);
   if (x16 && !fused) throw std::logic_error("cuda: a bf16 residual's pass runs the fused producers");
+  // A prefill pass's Q8_0 in-projection where option q8_tma's kernel takes it: its rows in bf16 too, each float32 sum
+  // rounded once (gemm_blocks_staged_q8_0_bf16) as the NVFP4 path below holds them.  Fused, the kernel writes them so
+  // (half the bytes, and half again for the convolution's and the gated norm's reads); fusion=0, and a fused pass
+  // whose bf16 launch is refused, round the float32 rows in place (round_rows_bf16): the same bits either way.
+  const bool q8_in16 = !ps.round && R > FLYX_MAX_ROWS && !g.lora && !x16 && g.w_in.packed() &&
+                       g.w_in.blk.size() == 1 && g.w_in.blk[0].rows == g.n_in() &&
+                       gemm_blocks_q8_0_bf16_takes(g.w_in.blk[0], H, R, L);
+  // A fused prefill pass on the in-projection's bf16 rows p16 (rv.ld_proj apart): conv and gates, the recurrence, the
+  // gated norm and the out projection.  q and k go to the chunked recurrence in bf16 where it takes the pass
+  // (gdn_conv_prep_out16, gdn_chunk_in16: its products round them to bf16 anyway, so the same bits).
+  auto bf16_rows_pass = [&](const bf16* p16) {
+    const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};
+    const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
+    const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
+    const bf16 *b16 = p16 + C + vd, *a16 = b16 + gd.nv;
+    const bool wide = fused_mixer && R > FLYX_MAX_ROWS;
+    if (wide && gdn_chunk_fits(sb.S, sb.s_stride, bf, rv.b.gdn_o, R) &&
+        gdn_conv_prep_out16(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur,
+                            bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row)) {
+      if (!gdn_chunk_in16(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
+        throw std::logic_error("cuda: the chunked recurrence refused bf16 q and k of a pass it takes");
+    } else {
+      if (!(wide && gdn_conv_prep(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur,
+                                  kSlotCur, bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))) {
+        gdn_conv(p16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, R, st,
+                 snap_sel, snap_row);
+        gdn_prep(bf, kSlotCur, b16, a16, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+      }
+      if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
+        gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
+    }
+    gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
+    if (!x16) gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, !g.body_only, L);
+    else if (!gemm_staged_bf16(g.w_out.q, g.w_out.s, g.w_out.rs, H, vd, x16_of(rv), H, R, L, true))
+      throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
+  };
+  // q8_in16 on rows staged in 8 bits (blocks_stage, or the fused norm's): the bf16 rows and the rest of the pass
+  // (true), else the float32 rows rounded to bf16 in place (false; the pass goes on below).
+  auto q8_rows16 = [&]() {
+    bf16* p16 = reinterpret_cast<bf16*>(rv.b.proj);
+    if (fused && gemm_blocks_staged_q8_0_bf16(g.w_in.blk[0], H, p16, rv.ld_proj, R, L)) {
+      bf16_rows_pass(p16);
+      return true;
+    }
+    gemm_presplit(g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
+    return false;
+  };
   if (g.body_only) {
     const bool staged = fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == g.w_in.q8_inputs() &&
                         can_stage_lin(g.w_in, H, R, L);
@@ -969,30 +1018,23 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
       ps.res->x_staged = false;
       ps.res->x_staged_moe_q8 = false;
     }
-    if (staged) gemm_presplit(g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
-    else gemm(rv.b.x, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    if (q8_in16) {  // more than 16 rows: never staged by the producer before (can_stage_lin)
+      blocks_stage(rv.b.x, H, H, R, L, true);
+      if (q8_rows16()) return;
+    } else if (staged) {
+      gemm_presplit(g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    } else {
+      gemm(rv.b.x, H, g.w_in, g.n_in(), H, rv.b.proj, rv.ld_proj, R, false, L);
+    }
+  } else if (q8_in16 && fused) {  // the fused norm stages its rows in 8 bits (norm_project's)
+    rmsnorm_split(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, true);
+    if (q8_rows16()) return;
   } else if (!ps.round && fused && R > 16 && !g.w_in.packed() && g.w_in.q) {
     if (x16) rmsnorm_split(x16_of(rv), H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, g.w_in.q8_inputs());
     else rmsnorm_split(rv.b.x, H, g.norm.w, g.norm.offset, g.norm.eps, R, H, L, g.w_in.q8_inputs());
     bf16* p16 = reinterpret_cast<bf16*>(rv.b.proj);
     if (gemm_staged_bf16(g.w_in.q, g.w_in.s, g.w_in.rs, g.n_in(), H, p16, rv.ld_proj, R, L)) {
-      const GdnBufs bf{rv.b.pre.base, 0, rv.b.pre.rows_cap, gd, nullptr};
-      const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
-      const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
-      const bf16 *b16 = p16 + C + vd, *a16 = b16 + gd.nv;
-      if (!(fused_mixer && R > FLYX_MAX_ROWS &&
-            gdn_conv_prep(p16, rv.ld_proj, b16, a16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf,
-                          kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))) {
-        gdn_conv(p16, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, R, st,
-                 snap_sel, snap_row);
-        gdn_prep(bf, kSlotCur, b16, a16, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
-      }
-      if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
-        gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
-      gdn_gated_norm_split(rv.b.gdn_o, p16 + C, rv.ld_proj, g.gated.w, g.gated.eps, R, gd, L, g.w_out.q8_inputs());
-      if (!x16) gemm_presplit(g.w_out, H, vd, rv.b.x, H, R, true, L);
-      else if (!gemm_staged_bf16(g.w_out.q, g.w_out.s, g.w_out.rs, H, vd, x16_of(rv), H, R, L, true))
-        throw std::logic_error("cuda: a bf16 residual's out projection is a W4A4 GEMM");
+      bf16_rows_pass(p16);
       return;
     }
     if (x16) throw std::logic_error("cuda: a bf16 residual's in-projection is a W4A4 GEMM");
@@ -1005,6 +1047,7 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     norm_and_project(rv, R, g.norm, g.w_in, g.n_in(), H, fused);
     if (!ps.round && R > 16 && !g.w_in.packed() && prefill_rows_bf16(L, g.w_in.q, H))  // the fused path's bf16 rows
       round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
+    if (q8_in16) round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);  // fusion=0: the fused path's bf16 rows
   }
   const float* b = rv.b.proj + C + vd;
   const float* a = b + gd.nv;
@@ -1045,17 +1088,25 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     // The pass's chunk boundary for checkpoint() (runner.cpp): window and state there to the snapshot slot.
     const int snap_row = s->pass_snap >= 0 ? s->pass_snap - s->position : -1;
     const int snap_sel = snap_row >= 0 ? kSlotExplicit + s->snap_slot : -1;
-    // conv and prep in one kernel (the same bits) where it takes the pass; fusion=0 keeps the two.
-    if (!(fused_mixer && R > FLYX_MAX_ROWS &&
-          gdn_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, bf,
-                        kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))) {
-      gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur,
-               s->P, R, st, snap_sel, snap_row);
-      gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+    // conv and prep in one kernel (the same bits) where it takes the pass; fusion=0 keeps the two.  Where the chunked
+    // recurrence takes the pass too, q and k go to it in bf16 (its products round them so: the same bits).
+    const bool wide = fused_mixer && R > FLYX_MAX_ROWS;
+    if (wide && gdn_chunk_fits(sb.S, sb.s_stride, bf, rv.b.gdn_o, R) &&
+        gdn_conv_prep_out16(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur,
+                            kSlotCur, bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row)) {
+      if (!gdn_chunk_in16(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
+        throw std::logic_error("cuda: the chunked recurrence refused bf16 q and k of a pass it takes");
+    } else {
+      if (!(wide && gdn_conv_prep(rv.b.proj, rv.ld_proj, b, a, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur,
+                                  kSlotCur, bf, kSlotCur, g.A_log, g.dt_bias, s->P, R, st, snap_sel, snap_row))) {
+        gdn_conv(rv.b.proj, rv.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, kSlotCur, kSkipNever, bf, kSlotCur,
+                 s->P, R, st, snap_sel, snap_row);
+        gdn_prep(bf, kSlotCur, b, a, rv.ld_proj, g.A_log, g.dt_bias, s->P, R, st, opts(L).tuning);
+      }
+      // Chunks on tensor cores where the shapes allow (numerics.md: P, K); s->position is the pass's first row.
+      if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
+        gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
     }
-    // Chunks on tensor cores where the shapes allow (numerics.md: P, K); s->position is the pass's first row.
-    if (!gdn_chunk(sb.S, sb.s_stride, kSlotCur, bf, s->P, s->position, rv.b.gdn_o, R, st, snap_sel, snap_row))
-      gdn_recur(sb.S, sb.s_stride, kSlotCur, kSlotCur, bf, kSlotCur, s->P, rv.b.gdn_o, R, nullptr, false, st);
   }
   gdn_out_project(rv, g, R, fused, residual16_pass(ps));
   if (g.lora) lora_out(rv, g.lora, 4, rv.b.act, vd, vd, H, R, s->m->need.lora, L);  // the gated norm's rows

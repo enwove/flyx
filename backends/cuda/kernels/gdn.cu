@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/variants/gdn_tuning.h"
 #include <type_traits>
@@ -355,8 +356,9 @@ __global__ void k_gdn_prep(GdnBufs bufs, int bufs_sel, const TIn* b, const TIn* 
 // block 128: blocks < nk take a key head's q and k channels (thread i: dim i), the next ceil(vd / 128) the value
 // channels, the last beta and g; each over rows [r0, r0 + r_step).
 // 8 blocks an SM (64 registers) for ck = 4, 6 (80) for the generic instance (its runtime-indexed windows): no spills
-// either way (sm_120, CUDA 13.0); 8 blocks spill the generic one.
-template <int CK, class TIn = float>
+// either way (sm_120, CUDA 13.0); 8 blocks spill the generic one.  OUT16 (gdn_conv_prep_out16): q and k stored as bf16
+// (the float32 values rounded to nearest, as gdn_chunk's products round them) in the first half of their regions.
+template <int CK, class TIn = float, bool OUT16 = false>
 __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
     k_gdn_conv_prep(const TIn* __restrict__ mixed, int ld_mixed, const TIn* __restrict__ b, const TIn* __restrict__ a,
                     int ld_ba, const float* __restrict__ conv_w, float* __restrict__ win, size_t win_stride,
@@ -431,8 +433,9 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       sk_st.store_window(ws, C, ck, ckey);
     }
   }
-  float* qn = bufs.qn_ptr(B) + size_t(r0) * kd + cq;
-  float* kn = B + bufs.o_kn() + size_t(r0) * kd + cq;
+  using TOut = std::conditional_t<OUT16, bf16, float>;
+  TOut* qn = reinterpret_cast<TOut*>(bufs.qn_ptr(B)) + size_t(r0) * kd + cq;
+  TOut* kn = reinterpret_cast<TOut*>(B + bufs.o_kn()) + size_t(r0) * kd + cq;
   float xq[kPipe] = {}, xk[kPipe] = {};
 #pragma unroll
   for (int k = 0; k < kPipe; ++k)
@@ -476,8 +479,14 @@ __global__ void __launch_bounds__(128, CK > 0 ? 8 : 6)
       if (dim && r < n) {
         const float iq = rsqrtf(((sq[sb][k][0] + sq[sb][k][2]) + (sq[sb][k][1] + sq[sb][k][3])) + 1e-6f);
         const float ik = rsqrtf(((sk[sb][k][0] + sk[sb][k][2]) + (sk[sb][k][1] + sk[sb][k][3])) + 1e-6f);
-        qn[size_t(r) * kd] = xq[k] * iq * inv_sq_dk;
-        kn[size_t(r) * kd] = xk[k] * ik;
+        const float qv = xq[k] * iq * inv_sq_dk, kv = xk[k] * ik;
+        if constexpr (OUT16) {
+          qn[size_t(r) * kd] = __float2bfloat16_rn(qv);
+          kn[size_t(r) * kd] = __float2bfloat16_rn(kv);
+        } else {
+          qn[size_t(r) * kd] = qv;
+          kn[size_t(r) * kd] = kv;
+        }
       }
     }
 #pragma unroll
@@ -1146,7 +1155,7 @@ namespace {
 // strips small in L2; beats 32/64/128 at both 1024 and 8192 rows). Never changes a bit.
 int gdn_conv_prep_rows(int) { return 16; }
 
-template <class TIn>
+template <class TIn, bool OUT16 = false>
 bool launch_gdn_conv_prep(const TIn* mixed, int ld_mixed, const TIn* b, const TIn* a, int ld_ba, const float* conv_w,
                           float* win, size_t win_stride, int win_sel, int win_out_sel, GdnBufs bufs, int bufs_sel,
                           const float* A_log, const float* dt_bias, const DevParams* P, int rows, cudaStream_t st,
@@ -1159,13 +1168,13 @@ bool launch_gdn_conv_prep(const TIn* mixed, int ld_mixed, const TIn* b, const TI
   if (snap_row < 0 || snap_row > rows) snap_sel = -1;
   const dim3 grid(d.nk + ceil_div(d.nv * d.dv, 128) + 1, ceil_div(rows, r_step));
   if (d.ck == 4)
-    k_gdn_conv_prep<4, TIn><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
-                                                   win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, r_step,
-                                                   snap_sel, snap_row);
+    k_gdn_conv_prep<4, TIn, OUT16><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride,
+                                                          win_sel, win_out_sel, bufs, bufs_sel, A_log, dt_bias, P,
+                                                          rows, r_step, snap_sel, snap_row);
   else
-    k_gdn_conv_prep<0, TIn><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
-                                                   win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, r_step,
-                                                   snap_sel, snap_row);
+    k_gdn_conv_prep<0, TIn, OUT16><<<grid, 128, 0, st>>>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride,
+                                                          win_sel, win_out_sel, bufs, bufs_sel, A_log, dt_bias, P,
+                                                          rows, r_step, snap_sel, snap_row);
   return true;
 }
 }  // namespace
@@ -1184,6 +1193,24 @@ bool gdn_conv_prep(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a
                    int snap_sel, int snap_row, int r_step) {
   return launch_gdn_conv_prep(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel, win_out_sel, bufs,
                               bufs_sel, A_log, dt_bias, P, rows, st, snap_sel, snap_row, r_step);
+}
+
+bool gdn_conv_prep_out16(const float* mixed, int ld_mixed, const float* b, const float* a, int ld_ba,
+                         const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
+                         GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
+                         int rows, cudaStream_t st, int snap_sel, int snap_row, int r_step) {
+  return launch_gdn_conv_prep<float, true>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                           win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, st, snap_sel,
+                                           snap_row, r_step);
+}
+
+bool gdn_conv_prep_out16(const bf16* mixed, int ld_mixed, const bf16* b, const bf16* a, int ld_ba,
+                         const float* conv_w, float* win, size_t win_stride, int win_sel, int win_out_sel,
+                         GdnBufs bufs, int bufs_sel, const float* A_log, const float* dt_bias, const DevParams* P,
+                         int rows, cudaStream_t st, int snap_sel, int snap_row, int r_step) {
+  return launch_gdn_conv_prep<bf16, true>(mixed, ld_mixed, b, a, ld_ba, conv_w, win, win_stride, win_sel,
+                                          win_out_sel, bufs, bufs_sel, A_log, dt_bias, P, rows, st, snap_sel,
+                                          snap_row, r_step);
 }
 
 namespace {

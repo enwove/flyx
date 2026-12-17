@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/gemm_blocks_impl.cuh"
 #include "backends/cuda/variants/prefill_shapes.h"
 #include "flyx/gemm_tables.inc"
@@ -563,6 +564,26 @@ void gemm_blocks_staged(const BlockMat& W, int K, float* y, int ldy, int rows, b
   else if (W.q8) gemm_blocks_round_q8(W, K, y, ldy, rows, accumulate, L);
   else if (!ops.skinny(default_config(tuning, W.rows, rows), W, K, y, ldy, rows, accumulate, L)) unfit(W.rows, rows);
   if (bias) add_bias(y, ldy, bias, rows, W.rows, L.st);
+}
+
+// A Q8_0 pass's sums rounded to bf16 as option q8_tma's kernel stores them (a gated delta net's in-projection in a
+// prefill pass, gdn_layer): every route above gives a Q8_0 pass of 8-bit inputs the same float32 sums
+// (k_gemm_blocks_q8's at the shape's runs, gemm_blocks_q8_runs), so this is gemm_blocks_staged then round_rows_bf16,
+// without the float32 rows' bytes.
+bool gemm_blocks_q8_0_bf16_takes(const BlockMat& W, int K, int rows, const Launch& L) {
+  if (rows <= 16 || W.dtype != FLYX_DT_GGML_Q8_0 || !W.q8 || !W.data || !W.scales || W.rows < 1 || K % kWindow != 0 ||
+      !L.scratch || !opts(L).q8_tma || !gemm_q8_0_tma_supported())
+    return false;
+  const Scratch& sc = *L.scratch;
+  const auto aligned = [](const void* v, uintptr_t mask) { return v && (reinterpret_cast<uintptr_t>(v) & mask) == 0; };
+  return aligned(sc.q8, 15) && aligned(sc.q8_scale, 15) && aligned(W.data, 15) && aligned(W.scales, 7);
+}
+
+bool gemm_blocks_staged_q8_0_bf16(const BlockMat& W, int K, bf16* y16, int ld_y, int rows, const Launch& L) {
+  if (!y16 || !gemm_blocks_q8_0_bf16_takes(W, K, rows, L)) return false;
+  const Scratch& sc = scratch(L);
+  return gemm_q8_0_tma_bf16(sc.q8, sc.q8_scale, W.data, W.scales, y16, ld_y, rows, W.rows, K,
+                            gemm_blocks_q8_runs(opts(L).tuning, W.rows, K), L.st);
 }
 
 // The runs in launches: alone, or two or three neighbours in one where a round's launch takes them.  The fewest

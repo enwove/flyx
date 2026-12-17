@@ -4,6 +4,7 @@
 #include <cstdlib>
 
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gdn_prefill_fast.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -21,6 +22,10 @@ bool moe_w4a4_supported() { return false; }
 bool gemm_q8_0_tma_supported() { return false; }
 bool gemm_q8_0_tma(const int8_t*, const float*, const uint8_t*, const uint16_t*, int, int, float*, int, int, bool, int,
                    cudaStream_t, int) {
+  return false;
+}
+bool gemm_q8_0_tma_bf16(const int8_t*, const float*, const uint8_t*, const uint16_t*, bf16*, int, int, int, int, int,
+                        cudaStream_t, int) {
   return false;
 }
 bool gemm_q8_0_tma_hc_mix(const int8_t*, const float*, const uint8_t*, const uint16_t*, const float*, const float*,
