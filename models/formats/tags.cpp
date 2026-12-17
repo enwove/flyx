@@ -56,12 +56,12 @@ void TaggedParser::run(std::vector<OutputEvent>* ev, bool final) {
         buf_.erase(0, b == std::string::npos ? buf_.size() : b);
         if (buf_.empty()) return;
         if (syntax_.thinking && n_calls_ == 0 && !think_started_) {
-          if (buf_.compare(0, kThinkStart.size(), kThinkStart) == 0) {  // the model opened a think block itself
+          if (buf_.starts_with(kThinkStart)) {  // the model opened a think block itself
             buf_.erase(0, kThinkStart.size());
             mode_ = kThink;
             continue;
           }
-          if (!final && kThinkStart.substr(0, buf_.size()) == buf_) return;  // could still become <think>
+          if (!final && kThinkStart.starts_with(buf_)) return;  // could still become <think>
         }
         text_started_ = true;
       }

@@ -13,6 +13,26 @@
 
 namespace flyx::models::formats {
 
+inline bool has(std::string_view s, std::string_view what) { return s.find(what) != std::string_view::npos; }
+
+inline bool is_ascii_space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+inline bool is_ascii_digit(char c) { return c >= '0' && c <= '9'; }
+
+inline std::string fn_name(const interfaces::ojson& fn) {
+  return fn.contains("name") && fn["name"].is_string() ? fn["name"].get<std::string>() : "";
+}
+
+// The arguments' schema: the tool's parameters; anything when it opts out of strictness.
+inline interfaces::ojson arguments_schema(const interfaces::ojson& fn) {
+  if (fn.contains("strict") && fn["strict"].is_boolean() && !fn["strict"].get<bool>()) return {{"type", "object"}};
+  for (const char* key : {"parameters", "input_schema"})
+    if (fn.contains(key) && (fn[key].is_object() || fn[key].is_boolean())) return fn[key];
+  return {{"type", "object"}};
+}
+
 inline std::string dump_safe(const interfaces::ojson& j) {
   return j.dump(-1, ' ', false, interfaces::ojson::error_handler_t::replace);
 }

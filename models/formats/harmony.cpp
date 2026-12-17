@@ -21,8 +21,6 @@ constexpr std::string_view kFunctions = "functions.", kTo = "to=", kFinal = "fin
 // (<|start|>assistant to=functions.NAME<|channel|>analysis<|message|>) or its channel, has another.
 constexpr std::string_view kAnalysisHeader = "<|start|>assistant<|channel|>analysis<|message|>";
 
-bool has(std::string_view s, std::string_view what) { return s.find(what) != std::string_view::npos; }
-
 // The word of a header after its first `key`, up to a space or a control token: where `key` is (npos: not in the
 // header) and where the word stops (npos: at the header's end, so that more text may lengthen it).
 struct Word {

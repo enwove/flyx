@@ -16,6 +16,7 @@
 #include "models/formats/gemma4.h"
 #include "models/formats/harmony.h"
 #include "models/formats/inkling2.h"
+#include "models/formats/parse_util.h"
 #include "models/formats/qwen35.h"
 #include "models/formats/tags.h"
 
@@ -24,8 +25,6 @@ namespace {
 
 // The formats with a renderer of their own.
 const Family* const kFamilies[] = {&kQwen35};
-
-bool has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
 
 // Text as generated, nothing held back or renamed.
 class PlainParser : public interfaces::OutputParser {

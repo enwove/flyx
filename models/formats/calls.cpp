@@ -540,79 +540,41 @@ class JsonCallStream final : public CallStream {
   void step(bool final, std::vector<OutputEvent>* out) {
     if (state_ == kHeader) {
       size_t p = 0;
-      skip_ws(buf_, &p);
-      if (p >= buf_.size()) return;
-      if (buf_[p] != '{') {
-        state_ = kBufferAll;
-        return;
-      }
-      ++p;
-      skip_ws(buf_, &p);
-      std::string k1;
-      const StrScan r1 = scan_json_string(buf_, &p, &k1);
-      if (r1 == StrScan::kNeedMore) return;
-      if (r1 == StrScan::kInvalid || k1 != "name") {
-        state_ = kBufferAll;
-        return;
-      }
-      skip_ws(buf_, &p);
-      if (p >= buf_.size()) return;
-      if (buf_[p] != ':') {
-        state_ = kBufferAll;
-        return;
-      }
-      ++p;
-      skip_ws(buf_, &p);
-      std::string fn;
-      const StrScan rv = scan_json_string(buf_, &p, &fn);
-      if (rv == StrScan::kNeedMore) return;
-      if (rv == StrScan::kInvalid || fn.empty()) {
-        state_ = kBufferAll;
-        return;
-      }
-      skip_ws(buf_, &p);
-      if (p >= buf_.size()) return;
-      if (buf_[p] == '}') {
-        // No arguments to stream: buffer so finish() validates trailing text via read_json_call.
-        state_ = kBufferAll;
-        return;
-      }
-      if (buf_[p] != ',') {
-        state_ = kBufferAll;
-        return;
-      }
-      ++p;
-      skip_ws(buf_, &p);
-      std::string k2;
-      const StrScan r2 = scan_json_string(buf_, &p, &k2);
-      if (r2 == StrScan::kNeedMore) return;
-      if (r2 == StrScan::kInvalid || (k2 != "arguments" && k2 != "parameters")) {
-        state_ = kBufferAll;
-        return;
-      }
-      skip_ws(buf_, &p);
-      if (p >= buf_.size()) return;
-      if (buf_[p] != ':') {
-        state_ = kBufferAll;
-        return;
-      }
-      ++p;
-      skip_ws(buf_, &p);
-      if (p >= buf_.size()) return;
-      if (buf_[p] != '{') {
-        // Stringified JSON arguments, null, or invalid: let finish() handle via read_json_call.
-        state_ = kBufferAll;
-        return;
-      }
+      std::string k1, fn, k2;
+      auto bail = [&] { state_ = kBufferAll; };
+      auto need_char = [&](char c) -> int {
+        skip_ws(buf_, &p);
+        if (p >= buf_.size()) return 0;
+        if (buf_[p] != c) return bail(), -1;
+        ++p;
+        return 1;
+      };
+      auto need_str = [&](std::string* s) -> int {
+        skip_ws(buf_, &p);
+        const StrScan r = scan_json_string(buf_, &p, s);
+        if (r == StrScan::kNeedMore) return 0;
+        if (r == StrScan::kInvalid) return bail(), -1;
+        return 1;
+      };
+      if (need_char('{') <= 0) return;
+      if (need_str(&k1) <= 0) return;
+      if (k1 != "name") return bail();
+      if (need_char(':') <= 0) return;
+      if (need_str(&fn) <= 0) return;
+      if (fn.empty()) return bail();
+      // Only `,` streams arguments; `}` (no arguments) or anything else buffers for finish() -> read_json_call.
+      if (need_char(',') <= 0) return;
+      if (need_str(&k2) <= 0) return;
+      if (k2 != "arguments" && k2 != "parameters") return bail();
+      if (need_char(':') <= 0) return;
+      // Non-object arguments (stringified JSON, null, invalid) buffer for finish() -> read_json_call.
+      if (need_char('{') <= 0) return;
       // Peek at the first non-whitespace byte inside the arguments object: an empty object (`}`) has nothing to
       // stream, and anything other than a JSON key quote (`"`) is malformed JSON that must stay text via read_json_call.
-      size_t q = p + 1;
+      size_t q = p;
       skip_ws(buf_, &q);
       if (q >= buf_.size()) return;
-      if (buf_[q] != '"') {
-        state_ = kBufferAll;
-        return;
-      }
+      if (buf_[q] != '"') return bail();
       name_ = std::move(fn);
       started_ = true;
       emit_start(out, name_);
@@ -622,7 +584,7 @@ class JsonCallStream final : public CallStream {
       in_str_ = false;
       esc_ = false;
       scan_ = 0;
-      buf_.erase(0, p + 1);
+      buf_.erase(0, p);
       raw_.clear();
       state_ = kStreamArgs;
     }

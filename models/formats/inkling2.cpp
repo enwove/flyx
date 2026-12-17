@@ -23,9 +23,8 @@ constexpr std::array kReplyMarkers = {kMsgModel, kContentThinking, kContentText,
 bool parse_inkling2_tool_call(const std::string& body, const std::string& recipient, interfaces::ToolCall* out) {
   const ojson j = interfaces::parse_json(body);
   if (!j.is_object()) return false;
-  std::string name;
-  if (j.contains("name") && j["name"].is_string()) name = j["name"].get<std::string>();
-  else name = recipient;
+  std::string name = fn_name(j);
+  if (name.empty()) name = recipient;
   if (name.empty()) return false;
   ojson args = ojson::object();
   const char* arg_key = j.contains("args") ? "args" : (j.contains("arguments") ? "arguments" : nullptr);
@@ -85,7 +84,7 @@ class Inkling2Parser final : public interfaces::OutputParser {
 
   bool try_enter_content(size_t pos) {
     auto take = [&](std::string_view tag, Mode next) {
-      if (buf_.compare(pos, tag.size(), tag) != 0) return false;
+      if (!std::string_view(buf_).substr(pos).starts_with(tag)) return false;
       buf_.erase(0, pos + tag.size());
       mode_ = next;
       if (next == kToolJson) call_buf_.clear();
@@ -96,6 +95,16 @@ class Inkling2Parser final : public interfaces::OutputParser {
   }
 
   void run(std::vector<OutputEvent>* ev, bool final) {
+    auto is_prefix_of = [&](std::initializer_list<std::string_view> tags) {
+      for (std::string_view tag : tags)
+        if (buf_.size() < tag.size() && tag.starts_with(buf_)) return true;
+      return false;
+    };
+    auto emit_body = [&](std::string_view piece) {
+      if (mode_ == kThinking) push_text(ev, OutputEvent::kReasoning, piece);
+      else if (mode_ == kText) push_text(ev, OutputEvent::kContent, piece);
+      else call_buf_.append(piece);
+    };
     while (!buf_.empty() || (final && mode_ == kToolJson && !call_buf_.empty())) {
       if (mode_ == kIdle) {
         if (buf_.starts_with(kEndSampling)) {
@@ -128,15 +137,9 @@ class Inkling2Parser final : public interfaces::OutputParser {
           continue;
         }
         // buf_ starts with '<': wait if it could complete a known Inkling-2 control token.
-        if (!final) {
-          const auto is_prefix = [&](std::string_view tag) {
-            return buf_.size() < tag.size() && tag.starts_with(buf_);
-          };
-          if (is_prefix(kMsgModel) || is_prefix(kContentThinking) || is_prefix(kContentText) ||
-              is_prefix(kContentToolError) || is_prefix(kContentInvokeText) || is_prefix(kContentInvokeJson) ||
-              is_prefix(kEndMessage) || is_prefix(kEndSampling))
-            return;
-        }
+        if (!final && is_prefix_of({kMsgModel, kContentThinking, kContentText, kContentToolError, kContentInvokeText,
+                                    kContentInvokeJson, kEndMessage, kEndSampling}))
+          return;
         push_text(ev, OutputEvent::kContent, "<");
         buf_.erase(0, 1);
         continue;
@@ -158,14 +161,9 @@ class Inkling2Parser final : public interfaces::OutputParser {
           buf_.erase(0, lt);
         }
         if (try_enter_content(0)) continue;
-        if (!final) {
-          const auto is_prefix = [&](std::string_view tag) {
-            return buf_.size() < tag.size() && tag.starts_with(buf_);
-          };
-          if (is_prefix(kContentThinking) || is_prefix(kContentText) || is_prefix(kContentToolError) ||
-              is_prefix(kContentInvokeText) || is_prefix(kContentInvokeJson) || is_prefix(kEndSampling))
-            return;
-        }
+        if (!final && is_prefix_of({kContentThinking, kContentText, kContentToolError, kContentInvokeText,
+                                    kContentInvokeJson, kEndSampling}))
+          return;
         if (buf_.starts_with(kEndSampling)) {
           buf_.erase(0, kEndSampling.size());
           recipient_.clear();
@@ -184,13 +182,8 @@ class Inkling2Parser final : public interfaces::OutputParser {
       const size_t end_smp = buf_.find(kEndSampling);
       size_t stop = std::min(end_msg, end_smp);
       if (stop != std::string::npos) {
-        const std::string_view piece(buf_.data(), stop);
-        if (mode_ == kThinking) push_text(ev, OutputEvent::kReasoning, piece);
-        else if (mode_ == kText) push_text(ev, OutputEvent::kContent, piece);
-        else {
-          call_buf_.append(piece);
-          emit_tool_json(ev);
-        }
+        emit_body(std::string_view(buf_.data(), stop));
+        if (mode_ == kToolJson) emit_tool_json(ev);
         const size_t tag_len = (stop == end_msg) ? kEndMessage.size() : kEndSampling.size();
         buf_.erase(0, stop + tag_len);
         recipient_.clear();
@@ -201,10 +194,7 @@ class Inkling2Parser final : public interfaces::OutputParser {
       const size_t keep = final ? 0 : max_partial_tail(buf_, {kEndMessage, kEndSampling});
       const size_t safe = buf_.size() - keep;
       if (safe > 0) {
-        const std::string_view piece(buf_.data(), safe);
-        if (mode_ == kThinking) push_text(ev, OutputEvent::kReasoning, piece);
-        else if (mode_ == kText) push_text(ev, OutputEvent::kContent, piece);
-        else call_buf_.append(piece);
+        emit_body(std::string_view(buf_.data(), safe));
         buf_.erase(0, safe);
       }
       if (final && mode_ == kToolJson) {
@@ -222,13 +212,6 @@ class Inkling2Parser final : public interfaces::OutputParser {
   std::string call_buf_;
   int n_calls_ = 0;
 };
-
-ojson arguments_schema(const ojson& fn) {
-  if (fn.contains("strict") && fn["strict"].is_boolean() && !fn["strict"].get<bool>()) return {{"type", "object"}};
-  for (const char* key : {"parameters", "input_schema"})
-    if (fn.contains(key) && (fn[key].is_object() || fn[key].is_boolean())) return fn[key];
-  return {{"type", "object"}};
-}
 
 // A section's text: anything but the two markers that end a section for the parser, spelled out in ordinary tokens
 // (as tokens no text holds them: inkling2_reply_tokens, and the stop token).  The markers that open one are text
@@ -265,12 +248,12 @@ ojson json_text_section(const ojson& schema) {
 // there, where the grammar takes its token and the parser reads the reply's own.
 bool holds_reply_marker(std::string_view name) {
   for (std::string_view marker : kReplyMarkers)
-    if (name.find(marker) != std::string_view::npos) return true;
+    if (has(name, marker)) return true;
   return false;
 }
 
 ojson call_section(const ojson& fn) {
-  const std::string name = fn.contains("name") && fn["name"].is_string() ? fn["name"].get<std::string>() : "";
+  const std::string name = fn_name(fn);
   const std::string quoted = dump_safe(ojson(name));
   return {{"type", "tag"},
           {"begin", "<|message_model|>" + name + "<|content_invoke_tool_json|>{\"name\":" + quoted + ",\"args\":"},
@@ -281,9 +264,7 @@ ojson call_section(const ojson& fn) {
 }  // namespace
 
 bool is_inkling2_template(std::string_view source) {
-  return source.find(kMsgModel) != std::string_view::npos &&
-         source.find(kContentThinking) != std::string_view::npos &&
-         source.find(kEndMessage) != std::string_view::npos;
+  return has(source, kMsgModel) && has(source, kContentThinking) && has(source, kEndMessage);
 }
 
 std::vector<std::string> inkling2_reply_tokens() {
@@ -301,8 +282,7 @@ std::string inkling2_reply_grammar(const std::vector<ojson>& tools, const ReplyR
     ojson call_tags = ojson::array();
     for (const auto& t : tools) {
       const ojson* fn = function_of(t);
-      const std::string fname =
-          fn && fn->contains("name") && (*fn)["name"].is_string() ? (*fn)["name"].get<std::string>() : "";
+      const std::string fname = fn ? fn_name(*fn) : "";
       // A tool no reply could call and be read back is not among the calls, as one that is no function is not.
       if (!fn || holds_reply_marker(fname) || (rules.tools == ReplyRules::kForced && fname != rules.forced)) continue;
       call_tags.push_back(call_section(*fn));
