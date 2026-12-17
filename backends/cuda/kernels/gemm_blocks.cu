@@ -582,6 +582,7 @@ bool gemm_blocks_q8_0_bf16_takes(const BlockMat& W, int K, int rows, const Launc
 bool gemm_blocks_staged_q8_0_bf16(const BlockMat& W, int K, bf16* y16, int ld_y, int rows, const Launch& L) {
   if (!y16 || !gemm_blocks_q8_0_bf16_takes(W, K, rows, L)) return false;
   const Scratch& sc = scratch(L);
+  if (try_gemm_i8_row_tma<true>(sc, W, K, nullptr, y16, ld_y, rows, false, L)) return true;
   return gemm_q8_0_tma_bf16(sc.q8, sc.q8_scale, W.data, W.scales, y16, ld_y, rows, W.rows, K,
                             gemm_blocks_q8_runs(opts(L).tuning, W.rows, K), L.st);
 }
