@@ -77,6 +77,10 @@ void gemm(const float* x, int ldx, const Lin& W, int N, int K, float* y, int ldy
     return add_b();
   }
   if (W.packed()) {
+    if (W.blk.size() == 1 && !bias) {
+      gemm_blocks(x, ldx, W.blk[0], K, y, ldy, rows, accumulate, L);
+      return;
+    }
     blocks_stage(x, ldx, K, rows, L, W.blk[0].q8);
     return gemm_packed(W, K, y, ldy, rows, accumulate, L, bias);
   }

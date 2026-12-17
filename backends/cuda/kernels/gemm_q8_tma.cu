@@ -1650,9 +1650,11 @@ bool gemm_q8_0_tma_hc_mix_wide16(const int8_t* A, const float* a_scale, const ui
   return true;
 }
 
-// Wave 12B: K = 256 per-row INT8 HC mix.  Repacks A (float32 block scales) and W (binary16 block scales) in one pass
-// each into tmp_a / tmp_as and tmp_w / tmp_ws, then launches the 64 x 64 TMA kernel.  STAGE_Q8 instances handle both
-// writing x and skipping dead x when only q8_out is read by the next block.
+// Wave 12B/13C: K = 256 per-row INT8 HC mix.  Repacks W (binary16 block scales) and, when A_q8 is non-null, A (float32
+// block scales) in one pass each into tmp_w / tmp_ws and tmp_a / tmp_as, then launches the 64 x 64 TMA kernel.  When
+// A_q8 and a_scale are both null, tmp_a / tmp_as already hold per-row INT8 A and row scales (from
+// gemm_i8_row_tma_hc_down_split), skipping the A repack.  STAGE_Q8 instances handle both writing x and skipping dead x
+// when only q8_out is read by the next block.
 bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, const uint8_t* W_q8,
                                    const uint16_t* w_scale, const bf16* wide16, const float* norm_w,
                                    float norm_offset, const float* inv_rms, float* x, int M, int streams, int H,
@@ -1660,11 +1662,12 @@ bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, con
                                    cudaStream_t st, int8_t* q8_out, float* q8_scale_out) {
   const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
   const int64_t N = int64_t(streams) * H;
-  if (K != 256 || M < 1 || streams < 1 || H < 1 || (!x && !q8_out) || !A_q8 || !a_scale || !W_q8 || !w_scale ||
+  const bool repack_a = A_q8 != nullptr;
+  if (K != 256 || M < 1 || streams < 1 || H < 1 || (!x && !q8_out) ||
+      (repack_a ? (!a_scale || !al16(A_q8) || !al16(a_scale)) : (a_scale != nullptr)) || !W_q8 || !w_scale ||
       !wide16 || !norm_w || !inv_rms || !tmp_a || !tmp_as || !tmp_w || !tmp_ws || N + 64 > INT32_MAX ||
-      (M + 63) / 64 > 65535 || !al16(A_q8) || !al16(W_q8) || !al16(a_scale) ||
-      (reinterpret_cast<uintptr_t>(w_scale) & 7) || !al16(tmp_a) || !al16(tmp_as) || !al16(tmp_w) ||
-      !al16(tmp_ws) || !gemm_q8_0_tma_supported())
+      (M + 63) / 64 > 65535 || !al16(W_q8) || (reinterpret_cast<uintptr_t>(w_scale) & 7) || !al16(tmp_a) ||
+      !al16(tmp_as) || !al16(tmp_w) || !al16(tmp_ws) || !gemm_q8_0_tma_supported())
     return false;
   // x staged in 8 bits: whole groups of 32, and outputs disjoint from the per-row A codes / scales the kernel reads
   // while other CTAs write them (tmp_a / tmp_as, not the original Q8_0 inputs the repack already consumed).
@@ -1675,10 +1678,11 @@ bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, con
       return pa + a_bytes <= pb || pb + b_bytes <= pa;
     };
     const size_t codes = size_t(M) * size_t(H), a_codes = size_t(M) * size_t(K);
+    const size_t a_sc_bytes = size_t(M) * sizeof(float);
     if (!q8_scale_out || H % 32 || !al16(q8_out) || (reinterpret_cast<uintptr_t>(q8_scale_out) & 3) ||
         !disjoint(q8_out, codes, tmp_a, a_codes) ||
-        !disjoint(q8_scale_out, codes / 32 * sizeof(float), tmp_as, a_codes / 32 * sizeof(float)) ||
-        !disjoint(q8_out, codes, tmp_as, a_codes / 32 * sizeof(float)) ||
+        !disjoint(q8_scale_out, codes / 32 * sizeof(float), tmp_as, a_sc_bytes) ||
+        !disjoint(q8_out, codes, tmp_as, a_sc_bytes) ||
         !disjoint(q8_scale_out, codes / 32 * sizeof(float), tmp_a, a_codes))
       return false;
   }
@@ -1688,7 +1692,7 @@ bool gemm_i8_row_tma_hc_mix_wide16(const int8_t* A_q8, const float* a_scale, con
   p.x = x, p.q8_out = q8_out, p.q8_scale_out = q8_scale_out, p.norm_offset = norm_offset;
   p.M = M, p.streams = streams, p.H = H;
   const int rw = int(N);
-  k_q8_row_i8_repack<false><<<unsigned((M + 7) / 8), 256, 0, st>>>(A_q8, a_scale, M, tmp_a, tmp_as);
+  if (repack_a) k_q8_row_i8_repack<false><<<unsigned((M + 7) / 8), 256, 0, st>>>(A_q8, a_scale, M, tmp_a, tmp_as);
   k_q8_row_i8_repack<true><<<unsigned((rw + 7) / 8), 256, 0, st>>>(W_q8, w_scale, rw, tmp_w, tmp_ws);
   const dim3 grid((H + 63) / 64, (M + 63) / 64);
   constexpr size_t smem = kI8MixSmemBytes;

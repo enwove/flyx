@@ -1155,7 +1155,9 @@ inline bool side_by_side(int64_t tiles, int runs, int slots) {
 template <bool OUT_BF16>
 bool try_gemm_i8_row_tma(const Scratch& sc, const BlockMat& W, int K, float* y, bf16* y16, int ldy, int rows,
                          bool accumulate, const Launch& L) {
-  if (rows < 512 || L.round_rows || !opts(L).q8_tma || !gemm_i8_row_tma_supported()) return false;
+  if (rows < 512 || L.round_rows || !opts(L).q8_tma || opts(L).act_group > 32 || opts(L).act_fp4 != 0 ||
+      !gemm_i8_row_tma_supported())
+    return false;
   if (K < 64 || (K & 63) != 0 || W.rows < 1 || !W.data || !W.scales || !sc.q8 || !sc.q8_scale || !sc.run_sums)
     return false;
   if (OUT_BF16 && (accumulate || !y16)) return false;
