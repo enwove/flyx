@@ -206,6 +206,143 @@ __global__ void __launch_bounds__(kMatWarps * 32)
   store_group_key_warp<E>(cache, g, ix.dim, k);
 }
 
+constexpr int kMatPassWarps = 4;
+
+// Multi-row non-tree group materialization reading new keys directly from `proj` (and `cache.raw` only for any
+// incomplete leading group prefix with pos < base), hoisting FP64 rope_inv once per warp before looping over groups.
+// Runs before k_write_index_pass updates `cache.raw` so the leading prefix in `cache.raw` stays untouched; yields
+// bit-identical group keys to the chunked k_write_index + k_materialize_groups loop.
+template <int E>
+__global__ void __launch_bounds__(kMatPassWarps * 32)
+    k_materialize_groups_pass(SparseIndex ix, const float* __restrict__ proj, IndexCache cache, int rows,
+                              const DevParams* p) {
+  const int base = p->position;
+  const int g_first = base / ix.group;
+  const int g_end = min((base + rows) / ix.group, cache.max_groups);
+  const int total_g = g_end - g_first;
+  if (total_g <= 0) return;
+
+  extern __shared__ float sh[];
+  const int lane = threadIdx.x & 31;
+  const int warp = threadIdx.x >> 5;
+  float* wb = sh + size_t(warp) * ix.dim;
+
+  const int raw_w = ix.dim + 3;
+  const int half = ix.rot / 2;
+  const int rope_delta = p->rope_delta;
+  const float mscale = ix.rope.yarn.mscale();
+  double inv[E];
+  float kn_w[E];
+#pragma unroll
+  for (int e = 0; e < E; ++e) {
+    const int d = lane + 32 * e;
+    kn_w[e] = d < ix.dim ? (ix.offset + ix.kn[d]) : 0.f;
+    inv[e] = d < ix.rot ? rope_inv(d % half, ix.rot, ix.theta, ix.rope.yarn) : 0.0;
+  }
+
+  const int step = int(gridDim.x) * kMatPassWarps;
+  for (int wid = int(blockIdx.x) * kMatPassWarps + warp; wid < total_g; wid += step) {
+    const int g = g_first + wid;
+    float sum[E] = {};
+    int coords[3] = {0, 0, 0};
+    for (int j = 0; j < ix.group; ++j) {
+      const int pos = g * ix.group + j;
+      const float* key;
+      if (pos < base) {
+        const int slot = pos % cache.raw_ring;
+        key = cache.raw + size_t(slot) * raw_w;
+        if (j == 0) {
+          for (int a = 0; a < 3; ++a) coords[a] = __float_as_int(key[ix.dim + a]);
+        }
+      } else {
+        const int r = pos - base;
+        key = proj + (size_t(r) * (ix.heads + 1) + ix.heads) * ix.dim;
+        if (j == 0) {
+          const int rpos = pos + rope_delta;
+          for (int a = 0; a < 3; ++a) coords[a] = ix.rope.pos_3d ? ix.rope.pos_3d[3 * r + a] : rpos;
+        }
+      }
+#pragma unroll
+      for (int e = 0; e < E; ++e) {
+        const int d = lane + 32 * e;
+        if (d < ix.dim) sum[e] += key[d];
+      }
+    }
+    float squares = 0.f;
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      sum[e] /= ix.group;
+      squares += sum[e] * sum[e];
+    }
+    const float scale = rsqrtf(warp_sum(squares) / ix.dim + ix.eps);
+    float k[E];
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      const int d = lane + 32 * e;
+      k[e] = d < ix.dim ? sum[e] * scale * kn_w[e] : 0.f;
+      if (d < ix.dim) wb[d] = k[e];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      const int d = lane + 32 * e;
+      if (d >= ix.rot) continue;
+      const int i = d % half;
+      float c, s;
+      rope_cs_inv(coords[axis(i, ix.rope)], inv[e], &c, &s, mscale);
+      k[e] = d < half ? k[e] * c - wb[i + half] * s : k[e] * c + wb[i] * s;
+    }
+    __syncwarp();
+    store_group_key_warp<E>(cache, g, ix.dim, k);
+  }
+}
+
+// Multi-row non-tree query preparation + trailing raw-ring update: hoists FP64 rope_inv and query norm weights once per
+// CTA, computes cos/sin once per row across all ix.heads, and writes only the final min(rows, raw_ring) raw keys into
+// cache.raw (bit-identical proj and final cache.raw state to the chunked k_write_index loop).
+__global__ void k_write_index_pass(SparseIndex ix, float* __restrict__ proj, IndexCache cache, int rows,
+                                   const DevParams* p) {
+  extern __shared__ float sh[];
+  const int d = threadIdx.x;
+  const int half = ix.rot / 2;
+  const int pair_i = d < ix.rot ? (d % half) : 0;
+  const int pair_axis = d < ix.rot ? axis(pair_i, ix.rope) : 0;
+  const double inv = d < ix.rot ? rope_inv(pair_i, ix.rot, ix.theta, ix.rope.yarn) : 0.0;
+  const float mscale = ix.rope.yarn.mscale();
+  const float qw = d < ix.dim ? (ix.offset + ix.qn[d]) : 0.f;
+  const int base = p->position;
+  const int rope_delta = p->rope_delta;
+  const int raw_start = cache.raw_ring > 0 ? max(0, rows - cache.raw_ring) : rows;
+  const int raw_w = ix.dim + 3;
+
+  for (int r = int(blockIdx.x); r < rows; r += int(gridDim.x)) {
+    const int rpos = base + r + rope_delta;
+    int coords[3];
+    for (int a = 0; a < 3; ++a) coords[a] = ix.rope.pos_3d ? ix.rope.pos_3d[3 * r + a] : rpos;
+    float c = 1.f, s = 0.f;
+    if (d < ix.rot) rope_cs_inv(coords[pair_axis], inv, &c, &s, mscale);
+
+    float* row_base = proj + size_t(r) * (ix.heads + 1) * ix.dim;
+    for (int h = 0; h < ix.heads; ++h) {
+      float* src = row_base + size_t(h) * ix.dim;
+      const float raw = d < ix.dim ? src[d] : 0.f;
+      const float scale = rsqrtf(block_sum(raw * raw) / ix.dim + ix.eps);
+      const float v = d < ix.dim ? raw * scale * qw : 0.f;
+      sh[d] = v;
+      __syncthreads();
+      const float out_v = d < ix.rot ? (d < half ? v * c - sh[pair_i + half] * s : v * c + sh[pair_i] * s) : v;
+      if (d < ix.dim) src[d] = out_v;
+    }
+    if (r >= raw_start) {
+      const float* ksrc = row_base + size_t(ix.heads) * ix.dim;
+      const int slot = (base + r) % cache.raw_ring;
+      float* dst = cache.raw + size_t(slot) * raw_w;
+      if (d < ix.dim) dst[d] = ksrc[d];
+      if (d < 3) dst[ix.dim + d] = __int_as_float(coords[d]);
+    }
+  }
+}
+
 template <int E>
 __global__ void __launch_bounds__(kMatWarps * 32)
     k_compact_and_materialize(SparseIndex ix, IndexCache cache, const DevParams* p, const TreeRows* tree) {
@@ -2757,6 +2894,26 @@ void qsa_write_index(SparseIndex ix, float* proj, IndexCache cache, int rows, co
   if (rows <= 0) return;
   const int threads = (ix.dim + 31) / 32 * 32;
   const size_t w_smem = size_t(std::max(threads, ix.dim)) * sizeof(float);
+  if (tree == nullptr && rows > 1) {
+    auto run_pass = [&](auto e_tag) {
+      constexpr int E = decltype(e_tag)::value;
+      if (cache.max_groups > 0) {
+        const int max_new = std::min(cache.max_groups, (rows + ix.group - 1) / ix.group);
+        const int blocks = std::min((max_new + kMatPassWarps - 1) / kMatPassWarps, 280);
+        if (blocks > 0) {
+          k_materialize_groups_pass<E><<<blocks, kMatPassWarps * 32, size_t(kMatPassWarps) * ix.dim * sizeof(float), st>>>(
+              ix, proj, cache, rows, p);
+        }
+      }
+      const int q_blocks = std::min(rows, 280);
+      k_write_index_pass<<<q_blocks, threads, w_smem, st>>>(ix, proj, cache, rows, p);
+    };
+    if (ix.dim <= 32) run_pass(std::integral_constant<int, 1>{});
+    else if (ix.dim <= 64) run_pass(std::integral_constant<int, 2>{});
+    else if (ix.dim <= 128) run_pass(std::integral_constant<int, 4>{});
+    else run_pass(std::integral_constant<int, 8>{});
+    return;
+  }
   const bool fuse_single = (rows == 1 && tree == nullptr);
   const int max_step = (tree == nullptr && cache.raw_ring > ix.group) ? (cache.raw_ring - ix.group + 1) : rows;
   auto run_write = [&](auto e_tag) {
