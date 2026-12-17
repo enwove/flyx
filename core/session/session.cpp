@@ -39,7 +39,7 @@ void Session::sequence_freed() {
 std::string Session::build_refusal(int rc, InitFailure* failure) const {
   const char* detail = e_->api()->last_error();
   std::string seq_err = detail && *detail ? detail : "backend allocation failed";
-  if (seq_err.rfind("seq_new: ", 0) == 0) seq_err.erase(0, 9);  // the backend's own: said once, below
+  if (seq_err.starts_with("seq_new: ")) seq_err.erase(0, 9);  // the backend's own: said once, below
   if (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM) {
     if (failure) *failure = rc == FLYX_ERR_OOM ? InitFailure::kBackendOom : InitFailure::kHostOom;
     // Which memory the device was short of when it refused: the process's page-locked memory beside its cap (at the
@@ -408,11 +408,7 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
       const std::string why =
           pos < 0 ? std::string("relayout: snapshot_load") + (detail && *detail ? std::string(": ") + detail : "")
                   : "relayout: the state came back at another position";
-      api->seq_free(seq_);
-      seq_ = nullptr;
-      sequence_freed();
-      release_leases(plan_.size);
-      init_error_ = "the session is between layouts";
+      release_sequence();
       out->ms = os::now_ms() - parked.t0;
       return *err = why + " (the state kept for another layout)", false;
     }
@@ -443,14 +439,26 @@ void Session::abandon(Parked& parked) {
   // cache handed back by its capacity to fail ("the session has no sequence"), turn after turn.  No plan either: no
   // capacity, no bytes, no room it would free (PrefixCache::acquire releases it).
   forget_state();
+  clear_history();
+  plan_ = {};
+  init_error_ = "the session's state was given up: no layout could be made for it";
+  parked = {};
+}
+
+void Session::clear_live_state() {
+  state_pos_ = 0;
+  tokens_.clear();
+  media_.clear();
+  rounds_.forget();
+  cut_checkpoints(0);
+}
+
+void Session::clear_history() {
   history_.clear();
   history_text_.clear();
   history_encoding_ = {};
   history_media_.clear();
   history_images_.clear();
-  plan_ = {};
-  init_error_ = "the session's state was given up: no layout could be made for it";
-  parked = {};
 }
 
 void Session::forget_state() {
@@ -547,8 +555,7 @@ std::vector<int32_t> Session::tokenize(const std::string& text, const std::vecto
     h = history_text.size();
     if (how) *how = said;
   };
-  if (history_media_.empty() && !history_text_.empty() && text.size() >= history_text_.size() &&
-      text.compare(0, history_text_.size(), history_text_) == 0) {
+  if (history_media_.empty() && !history_text_.empty() && text.starts_with(history_text_)) {
     keep(history_, history_text_, history_encoding_, "history kept its tokens");
   } else if (const SnapshotStore::History* st = store_ ? store_->continued_by(text) : nullptr) {
     keep(st->tokens, st->text, st->encoding, "a stored conversation's history kept its tokens");
@@ -573,16 +580,8 @@ std::vector<int32_t> Session::tokenize(const std::string& text, const std::vecto
 void Session::reset_after_error() {
   // The state is unknown after a failure: reset to 0 now, or retry on the next prepare() if rewind fails.
   needs_reset_ = e_->api()->rewind(seq_, 0, 0) != 1;
-  state_pos_ = 0;
-  tokens_.clear();
-  media_.clear();
-  rounds_.forget();
-  history_.clear();
-  history_text_.clear();
-  history_encoding_ = {};
-  history_media_.clear();
-  history_images_.clear();
-  cut_checkpoints(0);
+  clear_live_state();
+  clear_history();
 }
 
 void Session::discard_after_isolation(const std::string& reason) {
@@ -591,11 +590,7 @@ void Session::discard_after_isolation(const std::string& reason) {
     release_sequence();
   } else {
     forget_state();
-    history_.clear();
-    history_text_.clear();
-    history_encoding_ = {};
-    history_media_.clear();
-    history_images_.clear();
+    clear_history();
   }
   plan_ = {};
   init_error_ = reason.empty() ? "residency isolated after torn move" : reason;
@@ -885,11 +880,7 @@ std::optional<int> Session::load_snapshot(const std::vector<int32_t>& prompt, in
     if (store_->load(e_->api(), seq_, *e, anchor, &why, &failed_end) == pos) break;
     if (why.empty()) why = "the restored position did not match its checkpoint";
     if (first_failure.empty()) first_failure = why;
-    state_pos_ = 0;
-    tokens_.clear();
-    media_.clear();
-    rounds_.forget();
-    cut_checkpoints(0);
+    clear_live_state();
     if (e_->api()->rewind(seq_, 0, prompt.front()) != 1) {
       needs_reset_ = true;
       *err = "rewinding after an incomplete snapshot: " + why;
@@ -979,11 +970,6 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       }
     }
     forget_state();
-    cut_checkpoints(0);
-    state_pos_ = 0;
-    tokens_.clear();
-    media_.clear();
-    rounds_.forget();
     *how = "prefix reuse disabled for this request: recomputed from the start";
     return 0;
   }
@@ -1011,13 +997,14 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   auto head_ready = [&]() { return can_replay && api->replay_head(e_->prefill_plan(), seq_, nullptr) == n; };
   auto rewind_failed = [&]() {
     needs_reset_ = true;
-    state_pos_ = 0;
-    tokens_.clear();
-    media_.clear();
-    rounds_.forget();
-    cut_checkpoints(0);
+    clear_live_state();
     *err = std::string("rewind: ") + (api->last_error() ? api->last_error() : "rewind failed");
     return -1;
+  };
+  auto sync_prefix = [&](int pos) {
+    tokens_.resize(size_t(pos));
+    media_ = vision::slice_media_prefix(pm, size_t(pos));
+    rounds_.cut(tokens_.size());
   };
   bool device_reset = false;
 
@@ -1026,9 +1013,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
   if (can_replay) {
     // 1. Live state already at prompt end with matching pre-head vector (e.g., after prefill_only).
     if (common == n && state_pos_ == n && head_ready()) {
-      tokens_.resize(size_t(n));
-      media_ = vision::slice_media_prefix(pm, size_t(n));
-      rounds_.cut(tokens_.size());
+      sync_prefix(n);
       *how = "reused the live prompt-end state at token " + std::to_string(n);
       return n;
     }
@@ -1039,9 +1024,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
       if (r == 1) {
         state_pos_ = n;
         cut_checkpoints(n);
-        tokens_.resize(size_t(n));
-        media_ = vision::slice_media_prefix(pm, size_t(n));
-        rounds_.cut(tokens_.size());
+        sync_prefix(n);
         if (head_ready()) {
           *how = "rolled back to prompt end at token " + std::to_string(n);
           return n;
@@ -1085,9 +1068,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     // A stored snapshot may hold more of the prompt than the live state (any of it but the last token).
     if (auto got = load_snapshot(prompt, n - 1, state_pos_, pm, how, err, false, restart)) return *got;
     *how = state_pos_ == 0 ? (tokens_.empty() ? "cold start" : "nothing reusable") : "continued the live state";
-    tokens_.resize(state_pos_);
-    media_ = vision::slice_media_prefix(pm, size_t(state_pos_));
-    rounds_.cut(tokens_.size());
+    sync_prefix(state_pos_);
     return state_pos_;
   }
   const std::string at = " (prompt differs from the session at token " + std::to_string(shared) + ")";
@@ -1097,9 +1078,7 @@ int Session::prepare(const std::vector<int32_t>& prompt, std::string* how, std::
     if (r == 1) {
       state_pos_ = L;
       cut_checkpoints(L);
-      tokens_.resize(L);
-      media_ = vision::slice_media_prefix(pm, size_t(L));
-      rounds_.cut(tokens_.size());
+      sync_prefix(L);
       // A stored snapshot may hold more of the prompt than the session shares with it (another conversation's).
       if (auto got = load_snapshot(prompt, n - 1, L, pm, how, err, false, restart)) {
         if (*got > 0) *how += at;

@@ -308,6 +308,8 @@ class Session {
                                    std::string* err, bool require_head = false,
                                    const FreshPasses* restart = nullptr);
   void cut_checkpoints(int pos);
+  void clear_live_state();
+  void clear_history();
   // The state, its tokens and checkpoints gone: the session as new (a fresh prefill).
   void forget_state();
   void release_leases(const flyx_seq_size& size);
