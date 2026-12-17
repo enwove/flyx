@@ -1559,11 +1559,11 @@ struct QsaProbabilities {
 
   // Track the FP8 value exponent and rescale the previous output before adding the new tile.
   template <int KSW>
-  __device__ __forceinline__ void rescale(int lane, int key0, int k_end, const float* scales, int& ve,
-                                          float (&o)[KSW][4]) {
+  __device__ __forceinline__ void rescale(int g_lane, const float* scales, int& ve, float (&o)[KSW][4]) {
     float pscale = kQsaPScale, ocorr = 1.f;
     if constexpr (FP8) {
-      const float big = warp_max_nonnegative(lane < KT && key0 + lane < k_end ? scales[lane] : 0.f);
+      // The async copies zero-fill missing V scales, including the tail of each split.
+      const float big = warp_max_nonnegative(fmaxf(scales[g_lane], scales[g_lane + 8]));
       int eb = INT_MIN;
       if (big > 0.f) frexpf(big, &eb);
       if (eb > ve) {
@@ -1580,7 +1580,7 @@ struct QsaProbabilities {
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
       float pe = pv[e];
-      if constexpr (FP8) pe = __fmul_rn(pe, scales[(lane >> 2) + 8 * (e >> 1)]);
+      if constexpr (FP8) pe = __fmul_rn(pe, scales[g_lane + 8 * (e >> 1)]);
       pv[e] = __fmul_rn(pe, pscale);
     }
   }
@@ -1805,7 +1805,7 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
         sync_loader();
       }
 
-      probs.rescale(lane, tile * KT, count, FP8 ? Sc[1] : nullptr, ve, o);
+      probs.rescale(g_lane, FP8 ? Sc[1] : nullptr, ve, o);
       uint32_t bp[2];
       probs.pack(bp);
       kv16(*Vtile)[LD] = FP8 ? Tile0 : Tile1;
@@ -2124,7 +2124,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     __syncwarp();
     convert_fp8(1);
 
-    probs.rescale(lane, tile * KT, count, FP8 ? Sc[1] : nullptr, ve, o);
+    probs.rescale(g_lane, FP8 ? Sc[1] : nullptr, ve, o);
     uint32_t bp[2];
     probs.pack(bp);
 #pragma unroll
@@ -2171,17 +2171,17 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 // count and the layer's splits (qsa_decode_splits: its keep alone), never on the rows beside it (a row's bits are the
 // same at every row count, and a tree's row the bits of decoding its path: q_pos and the cells by tree_depth and
 // tree_slot, as k_qsa_attend_decode_gqa).
-// q and p go into the tensor cores as NP binary16 parts (split_parts, attention_rows_mma's): one (11 significant bits,
-// llama.cpp's fattn-mma-f16) with more than 4 query heads a KV head at head dim 256, three (33 bits, more than
-// float32's 24) elsewhere; K and V are binary16 (FP8: their e4m3 bytes made binary16 exactly), so every product is
-// exact and the sums float32.  The query vectors are scaled by 2^sh (their largest |value| below 2^14) and p by 2^14
+// q and p go into the tensor cores as NP binary16 parts (split_parts, attention_rows_mma's), three by default
+// (33 bits, more than float32's 24).  K and V are binary16 (FP8: their e4m3 bytes made binary16 exactly), so
+// every product is exact and the sums float32.  The query vectors are scaled by 2^sh (their largest |value| below 2^14) and p by 2^14
 // (FP8: p times its key's value scale times 2^(14 - E), E the exponent of the largest value scale of the split's keys
 // so far, the output rescaled exactly when E grows), so the low parts stay normal.
 // Splits > 1: each split writes k_qsa_attend_combine's partial (its maximum, its sum of p, its output unnormalized,
 // the scale undone exactly); an empty split -inf, 0.  One split: the gated output.
-// Launch bounds: NP = 1 as the wide pass (64 registers a thread at HD 256); NP = 2 and 3 hold more parts of q and p.
+// The split decoder carries the cell ring and both score buffers even for one part. Give every part count the
+// same register budget so the one-part kernel can also keep its per-lane scales in registers.
 template <int HD, bool FP8, int NP>
-__global__ void __launch_bounds__(HD / 2, NP == 1 ? 8 : 4) k_qsa_attend_decode_tc_cols(
+__global__ void __launch_bounds__(HD / 2, 4) k_qsa_attend_decode_tc_cols(
     SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
     const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv, const float* __restrict__ gate, int ld,
     float* __restrict__ out, float* __restrict__ part, int first, const DevParams* p, const TreeRows* tree,
@@ -2428,7 +2428,7 @@ __global__ void __launch_bounds__(HD / 2, NP == 1 ? 8 : 4) k_qsa_attend_decode_t
     __syncwarp();
     convert_fp8(1);
 
-    probs.rescale(lane, key0, k_end, FP8 ? Sc[1] : nullptr, ve, o);
+    probs.rescale(g_lane, FP8 ? Sc[1] : nullptr, ve, o);
 
     // P^T in NP parts as B operands, and this warp's columns of O^T += V^T @ P^T (part 0 first).
     uint32_t bp[NP][2];
