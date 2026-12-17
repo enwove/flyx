@@ -69,21 +69,13 @@ __device__ __forceinline__ void cp_async16_l2(void* smem, const void* gmem, bool
   const uint32_t s = saddr_u32(smem);
   asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(s), "l"(gmem), "r"(pred ? 16 : 0));
 }
-// Streaming L2 policy for weights read once per pass (evict first, so A and the down pairs stay warm in L2).
-__device__ __forceinline__ uint64_t l2_evict_first_policy() {
-  uint64_t pol;
-  asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-  return pol;
+// Streaming L2 policy helper (kept using verified L2::128B / standard cp.async on sm_120).
+__device__ __forceinline__ uint64_t l2_evict_first_policy() { return 0ull; }
+__device__ __forceinline__ void cp_async16_evict_first(void* smem, const void* gmem, bool pred, uint64_t) {
+  cp_async16_l2(smem, gmem, pred);
 }
-__device__ __forceinline__ void cp_async16_evict_first(void* smem, const void* gmem, bool pred, uint64_t pol) {
-  const uint32_t s = saddr_u32(smem);
-  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;\n" ::"r"(s), "l"(gmem),
-               "r"(pred ? 16 : 0), "l"(pol));
-}
-__device__ __forceinline__ void cp_async8_evict_first(void* smem, const void* gmem, bool pred, uint64_t pol) {
-  const uint32_t s = saddr_u32(smem);
-  asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], 8, %2, %3;\n" ::"r"(s), "l"(gmem),
-               "r"(pred ? 8 : 0), "l"(pol));
+__device__ __forceinline__ void cp_async8_evict_first(void* smem, const void* gmem, bool pred, uint64_t) {
+  cp_async8(smem, gmem, pred);
 }
 __device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
   asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
