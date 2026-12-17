@@ -556,16 +556,13 @@ void test_gemm_glu(int M, int I, int K) {
 // reach it, as the generator works them out (tools/codegen/gen_gemm_tables.py, the kReach* masks); anywhere else the
 // kernel traps.  So every configuration gemm_config gives (pick_config, what the GPU runs) under each table, for the
 // shapes the tables list and shapes they do not, at every row count, must be in the masks of every architecture whose
-// cubin runs that table: its own (sm_80's also runs the tables of sm_86 and sm_89); the defaults and a table of no
-// architecture, all.  Host data alone, whatever GPU runs the test and whichever build.
+// cubin runs that table (tables::bucket_runs): its own (sm_80's also runs the tables of sm_86, and of sm_89 where the
+// build has no sm_89 cubin); the defaults and a table of no architecture, all.  Host data alone, whatever GPU runs the
+// test and whichever build.
 void test_gemm_tables_compiled() {
   std::printf("every GEMM configuration a tuning table gives is compiled where the table runs\n");
   namespace t = tables;
-  constexpr int kBucketCc[] = {80, 86, 89, 90, 100, 120};  // t::arch_bucket's, then kArchBucketAny
-  auto runs = [&](int bucket, int arch) {                  // whether a cubin of `bucket` runs a table of `arch`
-    if (bucket == t::kArchBucketAny || arch == 0) return true;
-    return arch == kBucketCc[bucket] || (bucket == 0 && (arch == 86 || arch == 89));
-  };
+  auto runs = [&](int bucket, int arch) { return t::bucket_runs(bucket, arch); };  // whether its cubin runs the table
   std::set<std::pair<int, int>> shapes = {{12345, 4096}, {12345, 4160}, {333, 96}};  // shapes no table lists
   for (int i = 0; i < t::kRuleCount; ++i)
     if (t::kRules[i].sku >= 0) shapes.insert({t::kRules[i].n, t::kRules[i].k});

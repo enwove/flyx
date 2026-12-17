@@ -52,7 +52,7 @@ Build outputs in `<build-dir>/bin`: `flyx` (CLI + `flyx serve`; `flyx-server` sy
 | `FLYX_STANDALONE_EXE` | `OFF` | Also build a single-file `flyx-standalone` executable with `cuda` and `cpu_ref` backends linked in. |
 | `FLYX_CUDA_LINEINFO` | `ON` / `OFF` | Emit `-lineinfo` for profilers. |
 | `FLYX_CUDA_COMPRESS` | empty (`nvcc`'s default) / `size` | `nvcc --compress-mode` of the CUDA fatbins. |
-| `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates (`OFF` prunes to active GPU table entries). |
+| `FLYX_TUNE_CANDIDATES` | `ON` / `OFF` | Compile all tuning candidates (`OFF` prunes each cubin to the configurations of the tables it runs, for the architectures in `FLYX_CUDA_ARCHS`). |
 | `FLYX_COMPILER_CACHE` | `ON` (Linux) / `OFF` (Win) | Auto-use `sccache` (C++ & `nvcc`) or `ccache` (C++) if on `PATH`. |
 
 ---

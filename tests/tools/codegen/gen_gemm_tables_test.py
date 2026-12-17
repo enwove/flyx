@@ -46,8 +46,9 @@ inherit = "a"
 """
 
 
-def generate(tables):
-    """The generated header for these tables (name -> TOML text), or the generator's refusal."""
+def generate(tables, archs=None):
+    """The generated header for these tables (name -> TOML text), or the generator's refusal; archs: the build's
+    (--archs, FLYX_CUDA_ARCHS)."""
     with tempfile.TemporaryDirectory() as d:
         paths = []
         for name, text in tables.items():
@@ -56,7 +57,7 @@ def generate(tables):
         out = os.path.join(d, "gemm_tables.inc")
         try:
             with contextlib.redirect_stderr(io.StringIO()):
-                gen.main(["--candidates", CANDIDATES, "--out", out] + paths)
+                gen.main(["--candidates", CANDIDATES, "--out", out] + (["--archs", archs] if archs else []) + paths)
         except SystemExit as e:
             return None, str(e)
         return open(out, encoding="utf-8").read(), None
@@ -1101,5 +1102,34 @@ if text is not None:
         i = next((m for m in skus if m and m.group(1) == owners[0]), None)
         listed = i is not None and re.search(r"kDevices%s\[\] = \{[^}]*\"%s\"" % (i.group(2), re.escape(n)), text)
         check(len(owners) == 1 and bool(listed), f"{n!r} picks {owners[0]} alone", owners)
+
+# A release build compiles each cubin only the configurations of the tables it runs (bucket_accepts): sm_80's takes
+# sm_89's tables only where the build has no sm_89 cubin, and the configurations every cubin's host code instantiates
+# (the any bucket) are the built cubins' together.
+def mt_bits(t):
+    return [int(v.rstrip("u"), 16) for v in re.search(r"kReachBf16Mt\[7\] = \{(.*?)\};", t).group(1).split(", ")]
+
+
+ADA = {"a": 'sku = "a"\narchitectures = ["8.9"]\n' + MT_SHAPE}
+every_t, err = generate(ADA)
+built_t, err2 = generate(ADA, "80-real;89-real;120-real")
+blackwell_t, err3 = generate(ADA, "120-real")
+check(every_t is not None and built_t is not None and blackwell_t is not None, "tables generate for a build's archs",
+      (err, err2, err3))
+if every_t and built_t and blackwell_t:
+    bit = 1 << int(re.search(r"X\((\d+), 4, 16, 2, 3\)", every_t).group(1))
+    has = lambda t: [b for b, v in enumerate(mt_bits(t)) if v & bit]
+    check(has(every_t) == [0, 2, 6], "architectures unknown: sm_89's configuration on sm_80's cubin too", has(every_t))
+    check(has(built_t) == [2, 6], "with an sm_89 cubin built, sm_80's cubin compiles none of sm_89's tables' own",
+          has(built_t))
+    check(has(blackwell_t) == [0, 2], "a build for sm_120 alone instantiates none of sm_89's tables' own",
+          has(blackwell_t))
+    check("case 0: return cc == 0 || cc == 80 || cc == 86;" in built_t and
+          "case 6: return cc == 0 || cc == 80 || cc == 86 || cc == 89 || cc == 120;" in built_t and
+          "case 0: return cc == 0 || cc == 80 || cc == 86 || cc == 89;" in every_t and "case 6: return true;" in every_t,
+          "bucket_runs says which tables each cubin runs")
+    check(gen.parse_built_archs("80-real;89-real;120a-real;120-virtual") == {80, 89, 120} and
+          gen.parse_built_archs("all-major") is None and gen.parse_built_archs("") is None,
+          "FLYX_CUDA_ARCHS parses to compute capabilities, or unknown")
 
 sys.exit(finish("gen_gemm_tables_test"))

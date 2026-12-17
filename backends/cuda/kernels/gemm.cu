@@ -213,8 +213,9 @@ bool gemm_tuning_compiled_for(int tuning, int cc) {
   return true;
 #else
   if (tuning < 0 || tuning >= tables::kSkuCount) return true;
+  // sm_80's cubin also runs sm_86's tables, and sm_89's where the build has no sm_89 cubin (tables::bucket_runs)
   const int sa = tables::kSkuArch[tuning];
-  return sa == 0 || sa == cc || (cc == 80 && (sa == 86 || sa == 89));
+  return sa == 0 || sa == cc || (cc == 80 && tables::bucket_runs(tables::arch_bucket(80), sa));
 #endif
 }
 

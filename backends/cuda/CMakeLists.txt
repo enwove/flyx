@@ -6,7 +6,10 @@
 #   loader/    host: the description bound to blocks, weights onto the device
 #   variants/  tuning tables per GPU, turned into dispatch rules by tools/codegen
 
-# Tuning tables -> generated C++ (configurations to compile, dispatch rules per GPU).
+# Tuning tables -> generated C++ (configurations to compile, dispatch rules per GPU).  --archs: the architectures this
+# build compiles, so that a release build (FLYX_TUNE_CANDIDATES off) compiles each cubin only the configurations the
+# tables it runs reach, and none that only the tables of an architecture it does not build reach (gen_gemm_tables.py
+# bucket_accepts: sm_80's cubin takes sm_89's tables only where there is no sm_89 cubin).
 file(GLOB FLYX_TUNING_TABLES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/variants/*/tables/*.toml)
 set(FLYX_GEN_DIR ${CMAKE_BINARY_DIR}/generated)
 set(FLYX_GEMM_TABLES ${FLYX_GEN_DIR}/flyx/gemm_tables.inc)
@@ -14,7 +17,7 @@ add_custom_command(
   OUTPUT ${FLYX_GEMM_TABLES}
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/codegen/gen_gemm_tables.py
           --candidates ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml --out ${FLYX_GEMM_TABLES}
-          ${FLYX_TUNING_TABLES}
+          "--archs=${FLYX_CUDA_ARCHS}" ${FLYX_TUNING_TABLES}
   DEPENDS ${CMAKE_SOURCE_DIR}/tools/codegen/gen_gemm_tables.py ${CMAKE_CURRENT_SOURCE_DIR}/variants/candidates.toml
           ${FLYX_TUNING_TABLES}
   COMMENT "Generating GEMM tuning tables")

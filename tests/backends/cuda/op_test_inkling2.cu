@@ -2089,11 +2089,7 @@ namespace {
 // in this build for every table this build's cubin runs.
 void test_moe_gate_up_rules() {
   namespace t = tables;
-  constexpr int kBucketCc[] = {80, 86, 89, 90, 100, 120};  // t::arch_bucket's, then kArchBucketAny
-  auto runs = [&](int bucket, int arch) {
-    if (bucket == t::kArchBucketAny || arch == 0) return true;
-    return arch == kBucketCc[bucket] || (bucket == 0 && (arch == 86 || arch == 89));
-  };
+  auto runs = [&](int bucket, int arch) { return t::bucket_runs(bucket, arch); };  // whether its cubin runs the table
   const int arch = compiled_arch();
   int bad = 0;
   for (int tuning = -1; tuning < t::kSkuCount; ++tuning) {

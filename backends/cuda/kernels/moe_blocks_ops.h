@@ -19,7 +19,7 @@ namespace flyx::cuda {
 
 // Whether moe_dp4a configuration `cfg` (FLYX_MOE_DP4A) is compiled for block type `dtype`, op kind (`fused_gate_up`:
 // fused gate|up, `is_down`: down projection, else unfused gate|up), row band (`rows == 1` vs `rows > 1`), and
-// compute capability `cc` (0: union of all architectures).  Original tiles stay compiled everywhere; with
+// compute capability `cc` (0: any the build compiles).  Original tiles stay compiled everywhere; with
 // FLYX_TUNE_CANDIDATES every configuration of kMoeDp4aTypes stays compiled for all ops and rows; else a release build
 // compiles only fused gate|up and down configurations reached by tables on `cc`.
 constexpr bool moe_dp4a_cfg_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2, int cc = 0,
