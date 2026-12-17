@@ -54,7 +54,10 @@ bool round_warps_iq_high(int dtype);
 // every type then Q8_0 (which GGUF files keep for small projections: GDN b and a, attention k and
 // v), and the attention stacks of other types the 27B's files have; the runs after the first are narrow ones
 // (gemm_blocks_round.cu: kStackNextColumns).  Two wide runs gain little or lose (the 27B's gate and up of different
-// types: the second launch costs only its bytes; GDN qkv then z: z a column a turn is slower).
+// types: the second launch costs only its bytes; GDN qkv then z: z a column a turn is slower).  Only rounds of up to
+// tables::kRoundStackRows rows (2) take them: with the narrow runs on the side stream, the 27B's UD-IQ3_XXS decoded
+// 0.6% faster with stacks at 1 row and 0.7% at 2, and no faster at 4 or 8 (gen_gemm_tables.py ROUND_STACK_ROWS), so
+// the configurations of wider rounds are not compiled with a stack's runs.
 using RoundStackFn = bool (*)(int cfg, const BlockMat* W, int K, float* y, int ldy, int rows, bool accumulate,
                               const Launch& L);
 RoundStackFn round_stack_ops_legacy(const int* dtype, int n);

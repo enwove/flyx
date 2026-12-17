@@ -71,10 +71,13 @@ RoundStackFn round_stack_ops(const int* dtype, int n) {
 constexpr int kStackNextColumns = 2048;
 
 // A stack's n runs in one launch: its launcher and the first run's dp4a configuration by the rules (the first run's
-// columns go as they would alone); -1 where the types are not compiled together, a run after the first is wider than
-// kStackNextColumns, or the rules run the first run on the tensor cores.
+// columns go as they would alone); -1 where the types are not compiled together, the round has more rows than
+// stacks are compiled for (tables::kRoundStackRows: in wider rounds the side stream takes the narrow runs as well),
+// a run after the first is wider than kStackNextColumns, or the rules run the first run on the tensor cores.
 int stack_cfg(const BlockMat* W, int n, int rows, const Launch& L, RoundStackFn* launch) {
-  if (n < 2 || n > 3 || rows < 1 || rows > 16 || L.glu || W[0].rows <= 2048 || W[0].rows > 65536) return -1;
+  if (n < 2 || n > 3 || rows < 1 || rows > tables::kRoundStackRows || L.glu || W[0].rows <= 2048 ||
+      W[0].rows > 65536)
+    return -1;
   int dtype[3];
   for (int i = 0; i < n; ++i) {
     if (!W[i].q8 || (i > 0 && W[i].rows > kStackNextColumns)) return -1;

@@ -1908,8 +1908,9 @@ bool round_warps_of(int dtype) {
   return ((dtype == Fs::kDtype && WarpsType<Fs>::kTakes) || ...);
 }
 
-// Whether a rule of a table this build's cubins run (or the defaults) dispatches a stack (2048 < N <= 65536) on type
-// `dtype` to dp4a configuration cfg (exact first-match reachability from gen_gemm_tables.py, excluding windowed S == 2).
+// Whether a rule of a table this build's cubins run (or the defaults) dispatches a stack (2048 < N <= 65536, a round
+// of at most tables::kRoundStackRows rows) on type `dtype` to dp4a configuration cfg (exact first-match reachability
+// from gen_gemm_tables.py, excluding windowed S == 2).
 constexpr bool round_cfg_ruled(int dtype, int cfg) {
   const int di = tables::ggml_type_index(dtype);
   return di >= 0 && (tables::kReachRoundStack[tables::kArchBucketAny][di] & (1u << cfg)) != 0;

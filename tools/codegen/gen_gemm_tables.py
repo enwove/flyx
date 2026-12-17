@@ -166,6 +166,12 @@ ROUND_DEFAULTS = {"warps": 8, "staged": 0, "parts": 1}  # a block of 8 warps; th
 WARPS_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
 WARPS8_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K"})
 ROUND_ROWS = (1, 2, 4, 8, 12, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
+# The most rows of a round whose stack of runs of different types goes in one launch (gemm_blocks_round.cu
+# stack_cfg; kRoundStackRows): only those rounds' configurations are compiled with a stack's runs after the first.
+# Qwen3.8-27B UD-IQ3_XXS on an RTX 5070 Ti (stacks=0 against the default, 4 runs each way): 1 row +0.6%, 2 rows
+# +0.7% decode with the stack, 4 and 8 rows none (the side stream takes the narrow runs as well); the stacks of
+# rounds of 3 to 16 rows were 55 of the 70 MB (uncompressed, sm_80/89/120) of the stack kernels' code.
+ROUND_STACK_ROWS = 2
 
 
 def round_key(d: dict) -> tuple:
@@ -1071,7 +1077,8 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=No
                             if (not types or dt in types) and lo <= rows <= hi and n <= nmax:
                                 blocks_q8[bi][di] |= 1 << cfg
                                 break
-        # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128 and stack at 2048 < N <= 65536 with S != 2)
+        # blocks_round (exact first-match, plus GLU at rows == 1 & N >= 128 and stack at 2048 < N <= 65536 with S != 2
+        # in rounds of at most ROUND_STACK_ROWS rows)
         for sid in bskus:
             rr = resolve(sid, "blocks_round")
             ns = sorted({1, 128, 2049, 65536, INF} | {v for _, _, _, nmin, nmax, _, _ in rr for v in (nmin + 1, nmax, nmax + 1) if v <= INF})
@@ -1084,7 +1091,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, built=No
                                 if eng == 0:
                                     round_dp4a[bi][di] |= 1 << cfg
                                     r_cfg, _, _, _, s_cfg, p_cfg = c.rounds[cfg]
-                                    if 2048 < n <= 65536 and s_cfg != 2:
+                                    if 2048 < n <= 65536 and s_cfg != 2 and rows <= ROUND_STACK_ROWS:
                                         round_stack[bi][di] |= 1 << cfg
                                     if rows == 1 and n >= 128 and s_cfg != 2 and p_cfg == 1 and r_cfg <= 4:
                                         round_glu[bi][di] |= 1 << cfg
@@ -1341,6 +1348,8 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
             out.append("    {" + ", ".join(f"{v:#x}u" for v in row) + "},")
         out.append("};")
     emit_mat("kReachRoundDp4a", reach["round_dp4a"])
+    out.append(f"// The most rows of a round whose stack of runs goes in one launch (ROUND_STACK_ROWS; kReachRoundStack's).")
+    out.append(f"inline constexpr int kRoundStackRows = {ROUND_STACK_ROWS};")
     emit_mat("kReachRoundStack", reach["round_stack"])
     emit_mat("kReachRoundGlu", reach["round_glu"])
     emit_mat("kReachRoundTc", reach["round_tc"])  # bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8 9:split1_16 10:warps8_8 11:warps8_16
