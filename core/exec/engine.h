@@ -549,6 +549,10 @@ class Engine {
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   bool record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   bool uses_kv_indexer() const { return kv_config_.indexer.has_value(); }
+  // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes over the model's routed
+  // blocks), for the expert swaps that trade it; 0 for a model without routed experts.  Neither the steady decode
+  // budget nor the sessions' room counts it.
+  uint64_t decode_pool_fragment_room() const;
   int unified_decode_round_width() const;
   int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,

@@ -1276,9 +1276,14 @@ void launch_embed(const int* tokens, const BlockMat& W, int H, float* x, int row
 
 template <class F>
 void launch_dots(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
-                 const float* x, int ldx, int rows, cudaStream_t st) {
-  k_dots_blocks<F><<<dim3(rows, ceil_div(cap, kDotsWarps)), 32 * kDotsWarps, 0, st>>>(block_tables(), W.data, W.scales,
-                                                                                      K, idx, count, out, ld, x, ldx);
+                 const float* x, int ldx, int rows, cudaStream_t st, const Launch* L) {
+  const dim3 grid(rows, ceil_div(cap, kDotsWarps)), block(32 * kDotsWarps);
+  if (L) {
+    launch_dependent(k_dots_blocks<F>, grid, block, *L, block_tables(), W.data, W.scales, K, idx, count, out, ld, x,
+                     ldx);
+  } else {
+    k_dots_blocks<F><<<grid, block, 0, st>>>(block_tables(), W.data, W.scales, K, idx, count, out, ld, x, ldx);
+  }
 }
 
 // One type's kernels, as gemm_blocks.cu calls them.

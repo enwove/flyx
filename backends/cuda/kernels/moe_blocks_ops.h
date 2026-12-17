@@ -126,6 +126,12 @@ struct MoeBlockOps {
   // rows of K values: 16, or 32 where the wide kernel takes two tiles a task (moe_blocks_impl.cuh, moe_wide_rows).
   // null: 16.
   int (*mma_rows)(int M, int n_experts, int K) = nullptr;
+  // Fused gate/up dp4a -> Q8 activation output (I % 32 == 0, 1..16 rows, kNoLocalTable<F>): writes int8 codes,
+  // per-32 scales, and optional half-group sums directly into q8_out (bit-identical to gu + moe_stage_q8).
+  void (*gu_q8out)(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
+                   MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
+                   bool exact_situ, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
+                   const ExpertGroupTable* gt_up) = nullptr;
 };
 
 // The block types whose gate|up the hybrid workers compute with the fast whole-expert dots.

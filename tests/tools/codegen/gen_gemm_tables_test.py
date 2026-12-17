@@ -171,9 +171,21 @@ for bad_gdn, says in (
     (GDN_RULE.replace("prep_group_step = 2", "prep_group_step = 3"), "prep_group_step"),
     (GDN_RULE.replace("gated_norm_group_step = 2", "gated_norm_group_step = 8"), "gated_norm_group_step"),
     (FLASH + "partial_history = 1\n", "partial_history takes true or false"),
+    ("[[gdn_round]]\nnv = 0\nround_max_rows = 8\n", "nv must be within 1..256"),
+    ("[[gdn_round]]\nnv = 32\nround_max_rows = 9\n", "within 1..8"),
+    ("[[gdn_round]]\nnv = 32\nround_max_rows = 8\n[[gdn_round]]\nnv = 32\nround_max_rows = 4\n", "duplicate gdn_round"),
 ):
     _, err = generate({"a": OWN + bad_gdn})
     check(err is not None and says in err, f"refused invalid gdn/flash_gqa rule ({says})", err)
+
+GDN_ROUND = """
+[[gdn_round]]
+nv = 32
+round_max_rows = 8
+"""
+text, err = generate({"a": OWN + GDN_RULE + GDN_ROUND, "b": INHERITS})
+check(text and entries(text, "kGdnRoundRules") == ["{0, 32, 8}"] and "kGdnRoundRuleCount = 1;" in text,
+      "[[gdn_round]] emits per-nv round_max_rows override and does not leak to inheriting SKUs", err)
 
 ATTENTION_ROWS = """
 [[attention_rows]]
@@ -1038,6 +1050,9 @@ if text is not None:
     check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 3, 28, 2, 12, 2}}",
           ], "RTX 5070 Ti emits its measured GPU-scoped [gdn] thresholds")
+    check([r for r in entries(text, "kGdnRoundRules") if r.startswith(f"{{{sid},")] == [
+              f"{{{sid}, 32, 8}}",
+          ], "RTX 5070 Ti emits its measured nv=32 [[gdn_round]] override")
     check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid},")] == [
               f"{{{sid}, 24, 4, 256, 0, 32832, 2, 1, 176, 1}}",
               f"{{{sid}, 24, 4, 256, 0, 32832, 3, 177, 272, 1}}",
@@ -1046,6 +1061,8 @@ if text is not None:
     sid_5090 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5090")
     check([r for r in entries(text, "kGdnRules") if r.startswith(f"{{{sid_5090},")] == [],
           "non-target SKU (RTX 5090) emits zero [gdn] override rules")
+    check([r for r in entries(text, "kGdnRoundRules") if r.startswith(f"{{{sid_5090},")] == [],
+          "non-target SKU (RTX 5090) emits zero [[gdn_round]] override rules")
     rtx5090_gqa = [r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5090},")]
     check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
           "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)

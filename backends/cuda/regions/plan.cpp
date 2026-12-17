@@ -859,6 +859,14 @@ bool node_takes_hc_scatter(const flyx_plan* p, size_t i) {
   return std::holds_alternative<PleBlock>(*blk);
 }
 
+bool node_takes_moe_sum(const flyx_plan* p, size_t i) {
+  const flyx_node& nd = p->nodes[i];
+  const Block* blk = p->block[i];
+  if (nd.kind != FLYX_NODE_RUN || !blk || p->impl[i] == &kGeneric) return false;
+  const auto* hc = std::get_if<HcBlock>(blk);
+  return hc && (hc->phase == FLYX_HC_SCATTER || hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE);
+}
+
 bool node_takes_staged_x(const flyx_plan* p, size_t i) {
   const flyx_node& nd = p->nodes[i];
   const Block* blk = p->block[i];
@@ -1004,7 +1012,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   auto close_step = [&] {
     paged_pass.issue_next_pull();
     flush_pending_post_conv(cur, false);
-    if (row_scope.rows_active()) flush_pending_hc_scatter(cur);
+    if (row_scope.rows_active()) {
+      flush_pending_hc_scatter(cur);
+      flush_pending_moe_sum(cur);
+    }
     paged_pass.end_step();
     row_scope.on_step_end(0);
     step_open = false;
@@ -1014,6 +1025,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   auto before_node = [&](size_t i) {
     if (!node_takes_post_conv(ps.p, i)) flush_pending_post_conv(cur, true);
     if (!node_takes_hc_scatter(ps.p, i)) flush_pending_hc_scatter(cur);
+    if (!node_takes_moe_sum(ps.p, i)) flush_pending_moe_sum(cur);
     if (!node_takes_staged_x(ps.p, i)) {
       res_state.x_staged = false;
       res_state.x_staged_moe_q8 = false;
@@ -1099,6 +1111,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, Re
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_hc_scatter(cur);
+  flush_pending_moe_sum(cur);
   flush_pending_post_conv(cur, true);
   s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
@@ -1253,6 +1266,7 @@ void forward_layer_major(const Pass& ps) {
   auto before_node = [&](Pass& cur, size_t i) {
     if (!node_takes_post_conv(ps.p, i)) flush_pending_post_conv(cur, true);
     if (!node_takes_hc_scatter(ps.p, i)) flush_pending_hc_scatter(cur);
+    if (!node_takes_moe_sum(ps.p, i)) flush_pending_moe_sum(cur);
     if (!node_takes_staged_x(ps.p, i)) {
       cur.res->x_staged = false;
       cur.res->x_staged_moe_q8 = false;
@@ -1311,7 +1325,10 @@ void forward_layer_major(const Pass& ps) {
       if (audit::on())
         if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
       ps.p->impl[i]->fn(cur, nd, blk);
-      if (row_scope.rows_active()) flush_pending_hc_scatter(cur);
+      if (row_scope.rows_active()) {
+        flush_pending_hc_scatter(cur);
+        flush_pending_moe_sum(cur);
+      }
       cur.res->x_staged = false;
       cur.res->x_staged_moe_q8 = false;
       cur.res->normed = nullptr;
@@ -1354,7 +1371,10 @@ void forward_layer_major(const Pass& ps) {
         if (i == pull_after) paged_pass.issue_next_pull();
       }
       flush_pending_post_conv(cur, false);
-      if (row_scope.rows_active()) flush_pending_hc_scatter(cur);
+      if (row_scope.rows_active()) {
+        flush_pending_hc_scatter(cur);
+        flush_pending_moe_sum(cur);
+      }
       cur.res->x_staged = false;
       cur.res->x_staged_moe_q8 = false;
       cur.res->normed = nullptr;
@@ -1382,6 +1402,7 @@ void forward_layer_major(const Pass& ps) {
     at(j);
     expert_work = expert_work || res[size_t(j)].expert_work;
     flush_pending_hc_scatter(sub[size_t(j)]);
+    flush_pending_moe_sum(sub[size_t(j)]);
     flush_pending_post_conv(sub[size_t(j)], true);
   }
   s->position = pos0;

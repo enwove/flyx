@@ -558,10 +558,111 @@ void moe_scale() {
   check(promoted > 0 && promoted < 5000, "MoE-scale promotions classify both promotable and clobbered pulls");
 }
 
+
+// The bytes of `l`'s slots that `prev` held at another offset (moved), 0 for none or no prev.
+uint64_t moved_bytes(const PoolLayout* prev, const PoolLayout& l) {
+  if (!prev) return 0;
+  uint64_t b = 0;
+  for (const auto& s : l.slots)
+    if (const auto* p = prev->find(s.object_id); p && p->offset != s.offset) b += s.bytes;
+  return b;
+}
+
 }  // namespace
+
+// An expert swap on a full pool whose sizes do not match the holes one for one: two 3-unit experts leave a 6-unit
+// hole, two 4-unit ones an 8-unit hole, and two of each come in.  Largest-first best fit puts a 4 in the 6 and strands
+// a 3; filled by size (two 3s in the 6, two 4s in the 8) nothing that stays moves.  Then a swap whose incoming object
+// no hole holds: with room past the ceiling (the hard ceiling) it goes to the tail, again moving nothing.
+void swap_fills_holes_by_size() {
+  constexpr uint64_t u = 64 * 1024;  // one unit
+  ResourceManifest m;
+  auto expert = [&](const char* name, int layer, uint64_t units) {
+    return add(m, name, ObjectKind::expert_group, OwnerKind::layer, layer, units * u);
+  };
+  const int x1 = expert("x1", 0, 4), s1 = expert("s1", 1, 3), s2 = expert("s2", 1, 3), x2 = expert("x2", 0, 4);
+  const int l1 = expert("l1", 0, 4), l2 = expert("l2", 0, 4), x3 = expert("x3", 0, 4);
+  const int n1 = expert("n1", 0, 4), n2 = expert("n2", 0, 4), n3 = expert("n3", 1, 3), n4 = expert("n4", 1, 3);
+  PoolLayout prev;
+  uint64_t at = 0;
+  for (int id : {x1, s1, s2, x2, l1, l2, x3}) {
+    prev.slots.push_back({id, at, m.objects[size_t(id)].bytes, false});
+    at += m.objects[size_t(id)].bytes;
+  }
+  prev.end_bytes = at;
+  PoolLayoutRequest req;
+  req.objects = {x1, x2, x3, n1, n2, n3, n4};
+  const PoolLayout got = plan::update_pool_layout(m, req, &prev, prev.end_bytes);
+  check(got.valid && plan::validate_pool_layout(m, got).empty() && got.slots.size() == 7,
+        "a size-mismatched swap on a full pool lays out every object");
+  check(moved_bytes(&prev, got) == 0 && got.end_bytes <= prev.end_bytes,
+        "filled by size, the swap moves no slot that stays and stays inside the pool");
+  check(got.find(n3) && got.find(n4) && got.find(n3)->offset >= 4 * u && got.find(n4)->offset < 10 * u &&
+            got.find(n1)->offset >= 14 * u && got.find(n2)->offset < 22 * u,
+        "the 3-unit experts take the 6-unit hole and the 4-unit ones the 8-unit hole");
+
+  // x2 (4 units) out, a 5-unit expert in: no hole holds it.
+  const int big = expert("big", 2, 5);
+  PoolLayoutRequest req2;
+  req2.objects = {x1, x3, n1, n2, n3, n4, big};
+  const uint64_t ceiling = got.end_bytes + u;  // the packed bytes: one unit more than before
+  const PoolLayout tight = plan::update_pool_layout(m, req2, &got, ceiling);
+  const PoolLayout room = plan::update_pool_layout(m, req2, &got, ceiling, ceiling + 8 * u);
+  check(tight.valid && plan::validate_pool_layout(m, tight).empty() && tight.end_bytes <= ceiling,
+        "without room past the ceiling the swap still lays out every object");
+  check(room.valid && plan::validate_pool_layout(m, room).empty() && moved_bytes(&got, room) == 0 &&
+            room.find(big) && room.find(big)->offset >= got.end_bytes && room.end_bytes > ceiling &&
+            room.end_bytes <= ceiling + 8 * u,
+        "with room past the ceiling the object no hole holds goes to the tail and nothing moves");
+}
+
+// A long prompt on a full pool whose decode layout has holes no object fits (a 2-unit hole after every 3-unit expert,
+// beside 4-unit ones): the arena displaces the lowest 40 groups, which no hole holds and which pass the hard ceiling
+// appended at the top.  The bounded slide cannot close that many holes, and a dense repack from floor (ending at
+// dense_end) would move them all; instead a prefix of the decode slots stays in place and the rest packs above it.
+void prefill_keeps_prefix_past_hard_ceiling() {
+  constexpr uint64_t u = 64 * 1024;  // one unit
+  constexpr int kGroups = 300, kDisplacedGroups = 40;
+  ResourceManifest m;
+  PoolLayout dec;
+  PoolLayoutRequest req;
+  for (int g = 0; g < kGroups; ++g) {
+    const uint64_t at = uint64_t(g) * 13 * u;
+    const int a = add(m, "a" + std::to_string(g), ObjectKind::expert_group, OwnerKind::layer, 0, 3 * u, uint32_t(g));
+    const int b = add(m, "b" + std::to_string(g), ObjectKind::expert_group, OwnerKind::layer, 1, 4 * u, uint32_t(g));
+    const int c = add(m, "c" + std::to_string(g), ObjectKind::expert_group, OwnerKind::layer, 2, 4 * u, uint32_t(g));
+    dec.slots.push_back({a, at, 3 * u, false});
+    dec.slots.push_back({b, at + 5 * u, 4 * u, false});
+    dec.slots.push_back({c, at + 9 * u, 4 * u, false});
+    for (int id : {a, b, c}) req.objects.push_back(id);
+  }
+  dec.end_bytes = uint64_t(kGroups) * 13 * u;
+  const uint64_t arena = uint64_t(kDisplacedGroups) * 13 * u;
+  const uint64_t dense_end = arena + uint64_t(kGroups) * 11 * u;
+  const uint64_t hard = dense_end + 200 * u;  // a prefix of 100 groups keeps its 2-unit holes
+  const PoolLayout got = plan::build_prefill_resident_slots(m, req, arena, &dec, dec.end_bytes, hard);
+  check(got.valid && plan::validate_pool_layout(m, got).empty() && got.slots.size() == req.objects.size() &&
+            got.end_bytes <= hard,
+        "the prefill layout past the hard ceiling holds every object within it");
+  const auto by_id = plan::slots_by_object(dec, m.objects.size());
+  uint64_t stayed = 0;
+  for (const auto& sl : got.slots)
+    if (const auto* d = by_id[size_t(sl.object_id)]; d && d->offset == sl.offset) stayed += sl.bytes;
+  check(stayed >= 100 * 11 * u, "it keeps the 100 groups above floor that fit in place instead of moving every slot");
+}
+
+// The room past the packed bytes: one of each routed layer's largest experts, each at the slot alignment.
+void fragment_room() {
+  check(plan::decode_pool_fragment_bytes({}) == 0, "a model without routed layers gets no room past its pool");
+  const uint64_t a = plan::kPoolSlotAlignment;
+  check(plan::decode_pool_fragment_bytes({3 * a, 2 * a + 1, a - 7}) == 3 * a + 3 * a + a,
+        "the room is each routed layer's largest expert, at the slot alignment");
+}
 
 int main() {
   reverse_layer_order();
+  fragment_room();
+  prefill_keeps_prefix_past_hard_ceiling();
   heat_orders_experts();
   refusals();
   dual_copy_watermark();
@@ -569,5 +670,6 @@ int main() {
   promotions();
   incremental_update_and_prefill_slots();
   moe_scale();
+  swap_fills_holes_by_size();
   return test::finish("pool_layout_test");
 }

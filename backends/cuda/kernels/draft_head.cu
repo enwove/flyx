@@ -72,118 +72,35 @@ __global__ void k_sign_encode_f32(const float* __restrict__ W, int K, int n0, ui
 // The sign bits of a word's values p and p + 1 (p even) on the binary16 halves of a scale pair: two weights of the
 // 1-bit head as an MMA operand register.
 __device__ __forceinline__ uint32_t sign_pair(uint32_t scale2, uint32_t negative, int p) {
-  return scale2 | ((negative >> p) & 1u) << 15 | ((negative >> (p + 1)) & 1u) << 31;
+  const uint32_t lo = (p <= 15) ? (negative << (15 - p)) : (negative >> (p - 15));
+  const uint32_t hi = negative << (30 - p);
+  uint32_t r;
+  asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(r) : "r"(lo), "r"(0x00008000u), "r"(scale2));
+  asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(r) : "r"(hi), "r"(0x80000000u), "r"(r));
+  return r;
 }
 
-// Rough scores y [rows][N] of 9..16 bf16 rows against the 1-bit head, on
-// tensor cores in k_gemm_skinny_fp4's layout (spans of 128: lane t takes
-// values 32 t .. 32 t + 31, one word of signs and one scale; MMA step j its
-// values 4 j + {0, 1}, 4 j + {2, 3}; four fixed K chunks).  A weight is its
-// group's scale with the sign of its bit, exact in bf16.
-template <int NT, int WARPS, int CH = 4>
-__global__ void __launch_bounds__(32 * WARPS) k_gemm_sign(const bf16* xh, int ldk, const uint32_t* __restrict__ bits,
-                                                        const bf16* __restrict__ scales, int N, int K,
-                                                        float* __restrict__ y, int ldy, int rows) {
-  constexpr int SPAN = 128, CPW = CH / WARPS, VPL = 32, STEPS = 8, BW = 16;
-  static_assert(CH % WARPS == 0, "warps must divide the chunks");
-  __shared__ float red[CH][NT][32][4];
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-  const int n_base = blockIdx.x * 8 * NT, spans = K / SPAN;
-  const bool ra = g < rows, rb = g + 8 < rows;
-  const size_t oa = size_t(g) * ldk + VPL * t, ob = size_t(g + 8) * ldk + VPL * t;
-  const uint32_t* bp[NT];
-  const uint16_t* sp[NT];
-  bool wv[NT];
-#pragma unroll
-  for (int i = 0; i < NT; ++i) {
-    const int n = n_base + i * 8 + g;
-    wv[i] = n < N;
-    const int row = wv[i] ? n : 0;
-    bp[i] = bits + sign_word_at(row, t, K);  // word 4 s + t: + 1024 s
-    sp[i] = reinterpret_cast<const uint16_t*>(scales) + sign_scale_at(row, t >> 1, K);  // group 2 s + t / 2: + 512 s
-  }
-#pragma unroll 1
-  for (int c = 0; c < CPW; ++c) {
-    const int chunk = warp * CPW + c;
-    const int s0 = chunk * spans / CH, s1 = (chunk + 1) * spans / CH;
-    float acc[NT][4];
-#pragma unroll
-    for (int i = 0; i < NT; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.f;
-#pragma unroll 2
-    for (int s = s0; s < s1; ++s) {
-      const int k = s * SPAN;
-      uint32_t wb[NT], sc[NT];
-#pragma unroll
-      for (int i = 0; i < NT; ++i) {
-        wb[i] = wv[i] ? ldg_stream1(bp[i] + 1024 * size_t(s)) : 0u;
-        sc[i] = wv[i] ? uint32_t(__ldg(sp[i] + 512 * size_t(s))) : 0u;
-      }
-      uint32_t av[BW], bv[BW];
-#pragma unroll
-      for (int q = 0; q < VPL / 8; ++q) {
-        const uint4 z = make_uint4(0, 0, 0, 0);
-        const uint4 a = ra ? *reinterpret_cast<const uint4*>(xh + oa + k + 8 * q) : z;
-        const uint4 b = rb ? *reinterpret_cast<const uint4*>(xh + ob + k + 8 * q) : z;
-        av[4 * q] = a.x, av[4 * q + 1] = a.y, av[4 * q + 2] = a.z, av[4 * q + 3] = a.w;
-        bv[4 * q] = b.x, bv[4 * q + 1] = b.y, bv[4 * q + 2] = b.z, bv[4 * q + 3] = b.w;
-      }
-#pragma unroll
-      for (int j = 0; j < STEPS; ++j) {
-        const uint32_t a[4] = {av[2 * j], bv[2 * j], av[2 * j + 1], bv[2 * j + 1]};
-#pragma unroll
-        for (int i = 0; i < NT; ++i) {
-          const uint32_t s2 = sc[i] | sc[i] << 16, nb = ~wb[i];
-          const uint32_t bf[2] = {sign_pair(s2, nb, 4 * j), sign_pair(s2, nb, 4 * j + 2)};
-          mma_bf16(acc[i], a, bf);
-        }
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < NT; ++i)
-#pragma unroll
-      for (int e = 0; e < 4; ++e) red[chunk][i][lane][e] = acc[i][e];
-  }
-  __syncthreads();
-  for (int idx = threadIdx.x; idx < NT * 32 * 4; idx += blockDim.x) {
-    const int i = idx / 128, l = (idx / 4) & 31, e = idx & 3;
-    float v = 0.f;
-#pragma unroll
-    for (int c = 0; c < CH; ++c) v += red[c][i][l][e];
-    const int r = (l >> 2) + (e >> 1) * 8, col = n_base + i * 8 + 2 * (l & 3) + (e & 1);
-    if (r < rows && col < N) y[size_t(r) * ldy + col] = v;
-  }
-}
-
-// The same for 2..8 rows with the operands the other way round: the head's columns are the MMA's 16 rows and the
-// rows of x its 8 columns, so no part of a tile is rows of zeros (k_gemm_sign with 7 rows multiplied 9 rows of zeros
-// too, and its tensor cores were what held it: 244 us for the 27B's 7 drafts a DFlash2 round).  A step's local k is
-// the same values of the span as there, so each score is the sum of the same 16 products a step, the steps and the
-// chunks in the same order: a row's bits are those k_gemm_sign gives it (cuda_op_test checks).  NT tiles of 16
-// columns a block.
+// Rough scores y [rows][N] of 2..8 bf16 rows against the 1-bit head, on tensor cores with the head's columns as the
+// MMA's 16 rows and the rows of x as its 8 columns (spans of 128: lane t takes values 32 t .. 32 t + 31, one word of
+// signs and one scale; MMA step j its values 4 j + {0, 1}, 4 j + {2, 3}; four fixed K chunks).  A weight is its
+// group's scale with the sign of its bit, exact in bf16.  NT tiles of 16 columns a block.
 template <int NT, int WARPS, int CH = 4>
 __global__ void __launch_bounds__(32 * WARPS) k_gemm_sign_cols(const bf16* xh, int ldk, const uint32_t* __restrict__ bits,
                                                              const bf16* __restrict__ scales, int N, int K,
                                                              float* __restrict__ y, int ldy, int rows) {
   constexpr int SPAN = 128, CPW = CH / WARPS, VPL = 32, STEPS = 8, BW = 16;
   static_assert(CH % WARPS == 0, "warps must divide the chunks");
+  static_assert(256 % (16 * NT) == 0, "block columns must stay within one 256-row sign tile");
+  pdl_trigger();
+  pdl_wait();
   __shared__ float red[CH][NT][32][4];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
   const int n_base = blockIdx.x * 16 * NT, spans = K / SPAN;
   const bool rx = g < rows;  // lane group g brings row g of x (the MMA's column g)
   const size_t ox = size_t(g) * ldk + VPL * t;
-  const uint32_t* bp[NT][2];
-  const uint16_t* sp[NT][2];
-  bool wv[NT][2];
-#pragma unroll
-  for (int i = 0; i < NT; ++i)
-#pragma unroll
-    for (int h = 0; h < 2; ++h) {  // the tile's columns g (MMA row g) and g + 8 (row g + 8)
-      const int n = n_base + 16 * i + 8 * h + g;
-      wv[i][h] = n < N;
-      const int row = wv[i][h] ? n : 0;
-      bp[i][h] = bits + sign_word_at(row, t, K);  // word 4 s + t: + 1024 s
-      sp[i][h] = reinterpret_cast<const uint16_t*>(scales) + sign_scale_at(row, t >> 1, K);  // + 512 s
-    }
+  const int n_rem = N - (n_base + g);
+  const uint32_t* bp0 = bits + sign_word_at(n_base + g, t, K);
+  const uint16_t* sp0 = reinterpret_cast<const uint16_t*>(scales) + sign_scale_at(n_base + g, t >> 1, K);
 #pragma unroll 1
   for (int c = 0; c < CPW; ++c) {
     const int chunk = warp * CPW + c;
@@ -194,13 +111,18 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_sign_cols(const bf16* xh, i
 #pragma unroll 2
     for (int s = s0; s < s1; ++s) {
       const int k = s * SPAN;
-      uint32_t wb[NT][2], sc[NT][2];
+      const size_t w_off = 1024 * size_t(s), s_off = 512 * size_t(s);
+      uint32_t nb[NT][2], s2[NT][2];
 #pragma unroll
       for (int i = 0; i < NT; ++i)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-          wb[i][h] = wv[i][h] ? ldg_stream1(bp[i][h] + 1024 * size_t(s)) : 0u;
-          sc[i][h] = wv[i][h] ? uint32_t(__ldg(sp[i][h] + 512 * size_t(s))) : 0u;
+          const int off = 16 * i + 8 * h;
+          const bool v = off < n_rem;
+          const uint32_t wb = v ? ldg_stream1(bp0 + w_off + off * 4) : 0u;
+          const uint32_t sc = v ? uint32_t(__ldg(sp0 + s_off + off * 2)) : 0u;
+          nb[i][h] = ~wb;
+          s2[i][h] = sc | (sc << 16);
         }
       uint32_t xv[BW];
 #pragma unroll
@@ -216,9 +138,8 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_sign_cols(const bf16* xh, i
           uint32_t a[4];
 #pragma unroll
           for (int h = 0; h < 2; ++h) {
-            const uint32_t s2 = sc[i][h] | sc[i][h] << 16, nb = ~wb[i][h];
-            a[h] = sign_pair(s2, nb, 4 * j);          // column g + 8 h, local k 2 t, 2 t + 1
-            a[2 + h] = sign_pair(s2, nb, 4 * j + 2);  // local k 2 t + 8, 2 t + 9
+            a[h] = sign_pair(s2[i][h], nb[i][h], 4 * j);          // column g + 8 h, local k 2 t, 2 t + 1
+            a[2 + h] = sign_pair(s2[i][h], nb[i][h], 4 * j + 2);  // local k 2 t + 8, 2 t + 9
           }
           mma_bf16(acc[i], a, b);
         }
@@ -240,6 +161,97 @@ __global__ void __launch_bounds__(32 * WARPS) k_gemm_sign_cols(const bf16* xh, i
   }
 }
 
+// 9..16 rows: same 16-col x 8-row operand orientation as k_gemm_sign_cols, reusing each unpacked weight tile a[4]
+// across both 8-row halves (rows 0..7 and rows 8..15), cutting bit-unpacking instructions in half vs k_gemm_sign.
+template <int NT, int WARPS, int CH = 4>
+__global__ void __launch_bounds__(32 * WARPS)
+    k_gemm_sign_cols2(const bf16* xh, int ldk, const uint32_t* __restrict__ bits, const bf16* __restrict__ scales,
+                      int N, int K, float* __restrict__ y, int ldy, int rows) {
+  constexpr int SPAN = 128, CPW = CH / WARPS, VPL = 32, STEPS = 8, BW = 16;
+  static_assert(CH % WARPS == 0, "warps must divide the chunks");
+  static_assert(256 % (16 * NT) == 0, "block columns must stay within one 256-row sign tile");
+  pdl_trigger();
+  pdl_wait();
+  __shared__ float red[CH][2][NT][32][4];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+  const int n_base = blockIdx.x * 16 * NT, spans = K / SPAN;
+  const bool rx0 = g < rows, rx1 = g + 8 < rows;
+  const size_t ox0 = size_t(g) * ldk + VPL * t, ox1 = size_t(g + 8) * ldk + VPL * t;
+  const int n_rem = N - (n_base + g);
+  const uint32_t* bp0 = bits + sign_word_at(n_base + g, t, K);
+  const uint16_t* sp0 = reinterpret_cast<const uint16_t*>(scales) + sign_scale_at(n_base + g, t >> 1, K);
+#pragma unroll 1
+  for (int c = 0; c < CPW; ++c) {
+    const int chunk = warp * CPW + c;
+    const int s0 = chunk * spans / CH, s1 = (chunk + 1) * spans / CH;
+    float acc0[NT][4], acc1[NT][4];
+#pragma unroll
+    for (int i = 0; i < NT; ++i) {
+      acc0[i][0] = acc0[i][1] = acc0[i][2] = acc0[i][3] = 0.f;
+      acc1[i][0] = acc1[i][1] = acc1[i][2] = acc1[i][3] = 0.f;
+    }
+#pragma unroll 1
+    for (int s = s0; s < s1; ++s) {
+      const int k = s * SPAN;
+      const size_t w_off = 1024 * size_t(s), s_off = 512 * size_t(s);
+      uint32_t nb[NT][2], s2[NT][2];
+#pragma unroll
+      for (int i = 0; i < NT; ++i)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+          const int off = 16 * i + 8 * h;
+          const bool v = off < n_rem;
+          const uint32_t wb = v ? ldg_stream1(bp0 + w_off + off * 4) : 0u;
+          const uint32_t sc = v ? uint32_t(__ldg(sp0 + s_off + off * 2)) : 0u;
+          nb[i][h] = ~wb;
+          s2[i][h] = sc | (sc << 16);
+        }
+      uint32_t xv0[BW], xv1[BW];
+#pragma unroll
+      for (int q = 0; q < VPL / 8; ++q) {
+        const uint4 z = make_uint4(0, 0, 0, 0);
+        const uint4 a0 = rx0 ? *reinterpret_cast<const uint4*>(xh + ox0 + k + 8 * q) : z;
+        const uint4 a1 = rx1 ? *reinterpret_cast<const uint4*>(xh + ox1 + k + 8 * q) : z;
+        xv0[4 * q] = a0.x, xv0[4 * q + 1] = a0.y, xv0[4 * q + 2] = a0.z, xv0[4 * q + 3] = a0.w;
+        xv1[4 * q] = a1.x, xv1[4 * q + 1] = a1.y, xv1[4 * q + 2] = a1.z, xv1[4 * q + 3] = a1.w;
+      }
+#pragma unroll
+      for (int j = 0; j < STEPS; ++j) {
+        const uint32_t b0[2] = {xv0[2 * j], xv0[2 * j + 1]};
+        const uint32_t b1[2] = {xv1[2 * j], xv1[2 * j + 1]};
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+          uint32_t a[4];
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            a[h] = sign_pair(s2[i][h], nb[i][h], 4 * j);
+            a[2 + h] = sign_pair(s2[i][h], nb[i][h], 4 * j + 2);
+          }
+          mma_bf16(acc0[i], a, b0);
+          mma_bf16(acc1[i], a, b1);
+        }
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < NT; ++i)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        red[chunk][0][i][lane][e] = acc0[i][e];
+        red[chunk][1][i][lane][e] = acc1[i][e];
+      }
+  }
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < 2 * NT * 32 * 4; idx += blockDim.x) {
+    const int rh = idx / (NT * 128), rem = idx - rh * (NT * 128);
+    const int i = rem / 128, l = (rem / 4) & 31, e = rem & 3;
+    float v = 0.f;
+#pragma unroll
+    for (int c = 0; c < CH; ++c) v += red[c][rh][i][l][e];
+    const int r = rh * 8 + 2 * (l & 3) + (e & 1), col = n_base + 16 * i + (l >> 2) + 8 * (e >> 1);
+    if (r < rows && col < N) y[size_t(r) * ldy + col] = v;
+  }
+}
+
 // One row (each MTP step) and bit-identical multi-row (2..4 concurrent MTP sequences): on CUDA cores, without the
 // idle rows of an m16 tile.  The block builds, for every 4 consecutive values of x in a K tile, the signed sums over
 // all 16 sign patterns (+/-x +/-y +/-z +/-w), so 4 weights cost one table read and one add with no group-sum buffer
@@ -253,9 +265,9 @@ constexpr int kSignTilesR = 4;
 
 template <int R, int T, int TILE_G2, bool ACCUM_BIAS = false>
 __global__ void __launch_bounds__(kSign1Rows)
-k_sign_rough_lut(const float* __restrict__ x, int ldx, const uint32_t* __restrict__ bits,
-                 const bf16* __restrict__ scales, const float* __restrict__ bias, int N, int K, float* __restrict__ y,
-                 int ldy) {
+k_sign_rough_lut(const float* x, int ldx, const uint32_t* __restrict__ bits, const bf16* __restrict__ scales,
+                 const float* __restrict__ bias, int N, int K, float* y, int ldy) {
+  pdl_trigger();
   constexpr int kTileQ = TILE_G2 * 32;
   __shared__ float tab[R][kTileQ][16];
 
@@ -277,6 +289,7 @@ k_sign_rough_lut(const float* __restrict__ x, int ldx, const uint32_t* __restric
     for (int r = 0; r < R; ++r) score[t][r] = 0.f;
   }
 
+  pdl_wait();
   const int total_g2 = K / 128;
   for (int g2_base = 0; g2_base < total_g2; g2_base += TILE_G2) {
     const int ng2 = min(TILE_G2, total_g2 - g2_base);
@@ -369,7 +382,7 @@ constexpr int kSelPartThreads = kSelPartBlocks * kSelPartBlockThreads;
 static_assert(kSelPartThreads == kPickThreads,
               "partitioned select must match k_draft_select scanner count for bit-exact candidate sets");
 
-__device__ __forceinline__ int draft_select_scan_thread(const float* __restrict__ row, int ld_rough, int V, int gtid,
+__device__ __forceinline__ int draft_select_scan_thread(const float* row, int ld_rough, int V, int gtid,
                                                         uint32_t out_k[kPerThread], int out_i[kPerThread]) {
   float l0 = -INFINITY, l1 = -INFINITY, l2 = -INFINITY, l3 = -INFINITY;
   int i0 = INT_MAX, i1 = INT_MAX, i2 = INT_MAX, i3 = INT_MAX;
@@ -408,8 +421,8 @@ __device__ __forceinline__ int draft_select_scan_thread(const float* __restrict_
 
 // The `want` best of the pool and their ties, at most `cap` (the row's layout: [cap] indices, [cap] exact logits, the
 // count).
-__device__ __forceinline__ void draft_select_radix(uint32_t* keys, int* pool_i, int valid_local, float* __restrict__ row,
-                                                   int want, int cap) {
+__device__ __forceinline__ void draft_select_radix(uint32_t* keys, int* pool_i, int valid_local, float* row, int want,
+                                                   int cap) {
   __shared__ int s_count;
   const int tid = threadIdx.x, lane = tid & 31;
   if (tid == 0) s_count = 0;
@@ -444,12 +457,13 @@ __device__ __forceinline__ void draft_select_radix(uint32_t* keys, int* pool_i, 
   for (int i = count + tid; i < cap; i += kPickThreads) cand_i[i] = 0;  // a row of the head: decodable
 }
 
-__global__ void __launch_bounds__(kPickThreads) k_draft_select(float* __restrict__ rough, int ld_rough, int V, int want,
-                                                               int cap) {
+__global__ void __launch_bounds__(kPickThreads) k_draft_select(float* rough, int ld_rough, int V, int want, int cap) {
+  pdl_trigger();
   __shared__ uint32_t keys[kPool];
   __shared__ int pool_i[kPool];
   const int r = blockIdx.x, tid = threadIdx.x;
   float* row = rough + size_t(r) * ld_rough;
+  pdl_wait();
   uint32_t lk[kPerThread];
   int li[kPerThread];
   const int valid = draft_select_scan_thread(row, ld_rough, V, tid, lk, li);
@@ -462,16 +476,18 @@ __global__ void __launch_bounds__(kPickThreads) k_draft_select(float* __restrict
 }
 
 __global__ void __launch_bounds__(kSelPartBlockThreads)
-k_draft_select_part(const float* __restrict__ rough, int ld_rough, int V, uint32_t* __restrict__ part_keys,
+k_draft_select_part(const float* rough, int ld_rough, int V, uint32_t* __restrict__ part_keys,
                     int* __restrict__ part_idx) {
+  pdl_trigger();
   const int r = blockIdx.y;
   const int gtid = blockIdx.x * kSelPartBlockThreads + threadIdx.x;
   const float* row = rough + size_t(r) * ld_rough;
+  uint32_t* pk = part_keys + size_t(r) * kPool;
+  int* pi = part_idx + size_t(r) * kPool;
+  pdl_wait();
   uint32_t lk[kPerThread];
   int li[kPerThread];
   (void)draft_select_scan_thread(row, ld_rough, V, gtid, lk, li);
-  uint32_t* pk = part_keys + size_t(r) * kPool;
-  int* pi = part_idx + size_t(r) * kPool;
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
     pk[i * kPickThreads + gtid] = lk[i];
@@ -480,13 +496,14 @@ k_draft_select_part(const float* __restrict__ rough, int ld_rough, int V, uint32
 }
 
 __global__ void __launch_bounds__(kPickThreads)
-k_draft_select_finish(float* __restrict__ rough, int ld_rough, const uint32_t* __restrict__ part_keys,
-                      const int* __restrict__ part_idx, int want, int cap) {
+k_draft_select_finish(float* rough, int ld_rough, const uint32_t* part_keys, const int* part_idx, int want, int cap) {
+  pdl_trigger();
   __shared__ uint32_t keys[kPool];
   __shared__ int pool_i[kPool];
   const int r = blockIdx.x, tid = threadIdx.x;
   const uint32_t* pk = part_keys + size_t(r) * kPool;
   const int* pi = part_idx + size_t(r) * kPool;
+  pdl_wait();
   int valid = 0;
 #pragma unroll
   for (int i = 0; i < kPerThread; ++i) {
@@ -507,23 +524,25 @@ void launch_draft_select(float* rough, int ld, int V, int rows, const Launch& L,
   if (V >= 16384 && L.scratch && L.scratch->q8 && L.scratch->q8_round_cap >= size_t(rows) * kRowBytes) {
     uint32_t* part_keys = reinterpret_cast<uint32_t*>(L.scratch->q8);
     int* part_idx = reinterpret_cast<int*>(part_keys + size_t(rows) * kPool);
-    k_draft_select_part<<<dim3(kSelPartBlocks, rows), kSelPartBlockThreads, 0, L.st>>>(rough, ld, V, part_keys,
-                                                                                       part_idx);
-    k_draft_select_finish<<<rows, kPickThreads, 0, L.st>>>(rough, ld, part_keys, part_idx, want, cap);
+    launch_dependent(k_draft_select_part, dim3(kSelPartBlocks, rows), dim3(kSelPartBlockThreads), L, rough, ld, V,
+                     part_keys, part_idx);
+    launch_dependent(k_draft_select_finish, dim3(rows), dim3(kPickThreads), L, rough, ld, part_keys, part_idx, want,
+                     cap);
     return;
   }
-  k_draft_select<<<rows, kPickThreads, 0, L.st>>>(rough, ld, V, want, cap);
+  launch_dependent(k_draft_select, dim3(rows), dim3(kPickThreads), L, rough, ld, V, want, cap);
 }
 
 // grid (rows, cap / 8); block 256: warp w scores candidate 8 blockIdx.y + w, the bf16 head row
 // against x with lanes over K (lane l the 8-value chunks l, l + 32, ..; all its loads in flight), a
 // fixed tree across the warp.
-__global__ void __launch_bounds__(256) k_draft_score(float* __restrict__ rough, int ld_rough,
-                                                     const bf16* __restrict__ W, int K, const float* __restrict__ x,
-                                                     int ldx, int cap) {
+__global__ void __launch_bounds__(256) k_draft_score(float* rough, int ld_rough, const bf16* __restrict__ W, int K,
+                                                     const float* x, int ldx, int cap) {
+  pdl_trigger();
   const int r = blockIdx.x, lane = threadIdx.x & 31, c = blockIdx.y * 8 + (threadIdx.x >> 5);
   float* row = rough + size_t(r) * ld_rough;
   const int* cand_i = reinterpret_cast<const int*>(row);
+  pdl_wait();
   if (c >= reinterpret_cast<const int*>(row)[2 * cap]) return;
   const uint4* wr = reinterpret_cast<const uint4*>(W + size_t(cand_i[c]) * K);
   const float* xr = x + size_t(r) * ldx;
@@ -556,11 +575,13 @@ __global__ void __launch_bounds__(256) k_draft_score(float* __restrict__ rough, 
 // General bf16 candidate-scoring kernel for arbitrary K, optional accumulate into existing candidate scores,
 // optional per-token bias, and optional logit softcap (shared by additive / softcapped draft heads).
 __global__ void __launch_bounds__(256)
-k_draft_score_gen(float* __restrict__ rough, int ld_rough, const bf16* __restrict__ W, const float* __restrict__ bias,
-                  int K, const float* __restrict__ x, int ldx, bool accumulate, float softcap, int cap) {
+k_draft_score_gen(float* rough, int ld_rough, const bf16* __restrict__ W, const float* __restrict__ bias, int K,
+                  const float* x, int ldx, bool accumulate, float softcap, int cap) {
+  pdl_trigger();
   const int r = blockIdx.x, lane = threadIdx.x & 31, c = blockIdx.y * 8 + (threadIdx.x >> 5);
   float* row = rough + size_t(r) * ld_rough;
   const int* cand_i = reinterpret_cast<const int*>(row);
+  pdl_wait();
   if (c >= cand_i[2 * cap]) return;
   const int vid = cand_i[c];
   const float* xr = x + size_t(r) * ldx;
@@ -599,11 +620,13 @@ k_draft_score_gen(float* __restrict__ rough, int ld_rough, const bf16* __restric
 // grid rows; block kCandCap: combines an optional packed candidate-score vector + optional vocab bias + optional
 // softcap into rough[r * ld_rough + kCandCap + c].
 __global__ void __launch_bounds__(kCandCap)
-k_draft_combine_cands(const float* __restrict__ add, int ld_add, const float* __restrict__ bias, float softcap,
-                      float* __restrict__ rough, int ld_rough) {
+k_draft_combine_cands(const float* add, int ld_add, const float* __restrict__ bias, float softcap, float* rough,
+                      int ld_rough) {
+  pdl_trigger();
   const int r = blockIdx.x, c = threadIdx.x;
   float* row = rough + size_t(r) * ld_rough;
   const int* cand_i = reinterpret_cast<const int*>(row);
+  pdl_wait();
   if (c >= cand_i[2 * kCandCap]) return;
   const int vid = cand_i[c];
   float z = row[kCandCap + c] + (add ? add[size_t(r) * ld_add + c] : 0.f) + (bias ? bias[vid] : 0.f);
@@ -618,13 +641,15 @@ k_draft_combine_cands(const float* __restrict__ add, int ld_add, const float* __
 // the same CUDA graph for greedy and sampled requests.
 // When prob_out or margin_out is non-null, records the top candidate's truncated softmax probability over all scored
 // candidates and its logit margin above the runner-up (in Gumbel-perturbed logit space when sampling).
-__global__ void k_draft_topk(float* __restrict__ rough, int ld_rough, int k_out, int* __restrict__ idx_out,
+__global__ void k_draft_topk(float* rough, int ld_rough, int k_out, int* __restrict__ idx_out,
                              float* __restrict__ val_out, float* __restrict__ prob_out,
                              float* __restrict__ margin_out, const DevParams* P, int pos_add, const DevGen* G, int cap) {
+  pdl_trigger();
   const int r = blockIdx.x, lane = threadIdx.x;
   float* row = rough + size_t(r) * ld_rough;
   int* cand_i = reinterpret_cast<int*>(row);
   const float* cand_v = row + cap;
+  pdl_wait();
   const int count = cand_i[2 * cap];
   if (G && P && G->temperature > 0.f && k_out == 1 && cap == kCandCap) {  // MTP's sampled draft: the narrow layout
     __shared__ float s_z[kCandCap];
@@ -725,6 +750,69 @@ __global__ void k_draft_topk(float* __restrict__ rough, int ld_rough, int k_out,
     }
     return;
   }
+  if (count <= 256) {
+    float lv[8];
+    int li[8];
+#pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const int c = lane + 32 * m;
+      li[m] = c < count ? cand_i[c] : -1;
+      lv[m] = c < count ? cand_v[c] : -INFINITY;
+    }
+    if (prob_out || margin_out) {
+      float m1 = -INFINITY;
+      int i1 = INT_MAX, c1 = -1;
+#pragma unroll
+      for (int m = 0; m < 8; ++m)
+        if (li[m] >= 0 && score_better(lv[m], li[m], m1, i1)) m1 = lv[m], i1 = li[m], c1 = lane + 32 * m;
+#pragma unroll
+      for (int s = 16; s > 0; s >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, m1, s);
+        const int oi = __shfl_xor_sync(0xffffffffu, i1, s), oc = __shfl_xor_sync(0xffffffffu, c1, s);
+        if (score_better(ov, oi, m1, i1)) m1 = ov, i1 = oi, c1 = oc;
+      }
+      m1 = __shfl_sync(0xffffffffu, m1, 0);
+      c1 = __shfl_sync(0xffffffffu, c1, 0);
+      float zsum = 0.f, m2 = -INFINITY;
+#pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        const int c = lane + 32 * m;
+        if (c < count) {
+          zsum += expf(lv[m] - m1);
+          if (c != c1 && lv[m] > m2) m2 = lv[m];
+        }
+      }
+#pragma unroll
+      for (int s = 16; s > 0; s >>= 1) {
+        zsum += __shfl_xor_sync(0xffffffffu, zsum, s);
+        m2 = fmaxf(m2, __shfl_xor_sync(0xffffffffu, m2, s));
+      }
+      if (lane == 0) {
+        if (prob_out) prob_out[r] = (count > 0 && zsum > 0.f) ? (1.f / zsum) : 0.f;
+        if (margin_out) margin_out[r] = (count > 1 && isfinite(m2)) ? (m1 - m2) : 0.f;
+      }
+    }
+    for (int o = 0; o < k_out; ++o) {
+      float bv = -INFINITY;
+      int bi = INT_MAX, bc = -1;
+#pragma unroll
+      for (int m = 0; m < 8; ++m)
+        if (li[m] >= 0 && score_better(lv[m], li[m], bv, bi)) bv = lv[m], bi = li[m], bc = lane + 32 * m;
+#pragma unroll
+      for (int s = 16; s > 0; s >>= 1) {
+        const float ov = __shfl_xor_sync(0xffffffffu, bv, s);
+        const int oi = __shfl_xor_sync(0xffffffffu, bi, s), oc = __shfl_xor_sync(0xffffffffu, bc, s);
+        if (score_better(ov, oi, bv, bi)) bv = ov, bi = oi, bc = oc;
+      }
+      const int win_c = __shfl_sync(0xffffffffu, bc, 0);
+      if (lane == 0) {
+        idx_out[size_t(r) * k_out + o] = bi == INT_MAX ? 0 : bi;
+        if (val_out) val_out[size_t(r) * k_out + o] = bv;
+      }
+      if (win_c >= 0 && (win_c & 31) == lane) li[win_c >> 5] = -1;
+    }
+    return;
+  }
   if (prob_out || margin_out) {
     float m1 = -INFINITY;
     int i1 = INT_MAX, c1 = -1;
@@ -781,16 +869,18 @@ constexpr int kWarpTopkMax = 64;
 // kSortMax) best first (block_sort_best_first) and writes the first k_out; prob_out and margin_out as k_draft_topk
 // gives them.
 constexpr int kSortMax = 2 * kPickThreads;
-__global__ void __launch_bounds__(kPickThreads) k_draft_sort_topk(float* __restrict__ rough, int ld_rough, int k_out,
+__global__ void __launch_bounds__(kPickThreads) k_draft_sort_topk(float* rough, int ld_rough, int k_out,
                                                                   int* __restrict__ idx_out, float* __restrict__ val_out,
                                                                   float* __restrict__ prob_out,
                                                                   float* __restrict__ margin_out, int cap) {
+  pdl_trigger();
   __shared__ float sv[kSortMax];
   __shared__ int si[kSortMax];
   const int r = blockIdx.x, tid = threadIdx.x;
   float* row = rough + size_t(r) * ld_rough;
   const int* cand_i = reinterpret_cast<const int*>(row);
   const float* cand_v = row + cap;
+  pdl_wait();
   const int count = min(cand_i[2 * cap], kSortMax);
   int n = 1;
   while (n < count) n <<= 1;
@@ -832,8 +922,8 @@ void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, f
   const bool fits_1row = K % 128 == 0;
   if (rows == 1 && fits_1row) {
     const int grid = ceil_div(N, kSignTiles1 * kSign1Rows);
-    k_sign_rough_lut<1, kSignTiles1, 10><<<grid, kSign1Rows, 0, L.st>>>(x, ldx, h.bits, h.scales, nullptr, N, K, y,
-                                                                        ldy);
+    launch_dependent(k_sign_rough_lut<1, kSignTiles1, 10>, dim3(grid), dim3(kSign1Rows), L, x, ldx, h.bits, h.scales,
+                     static_cast<const float*>(nullptr), N, K, y, ldy);
     return;
   }
   if (exact_1row && rows >= 2 && fits_1row) {
@@ -844,14 +934,14 @@ void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, f
       float* yr = y + size_t(r0) * ldy;
       if (chunk == 1) gemm_sign_rough(xr, ldx, h, N, K, yr, ldy, 1, L, true);
       else if (chunk == 2)
-        k_sign_rough_lut<2, kSignTilesR, 4><<<grid, kSign1Rows, 0, L.st>>>(xr, ldx, h.bits, h.scales, nullptr, N, K, yr,
-                                                                           ldy);
+        launch_dependent(k_sign_rough_lut<2, kSignTilesR, 4>, dim3(grid), dim3(kSign1Rows), L, xr, ldx, h.bits,
+                         h.scales, static_cast<const float*>(nullptr), N, K, yr, ldy);
       else if (chunk == 3)
-        k_sign_rough_lut<3, kSignTilesR, 4><<<grid, kSign1Rows, 0, L.st>>>(xr, ldx, h.bits, h.scales, nullptr, N, K, yr,
-                                                                           ldy);
+        launch_dependent(k_sign_rough_lut<3, kSignTilesR, 4>, dim3(grid), dim3(kSign1Rows), L, xr, ldx, h.bits,
+                         h.scales, static_cast<const float*>(nullptr), N, K, yr, ldy);
       else
-        k_sign_rough_lut<4, kSignTilesR, 4><<<grid, kSign1Rows, 0, L.st>>>(xr, ldx, h.bits, h.scales, nullptr, N, K, yr,
-                                                                           ldy);
+        launch_dependent(k_sign_rough_lut<4, kSignTilesR, 4>, dim3(grid), dim3(kSign1Rows), L, xr, ldx, h.bits,
+                         h.scales, static_cast<const float*>(nullptr), N, K, yr, ldy);
       r0 += chunk;
     }
     return;
@@ -862,9 +952,9 @@ void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, f
   // longer), or for 2..8 rows 4 tiles of 16
   const dim3 grid(ceil_div(N, 64));
   if (rows <= 8)
-    k_gemm_sign_cols<4, 4><<<grid, 128, 0, L.st>>>(xh, K, h.bits, h.scales, N, K, y, ldy, rows);
+    launch_dependent(k_gemm_sign_cols<4, 4>, grid, dim3(128), L, xh, K, h.bits, h.scales, N, K, y, ldy, rows);
   else
-    k_gemm_sign<8, 4><<<grid, 128, 0, L.st>>>(xh, K, h.bits, h.scales, N, K, y, ldy, rows);
+    launch_dependent(k_gemm_sign_cols2<4, 4>, grid, dim3(128), L, xh, K, h.bits, h.scales, N, K, y, ldy, rows);
 }
 
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
@@ -873,11 +963,11 @@ void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float
   if (K % 128 != 0) throw std::invalid_argument("gemm_sign_rough_add: K must be a multiple of 128");
   const int grid = ceil_div(N, kSignTiles1 * kSign1Rows);
   if (K <= 256)
-    k_sign_rough_lut<1, kSignTiles1, 2, true><<<grid, kSign1Rows, 0, L.st>>>(x, ldx, h.bits, h.scales, bias, N, K, y,
-                                                                             ldy);
+    launch_dependent(k_sign_rough_lut<1, kSignTiles1, 2, true>, dim3(grid), dim3(kSign1Rows), L, x, ldx, h.bits,
+                     h.scales, bias, N, K, y, ldy);
   else
-    k_sign_rough_lut<1, kSignTiles1, 10, true><<<grid, kSign1Rows, 0, L.st>>>(x, ldx, h.bits, h.scales, bias, N, K, y,
-                                                                              ldy);
+    launch_dependent(k_sign_rough_lut<1, kSignTiles1, 10, true>, dim3(grid), dim3(kSign1Rows), L, x, ldx, h.bits,
+                     h.scales, bias, N, K, y, ldy);
 }
 
 void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, int want, int cap) {
@@ -888,29 +978,37 @@ void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, 
 }
 
 void draft_score_bf16(const float* x, int ldx, const bf16* W, const float* bias, int K, int rows, float* rough, int ld,
-                      bool accumulate, float softcap, cudaStream_t st, int cap) {
+                      bool accumulate, float softcap, cudaStream_t st, int cap, const Launch* L) {
   if (rows <= 0) return;
   const dim3 grid(rows, cap / 8);
   const bool fast_aligned = (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
                             (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
   if (!accumulate && !bias && softcap <= 0.f && K <= 4096 && fast_aligned) {
-    k_draft_score<<<grid, 256, 0, st>>>(rough, ld, W, K, x, ldx, cap);
+    if (L) launch_dependent(k_draft_score, grid, dim3(256), *L, rough, ld, W, K, x, ldx, cap);
+    else k_draft_score<<<grid, 256, 0, st>>>(rough, ld, W, K, x, ldx, cap);
   } else {
-    k_draft_score_gen<<<grid, 256, 0, st>>>(rough, ld, W, bias, K, x, ldx, accumulate, softcap, cap);
+    if (L) launch_dependent(k_draft_score_gen, grid, dim3(256), *L, rough, ld, W, bias, K, x, ldx, accumulate, softcap, cap);
+    else k_draft_score_gen<<<grid, 256, 0, st>>>(rough, ld, W, bias, K, x, ldx, accumulate, softcap, cap);
   }
 }
 
 void draft_combine_cands(const float* add, int ld_add, const float* bias, float softcap, int rows, float* rough, int ld,
-                         cudaStream_t st) {
+                         cudaStream_t st, const Launch* L) {
   if (rows <= 0) return;
-  k_draft_combine_cands<<<rows, kCandCap, 0, st>>>(add, ld_add, bias, softcap, rough, ld);
+  if (L) launch_dependent(k_draft_combine_cands, dim3(rows), dim3(kCandCap), *L, add, ld_add, bias, softcap, rough, ld);
+  else k_draft_combine_cands<<<rows, kCandCap, 0, st>>>(add, ld_add, bias, softcap, rough, ld);
 }
 
 void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val, cudaStream_t st, float* prob,
-                     float* margin, const DevParams* P, int pos_add, const DevGen* G, int cap) {
+                     float* margin, const DevParams* P, int pos_add, const DevGen* G, int cap, const Launch* L) {
   if (rows <= 0 || k <= 0) return;
-  if (k <= kWarpTopkMax) k_draft_topk<<<rows, 32, 0, st>>>(rough, ld, k, idx, val, prob, margin, P, pos_add, G, cap);
-  else k_draft_sort_topk<<<rows, kPickThreads, 0, st>>>(rough, ld, k, idx, val, prob, margin, cap);
+  if (k <= kWarpTopkMax) {
+    if (L) launch_dependent(k_draft_topk, dim3(rows), dim3(32), *L, rough, ld, k, idx, val, prob, margin, P, pos_add, G, cap);
+    else k_draft_topk<<<rows, 32, 0, st>>>(rough, ld, k, idx, val, prob, margin, P, pos_add, G, cap);
+  } else {
+    if (L) launch_dependent(k_draft_sort_topk, dim3(rows), dim3(kPickThreads), *L, rough, ld, k, idx, val, prob, margin, cap);
+    else k_draft_sort_topk<<<rows, kPickThreads, 0, st>>>(rough, ld, k, idx, val, prob, margin, cap);
+  }
 }
 
 namespace {
@@ -930,8 +1028,8 @@ void draft_pick(const float* x, int ldx, const SignHead& h, const bf16* W, int V
   const int ld = std::max(V, kDraftPickFloats), cap = draft_pick_cap(k, ld);
   gemm_sign_rough(x, ldx, h, V, K, rough, ld, rows, L, exact_1row);
   draft_select_cands(rough, ld, V, rows, L, std::max(k, kDraftCands), cap);
-  draft_score_bf16(x, ldx, W, nullptr, K, rows, rough, ld, false, 0.f, L.st, cap);
-  draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, cap);
+  draft_score_bf16(x, ldx, W, nullptr, K, rows, rough, ld, false, 0.f, L.st, cap, &L);
+  draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, cap, &L);
 }
 
 void draft_pick_rough(const float* x, int ldx, const bf16* W, int V, int K, int rows, int want, int k, int* idx,
@@ -939,8 +1037,8 @@ void draft_pick_rough(const float* x, int ldx, const bf16* W, int V, int K, int 
   const int ld = std::max(V, kDraftPickFloats);
   if (want > kDraftCands || k > want) throw std::runtime_error("draft pick: more candidates than the rough pick takes");
   draft_select_cands(rough, ld, V, rows, L, want, kCandCap);
-  draft_score_bf16(x, ldx, W, nullptr, K, rows, rough, ld, false, 0.f, L.st, kCandCap);
-  draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, kCandCap);
+  draft_score_bf16(x, ldx, W, nullptr, K, rows, rough, ld, false, 0.f, L.st, kCandCap, &L);
+  draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, kCandCap, &L);
 }
 
 void draft_pick_blocks(const float* x, int ldx, const SignHead& h, const BlockMat& W, int V, int K, int rows, int k,
@@ -952,8 +1050,8 @@ void draft_pick_blocks(const float* x, int ldx, const SignHead& h, const BlockMa
   // Every row's candidates from the packed rows at once (a row's candidates decoded to float32 first, a row at a
   // time, were 7 launch pairs and 141 us a DFlash2 round on the 27B; the same values, in the same order).
   int* cand = reinterpret_cast<int*>(rough);
-  dots_blocks(W, K, cand, cand + 2 * cap, rough + cap, size_t(ld), cap, x, ldx, rows, L.st);
-  draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, cap);
+  dots_blocks(W, K, cand, cand + 2 * cap, rough + cap, size_t(ld), cap, x, ldx, rows, L.st, &L);
+  draft_pick_topk(rough, ld, rows, k, idx, val, L.st, prob, margin, nullptr, 0, nullptr, cap, &L);
 }
 
 namespace {

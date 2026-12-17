@@ -100,6 +100,12 @@ uint64_t device_limit(uint64_t live, uint64_t ceiling) {
   return std::min(live, ceiling);
 }
 
+// A pass's device limit plus the room its pool may take past it (a decode pool's expert-swap room; zero for prefill).
+// A zero limit means none supplied and stays zero.
+uint64_t with_room(uint64_t limit, uint64_t room) {
+  return limit && room ? limit + std::min(room, UINT64_MAX - limit) : limit;
+}
+
 // The bound pass has the pass shape the plan's walk was solved for (its manifest request's pass, order and
 // sub-batch). A decode round's row count is the round's, not the layout's; a plan without a manifest is own only when
 // its hash, over its own shape, reproduced on the bound manifest.
@@ -494,8 +500,15 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
 
   const interfaces::ManifestRequest mr = manifest_request(req, p);
   const CompileKey ckey = make_key(req, p, mr, carried_bytes);
-  const uint64_t limit = device_limit(prefetched_budget ? prefetched_budget->device_bytes : 0,
-                                       req.device_budget_ceiling_bytes);
+  const uint64_t budget = device_limit(prefetched_budget ? prefetched_budget->device_bytes : 0,
+                                        req.device_budget_ceiling_bytes);
+  // What a layout's pool may take in all. A decode pool may also take decode_pool_fragment_bytes_ past its budget: the
+  // steady decode budget leaves that room out (Engine::prefill_budgets), so an expert swap that places incoming experts
+  // in it, rather than moving the slots that stay, is still a layout that fits, and is neither refused below nor
+  // repacked. The same room is added to the budget published to the backend, so the backend admits what the layout
+  // took.
+  const uint64_t room = p.phase == 1 ? decode_pool_fragment_bytes_ : 0;
+  const uint64_t limit = with_room(budget, room);
 
   // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
   // A prefill pass's budgets move with other sessions between passes: its bound peaks are checked again (one query a
@@ -698,12 +711,17 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // those, even when the previous decode already mapped them. A zero budget means no ceiling supplied.
     const uint64_t compact_need = std::max(device_need(wr), packed + fixed_weights);
     const uint64_t spare = limit - std::min(limit, compact_need);
-    const uint64_t hard_ceil = limit ? packed + (spare / gran) * gran : std::max(packed, round_up(prev_end));
+    // A decode pool's room (in `limit`) counts as spare, so its hard ceiling is at least packed + room where the walk
+    // fills its budget; with no budget supplied, the room is anchored to what this plan packs, so that swap after swap
+    // the pool never grows past it.
+    const uint64_t hard_ceil = limit ? packed + (spare / gran) * gran
+                                     : std::max(round_up(prev_end), room ? round_up(packed + room) : packed);
     uint64_t soft_ceil = std::clamp(round_up(prev_end), packed, hard_ceil);
     if (p.phase == 1) {
+      // Holes and tail first within soft_ceil, then within hard_ceil, before any slot that stays is moved.
       active_pool_layout = cur_decode_layout.slots.empty()
                                ? plan::build_pool_layout(manifest, lreq)
-                               : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, soft_ceil);
+                               : plan::update_pool_layout(manifest, lreq, &cur_decode_layout, soft_ceil, hard_ceil);
       if (active_pool_layout.valid) {
         active_pool_layout.dual_copy_bytes = 0;
         active_pool_layout.dual_copy_boundary = 0;
@@ -874,7 +892,9 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   flyx_res_pass_plan cplan = *entry->flat.c_pass();
   cplan.session_id = mr.session_id;
   cplan.out_active_classes_mask = &out_mask;
-  cplan.device_budget_bytes = device_limit(live_device_budget, req.device_budget_ceiling_bytes);
+  // The limit the layout was placed under, from the live budget when this pass queried one: with the decode room, so a
+  // layout this prepare accepted is never refused by the backend's admission, which also caps it by its own live free.
+  cplan.device_budget_bytes = with_room(device_limit(live_device_budget, req.device_budget_ceiling_bytes), room);
   // The expert stage is acquired after publication. Optional pool retention cannot spend its reservation.
   if (cplan.device_budget_bytes && entry->peaks.pageable_stage_bytes) {
     if (entry->peaks.pageable_stage_bytes >= cplan.device_budget_bytes) {

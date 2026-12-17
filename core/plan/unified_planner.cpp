@@ -3603,8 +3603,9 @@ RebalanceEval evaluate_mid_decode_rebalance(
                                                                  : (ev.evicted_bytes - ev.added_bytes);
   const uint64_t host_vmm_bytes = std::min<uint64_t>(paired_bytes, 64ull << 20) + net_delta;
   tr.vmm_granules = (host_vmm_bytes > 0 && gran > 0) ? ((host_vmm_bytes + gran - 1) / gran) : 0;
-  // The next launch captures its graph after the timed plan and bind.
-  constexpr double graph_recapture_ms = 5.0;
+  // A layout publish invalidates all captured round graphs (plain, adaptive, fixed draft widths, lookup) and resets
+  // RoundCosts/stopper observations, incurring multi-graph recapture and re-probe latency beyond the timed plan/bind.
+  constexpr double graph_recapture_ms = 25.0;
   ev.transfer_ms = speeds.price_transition_ms(tr);
   ev.swap_cost_ms = ev.transfer_ms + std::max(0.0, publish_overhead_ms) + graph_recapture_ms;
 

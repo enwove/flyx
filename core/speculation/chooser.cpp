@@ -141,14 +141,19 @@ double RoundChooser::lookup_cost(size_t k) const {
 }
 
 int RoundChooser::lookup_pick(int max_lookup) const {
-  // the widest a round of FLYX_MAX_ROWS rows takes, or a wider one once a copy has been accepted whole (solo)
-  int narrow = -1;
+  // On a reply's initial lookup probe (!probed_), verify the widest narrow width (<= FLYX_MAX_ROWS - 1) so verbatim
+  // repeats commit in one round even under linear CPU cost models.  Once probed, pick the narrow width maximizing
+  // expected tokens/ms (lookup_rate), or a wider one once a copy has been accepted whole (solo).
+  int pref = -1;
   for (int k = 0; k <= max_lookup; ++k)
-    if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1) narrow = k;
-  int pref = narrow < 0 ? max_lookup : narrow;
-  if (wide_ready())  // the narrow round or a wide one, whichever is expected to give the most tokens a millisecond
-    for (int k = std::max(narrow, 0); k <= max_lookup; ++k)
-      if ((*lookup_widths_)[size_t(k)] > FLYX_MAX_ROWS - 1 && lookup_rate(size_t(k)) > lookup_rate(size_t(pref))) pref = k;
+    if ((*lookup_widths_)[size_t(k)] <= FLYX_MAX_ROWS - 1 &&
+        (!probed_ || pref < 0 || lookup_rate(size_t(k)) > lookup_rate(size_t(pref))))
+      pref = k;
+  if (pref < 0) pref = max_lookup;
+  if (wide_ready())  // the best narrow round or a wide one, whichever is expected to give the most tokens a millisecond
+    for (int k = 0; k <= max_lookup; ++k)
+      if ((*lookup_widths_)[size_t(k)] > FLYX_MAX_ROWS - 1 && lookup_rate(size_t(k)) > lookup_rate(size_t(pref)))
+        pref = k;
   return pref;
 }
 

@@ -2193,6 +2193,19 @@ struct ResState {
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
   float* pending_hc_wide_copy = nullptr;
+  // Deferred MoE routed weighted sum + scalar-gated shared expert add (decode rounds, hidden <= 2048): fused into the
+  // immediately following HC scatter (hc_moe_scatter) or HC scatter+rmsnorm (hc_moe_scatter_rmsnorm).
+  struct PendingMoeSumShared {
+    const float* down_buf = nullptr;
+    const float* ew = nullptr;
+    const float* moe_input = nullptr;
+    const float* shared_router = nullptr;
+    const float* shared_expert = nullptr;
+    int top_k = 0;
+    int hidden = 0;
+    explicit operator bool() const { return down_buf != nullptr; }
+  };
+  PendingMoeSumShared pending_moe_sum{};
   bool x_staged = false;        // L.scratch holds rv.b.x staged for the immediate next body block
   bool x_staged_q8 = false;     // true: 8-bit round layout in L.scratch; false: skinny/prefill split
   bool x_staged_moe_q8 = false; // rv.b.moe_sc holds rv.b.x staged in contiguous 8-bit expert layout
@@ -2513,6 +2526,10 @@ int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p);
 // A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).  An adaptive
 // plan's: its conditional graph where s's rounds stop on the device, else none (the core runs fixed widths there).
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s);
+// Pre-capture and instantiate the session's primary greedy round graphs (adaptive and widest lookup, or plain when
+// non-adaptive) once the session is opened under a ready decode layout, keeping them inside the session's budgeted
+// graph room so request 0's first decode rounds launch directly from graph without a cold-start capture stall.
+void prewarm_round_graphs(flyx_seq* s);
 int graph_stats(flyx_seq* s, flyx_graph_stats* out);  // the ABI's
 int read_result(flyx_seq* s, flyx_round_result* out);
 int read_logits(flyx_seq* s, int32_t row, float* out);

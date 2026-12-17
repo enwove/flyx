@@ -35,7 +35,7 @@ bool moe_grouped_dp4a_takes(const ExpertMat& W_meta, int rows, int top_k, int K,
 int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                              const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact, bool fuse_act,
                              float* out, int ld_out, const MoeScratch* sc, const Launch& L, bool q8_ready = false,
-                             bf16* act_bf16 = nullptr, BankRange bank = {});
+                             bf16* act_bf16 = nullptr, BankRange bank = {}, int grouped_in = 0);
 
 void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                            const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out, int ld_out,
@@ -62,9 +62,24 @@ int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_m
                                    const ExpertGroupTable* gt_up = nullptr, MoeStaged* staged = nullptr,
                                    int grouped_in = 0);
 
+// Scalar-gated shared expert addition fused into the per-chunk weighted sum of a grouped NVFP4 down pass
+// (replaces the intermediate routed buffer write + shared_expert_add(x, input, router, expert, base=down_out)).
+// Safe in-place when x == input: each row CTA finishes reading input[r] before block512_sum's barrier.
+struct SharedExpertSum {
+  float* x = nullptr;
+  const float* input = nullptr;
+  const float* router = nullptr;
+  const float* expert = nullptr;
+  explicit operator bool() const { return x || input || router || expert; }
+  SharedExpertSum offset(size_t elements) const {
+    return *this ? SharedExpertSum{x + elements, input + elements, router, expert + elements} : SharedExpertSum{};
+  }
+};
+
 void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                  const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
-                                 int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0);
+                                 int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0,
+                                 SharedExpertSum shared = {});
 
 // Whether single-launch grouped MXFP4 prefill/rounds (Q8 pass or BF16 pass/MMA) handles this shape through gt
 // (bit-identical to unified moe_gate_up / moe_down, including biased gpt-oss experts and act8 / act_bf16 staging).
@@ -80,5 +95,47 @@ bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows
 void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up,
                           const ExpertMat& down, const ExpertGroupTable& gt_gu, const ExpertGroupTable& gt_dn,
                           const uint8_t* resident, int planes, int guess_k, cudaStream_t st);
+
+// Fused routed slot weighted sum + scalar-gated shared expert addition (bit-identical to moe_sum_slots(fast=true,
+// accumulate=false, pairs16) + shared_expert_add(base=out)): x[r] = sum_k weights[r, k] * slots[r, k] +
+// sigmoid(dot(input[r], router)) * expert[r], eliminating the intermediate routed buffer write/read and launch.
+bool moe_sum_slots_shared_takes(const float* slots, const float* x, const float* input, const float* router,
+                                const float* expert, int top_k, int hidden, const __half* pairs16 = nullptr);
+void moe_sum_slots_shared(const float* slots, const float* weights, int rows, int top_k, int hidden, float* x,
+                          const float* input, const float* router, const float* expert, const Launch& L,
+                          const __half* pairs16 = nullptr);
+
+// Q8 activation output carved inside rv.b.moe_act (4 * M * I bytes) by a fused gate/up dp4a kernel, eliminating the
+// float32 moe_act round-trip and separate k_moe_stage_q8 launch ahead of the down projection.
+struct MoeQ8Out {
+  int8_t* q8_a = nullptr;  // [M * I]
+  float* q8_d = nullptr;   // [M * (I / 32)]
+  float* q8_s = nullptr;   // [M * (I / 16)] when down takes minima (optional; null when MINS=false)
+};
+inline MoeQ8Out moe_q8_out_in(float* moe_act, int M, int I, bool mins) {
+  auto* base = reinterpret_cast<uint8_t*>(moe_act);
+  const size_t a_bytes = size_t(M) * size_t(I);
+  const size_t d_off = (a_bytes + 15u) & ~size_t(15u);
+  const size_t d_bytes = size_t(M) * size_t(I / 32) * sizeof(float);
+  const size_t s_off = d_off + ((d_bytes + 15u) & ~size_t(15u));
+  return {reinterpret_cast<int8_t*>(base), reinterpret_cast<float*>(base + d_off),
+          mins ? reinterpret_cast<float*>(base + s_off) : nullptr};
+}
+bool moe_dp4a_q8out_takes(const ExpertMat& W_meta, int rows, int top_k, int I, int K, const MoeScratch* sc,
+                          const Launch& L, const ExpertMat* W_up = nullptr);
+int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, const int* eidx, int rows, int top_k,
+                           int I, int K, const MoeAct& mact, MoeQ8Out q8_out, const MoeScratch* sc, const Launch& L,
+                           bool q8_ready = false, BankRange bank = {}, const ExpertMat* W_up = nullptr,
+                           const ExpertGroupTable* gt = nullptr, const ExpertGroupTable* gt_up = nullptr,
+                           int grouped_in = 0);
+
+// Fused top-k routing + saturating expert histogram increment for E <= 512 without slot remapping, logit bias,
+// or expert_scale: bit-identical to moe_route + moe_place_ids(slots=nullptr, counts=route_counts).
+// When group_sc && group_bm > 0 on small decode shapes (2 <= rows <= 16, E <= 256, top_k <= 16), also fuses
+// k_moe_group_tasks into the same single-CTA launch and returns true so the downstream MoE GEMM skips grouping.
+bool moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
+                       bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out,
+                       uint32_t* route_counts, const Launch& L, const MoeScratch* group_sc = nullptr,
+                       int group_bm = 0);
 
 }  // namespace flyx::cuda

@@ -2556,6 +2556,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   // directly via delete without calling seq_free; registering them in active_seqs leaves a dangling
   // flyx_seq* whose destroyed cudaStream_t crashes drain_model_weight_streams in nvcuda64.dll.
   if (!capture_only) {
+    prewarm_round_graphs(s.get());
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
     if (!layout->session_id) anonymous.settle_locked(s.get(), s->binds_paged_slots());

@@ -87,6 +87,19 @@ void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int row
                                     false, bank, nullptr, gt);
 }
 
+void nvfp4_q8_gu_q8out(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
+                       MoeAct mact, MoeQ8Out q8_out, const MoeScratch* sc, int max_tiles, const Launch& L,
+                       bool exact_situ, BankRange bank, const ExpertMat* W_up, const ExpertGroupTable* gt,
+                       const ExpertGroupTable* gt_up) {
+  if (!W.blk.q8 || !sc || !sc->q8_a || !q8_out.q8_a || !q8_out.q8_d || (I % 32 != 0) ||
+      sc->q8_capacity() < size_t(rows) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
+    throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits take staged rows with I % 32 == 0");
+  if (!moe_act_base(mact))
+    throw std::logic_error("moe_gate_up_q8out: NVFP4 rounds in 8 bits with the clamped SwiGLU or gate|up biases");
+  launch_dp4a_q8_q8out<F, 1>(block_tables(), W, I, K, eidx, rows, top_k, mact, q8_out, sc, max_tiles, L, exact_situ,
+                             bank, W_up, gt, gt_up);
+}
+
 // down_buf's pairs: the weighted sum after it adds the down biases.
 bool nvfp4_q8_down(const float*, int, const ExpertMat& W, const int* eidx, const float*, int rows, int top_k, int H,
                    int K, float*, int, bool, const MoeScratch* sc, int max_tiles, int mma, int dp4a, const Launch& L,
@@ -103,7 +116,7 @@ bool nvfp4_q8_down(const float*, int, const ExpertMat& W, const int* eidx, const
 
 const MoeBlockOps* moe_block_ops_nvfp4(int dtype) {
   static const MoeBlockOps ops{false, false, &nvfp4_q8_gu, &nvfp4_q8_down, &moe_blocks_hybrid_finish<F>,
-                               &moe_blocks_hybrid_finish_down<F>, true};
+                               &moe_blocks_hybrid_finish_down<F>, true, nullptr, &nvfp4_q8_gu_q8out};
   return dtype == F::kDtype ? &ops : nullptr;
 }
 

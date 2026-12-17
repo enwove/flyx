@@ -738,7 +738,7 @@ void embed_blocks(const int* tokens, const BlockMat& W, int H, float* x, int row
 // weights (W: [vocab, K], its values as embed_blocks gives them) with rows of x, lanes over K 4 values at a time in
 // order, then a fixed tree; idx, count and out at the same stride ld (elements).
 void dots_blocks(const BlockMat& W, int K, const int* idx, const int* count, float* out, size_t ld, int cap,
-                 const float* x, int ldx, int rows, cudaStream_t st);
+                 const float* x, int ldx, int rows, cudaStream_t st, const Launch* L = nullptr);
 
 // Draft tokens from a two-stage head (draft_head.cu): a 1-bit copy of the
 // head W [N][K] (K % 128 == 0, K <= 4096) gives rough scores of every token, the
@@ -782,12 +782,13 @@ void draft_select_cands(float* rough, int ld, int V, int rows, const Launch& L, 
 void draft_pick_rough(const float* x, int ldx, const bf16* W, int V, int K, int rows, int want, int k, int* idx,
                       float* val, float* rough, const Launch& L, float* prob = nullptr, float* margin = nullptr);
 void draft_score_bf16(const float* x, int ldx, const bf16* W, const float* bias, int K, int rows, float* rough, int ld,
-                      bool accumulate, float softcap, cudaStream_t st, int cap = kDraftCandCap);
+                      bool accumulate, float softcap, cudaStream_t st, int cap = kDraftCandCap,
+                      const Launch* L = nullptr);
 void draft_combine_cands(const float* add, int ld_add, const float* bias, float softcap, int rows, float* rough, int ld,
-                         cudaStream_t st);
+                         cudaStream_t st, const Launch* L = nullptr);
 void draft_pick_topk(float* rough, int ld, int rows, int k, int* idx, float* val, cudaStream_t st,
                      float* prob = nullptr, float* margin = nullptr, const DevParams* P = nullptr, int pos_add = 0,
-                     const DevGen* G = nullptr, int cap = kDraftCandCap);
+                     const DevGen* G = nullptr, int cap = kDraftCandCap, const Launch* L = nullptr);
 // k past kDraftCands (a wide walk's, up to kWalkMax): that many candidates scored exactly, as far as the rows' room
 // allows.
 void draft_pick(const float* x, int ldx, const SignHead& h, const bf16* W, int V, int K, int rows, int k, int* idx,
@@ -1414,11 +1415,14 @@ void qsa_score_and_select(SparseIndex index, const float* proj, IndexCache cache
 // qsa_decode_tc_parts takes the shape and exact_win.host_store is 0 (a rounded host store keeps the float32 kernel at
 // every row count, its on-the-fly rounding the float32 kernel's alone), q and p in that many binary16 parts:
 // 0 the float32 kernel, -1 the default (three parts, 33-bit precision), 1 to 3 that many (rows_attention_parts).
+// Split-K partition count for QSA decode / narrow attention (depends only on keep, group, and max_splits).
+int qsa_decode_splits(int keep, int group, int max_splits);
 void qsa_selected_attention(SparseIndex index, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
                             const float* gate, int gate_stride, float* out, int first, int n, const DevParams* p,
                             const TreeRows* tree, cudaStream_t st, float* part = nullptr, int max_splits = 0,
                             bool prefill_tc = false, const int* group_to_slot = nullptr, KvRef far = {},
-                            QsaExactWindow exact_win = {}, int decode_tc_parts = 0);
+                            QsaExactWindow exact_win = {}, int decode_tc_parts = 0, const Launch* L = nullptr,
+                            bool stage_q8 = false);
 // The binary16 parts the QSA decode / narrow tensor-core kernel takes q and p in for `decode_tc_parts` (as
 // qsa_selected_attention's) at a shape: 1 to 3, or 0 where it runs the float32 kernel (more than 8 query heads a KV
 // head, head dims other than 128 and 256).
@@ -1432,7 +1436,7 @@ void indexed_attention(SparseIndex index, float* proj, IndexCache cache, float* 
                        int gate_stride, float* out, int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st,
                        int tile = kIndexTile, float* part = nullptr, int max_splits = 0, bool prefill_tc = false,
                        void* select_scratch = nullptr, const QsaCache* qsa = nullptr, int decode_tc_parts = 0,
-                       int attend_tile = 0);
+                       int attend_tile = 0, const Launch* L = nullptr, bool stage_q8 = false);
 // Writes raw keys, materializes completed groups, and rotates queries for dense prefix rows (no tree).
 void index_keys(SparseIndex index, float* proj, IndexCache cache, int rows, const DevParams* p, cudaStream_t st);
 // Compacts accepted tree rows in `cache.raw` and materializes newly completed groups into `cache.groups`.
@@ -1485,7 +1489,7 @@ void params_at(const DevParams* P, DevParams* P_out, int pos_add, cudaStream_t s
 // out[r, h*hd + d] = softmax(q k^T * scale) v, times sigmoid(gate[r, h*hd + d]) if gate.
 void attention(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out,
-               float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0);
+               float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0, bool q8 = false);
 // tree (rows <= FLYX_MAX_WIDE_ROWS, causal): row r at position base + its depth, its round's keys its ancestors'
 // (TreeRows); never the prefill kernels.
 // canvas (no tree, no window): a canvas pass's rows (CanvasKeys; base = P->start + 1 + pos_add), on the float32 kernels
@@ -1504,7 +1508,7 @@ struct FlashForms {
 void attention(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial, int splits,
                const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-               CanvasKeys canvas = {}, const float* sinks = nullptr, FlashForms forms = {});
+               CanvasKeys canvas = {}, const float* sinks = nullptr, FlashForms forms = {}, bool q8 = false);
 // Whether attention() gives a pass's causal rows (no canvas) to the tensor-core prefill kernels: more rows than a round
 // has (no Launch::round_rows), unless the options ask for the float32 kernel, of a shape attention_flash takes
 // (attention_head_dim's head dims on binary16 or FP8 caches, a sliding window on binary16 ones that keep no first
@@ -1540,11 +1544,13 @@ struct SplitWindow {
 };
 void attention_split(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, bool causal,
                      int extra, float scale, const DevParams* P, const float* gate, int ld_gate, float* out,
-                     int ld_out, float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0);
+                     int ld_out, float* partial, int splits, const Launch& L, int pos_add = 0, int window = 0,
+                     bool q8 = false);
 void attention_split(const float* q, KvRef kv, int nh, int nkv, int hd, int rows, bool causal, int extra, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, float* partial,
                      int splits, const Launch& L, int pos_add = 0, int window = 0, const TreeRows* tree = nullptr,
-                     CanvasKeys canvas = {}, const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr);
+                     CanvasKeys canvas = {}, const SplitWindow& sw = SplitWindow{}, const float* sinks = nullptr,
+                     bool q8 = false);
 bool attention_flash(const float* q, const kv16* Kc, const kv16* Vc, int nh, int nkv, int hd, int rows, float scale,
                      const DevParams* P, const float* gate, int ld_gate, float* out, int ld_out, const Launch& L,
                      int pos_add = 0);
@@ -1677,6 +1683,20 @@ void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
                         float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
                         bool stage = false, bool q8 = false, float* inv_rms_out = nullptr);
+// Fused MoE routed slot weighted sum + scalar-gated shared expert add + HC scatter (safe in-place when x == moe_input):
+// updates both x and wide (and optional wide_copy), bit-identical to moe_sum_slots_shared + hc_rows(FLYX_HC_SCATTER).
+void hc_moe_scatter(const float* down_buf, const float* ew, int top_k, const float* moe_input,
+                    const float* shared_router, const float* shared_expert, float* x, const float* inject, float* wide,
+                    float* wide_copy, int rows, int streams, int hidden, const Launch& L);
+// Fused MoE routed slot weighted sum + scalar-gated shared expert add + HC scatter + per-stream RMSNorm (optional
+// Q8 staging, wide_copy, inv_rms_out) for decode rounds (hidden <= 2048, hidden % 4 == 0, top_k <= kMoeRouteMaxTopK):
+// eliminates the rv.b.x global write/4x-read round-trip and is bit-identical to moe_sum_slots_shared +
+// hc_scatter_rmsnorm.
+void hc_moe_scatter_rmsnorm(const float* down_buf, const float* ew, int top_k, const float* moe_input,
+                            const float* shared_router, const float* shared_expert, const float* inject, float* wide,
+                            float* wide_copy, const float* w, float offset, float eps, float* hc_norm, int rows,
+                            int streams, int hidden, const Launch& L, bool stage = false, bool q8 = false,
+                            float* inv_rms_out = nullptr);
 // Fused Q8_0 HC down-projection + scaled SiLU(v / streams) + optional inject projection (stacked Q8_0, separate
 // Q8_0, or BF16 reading float32 hc_norm) for 1..16 rows (W = streams * hidden multiple of 32).  Reads pre-staged
 // Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).
@@ -1888,6 +1908,18 @@ void topk_rows(const float* logits, int ld, int V, int k, int* idx, float* val, 
 //   y (=|+=) conv(x) with coef[t][c] = base[t][c] + delta[r][t][c / group]
 void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
                   int group, float* y, int ldy, int rows, bool accumulate, cudaStream_t st);
+// Fused producer form of non-accumulating grouped_conv writing straight into L's split/q8 GEMM staging buffer
+// (q8 requires H % 32 == 0), bit-identical to grouped_conv(accumulate=false) followed by staging.
+void grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
+                        int group, int rows, const Launch& L, bool q8 = false);
+// Fused accumulating grouped_conv (y += conv(x) for all `rows` rows) + downstream RMSNorm over rows
+// [norm_from, norm_from + norm_rows) into norm_y (stride ld_norm) and, when `stage` is true, L's split/q8 GEMM staging
+// buffer (q8 requires H % 32 == 0; staged norm_y requires ld_norm == H).  Bit-identical (0 ULP) to
+// grouped_conv(accumulate=true) followed by rmsnorm / rmsnorm_split.
+void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
+                              int taps, int group, float* y, int ldy, int rows, const float* norm_w, float norm_offset,
+                              float norm_eps, int norm_from, int norm_rows, float* norm_y, int ld_norm,
+                              const Launch& L, bool stage = false, bool q8 = false);
 // Candidate walk over k <= kWalkMax candidates a row; writes `width` drafts.  Uses oracle tokens when
 // P->oracle_len > 0.  With G sampling (temperature > 0), each step takes the best ops::coupled_draft_score: the draft
 // at position P->position + 1 + s coupled to the target's noise there; else the best score.
@@ -2404,7 +2436,7 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
 // order, then their tree; where N <= 128 an output 8 warps, each every 8th run of K, their trees summed in order.  A
 // row has the same bits whatever rows run with it.
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
-                cudaStream_t st);
+                cudaStream_t st, const Launch* L = nullptr);
 // A prefill pass's float32 linear of any N (the routers of up to 128 experts moe_route_pass takes, and theirs with
 // fusion=0): ops::linear on W as linear_f32 reads it, a row's bits the same in a pass of any length (numerics.md K), not
 // linear_f32's.

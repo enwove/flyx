@@ -1351,6 +1351,7 @@ __global__ void __launch_bounds__(kQsaDecWarps * 32)
                             const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv,
                             const float* __restrict__ gate, int ld, float* __restrict__ out, float* __restrict__ part,
                             int first, const DevParams* p, const TreeRows* tree, QsaExactWindow ew) {
+  pdl_trigger();
   constexpr int DPL = HD / 32;
   const int G = nh / nkv;
   const int head_groups = (G + GH - 1) / GH;
@@ -1361,6 +1362,7 @@ __global__ void __launch_bounds__(kQsaDecWarps * 32)
   const int gh_actual = min(GH, G - h_start);
   const int split = blockIdx.z, splits = gridDim.z;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  pdl_wait();
 
   const int base = p->position;
   const int q_pos = base + tree_depth(tree, r);
@@ -1484,25 +1486,51 @@ __global__ void __launch_bounds__(kQsaDecWarps * 32)
 }
 
 __global__ void k_qsa_attend_combine(const float* __restrict__ part, const float* __restrict__ gate, int ld,
-                                     float* __restrict__ out, int nh, int hd, int first, int splits) {
+                                     Out out, int nh, int hd, int first, int splits) {
+  static_assert(kQsaDecodeSplits <= 32, "k_qsa_attend_combine warp-0 reduction assumes splits <= 32");
+  pdl_trigger();
   const int h = blockIdx.x, local_r = blockIdx.y, r = first + local_r;
   const float* base = part + ((size_t(local_r) * nh + h) * splits) * (hd + 2);
+  __shared__ float s_f[kQsaDecodeSplits];
+  __shared__ float s_top, s_total;
+  pdl_wait();
+  if (threadIdx.x < 32) {
+    const int s = int(threadIdx.x);
+    const float m = s < splits ? base[size_t(s) * (hd + 2)] : -INFINITY;
+    const float l = s < splits ? base[size_t(s) * (hd + 2) + 1] : 0.f;
+    float top = m;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, off));
+    const float f = (s < splits && top != -INFINITY && m != -INFINITY) ? expf(m - top) : -1.f;
+    if (s < splits) s_f[s] = f;
+    float tot = 0.f;
+    for (int k = 0; k < splits; ++k) {
+      const float lk = __shfl_sync(0xffffffffu, l, k);
+      const float fk = __shfl_sync(0xffffffffu, f, k);
+      if (s == 0 && fk >= 0.f) tot += lk * fk;
+    }
+    if (s == 0) {
+      s_top = top;
+      s_total = tot;
+    }
+  }
+  __syncthreads();
+  const float top = s_top, total = s_total;
   for (int d = threadIdx.x; d < hd; d += blockDim.x) {
-    float top = -INFINITY;
-    for (int s = 0; s < splits; ++s) top = fmaxf(top, base[size_t(s) * (hd + 2)]);
-    float total = 0.f, output = 0.f;
+    float output = 0.f;
     if (top != -INFINITY) {
       for (int s = 0; s < splits; ++s) {
-        const float m = base[size_t(s) * (hd + 2)];
-        if (m == -INFINITY) continue;
-        const float f = expf(m - top);
-        total += base[size_t(s) * (hd + 2) + 1] * f;
-        output += base[size_t(s) * (hd + 2) + 2 + d] * f;
+        const float f = s_f[s];
+        if (f >= 0.f) output += base[size_t(s) * (hd + 2) + 2 + d] * f;
       }
     }
-    const size_t at = (size_t(r) * nh + h) * hd + d;
     const float gval = gate ? 1.f / (1.f + expf(-gate[size_t(r) * ld + h * hd + d])) : 1.f;
-    out[at] = (output / total) * gval;
+    const float v = (output / total) * gval;
+    if (out.q8) {
+      put_q8(out, r, (h * hd + d) >> 5, v);
+    } else {
+      out.y[(size_t(r) * nh + h) * hd + d] = v;
+    }
   }
 }
 
@@ -1903,15 +1931,13 @@ __global__ void k_qsa_attend_prefill_tc(SparseIndex ix, const int* __restrict__ 
 // columns [64 w, 64 w + 64) of Q, K, V and O.  A warp loads and reads only its own columns' K and V (its own
 // ping-pong shared memory), so a thread holds a quarter (HD 256) or half (HD 128) of the accumulators the split-tile
 // kernel did and a block's shared memory is the same for 4 warps as it was for 2.  A tile's scores add the warps'
-// 64-column partial dot products in shared memory in a fixed order, (w0 + w1) + (w2 + w3), after the tile's one
+// 64-column partial dot products in shared memory in a fixed order, (w0 + w1) + (w2 + w3), after the tile's
 // __syncthreads; every warp then runs the same online softmax on the same scores (its m, l, P identical to the other
 // warps') and multiplies its own columns of V.  The query scale 2^sh is the largest |q| of a head over all HD columns,
-// as in the split-tile kernel.  Each tile's 16 cells are resolved once, two tiles ahead, by one warp's lanes 0..15 into
-// a 3-slot ring the tile barriers publish.  Everything a row's bits depend on is that row's own keys: the pass's other
-// rows and its size never enter (Contract K).
-// Launch bounds: 8 blocks a SM's registers (64 a thread at HD 256, no spills); swizzled 64-wide tiles and a single
-// shared partial-score buffer cut shared memory to 18.2-18.7 KiB at HD 256, holding 5 blocks (20 warps) on 100 KiB SMs
-// and 8 blocks (32 warps) on 164 KiB ones.
+// as in the split-tile kernel. One warp resolves the cells and FP8 scales two tiles ahead for the block. Loading
+// FP8 bytes directly with ldmatrix and converting in registers keeps shared memory at 10.75 KiB for HD 256.
+// K keeps its exact dot-product order. V pairs even and odd output columns, undone at the store. Neither the
+// traversal nor the reduction depends on the other rows in the pass (Contract K).
 template <int HD, bool FP8>
 __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
@@ -1922,20 +1948,26 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
   constexpr int CW = 64;          // a warp's columns
   constexpr int W = HD / CW;      // warps
   constexpr int KSW = CW / 16;    // a warp's 16-column MMA steps
-  constexpr int kSlotRing = 3;
-  // Bank-conflict-free 16-byte chunk XOR swizzle for [KT][CW] kv16 tiles (0 row padding).
-  auto sw = [](int row, int col) { return col ^ ((row & 7) << 3); };
+  // Cells expire at the score barrier. FP8 scales are still needed afterwards, through probs.rescale.
+  constexpr int kSlotRing = FP8 ? 4 : 3;
+  auto ring_index = [](int tile) { return FP8 ? (tile & (kSlotRing - 1)) : tile % kSlotRing; };
+  static_assert(KSW % 2 == 0, "direct FP8 ldmatrix loads two 16-column MMA steps at a time");
+  // Bank-conflict-free 16-byte chunk XOR swizzles (0 row padding): kv16 [KT][CW] and raw FP8 [KT][CW].
+  [[maybe_unused]] auto sw = [](int row, int col) { return col ^ ((row & 7) << 3); };
+  [[maybe_unused]] auto sw_raw = [](int row, int col) { return col ^ (((row >> 1) & 3) << 4); };
 
-  // Shared memory, per warp: FP16 swizzled K and V tiles [KT][CW]; FP8 raw K and V bytes [2][KT][CW], their scales
-  // [2][KT] and one swizzled kv16 tile the raw bytes convert into.  Per block: one partial-score buffer (reused for
-  // prologue query maxima) and the cell ring.
+  // Shared memory, per warp: FP16 swizzled K and V tiles [KT][CW]; FP8 raw K and V bytes [2][KT][CW] only (no kv16
+  // staging tile).  Per block: one partial-score buffer (reused for prologue query maxima), the cell ring, and
+  // (FP8) the 4-slot K and V scale rings filled once per tile by the resolver warp.
   constexpr size_t kTile = size_t(KT) * CW * sizeof(kv16);
   constexpr size_t kRaw = size_t(KT) * CW;
-  constexpr size_t kWarpBytes = FP8 ? (kTile + 2 * kRaw + 2 * KT * sizeof(float)) : 2 * kTile;
+  constexpr size_t kWarpBytes = FP8 ? (2 * kRaw) : (2 * kTile);
   constexpr size_t kSpAt = W * kWarpBytes;
   constexpr size_t kSlotAt = kSpAt + size_t(W) * 32 * sizeof(float4);
-  constexpr size_t kBytes = kSlotAt + size_t(kSlotRing) * KT * sizeof(int);
-  static_assert(kWarpBytes % 16 == 0 && kSpAt % 16 == 0, "16-byte aligned shared memory");
+  constexpr size_t kScaleAt = kSlotAt + size_t(kSlotRing) * KT * sizeof(int);
+  constexpr size_t kBytes = kScaleAt + (FP8 ? size_t(2) * kSlotRing * KT * sizeof(float) : 0);
+  static_assert(kWarpBytes % 16 == 0 && kSpAt % 16 == 0 && kSlotAt % 16 == 0 && kScaleAt % 16 == 0,
+                "16-byte aligned shared memory");
   static_assert(size_t(W) * 32 * sizeof(float4) >= size_t(W) * 8 * sizeof(float), "s_sp holds prologue s_qmx");
   __shared__ __align__(16) unsigned char sm[kBytes];
 
@@ -1946,12 +1978,14 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
   const int col0 = warp * CW;
 
   unsigned char* my_sm = sm + size_t(warp) * kWarpBytes;
-  kv16(*Kt)[CW] = reinterpret_cast<kv16(*)[CW]>(my_sm);
-  kv16(*Vt)[CW] = reinterpret_cast<kv16(*)[CW]>(my_sm + (FP8 ? 0 : kTile));
-  uint8_t(*Rb)[KT][CW] = reinterpret_cast<uint8_t(*)[KT][CW]>(my_sm + kTile);
-  float(*Sc)[KT] = reinterpret_cast<float(*)[KT]>(my_sm + kTile + 2 * kRaw);
+  [[maybe_unused]] kv16(*Kt)[CW] = reinterpret_cast<kv16(*)[CW]>(my_sm);
+  [[maybe_unused]] kv16(*Vt)[CW] = reinterpret_cast<kv16(*)[CW]>(my_sm + (FP8 ? 0 : kTile));
+  [[maybe_unused]] uint8_t(*Rb)[KT][CW] = reinterpret_cast<uint8_t(*)[KT][CW]>(my_sm);
   float4(*s_sp)[32] = reinterpret_cast<float4(*)[32]>(sm + kSpAt);
   int(*s_slot)[KT] = reinterpret_cast<int(*)[KT]>(sm + kSlotAt);
+  [[maybe_unused]] float(*s_ks)[KT] = FP8 ? reinterpret_cast<float(*)[KT]>(sm + kScaleAt) : nullptr;
+  [[maybe_unused]] float(*s_vs)[KT] =
+      FP8 ? reinterpret_cast<float(*)[KT]>(sm + kScaleAt + size_t(kSlotRing) * KT * sizeof(float)) : nullptr;
   float(*s_qmx)[8] = reinterpret_cast<float(*)[8]>(sm + kSpAt);
 
   const int base = p->position;
@@ -1970,6 +2004,19 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     return k < count ? resolve_qsa_cell<false>(ix, selected, group_to_slot, kv, local_r, r, base, store_lo, store_len,
                                                groups, complete, k, nullptr)
                      : 0;
+  };
+  auto load_scales = [&](int s, int k, float& ks_out, float& vs_out) {
+    if constexpr (FP8) {
+      if (k < count) {
+        const size_t cell = size_t(s >= 0 ? s : -1 - s) * nkv + kvh;
+        const KvRef& from = s >= 0 ? kv : far;
+        ks_out = __ldg(from.ks + cell);
+        vs_out = __ldg(from.vs + cell);
+      } else {
+        ks_out = 0.f;
+        vs_out = 0.f;
+      }
+    }
   };
 
   // This warp's columns of the <= 8 query heads as MMA B fragments, scaled by 2^sh so max|q| < 2^14 (the max over
@@ -1993,8 +2040,18 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
     if (t_lane == 0) s_qmx[warp][g_lane] = mx;
-    // The first two tiles' cells (warp 0: lanes 0..15 tile 0, 16..31 tile 1).
-    if (warp == 0) s_slot[lane >> 4][lane & 15] = resolve(lane);
+    // The first two tiles' cells and FP8 scales (warp 0: lanes 0..15 tile 0, 16..31 tile 1).
+    if (warp == 0) {
+      const int t01 = lane >> 4, j01 = lane & 15;
+      const int s01 = resolve(lane);
+      s_slot[t01][j01] = s01;
+      if constexpr (FP8) {
+        float ks01 = 0.f, vs01 = 0.f;
+        load_scales(s01, lane, ks01, vs01);
+        s_ks[t01][j01] = ks01;
+        s_vs[t01][j01] = vs01;
+      }
+    }
     __syncthreads();
 #pragma unroll
     for (int w = 0; w < W; ++w) mx = fmaxf(mx, s_qmx[w][g_lane]);
@@ -2019,7 +2076,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 
   // This warp's columns of tile `tile`'s K (buffer 0) or V (buffer 1); cells from the ring.
   auto issue_load = [&](int tile, bool is_v) {
-    const int* slots = s_slot[tile % kSlotRing];
+    const int* slots = s_slot[ring_index(tile)];
     const int buf = is_v ? 1 : 0;
     if constexpr (FP8) {
       constexpr int kChunks = CW / 16;  // 16-byte chunks a key
@@ -2029,13 +2086,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
         const bool ok = tile * KT + j < count;
         const int s = slots[j];
         const uint8_t* src = static_cast<const uint8_t*>(is_v ? (s >= 0 ? kv.v : far.v) : (s >= 0 ? kv.k : far.k));
-        cp_async16(&Rb[buf][j][c], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
-      }
-      if (lane < KT) {
-        const bool ok = tile * KT + lane < count;
-        const int s = slots[lane];
-        const float* scales = s >= 0 ? (is_v ? kv.vs : kv.ks) : (is_v ? far.vs : far.ks);
-        cp_async4(&Sc[buf][lane], scales + size_t(s >= 0 ? s : -1 - s) * nkv + kvh, ok);
+        cp_async16(&Rb[buf][j][sw_raw(j, c)], src + (size_t(s >= 0 ? s : -1 - s) * nkv + kvh) * HD + col0 + c, ok);
       }
     } else {
       kv16(*dst)[CW] = is_v ? Vt : Kt;
@@ -2052,23 +2103,6 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     cp_async_commit();
   };
 
-  // FP8: raw buffer `buf` into the warp's kv16 tile.
-  auto convert_fp8 = [&](int buf) {
-    if constexpr (FP8) {
-      constexpr int kChunks = CW / 8;
-#pragma unroll
-      for (int it = 0; it < KT * kChunks / 32; ++it) {
-        const int i = lane + 32 * it, j = i / kChunks, c = (i % kChunks) * 8;
-        const uint2 w = *reinterpret_cast<const uint2*>(&Rb[buf][j][c]);
-        uint32_t hw[4];
-        e4m3x4_to_f16bits(w.x, hw);
-        e4m3x4_to_f16bits(w.y, hw + 2);
-        *reinterpret_cast<uint4*>(&Kt[j][sw(j, c)]) = make_uint4(hw[0], hw[1], hw[2], hw[3]);
-      }
-      __syncwarp();
-    }
-  };
-
   float o[KSW][4];
 #pragma unroll
   for (int mt = 0; mt < KSW; ++mt) o[mt][0] = o[mt][1] = o[mt][2] = o[mt][3] = 0.f;
@@ -2077,35 +2111,75 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 
   if (n_tiles > 0) issue_load(0, false);
   for (int tile = 0; tile < n_tiles; ++tile) {
-    // Cells of tile + 2, resolved by one warp (in turn) and published by this tile's barrier.  Its ring slot last held
-    // tile - 1's, which every warp read before the previous tile's barrier.
-    const bool resolver = warp == tile % W && lane < KT && tile + 2 < n_tiles;
-    const int ahead = resolver ? resolve((tile + 2) * KT + lane) : 0;
+    const int ring = ring_index(tile);
+    const int ahead_tile = tile + 2;
+    // Cells and FP8 scales of tile + 2, resolved by one warp (in turn) and published by this tile's barrier.  Its
+    // previous use finished before the preceding barrier (tile - 2 for FP8 scales, tile - 1 for FP16 cells).
+    const bool resolver = warp == tile % W && lane < KT && ahead_tile < n_tiles;
+    int ahead = 0;
+    [[maybe_unused]] float ks_ahead = 0.f, vs_ahead = 0.f;
+    if (resolver) {
+      const int ak = ahead_tile * KT + lane;
+      ahead = resolve(ak);
+      load_scales(ahead, ak, ks_ahead, vs_ahead);
+    }
 
     issue_load(tile, true);  // V of this tile, while K arrives
     cp_async_wait<1>();
     __syncwarp();
-    convert_fp8(0);
 
     // This warp's 64 columns of S^T = K @ Q^T.
     float sp[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-    for (int ks = 0; ks < KSW; ++ks) {
-      uint32_t a[4];
-      const int kr = lane & 15, kc = 16 * ks + (lane >> 4) * 8;
-      ldmatrix_x4(a, &Kt[kr][sw(kr, kc)]);
-      mma_f16(sp, a, bq[ks]);
-    }
-    float ksc[2] = {1.f, 1.f};
     if constexpr (FP8) {
-      ksc[0] = Sc[0][g_lane];
-      ksc[1] = Sc[0][g_lane + 8];
+      // ldmatrix_x4 on raw bytes leaves bytes [4*t_lane .. 4*t_lane + 3] in each lane; shuffle within the 4-lane
+      // t_lane group to assemble exact mma.m16n8k16 A-fragment order (2*t_lane, 2*t_lane + 1, 2*t_lane + 8, +9).
+      const int sh_lo = (lane & ~3) | (t_lane >> 1);
+      const int sh_hi = sh_lo | 2;
+      const uint32_t perm_k = (t_lane & 1) ? 0x7632u : 0x5410u;
+      auto unpack_k = [&](uint32_t r_lo, uint32_t r_hi, uint32_t (&a)[4]) {
+        const uint32_t u0 = __shfl_sync(0xffffffffu, r_lo, sh_lo);
+        const uint32_t u2 = __shfl_sync(0xffffffffu, r_lo, sh_hi);
+        const uint32_t v0 = __shfl_sync(0xffffffffu, r_hi, sh_lo);
+        const uint32_t v2 = __shfl_sync(0xffffffffu, r_hi, sh_hi);
+        uint32_t hw0[2], hw1[2];
+        e4m3x4_to_f16bits(__byte_perm(u0, u2, perm_k), hw0);
+        e4m3x4_to_f16bits(__byte_perm(v0, v2, perm_k), hw1);
+        a[0] = hw0[0];
+        a[1] = hw1[0];
+        a[2] = hw0[1];
+        a[3] = hw1[1];
+      };
+#pragma unroll
+      for (int pair = 0; pair < KSW / 2; ++pair) {
+        uint32_t r_k[4], a[4];
+        const int kr = lane & 15, kc = 32 * pair + (lane >> 4) * 16;
+        ldmatrix_x4(r_k, &Rb[0][kr][sw_raw(kr, kc)]);
+        unpack_k(r_k[0], r_k[1], a);
+        mma_f16(sp, a, bq[2 * pair]);
+        unpack_k(r_k[2], r_k[3], a);
+        mma_f16(sp, a, bq[2 * pair + 1]);
+      }
+    } else {
+#pragma unroll
+      for (int ks = 0; ks < KSW; ++ks) {
+        uint32_t a[4];
+        const int kr = lane & 15, kc = 16 * ks + (lane >> 4) * 8;
+        ldmatrix_x4(a, &Kt[kr][sw(kr, kc)]);
+        mma_f16(sp, a, bq[ks]);
+      }
     }
-    __syncwarp();  // the warp's reads of K (and its scales) done: the next tile's K may land
+    __syncwarp();  // the warp's reads of K done: the next tile's K may land
     if (tile + 1 < n_tiles) issue_load(tile + 1, false);
 
     s_sp[warp][lane] = make_float4(sp[0], sp[1], sp[2], sp[3]);
-    if (resolver) s_slot[(tile + 2) % kSlotRing][lane] = ahead;
+    if (resolver) {
+      const int ahead_ring = ring_index(ahead_tile);
+      s_slot[ahead_ring][lane] = ahead;
+      if constexpr (FP8) {
+        s_ks[ahead_ring][lane] = ks_ahead;
+        s_vs[ahead_ring][lane] = vs_ahead;
+      }
+    }
     __syncthreads();
     {
       float4 t[W];
@@ -2115,26 +2189,48 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
       qsa_reduce_scores(t, sp);
     }
 
+    float ksc[2] = {1.f, 1.f};
+    if constexpr (FP8) {
+      ksc[0] = s_ks[ring][g_lane];
+      ksc[1] = s_ks[ring][g_lane + 8];
+    }
     QsaProbabilities<FP8> probs;
     probs.update(sp, g_lane, tile * KT, count, cok, cs, ksc, m, l);
-
-    // V of this tile (the next tile's K may still be in flight).
-    if (tile + 1 < n_tiles) cp_async_wait<1>();
-    else cp_async_wait<0>();
-    __syncwarp();
-    convert_fp8(1);
-
-    probs.rescale(g_lane, FP8 ? Sc[1] : nullptr, ve, o);
+    // FP8 can hide the scale reduction behind V's copy. Keep the FP16 schedule and fragment lifetimes.
+    auto wait_v = [&]() {
+      if (tile + 1 < n_tiles) cp_async_wait<1>();
+      else cp_async_wait<0>();
+      __syncwarp();
+    };
+    if constexpr (!FP8) wait_v();
+    probs.rescale(g_lane, FP8 ? s_vs[ring] : nullptr, ve, o);
     uint32_t bp[2];
     probs.pack(bp);
+
+    if constexpr (FP8) {
+      wait_v();
 #pragma unroll
-    for (int mt = 0; mt < KSW; ++mt) {
-      uint32_t a[4];
-      const int vr = (lane & 7) + ((lane >> 4) << 3), vc = 16 * mt + ((lane >> 3) & 1) * 8;
-      ldmatrix_x4_t(a, &Vt[vr][sw(vr, vc)]);
-      mma_f16(o[mt], a, bp);
+      for (int pair = 0; pair < KSW / 2; ++pair) {
+        uint32_t r_v[4], a[4];
+        const int vr = (lane & 7) + ((lane >> 4) << 3), vc = 32 * pair + ((lane >> 3) & 1) * 16;
+        ldmatrix_x4_t(r_v, &Rb[1][vr][sw_raw(vr, vc)]);
+        e4m3x4_to_f16bits(__byte_perm(r_v[0], 0u, 0x3120u), a);
+        e4m3x4_to_f16bits(__byte_perm(r_v[2], 0u, 0x3120u), a + 2);
+        mma_f16(o[2 * pair], a, bp);
+        e4m3x4_to_f16bits(__byte_perm(r_v[1], 0u, 0x3120u), a);
+        e4m3x4_to_f16bits(__byte_perm(r_v[3], 0u, 0x3120u), a + 2);
+        mma_f16(o[2 * pair + 1], a, bp);
+      }
+    } else {
+#pragma unroll
+      for (int mt = 0; mt < KSW; ++mt) {
+        uint32_t a[4];
+        const int vr = (lane & 7) + ((lane >> 4) << 3), vc = 16 * mt + ((lane >> 3) & 1) * 8;
+        ldmatrix_x4_t(a, &Vt[vr][sw(vr, vc)]);
+        mma_f16(o[mt], a, bp);
+      }
     }
-    __syncwarp();  // the warp's reads of V done: the next tile's V (FP8: K's conversion) may land
+    __syncwarp();  // the warp's reads of V done: the next tile's V may land
   }
 
   // Reduce l[j] across the 8 key-lanes of each column.
@@ -2153,7 +2249,7 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
     for (int mt = 0; mt < KSW; ++mt) {
 #pragma unroll
       for (int half = 0; half < 2; ++half) {
-        const int d = col0 + 16 * mt + g_lane + 8 * half;
+        const int d = col0 + 16 * mt + (FP8 ? (2 * g_lane + half) : (g_lane + 8 * half));
         float val = o[mt][2 * half + j] * inv;
         if (gate) val *= 1.f / (1.f + expf(-gate[size_t(r) * ld + h * HD + d]));
         out[(size_t(r) * nh + h) * HD + d] = val;
@@ -2188,6 +2284,7 @@ __global__ void __launch_bounds__(HD / 2, 4) k_qsa_attend_decode_tc_cols(
     QsaExactWindow ew) {
   static_assert(HD == 128 || HD == 256, "column-split decode: HD 128 or 256");
   static_assert(NP >= 1 && NP <= 3, "q and p in 1 to 3 binary16 parts");
+  pdl_trigger();
   constexpr int KT = 16;
   constexpr int CW = 64;
   constexpr int W = HD / CW;
@@ -2212,6 +2309,7 @@ __global__ void __launch_bounds__(HD / 2, 4) k_qsa_attend_decode_tc_cols(
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int g_lane = lane >> 2, t_lane = lane & 3;
   const int col0 = warp * CW;
+  pdl_wait();
 
   const int base = p->position;
   const int q_pos = base + tree_depth(tree, r);
@@ -2492,12 +2590,6 @@ __global__ void __launch_bounds__(HD / 2, 4) k_qsa_attend_decode_tc_cols(
   }
 }
 
-int qsa_decode_splits(int keep, int group, int max_splits) {
-  if (max_splits <= 1) return 1;
-  const int target = std::clamp((keep * group + 63) / 64, 1, kQsaDecodeSplits);
-  return std::min(target, max_splits);
-}
-
 template <int D, int H, int PREC>
 void launch_score_tc_parts(SparseIndex ix, const float* proj, IndexCache cache, int first, int n, float* scores,
                            int stride, const DevParams* p, cudaStream_t st) {
@@ -2565,18 +2657,29 @@ template <int HD, bool FP8>
 void launch_decode_gqa_gh(SparseIndex ix, const int* selected, const float* q, KvRef kv, const int* group_to_slot,
                           const KvRef& far, int nh, int nkv, const float* gate, int ld, float* out, float* part,
                           int first, int n, int splits, const DevParams* p, const TreeRows* tree, QsaExactWindow ew,
-                          bool round_fb, cudaStream_t st) {
+                          bool round_fb, cudaStream_t st, const Launch* L) {
   const int G = nh / nkv;
   if (round_fb) {
-    k_qsa_attend_decode_gqa<HD, 1, FP8, true><<<dim3(n, nh, splits), kQsaDecWarps * 32, 0, st>>>(
-        ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
+    if (L) {
+      launch_dependent(k_qsa_attend_decode_gqa<HD, 1, FP8, true>, dim3(n, nh, splits), dim3(kQsaDecWarps * 32), *L, ix,
+                       selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
+    } else {
+      k_qsa_attend_decode_gqa<HD, 1, FP8, true><<<dim3(n, nh, splits), kQsaDecWarps * 32, 0, st>>>(
+          ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
+    }
     return;
   }
   auto run = [&](auto gh_tag) {
     constexpr int GH = decltype(gh_tag)::value;
     const int head_groups = (G + GH - 1) / GH;
-    k_qsa_attend_decode_gqa<HD, GH, FP8, false><<<dim3(n, nkv * head_groups, splits), kQsaDecWarps * 32, 0, st>>>(
-        ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
+    if (L) {
+      launch_dependent(k_qsa_attend_decode_gqa<HD, GH, FP8, false>, dim3(n, nkv * head_groups, splits),
+                       dim3(kQsaDecWarps * 32), *L, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
+                       part, first, p, tree, ew);
+    } else {
+      k_qsa_attend_decode_gqa<HD, GH, FP8, false><<<dim3(n, nkv * head_groups, splits), kQsaDecWarps * 32, 0, st>>>(
+          ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
+    }
   };
   if (G <= 1) run(std::integral_constant<int, 1>{});
   else if (G <= 2) run(std::integral_constant<int, 2>{});
@@ -2637,11 +2740,16 @@ template <bool FP8>
 void launch_decode_tc_hd(int hd, int parts, SparseIndex ix, const int* selected, const float* q, KvRef kv,
                          const int* group_to_slot, const KvRef& far, int nh, int nkv, const float* gate, int ld,
                          float* out, float* part, int first, int n, int splits, const DevParams* p,
-                         const TreeRows* tree, QsaExactWindow ew, cudaStream_t st) {
+                         const TreeRows* tree, QsaExactWindow ew, cudaStream_t st, const Launch* L) {
   auto run = [&](auto hd_tag, auto np_tag) {
     constexpr int HD = decltype(hd_tag)::value, NP = decltype(np_tag)::value;
-    k_qsa_attend_decode_tc_cols<HD, FP8, NP><<<dim3(n, nkv, splits), HD / 2, 0, st>>>(
-        ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
+    if (L) {
+      launch_dependent(k_qsa_attend_decode_tc_cols<HD, FP8, NP>, dim3(n, nkv, splits), dim3(HD / 2), *L, ix, selected, q,
+                       kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
+    } else {
+      k_qsa_attend_decode_tc_cols<HD, FP8, NP><<<dim3(n, nkv, splits), HD / 2, 0, st>>>(
+          ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part, first, p, tree, ew);
+    }
   };
   using H128 = std::integral_constant<int, 128>;
   using H256 = std::integral_constant<int, 256>;
@@ -2658,10 +2766,10 @@ template <bool FP8>
 void launch_decode_gqa_hd(int hd, SparseIndex ix, const int* selected, const float* q, KvRef kv,
                           const int* group_to_slot, const KvRef& far, int nh, int nkv, const float* gate, int ld,
                           float* out, float* part, int first, int n, int splits, const DevParams* p,
-                          const TreeRows* tree, QsaExactWindow ew, bool round_fb, cudaStream_t st) {
+                          const TreeRows* tree, QsaExactWindow ew, bool round_fb, cudaStream_t st, const Launch* L) {
   auto run = [&](auto hd_tag) {
     launch_decode_gqa_gh<decltype(hd_tag)::value, FP8>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                                        part, first, n, splits, p, tree, ew, round_fb, st);
+                                                        part, first, n, splits, p, tree, ew, round_fb, st, L);
   };
   if (hd == 32) run(std::integral_constant<int, 32>{});
   else if (hd == 64) run(std::integral_constant<int, 64>{});
@@ -2764,6 +2872,12 @@ void qsa_score_and_select(SparseIndex ix, const float* proj, IndexCache cache, i
   qsa_select_groups(ix, scores, stride, selected, first, n, p, tree, st, select_scratch);
 }
 
+int qsa_decode_splits(int keep, int group, int max_splits) {
+  if (max_splits <= 1) return 1;
+  const int target = std::clamp((keep * group + 63) / 64, 1, kQsaDecodeSplits);
+  return std::min(target, max_splits);
+}
+
 int qsa_decode_tc_parts(int decode_tc_parts, int nh, int nkv, int hd) {
   if (decode_tc_parts == 0 || nkv <= 0 || nh % nkv != 0 || nh / nkv > 8 || (hd != 128 && hd != 256)) return 0;
   if (decode_tc_parts > 0) return std::min(decode_tc_parts, 3);
@@ -2775,12 +2889,14 @@ int qsa_decode_tc_parts(int decode_tc_parts, int nh, int nkv, int hd) {
 void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q, KvRef kv, int nh, int nkv, int hd,
                             const float* gate, int ld, float* out, int first, int n, const DevParams* p,
                             const TreeRows* tree, cudaStream_t st, float* part, int max_splits, bool prefill_tc,
-                            const int* group_to_slot, KvRef far, QsaExactWindow exact_win, int decode_tc_parts) {
+                            const int* group_to_slot, KvRef far, QsaExactWindow exact_win, int decode_tc_parts,
+                            const Launch* L, bool stage_q8) {
   if (n <= 0) return;
   const bool fp8 = kv.fp8();
   const bool use_tc = prefill_tc && tree == nullptr && !(exact_win.host_store && !group_to_slot) &&
                       (hd == 32 || hd == 64 || hd == 128 || hd == 256);
   if (use_tc) {
+    if (stage_q8) throw std::invalid_argument("qsa_selected_attention: Q8 staging is decode split-K only");
     if (fp8)
       launch_prefill_tc_hd<true>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n, p,
                                  exact_win, st);
@@ -2793,6 +2909,13 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
   // (what `part` holds: the rows' output does not depend on which launch takes them).
   const bool round_fb = exact_win.host_store && (!group_to_slot || exact_win.round_fallback);
   const int splits = (part != nullptr) ? qsa_decode_splits(ix.keep, ix.group, max_splits) : 1;
+  Out combine_out{out, nullptr, nullptr, nullptr};
+  if (stage_q8) {
+    if (!L || splits <= 1 || hd % 32 != 0 || hd > 256)
+      throw std::invalid_argument(
+          "qsa_selected_attention: Q8 staging requires Launch, splits > 1, hd % 32 == 0, and hd <= 256");
+    combine_out = split_out(*L, first + n, nh * hd, true);
+  }
   const int step = splits > 1 ? FLYX_MAX_ROWS : n;
   // The tensor cores where asked (rows_mma) and the kernel takes the shape, except over a rounded host store: the
   // on-the-fly store rounding of positions no slot holds is the float32 kernel's alone, and whether a call needs it
@@ -2805,19 +2928,25 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
     if (tc_parts) {
       if (fp8)
         launch_decode_tc_hd<true>(hd, tc_parts, ix, rows_selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                  part, first + at, m, splits, p, tree, exact_win, st);
+                                  part, first + at, m, splits, p, tree, exact_win, st, L);
       else
         launch_decode_tc_hd<false>(hd, tc_parts, ix, rows_selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                   part, first + at, m, splits, p, tree, exact_win, st);
+                                   part, first + at, m, splits, p, tree, exact_win, st, L);
     } else if (fp8)
       launch_decode_gqa_hd<true>(hd, ix, rows_selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part,
-                                 first + at, m, splits, p, tree, exact_win, round_fb, st);
+                                 first + at, m, splits, p, tree, exact_win, round_fb, st, L);
     else
       launch_decode_gqa_hd<false>(hd, ix, rows_selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, part,
-                                  first + at, m, splits, p, tree, exact_win, round_fb, st);
+                                  first + at, m, splits, p, tree, exact_win, round_fb, st, L);
     if (splits > 1) {
       const int combine_threads = std::min(256, std::max(32, hd));
-      k_qsa_attend_combine<<<dim3(nh, m), combine_threads, 0, st>>>(part, gate, ld, out, nh, hd, first + at, splits);
+      if (L) {
+        launch_dependent(k_qsa_attend_combine, dim3(nh, m), dim3(combine_threads), *L, part, gate, ld, combine_out, nh,
+                         hd, first + at, splits);
+      } else {
+        k_qsa_attend_combine<<<dim3(nh, m), combine_threads, 0, st>>>(part, gate, ld, combine_out, nh, hd, first + at,
+                                                                      splits);
+      }
     }
   }
 }
@@ -2826,7 +2955,7 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
                        const float* q, KvRef kv, int nh, int nkv, int hd, const float* gate, int ld, float* out,
                        int rows, const DevParams* p, const TreeRows* tree, cudaStream_t st, int tile, float* part,
                        int max_splits, bool prefill_tc, void* select_scratch, const QsaCache* qsa, int decode_tc_parts,
-                       int attend_tile) {
+                       int attend_tile, const Launch* L, bool stage_q8) {
   if (rows <= 0) return;
   qsa_write_index(ix, proj, cache, rows, p, tree, st);
   const int score_step = std::max(1, tile);
@@ -2840,7 +2969,7 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
     }
     if (!qsa) {
       qsa_selected_attention(ix, selected, q, kv, nh, nkv, hd, gate, ld, out, first, n, p, tree, st, part, max_splits,
-                             prefill_tc, nullptr, {}, {}, decode_tc_parts);
+                             prefill_tc, nullptr, {}, {}, decode_tc_parts, L, stage_q8);
       continue;
     }
     QsaExactWindow ew{};
@@ -2857,7 +2986,7 @@ void indexed_attention(SparseIndex ix, float* proj, IndexCache cache, float* sco
       const int* rows_selected = selected + size_t(at) * ix.keep;
       qsa_prepare(*qsa, rows_selected, first + at, m, rows, kv, p, tree, st);
       qsa_selected_attention(ix, rows_selected, q, kv, nh, nkv, hd, gate, ld, out, first + at, m, p, tree, st, part,
-                             max_splits, prefill_tc, qsa->map, qsa->spill, ew, decode_tc_parts);
+                             max_splits, prefill_tc, qsa->map, qsa->spill, ew, decode_tc_parts, L, stage_q8);
     }
   }
 }

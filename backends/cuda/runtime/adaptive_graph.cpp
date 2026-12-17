@@ -36,7 +36,7 @@ constexpr size_t kNoSplit = std::numeric_limits<size_t>::max();
 struct Graph {
   flyx_seq* s;
   cudaGraph_t root;
-  std::vector<GraphSize> bodies;
+  std::vector<cudaGraph_t> bodies;
 
   bool handle(cudaGraphConditionalHandle* h) {
     if (cudaGraphConditionalHandleCreate(h, root, 0, cudaGraphCondAssignDefault) == cudaSuccess) return true;
@@ -93,7 +93,7 @@ struct Graph {
     }
     cudaGraph_t body = np.conditional.phGraph_out[0];
     if (!capture_into(body, {}, fn, nullptr)) return false;
-    bodies.push_back(graph_size(body, s->m->graph_prices));
+    bodies.push_back(body);
     if (node) *node = added;
     return true;
   }
@@ -255,7 +255,8 @@ bool capture(flyx_plan* p, flyx_seq* s, const RoundPass& r, cudaGraph_t* out, Gr
   // (bodies_unknown) gets them priced as captured, so each body is counted once.
   GraphSize total = graph_size(g.root, s->m->graph_prices);
   if (total.bodies_unknown == g.bodies.size()) {
-    for (const GraphSize& b : g.bodies) {
+    for (cudaGraph_t body : g.bodies) {
+      const GraphSize b = graph_size(body, s->m->graph_prices);
       total.kernels += b.kernels;
       total.copies += b.copies;
       total.sets += b.sets;

@@ -466,6 +466,9 @@ chunk apart, 24.6 -> 30.6 tok/s on this GPU (the 27B's decode GEMMs 1.1-1.35 -> 
 
 ### Gemma 4's assistants: linears as stored or in NVFP4 (RTX PRO 6000, H100)
 
+Measured before the unified loader (#263): the assistant does not load on CUDA at present
+([models](models.md#gemma-4-on-cuda)), so these runs cannot be rerun there.
+
 Under `draft_weights=auto` the CUDA backend keeps the float linears of an MTP drafter on its target's K/V as stored
 where the drafter is 512 wide or narrower, and reads a wider one's in NVFP4, as MTP's (`loader/bind.cpp`,
 `resolve_draft_quant`). Gemma 4's E2B and E4B assistants are 256 wide, the 12B's and 31B's 1024; these runs decided
@@ -667,6 +670,10 @@ faster than SGLang; at 128K tokens each 19-27% faster.
 ---
 
 ## 5. Gemma 4 against llama.cpp, vLLM and SGLang (RTX PRO 6000)
+
+Measured before the unified loader (#263). On today's `main` the 12B, 31B and 26B-A4B rows load on CUDA through
+their ModelTree (not measured again since); the E2B and E4B rows and the rows with the assistant do not load on CUDA
+([models](models.md#gemma-4-on-cuda)), so they cannot be rerun there.
 
 An RTX PRO 6000 Blackwell Server Edition in the cloud for each run (96 GB, driver `620.70.06`); flyx built with
 `cmake --preset dev -DFLYX_CUDA_ARCHS=120-real -DFLYX_STATIC_RUNTIME=ON -DFLYX_CUDA_LINEINFO=OFF`, CUDA 13.4's
