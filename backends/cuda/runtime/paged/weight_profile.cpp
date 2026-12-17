@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <cstring>
@@ -52,7 +53,7 @@ bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<
     if (rec.pinned) (void)cudaFreeHost(rec.pinned);
     rec.pinned = nullptr;
     rec.pinned_cap = 0;
-    if (cudaMallocHost(&rec.pinned, total * sizeof(uint32_t)) != cudaSuccess) {
+    if (cuda_alloc_pinned(&rec.pinned, total * sizeof(uint32_t)) != cudaSuccess) {
       (void)cudaGetLastError();
       return false;
     }

@@ -51,10 +51,9 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   };
   const int n = __syncthreads_count(t < M && candidate(t));
   if (t == 0) {
-    // Host memory only where the table hands the CPU some: the online share (of 255, at most the table's take)
-    // cannot give it any elsewhere, so a visit the table keeps on the GPU crosses the link not at all.  The ticket
-    // and the share load together.
-    int take = hybrid_effective_take(n, a.take, uint8_t(a.share ? int(a.share[a.slot]) : 255));
+    // Host memory only where the table hands the CPU some, so a visit the table keeps on the GPU crosses the link
+    // not at all (the whole share, 255: the table's take, at most the candidates).
+    int take = hybrid_effective_take(n, a.take, 255);
     if (take > 0 && (a.box->ticket & ~kHybridRefused) != a.visit->gen) take = 0;
     s_take = take;
   }
@@ -191,7 +190,6 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     box->N = a.N;
     box->jobs = take;
     box->active_rows = a.rows;
-    box->slot = a.slot;
     box->work_kind = 0;
     box->down_dtype = a.down_dtype;
     box->down_N = a.down_N;

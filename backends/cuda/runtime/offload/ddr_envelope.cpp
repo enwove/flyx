@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "core/interfaces/atomic_file.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 namespace flyx::cuda {
 cudaError_t ddr_mapped_read(const void*, size_t, unsigned*, int, cudaStream_t);
@@ -46,10 +47,10 @@ struct GpuScan {
     CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     CK(cudaEventCreate(&begin));
     CK(cudaEventCreateWithFlags(&end, cudaEventBlockingSync));
-    CK(cudaHostAlloc(&host, kGpuBytes, cudaHostAllocMapped));
+    CK(cuda_alloc_pinned(&host, kGpuBytes, cudaHostAllocMapped));
     CK(cudaHostGetDevicePointer(&mapped, host, 0));
     std::fill_n(static_cast<unsigned*>(host), kGpuBytes / sizeof(unsigned), 1u);
-    CK(cudaMalloc(&check, sizeof(*check)));
+    CK(cuda_alloc_device(&check, sizeof(*check)));
   }
   double run(int passes) {
     CK(cudaMemsetAsync(check, 0, sizeof(*check), stream));

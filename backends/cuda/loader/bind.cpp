@@ -20,6 +20,7 @@
 #include "ops/dtype/ref.h"
 #include "ops/rope/ref.h"
 #include "ops/sampling/sampling.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <array>
@@ -3402,7 +3403,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         const uint64_t pinned_room = ple_pinned_room(query_pinned_budget(m->opt), 0, 0);
         if (t.nbytes <= pinned_room && ensure_commit_headroom(size_t(t.nbytes))) {
           void* host = nullptr;
-          if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
+          if (cuda_alloc_pinned(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
             m->host_allocs.push_back(host);
             void* mapped = nullptr;
             CK(cudaHostGetDevicePointer(&mapped, host, 0));
@@ -3763,12 +3764,12 @@ bool build_dv_tables_into(flyx_bmodel* m, int i, float* dst_ta, float* dst_tb, b
   const float* da = v.sel_a;
   const float* db = v.sel_b;
   if (!is_dev(da)) {
-    if (cudaMalloc(&a_g.p, ab_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (cuda_alloc_device(&a_g.p, ab_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
     CK(cudaMemcpy(a_g.p, da, ab_bytes, cudaMemcpyHostToDevice));
     da = static_cast<const float*>(a_g.p);
   }
   if (!is_dev(db)) {
-    if (cudaMalloc(&b_g.p, ab_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (cuda_alloc_device(&b_g.p, ab_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
     CK(cudaMemcpy(b_g.p, db, ab_bytes, cudaMemcpyHostToDevice));
     db = static_cast<const float*>(b_g.p);
   }
@@ -3781,14 +3782,14 @@ bool build_dv_tables_into(flyx_bmodel* m, int i, float* dst_ta, float* dst_tb, b
   constexpr int kRun = 4096;
   const int chunk = std::min(kRun, v.vocab);
   if (!e_on_dev) {
-    if (cudaMalloc(&e_g.p, size_t(chunk) * size_t(v.hidden) * sizeof(bf16)) != cudaSuccess) {
+    if (cuda_alloc_device(&e_g.p, size_t(chunk) * size_t(v.hidden) * sizeof(bf16)) != cudaSuccess) {
       cudaGetLastError();
       return false;
     }
   }
   if (!to_device) {
     const size_t out_bytes = size_t(chunk) * size_t(v.sel_rank) * sizeof(float);
-    if (cudaMalloc(&ta_g.p, out_bytes) != cudaSuccess || cudaMalloc(&tb_g.p, out_bytes) != cudaSuccess) {
+    if (cuda_alloc_device(&ta_g.p, out_bytes) != cudaSuccess || cuda_alloc_device(&tb_g.p, out_bytes) != cudaSuccess) {
       cudaGetLastError();
       return false;
     }

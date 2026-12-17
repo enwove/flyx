@@ -51,7 +51,6 @@ struct HybridMailbox {
   alignas(64) volatile uint32_t ticket;    // the CPU's: the generation it answered
   alignas(64) int32_t dtype, K, N, jobs, active_rows;  // the visit's block type, inputs, gate|up columns, jobs and active rows
   int32_t up_dtype;                        // 0: stacked gate|up; else separately stored up block type (N/2 rows each)
-  int32_t slot;                            // its layer's tuning slot (HybridPublish::slot)
   int32_t work_kind;                       // 0: cold_expert (CpuWorkKind); anything else is refused
   int32_t down_dtype, down_N, I;           // down_dtype == 0: gate|up only; else whole-expert -> down in `out`
   float situ_beta, situ_linear_beta;
@@ -73,9 +72,6 @@ struct HybridMailbox {
 // measured at load for the layer and the round's rows (the visit times with and without handing k of them over,
 // mapped_experts.cpp), or a share of them (option expert_hybrid_share).  At most kHybridMaxJobs.
 constexpr int kHybridTakeEntries = 129;
-// The online take's share for a layer and row class (HybridPublish::share): of 255, a visit's candidates the CPU takes
-// at most, within its table's take.
-constexpr int kHybridSlots = 256;
 constexpr int kHybridTakeWideRows = 4;  // rounds of this many rows or more: a layer's second table
 struct HybridTake {
   uint8_t k[kHybridTakeEntries] = {};

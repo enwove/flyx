@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <cstring>
@@ -214,8 +215,8 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     el.n_experts = total_e;
     el.group_experts = n_groups > 0 ? el.groups[0].count : 0;
 
-    CK(cudaMalloc(reinterpret_cast<void**>(&el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&el.host_bases_ring),
+    CK(cuda_alloc_device(reinterpret_cast<void**>(&el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
+    CK(cuda_alloc_pinned(reinterpret_cast<void**>(&el.host_bases_ring),
                      size_t(ExpertLayer::kDevBasesSlots) * size_t(n_groups) * sizeof(const uint8_t*),
                      cudaHostAllocDefault));
     for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {

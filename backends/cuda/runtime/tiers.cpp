@@ -28,58 +28,42 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <type_traits>
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
+#include "backends/cuda/runtime/paged/vmm.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 using namespace flyx::cuda;
 
 namespace {
 
+// The driver's VMM entry points (paged/vmm.h, the one set WeightPages and the paged executor use) and what this
+// device allows: `missing` says why not (api null where the driver lacks an entry point), else `gran` is the larger
+// of the device's and the host's granularity.
 struct Vmm {
-  decltype(&cuMemGetAllocationGranularity) granularity = nullptr;
-  decltype(&cuMemAddressReserve) reserve = nullptr;
-  decltype(&cuMemAddressFree) address_free = nullptr;
-  decltype(&cuMemCreate) create = nullptr;
-  decltype(&cuMemRelease) release = nullptr;
-  decltype(&cuMemMap) map = nullptr;
-  decltype(&cuMemUnmap) unmap = nullptr;
-  decltype(&cuMemSetAccess) set_access = nullptr;
-  decltype(&cuDeviceGetAttribute) attribute = nullptr;
-  size_t gran = 0;  // the larger of the device's and the host's granularity
+  const vmm::Driver* api = nullptr;
+  size_t gran = 0;
   int device = 0;
   std::string missing;
 };
 
-const Vmm& vmm() {
+const Vmm& kv_vmm() {
   static Vmm v;
   static std::once_flag once;
   std::call_once(once, [] {
-    auto get = [&](const char* name, auto* fn) {
-      void* p = nullptr;
-      cudaDriverEntryPointQueryResult q{};
-      if (cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q) != cudaSuccess ||
-          q != cudaDriverEntryPointSuccess || !p) {
-        if (v.missing.empty()) v.missing = std::string("the driver has no ") + name;
-        return;
-      }
-      *fn = reinterpret_cast<std::remove_pointer_t<decltype(fn)>>(p);
-    };
-    get("cuMemGetAllocationGranularity", &v.granularity);
-    get("cuMemAddressReserve", &v.reserve);
-    get("cuMemAddressFree", &v.address_free);
-    get("cuMemCreate", &v.create);
-    get("cuMemRelease", &v.release);
-    get("cuMemMap", &v.map);
-    get("cuMemUnmap", &v.unmap);
-    get("cuMemSetAccess", &v.set_access);
-    get("cuDeviceGetAttribute", &v.attribute);
-    if (!v.missing.empty()) return;
+    try {
+      v.api = &vmm::driver();
+    } catch (const std::exception& e) {
+      v.missing = std::string("the driver lacks an entry point (") + e.what() + ")";
+      (void)cudaGetLastError();
+      return;
+    }
+    const vmm::Driver& d = *v.api;
     cudaGetDevice(&v.device);
     int vmm_device = 0;
-    if (v.attribute(&vmm_device, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, CUdevice(v.device)) !=
+    if (d.attribute(&vmm_device, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, CUdevice(v.device)) !=
             CUDA_SUCCESS ||
         !vmm_device) {
       v.missing = "the device maps no memory (virtual memory management)";
@@ -90,8 +74,8 @@ const Vmm& vmm() {
     dev.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
     host.location = {CU_MEM_LOCATION_TYPE_HOST, 0};
     size_t gd = 0, gh = 0;
-    if (v.granularity(&gd, &dev, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
-        v.granularity(&gh, &host, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !gd || !gh) {
+    if (d.granularity(&gd, &dev, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS ||
+        d.granularity(&gh, &host, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || !gd || !gh) {
       v.missing = "the driver maps no host memory into a device's address range";
       return;
     }
@@ -102,21 +86,21 @@ const Vmm& vmm() {
     CUdeviceptr probe_va = 0;
     CUmemGenericAllocationHandle probe_h = 0;
     bool probe_mapped = false;
-    CUresult pr = v.reserve(&probe_va, v.gran, v.gran, 0, 0);
-    if (pr == CUDA_SUCCESS) pr = v.create(&probe_h, v.gran, &dev, 0);
+    CUresult pr = d.reserve(&probe_va, v.gran, v.gran, 0, 0);
+    if (pr == CUDA_SUCCESS) pr = d.create(&probe_h, v.gran, &dev, 0);
     if (pr == CUDA_SUCCESS) {
-      pr = v.map(probe_va, v.gran, 0, probe_h, 0);
+      pr = d.map(probe_va, v.gran, 0, probe_h, 0);
       probe_mapped = (pr == CUDA_SUCCESS);
     }
     if (pr == CUDA_SUCCESS) {
       CUmemAccessDesc access{};
       access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
       access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-      pr = v.set_access(probe_va, v.gran, &access, 1);
+      pr = d.access(probe_va, v.gran, &access, 1);
     }
-    if (probe_mapped) v.unmap(probe_va, v.gran);
-    if (probe_va) v.address_free(probe_va, v.gran);
-    if (probe_h) v.release(probe_h);
+    if (probe_mapped) d.unmap(probe_va, v.gran);
+    if (probe_va) d.free_va(probe_va, v.gran);
+    if (probe_h) d.release(probe_h);
     if (pr == CUDA_ERROR_NOT_SUPPORTED) {
       v.missing = "the driver does not support virtual memory management operations";
       return;
@@ -130,7 +114,7 @@ void check(CUresult r, const char* what) {
                                                   std::to_string(int(r)) + ")");
 }
 
-size_t round_up(size_t n, size_t g) { return (n + g - 1) / g * g; }
+using vmm::round_up;
 
 // The bytes of a piece (kPieceBytes, a multiple of the granularity) and the pieces of `bytes` (a multiple of the
 // granularity): what create_pieces makes and map_pieces / unmap_pieces walk, the last piece the rest.
@@ -167,7 +151,7 @@ void create_pieces(const Vmm& v, size_t bytes, std::vector<unsigned long long>* 
   handles->reserve(handles->size() + (bytes + piece - 1) / piece);
   for (size_t o = 0; o < bytes; o += piece) {
     CUmemGenericAllocationHandle h = 0;
-    piece_check(v.create(&h, std::min(piece, bytes - o), &dp, 0), what, bytes);
+    piece_check(v.api->create(&h, std::min(piece, bytes - o), &dp, 0), what, bytes);
     handles->push_back(h);
   }
 }
@@ -176,14 +160,14 @@ void map_pieces(const Vmm& v, CUdeviceptr at, size_t bytes, const std::vector<un
                 const char* what) {
   const size_t piece = piece_of(v);
   for (size_t i = 0, o = 0; o < bytes; ++i, o += piece)
-    piece_check(v.map(at + o, std::min(piece, bytes - o), 0, CUmemGenericAllocationHandle(handles[i]), 0), what,
+    piece_check(v.api->map(at + o, std::min(piece, bytes - o), 0, CUmemGenericAllocationHandle(handles[i]), 0), what,
                 bytes);
 }
 
 // A range's mappings of map_pieces, each as it was made (cuMemUnmap takes whole mappings); one not made is let go.
 void unmap_pieces(const Vmm& v, CUdeviceptr at, size_t bytes) {
   const size_t piece = piece_of(v);
-  for (size_t o = 0; o < bytes; o += piece) v.unmap(at + o, std::min(piece, bytes - o));
+  for (size_t o = 0; o < bytes; o += piece) v.api->unmap(at + o, std::min(piece, bytes - o));
 }
 
 }  // namespace
@@ -191,31 +175,31 @@ void unmap_pieces(const Vmm& v, CUdeviceptr at, size_t bytes) {
 namespace flyx::cuda {
 
 size_t vmm_granularity() {
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   return v.missing.empty() && v.gran > 0 ? v.gran : (2ull << 20);
 }
 
 size_t vmm_piece_bytes() {
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   return v.missing.empty() && v.gran > 0 ? piece_of(v) : kPieceBytes;
 }
 
 void DevicePieces::release() {
   if (!va && handles.empty()) return;
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   if (va) {
     audit::release(reinterpret_cast<void*>(va));
     // Unlike cudaFree, cuMemUnmap does not synchronize pending GPU transfers or kernels; drain before unmapping so
     // in-flight work (e.g. asynchronous H2D copies into a weight arena) cannot fault the CUDA context.
     if (mapped) (void)cudaDeviceSynchronize();
     if (granule_mappings) {
-      for (size_t o = 0; o < mapped; o += v.gran) v.unmap(CUdeviceptr(va) + o, v.gran);
+      for (size_t o = 0; o < mapped; o += v.gran) v.api->unmap(CUdeviceptr(va) + o, v.gran);
     } else {
       unmap_pieces(v, CUdeviceptr(va), mapped);
     }
-    v.address_free(CUdeviceptr(va), bytes);
+    v.api->free_va(CUdeviceptr(va), bytes);
   }
-  for (unsigned long long h : handles) v.release(CUmemGenericAllocationHandle(h));
+  for (unsigned long long h : handles) v.api->release(CUmemGenericAllocationHandle(h));
   handles.clear();
   va = 0;
   bytes = mapped = 0;
@@ -228,15 +212,15 @@ std::atomic<bool> g_vmm_fallback{false};
 
 }  // namespace
 
-bool vmm_supported() { return vmm().missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed); }
+bool vmm_supported() { return kv_vmm().missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed); }
 
 size_t weight_arena_piece() {
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   return v.missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed) ? piece_of(v) : 0;
 }
 
 size_t pieces_floor() {
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   return v.missing.empty() && !g_vmm_fallback.load(std::memory_order_relaxed) ? floor_of(v) : kPagedFloor;
 }
 
@@ -257,20 +241,20 @@ namespace {
 // with host pages (expert_pages) only loses its own use, and its experts run on the CPU instead.
 template <class Map>
 void* map_range(size_t bytes, DevicePieces* out, Map&& map, bool device_only = true) {
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   out->release();
   if (!v.missing.empty() || g_vmm_fallback.load(std::memory_order_relaxed) || bytes == 0) return nullptr;
   const size_t total = round_up(bytes, v.gran);
   try {
     CUdeviceptr va = 0;
-    piece_check(v.reserve(&va, total, v.gran, 0, 0), "reserving device addresses", total);
+    piece_check(v.api->reserve(&va, total, v.gran, 0, 0), "reserving device addresses", total);
     out->va = va;
     out->bytes = total;
     map(v, va, total);
     CUmemAccessDesc access{};
     access.location = {CU_MEM_LOCATION_TYPE_DEVICE, v.device};
     access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    piece_check(v.set_access(va, total, &access, 1), "granting the device access", total);
+    piece_check(v.api->access(va, total, &access, 1), "granting the device access", total);
   } catch (const VmmUnsupported&) {
     if (device_only) g_vmm_fallback.store(true, std::memory_order_relaxed);
     out->release();
@@ -286,7 +270,7 @@ void* map_range(size_t bytes, DevicePieces* out, Map&& map, bool device_only = t
 
 void* DeviceArena::carve(size_t bytes) {
   if (off || !bytes) return nullptr;
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   if (!vmm_supported()) {
     off = true;
     return nullptr;
@@ -297,7 +281,7 @@ void* DeviceArena::carve(size_t bytes) {
       CK(cudaMemGetInfo(&free, &total));
       const size_t range = round_up(total, v.gran);
       CUdeviceptr va = 0;
-      piece_check(v.reserve(&va, range, v.gran, 0, 0), "reserving the weights' device addresses", range);
+      piece_check(v.api->reserve(&va, range, v.gran, 0, 0), "reserving the weights' device addresses", range);
       pieces.va = va;
       pieces.bytes = range;
     }
@@ -315,12 +299,12 @@ void* DeviceArena::carve(size_t bytes) {
       const size_t n = std::min(piece, pieces.bytes - pieces.mapped);
       device_room(n, floor_of(v));
       CUmemGenericAllocationHandle h = 0;
-      piece_check(v.create(&h, n, &dp, 0), "allocating the weights' device memory", n);
+      piece_check(v.api->create(&h, n, &dp, 0), "allocating the weights' device memory", n);
       pieces.handles.push_back(h);
       const CUdeviceptr to = CUdeviceptr(pieces.va) + pieces.mapped;
-      piece_check(v.map(to, n, 0, h, 0), "mapping the weights' device memory", n);
+      piece_check(v.api->map(to, n, 0, h, 0), "mapping the weights' device memory", n);
       pieces.mapped += n;
-      piece_check(v.set_access(to, n, &access, 1), "granting the device access to the weights", n);
+      piece_check(v.api->access(to, n, &access, 1), "granting the device access to the weights", n);
     }
     used = at + bytes;
     return reinterpret_cast<void*>(pieces.va + at);
@@ -339,7 +323,7 @@ void* audited(void* p, size_t bytes, const char* api, const std::source_location
 }  // namespace
 
 void* device_pieces(size_t bytes, DevicePieces* out, const std::source_location& where) {
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   if (!vmm_supported() || bytes == 0) return nullptr;
   device_room(round_up(bytes, v.gran), floor_of(v));
   return audited(map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
@@ -347,7 +331,7 @@ void* device_pieces(size_t bytes, DevicePieces* out, const std::source_location&
     const size_t piece = piece_of(v);
     for (size_t i = 0; out->mapped < total; ++i) {
       const size_t n = std::min(piece, total - out->mapped);
-      piece_check(v.map(va + out->mapped, n, 0, CUmemGenericAllocationHandle(out->handles[i]), 0),
+      piece_check(v.api->map(va + out->mapped, n, 0, CUmemGenericAllocationHandle(out->handles[i]), 0),
                   "mapping device memory in pieces", total);
       out->mapped += n;
     }
@@ -411,10 +395,10 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out, std::span<c
       CUmemGenericAllocationHandle handle{};
       // A host page refused is the machine's memory short (the open fails saying so); a device page, the GPU's.
       CUresult made = host ? injected() : CUDA_SUCCESS;  // vmm_fault_for_test: a host page refused too
-      if (made == CUDA_SUCCESS) made = v.create(&handle, v.gran, &prop, 0);
+      if (made == CUDA_SUCCESS) made = v.api->create(&handle, v.gran, &prop, 0);
       expert_page_check(made, host, host ? total - resident : v.gran, "allocating expert page");
       out->handles.push_back(handle);
-      piece_check(v.map(va + offset, v.gran, 0, handle, 0), "mapping expert page", v.gran);
+      piece_check(v.api->map(va + offset, v.gran, 0, handle, 0), "mapping expert page", v.gran);
       out->mapped += v.gran;
     }
   }, /*device_only=*/false), on_device, "expert_pages", where);
@@ -473,7 +457,7 @@ std::string expert_pages_refusal() {
     if (g_probe < 0 && g_probe_short) return g_expert_pages_refusal;
   }
   if (expert_pages_supported()) return {};
-  if (const Vmm& v = vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
+  if (const Vmm& v = kv_vmm(); !v.missing.empty()) return v.missing + " (no virtual memory management)";
   if (g_vmm_fallback.load(std::memory_order_relaxed))
     return "the driver refused device memory in pieces earlier in this process, so virtual memory management is off";
   std::lock_guard<std::mutex> lock(g_probe_mu);
@@ -481,14 +465,14 @@ std::string expert_pages_refusal() {
 }
 
 void* device_alias(size_t bytes, DevicePieces* out, const std::source_location& where) {
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   if (!vmm_supported() || bytes == 0) return nullptr;
   device_room(v.gran, floor_of(v));
   return audited(map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
     out->granule_mappings = true;
     create_pieces(v, v.gran, &out->handles, "allocating device memory to alias");
     for (; out->mapped < total; out->mapped += v.gran)
-      piece_check(v.map(va + out->mapped, v.gran, 0, CUmemGenericAllocationHandle(out->handles[0]), 0),
+      piece_check(v.api->map(va + out->mapped, v.gran, 0, CUmemGenericAllocationHandle(out->handles[0]), 0),
                   "mapping aliased device memory", total);
   }), bytes, "device_alias", where);
 }
@@ -646,7 +630,7 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
     t.device_rows = int(std::min<size_t>(positions, INT32_MAX));
     return t;
   }
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   if (!v.missing.empty()) throw std::runtime_error("K/V in host memory: " + v.missing);
   const size_t total = round_up(want, v.gran);
   // The device part rounds down to the granularity: the rows past it go to the host with the rest.
@@ -715,7 +699,7 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
     m.stage = stage;
     m.slot = slot;
     CUdeviceptr vw = 0;
-    check(v.reserve(&vw, total, v.gran, 0, 0), "reserving addresses for a view");
+    check(v.api->reserve(&vw, total, v.gran, 0, 0), "reserving addresses for a view");
     m.view = vw;
     if (dev == 0) {
       m.va = 0;
@@ -725,7 +709,7 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
       const size_t ring_vmm = round_up(ring_vmm_bytes, v.gran);
       const size_t va_sz = dev + ring_vmm;
       CUdeviceptr va = 0;
-      check(v.reserve(&va, va_sz, v.gran, 0, 0), "reserving addresses for a pageable ring");
+      check(v.api->reserve(&va, va_sz, v.gran, 0, 0), "reserving addresses for a pageable ring");
       m.va = va;
       m.va_bytes = va_sz;
       device_room(dev + ring_vmm, floor_of(v));
@@ -734,7 +718,7 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
       map_pieces(v, vw, dev, m.dev_handles, "mapping a view's device memory");
       create_pieces(v, ring_vmm, &m.ring_handles, "allocating device tail ring");
       map_pieces(v, va + dev, ring_vmm, m.ring_handles, "mapping device tail ring");
-      check(v.set_access(va, va_sz, &access, 1), "granting the device access");
+      check(v.api->access(va, va_sz, &access, 1), "granting the device access");
       CK(cudaMemsetAsync(reinterpret_cast<void*>(va), 0, dev + ring_vmm_bytes, st));
       t.at = reinterpret_cast<void*>(va);
     }
@@ -765,9 +749,9 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
   m.stage = stage;
   m.slot = slot;
   CUdeviceptr va = 0, vw = 0;
-  check(v.reserve(&va, total, v.gran, 0, 0), "reserving addresses");
+  check(v.api->reserve(&va, total, v.gran, 0, 0), "reserving addresses");
   m.va = va;
-  check(v.reserve(&vw, total, v.gran, 0, 0), "reserving addresses for a view");
+  check(v.api->reserve(&vw, total, v.gran, 0, 0), "reserving addresses for a view");
   m.view = vw;
   CUmemGenericAllocationHandle hh = 0;
   if (dev) {
@@ -776,10 +760,10 @@ flyx_seq::Tiered flyx_seq::tiered_alloc(size_t positions, size_t row, int role, 
     map_pieces(v, va, dev, m.dev_handles, "mapping device memory");
     map_pieces(v, vw, dev, m.dev_handles, "mapping a view's device memory");
   }
-  check(v.create(&hh, host, &hp, 0), "allocating host memory");
+  check(v.api->create(&hh, host, &hp, 0), "allocating host memory");
   m.rest = hh;
-  check(v.map(va + dev, host, 0, hh, 0), "mapping host memory");
-  check(v.set_access(va, total, &access, 1), "granting the device access");
+  check(v.api->map(va + dev, host, 0, hh, 0), "mapping host memory");
+  check(v.api->access(va, total, &access, 1), "granting the device access");
   // the view's staging, and its access, once the pool is there (pool_finish)
   CK(cudaMemsetAsync(reinterpret_cast<void*>(va), 0, want, st));  // as alloc's
   t.at = reinterpret_cast<void*>(va);
@@ -816,7 +800,7 @@ double lane_rate_probe(const void* host, void* dev, size_t bytes, cudaStream_t s
 void flyx_seq::pool_finish() {
   // build_seq holds prefill_mu through sizing, holding and mapping the shared slab.
   if (staging.empty()) return;  // no cache in tiers: the copy, if any, has only its device home
-  const Vmm& v = vmm();
+  const Vmm& v = kv_vmm();
   if (!v.missing.empty()) throw std::runtime_error("K/V in host memory: " + v.missing);
   // The copies in host memory read through stagings after the copies on the device: K/V stagings share the tail of the
   // pool. During prefill, K/V stagings occupy [owned_pool_bytes - staging_bytes, owned_pool_bytes); during strata-only
@@ -894,24 +878,24 @@ void flyx_seq::pool_finish() {
   const size_t owned_pieces = owned_pool_bytes / v.gran;
   pool_pieces.reserve(owned_pieces);
   CUdeviceptr va = 0;
-  check(v.reserve(&va, pool_bytes, v.gran, 0, 0), "reserving the stagings' addresses");
+  check(v.api->reserve(&va, pool_bytes, v.gran, 0, 0), "reserving the stagings' addresses");
   pool_va = va;
   for (size_t i = 0; i < owned_pieces; ++i) {
     CUmemGenericAllocationHandle h = 0;
-    check(v.create(&h, v.gran, &dp, 0), "allocating the stagings");
+    check(v.api->create(&h, v.gran, &dp, 0), "allocating the stagings");
     pool_pieces.push_back(h);
-    check(v.map(va + i * v.gran, v.gran, 0, h, 0), "mapping the stagings");
+    check(v.api->map(va + i * v.gran, v.gran, 0, h, 0), "mapping the stagings");
   }
-  check(v.set_access(va, pool_bytes, &access, 1), "granting the device access to the stagings");
+  check(v.api->access(va, pool_bytes, &access, 1), "granting the device access to the stagings");
   for (Staging& x : staging) x.offset += owned_pool_bytes - staging_bytes;  // stagings at the end of owned_pool_bytes
   for (const Mapped& m : mapped) {
     if (!m.view) continue;
     const size_t first = staging[size_t(m.slot)].offset / v.gran;
     for (size_t i = 0; i < m.stage / v.gran; ++i)
-      check(v.map(CUdeviceptr(m.view) + m.dev + i * v.gran, v.gran, 0,
+      check(v.api->map(CUdeviceptr(m.view) + m.dev + i * v.gran, v.gran, 0,
                   CUmemGenericAllocationHandle(pool_pieces[first + i]), 0),
             "mapping a view's staging");
-    check(v.set_access(CUdeviceptr(m.view), m.dev + m.stage, &access, 1), "granting the device access to a view");
+    check(v.api->access(CUdeviceptr(m.view), m.dev + m.stage, &access, 1), "granting the device access to a view");
   }
   // The stagings of each parity a prefill's windows of a cache's keys take: its role's and size's.
   for (flyx::cuda::KvBuf& b : kv) {
@@ -1415,8 +1399,8 @@ CopyRingTiming measure_copy_graphs(int chunks) {
   cudaStream_t stream = nullptr;
   cudaEvent_t begin = nullptr, end = nullptr;
   CopyRingTiming out;
-  if (cudaHostAlloc(&host, bytes, cudaHostAllocDefault) == cudaSuccess &&
-      cudaMalloc(&device, 2 * bytes) == cudaSuccess &&
+  if (cuda_alloc_pinned(&host, bytes, cudaHostAllocDefault) == cudaSuccess &&
+      cuda_alloc_device(&device, 2 * bytes) == cudaSuccess &&
       cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
       cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess) {
     std::memset(host, 0, bytes);
@@ -1544,7 +1528,7 @@ void flyx::cuda::copy_ring_geometry(const flyx_bmodel* m, flyx_seq* s) {
       chunk_span = std::max(chunk_span, copy_chunk_span(b, s->copy_chunk_positions));
     }
   const int whole_ring = m->opt.kernels.stage_ahead ? std::max(1, std::min(slots, hosted)) : 1;
-  const size_t gran = vmm().gran;
+  const size_t gran = kv_vmm().gran;
   auto owned = [&](int buffers, size_t span) {
     return pool_owned(s->copy_bytes + size_t(buffers) * span, s->staging_bytes, gran);
   };
@@ -1984,11 +1968,11 @@ void flyx_seq::qsa_collect() {
     // put its address; the runtime keeps it until someone clears it.  Any other error as given.
     if (fault == int(cudaErrorMemoryAllocation)) {
       void* past = nullptr;
-      const cudaError_t refused = cudaMalloc(&past, std::numeric_limits<size_t>::max() / 2);
+      const cudaError_t refused = cuda_alloc_device(&past, std::numeric_limits<size_t>::max() / 2);
       if (refused == cudaSuccess) cudaFree(past);
       CK(refused == cudaSuccess ? cudaErrorMemoryAllocation : refused);
     }
-    if (fault == int(cudaErrorInvalidValue)) CK(cudaMalloc(nullptr, 1));
+    if (fault == int(cudaErrorInvalidValue)) CK(cuda_alloc_device(nullptr, 1));
     CK(cudaError_t(fault));
   }
   flyx_bmodel::QsaReuse add, prompt;
@@ -2020,30 +2004,30 @@ void flyx_seq::qsa_settle(int pos) {
 void flyx_seq::release_mapped() {
   if (st) cudaStreamSynchronize(st);
   if (!mapped.empty() || !staging.empty()) {
-    const Vmm& v = vmm();
+    const Vmm& v = kv_vmm();
     for (const Mapped& m : mapped) {
       if (m.va) {
         if (m.dev) unmap_pieces(v, CUdeviceptr(m.va), m.dev);
         if (!m.ring_handles.empty()) unmap_pieces(v, CUdeviceptr(m.va) + m.dev, m.va_bytes - m.dev);
-        else if (m.va_bytes > m.dev) v.unmap(CUdeviceptr(m.va) + m.dev, m.va_bytes - m.dev);
-        v.address_free(CUdeviceptr(m.va), m.va_bytes);
+        else if (m.va_bytes > m.dev) v.api->unmap(CUdeviceptr(m.va) + m.dev, m.va_bytes - m.dev);
+        v.api->free_va(CUdeviceptr(m.va), m.va_bytes);
       }
       if (m.view) {
         if (m.dev) unmap_pieces(v, CUdeviceptr(m.view), m.dev);
-        for (size_t o = m.dev; o < m.dev + m.stage; o += v.gran) v.unmap(CUdeviceptr(m.view) + o, v.gran);
-        v.address_free(CUdeviceptr(m.view), m.bytes);
+        for (size_t o = m.dev; o < m.dev + m.stage; o += v.gran) v.api->unmap(CUdeviceptr(m.view) + o, v.gran);
+        v.api->free_va(CUdeviceptr(m.view), m.bytes);
       }
     }
     for (const Mapped& m : mapped) {
-      for (auto h : m.dev_handles) v.release(CUmemGenericAllocationHandle(h));
-      for (auto h : m.ring_handles) v.release(CUmemGenericAllocationHandle(h));
-      if (m.rest) v.release(CUmemGenericAllocationHandle(m.rest));
+      for (auto h : m.dev_handles) v.api->release(CUmemGenericAllocationHandle(h));
+      for (auto h : m.ring_handles) v.api->release(CUmemGenericAllocationHandle(h));
+      if (m.rest) v.api->release(CUmemGenericAllocationHandle(m.rest));
     }
     if (pool_va) {
-      for (size_t o = 0; o < pool_bytes; o += v.gran) v.unmap(CUdeviceptr(pool_va) + o, v.gran);
-      v.address_free(CUdeviceptr(pool_va), pool_bytes);
+      for (size_t o = 0; o < pool_bytes; o += v.gran) v.api->unmap(CUdeviceptr(pool_va) + o, v.gran);
+      v.api->free_va(CUdeviceptr(pool_va), pool_bytes);
     }
-    for (unsigned long long h : pool_pieces) v.release(CUmemGenericAllocationHandle(h));
+    for (unsigned long long h : pool_pieces) v.api->release(CUmemGenericAllocationHandle(h));
     pool_pieces.clear();
     pool_va = 0;
     mapped.clear();

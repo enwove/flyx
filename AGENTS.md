@@ -48,6 +48,7 @@ python tools/check_layering.py
 python tools/check_numerics.py
 python tools/check_docs.py
 python tools/check_abi.py
+python tools/check_allocs.py
 ```
 
 For kernel or model-path changes, also run the real-model and HTTP checks (`tools/quickstart.sh` steps `check` and `serve`).

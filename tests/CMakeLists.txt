@@ -783,6 +783,8 @@ flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMA
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 # Every backend ABI callback has a caller in core/ or apps/, and nothing compares abi_version but for equality.
 flyx_add_py_test(abi ${CMAKE_SOURCE_DIR}/tools/check_abi.py ARGS ${CMAKE_SOURCE_DIR})
+# No source under backends/cuda/ names a CUDA allocator but runtime/cuda_alloc.h and the pools (tools/check_allocs.py).
+flyx_add_py_test(allocs ${CMAKE_SOURCE_DIR}/tools/check_allocs.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.

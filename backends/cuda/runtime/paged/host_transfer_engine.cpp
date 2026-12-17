@@ -83,11 +83,11 @@ uint8_t* HostTransferEngine::alloc_pinned(size_t bytes, bool write_combined, Pin
   }
   uint8_t* ptr = nullptr;
   const unsigned int flags = write_combined ? wc_alloc_flags() : cudaHostAllocDefault;
-  cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, flags);
+  cudaError_t err = cuda_alloc_pinned(&ptr, bytes, flags);
   if (err == cudaErrorMemoryAllocation && flags != cudaHostAllocDefault) {
     (void)cudaGetLastError();
     ptr = nullptr;
-    err = cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, cudaHostAllocDefault);
+    err = cuda_alloc_pinned(&ptr, bytes, cudaHostAllocDefault);
   }
   if (err != cudaSuccess) {
     (void)cudaGetLastError();

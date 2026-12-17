@@ -8,6 +8,7 @@
 #include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/paged/deferred_expert_pack.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <chrono>
@@ -696,12 +697,12 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       CK(cudaMemsetAsync(shared_hist, 0, 2 * size_t(pe.el.n_experts) * sizeof(uint32_t), st.copy_stream));
     }
     pe.el.route_histogram = shared_hist;
-    CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
-    CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_hosts), size_t(n_groups) * sizeof(const uint8_t*)));
-    CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_resident), size_t(pe.el.n_experts) * sizeof(uint8_t)));
-    CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_cpu_ok), size_t(pe.el.n_experts) * sizeof(uint8_t)));
+    CK(cuda_alloc_device(reinterpret_cast<void**>(&pe.el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
+    CK(cuda_alloc_device(reinterpret_cast<void**>(&pe.el.dev_hosts), size_t(n_groups) * sizeof(const uint8_t*)));
+    CK(cuda_alloc_device(reinterpret_cast<void**>(&pe.el.dev_resident), size_t(pe.el.n_experts) * sizeof(uint8_t)));
+    CK(cuda_alloc_device(reinterpret_cast<void**>(&pe.el.dev_cpu_ok), size_t(pe.el.n_experts) * sizeof(uint8_t)));
     CK(cudaMemsetAsync(pe.el.dev_cpu_ok, 0, size_t(pe.el.n_experts) * sizeof(uint8_t), st.copy_stream));
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&pe.el.host_bases_ring),
+    CK(cuda_alloc_pinned(reinterpret_cast<void**>(&pe.el.host_bases_ring),
                      size_t(ExpertLayer::kDevBasesSlots) * size_t(n_groups) * sizeof(const uint8_t*),
                      cudaHostAllocDefault));
     for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {

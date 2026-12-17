@@ -592,8 +592,6 @@ struct MoeBlock {
   flyx_cold_split paged_split{};
   HybridTake paged_hybrid_take[2]{};               // [0] narrow (< kHybridTakeWideRows), [1] wide
   const std::atomic<bool>* paged_hybrid_pays = nullptr;
-  const volatile uint8_t* paged_hybrid_share = nullptr;
-  int paged_hybrid_index = 0;
   bool paged_hybrid_down = false;
   bool paged_hybrid_ready = false;
   bool paged_any_cpu_compute = false;     // true iff >= 1 off-GPU expert_group declares FLYX_RES_COMPUTE_CPU

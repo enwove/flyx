@@ -2111,16 +2111,10 @@ int main() {
                         est_1024 == expect_1024,
                     "hybrid_whole_scratch_bytes matches both Visit slots' scratch buffers");
       }
-      // End-to-end ColdWorkExecutor -> HybridPool per-layer cpu_share_of_255 wiring.
+      // ColdWorkExecutor's per-layer cpu_share_of_255 in its plans.
       {
-        cuda::HybridPool shared_pool(1, CpuIsa::scalar);
         cuda::ColdWorkExecutor exec;
-        exec.bind_hybrid_pool(&shared_pool);
         int l0 = 0, l1 = 1, l2 = 2, l3 = 3;
-        exec.bind_layer_hybrid_index(&l0, 0);
-        exec.bind_layer_hybrid_index(&l1, 1);
-        exec.bind_layer_hybrid_index(&l2, 2);
-        exec.bind_layer_hybrid_index(&l3, 3);
         exec.set_layer_policy(&l0, {cuda::ColdExpertPath::gpu_reads_ram, 0});
         exec.set_layer_policy(&l1, {cuda::ColdExpertPath::cpu, 255});
         exec.set_layer_policy(&l2, {cuda::ColdExpertPath::gpu_and_cpu, 200});
@@ -2130,22 +2124,12 @@ int main() {
         const auto p2 = exec.plan_work({cuda::CpuWorkKind::cold_expert, &l2, 1});
         const auto p3 = exec.plan_work({cuda::CpuWorkKind::cold_expert, &l3, 4});
         const auto pa = exec.plan_work({cuda::CpuWorkKind::attention, &l2, 1});
-        const cuda::HybridTake full_take = cuda::hybrid_share_take(1000);
-        auto both = [&](int layer, int share) {
-          return shared_pool.layer_share(layer, 1) == share &&
-                 shared_pool.layer_share(layer, cuda::kHybridTakeWideRows) == share;
-        };
-        test::check(both(0, 0) && both(1, 0) && both(2, 200) && both(3, 32) && shared_pool.layer_share(4, 1) == 255 &&
-                        p0.read_mapped_pages && !p0.run_cpu_path && !p0.hand_to_hybrid && p0.cpu_share_of_255 == 0 &&
+        test::check(p0.read_mapped_pages && !p0.run_cpu_path && !p0.hand_to_hybrid && p0.cpu_share_of_255 == 0 &&
                         !p1.read_mapped_pages && p1.run_cpu_path && !p1.hand_to_hybrid && p1.cpu_share_of_255 == 0 &&
                         p2.read_mapped_pages && !p2.run_cpu_path && p2.hand_to_hybrid && p2.cpu_share_of_255 == 200 &&
                         p3.read_mapped_pages && !p3.run_cpu_path && p3.hand_to_hybrid && p3.cpu_share_of_255 == 32 &&
-                        !pa.read_mapped_pages && !pa.run_cpu_path && !pa.hand_to_hybrid && pa.cpu_share_of_255 == 0 &&
-                        cuda::hybrid_effective_take(16, full_take, uint8_t(shared_pool.layer_share(0, 1))) == 0 &&
-                        cuda::hybrid_effective_take(16, full_take, uint8_t(shared_pool.layer_share(2, 1))) >
-                            cuda::hybrid_effective_take(16, full_take, uint8_t(shared_pool.layer_share(3, 1))) &&
-                        cuda::hybrid_effective_take(16, full_take, uint8_t(shared_pool.layer_share(3, 1))) == 2,
-                    "ColdWorkExecutor wires per-layer cpu_share_of_255 end-to-end into HybridPool");
+                        !pa.read_mapped_pages && !pa.run_cpu_path && !pa.hand_to_hybrid && pa.cpu_share_of_255 == 0,
+                    "ColdWorkExecutor plans each layer's cpu_share_of_255");
       }
       {
         // Unreserved pool: simulated std::bad_alloc during start() refuses the visit cleanly (no std::terminate).
@@ -2283,32 +2267,6 @@ int main() {
         pool.remove(b);
         test::check(match, "HybridPool executes dtype-aligned K=" + std::to_string(k_w) + " (dtype " +
                                std::to_string(dt) + ")");
-      }
-
-      // Blocking #2: static graph eligibility decoupled from live share; an initial policy publishes no share.
-      {
-        cuda::HybridPool p2(1, CpuIsa::scalar);
-        cuda::ColdWorkExecutor ex;
-        ex.bind_hybrid_pool(&p2);
-        int layer = 0;
-        ex.bind_layer_hybrid_index(&layer, 0);
-        ex.init_layer_policy(&layer, {cuda::ColdExpertPath::gpu_and_cpu, 255});
-        const bool unset_255 = p2.layer_share(0, 1) == 255 && p2.layer_share(0, cuda::kHybridTakeWideRows) == 255;
-
-        // Live share 0 keeps plan_work hand_to_hybrid == true (static policy), so 0->positive works without recapture.
-        p2.set_layer_share(0, 0);
-        const auto static_zero = ex.plan_work({cuda::CpuWorkKind::cold_expert, &layer, 1});
-        const bool zero_decoupled =
-            p2.layer_share(0, 1) == 0 && static_zero.hand_to_hybrid && static_zero.cpu_share_of_255 == 255;
-
-        // A new policy publishes its share, lowered and raised again.
-        ex.set_layer_policy(&layer, {cuda::ColdExpertPath::gpu_and_cpu, 128});
-        const bool set_128 = p2.layer_share(0, 1) == 128 && p2.layer_share(0, cuda::kHybridTakeWideRows) == 128;
-        ex.set_layer_policy(&layer, {cuda::ColdExpertPath::gpu_and_cpu, 255});
-        const bool lifted_255 = p2.layer_share(0, 1) == 255 && p2.layer_share(0, cuda::kHybridTakeWideRows) == 255;
-        test::check(unset_255 && zero_decoupled && set_128 && lifted_255,
-                    "ColdWorkExecutor: an initial policy publishes nothing, plan_work is decoupled from live share 0, "
-                    "and set policies publish 128 then 255");
       }
 
       // Blocking #3: active_rows prepares only 1 row, rejects stale x_rows >= active_rows, and pre-sizes input + worker scratch.

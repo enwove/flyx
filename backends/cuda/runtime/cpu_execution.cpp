@@ -14,11 +14,9 @@ void CpuExecution::attach(std::unique_ptr<HybridPool> ready, bool down, int k, i
   down_ = down;
   k_ = k;
   n_ = n;
-  dispatch.bind_hybrid_pool(pool_.get());
 }
 
 void CpuExecution::stop() {
-  dispatch.bind_hybrid_pool(nullptr);
   pool_.reset();
   down_ = false;
   k_ = n_ = 0;

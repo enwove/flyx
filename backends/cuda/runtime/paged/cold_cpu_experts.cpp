@@ -121,8 +121,8 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
     fit.why = "no CPU dispatcher";
     return fit;
   }
-  if (li >= st.expert_layers.size() || int(li) >= kHybridSlots / 2) {
-    fit.why = "past the CPU workers' layer slots";
+  if (li >= st.expert_layers.size()) {
+    fit.why = "past the model's expert layers";
     return fit;
   }
   const auto& el = st.expert_layers[li];
@@ -208,8 +208,6 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
       moe.paged_hybrid_take[0] = full_take;
       moe.paged_hybrid_take[1] = full_take;
       moe.paged_hybrid_pays = nullptr;
-      moe.paged_hybrid_share = nullptr;
-      moe.paged_hybrid_index = int(li);
     }
   }
   if (m->verbose) {

@@ -12,6 +12,7 @@
 #include "backends/cuda/runtime/paged/host_tier_spill.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
 #include "backends/cuda/runtime/working_set.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <chrono>
@@ -566,9 +567,6 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         mech.has_mapped_pages = true;
         mech.has_hybrid_pool = moe.paged_hybrid_ready && m->cpu_workers() != nullptr;
         cexec.bind_layer_mechanics(&moe, mech);
-        if (moe.paged_hybrid_ready && moe.paged_hybrid_index >= 0) {
-          cexec.bind_layer_hybrid_index(&moe, moe.paged_hybrid_index);
-        }
         const ColdLayerSplit want_policy =
             effective_cpu ? ColdLayerSplit{ColdExpertPath::gpu_and_cpu, uint8_t(255)}
                           : ColdLayerSplit{ColdExpertPath::gpu_reads_ram, uint8_t(0)};
@@ -956,7 +954,7 @@ int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* 
         st.host_hist_pinned = nullptr;
         st.host_hist_cap = 0;
       }
-      if (cudaMallocHost(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) != cudaSuccess) {
+      if (cuda_alloc_pinned(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) != cudaSuccess) {
         (void)cudaGetLastError();
         return -1;
       }

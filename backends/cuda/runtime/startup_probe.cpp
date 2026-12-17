@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "flyx/gemm_tables.inc"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 namespace flyx::cuda {
 
@@ -26,7 +27,7 @@ struct GateHandle {
   volatile int* host = nullptr;
   const int* dev = nullptr;
   void alloc() {
-    CK(cudaHostAlloc(&raw, 256, cudaHostAllocMapped));
+    CK(cuda_alloc_pinned(&raw, 256, cudaHostAllocMapped));
     void* d = nullptr;
     CK(cudaHostGetDevicePointer(&d, raw, 0));
     host = static_cast<volatile int*>(raw);
@@ -261,7 +262,7 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
       gate = std::make_unique<GateHandle>();
       gate->alloc();
     } else if (pinned) {
-      CK(cudaHostAlloc(&pin_host, size_t(bytes), cudaHostAllocDefault));
+      CK(cuda_alloc_pinned(&pin_host, size_t(bytes), cudaHostAllocDefault));
       std::memset(pin_host, 0x5a, size_t(bytes));
       host_ptr = pin_host;
       gate = std::make_unique<GateHandle>();

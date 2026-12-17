@@ -45,6 +45,7 @@
 #include "backends/cuda/runtime/draft_ring.h"
 #include "backends/cuda/runtime/bus_bill.h"
 #include "backends/cuda/runtime/alloc_audit.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/cpu_execution.h"
@@ -1191,7 +1192,7 @@ struct flyx_bmodel : ModelAllocations {
     const size_t total = flyx::cuda::size_add(host_bytes, amount);
     host_allocs.reserve(host_allocs.size() + 1);
     void* p = nullptr;
-    CK(cudaHostAlloc(&p, amount, cudaHostAllocMapped));
+    CK(flyx::cuda::cuda_alloc_pinned(&p, amount, cudaHostAllocMapped));
     host_allocs.push_back(p);
     host_bytes = total;
     pinned_bytes += amount;
@@ -1208,7 +1209,7 @@ struct flyx_bmodel : ModelAllocations {
     const size_t total = flyx::cuda::size_add(host_bytes, amount);
     host_allocs.reserve(host_allocs.size() + 1);
     void* p = nullptr;
-    CK(cudaHostAlloc(&p, amount, device_alias ? cudaHostAllocMapped : cudaHostAllocDefault));
+    CK(flyx::cuda::cuda_alloc_pinned(&p, amount, device_alias ? cudaHostAllocMapped : cudaHostAllocDefault));
     host_allocs.push_back(p);
     host_bytes = total;
     pinned_bytes += amount;
@@ -1991,7 +1992,7 @@ struct flyx_seq {
     }
     void* p = nullptr;
     host_allocs.reserve(host_allocs.size() + 1);
-    CK(cudaHostAlloc(&p, bytes, cudaHostAllocMapped));
+    CK(flyx::cuda::cuda_alloc_pinned(&p, bytes, cudaHostAllocMapped));
     host_allocs.push_back(p);
     return static_cast<T*>(p);
   }
@@ -2014,7 +2015,7 @@ struct flyx_seq {
     }
     void* p = nullptr;
     host_allocs.reserve(host_allocs.size() + 1);
-    CK(cudaHostAlloc(&p, bytes, cudaHostAllocDefault));
+    CK(flyx::cuda::cuda_alloc_pinned(&p, bytes, cudaHostAllocDefault));
     std::memset(p, 0, bytes);
     host_allocs.push_back(p);
     return static_cast<T*>(p);

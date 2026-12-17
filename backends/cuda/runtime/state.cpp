@@ -24,6 +24,7 @@
 #include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"
 #include "ops/sampling/sampling.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <cmath>
@@ -2777,7 +2778,7 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
     s->paged_strata_buf = s->paged_strata_vmm->bytes_ptr();
     s->paged_strata_buf_bytes = total;
   } else {
-    CK(cudaMalloc(&s->paged_strata_buf, total));
+    CK(cuda_alloc_device(&s->paged_strata_buf, total));
     s->paged_strata_buf_bytes = total;
   }
   uint8_t* base = s->paged_strata_buf;
@@ -3812,7 +3813,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (s->dry) {
       s->dry_host_bytes += off;
     } else {
-      CK(cudaHostAlloc(&s->page_pinned_host, off, cudaHostAllocMapped));
+      CK(cuda_alloc_pinned(&s->page_pinned_host, off, cudaHostAllocMapped));
       std::memset(s->page_pinned_host, 0, off);
       CK(cudaHostGetDevicePointer(&s->page_pinned_dev, s->page_pinned_host, 0));
       auto* hbase = static_cast<uint8_t*>(s->page_pinned_host);

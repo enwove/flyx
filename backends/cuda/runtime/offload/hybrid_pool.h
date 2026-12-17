@@ -9,7 +9,6 @@
 #pragma once
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -112,10 +111,6 @@ class HybridPool {
   // true = whole-pair (mode 2).  Changes bump revision(rows) so the next round's graph agrees.
   void set_mode(int rows, bool whole_pair);
   bool down_mode(int rows) const { return down_arm(revision(rows)); }
-  // A layer's two slots' share (2*layer + wide) from its ColdLayerSplit::cpu_share_of_255, and the share a round of
-  // `rows` takes there (255 where none was set).
-  void set_layer_share(int layer_index, uint8_t share);
-  int layer_share(int layer_index, int rows) const;
 
   static constexpr int kAwakeMs = 50, kRoundMaxMs = 1000;
   static constexpr int kDefaultMaxThreads = 16;
@@ -192,7 +187,6 @@ class HybridPool {
   void publish_arm(int wide);  // under lead_mu_: the class's revision with its whole-pair bit
   std::atomic<uint64_t> revision_[2]{};
   bool down_mode_[2]{false, false};  // under lead_mu_: whole-pair mode per row class (narrow, wide)
-  std::array<std::atomic<int16_t>, kHybridSlots> slot_shares_{};
 };
 
 }  // namespace flyx::cuda

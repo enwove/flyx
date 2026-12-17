@@ -26,6 +26,7 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/row_pool.h"
 #include "core/interfaces/atomic_file.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -158,8 +159,8 @@ double measure_link() {
     const int injected = g_probe_cuda_error.load(std::memory_order_acquire);
     if (injected != 0) {
       (void)r.note(cudaError_t(injected));
-    } else if (r.note(cudaHostAlloc(&r.host, kLinkBytes, cudaHostAllocDefault)) &&
-               r.note(cudaMalloc(&r.device, kLinkBytes)) &&
+    } else if (r.note(cuda_alloc_pinned(&r.host, kLinkBytes, cudaHostAllocDefault)) &&
+               r.note(cuda_alloc_device(&r.device, kLinkBytes)) &&
                r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
                r.note(cudaEventCreate(&r.t1))) {
       std::memset(r.host, 0x5a, kLinkBytes);
@@ -375,7 +376,7 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
 
     if (use_ticket_handoff) {
       void* dev_words = nullptr;
-      if (r.note(cudaHostAlloc(&r.host, 256, cudaHostAllocMapped)) &&
+      if (r.note(cuda_alloc_pinned(&r.host, 256, cudaHostAllocMapped)) &&
           r.note(cudaHostGetDevicePointer(&dev_words, r.host, 0)) &&
           r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
           r.note(cudaEventCreate(&r.t1))) {
@@ -501,7 +502,7 @@ double measure_cpu_visit(const uint8_t* plane, DispatchFn&& dispatch_range, CpuI
       }
     } else {
       // Synchronous host-wait visit loop (when ticketed/mapped handoff or driver thread is disabled).
-      if (r.note(cudaHostAlloc(&r.host, 256, cudaHostAllocDefault)) && r.note(cudaMalloc(&r.device, 256)) &&
+      if (r.note(cuda_alloc_pinned(&r.host, 256, cudaHostAllocDefault)) && r.note(cuda_alloc_device(&r.device, 256)) &&
           r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
           r.note(cudaEventCreate(&r.t1)) && r.note(cudaEventCreate(&r.ev))) {
         std::memset(r.host, 0, 256);
@@ -597,8 +598,8 @@ void measure_hybrid_concurrent(const uint8_t* plane, int threads, CpuIsa isa, do
   {
     ScopedProbeCuda r;
     void* mapped = nullptr;
-    if (r.note(cudaHostAlloc(&r.host, kLinkBytes, cudaHostAllocMapped)) &&
-        r.note(cudaHostGetDevicePointer(&mapped, r.host, 0)) && r.note(cudaMalloc(&r.device, sizeof(unsigned))) &&
+    if (r.note(cuda_alloc_pinned(&r.host, kLinkBytes, cudaHostAllocMapped)) &&
+        r.note(cudaHostGetDevicePointer(&mapped, r.host, 0)) && r.note(cuda_alloc_device(&r.device, sizeof(unsigned))) &&
         r.note(cudaStreamCreateWithFlags(&r.st, cudaStreamNonBlocking)) && r.note(cudaEventCreate(&r.t0)) &&
         r.note(cudaEventCreate(&r.t1))) {
       auto* check = static_cast<unsigned*>(r.device);

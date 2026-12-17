@@ -3773,13 +3773,14 @@ void resource_oom_and_retry() {
   {
     bool host_oom = false;
     try {
-      ck(cudaErrorMemoryAllocation, "cudaHostAlloc(&p, bytes, cudaHostAllocMapped)");
+      // CK's text of a pinned allocation (cuda_alloc.h's cuda_alloc_pinned, the backend's only door to cudaHostAlloc).
+      ck(cudaErrorMemoryAllocation, "cuda_alloc_pinned(&p, bytes, cudaHostAllocMapped)");
     } catch (const OutOfDeviceMemory&) {
-      require(false, "cudaHostAlloc OOM must not be classified as OutOfDeviceMemory");
+      require(false, "cuda_alloc_pinned OOM must not be classified as OutOfDeviceMemory");
     } catch (const OutOfHostMemory& e) {
       host_oom = fail_exception(e, "test: ") == -1;
     }
-    require(host_oom, "cudaHostAlloc OOM throws OutOfHostMemory and returns -1");
+    require(host_oom, "cuda_alloc_pinned OOM throws OutOfHostMemory and returns -1");
   }
 
   // Build a minimal valid embed + head model so open_model, lower, seq_new, and warm_rounds all exercise real paths.

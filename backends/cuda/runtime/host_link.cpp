@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/host_link.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <cuda_runtime.h>
 
@@ -69,7 +70,7 @@ double measure_bulk(size_t bytes) {
   cudaStream_t stream = nullptr;
   cudaEvent_t begin = nullptr, end = nullptr;
   double best = 0;
-  if (cudaHostAlloc(&host, bytes, cudaHostAllocDefault) == cudaSuccess && cudaMalloc(&device, bytes) == cudaSuccess &&
+  if (cuda_alloc_pinned(&host, bytes, cudaHostAllocDefault) == cudaSuccess && cuda_alloc_device(&device, bytes) == cudaSuccess &&
       cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess &&
       cudaEventCreate(&begin) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess) {
     bool ok = cudaMemcpyAsync(device, host, bytes, cudaMemcpyHostToDevice, stream) == cudaSuccess &&

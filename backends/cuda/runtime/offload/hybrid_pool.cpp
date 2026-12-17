@@ -33,7 +33,6 @@ void relax() {
 }  // namespace
 
 HybridPool::HybridPool(int threads, CpuIsa isa) : isa_(isa) {
-  for (auto& s : slot_shares_) s.store(-1, std::memory_order_relaxed);
   const int n =
       threads > 0 ? std::min(threads, 64) : std::clamp(cpu_pool_threads(nullptr) - 1, 1, kDefaultMaxThreads);
   worker_scratch_.resize(size_t(n));
@@ -440,19 +439,6 @@ bool HybridPool::lead() {
     return true;
   }
   return false;
-}
-
-void HybridPool::set_layer_share(int layer_index, uint8_t share) {
-  if (layer_index < 0 || 2 * layer_index + 1 >= kHybridSlots) return;
-  for (int s : {2 * layer_index, 2 * layer_index + 1})
-    slot_shares_[size_t(s)].store(int16_t(share), std::memory_order_release);
-}
-
-int HybridPool::layer_share(int layer_index, int rows) const {
-  if (layer_index < 0 || 2 * layer_index + 1 >= kHybridSlots) return 0;
-  const int slot = 2 * layer_index + int(rows >= kHybridTakeWideRows);
-  const int16_t v = slot_shares_[size_t(slot)].load(std::memory_order_acquire);
-  return v >= 0 ? int(v) : 255;
 }
 
 void HybridPool::set_mode(int rows, bool whole_pair) {

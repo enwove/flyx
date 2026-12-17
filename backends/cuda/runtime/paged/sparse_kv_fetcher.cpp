@@ -4,6 +4,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <atomic>
@@ -200,7 +201,7 @@ void SparseKvFetcher::ensure_gather_pinned(size_t max_misses, int hd_most, int e
       pinned_dev_ = nullptr;
       pinned_bytes_ = 0;
     }
-    CK(cudaHostAlloc(&pinned_host_, off, cudaHostAllocMapped));
+    CK(cuda_alloc_pinned(&pinned_host_, off, cudaHostAllocMapped));
     std::memset(pinned_host_, 0, off);
     CK(cudaHostGetDevicePointer(&pinned_dev_, pinned_host_, 0));
     pinned_bytes_ = off;
@@ -379,7 +380,7 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
   } else {
     if (total_dev > fetcher_bytes_) {
       void* next_raw = nullptr;
-      CK(cudaMalloc(&next_raw, total_dev));
+      CK(cuda_alloc_device(&next_raw, total_dev));
       if (preserve_rings && fetcher_raw_ && rings_bytes > 0) {
         CK(cudaMemcpy(next_raw, fetcher_raw_, rings_bytes, cudaMemcpyDeviceToDevice));
       }
@@ -559,7 +560,7 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
         (void)cudaFree(mat_raw_);
         mat_raw_ = nullptr;
       }
-      CK(cudaMalloc(&mat_raw_, need));
+      CK(cuda_alloc_device(&mat_raw_, need));
       mat_buf_ = mat_raw_;
       mat_bytes_ = need;
     }

@@ -21,6 +21,7 @@ cudaError_t cudaSetDevice(int);
 cudaError_t cudaGetLastError();
 cudaError_t cudaHostAlloc(void**, size_t, unsigned);
 cudaError_t cudaMalloc(void**, size_t);
+cudaError_t cudaHostRegister(void*, size_t, unsigned);  // declared for cuda_alloc.h; host_link.cpp makes none
 cudaError_t cudaStreamCreateWithFlags(cudaStream_t*, unsigned);
 cudaError_t cudaEventCreate(cudaEvent_t*);
 cudaError_t cudaMemcpyAsync(void*, const void*, size_t, int, cudaStream_t);

@@ -13,6 +13,7 @@
 #include <span>
 
 #include "backends/cuda/loader/exact_bf16.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 namespace flyx::cuda {
 
@@ -66,8 +67,8 @@ bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int
   } tmp_bits_g, tmp_scales_g;
   SignHead dev_out{dst_bits, dst_scales};
   if (!to_device) {
-    if (cudaMalloc(&tmp_bits_g.p, bits_bytes) != cudaSuccess ||
-        cudaMalloc(&tmp_scales_g.p, scales_bytes) != cudaSuccess) {
+    if (cuda_alloc_device(&tmp_bits_g.p, bits_bytes) != cudaSuccess ||
+        cuda_alloc_device(&tmp_scales_g.p, scales_bytes) != cudaSuccess) {
       cudaGetLastError();
       if (m->verbose)
         std::fprintf(stderr, "flyx-cuda: no room to build 1-bit %s (%.0f MiB); reading full matrix\n", what,
@@ -83,8 +84,8 @@ bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int
     constexpr int kRun = 1024;
     std::vector<int> ids(kRun);
     DeviceGuard dids_g, rows_g;
-    if (cudaMalloc(&dids_g.p, sizeof(int) * kRun) != cudaSuccess ||
-        cudaMalloc(&rows_g.p, sizeof(float) * size_t(kRun) * size_t(K)) != cudaSuccess) {
+    if (cuda_alloc_device(&dids_g.p, sizeof(int) * kRun) != cudaSuccess ||
+        cuda_alloc_device(&rows_g.p, sizeof(float) * size_t(kRun) * size_t(K)) != cudaSuccess) {
       cudaGetLastError();
       return false;
     }
@@ -1938,7 +1939,7 @@ void parallel_rows(size_t n, const std::function<void(size_t, size_t)>& fn) {
 
 LoadStaging::LoadStaging() {
   for (Slot& slot : slots) {
-    CK(cudaHostAlloc(&slot.buf, kBytes, cudaHostAllocDefault));
+    CK(cuda_alloc_pinned(&slot.buf, kBytes, cudaHostAllocDefault));
     CK(create_event_flags(&slot.done, cudaEventDisableTiming));
   }
   CK(create_stream_flags(&st, cudaStreamDefault));  // a blocking stream: work on the legacy stream after waits for its copies
@@ -1981,7 +1982,7 @@ const float* LoadStaging::stage_gains(const float* src, size_t count) {
     gains_buf = nullptr;
     gains_cap = std::max<size_t>(size_t(65536), count);
     gains_off = 0;
-    CK(cudaHostAlloc(&gains_buf, gains_cap * sizeof(float), cudaHostAllocDefault));
+    CK(cuda_alloc_pinned(&gains_buf, gains_cap * sizeof(float), cudaHostAllocDefault));
   } else if (gains_off + count > gains_cap) {
     if (st) CK(cudaStreamSynchronize(st));
     gains_off = 0;

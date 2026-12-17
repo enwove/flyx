@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Shared CUDA driver VMM helpers (one VMM layer for WeightPages and the paged executor).
+// Shared CUDA driver VMM helpers (one VMM layer for WeightPages, the paged executor and the K/V tiers of tiers.cpp).
 #pragma once
 
 #include "backends/cuda/backend.h"
@@ -42,6 +42,7 @@ struct Driver {
   decltype(&cuMemUnmap) unmap = driver_entry<decltype(unmap)>("cuMemUnmap");
   decltype(&cuMemSetAccess) access = driver_entry<decltype(access)>("cuMemSetAccess");
   decltype(&cuPointerGetAttribute) pointer_get_attr = driver_entry<decltype(pointer_get_attr)>("cuPointerGetAttribute");
+  decltype(&cuDeviceGetAttribute) attribute = driver_entry<decltype(attribute)>("cuDeviceGetAttribute");
 };
 
 inline const Driver& driver() {

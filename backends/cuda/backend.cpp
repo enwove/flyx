@@ -21,6 +21,7 @@
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
 #include "core/interfaces/options.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <atomic>
@@ -43,7 +44,8 @@ void ck(cudaError_t e, const char* what) {
   if (e == cudaErrorMemoryAllocation) {
     (void)cudaGetLastError();  // not sticky: clear it
     const std::string msg = std::string(what) + ": " + cudaGetErrorString(e);
-    if (what && std::strstr(what, "cudaHostAlloc")) throw OutOfHostMemory(msg);
+    // Page-locked host memory refused (cuda_alloc_pinned, cuda_alloc.h): the host's, not the device's.
+    if (what && std::strstr(what, "cuda_alloc_pinned")) throw OutOfHostMemory(msg);
     throw OutOfDeviceMemory(msg);
   }
   throw CudaError(std::string(what) + ": " + cudaGetErrorString(e));
@@ -108,7 +110,7 @@ cudaError_t host_alloc_mapped(void** out, size_t bytes) {
 #ifdef FLYX_TEST_DEVICE_ALLOC
   return test_cuda_host_alloc(out, bytes, cudaHostAllocMapped);
 #else
-  return cudaHostAlloc(out, bytes, cudaHostAllocMapped);
+  return cuda_alloc_pinned(out, bytes, cudaHostAllocMapped);
 #endif
 }
 
@@ -116,7 +118,7 @@ cudaError_t host_register_mapped(void* p, size_t bytes) {
 #ifdef FLYX_TEST_DEVICE_ALLOC
   return test_cuda_host_register(p, bytes, cudaHostRegisterMapped);
 #else
-  return cudaHostRegister(p, bytes, cudaHostRegisterMapped);
+  return cuda_register_host(p, bytes, cudaHostRegisterMapped);
 #endif
 }
 
@@ -185,8 +187,9 @@ void* device_malloc(size_t bytes, const std::source_location& where) {
   void* p = nullptr;
 #ifdef FLYX_TEST_DEVICE_ALLOC
   const cudaError_t e = test_cuda_malloc(&p, bytes);
+  if (e == cudaSuccess) audit::alloc(p, bytes, "cudaMalloc", where);
 #else
-  const cudaError_t e = cudaMalloc(&p, bytes);
+  const cudaError_t e = cuda_alloc_device(&p, bytes, where);  // audited at the caller's line
 #endif
   if (e == cudaErrorMemoryAllocation) {
     cudaGetLastError();  // not sticky: clear it
@@ -194,7 +197,6 @@ void* device_malloc(size_t bytes, const std::source_location& where) {
     throw OutOfDeviceMemory(m);
   }
   CK(e);
-  audit::alloc(p, bytes, "cudaMalloc", where);
   return p;
 }
 
@@ -1649,7 +1651,7 @@ int32_t prefill_align(flyx_bmodel* m) { return m->prefill_align; }
 // 0.1 s instead of the second or two that fresh pageable memory took.
 void* pinned_alloc(uint64_t bytes) {
   void* p = nullptr;
-  if (bytes == 0 || cudaHostAlloc(&p, size_t(bytes), cudaHostAllocPortable) != cudaSuccess) {
+  if (bytes == 0 || cuda_alloc_pinned(&p, size_t(bytes), cudaHostAllocPortable) != cudaSuccess) {
     (void)cudaGetLastError();  // not sticky: clear it for the next call
     return nullptr;
   }
@@ -1695,7 +1697,7 @@ int measure_link_rate(double* bytes_per_ms) {
   } guard{host, dev, stream, t0, t1};
 
   for (const size_t try_bytes : {size_t(64) << 20, size_t(16) << 20}) {
-    if (cudaHostAlloc(&host, try_bytes, cudaHostAllocPortable) != cudaSuccess) {
+    if (cuda_alloc_pinned(&host, try_bytes, cudaHostAllocPortable) != cudaSuccess) {
       (void)cudaGetLastError();
       host = nullptr;
       continue;

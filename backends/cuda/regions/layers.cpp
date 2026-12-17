@@ -3327,8 +3327,6 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   a.cpu_ok = f.paged_cpu_ok_dev;
   a.take = f.paged_hybrid_take[cls];
   a.split = f.paged_split;
-  a.share = f.paged_hybrid_share;
-  a.slot = 2 * f.paged_hybrid_index + cls;
   if (cold_split_f32_input(dtype)) {
     a.xf = rv.b.h;
   } else {

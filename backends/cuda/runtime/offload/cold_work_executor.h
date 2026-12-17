@@ -78,17 +78,13 @@ struct ColdWorkPlan {
   const char* refusal = nullptr;      // explicit refusal reason when supported == false
 };
 
-class HybridPool;
-
 // The unified cold-path interface. The runner/offload runtime calls plan_work for each layer visit; the mechanics
 // (mapped reads, the CPU whole-expert path, the hybrid mailbox workers) stay where they are, behind this decision.
 class ColdWorkExecutor {
  public:
   ColdWorkExecutor() = default;
 
-  // Bind the shared HybridPool and each MoE layer's hybrid slot index and concrete execution mechanics.
-  void bind_hybrid_pool(HybridPool* pool);
-  void bind_layer_hybrid_index(const void* layer_key, int hybrid_index);
+  // Bind each MoE layer's concrete execution mechanics.
   void bind_layer_mechanics(const void* layer_key, ColdLayerMechanics mechanics);
   ColdLayerMechanics layer_mechanics(const void* layer_key) const {
     if (layer_key) {
@@ -98,13 +94,13 @@ class ColdWorkExecutor {
     return {};
   }
 
-  // Record an automatic load-time policy without overwriting HybridPool's startup seed (e.g. 128 on auto).
-  void init_layer_policy(const void* layer_key, ColdLayerSplit policy);
-  void set_layer_policy(const void* layer_key, ColdLayerSplit policy);
+  void set_layer_policy(const void* layer_key, ColdLayerSplit policy) {
+    if (layer_key) layers_[layer_key] = policy;
+  }
   ColdLayerSplit layer_policy(const void* layer_key) const {
     if (layer_key) {
       const auto it = layers_.find(layer_key);
-      if (it != layers_.end()) return it->second.policy;
+      if (it != layers_.end()) return it->second;
     }
     return {};
   }
@@ -114,20 +110,11 @@ class ColdWorkExecutor {
   static bool supports_cpu_work(CpuWorkKind kind) { return kind == CpuWorkKind::cold_expert; }
   void clear() {
     layers_.clear();
-    hybrid_indices_.clear();
     mechanics_.clear();
   }
 
  private:
-  struct LayerEntry {
-    ColdLayerSplit policy;
-    bool sync_pool = true;
-  };
-  void sync_layer(const void* layer_key) const;
-
-  HybridPool* pool_ = nullptr;
-  std::map<const void*, LayerEntry> layers_;
-  std::map<const void*, int> hybrid_indices_;
+  std::map<const void*, ColdLayerSplit> layers_;
   std::map<const void*, ColdLayerMechanics> mechanics_;
 };
 

@@ -31,6 +31,7 @@
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "ops/vision/ref.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 namespace flyx::cuda {
 
@@ -120,7 +121,7 @@ void say_graph(const flyx_bmodel* m, const char* what, int rows, int key, const 
 void ensure_checkpoint_slot(flyx_seq* s, int c) {
   if (s->ckp_arena[c] || s->ckp_slot_bytes == 0) return;
   void* p = nullptr;
-  CK(cudaHostAlloc(&p, s->ckp_slot_bytes, cudaHostAllocDefault));
+  CK(cuda_alloc_pinned(&p, s->ckp_slot_bytes, cudaHostAllocDefault));
   s->host_allocs.push_back(p);
   auto* base = static_cast<unsigned char*>(p);
   size_t off = 0;
@@ -683,7 +684,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
           m->prefill_tok_host = nullptr;
           m->prefill_tok_host_cap = 0;
         }
-        CK(cudaHostAlloc(&m->prefill_tok_host, size_t(n) * sizeof(int), cudaHostAllocDefault));
+        CK(cuda_alloc_pinned(&m->prefill_tok_host, size_t(n) * sizeof(int), cudaHostAllocDefault));
         m->prefill_tok_host_cap = size_t(n);
       }
       tok_stage = m->prefill_tok_host;
@@ -1315,7 +1316,7 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           m->vision_disk_stage_bytes = 0;
         }
         void* hp = nullptr;
-        if (cudaHostAlloc(&hp, need_host, cudaHostAllocDefault) == cudaSuccess) {
+        if (cuda_alloc_pinned(&hp, need_host, cudaHostAllocDefault) == cudaSuccess) {
           m->vision_disk_stage = hp;
           m->vision_disk_stage_bytes = need_host;
           m->host_bytes += need_host;

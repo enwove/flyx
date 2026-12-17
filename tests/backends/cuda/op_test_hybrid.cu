@@ -1,12 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The hybrid cold experts' fast whole-expert CPU path (the pool's float dots on dequantized inputs, Gate 4)
 // against the rounds' GPU kernels: within accumulation-order tolerance where the CPU takes Q8_0/NVFP4 visits, the
-// GPU's own bits where visits stay on it (other block types, refused, late, busy or held); the mailbox's
+// GPU's own bits where visits stay on it (other block types, refused, late or busy); the mailbox's
 // slot-reuse, timeout and preemption-safety behavior unchanged.
 #include "tests/backends/cuda/op_test.cuh"
 
 #include "backends/cuda/kernels/block_layout.h"
-#include "backends/cuda/runtime/offload/cold_work_executor.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 
 #include <algorithm>
@@ -586,7 +585,7 @@ void hybrid_case(int dtype, int K, int I, int R, bool gains) {
 // generation after 0x7fffffff (a sequence's 2^31st visit), which wraps to 1: unmasked it was 0x80000000, its own refusal
 // (gen | kHybridRefused), and a refused visit then read as answered and landed the mailbox's old sums.
 // Held: the online bias at -kHybridMaxJobs, so the CPU takes none of the visit (the GPU computes every pair).
-enum class HybridMode { in_time, refused, late, busy, two, wrap, wrap_refused, held };
+enum class HybridMode { in_time, refused, late, busy, two, wrap, wrap_refused };
 
 struct HybridBox {
   HybridMailbox* box = nullptr;
@@ -661,16 +660,6 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
 
   const size_t payload_bytes = experts.payload_bytes, scale_bytes = experts.scale_bytes;
   HybridPool pool(shape.threads, cold_fast_isa());
-  uint8_t* held_host = nullptr;  // held: a live share (KernelArgs share), in mapped host memory
-  const volatile uint8_t* held_share = nullptr;
-  if (mode == HybridMode::held) {
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&held_host), kHybridSlots, cudaHostAllocMapped));
-    std::memset(held_host, 255, kHybridSlots);
-    held_host[3] = 0;
-    void* device = nullptr;
-    CK(cudaHostGetDevicePointer(&device, held_host, 0));
-    held_share = static_cast<const volatile uint8_t*>(device);
-  }
   constexpr size_t kPage = 4096;
   for (auto [base, bytes] : {std::pair{experts.payload, payload_bytes},
                              std::pair{static_cast<const uint8_t*>(experts.scales), scale_bytes}}) {
@@ -738,10 +727,6 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     a.experts = E;
     a.cpu_ok = cpu_ok;
     a.take = hybrid_share_take(500);
-    if (mode == HybridMode::held) {
-      a.share = held_share;
-      a.slot = 3;
-    }
     if (f32) {
       a.xf = x;
     } else {
@@ -792,7 +777,7 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
     hybrid_finish(f, dtype, fused, M, L.st);
   }
   CK(cudaDeviceSynchronize());
-  const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes", "wrap", "wrap refused", "held"};
+  const char* names[] = {"in time", "refused", "late", "busy", "two mailboxes", "wrap", "wrap refused"};
   for (int i = 0; i < boxes; ++i) {
     const auto got = fetch(hb[size_t(i)].out, size_t(M) * ld);
     HybridVisit v{};
@@ -816,9 +801,9 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
       for (int p = 0; p < M; ++p)
         same &= std::memcmp(&got[size_t(p) * ld], &want[size_t(p) * ld], size_t(N_work) * sizeof(float)) == 0;
     }
-    const bool state = (mode == HybridMode::busy || mode == HybridMode::held ? !handed
-                        : answered                                         ? handed && !v.late
-                                                                           : handed && v.late) &&
+    const bool state = (mode == HybridMode::busy ? !handed
+                        : answered                ? handed && !v.late
+                                                  : handed && v.late) &&
                        (!(mode == HybridMode::wrap || mode == HybridMode::wrap_refused) || v.gen == 1) &&
                        // the wait recorded for the CPU's online take: this generation, waited for or not
                        (!handed || hb[size_t(i)].box->waited_gen == v.gen) &&
@@ -848,7 +833,6 @@ void hybrid_round_case(int dtype, int R, bool fused, HybridMode mode, HybridRoun
   for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
                                               want_d, cpu_ok})
     if (p) CK(cudaFree(p));
-  if (held_host) CK(cudaFreeHost(held_host));
   free_experts(experts);
 }
 
@@ -2102,7 +2086,7 @@ void test_hybrid_gate_up() {
     for (int R : {1, 4})
       for (bool fused : {true, false})
         for (HybridMode mode : {HybridMode::in_time, HybridMode::refused, HybridMode::late, HybridMode::busy,
-                                HybridMode::two, HybridMode::wrap, HybridMode::wrap_refused, HybridMode::held})
+                                HybridMode::two, HybridMode::wrap, HybridMode::wrap_refused})
           hybrid_round_case(dtype, R, fused, mode);
   // Every gate|up type the CPU takes at Inkling-2's shape, rounds of 1 and 4 rows: the CPU's answer in time, and the
   // GPU's own pairs where it is late, both the bits of the GEMM the round runs.
@@ -2163,10 +2147,11 @@ void test_hybrid_gate_up() {
       hybrid_round_case(FLYX_DT_NVFP4, R, fused, HybridMode::in_time, HybridRoundShape{8, 2, 320, 64});
     }
 
-  // Blocking #2: zero-to-positive live share on a real CUDA graph replay without recapture.
+  // A hybrid round captured in a CUDA graph: the publish, the GEMM, the wait and the finish replay with the CPU's
+  // answer in time, within tolerance (GPU-kept pairs bit for bit).
   {
     constexpr int E = 8, top_k = 2, K = 288, I = 64, N = 2 * I, R = 1, M = R * top_k;
-    seed("hybrid_graph_zero_to_pos", K);
+    seed("hybrid_graph_replay", K);
     std::vector<int> ids = {1, 4};
     int* eidx = dev<int>(ids.size());
     CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
@@ -2212,19 +2197,6 @@ void test_hybrid_gate_up() {
     sshape.need_q8 = true;
     pool.reserve_scratch(sshape);
 
-    uint8_t* share_host = nullptr;
-    void* share_dev = nullptr;
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&share_host), kHybridSlots, cudaHostAllocMapped));
-    std::memset(share_host, 0, kHybridSlots);
-    CK(cudaHostGetDevicePointer(&share_dev, share_host, 0));
-    ColdWorkExecutor exec;
-    exec.bind_hybrid_pool(&pool);
-    int layer_key = 1;
-    exec.bind_layer_hybrid_index(&layer_key, 0);
-    exec.init_layer_policy(&layer_key, {ColdExpertPath::gpu_and_cpu, 255});
-    // Live share is 0, yet static plan_work keeps hand_to_hybrid == true so the captured graph stays valid.
-    const ColdWorkPlan static_plan = exec.plan_work({CpuWorkKind::cold_expert, &layer_key, R});
-
     HybridMailbox layout{};
     const size_t box_bytes = hybrid_mailbox_layout(K, N, &layout);
     void* box_mem = nullptr;
@@ -2252,8 +2224,6 @@ void test_hybrid_gate_up() {
     pub.experts = E;
     pub.cpu_ok = cpu_ok;
     pub.take = hybrid_share_take(1000);
-    pub.share = static_cast<const volatile uint8_t*>(share_dev);
-    pub.slot = 0;
     pub.q8_a = sc.q8_a;
     pub.q8_d = sc.q8_d;
     pub.K = K;
@@ -2310,35 +2280,26 @@ void test_hybrid_gate_up() {
     CK(cudaStreamEndCapture(st, &graph));
     CK(cudaGraphInstantiate(&exec_graph, graph, 0));
 
-    // Replay 1: live share is 0 -> zero handed pairs, bit-identical GPU output.
-    CK(cudaMemsetAsync(out_d, 0xff, size_t(M) * I * sizeof(float), st));
-    CK(cudaGraphLaunch(exec_graph, st));
-    CK(cudaStreamSynchronize(st));
-    HybridVisit v0{};
-    CK(cudaMemcpy(&v0, visit, sizeof(v0), cudaMemcpyDeviceToHost));
-    const auto got0 = fetch(out_d, size_t(M) * I);
-    bool match0 = v0.count == 0 && v0.handed == 0;
-    for (size_t k = 0; k < want.size(); ++k)
-      match0 &= std::memcmp(&got0[k], &want[k], sizeof(float)) == 0;
-
-    // Replay 2 (same captured graph, NO recapture): lift live share 0 -> 255 -> CPU answers in time!
-    exec.set_layer_policy(&layer_key, {ColdExpertPath::gpu_and_cpu, 255});
-    share_host[0] = uint8_t(pool.layer_share(0, R));  // the slot the graph's publish reads (a.share[a.slot])
-    pool.wake();
-    CK(cudaMemsetAsync(out_d, 0xff, size_t(M) * I * sizeof(float), st));
-    CK(cudaGraphLaunch(exec_graph, st));
-    CK(cudaStreamSynchronize(st));
-    HybridVisit v1{};
-    CK(cudaMemcpy(&v1, visit, sizeof(v1), cudaMemcpyDeviceToHost));
-    const auto got1 = fetch(out_d, size_t(M) * I);
-    const auto got1_ids = fetch(pub_ids, ids.size());
-    bool match1 = share_host[0] == 255 && v1.count > 0 && v1.handed == 1 && !v1.late && box->active_rows == R;
-    for (int p = 0; p < M; ++p) {
-      const bool gpu_pair = got1_ids[size_t(p)] >= 0;
-      for (int i = 0; i < I; ++i) {
-        const size_t k = size_t(p) * size_t(I) + size_t(i);
-        const RefVal& rv = gu_ref[k];
-        match1 &= (!gpu_pair || got1[k] == want[k]) && std::fabs(double(got1[k]) - rv.val) <= rv.tol;
+    // Two replays of the one captured graph, the CPU answering in time in each.
+    bool match1 = true;
+    for (int replay = 0; replay < 2; ++replay) {
+      pool.wake();
+      CK(cudaMemsetAsync(out_d, 0xff, size_t(M) * I * sizeof(float), st));
+      CK(cudaGraphLaunch(exec_graph, st));
+      CK(cudaStreamSynchronize(st));
+      HybridVisit v1{};
+      CK(cudaMemcpy(&v1, visit, sizeof(v1), cudaMemcpyDeviceToHost));
+      const auto got1 = fetch(out_d, size_t(M) * I);
+      const auto got1_ids = fetch(pub_ids, ids.size());
+      // handed counts the visits that handed the CPU pairs: one more each replay.
+      match1 &= v1.count > 0 && v1.handed == uint32_t(replay + 1) && !v1.late && box->active_rows == R;
+      for (int p = 0; p < M; ++p) {
+        const bool gpu_pair = got1_ids[size_t(p)] >= 0;
+        for (int i = 0; i < I; ++i) {
+          const size_t k = size_t(p) * size_t(I) + size_t(i);
+          const RefVal& rv = gu_ref[k];
+          match1 &= (!gpu_pair || got1[k] == want[k]) && std::fabs(double(got1[k]) - rv.val) <= rv.tol;
+        }
       }
     }
 
@@ -2347,13 +2308,11 @@ void test_hybrid_gate_up() {
     CK(cudaStreamDestroy(st));
     pool.remove(box);
     CK(cudaFreeHost(box_mem));
-    CK(cudaFreeHost(share_host));
     for (void* p : std::initializer_list<void*>{eidx, x, rs, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.q8_s,
                                                 want_d, out_d, visit, pub_ids, cpu_ok})
       CK(cudaFree(p));
     free_experts(experts);
-    check(bad_threw && static_plan.hand_to_hybrid && match0 && match1,
-          "hybrid CUDA graph replay: 0 -> 255 live share transitions without recapture (K=288 Q8_0)");
+    check(bad_threw && match1, "hybrid CUDA graph replay: the CPU's answer in time on every replay (K=288 Q8_0)");
   }
 }
 

@@ -5,6 +5,7 @@
 #include "backends/cuda/regions/paged_separate_gather.h"
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/working_set.h"
+#include "backends/cuda/runtime/cuda_alloc.h"
 
 #include <algorithm>
 #include <cmath>
@@ -111,7 +112,7 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
     const size_t sz_gath = a256(gathered_bytes_for(max_M));
     const size_t total_slab = sz_pairs + sz_tasks + sz_down + sz_ntasks + sz_staged + sz_q8d + sz_q8s + sz_x +
                               sz_act + sz_y + sz_ids + sz_weights + sz_gids + sz_gslot + sz_gath;
-    CK(cudaMalloc(&slab, total_slab));
+    CK(cuda_alloc_device(&slab, total_slab));
     size_t off = 0;
     auto take = [&](size_t sz) -> void* {
       uint8_t* p = slab + off;
@@ -538,7 +539,7 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
           st.host_hist_pinned = nullptr;
           st.host_hist_cap = 0;
         }
-        if (cudaMallocHost(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) == cudaSuccess) {
+        if (cuda_alloc_pinned(&st.host_hist_pinned, total_u32 * sizeof(uint32_t)) == cudaSuccess) {
           st.host_hist_cap = total_u32;
         } else {
           (void)cudaGetLastError();

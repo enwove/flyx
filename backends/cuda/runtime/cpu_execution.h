@@ -10,6 +10,8 @@ struct flyx_seq;
 
 namespace flyx::cuda {
 
+class HybridPool;
+
 // One per model. Work types own their execution resources here, never the weight pages
 // or the per-sequence buffers through which they communicate with the GPU.
 class CpuExecution {

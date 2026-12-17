@@ -5,8 +5,15 @@
 #include <cstdlib>
 #include <stdexcept>
 
+#include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/host_link.h"
 #include "tests/common/check.h"
+
+// The allocation audit host_link.cpp's allocations report to (cuda_alloc.h): off, as in a run without alloc_audit.
+namespace flyx::cuda::audit {
+std::atomic<bool> g_on{false};
+void alloc_slow(const void*, size_t, const char*, const std::source_location&) {}
+}  // namespace flyx::cuda::audit
 
 namespace {
 constexpr size_t kMiB = size_t(1) << 20;
