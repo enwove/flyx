@@ -23,8 +23,10 @@ constexpr float kTotCountDecay = 0.96f;
 constexpr double kLamDecay = 0.95;
 constexpr double kLamPriorRounds = 4.0;
 constexpr double kCostDecay = 0.94;
+constexpr double kIdleCostDecay = 0.975;
 constexpr double kCostPriorN = 1.0;
-constexpr double kCostClip = 2.0;
+constexpr double kGlobalScalePriorN = 4.0;
+constexpr double kCostClip = 1.35;
 
 float sigmoidf(float z) {
   z = std::clamp(z, -20.f, 20.f);
@@ -66,14 +68,58 @@ void ConfidenceStopper::refresh_costs() {
   const int n = policy_.n_buckets;
   if (n < 2) return;
   const int start = policy_.widths[0] == 0 ? 1 : 0;
+  double obs_sum = 0.0, base_sum = 0.0, n_sum = 0.0;
   for (int i = start; i < n; ++i) {
-    const double prior = base_costs_[size_t(i)];
-    const double cn = cost_n_[size_t(i)];
-    const double raw = cn > 0.0 ? (kCostPriorN * prior + cost_sum_[size_t(i)]) / (kCostPriorN + cn) : prior;
-    float c = static_cast<float>(raw > 1e-6 && std::isfinite(raw) ? raw : plain_ms_);
-    // Monotonic sanitization: clock jitter on fast small models must never make incremental cost <= 0.
-    if (i > start && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
-    policy_.costs[i] = c;
+    if (cost_n_[size_t(i)] > 0.0) {
+      obs_sum += cost_sum_[size_t(i)];
+      base_sum += cost_n_[size_t(i)] * base_costs_[size_t(i)];
+      n_sum += cost_n_[size_t(i)];
+    }
+  }
+  if (n_sum <= 0.0) {
+    for (int i = start; i < n; ++i) {
+      const double raw = base_costs_[size_t(i)];
+      float c = static_cast<float>(raw > 1e-6 && std::isfinite(raw) ? raw : plain_ms_);
+      // Monotonic sanitization: clock jitter on fast small models must never make incremental cost <= 0.
+      if (i > start && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
+      policy_.costs[i] = c;
+    }
+  } else {
+    double scale = 1.0;
+    if (base_sum > 1e-9) {
+      const double prior_ms = kGlobalScalePriorN * (base_sum / n_sum);
+      scale = std::clamp((prior_ms + obs_sum) / (prior_ms + base_sum), 1.0 / kCostClip, kCostClip);
+    }
+    // Weighted Pool-Adjacent-Violators (PAVA): keeps costs monotonically increasing without letting a noisy low-count
+    // bucket spike drag high-count wider buckets upward or starve itself.
+    struct Block {
+      double sum, w;
+      int lo, hi;
+    };
+    Block stk[FLYX_MAX_STOP_BUCKETS];
+    int top = 0;
+    for (int i = start; i < n; ++i) {
+      const double prior = scale * base_costs_[size_t(i)];
+      const double cn = cost_n_[size_t(i)];
+      const double raw = cn > 0.0 ? (kCostPriorN * prior + cost_sum_[size_t(i)]) / (kCostPriorN + cn) : prior;
+      const double val = (raw > 1e-6 && std::isfinite(raw)) ? raw : plain_ms_;
+      const double wt = kCostPriorN + cn;
+      stk[top++] = {val * wt, wt, i, i};
+      while (top >= 2 && stk[top - 2].sum * stk[top - 1].w >= stk[top - 1].sum * stk[top - 2].w) {
+        stk[top - 2].sum += stk[top - 1].sum;
+        stk[top - 2].w += stk[top - 1].w;
+        stk[top - 2].hi = stk[top - 1].hi;
+        --top;
+      }
+    }
+    for (int b = 0; b < top; ++b) {
+      const double mean = stk[b].sum / stk[b].w;
+      for (int i = stk[b].lo; i <= stk[b].hi; ++i) {
+        float c = static_cast<float>(mean);
+        if (i > start && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
+        policy_.costs[i] = c;
+      }
+    }
   }
   if (start == 1) {
     policy_.costs[0] = static_cast<float>(base_costs_[0]);
@@ -185,6 +231,13 @@ void ConfidenceStopper::observe(int width, int accepted, const float* draft_prob
       if (policy_.widths[b] == width) {
         const double ref = double(policy_.costs[b]);
         const double y = ref > 1e-6 ? std::clamp(cost_ms, ref / kCostClip, ref * kCostClip) : cost_ms;
+        // Gently decay unobserved buckets so a stale cold-expert spike cannot permanently starve an unselected width.
+        for (int j = 0; j < policy_.n_buckets; ++j) {
+          if (j != b && cost_n_[size_t(j)] > 0.0) {
+            cost_sum_[size_t(j)] *= kIdleCostDecay;
+            cost_n_[size_t(j)] *= kIdleCostDecay;
+          }
+        }
         cost_sum_[size_t(b)] = kCostDecay * cost_sum_[size_t(b)] + y;
         cost_n_[size_t(b)] = kCostDecay * cost_n_[size_t(b)] + 1.0;
         refresh_costs();
