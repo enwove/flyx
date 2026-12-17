@@ -8,6 +8,7 @@
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
+#include "backends/cuda/kernels/norm.cuh"
 #include "ops/sampling/sampling.h"
 
 namespace flyx::cuda {
@@ -27,6 +28,93 @@ __global__ void k_grouped_conv(const float* x, int ldx, const float* delta, int 
   *dst = accumulate ? *dst + acc : acc;
 }
 
+__global__ void k_grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base,
+                                     int H, int taps, int group, Out out) {
+  const int r = blockIdx.y;
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= H) return;
+  const int G = H / group;
+  pdl_wait();
+  pdl_trigger();
+  float acc = 0.f;
+  for (int t = 0; t < taps && t <= r; ++t)
+    acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) * x[size_t(r - t) * ldx + c];
+  if (out.q8) {
+    put_q8(out, r, c >> 5, acc);
+  } else {
+    const size_t at = size_t(r) * H + c;
+    put(out, at, at, acc);
+  }
+}
+
+// Fused DFlash2 post-attention / post-MLP accumulating grouped_conv + downstream RMSNorm (+ optional GEMM staging):
+// updates residual y[r, :] += conv(x)[r, :] for all r in [0, rows), and for r in [norm_from, norm_from + norm_rows)
+// computes RMSNorm in k_rmsnorm's exact 512-thread kNormCache + block512_sum order directly from registers (zero DRAM
+// re-read of y), writing row out_r = r - norm_from to Out o (float32 norm_y, or split/q8 staging with optional o.also).
+__global__ void __launch_bounds__(512, 2)
+k_grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
+                           int taps, int group, float* y, int ldy, const float* norm_w, float norm_offset,
+                           float norm_eps, int norm_from, int norm_rows, Out o, int ld_norm) {
+  const int r = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int G = H / group;
+  float* yr = y + size_t(r) * ldy;
+  const bool do_norm = r >= norm_from && r < norm_from + norm_rows;
+  pdl_wait();
+  pdl_trigger();
+  float xv[kNormCache], wv[kNormCache];
+  float ss = 0.f;
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int c = tid + u * 512;
+    if (c < H) {
+      float acc = 0.f;
+      for (int t = 0; t < taps && t <= r; ++t)
+        acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) *
+               x[size_t(r - t) * ldx + c];
+      const float v = __fadd_rn(yr[c], acc);
+      yr[c] = v;
+      xv[u] = v;
+      if (do_norm) {
+        wv[u] = norm_w[c];
+        ss = __fmaf_rn(v, v, ss);
+      }
+    }
+  }
+  for (int c = tid + kNormCache * 512; c < H; c += 512) {
+    float acc = 0.f;
+    for (int t = 0; t < taps && t <= r; ++t)
+      acc += (base[size_t(t) * H + c] + delta[size_t(r) * ld_delta + t * G + c / group]) *
+             x[size_t(r - t) * ldx + c];
+    const float v = __fadd_rn(yr[c], acc);
+    yr[c] = v;
+    if (do_norm) ss = __fmaf_rn(v, v, ss);
+  }
+  if (!do_norm) return;
+  const float inv = rsqrtf(block512_sum(ss) / H + norm_eps);
+  const int out_r = r - norm_from;
+  if (o.q8) {
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int c = tid + u * 512;
+      if (c < H) put_q8<false, true>(o, out_r, c >> 5, rms_value<true>(xv[u], inv, norm_offset, wv[u]));
+    }
+    for (int c = tid + kNormCache * 512; c < H; c += 512)
+      put_q8<false, true>(o, out_r, c >> 5, rms_value<true>(yr[c], inv, norm_offset, norm_w[c]));
+    return;
+  }
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int c = tid + u * 512;
+    if (c < H)
+      put<true>(o, size_t(out_r) * ld_norm + c, size_t(out_r) * H + c,
+                rms_value<true>(xv[u], inv, norm_offset, wv[u]));
+  }
+  for (int c = tid + kNormCache * 512; c < H; c += 512)
+    put<true>(o, size_t(out_r) * ld_norm + c, size_t(out_r) * H + c,
+              rms_value<true>(yr[c], inv, norm_offset, norm_w[c]));
+}
+
 __device__ __forceinline__ float dflash2_score(float u, float e, float softcap, int softcap_mode) {
   if (softcap > 0.f) {
     return softcap_mode == FLYX_DFLASH2_SOFTCAP_AFTER ? softcap * tanhf((u + e) / softcap)
@@ -39,7 +127,8 @@ __device__ __forceinline__ float dflash2_score(float u, float e, float softcap, 
 // on ties).  Sampling (G's temperature > 0): the scores coupled to the target's noise (ops::coupled_draft_score).
 __global__ void k_selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid,
                                 int rank, const bf16* pred, const bf16* succ, int width, const int* oracle,
-                                int* drafts, float softcap, int softcap_mode, const DevGen* G) {
+                                int* drafts, float softcap, int softcap_mode, const DevGen* G, float* prob_out,
+                                float* margin_out) {
   pdl_trigger();
   const float T = G ? G->temperature : 0.f;
   __shared__ float score[kWalkMax];
@@ -49,6 +138,10 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
     if (threadIdx.x < width) {
       const int pos = P->position + 1 + threadIdx.x;
       drafts[threadIdx.x] = pos < P->oracle_len ? oracle[pos] : 0;
+      if (threadIdx.x < FLYX_MAX_ROWS) {
+        if (prob_out) prob_out[threadIdx.x] = 0.f;
+        if (margin_out) margin_out[threadIdx.x] = 0.f;
+      }
     }
     return;
   }
@@ -76,6 +169,16 @@ __global__ void k_selector_walk(const DevParams* P, const int* cand, const float
         if (score[c] > score[best]) best = c;
       prev = cand[s * k + best];
       drafts[s] = prev;
+      if ((prob_out || margin_out) && s < FLYX_MAX_ROWS) {
+        const float s1 = score[best];
+        float zsum = 0.f, s2 = -INFINITY;
+        for (int c = 0; c < k; ++c) {
+          zsum += expf(score[c] - s1);
+          if (c != best && score[c] > s2) s2 = score[c];
+        }
+        if (prob_out) prob_out[s] = zsum > 0.f ? (1.f / zsum) : 0.f;
+        if (margin_out) margin_out[s] = (k > 1 && isfinite(s2)) ? fmaxf(0.f, s1 - s2) : 12.f;
+      }
     }
     __syncthreads();
   }
@@ -479,13 +582,39 @@ void grouped_conv(const float* x, int ldx, const float* delta, int ld_delta, con
                                                                accumulate);
 }
 
+void grouped_conv_split(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H, int taps,
+                        int group, int rows, const Launch& L, bool q8) {
+  if (rows <= 0) return;
+  if (q8 && H % 32 != 0) throw std::runtime_error("grouped_conv_split: q8 requires H % 32 == 0");
+  const Out out = split_out(L, rows, H, q8);
+  launch_dependent(k_grouped_conv_split, dim3(ceil_div(H, 256), rows), dim3(256), L, x, ldx, delta, ld_delta, base, H,
+                   taps, group, out);
+}
+
+void grouped_conv_add_rmsnorm(const float* x, int ldx, const float* delta, int ld_delta, const float* base, int H,
+                              int taps, int group, float* y, int ldy, int rows, const float* norm_w, float norm_offset,
+                              float norm_eps, int norm_from, int norm_rows, float* norm_y, int ld_norm,
+                              const Launch& L, bool stage, bool q8) {
+  if (rows <= 0) return;
+  if (stage && q8 && H % 32 != 0) throw std::runtime_error("grouped_conv_add_rmsnorm: q8 requires H % 32 == 0");
+  if (stage && norm_y && ld_norm != H)
+    throw std::runtime_error("grouped_conv_add_rmsnorm: staged norm_y requires ld_norm == H");
+  Out o{norm_y, nullptr, nullptr, nullptr};
+  if (stage && norm_rows > 0) {
+    o = split_out(L, norm_rows, H, q8);
+    o.also = norm_y;
+  }
+  launch_dependent(k_grouped_conv_add_rmsnorm, dim3(rows), dim3(512), L, x, ldx, delta, ld_delta, base, H, taps, group,
+                   y, ldy, norm_w, norm_offset, norm_eps, norm_from, norm_rows, o, ld_norm);
+}
+
 void selector_walk(const DevParams* P, const int* cand, const float* unary, int k, const float* hid, int rank,
                    const bf16* pred, const bf16* succ, int width, const int* oracle, int* drafts, cudaStream_t st,
-                   float softcap, int softcap_mode, const DevGen* G) {
+                   float softcap, int softcap_mode, const DevGen* G, float* prob_out, float* margin_out) {
   if (k < 1 || k > kWalkMax || width < 1 || width > FLYX_MAX_WIDE_ROWS)
     throw std::runtime_error("selector_walk: candidates or width out of range");
   k_selector_walk<<<1, 32 * std::min(k, 32), 0, st>>>(P, cand, unary, k, hid, rank, pred, succ, width, oracle,
-                                                      drafts, softcap, softcap_mode, G);
+                                                      drafts, softcap, softcap_mode, G, prob_out, margin_out);
 }
 
 namespace {

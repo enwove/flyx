@@ -225,6 +225,29 @@ void adaptive_bucket_ewma_eliminates_cost_cliff() {
   s.update_costs({7.0, 9.0, 10.0, 11.0, 13.0, 15.0}, 7.0);
   check(std::fabs(s.bucket_cost(3) - 11.0) < 1e-3 && std::fabs(s.bucket_cost(5) - 13.0) < 1e-3,
         "clear_cost_observations resets per-bucket EWMA cleanly after rebalance");
+
+  // Outlier resilience: two cold-expert spikes on w=3 must not drag well-observed w=5 upward (weighted PAVA)
+  // and must decay back toward prior when w=3 goes unobserved on subsequent rounds (idle decay).
+  ConfidenceStopper sp;
+  const std::vector<double> smooth = {6.8, 8.1, 9.1, 9.9, 11.2, 12.5};
+  sp.configure(ws, smooth, 6.8);
+  for (int i = 0; i < 20; ++i) {
+    sp.observe(1, 0, nullptr, nullptr, 8.1, true);
+    sp.observe(2, 1, nullptr, nullptr, 9.1, true);
+    sp.observe(5, 4, nullptr, nullptr, 11.2, true);
+    sp.observe(7, 6, nullptr, nullptr, 12.5, true);
+  }
+  sp.observe(3, 2, nullptr, nullptr, 18.0, true);
+  sp.observe(3, 2, nullptr, nullptr, 18.0, true);
+  const double c3_after_spike = sp.bucket_cost(3);
+  const double c5_after_spike = sp.bucket_cost(5);
+  check(c5_after_spike < 11.8 && c3_after_spike <= c5_after_spike,
+        "weighted PAVA prevents noisy w=3 spike from dragging well-observed w=5 upward (w3=" +
+            std::to_string(c3_after_spike) + ", w5=" + std::to_string(c5_after_spike) + ")");
+  for (int i = 0; i < 60; ++i) sp.observe(2, 1, nullptr, nullptr, 9.1, true);
+  check(sp.bucket_cost(3) < c3_after_spike - 0.3 && sp.bucket_cost(3) < sp.bucket_cost(5),
+        "idle decay recovers spiked w=3 toward prior instead of permanently starving it (" +
+            std::to_string(c3_after_spike) + " -> " + std::to_string(sp.bucket_cost(3)) + ")");
 }
 
 void platt_calibrator_converges_and_falls_back() {

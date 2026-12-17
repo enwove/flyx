@@ -70,19 +70,32 @@ bool pool_layout_fixed_kind(interfaces::ObjectKind kind);
 // (row_result, feature_tap, staging, graph).  Zero-byte objects get no slot.  No slot is dual_copy until tag_dual_copy.
 PoolLayout build_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request);
 
-// Incremental O(delta) update of a previous decode pool layout: keeps unchanged slots at their exact previous offsets,
-// closes same-size interior holes from the tail when needed, and best-fit places incoming objects within
-// `ceiling_bytes` (0 = max(prev.end_bytes, packed sum)), falling back to a fresh build_pool_layout if needed.
+// Room a decode pool may take past the bytes its plan packs, so that an expert swap on a pool filled to within a few
+// MiB places its incoming objects in holes and at the tail instead of moving the slots that stay (update_pool_layout's
+// hard ceiling).  One of each routed layer's largest experts (`largest_expert_bytes`: an entry per layer that routes
+// experts), each at the slot alignment: the holes a swap leaves are filled by size, and what finds no hole is the
+// experts a layer gains past the ones it gave up, placed among other layers' sizes.  The steady decode budget and the
+// sessions' room leave it out, so the pool's extent stays inside the device memory the plan was given.  On
+// Qwen4-35B-A3B (40 layers of 1.86-2.23 MiB experts) it is 80 MiB; the most its swaps on a 16 GB card needed was 64.
+uint64_t decode_pool_fragment_bytes(const std::vector<uint64_t>& largest_expert_bytes);
+
+// Incremental update of a previous decode pool layout: keeps unchanged slots at their exact previous offsets and
+// places the incoming objects around them, moving no kept slot where it can.  In order: best fit within
+// `ceiling_bytes` (0 = max(prev.end_bytes, packed sum)); the holes filled by size within it, then within
+// `hard_ceiling_bytes` (0 or below the ceiling: none); same-size interior holes closed from the tail; a bounded tail
+// slide; and last the longest prefix of kept slots that stays put with the rest packed above it (within the hard
+// ceiling).  A fresh build_pool_layout only where the packed sum passes the ceiling.
 PoolLayout update_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request,
-                              const PoolLayout* prev, uint64_t ceiling_bytes = 0);
+                              const PoolLayout* prev, uint64_t ceiling_bytes = 0, uint64_t hard_ceiling_bytes = 0);
 
 // Lays out prefill-resident objects: persistent state and fixed_va stay fixed; any packable resident weight already in
 // `decode_layout` at offset >= align_up(arena_bytes, alignment) stays in-place (0 copies); remaining packable weights
 // pack at aligned offsets >= arena_bytes (preferring gaps outside surviving decode slots below decode_layout.end_bytes).
 // When `ceiling_bytes > 0` and appending remaining weights would exceed `ceiling_bytes`, tries a bounded low-prefix
 // slide into interior gaps inside [floor, ceiling_bytes) so prefill stays within the existing pool without a full
-// repack. Only falls back to a full dense pack from `floor` when `hard_ceiling_bytes > 0` and the layout still
-// exceeds `hard_ceiling_bytes`.
+// repack. When `hard_ceiling_bytes > 0` and the layout still exceeds it, the layout within it that leaves the most
+// decode bytes in place of: the longest prefix of the in-place weights kept with the rest packed above it from
+// `floor`; the shortest prefix of them moved into the gaps the rest leaves; a full dense pack from `floor`.
 PoolLayout build_prefill_resident_slots(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request,
                                         uint64_t arena_bytes, const PoolLayout* decode_layout = nullptr,
                                         uint64_t ceiling_bytes = 0, uint64_t hard_ceiling_bytes = 0);

@@ -111,6 +111,12 @@ class PlanAllocator {
   // their set_resource_plan, so a failed or throwing external call leaves the state unknown too.
   void invalidate() noexcept;
 
+  // The room a decode pool may take past what its plan packs (plan::decode_pool_fragment_bytes), which the caller's
+  // steady decode budget leaves out: prepare() adds it to a decode pass's device budget, both for the layout's hard
+  // ceiling and for the padded-need check that repacks a layout whose holes no longer fit. 0: none (a decode layout's
+  // holes come out of its budget's spare alone).
+  void set_decode_pool_fragment_bytes(uint64_t bytes) { decode_pool_fragment_bytes_ = bytes; }
+
   // Seed session-wide pinned and off-GPU weight keys (from load-time decode layout) so prefill passes never
   // re-tier host_read decode weights to pageable or drop host copies needed when transitioning back to decode.
   void seed_session_keys(const std::unordered_set<uint64_t>& pinned_keys,
@@ -275,6 +281,7 @@ class PlanAllocator {
   std::unordered_map<uint64_t, ActivePoolSlot> decode_pool_slots_;
   std::unordered_set<uint64_t> fixed_va_weight_keys_;
   uint64_t decode_pool_end_bytes_ = 0;
+  uint64_t decode_pool_fragment_bytes_ = 0;  // set_decode_pool_fragment_bytes
   uint64_t decode_pool_hash_ = 0;
   void recompute_decode_pool_hash();
 

@@ -47,6 +47,7 @@
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/host_keep.h"
 #include "core/plan/pageable_stage.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/walk_projection.h"
@@ -2409,7 +2410,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
         return fail_load("the committed sessions' bills at the end of the load: " + bills_why);
       plan::SessionRoomInputs base;
       base.total = live.total;
-      base.free = live.free;
+      // Less the room the decode pool may still grow into (decode_pool_fragment_room): an expert swap's, not a
+      // session's.
+      base.free = live.free - std::min(live.free, decode_pool_fragment_room());
       base.reserve =
           session_keep(live.total, opt_.vram_reserve, live.reserve_floor, device_.reserve_floor, live.granularity)
               .session;
@@ -3143,6 +3146,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     has_full_width_sample_ = true;
   }
   plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
+  {
+    const uint64_t frag = decode_pool_fragment_room();
+    plan_allocator_.set_decode_pool_fragment_bytes(frag);
+    if (opt_.verbose && frag > 0)
+      log::info("flyx: decode pool room past its plan for expert swaps: %.1f MiB", double(frag) / double(1ull << 20));
+  }
   auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool include_lent,
                             const plan::BudgetForShapeQueryFn& budget_for_shape = {}) {
     exec::AllocateRequest areq;
@@ -4003,7 +4012,10 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
         session_keep(mi.total, opt_.vram_reserve, mi.reserve_floor, device_.reserve_floor, mi.granularity);
     device_wddm = keep.wddm;
     const uint64_t kept = keep.kept;
-    const uint64_t pad = plan::steady_headroom_pad(kept, keep.wddm, shape.rows == 0);
+    // A decode budget also leaves out the room its pool may take past what the plan packs
+    // (decode_pool_fragment_room): the PlanAllocator lets a decode layout use it on top of this budget.
+    const uint64_t frag = shape.rows == 0 ? decode_pool_fragment_room() : 0;
+    const uint64_t pad = plan::steady_headroom_pad(kept, keep.wddm, shape.rows == 0) + frag;
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
     if (opt_.verbose && shape.rows == 0)
@@ -4305,6 +4317,22 @@ int Engine::unified_decode_round_width() const {
     if (plans_.drafters[i] >= 0 && plans_.widths[i] > max_w) max_w = plans_.widths[i];
   }
   return std::min(max_w, 4);
+}
+
+uint64_t Engine::decode_pool_fragment_room() const {
+  if (!model_) return 0;
+  const flyx_model_desc& d = model_->desc();
+  std::vector<uint64_t> largest;  // per routed block: an expert's bytes (its share of each expert tensor)
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const auto& b = d.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE || b.moe.n_experts <= 1) continue;
+    uint64_t bytes = 0;
+    for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down})
+      if (w >= 0 && w < d.n_weights && d.weights[w].t)
+        bytes += (uint64_t(d.weights[w].t->nbytes) + uint64_t(b.moe.n_experts) - 1) / uint64_t(b.moe.n_experts);
+    largest.push_back(bytes);
+  }
+  return plan::decode_pool_fragment_bytes(largest);
 }
 
 int Engine::default_expert_group_size() const {

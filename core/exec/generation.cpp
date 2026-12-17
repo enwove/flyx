@@ -317,6 +317,9 @@ bool Generation::admit(bool wait) {
       end_keep_ = keep_ == n_;
       replayed_first_ = true;
       pos_ = n_;
+      if (e_->options().lookup && !e_->lookup_widths().empty() && !req_.prefill_only &&
+          !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
+        s_->rounds().warm_lookup(s_->tokens());
       phase_ = Phase::kFinishPrefill;
       return true;
     }
@@ -738,6 +741,9 @@ bool Generation::prefill(bool wait) {
   end_keep_ = (crossed >= 0 && crossed == keep_) || keep_ == n_;
   s_->advanced(prompt, n_, media);
   if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
+  if (e_->options().lookup && !e_->lookup_widths().empty() && !req_.prefill_only &&
+      !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty())
+    s_->rounds().warm_lookup(s_->tokens());
   g_.mask = nullptr;  // rounds run unmasked unless a token has to be chosen again
   phase_ = Phase::kFinishPrefill;
   return true;

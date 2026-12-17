@@ -47,7 +47,8 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
 void head_gemm(const HeadBlock& h, const RowView& v, int n, const KernelOptions& ko, const float* in = nullptr);
-void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, const KernelOptions& ko, bool x16 = false);
+void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, const KernelOptions& ko, bool x16 = false,
+                 bool fused = false);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
 struct DraftPickScratch {
@@ -126,8 +127,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
 void ple_layer(const Pass& ps, const PleBlock& b, bool fused = false);
 void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
-// A prefill MoE's sum left for the HC SCATTER after it (ResState::pending_moe), written to x (moe_sum_slots_shared);
-// nothing where none is pending.  flush_pending_hc_scatter does it first.
+// A pending MoE sum left for the HC SCATTER / MIX after it (ResState::pending_moe for prefill down16, or
+// ResState::pending_moe_sum for decode down_buf), written to x (moe_sum_slots_shared); nothing where none is pending.
 void flush_pending_moe_sum(const Pass& ps);
 // Whether a pass of plan p may keep its hyper-connection streams in bf16 (regions/layers.cpp hc_wide16_pass): the
 // model has HC blocks, no MTP layer (whose context and drafts read the streams in float32), and every HC and PLE

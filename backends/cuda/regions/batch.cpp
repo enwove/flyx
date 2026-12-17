@@ -135,7 +135,7 @@ void head_rows(const BatchPass& bp, const HeadBlock& h) {
   flyx_bmodel* m = lead->m;
   const int V = h.vocab;
   cudaStream_t st = v.L.st;
-  head_logits(h, v, 0, bp.rows, m->opt.kernels);
+  head_logits(h, v, 0, bp.rows, m->opt.kernels, false, m->opt.fusion);
   for (size_t i = 0; i < bp.seq.size(); ++i) {
     const Pass& ps = bp.seq[i];
     flyx_seq* s = ps.s;

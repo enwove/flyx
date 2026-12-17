@@ -2993,6 +2993,35 @@ void test_expert_heat_empirical_prior_and_james_stein() {
     single[3] = 1;
     CHECK(ExpertHeatTable::active_decode_weight(single, p0) == 0.0);
   }
+
+  // d) An empirical decode prior applies a stronger shrinkage pseudocount (4096) to in-flight decode counts so an
+  //    opening phase (~460 tokens = 3680 routes) cannot immediately overwrite 90% of a measured multi-million-route
+  //    profile, while a sustained shift (32K routes) still adapts.
+  {
+    std::vector<int> rank(kE);
+    for (int e = 0; e < kE; ++e) rank[size_t(e)] = e;
+    std::stable_sort(rank.begin(), rank.end(), [&](int a, int b) { return p0[size_t(a)] > p0[size_t(b)]; });
+    std::vector<double> p_shift = p0;
+    for (int j = kResident; j < kResident + 40; ++j) p_shift[size_t(rank[size_t(j)])] *= 5.0;
+    double norm = 0.0;
+    for (double x : p_shift) norm += x;
+    for (double& x : p_shift) x /= norm;
+
+    ExpertHeatTable emp, decl;
+    emp.set_layer_prior(0, profile, /*empirical_decode=*/true);
+    decl.set_layer_prior(0, profile, /*empirical_decode=*/false);
+    const std::vector<uint64_t> opening = heat_multinomial(p_shift, 3680, 3001);
+    (void)emp.observe_active_decode(0, opening);
+    (void)decl.observe_active_decode(0, opening);
+    const double w_emp = emp.layer_stats(0).active_decode_weight;
+    const double w_decl = decl.layer_stats(0).active_decode_weight;
+    CHECK(w_emp <= 3680.0 / (3680.0 + 4096.0) + 1e-12);
+    CHECK(w_emp < w_decl - 0.25);
+
+    const std::vector<uint64_t> sustained = heat_multinomial(p_shift, 32768, 3002);
+    (void)emp.observe_active_decode(0, sustained);
+    CHECK(emp.layer_stats(0).active_decode_weight > 0.75);
+  }
 }
 
 constexpr uint32_t kR4WeightClasses =

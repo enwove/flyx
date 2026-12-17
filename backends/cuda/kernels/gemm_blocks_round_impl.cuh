@@ -440,7 +440,6 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
     __trap();
   } else {
 #endif
-  if constexpr (!GLU) pdl_trigger();  // round_glu: at its block's last pass
   constexpr bool MINS = kTypeMins<F> || kTypeMins<Fn> || kTypeMins<Fn2>;
   __shared__ typename F::Local local;
   __shared__ typename LocalOf<Fn>::type local_next;
@@ -467,6 +466,7 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
   constexpr bool EARLY = R <= 4;
   if (EARLY && first < N) cols.start(W, D, N, units, first);
   pdl_wait();  // the rows come from the kernel before
+  if constexpr (!GLU) pdl_trigger();  // round_glu: at its block's last pass
   if constexpr (STAGED == 2) {  // the rows a window of K at a time (this function returns from in there)
     static_assert(std::is_void_v<Fn>, "windows: one run");
     round_windows<F, R, C, U, NW, P>(T, local, A, dA, sA, W, D, N, K, y, ldy, rows, accumulate, cols, warp, warps,
@@ -621,7 +621,6 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
     __trap();
   } else {
 #endif
-  pdl_trigger();
   using S = MmaSmem<F, R, CT>;
   // BPW: blocks a warp takes a span; E: the sums a lane holds a stream (rows g, g + 8 with R 16; columns 2 t, 2 t + 1)
   constexpr int GROUPS = F::kValues / 32, BPW = 8 / GROUPS, SUB = F::kSub, E = S::E;
@@ -633,6 +632,7 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
   const int g = lane >> 2, t = lane & 3;
   const int blocks = K / F::kValues, tiles = (N + 8 * CT - 1) / (8 * CT);
   pdl_wait();  // the rows come from the kernel before
+  pdl_trigger();
   for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
     const int n0 = tile * 8 * CT + ct * 8, n = min(n0 + g, N - 1);  // a column past N: the last one's bytes, not written
     const uint8_t* wn = W + size_t(n) * blocks * F::kStride;
@@ -747,7 +747,6 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
     __trap();
   } else {
 #endif
-  pdl_trigger();
   using S = MmaSmem<F, R, CT, true>;
   // BPW: blocks a warp takes a span; NT: MMAs of 8 rows; E: the sums a lane holds a stream (columns g, g + 8 x rows
   // 2 t, 2 t + 1, of each 8 rows)
@@ -760,6 +759,7 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
   const int g = lane >> 2, t = lane & 3;
   const int blocks = K / F::kValues, tiles = (N + 16 * CT - 1) / (16 * CT);
   pdl_wait();  // the rows come from the kernel before
+  pdl_trigger();
   for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {
     const int n0 = tile * 16 * CT + ct * 16;
     // columns g and g + 8 (a column past N: the last one's bytes, not written)
@@ -935,7 +935,6 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
     __trap();
   } else {
 #endif
-  pdl_trigger();
   static_assert(!COLS || R == 8, "the columns' kernel: rounds of up to 8 rows");
   // BPW: blocks a warp takes a span; E: the sums a lane holds a stream (rows g, g + 8 with R 16; columns 2 t, 2 t + 1;
   // COLS: columns g, g + 8, rows 2 t, 2 t + 1); TW: a tile's columns
@@ -984,6 +983,7 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
     if (k < items) load(k / spans, k % spans, raw[k], rs[k]);
   SplitTables<F, BIG>::fill(T, local);
   pdl_wait();  // the rows come from the kernel before
+  pdl_trigger();
   // The set's rows, once: span j's groups 8 q .. 8 q + 7 (their first halves, then their second, as k_stage_q8_round
   // lays a span out: round_q8_at); absent rows and groups past K: zeros (their sums are never written).
   for (int i = tid; i < R * spans * 16; i += 32 * NW) {
@@ -1409,7 +1409,6 @@ k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA
     __trap();
   } else {
 #endif
-  pdl_trigger();
   using WT = WarpsType<F>;
   static_assert(WT::kTakes && F::kValues == 256 && Q % 4 == 0, "k_round_blocks_warps: blocks of 256, 4 or 8 streams");
   constexpr int PARTS = 32 / Q, PACKS = R / 8, E = 4 * PACKS, SUB = F::kSub;
@@ -1430,6 +1429,7 @@ k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA
     for (int h = 0; h < 2; ++h) w[h] = WT::template load<Q>(W, D, col_at(blockIdx.x, h) + q, G0, t);
   }
   pdl_wait();  // the rows come from the kernel before
+  pdl_trigger();
   // The blocks stay and take the tiles in turn (round_grid).
 #pragma unroll 1
   for (int tile = blockIdx.x; tile < tiles; tile += gridDim.x) {

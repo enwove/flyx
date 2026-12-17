@@ -1482,6 +1482,67 @@ void test_pool_padding_obeys_live_budget() {
   CHECK(f.alloc.prepare(r).already_active);
 }
 
+// The decode pool's room past its budget (set_decode_pool_fragment_bytes, which the steady decode budget leaves out):
+// a decode layout whose holes it covers keeps every slot in place and stays bound round after round, while holes
+// past the budget plus that room still give way to a compact layout.
+void test_decode_pool_room_counts_against_padding() {
+  constexpr uint64_t weights = 44 * kMiB;
+  const UnifiedPlan wide = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD005);
+  const UnifiedPlan small = make_plan(1, 1, {0, 1}, true, 0xD006);
+  for (const uint64_t room : {uint64_t(16 * kMiB), uint64_t(8 * kMiB)}) {
+    Fixture f;
+    f.alloc.set_decode_pool_fragment_bytes(room);
+    CHECK(f.alloc.prepare(f.req(&wide)).ok);
+    const uint64_t wide_end = f.mock.pool_end;
+    const auto wide_bound = f.mock.bound;
+    AllocateRequest r = f.req(&small);
+    r.device_budget_ceiling_bytes = need_device(small.walk_result);
+    CHECK(f.alloc.prepare(r).ok);
+    if (room == 16 * kMiB) {
+      CHECK(f.mock.pool_end == wide_end && wide_end > weights - 16 * kMiB);
+      for (const auto& [key, o] : f.mock.bound) {
+        if (o.pool_offset == FLYX_RES_FIXED_VA) continue;
+        const auto was = wide_bound.find(key);
+        CHECK(was != wide_bound.end() && was->second.pool_offset == o.pool_offset);
+      }
+    } else {
+      CHECK(f.mock.pool_end <= weights - 16 * kMiB + room);
+    }
+    const auto again = f.alloc.prepare(r);
+    CHECK(again.ok && again.already_active);
+  }
+}
+
+// The budget published to the backend is the limit the layout was placed under: a decode pool that keeps a slot in its
+// swap room past the budget is admitted by the backend too, while a prefill pass gets no room on top of its budget.
+void test_decode_pool_room_published_to_backend() {
+  {
+    Fixture f;
+    f.alloc.set_decode_pool_fragment_bytes(16 * kMiB);
+    const UnifiedPlan p = make_plan(1, 1, {0, 1, 2, 3}, true, 0xD007);
+    PoolLayout old;
+    old.slots.push_back({tiny_ids().embed, 56 * kMiB, 4 * kMiB, true});
+    old.end_bytes = 60 * kMiB;
+    f.alloc.seed_decode_pool_layout(*p.manifest, old);
+    AllocateRequest r = f.req(&p);
+    r.device_budget_ceiling_bytes = need_device(p.walk_result);
+    CHECK(f.alloc.prepare(r).ok);
+    CHECK(f.mock.pool_end <= f.mock.last_device_budget_bytes);
+    CHECK(f.mock.last_device_budget_bytes == r.device_budget_ceiling_bytes + 16 * kMiB);
+  }
+  {
+    Fixture f;
+    f.alloc.set_decode_pool_fragment_bytes(16 * kMiB);
+    const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xB121);
+    BudgetProbe probe;
+    probe.answer = device_budget(100 * kMiB);
+    AllocateRequest r = f.req(&pf);
+    r.budget_for_shape = probe.fn();
+    r.device_budget_ceiling_bytes = 80 * kMiB;
+    CHECK(f.alloc.prepare(r).ok && f.mock.last_device_budget_bytes == 80 * kMiB);
+  }
+}
+
 // Prefill on a roomy device raises soft_ceil (clamped to hard_ceil) when displaced decode slots exceed interior
 // holes above floor, keeping non-overlapping stationary decode weights at their exact decode offsets instead of
 // cascading a full-pool slide.
@@ -1605,6 +1666,8 @@ int main() {
   test_live_host_tier_feedback_prevents_tier_mismatch();
   test_device_budget_bytes_forwarded_to_backend();
   test_pool_padding_obeys_live_budget();
+  test_decode_pool_room_counts_against_padding();
+  test_decode_pool_room_published_to_backend();
   test_prefill_stationary_soft_ceil_no_cascade();
   test_multi_session_batched_decode_fast_path();
   return flyx::test::finish("plan_allocator_facts_test");
