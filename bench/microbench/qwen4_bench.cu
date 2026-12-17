@@ -269,11 +269,11 @@ struct Q8Shape {
   const char* name;
   int N, K, count;  // count: the model's layers (or HC blocks) with this projection
 };
-// Qwen4-35B-A3B's Q8_0 dense projections in its NVFP4 file.
+// Qwen4-35B-A3B NVFP4. Time the stacked Q8_0 projections as launched, including the GDN scalars and K/V.
 constexpr Q8Shape kQ8Shapes[] = {
-    {"gdn_in", 12288, 2048, 30},     // a GDN layer's qkv | z | b | a
-    {"out_proj", 2048, 4096, 40},    // GDN and attention out projections
-    {"attn_q", 8192, 2048, 10},      // a full-attention layer's q | gate
+    {"gdn_in", 12288 + 2 * 32, H, 30},    // qkv | z | b | a
+    {"out_proj", H, 4096, 40},            // GDN and attention out projections
+    {"attn_qkv", 8192 + 2 * 512, H, 10},  // (q | gate) | k | v
     {"hc_up", kWide, kRank, 80},     // a HC block's up projection
     {"hc_down_inj", kRank + kStreams, kWide, 80},  // a HC block's stacked down | inject
     {"shexp_gu", 1024, 2048, 40},    // the shared expert's gate | up
