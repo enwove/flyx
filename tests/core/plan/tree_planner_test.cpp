@@ -276,7 +276,7 @@ void test_worked_example() {
   ResidencyDecision pass;
   pass.device = 0;
   pass.group_k = {0, 0, 0};
-  pass.group_host = {0, 0, 0};
+  pass.group_cold = {0, 0, 0};
   ResidencyDecision steady = pass;
   steady.group_k = {4, 2, 2};
   const LiveTables live = build_live_tables(idx.tree(), hw.topo, real.copy_sets, SingleGpuIds::kDevice, {});
@@ -466,7 +466,7 @@ void test_loop_dedupe() {
   all.device = 1;
   all.leaf_place.assign(t.leaves.size(), uint8_t(LeafPlace::kResident));
   all.group_k = {8};
-  all.group_host = {0};
+  all.group_cold = {0};
   ResidencyDecision none = all;
   none.leaf_place.assign(t.leaves.size(), uint8_t(LeafPlace::kStreamed));
   none.group_k = {0};
@@ -699,12 +699,21 @@ void test_hetero_multi_gpu() {
   check(quiet.feasible && loud.feasible && loud.total_ms > quiet.total_ms,
         fmt("NV's background H2D slows AMD's streamed encoder (%.2f -> %.2f ms)", quiet.total_ms, loud.total_ms));
 
-  // The pinned inequality sums both cards: the NVIDIA model's pinned weights leave no room for AMD's.
+  // The pinned inequality sums both cards: the NVIDIA model's pinned weights leave no room for AMD's.  The AMD card
+  // holding the whole encoder never reads its pinned copies, so they go to pageable memory (no stage, no ring).
   RealProbe pinned_full = real;
   HostSpaceDemand nv_part;
   nv_part.pinned_weight_bytes = 48 * kGiB;
   pinned_full.other_host_parts.push_back(nv_part);
-  const Plan full = plan(vision, hw, pinned_full, f, req);
+  const Plan mirrors = plan(vision, hw, pinned_full, f, req);
+  check(mirrors.feasible && mirrors.device == 2 && mirrors.spill_bytes > 0 && mirrors.spill_cold_bytes == 0,
+        fmt("pinned full: the resident encoder's host mirrors spill to pageable memory (%.0f MiB)",
+            double(mirrors.spill_bytes) / double(kMiB)));
+  // A streamed encoder reads its cold weights from pinned memory or through the staging ring, both pinned: refused.
+  RealProbe streamed_full = busy;
+  streamed_full.background_transfers.clear();
+  streamed_full.other_host_parts.push_back(nv_part);
+  const Plan full = plan(vision, hw, streamed_full, f, req);
   check(!full.feasible && full.space.failed_inequality == 2, "shared pinned across both GPUs refuses the plan");
 
   // A weight only on the NVIDIA card reaches the AMD card through host memory.
@@ -794,7 +803,432 @@ void test_qwen_scale() {
   std::printf("  fast hit (rows = 1, layout holds): %.3f us\n", us);
 }
 
+
+// ---- 8. exact touch tables, in-place reads, the moves a layout change pays ----
+
+// A group's touch tables against the closed form: an expert (an entry of G of them, sharing its bytes) is touched by R
+// rows of top_k independent routes with 1 - (1 - p)^(R top_k); the all-resident cliff is the product of the misses.
+void test_touch_tables() {
+  TreeIndex::Builder b;
+  MoeSpec g;
+  g.top_k = 2;
+  g.expert_bytes = {4 * kMiB, 3 * kMiB, 6 * kMiB, 1 * kMiB, 1 * kMiB};
+  g.heat = {8, 4, 2, 1, 0.5};
+  g.expert_count = {1, 1, 2, 1, 1};
+  const TreeIndex idx = b.finish(b.sequence({b.moe(g)}));
+  const MoeGroup& grp = idx.tree().groups[0];
+  const auto& ex = idx.tree().experts;
+  auto exact = [&](int k, double rows, bool bytes) {
+    double s = 0.0;
+    for (int j = k; j < grp.count; ++j) {
+      const ExpertEntry& e = ex[size_t(grp.first + j)];
+      const double t = 1.0 - std::pow(1.0 - e.p_single(), rows * grp.top_k);
+      s += (bytes ? double(e.bytes) : double(e.expert_count)) * t;
+    }
+    return s;
+  };
+  auto exact_all_hit = [&](int k, double rows) {
+    double p = 1.0;
+    for (int j = k; j < grp.count; ++j) {
+      const ExpertEntry& e = ex[size_t(grp.first + j)];
+      p *= std::pow(1.0 - e.p_single(), rows * grp.top_k * e.expert_count);
+    }
+    return p;
+  };
+  bool bytes_ok = true, count_ok = true, hit_ok = true, monotone = true;
+  for (int k = 0; k <= grp.count; ++k) {
+    double prev = -1.0;
+    for (double r : {1.0, 2.0, 3.0, 5.0, 8.0, 16.0, 32.0, 1024.0, 65536.0}) {
+      bytes_ok = bytes_ok && near(grp.touched_suffix_bytes(k, r), exact(k, r, true), 1e-9);
+      count_ok = count_ok && near(grp.touched_suffix_experts(k, r), exact(k, r, false), 1e-9);
+      hit_ok = hit_ok && near(grp.p_all_hit(k, r), exact_all_hit(k, r), 1e-9);
+      monotone = monotone && grp.touched_suffix_bytes(k, r) >= prev;
+      prev = grp.touched_suffix_bytes(k, r);
+    }
+  }
+  check(bytes_ok, "touched bytes: exact at every rows to 16 and at the grid's powers of two");
+  check(count_ok, "touched experts: an entry of 2 experts counts each of them");
+  check(hit_ok, "the all-resident cliff: exact, O(1) at any rows");
+  check(monotone, "touch grows with rows");
+  const double mid = grp.touched_suffix_bytes(1, 3000.0);
+  check(mid >= grp.touched_suffix_bytes(1, 2048.0) && mid <= grp.touched_suffix_bytes(1, 4096.0),
+        "between grid points the table interpolates within its neighbours");
+  check(grp.p_all_hit(grp.count, 1e6) == 1.0 && grp.touched_suffix_bytes(grp.count, 7.0) == 0.0,
+        "all resident: nothing cold is touched, the cliff is 1");
+  check(grp.p_all_hit(0, 1.0) < grp.p_all_hit(2, 1.0) && grp.p_all_hit(2, 1.0) < 1.0,
+        "a longer resident prefix raises the chance a round touches nothing cold");
+}
+
+// A step's leaf reads: a speculative round reads a head once a draft step (multiplier), a drafter nothing without
+// speculation (0), an embedding its gathered rows (fraction); a weight no step reads is worth nothing held.
+void test_leaf_reads() {
+  TreeIndex::Builder b;
+  LeafSpec head;
+  head.name = "head";
+  head.weight_bytes = 100 * kMiB;
+  head.kind = interfaces::ObjectKind::head_weights;
+  LeafSpec drafter = head;
+  drafter.name = "drafter";
+  drafter.kind = interfaces::ObjectKind::drafter_weights;
+  const int h = b.leaf(head), d = b.leaf(drafter);
+  TreeIndex idx = b.finish(b.sequence({h, d}));
+  const int head_obj = idx.tree().leaves[0].obj, drafter_obj = idx.tree().leaves[1].obj;
+  check(idx.set_leaf_reads(head_obj, 3.0, 0.25), "a leaf's reads are set by its object");
+  const TreeLeaf& hl = idx.tree().leaves[0];
+  check(near(hl.read_bytes(), 75.0 * kMiB) && near(hl.pull_bytes(), 25.0 * kMiB),
+        "3 reads of a quarter: 75 MiB read in place, 25 MiB pulled once");
+
+  // Room for one of the two: the read one is kept, the unread one is worth nothing.
+  idx.set_leaf_reads(head_obj, 3.0, 1.0);
+  idx.set_leaf_reads(drafter_obj, 0.0, 1.0);
+  check(idx.tree().leaves[1].pull_bytes() == 0.0, "an unread drafter pulls nothing");
+  const HardwareProbe hw = machine(16 * kGiB);
+  RealProbe real = real_for(idx, bits({SingleGpuIds::kHostPinned}), 160 * kMiB);
+  RequestShape req;
+  req.rows = 1;
+  req.next_expected_rows = 1;
+  req.graph_reuse_hint = 1 << 20;
+  const Plan p = plan(idx, hw, real, Formula{}, req);
+  if (!p.feasible) {
+    check(false, ("leaf reads: the plan is refused: " + p.refusal).c_str());
+    return;
+  }
+  const CopySet dev = bits({SingleGpuIds::kDevice});
+  check(p.feasible && (p.target_copy_sets[size_t(head_obj)] & dev) && !(p.target_copy_sets[size_t(drafter_obj)] & dev),
+        "the head read 3 times a round is resident, the unread drafter is not");
+  check(p.object_density[size_t(head_obj)] > 0.0 && p.object_density[size_t(drafter_obj)] == 0.0,
+        "densities: the head saves, the drafter saves nothing");
+
+  MoeSpec g;
+  g.expert_bytes = {kMiB, kMiB};
+  TreeIndex::Builder b2;
+  TreeIndex moe = b2.finish(b2.sequence({b2.moe(g)}));
+  check(!moe.set_leaf_reads(0, 2.0, 1.0), "an expert is no leaf: its reads come from its touch chance");
+}
+
+HardwareProbe machine_mapped(uint64_t device_bytes, double mapped_bps, VmmGranuleCost vmm = {}) {
+  using I = SingleGpuIds;
+  SingleGpuParams p;
+  p.device_bytes = device_bytes;
+  p.pinned_bytes = 32 * kGiB, p.pageable_bytes = 64 * kGiB, p.disk_bytes = 2000 * kGiB;
+  p.h2d_bps = p.d2h_bps = 53e9;
+  p.mapped_read_bps = mapped_bps;
+  p.stage_bps = 20e9;
+  p.disk_bps = 7e9;
+  p.host_ddr_bps = 80e9;
+  p.h2d_overhead_ms = p.d2h_overhead_ms = 0.005;
+  p.device_vmm_cost = vmm;
+  HardwareProbe hw;
+  hw.topo = make_single_gpu_topology(p);
+  hw.devices.push_back(gpu_device("NV0", I::kDevice, 155e9, 896e9, 0.005));
+  return hw;
+}
+
+// Cold experts read in place (each slice's kernels read the touched bytes over PCIe, nothing held) or streamed (each
+// pass pulls them into the arena): in place wins a narrow step, streaming a wide one, and the choice switches once.
+void test_cold_mode_crossover() {
+  // The in-place read a little faster than a copy (no copy engine, no transfer overhead) but paid by every slice's
+  // kernels, the copy once a pass.
+  const TreeIndex idx = TreeIndex::synthetic(small_model());
+  const HardwareProbe hw = machine_mapped(4 * kGiB, 60e9);
+  const RealProbe real = real_for(idx, bits({SingleGpuIds::kHostPinned}), 1536 * kMiB);
+  Formula f;
+  int prev_mode = -1, switches = 0;
+  std::string modes;
+  for (int rows : {1, 5, 32, 128, 4096, 32768}) {
+    RequestShape req;
+    req.rows = rows;
+    req.max_ctx = 40960;
+    req.max_slice_rows = 512;
+    req.next_expected_rows = 0;
+    req.graph_reuse_hint = 1;
+    const Plan p = plan(idx, hw, real, f, req);
+    check(p.feasible, fmt("rows = %.0f: feasible", rows));
+    int mode = -1;
+    bool one_mode = true;
+    for (size_t g = 0; g < p.group_cold.size(); ++g) {
+      if (p.group_resident[g] >= idx.tree().groups[g].count) continue;
+      if (mode < 0) mode = p.group_cold[g];
+      one_mode = one_mode && p.group_cold[g] == mode;
+    }
+    check(one_mode && mode >= 0, fmt("rows = %.0f: one cold mode for the step's cold experts", rows));
+    if (rows == 1) check(mode == int(ColdMode::kHostRead), "rows = 1: cold experts read in place");
+    if (rows >= 4096) check(mode == int(ColdMode::kStreamed), fmt("rows = %.0f: cold experts streamed", rows));
+    if (prev_mode >= 0 && mode != prev_mode) ++switches;
+    prev_mode = mode;
+    modes += std::to_string(rows) + (mode == int(ColdMode::kHostRead) ? ":in-place " : ":streamed ");
+  }
+  check(switches >= 1, "in place gives way to streaming as rows grow");
+  std::printf("cold modes: %s\n", modes.c_str());
+
+  // The caller's mask: a step whose kernels cannot stream is priced in place only, and the other way round.
+  RequestShape narrow;
+  narrow.rows = 1;
+  narrow.next_expected_rows = 0;
+  narrow.cold_modes = uint8_t(1u << unsigned(ColdMode::kStreamed));
+  const Plan only_streamed = plan(idx, hw, real, f, narrow);
+  bool all_streamed = only_streamed.feasible;
+  for (uint8_t c : only_streamed.group_cold) all_streamed = all_streamed && c == uint8_t(ColdMode::kStreamed);
+  check(all_streamed, "cold_modes = streamed: no group is read in place");
+  const HardwareProbe no_link = machine(4 * kGiB);  // no in-place link (mapped rate 0)
+  narrow.cold_modes = 0;
+  const Plan plain = plan(idx, no_link, real, f, narrow);
+  bool none_in_place = plain.feasible;
+  for (uint8_t c : plain.group_cold) none_in_place = none_in_place && c != uint8_t(ColdMode::kHostRead);
+  check(none_in_place, "without an in-place link nothing is read in place");
+}
+
+// Moving a layout costs its copies and the pool's page-table work once; a layout that serves few steps keeps what it
+// holds, one that serves many moves to the hottest weights.
+void test_move_hysteresis() {
+  TreeIndex idx = TreeIndex::synthetic(small_model());
+  VmmGranuleCost vmm;
+  vmm.map_ms_per_granule = 0.02;
+  vmm.unmap_ms_per_granule = 0.01;
+  vmm.access_ms_per_granule = 0.01;
+  const HardwareProbe hw = machine_mapped(4 * kGiB, 45e9, vmm);
+  RealProbe real = real_for(idx, bits({SingleGpuIds::kHostPinned}), 1280 * kMiB);
+  // The colder half of every layer's experts is on the device (with its host copy).
+  const CopySet dev = bits({SingleGpuIds::kDevice});
+  for (size_t o = 0; o < idx.objects().size(); ++o) {
+    const TreeObjectInfo& info = idx.objects()[o];
+    if (info.kind == interfaces::ObjectKind::expert_group && info.expert >= 16) real.copy_sets[o] |= dev;
+  }
+  Formula f;
+  // The caller's retention preference orders a group's experts (TreeIndex::reorder's bonus): a layout serving one step
+  // puts what the device holds first, one serving many orders by heat alone.
+  std::vector<double> keep_bonus(idx.objects().size(), 0.0), none(idx.objects().size(), 0.0);
+  for (size_t o = 0; o < idx.objects().size(); ++o)
+    if (real.copy_sets[o] & dev) keep_bonus[o] = 1.0;
+  auto moved_in = [&](int reuse) {
+    idx.reorder(nullptr, &real.copy_sets, SingleGpuIds::kDevice, reuse <= 1 ? &keep_bonus : &none);
+    RequestShape req;
+    req.rows = 1;
+    req.next_expected_rows = 1;
+    req.graph_reuse_hint = reuse;
+    const Plan p = plan(idx, hw, real, f, req);
+    check(p.feasible, "feasible");
+    int n = 0;
+    for (size_t o = 0; o < p.target_copy_sets.size(); ++o)
+      if ((p.target_copy_sets[o] & dev) && !(real.copy_sets[o] & dev)) ++n;
+    return n;
+  };
+  const int once = moved_in(1), steady = moved_in(1 << 20);
+  check(steady > 0, fmt("a layout serving many steps moves the hot experts in (%.0f objects)", steady));
+  check(once < steady, fmt("a layout serving one step moves fewer (%.0f vs %.0f)", once, steady));
+  check(once == 0, "one step never pays a move back");
+}
+
+// ---- 9. what the planner keeps between calls (none of it changes a plan) ----
+
+// A deterministic stream of doubles in [0, 1).
+struct Lcg {
+  uint64_t s;
+  double next() {
+    s = s * 6364136223846793005ull + 1442695040888963407ull;
+    return double(s >> 11) / double(1ull << 53);
+  }
+};
+
+// The touch columns fill on first use and are dropped with the order: once a reorder gives the group new shares,
+// every k and rows reads the new shares' closed form (bytes and experts on the grid, the cliff at any rows: between
+// powers of two and below one row too).
+void test_touch_columns_follow_reorder() {
+  TreeIndex::Builder b;
+  MoeSpec g;
+  g.top_k = 3;
+  g.expert_bytes = {4 * kMiB, 3 * kMiB, 6 * kMiB, 1 * kMiB, 1 * kMiB, 2 * kMiB};
+  g.heat = {8, 4, 2, 1, 0.5, 0.25};
+  g.expert_count = {1, 2, 1, 1, 3, 1};
+  TreeIndex idx = b.finish(b.sequence({b.moe(g)}));
+  const MoeGroup& grp = idx.tree().groups[0];
+  const auto& ex = idx.tree().experts;
+  auto exact = [&](int k, double rows, int what) {  // 0 bytes, 1 experts, 2 the cliff
+    double s = what == 2 ? 1.0 : 0.0;
+    for (int j = k; j < grp.count; ++j) {
+      const ExpertEntry& e = ex[size_t(grp.first + j)];
+      if (what == 2) {
+        s *= std::pow(1.0 - e.p_single(), rows * grp.top_k * e.expert_count);
+        continue;
+      }
+      const double t = 1.0 - std::pow(1.0 - e.p_single(), rows * grp.top_k);
+      s += (what == 0 ? double(e.bytes) : double(e.expert_count)) * t;
+    }
+    return s;
+  };
+  const std::vector<double> grid{1.0, 2.0, 5.0, 16.0, 32.0, 4096.0, 65536.0};
+  const std::vector<double> off_grid{0.5, 100.0, 3000.0};
+  auto all_exact = [&] {
+    bool ok = true;
+    for (int k = 0; k <= grp.count; ++k) {
+      for (double r : grid) {
+        const MoeGroup::TouchView v = grp.touch(r);
+        ok = ok && near(v.bytes(k), exact(k, r, 0), 1e-9) && near(v.experts(k), exact(k, r, 1), 1e-9) &&
+             near(v.all_hit(k), exact(k, r, 2), 1e-9) && v.bytes(k) == grp.touched_suffix_bytes(k, r);
+      }
+      for (double r : off_grid) ok = ok && near(grp.p_all_hit(k, r), exact(k, r, 2), 1e-9);
+    }
+    return ok;
+  };
+  check(all_exact(), "touch columns: the closed form at every k, on the grid and (the cliff) off it");
+  std::vector<double> heat(size_t(idx.object_count()), 0.0);
+  for (size_t o = 0; o < heat.size(); ++o) heat[o] = 1.0 + double(o * 7 % 5);  // another order, other shares
+  idx.reorder(&heat, nullptr, SingleGpuIds::kDevice);
+  check(idx.last_reorder_rebuilt() == 1, "new heat rebuilds the group's tables");
+  check(all_exact(), "after the reorder the columns are filled again from the new shares");
+}
+
+// TreeIndex::reorder sorts from the group's previous order (by insertion, by a full sort past its budget): either way
+// every group ends in the documented order, (share + bonus) per byte descending, then on the device, then object id.
+void test_reorder_order() {
+  SyntheticModelSpec spec = small_model();
+  spec.experts = 64;
+  TreeIndex idx = TreeIndex::synthetic(spec);
+  const size_t n = size_t(idx.object_count());
+  std::vector<double> heat(n), bonus(n, 0.0);
+  std::vector<CopySet> cs(n, bits({SingleGpuIds::kHostPinned}));
+  Lcg rng{42};
+  for (size_t o = 0; o < n; ++o) heat[o] = 1.0 / std::pow(double(1 + o % 64), 0.8);
+  auto ordered = [&] {
+    const CopySet dev = bits({SingleGpuIds::kDevice});
+    bool ok = true;
+    for (const MoeGroup& g : idx.tree().groups) {
+      for (int j = 1; j < g.count; ++j) {
+        const ExpertEntry& a = idx.tree().experts[size_t(g.first + j - 1)];
+        const ExpertEntry& e = idx.tree().experts[size_t(g.first + j)];
+        const double da = (a.share + a.sort_bonus) / double(a.bytes), de = (e.share + e.sort_bonus) / double(e.bytes);
+        const bool oa = (cs[size_t(a.obj)] & dev) != 0, oe = (cs[size_t(e.obj)] & dev) != 0;
+        ok = ok && (da > de || (da == de && (oa > oe || (oa == oe && a.obj < e.obj))));
+      }
+    }
+    return ok;
+  };
+  bool all = true;
+  for (int round = 0; round < 12; ++round) {
+    // Small moves (insertion), a shuffle (the full sort), ties broken by device bits and bonuses.
+    const double jitter = round % 4 == 3 ? 10.0 : 0.03;
+    for (size_t o = 0; o < n; ++o) heat[o] *= 1.0 + jitter * (rng.next() - 0.5);
+    if (round % 3 == 1)
+      for (size_t o = 0; o < n; ++o) heat[o] = double(o % 3);  // equal shares: the device bits and ids decide
+    for (size_t o = 0; o < n; ++o) {
+      cs[o] = rng.next() < 0.3 ? bits({SingleGpuIds::kHostPinned, SingleGpuIds::kDevice}) : bits({SingleGpuIds::kHostPinned});
+      bonus[o] = round % 2 ? (rng.next() < 0.1 ? 0.01 : 0.0) : 0.0;
+    }
+    idx.reorder(&heat, &cs, SingleGpuIds::kDevice, &bonus);
+    all = all && ordered();
+  }
+  check(all, "reorder: the documented order after small moves, shuffles and ties");
+}
+
+bool same_plan(const Plan& a, const Plan& b) {
+  return a.feasible == b.feasible && a.pass_rows == b.pass_rows && a.slice_rows == b.slice_rows &&
+         a.prefetch_depth == b.prefetch_depth && a.stage_ahead == b.stage_ahead && a.total_ms == b.total_ms &&
+         a.score_ms == b.score_ms && a.group_resident == b.group_resident && a.group_cold == b.group_cold &&
+         a.leaf_place == b.leaf_place && a.pass_copy_sets == b.pass_copy_sets &&
+         a.target_copy_sets == b.target_copy_sets && a.object_density == b.object_density &&
+         a.density_order == b.density_order && a.evaluated == b.evaluated;
+}
+
+// A caller's PlanScratch only lends buffers: plans made with one reused scratch equal fresh plans, request after
+// request (in place and streamed, other widths, other copy sets) and across reorders.  The density order lists every
+// object worth something held once, densest first.
+void test_plan_scratch_and_density_order() {
+  TreeIndex idx = TreeIndex::synthetic(small_model());
+  const HardwareProbe hw = machine_mapped(4 * kGiB, 60e9);
+  RealProbe real = real_for(idx, bits({SingleGpuIds::kHostPinned}), 1536 * kMiB);
+  Formula f;
+  PlanScratch scratch;
+  Lcg rng{7};
+  bool same = true, order_ok = true;
+  int checked = 0;
+  for (int round = 0; round < 3; ++round) {
+    std::vector<double> heat(size_t(idx.object_count()));
+    for (double& h : heat) h = 0.1 + rng.next();
+    idx.reorder(&heat, &real.copy_sets, SingleGpuIds::kDevice);
+    for (int rows : {1, 5, 128, 4096}) {
+      RequestShape req;
+      req.rows = rows;
+      req.max_ctx = 40960;
+      req.max_slice_rows = 512;
+      req.next_expected_rows = rows <= 5 ? rows : 1;
+      req.graph_reuse_hint = rows <= 5 ? 64 : 1;
+      const Plan fresh = plan(idx, hw, real, f, req);
+      const Plan reused = plan(idx, hw, real, f, req, &scratch);
+      same = same && same_plan(fresh, reused);
+      ++checked;
+      std::vector<int> seen(size_t(idx.object_count()), 0);
+      for (size_t i = 0; i < reused.density_order.size(); ++i) {
+        const int o = reused.density_order[i];
+        ++seen[size_t(o)];
+        if (i) order_ok = order_ok && reused.object_density[size_t(o)] <= reused.object_density[size_t(reused.density_order[i - 1])];
+      }
+      for (size_t o = 0; o < seen.size(); ++o)
+        order_ok = order_ok && seen[o] == (reused.object_density[o] > 0.0 ? 1 : 0);
+      if (round == 0 && rows == 5) {  // later rounds start from another layout (searched, not the fast path)
+        apply_plan(real, reused);
+        real.active_layout_valid = false;
+      }
+    }
+  }
+  check(checked == 12 && same, "a reused PlanScratch plans exactly as a fresh one");
+  check(order_ok, "density_order: every object worth something held, once, densest first");
+}
+
 }  // namespace
+
+// ---- 9. the pinned budget: cold weights past it spill to pageable memory and are staged when read ----
+
+// A wide step whose widest slice's scratch leaves fewer weights resident: unconstrained, the planner takes the widest
+// slice (fewer launches, its streaming hidden behind compute).  Under a pinned budget below that slice's cold host
+// copies, the excess spills to pageable memory and every read of it is staged at the slower staging rate: the planner
+// prices it, and takes the narrower slice whose cold set fits pinned memory.
+void test_pinned_spill_steers_width() {
+  SyntheticModelSpec s;
+  s.layers = 8;
+  s.experts = 64;
+  s.expert_bytes = 16 * kMiB;  // 8 GiB of experts
+  s.embed_bytes = s.head_bytes = 64 * kMiB;
+  s.hidden = 4096;
+  const TreeIndex idx = TreeIndex::synthetic(s);
+  const HardwareProbe hw = machine(16 * kGiB);
+  Formula f;
+  f.single_copy_experts = true;
+  RequestShape req;
+  req.rows = 16384;
+  req.max_ctx = 16384;
+  req.next_expected_rows = 0;
+  req.graph_reuse_hint = 1;
+  req.allowed_shapes = {PassShape{16384, 16384}, PassShape{16384, 2048}};
+  req.cold_modes = uint8_t(1u << unsigned(ColdMode::kStreamed));
+  const uint64_t vram = 6 * kGiB;
+  RealProbe open = real_for(idx, bits({SingleGpuIds::kHostPinned}), vram);
+  open.host_memory = {};  // no host report: nothing spills
+  auto only = [&](const RealProbe& r, int slice) {
+    RequestShape q = req;
+    q.allowed_shapes = {PassShape{16384, slice}};
+    return plan(idx, hw, r, f, q);
+  };
+  const Plan wide_open = only(open, 16384), narrow_open = only(open, 2048);
+  const Plan best_open = plan(idx, hw, open, f, req);
+  check(wide_open.feasible && narrow_open.feasible && wide_open.spill_bytes == 0 && best_open.slice_rows == 16384 &&
+            wide_open.pools[0].resident_bytes < narrow_open.pools[0].resident_bytes,
+        fmt("no host report: the widest slice (%.2f ms) over the narrow one (%.2f ms), fewer residents",
+            wide_open.total_ms, narrow_open.total_ms));
+  // The pinned budget holds the narrow slice's cold host copies, not the wide one's.
+  const uint64_t all = idx.physical_weight_bytes();
+  const uint64_t cold_wide = all - wide_open.pools[0].resident_bytes, cold_narrow = all - narrow_open.pools[0].resident_bytes;
+  RealProbe capped = real_for(idx, bits({SingleGpuIds::kHostPinned}), vram);
+  capped.host_memory.pin_limit_bytes = cold_narrow + (cold_wide - cold_narrow) / 4;
+  const Plan wide_cap = only(capped, 16384), narrow_cap = only(capped, 2048);
+  const Plan best_cap = plan(idx, hw, capped, f, req);
+  check(wide_cap.feasible && wide_cap.spill_cold_bytes > 0 && wide_cap.total_ms > wide_open.total_ms,
+        fmt("capped: the wide slice's cold copies spill and stage slower (%.2f -> %.2f ms)", wide_open.total_ms,
+            wide_cap.total_ms));
+  check(narrow_cap.feasible && narrow_cap.spill_cold_bytes == 0 && best_cap.slice_rows == 2048 &&
+            best_cap.spill_cold_bytes == 0,
+        fmt("capped: the planner takes the narrow slice whose cold set fits pinned memory (%.2f vs %.2f ms)",
+            narrow_cap.total_ms, wide_cap.total_ms));
+}
 
 int main() {
   test_space_inequalities();
@@ -806,5 +1240,13 @@ int main() {
   test_crossover();
   test_hetero_multi_gpu();
   test_qwen_scale();
+  test_touch_tables();
+  test_leaf_reads();
+  test_cold_mode_crossover();
+  test_move_hysteresis();
+  test_touch_columns_follow_reorder();
+  test_reorder_order();
+  test_plan_scratch_and_density_order();
+  test_pinned_spill_steers_width();
   return flyx::test::finish("tree_planner_test");
 }

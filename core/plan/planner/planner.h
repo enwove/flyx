@@ -22,21 +22,53 @@
 //      replan position, pools and a flat schedule.
 #pragma once
 
+#include <memory>
+#include <vector>
+
 #include "core/plan/planner/tree_index.h"
 #include "core/plan/types.h"
 
 namespace flyx::plan {
 
+// Buffers one caller's plans reuse from call to call (each GPU's live tables and segment lists): a plan never
+// depends on them, only what it allocates does.  The tables and lists of the last plan are kept and read again where
+// every input they were built from is the same (the tree's weights version, the copy sets, the nodes, the rates), so a
+// steady step rebuilds nothing.  One plan at a time uses a scratch.
+class PlanScratch {
+ public:
+  PlanScratch();
+  ~PlanScratch();
+  PlanScratch(PlanScratch&&) noexcept;
+  PlanScratch& operator=(PlanScratch&&) noexcept;
+  // A copy holds no buffers (they are only ever reused, never read).
+  PlanScratch(const PlanScratch&) : PlanScratch() {}
+  PlanScratch& operator=(const PlanScratch&) { return *this; }
+  struct Device;
+
+ private:
+  friend class Planner;
+  std::vector<std::unique_ptr<Device>> devices_;  // by HardwareProbe device
+};
+
+// What a plan materializes besides its layout.
+struct PlanOptions {
+  bool schedule = true;  // Plan::ops and Plan::deps (a caller reading only the layout and its prices skips them)
+};
+
 class Planner {
  public:
   Plan plan(const TreeIndex& idx, const HardwareProbe& hw, const RealProbe& real, const Formula& formula,
-            const RequestShape& req) const;
+            const RequestShape& req, PlanScratch* scratch = nullptr, const PlanOptions& options = {}) const;
 };
 
 inline Plan plan(const TreeIndex& idx, const HardwareProbe& hw, const RealProbe& real, const Formula& formula,
-                 const RequestShape& req) {
-  return Planner{}.plan(idx, hw, real, formula, req);
+                 const RequestShape& req, PlanScratch* scratch = nullptr, const PlanOptions& options = {}) {
+  return Planner{}.plan(idx, hw, real, formula, req, scratch, options);
 }
+
+// Where the device pool ends when `decision`'s resident objects pack at `alignment`-byte slots: byte for byte
+// build_pool_layout's end_bytes for the same objects (core/plan/pool_layout.h), in O(resident objects).
+uint64_t packed_pool_end(const TreeIndex& idx, const formula::ResidencyDecision& decision, uint64_t alignment = 256);
 
 // Whether the active layout serves `req` as it is (the planner's O(1) fast path).
 bool active_layout_holds(const HardwareProbe& hw, const RealProbe& real, const RequestShape& req);

@@ -819,9 +819,11 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
     }
     check(first.ok, std::string(c.name) + ": plan ok: " + first.error);
     std::printf("  %-6s plan %8.2f ms (manifest builds %7.2f ms, planner %8.2f ms) objects %zu steps %zu "
-                "hash %016" PRIx64 " total %.4f ms\n",
+                "hash %016" PRIx64 " total %.4f ms walks %zu (depth probe %zu) shape %s/%d/%d d%d/%d\n",
                 c.name, best, build, best - build, first.manifest ? first.manifest->objects.size() : size_t(0),
-                first.walk_result.steps.size(), h, first.total_cost_ms);
+                first.walk_result.steps.size(), h, first.total_cost_ms, first.prefill_solver_walks_evaluated,
+                first.prefill_depth_probe_walks, first.shape.order == ManifestOrder::layer_by_layer ? "lbl" : "pbp",
+                first.shape.pass_rows, first.shape.sub_rows, first.walk_plan.pull_ahead, first.walk_plan.stage_ahead);
     if (dump) std::fprintf(dump, "%s %016" PRIx64 "\n", c.name, h);
     if (expect) {
       const auto it = expect->find(c.name);

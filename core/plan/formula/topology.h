@@ -31,6 +31,15 @@ inline constexpr LinkId kNoLink = std::numeric_limits<LinkId>::max();
 
 enum class NodeKind : uint8_t { kDevice, kHostPinned, kHostPageable, kDisk };
 
+// What mapping, unmapping and first-touching one granule of a node's VMM pool costs (the OS and driver's: WDDM pays
+// far more than a bare-metal driver).  0 everywhere: unmeasured, maps are free.
+struct VmmGranuleCost {
+  double map_ms_per_granule = 0.0;
+  double unmap_ms_per_granule = 0.0;
+  double access_ms_per_granule = 0.0;
+  bool valid() const { return map_ms_per_granule > 0.0 || unmap_ms_per_granule > 0.0 || access_ms_per_granule > 0.0; }
+};
+
 struct MemoryNode {
   NodeId id = 0;
   NodeKind kind = NodeKind::kDevice;
@@ -41,6 +50,7 @@ struct MemoryNode {
   bool supports_vmm = false;     // maps and unmaps granules into one address range
   bool host_accessible = false;  // the host CPU reads it in place
   bool unified_memory = false;   // device and host share this memory (an APU, a coherent link)
+  VmmGranuleCost vmm;            // a granule's map / unmap / first touch (supports_vmm nodes)
 };
 
 struct BusGroup {
@@ -57,6 +67,13 @@ struct Link {
   double bandwidth_bps = 0.0;    // the link's own ceiling (its copy engine or CPU copy rate), shared by the copies on
                                  // it; +inf = buses only, 0 = moves nothing
   double fixed_overhead_ms = 0.0;  // per copy: launch, submission, page-table work (no bytes move)
+  // An in-place link: `dst`'s kernels read `src` where it lies (zero-copy mapped host memory), so nothing is copied, no
+  // arena holds it and the read is part of the kernel's time.  find_link never returns one.
+  bool in_place = false;
+  // In-place reads of routed experts can instead be gathered by a side-stream copy into scratch: what that costs a
+  // visit with any cold expert, and what it saves per cold expert gathered (0, 0: unmeasured, never chosen).
+  double gather_overhead_ms = 0.0;
+  double gather_save_per_object_ms = 0.0;
 };
 
 struct HardwareTopology {
@@ -79,10 +96,16 @@ struct HardwareTopology {
       if (l.id == id) return &l;
     return nullptr;
   }
-  // The direct link from `src` to `dst`, nullptr when there is none (a copy then crosses an intermediate node).
+  // The direct copy link from `src` to `dst`, nullptr when there is none (a copy then crosses an intermediate node).
   const Link* find_link(NodeId src, NodeId dst) const {
     for (const Link& l : links)
-      if (l.src == src && l.dst == dst) return &l;
+      if (l.src == src && l.dst == dst && !l.in_place) return &l;
+    return nullptr;
+  }
+  // The in-place link `dst`'s kernels read `src` over, nullptr when there is none or it moves nothing.
+  const Link* find_in_place_link(NodeId src, NodeId dst) const {
+    for (const Link& l : links)
+      if (l.src == src && l.dst == dst && l.in_place && l.bandwidth_bps > 0.0) return &l;
     return nullptr;
   }
   // What a plan may place on the node: its capacity less its reserve (0 for an unknown node).
@@ -122,7 +145,7 @@ struct SingleGpuIds {
   static constexpr LinkId kStage = 0;       // pageable -> pinned (CPU copy)
   static constexpr LinkId kH2D = 1;         // pinned -> device (DMA)
   static constexpr LinkId kD2H = 2;         // device -> pinned (DMA write-back)
-  static constexpr LinkId kMappedRead = 3;  // pinned read in place by device kernels
+  static constexpr LinkId kMappedRead = 3;  // pinned read in place by device kernels (Link::in_place)
   static constexpr LinkId kDiskRead = 4;    // file -> pageable
 };
 
@@ -139,6 +162,8 @@ struct SingleGpuParams {
   double pcie_d2h_bus_bps = 0.0;  // 0: d2h_bps
   double host_ddr_bps = 0.0;      // 0: unbounded
   double h2d_overhead_ms = 0.0, d2h_overhead_ms = 0.0, stage_overhead_ms = 0.0, disk_overhead_ms = 0.0;
+  double gather_overhead_ms = 0.0, gather_save_per_object_ms = 0.0;  // the mapped-read link's gather alternative
+  VmmGranuleCost device_vmm_cost;
 };
 
 // The standard four nodes {Dev0, HostPinned, HostPageable, Disk} and the five links between them (SingleGpuIds).
@@ -146,7 +171,7 @@ inline HardwareTopology make_single_gpu_topology(const SingleGpuParams& p) {
   using I = SingleGpuIds;
   HardwareTopology t;
   t.nodes.push_back({I::kDevice, NodeKind::kDevice, p.device_id, p.device_bytes, p.device_reserve_bytes,
-                     p.device_granule_bytes, p.device_vmm, false, p.unified_memory});
+                     p.device_granule_bytes, p.device_vmm, false, p.unified_memory, p.device_vmm_cost});
   t.nodes.push_back({I::kHostPinned, NodeKind::kHostPinned, -1, p.pinned_bytes, 0, 0, false, true, false});
   t.nodes.push_back({I::kHostPageable, NodeKind::kHostPageable, -1, p.pageable_bytes, 0, 0, false, true, false});
   t.nodes.push_back({I::kDisk, NodeKind::kDisk, -1, p.disk_bytes, 0, 0, false, false, false});
@@ -161,7 +186,8 @@ inline HardwareTopology make_single_gpu_topology(const SingleGpuParams& p) {
   t.links.push_back({I::kStage, I::kHostPageable, I::kHostPinned, ddr, p.stage_bps, p.stage_overhead_ms});
   t.links.push_back({I::kH2D, I::kHostPinned, I::kDevice, ddr | (1u << I::kPcieH2D), p.h2d_bps, p.h2d_overhead_ms});
   t.links.push_back({I::kD2H, I::kDevice, I::kHostPinned, ddr | (1u << I::kPcieD2H), p.d2h_bps, p.d2h_overhead_ms});
-  t.links.push_back({I::kMappedRead, I::kHostPinned, I::kDevice, ddr | (1u << I::kPcieH2D), p.mapped_read_bps, 0.0});
+  t.links.push_back({I::kMappedRead, I::kHostPinned, I::kDevice, ddr | (1u << I::kPcieH2D), p.mapped_read_bps, 0.0,
+                     true, p.gather_overhead_ms, p.gather_save_per_object_ms});
   t.links.push_back(
       {I::kDiskRead, I::kDisk, I::kHostPageable, ddr | (1u << I::kDiskIo), p.disk_bps, p.disk_overhead_ms});
   return t;
@@ -180,6 +206,8 @@ struct DeviceParams {
   double h2d_overhead_ms = 0.0, d2h_overhead_ms = 0.0;
   int peer_group = -1;
   double peer_bps = 0.0;
+  double mapped_read_bps = 0.0;  // its kernels' in-place read of host pinned memory (0: no such link)
+  VmmGranuleCost vmm;
 };
 
 struct HostParams {
@@ -191,7 +219,8 @@ struct HostParams {
 // Nodes: the devices (ids 0..n-1, in order), then HostPinned (n), HostPageable (n+1), Disk (n+2).  Buses: each
 // device's PCIe slot H2D (2i) and D2H (2i+1), then Host_DDR, Disk_IO, then one peer bus per peer group.  Links: for
 // each device HostPinned->Dev (id 2i) and Dev->HostPinned (2i+1), then stage (pageable -> pinned), disk read (disk ->
-// pageable), then peer links in (src, dst) order.  Refuses (returns an empty topology) more than kMaxNodes nodes or
+// pageable), then peer links in (src, dst) order, then each device's in-place read of pinned memory (mapped_read_bps >
+// 0, on its slot's H2D bus and host DDR).  Refuses (returns an empty topology) more than kMaxNodes nodes or
 // kMaxBuses buses.
 inline HardwareTopology make_hetero_multi_gpu_topology(const std::vector<DeviceParams>& devices,
                                                        const HostParams& host) {
@@ -208,7 +237,7 @@ inline HardwareTopology make_hetero_multi_gpu_topology(const std::vector<DeviceP
   for (size_t i = 0; i < n; ++i) {
     const DeviceParams& d = devices[i];
     t.nodes.push_back({NodeId(i), NodeKind::kDevice, d.device_id, d.capacity_bytes, d.reserve_bytes, d.granule_bytes,
-                       d.supports_vmm, false, d.unified_memory});
+                       d.supports_vmm, false, d.unified_memory, d.vmm});
   }
   const NodeId pinned = NodeId(n), pageable = NodeId(n + 1), disk = NodeId(n + 2);
   t.nodes.push_back({pinned, NodeKind::kHostPinned, -1, host.pinned_bytes, 0, 0, false, true, false});
@@ -246,6 +275,12 @@ inline HardwareTopology make_hetero_multi_gpu_topology(const std::vector<DeviceP
       const double bps = std::min(unbounded_if_zero(devices[a].peer_bps), unbounded_if_zero(devices[b].peer_bps));
       t.links.push_back({next++, NodeId(a), NodeId(b), 1u << (2 * n + 2 + g), bps, 0.0});
     }
+  }
+  // In-place reads last, so the copy links keep their ids.
+  for (size_t i = 0; i < n; ++i) {
+    const DeviceParams& d = devices[i];
+    if (!(d.mapped_read_bps > 0.0)) continue;
+    t.links.push_back({next++, pinned, NodeId(i), (1u << ddr) | (1u << (2 * i)), d.mapped_read_bps, 0.0, true});
   }
   return t;
 }

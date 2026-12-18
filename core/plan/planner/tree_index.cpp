@@ -2,6 +2,7 @@
 #include "core/plan/planner/tree_index.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <numeric>
 
@@ -46,6 +47,8 @@ int TreeIndex::Builder::leaf(const LeafSpec& s) {
   l.port_bytes_per_row = s.port_bytes_per_row;
   l.act_bytes_per_row = s.act_bytes_per_row;
   l.kv_bytes_per_tok = s.kv_bytes_per_tok;
+  l.read_multiplier = s.read_multiplier;
+  l.read_fraction = s.read_fraction;
   const int leaf_id = int(tree_.leaves.size());
   if (s.weight_bytes > 0) {
     l.obj = int(objects_.size());
@@ -86,7 +89,9 @@ int TreeIndex::Builder::moe(const MoeSpec& s) {
     x.bytes = s.expert_bytes[e];
     const double h = heat_sum > 0.0 ? (e < s.heat.size() ? std::max(s.heat[e], 0.0) : 0.0) : 1.0;
     const double total = heat_sum > 0.0 ? heat_sum : double(s.expert_bytes.size());
-    x.p_row = std::min(1.0, double(g.top_k) * h / total);
+    x.expert_count = e < s.expert_count.size() ? std::max(s.expert_count[e], 1) : 1;
+    x.share = h / total;
+    x.p_row = double(g.top_k) * x.share;
     tree_.experts.push_back(x);
     TreeObjectInfo o;
     o.name = s.name + ".expert." + std::to_string(e);
@@ -152,11 +157,34 @@ uint64_t TreeIndex::logical_weight_bytes() const {
   return b;
 }
 
-void TreeIndex::reorder(const std::vector<double>* heat_by_obj, const std::vector<CopySet>* copy_sets, NodeId device) {
+uint64_t TreeIndex::fresh_version() {
+  static std::atomic<uint64_t> next{1};
+  return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+void TreeIndex::reorder(const std::vector<double>* heat_by_obj, const std::vector<CopySet>* copy_sets, NodeId device,
+                        const std::vector<double>* bonus_by_obj) {
   const CopySet dev = device < 32 ? CopySet(1u) << device : 0u;
+  last_rebuilt_ = 0;
+  order_on_.resize(objects_.size(), 2);
   for (size_t gi = 0; gi < tree_.groups.size(); ++gi) {
     MoeGroup& g = tree_.groups[gi];
     auto first = tree_.experts.begin() + g.first, last = first + g.count;
+    bool changed = g.prefix_bytes.size() != size_t(g.count) + 1;  // never built
+    // The same heats, bonuses and device bits as the last order: the same shares, keys and order (nothing to do).
+    if (!changed) {
+      bool same = true;
+      for (auto it = first; same && it != last; ++it) {
+        const size_t o = size_t(it->obj);
+        const bool on = copy_sets && o < copy_sets->size() && ((*copy_sets)[o] & dev) != 0;
+        same = order_on_[o] == uint8_t(on);
+        if (heat_by_obj)
+          same = same && (o < heat_by_obj->size() ? std::max((*heat_by_obj)[o], 0.0) : 0.0) == objects_[o].heat;
+        if (bonus_by_obj || heat_by_obj)
+          same = same && (bonus_by_obj && o < bonus_by_obj->size() ? (*bonus_by_obj)[o] : 0.0) == it->sort_bonus;
+      }
+      if (same) continue;
+    }
     if (heat_by_obj) {
       double sum = 0.0;
       for (auto it = first; it != last; ++it) {
@@ -165,23 +193,81 @@ void TreeIndex::reorder(const std::vector<double>* heat_by_obj, const std::vecto
         sum += h;
       }
       for (auto it = first; it != last; ++it) {
-        const double h = sum > 0.0 ? objects_[size_t(it->obj)].heat : 1.0;
-        it->p_row = std::min(1.0, double(g.top_k) * h / (sum > 0.0 ? sum : double(g.count)));
+        const double share = sum > 0.0 ? objects_[size_t(it->obj)].heat / sum : 1.0 / double(std::max(g.count, 1));
+        if (share != it->share) changed = true;
+        it->share = share;
+        it->p_row = double(g.top_k) * share;
       }
     }
-    auto on_dev = [&](int obj) {
-      return copy_sets && size_t(obj) < copy_sets->size() && ((*copy_sets)[size_t(obj)] & dev) != 0;
-    };
-    std::sort(first, last, [&](const ExpertEntry& a, const ExpertEntry& b) {
-      const double da = a.p_row / double(std::max<uint64_t>(a.bytes, 1));
-      const double db = b.p_row / double(std::max<uint64_t>(b.bytes, 1));
-      if (da != db) return da > db;
-      const bool oa = on_dev(a.obj), ob = on_dev(b.obj);
-      if (oa != ob) return oa;
+    if (bonus_by_obj || heat_by_obj) {
+      for (auto it = first; it != last; ++it) {
+        const double b = bonus_by_obj && size_t(it->obj) < bonus_by_obj->size() ? (*bonus_by_obj)[size_t(it->obj)] : 0.0;
+        if (b != it->sort_bonus) changed = true;
+        it->sort_bonus = b;
+      }
+    }
+    // The order is a function of the shares, bonuses and device bits alone (a strict order: object ids differ), so
+    // it is unique: sorted from the group's previous order by insertion (a heat update moves few experts far), and
+    // by a full sort once that costs more.
+    keys_.clear();
+    for (auto it = first; it != last; ++it) {
+      const bool on = copy_sets && size_t(it->obj) < copy_sets->size() && ((*copy_sets)[size_t(it->obj)] & dev) != 0;
+      order_on_[size_t(it->obj)] = uint8_t(on);
+      keys_.push_back({(it->share + it->sort_bonus) / double(std::max<uint64_t>(it->bytes, 1)), it->obj,
+                       int(it - first), on});
+    }
+    const auto before = [](const OrderKey& a, const OrderKey& b) {
+      if (a.key != b.key) return a.key > b.key;
+      if (a.on_device != b.on_device) return a.on_device;
       return a.obj < b.obj;
-    });
+    };
+    if (!std::is_sorted(keys_.begin(), keys_.end(), before)) {
+      size_t moves = 0;
+      const size_t budget = 8 * keys_.size();
+      for (size_t i = 1; i < keys_.size() && moves <= budget; ++i) {
+        const OrderKey k = keys_[i];
+        size_t j = i;
+        for (; j > 0 && before(k, keys_[j - 1]); --j) keys_[j] = keys_[j - 1];
+        keys_[j] = k;
+        moves += i - j;
+      }
+      if (moves > budget) std::sort(keys_.begin(), keys_.end(), before);
+      entries_.assign(first, last);
+      for (size_t i = 0; i < keys_.size(); ++i) first[ptrdiff_t(i)] = entries_[size_t(keys_[i].pos)];
+      changed = true;
+    }
+    if (!changed) continue;
     tree_.finalize_group(int(gi));
+    ++last_rebuilt_;
   }
+  if (last_rebuilt_ > 0) weights_version_ = fresh_version();
+}
+
+bool TreeIndex::set_leaf_reads(int obj, double read_multiplier, double read_fraction) {
+  if (obj < 0 || obj >= object_count()) return false;
+  const int leaf = objects_[size_t(obj)].leaf;
+  if (leaf < 0) return false;
+  formula::TreeLeaf& l = tree_.leaves[size_t(leaf)];
+  const double m = std::max(read_multiplier, 0.0), f = std::max(read_fraction, 0.0);
+  if (l.read_multiplier != m || l.read_fraction != f) weights_version_ = fresh_version();
+  l.read_multiplier = m;
+  l.read_fraction = f;
+  return true;
+}
+
+bool TreeIndex::set_leaf_work(int leaf, const LeafSpec& work) {
+  if (leaf < 0 || size_t(leaf) >= tree_.leaves.size()) return false;
+  formula::TreeLeaf& l = tree_.leaves[size_t(leaf)];
+  if (l.obj >= 0) return false;
+  l.op = work.op;
+  l.dtype = work.dtype;
+  l.physical_id = work.physical_id;
+  l.flops = work.flops;
+  l.scratch = work.scratch;
+  l.port_bytes_per_row = work.port_bytes_per_row;
+  l.act_bytes_per_row = work.act_bytes_per_row;
+  l.kv_bytes_per_tok = work.kv_bytes_per_tok;
+  return true;
 }
 
 // ---- from a model tree ----

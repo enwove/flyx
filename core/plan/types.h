@@ -59,6 +59,12 @@ struct RealProbe {
   formula::HostSpaceDemand active_host_demand;
 };
 
+// A pass width the backend runs: pass_rows rows a pass, its visits cut into slices of slice_rows (0: the pass).
+struct PassShape {
+  int pass_rows = 0;
+  int slice_rows = 0;
+};
+
 // One step: only physical quantities.
 struct RequestShape {
   int rows = 1;                 // tokens or patches processed now (1, 1 + draft_k, 89, 32768, ...)
@@ -68,6 +74,10 @@ struct RequestShape {
   int next_expected_rows = 1;   // the width of the steps expected after this one (0: none, nothing to return to)
   int graph_reuse_hint = 0;     // steps expected at this width (amortizes moves and graph capture)
   int max_slice_rows = 16384;   // the kernels' widest slice
+  std::vector<PassShape> allowed_shapes;  // the backend's legal widths for this step (empty: the planner's own grid)
+  // The ways cold weights may reach the GPU (bit 1 << formula::ColdMode per mode: streamed, read in place); 0: every
+  // way the device's links can price.  A backend whose kernels only read cold weights in place names that one.
+  uint8_t cold_modes = 0;
 };
 
 // The formula's own constants (not the machine's: those are in HardwareProbe).
@@ -82,6 +92,14 @@ struct Formula {
   int min_pass_rows = 512;             // the narrowest pass a wide step is cut into
   int min_slice_rows = 256;            // the narrowest slice
   uint64_t staging_slot_bytes = 0;     // 0: one staging-ring slot holds a visit's largest stage
+  // No layout is bound yet (a load places every weight straight into its tier): keeping or dropping a device copy is
+  // worth nothing, so residency is filled by its reads alone.
+  bool free_placement = false;
+  // A resident routed expert (single_copy_experts) or other weight (single_copy_leaves) gives up its host copy while it
+  // is resident (single-copy ownership): its pinned bytes leave the host demand.  Otherwise the host copy stays (a
+  // mirror the step never reads, the first bytes a short pinned budget sends to pageable memory).
+  bool single_copy_experts = false;
+  bool single_copy_leaves = false;
 };
 
 // ---- the plan ----
@@ -137,6 +155,14 @@ struct Plan {
   std::vector<int> group_resident;                 // per MoE group: resident experts during the step
   std::vector<int> target_group_resident;          // per MoE group: after it
   std::vector<uint8_t> group_host_compute;         // per MoE group: its cold experts run on the CPU
+  std::vector<uint8_t> group_cold;                 // per MoE group: formula::ColdMode of its cold experts
+  std::vector<uint8_t> leaf_place;                 // per tree leaf: formula::LeafPlace during the step
+  // Per tree object: what holding it saves the step per byte (ms / byte, moves amortized): its leaf's reads or its
+  // hull segment of its group's gain curve, under the winner's cold mode.  0 for an object worth nothing held.
+  std::vector<double> object_density;
+  // The tree objects worth something held, densest first (the fill's order; equal densities in the order it met
+  // them): a caller ranking objects reads this instead of sorting object_density.
+  std::vector<int> density_order;
   int64_t replan_at = 0;
   int active_max_rows = 0;
   std::vector<PoolSummary> pools;
@@ -150,7 +176,13 @@ struct Plan {
   double total_ms = 0.0, move_in_ms = 0.0, compute_ms = 0.0, exposed_stall_ms = 0.0, exposed_return_ms = 0.0;
   double lower_bound_ms = 0.0;
   double score_ms = 0.0;  // what the search minimized: the step plus amortized moves and graph capture
+  // Host copies the pinned budget sends to pageable memory (resident mirrors, then cold weights staged when read).
+  uint64_t spill_bytes = 0, spill_cold_bytes = 0;
   formula::FourTierResult space;
+
+  // The best candidate of another width than the winner's (pass_rows 0: none was searched).
+  int runner_up_pass_rows = 0, runner_up_slice_rows = 0, runner_up_prefetch_depth = 0;
+  double runner_up_score_ms = 0.0;
 
   // Search.
   int candidates = 0, evaluated = 0;

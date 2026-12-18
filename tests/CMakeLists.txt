@@ -263,6 +263,7 @@ flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(formula_test core/plan/formula_test.cpp)
 flyx_add_unit_test(tree_planner_test core/plan/tree_planner_test.cpp)
+flyx_add_unit_test(live_bridge_test core/plan/live_bridge_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
@@ -693,6 +694,9 @@ add_test(NAME formula COMMAND formula_test)
 # time), one Planner::plan over every width (fast path, CPU/GPU crossover, tail return home), the 3-layer 32K worked
 # example, NVIDIA + AMD sharing host DDR, and Planner::plan timed at 40 layers x 256 experts (pure CPU).
 add_test(NAME tree_planner COMMAND tree_planner_test)
+# The live bridge (core/plan/planner/live_bridge): a manifest's movable weights indexed as a tree, the structural index
+# cache, packed_pool_end against build_pool_layout, and plan_live_step's residents (pure CPU).
+add_test(NAME live_bridge COMMAND live_bridge_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
