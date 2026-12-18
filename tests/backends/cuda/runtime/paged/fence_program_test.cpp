@@ -16,8 +16,9 @@
 //     every one, with the cycle named;
 //   - the arbiter: kH2DCritical before kH2DBackground, background chunks of the 2 ms pacing size with at most two in
 //     flight, kCpuStage > kCpuDrain > a restore's host phase, evictions a pull waits for critical and early;
-//   - the legacy fences (transfer_schedule.h's compile_arena_fences) on random step lists: every hazard they order is
-//     ordered by the program compiled from the same lists;
+//   - StepExecutor's fences from the program (plan_step_fences) on random step lists, against a byte-level model of
+//     its copy and compute streams: every accepted pass runs in its logical order, every refused one has a conflict
+//     no fences of the executor can order, and a dropped fence is caught;
 //   - the checks are not vacuous: a wait dropped from a valid program is found by the oracle (unless other edges imply
 //     it) and, run on the device model, shows up as stale reads or overwrites.
 // No GPU.  An optional argument scales the number of random passes (default 1).
@@ -26,10 +27,12 @@
 #include "backends/cuda/runtime/paged/transfer_engine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <map>
 #include <queue>
 #include <random>
@@ -384,9 +387,8 @@ class SimDevice final : public TransferBackend {
   // Device and host contents per the plan's order, the reads' expected values.
   void replay() {
     size_t max_dev = 0;
-    for (const FenceOp& o : p_.ops)
-      for (const FenceAccess& a : o.accesses)
-        if (a.space == AccessSpace::kDevice) max_dev = std::max(max_dev, a.hi);
+    for (const FenceAccess& a : p_.accesses)
+      if (a.space == AccessSpace::kDevice) max_dev = std::max(max_dev, a.hi);
     init_dev_.resize(max_dev);
     for (size_t u = 0; u < max_dev; ++u) init_dev_[u] = -1000 - int64_t(u);
     dev_ = init_dev_;
@@ -394,16 +396,16 @@ class SimDevice final : public TransferBackend {
     std::unordered_map<size_t, int64_t> host;
     expected_.assign(p_.ops.size(), {});
     for (uint32_t i = 0; i < p_.ops.size(); ++i) {
-      const FenceOp& o = p_.ops[i];
+      const FenceAccessSpan acc = p_.accesses_of(i);
       auto& exp = expected_[i];
-      exp.resize(o.accesses.size());
-      for (size_t k = 0; k < o.accesses.size(); ++k) {
-        const FenceAccess& a = o.accesses[k];
+      exp.resize(acc.size());
+      for (size_t k = 0; k < acc.size(); ++k) {
+        const FenceAccess& a = acc[k];
         if (a.write) continue;
         for (size_t u = a.lo; u < a.hi; ++u)
           exp[k].push_back(a.space == AccessSpace::kDevice ? dev[u] : (host.count(u) ? host[u] : -1));
       }
-      for (const FenceAccess& a : o.accesses) {
+      for (const FenceAccess& a : acc) {
         if (!a.write) continue;
         for (size_t u = a.lo; u < a.hi; ++u) (a.space == AccessSpace::kDevice ? dev[u] : host[u]) = int64_t(i);
       }
@@ -489,7 +491,7 @@ class SimDevice final : public TransferBackend {
     const auto& ext = p_.stream_ops[size_t(FenceStream::kExternal)];
     if (size_t(offer) >= ext.size() || ext[size_t(offer)] == ~uint32_t(0)) return;
     const uint32_t idx = ext[size_t(offer)];
-    for (const FenceAccess& a : p_.ops[idx].accesses)
+    for (const FenceAccess& a : p_.accesses_of(idx))
       if (a.write && a.space == AccessSpace::kDevice)
         for (size_t u = a.lo; u < a.hi; ++u) dev_[u] = int64_t(idx);
   }
@@ -569,8 +571,9 @@ class SimDevice final : public TransferBackend {
   template <class Visit>
   void for_part(uint32_t idx, size_t lo, size_t bytes, Part part, Visit visit) {
     const FenceOp& o = p_.ops[idx];
-    for (size_t k = 0; k < o.accesses.size(); ++k) {
-      const FenceAccess& a = o.accesses[k];
+    const FenceAccessSpan acc = p_.accesses_of(idx);
+    for (size_t k = 0; k < acc.size(); ++k) {
+      const FenceAccess& a = acc[k];
       size_t from = a.lo, to = a.hi;
       if (part == kPhase && (a.write || a.space != AccessSpace::kHost)) continue;
       if (part == kChunk) {
@@ -592,7 +595,7 @@ class SimDevice final : public TransferBackend {
     for_part(idx, lo, bytes, part, [&](const FenceAccess& a, size_t k, size_t from, size_t to) {
       if (a.write) return;
       for (size_t u = from; u < to; ++u) {
-        if (at_end && writes_unit(o, a.space, u)) continue;
+        if (at_end && writes_unit(idx, a.space, u)) continue;
         const int64_t want = expected_[idx][k][u - a.lo];
         if (cell(a.space, u) != want) {
           ++stats.stale_reads;
@@ -611,8 +614,8 @@ class SimDevice final : public TransferBackend {
       }
     }
   }
-  static bool writes_unit(const FenceOp& o, AccessSpace sp, size_t u) {
-    for (const FenceAccess& a : o.accesses)
+  bool writes_unit(uint32_t idx, AccessSpace sp, size_t u) const {
+    for (const FenceAccess& a : p_.accesses_of(idx))
       if (a.write && a.space == sp && a.lo <= u && u < a.hi) return true;
     return false;
   }
@@ -1253,7 +1256,18 @@ void engine_api() {
   }
 }
 
-// ---- 5. Legacy fences -------------------------------------------------------------------------------------------
+// ---- 5. StepExecutor's fences from the program -------------------------------------------------------------------
+//
+// plan_step_fences against a model of the executor's two streams (step_executor.h): the copy stream runs, in order,
+// pull_before_first, then per step i its pull batch P(i) (for step i + pull_ahead) and its write-back batch W(i) (after
+// compute(i)); the compute stream runs C(0..n-1); C(s) waits for the pull batch issued pull_ahead steps earlier (or
+// pull_before_first), and the plan's fences add P(i) after C(pull_after_compute) and C(s) after
+// W(compute_after_writeback).
+// The oracle knows each piece's reads from the generator (not from the step lists' releases) and checks byte by byte
+// that every conflicting pair of accesses happens in the pass's logical order (pulls for step t just before C(t), a
+// write-back right after its compute, pulls for a step past the pass at the end).  A refused pass must have such a
+// pair under the strongest fences the executor can take (each pull batch after the previous compute, each compute
+// after the previous write-back).  Dropping one fence of an accepted pass must, in some passes, break the order.
 
 constexpr size_t kNoArena = std::numeric_limits<size_t>::max();
 struct LPiece {
@@ -1275,65 +1289,369 @@ struct LLists {
   std::vector<LStep> steps;
 };
 
-void legacy_fences() {
-  Rng rng(0x1E6AC1u);
-  long hazards = 0, program_missing = 0, legacy_missing = 0, tighter = 0, failed = 0, cases = 2000;
-  std::string first;
-  for (long c = 0; c < cases; ++c) {
-    LLists lists;
-    lists.pull_ahead = pick(rng, 1, 3);
-    lists.workspace_object = chance(rng, 80) ? 0 : -1;
-    const int n = pick(rng, 2, 64);
-    lists.steps.resize(size_t(n));
-    const size_t arena = size_t(pick(rng, 16, 64));
-    auto range = [&](int object) {
-      LPiece p;
-      p.object = object;
-      p.bytes = size_t(pick(rng, 1, 8));
-      p.arena_offset = chance(rng, 5) ? kNoArena : size_t(rng() % (arena - p.bytes + 1));
-      return p;
-    };
-    int next_object = 1;
-    for (int s = 0; s < n; ++s) {
-      LStep& st = lists.steps[size_t(s)];
-      if (chance(rng, 60)) {
-        st.workspace_arena_offset = size_t(rng() % (arena - 4));
-        st.workspace_bytes = size_t(pick(rng, 1, 4));
-      }
-      for (int k = 0, m = pick(rng, 0, 3); k < m; ++k) {
-        LPiece p = range(next_object++);
-        st.pull_for_next.push_back(p);
-        // Released (read for the last time) a few steps after the step it is for.
-        const int rel = s + lists.pull_ahead + pick(rng, 0, 2);
-        if (rel < n && chance(rng, 80)) lists.steps[size_t(rel)].release.push_back(p);
-      }
-      for (int k = 0, m = pick(rng, 0, 2); k < m; ++k) {
-        LPiece p = range(next_object++);
-        st.allocate.push_back(p);
-        const int rel = s + pick(rng, 0, 3);
-        if (rel < n) lists.steps[size_t(rel)].release.push_back(p);
-      }
-      if (chance(rng, 20)) st.release.push_back(range(next_object++));
-      if (chance(rng, 30)) st.write_back.push_back(range(next_object++));
+// A generated pass and the oracle's accesses.  Ops: 0 = pull_before_first, then per step i: 1 + 3i = C(i),
+// 2 + 3i = P(i), 3 + 3i = W(i) (creation order is a topological order of the executor's edges).
+struct LAccess {
+  int op;
+  size_t lo, hi;
+  bool write;
+};
+struct LCase {
+  LLists lists;
+  std::vector<LAccess> accesses;
+  std::vector<int> outside_wb;  // steps with a write-back of no arena offset
+};
+int op_c(int s) { return 1 + 3 * s; }
+int op_p(int i) { return i < 0 ? 0 : 2 + 3 * i; }
+int op_w(int i) { return 3 + 3 * i; }
+
+LCase random_step_lists(Rng& rng, bool careless) {
+  LCase c;
+  LLists& l = c.lists;
+  l.pull_ahead = pick(rng, 1, 3);
+  l.workspace_object = chance(rng, 85) ? 0 : -1;
+  const int n = pick(rng, 2, 48);
+  l.steps.resize(size_t(n));
+  const size_t arena = size_t(pick(rng, 24, 96));
+  std::vector<int> busy(arena, -1);  // the latest step whose compute or write-back touches each byte
+  int next_object = 1;
+  // Pieces' keys: one object each (dense ids), one object each with ids far apart (sparse), or a few objects shared
+  // by many pieces at distinct offsets (large groups of releases per object).
+  const int keys = pick(rng, 0, 2);
+  auto name = [&](LPiece& p) {
+    const int id = next_object++;
+    p.object = keys == 0 ? id : keys == 1 ? id * 7919 + 1000000 : id % 3;
+    p.offset = keys == 2 ? size_t(id) * 64 : 0;
+  };
+  // A free range for an op at `step`: every byte's last use before it (or anywhere when careless).
+  auto range = [&](int step, size_t bytes, bool ignore) -> size_t {
+    for (int tries = 0; tries < 12; ++tries) {
+      const size_t lo = size_t(rng() % (arena - bytes + 1));
+      bool ok = true;
+      for (size_t u = lo; u < lo + bytes && ok; ++u) ok = busy[u] < step;
+      if (ok || ignore) return lo;
     }
-    for (int k = 0, m = pick(rng, 0, 2); k < m; ++k) lists.pull_before_first.push_back(range(next_object++));
-    const std::vector<StepFences> legacy = compile_arena_fences(lists);
-    const LegacyFenceDiff diff = compare_with_legacy_fences(lists, legacy);
-    hazards += diff.hazards;
-    program_missing += diff.program_missing;
-    legacy_missing += diff.legacy_missing;
-    tighter += diff.tighter;
-    if (!diff.ok) {
-      ++failed;
-      if (first.empty() && !diff.notes.empty()) first = diff.notes.front();
+    return kNoArena;
+  };
+  auto mark = [&](size_t lo, size_t bytes, int through) {
+    for (size_t u = lo; u < lo + bytes; ++u) busy[u] = std::max(busy[u], through);
+  };
+  auto read = [&](int op, const LPiece& p) {
+    c.accesses.push_back({op, p.arena_offset, p.arena_offset + p.bytes, false});
+  };
+  auto write = [&](int op, const LPiece& p) {
+    c.accesses.push_back({op, p.arena_offset, p.arena_offset + p.bytes, true});
+  };
+  // A pull issued at `issuer` (-1: pull_before_first) for `target`, read through `last` (released there or not).
+  auto pull = [&](int issuer, int target, std::vector<LPiece>* list) {
+    LPiece p;
+    name(p);
+    p.bytes = size_t(pick(rng, 1, 8));
+    const bool sloppy = careless && chance(rng, 6);
+    p.arena_offset = chance(rng, 4) ? kNoArena : range(issuer < 0 ? 0 : issuer, p.bytes, sloppy);
+    if (p.arena_offset == kNoArena && !chance(rng, 50)) return;
+    list->push_back(p);
+    if (p.arena_offset == kNoArena) return;
+    write(op_p(issuer), p);
+    if (target >= n) {
+      mark(p.arena_offset, p.bytes, n);
+      return;
+    }
+    int last = target;
+    if (chance(rng, 85)) {
+      last = std::min(n - 1, target + pick(rng, 0, 3));
+      l.steps[size_t(last)].release.push_back(p);
+    }
+    for (int s = target; s <= last; ++s) read(op_c(s), p);
+    mark(p.arena_offset, p.bytes, last);
+  };
+  for (int k = 0, m = pick(rng, 0, 3); k < m; ++k) pull(-1, 0, &l.pull_before_first);
+  for (int s = 0; s < n; ++s) {
+    LStep& st = l.steps[size_t(s)];
+    const bool sloppy = careless && chance(rng, 8);
+    if (chance(rng, 70)) {
+      const size_t bytes = size_t(pick(rng, 1, 6));
+      const size_t lo = range(s, bytes, sloppy);
+      if (lo != kNoArena) {
+        st.workspace_arena_offset = lo;
+        st.workspace_bytes = bytes;
+        if (l.workspace_object >= 0) {
+          c.accesses.push_back({op_c(s), lo, lo + bytes, true});
+          mark(lo, bytes, s);
+        }
+      }
+    }
+    for (int k = 0, m = pick(rng, 0, 2); k < m; ++k) {
+      LPiece p;
+      name(p);
+      p.bytes = size_t(pick(rng, 1, 6));
+      p.arena_offset = range(s, p.bytes, careless && chance(rng, 8));
+      if (p.arena_offset == kNoArena) continue;
+      st.allocate.push_back(p);
+      write(op_c(s), p);
+      int last = s;
+      if (chance(rng, 70)) {
+        last = std::min(n - 1, s + pick(rng, 0, 3));
+        l.steps[size_t(last)].release.push_back(p);
+      }
+      for (int r = s + 1; r <= last; ++r) read(op_c(r), p);
+      mark(p.arena_offset, p.bytes, last);
+    }
+    if (chance(rng, 30)) {
+      LPiece p;
+      name(p);
+      p.bytes = size_t(pick(rng, 1, 6));
+      if (chance(rng, 6)) {
+        p.arena_offset = kNoArena;
+        c.outside_wb.push_back(s);
+        st.write_back.push_back(p);
+      } else {
+        p.arena_offset = range(s, p.bytes, careless && chance(rng, 8));
+        if (p.arena_offset != kNoArena) {
+          st.write_back.push_back(p);
+          write(op_c(s), p);
+          read(op_w(s), p);
+          mark(p.arena_offset, p.bytes, s);
+        }
+      }
+    }
+    if (chance(rng, 8)) {  // a VMM release (no arena offset)
+      LPiece p;
+      name(p);
+      p.bytes = 4;
+      st.release.push_back(p);
+    }
+    if (careless && chance(rng, 5)) {  // a release of a resident range: a read at this step
+      LPiece p;
+      name(p);
+      p.bytes = size_t(pick(rng, 1, 6));
+      p.arena_offset = size_t(rng() % (arena - p.bytes + 1));
+      st.release.push_back(p);
+      read(op_c(s), p);
+      mark(p.arena_offset, p.bytes, s);
+    }
+    for (int k = 0, m = pick(rng, 0, 3); k < m; ++k) pull(s, s + l.pull_ahead, &st.pull_for_next);
+  }
+  return c;
+}
+
+// The executor's happens-before relation for a pass and its fences.  `error` names a fence the executor cannot take.
+struct LOrder {
+  std::vector<std::vector<uint64_t>> reach;  // reach[b] has bit a when op a happens before op b
+  std::string error;
+  bool before(int a, int b) const { return (reach[size_t(b)][size_t(a) / 64] >> (a % 64) & 1u) != 0; }
+};
+LOrder executor_order(const LLists& l, const std::vector<StepFences>& f) {
+  const int n = int(l.steps.size());
+  const int ops = 2 + 3 * n;
+  const size_t words = size_t(ops + 63) / 64;
+  LOrder o;
+  o.reach.assign(size_t(ops), std::vector<uint64_t>(words, 0));
+  std::vector<char> exists(size_t(ops), 0);
+  exists[0] = 1;
+  for (int i = 0; i < n; ++i) {
+    exists[size_t(op_c(i))] = 1;
+    exists[size_t(op_p(i))] = !l.steps[size_t(i)].pull_for_next.empty();
+    exists[size_t(op_w(i))] = !l.steps[size_t(i)].write_back.empty();
+  }
+  auto edge = [&](int a, int b) {
+    if (!exists[size_t(a)] || !exists[size_t(b)]) return;
+    auto& r = o.reach[size_t(b)];
+    const auto& ra = o.reach[size_t(a)];
+    for (size_t w = 0; w < words; ++w) r[w] |= ra[w];
+    r[size_t(a) / 64] |= uint64_t(1) << (a % 64);
+  };
+  int last_copy = 0, last_compute = -1;
+  auto copy = [&](int op) {
+    if (!exists[size_t(op)]) return;
+    edge(last_copy, op);
+    last_copy = op;
+  };
+  for (int i = 0; i < n; ++i) {
+    const int c = op_c(i);
+    if (last_compute >= 0) edge(last_compute, c);
+    last_compute = c;
+    const int fed = i < l.pull_ahead ? 0 : op_p(i - l.pull_ahead);
+    if (fed == 0 ? !l.pull_before_first.empty() : exists[size_t(fed)]) edge(fed, c);
+    const int wb = f[size_t(i)].compute_after_writeback;
+    if (wb >= 0) {
+      if (wb >= i || !exists[size_t(op_w(wb))]) o.error = "C(" + std::to_string(i) + ") waits for a missing write-back";
+      else edge(op_w(wb), c);
+    }
+    const int pac = f[size_t(i)].pull_after_compute;
+    if (pac >= 0) {
+      if (pac >= i || !f[size_t(pac)].record_compute)
+        o.error = "P(" + std::to_string(i) + ") waits for an unrecorded compute";
+      else if (exists[size_t(op_p(i))]) edge(op_c(pac), op_p(i));
+    }
+    copy(op_p(i));
+    if (exists[size_t(op_w(i))]) {
+      if (!f[size_t(i)].record_compute) o.error = "W(" + std::to_string(i) + ") without its compute recorded";
+      edge(c, op_w(i));
+    }
+    copy(op_w(i));
+  }
+  return o;
+}
+
+// The pass's logical order: pull_before_first; per step, the pulls for it, its compute, its write-backs; then the pulls
+// for a step past the pass.
+std::vector<int> logical_position(const LLists& l) {
+  const int n = int(l.steps.size());
+  std::vector<int> pos(size_t(2 + 3 * n), 0);
+  int at = 1;
+  for (int s = 0; s < n; ++s) {
+    if (s >= l.pull_ahead) pos[size_t(op_p(s - l.pull_ahead))] = at++;
+    pos[size_t(op_c(s))] = at++;
+    pos[size_t(op_w(s))] = at++;
+  }
+  for (int i = std::max(0, n - l.pull_ahead); i < n; ++i) pos[size_t(op_p(i))] = at++;
+  return pos;
+}
+
+// Conflicting pairs out of logical order under `o` (0: none).
+long order_violations(const LCase& c, const LOrder& o, std::string* first) {
+  const LLists& l = c.lists;
+  const std::vector<int> pos = logical_position(l);
+  long bad = 0;
+  auto note = [&](const std::string& what) {
+    ++bad;
+    if (first && first->empty()) *first = what;
+  };
+  for (size_t x = 0; x < c.accesses.size(); ++x)
+    for (size_t y = 0; y < c.accesses.size(); ++y) {
+      const LAccess& a = c.accesses[x];
+      const LAccess& b = c.accesses[y];
+      if (a.op == b.op || !(a.write || b.write) || pos[size_t(a.op)] >= pos[size_t(b.op)]) continue;
+      if (a.hi <= b.lo || b.hi <= a.lo) continue;
+      if (!o.before(a.op, b.op))
+        note("op " + std::to_string(a.op) + " must happen before op " + std::to_string(b.op) + " on bytes [" +
+             std::to_string(std::max(a.lo, b.lo)) + ", " + std::to_string(std::min(a.hi, b.hi)) + ")");
+    }
+  // A write-back with no arena offset may read any arena byte: every later compute write follows it.
+  for (int s : c.outside_wb)
+    for (const LAccess& b : c.accesses)
+      if (b.write && b.op % 3 == 1 && (b.op - 1) / 3 > s && !o.before(op_w(s), b.op))
+        note("a compute write after the write-back of step " + std::to_string(s) + " with no arena offset");
+  return bad;
+}
+
+void step_fences() {
+  Rng rng(0x5E7F3C2u);
+  long cases = 4000, accepted = 0, refused = 0, wrong = 0, spurious = 0, unhonored = 0, mutated = 0, caught = 0;
+  long past_end = 0;
+  std::string first;
+  for (long k = 0; k < cases; ++k) {
+    const LCase c = random_step_lists(rng, chance(rng, 35));
+    const StepFencePlan plan = plan_step_fences(c.lists);
+    past_end += plan.clamped;
+    if (plan.ok) {
+      ++accepted;
+      const LOrder o = executor_order(c.lists, plan.fences);
+      if (!o.error.empty()) {
+        ++unhonored;
+        if (first.empty()) first = o.error;
+      }
+      if (order_violations(c, o, first.empty() ? &first : nullptr)) ++wrong;
+      // Drop one fence; some drops must show up.
+      std::vector<StepFences> f = plan.fences;
+      std::vector<std::pair<int, int>> fences;
+      for (int s = 0; s < int(f.size()); ++s) {
+        if (f[size_t(s)].pull_after_compute >= 0) fences.push_back({s, 0});
+        if (f[size_t(s)].compute_after_writeback >= 0) fences.push_back({s, 1});
+      }
+      if (!fences.empty()) {
+        const auto [s, which] = fences[rng() % fences.size()];
+        (which ? f[size_t(s)].compute_after_writeback : f[size_t(s)].pull_after_compute) = -1;
+        ++mutated;
+        caught += order_violations(c, executor_order(c.lists, f), nullptr) > 0;
+      }
+    } else {
+      ++refused;
+      // The strongest fences the executor can take: each pull batch after the previous compute, each compute after
+      // the previous write-back.
+      const int n = int(c.lists.steps.size());
+      std::vector<StepFences> strong(static_cast<size_t>(n));
+      for (int s = 0; s < n; ++s) {
+        strong[size_t(s)].record_compute = true;
+        if (s > 0) strong[size_t(s)].pull_after_compute = s - 1;
+        for (int w = s - 1; w >= 0; --w)
+          if (!c.lists.steps[size_t(w)].write_back.empty()) {
+            strong[size_t(s)].compute_after_writeback = w;
+            break;
+          }
+      }
+      if (order_violations(c, executor_order(c.lists, strong), nullptr) == 0) {
+        ++spurious;
+        if (first.empty()) first = "refused needlessly: " + plan.error;
+      }
     }
   }
-  std::printf("legacy fences: %ld step lists, %ld legacy-ordered hazards, %ld missing in the program, %ld missing in "
-              "the legacy fences, %ld pulls with a tighter program wait\n",
-              cases, hazards, program_missing, legacy_missing, tighter);
+  std::printf("step fences: %ld step lists, %ld accepted, %ld refused (%ld needlessly), %ld out of order, %ld with a "
+              "fence the executor cannot take, %ld pulls past the pass, %ld of %ld single dropped fences caught\n",
+              cases, accepted, refused, spurious, wrong, unhonored, past_end, caught, mutated);
   if (!first.empty()) std::printf("  first problem: %s\n", first.c_str());
-  check(hazards > 0 && failed == 0 && program_missing == 0, "the program orders every hazard the legacy fences order");
-  check(legacy_missing == 0, "the legacy fences order every hazard of their own model (sanity)");
+  check(accepted > cases / 2 && refused > cases / 20, "the random step lists are both accepted and refused");
+  check(wrong == 0 && unhonored == 0, "every accepted pass runs in its logical order on the executor's streams");
+  check(spurious == 0, "every refused pass has a conflict no executor fences can order");
+  check(past_end > 0, "pulls for a step past the pass are covered");
+  check(caught > 0, "a dropped fence is caught (unless other waits imply it)");
+}
+
+// The inline compile on a pass of the size of a 32K-token prompt pass (about 6,000 ops): printed, not checked (a
+// loaded test machine would make a bound flaky; -v prints each real pass's time).
+void step_fences_timing() {
+  LLists l;
+  l.pull_ahead = 1;
+  const int n = 240, pulls = 24;
+  l.steps.resize(size_t(n));
+  size_t cursor = 0;
+  const size_t arena = size_t(2) << 30, ws = size_t(64) << 20;
+  int object = 1;
+  auto bump = [&](size_t bytes) {
+    if (cursor + bytes > arena - ws) cursor = 0;
+    const size_t at = ws + cursor;
+    cursor += bytes;
+    return at;
+  };
+  for (int s = 0; s < n; ++s) {
+    LStep& st = l.steps[size_t(s)];
+    st.workspace_arena_offset = 0;
+    st.workspace_bytes = ws;
+    for (int k = 0; k < pulls && s + 1 < n; ++k) {
+      LPiece p;
+      p.object = object++;
+      p.bytes = size_t(1 + (k * 7 + s) % 6) << 20;
+      p.arena_offset = bump(p.bytes);
+      st.pull_for_next.push_back(p);
+      l.steps[size_t(s + 1)].release.push_back(p);
+    }
+    for (int k = 0; k < 2; ++k) {
+      LPiece p;
+      p.object = object++;
+      p.bytes = size_t(1) << 20;
+      p.arena_offset = bump(p.bytes);
+      st.allocate.push_back(p);
+      l.steps[size_t(std::min(n - 1, s + 1))].release.push_back(p);
+    }
+    if (s % 4 == 3) {
+      LPiece p;
+      p.object = object++;
+      p.bytes = size_t(2) << 20;
+      p.arena_offset = bump(p.bytes);
+      st.write_back.push_back(p);
+    }
+  }
+  double best = 1e9;
+  StepFencePlan plan;
+  for (int r = 0; r < 10; ++r) {
+    const auto t0 = std::chrono::steady_clock::now();
+    plan = plan_step_fences(l);
+    best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  }
+  std::printf("step fences timing: %d steps, %zu ops, %zu waits: %.3f ms (best of 10)\n", n, plan.ops, plan.waits,
+              best);
+  check(plan.ok, "the timing pass is accepted");
 }
 
 }  // namespace
@@ -1344,7 +1662,8 @@ int main(int argc, char** argv) {
     cycles();
     arbiter_priorities();
     engine_api();
-    legacy_fences();
+    step_fences();
+    step_fences_timing();
     random_passes(scale);
     mutations();
   } catch (const std::exception& e) {

@@ -361,17 +361,13 @@ PagedPassScope::~PagedPassScope() {
                      double(m_->paged->objects().weight_pageable_host_bytes()) / double(1 << 20));
       }
       if (plan_active_) {
-        // This pass's shadow check of its fences (start_pass ran it), and the engine's so far.
-        const FenceShadowStats& fs = m_->paged->executor().fence_shadow_stats();
+        // This pass's fence program (start_pass compiled it inline), and the executor's passes so far.
+        const FencePlanStats& fp = m_->paged->executor().fence_plan_stats();
         std::fprintf(stderr,
-                     "flyx-cuda: fence shadow: %s (steps=%zu ops=%zu waits=%zu hazards=%d tighter=%d dropped=%d "
-                     "check=%.3f ms on its worker, start_pass=%.1f us) passes=%llu mismatches=%llu cycles=%llu "
-                     "program_missing=%llu legacy_missing=%llu hazards=%llu total=%.3f ms max=%.3f ms\n",
-                     fs.last_error.empty() ? "ok" : "MISMATCH", fs.last_steps, fs.last_ops, fs.last_waits,
-                     fs.last_hazards, fs.last_tighter, fs.last_dropped, fs.last_ms, fs.last_start_us,
-                     (unsigned long long)fs.passes_checked, (unsigned long long)fs.mismatches,
-                     (unsigned long long)fs.cycles, (unsigned long long)fs.program_missing,
-                     (unsigned long long)fs.legacy_missing, (unsigned long long)fs.hazards, fs.total_ms, fs.max_ms);
+                     "flyx-cuda: fence plan: steps=%zu ops=%zu waits=%zu clamped=%d compile=%.3f ms passes=%llu "
+                     "ops=%llu total=%.3f ms max=%.3f ms\n",
+                     fp.last_steps, fp.last_ops, fp.last_waits, fp.last_clamped, fp.last_ms,
+                     (unsigned long long)fp.passes, (unsigned long long)fp.ops, fp.total_ms, fp.max_ms);
       }
     }
   } catch (...) {

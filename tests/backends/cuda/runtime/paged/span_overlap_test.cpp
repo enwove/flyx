@@ -269,74 +269,9 @@ void fuzz_release_pull(size_t cases) {
   check(conflicts > cases / 10 && conflicts < cases - cases / 10, "the random steps both pass and fail the check");
 }
 
-// A byte-by-byte scoreboard is the oracle. Two independent FIFOs can reuse a
-// slot immediately when its last reader is already covered by an earlier wait.
-void check_pass_fences() {
-  struct Range {
-    size_t arena_offset, bytes;
-  };
-  struct Step {
-    size_t workspace_arena_offset = kNoArena, workspace_bytes = 0;
-    std::vector<Range> allocate, pull_for_next, release, write_back;
-  };
-  struct Lists {
-    int workspace_object = 0;
-    std::vector<Step> steps;
-  };
-  std::mt19937 rng(42);
-  auto range = [&]() -> Range { return {rng() % 48u, rng() % 17u}; };
-  bool correct = true;
-  for (int pass = 0; pass < 100; ++pass) {
-    Lists lists;
-    lists.steps.resize(128);
-    for (Step& step : lists.steps) {
-      const Range ws = range();
-      step.workspace_arena_offset = ws.arena_offset;
-      step.workspace_bytes = ws.bytes;
-      for (unsigned i = 0, n = rng() % 5; i < n; ++i) {
-        step.allocate.push_back(range());
-        step.release.push_back(range());
-        step.pull_for_next.push_back(range());
-      }
-      if (rng() % 3 == 0) step.write_back.push_back(range());
-    }
-    lists.steps[1].write_back = {{kNoArena, 1}};
-    lists.steps[2].allocate = {{63, 1}};
-    lists.steps[3].release = {{kNoArena, 1}};
-    const auto fences = paged::compile_arena_fences(lists);
-    std::vector<int> compute(64, -1), copy(64, -1);
-    int waited_compute = -1, waited_copy = -1;
-    for (size_t i = 0; i < lists.steps.size(); ++i) {
-      const auto& step = lists.steps[i];
-      const auto& f = fences[i];
-      int c = -1, d = -1;
-      for (Range p : step.pull_for_next)
-        for (size_t j = 0; j < p.bytes; ++j) c = std::max(c, compute[p.arena_offset + j]);
-      for (Range p : step.allocate)
-        for (size_t j = 0; j < p.bytes; ++j) d = std::max(d, copy[p.arena_offset + j]);
-      for (size_t j = 0; j < step.workspace_bytes; ++j) {
-        const size_t k = step.workspace_arena_offset + j;
-        d = std::max(d, copy[k]);
-        compute[k] = int(i);
-      }
-      correct &= f.pull_after_compute == (c > waited_compute ? c : -1);
-      correct &= f.compute_after_writeback == (d > waited_copy ? d : -1);
-      if (c > waited_compute) correct &= fences[size_t(c)].record_compute;
-      waited_compute = std::max(c, waited_compute);
-      waited_copy = std::max(d, waited_copy);
-      for (Range p : step.release) {
-        if (p.arena_offset == kNoArena) correct &= f.record_compute;
-        else for (size_t j = 0; j < p.bytes; ++j) compute[p.arena_offset + j] = int(i);
-      }
-      for (Range p : step.write_back) {
-        correct &= f.record_compute;
-        waited_compute = int(i);
-        if (p.arena_offset == kNoArena) std::fill(copy.begin(), copy.end(), int(i));
-        else for (size_t j = 0; j < p.bytes; ++j) copy[p.arena_offset + j] = int(i);
-      }
-    }
-  }
-  check(correct, "compiled stream waits match the byte scoreboard across passes");
+// RangeReaders (transfer_schedule.h) keeps both endpoints of a partly reused range and refuses a wrapped one. A
+// pass's own fences are checked against a byte scoreboard in fence_program_test.
+void check_range_readers() {
   paged::RangeReaders r;
   r.read(2, 4, 1);
   r.read(3, 2, 2);
@@ -354,7 +289,7 @@ void check_pass_fences() {
 }  // namespace
 
 int main() {
-  check_pass_fences();
+  check_range_readers();
   fuzz_tail(6000);
   fuzz_indexes(3000);
   fuzz_release_pull(6000);

@@ -1055,6 +1055,16 @@ if(TARGET flyx-cuda)
   set_target_properties(cuda_transfer_backend_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_transfer_backend cuda_transfer_backend_test)
   set_tests_properties(cuda_transfer_backend PROPERTIES SKIP_RETURN_CODE 77)
+  # StepExecutor on the device with the fences its fence program gives it: random passes over a reused arena with
+  # random delays on both streams, every word a compute reads checked, released ranges poisoned, write-backs checked;
+  # dropped fences caught.
+  add_executable(step_executor_poison_test backends/cuda/runtime/paged/step_executor_poison_test.cpp
+                 backends/cuda/runtime/paged/cuda_transfer_backend_test.cu
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(step_executor_poison_test PRIVATE flyx_cuda_host flyx_core)
+  set_target_properties(step_executor_poison_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
+  flyx_register_test(cuda_step_executor_poison step_executor_poison_test)
+  set_tests_properties(cuda_step_executor_poison PROPERTIES SKIP_RETURN_CODE 77)
   # The per-sequence paged slots' one owner on a real PagedRuntime: which passes map them.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
