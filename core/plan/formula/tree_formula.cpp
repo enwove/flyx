@@ -170,14 +170,15 @@ void IndexedTree::finalize_group(int gi) {
     g.prefix_bytes[j + 1] = g.prefix_bytes[j] + e.bytes;
     g.prefix_p[j + 1] = g.prefix_p[j] + e.p_row;
   }
-  for (int gr = 0; gr < kTouchGrid; ++gr) {
-    const double rows = std::ldexp(1.0, gr);
-    double* row = &g.touched_suffix[size_t(gr) * stride];
-    for (size_t j = n; j-- > 0;) {
-      const ExpertEntry& e = experts[size_t(g.first) + j];
-      const double p = std::clamp(e.p_row, 0.0, 1.0);
-      const double touch = p >= 1.0 ? 1.0 : -std::expm1(rows * std::log1p(-p));
-      row[j] = row[j + 1] + double(e.bytes) * touch;
+  // The touch chance doubles its rows a grid step: 1 - (1 - p)^(2r) = t (2 - t) with t = 1 - (1 - p)^r, which keeps a
+  // small chance's relative precision (no 1 - q cancellation) and needs no transcendental per grid point.
+  for (size_t j = n; j-- > 0;) {
+    const ExpertEntry& e = experts[size_t(g.first) + j];
+    double touch = std::clamp(e.p_row, 0.0, 1.0);
+    for (int gr = 0; gr < kTouchGrid; ++gr) {
+      const size_t at = size_t(gr) * stride;
+      g.touched_suffix[at + j] = g.touched_suffix[at + j + 1] + double(e.bytes) * touch;
+      touch = touch * (2.0 - touch);
     }
   }
 }

@@ -756,6 +756,7 @@ void UnifiedPlanner::clear_cache() {
   anchors_ = {};
   wide_cache_.clear();
   kv_geometries_.clear();
+  tree_cache_.clear();
 }
 
 uint64_t resident_key_hash(const std::unordered_set<uint64_t>& ks) {
@@ -945,7 +946,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     uint64_t global_kv_bytes = 0;
     uint64_t global_draft_bytes = 0;
     uint64_t global_kv_active_read_bytes = 0;
-    SteadyKnapsackResult dp_result;
+    // The decode time the VRAM indexed K/V would free saves as weight residency (ms a round).
+    double shadow_vram_gain_ms = 0.0;
   };
 
   // Selecting host KV changes placement only. The manifest, layer work and expert order
@@ -1325,119 +1327,241 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const double v_hbm = std::max(dp_sp.gpu_hbm_bytes_per_ms, 1.0);
         const double per_byte_save = std::max(0.0, 1.0 / v_map - 1.0 / v_hbm);
 
-        std::vector<KnapsackGroup> dp_groups;
-        dp_groups.reserve(dense_ids.size() + head_ids.size() + drafter_ids.size() + embed_ids.size() +
-                          layer_expert_groups.size());
-
-        // 1. Dense layer weights (read 100% on every visit -> visits * bytes * per_byte_save).
-        for (int id : dense_ids) {
-          if (wp.keep[size_t(id)] == Keep::resident) continue;
-          const ResourceObject& o = m.objects[size_t(id)];
-          const int v = std::max(1, phys_visit_count[o.owner.index]);
-          const double gain = double(v) * double(o.bytes) * per_byte_save;
-          dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
-        }
-        // 2. Output head weights (read on target logits + each autoregressive draft step in speculative rounds).
-        const double spec_reads = req.work.speculation ? double(std::max(dec_rows, 1)) : 1.0;
-        for (int id : head_ids) {
-          if (wp.keep[size_t(id)] == Keep::resident) continue;
-          const ResourceObject& o = m.objects[size_t(id)];
-          const double gain = spec_reads * double(o.bytes) * per_byte_save;
-          dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
-        }
-        // 3. Drafter weights (P11: competes dynamically against experts & KV! Read 1 context + draft_steps times/round).
-        for (int id : drafter_ids) {
-          if (wp.keep[size_t(id)] == Keep::resident) continue;
-          const ResourceObject& o = m.objects[size_t(id)];
-          const double gain = req.work.speculation ? (spec_reads * double(o.bytes) * per_byte_save) : 0.0;
-          dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
-        }
-        // 4. Embedding table: its own step gathers a row a token (tiny read bytes -> naturally dead last in DP),
-        // but a tied head, or a drafter's tied pick, reads the table in place beside it (EmbedRead::whole_table: every
-        // row a round), and each such read counts as a head of its own would.
-        for (int id : embed_ids) {
-          if (wp.keep[size_t(id)] == Keep::resident) continue;
-          const ResourceObject& o = m.objects[size_t(id)];
-          uint64_t read = std::min<uint64_t>(o.bytes, uint64_t(dec_rows) * 4096ull);
-          for (const auto& st : m.steps) {
-            if (st.kind == interfaces::StepKind::embed) continue;
-            for (const auto& u : st.uses)
-              if (u.object == id) read += u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes;
-          }
-          const double gain = double(read) * per_byte_save;
-          dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
-        }
-        // 5. MoE layers: exact probabilistic expectation f_l(m) = E[T_l(D_l, T_l, R)] as Multiple-Choice groups!
-        for (const auto& [p, vec] : layer_expert_groups) {
-          MoeLayerCurveInput lc;
-          lc.physical_layer = p;
-          lc.visits = std::max(1, phys_visit_count[p]);
-          // Auto splits are opportunistic after routing. Do not evict a hot weight on the
-          // assumption that a CPU handoff will pay for the resulting additional PCIe traffic.
-          lc.allow_cpu_compute = false;
-          lc.force_cpu_compute = req.work.force_host_compute && !req.state.pageable_weights_only &&
-                                 dp_sp.cold_cpu_executable(p);
-          if (auto wit = layer_work_meta.find(p); wit != layer_work_meta.end()) {
-            lc.top_k = std::max(wit->second.moe_top_k, 1);
-            lc.hidden = wit->second.moe_hidden;
-            lc.flops_per_route = wit->second.moe_flops_per_route;
-          }
-          if (lc.flops_per_route <= 0.0 && !vec.empty()) {
-            double total_full = 0.0, total_read = 0.0;
-            for (const auto& st : m.steps) {
-              if (st.physical_layer != p) continue;
-              for (const auto& u : st.uses) {
-                if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
-                if (m.objects[size_t(u.object)].kind != ObjectKind::expert_group) continue;
-                total_full += double(u.bytes);
-                total_read += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
-              }
-              break;
-            }
-            if (total_full > 0.0 && total_read > 0.0 && total_read < total_full * 0.99) {
-              const int tot_e = std::max(layer_total_experts[p], 1);
-              lc.top_k = std::clamp(int(std::llround((total_read / total_full) * double(tot_e) / double(dec_rows))), 1,
-                                    tot_e);
-            }
-          }
-          lc.object_ids.reserve(vec.size());
-          lc.object_bytes.reserve(vec.size());
-          lc.object_prob.reserve(vec.size());
-          lc.object_expert_count.reserve(vec.size());
-          for (int id : vec) {
-            if (wp.keep[size_t(id)] == Keep::resident) continue;
-            const ResourceObject& o = m.objects[size_t(id)];
-            lc.object_ids.push_back(id);
-            lc.object_bytes.push_back(o.bytes);
-            lc.object_prob.push_back(expert_obj_share(o));
-            lc.object_expert_count.push_back(std::max<int>(int(o.expert_count), 1));
-          }
-          if (!lc.object_ids.empty()) {
-            dp_groups.push_back(build_moe_knapsack_group(lc, dec_rows, dp_sp));
-          }
-        }
-
-        // Solve unified 1D Multiple-Choice Knapsack DP (< 0.4 ms) + exact residual sub-bucket polish!
-        cand.dp_result = solve_steady_knapsack_dp(dp_groups, avail_pool_bytes);
-
         struct PromotedItem {
           int obj_id = -1;
-          double marginal_density = 0.0;
+          double marginal_density = 0.0;  // ms a round saved per byte held
         };
         std::vector<PromotedItem> promoted;
-        for (size_t gi = 0; gi < dp_groups.size(); ++gi) {
-          const auto& grp = dp_groups[gi];
-          const int m_pick = cand.dp_result.chosen_prefix[gi];
-          for (int j = 0; j < m_pick && size_t(j) < grp.object_ids.size(); ++j) {
-            const int id = grp.object_ids[size_t(j)];
-            const uint64_t b = std::max<uint64_t>(grp.object_bytes[size_t(j)], 1);
-            double dg = 0.0;
-            if (grp.is_moe && size_t(j + 1) < grp.full_gain_curve.size()) {
-              dg = std::max(0.0, grp.full_gain_curve[size_t(j + 1)] - grp.full_gain_curve[size_t(j)]);
-            } else if (!grp.is_moe && grp.choices.size() >= 2) {
-              dg = grp.choices[1].gain_ms;
+        const uint64_t kv_vram_freed =
+            cand.global_kv_bytes > cand.global_draft_bytes ? cand.global_kv_bytes - cand.global_draft_bytes : 0ull;
+
+        // The tree planner (core/plan/planner) chooses the steady residency: the bound manifest's movable weights
+        // indexed once per model (loops and drafter reads are visits of one copy), filled by touch chance per byte
+        // within the room the walk leaves them.  It prices cold experts as streamed through its arena while decode
+        // reads them in place, so the room its arena takes is filled in its value order; the exact walk below stays
+        // the only proof of fit.  A forced CPU split keeps the legacy curves (the planner places nothing on a CPU:
+        // Gate 4), as does a planner refusal.
+        bool tree_chose = false;
+        if (!req.work.force_host_compute) {
+          std::vector<uint8_t> movable(N, 0);
+          auto mark = [&](const std::vector<int>& ids) {
+            for (int id : ids)
+              if (wp.keep[size_t(id)] != Keep::resident) movable[size_t(id)] = 1;
+          };
+          mark(dense_ids);
+          mark(head_ids);
+          mark(drafter_ids);
+          for (const auto& [p, vec] : layer_expert_groups) mark(vec);
+          const StepWorkAtRowsFn tree_work = [&](size_t s, int rows) { return work_at(s, rows); };
+          const auto top_k_of = [&](int p) {
+            const auto it = layer_work_meta.find(p);
+            return it == layer_work_meta.end() ? 0 : it->second.moe_top_k;
+          };
+          std::optional<ManifestTreeIndex> own_tree;
+          ManifestTreeIndex* tree = nullptr;
+          if (use_cache) {
+            tree = &tree_cache_.get(m_ptr, movable, tree_work, dec_rows, top_k_of);
+          } else {
+            own_tree.emplace(index_manifest(m, movable, tree_work, dec_rows, top_k_of));
+            tree = &*own_tree;
+          }
+          LiveStep step;
+          step.tree = tree;
+          step.speeds = &dp_sp;
+          step.expert_share = data.share;
+          step.on_device.assign(N, 0);
+          step.host_pageable.assign(N, 0);
+          for (const ResourceObject& o : m.objects) {
+            if (!movable[size_t(o.id)]) continue;
+            const uint64_t k = object_key_of(o);
+            step.on_device[size_t(o.id)] = req.state.prev_decode_resident_keys.count(k) != 0;
+            step.host_pageable[size_t(o.id)] = req.state.pageable_weight(k);
+          }
+          step.device_room_bytes = avail_pool_bytes;
+          step.granule_bytes = gran;
+          step.shape.rows = dec_rows;
+          step.shape.pos_begin = active_ctx;
+          step.shape.max_ctx = alloc_ctx;
+          step.shape.session_id = req.work.session_id;
+          step.shape.next_expected_rows = dec_rows;
+          step.shape.graph_reuse_hint = int(std::min<int64_t>(amort.expert_swap_rounds, 1 << 20));
+          const LiveAnswer ans = plan_live_step(step);
+          if (ans.ok) {
+            tree_chose = true;
+            ++tree_plans_;
+            // Every candidate in value order (bytes read a round per byte held), the planner's residents first among
+            // equals: its answer within its room, then what that room's arena left (decode streams nothing).  What
+            // the tree does not index joins at its own value: the embedding table (its own step gathers a row a
+            // token; a tied head or a drafter's tied pick reads it whole in place, as a head of its own would) and
+            // weights no step reads.
+            struct Ranked {
+              int id = -1;
+              double value = 0.0;
+              bool planned = false;
+            };
+            std::vector<Ranked> order;
+            order.reserve(ans.resident.size() + ans.rest.size() + embed_ids.size());
+            for (size_t i = 0; i < ans.resident.size(); ++i) order.push_back({ans.resident[i], ans.resident_value[i], true});
+            for (size_t i = 0; i < ans.rest.size(); ++i) order.push_back({ans.rest[i], ans.rest_value[i], false});
+            std::vector<uint8_t> listed(N, 0);
+            for (const Ranked& r : order) listed[size_t(r.id)] = 1;
+            for (int id : embed_ids) {
+              if (wp.keep[size_t(id)] == Keep::resident || listed[size_t(id)]) continue;
+              const ResourceObject& o = m.objects[size_t(id)];
+              uint64_t read = std::min<uint64_t>(o.bytes, uint64_t(dec_rows) * 4096ull);
+              for (const auto& st : m.steps) {
+                if (st.kind == interfaces::StepKind::embed) continue;
+                for (const auto& u : st.uses)
+                  if (u.object == id) read += u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes;
+              }
+              order.push_back({id, double(read) / double(std::max<uint64_t>(o.bytes, 1)), false});
+              listed[size_t(id)] = 1;
             }
-            promoted.push_back({id, dg / double(b)});
+            for (size_t id = 0; id < N; ++id)
+              if (movable[id] && !listed[id]) order.push_back({int(id), 0.0, false});
+            std::stable_sort(order.begin(), order.end(), [](const Ranked& x, const Ranked& y) {
+              if (x.value != y.value) return x.value > y.value;
+              return x.planned && !y.planned;
+            });
+            uint64_t used = 0;
+            for (const Ranked& r : order) {
+              const uint64_t b = m.objects[size_t(r.id)].bytes;
+              if (used + b > avail_pool_bytes) continue;
+              used += b;
+              promoted.push_back({r.id, r.value * per_byte_save});
+            }
+            // The VRAM indexed K/V would free is worth what the least valuable residents it displaces save.
+            if (kv_vram_freed > 0) {
+              std::vector<PromotedItem> by_value = promoted;
+              std::stable_sort(by_value.begin(), by_value.end(), [](const PromotedItem& x, const PromotedItem& y) {
+                return x.marginal_density > y.marginal_density;
+              });
+              uint64_t left = kv_vram_freed;
+              double gain = 0.0;
+              for (auto it = by_value.rbegin(); it != by_value.rend() && left > 0; ++it) {
+                const uint64_t b = std::min<uint64_t>(m.objects[size_t(it->obj_id)].bytes, left);
+                gain += it->marginal_density * double(b);
+                left -= b;
+              }
+              cand.shadow_vram_gain_ms = gain;
+            }
+          } else {
+            ++tree_fallbacks_;
+          }
+        }
+
+        if (!tree_chose) {
+          std::vector<KnapsackGroup> dp_groups;
+          dp_groups.reserve(dense_ids.size() + head_ids.size() + drafter_ids.size() + embed_ids.size() +
+                            layer_expert_groups.size());
+
+          // 1. Dense layer weights (read 100% on every visit -> visits * bytes * per_byte_save).
+          for (int id : dense_ids) {
+            if (wp.keep[size_t(id)] == Keep::resident) continue;
+            const ResourceObject& o = m.objects[size_t(id)];
+            const int v = std::max(1, phys_visit_count[o.owner.index]);
+            const double gain = double(v) * double(o.bytes) * per_byte_save;
+            dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
+          }
+          // 2. Output head weights (read on target logits + each autoregressive draft step in speculative rounds).
+          const double spec_reads = req.work.speculation ? double(std::max(dec_rows, 1)) : 1.0;
+          for (int id : head_ids) {
+            if (wp.keep[size_t(id)] == Keep::resident) continue;
+            const ResourceObject& o = m.objects[size_t(id)];
+            const double gain = spec_reads * double(o.bytes) * per_byte_save;
+            dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
+          }
+          // 3. Drafter weights (P11: competes dynamically against experts & KV! Read 1 context + draft_steps times/round).
+          for (int id : drafter_ids) {
+            if (wp.keep[size_t(id)] == Keep::resident) continue;
+            const ResourceObject& o = m.objects[size_t(id)];
+            const double gain = req.work.speculation ? (spec_reads * double(o.bytes) * per_byte_save) : 0.0;
+            dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
+          }
+          // 4. Embedding table: its own step gathers a row a token (tiny read bytes -> naturally dead last in DP),
+          // but a tied head, or a drafter's tied pick, reads the table in place beside it (EmbedRead::whole_table: every
+          // row a round), and each such read counts as a head of its own would.
+          for (int id : embed_ids) {
+            if (wp.keep[size_t(id)] == Keep::resident) continue;
+            const ResourceObject& o = m.objects[size_t(id)];
+            uint64_t read = std::min<uint64_t>(o.bytes, uint64_t(dec_rows) * 4096ull);
+            for (const auto& st : m.steps) {
+              if (st.kind == interfaces::StepKind::embed) continue;
+              for (const auto& u : st.uses)
+                if (u.object == id) read += u.read_in_place_bytes ? u.read_in_place_bytes : u.bytes;
+            }
+            const double gain = double(read) * per_byte_save;
+            dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
+          }
+          // 5. MoE layers: exact probabilistic expectation f_l(m) = E[T_l(D_l, T_l, R)] as Multiple-Choice groups!
+          for (const auto& [p, vec] : layer_expert_groups) {
+            MoeLayerCurveInput lc;
+            lc.physical_layer = p;
+            lc.visits = std::max(1, phys_visit_count[p]);
+            // Auto splits are opportunistic after routing. Do not evict a hot weight on the
+            // assumption that a CPU handoff will pay for the resulting additional PCIe traffic.
+            lc.allow_cpu_compute = false;
+            lc.force_cpu_compute = req.work.force_host_compute && !req.state.pageable_weights_only &&
+                                   dp_sp.cold_cpu_executable(p);
+            if (auto wit = layer_work_meta.find(p); wit != layer_work_meta.end()) {
+              lc.top_k = std::max(wit->second.moe_top_k, 1);
+              lc.hidden = wit->second.moe_hidden;
+              lc.flops_per_route = wit->second.moe_flops_per_route;
+            }
+            if (lc.flops_per_route <= 0.0 && !vec.empty()) {
+              double total_full = 0.0, total_read = 0.0;
+              for (const auto& st : m.steps) {
+                if (st.physical_layer != p) continue;
+                for (const auto& u : st.uses) {
+                  if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
+                  if (m.objects[size_t(u.object)].kind != ObjectKind::expert_group) continue;
+                  total_full += double(u.bytes);
+                  total_read += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+                }
+                break;
+              }
+              if (total_full > 0.0 && total_read > 0.0 && total_read < total_full * 0.99) {
+                const int tot_e = std::max(layer_total_experts[p], 1);
+                lc.top_k = std::clamp(int(std::llround((total_read / total_full) * double(tot_e) / double(dec_rows))), 1,
+                                      tot_e);
+              }
+            }
+            lc.object_ids.reserve(vec.size());
+            lc.object_bytes.reserve(vec.size());
+            lc.object_prob.reserve(vec.size());
+            lc.object_expert_count.reserve(vec.size());
+            for (int id : vec) {
+              if (wp.keep[size_t(id)] == Keep::resident) continue;
+              const ResourceObject& o = m.objects[size_t(id)];
+              lc.object_ids.push_back(id);
+              lc.object_bytes.push_back(o.bytes);
+              lc.object_prob.push_back(expert_obj_share(o));
+              lc.object_expert_count.push_back(std::max<int>(int(o.expert_count), 1));
+            }
+            if (!lc.object_ids.empty()) {
+              dp_groups.push_back(build_moe_knapsack_group(lc, dec_rows, dp_sp));
+            }
+          }
+
+          // Solve unified 1D Multiple-Choice Knapsack DP (< 0.4 ms) + exact residual sub-bucket polish!
+          const SteadyKnapsackResult dp_result = solve_steady_knapsack_dp(dp_groups, avail_pool_bytes);
+          if (dp_result.ok && kv_vram_freed > 0)
+            cand.shadow_vram_gain_ms = dp_result.shadow_price_ms_per_byte(kv_vram_freed) * double(kv_vram_freed);
+
+          for (size_t gi = 0; gi < dp_groups.size(); ++gi) {
+            const auto& grp = dp_groups[gi];
+            const int m_pick = dp_result.chosen_prefix[gi];
+            for (int j = 0; j < m_pick && size_t(j) < grp.object_ids.size(); ++j) {
+              const int id = grp.object_ids[size_t(j)];
+              const uint64_t b = std::max<uint64_t>(grp.object_bytes[size_t(j)], 1);
+              double dg = 0.0;
+              if (grp.is_moe && size_t(j + 1) < grp.full_gain_curve.size()) {
+                dg = std::max(0.0, grp.full_gain_curve[size_t(j + 1)] - grp.full_gain_curve[size_t(j)]);
+              } else if (!grp.is_moe && grp.choices.size() >= 2) {
+                dg = grp.choices[1].gain_ms;
+              }
+              promoted.push_back({id, dg / double(b)});
+            }
           }
         }
 
@@ -2059,10 +2183,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // lambda(V) plus HBM KV scan time exceeds the KV indexer's fixed scan floor.
     const uint64_t kv_vram_freed =
         (exact.global_kv_bytes > exact.global_draft_bytes) ? (exact.global_kv_bytes - exact.global_draft_bytes) : 0ull;
-    const double shadow_vram_gain_ms =
-        (kv_vram_freed > 0 && exact.dp_result.ok)
-            ? (exact.dp_result.shadow_price_ms_per_byte(kv_vram_freed) * double(kv_vram_freed))
-            : 0.0;
+    const double shadow_vram_gain_ms = kv_vram_freed > 0 ? exact.shadow_vram_gain_ms : 0.0;
     const HardwareSpeeds def_sp = HardwareSpeeds::conservative_defaults();
     const double hbm_rate =
         (req.speeds && req.speeds->gpu_hbm_bytes_per_ms > 0.0) ? req.speeds->gpu_hbm_bytes_per_ms

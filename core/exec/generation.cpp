@@ -1508,7 +1508,11 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
           home_planner ? (" | decode_cache_hit=" + std::to_string(home_planner->decode_layout_cache_hits() - home_hits_before) +
                           " decode_cache_miss=" +
                           std::to_string(home_planner->decode_layout_cache_misses() - home_misses_before) + " wide_hit=" +
-                          std::to_string(prep.plan.cache_hit ? 1 : 0))
+                          std::to_string(prep.plan.cache_hit ? 1 : 0) +
+                          " | tree_plans=" + std::to_string(home_planner->tree_plans()) +
+                          " tree_fallbacks=" + std::to_string(home_planner->tree_fallbacks()) +
+                          " tree_index_builds=" + std::to_string(home_planner->tree_index_builds()) +
+                          " tree_index_hits=" + std::to_string(home_planner->tree_index_hits()))
                        : std::string{};
       log::info("flyx: unified plan (rows=%d, pos=%lld): pass_rows=%d order=%s sub_rows=%d cache_hit=%d | "
                 "plan=%.1f ms alloc=%.1f ms | est move_in=%.1f exec=%.1f move_to_decode=%.1f ms | held=%.1f MiB | "

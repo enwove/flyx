@@ -219,6 +219,7 @@ add_library(flyx_core STATIC
   core/plan/formula/tree_formula.cpp
   core/plan/planner/tree_index.cpp
   core/plan/planner/planner.cpp
+  core/plan/planner/live_bridge.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp

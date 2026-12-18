@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,8 @@
 #include "core/plan/formula/space.h"
 #include "core/plan/formula/topology.h"
 #include "core/plan/formula/tree_formula.h"
+#include "core/plan/hardware_speeds.h"
+#include "core/plan/planner/live_bridge.h"
 #include "core/plan/planner/planner.h"
 #include "core/plan/planner/tree_index.h"
 #include "core/plan/types.h"
@@ -794,6 +797,117 @@ void test_qwen_scale() {
   std::printf("  fast hit (rows = 1, layout holds): %.3f us\n", us);
 }
 
+// A manifest the way a model emits one: embed, two physical layers (a dense object and four expert groups each, a K/V
+// object), layer 0 visited again by a loop, a head.  The bridge indexes each weight once (the loop's second visit
+// reads the same leaf and group), maps every tree object back to its manifest id, and answers in manifest ids.
+interfaces::ResourceManifest bridge_manifest() {
+  interfaces::ResourceManifest m;
+  auto add = [&](interfaces::ObjectKind kind, interfaces::OwnerKind owner, int index, uint64_t bytes, int first = 0) {
+    interfaces::ResourceObject o;
+    o.id = int(m.objects.size());
+    o.kind = kind;
+    o.owner = {owner, index};
+    o.bytes = bytes;
+    if (kind == interfaces::ObjectKind::expert_group) {
+      o.expert_first = uint32_t(first);
+      o.expert_count = 1;
+    }
+    m.objects.push_back(o);
+    return o.id;
+  };
+  using K = interfaces::ObjectKind;
+  using O = interfaces::OwnerKind;
+  const int embed = add(K::embed_weights, O::model, 0, 64 * kMiB);
+  int dense[2], experts[2][4];
+  for (int l = 0; l < 2; ++l) {
+    dense[l] = add(K::dense_weights, O::layer, l, 32 * kMiB);
+    for (int e = 0; e < 4; ++e) experts[l][e] = add(K::expert_group, O::layer, l, 16 * kMiB, e);
+  }
+  const int kv = add(K::kv_exact, O::visit, 0, 8 * kMiB);
+  const int head = add(K::head_weights, O::model, 0, 48 * kMiB);
+  auto step = [&](interfaces::StepKind kind, int layer, int visit, std::vector<int> uses) {
+    interfaces::ResourceStep st;
+    st.kind = kind;
+    st.physical_layer = layer;
+    st.visit = visit;
+    st.rows = 1;
+    for (int id : uses) st.uses.push_back({id, 0, m.objects[size_t(id)].bytes});
+    m.steps.push_back(st);
+  };
+  step(interfaces::StepKind::embed, -1, -1, {embed});
+  int visit = 0;
+  for (int l : {0, 1, 0}) {
+    std::vector<int> uses{dense[l]};
+    for (int e = 0; e < 4; ++e) uses.push_back(experts[l][e]);
+    if (l == 0) uses.push_back(kv);
+    step(interfaces::StepKind::layer, l, visit++, uses);
+  }
+  step(interfaces::StepKind::head, -1, -1, {head});
+  return m;
+}
+
+void test_live_bridge() {
+  const auto m = std::make_shared<const interfaces::ResourceManifest>(bridge_manifest());
+  std::vector<uint8_t> movable(m->objects.size(), 0);
+  for (const auto& o : m->objects)
+    movable[size_t(o.id)] = o.kind != interfaces::ObjectKind::embed_weights && o.kind != interfaces::ObjectKind::kv_exact;
+  ManifestTreeIndex t = index_manifest(*m, movable, {}, 0, [](int) { return 2; });
+  const IndexedTree& tree = t.index.tree();
+  check(t.index.object_count() == 1 + 4 + 1 + 4 + 1, "every movable weight is one tree object (an expert group each)");
+  check(t.tree_obj[0] == -1 && t.tree_obj[11] == -1, "the embedding and the K/V are not the planner's");
+  bool roundtrip = true;
+  for (int o = 0; o < t.index.object_count(); ++o) roundtrip = roundtrip && t.tree_obj[size_t(t.manifest_id[size_t(o)])] == o;
+  check(roundtrip, "tree objects and manifest ids map one to one");
+  check(tree.groups.size() == 2 && t.group_layer[0] == 0 && t.group_layer[1] == 1 && t.group_top_k[0] == 2,
+        "one MoE group a physical layer, its top_k from the model");
+  check(tree.group_visits[0] == 2 && tree.group_visits[1] == 1,
+        "the loop's second visit of layer 0 reads the same group: one copy, two visits");
+  const int dense0_leaf = t.index.objects()[size_t(t.tree_obj[1])].leaf;
+  check(dense0_leaf >= 0 && tree.leaf_visits[size_t(dense0_leaf)] == 2, "and the same dense leaf");
+  check(t.index.physical_weight_bytes() == 2 * 32 * kMiB + 8 * 16 * kMiB + 48 * kMiB &&
+            t.index.logical_weight_bytes() == 3 * 32 * kMiB + 12 * 16 * kMiB + 48 * kMiB,
+        "space counts each weight once, a pass reads layer 0 twice");
+
+  const HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
+  auto ask = [&](uint64_t room) {
+    LiveStep step;
+    step.tree = &t;
+    step.speeds = &sp;
+    step.expert_share.assign(m->objects.size(), 0.25);
+    step.device_room_bytes = room;
+    step.shape.rows = 1;
+    step.shape.next_expected_rows = 1;
+    step.shape.graph_reuse_hint = 64;
+    return plan_live_step(step);
+  };
+  const LiveAnswer all = ask(4 * kGiB);
+  check(all.ok && all.rest.empty() && all.resident.size() == 11, "room for everything keeps everything");
+  check(all.resident_value.size() == all.resident.size() &&
+            std::is_sorted(all.resident_value.begin(), all.resident_value.end(), std::greater<double>()),
+        "most valuable per byte first");
+  check(all.resident.front() == 1 && near(all.resident_value.front(), 2.0),
+        "layer 0's dense weights (read twice a pass) lead");
+  const LiveAnswer some = ask(160 * kMiB);
+  uint64_t held = 0;
+  for (int id : some.resident) held += m->objects[size_t(id)].bytes;
+  check(some.ok && !some.resident.empty() && !some.rest.empty() && held <= 160 * kMiB,
+        fmt("a tight room keeps a prefix (%.0f MiB held of 160)", double(held) / double(kMiB)));
+  check(std::find(some.resident.begin(), some.resident.end(), 1) != some.resident.end(),
+        "and it holds the weights read most");
+
+  // One index a model: a manifest that differs only in its session stamps indexes alike.
+  ManifestTreeCache cache;
+  cache.get(m, movable, {}, 0);
+  auto restamped = std::make_shared<interfaces::ResourceManifest>(*m);
+  for (auto& o : restamped->objects) o.session_id = 7;
+  cache.get(restamped, movable, {}, 0);
+  check(cache.builds() == 1 && cache.hits() == 1, "a new session's manifest reuses the model's index");
+  std::vector<uint8_t> fewer = movable;
+  fewer[12] = 0;
+  cache.get(restamped, fewer, {}, 0);
+  check(cache.builds() == 2, "another candidate set is another index");
+}
+
 }  // namespace
 
 int main() {
@@ -806,5 +920,6 @@ int main() {
   test_crossover();
   test_hetero_multi_gpu();
   test_qwen_scale();
+  test_live_bridge();
   return flyx::test::finish("tree_planner_test");
 }

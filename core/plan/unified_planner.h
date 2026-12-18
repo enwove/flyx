@@ -28,6 +28,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/kv_geometry_key.h"
 #include "core/plan/pageable_stage.h"
+#include "core/plan/planner/live_bridge.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
@@ -330,6 +331,12 @@ class UnifiedPlanner {
   uint64_t wide_cache_misses() const { return wide_cache_misses_; }
   // Geometry pointers resolved by content (one per new pointer, never one a round).
   uint64_t kv_geometry_resolutions() const { return kv_geometries_.resolutions(); }
+  // The tree planner (core/plan/planner) choosing the steady decode residency: solves it answered, solves it refused
+  // (the knapsack curves answered them instead), and indexed manifests built and reused.
+  uint64_t tree_plans() const { return tree_plans_; }
+  uint64_t tree_fallbacks() const { return tree_fallbacks_; }
+  uint64_t tree_index_builds() const { return tree_cache_.builds(); }
+  uint64_t tree_index_hits() const { return tree_cache_.hits(); }
 
  private:
   struct ManifestAnchor {
@@ -478,6 +485,9 @@ class UnifiedPlanner {
   uint64_t wide_cache_hits_ = 0;
   uint64_t wide_cache_misses_ = 0;
   KvGeometryInterner kv_geometries_;  // the cache keys' geometry identities (cleared with the caches)
+  ManifestTreeCache tree_cache_;      // each model's indexed decode manifest, built once (cleared with the caches)
+  uint64_t tree_plans_ = 0;
+  uint64_t tree_fallbacks_ = 0;
 };
 
 }  // namespace flyx::plan
