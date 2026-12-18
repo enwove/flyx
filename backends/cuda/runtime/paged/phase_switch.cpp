@@ -1942,12 +1942,14 @@ void PhaseSwitch::issue_post_commit_copies() {
     rt_.dev_pool_.prewarm(size_add(pool.lent, keep));
   } else {
 #if defined(_WIN32)
-    // Desktop pressure can increase even between translation and commit.
+    // Desktop pressure can increase even between translation and commit. The pool's granules are VMM pieces, so the
+    // floor is the one the driver keeps for pieces (pieces_floor, as device_reserve_floor and the pool's own growth
+    // use), not the monolithic-allocation kPagedFloor that trimmed warm granules a pieces floor would have kept.
     const size_t required = tp_.device.idle_target(active, tp_.arena_mapped_target, pool.idle, gran, false);
     size_t fr = 0, tot = 0;
     if (keep > required && gpu_memory(&fr, &tot))
       keep = std::min(keep, prefill_warm_trim_target(pool.created(), pool.lent, pool.idle, pool.lent + required,
-                                                    gran, fr, wddm_budget_reserve(fr, kPagedFloor)));
+                                                    gran, fr, wddm_budget_reserve(fr, pieces_floor())));
 #endif
     if (keep < pool.idle) rt_.dev_pool_.trim(keep);
   }
