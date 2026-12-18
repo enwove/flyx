@@ -379,6 +379,11 @@ flyx_register_test(restore_pacing restore_pacing_test)
 # Flat key and table-id membership sets for per-plan object work against std::unordered_set (pure CPU).
 flyx_add_unit_test(flat_key_set_test backends/cuda/runtime/paged/flat_key_set_test.cpp)
 flyx_register_test(flat_key_set flat_key_set_test)
+# A pass's transfers as one fence program: 10,000+ random passes against a brute-force hazard oracle and a jittered
+# device model driving TransferEngine, cycle injection, lane arbitration, the legacy fences (pure CPU, no CUDA).
+flyx_add_unit_test(fence_program_test backends/cuda/runtime/paged/fence_program_test.cpp)
+target_sources(fence_program_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/transfer_engine.cpp)
+flyx_register_test(fence_program fence_program_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(gguf_models_test models/gguf_test.cpp)
 flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)

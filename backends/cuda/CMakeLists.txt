@@ -145,6 +145,8 @@ set(FLYX_CUDA_BIND_SOURCES
   runtime/paged/weight_rebind.cpp runtime/paged/weight_profile.cpp)
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES} ${FLYX_CUDA_BIND_SOURCES})
 target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels flyx_cuda_cold_cpu CUDA::cudart_static ${CMAKE_DL_LIBS})
+# The pass transfer engine (fence program, lane arbiter) and its CUDA streams and events.
+target_sources(flyx_cuda_host PRIVATE runtime/paged/transfer_engine.cpp runtime/paged/cuda_transfer_backend.cpp)
 target_precompile_headers(flyx_cuda_host PRIVATE
     <cuda.h> <cuda_runtime.h>
     <algorithm> <atomic> <chrono> <cmath> <cstdint> <cstdio> <cstring>
