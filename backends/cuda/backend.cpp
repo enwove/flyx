@@ -2192,15 +2192,24 @@ int cold_layer_caps(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint3
   }
 }
 
-// ABI 125: best-effort host-side PLE table prefetch called before prefill planning and enter_prefill.
-// Never throws across the C ABI and never touches device state.
-void prefill_prefetch(flyx_seq* s, int32_t pos, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
-                      int32_t n_prev) {
-  if (!s || !s->m || !tokens || n <= 0 || pos < 0) return;
+// ABI 131: best-effort host-side read-ahead of a request's inputs (flyx_prefetch_req::flags).  Never throws across the
+// C ABI, never touches device state or allocates device memory, never pins or locks host memory.
+//  - FLYX_PREFETCH_VISION: vision weights kept on disk (vision=disk) asked of the OS file cache (VisionDiskStore).
+//  - FLYX_PREFETCH_PLE: the session's off-device PLE rows of the prompt range (PlePrefetcher::prefetch_prompt), which
+//    the pass's begin_prefill takes only where its range, tokens and n-gram history match.  Any token id hashes to a
+//    row of the table (offset + hash % modulus, ops/ple/hash.h), an image's placeholder ids included.
+//  - FLYX_PREFETCH_EMBED: nothing to read.  A pass reads token-embedding rows in place only from the device or from
+//    page-locked host memory (embed=host's host_alloc; the residency solver's host_read embedding is pinned only, a
+//    pageable one is streamed whole), whose pages are resident already.
+void prefetch_inputs(const flyx_bmodel* m, const flyx_prefetch_req* req) {
+  if (!m || !req) return;
+  if ((req->flags & FLYX_PREFETCH_VISION) && m->vision_disk.active()) (void)m->vision_disk.prefetch_async();
+  flyx_seq* s = req->seq;
+  if (!(req->flags & FLYX_PREFETCH_PLE) || !s || s->m != m || !req->tokens || req->n <= 0 || req->pos < 0) return;
   if (s->ple_prefetch.empty()) return;
   try {
-    std::shared_lock<std::shared_mutex> residency(s->m->residency_mu);
-    s->ple_prefetch.prefetch_prompt(s->m, pos, tokens, n, prev_tokens, n_prev);
+    std::shared_lock<std::shared_mutex> residency(m->residency_mu);
+    s->ple_prefetch.prefetch_prompt(m, req->pos, req->tokens, req->n, req->prev_tokens, req->n_prev);
   } catch (...) {
     s->ple_prefetch.end_prefill();
   }
@@ -2233,7 +2242,7 @@ const flyx_backend_api kApi = {
     expert_prior_scores,
     kv_pool_usage,
     seq_stops_on_device,  // ABI 122: runtime/runner.cpp
-    prefill_prefetch,     // ABI 125: early host-side PLE prefetch before planning and enter_prefill
+    prefetch_inputs,      // ABI 131: host-side read-ahead of PLE rows and on-disk vision weights
 };
 
 }  // namespace flyx::cuda

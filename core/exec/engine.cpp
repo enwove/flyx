@@ -31,6 +31,7 @@
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
 #include "core/exec/hardware_probe_registry.h"
+#include "core/exec/input_prep.h"
 #include "core/exec/unified_session_capacity.h"
 #include "core/plan/load_placement.h"
 #include "core/exec/load_manifests.h"
@@ -1632,6 +1633,9 @@ bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
   const vision::VisionCacheKey key{img.sha256, norm_detail, max_tokens};
   if (vision_cache_.get(key, out)) return true;
 
+  // Beat 0 of input preparation (core/exec/input_prep.h): the encoder's weights read ahead where the backend keeps them
+  // off the device (vision=disk), beside the CPU's decode and preprocessing of the image below.
+  input_prep::prefetch_vision(api_, bm_);
   const double t_enc0 = os::now_ms();
   interfaces::RgbImage rgb;
   if (!vision::decode_image_bytes(img.bytes.data(), img.bytes.size(), &rgb, err, model_->vision()->alpha_background())) {

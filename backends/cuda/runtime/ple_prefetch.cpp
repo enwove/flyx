@@ -316,16 +316,17 @@ void PlePrefetcher::promote_next(Lane& lane, int32_t pos0) noexcept {
 }
 
 PlePrefetcher::IoStatus PlePrefetcher::io_of(const PassRows& p) const noexcept {
-  if (failed_ && failed_->load(std::memory_order_acquire)) return IoStatus::failed;
-  if (!p.active) return IoStatus::none;
-  return p.collected >= p.slice_ends.size() ? IoStatus::complete : IoStatus::reading;
+  if (failed_ && failed_->load(std::memory_order_acquire)) return IoStatus::kFailed;
+  if (!p.active) return IoStatus::kNone;
+  return p.collected >= p.slice_ends.size() ? IoStatus::kComplete : IoStatus::kReading;
 }
 
 PlePrefetcher::Offer PlePrefetcher::lane_offer(const Lane& lane, int32_t history, int32_t ngram, int32_t pos0,
                                                const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
                                                int32_t given) const noexcept {
   Offer o;
-  o.key.block = lane.block;
+  o.kind = interfaces::PrefetchKind::kPleTable;
+  o.block = lane.block;
   o.pos0 = pos0;
   o.rows = std::max(n, 0);
   // `pass` before promotion: where it no longer reaches pos0 but a lookahead read does, that read is the offer.
@@ -335,10 +336,10 @@ PlePrefetcher::Offer PlePrefetcher::lane_offer(const Lane& lane, int32_t history
                              : lane.pass;
   auto take = [&](const PassRows& p, int32_t rows) {
     if (o.covered == 0) {
-      o.key.generation = p.generation;
-      o.key.content = p.content;
+      o.generation = p.generation;
+      o.content_hash = p.content;
       o.io = io_of(p);
-    } else if (io_of(p) != IoStatus::complete && o.io == IoStatus::complete) {
+    } else if (io_of(p) != IoStatus::kComplete && o.io == IoStatus::kComplete) {
       o.io = io_of(p);
     }
     o.covered += rows;
@@ -346,7 +347,7 @@ PlePrefetcher::Offer PlePrefetcher::lane_offer(const Lane& lane, int32_t history
   };
   if (matches_range(pass, history, pos0, tokens, n, prev_tokens, given)) {
     take(pass, n);
-    o.cover = Cover::full;
+    o.cover = Cover::kFull;
     return o;
   }
   if (!(pass.active && pass.early_prefetched && pos0 >= pass.pos0 && int64_t(pos0) < pass.end_pos() &&
@@ -355,7 +356,7 @@ PlePrefetcher::Offer PlePrefetcher::lane_offer(const Lane& lane, int32_t history
   const int32_t prefix_n = int32_t(pass.end_pos() - int64_t(pos0));
   if (!matches_range(pass, history, pos0, tokens, prefix_n, prev_tokens, given)) return o;
   take(pass, prefix_n);
-  o.cover = Cover::prefix;
+  o.cover = Cover::kPrefix;
   // The lookahead continues it: the tail's history from the prefix's tokens (and the caller's before pos0).
   const PassRows& next = &pass == &lane.next ? lane.pass : lane.next;
   if (&pass == &lane.next || !next.active || pass.end_pos() != int64_t(next.pos0)) return o;
@@ -368,7 +369,7 @@ PlePrefetcher::Offer PlePrefetcher::lane_offer(const Lane& lane, int32_t history
     if (matches_range(next, tail_history, tail_pos, tokens + prefix_n, tail_n,
                       tail_history > 0 ? tail_prev.data() : nullptr, tail_history)) {
       take(next, tail_n);
-      o.cover = Cover::full;
+      o.cover = Cover::kFull;
     }
   } catch (...) {  // no room for the tail's history: the prefix alone is offered
   }
@@ -377,7 +378,9 @@ PlePrefetcher::Offer PlePrefetcher::lane_offer(const Lane& lane, int32_t history
 
 void PlePrefetcher::merge_offer(Offer& all, const Offer& o, bool first) noexcept {
   if (first) {
-    all.key = o.key;
+    all.block = o.block;
+    all.generation = o.generation;
+    all.content_hash = o.content_hash;
     all.cover = o.cover;
     all.io = o.io;
     all.covered = o.covered;
@@ -386,7 +389,7 @@ void PlePrefetcher::merge_offer(Offer& all, const Offer& o, bool first) noexcept
     all.covered = std::min(all.covered, o.covered);
     // The furthest behind: failed, then none, then reading, then complete.
     auto rank = [](IoStatus io) {
-      return io == IoStatus::failed ? 0 : io == IoStatus::none ? 1 : io == IoStatus::reading ? 2 : 3;
+      return io == IoStatus::kFailed ? 0 : io == IoStatus::kNone ? 1 : io == IoStatus::kReading ? 2 : 3;
     };
     if (rank(o.io) < rank(all.io)) all.io = o.io;
   }
@@ -396,6 +399,7 @@ void PlePrefetcher::merge_offer(Offer& all, const Offer& o, bool first) noexcept
 PlePrefetcher::Offer PlePrefetcher::offer(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
                                           const int32_t* prev_tokens, int32_t n_prev) const noexcept {
   Offer all;
+  all.kind = interfaces::PrefetchKind::kPleTable;
   all.pos0 = pos0;
   all.rows = std::max(n, 0);
   if (lanes_.empty() || !m || !tokens || n <= 0 || pos0 < 0) return all;
@@ -442,9 +446,9 @@ void PlePrefetcher::prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const in
     promote_next(lane, pos0);
     const Offer o = lane_offer(lane, history, b.dims.ngram, pos0, tokens, n, prev_tokens, given);
     // 1. Full: `pass` (or `pass` and its contiguous lookahead) holds every row: no re-hash, no re-read.
-    if (o.cover == Cover::full) continue;
+    if (o.cover == Cover::kFull) continue;
     // 2. Prefix: keep `pass` untouched and queue only the uncovered tail [pass.end_pos(), pos0 + n) into `next`.
-    if (o.cover == Cover::prefix) {
+    if (o.cover == Cover::kPrefix) {
       const int32_t prefix_n = o.covered;
       const int32_t tail_pos = pos0 + prefix_n;
       const int32_t tail_n = n - prefix_n;
@@ -493,8 +497,9 @@ void PlePrefetcher::prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const in
 PlePrefetcher::Offer PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
                                                   const int32_t* prev_tokens, int32_t n_prev, const int* sub_bounds,
                                                   int n_subs) {
-  if (lanes_.empty() || !tokens || n <= 0) return Offer{};  // no lane: no offer (rows 0)
   Offer taken;  // the lanes' offers merged as offer() merges them, each taken before its lane issues anything
+  taken.kind = interfaces::PrefetchKind::kPleTable;
+  if (lanes_.empty() || !tokens || n <= 0) return taken;  // no lane: no offer (rows 0)
   taken.pos0 = pos0;
   taken.rows = n;
   // The sub-passes' row ends (sub_bounds[1 ..]) where they cut the pass in ascending slices; else one slice.
@@ -513,7 +518,7 @@ PlePrefetcher::Offer PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t 
     promote_next(lane, pos0);
     const Offer o = lane_offer(lane, history, b.dims.ngram, pos0, tokens, n, prev_tokens, given);
     merge_offer(taken, o, &lp == &lanes_.front());
-    if (o.cover == Cover::full) {
+    if (o.cover == Cover::kFull) {
       ++stats_.early_full_hits;
       stats_.offered_rows += uint64_t(o.covered);
       stats_.offered_lease_bytes += o.host_lease_bytes;
@@ -521,7 +526,7 @@ PlePrefetcher::Offer PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t 
     }
     // Keep a matching `pass` prefix and issue only the uncovered tail [pass.end_pos(), pos0 + n) into `next` (e.g.,
     // when a single LBL pass grows wider than the early prefetch window).
-    if (o.cover == Cover::prefix && !b.host_multipliers.empty()) {
+    if (o.cover == Cover::kPrefix && !b.host_multipliers.empty()) {
       const int32_t prefix_n = o.covered;
       const int32_t tail_pos = pos0 + prefix_n;
       const int32_t tail_n = n - prefix_n;

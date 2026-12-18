@@ -584,7 +584,7 @@ void check_idle(flyx_seq* s, bool recover = false) {
 
 int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* sample) {
   if (!s) return no_sequence("prefill_ex");
-  // The pass's PLE rows off the device (including any early prefetch from prefill_prefetch, ABI 125) are released
+  // The pass's PLE rows off the device (including any read ahead by prefetch_inputs, FLYX_PREFETCH_PLE) are released
   // however this call ends, except when an intermediate pass completes cleanly and keeps an early-prefetched tail
   // alive for the next pass of the same prompt (finish_prefill_pass).  `taken`: the offer the pass took from the
   // read-ahead (PlePrefetcher::offer: its rows' key, the positions they cover, their completion and host lease), whose

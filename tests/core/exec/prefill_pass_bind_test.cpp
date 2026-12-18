@@ -471,10 +471,10 @@ void test_epoch_recompute_from_position() {
 }
 
 // Prefetch is optional. Require the current ABI regardless of which optional hooks are present.
-void test_optional_prefill_prefetch() {
+void test_optional_prefetch_inputs() {
   Fixture f;
-  CHECK(FLYX_BACKEND_ABI_VERSION == 130u);
-  CHECK(f.api.prefill_prefetch == nullptr);
+  CHECK(FLYX_BACKEND_ABI_VERSION == 131u);
+  CHECK(f.api.prefetch_inputs == nullptr);
   CHECK(flyx_backend_abi_compatible(&f.api) != 0);
 
   // Older ABI version is rejected (latest-only contract, no version windows).
@@ -482,15 +482,15 @@ void test_optional_prefill_prefetch() {
   old_api.abi_version = FLYX_BACKEND_ABI_VERSION - 1;
   CHECK(flyx_backend_abi_compatible(&old_api) == 0);
 
-  // Wiring prefill_prefetch keeps full compatibility and prepare_step works identically with or without it.
+  // Wiring prefetch_inputs keeps full compatibility and prepare_step works identically with or without it.
   static int prefetch_calls = 0;
   prefetch_calls = 0;
-  f.api.prefill_prefetch = [](flyx_seq*, int32_t, const int32_t*, int32_t, const int32_t*, int32_t) {
+  f.api.prefetch_inputs = [](const flyx_bmodel*, const flyx_prefetch_req*) {
     ++prefetch_calls;
   };
   CHECK(flyx_backend_abi_compatible(&f.api) != 0);
   const PreparedStep prep = f.loop.prepare_step(f.prompt(0, 300));
-  CHECK(prep.ok && f.mock.calls == 1 && prefetch_calls == 0);  // loop itself never invokes prefill_prefetch
+  CHECK(prep.ok && f.mock.calls == 1 && prefetch_calls == 0);  // loop itself never invokes prefetch_inputs
 }
 
 }  // namespace
@@ -501,7 +501,7 @@ int main() {
   test_refused_before_bind_and_lazy_limits();
   test_limits_frozen_before_solve();
   test_epoch_recompute_from_position();
-  test_optional_prefill_prefetch();
+  test_optional_prefetch_inputs();
   std::printf("prefill_pass_bind_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

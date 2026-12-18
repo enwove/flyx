@@ -448,6 +448,13 @@ flyx_add_unit_test(ple_recovery_test core/session/ple_recovery_test.cpp flyx-tes
 add_dependencies(ple_recovery_test flyx-cpu_ref)
 add_test(NAME ple_recovery_cpu COMMAND ple_recovery_test ${qwen4exp_assets}/qwen4exp_parent.gguf cpu_ref)
 set_tests_properties(ple_recovery_cpu PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
+# Input preparation (core/exec/input_prep.h): what prefetch_inputs is asked and when, on the tiny Qwen 4 VLM (cpu_ref,
+# its calls recorded): the encoder's weights before an image's decode, each prefill pass's token tables before its
+# publish, for text and image prompts alike.
+flyx_add_unit_test(input_prep_test core/exec/input_prep_test.cpp)
+add_dependencies(input_prep_test flyx-cpu_ref)
+add_test(NAME input_prep COMMAND input_prep_test ${qwen4exp_assets})
+set_tests_properties(input_prep PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 flyx_add_unit_test(session_budget_test core/session/budget_test.cpp flyx-test-host-kv)
 add_dependencies(session_budget_test flyx-cpu_ref)
 flyx_add_unit_test(generation_test core/exec/generation_test.cpp flyx-test-host-kv)
@@ -1087,6 +1094,11 @@ if(TARGET flyx-cuda)
   add_test(NAME gguf_cuda_no_pdl COMMAND gguf_e2e_test ${ASSETS} cuda pdl=0)
   add_test(NAME ple_recovery_cuda COMMAND ple_recovery_test ${qwen4exp_assets}/qwen4exp_parent.gguf cuda)
   set_tests_properties(ple_recovery_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
+  # Input preparation on CUDA: its prefetch_inputs under the recording (PLE table and encoder on disk), the tokens of
+  # CUDA without it, text and image prompts.
+  add_dependencies(input_prep_test flyx-cuda)
+  add_test(NAME input_prep_cuda COMMAND input_prep_test ${qwen4exp_assets} cuda)
+  set_tests_properties(input_prep_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS gpu)
   add_test(NAME qwen4exp_cuda COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda)
   set_tests_properties(qwen4exp_cuda PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   add_test(NAME qwen4exp_cuda_unfused COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda unfused)

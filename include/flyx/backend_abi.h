@@ -186,7 +186,11 @@ extern "C" {
 /* ABI 130: remove layer_residency, residency_abilities, measure_layer_move and expert_host_copy (no core or app
  * called them once the engine's forced shapes and their decode-key walk went) with flyx_layer_residency,
  * flyx_layer_residency_cost, flyx_weight_move, flyx_weight_kind and flyx_residency_abilities. */
-#define FLYX_BACKEND_ABI_VERSION 130u
+/* ABI 131: prefill_prefetch becomes prefetch_inputs (flyx_prefetch_req, FLYX_PREFETCH_*): one best-effort host-side
+ * prefetch for what a request's inputs will read off the device, PLE n-gram rows and token-embedding rows of a prompt
+ * range (now for prompts with images too) and the disk-offloaded vision encoder's weights before an image's CPU
+ * decode. */
+#define FLYX_BACKEND_ABI_VERSION 131u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2143,6 +2147,23 @@ typedef struct {
   uint64_t demand_live, demand_target;
 } flyx_kv_pool_usage;
 
+/* ABI 131: what flyx_backend_api::prefetch_inputs may read ahead (flyx_prefetch_req::flags).  A backend does what
+ * applies to where it keeps each (a table on the device, or one already page-locked, needs nothing). */
+enum {
+  FLYX_PREFETCH_PLE = 1u << 0,    /* off-device PLE n-gram table rows of prompt [pos, pos + n) */
+  FLYX_PREFETCH_EMBED = 1u << 1,  /* off-device token-embedding rows of prompt [pos, pos + n) */
+  FLYX_PREFETCH_VISION = 1u << 2, /* the vision encoder's (mmproj) weights where they are kept on disk */
+};
+typedef struct flyx_prefetch_req {
+  uint32_t flags;             /* FLYX_PREFETCH_* */
+  flyx_seq* seq;              /* the session the prompt goes to: required for PLE and EMBED; NULL for VISION alone */
+  int32_t pos;                /* the first prompt position of tokens */
+  const int32_t* tokens;      /* prompt[pos .. pos + n); NULL for VISION alone */
+  int32_t n;
+  const int32_t* prev_tokens; /* the n_prev (at most 8) tokens right before pos, the last at pos - 1; may be NULL */
+  int32_t n_prev;
+} flyx_prefetch_req;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -2389,13 +2410,14 @@ typedef struct flyx_backend_api {
    * rounds of one sequence.  An adaptive round launched where it is 0 runs whole: it drafts and verifies its widest
    * checkpoint (the output is the same; its cost is the widest's), so the core launches fixed widths there. */
   int (*seq_stops_on_device)(const flyx_seq* s, const flyx_plan* plan);
-  /* Early prefill host-side prefetch (ABI 125): called before prefill planning
-   * and phase=0 publish with the upcoming prompt tokens [pos, pos + n) and up
-   * to 8 preceding tokens so backends with off-device tables (e.g. PLE on disk)
-   * can overlap host/SSD reads with planning and publish.  NULL: no-op.
-   * Best-effort: never throws/fails the request and never touches device state. */
-  void (*prefill_prefetch)(flyx_seq* s, int32_t pos, const int32_t* tokens, int32_t n,
-                           const int32_t* prev_tokens, int32_t n_prev);
+  /* ABI 131: optional (NULL: no-op), best-effort host-side prefetch of what a request's inputs will read off the
+   * device, req->flags saying which (FLYX_PREFETCH_*).  The core calls it with FLYX_PREFETCH_VISION before an image's
+   * CPU decode and preprocessing (the encoder's weights read while the CPU works), and with FLYX_PREFETCH_PLE |
+   * FLYX_PREFETCH_EMBED before a prefill pass's planning and publish (the pass's rows read beside them), for text and
+   * multimodal prompts alike.  It returns no status: it never fails a request, never throws, never touches device
+   * state, allocates no device memory and never pins or locks host memory; what it read is used only where the later
+   * work asks for exactly those rows (a different prompt reads its own). */
+  void (*prefetch_inputs)(const flyx_bmodel* m, const flyx_prefetch_req* req);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

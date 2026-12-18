@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "backends/common/packed_rows.h"
+#include "core/interfaces/prefetch_offer.h"
 #include "flyx/backend_abi.h"
 
 struct flyx_seq;
@@ -79,7 +80,7 @@ class PlePrefetcher {
   // Waits for the side stream and drops what its reads left (the session's stream is idle: sync_stream).
   void synchronize();
 
-  // Early prefill prefetch (ABI 125): hashes and issues off-device table reads for [pos0, pos0 + n) in 2048-row
+  // Early prefill prefetch (flyx_backend_api::prefetch_inputs, FLYX_PREFETCH_PLE): hashes and issues off-device table reads for [pos0, pos0 + n) in 2048-row
   // slices (single slice for n <= 2048) before prefill planning and enter_prefill.  When an earlier prefetch already
   // covers a prefix of [pos0, pos0 + n), that prefix stays in flight and only the remaining tail is queued into a
   // second lookahead slot so multi-pass prompts overlap SSD reads with GPU compute across pass boundaries.
@@ -87,34 +88,14 @@ class PlePrefetcher {
   void prefetch_prompt(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
                        const int32_t* prev_tokens, int32_t n_prev) noexcept;
 
-  // ---- The offer a read-ahead makes a consumer (MEMORY_SCHEDULE.md §3: offer(rows_key, positions, io_completion,
-  // host_lease)) ----
-  // Which rows a read holds: the table (a lane's block), the read (a generation stamped when it was issued: a later
-  // read of the same positions is another) and the input it hashed (its tokens and n-gram history, FNV-1a).  Matching
-  // still compares the positions, tokens and history themselves (matches_range): the key names, it proves nothing.
-  struct RowsKey {
-    int block = -1;
-    uint64_t generation = 0;
-    uint64_t content = 0;
-    bool operator==(const RowsKey&) const = default;
-  };
-  // A covering read's completion as the host knows it without waiting: none (no read), reading (issued, not every
-  // slice yet waited for), complete (every slice waited for, rows on the host), failed (the session's latch is set).
-  enum class IoStatus : uint8_t { none = 0, reading = 1, complete = 2, failed = 3 };
-  // How much of a range a read-ahead covers: none of it, a prefix (the consumer reads the rest), or all of it.
-  enum class Cover : uint8_t { miss = 0, prefix = 1, full = 2 };
-  // What the read-ahead offers a prefill range [pos0, pos0 + rows): the rows [pos0, pos0 + covered) it holds (all of
-  // them for full, a prefix for prefix, none for a miss), their completion, and the host bytes their reads hold
-  // (host_lease_bytes: the lease goes with the rows, never a bare pointer; a dropped offer still waits for its reads
-  // in flight before those bytes are given back: PassRows::reset).  Over several lanes: the least cover and the
-  // furthest-behind completion of any lane, their leases summed, the first lane's key.
-  struct Offer {
-    RowsKey key;
-    Cover cover = Cover::miss;
-    IoStatus io = IoStatus::none;
-    int32_t pos0 = 0, rows = 0, covered = 0;
-    size_t host_lease_bytes = 0;
-  };
+  // The offer a read-ahead makes a consumer: interfaces::PrefetchOffer (core/interfaces/prefetch_offer.h), kind
+  // kPleTable, block a lane's block, content_hash FNV-1a over the tokens and n-gram history it hashed.  Matching still
+  // compares the positions, tokens and history themselves (matches_range).  Over several lanes: the least cover and
+  // the furthest-behind completion of any lane, their leases summed, the first lane's key.  A dropped offer still
+  // waits for its reads in flight before its lease's bytes are given back (PassRows::reset).
+  using Offer = interfaces::PrefetchOffer;
+  using Cover = interfaces::PrefetchCover;
+  using IoStatus = interfaces::PrefetchIoStatus;
   // The offer for a prefill of n rows at pos0 (tokens, prev_tokens as begin_prefill takes them), without changing
   // anything: a lookahead read not yet promoted counts where it continues the current one.  Never throws.
   Offer offer(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
@@ -211,8 +192,8 @@ class PlePrefetcher {
     bool active = false;
     bool early_prefetched = false;
     int32_t pos0 = 0, rows = 0;
-    uint64_t generation = 0;  // stamped at issue (RowsKey)
-    uint64_t content = 0;     // the hashed input's digest, early reads only (RowsKey)
+    uint64_t generation = 0;  // stamped at issue (Offer::generation)
+    uint64_t content = 0;     // the hashed input's digest, early reads only (Offer::content_hash)
     std::vector<int32_t> prefetched_tokens;  // tokens [pos0, pos0 + rows) hashed by prefetch_prompt
     std::vector<int32_t> prefetched_prev;    // last min(pos0, ngram - 1) preceding tokens hashed by prefetch_prompt
     std::vector<int32_t> local_ids;
@@ -283,7 +264,7 @@ class PlePrefetcher {
   cudaEvent_t fork_ = nullptr, join_ = nullptr;
   bool side_queued_ = false;  // round work queued directly on side_ since it was last drained
   Stats stats_;
-  uint64_t generation_ = 0;   // the last read's RowsKey::generation
+  uint64_t generation_ = 0;   // the last read's Offer::generation
   std::vector<int32_t> ids_;  // a pass's ids on the host (n * heads), reused
 };
 

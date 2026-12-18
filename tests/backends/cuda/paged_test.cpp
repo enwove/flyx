@@ -8824,33 +8824,35 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   // then prefetch+run Pass 2 [32, 64) with ZERO extra PackedRows batches or disk reads.
   using Offer = PlePrefetcher::Offer;
   store->reset_stats();
-  EXPECT(seq.ple_prefetch.offer(&m, 0, tokens.data(), 32, nullptr, 0).cover == PlePrefetcher::Cover::miss);
+  EXPECT(seq.ple_prefetch.offer(&m, 0, tokens.data(), 32, nullptr, 0).cover == PlePrefetcher::Cover::kMiss);
   seq.ple_prefetch.prefetch_prompt(&m, 0, tokens.data(), 64, nullptr, 0);
   EXPECT(store->stats().batches == 1);
   // The read-ahead's offer: [0, 32) whole, its read's key and lease; [0, 80) only its first 64 rows; other tokens none.
   const Offer early = seq.ple_prefetch.offer(&m, 0, tokens.data(), 32, nullptr, 0);
-  EXPECT(early.cover == PlePrefetcher::Cover::full && early.covered == 32 && early.pos0 == 0 && early.rows == 32);
-  EXPECT(early.key.block == 0 && early.key.generation != 0 && early.key.content != 0);
-  EXPECT(early.io == PlePrefetcher::IoStatus::reading && early.host_lease_bytes > 0);
+  EXPECT(early.cover == PlePrefetcher::Cover::kFull && early.covered == 32 && early.pos0 == 0 && early.rows == 32);
+  EXPECT(early.kind == flyx::interfaces::PrefetchKind::kPleTable && early.block == 0 && early.generation != 0 &&
+         early.content_hash != 0);
+  EXPECT(early.io == PlePrefetcher::IoStatus::kReading && early.host_lease_bytes > 0);
   EXPECT(early.host_lease_bytes == seq.ple_prefetch.host_lease_bytes());
   const Offer longer = seq.ple_prefetch.offer(&m, 0, tokens.data(), kTotalToks, nullptr, 0);
-  EXPECT(longer.cover == PlePrefetcher::Cover::prefix && longer.covered == 64 && longer.key == early.key);
+  EXPECT(longer.cover == PlePrefetcher::Cover::kPrefix && longer.covered == 64 &&
+         flyx::interfaces::same_read(longer, early));
   std::vector<int32_t> other(tokens.begin(), tokens.begin() + 32);
   other[5] ^= 1;
   const Offer changed = seq.ple_prefetch.offer(&m, 0, other.data(), 32, nullptr, 0);
-  EXPECT(changed.cover == PlePrefetcher::Cover::miss && changed.covered == 0 && changed.host_lease_bytes == 0);
+  EXPECT(changed.cover == PlePrefetcher::Cover::kMiss && changed.covered == 0 && changed.host_lease_bytes == 0);
   EXPECT(store->stats().batches == 1);  // offers read nothing
   const int subs_a[3] = {0, 16, 32};
   const Offer taken = seq.ple_prefetch.begin_prefill(&m, 0, tokens.data(), 32, nullptr, 0, subs_a, 2);
-  EXPECT(taken.cover == PlePrefetcher::Cover::full && taken.key == early.key);
+  EXPECT(taken.cover == PlePrefetcher::Cover::kFull && flyx::interfaces::same_read(taken, early));
   EXPECT(store->stats().batches == 1);
   verify_materialize(0, 16, tokens.data(), nullptr, 0);
   verify_materialize(16, 16, tokens.data() + 16, tokens.data(), 16);
   seq.ple_prefetch.finish_prefill_pass(32);
   // The kept tail: the same read, now waited for.
   const Offer kept = seq.ple_prefetch.offer(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
-  EXPECT(kept.cover == PlePrefetcher::Cover::full && kept.key == early.key &&
-         kept.io == PlePrefetcher::IoStatus::complete);
+  EXPECT(kept.cover == PlePrefetcher::Cover::kFull && flyx::interfaces::same_read(kept, early) &&
+         kept.io == PlePrefetcher::IoStatus::kComplete);
 
   seq.ple_prefetch.prefetch_prompt(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
   seq.ple_prefetch.begin_prefill(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8);
@@ -8859,7 +8861,7 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   seq.ple_prefetch.end_prefill();
   EXPECT(seq.ple_prefetch.host_lease_bytes() == 0);  // the lease ends with the rows
   EXPECT(seq.ple_prefetch.offer(&m, 32, tokens.data() + 32, 32, tokens.data() + 24, 8).cover ==
-         PlePrefetcher::Cover::miss);
+         PlePrefetcher::Cover::kMiss);
 
   // Case B: 3-pass double-buffered lookahead (`pass` + `next`) with boundary straddling and promotion.
   // Prefetch [0, 48) -> Pass 1 [0, 24) -> finish(24) -> prefetch [24, 72) queues ONLY [48, 72) into `next` ->
@@ -8876,7 +8878,7 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   EXPECT(store->stats().batches == 2);  // `pass` kept [24, 48), `next` queued [48, 72)
   // The straddling pass's offer: `pass`'s prefix continued by `next`, both leases.
   const Offer straddle = seq.ple_prefetch.offer(&m, 24, tokens.data() + 24, 32, tokens.data() + 16, 8);
-  EXPECT(straddle.cover == PlePrefetcher::Cover::full && straddle.covered == 32);
+  EXPECT(straddle.cover == PlePrefetcher::Cover::kFull && straddle.covered == 32);
   EXPECT(straddle.host_lease_bytes == seq.ple_prefetch.host_lease_bytes());
   seq.ple_prefetch.begin_prefill(&m, 24, tokens.data() + 24, 32, tokens.data() + 16, 8);
   EXPECT(store->stats().batches == 2);  // straddling [24, 56) reuses `pass` + `next` with zero extra batch!
@@ -8917,7 +8919,42 @@ void test_ple_prefetch_cross_pass_double_buffer() {
   verify_materialize(48, 16, tokens.data() + 48, tokens.data() + 40, 8);
   seq.ple_prefetch.end_prefill();
 
-  // Case E: a read-ahead batch whose read failed fails its pass and is dropped at once: the next request with
+  // Case P: the backend's entry (prefetch_inputs, ABI 131) with FLYX_PREFETCH_PLE beside EMBED and VISION (which have
+  // nothing to read here) reads ahead the rows a pass then takes whole.  Tokens past the vocabulary and negative ones
+  // (a prompt's image placeholders, whatever their ids) hash to rows of the table, as on the device.  A request for a
+  // session of another model, or for none, reads nothing.
+  {
+    const flyx_backend_api* api = flyx_backend_get_api();
+    std::vector<int32_t> odd(tokens.begin(), tokens.begin() + 32);
+    odd[3] = INT32_MAX;
+    odd[4] = -7;
+    odd[5] = INT32_MIN;
+    odd[9] = 151655;
+    store->reset_stats();
+    flyx_prefetch_req req{};
+    req.flags = FLYX_PREFETCH_PLE | FLYX_PREFETCH_EMBED | FLYX_PREFETCH_VISION;
+    req.seq = &seq;
+    req.tokens = odd.data();
+    req.n = 32;
+    api->prefetch_inputs(&m, nullptr);
+    flyx_bmodel other;
+    api->prefetch_inputs(&other, &req);
+    flyx_prefetch_req no_seq = req;
+    no_seq.seq = nullptr;
+    api->prefetch_inputs(&m, &no_seq);
+    EXPECT(store->stats().batches == 0);
+    api->prefetch_inputs(&m, &req);
+    EXPECT(store->stats().batches == 1);
+    const PlePrefetcher::Offer early = seq.ple_prefetch.offer(&m, 0, odd.data(), 32, nullptr, 0);
+    EXPECT(early.kind == flyx::interfaces::PrefetchKind::kPleTable && early.cover == PlePrefetcher::Cover::kFull);
+    const PlePrefetcher::Offer took = seq.ple_prefetch.begin_prefill(&m, 0, odd.data(), 32, nullptr, 0);
+    EXPECT(took.cover == PlePrefetcher::Cover::kFull && flyx::interfaces::same_read(took, early));
+    EXPECT(store->stats().batches == 1);  // the pass read nothing more
+    verify_materialize(0, 32, odd.data(), nullptr, 0);
+    seq.ple_prefetch.end_prefill();
+  }
+
+  // Case E:a read-ahead batch whose read failed fails its pass and is dropped at once: the next request with
   // the same tokens reads its rows anew and gets them exact, never the failed batch's.
   {
     std::vector<int32_t> fresh(32);

@@ -11,6 +11,8 @@
 //   - a pass's multimodal inputs (an image's embedding rows, their indices, 3-D positions) live in the row buffers the
 //     plan's quote prices: a temporary plan's own buffers carve them, and a pass of image rows on it allocates nothing
 //     (memory()'s workspace unchanged, the plan's within prefill_carried_workspace); the text model carves none.
+//   - FLYX_PREFETCH_VISION (prefetch_inputs): the encoder's store on disk asks the OS for its pages, reads back what it
+//     wrote, and an encode after the prefetch is the one before it, bit for bit.
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -211,6 +213,87 @@ void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm 
   v.api->close(v.bm);
 }
 
+// FLYX_PREFETCH_VISION (prefetch_inputs, ABI 131): a store on disk asks the OS for its pages (nothing pinned or locked)
+// and reads back what it wrote; an inactive, empty or closed store asks nothing.  On the tiny VLM with its encoder on
+// disk, an encode after prefetch_inputs (every flag, no session or tokens; a null request) is the encode before it,
+// bit for bit.
+void vision_prefetch() {
+  using flyx::cuda::VisionDiskStore;
+  {
+    VisionDiskStore none;
+    check(!none.prefetch_async(), "an inactive store asks nothing");
+    std::vector<uint8_t> data(size_t(3) << 20);
+    std::mt19937 rng{7};
+    for (uint8_t& b : data) b = uint8_t(rng());
+    const size_t first = size_t(1) << 20;
+    VisionDiskStore store;
+    const uint64_t at_a = store.append(data.data(), first);
+    const uint64_t at_b = store.append(data.data() + first, data.size() - first);
+    store.flush_clean();
+    check(store.prefetch_async() && store.prefetch_async(), "a store on disk asks the OS for its pages, again too");
+    std::vector<uint8_t> back(data.size());
+    store.read_at(at_a, back.data(), first);
+    store.read_at(at_b, back.data() + first, data.size() - first);
+    check(back == data, "what a prefetched store reads is what it wrote");
+    store.close();
+    check(!store.prefetch_async(), "a closed store asks nothing");
+  }
+  TinyVlm vlm;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  flyx_open_options oo{};
+  oo.max_ctx = 256;
+  oo.kv_fp8 = 0;
+  oo.vision_device = FLYX_VISION_DEV_DISK;
+  oo.vision_quant = FLYX_VISION_QUANT_EXACT;
+  flyx_bmodel* bm = nullptr;
+  if (api->open(&vlm.desc, &oo, &bm) != 0) {
+    check(false, std::string("vision on disk: open: ") + api->last_error());
+    return;
+  }
+  check(bm->vision_disk.active() && bm->vision_disk.bytes() > 0, "the tiny VLM's encoder is on disk");
+  std::vector<flyx_node> nodes = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0}, {FLYX_NODE_RUN, 9, 0, 0},
+                                  {FLYX_NODE_RUN, 10, 0, 0}};
+  const flyx_program vp{FLYX_PHASE_VISION, 0, 64, int32_t(nodes.size()), nodes.data()};
+  flyx_plan* vision = nullptr;
+  check(api->lower(bm, &vp, &vision) == 0, std::string("vision on disk: lower: ") + api->last_error());
+  auto encode = [&]() {
+    const int n = 16;
+    std::mt19937 rng{11};
+    std::normal_distribution<float> dist(0.f, 0.5f);
+    std::vector<float> patches(size_t(n) * TinyVlm::kPatchDim);
+    for (float& v : patches) v = dist(rng);
+    const int32_t grid[3] = {1, 4, 4}, cu[2] = {0, n};
+    flyx_vision_input in{};
+    in.patches = patches.data();
+    in.n_patches = n;
+    in.patch_dim = TinyVlm::kPatchDim;
+    in.grid_thw = grid;
+    in.n_grids = 1;
+    in.cu_seqlens = cu;
+    in.n_segs = 1;
+    const int rows = n / (TinyVlm::kMerge * TinyVlm::kMerge);
+    std::vector<float> out(size_t(rows) * TinyVlm::kH, NAN);
+    int32_t got = 0;
+    check(api->encode_vision(vision, &in, out.data(), rows, &got) == 0 && got == rows,
+          std::string("vision on disk: encode: ") + api->last_error());
+    return out;
+  };
+  if (vision) {
+    const std::vector<float> before = encode();
+    api->prefetch_inputs(bm, nullptr);
+    flyx_prefetch_req req{};
+    req.flags = FLYX_PREFETCH_VISION | FLYX_PREFETCH_PLE | FLYX_PREFETCH_EMBED;
+    api->prefetch_inputs(bm, &req);
+    check(bm->vision_disk.prefetch_async(), "the encoder's store asks the OS for its pages");
+    const std::vector<float> after = encode();
+    check(before.size() == after.size() &&
+              std::memcmp(before.data(), after.data(), before.size() * sizeof(float)) == 0,
+          "an encode after prefetch_inputs is the encode before it, bit for bit");
+    api->plan_free(vision);
+  }
+  api->close(bm);
+}
+
 // Vision borrowing the model's shared prefill workspace between a strata session's decode rounds and before a later
 // prefill pass: the session's low-bit KV copies are unaffected by vision's writes to prefill_vmm, and a subsequent
 // prefill sees its scratch header cleanly re-zeroed (prefill_dirty).
@@ -399,5 +482,6 @@ int main() {
   }
   borrow_keeps_session();
   inputs_in_row_buffers();
+  vision_prefetch();
   return flyx::test::finish("vision_room_test");
 }

@@ -183,6 +183,33 @@ void VisionDiskStore::ensure_mapped() const {
   map_tried_.store(true, std::memory_order_release);
 }
 
+bool VisionDiskStore::prefetch_async() const noexcept {
+  try {
+    ensure_mapped();
+  } catch (...) {
+    return false;
+  }
+  if (!map_tried_.load(std::memory_order_acquire) || !map_base_ || map_len_ == 0) return false;
+#ifdef _WIN32
+  // PrefetchVirtualMemory (Windows 8 and later), resolved at run time: its declarations depend on _WIN32_WINNT.
+  struct RangeEntry {
+    PVOID address;
+    SIZE_T bytes;
+  };
+  using PrefetchFn = BOOL(WINAPI*)(HANDLE, ULONG_PTR, RangeEntry*, ULONG);
+  static const PrefetchFn prefetch = [] {
+    const HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    return k32 ? reinterpret_cast<PrefetchFn>(reinterpret_cast<void*>(GetProcAddress(k32, "PrefetchVirtualMemory")))
+               : nullptr;
+  }();
+  if (!prefetch) return false;
+  RangeEntry range{const_cast<uint8_t*>(map_base_), map_len_};
+  return prefetch(GetCurrentProcess(), 1, &range, 0) != 0;
+#else
+  return ::madvise(const_cast<uint8_t*>(map_base_), map_len_, MADV_WILLNEED) == 0;
+#endif
+}
+
 void VisionDiskStore::read_at(uint64_t offset, void* dst, size_t nbytes) const {
   if (nbytes == 0) return;
   if (handle_ == -1 || offset > size_ || nbytes > size_ - offset)

@@ -690,12 +690,13 @@ inline int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p) {
   push("seq_stops_on_device", a + rc(r));
   return r;
 }
-inline void prefill_prefetch(flyx_seq* s, int32_t pos, const int32_t* tokens, int32_t n, const int32_t* prev,
-                             int32_t n_prev) {
-  const std::string a = handle("seq", s) + " pos=" + std::to_string(pos) + " tokens=" + array(tokens, n) +
-                        " prev=" + array(prev, n_prev);
-  real().prefill_prefetch(s, pos, tokens, n, prev, n_prev);
-  push("prefill_prefetch", a);
+inline void prefetch_inputs(const flyx_bmodel* m, const flyx_prefetch_req* req) {
+  std::string a = handle("bm", m);
+  if (req)
+    a += " flags=" + std::to_string(req->flags) + " " + handle("seq", req->seq) + " pos=" + std::to_string(req->pos) +
+         " tokens=" + array(req->tokens, req->n) + " prev=" + array(req->prev_tokens, req->n_prev);
+  real().prefetch_inputs(m, req);
+  push("prefetch_inputs", a);
 }
 
 }  // namespace abi_detail
@@ -772,7 +773,7 @@ class AbiRecorder {
     FLYX_ABI_RECORD(expert_prior_scores);
     FLYX_ABI_RECORD(kv_pool_usage);
     FLYX_ABI_RECORD(seq_stops_on_device);
-    FLYX_ABI_RECORD(prefill_prefetch);
+    FLYX_ABI_RECORD(prefetch_inputs);
 #undef FLYX_ABI_RECORD
   }
   ~AbiRecorder() {

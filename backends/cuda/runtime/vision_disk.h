@@ -31,6 +31,14 @@ class VisionDiskStore {
   // while remaining clean and evictable by the OS whenever host KV needs the physical RAM.
   void read_at(uint64_t offset, void* dst, size_t nbytes) const;
 
+  // Asks the OS to bring the store's pages into its file cache ahead of an encode's reads (an encode reads every
+  // weight), without waiting for them: the reads run beside the caller's CPU work (an image's decode and
+  // preprocessing, Engine::encode_image).  The pages stay clean file cache the OS may reclaim, nothing pinned or
+  // locked (Windows: PrefetchVirtualMemory on the read-only view; POSIX: madvise(MADV_WILLNEED)).  Whether the hint
+  // was given: false for an inactive or empty store, a view that could not be mapped, or an OS without the call.
+  // Never throws.
+  bool prefetch_async() const noexcept;
+
   void close();
   bool active() const { return handle_ != -1; }
   uint64_t bytes() const { return size_; }
