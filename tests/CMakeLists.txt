@@ -686,7 +686,8 @@ add_test(NAME formula COMMAND formula_test)
 # The tree formula and the unified planner (core/plan/formula/{space,compute,tree_formula}, core/plan/planner/): the four
 # space inequalities, the roofline and its calibrator, a ModelTree's index (loops counted once in space, R times in
 # time), one Planner::plan over every width (fast path, CPU/GPU crossover, tail return home), the 3-layer 32K worked
-# example, NVIDIA + AMD sharing host DDR, and Planner::plan timed at 40 layers x 256 experts (pure CPU).
+# example, NVIDIA + AMD sharing host DDR, Planner::plan timed at 40 layers x 256 experts, and the live bridge from a
+# resource manifest (pure CPU).
 add_test(NAME tree_planner COMMAND tree_planner_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)

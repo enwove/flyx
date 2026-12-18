@@ -151,3 +151,9 @@ the KV pricing grid. Stable order gives an exact tie to the earlier layer.
 The curve is accumulated in layer order to preserve floating-point results.
 A discontinuous gain, an ambiguous near tie, a sampled curve or a mixed cost
 retains the grouped dynamic program and residual placement.
+
+The steady decode layout no longer runs this allocator by default: the tree
+planner ([live bridge](../../core/plan/planner/live_bridge.cpp)) chooses its
+residency by touch chance per byte, and KV cost(d) is read from the same value
+order (the least valuable residents worth d bytes). The dynamic program stays
+for a forced CPU expert split and for a planner refusal.
