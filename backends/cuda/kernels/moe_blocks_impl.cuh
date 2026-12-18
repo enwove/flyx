@@ -66,6 +66,20 @@ __device__ __forceinline__ float moe_act_round(const MoeAct& mact, float situ_be
   if constexpr (MACT) return moe_act_val(mact, g, u, e, col, I);
   else return moe_situ(g, u, situ_beta, situ_linear_beta, exact);
 }
+// moe_situ as one function a translation unit holds once, not inlined: the wide (one tile), MMA and gu_nostage kernels
+// call it for each output after their loop over K, rather than holding a copy of its fast and exact forms an output
+// (most of a fused instance's code).  The same operations on the same values: the same bits.  The dp4a, mmq, a16h and
+// two-tile wide kernels keep it inline: called, it took stack or registers there.
+__device__ __noinline__ float moe_situ_call(float g, float u, float beta, float linear_beta, bool exact) {
+  return moe_situ(g, u, beta, linear_beta, exact);
+}
+// moe_act_round through moe_situ_call (MACT's mact activation stays inline: MXFP4's instances alone have it).
+template <bool MACT>
+__device__ __forceinline__ float moe_act_round_call(const MoeAct& mact, float situ_beta, float situ_linear_beta,
+                                                    float g, float u, int e, int col, int I, bool exact) {
+  if constexpr (MACT) return moe_act_val(mact, g, u, e, col, I);
+  else return moe_situ_call(g, u, situ_beta, situ_linear_beta, exact);
+}
 
 __device__ __forceinline__ float moe_a16h_scale(float m) {
   if (!(m > 0.f) || !isfinite(m)) return 1.f;
@@ -1096,11 +1110,6 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
   const int n0 = (int(blockIdx.x) * CT + ct) * 8;
   const float rs = RS ? RS[e] : 1.f;
 
-  const int col0 = min(n0 + g, N_exp - 1);
-  const size_t r0_idx = size_t(e) * N_exp + col0;
-  const uint8_t* wn0 = W + r0_idx * blocks * F::kStride;
-  const uint16_t* dn0 = D + r0_idx * blocks * F::kScales;
-
   auto stage = [&](int j, int buf) {
     const int n_s = min(32, units - 32 * j);
     const int chunks = 2 * n_s;
@@ -1167,48 +1176,80 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
   };
 
   Ahead ahead;
-  if (n0 < N_work) load_ahead(ahead, 0, wn0, dn0);
-  stage(0, 0);
-  for (int j = 0; j < spans; ++j) {
-    cp_async_wait<0>();
-    __syncthreads();
-    if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
-    if (n0 < N_work) compute_half(j, j & 1, wn0, dn0, ahead);
-  }
-
-  // Exact same 32-stream balanced binary tree as k_moe_blocks_q8_dp4a.
-#pragma unroll
-  for (int e4 = 0; e4 < 4; ++e4)
-    sm.tree[ct][wi][lane][e4] =
-        ((acc[0][e4] + acc[1][e4]) + (acc[2][e4] + acc[3][e4])) +
-        ((acc[4][e4] + acc[5][e4]) + (acc[6][e4] + acc[7][e4]));
-  __syncthreads();
-  float vg[4];
-  if (wi == 0) {
-#pragma unroll
-    for (int e4 = 0; e4 < 4; ++e4)
-      vg[e4] = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
-                (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
-               rs;
-  }
   if constexpr (FUSE_ACT) {
-    __syncthreads();
-    zero_acc();
-    const size_t r1_idx = size_t(e) * N_exp + min(n0 + g + I_or_H, N_exp - 1);
-    const uint8_t* wn1 = W + r1_idx * blocks * F::kStride;
-    const uint16_t* dn1 = D + r1_idx * blocks * F::kScales;
-    if (n0 < N_work) load_ahead(ahead, 0, wn1, dn1);
-    if (spans == 1) {
-      if (n0 < N_work) compute_half(0, 0, wn1, dn1, ahead);
-    } else {
-      stage(0, 0);
-      for (int j = 0; j < spans; ++j) {
-        cp_async_wait<0>();
+    // The gate's columns, then the up's, through one copy of the span loop (a loop of two, not unrolled): each
+    // column's sums as before, the instance half as long.  The up's pass where K is one span keeps the rows staged.
+    // MACT's (MXFP4's, 64 registers a thread) two passes unrolled, the up's on one span apart: in the loop they kept
+    // more on the stack.
+    float vg[4];
+    auto run_part = [&](int part) {
+      const size_t ri = size_t(e) * N_exp + min(n0 + g + part * I_or_H, N_exp - 1);
+      const uint8_t* wn = W + ri * blocks * F::kStride;
+      const uint16_t* dn = D + ri * blocks * F::kScales;
+      if (part) {
         __syncthreads();
-        if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
-        if (n0 < N_work) compute_half(j, j & 1, wn1, dn1, ahead);
+        zero_acc();
       }
+      if (n0 < N_work) load_ahead(ahead, 0, wn, dn);
+      const bool restage = !part || spans > 1;
+      if (MACT && !restage) {
+        if (n0 < N_work) compute_half(0, 0, wn, dn, ahead);
+      } else {
+        if (restage) stage(0, 0);
+        for (int j = 0; j < spans; ++j) {
+          if (restage) {
+            cp_async_wait<0>();
+            __syncthreads();
+          }
+          if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
+          if (n0 < N_work) compute_half(j, j & 1, wn, dn, ahead);
+        }
+      }
+      // Exact same 32-stream balanced binary tree as k_moe_blocks_q8_dp4a.
+#pragma unroll
+      for (int e4 = 0; e4 < 4; ++e4)
+        sm.tree[ct][wi][lane][e4] =
+            ((acc[0][e4] + acc[1][e4]) + (acc[2][e4] + acc[3][e4])) +
+            ((acc[4][e4] + acc[5][e4]) + (acc[6][e4] + acc[7][e4]));
+      __syncthreads();
+      if (wi == 0) {
+#pragma unroll
+        for (int e4 = 0; e4 < 4; ++e4) {
+          const float v = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
+                           (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
+                          rs;
+          if (!part) {
+            vg[e4] = v;
+            continue;
+          }
+          const int r = g + 8 * (e4 >> 1), col = n0 + 2 * t4 + (e4 & 1);
+          if (r < nb && col < N_work)
+            out[size_t(sm.pids[r]) * ld_out + col] = moe_act_round_call<MACT>(
+                mact, situ_beta, situ_linear_beta, vg[e4], v, e_global, col, I_or_H, exact_situ != 0);
+        }
+      }
+    };
+    if constexpr (MACT) {
+      run_part(0);
+      run_part(1);
+    } else {
+#pragma unroll 1
+      for (int part = 0; part < 2; ++part) run_part(part);
     }
+  } else {
+    const size_t r0_idx = size_t(e) * N_exp + min(n0 + g, N_exp - 1);
+    const uint8_t* wn0 = W + r0_idx * blocks * F::kStride;
+    const uint16_t* dn0 = D + r0_idx * blocks * F::kScales;
+    if (n0 < N_work) load_ahead(ahead, 0, wn0, dn0);
+    stage(0, 0);
+    for (int j = 0; j < spans; ++j) {
+      cp_async_wait<0>();
+      __syncthreads();
+      if (j + 1 < spans) stage(j + 1, (j + 1) & 1);
+      if (n0 < N_work) compute_half(j, j & 1, wn0, dn0, ahead);
+    }
+
+    // Exact same 32-stream balanced binary tree as k_moe_blocks_q8_dp4a.
 #pragma unroll
     for (int e4 = 0; e4 < 4; ++e4)
       sm.tree[ct][wi][lane][e4] =
@@ -1219,20 +1260,11 @@ __global__ void __launch_bounds__(32 * kMoeMmaTileWarps * CT)
 #pragma unroll
       for (int e4 = 0; e4 < 4; ++e4) {
         const int r = g + 8 * (e4 >> 1), col = n0 + 2 * t4 + (e4 & 1);
-        if (r < nb && col < N_work) {
-          const float vu = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
-                            (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
-                           rs;
-          out[size_t(sm.pids[r]) * ld_out + col] = moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, vg[e4], vu,
-                                                                       e_global, col, I_or_H, exact_situ != 0);
-        }
+        const float vg = ((sm.tree[ct][0][lane][e4] + sm.tree[ct][1][lane][e4]) +
+                          (sm.tree[ct][2][lane][e4] + sm.tree[ct][3][lane][e4])) *
+                         rs;
+        if (r < nb && col < N_work) out[size_t(sm.pids[r]) * ld_out + col] = vg;
       }
-    }
-  } else if (wi == 0) {
-#pragma unroll
-    for (int e4 = 0; e4 < 4; ++e4) {
-      const int r = g + 8 * (e4 >> 1), col = n0 + 2 * t4 + (e4 & 1);
-      if (r < nb && col < N_work) out[size_t(sm.pids[r]) * ld_out + col] = vg[e4];
     }
   }
 }
@@ -1377,8 +1409,29 @@ __global__ void __launch_bounds__(512 / MT)
     const int n0 = ((int(blockIdx.x) * sets + set) * NW + warp) * 8;
     if (n0 >= N_work) return;
     float vg[MT][4], vu[MT][4];
-    column(n0, 0, vg);
-    if constexpr (FUSE_ACT) column(n0, I_or_H, vu);
+    if constexpr (FUSE_ACT && MT == 2) {
+      // Two tiles' (256 threads): unrolled, the activation inline: the loop below and the called activation took
+      // more than 128 registers or a stack there (two blocks an SM where K leaves room for them).
+      column(n0, 0, vg);
+      column(n0, I_or_H, vu);
+    } else if constexpr (FUSE_ACT) {
+      // The gate's columns, then the up's, through one copy of the column code (a loop of two, not unrolled): each
+      // column's sums as before, the instance half as long.
+#pragma unroll 1
+      for (int part = 0; part < 2; ++part) {
+        float v[MT][4];
+        column(n0, part * I_or_H, v);
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+          for (int e4 = 0; e4 < 4; ++e4) {
+            if (part) vu[mi][e4] = v[mi][e4];
+            else vg[mi][e4] = v[mi][e4];
+          }
+      }
+    } else {
+      column(n0, 0, vg);
+    }
 #pragma unroll
     for (int mi = 0; mi < MT; ++mi)
 #pragma unroll
@@ -1386,9 +1439,12 @@ __global__ void __launch_bounds__(512 / MT)
         const int r = 16 * mi + g + 8 * (e4 >> 1), col = n0 + 2 * t4 + (e4 & 1);
         if (r >= nb || col >= N_work) continue;
         float& o = out[size_t(pids[r]) * ld_out + col];
-        if constexpr (FUSE_ACT)
+        if constexpr (FUSE_ACT && MT == 2)
           o = moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, vg[mi][e4], vu[mi][e4], e_global, col, I_or_H,
                                   exact_situ != 0);
+        else if constexpr (FUSE_ACT)
+          o = moe_act_round_call<MACT>(mact, situ_beta, situ_linear_beta, vg[mi][e4], vu[mi][e4], e_global, col,
+                                       I_or_H, exact_situ != 0);
         else
           o = vg[mi][e4];
       }
@@ -1498,7 +1554,7 @@ __global__ void __launch_bounds__(128)
       const float u = warp_tree_sum(au[0]) * rs;
       if (lane == 0)
         out[size_t(r * top_k + k_slot) * ld_out + col] =
-            moe_act_round<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I, false);
+            moe_act_round_call<MACT>(mact, situ_beta, situ_linear_beta, g, u, e, col, I, false);
     } else if (lane == 0) {
       out[size_t(r * top_k + k_slot) * ld_out + col] = g;
     }
