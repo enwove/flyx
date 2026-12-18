@@ -78,4 +78,105 @@ std::vector<uint64_t> trim_lower_bound_curve(uint64_t fixed_outside_bytes, uint6
                                              uint64_t initial_pool_bytes, const std::vector<uint64_t>& base_live_bytes,
                                              const std::vector<TrimCandidate>& trim_order);
 
+// ---- the four tiers: usable capacities and the four hard inequalities ----
+//
+// Usable capacities, from one live memory report:
+//   C_VRAM(dev)  = free - (max(R_override, R_base, R_WDDM_floor) + R_pad + B_pending_sessions)
+//   C_Pinned     = min(pin_limit - R_pin, avail_ram - R_ram)
+//   C_RAM_total  = avail_ram - R_ram
+// every difference saturating at 0.  The three reserves of a device are one bound (their largest, never a sum), as
+// core/plan/budget.h keeps them: an explicit --vram-reserve, the base reserve and the WDDM floor each keep the same bytes.
+//
+// The four inequalities a plan must hold:
+//   1. per device:   round_G(resident + stream_arena) + fixed <= C_VRAM(dev)   (VMM: one granule-rounded pool; a device
+//                    without VMM rounds each resident object on its own: objectwise_resident_bytes)
+//   2. host pinned:  sum over every GPU's part of (pinned weights + pinned K/V + staging ring + transient leases)
+//                    <= C_Pinned  (one host serves all GPUs, of any vendor)
+//   3. host RAM:     Peak_Pinned + Private_Pageable <= C_RAM_total
+//   4. separation:   clean, disk-backed bytes (a mapped model file, a disk store's standby pages) are never private:
+//                    they add 0 to (3), whatever their size (the OS drops them instead of paging them out).
+
+struct DeviceMemoryInputs {
+  NodeId node = 0;
+  uint64_t free_bytes = 0;              // free now (one live report)
+  uint64_t reserve_override_bytes = 0;  // R_override: an explicit reserve (0: none)
+  uint64_t reserve_base_bytes = 0;      // R_base: the platform's base reserve
+  uint64_t wddm_floor_bytes = 0;        // R_WDDM_floor: the single-allocation floor on WDDM memory (0 elsewhere)
+  uint64_t pad_bytes = 0;               // R_pad: steady headroom between a budget and the next allocation
+  uint64_t pending_session_bytes = 0;   // B_pending_sessions: committed sessions not yet in free_bytes
+};
+
+struct HostMemoryInputs {
+  uint64_t pin_limit_bytes = 0;    // what the OS lets the process pin
+  uint64_t pin_reserve_bytes = 0;  // R_pin
+  uint64_t avail_ram_bytes = 0;    // available physical RAM now
+  uint64_t ram_reserve_bytes = 0;  // R_ram
+};
+
+struct UsableCapacities {
+  std::vector<NodeId> device_nodes;
+  std::vector<uint64_t> vram;  // C_VRAM, one per device_nodes entry
+  uint64_t pinned = 0;         // C_Pinned
+  uint64_t ram_total = 0;      // C_RAM_total
+
+  // C_VRAM of `node` (0 for a device the report does not name).
+  uint64_t vram_of(NodeId node) const;
+};
+
+inline uint64_t saturating_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
+inline uint64_t saturating_add(uint64_t a, uint64_t b) { return a + b < a ? UINT64_MAX : a + b; }
+
+// C_VRAM of one device: free less the single reserve bound, the pad and the pending sessions.
+uint64_t usable_vram(const DeviceMemoryInputs& in);
+
+UsableCapacities compute_usable_capacities(const std::vector<DeviceMemoryInputs>& devices, const HostMemoryInputs& host);
+
+// What a plan holds on one device at its peak.
+struct DeviceSpaceDemand {
+  NodeId node = 0;
+  uint64_t resident_bytes = 0;      // pool-resident weights
+  uint64_t fixed_bytes = 0;         // K/V, live ports and workspace at the plan's shape (their own allocations)
+  uint64_t stream_arena_bytes = 0;  // the streamed weights' ring (prefetch depth + 1 visits), mapped in the pool
+  uint64_t granule_bytes = 0;       // the device's mapping granule (0: byte-granular)
+  bool supports_vmm = true;
+  uint64_t objectwise_resident_bytes = 0;  // no VMM: the resident objects each rounded to the granule
+};
+
+// What one GPU's plan (or another model on the host) holds in host memory.
+struct HostSpaceDemand {
+  uint64_t pinned_weight_bytes = 0;     // weights resident in pinned host memory
+  uint64_t pinned_kv_bytes = 0;         // K/V kept in pinned host memory
+  uint64_t staging_ring_bytes = 0;      // the pageable -> pinned staging ring
+  uint64_t transient_pin_bytes = 0;     // pin and prefetch leases live during the plan
+  uint64_t private_pageable_bytes = 0;  // anonymous pageable copies (weights a host path rewrote, pageable K/V)
+  uint64_t clean_backed_bytes = 0;      // file-backed or standby pages: reported, billed 0 (inequality 4)
+};
+
+struct DeviceSpaceResult {
+  NodeId node = 0;
+  uint64_t capacity_bytes = 0;  // C_VRAM
+  uint64_t peak_bytes = 0;      // the left side of inequality 1
+  uint64_t rounding_bytes = 0;  // what granule rounding adds
+  int64_t headroom_bytes = 0;
+};
+
+struct FourTierResult {
+  bool fits = true;
+  int failed_inequality = 0;  // 1..3: the first inequality that fails (0: all hold)
+  int failed_device = -1;     // inequality 1: the first device node short of room
+  uint64_t deficit_bytes = 0;
+  std::vector<DeviceSpaceResult> devices;
+  uint64_t pinned_peak_bytes = 0, pinned_capacity_bytes = 0;
+  uint64_t ram_peak_bytes = 0, ram_capacity_bytes = 0;
+  uint64_t clean_backed_bytes = 0;  // summed, never billed
+};
+
+// The device's peak (the left side of inequality 1) and the bytes its granule rounding adds.
+uint64_t device_peak_bytes(const DeviceSpaceDemand& d, uint64_t* rounding_bytes = nullptr);
+
+// Inequalities 1-3 (4 by construction: clean_backed_bytes never enter a sum).  host_parts are summed: one entry per
+// GPU's plan, per other model, per session tier, all on the one host.
+FourTierResult check_four_tier_space(const UsableCapacities& caps, const std::vector<DeviceSpaceDemand>& devices,
+                                     const std::vector<HostSpaceDemand>& host_parts);
+
 }  // namespace flyx::plan::formula

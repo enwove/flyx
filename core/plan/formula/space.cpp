@@ -92,4 +92,79 @@ std::vector<uint64_t> trim_lower_bound_curve(uint64_t fixed_outside_bytes, uint6
   return curve;
 }
 
+uint64_t UsableCapacities::vram_of(NodeId node) const {
+  for (size_t i = 0; i < device_nodes.size(); ++i)
+    if (device_nodes[i] == node) return vram[i];
+  return 0;
+}
+
+uint64_t usable_vram(const DeviceMemoryInputs& in) {
+  const uint64_t reserve = std::max({in.reserve_override_bytes, in.reserve_base_bytes, in.wddm_floor_bytes});
+  const uint64_t held = saturating_add(saturating_add(reserve, in.pad_bytes), in.pending_session_bytes);
+  return saturating_sub(in.free_bytes, held);
+}
+
+UsableCapacities compute_usable_capacities(const std::vector<DeviceMemoryInputs>& devices, const HostMemoryInputs& host) {
+  UsableCapacities c;
+  for (const DeviceMemoryInputs& d : devices) {
+    c.device_nodes.push_back(d.node);
+    c.vram.push_back(usable_vram(d));
+  }
+  c.ram_total = saturating_sub(host.avail_ram_bytes, host.ram_reserve_bytes);
+  c.pinned = std::min(saturating_sub(host.pin_limit_bytes, host.pin_reserve_bytes), c.ram_total);
+  return c;
+}
+
+uint64_t device_peak_bytes(const DeviceSpaceDemand& d, uint64_t* rounding_bytes) {
+  uint64_t pool = 0, raw = 0;
+  if (d.supports_vmm) {
+    raw = saturating_add(d.resident_bytes, d.stream_arena_bytes);
+    pool = round_up(raw, d.granule_bytes);
+  } else {
+    // Each object its own allocation: the resident ones rounded one by one, the arena as one more.
+    const uint64_t objectwise = std::max(d.objectwise_resident_bytes, d.resident_bytes);
+    raw = saturating_add(d.resident_bytes, d.stream_arena_bytes);
+    pool = saturating_add(objectwise, round_up(d.stream_arena_bytes, d.granule_bytes));
+  }
+  if (rounding_bytes) *rounding_bytes = pool - std::min(pool, raw);
+  return saturating_add(pool, d.fixed_bytes);
+}
+
+FourTierResult check_four_tier_space(const UsableCapacities& caps, const std::vector<DeviceSpaceDemand>& devices,
+                                     const std::vector<HostSpaceDemand>& host_parts) {
+  FourTierResult r;
+  auto fail = [&](int which, uint64_t deficit, int device) {
+    if (!r.fits) return;
+    r.fits = false;
+    r.failed_inequality = which;
+    r.deficit_bytes = deficit;
+    r.failed_device = device;
+  };
+  for (const DeviceSpaceDemand& d : devices) {
+    DeviceSpaceResult dr;
+    dr.node = d.node;
+    dr.capacity_bytes = caps.vram_of(d.node);
+    dr.peak_bytes = device_peak_bytes(d, &dr.rounding_bytes);
+    dr.headroom_bytes = int64_t(dr.capacity_bytes) - int64_t(dr.peak_bytes);
+    if (dr.peak_bytes > dr.capacity_bytes) fail(1, dr.peak_bytes - dr.capacity_bytes, int(d.node));
+    r.devices.push_back(dr);
+  }
+  uint64_t pinned = 0, priv = 0;
+  for (const HostSpaceDemand& h : host_parts) {
+    pinned = saturating_add(pinned, h.pinned_weight_bytes);
+    pinned = saturating_add(pinned, h.pinned_kv_bytes);
+    pinned = saturating_add(pinned, h.staging_ring_bytes);
+    pinned = saturating_add(pinned, h.transient_pin_bytes);
+    priv = saturating_add(priv, h.private_pageable_bytes);
+    r.clean_backed_bytes = saturating_add(r.clean_backed_bytes, h.clean_backed_bytes);
+  }
+  r.pinned_peak_bytes = pinned;
+  r.pinned_capacity_bytes = caps.pinned;
+  r.ram_peak_bytes = saturating_add(pinned, priv);
+  r.ram_capacity_bytes = caps.ram_total;
+  if (pinned > caps.pinned) fail(2, pinned - caps.pinned, -1);
+  if (r.ram_peak_bytes > caps.ram_total) fail(3, r.ram_peak_bytes - caps.ram_total, -1);
+  return r;
+}
+
 }  // namespace flyx::plan::formula

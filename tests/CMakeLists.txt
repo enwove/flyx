@@ -262,6 +262,7 @@ flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(formula_test core/plan/formula_test.cpp)
+flyx_add_unit_test(tree_planner_test core/plan/tree_planner_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
@@ -675,6 +676,11 @@ add_test(NAME unified_planner COMMAND unified_planner_test)
 # The planner's pure physics (core/plan/formula): topology, max-min bandwidth over links and buses, per-node space and the
 # short-prompt trim lower bound, a pass's timeline (prefetch depth, staging ring, PLE offers, tail restore; pure CPU).
 add_test(NAME formula COMMAND formula_test)
+# The tree formula and the unified planner (core/plan/formula/{space,compute,tree_formula}, core/plan/planner/): the four
+# space inequalities, the roofline and its calibrator, a ModelTree's index (loops counted once in space, R times in
+# time), one Planner::plan over every width (fast path, CPU/GPU crossover, tail return home), the 3-layer 32K worked
+# example, NVIDIA + AMD sharing host DDR, and Planner::plan timed at 40 layers x 256 experts (pure CPU).
+add_test(NAME tree_planner COMMAND tree_planner_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
