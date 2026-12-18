@@ -9193,6 +9193,14 @@ int main() {
   run("test_object_va_slab_suballoc_and_grow_coalescing", test_object_va_slab_suballoc_and_grow_coalescing);
   run("test_ple_prefetch_cross_pass_double_buffer", test_ple_prefetch_cross_pass_double_buffer);
   run("test_prefill_warm_trim_target_wddm_pressure", test_prefill_warm_trim_target_wddm_pressure);
+  {
+    // Every pass these tests started was shadow-checked against its fence program (step_executor.h), none failing.
+    const flyx::cuda::paged::FenceShadowTotals shadow = flyx::cuda::paged::fence_shadow_process_totals();
+    std::printf("paged_test: fence shadow: %llu passes checked, %llu mismatches\n",
+                (unsigned long long)shadow.passes_checked, (unsigned long long)shadow.mismatches);
+    EXPECT(shadow.passes_checked > 0);
+    EXPECT(shadow.mismatches == 0);
+  }
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

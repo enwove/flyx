@@ -1045,6 +1045,16 @@ if(TARGET flyx-cuda)
   target_link_libraries(paged_test PRIVATE flyx_cuda_host flyx_core)
   set_target_properties(paged_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_paged paged_test)
+  # TransferEngine on the device through CudaTransferBackend (copy, tail and d2h streams, pooled events, host
+  # workers): 300 random passes of pinned, pageable and disk-sourced pulls, write-backs, evictions, chunked tail
+  # restores, offers, run_now and a bounced move, every byte checked; dropped fences caught.
+  add_executable(cuda_transfer_backend_test backends/cuda/runtime/paged/cuda_transfer_backend_test.cpp
+                 backends/cuda/runtime/paged/cuda_transfer_backend_test.cu
+                 $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)
+  target_link_libraries(cuda_transfer_backend_test PRIVATE flyx_cuda_host flyx_core)
+  set_target_properties(cuda_transfer_backend_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
+  flyx_register_test(cuda_transfer_backend cuda_transfer_backend_test)
+  set_tests_properties(cuda_transfer_backend PROPERTIES SKIP_RETURN_CODE 77)
   # The per-sequence paged slots' one owner on a real PagedRuntime: which passes map them.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  $<TARGET_OBJECTS:flyx_cuda_backend_test_obj>)

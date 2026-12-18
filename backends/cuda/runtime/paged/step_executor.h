@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -121,6 +122,42 @@ struct StepExecStats {
   void reset() { *this = {}; }
 };
 
+// The shadow check of each pass's fences (Phase 6C-1): start_pass compiles the pass's step lists into the bind-time
+// FenceProgram (fence_program.h), checks it acyclic with consistent issue windows, and checks that every hazard the
+// legacy fences (compile_arena_fences) order the program orders too.  It changes nothing the pass does: the legacy
+// fences still run it, and the check runs on a worker beside the pass (tens of milliseconds for a 32K-token pass of
+// thousands of pieces; start_pass only hands it over), joined before the pass ends.  A failed check is printed on
+// stderr every time; strict (set_fence_shadow_strict) runs it in start_pass instead and refuses the pass.
+struct FenceShadowStats {
+  uint64_t passes_checked = 0;
+  uint64_t passes_skipped = 0;   // passes with no steps (nothing to fence)
+  uint64_t mismatches = 0;       // passes whose program failed to compile or verify, or left a legacy hazard unordered
+  uint64_t cycles = 0;           // ... of them, programs with a cycle (a deadlock)
+  uint64_t hazards = 0;          // legacy-ordered hazards compared, every pass
+  uint64_t program_missing = 0;  // ... the program left unordered (must stay 0)
+  uint64_t legacy_missing = 0;   // hazards the legacy fences themselves left unordered (must stay 0)
+  uint64_t ops = 0;              // program ops, every pass
+  double total_ms = 0.0;
+  double max_ms = 0.0;
+  // The last pass checked.
+  size_t last_steps = 0;
+  size_t last_ops = 0;
+  size_t last_waits = 0;
+  int last_hazards = 0;
+  int last_tighter = 0;  // pulls whose program wait names an earlier compute than the legacy fence
+  int last_dropped = 0;  // pieces outside the arena or past the last step (not compared)
+  double last_ms = 0.0;        // the check itself (on its worker)
+  double last_start_us = 0.0;  // what start_pass spent on it (handing it over; the whole check when strict)
+  std::string last_error;      // empty when the last pass checked clean
+};
+
+// Every StepExecutor's shadow checks in this process (tests read them after a run).
+struct FenceShadowTotals {
+  uint64_t passes_checked = 0;
+  uint64_t mismatches = 0;
+};
+FenceShadowTotals fence_shadow_process_totals() noexcept;
+
 enum class PassState : uint8_t { Idle = 0, BetweenSteps = 1, InStep = 2, Aborted = 3 };
 
 class StepExecutor {
@@ -207,6 +244,10 @@ class StepExecutor {
 
   const StepExecStats& stats() const { return stats_; }
   const StepExecStats& last_pass_stats() const { return last_pass_stats_; }
+  const FenceShadowStats& fence_shadow_stats() const { return fence_shadow_; }
+  // Strict: start_pass refuses (std::logic_error, the executor left idle) a pass whose shadow check failed.  On by
+  // default in builds with assertions; a failed check is printed either way.
+  void set_fence_shadow_strict(bool strict) noexcept { fence_shadow_strict_ = strict; }
   void reset_stats() {
     stats_.reset();
     last_pass_stats_.reset();
@@ -235,6 +276,13 @@ class StepExecutor {
   };
 
   void ensure_streams();
+  // The shadow check of `legacy` (compile_arena_fences(lists)) against the fence program of `lists`; see
+  // FenceShadowStats.  Returns the failure (empty when clean), printed and counted.
+  std::string shadow_check_fences(const StepLists& lists, const std::vector<StepFences>& legacy) noexcept;
+  // start_pass: the check on a worker (joined by finish_pass, abort_pass and the destructor, before `lists` may go),
+  // or here when strict, throwing when it failed.
+  void start_fence_shadow(const StepLists& lists, const std::vector<StepFences>& legacy);
+  void join_fence_shadow() noexcept;
   // (Re)create the pull/compute/write-back event ring with pull_ahead + 1 slots. Slot index is the issuing step mod
   // ring size; pull_before_first counts as issued by step -1. Called at start_pass while idle.
   void ensure_ring(int pull_ahead);
@@ -308,6 +356,13 @@ class StepExecutor {
   std::vector<std::vector<PendingWriteBack>> pending_wb_;
   std::vector<std::vector<StepPiece>> pending_pull_clears_;
   std::vector<StepFences> fences_;
+  FenceShadowStats fence_shadow_;  // written by the check's worker; read once it was joined
+  std::future<void> fence_shadow_job_;
+#ifdef NDEBUG
+  bool fence_shadow_strict_ = false;
+#else
+  bool fence_shadow_strict_ = true;
+#endif
   std::vector<CudaEvent> compute_done_step_;
   bool next_pull_pending_ = false;
   // One tracked acquisition contribution (may be a fragment of a piece after partial-overlap releases, see

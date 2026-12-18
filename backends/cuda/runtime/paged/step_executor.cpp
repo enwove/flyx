@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/step_executor.h"
 
+#include "backends/cuda/runtime/paged/fence_program.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/span_overlap.h"
 #include "backends/cuda/runtime/paged/vmm.h"
@@ -28,6 +29,7 @@ StepExecutor::StepExecutor(ObjectTable& table, HostTransferEngine* transfer_engi
 }
 
 StepExecutor::~StepExecutor() {
+  join_fence_shadow();
   drain();
   try {
     release_stage_ring();
@@ -1260,6 +1262,121 @@ void StepExecutor::resize_workspace_for(size_t target_bytes) {
   table_.map_device(ws_id, target_rounded, &stats_.vmm);
 }
 
+namespace {
+
+std::atomic<uint64_t> g_shadow_passes_checked{0};
+std::atomic<uint64_t> g_shadow_mismatches{0};
+
+}  // namespace
+
+FenceShadowTotals fence_shadow_process_totals() noexcept {
+  return {g_shadow_passes_checked.load(std::memory_order_relaxed), g_shadow_mismatches.load(std::memory_order_relaxed)};
+}
+
+std::string StepExecutor::shadow_check_fences(const StepLists& lists, const std::vector<StepFences>& legacy) noexcept {
+  FenceShadowStats& s = fence_shadow_;
+  if (lists.steps.empty()) {
+    ++s.passes_skipped;
+    return {};
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  std::string error;
+  bool cycle = false;
+  s.last_steps = lists.steps.size();
+  s.last_ops = 0;
+  s.last_waits = 0;
+  s.last_hazards = 0;
+  s.last_tighter = 0;
+  s.last_dropped = 0;
+  try {
+    StepListsMapping mapping;
+    const PassDescription pass = pass_from_step_lists(lists, &mapping);
+    const FenceCompileResult compiled = compile_fence_program(pass);
+    s.last_dropped = mapping.dropped;
+    if (!compiled.ok) {
+      error = compiled.error;
+    } else {
+      const FenceProgram& program = compiled.program;
+      s.last_ops = program.ops.size();
+      s.last_waits = program.wait_count();
+      const FenceVerifyResult acyclic = verify_acyclic(program);
+      const FenceVerifyResult windows = acyclic.ok ? verify_issue_windows(program) : FenceVerifyResult{};
+      if (!acyclic.ok) {
+        cycle = true;
+        error = acyclic.error;
+      } else if (!windows.ok) {
+        error = windows.error;
+      } else {
+        const LegacyFenceDiff diff = compare_with_legacy_fences(lists, legacy, pass, mapping, program);
+        s.last_hazards = diff.hazards;
+        s.last_tighter = diff.tighter;
+        s.hazards += uint64_t(diff.hazards);
+        s.program_missing += uint64_t(diff.program_missing);
+        s.legacy_missing += uint64_t(diff.legacy_missing);
+        if (!diff.ok) {
+          error = "legacy hazards " + std::to_string(diff.hazards) + ", unordered by the program " +
+                  std::to_string(diff.program_missing) + ", unordered by the legacy fences " +
+                  std::to_string(diff.legacy_missing);
+          for (const std::string& note : diff.notes) error += "; " + note;
+        }
+      }
+    }
+  } catch (const std::exception& e) {
+    error = std::string("the check threw: ") + e.what();
+  } catch (...) {
+    error = "the check threw";
+  }
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  ++s.passes_checked;
+  s.ops += s.last_ops;
+  s.last_ms = ms;
+  s.total_ms += ms;
+  s.max_ms = std::max(s.max_ms, ms);
+  g_shadow_passes_checked.fetch_add(1, std::memory_order_relaxed);
+  if (error.empty()) {
+    s.last_error.clear();
+    return {};
+  }
+  ++s.mismatches;
+  if (cycle) ++s.cycles;
+  g_shadow_mismatches.fetch_add(1, std::memory_order_relaxed);
+  std::fprintf(stderr, "flyx-cuda: fence shadow MISMATCH (pass of %zu steps, %zu ops): %s\n", lists.steps.size(),
+               s.last_ops, error.c_str());
+  try {
+    s.last_error = error;
+  } catch (...) {
+  }
+  return error;
+}
+
+void StepExecutor::start_fence_shadow(const StepLists& lists, const std::vector<StepFences>& legacy) {
+  join_fence_shadow();
+  const auto t0 = std::chrono::steady_clock::now();
+  if (fence_shadow_strict_) {
+    const std::string error = shadow_check_fences(lists, legacy);
+    if (!error.empty()) throw std::logic_error("paged StepExecutor: fence shadow check failed: " + error);
+  } else {
+    // Off the pass's critical path: `lists` outlives the pass (lists_), and finish_pass / abort_pass join first.
+    try {
+      fence_shadow_job_ =
+          std::async(std::launch::async, [this, &lists, legacy] { (void)shadow_check_fences(lists, legacy); });
+    } catch (...) {
+      (void)shadow_check_fences(lists, legacy);  // no thread to be had: check here
+    }
+  }
+  fence_shadow_.last_start_us =
+      std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+}
+
+void StepExecutor::join_fence_shadow() noexcept {
+  if (!fence_shadow_job_.valid()) return;
+  try {
+    fence_shadow_job_.get();
+  } catch (...) {
+  }
+  fence_shadow_job_ = {};
+}
+
 void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_stream, bool time_events) {
   if (state_ != PassState::Idle) {
     throw std::logic_error("paged StepExecutor::start_pass: pass already active");
@@ -1279,6 +1396,15 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
       throw std::logic_error("paged StepExecutor: release overlaps in-flight pull_for_next");
   }
   fences_ = compile_arena_fences(lists);
+  start_fence_shadow(lists, fences_);  // throws only when strict and the check failed (the executor stays idle)
+  // A start_pass that throws from here on leaves the caller free to destroy `lists`: the check reading it ends first.
+  struct JoinShadowOnThrow {
+    StepExecutor* self;
+    bool armed = true;
+    ~JoinShadowOnThrow() {
+      if (armed) self->join_fence_shadow();
+    }
+  } shadow_guard{this};
 
   timed_h2d_.clear();
   timed_d2h_.clear();
@@ -1409,6 +1535,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   state_ = PassState::BetweenSteps;
   next_step_ = 0;
   current_step_ = 0;
+  shadow_guard.armed = false;
 }
 
 void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
@@ -2009,6 +2136,7 @@ void StepExecutor::write_step_trace() {
 }
 
 void StepExecutor::finish_pass(bool return_to_decode) {
+  join_fence_shadow();  // done long before the pass's last step: the check reads `lists`, which the caller may free next
   if (state_ == PassState::Idle) return;
   if (state_ == PassState::InStep) {
     throw std::logic_error("paged StepExecutor::finish_pass: cannot finish inside a step (call end_step or abort_pass)");
@@ -2172,6 +2300,7 @@ void StepExecutor::reset_pass_state() noexcept {
 }
 
 void StepExecutor::abort_pass() noexcept {
+  join_fence_shadow();
   if (state_ == PassState::Idle) return;
   transfer_engine_->set_async_concurrency_limit(0);
   drain();

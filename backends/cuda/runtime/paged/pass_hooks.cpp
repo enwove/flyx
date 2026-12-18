@@ -360,6 +360,19 @@ PagedPassScope::~PagedPassScope() {
                      double(m_->paged->objects().weight_pinned_host_bytes()) / double(1 << 20),
                      double(m_->paged->objects().weight_pageable_host_bytes()) / double(1 << 20));
       }
+      if (plan_active_) {
+        // This pass's shadow check of its fences (start_pass ran it), and the engine's so far.
+        const FenceShadowStats& fs = m_->paged->executor().fence_shadow_stats();
+        std::fprintf(stderr,
+                     "flyx-cuda: fence shadow: %s (steps=%zu ops=%zu waits=%zu hazards=%d tighter=%d dropped=%d "
+                     "check=%.3f ms on its worker, start_pass=%.1f us) passes=%llu mismatches=%llu cycles=%llu "
+                     "program_missing=%llu legacy_missing=%llu hazards=%llu total=%.3f ms max=%.3f ms\n",
+                     fs.last_error.empty() ? "ok" : "MISMATCH", fs.last_steps, fs.last_ops, fs.last_waits,
+                     fs.last_hazards, fs.last_tighter, fs.last_dropped, fs.last_ms, fs.last_start_us,
+                     (unsigned long long)fs.passes_checked, (unsigned long long)fs.mismatches,
+                     (unsigned long long)fs.cycles, (unsigned long long)fs.program_missing,
+                     (unsigned long long)fs.legacy_missing, (unsigned long long)fs.hazards, fs.total_ms, fs.max_ms);
+      }
     }
   } catch (...) {
     if (plan_active_ && has_paged_weights(m_)) cancel_tail_decode_preload(m_);
