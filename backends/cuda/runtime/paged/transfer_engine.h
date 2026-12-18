@@ -126,7 +126,8 @@ class BackgroundDevice {
 // Restores that outlive passes, on their own thread: queued by deadline (push_by_deadline), pinned ones cut into
 // chunks of what the measured link moves in the latency budget (restore_pacing.h) with at most two chunks in flight,
 // none issued while a critical copy is being issued (CriticalHold).  arm() opens a schedule; drain() collects what
-// completed (stop_low_zone: queued low-zone jobs are dropped and a job not yet begun is taken back); cancel() drops
+// completed (stop_low_zone: queued low-zone jobs are dropped and one not yet begun is taken back, while a pinned job
+// already copying runs to its end and counts; a pageable one cut between its chunks does not); cancel() drops
 // everything.  A job counts as done only when all its bytes were issued: what drain returns is valid once the device
 // reaches the lane's copies (bg_sync, or a stream wait for the lane).
 class BackgroundLane {

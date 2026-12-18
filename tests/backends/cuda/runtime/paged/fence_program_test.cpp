@@ -2375,7 +2375,48 @@ void background_lane() {
     check(jobs.untouched(1) && jobs.untouched(2) && jobs.untouched(4) && jobs.landed(0) && jobs.landed(3) &&
               jobs.landed(5),
           "background lane: the low-zone jobs taken back copied nothing");
+    // A low-zone job already copying when the stop comes: a pinned one runs to its end and counts (as before the
+    // engine took the lane over); a pageable one cut between its chunks does not count.
+    for (const bool pinned : {true, false}) {
+      sim.lane_idle();
+      lane.arm();
+      BgJobs begun(rng, sim, 2, kGranule, 1, 200);
+      begun.src[0].assign(40 * kGranule, 0x5A);  // several chunks (or pageable pieces)
+      begun.dst[0].assign(40 * kGranule, 0);
+      begun.jobs[0].src = begun.src[0].data();
+      begun.jobs[0].dst = begun.dst[0].data();
+      begun.jobs[0].bytes = begun.src[0].size();
+      begun.jobs[0].pinned = pinned;
+      for (size_t i = 0; i < 2; ++i) {
+        begun.jobs[i].low_zone = true;
+        begun.jobs[i].ticket.deadline_step = int(i);
+      }
+      sim.name_job(begun.jobs[0].dst, 200);
+      std::vector<RestoreDone> got;
+      std::exception_ptr e2;
+      std::thread drainer;
+      std::atomic<bool> fired{false}, started{false};
+      sim.on_copy = [&](size_t) {
+        if (fired.exchange(true)) return;
+        drainer = std::thread([&] { e2 = lane.drain(true, &got); });  // the stop, mid-job
+        started = true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      };
+      lane.submit(begun.jobs);
+      while (!started.load()) std::this_thread::yield();
+      drainer.join();
+      sim.on_copy = nullptr;
+      const bool reported = got.size() == 1 && got[0].tid == 200;
+      if (pinned) {
+        check(!e2 && reported && begun.landed(0) && begun.untouched(1),
+              "background lane: a pinned low-zone job begun before the stop completes and counts");
+      } else {
+        check(!e2 && got.empty() && !begun.landed(0) && begun.untouched(1),
+              "background lane: a pageable low-zone job cut by the stop does not count");
+      }
+    }
     // The next schedule (arm) runs low-zone jobs again.
+    sim.lane_idle();
     lane.arm();
     BgJobs more(rng, sim, 3, kGranule, 4, 50);
     for (RestoreJob& j : more.jobs) j.low_zone = true;

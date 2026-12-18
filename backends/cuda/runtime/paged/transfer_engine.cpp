@@ -548,7 +548,7 @@ void BackgroundLane::run() {
     try {
       if (device_ok) {
         run_job(job);
-        whole = !stopped(job) && job_whole_;
+        whole = job_whole_ && !cancel_.load(std::memory_order_acquire);
       }
     } catch (...) {
       error = std::current_exception();
@@ -585,8 +585,8 @@ void BackgroundLane::run_job(const RestoreJob& job) {
     if (open_ > 0) open_timed_ = false;  // the wait would be timed as the open chunk's copies
   }
   if (job.pinned) {
-    // Once begun a job runs to its end unless the lane is cancelled; before its first copy a low-zone stop takes it
-    // back (as the one copy it was before it was cut).
+    // Once begun a job runs to its end, and counts as done, unless the lane is cancelled; before its first copy a
+    // low-zone stop takes it back (as the one copy it was before it was cut).
     if (stopped(job)) return;
     const RestoreChunking chunking = restore_chunking(device_->bg_granule());
     min_timed_ = chunking.granule;
@@ -605,13 +605,17 @@ void BackgroundLane::run_job(const RestoreJob& job) {
     job_whole_ = true;
     return;
   }
-  // Its CPU-staged copies are not the link's rate: an open chunk they fall in is not timed.
+  // Its CPU-staged copies are not the link's rate: an open chunk they fall in is not timed.  A stop between its
+  // chunks cuts it: then it is not done (its object stays unrestored); a stop after its last chunk changes nothing.
   if (open_ > 0) open_timed_ = false;
+  bool cut = false;
   device_->bg_copy_pageable(job.dst, job.src, job.bytes, [&] {
     critical_wait();
-    return may_go();
+    const bool go = may_go();
+    cut = cut || !go;
+    return go;
   });
-  job_whole_ = !stopped(job);
+  job_whole_ = !cut;
 }
 
 void BackgroundLane::critical_wait() {
