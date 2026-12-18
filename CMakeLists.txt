@@ -212,6 +212,9 @@ add_library(flyx_core STATIC
   core/plan/prefill_passes.cpp
   core/plan/prefill_pricing.cpp
   core/plan/file_fit.cpp
+  core/plan/formula/bandwidth.cpp
+  core/plan/formula/space.cpp
+  core/plan/formula/time.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp
