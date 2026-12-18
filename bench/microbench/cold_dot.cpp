@@ -28,7 +28,7 @@ int cold_dot_bench(int argc, char** argv) {
     return 2;
   }
   const int cols = positive(argv[0], 65536), rows = positive(argv[1], 65536);
-  const int threads = positive(argv[2], 256), count = positive(argv[3], 8);
+  const int threads = positive(argv[2], 256), count = positive(argv[3], 32);
   if (!cols || cols % 32 || !rows || !threads || !count) return 2;
   RowPool pool(threads, true);
   std::mt19937 rng(817);
@@ -37,13 +37,15 @@ int cold_dot_bench(int argc, char** argv) {
   std::vector<ColdQ8> q(input.size() / 32), g(input.size() / 32);
   prepare_cold_q8(input.data(), q.data(), int(input.size()));
   quantize_ggml_q8_0(input.data(), g.data(), int(input.size()));
-  int ids[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  std::array<int, 32> ids;
+  std::iota(ids.begin(), ids.end(), 0);
   struct Type {
     int dtype;
     const char* name;
     bool ggml = false;  // expert_cpu_kernels: ggml's Q8_0 inputs and integer dots (cold_ggml_kernel)
     CpuIsa isa = CpuIsa::avx512;
     bool fast = false;  // the hybrid workers' whole-expert dots on split planes (cold_split_f32_dot, Gate 4)
+    bool vnni = true;   // false: the vpmaddubsw kernels on a CPU with AVX-VNNI or AVX-512 VNNI
   };
   const Type types[] = {{FLYX_DT_GGML_Q2_K, "Q2_K"},   {FLYX_DT_GGML_Q3_K, "Q3_K"},   {FLYX_DT_GGML_IQ3_XXS, "IQ3_XXS"},
                         {FLYX_DT_GGML_Q4_K, "Q4_K"},   {FLYX_DT_GGML_Q6_K, "Q6_K"},   {FLYX_DT_GGML_IQ2_S, "IQ2_S"},
@@ -57,7 +59,14 @@ int cold_dot_bench(int argc, char** argv) {
                         {FLYX_DT_GGML_Q8_0, "Q8_0_fast", false, CpuIsa::avx512, true},
                         {FLYX_DT_GGML_NVFP4, "NVFP4_fast_avx2", false, CpuIsa::avx2, true},
                         {FLYX_DT_GGML_Q8_0, "Q8_0_fast_avx2", false, CpuIsa::avx2, true},
-                        {FLYX_DT_GGML_NVFP4, "NVFP4_fast_scalar", false, CpuIsa::scalar, true}};
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_fast_scalar", false, CpuIsa::scalar, true},
+                        // Last, so the rows above keep their weights: the vpmaddubsw kernels where VNNI is there.
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_ggml_avx2_madd", true, CpuIsa::avx2, false, false},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_ggml_avx2_madd", true, CpuIsa::avx2, false, false},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_fast_avx2_madd", false, CpuIsa::avx2, true, false},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_fast_avx2_madd", false, CpuIsa::avx2, true, false},
+                        {FLYX_DT_GGML_NVFP4, "NVFP4_fast_512_madd", false, CpuIsa::avx512, true, false},
+                        {FLYX_DT_GGML_Q8_0, "Q8_0_fast_512_madd", false, CpuIsa::avx512, true, false}};
   std::puts("dtype,threads,activation_rows,columns,projection_rows,compressed_GB_per_s,checksum");
   if (count == 1) {
     // Match the dot pass's expert-sized dispatches and disjoint row shards, but read unencoded words.
@@ -114,7 +123,7 @@ int cold_dot_bench(int argc, char** argv) {
         const auto* s = scales.data() + bank * s_expert;
         pool.run(rows, [&](size_t first, size_t last) {
           cold_split_q8_project(type.dtype, p, p_stride, s, s_stride, int(first), int(last), cols, qptrs.data(),
-                                out_rows.data(), count, 1.f, output.data(), size_t(rows), type.isa);
+                                out_rows.data(), count, 1.f, output.data(), size_t(rows), type.isa, type.vnni);
         });
       };
       pass(0);
@@ -136,11 +145,11 @@ int cold_dot_bench(int argc, char** argv) {
     }
     for (size_t n = 1; n < banks; ++n) std::copy_n(weights.data(), expert, weights.data() + n * expert);
     ExpertKernel shared = nullptr;
-    const auto qdot = type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, &shared) : cold_q8_kernel(type.dtype, type.isa, &shared);
+    const auto qdot = type.ggml ? cold_ggml_kernel(type.dtype, cols, type.isa, &shared, type.vnni) : cold_q8_kernel(type.dtype, type.isa, &shared);
     if (type.ggml && !qdot) continue;
     const auto fdot = type.ggml ? nullptr : cold_float_kernel(type.dtype, cols, type.isa, qdot ? nullptr : &shared);
     const ColdQ8* quant = type.ggml ? g.data() : q.data();
-    ActRows x{ids, count, 1, cols, type.dtype, input.data(), quant, 1.f, fdot, qdot};
+    ActRows x{ids.data(), count, 1, cols, type.dtype, input.data(), quant, 1.f, fdot, qdot};
     auto pass = [&](size_t bank) {
       auto* w = weights.data() + bank * expert;
       pool.run(rows, [&](size_t first, size_t last) {

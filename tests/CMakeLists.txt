@@ -332,6 +332,9 @@ add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_tree PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp flyx_cuda_cold_cpu)
 flyx_register_test(cold_expert_dot cold_dot_test)
+# The cold dots' instruction-set kernels against their scalar bits on every set this CPU has (cold_simd.h).
+flyx_add_unit_test(cold_simd_test backends/cuda/cold_simd_test.cpp flyx_cuda_cold_cpu NO_PCH)
+flyx_register_test(cold_simd cold_simd_test)
 # cpu_gate_up_test was removed with the GPU-bits reproduction kernels in Gate 4 (its still-valid
 # assertions - the subnormal q8 truncation regression and float64 accuracy checks - moved into
 # cold_dot_test).

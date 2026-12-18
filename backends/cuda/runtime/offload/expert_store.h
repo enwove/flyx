@@ -27,8 +27,8 @@ void round_cold_q8(float* input, int cols, CpuIsa limit);
 
 using FloatDot = float (*)(const uint8_t*, const float*, int);
 
-// The cold dots' CPU: AVX2 with FMA; VEX AVX-VNNI; AVX-512 F, BW and DQ; AVX-512 VNNI; each with the operating
-// system's vector state.
+// The cold dots' CPU: AVX2 with FMA and F16C; VEX AVX-VNNI; AVX-512 F, BW, DQ and VL; AVX-512 VNNI; each with the
+// operating system's vector state.
 struct ColdCpu {
   bool avx2 = false, avx_vnni = false, avx512 = false, vnni = false;
 };
@@ -62,7 +62,8 @@ FloatDot cold_float_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shar
 // blocks (quantize_ggml_q8_0: per 32 values d = binary16(m / 127), q = the nearest integer, ties to even, of
 // value * (127 / m)); the dots are ggml's NVFP4 x Q8_0 (AVX-512 order) and Q8_0 x Q8_0 sums.  The scalar function
 // defines the bits, which every instruction set and every tile of up to eight input rows give.  Null for another type,
-// or a row that is not whole blocks.  vnni = false keeps AVX-512 CPUs with VNNI on the BW kernels (tests).
+// or a row that is not whole blocks.  vnni = false keeps CPUs with AVX-512 VNNI or AVX-VNNI on the vpmaddubsw kernels
+// (tests).
 void quantize_ggml_q8_0(const float* input, ColdQ8* out, int cols, CpuIsa limit = CpuIsa::avx512);
 QuantDot cold_ggml_kernel(int dtype, int cols, CpuIsa limit, ExpertKernel* shared = nullptr, bool vnni = true);
 float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int cols);
@@ -71,12 +72,14 @@ float cold_ggml_dot_scalar(int dtype, const uint8_t* row, const ColdQ8* x, int c
 // a fixed ascending K order. Only cold_split_dot_type dtypes (whole 32/64-value blocks); 0.f otherwise (the pool
 // refuses such visits, so the GPU computes them). `limit` caps the SIMD used (the pool's expert_simd).
 // The hybrid workers' fast integer split-plane kernels (cold_q8.cpp): read Q8_0 and mapped GGML_NVFP4 split planes
-// directly with zero per-column copy or float32 dequantize, tiled across up to 8 ColdQ8 input rows at a time.
+// directly with zero per-column copy or float32 dequantize, tiled across up to 8 ColdQ8 input rows at a time (packed
+// once a call), past 8 rows in L2-sized strips of weight rows.  vnni = false keeps VNNI CPUs on the vpmaddubsw kernels.
 bool cold_split_q8_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,
                            size_t scale_stride, int c0, int c1, int cols, const ColdQ8* const* in, const int* out_rows,
-                           int n_rows, float gain, float* out, size_t ld_out, CpuIsa limit = CpuIsa::avx512);
+                           int n_rows, float gain, float* out, size_t ld_out, CpuIsa limit = CpuIsa::avx512,
+                           bool vnni = true);
 float cold_split_q8_dot(int dtype, const uint8_t* codes, const uint8_t* scales, const ColdQ8* x, int cols,
-                        CpuIsa limit = CpuIsa::avx512);
+                        CpuIsa limit = CpuIsa::avx512, bool vnni = true);
 // The hybrid workers' fast split-plane kernels for the remaining hybrid dtypes (cold_dot.cpp): Q4_K (zero-copy),
 // IQ1_S/IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS (ColdQ8 SIMD or scalar), and FLYX_DT_NVFP4 (float32 vector SIMD).
 bool cold_split_project(int dtype, const uint8_t* payload, size_t payload_stride, const uint8_t* scales,

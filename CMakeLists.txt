@@ -365,9 +365,19 @@ target_precompile_headers(flyx_cli_objects REUSE_FROM flyx_app_support)
 # Pure-CPU SIMD and thread-pool routines shared by the CUDA backend's cold/hybrid expert offload,
 # unit tests (cold_dot_test, cuda_op_test), and microbenchmarks (cuda_bench). Built once instead of
 # up to 4x across targets (and usable in CPU-only builds without CUDA).
+set(FLYX_COLD_AVX2_SOURCES
+    backends/cuda/runtime/offload/cold_dot_avx2.cpp
+    backends/cuda/runtime/offload/cold_q8_avx2.cpp
+    backends/cuda/runtime/offload/cold_q8_avxvnni.cpp)
+set(FLYX_COLD_AVX512_SOURCES
+    backends/cuda/runtime/offload/cold_dot_avx512.cpp
+    backends/cuda/runtime/offload/cold_q8_avx512.cpp
+    backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp)
 add_library(flyx_cuda_cold_cpu STATIC
     backends/cuda/runtime/offload/cold_dot.cpp
     backends/cuda/runtime/offload/cold_q8.cpp
+    ${FLYX_COLD_AVX2_SOURCES}
+    ${FLYX_COLD_AVX512_SOURCES}
     backends/cuda/runtime/offload/cold_pool.cpp
     backends/cuda/runtime/offload/cold_work_executor.cpp
     backends/cuda/runtime/offload/hybrid_pool.cpp
@@ -376,12 +386,71 @@ add_library(flyx_cuda_cold_cpu STATIC
 target_include_directories(flyx_cuda_cold_cpu PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
                            ${CMAKE_SOURCE_DIR}/third_party)
 target_link_libraries(flyx_cuda_cold_cpu PUBLIC Threads::Threads)
+# Each instruction set's kernels are built for that set (backends/cuda/runtime/offload/cold_simd.h): every
+# instruction in them VEX or EVEX encoded, std::fma one instruction.  cold_dot.cpp and cold_q8.cpp stay baseline x86-64
+# and call into a set only where the CPU has it.  x86-64 only: elsewhere the set files compile to nothing.
+set(FLYX_COLD_X86 OFF)
+if(MSVC)
+  if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "^(x64|X64|AMD64|x86_64)$")
+    set(FLYX_COLD_X86 ON)
+  endif()
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|X86_64)$")
+  set(FLYX_COLD_X86 ON)
+endif()
+set(FLYX_COLD_Q8_SOURCES
+    backends/cuda/runtime/offload/cold_q8.cpp
+    backends/cuda/runtime/offload/cold_q8_avx2.cpp
+    backends/cuda/runtime/offload/cold_q8_avxvnni.cpp
+    backends/cuda/runtime/offload/cold_q8_avx512.cpp
+    backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp)
+foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES FLYX_COLD_AVX512_SOURCES FLYX_COLD_Q8_SOURCES)
+  set(FLYX_COLD_OPTIONS_${src} "")
+endforeach()
+if(FLYX_COLD_X86)
+  include(CheckCXXCompilerFlag)
+  if(MSVC)
+    # MSVC's /fp:precise (its default) fuses no multiply and add; /arch:AVX2 implies FMA and F16C.
+    set(FLYX_COLD_AVX2_FLAGS /arch:AVX2)
+    set(FLYX_COLD_AVX512_FLAGS /arch:AVX512)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")  # clang-cl: the other sets by their clang names
+      list(APPEND FLYX_COLD_AVX2_FLAGS /clang:-mfma /clang:-mf16c)
+      list(APPEND FLYX_COLD_AVX512_FLAGS /clang:-mfma /clang:-mf16c)
+      set(FLYX_COLD_AVXVNNI_FLAG /clang:-mavxvnni)
+      set(FLYX_COLD_AVX512VNNI_FLAG /clang:-mavx512vnni)
+    endif()
+  else()
+    set(FLYX_COLD_AVX2_FLAGS -mavx2 -mfma -mf16c)
+    set(FLYX_COLD_AVX512_FLAGS -mavx2 -mfma -mf16c -mavx512f -mavx512bw -mavx512dq -mavx512vl)
+    check_cxx_compiler_flag(-mavxvnni FLYX_HAVE_MAVXVNNI)
+    check_cxx_compiler_flag(-mavx512vnni FLYX_HAVE_MAVX512VNNI)
+    if(FLYX_HAVE_MAVXVNNI)
+      set(FLYX_COLD_AVXVNNI_FLAG -mavxvnni)
+    endif()
+    if(FLYX_HAVE_MAVX512VNNI)
+      set(FLYX_COLD_AVX512VNNI_FLAG -mavx512vnni)
+    endif()
+  endif()
+  foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES)
+    list(APPEND FLYX_COLD_OPTIONS_${src} ${FLYX_COLD_AVX2_FLAGS})
+  endforeach()
+  foreach(src IN LISTS FLYX_COLD_AVX512_SOURCES)
+    list(APPEND FLYX_COLD_OPTIONS_${src} ${FLYX_COLD_AVX512_FLAGS})
+  endforeach()
+  list(APPEND FLYX_COLD_OPTIONS_backends/cuda/runtime/offload/cold_q8_avxvnni.cpp ${FLYX_COLD_AVXVNNI_FLAG})
+  list(APPEND FLYX_COLD_OPTIONS_backends/cuda/runtime/offload/cold_q8_avx512vnni.cpp ${FLYX_COLD_AVX512VNNI_FLAG})
+endif()
 # The CPU path's ggml dots give their scalar form's bits only with their roundings as written:
 # GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements.
 if(NOT MSVC)
-  set_source_files_properties(backends/cuda/runtime/offload/cold_q8.cpp
-                              PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+  foreach(src IN LISTS FLYX_COLD_Q8_SOURCES)
+    list(APPEND FLYX_COLD_OPTIONS_${src} -ffp-contract=off)
+  endforeach()
 endif()
+foreach(src IN LISTS FLYX_COLD_AVX2_SOURCES FLYX_COLD_AVX512_SOURCES FLYX_COLD_Q8_SOURCES)
+  if(FLYX_COLD_OPTIONS_${src})
+    set_source_files_properties(${src} PROPERTIES COMPILE_OPTIONS "${FLYX_COLD_OPTIONS_${src}}")
+  endif()
+endforeach()
 
 add_library(flyx-cpu_ref MODULE backends/cpu_ref/cpu_ref.cpp)
 target_include_directories(flyx-cpu_ref PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
