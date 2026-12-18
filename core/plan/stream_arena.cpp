@@ -150,6 +150,9 @@ std::vector<int> compute_expert_slab_ranks(const ResourceManifest& m, const Walk
 }
 
 using Interval = std::pair<uint64_t, uint64_t>;  // [begin, end) bytes
+// Past this many lists, gathering and sorting them all (the first fit of a wide span visits nearly every interval)
+// is quicker than choosing each next interval among the lists.
+constexpr size_t kMaxMergedLists = 16;
 
 // Find the lowest aligned offset >= 0 that does not overlap any occupied [begin, end) interval in `occupied`.
 // For size > 0 and non-empty intervals the answer depends only on the union of `occupied`: the scan skips every
@@ -227,6 +230,32 @@ uint64_t lowest_free_aligned_three_sorted(const Interval* a, size_t na, const In
     if (iv.second > candidate) candidate = (iv.second + mask) & ~mask;
   }
   return candidate;
+}
+
+// lowest_free_aligned_offset over the union of `k` interval lists, each sorted by begin, without copying or sorting:
+// the scan visits the intervals in ascending begin, as the sorted copy would (an interval's place among others of the
+// same begin never changes the answer: the candidate only grows, and each of them is checked against the same begin),
+// and stops at the first gap that fits.  `pos` is scratch of `k` entries; k <= kMaxMergedLists.
+uint64_t lowest_free_aligned_merged(const Interval* const* lists, const size_t* sizes, size_t* pos, size_t k,
+                                    uint64_t size, uint64_t align) {
+  if (size == 0) return 0;
+  std::fill(pos, pos + k, size_t(0));
+  uint64_t candidate = 0;
+  const uint64_t mask = align - 1;
+  for (;;) {
+    size_t best = k;
+    uint64_t best_first = UINT64_MAX;
+    for (size_t l = 0; l < k; ++l) {
+      if (pos[l] < sizes[l] && (best == k || lists[l][pos[l]].first < best_first)) {
+        best = l;
+        best_first = lists[l][pos[l]].first;
+      }
+    }
+    if (best == k) return candidate;
+    const Interval& iv = lists[best][pos[best]++];
+    if (candidate + size <= iv.first) return candidate;
+    if (iv.second > candidate) candidate = (iv.second + mask) & ~mask;
+  }
 }
 
 // Inline-buffered sorted, disjoint, non-touching interval set (invariant: v[i].second < v[i+1].first).
@@ -778,6 +807,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       std::vector<int> pinned_union_at;
       std::vector<Interval> occupied;
       std::vector<Interval> occupied_wb;
+      std::vector<Interval> long_occ;
     };
     PackScratch scratch;
 
@@ -798,6 +828,7 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       // unpinned blocks (`step_occ`), keeping long-span blocks in `long_placed`: for size > 0, first-fit depends only
       // on the point-set union of occupied intervals, so adjacent expert blocks coalesce into 1..few intervals/step.
       constexpr int kShortSpanMax = 64;
+      constexpr size_t kMergedLists = kMaxMergedLists;
       auto& step_occ = scratch.step_occ;
       step_occ.resize(n_steps_u);
       for (auto& so : step_occ) so.clear();
@@ -866,7 +897,34 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         const bool has_wb = has_wb_next || has_wb_prev;
 
         uint64_t off = 0;
-        if (!has_wb && long_placed.empty() && R - L <= 1) {
+        if (!has_wb && (!long_placed.empty() || R - L > 1) && size_t(R - L) + 3 <= kMergedLists) {
+          // The same first fit as the sorting path below, read straight from the sorted lists: the pinned union, the
+          // long spans live beside [L, R] (long_placed is kept sorted by begin, so they are too), each step's union.
+          auto& long_occ = scratch.long_occ;
+          long_occ.clear();
+          for (const PlacedSpan& other : long_placed) {
+            if (other.first_live_step <= R && L <= other.release_step) long_occ.push_back(other.bytes);
+          }
+          const Interval* lists[kMergedLists];
+          size_t sizes[kMergedLists];
+          size_t pos[kMergedLists];
+          size_t k = 0;
+          if (pin) {
+            lists[k] = pin->data();
+            sizes[k++] = pin->size();
+          }
+          if (!long_occ.empty()) {
+            lists[k] = long_occ.data();
+            sizes[k++] = long_occ.size();
+          }
+          for (int st = L; st <= R; ++st) {
+            const auto& so = step_occ[size_t(st)];
+            if (so.size() == 0) continue;
+            lists[k] = so.data();
+            sizes[k++] = so.size();
+          }
+          off = lowest_free_aligned_merged(lists, sizes, pos, k, bytes, align);
+        } else if (!has_wb && long_placed.empty() && R - L <= 1) {
           const auto& soL = step_occ[size_t(L)];
           if (L == R) {
             off = pin ? lowest_free_aligned_two_sorted(pin->data(), pin->size(), soL.data(), soL.size(), bytes, align)
@@ -924,7 +982,10 @@ StreamArenaPlan pack_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
           if (R - L <= kShortSpanMax) {
             for (int s = L; s <= R; ++s) step_occ[size_t(s)].insert_merged(off, hi);
           } else {
-            long_placed.push_back({L, R, {off, hi}});
+            // Sorted by begin (the order the merged scan above reads; the sorting path below reads any order).
+            const auto at = std::upper_bound(long_placed.begin(), long_placed.end(), off,
+                                             [](uint64_t v, const PlacedSpan& p) { return v < p.bytes.first; });
+            long_placed.insert(at, PlacedSpan{L, R, {off, hi}});
           }
         }
         if (track_starts) {

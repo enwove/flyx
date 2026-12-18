@@ -343,6 +343,16 @@ class UnifiedPlanner {
   std::shared_ptr<const interfaces::ResourceManifest> manifest_for(
       const PlanRequest& req, const interfaces::ManifestRequest& mr, size_t slot);
   UnifiedPlan plan_request(const PlanRequest& req, const UnifiedPlan* home);
+  // A shape's budgets (PlanRequest::budget_for_shape): the callback's answer when there is one, nullopt meaning the
+  // shape is unavailable and never replaced by the global budgets; the static state.budgets without one.  Inside
+  // plan(), each distinct shape is read from the callback once (budget_reads_) and that answer, nullopt too, serves
+  // the rest of the call: one solve prices every shape against one reading of the live budgets (the OS and driver
+  // queries behind the callback are not repeated), and the reading never outlives the call.
+  std::optional<PrefillBudgets> budgets_of(const PlanRequest& req, const HandPlanShape& shape);
+  // The callback handed to the pricing and the residency solver: budgets_of as a function, empty without one.
+  BudgetForShapeQueryFn budget_callback(const PlanRequest& req);
+  const BudgetForShapeQueryFn* budget_live_ = nullptr;  // the callback plan() is reading (null outside plan())
+  std::vector<std::pair<HandPlanShape, std::optional<PrefillBudgets>>> budget_reads_;
 
   struct DecodeLayoutCacheKey {
     int64_t ctx_bucket = 0;

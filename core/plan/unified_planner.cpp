@@ -286,13 +286,6 @@ bool same_weight_layout(const std::shared_ptr<const ActiveWeightLayout>& a,
   return true;
 }
 
-// A shape's budgets (PlanRequest::budget_for_shape): the callback's answer when there is one, nullopt meaning the
-// shape is unavailable and never replaced by the global budgets; the static state.budgets without one.
-std::optional<PrefillBudgets> shape_budgets(const PlanRequest& req, const HandPlanShape& shape) {
-  if (!req.budget_for_shape) return req.state.budgets;
-  return req.budget_for_shape(shape);
-}
-
 // Whether the split a plan of `shape` gets (prefill_passes.h) is decided by the work's own inputs alone.  A split that
 // needs seq_limits the inputs did not freeze reads them live (PrefillPassLimitsReader) at every bind, and an invalid
 // one is refused at the bind: a plan of either is never assumed to repeat.
@@ -487,8 +480,11 @@ bool same_manifest_request(const ManifestRequest& a, const ManifestRequest& b) {
 // across calls.  Budgets, projections, walks and prices are still read and made per pricing and per quote.
 class PrefillPricer {
  public:
-  PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& decode_plan, const MoveInSource& move_src)
-      : req_(req), decode_plan_(decode_plan), move_src_(move_src) {
+  // `budget_for_shape`: the request's budget callback as this plan() reads it (UnifiedPlanner::budget_callback), empty
+  // when the request has none.
+  PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& decode_plan, const MoveInSource& move_src,
+                BudgetForShapeQueryFn budget_for_shape)
+      : req_(req), decode_plan_(decode_plan), move_src_(move_src), budget_for_shape_(std::move(budget_for_shape)) {
     begin_ = std::max<int64_t>(req.work.pos_begin, 0);
     end_ = begin_ + rows;
     const RuntimeStateSnapshot& st = req.state;
@@ -548,9 +544,9 @@ class PrefillPricer {
     in.speeds = req_.speeds;
     in.estimate_step_work = req_.estimate_step_work;
     in.contract = contract_;
-    // A pass shape's budgets as every other shape's (shape_budgets): the callback's nullopt refuses, never replaced.
-    if (req_.budget_for_shape) {
-      in.budget_for_shape = req_.budget_for_shape;
+    // A pass shape's budgets as every other shape's (budgets_of): the callback's nullopt refuses, never replaced.
+    if (budget_for_shape_) {
+      in.budget_for_shape = budget_for_shape_;
     } else {
       in.budgets = req_.state.budgets;
     }
@@ -564,6 +560,7 @@ class PrefillPricer {
     in.move_in_outside = [this](const ResourceManifest& m) { return move_src_.outside(m); };
     // The request's own geometry, for its hosted fetch quote (the wide cache keys that price apart, kv_price).
     in.kv_geometry = request_kv_geometry(req_);
+    in.source_manifest = own;  // the candidates of this shape are planned on it (the solver's, the stay-home walk's)
     return std::make_shared<const PrefillPricing>(in);
   }
 
@@ -649,6 +646,7 @@ class PrefillPricer {
   const PlanRequest& req_;
   const UnifiedPlan& decode_plan_;
   const MoveInSource& move_src_;
+  const BudgetForShapeQueryFn budget_for_shape_;
   int64_t begin_ = 0;
   int64_t end_ = 0;
   PassWalkContract contract_;
@@ -2222,7 +2220,35 @@ std::shared_ptr<const ResourceManifest> UnifiedPlanner::manifest_for(
   return m;
 }
 
+std::optional<PrefillBudgets> UnifiedPlanner::budgets_of(const PlanRequest& req, const HandPlanShape& shape) {
+  if (!req.budget_for_shape) return req.state.budgets;
+  if (budget_live_ != &req.budget_for_shape) return req.budget_for_shape(shape);
+  for (const auto& [s, b] : budget_reads_) {
+    if (s.rows == shape.rows && s.order == shape.order && s.sub_rows == shape.sub_rows && s.pass_rows == shape.pass_rows)
+      return b;
+  }
+  return budget_reads_.emplace_back(shape, req.budget_for_shape(shape)).second;
+}
+
+BudgetForShapeQueryFn UnifiedPlanner::budget_callback(const PlanRequest& req) {
+  if (!req.budget_for_shape) return {};
+  if (budget_live_ != &req.budget_for_shape) return req.budget_for_shape;
+  return [this, &req](const HandPlanShape& shape) { return budgets_of(req, shape); };
+}
+
 UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
+  // One reading of the live budgets per distinct shape for this call (budgets_of), dropped when it returns.
+  struct BudgetReading {
+    UnifiedPlanner& p;
+    BudgetReading(UnifiedPlanner& planner, const PlanRequest& r) : p(planner) {
+      p.budget_reads_.clear();
+      p.budget_live_ = r.budget_for_shape ? &r.budget_for_shape : nullptr;
+    }
+    ~BudgetReading() {
+      p.budget_reads_.clear();
+      p.budget_live_ = nullptr;
+    }
+  } reading(*this, req);
   const int rows = std::max(req.work.rows, 1);
   // A short prefill can borrow the *published* layout. Never serve a decode
   // solve from this shortcut: the next round still uses current heat and prices.
@@ -2297,7 +2323,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       req.state, move_in_granule_bytes(req.speeds ? req.speeds->vmm : std::optional<VmmCostModel>{},
                                        held_granule_of(req.state)));
   // Every prefill entry below (hand plan, stay-at-home, the solver's shapes) is priced by it alike.
-  const PrefillPricer pricer(req, rows, decode_plan, move_src);
+  const PrefillPricer pricer(req, rows, decode_plan, move_src, budget_callback(req));
 
 
   // Step 3: Explicit hand plan override (--resource-plan-file).
@@ -2328,7 +2354,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     apply_pinned_object_keys(m, decode_pins, &wp);
 
     // A hand plan names its shape: one without a budget is refused, never fitted against the global budgets.
-    const std::optional<PrefillBudgets> b = shape_budgets(req, hp.shape);
+    const std::optional<PrefillBudgets> b = budgets_of(req, hp.shape);
     if (!b) {
       out.error = "UnifiedPlanner::plan: the hand plan's shape (rows=" + std::to_string(hp.shape.rows) +
                   " pass_rows=" + std::to_string(hp.shape.pass_rows) + " sub_rows=" + std::to_string(hp.shape.sub_rows) +
@@ -2447,12 +2473,12 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
                                         same_weight_layout(it->second.source, req.state.active_weights)) {
     const WideCacheEntry& entry = it->second;
     const uint64_t band = held_granule_of(req.state);
-    const std::optional<PrefillBudgets> live_b = shape_budgets(req, entry.plan.shape);
+    const std::optional<PrefillBudgets> live_b = budgets_of(req, entry.plan.shape);
     bool available = live_b.has_value();
     bool serves = available && wide_entry_serves(entry.plan, entry.private_ram_bytes, entry.solved_budgets, *live_b, band);
     for (size_t k = 0; serves && k < entry.passes.size(); ++k) {
       const WidePassFit& f = entry.passes[k];
-      const std::optional<PrefillBudgets> pass_b = shape_budgets(req, f.shape);
+      const std::optional<PrefillBudgets> pass_b = budgets_of(req, f.shape);
       available = pass_b.has_value();
       serves = available &&
                peaks_serve(f.device_need_bytes, f.pinned_peak_bytes, f.private_ram_bytes, f.solved, *pass_b, band);
@@ -2476,7 +2502,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   auto store_wide_cache = [&](const UnifiedPlan& p, uint64_t priv_ram, const PrefillQuote& q) {
     // A constrained search cannot supply the winner for an unconstrained request.
     if (!req.candidate_shapes.empty()) return;
-    const std::optional<PrefillBudgets> solved_b = shape_budgets(req, p.shape);
+    const std::optional<PrefillBudgets> solved_b = budgets_of(req, p.shape);
     if (!solved_b || q.passes.empty() || !passes_fixed_by_inputs(req.work, p.shape)) return;
     std::vector<WidePassFit> fits;
     for (const PrefillPassPrice& pp : q.passes) {
@@ -2486,7 +2512,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
                e.shape.pass_rows == s.pass_rows;
       });
       if (f == fits.end()) {
-        const std::optional<PrefillBudgets> pass_b = shape_budgets(req, s);
+        const std::optional<PrefillBudgets> pass_b = budgets_of(req, s);
         if (!pass_b) return;
         fits.push_back(WidePassFit{s, *pass_b});
         f = fits.end() - 1;
@@ -2510,7 +2536,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
   PrefillQuote stay_quote;  // stay_home_cand's quote (set with it)
   auto eval_stay_home = [&](int stay_pass, bool allow_trim) -> bool {
     // Its shape's budgets first: a stay pass without one is no candidate (never the global budgets).
-    const std::optional<PrefillBudgets> stay_b = shape_budgets(req, {rows, ManifestOrder::pass_by_pass, 0, stay_pass});
+    const std::optional<PrefillBudgets> stay_b = budgets_of(req, {rows, ManifestOrder::pass_by_pass, 0, stay_pass});
     if (!stay_b) return false;
     const ManifestRequest smr = make_manifest_request(req, stay_pass, /*is_decode=*/false,
                                                       ManifestOrder::pass_by_pass, 0, stay_pass,
@@ -2995,7 +3021,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
 
       // A shape without a budget is no candidate: it is left out of the ranking (one refused layer-major shape leaves
       // the pass-major ones ranked), never priced against the global budgets.
-      const std::optional<PrefillBudgets> sbq = shape_budgets(req, sh);
+      const std::optional<PrefillBudgets> sbq = budgets_of(req, sh);
       if (!sbq) continue;
       const PrefillBudgets sb = *sbq;
       const double v_budget = double(sb.device_bytes);
@@ -3183,7 +3209,7 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     }
     return entry.pricing;
   };
-  sin.budget_for_shape = req.budget_for_shape;
+  sin.budget_for_shape = budget_callback(req);
   sin.build_speeds = [&](const ResourceManifest& tm, const HandPlanShape& sh, PrefillStepSpeeds* out_sp,
                          std::string* serr) {
     auto& speeds = inputs_for(sh).speeds;

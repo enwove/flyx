@@ -92,6 +92,10 @@ struct PrefillPricingInputs {
   // manifest's native dense prefix, placed on that pass's timeline (attribute_hosted_fetch).  null, no hosted cache
   // or a zero quote: nothing billed, every price as without it.
   std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
+  // The manifest the candidates quoted here are planned on (nullable): every pass's projection index map from it is
+  // built once here (build_projection_index_map) and held with it, so quoting a candidate on this very manifest never
+  // re-keys the pass manifests.  Any other source is projected as project_pass_walk_plan projects it.
+  std::shared_ptr<const interfaces::ResourceManifest> source_manifest;
 };
 
 // The time the hosted caches take to fetch `bytes` from host memory alone: their in-place reads at the H2D rate, as the
@@ -324,6 +328,7 @@ class PrefillPricing {
     // hosted_serial_ms, the same for every candidate (no object moves it), is added after the walk price.
     HostedFetchAttribution hosted;
     double hosted_serial_ms = 0.0;
+    ProjectionIndexMap from_source;  // source_manifest_ -> this pass's manifest (built only with a source manifest)
   };
   void build(const PrefillPricingInputs& in);
   bool refuse(std::string why);
@@ -331,6 +336,7 @@ class PrefillPricing {
   bool ok_ = false;
   std::string error_;
   std::vector<PassFacts> passes_;
+  std::shared_ptr<const interfaces::ResourceManifest> source_manifest_;  // held: its address keys from_source
   WalkOptions wopt_;
   HostTierFacts facts_;
   std::vector<uint8_t> decode_resident_;  // per object of the last pass's manifest; empty: no return home

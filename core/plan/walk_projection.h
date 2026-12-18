@@ -33,6 +33,7 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
@@ -111,5 +112,29 @@ struct PassProjection {
 // source array sized for neither manifest, and a manual plan whose rules do not apply to the target.
 PassProjection project_pass_walk_plan(const WalkSource& src, const interfaces::ResourceManifest& target,
                                       bool target_kv_indexed, const HostTierFacts& facts);
+
+// What project_pass_walk_plan reads of the two manifests alone, kept to project many walk plans between the same pair
+// (a pricing's candidates onto its passes) without re-keying them: the target's keys (its refusal when its ids are
+// not positions or its keys repeat), whether the source lists the same keys and ids in order, and otherwise each
+// target object's source id by stable key (the source's refusal when its ids are not positions or its keys repeat).
+struct ProjectionIndexMap {
+  const interfaces::ResourceManifest* source = nullptr;  // nullptr: projections without a source manifest
+  const interfaces::ResourceManifest* target = nullptr;
+  std::string target_error;
+  std::string source_error;
+  std::vector<uint64_t> target_keys;
+  bool same_keys = false;  // the source's ids and keys are the target's, in order (`from` stays empty)
+  std::vector<int> from;   // target id -> source id with that key, -1 where the source has none
+  bool identity = false;   // every target id maps to itself and the source has no other object
+  int matched = 0;         // target objects found in the source
+};
+ProjectionIndexMap build_projection_index_map(const interfaces::ResourceManifest* source,
+                                              const interfaces::ResourceManifest& target);
+
+// project_pass_walk_plan through a map built for (src.manifest, target): the same projection, refusals included,
+// without rebuilding the map.  Refuses a map built for other manifests.
+PassProjection project_by_index_map(const WalkSource& src, const interfaces::ResourceManifest& target,
+                                    const ProjectionIndexMap& map, bool target_kv_indexed,
+                                    const HostTierFacts& facts);
 
 }  // namespace flyx::plan

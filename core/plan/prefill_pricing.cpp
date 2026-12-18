@@ -302,6 +302,12 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
   }
   wopt_.carried_prefill_bytes = passes_.front().budgets.carried_prefill_bytes;
 
+  // Each pass's index map from the candidates' manifest, once: every quote of a candidate planned on it reuses them.
+  if (in.source_manifest) {
+    source_manifest_ = in.source_manifest;
+    for (PassFacts& pf : passes_) pf.from_source = build_projection_index_map(source_manifest_.get(), *pf.manifest);
+  }
+
   // The decode layout by stable key on the last pass's manifest.
   if (in.decode_resident_keys && !in.decode_resident_keys->empty()) {
     const ResourceManifest& last = *passes_.back().manifest;
@@ -374,7 +380,9 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
     // This pass's own bound joins the quote's common bound here, before any refusal below can stop the quote.
     const int pass_limit = pull_ahead_limit(m);
     q.pull_ahead_limit = q.pull_ahead_limit == 0 ? pass_limit : std::min(q.pull_ahead_limit, pass_limit);
-    PassProjection proj = project_pass_walk_plan(src, m, /*target_kv_indexed=*/false, facts_);
+    PassProjection proj = src.manifest && src.manifest == source_manifest_.get()
+                              ? project_by_index_map(src, m, pf.from_source, /*target_kv_indexed=*/false, facts_)
+                              : project_pass_walk_plan(src, m, /*target_kv_indexed=*/false, facts_);
     if (!proj.ok) return refused(std::move(q), int(k), pass_name(pf.pass) + ": " + proj.error);
     // This pass's own depth against this pass's own steps (a narrowed tail may be pass-major with fewer steps
     // than a long pass): the first pass that cannot run this depth refuses the quote, naming that pass.

@@ -90,24 +90,16 @@ void carry(const std::vector<T>& src, const std::vector<int>& from, T fill, std:
   }
 }
 
-// Decisions carried from a source manifest by stable key (identity: ids already line up).
-bool project_by_manifest(const WalkSource& src, const ResourceManifest& target, const std::vector<uint64_t>& tkeys,
+// Decisions carried from a source manifest by stable key (identity: ids already line up), through `map`'s ids.
+bool project_by_manifest(const WalkSource& src, const ResourceManifest& target, const ProjectionIndexMap& map,
                          bool kv_indexed, PassProjection* out) {
-  const ResourceManifest& sm = *src.manifest;
   const WalkPlan& sw = *src.walk_plan;
-  const size_t S = sm.objects.size();
+  const std::vector<uint64_t>& tkeys = map.target_keys;
+  const size_t S = src.manifest->objects.size();
   const size_t N = target.objects.size();
-  ManifestKeyIndex source_id(S);
-  for (size_t i = 0; i < S; ++i) {
-    const ResourceObject& o = sm.objects[i];
-    if (o.id != int(i)) {
-      out->error = "walk projection: source manifest object ids are not positions";
-      return false;
-    }
-    if (!source_id.insert(object_key_of(o), int(i))) {
-      out->error = "walk projection: two source objects share one stable key (" + o.name + ")";
-      return false;
-    }
+  if (!map.source_error.empty()) {
+    out->error = map.source_error;
+    return false;
   }
   const char* bad = nullptr;
   if (!arrays_sized(sw, S, &bad) || (!sw.keep.empty() && sw.keep.size() != S)) {
@@ -116,21 +108,15 @@ bool project_by_manifest(const WalkSource& src, const ResourceManifest& target, 
     return false;
   }
 
-  std::vector<int> from(N, -1);
-  bool identity = S == N;
-  int matched = 0;
-  for (size_t t = 0; t < N; ++t) {
-    const int id = source_id.find(tkeys[t]);
-    if (id < 0) {
-      identity = false;
-      continue;
-    }
-    from[t] = id;
-    ++matched;
-    if (id != int(t)) identity = false;
+  // The source lists the target's keys in its order: each object is its own source (map.from is left empty then).
+  std::vector<int> same;
+  if (map.same_keys) {
+    same.resize(N);
+    for (size_t t = 0; t < N; ++t) same[t] = int(t);
   }
-  out->source = identity ? ProjectionSource::own : ProjectionSource::by_key;
-  out->dropped = int(S) - matched;
+  const std::vector<int>& from = map.same_keys ? same : map.from;
+  out->source = map.identity ? ProjectionSource::own : ProjectionSource::by_key;
+  out->dropped = int(S) - map.matched;
   out->per_id_adopted = true;
 
   // keep: the source's by key; where it has none (a cleared keep, or an object it lacks), the plan's key sets.
@@ -328,51 +314,99 @@ uint64_t pass_layout_hash(const ResourceManifest& m, const WalkPlan& wp, const H
   return h;
 }
 
-PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManifest& target, bool target_kv_indexed,
-                                      const HostTierFacts& facts) {
-  PassProjection out;
-  if (!src.walk_plan) {
-    out.error = "walk projection: no source walk plan";
-    return out;
-  }
-  const WalkPlan& sw = *src.walk_plan;
+ProjectionIndexMap build_projection_index_map(const ResourceManifest* source, const ResourceManifest& target) {
+  ProjectionIndexMap map;
+  map.source = source;
+  map.target = &target;
   const size_t N = target.objects.size();
-  std::vector<uint64_t> tkeys(N);
+  map.target_keys.resize(N);
   {
     ManifestKeys seen(N);
     for (size_t i = 0; i < N; ++i) {
       const ResourceObject& o = target.objects[i];
       if (o.id != int(i)) {
-        out.error = "walk projection: target manifest object ids are not positions";
-        return out;
+        map.target_error = "walk projection: target manifest object ids are not positions";
+        return map;
       }
-      tkeys[i] = object_key_of(o);
-      if (!seen.insert(tkeys[i])) {
-        out.error = "walk projection: two target objects share one stable key (" + o.name + ")";
-        return out;
+      map.target_keys[i] = object_key_of(o);
+      if (!seen.insert(map.target_keys[i])) {
+        map.target_error = "walk projection: two target objects share one stable key (" + o.name + ")";
+        return map;
       }
     }
   }
+  if (!source) return map;
+  // The target above has unique keys and positional ids. Equal ordered keys prove the same for the source without
+  // building a second hash table.
+  const auto& objects = source->objects;
+  map.same_keys = objects.size() == N &&
+                  (source == &target || std::equal(objects.begin(), objects.end(), target.objects.begin(),
+                                                   [](const auto& a, const auto& b) {
+                                                     return a.id == b.id && object_key_of(a) == object_key_of(b);
+                                                   }));
+  if (map.same_keys) {
+    map.identity = true;
+    map.matched = int(N);
+    return map;
+  }
+  const size_t S = objects.size();
+  ManifestKeyIndex source_id(S);
+  for (size_t i = 0; i < S; ++i) {
+    const ResourceObject& o = objects[i];
+    if (o.id != int(i)) {
+      map.source_error = "walk projection: source manifest object ids are not positions";
+      return map;
+    }
+    if (!source_id.insert(object_key_of(o), int(i))) {
+      map.source_error = "walk projection: two source objects share one stable key (" + o.name + ")";
+      return map;
+    }
+  }
+  map.from.assign(N, -1);
+  map.identity = S == N;
+  for (size_t t = 0; t < N; ++t) {
+    const int id = source_id.find(map.target_keys[t]);
+    if (id < 0) {
+      map.identity = false;
+      continue;
+    }
+    map.from[t] = id;
+    ++map.matched;
+    if (id != int(t)) map.identity = false;
+  }
+  return map;
+}
+
+PassProjection project_by_index_map(const WalkSource& src, const ResourceManifest& target,
+                                    const ProjectionIndexMap& map, bool target_kv_indexed, const HostTierFacts& facts) {
+  PassProjection out;
+  if (!src.walk_plan) {
+    out.error = "walk projection: no source walk plan";
+    return out;
+  }
+  if (map.target != &target || map.source != src.manifest) {
+    out.error = "walk projection: the index map was built for other manifests";
+    return out;
+  }
+  if (!map.target_error.empty()) {
+    out.error = map.target_error;
+    return out;
+  }
+  const WalkPlan& sw = *src.walk_plan;
+  const size_t N = target.objects.size();
+  const std::vector<uint64_t>& tkeys = map.target_keys;
   out.wp.cold_splits = sw.cold_splits;
   out.wp.pull_ahead = sw.pull_ahead;
   out.wp.stage_ahead = sw.stage_ahead;
 
   const char* bad = nullptr;
   if (src.manifest) {
-    // The target above has unique keys and positional ids. Equal ordered keys
-    // prove the same for the source without building a second hash table.
-    const auto& objects = src.manifest->objects;
-    const bool aligned = objects.size() == N && N && sw.keep.size() == N && arrays_sized(sw, N, &bad) &&
-                         (src.manifest == &target ||
-                          std::equal(objects.begin(), objects.end(), target.objects.begin(),
-                                     [](const auto& a, const auto& b) {
-                                       return a.id == b.id && object_key_of(a) == object_key_of(b);
-                                     }));
+    const bool aligned = map.same_keys && N && sw.keep.size() == N && arrays_sized(sw, N, &bad);
     if (aligned) {
       out.source = ProjectionSource::own;
       out.wp = sw;
       out.per_id_adopted = true;
-    } else if (!project_by_manifest(src, target, tkeys, target_kv_indexed, &out)) {
+    } else if (!project_by_manifest(src, target, map, target_kv_indexed, &out)) {
       return out;
     }
   } else if (sw.keep.size() == N && N > 0 && arrays_sized(sw, N, &bad) &&
@@ -399,6 +433,17 @@ PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManif
   out.same_as_source = out.source == ProjectionSource::own && same_walk_plan(out.wp, sw);
   out.ok = true;
   return out;
+}
+
+PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManifest& target, bool target_kv_indexed,
+                                      const HostTierFacts& facts) {
+  if (!src.walk_plan) {
+    PassProjection out;
+    out.error = "walk projection: no source walk plan";
+    return out;
+  }
+  return project_by_index_map(src, target, build_projection_index_map(src.manifest, target), target_kv_indexed,
+                              facts);
 }
 
 }  // namespace flyx::plan

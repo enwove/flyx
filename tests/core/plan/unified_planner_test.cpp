@@ -10,7 +10,7 @@
 //     recorded before these fast paths (kWalkDigest; doubles rounded to float so a platform's last-bit differences
 //     never count);
 //   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
-//     expert: ~10,300 manifest objects), a decode round and prompts of 4K, 16K and 32K rows: each plan ok and
+//     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
 //     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
 //     against such a file (from the same platform: these digests include every priced double).
 #include <algorithm>
@@ -765,9 +765,14 @@ struct Timed {
   double ms = 0.0;
 };
 
-Timed timed_plan(MoeRig& rig, int rows, bool decode) {
+Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0) {
   UnifiedPlanner planner;
   PlanRequest req = rig.req;
+  if (prefill_shave) {
+    // The decode layout fills its own budget; the prompt's budget is smaller, so the stay-at-home layout must trim.
+    req.state.decode_budgets = req.state.budgets;
+    req.state.budgets.device_bytes -= prefill_shave;
+  }
   req.work.rows = rows;
   req.work.pos_begin = 0;
   req.work.is_decode_round = decode;
@@ -788,16 +793,18 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
     const char* name;
     int rows;
     bool decode;
+    uint64_t shave = 0;
   };
-  for (const Case c : {Case{"decode", 1, true}, Case{"4K", 4096, false}, Case{"16K", 16384, false},
-                       Case{"32K", 32768, false}}) {
+  for (const Case c : {Case{"decode", 1, true}, Case{"89", 89, false},
+                       Case{"89trim", 89, false, 640 * kMiB}, Case{"4K", 4096, false},
+                       Case{"16K", 16384, false}, Case{"32K", 32768, false}}) {
     double best = 1e300, build = 0.0;
     uint64_t h = 0;
     UnifiedPlan first;
     for (int r = 0; r < std::max(reps, 1); ++r) {
       rig.build_ms = 0.0;
       rig.builds = 0;
-      Timed t = timed_plan(rig, c.rows, c.decode);
+      Timed t = timed_plan(rig, c.rows, c.decode, c.shave);
       const uint64_t ph = plan_hash(t.plan);
       if (r == 0) {
         h = ph;
