@@ -23,7 +23,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -34,6 +36,48 @@ struct ArbiterConfig {
   int max_background_chunks = 2;     // background chunks in flight at once
   size_t background_chunk_bytes = 0;  // 0: a background op goes whole
   int cpu_pool_slots = 1;            // host copies (stage, drain, restore host phase) at once
+};
+
+// ---- Byte ranges shared by two FIFO lanes (TransferEngine's online batches) ----------------------------------------
+// The latest batch reading or writing each byte of a device arena: a wait on one batch of a FIFO lane covers every
+// earlier one of that lane, so only the latest matters.  Splits only at a new range's endpoints.
+class RangeReaders {
+ public:
+  void read(size_t lo, size_t bytes, int64_t seq) {
+    if (!bytes) return;
+    const size_t hi = end(lo, bytes);
+    auto after = readers_.upper_bound(hi);
+    const int64_t prior = after == readers_.begin() ? -1 : std::prev(after)->second;
+    auto first = readers_.lower_bound(lo);
+    readers_.erase(first, after);
+    readers_.emplace_hint(after, lo, seq);
+    readers_.emplace_hint(after, hi, prior);
+  }
+  // The latest batch touching [lo, lo + bytes) (-1: none).
+  int64_t before_write(size_t lo, size_t bytes) const {
+    if (!bytes) return -1;
+    const size_t hi = end(lo, bytes);
+    auto it = readers_.upper_bound(lo);
+    int64_t seq = it == readers_.begin() ? -1 : std::prev(it)->second;
+    for (; it != readers_.end() && it->first < hi; ++it) seq = std::max(seq, it->second);
+    return seq;
+  }
+  void clear() noexcept { readers_.clear(); }
+  bool empty() const noexcept { return readers_.empty(); }
+
+ private:
+  static size_t end(size_t lo, size_t bytes) {
+    if (bytes > std::numeric_limits<size_t>::max() - lo) throw std::out_of_range("arena range overflow");
+    return lo + bytes;
+  }
+  std::map<size_t, int64_t> readers_;
+};
+
+// One access of an online batch to the device arena.
+struct ArenaAccess {
+  size_t lo = 0;
+  size_t bytes = 0;
+  bool write = false;
 };
 
 // The background chunk: what a link of `link_bytes_per_ms` moves in the restore latency budget (2 ms), in whole

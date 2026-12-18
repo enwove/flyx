@@ -10,17 +10,11 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pool_buf.h"
-#include "backends/cuda/runtime/paged/restore_pacing.h"
 
-#include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
-#include <exception>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -152,26 +146,6 @@ struct TailPreloadItem {
   bool is_expert = false;
 };
 
-struct TailCopyJob {
-  int tid = -1;
-  uint8_t* dev_dst = nullptr;
-  const uint8_t* host_src = nullptr;
-  size_t bytes = 0;
-  size_t pool_offset = ObjectRecord::kNoPoolOffset;
-  bool gpu_accessible = false;
-  bool low_zone = false;
-  cudaEvent_t wait_event = nullptr;
-  cudaEvent_t wait_wb_event = nullptr;
-  std::vector<cudaEvent_t> wait_evict_events;
-  TransferTicket ticket;  // the queue's order (push_by_deadline): background, deadline = the step it is ready after
-};
-
-struct TailCompleted {
-  int tid = -1;
-  size_t bytes = 0;
-  size_t pool_offset = ObjectRecord::kNoPoolOffset;
-};
-
 void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
                          HostTransferEngine& xfer, cudaStream_t stream);
 void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
@@ -287,63 +261,29 @@ struct PagedWeightsState {
   size_t tail_headroom_bytes = 0;
   size_t tail_preloaded_bytes = 0;
   std::vector<int> tail_pinned_tids;
-  flyx_bmodel* tail_owner = nullptr;
+  // The engine whose background lane runs this state's restores (PagedRuntime's): ~PagedWeightsState cancels them,
+  // and waits for the copies they issued, before the memory they touch goes.
+  TransferEngine* tail_engine = nullptr;
   flyx_bmodel* owner_model = nullptr;
   HybridPool* workers() const { return owner_model ? owner_model->cpu_workers() : nullptr; }
   // prepare_cpu_cold_experts started the workers before load_plan: the next bind registers the host slabs load_plan
   // left them to read.
   bool hybrid_planes_pending = false;
   PagedProfileRecorder profile;
-  std::mutex tail_mu;
-  std::condition_variable tail_cv;
-  std::condition_variable tail_done_cv;
-  std::deque<TailCopyJob> tail_queue;
-  std::vector<TailCompleted> tail_completed;
-  size_t tail_inflight = 0;
-  bool tail_stop = false;
-  bool tail_running = false;
-  std::atomic<bool> tail_flush{false};
-  std::atomic<bool> tail_cancel{false};
-  std::atomic<bool> tail_stop_low_zone{false};
-  std::vector<cudaEvent_t> tail_step_events;
+  // The steps whose compute (write-backs) a scheduled restore follows: pass_hooks records those marks
+  // (CudaTransferBackend::mark) for the background lane.
   std::vector<uint8_t> tail_step_needs_event;
-  std::vector<cudaEvent_t> tail_wb_events;
   std::vector<uint8_t> tail_wb_needs_event;
-  // The tail worker's two chunks in flight (restore_pacing.h): each one's start and end on copy_stream (timed: the
-  // link rate its chunk sizes follow), the older one's end waited for before a third is issued.
-  cudaEvent_t tail_pace_ev[2] = {};
-  cudaEvent_t tail_pace_start_ev[2] = {};
   uint64_t tail_seq = 0;  // TransferTicket::seq of the jobs queued
-  RestoreTelemetry tail_telemetry;
   cudaStream_t hist_stream = nullptr;
   uint32_t* host_hist_pinned = nullptr;
   size_t host_hist_cap = 0;
   std::vector<size_t> hist_offsets;
   std::vector<uint8_t> hist_valid;
   bool hist_cached_for_gather = false;
-  std::exception_ptr tail_err;
-  std::thread tail_thread;
-
-  void stop_tail_worker() noexcept {
-    if (!tail_running) return;
-    tail_cancel.store(true, std::memory_order_release);
-    tail_flush.store(true, std::memory_order_release);
-    {
-      std::lock_guard<std::mutex> lk(tail_mu);
-      tail_stop = true;
-    }
-    tail_cv.notify_all();
-    if (tail_thread.joinable()) tail_thread.join();
-    tail_running = false;
-    tail_stop = false;
-    tail_queue.clear();
-    tail_completed.clear();
-    tail_inflight = 0;
-    tail_err = nullptr;
-  }
 
   ~PagedWeightsState() {
-    stop_tail_worker();
+    if (tail_engine) tail_engine->background().cancel_and_sync();
     if (auto* pool = workers()) {
       pool->quiesce();
       pool->clear_planes();
@@ -367,16 +307,6 @@ struct PagedWeightsState {
     if (host_hist_pinned) {
       (void)cudaFreeHost(host_hist_pinned);
       host_hist_pinned = nullptr;
-    }
-    for (cudaEvent_t ev : tail_step_events) {
-      if (ev) (void)cudaEventDestroy(ev);
-    }
-    for (cudaEvent_t ev : tail_wb_events) {
-      if (ev) (void)cudaEventDestroy(ev);
-    }
-    for (int i = 0; i < 2; ++i) {
-      if (tail_pace_ev[i]) (void)cudaEventDestroy(tail_pace_ev[i]);
-      if (tail_pace_start_ev[i]) (void)cudaEventDestroy(tail_pace_start_ev[i]);
     }
   }
 };

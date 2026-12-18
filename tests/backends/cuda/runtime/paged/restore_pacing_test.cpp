@@ -7,19 +7,16 @@
 //   - the link rate is measured from the restore's own chunks (a moving average), short copies not counted;
 //   - a critical pull issued while background chunks stream waits for at most the two chunks in flight, about two
 //     budgets, on either link, where one unchunked restore would have held it for the whole restore;
-//   - while a pull is being issued (CriticalTransferGate held) no chunk is issued: the pull reaches the engine first;
 //   - the restore's own jobs leave its queue critical first, then by earliest deadline step, then in arrival order.
-// No GPU.
+// The lane that applies them (TransferEngine's BackgroundLane: chunks, two in flight, no chunk while a critical copy is
+// being issued, drain, cancel, low-zone stop) is tested in fence_program_test.cpp.  No GPU.
 #include "backends/cuda/runtime/paged/restore_pacing.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "tests/common/check.h"
@@ -112,38 +109,6 @@ void critical_pull_waits_two_chunks_at_most() {
   }
 }
 
-void gate_holds_background() {
-  CriticalTransferGate gate;
-  check(!gate.held() && gate.wait_clear() == 0, "gate: clear when no pull is issued");
-  std::vector<std::string> engine;  // what reaches the copy engine, in order
-  std::atomic<bool> holding{false}, release{false};
-  std::thread pull([&] {
-    CriticalTransferGate::Hold hold(&gate);
-    holding.store(true);
-    while (!release.load()) std::this_thread::yield();
-    engine.push_back("pull");  // the pull's copies queued while held
-  });
-  while (!holding.load()) std::this_thread::yield();
-  check(gate.held(), "gate: held while a pull is issued");
-  std::thread background([&] {
-    (void)gate.wait_clear();
-    engine.push_back("chunk");
-  });
-  std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  release.store(true);
-  pull.join();
-  background.join();
-  check(engine == std::vector<std::string>({"pull", "chunk"}), "gate: a chunk issued during a pull follows it");
-  check(!gate.held(), "gate: released with its hold");
-  {
-    CriticalTransferGate::Hold a(&gate), b(&gate);
-    check(gate.held(), "gate: nested holds");
-  }
-  check(!gate.held(), "gate: clear after nested holds");
-  CriticalTransferGate::Hold none(nullptr);  // no executor: nothing held
-  check(!gate.held(), "gate: a null hold holds nothing");
-}
-
 struct Job {
   int id = 0;
   TransferTicket ticket;
@@ -177,10 +142,10 @@ void deadline_first_order() {
 void telemetry_resets() {
   RestoreTelemetry t;
   t.chunks = 3;
-  t.gate_wait_ns = 7;
+  t.critical_wait_ns = 7;
   t.link_bytes_per_ms = 9;
   t.reset();
-  check(t.chunks.load() == 0 && t.gate_wait_ns.load() == 0 && t.link_bytes_per_ms.load() == 0,
+  check(t.chunks.load() == 0 && t.critical_wait_ns.load() == 0 && t.link_bytes_per_ms.load() == 0,
         "telemetry: reset clears every count");
 }
 
@@ -190,7 +155,6 @@ int main() {
   chunk_scales_with_link();
   link_rate_is_measured();
   critical_pull_waits_two_chunks_at_most();
-  gate_holds_background();
   deadline_first_order();
   telemetry_resets();
   return flyx::test::finish("restore_pacing_test");

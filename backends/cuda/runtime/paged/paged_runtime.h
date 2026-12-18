@@ -4,6 +4,7 @@
 #pragma once
 
 #include "backends/cuda/runtime/device_budget.h"
+#include "backends/cuda/runtime/paged/cuda_transfer_backend.h"
 #include "backends/cuda/runtime/paged/evict_schedule.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
@@ -236,6 +237,10 @@ class PagedRuntime {
   const ObjectTable& objects() const { return table_; }
   HostTransferEngine& transfer_engine() { return transfer_engine_; }
   const HostTransferEngine& transfer_engine() const { return transfer_engine_; }
+  // The runtime's one transfer stack (cuda_transfer_backend.h): StepExecutor's critical lane, the phase switch's
+  // online batches (critical and d2h lanes), the tail preload's background lane.
+  TransferLanes& lanes() { return lanes_; }
+  TransferEngine& transfers() { return lanes_.engine; }
   StepExecutor& executor() { return executor_; }
   const StepExecutor& executor() const { return executor_; }
   const StepLists& lists() const { return lists_; }
@@ -276,7 +281,6 @@ class PagedRuntime {
   void arm_async_evictions(std::vector<EvictSegment> segments);
   void probe_vmm_cost();
   void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
-  void ensure_transition_streams();
   void drain_transition_copies() noexcept;
   void release_transition_resources() noexcept;
   size_t active_host_lent_bytes() const noexcept;
@@ -293,6 +297,9 @@ class PagedRuntime {
   ObjectTable table_;
   // Declared before executor_ so ~StepExecutor drains and releases stage/wb buffers before ~HostTransferEngine.
   HostTransferEngine transfer_engine_;
+  // Between transfer_engine_ (the background lane's pageable restores use it) and executor_ (whose copies use its
+  // streams): ~PagedRuntime cancels the background lane first.
+  TransferLanes lanes_;
   struct EvictBridgeImpl final : EvictFenceBridge {
     PagedRuntime* owner = nullptr;
     bool has_pending_eviction_for_object(int object) const noexcept override {
@@ -314,6 +321,7 @@ class PagedRuntime {
   EvictBridgeImpl evict_bridge_;
   StepExecutor executor_;
   StepLists lists_;
+  // lanes_'s kD2H and kH2DCritical streams (evictions; a phase switch's promotions, relocations, restores).
   cudaStream_t d2h_stream_ = nullptr;
   cudaStream_t h2d_stream_ = nullptr;
 

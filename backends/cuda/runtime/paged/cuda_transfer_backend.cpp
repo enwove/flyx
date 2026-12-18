@@ -8,14 +8,22 @@
 
 namespace flyx::cuda::paged {
 
-CudaTransferBackend::CudaTransferBackend(cudaStream_t compute, Hooks hooks)
-    : compute_(compute), hooks_(std::move(hooks)) {
-  if (!hooks_.enqueue_copy || !hooks_.run_host) throw std::invalid_argument("CudaTransferBackend: hooks missing");
+CudaTransferBackend::CudaTransferBackend(cudaStream_t compute, Hooks hooks, BackgroundHooks background)
+    : compute_(compute), hooks_(std::move(hooks)), bg_hooks_(std::move(background)) {
+  if (bool(hooks_.enqueue_copy) != bool(hooks_.run_host))
+    throw std::invalid_argument("CudaTransferBackend: a program's hooks come in pairs");
+  CK(cudaGetDevice(&device_));
   copy_.create();
   tail_.create();
   d2h_.create();
+}
+
+void CudaTransferBackend::ensure_workers() {
+  if (workers_started_) return;
+  if (!hooks_.run_host) throw std::logic_error("CudaTransferBackend: a host op without Hooks::run_host");
   disk_thread_ = std::thread([this] { worker(&disk_jobs_); });
   pool_thread_ = std::thread([this] { worker(&pool_jobs_); });
+  workers_started_ = true;
 }
 
 CudaTransferBackend::~CudaTransferBackend() {
@@ -65,6 +73,7 @@ void CudaTransferBackend::stream_wait(FenceStream waiter, FenceRef token) {
 }
 
 void CudaTransferBackend::enqueue_copy(const FenceOp& op, size_t chunk_lo, size_t chunk_bytes, FenceRef token) {
+  if (!hooks_.enqueue_copy) throw std::logic_error("CudaTransferBackend: a program's copy without Hooks::enqueue_copy");
   const cudaStream_t s = stream(op.stream);
   hooks_.enqueue_copy(op, chunk_lo, chunk_bytes, s);
   record(token, s);
@@ -74,11 +83,12 @@ void CudaTransferBackend::record_compute(FenceRef token) { record(token, compute
 
 void CudaTransferBackend::enqueue_custom(FenceStream s, const CustomCopy& work, FenceRef token) {
   const cudaStream_t st = stream(s);
-  work(static_cast<void*>(st));
+  if (work) work(static_cast<void*>(st));
   record(token, st);
 }
 
 void CudaTransferBackend::start_host(const FenceOp& op, bool host_phase, FenceRef token) {
+  ensure_workers();
   {
     std::lock_guard<std::mutex> lock(mu_);
     (op.stream == FenceStream::kDisk ? disk_jobs_ : pool_jobs_).push_back({token, &op, host_phase});
@@ -154,5 +164,87 @@ void CudaTransferBackend::wait_progress(FenceRef hint) {
   }
   done_cv_.wait_for(lock, std::chrono::microseconds(100));
 }
+
+void CudaTransferBackend::sync_stream(FenceStream s) { CK(cudaStreamSynchronize(stream(s))); }
+
+void CudaTransferBackend::discard(FenceRef token) noexcept {
+  if (host_token(token)) {
+    std::lock_guard<std::mutex> lock(mu_);
+    host_done_.erase(key(token));
+    host_error_ = nullptr;
+    return;
+  }
+  const auto it = live_events_.find(key(token));
+  if (it != live_events_.end()) {
+    // An event of a failed copy may report the error again: a fresh one replaces it in the pool.
+    live_events_.erase(it);
+  }
+  (void)cudaGetLastError();
+}
+
+void CudaTransferBackend::order_after_background(cudaStream_t waiter) {
+  if (!bg_after_) bg_after_.create(cudaEventDisableTiming);
+  CK(cudaEventRecord(bg_after_, tail_));
+  CK(cudaStreamWaitEvent(waiter, bg_after_, 0));
+}
+
+cudaEvent_t CudaTransferBackend::mark(PassMark kind, size_t step, cudaStream_t on) {
+  auto& marks = marks_[size_t(kind)];
+  if (marks.size() <= step) marks.resize(step + 1);
+  if (!marks[step]) marks[step].create(cudaEventDisableTiming);
+  CK(cudaEventRecord(marks[step], on));
+  return marks[step];
+}
+
+cudaEvent_t CudaTransferBackend::mark_event(PassMark kind, size_t step) const {
+  const auto& marks = marks_[size_t(kind)];
+  return step < marks.size() ? cudaEvent_t(marks[step]) : nullptr;
+}
+
+// ---- The background lane's device: the tail stream ----
+
+void CudaTransferBackend::bg_thread_start() { CK(cudaSetDevice(device_)); }
+
+void CudaTransferBackend::bg_wait(const std::vector<void*>& events) {
+  for (void* ev : events)
+    if (ev) CK(cudaStreamWaitEvent(tail_, static_cast<cudaEvent_t>(ev), 0));
+}
+
+void CudaTransferBackend::bg_chunk_start(int slot) {
+  if (!bg_start_[slot]) bg_start_[slot].create(cudaEventDefault);
+  CK(cudaEventRecord(bg_start_[slot], tail_));
+}
+
+void CudaTransferBackend::bg_copy(uint8_t* dst, const uint8_t* src, size_t bytes) {
+  CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, tail_));
+}
+
+void CudaTransferBackend::bg_chunk_end(int slot) {
+  if (!bg_end_[slot]) bg_end_[slot].create(cudaEventBlockingSync);
+  CK(cudaEventRecord(bg_end_[slot], tail_));
+}
+
+double CudaTransferBackend::bg_chunk_finish(int slot, bool timed) {
+  CK(cudaEventSynchronize(bg_end_[slot]));
+  if (!timed || !bg_start_[slot]) return -1.0;
+  float ms = 0;
+  if (cudaEventElapsedTime(&ms, bg_start_[slot], bg_end_[slot]) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return -1.0;
+  }
+  return double(ms);
+}
+
+void CudaTransferBackend::bg_copy_pageable(uint8_t* dst, const uint8_t* src, size_t bytes,
+                                           const std::function<bool()>& before_chunk) {
+  if (!bg_hooks_.copy_pageable) throw std::logic_error("CudaTransferBackend: a pageable restore without copy_pageable");
+  bg_hooks_.copy_pageable(dst, src, bytes, tail_, before_chunk);
+}
+
+size_t CudaTransferBackend::bg_granule() { return bg_hooks_.granule ? bg_hooks_.granule() : 0; }
+
+bool CudaTransferBackend::bg_host_busy() { return bg_hooks_.host_busy && bg_hooks_.host_busy(); }
+
+void CudaTransferBackend::bg_sync() { CK(cudaStreamSynchronize(tail_)); }
 
 }  // namespace flyx::cuda::paged

@@ -7,7 +7,6 @@
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/paged_home.h"
 #include "backends/cuda/runtime/paged/span_overlap.h"
-#include "backends/cuda/runtime/paged/transfer_schedule.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/working_set.h"
 
@@ -31,144 +30,12 @@ bool host_ram_pressure_high(size_t active_pageable_bytes) noexcept {
   return active_pageable_bytes > (size_t(8) << 30);
 }
 
-// Host work an in-place swap batch makes possible once its copies completed (CopyLaneHazards defers it).
+// Host work an in-place swap batch makes possible once its copies completed (TransferEngine::defer runs it).
 struct SwapHostWork {
   enum class Kind : uint8_t { publish_evicted, release_promoted };
   Kind kind = Kind::publish_evicted;
   int tid = -1;
   size_t bytes = 0;
-};
-
-// The in-place swap's two copy lanes (h2d: promotions, relocations, bounces; d2h: evictions): one event per closed
-// batch, a cross-lane event wait only before a batch that conflicts with a pending one, and each batch's host work
-// run once its event completed, instead of draining both streams after every wave.
-class SwapLanes {
- public:
-  using Hazards = CopyLaneHazards<SwapHostWork>;
-
-  SwapLanes(cudaStream_t h2d, cudaStream_t d2h) : streams_{h2d, d2h} {}
-
-  cudaStream_t stream(CopyLane lane) const { return streams_[size_t(lane)]; }
-  int issued(CopyLane lane) const { return hazards_.issued(lane); }
-  int deferred_through(CopyLane lane, int seq) const { return hazards_.deferred_through(lane, seq); }
-
-  // Before queueing copies touching `accesses` on `lane`.
-  void order(CopyLane lane, const std::vector<ArenaAccess>& accesses) {
-    const int seq = hazards_.require(lane, accesses);
-    if (seq > 0) CK(cudaStreamWaitEvent(stream(lane), event_of(other_lane(lane), seq), 0));
-  }
-
-  // After queueing them: the batch's ticket, its event recorded behind them.
-  LaneTicket close(CopyLane lane, const std::vector<ArenaAccess>& accesses) {
-    CudaEvent ev = take_event(lane);
-    CK(cudaEventRecord(ev, stream(lane)));
-    const LaneTicket t = hazards_.close(lane, accesses);
-    events_[size_t(lane)].emplace_back(t.seq, std::move(ev));
-    return t;
-  }
-
-  void defer(LaneTicket t, SwapHostWork work) {
-    if (!hazards_.defer(t, work)) throw std::logic_error("paged PhaseSwitch: swap work deferred to a retired batch");
-  }
-
-  // Retires the batches whose events already completed, without blocking.
-  template <class Run>
-  void poll(Run&& run) {
-    for (const CopyLane lane : {CopyLane::h2d, CopyLane::d2h}) {
-      int last = 0;
-      for (const auto& [seq, ev] : events_[size_t(lane)]) {
-        const cudaError_t q = cudaEventQuery(ev);
-        if (q == cudaErrorNotReady) break;
-        CK(q);
-        last = seq;
-      }
-      retire(lane, last, run);
-    }
-  }
-
-  // Blocks until batch `seq` of `lane` completed (no wait for the lane's later batches), then retires through it.
-  template <class Run>
-  void wait(CopyLane lane, int seq, Run&& run) {
-    if (seq <= hazards_.completed(lane)) return;
-    CK(cudaEventSynchronize(event_of(lane, seq)));
-    retire(lane, seq, run);
-  }
-
-  // Drains `lane`'s stream (a bounce buffer or host staging is reused next) and retires all its batches.
-  template <class Run>
-  void sync(CopyLane lane, Run&& run) {
-    CK(cudaStreamSynchronize(stream(lane)));
-    retire(lane, hazards_.issued(lane), run);
-  }
-
-  template <class Run>
-  void settle(Run&& run) {
-    sync(CopyLane::h2d, run);
-    sync(CopyLane::d2h, run);
-  }
-
-  // After a failure, with both streams drained: runs the work of the batches whose events report success and drops
-  // the rest (a batch whose copies did not verifiably finish publishes nothing).  Never throws.
-  template <class Run>
-  void recover(Run&& run) noexcept {
-    for (const CopyLane lane : {CopyLane::h2d, CopyLane::d2h}) {
-      int last = 0;
-      for (const auto& [seq, ev] : events_[size_t(lane)]) {
-        if (cudaEventQuery(ev) != cudaSuccess) break;
-        last = seq;
-      }
-      try {
-        for (SwapHostWork& w : hazards_.complete(hazards_.ticket(lane, last))) {
-          try {
-            run(w);
-          } catch (...) {
-          }
-        }
-      } catch (...) {
-      }
-    }
-    (void)cudaGetLastError();
-    try {
-      (void)hazards_.reset();
-    } catch (...) {
-    }
-  }
-
- private:
-  CudaEvent take_event(CopyLane lane) {
-    auto& free_events = free_[size_t(lane)];
-    if (!free_events.empty()) {
-      CudaEvent ev(std::move(free_events.back()));
-      free_events.pop_back();
-      return ev;
-    }
-    CudaEvent ev;
-    ev.create();
-    return ev;
-  }
-
-  cudaEvent_t event_of(CopyLane lane, int seq) const {
-    for (const auto& [s, ev] : events_[size_t(lane)]) {
-      if (s == seq) return ev;
-    }
-    throw std::logic_error("paged PhaseSwitch: no event for a pending swap batch");
-  }
-
-  template <class Run>
-  void retire(CopyLane lane, int seq, Run& run) {
-    if (seq <= hazards_.completed(lane)) return;
-    auto& events = events_[size_t(lane)];
-    while (!events.empty() && events.front().first <= seq) {
-      free_[size_t(lane)].push_back(std::move(events.front().second));
-      events.pop_front();
-    }
-    for (SwapHostWork& w : hazards_.complete(hazards_.ticket(lane, seq))) run(w);
-  }
-
-  cudaStream_t streams_[2];
-  Hazards hazards_;
-  std::deque<std::pair<int, CudaEvent>> events_[2];
-  std::vector<CudaEvent> free_[2];
 };
 
 }  // namespace
@@ -1026,7 +893,6 @@ void PhaseSwitch::reserve_and_evict() {
             throw;
           }
         }
-        rt_.ensure_transition_streams();
         const auto& drec = rt_.table_.get(old.object);
         const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr() + clamped_lo, drec.host_tier, dev_src, len,
                                               rt_.d2h_stream_);
@@ -1051,7 +917,6 @@ void PhaseSwitch::reserve_and_evict() {
         if (rec.has_host_backing() && !rec.external_host && rec.host_tier != target_tier)
           target_tier = retier_or_spill(load_spill(), sp.object, target_tier, reclaim);
         target_tier = ensure_backing_or_spill(load_spill(), sp.object, sp.offset, sp.bytes, target_tier, reclaim);
-        rt_.ensure_transition_streams();
         const auto& drec = rt_.table_.get(sp.object);
         const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr() + sp.offset, drec.host_tier,
                                                 rt_.table_.current_device_ptr(sp.object, sp.offset, sp.bytes), sp.bytes,
@@ -1125,7 +990,6 @@ void PhaseSwitch::reserve_and_evict() {
         ensure_backing_or_spill(load_spill(), rp.object, 0, rp.bytes, reloc_tier,
                                 [&] { return reclaim_pinned_in_prefill(rp.bytes, rp.object); });
       }
-      rt_.ensure_transition_streams();
       const auto& rrec = rt_.table_.get(rp.object);
       const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, rrec.host_ptr(), rrec.host_tier, dev_src, rp.bytes,
                                             rt_.d2h_stream_);
@@ -1143,8 +1007,12 @@ void PhaseSwitch::reserve_and_evict() {
   std::vector<PendingShrink> shrunk_before;
   std::vector<StepPiece> rollback_acquired;
   size_t arena_mapped_floor = tp_.prev_arena_mapped;
-  // Lives past the try: a failure publishes only the swap batches whose copies verifiably completed.
-  std::optional<SwapLanes> lanes;
+  // The in-place swap's copies are the runtime's transfer engine's online batches (kH2DCritical: promotions,
+  // relocations, bounces; kD2H: evictions): a cross-lane wait only before a batch that conflicts with a pending one,
+  // each batch's host work run once its copies completed, instead of draining both streams after every wave.  A
+  // failure publishes only the evictions whose copies verifiably completed (TransferEngine::recover).
+  TransferEngine& lanes = rt_.transfers();
+  bool swaps_begun = false;
   auto run_swap_work = [this](const SwapHostWork& w) {
     if (w.kind == SwapHostWork::Kind::publish_evicted) {
       rt_.table_.add_host_valid_range(w.tid, 0, w.bytes);
@@ -1152,6 +1020,11 @@ void PhaseSwitch::reserve_and_evict() {
     } else {
       rt_.table_.release_host_backing(w.tid, &rt_.load_vmm_stats_);
     }
+  };
+  // An eviction's host copy is published even after a failure once its D2H verifiably completed; a promotion keeps
+  // its pinned source then (the pool bindings roll back, so the host copy stays the one to keep).
+  auto defer_swap_work = [&](FenceRef batch, const SwapHostWork& w) {
+    lanes.defer(batch, [run_swap_work, w] { run_swap_work(w); }, w.kind == SwapHostWork::Kind::publish_evicted);
   };
   try {
     for (const auto& old : to_retire) {
@@ -1182,10 +1055,9 @@ void PhaseSwitch::reserve_and_evict() {
 
     if (run_inplace_pool_ops) {
       const auto t_wave0 = vmm::Clock::now();
-      rt_.ensure_transition_streams();
-      lanes.emplace(rt_.h2d_stream_, rt_.d2h_stream_);
-      constexpr CopyLane kH2d = CopyLane::h2d;
-      constexpr CopyLane kD2h = CopyLane::d2h;
+      swaps_begun = true;
+      constexpr FenceStream kH2d = FenceStream::kH2DCritical;
+      constexpr FenceStream kD2h = FenceStream::kD2H;
       uint8_t* const arena_base = rt_.table_.stream_arena_ptr();
       const size_t arena_mapped = rt_.table_.stream_arena_mapped_bytes();
 
@@ -1286,7 +1158,7 @@ void PhaseSwitch::reserve_and_evict() {
       }
 
       while (!d2d_reloc.empty() || !wave_evict.empty() || !wave_promote.empty() || !staged_d2d.empty()) {
-        lanes->poll(run_swap_work);
+        lanes.pump();
         rebuild_active_src();
         bool d2d_progressed = true;
         int scan_dir = 0;
@@ -1333,7 +1205,7 @@ void PhaseSwitch::reserve_and_evict() {
               acc.push_back({d.old_off, d.bytes, false});
               acc.push_back({d.new_off, d.bytes, true});
             }
-            lanes->order(kH2d, acc);
+            lanes.order_batch(kH2d, acc);
             for (const auto& d : ready_d2d) {
               if (!ranges_overlap(d.new_off, d.bytes, d.old_off, d.bytes)) {
                 CK(cudaMemcpyAsync(arena_base + d.new_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
@@ -1355,7 +1227,7 @@ void PhaseSwitch::reserve_and_evict() {
                 }
               }
             }
-            (void)lanes->close(kH2d, acc);
+            (void)lanes.close_batch(kH2d, acc);
             h2d_d2d_pending = true;
             rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
             for (const auto& d : ready_d2d) {
@@ -1370,24 +1242,24 @@ void PhaseSwitch::reserve_and_evict() {
               const auto& d = staged_d2d[i].item;
               const std::vector<ArenaAccess> acc = {{d.new_off, d.bytes, true}};
               if (staged_d2d[i].in_wave_bounce) {
-                lanes->order(kH2d, acc);
+                lanes.order_batch(kH2d, acc);
                 CK(cudaMemcpyAsync(arena_base + d.new_off, wave_bounce, d.bytes, cudaMemcpyHostToDevice,
                                    rt_.h2d_stream_));
-                (void)lanes->close(kH2d, acc);
+                (void)lanes.close_batch(kH2d, acc);
                 h2d_d2d_pending = true;
                 bounce_in_use = false;
               } else {
                 if (h2d_d2d_pending) {
-                  lanes->sync(kH2d, run_swap_work);
+                  lanes.sync(kH2d);
                   h2d_d2d_pending = false;
                 }
                 const size_t b_off = bounce_in_use ? (wave_bounce_cap / 2u) : 0u;
                 const size_t b_cap = wave_bounce_cap - b_off;
-                lanes->order(kH2d, acc);
+                lanes.order_batch(kH2d, acc);
                 host_copy::copy_staged<cudaMemcpyHostToDevice>(
                     arena_base + d.new_off, staged_d2d[i].buf.data(), d.bytes, rt_.h2d_stream_,
                     wave_bounce ? wave_bounce + b_off : nullptr, b_cap, {});
-                (void)lanes->close(kH2d, acc);
+                (void)lanes.close_batch(kH2d, acc);
                 h2d_d2d_pending = false;
               }
               rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
@@ -1471,23 +1343,23 @@ void PhaseSwitch::reserve_and_evict() {
           // pageable half of a D2H.  No wave drains the streams: each batch waits only for the copies it
           // conflicts with, and its host work (a promotion's pinned source freed, an eviction's host copy
           // published) runs once its own event completed.
-          const int h2d_before_wave = lanes->issued(kH2d);
+          const FenceRef h2d_before_wave = lanes.last_batch(kH2d);
           if (!cur_promotes.empty()) {
             std::vector<ArenaAccess> acc;
             acc.reserve(cur_promotes.size());
             for (const auto& pr : cur_promotes) acc.push_back({pr.new_off, pr.bytes, true});
-            lanes->order(kH2d, acc);
+            lanes.order_batch(kH2d, acc);
             for (const auto& pr : cur_promotes) {
               const auto& prec = rt_.table_.get(pr.tid);
               CK(cudaMemcpyAsync(arena_base + pr.new_off, prec.host_ptr(), pr.bytes, cudaMemcpyHostToDevice,
                                  rt_.h2d_stream_));
             }
-            const LaneTicket promoted = lanes->close(kH2d, acc);
+            const FenceRef promoted = lanes.close_batch(kH2d, acc);
             for (const auto& pr : cur_promotes) {
               // The destination is claimed now (build_free_gaps keeps scratch out of it); its pinned source is
               // freed only after the H2D read it.
               inplace_valid_pool_slots_.push_back({pr.tid, pr.new_off, pr.bytes});
-              lanes->defer(promoted, {SwapHostWork::Kind::release_promoted, pr.tid, pr.bytes});
+              defer_swap_work(promoted, {SwapHostWork::Kind::release_promoted, pr.tid, pr.bytes});
               ++rt_.last_load_diag_.stepc_count;
               rt_.last_load_diag_.stepc_bytes += pr.bytes;
             }
@@ -1496,11 +1368,11 @@ void PhaseSwitch::reserve_and_evict() {
             // Earlier waves' promotions free their pinned sources before this wave's evictions are placed, as
             // when every wave drained both streams: the same pinned room decides each eviction's tier.  This
             // wave's own promotions keep running.
-            lanes->wait(kH2d, lanes->deferred_through(kH2d, h2d_before_wave), run_swap_work);
+            lanes.wait(lanes.deferred_through(kH2d, h2d_before_wave));
             std::vector<ArenaAccess> acc;
             acc.reserve(cur_evicts.size());
             for (const auto& ev : cur_evicts) acc.push_back({ev.old_off, ev.bytes, false});
-            lanes->order(kD2h, acc);
+            lanes.order_batch(kD2h, acc);
             for (const auto& ev : cur_evicts) {
               HostTier dst_tier = HostTier::pinned;
               const auto& erec = rt_.table_.get(ev.tid);
@@ -1524,7 +1396,7 @@ void PhaseSwitch::reserve_and_evict() {
                 } else {
                   // Reclaim drains both streams and demotes host-valid pinned weights: publish the earlier
                   // waves' evictions first, as their drained waves had.
-                  lanes->sync(kD2h, run_swap_work);
+                  lanes.sync(kD2h);
                   reclaim_pinned_for_prefill(ev.bytes, /*post_commit=*/false, {ev.tid});
                   try {
                     rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, dst_tier, &rt_.load_vmm_stats_);
@@ -1541,9 +1413,9 @@ void PhaseSwitch::reserve_and_evict() {
               (void)copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr(), drec.host_tier,
                                         arena_base + ev.old_off, ev.bytes, rt_.d2h_stream_);
             }
-            const LaneTicket evicted = lanes->close(kD2h, acc);
+            const FenceRef evicted = lanes.close_batch(kD2h, acc);
             for (const auto& ev : cur_evicts) {
-              lanes->defer(evicted, {SwapHostWork::Kind::publish_evicted, ev.tid, ev.bytes});
+              defer_swap_work(evicted, {SwapHostWork::Kind::publish_evicted, ev.tid, ev.bytes});
             }
           }
           continue;
@@ -1582,7 +1454,7 @@ void PhaseSwitch::reserve_and_evict() {
               // A free gap can be an eviction source whose D2H is still reading.
               scratch_acc.push_back({d.old_off, d.bytes, false});
               scratch_acc.push_back({scratch_off, d.bytes, true});
-              lanes->order(kH2d, std::vector<ArenaAccess>(scratch_acc.end() - 2, scratch_acc.end()));
+              lanes.order_batch(kH2d, std::vector<ArenaAccess>(scratch_acc.end() - 2, scratch_acc.end()));
               CK(cudaMemcpyAsync(arena_base + scratch_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
                                  rt_.h2d_stream_));
               h2d_d2d_pending = true;
@@ -1593,7 +1465,7 @@ void PhaseSwitch::reserve_and_evict() {
             }
           }
           if (batched_vram > 0) {
-            (void)lanes->close(kH2d, scratch_acc);
+            (void)lanes.close_batch(kH2d, scratch_acc);
             rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
             continue;
           }
@@ -1631,10 +1503,10 @@ void PhaseSwitch::reserve_and_evict() {
           }
           if (pick_unblocked && !bounce_in_use && d.bytes <= wave_bounce_cap) {
             const std::vector<ArenaAccess> acc = {{d.old_off, d.bytes, false}, {d.new_off, d.bytes, true}};
-            lanes->order(kH2d, acc);
+            lanes.order_batch(kH2d, acc);
             CK(cudaMemcpyAsync(wave_bounce, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToHost, rt_.h2d_stream_));
             CK(cudaMemcpyAsync(arena_base + d.new_off, wave_bounce, d.bytes, cudaMemcpyHostToDevice, rt_.h2d_stream_));
-            (void)lanes->close(kH2d, acc);
+            (void)lanes.close_batch(kH2d, acc);
             h2d_d2d_pending = true;
             if (d.is_kv) rt_.table_.clear_host_valid(d.tid);
             inplace_valid_pool_slots_.push_back({d.tid, d.new_off, d.bytes});
@@ -1643,9 +1515,9 @@ void PhaseSwitch::reserve_and_evict() {
           }
           if (!bounce_in_use && d.bytes <= (wave_bounce_cap / 2u)) {
             const std::vector<ArenaAccess> acc = {{d.old_off, d.bytes, false}};
-            lanes->order(kH2d, acc);
+            lanes.order_batch(kH2d, acc);
             CK(cudaMemcpyAsync(wave_bounce, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToHost, rt_.h2d_stream_));
-            (void)lanes->close(kH2d, acc);
+            (void)lanes.close_batch(kH2d, acc);
             h2d_d2d_pending = true;
             bounce_in_use = true;
             StagedD2d stg;
@@ -1656,7 +1528,7 @@ void PhaseSwitch::reserve_and_evict() {
             continue;
           }
           if (h2d_d2d_pending) {
-            lanes->sync(kH2d, run_swap_work);
+            lanes.sync(kH2d);
             h2d_d2d_pending = false;
           }
           const size_t b_off = bounce_in_use ? (wave_bounce_cap / 2u) : 0u;
@@ -1665,11 +1537,11 @@ void PhaseSwitch::reserve_and_evict() {
           stg.item = d;
           stg.buf.resize(d.bytes);
           const std::vector<ArenaAccess> acc = {{d.old_off, d.bytes, false}};
-          lanes->order(kD2h, acc);
+          lanes.order_batch(kD2h, acc);
           host_copy::copy_staged<cudaMemcpyDeviceToHost>(
               stg.buf.data(), arena_base + d.old_off, d.bytes, rt_.d2h_stream_,
               wave_bounce ? wave_bounce + b_off : nullptr, b_cap, {});
-          (void)lanes->close(kD2h, acc);
+          (void)lanes.close_batch(kD2h, acc);
           rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
           staged_d2d.push_back(std::move(stg));
           continue;
@@ -1679,8 +1551,7 @@ void PhaseSwitch::reserve_and_evict() {
       {
         // Every copy completes and its host work runs before the bindings change.
         const auto t_d0 = vmm::Clock::now();
-        lanes->settle(run_swap_work);
-        lanes.reset();
+        lanes.settle();
         rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
       }
       rt_.last_load_diag_.retire_d2h_ms += vmm::elapsed_ms(t_wave0);
@@ -1700,7 +1571,6 @@ void PhaseSwitch::reserve_and_evict() {
         const auto& rrec = rt_.table_.get(rp.object);
         if (!rrec.has_host_backing()) continue;
         if (is_weight_object_class(rrec.kind) && rrec.release_host_on_move && !rrec.external_host) continue;
-        rt_.ensure_transition_streams();
         const auto copy = copy_h2d_host_aware(rt_.transfer_engine_, rt_.table_.current_device_ptr(rp.object, 0, rp.bytes),
                                              rrec.host_ptr(), rrec.host_tier, rp.bytes, rt_.h2d_stream_);
         if (!copy.destination_ready) any_restore_h2d = true;
@@ -1715,14 +1585,8 @@ void PhaseSwitch::reserve_and_evict() {
     // Promotions may already be reading pinned sources when a later eviction
     // fails. Retire both queues before undoing any physical binding.
     rt_.drain_transition_copies();
-    if (lanes) {
-      // An eviction whose D2H verifiably completed has its latest copy on the host: publish it.  A promotion keeps
-      // its pinned source: the pool bindings roll back, so the host copy stays the one to keep.
-      lanes->recover([&](const SwapHostWork& w) {
-        if (w.kind == SwapHostWork::Kind::publish_evicted) run_swap_work(w);
-      });
-      lanes.reset();
-    }
+    // An eviction whose D2H verifiably completed has its latest copy on the host: publish it (defer_swap_work).
+    if (swaps_begun) lanes.recover();
     rt_.table_.clear_all_resident_pool_bindings();
     for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
       try {
@@ -1995,7 +1859,6 @@ void PhaseSwitch::issue_post_commit_copies() {
             rec.is_pool_resident() ? rt_.is_pool_contents_valid(tid, len) : rt_.is_runtime_populated(tid, len);
         if (!already_valid) {
           if (!rt_.table_.device_range_resident_or_bound(tid, 0, len)) continue;
-          rt_.ensure_transition_streams();
           uint8_t* dev_dst = rt_.table_.current_device_ptr(tid, 0, len);
           if (rec.host_tier == HostTier::pageable) {
             rt_.transfer_engine_.copy_pageable_h2d(dev_dst, rec.host_ptr(), len, rt_.h2d_stream_, /*parallel=*/true);

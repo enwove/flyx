@@ -44,8 +44,16 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
       pageable_pool_(dev_pool_.granule(), std::numeric_limits<size_t>::max(), std::move(on_pageable_bytes)),
       table_(dev_pool_, host_pool_, register_audit, &pageable_pool_),
       transfer_engine_(std::move(on_host_bytes)),
-      executor_(table_, &transfer_engine_),
+      lanes_(CudaTransferBackend::BackgroundHooks{
+          [this] { return table_.granule(); }, [this] { return executor_.stage_busy(); },
+          [this](uint8_t* dst, const uint8_t* src, size_t bytes, cudaStream_t stream,
+                 const std::function<bool()>& before_chunk) {
+            transfer_engine_.copy_pageable_h2d(dst, src, bytes, stream, /*parallel=*/true, before_chunk);
+          }}),
+      executor_(table_, &transfer_engine_, &lanes_),
       active_classes_mask_(active_classes_mask) {
+  d2h_stream_ = lanes_.backend.stream(FenceStream::kD2H);
+  h2d_stream_ = lanes_.backend.stream(FenceStream::kH2DCritical);
   evict_bridge_.owner = this;
   executor_.set_evict_fence_bridge(&evict_bridge_);
   host_pool_.set_reclaim_callback([this](size_t need_bytes, VmmStats* stats) {
@@ -58,6 +66,9 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
 }
 
 PagedRuntime::~PagedRuntime() {
+  // The background lane's restores read host copies this runtime frees, and its thread asks the executor; what it
+  // issued lands before any VA range is unmapped.
+  lanes_.engine.background().cancel_and_sync();
   host_pool_.set_reclaim_callback({});
   pageable_pool_.set_reclaim_callback({});
   // Drain every stream owned by the executor and any in-flight async evictions BEFORE unmapping any VMM VA ranges.
@@ -72,22 +83,11 @@ PagedRuntime::~PagedRuntime() {
   table_.release_all_device();
 }
 
-void PagedRuntime::ensure_transition_streams() {
-  if (!d2h_stream_) CK(cudaStreamCreateWithFlags(&d2h_stream_, cudaStreamNonBlocking));
-  if (!h2d_stream_) CK(cudaStreamCreateWithFlags(&h2d_stream_, cudaStreamNonBlocking));
-}
-
 void PagedRuntime::release_transition_resources() noexcept {
-  if (d2h_stream_) {
-    (void)cudaStreamSynchronize(d2h_stream_);
-    (void)cudaStreamDestroy(d2h_stream_);
-    d2h_stream_ = nullptr;
-  }
-  if (h2d_stream_) {
-    (void)cudaStreamSynchronize(h2d_stream_);
-    (void)cudaStreamDestroy(h2d_stream_);
-    h2d_stream_ = nullptr;
-  }
+  // The streams are lanes_'s (they live as long as the runtime): only what is queued on them drains here.
+  if (d2h_stream_) (void)cudaStreamSynchronize(d2h_stream_);
+  if (h2d_stream_) (void)cudaStreamSynchronize(h2d_stream_);
+  (void)cudaGetLastError();
   transfer_engine_.release_transient_bounces();
 }
 
@@ -1002,7 +1002,6 @@ void PagedRuntime::wait_segment_d2h_recorded(ActiveEvictSegment* seg) {
 
 void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
   if (segments.empty()) return;
-  ensure_transition_streams();
   uint8_t* const arena_base = table_.stream_arena_ptr();
   if (!arena_base) {
     throw std::logic_error("paged PagedRuntime::arm_async_evictions: null stream_arena_ptr");

@@ -2,8 +2,15 @@
 // TransferEngine's CUDA backend: the critical copy stream (kH2DCritical), the tail stream (kH2DBackground), the d2h
 // stream (kD2H), the caller's compute stream, one event per runtime token (pooled: an event is reused once the engine
 // saw its token complete), and two host workers (the disk lane; the CPU memcpy pool: stages, drains, restore host
-// phases).  What a copy moves is the caller's: Hooks::enqueue_copy enqueues an op's bytes on the stream it is given,
-// Hooks::run_host runs a host op to completion on a worker.
+// phases), started with the first host op.  What a copy moves is the caller's: Hooks::enqueue_copy enqueues an op's
+// bytes on the stream it is given, Hooks::run_host runs a host op to completion on a worker.
+//
+// It is also the background lane's device (BackgroundDevice): restores on the tail stream, timed in two chunk slots,
+// pageable ones through BackgroundHooks::copy_pageable.
+//
+// One per paged runtime (TransferLanes): StepExecutor issues its pulls and write-backs on the critical stream with its
+// own event ring (record_on / wait_on), the phase switch its in-place swaps as online batches on the critical and d2h
+// streams, the tail preload its restores on the background lane.
 #pragma once
 
 #include "backends/cuda/runtime/paged/staging_ring.h"
@@ -24,8 +31,19 @@
 
 namespace flyx::cuda::paged {
 
-class CudaTransferBackend final : public TransferBackend {
+// The compute step and the write-backs a background restore into a released slot follows (phase_copies.cpp).
+enum class PassMark : uint8_t { kCompute = 0, kWriteBack = 1 };
+
+class CudaTransferBackend final : public TransferBackend, public BackgroundDevice {
  public:
+  struct BackgroundHooks {
+    std::function<size_t()> granule;  // the device pool's allocation granule
+    std::function<bool()> host_busy;  // a pass's CPU staging is running
+    // A pageable source through the host's ring on `stream`; `before_chunk` returning false stops it.
+    std::function<void(uint8_t* dst, const uint8_t* src, size_t bytes, cudaStream_t stream,
+                       const std::function<bool()>& before_chunk)>
+        copy_pageable;
+  };
   struct Hooks {
     // Enqueue bytes [lo, lo + bytes) of `op`'s copy (a pull, write-back, eviction or restore chunk) on `stream`.
     std::function<void(const FenceOp& op, size_t lo, size_t bytes, cudaStream_t stream)> enqueue_copy;
@@ -33,13 +51,26 @@ class CudaTransferBackend final : public TransferBackend {
     std::function<void(const FenceOp& op, bool host_phase)> run_host;
   };
 
-  // `compute` is the pass's compute stream (not owned).
-  CudaTransferBackend(cudaStream_t compute, Hooks hooks);
+  // `compute` is the pass's compute stream (not owned; set_compute_stream changes it).  Hooks a caller never uses may
+  // be empty (a program's copies need `hooks`, the background lane `background`).
+  explicit CudaTransferBackend(cudaStream_t compute = nullptr, Hooks hooks = {}, BackgroundHooks background = {});
   ~CudaTransferBackend() override;
   CudaTransferBackend(const CudaTransferBackend&) = delete;
   CudaTransferBackend& operator=(const CudaTransferBackend&) = delete;
 
   cudaStream_t stream(FenceStream s) const;
+  void set_compute_stream(cudaStream_t compute) noexcept { compute_ = compute; }
+
+  // A caller's own fixed events (StepExecutor's ring): recorded on / waited for from a lane by name, no token.
+  void record_on(FenceStream s, cudaEvent_t ev) const { CK(cudaEventRecord(ev, stream(s))); }
+  void wait_on(FenceStream waiter, cudaEvent_t ev) const { CK(cudaStreamWaitEvent(stream(waiter), ev, 0)); }
+  // Later work on `waiter` follows everything the background lane issued so far (no host wait).
+  void order_after_background(cudaStream_t waiter);
+  // Records pass mark (`kind`, `step`) on `on` (its event made once, reused by later passes); the event, for a
+  // background restore to follow.
+  cudaEvent_t mark(PassMark kind, size_t step, cudaStream_t on);
+  // The event of a mark recorded at least once (nullptr: never).
+  cudaEvent_t mark_event(PassMark kind, size_t step) const;
 
   void stream_wait(FenceStream waiter, FenceRef token) override;
   void enqueue_copy(const FenceOp& op, size_t chunk_lo, size_t chunk_bytes, FenceRef token) override;
@@ -48,6 +79,20 @@ class CudaTransferBackend final : public TransferBackend {
   void enqueue_custom(FenceStream stream, const CustomCopy& work, FenceRef token) override;
   bool done(FenceRef token) override;
   void wait_progress(FenceRef hint) override;
+  void sync_stream(FenceStream s) override;
+  void discard(FenceRef token) noexcept override;
+
+  void bg_thread_start() override;
+  void bg_wait(const std::vector<void*>& events) override;
+  void bg_chunk_start(int slot) override;
+  void bg_copy(uint8_t* dst, const uint8_t* src, size_t bytes) override;
+  void bg_chunk_end(int slot) override;
+  double bg_chunk_finish(int slot, bool timed) override;
+  void bg_copy_pageable(uint8_t* dst, const uint8_t* src, size_t bytes,
+                        const std::function<bool()>& before_chunk) override;
+  size_t bg_granule() override;
+  bool bg_host_busy() override;
+  void bg_sync() override;
 
  private:
   struct HostJob {
@@ -58,12 +103,19 @@ class CudaTransferBackend final : public TransferBackend {
   static uint64_t key(FenceRef t) { return uint64_t(t.stream) << 32 | t.seq; }
   static bool host_token(FenceRef t) { return stream_on_host(t.stream); }
   void record(FenceRef token, cudaStream_t on);
+  void ensure_workers();
   void worker(std::deque<HostJob>* jobs);
   void rethrow_host_error();
 
+  int device_ = 0;
   cudaStream_t compute_ = nullptr;
   Hooks hooks_;
+  BackgroundHooks bg_hooks_;
   CudaStream copy_, tail_, d2h_;
+  // The background lane's chunk slots: each one's start (timed) and end (blocking sync), on the tail stream.
+  CudaEvent bg_start_[2], bg_end_[2];
+  CudaEvent bg_after_;
+  std::vector<CudaEvent> marks_[2];
   std::vector<std::unique_ptr<CudaEvent>> free_events_;
   std::unordered_map<uint64_t, std::unique_ptr<CudaEvent>> live_events_;
 
@@ -73,7 +125,17 @@ class CudaTransferBackend final : public TransferBackend {
   std::unordered_set<uint64_t> host_done_;
   std::exception_ptr host_error_;
   bool stop_ = false;
+  bool workers_started_ = false;
   std::thread disk_thread_, pool_thread_;
+};
+
+// One paged runtime's transfer stack: the CUDA backend and the engine driving it (the engine first out: its background
+// lane's thread joins before the streams go).
+struct TransferLanes {
+  explicit TransferLanes(CudaTransferBackend::BackgroundHooks background = {})
+      : backend(nullptr, {}, std::move(background)), engine(backend, {}, &backend) {}
+  CudaTransferBackend backend;
+  TransferEngine engine;
 };
 
 }  // namespace flyx::cuda::paged

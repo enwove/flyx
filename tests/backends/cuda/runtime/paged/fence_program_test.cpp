@@ -19,6 +19,16 @@
 //   - StepExecutor's fences from the program (plan_step_fences) on random step lists, against a byte-level model of
 //     its copy and compute streams: every accepted pass runs in its logical order, every refused one has a conflict
 //     no fences of the executor can order, and a dropped fence is caught;
+//   - online batches (the phase switch's swaps on the kH2DCritical and kD2H streams), on a word-level model of the two
+//     streams with 1x..10x jitter: random restores, evictions, bounced moves and moves staged through the D2H stream
+//     over overlapping ranges, with pump/wait/sync between them, read the values their issue order gives them (0
+//     corrupted words), deferred work runs once each in issue order after its batch, and a failure part-way leaves
+//     recover() running only the on_recover work of batches that completed, with no stale waits afterwards; without
+//     order_batch the hazards show up;
+//   - the background lane (tail restores) on a threaded model of the tail stream: jobs in deadline order, chunks of
+//     what the measured link moves in 2 ms with at most two in flight, no copy started while a critical copy is
+//     issued, a low-zone stop, cancel, a pageable restore yielding to staging, an error reported by drain, a pass
+//     finishing while restores still run;
 //   - the checks are not vacuous: a wait dropped from a valid program is found by the oracle (unless other edges imply
 //     it) and, run on the device model, shows up as stale reads or overwrites.
 // No GPU.  An optional argument scales the number of random passes (default 1).
@@ -27,17 +37,23 @@
 #include "backends/cuda/runtime/paged/transfer_engine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <queue>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -472,6 +488,13 @@ class SimDevice final : public TransferBackend {
     if (events_.empty()) throw std::runtime_error("sim: the engine waits with nothing in flight on the device");
     if (++waits_ > 5'000'000) throw std::runtime_error("sim: too many waits");
     step_event();
+  }
+  void sync_stream(FenceStream stream) override {
+    const Stream& st = streams_[size_t(stream)];
+    while (st.busy || !st.q.empty()) {
+      if (events_.empty()) throw std::runtime_error("sim: a stream synchronized with work that can never run");
+      step_event();
+    }
   }
 
   // The caller's kernels for a step (between wait_critical_for_compute and on_step_end).
@@ -1654,6 +1677,836 @@ void step_fences_timing() {
   check(plan.ok, "the timing pass is accepted");
 }
 
+// ---- Online batches (phase-switch swaps) -------------------------------------------------------------------------
+// The kH2DCritical and kD2H streams of a phase switch at word level: copies the caller enqueues between order_batch
+// and close_batch (what phase_switch.cpp's cudaMemcpyAsync calls do), the engine's waits and records, each copy
+// reading its source when it starts and again when it ends (a write in progress poisons its bytes) against the values
+// the issue order gives it.  A stream can break (a device failure): it starts nothing more.
+
+class BatchSim final : public TransferBackend {
+ public:
+  enum class Space : uint8_t { kDev, kHost };
+  struct Copy {
+    Space src_space, dst_space;
+    size_t src, dst, n;
+    std::vector<int64_t> want;  // the source's values in the issue order
+  };
+  BatchSim(Rng& rng, size_t dev_words, size_t host_words, bool jitter)
+      : dev(dev_words, 0), host(host_words, 0), rng_(rng), jitter_(jitter) {}
+  std::vector<int64_t> dev, host;
+  long corrupted = 0, unrecorded = 0, discarded = 0;
+  std::string first;
+
+  void copy(FenceStream s, Copy c) {
+    copies_.push_back(std::move(c));
+    streams_[idx(s)].q.push_back({Item::kCopy, {}, copies_.size() - 1});
+    advance();
+  }
+  // The host busy elsewhere: the device runs for `dt`.
+  void idle(double dt) {
+    const double until = now_ + dt;
+    while (!events_.empty() && events_.top().t <= until) step_event();
+    now_ = std::max(now_, until);
+  }
+  void break_stream(FenceStream s) { streams_[idx(s)].broken = true; }
+  // After a failure, the streams drained (what runs finishes, the rest never starts).
+  void drain() {
+    while (!events_.empty()) step_event();
+  }
+  // The streams work again, with nothing queued (a new context's streams).
+  void heal() {
+    for (Stream& st : streams_) {
+      st.q.clear();
+      st.broken = false;
+    }
+  }
+  bool idle_now() const {
+    for (const Stream& st : streams_)
+      if (st.busy || !st.q.empty()) return false;
+    return true;
+  }
+  bool completed(FenceRef t) const { return state(t) == 2; }
+
+  // TransferBackend.
+  void stream_wait(FenceStream waiter, FenceRef token) override {
+    const int st = state(token);
+    if (st == 0) {
+      ++unrecorded;
+      note("a wait on a token never recorded");
+      return;
+    }
+    if (st == 2) return;
+    streams_[idx(waiter)].q.push_back({Item::kWait, token, 0});
+    advance();
+  }
+  void enqueue_copy(const FenceOp&, size_t, size_t, FenceRef) override { throw std::logic_error("batch sim: no ops"); }
+  void start_host(const FenceOp&, bool, FenceRef) override { throw std::logic_error("batch sim: no host ops"); }
+  void record_compute(FenceRef) override { throw std::logic_error("batch sim: no compute"); }
+  void enqueue_custom(FenceStream stream, const CustomCopy& work, FenceRef token) override {
+    if (work) throw std::logic_error("batch sim: a batch's record carries no work");
+    streams_[idx(stream)].q.push_back({Item::kRecord, token, 0});
+    tokens_[key(token)] = 1;
+    advance();
+  }
+  bool done(FenceRef token) override { return state(token) == 2; }
+  void wait_progress(FenceRef) override {
+    if (events_.empty()) throw std::runtime_error("batch sim: the engine waits with nothing in flight");
+    step_event();
+  }
+  void sync_stream(FenceStream s) override {
+    const Stream& st = streams_[idx(s)];
+    while ((st.busy || !st.q.empty()) && !st.broken) {
+      if (events_.empty()) throw std::runtime_error("batch sim: a stream synchronized with work that can never run");
+      step_event();
+    }
+  }
+  void discard(FenceRef) noexcept override { ++discarded; }
+
+ private:
+  struct Item {
+    enum Kind : uint8_t { kWait, kCopy, kRecord } kind;
+    FenceRef token;
+    size_t copy;
+  };
+  struct Stream {
+    std::deque<Item> q;
+    bool busy = false;
+    bool broken = false;
+  };
+  struct Event {
+    double t;
+    uint64_t seq;
+    std::function<void()> fn;
+    bool operator<(const Event& o) const { return t != o.t ? t > o.t : seq > o.seq; }
+  };
+  static size_t idx(FenceStream s) {
+    if (s == FenceStream::kH2DCritical) return 0;
+    if (s == FenceStream::kD2H) return 1;
+    throw std::logic_error("batch sim: only the two swap streams");
+  }
+  static uint64_t key(FenceRef t) { return uint64_t(t.stream) << 32 | t.seq; }
+  int state(FenceRef t) const {
+    auto it = tokens_.find(key(t));
+    return it == tokens_.end() ? 0 : it->second;
+  }
+  void note(const std::string& what) {
+    if (first.empty()) first = what;
+  }
+  int64_t& cell(Space sp, size_t u) { return sp == Space::kDev ? dev[u] : host[u]; }
+  double duration() {
+    double d = 1.0;
+    if (jitter_) {
+      d *= 1.0 + double(rng_() % 900) / 100.0;
+      if (chance(rng_, 5)) d *= 10.0;
+    }
+    return d;
+  }
+  void check_source(const Copy& c, const char* when) {
+    for (size_t u = 0; u < c.n; ++u) {
+      if (cell(c.src_space, c.src + u) == c.want[u]) continue;
+      ++corrupted;
+      note(std::string("a copy's source word ") + std::to_string(c.src + u) + " at its " + when + " held " +
+           std::to_string(cell(c.src_space, c.src + u)) + ", the issue order gives " + std::to_string(c.want[u]));
+    }
+  }
+  void step_event() {
+    Event e = events_.top();
+    events_.pop();
+    now_ = std::max(now_, e.t);
+    e.fn();
+    advance();
+  }
+  void advance() {
+    for (bool changed = true; changed;) {
+      changed = false;
+      for (size_t s = 0; s < streams_.size(); ++s) {
+        Stream& st = streams_[s];
+        while (!st.busy && !st.broken && !st.q.empty()) {
+          const Item it = st.q.front();
+          if (it.kind == Item::kWait) {
+            if (state(it.token) != 2) break;
+            st.q.pop_front();
+          } else if (it.kind == Item::kRecord) {
+            tokens_[key(it.token)] = 2;
+            st.q.pop_front();
+          } else {
+            st.busy = true;
+            const Copy& c = copies_[it.copy];
+            check_source(c, "start");
+            for (size_t u = 0; u < c.n; ++u) cell(c.dst_space, c.dst + u) = kPoison;
+            events_.push({now_ + duration(), seq_++, [this, s, it] {
+                            const Copy& c2 = copies_[it.copy];
+                            check_source(c2, "end");
+                            for (size_t u = 0; u < c2.n; ++u) cell(c2.dst_space, c2.dst + u) = c2.want[u];
+                            streams_[s].q.pop_front();
+                            streams_[s].busy = false;
+                          }});
+          }
+          changed = true;
+        }
+      }
+    }
+  }
+
+  Rng& rng_;
+  bool jitter_;
+  double now_ = 0;
+  uint64_t seq_ = 0;
+  std::array<Stream, 2> streams_;
+  std::vector<Copy> copies_;
+  std::unordered_map<uint64_t, int> tokens_;  // 1: enqueued, 2: complete
+  std::priority_queue<Event> events_;
+};
+
+struct SwapRoundStats {
+  long batches = 0, copies = 0, corrupted = 0, unrecorded = 0, order_errors = 0, lost_work = 0, final_bad = 0;
+  long deferred_ran = 0, recovered = 0, waits = 0;
+  std::string first;
+};
+
+// One phase switch's swaps: random restores (host to device), evictions (device to a fresh host copy, published by
+// deferred work that checks the copy), bounced moves on the H2D stream (device to a bounce, bounce to device) and
+// moves staged through the D2H stream (device to a bounce there, then to device on the H2D stream once the host waited
+// for it), over overlapping device ranges, with pump/wait/sync between them; then settle (or, with `fail`, a failure
+// part-way and recover(), then more swaps on the healed streams).  `drop_order`: no order_batch (the mutation).
+void swap_round(Rng& rng, bool jitter, bool fail, bool drop_order, SwapRoundStats& out) {
+  constexpr size_t kDev = 256, kStore = 512, kHost = 1 << 14;
+  BatchSim sim(rng, kDev, kHost, jitter);
+  TransferEngine lanes(sim);
+  const FenceStream kH2d = FenceStream::kH2DCritical, kD2h = FenceStream::kD2H;
+  // Host: [0, kStore) the restores' sources, never written; then the bounces, then the evictions' copies (bump).
+  for (size_t u = 0; u < kStore; ++u) sim.host[u] = 1'000'000 + int64_t(u);
+  for (size_t u = 0; u < kDev; ++u) sim.dev[u] = 2'000'000 + int64_t(u);
+  std::vector<int64_t> ref_dev = sim.dev, ref_host = sim.host;
+  size_t host_top = kStore;
+  auto host_alloc = [&](size_t n) -> size_t {
+    if (host_top + n > kHost) return ~size_t(0);
+    const size_t at = host_top;
+    host_top += n;
+    return at;
+  };
+  auto read_ref = [&](BatchSim::Space sp, size_t at, size_t n) {
+    const auto& m = sp == BatchSim::Space::kDev ? ref_dev : ref_host;
+    return std::vector<int64_t>(m.begin() + std::ptrdiff_t(at), m.begin() + std::ptrdiff_t(at + n));
+  };
+  auto enqueue = [&](FenceStream s, BatchSim::Space ss, size_t src, BatchSim::Space ds, size_t dst, size_t n) {
+    BatchSim::Copy c{ss, ds, src, dst, n, read_ref(ss, src, n)};
+    auto& m = ds == BatchSim::Space::kDev ? ref_dev : ref_host;
+    std::copy(c.want.begin(), c.want.end(), m.begin() + std::ptrdiff_t(dst));
+    sim.copy(s, std::move(c));
+    ++out.copies;
+  };
+  // Deferred work: one record a lane, in the order it ran; each runs once.
+  std::array<std::vector<uint32_t>, 2> ran;
+  std::map<std::pair<int, uint32_t>, int> expected;  // (lane, batch) -> deferred items
+  long ran_count = 0;
+  auto lane_of = [&](FenceStream s) { return s == kH2d ? 0 : 1; };
+  auto defer = [&](FenceRef batch, std::function<void()> check_fn, bool on_recover) {
+    const int l = lane_of(batch.stream);
+    ++expected[{l, batch.seq}];
+    lanes.defer(batch, [&, l, seq = batch.seq, check_fn] {
+      ran[size_t(l)].push_back(seq);
+      ++ran_count;
+      if (check_fn) check_fn();
+    }, on_recover);
+  };
+  auto range = [&](size_t max_n) {
+    const size_t n = size_t(pick(rng, 1, int(max_n)));
+    return std::pair<size_t, size_t>(size_t(pick(rng, 0, int(kDev - n))), n);
+  };
+  auto order = [&](FenceStream s, const std::vector<ArenaAccess>& acc) {
+    if (!drop_order) lanes.order_batch(s, acc);
+  };
+  const size_t bounce = host_alloc(64);
+  const int ops = pick(rng, 4, 40);
+  const int fail_at = fail ? pick(rng, 1, ops) : -1;
+  for (int op = 0; op < ops; ++op) {
+    if (op == fail_at) {
+      // A device failure: one or both streams stop part-way; the caller drains them and recovers.
+      if (chance(rng, 70)) sim.break_stream(kH2d);
+      if (chance(rng, 70)) sim.break_stream(kD2h);
+      sim.idle(double(pick(rng, 0, 20)));
+      sim.drain();
+      const long before = ran_count;
+      lanes.recover();
+      out.recovered += ran_count - before;
+      if (lanes.deferred_count() != 0) {
+        ++out.lost_work;
+        if (out.first.empty()) out.first = "deferred work left after recover";
+      }
+      sim.heal();
+      // After a failure the device's contents are what they are: the model restarts from them.
+      ref_dev = sim.dev;
+      ref_host = sim.host;
+      for (auto& r : ran) r.clear();
+      expected.clear();
+    }
+    const int kind = pick(rng, 0, 99);
+    if (kind < 35) {  // restore: host source -> device, one to three copies a batch
+      std::vector<ArenaAccess> acc;
+      std::vector<std::pair<size_t, size_t>> parts;
+      for (int k = pick(rng, 1, 3); k-- > 0;) {
+        const auto [lo, n] = range(24);
+        acc.push_back({lo, n, true});
+        parts.push_back({lo, n});
+      }
+      order(kH2d, acc);
+      for (const auto& [lo, n] : parts) enqueue(kH2d, BatchSim::Space::kHost, size_t(pick(rng, 0, int(kStore - n))),
+                                                BatchSim::Space::kDev, lo, n);
+      const FenceRef b = lanes.close_batch(kH2d, acc);
+      ++out.batches;
+      if (chance(rng, 40)) defer(b, nullptr, false);
+    } else if (kind < 70) {  // eviction: device -> a fresh host copy, published (checked) once the batch completed
+      const auto [lo, n] = range(24);
+      const size_t at = host_alloc(n);
+      if (at == ~size_t(0)) continue;
+      const std::vector<ArenaAccess> acc = {{lo, n, false}};
+      order(kD2h, acc);
+      const std::vector<int64_t> want = read_ref(BatchSim::Space::kDev, lo, n);
+      enqueue(kD2h, BatchSim::Space::kDev, lo, BatchSim::Space::kHost, at, n);
+      const FenceRef b = lanes.close_batch(kD2h, acc);
+      ++out.batches;
+      defer(b, [&sim, &out, at, want] {
+        for (size_t u = 0; u < want.size(); ++u) {
+          if (sim.host[at + u] == want[u]) continue;
+          ++out.corrupted;
+          if (out.first.empty()) out.first = "an eviction published a host copy its batch had not finished";
+        }
+      }, true);
+    } else if (kind < 85) {  // bounced move on the H2D stream: device -> bounce -> device
+      const auto [src, n] = range(24);
+      const size_t dst = size_t(pick(rng, 0, int(kDev - n)));
+      const std::vector<ArenaAccess> acc = {{src, n, false}, {dst, n, true}};
+      order(kH2d, acc);
+      enqueue(kH2d, BatchSim::Space::kDev, src, BatchSim::Space::kHost, bounce, n);
+      enqueue(kH2d, BatchSim::Space::kHost, bounce, BatchSim::Space::kDev, dst, n);
+      (void)lanes.close_batch(kH2d, acc);
+      ++out.batches;
+    } else {  // a move staged through the D2H stream: the host waits for the staging before the H2D half
+      const auto [src, n] = range(24);
+      const size_t dst = size_t(pick(rng, 0, int(kDev - n)));
+      const size_t at = host_alloc(n);
+      if (at == ~size_t(0)) continue;
+      const std::vector<ArenaAccess> out_acc = {{src, n, false}};
+      order(kD2h, out_acc);
+      enqueue(kD2h, BatchSim::Space::kDev, src, BatchSim::Space::kHost, at, n);
+      const FenceRef staged = lanes.close_batch(kD2h, out_acc);
+      if (chance(rng, 50)) lanes.wait(staged);
+      else lanes.sync(kD2h);
+      ++out.waits;
+      const std::vector<ArenaAccess> in_acc = {{dst, n, true}};
+      order(kH2d, in_acc);
+      enqueue(kH2d, BatchSim::Space::kHost, at, BatchSim::Space::kDev, dst, n);
+      (void)lanes.close_batch(kH2d, in_acc);
+      out.batches += 2;
+    }
+    const int poke = pick(rng, 0, 99);
+    if (poke < 30) {
+      lanes.pump();
+    } else if (poke < 40) {
+      // phase_switch's pattern: the deferred work of the H2D batches so far before the next wave's evictions.
+      lanes.wait(lanes.deferred_through(kH2d, lanes.last_batch(kH2d)));
+      ++out.waits;
+    } else if (poke < 45) {
+      lanes.sync(chance(rng, 50) ? kH2d : kD2h);
+      ++out.waits;
+    }
+    if (chance(rng, 30)) sim.idle(double(pick(rng, 0, 8)));
+  }
+  lanes.settle();
+  if (!sim.idle_now()) {
+    ++out.final_bad;
+    if (out.first.empty()) out.first = "settle returned with copies still queued";
+  }
+  if (lanes.deferred_count() != 0) {
+    ++out.lost_work;
+    if (out.first.empty()) out.first = "deferred work left after settle";
+  }
+  // Every deferred item after the failure (if any) ran once, each lane's in issue order.
+  for (int l = 0; l < 2; ++l) {
+    if (!std::is_sorted(ran[size_t(l)].begin(), ran[size_t(l)].end())) {
+      ++out.order_errors;
+      if (out.first.empty()) out.first = "deferred work ran out of issue order";
+    }
+    std::map<uint32_t, int> seen;
+    for (uint32_t seq : ran[size_t(l)]) ++seen[seq];
+    for (const auto& [k, v] : expected) {
+      if (k.first != l) continue;
+      if (seen[k.second] != v) {
+        ++out.lost_work;
+        if (out.first.empty()) out.first = "deferred work lost or run twice";
+      }
+    }
+  }
+  for (size_t u = 0; u < kDev; ++u)
+    if (sim.dev[u] != ref_dev[u]) {
+      ++out.final_bad;
+      if (out.first.empty()) out.first = "final device word " + std::to_string(u) + " not the issue order's";
+    }
+  for (size_t u = 0; u < kHost; ++u)
+    if (sim.host[u] != ref_host[u] && u >= bounce + 64) {
+      ++out.final_bad;
+      if (out.first.empty()) out.first = "final host word " + std::to_string(u) + " not the issue order's";
+    }
+  out.corrupted += sim.corrupted;
+  out.unrecorded += sim.unrecorded;
+  out.deferred_ran += ran_count;
+  if (out.first.empty() && !sim.first.empty()) out.first = sim.first;
+}
+
+void online_batches(int scale) {
+  Rng rng(0x5A9B47u);
+  // Random switches, with and without jitter: 0 corrupted words, waits only on recorded tokens, deferred work in issue
+  // order, each once, after its batch.
+  for (bool jitter : {false, true}) {
+    SwapRoundStats st;
+    for (int r = 0; r < 600 * scale; ++r) swap_round(rng, jitter, false, false, st);
+    std::printf("online batches%s: %ld rounds' %ld batches, %ld copies, %ld host waits, %ld deferred items: %ld "
+                "corrupted words, %ld unrecorded waits, %ld order errors, %ld lost, %ld final mismatches%s%s\n",
+                jitter ? " (1x..10x jitter, stalls)" : "", long(600 * scale), st.batches, st.copies, st.waits,
+                st.deferred_ran, st.corrupted, st.unrecorded, st.order_errors, st.lost_work, st.final_bad,
+                st.first.empty() ? "" : ": ", st.first.c_str());
+    check(st.corrupted == 0 && st.unrecorded == 0 && st.order_errors == 0 && st.lost_work == 0 && st.final_bad == 0,
+          "online batches: every copy sees the issue order's values, deferred work runs once in order");
+  }
+  // A failure part-way: recover() runs the on_recover work of the batches that verifiably completed and drops the
+  // rest; later batches on the healed streams wait for nothing recover forgot.
+  {
+    SwapRoundStats st;
+    for (int r = 0; r < 600 * scale; ++r) swap_round(rng, true, true, false, st);
+    std::printf("online batches with a failure: %ld batches, %ld recovered items: %ld corrupted words, %ld unrecorded "
+                "waits, %ld order errors, %ld lost, %ld final mismatches%s%s\n",
+                st.batches, st.recovered, st.corrupted, st.unrecorded, st.order_errors, st.lost_work, st.final_bad,
+                st.first.empty() ? "" : ": ", st.first.c_str());
+    check(st.corrupted == 0 && st.unrecorded == 0 && st.order_errors == 0 && st.lost_work == 0 && st.final_bad == 0,
+          "online batches: recover leaves no deferred work and no stale waits");
+    check(st.recovered > 0, "online batches: recover published evictions that completed");
+  }
+  // The mutation: without order_batch, the cross-lane hazards show up as corrupted words.
+  {
+    SwapRoundStats st;
+    for (int r = 0; r < 300; ++r) swap_round(rng, true, false, true, st);
+    std::printf("online batches without order_batch: %ld corrupted words, %ld final mismatches (must be caught)\n",
+                st.corrupted, st.final_bad);
+    check(st.corrupted + st.final_bad > 0, "online batches: dropped cross-lane waits are caught");
+  }
+  // Edges: a defer to a completed or unissued batch, and a batch on another lane, are refused.
+  {
+    BatchSim sim(rng, 16, 16, false);
+    TransferEngine lanes(sim);
+    bool threw = false;
+    try {
+      lanes.order_batch(FenceStream::kH2DBackground, {});
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    check(threw, "online batches: only the H2D and D2H lanes take batches");
+    const FenceRef b = lanes.close_batch(FenceStream::kD2H, {{0, 4, false}});
+    lanes.settle();
+    threw = false;
+    try {
+      lanes.defer(b, [] {});
+    } catch (const std::logic_error&) {
+      threw = true;
+    }
+    check(threw, "online batches: work deferred to a completed batch is refused");
+    threw = false;
+    try {
+      lanes.defer({FenceStream::kD2H, b.seq + 5}, [] {});
+    } catch (const std::logic_error&) {
+      threw = true;
+    }
+    check(threw, "online batches: work deferred to an unissued batch is refused");
+    check(lanes.stats().batches == 1, "online batches: counted");
+  }
+}
+
+// ---- The background lane ----------------------------------------------------------------------------------------
+// A model of the tail stream for BackgroundLane: copies land at once (memcpy), a chunk's time is its bytes over a
+// fixed link rate, and the model records what the lane did, from the lane's thread (atomics; the checks run on the
+// test's thread once the lane is idle).
+
+class SimBackground final : public BackgroundDevice {
+ public:
+  SimBackground(size_t granule, double bytes_per_ms) : granule_(granule), rate_(bytes_per_ms) {}
+  std::function<void(size_t)> on_copy;  // before each copy, with its bytes (on the lane's thread)
+  const BackgroundLane* lane = nullptr;
+  std::atomic<long> copies{0}, copies_while_held{0}, third_in_flight{0}, waits{0}, threads{0};
+  std::atomic<size_t> bytes{0}, max_chunk{0};
+  std::atomic<bool> fail_next{false}, host_busy{false};
+  // Each job's first copy, in order (the jobs named by their destination).
+  std::vector<int> started;
+  std::vector<void*> waited;
+
+  void name_job(const uint8_t* dst, int tid) {
+    std::lock_guard<std::mutex> lock(mu_);
+    names_[dst] = tid;
+  }
+  std::vector<int> started_jobs() {
+    std::lock_guard<std::mutex> lock(mu_);
+    return started;
+  }
+  // The lane forgets its two slots when it goes idle (their copies are on the stream): so does the model.
+  void lane_idle() {
+    std::lock_guard<std::mutex> lock(mu_);
+    armed_[0] = armed_[1] = false;
+  }
+
+  void bg_thread_start() override { threads.fetch_add(1); }
+  void bg_wait(const std::vector<void*>& events) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    waited.insert(waited.end(), events.begin(), events.end());
+    waits.fetch_add(1);
+  }
+  void bg_chunk_start(int slot) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    slot_ = size_t(slot);
+    open_[slot_] = 0;
+  }
+  void bg_copy(uint8_t* dst, const uint8_t* src, size_t n) override { do_copy(dst, src, n, true); }
+  void bg_chunk_end(int slot) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    const size_t s = size_t(slot);
+    if (armed_[s]) third_in_flight.fetch_add(1);  // its previous chunk was never waited for
+    armed_[s] = true;
+    closed_[s] = open_[s];
+    if (closed_[s] > max_chunk.load()) max_chunk.store(closed_[s]);
+  }
+  double bg_chunk_finish(int slot, bool timed) override {
+    std::lock_guard<std::mutex> lock(mu_);
+    armed_[size_t(slot)] = false;
+    return timed ? double(closed_[size_t(slot)]) / rate_ : -1.0;
+  }
+  void bg_copy_pageable(uint8_t* dst, const uint8_t* src, size_t n,
+                        const std::function<bool()>& before_chunk) override {
+    for (size_t off = 0; off < n;) {
+      if (!before_chunk()) return;
+      const size_t k = std::min(granule_, n - off);
+      do_copy(dst + off, src + off, k, false);
+      off += k;
+    }
+  }
+  size_t bg_granule() override { return granule_; }
+  bool bg_host_busy() override { return host_busy.load(); }
+  void bg_sync() override {}
+
+ private:
+  void do_copy(uint8_t* dst, const uint8_t* src, size_t n, bool chunked) {
+    if (fail_next.exchange(false)) throw std::runtime_error("sim background: a copy failed");
+    if (on_copy) on_copy(n);
+    if (lane && lane->critical_held()) copies_while_held.fetch_add(1);
+    std::memcpy(dst, src, n);
+    copies.fetch_add(1);
+    bytes.fetch_add(n);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (chunked) open_[slot_] += n;
+    auto it = names_.find(dst);
+    if (it != names_.end()) started.push_back(it->second);
+  }
+  size_t granule_;
+  double rate_;
+  std::mutex mu_;
+  size_t slot_ = 0;
+  bool armed_[2] = {false, false};
+  size_t open_[2] = {0, 0}, closed_[2] = {0, 0};
+  std::map<const uint8_t*, int> names_;
+};
+
+struct BgJobs {
+  std::vector<std::vector<uint8_t>> src, dst;
+  std::vector<RestoreJob> jobs;
+  // `n` jobs of 1..max_granules granules (plus a ragged tail), deadlines a random permutation.
+  BgJobs(Rng& rng, SimBackground& sim, int n, size_t granule, int max_granules, int first_tid = 0) {
+    std::vector<int> deadlines(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) deadlines[size_t(i)] = i;
+    std::shuffle(deadlines.begin(), deadlines.end(), rng);
+    for (int i = 0; i < n; ++i) {
+      const size_t bytes = size_t(pick(rng, 1, max_granules)) * granule + size_t(pick(rng, 0, 3)) * 97;
+      src.emplace_back(bytes);
+      dst.emplace_back(bytes, 0);
+      for (size_t u = 0; u < bytes; ++u) src.back()[u] = uint8_t(rng());
+    }
+    for (int i = 0; i < n; ++i) {
+      RestoreJob j;
+      j.tid = first_tid + i;
+      j.dst = dst[size_t(i)].data();
+      j.src = src[size_t(i)].data();
+      j.bytes = src[size_t(i)].size();
+      j.pool_offset = size_t(i) * 4096;
+      j.ticket.deadline_step = deadlines[size_t(i)];
+      j.ticket.seq = uint64_t(i);
+      sim.name_job(j.dst, j.tid);
+      jobs.push_back(std::move(j));
+    }
+  }
+  bool landed(size_t i) const { return dst[i] == src[i]; }
+  bool untouched(size_t i) const {
+    for (uint8_t b : dst[i])
+      if (b) return false;
+    return true;
+  }
+};
+
+void background_lane() {
+  Rng rng(0xBAC4u);
+  constexpr size_t kGranule = 4096;
+  // The link moves a little over 5 granules a millisecond: 10 granules a 2 ms chunk (clear of rounding down).
+  const double rate = double(kGranule) * 5.0 + 100.0;
+  // Drain: every job lands, in deadline order, in chunks of what the link moves in the budget, two in flight.
+  {
+    SimBackground sim(kGranule, rate);
+    BackgroundLane lane(&sim);
+    sim.lane = &lane;
+    lane.arm();
+    BgJobs jobs(rng, sim, 40, kGranule, 30);
+    std::vector<int> deadline_order(jobs.jobs.size());
+    for (size_t i = 0; i < jobs.jobs.size(); ++i) deadline_order[size_t(jobs.jobs[i].ticket.deadline_step)] = int(i);
+    void* const ev = reinterpret_cast<void*>(uintptr_t(0x1234));
+    jobs.jobs[3].after = {ev};
+    jobs.jobs[7].pinned = false;  // a pageable source: through the host
+    lane.submit(jobs.jobs);
+    std::vector<RestoreDone> done;
+    const std::exception_ptr err = lane.drain(false, &done);
+    check(!err, "background lane: drained without an error");
+    std::vector<int> tids;
+    for (const RestoreDone& d : done) tids.push_back(d.tid);
+    std::sort(tids.begin(), tids.end());
+    bool all = tids.size() == jobs.jobs.size();
+    for (size_t i = 0; all && i < tids.size(); ++i) all = tids[i] == int(i);
+    check(all, "background lane: drain returns every job once");
+    bool landed = true;
+    for (size_t i = 0; i < jobs.jobs.size(); ++i) landed = landed && jobs.landed(i);
+    check(landed, "background lane: every job's bytes landed");
+    check(sim.started_jobs() == deadline_order, "background lane: jobs start in deadline order");
+    check(sim.waits.load() == 1 && sim.waited.size() == 1 && sim.waited[0] == ev,
+          "background lane: a job's events are waited for before its copies");
+    check(sim.third_in_flight.load() == 0, "background lane: at most two chunks in flight");
+    const RestoreChunking chunking = restore_chunking(kGranule);
+    const size_t want_chunk = restore_chunk_bytes(rate, kRestoreLatencyBudgetMs, chunking);
+    check(want_chunk == 10 * kGranule, "background lane: a 2 ms chunk is 10 granules at this link");
+    const double measured = double(lane.telemetry().link_bytes_per_ms.load());
+    check(lane.telemetry().chunk_bytes.load() == want_chunk && measured > rate - 2 && measured < rate + 2,
+          "background lane: chunks sized from the measured link");
+    check(sim.max_chunk.load() <= chunking.max_chunk && sim.max_chunk.load() >= want_chunk,
+          "background lane: no chunk past the fallback or the cap");
+    check(sim.copies_while_held.load() == 0 && sim.threads.load() == 1, "background lane: one thread");
+    std::printf("background lane: %zu jobs, %ld copies in %llu chunks (%zu bytes each at %.0f bytes/ms), %llu pacing "
+                "waits\n",
+                jobs.jobs.size(), sim.copies.load(), (unsigned long long)lane.telemetry().chunks.load(), want_chunk,
+                rate, (unsigned long long)lane.telemetry().pace_waits.load());
+    sim.lane_idle();
+    // A second schedule on the same thread (the next pass's restores): cross-pass state survives drain.
+    lane.arm();
+    BgJobs more(rng, sim, 8, kGranule, 12, 100);
+    lane.submit(more.jobs);
+    done.clear();
+    check(!lane.drain(false, &done) && done.size() == 8 && sim.threads.load() == 1,
+          "background lane: a later schedule runs on the same thread");
+  }
+  // Critical first: no background copy starts while a critical copy is being issued; the hold is waited out.
+  {
+    SimBackground sim(kGranule, rate);
+    BackgroundLane lane(&sim);
+    sim.lane = &lane;
+    lane.arm();
+    std::unique_ptr<BackgroundLane::CriticalHold> hold;
+    std::thread releaser;
+    std::atomic<bool> taken{false};
+    sim.on_copy = [&](size_t) {
+      if (taken.exchange(true)) return;
+      // A critical pull being issued from now on (taken on the lane's thread itself: no race with the check).
+      hold = std::make_unique<BackgroundLane::CriticalHold>(&lane);
+      releaser = std::thread([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        hold.reset();
+      });
+    };
+    BgJobs jobs(rng, sim, 6, kGranule, 30);
+    lane.submit(jobs.jobs);
+    std::vector<RestoreDone> done;
+    const std::exception_ptr err = lane.drain(false, &done);
+    if (releaser.joinable()) releaser.join();
+    check(!err && done.size() == jobs.jobs.size(), "background lane: held back, then done");
+    // The copy that took the hold ran (it had passed its check); every later one waited for the release.
+    check(sim.copies_while_held.load() == 1, "background lane: no copy starts while a critical copy is issued");
+    check(lane.telemetry().critical_waits.load() >= 1 && lane.telemetry().critical_wait_ns.load() >= 5'000'000,
+          "background lane: the wait behind the critical copy is counted");
+  }
+  // A hold taken before the jobs arrive: nothing moves until it is released.
+  {
+    SimBackground sim(kGranule, rate);
+    BackgroundLane lane(&sim);
+    lane.arm();
+    BgJobs jobs(rng, sim, 4, kGranule, 8);
+    {
+      const auto hold = lane.hold_critical();
+      lane.submit(jobs.jobs);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      check(sim.copies.load() == 0 && !lane.idle(), "background lane: nothing copied under a critical hold");
+    }
+    std::vector<RestoreDone> done;
+    check(!lane.drain(false, &done) && done.size() == 4, "background lane: released, the jobs complete");
+  }
+  // Low-zone stop: queued low-zone jobs are taken back, high-zone ones and the job in progress complete.
+  {
+    SimBackground sim(kGranule, rate);
+    BackgroundLane lane(&sim);
+    lane.arm();
+    BgJobs jobs(rng, sim, 6, kGranule, 8);
+    for (size_t i = 0; i < jobs.jobs.size(); ++i) {
+      jobs.jobs[i].ticket.deadline_step = int(i);
+      jobs.jobs[i].low_zone = i == 1 || i == 2 || i == 4;
+    }
+    std::vector<RestoreDone> done;
+    std::exception_ptr err;
+    {
+      auto hold = std::make_unique<BackgroundLane::CriticalHold>(&lane);
+      lane.submit(jobs.jobs);
+      // Job 0 (high zone) waits behind the hold; the stop arrives meanwhile.
+      std::thread drainer([&] { err = lane.drain(true, &done); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      hold.reset();
+      drainer.join();
+    }
+    std::vector<int> tids;
+    for (const RestoreDone& d : done) tids.push_back(d.tid);
+    std::sort(tids.begin(), tids.end());
+    check(!err && tids == std::vector<int>({0, 3, 5}), "background lane: a low-zone stop keeps the high-zone jobs");
+    check(jobs.untouched(1) && jobs.untouched(2) && jobs.untouched(4) && jobs.landed(0) && jobs.landed(3) &&
+              jobs.landed(5),
+          "background lane: the low-zone jobs taken back copied nothing");
+    // The next schedule (arm) runs low-zone jobs again.
+    lane.arm();
+    BgJobs more(rng, sim, 3, kGranule, 4, 50);
+    for (RestoreJob& j : more.jobs) j.low_zone = true;
+    lane.submit(more.jobs);
+    done.clear();
+    check(!lane.drain(false, &done) && done.size() == 3, "background lane: arm clears the low-zone stop");
+  }
+  // Cancel: the queue dropped, what runs stops between chunks, nothing reported; a pageable job waits for staging.
+  {
+    SimBackground sim(kGranule, rate);
+    BackgroundLane lane(&sim);
+    lane.arm();
+    std::atomic<int> copies{0};
+    sim.on_copy = [&](size_t) {
+      ++copies;
+      std::this_thread::sleep_for(std::chrono::microseconds(300));
+    };
+    BgJobs jobs(rng, sim, 20, kGranule, 30);
+    lane.submit(jobs.jobs);
+    while (copies.load() < 3) std::this_thread::yield();
+    lane.cancel();
+    check(lane.idle(), "background lane: cancel waits until the lane is idle");
+    const size_t moved = sim.bytes.load();
+    size_t total = 0;
+    for (const RestoreJob& j : jobs.jobs) total += j.bytes;
+    check(moved < total, "background lane: cancel stops the copies part-way");
+    std::vector<RestoreDone> done;
+    check(!lane.drain(false, &done) && done.empty(), "background lane: a cancelled schedule reports nothing");
+    sim.on_copy = nullptr;
+    sim.lane_idle();
+    // A pageable job yields to staging (bg_host_busy) until the lane is flushed.
+    lane.arm();
+    BgJobs pageable(rng, sim, 1, kGranule, 4, 70);
+    pageable.jobs[0].pinned = false;
+    sim.host_busy = true;
+    const size_t before = sim.bytes.load();
+    lane.submit(pageable.jobs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(sim.bytes.load() == before, "background lane: a pageable restore waits while staging is busy");
+    done.clear();
+    check(!lane.drain(false, &done) && done.size() == 1 && pageable.landed(0),
+          "background lane: a flush lets the pageable restore go");
+    sim.host_busy = false;
+  }
+  // An error on the lane's thread reaches drain; the lane keeps working after it.
+  {
+    SimBackground sim(kGranule, rate);
+    BackgroundLane lane(&sim);
+    lane.arm();
+    BgJobs jobs(rng, sim, 3, kGranule, 4);
+    for (size_t i = 0; i < jobs.jobs.size(); ++i) jobs.jobs[i].ticket.deadline_step = int(i);
+    sim.fail_next = true;
+    lane.submit(jobs.jobs);
+    std::vector<RestoreDone> done;
+    const std::exception_ptr err = lane.drain(false, &done);
+    check(err != nullptr && done.size() == 2, "background lane: a failed job is reported as the error, not done");
+    sim.lane_idle();
+    lane.arm();
+    BgJobs more(rng, sim, 2, kGranule, 4, 10);
+    lane.submit(more.jobs);
+    done.clear();
+    check(!lane.drain(false, &done) && done.size() == 2, "background lane: works after an error");
+  }
+  // No device: the lane is unavailable and refuses jobs.
+  {
+    BackgroundLane lane(nullptr);
+    check(!lane.available(), "background lane: unavailable without a device");
+    std::vector<RestoreDone> done;
+    check(!lane.drain(true, &done) && done.empty(), "background lane: draining an unused lane is a no-op");
+    bool threw = false;
+    try {
+      lane.submit({RestoreJob{}});
+    } catch (const std::logic_error&) {
+      threw = true;
+    }
+    check(threw, "background lane: a job without a device is refused");
+  }
+}
+
+// Restores across passes: the engine's pass finishes (finish_pass) while the lane still copies; the next phase drains
+// it.  And the engine's critical copies (run_now) hold the lane back while they are issued.
+void background_across_passes() {
+  Rng rng(0xC0FFu);
+  constexpr size_t kGranule = 4096;
+  PassDescription d;
+  d.num_steps = 3;
+  d.pieces.push_back({1, 0, 4, PassPieceKind::kPull});
+  d.pieces.push_back({2, 8, 4, PassPieceKind::kPull});
+  const FenceProgram p = compile_or_die(d);
+  SimDevice dev(p, rng, 1, 1);
+  SimBackground bg(kGranule, double(kGranule) * 5.0 + 100.0);
+  TransferEngine engine(dev, ArbiterConfig{}, &bg);
+  dev.attach(&engine);
+  BackgroundLane& lane = engine.background();
+  bg.lane = &lane;
+  check(lane.available(), "engine: the background lane has its device");
+  lane.arm();
+  std::atomic<bool> release{false};
+  std::atomic<int> copies{0};
+  bg.on_copy = [&](size_t) {
+    if (++copies == 2)
+      while (!release.load()) std::this_thread::yield();  // a slow restore: still copying when the pass ends
+  };
+  BgJobs jobs(rng, bg, 5, kGranule, 30);
+  lane.submit(jobs.jobs);
+  while (copies.load() < 2) std::this_thread::yield();
+  check(engine.load_program(p), "engine: the pass loads beside the background lane");
+  for (int s = 0; s < d.num_steps; ++s) {
+    engine.on_step_begin(s);
+    engine.wait_critical_for_compute(s);
+    dev.launch_compute(s);
+    engine.on_step_end(s);
+  }
+  engine.finish_pass();
+  check(!lane.idle(), "engine: finish_pass does not wait for the background lane");
+  dev.check_final();
+  check(dev.stats.stale_reads == 0 && dev.stats.final_mismatch == 0, "engine: the pass ran beside the lane intact");
+  int ran = 0;
+  (void)engine.run_now({}, [&](void*) {
+    ++ran;
+    if (!lane.critical_held()) ++ran;  // run_now issues under a critical hold
+  });
+  check(ran == 1, "engine: run_now issues its copy under a critical hold");
+  release = true;
+  std::vector<RestoreDone> done;
+  check(!lane.drain(true, &done) && done.size() == jobs.jobs.size(), "engine: the next phase drains the restores");
+  bool landed = true;
+  for (size_t i = 0; i < jobs.jobs.size(); ++i) landed = landed && jobs.landed(i);
+  check(landed, "engine: the restores landed");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1666,6 +2519,9 @@ int main(int argc, char** argv) {
     step_fences_timing();
     random_passes(scale);
     mutations();
+    online_batches(scale);
+    background_lane();
+    background_across_passes();
   } catch (const std::exception& e) {
     std::printf("exception: %s\n", e.what());
     ++flyx::test::failures;

@@ -64,16 +64,11 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   // Finish any in-flight tail-of-pass decode preload jobs and commit their populated tids before checking
   // resident_populated / copying any remaining non-overlapped decode-resident weights.
   {
-    std::vector<TailCompleted> completed;
-    std::exception_ptr err;
-    if (st.tail_running) {
-      st.tail_flush.store(true, std::memory_order_release);
-      std::unique_lock<std::mutex> lk(st.tail_mu);
-      st.tail_done_cv.wait(lk, [&] { return st.tail_queue.empty() && st.tail_inflight == 0; });
-      completed.swap(st.tail_completed);
-      err = st.tail_err;
-      st.tail_err = nullptr;
-    }
+    std::vector<RestoreDone> completed;
+    std::exception_ptr err = rt.transfers().background().drain(/*stop_low_zone=*/false, &completed);
+    // The copies below (st.copy_stream) and the decode work after them follow every copy the lane issued: the
+    // restores drain returned and any it stopped part-way (their slots may be reused).
+    if (st.copy_stream) rt.lanes().backend.order_after_background(st.copy_stream);
     st.tail_schedule.clear();
     st.tail_cursor = 0;
     st.tail_pinned_tids.clear();
@@ -809,13 +804,13 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
                    double(st.tail_preloaded_bytes) / double(1 << 20),
                    double(st.tail_total_decode_only_bytes) / double(1 << 20),
                    double(st.tail_headroom_bytes) / double(1 << 20));
-      const RestoreTelemetry& tel = st.tail_telemetry;
+      const RestoreTelemetry& tel = rt.transfers().background().telemetry();
       std::fprintf(stderr,
                    "flyx-cuda: tail preload chunks %llu (%.1f MiB, last %.1f MiB at %.2f GB/s measured), waits: %llu "
                    "behind critical pulls %.2f ms, %llu pacing %.2f ms\n",
                    (unsigned long long)tel.chunks.load(), double(tel.bytes.load()) / double(1 << 20),
                    double(tel.chunk_bytes.load()) / double(1 << 20), double(tel.link_bytes_per_ms.load()) / 1e6,
-                   (unsigned long long)tel.gate_waits.load(), double(tel.gate_wait_ns.load()) / 1e6,
+                   (unsigned long long)tel.critical_waits.load(), double(tel.critical_wait_ns.load()) / 1e6,
                    (unsigned long long)tel.pace_waits.load(), double(tel.pace_wait_ns.load()) / 1e6);
       st.tail_preloaded_bytes = 0;
       st.tail_total_decode_only_bytes = 0;

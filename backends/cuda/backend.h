@@ -975,7 +975,8 @@ struct flyx_bmodel : ModelAllocations {
     return cpu_execution ? cpu_execution->workers() : nullptr;
   }
   bool hybrid_down() const { return cpu_execution && cpu_execution->has_down(); }
-  // Declared before paged_weights so ~PagedWeightsState joins tail_thread before ~PagedRuntime destroys transfer_engine_.
+  // Declared before paged_weights so ~PagedWeightsState cancels its restores on the runtime's background lane before
+  // ~PagedRuntime goes.
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
   std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;
   flyx::cuda::SlabSink* slab_sink = nullptr;

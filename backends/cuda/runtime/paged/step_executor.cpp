@@ -18,7 +18,12 @@
 
 namespace flyx::cuda::paged {
 
-StepExecutor::StepExecutor(ObjectTable& table, HostTransferEngine* transfer_engine) : table_(table) {
+StepExecutor::StepExecutor(ObjectTable& table, HostTransferEngine* transfer_engine, TransferLanes* lanes)
+    : table_(table), lanes_(lanes) {
+  if (lanes_) {
+    copy_stream_ = lanes_->backend.stream(FenceStream::kH2DCritical);
+    streams_ready_ = true;
+  }
   if (transfer_engine) {
     transfer_engine_ = transfer_engine;
   } else {
@@ -514,7 +519,11 @@ void StepExecutor::drain() noexcept {
 
 void StepExecutor::ensure_streams() {
   if (streams_ready_) return;
-  copy_stream_.create();
+  if (!lanes_) {
+    owned_lanes_ = std::make_unique<TransferLanes>();
+    lanes_ = owned_lanes_.get();
+  }
+  copy_stream_ = lanes_->backend.stream(FenceStream::kH2DCritical);
   streams_ready_ = true;
 }
 
@@ -916,8 +925,8 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
   };
   auto emit_resolved_h2d = [&]() {
     if (resolved.empty()) return;
-    // A critical pull: the tail preload's background chunks wait until these copies are queued (restore_pacing.h).
-    const CriticalTransferGate::Hold critical(&critical_gate_);
+    // A critical pull: the background lane's chunks wait until these copies are queued (restore_pacing.h).
+    const auto critical = lanes_->engine.hold_critical();
     if (evict_bridge_) {
       for (const auto& r : resolved) {
         evict_bridge_->wait_evict_fences_for_range(copy_stream_, r.piece->arena_offset,
@@ -929,7 +938,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     }
     // Record h2d_span->start AFTER wait_stage so h2d_ms measures pure PCIe DMA, not host stage-wait idle.
     if (h2d_span && !h2d_span_started) {
-      CK(cudaEventRecord(h2d_span->start, copy_stream_));
+      lanes_->backend.record_on(FenceStream::kH2DCritical, h2d_span->start);
       h2d_span_started = true;
     }
     // Group H2D before D2D (all arena destinations in one batch are disjoint) so WDDM avoids alternating Copy Engine
@@ -1114,14 +1123,14 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
 
     emit_resolved_h2d();
     if (h2d_span && !h2d_span_started) {
-      CK(cudaEventRecord(h2d_span->start, copy_stream_));
+      lanes_->backend.record_on(FenceStream::kH2DCritical, h2d_span->start);
       h2d_span_started = true;
     }
     if (h2d_span) {
-      CK(cudaEventRecord(h2d_span->end, copy_stream_));
+      lanes_->backend.record_on(FenceStream::kH2DCritical, h2d_span->end);
       h2d_span->recorded = true;
     }
-    if (done_event) CK(cudaEventRecord(done_event, copy_stream_));
+    if (done_event) lanes_->backend.record_on(FenceStream::kH2DCritical, done_event);
     if (trace_enabled_) {
       StepTraceRow* row = (tracking_step_ < 0)
                               ? &trace_before_first_
@@ -1383,6 +1392,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   }
   lists_ = &lists;
   compute_stream_ = compute_stream;
+  lanes_->backend.set_compute_stream(compute_stream);
   time_events_ = time_events;
   pass_start_stats_ = stats_;
   commit_all_pull_clears();  // settle any between-pass direct pull clears before resetting slot state
@@ -1483,7 +1493,7 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
     const int wb = fences_[step_index].compute_after_writeback;
     if (wb >= 0 && step_index - size_t(wb) < wb_pending_.size()) {
       const size_t slot = slot_for_issuer(wb);
-      if (wb_pending_[slot]) CK(cudaStreamWaitEvent(compute_stream_, wb_done_[slot], 0));
+      if (wb_pending_[slot]) lanes_->backend.wait_on(FenceStream::kCompute, wb_done_[slot]);
     }
     if (evict_bridge_) {
       // The step's compute writes (its workspace and allocations in the arena) wait for evictions of those bytes.
@@ -1544,21 +1554,21 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
     // 3. Ensure this step's prefetched objects have arrived before compute reads them. Steps before pull_ahead
     // were served by pull_before_first (issuer -1, waited on by every such step); later steps wait on the slot of
     // the step that issued their pull, pull_ahead steps earlier.
-    if (trace_enabled_) CK(cudaEventRecord(trace_wait_start_[step_index], compute_stream_));
+    if (trace_enabled_) lanes_->backend.record_on(FenceStream::kCompute, trace_wait_start_[step_index]);
     if (step_index < ahead) {
       if (pull_pending_[pf_slot]) {
-        CK(cudaStreamWaitEvent(compute_stream_, pull_done_[pf_slot], 0));
+        lanes_->backend.wait_on(FenceStream::kCompute, pull_done_[pf_slot]);
         const size_t pf_steps = std::min(ahead, lists_->steps.size());
         if (step_index + 1 >= pf_steps) pull_pending_[pf_slot] = 0;
       }
     } else {
       const size_t issuer_slot = slot_for_issuer(int64_t(step_index) - int64_t(ahead));
       if (pull_pending_[issuer_slot]) {
-        CK(cudaStreamWaitEvent(compute_stream_, pull_done_[issuer_slot], 0));
+        lanes_->backend.wait_on(FenceStream::kCompute, pull_done_[issuer_slot]);
         pull_pending_[issuer_slot] = 0;
       }
     }
-    if (trace_enabled_) CK(cudaEventRecord(trace_wait_end_[step_index], compute_stream_));
+    if (trace_enabled_) lanes_->backend.record_on(FenceStream::kCompute, trace_wait_end_[step_index]);
 
     // 3b. Reclaim staging ring space for any pull that already completed on copy_stream_ and keep staging
     // workers fed up to full ring capacity in walk order.
@@ -1581,7 +1591,7 @@ void StepExecutor::begin_step(size_t step_index, bool defer_pull_for_next) {
       issue_next_pull();
     }
 
-    if (record_events) CK(cudaEventRecord(timed_comp_[step_index].start, compute_stream_));
+    if (record_events) lanes_->backend.record_on(FenceStream::kCompute, timed_comp_[step_index].start);
     if (trace_enabled_) {
       trace_steps_[step_index].begin_wall_ms +=
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
@@ -1610,7 +1620,7 @@ void StepExecutor::issue_next_pull() {
     }
     const auto tp0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const int producer = fences_[step_index].pull_after_compute;
-    if (producer >= 0) CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[size_t(producer)], 0));
+    if (producer >= 0) lanes_->backend.wait_on(FenceStream::kH2DCritical, compute_done_step_[size_t(producer)]);
     issue_pull_timed(step.pull_for_next, pull_done_[cur], record_events ? &timed_h2d_[step_index + 1] : nullptr);
     if (trace_enabled_) {
       trace_steps_[step_index].pull_enqueue_ms +=
@@ -1642,7 +1652,7 @@ void StepExecutor::end_step(size_t step_index) {
 
   try {
     if (record_events) {
-      CK(cudaEventRecord(timed_comp_[step_index].end, compute_stream_));
+      lanes_->backend.record_on(FenceStream::kCompute, timed_comp_[step_index].end);
       timed_comp_[step_index].recorded = true;
     }
 
@@ -1709,12 +1719,12 @@ void StepExecutor::end_step(size_t step_index) {
     }
 
     if (fences_[step_index].record_compute) {
-      CK(cudaEventRecord(compute_done_step_[step_index], compute_stream_));
+      lanes_->backend.record_on(FenceStream::kCompute, compute_done_step_[step_index]);
     }
 
     if (has_wb) {
-      CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[step_index], 0));
-      if (record_events) CK(cudaEventRecord(timed_d2h_[step_index].start, copy_stream_));
+      lanes_->backend.wait_on(FenceStream::kH2DCritical, compute_done_step_[step_index]);
+      if (record_events) lanes_->backend.record_on(FenceStream::kH2DCritical, timed_d2h_[step_index].start);
       // begin_step retired this slot's previous write-back; never drop one still in its bounce.
       if (wb_pending_[cur]) commit_pending_wb(cur);
       pending_wb_[cur].clear();
@@ -1765,7 +1775,7 @@ void StepExecutor::end_step(size_t step_index) {
         ++step_d2h_ops;
       }
       if (record_events) {
-        CK(cudaEventRecord(timed_d2h_[step_index].end, copy_stream_));
+        lanes_->backend.record_on(FenceStream::kH2DCritical, timed_d2h_[step_index].end);
         timed_d2h_[step_index].recorded = true;
       }
       if (trace_enabled_) {
@@ -1774,7 +1784,7 @@ void StepExecutor::end_step(size_t step_index) {
       }
       if (!pending_wb_[cur].empty()) {
         for (const auto& wb : pending_wb_[cur]) wb_inflight_bytes_ += wb.bytes;
-        CK(cudaEventRecord(wb_done_[cur], copy_stream_));
+        lanes_->backend.record_on(FenceStream::kH2DCritical, wb_done_[cur]);
         wb_pending_[cur] = 1;
       }
     }
@@ -2059,7 +2069,7 @@ void StepExecutor::finish_pass(bool return_to_decode) {
   }
 
   const auto td0 = trace_enabled_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-  if (trace_enabled_ && compute_stream_) CK(cudaEventRecord(trace_pass_end_ev_, compute_stream_));
+  if (trace_enabled_ && compute_stream_) lanes_->backend.record_on(FenceStream::kCompute, trace_pass_end_ev_);
   if (streams_ready_) CK(cudaStreamSynchronize(copy_stream_));
   if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
   if (evict_bridge_) evict_bridge_->drain_evictions();
