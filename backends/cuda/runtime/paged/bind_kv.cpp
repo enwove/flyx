@@ -417,6 +417,7 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
     }
     int mat_layers = 0;
     int mat_from = INT32_MAX;
+    bool mat_from_pageable = false;
     const auto t0 = std::chrono::steady_clock::now();
     for (KvBuf& kb : s->kv) {
       if (kb.paged_draft_id < 0 || !kb.kq || kb.paged_kv_hd <= 0) continue;
@@ -436,6 +437,7 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
         // Materialization only writes kv_draft (kq/vq/kqs/vqs); only fence system memory when kv_draft itself is host_read.
         if (kb.pageable && kb.k_page && kb.v_page && s->sparse_kv_fetcher) {
           s->sparse_kv_fetcher->materialize_from_pageable(m, s, kb, start_pos, s->position);
+          mat_from_pageable = true;
         } else {
           KvRef mat_ref = kb.ref();
           mat_ref.host_writes = kb.paged_draft_host_read;
@@ -449,6 +451,9 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
         rt.mark_pool_contents_valid(kb.paged_draft_id, drec.resident_pool_offset, drec.resident_pool_bytes);
       }
     }
+    // Materializations from pageable K/V ran back to back on s->st (one staging reused in stream order); they finish
+    // here, once, as each layer's own synchronize finished them before.
+    if (mat_from_pageable) CK(cudaStreamSynchronize(s->st));
     if (m->verbose && mat_layers > 0) {
       CK(cudaStreamSynchronize(s->st));
       const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();

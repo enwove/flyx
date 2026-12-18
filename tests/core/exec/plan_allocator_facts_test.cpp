@@ -1419,6 +1419,53 @@ void test_live_host_tier_feedback_prevents_tier_mismatch() {
   CHECK(f.mock.bound[k_exp3].host_tier == FLYX_RES_HOST_PINNED);
 }
 
+// The bound layout's single_copy follows the backend's live host tier, not the plan's release_source_on_move intent:
+// a single_copy expert the backend keeps a host mirror of (its dual-copy pool prefix) moves off the device with no
+// copy back, and a dual-copy expert with no host copy left must be copied back. A republish of the same cached plan
+// under another report gives another layout (the cached entry's own layout is never rewritten).
+void test_live_host_tier_reconciles_single_copy() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const uint64_t k_exp0 = key_at(ids.exp[0]);
+  const uint64_t k_exp1 = key_at(ids.exp[1]);
+  const UnifiedPlan dec = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xD121, true, /*single_copy_expert=*/0);
+  const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xF121);
+
+  // No report (mock leaves the sentinel): the intent stands.
+  const PreparedExecution r0 = f.alloc.prepare(f.req(&dec));
+  CHECK(r0.ok);
+  auto w = f.alloc.active_weights();
+  CHECK(w && w->resident.count(k_exp0) && w->resident.count(k_exp1));
+  if (!w || !w->resident.count(k_exp0) || !w->resident.count(k_exp1)) return;
+  CHECK(w->resident.at(k_exp0).single_copy && !w->resident.at(k_exp1).single_copy);
+  const ActiveWeightLayout* intent_layout = w.get();
+
+  // The backend kept exp0's pinned mirror (0) and holds no host copy of exp1 (2).
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  f.mock.live_host_tiers[k_exp0] = 0u;
+  f.mock.live_host_tiers[k_exp1] = 2u;
+  const PreparedExecution r1 = f.alloc.prepare(f.req(&dec));
+  CHECK(r1.ok && !r1.already_active);
+  w = f.alloc.active_weights();
+  CHECK(w != nullptr);
+  if (!w) return;
+  CHECK(!w->resident.at(k_exp0).single_copy);
+  CHECK(w->resident.at(k_exp1).single_copy);
+  CHECK(w->resident.at(k_exp0).bytes == 8 * kMiB);
+  RuntimeStateSnapshot st;
+  f.alloc.fill_snapshot(&st);
+  CHECK(st.active_weights.get() == w.get());
+  CHECK(intent_layout->resident.at(k_exp0).single_copy);  // the earlier bound layout is immutable
+
+  // Pageable mirror (1) is a host copy too; a later report restores single_copy on the same cached plan.
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  f.mock.live_host_tiers[k_exp0] = 2u;
+  f.mock.live_host_tiers[k_exp1] = 1u;
+  CHECK(f.alloc.prepare(f.req(&dec)).ok);
+  w = f.alloc.active_weights();
+  CHECK(w && w->resident.at(k_exp0).single_copy && !w->resident.at(k_exp1).single_copy);
+}
+
 // ABI 120 device_budget_bytes: PlanAllocator stamps the live device budget (clamped by device_budget_ceiling_bytes)
 // onto flyx_resource_plan so phase=0 shared-pool retention respects --vram-reserve and steady decode headroom.
 void test_device_budget_bytes_forwarded_to_backend() {
@@ -1664,6 +1711,7 @@ int main() {
   test_no_manifest_sources();
   test_bound_layout_hash();
   test_live_host_tier_feedback_prevents_tier_mismatch();
+  test_live_host_tier_reconciles_single_copy();
   test_device_budget_bytes_forwarded_to_backend();
   test_pool_padding_obeys_live_budget();
   test_decode_pool_room_counts_against_padding();

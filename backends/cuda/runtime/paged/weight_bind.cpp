@@ -878,6 +878,22 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
   }
 
   if (rt.has_shared_phase_pool() && phase != rt.plan_phase()) return true;
+  // Where a resident will be bound: its shared-pool slot (the pool's VA is fixed once mapped) or its own fixed VA, as
+  // bind_weights takes it from current_device_base_ptr. Comparing a pool resident with its fixed VA read every publish
+  // on a shared-pool model as a change. nullptr (no pool VA yet) never matches a bound base.
+  std::unordered_map<int, uint64_t> next_pool_offset;
+  for (uint32_t i = 0; i < plan->n_resident; ++i) {
+    const flyx_res_slot& slot = plan->resident[i];
+    if (slot.object < 0 || size_t(slot.object) >= manifest_to_tid.size() || slot.bytes == 0) continue;
+    const int tid = manifest_to_tid[size_t(slot.object)];
+    if (tid >= 0) next_pool_offset[tid] = slot.pool_offset;
+  }
+  auto resident_base = [&](int tid, const ObjectRecord& rec) -> uint8_t* {
+    const auto pit = next_pool_offset.find(tid);
+    if (pit == next_pool_offset.end() || pit->second == FLYX_RES_FIXED_VA) return rec.fixed_device_ptr();
+    uint8_t* pool = tbl.stream_arena_ptr();
+    return pool ? pool + pit->second : nullptr;
+  };
   for (const auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
     const bool gpu_acc = st.from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
@@ -887,9 +903,10 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
     if (will_res && it->second != rec.logical_bytes) return true;
     const bool will_stream = !will_res && next_streamed.count(obj.tid) != 0;
     if (!will_res && !will_stream && !gpu_acc) return true;  // B2 re-tier needed
-    uint8_t* will_base = (will_res || will_stream) ? rec.fixed_device_ptr()
-                                                   : (gpu_acc ? rec.host_ptr() : rec.fixed_device_ptr());
-    if (will_base != obj.last_bound_base) return true;
+    uint8_t* will_base = will_res      ? resident_base(obj.tid, rec)
+                         : will_stream ? rec.fixed_device_ptr()
+                                       : (gpu_acc ? rec.host_ptr() : rec.fixed_device_ptr());
+    if (!will_base || will_base != obj.last_bound_base) return true;
   }
   for (const auto& el : st.expert_layers) {
     if (phase == 1u && !el.moe_blocks.empty()) {
@@ -909,10 +926,10 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_res_pass_plan* 
       if (will_res && it->second != rec.logical_bytes) return true;
       const bool will_stream = !will_res && next_streamed.count(ge.tid) != 0;
       if (!will_res && !will_stream && !ge.gpu_accessible) return true;  // B2 re-tier needed
-      uint8_t* will_base = (will_res || will_stream)
-                               ? rec.fixed_device_ptr()
-                               : (ge.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr());
-      if (will_base != el.last_bases[size_t(gi)]) return true;
+      uint8_t* will_base = will_res      ? resident_base(ge.tid, rec)
+                           : will_stream ? rec.fixed_device_ptr()
+                                         : (ge.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr());
+      if (!will_base || will_base != el.last_bases[size_t(gi)]) return true;
       const auto ct_it = next_compute_target.find(ge.tid);
       if (ct_it != next_compute_target.end() && int8_t(ct_it->second) != rec.compute_target) return true;
     }

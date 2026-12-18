@@ -643,7 +643,9 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
       }
       materialize_strata_from_kv(mat_ref, kb.nkv, kb.paged_kv_hd, p0, p1, s->st, /*src_base=*/p0);
     }
-    CK(cudaStreamSynchronize(s->st));
+    // No synchronize here: the copies consume their pageable source before returning, and the next layer's copies
+    // into the same staging are ordered after this layer's kernels on s->st. The caller synchronizes once after its
+    // last layer (sync_paged_kv_pointers).
   } catch (...) {
     (void)cudaStreamSynchronize(s->st);
     throw;

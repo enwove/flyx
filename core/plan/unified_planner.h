@@ -105,7 +105,9 @@ struct WorkBatch {
 struct ActiveWeightLayout {
   struct Entry {
     uint64_t bytes = 0;        // the bound flat plan's bytes for the object
-    bool single_copy = false;  // release_source_on_move: the policy only; says nothing about other host copies
+    // No host copy is left once resident, so moving it off the device copies it back. The backend's post-publish host
+    // tier when it reports one (2 = none); otherwise the plan's release_source_on_move policy.
+    bool single_copy = false;
   };
   uint32_t known_classes_mask = 0;
   std::unordered_map<uint64_t, Entry> resident;

@@ -967,6 +967,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     if (reported_any) {
       next_pinned = session_pinned_keys_;
       next_pageable = host_pageable_keys_;
+      // The bound layout's single_copy says whether moving a resident off the device must copy it back (no host copy
+      // left). The flat plan carries core's intent (release_source_on_move); the backend may keep a host mirror anyway
+      // (its dual-copy pool prefix) or hold no host copy of an object the intent left dual, so the live tier decides.
+      // Copied on the first difference: next_weights may be the cached entry's own layout.
+      std::shared_ptr<plan::ActiveWeightLayout> reconciled_weights;
       for (uint32_t i = 0; i < cplan.n_objects; ++i) {
         const uint8_t live = live_host_tier[i];
         const flyx_res_object& fo = entry->flat.objects[i];
@@ -974,6 +979,15 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         if (sets_last_decode && live <= 2u) {
           if (auto sit = next_decode_slots.find(fo.key); sit != next_decode_slots.end()) {
             sit->second.dual_copy = (live <= 1u);
+          }
+        }
+        if (next_weights && live <= 2u) {
+          const plan::ActiveWeightLayout& cur = reconciled_weights ? *reconciled_weights : *next_weights;
+          const auto rit = cur.resident.find(fo.key);
+          const bool live_single = (live > 1u);
+          if (rit != cur.resident.end() && rit->second.single_copy != live_single) {
+            if (!reconciled_weights) reconciled_weights = std::make_shared<plan::ActiveWeightLayout>(*next_weights);
+            reconciled_weights->resident[fo.key].single_copy = live_single;
           }
         }
         if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
@@ -986,6 +1000,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
           if (fo.keep == FLYX_RES_KEEP_HOST_READ) next_pinned.insert(k);
         }
       }
+      if (reconciled_weights) next_weights = std::move(reconciled_weights);
       inputs_changed = (next_pinned != session_pinned_keys_) || (next_pageable != host_pageable_keys_);
     }
   }

@@ -600,6 +600,8 @@ void ObjectTable::ensure_span_arena_initialized(HostTier tier, size_t min_bytes)
     HostSpanArena& a = span_arena_for(tier);
     const size_t g = offset / a.granule;
     if (tier == HostTier::pinned) {
+      // A chunk whose unmap failed is still mapped with its handle recorded: it is backed as it stands.
+      if (g < a.pinned_handles.size() && a.pinned_handles[g]) return true;
       const size_t cap = host_pool_.cap_bytes();
       if (cap < std::numeric_limits<size_t>::max() && host_pool_.lent_bytes() + bytes > cap) {
         (void)reclaim_interior_free_granules(a, (host_pool_.lent_bytes() + bytes) - cap, a.active_stats);
@@ -639,22 +641,23 @@ void ObjectTable::ensure_span_arena_initialized(HostTier tier, size_t min_bytes)
     if (tier == HostTier::pinned) {
       if (g >= a.pinned_handles.size() || !a.pinned_handles[g]) return;
       const uint64_t h = a.pinned_handles[g];
+      const auto t0 = vmm::Clock::now();
+      // A failed unmap leaves the granule mapped: its handle stays recorded and counted (map_chunk reuses it), never
+      // given back while still mapped nor dropped from the pool's lent handles.
+      if (vmm::driver().unmap(a.va_base + offset, bytes) != CUDA_SUCCESS) return;
       a.pinned_handles[g] = 0;
       auto& pend = a.pending_access_granules;
       pend.erase(std::remove(pend.begin(), pend.end(), g), pend.end());
-      const auto t0 = vmm::Clock::now();
-      if (vmm::driver().unmap(a.va_base + offset, bytes) == CUDA_SUCCESS) {
-        if (a.active_stats) {
-          a.active_stats->unmap_calls += 1;
-          a.active_stats->unmap_granules += 1;
-          a.active_stats->unmap_ms += vmm::elapsed_ms(t0);
-        }
-        a.backed_bytes = a.backed_bytes >= bytes ? (a.backed_bytes - bytes) : 0;
-        std::vector<uint64_t> ret = {h};
-        try {
-          host_pool_.give_back(ret);
-        } catch (...) {
-        }
+      if (a.active_stats) {
+        a.active_stats->unmap_calls += 1;
+        a.active_stats->unmap_granules += 1;
+        a.active_stats->unmap_ms += vmm::elapsed_ms(t0);
+      }
+      a.backed_bytes = a.backed_bytes >= bytes ? (a.backed_bytes - bytes) : 0;
+      std::vector<uint64_t> ret = {h};
+      try {
+        host_pool_.give_back(ret);
+      } catch (...) {
       }
       return;
     }
@@ -833,13 +836,17 @@ size_t ObjectTable::reclaim_interior_free_granules(HostSpanArena& arena, size_t 
         std::vector<uint64_t> ret;
         while (g < g_hi && g < arena.pinned_handles.size() && ret.size() < rem_g && arena.pinned_handles[g]) {
           ret.push_back(arena.pinned_handles[g]);
-          arena.pinned_handles[g] = 0;
           ++g;
         }
         const size_t run_g = g - run_start;
         const size_t run_bytes = run_g * gran;
         const auto t0 = vmm::Clock::now();
+        // Handles leave the arena only once their run is unmapped: a failed unmap keeps them mapped and recorded.
         if (api.unmap(arena.va_base + run_start * gran, run_bytes) == CUDA_SUCCESS) {
+          for (size_t r = run_start; r < g; ++r) arena.pinned_handles[r] = 0;
+          auto& pend = arena.pending_access_granules;
+          pend.erase(std::remove_if(pend.begin(), pend.end(), [&](size_t pg) { return pg >= run_start && pg < g; }),
+                     pend.end());
           if (stats) {
             stats->unmap_calls += 1;
             stats->unmap_granules += run_g;
