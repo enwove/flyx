@@ -4178,10 +4178,12 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     shared_side_active = true;
   };
   if (!f.paged_groups.empty()) {
-    // A round of several sequences (Pass::batch: SharedRows::all, the pass of the round's every row) runs a layer
-    // whose every expert group is on the device, never the pageable groups' stage, the gathers or the CPU's part
-    // below, which serve one sequence's round.  This covers that pass alone: a drafter's MoE that a sequence's own
-    // node runs in such a round (mtp_draft) has no Pass::batch and rests on shared_round_rows.
+    // A stack's round of several sequences (Pass::batch: SharedRows::all, the stack's pass of the round's every
+    // row) runs a layer whose every expert group is on the device, never the pageable groups' stage, the gathers
+    // or the CPU's part below, which serve one sequence's round.  This covers that pass alone: a drafter's MoE
+    // that a sequence's own node runs in such a round (mtp_draft) has no Pass::batch and rests on
+    // shared_round_rows, and run_batch's own pass of every row has none either: batch_takes says which layers it
+    // takes.
     if (ps.batch && !f.paged_all_resident)
       throw std::logic_error("paged expert_group: a round of several sequences on expert groups off the device");
     // Paged Class 4 (expert_group) execution path: sole path for paged MoE layers (no MappedExpertPair / prefill_ring_).

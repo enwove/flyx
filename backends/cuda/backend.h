@@ -1408,9 +1408,12 @@ namespace flyx::cuda {
 // routed experts and head run once on every row, each sequence's gated delta nets, attention (QSA indexers and groups
 // included) and PLE window on its own rows.  No adapters, no block reading per-layer inputs, a PLE table the kernels
 // read where it is (not one fetched through a sequence's stage), no drafter but the stack's own MTP layer, and
-// attention blocks of none of Gemma 4's stages: q|k|v from w_in and the q and k norms (no biases, no v of k's
-// projection or v norm, no K/V read from another block's), rope_table's rotary (no factors of the block's own),
-// 1 / sqrt(hd) as the scores' scale, every key (no window or sinks), o added straight to x (no norm after it).
+// attention blocks of none of gpt-oss's or Gemma 4's stages: q|k|v from w_in and the q and k norms (no biases, no
+// v of k's projection or v norm, no K/V read from another block's), rope_table's rotary (no factors of the
+// block's own), 1 / sqrt(hd) as the scores' scale, every key (no window or sinks), o added straight to x (no norm
+// after it).  attn_seq's launches for a QSA layer take that form alone (regions/batch_hc.cpp); a block without
+// an indexer runs attn_round_seq and attn_out_project, which take the other forms, and no test runs a shared
+// round of the stack with one of them or with a block of per-layer inputs.
 // Where its weights are is the live decode plan's, asked at each launch (shared_round_rows: every layer and expert
 // group on the device), not the open's.
 inline bool hc_round_model(const flyx_bmodel* m) {
@@ -1432,8 +1435,9 @@ inline bool hc_round_model(const flyx_bmodel* m) {
 // hyper-connections, which shares a round where hc_round_model says so.  A stack of relative-position attention
 // with its AttnRes bank, its MoE blocks and a DSpark drafter's taps and context share a round (regions/batch_rel.cpp)
 // where no block has an adapter (ABI 92: its rows' kernels take none) and DSpark is the only drafter; whether the
-// live decode plan has every weight on the device is asked at each launch (shared_round_rows).  DSpark beside any
-// other stack does not share one; MoE blocks without a stack are run_batch's own where batch_takes takes them.
+// live decode plan has every weight on the device is asked at each launch (shared_round_rows).  A model with
+// neither stack runs its rounds one after the other where it drafts with DSpark; its MoE blocks are run_batch's
+// own where batch_takes takes them.
 inline bool serial_batch_model(const flyx_bmodel* m) {
   if (m->need.hc_streams > 0) return !hc_round_model(m);
   if (m->need.index_proj > 0 || m->need.index_group > 0 || m->need.ple_embed > 0) return true;
@@ -2308,7 +2312,8 @@ struct Pass {
   BusBill* audit = nullptr;
   // A round of several sequences whose every row this pass holds (run_batch's pass of the layers that run row by row
   // on the model's stack of a shared round, regions/layers.h SharedRows::all): what reads or writes a sequence's own
-  // state runs for each of its sequences on its rows.  Null: the pass of one sequence, s.
+  // state runs for each of its sequences on its rows.  Null: a pass of one sequence, s, or run_batch's own pass of
+  // every row (its branches for a block of per-layer inputs, an MLP and a MoE block).
   const BatchPass* batch = nullptr;
   // Row classes (bit 0: narrow, bit 1: wide) running whole-pair hybrid visits (gate|up + exact SiTU + down;
   // hybrid_down_round).

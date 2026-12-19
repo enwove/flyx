@@ -289,8 +289,8 @@ const SharedStack* shared_stack(const flyx_bmodel* m);
 // (rel_shares, hc_shares): a model with neither has no stack that asks it (shares_round).
 int shared_round_rows(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n,
                       bool (*target)(const flyx_plan* p));
-// Whether these sequences' rounds run as one: the model's stack says (SharedStack::shares); without a stack,
-// run_batch's own blocks take any rounds launch_batch validates.
+// Whether these sequences' rounds run as one: the model's stack says (SharedStack::shares); without a stack it
+// is true, and launch_batch asks batch_takes of the first plan.
 bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
 // The round's rows all together, for a call of run_batch (a whole round, or one of the three parts of a round whose
 // rows run apart: each part has its own, and none sees what another kept): the pass its row-by-row layers take
@@ -414,7 +414,8 @@ void own_node(const Pass& ps, size_t k, cudaStream_t st);
 // What of a gated delta net reads or writes sequence i's own state in a round of several sequences, on its rows of
 // the round's in-projection (BatchPass::v), as a round of its own runs it, on L's stream: for run_batch's own block
 // (gdn_rows: the sequences one after the other on the round's stream) and the hyper-connection stack's (gdn_seqs:
-// abreast).  (An attention's: attn_round_seq, for attn_rows and the stack's attn_seqs alike.)
+// abreast).  (An attention's without an indexer: attn_round_seq, for attn_rows and the stack's attn_seqs alike;
+// a QSA layer's is the stack's own, regions/batch_hc.cpp.)
 // gdn_rounds_fit: whether every sequence's rows take gdn_round (gdn_layer's test for a round of its own);
 // gdn_seq: gdn_round into the sequence's rows of the out projection's staged input (round), else its convolution,
 // gates and recurrence into its rows of gdn_o.

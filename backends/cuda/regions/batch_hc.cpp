@@ -9,9 +9,9 @@
 // layer's index keys, groups and selection among them), the PLE block's token window.  A gated delta net and an
 // attention hand the round over once, after their in-projection (gdn_seqs, attn_seqs): the rest of the layer is
 // here with it, to the out projection of every row, as batch.cpp's gdn_rows and attn_rows hold theirs, each
-// sequence's part by the same launches as theirs (gdn_seq, attn_round_seq) on a stream of its own.  A row's
-// mix, projection, expert and head bits are its own whatever rows run with it, so a sequence's blocks are those of
-// a round of its own, on its rows' values: the same bits.
+// sequence's part by the functions theirs run (gdn_seq, attn_round_seq; a QSA layer's launches are attn_seq's
+// own) on a stream of its own.  A row's mix, projection, expert and head bits are its own whatever rows run with
+// it, so a sequence's blocks are those of a round of its own, on its rows' values: the same bits.
 // An MTP layer between hyper-connections drafts for each sequence with its plan's own node, in the sequence's own
 // buffers (the fused node's on a stream a sequence, side by side), and takes its context a sequence at a time (its
 // plan's own node).
@@ -39,7 +39,8 @@ namespace {
 // Sequence i's rows of an attention in a round of several sequences, on its rows of the round's in-projection
 // (BatchPass::v), on L's stream: as a round of its own runs them (attn_round_seq: rotary and the K/V append at its
 // positions, then its attention over its own cache into its float32 rows of the round's act); a QSA layer's through
-// the sequence's own index keys, its groups' scores and the ones it keeps, from the round's index_proj.
+// the sequence's own index keys, its groups' scores and the ones it keeps, from the round's index_proj.  A row's
+// splits are its round alone's (the sequence's own partials, s->own.part).
 void attn_seq(const BatchPass& bp, size_t i, const AttnBlock& a, const Launch& L) {
   const RowView& v = bp.v;
   const Pass& ps = bp.seq[i];
@@ -87,7 +88,7 @@ void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projec
     flyx_seq* s = bp.seq[i].s;
     Launch own = rows_of(s).L;  // its attention's partials and counters, as in a round of its own
     own.st = st;
-    attn_seq(bp, i, a, own);  // (a row's splits its round alone's)
+    attn_seq(bp, i, a, own);
   });
   attn_out_project(v, a, R, bp.seq[0].s->m->need.lora, false);
 }
