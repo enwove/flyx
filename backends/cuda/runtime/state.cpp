@@ -3711,8 +3711,7 @@ static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const audit::Scope audit_scope("session", "session arena");
   const RowNeeds& n = m->need;
-  // row buffers for rounds (m->wide_rows: up to FLYX_MAX_WIDE_ROWS for a wide lookup round of the sequence's own or
-  // for the rows of a round of several sequences, which lie in one sequence's buffers); prefill uses the model's
+  // row buffers for rounds (m->wide_rows: up to FLYX_MAX_WIDE_ROWS for a wide lookup round); prefill uses the model's
   const int H = m->hidden, V = m->vocab, R = m->wide_rows;
   const int plan_rows = sequence_prefill_width(m->prefill_plans, m->prefill_rows);
   const int sub_rows = m->layer_major.sub_rows;

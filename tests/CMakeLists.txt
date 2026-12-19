@@ -1219,9 +1219,9 @@ if(TARGET flyx-cuda)
   endforeach()
   flyx_register_test(inkling2_cuda_no_pdl inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_no_pdl cuda)
   set_tests_properties(inkling2_cuda_no_pdl PROPERTIES ENVIRONMENT FLYX_TEST_CUDA_OPTIONS=pdl=0)
-  # A wide round's rows (17 to 64) on the fused layers, one sequence's lookup rounds and rounds of several sequences
-  # whose sessions hold them (test_wide_rounds): a run of its own beside the runs above, which quick does not take
-  # (inkling2_cuda_wide is the whole run's section of that name).
+  # A wide round's rows (17 to 64) on the fused layers, one sequence's lookup rounds (test_wide_rounds): a run of
+  # its own beside the runs above, which quick does not take (inkling2_cuda_wide is the whole run's section of that
+  # name).
   flyx_register_test(inkling2_cuda_wide_rounds inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda_wide_rounds cuda
                      --wide-rounds)
 

@@ -1422,8 +1422,7 @@ bool rel_round_model(const flyx_bmodel* m) {
 
 // The rows a model's passes and rounds size their buffers by, from its bound blocks (or their shapes: the load
 // estimate's sizing, bind.cpp): what the kernels need of a row (row_needs, 8-bit inputs as the file declares them), the
-// passes' alignment, the widest rows of a sequence's own round and of a round of several sequences, and those of
-// them the head scores at once.
+// passes' alignment, the rounds' widest rows, and those of them the head scores at once.
 void settle_rows(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_after_weights) {
   const flyx_model_desc* desc = &d;
   m->need = row_needs(m);

@@ -5576,7 +5576,7 @@ int main(int argc, char** argv) {
         check(same_tokens(fresh_gen(*cu_dspark, prompt, 24, true), sampled),
               "Q8_0 projections Gate 4: Q8 DSpark sampled+penalties == cuda plain");
         // (Rounds of several sequences on this file: among the long cases of the section "extended".  A wide round's
-        // rows on it, one sequence's and several sequences' together: the run of their own, test_wide_rounds.)
+        // rows on it, one sequence's: the run of their own, test_wide_rounds.)
         // Gate 3, on the same projections beside the mixed file's experts, whose rounds cpu_ref computes (an NVFP4
         // expert file's 8-bit rounds on NVFP4 experts are a contract of their own).  Every projection of this file
         // rounds its input to 8 bits, where the mixed file's check (15 of 16) has a third of them: 14 of 16 here
