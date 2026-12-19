@@ -141,6 +141,8 @@ inline void destroy_side(SideStream& s) {
 //                         skips it after a no-op round (measurement and tests: what the conditional node takes)
 //   fusion=0              the generic implementation of every region, no fused overrides
 //   gdn_round=0           a GDN layer's round as four kernels, not one
+//   gdn_round_cluster=0   that one kernel as one CTA a head, not a cluster of blocks (sm_90 and later; the same bits,
+//                         what GPUs before sm_90 run)
 //   stacks=0              every run of one block type in a stack its own round launch (gemm_blocks_staged_runs)
 //   round_glu=0           a round's GLU in a kernel of its own, not in the gate|up GEMM (block weights, 8 bits)
 //   side_stream=0         a round's narrow GEMMs of a stack after its wide ones, not beside them on a second stream

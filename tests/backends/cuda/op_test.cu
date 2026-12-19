@@ -243,6 +243,8 @@ void run_shard_attention() {
   test_gdn(GdnDims{1, 2, 128, 128, 4}, 300, 1e-5);  // Qwen3.5 head dims, more rows than a conv block
   test_gdn(GdnDims{2, 2, 24, 16, 3}, 9, 1e-5);      // generic kernels (dk not a multiple of 16, ck 3)
   test_gdn(GdnDims{2, 4, 64, 48, 4}, 4, 1e-5);      // one-kernel round path: a partial block of state rows
+  test_gdn(GdnDims{4, 8, 128, 128, 4}, 1, 1e-5);    // one-kernel round path, Qwen3.5 head dims: plain decoding
+  test_gdn(GdnDims{4, 8, 128, 128, 4}, 2, 1e-5);    // ... an MTP round
   test_gdn(GdnDims{4, 8, 128, 128, 4}, 4, 1e-5);    // one-kernel round path, Qwen3.5 head dims
   test_gdn(GdnDims{4, 8, 128, 128, 4}, 8, 1e-5);    // one-kernel round path at its most rows
   test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate

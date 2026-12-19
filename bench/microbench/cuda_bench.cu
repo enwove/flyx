@@ -1023,8 +1023,11 @@ void bench_gdn(bool big) {
     cudaGraphDestroy(g);
     return ms * 1e3 / layers;
   };
-  std::printf("us per layer (graph of %d layers): rows | four kernels | one kernel | plain (next slot): four | one\n",
+  std::printf("us per layer (graph of %d layers): rows | four kernels | one kernel | one kernel, no cluster | plain "
+              "(next slot): four | one | one, no cluster\n",
               layers);
+  KernelOptions nocluster_opts = g_bench_opts;
+  nocluster_opts.gdn_round_cluster = false;
   for (int rows : {1, 2, 4, 8, 16}) {
     auto four = [&](int next) {
       return graph_us([&] {
@@ -1040,24 +1043,30 @@ void bench_gdn(bool big) {
       });
     };
     bool ran = true;  // false: rows the one-kernel path does not take
-    auto one = [&](int next) {
+    // cluster: the GPU's own form (clusters of blocks on sm_90 and later); false: one CTA a head, what GPUs before
+    // sm_90 run (option gdn_round_cluster=0)
+    auto one = [&](int next, bool cluster) {
+      Launch l = BL(st);
+      if (!cluster) l.opt = &nocluster_opts;
       return graph_us([&] {
         for (int i = 0; i < layers; ++i) {
           GdnBufs b = bf;
           b.base = B[i];
           ran &= gdn_round(proj, ld, cw, W[i], w_stride, S[i], s_stride, next, al, dt, gw, 1e-6f, b, P, rows, nullptr,
-                           BL(st));
+                           l);
         }
       });
     };
-    const double a = four(-1), b = one(-1);
+    const double a = four(-1), b = one(-1, true), n = one(-1, false);
     if (!ran) {
-      std::printf("  r%-2d | %6.2f |      - |\n", rows, a);
+      std::printf("  r%-2d | %6.2f |      - |      - |\n", rows, a);
     } else if (rows == 1) {
-      const double c = four(kSlotNext), e = one(kSlotNext), mb = 2.0 * d.nv * d.dv * d.dk * 4 / 1e6;
-      std::printf("  r%-2d | %6.2f | %6.2f | %6.2f | %6.2f (the state at %.0f GB/s)\n", rows, a, b, c, e, mb / e * 1e3);
+      const double c = four(kSlotNext), e = one(kSlotNext, true), f = one(kSlotNext, false);
+      const double mb = 2.0 * d.nv * d.dv * d.dk * 4 / 1e6;
+      std::printf("  r%-2d | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f | %6.2f (the state at %.0f GB/s)\n", rows, a, b, n,
+                  c, e, f, mb / e * 1e3);
     } else {
-      std::printf("  r%-2d | %6.2f | %6.2f |\n", rows, a, b);
+      std::printf("  r%-2d | %6.2f | %6.2f | %6.2f |\n", rows, a, b, n);
     }
   }
   if (!big) {

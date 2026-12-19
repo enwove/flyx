@@ -4237,53 +4237,85 @@ void test_gdn(const GdnDims d, const int rows, const double tol) {
   if (rows <= 16) {
     const Vec y4 = down(dy, y.size()), bufs4 = down(bf.base + bf.slot_stride, bf.floats()), S4dev = Sdev;
     float* dy1 = dev<float>(y.size());
-    CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * 4));
-    if (gdn_round(dproj, ld, dcw, dW, w_stride, dS, s_stride, -1, dal, ddt, dgw, 1e-6f, bf, P, rows, dy1, TL)) {
-      expect("one kernel: same output bits", down(dy1, y.size()), y4, 0);
-      expect("one kernel: same replay buffer bits", down(bf.base + bf.slot_stride, bf.floats()), bufs4, 0);
-      expect("one kernel: state alone", down(dS, 4 * s_stride), S4dev, 0);
-      if (d.dv % 32 == 0) {  // its output in 8 bits (block weights that take them): the rows blocks_stage leaves
-        blocks_stage(dy1, vd, vd, rows, TL, true);
-        const Q8Rows staged = q8_rows(rows, vd);
-        gdn_round(dproj, ld, dcw, dW, w_stride, dS, s_stride, -1, dal, ddt, dgw, 1e-6f, bf, P, rows, nullptr, TL, true);
-        const bool same8 = q8_rows(rows, vd) == staged;
-        std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", "one kernel in 8 bits: blocks_stage's rows");
-        g_fail += !same8;
-      }
-      // Into the split (y null), `also` takes the output in float32 beside it, the rows a GDN block's out adapter
-      // reads: the bits of y, whether the split holds bf16 parts or 8 bits; for a batch's slice (row_offset) at the
-      // slice's rows, those before it untouched.
-      const int off = 3, total = rows + off;
-      float* dalso = dev<float>(size_t(total) * vd);
-      for (const bool q8 : {false, true}) {
-        if (q8 && d.dv % 32 != 0) continue;
-        for (const int at : {0, off}) {
-          CK(cudaMemset(dalso, 0xff, size_t(total) * vd * 4));  // NaN: what is not written stays so
-          gdn_round(dproj, ld, dcw, dW, w_stride, dS, s_stride, -1, dal, ddt, dgw, 1e-6f, bf, P, rows, nullptr, TL, q8,
-                    rows + at, at, dalso + size_t(at) * vd);
-          const std::string how = std::string(q8 ? "8 bits" : "bf16 parts") + (at ? ", a slice" : "");
-          expect("one kernel, also beside the split (" + how + "): the output's bits",
-                 down(dalso + size_t(at) * vd, y.size()), y4, 0);
-          const Vec before = down(dalso, size_t(at) * vd);
-          const bool untouched = std::all_of(before.begin(), before.end(), [](double v) { return std::isnan(v); });
-          std::printf("  %-4s %-48s\n", untouched ? "ok" : "FAIL", ("also (" + how + "): no row outside it").c_str());
-          g_fail += !untouched;
+    // Both forms of the one kernel: clusters of blocks (sm_90 and later) and one CTA a head (every GPU; the only one
+    // before sm_90), each the four kernels' bits.
+    for (const bool cluster : {true, false}) {
+      KernelOptions ko = opts(TL);
+      ko.gdn_round_cluster = cluster;
+      Launch RL = TL;
+      RL.opt = &ko;
+      const std::string form = cluster ? "" : " (no cluster)";
+      CK(cudaMemset(bf.base + bf.slot_stride, 0, bf.floats() * 4));
+      if (gdn_round(dproj, ld, dcw, dW, w_stride, dS, s_stride, -1, dal, ddt, dgw, 1e-6f, bf, P, rows, dy1, RL)) {
+        expect("one kernel" + form + ": same output bits", down(dy1, y.size()), y4, 0);
+        expect("one kernel" + form + ": same replay buffer bits", down(bf.base + bf.slot_stride, bf.floats()), bufs4, 0);
+        expect("one kernel" + form + ": state alone", down(dS, 4 * s_stride), S4dev, 0);
+        if (d.dv % 32 == 0) {  // its output in 8 bits (block weights that take them): the rows blocks_stage leaves
+          blocks_stage(dy1, vd, vd, rows, TL, true);
+          const Q8Rows staged = q8_rows(rows, vd);
+          gdn_round(dproj, ld, dcw, dW, w_stride, dS, s_stride, -1, dal, ddt, dgw, 1e-6f, bf, P, rows, nullptr, RL, true);
+          const bool same8 = q8_rows(rows, vd) == staged;
+          std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL", ("one kernel in 8 bits" + form + ": blocks_stage's rows").c_str());
+          g_fail += !same8;
         }
+        // Into the split (y null), `also` takes the output in float32 beside it, the rows a GDN block's out adapter
+        // reads: the bits of y, whether the split holds bf16 parts or 8 bits; for a batch's slice (row_offset) at the
+        // slice's rows, those before it untouched.
+        const int off = 3, total = rows + off;
+        float* dalso = dev<float>(size_t(total) * vd);
+        for (const bool q8 : {false, true}) {
+          if (q8 && d.dv % 32 != 0) continue;
+          for (const int at : {0, off}) {
+            CK(cudaMemset(dalso, 0xff, size_t(total) * vd * 4));  // NaN: what is not written stays so
+            gdn_round(dproj, ld, dcw, dW, w_stride, dS, s_stride, -1, dal, ddt, dgw, 1e-6f, bf, P, rows, nullptr, RL, q8,
+                      rows + at, at, dalso + size_t(at) * vd);
+            const std::string how = std::string(q8 ? "8 bits" : "bf16 parts") + (at ? ", a slice" : "");
+            expect("one kernel" + form + ", also beside the split (" + how + "): the output's bits",
+                   down(dalso + size_t(at) * vd, y.size()), y4, 0);
+            const Vec before = down(dalso, size_t(at) * vd);
+            const bool untouched = std::all_of(before.begin(), before.end(), [](double v) { return std::isnan(v); });
+            std::printf("  %-4s %-48s\n", untouched ? "ok" : "FAIL", ("also (" + how + "): no row outside it").c_str());
+            g_fail += !untouched;
+          }
+        }
+        float *dSa = up(S4), *dWa = up(W4), *dSb = up(S4), *dWb = up(W4);
+        float *dya = dev<float>(vd), *dyb = dev<float>(vd);
+        gdn_round(dproj, ld, dcw, dWa, w_stride, dSa, s_stride, kSlotNext, dal, ddt, dgw, 1e-6f, bf, P, 1, dya, RL);
+        gdn_conv(dproj, ld, dcw, dWb, w_stride, kSlotCur, kSlotNext, kSkipIfStopped, bf, kSlotCur, P, 1, 0);
+        gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, 1, 0);
+        gdn_recur(dSb, s_stride, kSlotCur, kSlotNext, bf, kSlotCur, P, dout, 1, nullptr, kSkipIfStopped, 0);
+        gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dyb, 1, d, 0);
+        expect("one kernel" + form + ", plain decoding: same output bits", down(dya, vd), down(dyb, vd), 0);
+        expect("one kernel" + form + ", plain decoding: same next state bits", down(dSa, 4 * s_stride), down(dSb, 4 * s_stride), 0);
+        expect("one kernel" + form + ", plain decoding: same next window bits", down(dWa, 4 * w_stride), down(dWb, 4 * w_stride), 0);
+        // A round launched after the sequence stopped (P->stopped, an in-flight no-op round) writes its outputs but
+        // neither the next state and window nor the replay buffers.
+        {
+          DevParams hp{};
+          hp.round = 1;
+          hp.stopped = 1;
+          DevParams* Ps = dev<DevParams>(1);
+          CK(cudaMemcpy(Ps, &hp, sizeof(hp), cudaMemcpyHostToDevice));
+          float *dSs = up(S4), *dWs = up(W4), *dys = dev<float>(size_t(rows) * vd);
+          const Vec S_up = down(dSs, 4 * s_stride), W_up = down(dWs, 4 * w_stride);
+          CK(cudaMemset(bf.base + bf.slot_stride, 0x7f, bf.floats() * 4));
+          const Vec before = down(bf.base + bf.slot_stride, bf.floats());
+          gdn_round(dproj, ld, dcw, dWs, w_stride, dSs, s_stride, kSlotNext, dal, ddt, dgw, 1e-6f, bf, Ps, rows, dys,
+                    RL);
+          expect("one kernel" + form + ", stopped: same output bits", down(dys, y.size()), y4, 0);
+          expect("one kernel" + form + ", stopped: no state written", down(dSs, 4 * s_stride), S_up, 0);
+          expect("one kernel" + form + ", stopped: no window written", down(dWs, 4 * w_stride), W_up, 0);
+          expect("one kernel" + form + ", stopped: no replay written", down(bf.base + bf.slot_stride, bf.floats()), before,
+                 0);
+          CK(cudaMemcpy(bf.base + bf.slot_stride, std::vector<float>(bufs4.begin(), bufs4.end()).data(),
+                        bufs4.size() * 4, cudaMemcpyHostToDevice));
+          for (void* q : std::initializer_list<void*>{Ps, dSs, dWs, dys}) CK(cudaFree(q));
+        }
+      } else {
+        std::printf("  (one-kernel round path: not for these shapes)\n");
+        const std::vector<float> f(bufs4.begin(), bufs4.end());
+        CK(cudaMemcpy(bf.base + bf.slot_stride, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
       }
-      float *dSa = up(S4), *dWa = up(W4), *dSb = up(S4), *dWb = up(W4);
-      float *dya = dev<float>(vd), *dyb = dev<float>(vd);
-      gdn_round(dproj, ld, dcw, dWa, w_stride, dSa, s_stride, kSlotNext, dal, ddt, dgw, 1e-6f, bf, P, 1, dya, TL);
-      gdn_conv(dproj, ld, dcw, dWb, w_stride, kSlotCur, kSlotNext, kSkipIfStopped, bf, kSlotCur, P, 1, 0);
-      gdn_prep(bf, kSlotCur, dproj + C + vd, dproj + C + vd + d.nv, ld, dal, ddt, P, 1, 0);
-      gdn_recur(dSb, s_stride, kSlotCur, kSlotNext, bf, kSlotCur, P, dout, 1, nullptr, kSkipIfStopped, 0);
-      gdn_gated_norm(dout, dproj + C, ld, dgw, 1e-6f, dyb, 1, d, 0);
-      expect("one kernel, plain decoding: same output bits", down(dya, vd), down(dyb, vd), 0);
-      expect("one kernel, plain decoding: same next state bits", down(dSa, 4 * s_stride), down(dSb, 4 * s_stride), 0);
-      expect("one kernel, plain decoding: same next window bits", down(dWa, 4 * w_stride), down(dWb, 4 * w_stride), 0);
-    } else {
-      std::printf("  (one-kernel round path: not for these shapes)\n");
-      const std::vector<float> f(bufs4.begin(), bufs4.end());
-      CK(cudaMemcpy(bf.base + bf.slot_stride, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
     }
   }
   // fold all rows from slot 1 into slot 3 (explicit slots); poison qn scratch to prove fold never reads it.
