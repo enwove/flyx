@@ -957,9 +957,25 @@ bool Scheduler::launch_rounds() {
     {
       std::lock_guard<std::recursive_mutex> rlock(engine_->resource_plan_mu());
       const auto gen_at = [&](size_t i) { return batch_ready_[b.items[i].session]; };
+      const uint64_t epoch_before = engine_->plan_allocator().epoch();
       const exec::FusedBatchLaunch fl = exec::launch_fused_batch(
           n,
-          [&](size_t i, std::string* err) { return gen_at(i)->ensure_decode_home(err); },
+          [&](size_t i, std::string* err) {
+            if (!gen_at(i)->ensure_batch_decode_home(err)) return false;
+            // Multi-session safety: if a later member of a batch switched phase or published a new shared decode
+            // layout (clearing earlier sessions from active_decode_keys_), re-ensure every evicted earlier member
+            // before launch_batch submits any work.
+            if (i + 1 == n && n > 1 && engine_->plan_allocator().epoch() != epoch_before) {
+              for (size_t j = 0; j + 1 < n; ++j) {
+                Generation* earlier = gen_at(j);
+                if (earlier && earlier->unified_active() && earlier->session() &&
+                    !engine_->plan_allocator().has_active_decode_session(earlier->session()->plan_session_id())) {
+                  if (!earlier->ensure_decode_home(err)) return false;
+                }
+              }
+            }
+            return true;
+          },
           [&] {
             const bool all = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
                                                static_cast<int32_t>(n)) == 0;

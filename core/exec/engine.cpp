@@ -2,6 +2,7 @@
 #include "core/exec/engine.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -57,6 +58,14 @@
 namespace flyx {
 
 namespace {
+
+int64_t explicit_pinned_mb(const EngineOptions& opt) {
+  const auto value = interfaces::backend_opt_get(opt.backend_options, "pinned_host_mb");
+  if (value.empty()) return -1;
+  char* end = nullptr;
+  const auto mb = std::strtoll(value.c_str(), &end, 10);
+  return end && *end == '\0' && mb >= 0 ? mb : -1;
+}
 
 // The inputs each kind of quantized weight takes, PREFILL/DECODE as --activations names them (one name: the same in
 // both), e.g. "GGML blocks q8, MXFP4 experts mxfp8/q8"; empty for a model of floating-point weights alone.
@@ -804,6 +813,7 @@ bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
 bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
   // Release plans against the backend that created them, even after a failed load.
   clear_unified_runtime();
+  reset_cached_load_options();
   unified_manifest_load_ = false;
   packed_experts_at_publish_ = false;
   resource_plan_bm_ = nullptr;
@@ -837,6 +847,13 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   workspace_at_.clear();
   active_draft_weights_.clear();
   apply_environment(&opt_);
+  cached_explicit_pinned_mb_ = explicit_pinned_mb(opt_);
+  {
+    const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");
+    const std::string ep = interfaces::backend_opt_get(opt_.backend_options, "expert_path");
+    cached_allow_host_compute_ = (eh != "0" && ep != "mapped");
+    cached_force_host_compute_ = (eh == "1" || eh == "2" || ep == "hybrid");
+  }
   interfaces::VisionDeviceMode vdev = interfaces::VisionDeviceMode::kDisk;
   interfaces::VisionQuantMode vquant = interfaces::VisionQuantMode::kQ8;
   if (!interfaces::parse_vision_device(opt_.vision_device, &vdev, &opt_.vision_device, err)) return false;
@@ -951,6 +968,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
       model_ = std::move(without);
     }
   }
+  cached_decode_pool_fragment_room_ = compute_decode_pool_fragment_room();
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
   opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&
@@ -1240,6 +1258,7 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   *gpu = std::move(device);
   host_mapped_.fetch_add(plan.size.host_mapped);
   session_allocations_.fetch_add(1, std::memory_order_acq_rel);  // the caller's build lands it (Session)
+  bump_decode_state_epoch();
   return true;
 }
 
@@ -1327,11 +1346,13 @@ SessionKeep session_keep(uint64_t total, int64_t user_reserve, uint64_t live_flo
 void Engine::note_paged_owner(bool live) {
   if (live) {
     paged_owners_.fetch_add(1, std::memory_order_acq_rel);
+    bump_decode_state_epoch();
     return;
   }
   int n = paged_owners_.load(std::memory_order_acquire);
   while (n > 0 && !paged_owners_.compare_exchange_weak(n, n - 1, std::memory_order_acq_rel)) {
   }
+  bump_decode_state_epoch();
 }
 
 exec::SessionCounts Engine::session_counts() const {
@@ -1375,6 +1396,7 @@ void Engine::store_session_bills(const exec::CommittedSessionBills& bills, uint6
 void Engine::invalidate_session_bills() const {
   std::lock_guard<std::mutex> lock(session_bills_mu_);
   session_bills_.valid = false;
+  bump_decode_state_epoch();
 }
 
 exec::CommittedSessionBills Engine::committed_session_bills() const {
@@ -1702,14 +1724,6 @@ bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_star
 
 
 namespace {
-int64_t explicit_pinned_mb(const EngineOptions& opt) {
-  const auto value = interfaces::backend_opt_get(opt.backend_options, "pinned_host_mb");
-  if (value.empty()) return -1;
-  char* end = nullptr;
-  const auto mb = std::strtoll(value.c_str(), &end, 10);
-  return end && *end == '\0' && mb >= 0 ? mb : -1;
-}
-
 // Check typed options and effective backend options (environment first, last key wins).
 std::string unsupported_load_option(const EngineOptions& opt) {
   const auto value = [&](const char* key) { return interfaces::backend_opt_get(opt.backend_options, key); };
@@ -1980,6 +1994,10 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     active_draft_weights_.clear();
     clear_unified_runtime();
     plan::free_plans(api_, &plans_);
+    drafter_ = "none";
+    cached_decode_round_width_ = 0;
+    cached_widest_round_rows_ = 0;
+    cached_decode_pool_fragment_room_ = 0;
     if (bm_) {
       clear_model_placement();
       api_->close(bm_);
@@ -2126,6 +2144,8 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   drafter_ = model_->drafter();
   if (drafter_ == "none") active_draft_weights_.clear();
+  cached_decode_round_width_ = compute_unified_decode_round_width();
+  cached_widest_round_rows_ = plans_.widest_round_rows();
 
   // 3. Build un-tiered session layout and reserve VAs + probe exact packed object bytes (phase=3).
   flyx_seq_layout loaded_layout = kv_config_.layout(target_ctx);
@@ -2453,7 +2473,7 @@ bool Engine::build_load_resources(int context, const flyx_seq_layout* layout, co
   const int width = prefill_pass_rows_cap(std::min(std::max(context, 1), backend_max_prefill_rows()), geometry);
   req.rows = req.pass_rows = width;
   req.context = std::max(context, width);
-  req.speculation = drafter_ != "none" && model_->drafters() > 0;
+  req.speculation = has_drafter();
   req.kv_fp8 = opt_.kv == FLYX_KV_FP8;
   req.kv_draft = uses_kv_indexer();
   req.expert_group = default_expert_group_size();
@@ -2676,6 +2696,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       pre_decode_layout_solved = true;
       pre_decode_held_peak = pre_decode_plan.held_peak_bytes;
       steady_decode_budgets_ = pre_hreq.state.budgets;
+      bump_decode_state_epoch();
       decode_layout_published_ = !pre_decode_plan.layers.empty();
       pre_decode_plan.update_pinned_reads(session_pinned_keys_);
       for (uint64_t k : pre_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
@@ -2921,6 +2942,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // did not lock a fixed open layout (or to seed UnifiedPlanner's steady cache at load).
   // Reset any preliminary skeleton steady budget so decode layout sees live post-phase-2 memory and full cold_layer_caps.
   steady_decode_budgets_.reset();
+  bump_decode_state_epoch();
   plan::UnifiedPlan load_decode_plan;
   plan::WorkBatch load_dec_work;
   if (hardware_speeds_.valid()) {
@@ -2937,6 +2959,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       for (uint64_t k : placement.single_copy_keys) hreq.state.prev_decode_resident_keys.insert(k);
     }
     steady_decode_budgets_ = hreq.state.budgets;
+    bump_decode_state_epoch();
     hreq.speeds = &hardware_speeds_;
     hreq.expert_heat = &expert_heat_;
     hreq.work = load_dec_work;
@@ -3097,6 +3120,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       steady_decode_budgets_->device_bytes = synced_device_bytes;
       steady_decode_budgets_->pinned_bytes = synced_pinned_bytes;
       steady_decode_budgets_->ram_bytes = synced_ram_bytes;
+      bump_decode_state_epoch();
       if (dev_changed && opt_.verbose) {
         flyx_memory_info post_mi{};
         const bool have_mi = api_->memory && api_->memory(bm_, &post_mi) == 0;
@@ -3118,7 +3142,7 @@ void Engine::note_resource_phase(int phase) {
   active_resource_phase_ = phase;
 }
 
-bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err) const {
+bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fallback_ctx, std::string* err) const {
   if (!out) return false;
   *out = {};
   if (!api_ || !bm_) {
@@ -3142,14 +3166,14 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       // No loaded sessions' layout (or none sized yet while admission holds session_mu_): the budget's layout, or one
       // of the options', sized now and not kept.
       flyx_seq_layout sl = budget_.layout;
-      if (sl.max_ctx <= 0) sl = kv_config_.layout(std::max<int32_t>({opt_.max_ctx, shape.rows, 1}));
+      if (sl.max_ctx <= 0) sl = kv_config_.layout(std::max<int32_t>({opt_.max_ctx, fallback_ctx, 1}));
       std::string why;
       (void)probe_session_bills(sl, &bills, &why);  // refused: nothing pending, as a refused seq_size was before
     }
     pending = exec::pending_sessions(bills, counts.committed, exec::sessions_in_live_free(counts),
                                      counts.paged_owners > 0);
   }
-  plan::PrefillBudgetInputs in;
+  plan::PrefillBudgetInputs& in = out->base_inputs;
   flyx_memory_info mi{};
   if (api_->memory && api_->memory(bm_, &mi) != 0) {
     if (err) *err = backend_failure("backend memory query failed");
@@ -3172,7 +3196,53 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   // The pinned part comes off the RAM in compute_prefill_budgets; the rest of the sessions' host bytes (pageable) is
   // RAM too, taken off the RAM pool below: their host bytes once, never pinned and host both.
   const uint64_t pending_pageable_host = pending.host > pending.pinned ? pending.host - pending.pinned : 0;
-  bool device_wddm = false;  // WDDM memory, native or WSL2 (session_keep): the pad's floor gap and the remap pad
+
+  const SessionKeep keep =
+      session_keep(mi.total, opt_.vram_reserve, mi.reserve_floor, device_.reserve_floor, mi.granularity);
+  out->kept_reserve_bytes = keep.kept;
+  out->device_wddm = keep.wddm;
+  out->decode_pool_fragment_bytes = decode_pool_fragment_room();
+  out->explicit_pinned_mb = cached_explicit_pinned_mb_;
+  out->reclaimable_device_bytes = mi.reclaimable_device;
+  out->pending_session_device_bytes = pending.device;
+
+  if (api_->host_pinned) {
+    uint64_t usage = 0, cap = 0;
+    if (api_->host_pinned(&usage, &cap) == 0) {
+      in.pinned_usage_bytes = usage;
+      in.pinned_cap_bytes = cap;
+    }
+  }
+  in.ram_available_bytes = os::system_memory().available;
+  // The pending sessions' pageable host bytes off the RAM pool compute_prefill_budgets sums (the available figure, then
+  // the paged host bytes it adds to it), the available figure kept nonzero so the RAM stays checked.
+  if (in.ram_available_bytes > 0 && pending_pageable_host > 0) {
+    uint64_t rest = pending_pageable_host;
+    const auto take = [&rest](uint64_t* from, uint64_t keep_floor) {
+      const uint64_t t = std::min(rest, *from > keep_floor ? *from - keep_floor : 0);
+      *from -= t;
+      rest -= t;
+    };
+    take(&in.ram_available_bytes, 1);
+    take(&in.live_paged_host_bytes, 0);
+  }
+  return true;
+}
+
+bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, const plan::HandPlanShape& shape,
+                                           plan::PrefillBudgets* out, std::string* err) const {
+  if (!out) return false;
+  *out = {};
+  if (!api_ || !bm_) {
+    if (err) *err = "engine has no open backend model";
+    return false;
+  }
+  auto backend_failure = [this](std::string what) {
+    const char* le = api_->last_error ? api_->last_error() : nullptr;
+    if (le && *le) what += std::string(": ") + le;
+    return what;
+  };
+  plan::PrefillBudgetInputs in = snap.base_inputs;
   // Always keep steady headroom whatever the platform and the sessions. On WDDM / paged GPU memory, once a session
   // opens its unpaged device allocation is already subtracted from mi.free, so dropping the pad lets post-prefill
   // decode layout expand into the DXGI local-segment cliff (silent WDDM page-out thrashing and OOM on the next
@@ -3185,22 +3255,20 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   // of --vram-reserve and the device floor, and an explicit reserve above the 768 MiB WDDM allocation floor owes no
   // floor gap.
   {
-    const SessionKeep keep =
-        session_keep(mi.total, opt_.vram_reserve, mi.reserve_floor, device_.reserve_floor, mi.granularity);
-    device_wddm = keep.wddm;
-    const uint64_t kept = keep.kept;
     // A decode budget also leaves out the room its pool may take past what the plan packs
     // (decode_pool_fragment_room): the PlanAllocator lets a decode layout use it on top of this budget.
-    const uint64_t frag = shape.rows == 0 ? decode_pool_fragment_room() : 0;
-    const uint64_t pad = plan::steady_headroom_pad(kept, keep.wddm, shape.rows == 0) + frag;
+    const uint64_t frag = shape.rows == 0 ? snap.decode_pool_fragment_bytes : 0;
+    const uint64_t pad = plan::steady_headroom_pad(snap.kept_reserve_bytes, snap.device_wddm, shape.rows == 0) + frag;
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
     if (opt_.verbose && shape.rows == 0)
       log::info("flyx: steady decode budget: free %.1f MiB paged_device %.1f MiB reclaimable %.1f MiB reserve "
                 "kept %.1f MiB pending sessions %.1f MiB (steady pad %.1f MiB)",
-                double(mi.free) / double(1ull << 20), double(mi.paged_device) / double(1ull << 20),
-                double(mi.reclaimable_device) / double(1ull << 20), double(kept) / double(1ull << 20),
-                double(pending.device) / double(1ull << 20), double(pad) / double(1ull << 20));
+                double(in.device_free_bytes) / double(1ull << 20),
+                double(in.live_paged_pool_device_bytes) / double(1ull << 20),
+                double(snap.reclaimable_device_bytes) / double(1ull << 20),
+                double(snap.kept_reserve_bytes) / double(1ull << 20),
+                double(snap.pending_session_device_bytes) / double(1ull << 20), double(pad) / double(1ull << 20));
   }
 
   uint64_t carried_in_arena_bytes = 0;
@@ -3261,34 +3329,23 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       // Lowering a new temporary prefill plan releases any previously cached temporary plan first.
       const uint64_t prev_ws = unified_prefill_plans_.empty() ? 0 : unified_prefill_plan_ws_bytes_;
       in.pending_prefill_carried_device_bytes =
-          plan::prefill_workspace_growth(ws_bytes, prev_ws, device_wddm);
+          plan::prefill_workspace_growth(ws_bytes, prev_ws, snap.device_wddm);
     }
   }
 
-  if (api_->host_pinned) {
-    uint64_t usage = 0, cap = 0;
-    if (api_->host_pinned(&usage, &cap) == 0) {
-      in.pinned_usage_bytes = usage;
-      in.pinned_cap_bytes = cap;
-    }
-  }
-  in.ram_available_bytes = os::system_memory().available;
-  // The pending sessions' pageable host bytes off the RAM pool compute_prefill_budgets sums (the available figure, then
-  // the paged host bytes it adds to it), the available figure kept nonzero so the RAM stays checked.
-  if (in.ram_available_bytes > 0 && pending_pageable_host > 0) {
-    uint64_t rest = pending_pageable_host;
-    const auto take = [&rest](uint64_t* from, uint64_t keep) {
-      const uint64_t t = std::min(rest, *from > keep ? *from - keep : 0);
-      *from -= t;
-      rest -= t;
-    };
-    take(&in.ram_available_bytes, 1);
-    take(&in.live_paged_host_bytes, 0);
-  }
   *out = plan::compute_prefill_budgets(in);
-  out->pinned_bytes = plan::pinned_budget_limit(out->pinned_bytes, explicit_pinned_mb(opt_));
+  out->pinned_bytes = plan::pinned_budget_limit(out->pinned_bytes, snap.explicit_pinned_mb);
   out->carried_prefill_bytes = carried_in_arena_bytes;
   return true;
+}
+
+bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err) const {
+  PrefillBudgetSnapshot snap;
+  if (!capture_prefill_budget_snapshot(&snap, shape.rows, err)) {
+    if (out) *out = {};
+    return false;
+  }
+  return prefill_budgets_from_snapshot(snap, shape, out, err);
 }
 
 
@@ -3427,11 +3484,50 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
       prefill_pass_rows_cap(backend_max_prefill_rows(), load_kv_geometry_.get().get());
   // Live memory adds the entire reusable pool back. Keep other sessions' mapped pages
   // out of that credit, including while a prefill is split into independently priced passes.
-  const auto available = [this, session_id](plan::PrefillBudgets b, int64_t end) {
+  struct SolveBudgetScope {
+    bool active = false;
+    bool snap_captured = false;
+    bool snap_ok = false;
+    PrefillBudgetSnapshot snap{};
+    struct KvEntry {
+      int64_t end = 0;
+      bool ok = false;
+      flyx_kv_pool_usage usage{};
+    };
+    std::array<KvEntry, 4> kv_cache{};
+    size_t kv_count = 0;
+    void reset(bool on) {
+      active = on;
+      snap_captured = false;
+      snap_ok = false;
+      kv_count = 0;
+    }
+  };
+  auto solve_scope = std::make_shared<SolveBudgetScope>();
+  const auto available = [this, session_id, solve_scope](plan::PrefillBudgets b, int64_t end) {
     if (!session_id || !api_->kv_pool_usage) return b;
     flyx_kv_pool_usage usage{};
-    if (api_->kv_pool_usage(bm_, session_id, end, &usage) != 0)
-      return plan::PrefillBudgets{1, 1, 1};
+    bool ok = false;
+    if (solve_scope->active) {
+      bool found = false;
+      for (size_t i = 0; i < solve_scope->kv_count; ++i) {
+        if (solve_scope->kv_cache[i].end == end) {
+          ok = solve_scope->kv_cache[i].ok;
+          usage = solve_scope->kv_cache[i].usage;
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        ok = (api_->kv_pool_usage(bm_, session_id, end, &usage) == 0);
+        if (solve_scope->kv_count < solve_scope->kv_cache.size()) {
+          solve_scope->kv_cache[solve_scope->kv_count++] = {end, ok, usage};
+        }
+      }
+    } else {
+      ok = (api_->kv_pool_usage(bm_, session_id, end, &usage) == 0);
+    }
+    if (!ok) return plan::PrefillBudgets{1, 1, 1};
     // Zero is the solver's unlimited sentinel. An exhausted pool must still constrain a solve.
     auto deduct = [](uint64_t& room, uint64_t used) {
       if (room) room = room > used ? room - used : 1;
@@ -3443,12 +3539,27 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     deduct(b.ram_bytes, usage.other_pageable);
     return b;
   };
-  ctx.snapshot_state = [this, snapshot_max_prefill_rows, available](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
+  const auto budget_for = [this, solve_scope](const plan::HandPlanShape& sh, plan::PrefillBudgets* out) -> bool {
+    if (solve_scope->active) {
+      if (!solve_scope->snap_captured) {
+        solve_scope->snap_ok = capture_prefill_budget_snapshot(&solve_scope->snap, sh.rows, nullptr);
+        solve_scope->snap_captured = true;
+      }
+      if (!solve_scope->snap_ok) return false;
+      return prefill_budgets_from_snapshot(solve_scope->snap, sh, out, nullptr);
+    }
+    return prefill_budgets(sh, out, nullptr);
+  };
+  const bool pageable_weights_only = (cached_explicit_pinned_mb_ == 0);
+  ctx.decode_state_epoch = [this]() -> uint64_t { return decode_state_epoch(); };
+  ctx.set_prefill_budget_scope = [solve_scope](bool active) { solve_scope->reset(active); };
+  ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, available,
+                        budget_for](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
     plan::RuntimeStateSnapshot st;
     st.active_classes_mask = resource_active_classes_mask_;
     st.vmm_cost = resource_vmm_cost_;
     st.max_prefill_rows = snapshot_max_prefill_rows;
-    st.pageable_weights_only = explicit_pinned_mb(opt_) == 0;
+    st.pageable_weights_only = pageable_weights_only;
     st.decode_streamed_weights = opt_.decode_stream;
     st.decode_stream_all = opt_.decode_stream && opt_.decode_stream_all;
     st.min_shape_rows = 512;
@@ -3473,13 +3584,13 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
       sh.rows = work.is_decode_round ? 0 : std::max(work.rows, 1);
       sh.pass_rows = sh.rows;
       plan::PrefillBudgets b;
-      if (prefill_budgets(sh, &b, nullptr)) st.budgets = available(b, work.post_ctx());
+      if (budget_for(sh, &b)) st.budgets = available(b, work.post_ctx());
     }
     return st;
   };
-  ctx.budget_for_shape = [this, available, prefill_end](const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
+  ctx.budget_for_shape = [available, budget_for, prefill_end](const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
     plan::PrefillBudgets b;
-    if (prefill_budgets(sh, &b, nullptr)) return available(b, prefill_end);
+    if (budget_for(sh, &b)) return available(b, prefill_end);
     return std::nullopt;
   };
   ctx.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
@@ -3487,8 +3598,8 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   return ctx;
 }
 
-int Engine::unified_decode_round_width() const {
-  if (!model_ || drafter() == "none" || model_->drafters() == 0) return 0;
+int Engine::compute_unified_decode_round_width() const {
+  if (!has_drafter()) return 0;
   if (opt_.width > 0) return opt_.width;
   int max_w = 0;
   for (size_t i = 0; i < plans_.widths.size() && i < plans_.drafters.size(); ++i) {
@@ -3497,7 +3608,9 @@ int Engine::unified_decode_round_width() const {
   return std::min(max_w, 4);
 }
 
-uint64_t Engine::decode_pool_fragment_room() const {
+int Engine::unified_decode_round_width() const { return cached_decode_round_width_; }
+
+uint64_t Engine::compute_decode_pool_fragment_room() const {
   if (!model_) return 0;
   const flyx_model_desc& d = model_->desc();
   std::vector<uint64_t> largest;  // per routed block: an expert's bytes (its share of each expert tensor)
@@ -3512,6 +3625,8 @@ uint64_t Engine::decode_pool_fragment_room() const {
   }
   return plan::decode_pool_fragment_bytes(largest);
 }
+
+uint64_t Engine::decode_pool_fragment_room() const { return cached_decode_pool_fragment_room_; }
 
 int Engine::default_expert_group_size() const {
   if (hand_plan_) return hand_plan_->expert_group_size > 0 ? hand_plan_->expert_group_size : 8;
@@ -3613,19 +3728,17 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.pos_begin = std::max<int64_t>(pos_begin, 0);
   wb.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
   wb.session_id = session_id;
-  wb.round_width = unified_decode_round_width();
-  wb.widest_round_rows = plans_.widest_round_rows();
+  wb.round_width = cached_decode_round_width_;
+  wb.widest_round_rows = cached_widest_round_rows_;
   wb.is_decode_round = is_decode_round;
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   wb.kv_draft = uses_kv_indexer();
   wb.force_kv_indexed = kv_config_.force_indexed();
   wb.kv_indexer = kv_config_.indexer;
-  wb.speculation = (model_ != nullptr && drafter() != "none" && model_->drafters() > 0);
+  wb.speculation = has_drafter();
   wb.expert_group_size = default_expert_group_size();
-  const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");
-  const std::string ep = interfaces::backend_opt_get(opt_.backend_options, "expert_path");
-  wb.allow_host_compute = (eh != "0" && ep != "mapped");
-  wb.force_host_compute = (eh == "1" || eh == "2" || ep == "hybrid");
+  wb.allow_host_compute = cached_allow_host_compute_;
+  wb.force_host_compute = cached_force_host_compute_;
   return wb;
 }
 

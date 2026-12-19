@@ -4149,6 +4149,183 @@ void test_decode_bucket_transitions() {
   CHECK(w.decode_bucket_end(INT64_MAX, INT64_MAX) == INT64_MAX);
 }
 
+// Solo and multi-session batched steady decode fast path: skips snapshot_state() and full re-plan on steady rounds
+// when decode_state_epoch matches, and still invalidates cleanly on phase switch, bucket crossing, heat rebalance,
+// speeds version bump, decode_state_epoch bump, planner cache clear, and multi-session layout eviction.
+void test_solo_and_batched_steady_decode_skips_snapshot_state() {
+  auto model = make_synthetic_model();
+  HardwareSpeeds speeds = make_test_speeds();
+  ExpertHeatTable heat;
+  UnifiedPlanner planner;
+  PlanAllocator allocator;
+  MockBackendState mock_bm{};
+  flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
+
+  uint64_t state_epoch = 1;
+  uint64_t snapshot_calls = 0;
+  uint64_t device_bytes = 1900ull << 20;
+
+  auto make_ctx = [&]() {
+    LoopContext lctx;
+    lctx.api = &mock_api;
+    lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
+    lctx.model = &model;
+    lctx.planner = &planner;
+    lctx.allocator = &allocator;
+    lctx.speeds = &speeds;
+    lctx.expert_heat = &heat;
+    lctx.model_name = "synthetic_moe";
+    lctx.decode_state_epoch = [&]() { return state_epoch; };
+    lctx.snapshot_state = [&](const WorkBatch&) {
+      ++snapshot_calls;
+      RuntimeStateSnapshot st;
+      st.budgets.device_bytes = device_bytes;
+      st.budgets.pinned_bytes = 4096ull << 20;
+      st.budgets.ram_bytes = 8192ull << 20;
+      st.decode_budgets = st.budgets;
+      st.active_classes_mask = ~0u;
+      st.allow_layer_by_layer = true;
+      st.include_lent_in_arena = true;
+      return st;
+    };
+    return lctx;
+  };
+
+  auto make_dec_work = [](uint64_t sid, int64_t pos) {
+    WorkBatch w;
+    w.rows = 1;
+    w.pos_begin = pos;
+    w.max_ctx = 16384;
+    w.session_id = sid;
+    w.is_decode_round = true;
+    w.allow_host_compute = true;
+    return w;
+  };
+
+  // --- 1. Solo decode steady-state fast path ---
+  UnifiedExecutionLoop loop1;
+  SessionBinding sb1;
+  sb1.session_id = 1;
+  sb1.context_cap = 16384;
+  loop1.bind(make_ctx(), sb1);
+
+  WorkBatch pf1 = make_dec_work(1, 0);
+  pf1.is_decode_round = false;
+  pf1.rows = 512;
+  CHECK(loop1.prepare_step(pf1).ok);
+  CHECK(mock_bm.set_plan_calls == 1 && allocator.active_phase() == 0);
+
+  // Initial decode home publish (records steady_decode_).
+  const PreparedStep home1 = loop1.prepare_step(make_dec_work(1, 512));
+  CHECK(home1.ok && !home1.allocated.already_active && allocator.active_phase() == 1);
+  CHECK(mock_bm.set_plan_calls == 2);
+
+  // 10 steady solo decode rounds inside the same 4K bucket: 0 snapshot_state calls, 0 publishes!
+  const uint64_t snaps_before_solo = snapshot_calls;
+  const uint64_t borrowed_before_solo = loop1.borrowed_decode_launches();
+  const uint64_t fast_before_solo = loop1.steady_fast_path_hits();
+  for (int i = 0; i < 10; ++i) {
+    const PreparedExecution exec = loop1.prepare_decode_launch(make_dec_work(1, 513 + i));
+    CHECK(exec.ok && exec.already_active && exec.phase == 1);
+  }
+  CHECK(snapshot_calls == snaps_before_solo);
+  CHECK(mock_bm.set_plan_calls == 2);
+  CHECK(loop1.borrowed_decode_launches() == borrowed_before_solo + 10);
+  CHECK(loop1.steady_fast_path_hits() == fast_before_solo + 10);
+
+  // Bucket crossing triggers snapshot_state + replan.
+  const uint64_t snaps_before_bucket = snapshot_calls;
+  const PreparedExecution bucket_cross = loop1.prepare_decode_launch(make_dec_work(1, 4096));
+  CHECK(bucket_cross.ok && snapshot_calls == snaps_before_bucket + 1);
+
+  // Steady rounds inside the new bucket again skip snapshot_state.
+  const uint64_t snaps_in_bucket2 = snapshot_calls;
+  for (int i = 0; i < 5; ++i) {
+    const PreparedExecution exec = loop1.prepare_decode_launch(make_dec_work(1, 4100 + i));
+    CHECK(exec.ok && exec.already_active);
+  }
+  CHECK(snapshot_calls == snaps_in_bucket2);
+
+  // Mid-decode heat rebalance (heat version bump) triggers snapshot_state + replan.
+  const uint64_t snaps_before_heat = snapshot_calls;
+  std::vector<uint64_t> counts(64, 0);
+  counts[63] = 500;
+  CHECK(heat.observe_active_decode(2, counts));
+  CHECK(loop1.prepare_decode_launch(make_dec_work(1, 4105)).ok);
+  CHECK(snapshot_calls == snaps_before_heat + 1);
+
+  // Speeds version bump triggers snapshot_state.
+  const uint64_t snaps_before_speeds = snapshot_calls;
+  ++speeds.version;
+  CHECK(loop1.prepare_decode_launch(make_dec_work(1, 4106)).ok);
+  CHECK(snapshot_calls == snaps_before_speeds + 1);
+
+  // decode_state_epoch bump triggers snapshot_state.
+  const uint64_t snaps_before_epoch = snapshot_calls;
+  ++state_epoch;
+  CHECK(loop1.prepare_decode_launch(make_dec_work(1, 4107)).ok);
+  CHECK(snapshot_calls == snaps_before_epoch + 1);
+
+  // Phase switch (prefill -> decode) triggers snapshot_state and re-publish.
+  const int calls_before_pf = mock_bm.set_plan_calls;
+  CHECK(loop1.prepare_step(pf1).ok);
+  CHECK(allocator.active_phase() == 0 && mock_bm.set_plan_calls == calls_before_pf + 1);
+  const uint64_t snaps_before_return = snapshot_calls;
+  const PreparedExecution returned = loop1.prepare_decode_launch(make_dec_work(1, 4108));
+  CHECK(returned.ok && !returned.already_active && allocator.active_phase() == 1);
+  CHECK(snapshot_calls == snaps_before_return + 1);
+  CHECK(mock_bm.set_plan_calls == calls_before_pf + 2);
+
+  // --- 2. Multi-session batched decode steady-state fast path (try_steady_decode_launch) ---
+  UnifiedExecutionLoop loop2;
+  SessionBinding sb2;
+  sb2.session_id = 2;
+  sb2.context_cap = 16384;
+  loop2.bind(make_ctx(), sb2);
+
+  // Bind session 2 at the same decode bucket as session 1 (4108) so both share identical phase=1 decode weights
+  // and session 1 remains active in active_decode_keys_.
+  const int calls_before_s2 = mock_bm.set_plan_calls;
+  CHECK(loop2.prepare_step(make_dec_work(2, 4108)).ok);
+  CHECK(mock_bm.set_plan_calls == calls_before_s2 + 1);
+  CHECK(allocator.has_active_decode_session(1) && allocator.has_active_decode_session(2));
+
+  // Batch round 1: session 1 sees allocator epoch changed by session 2's bind, verifies once against
+  // active_decode_keys_ with 0 publishes, and refreshes its steady cache; session 2 hits steady cache immediately.
+  const auto b1_s1 = loop1.try_steady_decode_launch(make_dec_work(1, 4108));
+  const auto b1_s2 = loop2.try_steady_decode_launch(make_dec_work(2, 4108));
+  CHECK(b1_s1 && b1_s1->ok && b1_s1->already_active);
+  CHECK(b1_s2 && b1_s2->ok && b1_s2->already_active);
+  CHECK(mock_bm.set_plan_calls == calls_before_s2 + 1);
+
+  // Batch rounds 2..10: BOTH sessions skip snapshot_state() completely and do 0 backend publishes!
+  const uint64_t snaps_before_batch = snapshot_calls;
+  for (int r = 0; r < 9; ++r) {
+    const auto r1 = loop1.try_steady_decode_launch(make_dec_work(1, 4109 + r));
+    const auto r2 = loop2.try_steady_decode_launch(make_dec_work(2, 4109 + r));
+    CHECK(r1 && r1->ok && r1->already_active);
+    CHECK(r2 && r2->ok && r2->already_active);
+  }
+  CHECK(snapshot_calls == snaps_before_batch);
+  CHECK(mock_bm.set_plan_calls == calls_before_s2 + 1);
+
+  // Bucket crossing on session 2 returns nullopt (forces fallback to full ensure_decode_home).
+  CHECK(!loop2.try_steady_decode_launch(make_dec_work(2, 8192)).has_value());
+
+  // Publishing a different shared decode weight layout on session 2 evicts session 1 from active_decode_keys_,
+  // so session 1's try_steady_decode_launch returns nullopt and forces full re-bind before batch launch.
+  device_bytes = 1400ull << 20;
+  ++state_epoch;
+  CHECK(loop2.prepare_step(make_dec_work(2, 8192)).ok);
+  CHECK(!allocator.has_active_decode_session(1) && allocator.has_active_decode_session(2));
+  CHECK(!loop1.try_steady_decode_launch(make_dec_work(1, 4120)).has_value());
+
+  // Phase switch to prefill causes both sessions' try_steady_decode_launch to return nullopt.
+  CHECK(loop1.prepare_step(pf1).ok && allocator.active_phase() == 0);
+  CHECK(!loop1.try_steady_decode_launch(make_dec_work(1, 4120)).has_value());
+  CHECK(!loop2.try_steady_decode_launch(make_dec_work(2, 8195)).has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -4191,5 +4368,6 @@ int main() {
   test_r6_amortization_policy_keys_home_and_wide();
   test_r6_policy_flip_changes_home_choice();
   test_r6_home_key_reads_rates_through_version_band();
+  test_solo_and_batched_steady_decode_skips_snapshot_state();
   return flyx::test::finish("unified_execution_loop_test");
 }

@@ -1305,7 +1305,7 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
   sb.pos_begin = pos_begin;
   sb.kv_fp8 = (e.options().kv == FLYX_KV_FP8);
   sb.kv_draft = e.uses_kv_indexer();
-  sb.speculation = (e.drafter() != "none" && e.model().drafters() > 0);
+  sb.speculation = e.has_drafter();
   sb.expert_group_size = e.default_expert_group_size();
   // The geometry the session's sequence was made with, frozen there (null: the static sizing); never asked again
   // here.  Bound only on the unified manifest load, whose manifests are sized from it: any other load keeps the
@@ -1374,6 +1374,25 @@ void Generation::unified_bind_session(int pos_begin) {
   unified_replan_due_ = false;
   previous_routes_ = {};
   pending_rebalance_transfer_ms_.reset();
+}
+
+bool Generation::ensure_batch_decode_home(std::string* err) {
+  if (!unified_active_) return true;
+  std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
+  const int64_t live_pos =
+      std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
+  if (unified_decode_bucket_pos_ > 0 && !unified_replan_due_ && !pending_rebalance_transfer_ms_ &&
+      unified_decode_replan_at_ > 0 && live_pos < unified_decode_replan_at_ &&
+      e_->plan_allocator().active_phase() == 1 &&
+      e_->plan_allocator().has_active_decode_session(s_->plan_session_id())) {
+    if (const auto prep = unified_loop_.try_steady_decode_launch(
+            unified_work_batch(1, unified_decode_bucket_pos_, true));
+        prep && prep->ok && prep->already_active) {
+      e_->note_resource_phase(prep->phase);
+      return true;
+    }
+  }
+  return ensure_decode_home(err);
 }
 
 bool Generation::ensure_decode_home(std::string* err) {

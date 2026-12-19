@@ -337,6 +337,11 @@ class Engine {
   const interfaces::Model& model() const { return *model_; }
   // The drafters in use ("mtp+dflash2", "none").
   const char* drafter() const { return drafter_.c_str(); }
+  // Whether a drafter is active on this engine (compares string values, never const char* pointers).
+  bool has_drafter() const {
+    return model_ != nullptr && !drafter_.empty() && drafter_ != "none" && opt_.drafter != "none" &&
+           model_->drafters() > 0;
+  }
   // Effective drafter weight precision ("nvfp4", "q8", "exact"; empty when no neural drafter is active).
   const std::string& draft_weights() const { return active_draft_weights_; }
   // Automatic VRAM-saving adjustments applied during load() (empty when requested settings fit as-is).
@@ -376,11 +381,13 @@ class Engine {
     std::lock_guard lock(generations_mu_);
     generations_.fetch_add(1);
     generation_epoch_.fetch_add(1);
+    bump_decode_state_epoch();
   }
   void generation_ended() const {
     std::lock_guard lock(generations_mu_);
     generations_.fetch_sub(1);
     generation_epoch_.fetch_add(1);
+    bump_decode_state_epoch();
   }
   // Runs f where the caller's generation is the engine's only one, and no other begins until f returns (one that
   // begins on another thread waits for it). Skip f when another generation is active.
@@ -443,6 +450,13 @@ class Engine {
   int32_t image_full_embeds(const interfaces::ImageInput& img, int max_tokens, int32_t n_embeds) const;
   // Tests: the cache's eviction of every encoded image, the budgets capped images got kept.
   void drop_encoded_images_for_test() const { vision_cache_.clear_embeddings(); }
+  // Tests: override drafter name/option on a loaded engine (e.g. "none" while model_->drafters() > 0) and refresh
+  // the cached decode round width.
+  void set_drafter_for_test(std::string drafter, std::string opt_drafter = {}) {
+    drafter_ = std::move(drafter);
+    opt_.drafter = std::move(opt_drafter);
+    cached_decode_round_width_ = compute_unified_decode_round_width();
+  }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.
   int prefill_align() const { return prefill_align_; }
   // Rows per prefill pass: the option, as a multiple of prefill_align().
@@ -534,7 +548,26 @@ class Engine {
   void clear_unified_runtime();
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
+  // Shape-independent driver/OS memory facts captured once per prefill solve scope so evaluating multiple candidate
+  // shapes only queries shape-dependent prefill_carried_workspace(sh) and pure arithmetic.
+  struct PrefillBudgetSnapshot {
+    plan::PrefillBudgetInputs base_inputs{};
+    uint64_t kept_reserve_bytes = 0;
+    bool device_wddm = false;
+    uint64_t decode_pool_fragment_bytes = 0;
+    int64_t explicit_pinned_mb = -1;
+    uint64_t reclaimable_device_bytes = 0;
+    uint64_t pending_session_device_bytes = 0;
+  };
+  bool capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fallback_ctx = 0,
+                                       std::string* err = nullptr) const;
+  bool prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, const plan::HandPlanShape& shape,
+                                     plan::PrefillBudgets* out, std::string* err = nullptr) const;
   bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
+  // O(1) epoch of engine-owned decode snapshot inputs (0 when steady_decode_budgets_ is unset).
+  uint64_t decode_state_epoch() const {
+    return steady_decode_budgets_ ? decode_state_epoch_.load(std::memory_order_acquire) : 0;
+  }
   // Admits a prepared request on `s`: opens its request boundary under admission's lock.  No result means the caller
   // should retry admission.
   std::optional<int> open_request(Session& s, bool wait);
@@ -591,7 +624,10 @@ class Engine {
   exec::SessionCounts session_counts() const;
   // Fixed session prices cached per layout and sizing epoch.
   exec::CommittedSessionBills committed_session_bills() const;
-  void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
+  void release_mapped(uint64_t bytes) {
+    host_mapped_.fetch_sub(bytes);
+    bump_decode_state_epoch();
+  }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
   // The host memory the open's split put the model in (the estimate's offloaded weights, pinned and pageable, a PLE
@@ -703,9 +739,28 @@ class Engine {
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   bool has_full_width_sample_ = true;
   int unmerged_chunk_ = 0;  // The load's own chunk where wider passes join it (prefill_base()).
+  int compute_unified_decode_round_width() const;
+  uint64_t compute_decode_pool_fragment_room() const;
+  void bump_decode_state_epoch() const { decode_state_epoch_.fetch_add(1, std::memory_order_release); }
+  void reset_cached_load_options() {
+    drafter_ = "none";
+    cached_allow_host_compute_ = true;
+    cached_force_host_compute_ = false;
+    cached_explicit_pinned_mb_ = -1;
+    cached_decode_round_width_ = 0;
+    cached_widest_round_rows_ = 0;
+    cached_decode_pool_fragment_room_ = 0;
+  }
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
+  bool cached_allow_host_compute_ = true;
+  bool cached_force_host_compute_ = false;
+  int64_t cached_explicit_pinned_mb_ = -1;
+  int cached_decode_round_width_ = 0;
+  int cached_widest_round_rows_ = 0;
+  uint64_t cached_decode_pool_fragment_room_ = 0;
+  mutable std::atomic<uint64_t> decode_state_epoch_{1};
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)

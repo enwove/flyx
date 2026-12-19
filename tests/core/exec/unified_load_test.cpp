@@ -7,11 +7,13 @@
 #include <string>
 
 #include "core/exec/engine.h"
+#include "core/exec/generation.h"
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
 #include "core/plan/hand_plan.h"
 #include "core/resources/core_ledger.h"
+#include "core/session/session.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -588,6 +590,141 @@ int main(int argc, char** argv) {
     probe.seq_kv_geometry = orig_seq_kv_geometry;
     probe.kv_pool_usage = orig_kv_pool_usage;
     probe.place_weights = orig_place_weights;
+  }
+
+  // Drafter "none" string-comparison fix (not pointer equality) and cached WorkBatch flags:
+  // Even when model_->drafters() > 0 and drafter round plans exist, drafter() == "none" / opt.drafter == "none"
+  // must yield speculation == false and round_width == 0.
+  {
+    auto e = std::make_unique<Engine>();
+    EngineOptions mtp_opts = o;
+    mtp_opts.backend = "cpu_ref";
+    mtp_opts.speculative = true;
+    mtp_opts.drafter = "mtp";
+    mtp_opts.width = 3;
+    mtp_opts.backend_options.clear();
+    err.clear();
+    const bool loaded = e->load(argv[1], mtp_opts, &err);
+    check(loaded, "load tiny model with MTP drafter: " + err);
+    if (loaded) {
+      Session s(e.get());
+      check(s.init(&err), "session init for drafter check: " + err);
+      check(e->model().drafters() > 0, "tiny model exposes MTP drafter");
+      check(e->has_drafter(), "has_drafter() true when MTP active");
+      const plan::WorkBatch wb_on = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
+      const interfaces::SessionBinding sb_on = unified_session_binding(*e, s, 0);
+      check(wb_on.speculation && wb_on.round_width == 3 && sb_on.speculation,
+            "active drafter enables speculation and round_width");
+      check(wb_on.allow_host_compute && !wb_on.force_host_compute,
+            "default backend_options sets allow_host_compute=true, force_host_compute=false");
+
+      // Override drafter to "none" while model_->drafters() > 0 (pointer != literal "none"):
+      // the buggy pointer comparison `drafter() == "none"` / `!= "none"` would fail every check below.
+      e->set_drafter_for_test("none", "none");
+      check(e->model().drafters() > 0, "model_->drafters() remains > 0 during drafter==none check");
+      check(!e->has_drafter(), "has_drafter() false when drafter==none with model_->drafters() > 0");
+      check(e->unified_decode_round_width() == 0,
+            "unified_decode_round_width() == 0 when drafter==none with model_->drafters() > 0");
+      const plan::WorkBatch wb_off = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
+      const interfaces::SessionBinding sb_off = unified_session_binding(*e, s, 0);
+      check(!wb_off.speculation && wb_off.round_width == 0 && !sb_off.speculation,
+            "drafter==none yields speculation==false and round_width==0 despite model_->drafters() > 0");
+    }
+
+    // Real load with opt.drafter = "none" and cached expert_hybrid option parsing on unified-probe.
+    EngineOptions eh0_opts = o;
+    eh0_opts.backend = "unified-probe";
+    eh0_opts.speculative = true;
+    eh0_opts.drafter = "none";
+    eh0_opts.backend_options = "expert_hybrid=0";
+    check(e->load(argv[1], eh0_opts, &err), "load tiny model with opt.drafter=none, expert_hybrid=0: " + err);
+    const plan::WorkBatch wb_eh0 = e->make_unified_work_batch(1, 0, true, 0);
+    check(!e->has_drafter() && !wb_eh0.speculation && wb_eh0.round_width == 0,
+          "real load with opt.drafter=none yields speculation==false and round_width==0");
+    check(!wb_eh0.allow_host_compute && !wb_eh0.force_host_compute,
+          "cached expert_hybrid=0 sets allow_host_compute=false, force_host_compute=false");
+
+    EngineOptions eh1_opts = eh0_opts;
+    eh1_opts.backend_options = "expert_hybrid=1";
+    check(e->load(argv[1], eh1_opts, &err), "load tiny model with expert_hybrid=1: " + err);
+    const plan::WorkBatch wb_eh1 = e->make_unified_work_batch(1, 0, true, 0);
+    check(wb_eh1.allow_host_compute && wb_eh1.force_host_compute,
+          "cached expert_hybrid=1 sets allow_host_compute=true, force_host_compute=true");
+  }
+
+  // Prefill budget snapshot: api_->memory is queried ONCE across multiple candidate shapes in a single prepare_step,
+  // and queried fresh on a subsequent prepare_step.
+  {
+    static int s_memory_calls = 0;
+    static int s_ws_calls = 0;
+    const auto orig_memory = probe.memory;
+    const auto orig_prefill_ws = probe.prefill_workspace;
+    const auto orig_carried_ws = probe.prefill_carried_workspace;
+    probe.memory = [](flyx_bmodel*, flyx_memory_info* out) {
+      ++s_memory_calls;
+      *out = {};
+      out->total = 16ull << 30;
+      out->free = 12ull << 30;
+      out->granularity = 2ull << 20;
+      return 0;
+    };
+    probe.prefill_workspace = [](flyx_bmodel*, const flyx_program* prog, uint64_t* ws, uint64_t* cpr) {
+      ++s_ws_calls;
+      const uint64_t rows = prog && prog->max_rows > 0 ? uint64_t(prog->max_rows) : 1ull;
+      if (ws) *ws = rows * 4096ull;
+      if (cpr) *cpr = 4096ull;
+      return 0;
+    };
+    probe.prefill_carried_workspace = probe.prefill_workspace;
+
+    auto e = std::make_unique<Engine>();
+    EngineOptions snap_opts = o;
+    snap_opts.backend = "unified-probe";
+    snap_opts.max_ctx = 1024;
+    err.clear();
+    const bool ok = e->load(argv[1], snap_opts, &err);
+    check(ok, "load unified-probe for prefill budget snapshot test: " + err);
+    if (ok && e->unified_loop_available()) {
+      Session s(e.get());
+      check(s.init(&err), "session init for prefill budget snapshot test: " + err);
+      exec::UnifiedExecutionLoop loop;
+      loop.bind(e->make_unified_loop_context(s.plan_session_id(), 512), unified_session_binding(*e, s, 0));
+
+      plan::WorkBatch wb = e->make_unified_work_batch(512, 0, /*is_decode_round=*/false, s.plan_session_id());
+      exec::PrefillPreview preview;
+      preview.candidates = {
+          {512, interfaces::ManifestOrder::pass_by_pass, 0, 128},
+          {512, interfaces::ManifestOrder::pass_by_pass, 0, 256},
+          {512, interfaces::ManifestOrder::pass_by_pass, 0, 512},
+          {512, interfaces::ManifestOrder::layer_by_layer, 128, 512},
+      };
+      s_memory_calls = 0;
+      s_ws_calls = 0;
+      const exec::PreparedStep p1 = loop.prepare_step(wb, {}, &preview);
+      check(p1.ok, "prefill preview with 4 candidate shapes succeeded: " + p1.error);
+      check(preview.evaluated_shapes.size() >= 3,
+            "prefill preview evaluated multiple candidate shapes (" + std::to_string(preview.evaluated_shapes.size()) + ")");
+      check(s_memory_calls == 1,
+            "api_->memory queried exactly once across all candidate shapes in a single prepare_step (got " +
+                std::to_string(s_memory_calls) + ")");
+      check(s_ws_calls >= 3,
+            "shape-dependent prefill_workspace still queried per candidate shape (got " + std::to_string(s_ws_calls) + ")");
+
+      // A second prepare_step captures a fresh snapshot (queries api_->memory once more).
+      const exec::PreparedStep p2 = loop.prepare_step(wb, {}, &preview);
+      check(p2.ok && s_memory_calls == 2,
+            "second prepare_step refreshes api_->memory snapshot once (got " + std::to_string(s_memory_calls) + ")");
+
+      // Full prepare_step (including Stage 3 PlanAllocator::prepare live budget check) also queries api_->memory once.
+      s_memory_calls = 0;
+      const exec::PreparedStep p3 = loop.prepare_step(wb);
+      check(p3.ok && s_memory_calls == 1,
+            "full prepare_step (plan + allocate) queries api_->memory exactly once (got " +
+                std::to_string(s_memory_calls) + ")");
+    }
+    probe.memory = orig_memory;
+    probe.prefill_workspace = orig_prefill_ws;
+    probe.prefill_carried_workspace = orig_carried_ws;
   }
   return test::finish("unified_load");
 }

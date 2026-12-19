@@ -104,6 +104,11 @@ class PlanAllocator {
   //     through api->set_resource_plan. Any refusal before that call is PrepareFailure::rejected.
   PreparedExecution prepare(const AllocateRequest& req);
 
+  // Zero-publish, allocation-free check for an already-active phase=1 decode plan (matches_active). Returns true and
+  // fills *out (ok=true, already_active=true) when the bound state already matches `req`; returns false with no side
+  // effects when a compile or publish is required.
+  bool try_active_decode(const AllocateRequest& req, PreparedExecution* out);
+
   // Reset all cached compiled plans, seeded keys and bound state (model reload / close).
   void clear();
 
@@ -143,6 +148,10 @@ class PlanAllocator {
   void fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts = false) const;
 
   void fill_decode_identity(plan::RuntimeStateSnapshot* st) const;
+  void fill_decode_identity(plan::RuntimeStateSnapshot* st, uint64_t session_id) const;
+  bool has_active_decode_session(uint64_t session_id) const noexcept;
+  uint64_t active_decode_layout_hash(uint64_t session_id) const noexcept;
+  uint64_t active_decode_resident_hash(uint64_t session_id) const noexcept;
   uint64_t last_decode_resident_hash() const { return last_decode_resident_hash_; }
 
   int active_phase() const { return active_phase_; }
@@ -234,13 +243,17 @@ class PlanAllocator {
     bool recheck_peaks = false;      // checked against live budgets before every bind (every prefill pass)
     plan::WalkResult peaks;          // scalar peak fields only (no steps)
     plan::HandPlanShape pass_shape;  // the compiled pass's actual shape (budget query)
+    uint64_t last_used = 0;          // LRU recency stamp (PlanAllocator::lru_clock_)
   };
 
   static constexpr int64_t kAnyPos = std::numeric_limits<int64_t>::min();
+  static constexpr size_t kCompileCacheCap = 64;
 
   CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
                       const interfaces::ManifestRequest& mr, uint64_t carried_prefill_bytes = 0) const;
   bool matches_active(const CompileKey& k, uint64_t budget, uint64_t* matched_layout_hash) const;
+  bool is_active_cache_key(const CompileKey& k) const noexcept;
+  void evict_lru_if_full();
   void mark_inputs_changed() { ++inputs_version_; }
   // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
   static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
@@ -258,6 +271,7 @@ class PlanAllocator {
     CompileKey key{};
     uint64_t layout_hash = 0;
     uint64_t padded_need = 0;
+    uint64_t resident_hash = 0;
   };
   ActiveEntry active_{};
   // Concurrent sessions bound onto the same active phase=1 decode weights layout (their KV ranges stay mapped while
@@ -287,6 +301,7 @@ class PlanAllocator {
 
   uint64_t epoch_ = 0;
   uint64_t inputs_version_ = 0;
+  uint64_t lru_clock_ = 0;
   uint64_t compile_hits_ = 0;
   uint64_t compile_misses_ = 0;
   uint64_t fast_path_skips_ = 0;

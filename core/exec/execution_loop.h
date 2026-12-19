@@ -57,6 +57,14 @@ struct LoopContext {
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
   std::function<plan::RuntimeStateSnapshot(const plan::WorkBatch&)> snapshot_state;
   std::function<std::optional<plan::PrefillBudgets>(const plan::HandPlanShape&)> budget_for_shape;
+  // Optional O(1) epoch of engine-owned decode snapshot inputs (steady_decode_budgets_, session reservations/count,
+  // generation epoch). Non-zero and unchanged lets steady decode launches reuse the last verified lightweight decode
+  // snapshot without calling snapshot_state() (avoiding session_resident_keys copies, kv_pool_usage(), and ledger
+  // locks). Unset or 0 disables snapshot reuse so dynamic callers always query snapshot_state().
+  std::function<uint64_t()> decode_state_epoch;
+  // Optional per-solve budget scope toggle for prefill prepare_step(): called with true before snapshot_state +
+  // UnifiedPlanner::plan() and false on exit so Engine captures shape-independent OS/driver memory queries once.
+  std::function<void(bool)> set_prefill_budget_scope;
   // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109).
   std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;
   // Exact per-step work model callback (derived from ExactStepWorkModel) injected into UnifiedPlanner.
@@ -118,6 +126,10 @@ class UnifiedExecutionLoop {
 
   // Bind an existing solve without copying its key sets or step lists.
   PreparedExecution prepare_decode_launch(const plan::WorkBatch& work);
+  // Zero-publish steady-decode fast path (no full UnifiedPlan copy, no snapshot_state when decode_state_epoch
+  // matches). Returns ok && already_active when the bound session's active decode home is still valid and active;
+  // returns std::nullopt with no publication side effects when a full prepare_step / re-publish is needed.
+  std::optional<PreparedExecution> try_steady_decode_launch(const plan::WorkBatch& work);
   PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
                                          const plan::PrefillPass& pass);
 
@@ -159,10 +171,39 @@ class UnifiedExecutionLoop {
   uint64_t metrics_ingested() const { return metrics_ingested_; }
 
  private:
+  struct SteadyDecodeCache {
+    bool valid = false;
+    uint64_t state_epoch = 0;
+    uint64_t allocator_epoch = 0;
+    uint64_t inputs_version = 0;
+    uint64_t session_layout_hash = 0;
+    bool active_kv_indexed = false;
+    uint64_t last_decode_resident_hash = 0;
+    uint64_t speeds_version = 0;
+    uint64_t heat_version = 0;
+    uint64_t session_id = 0;
+    int64_t bucket_end = 0;
+    int64_t max_ctx = 0;
+    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
+    int round_width = 0;
+    int widest_round_rows = 0;
+    bool kv_fp8 = true;
+    bool kv_draft = false;
+    std::optional<bool> force_kv_indexed;
+    bool speculation = false;
+    bool allow_host_compute = false;
+    bool force_host_compute = false;
+    int expert_group_size = 8;
+    // Scalar-only slice of RuntimeStateSnapshot read by active_decode() + try_active_decode() (no sets/vectors).
+    plan::RuntimeStateSnapshot light_state;
+  };
+  bool matches_steady_decode(const plan::WorkBatch& work) const;
+  void record_steady_decode(const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state);
   PreparedStep prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
                        PrefillPreview* preview, bool launch_only);
   LoopContext ctx_;
   interfaces::BoundModelTree bound_model_;
+  SteadyDecodeCache steady_decode_;
   DecodeCadenceController decode_cadence_;
   double publish_overhead_ms_ = 0.0;
   int observed_swaps_ = 0;

@@ -240,6 +240,11 @@ class Generation {
   // work; a home already active publishes nothing): after the prompt, at a K/V bucket crossing or a mid-decode
   // rebalance, and before each Scheduler batch.  True with nothing to publish off the unified loop.
   bool ensure_decode_home(std::string* err = nullptr);
+  // Steady batched decode fast path for Scheduler::launch_rounds(): borrows the session's active decode home without
+  // snapshotting or copying UnifiedPlan when phase=1, within the current decode bucket, no rebalance is due, and the
+  // session's binding is active; falls back to full ensure_decode_home() whenever re-publication is needed.
+  bool ensure_batch_decode_home(std::string* err = nullptr);
+  bool unified_active() const { return unified_active_; }
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
   // Follow with commit_round() for the selected candidate before launching.
   bool round_candidates(std::vector<RoundCandidate>* out);

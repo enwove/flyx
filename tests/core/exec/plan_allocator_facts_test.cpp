@@ -1675,6 +1675,85 @@ void test_multi_session_batched_decode_fast_path() {
   CHECK(f.mock.calls == 7);
 }
 
+// PlanAllocator::cache_ uses LRU eviction (retaining hot entries past 64 inserts and protecting active entries)
+// rather than cliff-clearing the entire cache at capacity.
+void test_compile_cache_lru_eviction() {
+  Fixture f;
+  // Make entries position-variant (streamed KV) or distinct layout hashes so each gets its own cache key.
+  auto make_unique_plan = [](uint64_t hash) {
+    return make_plan(1, 1, {0, 1}, /*kv_resident=*/true, hash);
+  };
+  const UnifiedPlan hot = make_unique_plan(0xC00001);
+  const UnifiedPlan active_keep = make_unique_plan(0xC00002);
+  std::vector<UnifiedPlan> cold;
+  cold.reserve(80);
+  for (int i = 0; i < 80; ++i) cold.push_back(make_unique_plan(0xD00000 + uint64_t(i)));
+
+  // Insert hot, active_keep, and 60 cold entries (62 total, below 64 cap).
+  CHECK(f.alloc.prepare(f.req(&hot)).ok);
+  CHECK(f.alloc.prepare(f.req(&active_keep)).ok);
+  for (int i = 0; i < 60; ++i) CHECK(f.alloc.prepare(f.req(&cold[size_t(i)])).ok);
+  CHECK(f.alloc.compile_cache_misses() == 62 && f.alloc.compile_cache_hits() == 0);
+
+  // Touch `hot` (cache hit bumps its recency above cold[0..59]) and make `active_keep` the active entry.
+  const PreparedExecution hot_hit1 = f.alloc.prepare(f.req(&hot));
+  CHECK(hot_hit1.ok && hot_hit1.cache_hit);
+  CHECK(f.alloc.compile_cache_hits() == 1);
+  const PreparedExecution act_hit = f.alloc.prepare(f.req(&active_keep));
+  CHECK(act_hit.ok && act_hit.cache_hit);
+  CHECK(f.alloc.compile_cache_hits() == 2);
+
+  // Insert 15 more cold entries (77 distinct plans > 64 cap). Under cliff-clearing, `hot` would be wiped;
+  // under LRU, only the oldest cold entries (cold[0..12]) are evicted while `hot` remains cached.
+  for (int i = 60; i < 75; ++i) CHECK(f.alloc.prepare(f.req(&cold[size_t(i)])).ok);
+
+  const uint64_t hits_before = f.alloc.compile_cache_hits();
+  const uint64_t misses_before = f.alloc.compile_cache_misses();
+  const PreparedExecution hot_hit2 = f.alloc.prepare(f.req(&hot));
+  CHECK(hot_hit2.ok && hot_hit2.cache_hit);
+  CHECK(f.alloc.compile_cache_hits() == hits_before + 1);
+  CHECK(f.alloc.compile_cache_misses() == misses_before);
+
+  // Oldest cold entry (cold[0]) was evicted and must recompile on re-access.
+  const PreparedExecution cold0_re = f.alloc.prepare(f.req(&cold[0]));
+  CHECK(cold0_re.ok && !cold0_re.cache_hit);
+  CHECK(f.alloc.compile_cache_misses() == misses_before + 1);
+
+  // Active entry is protected from eviction even when it has the oldest recency stamp in a full cache.
+  f.alloc.clear();
+  const UnifiedPlan pinned_active = make_unique_plan(0xE00001);
+  {
+    AllocateRequest r = f.req(&pinned_active);
+    r.work.session_id = 1;
+    CHECK(f.alloc.prepare(r).ok);
+  }
+  // Fill the remaining 63 cache slots on session 2 (sharing identical decode weights so session 1 stays active in
+  // active_decode_keys_ while cold[0..61] are non-active).
+  for (int i = 0; i < 63; ++i) {
+    AllocateRequest r = f.req(&cold[size_t(i)]);
+    r.work.session_id = 2;
+    CHECK(f.alloc.prepare(r).ok);
+  }
+  CHECK(f.alloc.has_active_decode_session(1) && f.alloc.has_active_decode_session(2));
+  // Overflow by 1 on session 2: pinned_active has the oldest recency (last_used=1) but is active, so a non-active
+  // cold entry must be evicted instead of pinned_active.
+  {
+    AllocateRequest r = f.req(&cold[63]);
+    r.work.session_id = 2;
+    CHECK(f.alloc.prepare(r).ok);
+  }
+  // Switch to prefill (evicts another non-active cold entry while pinned_active is still active, then enters phase 0)
+  // and verify pinned_active still hits the compile cache!
+  const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0xE0F000);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  {
+    AllocateRequest r = f.req(&pinned_active);
+    r.work.session_id = 1;
+    const PreparedExecution pinned_hit = f.alloc.prepare(r);
+    CHECK(pinned_hit.ok && pinned_hit.cache_hit);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1718,5 +1797,6 @@ int main() {
   test_decode_pool_room_published_to_backend();
   test_prefill_stationary_soft_ceil_no_cascade();
   test_multi_session_batched_decode_fast_path();
+  test_compile_cache_lru_eviction();
   return flyx::test::finish("plan_allocator_facts_test");
 }

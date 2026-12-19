@@ -293,6 +293,56 @@ bool PlanAllocator::matches_active(const CompileKey& k, uint64_t budget, uint64_
   return false;
 }
 
+bool PlanAllocator::is_active_cache_key(const CompileKey& k) const noexcept {
+  if (!active_valid_) return false;
+  if (k == active_.key) return true;
+  if (active_phase_ == 1) {
+    for (const ActiveEntry& e : active_decode_keys_)
+      if (k == e.key) return true;
+  }
+  return false;
+}
+
+void PlanAllocator::evict_lru_if_full() {
+  while (cache_.size() >= kCompileCacheCap) {
+    auto victim = cache_.end();
+    auto fallback = cache_.end();
+    for (auto cit = cache_.begin(); cit != cache_.end(); ++cit) {
+      if (fallback == cache_.end() || cit->second.last_used < fallback->second.last_used) fallback = cit;
+      if (!is_active_cache_key(cit->first) &&
+          (victim == cache_.end() || cit->second.last_used < victim->second.last_used)) {
+        victim = cit;
+      }
+    }
+    cache_.erase(victim != cache_.end() ? victim : fallback);
+  }
+}
+
+bool PlanAllocator::has_active_decode_session(uint64_t session_id) const noexcept {
+  if (!active_valid_ || active_phase_ != 1) return false;
+  if (active_.key.session_id == session_id) return true;
+  for (const ActiveEntry& e : active_decode_keys_)
+    if (e.key.session_id == session_id) return true;
+  return false;
+}
+
+uint64_t PlanAllocator::active_decode_layout_hash(uint64_t session_id) const noexcept {
+  if (!active_valid_ || active_phase_ != 1) return 0;
+  if (active_.key.session_id == session_id) return active_.layout_hash;
+  for (const ActiveEntry& e : active_decode_keys_)
+    if (e.key.session_id == session_id) return e.layout_hash;
+  return 0;
+}
+
+uint64_t PlanAllocator::active_decode_resident_hash(uint64_t session_id) const noexcept {
+  if (active_valid_ && active_phase_ == 1) {
+    if (active_.key.session_id == session_id) return active_.resident_hash;
+    for (const ActiveEntry& e : active_decode_keys_)
+      if (e.key.session_id == session_id) return e.resident_hash;
+  }
+  return last_decode_resident_hash_;
+}
+
 void PlanAllocator::recompute_decode_pool_hash() {
   if (decode_pool_slots_.empty()) {
     decode_pool_hash_ = 0;
@@ -331,6 +381,7 @@ void PlanAllocator::invalidate() noexcept {
 
 void PlanAllocator::clear() {
   cache_.clear();
+  lru_clock_ = 0;
   invalidate();
   kv_geometries_.clear();
   last_decode_resident_keys_.clear();
@@ -421,6 +472,11 @@ void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st) const {
   st->single_copy_experts = single_copy_experts_;
 }
 
+void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st, uint64_t session_id) const {
+  fill_decode_identity(st);
+  if (active_phase_ == 1) st->active_layout_hash = active_decode_layout_hash(session_id);
+}
+
 void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts) const {
   if (!st) return;
   // Copies, not pointers: a publish swaps these sets (prepare's commit), so a snapshot that pointed at them would see
@@ -470,6 +526,33 @@ bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::Ha
                std::to_string(peaks.host_peak_bytes + peaks.private_pageable_bytes) + " / " +
                std::to_string(b->ram_bytes) + " bytes";
   return false;
+}
+
+bool PlanAllocator::try_active_decode(const AllocateRequest& req, PreparedExecution* out) {
+  if (!out) return false;
+  *out = {};
+  if (!req.plan || !req.plan->ok || req.plan->phase != 1) return false;
+  const plan::UnifiedPlan& p = *req.plan;
+  out->phase = p.phase;
+  out->layout_hash = p.layout_hash;
+  out->shape = req.shape();
+  if (!req.api || !req.bmodel || !flyx_backend_has_resource_plan(req.api)) {
+    out->ok = true;
+    out->already_active = true;
+    return true;
+  }
+  if (!active_valid_ || active_phase_ != 1 || active_recheck_) return false;
+  const interfaces::ManifestRequest mr = manifest_request(req, p);
+  const CompileKey ckey = make_key(req, p, mr, /*carried_prefill_bytes=*/0);
+  const uint64_t budget = device_limit(0, req.device_budget_ceiling_bytes);
+  const uint64_t limit = with_room(budget, decode_pool_fragment_bytes_);
+  uint64_t matched_layout_hash = 0;
+  if (!matches_active(ckey, limit, &matched_layout_hash)) return false;
+  ++fast_path_skips_;
+  out->ok = true;
+  out->already_active = true;
+  out->layout_hash = matched_layout_hash;
+  return true;
 }
 
 PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
@@ -541,6 +624,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   if (it != cache_.end()) {
     ++compile_hits_;
     out.cache_hit = true;
+    it->second.last_used = ++lru_clock_;
     entry = &it->second;
   } else {
     ++compile_misses_;
@@ -840,8 +924,9 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
     }
 
-    // Cap cache size to keep memory bounded across arbitrary prompt lengths.
-    if (cache_.size() >= 64) cache_.clear();
+    // Cap cache size with LRU eviction (preferring non-active entries) to keep memory bounded across prompt lengths.
+    evict_lru_if_full();
+    compiled.last_used = ++lru_clock_;
     auto [inserted, _] = cache_.emplace(compiled.pos_invariant ? any_pos_key : ckey, std::move(compiled));
     entry = &inserted->second;
   }
@@ -861,29 +946,61 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   }
 
   // Everything the commit needs is allocated before the backend is called, so a successful call commits without
-  // throwing; a failed or throwing call leaves the state unknown (the guard), never the previous phase.
+  // throwing; a failed or throwing call leaves the state unknown (the guard), never the previous phase. Avoid
+  // copying unchanged sets/maps/vectors on steady cache-hit transitions.
   std::shared_ptr<const plan::ActiveWeightLayout> next_weights =
       restrict_weights(entry->weights, entry->flat, req.active_classes_mask);
-  std::vector<plan::LayerResidency2D> next_layers = p.layers;
-  std::unordered_set<uint64_t> next_pinned = session_pinned_keys_;
-  std::unordered_set<uint64_t> next_pageable = host_pageable_keys_;
-  bool inputs_changed = false;
+  const auto layers_identical = [](const std::vector<plan::LayerResidency2D>& a,
+                                   const std::vector<plan::LayerResidency2D>& b) -> bool {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].physical_layer != b[i].physical_layer || a[i].dense_on_device != b[i].dense_on_device ||
+          a[i].resident_experts != b[i].resident_experts || a[i].total_experts != b[i].total_experts ||
+          a[i].cold_on_cpu != b[i].cold_on_cpu || a[i].resident_expert_ids != b[i].resident_expert_ids ||
+          a[i].host_expert_ids != b[i].host_expert_ids) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const bool layers_same = layers_identical(active_layers_, p.layers);
+  std::vector<plan::LayerResidency2D> next_layers;
+  if (!layers_same) next_layers = p.layers;
+
+  bool pinned_will_change = false;
+  bool pageable_will_change = false;
   for (uint64_t k : entry->host_read_keys) {
-    inputs_changed |= next_pinned.insert(k).second;
-    if (has_fixed_host_tiers_) inputs_changed |= next_pageable.erase(k) > 0;
+    if (session_pinned_keys_.count(k) == 0) pinned_will_change = true;
+    if (has_fixed_host_tiers_ && host_pageable_keys_.count(k) != 0) pageable_will_change = true;
   }
   for (uint64_t k : entry->pageable_host_keys) {
-    inputs_changed |= next_pinned.erase(k) > 0;
-    if (has_fixed_host_tiers_) inputs_changed |= next_pageable.insert(k).second;
+    if (session_pinned_keys_.count(k) != 0) pinned_will_change = true;
+    if (has_fixed_host_tiers_ && host_pageable_keys_.count(k) == 0) pageable_will_change = true;
   }
+  std::optional<std::unordered_set<uint64_t>> next_pinned_opt;
+  std::optional<std::unordered_set<uint64_t>> next_pageable_opt;
+  bool inputs_changed = false;
+  if (pinned_will_change) {
+    next_pinned_opt = session_pinned_keys_;
+    for (uint64_t k : entry->host_read_keys) inputs_changed |= next_pinned_opt->insert(k).second;
+    for (uint64_t k : entry->pageable_host_keys) inputs_changed |= next_pinned_opt->erase(k) > 0;
+  }
+  if (pageable_will_change) {
+    next_pageable_opt = host_pageable_keys_;
+    for (uint64_t k : entry->host_read_keys) inputs_changed |= next_pageable_opt->erase(k) > 0;
+    for (uint64_t k : entry->pageable_host_keys) inputs_changed |= next_pageable_opt->insert(k).second;
+  }
+
   plan::WalkResult next_peaks = entry->peaks;  // scalars: no allocation
   const bool sets_last_decode = (p.phase == 1);
+  bool last_decode_same = true;
   std::unordered_set<uint64_t> next_last_decode;
-  std::unordered_map<uint64_t, ActivePoolSlot> next_decode_slots;
+  std::optional<std::unordered_map<uint64_t, ActivePoolSlot>> next_decode_slots_opt;
   uint64_t next_decode_end = 0;
   if (sets_last_decode) {
-    next_last_decode = p.resident_keys;
-    next_decode_slots = entry->decode_slots;
+    last_decode_same = (last_decode_resident_keys_ == p.resident_keys);
+    if (!last_decode_same) next_last_decode = p.resident_keys;
+    if (decode_pool_slots_ != entry->decode_slots) next_decode_slots_opt = entry->decode_slots;
     next_decode_end = entry->decode_pool_end;
   }
   out.host_read_keys = entry->host_read_keys;
@@ -965,8 +1082,16 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
     }
     if (reported_any) {
-      next_pinned = session_pinned_keys_;
-      next_pageable = host_pageable_keys_;
+      next_pinned_opt.reset();
+      next_pageable_opt.reset();
+      auto ensure_pinned = [&]() -> std::unordered_set<uint64_t>& {
+        if (!next_pinned_opt) next_pinned_opt = session_pinned_keys_;
+        return *next_pinned_opt;
+      };
+      auto ensure_pageable = [&]() -> std::unordered_set<uint64_t>& {
+        if (!next_pageable_opt) next_pageable_opt = host_pageable_keys_;
+        return *next_pageable_opt;
+      };
       // The bound layout's single_copy says whether moving a resident off the device must copy it back (no host copy
       // left). The flat plan carries core's intent (release_source_on_move); the backend may keep a host mirror anyway
       // (its dual-copy pool prefix) or hold no host copy of an object the intent left dual, so the live tier decides.
@@ -977,8 +1102,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         const flyx_res_object& fo = entry->flat.objects[i];
         if (!is_weight_kind(static_cast<interfaces::ObjectKind>(fo.kind))) continue;
         if (sets_last_decode && live <= 2u) {
-          if (auto sit = next_decode_slots.find(fo.key); sit != next_decode_slots.end()) {
-            sit->second.dual_copy = (live <= 1u);
+          const bool live_dual = (live <= 1u);
+          const auto& cur_slots = next_decode_slots_opt ? *next_decode_slots_opt : decode_pool_slots_;
+          if (auto sit = cur_slots.find(fo.key); sit != cur_slots.end() && sit->second.dual_copy != live_dual) {
+            if (!next_decode_slots_opt) next_decode_slots_opt = decode_pool_slots_;
+            (*next_decode_slots_opt)[fo.key].dual_copy = live_dual;
           }
         }
         if (next_weights && live <= 2u) {
@@ -993,31 +1121,48 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         if (live > 1u) continue;  // 2 = no host backing (single_copy GPU resident keeps its seeded spill tier)
         const uint64_t k = fo.key;
         if (live == 1u) {
-          next_pinned.erase(k);
-          if (has_fixed_host_tiers_) next_pageable.insert(k);
+          const auto& cur_p = next_pinned_opt ? *next_pinned_opt : session_pinned_keys_;
+          if (cur_p.count(k) != 0) ensure_pinned().erase(k);
+          if (has_fixed_host_tiers_) {
+            const auto& cur_pg = next_pageable_opt ? *next_pageable_opt : host_pageable_keys_;
+            if (cur_pg.count(k) == 0) ensure_pageable().insert(k);
+          }
         } else {
-          if (has_fixed_host_tiers_) next_pageable.erase(k);
-          if (fo.keep == FLYX_RES_KEEP_HOST_READ) next_pinned.insert(k);
+          if (has_fixed_host_tiers_) {
+            const auto& cur_pg = next_pageable_opt ? *next_pageable_opt : host_pageable_keys_;
+            if (cur_pg.count(k) != 0) ensure_pageable().erase(k);
+          }
+          if (fo.keep == FLYX_RES_KEEP_HOST_READ) {
+            const auto& cur_p = next_pinned_opt ? *next_pinned_opt : session_pinned_keys_;
+            if (cur_p.count(k) == 0) ensure_pinned().insert(k);
+          }
         }
       }
       if (reconciled_weights) next_weights = std::move(reconciled_weights);
-      inputs_changed = (next_pinned != session_pinned_keys_) || (next_pageable != host_pageable_keys_);
+      inputs_changed = (next_pinned_opt && *next_pinned_opt != session_pinned_keys_) ||
+                       (next_pageable_opt && *next_pageable_opt != host_pageable_keys_);
     }
   }
 
   // Commit (no allocation below).
+  const bool decode_slots_changed =
+      sets_last_decode && next_decode_slots_opt && (*next_decode_slots_opt != decode_pool_slots_);
   const bool decode_pool_changed =
-      sets_last_decode && (decode_pool_slots_ != next_decode_slots || decode_pool_end_bytes_ != next_decode_end);
+      sets_last_decode && (decode_slots_changed || decode_pool_end_bytes_ != next_decode_end);
+  uint64_t next_res_hash = 0;
   if (sets_last_decode) {
-    last_decode_resident_keys_.swap(next_last_decode);
-    last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
+    if (!last_decode_same) {
+      last_decode_resident_keys_.swap(next_last_decode);
+      last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
+    }
+    next_res_hash = last_decode_resident_hash_;
     if (decode_pool_changed) {
-      decode_pool_slots_.swap(next_decode_slots);
+      if (decode_slots_changed) decode_pool_slots_.swap(*next_decode_slots_opt);
       decode_pool_end_bytes_ = next_decode_end;
     }
   }
-  session_pinned_keys_.swap(next_pinned);
-  host_pageable_keys_.swap(next_pageable);
+  if (next_pinned_opt) session_pinned_keys_.swap(*next_pinned_opt);
+  if (next_pageable_opt) host_pageable_keys_.swap(*next_pageable_opt);
   if (inputs_changed) mark_inputs_changed();
   // The backend's own active classes bound what is known.
   if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
@@ -1062,10 +1207,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // Session-scoped KV keys make p.layout_hash differ across concurrent sessions even when the shared decode weights
     // layout is identical. Preserve earlier sessions' active entries whenever the shared decode pool, active weights,
     // layer residency, and compile options did not change (PagedRuntime::load_plan keeps other sessions' KV mapped).
+    const auto& committed_layers = layers_same ? active_layers_ : next_layers;
     const bool keep_other_sessions =
         active_valid_ && active_phase_ == 1 && !inputs_changed && !decode_pool_changed &&
         same_shared_decode_base(active_.key, next_active_key) &&
-        same_active_weights(active_weights_.get(), next_weights.get()) && same_layers(active_layers_, next_layers);
+        same_active_weights(active_weights_.get(), next_weights.get()) &&
+        (layers_same || same_layers(active_layers_, committed_layers));
     if (!keep_other_sessions) {
       active_decode_keys_.clear();
     } else {
@@ -1077,17 +1224,17 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         active_decode_keys_.erase(active_decode_keys_.begin());
       }
     }
-    active_decode_keys_.push_back({next_active_key, entry->layout_hash, entry->padded_need});
+    active_decode_keys_.push_back({next_active_key, entry->layout_hash, entry->padded_need, next_res_hash});
   } else {
     active_decode_keys_.clear();
   }
   active_valid_ = true;
-  active_ = {next_active_key, entry->layout_hash, entry->padded_need};
+  active_ = {next_active_key, entry->layout_hash, entry->padded_need, next_res_hash};
   active_phase_ = p.phase;
   if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
   active_recheck_ = p.phase == 0;
   active_peaks_ = std::move(next_peaks);
-  active_layers_.swap(next_layers);
+  if (!layers_same) active_layers_.swap(next_layers);
   active_weights_ = std::move(next_weights);
   ++epoch_;
   guard.committed = true;
