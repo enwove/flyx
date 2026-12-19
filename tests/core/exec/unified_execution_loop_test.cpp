@@ -1369,6 +1369,8 @@ struct MockProbeBackendState {
   int plan_facts_ret = 0;
   int32_t pf_cpu_gpu_order = 0;
   int32_t pf_exact_situ = 0;
+  double pf_link_mapped = 53.0e9;
+  double pf_host_read_measured = 51.0e9;
   int event_ovh_calls = 0;
 };
 
@@ -1426,8 +1428,8 @@ int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
   out->cpu_gpu_order = g_mock_probe->pf_cpu_gpu_order;
   out->exact_situ = g_mock_probe->pf_exact_situ;
   out->link = 52.0e9;
-  out->link_mapped = 53.0e9;
-  out->host_read_measured = 51.0e9;
+  out->link_mapped = g_mock_probe->pf_link_mapped;
+  out->host_read_measured = g_mock_probe->pf_host_read_measured;
   out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
   out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel â€” MUST NOT be picked via std::max!
   out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel â€” MUST be picked!
@@ -1518,8 +1520,9 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.cpu_cold_bytes_per_ms - 28.0e6) < 1.0);
   CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
   CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
-  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 51.0e6) < 1.0);
   CHECK(std::fabs(sp1.host_read_bytes_per_ms - 51.0e6) < 1.0);
+  CHECK(std::fabs(sp1.mapped_read_bytes_per_ms() - 51.0e6) < 1.0);
   CHECK(std::fabs(sp1.gather_overhead_ms - 0.057) < 1e-6);
   CHECK(std::fabs(sp1.gather_save_per_cold_ms - 0.012) < 1e-6);
   CHECK(sp1.ddr_contention_curve.size() == 2);
@@ -1530,8 +1533,27 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.query_metric(MetricId::kGpuHbmBpms) - expected_hbm) < 1.0);
   CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdBwBpms) - 28.0e6) < 1.0);
   CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdFlopsPms) - 140.0e6) < 1.0);
-  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 51.0e6) < 1.0);
   CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
+
+  // Canonical mapped-read unification: calibrated slow link_mapped is preserved without a 0.95*link clamp,
+  // while completely unmeasured mapped reads fall back to 0.95 * link (or 0.95 * pcie_h2d without plan_facts).
+  {
+    st.pf_host_read_measured = 0.0;
+    st.pf_link_mapped = 20.0e9;  // deliberately slower than 0.95 * 52 GB/s
+    const auto sp_slow = probe_hardware(req);
+    CHECK(std::fabs(sp_slow.host_read_bytes_per_ms - 20.0e6) < 1.0);
+    CHECK(std::fabs(sp_slow.pcie_mapped_bytes_per_ms - 20.0e6) < 1.0);
+    CHECK(std::fabs(sp_slow.mapped_read_bytes_per_ms() - 20.0e6) < 1.0);
+
+    st.pf_link_mapped = 0.0;
+    const auto sp_link_fb = probe_hardware(req);
+    CHECK(std::fabs(sp_link_fb.host_read_bytes_per_ms - 52.0e6 * 0.95) < 1.0);
+    CHECK(std::fabs(sp_link_fb.pcie_mapped_bytes_per_ms - 52.0e6 * 0.95) < 1.0);
+
+    st.pf_host_read_measured = 51.0e9;
+    st.pf_link_mapped = 53.0e9;
+  }
 
   // 3. Second populate must hit hw_profile_v3 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
   bool cached2 = false;
@@ -1557,6 +1579,8 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
     req_no_pf.api = &api_no_pf;
     const auto sp_no_pf = probe_hardware(req_no_pf);
     CHECK(!sp_no_pf.cpu_cold_bit_exact_with_gpu);
+    CHECK(std::fabs(sp_no_pf.host_read_bytes_per_ms - sp_no_pf.pcie_h2d_bytes_per_ms * 0.95) < 1.0);
+    CHECK(std::fabs(sp_no_pf.pcie_mapped_bytes_per_ms - sp_no_pf.host_read_bytes_per_ms) < 1.0);
   }
   st.plan_facts_ret = -1;
   {
@@ -1896,9 +1920,8 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
 // A3 calibration: clean windows fit exactly what they identify.  (Synthetic formula inputs.)
 void test_a3_calibration_clean_windows() {
   const HardwareSpeeds base = make_test_speeds();
-  // 1. Copies alone fit H2D and D2H; an exclusive staging wall window fits staging, and only staging: copies in a
-  //    window with any staging beside them shared host DDR with it (the header's contract), even when the staging's
-  //    own span was exclusive of DMA.
+  // 1. Copies alone fit H2D and D2H; copies in a window with any staging beside them shared host DDR with it and
+  //    stay unfitted (staging itself is probed at load, never fitted from online worker sums).
   {
     HardwareSpeeds sp = base;
     ExecutionMetrics m;
@@ -1915,9 +1938,8 @@ void test_a3_calibration_clean_windows() {
     HardwareSpeeds st = base;
     m.stage_bytes = 64ull << 20;
     m.stage_ms = 3.0;  // 22.4 MB/ms against 14
-    m.stage_exclusive = true;
-    CHECK(st.ingest(m));
-    CHECK(st.stage_bytes_per_ms > base.stage_bytes_per_ms);
+    CHECK(!st.ingest(m));
+    CHECK(st.stage_bytes_per_ms == base.stage_bytes_per_ms);
     CHECK(st.pcie_h2d_bytes_per_ms == base.pcie_h2d_bytes_per_ms);
     CHECK(st.pcie_d2h_bytes_per_ms == base.pcie_d2h_bytes_per_ms);
   }
@@ -2108,17 +2130,6 @@ void test_a3_calibration_version_and_price_revision() {
       CHECK(sp.price_revision == held.price_revision + 1 && sp.version == held.version);
       CHECK(sp.online_samples == held.online_samples + 1);
     }
-    {
-      HardwareSpeeds sp = held;
-      ExecutionMetrics m = n;
-      m.stage_bytes = 64ull << 20;
-      m.stage_ms = 3.0;  // 22.4 MB/ms against 14
-      m.stage_exclusive = true;
-      CHECK(sp.ingest(m));
-      CHECK(sp.stage_bytes_per_ms > held.stage_bytes_per_ms);
-      CHECK(sp.gemm_anchors[1].flops_per_ms == held.gemm_anchors[1].flops_per_ms);
-      CHECK(sp.price_revision == held.price_revision + 1);
-    }
   }
   // 6. A fit that lands where it started revises nothing: every rate observed at exactly its current price.  A wide
   //    pass still counts as a wide sample (the first one's brisk step is spent).
@@ -2135,7 +2146,6 @@ void test_a3_calibration_version_and_price_revision() {
     ExecutionMetrics s;
     s.stage_bytes = 28000000;  // 14 MB/ms
     s.stage_ms = 2.0;
-    s.stage_exclusive = true;
     CHECK(!sp.ingest(s));
     ExecutionMetrics d;
     d.rows = 1;

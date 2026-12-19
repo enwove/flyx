@@ -204,10 +204,8 @@ HardwareProbe hardware_probe_of(const HardwareSpeeds& sp, uint64_t device_bytes,
   p.device_bytes = device_bytes;
   p.device_granule_bytes = granule_bytes;
   p.device_vmm = granule_bytes > 0;
-  // The in-place read: the MoE kernels' measured host_read rate, else the generic mapped probe, else the DMA rate.
-  const double mapped = sp.host_read_bytes_per_ms > 0.0     ? sp.host_read_bytes_per_ms
-                        : sp.pcie_mapped_bytes_per_ms > 0.0 ? sp.pcie_mapped_bytes_per_ms
-                                                            : sp.pcie_h2d_bytes_per_ms;
+  // One canonical mapped-read rate shared with HardwareSpeeds::mapped_read_bytes_per_ms().
+  const double mapped = sp.mapped_read_bytes_per_ms();
   const double h2d = sp.pcie_h2d_bytes_per_ms > 0.0 ? sp.pcie_h2d_bytes_per_ms : mapped;
   p.h2d_bps = std::max(h2d, 0.0) * 1e3;
   p.d2h_bps = std::max(sp.pcie_d2h_bytes_per_ms > 0.0 ? sp.pcie_d2h_bytes_per_ms : h2d, 0.0) * 1e3;
@@ -215,6 +213,11 @@ HardwareProbe hardware_probe_of(const HardwareSpeeds& sp, uint64_t device_bytes,
   p.mapped_read_bps = std::max(mapped, 0.0) * 1e3;
   // A mapped read and a DMA share the slot's upstream lanes: the faster of the two is the bus.
   p.pcie_h2d_bus_bps = std::max(p.h2d_bps, p.mapped_read_bps);
+  // Shared host DDR ceiling from HardwareSpeeds (ddr_contention_curve + DMA/staging evidence), so concurrent host
+  // DMA, staging, mapped reads and CPU compute contend on Host_DDR; never clip solo mapped or solo CPU reads.
+  const double host_ddr = sp.effective_host_ddr_bytes_per_ms();
+  const double cpu_bw_bps = std::max(sp.cpu_cold_bytes_per_ms, 0.0) * 1e3;
+  if (host_ddr > 0.0) p.host_ddr_bps = std::max({host_ddr * 1e3, p.mapped_read_bps, cpu_bw_bps});
   p.gather_overhead_ms = std::max(sp.gather_overhead_ms, 0.0);
   p.gather_save_per_object_ms = std::max(sp.gather_save_per_cold_ms, 0.0);
   if (sp.vmm && sp.vmm->valid()) {
@@ -244,6 +247,20 @@ HardwareProbe hardware_probe_of(const HardwareSpeeds& sp, uint64_t device_bytes,
     }
   }
   hw.devices.push_back(std::move(gpu));
+  if (sp.cpu_cold_bytes_per_ms > 0.0) {
+    formula::ComputeDevice cpu;
+    cpu.name = "cpu0";
+    cpu.is_cpu = true;
+    cpu.bit_exact_with_gpu = sp.cpu_cold_bit_exact_with_gpu;
+    cpu.home_node = formula::SingleGpuIds::kHostPageable;
+    cpu.local_nodes = bit(formula::SingleGpuIds::kHostPinned) | bit(formula::SingleGpuIds::kHostPageable);
+    cpu.mem_bw_bps = sp.cpu_cold_bytes_per_ms * 1e3;
+    const double cpu_flops =
+        sp.cpu_cold_flops_per_ms > 0.0 ? sp.cpu_cold_flops_per_ms : sp.cpu_cold_bytes_per_ms * 4.0;
+    const double wake_ms = sp.is_cpu_backend ? 0.0 : std::max(0.045, sp.gpu_launch_overhead_ms * 3.0);
+    cpu.set_flat(cpu_flops, wake_ms);
+    hw.devices.push_back(std::move(cpu));
+  }
   return hw;
 }
 
@@ -290,9 +307,8 @@ LiveAnswer plan_live_step(const LiveStep& step) {
   }
   t.index.reorder(&heat, &real.copy_sets, I::kDevice, &bonus);
 
-  // The node holds the room plus one granule: the search keeps one granule back for its pool's rounding.
   const uint64_t gran = step.granule_bytes;
-  const HardwareProbe hw = hardware_probe_of(*step.speeds, step.room_bytes + gran, gran);
+  const HardwareProbe hw = hardware_probe_of(*step.speeds, step.room_bytes, gran);
   if (step.host_pinned_bytes > 0 || step.host_ram_bytes > 0) {
     constexpr uint64_t kUnchecked = UINT64_MAX / 4;
     real.host_memory.pin_limit_bytes = step.host_pinned_bytes > 0 ? step.host_pinned_bytes : kUnchecked;

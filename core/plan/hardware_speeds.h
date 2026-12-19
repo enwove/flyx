@@ -120,16 +120,15 @@ struct ExecutionMetrics {
   // K/V all sit on the device; with compute_ms it gives the effective decode bandwidth probe seeds.
   double total_weight_bytes = 0.0;
 
-  // Copies.  H2D/D2H count only in a window with no staging beside them (DDR contention) and !host_in_kernels; the
-  // staging rate only when stage_exclusive: stage_ms the staging pipeline's wall window with no DMA running beside it
-  // (a sum of worker copy times is neither a wall window nor an exclusive one).
+  // Copies.  H2D/D2H count only in a window with no staging beside them (DDR contention) and !host_in_kernels;
+  // stage_bytes > 0 marks DDR contention beside copies (staging bandwidth itself is measured by probe_hardware, never
+  // fitted from summed worker copy times).
   uint64_t h2d_bytes = 0;
   double h2d_ms = 0.0;
   uint64_t d2h_bytes = 0;
   double d2h_ms = 0.0;
   uint64_t stage_bytes = 0;
   double stage_ms = 0.0;
-  bool stage_exclusive = false;
 
   // In-place reads inside a prefill compute window (host_in_kernels): the bytes its kernels read from host memory over
   // the link, set only where the producer knows them for this very pass.  With no CPU work in the window
@@ -390,10 +389,11 @@ class HardwareSpeeds final {
   // The same price in its terms (price_step_compute_ms == step_compute_parts(...).priced_ms, bit for bit).
   PrefillStepSpeeds::StepParts step_compute_parts(const StepWorkEstimate& work, int rows) const;
 
-  // The in-place (mapped) read rate the generic pricers use: pcie_mapped_bytes_per_ms, else host_read_bytes_per_ms,
-  // else pcie_h2d_bytes_per_ms. Each is a single-path rate (one kernel reading mapped host memory, or the DMA link,
-  // with nothing else running), never a joint bound of reads and copies together; a joint bound comes only from one
-  // window that measured them at once (ddr_contention_curve). price_cold_moe_ms keeps its own MoE kernel order.
+  // Canonical in-place (mapped) read rate shared by HardwareSpeeds pricers and live_bridge::hardware_probe_of:
+  // host_read_bytes_per_ms, else pcie_mapped_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
+  // Each is a single-path rate (one kernel reading mapped host memory with nothing else running), never a joint bound
+  // of reads and copies together; a joint bound comes only from one window that measured them at once
+  // (ddr_contention_curve / effective_host_ddr_bytes_per_ms).
   double mapped_read_bytes_per_ms() const;
 
   // Price in-place PCIe host_read latency for `read_in_place_bytes` at mapped_read_bytes_per_ms.

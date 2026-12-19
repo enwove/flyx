@@ -818,18 +818,19 @@ void test_no_host_read_ignores_the_mapped_rate() {
 }
 
 void test_mapped_rate_has_one_source() {
-  // price_host_read_ms and build_step_speeds_from_hardware read one rate: the mapped kernel, else the in-place MoE
-  // kernel, else the DMA link.
+  // price_host_read_ms, mapped_read_bytes_per_ms and build_step_speeds_from_hardware read one canonical rate:
+  // host_read_bytes_per_ms, else pcie_mapped_bytes_per_ms, else 0.95 * pcie_h2d_bytes_per_ms (unmeasured fallback).
   HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
   hs.pcie_h2d_bytes_per_ms = 40.0e6;
   hs.pcie_mapped_bytes_per_ms = 0.0;
   hs.host_read_bytes_per_ms = 0.0;
-  CHECK(hs.mapped_read_bytes_per_ms() == 40.0e6);
-  hs.host_read_bytes_per_ms = 30.0e6;
-  CHECK(hs.mapped_read_bytes_per_ms() == 30.0e6);
+  CHECK(hs.mapped_read_bytes_per_ms() == 38.0e6);
   hs.pcie_mapped_bytes_per_ms = 25.0e6;
   CHECK(hs.mapped_read_bytes_per_ms() == 25.0e6);
   CHECK(hs.price_host_read_ms(50'000'000) == 50'000'000.0 / 25.0e6);
+  hs.host_read_bytes_per_ms = 30.0e6;
+  CHECK(hs.mapped_read_bytes_per_ms() == 30.0e6);
+  CHECK(hs.price_host_read_ms(60'000'000) == 60'000'000.0 / 30.0e6);
 
   ResourceManifest m;
   ResourceObject o;
@@ -849,10 +850,10 @@ void test_mapped_rate_has_one_source() {
   m.steps.push_back(st);
   PrefillStepSpeeds sp;
   CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp));
-  CHECK(sp.pcie_mapped_bytes_per_ms == 25.0e6 && sp.pcie_h2d_bytes_per_ms == 40.0e6);
+  CHECK(sp.pcie_mapped_bytes_per_ms == 30.0e6 && sp.pcie_h2d_bytes_per_ms == 40.0e6);
   hs.pcie_mapped_bytes_per_ms = 0.0;
   hs.host_read_bytes_per_ms = 0.0;
-  CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp) && sp.pcie_mapped_bytes_per_ms == 40.0e6);
+  CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp) && sp.pcie_mapped_bytes_per_ms == 38.0e6);
 }
 
 void test_stage_waits_for_prior_write_back_of_same_object() {

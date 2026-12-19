@@ -108,9 +108,11 @@ class ManifestTreeCache {
 };
 
 // The machine as the planner sees it: one GPU of `device_bytes` (its VMM granule and measured page-table costs),
-// pinned and pageable host memory, the disk, and the measured links between them (the in-place mapped read with its
-// gather alternative among them); the GPU's roofline from the GEMM anchors, the attention rate, the HBM rate and the
-// launch floor.  No CPU device: an automatic CPU choice needs bit-exact evidence (Gate 4) the caller's policy keeps.
+// pinned and pageable host memory, the disk, the shared Host DDR ceiling (HardwareSpeeds::effective_host_ddr_bytes_per_ms,
+// incorporating ddr_contention_curve), and the measured links between them (using HardwareSpeeds::mapped_read_bytes_per_ms
+// for the in-place mapped read, with its gather alternative); the GPU's roofline from the GEMM anchors, the attention rate,
+// the HBM rate and the launch floor; and, when cpu_cold_bytes_per_ms > 0, the host CPU ComputeDevice (marked with
+// cpu_cold_bit_exact_with_gpu for Gate 4).
 HardwareProbe hardware_probe_of(const HardwareSpeeds& speeds, uint64_t device_bytes, uint64_t granule_bytes);
 
 // The live inputs of one residency choice over an indexed manifest.

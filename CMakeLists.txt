@@ -209,7 +209,6 @@ add_library(flyx_core STATIC
   core/plan/formula/bandwidth.cpp
   core/plan/formula/compute.cpp
   core/plan/formula/space.cpp
-  core/plan/formula/time.cpp
   core/plan/formula/tree_formula.cpp
   core/plan/planner/tree_index.cpp
   core/plan/planner/planner.cpp

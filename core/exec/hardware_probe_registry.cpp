@@ -279,19 +279,23 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
   if (req.api->plan_facts && req.bmodel) {
     flyx_plan_facts pf{};
     if (req.api->plan_facts(req.bmodel, &pf) == 0) {
-      // Mapped zero-copy read rate: prefer actual measured in-place kernel rate, then link_mapped, then raw DMA link.
-      if (pf.link_mapped > 0.0) out.pcie_mapped_bytes_per_ms = pf.link_mapped / 1000.0;
-      probed_host_read = pf.host_read_measured > 0.0 || pf.link_mapped > 0.0 || pf.link > 0.0;
+      // Mapped zero-copy read rate: one canonical value written to both host_read_bytes_per_ms and
+      // pcie_mapped_bytes_per_ms.  Prefer actual measured in-place kernel rate (host_read_measured), then calibrated
+      // PCIe mapped probe (link_mapped, preserved without an artificial 0.95*link floor so slow mapped reads are
+      // never hidden), else unmeasured fallback at 0.95 * link (or 0.95 * pcie_h2d below).
+      double mapped_bpms = 0.0;
       if (pf.host_read_measured > 0.0) {
-        out.host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
-        if (!(out.pcie_mapped_bytes_per_ms > 0.0)) out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
+        mapped_bpms = pf.host_read_measured / 1000.0;
+        probed_host_read = true;
       } else if (pf.link_mapped > 0.0) {
-        // When paged weights skipped legacy mapped_experts measurement, guard against conservative bulk link_mapped
-        // undercounting zero-copy MoE kernel reads (which reach ~0.95 * PCIe H2D on Gen4/Gen5 links).
-        const double link_floor = (pf.link > 0.0) ? (pf.link * 0.95 / 1000.0) : 0.0;
-        out.host_read_bytes_per_ms = std::max(pf.link_mapped / 1000.0, link_floor);
+        mapped_bpms = pf.link_mapped / 1000.0;
+        probed_host_read = true;
       } else if (pf.link > 0.0) {
-        out.host_read_bytes_per_ms = pf.link / 1000.0;
+        mapped_bpms = (pf.link * 0.95) / 1000.0;
+      }
+      if (mapped_bpms > 0.0) {
+        out.host_read_bytes_per_ms = mapped_bpms;
+        out.pcie_mapped_bytes_per_ms = mapped_bpms;
       }
 
       // P2 fix: select hybrid_dot and cpu_cold_flops strictly for the model's active rounds mode (pf.rounds),
@@ -342,8 +346,13 @@ plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cache
       if (pf.link > 0.0 && !(out.pcie_h2d_bytes_per_ms > 0.0)) out.pcie_h2d_bytes_per_ms = pf.link / 1000.0;
     }
   }
-  if (!(out.host_read_bytes_per_ms > 0.0)) out.host_read_bytes_per_ms = out.pcie_h2d_bytes_per_ms;
-  if (!(out.pcie_mapped_bytes_per_ms > 0.0)) out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
+  if (!(out.host_read_bytes_per_ms > 0.0)) {
+    const double fallback_mapped = out.pcie_h2d_bytes_per_ms * 0.95;
+    out.host_read_bytes_per_ms = fallback_mapped;
+    out.pcie_mapped_bytes_per_ms = fallback_mapped;
+  } else if (!(out.pcie_mapped_bytes_per_ms > 0.0)) {
+    out.pcie_mapped_bytes_per_ms = out.host_read_bytes_per_ms;
+  }
   if (!(out.cpu_cold_bytes_per_ms > 0.0)) out.cpu_cold_bytes_per_ms = out.decode_copy_bytes_per_ms * 0.65;
   // Conservative arithmetic-intensity fallback for CPU FLOP/ms when backend did not supply multi-row FLOP probe.
   if (!(out.cpu_cold_flops_per_ms > 0.0)) out.cpu_cold_flops_per_ms = out.cpu_cold_bytes_per_ms * 4.0;

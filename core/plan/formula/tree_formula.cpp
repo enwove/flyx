@@ -611,12 +611,39 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
   };
   sum_visits();
 
+  // ---- legality: in-place mapped reads (kHostRead) require a pinned host copy ----
+  for (size_t i = 0; i < tree.leaves.size(); ++i) {
+    const TreeLeaf& l = tree.leaves[i];
+    if (resident_leaf(i) || l.obj < 0 || l.weight_bytes == 0 || !(l.read_bytes() > 0.0) || offered(i)) continue;
+    if (leaf_place(d, i) != LeafPlace::kHostRead) continue;
+    const uint8_t s = live.leaf_source[i];
+    const bool has_pinned = live.leaf_pinned[i] || (s == kOnDevice && !live.leaf_mirrored[i]) || s == kPeer;
+    if (!has_pinned) {
+      ev.finishes = false;
+      ev.feasible = false;
+      ev.total_ms = ev.lower_bound_ms = kInf;
+      return ev;
+    }
+  }
+  for (size_t gi = 0; gi < tree.groups.size(); ++gi) {
+    if (mode_of(gi) != ColdMode::kHostRead) continue;
+    const MoeGroup& g = tree.groups[gi];
+    const size_t k = size_t(k_of(gi));
+    if (k < size_t(g.count) && live.groups[gi].unpinned_suffix[k] > 0 && g.touched_suffix_bytes(int(k), p) > 0.0) {
+      ev.finishes = false;
+      ev.feasible = false;
+      ev.total_ms = ev.lower_bound_ms = kInf;
+      return ev;
+    }
+  }
+
   // ---- the pinned budget: what the host copies under this decision need, and what spills to pageable memory ----
   // Host copies in pinned memory after the moves: every pinned copy, less the ones resident weights give up (single
   // copy), plus the single copies written back.  Past the pinned capacity (less the step's other pinned bytes and its
-  // staging ring), the excess goes to pageable memory: first resident weights' mirrors (the step never reads them),
-  // then cold weights, a uniform share phi of every cold read from pinned memory, which a visit then stages through
-  // the ring at the staging rate (the ring itself is pinned: phi is its fixed point).
+  // staging ring), the excess goes to pageable memory: first copies that need no staging (resident weights' mirrors
+  // and CPU-computed cold experts, which the CPU reads locally from pageable memory), then streamed cold weights
+  // (a uniform share phi of streamed reads staged through the ring).  kHostRead cold weights require pinned memory
+  // and never spill to pageable: if they exceed the remaining pinned budget, inequality 2 refuses the plan.
   const UsableCapacities caps = [&] {
     std::vector<DeviceMemoryInputs> dm = real.device_memory;
     bool named = false;
@@ -635,20 +662,43 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
   }();
   const uint64_t pinned_w = live.pinned_weight_bytes - std::min(released, live.pinned_weight_bytes) + uint64_t(wb + peer_wb);
   const uint64_t mirror_pinned = res_pinned - std::min(released, res_pinned);
-  const uint64_t cold_pinned = pinned_w - std::min(mirror_pinned, pinned_w);
+  uint64_t cpu_pinned = 0, mapped_pinned = 0;
+  for (size_t gi = 0; gi < tree.groups.size(); ++gi) {
+    const MoeGroup& g = tree.groups[gi];
+    const GroupLive& G = live.groups[gi];
+    const size_t k = size_t(k_of(gi));
+    if (k >= size_t(g.count)) continue;
+    const uint64_t grp_cold_pinned =
+        (G.pinned_prefix[size_t(g.count)] - G.pinned_prefix[k]) + G.d2h_suffix[k] + G.peer_suffix[k];
+    const ColdMode cm = mode_of(gi);
+    if (cm == ColdMode::kHostCompute) cpu_pinned += grp_cold_pinned;
+    else if (cm == ColdMode::kHostRead) mapped_pinned += grp_cold_pinned;
+  }
+  for (size_t i = 0; i < tree.leaves.size(); ++i) {
+    const TreeLeaf& l = tree.leaves[i];
+    if (resident_leaf(i) || l.obj < 0 || l.weight_bytes == 0 || offered(i)) continue;
+    if (leaf_place(d, i) != LeafPlace::kHostRead) continue;
+    const uint8_t s = live.leaf_source[i];
+    const bool has_pinned = live.leaf_pinned[i] || (s == kOnDevice && !live.leaf_mirrored[i]) || s == kPeer;
+    if (has_pinned) mapped_pinned += l.weight_bytes;
+  }
+  const uint64_t no_stage_pinned = std::min(pinned_w, saturating_add(mirror_pinned, cpu_pinned));
+  const uint64_t gpu_cold_pinned = pinned_w - no_stage_pinned;
+  const uint64_t mapped_pinned_clamped = std::min(mapped_pinned, gpu_cold_pinned);
+  const uint64_t streamed_pinned = gpu_cold_pinned - mapped_pinned_clamped;
   uint64_t spill = 0, spill_cold = 0, spill_ring = 0;
   if (caps.pinned != UINT64_MAX) {
     uint64_t other_pinned = saturating_add(real.pinned_kv_bytes, real.pinned_lease_bytes);
     for (const HostSpaceDemand& h : real.other_host_parts)
       other_pinned = saturating_add(other_pinned, h.pinned_weight_bytes + h.pinned_kv_bytes + h.staging_ring_bytes +
                                                       h.transient_pin_bytes);
-    // A visit's reads from pinned memory (pulled or read in place), each slot the ring needs at a share phi.
-    auto pinned_read = [](const VisitBytes& b) { return std::max(0.0, (b.pull > 0.0 ? b.pull : b.mapped) - b.stage); };
+    // Streamed reads from pinned memory (kHostRead weights never spill to pageable), each slot the ring needs at phi.
+    auto pinned_stream_read = [](const VisitBytes& b) { return std::max(0.0, b.pull - b.stage); };
     auto ring_at = [&](double phi) -> uint64_t {
       double slot = 0.0;
       bool staged = false;
       for (const VisitBytes& b : vb) {
-        const double st = b.stage + phi * pinned_read(b);
+        const double st = b.stage + phi * pinned_stream_read(b);
         staged = staged || st > 0.0;
         slot = std::max(slot, st);
       }
@@ -656,9 +706,6 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
       const uint64_t s = formula.staging_slot_bytes ? formula.staging_slot_bytes : uint64_t(std::ceil(slot));
       return uint64_t(ahead + 1) * s;
     };
-    // excess(phi): the pinned bytes past the capacity with the ring a share phi of cold reads needs; the cold spill
-    // phi * cold_pinned must cover what the mirrors do not.  The ring grows with phi far slower than the spill (a slot
-    // per visit, not every visit), so the iteration closes in a few steps; the final spill covers the final ring.
     const uint64_t fixed_need = saturating_add(pinned_w, other_pinned);
     auto excess_at = [&](uint64_t ring) {
       const uint64_t need = saturating_add(fixed_need, ring);
@@ -667,22 +714,22 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
     double phi = 0.0;
     for (int it = 0; it < 8; ++it) {
       const uint64_t excess = excess_at(ring_at(phi));
-      const uint64_t cold = excess - std::min(excess, mirror_pinned);
-      if (double(cold) <= phi * double(cold_pinned)) break;
-      if (cold >= cold_pinned) {
-        phi = cold_pinned > 0 ? 1.0 : 0.0;  // past every cold pinned byte: the pinned inequality refuses it
+      const uint64_t cold = excess - std::min(excess, no_stage_pinned);
+      if (double(cold) <= phi * double(streamed_pinned)) break;
+      if (cold >= streamed_pinned) {
+        phi = streamed_pinned > 0 ? 1.0 : 0.0;  // past every spillable byte: inequality 2 refuses the rest
         break;
       }
-      phi = double(cold) / double(cold_pinned);
+      phi = double(cold) / double(streamed_pinned);
     }
     if (phi > 0.0) {
-      for (VisitBytes& b : vb) b.stage += phi * pinned_read(b);
+      for (VisitBytes& b : vb) b.stage += phi * pinned_stream_read(b);
       sum_visits();
     }
     spill_ring = ring_at(phi);
     const uint64_t excess = excess_at(spill_ring);
-    spill_cold = std::min(excess - std::min(excess, mirror_pinned), cold_pinned);
-    spill = std::min(excess, mirror_pinned) + spill_cold;
+    spill_cold = std::min(excess - std::min(excess, no_stage_pinned), streamed_pinned);
+    spill = std::min(excess, no_stage_pinned) + spill_cold;
   }
   ev.spill_bytes = spill;
   ev.spill_cold_bytes = spill_cold;
@@ -713,12 +760,29 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
     ev.restore_bytes = uint64_t(sum_restore);
   }
 
-  // ---- contended rates for the pass ----
+  // ---- contended rates for the pass (including CPU reads sharing Host_DDR) ----
   double v_h2d = 0, v_stage = 0, v_disk = 0, v_mapped = 0;
+  double v_cpu_mem = cpu ? cpu->mem_bw_bps : 0.0;
+  bool any_cpu_work = false;
+  if (cpu) {
+    for (size_t gi = 0; gi < tree.groups.size(); ++gi) {
+      if (host_of(gi) && tree.groups[gi].touched_suffix_bytes(k_of(gi), p) > 0.0) {
+        any_cpu_work = true;
+        break;
+      }
+    }
+  }
+  int ddr_bus = -1;
+  for (const BusGroup& b : topo.buses) {
+    if (b.name == "Host_DDR" && b.id < 32 && std::isfinite(b.bandwidth_bps)) {
+      ddr_bus = int(b.id);
+      break;
+    }
+  }
   bool links_ok = true;
   {
     std::vector<ActiveTransfer> act;
-    int ih = -1, is = -1, id = -1, im = -1;
+    int ih = -1, is = -1, id = -1, im = -1, icpu = -1;
     if (sum_mapped > 0.0) {
       if (inp) im = int(act.size()), act.push_back({inp->id, 0.0});
       else links_ok = false;
@@ -736,11 +800,24 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
       else links_ok = false;
     }
     for (const ActiveTransfer& t : real.background_transfers) act.push_back(t);
-    const std::vector<double> rate = allocate_bandwidth(topo, act);
+    const bool cpu_on_ddr = any_cpu_work && cpu && cpu->mem_bw_bps > 0.0 && ddr_bus >= 0;
+    std::vector<double> rate;
+    if (cpu_on_ddr) {
+      HardwareTopology eff_topo = topo;
+      const LinkId cpu_link_id = LinkId(kNoLink - 1);
+      eff_topo.links.push_back({cpu_link_id, hn.pageable, hn.pageable, BusMask(1u) << ddr_bus, cpu->mem_bw_bps, 0.0,
+                                /*in_place=*/true});
+      icpu = int(act.size());
+      act.push_back({cpu_link_id, cpu->mem_bw_bps});
+      rate = allocate_bandwidth(eff_topo, act);
+    } else {
+      rate = allocate_bandwidth(topo, act);
+    }
     if (ih >= 0) v_h2d = rate[size_t(ih)];
     if (is >= 0) v_stage = rate[size_t(is)];
     if (id >= 0) v_disk = rate[size_t(id)];
     if (im >= 0) v_mapped = rate[size_t(im)];
+    if (icpu >= 0) v_cpu_mem = rate[size_t(icpu)];
   }
   const double h2d_over = h2d ? h2d->fixed_overhead_ms : 0.0;
   const double stg_over = stg ? stg->fixed_overhead_ms : 0.0;
@@ -773,51 +850,49 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
   };
   // One slice of a visit: slice j of a pass whose first row sits at `base`, of `sj` rows.
   auto gpu_slice_ms = [&](const TreeUnit& un, double base, int j, double sj) {
-    {
-      const double begin = base + double(j) * double(s_max);
-      const double mid = begin + sj * 0.5;
-      LeafWork w;
-      w.slice_rows = sj;
-      w.ctx_pos = mid;
-      double extra = 0.0;  // in-place reads, inside the visit's kernels
-      if (un.kind == TreeNodeKind::kLeaf) {
-        const size_t i = size_t(un.ref);
-        const TreeLeaf& l = tree.leaves[i];
-        w.op = l.op;
-        w.dtype = l.dtype;
-        w.flops = l.flops.at(sj, mid);
-        double ctx_read = begin + sj;
-        if (l.flops.ctx_window > 0.0) ctx_read = std::min(ctx_read, l.flops.ctx_window);
-        const bool in_place = !resident_leaf(i) && leaf_place(d, i) == LeafPlace::kHostRead && !offered(i);
-        // A slice re-reads the weights (each slice its own kernels): in place, every slice crosses the link.
-        if (in_place) extra = ms_for(l.read_bytes(), v_mapped);
-        w.local_bytes = (in_place ? 0.0 : l.read_bytes()) + l.act_bytes_per_row * sj + l.kv_bytes_per_tok * ctx_read;
-      } else {
-        const size_t gi = size_t(un.ref);
-        const MoeGroup& g = tree.groups[gi];
-        const int k = k_of(gi);
-        w.op = OpKind::kMoe;
-        w.dtype = g.dtype;
-        const double all = g.touched_suffix_bytes(0, sj);
-        const double cold = g.touched_suffix_bytes(k, sj);
-        switch (mode_of(gi)) {
-          case ColdMode::kHostCompute:
-            w.flops = sj * g.prefix_p[size_t(k)] * g.flops_per_pair;
-            w.local_bytes = std::max(0.0, all - cold) + g.act_bytes_per_row * sj;
-            break;
-          case ColdMode::kHostRead:
-            w.flops = sj * g.prefix_p.back() * g.flops_per_pair;
-            w.local_bytes = std::max(0.0, all - cold) + g.act_bytes_per_row * sj;
-            extra = in_place_ms(cold, g.touched_suffix_experts(k, sj), 1.0 - g.p_all_hit(k, sj));
-            break;
-          case ColdMode::kStreamed:
-            w.flops = sj * g.prefix_p.back() * g.flops_per_pair;
-            w.local_bytes = all + g.act_bytes_per_row * sj;
-            break;
-        }
+    const double begin = base + double(j) * double(s_max);
+    const double mid = begin + sj * 0.5;
+    LeafWork w;
+    w.slice_rows = sj;
+    w.ctx_pos = mid;
+    double extra = 0.0;  // in-place reads, inside the visit's kernels
+    if (un.kind == TreeNodeKind::kLeaf) {
+      const size_t i = size_t(un.ref);
+      const TreeLeaf& l = tree.leaves[i];
+      w.op = l.op;
+      w.dtype = l.dtype;
+      w.flops = l.flops.at(sj, mid);
+      double ctx_read = begin + sj;
+      if (l.flops.ctx_window > 0.0) ctx_read = std::min(ctx_read, l.flops.ctx_window);
+      const bool in_place = !resident_leaf(i) && leaf_place(d, i) == LeafPlace::kHostRead && !offered(i);
+      // A slice re-reads the weights (each slice its own kernels): in place, every slice crosses the link.
+      if (in_place) extra = ms_for(l.read_bytes(), v_mapped);
+      w.local_bytes = (in_place ? 0.0 : l.read_bytes()) + l.act_bytes_per_row * sj + l.kv_bytes_per_tok * ctx_read;
+    } else {
+      const size_t gi = size_t(un.ref);
+      const MoeGroup& g = tree.groups[gi];
+      const int k = k_of(gi);
+      w.op = OpKind::kMoe;
+      w.dtype = g.dtype;
+      const double all = g.touched_suffix_bytes(0, sj);
+      const double cold = g.touched_suffix_bytes(k, sj);
+      switch (mode_of(gi)) {
+        case ColdMode::kHostCompute:
+          w.flops = sj * g.prefix_p[size_t(k)] * g.flops_per_pair;
+          w.local_bytes = std::max(0.0, all - cold) + g.act_bytes_per_row * sj;
+          break;
+        case ColdMode::kHostRead:
+          w.flops = sj * g.prefix_p.back() * g.flops_per_pair;
+          w.local_bytes = std::max(0.0, all - cold) + g.act_bytes_per_row * sj;
+          extra = in_place_ms(cold, g.touched_suffix_experts(k, sj), 1.0 - g.p_all_hit(k, sj));
+          break;
+        case ColdMode::kStreamed:
+          w.flops = sj * g.prefix_p.back() * g.flops_per_pair;
+          w.local_bytes = all + g.act_bytes_per_row * sj;
+          break;
       }
-      return leaf_compute_ms(gpu, w) + extra;
     }
+    return leaf_compute_ms(gpu, w) + extra;
   };
   auto gpu_ms = [&](const TreeUnit& un, int pass, int rows) {
     double c = 0.0;
@@ -833,6 +908,11 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
     for (int j = 0; j < n_slices; ++j) c += gpu_slice_ms(un, base, j, double(std::min(s_max, rows - j * s_max)));
     return c;
   };
+  ComputeDevice eff_cpu;
+  if (cpu) {
+    eff_cpu = *cpu;
+    eff_cpu.mem_bw_bps = v_cpu_mem;
+  }
   auto cpu_ms = [&](const TreeUnit& un, int rows) {
     if (un.kind != TreeNodeKind::kMoeGroup || !host_of(size_t(un.ref))) return 0.0;
     const size_t gi = size_t(un.ref);
@@ -847,7 +927,7 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
     if (!(w.flops > 0.0) && !(g.touched_suffix_bytes(k, rows) > 0.0)) return 0.0;
     // Its rows go to the CPU and its results come back over the device's link.
     const double v_act = v_h2d > 0.0 ? v_h2d : topo.uncontended_bps(h2d ? h2d->id : kNoLink);
-    return leaf_compute_ms(*cpu, w) + 2.0 * ms_for(g.act_bytes_per_row * rows, v_act);
+    return leaf_compute_ms(eff_cpu, w) + 2.0 * ms_for(g.act_bytes_per_row * rows, v_act);
   };
   // Visits whose time does not move with the context are priced once per variant.
   auto ctx_dependent = [&](const TreeUnit& un) {
@@ -866,7 +946,7 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
 
   // ---- the three clocks ----
   const size_t U = size_t(passes) * U1;
-  std::vector<double> G(U, 0.0), X(U, 0.0);
+  std::vector<double> G(U, 0.0), X(U, 0.0), ring_rel(U, 0.0);
   std::vector<std::pair<double, double>> busy;  // H2D pull intervals, in order
   busy.reserve(U);
   double S_last = 0.0, X_last = 0.0, G_prev = 0.0;
@@ -889,7 +969,7 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
       const double issue_stage = t >= size_t(depth + ahead) + 1 ? G[t - size_t(depth + ahead) - 1] : 0.0;
       double ready = 0.0, stage_start = 0.0, stage_end = 0.0, pull_start = 0.0, pull_end = 0.0;
       if (b.stage + b.disk > 0.0) {
-        const double ring_free = t >= size_t(ring_slots) ? X[t - size_t(ring_slots)] : 0.0;
+        const double ring_free = t >= size_t(ring_slots) ? ring_rel[t - size_t(ring_slots)] : 0.0;
         stage_start = std::max({S_last, ring_free, issue_stage});
         const double dur = (b.disk > 0.0 ? dsk_over + ms_for(b.disk, v_disk) : 0.0) +
                            (b.stage > 0.0 ? stg_over + ms_for(b.stage, v_stage) : 0.0);
@@ -913,6 +993,7 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
       if (ctx_dependent(un)) c = std::max(c, gpu_ms(un, i, rows));
       ev.compute_ms += c;
       G[t] = G_prev = start + c;
+      ring_rel[t] = b.pull > 0.0 ? pull_end : (b.stage > 0.0 ? G[t] : X_last);
       if (trace) {
         TreeTraceUnit& tu = trace->units[t];
         tu.pass = i, tu.unit = int(u);
@@ -961,7 +1042,12 @@ TreeEval evaluate_tree(const IndexedTree& tree, const LiveTables& live, const Tr
   bound(h2d, sum_pull + sum_restore);
   bound(stg, sum_stage);
   bound(dsk, sum_disk);
-  bound(inp, sum_mapped);
+  if (sum_mapped > 0.0) {
+    double map_bps = inp ? topo.uncontended_bps(inp->id) : 0.0;
+    if (inp && inp->gather_overhead_ms > 0.0 && inp->gather_save_per_object_ms > 0.0 && h2d)
+      map_bps = std::max(map_bps, topo.uncontended_bps(h2d->id));
+    lb = std::max(lb, ms_for(sum_mapped, map_bps));
+  }
   ev.lower_bound_ms = finishes ? ev.move_in_ms + lb : kInf;
   ev.finishes = finishes;
 

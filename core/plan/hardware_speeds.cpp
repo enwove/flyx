@@ -327,7 +327,7 @@ double HardwareSpeeds::query_metric(interfaces::MetricId id) const {
     case MetricId::kGpuGemmFlopsPms: return gpu_compute_flops_per_ms;
     case MetricId::kGpuAttnFlopsPms: return gpu_attn_flops_per_ms;
     case MetricId::kGpuLaunchOvhMs: return gpu_launch_overhead_ms;
-    case MetricId::kPcieMappedReadBpms: return pcie_mapped_bytes_per_ms > 0.0 ? pcie_mapped_bytes_per_ms : host_read_bytes_per_ms;
+    case MetricId::kPcieMappedReadBpms: return host_read_bytes_per_ms > 0.0 ? host_read_bytes_per_ms : pcie_mapped_bytes_per_ms;
     case MetricId::kGpuGatherOvhMs: return gather_overhead_ms;
     case MetricId::kGpuGatherSavePerColdMs: return gather_save_per_cold_ms;
     case MetricId::kCpuColdBwBpms: return cpu_cold_bytes_per_ms;
@@ -396,9 +396,9 @@ PrefillStepSpeeds::StepParts HardwareSpeeds::step_compute_parts(const StepWorkEs
 }
 
 double HardwareSpeeds::mapped_read_bytes_per_ms() const {
-  return (pcie_mapped_bytes_per_ms > 0.0)
-             ? pcie_mapped_bytes_per_ms
-             : ((host_read_bytes_per_ms > 0.0) ? host_read_bytes_per_ms : pcie_h2d_bytes_per_ms);
+  if (host_read_bytes_per_ms > 0.0) return host_read_bytes_per_ms;
+  if (pcie_mapped_bytes_per_ms > 0.0) return pcie_mapped_bytes_per_ms;
+  return pcie_h2d_bytes_per_ms > 0.0 ? pcie_h2d_bytes_per_ms * 0.95 : 0.0;
 }
 
 double HardwareSpeeds::price_host_read_ms(uint64_t read_in_place_bytes) const {
@@ -410,7 +410,7 @@ double HardwareSpeeds::price_host_read_ms(uint64_t read_in_place_bytes) const {
 
 flyx_cold_split HardwareSpeeds::cold_split_costs(double bytes, double flops, int hidden) const {
   flyx_cold_split out{};
-  const double gpu = host_read_bytes_per_ms > 0 ? host_read_bytes_per_ms : mapped_read_bytes_per_ms();
+  const double gpu = mapped_read_bytes_per_ms();
   if (!(bytes > 0 && gpu > 0 && cpu_cold_bytes_per_ms > 0)) return out;
   auto ns = [](double ms) { return uint32_t(std::clamp(std::round(ms * 1e6), 0.0, double(UINT32_MAX))); };
   out.gpu_read_ns = ns(bytes / gpu);
@@ -488,11 +488,8 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
     return out;
   }
 
-  // Strategy B1: GPU zero-copy mapped read over PCIe (prefer live MoE kernel host_read rate over generic bulk probe).
-  const double v_map = (host_read_bytes_per_ms > kMinRate)
-                           ? host_read_bytes_per_ms
-                           : ((pcie_mapped_bytes_per_ms > kMinRate) ? pcie_mapped_bytes_per_ms
-                                                                    : std::max(pcie_h2d_bytes_per_ms, kMinRate));
+  // Strategy B1: GPU zero-copy mapped read over PCIe (one canonical mapped-read rate).
+  const double v_map = std::max(mapped_read_bytes_per_ms(), kMinRate);
   const double v_h2d = std::max(pcie_h2d_bytes_per_ms > kMinRate ? pcie_h2d_bytes_per_ms : v_map, kMinRate);
   out.gpu_mapped_ms = hot + B / v_map;
 
@@ -717,8 +714,7 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
     return anchor > kMinRate ? std::clamp(obs, anchor * kObservedFloor, anchor * kObservedCeil) : obs;
   };
   // Copies: H2D/D2H only from a window where no staging shared host DDR with them and no kernel's mapped reads shared
-  // the link (or, for D2H, the host DDR the reads stream from: the window's copies stay unidentified beside them);
-  // staging only from its pipeline's exclusive wall window.
+  // the link (or, for D2H, the host DDR the reads stream from: the window's copies stay unidentified beside them).
   const bool link_alone = m.stage_bytes == 0 && !m.host_in_kernels;
   if (link_alone && m.h2d_bytes >= (1ull << 20) && m.h2d_ms > 0.05) {
     const double obs = safe_rate(double(m.h2d_bytes), m.h2d_ms);
@@ -731,10 +727,6 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m, bool allow_version_bump) 
     if (obs > 0.0) {
       refit(&pcie_d2h_bytes_per_ms, blend_rate(pcie_d2h_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::pcie_d2h);
     }
-  }
-  if (m.stage_exclusive && m.stage_bytes >= (1ull << 20) && m.stage_ms > 0.05) {
-    const double obs = safe_rate(double(m.stage_bytes), m.stage_ms);
-    if (obs > 0.0) refit(&stage_bytes_per_ms, blend_rate(stage_bytes_per_ms, obs, kOnlineEwmaAlpha), SpeedParam::stage);
   }
 
   if (m.is_decode_round && m.decode_features) {
@@ -888,6 +880,7 @@ bool HardwareSpeeds::commit_version_if_drifted() {
   bool repriced = false;
   if (fitted_host_read_bytes_per_ms > 0.0 && fitted_host_read_bytes_per_ms != host_read_bytes_per_ms) {
     host_read_bytes_per_ms = fitted_host_read_bytes_per_ms;
+    pcie_mapped_bytes_per_ms = host_read_bytes_per_ms;
     repriced = true;
   }
   if (fitted_cpu_cold_bytes_per_ms > 0.0 && fitted_cpu_cold_bytes_per_ms != cpu_cold_bytes_per_ms) {

@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The tree formula and the unified planner: the four space inequalities, the roofline and its calibrator, a model
-// tree's index (a loop's weights once in space, R visits in time), one Planner::plan over every width (the fast path,
-// the CPU/GPU crossover, the tail return home), the 3-layer 32K worked example, NVIDIA + AMD sharing host DDR, and
-// Planner::plan timed at 40 layers x 256 experts (pure CPU, no GPU).
+// The tree formula and the unified planner: the four space inequalities, the roofline, a model tree's index (a loop's
+// weights once in space, R visits in time), one Planner::plan over every width (the fast path, the CPU/GPU crossover,
+// the tail return home), the 3-layer 32K worked example, NVIDIA + AMD sharing host DDR, and Planner::plan timed at 40
+// layers x 256 experts (pure CPU, no GPU).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -183,9 +183,9 @@ void test_space_inequalities() {
         "the tree bills a rewritten pageable copy as private, the mapped file as clean");
 }
 
-// ---- 5. compute and calibration ----
+// ---- 5. compute roofline ----
 
-void test_compute_and_calibration() {
+void test_compute_roofline() {
   ComputeDevice g = gpu_device("NV0", 0, 1e8, 1e12, 0.01);
   LeafWork w;
   w.op = OpKind::kDense;
@@ -199,36 +199,6 @@ void test_compute_and_calibration() {
   pl.knots = {{1, 10}, {101, 110}};
   check(near(pl.at(51, 0), 60) && near(pl.at(0, 0), 10) && near(pl.at(1e6, 0), 110),
         "piecewise-linear: linear between knots, flat outside");
-
-  std::vector<ComputeDevice> devs{g};
-  ComputeCalibrator cal(0.25);
-  ExecTelemetry pure;
-  pure.device = 0;
-  pure.op = OpKind::kMoe;
-  pure.slice_rows = 1024;
-  pure.flops = 1e9;
-  pure.local_bytes = 1e6;
-  pure.measured_ms = 5.01;  // 5 ms busy after launch: 2e8 flops/ms
-  check(cal.ingest(pure, devs), "a pure compute window is staged");
-  ExecTelemetry mixed = pure;
-  mixed.measured_ms = 50.0;
-  mixed.mixed_window = true;
-  check(!cal.ingest(mixed, devs) && cal.mixed_windows() == 1 && cal.mixed_slowdown() > 4.0,
-        "a mixed host-read window is counted as contention, never staged");
-  ExecTelemetry membound = pure;
-  membound.local_bytes = 1e10;  // 10 ms of bytes: memory explains the time
-  check(!cal.ingest(membound, devs), "a memory-bound window says nothing about flops and is not staged");
-
-  const uint64_t v0 = devs[0].version;
-  check(cal.commit(devs, /*hold_version=*/true) == 0 && devs[0].version == v0 && cal.staged() == 1,
-        "hold_version: a replayed steady graph keeps its version, the sample waits");
-  check(cal.commit(devs, false) == 1 && devs[0].version == v0 + 1, "the next non-graph step applies it");
-  const double v = devs[0].op(OpKind::kMoe, DtypeBucket::kWide).flops_per_ms(1024, 0);
-  check(near(v, 2e8), "the pure sample sets the curve at its width; the mixed window (10x slower) left no trace");
-  check(near(devs[0].op(OpKind::kMoe, DtypeBucket::kWide).flops_per_ms(1, 0), 1e8),
-        "far from the sample (1 row) the curve keeps its knot");
-  check(near(devs[0].op(OpKind::kDense, DtypeBucket::kWide).flops_per_ms(1024, 0), 1e8),
-        "another op kind's curve is untouched");
 }
 
 // ---- 3. the 3-layer MoE 32K worked example ----
@@ -1201,7 +1171,9 @@ void test_pinned_spill_steers_width() {
   req.allowed_shapes = {PassShape{16384, 16384}, PassShape{16384, 2048}};
   req.cold_modes = uint8_t(1u << unsigned(ColdMode::kStreamed));
   const uint64_t vram = 6 * kGiB;
-  RealProbe open = real_for(idx, bits({SingleGpuIds::kHostPinned}), vram);
+  // Already loaded on device + pinned so both slices fill their real VRAM budgets without 1-pass move-in cancellation.
+  const CopySet loaded = bits({SingleGpuIds::kDevice, SingleGpuIds::kHostPinned});
+  RealProbe open = real_for(idx, loaded, vram);
   open.host_memory = {};  // no host report: nothing spills
   auto only = [&](const RealProbe& r, int slice) {
     RequestShape q = req;
@@ -1217,7 +1189,7 @@ void test_pinned_spill_steers_width() {
   // The pinned budget holds the narrow slice's cold host copies, not the wide one's.
   const uint64_t all = idx.physical_weight_bytes();
   const uint64_t cold_wide = all - wide_open.pools[0].resident_bytes, cold_narrow = all - narrow_open.pools[0].resident_bytes;
-  RealProbe capped = real_for(idx, bits({SingleGpuIds::kHostPinned}), vram);
+  RealProbe capped = real_for(idx, loaded, vram);
   capped.host_memory.pin_limit_bytes = cold_narrow + (cold_wide - cold_narrow) / 4;
   const Plan wide_cap = only(capped, 16384), narrow_cap = only(capped, 2048);
   const Plan best_cap = plan(idx, hw, capped, f, req);
@@ -1232,7 +1204,7 @@ void test_pinned_spill_steers_width() {
 
 int main() {
   test_space_inequalities();
-  test_compute_and_calibration();
+  test_compute_roofline();
   test_worked_example();
   test_three_clocks();
   test_loop_dedupe();
