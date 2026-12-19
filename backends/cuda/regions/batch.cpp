@@ -9,6 +9,7 @@
 // convolutions stage directly into their slice of the shared presplit buffer before one batched output GEMM (same bits
 // as the generic path, Gate 2).
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 
 namespace flyx::cuda {
 namespace {
@@ -91,11 +92,21 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
 }
 
-void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
+void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused, ResState* res, const Block* next_block,
+               bool next_fused, bool next_streamed) {
   const RowView& v = bp.v;
-  const int R = bp.rows, nh = a.nh, hd = a.hd, w = nh * hd;
-  const int ldu = bp.seq[0].s->m->need.lora;
-  attn_in_project(v, a, R, ldu, fused);
+  const int H = a.hidden, R = bp.rows, nh = a.nh, hd = a.hd, w = nh * hd;
+  const flyx_bmodel* m = bp.seq[0].s->m;
+  const int ldu = m->need.lora;
+  if (fused && res && res->normed == &a && !a.lora && !a.body_only)
+    gemm_presplit(a.w_in, a.n_in(), H, v.b.proj, v.ld_proj, R, false, v.L);
+  else
+    attn_in_project(v, a, R, ldu, fused);
+  if (res) {
+    res->normed = nullptr;
+    res->x_staged = false;
+    res->x_staged_moe_q8 = false;
+  }
   bool any_reads_copy = false;
   for (const Pass& ps : bp.seq)
     if (ps.reads_copy(ps.s->kv[size_t(a.kv)])) {
@@ -117,6 +128,30 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
       seq_L.scratch = &sc;
     }
     attn_round_seq(ps, a, proj, v.ld_proj, q, out, v.b.part, seq_L, split_q8);
+  }
+  if (fused && res && v.L.scratch && a.post_norm.w && !a.lora && !a.body_only && next_block && next_fused &&
+      !next_streamed && !(v.L.round_rows && R > FLYX_MAX_ROWS)) {
+    const MlpBlock* nf = std::get_if<MlpBlock>(next_block);
+    if (!nf) {
+      const auto* nm = std::get_if<MoeBlock>(next_block);
+      if (nm && !nm->body_only && !nm->post_conv && !nm->res_query && nm->loop_rank == 0 && !nm->lora && nm->mlp >= 0 &&
+          (!paged::has_paged_weights(m) || paged::is_paged_block_dense_resident(m, nm->mlp))) {
+        const auto& sm = block<MlpBlock>(m, nm->mlp);
+        if (sm.hidden % 64 == 0 && sm.inter % 64 == 0) nf = &sm;
+      }
+    }
+    if (nf && !nf->body_only && !nf->lora && !nf->paged_cpu_mlp && nf->hidden == H && nf->norm.w &&
+        !(nf->w_gu.q8_inputs() && (H > 2048 || H % 32 != 0))) {
+      const bool next_q8 = nf->w_gu.q8_inputs();
+      if (split) gemm_presplit(a.w_out, H, w, v.b.h, H, R, false, v.L, a.o_b);
+      else gemm(v.b.act, w, a.w_out, H, w, v.b.h, H, R, false, v.L, a.o_b);
+      norm_add_rmsnorm_split(v.b.x, H, v.b.h, H, a.post_norm.w, a.post_norm.offset, a.post_norm.eps, nullptr,
+                             nf->norm.w, nf->norm.offset, nf->norm.eps, R, H, v.L, next_q8);
+      res->x_staged = true;
+      res->x_staged_q8 = next_q8;
+      res->x_staged_moe_q8 = false;
+      return;
+    }
   }
   attn_out_project(v, a, R, ldu, split);
 }
@@ -612,12 +647,54 @@ void run_batch(const BatchPass& bp) {
   }
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
+  const flyx_bmodel* bm = bp.seq[0].s->m;
   const size_t t0 = target_start(p0);
+  ResState res_state{};
   for (size_t k = t0; k < p0->nodes.size(); ++k) {
     const flyx_node& n = p0->nodes[k];
     const Block* b = p0->block[k];
     const bool fused = !generic_impl(p0->impl[k]);
+    const bool next_is_run =
+        k + 1 < p0->nodes.size() && p0->nodes[k + 1].kind == FLYX_NODE_RUN && p0->block[k + 1] != nullptr;
+    const bool next_streamed =
+        next_is_run && paged::has_paged_weights(bm) && !paged::is_paged_block_dense_resident(bm, p0->nodes[k + 1].block);
+    const Block* next_blk = next_is_run ? p0->block[k + 1] : nullptr;
+    const bool next_fused = next_is_run && !generic_impl(p0->impl[k + 1]);
+    const AttnBlock* next_fused_attn =
+        (next_is_run && !next_streamed && next_fused && std::holds_alternative<AttnBlock>(*next_blk))
+            ? &std::get<AttnBlock>(*next_blk)
+            : nullptr;
     if (n.kind == FLYX_NODE_RUN) {
+      if (const auto* a = std::get_if<AttnBlock>(b)) {
+        attn_rows(bp, *a, fused, &res_state, next_blk, next_fused, next_streamed);
+        continue;
+      }
+      if (const auto* f = std::get_if<MlpBlock>(b)) {
+        Pass all = bp.seq[0];  // row by row: every row at once
+        all.rows = bp.rows;
+        all.v = bp.v;
+        all.res = &res_state;
+        all.next_block = next_blk;
+        all.next_fused = next_fused;
+        all.next_fused_attn = next_fused_attn;
+        mlp_layer(all, *f, fused);
+        continue;
+      }
+      if (const auto* me = std::get_if<MoeBlock>(b)) {
+        Pass all = bp.seq[0];  // stateless GPU-resident/mapped experts: every row at once
+        all.rows = bp.rows;
+        all.v = bp.v;
+        all.res = &res_state;
+        all.next_block = next_blk;
+        all.next_fused = next_fused;
+        all.next_fused_attn = next_fused_attn;
+        all.direct_expert_epoch = bp.direct_expert_epoch;
+        moe_layer(all, *me, fused);
+        continue;
+      }
+      res_state.x_staged = false;
+      res_state.x_staged_moe_q8 = false;
+      res_state.normed = nullptr;
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         embed_rows(bp, *e);
       } else if (const auto* q = std::get_if<PerLayerInputBlock>(b)) {
@@ -627,24 +704,14 @@ void run_batch(const BatchPass& bp) {
         per_layer_input_layer(all, *q);
       } else if (const auto* g = std::get_if<GdnBlock>(b)) {
         gdn_rows(bp, *g, fused);
-      } else if (const auto* a = std::get_if<AttnBlock>(b)) {
-        attn_rows(bp, *a, fused);
-      } else if (const auto* f = std::get_if<MlpBlock>(b)) {
-        Pass all = bp.seq[0];  // row by row: every row at once
-        all.rows = bp.rows;
-        all.v = bp.v;
-        mlp_layer(all, *f, fused);
-      } else if (const auto* me = std::get_if<MoeBlock>(b)) {
-        Pass all = bp.seq[0];  // stateless GPU-resident/mapped experts: every row at once
-        all.rows = bp.rows;
-        all.v = bp.v;
-        all.direct_expert_epoch = bp.direct_expert_epoch;
-        moe_layer(all, *me, fused);
       } else if (!n.arg0) {
         head_rows(bp, std::get<HeadBlock>(*b));
       }
       continue;
     }
+    res_state.x_staged = false;
+    res_state.x_staged_moe_q8 = false;
+    res_state.normed = nullptr;
     if (n.kind == FLYX_NODE_TAP) {  // row by row too
       int head_idx = -1, feats_off = 0;
       if (const auto* df = std::get_if<DFlashBlock>(b)) {

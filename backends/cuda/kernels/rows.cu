@@ -135,7 +135,8 @@ __global__ void __launch_bounds__(512) k_rmsnorm_spread(const float* x, int ldx,
   const float wi = i < n ? w[i] : 0.f;
   float xi = 0.f;
   const float inv = rms_inv_spread(xr, n, eps, int(blockIdx.y), i, &xi);
-  if (i < n) put<true>(o, size_t(blockIdx.x) * ldy + i, size_t(blockIdx.x) * n + i, rms_value(xi, inv, offset, wi));
+  if (i < n)
+    put<true>(o, size_t(blockIdx.x) * ldy + i, size_t(blockIdx.x) * n + i, rms_value<true>(xi, inv, offset, wi));
 }
 
 __global__ void k_embed(const int* tokens, const bf16* E, int H, float* x) {
@@ -307,6 +308,107 @@ __global__ void __launch_bounds__(512, 2) k_norm_add(float* x, int ldx, const fl
     put_one(i, rms_value<true>(yr[i], inv, offset, w[i]));
 }
 
+// Exact block512_sum order using a caller-owned shared array so a kernel performing two reductions needs no extra
+// barrier between them to avoid a shared-memory race.
+__device__ __forceinline__ float block512_sum_sh(float v, float (&sh)[16]) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  v = warp_sum(v);
+  if (lane == 0) sh[warp] = v;
+  __syncthreads();
+  return warp_sum(lane < 16 ? sh[lane] : 0.f);
+}
+
+// Fused sandwich-norm: x = (x + rmsnorm(y, post_w, post_offset, post_eps)) * scale (scale null: 1), then stages
+// rmsnorm(x, next_w, next_offset, next_eps) into Out o (as rmsnorm_split does) directly from registers without
+// re-reading x or next_w from DRAM (for n <= kNormCache * 512).  One 512-thread block per row, exact rms_inv and
+// block512_sum order for both norms with non-contracted sum/scale (rules 2 & 4): bit-identical to norm_add followed
+// by rmsnorm_split for every row count and width (including n > kNormCache * 512).
+__global__ void __launch_bounds__(512, 2)
+k_norm_add_rmsnorm(float* x, int ldx, const float* y, int ldy, const float* __restrict__ post_w, float post_offset,
+                   float post_eps, const float* scale, const float* __restrict__ next_w, float next_offset,
+                   float next_eps, Out o, int n) {
+  __shared__ float sh1[16], sh2[16];
+  const int tid = int(threadIdx.x);
+
+  // Preload static post-norm weights while the preceding projection kernel finishes (PDL overlap).
+  float wv[kNormCache];
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < n) wv[u] = post_w[i];
+  }
+  pdl_wait();
+
+  const float* yr = y + size_t(blockIdx.x) * ldy;
+  float* xr = x + size_t(blockIdx.x) * ldx;
+
+  // Pass 1: exact rms_inv(yr, post_w, n, post_eps) in kNormCache + tail order.
+  float v[kNormCache];
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < n) v[u] = yr[i];
+  }
+  float ss1 = 0.f;
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u)
+    if (tid + u * 512 < n) ss1 = __fmaf_rn(v[u], v[u], ss1);
+  for (int i = tid + kNormCache * 512; i < n; i += 512) {
+    const float val = yr[i];
+    ss1 = __fmaf_rn(val, val, ss1);
+  }
+  const float inv1 = rsqrtf(block512_sum_sh(ss1, sh1) / n + post_eps);
+  const float s = scale ? *scale : 1.f;
+
+  // Pass 2: update residual x in place, keep updated x in v[] and next_w in wv[], accumulate ss2 in rms_inv order.
+  float ss2 = 0.f;
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < n) {
+      const float normed = rms_value<true>(v[u], inv1, post_offset, wv[u]);
+      const float sum = __fadd_rn(xr[i], normed);
+      const float xn = scale ? __fmul_rn(sum, s) : sum;
+      xr[i] = xn;
+      v[u] = xn;
+      wv[u] = next_w[i];
+      ss2 = __fmaf_rn(xn, xn, ss2);
+    }
+  }
+  for (int i = tid + kNormCache * 512; i < n; i += 512) {
+    const float normed = rms_value<true>(yr[i], inv1, post_offset, post_w[i]);
+    const float sum = __fadd_rn(xr[i], normed);
+    const float xn = scale ? __fmul_rn(sum, s) : sum;
+    xr[i] = xn;
+    ss2 = __fmaf_rn(xn, xn, ss2);
+  }
+  const float inv2 = rsqrtf(block512_sum_sh(ss2, sh2) / n + next_eps);
+
+  // Pass 3: stage rmsnorm(x, next_w) from registers (no DRAM re-read of x or next_w for i < kNormCache * 512).
+  // Trigger the dependent GEMM only once inv2 is ready so it does not stall in pdl_wait() across Passes 1-2.
+  pdl_trigger();
+  if (o.q8) {
+#pragma unroll
+    for (int u = 0; u < kNormCache; ++u) {
+      const int i = tid + u * 512;
+      if (i < n) put_q8<false, true>(o, blockIdx.x, i >> 5, rms_value<true>(v[u], inv2, next_offset, wv[u]));
+    }
+    for (int i = tid + kNormCache * 512; i < n; i += 512)
+      put_q8<false, true>(o, blockIdx.x, i >> 5, rms_value<true>(xr[i], inv2, next_offset, next_w[i]));
+    return;
+  }
+#pragma unroll
+  for (int u = 0; u < kNormCache; ++u) {
+    const int i = tid + u * 512;
+    if (i < n)
+      put<true>(o, size_t(blockIdx.x) * n + i, size_t(blockIdx.x) * n + i,
+                rms_value<true>(v[u], inv2, next_offset, wv[u]));
+  }
+  for (int i = tid + kNormCache * 512; i < n; i += 512)
+    put<true>(o, size_t(blockIdx.x) * n + i, size_t(blockIdx.x) * n + i,
+              rms_value<true>(xr[i], inv2, next_offset, next_w[i]));
+}
+
 // Gemma 4's per-layer inputs (E2B, E4B): pli = (rmsnorm(y) (offset + w) + pli * table_scale) * mix over each of a
 // row's dim-wide slices (blockIdx.y), y the scaled projection of the row, pli its table row.  A block of 512 a slice,
 // rms_inv's order: a row's bits whatever the rows.
@@ -424,6 +526,17 @@ void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cu
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
               const float* scale, int rows, int n, cudaStream_t st) {
   if (rows > 0 && n > 0) k_norm_add<<<rows, 512, 0, st>>>(x, ldx, y, ldy, w, offset, eps, scale, n);
+}
+
+void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const float* post_w, float post_offset,
+                            float post_eps, const float* scale, const float* next_w, float next_offset,
+                            float next_eps, int rows, int n, const Launch& L, bool q8, float* also) {
+  if (rows <= 0 || n <= 0) return;
+  if (q8 && n % 32 != 0) throw std::runtime_error("norm_add_rmsnorm_split: q8 requires n % 32 == 0");
+  Out o = split_out(L, rows, n, q8);
+  o.also = also;
+  launch_dependent(k_norm_add_rmsnorm, dim3(rows), dim3(512), L, x, ldx, y, ldy, post_w, post_offset, post_eps,
+                   scale, next_w, next_offset, next_eps, o, n);
 }
 
 void per_layer_inputs(const float* y, int ldy, float* pli, int ldp, int layers, int dim, const float* w, float offset,

@@ -1617,6 +1617,12 @@ void swiglu(const float* gu, int ld, int I, float* out, int ld_out, int rows, cu
 // after a projection, before the residual add (Gemma's), and its layer scalar.
 void norm_add(float* x, int ldx, const float* y, int ldy, const float* w, float offset, float eps,
               const float* scale, int rows, int n, cudaStream_t st);
+// x = (x + rmsnorm(y) (post_offset + post_w)) * scale (scale null: 1; on the device), then stages
+// rmsnorm(x) (next_offset + next_w) for the next GEMM (as rmsnorm_split does; also non-null: float32 normed rows
+// beside the staged ones).  Bit-identical to norm_add followed by rmsnorm_split for every row count.
+void norm_add_rmsnorm_split(float* x, int ldx, const float* y, int ldy, const float* post_w, float post_offset,
+                            float post_eps, const float* scale, const float* next_w, float next_offset,
+                            float next_eps, int rows, int n, const Launch& L, bool q8 = false, float* also = nullptr);
 // x *= s, n values of each of `rows` rows, each the float32 product (none at s = 1): an embedding's scale; on a Launch,
 // launched after the kernel before it (launch_dependent), an adapter's (lora_down's) on its GEMM's product.
 void scale_rows(float* x, int ld, int n, float s, int rows, cudaStream_t st);

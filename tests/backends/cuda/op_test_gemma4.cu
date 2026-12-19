@@ -49,6 +49,345 @@ void norm_add_case() {
   CK(cudaFree(ds));
 }
 
+// Fused sandwich-norm (norm_add_rmsnorm_split) vs float64 ops::rmsnorm (Gate 1), vs unfused norm_add + rmsnorm_split
+// (0-ULP bit-exact, Gate 2), and row-count independence R > 1 vs R = 1 (Gate 4), across H in {256, 2048, 5120, 6656,
+// 8192, 8704} (covering kNormCache = 16 boundary and post-cache tail), R in {1, 4, 8, 16, 37}, offset in {0, 1},
+// q8 in {false, true}, bf16 in {false, true}, and scale in {null, 1.0, != 1.0}.
+void norm_add_rmsnorm_split_case() {
+  auto download_u32 = [](const float* p, size_t count) {
+    CK(cudaDeviceSynchronize());
+    std::vector<uint32_t> out(count);
+    CK(cudaMemcpy(out.data(), p, count * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    return out;
+  };
+  auto download_q8 = [](const Scratch& sc, int rows, int H) {
+    CK(cudaDeviceSynchronize());
+    Q8Rows r;
+    r.q.resize(size_t(rows) * H);
+    r.d.resize(size_t(rows) * H / 32);
+    CK(cudaMemcpy(r.q.data(), sc.q8, r.q.size(), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(r.d.data(), sc.q8_scale, r.d.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    if (rows <= 16) {
+      r.sums.resize(size_t(rows) * H / 16);
+      CK(cudaMemcpy(r.sums.data(), sc.q8_sums, r.sums.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    }
+    return r;
+  };
+  auto download_u16 = [](const bf16* p, size_t count) {
+    CK(cudaDeviceSynchronize());
+    std::vector<uint16_t> out(count);
+    CK(cudaMemcpy(out.data(), p, count * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+    return out;
+  };
+
+  float* ds_one = up(Vec{1.0});
+  float* ds_val = up(Vec{0.6182});
+  const float* scales[3] = {nullptr, ds_one, ds_val};
+  const double scale_d[3] = {1.0, 1.0, double(float(0.6182))};
+
+  for (const int H : {256, 2048, 5120, 6656, 8192, 8704}) {
+    for (const int R : {1, 4, 8, 16, 37}) {
+      seed("norm_add_rmsnorm_split", H, R);
+      Vec x0 = randv(size_t(R) * H, 4.0), y = randv(size_t(R) * H, 30.0);
+      Vec pw = randv(H, 0.5), nw = randv(H, 0.4);
+      for (double& v : x0) v = float(v);
+      for (double& v : y) v = float(v);
+      for (double& v : pw) v = float(v);
+      for (double& v : nw) v = float(v);
+
+      float *dx0 = up(x0), *dx_ref = dev<float>(x0.size()), *dx_got = dev<float>(x0.size());
+      float *dx_1 = dev<float>(size_t(H)), *dy = up(y), *dpw = up(pw), *dnw = up(nw);
+      float *d_also_ref = dev<float>(x0.size()), *d_also_got = dev<float>(x0.size()), *d_also_1 = dev<float>(size_t(H));
+
+      const int sc_rows = std::max(R, 16);
+      const size_t sc_bf16_bytes = scratch_bytes(sc_rows, H, false, false);
+      const size_t sc_f32_bytes = scratch_bytes(sc_rows, H, false, true);
+      auto* sc_bf16_mem = dev<uint8_t>(sc_bf16_bytes);
+      auto* sc_f32_mem = dev<uint8_t>(sc_f32_bytes);
+      const Scratch sc_bf16 = scratch_in(sc_bf16_mem, sc_bf16_bytes, sc_rows, H, false, false);
+      const Scratch sc_f32 = scratch_in(sc_f32_mem, sc_f32_bytes, sc_rows, H, false, true);
+
+      bool all_exact = true, all_f64 = true, all_row1 = true;
+      double worst_x_err = 0.0, worst_n_err = 0.0;
+
+      for (const float off : {0.0f, 1.0f}) {
+        const float post_eps = off == 1.0f ? 1e-8f : 1e-6f;
+        const float next_eps = 1e-6f;
+        for (int sm = 0; sm < 3; ++sm) {
+          Vec want_x(x0.size()), want_n(x0.size());
+          Vec tmp(static_cast<size_t>(H));
+          for (int r = 0; r < R; ++r) {
+            ops::rmsnorm(&y[size_t(r) * H], pw.data(), H, double(post_eps), double(off), tmp.data());
+            for (int c = 0; c < H; ++c)
+              want_x[size_t(r) * H + c] = (x0[size_t(r) * H + c] + tmp[size_t(c)]) * scale_d[sm];
+            ops::rmsnorm(&want_x[size_t(r) * H], nw.data(), H, double(next_eps), double(off), &want_n[size_t(r) * H]);
+          }
+
+          struct Mode {
+            bool q8;
+            bool bf16;
+          };
+          const Mode modes[3] = {{true, false}, {false, true}, {false, false}};
+          for (const Mode mode : modes) {
+            const bool f32_stage = !mode.q8 && !mode.bf16 && R > 16;
+            // Exercise both also == nullptr (production path) and also != nullptr (side float32 rows).
+            const bool use_also = (mode.q8 && sm == 2) || (!mode.q8 && !mode.bf16 && R <= 16);
+            const Scratch& sc = f32_stage ? sc_f32 : sc_bf16;
+            Launch L = TL;
+            L.scratch = &sc;
+
+            // Unfused reference: norm_add followed by rmsnorm_split.
+            CK(cudaMemcpy(dx_ref, dx0, x0.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cudaMemset(d_also_ref, 0x5A, x0.size() * sizeof(float)));
+            norm_add(dx_ref, H, dy, H, dpw, off, post_eps, scales[sm], R, H, 0);
+            rmsnorm_split(dx_ref, H, dnw, off, next_eps, R, H, L, mode.q8, use_also ? d_also_ref : nullptr);
+
+            const std::vector<uint32_t> ref_x = download_u32(dx_ref, x0.size());
+            const std::vector<uint32_t> ref_also = use_also ? download_u32(d_also_ref, x0.size()) : std::vector<uint32_t>{};
+            Q8Rows ref_q8;
+            std::vector<uint16_t> ref_p0, ref_p1, ref_p2, ref_abuf;
+            std::vector<uint32_t> ref_af32;
+            if (mode.q8) {
+              ref_q8 = download_q8(sc, R, H);
+            } else if (R <= 16) {
+              ref_p0 = download_u16(sc.plane(0, R, H, "ref"), x0.size());
+              ref_p1 = download_u16(sc.plane(1, R, H, "ref"), x0.size());
+              ref_p2 = download_u16(sc.plane(2, R, H, "ref"), x0.size());
+            } else if (mode.bf16) {
+              ref_abuf = download_u16(sc.abuf, x0.size());
+            } else {
+              ref_af32 = download_u32(sc.af32, x0.size());
+            }
+
+            // Poison destination buffers before fused launch.
+            CK(cudaMemcpy(dx_got, dx0, x0.size() * sizeof(float), cudaMemcpyDeviceToDevice));
+            CK(cudaMemset(d_also_got, 0xA5, x0.size() * sizeof(float)));
+            if (mode.q8) {
+              CK(cudaMemset(sc.q8, 0xA5, x0.size()));
+              CK(cudaMemset(sc.q8_scale, 0xA5, (x0.size() / 32) * sizeof(float)));
+              if (R <= 16) CK(cudaMemset(sc.q8_sums, 0xA5, (x0.size() / 16) * sizeof(float)));
+            } else if (R <= 16) {
+              CK(cudaMemset(sc.plane(0, R, H, "clr"), 0xA5, x0.size() * sizeof(bf16)));
+              CK(cudaMemset(sc.plane(1, R, H, "clr"), 0xA5, x0.size() * sizeof(bf16)));
+              CK(cudaMemset(sc.plane(2, R, H, "clr"), 0xA5, x0.size() * sizeof(bf16)));
+            } else if (mode.bf16) {
+              CK(cudaMemset(sc.abuf, 0xA5, x0.size() * sizeof(bf16)));
+            } else {
+              CK(cudaMemset(sc.af32, 0xA5, x0.size() * sizeof(float)));
+            }
+
+            // Fused kernel launch.
+            norm_add_rmsnorm_split(dx_got, H, dy, H, dpw, off, post_eps, scales[sm], dnw, off, next_eps, R, H, L,
+                                   mode.q8, use_also ? d_also_got : nullptr);
+
+            const std::vector<uint32_t> got_x = download_u32(dx_got, x0.size());
+            bool exact = (got_x == ref_x);
+            if (use_also) exact = exact && (download_u32(d_also_got, x0.size()) == ref_also);
+
+            Q8Rows got_q8;
+            std::vector<uint16_t> got_p0, got_p1, got_p2, got_abuf;
+            std::vector<uint32_t> got_af32;
+            if (mode.q8) {
+              got_q8 = download_q8(sc, R, H);
+              exact = exact && (got_q8 == ref_q8);
+            } else if (R <= 16) {
+              got_p0 = download_u16(sc.plane(0, R, H, "got"), x0.size());
+              got_p1 = download_u16(sc.plane(1, R, H, "got"), x0.size());
+              got_p2 = download_u16(sc.plane(2, R, H, "got"), x0.size());
+              exact = exact && (got_p0 == ref_p0) && (got_p1 == ref_p1) && (got_p2 == ref_p2);
+            } else if (mode.bf16) {
+              got_abuf = download_u16(sc.abuf, x0.size());
+              exact = exact && (got_abuf == ref_abuf);
+            } else {
+              got_af32 = download_u32(sc.af32, x0.size());
+              exact = exact && (got_af32 == ref_af32);
+            }
+            if (!exact) {
+              all_exact = false;
+              std::printf("  FAIL norm_add_rmsnorm_split bit-exact mismatch (H=%d R=%d off=%.0f sm=%d q8=%d bf16=%d)\n",
+                          H, R, off, sm, int(mode.q8), int(mode.bf16));
+            }
+
+            // Gate 1: check against float64 reference.
+            const double x_err = relative_error(down(dx_got, x0.size()), want_x);
+            worst_x_err = std::max(worst_x_err, x_err);
+            double n_err = 0.0;
+            double n_tol = 1e-5;
+            if (mode.q8) {
+              if (use_also) {
+                const Vec also_v = down(d_also_got, x0.size());
+                n_err = relative_error(also_v, want_n);
+                if (R <= 16 && !(got_q8 == reference_round_q8(also_v, H))) all_f64 = false;
+              } else {
+                // Dequantize q8 rows and check against float64 reference (1/127 quantization step).
+                Vec deq(x0.size());
+                const int units = H / 32;
+                for (int r = 0; r < R; ++r) {
+                  for (int grp = 0; grp < units; ++grp) {
+                    const double dg = double(got_q8.d[size_t(r) * units + grp]);
+                    for (int lane = 0; lane < 32; ++lane) {
+                      int q_idx = 32 * grp + lane;
+                      if (R <= 16) {
+                        const int span = grp >> 5, in_span = std::min(32, units - (span << 5));
+                        q_idx = (span << 10) + (lane >> 4) * 16 * in_span + 16 * (grp & 31) + (lane & 15);
+                      }
+                      deq[size_t(r) * H + 32 * grp + lane] = double(got_q8.q[size_t(r) * H + q_idx]) * dg;
+                    }
+                  }
+                }
+                n_err = relative_error(deq, want_n);
+                n_tol = 2e-2;
+              }
+            } else if (R <= 16) {
+              Vec recon(x0.size());
+              for (size_t i = 0; i < x0.size(); ++i)
+                recon[i] = from_bf16(got_p0[i]) + from_bf16(got_p1[i]) + from_bf16(got_p2[i]);
+              n_err = relative_error(recon, want_n);
+            } else if (mode.bf16) {
+              Vec got_b16(x0.size());
+              for (size_t i = 0; i < x0.size(); ++i) got_b16[i] = from_bf16(got_abuf[i]);
+              n_err = relative_error(got_b16, want_n);
+              n_tol = 1e-2;  // bf16 rounding error (~2^-8)
+            } else {
+              n_err = relative_error(down(sc.af32, x0.size()), want_n);
+            }
+            if (n_tol <= 1e-5) worst_n_err = std::max(worst_n_err, n_err);
+            if (!(x_err <= 1e-5 && n_err <= n_tol)) {
+              all_f64 = false;
+              std::printf("  FAIL norm_add_rmsnorm_split f64 (H=%d R=%d off=%.0f sm=%d q8=%d bf16=%d x=%.2e n=%.2e)\n",
+                          H, R, off, sm, int(mode.q8), int(mode.bf16), x_err, n_err);
+            }
+
+            // Gate 4: row 0 at R > 1 matches a 1-row call bit-for-bit.
+            if (R > 1 && sm == 2) {
+              Launch L1 = TL;
+              L1.scratch = &sc_bf16;
+              const bool need_also1 = use_also || f32_stage;
+              CK(cudaMemcpy(dx_1, dx0, size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice));
+              CK(cudaMemset(d_also_1, 0xA5, size_t(H) * sizeof(float)));
+              norm_add_rmsnorm_split(dx_1, H, dy, H, dpw, off, post_eps, scales[sm], dnw, off, next_eps, 1, H, L1,
+                                     mode.q8, need_also1 ? d_also_1 : nullptr);
+              const std::vector<uint32_t> x1 = download_u32(dx_1, size_t(H));
+              bool row1 = std::equal(x1.begin(), x1.end(), got_x.begin());
+              if (use_also) {
+                const std::vector<uint32_t> a1 = download_u32(d_also_1, size_t(H));
+                row1 = row1 && std::equal(a1.begin(), a1.end(), ref_also.begin());
+              } else if (f32_stage) {
+                const std::vector<uint32_t> a1 = download_u32(d_also_1, size_t(H));
+                row1 = row1 && std::equal(a1.begin(), a1.end(), got_af32.begin());
+              }
+              if (R <= 16 && mode.q8) {
+                const Q8Rows q1 = download_q8(sc_bf16, 1, H);
+                row1 = row1 && std::equal(q1.q.begin(), q1.q.end(), got_q8.q.begin()) &&
+                       std::memcmp(q1.d.data(), got_q8.d.data(), q1.d.size() * sizeof(float)) == 0 &&
+                       std::memcmp(q1.sums.data(), got_q8.sums.data(), q1.sums.size() * sizeof(float)) == 0;
+              } else if (R <= 16 && !mode.q8) {
+                const auto p0_1 = download_u16(sc_bf16.plane(0, 1, H, "r1"), size_t(H));
+                const auto p1_1 = download_u16(sc_bf16.plane(1, 1, H, "r1"), size_t(H));
+                const auto p2_1 = download_u16(sc_bf16.plane(2, 1, H, "r1"), size_t(H));
+                row1 = row1 && std::equal(p0_1.begin(), p0_1.end(), got_p0.begin()) &&
+                       std::equal(p1_1.begin(), p1_1.end(), got_p1.begin()) &&
+                       std::equal(p2_1.begin(), p2_1.end(), got_p2.begin());
+              }
+              if (!row1) {
+                all_row1 = false;
+                std::printf("  FAIL norm_add_rmsnorm_split Gate 4 row0 vs R=1 (H=%d R=%d off=%.0f q8=%d bf16=%d)\n",
+                            H, R, off, int(mode.q8), int(mode.bf16));
+              }
+            }
+          }
+        }
+      }
+
+      const bool ok = all_exact && all_f64 && all_row1;
+      std::printf("  %-4s norm_add_rmsnorm_split (H=%4d, R=%2d)        max f64 err x=%.2e n=%.2e\n", ok ? "ok" : "FAIL",
+                  H, R, worst_x_err, worst_n_err);
+      g_fail += !ok;
+
+      for (void* p : {static_cast<void*>(dx0), static_cast<void*>(dx_ref), static_cast<void*>(dx_got),
+                      static_cast<void*>(dx_1), static_cast<void*>(dy), static_cast<void*>(dpw),
+                      static_cast<void*>(dnw), static_cast<void*>(d_also_ref), static_cast<void*>(d_also_got),
+                      static_cast<void*>(d_also_1), static_cast<void*>(sc_bf16_mem), static_cast<void*>(sc_f32_mem)})
+        CK(cudaFree(p));
+    }
+  }
+
+  // Non-trivial strides (ldx > H, ldy > H), mixed offsets (0.0 vs 1.0), and PDL launch flag at Muse 30B width H=6656.
+  {
+    const int H = 6656, R = 5, ldx = H + 11, ldy = H + 7;
+    seed("norm_add_rmsnorm_split_strided", H, R);
+    Vec x0 = randv(size_t(R) * ldx, 3.0), y = randv(size_t(R) * ldy, 20.0);
+    Vec pw = randv(H, 0.5), nw = randv(H, 0.4);
+    for (double& v : x0) v = float(v);
+    for (double& v : y) v = float(v);
+    for (double& v : pw) v = float(v);
+    for (double& v : nw) v = float(v);
+    float *dx_ref = up(x0), *dx_got = up(x0), *dy = up(y), *dpw = up(pw), *dnw = up(nw);
+    const size_t sc_bytes = scratch_bytes(16, H, false, false);
+    auto* sc_mem = dev<uint8_t>(sc_bytes);
+    const Scratch sc = scratch_in(sc_mem, sc_bytes, 16, H, false, false);
+    KernelOptions ko = opts(TL);
+    ko.pdl = true;
+    Launch L = TL;
+    L.scratch = &sc;
+    L.opt = &ko;
+    norm_add(dx_ref, ldx, dy, ldy, dpw, 0.f, 1e-8f, ds_val, R, H, 0);
+    rmsnorm_split(dx_ref, ldx, dnw, 1.f, 1e-6f, R, H, L, true);
+    const std::vector<uint32_t> ref_x = download_u32(dx_ref, x0.size());
+    const Q8Rows ref_q8 = download_q8(sc, R, H);
+    CK(cudaMemset(sc.q8, 0xA5, size_t(R) * H));
+    norm_add_rmsnorm_split(dx_got, ldx, dy, ldy, dpw, 0.f, 1e-8f, ds_val, dnw, 1.f, 1e-6f, R, H, L, true);
+    const bool ok = (download_u32(dx_got, x0.size()) == ref_x) && (download_q8(sc, R, H) == ref_q8);
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "norm_add_rmsnorm_split strided + mixed offset + pdl (H=6656)");
+    g_fail += !ok;
+    for (void* p : {static_cast<void*>(dx_ref), static_cast<void*>(dx_got), static_cast<void*>(dy),
+                    static_cast<void*>(dpw), static_cast<void*>(dnw), static_cast<void*>(sc_mem)})
+      CK(cudaFree(p));
+  }
+
+  // Adversarial rounded-product check (also=null, 3-plane bf16 split): verifies rms_value<true> prevents FMA
+  // contraction of next_norm product with the first bf16 subtraction (matching norm_add + rmsnorm_split bit-for-bit).
+  {
+    const int H = 32;
+    Vec x0(H, 0.0), y(H, 0.0), pw(H, 0.0), nw(H, 0.0);
+    x0[0] = 1.0 + std::ldexp(1.0, -23);
+    nw[0] = 1.0 + std::ldexp(1.0, -22);
+    float *dx_ref = up(x0), *dx_got = up(x0), *dy = up(y), *dpw = up(pw), *dnw = up(nw), *d_gen = dev<float>(H);
+    const size_t sc_bytes = scratch_bytes(16, H, false, false);
+    auto* sc_mem = dev<uint8_t>(sc_bytes);
+    const Scratch sc = scratch_in(sc_mem, sc_bytes, 16, H, false, false);
+    Launch L = TL;
+    L.scratch = &sc;
+    norm_add(dx_ref, H, dy, H, dpw, 0.f, 1e-6f, nullptr, 1, H, 0);
+    rmsnorm(dx_ref, H, dnw, 0.f, 31.f / 32.f, d_gen, H, 1, H, 0);
+    rmsnorm_split(dx_ref, H, dnw, 0.f, 31.f / 32.f, 1, H, L, false);
+    const Vec gen = down(d_gen, H);
+    const auto rp0 = download_u16(sc.plane(0, 1, H, "rp"), H);
+    const auto rp1 = download_u16(sc.plane(1, 1, H, "rp"), H);
+    const auto rp2 = download_u16(sc.plane(2, 1, H, "rp"), H);
+    CK(cudaMemset(sc.plane(0, 1, H, "clr"), 0xA5, size_t(H) * sizeof(bf16)));
+    CK(cudaMemset(sc.plane(1, 1, H, "clr"), 0xA5, size_t(H) * sizeof(bf16)));
+    CK(cudaMemset(sc.plane(2, 1, H, "clr"), 0xA5, size_t(H) * sizeof(bf16)));
+    norm_add_rmsnorm_split(dx_got, H, dy, H, dpw, 0.f, 1e-6f, nullptr, dnw, 0.f, 31.f / 32.f, 1, H, L, false);
+    const auto gp0 = download_u16(sc.plane(0, 1, H, "gp"), H);
+    const auto gp1 = download_u16(sc.plane(1, 1, H, "gp"), H);
+    const auto gp2 = download_u16(sc.plane(2, 1, H, "gp"), H);
+    const double three = 3 * std::ldexp(1.0, -23);
+    const bool witness = gen[0] == 1.0 + three;
+    const bool rounded = !witness || (from_bf16(gp0[0]) == 1.0 && from_bf16(gp1[0]) == three && gp2[0] == 0);
+    const bool ok = (gp0 == rp0) && (gp1 == rp1) && (gp2 == rp2) && rounded;
+    std::printf("  %-4s %-48s\n", ok ? "ok" : "FAIL", "norm_add_rmsnorm_split rounded product 3-plane split");
+    g_fail += !ok;
+    for (void* p : {static_cast<void*>(dx_ref), static_cast<void*>(dx_got), static_cast<void*>(dy),
+                    static_cast<void*>(dpw), static_cast<void*>(dnw), static_cast<void*>(d_gen),
+                    static_cast<void*>(sc_mem)})
+      CK(cudaFree(p));
+  }
+
+  CK(cudaFree(ds_one));
+  CK(cudaFree(ds_val));
+}
+
 // x *= s: each value the float32 product; on a Launch (lora_down's, launched after the kernel before it) the same.
 void scale_rows_case() {
   const int n = 2560, rows = 7, ld = n + 5;
@@ -476,6 +815,7 @@ void test_gemma4() {
   per_layer_gate_case();
   cluster_head_case();
   norm_add_case();
+  norm_add_rmsnorm_split_case();
   scale_rows_case();
   glu_act_case();
   prep_case(true);

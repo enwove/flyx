@@ -6,9 +6,10 @@
 
 namespace flyx::cuda {
 
-// One row per block (512 threads).  Cache up to kNormCache elements and weights per thread (10 * 512 = 5120,
-// covering 27B's hidden size in registers with zero second-pass DRAM reads of x or w).
-constexpr int kNormCache = 10;
+// One row per block (512 threads).  Cache up to kNormCache elements and weights per thread (16 * 512 = 8192,
+// covering hidden sizes up to 8192 such as Muse 30B's 6656 and 70B's 8192 in registers with zero second-pass DRAM
+// reads of x or w; even so moe_sum_norm.cu's 1024-wide float4 loop divides cleanly).
+constexpr int kNormCache = 16;
 
 // RoundProduct: the product rounded to float32 whatever the kernel takes from it next.  One that goes on to split the
 // value into bf16 parts could otherwise fuse this product with the first part's subtraction, and the generic layer
