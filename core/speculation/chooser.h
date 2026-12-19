@@ -228,15 +228,13 @@ class RoundChooser {
   // teaches nothing: by the moving average alone a draft that a few rejections rated low would stay there, the
   // first one (the session left to plain decoding) as much as the second or the third (the session held to a
   // narrower round than its text pays for).  The estimate is optimistic where it has seen little, so the draft is
-  // put to the test again, one round wider, and its average moves.  A tree and a drafter's round that keeps a
-  // state: the controller's rating.
+  // put to the test again, one round wider, and its average moves.  A tree: the controller's rating.
   double shared_tokens(size_t i, bool plain) const;
 
   SpecController spec_;
   LookupDrafter lookup_;
   std::vector<ConfidenceStopper> stoppers_;
-  // Per drafter: its narrowest round that may share a round of several sessions (-1: none; no tree, no round of a
-  // drafter that keeps a state).
+  // Per drafter: its narrowest round that may share a round of several sessions (-1: none; no tree).
   std::vector<int> narrowest_;
   std::vector<std::vector<size_t>> stop_rounds_;  // per drafter: the round of each of its stopper's checkpoints
   std::vector<char> device_stops_;                // per drafter: stops_on_device()
