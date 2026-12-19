@@ -41,6 +41,7 @@
 
 ## Aktuell
 
+- [2026/12] `v0.4.1`: Muse Glimmer 1.5 30B (Vision, DFlash2 & 2-Bit-StrataFlux), Gemma-4-Assistent & gebatchtes Gemma-4- / gpt-oss- / MoE-Dekodieren auf CUDA, standardmäßiges FP8-K/V, CPU-Q4_K-Panel-Hybrid für Dense- & MoE-Offload, deutliche Qwen4- / Muse- / Strata-Kernel-Beschleunigungen und verifizierte Tuning-Tabellen für RTX 5070 Ti / 5090 / 4090 / H100 / A100 ([v0.4.1](https://github.com/enwove/flyx/releases/tag/v0.4.1)).
 - [2026/12] `v0.4.0`: Gemma 4, gpt-oss-20b/120b, vereinheitlichtes Paged-Offload & Planer, Qwen4/Blackwell-Kernel-Beschleunigungen, System-Telemetriezeile und aktualisierte Tuning-Tabellen für RTX 5060 / 5060 Ti / 5090 ([v0.4.0](https://github.com/enwove/flyx/releases/tag/v0.4.0)).
 - [2026/12] LoRA für Inkling-2-Mini: mit Tinker trainierte Adapter auf allen Schichten, ungemergt, mit 168 tok/s auf einer RTX 5090 ([PR](https://github.com/enwove/flyx/pull/249)).
 - [2026/12] Qwen4 ab dem ersten Tag: Qwen4-35B-A3B schreibt Code mit 205–210 tok/s auf einer 16-GB-RTX 5070 Ti ([v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)).
@@ -107,7 +108,7 @@ Dekodiergeschwindigkeit in Token/s, auf vier GPUs verifiziert (greedy). **Normal
 
 Laden Sie das aktuelle Release von [GitHub Releases](https://github.com/enwove/flyx/releases) herunter — es wird lediglich ein NVIDIA-Treiber (≥ 580) benötigt:
 
-- **Windows:** Doppelklicken Sie auf `flyx-0.4.0-windows-x86_64-cuda13.exe` (oder führen Sie `.\flyx-0.4.0-windows-x86_64-cuda13.exe serve` in PowerShell aus). Der Server startet und öffnet das Dashboard automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist).
+- **Windows:** Doppelklicken Sie auf `flyx-0.4.1-windows-x86_64-cuda13.exe` (oder führen Sie `.\flyx-0.4.1-windows-x86_64-cuda13.exe serve` in PowerShell aus). Der Server startet und öffnet das Dashboard automatisch (und wählt einen anderen freien Port, falls `8080` belegt ist).
 - **Linux / WSL2:** Archiv entpacken und starten:
 
 ```sh

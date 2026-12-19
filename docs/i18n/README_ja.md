@@ -41,6 +41,7 @@
 
 ## ニュース
 
+- [2026/12] `v0.4.1`：Muse Glimmer 1.5 30B（ビジョン・DFlash2・2-bit StrataFlux）対応、CUDA 上での Gemma 4 アシスタント＆Gemma 4 / gpt-oss / MoE バッチデコード、デフォルト FP8 K/V、密モデル＆MoE オフロード向け CPU Q4_K パネルハイブリッド、Qwen4 / Muse / Strata カーネル大幅高速化、RTX 5070 Ti / 5090 / 4090 / H100 / A100 向け検証済みチューニング表の追加（[v0.4.1](https://github.com/enwove/flyx/releases/tag/v0.4.1)）。
 - [2026/12] `v0.4.0`：Gemma 4・gpt-oss-20b/120b 対応、統合ページドオフロード＆プランナー、Qwen4/Blackwell カーネル大幅高速化、システム監視バー、RTX 5060 / 5060 Ti / 5090 チューニング表の更新（[v0.4.0](https://github.com/enwove/flyx/releases/tag/v0.4.0)）。
 - [2026/12] Inkling-2-Mini が LoRA に対応：Tinker で学習した全層のアダプターをマージせずに実行し、RTX 5090 で 168 tok/s（[PR](https://github.com/enwove/flyx/pull/249)）。
 - [2026/12] Qwen4 に公開初日から対応：Qwen4-35B-A3B は 16 GB の RTX 5070 Ti でコード生成 205–210 tok/s（[v0.3.1](https://github.com/enwove/flyx/releases/tag/v0.3.1)）。
@@ -107,7 +108,7 @@
 
 [GitHub Releases](https://github.com/enwove/flyx/releases) から最新版をダウンロードしてください。必要なのは NVIDIA ドライバ（≥ 580）のみです：
 
-- **Windows：** `flyx-0.4.0-windows-x86_64-cuda13.exe` をダブルクリック（または PowerShell で `.\flyx-0.4.0-windows-x86_64-cuda13.exe serve` を実行）。サーバーが起動し、自動でダッシュボードが開きます（`8080` が使用中の場合は別の空きポートを自動選択）。
+- **Windows：** `flyx-0.4.1-windows-x86_64-cuda13.exe` をダブルクリック（または PowerShell で `.\flyx-0.4.1-windows-x86_64-cuda13.exe serve` を実行）。サーバーが起動し、自動でダッシュボードが開きます（`8080` が使用中の場合は別の空きポートを自動選択）。
 - **Linux / WSL2：** アーカイブを展開して実行：
 
 ```sh
