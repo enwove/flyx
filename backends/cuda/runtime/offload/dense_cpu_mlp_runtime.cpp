@@ -22,7 +22,7 @@ bool dense_mlp_cpu_fit(const MlpBlock& f, bool exact_situ, int act_group, int ac
   if (!f.w_down.packed() || !f.w_down.q8_inputs() || f.w_down.round.f32 || f.w_down.round.b16) return false;
 
   // Note: blk[i].data may be null during skeleton load before place_weights binds device/host pointers; pointer
-  // presence is enforced when repacking in sync_layer().
+  // presence is enforced in sync_layer().
   const bool gu_stacked =
       f.w_gu.blk.size() == 1 && f.w_gu.blk[0].dtype == FLYX_DT_GGML_Q4_K && f.w_gu.blk[0].q8 &&
       f.w_gu.blk[0].rows == 2 * f.inter;
@@ -142,34 +142,28 @@ void DenseCpuMlpRuntime::sync_layer(int phys_layer, const MlpBlock& f) {
   {
     auto it = layers_.find(phys_layer);
     if (it != layers_.end() && it->second.hidden == f.hidden && it->second.inter == f.inter &&
-        it->second.src_gu == raw_gu && it->second.src_up == raw_up && it->second.src_down == raw_down) {
+        it->second.gate_up == raw_gu && it->second.up == raw_up && it->second.down == raw_down) {
       return;
     }
   }
 
   drain();
   std::lock_guard<std::mutex> lock(exec_mu_);
-  DenseCpuMlpLayer repacked = repack_dense_cpu_mlp_layer(f.hidden, f.inter, raw_gu, raw_up, raw_down, pool_.get());
-  auto it = layers_.find(phys_layer);
-  if (it != layers_.end()) {
-    repacked_total_bytes_ -= it->second.repacked_bytes();
-    it->second = std::move(repacked);
-    repacked_total_bytes_ += it->second.repacked_bytes();
-  } else {
-    repacked_total_bytes_ += repacked.repacked_bytes();
-    layers_.emplace(phys_layer, std::move(repacked));
-  }
+  DenseCpuMlpLayer layer =
+      dense_cpu_mlp_layer(f.hidden, f.inter, raw_gu, raw_up, raw_down, dense_cpu_mlp_layout(isa_), pool_.get());
+  DenseCpuMlpLayer& slot = layers_[phys_layer];
+  repacked_total_bytes_ = repacked_total_bytes_ - slot.repacked_bytes() + layer.repacked_bytes();
+  slot = std::move(layer);
 }
 
 void DenseCpuMlpRuntime::release_layer(int phys_layer) {
   if (layers_.find(phys_layer) == layers_.end()) return;
   drain();
   std::lock_guard<std::mutex> lock(exec_mu_);
-  auto it = layers_.find(phys_layer);
-  if (it != layers_.end()) {
-    repacked_total_bytes_ -= it->second.repacked_bytes();
-    layers_.erase(it);
-  }
+  const auto it = layers_.find(phys_layer);
+  if (it == layers_.end()) return;
+  repacked_total_bytes_ -= it->second.repacked_bytes();
+  layers_.erase(it);
 }
 
 void DenseCpuMlpRuntime::release_all() {
@@ -212,7 +206,7 @@ void DenseCpuMlpRuntime::execute(const MlpBlock& f, float* x, int rows, float* h
   }
   if (f.paged_cpu_mlp_layer < 0 || layers_.find(f.paged_cpu_mlp_layer) == layers_.end()) {
     throw std::logic_error("paged dense CPU MLP: layer " + std::to_string(f.paged_cpu_mlp_layer) +
-                           " is not repacked");
+                           " is not bound");
   }
   // Ensure the fixed ring slot we are about to write has finished executing on any earlier round.
   while (enqueued_tasks_ - completed_tasks_.load(std::memory_order_acquire) >= kTaskRingSize) {
@@ -232,7 +226,7 @@ void DenseCpuMlpRuntime::execute(const MlpBlock& f, float* x, int rows, float* h
     CK(cudaMemcpyAsync(in_host_, h, bytes, cudaMemcpyDeviceToHost, L.st));
   }
 
-  // 2. Host callback: runs 16-row Q4_K panel gate|up + situ_exact SwiGLU + down on ColdPool out of DDR5,
+  // 2. Host callback: runs Q4_K gate|up + situ_exact SwiGLU + down on ColdPool out of DDR5,
   //    concurrently with TransferEngine::background() PCIe DMA into decode_dense_ring!
   Task& task = tasks_[enqueued_tasks_++ & (kTaskRingSize - 1)];
   task = {this, f.paged_cpu_mlp_layer, rows, H};

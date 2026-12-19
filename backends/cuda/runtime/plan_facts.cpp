@@ -96,8 +96,8 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   try {
     out->exact_situ = exact_situ;
     if (!has_paged_moe) {
-      // Pure dense Q4_K model: calibrate CPU 16-row panel DRAM BW & L2 compute ceiling via cached_q4k_panel_rates()
-      // (no MoE NVFP4 probes needed; < 1 ms on cached loads).
+      // Pure dense Q4_K model: calibrate the dense MLP kernel's DRAM BW & L2 compute ceiling
+      // (cached_dense_cpu_mlp_rates: no MoE NVFP4 probes needed; < 1 ms on cached loads).
       out->rounds = kNvfp4RoundsQ8;
       out->cpu_gpu_order = any_dense_q4k_exact;
       Q4KPanelRates qr{};
@@ -106,7 +106,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       {
         std::lock_guard<std::mutex> lock(m->plan_rates_mu);
         if (!m->plan_q4k_rates_ready) {
-          m->plan_q4k_rates = cached_q4k_panel_rates(m->opt);
+          m->plan_q4k_rates = cached_dense_cpu_mlp_rates(m->opt);
           if (m->plan_machine == 0) m->plan_machine = expert_path_machine_key(m->opt);
           m->plan_q4k_rates_ready = true;
         }

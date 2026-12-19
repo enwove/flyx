@@ -197,7 +197,7 @@ struct MlpBlock {
   int per_layer = -1, per_layer_dim = 0;
   Lin w_pl_gate, w_pl_proj;
   Norm pl_norm;
-  // Active paged decode plan computes this Q4_K SwiGLU MLP on CPU via 16-row SIMD panels (dense_cpu_mlp_runtime.h).
+  // The active paged decode plan computes this Q4_K SwiGLU MLP on the CPU (dense_cpu_mlp_runtime.h).
   bool paged_cpu_mlp = false;
   int paged_cpu_mlp_layer = -1;
   bool plain() const {  // SwiGLU with none of Gemma 4's stages: added as it is, or a body's (which has none of them)

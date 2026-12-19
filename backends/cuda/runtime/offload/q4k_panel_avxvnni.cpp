@@ -11,6 +11,7 @@ namespace flyx::cuda::q4k_simd {
 namespace {
 
 struct Vnni256 {
+  static constexpr bool kWideProducts = true;  // int32 sums of four products: unsigned operands up to 255
   static FLYX_Q4K_INLINE __m256i step(__m256i acc, __m256i u, __m256i s) {
     return _mm256_dpbusd_avx_epi32(acc, u, s);
   }
