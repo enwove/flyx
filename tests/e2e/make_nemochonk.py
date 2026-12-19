@@ -1,6 +1,7 @@
 # Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-"""The tiny NemoChonk (Mistral 5) models in llama.cpp's GGUF layout and their golden outputs from the float64
-reference (python/reference/flyx_ref/nemochonk.py).  No GPU, no network.
+"""The tiny NemoChonk (Mistral 5) models in llama.cpp's GGUF layout, their golden outputs from the float64 reference
+(python/reference/flyx_ref/nemochonk.py), and copies of the nano flavour's files, each changed in one way a load
+checks.  No GPU, no network.
 
     python tests/e2e/make_nemochonk.py OUT_DIR
 
@@ -46,15 +47,36 @@ between equal scores (in practice positions every indexer head's ReLU gives 0; t
 The cases decode greedily NEW_TOKENS tokens past their prompt (no stop) and are kept where every choice leads by
 MIN_MARGIN and a copy that rounds every linear's weights and inputs to bfloat16 makes the same choices; penalties
 likewise or null.  The MTP rounds are greedy_spec_mtp's (3 drafts a round, entries (h_j, t_{j+1}), no (t_0, 0) entry),
-the oracle's as golden_test's MTP oracle runs them.  The files are made again where one is missing or the stamp is not
-the digest of what they are made from (this script, the reference, fixture_common.py, the packages' versions).
+the oracle's as golden_test's MTP oracle runs them.
+
+Every file's tokenizer is Tekken's as the real files write it: tokenizer.ggml.pre tekken-num3 and add_bos_token true
+(a raw prompt begins with <s>), over the real vocabulary's first 40 control tokens, GPT-2's bytes and merges of them.
+The goldens' prompts are token ids, each beginning with <s> as a raw prompt does.
+
+bad/ holds copies of the nano flavour's MXFP4 set, each the good file but for what it is named for (checked here key
+by key and tensor by tensor; the reference's load refuses each):
+
+* nemochonk-nano-MXFP4-mix.gguf: an entry off blk.7.hc_attn_mix's diagonal (a retention that mixes streams);
+* nemochonk-nano-MXFP4-decay.gguf: blk.7.ssm_a's last head positive (a decay that grows);
+* nemochonk-nano-MXFP4-bias-space.gguf: router_bias_space "other";
+* nemochonk-nano-MXFP4-u2.gguf: every GDP block's attn_k, attn_v, ssm_beta and ssm_conv1d cut to its first two updates
+  (a gated delta product of 2 updates a token);
+* mtp-nemochonk-nano-MXFP4-<x>.gguf, sidecars to open beside the good nemochonk-nano-MXFP4.gguf: block-count, its
+  block_count 10 (its arrays and tensors those of 9 blocks still); indexer, its attention.indexer.top_k 16 (the
+  model's 8); no-experts, its block 8 attention alone (expert_feed_forward_length's last entry 0, none of the block's
+  FFN tensors); token-embd, its token_embd's last row negated, the last row an engine compares with the model's: the
+  one copy that loads (the MTP drafting with the model's table, and the load saying so), which the reference refuses
+  (it takes a sidecar's token_embd only where it is the model's).
+
+The files are made again where one is missing or the stamp is not the digest of what they are made from (this script,
+the reference, fixture_common.py, the packages' versions).
 """
 from __future__ import annotations
 
 import json
 import math
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import gguf
@@ -69,9 +91,7 @@ EMBD, VOCAB, TOP_K, CONTEXT = 256, 512, 8, 4096
 HEAD_DIM, INDEX_DIM, SSM_DK, SSM_DV, CONV = 256, 128, 128, 64, 4
 ROUTED_SCALE = float(np.float32(3.16))  # the real models' expert_weights_scale, as its f32 key holds it
 EPS_RMS, EPS_LN = float(np.float32(1e-5)), float(np.float32(1e-6))
-# the real files' pre-tokenizer is tekken-num3, which flyx's tokenizer does not split yet: gpt-4o loads in flyx and
-# llama.cpp alike, and the goldens are token ids
-PRE_TOKENIZER = "gpt-4o"
+PRE_TOKENIZER = "tekken-num3"  # the real files' (Mistral's Tekken), with add_bos_token true
 # the real vocabulary's first control tokens (ids 0 to 39 of its 1000), then GPT-2's bytes, then merges of them
 CONTROL = ["<unk>", "<s>", "</s>", "[INST]", "[/INST]", "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_RESULTS]",
            "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[IMG]", "<pad>", "[IMG_BREAK]", "[IMG_END]", "[PREFIX]", "[MIDDLE]",
@@ -275,8 +295,7 @@ def tokenizer_keys():
 
 
 def model_keys(flavour: str, fl: Flavour, cfg: nc.Config, column: str, with_mtp: bool):
-    """The keys in the real files' order; the per-block arrays a block longer where the file has the MTP layer.
-    add_bos_token is left out (the real files say true, which flyx's GGUF reader refuses today)."""
+    """The keys in the real files' order; the per-block arrays a block longer where the file has the MTP layer."""
     n = cfg.n_layer + int(with_mtp)
     a = "nemochonk."
     keys = [("general.type", "str", "model"), ("general.name", "str", f"NemoChonk tiny {flavour}"),
@@ -303,7 +322,8 @@ def model_keys(flavour: str, fl: Flavour, cfg: nc.Config, column: str, with_mtp:
         keys.append((a + "ssm.decay_min", "f32", fl.decay_min))
     keys.append((a + "hyper_connection.count", "u32", 3))
     keys += tokenizer_keys()
-    keys += [(a + "vocab_size", "u32", VOCAB), ("tokenizer.ggml.add_eos_token", "bool", False)]
+    keys += [(a + "vocab_size", "u32", VOCAB), ("tokenizer.ggml.add_bos_token", "bool", True),
+             ("tokenizer.ggml.add_eos_token", "bool", False)]
     if column != "F32":
         keys.append(("general.quantization_version", "u32", 2))
     keys.append(("general.file_type", "u32", FILE_TYPE[column]))
@@ -343,24 +363,123 @@ def tensor_order(name: str):
     return int(block), rest
 
 
-def write_files(out: Path, flavour: str, fl: Flavour, cfg: nc.Config, weights) -> dict[str, list[str]]:
+def file_parts(cfg: nc.Config, weights) -> tuple[list[str], list[str], list[str]]:
+    """The tensors of a model with its MTP layer, without it, and of its sidecar (the MTP layer's, and copies of
+    token_embd and output), each in the real files' order."""
     mtp_prefix = f"blk.{cfg.n_layer}."
     names = sorted(weights, key=tensor_order)
+    return (names, [n for n in names if not n.startswith(mtp_prefix)],
+            [n for n in names if n.startswith(mtp_prefix) or n in ("output.weight", "token_embd.weight")])
+
+
+def write_files(out: Path, flavour: str, fl: Flavour, cfg: nc.Config, weights) -> dict[str, list[str]]:
+    whole, trunk, sidecar = file_parts(cfg, weights)
     files = {}
     for column in ("F32", "BF16", "MXFP4"):
         model = f"nemochonk-{flavour}-{column}.gguf"
         embedded = column == "F32"
-        in_model = [n for n in names if embedded or not n.startswith(mtp_prefix)]
         write_gguf(out / model, model_keys(flavour, fl, cfg, column, embedded),
-                   [(n, weights[n], storage(n, weights[n].shape, column)) for n in in_model])
+                   [(n, weights[n], storage(n, weights[n].shape, column)) for n in (whole if embedded else trunk)])
         files[column] = [model]
         if not embedded:
-            sidecar = f"mtp-{model}"
-            in_sidecar = [n for n in names if n.startswith(mtp_prefix) or n in ("output.weight", "token_embd.weight")]
-            write_gguf(out / sidecar, model_keys(flavour, fl, cfg, column, True),
-                       [(n, weights[n], storage(n, weights[n].shape, column)) for n in in_sidecar])
-            files[column].append(sidecar)
+            write_gguf(out / f"mtp-{model}", model_keys(flavour, fl, cfg, column, True),
+                       [(n, weights[n], storage(n, weights[n].shape, column)) for n in sidecar])
+            files[column].append(f"mtp-{model}")
     return files
+
+
+# -- the copies in bad/
+
+BAD_FLAVOUR, BAD_COLUMN = "nano", "MXFP4"
+BAD_STEM = f"nemochonk-{BAD_FLAVOUR}-{BAD_COLUMN}"  # the good set they copy: BAD_STEM.gguf and mtp-BAD_STEM.gguf
+BAD_FILES = tuple(f"{BAD_STEM}-{defect}.gguf" for defect in ("mix", "decay", "bias-space", "u2")) + \
+    tuple(f"mtp-{BAD_STEM}-{defect}.gguf" for defect in ("block-count", "indexer", "no-experts", "token-embd"))
+# a GDP block's tensors that hold a part for each of its updates (rows of attn_k, attn_v and ssm_beta, conv channels)
+PER_UPDATE = ("attn_k.weight", "attn_v.weight", "ssm_beta.weight", "ssm_conv1d.weight")
+
+
+def with_key(keys, name: str, value):
+    """keys with nemochonk.<name>'s value replaced."""
+    name = f"{nc.ARCH}.{name}"
+    assert any(k == name for k, _, _ in keys), name
+    return [(k, kind, value if k == name else v) for k, kind, v in keys]
+
+
+def fewer_updates(cfg: nc.Config, weights, u: int) -> dict:
+    """weights with every GDP block making the first u of its updates alone: its k, v and beta rows are update-major,
+    its conv's channels q, then the k's, then the v's."""
+    w, kd, vd = dict(weights), cfg.ssm_heads * cfg.ssm_dk, cfg.ssm_heads * cfg.ssm_dv
+    for b in range(cfg.n_layer):
+        if not cfg.attention(b):
+            p = f"blk.{b}."
+            conv = weights[p + "ssm_conv1d.weight"]
+            w[p + "attn_k.weight"] = weights[p + "attn_k.weight"][:u * kd]
+            w[p + "attn_v.weight"] = weights[p + "attn_v.weight"][:u * vd]
+            w[p + "ssm_beta.weight"] = weights[p + "ssm_beta.weight"][:u * cfg.ssm_heads]
+            w[p + "ssm_conv1d.weight"] = np.concatenate([conv[:(1 + u) * kd], conv[(1 + nc.UPDATES) * kd:][:u * vd]])
+    return w
+
+
+def write_bad(out: Path, fl: Flavour, cfg: nc.Config, weights) -> dict[str, set[str]]:
+    """BAD_FILES in bad/ (the docstring's list) from BAD_FLAVOUR's description and weights.  Returns each one's path
+    and the keys and tensors it differs from its good file in."""
+    _, trunk, sidecar = file_parts(cfg, weights)
+    trunk_keys, sidecar_keys = (model_keys(BAD_FLAVOUR, fl, cfg, BAD_COLUMN, mtp) for mtp in (False, True))
+    gdp = [b for b in range(cfg.n_layer) if not cfg.attention(b)]
+    mix, decay, embd = f"blk.{gdp[-1]}.hc_attn_mix.weight", f"blk.{gdp[-1]}.ssm_a.weight", "token_embd.weight"
+    mixing, growing, other_embd = weights[mix].copy(), weights[decay].copy(), weights[embd].copy()
+    mixing[-1, 0] = 2.0 ** -8  # an entry off the diagonal (BF16 holds it)
+    growing[-1] = -growing[-1]  # the last head's decay rate positive
+    other_embd[-1] = -other_embd[-1]  # the last row, the last of those the engine compares with the model's
+    attention_only = replace(cfg, expert_ffn_length=cfg.expert_ffn_length[:-1] + (0,))
+    mtp_block = nc.weight_shapes(attention_only, trunk=False, mtp_shortcut=fl.mtp_shortcut)
+    no_ffn = [n for n in sidecar if n in mtp_block or not n.startswith(f"blk.{cfg.n_layer}.")]
+    a = f"{nc.ARCH}."
+    copies = {  # name: its keys, its weights, the tensors it holds, and what makes it differ from its good file
+        f"{BAD_STEM}-mix.gguf": (trunk_keys, {**weights, mix: mixing}, trunk, {mix}),
+        f"{BAD_STEM}-decay.gguf": (trunk_keys, {**weights, decay: growing}, trunk, {decay}),
+        f"{BAD_STEM}-bias-space.gguf": (with_key(trunk_keys, "router_bias_space", "other"), weights, trunk,
+                                        {a + "router_bias_space"}),
+        f"{BAD_STEM}-u2.gguf": (trunk_keys, fewer_updates(cfg, weights, 2), trunk,
+                                {f"blk.{b}.{t}" for b in gdp for t in PER_UPDATE}),
+        f"mtp-{BAD_STEM}-block-count.gguf": (with_key(sidecar_keys, "block_count", cfg.n_layer + 2), weights, sidecar,
+                                             {a + "block_count"}),
+        f"mtp-{BAD_STEM}-indexer.gguf": (with_key(sidecar_keys, "attention.indexer.top_k", 2 * TOP_K), weights,
+                                         sidecar, {a + "attention.indexer.top_k"}),
+        f"mtp-{BAD_STEM}-no-experts.gguf": (model_keys(BAD_FLAVOUR, fl, attention_only, BAD_COLUMN, True), weights,
+                                            no_ffn, {a + "expert_feed_forward_length", *set(sidecar) - set(no_ffn)}),
+        f"mtp-{BAD_STEM}-token-embd.gguf": (sidecar_keys, {**weights, embd: other_embd}, sidecar, {embd}),
+    }
+    assert tuple(copies) == BAD_FILES, tuple(copies)
+    (out / "bad").mkdir(exist_ok=True)
+    for name, (keys, w, names, _) in copies.items():
+        write_gguf(out / "bad" / name, keys, [(n, w[n], storage(n, w[n].shape, BAD_COLUMN)) for n in names])
+    return {f"bad/{name}": differs for name, (*_, differs) in copies.items()}
+
+
+def differences(a: Path, b: Path) -> set[str]:
+    """The keys and tensors two GGUF files differ in: a value, a type, a shape or the bytes, or one file alone holding
+    it."""
+    def contents(path):
+        reader = gguf.GGUFReader(str(path))
+        keys = {name: f.contents() for name, f in reader.fields.items() if not name.startswith("GGUF.")}
+        return keys | {t.name: (int(t.tensor_type), tuple(int(d) for d in t.shape), t.data.tobytes())
+                       for t in reader.tensors}
+    first, second = contents(a), contents(b)
+    return {name for name in first.keys() | second.keys() if first.get(name) != second.get(name)}
+
+
+def check_bad(out: Path, copies: dict[str, set[str]]):
+    """Each copy differs from its good file in what it is named for alone, and the reference's load refuses it."""
+    for name, differs in copies.items():
+        sidecar = Path(name).name.startswith("mtp-")
+        found = differences(out / f"{'mtp-' if sidecar else ''}{BAD_STEM}.gguf", out / name)
+        assert found == differs, (name, sorted(found ^ differs))
+        try:
+            nc.load(out / f"{BAD_STEM}.gguf", mtp=out / name) if sidecar else nc.load(out / name)
+        except ValueError:
+            continue
+        raise AssertionError(f"the reference loads {name}")
 
 
 # -- the goldens
@@ -465,6 +584,7 @@ def main(out: Path):
     made = [out / f"golden_nemochonk_{f}.json" for f in FLAVOURS]
     made += [out / f"{prefix}nemochonk-{f}-{c}.gguf" for f in FLAVOURS for c in ("F32", "BF16", "MXFP4")
              for prefix in ("", "mtp-") if prefix == "" or c != "F32"]
+    made += [out / "bad" / name for name in BAD_FILES]
     if stamp.exists() and stamp.read_text() == digest and all(m.exists() for m in made):
         return
     stamp.unlink(missing_ok=True)
@@ -473,6 +593,8 @@ def main(out: Path):
         weights = draw_weights(cfg, fl)
         files = write_files(out, flavour, fl, cfg, weights)
         check_files(out, files, cfg, weights)
+        if flavour == BAD_FLAVOUR:
+            check_bad(out, write_bad(out, fl, cfg, weights))
         model = nc.NemoChonk(cfg, weights)
         report = nc.self_test(model, list(range(FIRST_TEXT, FIRST_TEXT + TOP_K + 5)), splits=(TOP_K, TOP_K + 1))
         assert all(v < 1e-11 for v in report.values()), report
