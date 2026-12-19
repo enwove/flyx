@@ -32,7 +32,7 @@
 //   prompt's last row the same logits, bit for bit, whichever passes of more
 //   than 16 rows prefill it; replay_head's pre-head vector after a pass that
 //   samples nothing (none where it skipped E2B's shared-K/V layers).  On CUDA, whose load takes the model's tree,
-//   the dense and MoE models alone: E2B's and E4B's layers and the assistant refused there, saying why.
+//   the dense and MoE models and the assistant beside them: E2B's and E4B's layers refused there, saying why.
 // * Gemma 4's layers placed by a prompt pass's plan (CUDA): experts read from host memory beside the dense MLP, the
 //   dense weights streamed, full residency's tokens.
 #include <algorithm>
@@ -78,6 +78,7 @@ struct Load {
   std::string options{};  // backend options, after the tested backend's own
   std::string activations{};  // EngineOptions::activations ("": as the file has it)
   std::string lora_file{};  // EngineOptions::lora_file
+  std::string mmproj_file{};  // EngineOptions::mmproj_file
   int kv = FLYX_KV_16;  // the golden tokens and drafts are binary16 K/V's
   bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
   std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
@@ -101,6 +102,7 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.drafter_files = how.drafter_files;
   options.activations = how.activations;
   options.lora_file = how.lora_file;
+  options.mmproj_file = how.mmproj_file;
   options.kv = how.kv;
   options.chat_template = how.chat_template;
   options.load_reads = how.load_reads;
@@ -1002,11 +1004,8 @@ void gemma4_flyx(const std::string& dir, const std::string& backend) {
   auto fp4_plain = engine(fp4, backend, {.activations = "exact"});
   auto fp4_lookup = engine(fp4, backend, {.speculative = true, .drafter = "none", .activations = "exact",
                                           .lookup = true});
-  // its assistant on the backends that take it (CUDA's load refuses it: gemma4_cuda_refusals)
-  std::unique_ptr<Engine> fp4_mtp =
-      backend == "cuda" ? nullptr
-                        : engine(fp4, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
-                                                .activations = "exact"});
+  auto fp4_mtp =
+      engine(fp4, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant}, .activations = "exact"});
   std::unique_ptr<Engine> fp4_ref = backend != "cpu_ref" ? engine(fp4, "cpu_ref") : nullptr;
   for (const auto& item : golden.at("cases")) {
     auto p = item.at("prompt").get<std::vector<int32_t>>();
@@ -1014,8 +1013,7 @@ void gemma4_flyx(const std::string& dir, const std::string& backend) {
     for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);
     const auto want = tokens_of(*fp4_plain, p, 24);
     check(tokens_of(*fp4_lookup, p, 24) == want, "tiny gemma4 NVFP4: prompt lookup's rounds give plain decoding's");
-    if (fp4_mtp)
-      check(tokens_of(*fp4_mtp, p, 24) == want, "tiny gemma4 NVFP4: its assistant's rounds give plain decoding's");
+    check(tokens_of(*fp4_mtp, p, 24) == want, "tiny gemma4 NVFP4: its assistant's rounds give plain decoding's");
     if (fp4_ref) {
       const int agree = forced_agreement(*fp4_plain, p, tokens_of(*fp4_ref, p, 24));
       check(agree >= 20, "tiny gemma4 NVFP4: teacher forced, the float64 backend's tokens at " +
@@ -1134,6 +1132,45 @@ void gemma4_head_dim_512(const std::string& dir, const std::string& backend) {
             "tiny " + stem + ", attention=split: transformers' tokens, prefill in passes of up to 64 rows");
     }
   }
+}
+
+// Gemma 4's assistant on CUDA beside a target of global heads of 512 (every real Gemma 4's: their own kernels), the
+// dense Q8_0 model (tiny_gemma4_hd512.gguf): its rounds give plain decoding's tokens, greedy and seeded, in two
+// sessions at once and over a session's continuation, its linears as stored (auto) and in NVFP4; with exact inputs
+// and its linears as stored, its first drafts transformers'.
+void gemma4_head_dim_512_assistant(const std::string& dir, const std::string& backend) {
+  if (backend != "cuda") return;
+  const std::string path = dir + "/tiny_gemma4_hd512.gguf", assistant = dir + "/tiny_gemma4_hd512_assistant";
+  std::ifstream f(dir + "/golden_gemma4_hd512.json");
+  const json golden = json::parse(f);
+  auto plain = engine(path, backend);
+  for (const std::string weights : {"", "draft_weights=nvfp4"}) {
+    auto mtp = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
+                                      .options = weights});
+    const std::string what = "tiny gemma4_hd512, its assistant" + (weights.empty() ? "" : " (" + weights + ")");
+    for (const auto& item : golden.at("cases")) {
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      check(tokens_of(*mtp, p, 24) == tokens_of(*plain, p, 24), what + ": its rounds give plain decoding's tokens");
+      check(tokens_of(*mtp, p, 24, true) == tokens_of(*plain, p, 24, true), what + ": its rounds keep seeded sampling");
+      two_sessions(*mtp, *plain, p, what + "'s rounds");
+      one_session(*mtp, *plain, p, what + "'s rounds");
+    }
+  }
+  auto exact = engine(path, backend, {.speculative = true, .drafter = "mtp", .drafter_files = {assistant},
+                                      .options = "draft_weights=exact", .activations = "exact"});
+  size_t compared = 0;
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto drafts = item.at("drafts").get<std::vector<int32_t>>();
+    std::vector<int32_t> got;
+    const auto trace = traced(*exact, p, 24, &got);
+    const flyx_round_result* first = trace.size() > 1 ? &trace[1] : nullptr;
+    const size_t n = first ? std::min(size_t(first->n_drafts), drafts.size()) : 0;
+    check(first && first->n_drafts > 0 && std::equal(drafts.begin(), drafts.begin() + std::ptrdiff_t(n), first->drafts),
+          "tiny gemma4_hd512: its assistant's first drafts are transformers'");
+    compared += n;
+  }
+  check(compared >= 10, "tiny gemma4_hd512: " + std::to_string(compared) + " of its assistant's drafts compared");
 }
 
 // Gemma 4's layers placed by a prompt pass's plan (--resource-plan-file) through its tree: the experts beside the
@@ -1527,7 +1564,9 @@ void gemma4_replay_after_skip(const std::string& dir, const std::string& backend
 }
 
 // What the CUDA load takes of Gemma 4 through its tree: not yet E2B's and E4B's layers (per-layer inputs, layers on
-// another's K/V) nor its assistant, refused at the load with the reason (a clear error, never a crash).
+// another's K/V), refused at the load with the reason (a clear error, never a crash).  Its assistant is in the tree:
+// one --drafter auto chose (the companion `flyx pack` bundles or the Hub gives) stays beside the model, its rounds
+// plain decoding's tokens (gemma4_assistant checks it named).
 void gemma4_cuda_refusals(const std::string& dir) {
   for (const std::string stem : {"gemma4_e"}) {
     const auto why = refusal(dir + "/tiny_" + stem + ".gguf", "cuda", {});
@@ -1537,23 +1576,16 @@ void gemma4_cuda_refusals(const std::string& dir) {
   }
   const std::string assistant = dir + "/tiny_gemma4_assistant";
   for (const std::string file : {assistant, assistant + ".gguf"}) {
-    const auto why = refusal(dir + "/tiny_gemma4.gguf", "cuda",
-                             {.speculative = true, .drafter = "mtp", .drafter_files = {file}});
-    check(why.find("unified CUDA loading requires a ModelTree for gemma4") != std::string::npos &&
-              why.find("assistant") != std::string::npos,
-          "tiny gemma4 with its assistant: refused on CUDA, saying why (" + why + ")");
-    // Not named (--drafter auto, the companion `flyx pack` bundles or the Hub gives): left out, the model loads
-    // without it and decodes as plain decoding does.
     std::string failed;
     auto chosen = engine(dir + "/tiny_gemma4.gguf", "cuda",
                          {.speculative = true, .drafter = "", .drafter_files = {file}}, &failed);
-    check(chosen && chosen->model().drafters() == 0,
-          "tiny gemma4 with its assistant, drafter auto: loads on CUDA without it (" + failed + ")");
+    check(chosen && chosen->model().drafters() == 1,
+          "tiny gemma4 with its assistant, drafter auto: loads on CUDA with it (" + failed + ")");
     if (chosen) {
       auto plain = engine(dir + "/tiny_gemma4.gguf", "cuda");
       const std::vector<int32_t> p = {5, 17, 99, 3, 250, 41, 7, 12};
       check(tokens_of(*chosen, p, 16) == tokens_of(*plain, p, 16),
-            "tiny gemma4, its assistant left out: plain decoding's tokens");
+            "tiny gemma4, its assistant chosen by auto: plain decoding's tokens");
     }
   }
 }
@@ -2469,19 +2501,25 @@ int main(int argc, char** argv) {
     gpt_oss_passes(dir, backend);
     gpt_oss_thinking_budget(dir, backend);
     if (backend == "cuda") gpt_oss_placed(dir);
-    // Gemma 4's dense and MoE layers run on every backend; on CUDA, whose load takes the model's tree, E2B's and
-    // E4B's layers and the assistant are refused until the tree describes them (gemma4_cuda_refusals).
+    // Gemma 4's dense and MoE layers and its assistant run on every backend; on CUDA, whose load takes the model's
+    // tree, E2B's and E4B's layers are refused until the tree describes them (gemma4_cuda_refusals).
     gemma4_dense(dir, backend);
     gemma4_moe(dir, backend);
     gemma4_moe_nvfp4(dir, backend);
     gemma4_flyx(dir, backend);
     gemma4_passes(dir, backend);
+    gemma4_assistant(dir, backend);
+    {  // A projector beside a model whose vision this build does not read: said before the file is opened as one.
+      const auto why = refusal(dir + "/tiny_gemma4.gguf", backend, {.mmproj_file = dir + "/mmproj-tiny.gguf"});
+      check(why.find("reads no vision projector beside a gemma4 model") != std::string::npos,
+            "tiny gemma4: --mmproj refused, as a projector (" + why + ")");
+    }
     if (backend == "cuda") {
       gemma4_placed(dir);
       gemma4_cuda_refusals(dir);
       gemma4_head_dim_512(dir, backend);
+      gemma4_head_dim_512_assistant(dir, backend);
     } else {
-      gemma4_assistant(dir, backend);
       gemma4_e(dir, backend);
     }
     if (backend != "cpu_ref") packed(dir, backend);

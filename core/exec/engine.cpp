@@ -876,8 +876,15 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
     return false;
-  if (opt_.vision && !opt_.mmproj_file.empty())
+  if (opt_.vision && !opt_.mmproj_file.empty()) {
+    // Said here, not as a companion the model's build finds no use for (which it names as no drafter it takes).
+    const std::vector<std::string> vision = interfaces::vision_architectures();
+    if (std::find(vision.begin(), vision.end(), file_.arch()) == vision.end())
+      return *err = "--mmproj " + opt_.mmproj_file + ": this build reads no vision projector beside a " +
+                    file_.arch() + " model (it serves text only): load it without one",
+             false;
     if (!file_.add(opt_.mmproj_file, err, opt_.allow_path, ModelFile::CompanionRole::Projector)) return false;
+  }
   const auto* ple = interfaces::ple_table(file_);
   ReadAhead ahead;
   if (!ple) ahead.start(file_);

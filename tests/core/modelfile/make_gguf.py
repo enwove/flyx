@@ -769,6 +769,7 @@ def main(out):
     tiny_gemma4.write(out)
     tiny_gemma4.write(out, quant=False, stem="gemma4_f32")
     tiny_gemma4.write(out, quant=False, stem="gemma4_hd512_f32", hd512=True)
+    tiny_gemma4.write(out, stem="gemma4_hd512", hd512=True)  # with its assistant: the head width real ones draft at
     tiny_gemma4.write(out, stem="gemma4_moe", moe=True)
     tiny_gemma4.write(out, stem="gemma4_moe_hd512", moe=True, hd512=True)
     tiny_gemma4.write(out, quant=False, stem="gemma4_moe_f32", moe=True)
