@@ -208,7 +208,7 @@ bool PagedRuntime::reclaim_pinned_weights(size_t target, const TranslatedPlan* i
     const int tid = int(i);
     if (priority[i] < 0 || has_pending_eviction_for_object(tid)) continue;
     const auto& rec = table_.get(tid);
-    if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pinned ||
+    if (!is_weight_object_class(rec.kind) || rec.host_tier != HostTier::pinned ||
         !rec.logical_bytes || rec.is_dirty() || !rec.host_range_valid(0, rec.logical_bytes)) continue;
     candidates.push_back(tid);
   }
@@ -1273,7 +1273,7 @@ void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t 
     if (!rec.has_host_backing()) {
       out_tier[i] = 2u;
     } else {
-      const bool is_pg = rec.external_host ? rec.host_pageable : (rec.host_tier == HostTier::pageable);
+      const bool is_pg = (rec.host_tier == HostTier::pageable);
       out_tier[i] = is_pg ? 1u : 0u;
     }
   }

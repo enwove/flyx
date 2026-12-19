@@ -1951,7 +1951,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
     try {
       paged::prepare_cpu_cold_experts(m, plan->objects, plan->n_objects, plan->n_cold_splits, op);
     } catch (const std::exception& e) {
-      return fail_exception(e, std::string(op) + ": ");
+      const int rc = fail_exception(e, std::string(op) + ": ");
+      return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
     }
     if (auto* pool = m->cpu_workers()) pool->quiesce();
     paged::release_pageable_stage(m);
@@ -2114,7 +2115,8 @@ static int enter_pass_plan(flyx_bmodel* m, const flyx_res_pass_plan* plan, bool 
         }
       }
     }
-    return fail_exception(e, std::string(op) + ": ");
+    const int rc = fail_exception(e, std::string(op) + ": ");
+    return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
 }
 

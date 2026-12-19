@@ -802,7 +802,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     };
     for (int tid : tp.host_read_kv_tids) {
       const auto& rec = rt.table_.get(tid);
-      if (!rec.external_host && rec.logical_bytes > 0) {
+      if (rec.logical_bytes > 0) {
         const bool dst_pageable = (rec.planned_host_pageable == 1);
         const auto sit = tp.active_spans_by_tid.find(tid);
         auto add_hr_range = [&](size_t lo, size_t hi) {
@@ -833,7 +833,6 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       for (const auto& p : st.write_back) {
         if (p.bytes == 0 || !is_active(p.object)) continue;
         const auto& rec = rt.table_.get(p.object);
-        if (rec.external_host) continue;
         const size_t raw_end = p.offset + p.bytes;
         const size_t need = vmm::round_up(raw_end, gran);
         const bool dst_pageable =
@@ -911,7 +910,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       for (const auto& [tid, slot] : rt.pool_valid_contents_) {
         if (tp.prev_pool_by_tid.count(tid) != 0 || !is_active(tid)) continue;
         const auto& rec = rt.table_.get(tid);
-        if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host || rec.has_host_backing()) {
+        if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.has_host_backing()) {
           continue;
         }
         if (slot.bytes == 0 || slot.offset + slot.bytes > tp.prev_arena_mapped) continue;
@@ -938,7 +937,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       for (const auto& [tid, slot] : tp.prev_pool_by_tid) {
         if (!is_active(tid) || next_res_tids_sim.contains(tid) || tp.host_read_tids.count(tid) != 0) continue;
         const auto& rec = rt.table_.get(tid);
-        if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host || rec.has_host_backing()) {
+        if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.has_host_backing()) {
           continue;
         }
         const size_t need_b = rec.logical_bytes > 0 ? rec.logical_bytes : slot.bytes;
@@ -1001,8 +1000,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
     if (!tp.keep_resident_holds) {
       for (const auto& sp : tp.resident) {
         const auto& rec = rt.table_.get(sp.object);
-        if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing() ||
-            rec.external_host) {
+        if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing()) {
           continue;
         }
         const size_t b = rec.logical_bytes;
@@ -1012,7 +1010,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
       auto charge_retiring = [&](int tid, size_t fallback_bytes) {
         if (next_res_tids_sim.contains(tid) || tp.high_zone_surviving.count(tid) != 0 || !is_active(tid)) return;
         const auto& rec = rt.table_.get(tid);
-        if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host) return;
+        if (!is_weight_object_class(rec.kind) || rec.has_host_copy()) return;
         const size_t b = rec.logical_bytes > 0 ? rec.logical_bytes : fallback_bytes;
         const bool dst_pg = (resolve_retire_host_tier(rec, tp.host_read_tids.count(tid) != 0) == HostTier::pageable);
         if (dst_pg) retiring_weight_pageable += b;
@@ -1024,7 +1022,7 @@ TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t ph
         const int tid = int(i);
         if (next_res_tids_sim.contains(tid)) continue;
         const auto& rec = rt.table_.get(tid);
-        if (!is_weight_object_class(rec.kind) || rec.external_host) continue;
+        if (!is_weight_object_class(rec.kind)) continue;
         if (rec.host_tier == HostTier::pinned && rec.planned_host_pageable == 1) {
           demoting_weight_pinned += rec.logical_bytes;
         }

@@ -32,7 +32,6 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/step_work.h"
-#include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/unified_planner.h"
 #include "core/os/os.h"

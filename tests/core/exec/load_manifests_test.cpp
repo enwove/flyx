@@ -610,9 +610,11 @@ void test_workspace_minimum_walk_budget_short_one_byte() {
   const uint64_t need = wr.held_peak_bytes > 0 ? wr.held_peak_bytes
                         : wr.arena_peak_bytes > 0 ? wr.arena_peak_bytes
                                                   : wr.peak_bytes;
-  check(plan::check_hand_plan_fit(wr, m, need, 0, &err), "walk: a budget at the walked need fits");
+  check(plan::check_hand_plan_fit(wr, m, plan::PrefillBudgets{need, 0, 0}, &err),
+        "walk: a budget at the walked need fits");
   err.clear();
-  check(!plan::check_hand_plan_fit(wr, m, need - 1, 0, &err), "walk: a budget one byte short refuses");
+  check(!plan::check_hand_plan_fit(wr, m, plan::PrefillBudgets{need - 1, 0, 0}, &err),
+        "walk: a budget one byte short refuses");
   check(contains(err, "shortfall 1 bytes"), "walk: the refusal names the one-byte shortfall");
 }
 

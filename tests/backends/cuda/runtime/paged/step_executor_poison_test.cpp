@@ -79,8 +79,7 @@ struct Pass {
 
 // Granules are reused as soon as their last use is earlier than a new piece's first access (pulls: their issuing
 // step), the order the step lists' validation and the fences must keep.
-Pass random_pass(Rng& rng, ObjectTable& table, size_t granule, int arena_granules, uint8_t* pinned,
-                 size_t pinned_bytes, int ws_object) {
+Pass random_pass(Rng& rng, ObjectTable& table, size_t granule, int arena_granules, int ws_object) {
   Pass pass;
   StepLists& l = pass.lists;
   const int n = pick(rng, 3, 14);
@@ -89,7 +88,6 @@ Pass random_pass(Rng& rng, ObjectTable& table, size_t granule, int arena_granule
   l.steps.resize(size_t(n));
   pass.ws_seed.assign(size_t(n), 0);
   std::vector<int> busy(size_t(arena_granules), -1);
-  size_t pinned_used = 0;
   uint32_t next_seed = uint32_t(rng() % 100000) * 16 + 1;
   auto range = [&](int step, int granules) -> int {
     for (int tries = 0; tries < 16; ++tries) {
@@ -108,19 +106,15 @@ Pass random_pass(Rng& rng, ObjectTable& table, size_t granule, int arena_granule
     d.name = "poison_piece";
     d.va_bytes = bytes;
     d.bytes = bytes;
+    if (kind != Piece::kPull) d.kind = ObjectClass::kv_exact;
+    const int id = table.add_object(d);
     if (kind == Piece::kPull) {
-      if (pinned_used + bytes > pinned_bytes) throw std::runtime_error("test pinned block exhausted");
-      uint8_t* host = pinned + pinned_used;
-      pinned_used += bytes;
-      auto* w = reinterpret_cast<uint32_t*>(host);
+      table.ensure_host_backing(id, bytes, HostTier::pinned);
+      auto* w = reinterpret_cast<uint32_t*>(table.get(id).host_ptr());
       for (size_t i = 0; i < bytes / 4; ++i) w[i] = pattern_word(seed, i);
-      d.external_host = host;
-      d.external_host_bytes = bytes;
-      d.has_host_copy = true;
-    } else {
-      d.kind = ObjectClass::kv_exact;
+      table.add_host_valid_range(id, 0, bytes);
     }
-    return table.add_object(d);
+    return id;
   };
   auto pull = [&](int issuer, int target, std::vector<StepPiece>* list) {
     const int granules = pick(rng, 1, 2);
@@ -186,7 +180,7 @@ struct Totals {
 };
 
 // Runs one pass on the device and checks it.  `drop_fences`: the negative control.
-void run_pass(Rng& rng, PagePool& dev_pool, PagePool& host_pool, uint8_t* pinned, size_t pinned_bytes,
+void run_pass(Rng& rng, PagePool& dev_pool, PagePool& host_pool,
               unsigned* errors, uint32_t* spin_word, bool drop_fences, Totals& t) {
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
   const size_t granule = dev_pool.granule();
@@ -197,7 +191,7 @@ void run_pass(Rng& rng, PagePool& dev_pool, PagePool& host_pool, uint8_t* pinned
   ws.kind = ObjectClass::workspace;
   ws.va_bytes = granule;
   const int ws_object = table.add_object(ws);
-  Pass pass = random_pass(rng, table, granule, arena_granules, pinned, pinned_bytes, ws_object);
+  Pass pass = random_pass(rng, table, granule, arena_granules, ws_object);
   const StepLists& l = pass.lists;
   const int n = int(l.steps.size());
 
@@ -298,19 +292,16 @@ int main(int argc, char** argv) {
   try {
     PagePool dev_pool(/*host=*/false);
     PagePool host_pool(/*host=*/true);
-    const size_t pinned_bytes = size_t(96) << 20;
-    uint8_t* pinned = nullptr;
     unsigned* errors = nullptr;
     uint32_t* spin_word = nullptr;
-    CKT(flyx::cuda::cuda_alloc_pinned(&pinned, pinned_bytes));
     CKT(flyx::cuda::cuda_alloc_device(&errors, sizeof(unsigned)));
     CKT(flyx::cuda::cuda_alloc_device(&spin_word, sizeof(uint32_t)));
     Rng rng(0x9015EDull);
     Totals t;
     for (int k = 0; k < passes; ++k)
-      run_pass(rng, dev_pool, host_pool, pinned, pinned_bytes, errors, spin_word, false, t);
+      run_pass(rng, dev_pool, host_pool, errors, spin_word, false, t);
     for (int k = 0; k < passes / 2; ++k)
-      run_pass(rng, dev_pool, host_pool, pinned, pinned_bytes, errors, spin_word, true, t);
+      run_pass(rng, dev_pool, host_pool, errors, spin_word, true, t);
     std::printf("step executor poison: %ld passes, %ld planned fences, %ld words checked, %ld wrong words, %ld wrong "
                 "write-back words, %ld refused; dropped fences: %ld of %ld passes caught\n",
                 t.passes, t.fences, t.checked_words, t.wrong_words, t.wrong_write_backs, t.refused, t.fault_caught,
@@ -319,7 +310,6 @@ int main(int argc, char** argv) {
     EXPECT(t.fences > 0 && t.checked_words > 0);
     EXPECT(t.wrong_words == 0 && t.wrong_write_backs == 0);
     EXPECT(t.fault_caught > 0);
-    (void)cudaFreeHost(pinned);
     (void)cudaFree(errors);
     (void)cudaFree(spin_word);
   } catch (const std::exception& e) {

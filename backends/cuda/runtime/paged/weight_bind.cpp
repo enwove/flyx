@@ -197,8 +197,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         const auto& rec = tbl.get(ge.tid);
         const bool resident = is_object_resident(rt, ge.tid);
         const bool streamed = !resident && is_streamed(ge.tid);
-        if (!resident && !streamed && rec.planned_host_pageable == 1 && rec.host_tier == HostTier::pinned &&
-            !rec.external_host) {
+        if (!resident && !streamed && rec.planned_host_pageable == 1 && rec.host_tier == HostTier::pinned) {
           rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
           tbl.retier_host_backing(ge.tid, HostTier::pageable);
           const auto& updated = tbl.get(ge.tid);
@@ -399,7 +398,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     }
     // Single-copy ownership (M2/M3): once this resident object is populated on GPU, release its host backing
     // right after the critical lane synchronizes — except low-prefix dual-copy pool weights kept for 0-D2H prefill.
-    if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() && !rec.external_host &&
+    if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() &&
         !rt.is_dual_copy_host(tid)) {
       release_host_after_copy.push_back(tid);
     }

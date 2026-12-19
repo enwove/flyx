@@ -113,8 +113,6 @@ bool ObjectRecord::host_range_backed(size_t offset, size_t bytes) const {
   if (bytes == 0) return true;
   if (!host_ptr()) return false;
   if (offset > va_bytes || bytes > va_bytes - offset) return false;
-  // The bound external buffer's length is a hard bound: bytes past it are not in this allocation at all.
-  if (external_host) return external_host_bytes == 0 || offset + bytes <= external_host_bytes;
   if (host_span_ptr) return offset + bytes <= host_span.bytes;
   if (granule == 0 || host_tier == HostTier::none) return false;
   const size_t first_g = offset / granule;
@@ -350,15 +348,6 @@ void ObjectTable::register_audit_for(int id) {
 }
 
 int ObjectTable::add_object(const ObjectDesc& desc) {
-  if (desc.has_host_copy && !desc.external_host) {
-    throw std::invalid_argument("paged ObjectTable::add_object: has_host_copy requires non-null external_host for " +
-                                desc.name);
-  }
-  if (desc.external_host && desc.external_host_bytes == 0) {
-    throw std::invalid_argument("paged ObjectTable::add_object: external_host_bytes must state the bound buffer's "
-                                "exact length for " +
-                                desc.name + " (host ranges past the buffer would overflow the caller's allocation)");
-  }
   const int id = desc.id >= 0 ? desc.id : int(objects_.size());
   if (size_t(id) >= objects_.size()) {
     objects_.resize(size_t(id) + 1);
@@ -369,10 +358,6 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
 
   const size_t gran = device_pool_.granule();
   const size_t va_bytes = vmm::round_up(std::max(desc.va_bytes, desc.bytes), gran);
-  if (desc.external_host_bytes > va_bytes) {
-    throw std::out_of_range("paged ObjectTable::add_object: external_host_bytes exceeds reserved VA (" +
-                            std::to_string(va_bytes) + ") for " + desc.name);
-  }
   const size_t n_granules = va_bytes / gran;
 
   uintptr_t reserved_va = 0;
@@ -392,7 +377,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.slices = std::max(desc.slices, 1);
     rec.persistent = desc.persistent;
     rec.host_pageable = desc.host_pageable;
-    rec.host_tier = desc.external_host ? (desc.host_pageable ? HostTier::pageable : HostTier::pinned) : HostTier::none;
+    rec.host_tier = HostTier::none;
     rec.release_host_on_move = desc.release_host_on_move;
     rec.planned_host_pageable = desc.planned_host_pageable;
     rec.compute_target = desc.compute_target;
@@ -414,21 +399,9 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.host_span = HostSpan{};
     rec.host_span_ptr = nullptr;
     rec.host_span_base = nullptr;
-    rec.external_host = desc.external_host;
-    rec.external_host_bytes = desc.external_host_bytes;  // exact bound-buffer length (required when bound, M-6)
-    rec.external_host_alloc_base = desc.external_host;
     rec.map_mode = DeviceMapMode::none;
     rec.host_valid.clear();
     rec.dirty_ranges.clear();
-    if (desc.has_host_copy) {
-      const size_t valid_len = desc.bytes > 0 ? desc.bytes : va_bytes;
-      if (valid_len > rec.external_host_bytes) {
-        throw std::invalid_argument("paged ObjectTable::add_object: the valid host copy (" +
-                                    std::to_string(valid_len) + " B) exceeds the bound buffer (" +
-                                    std::to_string(rec.external_host_bytes) + " B) for " + desc.name);
-      }
-      add_interval(rec.host_valid, 0, valid_len);
-    }
     register_audit_for(id);
   } catch (...) {
     if (reserved_va && va_bytes > 0) free_object_va(reserved_va, va_bytes);
@@ -436,37 +409,6 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     throw;
   }
   return id;
-}
-
-void ObjectTable::bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes,
-                                     const uint8_t* alloc_base) {
-  auto& rec = get(id);
-  if (has_copy && !host_ptr) {
-    throw std::invalid_argument("paged ObjectTable::bind_external_host: has_copy requires non-null host_ptr for " +
-                                rec.name);
-  }
-  if (host_ptr && valid_bytes == 0) {
-    throw std::invalid_argument("paged ObjectTable::bind_external_host: valid_bytes must state the bound buffer's "
-                                "exact length for " +
-                                rec.name + " (host ranges past the buffer would overflow the caller's allocation)");
-  }
-  if (valid_bytes > rec.va_bytes) {
-    throw std::out_of_range("paged ObjectTable::bind_external_host: valid_bytes exceeds VA for " + rec.name);
-  }
-  rec.external_host = host_ptr;
-  // Remember the buffer's length so host ranges past it can be refused instead of overflowing the caller's pinned
-  // allocation. The length is always explicit (M-6); a null bind records no buffer.
-  rec.external_host_bytes = host_ptr ? valid_bytes : 0;
-  rec.external_host_alloc_base = host_ptr ? (alloc_base ? alloc_base : host_ptr) : nullptr;
-  if (host_ptr) {
-    rec.host_tier = rec.host_pageable ? HostTier::pageable : HostTier::pinned;
-  } else if (!rec.host_span_ptr && rec.host_mapped_bytes == 0 && rec.pageable_committed_bytes == 0) {
-    rec.host_tier = HostTier::none;
-  }
-  rec.host_valid.clear();
-  if (has_copy) {
-    add_interval(rec.host_valid, 0, rec.external_host_bytes);
-  }
 }
 
 void ObjectTable::grow_device_va(int id, size_t new_va_bytes) {
@@ -520,11 +462,7 @@ void ObjectTable::set_logical_bytes(int id, size_t bytes) {
   rec.logical_bytes = bytes;
 }
 
-void ObjectTable::set_host_pageable(int id, bool host_pageable) {
-  auto& rec = get(id);
-  rec.host_pageable = host_pageable;
-  if (rec.external_host) rec.host_tier = host_pageable ? HostTier::pageable : HostTier::pinned;
-}
+void ObjectTable::set_host_pageable(int id, bool host_pageable) { get(id).host_pageable = host_pageable; }
 
 void ObjectTable::set_release_host_on_move(int id, bool release_host_on_move) {
   get(id).release_host_on_move = release_host_on_move;
@@ -1176,7 +1114,7 @@ void ObjectTable::ensure_host_backing_batch(const std::vector<std::pair<int, siz
   for (const auto& [id, bytes] : items) {
     auto& rec = get(id);
     if (bytes == 0) continue;
-    if (uses_host_span_pool(rec) && !rec.external_host && !rec.has_host_backing()) {
+    if (uses_host_span_pool(rec) && !rec.has_host_backing()) {
       const HostSpanLifetime lt = host_span_lifetime_for(rec);
       const size_t need =
           (lt == HostSpanLifetime::persistent) ? std::max(rec.logical_bytes, bytes)
@@ -1296,14 +1234,6 @@ void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes,
                                 rec.name);
   }
   check_range(rec, offset, bytes, "ensure_host_backing_range");
-  if (rec.external_host) {
-    if (rec.external_host_bytes > 0 && offset + bytes > rec.external_host_bytes) {
-      throw std::out_of_range("paged ObjectTable::ensure_host_backing_range: range [" + std::to_string(offset) +
-                              ", " + std::to_string(offset + bytes) + ") exceeds external host buffer (" +
-                              std::to_string(rec.external_host_bytes) + " B) for " + rec.name);
-    }
-    return;
-  }
   if (rec.has_host_backing() && rec.host_tier != HostTier::none && rec.host_tier != tier) {
     throw std::logic_error("paged ObjectTable::ensure_host_backing_range: object '" + rec.name +
                            "' is already backed in another host tier (call release_host_backing or "
@@ -1370,10 +1300,6 @@ void ObjectTable::retier_host_backing(int id, HostTier dst_tier, VmmStats* stats
   if (dst_tier == HostTier::none) {
     release_host_backing(id, stats);
     return;
-  }
-  if (rec.external_host) {
-    throw std::logic_error("paged ObjectTable::retier_host_backing: cannot re-tier externally bound host buffer for " +
-                           rec.name);
   }
   if (!rec.has_host_backing()) {
     const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes;
@@ -1523,8 +1449,8 @@ void ObjectTable::retier_host_backing_batch(const std::vector<int>& ids, HostTie
 
   for (int id : ids) {
     auto& rec = get(id);
-    if (rec.external_host || !rec.has_host_backing() || rec.host_tier == dst_tier) {
-      if (!rec.external_host && rec.host_tier != dst_tier) {
+    if (!rec.has_host_backing() || rec.host_tier == dst_tier) {
+      if (rec.host_tier != dst_tier) {
         flush_wave();
         retier_host_backing(id, dst_tier, stats, single_copy);
       }
@@ -1553,7 +1479,6 @@ void ObjectTable::retier_host_backing_batch(const std::vector<int>& ids, HostTie
 
 void ObjectTable::release_host_backing(int id, VmmStats* stats) {
   auto& rec = get(id);
-  if (rec.external_host) return;
   if (rec.host_span_ptr) {
     free_host_span(rec.host_tier, rec.host_span);
     rec.host_span = HostSpan{};
@@ -1571,7 +1496,7 @@ void ObjectTable::release_host_backing(int id, VmmStats* stats) {
 
 void ObjectTable::release_host_granule_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
   auto& rec = get(id);
-  if (bytes == 0 || rec.external_host) return;
+  if (bytes == 0) return;
   check_range(rec, offset, bytes, "release_host_granule_range");
   if (rec.host_span_ptr) {
     if (offset == 0 && bytes >= rec.logical_bytes) release_host_backing(id, stats);
@@ -1721,11 +1646,6 @@ void ObjectTable::for_each_readable_expert_host_run(
       while (g < pageable_span_.pageable_committed.size() && pageable_span_.pageable_committed[g]) ++g;
       fn(reinterpret_cast<const uint8_t*>(pageable_span_.va_base + run_start * gran), (g - run_start) * gran);
     }
-  }
-  for (const auto& rec : objects_) {
-    if (!rec.active || rec.kind != ObjectClass::expert_group || !rec.external_host) continue;
-    const size_t len = rec.external_host_bytes > 0 ? rec.external_host_bytes : rec.logical_bytes;
-    if (len > 0) fn(rec.external_host, len);
   }
 }
 
@@ -1998,11 +1918,6 @@ void ObjectTable::unmap_device(int id, VmmStats* stats) {
 void ObjectTable::add_host_valid_range(int id, size_t offset, size_t bytes) {
   auto& rec = get(id);
   check_range(rec, offset, bytes, "add_host_valid_range");
-  if (rec.external_host && rec.external_host_bytes > 0 && offset + bytes > rec.external_host_bytes) {
-    throw std::out_of_range("paged ObjectTable::add_host_valid_range: range [" + std::to_string(offset) + ", " +
-                            std::to_string(offset + bytes) + ") exceeds external host buffer (" +
-                            std::to_string(rec.external_host_bytes) + " B) for " + rec.name);
-  }
   add_interval(rec.host_valid, offset, offset + bytes);
 }
 

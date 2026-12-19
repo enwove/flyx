@@ -72,9 +72,6 @@ struct ObjectDesc {
   bool release_host_on_move = false; // single_copy policy: release host backing after moving object into VRAM
   int8_t planned_host_pageable = -1; // tier stated by latest plan: -1 = unspecified, 0 = pinned, 1 = pageable
   int8_t compute_target = 0;         // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
-  uint8_t* external_host = nullptr;
-  size_t external_host_bytes = 0;  // required when external_host is set: the bound buffer's exact length
-  bool has_host_copy = false;
 };
 
 // How an object's device pages are mapped: either as one whole prefix (map_device, e.g. the step workspace) or as
@@ -135,13 +132,6 @@ struct ObjectRecord {
   size_t pageable_committed_bytes = 0;
   std::vector<uint8_t> pageable_granules;
   std::vector<uint8_t> pageable_ws_locked;
-  uint8_t* external_host = nullptr;
-  size_t external_host_bytes = 0;  // length of the bound external buffer (0 when none bound); ranges past it are refused
-  // Identity of the underlying host allocation backing external_host (defaults to external_host itself; callers that
-  // sub-slice one contiguous allocation, such as a packed expert layer slab, pass the slab base). CUDA's
-  // cudaMemcpyAsync rejects a single transfer spanning two separate cudaHostAlloc allocations even when WDDM places
-  // them at adjacent virtual addresses, so StepExecutor::issue_pull only coalesces pieces sharing host_alloc_base().
-  const uint8_t* external_host_alloc_base = nullptr;
   // Unified HostSpanPool slice (256B-aligned persistent weight span from bottom, or transient scratch span from top)
   // in ObjectTable's single pinned or pageable host VA reservation. Sparse KV/state objects stay on fixed host_va /
   // pageable_va so ABI 115 resident_spans can map/trim individual 2 MiB granules without changing host_ptr().
@@ -157,13 +147,11 @@ struct ObjectRecord {
   uint8_t* fixed_device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* host_ptr() const {
-    if (external_host) return external_host;
     if (host_span_ptr) return host_span_ptr;
     if (host_tier == HostTier::pageable) return pageable_va;
     return reinterpret_cast<uint8_t*>(host_va);
   }
   const uint8_t* host_alloc_base() const {
-    if (external_host) return external_host_alloc_base ? external_host_alloc_base : external_host;
     if (host_span_base) return host_span_base;
     if (host_tier == HostTier::pageable) return pageable_va;
     return reinterpret_cast<const uint8_t*>(host_va);
@@ -173,8 +161,7 @@ struct ObjectRecord {
     return host_span_ptr != nullptr && host_span.lifetime == HostSpanLifetime::transient;
   }
   bool has_host_backing() const {
-    return external_host != nullptr || host_span_ptr != nullptr || host_mapped_bytes > 0 ||
-           pageable_committed_bytes > 0;
+    return host_span_ptr != nullptr || host_mapped_bytes > 0 || pageable_committed_bytes > 0;
   }
   bool is_host_gpu_accessible() const {
     return has_host_backing() && host_tier == HostTier::pinned && !host_pageable;
@@ -201,13 +188,6 @@ class ObjectTable {
   // Reserve a fixed VA range for one object. Returns its object id.
   int add_object(const ObjectDesc& desc);
 
-  // Attach an external pinned host buffer (e.g. WeightPages::host_data()). valid_bytes is the buffer's exact
-  // length and is required whenever host_ptr is non-null: host ranges past it are refused (they would write past
-  // the caller's pinned allocation), so there is no "assume it spans the VA" default. Passing a null host_ptr
-  // (with has_copy=false) unbinds. Throws if has_copy is true and host_ptr is null.
-  void bind_external_host(int id, uint8_t* host_ptr, bool has_copy, size_t valid_bytes = 0,
-                          const uint8_t* alloc_base = nullptr);
-
   // Update logical byte size (must fit within reserved va_bytes).
   void set_logical_bytes(int id, size_t bytes);
   void set_host_pageable(int id, bool host_pageable);
@@ -219,9 +199,9 @@ class ObjectTable {
   // (between passes): load-time reservation publishes may arrive smallest-first, so the span grows to the grid max.
   void grow_device_va(int id, size_t new_va_bytes);
 
-  // Ensure host backing covers [offset, offset + bytes) in the requested tier (uses external_host if bound, else
-  // host_pool_ for pinned or pageable_pool_ for pageable). The 4-arg overload selects rec.host_tier if already backed
-  // or rec.host_pageable otherwise.
+  // Ensure host backing covers [offset, offset + bytes) in the requested tier (host_pool_ for pinned or
+  // pageable_pool_ for pageable). The 4-arg overload selects rec.host_tier if already backed or rec.host_pageable
+  // otherwise.
   void ensure_host_backing_range(int id, size_t offset, size_t bytes, HostTier tier, VmmStats* stats = nullptr);
   void ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
   void ensure_host_backing(int id, size_t bytes, HostTier tier, VmmStats* stats = nullptr) {
@@ -262,7 +242,7 @@ class ObjectTable {
 
   // Release pool-backed host pages (pinned or pageable) for `id` back to their pool.
   // Span-backed objects return their span to HostSpanPool (chunks stay warm until trim_host_span_pool);
-  // sparse fixed-VA KV/state objects unmap/decommit their granules directly. Clears host_valid unless external_host.
+  // sparse fixed-VA KV/state objects unmap/decommit their granules directly. Clears host_valid.
   void release_host_backing(int id, VmmStats* stats = nullptr);
 
   // Explicit budget/reclaim controls on the two unified HostSpanPools (pinned & pageable):

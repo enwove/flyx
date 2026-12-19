@@ -1008,37 +1008,6 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   return out;
 }
 
-std::string validate_pool_layout(const ResourceManifest& m, const PoolLayout& layout, uint64_t alignment) {
-  if (!layout.valid) return "the layout was refused: " + layout.error;
-  if (alignment == 0 || (alignment & (alignment - 1)) != 0) return "alignment is not a power of two";
-  std::vector<uint8_t> seen(m.objects.size(), 0);
-  uint64_t prev_end = 0, dual_bytes = 0;
-  for (size_t i = 0; i < layout.slots.size(); ++i) {
-    const PoolSlotLayout& s = layout.slots[i];
-    const std::string at = "slot " + std::to_string(i);
-    if (s.object_id < 0 || size_t(s.object_id) >= m.objects.size()) return at + " names no manifest object";
-    if (seen[size_t(s.object_id)]++) return at + " repeats object " + std::to_string(s.object_id);
-    const ResourceObject& o = m.objects[size_t(s.object_id)];
-    if (pool_layout_fixed_kind(o.kind)) return at + " packs persistent state '" + o.name + "' that keeps a fixed VA";
-    if (!is_weight_object_kind(o.kind)) return at + " packs '" + o.name + "', not a decode pool kind";
-    if (s.bytes != o.bytes || s.bytes == 0) return at + " bytes differ from object '" + o.name + "'";
-    if (s.offset % alignment != 0) return at + " is not aligned";
-    if (s.offset < prev_end) return at + " overlaps or precedes the slot before it";
-    if (s.dual_copy) {
-      if (s.offset + s.bytes > layout.dual_copy_boundary) return at + " is dual_copy above the boundary";
-      dual_bytes += s.bytes;
-    }
-    prev_end = s.offset + s.bytes;
-  }
-  if (prev_end != layout.end_bytes) return "end_bytes is not the last slot's end";
-  if (dual_bytes != layout.dual_copy_bytes) return "dual_copy_bytes is not the sum of dual_copy slots";
-  for (int id : layout.fixed_objects) {
-    if (id < 0 || size_t(id) >= m.objects.size()) return "a fixed object names no manifest object";
-    if (seen[size_t(id)]) return "object " + std::to_string(id) + " is both fixed and packed";
-  }
-  return {};
-}
-
 void tag_dual_copy(PoolLayout& layout, uint64_t boundary) {
   layout.dual_copy_boundary = boundary;
   layout.dual_copy_bytes = 0;

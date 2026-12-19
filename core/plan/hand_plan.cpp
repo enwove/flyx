@@ -873,9 +873,8 @@ PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& in) {
   return out;
 }
 
-namespace {
-bool check_device_and_pinned_fit(const WalkResult& wr, const ResourceManifest& m, uint64_t device_budget_bytes,
-                                 uint64_t pinned_budget_bytes, std::string* err) {
+bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, const PrefillBudgets& budgets,
+                         std::string* err) {
   if (!wr.valid) {
     if (err) *err = std::string("hand plan walk failed: ") + (wr.error ? wr.error : "invalid manifest");
     return false;
@@ -886,56 +885,22 @@ bool check_device_and_pinned_fit(const WalkResult& wr, const ResourceManifest& m
   const uint64_t device_need = walk_device_need(wr);
   const int need_step =
       wr.held_peak_bytes > 0 && wr.held_peak_step >= 0 ? wr.held_peak_step : wr.peak_step;
-  if (device_budget_bytes > 0 && device_need > device_budget_bytes) {
+  if (budgets.device_bytes > 0 && device_need > budgets.device_bytes) {
     if (!err) return false;
     const std::string stage =
         wr.pageable_stage_bytes > 0 ? " with a pageable expert stage of " + fmt_bytes(wr.pageable_stage_bytes) : "";
     return fail(err, "hand plan does not fit the device budget at " + live_at_step(wr, m, need_step) +
                          ": peak held " + fmt_bytes(device_need) + stage + " (logical peak " +
-                         fmt_bytes(wr.peak_bytes) + ") exceeds budget " + fmt_bytes(device_budget_bytes) +
-                         " by shortfall " + fmt_bytes(device_need - device_budget_bytes));
+                         fmt_bytes(wr.peak_bytes) + ") exceeds budget " + fmt_bytes(budgets.device_bytes) +
+                         " by shortfall " + fmt_bytes(device_need - budgets.device_bytes));
   }
-  if (pinned_budget_bytes > 0 && wr.host_peak_bytes > pinned_budget_bytes) {
+  if (budgets.pinned_bytes > 0 && wr.host_peak_bytes > budgets.pinned_bytes) {
     if (!err) return false;
     return fail(err, "hand plan does not fit the pinned host budget at step " +
                          std::to_string(wr.host_peak_step) + ": live host-backed peak " +
-                         fmt_bytes(wr.host_peak_bytes) + ", budget " + fmt_bytes(pinned_budget_bytes) +
-                         ", shortfall " + fmt_bytes(wr.host_peak_bytes - pinned_budget_bytes));
+                         fmt_bytes(wr.host_peak_bytes) + ", budget " + fmt_bytes(budgets.pinned_bytes) +
+                         ", shortfall " + fmt_bytes(wr.host_peak_bytes - budgets.pinned_bytes));
   }
-  return true;
-}
-}  // namespace
-
-bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64_t device_budget_bytes,
-                         uint64_t pinned_budget_bytes, std::string* err, uint64_t ram_budget_bytes,
-                         uint64_t legacy_freed_host_bytes) {
-  if (!check_device_and_pinned_fit(wr, m, device_budget_bytes, pinned_budget_bytes, err)) return false;
-  // Net private pageable RAM fit:
-  // `ram_budget_bytes` (`os::system_memory().available`) is observed after backend open(), so it already excludes
-  // `legacy_freed_host_bytes` held by legacy LayerRing / MappedExperts weight caches. Paged migration frees those
-  // legacy host buffers layer-by-layer as it fills the paged slabs (peak = final + 1 layer), so the net new
-  // private RAM that migration adds beyond what open() already holds is:
-  //   net_private_bytes = max(0, wr.private_pageable_bytes - legacy_freed_host_bytes).
-  // (Equivalently: wr.private_pageable_bytes <= ram_budget_bytes + legacy_freed_host_bytes; standalone callers
-  // after migration or without legacy caches pass legacy_freed_host_bytes = 0.)
-  if (ram_budget_bytes > 0) {
-    const uint64_t credited = std::min(wr.private_pageable_bytes, legacy_freed_host_bytes);
-    const uint64_t net_private_bytes = wr.private_pageable_bytes - credited;
-    if (net_private_bytes > ram_budget_bytes) {
-      if (!err) return false;
-      return fail(err, "hand plan does not fit available RAM for its private pageable host copies: final private " +
-                           fmt_bytes(wr.private_pageable_bytes) + ", legacy freed " +
-                           fmt_bytes(legacy_freed_host_bytes) + ", net need " + fmt_bytes(net_private_bytes) +
-                           ", available " + fmt_bytes(ram_budget_bytes) + ", shortfall " +
-                           fmt_bytes(net_private_bytes - ram_budget_bytes));
-    }
-  }
-  return true;
-}
-
-bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, const PrefillBudgets& budgets,
-                         std::string* err) {
-  if (!check_device_and_pinned_fit(wr, m, budgets.device_bytes, budgets.pinned_bytes, err)) return false;
   if (budgets.ram_bytes > 0) {
     const uint64_t total_private = wr.host_peak_bytes + wr.private_pageable_bytes;
     if (total_private > budgets.ram_bytes) {

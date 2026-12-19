@@ -1126,7 +1126,6 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   arena_opt.include_workspace = options.include_workspace_in_arena;
   arena_opt.include_lent = options.include_lent_in_arena;
   arena_opt.optimize_wb_overlap = false;
-  arena_opt.compute_legacy_vmm = false;
   arena_opt.carried_prefill_bytes = options.carried_prefill_bytes;
   const StreamArenaSize arena = measure_stream_arena(m, plan, r, arena_opt);
   // An empty or fully filtered arena is a valid 0-byte plan.  On the inputs checked above, the planner fails only when

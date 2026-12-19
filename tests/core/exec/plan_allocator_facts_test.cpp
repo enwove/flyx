@@ -145,6 +145,8 @@ struct BoundObject {
 struct MockBackend {
   int calls = 0;
   int fail_next = 0;
+  int fail_rc = -1;
+  bool write_tiers_on_fail = false;
   bool write_mask = false;
   uint32_t mask_to_write = 0;
   uint32_t last_phase = 99;
@@ -156,12 +158,20 @@ struct MockBackend {
   std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
 };
 
+const char* g_mock_error = "mock refused the plan";
+
 int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
   auto* mock = reinterpret_cast<MockBackend*>(bm);
   ++mock->calls;
   if (mock->fail_next > 0) {
     --mock->fail_next;
-    return -1;
+    if (mock->write_tiers_on_fail && plan->out_object_host_tier && !mock->live_host_tiers.empty()) {
+      for (uint32_t i = 0; i < plan->n_objects; ++i) {
+        const auto it = mock->live_host_tiers.find(plan->objects[i].key);
+        if (it != mock->live_host_tiers.end()) plan->out_object_host_tier[i] = it->second;
+      }
+    }
+    return mock->fail_rc;
   }
   mock->last_phase = phase;
   mock->last_pull_ahead = plan->pull_ahead;
@@ -197,7 +207,7 @@ int mock_pass(flyx_bmodel* bm, const flyx_res_pass_plan* plan, uint32_t phase) {
 int mock_enter_prefill(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 0u); }
 int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) { return mock_pass(bm, plan, 1u); }
 
-const char* mock_last_error() { return "mock refused the plan"; }
+const char* mock_last_error() { return g_mock_error; }
 
 struct Fixture {
   MockBackend mock;
@@ -1754,6 +1764,77 @@ void test_compile_cache_lru_eviction() {
   }
 }
 
+// Typed OOM classification via FLYX_ERR_OOM / FLYX_ERR_HOST_OOM (never substring matching on last_error),
+// plus post-OOM live host-tier reconciliation so a retry plans against reclaimed pageable tiers.
+void test_typed_oom_classification_and_tier_reconcile() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const uint64_t exp0_key = key_at(ids.exp[0]);
+  const UnifiedPlan pf = make_plan(0, 512, {0, 1}, /*kv_resident=*/false, 0x00AA);
+  const UnifiedPlan dec = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0x00BB);
+
+  f.alloc.seed_session_keys({exp0_key}, {});
+  f.alloc.seed_host_pageable_keys({});
+  const uint64_t iv0 = f.alloc.inputs_version();
+
+  // 1. FLYX_ERR_HOST_OOM with a generic message (no legacy substrings) + reclaimed tier feedback -> backend_host_oom.
+  g_mock_error = "driver pinned budget exhausted";
+  f.mock.fail_next = 1;
+  f.mock.fail_rc = FLYX_ERR_HOST_OOM;
+  f.mock.write_tiers_on_fail = true;
+  f.mock.live_host_tiers[exp0_key] = 1u;  // demoted to pageable during emergency reclaim
+  const PreparedExecution host_oom = f.alloc.prepare(f.req(&pf));
+  CHECK(!host_oom.ok);
+  CHECK(host_oom.failure == PrepareFailure::backend_host_oom);
+  CHECK(host_oom.backend_rc == FLYX_ERR_HOST_OOM);
+  CHECK(is_backend_oom(host_oom.failure));
+  CHECK(f.alloc.active_weights() == nullptr && f.alloc.active_phase() == -1);
+  CHECK(f.alloc.session_pinned_keys().count(exp0_key) == 0);
+  CHECK(f.alloc.host_pageable_keys().count(exp0_key) == 1);
+  CHECK(f.alloc.inputs_version() > iv0);
+
+  // 2. FLYX_ERR_OOM with a generic message -> backend_oom.
+  g_mock_error = "vram short";
+  f.mock.fail_next = 1;
+  f.mock.fail_rc = FLYX_ERR_OOM;
+  f.mock.write_tiers_on_fail = false;
+  const PreparedExecution dev_oom = f.alloc.prepare(f.req(&pf));
+  CHECK(!dev_oom.ok);
+  CHECK(dev_oom.failure == PrepareFailure::backend_oom);
+  CHECK(dev_oom.backend_rc == FLYX_ERR_OOM);
+  CHECK(is_backend_oom(dev_oom.failure));
+
+  // 3. Generic -1 EVEN WITH legacy OOM substrings in last_error() -> backend_unknown (not classified as OOM).
+  g_mock_error = "out of memory: setting host+device access: pinned allocation refused";
+  f.mock.fail_next = 1;
+  f.mock.fail_rc = -1;
+  const PreparedExecution str_only = f.alloc.prepare(f.req(&pf));
+  CHECK(!str_only.ok);
+  CHECK(str_only.failure == PrepareFailure::backend_unknown);
+  CHECK(str_only.backend_rc == -1);
+  CHECK(!is_backend_oom(str_only.failure));
+
+  // 4. enter_decode classifies FLYX_ERR_OOM / FLYX_ERR_HOST_OOM / FLYX_ERR_DEVICE identically.
+  g_mock_error = "decode failure";
+  f.mock.fail_next = 1;
+  f.mock.fail_rc = FLYX_ERR_OOM;
+  const PreparedExecution dec_oom = f.alloc.prepare(f.req(&dec));
+  CHECK(!dec_oom.ok && dec_oom.failure == PrepareFailure::backend_oom && dec_oom.backend_rc == FLYX_ERR_OOM);
+
+  f.mock.fail_next = 1;
+  f.mock.fail_rc = FLYX_ERR_HOST_OOM;
+  const PreparedExecution dec_hoom = f.alloc.prepare(f.req(&dec));
+  CHECK(!dec_hoom.ok && dec_hoom.failure == PrepareFailure::backend_host_oom &&
+        dec_hoom.backend_rc == FLYX_ERR_HOST_OOM);
+
+  f.mock.fail_next = 1;
+  f.mock.fail_rc = FLYX_ERR_DEVICE;
+  const PreparedExecution dec_dev = f.alloc.prepare(f.req(&dec));
+  CHECK(!dec_dev.ok && dec_dev.failure == PrepareFailure::backend_unknown && dec_dev.backend_rc == FLYX_ERR_DEVICE);
+
+  g_mock_error = "mock refused the plan";
+}
+
 }  // namespace
 
 int main() {
@@ -1798,5 +1879,6 @@ int main() {
   test_prefill_stationary_soft_ceil_no_cascade();
   test_multi_session_batched_decode_fast_path();
   test_compile_cache_lru_eviction();
+  test_typed_oom_classification_and_tier_reconcile();
   return flyx::test::finish("plan_allocator_facts_test");
 }

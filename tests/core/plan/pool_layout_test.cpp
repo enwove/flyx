@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/plan/manifest_objects.h"
 #include "core/plan/pool_layout.h"
 #include "tests/common/check.h"
 
@@ -28,6 +29,38 @@ using test::check;
 namespace {
 
 constexpr uint64_t kMiB = 1ull << 20;
+
+std::string validate_pool_layout(const ResourceManifest& m, const PoolLayout& layout,
+                                 uint64_t alignment = plan::kPoolSlotAlignment) {
+  if (!layout.valid) return "the layout was refused: " + layout.error;
+  if (alignment == 0 || (alignment & (alignment - 1)) != 0) return "alignment is not a power of two";
+  std::vector<uint8_t> seen(m.objects.size(), 0);
+  uint64_t prev_end = 0, dual_bytes = 0;
+  for (size_t i = 0; i < layout.slots.size(); ++i) {
+    const plan::PoolSlotLayout& s = layout.slots[i];
+    const std::string at = "slot " + std::to_string(i);
+    if (s.object_id < 0 || size_t(s.object_id) >= m.objects.size()) return at + " names no manifest object";
+    if (seen[size_t(s.object_id)]++) return at + " repeats object " + std::to_string(s.object_id);
+    const ResourceObject& o = m.objects[size_t(s.object_id)];
+    if (plan::pool_layout_fixed_kind(o.kind)) return at + " packs persistent state '" + o.name + "' that keeps a fixed VA";
+    if (!plan::is_weight_object_kind(o.kind)) return at + " packs '" + o.name + "', not a decode pool kind";
+    if (s.bytes != o.bytes || s.bytes == 0) return at + " bytes differ from object '" + o.name + "'";
+    if (s.offset % alignment != 0) return at + " is not aligned";
+    if (s.offset < prev_end) return at + " overlaps or precedes the slot before it";
+    if (s.dual_copy) {
+      if (s.offset + s.bytes > layout.dual_copy_boundary) return at + " is dual_copy above the boundary";
+      dual_bytes += s.bytes;
+    }
+    prev_end = s.offset + s.bytes;
+  }
+  if (prev_end != layout.end_bytes) return "end_bytes is not the last slot's end";
+  if (dual_bytes != layout.dual_copy_bytes) return "dual_copy_bytes is not the sum of dual_copy slots";
+  for (int id : layout.fixed_objects) {
+    if (id < 0 || size_t(id) >= m.objects.size()) return "a fixed object names no manifest object";
+    if (seen[size_t(id)]) return "object " + std::to_string(id) + " is both fixed and packed";
+  }
+  return {};
+}
 
 int add(ResourceManifest& m, const std::string& name, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes,
         uint32_t expert_first = 0, bool persistent = false) {
@@ -102,7 +135,7 @@ void reverse_layer_order() {
   PoolLayoutRequest req;
   req.objects = all_ids(x.m);
   const PoolLayout l = plan::build_pool_layout(x.m, req);
-  check(l.valid && plan::validate_pool_layout(x.m, l).empty(), "the 40-layer layout is valid");
+  check(l.valid && validate_pool_layout(x.m, l).empty(), "the 40-layer layout is valid");
   if (!l.valid) return;
   auto off = [&](int id) {
     const auto* s = l.find(id);
@@ -139,17 +172,17 @@ void reverse_layer_order() {
   const PoolLayout lf = plan::build_pool_layout(x.m, fixed);
   check(lf.valid && lf.find(x.dense[5]) == nullptr &&
             std::find(lf.fixed_objects.begin(), lf.fixed_objects.end(), x.dense[5]) != lf.fixed_objects.end() &&
-            plan::validate_pool_layout(x.m, lf).empty(),
+            validate_pool_layout(x.m, lf).empty(),
         "a fixed_va (session-resident) dense weight is left out of the pool");
 
   // A hand-built layout that packs persistent state fails validation.
   PoolLayout bad = l;
   bad.slots.push_back({x.kv, bad.end_bytes + 256 - bad.end_bytes % 256, 4096, false});
   bad.end_bytes = bad.slots.back().offset + 4096;
-  check(!plan::validate_pool_layout(x.m, bad).empty(), "validation refuses persistent state packed into the pool");
+  check(!validate_pool_layout(x.m, bad).empty(), "validation refuses persistent state packed into the pool");
   PoolLayout misaligned = l;
   misaligned.slots[1].offset += 8;
-  check(!plan::validate_pool_layout(x.m, misaligned).empty(), "validation refuses a misaligned slot");
+  check(!validate_pool_layout(x.m, misaligned).empty(), "validation refuses a misaligned slot");
 }
 
 void heat_orders_experts() {
@@ -235,7 +268,7 @@ void dual_copy_watermark() {
           tag + "the slots wholly below D_dual are dual-copy, the rest single-copy");
     check(l.dual_copy_bytes == mc.want_dual_slots * kMiB && l.dual_copy_bytes <= budget.safe_free_pinned_bytes,
           tag + "the host mirrors fit the pinned room");
-    check(plan::validate_pool_layout(m, l).empty(), tag + "the tagged layout validates");
+    check(validate_pool_layout(m, l).empty(), tag + "the tagged layout validates");
   }
   plan::DualCopyBudget tight;
   tight.device_room_bytes = 4 * kMiB;
@@ -338,7 +371,7 @@ void incremental_update_and_prefill_slots() {
   for (int i = 0; i < 80; ++i) r1.objects.push_back(k[size_t(i)]);
   r1.objects.push_back(kv);
   const PoolLayout l1 = plan::build_pool_layout(m, r1);
-  check(l1.valid && plan::validate_pool_layout(m, l1).empty() && l1.fixed_objects == std::vector<int>({kv}),
+  check(l1.valid && validate_pool_layout(m, l1).empty() && l1.fixed_objects == std::vector<int>({kv}),
         "initial Inkling-style layout valid and keeps kv fixed");
 
   // Evict 4 non-adjacent coda + 2 core, add 8 core -> hole closing keeps >= 90% unchanged untouched without growing.
@@ -351,7 +384,7 @@ void incremental_update_and_prefill_slots() {
   const uint64_t gran = 2 * kMiB;
   const uint64_t ceil1 = ((l1.end_bytes + gran - 1) / gran) * gran;
   const PoolLayout l2 = plan::update_pool_layout(m, r2, &l1, ceil1);
-  check(l2.valid && plan::validate_pool_layout(m, l2).empty() && l2.end_bytes <= ceil1,
+  check(l2.valid && validate_pool_layout(m, l2).empty() && l2.end_bytes <= ceil1,
         "incremental update fits within existing mapped ceiling");
   int unchanged = 0, stayed = 0;
   for (const auto& s : l2.slots) {
@@ -371,7 +404,7 @@ void incremental_update_and_prefill_slots() {
   PoolLayoutRequest preq;
   preq.objects = {slot_object(dec, 0), slot_object(dec, 7 * kMiB)};  // 0 is clobbered, 7 MiB survives above 5 MiB
   const PoolLayout pf = plan::build_prefill_resident_slots(m10, preq, 5 * kMiB, &dec);
-  check(pf.valid && plan::validate_pool_layout(m10, pf).empty(), "prefill resident layout valid");
+  check(pf.valid && validate_pool_layout(m10, pf).empty(), "prefill resident layout valid");
   const auto* s7 = pf.find(slot_object(dec, 7 * kMiB));
   const auto* s0 = pf.find(slot_object(dec, 0));
   check(s7 && s7->offset == 7 * kMiB && s0 && s0->offset >= 5 * kMiB,
@@ -396,7 +429,7 @@ void incremental_update_and_prefill_slots() {
   for (int i = 0; i < 64; ++i)
     if (i != 10 && i != 20 && i != 30 && i != 40) rp.objects.push_back(ex[size_t(i)]);
   const PoolLayout pf_h = plan::build_prefill_resident_slots(mh, rp, 4 * kMiB, &dec_h, dec_h.end_bytes);
-  check(pf_h.valid && plan::validate_pool_layout(mh, pf_h).empty() && pf_h.end_bytes <= dec_h.end_bytes,
+  check(pf_h.valid && validate_pool_layout(mh, pf_h).empty() && pf_h.end_bytes <= dec_h.end_bytes,
         "displaced head on short prompt stays <= decode ceiling");
   int stayed_h = 0;
   for (int i = 0; i < 64; ++i) {
@@ -429,7 +462,7 @@ void incremental_update_and_prefill_slots() {
   const uint64_t soft_d = 202 * kMiB;
   const uint64_t hard_d = 220 * kMiB;
   const PoolLayout pf_d = plan::build_prefill_resident_slots(md, rdd, 5 * kMiB, &dec_d, soft_d, hard_d);
-  check(pf_d.valid && plan::validate_pool_layout(md, pf_d).empty() && pf_d.end_bytes <= soft_d + 4 * kMiB,
+  check(pf_d.valid && validate_pool_layout(md, pf_d).empty() && pf_d.end_bytes <= soft_d + 4 * kMiB,
         "drafter+head sliver slide stays within soft_ceil + 4 MiB");
   int stayed_d = 0;
   for (int id : ex2) {
@@ -483,7 +516,7 @@ void moe_scale() {
     dec.slots.swap(keep);
   }
   plan::tag_dual_copy(dec, 2ull << 30);
-  check(dec.valid && plan::validate_pool_layout(m, dec).empty() && dec.slots.size() > 6500,
+  check(dec.valid && validate_pool_layout(m, dec).empty() && dec.slots.size() > 6500,
         "the 40-layer x 256-expert decode layout is valid");
 
   PoolLayoutRequest preq;
@@ -517,7 +550,7 @@ void moe_scale() {
           std::string("MoE-scale prefill layout valid (") + sh.name + ")");
     // Prefill slots carry decode's dual_copy flags without a dual_copy_boundary; clear before generic validation.
     plan::tag_dual_copy(got, 0);
-    check(plan::validate_pool_layout(m, got).empty(),
+    check(validate_pool_layout(m, got).empty(),
           std::string("MoE-scale prefill layout disjoint & aligned (") + sh.name + ")");
     if (sh.req == &preq && sh.ceiling == 0) preq_no_ceil_end = got.end_bytes;
     if (sh.req == &preq && sh.hard > 0) {
@@ -540,7 +573,7 @@ void moe_scale() {
         if (l % 2 || i % stride != 3) ureq.objects.push_back(experts[l][i]);
     const uint64_t ceil = align_up(prev.end_bytes, 2 * kMiB);
     const PoolLayout got = plan::update_pool_layout(m, ureq, &prev, ceil);
-    check(got.valid && plan::validate_pool_layout(m, got).empty() && got.end_bytes <= ceil,
+    check(got.valid && validate_pool_layout(m, got).empty() && got.end_bytes <= ceil,
           "MoE-scale decode update valid within ceiling");
   }
 
@@ -593,7 +626,7 @@ void swap_fills_holes_by_size() {
   PoolLayoutRequest req;
   req.objects = {x1, x2, x3, n1, n2, n3, n4};
   const PoolLayout got = plan::update_pool_layout(m, req, &prev, prev.end_bytes);
-  check(got.valid && plan::validate_pool_layout(m, got).empty() && got.slots.size() == 7,
+  check(got.valid && validate_pool_layout(m, got).empty() && got.slots.size() == 7,
         "a size-mismatched swap on a full pool lays out every object");
   check(moved_bytes(&prev, got) == 0 && got.end_bytes <= prev.end_bytes,
         "filled by size, the swap moves no slot that stays and stays inside the pool");
@@ -608,9 +641,9 @@ void swap_fills_holes_by_size() {
   const uint64_t ceiling = got.end_bytes + u;  // the packed bytes: one unit more than before
   const PoolLayout tight = plan::update_pool_layout(m, req2, &got, ceiling);
   const PoolLayout room = plan::update_pool_layout(m, req2, &got, ceiling, ceiling + 8 * u);
-  check(tight.valid && plan::validate_pool_layout(m, tight).empty() && tight.end_bytes <= ceiling,
+  check(tight.valid && validate_pool_layout(m, tight).empty() && tight.end_bytes <= ceiling,
         "without room past the ceiling the swap still lays out every object");
-  check(room.valid && plan::validate_pool_layout(m, room).empty() && moved_bytes(&got, room) == 0 &&
+  check(room.valid && validate_pool_layout(m, room).empty() && moved_bytes(&got, room) == 0 &&
             room.find(big) && room.find(big)->offset >= got.end_bytes && room.end_bytes > ceiling &&
             room.end_bytes <= ceiling + 8 * u,
         "with room past the ceiling the object no hole holds goes to the tail and nothing moves");
@@ -641,7 +674,7 @@ void prefill_keeps_prefix_past_hard_ceiling() {
   const uint64_t dense_end = arena + uint64_t(kGroups) * 11 * u;
   const uint64_t hard = dense_end + 200 * u;  // a prefix of 100 groups keeps its 2-unit holes
   const PoolLayout got = plan::build_prefill_resident_slots(m, req, arena, &dec, dec.end_bytes, hard);
-  check(got.valid && plan::validate_pool_layout(m, got).empty() && got.slots.size() == req.objects.size() &&
+  check(got.valid && validate_pool_layout(m, got).empty() && got.slots.size() == req.objects.size() &&
             got.end_bytes <= hard,
         "the prefill layout past the hard ceiling holds every object within it");
   const auto by_id = plan::slots_by_object(dec, m.objects.size());

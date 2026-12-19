@@ -161,18 +161,18 @@ bool StepExecutor::try_alloc_stage_space(size_t aligned_len, size_t batch_rem_by
 
 size_t StepExecutor::alloc_stage_space(size_t aligned_len, size_t batch_rem_bytes) {
   if (!transfer_engine_->pass_stage_buf() || aligned_len > transfer_engine_->pass_stage_bytes()) {
-    throw std::runtime_error("paged StepExecutor::issue_stage: piece exceeds staging ring buffer");
+    throw std::runtime_error("paged StepExecutor::alloc_stage_space: piece exceeds staging ring buffer");
   }
   size_t off = 0;
   if (try_alloc_stage_space(aligned_len, batch_rem_bytes, &off)) return off;
   reclaim_completed_pulls();
   while (!try_alloc_stage_space(aligned_len, batch_rem_bytes, &off)) {
     if (stage_live_.empty()) {
-      throw std::runtime_error("paged StepExecutor::issue_stage: staging ring buffer exhausted");
+      throw std::runtime_error("paged StepExecutor::alloc_stage_space: staging ring buffer exhausted");
     }
     const int wait_slot = stage_live_.front().pull_slot;
     if (wait_slot < 0) {
-      throw std::runtime_error("paged StepExecutor::issue_stage: staging ring full of un-pulled staged pieces");
+      throw std::runtime_error("paged StepExecutor::alloc_stage_space: staging ring full of un-pulled staged pieces");
     }
     commit_pending_pull_clears(size_t(wait_slot));
   }
@@ -211,13 +211,13 @@ void StepExecutor::build_stage_schedule(const StepLists& lists) {
   auto collect_stage = [&](const std::vector<StepPiece>& pieces, int step_idx) {
     for (const auto& p : pieces) {
       if (p.bytes == 0) continue;
-      if (p.object < 0) throw std::invalid_argument("paged StepExecutor::issue_stage: negative object id");
+      if (p.object < 0) throw std::invalid_argument("paged StepExecutor::build_stage_schedule: negative object id");
       const auto& rec = table_.get(p.object);
       if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset)
-        throw std::out_of_range("paged StepExecutor::issue_stage: range exceeds VA for " + rec.name);
+        throw std::out_of_range("paged StepExecutor::build_stage_schedule: range exceeds VA for " + rec.name);
       const int min_s = (written_objs.count(p.object) != 0) ? step_idx : -1;
       if (min_s < 0 && !rec.host_ptr())
-        throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
+        throw std::logic_error("paged StepExecutor::build_stage_schedule: no host copy to stage for " + rec.name);
       const size_t idx = raw_entries.size();
       raw_entries.push_back({p, min_s, rec.host_pageable, false});
       raw_by_key[{p.object, p.slice, p.offset, p.bytes}].push_back(idx);
@@ -384,7 +384,7 @@ void StepExecutor::enqueue_stage_run(size_t start_pos, size_t count, size_t ring
 void StepExecutor::enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len) {
   const auto& rec = table_.get(p.object);
   if (!rec.host_ptr()) {
-    throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
+    throw std::logic_error("paged StepExecutor::enqueue_stage_piece: no host copy to stage for " + rec.name);
   }
   const uint64_t seq = stage_next_seq_++;
   stage_live_.push_back({ring_off, aligned_len, seq, -1, false});
@@ -427,28 +427,6 @@ void StepExecutor::pump_stage_queue(int cur_step) {
     }
     enqueue_stage_run(stage_schedule_pos_, count, ring_off, run_bytes);
     stage_schedule_pos_ += count;
-  }
-}
-
-void StepExecutor::issue_stage(const std::vector<StepPiece>& pieces) {
-  if (pieces.empty()) return;
-  ensure_stage_pool();
-  if (!transfer_engine_->pass_stage_buf()) {
-    throw std::logic_error("paged StepExecutor::issue_stage: stage pieces but no staging ring (no lists?)");
-  }
-  sync_and_commit_wb_for(pieces);
-  for (const auto& p : pieces) {
-    if (p.bytes == 0) continue;
-    if (p.object < 0) throw std::invalid_argument("paged StepExecutor::issue_stage: negative object id");
-    const auto& rec = table_.get(p.object);
-    if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset)
-      throw std::out_of_range("paged StepExecutor::issue_stage: range exceeds VA for " + rec.name);
-    if (!rec.host_ptr())
-      throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
-    if (evict_bridge_) evict_bridge_->wait_evict_for_object(p.object, nullptr, /*host_cpu_read=*/true);
-    const size_t aligned_len = stage_align_ == 1 ? p.bytes : ((p.bytes + stage_align_ - 1) & ~(stage_align_ - 1));
-    const size_t ring_off = alloc_stage_space(aligned_len);
-    enqueue_stage_piece(p, ring_off, aligned_len);
   }
 }
 
@@ -720,7 +698,6 @@ bool StepExecutor::host_range_valid_or_pending_wb(int object, size_t offset, siz
   if (rec.host_range_valid(offset, bytes)) return true;
   if (!rec.host_ptr()) return false;
   if (offset > rec.va_bytes || bytes > rec.va_bytes - offset) return false;
-  if (rec.external_host && rec.external_host_bytes > 0 && offset + bytes > rec.external_host_bytes) return false;
   if (rec.host_span_ptr && offset + bytes > rec.host_span.bytes) return false;
   if (evict_bridge_ && evict_bridge_->has_pending_eviction_for_object(object)) {
     const size_t lim = rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes;
@@ -908,8 +885,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     const auto& rec_b = table_.get(b.piece->object);
     // Objects packed inside the same ObjectTable VMM pinned arena segment share one cuMemAddressReserve VA:
     // cudaMemcpyAsync spans contiguous 2 MiB VMM handles mapped in one reservation cleanly.
-    if (!rec_a.external_host && !rec_b.external_host &&
-        rec_a.host_tier == HostTier::pinned && rec_b.host_tier == HostTier::pinned &&
+    if (rec_a.host_tier == HostTier::pinned && rec_b.host_tier == HostTier::pinned &&
         rec_a.host_alloc_base() != nullptr && rec_a.host_alloc_base() == rec_b.host_alloc_base()) {
       return true;
     }
@@ -1707,7 +1683,7 @@ void StepExecutor::end_step(size_t step_index) {
           const auto& rec = table_.get(p.object);
           // Only spill transient write-backs (row_result / feature_tap) on live OS/WDDM pinned OOM;
           // persistent objects and explicit zero-cap pool tests must still surface OutOfHostMemory.
-          if (rec.persistent || rec.has_host_backing() || rec.host_pageable || rec.external_host) throw;
+          if (rec.persistent || rec.has_host_backing() || rec.host_pageable) throw;
           (void)cudaGetLastError();
           table_.ensure_host_backing_range(p.object, p.offset, p.bytes, HostTier::pageable, &stats_.host_vmm);
         }
@@ -1869,7 +1845,7 @@ void StepExecutor::end_step(size_t step_index) {
       for (const auto& p : step.release_host) {
         if (p.bytes == 0) continue;
         const auto& rec = table_.get(p.object);
-        if (!rec.external_host && !(rec.is_transient_host_span() && rec.host_tier == HostTier::pinned)) {
+        if (!(rec.is_transient_host_span() && rec.host_tier == HostTier::pinned)) {
           unmap_hrel.push_back(p);
         }
       }

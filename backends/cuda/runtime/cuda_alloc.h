@@ -2,9 +2,9 @@
 // The backend's one door to the CUDA runtime's allocators: device memory (cudaMalloc), page-locked host memory
 // (cudaHostAlloc; cudaMallocHost is its default flags) and host pages locked in place (cudaHostRegister).  Physical
 // memory for a mapped range (cuMemCreate) comes through the driver's entry points in paged/vmm.h (vmm::Driver,
-// vmm::create) and the pools built on them.  tools/check_allocs.py (ctest allocs) refuses a raw call anywhere else in
-// backends/cuda/ but the low-level pools that own memory, so every allocation has one place where it is audited and
-// one name an error message carries.
+// vmm::create) and the pools built on them.  tools/check_cuda_runtime.py (ctest cuda_runtime) refuses a raw call
+// anywhere else in backends/cuda/ but the low-level pools that own memory, so every allocation has one place where it
+// is audited and one name an error message carries.
 //
 // Each entry is the runtime's call, inline, with the same result: a caller still sees cudaErrorMemoryAllocation and
 // clears it as before.  The audit (alloc_audit.h) records device memory at the caller's line once the driver gave it

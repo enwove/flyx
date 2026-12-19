@@ -238,15 +238,8 @@ void PhaseSwitch::reserve_and_evict() {
   }
   if (tp_.keep_resident_holds) return;
 
-  struct PendingShrink {
-    int object = -1;
-    size_t offset = 0;
-    size_t bytes = 0;
-    StepPiece old_piece;
-  };
   std::vector<StepPiece> to_acquire;
   std::vector<StepPiece> to_retire;
-  std::vector<PendingShrink> to_shrink;
 
   auto merge_granule_disjoint = [&](int /*tid*/, std::vector<StepPiece>& spans) {
     if (spans.size() <= 1) return;
@@ -418,7 +411,7 @@ void PhaseSwitch::reserve_and_evict() {
       if (tp_.prev_pool_by_tid.count(slot.tid) != 0) continue;
       const auto& rec = rt_.table_.get(slot.tid);
       if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing() ||
-          rec.external_host || rec.host_tier != HostTier::pinned) {
+          rec.host_tier != HostTier::pinned) {
         continue;
       }
       const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : slot.bytes;
@@ -457,7 +450,7 @@ void PhaseSwitch::reserve_and_evict() {
   for (const auto& sp : planned_resident_holds_) {
     if (sp.object < 0 || sp.bytes == 0) continue;
     const auto& srec = rt_.table_.get(sp.object);
-    if (is_weight_object_class(srec.kind) && srec.release_host_on_move && !srec.external_host &&
+    if (is_weight_object_class(srec.kind) && srec.release_host_on_move &&
         srec.host_tier == HostTier::pinned && srec.has_host_backing()) {
       has_stepc_pinned_release = true;
       break;
@@ -488,7 +481,7 @@ void PhaseSwitch::reserve_and_evict() {
       for (size_t i = 0; i < rt_.table_.size(); ++i) {
         const int tid = int(i);
         const auto& rec = rt_.table_.get(tid);
-        if (!is_active(tid) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
+        if (!is_active(tid) || rec.host_tier != HostTier::pinned) continue;
         if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::kv_draft) continue;
         if (tp_.host_read_tids.count(tid) != 0) continue;
         const bool incoming_pinned_wb =
@@ -553,7 +546,7 @@ void PhaseSwitch::reserve_and_evict() {
         const size_t slot_hi = slot_lo + old.bytes;
         if (slot_hi > preserved_end || overlaps_next_pool(slot_lo, slot_hi)) continue;
         const ObjectRecord& rec = rt_.table_.get(old.object);
-        if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host || rec.has_host_backing()) {
+        if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.has_host_backing()) {
           continue;
         }
         if (!live_device_src(old.object, 0, old.bytes)) continue;
@@ -728,7 +721,7 @@ void PhaseSwitch::reserve_and_evict() {
           if (old.offset != 0 || old.bytes == 0) continue;
           if (async_evict_flags.contains(old.object)) continue;
           const ObjectRecord& rec = rt_.table_.get(old.object);
-          if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host || rec.has_host_backing())
+          if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.has_host_backing())
             continue;
           if (!live_device_src(old.object, 0, old.bytes)) continue;
           const bool streamed_pin = is_streamed_pinned_retire(old.object, rec);
@@ -807,7 +800,7 @@ void PhaseSwitch::reserve_and_evict() {
     for (const auto& old : retired_from_residency) {
       if (async_evict_flags.contains(old.object)) continue;
       const ObjectRecord& rec = rt_.table_.get(old.object);
-      const bool single_copy_weight = is_weight_object_class(rec.kind) && !rec.has_host_copy() && !rec.external_host;
+      const bool single_copy_weight = is_weight_object_class(rec.kind) && !rec.has_host_copy();
       if (!rec.persistent && !single_copy_weight) continue;
       const auto* const pulled = pulled_ranges(old.object);
       const bool demoting_to_host_read =
@@ -852,7 +845,7 @@ void PhaseSwitch::reserve_and_evict() {
         const size_t len = clamped_hi - clamped_lo;
         const uint8_t* dev_src = live_device_src(old.object, clamped_lo, len);
         if (!dev_src) return;
-        if (rt_.table_.get(old.object).has_host_backing() && !rt_.table_.get(old.object).external_host &&
+        if (rt_.table_.get(old.object).has_host_backing() &&
             rt_.table_.get(old.object).host_tier != target_tier) {
           try {
             rt_.table_.retier_host_backing(old.object, target_tier, &rt_.load_vmm_stats_);
@@ -924,7 +917,7 @@ void PhaseSwitch::reserve_and_evict() {
         if (!rt_.table_.device_range_resident_or_bound(sp.object, sp.offset, sp.bytes)) continue;
         HostTier target_tier = resolve_retire_host_tier(rec, /*demoting_to_host_read=*/false);
         const auto reclaim = [&] { return reclaim_pinned_in_prefill(sp.bytes, sp.object); };
-        if (rec.has_host_backing() && !rec.external_host && rec.host_tier != target_tier)
+        if (rec.has_host_backing() && rec.host_tier != target_tier)
           target_tier = retier_or_spill(load_spill(), sp.object, target_tier, reclaim);
         target_tier = ensure_backing_or_spill(load_spill(), sp.object, sp.offset, sp.bytes, target_tier, reclaim);
         const auto& drec = rt_.table_.get(sp.object);
@@ -950,7 +943,7 @@ void PhaseSwitch::reserve_and_evict() {
       (rt_.table_.stream_arena_ptr() != nullptr && uintptr_t(rt_.table_.stream_arena_ptr()) == rt_.pool_valid_va_base_);
   for (const auto& sp : tp_.resident) {
     const auto& rec = rt_.table_.get(sp.object);
-    const bool single_copy_weight = is_weight_object_class(rec.kind) && !rec.has_host_copy() && !rec.external_host;
+    const bool single_copy_weight = is_weight_object_class(rec.kind) && !rec.has_host_copy();
     const bool kv_state = (rec.persistent && is_kv_or_state_kind(rec.kind));
     const bool dual_copy_weight = is_weight_object_class(rec.kind) && !single_copy_weight;
     if (!kv_state && !single_copy_weight && !dual_copy_weight) continue;
@@ -993,7 +986,7 @@ void PhaseSwitch::reserve_and_evict() {
       const uint8_t* dev_src = live_device_src(rp.object, 0, rp.bytes);
       if (!dev_src) continue;
       const auto& pre_rec = rt_.table_.get(rp.object);
-      if (is_weight_object_class(pre_rec.kind) && !pre_rec.has_host_backing() && !pre_rec.external_host) {
+      if (is_weight_object_class(pre_rec.kind) && !pre_rec.has_host_backing()) {
         rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, HostTier::pageable, &rt_.load_vmm_stats_);
       } else {
         const HostTier reloc_tier = pre_rec.has_host_backing() ? pre_rec.host_tier : HostTier::pinned;
@@ -1016,7 +1009,6 @@ void PhaseSwitch::reserve_and_evict() {
   if (!run_inplace_pool_ops) wave_promote.clear();
 
   std::vector<StepPiece> retired_before;
-  std::vector<PendingShrink> shrunk_before;
   std::vector<StepPiece> rollback_acquired;
   size_t arena_mapped_floor = tp_.prev_arena_mapped;
   // The in-place swap's copies are the runtime's transfer engine's online batches (kH2DCritical: promotions,
@@ -1043,11 +1035,6 @@ void PhaseSwitch::reserve_and_evict() {
       rt_.table_.release_device_range(old.object, old.offset, old.bytes, &rt_.load_vmm_stats_);
       rt_.runtime_populated_.erase(old.object);
       retired_before.push_back(old);
-    }
-    for (const auto& shrink : to_shrink) {
-      rt_.table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, &rt_.load_vmm_stats_);
-      rt_.runtime_populated_.erase(shrink.object);
-      shrunk_before.push_back(shrink);
     }
     rt_.table_.clear_all_resident_pool_bindings();
     if (!tp_.next_shared_pool_enabled && plan_.phase == 1u && tp_.needed_arena_bytes == 0 &&
@@ -1582,7 +1569,7 @@ void PhaseSwitch::reserve_and_evict() {
         if (!rt_.table_.device_range_resident_or_bound(rp.object, 0, rp.bytes)) continue;
         const auto& rrec = rt_.table_.get(rp.object);
         if (!rrec.has_host_backing()) continue;
-        if (is_weight_object_class(rrec.kind) && rrec.release_host_on_move && !rrec.external_host) continue;
+        if (is_weight_object_class(rrec.kind) && rrec.release_host_on_move) continue;
         (void)rt_.lanes().h2d([&](cudaStream_t lane) {
           const auto copy =
               copy_h2d_host_aware(rt_.transfer_engine_, rt_.table_.current_device_ptr(rp.object, 0, rp.bytes),
@@ -1618,12 +1605,6 @@ void PhaseSwitch::reserve_and_evict() {
         rt_.table_.ensure_stream_arena(tp_.prev_arena_mapped, nullptr);
       }
     } catch (...) {
-    }
-    for (auto it = shrunk_before.rbegin(); it != shrunk_before.rend(); ++it) {
-      try {
-        rt_.table_.acquire_device_range(it->object, it->offset, it->bytes, nullptr);
-      } catch (...) {
-      }
     }
     for (auto it = retired_before.rbegin(); it != retired_before.rend(); ++it) {
       try {
@@ -1865,8 +1846,7 @@ void PhaseSwitch::issue_post_commit_copies() {
         const int tid = sp.object;
         if (tid < 0 || sp.bytes == 0) continue;
         const auto& rec = rt_.table_.get(tid);
-        if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing() ||
-            rec.external_host) {
+        if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing()) {
           continue;
         }
         const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : sp.bytes;
@@ -1910,7 +1890,7 @@ void PhaseSwitch::issue_post_commit_copies() {
           const int tid = int(i);
           if (cur_res_tids.contains(tid) || rt_.has_pending_eviction_for_object(tid)) continue;
           const auto& rec = rt_.table_.get(tid);
-          if (!is_weight_object_class(rec.kind) || rec.external_host) continue;
+          if (!is_weight_object_class(rec.kind)) continue;
           if (rec.host_tier == HostTier::pinned && rec.planned_host_pageable == 1) {
             demote_ids.push_back(tid);
           }
@@ -1935,7 +1915,7 @@ void PhaseSwitch::issue_post_commit_copies() {
           if (tid < 0 || !seen.insert(tid) || cur_res_tids.contains(tid) || rt_.has_pending_eviction_for_object(tid))
             return;
           const auto& rec = rt_.table_.get(tid);
-          if (!is_weight_object_class(rec.kind) || rec.external_host || rec.host_tier != HostTier::pageable ||
+          if (!is_weight_object_class(rec.kind) || rec.host_tier != HostTier::pageable ||
               (!mandatory && rec.planned_host_pageable != 0))
             return;
           const size_t next = raw + vmm::round_up(rec.logical_bytes, size_t(256));
@@ -2119,7 +2099,7 @@ void PhaseSwitch::issue_post_commit_copies() {
     }
     for (int tid : tp_.host_read_kv_tids) {
       const auto& rec = rt_.table_.get(tid);
-      if (!rec.external_host && rec.logical_bytes > 0) {
+      if (rec.logical_bytes > 0) {
         const HostTier dst_tier = (rec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
         const auto sit = tp_.active_spans_by_tid.find(tid);
         const bool has_sparse = (sit != tp_.active_spans_by_tid.end() && !sit->second.empty());
@@ -2167,13 +2147,17 @@ void PhaseSwitch::issue_post_commit_copies() {
             setup_host_read_kv();
           }
         } catch (const std::exception& e) {
-          throw std::runtime_error(std::string(e.what()) + " [host_read_kv=" + rec.name +
-                                   " tier=" + (dst_tier == HostTier::pageable ? "pageable" : "pinned") +
-                                   " n_kv_tids=" + std::to_string(tp_.host_read_kv_tids.size()) +
-                                   " host_lent=" + std::to_string(rt_.host_pool_.lent_bytes() >> 20) + "MiB" +
-                                   " host_created=" + std::to_string(rt_.host_pool_.created_bytes() >> 20) + "MiB" +
-                                   " w_pin=" + std::to_string(rt_.table_.weight_pinned_host_bytes() >> 20) + "MiB" +
-                                   " w_pg=" + std::to_string(rt_.table_.weight_pageable_host_bytes() >> 20) + "MiB]");
+          const std::string detail =
+              std::string(e.what()) + " [host_read_kv=" + rec.name +
+              " tier=" + (dst_tier == HostTier::pageable ? "pageable" : "pinned") +
+              " n_kv_tids=" + std::to_string(tp_.host_read_kv_tids.size()) +
+              " host_lent=" + std::to_string(rt_.host_pool_.lent_bytes() >> 20) + "MiB" +
+              " host_created=" + std::to_string(rt_.host_pool_.created_bytes() >> 20) + "MiB" +
+              " w_pin=" + std::to_string(rt_.table_.weight_pinned_host_bytes() >> 20) + "MiB" +
+              " w_pg=" + std::to_string(rt_.table_.weight_pageable_host_bytes() >> 20) + "MiB]";
+          if (dynamic_cast<const OutOfHostMemory*>(&e)) throw OutOfHostMemory(detail);
+          if (dynamic_cast<const OutOfDeviceMemory*>(&e)) throw OutOfDeviceMemory(detail);
+          throw std::runtime_error(detail);
         }
       }
     }
@@ -2195,7 +2179,7 @@ void PhaseSwitch::issue_post_commit_copies() {
       for (const auto& [tid, ranges] : tp_.pers_wb_ranges) {
         const auto& prec = rt_.table_.get(tid);
         HostTier wb_tier = (prec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
-        if (prec.has_host_backing() && !prec.external_host && prec.host_tier != wb_tier) {
+        if (prec.has_host_backing() && prec.host_tier != wb_tier) {
           if (wb_tier == HostTier::pageable) {
             rt_.table_.retier_host_backing(tid, HostTier::pageable, &rt_.load_vmm_stats_);
           } else {

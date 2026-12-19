@@ -100,11 +100,6 @@ PoolLayout build_prefill_resident_slots(const interfaces::ResourceManifest& mani
                                         uint64_t arena_bytes, const PoolLayout* decode_layout = nullptr,
                                         uint64_t ceiling_bytes = 0, uint64_t hard_ceiling_bytes = 0);
 
-// Checks a layout against its manifest: sorted, aligned, disjoint slots of pool-packable kinds whose bytes match the
-// objects, end_bytes the last slot's end, dual_copy only below the boundary.  Returns an empty string when it holds.
-std::string validate_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayout& layout,
-                                 uint64_t alignment = kPoolSlotAlignment);
-
 struct DualCopyBudget {
   uint64_t safe_free_pinned_bytes = 0;   // pinned host RAM free for host mirrors after every other pinned need
   uint64_t max_prefill_arena_bytes = 0;  // the largest prefill arena a pass of this session may map from offset 0
