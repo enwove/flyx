@@ -12,7 +12,8 @@
 #   models/              a model's description from a GGUF file means the one from its .flyx file
 #   models/drafters/     the DFlash2 drafter the architectures share: its config, the dense targets that take one
 #                        from a GGUF drafter file, drafter files that are refused
-#   models/vision/       Mistral's image preprocessing against OpenCV's resize and mistral_common
+#   models/vision/       Mistral's image preprocessing against OpenCV's resize and mistral_common; Pixtral's tower
+#                        from an mmproj's header
 #   core/exec/           telemetry (what the server reports to monitors), the request pipeline, a reply's text,
 #                        the scheduler (requests taking turns), the C API
 #   core/render/         chat templates vs transformers
@@ -442,6 +443,7 @@ flyx_add_unit_test(dflash2_models_test models/drafters/dflash2_test.cpp)
 flyx_add_unit_test(drafter_stop_test models/drafter_stop_test.cpp)
 flyx_add_unit_test(llama_models_test models/llama/llama_test.cpp NO_PCH)
 flyx_add_unit_test(mistral_image_test models/vision/mistral_image_test.cpp)
+flyx_add_unit_test(pixtral_models_test models/vision/pixtral_test.cpp)
 flyx_add_unit_test(gguf_e2e_test e2e/gguf_test.cpp)
 flyx_add_unit_test(vision_test e2e/vision_test.cpp)
 add_dependencies(vision_test flyx-cpu_ref)
@@ -825,6 +827,9 @@ add_test(NAME ref_sums COMMAND sums_test)
 # Mistral's image preprocessing (Pixtral's towers): the size rule, a budget's long edge, an image's tokens and
 # patches, and the area resize's bits against OpenCV's (models/vision/check_mistral_image.py checks more).
 add_test(NAME mistral_image COMMAND mistral_image_test)
+# Mistral 3's Pixtral tower from NemoChonk's mmproj headers (llama.cpp's Q8_0 Nano and Flash, unsloth's BF16): its
+# program, and the files it refuses with the reason.
+add_test(NAME pixtral_models COMMAND pixtral_models_test)
 add_test(NAME vision COMMAND vision_test)
 set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision_test>")
 # The target's own adapters (a V-LoRA, ABI 43) from the tiny Llama's V-LoRA files (models/llama): on every linear of

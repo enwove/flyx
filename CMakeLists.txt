@@ -261,7 +261,7 @@ add_library(flyx_models OBJECT models/model.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp
             models/muse_glimmer/muse_glimmer.cpp
             models/vision/preprocess.cpp models/vision/qwen3vl.cpp
-            models/vision/mistral_image.cpp
+            models/vision/mistral_image.cpp models/vision/pixtral.cpp
             models/formats/formats.cpp models/formats/pytext.cpp models/formats/calls.cpp
             models/formats/tags.cpp models/formats/grammar.cpp models/formats/qwen35.cpp models/formats/inkling2.cpp
             models/formats/harmony.cpp models/formats/muse_glimmer.cpp
