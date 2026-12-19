@@ -4196,6 +4196,12 @@ void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch
   }
 }
 
+namespace {
+bool nvfp4_q8_bm16_takes(const ExpertMat& W, int rows, const Launch& L) {
+  return W.packed() && W.blk.dtype == FLYX_DT_GGML_NVFP4 && W.blk.q8 && rows >= 5 && opts(L).moe_dp4a < 0;
+}
+}  // namespace
+
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
                      const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8,
@@ -4344,11 +4350,15 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
           stage_inputs(bank.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
         stage_q8_dependent(xc, ldx, K, rc, *sc, ops->mins, L);
       const int M = rc * top_k;
-      // The 64-row prompt MMQ kernel and dp4a both support separate W_up/gt_up fusion; launch_mma_q8 does not.
-      int mma = (can_q8 && has_sc && !ops->rounds_only)
-                    ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq, *ops, K)
-                    : 0;
-      if (W_up && mma != kMoeMmqRows) mma = 0;
+      // The 64-row prompt MMQ kernel, dp4a, and NVFP4 q8 bm=16 dp4a all support separate W_up/gt_up fusion;
+      // generic launch_mma_q8 does not.
+      const bool nvfp4_bm16 = can_q8 && has_sc && nvfp4_q8_bm16_takes(W, rc, L);
+      int mma = nvfp4_bm16
+                    ? 16
+                    : ((can_q8 && has_sc && !ops->rounds_only)
+                           ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq, *ops, K)
+                           : 0);
+      if (W_up && !nvfp4_bm16 && mma != kMoeMmqRows) mma = 0;
       const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act, false);
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
@@ -4596,10 +4606,12 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
           can_q8 && !q8_ready &&
           stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows);
       if (staged_q8) stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
-      const int mma =
-          can_q8 && has_sc && !ops->rounds_only
-              ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq, *ops, K)
-              : 0;
+      const bool nvfp4_bm16 = can_q8 && has_sc && nvfp4_q8_bm16_takes(W, rc, L);
+      const int mma = nvfp4_bm16
+                          ? 16
+                          : (can_q8 && has_sc && !ops->rounds_only
+                                 ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq, *ops, K)
+                                 : 0);
       const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false, true);
       int mt = 0;
       bool ran_group = false;
@@ -4723,15 +4735,17 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
     stage_q8_dependent(x, ldx, K, rows, *sc, ops->mins, L);
   const int M = rows * top_k;
   const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rows, fuse_act, false);
+  const bool nvfp4_bm16 = nvfp4_q8_bm16_takes(W, rows, L);
+  const int mma = nvfp4_bm16 ? 16 : 0;
   int mt = 0, grouped = 0;
   if (rows > 1) {
-    const int bm = 4;
+    const int bm = nvfp4_bm16 ? 16 : 4;
     mt = max_work_tiles(M, W.n_experts, bm);
-    if (grouped_in != bm || bank.first >= 0)
+    if (bank.first >= 0 || !tiles_serve(grouped_in, bm, rows))
       group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L);
     grouped = bm;
   }
-  ops->gu(x, ldx, W, eidx, rows, top_k, I, K, mact, fuse_act, act_bf16 ? nullptr : out, ld_out, sc, mt, 0, dp4a, L,
+  ops->gu(x, ldx, W, eidx, rows, top_k, I, K, mact, fuse_act, act_bf16 ? nullptr : out, ld_out, sc, mt, mma, dp4a, L,
           act_bf16, moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, nullptr, &gt, nullptr);
   return grouped;
 }
@@ -4784,11 +4798,12 @@ int moe_bank_gate_up_q8out(const float* x, int ldx, const ExpertMat& W_meta, con
   if (!q8_ready && stage_inputs(bank.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows))
     stage_q8_dependent(x, ldx, K, rows, *sc, ops->mins, L);
   const int M = rows * top_k;
+  const bool nvfp4_bm16 = nvfp4_q8_bm16_takes(W, rows, L);
   int mt = 0, grouped = 0;
   if (rows > 1) {
-    const int bm = 4;
+    const int bm = nvfp4_bm16 ? 16 : 4;
     mt = max_work_tiles(M, W.n_experts, bm);
-    if (grouped_in != bm || bank.first >= 0)
+    if (bank.first >= 0 || !tiles_serve(grouped_in, bm, rows))
       group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide, &L);
     grouped = bm;
   }
@@ -4817,10 +4832,12 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
       !q8_ready && stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows);
   if (staged_q8) stage_q8_dependent(act, ld_act, K, M, *sc, ops->mins, L);
   const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rows, false, true);
+  const bool nvfp4_bm16 = nvfp4_q8_bm16_takes(W, rows, L);
+  const int mma = nvfp4_bm16 ? 16 : 0;
   int mt = 0;
   bool ran_group = false;
   if (rows > 1) {
-    const int bm = 4;
+    const int bm = nvfp4_bm16 ? 16 : 4;
     mt = max_work_tiles(M, W.n_experts, bm);
     if (!tiles_serve(grouped, bm, rows)) {
       group_tasks(eidx, M, W.n_experts, bm, sc, L.st, dispatch.range.first, opts(L).moe_group_wide, &L);
@@ -4829,7 +4846,7 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
   }
   const bool pdl_preload = !ran_group && (q8_ready || staged_q8);
   const bool wrote_buf =
-      ops->down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, mt, 0, dp4a, L,
+      ops->down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, mt, mma, dp4a, L,
                 dispatch.range, bias, &gt, pdl_preload);
   if (wrote_buf && !dispatch.defer_reduce)
     launch_weighted_sum(sc->down_buf, ew, rows, top_k, H, out, ld_out, accumulate, L, packed_pdl(L), nullptr, eidx,
