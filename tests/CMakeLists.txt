@@ -27,7 +27,8 @@
 #   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
 #                        load; a session's allocation failed back to its caller
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
-#                        models and their golden outputs), and a real model vs transformers
+#                        models and their golden outputs), and a real model vs transformers; Mistral 3's Pixtral
+#                        tower on the backends and vs transformers (pixtral_oracle.py writes its mmproj)
 #   apps/flyx-server/    the stored responses and the HTTP API (run against a live server)
 #   apps/flyx-cli/       the command line's file paths and flags, flyx bench on a prompt set (the tiny model),
 #                        flyx monitor's frame (a stand-in server)
@@ -450,6 +451,11 @@ add_dependencies(vision_test flyx-cpu_ref)
 if(TARGET flyx-cuda)
   add_dependencies(vision_test flyx-cuda)
 endif()
+flyx_add_unit_test(pixtral_vision_test e2e/pixtral_vision_test.cpp)
+add_dependencies(pixtral_vision_test flyx-cpu_ref)
+if(TARGET flyx-cuda)
+  add_dependencies(pixtral_vision_test flyx-cuda)
+endif()
 flyx_add_unit_test(inkling2_test e2e/inkling2_test.cpp)
 if(MSVC)
   target_link_options(inkling2_test PRIVATE /STACK:8388608)
@@ -832,6 +838,15 @@ add_test(NAME mistral_image COMMAND mistral_image_test)
 add_test(NAME pixtral_models COMMAND pixtral_models_test)
 add_test(NAME vision COMMAND vision_test)
 set_tests_properties(vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:vision_test>")
+# Mistral 3's Pixtral tower on the backends (a tiny one after the tiny VLM's text model): its images' tokens (one
+# over a token budget) and embeddings, cpu_ref and CUDA alike (exact, q8, nvfp4, a Q8_0 file; fusion=0; CUDA's float32
+# row GEMMs, gemm=rows, and its tensor cores), two images in one encode, a prompt holding two images decoded with and
+# without MTP; and the tower of a tiny mmproj written as llama.cpp's converter writes NemoChonk's, against
+# transformers' PixtralVisionModel and Mistral3MultiModalProjector.
+add_test(NAME pixtral_vision COMMAND pixtral_vision_test)
+set_tests_properties(pixtral_vision PROPERTIES WORKING_DIRECTORY "$<TARGET_FILE_DIR:pixtral_vision_test>")
+flyx_add_py_test(pixtral_oracle ${CMAKE_CURRENT_SOURCE_DIR}/e2e/pixtral_oracle.py
+                 ARGS $<TARGET_FILE:pixtral_vision_test> ${CMAKE_BINARY_DIR}/pixtral_oracle)
 # The target's own adapters (a V-LoRA, ABI 43) from the tiny Llama's V-LoRA files (models/llama): on every linear of
 # every layer, their rank and scale; headers and tensors that do not fit refused.
 add_test(NAME llama_models COMMAND llama_models_test ${ASSETS})
@@ -1420,7 +1435,7 @@ if(TARGET flyx-cuda)
   set_tests_properties(step4_startup_cuda PROPERTIES FIXTURES_REQUIRED "gguf_assets;qwen4exp_models")
   get_property(flyx_gpu_tests DIRECTORY PROPERTY TESTS)
   list(REMOVE_ITEM flyx_gpu_tests ${flyx_cpu_tests})
-  set_property(TEST ${flyx_gpu_tests} residual_decision vision APPEND PROPERTY LABELS gpu)
+  set_property(TEST ${flyx_gpu_tests} residual_decision vision pixtral_vision pixtral_oracle APPEND PROPERTY LABELS gpu)
   flyx_register_test(cuda_prefill_quote cuda_loader_test prefill-quote)
   add_executable(tuning_workspace_test backends/cuda/tuning_workspace_test.cpp)
   target_include_directories(tuning_workspace_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
@@ -1468,7 +1483,7 @@ if(TARGET flyx-cuda)
   set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid
                     golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
                     golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda_core inkling2_cuda_strata
-                    cuda_loader cuda_speed_copies elastic_load_cuda vision residual_decision
+                    cuda_loader cuda_speed_copies elastic_load_cuda vision pixtral_vision residual_decision
                     APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()
