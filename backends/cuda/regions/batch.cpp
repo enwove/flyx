@@ -764,13 +764,14 @@ const SharedStack* shared_stack(const flyx_bmodel* m) {
 //   decode_plan, first: the other terms read what a bind wrote (paged::bind_paged_weights), and that is the decode
 //     plan's only while it is the live plan of a model whose weights are paged objects (paged::has_paged_weights).
 //     A prompt pass's plan and the load's bind their own, and a cleared plan and a reserved one bind nothing.
-//   own_stream_experts, experts_on_device: experts staged from pageable memory or computed on the CPU are for a
-//     sequence's own round on its own stream.  moe_layer stages a pageable layer's experts into the model's one
-//     stage on whichever stream runs it (paged::stage_pageable_decode_experts: no test of the stream), and the CPU's
-//     workers take a layer's cold experts on a sequence's own stream alone, woken by that sequence's launch
-//     (hybrid_round, submit_round): launch_batch wakes none for a round it runs as one.  A layer with a group off the
-//     device reads that group where the bind leaves it (paged::bind_paged_weights), which need not be where the plan
-//     names it: a host copy in pinned memory in place, one in pageable memory through the stage.
+//   experts_on_device: experts staged from pageable memory or computed on the CPU are for a sequence's own round
+//     on its own stream (launch_batch asks the bind's two flags for them ahead of shares_round).  moe_layer stages
+//     a pageable layer's experts into the model's one stage on whichever stream runs it
+//     (paged::stage_pageable_decode_experts: no test of the stream), and the CPU's workers take a layer's cold
+//     experts on a sequence's own stream alone, woken by that sequence's launch (hybrid_round, submit_round):
+//     launch_batch wakes none for a round it runs as one.  A layer with a group off the device reads that group
+//     where the bind leaves it (paged::bind_paged_weights), which need not be where the plan names it: a host
+//     copy in pinned memory in place, one in pageable memory through the stage.
 //   placed: every block's weights in an object the plan has on the device (the embedding's, the head's, a layer's
 //     dense weights, a drafter's parts).  An object the plan does not place is bound to an address no round under
 //     the plan is to read (bind_paged_weights); one the plan keeps in host memory the device reads is refused with
@@ -779,14 +780,12 @@ static bool round_weights_on_device(const flyx_bmodel* m) {
   const bool decode_plan =
       m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u && paged::has_paged_weights(m);
   if (!decode_plan) return false;
-  const bool own_stream_experts = m->paged_any_pageable_decode || m->paged_any_cpu_decode;
   const auto placed = [m](size_t i) { return paged::is_paged_block_dense_resident(m, int(i)); };
   const auto experts_on_device = [](const Block& b) {
     const auto* f = std::get_if<MoeBlock>(&b);
     const bool paged_experts = f && (f->described_experts || !f->paged_groups.empty());
     return !paged_experts || (!f->paged_groups.empty() && f->paged_all_resident);
   };
-  if (own_stream_experts) return false;
   for (size_t i = 0; i < m->blocks.size(); ++i)
     if (!placed(i) || !experts_on_device(m->blocks[i])) return false;
   return true;
