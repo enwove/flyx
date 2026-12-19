@@ -38,10 +38,14 @@ uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm) {
   return wddm ? std::max(kept_reserve, kWddmMallocFloor) : kept_reserve;
 }
 
-uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool decode_shape) {
+uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, [[maybe_unused]] bool decode_shape) {
   const uint64_t floor_gap = session_room_device_reserve(kept_reserve, wddm) - kept_reserve;
-  const uint64_t dynamic_headroom = decode_shape ? (512ull << 20) : (256ull << 20);
-  return floor_gap > UINT64_MAX - dynamic_headroom ? UINT64_MAX : floor_gap + dynamic_headroom;
+  // floor_gap already lifts kept_reserve to the 768 MiB WDDM floor on native Windows and WSL alike; keeping 512 MiB
+  // on top of floor_gap double-counted 256 MiB of the old native-Windows bridge (256 MiB kPiecesFloor + 512 MiB =
+  // 768 MiB). A uniform 256 MiB dynamic pad covers post-budget allocations (~70-140 MiB for pool rounding, gather
+  // scratch, warm-up graphs, and retained prefill mappings) while leaving the full 768 MiB WDDM floor untouched.
+  constexpr uint64_t kDynamicHeadroom = 256ull << 20;
+  return floor_gap > UINT64_MAX - kDynamicHeadroom ? UINT64_MAX : floor_gap + kDynamicHeadroom;
 }
 
 uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool wddm) {

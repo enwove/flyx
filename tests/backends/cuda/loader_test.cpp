@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -1674,6 +1675,155 @@ void graph_room_hosted() {
   const size_t room86 = room_for_kernels(86, 200), room120 = room_for_kernels(120, 200);
   require(room120 < (size_t(2) << 20) && room86 > (size_t(2) << 20) && room86 > 2 * room120,
           "sm_8x round-graph room exceeds 2 MiB where sm_90+ stays below it");
+
+  // Batch graph share: only flat batch-eligible plans (< FLYX_MAX_ROWS rows, non-adaptive, non-tree, model without
+  // static serial blockers) contribute to batch_most; adaptive graphs never inflate the batch share.
+  {
+    BackendOptions options;
+    options.graphs = true;
+    flyx_bmodel m(options);
+    m.graph_prices = graph_prices(120);
+    m.batch = std::make_unique<BatchRounds>();
+    const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
+
+    flyx_plan plain{};
+    plain.m = &m;
+    plain.phase = FLYX_PHASE_ROUND;
+    plain.width = 0;
+    plain.max_rows = 1;
+    plan_lowered(&m, &plain);
+    plan_counted(&m, &plain, size_t(4) << 20);
+
+    flyx_plan adaptive{};
+    adaptive.m = &m;
+    adaptive.phase = FLYX_PHASE_ROUND;
+    adaptive.width = 15;
+    adaptive.max_rows = 16;
+    adaptive.has_draft = true;
+    adaptive.checkpoints = {3, 7, 11, 15};
+    adaptive.nodes = {flyx_node{FLYX_NODE_DRAFT, 0, 15, 0}};
+    adaptive.block = {nullptr};
+    plan_lowered(&m, &adaptive);
+    plan_counted(&m, &adaptive, size_t(28) << 20);
+
+    flyx_plan flat_subsumed{};
+    flat_subsumed.m = &m;
+    flat_subsumed.phase = FLYX_PHASE_ROUND;
+    flat_subsumed.width = 7;
+    flat_subsumed.max_rows = 8;
+    flat_subsumed.has_draft = true;
+    flat_subsumed.nodes = {flyx_node{FLYX_NODE_DRAFT, 0, 7, 0}};
+    flat_subsumed.block = {nullptr};
+    plan_lowered(&m, &flat_subsumed);
+    plan_counted(&m, &flat_subsumed, size_t(6) << 20);
+
+    flyx_seq s;
+    s.dry = true;
+    s.m = &m;
+    const size_t plain_round = (size_t(4) << 20) + heads;
+    const size_t flat7_round = (size_t(6) << 20) + heads;
+    const size_t adaptive_round = (size_t(28) << 20) + 4 * heads;
+    // flat_subsumed is subsumed for solo rounds, but still bounds batch_most (6 MiB), NOT the 28 MiB adaptive graph.
+    require(graph_keep(s) == plain_round + adaptive_round + flat7_round,
+            "graph_keep: batch share uses largest batchable flat round, never adaptive graph");
+
+    // Static serial blockers (QSA index_group, AttnRes max_bank, PLE) zero the batch share completely.
+    m.need.index_group = 64;
+    require(graph_keep(s) == plain_round + adaptive_round,
+            "graph_keep: QSA model reserves zero batch graph share");
+    m.need.index_group = 0;
+    m.need.max_bank = 4;
+    require(graph_keep(s) == plain_round + adaptive_round,
+            "graph_keep: AttnRes model reserves zero batch graph share");
+    m.need.max_bank = 0;
+    m.need.ple_embed = 64;
+    require(graph_keep(s) == plain_round + adaptive_round,
+            "graph_keep: PLE model reserves zero batch graph share");
+    m.need.ple_embed = 0;
+
+    // Under page_spill_auto, pinned mode runs the adaptive graph and pageable mode evicts it for subsumed flat plans:
+    // room keeps max(adaptive_pinned, sum_subsumed_flats), not their sum.
+    s.page_spill_auto = true;
+    s.copies = 8;
+    const size_t page_extra = (1 + size_t(s.copies)) * m.graph_prices.kernel + size_t(s.copies) * kGraphOtherBytes;
+    const size_t plain_paged = plain_round + page_extra;
+    const size_t flat7_paged = flat7_round + page_extra;
+    require(graph_keep(s) == plain_paged + std::max(adaptive_round, flat7_paged) + flat7_paged,
+            "graph_keep: page_spill_auto takes max(adaptive, subsumed flats) instead of summing both");
+
+    // A width=15 (16-row) flat plan alone cannot join a batch of n >= 2 within FLYX_MAX_ROWS, so batch share is 0.
+    forget_graphs(&m, &plain);
+    forget_graphs(&m, &adaptive);
+    forget_graphs(&m, &flat_subsumed);
+    s.page_spill_auto = false;
+    s.copies = 0;
+    flyx_plan wide15{};
+    wide15.m = &m;
+    wide15.phase = FLYX_PHASE_ROUND;
+    wide15.width = FLYX_MAX_ROWS - 1;
+    wide15.max_rows = FLYX_MAX_ROWS;
+    plan_lowered(&m, &wide15);
+    plan_counted(&m, &wide15, size_t(5) << 20);
+    require(graph_keep(s) == (size_t(5) << 20) + heads,
+            "graph_keep: FLYX_MAX_ROWS-row plan alone reserves zero batch graph share");
+    forget_graphs(&m, &wide15);
+  }
+}
+
+void replay_rows_right_sizing() {
+  BackendOptions options;
+  options.graphs = false;
+  options.pinned_host_mb = 0;
+  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+
+  // 30 Qwen4-35B-shaped GDN layers: plain (1 row) vs 8-row drafter vs 16-row wide vs 64-row wide.
+  {
+    flyx_bmodel m(options);
+    m.hidden = 64;
+    m.vocab = 64;
+    m.wide_rows = FLYX_MAX_ROWS;
+    const GdnDims gd{16, 32, 128, 128, 4};
+    m.states.gdn.assign(30, gd);
+
+    flyx_seq_size sz_empty{}, sz_16{}, sz_8{}, sz_1{};
+    require(seq_size(&m, &layout, &sz_empty) == 0, "replay_rows: dry seq_size with no lowered round plans");
+    m.round_plan_rows = {1, FLYX_MAX_ROWS};
+    require(seq_size(&m, &layout, &sz_16) == 0 && sz_16.device == sz_empty.device,
+            "replay_rows: empty round_plan_rows falls back to wide_rows");
+    m.round_plan_rows = {1, 8};
+    require(seq_size(&m, &layout, &sz_8) == 0 && sz_8.device < sz_16.device,
+            "replay_rows: 8-row max plan shrinks GDN replay below 16-row allocation");
+    m.round_plan_rows = {1};
+    require(seq_size(&m, &layout, &sz_1) == 0 && sz_1.device < sz_8.device,
+            "replay_rows: 1-row plain plan shrinks GDN replay below 8-row allocation");
+    // 30 layers * 2 replay slots * 15 saved rows * 14400 floats * 4 B = 49.44 MiB (plus 120 KiB gdn_qn).
+    require(sz_16.device - sz_1.device >= (size_t(47) << 20),
+            "replay_rows: 1-row plain GDN model reclaims ~49 MiB vs 16-row allocation");
+
+    m.wide_rows = FLYX_MAX_WIDE_ROWS;
+    m.round_plan_rows = {1, FLYX_MAX_WIDE_ROWS};
+    flyx_seq_size sz_64{}, sz_64_cap16{};
+    require(seq_size(&m, &layout, &sz_64) == 0, "replay_rows: dry seq_size at wide_rows=64");
+    m.round_plan_rows = {1, 4, 8, FLYX_MAX_ROWS};
+    require(seq_size(&m, &layout, &sz_64_cap16) == 0 && sz_64.device - sz_64_cap16.device >= (size_t(150) << 20),
+            "replay_rows: wide_rows=64 model without wide lookup plans reclaims ~158 MiB GDN replay");
+  }
+
+  // ShortConv replay scales with widest lowered round plan too.
+  {
+    flyx_bmodel m(options);
+    m.hidden = 64;
+    m.vocab = 64;
+    m.wide_rows = FLYX_MAX_ROWS;
+    m.states.sconv.assign(8, ShortConvSpec{4, 4096});
+
+    flyx_seq_size sz_16{}, sz_1{};
+    m.round_plan_rows = {1, FLYX_MAX_ROWS};
+    require(seq_size(&m, &layout, &sz_16) == 0, "replay_rows: ShortConv dry seq_size at 16 rows");
+    m.round_plan_rows = {1};
+    require(seq_size(&m, &layout, &sz_1) == 0 && sz_16.device - sz_1.device >= (size_t(2) << 20),
+            "replay_rows: ShortConv plain plan shrinks replay below 16-row allocation");
+  }
 }
 
 // A graph's copies priced by where they copy (graph_size): between device buffers GraphPrices::copy, to or from
@@ -3547,6 +3697,9 @@ void env_aliases() {
     require(is(load("moe_nvfp4_rounds=mma"), {kNvfp4RoundsMma, false, true}) &&
                 is(load("moe_vec=1"), {kNvfp4RoundsMma, false, true}) &&
                 is(load("moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
+                is(load("expert_path=mapped"), q8exact) &&
+                is(load("expert_path=mapped,expert_hybrid=0"), q8exact) &&
+                is(load("expert_path=mapped,moe_situ=fast"), {kNvfp4RoundsQ8, false, true}) &&
                 is(load("moe_nvfp4_rounds=vec"), {kNvfp4RoundsVec, false, true}) &&
                 is(load("moe_pairs_f16=0"), {kNvfp4RoundsQ8, true, false}) && is(load("moe_pairs_f16=auto"), q8exact),
             "NVFP4 decode: a given option keeps its value; the rest follow the bundle only where it holds");
@@ -5346,6 +5499,7 @@ int main(int argc, char** argv) {
     copy_ring_shapes();
     copy_ring_auto();
     graph_room_hosted();
+    replay_rows_right_sizing();
     graph_host_copies();
     single_row_bank_and_gather();
     oom_paths();

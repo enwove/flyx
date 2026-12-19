@@ -61,13 +61,13 @@ bool wddm_device_memory(bool gpu_paged, uint64_t live_floor);
 uint64_t session_room_device_reserve(uint64_t kept_reserve, bool wddm);
 
 // Steady-state headroom kept beside the pending sessions, as a gap over what the reserve already keeps: what
-// session_room_device_reserve adds to `kept_reserve` (the WDDM floor gap), plus a dynamic part (512 MiB for a decode
-// shape, 256 MiB for a prefill shape) for the allocations between a budget and the next session/graph allocation
-// (gather scratch, CUDA graphs, retained prefill mappings, a session's arena), which no reserve source removes and
-// which happen on every platform: a headless Linux GPU without it let the load's decode walk fill its budget exactly,
-// and the tail session-room check then refused the load.  Invariant (session_room_test): kept_reserve + pad ==
-// session_room_device_reserve(kept_reserve, wddm) + dynamic, so the steady plan always keeps what the session room
-// keeps, on native Windows and WSL alike.  Saturates, never wraps.
+// session_room_device_reserve adds to `kept_reserve` (the WDDM floor gap), plus a 256 MiB dynamic part for the
+// allocations between a budget and the next session/graph allocation (gather scratch, CUDA graphs, retained prefill
+// mappings, pool rounding), which no reserve source removes and which happen on every platform: a headless Linux GPU
+// without it let the load's decode walk fill its budget exactly, and the tail session-room check then refused the
+// load.  Invariant (session_room_test): kept_reserve + pad == session_room_device_reserve(kept_reserve, wddm) +
+// 256 MiB, so the steady plan always keeps what the session room keeps, on native Windows and WSL alike.  Saturates,
+// never wraps.
 uint64_t steady_headroom_pad(uint64_t kept_reserve, bool wddm, bool decode_shape);
 
 // Additional device room for a new prefill plan, after releasing the previous temporary workspace.

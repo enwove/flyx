@@ -3551,9 +3551,14 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->page_spill_vram = extra_vram;
     s->page_spill_host = worst_host > cur_host ? worst_host - cur_host : 0;
   }
+  // Right-size GDN and ShortConv round replay buffers to the widest lowered round plan (guarded by prefill_mu, held
+  // by build_seq), falling back to m->wide_rows before any round plan is lowered.  At least 1 row is always kept
+  // because k_gdn_round, unfused gdn_conv/prep/recur, and rewind() unconditionally index slot_base(replay) for 0..R-1.
+  const int replay_rows =
+      m->round_plan_rows.empty() ? m->wide_rows : std::clamp(*m->round_plan_rows.rbegin(), 1, m->wide_rows);
   size_t gdn_qn_floats = 0;
   for (const GdnDims& gd : m->states.gdn)
-    gdn_qn_floats = std::max(gdn_qn_floats, size_t(m->wide_rows) * gd.nk * gd.dk);
+    gdn_qn_floats = std::max(gdn_qn_floats, size_t(replay_rows) * gd.nk * gd.dk);
   if (gdn_qn_floats) s->gdn_qn = s->alloc<float>(gdn_qn_floats);
   for (const GdnDims& gd : m->states.gdn) {
     GdnBuf b;
@@ -3561,7 +3566,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     b.w_stride = size_t(gd.ck - 1) * gd.C();
     b.S = s->alloc<float>(FLYX_ROUND_SLOTS * b.s_stride);
     b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
-    b.replay = GdnBufs::round(m->wide_rows, gd);  // a round's rows: 64 where lookup rounds may be wide
+    b.replay = GdnBufs::round(replay_rows, gd);
     b.replay.base = s->alloc<float>(kGdnReplaySlots * b.replay.slot_stride);
     b.replay.qn = s->gdn_qn;
     // Checkpoint host buffers are allocated lazily per slot in checkpoint (checkpoint_slot_bytes).
@@ -3604,7 +3609,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.conv = sc.conv;
       b.channels = sc.channels;
       b.w_stride = size_t(sc.conv - 1) * size_t(sc.channels);
-      b.r_stride = size_t(m->wide_rows) * size_t(sc.channels);
+      b.r_stride = (size_t(replay_rows) * size_t(sc.channels) + 3) / 4 * 4;
       const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * b.w_stride * sizeof(float);
       int sc_tid = -1;
       if (uint8_t* win = s->allow_paged_kv ? paged::paged_recurrent_win(m, sconv_visit[i], win_bytes, &sc_tid, s->session_id) : nullptr) {
