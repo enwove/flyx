@@ -1032,11 +1032,14 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
     x.lse = dev<__half>(size_t(n) * nh * x.lse_stride);
     x.sel = dev<int>(size_t(n) * nkv * x.sel_stride);
     x.sel_n = dev<int>(size_t(n) * nkv);
-    x.cand = dev<int>(size_t(n) * nkv * x.chunks * x.sel_stride);
-    x.cand_key = dev<uint32_t>(size_t(n) * nkv * x.chunks * x.sel_stride);
-    x.cand_n = dev<int>(size_t(n) * nkv * x.chunks);
-    x.gathered = dev<int>(size_t(n) * nkv * x.chunks * x.sel_stride);
-    x.gathered_key = dev<uint32_t>(size_t(n) * nkv * x.chunks * x.sel_stride);
+    x.cand = nullptr;
+    x.cand_key = nullptr;
+    x.cand_n = nullptr;
+    if (x.chunks > 1) {
+      x.cand = dev<int>(size_t(n) * nkv * x.chunks * x.sel_stride);
+      x.cand_key = dev<uint32_t>(size_t(n) * nkv * x.chunks * x.sel_stride);
+      x.cand_n = dev<int>(size_t(n) * nkv * x.chunks);
+    }
     x.delta = dev<float>(size_t(n) * nkv * kStrataSlices * G * (2 * hd + 1));
     x.qr = dev<float>(size_t(n) * nh * hd);
     CK(cudaMemset(x.lse, 0x7f, size_t(n) * nh * x.lse_stride * 2));
@@ -1516,9 +1519,147 @@ void test_strata_layout(int hd, int nh, int nkv, int rows, int ctx, int bits, bo
   }
 }
 
+// Bit-exactness across selection chunk granularities, PER specializations (4/8/16/32), single-chunk direct-to-sel
+// fast path (chunks == 1 with null cand buffers), multi-chunk register-cached path (total_c <= 8192), overflow path
+// (total_c > 8192), heavy ties in lse, recent_pairs priority, k == 0, and k >= ng.
+void strata_select_chunks_case() {
+  seed("strata_select_chunks", 0);
+  constexpr int hd = 32, nh = 4, nkv = 2, G = nh / nkv, rows = 2, bits = 2, slots = 64;
+  constexpr int ctx = 32701, total = ctx + rows, cap = 32768;
+  const int words = strata_words(hd, bits);
+  const float scale = float(1.0 / std::sqrt(double(hd)));
+  const size_t nv = size_t(cap) * nkv * hd, ncode = size_t(strata_positions(cap)) * nkv * words;
+  Vec q = randv(size_t(rows) * nh * hd);
+  Vec V = randv(nv);
+  Vec K_rand = randv(nv);
+  Vec K_tied(nv, 0.0);
+  const Vec K_pat = randv(size_t(4) * nkv * hd);
+  for (int pos = 0; pos < total; ++pos) {
+    const int pat = (pos >> 1) & 3;
+    for (int h = 0; h < nkv; ++h)
+      for (int d = 0; d < hd; ++d)
+        K_tied[(size_t(pos) * nkv + h) * hd + d] = K_pat[(size_t(pat) * nkv + h) * hd + d];
+  }
+  kv16 *dK = dev<kv16>(nv), *dV = up_f16(V);
+  uint32_t *dkq = dev<uint32_t>(ncode), *dvq = dev<uint32_t>(ncode);
+  __half2 *dkqs = dev<__half2>(size_t(cap) * nkv), *dvqs = dev<__half2>(size_t(cap) * nkv);
+  float *dq = up(q), *dout = dev<float>(size_t(rows) * nh * hd);
+  const size_t np = attention_partial_floats(rows, nh, hd, slots);
+  float* part = dev<float>(np);
+  DevParams* P = params(ctx);
+  const KvRef kv{dK, dV, nullptr, nullptr, dkq, dvq, dkqs, dvqs, bits, words, 0};
+
+  auto run_cfg = [&](int lse_stride, int per_chunk, StrataSel how, bool expect_direct, int* out_chunks = nullptr) {
+    StrataScratch x{};
+    x.how = how;
+    x.lse_stride = lse_stride;
+    x.sel_stride = std::max(1, how.groups(cap));
+    x.chunks = std::clamp((x.lse_stride + per_chunk - 1) / per_chunk, 1, kStrataSelChunks);
+    if (out_chunks) *out_chunks = x.chunks;
+    x.lse = dev<__half>(size_t(rows) * nh * x.lse_stride);
+    x.sel = dev<int>(size_t(rows) * nkv * x.sel_stride);
+    x.sel_n = dev<int>(size_t(rows) * nkv);
+    if (x.chunks > 1) {
+      x.cand = dev<int>(size_t(rows) * nkv * x.chunks * x.sel_stride);
+      x.cand_key = dev<uint32_t>(size_t(rows) * nkv * x.chunks * x.sel_stride);
+      x.cand_n = dev<int>(size_t(rows) * nkv * x.chunks);
+    }
+    x.delta = dev<float>(size_t(rows) * nkv * kStrataSlices * G * (2 * hd + 1));
+    x.qr = dev<float>(size_t(rows) * nh * hd);
+    CK(cudaMemset(x.lse, 0x7f, size_t(rows) * nh * x.lse_stride * sizeof(__half)));
+    CK(cudaMemset(x.sel, 0xff, size_t(rows) * nkv * x.sel_stride * sizeof(int)));
+    CK(cudaMemset(x.sel_n, 0xff, size_t(rows) * nkv * sizeof(int)));
+    CK(cudaMemset(dout, 0, size_t(rows) * nh * hd * sizeof(float)));
+    attention_strata(dq, kv, x, nh, nkv, hd, rows, scale, P, nullptr, 0, dout, nh * hd, part, slots, TL);
+    CK(cudaDeviceSynchronize());
+    const size_t n_cnt = size_t(rows) * nkv;
+    const size_t n_out = size_t(rows) * nh * hd;
+    std::vector<int> sel_n(n_cnt);
+    CK(cudaMemcpy(sel_n.data(), x.sel_n, n_cnt * sizeof(int), cudaMemcpyDeviceToHost));
+    std::vector<uint32_t> bits_out;
+    bits_out.reserve(n_cnt + n_cnt * size_t(x.sel_stride) + n_out);
+    for (int v : sel_n) bits_out.push_back(uint32_t(v));
+    bool valid = !expect_direct || (x.chunks == 1 && x.cand == nullptr);
+    for (size_t rh = 0; valid && rh < n_cnt; ++rh) {
+      const int n_sel = sel_n[rh];
+      if (n_sel < 0 || n_sel > x.sel_stride) {
+        valid = false;
+        break;
+      }
+      if (n_sel > 0) {
+        std::vector<int> row_sel(static_cast<size_t>(n_sel));
+        CK(cudaMemcpy(row_sel.data(), x.sel + rh * x.sel_stride, static_cast<size_t>(n_sel) * sizeof(int),
+                      cudaMemcpyDeviceToHost));
+        for (int s : row_sel) bits_out.push_back(uint32_t(s));
+      }
+    }
+    if (valid) {
+      const size_t off = bits_out.size();
+      bits_out.resize(off + n_out);
+      CK(cudaMemcpy(bits_out.data() + off, dout, n_out * sizeof(float), cudaMemcpyDeviceToHost));
+    } else {
+      bits_out.clear();
+    }
+    for (void* p : std::initializer_list<void*>{x.lse, x.sel, x.sel_n, x.cand, x.cand_key, x.cand_n, x.delta, x.qr})
+      if (p) CK(cudaFree(p));
+    return bits_out;
+  };
+
+  for (int tied = 0; tied < 2; ++tied) {
+    const Vec& Kh = tied ? K_tied : K_rand;
+    std::vector<uint16_t> kh16(Kh.size());
+    for (size_t i = 0; i < Kh.size(); ++i) kh16[i] = to_f16(Kh[i]);
+    CK(cudaMemcpy(dK, kh16.data(), kh16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    materialize_strata_from_kv(kv, nkv, hd, 0, total, 0);
+
+    // 0 < k < ng with recent_pairs > 0: per_chunk = 16384 (chunks=1 direct, PER=32), 8192 (chunks=2, PER=16),
+    // 4096 (chunks=4, PER=8), 2048 (chunks=8, PER=4), and 8 (chunks=128 overflow > 8192).
+    const StrataSel how{64, 32, 40, 256};
+    const int lse_full = ((cap + 1) / 2 + 7) / 8 * 8;  // 16384
+    const auto ref = run_cfg(lse_full, 16384, how, true);
+    bool same = !ref.empty();
+    for (int per_chunk : {8192, 4096, 2048, 8}) {
+      int ch = 0;
+      const auto got = run_cfg(lse_full, per_chunk, how, false, &ch);
+      same = same && (got == ref) && (per_chunk != 8 || ch == kStrataSelChunks);
+    }
+    // k == 0 edge case: direct (chunks == 1) vs multi-chunk (chunks == 8).
+    const StrataSel how_zero{0, 0, 0, 0};
+    const auto ref_zero = run_cfg(lse_full, 16384, how_zero, true);
+    const auto got_zero = run_cfg(lse_full, 2048, how_zero, false);
+    same = same && !ref_zero.empty() && ref_zero == got_zero && ref_zero[0] == 0u;
+    const std::string label = tied ? "strata selection chunks 8/2048/4096/8192/16384 (heavy ties)"
+                                   : "strata selection chunks 8/2048/4096/8192/16384 (random)";
+    std::printf("  %-4s %-56s\n", same ? "ok" : "FAIL", label.c_str());
+    if (!same) ++g_fail;
+  }
+
+  // Direct single-chunk path (chunks == 1, null cand) across all four PER values (4/8/16/32) + k >= ng edge case.
+  {
+    DevParams* P_short = params(101);
+    std::swap(P, P_short);
+    const StrataSel how_mid{16, 1, 0, 256};
+    const auto ref_d4 = run_cfg(2048, 16384, how_mid, true);
+    bool same = !ref_d4.empty() && run_cfg(4096, 16384, how_mid, true) == ref_d4 &&
+                run_cfg(8192, 16384, how_mid, true) == ref_d4 && run_cfg(16384, 16384, how_mid, true) == ref_d4 &&
+                run_cfg(2048, 16, how_mid, false) == ref_d4;
+    const StrataSel how_all{1, 1, 0, 0};  // k >= ng (ng = 51 for r=0, 52 for r=1)
+    const auto ref_all = run_cfg(64, 16384, how_all, true);
+    const auto got_all = run_cfg(64, 16, how_all, false);
+    same = same && !ref_all.empty() && ref_all == got_all && ref_all[0] == 51u && ref_all[nkv] == 52u;
+    std::printf("  %-4s %-56s\n", same ? "ok" : "FAIL", "strata selection direct PER=4/8/16/32 & k>=ng bit-exact");
+    if (!same) ++g_fail;
+    std::swap(P, P_short);
+    CK(cudaFree(P_short));
+  }
+
+  for (void* p : std::initializer_list<void*>{dK, dV, dkq, dvq, dkqs, dvqs, dq, dout, part, P}) CK(cudaFree(p));
+}
+
 void test_strata(int hd, int nh, int nkv, int rows, int ctx, int bits, bool fp8) {
   test_strata_layout(hd, nh, nkv, rows, ctx, bits, fp8, false);
   if (hd == 256 && bits == 3) test_strata_layout(hd, nh, nkv, rows, ctx, bits, fp8, true);
+  if (hd == 32 && nh == 4 && nkv == 2 && ctx == 100) strata_select_chunks_case();
 }
 
 // A 2-bit copy's scan of the row counts rounds have (1 to 16), on the CTA-packed kernel (strata_cta2: two warps'
@@ -1551,11 +1692,11 @@ void test_strata_cta2_rows(int hd, int nh, int nkv, int ctx) {
   sc.lse = dev<__half>(size_t(n) * nh * sc.lse_stride);
   sc.sel = dev<int>(size_t(n) * nkv * sc.sel_stride);
   sc.sel_n = dev<int>(size_t(n) * nkv);
-  sc.cand = dev<int>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
-  sc.cand_key = dev<uint32_t>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
-  sc.cand_n = dev<int>(size_t(n) * nkv * sc.chunks);
-  sc.gathered = dev<int>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
-  sc.gathered_key = dev<uint32_t>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
+  if (sc.chunks > 1) {
+    sc.cand = dev<int>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
+    sc.cand_key = dev<uint32_t>(size_t(n) * nkv * sc.chunks * sc.sel_stride);
+    sc.cand_n = dev<int>(size_t(n) * nkv * sc.chunks);
+  }
   sc.delta = dev<float>(size_t(n) * nkv * kStrataSlices * G * (2 * hd + 1));
   sc.qr = dev<float>(size_t(n) * nh * hd);
   const size_t np = attention_partial_floats(n, nh, hd, slots);

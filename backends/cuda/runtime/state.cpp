@@ -2287,24 +2287,28 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int ro
   st.sel_stride = std::max(1, st.how.groups(s->cap));
   st.sel = s->alloc<int>(size_t(rows) * nkv * st.sel_stride);
   st.sel_n = s->alloc<int>(size_t(rows) * nkv);
-  // the selection's chunks: about kStrataSelChunk pairs each at the session's longest context
+  // the selection's chunks: about strata_chunk pairs each (default kStrataSelDefaultChunk = 2048),
+  // capped at kStrataSelChunks so contexts past 512K scale up to kStrataSelChunk (4M positions max)
   const int per = m->opt.kernels.strata_chunk;
-  st.chunks = std::clamp((st.lse_stride + per - 1) / per, 1, kStrataSelChunks);
+  st.chunks = int(std::clamp<int64_t>((int64_t(st.lse_stride) + per - 1) / per, 1, kStrataSelChunks));
   if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)  // past 4M positions
     throw std::runtime_error("flyx-cuda: strata attention takes contexts up to " +
                              std::to_string(2 * kStrataSelChunk * kStrataSelChunks) + " positions");
   size_t lse_bytes = 0;
+  st.cand = nullptr;
+  st.cand_key = nullptr;
+  st.cand_n = nullptr;
   if (!st.how.recent_only()) {
     const size_t lse_elems = size_t(rows) * nh * st.lse_stride;
     lse_bytes = lse_elems * sizeof(__half);
     st.lse = s->alloc<__half>(lse_elems);
     if (&st == &s->strata) s->strata_lse_bytes = lse_bytes;
-    const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
-    st.cand = s->alloc<int>(ncand);
-    st.cand_key = s->alloc<uint32_t>(ncand);
-    st.cand_n = s->alloc<int>(size_t(rows) * nkv * st.chunks);
-    st.gathered = s->alloc<int>(ncand);
-    st.gathered_key = s->alloc<uint32_t>(ncand);
+    if (st.chunks > 1) {
+      const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
+      st.cand = s->alloc<int>(ncand);
+      st.cand_key = s->alloc<uint32_t>(ncand);
+      st.cand_n = s->alloc<int>(size_t(rows) * nkv * st.chunks);
+    }
   }
   st.qr = s->alloc<float>(size_t(rows) * nh * hd);
   const size_t delta_floats = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8);
@@ -2330,7 +2334,7 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
   st.lse_stride = ((s->cap + 1) / 2 + 7) / 8 * 8;
   st.sel_stride = std::max(1, st.how.groups(s->cap));
   const int per = m->opt.kernels.strata_chunk;
-  st.chunks = std::clamp((st.lse_stride + per - 1) / per, 1, kStrataSelChunks);
+  st.chunks = int(std::clamp<int64_t>((int64_t(st.lse_stride) + per - 1) / per, 1, kStrataSelChunks));
   if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)
     throw std::runtime_error("flyx-cuda: strata attention takes contexts up to " +
                              std::to_string(2 * kStrataSelChunk * kStrataSelChunks) + " positions");
@@ -2342,16 +2346,17 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
   };
   const size_t sel_off = reserve(size_t(rows) * nkv * st.sel_stride * sizeof(int));
   const size_t sel_n_off = reserve(size_t(rows) * nkv * sizeof(int));
-  size_t lse_off = 0, lse_bytes = 0, cand_off = 0, cand_key_off = 0, cand_n_off = 0, gath_off = 0, gath_key_off = 0;
-  const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
+  size_t lse_off = 0, lse_bytes = 0, cand_off = 0, cand_key_off = 0, cand_n_off = 0;
+  const bool need_cand = !st.how.recent_only() && st.chunks > 1;
   if (!st.how.recent_only()) {
     lse_bytes = size_t(rows) * nh * st.lse_stride * sizeof(__half);
     lse_off = reserve(lse_bytes);
-    cand_off = reserve(ncand * sizeof(int));
-    cand_key_off = reserve(ncand * sizeof(uint32_t));
-    cand_n_off = reserve(size_t(rows) * nkv * st.chunks * sizeof(int));
-    gath_off = reserve(ncand * sizeof(int));
-    gath_key_off = reserve(ncand * sizeof(uint32_t));
+    if (need_cand) {
+      const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
+      cand_off = reserve(ncand * sizeof(int));
+      cand_key_off = reserve(ncand * sizeof(uint32_t));
+      cand_n_off = reserve(size_t(rows) * nkv * st.chunks * sizeof(int));
+    }
   }
   const size_t qr_off = reserve(size_t(rows) * nh * hd * sizeof(float));
   const size_t delta_bytes = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8) * sizeof(float);
@@ -2378,13 +2383,17 @@ size_t paged_strata_layout(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st,
   uint8_t* base = s->paged_strata_buf;
   st.sel = reinterpret_cast<int*>(base + sel_off);
   st.sel_n = reinterpret_cast<int*>(base + sel_n_off);
+  st.lse = nullptr;
+  st.cand = nullptr;
+  st.cand_key = nullptr;
+  st.cand_n = nullptr;
   if (!st.how.recent_only()) {
     st.lse = reinterpret_cast<__half*>(base + lse_off);
-    st.cand = reinterpret_cast<int*>(base + cand_off);
-    st.cand_key = reinterpret_cast<uint32_t*>(base + cand_key_off);
-    st.cand_n = reinterpret_cast<int*>(base + cand_n_off);
-    st.gathered = reinterpret_cast<int*>(base + gath_off);
-    st.gathered_key = reinterpret_cast<uint32_t*>(base + gath_key_off);
+    if (need_cand) {
+      st.cand = reinterpret_cast<int*>(base + cand_off);
+      st.cand_key = reinterpret_cast<uint32_t*>(base + cand_key_off);
+      st.cand_n = reinterpret_cast<int*>(base + cand_n_off);
+    }
   }
   st.qr = reinterpret_cast<float*>(base + qr_off);
   st.delta = reinterpret_cast<float*>(base + delta_off);

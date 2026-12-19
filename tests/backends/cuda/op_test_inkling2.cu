@@ -1856,8 +1856,6 @@ void test_inkling2_rel_strata() {
     sc.cand = dev<int>(size_t(c.rows) * c.nkv * sc.chunks * sc.sel_stride);
     sc.cand_key = dev<uint32_t>(size_t(c.rows) * c.nkv * sc.chunks * sc.sel_stride);
     sc.cand_n = dev<int>(size_t(c.rows) * c.nkv * sc.chunks);
-    sc.gathered = dev<int>(size_t(c.rows) * c.nkv * sc.chunks * sc.sel_stride);
-    sc.gathered_key = dev<uint32_t>(size_t(c.rows) * c.nkv * sc.chunks * sc.sel_stride);
     sc.sel = dev<int>(size_t(c.rows) * c.nkv * sc.sel_stride);
     sc.sel_n = dev<int>(size_t(c.rows) * c.nkv);
     sc.qr = dev<float>(size_t(c.rows) * c.nh * c.hd);
@@ -2008,8 +2006,6 @@ void test_inkling2_rel_strata() {
     cudaFree(sc.cand);
     cudaFree(sc.cand_key);
     cudaFree(sc.cand_n);
-    cudaFree(sc.gathered);
-    cudaFree(sc.gathered_key);
     cudaFree(sc.sel);
     cudaFree(sc.sel_n);
     cudaFree(sc.qr);

@@ -2424,8 +2424,6 @@ void bench_strata(int argc, char** argv) {
   CK(cudaMalloc(&sc.cand, size_t(rows) * nkv * sc.chunks * sc.sel_stride * 4));
   CK(cudaMalloc(&sc.cand_key, size_t(rows) * nkv * sc.chunks * sc.sel_stride * 4));
   CK(cudaMalloc(&sc.cand_n, size_t(rows) * nkv * sc.chunks * 4));
-  CK(cudaMalloc(&sc.gathered, size_t(rows) * nkv * sc.chunks * sc.sel_stride * 4));
-  CK(cudaMalloc(&sc.gathered_key, size_t(rows) * nkv * sc.chunks * sc.sel_stride * 4));
   CK(cudaMalloc(&sc.delta, size_t(rows) * nkv * kStrataSlices * (nh / nkv) * (2 * hd + 1) * 4));
   CK(cudaMalloc(&sc.qr, size_t(rows) * nh * hd * 4));
   DevParams* P;
@@ -2487,7 +2485,7 @@ void bench_strata(int argc, char** argv) {
               nkv, ctx, rows, bits, ms);
   for (void* p : {(void*)q, (void*)out, (void*)part, (void*)K, (void*)V, (void*)ks, (void*)vs, (void*)kq, (void*)vq,
                   (void*)kqs, (void*)vqs, (void*)sc.lse, (void*)sc.sel, (void*)sc.sel_n,
-                  (void*)sc.cand, (void*)sc.cand_key, (void*)sc.cand_n, (void*)sc.gathered, (void*)sc.gathered_key,
+                  (void*)sc.cand, (void*)sc.cand_key, (void*)sc.cand_n,
                   (void*)sc.delta, (void*)sc.qr, (void*)P})
     cudaFree(p);
 }

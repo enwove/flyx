@@ -1283,40 +1283,60 @@ __device__ int block_exclusive_sum(int v, int* tmp) {
 
 // The pairs a row refines: StrataSel::groups(total) of its (total + 1) / 2 pairs, the largest scores first (the
 // largest over the KV head's query heads of the pair's softmax weight), ties to the lower position; their indices in
-// ascending order to sel[row][kvh][..], their number to sel_n. In two steps, so that a long context's
-// pairs spread over many blocks: strata_select_part, grid (rows, nkv, chunks), the keys of a chunk of the pairs and
-// its own best groups(total), ties to the lower position, to cand; strata_select, grid (rows, nkv), the best of the
-// chunks' candidates.  Every pair the whole would pick is among its chunk's best, ties included (a chunk keeps its
-// pairs above the k-th key and its ties in position order, up to k), so the pick is the one-step selection's.
-constexpr int kSelThreads = 1024, kSelPartThreads = 512, kSelBins = 2048;
-constexpr int kSelPartPer = kStrataSelChunk / kSelPartThreads;
-static_assert(kSelPartPer % 8 == 0, "a selection thread's run: whole loads of 8 log-sum-exps");
+// ascending order to sel[row][kvh][..], their number to sel_n.  When chunks == 1, k_strata_select_part<PER, true>
+// writes directly to sel and sel_n in one launch; otherwise k_strata_select_part<PER, false> writes each chunk's best
+// groups(total) (ties to the lower position) to cand and k_strata_select merges them directly from cand/cand_key (in
+// registers when total_c <= 8192, or via prefix-summed chunk offsets above that).  Every pair the whole would pick is
+// among its chunk's best, ties included, so the pick is 0-ULP bit-identical across chunkings.
+constexpr int kSelThreads = 1024, kSelPartThreads = 512, kSelBins = 2048, kSelRegPer = 8;
+static_assert(kStrataSelChunk == 32 * kSelPartThreads,
+              "kStrataSelChunk must match the widest k_strata_select_part<32> capacity");
+static_assert(kStrataSelChunk % 16 == 0, "kStrataSelChunk must align with sel_chunk's 16-pair rounding");
+static_assert(kStrataSelDefaultChunk <= kStrataSelChunk && kStrataSelDefaultChunk % 16 == 0,
+              "kStrataSelDefaultChunk must fit inside kStrataSelChunk and align to 16 pairs");
+
+// Caller-owned shared state for block_kth / block_top / block_top_regs so mutually exclusive paths in a kernel
+// (e.g. k_strata_select's register-cached and overflow paths) share a single 8 KB histogram.
+template <int THREADS>
+struct SelBlockShared {
+  int hist[kSelBins];
+  int warp[THREADS / 32];
+  int base[32];
+  int digit;
+  int want;
+};
 
 // The `want`-th largest of the block's keys, 11 + 11 + 10 bits at a time (each(f) calls f(key) for every key the
 // thread holds): the key, and in *ties how many keys equal to it are among the `want` largest.  Every thread of the
 // block calls it.
 template <int THREADS, class Each>
-__device__ uint32_t block_kth(int want, Each each, int* ties) {
-  __shared__ int hist[kSelBins];
-  __shared__ int s_digit, s_want;
-  __shared__ int s_warp[THREADS / 32][2];
+__device__ uint32_t block_kth(int want, SelBlockShared<THREADS>& sm, Each each, int* ties) {
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   uint32_t prefix = 0, mask = 0;
   const int shifts[3] = {21, 10, 0}, widths[3] = {11, 11, 10};
   for (int pass = 0; pass < 3; ++pass) {
     const int shift = shifts[pass];
     const uint32_t dmask = (1u << widths[pass]) - 1u;
-    for (int b = tid; b < kSelBins; b += THREADS) hist[b] = 0;
+    for (int b = tid; b < kSelBins; b += THREADS) sm.hist[b] = 0;
     __syncthreads();
     each([&](uint32_t k) {
-      if ((k & mask) == prefix) atomicAdd(&hist[(k >> shift) & dmask], 1);
+      if ((k & mask) == prefix) {
+        const uint32_t d = (k >> shift) & dmask;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+        const uint32_t active = __activemask();
+        const uint32_t eq = __match_any_sync(active, d);
+        if (lane == __ffs(int(eq)) - 1) atomicAdd(&sm.hist[d], __popc(eq));
+#else
+        atomicAdd(&sm.hist[d], 1);
+#endif
+      }
     });
     __syncthreads();
     {  // the digit where the count from the top reaches `want`: each thread PER bins, the threads' sums from the top
       constexpr int PER = kSelBins / THREADS;
       const int bins = int(dmask) + 1, b0 = tid * PER;
       int mine = 0;
-      for (int b = 0; b < PER; ++b) mine += b0 + b < bins ? hist[b0 + b] : 0;
+      for (int b = 0; b < PER; ++b) mine += b0 + b < bins ? sm.hist[b0 + b] : 0;
       int above = 0;  // the bins of the threads after this one: a suffix sum, warp by warp
       int x = mine;
 #pragma unroll
@@ -1325,24 +1345,24 @@ __device__ uint32_t block_kth(int want, Each each, int* ties) {
         if (lane + o < 32) x += y;
       }
       above = x - mine;  // within the warp
-      if (lane == 0) s_warp[warp][0] = x;  // the warp's total
+      if (lane == 0) sm.warp[warp] = x;  // the warp's total
       __syncthreads();
-      for (int w = warp + 1; w < THREADS / 32; ++w) above += s_warp[w][0];
+      for (int w = warp + 1; w < THREADS / 32; ++w) above += sm.warp[w];
       if (above < want && above + mine >= want) {
         int cum = above, d = b0 + PER - 1;
         for (; d > b0; --d) {
-          const int h = d < bins ? hist[d] : 0;
+          const int h = d < bins ? sm.hist[d] : 0;
           if (cum + h >= want) break;
           cum += h;
         }
-        s_digit = d;
-        s_want = want - cum;
+        sm.digit = d;
+        sm.want = want - cum;
       }
       __syncthreads();
     }
-    prefix |= uint32_t(s_digit) << shift;
+    prefix |= uint32_t(sm.digit) << shift;
     mask |= dmask << shift;
-    want = s_want;
+    want = sm.want;
     __syncthreads();
   }
   *ties = want;
@@ -1353,12 +1373,11 @@ __device__ uint32_t block_kth(int want, Each each, int* ties) {
 // in ascending order of i.  The k-th largest key (block_kth), then the picks in order: each thread a run of i, its
 // counts summed over the runs before it.  Every thread of the block calls it.
 template <class Key, class Emit>
-__device__ void block_top(int n, int want_all, Key key, Emit emit) {
-  __shared__ int s_base[32];
+__device__ void block_top(int n, int want_all, SelBlockShared<kSelThreads>& sm, Key key, Emit emit) {
   const int tid = threadIdx.x;
   int want = 0;
   const uint32_t prefix = block_kth<kSelThreads>(
-      want_all, [&](auto f) {
+      want_all, sm, [&](auto f) {
         for (int i = tid; i < n; i += kSelThreads) f(key(i));
       },
       &want);
@@ -1369,9 +1388,9 @@ __device__ void block_top(int n, int want_all, Key key, Emit emit) {
     n_above += k > prefix;
     n_tie += k == prefix;
   }
-  const int tie_before = block_exclusive_sum(n_tie, s_base);
+  const int tie_before = block_exclusive_sum(n_tie, sm.base);
   const int ties = min(n_tie, max(0, want - tie_before));
-  int at = block_exclusive_sum(n_above + ties, s_base);
+  int at = block_exclusive_sum(n_above + ties, sm.base);
   for (int i = i0, t = tie_before; i < i1; ++i) {
     const uint32_t k = key(i);
     if (k > prefix) emit(at++, i);
@@ -1382,11 +1401,11 @@ __device__ void block_top(int n, int want_all, Key key, Emit emit) {
 // block_top over keys the threads hold in registers: thread t keys[0 .. nk) for its run of indices, the runs in
 // thread order; emit(slot, j, key) for the thread's j-th.  The same picks as block_top.
 template <int THREADS, int PER, class Emit>
-__device__ void block_top_regs(int want_all, const uint32_t (&keys)[PER], int nk, Emit emit) {
-  __shared__ int s_base[32];
+__device__ void block_top_regs(int want_all, const uint32_t (&keys)[PER], int nk, SelBlockShared<THREADS>& sm,
+                               Emit emit) {
   int want = 0;
   const uint32_t prefix = block_kth<THREADS>(
-      want_all, [&](auto f) {
+      want_all, sm, [&](auto f) {
 #pragma unroll
         for (int j = 0; j < PER; ++j)
           if (j < nk) f(keys[j]);
@@ -1396,9 +1415,9 @@ __device__ void block_top_regs(int want_all, const uint32_t (&keys)[PER], int nk
 #pragma unroll
   for (int j = 0; j < PER; ++j)
     if (j < nk) n_above += keys[j] > prefix, n_tie += keys[j] == prefix;
-  const int tie_before = block_exclusive_sum(n_tie, s_base);
+  const int tie_before = block_exclusive_sum(n_tie, sm.base);
   const int ties = min(n_tie, max(0, want - tie_before));
-  int at = block_exclusive_sum(n_above + ties, s_base), tc = tie_before;
+  int at = block_exclusive_sum(n_above + ties, sm.base), tc = tie_before;
 #pragma unroll
   for (int j = 0; j < PER; ++j) {
     if (j >= nk) continue;
@@ -1407,26 +1426,62 @@ __device__ void block_top_regs(int want_all, const uint32_t (&keys)[PER], int nk
   }
 }
 
-// A chunk of the row's pairs: [c0, c1) of ng, chunks of equal size (a multiple of 16 pairs: whole loads of 8).
+// A chunk of the row's pairs: [c0, c1) of ng, chunks of equal size (a multiple of 16 pairs: whole loads of 4 or 8).
 __device__ __forceinline__ void sel_chunk(int ng, int chunk, int chunks, int* c0, int* c1) {
   const int per = ((ng + chunks - 1) / chunks + 15) / 16 * 16;
   *c0 = min(ng, chunk * per);
   *c1 = min(ng, *c0 + per);
 }
 
-// 512 threads (2 blocks/SM on sm_120 -> 140 blocks/wave, fitting 200k x 4 rows in 1 wave) with warp-parallel head_mass.
+// Chunk c in [0, chunks) owning linear candidate index idx (0 <= idx < s_off[chunks]): s_off[c] <= idx < s_off[c + 1].
+__device__ __forceinline__ int find_cand_chunk(const int* s_off, int chunks, int idx) {
+  int lo = 0, hi = chunks;
+  while (lo + 1 < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (s_off[mid] <= idx) lo = mid;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// 512 threads (2 blocks/SM) with warp-parallel head_mass, templated over per-thread register capacity PER in
+// {4, 8, 16, 32} (chosen statically from graph-invariant lse_stride / chunks so PER <= 16 keeps zero spills) and
+// Direct (true when chunks == 1: writes directly to sel and sel_n, skipping k_strata_select).
+template <int PER, bool Direct>
 __global__ void __launch_bounds__(kSelPartThreads, 2)
     k_strata_select_part(const float* part, int nh, int nkv, int G, int hd, int slots, int used_cap, const __half* lse,
-                         int lse_stride, uint32_t* cand_key, int* cand, int* cand_n, int sel_stride,
+                         int lse_stride, uint32_t* out_key, int* out_idx, int* out_n, int sel_stride,
                          const DevParams* P, StrataSel how, RelStrata rel = {}) {
   pdl_trigger();
+  static_assert(PER == 4 || PER == 8 || PER == 16 || PER == 32);
+  constexpr int VEC = PER == 4 ? 4 : 8;
   __shared__ float s_c[16];
-  const int r = blockIdx.x, kvh = blockIdx.y, chunk = blockIdx.z, chunks = gridDim.z, tid = threadIdx.x;
+  __shared__ SelBlockShared<kSelPartThreads> sm;
+  const int r = blockIdx.x, kvh = blockIdx.y;
+  const int chunk = Direct ? 0 : int(blockIdx.z), chunks = Direct ? 1 : int(gridDim.z), tid = threadIdx.x;
   const int total = P->position + r + 1, ng = (total + 1) / 2, k = how.groups(total);
-  const size_t rc = (size_t(r) * nkv + kvh) * chunks + chunk;
-  if (k == 0 || k >= ng) return;  // none, or every pair: strata_select decides alone
-  int c0, c1;
-  sel_chunk(ng, chunk, chunks, &c0, &c1);
+  const size_t rc = Direct ? (size_t(r) * nkv + kvh) : ((size_t(r) * nkv + kvh) * chunks + chunk);
+  int* out = out_idx + rc * sel_stride;
+  if (k == 0) {
+    if constexpr (Direct) {
+      if (tid == 0) out_n[rc] = 0;
+    }
+    return;
+  }
+  if (k >= ng) {
+    if constexpr (Direct) {
+      for (int i = tid; i < ng; i += kSelPartThreads) out[i] = i;
+      if (tid == 0) out_n[rc] = ng;
+    }
+    return;
+  }
+  int c0 = 0, c1 = ng;
+  if constexpr (!Direct) sel_chunk(ng, chunk, chunks, &c0, &c1);
+  const int n = c1 - c0;
+  if (n <= 0) {  // a chunk past the row's pairs (chunks are whole 16s)
+    if (tid == 0) out_n[rc] = 0;
+    return;
+  }
   const int used = attn_split_used(total, used_cap);
   const int warp = tid >> 5, lane = tid & 31;
   if (warp < G) {  // 1 warp per query head (kSelPartThreads / 32 = 16 >= G)
@@ -1450,54 +1505,63 @@ __global__ void __launch_bounds__(kSelPartThreads, 2)
     }
   }
   __syncthreads();
-  // The thread's run of the chunk's pairs (a multiple of 8, in thread order), their keys in registers: the log-sum-exps
-  // read once, 8 a load (the rows' strides and the chunks are multiples of 8 and 16; a load past ng stays in the row).
-  const int n = c1 - c0, run = ((n + kSelPartThreads - 1) / kSelPartThreads + 7) / 8 * 8;
-  if (n <= 0) {  // a chunk past the row's pairs (chunks are whole 16s)
-    if (tid == 0) cand_n[rc] = 0;
-    return;
-  }
+  // The thread's run of the chunk's pairs (a multiple of VEC, in thread order), held in a single PER-register array
+  // reused in place from float32 max-score to sortable uint32 radix key.  lse_stride is a multiple of 8 halves (16 B),
+  // c0 of 16 halves (32 B), and i0 of VEC halves (8 B for uint2 / 16 B for uint4), so vector loads are always aligned
+  // and in-bounds within the row.
+  const int run = ((n + kSelPartThreads - 1) / kSelPartThreads + VEC - 1) / VEC * VEC;
   const int i0 = min(n, tid * run), nk = min(n, i0 + run) - i0;
   const int recent_from = ng - how.recent_pairs(total);  // these first, whatever their scores
-  float s[kSelPartPer];
+  uint32_t key[PER];
 #pragma unroll
-  for (int j = 0; j < kSelPartPer; ++j) s[j] = -INFINITY;
+  for (int j = 0; j < PER; ++j) key[j] = __float_as_uint(-INFINITY);
 #pragma unroll
   for (int g = 0; g < 16; ++g) {  // every load in flight at once (G is at most 16)
     if (g >= G) break;
     const __half* lg = lse + (size_t(r) * nh + kvh * G + g) * lse_stride + c0 + i0;
     const float c = s_c[g];
 #pragma unroll
-    for (int j8 = 0; j8 < kSelPartPer; j8 += 8) {
-      if (j8 >= nk) break;
-      const uint4 x = __ldg(reinterpret_cast<const uint4*>(lg + j8));
-      const uint32_t w[4] = {x.x, x.y, x.z, x.w};
+    for (int jv = 0; jv < PER; jv += VEC) {
+      if (jv >= nk) break;
+      if constexpr (VEC == 4) {
+        const uint2 x = __ldg(reinterpret_cast<const uint2*>(lg + jv));
+        const uint32_t w[2] = {x.x, x.y};
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        const __half2 h2 = *reinterpret_cast<const __half2*>(&w[e >> 1]);
-        const float v = (e & 1) ? __high2float(h2) : __low2float(h2);
-        s[j8 + e] = fmaxf(s[j8 + e], v - c);
+        for (int e = 0; e < 4; ++e) {
+          const __half2 h2 = *reinterpret_cast<const __half2*>(&w[e >> 1]);
+          const float v = (e & 1) ? __high2float(h2) : __low2float(h2);
+          key[jv + e] = __float_as_uint(fmaxf(__uint_as_float(key[jv + e]), v - c));
+        }
+      } else {
+        const uint4 x = __ldg(reinterpret_cast<const uint4*>(lg + jv));
+        const uint32_t w[4] = {x.x, x.y, x.z, x.w};
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const __half2 h2 = *reinterpret_cast<const __half2*>(&w[e >> 1]);
+          const float v = (e & 1) ? __high2float(h2) : __low2float(h2);
+          key[jv + e] = __float_as_uint(fmaxf(__uint_as_float(key[jv + e]), v - c));
+        }
       }
     }
   }
-  uint32_t key[kSelPartPer];
 #pragma unroll
-  for (int j = 0; j < kSelPartPer; ++j) key[j] = c0 + i0 + j >= recent_from ? 0xffffffffu : float_order_u32(s[j]);
+  for (int j = 0; j < PER; ++j)
+    key[j] = c0 + i0 + j >= recent_from ? 0xffffffffu : float_order_u32(__uint_as_float(key[j]));
   const int want = min(k, n);
-  int* out = cand + rc * sel_stride;
-  uint32_t* out_key = cand_key + rc * sel_stride;
-  block_top_regs<kSelPartThreads>(want, key, nk, [&](int at, int j, uint32_t kk) {
+  uint32_t* out_k = Direct ? nullptr : (out_key + rc * sel_stride);
+  block_top_regs<kSelPartThreads, PER>(want, key, nk, sm, [&](int at, int j, uint32_t kk) {
     out[at] = c0 + i0 + j;
-    out_key[at] = kk;
+    if constexpr (!Direct) out_k[at] = kk;
   });
-  if (tid == 0) cand_n[rc] = want;
+  if (tid == 0) out_n[rc] = want;
 }
 
 __global__ void __launch_bounds__(kSelThreads)
-    k_strata_select(int nkv, const uint32_t* cand_key, const int* cand, const int* cand_n, int chunks, int* gathered,
-                    uint32_t* gathered_key, int* sel, int sel_stride, int* sel_n, const DevParams* P, StrataSel how) {
+    k_strata_select(int nkv, const uint32_t* cand_key, const int* cand, const int* cand_n, int chunks, int* sel,
+                    int sel_stride, int* sel_n, const DevParams* P, StrataSel how) {
   pdl_trigger();
   __shared__ int s_off[kStrataSelChunks + 1];
+  __shared__ SelBlockShared<kSelThreads> sm;
   const int r = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x;
   const int total = P->position + r + 1, ng = (total + 1) / 2, k = how.groups(total);
   int* out = sel + (size_t(r) * nkv + kvh) * sel_stride;
@@ -1510,22 +1574,64 @@ __global__ void __launch_bounds__(kSelThreads)
     if (tid == 0) sel_n[size_t(r) * nkv + kvh] = ng;
     return;
   }
-  // the chunks' candidates, in chunk order (so in position order), into one list
+  // Prefix sums of per-chunk candidate counts (chunks <= kStrataSelChunks = 128); chunk order is ascending pair order.
   const size_t rc0 = (size_t(r) * nkv + kvh) * chunks;
-  if (tid == 0) {
+  if (chunks <= 32) {
+    if (tid < 32) {
+      int v = tid < chunks ? cand_n[rc0 + tid] : 0;
+#pragma unroll
+      for (int o = 1; o < 32; o <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, v, o);
+        if (tid >= o) v += y;
+      }
+      if (tid == 0) s_off[0] = 0;
+      if (tid < chunks) s_off[tid + 1] = v;
+    }
+  } else if (tid == 0) {
     s_off[0] = 0;
     for (int c = 0; c < chunks; ++c) s_off[c + 1] = s_off[c] + cand_n[rc0 + c];
   }
   __syncthreads();
-  int* list = gathered + rc0 * sel_stride;
-  uint32_t* lk = gathered_key + rc0 * sel_stride;
-  for (int c = 0; c < chunks; ++c)
-    for (int i = tid; i < s_off[c + 1] - s_off[c]; i += kSelThreads) {
-      list[s_off[c] + i] = cand[(rc0 + c) * sel_stride + i];
-      lk[s_off[c] + i] = cand_key[(rc0 + c) * sel_stride + i];
+  const int total_c = s_off[chunks];
+  if (total_c <= kSelRegPer * kSelThreads) {
+    // Register-cached fast path (<= 8192 total candidates): read cand/cand_key once with O(1)-amortized chunk walk.
+    const int per = (total_c + kSelThreads - 1) / kSelThreads;
+    const int i0 = min(total_c, tid * per), nk = min(total_c, i0 + per) - i0;
+    uint32_t keys[kSelRegPer];
+    int vals[kSelRegPer];
+#pragma unroll
+    for (int j = 0; j < kSelRegPer; ++j) {
+      keys[j] = 0u;
+      vals[j] = 0;
     }
-  __syncthreads();
-  block_top(s_off[chunks], k, [&](int i) { return lk[i]; }, [&](int at, int i) { out[at] = list[i]; });
+    if (nk > 0) {
+      int c = find_cand_chunk(s_off, chunks, i0);
+      int local = i0 - s_off[c];
+      int c_end = s_off[c + 1] - s_off[c];
+#pragma unroll
+      for (int j = 0; j < kSelRegPer; ++j) {
+        if (j >= nk) break;
+        while (local >= c_end) {
+          ++c;
+          local = 0;
+          c_end = s_off[c + 1] - s_off[c];
+        }
+        const size_t pos = (rc0 + c) * sel_stride + local;
+        keys[j] = cand_key[pos];
+        vals[j] = cand[pos];
+        ++local;
+      }
+    }
+    block_top_regs<kSelThreads, kSelRegPer>(k, keys, nk, sm, [&](int at, int j, uint32_t) { out[at] = vals[j]; });
+    if (tid == 0) sel_n[size_t(r) * nkv + kvh] = k;
+    return;
+  }
+  auto cand_pos = [&](int idx) -> size_t {
+    const int c = find_cand_chunk(s_off, chunks, idx);
+    return (rc0 + c) * sel_stride + (idx - s_off[c]);
+  };
+  block_top(total_c, k, sm, [&](int i) { return cand_key[cand_pos(i)]; },
+            [&](int at, int i) { out[at] = cand[cand_pos(i)]; });
   if (tid == 0) sel_n[size_t(r) * nkv + kvh] = k;
 }
 
@@ -2389,6 +2495,27 @@ void launch_strata_delta(int hd, int g, const float* q, KvRef kv, const StrataSc
 #undef FLYX_STRATA_DELTA
 }
 
+template <bool Direct>
+void launch_strata_select_part(int max_pairs_per_chunk, const float* part, int nh, int nkv, int G, int hd, int slots,
+                               int splits, const __half* lse, int lse_stride, uint32_t* out_key, int* out_idx,
+                               int* out_n, int sel_stride, int rows, int chunks, const DevParams* P, StrataSel how,
+                               RelStrata rel, cudaStream_t st) {
+  const dim3 grid(rows, nkv, Direct ? 1 : chunks);
+  if (max_pairs_per_chunk <= 4 * kSelPartThreads) {
+    k_strata_select_part<4, Direct><<<grid, kSelPartThreads, 0, st>>>(
+        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+  } else if (max_pairs_per_chunk <= 8 * kSelPartThreads) {
+    k_strata_select_part<8, Direct><<<grid, kSelPartThreads, 0, st>>>(
+        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+  } else if (max_pairs_per_chunk <= 16 * kSelPartThreads) {
+    k_strata_select_part<16, Direct><<<grid, kSelPartThreads, 0, st>>>(
+        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+  } else {
+    k_strata_select_part<32, Direct><<<grid, kSelPartThreads, 0, st>>>(
+        part, nh, nkv, G, hd, slots, splits, lse, lse_stride, out_key, out_idx, out_n, sel_stride, P, how, rel);
+  }
+}
+
 void launch_strata_finish(int hd, int nh, int nkv, int rows, const DevParams* P, const float* partial, int slots,
                           int splits, const float* delta, const float* gate, int ld_gate, Out o, int ld_out, int from,
                           RelStrata rel, cudaStream_t st) {
@@ -2494,12 +2621,22 @@ void attention_strata(const float* q, KvRef kv, const StrataScratch& sc, int nh,
                              splits, 0);
   }
   if (sc.lse) {
-    k_strata_select_part<<<dim3(rows, nkv, sc.chunks), kSelPartThreads, 0, st>>>(
-        partial, nh, nkv, g, hd, slots, splits, sc.lse, sc.lse_stride, sc.cand_key, sc.cand, sc.cand_n, sc.sel_stride,
-        P, sc.how, rel);
-    k_strata_select<<<dim3(rows, nkv), kSelThreads, 0, st>>>(nkv, sc.cand_key, sc.cand, sc.cand_n, sc.chunks,
-                                                             sc.gathered, sc.gathered_key, sc.sel, sc.sel_stride,
-                                                             sc.sel_n, P, sc.how);
+    if (sc.chunks < 1 || sc.chunks > kStrataSelChunks)
+      throw std::runtime_error("flyx-cuda: invalid strata selection chunk count");
+    const int max_pairs_per_chunk = ((sc.lse_stride + sc.chunks - 1) / sc.chunks + 15) / 16 * 16;
+    if (max_pairs_per_chunk > kStrataSelChunk)
+      throw std::runtime_error("flyx-cuda: strata selection chunk exceeds kStrataSelChunk");
+    if (sc.chunks == 1) {
+      launch_strata_select_part<true>(max_pairs_per_chunk, partial, nh, nkv, g, hd, slots, splits, sc.lse,
+                                      sc.lse_stride, nullptr, sc.sel, sc.sel_n, sc.sel_stride, rows, 1, P, sc.how, rel,
+                                      st);
+    } else {
+      launch_strata_select_part<false>(max_pairs_per_chunk, partial, nh, nkv, g, hd, slots, splits, sc.lse,
+                                       sc.lse_stride, sc.cand_key, sc.cand, sc.cand_n, sc.sel_stride, rows, sc.chunks,
+                                       P, sc.how, rel, st);
+      k_strata_select<<<dim3(rows, nkv), kSelThreads, 0, st>>>(nkv, sc.cand_key, sc.cand, sc.cand_n, sc.chunks, sc.sel,
+                                                               sc.sel_stride, sc.sel_n, P, sc.how);
+    }
   } else {
     k_strata_select_recent<<<dim3(rows, nkv), 128, 0, st>>>(P, sc.how.most, sc.sel, sc.sel_stride, sc.sel_n);
   }

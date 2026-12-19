@@ -111,10 +111,10 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
     default: return false;
   }
 }
-// The selection's chunks: about this many pairs each, at most kStrataSelChunks; never more than
-// kStrataSelChunk pairs (a thread of the selection holds 16 of them in registers), so a session's context is at most
-// kStrataSelChunk kStrataSelChunks pairs (4M positions).
-constexpr int kStrataSelChunk = 16384, kStrataSelChunks = 128;
+// The selection's chunks: kStrataSelDefaultChunk pairs each by default (8192 positions; PER=8 registers/thread,
+// zero spills), at most kStrataSelChunks chunks; past 1M positions a chunk grows up to kStrataSelChunk pairs
+// (32/thread), so a session's context is at most kStrataSelChunk * kStrataSelChunks pairs (4M positions).
+constexpr int kStrataSelChunk = 16384, kStrataSelDefaultChunk = 4096, kStrataSelChunks = 128;
 // Every weight KernelOptions::warm can warm: its bits.
 inline constexpr int kWarmAll = 1 | 2 | 4 | 16;
 // The kernels NVFP4 experts take in rounds and in prompt passes of 16 rows or fewer (KernelOptions::moe_nvfp4_rounds,
@@ -183,7 +183,7 @@ struct KernelOptions {
   int strata_recent = 0;      // ... and the last this many positions
   int strata_most = kv_storage::kStrataMost;      // ... and at most this many pairs (0: no bound), so the refinement stops growing with
                               // the context
-  int strata_chunk = kStrataSelChunk;  // the selection's pairs a chunk (tests: small, for many chunks)
+  int strata_chunk = kStrataSelDefaultChunk;  // the selection's pairs a chunk (tests: small, for many chunks)
   int strata_hot = 2048;      // pairs a KV head strata attention keeps on the device of those it re-reads from host
                               // memory (a power of two; 0: none)
   int strata_from = -1;       // FLYX_KV_AUTO: the user's switch (backend option strata_from), above every layout's
@@ -1002,13 +1002,11 @@ struct StrataScratch {
   __half* lse = nullptr;  // null for recent_only(): the selected pairs need no scores or candidate lists
   int* sel = nullptr;
   int* sel_n = nullptr;
-  // The selection in two steps: each chunk's best pairs and their keys ([rows][nkv][chunks][sel_stride],
-  // their number [rows][nkv][chunks]), and them in one list ([rows][nkv][chunks][sel_stride]).
+  // When chunks > 1, each chunk's best pairs and their keys ([rows][nkv][chunks][sel_stride],
+  // their number [rows][nkv][chunks]); unused (null) when chunks == 1 (direct-to-sel fast path).
   int* cand = nullptr;
   uint32_t* cand_key = nullptr;
   int* cand_n = nullptr;
-  int* gathered = nullptr;
-  uint32_t* gathered_key = nullptr;
   int chunks = 1;
   float* delta = nullptr;
   float* qr = nullptr;  // the rows' query vectors in the copy's basis ([rows][nh][hd])
