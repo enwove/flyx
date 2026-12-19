@@ -3409,7 +3409,6 @@ int main(int argc, char** argv) {
                                               .decode_stream_all = true});
         auto cu_mix_stream_plain = load_engine(mixed_gguf.string(), "cuda",
                                                {.prefill_chunk = 32,
-                                                .backend_opts = "head_cert=0",
                                                 .decode_stream_all = true});
         auto cu_mix_stream_dspark = load_engine(mixed_gguf.string(), "cuda",
                                                 {.speculative = true,
