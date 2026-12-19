@@ -3082,10 +3082,8 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows);
 int moe_down_dp4a(int tuning, int dtype, int rows);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
-// (q8_ready below: staged already, by rmsnorm_moe_q8), up to most_rows of them: a wide round's rows
-// (FLYX_MAX_WIDE_ROWS) only for the layer that stages those and runs the pair on them (regions/layers.cpp:
-// moe_layer's wide round; every other caller's rows are a round of 16's); moe_round_bf16_down: the NVFP4 down GEMM
-// in MMA mode (L's options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
+// (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
+// options without moe_vec) reads bf16 rows (act_bf16 below: where the gate|up GEMM wrote them).
 bool moe_q8_mins(const ExpertMat& W);
 // The kernels the options give NVFP4 experts' rounds: moe_vec's vector kernels, else moe_nvfp4_rounds.
 inline int nvfp4_rounds_of(const KernelOptions& k) { return k.moe_vec ? kNvfp4RoundsVec : k.moe_nvfp4_rounds; }
@@ -3104,11 +3102,9 @@ bool moe_situ_exact(const Launch& L, int rows, const ExpertMat& W);
 // its S plane the scales, two e4m3 bytes a 32-value block, its gains): what moe_bank_gate_up and moe_bank_down run
 // in a call moe_nvfp4_rounds_kind gives kNvfp4RoundsQ8.  Other mats unchanged.
 ExpertMat nvfp4_q8_view(const ExpertMat& W);
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc,
-                  int most_rows = FLYX_MAX_ROWS);
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc);
 // The same for the kernels a call of these options takes: NVFP4 experts too where their rounds take 8-bit inputs.
-bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L,
-                  int most_rows = FLYX_MAX_ROWS);
+bool moe_round_q8(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_q8_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 bool moe_round_bf16_down(const ExpertMat& W, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 // gate_up over selected experts eidx [rows, top_k]: fuse_act=false writes [rows*top_k, 2*I];

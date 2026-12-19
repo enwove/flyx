@@ -4118,8 +4118,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     ps.res->x_staged_moe_q8 = false;
   }
   const MoeScratch* msc = rv.b.moe_sc.pairs ? &rv.b.moe_sc : nullptr;
-  const bool round_q8 = !f.body_only && !f.separate_gate_up && fused && ps.round &&
-                        moe_round_q8(f.gate_up, R, K, H, msc, L, FLYX_MAX_ROWS);
+  const bool round_q8 =
+      !f.body_only && !f.separate_gate_up && fused && ps.round && moe_round_q8(f.gate_up, R, K, H, msc, L);
   bool norm_done = false;
   const float* cur = rv.b.x;
 
