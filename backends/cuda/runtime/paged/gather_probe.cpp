@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <vector>
@@ -38,8 +39,45 @@ PagedSeparateLayer probe_separate_layer(const ExpertLayer& el, const MoeBlock& m
 // refused by the flags as by the round, never enabled to run direct.
 bool separate_gather_fits(const flyx_bmodel* m, const PagedSeparateLayer& l, int pairs) {
   const size_t avail = paged_gather_bytes(m, pairs);
-  return avail > 0 && paged_separate_gather_bytes(l, pairs) <= avail;
+  const bool fuse = m && m->opt.fusion && moe_act_base(l.act);
+  return avail > 0 && paged_separate_gather_bytes(l, pairs, fuse) <= avail;
 }
+
+// RAII holder for a probe CUDA graph executable so capture failures or exceptions never leak graph handles.
+struct ProbeGraphExec {
+  cudaGraphExec_t exec = nullptr;
+  ProbeGraphExec() = default;
+  ProbeGraphExec(const ProbeGraphExec&) = delete;
+  ProbeGraphExec& operator=(const ProbeGraphExec&) = delete;
+  ~ProbeGraphExec() { reset(); }
+  void reset() {
+    if (exec) {
+      (void)cudaGraphExecDestroy(exec);
+      exec = nullptr;
+    }
+  }
+  template <class Fn>
+  bool capture(cudaStream_t st, Fn&& record) {
+    reset();
+    cudaGraph_t graph = nullptr;
+    bool ok = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+    if (ok) {
+      try {
+        record();
+      } catch (const std::exception&) {
+        ok = false;
+      }
+      ok = (cudaStreamEndCapture(st, &graph) == cudaSuccess) && ok && graph;
+    }
+    if (ok) ok = cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess;
+    if (graph) (void)cudaGraphDestroy(graph);
+    if (!ok) {
+      reset();
+      (void)cudaGetLastError();
+    }
+    return ok;
+  }
+};
 
 void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& moe,
                         const std::vector<int>& dev_ids, const std::vector<int>& host_ids, bool separate,
@@ -48,12 +86,13 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
   out->probed = true;
   const char* cls = separate ? "separate" : "gate|up";
   const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.hidden, I = moe.inter;
+  const bool fused = m->opt.fusion && moe_act_base(moe.act);
   int R_multi = std::min(8, std::min(FLYX_MAX_ROWS, std::min(E, kGatherPlanPairs) / K));
   if (R_multi < 2) R_multi = 1;
   const PagedSeparateLayer sep = separate ? probe_separate_layer(el, moe) : PagedSeparateLayer{};
 
   auto gathered_bytes_for = [&](int pairs) -> size_t {
-    if (separate) return paged_separate_gather_bytes(sep, pairs);
+    if (separate) return paged_separate_gather_bytes(sep, pairs, fused);
     const size_t gu_sz = checkpoint_align(size_mul(el.layout.gu_data_stride, size_t(pairs))) +
                          checkpoint_align(size_mul(el.layout.gu_scales_stride, size_t(pairs))) +
                          (el.layout.has_rs ? checkpoint_align(size_mul(sizeof(float), size_t(pairs))) : 0);
@@ -167,7 +206,6 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
                                  el.layout.gu_rs_off,   el.group_experts,      int(el.layout.has_rs)};
     const ExpertGroupTable gt_dn{el.dev_bases,          el.layout.dn_data_off, el.layout.dn_scales_off,
                                  el.layout.dn_rs_off,   el.group_experts,      int(el.layout.has_rs)};
-    const bool fused = moe_act_base(moe.act);
 
     auto make_copies = [&](const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off,
                            size_t data_stride, size_t scales_stride, int M, GroupedGatherPlanes* out_planes) {
@@ -222,55 +260,112 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
       r.gathered_bytes = sz_gath;
       r.side = gs;
       r.copied = gather_gate;
-      if (use_gather) run_paged_separate_gather(sep, r);
+      if (use_gather) run_paged_separate_gather(sep, r, paged_separate_detail::NoopDownWait{}, fused);
       else run_paged_separate_direct(sep, r, fused);
     };
 
-    auto time_pair = [&](int R, int n_cold, double* d_med, double* g_med, double* diff_med) {
-      const int M = R * K;
-      GroupedGatherPlanes gate_planes, down_planes;
-      const ExpertMat gate_copies = separate ? ExpertMat{}
-                                             : make_copies(moe.gate_up, el.layout.gu_data_off,
-                                                           el.layout.gu_scales_off, el.layout.gu_rs_off,
-                                                           el.layout.gu_data_stride, el.layout.gu_scales_stride, M,
-                                                           &gate_planes);
-      const ExpertMat down_copies = separate ? ExpertMat{}
-                                             : make_copies(moe.down, el.layout.dn_data_off, el.layout.dn_scales_off,
-                                                           el.layout.dn_rs_off, el.layout.dn_data_stride,
-                                                           el.layout.dn_scales_stride, M, &down_planes);
-      auto run_once = [&](bool use_gather) -> double {
-        CK(cudaEventRecord(ev0, pst));
-        if (separate) {
-          separate_round(R, use_gather);
-        } else if (use_gather) {
-          gather_plan(ids, M, el.dev_resident, E, M, gather_ids, gather_slot, pst);
-          MoeStaged gu_staged = MoeStaged::none;
-          MoeStaged dn_staged = MoeStaged::none;
-          copy_beside(gate_planes, M, gather_gate);
+    // Per-width runner: captures direct and gathered rounds into CUDA graphs once per R when m->opt.graphs is on so
+    // the probe times actual graphed decode execution (eliminating ungraphed WDDM per-kernel launch distortion while
+    // keeping ungraphed timing when graphs are disabled).
+    struct ProbeWidth {
+      int R = 0;
+      int M = 0;
+      GroupedGatherPlanes gate_planes{}, down_planes{};
+      ExpertMat gate_copies{}, down_copies{};
+      ProbeGraphExec direct_exec, gather_exec;
+      bool prepared = false;
+      bool graphed = false;
+    };
+    auto init_width = [&](ProbeWidth& w, int R) {
+      w.R = R;
+      w.M = R * K;
+      if (!separate) {
+        w.gate_copies = make_copies(moe.gate_up, el.layout.gu_data_off, el.layout.gu_scales_off, el.layout.gu_rs_off,
+                                    el.layout.gu_data_stride, el.layout.gu_scales_stride, w.M, &w.gate_planes);
+        w.down_copies = make_copies(moe.down, el.layout.dn_data_off, el.layout.dn_scales_off, el.layout.dn_rs_off,
+                                    el.layout.dn_data_stride, el.layout.dn_scales_stride, w.M, &w.down_planes);
+      }
+    };
+    auto enqueue_body = [&](const ProbeWidth& w, bool use_gather) {
+      const int R = w.R, M = w.M;
+      if (separate) {
+        separate_round(R, use_gather);
+        return;
+      }
+      const bool use_q8out =
+          fused && !moe.lora && !moe.act.bias && moe_dp4a_q8out_takes(moe.gate_up, R, K, I, H, &sc, L);
+      if (use_gather) {
+        gather_plan(ids, M, el.dev_resident, E, M, gather_ids, gather_slot, pst);
+        MoeStaged gu_staged = MoeStaged::none;
+        MoeStaged dn_staged = MoeStaged::none;
+        copy_beside(w.gate_planes, M, gather_gate);
+        if (use_q8out) {
+          const MoeQ8Out q8_out = moe_q8_out_in(act, M, I, moe_q8_mins(moe.down));
+          MoeScratch dn_q8_sc = sc;
+          dn_q8_sc.q8_a = q8_out.q8_a;
+          dn_q8_sc.q8_d = q8_out.q8_d;
+          dn_q8_sc.q8_s = q8_out.q8_s;
+          dn_q8_sc.stage_elems = size_t(M) * size_t(I);
+          dn_q8_sc.prompt_q8_elems = 0;
+          const int grouped_res = moe_bank_gate_up_q8out(x, H, moe.gate_up, gather_ids, R, K, I, H, moe.act, q8_out,
+                                                         &sc, L, false, BankRange{0, E, &gu_staged}, nullptr, &gt_gu);
+          moe_bank_down_grouped(act, I, moe.down, gt_dn, gather_ids, weights, R, K, H, I, y, H, false, &dn_q8_sc, L,
+                                nullptr, grouped_res, {BankRange{0, E}, true}, /*q8_ready=*/true);
+          CK(cudaStreamWaitEvent(pst, gather_gate, 0));
+          const int grouped_cold = moe_bank_gate_up_q8out(x, H, w.gate_copies, gather_ids, R, K, I, H, moe.act, q8_out,
+                                                          &sc, L, /*q8_ready=*/true, BankRange{E, M, &gu_staged});
+          copy_beside(w.down_planes, M, gs.join);
+          CK(cudaStreamWaitEvent(pst, gs.join, 0));
+          moe_bank_down(act, I, w.down_copies, gather_ids, weights, R, K, H, I, y, H, false, &dn_q8_sc, L, nullptr,
+                        grouped_cold, {BankRange{E, M}, true}, nullptr, /*q8_ready=*/true);
+        } else {
           moe_bank_gate_up_grouped(x, H, moe.gate_up, gt_gu, gather_ids, R, K, I, H, moe.act, fused,
                                    fused ? act : sc.down_buf, fused ? I : 2 * I, &sc, L, false, nullptr,
                                    BankRange{0, E, &gu_staged});
           CK(cudaStreamWaitEvent(pst, gather_gate, 0));
-          moe_bank_gate_up(x, H, gate_copies, gather_ids, R, K, I, H, moe.act, fused, fused ? act : sc.down_buf,
+          moe_bank_gate_up(x, H, w.gate_copies, gather_ids, R, K, I, H, moe.act, fused, fused ? act : sc.down_buf,
                            fused ? I : 2 * I, &sc, L, /*q8_ready=*/true, nullptr, BankRange{E, M, &gu_staged});
-          copy_beside(down_planes, M, gs.join);
+          copy_beside(w.down_planes, M, gs.join);
           if (!fused)
             moe_act_rows(sc.down_buf, 2 * I, I, moe.act, gather_ids, act, I, M, pst,
                          moe_situ_exact(L, R, moe.gate_up));
           moe_bank_down_grouped(act, I, moe.down, gt_dn, gather_ids, weights, R, K, H, I, y, H, false, &sc, L, nullptr,
                                 0, {BankRange{0, E, &dn_staged}, true}, false);
           CK(cudaStreamWaitEvent(pst, gs.join, 0));
-          moe_bank_down(act, I, down_copies, gather_ids, weights, R, K, H, I, y, H, false, &sc, L, nullptr, 0,
+          moe_bank_down(act, I, w.down_copies, gather_ids, weights, R, K, H, I, y, H, false, &sc, L, nullptr, 0,
                         {BankRange{E, M, &dn_staged}, true}, nullptr, /*q8_ready=*/true);
-          moe_sum_slots(sc.down_buf, weights, R, K, H, y, false, pst);
+        }
+        moe_sum_slots(sc.down_buf, weights, R, K, H, y, false, pst);
+      } else if (use_q8out) {
+        const MoeQ8Out q8_out = moe_q8_out_in(act, M, I, moe_q8_mins(moe.down));
+        MoeScratch dn_q8_sc = sc;
+        dn_q8_sc.q8_a = q8_out.q8_a;
+        dn_q8_sc.q8_d = q8_out.q8_d;
+        dn_q8_sc.q8_s = q8_out.q8_s;
+        dn_q8_sc.stage_elems = size_t(M) * size_t(I);
+        dn_q8_sc.prompt_q8_elems = 0;
+        const int grouped = moe_bank_gate_up_q8out(x, H, moe.gate_up, ids, R, K, I, H, moe.act, q8_out, &sc, L, false,
+                                                   BankRange{}, nullptr, &gt_gu);
+        moe_bank_down_grouped(act, I, moe.down, gt_dn, ids, weights, R, K, H, I, y, H, false, &dn_q8_sc, L, nullptr,
+                              grouped, {BankRange{}, false}, /*q8_ready=*/true);
+      } else {
+        const int grouped = moe_bank_gate_up_grouped(x, H, moe.gate_up, gt_gu, ids, R, K, I, H, moe.act, fused,
+                                                     fused ? act : sc.down_buf, fused ? I : 2 * I, &sc, L, false,
+                                                     nullptr, BankRange{});
+        if (!fused)
+          moe_act_rows(sc.down_buf, 2 * I, I, moe.act, ids, act, I, M, pst, moe_situ_exact(L, R, moe.gate_up));
+        moe_bank_down_grouped(act, I, moe.down, gt_dn, ids, weights, R, K, H, I, y, H, false, &sc, L, nullptr, grouped,
+                              {BankRange{}, false}, false);
+      }
+    };
+    auto time_pair = [&](ProbeWidth& w, int n_cold, double* d_med, double* g_med, double* diff_med) {
+      const int R = w.R, M = w.M;
+      auto run_once = [&](bool use_gather) -> double {
+        CK(cudaEventRecord(ev0, pst));
+        if (w.graphed) {
+          CK(cudaGraphLaunch(use_gather ? w.gather_exec.exec : w.direct_exec.exec, pst));
         } else {
-          const int grouped = moe_bank_gate_up_grouped(x, H, moe.gate_up, gt_gu, ids, R, K, I, H, moe.act, fused,
-                                                       fused ? act : sc.down_buf, fused ? I : 2 * I, &sc, L, false,
-                                                       nullptr, BankRange{});
-          if (!fused)
-            moe_act_rows(sc.down_buf, 2 * I, I, moe.act, ids, act, I, M, pst, moe_situ_exact(L, R, moe.gate_up));
-          moe_bank_down_grouped(act, I, moe.down, gt_dn, ids, weights, R, K, H, I, y, H, false, &sc, L, nullptr,
-                                grouped, {BankRange{}, false}, false);
+          enqueue_body(w, use_gather);
         }
         CK(cudaEventRecord(ev1, pst));
         CK(cudaEventSynchronize(ev1));
@@ -279,7 +374,7 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
         return double(ms);
       };
       constexpr int kWarmup = 1;
-      constexpr int kReps = 3;
+      constexpr int kReps = 5;
       std::vector<double> d_samples, g_samples, diff_samples;
       d_samples.reserve(kReps);
       g_samples.reserve(kReps);
@@ -308,6 +403,31 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
           }
         }
         CK(cudaMemcpyAsync(ids, h_ids.data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice, pst));
+        if (!w.prepared) {
+          // Warm up outside capture so lazy kernel module/table initialization finishes before cudaStreamBeginCapture.
+          enqueue_body(w, false);
+          enqueue_body(w, true);
+          CK(cudaEventRecord(ev1, pst));
+          CK(cudaEventSynchronize(ev1));
+          w.prepared = true;
+          if (m->opt.graphs) {
+            const bool ok_d = w.direct_exec.capture(pst, [&]() { enqueue_body(w, false); });
+            const bool ok_g = ok_d && w.gather_exec.capture(pst, [&]() { enqueue_body(w, true); });
+            if (ok_g) {
+              w.graphed = true;
+              // One graphed replay outside timed reps so first-launch graph upload completes during warmup.
+              CK(cudaGraphLaunch(w.direct_exec.exec, pst));
+              CK(cudaGraphLaunch(w.gather_exec.exec, pst));
+              CK(cudaEventRecord(ev1, pst));
+              CK(cudaEventSynchronize(ev1));
+            } else {
+              w.direct_exec.reset();
+              w.gather_exec.reset();
+              w.graphed = false;
+            }
+          }
+          continue;
+        }
         double d_ms = 0.0, g_ms = 0.0;
         if ((rep & 1) == 0) {
           d_ms = run_once(false);
@@ -334,8 +454,10 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
     const int n1 = std::min<int>(2, std::min<int>(K, int(host_ids.size())));
     double d1_0 = 0.0, g1_0 = 0.0, diff1_0 = 0.0;
     double d1_c = 0.0, g1_c = 0.0, diff1_c = 0.0;
-    time_pair(1, 0, &d1_0, &g1_0, &diff1_0);
-    time_pair(1, n1, &d1_c, &g1_c, &diff1_c);
+    ProbeWidth w1;
+    init_width(w1, 1);
+    time_pair(w1, 0, &d1_0, &g1_0, &diff1_0);
+    time_pair(w1, n1, &d1_c, &g1_c, &diff1_c);
     const double floor1 = std::max(0.002, 0.015 * d1_0);
     out->r1_overhead = std::max(floor1, -diff1_0);
     const double slope1 = (diff1_c - diff1_0) / double(n1);
@@ -343,6 +465,7 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
 
     double dM_0 = 0.0, dM_c = 0.0, gM_0 = 0.0, gM_c = 0.0, diffM_0 = 0.0, diffM_c = 0.0;
     int cM = 0;
+    bool multi_graphed = false;
     const char* multi_refusal = nullptr;
     if (R_multi <= 1) {
       multi_refusal = "one row fits";
@@ -354,8 +477,11 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
     }
     if (!multi_refusal) {
       cM = std::min<int>(int(host_ids.size()), std::max(2, std::min(K, 8)));
-      time_pair(R_multi, 0, &dM_0, &gM_0, &diffM_0);
-      time_pair(R_multi, cM, &dM_c, &gM_c, &diffM_c);
+      ProbeWidth wM;
+      init_width(wM, R_multi);
+      time_pair(wM, 0, &dM_0, &gM_0, &diffM_0);
+      time_pair(wM, cM, &dM_c, &gM_c, &diffM_c);
+      multi_graphed = wM.graphed;
       const double floorM = std::max(0.003, 0.015 * dM_0);
       out->multi_overhead = std::max(floorM, -diffM_0);
       const double slopeM = (diffM_c - diffM_0) / double(cM);
@@ -365,12 +491,13 @@ void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& m
 
     if (m->verbose) {
       std::fprintf(stderr,
-                   "flyx-cuda: paged gather probe (class=%s L%d, R=1/%d, c=%d/%d): r1 direct=%.1f/%.1f us "
+                   "flyx-cuda: paged gather probe (class=%s L%d, R=1/%d, c=%d/%d, graphed=%d/%d): r1 direct=%.1f/%.1f us "
                    "gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold -> %s); multi direct=%.1f/%.1f us "
                    "gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold -> %s%s)\n",
-                   cls, el.physical_layer, R_multi, n1, cM, d1_0 * 1e3, d1_c * 1e3, g1_0 * 1e3, g1_c * 1e3,
-                   out->r1_overhead * 1e3, out->r1_save * 1e3, out->r1_save > 0.0 ? "saves; priced per layer" : "no saving",
-                   dM_0 * 1e3, dM_c * 1e3, gM_0 * 1e3, gM_c * 1e3, out->multi_overhead * 1e3, out->multi_save * 1e3,
+                   cls, el.physical_layer, R_multi, n1, cM, int(w1.graphed), int(multi_graphed), d1_0 * 1e3, d1_c * 1e3,
+                   g1_0 * 1e3, g1_c * 1e3, out->r1_overhead * 1e3, out->r1_save * 1e3,
+                   out->r1_save > 0.0 ? "saves; priced per layer" : "no saving", dM_0 * 1e3, dM_c * 1e3, gM_0 * 1e3,
+                   gM_c * 1e3, out->multi_overhead * 1e3, out->multi_save * 1e3,
                    multi_refusal ? "not probed: " : (out->multi_save > 0.0 ? "saves; priced per layer" : "no saving"),
                    multi_refusal ? multi_refusal : "");
     }
@@ -668,10 +795,37 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     want_r1_vec[li] = uint8_t(want_r1);
     want_multi_vec[li] = uint8_t(want_multi);
   }
-  // Multi-row gather reserves a permanent per-session bounce buffer (r_multi * K experts), displacing resident
-  // experts from VRAM. Disable multi-row gather unless its aggregate per-round saving exceeds the conservative
-  // PCIe opportunity cost of the experts that bounce buffer displaces.
-  const size_t gather_b = (max_K > 0 && r_multi_wanted > 0) ? paged_gather_bytes(m, r_multi_wanted * max_K) : 0;
+  // Multi-row gather reserves a per-session bounce buffer (multi_cap * K experts), displacing resident experts or
+  // eating post-publish VRAM slack. Shrink multi_cap once against post-publish VRAM headroom (before sessions allocate,
+  // since layers.cpp supports copy_slots < M with per-expert in-place fallback) and disable multi-row gather unless its
+  // aggregate per-round saving exceeds the conservative PCIe opportunity cost of the experts that bounce buffer
+  // displaces.
+  const int planned_multi = std::min(FLYX_MAX_ROWS, std::max(1, m->round_rows));
+  int multi_cap = planned_multi;
+  if (max_K > 0 && r_multi_wanted > 0) {
+    if (st.multi_gather_max_rows == 0) {
+      size_t free_vram = 0, total_vram = 0;
+      if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess) {
+        const uint64_t reserve = wddm_budget_reserve(free_vram, device_reserve_floor());
+        const size_t avail = free_vram > reserve ? size_t(free_vram - reserve) : 0;
+        const size_t gather_limit = avail / 3;
+        while (multi_cap >= 2 && paged_gather_bytes(m, multi_cap * max_K) > gather_limit) {
+          multi_cap = (multi_cap > 8) ? 8 : (multi_cap > 4) ? 4 : (multi_cap > 2) ? 2 : 0;
+        }
+        st.multi_gather_max_rows = multi_cap >= 2 ? multi_cap : -1;
+      } else {
+        st.multi_gather_max_rows = multi_cap;
+      }
+    } else {
+      multi_cap = st.multi_gather_max_rows >= 2 ? std::min(planned_multi, st.multi_gather_max_rows) : 0;
+    }
+    if (multi_cap < 2) {
+      std::fill(want_multi_vec.begin(), want_multi_vec.end(), uint8_t(0));
+      multi_cap = 0;
+    }
+  }
+  const size_t gather_b =
+      (max_K > 0 && multi_cap >= 2 && r_multi_wanted > 0) ? paged_gather_bytes(m, multi_cap * max_K) : 0;
   if (total_multi_net_ms > 0.0 && gather_b > 0 && max_K > 0 && max_E > 0 && !st.expert_layers.empty()) {
     const int r_multi = r_multi_wanted;
     const double eff_read_ms_b = 1.0 / (60.0 * 1e6);
@@ -705,6 +859,12 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
         if (any_ptr_changed) *any_ptr_changed = true;
       }
     }
+  }
+  if (changed) {
+    // Re-size cached round graphs on the next seq_size so graph room reflects newly enabled gather nodes/forks
+    // without zeroing existing cached counts mid-session.
+    std::lock_guard<std::mutex> lock(m->graph_mu);
+    for (auto& [plan, g] : m->round_graphs) g.recount = true;
   }
   if (m->verbose && changed) {
     for (const bool separate : {false, true}) {
@@ -753,6 +913,9 @@ int reserve_separate_gather_rows_for(const flyx_bmodel* m, const PagedWeightsSta
 int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows) {
   if (!has_paged_weights(m) || planned_rows <= 0) return 0;
   const PagedWeightsState& st = *m->paged_weights;
+  const int capped_planned = st.multi_gather_max_rows > 0   ? std::min(planned_rows, st.multi_gather_max_rows)
+                             : st.multi_gather_max_rows < 0 ? 1
+                                                            : planned_rows;
   bool any_r1 = false;
   int best = 0;
   for (const auto& blk : m->blocks) {
@@ -761,12 +924,13 @@ int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows) {
     if (moe->separate_gate_up) {
       // Flags already published (a later session): they stay authoritative, whatever the prefill plan now says
       // about residency.  Before the first decode publish they are all false and the reserve below decides.
-      best = std::max(best, published_gather_reserve_rows(moe->paged_gather_r1, moe->paged_gather_multi, planned_rows));
+      best = std::max(best, published_gather_reserve_rows(moe->paged_gather_r1, moe->paged_gather_multi,
+                                                          capped_planned));
       continue;
     }
     if (moe->paged_all_resident) continue;
     if (moe->paged_gather_multi) {
-      best = planned_rows;
+      best = capped_planned;
       break;
     }
     if (moe->paged_gather_r1) any_r1 = true;

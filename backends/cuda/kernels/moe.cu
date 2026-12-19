@@ -3949,7 +3949,7 @@ void hybrid_finish_down(const HybridFinish& a, int dtype, int pairs, cudaStream_
 }
 
 struct GroupedGatherLaunch {
-  GroupedGatherPlane plane[3]{};
+  GroupedGatherPlane plane[6]{};
   int count = 0, blocks = 0;
 };
 
@@ -3976,26 +3976,12 @@ __global__ void k_gather_copy_grouped(GroupedGatherLaunch planes, int group_expe
 
 void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
   if (!planes.blocks || planes.group_experts <= 0) return;
-  auto launch = [&](const GroupedGatherLaunch& g) {
-    k_gather_copy_grouped<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, planes.group_experts, ids, copy_slot);
-  };
-  if (planes.count <= 3) {
-    GroupedGatherLaunch g;
-    for (int i = 0; i < planes.count; ++i) g.plane[i] = planes.plane[i];
-    g.count = planes.count;
-    g.blocks = planes.blocks;
-    launch(g);
-    return;
-  }
-  for (int first : {0, 3}) {
-    GroupedGatherLaunch g;
-    g.count = first ? 1 : 3;
-    for (int i = 0; i < g.count; ++i) {
-      g.plane[i] = planes.plane[first + i];
-      g.blocks += g.plane[i].blocks;
-    }
-    launch(g);
-  }
+  if (planes.count < 0 || planes.count > 6) throw std::logic_error("gather_copy_grouped: plane count past 6");
+  GroupedGatherLaunch g;
+  for (int i = 0; i < planes.count; ++i) g.plane[i] = planes.plane[i];
+  g.count = planes.count;
+  g.blocks = planes.blocks;
+  k_gather_copy_grouped<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, planes.group_experts, ids, copy_slot);
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,

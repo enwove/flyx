@@ -2978,7 +2978,7 @@ void test_nvfp4_moe_q8_mma_and_gather() {
     float* gu = dev<float>(size_t(Mmax) * 2 * I);
     float* act = dev<float>(size_t(Mmax) * I);
     float* out = dev<float>(size_t(Rmax) * H);
-    const size_t scratch_bytes = paged_separate_gather_bytes(l, Mmax);
+    const size_t scratch_bytes = paged_separate_gather_bytes(l, Mmax, /*fuse=*/true);
     PagedSeparateRound r{};
     r.x = x;
     r.ids = ids;
@@ -3051,17 +3051,36 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       poison();
       CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
       int cb_hits = 0;
-      run_paged_separate_gather(l, r, [&]() { ++cb_hits; });
+      run_paged_separate_gather(l, r, [&]() { ++cb_hits; }, /*fuse=*/false);
       const auto gath = snap_out(R);
-      const bool ok = cb_hits == 1 &&
+      poison();
+      CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
+      int cb_hits_f = 0;
+      run_paged_separate_gather(l, r, [&]() { ++cb_hits_f; }, /*fuse=*/true);
+      const auto gath_f = snap_out(R);
+      // Verify capped copy_slots (max_copies < M) and defer_reduce + moe_sum_slots stay 0-ULP bit-exact.
+      poison();
+      CK(cudaMemset(r.gathered, 0xee, scratch_bytes));
+      PagedSeparateRound rc = r;
+      rc.max_copies = std::max(1, (R * top_k) / 2);
+      rc.defer_reduce = true;
+      int cb_hits_c = 0;
+      run_paged_separate_gather(l, rc, [&]() { ++cb_hits_c; }, /*fuse=*/true);
+      moe_sum_slots(sc.down_buf, w, R, top_k, H, out, false, RL.st);
+      const auto gath_c = snap_out(R);
+      const bool ok = cb_hits == 1 && cb_hits_f == 1 && cb_hits_c == 1 &&
                       std::memcmp(r1_ref.data(), dir_u.data(), r1_ref.size() * sizeof(float)) == 0 &&
                       std::memcmp(r1_ref.data(), dir_f.data(), r1_ref.size() * sizeof(float)) == 0 &&
-                      std::memcmp(r1_ref.data(), gath.data(), r1_ref.size() * sizeof(float)) == 0;
-      std::printf("  %-4s %-56s\n", ok ? "ok" : "FAIL", (tag + " " + what + " == R=1 (direct/q8out/gather)").c_str());
+                      std::memcmp(r1_ref.data(), gath.data(), r1_ref.size() * sizeof(float)) == 0 &&
+                      std::memcmp(r1_ref.data(), gath_f.data(), r1_ref.size() * sizeof(float)) == 0 &&
+                      std::memcmp(r1_ref.data(), gath_c.data(), r1_ref.size() * sizeof(float)) == 0;
+      std::printf("  %-4s %-56s\n", ok ? "ok" : "FAIL",
+                  (tag + " " + what + " == R=1 (direct/q8out/gather/fused/cap)").c_str());
       if (!ok) ++g_fail;
     }
 
-    // CUDA Graph capture + replay across residency/base flip (group 0 VRAM -> host, old VRAM poisoned with 0xa5).
+    // CUDA Graph capture + replay across residency/base flip (group 0 VRAM -> host, old VRAM poisoned with 0xa5),
+    // exercising fused q8out separate gather inside a CUDA graph.
     {
       r.rows = Rmax;
       CK(cudaMemcpy(ids, r_full.data(), r_full.size() * sizeof(int), cudaMemcpyHostToDevice));
@@ -3076,13 +3095,13 @@ void test_nvfp4_moe_q8_mma_and_gather() {
       gr.L.st = gst;
       poison();
       CK(cudaDeviceSynchronize());
-      run_paged_separate_gather(l, gr);  // warm-up outside capture
+      run_paged_separate_gather(l, gr, paged_separate_detail::NoopDownWait{}, /*fuse=*/true);  // warm-up outside capture
       CK(cudaStreamSynchronize(gst));
       CK(cudaDeviceSynchronize());
       cudaGraph_t cap = nullptr;
       cudaGraphExec_t exec = nullptr;
       CK(cudaStreamBeginCapture(gst, cudaStreamCaptureModeThreadLocal));
-      run_paged_separate_gather(l, gr);
+      run_paged_separate_gather(l, gr, paged_separate_detail::NoopDownWait{}, /*fuse=*/true);
       CK(cudaStreamEndCapture(gst, &cap));
       CK(cudaGraphInstantiate(&exec, cap, 0));
       CK(cudaGraphDestroy(cap));

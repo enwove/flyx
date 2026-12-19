@@ -4119,30 +4119,45 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         hybrid_round(ps, f, msc, cold_plan);
     // A separately stored gate, up and down gather a round's cold experts as gate|up does below, where the load-time
     // probe measured it paying for this layout and the flags enabled it for this layer (update_paged_gather_flags),
-    // on the shapes paged_separate_gather_refusal admits and a scratch holding all three projections' copies; any
-    // other round of such a layer keeps the direct one (the sep_table loop below), bit for bit what the gather runs.
+    // on the shapes paged_separate_gather_refusal admits and a scratch holding its copy slots; any other round of
+    // such a layer keeps the direct one (the sep_table loop below), bit for bit what the gather runs.
     PagedSeparateLayer sep_layer;
     bool sep_gather = false;
-    if (f.separate_gate_up && ps.round && K == f.top_k && R >= 1 && R <= rv.b.gather_rows &&
+    int sep_max_copies = 0;
+    const bool gather_row_ok =
+        R >= 1 && (R <= rv.b.gather_rows || (R > 1 && rv.b.gather_rows > 1 && R <= rv.b.gather_id_rows));
+    if (f.separate_gate_up && ps.round && K == f.top_k && gather_row_ok &&
         !f.paged_all_resident && !f.paged_any_cpu_compute && !f.paged_any_pageable_cold && f.paged_resident_dev &&
         f.paged_group_hosts_dev && rv.b.gather_slot && rv.b.gather_ids && rv.b.gathered && s->m->opt.expert_overlap &&
         s->gather_side.st && st == s->st && (R > 1 ? f.paged_gather_multi : f.paged_gather_r1)) {
       sep_layer = paged::paged_separate_layer(f);
+      sep_max_copies = std::min(R * K, rv.b.gather_rows * K);
       const char* why = paged_separate_gather_refusal(sep_layer, R, msc, L);
-      if (!why && paged_separate_gather_bytes(sep_layer, R * K) > rv.b.gather_buf_bytes)
+      if (!why && paged_separate_gather_bytes(sep_layer, sep_max_copies, false) > rv.b.gather_buf_bytes)
         why = "copies past the sequence's gather scratch";
       sep_gather = !why;
       // Evidence (verbose, once a process each): the first round that gathers, and any enabled layer's round that
       // runs direct instead (its flags priced a gather this round does not run).
       static std::atomic<bool> told_gather{false}, told_refused{false};
-      if (s->m->verbose && !why && !told_gather.exchange(true))
-        std::fprintf(stderr, "flyx-cuda: paged separate gather runs (rows=%d, %d pairs, %zu of %zu scratch bytes)\n",
-                     R, R * K, paged_separate_gather_bytes(sep_layer, R * K), rv.b.gather_buf_bytes);
+      if (s->m->verbose && !why && !told_gather.exchange(true)) {
+        const bool sep_fuse = fused && paged_separate_can_fuse_gu(sep_layer, R) &&
+                              rv.b.gather_buf_bytes >= paged_separate_gather_bytes(sep_layer, sep_max_copies, true);
+        std::fprintf(stderr,
+                     "flyx-cuda: paged separate gather runs (rows=%d, %d/%d copies, fused=%d, %zu of %zu scratch bytes)\n",
+                     R, sep_max_copies, R * K, int(sep_fuse),
+                     paged_separate_gather_bytes(sep_layer, sep_max_copies, sep_fuse), rv.b.gather_buf_bytes);
+      }
       if (s->m->verbose && why && !told_refused.exchange(true))
         std::fprintf(stderr, "flyx-cuda: paged separate gather enabled but refused in a round of %d rows (%s): direct\n",
                      R, why);
     }
     if (sep_gather) {
+      const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
+                          (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) &&
+                          (!moe_q8_mins(f.up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L) &&
+                          moe_round_q8(f.up, R, K, H, msc, L);
+      const bool q8_in = round_q8 || pre_q8;
+      const bool fuse_shared_sum = can_share_sum && !msc->down16;
       PagedSeparateRound sr;
       sr.x = moe_in;
       sr.ids = rv.b.moe_idx;
@@ -4155,35 +4170,43 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       sr.sc = msc;
       sr.L = L;
       sr.exact_situ = moe_situ_exact(L, R, f.gate_up);
+      sr.q8_ready = q8_in;
+      sr.defer_reduce = fuse_shared_sum;
+      sr.max_copies = sep_max_copies;
       sr.gather_ids = rv.b.gather_ids;
       sr.gather_slot = rv.b.gather_slot;
       sr.gathered = rv.b.gathered;
       sr.gathered_bytes = rv.b.gather_buf_bytes;
       sr.side = s->gather_side;
       sr.copied = s->gather_gate;
-      run_paged_separate_gather(sep_layer, sr, [&]() {
-        if (can_overlap_shared) run_shared_body();
-      });
+      run_paged_separate_gather(
+          sep_layer, sr,
+          [&]() {
+            if (can_overlap_shared) run_shared_body();
+          },
+          fused);
+      shared_sum_deferred = fuse_shared_sum;
     } else if (use_grouped_dp4a) {
       const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                           (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
       const bool q8_in = round_q8 || pre_q8;
       const int M = R * K;
-      const bool gather_ok = !biased && ps.round && R >= 1 && R <= rv.b.gather_rows &&
+      const bool gather_ok = !biased && ps.round && gather_row_ok &&
                              !f.paged_all_resident && !f.paged_any_cpu_compute && !f.paged_any_pageable_cold &&
-                             f.paged_resident_dev && f.paged_group_hosts_dev && rv.b.gather_slot && rv.b.gathered &&
-                             s->m->opt.expert_overlap && s->gather_side.st && st == s->st && M <= E &&
+                             f.paged_resident_dev && f.paged_group_hosts_dev && rv.b.gather_slot && rv.b.gather_ids &&
+                             rv.b.gathered && s->m->opt.expert_overlap && s->gather_side.st && st == s->st && M <= E &&
                              M <= kGatherPlanPairs && (R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
       if (gather_ok) {
-        gather_plan(rv.b.moe_idx, M, f.paged_resident_dev, E, M, rv.b.gather_ids, rv.b.gather_slot, st);
+        const int copy_slots = std::min(M, rv.b.gather_rows * K);
+        gather_plan(rv.b.moe_idx, M, f.paged_resident_dev, E, copy_slots, rv.b.gather_ids, rv.b.gather_slot, st);
         auto make_copies = [&](const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off,
                                size_t data_stride, size_t scales_stride, GroupedGatherPlanes* out) {
           GroupedGatherPlanes& pl = *out;
           pl = {};
           pl.group_experts = f.paged_group_experts;
           uint8_t* buf = rv.b.gathered;
-          const size_t scale_at = checkpoint_align(size_mul(data_stride, size_t(M)));
-          const size_t gains_at = scale_at + checkpoint_align(size_mul(scales_stride, size_t(M)));
+          const size_t scale_at = checkpoint_align(size_mul(data_stride, size_t(copy_slots)));
+          const size_t gains_at = scale_at + checkpoint_align(size_mul(scales_stride, size_t(copy_slots)));
           auto add_plane = [&](auto& ptr, size_t g_off, size_t stride, size_t dst_off) {
             if (!ptr || !stride) return;
             const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
@@ -4192,8 +4215,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(buf + dst_off);
           };
           ExpertMat c = tmpl;
-          c.n_experts = M;
-          if (c.blk.data) c.blk.rows = M * c.N;
+          c.n_experts = copy_slots;
+          if (c.blk.data) c.blk.rows = copy_slots * c.N;
           add_plane(c.w, data_off, data_stride, 0);
           add_plane(c.q, data_off, data_stride, 0);
           add_plane(c.blk.data, data_off, data_stride, 0);
@@ -4216,25 +4239,50 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           CK(cudaEventRecord(copied, gs.st));
         };
         const int* ids = rv.b.gather_ids;
+        const bool fuse_shared_sum = can_share_sum && !msc->down16;
         MoeStaged gu_staged = q8_in ? (moe_q8_mins(f.gate_up) ? MoeStaged::q8_mins : MoeStaged::q8) : MoeStaged::none;
         MoeStaged dn_staged = MoeStaged::none;
         copy_beside(gate_planes, s->gather_gate);
-        moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, ids, R, K, I, H, f.act, fused,
-                                 fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, q8_in, nullptr,
-                                 BankRange{0, E, &gu_staged});
-        CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
-        moe_bank_gate_up(moe_in, H, gate_copies, ids, R, K, I, H, f.act, fused, fused ? rv.b.moe_act : rv.b.moe_gu,
-                         fused ? I : 2 * I, msc, L, /*q8_ready=*/true, nullptr, BankRange{E, M, &gu_staged});
-        copy_beside(down_planes, gs.join);
-        if (!fused)
-          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, M, st, moe_situ_exact(L, R, f.gate_up));
-        moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L,
-                              nullptr, 0, {BankRange{0, E, &dn_staged}, true}, false);
-        if (can_overlap_shared) run_shared_body();
-        CK(cudaStreamWaitEvent(st, gs.join, 0));
-        moe_bank_down(rv.b.moe_act, I, down_copies, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, nullptr, 0,
-                      {BankRange{E, M, &dn_staged}, true}, nullptr, /*q8_ready=*/true);
-        moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
+        if (fused && !f.lora && !f.act.bias && rv.b.moe_act && moe_act_base(f.act) &&
+            moe_dp4a_q8out_takes(f.gate_up, R, K, I, H, msc, L)) {
+          const MoeQ8Out q8_out = moe_q8_out_in(rv.b.moe_act, M, I, moe_q8_mins(f.down));
+          MoeScratch dn_q8_sc = *msc;
+          dn_q8_sc.q8_a = q8_out.q8_a;
+          dn_q8_sc.q8_d = q8_out.q8_d;
+          dn_q8_sc.q8_s = q8_out.q8_s;
+          dn_q8_sc.stage_elems = size_t(M) * size_t(I);
+          dn_q8_sc.prompt_q8_elems = 0;
+          const int grouped_res = moe_bank_gate_up_q8out(moe_in, H, f.gate_up, ids, R, K, I, H, f.act, q8_out, msc, L,
+                                                         q8_in, BankRange{0, E, &gu_staged}, nullptr, &gt_gu);
+          moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, ids, rv.b.moe_w, R, K, H, I, down_out, H, false,
+                                &dn_q8_sc, L, nullptr, grouped_res, {BankRange{0, E}, true}, /*q8_ready=*/true);
+          CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+          const int grouped_cold = moe_bank_gate_up_q8out(moe_in, H, gate_copies, ids, R, K, I, H, f.act, q8_out, msc,
+                                                          L, /*q8_ready=*/true, BankRange{E, copy_slots, &gu_staged});
+          copy_beside(down_planes, gs.join);
+          if (can_overlap_shared) run_shared_body();
+          CK(cudaStreamWaitEvent(st, gs.join, 0));
+          moe_bank_down(rv.b.moe_act, I, down_copies, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, &dn_q8_sc, L,
+                        nullptr, grouped_cold, {BankRange{E, copy_slots}, true}, nullptr, /*q8_ready=*/true);
+        } else {
+          moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, ids, R, K, I, H, f.act, fused,
+                                   fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, q8_in, nullptr,
+                                   BankRange{0, E, &gu_staged});
+          CK(cudaStreamWaitEvent(st, s->gather_gate, 0));
+          moe_bank_gate_up(moe_in, H, gate_copies, ids, R, K, I, H, f.act, fused, fused ? rv.b.moe_act : rv.b.moe_gu,
+                           fused ? I : 2 * I, msc, L, /*q8_ready=*/true, nullptr, BankRange{E, copy_slots, &gu_staged});
+          copy_beside(down_planes, gs.join);
+          if (!fused)
+            moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, M, st, moe_situ_exact(L, R, f.gate_up));
+          moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L,
+                                nullptr, 0, {BankRange{0, E, &dn_staged}, true}, false);
+          if (can_overlap_shared) run_shared_body();
+          CK(cudaStreamWaitEvent(st, gs.join, 0));
+          moe_bank_down(rv.b.moe_act, I, down_copies, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, nullptr,
+                        0, {BankRange{E, copy_slots, &dn_staged}, true}, nullptr, /*q8_ready=*/true);
+        }
+        if (fuse_shared_sum) shared_sum_deferred = true;
+        else moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
       } else {
         // The pageable stage patches only the GPU base table. The CPU uses the independent
         // host table and per-expert cpu_ok mask, which excludes every staged group.

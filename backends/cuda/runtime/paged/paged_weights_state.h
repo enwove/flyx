@@ -290,6 +290,9 @@ struct PagedWeightsState {
   double multi_gather_overhead = 0.0;
   double multi_gather_save_per_cold = 0.0;
   int multi_gather_probe_rows = 8;
+  // Cap on multi-row gather scratch rows chosen once by update_paged_gather_flags so post-publish scratch never OOMs
+  // (0 = not yet sized, -1 = insufficient post-publish VRAM for multi-row gather, >= 2 = row cap).
+  int multi_gather_max_rows = 0;
   // The separately stored gate/up layers' rates (paged_separate_gather.h); the fields above are gate|up's.
   PagedGatherRates sep_gather;
   // update_paged_gather_flags has priced the layers for a decode plan: their paged_gather_r1/multi flags are the

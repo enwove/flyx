@@ -65,6 +65,9 @@ struct PagedSeparateRound {
   const MoeScratch* sc = nullptr;
   Launch L{};
   bool exact_situ = false;
+  bool q8_ready = false;
+  bool defer_reduce = false;
+  int max_copies = 0;
   int* gather_ids = nullptr;
   int* gather_slot = nullptr;
   uint8_t* gathered = nullptr;
@@ -94,15 +97,29 @@ struct NoopDownWait {
 };
 }  // namespace paged_separate_detail
 
-// The bytes a round of `pairs` routed pairs gathers into the scratch: the largest of its three projections' copies,
-// which take the scratch in turn (data, scales and gains at gather's offsets).
-inline size_t paged_separate_gather_bytes(const PagedSeparateLayer& l, int pairs) {
-  auto one = [&](const PagedProjectionPlanes& p) {
-    return checkpoint_align(size_mul(p.data_stride, size_t(pairs))) +
-           checkpoint_align(size_mul(p.scales_stride, size_t(pairs))) +
-           (l.has_rs ? size_mul(sizeof(float), size_t(pairs)) : 0);
-  };
-  return std::max({one(l.gate_planes), one(l.up_planes), one(l.down_planes)});
+// Bytes for one projection's gathered cold copies of `pairs` slots (data, scales, optional gains).
+inline size_t paged_separate_proj_bytes(const PagedProjectionPlanes& p, bool has_rs, int pairs) {
+  return checkpoint_align(size_mul(p.data_stride, size_t(pairs))) +
+         checkpoint_align(size_mul(p.scales_stride, size_t(pairs))) +
+         (has_rs ? size_mul(sizeof(float), size_t(pairs)) : 0);
+}
+
+// Whether gate and up share a single fused dp4a / q8out launch for `rows` rows.
+inline bool paged_separate_can_fuse_gu(const PagedSeparateLayer& l, int rows) {
+  const bool same_q8_fmt = l.gate.packed() == l.up.packed() &&
+                           (l.gate.packed() ? l.gate.blk.dtype == l.up.blk.dtype : (l.gate.q && l.up.q));
+  return same_q8_fmt && l.gate.N == l.inter && l.up.N == l.inter && rows <= FLYX_MAX_ROWS && moe_act_base(l.act);
+}
+
+// The bytes a round of `pairs` routed pairs gathers into the scratch: when fuse=true, gate and up copies coexist in
+// the scratch for one fused launch (or down alone, whichever is larger); when fuse=false, the largest single
+// projection taken in turn.
+inline size_t paged_separate_gather_bytes(const PagedSeparateLayer& l, int pairs, bool fuse = false) {
+  const size_t g = paged_separate_proj_bytes(l.gate_planes, l.has_rs, pairs);
+  const size_t u = paged_separate_proj_bytes(l.up_planes, l.has_rs, pairs);
+  const size_t d = paged_separate_proj_bytes(l.down_planes, l.has_rs, pairs);
+  if (fuse) return std::max(checkpoint_align(g) + u, d);
+  return std::max({g, u, d});
 }
 
 // The layer's own refusals, whatever the round (the load-time flags read these; a round adds its rows and scratch).
@@ -212,28 +229,32 @@ inline void run_paged_separate_direct(const PagedSeparateLayer& l, const PagedSe
 }
 
 // The gathered round.  The caller has checked paged_separate_gather_refusal (null) and that the scratch holds
-// paged_separate_gather_bytes of rows K pairs; both are checked again here, as refusals, not as a silent fallback.
-// Optional on_down_wait runs on r.L.st after resident down and before waiting on cold down copies (e.g. shared expert).
+// paged_separate_gather_bytes of the round's copy slots; both are checked again here, as refusals, not as a silent
+// fallback.  With fuse=true and scratch holding both gate and up copies, gate+up run fused (using q8out when eligible
+// to skip float32 act round-trips, overlap both resident gate+up and resident down with cold gate+up copies, and reuse
+// per-bank grouped tasks).  Optional on_down_wait runs on r.L.st while cold down copies transfer (e.g. shared expert).
 template <class OnDownWait = paged_separate_detail::NoopDownWait>
 inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSeparateRound& r,
-                                      OnDownWait on_down_wait = {}) {
+                                      OnDownWait on_down_wait = {}, bool fuse = false) {
   using namespace paged_separate_detail;
   if (const char* why = paged_separate_gather_refusal(l, r.rows, r.sc, r.L))
     throw std::logic_error(std::string("paged separate gather: a round it refuses (") + why + ")");
   const int H = l.hidden, I = l.inter, E = l.n_experts, K = l.top_k, R = r.rows, M = R * K;
+  if (r.max_copies < 0) throw std::logic_error("paged separate gather: negative max_copies");
+  const int copy_slots = r.max_copies > 0 ? std::min(M, r.max_copies) : M;
   if (!r.gather_ids || !r.gather_slot || !r.gathered || !r.side.st || !r.side.fork || !r.side.join || !r.copied ||
-      r.gathered_bytes < paged_separate_gather_bytes(l, M))
+      copy_slots < 1 || r.gathered_bytes < paged_separate_gather_bytes(l, copy_slots, false))
     throw std::logic_error("paged separate gather: gather scratch, side stream or events missing or too small");
   const cudaStream_t st = r.L.st;
-  gather_plan(r.ids, M, l.resident, E, M, r.gather_ids, r.gather_slot, st);
-  // A projection's copies of the round's cold experts: its planes into the scratch at gather's offsets (data, then
-  // scales, then gains), and the matrix of M experts over them the copies bank reads.
-  auto copies = [&](const ExpertMat& tmpl, const PagedProjectionPlanes& p, GroupedGatherPlanes* out) {
+  gather_plan(r.ids, M, l.resident, E, copy_slots, r.gather_ids, r.gather_slot, st);
+  // Appends one projection's cold-expert copy planes into `out` at `base_off` inside r.gathered and returns the
+  // ExpertMat of `copy_slots` experts reading from those planes.
+  auto append_copies = [&](const ExpertMat& tmpl, const PagedProjectionPlanes& p, size_t base_off,
+                           GroupedGatherPlanes* out) {
     GroupedGatherPlanes& pl = *out;
-    pl = {};
     pl.group_experts = l.group_experts;
-    const size_t scale_at = checkpoint_align(size_mul(p.data_stride, size_t(M)));
-    const size_t gains_at = scale_at + checkpoint_align(size_mul(p.scales_stride, size_t(M)));
+    const size_t scale_at = base_off + checkpoint_align(size_mul(p.data_stride, size_t(copy_slots)));
+    const size_t gains_at = scale_at + checkpoint_align(size_mul(p.scales_stride, size_t(copy_slots)));
     auto add_plane = [&](auto& ptr, size_t g_off, size_t stride, size_t dst_off) {
       if (!ptr || !stride) return;
       const int blocks = int(std::min<size_t>(128, (stride + 2047) / 2048));
@@ -242,16 +263,16 @@ inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSe
       ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(r.gathered + dst_off);
     };
     ExpertMat c = tmpl;
-    c.n_experts = M;
-    if (c.blk.data) c.blk.rows = M * c.N;
-    add_plane(c.q, p.data_off, p.data_stride, 0);
-    add_plane(c.blk.data, p.data_off, p.data_stride, 0);
+    c.n_experts = copy_slots;
+    if (c.blk.data) c.blk.rows = copy_slots * c.N;
+    add_plane(c.q, p.data_off, p.data_stride, base_off);
+    add_plane(c.blk.data, p.data_off, p.data_stride, base_off);
     add_plane(c.s, p.scales_off, p.scales_stride, scale_at);
     add_plane(c.blk.scales, p.scales_off, p.scales_stride, scale_at);
     if (l.has_rs) add_plane(c.rs, p.rs_off, sizeof(float), gains_at);
     return c;
   };
-  // Each copy forks after the GEMM that last read the scratch (stream order on st), so the three take it in turn.
+  // Each copy forks after the GEMM that last read the scratch (stream order on st), so projections share it cleanly.
   auto copy_beside = [&](const GroupedGatherPlanes& planes, cudaEvent_t done) {
     check(cudaEventRecord(r.side.fork, st), "fork");
     check(cudaStreamWaitEvent(r.side.st, r.side.fork, 0), "fork wait");
@@ -260,25 +281,81 @@ inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSe
   };
   const ExpertGroupTable gt_gate = table(l, l.gate_planes), gt_up = table(l, l.up_planes),
                          gt_dn = table(l, l.down_planes);
-  const BankRange in_place{0, E}, copied{E, M};
+  const BankRange in_place{0, E}, copied{E, copy_slots};
   // Gate and up read the same normed rows: one record of what the stage buffer holds of them (moe_stage_once),
   // restaged where up's form (minima or not) differs from gate's.  Down its own (the activations).
-  MoeStaged x_staged = MoeStaged::none, act_staged = MoeStaged::none;
+  MoeStaged x_staged = r.q8_ready ? ((moe_q8_mins(l.gate) || moe_q8_mins(l.up)) ? MoeStaged::q8_mins : MoeStaged::q8)
+                                  : MoeStaged::none;
+  MoeStaged act_staged = MoeStaged::none;
+  const bool fuse_gu =
+      fuse && paged_separate_can_fuse_gu(l, R) && r.gathered_bytes >= paged_separate_gather_bytes(l, copy_slots, true);
+  if (fuse_gu) {
+    GroupedGatherPlanes gu_planes{};
+    const size_t up_off = checkpoint_align(paged_separate_proj_bytes(l.gate_planes, l.has_rs, copy_slots));
+    const ExpertMat gate_copies = append_copies(l.gate, l.gate_planes, 0, &gu_planes);
+    const ExpertMat up_copies = append_copies(l.up, l.up_planes, up_off, &gu_planes);
+    copy_beside(gu_planes, r.copied);
+    if (r.act && moe_dp4a_q8out_takes(l.gate, R, K, I, H, r.sc, r.L, &l.up)) {
+      const MoeQ8Out q8_out = moe_q8_out_in(r.act, M, I, moe_q8_mins(l.down));
+      MoeScratch dn_q8_sc = *r.sc;
+      dn_q8_sc.q8_a = q8_out.q8_a;
+      dn_q8_sc.q8_d = q8_out.q8_d;
+      dn_q8_sc.q8_s = q8_out.q8_s;
+      dn_q8_sc.stage_elems = size_t(M) * size_t(I);
+      dn_q8_sc.prompt_q8_elems = 0;
+      // Overlap both resident gate+up and resident down with cold gate+up copies (2:1 copy/compute balance) while
+      // reusing {0, E} grouped tasks with no extra group_tasks launch.
+      const int grouped_res = moe_bank_gate_up_q8out(
+          r.x, H, l.gate, r.gather_ids, R, K, I, H, l.act, q8_out, r.sc, r.L, r.q8_ready,
+          BankRange{in_place.first, in_place.count, &x_staged}, &l.up, &gt_gate, &gt_up);
+      moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, &dn_q8_sc,
+                            r.L, nullptr, grouped_res, {in_place, true}, /*q8_ready=*/true);
+      check(cudaStreamWaitEvent(st, r.copied, 0), "copied wait");
+      const int grouped_cold = moe_bank_gate_up_q8out(
+          r.x, H, gate_copies, r.gather_ids, R, K, I, H, l.act, q8_out, r.sc, r.L, /*q8_ready=*/true,
+          BankRange{copied.first, copied.count, &x_staged}, &up_copies);
+      GroupedGatherPlanes down_planes{};
+      const ExpertMat down_copies = append_copies(l.down, l.down_planes, 0, &down_planes);
+      copy_beside(down_planes, r.side.join);
+      on_down_wait();
+      check(cudaStreamWaitEvent(st, r.side.join, 0), "join wait");
+      moe_bank_down(r.act, I, down_copies, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, &dn_q8_sc, r.L,
+                    nullptr, grouped_cold, {copied, true}, nullptr, /*q8_ready=*/true);
+      if (!r.defer_reduce) moe_sum_slots(r.sc->down_buf, r.weights, R, K, H, r.out, r.accumulate, st);
+      return;
+    }
+    moe_bank_gate_up(r.x, H, l.gate, r.gather_ids, R, K, I, H, l.act, /*fuse_act=*/true, r.act, I, r.sc, r.L,
+                     r.q8_ready, nullptr, BankRange{in_place.first, in_place.count, &x_staged}, nullptr, &l.up,
+                     &gt_gate, &gt_up);
+    check(cudaStreamWaitEvent(st, r.copied, 0), "copied wait");
+    moe_bank_gate_up(r.x, H, gate_copies, r.gather_ids, R, K, I, H, l.act, /*fuse_act=*/true, r.act, I, r.sc, r.L,
+                     /*q8_ready=*/true, nullptr, BankRange{copied.first, copied.count, &x_staged}, nullptr, &up_copies);
+    GroupedGatherPlanes down_planes{};
+    const ExpertMat down_copies = append_copies(l.down, l.down_planes, 0, &down_planes);
+    copy_beside(down_planes, r.side.join);
+    moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, r.sc, r.L,
+                          nullptr, 0, {BankRange{in_place.first, in_place.count, &act_staged}, true}, false);
+    on_down_wait();
+    check(cudaStreamWaitEvent(st, r.side.join, 0), "join wait");
+    moe_bank_down(r.act, I, down_copies, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, r.sc, r.L, nullptr, 0,
+                  {BankRange{copied.first, copied.count, &act_staged}, true}, nullptr, /*q8_ready=*/true);
+    if (!r.defer_reduce) moe_sum_slots(r.sc->down_buf, r.weights, R, K, H, r.out, r.accumulate, st);
+    return;
+  }
   auto half = [&](const ExpertMat& w, const PagedProjectionPlanes& p, const ExpertGroupTable& gt, int column) {
-    GroupedGatherPlanes planes;
-    const ExpertMat w_copies = copies(w, p, &planes);
+    GroupedGatherPlanes planes{};
+    const ExpertMat w_copies = append_copies(w, p, 0, &planes);
     copy_beside(planes, r.copied);
-    moe_bank_gate_up(r.x, H, w, r.gather_ids, R, K, I, H, l.act, false, r.gu + column, 2 * I, r.sc, r.L,
-                     /*q8_ready=*/false, nullptr, BankRange{in_place.first, in_place.count, &x_staged}, nullptr,
-                     nullptr, &gt);
+    moe_bank_gate_up(r.x, H, w, r.gather_ids, R, K, I, H, l.act, false, r.gu + column, 2 * I, r.sc, r.L, r.q8_ready,
+                     nullptr, BankRange{in_place.first, in_place.count, &x_staged}, nullptr, nullptr, &gt);
     check(cudaStreamWaitEvent(st, r.copied, 0), "copied wait");
     moe_bank_gate_up(r.x, H, w_copies, r.gather_ids, R, K, I, H, l.act, false, r.gu + column, 2 * I, r.sc, r.L,
                      /*q8_ready=*/true, nullptr, BankRange{copied.first, copied.count, &x_staged});
   };
   half(l.gate, l.gate_planes, gt_gate, 0);
   half(l.up, l.up_planes, gt_up, I);
-  GroupedGatherPlanes down_planes;
-  const ExpertMat down_copies = copies(l.down, l.down_planes, &down_planes);
+  GroupedGatherPlanes down_planes{};
+  const ExpertMat down_copies = append_copies(l.down, l.down_planes, 0, &down_planes);
   copy_beside(down_planes, r.side.join);
   moe_act_rows(r.gu, 2 * I, I, l.act, r.gather_ids, r.act, I, M, st, r.exact_situ);
   moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, r.sc, r.L,
@@ -287,7 +364,7 @@ inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSe
   check(cudaStreamWaitEvent(st, r.side.join, 0), "join wait");
   moe_bank_down(r.act, I, down_copies, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, r.sc, r.L, nullptr, 0,
                 {BankRange{copied.first, copied.count, &act_staged}, true}, nullptr, /*q8_ready=*/true);
-  moe_sum_slots(r.sc->down_buf, r.weights, R, K, H, r.out, r.accumulate, st);
+  if (!r.defer_reduce) moe_sum_slots(r.sc->down_buf, r.weights, R, K, H, r.out, r.accumulate, st);
 }
 
 }  // namespace flyx::cuda

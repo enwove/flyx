@@ -497,6 +497,7 @@ struct RowBufs {
   float* pending_post_conv_weights = nullptr;
   int* moe_idx = nullptr;
   int gather_rows = -1;
+  int gather_id_rows = 0;
   size_t part_floats = 0;       // round attention partials deferred to build_seq's transient scratch pool
   size_t part_cap_floats = 0;   // prefill attention partials capacity in floats carved into `part`
   size_t gather_buf_bytes = 0;  // gather_bytes(pairs) deferred to build_seq's transient scratch pool
@@ -648,9 +649,11 @@ constexpr int kGraphCountCtx = 64;
 constexpr size_t kGraphHeadNodes = 8, kMtpWindowNodes = 3, kTierNodes = 2, kStrataNodes = 12;
 constexpr size_t kGraphPoolPart = 4;
 struct PlanGraph {
-  size_t bytes = 0;       // its counted graph's (graph_size); 0 where its round's capture failed
-  int mtp_steps = 0;      // its MTP draft steps
+  size_t bytes = 0;               // its counted graph's (graph_size); 0 where its round's capture failed
+  size_t gathered_at_count = 0;   // paged MoE blocks gathering for this plan when bytes was counted
+  int mtp_steps = 0;              // its MTP draft steps
   bool counted = false;
+  bool recount = false;   // set when paged gather flags flip so the next seq_size refreshes bytes without zeroing
 };
 // A graph the session launched in its last kGraphRecent rounds stays when another needs room: that round runs without
 // a graph instead, and the session tries no other capture for kGraphRecent rounds (rounds of kinds that alternate

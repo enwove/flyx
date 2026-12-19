@@ -2781,8 +2781,12 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
     if (!moe || !moe->described_experts || moe->described_experts->biased) continue;
     const PagedExpertLayer& dl = *moe->described_experts;
-    most = std::max({most, proj_bytes(dl.gate_up), proj_bytes(dl.down)});
-    if (dl.separate) most = std::max(most, proj_bytes(dl.up));
+    if (dl.separate) {
+      const size_t gu_fused = checkpoint_align(proj_bytes(dl.gate_up)) + proj_bytes(dl.up);
+      most = std::max({most, gu_fused, proj_bytes(dl.down)});
+    } else {
+      most = std::max({most, proj_bytes(dl.gate_up), proj_bytes(dl.down)});
+    }
   }
   return most;
 }

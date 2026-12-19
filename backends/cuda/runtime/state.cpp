@@ -635,9 +635,12 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_w = f(size_t(R) * n.moe_topk);
     if (b->gather_rows > 0) {
       const int pairs = b->gather_rows * n.moe_topk;
+      const int id_rows = std::max(b->gather_rows, std::min(R, FLYX_MAX_ROWS));
+      const int id_pairs = id_rows * n.moe_topk;
+      b->gather_id_rows = id_rows;
       b->gather_buf_bytes = paged_gather_bytes(m, pairs);
-      b->gather_ids = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
-      b->gather_slot = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
+      b->gather_ids = static_cast<int*>(alloc(size_t(id_pairs) * sizeof(int)));
+      b->gather_slot = static_cast<int*>(alloc(size_t(id_pairs) * sizeof(int)));
     }
     b->moe_guess = f(size_t(n.moe_experts) + size_t(H));
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
