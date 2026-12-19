@@ -22,7 +22,7 @@
 // over the type's matrices where that saves 3% of the time of the original tiles, which every type compiles and the
 // rule for every type takes.
 //
-// A block family's rules: per class of rows (rounds of 1, 2, 3-4, 5-6, 7-8 and 9-16 rows; passes of 17-128 rows
+// A block family's rules: per class of rows (rounds of 1, 2, 3-4, 5-6, 7-8, 9-12 and 13-16 rows; passes of 17-128 rows
 // and more) and of width (up to 64, 2048, 5120, 6144, 12288 or 65536 columns, and wider), the candidate with the least
 // time over the matrices there, every type together; a type's own where that saves 25 us and 3% of the type's time there;
 // neighbouring widths with one candidate make one rule.  The runs of K a pass adds a layer up in decide its bits, so
@@ -244,19 +244,22 @@ std::string types_list(const std::vector<int>& types) {
 struct RowClass {
   int lo, hi, rows;  // rows lo..hi, measured at `rows`
 };
-const RowClass kRoundClasses[] = {{1, 1, 1}, {2, 2, 2}, {3, 4, 4}, {5, 6, 6}, {7, 8, 8}, {9, 16, 16}};
-constexpr int kRoundClassCount = 6;
-int held(int rows) { return rows <= 1 ? 1 : rows <= 2 ? 2 : rows <= 4 ? 4 : rows <= 8 ? 8 : 16; }
+const RowClass kRoundClasses[] = {{1, 1, 1}, {2, 2, 2}, {3, 4, 4}, {5, 6, 6}, {7, 8, 8}, {9, 12, 12}, {13, 16, 16}};
+constexpr int kRoundClassCount = int(std::size(kRoundClasses));
+int held(int rows) { return rows <= 1 ? 1 : rows <= 2 ? 2 : rows <= 4 ? 4 : rows <= 8 ? 8 : rows <= 12 ? 12 : 16; }
 
-// dp4a configurations (>= 0) whose kernel holds the rows (and the 2-row kernel's for 1 row), -1 the tensor cores
-// with the rows in the MMA's first operand, -2 with the columns there (8 rows at most), -3 with the rows there and
-// the streams split among blocks, -4 the same with the columns there (8 rows at most), -5 the streams split among a
-// block's warps (the types it takes: no rule for every type names it), -6 the split kernel with one weight slot
-// ("split1"), -7 the 8-warp split-among-warps kernel ("warps8", every warps type but Q6_K: no rule for every type).
+// dp4a configurations (>= 0) whose kernel holds the rows (and the 2-row kernel's for 1 row, and the 16-row
+// kernel's for 9..12 rows), -1 the tensor cores with the rows in the MMA's first operand, -2 with the columns there
+// (8 rows at most), -3 with the rows there and the streams split among blocks, -4 the same with the columns there
+// (8 rows at most), -5 the streams split among a block's warps (the types it takes: no rule for every type names it),
+// -6 the split kernel with one weight slot ("split1"), -7 the 8-warp split-among-warps kernel ("warps8", every warps
+// type but Q6_K: no rule for every type).
 std::vector<int> round_candidates(int rows, int dtype) {
   std::vector<int> c;
+  const int h = held(rows);
   for (int i = 0; i < kBlocksRoundConfigCount; ++i)
-    if ((kBlocksRoundConfigs[i].rows == held(rows) || (rows == 1 && kBlocksRoundConfigs[i].rows == 2)) &&
+    if ((kBlocksRoundConfigs[i].rows == h || (rows == 1 && kBlocksRoundConfigs[i].rows == 2) ||
+         (h == 12 && kBlocksRoundConfigs[i].rows == 16)) &&
         gemm_blocks_round_cfg_compiled(dtype, i))
       c.push_back(i);
   if (gemm_blocks_round_kernel_compiled(dtype, 1, rows)) c.push_back(-1);
@@ -320,7 +323,7 @@ void print_round_rule(const std::vector<int>& types, const RowClass& rc, long n_
     return;
   }
   const BlocksRoundConfig& c = kBlocksRoundConfigs[k];
-  if (c.rows != held(rc.hi)) std::printf("kernel = %d, ", c.rows);
+  if (c.rows != held(rc.hi) || held(rc.lo) != held(rc.hi)) std::printf("kernel = %d, ", c.rows);
   std::printf("columns = %d, ahead = %d", c.columns, c.ahead);
   if (c.warps != 8) std::printf(", warps = %d", c.warps);
   if (c.staged) std::printf(", staged = %d", c.staged);

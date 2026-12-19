@@ -172,8 +172,8 @@ Q8_KEYS = ("bn", "qk", "bm")
 ROUND_KEYS = ("rows", "columns", "ahead", "warps", "staged", "parts")
 ROUND_DEFAULTS = {"warps": 8, "staged": 0, "parts": 1}  # a block of 8 warps; the rows read from global memory
 # The types k_round_blocks_warps takes (gemm_blocks_round_impl.cuh: WarpsType).
-WARPS_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
-WARPS8_TYPES = frozenset({"IQ4_XS", "Q4_K", "Q5_K"})
+WARPS_TYPES = frozenset({"IQ2_S", "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K", "Q6_K"})
+WARPS8_TYPES = frozenset({"IQ2_S", "IQ2_XS", "IQ3_XXS", "IQ3_S", "IQ4_XS", "Q4_K", "Q5_K"})
 ROUND_ROWS = (1, 2, 4, 8, 12, 16)  # the rows a dp4a round kernel holds; a round runs the fewest that take its rows
 # The most rows of a round whose stack of runs of different types goes in one launch (gemm_blocks_round.cu
 # stack_cfg; kRoundStackRows): only those rounds' configurations are compiled with a stack's runs after the first.
@@ -259,7 +259,7 @@ class Compiled:
                 or any(r not in ROUND_ROWS or c not in (0, 1, 2, 4) or u not in (0, 1, 2, 4) or w not in (8, 16)
                        or s not in (0, 1, 2) or p not in (1, 2, 4) or r % p or w % p
                        for r, c, u, w, s, p in self.rounds)):
-            raise SystemExit(f"{where}: blocks_round takes rows 1, 2, 4, 8 or 16, columns 0, 1, 2 or 4, ahead "
+            raise SystemExit(f"{where}: blocks_round takes rows 1, 2, 4, 8, 12 or 16, columns 0, 1, 2 or 4, ahead "
                              f"0, 1, 2 or 4, warps 8 or 16, staged 0, 1 or 2 (windows) and parts 1, 2 or 4 dividing rows and "
                              f"warps, each configuration once; got {self.rounds}")
         self.moe = [key(c, MOE_KEYS) for c in cand["moe_dp4a"]]
@@ -416,8 +416,10 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
     k_round_blocks_mma; "columns", the columns there, k_round_blocks_cols; "split", the rows there and the sums'
     streams split among blocks of threads, k_round_blocks_split; "split_columns", the same with the columns in the
     MMA's first operand, rounds of up to 8 rows; "warps", the columns there and the streams split among a block's
-    warps, k_round_blocks_warps, for the types it takes: WARPS_TYPES).
-    (types, lo, hi, n_min, n_max, cfg or -1, kernel: 0 dp4a, 1 rows, 2 columns, 3 split, 4 split columns, 5 warps)."""
+    warps, k_round_blocks_warps, for the types it takes: WARPS_TYPES; "split1", the split kernel with one weight slot;
+    "warps8", the 8-warp split-among-warps kernel, for WARPS8_TYPES).
+    (types, lo, hi, n_min, n_max, cfg or -1, kernel: 0 dp4a, 1 rows, 2 columns, 3 split, 4 split columns, 5 warps,
+    6 split1, 7 warps8)."""
     held = lambda rows: next(r for r in ROUND_ROWS if r >= rows)  # noqa: E731
     engines = {None: 0, "rows": 1, "columns": 2, "split": 3, "split_columns": 4, "warps": 5, "split1": 6, "warps8": 7}
     out, generic = [], False
@@ -442,9 +444,10 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
                 or (engine == "warps8" and (not types or any(t not in WARPS8_TYPES for t in types)))
                 or (engine is not None and any(k in r for k in ("kernel", "columns", "ahead", "warps", "staged", "parts")))):
             raise SystemExit(f"{where}: a blocks_round rule names known types, rows within one kernel's (1, 2, 3-4, "
-                             f"5-8, 9-12, 13-16), a kernel that holds them and n_min < n_max, and either a dp4a "
-                             f"configuration or tensor_cores = \"rows\", \"columns\", \"split\", \"split1\", "
-                             f"\"split_columns\" (at most 8 rows), \"warps\" (types {sorted(WARPS_TYPES)}) or \"warps8\" (types {sorted(WARPS8_TYPES)}): {r}")
+                             f"5-8, 9-12, 13-16; or 9-16 for tensor_cores or kernel = 16), a kernel that holds them "
+                             f"and n_min < n_max, and either a dp4a configuration or tensor_cores = \"rows\", "
+                             f"\"columns\", \"split\", \"split1\", \"split_columns\" (at most 8 rows), \"warps\" "
+                             f"(types {sorted(WARPS_TYPES)}) or \"warps8\" (types {sorted(WARPS8_TYPES)}): {r}")
         cfg = -1
         if engine is None:
             k = round_key({**r, "rows": kernel})
@@ -1257,7 +1260,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                struct_comment="layers of up to n_max columns and k_max of K")
     out.append("// block type (-1: every type), rounds of lo..hi rows, layers of more than n_min and at most n_max columns;")
     out.append("// the first rule that matches.  kernel: 0 dp4a in configuration cfg; else tensor cores (cfg -1):")
-    out.append("// 1 rows, 2 columns, 3 split, 4 split_columns, 5 warps.")
+    out.append("// 1 rows, 2 columns, 3 split, 4 split_columns, 5 warps, 6 split1, 7 warps8.")
     emit_table("BlocksRoundRule", "int sku, dtype, lo, hi, n_min, n_max, cfg, kernel", "kBlocksRound",
                typed_rows("blocks_round"),
                array_comment="// constexpr: a stack's kernels are compiled only in the configurations a rule gives (round_cfg_ruled)")
