@@ -551,9 +551,10 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
       a.qkv_b = L.model()->alloc<float>(size_t(a.n_in()));
     } else {
       std::vector<float> qkv;
-      for (int w : {b.q_b, b.k_b, b.v_b}) {
-        std::vector<float> v = L.host_f32(w);
-        if (interleaved && w != b.v_b) {  // q's and k's in their rows' halves order
+      const int bs[3] = {b.q_b, b.k_b, b.v_b};
+      for (size_t bi = 0; bi < 3; ++bi) {
+        std::vector<float> v = L.host_f32(bs[bi]);
+        if (interleaved && bi < 2) {  // q's and k's in their rows' halves order
           const std::vector<float> stored = v;
           for (size_t r = 0; r < v.size(); ++r) v[r] = stored[halves(r)];
         }

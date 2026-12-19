@@ -110,6 +110,57 @@ def _bf16_input(_module, inputs):
     return (inputs[0].to(torch.bfloat16).to(inputs[0].dtype),) + tuple(inputs[1:])
 
 
+def _ij_pos_encoding(embedder):
+    """Ensure MuseGlimmerVisionPatchEmbedder honors use_ij_pos_encoding=True (row-major (h, w) interpolation, as real
+    Muse-Glimmer-1.5-30B sets in config.json).  transformers 5.24.0/5.24.1 ignores the flag and keeps Muse 1.0's
+    grid_thw[:, [0, 2, 1]] swap; detect that on a non-square 2x4 probe and wrap forward only when needed."""
+    import torch
+    from transformers.models.muse_glimmer import modeling_muse_glimmer as mm
+
+    def probe():
+        grid = torch.tensor([[1, 2, 4]], device=embedder.patch_embedding.weight.device)
+        zeros = torch.zeros((8, embedder.patch_embedding.in_features),
+                            dtype=embedder.patch_embedding.weight.dtype,
+                            device=embedder.patch_embedding.weight.device)
+        with torch.no_grad():
+            got = embedder(zeros, grid)
+            idx, wt = mm.get_vision_interpolation_indices_and_weights(
+                grid,
+                num_grid_per_side=embedder.num_grid_per_side,
+                mode=embedder.interpolation_mode,
+                align_corners=embedder.interpolation_align_corners,
+                spatial_merge_size=1,
+                padding=embedder.interpolation_padding,
+            )
+            want = (embedder.position_embedding_table(idx) * wt[:, :, None]).sum(1).to(got.dtype)
+        return torch.allclose(got, want, atol=1e-6)
+
+    if probe():
+        return
+    cls = mm.MuseGlimmerVisionPatchEmbedder
+    orig = cls.forward
+    if not getattr(orig, "ij_aware", False):
+        def forward(self, pixel_values, grid_thw=None, **kwargs):
+            if getattr(self.config, "use_ij_pos_encoding", False) and grid_thw is not None:
+                embeddings = self.patch_embedding(pixel_values.to(dtype=self.patch_embedding.weight.dtype))
+                interp_indices, interp_weights = mm.get_vision_interpolation_indices_and_weights(
+                    grid_thw,
+                    num_grid_per_side=self.num_grid_per_side,
+                    mode=self.interpolation_mode,
+                    align_corners=self.interpolation_align_corners,
+                    spatial_merge_size=1,
+                    padding=self.interpolation_padding,
+                    kwargs=kwargs,
+                )
+                pos_embeds = (self.position_embedding_table(interp_indices) * interp_weights[:, :, None]).sum(1)
+                return embeddings + pos_embeds.to(embeddings.dtype)
+            return orig(self, pixel_values, grid_thw=grid_thw, **kwargs)
+
+        forward.ij_aware = True
+        cls.forward = forward
+    assert probe(), "MuseGlimmerVisionPatchEmbedder still does not match row-major (ij) position interpolation"
+
+
 def _kv16_attention():
     """Hugging Face's eager attention reading K and V rounded to binary16 for a module marked kv16 (the cache the tests
     load holds them so); every other module's as it is."""
@@ -178,7 +229,7 @@ def build():
                          pad_token_id=special["<|finetune_right_pad|>"]),
         vision_config=dict(hidden_size=V_H, intermediate_size=V_INTER, num_hidden_layers=V_LAYERS,
                            num_attention_heads=V_HEADS, patch_size=PATCH, pos_emb_height=SIDE, pos_emb_width=SIDE,
-                           max_position_embeddings=SIDE * SIDE, merge_size=MERGE),
+                           max_position_embeddings=SIDE * SIDE, merge_size=MERGE, use_ij_pos_encoding=True),
         out_hidden_size=V_H * MERGE * MERGE, projector_hidden_size=PROJ,
         image_token_id=special["<|patch|>"], video_token_id=special["<|video|>"])
     cfg._attn_implementation = "eager"
@@ -262,7 +313,9 @@ def build():
     put(vision, "mm.1.weight", rnd((PROJ, PROJ), 2 / np.sqrt(PROJ)), T.BF16, "model.vision_adapter.fc2.weight")
     put(vision, "mm.2.weight", rnd((H, PROJ), 1 / np.sqrt(PROJ)), T.BF16, "model.vision_projection.weight")
     model.load_state_dict(sd)
-    return model.double(), text, vision, special, rng
+    model = model.double()
+    _ij_pos_encoding(model.model.vision_tower.patch_embedder)
+    return model, text, vision, special, rng
 
 
 def write(out: Path):
