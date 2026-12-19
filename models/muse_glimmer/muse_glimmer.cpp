@@ -195,7 +195,7 @@ bool MuseGlimmer::build(const ModelFile& file, const ModelOptions& o, std::strin
   }
   if (o.vision && projector >= 0) build_vision(file, c, projector);
   finish(H, c.vocab);
-  init_decoder_tree_pairs("muse-glimmer", embed_, head_, layers_);
+  init_decoder_tree_pairs("muse-glimmer", embed_, head_, layers_, /*paged_copy=*/true);
   return true;
 }
 

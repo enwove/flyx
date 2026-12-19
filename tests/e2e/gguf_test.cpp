@@ -84,6 +84,7 @@ struct Load {
   std::string mmproj_file{};  // EngineOptions::mmproj_file
   std::string vision_quant{};  // EngineOptions::vision_quant ("": its default)
   int kv = FLYX_KV_16;  // the golden tokens and drafts are binary16 K/V's
+  std::string kv_method{};  // EngineOptions::kv_method ("": default)
   bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
   std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
   int load_reads = 0;  // EngineOptions::load_reads (1: the core's reads of the file, -1: the mapping)
@@ -109,6 +110,7 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.mmproj_file = how.mmproj_file;
   if (!how.vision_quant.empty()) options.vision_quant = how.vision_quant;
   options.kv = how.kv;
+  if (!how.kv_method.empty()) options.kv_method = how.kv_method;
   options.chat_template = how.chat_template;
   options.load_reads = how.load_reads;
   options.resource_plan_file = how.resource_plan_file;
@@ -2591,6 +2593,31 @@ void muse_glimmer(const std::string& dir, const std::string& backend) {
       check(agree >= 18, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
                              std::to_string(agree) + " of 24 places (8-bit inputs)");
     }
+  }
+  // Global layer Strata KV support (like Qwen3.5/3.8): verify FLYX_KV_AUTO switches at strata_from=0 on CUDA,
+  // paged kv_draft is declared for global layers, and Gate 4 holds between plain and DFlash2 under Strata.
+  if (backend != "cpu_ref") {
+    const std::string strata_opts = "strata_from=0,strata_denom=8,strata_least=1";
+    auto s_plain = engine(path, backend, {.options = strata_opts, .kv_method = "auto"});
+    auto s_draft = engine(path, backend,
+                          {.speculative = true,
+                           .drafter = "dflash2",
+                           .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"},
+                           .options = strata_opts,
+                           .kv_method = "auto"});
+    flyx_seq_size sz{};
+    const bool switched =
+        s_plain->api()->seq_size(s_plain->bmodel(), &s_plain->kv_layout(), &sz) == 0 && sz.strata_from == 0;
+    check(switched, "tiny muse_glimmer: Strata KV auto-switch engages at strata_from=0");
+    auto p0 = golden.at("cases").at(0).at("prompt").get<std::vector<int32_t>>();
+    const size_t n0 = p0.size();
+    for (size_t i = 0; i < 2 * n0; ++i) p0.push_back(p0[i % n0]);
+    const auto swant = tokens_of(*s_plain, p0, 24);
+    const auto sseeded = tokens_of(*s_plain, p0, 24, true);
+    check(same_tokens(tokens_of(*s_draft, p0, 24), swant),
+          "tiny muse_glimmer Strata + DFlash2: greedy matches Strata plain");
+    check(same_tokens(tokens_of(*s_draft, p0, 24, true), sseeded),
+          "tiny muse_glimmer Strata + DFlash2: seeded sampling matches Strata plain");
   }
 }
 

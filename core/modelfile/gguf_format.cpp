@@ -733,21 +733,30 @@ void append_shard_tensors(const uint8_t* data, size_t size, const ShardHeader& h
     flyx_tensor_view v{};
     const uint32_t rank = r.read<uint32_t>();
     if (rank < 1 || rank > 4) invalid("unsupported GGUF tensor rank: " + name);
-    v.ndim = int32_t(rank);
+    uint64_t dims[4] = {};
     size_t n = 1;
     for (uint32_t d = 0; d < rank; ++d) {  // GGUF lists the fastest dimension first
       const uint64_t dim = r.read<uint64_t>();
       if (!dim || dim > INT_MAX || dim > std::numeric_limits<size_t>::max() / n)
         invalid("invalid GGUF tensor dimension: " + name);
-      v.shape[rank - d - 1] = int64_t(dim);
+      dims[d] = dim;
       n *= size_t(dim);
     }
+    // Some GGUF writers serialize all 4 ggml_tensor::ne[] slots with trailing 1s (e.g. 1D/2D weights as
+    // [d0, 1, 1, 1] or [d0, d1, 1, 1]); unwrap trailing 1s only on 4-dim padded headers so genuine rank-2/3
+    // leading-1 shapes (e.g. [1, H] or [1, r, in]) keep their rank.
+    uint32_t eff_rank = rank;
+    if (rank == 4) {
+      while (eff_rank > 1 && dims[eff_rank - 1] == 1) --eff_rank;
+    }
+    v.ndim = int32_t(eff_rank);
+    for (uint32_t d = 0; d < eff_rank; ++d) v.shape[eff_rank - d - 1] = int64_t(dims[d]);
     const uint32_t type = r.read<uint32_t>();
     v.dtype = dtype_of(type);
     if (v.dtype < 0) invalid(name + ": GGUF tensor type " + std::to_string(type) + " is not one this build reads");
     const size_t per = size_t(flyx_block_values(v.dtype));
     if (per) {  // a row is a whole number of blocks
-      if (size_t(v.shape[rank - 1]) % per) invalid("GGUF tensor rows are not whole blocks: " + name);
+      if (size_t(v.shape[eff_rank - 1]) % per) invalid("GGUF tensor rows are not whole blocks: " + name);
       const size_t blocks = n / per;
       const size_t bb = size_t(flyx_block_bytes(v.dtype));
       if (blocks > std::numeric_limits<size_t>::max() / bb) invalid("GGUF tensor byte size overflows: " + name);
