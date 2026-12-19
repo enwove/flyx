@@ -146,6 +146,23 @@ __device__ __forceinline__ void mma_s8_k32_zero(int* d, const uint32_t* a, const
 // |sum| < 2^24 converts without rounding, and neither the accumulators' setting nor the subtraction is needed.
 constexpr int kMagicBits = 0x4B400000;
 constexpr float kMagic = 12582912.f;
+// One m16n8k32 product's integer sums, to be read as float32 by mma_sum_float: from zero then I2FP from sm_86 on, from
+// the magic bits then one subtraction on sm_80.  The same float either way (|sum| < 2^22).
+__device__ __forceinline__ void mma_s8_k32_sums(int* d, const uint32_t* a, const uint32_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+  mma_s8_k32_zero(d, a, b);
+#else
+  d[0] = d[1] = d[2] = d[3] = kMagicBits;
+  mma_s8_k32(d, a, b);
+#endif
+}
+__device__ __forceinline__ float mma_sum_float(int s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
+  return __int2float_rn(s);
+#else
+  return __int_as_float(s) - kMagic;
+#endif
+}
 
 // The rows of a round with inputs in 8 bits: round_q8_at (common/device.cuh).
 

@@ -695,24 +695,24 @@ k_round_blocks_mma(Tables T, const int8_t* A, const float* dA, const float* sA, 
             if constexpr (MINS) sr[1] = *reinterpret_cast<const float2*>(&sm.sums[buf][g + 8][2 * ul]);
           }
           const uint32_t a[4] = {x0.x, x8.x, x0.y, x8.y};
-          int c0[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits}, c1[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+          int c0[4], c1[4];
           if constexpr (SUB == 32) {
-            mma_s8_k32(c0, a, w);
+            mma_s8_k32_sums(c0, a, w);
           } else {  // the first 16 weights are lanes 0, 1's, the last 16 lanes 2, 3's
             const uint32_t lo[2] = {t < 2 ? w[0] : 0u, t < 2 ? w[1] : 0u}, hi[2] = {t < 2 ? 0u : w[0], t < 2 ? 0u : w[1]};
-            mma_s8_k32(c0, a, lo);
-            mma_s8_k32(c1, a, hi);
+            mma_s8_k32_sums(c0, a, lo);
+            mma_s8_k32_sums(c1, a, hi);
           }
 #pragma unroll
           for (int e = 0; e < E; ++e) {
             const int h = e >> 1, c = e & 1;  // row g (+ 8 h), column 2 t + c
             float& v = acc[s][e];
-            v = fmaf(__int_as_float(c0[e]) - kMagic, dr[h] * fc[c][0], v);
+            v = fmaf(mma_sum_float(c0[e]), dr[h] * fc[c][0], v);
             if constexpr (MINS) {
               v = fmaf(SUB == 16 ? sr[h].x : sr[h].x + sr[h].y, mc[c][0], v);
             }
             if constexpr (SUB == 16) {
-              v = fmaf(__int_as_float(c1[e]) - kMagic, dr[h] * fc[c][1], v);
+              v = fmaf(mma_sum_float(c1[e]), dr[h] * fc[c][1], v);
               if constexpr (MINS) v = fmaf(sr[h].y, mc[c][1], v);
             }
           }
@@ -835,25 +835,25 @@ k_round_blocks_cols(Tables T, const int8_t* A, const float* dA, const float* sA,
               dr[i] = sm.d[buf][8 * nt + 2 * t + i][ul];
               if constexpr (MINS) sr[i] = *reinterpret_cast<const float2*>(&sm.sums[buf][8 * nt + 2 * t + i][2 * ul]);
             }
-            int c0[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits}, c1[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+            int c0[4], c1[4];
             if constexpr (SUB == 32) {
               const uint32_t b[2] = {x.x, x.y};
-              mma_s8_k32(c0, a, b);
+              mma_s8_k32_sums(c0, a, b);
             } else {  // the first 16 values are lanes 0, 1's, the last 16 lanes 2, 3's
               const uint32_t lo[2] = {t < 2 ? x.x : 0u, t < 2 ? x.y : 0u}, hi[2] = {t < 2 ? 0u : x.x, t < 2 ? 0u : x.y};
-              mma_s8_k32(c0, a, lo);
-              mma_s8_k32(c1, a, hi);
+              mma_s8_k32_sums(c0, a, lo);
+              mma_s8_k32_sums(c1, a, hi);
             }
 #pragma unroll
             for (int e = 0; e < 4; ++e) {
               const int h = e >> 1, i = e & 1;  // column g (+ 8 h), row 8 nt + 2 t + i
               float& v = acc[s][4 * nt + e];
-              v = fmaf(__int_as_float(c0[e]) - kMagic, dr[i] * fc[h][0], v);
+              v = fmaf(mma_sum_float(c0[e]), dr[i] * fc[h][0], v);
               if constexpr (MINS) {
                 v = fmaf(SUB == 16 ? sr[i].x : sr[i].x + sr[i].y, mc[h][0], v);
               }
               if constexpr (SUB == 16) {
-                v = fmaf(__int_as_float(c1[e]) - kMagic, dr[i] * fc[h][1], v);
+                v = fmaf(mma_sum_float(c1[e]), dr[i] * fc[h][1], v);
                 if constexpr (MINS) v = fmaf(sr[i].y, mc[h][1], v);
               }
             }
@@ -1073,28 +1073,27 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
             }
           }
           const uint32_t b[2] = {x0.x, x0.y};
-          int c0[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
-          int c1[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+          int c0[4], c1[4];
           if constexpr (SUB == 32) {
             const uint32_t a[4] = {w[0][0], w[1][0], w[0][1], w[1][1]};
-            mma_s8_k32(c0, a, b);
+            mma_s8_k32_sums(c0, a, b);
           } else {  // the first 16 weights are lanes 0, 1's, the last 16 lanes 2, 3's
             const bool lo = t < 2;
             const uint32_t a_lo[4] = {lo ? w[0][0] : 0u, lo ? w[1][0] : 0u, lo ? w[0][1] : 0u, lo ? w[1][1] : 0u};
             const uint32_t a_hi[4] = {lo ? 0u : w[0][0], lo ? 0u : w[1][0], lo ? 0u : w[0][1], lo ? 0u : w[1][1]};
-            mma_s8_k32(c0, a_lo, b);
-            mma_s8_k32(c1, a_hi, b);
+            mma_s8_k32_sums(c0, a_lo, b);
+            mma_s8_k32_sums(c1, a_hi, b);
           }
 #pragma unroll
           for (int e = 0; e < E; ++e) {
             const int c = e >> 1, k = e & 1;  // column g (+ 8 c), row 2 t + k
             float& v = acc[s][e];
-            v = fmaf(__int_as_float(c0[e]) - kMagic, dr[k] * fc[c][0], v);
+            v = fmaf(mma_sum_float(c0[e]), dr[k] * fc[c][0], v);
             if constexpr (MINS) {
               v = fmaf(sr[k].x, mc[c][0], v);  // SUB 32: the two sums as the other kernels add them
             }
             if constexpr (SUB == 16) {
-              v = fmaf(__int_as_float(c1[e]) - kMagic, dr[k] * fc[c][1], v);
+              v = fmaf(mma_sum_float(c1[e]), dr[k] * fc[c][1], v);
               if constexpr (MINS) v = fmaf(sr[k].y, mc[c][1], v);
             }
           }
@@ -1135,26 +1134,25 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
             }
           }
           const uint32_t a[4] = {x0.x, x8.x, x0.y, x8.y};
-          int c0[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
-          int c1[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
+          int c0[4], c1[4];
           if constexpr (SUB == 32) {
-            mma_s8_k32(c0, a, w[0]);
+            mma_s8_k32_sums(c0, a, w[0]);
           } else {  // the first 16 weights are lanes 0, 1's, the last 16 lanes 2, 3's
             const uint32_t lo[2] = {t < 2 ? w[0][0] : 0u, t < 2 ? w[0][1] : 0u};
             const uint32_t hi[2] = {t < 2 ? 0u : w[0][0], t < 2 ? 0u : w[0][1]};
-            mma_s8_k32(c0, a, lo);
-            mma_s8_k32(c1, a, hi);
+            mma_s8_k32_sums(c0, a, lo);
+            mma_s8_k32_sums(c1, a, hi);
           }
 #pragma unroll
           for (int e = 0; e < E; ++e) {
             const int h = e >> 1, c = e & 1;  // row g (+ 8 h), column 2 t + c
             float& v = acc[s][e];
-            v = fmaf(__int_as_float(c0[e]) - kMagic, dr[h] * fc[c][0], v);
+            v = fmaf(mma_sum_float(c0[e]), dr[h] * fc[c][0], v);
             if constexpr (MINS) {
               v = fmaf(sr[h].x, mc[c][0], v);  // SUB 32: the two sums as the other kernels add them
             }
             if constexpr (SUB == 16) {
-              v = fmaf(__int_as_float(c1[e]) - kMagic, dr[h] * fc[c][1], v);
+              v = fmaf(mma_sum_float(c1[e]), dr[h] * fc[c][1], v);
               if constexpr (MINS) v = fmaf(sr[h].y, mc[c][1], v);
             }
           }
@@ -1515,19 +1513,18 @@ k_round_blocks_warps(Tables T, const int8_t* A, const float* dA, const float* sA
           }
           const float dr[2] = {dq[P][0][i], dq[P][1][i]};
           const float2 sr[2] = {sq[P][0][MINS ? i : 0], sq[P][1][MINS ? i : 0]};
-          int c0[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
-          int c1[4] = {kMagicBits, kMagicBits, kMagicBits, kMagicBits};
-          mma_s8_k32(c0, a_lo, b2);
-          if constexpr (SUB == 16) mma_s8_k32(c1, a_hi, b2);
+          int c0[4], c1[4];
+          mma_s8_k32_sums(c0, a_lo, b2);
+          if constexpr (SUB == 16) mma_s8_k32_sums(c1, a_hi, b2);
 #pragma unroll
           for (int e = 0; e < 4; ++e) {  // column g (+ 8 (e >> 1)), row 2 t + (e & 1): the split kernel's steps
             const int k = e & 1;
             const bool g8 = e >> 1;
             float& v = acc[i][P][e];
-            v = fmaf(__int_as_float(c0[e]) - kMagic, dr[k] * (g8 ? f1[0] : f0[0]), v);
+            v = fmaf(mma_sum_float(c0[e]), dr[k] * (g8 ? f1[0] : f0[0]), v);
             if constexpr (MINS) v = fmaf(sr[k].x, g8 ? m1[0] : m0[0], v);
             if constexpr (SUB == 16) {
-              v = fmaf(__int_as_float(c1[e]) - kMagic, dr[k] * (g8 ? f1[1] : f0[1]), v);
+              v = fmaf(mma_sum_float(c1[e]), dr[k] * (g8 ? f1[1] : f0[1]), v);
               if constexpr (MINS) v = fmaf(sr[k].y, g8 ? m1[1] : m0[1], v);
             }
           }
