@@ -112,14 +112,16 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
       case FLYX_BLOCK_ATTN: {
         cur = &start_visit(bi);
         const auto& a = blk.attn;
+        const bool own_gate = a.gate == FLYX_GATE_SEPARATE;  // the gate's a weight of its own (q's holds none)
         const double w = weight_entry_bytes(d, a.q) + weight_entry_bytes(d, a.k) + weight_entry_bytes(d, a.v) +
                          weight_entry_bytes(d, a.o) + weight_entry_bytes(d, a.norm.w) +
                          weight_entry_bytes(d, a.q_norm.w) + weight_entry_bytes(d, a.k_norm.w) +
-                         (a.has_post_norm ? weight_entry_bytes(d, a.post_norm.w) : 0.0);
+                         (a.has_post_norm ? weight_entry_bytes(d, a.post_norm.w) : 0.0) +
+                         (own_gate ? weight_entry_bytes(d, a.gate_w) : 0.0);
         const double qd = double(a.n_heads) * double(a.head_dim);
         const double kvd = double(a.n_kv) * double(a.head_dim);
         cur->dense_weight_bytes += w;
-        cur->dense_flops_per_row += 2.0 * double(a.hidden) * (2.0 * qd + 2.0 * kvd);
+        cur->dense_flops_per_row += 2.0 * double(a.hidden) * ((own_gate ? 3.0 : 2.0) * qd + 2.0 * kvd);
         cur->dense_launches += 4;
         cur->has_attn = true;
         cur->n_heads = a.n_heads;

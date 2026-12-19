@@ -1153,10 +1153,13 @@ def write_chat_cases(tok_dir: str, out_json: str) -> int:
     rows = []
     for name, fmt in chat_cases.TEMPLATES.items():
         src = open(os.path.join(chat_cases.HERE, "templates", name), encoding="utf-8").read()
+        kwargs = chat_cases.KWARGS.get(name, {})  # the engine's too (chat_test: ChatOptions::kwargs)
         for case, msgs, tools in chat_cases.CASES:
             for thinking in (True, False):
+                given = {**kwargs, **({} if thinking else chat_cases.NO_THINKING.get(name, {}))}
                 rows.append({"template": name, "format": fmt, "case": case, "messages": msgs, "tools": tools,
-                             "thinking": thinking, **chat_cases.expected(tok, src, msgs, tools, thinking)})
+                             "thinking": thinking, "kwargs": kwargs,
+                             **chat_cases.expected(tok, src, msgs, tools, thinking, given)})
     json.dump(rows, open(out_json, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
     return len(rows)
 

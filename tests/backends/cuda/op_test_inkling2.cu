@@ -91,6 +91,25 @@ void test_inkling2_softcap() {
     want_fin.push_back(ops::softcap(x[i], double(cap)));
   }
   expect("softcap_rows finite", got_fin, want_fin, 2e-6);
+
+  // A head's logit scale first (flyx_head_block::logit_scale, Muse Glimmer's 0.196 under a cap of 20), and a scale
+  // with no cap; the kernel scales in float32 as the reference's input is rounded here first.
+  for (const auto& [scale, scap] : {std::pair{0.196f, 20.f}, std::pair{0.5f, 0.f}}) {
+    float* ds = up(x);
+    softcap_rows(ds, V, V, R, scap, 0, scale);
+    Vec gs = down(ds, size_t(R) * V);
+    cudaFree(ds);
+    const bool inf_kept = std::isinf(gs[0]) && gs[0] < 0 && std::isinf(gs.back()) && gs.back() < 0;
+    std::printf("  %-4s scale %.3f cap %.0f preserves -inf\n", inf_kept ? "ok" : "FAIL", double(scale), double(scap));
+    if (!inf_kept) ++g_fail;
+    Vec g, w;
+    for (size_t i = 0; i < x.size(); ++i) {
+      if (!std::isfinite(x[i])) continue;
+      g.push_back(gs[i]);
+      w.push_back(ops::softcap(double(float(x[i]) * scale), double(scap)));
+    }
+    expect(scap > 0.f ? "softcap_rows scaled, capped" : "softcap_rows scaled", g, w, 2e-6);
+  }
 }
 
 namespace {

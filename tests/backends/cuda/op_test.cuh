@@ -439,6 +439,8 @@ void test_vision_pos_embed();
 void test_vision_rope_2d();
 void test_vision_attention();
 void test_vision_avg_pool();
+void test_vision_windows();
+void test_vision_interleave();
 void test_embed_scatter();
 void test_mrope();
 void test_inkling2_softcap();

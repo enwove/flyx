@@ -874,7 +874,7 @@ void test_invalid_vision_modes(const char* backend) {
   rejected(true, FLYX_VPOS_ADD_FIXED, FLYX_VROPE_NONE, "position mode");
   rejected(true, FLYX_VPOS_BILINEAR_2D, FLYX_VROPE_NONE, "position mode");
   rejected(true, FLYX_VPOS_BILINEAR_HALF_PIXEL, FLYX_VROPE_AXIAL_2D, "rotary mode");
-  rejected(false, FLYX_VPOS_BILINEAR_HALF_PIXEL + 1, FLYX_VROPE_NONE, "position mode");
+  rejected(false, FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO + 1, FLYX_VROPE_NONE, "position mode");
   rejected(false, FLYX_VPOS_NONE, FLYX_VROPE_PAIRWISE_WH + 1, "rotary mode");
 }
 
@@ -1008,10 +1008,34 @@ void test_tiny_vlm_backends() {
 
 }  // namespace
 
+// Muse Glimmer's grid of 28-pixel cells (14-pixel patches merged 2 x 2), at most 4096 cells: what transformers'
+// MuseGlimmerImageProcessor smart_resize gives (its candidates equally near the image's aspect ratio taken in
+// CPython's set order: a square image between two square grids takes the one smart_resize meets first).
+void test_muse_glimmer_grid() {
+  struct Case {
+    int h, w, cells_h, cells_w;
+  };
+  // generated with smart_resize(h, w, 28, 4096) // 28 (transformers' image_processing_muse_glimmer.py)
+  const Case cases[] = {{256, 256, 10, 10},    {300, 300, 10, 10},   {512, 512, 19, 19},   {768, 768, 28, 28},
+                        {800, 800, 28, 28},    {1280, 1280, 45, 45}, {1600, 1600, 58, 58}, {1140, 760, 40, 27},
+                        {24, 32, 1, 2},        {45, 45, 1, 1},       {1000, 700, 36, 25},  {4000, 3000, 73, 55},
+                        {28, 5000, 1, 179},    {5000, 28, 179, 1},   {1, 1, 1, 1},         {333, 777, 12, 28}};
+  for (const Case& c : cases) {
+    int ch = 0, cw = 0;
+    std::string err;
+    CHECK(models::vision::muse_glimmer_grid(c.h, c.w, 28, 4096, &ch, &cw, &err), err);
+    CHECK(ch == c.cells_h && cw == c.cells_w,
+          "muse_glimmer_grid " + std::to_string(c.h) + "x" + std::to_string(c.w) + ": " + std::to_string(ch) + "x" +
+              std::to_string(cw) + ", smart_resize " + std::to_string(c.cells_h) + "x" + std::to_string(c.cells_w));
+  }
+  std::printf("  ok   muse_glimmer_grid: smart_resize's grids, ties in its order\n");
+}
+
 int main() {
   std::printf("vision_test\n");
   test_image_and_cache();
   test_chat_json_and_media_prefix();
+  test_muse_glimmer_grid();
   test_tiny_vlm_backends();
   std::printf("PASSED\n");
   return 0;

@@ -16,8 +16,11 @@ namespace flyx::backends {
 template <class Fn>
 void for_each_target_stack(const flyx_block& b, Fn&& fn) {
   switch (b.kind) {
-    case FLYX_BLOCK_ATTN:
-      fn(std::initializer_list<int>{b.attn.q, b.attn.k, b.attn.v});
+    case FLYX_BLOCK_ATTN:  // a gate weight of its own (FLYX_GATE_SEPARATE) after q's rows
+      if (b.attn.gate == FLYX_GATE_SEPARATE)
+        fn(std::initializer_list<int>{b.attn.q, b.attn.gate_w, b.attn.k, b.attn.v});
+      else
+        fn(std::initializer_list<int>{b.attn.q, b.attn.k, b.attn.v});
       if (b.attn.has_indexer) fn(std::initializer_list<int>{b.attn.index_q, b.attn.index_k});
       break;
     case FLYX_BLOCK_MLP:

@@ -41,6 +41,8 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -52,6 +54,7 @@
 #include "core/os/os.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
+#include "core/vision/image.h"
 #include "flyx/backend_abi.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
@@ -79,6 +82,7 @@ struct Load {
   std::string activations{};  // EngineOptions::activations ("": as the file has it)
   std::string lora_file{};  // EngineOptions::lora_file
   std::string mmproj_file{};  // EngineOptions::mmproj_file
+  std::string vision_quant{};  // EngineOptions::vision_quant ("": its default)
   int kv = FLYX_KV_16;  // the golden tokens and drafts are binary16 K/V's
   bool lookup = false;  // prompt lookup's rounds (speculative, drafter "none")
   std::string chat_template{};  // EngineOptions::chat_template ("": the file's)
@@ -103,6 +107,7 @@ std::unique_ptr<Engine> engine(const std::string& path, const std::string& backe
   options.activations = how.activations;
   options.lora_file = how.lora_file;
   options.mmproj_file = how.mmproj_file;
+  if (!how.vision_quant.empty()) options.vision_quant = how.vision_quant;
   options.kv = how.kv;
   options.chat_template = how.chat_template;
   options.load_reads = how.load_reads;
@@ -2471,6 +2476,200 @@ void prefill_chunk_range(const std::string& dir, const std::string& backend) {
                           " refused at load (" + why + ")");
 }
 
+// The greedy tokens a fresh session of e gives after `prompt`, the rows `at` taking `embeds` in place of their tokens'
+// embeddings (an image's rows).
+std::vector<int32_t> tokens_with_rows(Engine& e, const std::vector<int32_t>& prompt, const std::vector<int32_t>& at,
+                                      const std::vector<float>& embeds, int n) {
+  Session s(&e);
+  std::string error;
+  if (!s.init(&error)) throw std::runtime_error(error);
+  GenerateRequest request;
+  request.prompt = prompt;
+  request.prompt_embed_rows = at;
+  request.prompt_embeds = embeds;
+  request.max_new_tokens = n;
+  request.ignore_eos = true;
+  GenerateResult result;
+  std::vector<int32_t> tokens;
+  if (generate(s, request,
+               [&](std::string_view, const int32_t* ids, int count) {
+                 tokens.insert(tokens.end(), ids, ids + count);
+                 return true;
+               },
+               &result, &error) != 0)
+    throw std::runtime_error(error);
+  return tokens;
+}
+
+// An image file as the request path reads it.
+std::shared_ptr<interfaces::ImageInput> image_file(const std::string& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  auto image = std::make_shared<interfaces::ImageInput>();
+  std::string why;
+  if (bytes.empty() || !vision::make_image_from_bytes(std::move(bytes), "image/x-portable-pixmap", "", image.get(), &why))
+    throw std::runtime_error(path + ": " + why);
+  return image;
+}
+
+// Muse Glimmer 1.5 (tiny_muse_glimmer.gguf, tests/core/modelfile/tiny_muse_glimmer.py): sliding windows of 8 beside a
+// full layer without rotary, q and k RMS-normed without a weight and q then scaled (the file's q norm weight), the
+// attention's output gated by the sigmoid of a projection of the layer's normed input, centered norms before and after
+// attention and the MLP, a weightless norm on the embedding, the head's logits scaled and softcapped; q's and k's rows
+// in ggml's interleaved rotary order.  With exact inputs transformers' tokens on every golden case, prefill in passes
+// of up to 16 and 64 rows.  A raw prompt and a chat each begin with one <|begin_of_text|> (the file's add_bos_token;
+// its template writes the token itself).  Its default 8-bit inputs: prompt lookup's rounds and a DFlash2 drafter's
+// (tiny_muse_glimmer_draft.gguf, random weights) give plain decoding's tokens, greedy and seeded; two sessions whose
+// rounds are launched together each their own, past the window's ring; golden()'s sequence in one session a fresh
+// session's; on CUDA the unfused kernels the fused ones' and, teacher forced, the float64 backend's next token at all
+// but at most three of 24 places with exact inputs, six with 8-bit ones.
+void muse_glimmer(const std::string& dir, const std::string& backend) {
+  const std::string path = dir + "/tiny_muse_glimmer.gguf";
+  std::ifstream f(dir + "/golden_muse_glimmer.json");
+  const json golden = json::parse(f);
+  auto exact = engine(path, backend, {.activations = "exact"});
+  auto exact_long = engine(path, backend, {.prefill_chunk = 64, .activations = "exact"});
+  for (const auto& item : golden.at("cases")) {
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto want = item.at("tokens").get<std::vector<int32_t>>();
+    check(same_tokens(tokens_of(*exact, p, int(want.size())), want), "tiny muse_glimmer: transformers' tokens");
+    check(same_tokens(tokens_of(*exact_long, p, int(want.size())), want),
+          "tiny muse_glimmer: transformers' tokens, prefill in passes of up to 64 rows");
+  }
+  auto plain = engine(path, backend), lookup = engine(path, backend, {.speculative = true, .drafter = "none",
+                                                                      .lookup = true});
+  auto drafted = engine(path, backend, {.speculative = true, .drafter = "dflash2",
+                                        .drafter_files = {dir + "/tiny_muse_glimmer_draft.gguf"}});
+  {
+    const int32_t bos = plain->tokenizer().added_id("<|begin_of_text|>");
+    const auto raw = plain->tokenizer().encode_prompt("the weather");
+    Request request;
+    request.messages.push_back(ChatMessage{.role = "user", .content = "the weather"});
+    Session session(plain.get());
+    RenderedChat rendered;
+    PreparedRequest prepared;
+    std::string why;
+    if (!session.init(&why) || !render_request(plain->chat(), plain->tokenizer(), request, &rendered, &why) ||
+        !prepare_request(*plain, session, request, rendered, &prepared, &why))
+      throw std::runtime_error("tiny muse_glimmer: a chat: " + why);
+    const auto& chat = prepared.gen.prompt;
+    check(bos >= 0 && raw.size() > 1 && raw[0] == bos && raw[1] != bos && chat.size() > 1 && chat[0] == bos &&
+              chat[1] != bos,
+          "tiny muse_glimmer: a raw prompt and a chat each begin with one <|begin_of_text|>");
+  }
+  std::unique_ptr<Engine> unfused, ref, ref_exact;
+  if (backend != "cpu_ref") {
+    unfused = engine(path, backend, {.options = "fusion=0"});
+    ref = engine(path, "cpu_ref");
+    ref_exact = engine(path, "cpu_ref", {.activations = "exact"});
+  }
+  for (const auto& item : golden.at("cases")) {
+    auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const size_t n = p.size();
+    for (size_t i = 0; i < 2 * n; ++i) p.push_back(p[i % n]);  // the prompt three times over: lookup drafts
+    const auto want = tokens_of(*plain, p, 24);
+    check(tokens_of(*lookup, p, 24) == want, "tiny muse_glimmer: prompt lookup's rounds give plain decoding's tokens");
+    const auto seeded = tokens_of(*plain, p, 24, true);
+    check(tokens_of(*lookup, p, 24, true) == seeded, "tiny muse_glimmer: prompt lookup preserves seeded sampling");
+    std::vector<int32_t> got;
+    int drafts = 0;
+    for (const auto& r : traced(*drafted, p, 24, &got)) drafts += r.n_drafts;
+    check(same_tokens(got, want) && drafts > 0,
+          "tiny muse_glimmer + DFlash2 GGUF: greedy matches plain (" + std::to_string(drafts) + " drafts)");
+    check(tokens_of(*drafted, p, 24, true) == seeded, "tiny muse_glimmer + DFlash2 GGUF: seeded sampling matches plain");
+    two_sessions(*plain, *plain, p, "tiny muse_glimmer");
+    one_session(*plain, *plain, p, "tiny muse_glimmer");
+    if (unfused) {
+      check(tokens_of(*unfused, p, 24) == want, "tiny muse_glimmer: fusion=0 gives the fused kernels' tokens");
+      // These prompts keep no margin: where the reference's two best nearly tie, a rounding parts them.  Its
+      // attention (q times 3.87 over unit-RMS q and k) is sharp: an 8-bit input that rounds the other way moves a
+      // key's weight further than in other models, so 8-bit inputs part more places.
+      const int exact_agree = forced_agreement(*exact, p, tokens_of(*ref_exact, p, 24));
+      check(exact_agree >= 21, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
+                                   std::to_string(exact_agree) + " of 24 places (exact inputs)");
+      const int agree = forced_agreement(*plain, p, tokens_of(*ref, p, 24));
+      check(agree >= 18, "tiny muse_glimmer: teacher forced, the float64 backend's tokens at " +
+                             std::to_string(agree) + " of 24 places (8-bit inputs)");
+    }
+  }
+}
+
+// Muse Glimmer's projector (mmproj-tiny_muse_glimmer.gguf): each image's rows transformers' features (close on the
+// float64 backend, within the inputs' rounding elsewhere), and transformers' tokens after a prompt that holds them; in
+// a chat the image becomes <|image_start|>, a <|patch|> per row and <|image_end|>, the rows its encoding's.
+void muse_glimmer_vision(const std::string& dir, const std::string& backend) {
+  const std::string path = dir + "/tiny_muse_glimmer.gguf", proj = dir + "/mmproj-tiny_muse_glimmer.gguf";
+  std::ifstream f(dir + "/golden_muse_glimmer.json");
+  const json golden = json::parse(f);
+  // exact: the projector's linears as the file holds them, their inputs unrounded
+  auto exact = engine(path, backend, {.max_ctx = 512, .activations = "exact", .mmproj_file = proj,
+                                      .vision_quant = "exact"});
+  auto plain = engine(path, backend, {.max_ctx = 512, .mmproj_file = proj});
+  for (const auto& item : golden.at("images")) {
+    const std::string name = item.at("file").get<std::string>();
+    const auto features = item.at("features").get<std::vector<float>>();
+    const int rows = item.at("rows").get<int>();
+    const auto image = image_file(dir + "/" + name);
+    for (Engine* e : {exact.get(), plain.get()}) {
+      const bool exact_inputs = e == exact.get();
+      std::shared_ptr<const vision::CachedVision> out;
+      std::string why;
+      check(e->encode_image(*image, 0, &out, &why), "tiny muse_glimmer: " + name + " encodes (" + why + ")");
+      if (!out) continue;
+      check(out->n_embeds == rows && out->grid_thw == item.at("grid").get<std::vector<int32_t>>() &&
+                out->embeds.size() == features.size(),
+            "tiny muse_glimmer: " + name + ": transformers' grid and rows (" + std::to_string(out->n_embeds) + ")");
+      if (out->embeds.size() != features.size()) continue;
+      double worst = 0;
+      for (size_t i = 0; i < features.size(); ++i) worst = std::max(worst, double(std::fabs(out->embeds[i] - features[i])));
+      // the rows leave an RMS norm: each about 1 in size; transformers' features take the inputs the float64
+      // backend's exact linears take (the fixture's blocks_bf16)
+      const double bound = backend == "cpu_ref" && exact_inputs ? 1e-5 : exact_inputs ? 0.05 : 0.15;
+      std::printf("  muse_glimmer %s %s inputs: worst feature difference %.3g\n", name.c_str(),
+                  exact_inputs ? "exact" : "default", worst);
+      check(worst <= bound, "tiny muse_glimmer: " + name + ": transformers' features within " +
+                                std::to_string(bound) + " (" + std::to_string(worst) + ", " +
+                                (exact_inputs ? "exact" : "default") + " inputs)");
+      if (!exact_inputs) continue;
+      const auto p = item.at("prompt").get<std::vector<int32_t>>();
+      const auto at = item.at("embed_rows").get<std::vector<int32_t>>();
+      const auto want = item.at("tokens").get<std::vector<int32_t>>();
+      check(same_tokens(tokens_with_rows(*e, p, at, out->embeds, int(want.size())), want),
+            "tiny muse_glimmer: " + name + ": transformers' tokens after a prompt that holds its rows");
+    }
+    // A chat's image: its placeholders between the image's start and end tokens, a row each, the rows its encoding's
+    const auto p = item.at("prompt").get<std::vector<int32_t>>();
+    const auto at = item.at("embed_rows").get<std::vector<int32_t>>();
+    const int32_t start = p[size_t(at.front()) - 1], patch = p[size_t(at.front())], end = p[size_t(at.back()) + 1];
+    Request request;
+    ChatMessage message;
+    message.role = "user";
+    message.parts = {interfaces::ContentPart::make_image(image), interfaces::ContentPart::make_text("describe")};
+    request.messages.push_back(message);
+    request.gen.max_new_tokens = 4;
+    Session session(plain.get());
+    RenderedChat rendered;
+    PreparedRequest prepared;
+    std::string why;
+    if (!session.init(&why) || !render_request(plain->chat(), plain->tokenizer(), request, &rendered, &why) ||
+        !prepare_request(*plain, session, request, rendered, &prepared, &why))
+      throw std::runtime_error("tiny muse_glimmer: a chat with " + name + ": " + why);
+    const auto& gen = prepared.gen;
+    bool placed = gen.media_spans.size() == 1 && gen.prompt_embed_rows.size() == size_t(rows) &&
+                  gen.prompt_embeds.size() == features.size();
+    if (placed) {  // the span: the image's start, its rows, its end
+      const auto& span = gen.media_spans.front();
+      const auto first = gen.prompt.begin() + span.token_pos, last = first + span.n_tokens - 1;
+      placed = span.n_tokens == rows + 2 && *first == start && *last == end &&
+               std::all_of(first + 1, last, [&](int32_t id) { return id == patch; }) &&
+               gen.prompt_embed_rows.front() == span.token_pos + 1 && gen.prompt_embed_rows.back() == span.token_pos + rows;
+    }
+    check(placed, "tiny muse_glimmer: a chat with " + name + ": <|image_start|>, " + std::to_string(rows) +
+                      " <|patch|> rows, <|image_end|> (" + std::to_string(gen.media_spans.size()) + " spans, " +
+                      std::to_string(gen.prompt_embed_rows.size()) + " rows)");
+  }
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc != 3 && argc != 4) return 2;
@@ -2514,6 +2713,8 @@ int main(int argc, char** argv) {
       check(why.find("reads no vision projector beside a gemma4 model") != std::string::npos,
             "tiny gemma4: --mmproj refused, as a projector (" + why + ")");
     }
+    muse_glimmer(dir, backend);
+    muse_glimmer_vision(dir, backend);
     if (backend == "cuda") {
       gemma4_placed(dir);
       gemma4_cuda_refusals(dir);

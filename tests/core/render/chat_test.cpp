@@ -75,6 +75,11 @@ ojson defused(const ojson& j) {
 
 // A reply with one call to get_weather(location="Paris"), in the format's own words.
 std::string reply_with_call(const std::string& format, bool in_reasoning) {
+  if (format == "muse_glimmer")  // after the prompt's <|start|>assistant: a message to itself, then one to the tool
+    return " to=self<|message|>Need the weather.<|eom|><|start|>assistant to=get_weather<|message|>"
+           "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"location\">Paris"
+           "</atem:parameter>\n<atem:parameter name=\"days\">3</atem:parameter>\n</atem:invoke>\n"
+           "</atem:function_calls><|eot|>";
   if (format == "gemma4")  // its thought reopened by the prompt after tool results, else the reply's own
     return std::string(in_reasoning ? "" : "<|channel>thought\n") +
            "Need the weather.\n<channel|><|tool_call>call:get_weather{location:<|\"|>Paris<|\"|>,days:3}<tool_call|>";
@@ -125,6 +130,7 @@ int main(int argc, char** argv) {
     }
     ChatOptions co;
     co.enable_thinking = c["thinking"];
+    if (c.contains("kwargs")) co.kwargs = c["kwargs"];  // chat_cases.py KWARGS: transformers was given the same
     RenderedChat r;
     if (!tools.empty() && std::string(ct->format()) == "plain") {  // calls this build cannot read back
       check(!ct->render(msgs, tools, co, &r, &err) && err.find("tool-call format") != std::string::npos,
@@ -143,6 +149,19 @@ int main(int argc, char** argv) {
       check(false, label + ": text differs at byte " + std::to_string(k) + "\n  want: " +
                        want.substr(k > 40 ? k - 40 : 0, 120) + "\n  got:  " + r.text.substr(k > 40 ? k - 40 : 0, 120));
     }
+    // A client's reasoning_effort that turns thinking off ("none", "off"), which Muse Glimmer's template takes none
+    // of: the prompt thinking off gives (its least reasoning strength), never the template's own default.
+    if (c["format"] == "muse_glimmer" && !c["thinking"].get<bool>())
+      for (const char* off : {"none", "off"}) {
+        ChatOptions co_off = co;
+        if (!co_off.kwargs.is_object()) co_off.kwargs = ojson::object();
+        co_off.kwargs["reasoning_effort"] = off;
+        RenderedChat r_off;
+        auto fresh = std::make_unique<ChatTemplate>();  // a first request, as the case's own render was
+        check(fresh->load(file, read_file(dir + "/" + name), &err, native) &&
+                  fresh->render(msgs, tools, co_off, &r_off, &err) && r_off.text == r.text,
+              label + ": reasoning_effort \"" + off + "\" renders thinking off's prompt");
+      }
     check(r.boundaries == c["boundaries"].get<std::vector<size_t>>(),
           label + ": branch points " + ojson(r.boundaries).dump() + ", expected " + c["boundaries"].dump());
     check(r.in_reasoning == c["in_reasoning"].get<bool>(), label + ": open thinking block");
@@ -154,8 +173,12 @@ int main(int argc, char** argv) {
       auto [all, lit] = occurrences(r, s);
       check(count_id(ids, id) == lit, label + ": " + s + " read as a token " + std::to_string(count_id(ids, id)) +
                                           " times, the template wrote it " + std::to_string(lit) + " times");
+      // Muse Glimmer's template breaks a client's "<|" itself ("< |"): its text holds the token's text so
+      const bool escaped = c["format"] == "muse_glimmer";
       if (c["case"] == "special tokens in content" || c["case"] == "special tokens in tools")
-        check(all > lit, label + ": the client's text holds " + s + " (the case tests nothing otherwise)");
+        check(escaped ? all == 0 && occurrences(r, "< |" + s.substr(2)).first > 0 : all > lit,
+              label + ": the client's text holds " + s + (escaped ? " as the template escapes it" : "") +
+                  " (the case tests nothing otherwise)");
     }
     check(count_id(ids, think) == occurrences(r, "<think>").first, label + ": <think> is read everywhere");
     // The same conversation with the client's special-token text taken out: the template writes the same special
@@ -236,7 +259,8 @@ int main(int argc, char** argv) {
           c["template"].get<std::string>() + ": the next turn branches where the previous conversation ended " +
               ojson(r1.boundaries).dump() + " -> " + ojson(r2.boundaries).dump());
     // Where the first user message ends: the same in both, inside the shared text, after the turn's end.
-    const std::string turn_end = std::string(ct.format()) == "gemma4" ? "<turn|>\n" : "<|im_end|>\n";
+    const std::string format = ct.format();
+    const std::string turn_end = format == "gemma4" ? "<turn|>\n" : format == "muse_glimmer" ? "<|eot|>" : "<|im_end|>\n";
     check(r1.first_user_end > turn_end.size() && r1.first_user_end == r2.first_user_end &&
               r2.text.compare(0, r1.first_user_end, r1.text, 0, r1.first_user_end) == 0 &&
               r1.text.compare(r1.first_user_end - turn_end.size(), turn_end.size(), turn_end) == 0,

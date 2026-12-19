@@ -2,7 +2,9 @@
 #include "models/vision/preprocess.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #if defined(__x86_64__) || defined(_M_X64)
@@ -13,7 +15,7 @@
 namespace flyx::models::vision {
 namespace {
 
-// Catmull-Rom / Keys cubic kernel with a = -0.5 (PIL Image.BICUBIC / PyTorch bicubic).
+// Catmull-Rom / Keys cubic kernel with a = -0.5 (PIL Image.BICUBIC / PyTorch bicubic), support 2.
 double cubic_weight(double x) {
   x = std::abs(x);
   if (x < 1.0) return ((1.5 * x - 2.5) * x) * x + 1.0;
@@ -21,23 +23,33 @@ double cubic_weight(double x) {
   return 0.0;
 }
 
+double sinc(double x) {
+  if (x == 0.0) return 1.0;
+  x *= 3.14159265358979323846;
+  return std::sin(x) / x;
+}
+
+// Lanczos kernel of three lobes, support 3.
+double lanczos3_weight(double x) { return x > -3.0 && x < 3.0 ? sinc(x) * sinc(x / 3.0) : 0.0; }
+
 struct TapSpan {
   int start = 0;
   int count = 0;
   int offset = 0;
 };
 
-struct BicubicTaps {
+struct ResampleTaps {
   std::vector<TapSpan> spans;
   std::vector<double> weights;
 };
 
-BicubicTaps build_bicubic_taps(int src_len, int dst_len, bool byte_output) {
-  BicubicTaps out;
+// Each output pixel's taps of `kernel` (zero past `radius`), stretched over the source when downsampling.
+ResampleTaps build_taps(int src_len, int dst_len, bool byte_output, double (*kernel)(double), double radius) {
+  ResampleTaps out;
   out.spans.resize(static_cast<size_t>(dst_len));
   const double scale = double(src_len) / double(dst_len);
   const double filter_scale = scale > 1.0 ? scale : 1.0;  // antialias when downsampling
-  const double support = 2.0 * filter_scale;
+  const double support = radius * filter_scale;
   out.weights.reserve(static_cast<size_t>(dst_len) * static_cast<size_t>(std::ceil(2.0 * support) + 2));
   for (int o = 0; o < dst_len; ++o) {
     const double center = (double(o) + 0.5) * scale - 0.5;
@@ -51,7 +63,7 @@ BicubicTaps build_bicubic_taps(int src_len, int dst_len, bool byte_output) {
     double sum = 0.0;
     for (int i = 0; i < count; ++i) {
       const int idx = std::min(src_len - 1, left + i);
-      const double wi = cubic_weight((double(idx) - center) / filter_scale);
+      const double wi = kernel((double(idx) - center) / filter_scale);
       w[i] = wi;
       sum += wi;
     }
@@ -75,7 +87,7 @@ inline float round_clamp_u8(double v) noexcept {
 }
 
 template <bool ByteOut>
-void bicubic_horiz_pass(const uint8_t* src, int sw, int sh, int dw, const TapSpan* xspans, const double* xw_all,
+void horiz_pass(const uint8_t* src, int sw, int sh, int dw, const TapSpan* xspans, const double* xw_all,
                         float* tmp) {
   const size_t sstride = size_t(sw) * 3;
   const size_t dstride = size_t(dw) * 3;
@@ -174,7 +186,7 @@ void bicubic_horiz_pass(const uint8_t* src, int sw, int sh, int dw, const TapSpa
   }
 }
 
-void bicubic_vert_tile(const float* tmp, size_t row_floats, size_t col_off, const TapSpan& t, const double* tw, int n3,
+void vert_tile(const float* tmp, size_t row_floats, size_t col_off, const TapSpan& t, const double* tw, int n3,
                        double* acc) {
   const float* p0 = tmp + size_t(t.start) * row_floats + col_off;
   const double w0 = tw[0];
@@ -264,22 +276,25 @@ inline void copy_u8_lut_row(const uint8_t* srow, int n, const float lut[3][256],
 
 }  // namespace
 
-std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw, int dh, bool byte_output) {
+namespace {
+
+std::vector<float> resize_rgb(const uint8_t* src, int sw, int sh, int dw, int dh, bool byte_output,
+                              double (*kernel)(double), double radius) {
   if (sw == dw && sh == dh) {
     std::vector<float> out(size_t(dw) * size_t(dh) * 3);
     for (size_t i = 0; i < out.size(); ++i) out[i] = float(src[i]);
     return out;
   }
   // Horizontal pass: [sh, sw, 3] -> [sh, dw, 3].
-  const BicubicTaps x_taps = build_bicubic_taps(sw, dw, byte_output);
+  const ResampleTaps x_taps = build_taps(sw, dw, byte_output, kernel, radius);
   std::vector<float> tmp(size_t(sh) * size_t(dw) * 3);
   if (byte_output) {
-    bicubic_horiz_pass<true>(src, sw, sh, dw, x_taps.spans.data(), x_taps.weights.data(), tmp.data());
+    horiz_pass<true>(src, sw, sh, dw, x_taps.spans.data(), x_taps.weights.data(), tmp.data());
   } else {
-    bicubic_horiz_pass<false>(src, sw, sh, dw, x_taps.spans.data(), x_taps.weights.data(), tmp.data());
+    horiz_pass<false>(src, sw, sh, dw, x_taps.spans.data(), x_taps.weights.data(), tmp.data());
   }
   // Vertical pass: [sh, dw, 3] -> [dh, dw, 3], tiled along x so the accumulator stays in L1 and row reads are stride-1.
-  const BicubicTaps y_taps = build_bicubic_taps(sh, dh, byte_output);
+  const ResampleTaps y_taps = build_taps(sh, dh, byte_output, kernel, radius);
   std::vector<float> out(size_t(dh) * size_t(dw) * 3);
   const TapSpan* yspans = y_taps.spans.data();
   const double* yw_all = y_taps.weights.data();
@@ -293,7 +308,7 @@ std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw
     for (int x0 = 0; x0 < dw; x0 += kTile) {
       const int n3 = std::min(kTile, dw - x0) * 3;
       const size_t col_off = size_t(x0) * 3;
-      bicubic_vert_tile(tmp.data(), row_floats, col_off, t, tw, n3, acc);
+      vert_tile(tmp.data(), row_floats, col_off, t, tw, n3, acc);
       float* dst = drow + col_off;
       if (byte_output) {
         for (int k = 0; k < n3; ++k) dst[k] = round_clamp_u8(acc[k]);
@@ -303,6 +318,16 @@ std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw
     }
   }
   return out;
+}
+
+}  // namespace
+
+std::vector<float> resize_bicubic_rgb(const uint8_t* src, int sw, int sh, int dw, int dh, bool byte_output) {
+  return resize_rgb(src, sw, sh, dw, dh, byte_output, cubic_weight, 2.0);
+}
+
+std::vector<float> resize_lanczos_rgb(const uint8_t* src, int sw, int sh, int dw, int dh, bool byte_output) {
+  return resize_rgb(src, sw, sh, dw, dh, byte_output, lanczos3_weight, 3.0);
 }
 
 bool smart_resize_dims(int h, int w, int factor, int64_t min_pixels, int64_t max_pixels,
@@ -581,6 +606,136 @@ bool Inkling2VisionAdapter::preprocess(const interfaces::RgbImage& img, int max_
   out->grid_thw = {1, rows * M, cols * M};
   out->cu_seqlens = {0, out->n_patches};
   out->tokens.assign(out->n_embeds, p_.placeholder_token);
+  return true;
+}
+
+namespace {
+
+// The order Hugging Face's smart_resize meets its candidate grids in: list(set(product(...))) of 2-tuples of small
+// ints, CPython's (3.8+, 64-bit): each tuple's xxHash-based hash places it in a set of 8 slots (no resize at 4
+// entries), probing i = 5i + 1 + perturb with perturb shifted by 5; the set is read slot by slot.  Candidates equally
+// near the image's aspect ratio keep the first in this order, so the grid an image gets depends on it.
+class PySetOfPairs {
+ public:
+  void add(int64_t a, int64_t b) {
+    const uint64_t hash = pair_hash(uint64_t(a), uint64_t(b));
+    uint64_t perturb = hash;
+    size_t i = size_t(hash & 7u);
+    while (used_[i]) {
+      if (slots_[i][0] == a && slots_[i][1] == b) return;
+      perturb >>= 5;
+      i = size_t((i * 5 + 1 + perturb) & 7u);
+    }
+    used_[i] = true;
+    slots_[i] = {a, b};
+  }
+  template <class F>
+  void each(F f) const {
+    for (size_t i = 0; i < 8; ++i)
+      if (used_[i]) f(slots_[i][0], slots_[i][1]);
+  }
+
+ private:
+  static uint64_t rotl31(uint64_t x) { return (x << 31) | (x >> 33); }
+  static uint64_t pair_hash(uint64_t a, uint64_t b) {  // CPython's tuplehash; a small int hashes to itself
+    constexpr uint64_t p1 = 11400714785074694791ull, p2 = 14029467366897019727ull, p5 = 2870177450012600261ull;
+    uint64_t acc = p5;
+    for (uint64_t lane : {a, b}) acc = rotl31(acc + lane * p2) * p1;
+    acc += 2u ^ (p5 ^ 3527539ull);
+    return acc == ~uint64_t(0) ? 1546275796ull : acc;
+  }
+  bool used_[8] = {};
+  std::array<int64_t, 2> slots_[8] = {};
+};
+
+}  // namespace
+
+bool muse_glimmer_grid(int h, int w, int factor, int max_tokens, int* cells_h, int* cells_w, std::string* err) {
+  if (h <= 0 || w <= 0 || factor <= 0 || max_tokens <= 0) {
+    if (err) *err = "invalid image dimensions";
+    return false;
+  }
+  double ideal_h = double(h) / factor, ideal_w = double(w) / factor;
+  const double ratio = ideal_w / ideal_h;
+  if (ideal_h * ideal_w > max_tokens) {
+    ideal_h = std::pow(max_tokens / ratio, 0.5);
+    ideal_w = ideal_h * ratio;
+  }
+  const double aspect = double(h) / double(w);
+  PySetOfPairs candidates;
+  for (double ch : {std::floor(ideal_h), std::ceil(ideal_h)})
+    for (double cw : {std::floor(ideal_w), std::ceil(ideal_w)}) candidates.add(int64_t(ch), int64_t(cw));
+  bool found = false;
+  int64_t best_h = 0, best_w = 0;
+  double best_off = 0;
+  candidates.each([&](int64_t ch, int64_t cw) {
+    if (ch < 1 || cw < 1 || ch * cw > max_tokens) return;
+    const double off = std::abs(double(ch) / double(cw) - aspect);
+    if (!found || off < best_off) found = true, best_h = ch, best_w = cw, best_off = off;
+  });
+  if (!found) {  // none of at least one cell a side within max_tokens: the nearest, at least one cell a side
+    best_h = std::max<int64_t>(1, int64_t(std::nearbyint(ideal_h)));
+    best_w = std::max<int64_t>(1, int64_t(std::nearbyint(ideal_w)));
+  }
+  if (best_h > INT32_MAX / factor || best_w > INT32_MAX / factor || best_h * best_w > max_tokens) {
+    if (err) *err = "image too long and thin for its grid of patches";
+    return false;
+  }
+  *cells_h = int(best_h);
+  *cells_w = int(best_w);
+  return true;
+}
+
+bool MuseGlimmerVisionAdapter::preprocess(const interfaces::RgbImage& img, int max_tokens_budget,
+                                          interfaces::PreparedMedia* out, std::string* err) const {
+  *out = {};
+  if (img.width <= 0 || img.height <= 0 || img.rgb.size() / 3 < size_t(img.width) * size_t(img.height)) {
+    if (err) *err = "invalid RGB image buffer";
+    return false;
+  }
+  const int P = p_.patch_size, M = p_.merge_size, cell = P * M;
+  const int budget = max_tokens_budget > 0 ? std::min(max_tokens_budget, p_.max_tokens) : p_.max_tokens;
+  int cells_h = 0, cells_w = 0;
+  if (!muse_glimmer_grid(img.height, img.width, cell, budget, &cells_h, &cells_w, err)) return false;
+  const int rh = cells_h * cell, rw = cells_w * cell;
+  std::vector<float> resized;  // exact integers in [0, 255]; none where the image is the grid's size already
+  if (rh != img.height || rw != img.width) resized = resize_lanczos_rgb(img.rgb.data(), img.width, img.height, rw, rh, true);
+  const int grid_h = cells_h * M, grid_w = cells_w * M;
+  const int n_patches = grid_h * grid_w, n_embeds = cells_h * cells_w;
+  const size_t pp = size_t(P) * size_t(P);
+  const int slice_dim = 3 * P * P, patch_dim = 2 * slice_dim;
+  float lut[3][256];
+  for (int c = 0; c < 3; ++c)
+    for (int v = 0; v < 256; ++v) lut[c][v] = (float(v) / 255.f - p_.mean[size_t(c)]) / p_.std[size_t(c)];
+  out->patches.resize(size_t(n_patches) * size_t(patch_dim));
+  for_each_merged_patch(cells_h, cells_w, M, P, out->patches.data(), patch_dim, [&](int y0, int x0, float* dst) {
+    for (int py = 0; py < P; ++py) {
+      float* d0 = dst + size_t(py) * size_t(P);
+      const size_t at = size_t(y0 + py) * size_t(rw) + size_t(x0);
+      if (resized.empty()) {
+        copy_u8_lut_row(img.rgb.data() + at * 3, P, lut, d0, d0 + pp, d0 + 2 * pp);
+      } else {
+        const float* src = resized.data() + at * 3;
+        for (int px = 0; px < P; ++px, src += 3) {
+          d0[px] = lut[0][int(src[0])];
+          d0[pp + size_t(px)] = lut[1][int(src[1])];
+          d0[2 * pp + size_t(px)] = lut[2][int(src[2])];
+        }
+      }
+    }
+    std::memcpy(dst + slice_dim, dst, size_t(slice_dim) * sizeof(float));  // the second frame: the same image
+  });
+  out->n_patches = n_patches;
+  out->patch_dim = patch_dim;
+  out->grid_thw = {1, grid_h, grid_w};
+  out->cu_seqlens = {0, n_patches};
+  out->n_embeds = n_embeds;
+  out->tokens.reserve(size_t(n_embeds) + 2);
+  out->tokens.push_back(p_.start_token);
+  out->tokens.insert(out->tokens.end(), size_t(n_embeds), p_.patch_token);
+  out->tokens.push_back(p_.end_token);
+  out->embed_offsets.resize(size_t(n_embeds));
+  for (int i = 0; i < n_embeds; ++i) out->embed_offsets[size_t(i)] = i + 1;
   return true;
 }
 

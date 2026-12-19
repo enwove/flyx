@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <utility>
 #if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
 #include <emmintrin.h>
 #define FLYX_CALLS_SSE2 1
@@ -687,6 +688,64 @@ bool read_xml_call(const std::string& body, const std::vector<ojson>* tools, Too
     std::string v = body.substr(q + 1, end - q - 1);
     if (!v.empty() && v.front() == '\n') v.erase(0, 1);
     if (!v.empty() && v.back() == '\n') v.pop_back();
+    out->arguments[key] = typed_value(v, find_param_schema(tools, out->name, key));
+    pos = next_pos;
+  }
+  return true;
+}
+
+namespace {
+
+// The escapes Muse Glimmer's template writes a name with (its esc_attr), undone.
+std::string xml_unescape(std::string_view s) {
+  static constexpr std::pair<std::string_view, char> kEscapes[] = {
+      {"&amp;", '&'}, {"&quot;", '"'}, {"&#39;", '\''}, {"&lt;", '<'}, {"&gt;", '>'}};
+  std::string out;
+  for (size_t i = 0; i < s.size();) {
+    bool escape = false;
+    if (s[i] == '&')
+      for (const auto& [text, c] : kEscapes)
+        if (s.substr(i).starts_with(text)) {
+          out += c;
+          i += text.size();
+          escape = true;
+          break;
+        }
+    if (!escape) out += s[i++];
+  }
+  return out;
+}
+
+}  // namespace
+
+bool read_atem_call(const std::string& body, const std::vector<ojson>* tools, ToolCall* out) {
+  constexpr std::string_view kInvoke = "<atem:invoke name=\"", kParam = "<atem:parameter name=\"",
+                             kParamEnd = "</atem:parameter>", kInvokeEnd = "</atem:invoke>", kNameEnd = "\">";
+  const size_t i = body.find(kInvoke);
+  if (i == std::string::npos) return false;
+  const size_t n = body.find(kNameEnd, i + kInvoke.size());
+  if (n == std::string::npos) return false;
+  out->name = xml_unescape(std::string_view(body).substr(i + kInvoke.size(), n - i - kInvoke.size()));
+  if (out->name.empty()) return false;
+  out->arguments = ojson::object();
+  size_t limit = body.find(kInvokeEnd, n);
+  if (limit == std::string::npos) limit = body.size();
+  for (size_t pos = n + kNameEnd.size(); pos < limit;) {
+    const size_t p = body.find(kParam, pos);
+    if (p == std::string::npos || p >= limit) break;
+    const size_t q = body.find(kNameEnd, p + kParam.size());
+    if (q == std::string::npos || q >= limit) return false;
+    const std::string key = xml_unescape(std::string_view(body).substr(p + kParam.size(), q - p - kParam.size()));
+    size_t end = body.find(kParamEnd, q);
+    size_t next_pos;
+    if (end != std::string::npos && end <= limit) {
+      next_pos = end + kParamEnd.size();
+    } else {  // a value never closed: up to the next parameter or the call's end
+      const size_t next = body.find(kParam, q);
+      end = (next != std::string::npos && next < limit) ? next : limit;
+      next_pos = end;
+    }
+    const std::string v = body.substr(q + kNameEnd.size(), end - q - kNameEnd.size());
     out->arguments[key] = typed_value(v, find_param_schema(tools, out->name, key));
     pos = next_pos;
   }

@@ -330,9 +330,11 @@ void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, const Kern
   head_gemm(h, v, n, ko, nullptr);
 }
 
-// A block drafter's rows (tok) embedded from the target's table, then its norm where it has one: out (tmp: scratch).
-void embed_block_rows(const EmbedBlock& E, const int* tok, float* tmp, float* out, int H, int B, cudaStream_t st) {
-  if (E.has_norm) {
+// A block drafter's rows (tok) embedded from the target's table, then its norm where it has one and the drafter
+// takes it (raw: a DFlash of a target with a normed embedding reads the table's rows alone): out (tmp: scratch).
+void embed_block_rows(const EmbedBlock& E, const int* tok, float* tmp, float* out, int H, int B, cudaStream_t st,
+                      bool raw) {
+  if (E.has_norm && !raw) {
     embed_tokens(E, tok, tmp, B, st);
     rmsnorm(tmp, H, E.norm.w, E.norm.offset, E.norm.eps, out, H, B, H, st);
   } else {
@@ -511,7 +513,7 @@ void draft_block(flyx_seq* s, const DFlashBlock& b, int width, const Launch& L, 
   const int H = b.hidden;
   cudaStream_t st = L.st;
   build_rows(s->P, nullptr, b.mask_token, s->dtok, B, st);
-  embed_block_rows(E, s->dtok, df.dh, df.dx, H, B, st);
+  embed_block_rows(E, s->dtok, df.dh, df.dx, H, B, st, b.embed_raw);
   // Selector hidden projection (when present and not unit_hid):
   // - Q8_0 on L.side->st with glu_inputs(side_scratch) overlaps draft_head_pick with disjoint scratch (q8_glu +
   //   side_parts/side_count vs draft_head_pick's planes + q8).
@@ -4860,7 +4862,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
     for (int a = 0; a < n; a += FLYX_MAX_ROWS) {
       const int k = std::min(FLYX_MAX_ROWS, n - a);
       head_logits(h, rv, a, k, s->m->opt.kernels, false, s->m->opt.fusion);
-      if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, k, h.softcap, st);
+      if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(rv.logits, V, V, k, h.softcap, st, h.logit_scale);
       if (ps.pen) penalize_rows(rv.logits, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
       choose_rows(rv.logits, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
                   rv.b.choice + a, st, tree, a);  // the mask is the round's first row's
@@ -4874,7 +4876,7 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   // When last_only is set (prefill head), plan.cpp copies rv.b.h into s->head_h for prompt-end replay, so keep the
   // non-fused head_norm -> rv.b.h path there; decode rounds (last_only=false) take the fused Q8 head path.
   head_logits(h, rv, r0, n, s->m->opt.kernels, residual16(ps), s->m->opt.fusion && !last_only);
-  if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, n, h.softcap, st);
+  if (h.softcap > 0.f || h.logit_scale != 1.f) softcap_rows(rv.logits, V, V, n, h.softcap, st, h.logit_scale);
   // Penalties first (a request that has one): in a round, row r was given the
   // drafts before it, which count as the reply for it.
   // A tree's row: its ancestors' drafts, its depth's position.

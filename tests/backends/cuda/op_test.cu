@@ -228,6 +228,8 @@ void run_shard_blocks() {
   test_vision_rope_2d();
   test_vision_attention();
   test_vision_avg_pool();
+  test_vision_windows();
+  test_vision_interleave();
   test_embed_scatter();
   test_mrope();
 }

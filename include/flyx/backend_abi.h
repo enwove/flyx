@@ -192,7 +192,11 @@ extern "C" {
  * decode. */
 /* ABI 132: the DV drafter removed: its two block kinds with their structs and tree enum, its canvas state kind, and
  * flyx_state::slots / topk / rank (the canvas's alone). */
-#define FLYX_BACKEND_ABI_VERSION 132u
+/* ABI 133 (Muse Glimmer): FLYX_GATE_SEPARATE with flyx_attn_block::gate_w, FLYX_ROPE_INTERLEAVED; the vision
+ * blocks' FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO, flyx_vit_attn_block::window (in place of pad1),
+ * FLYX_VMERGE_SPATIAL_INTERLEAVE and flyx_vision_merge_block's fc2_out, act2, fc3 / fc3_b and out_norm;
+ * flyx_head_block::logit_scale (in place of pad0) and flyx_dflash2_block::embed_raw. */
+#define FLYX_BACKEND_ABI_VERSION 133u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -460,11 +464,14 @@ typedef struct {
  * the one its file has; nobody reorders a tensor on the host, a backend
  * reads (or uploads) it as it is. */
 
-/* The rows of a gated attention's q weight (2 * n_heads * head_dim of them). */
+/* The rows of a gated attention's q weight (2 * n_heads * head_dim of them; with FLYX_GATE_SEPARATE n_heads * head_dim,
+ * the gate's rows in flyx_attn_block::gate_w). */
 typedef enum {
   FLYX_GATE_NONE = 0,               /* no output gate: n_heads * head_dim rows */
   FLYX_GATE_AFTER_Q = 1,            /* every head's q, then every head's gate */
-  FLYX_GATE_PER_HEAD = 2            /* a head's q, then its gate, head after head (Qwen3.5 checkpoints, GGUF) */
+  FLYX_GATE_PER_HEAD = 2,           /* a head's q, then its gate, head after head (Qwen3.5 checkpoints, GGUF) */
+  FLYX_GATE_SEPARATE = 3            /* ABI 133: q's weight n_heads * head_dim rows, the gate's a weight of its own
+                                     * (flyx_attn_block::gate_w; Muse Glimmer's GGUF) */
 } flyx_gate_layout;
 
 /* The key head value head v of a gated delta net reads, r = nv / nk value
@@ -554,7 +561,11 @@ typedef struct {
  * rotated, pair i (dims i and i + head_dim / 2) at theta^(-2i / head_dim) for i < rot_dim / 2 and not rotated past
  * it: rot_dim dims turn, at the frequencies the whole head would give them; without YaRN and without 3D sections
  * (the backends refuse either beside it).  ops/rope/ref.h (proportional_inv_freq). */
-typedef enum { FLYX_ROPE_PLAIN = 0, FLYX_ROPE_PROPORTIONAL = 1 } flyx_rope_kind;
+typedef enum { FLYX_ROPE_PLAIN = 0, FLYX_ROPE_PROPORTIONAL = 1, FLYX_ROPE_INTERLEAVED = 2 } flyx_rope_kind;
+/* ABI 133: INTERLEAVED (q and k rows as llama.cpp's converters store a head, e.g. Muse Glimmer's GGUF): the first
+ * rot_dim dims, adjacent dims 2i and 2i + 1 rotated as pair i, at theta^(-2i / rot_dim): PLAIN's rotation of the same
+ * head with its dims in the other order (ops/rope/ref.h rope_interleaved); without YaRN, 3D sections, v from k, an
+ * indexer or adapters on q and k. */
 
 /* ABI 77: YaRN rotary frequency scaling (Peng et al., 2023) on an attention block's rotary dims.
  * Inactive when factor <= 1.0 (zero-initialized: plain RoPE).  When active, pair i of [0, rot_dim / 2) blends
@@ -574,8 +585,9 @@ typedef struct {
 /* x += o(attention(rope(q_norm(q)), rope(k_norm(k)), v) [* sigmoid(gate)]) with
  * q, k, v projections of norm(x); per head, causal over the sequence, keys
  * and values from its cache.  gate: the q weight also holds the gate's rows
- * (flyx_gate_layout).  Rotary (theta) on the first rot_dim dims of each
- * head, halves rotated.  q_norm and k_norm may be none (w -1: Llama's heads
+ * (flyx_gate_layout), or gate_w does (FLYX_GATE_SEPARATE).  Rotary (theta)
+ * as rope_kind says (PLAIN: the first rot_dim dims of each head, halves
+ * rotated).  q_norm and k_norm may be none (w -1: Llama's heads
  * go to the rotary as projected).  A backend built before
  * fails on such a block ("weight -1 missing": CUDA's at open, cpu_ref's in
  * the first pass) rather than computing anything else, so the ABI kept its
@@ -623,6 +635,10 @@ typedef struct {
   int32_t has_post_norm;
   int32_t kv_shared;
   flyx_norm post_norm;
+  /* ABI 133 (Muse Glimmer): gate_w, the output gate's weight [n_heads * head_dim, hidden] where gate is
+   * FLYX_GATE_SEPARATE (read only then; q's weight holds q's rows alone), without adapters beside it. */
+  int32_t gate_w;
+  int32_t pad1;
 } flyx_attn_block;
 
 /* Gated delta net, as ops/ops.h: from h = norm(x), mixed = qkv(h) through
@@ -679,15 +695,18 @@ typedef struct {
   flyx_norm per_layer_norm;
 } flyx_mlp_block;
 
-/* logits = w(norm(x)), optional softcapping (cap * tanh(logit / cap) when softcap > 0, ABI 45),
- * optional truncation to vocab_out unpadded tokens (0 = vocab, ABI 45), then token choice per row. */
+/* logits = w(norm(x)), scaled by logit_scale (ABI 133; 0 = 1), optional softcapping (cap * tanh(logit / cap) when
+ * softcap > 0, ABI 45, of the scaled logit), optional truncation to vocab_out unpadded tokens (0 = vocab, ABI 45),
+ * then token choice per row. */
 typedef struct {
   int32_t hidden, vocab;
   flyx_norm norm;
   int32_t w;                           /* [vocab, hidden]; the embedding's table when tied */
   int32_t vocab_out;                   /* ABI 45: unpadded vocab exposed to sampling (0 = vocab) */
   float softcap;                       /* ABI 45: final logit softcap (0 = none) */
-  int32_t pad0;
+  float logit_scale;                   /* ABI 133: every logit times this before the softcap (0: 1; Muse Glimmer's
+                                        * logit_scale).  The target's logits take it; a drafter that borrows the head
+                                        * drafts from w alone, as it does past the softcap. */
   /* ABI 92: the head's own adapter (a PEFT adapter: --lora), logits = w h + scale b (a h) before the softcap, a
    * [rank, hidden], b [vocab, rank] (every row of w's, the padding's too).  The target's logits take it; a drafter
    * that borrows this head may draft from w alone (its drafts, never the tokens decoding gives).  rank 0: none. */
@@ -754,6 +773,9 @@ typedef struct {
   int32_t draft_from;                  /* ABI 49: the block's first row that drafts: 1, or 0 (the anchor's) */
   int32_t q8_weights;                  /* ABI 49: beside float target weights, 0: backend chooses, 1: request Q8_0 */
   int32_t causal;                      /* ABI 80: nonzero, the block's rows attend causally (see above) */
+  int32_t embed_raw;                   /* ABI 133: nonzero, the block's rows are the embed block's table rows without
+                                        * its norm (has_norm), as a DFlash drafter of a target with a normed embedding
+                                        * (Muse Glimmer's) reads them */
 } flyx_dflash2_block;
 
 /* A DFlash2 layer: attention (q, k, v, o; q/k norms; rotary on all dims) and
@@ -887,7 +909,9 @@ typedef enum {
   FLYX_VPOS_ADD_FIXED = 1,   /* pos_w [N, hidden] added directly row-by-row */
   FLYX_VPOS_BILINEAR_2D = 2, /* pos_w [pos_grid_h * pos_grid_w, hidden] bilinearly interpolated (align_corners=1)
                               * and ordered into spatial-merge blocks of merge_size x merge_size */
-  FLYX_VPOS_BILINEAR_HALF_PIXEL = 3 /* half-pixel centers with border clamping */
+  FLYX_VPOS_BILINEAR_HALF_PIXEL = 3, /* half-pixel centers with border clamping */
+  FLYX_VPOS_BILINEAR_HALF_PIXEL_ZERO = 4 /* ABI 133: half-pixel centers, a tap outside the table 0 (zero padding:
+                                          * Muse Glimmer's grid_sample) */
 } flyx_vpos_kind;
 
 typedef enum {
@@ -899,7 +923,9 @@ typedef enum {
 typedef enum {
   FLYX_VMERGE_NONE = 0,
   FLYX_VMERGE_SPATIAL_CONCAT = 1, /* merge_size^2 consecutive rows concatenated -> [N / m^2, hidden * m^2] */
-  FLYX_VMERGE_AVG_POOL_2D = 2     /* 2D average pool merge_size x merge_size per grid -> [N / m^2, hidden] */
+  FLYX_VMERGE_AVG_POOL_2D = 2,    /* 2D average pool merge_size x merge_size per grid -> [N / m^2, hidden] */
+  FLYX_VMERGE_SPATIAL_INTERLEAVE = 3 /* ABI 133: merge_size^2 consecutive rows interleaved channel by channel ->
+                                      * [N / m^2, hidden * m^2], out[c * m^2 + j] = row j's c (Muse Glimmer) */
 } flyx_vmerge_kind;
 
 /* Patch embedding linear (single weight or split temporal pair W0|W1 as in GGUF mmproj),
@@ -936,7 +962,11 @@ typedef struct {
   int32_t q_b, k_b, v_b;     /* split biases (-1 = none) */
   int32_t o, o_b;            /* [hidden, nh*hd] & [hidden] (-1 = none) */
   int32_t layer_scale;       /* optional [hidden] residual scale (-1 = none) */
-  int32_t pad1;
+  /* ABI 133 (Muse Glimmer): window > 0, a patch attends only to the patches of its window x window tile of the
+   * image's patch grid (tiles from the grid's top-left corner, partial ones at its right and bottom edges), by the
+   * patches' (h, w) coordinates (spatial-merge order, merge_size), without class rows; 0: to the whole image (its
+   * cu_seqlens segment).  ops/vision/ref.h vision_window_order. */
+  int32_t window;
 } flyx_vit_attn_block;
 
 /* ViT FFN: x += [layer_scale *] fc2(act(fc1(h)) [* up]) where h = norm(x). */
@@ -964,7 +994,15 @@ typedef struct {
   int32_t pad0;
   flyx_vnorm norm;           /* post_ln (w = -1: none) */
   int32_t fc1, fc1_b;        /* [fc1_out, merged_dim] & [fc1_out] (-1 if fc1_out == 0) */
-  int32_t fc2, fc2_b;        /* [out_hidden, fc1_out or merged_dim] & [out_hidden] (-1 = none) */
+  int32_t fc2, fc2_b;        /* [out_hidden, fc1_out or merged_dim] & [out_hidden] (-1 = none); with a third
+                              * linear, [fc2_out, fc1_out] & [fc2_out] */
+  /* ABI 133 (Muse Glimmer): fc2_out > 0, a third linear after fc1 and fc2, out = out_norm(fc3(act2(fc2(...)))):
+   * fc3 [out_hidden, fc2_out] & [out_hidden] (fc3_b -1: none), out_norm over out_hidden (w = -1: none); 0 (as
+   * zero-initialized): fc2 the last, act2, fc3, fc3_b and out_norm unread. */
+  int32_t fc2_out;
+  int32_t act2;              /* flyx_vact_kind between fc2 and fc3 */
+  int32_t fc3, fc3_b;
+  flyx_vnorm out_norm;
 } flyx_vision_merge_block;
 
 /* Relative-position-bias attention with per-query sink, Q/K/R L2 clipping, no-gamma V RMSNorm,
