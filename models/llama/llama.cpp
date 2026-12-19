@@ -136,8 +136,9 @@ bool Llama::build(const ModelFile& file, const ModelOptions& o, std::string* err
   // MiniCPM5-1B's next tokens move visibly with an FP8 cache (KL 0.0064, top-1 97.2%): binary16 unless
   // the caller asks for FP8.
   kv_fp8_by_default_ = qwen3;
-  // llama.cpp's converter permutes a Llama's q and k rows for its interleaved rotary pairs, a layout no backend
-  // reads; python/convert keeps the checkpoint's.
+  // llama.cpp's converter permutes a Llama's q and k rows for its interleaved rotary pairs.  The backends read that
+  // layout (FLYX_ROPE_INTERLEAVED, Muse Glimmer's), but no Llama GGUF description has been written with it and checked
+  // against transformers; python/convert keeps the checkpoint's.
   if (GgufMeta::is(file) && !qwen3)
     return *err = "a Llama GGUF file (q and k rows in llama.cpp's interleaved order) is not read; convert the "
                   "checkpoint with python/convert",

@@ -13,6 +13,7 @@
 #include "models/gpt_oss/gpt_oss.h"
 #include "models/inkling2/inkling2.h"
 #include "models/llama/llama.h"
+#include "models/muse_glimmer/muse_glimmer.h"
 #include "models/qwen35/qwen35.h"
 #include "models/qwen4exp/qwen4exp.h"
 
@@ -302,6 +303,18 @@ flyx_lora Tables::lora(const CompanionLora& l, const std::string& name, std::vec
   return a;
 }
 
+void Tables::add_f32(const std::string& name, std::vector<float> values) {
+  if (has(name)) throw std::runtime_error(name + ": the model names a tensor of its own that it already has");
+  const std::vector<float>& kept = owned_.emplace_back(std::move(values));
+  flyx_tensor_view v{};
+  v.dtype = FLYX_DT_F32;
+  v.ndim = 1;
+  v.shape[0] = int64_t(kept.size());
+  v.data = kept.data();
+  v.nbytes = uint64_t(kept.size()) * sizeof(float);
+  add_view(name, v);
+}
+
 // llama.cpp's converter writes two matrices that read the same input as one, their rows one after the other
 // (ggml-org/llama.cpp#31028, #32102: [a | b] along the output rows), from an unquantized checkpoint: a GDN layer's
 // attn_qkv and attn_gate as attn_qkv_gate, ssm_beta and ssm_alpha as ssm_beta_alpha, a dense MLP's ffn_gate and
@@ -484,7 +497,8 @@ int Tables::head_block(int hidden, int vocab, int embed_block_idx, double norm_o
 
 int Tables::attn_block(const std::string& prefix, const AttnBlockSpec& s, const NameFn& n) {
   const int H = s.hidden, q = s.n_heads * s.head_dim, kv = s.n_kv * s.head_dim;
-  const int q_rows = (s.gate == FLYX_GATE_NONE ? 1 : 2) * q;
+  // q's weight holds the gate's rows too, except where the gate has a weight of its own ("attn.gate")
+  const int q_rows = (s.gate == FLYX_GATE_NONE || s.gate == FLYX_GATE_SEPARATE ? 1 : 2) * q;
   flyx_state st{};
   st.kind = FLYX_STATE_KV;
   st.draft = s.draft;
@@ -507,6 +521,7 @@ int Tables::attn_block(const std::string& prefix, const AttnBlockSpec& s, const 
     throw std::logic_error("an attention block reading another's K/V with a k or v of its own");
   a.norm = norm(n(prefix + "in_norm"), H, s.norm_offset, s.eps);
   a.q = weight(n(prefix + "attn.q"), {q_rows, H});
+  a.gate_w = s.gate == FLYX_GATE_SEPARATE ? weight(n(prefix + "attn.gate"), {q, H}) : -1;
   a.k = shared ? -1 : weight(n(prefix + "attn.k"), {kv, H});
   a.v = shared || s.v_from_k ? -1 : weight(n(prefix + "attn.v"), {kv, H});
   a.o = weight(n(prefix + "attn.o"), {H, q});
@@ -603,6 +618,7 @@ constexpr ArchEntry kArchitectures[] = {
     {"inkling2_loop", inkling2::open, true, true, true, nullptr},
     {"gpt-oss", gpt_oss::open, true, false, false, nullptr},
     {"gemma4", gemma4::open, true, false, false, nullptr},
+    {"muse-glimmer", muse_glimmer::open, true, true, false, nullptr},
 };
 
 // Other names a GGUF's general.architecture gives a model one of the entries above reads, as llama.cpp names a

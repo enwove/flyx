@@ -325,14 +325,16 @@ int byte_token_value(std::string_view s) {
 // (SentencePiece's BPE: tokens as text with spaces written U+2581, the bytes as tokens <0x00>..<0xFF>; llama.cpp's
 // converter for Gemma 4 writes it, with add_bos_token.  A raw prompt takes transformers' tokens all the same, which
 // begin with no <bos> (the chat template writes it): the model's .flyx and GGUF files give it the same tokens).
+// A gpt2 file's add_bos_token is its tokenizer's post-processor (Muse Glimmer's TemplateProcessing puts
+// <|begin_of_text|> before every text): a raw prompt begins with the bos token, the .flyx file's prefix_ids.
 void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* out) {
   const std::string model = meta.value("tokenizer.ggml.model", "");
   const bool metaspace = model == "gemma4";
   if (model != "gpt2" && !metaspace) invalid("unsupported GGUF tokenizer model (need gpt2 or gemma4 BPE)");
-  for (const char* key : {"tokenizer.ggml.add_bos_token", "tokenizer.ggml.add_eos_token",
-                          "tokenizer.ggml.add_prefix_space", "tokenizer.ggml.clean_spaces"})
-    if (meta.value(key, false) && !(metaspace && std::string_view(key) == "tokenizer.ggml.add_bos_token"))
-      invalid(std::string("unsupported GGUF tokenizer option ") + key);
+  for (const char* key :
+       {"tokenizer.ggml.add_eos_token", "tokenizer.ggml.add_prefix_space", "tokenizer.ggml.clean_spaces"})
+    if (meta.value(key, false)) invalid(std::string("unsupported GGUF tokenizer option ") + key);
+  const bool bos_prefix = !metaspace && meta.value("tokenizer.ggml.add_bos_token", false);
   if (!raw.seen_tokens || !raw.seen_types || !raw.seen_merges)
     invalid("GGUF tokenizer without tokens, token types or merges");
   if (!raw.has_tokens || raw.tokens.empty() || !raw.has_types || raw.types.size() != raw.tokens.size())
@@ -598,7 +600,10 @@ void tokenizer(const json& meta, const RawTokenizer& raw, ModelFile::Contents* o
     const std::string k = kind;
     if (k != "bos") stop(id);
     if (k == "bos" || k == "eos") out->header["chat"][k + "_token"] = std::string(raw.tokens[size_t(id)]);
+    if (k == "bos" && bos_prefix) out->header["tokenizer"]["prefix_ids"] = json::array({id});
   }
+  if (bos_prefix && !meta.contains("tokenizer.ggml.bos_token_id"))
+    invalid("GGUF tokenizer with add_bos_token but no bos_token_id");
   if (eos.empty()) invalid("GGUF has no end-of-sequence token");
   out->header["generation"] = {{"eos_ids", eos}};
   if (meta.contains("tokenizer.chat_template") && meta.at("tokenizer.chat_template").is_string())

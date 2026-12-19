@@ -7859,6 +7859,131 @@ static void test_high_zone_single_copy_d2d_pull_and_lifecycle() {
   rt.clear();
 }
 
+// A single-copy weight a prefill pass does not read (a drafter's layer beside the target's pass) and whose decode
+// slot lies past the pass's arena survives in the high zone with no host copy and no pull: binding the pass keeps it
+// there, its bytes intact, rather than refusing it as a weight that cannot leave the device.
+static void test_high_zone_single_copy_unread_by_pass_binds() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const size_t w_b = 2 * g;
+  ResourceManifest m;
+  for (int i = 0; i < 4; ++i) {
+    ResourceObject o;
+    o.id = i;
+    o.key = 0xBC300ull + uint64_t(i);
+    o.name = "hz_dense_" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = w_b;
+    m.objects.push_back(o);
+  }
+  auto steps_reading = [&](int first, int count) {
+    ResourceManifest r = m;
+    for (int i = first; i < first + count; ++i) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.name = "L" + std::to_string(i);
+      st.visit = i - first;
+      st.physical_layer = i;
+      st.rows = 16;
+      st.uses.push_back({i, 0, w_b, Access::read, 0, 0, 0, 0});
+      r.steps.push_back(st);
+    }
+    r.visits = count;
+    return r;
+  };
+  const ResourceManifest m_dec = steps_reading(0, 4);
+  // The pass reads weights 2 and 3 only; the decode layout holds 0 and 1 at its high end, past the pass's arena.
+  const ResourceManifest m_pf = steps_reading(2, 2);
+
+  WalkPlan wp_load = floor_plan(m_dec);
+  wp_load.keep = {Keep::host_read, Keep::host_read, Keep::host_read, Keep::host_read};
+  ManifestRequest req_pf{};
+  req_pf.phase = ManifestPhase::prefill;
+  req_pf.rows = req_pf.pass_rows = 16;
+  FlatResourcePlan flat_load = flatten_resource_plan(m_dec, walk(m_dec, wp_load), req_pf, 0, nullptr, &wp_load);
+  flat_load.header.stream_arena_bytes = 10 * g;
+  place_flat(rt, flat_load);
+
+  std::array<int, 4> tids{};
+  std::array<uint8_t*, 4> targets{};
+  std::vector<PagedDenseTestBinding> descs;
+  for (int i = 0; i < 4; ++i) {
+    tids[size_t(i)] = rt.find_object_by_key(m.objects[size_t(i)].key);
+    EXPECT(tids[size_t(i)] >= 0);
+    rt.objects().ensure_host_backing_range(tids[size_t(i)], 0, w_b, HostTier::pinned);
+    std::memset(rt.objects().get(tids[size_t(i)]).host_ptr(), 0xC0 + i, w_b);
+    rt.objects().add_host_valid_range(tids[size_t(i)], 0, w_b);
+    PagedDenseTestBinding d;
+    d.tid = tids[size_t(i)];
+    d.kind = int(ObjectKind::dense_weights);
+    d.layer_index = i;
+    d.packed_bytes = w_b;
+    d.target_ptr = &targets[size_t(i)];
+    descs.push_back(d);
+  }
+  install_paged_weight_bindings_for_test(&bm, descs, {});
+
+  // Decode: all four single-copy resident, their host copies released.
+  WalkPlan wp_dec = floor_plan(m_dec);
+  wp_dec.keep = {Keep::resident, Keep::resident, Keep::resident, Keep::resident};
+  wp_dec.ownership = {OwnershipPolicy::single_copy, OwnershipPolicy::single_copy, OwnershipPolicy::single_copy,
+                      OwnershipPolicy::single_copy};
+  wp_dec.host_tier = {int8_t(FLYX_RES_HOST_NONE), int8_t(FLYX_RES_HOST_NONE), int8_t(FLYX_RES_HOST_NONE),
+                      int8_t(FLYX_RES_HOST_NONE)};
+  ManifestRequest req_dec{};
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  publish_flat(rt, flatten_resource_plan(m_dec, walk(m_dec, wp_dec), req_dec, 0, nullptr, &wp_dec));
+  bind_paged_weights(&bm);
+  for (int i = 0; i < 4; ++i) EXPECT(!rt.objects().get(tids[size_t(i)]).has_host_backing());
+
+  // The pass streams the two it reads through its arena; the other two sit past it, unread.
+  WalkPlan wp_pf = floor_plan(m_pf);
+  wp_pf.keep = {Keep::streamed, Keep::streamed, Keep::streamed, Keep::streamed};
+  wp_pf.host_pageable = {1, 1, 1, 1};
+  wp_pf.pull_ahead = 1;
+  wp_pf.stage_ahead = 1;
+  WalkOptions wopt{};
+  wopt.held_granule_bytes = g;
+  wopt.stream_arena_kind_mask = kAllObjectClasses;
+  const WalkResult wr_pf = walk(m_pf, wp_pf, wopt);
+  EXPECT(wr_pf.valid);
+  const StreamArenaPlan arena_pf = plan_stream_arena(m_pf, wp_pf, wr_pf);
+  FlatResourcePlan flat_pf = flatten_resource_plan(m_pf, wr_pf, req_pf, 0, nullptr, &wp_pf, &arena_pf);
+  rt.enter_prefill(*flat_pf.c_pass());
+  int unread_survivors = 0;
+  for (int i = 0; i < 2; ++i) {
+    const int tid = tids[size_t(i)];
+    if (!rt.objects().get(tid).has_host_backing() && rt.is_high_zone_vram_valid(tid, w_b)) ++unread_survivors;
+  }
+  EXPECT(unread_survivors > 0);
+  bool bound = true;
+  try {
+    bind_paged_weights(&bm);
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "bind refused an unread high-zone weight: %s\n", e.what());
+    bound = false;
+  }
+  EXPECT(bound);
+  for (int i = 0; i < 2; ++i) {
+    const int tid = tids[size_t(i)];
+    if (rt.objects().get(tid).has_host_backing() || !rt.is_high_zone_vram_valid(tid, w_b)) continue;
+    const auto* hz = rt.executor().find_high_zone_source(tid);
+    EXPECT(hz != nullptr);
+    if (!hz) continue;
+    std::vector<uint8_t> back(w_b);
+    CK(cudaMemcpy(back.data(), rt.objects().stream_arena_ptr() + hz->offset, w_b, cudaMemcpyDeviceToHost));
+    EXPECT(std::all_of(back.begin(), back.end(), [&](uint8_t b) { return b == uint8_t(0xC0 + i); }));
+  }
+  rt.clear();
+}
+
 void test_stage1_monotonic_dual_copy_and_single_copy_pool() {
   using namespace flyx::interfaces;
   using namespace flyx::plan;
@@ -9069,6 +9194,7 @@ int main() {
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
+  run("test_high_zone_single_copy_unread_by_pass_binds", test_high_zone_single_copy_unread_by_pass_binds);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_resident_slot_validation", test_resident_slot_validation);

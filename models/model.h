@@ -5,6 +5,7 @@
 // models/ knows an architecture.
 #pragma once
 
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -84,7 +85,7 @@ bool choose_drafters(const ModelOptions& o, const DrafterSources& has, std::vect
 // Parameters for building a standard dense-decoder attention block via Tables::attn_block().
 struct AttnBlockSpec {
   int hidden, n_heads, n_kv, head_dim, rot_dim;
-  int gate;  // FLYX_GATE_NONE, FLYX_GATE_AFTER_Q, or FLYX_GATE_PER_HEAD
+  int gate;  // FLYX_GATE_NONE, FLYX_GATE_AFTER_Q, FLYX_GATE_PER_HEAD, or FLYX_GATE_SEPARATE ("attn.gate")
   double theta, norm_offset, eps;
   bool draft = false;
   bool qk_norm = true;  // false: no RMSNorm of each head's q and k (the block names none, weight -1)
@@ -93,7 +94,8 @@ struct AttnBlockSpec {
   bool bias = false;   // biases on q, k, v and o ("attn.q.bias" ...; gpt-oss)
   bool sinks = false;  // a learned sink logit per head ("attn.sinks"; gpt-oss)
   int window = 0;      // > 0: each query reads the window positions up to its own (its K/V state a ring of that size)
-  // Gemma 4 (ABI 91): which dims the rotary turns (a flyx_rope_kind; FLYX_ROPE_PROPORTIONAL: its global layers');
+  // Gemma 4 (ABI 91): which dims the rotary turns (a flyx_rope_kind; FLYX_ROPE_PROPORTIONAL: its global layers',
+  // FLYX_ROPE_INTERLEAVED: q and k rows as llama.cpp's GGUF stores them, ABI 133);
   // q.k's scale (0: 1 / sqrt(head_dim)); v is k's projection (no "attn.v"); each head's v normed without a weight;
   // o's output normed before the residual add ("attn.post_norm").
   int rope_kind = FLYX_ROPE_PLAIN;
@@ -136,6 +138,9 @@ class Tables {
     return it == views_.end() ? file_->tensor(name) : &it->second;
   }
   bool has(const std::string& name) const { return tensor(name) != nullptr; }
+  // A float32 vector the file does not hold, kept by the tables for as long as they live, as weight `name` (a
+  // weightless norm's ones; never a copy of a file's tensor).  Throws where the file or the tables have the name.
+  void add_f32(const std::string& name, std::vector<float> values);
   // Splits a llama.cpp merged matrix (`prefix + merged`, rows `[first | second]`) into two zero-copy row-range views
   // (`prefix + first`, `prefix + second`) when present.  Throws if both merged and separate tensors exist, if a scale
   // tensor sits beside the merged matrix, or if its row count does not equal first_rows + second_rows.
@@ -186,6 +191,7 @@ class Tables {
  private:
   const ModelFile* file_;
   std::map<std::string, flyx_tensor_view> views_;  // model-owned names and slices of mapped directory tensors
+  std::deque<std::vector<float>> owned_;            // add_f32's values (a deque: where they are stays)
   std::set<std::string> split_;                     // merged matrices whose parts are views already
   std::map<std::string, int> index_;
   bool exact_ = false;

@@ -23,14 +23,14 @@ namespace flyx::cuda {
 namespace {
 
 // ---- softcap_rows -------------------------------------------------------------------------
-__global__ void k_softcap_rows(float* logits, int ld, int V, float cap) {
+__global__ void k_softcap_rows(float* logits, int ld, int V, float cap, float scale) {
   pdl_trigger();
   const int v = blockIdx.x * blockDim.x + threadIdx.x;
   const int r = blockIdx.y;
   if (v >= V) return;
   float* p = logits + size_t(r) * ld + v;
-  const float x = *p;
-  if (isfinite(x)) *p = cap * tanhf(x / cap);
+  const float x = *p * scale;
+  if (isfinite(x)) *p = cap > 0.f ? cap * tanhf(x / cap) : x;
 }
 
 // ---- attn_res_mix -------------------------------------------------------------------------
@@ -4616,9 +4616,9 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
 
 }  // namespace
 
-void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st) {
-  if (!(cap > 0.f) || V <= 0 || rows <= 0) return;
-  k_softcap_rows<<<dim3(ceil_div(V, 256), rows), 256, 0, st>>>(logits, ld, V, cap);
+void softcap_rows(float* logits, int ld, int V, int rows, float cap, cudaStream_t st, float scale) {
+  if ((!(cap > 0.f) && scale == 1.f) || V <= 0 || rows <= 0) return;
+  k_softcap_rows<<<dim3(ceil_div(V, 256), rows), 256, 0, st>>>(logits, ld, V, cap, scale);
 }
 
 void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries, int rows,

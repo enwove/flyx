@@ -2,10 +2,10 @@
 // The DFlash2 drafter the architectures share (models/drafters/), without a backend:
 //  * its config is checked before any tensor is bound: a width that is not the target's (whose embedding and head
 //    it reads), dimensions whose products overflow an int;
-//  * the dense targets take one: the tiny Qwen3 (GGUF and .flyx) and the tiny Llama (plain and with a V-LoRA) with a
-//    drafter in llama.cpp's GGUF layout (arch "dflash", make_gguf.py: tiny_qwen3_draft.gguf, tiny_llama_draft.gguf):
-//    one drafter and its block, a tap after each layer it reads and its context node in the prefill, in its round
-//    and in a plain round;
+//  * the dense targets take one: the tiny Qwen3 (GGUF and .flyx), the tiny Llama (plain and with a V-LoRA) and the
+//    tiny Muse Glimmer with a drafter in llama.cpp's GGUF layout (arch "dflash", make_gguf.py: tiny_qwen3_draft.gguf,
+//    tiny_llama_draft.gguf, tiny_muse_glimmer_draft.gguf): one drafter and its block, a tap after each layer it reads
+//    and its context node in the prefill, in its round and in a plain round;
 //  * a drafter made for another model is refused whether or not it is chosen; what a drafter's own config says is
 //    read when it drafts, and a GGUF drafter saying what the block here does not run is refused then
 //    (tiny_draft_refused_*.gguf), with the file named; a soft cap on the selector's logits, a tap after the
@@ -322,7 +322,8 @@ void dense_targets(const std::string& dir) {
   for (const Case& c : {Case{"tiny_qwen3_gguf.gguf", "tiny_qwen3_draft.gguf"},
                         Case{"tiny_qwen3.flyx", "tiny_qwen3_draft.gguf"},
                         Case{"tiny_llama.flyx", "tiny_llama_draft.gguf"},
-                        Case{"tiny_llama_lora.flyx", "tiny_llama_draft.gguf"}}) {
+                        Case{"tiny_llama_lora.flyx", "tiny_llama_draft.gguf"},
+                        Case{"tiny_muse_glimmer.gguf", "tiny_muse_glimmer_draft.gguf"}}) {
     ModelFile f;
     std::string err;
     const auto m = open_beside(&f, dir + "/" + c.model, dir + "/" + c.drafter, "dflash2", &err);
