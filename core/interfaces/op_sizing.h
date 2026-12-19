@@ -558,6 +558,14 @@ struct GenericWorkspaceDims {
   int moe_latent = 0;
 };
 
+// The scores an indexer's selection keeps for `tile` rows at once over `positions` positions in groups of `group` (a
+// DSA indexer's: group 1): a float a group and row, every row `positions / group + 1` apart (the CUDA backend's
+// stride, the groups a full cache holds and one).  A 64-row tile at 128K positions and group 1: 32 MiB.
+inline uint64_t index_score_floats(int tile, int positions, int group) {
+  if (tile <= 0 || positions < 0 || group <= 0) return 0;
+  return uint64_t(tile) * (uint64_t(positions) / uint64_t(group) + 1);
+}
+
 // Rows a pass's GEMM staging holds: its own, or the HC streams beside an MTP.
 inline int scratch_rows(int rows, const GenericWorkspaceDims& d) {
   return d.has_mtp && d.hc_streams > 0 ? std::max(rows, d.hc_streams) : rows;

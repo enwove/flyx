@@ -1,13 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // NemoChonk's attention (ABI 142 DSA indexer, one K/V head of 256) against ops/qsa/ref.h and ops/attention: the dense
-// MQA at head dim 256, the DSA key write and scores, the token selection, and the selected attention.  The MQA and the
-// selected attention are empty until the DSA layer commit (the design's U3, C17b).
+// MQA at head dim 256, the DSA key write and scores, the token selection, and the selected attention.
 #include "tests/backends/cuda/op_test.cuh"
+#include "ops/attention/ref.h"
 #include "ops/qsa/ref.h"
 
 namespace flyx::optest {
-
-void test_attention_mqa256() { std::printf("attention_mqa256\n"); }
 
 template <class T>
 static T* dsa_upload(const std::vector<T>& values) {
@@ -655,6 +653,363 @@ void test_dsa_select() {
   }
 }
 
-void test_dsa_attention() { std::printf("dsa_attention\n"); }
+// q's rows [rows][nh][hd] over one K/V head as float64 attends: row r at position `first` + r over the positions
+// `at(r)` gives it (ascending), K and V [positions][hd] as the cache holds them.
+template <class At>
+static Vec dsa_attend(const Vec& q, const Vec& K, const Vec& V, int rows, int nh, int hd, double scale, At at) {
+  Vec out(q.size(), 0.0);
+  for (int r = 0; r < rows; ++r) {
+    const std::vector<int> pos = at(r);
+    Vec k(pos.size() * size_t(hd)), v(pos.size() * size_t(hd));
+    for (size_t i = 0; i < pos.size(); ++i) {
+      std::copy_n(&K[size_t(pos[i]) * hd], hd, &k[i * hd]);
+      std::copy_n(&V[size_t(pos[i]) * hd], hd, &v[i * hd]);
+    }
+    for (int h = 0; h < nh; ++h)
+      ops::attend(&q[(size_t(r) * nh + h) * hd], k.data(), v.data(), int(pos.size()), 1, hd, 0, scale,
+                  &out[(size_t(r) * nh + h) * hd]);
+  }
+  return out;
+}
+
+static std::vector<int> dsa_upto(int p) {
+  std::vector<int> all(size_t(p) + 1);
+  for (int i = 0; i <= p; ++i) all[size_t(i)] = i;
+  return all;
+}
+
+// NemoChonk's attention without its indexer (design 5.4): 16 and 32 query heads over one K/V head of 256, no rotary,
+// scale 1/16, binary16 K/V, through attention() as attn_layer runs it (a round: one binary16 part at G > 4; a pass of
+// more rows than a round's: the tensor-core flash kernels), rows 1, 4, 16, 37 and 300 after 240 positions against
+// ops::attend.  A round's rows each alone give the same bits (R); a pass split in two passes the same bits (K).
+void test_attention_mqa256() {
+  std::printf("attention_mqa256\n");
+  constexpr int hd = 256, nkv = 1, ctx = 240, kMaxRows = 300;
+  const float scale = 1.f / 16.f;
+  for (const int nh : {16, 32}) {
+    seed("attention_mqa256", nh);
+    const int cap = ctx + kMaxRows + 16;
+    Vec K = randv(size_t(cap) * hd), V = randv(size_t(cap) * hd);
+    round_f16(K);
+    round_f16(V);
+    kv16 *dK = up_f16(K), *dV = up_f16(V);
+    const KvRef kv{dK, dV, nullptr, nullptr};
+    const int splits = round_splits(hd, nkv);
+    float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, splits));
+    for (const int rows : {1, 4, 16, 37, 300}) {
+      const bool pass = rows > FLYX_MAX_ROWS;
+      const size_t row = size_t(nh) * hd;
+      const Vec q = dsa_f32(randv(size_t(rows) * row));
+      float *dq = up(q), *out = dev<float>(q.size());
+      attention(dq, kv, nh, nkv, hd, rows, true, 0, scale, params(ctx), nullptr, 0, out, nh * hd, part, splits, TL);
+      const Vec got = down(out, q.size());
+      const Vec want = dsa_attend(q, K, V, rows, nh, hd, 1.0 / 16, [&](int r) { return dsa_upto(ctx + r); });
+      const std::string tag =
+          std::to_string(nh) + " / 1 x 256, " + std::to_string(rows) + (rows > 1 ? " rows" : " row");
+      expect("MQA " + tag + (pass ? " (a pass)" : " (a round)"), got, want, 3e-3);
+      Vec again(q.size());
+      if (!pass && rows > 1) {
+        float* one = dev<float>(row);
+        for (int r = 0; r < rows; ++r) {
+          attention(dq + r * row, kv, nh, nkv, hd, 1, true, 0, scale, params(ctx + r), nullptr, 0, one, nh * hd, part,
+                    splits, TL);
+          const Vec v = down(one, row);
+          std::copy(v.begin(), v.end(), again.begin() + std::ptrdiff_t(r * row));
+        }
+        expect("MQA " + tag + ": each row alone, the same bits", again, got, 0);
+        CK(cudaFree(one));
+      } else if (pass) {
+        const int cut = rows == 37 ? 17 : 100;  // both parts passes (more rows than a round's)
+        float* split = dev<float>(q.size());
+        attention(dq, kv, nh, nkv, hd, cut, true, 0, scale, params(ctx), nullptr, 0, split, nh * hd, part, splits, TL);
+        attention(dq + cut * row, kv, nh, nkv, hd, rows - cut, true, 0, scale, params(ctx + cut), nullptr, 0,
+                  split + cut * row, nh * hd, part, splits, TL);
+        expect("MQA " + tag + ": passes of " + std::to_string(cut) + " and " + std::to_string(rows - cut) +
+                   " rows, the same bits",
+               down(split, q.size()), got, 0);
+        CK(cudaFree(split));
+      }
+      CK(cudaFree(dq));
+      CK(cudaFree(out));
+    }
+    for (void* ptr : std::initializer_list<void*>{dK, dV, part}) CK(cudaFree(ptr));
+  }
+}
+
+// A DSA layer's rows (design 5.4) at NemoChonk's attention: nh query heads over one K/V head of 256 (binary16, every
+// position), an indexer of Q heads of 128 keeping `keep`, the prefix's index keys (binary16) straight into the cache;
+// the rows' indexer queries ([rows][(Q + 1) 128], their key part NaN: a DSA row's key is read apart), head weights
+// [rows][ldw], projected keys [rows][ldk] (index_k's rows in w_in, as attn_layer reads them) and attention queries.
+struct DsaLayer {
+  static constexpr int kHd = 256, kDim = 128, kRing = 1024;
+  int nh = 0, Q = 0, keep = 0, base = 0, rows = 0, cap = 0, ldw = 0, ldk = 0;
+  Vec K, V, queries, w, keys, q;
+  kv16 *dK = nullptr, *dV = nullptr;
+  float *kw = nullptr, *kb = nullptr, *proj = nullptr, *dw = nullptr, *dkey = nullptr, *dq = nullptr;
+  IndexCache prefix{};  // the prefix's keys alone
+  Vec kw_h, kb_h;
+
+  DsaLayer(int nh_, int Q_, int keep_, int base_, int rows_) : nh(nh_), Q(Q_), keep(keep_), base(base_), rows(rows_) {
+    cap = base + rows + 2;
+    ldw = Q + 3;
+    ldk = kDim + 37;
+    K = randv(size_t(cap) * kHd);
+    V = randv(size_t(cap) * kHd);
+    round_f16(K);
+    round_f16(V);
+    dK = up_f16(K);
+    dV = up_f16(V);
+    kw_h = randv(kDim, 0.5);
+    for (double& v : kw_h) v += 1.0;
+    kb_h = randv(kDim, 0.25);
+    kw = up(kw_h);
+    kb = up(kb_h);
+    queries = dsa_f32(randv(size_t(rows) * (Q + 1) * kDim));
+    std::vector<float> packed = as_f32(queries);
+    for (int r = 0; r < rows; ++r)
+      for (int d = 0; d < kDim; ++d) packed[(size_t(r) * (Q + 1) + Q) * kDim + d] = std::nanf("");
+    proj = dsa_upload(packed);
+    w = dsa_f32(randv(size_t(rows) * ldw));
+    dw = up(w);
+    keys = dsa_f32(randv(size_t(rows) * ldk));
+    dkey = up(keys);
+    q = dsa_f32(randv(size_t(rows) * nh * kHd));
+    dq = up(q);
+    prefix = dsa_cache(cap, kRing, kDim, kIndexFp16);
+    dsa_random_keys(prefix, base, kDim);
+  }
+  ~DsaLayer() {
+    dsa_free(prefix);
+    for (void* p : std::initializer_list<void*>{dK, dV, kw, kb, proj, dw, dkey, dq}) CK(cudaFree(p));
+  }
+  int width() const { return (Q + 1) * kDim; }
+  size_t row() const { return size_t(nh) * kHd; }
+  // A cache holding the prefix's keys.
+  IndexCache cache() const {
+    IndexCache c = dsa_cache(cap, kRing, kDim, kIndexFp16);
+    CK(cudaMemcpy(c.groups, prefix.groups, size_t(base) * kDim * 2, cudaMemcpyDeviceToDevice));
+    return c;
+  }
+  SparseIndex index() const {
+    SparseIndex ix = dsa_index(kDim, Q, keep, kw, kb, 16);
+    ix.w = dw;
+    ix.ldw = ldw;
+    ix.key = dkey;
+    ix.ldk = ldk;
+    return ix;
+  }
+};
+
+// indexed_attention on the layer's rows [first, first + n) at their positions, as attn_layer runs it: one score tile
+// (scores [n][stride], selected [n][keep]); prefill_tc a wide pass's kernels, else a round's.
+static void dsa_run(const DsaLayer& L, const IndexCache& c, KvRef kv, int first, int n, bool prefill_tc,
+                    const TreeRows* tree, float* out, float* scores, int stride, int* selected) {
+  SparseIndex ix = L.index();
+  ix.w += size_t(first) * L.ldw;
+  ix.key += size_t(first) * L.ldk;
+  float* part = dev<float>(attention_partial_floats(std::min(n, FLYX_MAX_ROWS), L.nh, DsaLayer::kHd, kQsaDecodeSplits));
+  void* scratch = dev<uint8_t>(qsa_select_scratch_bytes(FLYX_MAX_ROWS, L.keep));
+  DevParams* p = params(L.base + first);
+  indexed_attention(ix, L.proj + size_t(first) * L.width(), c, scores, stride, selected, L.dq + first * L.row(), kv,
+                    L.nh, 1, DsaLayer::kHd, nullptr, 0, out, n, p, tree, 0, n, part,
+                    prefill_tc ? 1 : kQsaDecodeSplits, prefill_tc, scratch);
+  CK(cudaDeviceSynchronize());
+  for (void* ptr : std::initializer_list<void*>{part, scratch, p}) CK(cudaFree(ptr));
+}
+
+// The layer's rows [0, rows) in one call against float64: their keys (ops::dsa_key of the projected keys, within a
+// binary16 step), scores (ops::dsa_score over the device's keys and weights), selection (ops::qsa_positions of the
+// device's scores; of float64's too) and outputs (ops::attend over that selection); then each row alone (rounds: R)
+// or the pass split in two (K), the same bits.
+static void dsa_attention_rows(int nh, int Q, int keep, int base, int rows, bool prefill_tc) {
+  seed("dsa_attention", nh, Q, keep, base, rows, prefill_tc ? 1 : 0);
+  const DsaLayer L(nh, Q, keep, base, rows);
+  const int D = DsaLayer::kDim, hd = DsaLayer::kHd, positions = base + rows, stride = positions + 1;
+  const KvRef kv{L.dK, L.dV, nullptr, nullptr};
+  const IndexCache c = L.cache();
+  float *out = dev<float>(size_t(rows) * L.row()), *scores = dev<float>(size_t(rows) * stride);
+  int* selected = dev<int>(size_t(rows) * keep);
+  dsa_run(L, c, kv, 0, rows, prefill_tc, nullptr, out, scores, stride, selected);
+  const Vec got = down(out, size_t(rows) * L.row());
+  const std::vector<uint8_t> groups = dsa_bytes(c.groups, size_t(positions) * D * 2);
+  const std::vector<uint8_t> score_bytes = dsa_bytes(scores, size_t(rows) * stride * 4);
+  const std::vector<int> sel = down_i(selected, size_t(rows) * keep);
+  const std::string tag = std::to_string(nh) + " / 1 x 256, " + std::to_string(Q) + " x 128 keeping " +
+                          std::to_string(keep) + ", " + std::to_string(rows) + " rows after " + std::to_string(base) +
+                          (prefill_tc ? " (a pass)" : " (a round)");
+  // keys
+  Vec got_keys, want_keys(size_t(rows) * D);
+  for (int r = 0; r < rows; ++r) {
+    Vec k(static_cast<size_t>(D));
+    for (int d = 0; d < D; ++d) k[size_t(d)] = L.keys[size_t(r) * L.ldk + d];
+    ops::dsa_key(k.data(), L.kw_h.data(), L.kb_h.data(), 1e-5, D, 16, &want_keys[size_t(r) * D]);
+    for (int d = 0; d < D; ++d) got_keys.push_back(dsa_cached(groups, kIndexFp16, D, base + r, d));
+  }
+  expect("DSA keys, " + tag, got_keys, want_keys, 2e-3);
+  // scores, selection, outputs
+  const float w_scale = float(1.0 / std::sqrt(double(D) * Q));
+  Vec got_scores, want_scores;
+  std::vector<std::vector<int>> picks(static_cast<size_t>(rows));
+  int other = 0, wrong = 0;
+  for (int r = 0; r < rows; ++r) {
+    const int p = base + r;
+    Vec wr(static_cast<size_t>(Q)), dev_scores(size_t(p) + 1), ref_scores(size_t(p) + 1),
+        key(static_cast<size_t>(D));
+    for (int h = 0; h < Q; ++h) wr[size_t(h)] = double(float(L.w[size_t(r) * L.ldw + h]) * w_scale);
+    for (int s = 0; s <= p; ++s) {
+      for (int d = 0; d < D; ++d) key[size_t(d)] = dsa_cached(groups, kIndexFp16, D, s, d);
+      ref_scores[size_t(s)] = ops::dsa_score(&L.queries[size_t(r) * (Q + 1) * D], wr.data(), key.data(), Q, D);
+      dev_scores[size_t(s)] = dsa_float_at(score_bytes, size_t(r) * stride + s);
+      if (p + 1 > keep) got_scores.push_back(dev_scores[size_t(s)]), want_scores.push_back(ref_scores[size_t(s)]);
+    }
+    picks[size_t(r)] = p + 1 <= keep ? dsa_upto(p) : ops::qsa_positions(dev_scores, p + 1, 1, keep);
+    if (p + 1 > keep && ops::qsa_positions(ref_scores, p + 1, 1, keep) != picks[size_t(r)]) ++other;
+    for (size_t i = 0; i < picks[size_t(r)].size(); ++i) wrong += sel[size_t(r) * keep + i] != picks[size_t(r)][i];
+  }
+  if (!want_scores.empty()) expect("DSA scores, " + tag, got_scores, want_scores, 2e-6);
+  dsa_check(wrong == 0 && other == 0, "DSA selection, " + tag + ": every position up to " + std::to_string(keep) +
+                                          ", then the best by the scores (" + std::to_string(wrong) +
+                                          " differ; float64's scores " + std::to_string(other) + " rows apart)");
+  const Vec want = dsa_attend(L.q, L.K, L.V, rows, nh, hd, 1.0 / 16, [&](int r) { return picks[size_t(r)]; });
+  expect("DSA selected attention, " + tag, got, want, prefill_tc ? 3e-3 : 2e-6);
+  // R: a round's rows each alone (the rows before it cached); K: a pass in two passes of more than a round's rows
+  float* again = dev<float>(size_t(rows) * L.row());
+  if (!prefill_tc) {
+    IndexCache one = L.cache();
+    CK(cudaMemcpy(one.groups, c.groups, size_t(positions) * D * 2, cudaMemcpyDeviceToDevice));
+    for (int r = 0; r < rows; ++r)
+      dsa_run(L, one, kv, r, 1, false, nullptr, again + r * L.row(), scores, stride, selected);
+    dsa_free(one);
+    expect("DSA selected attention, " + tag + ": each row alone, the same bits", down(again, got.size()), got, 0);
+  } else {
+    const int cut = rows == 37 ? 17 : rows / 3;  // both passes of more rows than a round's
+    IndexCache two = L.cache();
+    dsa_run(L, two, kv, 0, cut, true, nullptr, again, scores, stride, selected);
+    dsa_run(L, two, kv, cut, rows - cut, true, nullptr, again + cut * L.row(), scores, stride, selected);
+    dsa_free(two);
+    expect("DSA selected attention, " + tag + ": passes of " + std::to_string(cut) + " and " +
+               std::to_string(rows - cut) + " rows, the same bits",
+           down(again, got.size()), got, 0);
+  }
+  IndexCache cc = c;
+  dsa_free(cc);
+  for (void* ptr : std::initializer_list<void*>{out, scores, selected, again}) CK(cudaFree(ptr));
+}
+
+// A round's draft tree (R rows): each row's output the bits its path gives as a chain (the rows before it at their
+// depths), its keys read from the raw ring; then compact_index on the deepest row's path caches the bits the chain
+// caches, and a row after it selects and attends as after the chain.
+static void dsa_attention_tree(int nh, int Q, int keep, int base, int R) {
+  seed("dsa_attention tree", nh, Q, keep, base, R);
+  const DsaLayer L(nh, Q, keep, base, R + 1);  // row R: the one after the accepted path
+  const int D = DsaLayer::kDim, hd = DsaLayer::kHd, stride = L.cap + 1;
+  TreeRows tree{};
+  tree.n = R;
+  for (int r = 1; r < R; ++r) {
+    std::uniform_int_distribution<int> parent_of(std::max(0, r - 3), r - 1);
+    const int parent = parent_of(rng);
+    tree.depth[r] = tree.depth[parent] + 1;
+    for (int d = 0; d < tree.depth[r]; ++d) tree.path[r][d] = tree.path[parent][d];
+    tree.path[r][tree.depth[r]] = (unsigned char)r;
+  }
+  int deep = 0;
+  for (int r = 0; r < R; ++r)
+    if (tree.depth[r] > tree.depth[deep]) deep = r;
+  TreeRows* d_tree = dsa_upload(std::vector<TreeRows>{tree});
+  const KvRef kv{L.dK, L.dV, nullptr, nullptr};
+  IndexCache tc = L.cache();
+  float *out = dev<float>(size_t(R + 1) * L.row()), *scores = dev<float>(size_t(R + 1) * stride);
+  int* selected = dev<int>(size_t(R + 1) * keep);
+  dsa_run(L, tc, kv, 0, R, false, d_tree, out, scores, stride, selected);
+  const Vec tree_out = down(out, size_t(R) * L.row());
+  int bad = 0;
+  std::vector<uint8_t> deep_groups;
+  for (int r = 0; r < R; ++r) {
+    const int depth = tree.depth[r];
+    // the chain's inputs: rows gathered along the path into buffers of their own
+    std::vector<float> proj_rows, w_rows, key_rows;
+    for (int d = 0; d <= depth; ++d) {
+      const int src = tree.path[r][d];
+      const std::vector<float> pr = as_f32(Vec(L.queries.begin() + std::ptrdiff_t(size_t(src) * L.width()),
+                                               L.queries.begin() + std::ptrdiff_t(size_t(src + 1) * L.width())));
+      proj_rows.insert(proj_rows.end(), pr.begin(), pr.end());
+      for (int i = 0; i < L.ldw; ++i) w_rows.push_back(float(L.w[size_t(src) * L.ldw + i]));
+      for (int i = 0; i < L.ldk; ++i) key_rows.push_back(float(L.keys[size_t(src) * L.ldk + i]));
+    }
+    Vec K = L.K, V = L.V, q(size_t(depth + 1) * L.row());
+    for (int d = 0; d <= depth; ++d) {
+      const int src = tree.path[r][d];
+      std::copy_n(&L.K[size_t(base + src) * hd], hd, &K[size_t(base + d) * hd]);
+      std::copy_n(&L.V[size_t(base + src) * hd], hd, &V[size_t(base + d) * hd]);
+      std::copy_n(&L.q[size_t(src) * L.row()], L.row(), &q[size_t(d) * L.row()]);
+    }
+    kv16 *cK = up_f16(K), *cV = up_f16(V);
+    float *cproj = dsa_upload(proj_rows), *cw = dsa_upload(w_rows), *ckey = dsa_upload(key_rows), *cq = up(q);
+    float* cout = dev<float>(size_t(depth + 1) * L.row());
+    IndexCache lc = L.cache();
+    SparseIndex ix = L.index();
+    ix.w = cw;
+    ix.key = ckey;
+    float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, kQsaDecodeSplits));
+    DevParams* p = params(base);
+    indexed_attention(ix, cproj, lc, scores, stride, selected, cq, KvRef{cK, cV, nullptr, nullptr}, nh, 1, hd, nullptr,
+                      0, cout, depth + 1, p, nullptr, 0, depth + 1, part, kQsaDecodeSplits, false, nullptr);
+    const Vec row_out = down(cout + size_t(depth) * L.row(), L.row());
+    if (std::memcmp(row_out.data(), &tree_out[size_t(r) * L.row()], L.row() * sizeof(double)) != 0) ++bad;
+    if (r == deep) {
+      deep_groups = dsa_bytes(lc.groups, size_t(base + depth + 1) * D * 2);
+      // the row after the path, on the chain's cache and K/V: its own key at base + depth + 1
+      float* next = dev<float>(L.row());
+      SparseIndex nx = L.index();
+      nx.w += size_t(R) * L.ldw;
+      nx.key += size_t(R) * L.ldk;
+      DevParams* pn = params(base + depth + 1);
+      IndexCache chain_next = lc;
+      indexed_attention(nx, L.proj + size_t(R) * L.width(), chain_next, scores, stride, selected, L.dq + R * L.row(),
+                        KvRef{cK, cV, nullptr, nullptr}, nh, 1, hd, nullptr, 0, next, 1, pn, nullptr, 0, 1, part,
+                        kQsaDecodeSplits, false, nullptr);
+      const Vec after_chain = down(next, L.row());
+      // compact_index: the deepest row's path accepted
+      TreeRows taken = tree;
+      taken.n_taken = depth;
+      for (int d = 0; d <= depth; ++d) taken.taken[d] = tree.path[deep][d];
+      TreeRows* d_taken = dsa_upload(std::vector<TreeRows>{taken});
+      DevParams pc{};
+      pc.position = base + depth + 1;
+      pc.start = base;
+      DevParams* d_pc = dsa_upload(std::vector<DevParams>{pc});
+      compact_index(L.index(), tc, d_pc, d_taken, 0);
+      const std::vector<uint8_t> compacted = dsa_bytes(tc.groups, size_t(base + depth + 1) * D * 2);
+      dsa_check(compacted == deep_groups, "DSA compact_index, " + std::to_string(nh) + " / 1 x 256: the accepted " +
+                                              std::to_string(depth + 1) + " rows' keys cached as their chain's");
+      indexed_attention(nx, L.proj + size_t(R) * L.width(), tc, scores, stride, selected, L.dq + R * L.row(),
+                        KvRef{cK, cV, nullptr, nullptr}, nh, 1, hd, nullptr, 0, next, 1, pn, nullptr, 0, 1, part,
+                        kQsaDecodeSplits, false, nullptr);
+      expect("DSA after compact_index: the next row as after the chain, the same bits", down(next, L.row()),
+             after_chain, 0);
+      for (void* ptr : std::initializer_list<void*>{next, pn, d_taken, d_pc}) CK(cudaFree(ptr));
+    }
+    dsa_free(lc);
+    for (void* ptr : std::initializer_list<void*>{cK, cV, cproj, cw, ckey, cq, cout, part, p}) CK(cudaFree(ptr));
+  }
+  dsa_check(bad == 0, "DSA tree rows, " + std::to_string(nh) + " / 1 x 256, " + std::to_string(R) + " rows to depth " +
+                          std::to_string(tree.depth[deep]) + ": each the bits of its path as a chain (" +
+                          std::to_string(bad) + " differ)");
+  dsa_free(tc);
+  for (void* ptr : std::initializer_list<void*>{d_tree, out, scores, selected}) CK(cudaFree(ptr));
+}
+
+// indexed_attention in DSA mode (design 5.4, 10.3) at NemoChonk's shapes (16 / 1 x 256 with 4 x 128, 32 / 1 x 256
+// with 8 x 128): a round's rows and a prompt pass's across the dense-to-sparse boundary and past it, tree rows, and
+// compact_index.
+void test_dsa_attention() {
+  std::printf("dsa_attention\n");
+  dsa_attention_rows(16, 4, 64, 56, 16, false);    // rows 0..7 every position, 8..15 the best 64
+  dsa_attention_rows(32, 8, 256, 400, 5, false);   // decode splits (4)
+  dsa_attention_rows(16, 4, 64, 40, 300, true);    // a pass across the boundary
+  dsa_attention_rows(32, 8, 128, 200, 37, true);
+  dsa_attention_tree(16, 4, 32, 100, 8);
+  dsa_attention_tree(32, 8, 64, 150, 12);
+}
 
 }  // namespace flyx::optest

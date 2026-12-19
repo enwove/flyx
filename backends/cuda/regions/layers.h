@@ -57,10 +57,10 @@ void norm_and_project(const RowView& v, int R, const Norm& n, const Lin& w, int 
 void attn_in_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool fused);
 void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* q, float* out,
                     float* part, const Launch& L, bool split_q8 = false);
-// A QSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append as
-// attn_round_seq's, its index keys, its groups' scores and the ones it keeps, then its attention into out; in 8 bits
-// for the out projection where may_stage_q8 and the split kernel takes them (the answer).  For attn_layer's own round
-// and batch_hc.cpp's attn_seqs alike.
+// A QSA or DSA layer's round over K/V on the device, for one sequence's rows of index_proj: rotary and the K/V append
+// as attn_round_seq's, its index keys, its groups' scores and the ones it keeps, then its attention into out; in 8
+// bits for the out projection where may_stage_q8 and the split kernel takes them (the answer).  For attn_layer's own
+// round and batch_hc.cpp's attn_seqs alike.
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
                    float* out, float* part, const Launch& L, bool may_stage_q8);
 void attn_out_project(const RowView& rv, const AttnBlock& a, int R, int ldu, bool split);

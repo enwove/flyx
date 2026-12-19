@@ -44,6 +44,12 @@ struct Norm {
   float offset = 0.f, eps = 0.f;
 };
 
+// LayerNorm: y = (x - mean) / sqrt(var + eps) * w + b (a DSA indexer's, ABI 142).
+struct LayerNormW {
+  float *w = nullptr, *b = nullptr;
+  float eps = 0.f;
+};
+
 // A block's own low-rank adapters (backend_abi.h flyx_lora, ABI 43: a V-LoRA), y = W x + scale b (a x) on each of its
 // linears, one rank: the a's of the linears that read one input stacked as their W's are (attention: a_in [3 rank,
 // hidden] for q | k | v, a_out [rank, nh hd] for o; MLP: a_in [2 rank, hidden] for gate | up, a_out [rank, inter] for
@@ -82,6 +88,7 @@ struct ShortConvSpec {
 // a checkpoint keeps the one before its position.
 struct IndexSpec {
   int dim = 0, group = 0;
+  int prec = -1;  // the cache's IndexPrec where its indexer fixes it (DSA: by its keys' bits), -1: option index_prec
 };
 struct StateTable {
   std::vector<KvSpec> kv;
@@ -152,6 +159,12 @@ struct AttnBlock {
   int index_state = -1, index_heads = 0, index_dim = 0, group = 0, budget = 0;
   Lin index_in;
   Norm index_q_norm, index_k_norm;
+  // ABI 142, DSA (index_mode FLYX_INDEX_DSA): index_in is index_q's alone, on index_q_in's LayerNorm (iq_norm) of the
+  // block's normed input; index_k's rows are w_in's last dsa_key (index_dim, its key LayerNorm ik_norm); index_w the
+  // head weights, exact (round) on float32 inputs where it is a float matrix, else a GEMM's; keys of key_bits bits.
+  int index_mode = FLYX_INDEX_QSA, key_bits = 16, dsa_key = 0;
+  Lin index_w;
+  LayerNormW iq_norm, ik_norm;
   // gpt-oss (ABI 86): q|k|v's biases stacked as w_in's rows ([n_in()]) and o's ([hidden]), null: none; sinks [nh] (a
   // logit per head in its softmax's denominator), null: none; window (0: every position).
   float *qkv_b = nullptr, *o_b = nullptr, *sinks = nullptr;
@@ -168,7 +181,7 @@ struct AttnBlock {
   float v_eps = 0.f;
   Norm post_norm;
   int q_width() const { return (gate ? 2 : 1) * nh * hd; }
-  int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd; }
+  int n_in() const { return q_width() + (kv_shared ? 0 : v_from_k ? 1 : 2) * nkv * hd + dsa_key; }
   int v_off() const { return q_width() + (v_from_k ? 0 : nkv * hd); }  // v's rows in w_in's output (k's: v_from_k)
   MRoPE mrope(const int32_t* pos_3d = nullptr) const {
     return MRoPE{{mrope_section[0], mrope_section[1], mrope_section[2]}, mrope_interleaved, pos_3d, yarn};

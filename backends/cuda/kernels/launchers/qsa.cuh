@@ -95,6 +95,8 @@ struct SparseIndex {
   const float* w = nullptr;   // DSA: the rows' head weights (index_w's outputs) [rows][ldw], row r proj's row r's
   int ldw = 0;
   float w_scale = 0.f;        // DSA: 1 / sqrt(dim heads)
+  const float* key = nullptr;  // DSA: the rows' projected keys [rows][ldk] (index_k's rows, stacked in the attention's
+  int ldk = 0;                 // w_in), row r proj's row r's; null: proj's key part, as QSA's
 };
 // A QSA layer's K/V in host memory, read by selection (qsa_cache.cu): every position in page-locked host memory
 // (host_k, host_v: [cap][nkv][hd] binary16 or e4m3; host_ks, host_vs: FP8 scales [cap][nkv], null for binary16), and

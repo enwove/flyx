@@ -158,7 +158,8 @@ inline void destroy_side(SideStream& s) {
 //                         BlockUnion kernel on e4m3 tensor cores where its code is sm_90's, else the per-row kernels
 //                         (auto, e4m3); on binary16 tensor cores everywhere (f16); never (off).  Other bits: measurement
 //   index_prec=fp32|fp16|fp8  QSA materialized group-key precision (default: fp8 e4m3 with per-group float32 scale,
-//                         ~1/4 memory; fp16: half memory; fp32: exact)
+//                         ~1/4 memory; fp16: half memory; fp32: exact); a DSA indexer's keys are kept at their own
+//                         bits whatever it says (binary16 at index_key_bits 16, float32 at 32)
 //   gemm=rows             every GEMM on the CUDA-core row path
 //   pdl=0|1 programmatic dependent launch off / on (default: the GPU's table)
 //   skinny_l1=0|1         every 1..16-row bf16 GEMM with the driver's shared memory carveout / with the least that

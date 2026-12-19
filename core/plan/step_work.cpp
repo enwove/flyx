@@ -169,6 +169,15 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         if (a.has_indexer) {
           cur->native_indexer = interfaces::KvIndexerSpec::grouped_indexer_of_budget(a.group_size, a.token_budget);
         }
+        if (a.has_indexer && a.index_mode == FLYX_INDEX_DSA) {  // ABI 142: the lightning indexer's weights and work
+          cur->dense_weight_bytes += weight_entry_bytes(d, a.index_q) + weight_entry_bytes(d, a.index_k) +
+                                     weight_entry_bytes(d, a.index_w) + weight_entry_bytes(d, a.index_q_in.w) +
+                                     weight_entry_bytes(d, a.index_q_in.b) + weight_entry_bytes(d, a.index_k_out.w) +
+                                     weight_entry_bytes(d, a.index_k_out.b);
+          cur->dense_flops_per_row +=
+              2.0 * double(a.hidden) * (double(a.index_heads + 1) * double(a.index_dim) + double(a.index_heads));
+          cur->dense_launches += 4;  // the query input's LayerNorm, index_q, index_w and the key write
+        }
         break;
       }
       case FLYX_BLOCK_REL_ATTN: {

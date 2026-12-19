@@ -1724,7 +1724,7 @@ void nvfp4_cache_shapes_and_refusals() {
 }
 
 // What this backend runs of ABI 142's modes (loader/bind.cpp kImplemented): its gate refuses the rest.
-constexpr interfaces::abi_checks::Implemented kRuns{.hc_read_write = true, .gated_delta_product = true};
+constexpr interfaces::abi_checks::Implemented kRuns{.hc_read_write = true, .gated_delta_product = true, .dsa = true};
 
 // Opens a description as a model's file gives it: "" where it opens (then closed), else the backend's error.
 std::string open_refusal(const flyx_model_desc& desc) {
@@ -1744,9 +1744,9 @@ std::string open_refusal(const flyx_model_desc& desc) {
 // ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP of today's shapes: tests/backends/cpu_ref/one_block.h
 // ExtendedKinds, which cpu_ref opens), and open refuses each mode or field set alone that this backend does not run
 // yet (kRuns) before any device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp); one
-// it runs is never refused as not implemented (its rules: wide_residual_rules, gated_delta_product_open).  Whole
-// models of those kinds open here and in the GPU golden tests (draft_kv_fp8_unsupported_falls_back_to_kv16,
-// qwen4exp_cuda).
+// it runs is never refused as not implemented (its rules: wide_residual_rules, gated_delta_product_open,
+// dsa_rules).  Whole models of those kinds open here and in the GPU golden tests
+// (draft_kv_fp8_unsupported_falls_back_to_kv16, qwen4exp_cuda).
 void abi142_modes_refused() {
   using ::flyx::test::cpu_ref::ExtendedKinds;
   {
@@ -1854,6 +1854,40 @@ void gated_delta_product_open() {
     if (rc == 0) api->close(bm);
     require(rc != 0 && !bm && error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
   }
+}
+
+// DSA's open rules (backend_abi.h flyx_attn_block, ABI 142): NemoChonk's attention at test sizes (one_block.h's
+// DsaModel) opens, with index keys of 16 and of 32 bits, and each rule broken alone is refused by name before any
+// device work, in the words cpu_ref refuses it with (abi_checks.h, open_test.cpp); QSA beside DSA's fields opens.
+void dsa_rules() {
+  namespace rules = ::flyx::interfaces::abi_checks;
+  using ::flyx::test::cpu_ref::DsaModel;
+  const flyx_backend_api* api = flyx_backend_get_api();
+  auto open = [&](const DsaModel& model) {
+    flyx_open_options opts{};
+    flyx_bmodel* bm = nullptr;
+    const int rc = api->open(&model.desc, &opts, &bm);
+    const std::string error = rc != 0 ? (api->last_error() ? api->last_error() : "?") : "";
+    if (rc == 0) api->close(bm);
+    return error;
+  };
+  for (const ::flyx::test::cpu_ref::DsaCase& c : ::flyx::test::cpu_ref::dsa_cases()) {
+    DsaModel model;
+    c.set(model);
+    std::string why;
+    abi_modes_implemented(model.desc, &why);
+    const std::string want = c.reason ? rules::block_refusal(FLYX_BLOCK_ATTN, DsaModel::kAttn, c.reason) : "";
+    require(why == want, (std::string(c.what) + ": the gate's rules (" + why + ")").c_str());
+    const std::string error = open(model);
+    require(error == want, (std::string(c.what) + (c.reason ? ": refused (" : ": opens (") + error + ")").c_str());
+  }
+  DsaModel qsa;
+  qsa.attn().index_mode = FLYX_INDEX_QSA;
+  qsa.attn().index_key_bits = 8;
+  qsa.attn().index_w = -1;
+  qsa.attn().index_q_in = qsa.attn().index_k_out = flyx_vnorm{};
+  const std::string error = open(qsa);
+  require(error.empty(), ("QSA beside DSA's fields, unread: opens (" + error + ")").c_str());
 }
 
 // A sparse attention block (a QSA layer's) keeps the head dims its kernels have instances of: 512, which an attention
@@ -6796,6 +6830,7 @@ int main(int argc, char** argv) {
     abi142_modes_refused();
     wide_residual_rules();
     gated_delta_product_open();
+    dsa_rules();
     sparse_attention_head_dim();
     post_norm_adapters();
     mtp_layer_stages();

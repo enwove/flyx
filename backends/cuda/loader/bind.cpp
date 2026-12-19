@@ -460,6 +460,19 @@ Adapters moe_lora(WeightLoader& L, const flyx_moe_block& b, AdapterCarve& carve)
   return a;
 }
 
+// A DSA indexer's LayerNorm (index_q_in, index_k_out: kind LAYER with weight and bias, dsa_refusal).
+LayerNormW layer_norm(WeightLoader& L, const flyx_vnorm& n) { return {L.vec(n.w), L.vec(n.b), float(n.eps)}; }
+
+// A DSA indexer's head weights (index_w [heads][hidden]): a float matrix's exact values (linear_f32's RoundWeight),
+// read on float32 inputs as the reference reads them; another format as a GEMM's weight.
+Lin dsa_head_weights(WeightLoader& L, int w) {
+  const int dt = L.t(w)->dtype;
+  if (dt != FLYX_DT_F32 && dt != FLYX_DT_BF16 && dt != FLYX_DT_F16) return L.lin(w);
+  Lin l;
+  l.round = L.round_weight(w, nullptr);
+  return l;
+}
+
 AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& sm, AdapterCarve& carve,
                     DraftQuant dq = DraftQuant::kNone) {
   AttnBlock a;
@@ -553,6 +566,10 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   if (separate) in_ws.push_back(b.gate_w), in_rows.emplace_back();
   if (!a.kv_shared) in_ws.push_back(b.k), in_rows.push_back(k_rows);
   if (!a.kv_shared && !a.v_from_k) in_ws.push_back(b.v), in_rows.emplace_back();
+  // A DSA indexer's key projection reads the block's input as q, k and v do: its rows after theirs, one GEMM
+  // (backends/common/target_stacks.h)
+  const bool dsa = b.has_indexer && b.index_mode == FLYX_INDEX_DSA;
+  if (dsa) in_ws.push_back(b.index_k), in_rows.emplace_back(), a.dsa_key = b.index_dim;
   a.w_in = L.lin_stack_quant(in_ws, dq, &rows, in_rows);
   expect(rows == a.n_in(), "attention q|k|v rows do not match its dimensions");
   a.w_out = L.lin_quant(b.o, dq);
@@ -576,7 +593,25 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     a.budget = b.token_budget;
     a.index_q_norm = norm(L, b.index_q_norm);
     a.index_k_norm = norm(L, b.index_k_norm);
-    a.index_in = L.lin_stack_quant({b.index_q, b.index_k}, dq, &rows);
+    if (dsa) {  // its open rules: dsa_refusal (abi_modes_implemented)
+      a.index_mode = FLYX_INDEX_DSA;
+      a.key_bits = b.index_key_bits;
+      a.index_in = L.lin_stack_quant({b.index_q}, dq, &rows);
+      expect(rows == b.index_heads * b.index_dim && L.t(b.index_w)->ndim == 2 &&
+                 L.t(b.index_w)->shape[0] == b.index_heads && L.t(b.index_w)->shape[1] == b.hidden,
+             "a DSA indexer's query or head weight rows do not match its heads");
+      // its rows' head weights in index_proj's key columns (dsa_inputs): no more heads than a key's dims
+      expect(b.index_heads <= b.index_dim, "a DSA indexer of more heads than a key has dims");
+      a.index_w = dsa_head_weights(L, b.index_w);
+      a.iq_norm = layer_norm(L, b.index_q_in);
+      a.ik_norm = layer_norm(L, b.index_k_out);
+      // the keys as the indexer rounds them, whatever option index_prec (QSA's) says
+      const int prec = b.index_key_bits == 16 ? kIndexFp16 : kIndexFp32;
+      expect(is.prec < 0 || is.prec == prec, "attention blocks of one indexer state with keys of other bits");
+      is.prec = prec;
+    } else {
+      a.index_in = L.lin_stack_quant({b.index_q, b.index_k}, dq, &rows);
+    }
   }
   expect((b.q_b >= 0) == (b.k_b >= 0) && (b.k_b >= 0) == (b.v_b >= 0) && (b.q_b < 0 || !a.gate),
          "an attention block's q, k and v biases: all three or none, never with an output gate");
@@ -594,6 +629,7 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
         }
         qkv.insert(qkv.end(), v.begin(), v.end());
       }
+      qkv.resize(qkv.size() + size_t(a.dsa_key), 0.f);  // a DSA indexer's key rows: none
       expect(int(qkv.size()) == a.n_in(), "an attention block's q|k|v biases do not match its rows");
       a.qkv_b = L.model()->alloc<float>(qkv.size());
       L.copy_to_dst(a.qkv_b, qkv.data(), qkv.size() * sizeof(float));
@@ -1715,6 +1751,7 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
       linears({b.mlp.down});
     } else if (b.kind == FLYX_BLOCK_ATTN) {
       linears({b.attn.o});
+      if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA) linears({b.attn.index_q});  // in no stack
     } else if (b.kind == FLYX_BLOCK_GDN) {
       linears({b.gdn.out});
     } else if (b.kind == FLYX_BLOCK_MOE) {
@@ -2109,6 +2146,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         if (x.gate == FLYX_GATE_SEPARATE) in_ws.push_back(x.gate_w);
         if (!a.kv_shared) in_ws.push_back(x.k);
         if (!a.kv_shared && !a.v_from_k) in_ws.push_back(x.v);
+        const bool dsa = x.has_indexer && x.index_mode == FLYX_INDEX_DSA;  // as attention(): index_k's rows in w_in
+        if (dsa) in_ws.push_back(x.index_k), a.dsa_key = x.index_dim;
         a.w_in = shape_lin_quant(d, o, in_ws, q);
         a.w_out = shape_lin_quant(d, o, {x.o}, q);
         a.kv = state_of(sm.kv, x.kv, "K/V");
@@ -2118,8 +2157,17 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
           a.index_heads = x.index_heads;
           a.group = x.group_size;
           a.budget = x.token_budget;
-          a.index_in = shape_lin(d, o, {x.index_q, x.index_k});
+          a.index_in = dsa ? shape_lin(d, o, {x.index_q}) : shape_lin(d, o, {x.index_q, x.index_k});
           m->states.index.at(size_t(a.index_state)).group = a.group;
+          if (dsa) {
+            a.index_mode = FLYX_INDEX_DSA;
+            a.key_bits = x.index_key_bits;
+            m->states.index.at(size_t(a.index_state)).prec = x.index_key_bits == 16 ? kIndexFp16 : kIndexFp32;
+            // as dsa_head_weights: a float matrix linear_f32's (no GEMM's inputs), another format a GEMM's
+            const flyx_tensor_view* hw = x.index_w >= 0 && x.index_w < d.n_weights ? d.weights[x.index_w].t : nullptr;
+            if (hw && hw->dtype != FLYX_DT_F32 && hw->dtype != FLYX_DT_BF16 && hw->dtype != FLYX_DT_F16)
+              a.index_w = shape_lin(d, o, {x.index_w});
+          }
         }
         m->states.kv.at(size_t(a.kv)).sparse = a.index_state >= 0;
         a.window = x.window;
@@ -2463,9 +2511,10 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 }
 
 // What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules in
-// that mode's bind with abi_checks.h's strings (HC READ and WRITE's and the gated delta product's at open, before the
-// bind: hc_read_write_refusal, gated_delta_product_refusal).
-constexpr interfaces::abi_checks::Implemented kImplemented{.hc_read_write = true, .gated_delta_product = true};
+// that mode's bind with abi_checks.h's strings (HC READ and WRITE's, the gated delta product's and DSA's at open,
+// before the bind: hc_read_write_refusal, gated_delta_product_refusal, dsa_refusal).
+constexpr interfaces::abi_checks::Implemented kImplemented{
+    .hc_read_write = true, .gated_delta_product = true, .dsa = true};
 
 // ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), cpu_ref's check_hc_read_write in its
 // order and core/interfaces/abi_checks.h's words, so both backends refuse a description first for the same rule: the
@@ -2608,12 +2657,42 @@ std::string gated_delta_product_refusal(const flyx_model_desc& d) {
   return {};
 }
 
+// An attention block's index_mode against backend_abi.h's rules for DSA, in abi_checks.h's words and cpu_ref's order
+// (index_mode_refusal there), so a block breaking two rules gets the same words from both; null where it opens.  QSA
+// reads none of DSA's fields.
+const char* dsa_refusal(const flyx_attn_block& b) {
+  namespace rules = interfaces::abi_checks;
+  if (b.index_mode != FLYX_INDEX_QSA && b.index_mode != FLYX_INDEX_DSA) return rules::kIndexMode;
+  if (b.index_mode == FLYX_INDEX_QSA) return nullptr;
+  auto layer_norm_set = [](const flyx_vnorm& n) { return n.kind == FLYX_NORM_LAYER && n.w >= 0 && n.b >= 0; };
+  if (!b.has_indexer) return rules::kDsaIndexer;
+  if (b.index_w < 0) return rules::kDsaIndexW;
+  if (b.index_key_bits != 16 && b.index_key_bits != 32) return rules::kDsaKeyBits;
+  if (!layer_norm_set(b.index_q_in) || !layer_norm_set(b.index_k_out)) return rules::kDsaNorms;
+  if (b.group_size != 1) return rules::kDsaGroup;
+  if (b.index_kv_heads != 1) return rules::kDsaIndexKvHeads;
+  if (b.rot_dim != 0 || b.rope_kind != FLYX_ROPE_PLAIN || flyx::ops::rope_yarn_active(b.yarn) ||
+      b.mrope_section[0] > 0 || b.mrope_section[1] > 0 || b.mrope_section[2] > 0)
+    return rules::kDsaRotary;
+  if (b.q_norm.w >= 0 || b.k_norm.w >= 0) return rules::kDsaQkNorm;
+  if (b.sinks >= 0) return rules::kDsaSinks;
+  if (b.window != 0) return rules::kDsaWindow;
+  if (b.kv_shared) return rules::kDsaKvShared;
+  if (std::any_of(b.lora, b.lora + 4, [](const flyx_lora& l) { return l.rank > 0; })) return rules::kDsaAdapters;
+  if (b.index_q_norm.w >= 0 || b.index_k_norm.w >= 0) return rules::kDsaIndexNorms;
+  return nullptr;
+}
+
 }  // namespace
 
 bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
   *why = interfaces::abi_checks::unimplemented(d, kImplemented);
   if (why->empty()) *why = hc_read_write_refusal(d);  // the modes this backend runs, held to their rules
   if (why->empty()) *why = gated_delta_product_refusal(d);
+  for (int i = 0; why->empty() && d.blocks && i < d.n_blocks; ++i)
+    if (d.blocks[i].kind == FLYX_BLOCK_ATTN)
+      if (const char* rule = dsa_refusal(d.blocks[i].attn))
+        *why = interfaces::abi_checks::block_refusal(FLYX_BLOCK_ATTN, i, rule);
   return why->empty();
 }
 
@@ -2865,8 +2944,13 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       if (!interleaved) q(b.attn.q);
       if (b.attn.gate == FLYX_GATE_SEPARATE) q(b.attn.gate_w);
       if (!interleaved) q(b.attn.k);
-      q(b.attn.v); q(b.attn.o);
-      if (b.attn.has_indexer) { q(b.attn.index_q); q(b.attn.index_k); }
+      q(b.attn.v);
+      if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA) {  // index_k in w_in; index_w apart
+        q(b.attn.index_k); q(b.attn.o); q(b.attn.index_q); q(b.attn.index_w);
+      } else {
+        q(b.attn.o);
+        if (b.attn.has_indexer) { q(b.attn.index_q); q(b.attn.index_k); }
+      }
       break;
     }
     case FLYX_BLOCK_GDN:
@@ -2958,8 +3042,10 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
     track_lin(a->w_in);
     track_lin(a->w_out);
     track_lin(a->index_in);
+    track_lin(a->index_w);
     for (Norm* n : {&a->norm, &a->q_norm, &a->k_norm, &a->index_q_norm, &a->index_k_norm, &a->post_norm})
       track_norm(*n);
+    for (LayerNormW* n : {&a->iq_norm, &a->ik_norm}) track(n->w), track(n->b);
     track(a->qkv_b);
     track(a->o_b);
     track(a->sinks);
@@ -3692,6 +3778,10 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
           mark_w(b.attn.norm.w); mark_w(b.attn.q_norm.w); mark_w(b.attn.k_norm.w); mark_w(b.attn.post_norm.w);
           mark_w(b.attn.q_b); mark_w(b.attn.k_b); mark_w(b.attn.v_b); mark_w(b.attn.o_b); mark_w(b.attn.sinks);
           if (b.attn.has_indexer) { mark_w(b.attn.index_q_norm.w); mark_w(b.attn.index_k_norm.w); }
+          if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA) {
+            mark_w(b.attn.index_q_in.w); mark_w(b.attn.index_q_in.b);
+            mark_w(b.attn.index_k_out.w); mark_w(b.attn.index_k_out.b);
+          }
           break;
         case FLYX_BLOCK_GDN:
           mark_w(b.gdn.norm.w); mark_w(b.gdn.out_norm.w); mark_w(b.gdn.conv_w); mark_w(b.gdn.A_log); mark_w(b.gdn.dt_bias);
@@ -3884,7 +3974,10 @@ int qsa_host_bytes_per_position(const flyx_model_desc* desc, const flyx_open_opt
   for (int i = 0; i < desc->n_blocks; ++i) {
     const flyx_block& b = desc->blocks[i];
     if (b.kind != FLYX_BLOCK_ATTN || b.attn.kv < 0 || b.attn.kv >= desc->n_states) continue;
-    if (b.attn.has_indexer && b.attn.group_size > 0 && b.attn.token_budget > 0) qsa_kv[size_t(b.attn.kv)] = 1;
+    // (a DSA layer's K/V stays on the device: state.cpp's qsa_shape)
+    if (b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_QSA && b.attn.group_size > 0 &&
+        b.attn.token_budget > 0)
+      qsa_kv[size_t(b.attn.kv)] = 1;
     if (b.attn.window > 0) window16[size_t(b.attn.kv)] = 1;
   }
   const int32_t kv_fmt = opts ? opts->kv_format : 0;

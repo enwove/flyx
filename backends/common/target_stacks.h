@@ -9,21 +9,25 @@
 namespace flyx::backends {
 
 // The linears of a target block that the CUDA binder always runs as one GEMM, their rows stacked in this order:
-// attention q|k|v and its indexer's q|k, an MLP's gate|up, a gated delta net's qkv|z|b|a (q|k|v|z|b|a where its q, k
-// and v are apart), a Mamba-2 mixer's x|z|dt, an MoE's shared expert gate|up (a gateless one's up is alone in its GEMM).
-// A stack of several formats is held in one (WeightLoader::lin_stack), so whatever sizes or mirrors the held weights
-// (CUDA's preflight and AUTO, cpu_ref) reads every stack from here. Stacks the binder forms only when their members
-// agree (can_stack) are not listed: they never hold a member otherwise than its file.
+// attention q|k|v and its indexer's q|k (a DSA indexer's k after v instead: its q reads a LayerNorm of the block's
+// input, ABI 142), an MLP's gate|up, a gated delta net's qkv|z|b|a (q|k|v|z|b|a where its q, k and v are apart), a
+// Mamba-2 mixer's x|z|dt, an MoE's shared expert gate|up (a gateless one's up is alone in its GEMM).  A stack of
+// several formats is held in one (WeightLoader::lin_stack), so whatever sizes or mirrors the held weights (CUDA's
+// preflight and AUTO, cpu_ref) reads every stack from here. Stacks the binder forms only when their members agree
+// (can_stack) are not listed: they never hold a member otherwise than its file.
 template <class Fn>
 void for_each_target_stack(const flyx_block& b, Fn&& fn) {
   switch (b.kind) {
-    case FLYX_BLOCK_ATTN:  // a gate weight of its own (FLYX_GATE_SEPARATE) after q's rows
+    case FLYX_BLOCK_ATTN: {  // a gate weight of its own (FLYX_GATE_SEPARATE) after q's rows
+      const bool dsa = b.attn.has_indexer && b.attn.index_mode == FLYX_INDEX_DSA;
+      const int key = dsa ? b.attn.index_k : -1;  // -1: no member (a stack takes the weights >= 0)
       if (b.attn.gate == FLYX_GATE_SEPARATE)
-        fn(std::initializer_list<int>{b.attn.q, b.attn.gate_w, b.attn.k, b.attn.v});
+        fn(std::initializer_list<int>{b.attn.q, b.attn.gate_w, b.attn.k, b.attn.v, key});
       else
-        fn(std::initializer_list<int>{b.attn.q, b.attn.k, b.attn.v});
-      if (b.attn.has_indexer) fn(std::initializer_list<int>{b.attn.index_q, b.attn.index_k});
+        fn(std::initializer_list<int>{b.attn.q, b.attn.k, b.attn.v, key});
+      if (b.attn.has_indexer && !dsa) fn(std::initializer_list<int>{b.attn.index_q, b.attn.index_k});
       break;
+    }
     case FLYX_BLOCK_MLP:
       fn(std::initializer_list<int>{b.mlp.gate, b.mlp.up});
       break;

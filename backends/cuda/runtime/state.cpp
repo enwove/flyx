@@ -339,7 +339,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
         n.index_proj = std::max(n.index_proj, (1 + a->index_heads) * a->index_dim);
         n.index_group = n.index_group ? std::min(n.index_group, a->group) : a->group;
         n.index_keep = std::max(n.index_keep, a->budget / a->group);
-        n.q8 |= a->index_in.q8_inputs();
+        n.q8 |= a->index_in.q8_inputs() || a->index_w.q8_inputs();
+        // DSA: its query input's LayerNorm rows in act (attn_layer's dsa_inputs)
+        if (a->index_mode == FLYX_INDEX_DSA) n.act = std::max(n.act, a->hidden);
       }
       n.proj = std::max(n.proj, a->n_in());
       n.act = std::max(n.act, a->nh * a->hd);
@@ -516,7 +518,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.fp4_lin = n.fp4_lin || lin_fp4(g->w_in) || lin_fp4(g->w_out);
     } else if (const auto* a = std::get_if<AttnBlock>(&b)) {
       if (!mtp_parts[i]) n.fp4 = n.fp4 && a->w_in.q && a->w_out.q;
-      n.fp4_lin = n.fp4_lin || lin_fp4(a->w_in) || lin_fp4(a->w_out) || lin_fp4(a->index_in);
+      n.fp4_lin = n.fp4_lin || lin_fp4(a->w_in) || lin_fp4(a->w_out) || lin_fp4(a->index_in) || lin_fp4(a->index_w);
     } else if (const auto* f = std::get_if<MlpBlock>(&b)) {
       if (!mtp_parts[i]) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
       n.fp4_lin = n.fp4_lin || lin_fp4(f->w_gu) || lin_fp4(f->w_down) || lin_fp4(f->w_pl_gate) || lin_fp4(f->w_pl_proj);
@@ -1658,8 +1660,8 @@ void init_qsa_stage_shape(flyx_bmodel* m) {
   bool any_packed = false;
   for (const Block& blk : m->blocks) {
     const auto* a = std::get_if<AttnBlock>(&blk);
-    if (!a || a->index_state < 0 || a->group <= 0 || a->budget <= 0 || a->kv < 0 ||
-        size_t(a->kv) >= m->states.kv.size())
+    if (!a || a->index_state < 0 || a->index_mode == FLYX_INDEX_DSA || a->group <= 0 || a->budget <= 0 ||
+        a->kv < 0 || size_t(a->kv) >= m->states.kv.size())
       continue;
     const KvSpec& k = m->states.kv[size_t(a->kv)];
     if (!k.sparse) continue;
@@ -2013,7 +2015,8 @@ using QsaShape = paged::QsaGroupKeep;
 QsaShape qsa_shape(const flyx_bmodel* m, int kv) {
   for (const Block& blk : m->blocks)
     if (const auto* a = std::get_if<AttnBlock>(&blk); a && a->kv == kv && a->index_state >= 0 && a->group > 0)
-      return paged::qsa_group_keep(a->group, a->budget);
+      // a DSA layer's K/V stays on the device: no QsaCache (its selection reads a position anywhere)
+      return a->index_mode == FLYX_INDEX_DSA ? QsaShape{} : paged::qsa_group_keep(a->group, a->budget);
   return {};
 }
 
@@ -3248,7 +3251,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     IndexBuf ib;
     ib.dim = ix.dim;
     ib.group = std::max(1, ix.group);
-    ib.prec = index_prec;
+    ib.prec = ix.prec >= 0 ? ix.prec : index_prec;  // a DSA indexer's keys at their bits
     ib.max_groups = s->cap / ib.group + 1;
     // The raw ring: the rows of the rounds a rewind reaches back across, a pass's rows, and the incomplete group
     // before them (rewind_floor: no rewind past what it holds).
@@ -3276,7 +3279,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   if (m->need.index_group) {
     const int stride = s->cap / m->need.index_group + 1;
     s->index_tile = qsa_static_score_tile(stride);
-    s->index_scores_bytes = size_t(s->index_tile) * size_t(stride) * sizeof(float);
+    s->index_scores_bytes =  // tile x stride floats (op_sizing.h)
+        size_t(ws_sizing::index_score_floats(s->index_tile, s->cap, m->need.index_group)) * sizeof(float);
     s->index_selected_cap = std::max(s->index_tile, std::min(kIndexTileMax, s->cap));
     s->index_selected = s->alloc<int>(size_t(s->index_selected_cap) * m->need.index_keep);
     if (stride > kQsaSelectSplitMin)

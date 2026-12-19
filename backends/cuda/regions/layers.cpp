@@ -1919,22 +1919,45 @@ void attn_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int l
   }
 }
 
+// An attention block's indexer as indexed_attention.cu's launchers take it: QSA's, or DSA's (ABI 142) with its key
+// LayerNorm, key bits and head weights' scale 1 / sqrt(dim heads).  With the rows' index_proj and proj (null: none, for
+// compact_index), a DSA row's head weights are index_proj's columns after the queries (dsa_inputs) and its key proj's
+// last (index_k's rows of w_in).
+static SparseIndex sparse_index(const AttnBlock& a, const int32_t* pos_3d, const float* index_proj = nullptr,
+                                const float* proj = nullptr, int ld_proj = 0) {
+  SparseIndex ix{a.index_dim,
+                 a.index_heads,
+                 a.group,
+                 a.budget / a.group,
+                 a.rot,
+                 a.theta,
+                 a.mrope(pos_3d),
+                 a.index_q_norm.w,
+                 a.index_k_norm.w,
+                 a.index_q_norm.eps,
+                 a.index_q_norm.offset};
+  if (a.index_mode != FLYX_INDEX_DSA) return ix;
+  ix.mode = FLYX_INDEX_DSA;
+  ix.kn = a.ik_norm.w;
+  ix.kb = a.ik_norm.b;
+  ix.k_eps = a.ik_norm.eps;
+  ix.key_bits = a.key_bits;
+  ix.w_scale = float(1.0 / std::sqrt(double(a.index_dim) * double(a.index_heads)));
+  if (index_proj) {
+    ix.w = index_proj + size_t(a.index_heads) * a.index_dim;
+    ix.ldw = (a.index_heads + 1) * a.index_dim;
+    ix.key = proj + (a.n_in() - a.dsa_key);
+    ix.ldk = ld_proj;
+  }
+  return ix;
+}
+
 bool qsa_round_seq(const Pass& ps, const AttnBlock& a, const float* proj, int ld_proj, float* index_proj, float* q,
                    float* out, float* part, const Launch& L, bool may_stage_q8) {
   flyx_seq* s = ps.s;
   const int nh = a.nh, nkv = a.nkv, hd = a.hd, R = ps.rows;
   const KvBuf& kb = attn_round_prep(ps, a, proj, ld_proj, q, L.st);
-  const SparseIndex ix{a.index_dim,
-                       a.index_heads,
-                       a.group,
-                       a.budget / a.group,
-                       a.rot,
-                       a.theta,
-                       a.mrope(ps.pos_3d),
-                       a.index_q_norm.w,
-                       a.index_k_norm.w,
-                       a.index_q_norm.eps,
-                       a.index_q_norm.offset};
+  const SparseIndex ix = sparse_index(a, ps.pos_3d, index_proj, proj, ld_proj);
   const int splits = part ? qsa_decode_splits(ix.keep, ix.group, kQsaDecodeSplits) : 1;
   const bool stage_q8 = may_stage_q8 && splits > 1;
   const int cap_stride = s->cap / s->m->need.index_group + 1;
@@ -1986,6 +2009,29 @@ void attn_out_project_fused(const Pass& ps, const AttnBlock& a, int R, int ldu, 
   }
   attn_out_project(rv, a, R, ldu, split);
 }
+
+// A DSA indexer's inputs (ABI 142, backend_abi.h) from the block's normed input x_n (a body's x; else x's norm, here in
+// float32 into h, a prefill pass's qbuf, free until attn_prep): its query heads index_q(LayerNorm(x_n; index_q_in))
+// (the LayerNorm in act, free until the attention) into index_proj's first heads x dim columns, and its head weights
+// index_w(x_n) into the columns after them, which hold QSA's key (a DSA row's key is w_in's: index_k's rows).  A float
+// index_w takes float32 inputs: linear_f32 in rounds and passes of a round's rows, linear_f32_pass in longer passes
+// (gemm()'s rule for exact weights; FLYX_ACT_F32's, design 5.7).
+void dsa_inputs(const Pass& ps, const AttnBlock& a) {
+  const RowView& rv = ps.v;
+  const Launch& L = rv.L;
+  const int H = a.hidden, R = ps.rows, Q = a.index_heads, width = (Q + 1) * a.index_dim;
+  const float* xn = rv.b.x;
+  if (!a.body_only) {
+    rmsnorm(rv.b.x, H, a.norm.w, a.norm.offset, a.norm.eps, rv.b.h, H, R, H, L.st);
+    xn = rv.b.h;
+  }
+  layernorm(xn, H, a.iq_norm.w, a.iq_norm.b, a.iq_norm.eps, rv.b.act, H, R, H, L.st);
+  gemm(rv.b.act, H, a.index_in, Q * a.index_dim, H, rv.b.index_proj, width, R, false, L);
+  float* w = rv.b.index_proj + size_t(Q) * a.index_dim;
+  if (!a.index_w.round.f32 && !a.index_w.round.b16) gemm(xn, H, a.index_w, Q, H, w, width, R, false, L);
+  else if (R <= FLYX_MAX_ROWS || L.round_rows) linear_f32(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st, &L);
+  else linear_f32_pass(xn, H, a.index_w.round, Q, H, w, width, R, false, L.st);
+}
 }  // namespace
 
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
@@ -2004,7 +2050,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     const bool staged = fused && ps.res && ps.res->x_staged && ps.res->x_staged_q8 == a.w_in.q8_inputs() &&
                         can_stage_lin(a.w_in, H, R, L);
     const bool staged_pass = a.w_in.q8_inputs() && x_staged_pass_q8(ps, fused, L);  // by the HC MIX before
-    const bool staged_ix = a.index_state >= 0 &&
+    const bool staged_ix = a.index_state >= 0 && a.index_mode == FLYX_INDEX_QSA &&
                            ((staged && ps.res->x_staged_q8 == a.index_in.q8_inputs() &&
                              can_stage_lin(a.index_in, H, R, L)) ||
                             (staged_pass && a.index_in.q8_inputs()));
@@ -2040,8 +2086,11 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   }
   // A QSA indexer reads the input the projections read: a body's mixed rows (below), else the normed residual,
   // projected here: h, which the generic producer normalizes into, is a prefill pass's qbuf too (state.cpp's slot B),
-  // free only until the queries are prepared.
-  if (a.index_state >= 0 && !a.body_only) {
+  // free only until the queries are prepared.  A DSA indexer's inputs, here for both.
+  if (a.index_state >= 0 && a.index_mode == FLYX_INDEX_DSA) {
+    dsa_inputs(ps, a);
+    index_proj_done = true;
+  } else if (a.index_state >= 0 && !a.body_only) {
     const int width = (a.index_heads + 1) * a.index_dim;
     norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
   }
@@ -2059,7 +2108,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     attn_out_project_fused(ps, a, R, ldu, split, fused);
     return;
   }
-  // A QSA layer's round over K/V on the device: the launches of batch_hc.cpp's attn_seqs for a sequence's rows.
+  // A QSA (or DSA) layer's round over K/V on the device: the launches of batch_hc.cpp's attn_seqs for a sequence's
+  // rows.
   if (ps.round && !tree && a.index_state >= 0 && !kb.qsa_host()) {
     if (a.body_only && !index_proj_done) {
       const int width = (a.index_heads + 1) * a.index_dim;
@@ -2139,17 +2189,7 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
   if (a.index_state >= 0) {
     const int width = (a.index_heads + 1) * a.index_dim;
     if (a.body_only && !index_proj_done) gemm(rv.b.x, H, a.index_in, width, H, rv.b.index_proj, width, R, false, L);
-    SparseIndex ix{a.index_dim,
-                   a.index_heads,
-                   a.group,
-                   a.budget / a.group,
-                   a.rot,
-                   a.theta,
-                   a.mrope(ps.pos_3d),
-                   a.index_q_norm.w,
-                   a.index_k_norm.w,
-                   a.index_q_norm.eps,
-                   a.index_q_norm.offset};
+    SparseIndex ix = sparse_index(a, ps.pos_3d, rv.b.index_proj, rv.b.proj, rv.ld_proj);
     const IndexCache cache = s->index_bufs.at(a.index_state).ref();
     // A prompt pass's rows that see no more groups than the layer keeps attend to every position before them: the
     // causal attention a layer without an indexer runs in a pass of R rows, their index keys written for the rows
@@ -2183,6 +2223,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
         shift_params(s->P, s->P_shift, dense, st);
         P = s->P_shift;
         if (ix.rope.pos_3d) ix.rope.pos_3d += 3 * dense;
+        if (ix.w) ix.w += size_t(dense) * ix.ldw;  // DSA: the rows' head weights and keys as proj's
+        if (ix.key) ix.key += size_t(dense) * ix.ldk;
       }
       const size_t q_row = size_t(nh) * hd;
       const bool prefill_tc = wide && opts(L).attention != kAttnSplit;
@@ -3511,12 +3553,14 @@ bool next_reads_pass_q8(const Pass& ps, int H, int R, const Launch& L) {
 
 // Whether the next block (already confirmed by next_reads_pass_q8) consumes x solely through L.scratch->q8 and then
 // overwrites b.x (accumulate = false): a body_only GDN or attention layer with no adapters and (if QSA) 8-bit
-// index_in.  Then gemm_q8_0_tma_hc_mix_wide16 may skip writing the float32 b.x rows entirely (zero readers).
+// index_in (a DSA indexer reads x in float32: dsa_inputs).  Then gemm_q8_0_tma_hc_mix_wide16 may skip writing the
+// float32 b.x rows entirely (zero readers).
 bool next_skips_pass_x(const Pass& ps) {
   if (!ps.next_block || residual16(ps)) return false;
   if (const auto* ng = std::get_if<GdnBlock>(ps.next_block)) return ng->body_only && !ng->lora;
   if (const auto* na = std::get_if<AttnBlock>(ps.next_block))
-    return na->body_only && !na->lora && !na->post_norm.w && (na->index_state < 0 || na->index_in.q8_inputs());
+    return na->body_only && !na->lora && !na->post_norm.w &&
+           (na->index_state < 0 || (na->index_mode == FLYX_INDEX_QSA && na->index_in.q8_inputs()));
   return false;
 }
 
@@ -5798,18 +5842,7 @@ void compact_path(const Pass& ps) {
       if (const auto* a = std::get_if<AttnBlock>(&blk);
           a && a->index_state >= 0 && !compacted[size_t(a->index_state)]) {
         compacted[size_t(a->index_state)] = true;
-        SparseIndex ix{a->index_dim,
-                       a->index_heads,
-                       a->group,
-                       a->budget / a->group,
-                       a->rot,
-                       a->theta,
-                       a->mrope(nullptr),
-                       a->index_q_norm.w,
-                       a->index_k_norm.w,
-                       a->index_q_norm.eps,
-                       a->index_q_norm.offset};
-        compact_index(ix, s->index_bufs.at(a->index_state).ref(), s->P, s->tree, st);
+        compact_index(sparse_index(*a, nullptr), s->index_bufs.at(a->index_state).ref(), s->P, s->tree, st);
       }
   }
   compact_kv(s->tree_kv, s->n_tree_kv, s->tree_kv_bytes, s->P, s->tree, st);
