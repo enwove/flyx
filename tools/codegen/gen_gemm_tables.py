@@ -1245,8 +1245,7 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                "it gives a row and KV head; the rows times controllers of a loop_control launch from which a gate "
                "block takes two outputs, and four (0: the table names none); the far key tiles of relative attention "
                "from which a round's row takes them on binary16 tensor cores (0: never) and the rows times far keys "
-               "from which a prompt pass takes them on a kernel of their own (0: never); the rows a round of several "
-               "sequences takes in all (0: FLYX_MAX_ROWS).")
+               "from which a prompt pass takes them on a kernel of their own (0: never).")
     for key, array, *_ in SKU_COUNTS:
         counts = sku_counts[key] or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
