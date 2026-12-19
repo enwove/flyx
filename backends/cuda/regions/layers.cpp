@@ -2542,7 +2542,8 @@ LoopGate loop_gate(const LoopWeights& w, const float* cur, const float* msg, flo
 
 bool can_bf16_presplit(const Lin& w, int rows, int K, const Launch& L) {
   return rows > 16 && !L.round_rows && !opts(L).row_gemms && (K % 32) == 0 && !w.packed() && !w.q && w.w &&
-         L.scratch && !L.scratch->af32 && L.scratch->abuf && size_t(rows) * size_t(K) <= L.scratch->dispatch_abuf_cap();
+         !w.f32_inputs && L.scratch && !L.scratch->af32 && L.scratch->abuf &&
+         size_t(rows) * size_t(K) <= L.scratch->dispatch_abuf_cap();
 }
 
 // The controller's down half: its normed concat and the down projection into ctrl_gate [rows][rank].
@@ -4727,8 +4728,11 @@ void MoeRun::enter() {
   // The router's bf16 rows written by the norm where gemm would stage them: not where moe_route_pass or
   // moe_route_pass256 takes the router's weights, which read float32 rows (exact weights up to 128 experts, as
   // gpt-oss's and Inkling-2's, in passes of any length; bf16 weights of 129 to 512 experts in passes of 256 rows or
-  // more).  Not a body_only block's, so its rows are rv.b.h (moe_in below); nor a router's with an input of its own.
-  const bool router_route256 = !f.expert_scale && moe_route_pass256_takes(rv.b.h, H, f.router.round, R, E, H, K, L);
+  // more).  Not a body_only block's, so its rows are rv.b.h (moe_in below); nor a router's with an input of its own,
+  // or with float32 inputs in every pass (FLYX_ACT_F32: can_bf16_presplit).  moe_route_pass256 rounds its rows to
+  // bf16 and selects on the gated scores: never a FLYX_ACT_F32 router's, nor one with the bias on the logits.
+  const bool router_route256 = !f.expert_scale && !f.router_bias_on_logits && !f.router.f32_inputs &&
+                               moe_route_pass256_takes(rv.b.h, H, f.router.round, R, E, H, K, L);
   router_presplit = !ps.round && fused && opts(L).prefill_proj_fuse && !f.body_only && !f.router_in &&
                     !router_route256 && !moe_route_pass_takes(rv.b.h, H, f.router.round, R, E, H, K, L) &&
                     can_bf16_presplit(f.router, R, H, L);
@@ -4788,15 +4792,17 @@ void MoeRun::route() {
   // A pass's router on exact weights where moe_route_pass takes it, its routing in the same launch but for 33 to 128
   // experts in a pass of up to 256 rows (fusion=0 always: linear_f32_pass's logits, then moe_route, the same experts
   // and weights); bf16 weights of 129 to 512 experts in passes of 256 rows or more, fused (moe_route_pass256);
-  // else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route
-  route_pass256 =
-      !ps.round && fused && !f.expert_scale && moe_route_pass256_takes(router_x, H, f.router.round, R, E, H, K, L);
+  // else, and for a block with expert scales (moe_route's alone), the router's GEMM, then moe_route.  The fused routers
+  // select by the gated scores: a router with the bias on the logits takes linear_f32_pass's logits (or its GEMM's,
+  // FLYX_ACT_F32's linear_f32_pass past 128 experts), then moe_route with bias_on_logits, fused or not.
+  route_pass256 = !ps.round && fused && !f.expert_scale && !f.router_bias_on_logits && !f.router.f32_inputs &&
+                  moe_route_pass256_takes(router_x, H, f.router.round, R, E, H, K, L);
   const bool route_pass = !f.expert_scale && moe_route_pass_takes(router_x, H, f.router.round, R, E, H, K, L);
   bool histogram_done = false;
   if (route_pass256) {
     moe_route_pass256(router_x, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights,
                       f.norm_eps, f.route_scale, rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b);
-  } else if (route_pass && fused) {
+  } else if (route_pass && fused && !f.router_bias_on_logits) {
     moe_route_pass(router_x, H, f.router.round, R, E, H, K, f.router_bias, f.gating_sigmoid, f.norm_weights, f.norm_eps,
                    f.route_scale, rv.b.moe_idx, rv.b.moe_w, rv.b.proj, L, f.router_logit_b);
   } else {
@@ -4804,8 +4810,8 @@ void MoeRun::route() {
     else if (router_presplit || router_staged) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
     else if (!gemm_router(router_x, H, f.router, E, H, rv.b.proj, E, R, L))
       gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
-    const bool route_counted =
-        fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram && !f.router_logit_b && E <= 512;
+    const bool route_counted = fused && R <= FLYX_MAX_ROWS && !f.route_slots && f.route_histogram &&
+                               !f.router_logit_b && !f.router_bias_on_logits && E <= 512;
     if (route_counted) {
       const bool can_group =
           ps.round && R >= 2 && E <= 256 && K <= 16 && msc && msc->tasks && !f.paged_any_cpu_compute && !f.lora &&
@@ -4817,7 +4823,7 @@ void MoeRun::route() {
       histogram_done = true;
     } else {
       moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
-                rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, false, f.expert_scale);
+                rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, false, f.expert_scale, f.router_bias_on_logits);
     }
   }
   router_kept_scratch =

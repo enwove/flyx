@@ -1121,6 +1121,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   f.router = L.lin_f32(b.router);
   if (b.router_bias >= 0) f.router_bias = L.vec(b.router_bias);
   if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
+  f.router_bias_on_logits = b.router_bias_on_logits != 0;  // open's rules: with router_bias and sigmoid gating alone
   expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
          "an MoE block names its gate and up fused or apart, one way");
   expect(!gateless || (b.gate_up >= 0 && b.gate_b < 0 && b.up_b < 0 && b.down_b < 0 &&
@@ -2510,11 +2511,11 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
   return true;
 }
 
-// What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules in
-// that mode's bind with abi_checks.h's strings (HC READ and WRITE's, the gated delta product's and DSA's at open,
-// before the bind: hc_read_write_refusal, gated_delta_product_refusal, dsa_refusal).
+// What this backend runs of ABI 142's modes and fields: each unit's CUDA commit sets its own, and checks its rules
+// with abi_checks.h's strings at open, before the bind (abi_modes_implemented: hc_read_write_refusal,
+// gated_delta_product_refusal, dsa_refusal, act_f32_logit_bias_refusal).
 constexpr interfaces::abi_checks::Implemented kImplemented{
-    .hc_read_write = true, .gated_delta_product = true, .dsa = true};
+    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true};
 
 // ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), cpu_ref's check_hc_read_write in its
 // order and core/interfaces/abi_checks.h's words, so both backends refuse a description first for the same rule: the
@@ -2683,6 +2684,27 @@ const char* dsa_refusal(const flyx_attn_block& b) {
   return nullptr;
 }
 
+// The rules of FLYX_ACT_F32 and of an MoE router's bias on the logits, in abi_checks.h's words and cpu_ref's order
+// (the weights', then the blocks'): FLYX_ACT_F32 on F32 or BF16 weights alone (lin_f32 holds them exact), the bias on
+// the logits with its router_bias and sigmoid gating and not beside a logit bias (moe_route's bias_on_logits).  On
+// the description before anything is bound, not in the binds: open refuses them in these words before any device
+// work, drafters' and paged layers' blocks too.
+std::string act_f32_logit_bias_refusal(const flyx_model_desc& d) {
+  namespace ac = interfaces::abi_checks;
+  for (int i = 0; d.weights && i < d.n_weights; ++i) {
+    const flyx_weight& w = d.weights[i];
+    if (w.activations == FLYX_ACT_F32 && w.t && w.t->dtype != FLYX_DT_F32 && w.t->dtype != FLYX_DT_BF16)
+      return ac::weight_refusal(i, ac::kActF32Dtype);
+  }
+  for (int i = 0; d.blocks && i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind != FLYX_BLOCK_MOE || !b.moe.router_bias_on_logits) continue;
+    if (b.moe.router_bias < 0 || !b.moe.gating) return ac::block_refusal(b.kind, i, ac::kBiasOnLogitsNeeds);
+    if (b.moe.router_logit_b >= 0) return ac::block_refusal(b.kind, i, ac::kBiasOnLogitsBeside);
+  }
+  return {};
+}
+
 }  // namespace
 
 bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
@@ -2693,6 +2715,7 @@ bool abi_modes_implemented(const flyx_model_desc& d, std::string* why) {
     if (d.blocks[i].kind == FLYX_BLOCK_ATTN)
       if (const char* rule = dsa_refusal(d.blocks[i].attn))
         *why = interfaces::abi_checks::block_refusal(FLYX_BLOCK_ATTN, i, rule);
+  if (why->empty()) *why = act_f32_logit_bias_refusal(d);
   return why->empty();
 }
 
@@ -3502,6 +3525,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
       if (x.has_post_norm) f->post_norm = fill_norm(x.post_norm);
       if (x.has_out_norm) f->out_norm = fill_norm(x.out_norm);
       f->router = shape_lin(sd, m->opt, {x.router}); fill_lin_w(f->router, x.router);
+      f->router_bias_on_logits = x.router_bias_on_logits != 0;
       if (x.has_shared) {
         fill_lin_w(f->shared_gu, x.shared_gate >= 0 ? x.shared_gate : x.shared_up);
         fill_lin_w(f->shared_down, x.shared_down);

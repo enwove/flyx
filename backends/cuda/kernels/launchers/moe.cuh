@@ -195,10 +195,13 @@ bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks = 0);
 bool blocks_ahead(const L2Ranges& r, const Launch& L);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
 // selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
-// normalization and route_scale (Gemma 4's per-expert scale).
+// normalization and route_scale (Gemma 4's per-expert scale).  bias_on_logits (ABI 142's router_bias_on_logits,
+// NemoChonk's Flash; not beside logit_bias): the selection adds bias to the logits, not to the gated scores, the
+// weights from the gated scores as before (ops::moe_route's bias_on_logits).
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               const float* logit_bias = nullptr, bool force_generic = false, const float* expert_scale = nullptr);
+               const float* logit_bias = nullptr, bool force_generic = false, const float* expert_scale = nullptr,
+               bool bias_on_logits = false);
 // A prefill pass's router W [n_experts, K] (exact weights: linear_f32_pass's) on rows x and moe_route after it, in one
 // launch but where logits says: the same experts and weights.  False (nothing launched) where moe_route_pass_takes
 // says no: not a pass (rows <= FLYX_MAX_ROWS or Launch::round_rows), no exact weights (W.f32 and W.b16 null), fewer
@@ -213,6 +216,8 @@ bool moe_route_pass(const float* x, int ldx, RoundWeight W, int rows, int n_expe
                     int* idx_out, float* w_out, float* logits, const Launch& L, const float* logit_bias = nullptr);
 // ---- ABI 142: RELU2, latent MoE, F32 (NemoChonk) ----
 // Squared ReLU, latent experts and float32 inputs (moe.cu, rows.cu, regions/linear.cpp).
+// FLYX_ACT_F32's weights (Lin::f32_inputs: NemoChonk's routers) take gemm's exact branch in every pass: linear_f32 in
+// rounds and passes of 16 rows or fewer, linear_f32_pass in longer passes, both on float32 inputs as they are.
 // ---- end of ABI 142: RELU2, latent MoE, F32 ----
 // exact: situ_exact.h's sequence (moe_situ_exact) instead of tanhf and __expf.
 void situ_rows(const float* gu, int ld_gu, int I, float beta, float linear_beta, float* out, int ld_out, int rows,

@@ -248,7 +248,8 @@ class WeightLoader {
                      uint8_t* q8_payload, uint16_t* q8_scales, uint8_t* fq, uint8_t* fs, float* frs);
   // A round's exact float32 values, sharing the row-major prefill matrix (or its slice) when bf16 holds them.
   RoundWeight round_weight(int w, const bf16* prefill);
-  // A small control linear with exact float32 weights and activations in rounds for F32, F16 and F64 files.
+  // A small control linear with exact float32 weights and activations in rounds for F32, F16 and F64 files; in every
+  // pass for an F32 or BF16 weight whose inputs are FLYX_ACT_F32 (Lin::f32_inputs).
   Lin lin_f32(int w);
   float* vec(int w);
   float* vecs(const std::vector<int>& ws);

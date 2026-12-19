@@ -74,8 +74,9 @@ __device__ __forceinline__ float routed_weight(float prob, float norm, const flo
 
 // LOGIT_BIAS: the router's logit bias where it has one (gpt-oss: the router linear's own) added to each logit; the
 // other instance reads the logits alone.  expert_scale [E] (null: none): each routed weight times its expert's scale
-// (Gemma 4's).
-template <bool LOGIT_BIAS>
+// (Gemma 4's).  SEL_LOGIT (moe_route's bias_on_logits): the selection's score the logit plus bias in place of the
+// gated score plus bias; the weights the gated scores either way.
+template <bool LOGIT_BIAS, bool SEL_LOGIT = false>
 __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits,
                                                              const float* __restrict__ bias, int E, int top_k,
                                                              int gating_sigmoid, int norm_weights, float norm_eps,
@@ -102,7 +103,7 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
     for (int e = tid; e < E; e += kRouteThreads) {
       const float p = sigm(lg(e));
       probs[e] = p;
-      const float score = p + (bias ? bias[e] : 0.f);
+      const float score = (SEL_LOGIT ? lg(e) : p) + (bias ? bias[e] : 0.f);
       sel[e] = fmaxf(score, -INFINITY);  // CUDA fmax maps a NaN score to the lower endpoint.
     }
   } else {
@@ -120,7 +121,7 @@ __global__ void __launch_bounds__(kRouteThreads) k_moe_route(const float* logits
     for (int e = tid; e < E; e += kRouteThreads) {
       const float p = probs[e] * inv_z;
       probs[e] = p;
-      const float score = p + (bias ? bias[e] : 0.f);
+      const float score = (SEL_LOGIT ? lg(e) : p) + (bias ? bias[e] : 0.f);
       sel[e] = fmaxf(score, -INFINITY);  // CUDA fmax maps a NaN score to the lower endpoint.
     }
   }
@@ -168,7 +169,8 @@ __device__ __forceinline__ void saturating_add(uint32_t* count, uint32_t n) {
 // Fast 1-pass routing for E <= 512 (1..16 warps, 1 thread per expert): exact register bitonic sort per warp
 // (descending by score_better) followed by a warp-0 nw-way merge over top_k.  Preserves exact tie-breaking,
 // NaN ordering (valid experts use id < E, sentinels use id >= E), and Gate 4 row independence.  expert_scale as
-// k_moe_route's (routed_weight).
+// k_moe_route's (routed_weight).  SEL_LOGIT: k_moe_route's.
+template <bool SEL_LOGIT = false>
 __global__ void __launch_bounds__(512)
     k_moe_route_512(const float* logits, const float* __restrict__ bias, int E, int top_k, int gating_sigmoid,
                     int norm_weights, float norm_eps, float route_scale, int* __restrict__ idx_out,
@@ -190,7 +192,7 @@ __global__ void __launch_bounds__(512)
   float p, v;
   if (gating_sigmoid) {
     p = valid ? sigm(lr[tid]) : 0.f;
-    const float score = valid ? (p + (bias ? bias[tid] : 0.f)) : -INFINITY;
+    const float score = valid ? ((SEL_LOGIT ? lr[tid] : p) + (bias ? bias[tid] : 0.f)) : -INFINITY;
     v = valid ? fmaxf(score, -INFINITY) : -INFINITY;
   } else {
     const float raw = valid ? lr[tid] : -INFINITY;
@@ -223,7 +225,7 @@ __global__ void __launch_bounds__(512)
     __syncthreads();
     const float z = s_z[0];
     p = valid ? (ex * (1.f / z)) : 0.f;
-    const float score = valid ? (p + (bias ? bias[tid] : 0.f)) : -INFINITY;
+    const float score = valid ? ((SEL_LOGIT ? raw : p) + (bias ? bias[tid] : 0.f)) : -INFINITY;
     v = valid ? fmaxf(score, -INFINITY) : -INFINITY;
   }
 
@@ -3570,23 +3572,27 @@ bool blocks_ahead(const L2Ranges& r, const Launch& L) {
 
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
                bool norm_weights, float norm_eps, float route_scale, int* idx_out, float* w_out, const Launch& L,
-               const float* logit_bias, bool force_generic, const float* expert_scale) {
+               const float* logit_bias, bool force_generic, const float* expert_scale, bool bias_on_logits) {
   if (rows <= 0 || n_experts <= 0 || n_experts > kMoeRouteMaxExperts || top_k <= 0 || top_k > n_experts ||
       top_k > kRouteTop)
     throw std::runtime_error("moe_route: invalid dimensions");
-  // k_moe_route_512 adds no bias to the logits, and with an expert's scale it is moe_route_counted's: a router with
-  // either (gpt-oss's bias, Gemma 4's scales) takes k_moe_route here, the kernel the others are held to.
+  if (bias_on_logits && logit_bias) throw std::runtime_error("moe_route: the bias on the logits beside a logit bias");
+  // k_moe_route_512 adds no logit bias before the gating, and with an expert's scale it is moe_route_counted's: a
+  // router with either (gpt-oss's bias, Gemma 4's scales) takes k_moe_route here, the kernel the others are held to.
+  // The bias on the logits (SEL_LOGIT) both take, the same bits.
   if (!force_generic && !logit_bias && !expert_scale && n_experts <= 512) {
     const int threads = ceil_div(n_experts, 32) * 32;
-    launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
-                     int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out,
-                     static_cast<uint32_t*>(nullptr), static_cast<const float*>(nullptr));
+    launch_dependent(bias_on_logits ? k_moe_route_512<true> : k_moe_route_512<false>, dim3(rows), dim3(threads), L,
+                     logits, bias, n_experts, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
+                     idx_out, w_out, static_cast<uint32_t*>(nullptr), static_cast<const float*>(nullptr));
     return;
   }
   const size_t smem = size_t(2) * size_t(n_experts) * sizeof(float);
-  launch_dependent_smem(logit_bias ? k_moe_route<true> : k_moe_route<false>, dim3(rows), dim3(kRouteThreads), smem, L,
-                        logits, bias, n_experts, top_k, int(gating_sigmoid), int(norm_weights), norm_eps, route_scale,
-                        idx_out, w_out, logit_bias, expert_scale);
+  launch_dependent_smem(bias_on_logits ? k_moe_route<false, true>
+                        : logit_bias   ? k_moe_route<true>
+                                       : k_moe_route<false>,
+                        dim3(rows), dim3(kRouteThreads), smem, L, logits, bias, n_experts, top_k, int(gating_sigmoid),
+                        int(norm_weights), norm_eps, route_scale, idx_out, w_out, logit_bias, expert_scale);
 }
 
 bool moe_route_counted(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,
@@ -3613,8 +3619,9 @@ bool moe_route_counted(const float* logits, const float* bias, int rows, int n_e
     return false;
   }
   const int threads = ceil_div(n_experts, 32) * 32;
-  launch_dependent(k_moe_route_512, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k, int(gating_sigmoid),
-                   int(norm_weights), norm_eps, route_scale, idx_out, w_out, route_counts, expert_scale);
+  launch_dependent(k_moe_route_512<false>, dim3(rows), dim3(threads), L, logits, bias, n_experts, top_k,
+                   int(gating_sigmoid), int(norm_weights), norm_eps, route_scale, idx_out, w_out, route_counts,
+                   expert_scale);
   return false;
 }
 

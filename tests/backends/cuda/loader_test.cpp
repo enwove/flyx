@@ -1724,7 +1724,8 @@ void nvfp4_cache_shapes_and_refusals() {
 }
 
 // What this backend runs of ABI 142's modes (loader/bind.cpp kImplemented): its gate refuses the rest.
-constexpr interfaces::abi_checks::Implemented kRuns{.hc_read_write = true, .gated_delta_product = true, .dsa = true};
+constexpr interfaces::abi_checks::Implemented kRuns{
+    .hc_read_write = true, .gated_delta_product = true, .dsa = true, .act_f32 = true, .router_bias_on_logits = true};
 
 // Opens a description as a model's file gives it: "" where it opens (then closed), else the backend's error.
 std::string open_refusal(const flyx_model_desc& desc) {
@@ -1744,11 +1745,12 @@ std::string open_refusal(const flyx_model_desc& desc) {
 // ABI 142 extends (HC, GDN, attention, MLP, MoE and MTP of today's shapes: tests/backends/cpu_ref/one_block.h
 // ExtendedKinds, which cpu_ref opens), and open refuses each mode or field set alone that this backend does not run
 // yet (kRuns) before any device work, in the words cpu_ref refuses it with (tests/backends/cpu_ref/open_test.cpp); one
-// it runs is never refused as not implemented (its rules: wide_residual_rules, gated_delta_product_open,
-// dsa_rules).  Whole models of those kinds open here and in the GPU golden tests
+// it runs is never refused as not implemented, and its rules decide (below; wide_residual_rules,
+// gated_delta_product_open, dsa_rules).  Whole models of those kinds open here and in the GPU golden tests
 // (draft_kv_fp8_unsupported_falls_back_to_kv16, qwen4exp_cuda).
 void abi142_modes_refused() {
   using ::flyx::test::cpu_ref::ExtendedKinds;
+  namespace ac = interfaces::abi_checks;
   {
     const ExtendedKinds zeroed;
     std::string why = "unset";
@@ -1776,6 +1778,62 @@ void abi142_modes_refused() {
       require(why.find(unrun) == std::string::npos && error.find(unrun) == std::string::npos,
               (std::string(c.what) + ": run, so not refused as not implemented (" + error + ")").c_str());
     }
+  }
+  // FLYX_ACT_F32's rule and those of an MoE router's bias on the logits (bind.cpp), each broken alone, refused by the
+  // gate and by open before any device work in abi_checks.h's words (cpu_ref's: latent_experts_cases), the weights'
+  // first; kept, the gate passes them.
+  using M = ExtendedKinds;
+  struct Rule {
+    const char* what;
+    void (*set)(M&);
+    std::string refusal;
+  };
+  // FLYX_ACT_F32 on the MoE's router (F32 [experts, hidden]) as a file of `dtype` would give it
+  static constexpr auto act_f32 = [](M& m, int32_t dtype) {
+    const int router = m.blocks[M::kMoe].moe.router;
+    m.views[size_t(router)].dtype = dtype;
+    m.weights[size_t(router)].activations = FLYX_ACT_F32;
+  };
+  // the bias on the logits, its bias any vector weight (the MoE's norm's) or none (-1)
+  static constexpr auto on_logits = [](M& m, int router_bias, int gating, int logit_b) {
+    flyx_moe_block& e = m.blocks[M::kMoe].moe;
+    e.router_bias_on_logits = 1;
+    e.router_bias = router_bias, e.gating = gating, e.router_logit_b = logit_b;
+  };
+  const std::string f32_dtype = ac::weight_refusal(M().blocks[M::kMoe].moe.router, ac::kActF32Dtype);
+  const std::vector<Rule> rules = {
+      {"FLYX_ACT_F32 on an F32 weight", [](M& m) { act_f32(m, FLYX_DT_F32); }, ""},
+      {"FLYX_ACT_F32 on a BF16 weight", [](M& m) { act_f32(m, FLYX_DT_BF16); }, ""},
+      {"FLYX_ACT_F32 on an F16 weight", [](M& m) { act_f32(m, FLYX_DT_F16); }, f32_dtype},
+      {"FLYX_ACT_F32 on a Q8_0 weight", [](M& m) { act_f32(m, FLYX_DT_GGML_Q8_0); }, f32_dtype},
+      {"the bias on the logits with its bias and sigmoid gating",
+       [](M& m) { on_logits(m, m.blocks[M::kMoe].moe.norm.w, 1, -1); }, ""},
+      {"the bias on the logits without a bias", [](M& m) { on_logits(m, -1, 1, -1); },
+       ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kBiasOnLogitsNeeds)},
+      {"the bias on the logits under softmax gating", [](M& m) { on_logits(m, m.blocks[M::kMoe].moe.norm.w, 0, -1); },
+       ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kBiasOnLogitsNeeds)},
+      {"the bias on the logits beside a logit bias",
+       [](M& m) { on_logits(m, m.blocks[M::kMoe].moe.norm.w, 1, m.blocks[M::kMoe].moe.norm.w); },
+       ac::block_refusal(FLYX_BLOCK_MOE, M::kMoe, ac::kBiasOnLogitsBeside)},
+      {"FLYX_ACT_F32 on an F16 weight beside the bias on the logits without a bias: the weights' rule first",
+       [](M& m) {
+         act_f32(m, FLYX_DT_F16);
+         on_logits(m, -1, 1, -1);
+       },
+       f32_dtype},
+  };
+  for (const Rule& c : rules) {
+    ExtendedKinds model;
+    c.set(model);
+    std::string why = "unset";
+    const bool passes = abi_modes_implemented(model.desc, &why);
+    if (c.refusal.empty()) {
+      require(passes && why.empty(), (std::string(c.what) + ": the gate passes it (" + why + ")").c_str());
+      continue;
+    }
+    require(!passes && why == c.refusal, (std::string(c.what) + ": the gate refuses it (" + why + ")").c_str());
+    const std::string error = open_refusal(model.desc);
+    require(error == c.refusal, (std::string(c.what) + ": open refuses it (" + error + ")").c_str());
   }
 }
 

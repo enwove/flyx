@@ -32,6 +32,9 @@ struct Lin {
   float* rs = nullptr;
   // Control projections use these exact values with float32 inputs in rounds. Larger prefill passes use w.
   RoundWeight round{};
+  // FLYX_ACT_F32 (an F32 or BF16 weight): round's values on float32 inputs in passes of every length too, never w's
+  // bf16 GEMM (gemm: linear_f32_pass past 16 rows).
+  bool f32_inputs = false;
   std::vector<BlockMat> blk{};
   bool packed() const { return !blk.empty(); }
   // Block weights whose inputs are 8 bits in every pass (FLYX_ACT_Q8): a fused producer writes them so.
@@ -567,6 +570,9 @@ struct MoeBlock {
   Norm norm;
   Lin router;
   float* router_bias = nullptr;
+  // ABI 142 (NemoChonk's Flash): router_bias added to the logits for the selection, not to the gated scores; the
+  // weights from the gated scores alone (moe_route's bias_on_logits).  Never beside router_logit_b (open's rule).
+  bool router_bias_on_logits = false;
   ExpertMat gate_up, down;
   float *post_conv = nullptr, *res_query = nullptr;
   int loop_rank = 0;

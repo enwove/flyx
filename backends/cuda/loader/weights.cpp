@@ -1656,8 +1656,13 @@ RoundWeight WeightLoader::round_weight(int w, const bf16* prefill) {
 Lin WeightLoader::lin_f32(int w) {
   Lin l = lin(w);
   const auto* v = t(w);
-  if (v->ndim == 2 && (v->dtype == FLYX_DT_F32 || v->dtype == FLYX_DT_F16 || v->dtype == FLYX_DT_F64))
+  // FLYX_ACT_F32 (open refuses it on other dtypes): the file's values on float32 inputs in passes of every length
+  const bool act_f32 =
+      weights_[w].activations == FLYX_ACT_F32 && (v->dtype == FLYX_DT_F32 || v->dtype == FLYX_DT_BF16);
+  if (v->ndim == 2 && (act_f32 || v->dtype == FLYX_DT_F32 || v->dtype == FLYX_DT_F16 || v->dtype == FLYX_DT_F64)) {
     l.round = round_weight(w, l.w);
+    l.f32_inputs = act_f32;
+  }
   return l;
 }
 
