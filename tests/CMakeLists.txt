@@ -379,6 +379,16 @@ set(nemochonk_assets ${CMAKE_BINARY_DIR}/nemochonk)
 add_test(NAME make_nemochonk
          COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/e2e/make_nemochonk.py ${nemochonk_assets})
 set_tests_properties(make_nemochonk PROPERTIES FIXTURES_SETUP nemochonk_models LABELS tiny)
+# NemoChonk end to end (design 10.4): both flavours on every file set of the fixture against the float64 goldens; the
+# reference backend here, CUDA's cases as their arguments say.
+flyx_add_unit_test(nemochonk_e2e_test e2e/nemochonk_test.cpp)
+add_dependencies(nemochonk_e2e_test flyx-cpu_ref)
+add_test(NAME nemochonk_cpu_ref COMMAND nemochonk_e2e_test ${nemochonk_assets})
+set_tests_properties(nemochonk_cpu_ref PROPERTIES FIXTURES_REQUIRED nemochonk_models LABELS golden)
+# NemoChonk's model layer on the fixture: the blocks its arrays give, and the file-level refusals on its bad/ copies.
+flyx_add_unit_test(nemochonk_open_test models/nemochonk_open_test.cpp)
+add_test(NAME nemochonk_open COMMAND nemochonk_open_test ${nemochonk_assets})
+set_tests_properties(nemochonk_open PROPERTIES FIXTURES_REQUIRED nemochonk_models)
 # Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
 flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
 add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})

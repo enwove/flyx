@@ -197,6 +197,10 @@ int DrafterRegistry::attach(Drafter kind, const ModelFile& file, Tables& T, cons
     m.hc_attn = mtp->has_hc ? lb.hc_attn : -1;
     m.hc_ffn = mtp->has_hc ? lb.hc_ffn : -1;
     m.hc_head = mtp->has_hc ? lb.hc_head : -1;
+    if (lb.has_side) {  // else both zeroed: no ABI 142 field set
+      m.has_side = 1;
+      m.side_norm = lb.side_norm;
+    }
     m.ring = draft_ring_state(T, ring_width);
     const int blk = T.block(b);
     context_blocks_.push_back(blk);

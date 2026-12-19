@@ -61,6 +61,30 @@ The layout of `llama.cpp`'s converter (`Gemma4Model`), read once for the model a
 
 Its assistant's GGUF (`general.architecture=gemma4-assistant`, the converter's `Gemma4AssistantModel`, e.g. unsloth's `MTP/mtp-*.gguf`) is a drafter file a Gemma 4 model claims (`models/gemma4/assistant.cpp`): its layers in the model's keys and names, every one of them reading its target's K/V (`attention.shared_kv_layers` equal to `block_count`), `nextn.pre_projection` and `nextn.post_projection`, its own head (`token_embd.weight`, `output_norm.weight`), and its target's width in `embedding_length_out`. The converter leaves out the E2B and E4B assistants' clusters (`masked_embedding`), so such a file's drafts score every token.
 
+### NemoChonk (`models/nemochonk/`, `general.architecture=nemochonk`)
+
+Mistral 5 (Nano, Flash) in `llama.cpp`'s layout (`models/nemochonk/config.cpp`, `nemochonk.cpp`; the float64 reference `python/reference/flyx_ref/nemochonk.py` reads the same): a residual of several streams, gated delta product (GDP) blocks, attention over one K/V head without rotary positions and with a DeepSeek-style indexer, latent experts beside a shared expert, and an MTP layer.
+
+| Read | Keys / Tensors |
+|---|---|
+| Dimensions | `nemochonk.block_count` (the MTP block counted where `nextn_predict_layers` is 1), `embedding_length`, `vocab_size` (where present, `token_embd`'s rows), `attention.head_count`, `attention.key_length` and `value_length` (equal, 256), `attention.layer_norm_epsilon`, `attention.layer_norm_rms_epsilon`, `hyper_connection.count` (the residual's streams, 1 to 8), `context_length`; `rope.freq_base` is not read |
+| A block each (an array of `block_count` entries, or one value for every block) | `attention.head_count_kv` (0: a GDP block, 1: attention), `feed_forward_length` (above 0: a dense FFN), `expert_feed_forward_length` (above 0: experts, every expert block the same width); a block with neither has no FFN |
+| Experts | `expert_count`, `expert_used_count` (at most 512 experts), `expert_shared_count` (1), `expert_gating_func` (2, sigmoid), `expert_weights_norm` (true), `expert_weights_scale`, `moe_latent_size`, `router_bias_space` (`score`: the bias on the sigmoid's scores, `logit`: on the logits) |
+| Indexer | `attention.indexer.head_count`, `attention.indexer.key_length` (128), `attention.indexer.top_k` |
+| GDP | `ssm.conv_kernel` (4), `ssm.group_count` and `ssm.time_step_rank` (equal: the heads), `ssm.state_size` (128), `ssm.inner_size` (the heads times 64), `ssm.decay_min` (optional, 0 or below: the floor of a step's log decay) |
+| Top-level tensors | `token_embd`, `hc_head_read`, `output_norm`, `output` |
+| Every block (`blk.<i>.`) | `hc_attn_read`, `attn_norm`, `hc_attn_write`, `hc_attn_mix` (a diagonal: each stream's retention) |
+| GDP block | `attn_q`, `attn_k`, `attn_v`, `ssm_beta` (u updates a token: rows u times those of one), `attn_gate`, `ssm_alpha`, `ssm_conv1d`, `ssm_a`, `ssm_dt.bias`, `ssm_norm`, `attn_output` |
+| Attention block | `attn_q`, `attn_k`, `attn_v`, `attn_output`, `indexer.attn_q_b`, `indexer.attn_k`, `indexer.proj`, `indexer.q_norm.weight`/`.bias`, `indexer.k_norm.weight`/`.bias` |
+| FFN | `hc_ffn_read`, `ffn_norm`, `hc_ffn_write`, `hc_ffn_mix`; dense: `ffn_up`, `ffn_down`; experts: `hc_moe_read` and `ffn_pre_exp_norm` (the router's input, read from the streams before the block's mixer), `ffn_gate_inp`, `exp_probs_b.bias`, `ffn_latent_down`, `ffn_latent_up`, `ffn_routed_norm`, `ffn_up_exps`, `ffn_down_exps`, `ffn_up_shexp`, `ffn_down_shexp` |
+| MTP block (`blk.<layers>.`) | `nextn.eh_proj` (its input the normed embedding, then the normed hidden), `nextn.enorm`, `nextn.hnorm`, `nextn.shared_head_norm`, an attention block's names and the experts' (`ffn_pre_exp_norm` where its router reads from before its attention: Nano; else from `ffn_norm`'s output: Flash); no `hc_*` tensors |
+
+What the file does not say, the architecture does: every FFN's activation is the squared ReLU of its input clamped by `16 tanh(x / 16)`, the experts' and the shared expert's alike (`llama.cpp` writes the 16 into its graph); the update count u of the GDP blocks comes from their shapes (1 or 3, the same in every block); attention takes no rotary positions; the indexer keeps its keys in binary16, and K/V are binary16 by default.
+
+The MTP layer comes inside the model (`nextn_predict_layers` 1) or in a file of its own beside it (`mtp-*.gguf`, `--drafter-file` or found beside the model): the same architecture, its per-block arrays a block longer, block `<layers>`'s tensors and copies of `token_embd` and `output`. The keys that shape or compute the MTP block (the attention's, the experts', the indexer's and the GDP's, the norms' epsilons, the streams) and the arrays' entries for the model's blocks must be the model's, the last entries an attention block with experts as wide as the model's (refused with the key named); the copies are never loaded: the MTP drafts with the model's embedding and head, and where 256 rows spread over the vocabulary (the first and last among them) differ from the model's, the load says so.
+
+Refused, with the key or tensor named: a per-block array of another length, a block of attention with more than one K/V head, a dense FFN and experts in one block, an MTP block that is not attention with experts, a GDP block of another update count, `router_bias_space` other than `score` or `logit`, a retention (`hc_*_mix`) that mixes streams, a decay (`ssm_a`) that grows, a width the kernels do not take (above); a model file with its MTP layer inside and an MTP file beside it; `--lora`; a drafter other than its MTP and lookup; `--activations` giving the experts bf16 or MXFP8 inputs (they take 8-bit ones).
+
 ### Qwen3.5 Layout Flags (Zero Weight Rewriting in `models/`)
 
 | GGUF Storage Convention | Description Flag | Backend Handling |
