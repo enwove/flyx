@@ -1,14 +1,660 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // NemoChonk's attention (ABI 142 DSA indexer, one K/V head of 256) against ops/qsa/ref.h and ops/attention: the dense
-// MQA at head dim 256, the DSA key write and scores, the token selection, and the selected attention.  Empty until the
-// DSA CUDA commit (the design's U3, C17).
+// MQA at head dim 256, the DSA key write and scores, the token selection, and the selected attention.  The MQA and the
+// selected attention are empty until the DSA layer commit (the design's U3, C17b).
 #include "tests/backends/cuda/op_test.cuh"
+#include "ops/qsa/ref.h"
 
 namespace flyx::optest {
 
 void test_attention_mqa256() { std::printf("attention_mqa256\n"); }
-void test_dsa_index() { std::printf("dsa_index\n"); }
-void test_dsa_select() { std::printf("dsa_select\n"); }
+
+template <class T>
+static T* dsa_upload(const std::vector<T>& values) {
+  T* d = dev<T>(values.size());
+  CK(cudaMemcpy(d, values.data(), values.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return d;
+}
+
+// `bytes` of device memory as the host sees them.
+static std::vector<uint8_t> dsa_bytes(const void* p, size_t bytes) {
+  CK(cudaDeviceSynchronize());
+  std::vector<uint8_t> b(bytes);
+  CK(cudaMemcpy(b.data(), p, bytes, cudaMemcpyDeviceToHost));
+  return b;
+}
+
+static float dsa_float_at(const std::vector<uint8_t>& bytes, size_t i) {
+  float f;
+  std::memcpy(&f, &bytes[i * 4], 4);
+  return f;
+}
+
+static bool dsa_same_float(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
+
+static void dsa_sentinel(float* p, size_t n) {
+  const std::vector<uint32_t> nan(n, 0x7fc0abcdu);  // a NaN no score is: a cell no row scores stays it
+  CK(cudaMemcpy(p, nan.data(), n * sizeof(float), cudaMemcpyHostToDevice));
+}
+
+static bool dsa_is_sentinel(const std::vector<uint8_t>& bytes, size_t i) {
+  uint32_t u;
+  std::memcpy(&u, &bytes[i * 4], 4);
+  return u == 0x7fc0abcdu;
+}
+
+static void dsa_check(bool ok, const std::string& what) {
+  std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", what.c_str());
+  if (!ok) ++g_fail;
+}
+
+static Launch dsa_pdl_launch(KernelOptions* ko) {
+  *ko = opts(TL);
+  ko->pdl = true;
+  Launch l = TL;
+  l.opt = ko;
+  return l;
+}
+
+// A DSA index of `heads` x `dim` (kw, kb: the key LayerNorm's weight and bias on the device), keeping `keep`.
+static SparseIndex dsa_index(int dim, int heads, int keep, const float* kw, const float* kb, int key_bits) {
+  SparseIndex ix{};
+  ix.dim = dim;
+  ix.heads = heads;
+  ix.group = 1;
+  ix.keep = keep;
+  ix.kn = kw;
+  ix.mode = FLYX_INDEX_DSA;
+  ix.kb = kb;
+  ix.k_eps = 1e-5f;
+  ix.key_bits = key_bits;
+  ix.w_scale = float(1.0 / std::sqrt(double(dim) * heads));
+  return ix;
+}
+
+static IndexCache dsa_cache(int positions, int raw_ring, int dim, int prec) {
+  IndexCache c{};
+  c.max_groups = positions;
+  c.raw_ring = raw_ring;
+  c.prec = prec;
+  const size_t n = size_t(positions) * dim;
+  if (prec == kIndexFp32) c.groups = dev<float>(n);
+  else c.groups = dev<uint16_t>(n);
+  c.raw = dev<float>(size_t(raw_ring) * (dim + 3));
+  return c;
+}
+
+static size_t dsa_key_bytes(int prec) { return prec == kIndexFp32 ? 4 : 2; }
+
+static void dsa_free(IndexCache& c) {
+  CK(cudaFree(c.groups));
+  CK(cudaFree(c.raw));
+}
+
+// Key value d of position s in a cache's bytes (binary16 or float32, as the cache's precision holds it).
+static double dsa_cached(const std::vector<uint8_t>& groups, int prec, int dim, int s, int d) {
+  const size_t at = size_t(s) * dim + d;
+  if (prec == kIndexFp32) return dsa_float_at(groups, at);
+  uint16_t h;
+  std::memcpy(&h, &groups[at * 2], 2);
+  return from_f16(h);
+}
+
+// Random keys of the first `positions` positions straight into a cache, and their values as it holds them.
+static Vec dsa_random_keys(const IndexCache& c, int positions, int dim) {
+  Vec keys = randv(size_t(positions) * dim);
+  if (c.prec == kIndexFp32) {
+    const std::vector<float> f = as_f32(keys);
+    CK(cudaMemcpy(c.groups, f.data(), f.size() * 4, cudaMemcpyHostToDevice));
+    for (size_t i = 0; i < keys.size(); ++i) keys[i] = f[i];
+  } else {
+    std::vector<uint16_t> h(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      h[i] = to_f16(keys[i]);
+      keys[i] = from_f16(h[i]);
+    }
+    CK(cudaMemcpy(c.groups, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
+  }
+  return keys;
+}
+
+// Values rounded to float32, as the device holds them.
+static Vec dsa_f32(Vec v) {
+  for (double& x : v) x = double(float(x));
+  return v;
+}
+
+// The query input's LayerNorm (index_q_in: the layernorm launcher) at NemoChonk's widths against float64, and a row
+// alone the same bits as among 37.
+static void dsa_query_layernorm() {
+  for (int n : {3072, 5632}) {
+    seed("dsa_index layernorm", n);
+    const int rows = 37, alone = 23;
+    const Vec x = dsa_f32(randv(size_t(rows) * n)), w = dsa_f32(randv(size_t(n))), b = dsa_f32(randv(size_t(n)));
+    const double eps = 1e-5;
+    Vec want(x.size());
+    for (int r = 0; r < rows; ++r)
+      ops::layernorm(x.data() + size_t(r) * n, w.data(), b.data(), n, eps, want.data() + size_t(r) * n);
+    float *dx = up(x), *dw = up(w), *db = up(b), *dy = dev<float>(x.size()), *dy1 = dev<float>(n);
+    layernorm(dx, n, dw, db, float(eps), dy, n, rows, n, 0);
+    expect("query input layernorm n=" + std::to_string(n), down(dy, x.size()), want, 1e-5);
+    layernorm(dx + size_t(alone) * n, n, dw, db, float(eps), dy1, n, 1, n, 0);
+    dsa_check(dsa_bytes(dy1, size_t(n) * 4) == dsa_bytes(dy + size_t(alone) * n, size_t(n) * 4),
+              "query input layernorm n=" + std::to_string(n) + ": a row alone == among 37, bit for bit");
+    for (float* ptr : {dx, dw, db, dy, dy1}) CK(cudaFree(ptr));
+  }
+}
+
+// The DSA key write of rows of Q query heads and a key of D (proj's layout), at key_bits 16 (a binary16 cache) or 32
+// (float32): against ops::dsa_key (16 bits: each key the binary16 rounding of a value within 1e-5 of the row's largest
+// key of float64's; 32 bits: 1e-5); 4, 16, 37 and 300 rows at once (by qsa_write_index, with programmatic launches,
+// and by index_keys) the bytes of the rows written one at a time, cache and raw ring (64 slots: a pass's last 64
+// rows); the ring holding each key as the cache does and its coordinates 0; the queries as projected.  A draft tree's
+// rows: their keys in the ring at their rows' slots, nothing cached; compact_index of a path moves them to the path's
+// positions and caches them, the bytes of the rows written as a chain.  `saturate`: key norm weights that take keys
+// past binary16's range (ops::round_kv16's 65504).
+static void dsa_key_write(int D, int Q, int key_bits, bool saturate) {
+  const int prec = key_bits == 16 ? kIndexFp16 : kIndexFp32;
+  constexpr int kBase = 41, kRing = 64, kMaxRows = 300;
+  const int positions = kBase + kMaxRows + 3;
+  const std::string tag = std::to_string(Q) + " x " + std::to_string(D) + ", " + std::to_string(key_bits) +
+                          "-bit keys" + (saturate ? ", past binary16's range" : "");
+  seed("dsa_index keys", D, Q, key_bits, int(saturate));
+  Vec kw = randv(size_t(D), 0.5), kb = dsa_f32(randv(size_t(D), 0.25));
+  for (double& v : kw) v = double(float(saturate ? 1e5 * v : 1.0 + v));
+  const size_t row = size_t(Q + 1) * D;
+  Vec rows = randv(size_t(kMaxRows) * row);
+  std::uniform_real_distribution<double> offset(-2.0, 2.0), spread(0.05, 4.0);
+  for (int r = 0; r < kMaxRows; ++r) {
+    const double off = offset(rng), sc = spread(rng);
+    double* key = &rows[size_t(r) * row + size_t(Q) * D];
+    for (int d = 0; d < D; ++d) key[d] = off + sc * key[d];
+  }
+  const std::vector<float> rows_f = as_f32(rows);
+  float *d_kw = up(kw), *d_kb = up(kb), *d_rows = dsa_upload(rows_f);
+  const SparseIndex ix = dsa_index(D, Q, 16, d_kw, d_kb, key_bits);
+  KernelOptions ko;
+  const Launch Lp = dsa_pdl_launch(&ko);
+
+  // A row at a time: the reference bytes after 1, 4, 16, 37 and 300 rows.
+  const int counts[5] = {1, 4, 16, 37, kMaxRows};
+  IndexCache one = dsa_cache(positions, kRing, D, prec);
+  const size_t gbytes = size_t(positions) * D * dsa_key_bytes(prec), rbytes = size_t(kRing) * (D + 3) * 4;
+  std::vector<std::vector<uint8_t>> groups_at(5), ring_at(5);
+  DevParams* p = dev<DevParams>(1);
+  for (int r = 0, c = 0; r < kMaxRows; ++r) {
+    DevParams h{};
+    h.position = kBase + r;
+    CK(cudaMemcpy(p, &h, sizeof(h), cudaMemcpyHostToDevice));
+    qsa_write_index(ix, d_rows + size_t(r) * row, one, 1, p, nullptr, 0);
+    if (r + 1 == counts[c]) {
+      groups_at[c] = dsa_bytes(one.groups, gbytes);
+      ring_at[c] = dsa_bytes(one.raw, rbytes);
+      ++c;
+    }
+  }
+
+  // Every count at once: plain, programmatic, index_keys.
+  IndexCache many = dsa_cache(positions, kRing, D, prec);
+  DevParams* p0 = params(kBase);
+  std::string differ;
+  for (int c = 1; c < 5; ++c)
+    for (int how = 0; how < 3; ++how) {
+      CK(cudaMemset(many.groups, 0, gbytes));
+      CK(cudaMemset(many.raw, 0, rbytes));
+      if (how == 2) index_keys(ix, d_rows, many, counts[c], p0, 0);
+      else qsa_write_index(ix, d_rows, many, counts[c], p0, nullptr, 0, how ? &Lp : nullptr);
+      const bool same = dsa_bytes(many.groups, gbytes) == groups_at[c] && dsa_bytes(many.raw, rbytes) == ring_at[c];
+      if (!same && differ.empty())
+        differ = ": first at " + std::to_string(counts[c]) + " rows" +
+                 (how == 2 ? ", index_keys" : how ? ", programmatic" : "");
+    }
+  dsa_check(differ.empty(), tag + ": 4 to 300 rows at once (programmatic, index_keys) == a row at a time" + differ);
+
+  // The keys against float64.
+  const std::vector<uint8_t>& g = groups_at[4];
+  Vec got, want;
+  size_t outside = 0, steps = 0, saturated = 0;
+  for (int r = 0; r < kMaxRows; ++r) {
+    Vec kp(D), y(D);
+    for (int d = 0; d < D; ++d) kp[d] = rows_f[size_t(r) * row + size_t(Q) * D + d];
+    ops::dsa_key(kp.data(), kw.data(), kb.data(), double(ix.k_eps), D, 32, y.data());
+    double top = 0;
+    for (const double v : y) top = std::max(top, std::fabs(v));
+    const double slack = 1e-5 * top;
+    for (int d = 0; d < D; ++d) {
+      const double k = dsa_cached(g, prec, D, kBase + r, d);
+      if (key_bits == 16) {
+        if (k < ops::round_kv16(y[d] - slack) || k > ops::round_kv16(y[d] + slack)) ++outside;
+        if (k != ops::round_kv16(y[d])) ++steps;
+        if (std::fabs(k) == 65504.0) ++saturated;
+      } else {
+        got.push_back(k);
+        want.push_back(y[d]);
+      }
+    }
+  }
+  if (key_bits == 16) {
+    char msg[200];
+    std::snprintf(msg, sizeof(msg), "%s: keys within one binary16 rounding of ops::dsa_key's (%zu of %zu outside; "
+                  "%zu a step from the nearest)", tag.c_str(), outside, size_t(kMaxRows) * D, steps);
+    dsa_check(outside == 0, msg);
+    if (saturate) dsa_check(saturated > 0, tag + ": " + std::to_string(saturated) + " keys at +-65504");
+  } else {
+    expect(tag + ": keys vs ops::dsa_key", got, want, 1e-5);
+  }
+
+  // The ring: the last 64 rows' keys as the cache holds them, coordinates 0.
+  bool ring_ok = true;
+  for (int r = kMaxRows - kRing; r < kMaxRows; ++r)
+    for (int d = 0; d < D + 3; ++d) {
+      const float k = d < D ? float(dsa_cached(g, prec, D, kBase + r, d)) : 0.f;
+      if (!dsa_same_float(dsa_float_at(ring_at[4], size_t((kBase + r) % kRing) * (D + 3) + d), k)) ring_ok = false;
+    }
+  dsa_check(ring_ok, tag + ": the raw ring holds the cached keys, coordinates 0");
+  const std::vector<uint8_t> rows_now = dsa_bytes(d_rows, rows_f.size() * 4);
+  dsa_check(std::memcmp(rows_now.data(), rows_f.data(), rows_now.size()) == 0, tag + ": the queries as projected");
+
+  // A draft tree of six rows (parents -, 0, 0, 2, 3, 1), then compact_index of the path 0, 2, 3.
+  TreeRows tree{};
+  tree.n = 6;
+  const int parent[6] = {-1, 0, 0, 2, 3, 1};
+  for (int r = 0; r < 6; ++r) {
+    tree.depth[r] = parent[r] < 0 ? 0 : tree.depth[parent[r]] + 1;
+    for (int d = 0; d < tree.depth[r]; ++d) tree.path[r][d] = tree.path[parent[r]][d];
+    tree.path[r][tree.depth[r]] = (unsigned char)r;
+  }
+  tree.n_taken = 2;
+  tree.taken[0] = 0;
+  tree.taken[1] = 2;
+  tree.taken[2] = 3;
+  TreeRows* d_tree = dsa_upload(std::vector<TreeRows>{tree});
+  DevParams hp{};
+  hp.position = kBase;
+  hp.start = kBase;
+  DevParams* pt = dsa_upload(std::vector<DevParams>{hp});
+  IndexCache tc = dsa_cache(positions, kRing, D, prec);
+  const size_t key_bytes = size_t(D) * dsa_key_bytes(prec);
+  auto ring_holds = [&](const std::vector<uint8_t>& ring, int slot, int r) {  // row r's key, coordinates 0
+    for (int d = 0; d < D + 3; ++d) {
+      const float k = d < D ? float(dsa_cached(g, prec, D, kBase + r, d)) : 0.f;
+      if (!dsa_same_float(dsa_float_at(ring, size_t(slot % kRing) * (D + 3) + d), k)) return false;
+    }
+    return true;
+  };
+  qsa_write_index(ix, d_rows, tc, 6, pt, d_tree, 0);
+  const std::vector<uint8_t> tree_groups = dsa_bytes(tc.groups, gbytes), tree_ring = dsa_bytes(tc.raw, rbytes);
+  bool tree_ok = std::all_of(tree_groups.begin(), tree_groups.end(), [](uint8_t b) { return b == 0; });
+  for (int r = 0; r < 6; ++r) tree_ok = tree_ok && ring_holds(tree_ring, kBase + r, r);
+  dsa_check(tree_ok, tag + ": a tree's rows in the ring at their slots, none cached");
+  compact_index(ix, tc, pt, d_tree, 0);
+  const std::vector<uint8_t> path_groups = dsa_bytes(tc.groups, gbytes), path_ring = dsa_bytes(tc.raw, rbytes);
+  bool path_ok = true;
+  for (int s = 0; s < positions; ++s) {
+    const int i = s - kBase;
+    const uint8_t* at = &path_groups[size_t(s) * key_bytes];
+    if (i >= 0 && i <= tree.n_taken) {
+      path_ok = path_ok && std::memcmp(at, &g[size_t(kBase + tree.taken[i]) * key_bytes], key_bytes) == 0 &&
+                ring_holds(path_ring, kBase + i, tree.taken[i]);
+    } else {
+      path_ok = path_ok && std::all_of(at, at + key_bytes, [](uint8_t b) { return b == 0; });
+    }
+  }
+  dsa_check(path_ok, tag + ": compact_index caches the path's keys at its positions, as a chain writes them");
+
+  dsa_free(one);
+  dsa_free(many);
+  dsa_free(tc);
+  for (void* ptr : std::initializer_list<void*>{d_kw, d_kb, d_rows, p, p0, d_tree, pt}) CK(cudaFree(ptr));
+}
+
+// qsa_score_groups in DSA mode over 3000 cached positions (random binary16 or float32 keys) against ops::dsa_score
+// (signed head weights, ldw past the heads): 1, 4, 16 and 37 rows (37 of 8 x 128 in four launches), a score stride
+// far past the positions, rows that see no more positions than kept (none scored: their cells untouched); and the
+// same bits with prefill_tc asked (DSA has no tensor-core scorer), with programmatic launches, with a chain's
+// TreeRows (n = 0) and with each row alone.
+static void dsa_scores(int D, int Q, int prec) {
+  constexpr int kPositions = 3000;
+  const std::string tag = std::string(prec == kIndexFp32 ? "fp32" : "fp16") + " keys, " + std::to_string(Q) + " x " +
+                          std::to_string(D);
+  seed("dsa_index scores", D, Q, prec);
+  IndexCache cache = dsa_cache(kPositions + 2, 64, D, prec);
+  const Vec keys = dsa_random_keys(cache, kPositions, D);
+  KernelOptions ko;
+  const Launch Lp = dsa_pdl_launch(&ko);
+  TreeRows* d_chain = dsa_upload(std::vector<TreeRows>(1));
+  Vec got_all, want_all;
+  size_t stray = 0;
+  std::string differ;
+  for (const int R : {1, 4, 16, 37}) {
+    const int position = kPositions - R, ldw = Q + 3;
+    const bool wide_stride = R == 16, within = R == 4 || R == 37;
+    const int stride = wide_stride ? 2 * kPositions + 5 : kPositions + 1;
+    const int keep = within ? position + R / 2 : 2048;
+    const Vec proj = dsa_f32(randv(size_t(R) * (Q + 1) * D)), w = dsa_f32(randv(size_t(R) * ldw));
+    float *d_proj = up(proj), *d_w = up(w);
+    SparseIndex ix = dsa_index(D, Q, keep, nullptr, nullptr, 16);
+    ix.w = d_w;
+    ix.ldw = ldw;
+    const size_t cells = size_t(R) * stride;
+    float *d_got = dev<float>(cells), *d_alt = dev<float>(cells);
+    DevParams* p = params(position);
+    dsa_sentinel(d_got, cells);
+    qsa_score_groups(ix, d_proj, cache, 0, R, d_got, stride, p, nullptr, 0, false);
+    const std::vector<uint8_t> got = dsa_bytes(d_got, cells * 4);
+    for (int r = 0; r < R; ++r) {
+      const int n = position + r + 1;
+      Vec wr(Q);
+      for (int h = 0; h < Q; ++h) wr[h] = w[size_t(r) * ldw + h] / std::sqrt(double(D) * Q);
+      for (int s = 0; s < stride; ++s) {
+        const size_t i = size_t(r) * stride + s;
+        if (n > keep && s < n) {
+          got_all.push_back(dsa_float_at(got, i));
+          want_all.push_back(ops::dsa_score(&proj[size_t(r) * (Q + 1) * D], wr.data(), &keys[size_t(s) * D], Q, D));
+        } else if (!dsa_is_sentinel(got, i)) {
+          ++stray;
+        }
+      }
+    }
+    auto same = [&](const char* how) {
+      if (dsa_bytes(d_alt, cells * 4) != got && differ.empty())
+        differ = ": first at " + std::to_string(R) + " rows, " + how;
+    };
+    dsa_sentinel(d_alt, cells);
+    qsa_score_groups(ix, d_proj, cache, 0, R, d_alt, stride, p, nullptr, 0, true);
+    same("prefill_tc");
+    dsa_sentinel(d_alt, cells);
+    qsa_score_groups(ix, d_proj, cache, 0, R, d_alt, stride, p, nullptr, 0, false, &Lp);
+    same("programmatic");
+    dsa_sentinel(d_alt, cells);
+    qsa_score_groups(ix, d_proj, cache, 0, R, d_alt, stride, p, d_chain, 0, false);
+    same("chain TreeRows");
+    if (R > 1) {
+      dsa_sentinel(d_alt, cells);
+      for (int r = 0; r < R; ++r)
+        qsa_score_groups(ix, d_proj, cache, r, 1, d_alt + size_t(r) * stride, stride, p, nullptr, 0, false);
+      same("a row alone");
+    }
+    for (void* ptr : std::initializer_list<void*>{d_proj, d_w, d_got, d_alt, p}) CK(cudaFree(ptr));
+  }
+  expect(tag + ": scores vs ops::dsa_score", got_all, want_all, 2e-6);
+  dsa_check(stray == 0, tag + ": cells of no score untouched (" + std::to_string(stray) + " written)");
+  dsa_check(differ.empty(), tag + ": prefill_tc, programmatic, chain TreeRows, a row alone: the same bits" + differ);
+  dsa_free(cache);
+  CK(cudaFree(d_chain));
+}
+
+// A draft tree's 16 rows from anchor 202 (each row's parent one of the three rows before it): their keys written to
+// the ring (qsa_write_index on the tree) and scored from it on their paths, bit for bit as each path's rows written
+// and scored as a chain (the keys cached).
+static void dsa_tree_scores(int D, int Q, int prec) {
+  const int key_bits = prec == kIndexFp32 ? 32 : 16;
+  constexpr int kBase = 202, R = 16, kKeep = 8, kRing = 512;
+  const int positions = kBase + R + 2, stride = positions + 1, ldw = Q + 1;
+  seed("dsa_index tree", D, Q, prec);
+  Vec kw = randv(size_t(D), 0.5);
+  for (double& v : kw) v += 1.0;
+  float *d_kw = up(kw), *d_kb = up(randv(size_t(D), 0.25));
+  TreeRows tree{};
+  tree.n = R;
+  for (int r = 1; r < R; ++r) {
+    std::uniform_int_distribution<int> parent_of(std::max(0, r - 3), r - 1);
+    const int parent = parent_of(rng);
+    tree.depth[r] = tree.depth[parent] + 1;
+    for (int d = 0; d < tree.depth[r]; ++d) tree.path[r][d] = tree.path[parent][d];
+    tree.path[r][tree.depth[r]] = (unsigned char)r;
+  }
+  TreeRows* d_tree = dsa_upload(std::vector<TreeRows>{tree});
+  const Vec rows = randv(size_t(R) * (Q + 1) * D), w = randv(size_t(R) * ldw);
+  IndexCache tc = dsa_cache(positions, kRing, D, prec);
+  dsa_random_keys(tc, kBase, D);
+  SparseIndex ix = dsa_index(D, Q, kKeep, d_kw, d_kb, key_bits);
+  float* d_w = up(w);
+  ix.w = d_w;
+  ix.ldw = ldw;
+  float* tproj = up(rows);
+  DevParams* p = params(kBase);
+  qsa_write_index(ix, tproj, tc, R, p, d_tree, 0);
+  float* tscores = dev<float>(size_t(R) * stride);
+  dsa_sentinel(tscores, size_t(R) * stride);
+  qsa_score_groups(ix, tproj, tc, 0, R, tscores, stride, p, d_tree, 0, false);
+  const std::vector<uint8_t> tree_bits = dsa_bytes(tscores, size_t(R) * stride * 4);
+  size_t bad = 0;
+  int deepest = 0;
+  for (int r = 0; r < R; ++r) {
+    const int depth = tree.depth[r];
+    deepest = std::max(deepest, depth);
+    IndexCache lc = dsa_cache(positions, kRing, D, prec);
+    CK(cudaMemcpy(lc.groups, tc.groups, size_t(kBase) * D * dsa_key_bytes(prec), cudaMemcpyDeviceToDevice));
+    Vec path_rows(size_t(depth + 1) * (Q + 1) * D), path_w(size_t(depth + 1) * ldw);
+    for (int d = 0; d <= depth; ++d) {
+      std::copy_n(&rows[size_t(tree.path[r][d]) * (Q + 1) * D], (Q + 1) * D, &path_rows[size_t(d) * (Q + 1) * D]);
+      std::copy_n(&w[size_t(tree.path[r][d]) * ldw], ldw, &path_w[size_t(d) * ldw]);
+    }
+    float *lproj = up(path_rows), *lw = up(path_w), *lscores = dev<float>(stride);
+    SparseIndex lx = ix;
+    lx.w = lw;
+    qsa_write_index(lx, lproj, lc, depth + 1, p, nullptr, 0);
+    dsa_sentinel(lscores, stride);
+    qsa_score_groups(lx, lproj, lc, depth, 1, lscores, stride, p, nullptr, 0, false);
+    const std::vector<uint8_t> chain_bits = dsa_bytes(lscores, size_t(stride) * 4);
+    for (int s = 0; s < stride; ++s)
+      if (std::memcmp(&tree_bits[(size_t(r) * stride + s) * 4], &chain_bits[size_t(s) * 4], 4) != 0) ++bad;
+    dsa_free(lc);
+    for (float* ptr : {lproj, lw, lscores}) CK(cudaFree(ptr));
+  }
+  dsa_check(bad == 0, std::string(prec == kIndexFp32 ? "fp32" : "fp16") + " keys, " + std::to_string(Q) + " x " +
+                          std::to_string(D) + ": tree rows == their paths as chains, 16 rows to depth " +
+                          std::to_string(deepest) + (bad ? " (" + std::to_string(bad) + " cells differ)" : ""));
+  dsa_free(tc);
+  for (void* ptr : std::initializer_list<void*>{d_kw, d_kb, d_tree, d_w, tproj, p, tscores}) CK(cudaFree(ptr));
+}
+
+// DSA's index (design 5.4, ABI 142): the query input's LayerNorm, the key write and the scores (above), at NemoChonk's
+// indexer widths (4 and 8 heads of 128) and others of every lane layout (96: not contiguous, 32 and 256).
+void test_dsa_index() {
+  std::printf("dsa_index\n");
+  dsa_query_layernorm();
+  struct Shape {
+    int dim, heads;
+  };
+  const Shape shapes[] = {{128, 4}, {128, 8}, {96, 2}, {32, 3}, {256, 2}};
+  for (const Shape s : shapes)
+    for (const int key_bits : {16, 32}) dsa_key_write(s.dim, s.heads, key_bits, false);
+  dsa_key_write(128, 4, 16, true);
+  for (const Shape s : shapes)
+    for (const int prec : {kIndexFp16, kIndexFp32}) dsa_scores(s.dim, s.heads, prec);
+  for (const Shape s : shapes)
+    for (const int prec : {kIndexFp16, kIndexFp32}) dsa_tree_scores(s.dim, s.heads, prec);
+}
+
+static float dsa_nan(uint32_t bits) {
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+
+// The positions qsa_positions keeps of each row's first n = position + r + 1 scores (every one where n <= keep), -1
+// past them.
+static std::vector<int> dsa_want(const std::vector<float>& scores, int rows, int stride, int position, int keep) {
+  std::vector<int> want(size_t(rows) * keep, -1);
+  for (int r = 0; r < rows; ++r) {
+    const int n = position + r + 1;
+    const std::vector<double> s(scores.begin() + size_t(r) * stride, scores.begin() + size_t(r) * stride + n);
+    const std::vector<int> kept = ops::qsa_positions(s, n, 1, keep);
+    std::copy(kept.begin(), kept.end(), want.begin() + size_t(r) * keep);
+  }
+  return want;
+}
+
+// qsa_select_groups with DSA's key (group 1: row r of a pass at `position` sees position + r + 1 scores) against
+// ops::qsa_positions: signed scores, every score negative, -0 beside +0, all equal, NaNs (of several payloads) here and
+// there and past the numbers, denormals of both signs, infinities, a bin kept whole at the first and second pass,
+// negatives apart in their last bits; rows that see no more positions than kept; 3000 to 70000 positions, the 2-stage
+// select past kQsaSelectSplitMin (and the 1-stage select of the same rows, and programmatic launches: the same
+// positions).  Then qsa_score_and_select in DSA mode keeps what qsa_positions keeps of the scores it computed.
+void test_dsa_select() {
+  std::printf("dsa_select\n");
+  struct Config {
+    int n_max, keep, rows;
+    bool scratch;
+  };
+  const Config configs[] = {
+      {8192, 2048, 4, false},  {3000, 64, 3, false},   {3000, 1, 2, false},    {2050, 2048, 4, false},
+      {16384, 2048, 2, false}, {20000, 300, 2, false}, {20000, 300, 3, true},  {20000, 2048, 3, true},
+      {70000, 2048, 2, true},
+  };
+  enum Pattern {
+    kSigned, kNegative, kNegativeTies, kSignedZeros, kAllEqual, kNanSome, kNanMost, kDenormals, kInfinities,
+    kBinWhole0, kBinWhole1, kNegativeLowBits, kPatterns
+  };
+  const char* names[kPatterns] = {"signed",
+                                  "every score negative",
+                                  "negative ties at the cut",
+                                  "-0 beside +0 at the cut",
+                                  "all equal",
+                                  "NaN here and there",
+                                  "NaN past the numbers",
+                                  "denormals of both signs at the cut",
+                                  "infinities",
+                                  "bin whole at pass 0",
+                                  "bin whole at pass 1",
+                                  "negatives apart in the last bits"};
+  const uint32_t nans[6] = {0x7fc00000u, 0xffc00000u, 0x7f800001u, 0xff800001u, 0x7fffffffu, 0xffffffffu};
+  KernelOptions ko;
+  const Launch Lp = dsa_pdl_launch(&ko);
+  for (const Config& c : configs) {
+    const int stride = c.n_max + 1, position = c.n_max - c.rows;
+    float* d_scores = dev<float>(size_t(c.rows) * stride);
+    int* d_selected = dev<int>(size_t(c.rows) * c.keep);
+    void* scratch = c.scratch ? dev<uint8_t>(qsa_select_scratch_bytes(c.rows, c.keep)) : nullptr;
+    SparseIndex ix{};
+    ix.group = 1;
+    ix.keep = c.keep;
+    ix.mode = FLYX_INDEX_DSA;
+    DevParams* p = params(position);
+    auto run_select = [&](void* with_scratch, const Launch* L) {
+      CK(cudaMemset(d_selected, 0xff, size_t(c.rows) * c.keep * sizeof(int)));
+      qsa_select_groups(ix, d_scores, stride, d_selected, 0, c.rows, p, nullptr, 0, with_scratch, L);
+      return down_i(d_selected, size_t(c.rows) * c.keep);
+    };
+    for (int pattern = 0; pattern < kPatterns; ++pattern) {
+      seed("dsa select", c.n_max, c.keep, c.rows, int(c.scratch), pattern);
+      std::uniform_real_distribution<float> u01(0.f, 1.f);
+      std::uniform_int_distribution<int> pick(0, 1 << 20);
+      std::vector<float> scores(size_t(c.rows) * stride, 3e38f);  // past a row's n: never read, never kept
+      for (int r = 0; r < c.rows; ++r) {
+        float* s = &scores[size_t(r) * stride];
+        const int n = position + r + 1;
+        // Set `count` distinct positions of the row's first n to value(k), k = 0 .. count - 1.
+        auto scatter = [&](int count, auto value) {
+          std::vector<int> ids(n);
+          std::iota(ids.begin(), ids.end(), 0);
+          std::shuffle(ids.begin(), ids.end(), rng);
+          for (int k = 0; k < std::min(count, n); ++k) s[ids[k]] = value(k);
+        };
+        auto sign = [&] { return pick(rng) & 1 ? -1.f : 1.f; };
+        switch (pattern) {
+          case kSigned:  // over 40 octaves, either sign
+            for (int i = 0; i < n; ++i) s[i] = sign() * std::exp2(40.f * u01(rng) - 20.f);
+            break;
+          case kNegative:
+            for (int i = 0; i < n; ++i) s[i] = -std::exp2(20.f * u01(rng) - 10.f);
+            break;
+          case kNegativeTies:  // five values, all below zero
+            for (int i = 0; i < n; ++i) s[i] = -0.5f * float(1 + pick(rng) % 5);
+            break;
+          case kSignedZeros:  // zeros of either sign, an eighth negative, keep / 2 positive
+            for (int i = 0; i < n; ++i) s[i] = pick(rng) % 8 ? sign() * 0.f : -u01(rng) - 0.5f;
+            scatter(c.keep / 2, [&](int) { return 0.25f + u01(rng); });
+            break;
+          case kAllEqual:
+            for (int i = 0; i < n; ++i) s[i] = -1.5f;
+            break;
+          case kNanSome:
+            for (int i = 0; i < n; ++i) s[i] = pick(rng) % 8 ? sign() * u01(rng) : dsa_nan(nans[pick(rng) % 6]);
+            break;
+          case kNanMost:  // keep / 2 numbers, then NaNs
+            for (int i = 0; i < n; ++i) s[i] = dsa_nan(nans[pick(rng) % 6]);
+            scatter(c.keep / 2, [&](int) { return sign() * u01(rng); });
+            break;
+          case kDenormals:  // keep / 2 above 1, denormals of either sign, zeros of either sign
+            for (int i = 0; i < n; ++i) s[i] = sign() * 0.f;
+            scatter(c.keep, [&](int k) {
+              return k < c.keep / 2 ? 1.f + u01(rng) : sign() * std::ldexp(float(1 + k % 7), -140);
+            });
+            break;
+          case kInfinities:  // a quarter -inf, keep / 4 +inf, the rest finite and negative
+            for (int i = 0; i < n; ++i)
+              s[i] = pick(rng) % 4 ? -1.f - u01(rng) : -std::numeric_limits<float>::infinity();
+            scatter(c.keep / 4, [&](int) { return std::numeric_limits<float>::infinity(); });
+            break;
+          case kBinWhole0:  // keep - 3 large, then three in one first-pass bin (1 + 2^-7, 2^-6, 2^-5), the rest below 0
+            for (int i = 0; i < n; ++i) s[i] = -0.01f * u01(rng);
+            scatter(c.keep, [&](int k) {
+              return k < c.keep - 3 ? 1000.f + float(k) : 1.f + std::ldexp(1.f, -(4 + c.keep - k));
+            });
+            break;
+          case kBinWhole1:  // keep - 3 large, then five in one first-pass bin apart in the second pass's bits
+            for (int i = 0; i < n; ++i) s[i] = -0.01f * u01(rng);
+            scatter(c.keep + 2, [&](int k) {
+              return k < c.keep - 3 ? 1000.f + float(k) : 1.f + std::ldexp(float(k - c.keep + 4), -8);
+            });
+            break;
+          case kNegativeLowBits:  // -1 - j 2^-23, j < 4096: the third pass's bits, with ties
+            for (int i = 0; i < n; ++i) s[i] = -(1.f + std::ldexp(float(pick(rng) % 4096), -23));
+            break;
+        }
+      }
+      CK(cudaMemcpy(d_scores, scores.data(), scores.size() * sizeof(float), cudaMemcpyHostToDevice));
+      const std::vector<int> got = run_select(scratch, nullptr);
+      bool ok = got == dsa_want(scores, c.rows, stride, position, c.keep);
+      ok = ok && run_select(scratch, &Lp) == got;
+      if (c.scratch) ok = ok && run_select(nullptr, nullptr) == got;
+      std::printf("  %-4s select %5d positions keep %4d%s: %s\n", ok ? "ok" : "FAIL", c.n_max, c.keep,
+                  c.scratch ? " (2-stage, == 1-stage)" : "", names[pattern]);
+      if (!ok) ++g_fail;
+    }
+    CK(cudaFree(d_scores));
+    CK(cudaFree(d_selected));
+    CK(cudaFree(p));
+    if (scratch) CK(cudaFree(scratch));
+  }
+
+  // Scored, then selected: 4 x 128 over 3000 positions keeping 256; 8 x 128 over 20000 keeping 2048, 2-stage.
+  struct Scored {
+    int dim, heads, positions, keep, rows;
+    bool scratch;
+  };
+  for (const Scored c : {Scored{128, 4, 3000, 256, 4, false}, Scored{128, 8, 20000, 2048, 2, true}}) {
+    seed("dsa select scored", c.dim, c.heads, c.positions, c.keep, c.rows);
+    const int stride = c.positions + 1, position = c.positions - c.rows, ldw = c.heads;
+    IndexCache cache = dsa_cache(c.positions, 64, c.dim, kIndexFp16);
+    dsa_random_keys(cache, c.positions, c.dim);
+    float* d_proj = up(randv(size_t(c.rows) * (c.heads + 1) * c.dim));
+    float* d_w = up(randv(size_t(c.rows) * ldw));
+    SparseIndex ix = dsa_index(c.dim, c.heads, c.keep, nullptr, nullptr, 16);
+    ix.w = d_w;
+    ix.ldw = ldw;
+    float* d_scores = dev<float>(size_t(c.rows) * stride);
+    int* d_selected = dev<int>(size_t(c.rows) * c.keep);
+    void* scratch = c.scratch ? dev<uint8_t>(qsa_select_scratch_bytes(c.rows, c.keep)) : nullptr;
+    DevParams* p = params(position);
+    qsa_score_and_select(ix, d_proj, cache, 0, c.rows, d_scores, stride, d_selected, p, nullptr, 0, false, scratch);
+    const std::vector<int> got = down_i(d_selected, size_t(c.rows) * c.keep);
+    const std::vector<uint8_t> bytes = dsa_bytes(d_scores, size_t(c.rows) * stride * 4);
+    std::vector<float> scores(size_t(c.rows) * stride);
+    std::memcpy(scores.data(), bytes.data(), bytes.size());
+    dsa_check(got == dsa_want(scores, c.rows, stride, position, c.keep),
+              "score and select " + std::to_string(c.heads) + " x " + std::to_string(c.dim) + ", " +
+                  std::to_string(c.positions) + " positions keep " + std::to_string(c.keep) +
+                  (c.scratch ? " (2-stage)" : "") + ": qsa_positions of the scores");
+    dsa_free(cache);
+    for (void* ptr : std::initializer_list<void*>{d_proj, d_w, d_scores, d_selected, p, scratch})
+      if (ptr) CK(cudaFree(ptr));
+  }
+}
+
 void test_dsa_attention() { std::printf("dsa_attention\n"); }
 
 }  // namespace flyx::optest
