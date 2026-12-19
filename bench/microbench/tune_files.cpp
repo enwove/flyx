@@ -12,13 +12,16 @@ namespace flyx::bench {
 
 bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::string* err) {
   ModelFile file;
-  if (!file.open(path, err)) return false;
+  // A drafter's own file opens beside a model only (ModelFile::open): read here as one beside none.
+  const bool drafter = holds_drafter_alone(path);
+  if (drafter ? !file.add(path, err, {}, ModelFile::CompanionRole::Drafter) : !file.open(path, err)) return false;
+  const ModelFile::Contents& c = drafter ? file.companion(0) : file.contents();
   // The embedding's rows are read, not multiplied, unless it is the head too (no output.weight).
-  const bool own_head = file.tensor("output.weight") != nullptr;
-  for (const std::string& name : file.tensor_names()) {
-    const flyx_tensor_view* t = file.tensor(name);
-    if (!t || t->ndim != 2 || (own_head && name.rfind("token_embd", 0) == 0)) continue;
-    out->push_back({t->dtype, int(t->shape[0]), int(t->shape[1])});
+  const bool own_head = c.index.count("output.weight") != 0;
+  for (const auto& [name, i] : c.index) {
+    const flyx_tensor_view& t = c.tensors[i];
+    if (t.ndim != 2 || (own_head && name.rfind("token_embd", 0) == 0)) continue;
+    out->push_back({t.dtype, int(t.shape[0]), int(t.shape[1])});
   }
   return true;
 }

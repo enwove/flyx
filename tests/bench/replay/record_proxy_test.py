@@ -76,7 +76,9 @@ def main():
             proxy.shutdown()
             proxy.server_close()
             proxy.trace.close()
-        rows = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        # A line is written as its response ends, which need not be the order the requests arrived in: by turn.
+        rows = sorted((json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()),
+                      key=lambda r: r["turn"])
         assert [r["turn"] for r in rows] == [0, 1, 2], rows
         assert [r["kind"] for r in rows] == ["main", "auxiliary", "count_tokens"], rows
         first = rows[0]

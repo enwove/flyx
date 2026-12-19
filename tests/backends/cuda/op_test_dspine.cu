@@ -215,11 +215,15 @@ void test_dspine_walk(int H, int C, int R, int k, int n) {
 
 void test_dspine() {
   test_dspine_write(64, 32, 16, 16);      // the tiny drafter's
-  test_dspine_write(5120, 1024, 512, 16); // the 27B's
-  test_dspine_write(4096, 1024, 512, 7);  // the 8B's, a block of fewer rows
+  if (g_long_cases) {
+    test_dspine_write(5120, 1024, 512, 16); // the 27B's
+    test_dspine_write(4096, 1024, 512, 7);  // the 8B's, a block of fewer rows
+  }
   test_dspine_walk(64, 32, 16, 16, 15);
-  test_dspine_walk(5120, 1024, 512, 16, 15);
-  test_dspine_walk(4096, 1024, 512, 8, 6);
+  if (g_long_cases) {  // the 27B's and the 8B's
+    test_dspine_walk(5120, 1024, 512, 16, 15);
+    test_dspine_walk(4096, 1024, 512, 8, 6);
+  }
   test_dspine_walk(64, 32, kDSpineMaxRank, FLYX_DSPINE_MAX_TOPK, 2);  // the widest rank open takes: shared memory full
 }
 

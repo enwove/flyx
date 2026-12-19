@@ -21,8 +21,8 @@ struct SnapshotHeader {
 };
 
 constexpr uint32_t kSnapshotMagic = 0x504E5346u;  // "FSNP"
-constexpr uint32_t kSnapshotVersion = 3;
-constexpr uint32_t kDeltaVersion = 4;
+constexpr uint32_t kSnapshotVersion = 5;
+constexpr uint32_t kDeltaVersion = 6;
 constexpr int32_t kSnapshotHasHead = 1;
 
 constexpr uint64_t kFnv1aOffset = 1469598103934665603ull;
