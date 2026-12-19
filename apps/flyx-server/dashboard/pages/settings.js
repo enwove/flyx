@@ -5,6 +5,7 @@ import { t, tErr } from "../lib/i18n.js";
 import { CodeSnippet } from "../lib/ui.js";
 
 const path = "/v1/settings/network";
+const startupPath = "/v1/settings/startup";
 
 export function NetworkSettings() {
   const [network, setNetwork] = useState(null);
@@ -62,5 +63,43 @@ export function NetworkSettings() {
         <p>${t("Listening on")} <code>${network.listen_host.includes(":") ? "[" + network.listen_host + "]" : network.listen_host}:${network.port}</code></p>
         ${urls.map(url => html`<${CodeSnippet} key=${url} text=${url}/>`)}
       `}
+      <${LoadLast}/>
     </section>`;
+}
+
+// Whether flyx, started with no model named, loads the one it served last (serve.json's "load_last").
+function LoadLast() {
+  const [startup, setStartup] = useState(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    let current = true;
+    call("GET", startupPath).then(r => {
+      if (current) { setStartup(r.ok ? r.json : null); setError(r.error); }
+    });
+    return () => { current = false; };
+  }, []);
+
+  const save = async (e) => {
+    const enabled = e.currentTarget.checked;
+    e.currentTarget.checked = !!startup.load_last;  // reflect the saved value once the write succeeds
+    setBusy(true);
+    const r = await call("POST", startupPath, { load_last: enabled });
+    if (r.ok) setStartup(r.json);
+    setError(r.error);
+    setBusy(false);
+  };
+  return html`
+    <div class="pane-h next"><h2>${t("Model at start")}</h2></div>
+    ${error && html`<p role="alert">${tErr(error)}</p>`}
+    ${startup && html`
+      <label class="switch">
+        <input type="checkbox" id="set-load-last" role="switch" checked=${!!startup.load_last}
+               disabled=${busy} onChange=${save}/>
+        <i aria-hidden="true"></i>${t("Load the last model when flyx starts")}
+      </label>
+      <p class="lead" role="status">${t(startup.load_last
+        ? "Started without a model, flyx loads the one it served last."
+        : "Started without a model, flyx loads none. Load the last model again on the Current model page.")}</p>
+    `}`;
 }

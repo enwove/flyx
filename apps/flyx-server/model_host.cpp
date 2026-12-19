@@ -550,6 +550,16 @@ bool ModelHost::save_hub_endpoint(const std::string& endpoint, std::string* err)
       err);
 }
 
+bool ModelHost::load_last() {
+  const ojson s = read_settings();
+  return !(s.is_object() && s.contains("load_last") && s["load_last"] == false);
+}
+
+bool ModelHost::save_load_last(bool on, std::string* err) {
+  if (settings_path().empty()) return *err = "no configuration directory available to save settings", false;
+  return update_settings([on](ojson& root) { root["load_last"] = on; }, err);
+}
+
 bool ModelHost::lan_access() { return read_network_settings().lan_access; }
 
 bool ModelHost::remote_manage() { return read_network_settings().remote_manage; }

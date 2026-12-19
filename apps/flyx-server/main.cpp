@@ -380,7 +380,7 @@ void add_base_routes(httplib::Server& http, ModelHost& models, const std::string
                                         "/v1/messages", "/v1/messages/count_tokens", "/v1/telemetry", "/v1/load",
                                         "/v1/unload", "/v1/hub/config", "/v1/hub/search", "/v1/hub/files",
                                         "/v1/hub/cached", "/v1/hub/dir", "/v1/requests",
-                                        "/v1/logs", "/v1/settings/network", "/health",
+                                        "/v1/logs", "/v1/settings/network", "/v1/settings/startup", "/health",
                                         "/dashboard"}}});
   });
   http.Get("/favicon.ico", [file](const httplib::Request& req, httplib::Response& res) {
@@ -556,9 +556,11 @@ int run(int argc, char** argv) {
   srv.lan_manage.from_cli = args.no_auth;
   srv.lan_manage.saved.store(ModelHost::remote_manage(), std::memory_order_release);
   // The model named here loads now, before the server listens; without one, the last one served loads once it
-  // listens (the page shows it coming), or the server waits for the page to name one.
+  // listens (the page shows it coming), or the server waits for the page to name one: where there is none, or the
+  // settings say a start loads none ("load_last": false).
   ModelHost::Want later;
-  const bool remembered = model.empty() && ModelHost::remembered(&later, start_from);
+  const bool load_last = model.empty() && ModelHost::load_last();
+  const bool remembered = load_last && ModelHost::remembered(&later, start_from);
   if (!model.empty()) {
     EngineOptions init_eo = start_from;
     init_eo.mmproj_file = eo.vision ? eo.mmproj_file : "";
@@ -580,6 +582,9 @@ int run(int argc, char** argv) {
     }
   } else if (remembered) {
     std::fprintf(stderr, "flyx-server: no model named: loading the last one served, %s\n", later.model.c_str());
+  } else if (!load_last) {
+    std::fprintf(stderr, "flyx-server: no model named, and a start loads none (Server settings): choose one in the "
+                         "dashboard's model panel\n");
   } else {
     std::fprintf(stderr, "flyx-server: no model named: choose one in the dashboard's model panel\n");
   }

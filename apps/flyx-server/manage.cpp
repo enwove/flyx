@@ -10,6 +10,8 @@
 //   GET /v1/hub/config    current Hugging Face Hub endpoint, default endpoint, source ("setting", "HF_ENDPOINT",
 //                         "default"), and offline flag
 //   POST /v1/hub/config   {"endpoint": URL or ""} sets or resets the Hub endpoint (persisted to serve.json)
+//   GET /v1/settings/startup   {"load_last": BOOL}: whether a start with no model named loads the last one served
+//   POST /v1/settings/startup  {"load_last": BOOL} saves it in serve.json (the next start takes it)
 //   GET /v1/hub/search?q=TEXT&sort=trending|downloads|likes|updated|created&limit=N&cursor=C&arch=A   the Hub's
 //                         repositories with GGUF files and, beside them, the safetensors drafters the Hub's metadata
 //                         names (hub_search.h); without q, filtered to the architectures this build runs (optionally
@@ -729,6 +731,20 @@ void add_manage_routes(httplib::Server& http, Server* s) {
     if (!ModelHost::save_hub_endpoint(saved, &err)) return error(r, 500, err, "server_error");
     std::fprintf(stderr, "flyx-server: Hugging Face endpoint set to %s\n", hub::endpoint().c_str());
     send_json(r, 200, hub_config_json());
+  });
+  http.Get("/v1/settings/startup", [s](const httplib::Request& q, httplib::Response& r) {
+    if (!require_access(*s, q, r, Access::kManage, "server settings")) return;
+    send_json(r, 200, {{"load_last", ModelHost::load_last()}});
+  });
+  http.Post("/v1/settings/startup", [s](const httplib::Request& q, httplib::Response& r) {
+    if (!require_access(*s, q, r, Access::kManage, "server settings")) return;
+    const ojson body = interfaces::parse_json(q.body);
+    if (!body.is_object() || body.size() != 1 || !body.contains("load_last") || !body["load_last"].is_boolean())
+      return error(r, 400, "expected {\"load_last\": true or false}", "invalid_request_error");
+    const bool on = body["load_last"].get<bool>();
+    std::string err;
+    if (!ModelHost::save_load_last(on, &err)) return error(r, 500, err, "server_error");
+    send_json(r, 200, {{"load_last", on}});
   });
   http.Get("/v1/hub/files", [s](const httplib::Request& q, httplib::Response& r) {
     if (!require_access(*s, q, r, Access::kManage, "loading models")) return;

@@ -92,6 +92,7 @@ def check(page):
                "no_auth_from_cli": False, "api_key_set": False, "api_urls": ["http://127.0.0.1:8080/v1"],
                "settings_error": None}
     page.route("**/v1/settings/network", lambda route: route.fulfill(json=network))
+    page.route("**/v1/settings/startup", lambda route: route.fulfill(json={"load_last": True}))
     page.route("**/v1/requests**", lambda route: route.fulfill(json={"enabled": True, "requests": []}))
     page.route("**/v1/logs**", lambda route: route.fulfill(json={"enabled": True, "lines": []}))
     assert server

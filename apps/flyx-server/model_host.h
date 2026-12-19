@@ -1,9 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The model flyx serve serves, and loading another while it runs. flyx serve without a model starts
-// with none (or with the one it served last, remembered in the settings file); the dashboard's model panel names one
-// (POST /v1/load), and the host fetches it from the Hub while the current model still answers, then ends the current
-// one's requests, waits for its memory to come back, and loads the new one.  If the new one fails to load, no model is
-// served until another is loaded.
+// with none (or with the one it served last, remembered in the settings file, unless that says not to: "load_last");
+// the dashboard's model panel names one (POST /v1/load), and the host fetches it from the Hub while the current model
+// still answers, then ends the current one's requests, waits for its memory to come back, and loads the new one.  If
+// the new one fails to load, no model is served until another is loaded.
 #pragma once
 
 #include <atomic>
@@ -63,13 +63,18 @@ class ModelHost {
   // last error, notes, the served model's drafters and those published for it, and what the settings file remembers.
   ojson status() const;
 
-  // The settings file holds the last model, Hub endpoint and dashboard network preference.  Every read and every
-  // read-modify-replace of it holds this process's settings lock and serve.json.lock beside it, which every flyx
-  // server sharing the file takes: one server's save never writes back another's older settings.
+  // The settings file holds the last model, whether a start loads it, the Hub endpoint and the dashboard network
+  // preference.  Every read and every read-modify-replace of it holds this process's settings lock and
+  // serve.json.lock beside it, which every flyx server sharing the file takes: one server's save never writes back
+  // another's older settings.
   static std::string settings_path();
   static bool remembered(Want* w, const EngineOptions& base);
   static std::string remembered_hub_endpoint();
   static bool save_hub_endpoint(const std::string& endpoint, std::string* err = nullptr);
+  // Whether a start with no model named loads the one served last ("load_last"; true where the file does not say).
+  // Off, the model stays remembered: the page's "Load the last model again" still loads it.
+  static bool load_last();
+  static bool save_load_last(bool on, std::string* err);
   struct NetworkSettingsSnapshot {
     bool lan_access = false;
     bool remote_manage = false;
