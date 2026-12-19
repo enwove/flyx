@@ -844,8 +844,8 @@ void test_blocks() {
   // Combined Fix #1 (L2 CTA banding >= 1024 rows) + Fix #4A (predicated short last tile):
   // Run a real >= 1024-row unaligned shape where bands > 1 AND a short last tile execute together,
   // verifying 0.00e+00 bitwise drift for both overwrite and residual accumulation against both
-  // the aligned banded pass and an unbanded 129-row pass.  (A long case: passes of more than 1,024 rows on Qwen3.8's
-  // FFN down shape.)
+  // the aligned banded pass and an unbanded 129-row pass.  (A long case: passes of more than 1,024 rows at Qwen3.8's
+  // FFN down width.)
   if (g_long_cases) {
     const BlockType* iq3 = nullptr;
     for (const BlockType& bt : kBlockTypes)
