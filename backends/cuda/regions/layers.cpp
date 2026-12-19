@@ -4161,7 +4161,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       sr.gathered_bytes = rv.b.gather_buf_bytes;
       sr.side = s->gather_side;
       sr.copied = s->gather_gate;
-      run_paged_separate_gather(sep_layer, sr);
+      run_paged_separate_gather(sep_layer, sr, [&]() {
+        if (can_overlap_shared) run_shared_body();
+      });
     } else if (use_grouped_dp4a) {
       const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                           (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
@@ -4503,7 +4505,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
               down_q8_ready = true;
             } else {
               grouped_blocks = moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, true, rv.b.moe_act, I,
-                                                msc, L, q8_in, nullptr, BankRange{}, nullptr, &f.up, &gt_gu, &gt_up);
+                                                msc, L, q8_in, nullptr, BankRange{}, nullptr, &f.up, &gt_gu, &gt_up,
+                                                whole_slice ? route_pregrouped : 0);
             }
           } else if (sep_mmq_fuse) {
             grouped_blocks = moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, true, rv.b.moe_act, I, msc,

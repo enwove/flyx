@@ -82,11 +82,16 @@ inline ExpertGroupTable table(const PagedSeparateLayer& l, const PagedProjection
   return ExpertGroupTable{l.group_bases, p.data_off, p.scales_off, p.rs_off, l.group_experts, int(l.has_rs)};
 }
 // moe_layer's sep_table: a separately stored projection whose rounds read their groups through the table on the
-// packed 8-bit block kernels (bind_weights keeps such a layer's captured rounds across base swaps).
-inline bool table_type(const ExpertMat& w) {
+// packed 8-bit block kernels (and NVFP4 planes under moe_nvfp4_rounds=q8; bind_weights keeps such a layer's captured
+// rounds across base swaps).
+inline bool table_type(const ExpertMat& w, bool nvfp4_q8 = false) {
+  if (nvfp4_q8 && !w.packed() && w.q && w.s) return true;
   return w.packed() && w.blk.q8 && !w.blk.mxfp8 && !w.blk.mxfp8_q8 && !w.blk.bf16 &&
          w.blk.dtype != FLYX_DT_GGML_MXFP4;
 }
+struct NoopDownWait {
+  void operator()() const {}
+};
 }  // namespace paged_separate_detail
 
 // The bytes a round of `pairs` routed pairs gathers into the scratch: the largest of its three projections' copies,
@@ -101,20 +106,25 @@ inline size_t paged_separate_gather_bytes(const PagedSeparateLayer& l, int pairs
 }
 
 // The layer's own refusals, whatever the round (the load-time flags read these; a round adds its rows and scratch).
-inline const char* paged_separate_gather_shape_refusal(const PagedSeparateLayer& l) {
+// NVFP4 layers are admitted only when opt selects moe_nvfp4_rounds=q8 (not default mma/vec or opt == nullptr).
+inline const char* paged_separate_gather_shape_refusal(const PagedSeparateLayer& l,
+                                                       const KernelOptions* opt = nullptr) {
   using namespace paged_separate_detail;
   if (!l.group_bases || !l.group_hosts || !l.resident || l.group_experts <= 0) return "no group tables";
   if (l.act.bias || l.down_bias) return "expert biases";
   if (l.lora) return "expert adapters";
-  if (!table_type(l.gate) || !table_type(l.up))
-    return "a gate or up type whose rounds read no group table (NVFP4, MXFP4, MXFP8 or bf16)";
-  if (!l.down.packed() || !l.down.blk.q8 || l.down.blk.mxfp8 || l.down.blk.mxfp8_q8 || l.down.blk.bf16 ||
-      l.down.blk.dtype == FLYX_DT_GGML_MXFP4)
+  const bool nvfp4_q8 = opt && !opt->moe_vec && nvfp4_rounds_of(*opt) == kNvfp4RoundsQ8;
+  if (!table_type(l.gate, nvfp4_q8) || !table_type(l.up, nvfp4_q8))
+    return "a gate or up type whose rounds read no group table (NVFP4 without q8 rounds, MXFP4, MXFP8 or bf16)";
+  if (!table_type(l.down, nvfp4_q8))
     return "a down type without the grouped dp4a kernels";
   if (l.gate.N != l.inter || l.up.N != l.inter || l.down.N != l.hidden) return "projection widths";
   if (l.gate.n_experts != l.n_experts || l.up.n_experts != l.n_experts || l.down.n_experts != l.n_experts)
     return "projection expert counts";
   if (!l.gate_planes.data_stride || !l.up_planes.data_stride || !l.down_planes.data_stride) return "unsized planes";
+  if ((!l.gate.packed() && !l.gate_planes.scales_stride) || (!l.up.packed() && !l.up_planes.scales_stride) ||
+      (!l.down.packed() && !l.down_planes.scales_stride))
+    return "unsized NVFP4 scale planes";
   if (l.has_rs != (l.gate.rs != nullptr) || l.has_rs != (l.up.rs != nullptr) || l.has_rs != (l.down.rs != nullptr))
     return "per-expert gains on some projections alone";
   return nullptr;
@@ -125,7 +135,7 @@ inline const char* paged_separate_gather_shape_refusal(const PagedSeparateLayer&
 // direct round, and is neither probed nor priced.
 inline const char* paged_separate_gather_refusal(const PagedSeparateLayer& l, int rows, const MoeScratch* sc,
                                                  const Launch& L) {
-  if (const char* why = paged_separate_gather_shape_refusal(l)) return why;
+  if (const char* why = paged_separate_gather_shape_refusal(l, L.opt)) return why;
   const int H = l.hidden, I = l.inter, E = l.n_experts, K = l.top_k;
   if (rows < 1 || K < 1) return "no rows";
   if (rows > std::numeric_limits<int>::max() / K) return "more routed pairs than experts";
@@ -145,7 +155,11 @@ inline const char* paged_separate_gather_refusal(const PagedSeparateLayer& l, in
   const size_t capacity = sc->q8_capacity();
   if (size_t(rows) > capacity / size_t(H)) return "8-bit staging capacity";
   if (size_t(rows) > capacity / size_t(I) / size_t(K)) return "8-bit staging capacity for the down activations";
-  if (!moe_grouped_blocks_takes(l.gate, rows, K, H, sc, L) || !moe_grouped_blocks_takes(l.up, rows, K, H, sc, L))
+  auto gate_up_table_takes = [&](const ExpertMat& w) {
+    return (!w.packed() && w.q) ? moe_grouped_dp4a_takes(w, rows, K, H, sc, L)
+                                : moe_grouped_blocks_takes(w, rows, K, H, sc, L);
+  };
+  if (!gate_up_table_takes(l.gate) || !gate_up_table_takes(l.up))
     return "gate or up without the table-read block kernels";
   if (!moe_grouped_dp4a_takes(l.gate, rows, K, H, sc, L) || !moe_grouped_dp4a_takes(l.up, rows, K, H, sc, L))
     return "gate or up without a staged 8-bit round";
@@ -155,7 +169,7 @@ inline const char* paged_separate_gather_refusal(const PagedSeparateLayer& l, in
 
 // The direct round: moe_layer's paged round of a separately stored layer on the shapes paged_separate_gather_refusal
 // admits (sep_table for gate and up, dn_dp4a for down).  With fuse=true (matching moe_layer's fused decode round),
-// same-dtype gate and up run in one fused dp4a launch via gt_up; fuse=false keeps unfused gate/up writes into r.gu.
+// same-dtype gate and up run in one fused dp4a/q8out launch via gt_up; fuse=false keeps unfused gate/up writes into r.gu.
 inline void run_paged_separate_direct(const PagedSeparateLayer& l, const PagedSeparateRound& r, bool fuse = false) {
   using namespace paged_separate_detail;
   const int H = l.hidden, I = l.inter, K = l.top_k, R = r.rows;
@@ -164,9 +178,26 @@ inline void run_paged_separate_direct(const PagedSeparateLayer& l, const PagedSe
   const bool same_q8_fmt = l.gate.packed() == l.up.packed() &&
                            (l.gate.packed() ? l.gate.blk.dtype == l.up.blk.dtype : (l.gate.q && l.up.q));
   int grouped = 0;
+  MoeScratch dn_q8_sc;
+  const MoeScratch* dn_sc = r.sc;
+  bool down_q8_ready = false;
   if (fuse && same_q8_fmt && l.gate.N == I && l.up.N == I && R <= FLYX_MAX_ROWS && moe_act_base(l.act)) {
-    grouped = moe_bank_gate_up(r.x, H, l.gate, r.ids, R, K, I, H, l.act, true, r.act, I, r.sc, r.L, /*q8_ready=*/false,
-                               nullptr, BankRange{}, nullptr, &l.up, &gt_gate, &gt_up);
+    if (r.act && moe_dp4a_q8out_takes(l.gate, R, K, I, H, r.sc, r.L, &l.up)) {
+      const MoeQ8Out q8_out = moe_q8_out_in(r.act, R * K, I, moe_q8_mins(l.down));
+      grouped = moe_bank_gate_up_q8out(r.x, H, l.gate, r.ids, R, K, I, H, l.act, q8_out, r.sc, r.L,
+                                       /*q8_ready=*/false, BankRange{}, &l.up, &gt_gate, &gt_up);
+      dn_q8_sc = *r.sc;
+      dn_q8_sc.q8_a = q8_out.q8_a;
+      dn_q8_sc.q8_d = q8_out.q8_d;
+      dn_q8_sc.q8_s = q8_out.q8_s;
+      dn_q8_sc.stage_elems = size_t(R) * size_t(K) * size_t(I);
+      dn_q8_sc.prompt_q8_elems = 0;
+      dn_sc = &dn_q8_sc;
+      down_q8_ready = true;
+    } else {
+      grouped = moe_bank_gate_up(r.x, H, l.gate, r.ids, R, K, I, H, l.act, true, r.act, I, r.sc, r.L,
+                                 /*q8_ready=*/false, nullptr, BankRange{}, nullptr, &l.up, &gt_gate, &gt_up);
+    }
   } else {
     MoeStaged x_staged = MoeStaged::none;
     grouped = moe_bank_gate_up(r.x, H, l.gate, r.ids, R, K, I, H, l.act, false, r.gu, 2 * I, r.sc, r.L,
@@ -176,13 +207,16 @@ inline void run_paged_separate_direct(const PagedSeparateLayer& l, const PagedSe
                                nullptr, grouped);
     moe_act_rows(r.gu, 2 * I, I, l.act, r.ids, r.act, I, R * K, r.L.st, r.exact_situ);
   }
-  moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.ids, r.weights, R, K, H, I, r.out, H, r.accumulate, r.sc, r.L,
-                        nullptr, grouped, {BankRange{}, false}, false);
+  moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.ids, r.weights, R, K, H, I, r.out, H, r.accumulate, dn_sc, r.L,
+                        nullptr, grouped, {BankRange{}, false}, down_q8_ready);
 }
 
 // The gathered round.  The caller has checked paged_separate_gather_refusal (null) and that the scratch holds
 // paged_separate_gather_bytes of rows K pairs; both are checked again here, as refusals, not as a silent fallback.
-inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSeparateRound& r) {
+// Optional on_down_wait runs on r.L.st after resident down and before waiting on cold down copies (e.g. shared expert).
+template <class OnDownWait = paged_separate_detail::NoopDownWait>
+inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSeparateRound& r,
+                                      OnDownWait on_down_wait = {}) {
   using namespace paged_separate_detail;
   if (const char* why = paged_separate_gather_refusal(l, r.rows, r.sc, r.L))
     throw std::logic_error(std::string("paged separate gather: a round it refuses (") + why + ")");
@@ -210,7 +244,9 @@ inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSe
     ExpertMat c = tmpl;
     c.n_experts = M;
     if (c.blk.data) c.blk.rows = M * c.N;
+    add_plane(c.q, p.data_off, p.data_stride, 0);
     add_plane(c.blk.data, p.data_off, p.data_stride, 0);
+    add_plane(c.s, p.scales_off, p.scales_stride, scale_at);
     add_plane(c.blk.scales, p.scales_off, p.scales_stride, scale_at);
     if (l.has_rs) add_plane(c.rs, p.rs_off, sizeof(float), gains_at);
     return c;
@@ -247,6 +283,7 @@ inline void run_paged_separate_gather(const PagedSeparateLayer& l, const PagedSe
   moe_act_rows(r.gu, 2 * I, I, l.act, r.gather_ids, r.act, I, M, st, r.exact_situ);
   moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, r.sc, r.L,
                         nullptr, 0, {BankRange{in_place.first, in_place.count, &act_staged}, true}, false);
+  on_down_wait();
   check(cudaStreamWaitEvent(st, r.side.join, 0), "join wait");
   moe_bank_down(r.act, I, down_copies, r.gather_ids, r.weights, R, K, H, I, r.out, H, false, r.sc, r.L, nullptr, 0,
                 {BankRange{copied.first, copied.count, &act_staged}, true}, nullptr, /*q8_ready=*/true);
