@@ -1358,6 +1358,17 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                                       1.0);
         const double v_hbm = std::max(dp_sp.gpu_hbm_bytes_per_ms, 1.0);
         const double per_byte_save = std::max(0.0, 1.0 / v_map - 1.0 / v_hbm);
+        // The output head has no overflow path but its read in place, which a round's GEMV reads at the backend's
+        // measured dense rate where it gave one (the rate the round's pricing charges it at): what a byte of it held
+        // saves, against what the tree prices a read in place at (the generic mapped read; 1 where nothing measured).
+        const double head_gemv_save =
+            dp_sp.dense_host_read_bytes_per_ms > 0.0
+                ? std::max(0.0, 1.0 / dp_sp.dense_host_read_bytes_per_ms - 1.0 / v_hbm)
+                : -1.0;
+        const double tree_map_save = 1.0 / std::max(dp_sp.mapped_read_bytes_per_ms(), 1.0) - 1.0 / v_hbm;
+        const double head_read_scale =
+            head_gemv_save >= 0.0 && tree_map_save > 0.0 ? head_gemv_save / tree_map_save : 1.0;
+        const double head_per_byte_save = head_gemv_save >= 0.0 ? head_gemv_save : per_byte_save;
 
         struct PromotedItem {
           int obj_id = -1;
@@ -1456,7 +1467,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           for (int id : dense_ids)
             step.step_read_bytes[size_t(id)] =
                 double(std::max(1, phys_visit_count[m.objects[size_t(id)].owner.index])) * double(m.objects[size_t(id)].bytes);
-          for (int id : head_ids) step.step_read_bytes[size_t(id)] = spec_reads * double(m.objects[size_t(id)].bytes);
+          for (int id : head_ids)
+            step.step_read_bytes[size_t(id)] = spec_reads * head_read_scale * double(m.objects[size_t(id)].bytes);
           for (int id : drafter_ids) step.step_read_bytes[size_t(id)] = drafter_read_bytes(id);
           for (int id : embed_ids) step.step_read_bytes[size_t(id)] = double(embed_read_bytes(id));
           // Placement is free, as the knapsack's: retention is priced once, by the expert bonus (a previous decode
@@ -1516,7 +1528,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           for (int id : head_ids) {
             if (wp.keep[size_t(id)] == Keep::resident) continue;
             const ResourceObject& o = m.objects[size_t(id)];
-            const double gain = spec_reads * double(o.bytes) * per_byte_save;
+            const double gain = spec_reads * double(o.bytes) * head_per_byte_save;
             dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
           }
           // 3. Drafter weights (P11: competes dynamically against experts & KV! Dense parts read whole; sparse lookup
