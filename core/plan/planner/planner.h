@@ -1,80 +1,304 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The planner: one entry point for every step of every tree.
-//
-//   Plan plan(const TreeIndex&, const HardwareProbe&, const RealProbe&, const Formula&, const RequestShape&)
-//
-// No phase enters it.  A step is its rows, its position, its session's capacity, the width it is expected to return to
-// and how often a width repeats; a model load is a step whose objects start on {Disk}; a vision encoder is a step of
-// its own tree with rows = patches and nothing to return to.  What looks like a decode, a speculative verify, a short
-// continuation or a long prompt is only where the same formula's terms balance:
-//
-//   1. The active layout holds (valid, same version, position before replan_at, rows within its widest step, and the
-//      four space inequalities still true on today's report): reuse it and its graphs.  O(1), nothing moves.
-//   2. Otherwise one search per GPU.  Where the step is wider than the steady width it returns to
-//      (0 < next_expected_rows < rows), the steady layout for that width is planned first and every candidate is priced
-//      with the causal return toward it.  Candidates are (pass p, slice s, prefetch depth d, stage-ahead a); for each,
-//      the resident prefix of every expert group is filled by marginal value per byte (its touch chance over the step's
-//      passes and visits) within the device budget, cold groups go to the CPU where the roofline says the CPU is faster
-//      than streaming them, and the tree formula prices it.  Moves and graph capture are amortized over
-//      max(1, graph_reuse_hint) steps.  The search stops once the best plan is within one evaluation's cost of its own
-//      lower bound.  Only the winner (and the runner-up if the winner fails) is checked by exact pool packing
-//      (core/plan/pool_layout.h at the device's granule) before the plan is materialized: per-object copy sets, the
-//      replan position, pools and a flat schedule.
 #pragma once
 
-#include <memory>
-#include <vector>
-
-#include "core/plan/planner/tree_index.h"
-#include "core/plan/types.h"
+#include "core/plan/planner/placement.h"
 
 namespace flyx::plan {
 
-// Buffers one caller's plans reuse from call to call (each GPU's live tables and segment lists): a plan never
-// depends on them, only what it allocates does.  The tables and lists of the last plan are kept and read again where
-// every input they were built from is the same (the tree's weights version, the copy sets, the nodes, the rates), so a
-// steady step rebuilds nothing.  One plan at a time uses a scratch.
-class PlanScratch {
- public:
-  PlanScratch();
-  ~PlanScratch();
-  PlanScratch(PlanScratch&&) noexcept;
-  PlanScratch& operator=(PlanScratch&&) noexcept;
-  // A copy holds no buffers (they are only ever reused, never read).
-  PlanScratch(const PlanScratch&) : PlanScratch() {}
-  PlanScratch& operator=(const PlanScratch&) { return *this; }
-  struct Device;
+struct WorkBatch {
+  int rows = 1;
+  int64_t pos_begin = 0;
+  int64_t max_ctx = 0;
+  uint64_t session_id = 0;
+  int round_width = 0;
 
- private:
-  friend class Planner;
-  std::vector<std::unique_ptr<Device>> devices_;  // by HardwareProbe device
+  int widest_round_rows = 0;
+  // Zero permits slicing. A lowered program consumes this many rows atomically.
+  int required_rows = 0;
+  WorkBatch bind_program() && {
+    required_rows = program_rows();
+    return std::move(*this);
+  }
+  bool kv_fp8 = true;
+  bool kv_draft = false;
+  std::optional<interfaces::KvIndexerSpec> kv_indexer;
+  std::optional<bool> force_kv_indexed;
+  bool speculation = false;
+  bool allow_host_compute = false;
+  bool force_host_compute = false;
+  int expert_group_size = 8;
+
+  std::optional<PrefillPassInputs> prefill_passes;
+
+  int64_t post_ctx() const;
+  int64_t decode_guard_rows() const;
+  int64_t decode_demand_end(int64_t end) const;
+  int64_t decode_bucket_end(int64_t end, int64_t capacity) const;
+  int64_t decode_replan_at() const;
+  int program_rows() const;
 };
 
-// What a plan materializes besides its layout.
-struct PlanOptions {
-  bool schedule = true;  // Plan::ops and Plan::deps (a caller reading only the layout and its prices skips them)
+interfaces::ManifestRequest manifest_request(const WorkBatch&, const Shape&, const interfaces::BoundModelTree*,
+                                             int64_t end, bool indexed);
+
+struct ActiveWeightLayout {
+  struct Entry {
+    uint64_t bytes = 0;
+
+    bool single_copy = false;
+  };
+  uint32_t known_classes_mask = 0;
+  std::unordered_map<uint64_t, Entry> resident;
 };
+
+struct RealProbe {
+  Limits budgets;
+  uint64_t active_layout_hash = 0;
+  int active_phase = -1;
+  bool active_kv_indexed = false;
+  std::vector<LayerResidency2D> current_layers;
+  uint32_t active_classes_mask = ~0u;
+  std::optional<VmmCostModel> vmm_cost;
+  int max_prefill_rows = 16384;
+  int min_shape_rows = 512;
+  bool allow_layer_by_layer = true;
+  bool include_lent_in_arena = true;
+  uint64_t held_granule_bytes = 2ull << 20;
+  bool host_tiers_fixed = false;
+
+  bool pageable_weights_only = false;
+  bool weight_tiers_fixed() const { return host_tiers_fixed || pageable_weights_only; }
+  bool pageable_weight(uint64_t key) const {
+    return pageable_weights_only || (host_tiers_fixed && fixed_host_pageable_keys.count(key) != 0);
+  }
+
+  bool single_copy_experts = false;
+
+  bool decode_streamed_weights = false;
+
+  bool decode_stream_all = false;
+
+  int decode_sessions = 1;
+
+  bool weights_on_disk = false;
+  std::unordered_set<uint64_t> fixed_host_pageable_keys;
+
+  std::unordered_set<uint64_t> session_resident_keys;
+
+  std::unordered_set<uint64_t> prev_decode_resident_keys;
+
+  std::optional<Limits> decode_budgets;
+
+  std::shared_ptr<const ActiveWeightLayout> active_weights;
+
+  std::unordered_set<uint64_t> session_pinned_keys;
+  std::unordered_set<uint64_t> other_phase_off_gpu_keys;
+};
+
+struct Plan {
+  bool ok = false;
+  std::string error;
+  bool is_decode_layout = false;
+  bool cache_hit = false;
+  bool kv_indexed = false;
+  uint64_t layout_hash = 0;
+  int phase = 0;
+  Shape shape;
+  std::vector<LayerResidency2D> layers;
+  WalkPlan walk_plan;
+  WalkResult walk_result;
+
+  std::shared_ptr<const interfaces::ResourceManifest> manifest;
+  interfaces::ManifestRequest manifest_req;
+  uint32_t walk_arena_mask = 0;
+  bool walk_include_lent = false;
+  uint64_t walk_granule_bytes = 0;
+  uint64_t walk_carried_prefill_bytes = 0;
+
+  PageableStageRounds pageable_stage_rounds;
+  std::vector<interfaces::ObjectLocation> object_locations;
+  std::unordered_set<uint64_t> resident_keys;
+  std::unordered_set<uint64_t> host_read_keys;
+
+  void update_pinned_reads(std::unordered_set<uint64_t>& pinned) const;
+  std::unordered_set<uint64_t> host_compute_keys;
+  std::unordered_set<uint64_t> off_gpu_keys;
+  uint64_t held_peak_bytes = 0;
+
+  uint64_t decode_ring_bytes = 0;
+  HandPlan hand_plan;
+
+  MoveInCost move_in;
+  double move_in_ms = 0.0;
+  double exec_ms = 0.0;
+  double move_to_decode_ms = 0.0;
+  double total_cost_ms = 0.0;
+
+  bool manual_origin = false;
+
+  size_t prefill_solver_walks_evaluated = 0;
+  bool prefill_solver_budget_exhausted = false;
+  bool prefill_solver_exact = false;
+
+  int prefill_depth_probe_pull = 0;
+  int prefill_depth_probe_stage = 0;
+  size_t prefill_depth_probe_walks = 0;
+  bool prefill_depth_probe_truncated = false;
+  bool prefill_depth_probe_won = false;
+};
+
+using BuildManifestForRequestFn = std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)>;
+using BudgetForShapeQueryFn = std::function<std::optional<Limits>(const Shape&)>;
+
+struct Amortization {
+  int expert_swap_rounds = 64;
+  int kv_pin_rounds = 256;
+  int kv_switch_rounds = 64;
+  bool valid() const { return expert_swap_rounds >= 1 && kv_pin_rounds >= 1 && kv_switch_rounds >= 1; }
+  bool operator==(const Amortization&) const = default;
+};
+
+struct SearchPolicy {
+  std::vector<int> candidate_pull_ahead;
+  std::vector<int> candidate_stage_ahead;
+  size_t max_walks = 0;
+  bool allow_depth_proposal = true;
+  bool operator==(const SearchPolicy&) const = default;
+};
+
+struct PlanRequest {
+  const interfaces::BoundModelTree* bound_model = nullptr;
+  RealProbe state;
+  const HardwareProbe* speeds = nullptr;
+  const ExpertHeatTable* expert_heat = nullptr;
+  WorkBatch work;
+
+  std::vector<DenseCpuFit> dense_cpu_fits;
+  BuildManifestForRequestFn build_manifest;
+  EstimateWorkForStepFn estimate_step_work;
+
+  BudgetForShapeQueryFn budget_for_shape;
+  const HandPlan* hand_plan_override = nullptr;
+  std::vector<Shape> candidate_shapes;
+  std::string model_name;
+  Amortization amortization;
+  SearchPolicy search;
+
+  std::vector<ShapeCandidateSummary>* evaluated_shapes = nullptr;
+
+  bool reusable_tree_manifest = false;
+};
+
+uint64_t compute_plan_layout_hash(const interfaces::ResourceManifest& manifest, const WalkPlan& wp, const Shape& shape,
+                                  int phase, uint32_t active_classes_mask, bool kv_indexed = false);
+
+struct RebalanceEval {
+  int added_experts = 0;
+  int evicted_experts = 0;
+  uint64_t added_bytes = 0;
+  uint64_t evicted_bytes = 0;
+  double transfer_ms = 0.0;
+  double swap_cost_ms = 0.0;
+  double validated_ms = 0.0;
+  double saving_per_round_ms = 0.0;
+  double cur_hit_rate = 0.0;
+  double new_hit_rate = 0.0;
+  bool worth_swapping = false;
+};
+
+RebalanceEval evaluate_mid_decode_rebalance(const std::vector<LayerResidency2D>& cur_layers, const Plan& cand_plan,
+                                            const RouterHits& held_out, const HardwareProbe& speeds,
+                                            const std::unordered_set<uint64_t>& pageable_keys, int64_t active_ctx,
+                                            const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds,
+                                            double remaining_rounds_cap, double publish_overhead_ms = 0.0,
+                                            double previous_savings_ms = 0.0);
+
+uint64_t resident_key_hash(const std::unordered_set<uint64_t>& keys);
 
 class Planner {
  public:
-  Plan plan(const TreeIndex& idx, const HardwareProbe& hw, const RealProbe& real, const Formula& formula,
-            const RequestShape& req, PlanScratch* scratch = nullptr, const PlanOptions& options = {}) const;
+  explicit Planner(Formula formula = {}) : costs(formula) {}
+  struct Capacity {
+    int64_t end;
+    bool cache = true;
+  };
+  struct Lookup {
+    uint64_t resident;
+  };
+  Plan plan(const PlanRequest&, std::optional<Capacity> reserve = std::nullopt);
+  std::shared_ptr<const Plan> plan(const PlanRequest&, Lookup lookup);
+  void clear_cache();
+  uint64_t decode_layout_cache_hits() const { return hit[1]; }
+  uint64_t decode_layout_cache_misses() const { return miss[1]; }
+  uint64_t wide_cache_hits() const { return hit[0]; }
+  uint64_t wide_cache_misses() const { return miss[0]; }
+  uint64_t kv_geometry_resolutions() const { return geometries.resolutions(); }
+
+ private:
+  Formula costs;
+  KvGeometryInterner geometries;
+  struct Entry {
+    std::shared_ptr<const Plan> result;
+    std::vector<std::pair<Shape, Limits>> parts;
+  };
+  std::unordered_map<uint64_t, Entry> cache;
+  std::array<uint64_t, 2> hit{}, miss{};
+  uint64_t fingerprint(const PlanRequest&, int64_t end, uint64_t resident, bool fixed);
+};
+struct LoadReservation {
+  uint64_t host_peak_bytes = 0;
+  uint64_t stream_arena_bytes = 0;
+  uint64_t held_peak_bytes = 0;
+};
+void set_load_reservation(flyx_res_layout& result, const LoadReservation* hand, uint64_t decode_estimate);
+
+uint64_t pinned_budget_limit(uint64_t available, int64_t explicit_mb);
+
+struct HandLoadPlacement {
+  int pull_ahead = 0;
+  int stage_ahead = 0;
+  std::unordered_map<uint64_t, uint8_t> pageable;
+  std::unordered_set<uint64_t> resident;
 };
 
-inline Plan plan(const TreeIndex& idx, const HardwareProbe& hw, const RealProbe& real, const Formula& formula,
-                 const RequestShape& req, PlanScratch* scratch = nullptr, const PlanOptions& options = {}) {
-  return Planner{}.plan(idx, hw, real, formula, req, scratch, options);
-}
+HandLoadPlacement hand_load_placement(const interfaces::ResourceManifest& manifest, const WalkPlan& walk,
+                                      bool decode_known, const std::unordered_set<uint64_t>& decode_off_gpu);
 
-// Where the device pool ends when `decision`'s resident objects pack at `alignment`-byte slots: byte for byte
-// build_pool_layout's end_bytes for the same objects (core/plan/pool_layout.h), in O(resident objects).
-uint64_t packed_pool_end(const TreeIndex& idx, const formula::ResidencyDecision& decision, uint64_t alignment = 256);
+struct LoadPlacementInput {
+  const interfaces::ResourceManifest& manifest;
+  const std::unordered_map<uint64_t, uint64_t>& capacity;
+  const std::unordered_set<uint64_t>& decode_off_gpu;
+  const std::unordered_set<uint64_t>& pinned;
+  const ExpertHeatTable& heat;
+  const std::map<int, int>& expert_count;
+  WalkOptions options{};
+  Limits budgets{};
+  bool full_device_kv = false;
+  int64_t explicit_pinned_mb = -1;
+  uint64_t dual_copy_cap_bytes = 0;
+  const interfaces::ResourceManifest* lbl_manifest = nullptr;
+  const HandLoadPlacement* hand = nullptr;
+};
 
-// Whether the active layout serves `req` as it is (the planner's O(1) fast path).
-bool active_layout_holds(const HardwareProbe& hw, const RealProbe& real, const RequestShape& req);
+struct LoadPlacement {
+  WalkPlan plan;
+  WalkResult walk;
+  PoolLayout pool_layout;
+  std::unordered_set<uint64_t> pinned;
+  std::unordered_set<uint64_t> pageable;
+  std::unordered_set<uint64_t> dual_copy_keys;
+  std::unordered_set<uint64_t> single_copy_keys;
+  bool single_copy_experts = false;
+  size_t direct_weights = 0;
+  size_t dual_copy_weights = 0;
+  size_t spilled = 0;
+  std::string error;
+};
 
-// What the executor's state is once it ran `plan`: the target copy sets live, the layout's version bumped and its
-// graphs captured on it.  A reused plan changes nothing.
-void apply_plan(RealProbe& real, const Plan& plan);
+LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Plan* decode_plan);
+
+void apply_load_ownership(const interfaces::ResourceManifest& manifest,
+                          const std::unordered_set<uint64_t>& dual_copy_keys,
+                          const std::unordered_set<uint64_t>& single_copy_keys, WalkPlan* walk_plan);
 
 }  // namespace flyx::plan

@@ -10,7 +10,7 @@
 #include <thread>
 
 #include "core/exec/engine.h"
-#include "core/plan/budget.h"
+#include "core/plan/formula/capacity.h"
 #include "core/resources/ledger.h"
 #include "tests/common/check.h"
 

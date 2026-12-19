@@ -7,7 +7,7 @@
 //   * chunks and slices that do not divide the prompt, an 8-row prefill tail, pass-by-pass and layer-by-layer orders,
 //     one step per layer and one per leaf (attention / MLP), the embedding, head and drafter steps;
 //   * decode rounds state phase decode (their position is the manifest's own, priced at the caller's context);
-//   * the HardwareSpeeds pricing path hands each prefill step exactly its stated position.
+//   * the HardwareProbe pricing path hands each prefill step exactly its stated position.
 // And a bound session's K/V geometry (SessionKvGeometry, passed by BoundModelTree::make_request):
 //   * at kv_cap = context + 32 and + 64, a fresh and a continuation prompt and rounds of 1, 16 and 64 rows declare the
 //     same K/V objects (keys and bytes): FP8 data and scale planes, packed 2-bit drafts, rings and the drafter's caches;
@@ -32,7 +32,7 @@
 
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hardware_speeds.h"
+#include "core/plan/formula/rates.h"
 #include "models/common/model_tree_builder.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"
@@ -307,14 +307,14 @@ void test_hardware_path_reads_positions(const ModuleNode& tree) {
     got[size_t(s)] = ctx_pos;
     return plan::estimate_manifest_step_work(gm.manifest, s, ctx_pos);
   };
-  plan::PrefillStepSpeeds out;
+  plan::StepCosts out;
   std::string err;
   const bool ok =
-      plan::build_step_speeds_from_hardware(gm.manifest, plan::HardwareSpeeds::conservative_defaults(), wfn, &out, &err);
-  check(ok, "the HardwareSpeeds path prices the builder's manifest (" + err + ")");
+      plan::build_step_speeds_from_hardware(gm.manifest, plan::HardwareProbe::conservative_defaults(), wfn, &out, &err);
+  check(ok, "the HardwareProbe path prices the builder's manifest (" + err + ")");
   bool same = true;
   for (size_t s = 0; s < gm.manifest.steps.size(); ++s) same = same && got[s] == gm.manifest.steps[s].pos_begin;
-  check(same, "the HardwareSpeeds path hands every step its stated position");
+  check(same, "the HardwareProbe path hands every step its stated position");
 }
 
 // ---- a bound session's K/V geometry ----------------------------------------------------------------------------

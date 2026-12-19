@@ -1,6 +1,6 @@
 # Extending Models and Kernels on the Unified Execution Path
 
-This guide shows how to add a new model architecture to the unified execution path (`ModelTree` -> `UnifiedPlanner` -> `PlanAllocator` -> `StepExecutor` / CUDA Graph) and how to add or optimize a CUDA kernel without breaking directory layering or correctness gates.
+This guide shows how to add a new model architecture to the unified execution path (`ModelTree` -> `Planner` -> `PlanAllocator` -> `StepExecutor` / CUDA Graph) and how to add or optimize a CUDA kernel without breaking directory layering or correctness gates.
 
 ## 1. Adding a Model Architecture
 
@@ -10,9 +10,9 @@ The unified execution loop runs every request phase (wide prefill, chunked conti
 ModelTree (immutable blueprint)
   --bind_session(SessionBinding)--> BoundModelTree (Shared + Session + Pass objects)
   --generate_tree_manifest()------> ResourceManifest (objects, steps, valid spans, provenance)
-  --UnifiedPlanner::plan()--------> UnifiedPlan (2D residency, KV mode, compute targets, shape)
+  --Planner::plan()--------> Plan (2D residency, KV mode, compute targets, shape)
   --PlanAllocator::prepare()------> FlatResourcePlan (StreamArena layout, resident diff)
-  --StepExecutor / CUDA Graph-----> ExecutionMetrics -> HardwareSpeeds online update
+  --StepExecutor / CUDA Graph-----> ExecutionMetrics -> HardwareProbe online update
 ```
 
 ### Step 1: Assemble the `ModuleNode` Tree

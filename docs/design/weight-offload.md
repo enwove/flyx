@@ -25,7 +25,7 @@ removed.
    layout supplies the starting point for prefill (phase 0) and decode (phase 1).
 
 For phase 2, the engine supplies measured capacities, budgets and the decode layout to
-`core/plan/load_placement.cpp`. The planner matches weights across manifests by stable key. It can
+`core/plan/planner/planner.cpp`. The planner matches weights across manifests by stable key. It can
 place whole expert groups on the device before the first prefill. Under pinned memory pressure it
 can move more hot groups to the device or use pageable memory for streamed weights. Automatic
 placement checks the resulting memory budgets before the backend receives the plan. A manual plan
@@ -59,8 +59,23 @@ the optional `trim` callback null. The shared KV pools still reclaim idle pages 
 
 ## Per-request plans
 
-The automatic prefill planner considers the uncached rows, pass limits and available memory. It prices
-the moves into prefill, the passes themselves and the return to decode. The default session starts
+The engine and the CLI call `Planner::plan` in `core/plan/planner/planner.cpp`. A `PlanRequest` combines
+the bound model tree, the row count and position, hardware rates, and live memory and residency facts.
+The model can produce its own resource manifest. At runtime the engine adjusts the manifest for
+backend geometry and packed sizes.
+
+The planner generates pass widths and sub-batches for splittable rows. A lowered program specifies
+the rows that must execute together and keeps the addresses that its graph captured. These constraints
+still select the backend's prompt or round manifest. Both use the same placement search. Small searches
+can enumerate resident subsets. Larger ones rank objects by expected reuse, fit a prefix under the
+budget and shrink it by measured shortfalls. This search can miss a better placement.
+
+The formulas in `core/plan/formula/` account for device pages, pinned and private pageable memory,
+reserve space, workspace lifetimes, transfers and compute. Concurrent copies and mapped reads share
+the PCIe and host memory buses. For a split prompt, the capacity test uses each pass's peak. The time
+estimate sums the pass times, one move into the layout and the final return to the round layout.
+
+The default session starts
 with a base width of up to 256 rows, subject to context, backend limits and alignment.
 `--prefill-chunk` sets a pass width independently of the initial placement hint.
 
@@ -135,7 +150,7 @@ and prefetched objects. Use dense-weight rules in a plan for explicit placement.
 
 A dense model larger than the GPU leaves some layers' dense objects (a layer's attention, MLP and norms, one object)
 off the device in decode. The decode layout prices three paths for each one at the round's rows `R`, from the
-machine's measured rates and no row threshold (`core/plan/dense_offload.h`):
+machine's measured rates and no row threshold (`core/plan/planner/placement.h`):
 
 - **read in place** (`Keep::host_read`, pinned memory): `max(bytes / mapped read rate, T_gpu(R))`;
 - **streamed** (`Keep::streamed`, on by default; `FLYX_DECODE_STREAM=0` disables): copied a layer ahead into a two-slot device ring while
@@ -159,7 +174,7 @@ through the host's ring on the lane's own thread, so the compute thread launches
 copies and waits (`BackgroundLane::wait_idle`, then a stream wait) only when it reaches it. Each copy follows the
 compute stream's marks of its slot's last reader and of the last round's end (`PassMark::kDecodeRing`), whichever
 sequence's stream ran it. On the device the ring takes the walk's arena share of the decode peak (phase 1 maps no
-arena: the plan streams nothing else and keeps its workspace out of it): `UnifiedPlan::decode_ring_bytes`, two
+arena: the plan streams nothing else and keeps its workspace out of it): `Plan::decode_ring_bytes`, two
 256-byte strides of the largest streamed layer in pool granules, is inside `held_peak_bytes`, so the device budget
 holds it. When the pinned budget cannot hold a weight the ring does not stream (the head, the embed) once no dense
 copy is left pinned, that weight goes resident and resident dense layers stream from pageable memory for its room;

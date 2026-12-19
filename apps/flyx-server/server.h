@@ -16,7 +16,7 @@
 #include "apps/flyx-server/request_log.h"
 #include "apps/flyx-server/system_log.h"
 #include "core/exec/scheduler.h"
-#include "core/plan/file_fit.h"
+#include "core/plan/formula/capacity.h"
 #include "httplib/httplib.h"
 
 namespace flyx::server {

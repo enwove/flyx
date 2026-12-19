@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Hand-written plan files (core/plan/hand_plan.h): parsing a JSON plan into a walk plan (keep and
+// Hand-written plan files (core/plan/planner/binding.h): parsing a JSON plan into a walk plan (keep and
 // hold_between_uses per object, pull-ahead, shape), rules matching by kind, layer, visit and part with later
 // rules winning, errors naming the unknown kind/layer/visit/part, the shape a request actually runs refusing a
 // different plan shape, pull_ahead 1 against 2 priced by hand on a toy manifest, device/pinned fit refusals naming
@@ -17,11 +17,9 @@
 
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/hand_plan.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/walk_projection.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/formula/footprint.h"
 #include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
 
@@ -679,7 +677,7 @@ void prefill_budgets_and_reserve_fit() {
   // room above reserve at lower_prefill. Model Home WDDM numbers: NVML total 15994.5 MiB, free_with_pool =
   // 719822848 B (686.48 MiB) + 14818 MiB, unbudgeted WDDM reserve = 672636928 B (641.48 MiB -> 45.00 MiB DXGI room
   // left above 14818 MiB), carried workspace = 2 MiB, pending unpaged session = 128 MiB.
-  plan::PrefillBudgetInputs home_in;
+  plan::MemorySnapshot home_in;
   home_in.device_total_bytes = 16302ull * kMiB;
   home_in.device_free_bytes = 719822848ull + (128 * kMiB) + (14818ull * kMiB);
   home_in.device_reserve_floor_bytes = 672636928ull;
@@ -692,7 +690,7 @@ void prefill_budgets_and_reserve_fit() {
   home_in.pending_session_pinned_host_bytes = 60 * kMiB;
   home_in.ram_available_bytes = 16 * kGiB;
   home_in.legacy_freed_host_bytes = 12 * kGiB;
-  const plan::PrefillBudgets b = plan::compute_prefill_budgets(home_in);
+  const plan::Limits b = plan::compute_prefill_budgets(home_in);
   const uint64_t expected_dev = (14818ull * kMiB) + 47185920ull - (2 * kMiB);
   check(b.device_bytes == expected_dev, "compute_prefill_budgets leaves exact carried workspace above DXGI budget");
   check(b.pinned_bytes == (15000ull * kMiB) - (60 * kMiB + 60 * kMiB),
@@ -708,16 +706,16 @@ void prefill_budgets_and_reserve_fit() {
   wr.host_peak_bytes = 200;
   wr.private_pageable_bytes = 300;
   std::string err;
-  check(plan::check_hand_plan_fit(wr, m, b, &err), "unified PrefillBudgets overload accepts exact fit (" + err + ")");
-  plan::PrefillBudgets tight_ram = b;
+  check(plan::check_hand_plan_fit(wr, m, b, &err), "unified Limits overload accepts exact fit (" + err + ")");
+  plan::Limits tight_ram = b;
   tight_ram.ram_bytes = 499;  // 200 pinned + 300 private pageable = 500 > 499
   check(!plan::check_hand_plan_fit(wr, m, tight_ram, &err) && contains(err, "shortfall 1 bytes"),
-        "unified PrefillBudgets overload rejects joint pinned+private pageable RAM over 499 B: " + err);
+        "unified Limits overload rejects joint pinned+private pageable RAM over 499 B: " + err);
 
   // Saturating sums: a saturated need must never wrap past the reserve into apparent room, and a saturated
   // credit pool must not wrap small. Device reserve here is the 256 B live floor (granularity > 0).
   constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
-  plan::PrefillBudgetInputs dev_in;
+  plan::MemorySnapshot dev_in;
   dev_in.device_total_bytes = 16 * kGiB;
   dev_in.device_reserve_floor_bytes = 256;
   dev_in.device_granularity_bytes = 2 * kMiB;
@@ -743,7 +741,7 @@ void prefill_budgets_and_reserve_fit() {
   dev_in.pending_unpaged_session_device_bytes = kMax;
   check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
         "device budget: saturated credit pool minus saturated pending need is no room (1)");
-  dev_in = plan::PrefillBudgetInputs{};
+  dev_in = plan::MemorySnapshot{};
   dev_in.device_total_bytes = 16 * kGiB;
   dev_in.device_reserve_floor_bytes = 256;
   dev_in.device_granularity_bytes = 2 * kMiB;
@@ -764,7 +762,7 @@ void prefill_budgets_and_reserve_fit() {
   check(plan::compute_prefill_budgets(dev_in).device_bytes == 0,
         "device budget: total 0 stays unknown (0) whatever the other legs hold");
 
-  plan::PrefillBudgetInputs pin_in;
+  plan::MemorySnapshot pin_in;
   pin_in.pinned_cap_bytes = 4096;
   pin_in.pinned_usage_bytes = 100;
   pin_in.pending_session_pinned_host_bytes = kMax;
@@ -776,7 +774,7 @@ void prefill_budgets_and_reserve_fit() {
   pin_in.reclaimable_pinned_bytes = 2;
   check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 4096,
         "pinned budget: reclaimable credit saturates so all 100 B of usage is reusable, leaving the whole cap");
-  pin_in = plan::PrefillBudgetInputs{};
+  pin_in = plan::MemorySnapshot{};
   pin_in.pinned_cap_bytes = 1002;
   pin_in.pinned_usage_bytes = 100;
   pin_in.pending_session_pinned_host_bytes = 900;
@@ -792,7 +790,7 @@ void prefill_budgets_and_reserve_fit() {
   check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 0,
         "pinned budget: cap 0 stays unknown (0) whatever the pending session holds");
 
-  plan::PrefillBudgetInputs ram_in;
+  plan::MemorySnapshot ram_in;
   ram_in.ram_available_bytes = kMax;
   ram_in.legacy_freed_host_bytes = kMax;
   ram_in.live_paged_host_bytes = kMax;
@@ -804,7 +802,7 @@ void prefill_budgets_and_reserve_fit() {
   ram_in.pending_session_pinned_host_bytes = kMax;
   check(plan::compute_prefill_budgets(ram_in).ram_bytes == 1,
         "RAM budget: saturated pool minus pending at UINT64_MAX is no room (1)");
-  ram_in = plan::PrefillBudgetInputs{};
+  ram_in = plan::MemorySnapshot{};
   ram_in.ram_available_bytes = 1000;
   ram_in.pending_session_pinned_host_bytes = 998;
   check(plan::compute_prefill_budgets(ram_in).ram_bytes == 2, "RAM budget: ordinary inputs unchanged (1000 - 998)");
@@ -891,8 +889,8 @@ int object_of(const ResourceManifest& m, ObjectKind kind, OwnerKind owner, int i
   return -1;
 }
 
-plan::ResidencySolverInput toy_input(const ResourceManifest& m) {
-  plan::ResidencySolverInput in;
+plan::PlacementInput toy_input(const ResourceManifest& m) {
+  plan::PlacementInput in;
   in.manifest = &m;
   in.shape.rows = 16;
   in.budgets.device_bytes = 100000;
@@ -925,8 +923,8 @@ std::string bytes3(const plan::WalkResult& wr) {
 // VRAM, pinned peak, private RAM) and its flattened objects (keep, residency, host tier, release_source_on_move,
 // compute target) all equal the solve's.  moves_off is restored on the rebuilt plan as the runtime does: another
 // phase's layout is the session's, never a file decision.
-plan::WalkPlan check_solve_round_trip(const ResourceManifest& m, const plan::ResidencySolverInput& in,
-                                      const plan::ResidencySolverResult& res, const std::string& label) {
+plan::WalkPlan check_solve_round_trip(const ResourceManifest& m, const plan::PlacementInput& in,
+                                      const plan::PlacementResult& res, const std::string& label) {
   std::string err;
   plan::WalkPlan rebuilt;
   check(res.ok && !res.plan_json.empty(), label + ": the solve writes a plan file (" + res.error + ")");
@@ -987,9 +985,9 @@ void solve_round_trip_keeps_kv_and_ownership() {
   decode_resident[size_t(kv01)] = decode_resident[size_t(kv10)] = decode_resident[size_t(rs1)] = 1;
 
   {
-    plan::ResidencySolverInput in = toy_input(m);
+    plan::PlacementInput in = toy_input(m);
     in.decode_resident_in_other_phase = decode_resident;
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = plan::choose_placement(in);
     const auto& wp = res.walk_plan;
     check(res.ok && wp.keep[size_t(kv01)] == Keep::resident && single_copy(wp, kv01) &&
               wp.keep[size_t(kv10)] == Keep::resident && single_copy(wp, kv10) &&
@@ -1018,12 +1016,12 @@ void solve_round_trip_keeps_kv_and_ownership() {
   // the decode-resident K/V stay single-copy; decode moves L1's dense weights off the device, a session fact the
   // file does not carry: the runtime restores it, and without it the read-back walk would miss that host copy.
   {
-    plan::ResidencySolverInput in = toy_input(m);
+    plan::PlacementInput in = toy_input(m);
     in.decode_resident_in_other_phase = decode_resident;
     in.decode_held_peak_bytes = 1;
     in.moves_off_device_in_other_phase.assign(n, 0);
     in.moves_off_device_in_other_phase[size_t(d1)] = 1;
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = plan::choose_placement(in);
     const auto& wp = res.walk_plan;
     bool keep_host_resident = false, single_copy_resident = false;
     for (size_t id = 0; res.ok && id < n; ++id) {
@@ -1049,11 +1047,11 @@ void solve_round_trip_keeps_kv_and_ownership() {
   // A pinned budget under the all-pinned peak: the solve moves streamed K/V to pageable RAM (its own host-tier
   // decision, written as host=pageable on kv_exact rules) and stages it.
   {
-    plan::ResidencySolverInput in = toy_input(m);
-    const auto free_pinned = plan::solve_prefill_residency(in);
+    plan::PlacementInput in = toy_input(m);
+    const auto free_pinned = plan::choose_placement(in);
     check(free_pinned.ok && free_pinned.pinned_peak_bytes > 0, "pageable K/V: the all-pinned solve");
     in.budgets.pinned_bytes = free_pinned.pinned_peak_bytes - 1;
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = plan::choose_placement(in);
     bool kv_pageable = false;
     for (size_t id = 0; res.ok && id < n; ++id)
       kv_pageable |= m.objects[id].kind == ObjectKind::kv_exact && res.walk_plan.keep[id] == Keep::streamed &&
@@ -1067,24 +1065,24 @@ void solve_round_trip_keeps_kv_and_ownership() {
   // Several candidate shapes: the per-shape solves write no file; the winner's is written and read back once, on
   // its manifest built once more (shapes + 1 builds in all), with the winner's shape.
   {
-    plan::ResidencySolverInput in = toy_input(m);
+    plan::PlacementInput in = toy_input(m);
     in.manifest = nullptr;
     int builds = 0;
-    in.build_manifest = [&](const plan::HandPlanShape&) {
+    in.build_manifest = [&](const plan::Shape&) {
       ++builds;
       return m;
     };
-    in.build_speeds = [&](const ResourceManifest&, const plan::HandPlanShape&, plan::PrefillStepSpeeds* sp,
+    in.build_speeds = [&](const ResourceManifest&, const plan::Shape&, plan::StepCosts* sp,
                           std::string*) {
       *sp = toy_input(m).speeds;
       return true;
     };
     in.build_decode_resident_mask = [&](const ResourceManifest&) { return decode_resident; };
-    plan::HandPlanShape whole, halves;
+    plan::Shape whole, halves;
     whole.rows = halves.rows = 16;
     halves.pass_rows = 8;
     in.candidate_shapes = {whole, halves};
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = plan::choose_placement(in);
     check(res.ok && builds == 3, "several shapes: two shape solves, one more manifest build for the winner's file "
                                  "(builds " + std::to_string(builds) + ", " + res.error + ")");
     HandPlan back;
@@ -1111,19 +1109,19 @@ void solve_refuses_a_plan_no_file_can_state() {
   m.steps.push_back(toy_step("b", StepKind::layer, 1, -1, {{b, 0, 100, Access::read}}));
   m.steps.push_back(toy_step("tail", StepKind::head, -1, -1, {}));
   m.steps.back().workspace_ops = {{"op", 300}};
-  plan::ResidencySolverInput in = toy_input(m);
+  plan::PlacementInput in = toy_input(m);
   in.speeds.step_compute_ms = {10.0, 10.0, 10.0};
   in.emit_hand_plan_json = false;
   bool split = false;
   for (uint64_t device = 100; device <= 4000 && !split; device += 10) {
     in.budgets.device_bytes = device;
-    const auto r = plan::solve_prefill_residency(in);
+    const auto r = plan::choose_placement(in);
     split = r.ok && r.plan_json.empty() && (r.walk_plan.keep[size_t(a)] == Keep::resident) !=
                                                 (r.walk_plan.keep[size_t(b)] == Keep::resident);
   }
   check(split, "unwritable: a device budget keeps one of the two resident (emit off: solved, no file)");
   in.emit_hand_plan_json = true;
-  const auto r = plan::solve_prefill_residency(in);
+  const auto r = plan::choose_placement(in);
   check(!r.ok && r.plan_json.empty() && contains(r.error, "cannot be written as a plan file") &&
             contains(r.error, "tells them apart") && contains(r.error, "dense A") && contains(r.error, "dense B"),
         "unwritable: the solve is refused, naming both objects, and writes no file: " + r.error);
@@ -1416,7 +1414,7 @@ void expert_group_size_round_trip() {
   moe.steps.push_back(s);
   plan::WalkPlan wp = plan::floor_plan(moe);
   wp.keep[0] = Keep::resident;
-  plan::HandPlanShape sh{64, ManifestOrder::pass_by_pass, 0, 64};
+  plan::Shape sh{64, ManifestOrder::pass_by_pass, 0, 64};
   HandPlan exported;
   std::string json, err;
   check(plan::export_hand_plan(moe, wp, sh, "g1", "test_moe", "g1 test", &exported, &json, &err),

@@ -256,7 +256,7 @@ flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
 flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp)
 flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
 flyx_add_unit_test(host_tier_allocator_test core/plan/host_tier_allocator_test.cpp)
-# Overflow dense weights (core/plan/dense_offload.h): the three continuous paths' prices, both extreme hardware ratios and
+# Overflow dense weights (core/plan/planner/placement.h): the three continuous paths' prices, both extreme hardware ratios and
 # the R crossover, Gate 4, and decode layouts of a 30B dense model on 8 GB / 16 GB cards (pure CPU).
 flyx_add_unit_test(dense_offload_test core/plan/dense_offload_test.cpp)
 flyx_register_test(dense_offload dense_offload_test)
@@ -690,18 +690,14 @@ add_test(NAME unified_prefill_pricing COMMAND unified_prefill_pricing_test)
 add_test(NAME residency_pricing COMMAND residency_pricing_test)
 add_test(NAME resource_walk COMMAND resource_walk_test)
 # The planner CPU fast paths: host-tier splits and active-state bytes against the code they replace, walk/price/projection
-# against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
+# against a recorded digest over random manifests, Planner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
 # The planner's pure physics (core/plan/formula): topology, max-min bandwidth over links and buses, per-node space and the
 # short-prompt trim lower bound, a pass's timeline (prefetch depth, staging ring, PLE offers, tail restore; pure CPU).
 add_test(NAME formula COMMAND formula_test)
-# The tree formula and the unified planner (core/plan/formula/{space,compute,tree_formula}, core/plan/planner/): the four
-# space inequalities, the roofline and its calibrator, a ModelTree's index (loops counted once in space, R times in
-# time), one Planner::plan over every width (fast path, CPU/GPU crossover, tail return home), the 3-layer 32K worked
-# example, NVIDIA + AMD sharing host DDR, and Planner::plan timed at 40 layers x 256 experts (pure CPU).
+# Exercise the production planner from a bound model, including looped layers, widths and shared DDR.
 add_test(NAME tree_planner COMMAND tree_planner_test)
-# The live bridge (core/plan/planner/live_bridge): a manifest's movable weights indexed as a tree, the structural index
-# cache, packed_pool_end against build_pool_layout, and plan_live_step's residents (pure CPU).
+# Check the planner on a large model with repeated weights and a changing runtime snapshot.
 add_test(NAME live_bridge COMMAND live_bridge_test)
 # The decode phase pool's reverse-layer watermark layout, dual-copy tags, clobber list and in-place promotions (pure CPU).
 add_test(NAME pool_layout COMMAND pool_layout_test)

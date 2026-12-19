@@ -7,10 +7,7 @@
 #include <limits>
 #include <vector>
 
-#include "core/plan/formula/bandwidth.h"
-#include "core/plan/formula/space.h"
-#include "core/plan/formula/time.h"
-#include "core/plan/formula/topology.h"
+#include "core/plan/formula/links.h"
 #include "tests/common/check.h"
 
 using flyx::test::check;

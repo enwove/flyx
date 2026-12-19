@@ -7,7 +7,7 @@ fit, speed with CARD, verify).
                                          an R that is no positive number
 
 flyx's room in RAM, for the layers it streams and (--kv-ram auto) the K/V after them, is the available memory less
---ram-reserve (core/plan/host_keep.cpp host_room_for). Available is read as flyx reads it for pinned memory
+--ram-reserve (core/plan/formula/capacity.cpp host_room_for). Available is read as flyx reads it for pinned memory
 (host_pinnable_available; core/os/os_posix.cpp host_memory, core/os/cgroup_memory.cpp): /proc/meminfo's MemAvailable
 less the larger of CmaTotal and CmaFree, within the memory cgroup's room. cgroup v2: of this process's cgroup and its
 ancestors with a memory.max or memory.high below 2^62 (none: no limit), the least of the limit less what is held (its

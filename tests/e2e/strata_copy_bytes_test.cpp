@@ -18,7 +18,7 @@
 #include "core/exec/engine.h"
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/budget.h"
+#include "core/plan/formula/capacity.h"
 #include "tests/common/check.h"
 
 using namespace flyx;

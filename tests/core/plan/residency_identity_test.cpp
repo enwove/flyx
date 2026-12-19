@@ -13,9 +13,9 @@
 #include <string>
 #include <vector>
 
-#include "core/plan/hand_plan.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/formula/footprint.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -29,9 +29,9 @@ using interfaces::StepKind;
 using plan::DecodeTransitionContext;
 using plan::Keep;
 using plan::OwnershipPolicy;
-using plan::PrefillBudgets;
-using plan::PrefillStepSpeeds;
-using plan::ResidencySolverInput;
+using plan::Limits;
+using plan::StepCosts;
+using plan::PlacementInput;
 using plan::WalkOptions;
 using test::check;
 
@@ -87,8 +87,8 @@ ResourceManifest build_manifest(const std::vector<ObjSpec>& objs, const std::arr
   return m;
 }
 
-PrefillStepSpeeds speeds() {
-  PrefillStepSpeeds sp;
+StepCosts speeds() {
+  StepCosts sp;
   sp.step_compute_ms = {1.0, 1.0, 1.0};
   sp.pcie_h2d_bytes_per_ms = double(kMiB);
   sp.pcie_d2h_bytes_per_ms = double(kMiB);
@@ -122,10 +122,10 @@ bool same_keys(const Eval& a, const Eval& b) { return !better(a, b) && !better(b
 // All 32 masks, built independently from floor_plan; `decode` outlives every pricing
 // call (DecodeTransitionContext holds a span into it), as does `sp`.
 Eval oracle_best(const ResourceManifest& m, uint64_t budget, const std::vector<uint8_t>& decode,
-                 const PrefillStepSpeeds& sp) {
+                 const StepCosts& sp) {
   const size_t n = m.objects.size();
   const std::vector<uint8_t> fixed(n, 0);  // pinned tiers, fixed
-  PrefillBudgets budgets;
+  Limits budgets;
   budgets.device_bytes = budget;
   budgets.pinned_bytes = kPinnedLoose;
   budgets.ram_bytes = kRamLoose;
@@ -168,7 +168,7 @@ Eval oracle_best(const ResourceManifest& m, uint64_t budget, const std::vector<u
 }
 
 void run_case(const Case& c) {
-  const PrefillStepSpeeds sp = speeds();
+  const StepCosts sp = speeds();
   const std::vector<uint8_t> decode(c.objs.size(), 0);  // owned; outlives all ctx spans below
   std::array<int, 3> parts{0, 1, 2};
   do {
@@ -186,7 +186,7 @@ void run_case(const Case& c) {
       check(best.held == c.want_held, std::string(c.name) + ": oracle optimum held is the expected value");
     }
 
-    ResidencySolverInput in;
+    PlacementInput in;
     in.manifest = &m;
     in.shape.rows = 512;
     in.budgets.device_bytes = c.budget;
@@ -200,7 +200,7 @@ void run_case(const Case& c) {
     in.candidate_stage_ahead = {1};
     in.emit_hand_plan_json = false;
     in.held_granule_bytes = kGranule;
-    const auto res = plan::solve_prefill_residency(in);
+    const auto res = plan::choose_placement(in);
     const std::string at = std::string(c.name) + " parts " + std::to_string(parts[0]) + std::to_string(parts[1]) +
                            std::to_string(parts[2]) + ": ";
     check(res.ok, at + "solver finds the feasible optimum (" + res.error + ")");

@@ -21,7 +21,7 @@ enum class SparseKvTier : uint8_t {
   pageable_staged = 2,
 };
 
-// Indexer-agnostic parameter descriptor supplied by a model/engine policy to UnifiedPlanner.
+// Indexer-agnostic parameter descriptor supplied by a model/engine policy to Planner.
 // core/plan/ prices scan cost, quality floor, and expected sparse refine bytes solely from these fields.
 //
 // One description for both families:
@@ -42,7 +42,7 @@ struct KvIndexerSpec {
   int select_least = 64;           // Minimum selected blocks per head
   int select_most = 512;           // Maximum selected blocks per head
   int recent_tokens = 256;         // Recent exact tail window kept exact / in VRAM tail ring
-  double fixed_scan_overhead_ms = 0.0;  // Optional per-visit scan+select floor (<= 0: use HardwareSpeeds probe)
+  double fixed_scan_overhead_ms = 0.0;  // Optional per-visit scan+select floor (<= 0: use HardwareProbe probe)
   // > 0: a fixed budget, at most this many whole blocks a row (the ratio fields above unused); 0: the ratio budget.
   int keep_blocks = 0;
   // The model's own selection (see above): never switched off, no low-bit copy; it states a fixed budget.

@@ -6,7 +6,7 @@
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/formula/footprint.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::test {

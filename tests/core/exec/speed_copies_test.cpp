@@ -10,7 +10,7 @@
 #include "core/exec/engine.h"
 #include "core/exec/generation.h"
 #include "core/os/os.h"
-#include "core/plan/budget.h"
+#include "core/plan/formula/capacity.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
 

@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// plan::price_decode_round (core/plan/decode_round_cost.h): a decode round's price over a decode placement, the
+// plan::price_decode_round (core/plan/formula/rates.h): a decode round's price over a decode placement, the
 // physics the planner's steady decode pricing uses.  Pure CPU, a synthetic manifest of one MoE layer (128 experts in
 // two groups of 64, top-8) beside an embed and a head:
 //   * routed experts by their share: a skewed router (measured heat, or the model's prior) reads fewer distinct
@@ -19,10 +19,8 @@
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/decode_round_cost.h"
-#include "core/plan/expert_heat.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/formula/footprint.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -123,8 +121,8 @@ EstimateWorkForStepFn estimate(int64_t sparse_tokens = 0) {
   };
 }
 
-HardwareSpeeds speeds() {
-  HardwareSpeeds sp = HardwareSpeeds::conservative_defaults();
+HardwareProbe speeds() {
+  HardwareProbe sp = HardwareProbe::conservative_defaults();
   sp.cpu_cold_bytes_per_ms = 20.0e6;
   sp.cpu_cold_flops_per_ms = 1.0e9;
   return sp;
@@ -140,7 +138,7 @@ std::string ms(double v) { return std::to_string(v) + " ms"; }
 std::string mib(double v) { return std::to_string(v / double(kMiB)) + " MiB"; }
 
 void skewed_experts_read_less() {
-  const HardwareSpeeds sp = speeds();
+  const HardwareProbe sp = speeds();
   const Model uniform = make(), prior = make(95.0, 5.0);
   const WalkPlan wp = resident(uniform);
   DecodeRoundModel mu{&uniform.m, &wp, nullptr, estimate(), nullptr, &sp};
@@ -166,7 +164,7 @@ void skewed_experts_read_less() {
 }
 
 void cold_experts_where_they_live() {
-  const HardwareSpeeds sp = speeds();
+  const HardwareProbe sp = speeds();
   const Model x = make();
   const WalkPlan res = resident(x);
   const DecodeRoundPrice all = price_decode_round({&x.m, &res, nullptr, estimate(), nullptr, &sp}, 4, 64);
@@ -185,7 +183,7 @@ void cold_experts_where_they_live() {
 }
 
 void kv_follows_the_step_work() {
-  const HardwareSpeeds sp = speeds();
+  const HardwareProbe sp = speeds();
   const Model x = make();
   const WalkPlan wp = resident(x);
   const DecodeRoundModel dense{&x.m, &wp, nullptr, estimate(), nullptr, &sp};
@@ -203,8 +201,8 @@ void kv_follows_the_step_work() {
 }
 
 void nothing_without_inputs() {
-  const HardwareSpeeds sp = speeds();
-  HardwareSpeeds none;
+  const HardwareProbe sp = speeds();
+  HardwareProbe none;
   const Model x = make();
   check(!price_decode_round({nullptr, nullptr, nullptr, estimate(), nullptr, &sp}, 1, 64).ok &&
             !price_decode_round({&x.m, nullptr, nullptr, {}, nullptr, &sp}, 1, 64).ok &&

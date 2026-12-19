@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-#include "core/plan/load_placement.h"
+#include "core/plan/planner/planner.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -43,7 +43,7 @@ struct Fixture {
     return key;
   }
 
-  plan::LoadPlacement solve(const plan::UnifiedPlan* decode = nullptr) {
+  plan::LoadPlacement solve(const plan::Plan* decode = nullptr) {
     return plan::plan_load_placement(input, decode);
   }
 };
@@ -67,7 +67,7 @@ void test_decode_pinned_reads() {
   auto walk = plan::floor_plan(f.manifest);
   walk.keep = {plan::Keep::resident, plan::Keep::host_read};
   walk.host_tier = {FLYX_RES_HOST_NONE, FLYX_RES_HOST_PAGEABLE};
-  plan::UnifiedPlan decode;
+  plan::Plan decode;
   decode.manifest = std::make_shared<ResourceManifest>(f.manifest);
   decode.walk_plan = walk;
   decode.host_read_keys.insert(hot);
@@ -88,7 +88,7 @@ void test_monotonic_dual_and_single_copy_split() {
   const auto d1 = f.add(ObjectKind::dense_weights, 4 * MiB, 1);
   const auto e1_hot = f.add(ObjectKind::expert_group, 4 * MiB, 1);
 
-  plan::UnifiedPlan dec;
+  plan::Plan dec;
   dec.ok = true;
   dec.phase = 1;
   dec.resident_keys = {drafter, head, d0, e0_hot, d1, e1_hot};  // 24 MiB on GPU; e0_cold (4M) host-only
@@ -183,7 +183,7 @@ void test_monotonic_dual_and_single_copy_split() {
     const auto oe0 = off.add(ObjectKind::expert_group, 4 * MiB);
     const auto oe1 = off.add(ObjectKind::expert_group, 4 * MiB);
     off.input.full_device_kv = false;
-    plan::UnifiedPlan odec;
+    plan::Plan odec;
     odec.ok = true;
     odec.phase = 1;
     odec.resident_keys = {od, oh, oe0};
@@ -233,7 +233,7 @@ void test_monotonic_dual_and_single_copy_split() {
     pbp_read.uses = {{tap_id, 0, pbp_tap.bytes, Access::read}};
     dc.manifest.steps.push_back(pbp_read);
 
-    plan::UnifiedPlan ddec;
+    plan::Plan ddec;
     ddec.ok = true;
     ddec.phase = 1;
     ddec.resident_keys = {d0, d1, d2, d3};
@@ -267,7 +267,7 @@ void test_kv_follows_decode_without_quarter_rule() {
   kv.input.full_device_kv = true;
   kv.input.budgets = {32 * MiB, 64 * MiB, 128 * MiB};
 
-  plan::UnifiedPlan dec;
+  plan::Plan dec;
   dec.ok = true;
   dec.phase = 1;
   dec.resident_keys = {kv_key};
@@ -301,7 +301,7 @@ void test_host_tiers_and_caps() {
         "fallback spill fits exact pin_cap while preserving protected host-read keys: " + r.error);
 
   // Phase-2 unmapped max-width VA workspace does not reject valid physical GPU placement.
-  plan::UnifiedPlan dec;
+  plan::Plan dec;
   dec.ok = true;
   dec.phase = 1;
   dec.resident_keys = {last};

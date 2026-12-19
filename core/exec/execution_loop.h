@@ -27,9 +27,8 @@
 #include "core/exec/decode_cadence.h"
 #include "core/exec/plan_allocator.h"
 #include "core/interfaces/model.h"
-#include "core/plan/expert_heat.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/planner.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::exec {
@@ -48,40 +47,40 @@ struct LoopContext {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bmodel = nullptr;
   const interfaces::Model* model = nullptr;
-  plan::UnifiedPlanner* planner = nullptr;
+  plan::Planner* planner = nullptr;
   PlanAllocator* allocator = nullptr;
-  plan::HardwareSpeeds* speeds = nullptr;
+  plan::HardwareProbe* speeds = nullptr;
   plan::SpeedFeedbackQueue* feedback_queue = nullptr;
   const plan::ExpertHeatTable* expert_heat = nullptr;
 
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
-  std::function<plan::RuntimeStateSnapshot(const plan::WorkBatch&)> snapshot_state;
-  std::function<std::optional<plan::PrefillBudgets>(const plan::HandPlanShape&)> budget_for_shape;
+  std::function<plan::RealProbe(const plan::WorkBatch&)> snapshot_state;
+  std::function<std::optional<plan::Limits>(const plan::Shape&)> budget_for_shape;
   // Optional O(1) epoch of engine-owned decode snapshot inputs (steady_decode_budgets_, session reservations/count,
   // generation epoch). Non-zero and unchanged lets steady decode launches reuse the last verified lightweight decode
   // snapshot without calling snapshot_state() (avoiding session_resident_keys copies, kv_pool_usage(), and ledger
   // locks). Unset or 0 disables snapshot reuse so dynamic callers always query snapshot_state().
   std::function<uint64_t()> decode_state_epoch;
   // Optional per-solve budget scope toggle for prefill prepare_step(): called with true before snapshot_state +
-  // UnifiedPlanner::plan() and false on exit so Engine captures shape-independent OS/driver memory queries once.
+  // Planner::plan() and false on exit so Engine captures shape-independent OS/driver memory queries once.
   std::function<void(bool)> set_prefill_budget_scope;
   // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109).
   std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;
-  // Exact per-step work model callback (derived from ExactStepWorkModel) injected into UnifiedPlanner.
+  // Exact per-step work model callback (derived from ExactStepWorkModel) injected into Planner.
   plan::EstimateWorkForStepFn estimate_step_work;
   const plan::HandPlan* hand_plan_override = nullptr;
   std::string model_name;
   bool reusable_tree_manifest = false;
 };
 
-// The single producer of a RuntimeStateSnapshot: the engine-owned facts (ctx.snapshot_state: budgets, masks, session
+// The single producer of a RealProbe: the engine-owned facts (ctx.snapshot_state: budgets, masks, session
 // keys) plus every allocator-owned field (PlanAllocator::fill_snapshot), each written once.
-plan::RuntimeStateSnapshot snapshot_runtime_state(const LoopContext& ctx, const plan::WorkBatch& work);
+plan::RealProbe snapshot_runtime_state(const LoopContext& ctx, const plan::WorkBatch& work);
 
 // Diagnostic constraints apply only to this solve. An empty preview uses the production search.
 struct PrefillPreview {
   int max_sub_rows = 0;
-  std::vector<plan::HandPlanShape> candidates;
+  std::vector<plan::Shape> candidates;
   std::vector<plan::ShapeCandidateSummary> evaluated_shapes;
 };
 
@@ -91,12 +90,12 @@ struct PreparedStep {
   // backend_unknown (set_resource_plan failed: never retried automatically).
   PrepareFailure failure = PrepareFailure::none;
   std::string error;
-  plan::UnifiedPlan plan;
+  plan::Plan plan;
   PreparedExecution allocated;
   // work.prefill_passes: the split of `plan` the prompt's passes follow (set before binding, also when the bind was
   // refused).  Its first pass is the one bound: narrower than the plan's pass, alone (project_prefill_pass).
   std::optional<plan::PrefillPassSplit> passes;
-  plan::HandPlanShape bound_shape;  // the shape handed to the allocator: plan.shape, or the narrowed first pass's
+  plan::Shape bound_shape;  // the shape handed to the allocator: plan.shape, or the narrowed first pass's
   double plan_ms = 0.0;
   double allocate_ms = 0.0;
 };
@@ -126,11 +125,11 @@ class UnifiedExecutionLoop {
 
   // Bind an existing solve without copying its key sets or step lists.
   PreparedExecution prepare_decode_launch(const plan::WorkBatch& work);
-  // Zero-publish steady-decode fast path (no full UnifiedPlan copy, no snapshot_state when decode_state_epoch
+  // Zero-publish steady-decode fast path (no full Plan copy, no snapshot_state when decode_state_epoch
   // matches). Returns ok && already_active when the bound session's active decode home is still valid and active;
   // returns std::nullopt with no publication side effects when a full prepare_step / re-publish is needed.
   std::optional<PreparedExecution> try_steady_decode_launch(const plan::WorkBatch& work);
-  PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::UnifiedPlan& solved,
+  PreparedExecution prepare_prefill_pass(const plan::WorkBatch& work, const plan::Plan& solved,
                                          const plan::PrefillPass& pass);
 
   // Observe only actual expert swaps in this request, never a prefill return or a KV bucket change.
@@ -150,14 +149,14 @@ class UnifiedExecutionLoop {
   // feedback queue serves (SpeedFeedbackQueue::claim_decode_sample); never a request's first round.
   static constexpr uint64_t kMinDecodeSampleInterval = 100;  // <= 1% of decode rounds
   // The most queued samples one decode round's prepare ingests (after a sampled round's push): a bounded, in-place
-  // refinement that never bumps HardwareSpeeds::version mid-decode (prepare's stage 0).
+  // refinement that never bumps HardwareProbe::version mid-decode (prepare's stage 0).
   static constexpr size_t kMaxDecodeDrain = 4;
   bool sample_decode_round(double round_ms);
   // Pushes the round sample_decode_round just granted (once); anything else is dropped, so a refused or
   // already-pushed claim never carries into another round.
   void push_decode_sample(const plan::ExecutionMetrics& metrics);
 
-  // Stage 0 of every prepare: queued feedback into HardwareSpeeds.  Before a wide pass: everything, committing any
+  // Stage 0 of every prepare: queued feedback into HardwareProbe.  Before a wide pass: everything, committing any
   // version bump.  On a decode round: only after this loop pushed a sampled round (<= 1% of rounds; the others pay one
   // flag test), at most kMaxDecodeDrain samples, with the version bump held: the rates refine in place, but neither
   // the version nor a rate the decode layout key reads live moves, so the steady home is still the cached one (no
@@ -194,11 +193,11 @@ class UnifiedExecutionLoop {
     bool allow_host_compute = false;
     bool force_host_compute = false;
     int expert_group_size = 8;
-    // Scalar-only slice of RuntimeStateSnapshot read by active_decode() + try_active_decode() (no sets/vectors).
-    plan::RuntimeStateSnapshot light_state;
+    // Scalar-only slice of RealProbe read by active_decode() + try_active_decode() (no sets/vectors).
+    plan::RealProbe light_state;
   };
   bool matches_steady_decode(const plan::WorkBatch& work) const;
-  void record_steady_decode(const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state);
+  void record_steady_decode(const plan::WorkBatch& work, const plan::RealProbe& state);
   PreparedStep prepare(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits,
                        PrefillPreview* preview, bool launch_only);
   LoopContext ctx_;

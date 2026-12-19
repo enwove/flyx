@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Overflow dense weights (core/plan/dense_offload.h) and the decode layout that places them (pure CPU):
+// Overflow dense weights (core/plan/planner/placement.h) and the decode layout that places them (pure CPU):
 //   - the three continuous prices T_host_read(R), T_streamed(R), T_cpu(R) against their formulas at many R;
 //   - the chooser at both extreme hardware ratios (a slow link beside a wide CPU keeps the CPU ahead at 8 rows; a fast
 //     link beside a slow CPU keeps the GPU ahead at 1 row) and an intermediate crossover found by scanning R, never a
 //     row threshold;
 //   - Gate 4: an automatic choice runs a dense MLP on the CPU only with bit-exact evidence; a forced one with any CPU dot;
 //   - pageable copies are always streamed, and the lanes' round prices exactly the serial sum with no copy beside it;
-//   - UnifiedPlanner::solve_decode_layout on a 30B dense model (64 layers, 18 GB Q4_K-sized and 12 GB IQ3_XXS-sized):
+//   - Planner::solve_decode_layout on a 30B dense model (64 layers, 18 GB Q4_K-sized and 12 GB IQ3_XXS-sized):
 //     8 GB VRAM + 16 GB RAM (7 GB pinned) fits only by streaming pageable dense layers; 8 GB + 32 GB (13 GB pinned)
 //     streams over a fast H2D link and keeps reading in place where the link gives the copy no edge; a 16 GB card
 //     holding a 12 GB model keeps the legacy layout bit for bit; the same model and machine put dense MLPs on the CPU
@@ -22,12 +22,10 @@
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/dense_offload.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/pageable_stage.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/formula/footprint.h"
+#include "core/plan/planner/planner.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
 
@@ -54,8 +52,8 @@ bool near(double a, double b, double rel = 1e-12) {
 }
 
 // A machine: link rates in GB/s, the CPU's bandwidth (GB/s) and FLOP ceiling (GFLOP/s), Gate 4 evidence.
-HardwareSpeeds machine(double h2d_gbs, double mapped_gbs, double cpu_gbs, double cpu_gflops, bool bit_exact = true) {
-  HardwareSpeeds s = HardwareSpeeds::conservative_defaults();
+HardwareProbe machine(double h2d_gbs, double mapped_gbs, double cpu_gbs, double cpu_gflops, bool bit_exact = true) {
+  HardwareProbe s = HardwareProbe::conservative_defaults();
   s.pcie_h2d_bytes_per_ms = h2d_gbs * 1e6;
   s.pcie_d2h_bytes_per_ms = h2d_gbs * 1e6;
   s.host_read_bytes_per_ms = mapped_gbs * 1e6;
@@ -89,7 +87,7 @@ DenseOffloadObject layer_object(int id, int layer, bool bit_exact = true) {
 }
 
 void test_prices_follow_formulas() {
-  const HardwareSpeeds sp = machine(25.0, 20.0, 60.0, 400.0);
+  const HardwareProbe sp = machine(25.0, 20.0, 60.0, 400.0);
   const DenseRates r = DenseRates::of(sp);
   const DenseOffloadObject o = layer_object(0, 0);
   for (int R : {1, 2, 3, 5, 8, 13, 64, 512, 4096}) {
@@ -138,7 +136,7 @@ void test_lanes_identity() {
   check(near(dense_round_exposed_ms(l), dense_round_ms(l) - sum), "exposed = round - serial sum");
 }
 
-DenseChoice choose_one(const HardwareSpeeds& sp, int R, int n = 8, bool bit_exact = true, bool streaming = true,
+DenseChoice choose_one(const HardwareProbe& sp, int R, int n = 8, bool bit_exact = true, bool streaming = true,
                        bool force = false, bool allow_auto = true) {
   DenseChoiceRequest req;
   for (int i = 0; i < n; ++i) req.objects.push_back(layer_object(i, i, bit_exact));
@@ -156,21 +154,21 @@ int count_path(const DenseChoice& c, DensePath p) { return int(std::count(c.path
 void test_extreme_ratios_and_crossover() {
   // A slow link (Thunderbolt / PCIe 3.0 x4: 3 GB/s) beside a wide AVX-512 CPU on DDR5 (80 GB/s, 2 TFLOP/s): the CPU
   // stays ahead even for 8-row verify rounds.
-  const HardwareSpeeds slow_link = machine(3.0, 2.5, 80.0, 2000.0);
+  const HardwareProbe slow_link = machine(3.0, 2.5, 80.0, 2000.0);
   for (int R : {1, 8}) {
     const DenseChoice c = choose_one(slow_link, R);
     check(count_path(c, DensePath::cpu) == 8, "slow link + wide CPU: every overflow MLP on the CPU at R=" +
                                                   std::to_string(R));
   }
   // PCIe 5.0 x16 (50 GB/s) beside a slow DDR4 CPU (12 GB/s, 50 GFLOP/s): the GPU wins even for 1-row rounds.
-  const HardwareSpeeds fast_link = machine(50.0, 40.0, 12.0, 50.0);
+  const HardwareProbe fast_link = machine(50.0, 40.0, 12.0, 50.0);
   for (int R : {1, 8, 512}) {
     const DenseChoice c = choose_one(fast_link, R);
     check(count_path(c, DensePath::cpu) == 0, "fast link + slow CPU: no MLP on the CPU at R=" + std::to_string(R));
   }
   // Intermediate: a 7 GB/s link beside 60 GB/s DDR5 and 60 GFLOP/s.  Scan R: the CPU wins at small R, the GPU from
   // some R* on, and never back (no row count decides it: the scan finds where the formulas cross).
-  const HardwareSpeeds mid = machine(7.0, 6.0, 60.0, 60.0);
+  const HardwareProbe mid = machine(7.0, 6.0, 60.0, 60.0);
   int crossover = -1;
   bool cpu_before = true;
   for (int R = 1; R <= 64; ++R) {
@@ -187,7 +185,7 @@ void test_extreme_ratios_and_crossover() {
   const DenseChoice wide = choose_one(mid, 512);
   check(count_path(wide, DensePath::cpu) == 0 && wide.any_streamed, "512 rows: streamed, never the CPU");
   // Moving the link rate alone moves the crossover the right way.
-  const HardwareSpeeds slower = machine(3.5, 3.0, 60.0, 60.0);
+  const HardwareProbe slower = machine(3.5, 3.0, 60.0, 60.0);
   int crossover_slow = -1;
   for (int R = 1; R <= 128 && crossover_slow < 0; ++R)
     if (count_path(choose_one(slower, R), DensePath::cpu) == 0) crossover_slow = R;
@@ -195,15 +193,15 @@ void test_extreme_ratios_and_crossover() {
 }
 
 void test_gate4() {
-  const HardwareSpeeds slow_link = machine(3.0, 2.5, 80.0, 2000.0);
+  const HardwareProbe slow_link = machine(3.0, 2.5, 80.0, 2000.0);
   check(count_path(choose_one(slow_link, 1, 8, /*bit_exact=*/false), DensePath::cpu) == 0,
         "auto: no bit-exact evidence for the layer, no CPU MLP");
-  HardwareSpeeds no_global = slow_link;
+  HardwareProbe no_global = slow_link;
   no_global.cpu_cold_bit_exact_with_gpu = false;
   check(count_path(choose_one(no_global, 1), DensePath::cpu) == 0, "auto: no global Gate 4 evidence, no CPU MLP");
   check(count_path(choose_one(slow_link, 1, 8, true, true, false, /*allow_auto=*/false), DensePath::cpu) == 0,
         "auto host compute off: no CPU MLP");
-  const HardwareSpeeds fast_link = machine(50.0, 40.0, 12.0, 50.0, /*bit_exact=*/false);
+  const HardwareProbe fast_link = machine(50.0, 40.0, 12.0, 50.0, /*bit_exact=*/false);
   check(count_path(choose_one(fast_link, 1, 8, /*bit_exact=*/false, true, /*force=*/true), DensePath::cpu) == 8,
         "forced: every executable MLP on the CPU, evidence or not, cheaper or not");
   DenseChoiceRequest req;
@@ -216,7 +214,7 @@ void test_gate4() {
 }
 
 void test_pageable_and_streaming() {
-  const HardwareSpeeds sp = machine(25.0, 20.0, 60.0, 60.0);
+  const HardwareProbe sp = machine(25.0, 20.0, 60.0, 60.0);
   DenseChoiceRequest req;
   for (int i = 0; i < 4; ++i) req.objects.push_back(layer_object(i, i));
   req.objects[1].pageable = true;
@@ -232,7 +230,7 @@ void test_pageable_and_streaming() {
   check(std::isfinite(c.round_ms) && c.any_streamed && !std::isfinite(c.host_read_round_ms),
         "the streamed choice prices; reading in place cannot");
   // A link where the copy has no edge over reading in place and an arena that costs: nothing pinned is streamed.
-  const HardwareSpeeds even = machine(20.0, 20.0, 1.0, 1.0, false);
+  const HardwareProbe even = machine(20.0, 20.0, 1.0, 1.0, false);
   DenseChoiceRequest pinned;
   for (int i = 0; i < 4; ++i) pinned.objects.push_back(layer_object(i, i, false));
   pinned.base_serial_ms = 0.01;
@@ -242,7 +240,7 @@ void test_pageable_and_streaming() {
   check(count_path(keep, DensePath::host_read) == 4 && near(keep.round_ms, keep.host_read_round_ms),
         "an even link and a costly arena: read in place");
   // A copy lane twice the in-place rate with base work to hide under: the streams win.
-  const HardwareSpeeds fast_dma = machine(26.0, 13.0, 1.0, 1.0, false);
+  const HardwareProbe fast_dma = machine(26.0, 13.0, 1.0, 1.0, false);
   pinned.base_serial_ms = 40.0;
   pinned.arena_cost_ms = 0.5;
   const DenseChoice stream = choose_dense_paths(pinned, fast_dma);
@@ -320,9 +318,9 @@ ModuleNode build_dense_tree(const DenseModel& dm) {
 
 struct DenseRig {
   ModuleNode tree;
-  HardwareSpeeds hw;
+  HardwareProbe hw;
   PlanRequest req;
-  DenseRig(const DenseModel& dm, const HardwareSpeeds& speeds) : tree(build_dense_tree(dm)), hw(speeds) {
+  DenseRig(const DenseModel& dm, const HardwareProbe& speeds) : tree(build_dense_tree(dm)), hw(speeds) {
     req.speeds = &hw;
     req.build_manifest = [this](const ManifestRequest& mr) {
       interfaces::ManifestGenOptions opts;
@@ -340,16 +338,16 @@ struct DenseRig {
     req.work.round_width = 0;
     req.work.rows = 1;
     req.work.pos_begin = 2048;
-    req.work.is_decode_round = true;
+    req.work.required_rows = 1;
   }
   void budgets(uint64_t device, uint64_t pinned, uint64_t ram) {
     req.state.budgets.device_bytes = device;
     req.state.budgets.pinned_bytes = pinned;
     req.state.budgets.ram_bytes = ram;
   }
-  UnifiedPlan solve() {
-    UnifiedPlanner planner;
-    return planner.solve_decode_layout(req, req.work.post_ctx(), /*use_cache=*/false);
+  Plan solve() {
+    Planner planner;
+    return planner.plan(req, flyx::plan::Planner::Capacity{req.work.post_ctx(), /*use_cache=*/false});
   }
 };
 
@@ -357,7 +355,7 @@ struct Census {
   int resident = 0, host_read = 0, streamed = 0, cpu = 0, pageable = 0, pageable_not_streamed = 0;
 };
 
-Census census(const UnifiedPlan& p) {
+Census census(const Plan& p) {
   Census c;
   if (!p.manifest) return c;
   for (const auto& o : p.manifest->objects) {
@@ -376,7 +374,7 @@ Census census(const UnifiedPlan& p) {
 }
 
 // The streamed pieces' StepLists: pulled before the first step or a step ahead, each with an arena offset.
-void check_step_lists(const UnifiedPlan& p, const std::string& what) {
+void check_step_lists(const Plan& p, const std::string& what) {
   check(p.walk_result.valid, what + ": the decode walk is valid");
   size_t pulls = p.walk_result.pull_before_first.size(), releases = 0;
   for (const StepWalk& s : p.walk_result.steps) {
@@ -400,11 +398,11 @@ void test_decode_8g16g() {
   DenseModel dm;  // 18 GB-class
   DenseRig rig(dm, machine(25.0, 20.0, 40.0, 200.0));
   rig.budgets(7 * kGiB, 7 * kGiB, 14 * kGiB);
-  const UnifiedPlan legacy = rig.solve();
+  const Plan legacy = rig.solve();
   const bool legacy_fits = legacy.ok && legacy.walk_result.host_peak_bytes <= 7 * kGiB;
   check(!legacy_fits, "8G + 16G, 18 GB dense: without streamed decode the pinned copies pass the 7 GB pinned budget");
   rig.req.state.decode_streamed_weights = true;
-  const UnifiedPlan p = rig.solve();
+  const Plan p = rig.solve();
   check(p.ok, "8G + 16G, 18 GB dense: the streamed decode layout solves: " + p.error);
   if (!p.ok) return;
   const Census c = census(p);
@@ -425,10 +423,10 @@ void test_decode_8g32g() {
   // A copy link twice the in-place read rate: streaming pays for its arena.
   DenseRig rig(dm, machine(26.0, 13.0, 40.0, 200.0, false));
   rig.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
-  const UnifiedPlan legacy = rig.solve();
+  const Plan legacy = rig.solve();
   check(legacy.ok && legacy.walk_result.host_peak_bytes <= 13 * kGiB, "8G + 32G: the legacy layout fits pinned");
   rig.req.state.decode_streamed_weights = true;
-  const UnifiedPlan p = rig.solve();
+  const Plan p = rig.solve();
   check(p.ok, "8G + 32G fast DMA: plan ok: " + p.error);
   const Census c = census(p);
   std::printf("8G+32G fast DMA: resident %d host_read %d streamed %d, %.2f ms a round (legacy %.2f ms)\n", c.resident,
@@ -444,9 +442,9 @@ void test_decode_8g32g() {
   // A link where the copy has no edge: the layout stays the legacy one, bit for bit.
   DenseRig even(dm, machine(13.0, 13.0, 40.0, 200.0, false));
   even.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
-  const UnifiedPlan e0 = even.solve();
+  const Plan e0 = even.solve();
   even.req.state.decode_streamed_weights = true;
-  const UnifiedPlan e1 = even.solve();
+  const Plan e1 = even.solve();
   check(e0.ok && e1.ok && e0.walk_plan.keep == e1.walk_plan.keep && e0.exec_ms == e1.exec_ms &&
             e0.layout_hash == e1.layout_hash,
         "8G + 32G, an even link: the read-in-place layout is kept, identical to the legacy one");
@@ -457,10 +455,10 @@ void test_decode_16g_identity() {
   dm.layer_bytes = 180 * kMiB;  // 12 GB-class
   DenseRig rig(dm, machine(25.0, 20.0, 40.0, 200.0));
   rig.budgets(15 * kGiB, 13 * kGiB, 30 * kGiB);
-  const UnifiedPlan a = rig.solve();
+  const Plan a = rig.solve();
   rig.req.state.decode_streamed_weights = true;
   rig.req.dense_cpu_fits.push_back({0, 120 * kMiB, 5.3e8, 5120, true, true});
-  const UnifiedPlan b = rig.solve();
+  const Plan b = rig.solve();
   const Census c = census(b);
   check(a.ok && b.ok && c.host_read == 0 && c.streamed == 0, "16 GB card, 12 GB model: every dense layer resident");
   check(a.walk_plan.keep == b.walk_plan.keep && a.walk_plan.host_tier == b.walk_plan.host_tier &&
@@ -481,10 +479,10 @@ void test_decode_rows_crossover() {
   for (int p = 0; p < dm.layers; ++p)
     rig.req.dense_cpu_fits.push_back({p, mlp, 2.0 * 5120.0 * 3.0 * 17408.0, 5120, true, true});
   rig.req.work.round_width = 0;
-  const UnifiedPlan r1 = rig.solve();
+  const Plan r1 = rig.solve();
   rig.req.work.round_width = 7;
   rig.req.work.speculation = true;
-  const UnifiedPlan r8 = rig.solve();
+  const Plan r8 = rig.solve();
   check(r1.ok && r8.ok, "rows crossover: both plans ok: " + r1.error + r8.error);
   const Census c1 = census(r1), c8 = census(r8);
   std::printf("rows crossover: R=1 cpu %d streamed %d host_read %d (%.2f ms); R=8 cpu %d streamed %d host_read %d "
@@ -528,7 +526,7 @@ DenseModel shape30b(uint64_t layer_bytes) {
   return dm;
 }
 
-uint64_t largest_streamed_dense(const UnifiedPlan& p) {
+uint64_t largest_streamed_dense(const Plan& p) {
   uint64_t largest = 0;
   for (const auto& o : p.manifest->objects)
     if (o.kind == ObjectKind::dense_weights && p.walk_plan.keep[size_t(o.id)] == Keep::streamed)
@@ -538,7 +536,7 @@ uint64_t largest_streamed_dense(const UnifiedPlan& p) {
 
 
 
-void check_30b_layout(const UnifiedPlan& p, uint64_t device, uint64_t pinned, uint64_t ram, const std::string& what) {
+void check_30b_layout(const Plan& p, uint64_t device, uint64_t pinned, uint64_t ram, const std::string& what) {
   check(p.ok, what + ": the layout solves: " + p.error);
   if (!p.ok) return;
   const Census c = census(p);
@@ -582,7 +580,7 @@ void test_decode_30b_shape() {
   };
   struct Link {
     const char* name;
-    HardwareSpeeds hw;
+    HardwareProbe hw;
   };
   const Box boxes[] = {{"8G + 16G (7 GB pinned)", 7 * kGiB, 14 * kGiB}, {"8G + 32G (13 GB pinned)", 13 * kGiB, 30 * kGiB}};
   const Link links[] = {{"slow PCIe (4.0 x4)", machine(7.0, 6.0, 60.0, 200.0)},
@@ -599,7 +597,7 @@ void test_decode_30b_shape() {
         rig.req.work.speculation = R > 1;
         const std::string what = std::string("30B 52 x 280 MiB, ") + box.name + ", " + link.name + ", R=" +
                                  std::to_string(R);
-        const UnifiedPlan p = rig.solve();
+        const Plan p = rig.solve();
         check_30b_layout(p, 7 * kGiB, box.pinned, box.ram, what);
         if (p.ok && box.pinned < 10 * kGiB) check(census(p).pageable > 0, what + ": layers spill to pageable memory");
       }
@@ -621,7 +619,7 @@ void test_head_embed_tight_pinned() {
     DenseRig rig(shape30b(280 * kMiB), machine(25.0, 20.0, 60.0, 200.0));
     rig.budgets(7 * kGiB, pinned_mib * kMiB, 14 * kGiB);
     rig.req.state.decode_streamed_weights = true;
-    const UnifiedPlan p = rig.solve();
+    const Plan p = rig.solve();
     const std::string what = "30B, 8G + 16G, " + std::to_string(pinned_mib) + " MiB pinned";
     if (pinned_mib >= 3072ull) {
       check(p.ok && census(p).streamed > 0 && census(p).pageable > 0,
@@ -643,7 +641,7 @@ void test_head_embed_tight_pinned() {
     DenseRig muse(shape30b(270 * kMiB), machine(25.0, 20.0, 60.0, 200.0));
     muse.budgets(7 * kGiB, 4096ull * kMiB, 30 * kGiB);
     muse.req.state.decode_streamed_weights = true;
-    const UnifiedPlan p = muse.solve();
+    const Plan p = muse.solve();
     const std::string what = "Muse-30B-Q4_K (52 x 270 MiB), 8G + 32G, 4096 MiB pinned";
     check_30b_layout(p, 7 * kGiB, 4096ull * kMiB, 30 * kGiB, what);
     if (p.ok) {
@@ -657,7 +655,7 @@ void test_multi_session_keeps_batched_host_read() {
   // 1. Direct choose_dense_paths physics:
   //    fast_dma (26 GB/s H2D vs 13 GB/s mapped read) streams at decode_sessions=1, but at decode_sessions=2 batched
   //    host_read shares one PCIe sweep across 2 sessions so pinned objects stay host_read.
-  const HardwareSpeeds fast_dma = machine(26.0, 13.0, 1.0, 1.0, false);
+  const HardwareProbe fast_dma = machine(26.0, 13.0, 1.0, 1.0, false);
   DenseChoiceRequest req;
   for (int i = 0; i < 4; ++i) req.objects.push_back(layer_object(i, i, false));
   req.rows = 1;
@@ -688,27 +686,27 @@ void test_multi_session_keeps_batched_host_read() {
   check(s2_forced.any_streamed && count_path(s2_forced, DensePath::streamed) == 4,
         "multi-session pricing: force_streamed still streams at S=2");
 
-  // 2. End-to-end UnifiedPlanner with caching enabled: decode_sessions is part of the decode layout cache key,
+  // 2. End-to-end Planner with caching enabled: decode_sessions is part of the decode layout cache key,
   //    so S=1 streams on 8G+32G fast_dma, S=2 misses the S=1 cache entry and keeps batched host_read, and S=2
   //    under 8G+16G pageable overflow still streams cleanly.
   DenseModel dm;
   DenseRig rig(dm, fast_dma);
   rig.budgets(7 * kGiB, 13 * kGiB, 30 * kGiB);
   rig.req.state.decode_streamed_weights = true;
-  UnifiedPlanner planner;
+  Planner planner;
 
   rig.req.state.decode_sessions = 1;
-  const UnifiedPlan p1 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  const Plan p1 = planner.plan(rig.req, flyx::plan::Planner::Capacity{rig.req.work.post_ctx(), /*use_cache=*/true});
   check(p1.ok && census(p1).streamed > 0, "planner multi-session: 8G+32G fast_dma at S=1 streams");
 
   rig.req.state.decode_sessions = 2;
-  const UnifiedPlan p2 = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  const Plan p2 = planner.plan(rig.req, flyx::plan::Planner::Capacity{rig.req.work.post_ctx(), /*use_cache=*/true});
   const Census c2 = census(p2);
   check(p2.ok && c2.streamed == 0 && c2.host_read > 0,
         "planner multi-session: 8G+32G fast_dma at S=2 keeps batched host_read (and misses S=1 cache)");
 
   rig.budgets(7 * kGiB, 7 * kGiB, 14 * kGiB);
-  const UnifiedPlan p2_pg = planner.solve_decode_layout(rig.req, rig.req.work.post_ctx(), /*use_cache=*/true);
+  const Plan p2_pg = planner.plan(rig.req, flyx::plan::Planner::Capacity{rig.req.work.post_ctx(), /*use_cache=*/true});
   const Census c2_pg = census(p2_pg);
   check(p2_pg.ok && c2_pg.streamed > 0 && c2_pg.pageable > 0,
         "planner multi-session: 8G+16G pageable overflow at S=2 still streams cleanly");
@@ -725,7 +723,7 @@ void test_decode_stream_all() {
   rig.budgets(15 * kGiB, 13 * kGiB, 30 * kGiB);
   rig.req.state.decode_streamed_weights = true;
   rig.req.state.decode_stream_all = true;
-  const UnifiedPlan p = rig.solve();
+  const Plan p = rig.solve();
   check(p.ok, "stream all: the layout solves: " + p.error);
   if (!p.ok) return;
   int layers = 0, streamed = 0;
@@ -740,9 +738,9 @@ void test_decode_stream_all() {
   check_step_lists(p, "stream all");
   // The flag alone (no streamed decode) changes nothing.
   rig.req.state.decode_streamed_weights = false;
-  const UnifiedPlan q = rig.solve();
+  const Plan q = rig.solve();
   rig.req.state.decode_stream_all = false;
-  const UnifiedPlan r = rig.solve();
+  const Plan r = rig.solve();
   check(q.ok && r.ok && q.walk_plan.keep == r.walk_plan.keep && q.layout_hash == r.layout_hash,
         "stream all without streamed decode: the earlier layout");
 }

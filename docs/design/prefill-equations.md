@@ -2,21 +2,21 @@
 
 # Prefill equations
 
-[The equations](../../core/plan/prefill_equations.h) use bytes, FLOPs and milliseconds.
-[The planner](../../core/plan/unified_planner.cpp) supplies the width and rates.
-[The placement code](../../core/plan/residency_solver.cpp) supplies the actual waits.
-[The quote](../../core/plan/prefill_pricing.cpp) checks all passes including a short tail.
+[The equations](../../core/plan/formula/links.h) use bytes, FLOPs and milliseconds.
+[The planner](../../core/plan/planner/planner.cpp) supplies the width and rates.
+[The placement code](../../core/plan/planner/placement.cpp) supplies the actual waits.
+[The quote](../../core/plan/planner/placement.cpp) checks all passes including a short tail.
 
 | Input | Source |
 | --- | --- |
 | Row count, starting position, split, active KV ranges | Request and pass manifests |
 | GEMM and attention work, weight and activation traffic, launch count | Model step estimates at the requested geometry |
 | Workspace and live row bytes | Intercept and slope from two manifests for ranking, actual step bytes for admission |
-| GEMM rate at kernel width, attention rate, HBM, H2D, D2H, mapped reads, CPU staging and mapping costs | HardwareSpeeds including available online updates. Attention falls back to the GEMM rate when absent. |
+| GEMM rate at kernel width, attention rate, HBM, H2D, D2H, mapped reads, CPU staging and mapping costs | HardwareProbe including available online updates. Attention falls back to the GEMM rate when absent. |
 | Resident objects, ownership, host tiers and three budgets | Current layout, decode layout and runtime snapshot |
 
 Context length is known at each pass. Put it directly into the attention work and KV byte counts.
-[Online measurements](../../core/plan/hardware_speeds.cpp) update the effective rates from completed work.
+[Online measurements](../../core/plan/formula/rates.cpp) update the effective rates from completed work.
 Isolated copies update link and staging bandwidth. Decode samples update HBM bandwidth.
 Eligible prefill samples update the GEMM curve after subtracting modeled attention and held HBM time.
 The attention coefficient remains an input to this fit. A missing sample leaves the previous rate in place.
@@ -144,7 +144,7 @@ number of eligible experts.
     saved(V)   = sum of the N largest positive deltas
     KV cost(d) = saved(V) - saved(V - d)        for 0 <= d <= V
 
-The [allocator](../../core/plan/steady_knapsack_dp.cpp) uses this rule only for
+The [allocator](../../core/plan/planner/placement.cpp) uses this rule only for
 a full prefix curve with equal aligned sizes and decreasing or equal positive
 marginal gains. Each prefix and the final capacity must round consistently on
 the KV pricing grid. Stable order gives an exact tie to the earlier layer.

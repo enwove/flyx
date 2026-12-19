@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Shared pure-CPU test fixtures for core/exec and core/plan tests: stub Model, tiny 1-layer MoE manifest builder,
-// solved-plan walk attachment, default HardwareSpeeds, BudgetProbe, and mock resource-API wiring.
+// solved-plan walk attachment, default HardwareProbe, BudgetProbe, and mock resource-API wiring.
 #pragma once
 
 #include <algorithm>
@@ -16,9 +16,9 @@
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/formula/footprint.h"
+#include "core/plan/planner/planner.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::test {
@@ -70,9 +70,9 @@ class StubModel final : public interfaces::Model {
   interfaces::ModuleNode tree_;
 };
 
-// Standard synthetic HardwareSpeeds shared across planner/loop unit tests.
-inline plan::HardwareSpeeds default_test_speeds(bool with_cpu_cold = false) {
-  plan::HardwareSpeeds sp;
+// Standard synthetic HardwareProbe shared across planner/loop unit tests.
+inline plan::HardwareProbe default_test_speeds(bool with_cpu_cold = false) {
+  plan::HardwareProbe sp;
   sp.pcie_h2d_bytes_per_ms = 24.0 * 1e6;
   sp.pcie_d2h_bytes_per_ms = 22.0 * 1e6;
   sp.stage_bytes_per_ms = 14.0 * 1e6;
@@ -191,8 +191,8 @@ inline plan::WalkOptions contract_options(int phase) {
   return plan::pass_walk_options(c);
 }
 
-// Attaches a solved manifest, request, contract walk result, and key sets to `p` (mirrors UnifiedPlanner output).
-inline void attach_solved_plan(plan::UnifiedPlan* p, const interfaces::ResourceManifest& m,
+// Attaches a solved manifest, request, contract walk result, and key sets to `p` (mirrors Planner output).
+inline void attach_solved_plan(plan::Plan* p, const interfaces::ResourceManifest& m,
                                const interfaces::ManifestRequest& mr) {
   p->manifest = std::make_shared<interfaces::ResourceManifest>(m);
   p->manifest_req = mr;
@@ -221,10 +221,10 @@ inline void attach_solved_plan(plan::UnifiedPlan* p, const interfaces::ResourceM
 // Live-budget query probe counting calls and capturing the last requested shape.
 struct BudgetProbe {
   int queries = 0;
-  std::optional<plan::PrefillBudgets> answer;
-  plan::HandPlanShape last{};
+  std::optional<plan::Limits> answer;
+  plan::Shape last{};
   plan::BudgetForShapeQueryFn fn() {
-    return [this](const plan::HandPlanShape& s) {
+    return [this](const plan::Shape& s) {
       ++queries;
       last = s;
       return answer;
@@ -232,8 +232,8 @@ struct BudgetProbe {
   }
 };
 
-inline plan::PrefillBudgets device_budget(uint64_t bytes) {
-  plan::PrefillBudgets b;
+inline plan::Limits device_budget(uint64_t bytes) {
+  plan::Limits b;
   b.device_bytes = bytes;
   return b;
 }

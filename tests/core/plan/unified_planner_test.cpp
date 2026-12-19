@@ -9,7 +9,7 @@
 //     naming no object, a range past its object, a slice the object lacks), against a digest of their results
 //     recorded before these fast paths (kWalkDigest; doubles rounded to float so a platform's last-bit differences
 //     never count);
-//   - UnifiedPlanner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
+//   - Planner::plan at MoE scale: a generic 40-layer x 256-expert tree (models/common's builder, one object per
 //     expert: ~10,300 manifest objects), a decode round and prompts of 89 (stay-home), 4K, 16K and 32K rows: each plan ok and
 //     deterministic, with its time printed.  `--dump FILE` writes each plan's digest; `--expect FILE` checks them
 //     against such a file (from the same platform: these digests include every priced double).
@@ -35,11 +35,11 @@
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/unified_planner.h"
-#include "core/plan/walk_projection.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/formula/footprint.h"
+#include "core/plan/planner/planner.h"
+#include "core/plan/planner/binding.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
 
@@ -159,8 +159,8 @@ ModuleNode build_moe_tree(const MoeShape& sh, uint32_t seed) {
   return root;
 }
 
-HardwareSpeeds moe_speeds() {
-  HardwareSpeeds s = HardwareSpeeds::conservative_defaults();
+HardwareProbe moe_speeds() {
+  HardwareProbe s = HardwareProbe::conservative_defaults();
   s.pcie_h2d_bytes_per_ms = 25.0e6;
   s.pcie_d2h_bytes_per_ms = 25.0e6;
   s.stage_bytes_per_ms = 12.0e6;
@@ -176,7 +176,7 @@ HardwareSpeeds moe_speeds() {
 struct MoeRig {
   MoeShape shape;
   ModuleNode tree;
-  HardwareSpeeds hw = moe_speeds();
+  HardwareProbe hw = moe_speeds();
   int builds = 0;
   double build_ms = 0.0;
   PlanRequest req;
@@ -282,7 +282,7 @@ uint64_t walk_hash(const WalkResult& r) {
   return h;
 }
 
-uint64_t plan_hash(const UnifiedPlan& p) {
+uint64_t plan_hash(const Plan& p) {
   uint64_t h = mix(p.ok, str_hash(p.error.c_str()));
   h = mix(mix(mix(h, p.layout_hash), uint64_t(p.phase)), p.kv_indexed);
   h = mix(mix(mix(mix(h, uint64_t(p.shape.rows)), uint64_t(p.shape.order)), uint64_t(p.shape.sub_rows)),
@@ -690,7 +690,7 @@ void test_walk_digest() {
     if (!wr.valid) continue;
     ++valid_walks;
 
-    PrefillStepSpeeds sp;
+    StepCosts sp;
     sp.step_compute_ms.resize(c.m.steps.size());
     for (double& ms : sp.step_compute_ms) ms = double(1 + rng.below(4000)) / 1024.0;
     sp.pcie_h2d_bytes_per_ms = 25.0e6;
@@ -761,12 +761,12 @@ void test_walk_digest() {
 }
 
 struct Timed {
-  UnifiedPlan plan;
+  Plan plan;
   double ms = 0.0;
 };
 
 Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0) {
-  UnifiedPlanner planner;
+  Planner planner;
   PlanRequest req = rig.req;
   if (prefill_shave) {
     // The decode layout fills its own budget; the prompt's budget is smaller, so the stay-at-home layout must trim.
@@ -775,11 +775,11 @@ Timed timed_plan(MoeRig& rig, int rows, bool decode, uint64_t prefill_shave = 0)
   }
   req.work.rows = rows;
   req.work.pos_begin = 0;
-  req.work.is_decode_round = decode;
+  req.work.required_rows = decode;
   if (decode) req.work.pos_begin = 4096;
   Timed t;
   const double t0 = now_ms();
-  t.plan = decode ? planner.solve_decode_layout(req, req.work.post_ctx(), /*use_cache=*/false) : planner.plan(req);
+  t.plan = decode ? planner.plan(req, flyx::plan::Planner::Capacity{req.work.post_ctx(), /*use_cache=*/false}) : planner.plan(req);
   t.ms = now_ms() - t0;
   return t;
 }
@@ -800,7 +800,7 @@ void test_moe_scale(FILE* dump, const std::map<std::string, uint64_t>* expect) {
                        Case{"16K", 16384, false}, Case{"32K", 32768, false}}) {
     double best = 1e300, build = 0.0;
     uint64_t h = 0;
-    UnifiedPlan first;
+    Plan first;
     for (int r = 0; r < std::max(reps, 1); ++r) {
       rig.build_ms = 0.0;
       rig.builds = 0;

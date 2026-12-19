@@ -29,8 +29,7 @@
 #include "core/document/document.h"
 #include "core/interfaces/options.h"
 #include "core/os/os.h"
-#include "core/plan/budget.h"
-#include "core/plan/host_keep.h"
+#include "core/plan/formula/capacity.h"
 
 namespace flyx::server {
 

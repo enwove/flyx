@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Per physical layer cold-expert capabilities (ABI 112 cold_layer_caps; OFFLOAD_REFACTOR PR A):
-//   * HardwareSpeeds: without caps no layer's cold experts may go to the CPU; a forced choice needs the CPU gate|up
+//   * HardwareProbe: without caps no layer's cold experts may go to the CPU; a forced choice needs the CPU gate|up
 //     bit, an automatic one gate|up, whole pairs, the layer's exact bit and the global Gate 4 evidence;
-//   * UnifiedPlanner on a synthetic decode manifest of three MoE layers, each left with cold experts: mixed caps put
+//   * Planner on a synthetic decode manifest of three MoE layers, each left with cold experts: mixed caps put
 //     forced CPU on the executable layers only and automatic CPU on the eligible layer only; empty caps, none, forced
 //     or not; without the global evidence no automatic CPU while a forced choice keeps the executable layers; with
 //     every expert resident, no CPU target even when forced (no workers needed);
@@ -17,8 +17,8 @@
 
 #include "core/exec/hardware_probe_registry.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/planner.h"
 #include "flyx/backend_abi.h"
 #include "flyx/cold_split.h"
 #include "tests/common/check.h"
@@ -107,8 +107,8 @@ ResourceManifest build_manifest(const ManifestRequest& req) {
 }
 
 // Slow mapped reads and a fast CPU, so an automatic choice takes the CPU wherever it may.
-HardwareSpeeds cpu_favoured_speeds() {
-  HardwareSpeeds sp;
+HardwareProbe cpu_favoured_speeds() {
+  HardwareProbe sp;
   sp.pcie_h2d_bytes_per_ms = 2.0e6;
   sp.pcie_d2h_bytes_per_ms = 2.0e6;
   sp.stage_bytes_per_ms = 2.0e6;
@@ -125,14 +125,14 @@ HardwareSpeeds cpu_favoured_speeds() {
   return sp;
 }
 
-PlanRequest decode_request(const HardwareSpeeds* sp, uint64_t device_bytes, bool force) {
+PlanRequest decode_request(const HardwareProbe* sp, uint64_t device_bytes, bool force) {
   PlanRequest req;
   req.speeds = sp;
   req.build_manifest = [](const ManifestRequest& mr) { return build_manifest(mr); };
   req.work.rows = 1;
   req.work.pos_begin = 1024;
   req.work.max_ctx = 4096;
-  req.work.is_decode_round = true;
+  req.work.required_rows = 1;
   req.work.allow_host_compute = true;
   req.work.force_host_compute = force;
   req.state.budgets.device_bytes = device_bytes;
@@ -147,7 +147,7 @@ struct LayerTargets {
   int cpu[kLayers] = {};   // of those, handed to the CPU
 };
 
-LayerTargets targets_of(const UnifiedPlan& p) {
+LayerTargets targets_of(const Plan& p) {
   LayerTargets t;
   for (int l = 0; l < kLayers; ++l) {
     for (int g = 0; g < kGroups; ++g) {
@@ -162,10 +162,10 @@ LayerTargets targets_of(const UnifiedPlan& p) {
 constexpr uint64_t kTightDevice = 640ull << 20;  // leaves every layer cold experts (1.5 GiB of experts in all)
 
 void test_speeds_rules() {
-  HardwareSpeeds sp;
-  check(sp.cold_layer_caps.empty(), "a HardwareSpeeds nobody filled carries no caps");
+  HardwareProbe sp;
+  check(sp.cold_layer_caps.empty(), "a HardwareProbe nobody filled carries no caps");
   check(!sp.cold_cpu_executable(0) && !sp.cold_cpu_auto_eligible(0), "no caps: no layer is executable on the CPU");
-  check(!HardwareSpeeds::conservative_defaults().cold_cpu_executable(0), "the fallback rates carry no caps either");
+  check(!HardwareProbe::conservative_defaults().cold_cpu_executable(0), "the fallback rates carry no caps either");
   sp.cpu_cold_bit_exact_with_gpu = true;
   sp.cold_layer_caps = {kAll, FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE,
                         FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_EXACT, FLYX_COLD_CAP_GPU_MAPPED |
@@ -202,7 +202,7 @@ void test_routed_split() {
   auto missing = p;
   missing.shared_gpu_ns = 0;
   check(cold_split::choose(missing, 1, 0, 0, 8, 8, spread, 8) == 0, "no speculative concurrency without a sample");
-  HardwareSpeeds sp = cpu_favoured_speeds();
+  HardwareProbe sp = cpu_favoured_speeds();
   sp.cold_worker_threads = 4;
   sp.ddr_contention_curve = {{1, 1e6, 25e6}, {4, 1.5e6, 40e6}};
   const auto quote = sp.cold_split_costs(6000000, 1000000, 1024);
@@ -210,14 +210,14 @@ void test_routed_split() {
 }
 
 void test_split_after_spill() {
-  HardwareSpeeds sp = cpu_favoured_speeds();
+  HardwareProbe sp = cpu_favoured_speeds();
   sp.cold_layer_caps.assign(kLayers, kAll);
   for (bool force : {false, true}) {
     for (int pin_mb : {64, 192, 256, 8192}) {
-      UnifiedPlanner planner;
+      Planner planner;
       auto req = decode_request(&sp, kTightDevice, force);
       req.state.budgets.pinned_bytes = uint64_t(pin_mb) << 20;
-      const UnifiedPlan p = planner.solve_decode_layout(req, 1024, false);
+      const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{1024, false});
       check(p.ok && p.manifest, "decode with a constrained pinned tier");
       if (!p.ok || !p.manifest) continue;
       const auto& w = p.walk_plan;
@@ -248,14 +248,14 @@ void test_split_after_spill() {
 }
 
 void test_zero_pin_limit() {
-  HardwareSpeeds sp = cpu_favoured_speeds();
+  HardwareProbe sp = cpu_favoured_speeds();
   sp.cold_layer_caps.assign(kLayers, kAll);
-  UnifiedPlanner planner;
+  Planner planner;
   auto req = decode_request(&sp, 800ull << 20, true);
-  auto baseline = planner.solve_decode_layout(req, 1024, true);
+  auto baseline = planner.plan(req, flyx::plan::Planner::Capacity{1024, true});
   check(baseline.ok && !baseline.host_compute_keys.empty(), "baseline can use the CPU");
   req.state.pageable_weights_only = true;
-  auto p = planner.solve_decode_layout(req, 1024, true);
+  auto p = planner.plan(req, flyx::plan::Planner::Capacity{1024, true});
   check(p.ok && p.manifest && !p.host_read_keys.empty() && p.host_compute_keys.empty() &&
             p.walk_plan.cold_splits.empty(), "zero pin limit overrides cached and forced CPU placement: " + p.error);
   if (!p.ok || !p.manifest) return;
@@ -267,14 +267,14 @@ void test_zero_pin_limit() {
 
 void test_pageable_pricing() {
   auto cost = [](double stage_rate, bool allow_cpu, int pin_mb) {
-    HardwareSpeeds sp = cpu_favoured_speeds();
+    HardwareProbe sp = cpu_favoured_speeds();
     sp.cold_layer_caps.assign(kLayers, kAll);
     sp.stage_bytes_per_ms = stage_rate;
     auto req = decode_request(&sp, kTightDevice, false);
     req.work.allow_host_compute = allow_cpu;
     req.state.budgets.pinned_bytes = uint64_t(pin_mb) << 20;
-    UnifiedPlanner planner;
-    const auto p = planner.solve_decode_layout(req, 1024, false);
+    Planner planner;
+    const auto p = planner.plan(req, flyx::plan::Planner::Capacity{1024, false});
     check(p.ok && p.exec_ms > 0, "priced a decode round");
     return p.exec_ms;
   };
@@ -286,12 +286,12 @@ void test_pageable_pricing() {
 
 void test_planner_mixed_caps() {
   // Layer 0 eligible for everything, layer 1 executable but not exact, layer 2 nothing on the CPU.
-  HardwareSpeeds sp = cpu_favoured_speeds();
+  HardwareProbe sp = cpu_favoured_speeds();
   sp.cold_layer_caps = {kAll, FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_GPU_MAPPED,
                         FLYX_COLD_CAP_GPU_MAPPED};
   {
-    UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_decode_layout(decode_request(&sp, kTightDevice, /*force=*/true), 1024, false);
+    Planner planner;
+    const Plan p = planner.plan(decode_request(&sp, kTightDevice, /*force=*/true), flyx::plan::Planner::Capacity{1024, false});
     check(p.ok, "forced, mixed caps: a plan");
     const LayerTargets t = targets_of(p);
     for (int l = 0; l < kLayers; ++l) check(t.cold[l] > 0, "forced, mixed caps: layer " + std::to_string(l) + " cold");
@@ -299,8 +299,8 @@ void test_planner_mixed_caps() {
     check(t.cpu[2] == 0, "forced: none of a layer the CPU cannot run (it keeps the GPU's mapped reads)");
   }
   {
-    UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_decode_layout(decode_request(&sp, kTightDevice, /*force=*/false), 1024, false);
+    Planner planner;
+    const Plan p = planner.plan(decode_request(&sp, kTightDevice, /*force=*/false), flyx::plan::Planner::Capacity{1024, false});
     check(p.ok, "automatic, mixed caps: a plan");
     const auto& policy = p.walk_plan.cold_splits;
     check(!policy.empty() && policy[0].gpu_read_ns, "auto publishes a priced policy");
@@ -320,33 +320,33 @@ void test_planner_mixed_caps() {
 }
 
 void test_planner_missing_caps_and_evidence() {
-  HardwareSpeeds none = cpu_favoured_speeds();  // the evidence, but no caps
+  HardwareProbe none = cpu_favoured_speeds();  // the evidence, but no caps
   for (const bool force : {true, false}) {
-    UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_decode_layout(decode_request(&none, kTightDevice, force), 1024, false);
+    Planner planner;
+    const Plan p = planner.plan(decode_request(&none, kTightDevice, force), flyx::plan::Planner::Capacity{1024, false});
     const LayerTargets t = targets_of(p);
     check(p.ok && t.cold[0] > 0 && p.host_compute_keys.empty(),
           std::string(force ? "forced" : "automatic") + ", no caps: cold experts, none on the CPU");
   }
   {
     PlanRequest req = decode_request(nullptr, kTightDevice, /*force=*/true);
-    UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_decode_layout(req, 1024, false);
+    Planner planner;
+    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{1024, false});
     check(p.host_compute_keys.empty(), "forced without any speeds (so no caps): none on the CPU");
   }
-  HardwareSpeeds no_evidence = cpu_favoured_speeds();
+  HardwareProbe no_evidence = cpu_favoured_speeds();
   no_evidence.cpu_cold_bit_exact_with_gpu = false;
   no_evidence.cold_layer_caps.assign(kLayers, kAll);
   {
-    UnifiedPlanner planner;
-    const UnifiedPlan p =
-        planner.solve_decode_layout(decode_request(&no_evidence, kTightDevice, /*force=*/false), 1024, false);
+    Planner planner;
+    const Plan p =
+        planner.plan(decode_request(&no_evidence, kTightDevice, /*force=*/false), flyx::plan::Planner::Capacity{1024, false});
     check(p.ok && p.host_compute_keys.empty(), "automatic without the global evidence: none on the CPU");
   }
   {
-    UnifiedPlanner planner;
-    const UnifiedPlan p =
-        planner.solve_decode_layout(decode_request(&no_evidence, kTightDevice, /*force=*/true), 1024, false);
+    Planner planner;
+    const Plan p =
+        planner.plan(decode_request(&no_evidence, kTightDevice, /*force=*/true), flyx::plan::Planner::Capacity{1024, false});
     const LayerTargets t = targets_of(p);
     bool all = p.ok;
     for (int l = 0; l < kLayers; ++l) all = all && t.cold[l] > 0 && t.cpu[l] == t.cold[l];
@@ -355,10 +355,10 @@ void test_planner_missing_caps_and_evidence() {
 }
 
 void test_planner_all_resident() {
-  HardwareSpeeds sp = cpu_favoured_speeds();
+  HardwareProbe sp = cpu_favoured_speeds();
   sp.cold_layer_caps.assign(kLayers, kAll);
-  UnifiedPlanner planner;
-  const UnifiedPlan p = planner.solve_decode_layout(decode_request(&sp, 16384ull << 20, /*force=*/true), 1024, false);
+  Planner planner;
+  const Plan p = planner.plan(decode_request(&sp, 16384ull << 20, /*force=*/true), flyx::plan::Planner::Capacity{1024, false});
   const LayerTargets t = targets_of(p);
   check(p.ok && t.cold[0] == 0 && t.cold[1] == 0 && t.cold[2] == 0, "a roomy card keeps every expert resident");
   check(p.host_compute_keys.empty(), "forced with no cold expert: no CPU target, so no workers to start");

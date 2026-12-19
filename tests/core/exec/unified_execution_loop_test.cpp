@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Unit tests for UnifiedExecutionLoop, UnifiedPlanner (2D offload without horizon), PlanAllocator,
-// HardwareSpeeds + SpeedFeedbackQueue, and ObjectScope + BoundModelTree session binding.
+// Unit tests for UnifiedExecutionLoop, Planner (2D offload without horizon), PlanAllocator,
+// HardwareProbe + SpeedFeedbackQueue, and ObjectScope + BoundModelTree session binding.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -20,11 +20,9 @@
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/expert_heat.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/steady_knapsack_dp.h"
-#include "core/plan/step_work.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/planner/planner.h"
 #include "tests/common/check.h"
 #include "tests/common/exec_fixtures.h"
 
@@ -176,7 +174,7 @@ flyx::test::StubModel make_synthetic_model() {
                                "synthetic_moe", /*with_tree=*/true, /*with_region=*/true);
 }
 
-HardwareSpeeds make_test_speeds() { return flyx::test::default_test_speeds(/*with_cpu_cold=*/true); }
+HardwareProbe make_test_speeds() { return flyx::test::default_test_speeds(/*with_cpu_cold=*/true); }
 
 // Mock backend counting set_resource_plan invocations (verifies steady decode fast-path skips backend calls).
 struct MockBackendState {
@@ -240,8 +238,8 @@ void test_scope_and_session_binding() {
 
 void test_2d_decode_layout_prioritizes_high_density_layers() {
   auto model = make_synthetic_model();
-  HardwareSpeeds speeds = make_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe speeds = make_test_speeds();
+  Planner planner;
 
   // Budget = 1.4 GiB: fits all 3 dense layers (96 MiB) + head/embed (64 MiB) + KV (~40 MiB) + all 16 core expert
   // groups (2 layers x 8 groups x 64 MiB = 1024 MiB), leaving room for only ~1 coda group (128 MiB) instead of
@@ -254,10 +252,10 @@ void test_2d_decode_layout_prioritizes_high_density_layers() {
   req.state.budgets.ram_bytes = 8192ull << 20;
   req.work.rows = 1;
   req.work.max_ctx = 8192;
-  req.work.is_decode_round = true;
+  req.work.required_rows = 1;
   req.work.allow_host_compute = true;
 
-  const UnifiedPlan decode_plan = planner.solve_decode_layout(req, 8192);
+  const Plan decode_plan = planner.plan(req, flyx::plan::Planner::Capacity{8192});
   CHECK(decode_plan.ok);
   CHECK(decode_plan.is_decode_layout);
   CHECK(decode_plan.phase == 1);
@@ -270,7 +268,7 @@ void test_2d_decode_layout_prioritizes_high_density_layers() {
   CHECK(decode_plan.layers[5].cold_on_cpu);             // cold coda experts assigned to host_compute!
 
   // Second call at ctx 7900 (same 8K bucket as 8192) hits home cache immediately.
-  const UnifiedPlan decode_plan2 = planner.solve_decode_layout(req, 7900);
+  const Plan decode_plan2 = planner.plan(req, flyx::plan::Planner::Capacity{7900});
   CHECK(decode_plan2.ok);
   CHECK(decode_plan2.layout_hash == decode_plan.layout_hash);
   CHECK(planner.decode_layout_cache_hits() >= 1);
@@ -278,9 +276,9 @@ void test_2d_decode_layout_prioritizes_high_density_layers() {
 
 void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   auto model = make_synthetic_model();
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   SpeedFeedbackQueue feedback_q;
-  UnifiedPlanner planner;
+  Planner planner;
   PlanAllocator allocator;
 
   MockBackendState mock_bm{};
@@ -297,7 +295,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   lctx.model_name = "synthetic_moe";
   uint64_t device_bytes = 1900ull << 20;
   lctx.snapshot_state = [&](const WorkBatch&) {
-    RuntimeStateSnapshot st;
+    RealProbe st;
     // As in the engine, the allocator alone supplies the active layout.
     st.budgets.device_bytes = device_bytes;
     st.budgets.pinned_bytes = 4096ull << 20;
@@ -322,7 +320,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   init.pos_begin = 0;
   init.max_ctx = 16384;
   init.session_id = 7;
-  init.is_decode_round = false;
+  init.required_rows = 0;
 
   int prefill_steps = 0;
   int decode_steps = 0;
@@ -343,7 +341,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
       break;
     }
     ExecutionMetrics m;
-    if (!w.is_decode_round) {
+    if (!w.required_rows) {
       ++prefill_steps;
       CHECK(prep.plan.layout_hash == dry.plan.layout_hash);
       CHECK(prep.plan.walk_plan.keep == dry.plan.walk_plan.keep);
@@ -376,7 +374,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
     loop.observe_step(m);
     w.pos_begin += w.rows;
     w.rows = 1;
-    w.is_decode_round = true;
+    w.required_rows = 1;
   }
 
   CHECK(ok);
@@ -386,7 +384,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   CHECK(allocator.fast_path_skips() >= 9);
   CHECK(mock_bm.set_plan_calls == 2);  // exactly 1 prefill publish + 1 return-to-decode layout publish!
   WorkBatch dec = init;
-  dec.is_decode_round = true;
+  dec.required_rows = 1;
   dec.rows = 1;
   dec.pos_begin = 4106;
   CHECK(allocator.last_decode_resident_hash() == flyx::plan::resident_key_hash(allocator.last_decode_resident_keys()));
@@ -422,7 +420,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
 // A decode round's prepare drains only after a sampled round's push, at most kMaxDecodeDrain samples, with the version
 // bump held; the next wide pass's drain commits what was held.
 void test_decode_drain_bounded_and_version_held() {
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   SpeedFeedbackQueue q;
   UnifiedExecutionLoop loop;
   LoopContext lctx;
@@ -462,7 +460,7 @@ void test_decode_drain_bounded_and_version_held() {
 }
 
 void test_feedback_queue_bounded_and_ewma() {
-  HardwareSpeeds sp = make_test_speeds();
+  HardwareProbe sp = make_test_speeds();
   const double orig_h2d = sp.pcie_h2d_bytes_per_ms;
   SpeedFeedbackQueue q(4);
   for (int i = 0; i < 6; ++i) {
@@ -481,8 +479,8 @@ void test_feedback_queue_bounded_and_ewma() {
 }
 
 void test_kv_indexer_auto_switch_and_hysteresis() {
-  HardwareSpeeds speeds = make_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe speeds = make_test_speeds();
+  Planner planner;
 
   auto make_req = [&](int64_t active_ctx, int64_t max_ctx, uint64_t dev_bytes, bool active_indexed,
                       std::optional<bool> force_indexed = std::nullopt) {
@@ -493,7 +491,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
     req.work.rows = 1;
     req.work.pos_begin = active_ctx > 0 ? active_ctx - 1 : 0;
     req.work.max_ctx = max_ctx;
-    req.work.is_decode_round = true;
+    req.work.required_rows = 1;
     req.work.kv_draft = true;
     req.work.force_kv_indexed = force_indexed;
     req.work.allow_host_compute = false;
@@ -515,7 +513,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 1) Short context (2K) under large --ctx 131072 where Exact fits VRAM: stays Exact, kv_draft stays 0-byte empty!
   {
     const auto req = make_req(/*active_ctx=*/2048, /*max_ctx=*/131072, /*dev_bytes=*/3200ull << 20, false);
-    const UnifiedPlan p = planner.solve_decode_layout(req, 2048);
+    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{2048});
     CHECK(p.ok);
     CHECK(!p.kv_indexed);
     const ResourceManifest m = req.build_manifest(make_dec_mr(2047, 131072, false));
@@ -537,8 +535,8 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
     const uint64_t tight_vram = 2800ull << 20;
     const auto req_auto = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, std::nullopt);
     const auto req_exact = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, false);
-    const UnifiedPlan p_auto = planner.solve_decode_layout(req_auto, 131072);
-    const UnifiedPlan p_exact = planner.solve_decode_layout(req_exact, 131072);
+    const Plan p_auto = planner.plan(req_auto, flyx::plan::Planner::Capacity{131072});
+    const Plan p_exact = planner.plan(req_exact, flyx::plan::Planner::Capacity{131072});
     CHECK(p_auto.ok && p_exact.ok);
     CHECK(p_auto.kv_indexed);
     CHECK(!p_exact.kv_indexed);
@@ -564,7 +562,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 3) Forced --kv-method strata honors Indexed even at short context (512).
   {
     const auto req = make_req(/*active_ctx=*/512, /*max_ctx=*/32768, /*dev_bytes=*/2800ull << 20, false, true);
-    const UnifiedPlan p = planner.solve_decode_layout(req, 512);
+    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{512});
     CHECK(p.ok);
     CHECK(p.kv_indexed);
   }
@@ -572,7 +570,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 4) Extreme VRAM limit where even kv_draft overflows VRAM (1M+ ctx): demotes kv_draft to host_read without OOM!
   {
     const auto req = make_req(/*active_ctx=*/524288, /*max_ctx=*/524288, /*dev_bytes=*/1200ull << 20, false, true);
-    const UnifiedPlan p = planner.solve_decode_layout(req, 524288);
+    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{524288});
     CHECK(p.ok);
     CHECK(p.kv_indexed);
     const ResourceManifest dm = req.build_manifest(make_dec_mr(524287, 524288, true));
@@ -587,12 +585,12 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
 }
 
 void test_object_level_compute_target_propagation() {
-  UnifiedPlanner planner;
+  Planner planner;
   auto build_m = [](const ManifestRequest& mr) { return build_synthetic_moe_manifest(mr); };
 
   // Budget = 1.4 GiB: core expert groups stay resident on GPU, while coda cold expert groups stay off-GPU.
   auto make_req = [&](double host_read_gbps, double cpu_cold_gbps, bool allow_cpu, bool force_cpu,
-                      HardwareSpeeds* sp_out) {
+                      HardwareProbe* sp_out) {
     *sp_out = make_test_speeds();
     sp_out->host_read_bytes_per_ms = host_read_gbps * 1e6;
     sp_out->cpu_cold_bytes_per_ms = cpu_cold_gbps * 1e6;
@@ -602,7 +600,7 @@ void test_object_level_compute_target_propagation() {
     req.work.rows = 1;
     req.work.pos_begin = 1024;
     req.work.max_ctx = 4096;
-    req.work.is_decode_round = true;
+    req.work.required_rows = 1;
     req.work.allow_host_compute = allow_cpu;
     req.work.force_host_compute = force_cpu;
     req.state.budgets.device_bytes = 1400ull << 20;
@@ -613,24 +611,24 @@ void test_object_level_compute_target_propagation() {
   };
 
   // Case A: Fast PCIe 5.0 host_read (58 GB/s) vs moderate CPU (30 GB/s) -> auto chooses gpu_host_read.
-  HardwareSpeeds sp_fast_pcie;
+  HardwareProbe sp_fast_pcie;
   const PlanRequest req_gpu = make_req(58.0, 30.0, /*allow_cpu=*/true, /*force_cpu=*/false, &sp_fast_pcie);
-  const UnifiedPlan p_gpu = planner.solve_decode_layout(req_gpu, 1024);
+  const Plan p_gpu = planner.plan(req_gpu, flyx::plan::Planner::Capacity{1024});
   CHECK(p_gpu.ok);
   CHECK(p_gpu.host_compute_keys.empty());
 
   // Case B: Slower PCIe (24 GB/s) vs fast AVX-512 CPU (32 GB/s) -> auto promotes off-GPU expert_group to ComputeTarget::cpu.
-  HardwareSpeeds sp_slow_pcie;
+  HardwareProbe sp_slow_pcie;
   const PlanRequest req_cpu = make_req(24.0, 32.0, /*allow_cpu=*/true, /*force_cpu=*/false, &sp_slow_pcie);
-  const UnifiedPlan p_cpu = planner.solve_decode_layout(req_cpu, 1024);
+  const Plan p_cpu = planner.plan(req_cpu, flyx::plan::Planner::Capacity{1024});
   CHECK(p_cpu.ok);
   CHECK(!p_cpu.host_compute_keys.empty());
   CHECK(p_cpu.layout_hash != p_gpu.layout_hash);  // ComputeTarget flip must invalidate cached decode graph hash!
 
   // Case C: Explicit force_host_compute overrides fast PCIe and serializes FLYX_RES_COMPUTE_CPU into FlatResourcePlan.
-  HardwareSpeeds sp_forced;
+  HardwareProbe sp_forced;
   const PlanRequest req_forced = make_req(58.0, 20.0, /*allow_cpu=*/true, /*force_cpu=*/true, &sp_forced);
-  const UnifiedPlan p_forced = planner.solve_decode_layout(req_forced, 1024);
+  const Plan p_forced = planner.plan(req_forced, flyx::plan::Planner::Capacity{1024});
   CHECK(p_forced.ok);
   CHECK(!p_forced.host_compute_keys.empty());
 
@@ -661,8 +659,8 @@ void test_object_level_compute_target_propagation() {
 void test_physics_ranker_and_online_compute_convergence() {
   // 1) First-principles analytical shape ranker cuts manifest builds dramatically vs 16-shape brute force
   //    while still finding a valid fast wide plan.
-  HardwareSpeeds speeds = make_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe speeds = make_test_speeds();
+  Planner planner;
   int manifest_calls = 0;
   PlanRequest req;
   req.speeds = &speeds;
@@ -678,9 +676,9 @@ void test_physics_ranker_and_online_compute_convergence() {
   req.work.rows = 32768;
   req.work.pos_begin = 0;
   req.work.max_ctx = 32768;
-  req.work.is_decode_round = false;
+  req.work.required_rows = 0;
 
-  const UnifiedPlan p = planner.plan(req);
+  const Plan p = planner.plan(req);
   CHECK(p.ok);
   CHECK(p.phase == 0);
   // 1 decode layout + 1 stay_home + 2 probes (r_lo/r_hi) + Top-2..3 exact verify + 1 winner rebuild <= 10 (vs 20+ brute force).
@@ -689,7 +687,7 @@ void test_physics_ranker_and_online_compute_convergence() {
   // 2) First wide compute pass (device-event window, no attention in it) converges briskly (alpha=0.55) from an
   //    overstated heuristic seed, rescaling the GEMM curve, and bumps version on >= 15% drift.  Attention keeps its own
   //    rate: a GEMM sample says nothing about it.  (Synthetic formula inputs, not a measured GPU.)
-  HardwareSpeeds cal = make_test_speeds();
+  HardwareProbe cal = make_test_speeds();
   cal.gpu_compute_flops_per_ms = 200.0e9;
   cal.gpu_attn_flops_per_ms = 150.0e9;
   cal.version_anchor_compute = 200.0e9;
@@ -718,8 +716,8 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
   //    stay_home_cand trims only a small tail of lowest-priority resident weights to fit prefill workspace instead of
   //    evicting the entire model into wide streaming.
   {
-    HardwareSpeeds speeds = make_test_speeds();
-    UnifiedPlanner planner;
+    HardwareProbe speeds = make_test_speeds();
+    Planner planner;
     auto build_m = [](const ManifestRequest& mr) { return build_synthetic_moe_manifest(mr); };
 
     // First solve decode layout at 1600 MiB (fills device_bytes closely with resident dense + expert groups).
@@ -729,12 +727,12 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     dec_req.work.rows = 1;
     dec_req.work.pos_begin = 1024;
     dec_req.work.max_ctx = 4096;
-    dec_req.work.is_decode_round = true;
+    dec_req.work.required_rows = 1;
     dec_req.state.budgets.device_bytes = 1600ull << 20;
     dec_req.state.budgets.pinned_bytes = 4096ull << 20;
     dec_req.state.budgets.ram_bytes = 8192ull << 20;
     dec_req.state.active_classes_mask = ~0u;
-    const UnifiedPlan decode_plan = planner.solve_decode_layout(dec_req, 1024);
+    const Plan decode_plan = planner.plan(dec_req, flyx::plan::Planner::Capacity{1024});
     CHECK(decode_plan.ok);
     int home_experts = 0;
     for (const auto& lr : decode_plan.layers) home_experts += lr.resident_experts;
@@ -745,13 +743,13 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     PlanRequest pf_req = dec_req;
     pf_req.work.rows = 16;
     pf_req.work.pos_begin = 1024;
-    pf_req.work.is_decode_round = false;
+    pf_req.work.required_rows = 0;
     pf_req.state.current_layers = decode_plan.layers;
     pf_req.state.decode_budgets = dec_req.state.budgets;
     pf_req.state.budgets.device_bytes = decode_plan.held_peak_bytes;
     pf_req.state.max_prefill_rows = 4096;
     pf_req.state.min_shape_rows = 512;
-    const UnifiedPlan pf = planner.plan(pf_req);
+    const Plan pf = planner.plan(pf_req);
     CHECK(pf.ok);
     CHECK(pf.phase == 0);
     CHECK(pf.shape.order == ManifestOrder::pass_by_pass);
@@ -764,8 +762,8 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
   // 2) Post-router MoE overlap physics: when PCIe 5.0 host_read (58 GB/s) exceeds CPU cold compute (51 GB/s),
   //    post-router overlap must NOT illegally hide CPU work behind pre-router Attention/KV -> picks gpu_host_read.
   {
-    UnifiedPlanner planner;
-    HardwareSpeeds sp = make_test_speeds();
+    Planner planner;
+    HardwareProbe sp = make_test_speeds();
     sp.host_read_bytes_per_ms = 58.0e6;
     sp.cpu_cold_bytes_per_ms = 51.0e6;
     sp.gpu_hbm_bytes_per_ms = 800.0e6;
@@ -775,13 +773,13 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     req.work.rows = 1;
     req.work.pos_begin = 1024;
     req.work.max_ctx = 4096;
-    req.work.is_decode_round = true;
+    req.work.required_rows = 1;
     req.work.allow_host_compute = true;
     req.state.budgets.device_bytes = 1400ull << 20;
     req.state.budgets.pinned_bytes = 4096ull << 20;
     req.state.budgets.ram_bytes = 8192ull << 20;
     req.state.active_classes_mask = ~0u;
-    const UnifiedPlan p = planner.solve_decode_layout(req, 1024);
+    const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{1024});
     CHECK(p.ok);
     CHECK(p.host_compute_keys.empty());
 
@@ -790,7 +788,7 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     PlanRequest spec_req = req;
     spec_req.work.rows = 8;
     spec_req.work.speculation = true;
-    const UnifiedPlan ps = planner.solve_decode_layout(spec_req, 1024);
+    const Plan ps = planner.plan(spec_req, flyx::plan::Planner::Capacity{1024});
     CHECK(ps.ok);
     CHECK(ps.host_compute_keys.empty());
   }
@@ -798,8 +796,8 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
   // 3) Stated prefill positions reach the stay_home estimator: a 16-row continuation starting at 65700 must be
   //    priced at 65700 (its stated slice start) with each step's own rows, never at post_ctx (65716).
   {
-    HardwareSpeeds speeds = make_test_speeds();
-    UnifiedPlanner planner;
+    HardwareProbe speeds = make_test_speeds();
+    Planner planner;
     struct Rec {
       bool stated_prefill = false;
       int64_t st_pos = -1;
@@ -836,13 +834,13 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     pf_req.work.rows = 16;
     pf_req.work.pos_begin = 65700;
     pf_req.work.max_ctx = 70000;
-    pf_req.work.is_decode_round = false;
+    pf_req.work.required_rows = 0;
     pf_req.state.budgets.device_bytes = 8192ull << 20;
     pf_req.state.budgets.pinned_bytes = 16384ull << 20;
     pf_req.state.budgets.ram_bytes = 32768ull << 20;
     pf_req.state.active_classes_mask = ~0u;
     pf_req.state.max_prefill_rows = 4096;
-    const UnifiedPlan pf = planner.plan(pf_req);
+    const Plan pf = planner.plan(pf_req);
     CHECK(pf.ok);
     CHECK(pf.phase == 0);
     bool saw_start = false;
@@ -915,7 +913,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
       seeded.seed_from_model_tree(root);
       const std::vector<double> blend = {602.0 / 1200, 304.0 / 1200, 110.0 / 1200, 184.0 / 1200};
       seeded.set_layer_prior(0, blend);
-      // The prior is stored as normalize_probs gives it (core/plan/expert_heat.cpp, smoothing 1e-6 spread over the
+      // The prior is stored as normalize_probs gives it (core/plan/formula/rates.cpp, smoothing 1e-6 spread over the
       // layer's experts): with no routes observed the share is exactly that, (p + 1e-6 / 4) / (1 + 1e-6).
       const double smooth = 1e-6;
       for (int e = 0; e < 4; ++e) {
@@ -948,7 +946,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     CHECK(heat.layer_stats(0).prompt_mix > 0.50);
   }
 
-  // 2) UnifiedPlanner::solve_decode_layout with G=1 per-expert OBJs:
+  // 2) Planner::solve_decode_layout with G=1 per-expert OBJs:
   //    cross-layer visits * heat_share / bytes selects a super-hot 1x coda expert over a dead-cold 2x core expert,
   //    populates exact non-contiguous resident_expert_ids, honors fixed_host_pageable_keys, and adapts to prompts.
   {
@@ -1027,8 +1025,8 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     // Layer 2 (1x visit): expert 5 super-hot (0.70), rest cold!
     heat.set_layer_prior(2, std::vector<double>{0.04, 0.04, 0.04, 0.04, 0.04, 0.70, 0.05, 0.05});
 
-    HardwareSpeeds speeds = make_test_speeds();
-    UnifiedPlanner planner;
+    HardwareProbe speeds = make_test_speeds();
+    Planner planner;
     PlanRequest req;
     req.speeds = &speeds;
     req.expert_heat = &heat;
@@ -1036,7 +1034,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     req.work.rows = 1;
     req.work.pos_begin = 128;
     req.work.max_ctx = 4096;
-    req.work.is_decode_round = true;
+    req.work.required_rows = 1;
     req.work.expert_group_size = 1;
     // Fixed VRAM: embed(16) + head(16) + 3*dense(48) + 5*KV(20) = 100 MiB; budget 496 MiB -> fits ~12 of 24 experts.
     req.state.budgets.device_bytes = 496ull << 20;
@@ -1044,7 +1042,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     req.state.budgets.ram_bytes = 8192ull << 20;
     req.state.active_classes_mask = ~0u;
 
-    const UnifiedPlan p1 = planner.solve_decode_layout(req, 128);
+    const Plan p1 = planner.plan(req, flyx::plan::Planner::Capacity{128});
     CHECK(p1.ok);
     CHECK(p1.layers.size() == 7);  // embed + 5 visits + head
     const auto& l0 = p1.layers[1];  // physical layer 0
@@ -1067,7 +1065,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     req_rebalance.state.host_tiers_fixed = true;
     req_rebalance.state.fixed_host_pageable_keys.insert(
         default_object_key(ObjectKind::expert_group, {OwnerKind::layer, 0}, 0));
-    const UnifiedPlan p_rebalance = planner.solve_decode_layout(req_rebalance, 128);
+    const Plan p_rebalance = planner.plan(req_rebalance, flyx::plan::Planner::Capacity{128});
     CHECK(p_rebalance.ok);
     CHECK(!contains(p_rebalance.layers[1].resident_expert_ids, 0));
     CHECK(contains(p_rebalance.layers[1].host_expert_ids, 0));
@@ -1076,7 +1074,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     // Online prompt shift: prompt routes heavily to L2 expert 3 -> bumps heat version and promotes expert 3 to VRAM.
     const std::vector<uint64_t> l2_prompt = {10, 10, 10, 20000, 10, 10, 10, 10};
     CHECK(heat.observe_prompt(2, l2_prompt));
-    const UnifiedPlan p2 = planner.solve_decode_layout(req, 128);
+    const Plan p2 = planner.plan(req, flyx::plan::Planner::Capacity{128});
     CHECK(p2.ok);
     CHECK(!p2.cache_hit);
     CHECK(contains(p2.layers[5].resident_expert_ids, 3));
@@ -1085,7 +1083,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
 
 void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   // Simulates a 384K-like tight-pinned regime where fixed pinned weights + session KV leave less pinned
-  // headroom than a streaming weight stage ring requires: UnifiedPlanner must prune analytically / fast-fail
+  // headroom than a streaming weight stage ring requires: Planner must prune analytically / fast-fail
   // on pinned and fall back directly to stay_home in < 20 ms without cascading narrow fallback walks.
   auto build_tight_manifest = [](const ManifestRequest& mr) {
     ResourceManifest m;
@@ -1171,15 +1169,15 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
     return m;
   };
 
-  HardwareSpeeds speeds = make_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe speeds = make_test_speeds();
+  Planner planner;
   PlanRequest req;
   req.speeds = &speeds;
   req.build_manifest = build_tight_manifest;
   req.work.rows = 16384;
   req.work.pos_begin = 0;
   req.work.max_ctx = 393216;
-  req.work.is_decode_round = false;
+  req.work.required_rows = 0;
   req.work.expert_group_size = 1;
   req.state.active_classes_mask = ~0u;
   req.state.host_tiers_fixed = true;
@@ -1206,7 +1204,7 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   req.state.decode_budgets = req.state.budgets;
 
   // 1. Verify session_resident_keys stay Keep::resident in decode layout with 0 host backing.
-  const UnifiedPlan home = planner.solve_decode_layout(req, 16384);
+  const Plan home = planner.plan(req, flyx::plan::Planner::Capacity{16384});
   CHECK(home.ok);
   for (uint64_t k : req.state.session_resident_keys) {
     CHECK(home.resident_keys.count(k) == 1);
@@ -1217,7 +1215,7 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   //    all session_resident_keys resident with zero host backing and staying strictly within pinned_bytes (via
   //    M3 single-copy resident pageable experts + pageable KV or fast stay_home fallback).
   const auto t0 = std::chrono::steady_clock::now();
-  const UnifiedPlan pf = planner.plan(req);
+  const Plan pf = planner.plan(req);
   const double plan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
   CHECK(pf.ok);
   CHECK(pf.shape.order == ManifestOrder::pass_by_pass || pf.shape.order == ManifestOrder::layer_by_layer);
@@ -1236,7 +1234,7 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   //     and 128 MiB 2-bit kv_draft each (512 MiB total);
   //   - 4 MoE layers x 8 experts x 128 MiB = 4096 MiB weights;
   //   - VRAM = 2800 MiB, Pinned = 1600 MiB, RAM = 8192 MiB.
-  // M3 UnifiedPlanner must:
+  // M3 Planner must:
   //   1) Promote >= 1 global kv_exact visit to VRAM (dropping its 2-bit kv_draft to lent) so host_read KV <= 92% pinned;
   //   2) Mark all Keep::resident weights OwnershipPolicy::single_copy + FLYX_RES_HOST_NONE (0 host RAM!);
   //   3) Spill overflowing cold expert_groups to FLYX_RES_HOST_PAGEABLE so host_peak_bytes <= pinned_bytes
@@ -1299,8 +1297,8 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
     return m;
   };
 
-  HardwareSpeeds sp = make_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe sp = make_test_speeds();
+  Planner planner;
   PlanRequest req;
   req.speeds = &sp;
   req.build_manifest = build_1m_manifest;
@@ -1309,7 +1307,7 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   req.work.max_ctx = 1048576;
   req.work.kv_fp8 = true;
   req.work.kv_draft = true;
-  req.work.is_decode_round = true;
+  req.work.required_rows = 1;
   req.work.expert_group_size = 1;
   req.state.active_classes_mask = ~0u;
   req.state.budgets.device_bytes = 2800ull << 20;
@@ -1317,7 +1315,7 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   req.state.budgets.ram_bytes = 8192ull << 20;
   req.state.decode_budgets = req.state.budgets;
 
-  const UnifiedPlan home = planner.solve_decode_layout(req, 1048576);
+  const Plan home = planner.plan(req, flyx::plan::Planner::Capacity{1048576});
   CHECK(home.ok);
   if (!home.ok) return;
   CHECK(home.kv_indexed);
@@ -1549,7 +1547,7 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
         1e-6 * sp1.host_pin_alloc_bytes_per_ms);
 
   // Gate 4 evidence: automatic CPU requires valid backend evidence. The default (no evidence) stays false.
-  CHECK(!HardwareSpeeds{}.cpu_cold_bit_exact_with_gpu);
+  CHECK(!HardwareProbe{}.cpu_cold_bit_exact_with_gpu);
   {
     flyx_backend_api api_no_pf = api;
     api_no_pf.plan_facts = nullptr;
@@ -1798,8 +1796,8 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
 
 // A3 calibration: what a polluted window may not move.  (Synthetic formula inputs, not measured GPU speeds.)
 void test_a3_calibration_polluted_windows_fit_nothing() {
-  const HardwareSpeeds base = make_test_speeds();
-  auto unchanged = [&](const HardwareSpeeds& sp) {
+  const HardwareProbe base = make_test_speeds();
+  auto unchanged = [&](const HardwareProbe& sp) {
     bool same = sp.gpu_compute_flops_per_ms == base.gpu_compute_flops_per_ms &&
                 sp.gpu_attn_flops_per_ms == base.gpu_attn_flops_per_ms &&
                 sp.gpu_hbm_bytes_per_ms == base.gpu_hbm_bytes_per_ms &&
@@ -1819,7 +1817,7 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
 
   // 1. A host wall clock is never device time.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     CHECK(!sp.ingest(wide));
     CHECK(unchanged(sp));
     ExecutionMetrics narrow = wide;
@@ -1830,7 +1828,7 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
   }
   // 2. Mapped reads or CPU cold experts inside the kernels: no compute rate, and the link's copies shared it too.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m = wide;
     m.compute_events = true;
     m.host_in_kernels = true;
@@ -1843,7 +1841,7 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
   }
   // 3. Staging beside the copies (DDR shared), its stage_ms a sum over workers: no H2D, D2H or staging rate.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m;
     m.rows = 4096;
     m.h2d_bytes = 512ull << 20;
@@ -1857,7 +1855,7 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
   }
   // 4. A decode round with mapped reads in it is not HBM time.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m;
     m.rows = 1;
     m.is_decode_round = true;
@@ -1869,7 +1867,7 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
   }
   // 5. Attention past the held share: GEMM and attention are not separable from the window, so neither moves.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m;
     m.rows = 4096;
     m.compute_events = true;
@@ -1881,7 +1879,7 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
   }
   // 6. Non-finite windows.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m = wide;
     m.compute_events = true;
     m.compute_ms = std::nan("");
@@ -1895,12 +1893,12 @@ void test_a3_calibration_polluted_windows_fit_nothing() {
 
 // A3 calibration: clean windows fit exactly what they identify.  (Synthetic formula inputs.)
 void test_a3_calibration_clean_windows() {
-  const HardwareSpeeds base = make_test_speeds();
+  const HardwareProbe base = make_test_speeds();
   // 1. Copies alone fit H2D and D2H; an exclusive staging wall window fits staging, and only staging: copies in a
   //    window with any staging beside them shared host DDR with it (the header's contract), even when the staging's
   //    own span was exclusive of DMA.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m;
     m.h2d_bytes = 64ull << 20;
     m.h2d_ms = 2.0;  // 33.5 MB/ms against 24
@@ -1912,7 +1910,7 @@ void test_a3_calibration_clean_windows() {
     CHECK(sp.stage_bytes_per_ms == base.stage_bytes_per_ms);
     CHECK(sp.gpu_compute_flops_per_ms == base.gpu_compute_flops_per_ms);
 
-    HardwareSpeeds st = base;
+    HardwareProbe st = base;
     m.stage_bytes = 64ull << 20;
     m.stage_ms = 3.0;  // 22.4 MB/ms against 14
     m.stage_exclusive = true;
@@ -1925,7 +1923,7 @@ void test_a3_calibration_clean_windows() {
   //    600 GB/s): 4 TFLOP GEMM priced 20 ms at the 4096-row anchor, run in 43 - 2 - 1 = 40 ms -> scale 0.5, implied
   //    peak 100 TFLOP/s, first wide sample 200 * 0.45 + 100 * 0.55 = 145.  Attention stays 160.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m;
     m.rows = 4096;
     m.compute_events = true;
@@ -1941,7 +1939,7 @@ void test_a3_calibration_clean_windows() {
   // 3. A narrower last slice is priced at its own width: 4096-row slices with a 512-row tail at 1 GFLOP a row price
   //    20.48 + 3.2 ms; run in 47.36 ms -> scale exactly 0.5 again (pricing the tail at 4096 rows would give 143.5).
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m;
     m.rows = 4096;
     m.compute_events = true;
@@ -1954,7 +1952,7 @@ void test_a3_calibration_clean_windows() {
   }
   // 4. A plain, all-resident decode round fits HBM from its weights + K/V bytes.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics m;
     m.rows = 1;
     m.is_decode_round = true;
@@ -1968,21 +1966,21 @@ void test_a3_calibration_clean_windows() {
 
 // A3 calibration: one outlier moves a rate by a bounded step.  (Synthetic formula inputs.)
 void test_a3_calibration_outliers_bounded() {
-  const HardwareSpeeds base = make_test_speeds();
+  const HardwareProbe base = make_test_speeds();
   ExecutionMetrics m;
   m.rows = 4096;
   m.compute_events = true;
   m.total_flops = 4.0e12;  // 20 ms at the 4096-row anchor
   // 1. A first wide sample 100x slow is clamped to a quarter of the seed: 0.45 + 0.55 * 0.25 of it.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     m.compute_ms = 2000.0;
     CHECK(sp.ingest(m));
     CHECK(std::fabs(sp.gpu_compute_flops_per_ms - 200.0e9 * (0.45 + 0.55 * 0.25)) < 1.0e3);
   }
   // 2. Past the first sample, a 10x stall moves the curve by exp(-0.2 * 0.65) at most.
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     sp.online_wide_samples = 1;
     m.compute_ms = 200.0;
     CHECK(sp.ingest(m));
@@ -1991,7 +1989,7 @@ void test_a3_calibration_outliers_bounded() {
   }
   // 3. A narrow anchor 10x fast is Huber-bounded per sample and never passes its wider neighbour (monotone curve).
   {
-    HardwareSpeeds sp = base;
+    HardwareProbe sp = base;
     ExecutionMetrics n;
     n.rows = 64;
     n.compute_events = true;
@@ -2009,7 +2007,7 @@ void test_a3_calibration_outliers_bounded() {
 void test_a3_calibration_version_and_price_revision() {
   // 1. A 1% H2D step is a price revision, not a replanning version.
   {
-    HardwareSpeeds sp = make_test_speeds();
+    HardwareProbe sp = make_test_speeds();
     const uint64_t v0 = sp.version, pr0 = sp.price_revision;
     ExecutionMetrics m;
     m.h2d_bytes = 64ull << 20;
@@ -2020,7 +2018,7 @@ void test_a3_calibration_version_and_price_revision() {
   // 2. A narrow anchor drifting >= 15% from its versioned price bumps version (it used to go unreported): 2x fast
   //    samples at 64 rows step it by exp(0.13) = +13.9% (no bump), then +29.7% (one bump).
   {
-    HardwareSpeeds sp = make_test_speeds();
+    HardwareProbe sp = make_test_speeds();
     const uint64_t v0 = sp.version, pr0 = sp.price_revision;
     ExecutionMetrics n;
     n.rows = 64;
@@ -2036,7 +2034,7 @@ void test_a3_calibration_version_and_price_revision() {
   // 3. A new narrow anchor goes in sorted, inside the measured curve, stepped from the width's interpolated price like
   //    any update (one 2x-slow sample: exp(-0.2 * 0.65), no version yet), versioned against that former price.
   {
-    HardwareSpeeds sp = make_test_speeds();
+    HardwareProbe sp = make_test_speeds();
     const uint64_t v0 = sp.version, pr0 = sp.price_revision;
     const double before = sp.effective_flops_per_ms(128);  // 106.7 TFLOP/s: a third of the way from 64 to 512 rows
     ExecutionMetrics n;
@@ -2070,7 +2068,7 @@ void test_a3_calibration_version_and_price_revision() {
   }
   // 4. No anchor past it (or none at all): a lone narrow point would price every wider pass, so it is not inserted.
   {
-    HardwareSpeeds sp = make_test_speeds();
+    HardwareProbe sp = make_test_speeds();
     sp.gemm_anchors = {{1, 8.0e9}, {64, 80.0e9}};
     ExecutionMetrics n;
     n.rows = 256;
@@ -2087,7 +2085,7 @@ void test_a3_calibration_version_and_price_revision() {
   //    same window's narrow GEMM sample is held at its neighbour (the 64-row anchor already at the 512-row 160
   //    TFLOP/s; a 2x-fast sample would step past it).
   {
-    HardwareSpeeds held = make_test_speeds();
+    HardwareProbe held = make_test_speeds();
     held.gemm_anchors[1].flops_per_ms = held.gemm_anchors[2].flops_per_ms;
     ExecutionMetrics n;
     n.rows = 64;
@@ -2095,7 +2093,7 @@ void test_a3_calibration_version_and_price_revision() {
     n.total_flops = 3.2e11;  // 2 ms at 160 TFLOP/s
     n.compute_ms = 1.0;
     {
-      HardwareSpeeds sp = held;
+      HardwareProbe sp = held;
       ExecutionMetrics m = n;
       m.h2d_bytes = 64ull << 20;
       m.h2d_ms = 2.0;  // 33.5 MB/ms against 24: +6.9%, no version
@@ -2109,7 +2107,7 @@ void test_a3_calibration_version_and_price_revision() {
       CHECK(sp.online_samples == held.online_samples + 1);
     }
     {
-      HardwareSpeeds sp = held;
+      HardwareProbe sp = held;
       ExecutionMetrics m = n;
       m.stage_bytes = 64ull << 20;
       m.stage_ms = 3.0;  // 22.4 MB/ms against 14
@@ -2123,9 +2121,9 @@ void test_a3_calibration_version_and_price_revision() {
   // 6. A fit that lands where it started revises nothing: every rate observed at exactly its current price.  A wide
   //    pass still counts as a wide sample (the first one's brisk step is spent).
   {
-    HardwareSpeeds sp = make_test_speeds();
+    HardwareProbe sp = make_test_speeds();
     sp.online_wide_samples = 1;
-    const HardwareSpeeds before = sp;
+    const HardwareProbe before = sp;
     ExecutionMetrics c;
     c.h2d_bytes = 48000000;  // 24 MB/ms
     c.h2d_ms = 2.0;
@@ -2171,7 +2169,7 @@ void test_a3_calibration_version_and_price_revision() {
   // 7. A new anchor at exactly its width's interpolated price is still a new knot (the curve around it is then
   //    interpolated from it, equal only up to rounding): one revision.  The same price there again revises nothing.
   {
-    HardwareSpeeds sp = make_test_speeds();
+    HardwareProbe sp = make_test_speeds();
     const uint64_t v0 = sp.version, pr0 = sp.price_revision;
     const double at128 = sp.effective_flops_per_ms(128);
     ExecutionMetrics n;
@@ -2310,7 +2308,7 @@ void test_a3_decode_sampling_cadence() {
 void test_p2_cold_roofline_multistrategy_and_gate4() {
   // 1. PCIe 5.0 machine (RTX 5070 Ti): mapped 55 GB/s, CPU BW 67 GB/s, CPU compute 224 GFLOP/s.
   //    Even with bit-exact CPU enabled, CPU compute ceiling + handoff floor loses to GPU mapped at both R=1 and R=8!
-  HardwareSpeeds pcie5{};
+  HardwareProbe pcie5{};
   pcie5.pcie_h2d_bytes_per_ms = 54.0e6;
   pcie5.pcie_mapped_bytes_per_ms = 55.0e6;
   pcie5.host_read_bytes_per_ms = 55.0e6;
@@ -2338,7 +2336,7 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
   CHECK(r8_p5.gpu_mapped_ms < r8_p5.cpu_overlap_ms);
 
   // 2. PCIe 3.0 slow link (11 GB/s mapped) + DDR5 CPU (50 GB/s, 224 GFLOP/s): CPU beats GPU at BOTH R=1 and R=8!
-  HardwareSpeeds pcie3 = pcie5;
+  HardwareProbe pcie3 = pcie5;
   pcie3.pcie_h2d_bytes_per_ms = 12.0e6;
   pcie3.pcie_mapped_bytes_per_ms = 11.0e6;
   pcie3.host_read_bytes_per_ms = 11.0e6;
@@ -2369,7 +2367,7 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
   CHECK(std::isfinite(g4_force.cpu_overlap_ms));
 
   // 4. Side-stream Gather break-even crossover: small c=1 prefers mapped; large c=8 prefers gather!
-  HardwareSpeeds gather_sp = pcie5;
+  HardwareProbe gather_sp = pcie5;
   gather_sp.pcie_mapped_bytes_per_ms = 32.0e6;
   gather_sp.host_read_bytes_per_ms = 32.0e6;
   gather_sp.pcie_h2d_bytes_per_ms = 54.0e6;
@@ -2383,7 +2381,7 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
 
 void test_p2_unified_transition_and_huber_telemetry() {
   // 1. Unified full-duplex TransitionBytes pricer: pinned + pageable + KV reload || D2H + VMM.
-  HardwareSpeeds sp{};
+  HardwareProbe sp{};
   sp.pcie_h2d_bytes_per_ms = 50.0e6;
   sp.pcie_d2h_bytes_per_ms = 40.0e6;
   sp.decode_copy_bytes_per_ms = 20.0e6;
@@ -2413,7 +2411,7 @@ void test_p2_unified_transition_and_huber_telemetry() {
   // 1b. Pageable D2H lands in a pinned bounce and is copied out by the CPU: priced at min(copy, D2H), not pinned D2H.
   //     Both pageable directions share that one CPU copy (PCIe itself is full duplex).
   {
-    HardwareSpeeds pg = sp;
+    HardwareProbe pg = sp;
     pg.vmm.reset();
     TransitionBytes out_only{};
     out_only.d2h_pageable_bytes = 40ull * 1000000ull;  // 2.0 ms @ min(20, 40) MB/ms (pinned D2H would be 1.0 ms)
@@ -2481,7 +2479,7 @@ void test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price() {
   //    2 identical MoE layers (16 experts x 16 MiB = 256 MiB each, uniform routing) under 256 MiB budget.
   //    With Gather fixed overhead (0.25 ms) beating slow mapped read (18 GB/s) when cold experts are present,
   //    splitting 8+8 pays the Gather cliff on BOTH layers, whereas polarizing 16+0 eliminates one cliff completely!
-  HardwareSpeeds sp{};
+  HardwareProbe sp{};
   sp.pcie_h2d_bytes_per_ms = 54.0e6;
   sp.pcie_mapped_bytes_per_ms = 18.0e6;
   sp.host_read_bytes_per_ms = 18.0e6;
@@ -2576,8 +2574,8 @@ void test_p3_drafter_weights_dynamic_2d_offload() {
     return m;
   };
 
-  HardwareSpeeds sp = make_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe sp = make_test_speeds();
+  Planner planner;
 
   // 1. Comfortable decode VRAM (500 MiB): DP promotes looped dense (128 MiB) + drafter (256 MiB) + experts!
   PlanRequest req_fit;
@@ -2586,11 +2584,11 @@ void test_p3_drafter_weights_dynamic_2d_offload() {
   req_fit.work.rows = 4;
   req_fit.work.pos_begin = 512;
   req_fit.work.max_ctx = 4096;
-  req_fit.work.is_decode_round = true;
+  req_fit.work.required_rows = 1;
   req_fit.work.speculation = true;
   req_fit.state.budgets = {500ull << 20, 4096ull << 20, 8192ull << 20};
   req_fit.state.decode_budgets = req_fit.state.budgets;
-  const UnifiedPlan p_fit = planner.solve_decode_layout(req_fit, 512);
+  const Plan p_fit = planner.plan(req_fit, flyx::plan::Planner::Capacity{512});
   CHECK(p_fit.ok);
   CHECK(p_fit.walk_plan.keep[0] == Keep::resident);  // dense0 resident
   CHECK(p_fit.walk_plan.keep[1] == Keep::resident);  // drafter_weights promoted by DP!
@@ -2600,7 +2598,7 @@ void test_p3_drafter_weights_dynamic_2d_offload() {
   PlanRequest req_tight = req_fit;
   req_tight.state.budgets = {200ull << 20, 4096ull << 20, 8192ull << 20};
   req_tight.state.decode_budgets = req_tight.state.budgets;
-  const UnifiedPlan p_tight = planner.solve_decode_layout(req_tight, 512);
+  const Plan p_tight = planner.plan(req_tight, flyx::plan::Planner::Capacity{512});
   CHECK(p_tight.ok);
   CHECK(p_tight.walk_plan.keep[0] == Keep::resident);   // dense0 (2x visits) kept resident
   CHECK(p_tight.walk_plan.keep[1] == Keep::host_read);  // drafter_weights dynamically demoted to host_read!
@@ -2675,10 +2673,10 @@ void test_p4c_active_decode_heat_and_ski_rental() {
     return m;
   };
 
-  HardwareSpeeds sp = make_test_speeds();
+  HardwareProbe sp = make_test_speeds();
   sp.host_read_bytes_per_ms = 30.0e6;  // 30 GB/s PCIe host read
   sp.gpu_hbm_bytes_per_ms = 800.0e6;   // 800 GB/s HBM
-  UnifiedPlanner planner;
+  Planner planner;
 
   // Initial decode layout under prompt heat (experts 0..7 resident).
   ExpertHeatTable heat_prompt;
@@ -2691,10 +2689,10 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   req_cur.work.round_width = 3;  // 4-row speculative round
   req_cur.work.pos_begin = 256;
   req_cur.work.max_ctx = 4096;
-  req_cur.work.is_decode_round = true;
+  req_cur.work.required_rows = 1;
   req_cur.state.budgets = {64ull << 20, 1024ull << 20, 4096ull << 20};  // fits exact 8 of 16 experts (64 MiB)
   req_cur.state.decode_budgets = req_cur.state.budgets;
-  const UnifiedPlan cur_plan = planner.solve_decode_layout(req_cur, 256, /*use_cache=*/true);
+  const Plan cur_plan = planner.plan(req_cur, flyx::plan::Planner::Capacity{256, /*use_cache=*/true});
   CHECK(cur_plan.ok);
   const uint64_t misses_before = planner.decode_layout_cache_misses();
 
@@ -2703,7 +2701,7 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(preview.observe_active_decode(0, active_delta));
   PlanRequest req_prev = req_cur;
   req_prev.expert_heat = &preview;
-  const UnifiedPlan cand_plan = planner.solve_decode_layout(req_prev, 256, /*use_cache=*/false);
+  const Plan cand_plan = planner.plan(req_prev, flyx::plan::Planner::Capacity{256, /*use_cache=*/false});
   CHECK(cand_plan.ok);
   CHECK(planner.decode_layout_cache_misses() == misses_before);  // zero cache mutation!
 
@@ -3112,7 +3110,7 @@ void test_r4_move_in_flips_solver_optimum() {
   add_step("L2", 0, 0, {{0, 0, 8 * MiB, Access::read}});
   add_step("L3", 2, 12 * MiB, {});
 
-  ResidencySolverInput base;
+  PlacementInput base;
   base.manifest = &m;
   base.shape.rows = 512;
   base.budgets.device_bytes = 20 * MiB;
@@ -3140,7 +3138,7 @@ void test_r4_move_in_flips_solver_optimum() {
     double ms = 0.0;
     uint64_t traffic = 0;
   };
-  auto oracle = [&](const ResidencySolverInput& in) {
+  auto oracle = [&](const PlacementInput& in) {
     Best best;
     for (int mask = 0; mask < 4; ++mask) {
       const WalkPlan wp = mask_plan(mask);
@@ -3164,24 +3162,24 @@ void test_r4_move_in_flips_solver_optimum() {
     }
     return best;
   };
-  auto solve = [&](const ResidencySolverInput& in, ResidencySolverResult* res) {
-    *res = solve_prefill_residency(in);
+  auto solve = [&](const PlacementInput& in, PlacementResult* res) {
+    *res = choose_placement(in);
     if (!res->ok || res->walk_plan.keep.size() != m.objects.size()) return -1;
     return (res->walk_plan.keep[0] == Keep::resident ? 1 : 0) | (res->walk_plan.keep[1] == Keep::resident ? 2 : 0);
   };
 
   // Pass alone: keeping A wins (B is pulled once, A would be pulled twice).
-  ResidencySolverResult pass_only;
+  PlacementResult pass_only;
   const Best pass_best = oracle(base);
   CHECK(pass_best.mask == 1);
   CHECK(solve(base, &pass_only) == pass_best.mask && r4_near(pass_only.timing.total_ms, pass_best.ms));
   CHECK(pass_only.timing.move_in.ms == 0.0 && pass_only.timing.move_in.entered_objects == 0);
 
   // B on the device (clean copy), A not: the move into A flips the optimum to B, before the comparison.
-  ResidencySolverInput b_home = base;
+  PlacementInput b_home = base;
   b_home.price_move_in = true;
   b_home.move_in_source = {kMoveInNoDeviceCopy, kMoveInDeviceCopy};
-  ResidencySolverResult flipped;
+  PlacementResult flipped;
   const Best flip_best = oracle(b_home);
   CHECK(flip_best.mask == 2);
   CHECK(solve(b_home, &flipped) == flip_best.mask && r4_near(flipped.timing.total_ms, flip_best.ms));
@@ -3199,10 +3197,10 @@ void test_r4_move_in_flips_solver_optimum() {
   }
 
   // Nothing on the device (known empty): both enter alike, A wins again and carries its entry in total_ms.
-  ResidencySolverInput empty_src = base;
+  PlacementInput empty_src = base;
   empty_src.price_move_in = true;
   empty_src.move_in_source = {kMoveInNoDeviceCopy, kMoveInNoDeviceCopy};
-  ResidencySolverResult from_empty;
+  PlacementResult from_empty;
   CHECK(oracle(empty_src).mask == 1);
   CHECK(solve(empty_src, &from_empty) == 1);
   CHECK(from_empty.timing.move_in.entered_objects == 1 && from_empty.timing.move_in.h2d_pinned_bytes == 8 * MiB &&
@@ -3210,9 +3208,9 @@ void test_r4_move_in_flips_solver_optimum() {
   CHECK(r4_near(from_empty.timing.total_ms, pass_only.timing.total_ms + from_empty.timing.move_in.ms));
 
   // Unknown source: priced as absent (the same choice and ms) but flagged, never read as resident.
-  ResidencySolverInput unknown_src = empty_src;
+  PlacementInput unknown_src = empty_src;
   unknown_src.move_in_source = {kMoveInUnknown, kMoveInUnknown};
-  ResidencySolverResult from_unknown;
+  PlacementResult from_unknown;
   CHECK(solve(unknown_src, &from_unknown) == 1);
   CHECK(from_unknown.timing.move_in.estimated && from_unknown.timing.move_in.unknown_bytes == 16 * MiB &&
         r4_near(from_unknown.timing.move_in.ms, from_empty.timing.move_in.ms));
@@ -3259,7 +3257,7 @@ void test_r4_move_in_flips_solver_optimum() {
     CHECK(tier_pg.d2h_bytes == 0 && tier_pg.d2h_pageable_bytes == 8 * MiB && tier_pg.h2d_pinned_bytes == 8 * MiB);
     // A enters pinned (8 MiB at 1 MiB/ms) beside B's exit: pinned D2H at 1 MiB/ms is 8 ms, full duplex; pageable at the
     // 0.5 MiB/ms copy is 16 ms, the bounce alone.
-    PrefillStepSpeeds sp = base.speeds;
+    StepCosts sp = base.speeds;
     sp.decode_pageable_copy_bytes_per_ms = 0.5 * double(MiB);
     CHECK(r4_near(price_move_in_ms(to_pinned, sp), 8.0));
     CHECK(r4_near(price_move_in_ms(tier_pg, sp), 16.0));
@@ -3271,7 +3269,7 @@ void test_r4_move_in_flips_solver_optimum() {
     CHECK(r4_near(price_move_in_ms(ring, sp), 8.0));
     sp.host_pin_alloc_bytes_per_ms = 2.0 * double(MiB);
     CHECK(r4_near(price_move_in_ms(ring, sp), 10.0));
-    HardwareSpeeds hs;
+    HardwareProbe hs;
     hs.pcie_h2d_bytes_per_ms = sp.pcie_h2d_bytes_per_ms;
     hs.pcie_d2h_bytes_per_ms = sp.pcie_d2h_bytes_per_ms;
     hs.stage_bytes_per_ms = sp.stage_bytes_per_ms;
@@ -3280,9 +3278,9 @@ void test_r4_move_in_flips_solver_optimum() {
     CHECK(price_move_in_ms(ring, hs) == price_move_in_ms(ring, sp));
 
     // The solver's one-walk evaluation charges each candidate its own stage ring (WalkResult::stage_ring_bytes).
-    ResidencySolverInput rated = empty_src;
+    PlacementInput rated = empty_src;
     rated.speeds.host_pin_alloc_bytes_per_ms = 2.0 * double(MiB);
-    ResidencySolverResult with_ring;
+    PlacementResult with_ring;
     CHECK(solve(rated, &with_ring) >= 0);
     CHECK(with_ring.timing.move_in.stage_ring_alloc_bytes == with_ring.walk_result.stage_ring_bytes);
     MoveInCost expect = with_ring.timing.move_in;
@@ -3357,9 +3355,9 @@ ResourceManifest build_pin_cliff_manifest(const ManifestRequest& mr) {
 
 void test_pageable_cliff_prefers_narrower_shape() {
   constexpr uint64_t MiB = 1ull << 20;
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   speeds.host_pin_alloc_bytes_per_ms = 2.0e6;  // ~2 GB/s: a WDDM-like cudaHostAlloc of a large contiguous block
-  auto kernel_width = [](const HandPlanShape& sh) {
+  auto kernel_width = [](const Shape& sh) {
     const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
     return (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows
                                                                                                    : pass_r;
@@ -3370,7 +3368,7 @@ void test_pageable_cliff_prefers_narrower_shape() {
   req.work.rows = 4096;
   req.work.pos_begin = 0;
   req.work.max_ctx = 8192;
-  req.work.is_decode_round = false;
+  req.work.required_rows = 0;
   req.work.expert_group_size = 1;
   req.state.active_classes_mask = ~0u;
   req.state.single_copy_experts = true;
@@ -3391,16 +3389,16 @@ void test_pageable_cliff_prefers_narrower_shape() {
   std::vector<ShapeCandidateSummary> trace;
   PlanRequest automatic = req;
   automatic.evaluated_shapes = &trace;
-  UnifiedPlanner planner;
-  const UnifiedPlan pf = planner.plan(automatic);
+  Planner planner;
+  const Plan pf = planner.plan(automatic);
   CHECK(pf.ok && pf.phase == 0);
   if (!pf.ok) return;
 
   // The full-width pass quoted on its own: it fits, but spills and needs a stage ring.
   PlanRequest wide_only = req;
-  wide_only.candidate_shapes = {HandPlanShape{4096, ManifestOrder::pass_by_pass, 0, 0}};
-  UnifiedPlanner wide_planner;
-  const UnifiedPlan wide = wide_planner.plan(wide_only);
+  wide_only.candidate_shapes = {Shape{4096, ManifestOrder::pass_by_pass, 0, 0}};
+  Planner wide_planner;
+  const Plan wide = wide_planner.plan(wide_only);
   CHECK(wide.ok);
   if (!wide.ok) return;
   CHECK(wide.walk_result.stage_ring_bytes > 0 && wide.walk_result.pageable_bytes > 0);
@@ -3410,13 +3408,13 @@ void test_pageable_cliff_prefers_narrower_shape() {
   // Unmeasured, the same ring is free: pricing the same move_in drops by exactly ring_ms, and re-planning
   // without ring-allocation cost is at least as cheap (and may choose a wider stage ring when it is free).
   {
-    HardwareSpeeds unmeasured = speeds;
+    HardwareProbe unmeasured = speeds;
     unmeasured.host_pin_alloc_bytes_per_ms = 0.0;
     CHECK(r4_near(price_move_in_ms(wide.move_in, unmeasured) + ring_ms, wide.move_in_ms));
     PlanRequest r = wide_only;
     r.speeds = &unmeasured;
-    UnifiedPlanner p;
-    const UnifiedPlan free_ring = p.plan(r);
+    Planner p;
+    const Plan free_ring = p.plan(r);
     CHECK(free_ring.ok && free_ring.total_cost_ms <= wide.total_cost_ms - ring_ms + 1e-6);
     CHECK(wide.walk_result.stage_ring_bytes <= free_ring.walk_result.stage_ring_bytes);
   }
@@ -3441,8 +3439,8 @@ void test_pageable_cliff_prefers_narrower_shape() {
 // and never on the steady decode fast path. Round #1 after a wide pass prices the move into decode layout.
 void test_r4_move_in_from_bound_layout_by_key() {
   constexpr uint64_t MiB = 1ull << 20;
-  HardwareSpeeds speeds = make_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe speeds = make_test_speeds();
+  Planner planner;
   int manifest_builds = 0;
   PlanRequest req;
   req.speeds = &speeds;
@@ -3454,7 +3452,7 @@ void test_r4_move_in_from_bound_layout_by_key() {
   req.work.pos_begin = 1024;
   req.work.max_ctx = 4096;
   req.work.session_id = 7;
-  req.work.is_decode_round = true;
+  req.work.required_rows = 1;
   req.state.budgets.device_bytes = 1600 * MiB;
   req.state.budgets.pinned_bytes = 4096 * MiB;
   req.state.budgets.ram_bytes = 8192 * MiB;
@@ -3467,7 +3465,7 @@ void test_r4_move_in_from_bound_layout_by_key() {
     r.state.active_classes_mask = active_mask;
     return planner.plan(r);
   };
-  const UnifiedPlan unknown = first_round(nullptr, ~0u);
+  const Plan unknown = first_round(nullptr, ~0u);
   CHECK(unknown.ok && !unknown.cache_hit && unknown.manifest != nullptr);
   if (!unknown.ok || !unknown.manifest) return;
   const ResourceManifest& hm = *unknown.manifest;
@@ -3505,19 +3503,19 @@ void test_r4_move_in_from_bound_layout_by_key() {
         r4_near(unknown.total_cost_ms, unknown.move_in_ms + unknown.exec_ms));
 
   // Known and already decode layout: nothing moves (resident KV included).
-  const UnifiedPlan exact = first_round(layout_of(kR4WeightClasses, home_ids, false), ~0u);
+  const Plan exact = first_round(layout_of(kR4WeightClasses, home_ids, false), ~0u);
   CHECK(exact.ok && exact.resident_keys == unknown.resident_keys);
   CHECK(exact.move_in.entered_objects == 0 && exact.move_in.left_objects == 0 && moved_bytes(exact.move_in) == 0 &&
         exact.move_in.d2h_bytes == 0 && !exact.move_in.estimated && exact.move_in_ms == 0.0);
 
   // Known empty: the same full entry as unknown, but a fact (not an estimate).
-  const UnifiedPlan empty = first_round(layout_of(kR4WeightClasses, {}, false), ~0u);
+  const Plan empty = first_round(layout_of(kR4WeightClasses, {}, false), ~0u);
   CHECK(moved_bytes(empty.move_in) == resident_w && empty.move_in.entered_objects == resident_n);
   CHECK(!empty.move_in.estimated && empty.move_in.unknown_bytes == 0 && r4_near(empty.move_in_ms, unknown.move_in_ms));
 
   // Only experts known: the experts are facts, the dense/embed/head classes stay unknown (priced as entering).
   const uint32_t exp_bit = 1u << uint32_t(ObjectKind::expert_group);
-  const UnifiedPlan partial = first_round(layout_of(exp_bit, res_exp, false), ~0u);
+  const Plan partial = first_round(layout_of(exp_bit, res_exp, false), ~0u);
   CHECK(partial.move_in.estimated && partial.move_in.unknown_bytes == all_w - all_exp_w);
   CHECK(moved_bytes(partial.move_in) == resident_w - resident_exp_w && partial.move_in.left_objects == 0);
 
@@ -3538,12 +3536,12 @@ void test_r4_move_in_from_bound_layout_by_key() {
       if (id == in_id) id = out_id;
     }
     const uint64_t eb = hm.objects[size_t(in_id)].bytes;
-    const UnifiedPlan clean = first_round(layout_of(kR4WeightClasses, swapped, false), ~0u);
+    const Plan clean = first_round(layout_of(kR4WeightClasses, swapped, false), ~0u);
     CHECK(clean.move_in.entered_objects == 1 && clean.move_in.left_objects == 1);
     CHECK(moved_bytes(clean.move_in) == eb && clean.move_in.leave_bytes == eb && clean.move_in.d2h_bytes == 0);
     CHECK(!clean.move_in.estimated && clean.move_in_ms > 0.0);
     // A single-copy retiree is saved whole on its way out: an estimate.
-    const UnifiedPlan single = first_round(layout_of(kR4WeightClasses, swapped, true), ~0u);
+    const Plan single = first_round(layout_of(kR4WeightClasses, swapped, true), ~0u);
     CHECK(single.move_in.d2h_bytes == eb && single.move_in.estimated && single.move_in_ms >= clean.move_in_ms);
   }
 
@@ -3552,11 +3550,11 @@ void test_r4_move_in_from_bound_layout_by_key() {
     auto with_drafter = std::make_shared<ActiveWeightLayout>(*layout_of(kR4WeightClasses, home_ids, false));
     const uint64_t dk = default_object_key(ObjectKind::drafter_weights, {OwnerKind::model, 0}, 0);
     with_drafter->resident[dk] = {16 * MiB, true};
-    const UnifiedPlan retired = first_round(with_drafter, ~0u);
+    const Plan retired = first_round(with_drafter, ~0u);
     CHECK(retired.move_in.left_objects == 1 && retired.move_in.leave_bytes == 16 * MiB &&
           retired.move_in.d2h_bytes == 16 * MiB && retired.move_in.estimated && retired.move_in.entered_objects == 0);
     const uint32_t no_drafter = ~(1u << uint32_t(ObjectKind::drafter_weights));
-    const UnifiedPlan kept = first_round(with_drafter, no_drafter);
+    const Plan kept = first_round(with_drafter, no_drafter);
     CHECK(kept.ok && kept.resident_keys == unknown.resident_keys);
     CHECK(kept.move_in.left_objects == 0 && kept.move_in.leave_bytes == 0 && kept.move_in.d2h_bytes == 0 &&
           kept.move_in.entered_objects == 0);
@@ -3569,7 +3567,7 @@ void test_r4_move_in_from_bound_layout_by_key() {
     steady.state.active_layout_hash = unknown.layout_hash;
     steady.state.active_weights = layout_of(kR4WeightClasses, {}, false);  // would be a full move if read
     const int builds_before = manifest_builds;
-    const UnifiedPlan fast = planner.plan(steady);
+    const Plan fast = planner.plan(steady);
     CHECK(fast.ok && fast.cache_hit);
     CHECK(fast.move_in_ms == 0.0 && fast.move_in.ms == 0.0 && fast.move_in.entered_objects == 0);
     CHECK(manifest_builds == builds_before);
@@ -3581,8 +3579,8 @@ void test_r4_move_in_from_bound_layout_by_key() {
 // move-in; an equal layout under a new pointer still hits; the entry holds its layout.
 void test_r4_wide_cache_binds_position_session_and_source() {
   constexpr uint64_t MiB = 1ull << 20;
-  HardwareSpeeds speeds = make_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe speeds = make_test_speeds();
+  Planner planner;
   PlanRequest req;
   req.speeds = &speeds;
   req.build_manifest = [](const ManifestRequest& mr) {
@@ -3596,7 +3594,7 @@ void test_r4_wide_cache_binds_position_session_and_source() {
   req.work.pos_begin = 4097;
   req.work.max_ctx = 16384;
   req.work.session_id = 7;
-  req.work.is_decode_round = false;
+  req.work.required_rows = 0;
   req.state.budgets.device_bytes = 2400 * MiB;
   req.state.budgets.pinned_bytes = 4096 * MiB;
   req.state.budgets.ram_bytes = 8192 * MiB;
@@ -3606,7 +3604,7 @@ void test_r4_wide_cache_binds_position_session_and_source() {
   auto empty = std::make_shared<ActiveWeightLayout>();
   empty->known_classes_mask = kR4WeightClasses;
   req.state.active_weights = empty;
-  auto stamped_at = [](const UnifiedPlan& p, int64_t pos) {
+  auto stamped_at = [](const Plan& p, int64_t pos) {
     if (!p.manifest || p.manifest_req.pos_begin != pos) return false;
     for (const ResourceStep& s : p.manifest->steps) {
       if (s.pos_begin != pos) return false;
@@ -3614,17 +3612,17 @@ void test_r4_wide_cache_binds_position_session_and_source() {
     return true;
   };
 
-  const UnifiedPlan a = planner.plan(req);
+  const Plan a = planner.plan(req);
   CHECK(a.ok && !a.cache_hit && stamped_at(a, 4097));
   if (!a.ok || !a.manifest) return;
   CHECK(a.move_in.entered_objects > 0 && a.move_in_ms > 0.0 && !a.move_in.estimated);
-  const UnifiedPlan a_hit = planner.plan(req);
+  const Plan a_hit = planner.plan(req);
   CHECK(a_hit.cache_hit && stamped_at(a_hit, 4097) && r4_near(a_hit.move_in_ms, a.move_in_ms));
 
   // Same bucket, later position: never the manifest stamped at 4097.
   PlanRequest cont = req;
   cont.work.pos_begin = 4100;
-  const UnifiedPlan c = planner.plan(cont);
+  const Plan c = planner.plan(cont);
   CHECK(c.ok && !c.cache_hit && stamped_at(c, 4100));
   CHECK(planner.plan(cont).cache_hit);
 
@@ -3650,20 +3648,20 @@ void test_r4_wide_cache_binds_position_session_and_source() {
   CHECK(!home->resident.empty());
   PlanRequest from_home = req;
   from_home.state.active_weights = home;
-  const UnifiedPlan d = planner.plan(from_home);
+  const Plan d = planner.plan(from_home);
   CHECK(d.ok && !d.cache_hit && d.move_in_ms + 1e-9 < a.move_in_ms);
   from_home.state.active_weights.reset();
   CHECK(home.use_count() == 2);  // this test and the cache entry: its address cannot be reused while it lives
 
   // Back to the empty layout: re-solved and re-priced as before, and the replaced entry lets go of `home`.
-  const UnifiedPlan e = planner.plan(req);
+  const Plan e = planner.plan(req);
   CHECK(e.ok && !e.cache_hit && r4_near(e.move_in_ms, a.move_in_ms));
   CHECK(home.use_count() == 1);
 }
 
 // Shape guards: the wide request of the R4 cache test (2048 rows at 4097, no stay-at-home candidate, the solver's
 // winner cached), static budgets 2400 MiB / 4 GiB / 8 GiB and no budget callback.
-PlanRequest shape_guard_request(const HardwareSpeeds* speeds) {
+PlanRequest shape_guard_request(const HardwareProbe* speeds) {
   constexpr uint64_t MiB = 1ull << 20;
   PlanRequest req;
   req.speeds = speeds;
@@ -3676,7 +3674,7 @@ PlanRequest shape_guard_request(const HardwareSpeeds* speeds) {
   req.work.pos_begin = 4097;
   req.work.max_ctx = 16384;
   req.work.session_id = 7;
-  req.work.is_decode_round = false;
+  req.work.required_rows = 0;
   req.state.budgets = {2400 * MiB, 4096 * MiB, 8192 * MiB};
   req.state.max_prefill_rows = 2048;
   req.state.min_shape_rows = 512;
@@ -3687,11 +3685,11 @@ PlanRequest shape_guard_request(const HardwareSpeeds* speeds) {
   return req;
 }
 
-bool same_shape(const HandPlanShape& a, const HandPlanShape& b) {
+bool same_shape(const Shape& a, const Shape& b) {
   return a.rows == b.rows && a.order == b.order && a.sub_rows == b.sub_rows && a.pass_rows == b.pass_rows;
 }
 
-int planned_pass_rows(const HandPlanShape& sh) {
+int planned_pass_rows(const Shape& sh) {
   return (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
 }
 
@@ -3700,34 +3698,34 @@ int planned_pass_rows(const HandPlanShape& sh) {
 // (never one fitted against the global budgets), and a hand plan whose shape has none is refused.  Without a
 // callback the static budgets serve every shape.
 void test_shape_guards_budget_callback_refusals() {
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   const PlanRequest base = shape_guard_request(&speeds);
-  const PrefillBudgets budgets = base.state.budgets;
+  const Limits budgets = base.state.budgets;
 
-  UnifiedPlanner p_static;
+  Planner p_static;
   CHECK(p_static.plan(base).ok);
 
   int lbl_asked = 0;
   PlanRequest pbp_only = base;
-  pbp_only.budget_for_shape = [&](const HandPlanShape& sh) -> std::optional<PrefillBudgets> {
+  pbp_only.budget_for_shape = [&](const Shape& sh) -> std::optional<Limits> {
     if (sh.order == ManifestOrder::layer_by_layer) {
       ++lbl_asked;
       return std::nullopt;
     }
     return budgets;
   };
-  UnifiedPlanner p_pbp;
-  const UnifiedPlan pbp = p_pbp.plan(pbp_only);
+  Planner p_pbp;
+  const Plan pbp = p_pbp.plan(pbp_only);
   CHECK(lbl_asked > 0);  // layer-major shapes were candidates, and refused
   CHECK(pbp.ok && pbp.shape.order == ManifestOrder::pass_by_pass);
 
-  const BudgetForShapeQueryFn refuse_all = [](const HandPlanShape&) -> std::optional<PrefillBudgets> {
+  const BudgetForShapeQueryFn refuse_all = [](const Shape&) -> std::optional<Limits> {
     return std::nullopt;
   };
   PlanRequest none = base;
   none.budget_for_shape = refuse_all;
-  UnifiedPlanner p_none;
-  const UnifiedPlan refused = p_none.plan(none);
+  Planner p_none;
+  const Plan refused = p_none.plan(none);
   CHECK(!refused.ok && !refused.error.empty());
 
   HandPlan hp;
@@ -3735,12 +3733,12 @@ void test_shape_guards_budget_callback_refusals() {
   hp.default_keep = Keep::streamed;
   PlanRequest hand = base;
   hand.hand_plan_override = &hp;
-  hand.budget_for_shape = [&](const HandPlanShape&) -> std::optional<PrefillBudgets> { return budgets; };
-  UnifiedPlanner p_hand;
-  const UnifiedPlan hand_ok = p_hand.plan(hand);
+  hand.budget_for_shape = [&](const Shape&) -> std::optional<Limits> { return budgets; };
+  Planner p_hand;
+  const Plan hand_ok = p_hand.plan(hand);
   CHECK(hand_ok.ok);
   hand.budget_for_shape = refuse_all;
-  const UnifiedPlan hand_refused = p_hand.plan(hand);
+  const Plan hand_refused = p_hand.plan(hand);
   CHECK(!hand_refused.ok && hand_refused.error.find("no budget") != std::string::npos);
   hand.budget_for_shape = {};
   CHECK(p_hand.plan(hand).ok);
@@ -3748,35 +3746,35 @@ void test_shape_guards_budget_callback_refusals() {
 
 // A cached wide plan whose shape lost its budget is not served: the request re-solves onto a shape that has one.
 void test_shape_guards_cache_refuses_unavailable_shape() {
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   PlanRequest req = shape_guard_request(&speeds);
-  const PrefillBudgets budgets = req.state.budgets;
-  std::vector<HandPlanShape> refused;
-  req.budget_for_shape = [&](const HandPlanShape& sh) -> std::optional<PrefillBudgets> {
-    for (const HandPlanShape& r : refused) {
+  const Limits budgets = req.state.budgets;
+  std::vector<Shape> refused;
+  req.budget_for_shape = [&](const Shape& sh) -> std::optional<Limits> {
+    for (const Shape& r : refused) {
       if (same_shape(r, sh)) return std::nullopt;
     }
     return budgets;
   };
-  UnifiedPlanner planner;
-  const UnifiedPlan a = planner.plan(req);
+  Planner planner;
+  const Plan a = planner.plan(req);
   CHECK(a.ok && !a.cache_hit);
   CHECK(planner.plan(req).cache_hit);
   refused.push_back(a.shape);
   const uint64_t hits = planner.wide_cache_hits();
-  const UnifiedPlan b = planner.plan(req);
+  const Plan b = planner.plan(req);
   CHECK(b.ok && !b.cache_hit && planner.wide_cache_hits() == hits && !same_shape(b.shape, a.shape));
-  const UnifiedPlan b_hit = planner.plan(req);
+  const Plan b_hit = planner.plan(req);
   CHECK(b_hit.cache_hit && same_shape(b_hit.shape, b.shape));
 }
 
-// The wide key reads HardwareSpeeds::price_revision beside version, and the split the passes follow
+// The wide key reads HardwareProbe::price_revision beside version, and the split the passes follow
 // (WorkBatch::prefill_passes): its cuts (only cut_count of them), its rules and frozen seq_limits.  A split that needs
 // seq_limits its inputs did not freeze is read live at each bind, so its plan is not cached.
 void test_shape_guards_cache_key_prices_and_passes() {
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   const PlanRequest req = shape_guard_request(&speeds);
-  UnifiedPlanner planner;
+  Planner planner;
   CHECK(planner.plan(req).ok);
   CHECK(planner.plan(req).cache_hit);
   const uint64_t version = speeds.version;
@@ -3789,7 +3787,7 @@ void test_shape_guards_cache_key_prices_and_passes() {
   in.end = req.work.pos_begin + req.work.rows;
   PlanRequest split = req;
   split.work.prefill_passes = in;
-  const UnifiedPlan s0 = planner.plan(split);
+  const Plan s0 = planner.plan(split);
   CHECK(s0.ok && !s0.cache_hit);
   CHECK(planner.plan(split).cache_hit);  // no base pass, no keepable cut: fixed by the inputs
 
@@ -3812,9 +3810,9 @@ void test_shape_guards_cache_key_prices_and_passes() {
 
   PlanRequest live = split;
   live.work.prefill_passes->base_chunk = 256;
-  const UnifiedPlan l0 = planner.plan(live);
+  const Plan l0 = planner.plan(live);
   CHECK(l0.ok && !l0.cache_hit && planned_pass_rows(l0.shape) > 256);  // the split needs seq_limits
-  const UnifiedPlan l1 = planner.plan(live);
+  const Plan l1 = planner.plan(live);
   CHECK(l1.ok && !l1.cache_hit);
   PlanRequest live_frozen = live;
   live_frozen.work.prefill_passes->limits = PrefillPassLimits{0, 0};
@@ -3828,20 +3826,20 @@ void test_shape_guards_cache_key_prices_and_passes() {
 // alike.
 void test_shape_guards_budget_drift() {
   constexpr uint64_t MiB = 1ull << 20;
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   PlanRequest base = shape_guard_request(&speeds);
   // decode layout against the steady decode budget, as the engine sets it (decode_budgets): only the wide budgets drift here,
   // so decode layout, and with it the key, stays.
   base.state.decode_budgets = base.state.budgets;
-  const PrefillBudgets b = base.state.budgets;
+  const Limits b = base.state.budgets;
   const uint64_t band = base.state.held_granule_bytes;  // no VMM cost model: one held granule
-  UnifiedPlan solved;
-  auto hit_under = [&](const PrefillBudgets& live) {
-    UnifiedPlanner planner;
+  Plan solved;
+  auto hit_under = [&](const Limits& live) {
+    Planner planner;
     solved = planner.plan(base);
     PlanRequest again = base;
     again.state.budgets = live;
-    const UnifiedPlan p = planner.plan(again);
+    const Plan p = planner.plan(again);
     return p.ok && p.cache_hit;
   };
   CHECK(hit_under(b));
@@ -3859,10 +3857,10 @@ void test_shape_guards_budget_drift() {
   CHECK(!hit_under({b.device_bytes, pin_peak - 1, b.ram_bytes}));
 
   // Through a callback: the budgets stored are the callback's for the winner's shape, and so are the live ones.
-  PrefillBudgets live = b;
+  Limits live = b;
   PlanRequest cb = base;
-  cb.budget_for_shape = [&](const HandPlanShape&) -> std::optional<PrefillBudgets> { return live; };
-  UnifiedPlanner planner;
+  cb.budget_for_shape = [&](const Shape&) -> std::optional<Limits> { return live; };
+  Planner planner;
   CHECK(planner.plan(cb).ok);
   live.device_bytes += band;
   CHECK(planner.plan(cb).cache_hit);
@@ -3873,105 +3871,105 @@ void test_shape_guards_budget_drift() {
 // Steady decode keeps its fast path: at decode layout it answers from the home cache (a price revision below the version band
 // changes nothing there, and no shape budget is read); from another bound layout there is no fast path.
 void test_shape_guards_steady_fast_path() {
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   PlanRequest dec = shape_guard_request(&speeds);
   dec.work.rows = 1;
   dec.work.pos_begin = 6145;
-  dec.work.is_decode_round = true;
-  UnifiedPlanner planner;
-  const UnifiedPlan first = planner.plan(dec);
+  dec.work.required_rows = 1;
+  Planner planner;
+  const Plan first = planner.plan(dec);
   CHECK(first.ok && !first.cache_hit);
   dec.state.active_phase = 1;
   dec.state.active_layout_hash = first.layout_hash;
   const uint64_t misses = planner.decode_layout_cache_misses();
-  const UnifiedPlan fast = planner.plan(dec);
+  const Plan fast = planner.plan(dec);
   CHECK(fast.ok && fast.cache_hit && fast.layout_hash == first.layout_hash);
   ++speeds.price_revision;
   CHECK(planner.plan(dec).cache_hit && planner.decode_layout_cache_misses() == misses);
   PlanRequest guarded = dec;
-  guarded.budget_for_shape = [](const HandPlanShape&) -> std::optional<PrefillBudgets> { return std::nullopt; };
+  guarded.budget_for_shape = [](const Shape&) -> std::optional<Limits> { return std::nullopt; };
   CHECK(planner.plan(guarded).cache_hit);
   PlanRequest moved = dec;
   moved.state.active_layout_hash = first.layout_hash ^ 1;
-  const UnifiedPlan slow = planner.plan(moved);
+  const Plan slow = planner.plan(moved);
   CHECK(slow.ok && !slow.cache_hit && slow.layout_hash == first.layout_hash);
 }
 
 // R6: the steady decode request of the shape-guard tests (one row at 6145 in a 16K session).
-PlanRequest r6_decode_request(const HardwareSpeeds* speeds) {
+PlanRequest r6_decode_request(const HardwareProbe* speeds) {
   PlanRequest dec = shape_guard_request(speeds);
   dec.work.rows = 1;
   dec.work.pos_begin = 6145;
-  dec.work.is_decode_round = true;
+  dec.work.required_rows = 1;
   return dec;
 }
 
-bool r6_same_plan(const UnifiedPlan& a, const UnifiedPlan& b) {
+bool r6_same_plan(const Plan& a, const Plan& b) {
   return a.ok && b.ok && a.layout_hash == b.layout_hash && a.kv_indexed == b.kv_indexed && a.exec_ms == b.exec_ms;
 }
 
-// R6: decode layout's three payback horizons are one policy in decode rounds (DecodeLayoutAmortization), 64/256/64 by default, and
+// R6: decode layout's three payback horizons are one policy in decode rounds (Amortization), 64/256/64 by default, and
 // both caches are keyed by it: with every other input fixed, each horizon alone re-solves decode layout and the wide plan (a
 // plan priced under one policy is never served under another, even at the same layout), the answer is a fresh
 // planner's, the same policy again hits, and the first policy is still served.  A horizon < 1 is refused before
 // either cache is read.
 void test_r6_amortization_policy_keys_home_and_wide() {
-  const DecodeLayoutAmortization def;
+  const Amortization def;
   CHECK(def.expert_swap_rounds == 64 && def.kv_pin_rounds == 256 && def.kv_switch_rounds == 64 && def.valid());
-  const DecodeLayoutAmortization flips[] = {{65, 256, 64}, {64, 255, 64}, {64, 256, 63}};
+  const Amortization flips[] = {{65, 256, 64}, {64, 255, 64}, {64, 256, 63}};
 
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   const PlanRequest dec = r6_decode_request(&speeds);
   const int64_t ctx = dec.work.post_ctx();
-  UnifiedPlanner planner;
-  const UnifiedPlan h0 = planner.solve_decode_layout(dec, ctx);
+  Planner planner;
+  const Plan h0 = planner.plan(dec, flyx::plan::Planner::Capacity{ctx});
   CHECK(h0.ok && planner.decode_layout_cache_misses() == 1);
-  CHECK(r6_same_plan(planner.solve_decode_layout(dec, ctx), h0) && planner.decode_layout_cache_misses() == 1);
+  CHECK(r6_same_plan(planner.plan(dec, flyx::plan::Planner::Capacity{ctx}), h0) && planner.decode_layout_cache_misses() == 1);
   PlanRequest spelled = dec;  // the defaults written out are the same key
-  spelled.amortization = DecodeLayoutAmortization{64, 256, 64};
-  CHECK(r6_same_plan(planner.solve_decode_layout(spelled, ctx), h0) && planner.decode_layout_cache_misses() == 1);
+  spelled.amortization = Amortization{64, 256, 64};
+  CHECK(r6_same_plan(planner.plan(spelled, flyx::plan::Planner::Capacity{ctx}), h0) && planner.decode_layout_cache_misses() == 1);
   uint64_t misses = 1;
-  for (const DecodeLayoutAmortization& a : flips) {
+  for (const Amortization& a : flips) {
     PlanRequest r = dec;
     r.amortization = a;
-    const UnifiedPlan p = planner.solve_decode_layout(r, ctx);
+    const Plan p = planner.plan(r, flyx::plan::Planner::Capacity{ctx});
     CHECK(p.ok && planner.decode_layout_cache_misses() == ++misses);
-    CHECK(r6_same_plan(p, UnifiedPlanner().solve_decode_layout(r, ctx)));
-    CHECK(r6_same_plan(planner.solve_decode_layout(r, ctx), p) && planner.decode_layout_cache_misses() == misses);
+    CHECK(r6_same_plan(p, Planner().plan(r, flyx::plan::Planner::Capacity{ctx})));
+    CHECK(r6_same_plan(planner.plan(r, flyx::plan::Planner::Capacity{ctx}), p) && planner.decode_layout_cache_misses() == misses);
   }
-  CHECK(r6_same_plan(planner.solve_decode_layout(dec, ctx), h0) && planner.decode_layout_cache_misses() == misses);
+  CHECK(r6_same_plan(planner.plan(dec, flyx::plan::Planner::Capacity{ctx}), h0) && planner.decode_layout_cache_misses() == misses);
 
   const PlanRequest wide = shape_guard_request(&speeds);
-  UnifiedPlanner wp;
-  const UnifiedPlan w0 = wp.plan(wide);
+  Planner wp;
+  const Plan w0 = wp.plan(wide);
   CHECK(w0.ok && !w0.cache_hit);
   CHECK(wp.plan(wide).cache_hit);
-  for (const DecodeLayoutAmortization& a : flips) {
+  for (const Amortization& a : flips) {
     PlanRequest r = wide;
     r.amortization = a;
     const uint64_t home_misses = wp.decode_layout_cache_misses();
     const uint64_t wide_hits = wp.wide_cache_hits();
-    const UnifiedPlan p = wp.plan(r);
+    const Plan p = wp.plan(r);
     CHECK(p.ok && !p.cache_hit && wp.wide_cache_hits() == wide_hits && wp.decode_layout_cache_misses() == home_misses + 1);
     CHECK(wp.plan(r).cache_hit);
   }
-  const UnifiedPlan w_back = wp.plan(wide);
+  const Plan w_back = wp.plan(wide);
   CHECK(w_back.cache_hit && w_back.layout_hash == w0.layout_hash);
 
   const uint64_t hh = planner.decode_layout_cache_hits(), hm = planner.decode_layout_cache_misses();
   const uint64_t wh = wp.wide_cache_hits(), wm = wp.wide_cache_misses();
   const uint64_t whh = wp.decode_layout_cache_hits(), whm = wp.decode_layout_cache_misses();
-  for (const DecodeLayoutAmortization& bad :
-       {DecodeLayoutAmortization{0, 256, 64}, DecodeLayoutAmortization{64, -1, 64}, DecodeLayoutAmortization{64, 256, 0}}) {
+  for (const Amortization& bad :
+       {Amortization{0, 256, 64}, Amortization{64, -1, 64}, Amortization{64, 256, 0}}) {
     CHECK(!bad.valid());
     PlanRequest r = dec;
     r.amortization = bad;
-    const UnifiedPlan p = planner.solve_decode_layout(r, ctx);
-    CHECK(!p.ok && p.error.find("DecodeLayoutAmortization") != std::string::npos);
+    const Plan p = planner.plan(r, flyx::plan::Planner::Capacity{ctx});
+    CHECK(!p.ok && p.error.find("Amortization") != std::string::npos);
     PlanRequest w = wide;
     w.amortization = bad;
-    const UnifiedPlan pw = wp.plan(w);
-    CHECK(!pw.ok && pw.error.find("DecodeLayoutAmortization") != std::string::npos);
+    const Plan pw = wp.plan(w);
+    CHECK(!pw.ok && pw.error.find("Amortization") != std::string::npos);
   }
   CHECK(planner.decode_layout_cache_hits() == hh && planner.decode_layout_cache_misses() == hm);
   CHECK(wp.wide_cache_hits() == wh && wp.wide_cache_misses() == wm);
@@ -3983,7 +3981,7 @@ void test_r6_amortization_policy_keys_home_and_wide() {
 // 2^30-round one takes the winner; with a VMM cost per granule, a 1-round pin horizon stages the indexed K/V planes a
 // 256-round one pins.  One planner serves each policy what a fresh planner solves for it.
 void test_r6_policy_flip_changes_home_choice() {
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   auto request = [&](int64_t ctx, uint64_t device_bytes, std::optional<bool> force_indexed) {
     PlanRequest r;
     r.speeds = &speeds;
@@ -3992,14 +3990,14 @@ void test_r6_policy_flip_changes_home_choice() {
     r.work.rows = 1;
     r.work.pos_begin = ctx - 1;
     r.work.max_ctx = ctx;
-    r.work.is_decode_round = true;
+    r.work.required_rows = 1;
     r.work.kv_draft = true;
     r.work.force_kv_indexed = force_indexed;
     return r;
   };
   {
     const PlanRequest base = request(65536, 8ull << 30, std::nullopt);
-    const UnifiedPlan unbiased = UnifiedPlanner().solve_decode_layout(base, 65536);  // not in steady decode
+    const Plan unbiased = Planner().plan(base, flyx::plan::Planner::Capacity{65536});  // not in steady decode
     CHECK(unbiased.ok);
     PlanRequest keep = base;
     keep.state.active_phase = 1;
@@ -4007,28 +4005,28 @@ void test_r6_policy_flip_changes_home_choice() {
     PlanRequest take = keep;
     keep.amortization.kv_switch_rounds = 1;
     take.amortization.kv_switch_rounds = 1 << 30;
-    UnifiedPlanner planner;
-    const UnifiedPlan k = planner.solve_decode_layout(keep, 65536);
-    const UnifiedPlan t = planner.solve_decode_layout(take, 65536);
+    Planner planner;
+    const Plan k = planner.plan(keep, flyx::plan::Planner::Capacity{65536});
+    const Plan t = planner.plan(take, flyx::plan::Planner::Capacity{65536});
     CHECK(k.ok && k.kv_indexed == !unbiased.kv_indexed);
     CHECK(t.ok && t.kv_indexed == unbiased.kv_indexed);
     CHECK(planner.decode_layout_cache_misses() == 2);
-    CHECK(r6_same_plan(k, UnifiedPlanner().solve_decode_layout(keep, 65536)));
-    CHECK(r6_same_plan(t, UnifiedPlanner().solve_decode_layout(take, 65536)));
+    CHECK(r6_same_plan(k, Planner().plan(keep, flyx::plan::Planner::Capacity{65536})));
+    CHECK(r6_same_plan(t, Planner().plan(take, flyx::plan::Planner::Capacity{65536})));
   }
   {
     speeds.vmm = VmmCostModel{2ull << 20, 0.05, 0.05, 0.05};
     const PlanRequest pin = request(131072, 2800ull << 20, true);
     PlanRequest stage = pin;
     stage.amortization.kv_pin_rounds = 1;
-    UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_decode_layout(pin, 131072);
-    const UnifiedPlan s = planner.solve_decode_layout(stage, 131072);
+    Planner planner;
+    const Plan p = planner.plan(pin, flyx::plan::Planner::Capacity{131072});
+    const Plan s = planner.plan(stage, flyx::plan::Planner::Capacity{131072});
     CHECK(p.ok && s.ok && p.kv_indexed && s.kv_indexed && p.layout_hash != s.layout_hash);
     CHECK(planner.decode_layout_cache_misses() == 2);
-    CHECK(r6_same_plan(p, UnifiedPlanner().solve_decode_layout(pin, 131072)));
-    CHECK(r6_same_plan(s, UnifiedPlanner().solve_decode_layout(stage, 131072)));
-    auto pageable_kv = [&](const UnifiedPlan& plan) {
+    CHECK(r6_same_plan(p, Planner().plan(pin, flyx::plan::Planner::Capacity{131072})));
+    CHECK(r6_same_plan(s, Planner().plan(stage, flyx::plan::Planner::Capacity{131072})));
+    auto pageable_kv = [&](const Plan& plan) {
       int n = 0;
       for (const ResourceObject& o : plan.manifest->objects) {
         n += o.kind == ObjectKind::kv_exact && plan.walk_plan.host_pageable[size_t(o.id)] != 0;
@@ -4042,37 +4040,37 @@ void test_r6_policy_flip_changes_home_choice() {
 // R6: decode layout's key reads every rate its solve prices with, each in its own slot (no bit-packed buckets).  Same inputs
 // keep hitting with the same plan.  A rate only a probe writes (mapped read, host read, decode copy-back, CPU cold,
 // VMM) re-solves when it moves, and so do H2D/D2H/staging before any calibration; going back serves the first entry.
-// A rate online calibration moves (HardwareSpeeds::ingest) is read at its value at the last version bump: a sample
+// A rate online calibration moves (HardwareProbe::ingest) is read at its value at the last version bump: a sample
 // inside the 15% band (a price revision) never re-solves, a drift past it (a version bump) does.
 void test_r6_home_key_reads_rates_through_version_band() {
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   PlanRequest dec = r6_decode_request(&speeds);
   const int64_t ctx = dec.work.post_ctx();
-  UnifiedPlanner planner;
-  const UnifiedPlan h0 = planner.solve_decode_layout(dec, ctx);
+  Planner planner;
+  const Plan h0 = planner.plan(dec, flyx::plan::Planner::Capacity{ctx});
   CHECK(h0.ok);
   uint64_t misses = planner.decode_layout_cache_misses();
-  UnifiedPlan last;
+  Plan last;
   auto solved = [&]() {  // true: this call solved (a miss), false: it was served from the home cache
-    last = planner.solve_decode_layout(dec, ctx);
+    last = planner.plan(dec, flyx::plan::Planner::Capacity{ctx});
     const bool miss = planner.decode_layout_cache_misses() != misses;
     misses = planner.decode_layout_cache_misses();
     return miss;
   };
   for (int i = 0; i < 3; ++i) CHECK(!solved() && r6_same_plan(last, h0));
 
-  double HardwareSpeeds::*const probe_rates[] = {
-      &HardwareSpeeds::pcie_h2d_bytes_per_ms,    &HardwareSpeeds::pcie_d2h_bytes_per_ms,
-      &HardwareSpeeds::stage_bytes_per_ms,       &HardwareSpeeds::decode_copy_bytes_per_ms,
-      &HardwareSpeeds::host_read_bytes_per_ms,   &HardwareSpeeds::pcie_mapped_bytes_per_ms,
-      &HardwareSpeeds::cpu_cold_bytes_per_ms,    &HardwareSpeeds::gpu_hbm_bytes_per_ms,
-      &HardwareSpeeds::gather_overhead_ms,
+  double HardwareProbe::*const probe_rates[] = {
+      &HardwareProbe::pcie_h2d_bytes_per_ms,    &HardwareProbe::pcie_d2h_bytes_per_ms,
+      &HardwareProbe::stage_bytes_per_ms,       &HardwareProbe::decode_copy_bytes_per_ms,
+      &HardwareProbe::host_read_bytes_per_ms,   &HardwareProbe::pcie_mapped_bytes_per_ms,
+      &HardwareProbe::cpu_cold_bytes_per_ms,    &HardwareProbe::gpu_hbm_bytes_per_ms,
+      &HardwareProbe::gather_overhead_ms,
   };
-  for (double HardwareSpeeds::*rate : probe_rates) {
+  for (double HardwareProbe::*rate : probe_rates) {
     const double before = speeds.*rate;
     speeds.*rate = before > 0.0 ? before * 1.5 : 1.0;
     CHECK(solved());
-    CHECK(r6_same_plan(last, UnifiedPlanner().solve_decode_layout(dec, ctx)));
+    CHECK(r6_same_plan(last, Planner().plan(dec, flyx::plan::Planner::Capacity{ctx})));
     speeds.*rate = before;
     CHECK(!solved() && r6_same_plan(last, h0));
   }
@@ -4112,14 +4110,14 @@ void test_r6_home_key_reads_rates_through_version_band() {
   }
   CHECK(speeds.version == v0 + 1);
   CHECK(solved());
-  CHECK(r6_same_plan(last, UnifiedPlanner().solve_decode_layout(dec, ctx)));
+  CHECK(r6_same_plan(last, Planner().plan(dec, flyx::plan::Planner::Capacity{ctx})));
   CHECK(speeds.ingest(h2d_sample(speeds.pcie_h2d_bytes_per_ms * 1.03)) && speeds.version == v0 + 1);
   CHECK(!solved());
 }
 
 void test_decode_bucket_transitions() {
   WorkBatch w;
-  w.is_decode_round = true;
+  w.required_rows = 1;
   w.rows = 1;
   w.max_ctx = 10000;
   for (int widest : {1, 16, 32, 64}) {
@@ -4154,9 +4152,9 @@ void test_decode_bucket_transitions() {
 // speeds version bump, decode_state_epoch bump, planner cache clear, and multi-session layout eviction.
 void test_solo_and_batched_steady_decode_skips_snapshot_state() {
   auto model = make_synthetic_model();
-  HardwareSpeeds speeds = make_test_speeds();
+  HardwareProbe speeds = make_test_speeds();
   ExpertHeatTable heat;
-  UnifiedPlanner planner;
+  Planner planner;
   PlanAllocator allocator;
   MockBackendState mock_bm{};
   flyx_backend_api mock_api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
@@ -4178,7 +4176,7 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
     lctx.decode_state_epoch = [&]() { return state_epoch; };
     lctx.snapshot_state = [&](const WorkBatch&) {
       ++snapshot_calls;
-      RuntimeStateSnapshot st;
+      RealProbe st;
       st.budgets.device_bytes = device_bytes;
       st.budgets.pinned_bytes = 4096ull << 20;
       st.budgets.ram_bytes = 8192ull << 20;
@@ -4197,7 +4195,7 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
     w.pos_begin = pos;
     w.max_ctx = 16384;
     w.session_id = sid;
-    w.is_decode_round = true;
+    w.required_rows = 1;
     w.allow_host_compute = true;
     return w;
   };
@@ -4210,7 +4208,7 @@ void test_solo_and_batched_steady_decode_skips_snapshot_state() {
   loop1.bind(make_ctx(), sb1);
 
   WorkBatch pf1 = make_dec_work(1, 0);
-  pf1.is_decode_round = false;
+  pf1.required_rows = 0;
   pf1.rows = 512;
   CHECK(loop1.prepare_step(pf1).ok);
   CHECK(mock_bm.set_plan_calls == 1 && allocator.active_phase() == 0);

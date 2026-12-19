@@ -12,8 +12,7 @@
 #include "core/os/cgroup_memory.h"
 #include "core/os/path.h"
 #include "core/exec/budget.h"
-#include "core/plan/budget.h"
-#include "core/plan/host_keep.h"
+#include "core/plan/formula/capacity.h"
 #include "tests/common/check.h"
 
 using namespace flyx;

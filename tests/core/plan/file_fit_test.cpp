@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The model library's fit (core/plan/file_fit.h) on unsloth/Qwen4-35B-A3B-GGUF's real files: their sizes on the Hub
+// The model library's fit (core/plan/formula/capacity.h) on unsloth/Qwen4-35B-A3B-GGUF's real files: their sizes on the Hub
 // and the header of their second split file, which holds the n-gram table (per_layer_token_embd.weight) alone, read
 // as the library reads it (gguf_peek_prefix on the file's first bytes).  On an RTX 5070 Ti (16 GB) with 32 GB of RAM,
 // UD-Q4_K_XL and UD-IQ3_XXS load with default options (a Vast run did: the table in host memory, experts partly
@@ -11,9 +11,7 @@
 #include "core/interfaces/model.h"
 #include "core/interfaces/options.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/budget.h"
-#include "core/plan/file_fit.h"
-#include "core/plan/host_keep.h"
+#include "core/plan/formula/capacity.h"
 #include "tests/common/check.h"
 
 using namespace flyx;

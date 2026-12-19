@@ -1,10 +1,9 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU unit tests for HostTierAllocator (Class 1) and DDR5 Bandwidth Conservation Roofline (Design B).
 #include "core/interfaces/kv_indexer.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/host_tier_allocator.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/planner/planner.h"
 #include "tests/common/check.h"
 
 #include <algorithm>
@@ -135,7 +134,7 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
     m.steps.push_back(st);
   }
 
-  HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
+  HardwareProbe hs = HardwareProbe::conservative_defaults();
   hs.pcie_h2d_bytes_per_ms = 54.0e6;
   hs.pcie_d2h_bytes_per_ms = 54.0e6;
   hs.stage_bytes_per_ms = 24.0e6;
@@ -146,14 +145,14 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
   };
   CHECK(std::fabs(hs.effective_host_ddr_bytes_per_ms() - 76.0e6) < 1e3);
 
-  PrefillStepSpeeds sp_noddr;
+  StepCosts sp_noddr;
   sp_noddr.step_compute_ms.assign(6, 0.5);  // fast compute so H2D/stage overlap is exposed
   sp_noddr.pcie_h2d_bytes_per_ms = 54.0e6;
   sp_noddr.pcie_d2h_bytes_per_ms = 54.0e6;
   sp_noddr.stage_bytes_per_ms = 24.0e6;
   sp_noddr.host_ddr_bytes_per_ms = 0.0;
 
-  PrefillStepSpeeds sp_ddr = sp_noddr;
+  StepCosts sp_ddr = sp_noddr;
   sp_ddr.host_ddr_bytes_per_ms = hs.effective_host_ddr_bytes_per_ms();
 
   WalkOptions wopt;
@@ -189,7 +188,7 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
   {
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double inf = std::numeric_limits<double>::infinity();
-    HardwareSpeeds probe;  // all rates zero: no evidence
+    HardwareProbe probe;  // all rates zero: no evidence
     CHECK(probe.effective_host_ddr_bytes_per_ms() == 0.0);
 
     // No curve: fast exclusive H2D (x1) beats the WC copies (stage x2 = 48, decode_copy x2 = 50).
@@ -242,7 +241,7 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
   // Explicit-cap distinction: unlike the derived 76e6 above (which leaves the pinned-only lane unchanged),
   // a directly injected low cap strictly limits even that single lane and is never raised toward 54e6.
   {
-    PrefillStepSpeeds sp_low = sp_noddr;
+    StepCosts sp_low = sp_noddr;
     sp_low.host_ddr_bytes_per_ms = 20.0e6;
     const PassTiming pt_low = price_walk_pass(m, wp_pin, wr_pin, sp_low);
     CHECK(pt_low.valid);
@@ -392,7 +391,7 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
     return m;
   };
 
-  HardwareSpeeds speeds = HardwareSpeeds::conservative_defaults();
+  HardwareProbe speeds = HardwareProbe::conservative_defaults();
   speeds.pcie_h2d_bytes_per_ms = 50.0e6;
   speeds.pcie_d2h_bytes_per_ms = 50.0e6;
   speeds.host_read_bytes_per_ms = 25.0e6;
@@ -402,13 +401,13 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
   speeds.gpu_hbm_bytes_per_ms = 800.0e6;
   speeds.gpu_compute_flops_per_ms = 200.0e9;
 
-  UnifiedPlanner planner;
+  Planner planner;
   PlanRequest preq;
   preq.speeds = &speeds;
   preq.build_manifest = build_mock_manifest;
   preq.work.rows = 1;
   preq.work.max_ctx = 1048576;
-  preq.work.is_decode_round = true;
+  preq.work.required_rows = 1;
   preq.work.kv_fp8 = true;
   preq.work.kv_draft = true;
   preq.work.kv_indexer = quest;
@@ -422,7 +421,7 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
   preq.state.budgets.device_bytes = 1024ull << 20;
   preq.state.budgets.pinned_bytes = 1536ull << 20;
   preq.state.budgets.ram_bytes = 8192ull << 20;
-  const UnifiedPlan p_indexed = planner.plan(preq);
+  const Plan p_indexed = planner.plan(preq);
   CHECK(p_indexed.ok);
   CHECK(p_indexed.kv_indexed);
 
@@ -448,7 +447,7 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
   preq.work.pos_begin = 4096;
   preq.state.budgets.device_bytes = 8192ull << 20;
   preq.state.budgets.pinned_bytes = 4096ull << 20;
-  const UnifiedPlan p_exact = planner.plan(preq);
+  const Plan p_exact = planner.plan(preq);
   CHECK(p_exact.ok);
   CHECK(!p_exact.kv_indexed);
 }
@@ -489,7 +488,7 @@ struct LinkPass {
   ResourceManifest m;
   WalkPlan wp;
   WalkResult wr;
-  PrefillStepSpeeds sp;
+  StepCosts sp;
 };
 
 // H2D and D2H at `h2d` MiB/ms, in-place reads at `mapped` MiB/ms (0: the H2D rate), staging 3 MiB/ms, no DDR cap.
@@ -542,7 +541,7 @@ LinkPass link_pass(const std::vector<LinkStep>& steps, double kernel_ms, int pul
 }
 
 PassTiming link_price(const LinkPass& p, double ddr_mib = 0.0, double mapped = -2.0) {
-  PrefillStepSpeeds sp = p.sp;
+  StepCosts sp = p.sp;
   sp.host_ddr_bytes_per_ms = ddr_mib * kMiB;
   if (mapped != -2.0) sp.pcie_mapped_bytes_per_ms = mapped;
   return price_walk_pass(p.m, p.wp, p.wr, sp);
@@ -661,7 +660,7 @@ void test_host_read_under_the_host_ddr_cap() {
   wr.host_read_total = 6ull << 20;
   wr.steps[0].pull_for_next = {Piece{1, 0, 6ull << 20, 0}};
   wr.steps[0].stage = {Piece{2, 0, 3ull << 20, 0}};
-  PrefillStepSpeeds sp;
+  StepCosts sp;
   sp.step_compute_ms.assign(2, 0.0);
   sp.pcie_h2d_bytes_per_ms = 6.0 * kMiB;
   sp.pcie_d2h_bytes_per_ms = 6.0 * kMiB;
@@ -754,7 +753,7 @@ void test_host_read_non_finite_and_causality() {
     wp.stage_ahead = pick(0, 3);
     const WalkResult wr = walk(m, wp, {});
     if (!wr.valid) continue;
-    PrefillStepSpeeds sp;
+    StepCosts sp;
     sp.step_compute_ms.resize(size_t(n_steps));
     for (double& ms : sp.step_compute_ms) ms = pick(0, 4) == 0 ? 0.0 : uni(0.0, 3.0);
     sp.pcie_h2d_bytes_per_ms = uni(1.0, 30.0) * kMiB;
@@ -820,7 +819,7 @@ void test_no_host_read_ignores_the_mapped_rate() {
 void test_mapped_rate_has_one_source() {
   // price_host_read_ms and build_step_speeds_from_hardware read one rate: the mapped kernel, else the in-place MoE
   // kernel, else the DMA link.
-  HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
+  HardwareProbe hs = HardwareProbe::conservative_defaults();
   hs.pcie_h2d_bytes_per_ms = 40.0e6;
   hs.pcie_mapped_bytes_per_ms = 0.0;
   hs.host_read_bytes_per_ms = 0.0;
@@ -847,7 +846,7 @@ void test_mapped_rate_has_one_source() {
   u.bytes = o.bytes;
   st.uses.push_back(u);
   m.steps.push_back(st);
-  PrefillStepSpeeds sp;
+  StepCosts sp;
   CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp));
   CHECK(sp.pcie_mapped_bytes_per_ms == 25.0e6 && sp.pcie_h2d_bytes_per_ms == 40.0e6);
   hs.pcie_mapped_bytes_per_ms = 0.0;
@@ -866,7 +865,7 @@ void test_stage_waits_for_prior_write_back_of_same_object() {
     ResourceManifest m;
     WalkPlan wp;
     WalkResult wr;
-    PrefillStepSpeeds sp;
+    StepCosts sp;
   };
   auto hand_pass = [&](const std::vector<StepWalk>& steps_walk, double ddr_mib_per_ms) {
     HandPass p;
@@ -977,7 +976,7 @@ void test_stage_waits_for_prior_write_back_of_same_object() {
   CHECK(capped.stage_total_ms + 1e-9 >= 24.0 / 9.0);
 }
 
-// ---- A decode plan's pageable expert stage (core/plan/pageable_stage.h) ----
+// ---- A decode plan's pageable expert stage (core/plan/formula/footprint.h) ----
 
 // Two MoE layers of `experts` groups of `group_mib` MiB each (layer 1's groups half the size) and a small resident
 // K/V per layer, one decode row a round.
@@ -1108,7 +1107,7 @@ void test_decode_pageable_expert_stage() {
   CHECK(check_hand_plan_fit(wr, m, pool + 4 * g64, 0, &err));
   CHECK(!check_hand_plan_fit(wr, m, pool + 4 * g64 - 1, 0, &err));
   CHECK(err.find("pageable expert stage") != std::string::npos && err.find("shortfall 1 bytes") != std::string::npos);
-  PrefillBudgets b;
+  Limits b;
   b.device_bytes = pool + 4 * g64 - 1;
   CHECK(!check_hand_plan_fit(wr, m, b, nullptr));
   b.device_bytes = pool;  // the pool alone fits: the stage is what refuses it
@@ -1119,7 +1118,7 @@ void test_decode_pageable_expert_stage() {
   // The planner, on 32 groups of 16 MiB (layer 1: 8 MiB): a device budget that holds some groups and a pinned budget
   // that holds fewer leaves cold groups pageable; the plan states its stage for the widest round (4 rows x top_k 2 =
   // 8 groups at most, not the layer's every pageable one), inside the budget beside its pool.
-  HardwareSpeeds speeds = HardwareSpeeds::conservative_defaults();
+  HardwareProbe speeds = HardwareProbe::conservative_defaults();
   speeds.pcie_h2d_bytes_per_ms = 50.0e6;
   speeds.pcie_d2h_bytes_per_ms = 50.0e6;
   speeds.host_read_bytes_per_ms = 25.0e6;
@@ -1130,14 +1129,14 @@ void test_decode_pageable_expert_stage() {
   speeds.gpu_compute_flops_per_ms = 200.0e9;
   int top_k_asked = 0;
   auto plan_with = [&](uint64_t device_mib, uint64_t pinned_mib, int widest_rows, bool knows_top_k) {
-    UnifiedPlanner planner;
+    Planner planner;
     PlanRequest q;
     q.speeds = &speeds;
     q.build_manifest = [](const ManifestRequest& x) { return stage_manifest(x, 32, 16); };
     q.work.rows = 1;
     q.work.max_ctx = 4096;
     q.work.pos_begin = 1024;
-    q.work.is_decode_round = true;
+    q.work.required_rows = 1;
     q.work.expert_group_size = 1;
     q.work.widest_round_rows = widest_rows;
     q.state.budgets.device_bytes = device_mib << 20;
@@ -1153,7 +1152,7 @@ void test_decode_pageable_expert_stage() {
     }
     return planner.plan(q);
   };
-  auto manifest_of = [](const UnifiedPlan& p) {
+  auto manifest_of = [](const Plan& p) {
     if (p.manifest) return *p.manifest;
     ManifestRequest x;
     x.phase = ManifestPhase::decode;
@@ -1161,7 +1160,7 @@ void test_decode_pageable_expert_stage() {
     return stage_manifest(x, 32, 16);
   };
 
-  const UnifiedPlan tight = plan_with(512, 64, 4, true);
+  const Plan tight = plan_with(512, 64, 4, true);
   CHECK(tight.ok);
   if (tight.ok) {
     const ResourceManifest pm = manifest_of(tight);
@@ -1183,7 +1182,7 @@ void test_decode_pageable_expert_stage() {
   // Unknown top_k: the stage takes every pageable group of the largest layer.  With room for it the plan holds it
   // inside the budget; where a layer's groups (resident or staged, 512 MiB) cannot fit beside the pool, the plan is
   // refused rather than admitted past the budget.
-  const UnifiedPlan blind = plan_with(704, 64, 4, false);
+  const Plan blind = plan_with(704, 64, 4, false);
   CHECK(blind.ok);
   if (blind.ok) {
     const ResourceManifest pm = manifest_of(blind);
@@ -1191,20 +1190,20 @@ void test_decode_pageable_expert_stage() {
     CHECK(blind.walk_result.pageable_stage_bytes == stage_by_hand(pm, blind.walk_plan, -1));
     CHECK(walk_device_need(blind.walk_result) <= (704ull << 20));
   }
-  const UnifiedPlan blind_tight = plan_with(512, 64, 4, false);
+  const Plan blind_tight = plan_with(512, 64, 4, false);
   CHECK(!blind_tight.ok && blind_tight.error.find("pageable expert groups") != std::string::npos);
   // Pinned RAM holds every cold group: nothing pageable, no stage.
-  const UnifiedPlan roomy = plan_with(512, 4096, 4, true);
+  const Plan roomy = plan_with(512, 4096, 4, true);
   // Same planner, same ample host budget, same placement. Only the ownership inherited from load changes.
   {
-    UnifiedPlanner planner;
+    Planner planner;
     PlanRequest q;
     q.speeds = &speeds;
     q.build_manifest = [](const ManifestRequest& x) { return stage_manifest(x, 32, 16); };
     q.work.rows = 1;
     q.work.max_ctx = 4096;
     q.work.pos_begin = 1024;
-    q.work.is_decode_round = true;
+    q.work.required_rows = 1;
     q.work.expert_group_size = 1;
     q.state.budgets.device_bytes = 512ull << 20;
     q.state.budgets.pinned_bytes = 4096ull << 20;
@@ -1213,7 +1212,7 @@ void test_decode_pageable_expert_stage() {
     int resident = -1;
     for (bool direct : {false, true, false}) {
       q.state.single_copy_experts = direct;
-      const UnifiedPlan p = planner.plan(q);
+      const Plan p = planner.plan(q);
       CHECK(p.ok);
       if (!p.ok) continue;
       const auto m = manifest_of(p);
@@ -1231,7 +1230,7 @@ void test_decode_pageable_expert_stage() {
   }
   CHECK(roomy.ok && roomy.walk_result.pageable_stage_bytes == 0 && roomy.pageable_stage_rounds.round_rows == 0);
   // Wider rounds widen the stage (more groups a round may route to), still inside the budget.
-  const UnifiedPlan wide = plan_with(512, 64, 6, true);
+  const Plan wide = plan_with(512, 64, 6, true);
   CHECK(wide.ok && tight.ok);
   if (wide.ok && tight.ok) {
     CHECK(wide.pageable_stage_rounds.round_rows == 6);

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Step pricing reads the absolute positions a manifest states (ResourceStep::pos_begin / phase; OFFLOAD_REFACTOR R3):
-//   * build_step_speeds_from_hardware (HardwareSpeeds) hands each stated prefill step its own position: two chunks x
+//   * build_step_speeds_from_hardware (HardwareProbe) hands each stated prefill step its own position: two chunks x
 //     two 4096-row slices read [0, 4096, 8192, 12288] fresh and [65536, 69632, 73728, 77824] after 64K, every visit
 //     of a slice alike (uneven chunks and slices too);
 //   * a manifest that states no position keeps the former estimate ([0, 0, 8192, 8192]), and a stated decode step
@@ -17,9 +17,8 @@
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/step_work.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/placement.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 
@@ -101,11 +100,11 @@ std::vector<int64_t> hardware_path_positions(const ResourceManifest& m) {
     got[size_t(s)] = ctx_pos;
     return plan::estimate_manifest_step_work(m, s, ctx_pos);
   };
-  plan::PrefillStepSpeeds out;
+  plan::StepCosts out;
   std::string err;
-  const bool ok = plan::build_step_speeds_from_hardware(m, plan::HardwareSpeeds::conservative_defaults(), wfn, &out,
+  const bool ok = plan::build_step_speeds_from_hardware(m, plan::HardwareProbe::conservative_defaults(), wfn, &out,
                                                         &err);
-  check(ok, "the HardwareSpeeds path prices the manifest (" + err + ")");
+  check(ok, "the HardwareProbe path prices the manifest (" + err + ")");
   return got;
 }
 
@@ -120,12 +119,12 @@ void test_r3_two_chunks_two_slices() {
     const ResourceManifest m = r3_manifest(base, /*stated=*/true);
     const std::vector<int64_t> want = {base, base + 4096, base + 8192, base + 12288};
     const std::string tag = base == 0 ? "fresh 2x2" : "64K continuation 2x2";
-    check(hardware_path_positions(m) == want, tag + ": the HardwareSpeeds path reads [b, b+4096, b+8192, b+12288]");
+    check(hardware_path_positions(m) == want, tag + ": the HardwareProbe path reads [b, b+4096, b+8192, b+12288]");
   }
   // Unstated (a hand-built manifest): the path keeps its former estimate, relative to the request.
   const ResourceManifest legacy = r3_manifest(0, /*stated=*/false);
   check(hardware_path_positions(legacy) == std::vector<int64_t>{0, 0, 8192, 8192},
-        "unstated 2x2: the HardwareSpeeds path keeps its chunk starts");
+        "unstated 2x2: the HardwareProbe path keeps its chunk starts");
 }
 
 void test_visits_do_not_accumulate() {
@@ -141,7 +140,7 @@ void test_visits_do_not_accumulate() {
   const ResourceManifest m = make_manifest(specs, 3);
   const std::vector<int64_t> want = stated_positions(m);
   const std::vector<int64_t> hw = hardware_path_positions(m);
-  check(hw == want, "multi-visit: the HardwareSpeeds path gives each visit of a slice the slice's position");
+  check(hw == want, "multi-visit: the HardwareProbe path gives each visit of a slice the slice's position");
 }
 
 void test_paths_agree_uneven() {
@@ -161,7 +160,7 @@ void test_paths_agree_uneven() {
   }
   const ResourceManifest m = make_manifest(specs, 2);
   const std::vector<int64_t> want = stated_positions(m);
-  check(hardware_path_positions(m) == want, "uneven: the HardwareSpeeds path reads every stated position");
+  check(hardware_path_positions(m) == want, "uneven: the HardwareProbe path reads every stated position");
   check(m.steps.back().pos_begin == 777 + 10000 && m.steps.back().rows == 8,
         "uneven: the 8-row tail starts where the earlier rows end");
 }
@@ -170,7 +169,7 @@ void test_decode_keeps_callers_context() {
   // A stated decode round at the manifest's capacity: no speed path prices it there.
   const int64_t capacity_pos = 131072 - 8;
   const ResourceManifest m = make_manifest({{StepKind::layer, 0, 0, 0, 8, capacity_pos, ManifestPhase::decode}}, 1);
-  check(hardware_path_positions(m) == std::vector<int64_t>{0}, "decode: the HardwareSpeeds path keeps its own start");
+  check(hardware_path_positions(m) == std::vector<int64_t>{0}, "decode: the HardwareProbe path keeps its own start");
   check(plan::step_pricing_position(m.steps[0], 5000) == 5000, "decode: the caller's live context is kept");
   check(!plan::step_prices_as_prefill(m.steps[0], 8), "decode: an 8-row round prices as decode");
 }

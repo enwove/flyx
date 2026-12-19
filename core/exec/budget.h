@@ -3,7 +3,7 @@
 
 #include <cstdint>
 
-#include "core/plan/budget.h"
+#include "core/plan/formula/capacity.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {

@@ -155,8 +155,8 @@ double measure_cpu_stage_rate(const flyx_backend_api* api, size_t n_threads, dou
 
 }  // namespace
 
-plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cached) {
-  plan::HardwareSpeeds out{};
+plan::HardwareProbe probe_hardware(const HardwareProbeRequest& req, bool* cached) {
+  plan::HardwareProbe out{};
   if (cached) *cached = false;
   const double t_start = os::now_ms();
   out.vmm = req.vmm_cost;

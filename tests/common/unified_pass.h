@@ -12,7 +12,7 @@
 #include "core/exec/execution_loop.h"
 #include "core/exec/generation.h"
 #include "core/exec/unified_session_capacity.h"
-#include "core/plan/prefill_passes.h"
+#include "core/plan/planner/binding.h"
 #include "core/session/session.h"
 
 namespace flyx::test {
@@ -36,7 +36,7 @@ inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n
   loop.bind(engine.make_unified_loop_context(s.plan_session_id(), int64_t(at) + n),
             unified_session_binding(engine, s, at));
   plan::WorkBatch work = unified_session_work_batch(
-      engine.make_unified_work_batch(n, at, /*is_decode_round=*/false, s.plan_session_id()),
+      engine.work_batch(n, at, s.plan_session_id()),
       loop.bound_model().session.kv_geometry.get(), s.capacity());
   plan::PrefillPassInputs in;  // Generation::unified_prefill_inputs, for a prompt that ends with this pass
   in.begin = at;
@@ -56,7 +56,7 @@ inline flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n
               prep.passes->first().rows == n && !prep.passes->first().narrowed,
           "the solve's split is this one whole pass (" + std::to_string(prep.passes ? prep.passes->passes() : 0) +
               " passes, the first " + std::to_string(prep.passes ? prep.passes->first().rows : 0) + " rows)");
-  const plan::HandPlanShape& shape = prep.bound_shape;
+  const plan::Shape& shape = prep.bound_shape;
   require(shape.rows == n && (shape.pass_rows <= 0 || shape.pass_rows >= n) && prep.allocated.shape.rows == n,
           "the plan bound and published is this pass's (" + std::to_string(shape.rows) + " rows, pass " +
               std::to_string(shape.pass_rows) + ", published " + std::to_string(prep.allocated.shape.rows) + ")");

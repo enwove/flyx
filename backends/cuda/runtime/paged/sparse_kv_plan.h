@@ -278,7 +278,7 @@ inline QsaStageLayout qsa_stage_layout(int slots, size_t kv_bytes, size_t scale_
 // ---- A QSA layer's group and kept groups: the planner's spec -----------------------------------------
 // The selection a QSA attention block makes, as the planner describes it: KvIndexerSpec::grouped_indexer_of_budget of
 // the block's group and token budget (the model's manifest, models/qwen4exp/model_tree.cpp, and the step work model,
-// core/plan/step_work.cpp, build it from the flyx_block fields bind copies into AttnBlock::group / budget).  The
+// core/plan/formula/rates.cpp, build it from the flyx_block fields bind copies into AttnBlock::group / budget).  The
 // backend's sink (kv_storage::qsa_sink == the spec's sparse_from_tokens), a packed store's exact window and a
 // checkpoint's window (keep * group == budget_tokens) and the staging's sizing read group and keep here, so they are
 // the spec's.  A budget that is not whole groups (a load's bind refuses it; shape_blocks, the dry estimate's bind, does

@@ -5,7 +5,7 @@
 #include <string>
 
 #include "core/interfaces/model.h"
-#include "core/plan/plans.h"
+#include "core/plan/planner/programs.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::plan {

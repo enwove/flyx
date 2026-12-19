@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-#include "core/plan/budget.h"
+#include "core/plan/formula/capacity.h"
 
 namespace flyx {
 

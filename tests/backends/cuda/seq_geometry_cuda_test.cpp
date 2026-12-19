@@ -11,8 +11,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
+#include "core/plan/formula/footprint.h"
 #include "models/model.h"
 #include "tests/common/check.h"
 

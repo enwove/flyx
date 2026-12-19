@@ -17,7 +17,7 @@
 
 #include "core/exec/seq_geometry.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/kv_geometry_key.h"
+#include "core/plan/planner/binding.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 

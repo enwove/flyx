@@ -241,7 +241,7 @@ class Generation {
   // rebalance, and before each Scheduler batch.  True with nothing to publish off the unified loop.
   bool ensure_decode_home(std::string* err = nullptr);
   // Steady batched decode fast path for Scheduler::launch_rounds(): borrows the session's active decode home without
-  // snapshotting or copying UnifiedPlan when phase=1, within the current decode bucket, no rebalance is due, and the
+  // snapshotting or copying Plan when phase=1, within the current decode bucket, no rebalance is due, and the
   // session's binding is active; falls back to full ensure_decode_home() whenever re-publication is needed.
   bool ensure_batch_decode_home(std::string* err = nullptr);
   bool unified_active() const { return unified_active_; }
@@ -378,11 +378,11 @@ class Generation {
   bool alone_ = true;
 
   // Unified execution loop state (core/exec/execution_loop.h):
-  // Runs every prompt pass and decode/speculative round through UnifiedPlanner -> PlanAllocator -> async feedback.
+  // Runs every prompt pass and decode/speculative round through Planner -> PlanAllocator -> async feedback.
   exec::UnifiedExecutionLoop unified_loop_;
   bool unified_active_ = false;
-  plan::UnifiedPlan unified_prefill_plan_{};  // the latest solve for the remaining prompt (replaced on a recompute)
-  plan::HandPlanShape unified_prefill_pass_shape_{};  // the shape the current pass was prepared and lowered with
+  plan::Plan unified_prefill_plan_{};  // the latest solve for the remaining prompt (replaced on a recompute)
+  plan::Shape unified_prefill_pass_shape_{};  // the shape the current pass was prepared and lowered with
   // The latest solve's passes (prefill_passes.h): the next one, and PlanAllocator::epoch() after the last prepare.
   plan::PrefillPassSchedule unified_prefill_schedule_;
   flyx_plan* unified_prefill_handle_ = nullptr;
@@ -408,7 +408,7 @@ class Generation {
   // A WorkBatch at this session's own capacity where it carries a bound K/V geometry (unified_session_capacity.h),
   // else the engine's global: every unified step of this generation (prefill, continuation, decode, rebalance) asks
   // through here, so the session's layout is the one place its manifests are sized for.
-  plan::WorkBatch unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const;
+  plan::WorkBatch work_batch(int rows, int64_t pos_begin) const;
   // Bind the unified loop to this session's K/V geometry and capacity from pos_begin (where
   // Engine::unified_loop_available).  Every request that reaches a pass, a replayed head or a round binds before it:
   // the backend's bound plan may be another session's, even when its geometry and capacity are identical.

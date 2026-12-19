@@ -2228,7 +2228,7 @@ bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q, int 
 }
 
 // In auto mode (qsa_host != 1), a single-layer target QSA cache covered by paged ObjectTable kv_exact objects
-// stays on paged KV slots so UnifiedPlanner places it in Keep::resident or pinned Keep::host_read with demand paging,
+// stays on paged KV slots so Planner places it in Keep::resident or pinned Keep::host_read with demand paging,
 // avoiding the legacy upfront full-cap QsaCache host allocation. Explicit qsa_host=1 keeps the legacy QsaCache path.
 bool qsa_uses_paged(const flyx_bmodel* m, const flyx_seq* s, int kv_idx, int paged_v) {
   if (!m || !s || !s->allow_paged_kv || m->opt.qsa_host == 1 || !m->paged) return false;
@@ -3904,7 +3904,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // Windows automatic mode: seq_new_in() re-queries the live WDDM non-local budget, so concurrent sessions or other
   // processes using shared GPU memory may spill more (or fewer) layers than seq_size() saw at planning time.
   // Unconditionally reserve the worst-case VRAM, host memory, and graph room across all possible spill counts
-  // 0..s->copies so real allocations never exceed what seq_size() reported to core/plan/budget.cpp (AGENTS.md).
+  // 0..s->copies so real allocations never exceed what seq_size() reported to core/plan/formula/capacity.cpp (AGENTS.md).
   // Set page_spill_auto on both dry and live sessions so graph_room(live) matches the room leased by seq_size().
   s->page_spill_auto = page_eligible && m->opt.pageable_kv == PageableKvMode::automatic && s->pinned_budget != UINT64_MAX;
   if (s->dry && s->page_spill_auto) {

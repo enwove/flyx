@@ -1,6 +1,6 @@
 # Hand-written plan files
 
-A plan file (`core/plan/hand_plan.h`) is the owner's execution plan for a resource walk: the shape one
+A plan file (`core/plan/planner/binding.h`) is the owner's execution plan for a resource walk: the shape one
 request runs as, for each object of the model's resource manifest whether it is resident, streamed, lent or
 read in place, and how many steps ahead to pull. `core/plan/resource_walk.*` turns it into per-step pull,
 release and write-back lists; the executor only follows them. An explicit plan that does not fit is refused.
@@ -77,7 +77,7 @@ accepted: `dense` for `dense_weights`, and `workspace` for `staging` (the mover'
 buffer, layer streaming ring). A step's workspace is not an object: the walk always counts it, lent from the
 pool for that step.
 
-Placements are `WalkPlan`'s (`core/plan/resource_walk.h`): `resident` (on the card for the whole walk),
+Placements are `WalkPlan`'s (`core/plan/formula/footprint.h`): `resident` (on the card for the whole walk),
 `streamed` (in host memory, pulled in before a run of uses, released after, written back if changed),
 `lent` (on the card from first use to last, from the pool between layers), `host_read` (never on the card;
 read in place over PCIe). One physical limit is enforced: a `graph` object left anything but `resident` is
@@ -97,7 +97,7 @@ and refuses the load if it does not fit: peak live bytes against the device budg
 reserve floor), host-backed bytes (`WalkResult::host_bytes_needed`) against the backend's pinned capacity.
 A refusal names the peak step, what is live there (by kind and by placement), the need, the budget and the
 shortfall. At each prefill publish, the unified planner applies the plan's order and sub-batch rows to the
-request's own rows (`UnifiedPlanner`'s hand-plan override; a pass no wider than `sub_rows` is one sub-batch a
+request's own rows (`Planner`'s hand-plan override; a pass no wider than `sub_rows` is one sub-batch a
 visit) and `PlanAllocator` publishes it; any refused publish (invalid walk, backend-rejected plan) fails the
 request with that reason (review finding F-12: `generation.cpp` fails the request instead of running on stale
 lists). An explicit plan failure never triggers automatic replanning.
@@ -122,7 +122,7 @@ The default search follows the backend's row limits. Use `--max-sub-rows` to cap
 An infeasible explicit split fails. A diagnostic search never replaces the automatic winner in cache.
 The summary includes the estimated time to move weights in, run the passes and return to decode.
 
-`solve_prefill_residency` (with `emit_hand_plan_json`) writes its winner as a plan file and reads it back before
+`choose_placement` (with `emit_hand_plan_json`) writes its winner as a plan file and reads it back before
 it returns it. The file has to hold every decision the solve made: keep for each object; ownership; hold for
 streamed objects; host tier for every object except a single-copy resident; and `pull_ahead` and `stage_ahead`
 exactly. The rules are written per kind, from a base rule, then visit, layer and part rules, and only fields

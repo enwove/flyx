@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// plan::build_pool_layout and its watermark helpers (core/plan/pool_layout.h) on synthetic manifests: the
+// plan::build_pool_layout and its watermark helpers (core/plan/formula/footprint.h) on synthetic manifests: the
 // reverse-layer order, Strategy A's dual-copy watermark on small, medium and large RAM, a prefill pass's clobber list,
 // and which final-pass pulls the next decode adopts in place.
 #include <algorithm>
@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "core/plan/pool_layout.h"
+#include "core/plan/formula/footprint.h"
 #include "tests/common/check.h"
 
 using namespace flyx;

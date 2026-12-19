@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-#include "core/plan/plans.h"
+#include "core/plan/planner/programs.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::spec {

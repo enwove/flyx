@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// PrefillPricing (core/plan/prefill_pricing.h): one candidate priced over the passes its work runs (OFFLOAD_REFACTOR
+// PrefillPricing (core/plan/planner/placement.h): one candidate priced over the passes its work runs (OFFLOAD_REFACTOR
 // R5).  Pure CPU, synthetic manifests:
 //   * 10000 rows with a checkpoint cut at 3000 under a 4096-row plan run 3000/4096/2904 (the tail narrowed), fresh and
 //     after 65536 rows; each pass manifest is built once at its absolute position, never while quoting, and budgets
@@ -31,13 +31,10 @@
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hand_plan.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/prefill_passes.h"
-#include "core/plan/prefill_pricing.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/walk_projection.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/formula/footprint.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -144,8 +141,8 @@ ResourceManifest pass_manifest(int64_t pos, int rows, bool extra = false, Ids* i
 
 uint64_t key(const ResourceManifest& m, int id) { return m.objects[size_t(id)].key; }
 
-HardwareSpeeds speeds() {
-  HardwareSpeeds s;
+HardwareProbe speeds() {
+  HardwareProbe s;
   s.pcie_h2d_bytes_per_ms = kH2d;
   s.pcie_d2h_bytes_per_ms = kH2d;
   s.stage_bytes_per_ms = double(5 * kMiB);
@@ -174,7 +171,7 @@ double hand_compute_ms(int rows, int64_t pos) {
   return double(rows) * 100.0 / kFlopsPerMs + 2.0 * double(rows) * (1000.0 + double(pos)) / kFlopsPerMs + 0.1;
 }
 
-PrefillPassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts, HandPlanShape planned) {
+PrefillPassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts, Shape planned) {
   PrefillPassInputs in;
   in.begin = begin;
   in.end = end;
@@ -186,7 +183,7 @@ PrefillPassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts,
   return s;
 }
 
-HandPlanShape plan_4096(int rows) { return HandPlanShape{rows, ManifestOrder::pass_by_pass, 0, 4096}; }
+Shape plan_4096(int rows) { return Shape{rows, ManifestOrder::pass_by_pass, 0, 4096}; }
 
 struct Built {
   int pos = 0;
@@ -198,7 +195,7 @@ struct Built {
 
 // A pricing context over a split, recording every manifest it builds and every budget it asks.
 struct Harness {
-  HardwareSpeeds hw = speeds();
+  HardwareProbe hw = speeds();
   std::vector<Built> built;
   int budget_calls = 0;
   std::unordered_set<uint64_t> decode_keys;
@@ -283,7 +280,7 @@ void test_split_and_positions() {
   // Layer-major sub-batches follow the plan; a pass no wider than the sub-batch runs pass-major.
   {
     const PrefillPassSplit split =
-        split_of(0, 10000, {3000, 9500}, HandPlanShape{10000, ManifestOrder::layer_by_layer, 1024, 4096});
+        split_of(0, 10000, {3000, 9500}, Shape{10000, ManifestOrder::layer_by_layer, 1024, 4096});
     Harness h(split);
     PrefillPricing pricing(h.in);
     check(pricing.ok() && h.built.size() == 4, "four passes built");
@@ -365,7 +362,7 @@ void test_fence_against_hand_and_independent_passes() {
   for (int k = 0; k < 3; ++k) {
     const ResourceManifest& pm = *pricing.manifest(k);
     const WalkResult wr = walk(pm, wp, pricing.walk_options());
-    PrefillStepSpeeds sp;
+    StepCosts sp;
     check(build_step_speeds_from_hardware(
               pm, h.hw, [&](int s, int r, int64_t c) { return work(pm, s, r, c); }, &sp, nullptr),
           "speeds built");
@@ -418,7 +415,7 @@ void test_single_pass_equals_one_walk() {
 
   const WalkOptions& opt = pricing.walk_options();
   const WalkResult wr = walk(m, wp, opt);
-  PrefillStepSpeeds sp;
+  StepCosts sp;
   build_step_speeds_from_hardware(m, h.hw, [&](int s, int r, int64_t c) { return work(m, s, r, c); }, &sp, nullptr);
   std::vector<uint8_t> dec(m.objects.size(), 0);
   for (size_t i = 0; i < m.objects.size(); ++i) dec[i] = h.decode_keys.count(m.objects[i].key) ? 1 : 0;
@@ -430,7 +427,7 @@ void test_single_pass_equals_one_walk() {
                             move_in_granule_bytes(sp.vmm, opt.held_granule_bytes), opt.pack_resident_weights_in_pool);
   t.move_in.ms = price_move_in_ms(t.move_in, sp);
   t.total_ms += t.move_in.ms;
-  const bool fits = check_hand_plan_fit(wr, m, PrefillBudgets{}, nullptr);
+  const bool fits = check_hand_plan_fit(wr, m, Limits{}, nullptr);
   const PrefillQuoteKeys old = keys_of(t, wr);
 
   for (int reuse = 0; reuse < 3; ++reuse) {
@@ -534,9 +531,9 @@ void test_budgets_and_refusals() {
   PrefillQuote loose;
   {
     Harness h(split);
-    h.in.budget_for_shape = [&](const HandPlanShape&) {
+    h.in.budget_for_shape = [&](const Shape&) {
       ++h.budget_calls;
-      return std::optional<PrefillBudgets>(PrefillBudgets{});
+      return std::optional<Limits>(Limits{});
     };
     PrefillPricing pricing(h.in);
     loose = pricing.quote(src);
@@ -547,9 +544,9 @@ void test_budgets_and_refusals() {
   {
     const PrefillPassSplit even = split_of(0, 10000, {}, plan_4096(10000));  // 4096/4096/1808
     Harness h(even);
-    h.in.budget_for_shape = [&](const HandPlanShape&) {
+    h.in.budget_for_shape = [&](const Shape&) {
       ++h.budget_calls;
-      return std::optional<PrefillBudgets>(PrefillBudgets{});
+      return std::optional<Limits>(Limits{});
     };
     PrefillPricing pricing(h.in);
     check(pricing.passes() == 3 && h.budget_calls == 2, "two distinct pass shapes, two questions");
@@ -561,10 +558,10 @@ void test_budgets_and_refusals() {
   // Each pass against its own shape's budget: only the 4096-row shape is one byte short.
   {
     Harness h(split);
-    h.in.budget_for_shape = [&](const HandPlanShape& s) {
-      PrefillBudgets b;
+    h.in.budget_for_shape = [&](const Shape& s) {
+      Limits b;
       b.device_bytes = s.rows == 4096 ? need1 - 1 : need1;
-      return std::optional<PrefillBudgets>(b);
+      return std::optional<Limits>(b);
     };
     PrefillPricing pricing(h.in);
     const PrefillQuote q = pricing.quote(src);
@@ -589,7 +586,7 @@ void test_budgets_and_refusals() {
     PrefillPricing tight(h.in);
     const PrefillQuote q = tight.quote(src);
     check(!q.feasible && q.fail_kind == ResidencyFailKind::vram && q.fail_pass == 1, "static budgets refuse too");
-    h.in.budgets = PrefillBudgets{};
+    h.in.budgets = Limits{};
     h.in.budgets.pinned_bytes = loose.pinned_peak_bytes - 1;
     PrefillPricing pinned(h.in);
     check(pinned.quote(src).fail_kind == ResidencyFailKind::pinned, "a pinned shortfall is named pinned");
@@ -597,8 +594,8 @@ void test_budgets_and_refusals() {
   // Refusals.
   {
     Harness h(split);
-    h.in.budget_for_shape = [](const HandPlanShape& s) {
-      return s.rows == 2904 ? std::nullopt : std::optional<PrefillBudgets>(PrefillBudgets{});
+    h.in.budget_for_shape = [](const Shape& s) {
+      return s.rows == 2904 ? std::nullopt : std::optional<Limits>(Limits{});
     };
     PrefillPricing pricing(h.in);
     const PrefillQuote q = pricing.quote(src);
@@ -608,7 +605,7 @@ void test_budgets_and_refusals() {
   }
   {
     Harness h(split);
-    h.in.budget_for_shape = [](const HandPlanShape&) -> std::optional<PrefillBudgets> {
+    h.in.budget_for_shape = [](const Shape&) -> std::optional<Limits> {
       throw std::runtime_error("budget probe failed");
     };
     PrefillPricing pricing(h.in);

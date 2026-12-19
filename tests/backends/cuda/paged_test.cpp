@@ -23,9 +23,7 @@
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
-#include "core/plan/pool_layout.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
+#include "core/plan/formula/footprint.h"
 #include "ops/ple/hash.h"
 
 #include <cuda_runtime.h>

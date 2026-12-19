@@ -28,13 +28,10 @@
 
 #include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hand_plan.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/prefill_passes.h"
-#include "core/plan/prefill_pricing.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/walk_projection.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/formula/footprint.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -267,7 +264,7 @@ struct Lanes {
   ResourceManifest m;
   WalkPlan wp;
   WalkResult wr;
-  PrefillStepSpeeds sp;
+  StepCosts sp;
 };
 
 Lanes lanes(std::vector<double> compute, double mapped_rate = 1000.0) {
@@ -297,7 +294,7 @@ void write_back_at(Lanes* l, size_t step, uint64_t bytes) {
 }
 
 PassTiming priced(const Lanes& l, std::vector<uint64_t> hosted) {
-  PrefillStepSpeeds sp = l.sp;
+  StepCosts sp = l.sp;
   sp.hosted_read_bytes = std::move(hosted);
   return price_walk_pass(l.m, l.wp, l.wr, sp);
 }
@@ -395,7 +392,7 @@ void test_replay() {
   Lanes l = lanes({1.0, 1.0, 1.0});
   l.wr.steps[1].pull_for_next.push_back(Piece{0, 0, 5000, 0});  // 5 ms, used by step 2
   const auto plain = propose_deeper_prefill_depth(l.m, l.wp, l.wr, l.sp, 3);
-  PrefillStepSpeeds sp = l.sp;
+  StepCosts sp = l.sp;
   sp.hosted_read_bytes = {0, 0, 1000};
   const auto hosted = propose_deeper_prefill_depth(l.m, l.wp, l.wr, sp, 3);
   check(plain && hosted && plain->pull_ahead == 2 && hosted->pull_ahead == 2, "both propose pulling two ahead");
@@ -482,8 +479,8 @@ ResourceManifest pass_manifest(int64_t pos, int rows, bool native, Ids* ids_out 
   return m;
 }
 
-HardwareSpeeds speeds() {
-  HardwareSpeeds s;
+HardwareProbe speeds() {
+  HardwareProbe s;
   s.pcie_h2d_bytes_per_ms = kH2d;
   s.pcie_d2h_bytes_per_ms = kH2d;
   s.stage_bytes_per_ms = double(5 * kMiB);
@@ -513,14 +510,14 @@ PrefillPassSplit split_of(int64_t begin, int64_t end, std::vector<int64_t> cuts)
   for (int64_t c : cuts) check(in.add_cut(c), "the cut is accepted");
   PrefillPassSplit s;
   std::string err;
-  check(PrefillPassSplit::make(in, HandPlanShape{int(end - begin), ManifestOrder::pass_by_pass, 0, 4096},
+  check(PrefillPassSplit::make(in, Shape{int(end - begin), ManifestOrder::pass_by_pass, 0, 4096},
                                PrefillPassLimitsReader{}, &s, &err) == PrefillSplitStatus::ok,
         "the split is made");
   return s;
 }
 
 struct Harness {
-  HardwareSpeeds hw = speeds();
+  HardwareProbe hw = speeds();
   std::unordered_set<uint64_t> decode_keys;
   PrefillPricingInputs in;
   Harness(const PrefillPassSplit& split, bool native, std::shared_ptr<const SessionKvGeometry> g) {
@@ -653,7 +650,7 @@ void test_streaming_against_independent_passes() {
   for (int k = 0; k < 3; ++k) {
     const ResourceManifest& pm = *pricing.manifest(k);
     const WalkResult wr = walk(pm, wp, pricing.walk_options());
-    PrefillStepSpeeds sp;
+    StepCosts sp;
     check(build_step_speeds_from_hardware(
               pm, h.hw, [&](int s, int r, int64_t c) { return work(pm, s, r, c); }, &sp, nullptr),
           "speeds built");

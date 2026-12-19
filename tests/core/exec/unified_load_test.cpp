@@ -11,7 +11,7 @@
 #include "core/interfaces/options.h"
 #include "core/os/env.h"
 #include "core/os/os.h"
-#include "core/plan/hand_plan.h"
+#include "core/plan/planner/binding.h"
 #include "core/resources/core_ledger.h"
 #include "core/session/session.h"
 #include "tests/common/check.h"
@@ -76,7 +76,8 @@ int main(int argc, char** argv) {
       check(sl.method == mode && sl.method_arg == bits && sl.strata_from == start,
             std::string(method) + " session method, precision and switch");
       for (const bool decode : {false, true}) {
-        auto work = e->make_unified_work_batch(decode ? 1 : 32, 0, decode);
+        auto work = e->work_batch(decode ? 1 : 32, 0);
+        if (decode) work.required_rows = work.program_rows();
         check(work.force_kv_indexed == forced && work.kv_draft == (bits != 0) &&
                   work.kv_indexer.has_value() == (bits != 0),
               std::string(method) + " indexer policy");
@@ -611,7 +612,7 @@ int main(int argc, char** argv) {
       check(s.init(&err), "session init for drafter check: " + err);
       check(e->model().drafters() > 0, "tiny model exposes MTP drafter");
       check(e->has_drafter(), "has_drafter() true when MTP active");
-      const plan::WorkBatch wb_on = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
+      const plan::WorkBatch wb_on = e->work_batch(1, 0, s.plan_session_id()).bind_program();
       const interfaces::SessionBinding sb_on = unified_session_binding(*e, s, 0);
       check(wb_on.speculation && wb_on.round_width == 3 && sb_on.speculation,
             "active drafter enables speculation and round_width");
@@ -625,7 +626,7 @@ int main(int argc, char** argv) {
       check(!e->has_drafter(), "has_drafter() false when drafter==none with model_->drafters() > 0");
       check(e->unified_decode_round_width() == 0,
             "unified_decode_round_width() == 0 when drafter==none with model_->drafters() > 0");
-      const plan::WorkBatch wb_off = e->make_unified_work_batch(1, 0, true, s.plan_session_id());
+      const plan::WorkBatch wb_off = e->work_batch(1, 0, s.plan_session_id()).bind_program();
       const interfaces::SessionBinding sb_off = unified_session_binding(*e, s, 0);
       check(!wb_off.speculation && wb_off.round_width == 0 && !sb_off.speculation,
             "drafter==none yields speculation==false and round_width==0 despite model_->drafters() > 0");
@@ -638,7 +639,7 @@ int main(int argc, char** argv) {
     eh0_opts.drafter = "none";
     eh0_opts.backend_options = "expert_hybrid=0";
     check(e->load(argv[1], eh0_opts, &err), "load tiny model with opt.drafter=none, expert_hybrid=0: " + err);
-    const plan::WorkBatch wb_eh0 = e->make_unified_work_batch(1, 0, true, 0);
+    const plan::WorkBatch wb_eh0 = e->work_batch(1, 0, 0).bind_program();
     check(!e->has_drafter() && !wb_eh0.speculation && wb_eh0.round_width == 0,
           "real load with opt.drafter=none yields speculation==false and round_width==0");
     check(!wb_eh0.allow_host_compute && !wb_eh0.force_host_compute,
@@ -647,7 +648,7 @@ int main(int argc, char** argv) {
     EngineOptions eh1_opts = eh0_opts;
     eh1_opts.backend_options = "expert_hybrid=1";
     check(e->load(argv[1], eh1_opts, &err), "load tiny model with expert_hybrid=1: " + err);
-    const plan::WorkBatch wb_eh1 = e->make_unified_work_batch(1, 0, true, 0);
+    const plan::WorkBatch wb_eh1 = e->work_batch(1, 0, 0).bind_program();
     check(wb_eh1.allow_host_compute && wb_eh1.force_host_compute,
           "cached expert_hybrid=1 sets allow_host_compute=true, force_host_compute=true");
   }
@@ -690,7 +691,7 @@ int main(int argc, char** argv) {
       exec::UnifiedExecutionLoop loop;
       loop.bind(e->make_unified_loop_context(s.plan_session_id(), 512), unified_session_binding(*e, s, 0));
 
-      plan::WorkBatch wb = e->make_unified_work_batch(512, 0, /*is_decode_round=*/false, s.plan_session_id());
+      plan::WorkBatch wb = e->work_batch(512, 0, s.plan_session_id());
       exec::PrefillPreview preview;
       preview.candidates = {
           {512, interfaces::ManifestOrder::pass_by_pass, 0, 128},

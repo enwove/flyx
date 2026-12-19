@@ -88,7 +88,7 @@ plan::WalkResult peak_fields(const plan::WalkResult& wr) {
   return p;
 }
 
-bool fits(const plan::WalkResult& peaks, const plan::PrefillBudgets& b) {
+bool fits(const plan::WalkResult& peaks, const plan::Limits& b) {
   static const interfaces::ResourceManifest kNoManifest;
   return plan::check_hand_plan_fit(peaks, kNoManifest, b, nullptr);
 }
@@ -109,7 +109,7 @@ uint64_t with_room(uint64_t limit, uint64_t room) {
 // The bound pass has the pass shape the plan's walk was solved for (its manifest request's pass, order and
 // sub-batch). A decode round's row count is the round's, not the layout's; a plan without a manifest is own only when
 // its hash, over its own shape, reproduced on the bound manifest.
-bool solved_pass_shape(const plan::UnifiedPlan& p, const interfaces::ManifestRequest& mr) {
+bool solved_pass_shape(const plan::Plan& p, const interfaces::ManifestRequest& mr) {
   if (p.phase == 1 || !p.manifest) return true;
   const interfaces::ManifestRequest& r = p.manifest_req;
   const int pass = (r.pass_rows > 0 && r.pass_rows < r.rows) ? r.pass_rows : r.rows;
@@ -122,7 +122,7 @@ bool solved_pass_shape(const plan::UnifiedPlan& p, const interfaces::ManifestReq
 // walk plan and manifest and changes only its shape.  The explicit origin is part of it: a manual plan and an
 // automatic twin with identical content project differently (moves_off completion), so the compile cache must
 // never serve one's bound walk for the other.
-uint64_t source_signature(const plan::UnifiedPlan& p, const plan::HandPlanShape& shape) {
+uint64_t source_signature(const plan::Plan& p, const plan::Shape& shape) {
   uint64_t h = mix(0x51ed27cbe1f00d5ull, p.walk_plan.keep.size());
   h = mix(h, uint64_t(p.manual_origin ? 1 : 0));
   h = mix(h, uint64_t(uint32_t(shape.rows)) | (uint64_t(uint32_t(shape.pass_rows)) << 32));
@@ -142,56 +142,15 @@ uint64_t source_signature(const plan::UnifiedPlan& p, const plan::HandPlanShape&
   return h;
 }
 
-interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::UnifiedPlan& p) {
-  const auto& shape = req.shape();
-  const bool decode = p.phase == 1;
-  const int pass_rows = (shape.pass_rows > 0 && shape.pass_rows < shape.rows) ? shape.pass_rows : shape.rows;
-  const int sub_rows = (shape.order == interfaces::ManifestOrder::layer_by_layer && shape.sub_rows > 0 &&
-                        shape.sub_rows < pass_rows)
-                           ? shape.sub_rows
-                           : 0;
-  const int rows = decode ? 1 : pass_rows;
-  const interfaces::ManifestOrder order = decode ? interfaces::ManifestOrder::pass_by_pass : shape.order;
-  const int sub = decode ? 0 : sub_rows;
-  const int64_t pos0 = std::max<int64_t>(req.work.pos_begin, 0);
-  const int64_t ctx = std::max<int64_t>(req.work.max_ctx, pos0 + std::max(req.work.rows, 1));
-  const bool kv_indexed = decode && p.kv_indexed;
-
-  interfaces::ManifestRequest mr;
-  if (req.bound_model && req.bound_model->valid()) {
-    mr = req.bound_model->make_request(rows, decode, order, sub, rows);
-  } else {
-    mr.phase = decode ? interfaces::ManifestPhase::decode : interfaces::ManifestPhase::prefill;
-    mr.order = order;
-    mr.rows = rows;
-    mr.pass_rows = rows;
-    mr.sub_rows = sub;
-    mr.session_id = req.work.session_id;
-    mr.round_rows = decode ? std::max(1, 1 + req.work.round_width) : 1;
-    mr.speculation = req.work.speculation;
-    mr.kv_fp8 = req.work.kv_fp8;
-    mr.kv_draft = req.work.kv_draft;
-    mr.expert_group = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
-    // A binding without a model tree is still the session's: its caches are sized on its geometry, never the static
-    // sizing in its place.
-    if (req.bound_model) mr.kv_geometry = req.bound_model->session.kv_geometry;
+interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::Plan& p) {
+  auto work = req.work;
+  work.required_rows = p.phase ? work.program_rows() : 0;
+  auto request = plan::manifest_request(work, req.shape(), req.bound_model, work.post_ctx(), p.kv_indexed);
+  if (p.phase && p.manifest && p.manifest_req.phase == interfaces::ManifestPhase::decode) {
+    request.pos_begin = p.manifest_req.pos_begin;
+    request.context = std::max(request.context, p.manifest_req.context);
   }
-  if (decode && p.manifest && p.manifest_req.phase == interfaces::ManifestPhase::decode) {
-    // Reuse the decode planner's active-bucket position so demand-paged resident_spans match and manifest_req_matches hits.
-    mr.pos_begin = p.manifest_req.pos_begin;
-    mr.context = std::max(ctx, p.manifest_req.context);
-  } else if (decode) {
-    const int dec_rows = std::max(1, 1 + req.work.round_width);
-    const int64_t bucket_end = req.work.decode_bucket_end(req.work.post_ctx(), ctx);
-    mr.pos_begin = (bucket_end < ctx) ? std::max<int64_t>(bucket_end - dec_rows, 1)
-                                      : std::max<int64_t>(ctx - dec_rows, 0);
-    mr.context = ctx;
-  } else {
-    mr.pos_begin = pos0;
-    mr.context = ctx;
-  }
-  mr.kv_indexed = kv_indexed;
-  return mr;
+  return request;
 }
 
 bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces::ManifestRequest& b) {
@@ -231,7 +190,7 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   return size_t(h);
 }
 
-PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
+PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, const plan::Plan& p,
                                                   const interfaces::ManifestRequest& mr,
                                                   uint64_t carried_prefill_bytes) const {
   CompileKey k;
@@ -464,7 +423,7 @@ void PlanAllocator::seed_last_decode_keys(const std::unordered_set<uint64_t>& re
   last_decode_resident_hash_ = plan::resident_key_hash(last_decode_resident_keys_);
 }
 
-void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st) const {
+void PlanAllocator::fill_decode_identity(plan::RealProbe* st) const {
   st->active_phase = active_phase_;
   st->active_kv_indexed = active_kv_indexed_;
   st->active_layout_hash = active_.layout_hash;
@@ -472,12 +431,12 @@ void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st) const {
   st->single_copy_experts = single_copy_experts_;
 }
 
-void PlanAllocator::fill_decode_identity(plan::RuntimeStateSnapshot* st, uint64_t session_id) const {
+void PlanAllocator::fill_decode_identity(plan::RealProbe* st, uint64_t session_id) const {
   fill_decode_identity(st);
   if (active_phase_ == 1) st->active_layout_hash = active_decode_layout_hash(session_id);
 }
 
-void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts) const {
+void PlanAllocator::fill_snapshot(plan::RealProbe* st, bool include_prefill_facts) const {
   if (!st) return;
   // Copies, not pointers: a publish swaps these sets (prepare's commit), so a snapshot that pointed at them would see
   // another state than the one it priced, or dangle after clear().
@@ -499,14 +458,14 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
   st->active_weights = active_weights_;
 }
 
-bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
+bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::Shape& shape,
                                       const plan::WalkResult& peaks, PreparedExecution* out,
                                       uint64_t* out_device_budget,
-                                      const std::optional<plan::PrefillBudgets>* prefetched) {
+                                      const std::optional<plan::Limits>* prefetched) {
   // No live budgets supplied (a mock, or a backend without memory facts): unchecked, and budget_checked says so.
   if (!req.budget_for_shape && !prefetched) return true;
-  const std::optional<plan::PrefillBudgets> queried = prefetched ? std::nullopt : req.budget_for_shape(shape);
-  const std::optional<plan::PrefillBudgets>& b = prefetched ? *prefetched : queried;
+  const std::optional<plan::Limits> queried = prefetched ? std::nullopt : req.budget_for_shape(shape);
+  const std::optional<plan::Limits>& b = prefetched ? *prefetched : queried;
   if (!b) {
     out->failure = PrepareFailure::rejected;
     out->error = "PlanAllocator::prepare: the live budgets of the pass (rows=" + std::to_string(shape.rows) +
@@ -532,7 +491,7 @@ bool PlanAllocator::try_active_decode(const AllocateRequest& req, PreparedExecut
   if (!out) return false;
   *out = {};
   if (!req.plan || !req.plan->ok || req.plan->phase != 1) return false;
-  const plan::UnifiedPlan& p = *req.plan;
+  const plan::Plan& p = *req.plan;
   out->phase = p.phase;
   out->layout_hash = p.layout_hash;
   out->shape = req.shape();
@@ -559,10 +518,10 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   PreparedExecution out;
   if (!req.plan || !req.plan->ok) {
     out.failure = PrepareFailure::rejected;
-    out.error = req.plan && !req.plan->error.empty() ? req.plan->error : "PlanAllocator::prepare: invalid UnifiedPlan";
+    out.error = req.plan && !req.plan->error.empty() ? req.plan->error : "PlanAllocator::prepare: invalid Plan";
     return out;
   }
-  const plan::UnifiedPlan& p = *req.plan;
+  const plan::Plan& p = *req.plan;
   out.phase = p.phase;
   out.layout_hash = p.layout_hash;
   out.shape = req.shape();
@@ -577,7 +536,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   // Query live prefill budgets once up front so carried_prefill_bytes enters both CompileKey and stream_arena
   // packing without calling budget_for_shape twice (decode rounds never query on the fast path).
   const bool prefetch_budget = (p.phase == 0 && req.budget_for_shape);
-  std::optional<plan::PrefillBudgets> prefetched_budget;
+  std::optional<plan::Limits> prefetched_budget;
   if (prefetch_budget) prefetched_budget = req.budget_for_shape(req.shape());
   const uint64_t carried_bytes = (p.phase == 0 && prefetched_budget) ? prefetched_budget->carried_prefill_bytes : 0;
 
@@ -665,7 +624,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     src.host_compute_keys = &p.host_compute_keys;
     src.off_gpu_keys = &p.off_gpu_keys;
     // A manual plan's rules with or without its manifest: without one they place the pass, with one they leave its
-    // residents' moves_off open to completion by key (walk_projection.h; UnifiedPlanner prices the same source).
+    // residents' moves_off open to completion by key (walk_projection.h; Planner prices the same source).
     // Manual is the plan's explicit origin, never inferred from its hand_plan content (an automatic winner may
     // carry an exported one; an all-default manual plan is still manual).
     src.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
@@ -901,7 +860,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     compiled.layout_hash =
         planners_layout ? p.layout_hash
                         : plan::pass_layout_hash(manifest, wp,
-                                                 plan::HandPlanShape{mr.rows, mr.order, mr.sub_rows, mr.pass_rows},
+                                                 plan::Shape{mr.rows, mr.order, mr.sub_rows, mr.pass_rows},
                                                  p.phase, req.active_classes_mask, mr.kv_indexed);
     // Every prefill pass: its budgets are live. A decode round: only a walk the planner did not choose (its own was
     // solved against the steady decode budgets, and a steady round must not query).

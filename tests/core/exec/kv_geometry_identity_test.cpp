@@ -2,7 +2,7 @@
 // The bound session's K/V geometry (SessionBinding::kv_geometry) through every runtime plan, projection and cache
 // (pure CPU, no CUDA): every manifest a step builds carries the session's own geometry, whatever the model tree (a tree
 // or none), the phase, the pass (a narrowed first pass included) or the request path (planner, allocator, rebalance);
-// UnifiedPlanner's decode layout and wide caches and PlanAllocator's compiled entries, seeds and bound state key by it, so
+// Planner's decode layout and wide caches and PlanAllocator's compiled entries, seeds and bound state key by it, so
 // sessions with the same session_id 0 and other geometries (the paged slots' owner, FLYX_PAGED_KV_OFF, another kv_cap
 // under one layout hash) never share a plan, a compiled walk or the fast path; an equal geometry under a new pointer
 // (a rebind) keeps every cache warm with one resolution and no publish; steady rounds resolve, build, query and
@@ -26,9 +26,9 @@
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/kv_geometry_key.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/planner/planner.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 #include "tests/common/exec_fixtures.h"
@@ -247,8 +247,8 @@ struct Harness {
   BuildLog log;
   ExpertHeatTable heat;
   flyx::test::StubModel model;
-  HardwareSpeeds speeds = flyx::test::default_test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe speeds = flyx::test::default_test_speeds();
+  Planner planner;
   PlanAllocator alloc;
   MockBackend mock;
   flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode);
@@ -269,7 +269,7 @@ struct Harness {
     c.model_name = "geo";
     c.snapshot_state = [this](const WorkBatch&) {
       ++snapshots;
-      RuntimeStateSnapshot st;
+      RealProbe st;
       st.budgets.device_bytes = 4096 * kMiB;
       st.budgets.pinned_bytes = 4096 * kMiB;
       st.budgets.ram_bytes = 8192 * kMiB;
@@ -277,9 +277,9 @@ struct Harness {
       st.min_shape_rows = 256;
       return st;
     };
-    c.budget_for_shape = [this](const HandPlanShape&) -> std::optional<PrefillBudgets> {
+    c.budget_for_shape = [this](const Shape&) -> std::optional<Limits> {
       ++budget_queries;
-      PrefillBudgets b;
+      Limits b;
       b.device_bytes = 4096 * kMiB;
       b.pinned_bytes = 4096 * kMiB;
       b.ram_bytes = 8192 * kMiB;
@@ -303,13 +303,13 @@ WorkBatch prompt(int rows, int64_t pos, uint64_t session_id = 0) {
   w.pos_begin = pos;
   w.max_ctx = kCtx;
   w.session_id = session_id;
-  w.is_decode_round = false;
+  w.required_rows = 0;
   return w;
 }
 
 WorkBatch round_at(int64_t pos, uint64_t session_id = 0) {
   WorkBatch w = prompt(1, pos, session_id);
-  w.is_decode_round = true;
+  w.required_rows = 1;
   return w;
 }
 
@@ -421,7 +421,7 @@ void test_treeless_requests_carry_geometry() {
   preq.speeds = &h.speeds;
   preq.budget_for_shape = c.budget_for_shape;
   preq.build_manifest = [&](const ManifestRequest& mr) { return h.model.resource_manifest(mr); };
-  const UnifiedPlan p = h.planner.plan(preq);
+  const Plan p = h.planner.plan(preq);
   if (!p.ok) std::fprintf(stderr, "treeless plan: %s\n", p.error.c_str());
   CHECK(p.ok && p.manifest_req.kv_geometry == off);
   AllocateRequest r;
@@ -601,7 +601,7 @@ void test_seed_keys_by_geometry() {
   preq.state = snapshot_runtime_state(c, preq.work);
   preq.speeds = &h.speeds;
   preq.build_manifest = [&](const ManifestRequest& mr) { return h.model.resource_manifest(mr); };
-  const UnifiedPlan home = h.planner.solve_decode_layout(preq, kPrompt + 1);
+  const Plan home = h.planner.plan(preq, flyx::plan::Planner::Capacity{kPrompt + 1});
   CHECK(home.ok && home.manifest_req.kv_geometry == owner);
   if (!home.ok) return;
 
@@ -701,7 +701,7 @@ void test_paged_kv_off_never_tries_indexed() {
     last_geo = mr.kv_geometry.get();
     return indexer_manifest(mr);
   };
-  const auto solve = [&](UnifiedPlanner& planner, const Geometry& g, std::optional<bool> force, bool active_indexed,
+  const auto solve = [&](Planner& planner, const Geometry& g, std::optional<bool> force, bool active_indexed,
                          bool use_cache) {
     const BoundModelTree bound = h.model.bind_session(binding(g));
     PlanRequest req;
@@ -713,46 +713,46 @@ void test_paged_kv_off_never_tries_indexed() {
     req.state.active_kv_indexed = active_indexed;
     req.speeds = &h.speeds;
     req.build_manifest = build;
-    return planner.solve_decode_layout(req, kPrompt + 1, use_cache);
+    return planner.plan(req, flyx::plan::Planner::Capacity{kPrompt + 1, use_cache});
   };
 
   // Unknown/owner geometry, forced indexed: tried once and selected.
   {
-    UnifiedPlanner planner;
+    Planner planner;
     const int before = indexed_builds;
-    const UnifiedPlan p = solve(planner, owner, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/false);
+    const Plan p = solve(planner, owner, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/false);
     if (!p.ok) std::fprintf(stderr, "owner forced indexed: %s\n", p.error.c_str());
     CHECK(p.ok && p.kv_indexed && indexed_builds == before + 1 && last_geo == owner.get());
   }
   // Arena homes alone are not OFF: an unknown-mode arena geometry is still tried and selected when forced.
   {
-    UnifiedPlanner planner;
+    Planner planner;
     const int before = indexed_builds;
-    const UnifiedPlan p = solve(planner, legacy_arena, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/false);
+    const Plan p = solve(planner, legacy_arena, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/false);
     CHECK(p.ok && p.kv_indexed && indexed_builds == before + 1 && last_geo == legacy_arena.get());
   }
   // Unknown/owner geometry, auto with an indexed layout still active: the indexed candidate is tried (the winner
   // between the two priced candidates is not asserted here; the attempt is the contract).
   {
-    UnifiedPlanner planner;
+    Planner planner;
     const int before = indexed_builds;
-    const UnifiedPlan p = solve(planner, owner, std::nullopt, /*active_indexed=*/true, /*use_cache=*/false);
+    const Plan p = solve(planner, owner, std::nullopt, /*active_indexed=*/true, /*use_cache=*/false);
     CHECK(p.ok && indexed_builds == before + 1 && last_geo == owner.get());
   }
   // Unknown/owner geometry, forced exact: never tried (unchanged).
   {
-    UnifiedPlanner planner;
+    Planner planner;
     const int before = indexed_builds;
-    const UnifiedPlan p = solve(planner, owner, /*force=*/false, /*active_indexed=*/false, /*use_cache=*/false);
+    const Plan p = solve(planner, owner, /*force=*/false, /*active_indexed=*/false, /*use_cache=*/false);
     CHECK(p.ok && !p.kv_indexed && indexed_builds == before);
   }
   // OFF geometry: forced indexed, auto over an active indexed layout, and forced exact all solve exact with no
   // paged indexed attempt at the builder -- even though the builder would have served one in full.
   for (const std::optional<bool> force :
        {std::optional<bool>(true), std::optional<bool>(std::nullopt), std::optional<bool>(false)}) {
-    UnifiedPlanner planner;
+    Planner planner;
     const int before = indexed_builds;
-    const UnifiedPlan p = solve(planner, off, force, /*active_indexed=*/true, /*use_cache=*/false);
+    const Plan p = solve(planner, off, force, /*active_indexed=*/true, /*use_cache=*/false);
     if (!p.ok) std::fprintf(stderr, "OFF force=%d: %s\n", force.has_value() ? int(*force) : -1, p.error.c_str());
     CHECK(p.ok && !p.kv_indexed && indexed_builds == before && last_geo == off.get());
     CHECK(p.manifest_req.kv_geometry == off);
@@ -762,19 +762,19 @@ void test_paged_kv_off_never_tries_indexed() {
   // differs) -> owner. The OFF solve is a miss (never the owner's indexed plan) with no indexed attempt, and the
   // owner's return is its own cached indexed plan with no build at all.
   {
-    UnifiedPlanner planner;
+    Planner planner;
     int before = indexed_builds;
-    const UnifiedPlan own1 = solve(planner, owner, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
+    const Plan own1 = solve(planner, owner, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
     CHECK(own1.ok && own1.kv_indexed && indexed_builds == before + 1);
     const uint64_t misses0 = planner.decode_layout_cache_misses(), hits0 = planner.decode_layout_cache_hits();
     before = indexed_builds;
     int builds_before = builds;
-    const UnifiedPlan off1 = solve(planner, off_same_homes, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
+    const Plan off1 = solve(planner, off_same_homes, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
     CHECK(off1.ok && !off1.kv_indexed && indexed_builds == before && builds == builds_before + 1);
     CHECK(planner.decode_layout_cache_misses() == misses0 + 1 && off1.layout_hash != own1.layout_hash);
     before = indexed_builds;
     builds_before = builds;
-    const UnifiedPlan own2 = solve(planner, owner, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
+    const Plan own2 = solve(planner, owner, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
     if (!own2.ok) std::fprintf(stderr, "owner again: %s\n", own2.error.c_str());
     CHECK(own2.ok && own2.kv_indexed && indexed_builds == before && builds == builds_before);
     CHECK(planner.decode_layout_cache_hits() == hits0 + 1 && own2.layout_hash == own1.layout_hash);
@@ -840,12 +840,12 @@ SessionBinding short_binding(const Geometry& g, int64_t session_capacity) {
 }
 
 WorkBatch engine_batch(int rows, int64_t pos, bool decode = false) {
-  WorkBatch w;  // as Engine::make_unified_work_batch makes it: the engine's global max_ctx
+  WorkBatch w;  // as Engine::work_batch makes it: the engine's global max_ctx
   w.rows = rows;
   w.pos_begin = pos;
   w.max_ctx = kEngineCtx;
   w.session_id = 0;
-  w.is_decode_round = decode;
+  w.required_rows = decode;
   return w;
 }
 
@@ -1034,13 +1034,13 @@ void test_treeless_load_seeds_owner_caches() {
 
   // Load decode layout (hreq, tree-less) -> the owner session's first steady solve (equal content, new pointer) hits it.
   uint64_t hits0 = h.planner.decode_layout_cache_hits(), misses0 = h.planner.decode_layout_cache_misses();
-  const UnifiedPlan home_load = h.planner.solve_decode_layout(home_req(&load_bound, dec_work), kPrompt + 1);
+  const Plan home_load = h.planner.plan(home_req(&load_bound, dec_work), flyx::plan::Planner::Capacity{kPrompt + 1});
   CHECK(home_load.ok && h.planner.decode_layout_cache_misses() == misses0 + 1 && h.planner.decode_layout_cache_hits() == hits0);
   if (!home_load.ok) return;
   const size_t builds = h.log.count();
   hits0 = h.planner.decode_layout_cache_hits();
   misses0 = h.planner.decode_layout_cache_misses();
-  const UnifiedPlan home_owner = h.planner.solve_decode_layout(home_req(&owner_bound, dec_work), kPrompt + 1);
+  const Plan home_owner = h.planner.plan(home_req(&owner_bound, dec_work), flyx::plan::Planner::Capacity{kPrompt + 1});
   CHECK(home_owner.ok && h.planner.decode_layout_cache_hits() == hits0 + 1 && h.planner.decode_layout_cache_misses() == misses0);
   CHECK(home_owner.layout_hash == home_load.layout_hash && h.log.count() == builds);
   CHECK(same_kv_geometry_content(home_owner.manifest_req.kv_geometry.get(), owner_copy.get()));
@@ -1051,15 +1051,15 @@ void test_treeless_load_seeds_owner_caches() {
     r.state.budgets.device_bytes -= 1;
     hits0 = h.planner.decode_layout_cache_hits();
     misses0 = h.planner.decode_layout_cache_misses();
-    const UnifiedPlan shrunk = h.planner.solve_decode_layout(r, kPrompt + 1);
+    const Plan shrunk = h.planner.plan(r, flyx::plan::Planner::Capacity{kPrompt + 1});
     CHECK(shrunk.ok && h.planner.decode_layout_cache_misses() == misses0 + 1 && h.planner.decode_layout_cache_hits() == hits0);
   }
   // OFF and short sessions, same everything else: their own geometries, their own misses.
   misses0 = h.planner.decode_layout_cache_misses();
-  const UnifiedPlan home_off = h.planner.solve_decode_layout(home_req(&off_bound, dec_work), kPrompt + 1);
+  const Plan home_off = h.planner.plan(home_req(&off_bound, dec_work), flyx::plan::Planner::Capacity{kPrompt + 1});
   CHECK(home_off.ok && home_off.manifest_req.kv_geometry == off_geo &&
         h.planner.decode_layout_cache_misses() == misses0 + 1);
-  const UnifiedPlan home_short = h.planner.solve_decode_layout(home_req(&short_bound, dec_work), kPrompt + 1);
+  const Plan home_short = h.planner.plan(home_req(&short_bound, dec_work), flyx::plan::Planner::Capacity{kPrompt + 1});
   CHECK(home_short.ok && home_short.manifest_req.kv_geometry == short_geo &&
         h.planner.decode_layout_cache_misses() == misses0 + 2);
 
@@ -1070,35 +1070,35 @@ void test_treeless_load_seeds_owner_caches() {
     r.budget_for_shape = c.budget_for_shape;
     return r;
   };
-  const UnifiedPlan pf_load = h.planner.plan(pf_req(&load_bound));
+  const Plan pf_load = h.planner.plan(pf_req(&load_bound));
   if (!pf_load.ok) std::fprintf(stderr, "treeless load prefill: %s\n", pf_load.error.c_str());
   CHECK(pf_load.ok && pf_load.phase == 0 && !pf_load.cache_hit);
   if (!pf_load.ok) return;
   const uint64_t wide_hits0 = h.planner.wide_cache_hits(), wide_misses0 = h.planner.wide_cache_misses();
-  const UnifiedPlan pf_owner = h.planner.plan(pf_req(&owner_bound));
+  const Plan pf_owner = h.planner.plan(pf_req(&owner_bound));
   CHECK(pf_owner.ok && pf_owner.cache_hit && h.planner.wide_cache_hits() == wide_hits0 + 1 &&
         h.planner.wide_cache_misses() == wide_misses0);
-  const UnifiedPlan pf_off = h.planner.plan(pf_req(&off_bound));
+  const Plan pf_off = h.planner.plan(pf_req(&off_bound));
   CHECK(pf_off.ok && !pf_off.cache_hit && pf_off.manifest_req.kv_geometry == off_geo);
 
   // A live budget under the stored plan's peaks: the wide entry is not served (a miss, re-solved), never reused.
   {
     PlanRequest r = pf_req(&owner_bound);
-    r.budget_for_shape = [](const HandPlanShape&) -> std::optional<PrefillBudgets> {
-      PrefillBudgets b;
+    r.budget_for_shape = [](const Shape&) -> std::optional<Limits> {
+      Limits b;
       b.device_bytes = 1;
       b.pinned_bytes = 1;
       b.ram_bytes = 1;
       return b;
     };
     const uint64_t wm0 = h.planner.wide_cache_misses();
-    const UnifiedPlan tiny = h.planner.plan(r);
+    const Plan tiny = h.planner.plan(r);
     CHECK(!tiny.cache_hit && h.planner.wide_cache_misses() == wm0 + 1);
   }
 
   // Load publishes (make_base_areq, tree-less): the load decode publish compiles under the load geometry, and the
   // owner session reuses that entry from the compile cache; OFF and short sessions compile their own.
-  const auto areq = [&](const BoundModelTree* bm, const plan::UnifiedPlan* p, const WorkBatch& w) {
+  const auto areq = [&](const BoundModelTree* bm, const plan::Plan* p, const WorkBatch& w) {
     AllocateRequest r;
     r.api = &h.api;
     r.bmodel = reinterpret_cast<flyx_bmodel*>(&h.mock);
@@ -1125,8 +1125,8 @@ void test_treeless_load_seeds_owner_caches() {
   // refused before the backend is touched, never bound unchecked.
   {
     AllocateRequest r = areq(&owner_bound, &pf_load, pf_work);
-    r.budget_for_shape = [](const HandPlanShape&) -> std::optional<PrefillBudgets> {
-      PrefillBudgets b;
+    r.budget_for_shape = [](const Shape&) -> std::optional<Limits> {
+      Limits b;
       b.device_bytes = 1;
       b.pinned_bytes = 1;
       b.ram_bytes = 1;
@@ -1210,19 +1210,19 @@ void test_hosted_quote_is_price_not_identity() {
     };
     auto steady = [&](const Geometry& g) {
       const BoundModelTree bound = h.model.bind_session(binding(g));
-      return h.planner.solve_decode_layout(request(bound, round_at(kPrompt)), kPrompt + 1);
+      return h.planner.plan(request(bound, round_at(kPrompt)), flyx::plan::Planner::Capacity{kPrompt + 1});
     };
     const uint64_t miss0 = h.planner.decode_layout_cache_misses(), hit0 = h.planner.decode_layout_cache_hits();
-    const UnifiedPlan p1 = steady(q1);
+    const Plan p1 = steady(q1);
     CHECK(p1.ok && h.planner.decode_layout_cache_misses() == miss0 + 1);
-    const UnifiedPlan p1_hit = steady(q1);
+    const Plan p1_hit = steady(q1);
     CHECK(p1_hit.ok && h.planner.decode_layout_cache_hits() == hit0 + 1 && p1_hit.exec_ms == p1.exec_ms);
-    const UnifiedPlan p2 = steady(q2);
+    const Plan p2 = steady(q2);
     CHECK(p2.ok && h.planner.decode_layout_cache_misses() == miss0 + 2);  // another quote: priced again, never p1's
     CHECK(p2.layout_hash == p1.layout_hash);                     // the same layout: nothing to bind again
     // One row past the (absent) dense prefix, once for both hosted visits.
     CHECK(std::abs((p2.exec_ms - p1.exec_ms) - (48000000.0 - 24000000.0) / h2d) < 1e-9 * (1.0 + p2.exec_ms));
-    const UnifiedPlan p3 = steady(q1_again);  // an equal quote under a new pointer: the first plan, by value
+    const Plan p3 = steady(q1_again);  // an equal quote under a new pointer: the first plan, by value
     CHECK(p3.ok && h.planner.decode_layout_cache_hits() == hit0 + 2 && p3.exec_ms == p1.exec_ms);
     // The interner gave q2 and q1_again q1's canonical geometry: the price never splits the physical identity.
     CHECK(h.planner.kv_geometry_resolutions() == 3);
@@ -1232,23 +1232,23 @@ void test_hosted_quote_is_price_not_identity() {
       return h.planner.plan(request(bound, prompt(kPrompt, 0)));
     };
     const uint64_t wmiss0 = h.planner.wide_cache_misses();
-    const UnifiedPlan w1 = wide(q1);
-    const UnifiedPlan w2 = wide(q2);
+    const Plan w1 = wide(q1);
+    const Plan w2 = wide(q2);
     if (!w1.ok || !w2.ok) std::fprintf(stderr, "hosted prompt: %s / %s\n", w1.error.c_str(), w2.error.c_str());
     CHECK(w1.ok && w2.ok && h.planner.wide_cache_misses() == wmiss0 + 2);
     // Every prompt row (no dense prefix stated) at the prompt quote, once: the passes' total and the time key alike.
     const double prompt_delta = double(kPrompt) * (4800000.0 - 2400000.0) / h2d;
     CHECK(std::abs((w2.total_cost_ms - w1.total_cost_ms) - prompt_delta) < 1e-9 * (1.0 + w2.total_cost_ms));
     CHECK(std::abs((w2.exec_ms - w1.exec_ms) - prompt_delta) < 1e-9 * (1.0 + w2.exec_ms));
-    const UnifiedPlan w1_again = wide(q1_again);
+    const Plan w1_again = wide(q1_again);
     CHECK(w1_again.ok && w1_again.cache_hit && w1_again.total_cost_ms == w1.total_cost_ms);
 
     // No hosted cache: the quote is no price, so neither plan nor cache entry moves with it.
     const Geometry pa = hosted(24000000, 2400000, KvHome::paged);
     const Geometry pb = hosted(48000000, 4800000, KvHome::paged);
-    const UnifiedPlan a = steady(pa);
+    const Plan a = steady(pa);
     const uint64_t hits = h.planner.decode_layout_cache_hits();
-    const UnifiedPlan b = steady(pb);
+    const Plan b = steady(pb);
     CHECK(a.ok && b.ok && h.planner.decode_layout_cache_hits() == hits + 1 && b.exec_ms == a.exec_ms);
   }
 

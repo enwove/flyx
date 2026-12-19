@@ -16,7 +16,7 @@
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/slot_owner.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/formula/footprint.h"
 
 #include <cuda_runtime.h>
 

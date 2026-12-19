@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// plan::walk (core/plan/resource_walk.h) on small synthetic manifests: the live set of each step by placement, the
+// plan::walk (core/plan/formula/footprint.h) on small synthetic manifests: the live set of each step by placement, the
 // pull, release and write-back lists, the peak step, and the gaps between uses.
 #include <algorithm>
 #include <limits>
@@ -7,11 +7,8 @@
 #include <string>
 #include <vector>
 
-#include "core/plan/hand_plan.h"
-#include "core/plan/piece_fifo.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
-#include "core/plan/use_timeline.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/formula/footprint.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -486,7 +483,7 @@ void arena_failures_refuse_the_walk() {
     err.clear();
     check(!plan::check_hand_plan_fit(bad, m, huge, huge, &err) && err.find(bad.error) != std::string::npos,
           "the device and pinned fit refuses an invalid walk and names its reason");
-    plan::PrefillBudgets b;
+    plan::Limits b;
     b.device_bytes = huge;
     b.pinned_bytes = huge;
     b.ram_bytes = huge;

@@ -5,7 +5,7 @@
 // producer-owned edges, and leaf-owned weights and scratch (sized via core/interfaces/op_sizing.h).
 //
 // Traversing a ModelTree emits a flat ResourceManifest (core/interfaces/resource_manifest.h) and target visit
-// summaries so the walk (core/plan/resource_walk.h) and paged executor below it stay unchanged.
+// summaries so the walk (core/plan/formula/footprint.h) and paged executor below it stay unchanged.
 #pragma once
 
 #include <algorithm>
@@ -601,9 +601,11 @@ struct SessionBinding {
   std::shared_ptr<const SessionKvGeometry> kv_geometry;
 };
 
+class Model;
 struct BoundModelTree {
   const ModuleNode* tree = nullptr;
   SessionBinding session;
+  const Model* model = nullptr;
 
   bool valid() const { return tree != nullptr; }
 

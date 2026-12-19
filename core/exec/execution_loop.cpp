@@ -43,8 +43,8 @@ void sync_session(const plan::WorkBatch& work, interfaces::SessionBinding* sessi
 }
 
 AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::BoundModelTree* bound_model,
-                                 const plan::UnifiedPlan* plan, const plan::WorkBatch& work,
-                                 const plan::RuntimeStateSnapshot& state, plan::BuildManifestForRequestFn build) {
+                                 const plan::Plan* plan, const plan::WorkBatch& work,
+                                 const plan::RealProbe& state, plan::BuildManifestForRequestFn build) {
   AllocateRequest areq;
   areq.api = ctx.api;
   areq.bmodel = ctx.bmodel;
@@ -66,10 +66,10 @@ AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::Bound
   return areq;
 }
 
-// Copy only the scalar fields read by UnifiedPlanner::active_decode() and PlanAllocator::try_active_decode(),
+// Copy only the scalar fields read by Planner::active_decode() and PlanAllocator::try_active_decode(),
 // avoiding hash-set and layer-vector copies on steady decode rounds.
-plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnapshot& src) {
-  plan::RuntimeStateSnapshot dst;
+plan::RealProbe copy_light_decode_state(const plan::RealProbe& src) {
+  plan::RealProbe dst;
   dst.budgets = src.budgets;
   dst.decode_budgets = src.decode_budgets;
   dst.active_classes_mask = src.active_classes_mask;
@@ -79,6 +79,8 @@ plan::RuntimeStateSnapshot copy_light_decode_state(const plan::RuntimeStateSnaps
   dst.pageable_weights_only = src.pageable_weights_only;
   dst.decode_streamed_weights = src.decode_streamed_weights;
   dst.decode_stream_all = src.decode_stream_all;
+  dst.decode_sessions = src.decode_sessions;
+  dst.weights_on_disk = src.weights_on_disk;
   return dst;
 }
 
@@ -111,11 +113,11 @@ bool split_may_read_limits(const plan::PrefillPassInputs& in) {
 
 }  // namespace
 
-plan::RuntimeStateSnapshot snapshot_runtime_state(const LoopContext& ctx, const plan::WorkBatch& work) {
-  plan::RuntimeStateSnapshot state;
+plan::RealProbe snapshot_runtime_state(const LoopContext& ctx, const plan::WorkBatch& work) {
+  plan::RealProbe state;
   if (ctx.snapshot_state) state = ctx.snapshot_state(work);
   // A prompt's solve prices with the host-tier facts its bind projects with (copied); a decode round copies none.
-  if (ctx.allocator) ctx.allocator->fill_snapshot(&state, /*include_prefill_facts=*/!work.is_decode_round);
+  if (ctx.allocator) ctx.allocator->fill_snapshot(&state, /*include_prefill_facts=*/!work.required_rows);
   return state;
 }
 
@@ -164,9 +166,9 @@ bool UnifiedExecutionLoop::matches_steady_decode(const plan::WorkBatch& work) co
          work.expert_group_size == steady_decode_.expert_group_size;
 }
 
-void UnifiedExecutionLoop::record_steady_decode(const plan::WorkBatch& work, const plan::RuntimeStateSnapshot& state) {
+void UnifiedExecutionLoop::record_steady_decode(const plan::WorkBatch& work, const plan::RealProbe& state) {
   steady_decode_.valid = false;
-  if (!work.is_decode_round || !ctx_.decode_state_epoch || !ctx_.allocator || ctx_.allocator->active_phase() != 1) {
+  if (!work.required_rows || !ctx_.decode_state_epoch || !ctx_.allocator || ctx_.allocator->active_phase() != 1) {
     return;
   }
   const uint64_t live_state_epoch = ctx_.decode_state_epoch();
@@ -201,7 +203,7 @@ void UnifiedExecutionLoop::record_steady_decode(const plan::WorkBatch& work, con
 }
 
 std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(const plan::WorkBatch& work) {
-  if (!bound() || !work.is_decode_round || ctx_.allocator->active_phase() != 1) return std::nullopt;
+  if (!bound() || !work.required_rows || ctx_.allocator->active_phase() != 1) return std::nullopt;
   sync_session(work, &bound_model_.session);
   drain_feedback(/*decode_round=*/true);
 
@@ -218,7 +220,7 @@ std::optional<PreparedExecution> UnifiedExecutionLoop::try_steady_decode_launch(
     preq.state = ctx_.snapshot_state(work);
   }
   ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
-  auto active = ctx_.planner->active_decode(preq, ctx_.allocator->active_decode_resident_hash(work.session_id));
+  auto active = ctx_.planner->plan(preq, flyx::plan::Planner::Lookup{ctx_.allocator->active_decode_resident_hash(work.session_id)});
   if (!active) return std::nullopt;
   PreparedExecution allocated;
   if (!ctx_.allocator->try_active_decode(
@@ -258,8 +260,8 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   // Keep BoundModelTree's SessionBinding synchronized with the active WorkBatch position & flags.
   sync_session(work, &bound_model_.session);
 
-  // Stage 0: drain asynchronously collected ExecutionMetrics into HardwareSpeeds.
-  drain_feedback(work.is_decode_round);
+  // Stage 0: drain asynchronously collected ExecutionMetrics into HardwareProbe.
+  drain_feedback(work.required_rows);
 
   // Stage 1: Read-only snapshot of live RuntimeState (current weights/KV layout + real VRAM/Pinned/RAM budgets).
   // Stage 2: Unified 2D offload planner — min [ move(R_cur -> P) + exec(P, work) + move(P -> decode_layout(post_ctx)) ].
@@ -268,7 +270,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   // A prompt's split: the solve prices and Stage 2b binds one split, so seq_limits any split of the solve may read are
   // read here, at most once, before the solve, and frozen into the work both see; none is read after the solve, and a
   // decode round reads none.  Inputs that do not describe the work's rows are refused before anything is solved.
-  const bool prompt_passes = work.prefill_passes && !work.is_decode_round;
+  const bool prompt_passes = work.prefill_passes && !work.required_rows;
   if (prompt_passes) {
     plan::PrefillPassInputs& in = *preq.work.prefill_passes;
     if (work.rows <= 0 || in.begin != work.pos_begin || in.end != work.pos_begin + int64_t(work.rows)) {
@@ -286,7 +288,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   // Check the steady decode fast path BEFORE invoking expensive snapshot_state() (which copies session_resident_keys_,
   // calls kv_pool_usage(), and locks ledger_) whenever decode_state_epoch confirms engine-owned decode state is steady.
   bool snapshot_taken = false;
-  if (launch_only && work.is_decode_round && ctx_.allocator->active_phase() == 1) {
+  if (launch_only && work.required_rows && ctx_.allocator->active_phase() == 1) {
     const bool reused_light = matches_steady_decode(work);
     if (reused_light) {
       preq.state = steady_decode_.light_state;
@@ -295,7 +297,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       snapshot_taken = true;
     }
     ctx_.allocator->fill_decode_identity(&preq.state, work.session_id);
-    if (auto active = ctx_.planner->active_decode(preq, ctx_.allocator->active_decode_resident_hash(work.session_id))) {
+    if (auto active = ctx_.planner->plan(preq, flyx::plan::Planner::Lookup{ctx_.allocator->active_decode_resident_hash(work.session_id)})) {
       PreparedExecution fast_exec;
       if (ctx_.allocator->try_active_decode(
               allocate_request(ctx_, &bound_model_, active.get(), work, preq.state, {}), &fast_exec)) {
@@ -329,21 +331,21 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   }
 
   // Capture shape-independent OS/driver memory facts once for this prefill prepare_step() scope so evaluating
-  // candidate shapes in UnifiedPlanner::plan() and binding the first pass only queries prefill_carried_workspace(sh).
-  PrefillBudgetScopeGuard prefill_budget_scope(ctx_.set_prefill_budget_scope, !work.is_decode_round);
+  // candidate shapes in Planner::plan() and binding the first pass only queries prefill_carried_workspace(sh).
+  PrefillBudgetScopeGuard prefill_budget_scope(ctx_.set_prefill_budget_scope, !work.required_rows);
 
   if (!snapshot_taken) {
     if (ctx_.snapshot_state) preq.state = ctx_.snapshot_state(work);
     snapshot_taken = true;
   }
-  const plan::RuntimeStateSnapshot& state = preq.state;
+  const plan::RealProbe& state = preq.state;
   const plan::BuildManifestForRequestFn build_manifest = manifest_builder(ctx_, bound_model_.session.kv_geometry);
-  ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/!work.is_decode_round);
+  ctx_.allocator->fill_snapshot(&preq.state, /*include_prefill_facts=*/!work.required_rows);
   preq.build_manifest = build_manifest;
   preq.reusable_tree_manifest = ctx_.reusable_tree_manifest;
   preq.estimate_step_work = ctx_.estimate_step_work;
   preq.budget_for_shape = ctx_.budget_for_shape;
-  preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
+  preq.hand_plan_override = work.required_rows ? nullptr : ctx_.hand_plan_override;
   preq.model_name = ctx_.model_name;
 
   if (preview) {
@@ -394,7 +396,7 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
       return out;
     }
     const plan::PrefillPass first = split.first();
-    if (first.narrowed || first.order != out.plan.shape.order) {
+    if (first.rows != out.plan.shape.rows || first.narrowed || first.order != out.plan.shape.order) {
       out.bound_shape = plan::prefill_pass_shape(first);
       preq.work.rows = first.rows;
       preq.work.prefill_passes.reset();
@@ -421,12 +423,12 @@ PreparedStep UnifiedExecutionLoop::prepare(const plan::WorkBatch& work, const pl
   }
   // The first swap also needs a solve. Until a swap has run, use the last decode solve
   // without charging it for the unrelated prefill-to-decode migration.
-  if (work.is_decode_round && !out.allocated.already_active && observed_swaps_ == 0)
+  if (work.required_rows && !out.allocated.already_active && observed_swaps_ == 0)
     publish_overhead_ms_ = out.plan_ms;
   if (out.plan.cache_hit && out.allocated.already_active) {
     ++steady_fast_path_hits_;
   }
-  if (work.is_decode_round) {
+  if (work.required_rows) {
     record_steady_decode(work, state);
   } else {
     steady_decode_.valid = false;
@@ -450,9 +452,9 @@ size_t UnifiedExecutionLoop::drain_feedback(bool decode_round) {
 }
 
 PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBatch& work,
-                                                             const plan::UnifiedPlan& solved,
+                                                             const plan::Plan& solved,
                                                              const plan::PrefillPass& pass) {
-  if (!bound() || !solved.ok || solved.phase != 0 || work.is_decode_round || pass.rows != work.rows ||
+  if (!bound() || !solved.ok || solved.phase != 0 || work.required_rows || pass.rows != work.rows ||
       pass.pos != work.pos_begin) {
     PreparedExecution out;
     out.failure = PrepareFailure::rejected;
@@ -462,7 +464,7 @@ PreparedExecution UnifiedExecutionLoop::prepare_prefill_pass(const plan::WorkBat
   sync_session(work, &bound_model_.session);
   steady_decode_.valid = false;
   // The allocator has its own live tier facts. Only the engine's masks and granule size enter a bind.
-  plan::RuntimeStateSnapshot state;
+  plan::RealProbe state;
   if (ctx_.snapshot_state) state = ctx_.snapshot_state(work);
   auto req = allocate_request(ctx_, &bound_model_, &solved, work, state,
                               manifest_builder(ctx_, bound_model_.session.kv_geometry));
@@ -512,7 +514,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   plan::PlanRequest preq;
   preq.bound_model = &bound_model_;
   preq.state = snapshot_runtime_state(ctx_, work);
-  const plan::RuntimeStateSnapshot& state = preq.state;
+  const plan::RealProbe& state = preq.state;
   preq.speeds = ctx_.speeds;
   preq.expert_heat = &preview_heat;
   preq.work = work;
@@ -523,7 +525,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(
   preq.model_name = ctx_.model_name;
 
   const int64_t post_ctx = work.post_ctx();
-  const plan::UnifiedPlan cand = ctx_.planner->solve_decode_layout(preq, post_ctx, /*use_cache=*/false);
+  const plan::Plan cand = ctx_.planner->plan(preq, flyx::plan::Planner::Capacity{post_ctx, /*use_cache=*/false});
   if (!cand.ok || cand.layout_hash == state.active_layout_hash) return {};
 
   // The solved layout owns its manifest, including the actual index mode and session binding.

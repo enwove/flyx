@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The unified prefill pass list (core/plan/prefill_passes.h): absolute positions, cuts kept or ending a pass, seq_limits
+// The unified prefill pass list (core/plan/planner/binding.h): absolute positions, cuts kept or ending a pass, seq_limits
 // read only where needed, explicit and backend caps, long passes past a fresh prefill's last cut, the cover checked
 // whole, the schedule's epoch, the pass projection keeping the source walk, and the same passes as the unified
 // prefill's own split before it was shared (pure CPU, no CUDA).
@@ -13,8 +13,8 @@
 #include <string>
 #include <vector>
 
-#include "core/plan/prefill_passes.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/planner/planner.h"
 #include "core/session/session.h"
 #include "flyx/backend_abi.h"
 
@@ -37,8 +37,8 @@ void check_impl(bool ok, const char* expr, int line) {
 
 #define CHECK(expr) check_impl(!!(expr), #expr, __LINE__)
 
-HandPlanShape shape(int rows, int pass_rows, ManifestOrder order = ManifestOrder::pass_by_pass, int sub = 0) {
-  HandPlanShape s;
+Shape shape(int rows, int pass_rows, ManifestOrder order = ManifestOrder::pass_by_pass, int sub = 0) {
+  Shape s;
   s.rows = rows;
   s.pass_rows = pass_rows;
   s.order = order;
@@ -94,7 +94,7 @@ std::vector<int64_t> pos_of(const std::vector<PrefillPass>& ps) {
   return r;
 }
 
-bool make_ok(const PrefillPassInputs& in, const HandPlanShape& sh, PrefillPassSplit* s,
+bool make_ok(const PrefillPassInputs& in, const Shape& sh, PrefillPassSplit* s,
              const PrefillPassLimitsReader& rd = {}) {
   std::string err;
   const PrefillSplitStatus st = PrefillPassSplit::make(in, sh, rd, s, &err);
@@ -220,7 +220,7 @@ void test_short_tail() {
   CHECK((rows_of(ps) == std::vector<int>{4096, 4}));
   CHECK(ps.size() == 2 && ps[0].order == ManifestOrder::layer_by_layer && ps[0].sub_rows == 1024);
   CHECK(ps.size() == 2 && ps[1].order == ManifestOrder::pass_by_pass && ps[1].sub_rows == 0 && ps[1].last);
-  const HandPlanShape tail = prefill_pass_shape(ps[1]);
+  const Shape tail = prefill_pass_shape(ps[1]);
   CHECK(tail.rows == 4 && tail.pass_rows == 4 && tail.order == ManifestOrder::pass_by_pass && tail.sub_rows == 0);
 
   // Past a fresh prefill's last cut whose last pass is longer than a round's rows, no pass is a round's rows or
@@ -373,7 +373,7 @@ void test_schedule_epoch() {
 // The pass's plan keeps the source walk whole; only the shape changes (the allocator's shape-change signal: the pass's
 // manifest request no longer equals the source's manifest_req).
 void test_projection_keeps_source_walk() {
-  UnifiedPlan solved;
+  Plan solved;
   solved.ok = true;
   solved.cache_hit = true;
   solved.layout_hash = 0xABCD;
@@ -395,7 +395,7 @@ void test_projection_keeps_source_walk() {
   const auto ps = all(s);
   CHECK(ps.size() == 3);
   if (ps.size() != 3) return;
-  const UnifiedPlan p0 = project_prefill_pass(solved, ps[0]);
+  const Plan p0 = project_prefill_pass(solved, ps[0]);
   CHECK(!p0.cache_hit && p0.ok);
   CHECK(p0.shape.rows == 3000 && p0.shape.pass_rows == 3000);
   CHECK(p0.shape.order == ManifestOrder::layer_by_layer && p0.shape.sub_rows == 1024);
@@ -405,7 +405,7 @@ void test_projection_keeps_source_walk() {
   CHECK(p0.manifest == solved.manifest && p0.layout_hash == 0xABCD);
   CHECK(p0.manifest_req.rows == 4096 && p0.manifest_req.pos_begin == 0);  // the source walk's request
   CHECK(p0.resident_keys == solved.resident_keys);
-  const UnifiedPlan p2 = project_prefill_pass(solved, ps[2]);
+  const Plan p2 = project_prefill_pass(solved, ps[2]);
   CHECK(p2.shape.rows == 2904 && p2.walk_plan.keep.size() == 3);
 }
 
@@ -418,7 +418,7 @@ struct OldPass {
 
 std::vector<OldPass> old_unified(int pos0, int n, const std::vector<int>& cuts, int align, bool snapshot,
                                  int explicit_chunk, int prefill_base, FreshPasses fresh, flyx_seq_limits lim,
-                                 const HandPlanShape& sh, bool* read_limits) {
+                                 const Shape& sh, bool* read_limits) {
   *read_limits = false;
   auto get_limits = [&]() -> const flyx_seq_limits& {
     *read_limits = true;
@@ -502,7 +502,7 @@ void test_same_passes_as_old_unified_split() {
     const int chunk = base;  // prefill_base
     if (align == 1 && chunk > FLYX_MAX_ROWS) fresh.last = fresh.cut + (n - 1 - fresh.cut) / chunk * chunk;
     const int remaining = n - reused;
-    const HandPlanShape sh =
+    const Shape sh =
         shape(remaining, pick({0, 512, 1000, 4096, 8192, 16384}),
               rng() % 2 ? ManifestOrder::layer_by_layer : ManifestOrder::pass_by_pass, pick({0, 256, 1024, 9000}));
 

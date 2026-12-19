@@ -5,7 +5,7 @@
 //       [--decode ROUND_ROWS] [--kv-draft] [--kv16] [--placement today|floor|resident] [--experts N] [--hold]
 //       [--gather-rows N] [--drafter FILE] --json OUT
 //
-// The walk (core/plan/resource_walk.h) goes through the manifest's steps in order under a placement:
+// The walk (core/plan/formula/footprint.h) goes through the manifest's steps in order under a placement:
 //   today     the CUDA backend's fixed placement: dense weights, K/V, head and drafter on the card, the
 //             first N experts of every layer resident (--experts, a multiple of the residency grid) and the others
 //             read in place from host memory, the embedding read from host memory, row results lent between producer
@@ -22,8 +22,8 @@
 
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/hand_plan.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/formula/footprint.h"
 #include "nlohmann/json.hpp"
 
 using namespace flyx;

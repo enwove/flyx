@@ -27,7 +27,7 @@
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/formula/footprint.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 #include "tests/common/tiny_vlm.h"

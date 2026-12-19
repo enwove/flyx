@@ -37,7 +37,7 @@
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/exec/plans.h"
-#include "core/plan/plans.h"
+#include "core/plan/planner/programs.h"
 #include "core/session/session.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -4746,7 +4746,7 @@ int main(int argc, char** argv) {
     check_zero_legacy(*plain, "zero-legacy guard (plain)");
     if (spec) check_zero_legacy(*spec, "zero-legacy guard (spec)");
 
-    // Unified --resource-plan-file (hand plan) guard: must route through UnifiedPlanner + PlanAllocator
+    // Unified --resource-plan-file (hand plan) guard: must route through Planner + PlanAllocator
     // and must reproduce plain greedy tokens bit-for-bit.
     if (!g["cases"].empty()) {
       const auto& c0 = g["cases"][0];

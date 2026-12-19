@@ -494,7 +494,7 @@ bool Generation::prefill(bool wait) {
   const bool use_unified_prefill = unified_active_;
   if (api_->prefetch_inputs && s_->seq() && pos_ < n_) {
     // Beat 2 of input preparation (core/exec/input_prep.h): the coming passes' token-table rows (PLE n-gram rows,
-    // embedding rows) read ahead before resource_lock, UnifiedPlanner::plan() and enter_prefill, so that the backend's
+    // embedding rows) read ahead before resource_lock, Planner::plan() and enter_prefill, so that the backend's
     // reads of what it keeps off the device overlap the planning, the publish and the passes before them.  A prompt
     // with images too: its placeholder tokens are the tokens prefill_ex gives the pass.
     input_prep::PassWindow w;
@@ -1013,7 +1013,7 @@ bool Generation::launch(RoundChoice round, bool masked, bool again) {
           unified_decode_bucket_pos_ > 0 ? unified_decode_bucket_pos_ : static_cast<int64_t>(s_->tokens().size());
       // Always the canonical decode rows=1, so speculative width changes (DSpark 1..7, lookup 3..15) keep the same
       // home: zero weight moves, no Gate 4 drift.
-      const exec::PreparedExecution prep = unified_loop_.prepare_decode_launch(unified_work_batch(1, dec_pos, true));
+      const exec::PreparedExecution prep = unified_loop_.prepare_decode_launch(work_batch(1, dec_pos).bind_program());
       if (!prep.ok) {
         fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
         return false;
@@ -1278,8 +1278,8 @@ namespace {
 // A step of `s`'s on `loop` (bound to `s`): the bound geometry is the loop's (sync_session never replaces it), so the
 // gate is the binding's own; the capacity is the session's actual layout, read from the session (no backend ask).
 plan::WorkBatch session_work_batch(Engine& e, const exec::UnifiedExecutionLoop& loop, const Session& s, int rows,
-                                   int64_t pos_begin, bool is_decode_round) {
-  return unified_session_work_batch(e.make_unified_work_batch(rows, pos_begin, is_decode_round, s.plan_session_id()),
+                                   int64_t pos_begin) {
+  return unified_session_work_batch(e.work_batch(rows, pos_begin, s.plan_session_id()),
                                     loop.bound_model().session.kv_geometry.get(), s.capacity());
 }
 
@@ -1295,8 +1295,8 @@ exec::PreparedStep prepare_decode_home(Engine& e, exec::UnifiedExecutionLoop& lo
 
 }  // namespace
 
-plan::WorkBatch Generation::unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const {
-  return session_work_batch(*e_, unified_loop_, *s_, rows, pos_begin, is_decode_round);
+plan::WorkBatch Generation::work_batch(int rows, int64_t pos_begin) const {
+  return session_work_batch(*e_, unified_loop_, *s_, rows, pos_begin);
 }
 
 interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin) {
@@ -1330,7 +1330,7 @@ bool publish_session_decode_home(Session& s, std::string* err) {
   const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});
   exec::UnifiedExecutionLoop loop;
   loop.bind(e->make_unified_loop_context(s.plan_session_id()), unified_session_binding(*e, s, int(live_pos)));
-  const exec::PreparedStep prep = prepare_decode_home(*e, loop, session_work_batch(*e, loop, s, 1, live_pos, true));
+  const exec::PreparedStep prep = prepare_decode_home(*e, loop, session_work_batch(*e, loop, s, 1, live_pos).bind_program());
   if (!prep.ok) {
     if (err) *err = prep.error.empty() ? "decode home: unified decode resource plan failed" : prep.error;
     return false;
@@ -1386,7 +1386,7 @@ bool Generation::ensure_batch_decode_home(std::string* err) {
       e_->plan_allocator().active_phase() == 1 &&
       e_->plan_allocator().has_active_decode_session(s_->plan_session_id())) {
     if (const auto prep = unified_loop_.try_steady_decode_launch(
-            unified_work_batch(1, unified_decode_bucket_pos_, true));
+            work_batch(1, unified_decode_bucket_pos_).bind_program());
         prep && prep->ok && prep->already_active) {
       e_->note_resource_phase(prep->phase);
       return true;
@@ -1400,7 +1400,7 @@ bool Generation::ensure_decode_home(std::string* err) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
+  const plan::WorkBatch dec_work = work_batch(1, live_pos).bind_program();
   const exec::PreparedStep prep = prepare_decode_home(*e_, unified_loop_, dec_work);
   if (!prep.ok) {
     if (err) *err = prep.error;
@@ -1409,7 +1409,7 @@ bool Generation::ensure_decode_home(std::string* err) {
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
-  // The home's round price (UnifiedPlan::exec_ms, at 1 + round_width rows): sampled rounds of that width reconcile it.
+  // The home's round price (Plan::exec_ms, at 1 + round_width rows): sampled rounds of that width reconcile it.
   unified_decode_predicted_ms_ = prep.plan.exec_ms;
   unified_decode_predicted_rows_ = 1 + std::max(0, dec_work.round_width);
   if (pending_rebalance_transfer_ms_) {
@@ -1463,7 +1463,7 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   const double rem_rounds_cap = (max_new_ > 0) ? (double(remaining_tok) / tok_per_round) : 0.0;
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
+  const plan::WorkBatch dec_work = work_batch(1, live_pos).bind_program();
   const plan::RebalanceEval ev =
       unified_loop_.evaluate_mid_decode_rebalance(dec_work, prefix, previous_routes_, rem_rounds_cap);
   if (ev.worth_swapping) {
@@ -1530,7 +1530,7 @@ exec::PreparedStep Generation::plan_remaining_prefill(int align, exec::PrefillPr
     const flyx_seq_limits lim = prefill_limits();
     return plan::PrefillPassLimits{lim.max_rows, lim.max_snap_lag};
   };
-  plan::WorkBatch work = unified_work_batch(std::max(1, n_ - pos_), pos_, false);
+  plan::WorkBatch work = work_batch(std::max(1, n_ - pos_), pos_);
   work.prefill_passes = unified_prefill_inputs(align);
   return unified_loop_.prepare_step(work, read_limits, preview);
 }
@@ -1566,7 +1566,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
   for (;;) {
     if (sched.split) {
       if (!sched.next(&pass)) return fail("unified prefill pass schedule exhausted", false);
-      const auto prep = unified_loop_.prepare_prefill_pass(unified_work_batch(pass.rows, pos_, false),
+      const auto prep = unified_loop_.prepare_prefill_pass(work_batch(pass.rows, pos_),
                                                            unified_prefill_plan_, pass);
       if (prep.ok) {
         if (!adopt(prep)) return false;
@@ -1587,7 +1587,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     // home-cache counters around the call, so the log below can say whether the decode layout seeded at load was hit. This
     // runs in the caller's resource_plan_mu_ critical section, as every solve does, so the plain counters cannot
     // move under the reads and no other solve interleaves the delta; nothing is read on any other step.
-    const plan::UnifiedPlanner* const home_planner =
+    const plan::Planner* const home_planner =
         (e_->options().verbose && !unified_prefill_plan_.ok) ? unified_loop_.context().planner : nullptr;
     const uint64_t home_hits_before = home_planner ? home_planner->decode_layout_cache_hits() : 0;
     const uint64_t home_misses_before = home_planner ? home_planner->decode_layout_cache_misses() : 0;
@@ -1666,12 +1666,12 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
 
   // The kernel width is the slice the pass was lowered with (a layer-major pass's sub-batch); the placement is the
   // solve it ran under.  Mapped reads or CPU cold experts put PCIe/CPU time inside the kernels' window.
-  const plan::HandPlanShape& shape =
+  const plan::Shape& shape =
       unified_prefill_pass_shape_.rows > 0 ? unified_prefill_pass_shape_ : unified_prefill_plan_.shape;
   const int slice = (shape.order == interfaces::ManifestOrder::layer_by_layer && shape.sub_rows > 0)
                         ? std::min(rows, shape.sub_rows)
                         : rows;
-  const plan::UnifiedPlan& placed = unified_prefill_plan_;
+  const plan::Plan& placed = unified_prefill_plan_;
   bool host_in_kernels = placed.walk_result.host_read_total > 0 || !placed.host_compute_keys.empty();
   for (const interfaces::ObjectLocation loc : placed.object_locations) {
     host_in_kernels = host_in_kernels || loc == interfaces::ObjectLocation::host_read ||
@@ -1699,7 +1699,7 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
     m.host_read_bytes = double(unified_prefill_host_read_bytes_);
     unified_prefill_predicted_ms_ = 0.0;  // reconciled once
   }
-  // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
+  // Every window as the backend separated it; HardwareProbe::ingest decides which ran their resource alone.
   m.h2d_bytes = pt.h2d_bytes;
   m.h2d_ms = pt.h2d_ms;
   m.d2h_bytes = pt.d2h_bytes;
@@ -1735,7 +1735,7 @@ void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, doub
   }
   // The round's reads by where they happen, from the step work model over the active decode placement: resident,
   // offloaded (weights or K/V read in place from host memory), CPU-cold and multi-row (speculative) rounds alike, for
-  // HardwareSpeeds' round regression (which fits only the rates the samples identify).  None where the reads are not
+  // HardwareProbe' round regression (which fits only the rates the samples identify).  None where the reads are not
   // the model's to say: a K/V indexer's partial reads or a low-bit K/V copy.
   const plan::ExactStepWorkModel* sw = e_->step_work_model();
   const flyx_seq_size& seq = s_->bytes();

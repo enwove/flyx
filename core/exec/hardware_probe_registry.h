@@ -7,8 +7,7 @@
 
 #include "core/interfaces/hardware_metrics.h"
 #include "core/interfaces/model.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/step_work.h"
+#include "core/plan/formula/rates.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::exec {
@@ -23,6 +22,6 @@ struct HardwareProbeRequest {
   std::string cache_dir;
 };
 
-plan::HardwareSpeeds probe_hardware(const HardwareProbeRequest& req, bool* cached = nullptr);
+plan::HardwareProbe probe_hardware(const HardwareProbeRequest& req, bool* cached = nullptr);
 
 }  // namespace flyx::exec

@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The device stage a decode round copies its routed pageable expert groups through (plain C++, no vendor headers):
-// the one formula the planner prices (core/plan/pageable_stage.h) and the backend sizes its buffer by
+// the one formula the planner prices (core/plan/formula/footprint.h) and the backend sizes its buffer by
 // (backends/cuda/runtime/paged/pageable_stage.h), so the bytes a plan is admitted with are the bytes the publish takes.
 //
 // A layer whose expert groups the decode plan left in pageable host RAM (host_read, HostTier::pageable) cannot read

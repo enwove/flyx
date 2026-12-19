@@ -10,8 +10,8 @@
 #include <string>
 
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/planner.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -80,8 +80,8 @@ ResourceManifest build_manifest(const ManifestRequest& req, bool tied) {
   return m;
 }
 
-HardwareSpeeds speeds() {
-  HardwareSpeeds sp;
+HardwareProbe speeds() {
+  HardwareProbe sp;
   sp.pcie_h2d_bytes_per_ms = 25.0e6;
   sp.pcie_d2h_bytes_per_ms = 25.0e6;
   sp.stage_bytes_per_ms = 15.0e6;
@@ -102,20 +102,20 @@ struct Placement {
 };
 
 Placement place(bool tied, uint64_t device_bytes) {
-  const HardwareSpeeds sp = speeds();
+  const HardwareProbe sp = speeds();
   PlanRequest req;
   req.speeds = &sp;
   req.build_manifest = [tied](const ManifestRequest& mr) { return build_manifest(mr, tied); };
   req.work.rows = 1;
   req.work.pos_begin = 1024;
   req.work.max_ctx = 4096;
-  req.work.is_decode_round = true;
+  req.work.required_rows = 1;
   req.state.budgets.device_bytes = device_bytes;
   req.state.budgets.pinned_bytes = 8192 * kMiB;
   req.state.budgets.ram_bytes = 16384 * kMiB;
   req.state.active_classes_mask = ~0u;
-  UnifiedPlanner planner;
-  const UnifiedPlan p = planner.solve_decode_layout(req, 1024, false);
+  Planner planner;
+  const Plan p = planner.plan(req, flyx::plan::Planner::Capacity{1024, false});
   Placement out;
   if (!p.ok || p.layers.size() != size_t(kLayers) + 2) return out;
   out.ok = true;

@@ -4,7 +4,7 @@
 // planned_host_pageable), each copied to the next 256-byte boundary of one model-wide buffer that every layer of the
 // round reuses in turn (stream-ordered: a layer's copies follow the previous layer's kernels on the round's stream).
 // The formula is core/interfaces/pageable_stage.h's, the one the planner prices a decode plan's stage by
-// (core/plan/pageable_stage.h).  Plain C++: tested without a GPU (tests/backends/cuda/prefill_resources_test.cpp).
+// (core/plan/formula/footprint.h).  Plain C++: tested without a GPU (tests/backends/cuda/prefill_resources_test.cpp).
 //
 // The buffer is the bound decode plan's: its publish sizes it to the largest layer's bound for the widest round a
 // lowered plan runs (bind_paged_weights, hold_pageable_stage), every executable publish gives it back first

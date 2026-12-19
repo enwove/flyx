@@ -447,7 +447,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   bool any_cpu_decode_model = false;
   bool any_host_changed = false;
   // The pageable expert stage this plan's rounds take (pageable_stage.h): the largest layer's bound for the widest
-  // round a lowered plan runs, as the planner priced it (core/plan/pageable_stage.h).  set_resource_plan holds
+  // round a lowered plan runs, as the planner priced it (core/plan/formula/footprint.h).  set_resource_plan holds
   // prefill_mu, which guards round_plan_rows.
   const int widest_round = m->round_plan_rows.empty() ? 0 : *m->round_plan_rows.rbegin();
   const int stage_rows = std::max({rt.plan_rows(), widest_round, 1});

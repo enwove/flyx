@@ -15,9 +15,9 @@
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/prefill_passes.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/planner/planner.h"
 #include "flyx/backend_abi.h"
 
 namespace {
@@ -163,8 +163,8 @@ int mock_enter_decode(flyx_bmodel* bm, const flyx_res_pass_plan* plan) {
 
 const char* mock_last_error() { return "mock"; }
 
-HardwareSpeeds test_speeds() {
-  HardwareSpeeds sp;
+HardwareProbe test_speeds() {
+  HardwareProbe sp;
   sp.pcie_h2d_bytes_per_ms = 24.0 * 1e6;
   sp.pcie_d2h_bytes_per_ms = 22.0 * 1e6;
   sp.stage_bytes_per_ms = 14.0 * 1e6;
@@ -179,8 +179,8 @@ HardwareSpeeds test_speeds() {
 
 struct Fixture {
   TinyModel model;
-  HardwareSpeeds speeds = test_speeds();
-  UnifiedPlanner planner;
+  HardwareProbe speeds = test_speeds();
+  Planner planner;
   PlanAllocator alloc;
   MockBackend mock;
   flyx_backend_api api{};
@@ -204,7 +204,7 @@ struct Fixture {
     ctx.speeds = &speeds;
     ctx.model_name = "tiny_moe";
     ctx.snapshot_state = [](const WorkBatch&) {
-      RuntimeStateSnapshot st;
+      RealProbe st;
       st.budgets.device_bytes = 4096 * kMiB;
       st.budgets.pinned_bytes = 4096 * kMiB;
       st.budgets.ram_bytes = 8192 * kMiB;
@@ -321,7 +321,7 @@ void test_refused_before_bind_and_lazy_limits() {
   CHECK(!prep.ok && prep.failure == PrepareFailure::rejected && f.mock.calls == calls);
   // A decode round ignores a pass list and builds nothing for it.
   WorkBatch dec = f.prompt(6000, 6001);
-  dec.is_decode_round = true;
+  dec.required_rows = 1;
   dec.prefill_passes = in;
   prep = f.loop.prepare_step(dec);
   CHECK(!prep.passes);
@@ -336,9 +336,9 @@ void test_limits_frozen_before_solve() {
   int budget_queries = 0;
   {
     LoopContext ctx = f.loop.context();
-    ctx.budget_for_shape = [&](const HandPlanShape&) -> std::optional<PrefillBudgets> {
+    ctx.budget_for_shape = [&](const Shape&) -> std::optional<Limits> {
       ++budget_queries;
-      PrefillBudgets b;
+      Limits b;
       b.device_bytes = 4096 * kMiB;
       b.pinned_bytes = 4096 * kMiB;
       b.ram_bytes = 8192 * kMiB;
@@ -409,7 +409,7 @@ void test_limits_frozen_before_solve() {
   // A decode round reads nothing and builds no split.
   const uint64_t planned = f.loop.steps_planned();
   WorkBatch dec = f.prompt(6000, 6001);
-  dec.is_decode_round = true;
+  dec.required_rows = 1;
   dec.prefill_passes = in;
   np = f.loop.prepare_step(dec, reader);
   CHECK(reads == r0 + 1 && !np.passes);

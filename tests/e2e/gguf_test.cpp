@@ -51,7 +51,7 @@
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/exec/plans.h"
-#include "core/plan/plans.h"
+#include "core/plan/planner/programs.h"
 #include "flyx/backend_abi.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"

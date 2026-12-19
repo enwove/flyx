@@ -23,8 +23,8 @@
 
 #include "core/exec/plan_allocator.h"
 #include "core/interfaces/resource_manifest.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/footprint.h"
+#include "core/plan/planner/planner.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 #include "tests/common/exec_fixtures.h"
@@ -43,11 +43,11 @@ constexpr const char* kMockDiagnostic = "mock set_resource_plan refused (diagnos
 
 // A planner-shaped plan carrying its manifest, request and walk as the planner's solves do (attach_solved), or —
 // with_manifest=false — only its walk plan (decisions by key, projected onto the manifest prepare builds).
-UnifiedPlan make_plan(int phase, int rows, const std::vector<int>& resident_experts, uint64_t layout_hash,
+Plan make_plan(int phase, int rows, const std::vector<int>& resident_experts, uint64_t layout_hash,
                       bool with_manifest = true) {
   const ManifestRequest mr = flyx::test::solved_manifest_request(phase, rows, kCtx);
   const ResourceManifest m = flyx::test::build_tiny_moe_manifest(mr);
-  UnifiedPlan p;
+  Plan p;
   p.ok = true;
   p.phase = phase;
   p.layout_hash = layout_hash;
@@ -102,7 +102,7 @@ struct Fixture {
   flyx_backend_api api = flyx::test::make_mock_resource_api(mock_enter_prefill, mock_enter_decode, mock_last_error);
   PlanAllocator alloc;
   // An AllocateRequest as make_base_areq builds it: the budget query reaches only a real prefill bind.
-  AllocateRequest req(const UnifiedPlan* p, bool include_lent,
+  AllocateRequest req(const Plan* p, bool include_lent,
                       const BudgetForShapeQueryFn& budget_for_shape = {}) {
     AllocateRequest r;
     r.api = &api;
@@ -111,7 +111,7 @@ struct Fixture {
     r.work.rows = p->phase == 1 ? 1 : std::max(p->shape.rows, 1);
     r.work.pos_begin = 0;
     r.work.max_ctx = kCtx;
-    r.work.is_decode_round = p->phase == 1;
+    r.work.required_rows = p->phase == 1;
     r.include_lent_in_arena = include_lent;
     if (p->phase == 0) r.budget_for_shape = budget_for_shape;
     r.build_manifest = [](const ManifestRequest& mr) { return flyx::test::build_tiny_moe_manifest(mr); };
@@ -131,7 +131,7 @@ struct LoadOutcome {
 // call), prepare the prefill with the live budget query, and publish decode layout (enter_decode, no budget query)
 // only as the fallback for a prepare refused before the backend was touched. backend_unknown fails at once, keeping
 // the failing prepare's diagnostic and publishing nothing further.
-LoadOutcome load_into_prefill(Fixture& f, const UnifiedPlan& home, const UnifiedPlan& pf,
+LoadOutcome load_into_prefill(Fixture& f, const Plan& home, const Plan& pf,
                               const BudgetForShapeQueryFn& budget_for_shape) {
   LoadOutcome out;
   f.alloc.seed_last_decode_keys(home.resident_keys);
@@ -158,12 +158,12 @@ LoadOutcome load_into_prefill(Fixture& f, const UnifiedPlan& home, const Unified
   return out;
 }
 
-UnifiedPlan home_plan() { return make_plan(1, 1, {0, 1}, 0xB0BE); }
+Plan home_plan() { return make_plan(1, 1, {0, 1}, 0xB0BE); }
 
 // A multi-pass load prefill solve: rows over the whole target, pass_rows the width each pass (and the first
 // binding) runs.
-UnifiedPlan load_prefill_plan() {
-  UnifiedPlan pf = make_plan(0, 4096, {0, 1}, 0x10AD);
+Plan load_prefill_plan() {
+  Plan pf = make_plan(0, 4096, {0, 1}, 0x10AD);
   pf.shape.rows = 16384;
   pf.shape.pass_rows = 4096;
   return pf;
@@ -172,8 +172,8 @@ UnifiedPlan load_prefill_plan() {
 // Healthy: seed decode keys in core then enter_prefill (phase 0); the budget is queried once, for the plan's shape.
 void test_healthy_load() {
   Fixture f;
-  const UnifiedPlan home = home_plan();
-  const UnifiedPlan pf = load_prefill_plan();
+  const Plan home = home_plan();
+  const Plan pf = load_prefill_plan();
   BudgetProbe probe;
   probe.answer = device_budget(1ull << 40);
   const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());
@@ -189,8 +189,8 @@ void test_healthy_load() {
 // is touched (no enter_prefill) and the load falls back to decode layout — whose bind gets no budget query.
 void test_live_shrink_refuses_prefill() {
   Fixture f;
-  const UnifiedPlan home = home_plan();
-  const UnifiedPlan pf = load_prefill_plan();
+  const Plan home = home_plan();
+  const Plan pf = load_prefill_plan();
   BudgetProbe probe;
   probe.answer = device_budget(1);  // would refuse anything checked
   const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());
@@ -205,8 +205,8 @@ void test_live_shrink_refuses_prefill() {
 // the decode fallback runs, as for any other rejected (side-effect-free) refusal.
 void test_unknown_budget_refuses_prefill() {
   Fixture f;
-  const UnifiedPlan home = home_plan();
-  const UnifiedPlan pf = load_prefill_plan();
+  const Plan home = home_plan();
+  const Plan pf = load_prefill_plan();
   BudgetProbe probe;
   probe.answer = std::nullopt;
   const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());
@@ -221,8 +221,8 @@ void test_unknown_budget_refuses_prefill() {
 void test_prefill_backend_unknown_stops() {
   Fixture f;
   f.mock.fail_on_call = 1;  // the prefill publish fails
-  const UnifiedPlan home = home_plan();
-  const UnifiedPlan pf = load_prefill_plan();
+  const Plan home = home_plan();
+  const Plan pf = load_prefill_plan();
   BudgetProbe probe;
   probe.answer = device_budget(1ull << 40);
   const LoadOutcome out = load_into_prefill(f, home, pf, probe.fn());

@@ -20,9 +20,8 @@
 
 #include "core/interfaces/model_tree.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/hand_plan.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/formula/footprint.h"
 #include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"

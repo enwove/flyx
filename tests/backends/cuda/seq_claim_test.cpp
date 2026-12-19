@@ -38,7 +38,7 @@
 #include "core/exec/seq_geometry.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/formula/footprint.h"
 #include "models/model.h"
 #include "tests/common/check.h"
 

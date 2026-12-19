@@ -120,7 +120,7 @@ class Model {
   // Zero-copy session binding: attaches per-session Scope::Session state (KV, 2-bit draft, recurrent state) to this
   // model's immutable object tree so planner, walk, and executor see one uniform object graph.
   BoundModelTree bind_session(const SessionBinding& session) const {
-    return BoundModelTree{model_tree(), session};
+    return BoundModelTree{model_tree(), session, this};
   }
 };
 

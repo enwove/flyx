@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// PlanAllocator: compiles a UnifiedPlan into a backend-ready FlatResourcePlan (walk + StreamArena static packing,
+// PlanAllocator: compiles a Plan into a backend-ready FlatResourcePlan (walk + StreamArena static packing,
 // zero in-pass VMM), caches compiled plans across rounds/requests, and applies incremental resident delta updates
 // through flyx_backend_api::set_resource_plan (leveraging PagedRuntime's shared pre-mapped phase pool).
 //
@@ -8,7 +8,7 @@
 // external publish (invalidate()) and clear() make them unknown. A prepare() refused before the backend was called
 // leaves them as they were.
 //
-// The bound walk plan is plan::project_pass_walk_plan's (core/plan/walk_projection.h) over the pass's own manifest:
+// The bound walk plan is plan::project_pass_walk_plan's (core/plan/planner/binding.h) over the pass's own manifest:
 // the plan's decisions by stable key (never by position or count), completed with the session's host-tier facts, and
 // walked under plan::pass_walk_options. Every prefill bind (a fresh publish, a cache hit, a reused planner walk, a
 // projection, a re-tier, and the fast path of a prefill pass) is checked against the live budgets of its actual shape
@@ -34,12 +34,9 @@
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
-#include "core/plan/kv_geometry_key.h"
-#include "core/plan/pool_layout.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
-#include "core/plan/unified_planner.h"
-#include "core/plan/walk_projection.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/formula/footprint.h"
+#include "core/plan/planner/planner.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::exec {
@@ -48,7 +45,7 @@ struct AllocateRequest {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bmodel = nullptr;
   const interfaces::BoundModelTree* bound_model = nullptr;
-  const plan::UnifiedPlan* plan = nullptr;
+  const plan::Plan* plan = nullptr;
   plan::WorkBatch work;
   uint32_t active_classes_mask = ~0u;
   std::optional<plan::VmmCostModel> vmm_cost;
@@ -65,8 +62,8 @@ struct AllocateRequest {
   // at load time so speculative high-zone retention never overshoots committed session VRAM).
   uint64_t device_budget_ceiling_bytes = 0;
   // Only the bound shape changes between passes. All decisions belong to the original immutable solve.
-  std::optional<plan::HandPlanShape> pass_shape;
-  const plan::HandPlanShape& shape() const { return pass_shape ? *pass_shape : plan->shape; }
+  std::optional<plan::Shape> pass_shape;
+  const plan::Shape& shape() const { return pass_shape ? *pass_shape : plan->shape; }
 };
 
 // How a prepare() that did not succeed left the backend.
@@ -88,7 +85,7 @@ struct PreparedExecution {
   int missing_objects = 0;      // objects of the bound manifest no plan decision named (placed by their kind's rule)
   int phase = 0;                // 0 = streamed/wide pass, 1 = steady/decode
   uint64_t layout_hash = 0;     // the bound layout: the plan's own hash, or plan::pass_layout_hash of the bound walk
-  plan::HandPlanShape shape;    // the plan's shape (a projected pass: the shape the caller asked for)
+  plan::Shape shape;    // the plan's shape (a projected pass: the shape the caller asked for)
   std::vector<uint64_t> host_read_keys;
   uint32_t out_active_classes_mask = 0;
   std::string error;
@@ -141,14 +138,14 @@ class PlanAllocator {
                                const std::vector<uint64_t>* actual_obj_bytes = nullptr);
   void seed_last_decode_keys(const std::unordered_set<uint64_t>& resident_keys);
 
-  // The single producer of every allocator-owned RuntimeStateSnapshot field (active phase/layout/layers, host tiers,
+  // The single producer of every allocator-owned RealProbe field (active phase/layout/layers, host tiers,
   // previous decode keys, active_weights). active_weights is shared, never copied.  include_prefill_facts: also copy
   // the session's pinned and other-phase off-GPU keys (the HostTierFacts prepare projects a pass with) by value, for a
   // prompt's solve; otherwise they are left empty, never copied (a decode round).
-  void fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts = false) const;
+  void fill_snapshot(plan::RealProbe* st, bool include_prefill_facts = false) const;
 
-  void fill_decode_identity(plan::RuntimeStateSnapshot* st) const;
-  void fill_decode_identity(plan::RuntimeStateSnapshot* st, uint64_t session_id) const;
+  void fill_decode_identity(plan::RealProbe* st) const;
+  void fill_decode_identity(plan::RealProbe* st, uint64_t session_id) const;
   bool has_active_decode_session(uint64_t session_id) const noexcept;
   uint64_t active_decode_layout_hash(uint64_t session_id) const noexcept;
   uint64_t active_decode_resident_hash(uint64_t session_id) const noexcept;
@@ -242,24 +239,24 @@ class PlanAllocator {
     bool pos_invariant = false;
     bool recheck_peaks = false;      // checked against live budgets before every bind (every prefill pass)
     plan::WalkResult peaks;          // scalar peak fields only (no steps)
-    plan::HandPlanShape pass_shape;  // the compiled pass's actual shape (budget query)
+    plan::Shape pass_shape;  // the compiled pass's actual shape (budget query)
     uint64_t last_used = 0;          // LRU recency stamp (PlanAllocator::lru_clock_)
   };
 
   static constexpr int64_t kAnyPos = std::numeric_limits<int64_t>::min();
   static constexpr size_t kCompileCacheCap = 64;
 
-  CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
+  CompileKey make_key(const AllocateRequest& req, const plan::Plan& p,
                       const interfaces::ManifestRequest& mr, uint64_t carried_prefill_bytes = 0) const;
   bool matches_active(const CompileKey& k, uint64_t budget, uint64_t* matched_layout_hash) const;
   bool is_active_cache_key(const CompileKey& k) const noexcept;
   void evict_lru_if_full();
   void mark_inputs_changed() { ++inputs_version_; }
   // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
-  static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
+  static bool check_live_budget(const AllocateRequest& req, const plan::Shape& shape,
                                 const plan::WalkResult& peaks, PreparedExecution* out,
                                 uint64_t* out_device_budget = nullptr,
-                                const std::optional<plan::PrefillBudgets>* prefetched = nullptr);
+                                const std::optional<plan::Limits>* prefetched = nullptr);
 
   std::unordered_map<CompileKey, CompiledEntry, CompileKeyHash> cache_;
   // make_key's geometry identities (make_key is const; the interner only memoizes).

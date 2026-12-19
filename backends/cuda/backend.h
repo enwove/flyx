@@ -819,7 +819,7 @@ struct CopyRingTiming {
 CopyRingTiming copy_ring_timing(int chunks);
 
 // strata_copy_chunks=0: whether a session's copies in host memory stream through the copy ring in chunks, not whole.
-// The engine's placement (core/plan/budget.cpp, tiered) hosts the fewest copies that fit and then keeps as many K/V
+// The engine's placement (core/plan/formula/capacity.cpp, tiered) hosts the fewest copies that fit and then keeps as many K/V
 // positions on the GPU as the room left holds, so the positions a layout keeps there (`positions_bytes` of device
 // memory) never take what one more copy on the GPU would (`copy_bytes`) where the room decided the copies' count;
 // past it the count was asked for (--kv-copy-gpu) and the ring would buy positions, not a copy.  Nor where they take

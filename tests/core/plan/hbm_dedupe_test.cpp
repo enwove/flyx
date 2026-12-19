@@ -1,13 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU tests: a prefill step's Keep::host_read objects are read over the link (price_walk_pass's mapped lane) and
 // not also from device memory.  build_step_speeds_from_hardware keeps each step's roofline terms and per-object credits
-// (PrefillStepSpeeds::step_parts / hbm_credits); price_walk_pass re-prices a candidate's step without the weight or
+// (StepCosts::step_parts / hbm_credits); price_walk_pass re-prices a candidate's step without the weight or
 // K/V bytes its estimate counted for those objects, and leaves every other price bit for bit as it was.  The last
 // tests drive the real ExactStepWorkModel (from_desc + make_planner_callback) through the same path, the producer
 // engine.cpp wires in for real models.
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/step_work.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/placement.h"
 #include "tests/common/check.h"
 
 #include <algorithm>
@@ -47,8 +46,8 @@ bool same_timing(const PassTiming& a, const PassTiming& b) {
   return same;
 }
 
-// HardwareSpeeds::price_step_compute_ms as it was before the split (verbatim), the reference for bit identity.
-double old_price(const HardwareSpeeds& hs, const StepWorkEstimate& work, int rows) {
+// HardwareProbe::price_step_compute_ms as it was before the split (verbatim), the reference for bit identity.
+double old_price(const HardwareProbe& hs, const StepWorkEstimate& work, int rows) {
   constexpr double kMinRate = 1e-6;
   const double hbm_rate = std::max(hs.gpu_hbm_bytes_per_ms, kMinRate);
   const double gemm_rate = std::max(hs.effective_flops_per_ms(rows), kMinRate);
@@ -74,8 +73,8 @@ double old_price(const HardwareSpeeds& hs, const StepWorkEstimate& work, int row
 
 // Link 8 MiB/ms both ways, in-place reads 4 MiB/ms, device memory 64 MiB/ms, GEMM 1e9 FLOP/ms at every width,
 // attention 5e8 FLOP/ms, 0.01 ms a launch.
-HardwareSpeeds clean_hw() {
-  HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
+HardwareProbe clean_hw() {
+  HardwareProbe hs = HardwareProbe::conservative_defaults();
   hs.pcie_h2d_bytes_per_ms = 8.0 * kMiB;
   hs.pcie_d2h_bytes_per_ms = 8.0 * kMiB;
   hs.pcie_mapped_bytes_per_ms = 4.0 * kMiB;
@@ -132,14 +131,14 @@ struct Case {
 };
 
 struct Priced {
-  PrefillStepSpeeds sp;
+  StepCosts sp;
   WalkPlan wp;
   WalkResult wr;
   PassTiming t;
   PassTiming hand;  // the same speeds without their roofline terms: step_compute_ms as given, as before
 };
 
-Priced price(const Case& c, const HardwareSpeeds& hs, const StepWorkEstimateFn& work, int pull_ahead = 1) {
+Priced price(const Case& c, const HardwareProbe& hs, const StepWorkEstimateFn& work, int pull_ahead = 1) {
   Priced p;
   std::string err;
   CHECK(build_step_speeds_from_hardware(c.m, hs, work, &p.sp, &err));
@@ -149,7 +148,7 @@ Priced price(const Case& c, const HardwareSpeeds& hs, const StepWorkEstimateFn& 
   p.wr = walk(c.m, p.wp, {});
   CHECK(p.wr.valid);
   p.t = price_walk_pass(c.m, p.wp, p.wr, p.sp);
-  PrefillStepSpeeds hand = p.sp;
+  StepCosts hand = p.sp;
   hand.step_parts.clear();
   hand.hbm_credits.clear();
   hand.hbm_credit_begin.clear();
@@ -170,7 +169,7 @@ void test_price_step_compute_ms_is_the_old_formula() {
   auto pick = [&](int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); };
   int checked = 0, bad = 0;
   for (int i = 0; i < 20000; ++i) {
-    HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
+    HardwareProbe hs = HardwareProbe::conservative_defaults();
     hs.gpu_hbm_bytes_per_ms = pick(0, 9) == 0 ? 0.0 : uni(1e5, 2e9);
     hs.gpu_compute_flops_per_ms = uni(1e6, 5e11);
     hs.gpu_attn_flops_per_ms = pick(0, 2) == 0 ? 0.0 : uni(1e6, 5e11);
@@ -195,7 +194,7 @@ void test_price_step_compute_ms_is_the_old_formula() {
     }
     const int rows = pick(1, 16384);
     const double now = hs.price_step_compute_ms(w, rows);
-    const PrefillStepSpeeds::StepParts parts = hs.step_compute_parts(w, rows);
+    const StepCosts::StepParts parts = hs.step_compute_parts(w, rows);
     ++checked;
     if (!same_bits(now, old_price(hs, w, rows)) || !same_bits(parts.priced_ms, now) ||
         !same_bits(parts.price_ms(0.0, 0.0), now)) {
@@ -234,7 +233,7 @@ Case mixed_case(Keep expert_keep, Keep kv_keep, Keep embed_keep) {
 }
 
 void test_zero_in_place_is_bit_identical() {
-  const HardwareSpeeds hs = clean_hw();
+  const HardwareProbe hs = clean_hw();
   for (const Keep k : {Keep::resident, Keep::streamed}) {
     const Case c = mixed_case(k, k, k);
     const Priced p = price(c, hs, {});
@@ -278,7 +277,7 @@ StepWorkEstimate mixed_step_work(double flops) {
 }
 
 void test_memory_bound_step_mixed_host_and_device() {
-  const HardwareSpeeds hs = clean_hw();
+  const HardwareProbe hs = clean_hw();
   const StepWorkEstimate w = mixed_step_work(1.0e6);
   const Case c = mixed_step_case(Keep::host_read);
   const Priced p = price(c, hs, fixed_work({w}));
@@ -305,7 +304,7 @@ void test_memory_bound_step_mixed_host_and_device() {
 void test_compute_bound_step_keeps_its_compute() {
   // 3e9 FLOPs at 1e9 FLOP/ms: 3 ms of GEMM over 1.0625 ms of reads. Taking expert A's 32 MiB off device memory moves
   // nothing; the read still adds its 8 ms.
-  const HardwareSpeeds hs = clean_hw();
+  const HardwareProbe hs = clean_hw();
   const StepWorkEstimate w = mixed_step_work(3.0e9);
   const Priced p = price(mixed_step_case(Keep::host_read), hs, fixed_work({w}));
   CHECK(near(p.sp.step_compute_ms[0], 3.04));
@@ -343,7 +342,7 @@ void test_kv_credit_leaves_the_attention_term() {
 void test_cpu_cold_experts_and_launches_stay() {
   // CPU cold experts (64 MiB at 16 MiB/ms + its 0.045 ms wake) overlap the GPU GEMM term: taking the in-place weights
   // off it leaves the CPU's 4.045 ms in place.
-  HardwareSpeeds hs = clean_hw();
+  HardwareProbe hs = clean_hw();
   hs.cpu_cold_bytes_per_ms = 16.0 * kMiB;
   Case c;
   const int d = c.add(ObjectKind::dense_weights, MiB(32), Keep::host_read);
@@ -367,12 +366,12 @@ void test_cpu_cold_experts_and_launches_stay() {
 // ---- The manifest estimator's own split: embed rows, routed experts, sparse K/V ----
 
 void test_manifest_estimator_split() {
-  const HardwareSpeeds hs = clean_hw();
+  const HardwareProbe hs = clean_hw();
   const Case c = mixed_case(Keep::host_read, Keep::host_read, Keep::host_read);
   const Priced p = price(c, hs, {});
   CHECK(p.sp.hbm_unattributed_steps == 0);
   const auto range = [&](size_t s) {
-    return std::vector<PrefillStepSpeeds::HbmCredit>(p.sp.hbm_credits.begin() + p.sp.hbm_credit_begin[s],
+    return std::vector<StepCosts::HbmCredit>(p.sp.hbm_credits.begin() + p.sp.hbm_credit_begin[s],
                                                      p.sp.hbm_credits.begin() + p.sp.hbm_credit_begin[s + 1]);
   };
   // Embed: the estimate counts the whole 64 MiB table; the walk reads the prompt's 1 MiB of rows in place: 1 MiB
@@ -400,7 +399,7 @@ void test_manifest_estimator_split() {
   Case narrow = c;
   for (auto& st : narrow.m.steps) st.rows = 16;
   const Priced q = price(narrow, hs, {});
-  const auto nl = std::vector<PrefillStepSpeeds::HbmCredit>(q.sp.hbm_credits.begin() + q.sp.hbm_credit_begin[1],
+  const auto nl = std::vector<StepCosts::HbmCredit>(q.sp.hbm_credits.begin() + q.sp.hbm_credit_begin[1],
                                                             q.sp.hbm_credits.begin() + q.sp.hbm_credit_begin[2]);
   for (const auto& x : nl) {
     if (q.wp.keep[size_t(x.object)] == Keep::host_read && !x.kv) CHECK(x.credit_bytes == double(MiB(8)));
@@ -464,7 +463,7 @@ void test_activations_are_never_credited() {
   // An estimate that says it counted the row result is refused, not believed.
   StepWorkEstimate w = estimate_manifest_step_work(c.m, 0, 0);
   w.use_read_bytes[1] = double(MiB(8));
-  PrefillStepSpeeds sp;
+  StepCosts sp;
   std::string err;
   CHECK(!build_step_speeds_from_hardware(c.m, clean_hw(), fixed_work({w}), &sp, &err) &&
         err.find("neither weights nor K/V") != std::string::npos);
@@ -475,7 +474,7 @@ void test_activations_are_never_credited() {
 void test_unattributed_estimates_keep_both_reads() {
   // A producer that states no per-use split: the step keeps its device-memory reads and the in-place read is added on
   // top, exactly as before.
-  const HardwareSpeeds hs = clean_hw();
+  const HardwareProbe hs = clean_hw();
   StepWorkEstimate w = mixed_step_work(1.0e6);
   w.use_read_bytes.clear();
   const Priced p = price(mixed_step_case(Keep::host_read), hs, fixed_work({w}));
@@ -484,21 +483,21 @@ void test_unattributed_estimates_keep_both_reads() {
 }
 
 void test_hand_filled_and_overwritten_times_stand() {
-  const HardwareSpeeds hs = clean_hw();
+  const HardwareProbe hs = clean_hw();
   const StepWorkEstimate w = mixed_step_work(1.0e6);
   const Case c = mixed_step_case(Keep::host_read);
   Priced p = price(c, hs, fixed_work({w}));
   // A time written over the built one: its parts no longer describe it, so it stands as given.
-  PrefillStepSpeeds over = p.sp;
+  StepCosts over = p.sp;
   over.step_compute_ms[0] = 2.0;
-  PrefillStepSpeeds over_hand = over;
+  StepCosts over_hand = over;
   over_hand.step_parts.clear();
   over_hand.hbm_credits.clear();
   over_hand.hbm_credit_begin.clear();
   CHECK(same_timing(price_walk_pass(c.m, p.wp, p.wr, over), price_walk_pass(c.m, p.wp, p.wr, over_hand)));
   CHECK(near(price_walk_pass(c.m, p.wp, p.wr, over).steps[0].compute_ms, 10.0));
   // Parts that do not match the steps are an error once a step reads in place.
-  PrefillStepSpeeds bad = p.sp;
+  StepCosts bad = p.sp;
   bad.hbm_credit_begin.pop_back();
   const PassTiming refused = price_walk_pass(c.m, p.wp, p.wr, bad);
   CHECK(!refused.valid && refused.error.find("step_parts") != std::string::npos);
@@ -507,7 +506,7 @@ void test_hand_filled_and_overwritten_times_stand() {
 void test_malformed_splits_are_refused() {
   const Case c = mixed_step_case(Keep::host_read);
   auto refused = [&](StepWorkEstimate w, const char* why) {
-    PrefillStepSpeeds sp;
+    StepCosts sp;
     std::string err;
     const bool ok = build_step_speeds_from_hardware(c.m, clean_hw(), fixed_work({w}), &sp, &err);
     if (ok || err.find(why) == std::string::npos) std::fprintf(stderr, "expected refusal '%s', got '%s'\n", why, err.c_str());
@@ -531,7 +530,7 @@ void test_malformed_splits_are_refused() {
   k.use(kv, MiB(4));
   StepWorkEstimate kw;
   kw.use_read_bytes = {double(MiB(4))};
-  PrefillStepSpeeds sp;
+  StepCosts sp;
   std::string err;
   CHECK(!build_step_speeds_from_hardware(k.m, clean_hw(), fixed_work({kw}), &sp, &err) &&
         err.find("more than kv_read_bytes") != std::string::npos);
@@ -543,7 +542,7 @@ void test_contended_read_then_the_lighter_kernel() {
   // Step 0 reads its 8 MiB weight in place while pulling step 1's 8 MiB over one 8 MiB/ms link (mapped 8 MiB/ms):
   // both end at 2.0 (R2's sharing, unchanged). Step 0's kernel then runs without its weight bytes (0.01 ms of launch
   // against 0.135 before): 2.01; step 1 (0.135 ms, its weight from device memory) ends at 2.145.
-  HardwareSpeeds hs = clean_hw();
+  HardwareProbe hs = clean_hw();
   hs.pcie_mapped_bytes_per_ms = 8.0 * kMiB;
   Case c;
   const int a = c.add(ObjectKind::dense_weights, MiB(8), Keep::host_read);
@@ -595,12 +594,12 @@ void test_random_manifests() {
         c.use(id, len, ip, off, pick(0, std::max(o.slices, 1) - 1));
       }
     }
-    HardwareSpeeds hs = clean_hw();
+    HardwareProbe hs = clean_hw();
     hs.gpu_hbm_bytes_per_ms = uni(4.0, 128.0) * kMiB;
     hs.pcie_mapped_bytes_per_ms = pick(0, 2) == 0 ? 0.0 : uni(1.0, 16.0) * kMiB;
     hs.gpu_compute_flops_per_ms = uni(1e8, 1e11);
     hs.gemm_anchors.clear();
-    PrefillStepSpeeds sp;
+    StepCosts sp;
     std::string err;
     if (!build_step_speeds_from_hardware(c.m, hs, {}, &sp, &err)) {
       std::fprintf(stderr, "random build refused: %s\n", err.c_str());
@@ -610,7 +609,7 @@ void test_random_manifests() {
     const WalkPlan wp = c.plan(pick(1, 3));
     const WalkResult wr = walk(c.m, wp, {});
     if (!wr.valid) continue;
-    PrefillStepSpeeds hand = sp;
+    StepCosts hand = sp;
     hand.step_parts.clear();
     hand.hbm_credits.clear();
     hand.hbm_credit_begin.clear();
@@ -675,8 +674,8 @@ void test_random_manifests() {
 // kernel, not only the roofline parts behind it.  If estimate_step stopped stating its split, these steps come
 // back unattributed and every credit/timing check below fails.
 
-HardwareSpeeds exact_hw() {
-  HardwareSpeeds hs = clean_hw();
+HardwareProbe exact_hw() {
+  HardwareProbe hs = clean_hw();
   hs.gpu_compute_flops_per_ms = 1.0e12;
   hs.gemm_anchors = {{1, 1.0e12}, {1 << 20, 1.0e12}};
   hs.gpu_attn_flops_per_ms = 1.0e12;
@@ -726,7 +725,7 @@ void layer_visit0(Case& c) {
   c.m.steps.back().physical_layer = 0;
 }
 
-Priced price_exact(const Case& c, const HardwareSpeeds& hs, const std::shared_ptr<ExactStepWorkModel>& model) {
+Priced price_exact(const Case& c, const HardwareProbe& hs, const std::shared_ptr<ExactStepWorkModel>& model) {
   const EstimateWorkForStepFn cb = model->make_planner_callback();
   const StepWorkEstimateFn work = [&c, cb](int s, int rows, int64_t ctx) { return cb(c.m, s, rows, ctx); };
   return price(c, hs, work);
@@ -752,7 +751,7 @@ double credit_of(const Priced& p, size_t s, int object) {
 void test_exact_mixed_weights_only_mapped_leave() {
   const auto model = exact_model();
   CHECK(model && model->valid() && model->visit_count() == 1);
-  const HardwareSpeeds hs = exact_hw();
+  const HardwareProbe hs = exact_hw();
   auto build = [](Keep expert_keep, Keep dense2_keep) {
     Case c;
     const int d_res = c.add(ObjectKind::dense_weights, MiB(8), Keep::resident);
@@ -795,7 +794,7 @@ void test_exact_mixed_weights_only_mapped_leave() {
 
 void test_exact_embed_and_head_split() {
   const auto model = exact_model();
-  const HardwareSpeeds hs = exact_hw();
+  const HardwareProbe hs = exact_hw();
   Case c;
   const int emb = c.add(ObjectKind::embed_weights, MiB(64), Keep::host_read);
   const int r0 = c.add(ObjectKind::row_result, MiB(2), Keep::resident);
@@ -840,7 +839,7 @@ void test_exact_embed_and_head_split() {
 
 void test_exact_kv_attribution_boundary() {
   const auto model = exact_model();
-  const HardwareSpeeds hs = exact_hw();
+  const HardwareProbe hs = exact_hw();
   // Single exact use: the whole counted read (geometry: 1024 B/token over 512 of context), not its 4 MiB span.
   {
     Case c;
@@ -939,7 +938,7 @@ void test_exact_kv_attribution_boundary() {
 
 void test_exact_short_prefill_tail_and_decode_gate() {
   const auto model = exact_model();
-  const HardwareSpeeds hs = exact_hw();
+  const HardwareProbe hs = exact_hw();
   Case c;
   const int d = c.add(ObjectKind::dense_weights, MiB(8), Keep::host_read);
   const int e = c.add(ObjectKind::expert_group, MiB(32), Keep::host_read);

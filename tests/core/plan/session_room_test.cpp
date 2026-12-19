@@ -1,13 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// plan::session_room and plan::session_device_bill (core/plan/budget.h): the room the end of a unified load leaves its
+// plan::session_room and plan::session_device_bill (core/plan/formula/capacity.h): the room the end of a unified load leaves its
 // committed sessions, from one live memory report.  Free memory already excludes what holds the device (weights,
 // workspace, runtime, warm-up graphs, the paged pool, other programs): nothing is taken from it twice, the reserve is
 // --vram-reserve and the live floor as one bound, and the device ledger set from the result has the room available.
 #include <cstdint>
 #include <string>
 
-#include "core/plan/budget.h"
-#include "core/plan/hand_plan.h"
+#include "core/plan/formula/capacity.h"
+#include "core/plan/planner/binding.h"
 #include "core/resources/ledger.h"
 #include "tests/common/check.h"
 

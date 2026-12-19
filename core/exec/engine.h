@@ -26,15 +26,13 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
-#include "core/plan/budget.h"
-#include "core/plan/expert_heat.h"
-#include "core/plan/plans.h"
-#include "core/plan/hand_plan.h"
-#include "core/plan/hardware_speeds.h"
-#include "core/plan/step_work.h"
-#include "core/plan/residency_solver.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/unified_planner.h"
+#include "core/plan/formula/capacity.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/planner/programs.h"
+#include "core/plan/planner/binding.h"
+#include "core/plan/planner/placement.h"
+#include "core/plan/formula/footprint.h"
+#include "core/plan/planner/planner.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/speculation/calibrate.h"
@@ -188,7 +186,7 @@ struct EngineOptions {
   int load_reads = 0;
   // FLYX_DECODE_STREAM (default on; 0 disables): decode layouts may stream dense weights the device does not hold
   // (Keep::streamed through the backend's decode dense ring, rounds without captured graphs) where that prices a
-  // faster round or the pinned budget cannot hold their host copies (core/plan/dense_offload.h).  Off: they are read
+  // faster round or the pinned budget cannot hold their host copies (core/plan/planner/placement.h).  Off: they are read
   // in place, as before.
   bool decode_stream = true;
   // FLYX_DECODE_STREAM=all: every dense layer streamed in decode, whatever fits (the tests' way to run streamed rounds
@@ -519,7 +517,7 @@ class Engine {
   void note_resource_phase(int phase);
 
   // Unified execution loop entry points (core/exec/execution_loop.h):
-  // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
+  // Single path combining ModelTree::bind_session -> Planner -> PlanAllocator -> StepExecutor / CUDA Graph.
   bool unified_loop_available() const;
   // The load took the unified manifest route (unified_manifest_load_): its manifests are sized from the primary
   // session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  Any other load keeps the
@@ -536,9 +534,9 @@ class Engine {
   uint64_t decode_pool_fragment_room() const;
   int unified_decode_round_width() const;
   int default_expert_group_size() const;
-  plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
+  plan::WorkBatch work_batch(int rows, int64_t pos_begin,
                                           uint64_t session_id = 0) const;
-  flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
+  flyx_plan* acquire_unified_prefill_plan(const plan::Shape& shape, std::string* err = nullptr);
   void release_unified_prefill_plans();
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   exec::DecodeRoutes sample_decode_routes(int rounds);
@@ -551,7 +549,7 @@ class Engine {
   // Shape-independent driver/OS memory facts captured once per prefill solve scope so evaluating multiple candidate
   // shapes only queries shape-dependent prefill_carried_workspace(sh) and pure arithmetic.
   struct PrefillBudgetSnapshot {
-    plan::PrefillBudgetInputs base_inputs{};
+    plan::MemorySnapshot base_inputs{};
     uint64_t kept_reserve_bytes = 0;
     bool device_wddm = false;
     uint64_t decode_pool_fragment_bytes = 0;
@@ -561,9 +559,9 @@ class Engine {
   };
   bool capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fallback_ctx = 0,
                                        std::string* err = nullptr) const;
-  bool prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, const plan::HandPlanShape& shape,
-                                     plan::PrefillBudgets* out, std::string* err = nullptr) const;
-  bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
+  bool prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, const plan::Shape& shape,
+                                     plan::Limits* out, std::string* err = nullptr) const;
+  bool prefill_budgets(const plan::Shape& shape, plan::Limits* out, std::string* err = nullptr) const;
   // O(1) epoch of engine-owned decode snapshot inputs (0 when steady_decode_budgets_ is unset).
   uint64_t decode_state_epoch() const {
     return steady_decode_budgets_ ? decode_state_epoch_.load(std::memory_order_acquire) : 0;
@@ -605,7 +603,7 @@ class Engine {
   // the growth beyond the pages already counted in the model's pools.
   struct KvForecast {
     uint64_t session_id = 0;
-    plan::PrefillBudgets pages{};
+    plan::Limits pages{};
     uint64_t demand_device = 0;  // linear buffers outside the manifest
   };
   bool fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running, KvForecast* incoming,
@@ -700,7 +698,7 @@ class Engine {
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (zero target weight I/O, zero LayerRing/MappedExperts),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
-  // placement from Tier::Disk via UnifiedPlanner, materializes all weights in a single sequential file sweep directly
+  // placement from Tier::Disk via Planner, materializes all weights in a single sequential file sweep directly
   // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.
   bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                     int dw_abi, bool ahead_started, std::string* err);
@@ -709,9 +707,9 @@ class Engine {
   // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, during calibration.
   bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
   bool time_bound_load_rounds(std::string* err);
-  // Seeds RoundCosts directly from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, zero dummy
+  // Seeds RoundCosts directly from ExactStepWorkModel + HardwareProbe + solved decode layout (<1 ms, zero dummy
   // calibration passes); RoundCosts::observe() refines every round's exact latency online during real generation.
-  bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
+  bool seed_unified_round_costs(const plan::Plan& decode_plan, const interfaces::ResourceManifest& manifest,
                                 std::string* err);
   void refresh_cold_layer_caps();
   bool round_refused(int rc, std::string* err);
@@ -877,7 +875,7 @@ class Engine {
   std::unordered_set<uint64_t> decode_off_gpu_keys_;
   std::unordered_set<uint64_t> session_resident_keys_;
   // ABI 109: exact backend-packed weight object sizes reported at load-time set_resource_plan (phase 2/3),
-  // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
+  // keyed by ResourceObject::key so Planner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
   std::string resource_plan_error_;
   bool decode_layout_published_ = false;  // has_paged_resource_plan
@@ -886,7 +884,7 @@ class Engine {
   int active_resource_phase_ = -1;
 
   // Unified 2D offload planner + exact step work + compiled PlanAllocator.
-  plan::HardwareSpeeds hardware_speeds_;
+  plan::HardwareProbe hardware_speeds_;
   std::shared_ptr<const plan::ExactStepWorkModel> step_work_model_;
   plan::SpeedFeedbackQueue speed_feedback_;
   plan::ExpertHeatTable expert_heat_;
@@ -894,7 +892,7 @@ class Engine {
   std::map<int, int> phys_expert_count_;
   plan::RouterHits read_router_hits(bool commit);
   plan::RouterHits last_router_hits_by_phys_;
-  plan::UnifiedPlanner unified_planner_;
+  plan::Planner unified_planner_;
   exec::PlanAllocator plan_allocator_;
   std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;
   // A temporary prefill plan of `width` rows in `order` (sub-passes of `sub_rows`), lowered only where the backend's
@@ -903,7 +901,7 @@ class Engine {
                                std::string* err);
   mutable std::vector<flyx_node> prefill_nodes_;  // the model's prefill program the temporary plans lower (prefill_program)
   uint64_t unified_prefill_plan_ws_bytes_ = 0;
-  std::optional<plan::PrefillBudgets> steady_decode_budgets_;
+  std::optional<plan::Limits> steady_decode_budgets_;
   bool unified_manifest_ready_ = false;
   // The tree's prefill and decode manifests use the primary session's K/V geometry, including when an
   // explicit expert placement selects the legacy weight loader. Other routes keep static sizing.

@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "core/exec/plans.h"
-#include "core/plan/plans.h"
+#include "core/plan/planner/programs.h"
 #include "tests/common/check.h"
 
 struct flyx_bmodel {};

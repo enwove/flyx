@@ -34,7 +34,7 @@
 #include "core/exec/hardware_probe_registry.h"
 #include "core/exec/input_prep.h"
 #include "core/exec/unified_session_capacity.h"
-#include "core/plan/load_placement.h"
+#include "core/plan/planner/planner.h"
 #include "core/exec/load_manifests.h"
 #include "core/exec/plans.h"
 #include "core/interfaces/atomic_file.h"
@@ -44,14 +44,10 @@
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
-#include "core/plan/budget.h"
-#include "core/plan/decode_round_cost.h"
-#include "core/plan/host_keep.h"
-#include "core/plan/pageable_stage.h"
-#include "core/plan/pool_layout.h"
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
-#include "core/plan/walk_projection.h"
+#include "core/plan/formula/capacity.h"
+#include "core/plan/formula/rates.h"
+#include "core/plan/formula/footprint.h"
+#include "core/plan/planner/binding.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
 
@@ -495,7 +491,8 @@ bool Engine::time_bound_load_rounds(std::string* err) {
   int64_t end = 0;
   auto prepare = [&](int64_t at, int rows, bool decode, exec::PreparedStep& step) {
     if (!why.empty()) return false;
-    auto work = make_unified_work_batch(rows, at, decode);
+    auto work = work_batch(rows, at);
+    if (decode) work.required_rows = work.program_rows();
     work.max_ctx = scratch.context_cap;
     scratch.pos_begin = at;
     scratch.kv_fp8 = work.kv_fp8;
@@ -569,7 +566,7 @@ void Engine::refresh_cold_layer_caps() {
   }
 }
 
-bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
+bool Engine::seed_unified_round_costs(const plan::Plan& decode_plan, const interfaces::ResourceManifest& manifest,
                                       std::string* err) {
   (void)err;
   const size_t n_plans = plans_.widths.size();
@@ -1040,7 +1037,7 @@ namespace {
 // The frozen decode budget already paid for the configured fixed arenas. Automatic
 // concurrency can open more sessions after load. Live prefill budgets see those in free
 // memory directly and must not charge them again.
-void debit_extra_arenas(plan::PrefillBudgets& budget, const flyx_seq_size& size,
+void debit_extra_arenas(plan::Limits& budget, const flyx_seq_size& size,
                         size_t sessions, int committed) {
   if (sessions <= size_t(committed)) return;
   const size_t extra = sessions - size_t(committed);
@@ -1080,7 +1077,7 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   const auto& plan_in = requested ? *requested : full_session_;
   const bool continuing = reuse && reuse->capacity() >= plan_in.layout.max_ctx;
   const uint64_t id = reuse ? reuse->plan_session_id() : 0;
-  auto work = make_unified_work_batch(1, 0, true);
+  auto work = work_batch(1, 0).bind_program();
   work.max_ctx = continuing ? reuse->capacity() : plan_in.layout.max_ctx;
   const int64_t demand_end = work.decode_demand_end(end);
   flyx_kv_pool_usage all{}, current{};
@@ -1109,7 +1106,7 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   }
   bound.session.context_cap = work.max_ctx;
 
-  plan::PrefillBudgets held{current.other_device, current.other_pinned,
+  plan::Limits held{current.other_device, current.other_pinned,
                             current.other_pinned + current.other_pageable};
   auto add = [](uint64_t& total, uint64_t n) { total += std::min(UINT64_MAX - total, n); };
   add(held.device_bytes, incoming->demand_device);
@@ -1158,15 +1155,13 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
   request.build_manifest = loop.build_manifest;
   request.estimate_step_work = loop.estimate_step_work;
   request.model_name = model_file().arch();
-  const auto candidate = unified_planner_.solve_decode_layout(request, end, /*use_cache=*/false);
+  const auto candidate = unified_planner_.plan(request, flyx::plan::Planner::Capacity{end, /*use_cache=*/false});
   const auto& walk = candidate.walk_result;
   if (!candidate.manifest || !walk.valid)
     return fail_fatal(candidate.error.empty() ? "cannot size the full decode layout" : candidate.error);
   const uint64_t dev_need = plan::walk_device_need(walk);
   if (budget.device_bytes && dev_need > budget.device_bytes)
     return fail_short(plan::CtxLimit::kGpu, "decode VRAM", dev_need, budget.device_bytes);
-  if (!candidate.ok)
-    return fail_fatal(candidate.error.empty() ? "cannot solve decode layout" : candidate.error);
   if (budget.pinned_bytes && walk.host_peak_bytes > budget.pinned_bytes)
     return fail_short(plan::CtxLimit::kHost, "pinned decode RAM", walk.host_peak_bytes, budget.pinned_bytes);
   if (budget.ram_bytes && (walk.host_peak_bytes > budget.ram_bytes ||
@@ -1176,13 +1171,16 @@ bool Engine::check_shared_kv_fit(int end, const Session* reuse, const std::vecto
     return fail_short(plan::CtxLimit::kHost, "decode RAM", ram_need, budget.ram_bytes);
   }
 
+  if (!candidate.ok)
+    return fail_fatal(candidate.error.empty() ? "cannot solve decode layout" : candidate.error);
   const auto& layout = candidate.walk_plan;
   const uint64_t gran = std::max<uint64_t>(1, candidate.walk_granule_bytes);
+  const auto committed = plan::active_state_committed_bytes_all(*candidate.manifest, gran);
   for (const auto& obj : candidate.manifest->objects) {
     if (obj.scope != interfaces::ObjectScope::session || !obj.persistent) continue;
     const auto keep = layout.keep[obj.id];
     if (keep != plan::Keep::resident && keep != plan::Keep::host_read) continue;
-    const uint64_t bytes = plan::active_state_committed_bytes(*candidate.manifest, obj.id, gran);
+    const uint64_t bytes = committed[obj.id];
     const uint64_t mapped = ((bytes + gran - 1) / gran) * gran;
     if (keep == plan::Keep::resident) {
       incoming->pages.device_bytes += mapped;
@@ -1835,7 +1833,7 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     plan::PlanRequest request;
     // The solver places the full speculative round at the supplied end position. Starting
     // it at ctx - 1 here would count the extra rows again in the manifest's context.
-    request.work = make_unified_work_batch(1, 0, true);
+    request.work = work_batch(1, 0).bind_program();
     request.state = exec::snapshot_runtime_state(loop, request.work);
     request.state.weights_on_disk = true;
     request.bound_model = &bound;
@@ -1846,13 +1844,13 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     request.model_name = model_file().arch();
     const auto& b = request.state.budgets;
     if (!b.device_bytes) {
-      plan::PrefillBudgets checked;
+      plan::Limits checked;
       if (!prefill_budgets({}, &checked, err)) return std::nullopt;
       limit = plan::CtxLimit::kGpu;
       shortage = "no decode VRAM remains after reserving session memory and device headroom";
       return false;
     }
-    const auto candidate = unified_planner_.solve_decode_layout(request, ctx, /*use_cache=*/false);
+    const auto candidate = unified_planner_.plan(request, flyx::plan::Planner::Capacity{ctx, /*use_cache=*/false});
     const auto& walk = candidate.walk_result;
     if (!candidate.manifest || !walk.valid) {
       *err = candidate.error.empty() ? "cannot size the full decode layout" : candidate.error;
@@ -1860,15 +1858,15 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
     }
     const uint64_t need = plan::walk_device_need(walk);
     if (need > b.device_bytes) return short_of(plan::CtxLimit::kGpu, "decode VRAM", need, b.device_bytes);
-    if (!candidate.ok) {
-      *err = candidate.error;
-      return std::nullopt;
-    }
     if (b.pinned_bytes && walk.host_peak_bytes > b.pinned_bytes)
       return short_of(plan::CtxLimit::kHost, "pinned decode RAM", walk.host_peak_bytes, b.pinned_bytes);
     if (b.ram_bytes && (walk.host_peak_bytes > b.ram_bytes ||
                         walk.private_pageable_bytes > b.ram_bytes - walk.host_peak_bytes))
       return short_of(plan::CtxLimit::kHost, "decode RAM", walk.private_pageable_bytes + walk.host_peak_bytes, b.ram_bytes);
+    if (!candidate.ok) {
+      *err = candidate.error;
+      return std::nullopt;
+    }
     return true;
   };
 
@@ -2676,11 +2674,11 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   const int64_t load_home_ctx = 1;
   bool pre_decode_layout_solved = false;
   uint64_t pre_decode_held_peak = 0;
-  plan::UnifiedPlan pre_decode_plan;
+  plan::Plan pre_decode_plan;
   if (calibrate_after_pack && hardware_speeds_.valid()) {
     // Skeleton load: solve steady decode layout on live free VRAM before phase=2 so Stage 1 places all decode-resident
     // weights directly into their final monotonic shared-pool slots (dual-copy prefix [0..D_dual) + single-copy suffix).
-    const plan::WorkBatch pre_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
+    const plan::WorkBatch pre_dec_work = work_batch(/*rows=*/1, /*pos_begin=*/0).bind_program();
     const exec::LoopContext pre_lctx = make_unified_loop_context();
     plan::PlanRequest pre_hreq;
     pre_hreq.bound_model = load_bound_model_ptr;
@@ -2692,7 +2690,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     pre_hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     pre_hreq.estimate_step_work = pre_lctx.estimate_step_work;
     pre_hreq.model_name = model_file().arch();
-    pre_decode_plan = unified_planner_.solve_decode_layout(pre_hreq, /*post_ctx=*/load_home_ctx);
+    pre_decode_plan = unified_planner_.plan(pre_hreq, flyx::plan::Planner::Capacity{/*post_ctx=*/load_home_ctx});
     if (pre_decode_plan.ok) {
       pre_decode_layout_solved = true;
       pre_decode_held_peak = pre_decode_plan.held_peak_bytes;
@@ -2739,7 +2737,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       }
     }
     hand_placement = plan::hand_load_placement(check_m, wp, decode_layout_published_, decode_off_gpu_keys_);
-    plan::PrefillBudgets hand_budgets;
+    plan::Limits hand_budgets;
     if (!prefill_budgets(hand_plan_->shape, &hand_budgets, &why)) {
       resource_plan_error_ = why;
       if (err) *err = why;
@@ -2940,14 +2938,14 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   }
 
   // Solve canonical steady-state decode layout directly from the manifest walk (Lane A2) whenever the backend
-  // did not lock a fixed open layout (or to seed UnifiedPlanner's steady cache at load).
+  // did not lock a fixed open layout (or to seed Planner's steady cache at load).
   // Reset any preliminary skeleton steady budget so decode layout sees live post-phase-2 memory and full cold_layer_caps.
   steady_decode_budgets_.reset();
   bump_decode_state_epoch();
-  plan::UnifiedPlan load_decode_plan;
+  plan::Plan load_decode_plan;
   plan::WorkBatch load_dec_work;
   if (hardware_speeds_.valid()) {
-    load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
+    load_dec_work = work_batch(/*rows=*/1, /*pos_begin=*/0).bind_program();
     const exec::LoopContext lctx = make_unified_loop_context();
     plan::PlanRequest hreq;
     hreq.bound_model = load_bound_model_ptr;
@@ -2967,7 +2965,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     hreq.estimate_step_work = lctx.estimate_step_work;
     hreq.model_name = model_file().arch();
-    load_decode_plan = unified_planner_.solve_decode_layout(hreq, /*post_ctx=*/load_home_ctx);
+    load_decode_plan = unified_planner_.plan(hreq, flyx::plan::Planner::Capacity{/*post_ctx=*/load_home_ctx});
     if (opt_.verbose && !hardware_speeds_.cold_layer_caps.empty()) {
       int eligible = 0, exact = 0, whole = 0;
       for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {
@@ -3024,7 +3022,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     if (opt_.verbose && frag > 0)
       log::info("flyx: decode pool room past its plan for expert swaps: %.1f MiB", double(frag) / double(1ull << 20));
   }
-  auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool include_lent,
+  auto make_base_areq = [&](const plan::Plan& up, const plan::WorkBatch& wb, bool include_lent,
                             const plan::BudgetForShapeQueryFn& budget_for_shape = {}) {
     exec::AllocateRequest areq;
     areq.api = api_;
@@ -3060,9 +3058,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       decode_layout_published_ = !load_decode_plan.layers.empty();
       plan_allocator_.seed_last_decode_keys(load_decode_plan.resident_keys);
       const plan::WorkBatch hp_work =
-          make_unified_work_batch(hand_plan_->shape.rows, /*pos_begin=*/0, /*is_decode_round=*/false);
+          work_batch(hand_plan_->shape.rows, /*pos_begin=*/0);
       const exec::LoopContext lctx = make_unified_loop_context();
-      const plan::UnifiedPlan hp_plan = solve_load_prefill(lctx, hp_work, load_bound_model_ptr);
+      const plan::Plan hp_plan = solve_load_prefill(lctx, hp_work, load_bound_model_ptr);
       if (!hp_plan.ok || hp_plan.phase != 0) {
         resource_plan_error_ = std::string("initial hand prefill resource plan failed: ") +
                                (hp_plan.error.empty() ? "hand plan solve failed" : hp_plan.error);
@@ -3105,10 +3103,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // budget of 1 is compute_prefill_budgets' known no-room value (only 0 is unknown), so it constrains the
   // frozen budget too; an unknown 0 (synced_steady_decode_device_bytes) keeps the frozen budget.
   if (steady_decode_budgets_) {
-    plan::HandPlanShape dec_sh;
+    plan::Shape dec_sh;
     dec_sh.rows = 0;
     dec_sh.pass_rows = 0;
-    plan::PrefillBudgets post_b;
+    plan::Limits post_b;
     if (prefill_budgets(dec_sh, &post_b, nullptr)) {
       const uint64_t synced_device_bytes =
           plan::synced_steady_decode_device_bytes(steady_decode_budgets_->device_bytes, post_b.device_bytes);
@@ -3174,7 +3172,7 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
     pending = exec::pending_sessions(bills, counts.committed, exec::sessions_in_live_free(counts),
                                      counts.paged_owners > 0);
   }
-  plan::PrefillBudgetInputs& in = out->base_inputs;
+  plan::MemorySnapshot& in = out->base_inputs;
   flyx_memory_info mi{};
   if (api_->memory && api_->memory(bm_, &mi) != 0) {
     if (err) *err = backend_failure("backend memory query failed");
@@ -3230,8 +3228,8 @@ bool Engine::capture_prefill_budget_snapshot(PrefillBudgetSnapshot* out, int fal
   return true;
 }
 
-bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, const plan::HandPlanShape& shape,
-                                           plan::PrefillBudgets* out, std::string* err) const {
+bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, const plan::Shape& shape,
+                                           plan::Limits* out, std::string* err) const {
   if (!out) return false;
   *out = {};
   if (!api_ || !bm_) {
@@ -3243,7 +3241,7 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
     if (le && *le) what += std::string(": ") + le;
     return what;
   };
-  plan::PrefillBudgetInputs in = snap.base_inputs;
+  plan::MemorySnapshot in = snap.base_inputs;
   // Always keep steady headroom whatever the platform and the sessions. On WDDM / paged GPU memory, once a session
   // opens its unpaged device allocation is already subtracted from mi.free, so dropping the pad lets post-prefill
   // decode layout expand into the DXGI local-segment cliff (silent WDDM page-out thrashing and OOM on the next
@@ -3259,7 +3257,10 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
     // A decode budget also leaves out the room its pool may take past what the plan packs
     // (decode_pool_fragment_room): the PlanAllocator lets a decode layout use it on top of this budget.
     const uint64_t frag = shape.rows == 0 ? snap.decode_pool_fragment_bytes : 0;
-    const uint64_t pad = plan::steady_headroom_pad(snap.kept_reserve_bytes, snap.device_wddm, shape.rows == 0) + frag;
+    // Only a device backend reserves headroom for graph creation and pool growth.
+    const uint64_t pad = unified_manifest_load_
+                             ? plan::steady_headroom_pad(snap.kept_reserve_bytes, snap.device_wddm, shape.rows == 0) + frag
+                             : 0;
     uint64_t& sessions_device = in.pending_unpaged_session_device_bytes;
     sessions_device = sessions_device > UINT64_MAX - pad ? UINT64_MAX : sessions_device + pad;
     if (opt_.verbose && shape.rows == 0)
@@ -3340,7 +3341,7 @@ bool Engine::prefill_budgets_from_snapshot(const PrefillBudgetSnapshot& snap, co
   return true;
 }
 
-bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err) const {
+bool Engine::prefill_budgets(const plan::Shape& shape, plan::Limits* out, std::string* err) const {
   PrefillBudgetSnapshot snap;
   if (!capture_prefill_budget_snapshot(&snap, shape.rows, err)) {
     if (out) *out = {};
@@ -3505,7 +3506,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     }
   };
   auto solve_scope = std::make_shared<SolveBudgetScope>();
-  const auto available = [this, session_id, solve_scope](plan::PrefillBudgets b, int64_t end) {
+  const auto available = [this, session_id, solve_scope](plan::Limits b, int64_t end) {
     if (!session_id || !api_->kv_pool_usage) return b;
     flyx_kv_pool_usage usage{};
     bool ok = false;
@@ -3528,7 +3529,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     } else {
       ok = (api_->kv_pool_usage(bm_, session_id, end, &usage) == 0);
     }
-    if (!ok) return plan::PrefillBudgets{1, 1, 1};
+    if (!ok) return plan::Limits{1, 1, 1};
     // Zero is the solver's unlimited sentinel. An exhausted pool must still constrain a solve.
     auto deduct = [](uint64_t& room, uint64_t used) {
       if (room) room = room > used ? room - used : 1;
@@ -3540,7 +3541,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     deduct(b.ram_bytes, usage.other_pageable);
     return b;
   };
-  const auto budget_for = [this, solve_scope](const plan::HandPlanShape& sh, plan::PrefillBudgets* out) -> bool {
+  const auto budget_for = [this, solve_scope](const plan::Shape& sh, plan::Limits* out) -> bool {
     if (solve_scope->active) {
       if (!solve_scope->snap_captured) {
         solve_scope->snap_ok = capture_prefill_budget_snapshot(&solve_scope->snap, sh.rows, nullptr);
@@ -3555,8 +3556,8 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   ctx.decode_state_epoch = [this]() -> uint64_t { return decode_state_epoch(); };
   ctx.set_prefill_budget_scope = [solve_scope](bool active) { solve_scope->reset(active); };
   ctx.snapshot_state = [this, snapshot_max_prefill_rows, pageable_weights_only, available,
-                        budget_for](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
-    plan::RuntimeStateSnapshot st;
+                        budget_for](const plan::WorkBatch& work) -> plan::RealProbe {
+    plan::RealProbe st;
     st.active_classes_mask = resource_active_classes_mask_;
     st.vmm_cost = resource_vmm_cost_;
     st.max_prefill_rows = snapshot_max_prefill_rows;
@@ -3579,19 +3580,19 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
         debit_extra_arenas(*st.decode_budgets, full_session_.size, ledger_.reservations("session"),
                            committed_sessions_.load(std::memory_order_acquire));
     }
-    if (work.is_decode_round && steady_decode_budgets_) {
+    if (work.required_rows && steady_decode_budgets_) {
       st.budgets = *st.decode_budgets;
     } else {
-      plan::HandPlanShape sh;
-      sh.rows = work.is_decode_round ? 0 : std::max(work.rows, 1);
+      plan::Shape sh;
+      sh.rows = work.required_rows ? 0 : std::max(work.rows, 1);
       sh.pass_rows = sh.rows;
-      plan::PrefillBudgets b;
+      plan::Limits b;
       if (budget_for(sh, &b)) st.budgets = available(b, work.post_ctx());
     }
     return st;
   };
-  ctx.budget_for_shape = [available, budget_for, prefill_end](const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
-    plan::PrefillBudgets b;
+  ctx.budget_for_shape = [available, budget_for, prefill_end](const plan::Shape& sh) -> std::optional<plan::Limits> {
+    plan::Limits b;
     if (budget_for(sh, &b)) return available(b, prefill_end);
     return std::nullopt;
   };
@@ -3723,7 +3724,7 @@ bool Engine::ingest_router_hits(bool is_decode, bool mid_decode) {
   return expert_heat_.version() != prev_ver;
 }
 
-plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
+plan::WorkBatch Engine::work_batch(int rows, int64_t pos_begin,
                                                 uint64_t session_id) const {
   plan::WorkBatch wb;
   wb.rows = std::max(rows, 1);
@@ -3732,7 +3733,6 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.session_id = session_id;
   wb.round_width = cached_decode_round_width_;
   wb.widest_round_rows = cached_widest_round_rows_;
-  wb.is_decode_round = is_decode_round;
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   wb.kv_draft = uses_kv_indexer();
   wb.force_kv_indexed = kv_config_.force_indexed();
@@ -3744,7 +3744,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   return wb;
 }
 
-flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err) {
+flyx_plan* Engine::acquire_unified_prefill_plan(const plan::Shape& shape, std::string* err) {
   if (!api_ || !bm_) {
     if (err) *err = "acquire_unified_prefill_plan: engine is not loaded";
     return nullptr;
@@ -3754,7 +3754,7 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
       (shape.order == interfaces::ManifestOrder::layer_by_layer) ? interfaces::PrefillOrder::layer_by_layer
                                                                  : interfaces::PrefillOrder::pass_by_pass;
   // layer_by_layer with no sub-batch narrower than the pass (a hand plan's 128-row sub-batches on a 64-row pass) is
-  // one sub-batch a visit (HandPlanShape::sub_rows): lowered as such, never refused for a missing sub_rows.
+  // one sub-batch a visit (Shape::sub_rows): lowered as such, never refused for a missing sub_rows.
   const int sub_rows = order != interfaces::PrefillOrder::layer_by_layer      ? 0
                        : (shape.sub_rows > 0 && shape.sub_rows < width) ? shape.sub_rows
                                                                           : width;

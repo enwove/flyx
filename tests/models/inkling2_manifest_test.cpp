@@ -10,8 +10,7 @@
 #include <string>
 #include <utility>
 
-#include "core/plan/resource_walk.h"
-#include "core/plan/stream_arena.h"
+#include "core/plan/formula/footprint.h"
 #include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
 #include "tests/models/inkling2_test_layout.h"

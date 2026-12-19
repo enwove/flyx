@@ -185,35 +185,23 @@ add_library(flyx_core STATIC
   core/document/xml.cpp
   core/document/zip.cpp
   core/vision/image.cpp
-  core/plan/plans.cpp
-  core/plan/budget.cpp
-  core/plan/host_keep.cpp
-  core/plan/hand_plan.cpp
-  core/plan/hardware_speeds.cpp
-  core/plan/dense_offload.cpp
-  core/plan/host_tier_allocator.cpp
-  core/plan/step_work.cpp
-  core/plan/decode_round_cost.cpp
-  core/plan/steady_knapsack_dp.cpp
-  core/plan/residency_solver.cpp
-  core/plan/resource_walk.cpp
-  core/plan/pool_layout.cpp
-  core/plan/walk_projection.cpp
-  core/plan/stream_arena.cpp
-  core/plan/expert_heat.cpp
-  core/plan/unified_planner.cpp
-  core/plan/load_placement.cpp
-  core/plan/prefill_passes.cpp
-  core/plan/prefill_pricing.cpp
-  core/plan/file_fit.cpp
-  core/plan/formula/bandwidth.cpp
-  core/plan/formula/compute.cpp
-  core/plan/formula/space.cpp
-  core/plan/formula/time.cpp
-  core/plan/formula/tree_formula.cpp
-  core/plan/planner/tree_index.cpp
+  core/plan/formula/capacity.cpp
+  core/plan/formula/pack.cpp
+  core/plan/formula/trace.cpp
+  core/plan/formula/wire.cpp
+  core/plan/formula/rates.cpp
+  core/plan/formula/work.cpp
+  core/plan/formula/cost.cpp
+  core/plan/formula/links.cpp
+  core/plan/formula/heat.cpp
+  core/plan/planner/programs.cpp
+  core/plan/planner/binding.cpp
+  core/plan/planner/partition.cpp
+  core/plan/planner/placement.cpp
   core/plan/planner/planner.cpp
-  core/plan/planner/live_bridge.cpp
+  core/plan/planner/load.cpp
+  core/plan/planner/quote.cpp
+  core/plan/planner/choices.cpp
   core/session/session.cpp
   core/session/prefix_cache.cpp
   core/session/store.cpp

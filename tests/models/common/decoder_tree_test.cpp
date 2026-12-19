@@ -36,7 +36,7 @@
 
 #include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/model_tree.h"
-#include "core/plan/resource_walk.h"
+#include "core/plan/formula/footprint.h"
 #include "models/drafters/drafter_tree.h"
 #include "models/common/decoder_tree.h"
 #include "models/common/model_tree_builder.h"
@@ -83,7 +83,7 @@ struct Desc {
   }
 };
 
-struct Model {
+struct FixtureModel {
   Desc d;
   std::vector<int> mixers, ffns;
   ModelPassLayers pass;
@@ -124,7 +124,7 @@ int mlp(Desc& d) {
 }
 
 // The embedding and a head tied to its table.
-void add_pass(Model* m) {
+void add_pass(FixtureModel* m) {
   Desc& d = m->d;
   flyx_block e{};
   e.kind = FLYX_BLOCK_EMBED;
@@ -156,7 +156,7 @@ int oss_moe(Desc& d) {
 
 // gpt-oss's layers: attention with sinks over a 128 window, then global, each before routed experts (or, `dense`, an
 // MLP in their place).
-void make_oss(Model* m, bool dense) {
+void make_oss(FixtureModel* m, bool dense) {
   Desc& d = m->d;
   const int window = attention(d, 128);
   m->global_attn = attention(d, 0);
@@ -169,7 +169,7 @@ void make_oss(Model* m, bool dense) {
 // Four layers (GDN, attention, GDN, attention over a 128 window) whose blocks are made in another order, a tied head,
 // and where asked an adapter of `lora_rank` on the global attention's q and a two-layer DFlash2 drafter tapping four
 // layers (its taps wider than any layer's input).
-void make(Model* m, int lora_rank, bool drafter) {
+void make(FixtureModel* m, int lora_rank, bool drafter) {
   Desc& d = m->d;
   const int f0 = mlp(d), f1 = mlp(d), f2 = mlp(d), f3 = mlp(d);
   const int window = attention(d, 128), g1 = gdn(d);
@@ -205,7 +205,7 @@ void make(Model* m, int lora_rank, bool drafter) {
 }
 
 // A two-layer DSpark drafter (a full and a 128-window layer) beside the model's blocks, tapping three layers.
-void add_dspark(Model* m) {
+void add_dspark(FixtureModel* m) {
   Desc& d = m->d;
   flyx_block b{};
   b.kind = FLYX_BLOCK_DSPARK;
@@ -267,7 +267,7 @@ int body_moe(Desc& d) {
 struct MtpFixture {
   int block = -1, attn = -1, mlp = -1, hc_attn = -1, hc_ffn = -1, hc_head = -1, own_head = -1;
 };
-MtpFixture add_mtp(Model* m, bool hc, bool moe, bool own_head) {
+MtpFixture add_mtp(FixtureModel* m, bool hc, bool moe, bool own_head) {
   Desc& d = m->d;
   MtpFixture out;
   if (hc) out.hc_attn = hc_block(d, FLYX_HC_MIX);
@@ -294,7 +294,7 @@ MtpFixture add_mtp(Model* m, bool hc, bool moe, bool own_head) {
   return out;
 }
 
-ModuleNode tree(const Model& m, bool force_q8 = false, bool paged_copy = true) {
+ModuleNode tree(const FixtureModel& m, bool force_q8 = false, bool paged_copy = true) {
   return models::common::build_decoder_tree(m.d.view(), {.name = "decoder",
                                                          .mixers = m.mixers,
                                                          .ffns = m.ffns,
@@ -313,7 +313,7 @@ void preorder(const ModuleNode& n, std::vector<const ModuleNode*>* out) {
 }  // namespace
 
 int main() {
-  Model plain, lora, drafted;
+  FixtureModel plain, lora, drafted;
   make(&plain, 0, false);
   make(&lora, 8, false);
   make(&drafted, 0, true);
@@ -574,7 +574,7 @@ int main() {
   // DSpark, alone and beside DFlash2: each layer projects its own context K/V, so the context step reads every part;
   // two drafters' parts in block order, each header before its layers.
   {
-    Model ds;
+    FixtureModel ds;
     make(&ds, 0, false);
     add_dspark(&ds);
     const flyx_model_desc dd = ds.d.view();
@@ -613,7 +613,7 @@ int main() {
     }
     check(all_three, "DSpark's context steps read all three parts");
 
-    Model both;
+    FixtureModel both;
     make(&both, 0, true);
     add_dspark(&both);
     const flyx_model_desc bd = both.d.view();
@@ -648,7 +648,7 @@ int main() {
       return s;
     };
     // A dense MLP inside the hyper-connections.
-    Model dense;
+    FixtureModel dense;
     make(&dense, 0, false);
     const MtpFixture xd = add_mtp(&dense, /*hc=*/true, /*moe=*/false, /*own_head=*/false);
     const flyx_model_desc dd = dense.d.view();
@@ -682,7 +682,7 @@ int main() {
           "the drafter node: the MTP layer's two parts, no state (its K/V and ring the session's), a row a step");
 
     // An MoE body: part 1 holds its two HC blocks plus its full MoE FFN weights (paged and evicted during prefill).
-    Model moe;
+    FixtureModel moe;
     make(&moe, 0, false);
     const MtpFixture xm = add_mtp(&moe, true, true, false);
     const flyx_model_desc md = moe.d.view();
@@ -801,7 +801,7 @@ int main() {
     check(unspec == 0, "without speculation: no MTP part");
 
     // Non-HC plain MTP and MTP with its own head are both objectified into two paged drafter_weights parts.
-    Model plain_mtp;
+    FixtureModel plain_mtp;
     make(&plain_mtp, 0, false);
     const MtpFixture xp = add_mtp(&plain_mtp, false, false, false);
     const flyx_model_desc pd = plain_mtp.d.view();
@@ -822,7 +822,7 @@ int main() {
           for (const auto& u : st.uses) ctx_reads_head += (u.object == head_id);
       check(head_id >= 0 && ctx_reads_head > 0, "plain non-HC MTP context step declares a read on head_weights");
     }
-    Model headed;
+    FixtureModel headed;
     make(&headed, 0, false);
     const MtpFixture xh = add_mtp(&headed, true, false, true);
     const flyx_model_desc hd = headed.d.view();
@@ -836,7 +836,7 @@ int main() {
     check(!models::drafters::mtp_weight_parts_refusal(hd, xh.attn).empty(), "a block other than MTP is refused");
 
     // Beside DFlash2: its three parts, then the MTP layer's two, in block order.
-    Model both;
+    FixtureModel both;
     make(&both, 0, true);
     const MtpFixture xb = add_mtp(&both, true, false, false);
     const flyx_model_desc bd = both.d.view();
@@ -1016,11 +1016,11 @@ int main() {
   // embedding.  Through the generator: one use of the one embed object a step that reads it, nothing else changed.
   {
     using models::drafters::DrafterWeightPart;
-    const auto untie = [](Model* m) {
+    const auto untie = [](FixtureModel* m) {
       m->d.blocks[size_t(m->pass.head_block)].head.w = m->d.w({V, H});
       m->pass.tied = false;
     };
-    const auto parts_of = [](const Model& m) {
+    const auto parts_of = [](const FixtureModel& m) {
       const flyx_model_desc dm = m.d.view();
       return models::drafters::drafter_weight_parts(
           dm, [&](int w) { return models::common::packed_weight_bytes(dm, w); });
@@ -1028,7 +1028,7 @@ int main() {
     const auto reads = [](const DrafterWeightPart& p, EmbedRead draft, EmbedRead context) {
       return p.draft_embed_read == draft && p.context_embed_read == context;
     };
-    Model df_tied, df_untied, mtp_tied, mtp_untied, both_untied, two_tables;
+    FixtureModel df_tied, df_untied, mtp_tied, mtp_untied, both_untied, two_tables;
     make(&df_tied, 0, true);
     make(&df_untied, 0, true);
     untie(&df_untied);
@@ -1076,7 +1076,7 @@ int main() {
           "a head of its own holds its matrix and norm and reads no table");
 
     // Through the generator: DFlash2 and an MTP layer under an untied head, then tied.
-    for (const Model* mm : {&both_untied, &mtp_tied}) {
+    for (const FixtureModel* mm : {&both_untied, &mtp_tied}) {
       const bool tied = mm == &mtp_tied;
       const std::string at = tied ? "an MTP layer, tied head: " : "DFlash2 and an MTP layer, own head: ";
       const ModuleNode tt = tree(*mm);
@@ -1139,7 +1139,7 @@ int main() {
 
   // An adapter of rank 4 (the Hub has ranks 1 to 4) takes the workspace of the rank 8 the backend pads it to.
   {
-    Model lora4;
+    FixtureModel lora4;
     make(&lora4, 4, false);
     const ModuleNode t4 = tree(lora4);
     for (int rows : {1, 64, 4096})
@@ -1150,7 +1150,7 @@ int main() {
 
   // gpt-oss's layers: sinks, a window, routed experts with biases.
   {
-    Model oss, oss_dense;
+    FixtureModel oss, oss_dense;
     make_oss(&oss, false);
     make_oss(&oss_dense, true);
     const ModuleNode to = tree(oss, false, /*paged_copy=*/false), tod = tree(oss_dense, false, false);
@@ -1189,7 +1189,7 @@ int main() {
           "the routed pairs widen the workspace every layer shares");
   }
   {
-    Model looped;
+    FixtureModel looped;
     make_oss(&looped, false);
     looped.d.blocks[size_t(looped.ffns[0])].moe.loop_rank = 4;
     bool threw = false;
@@ -1203,7 +1203,7 @@ int main() {
 
   {
     // Gemma 4's layers: a dense layer, then one with experts beside its MLP.
-    Model g;
+    FixtureModel g;
     make_oss(&g, true);
     Desc& d = g.d;
     for (int b : g.mixers) {
@@ -1261,7 +1261,7 @@ int main() {
           "stage its own weights alone");
     check(gx.children.size() == size_t(kOssExperts), "Gemma 4's experts: an expert group an expert");
     for (const char* what : {"a layer on another's K/V", "per-layer inputs", "a per-layer MLP beside experts"}) {
-      Model r = g;
+      FixtureModel r = g;
       const std::string w = what;
       if (w == "a layer on another's K/V") r.d.blocks[size_t(r.mixers[0])].attn.kv_shared = 1;
       else if (w == "per-layer inputs") r.d.blocks[size_t(r.ffns[0])].mlp.has_per_layer = 1;
@@ -1279,14 +1279,14 @@ int main() {
   // What the builder refuses.
   bool threw = false;
   try {
-    tree(Model{plain.d, plain.mixers, {plain.ffns[0]}, plain.pass});
+    tree(FixtureModel{plain.d, plain.mixers, {plain.ffns[0]}, plain.pass});
   } catch (const std::invalid_argument&) {
     threw = true;
   }
   check(threw, "mixers and FFNs of different counts are refused");
   threw = false;
   try {
-    tree(Model{plain.d, plain.ffns, plain.ffns, plain.pass});
+    tree(FixtureModel{plain.d, plain.ffns, plain.ffns, plain.pass});
   } catch (const std::invalid_argument&) {
     threw = true;
   }

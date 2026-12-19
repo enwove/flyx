@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The resource manifest: what a model says it needs at every step of a request, in its own code, so one walk
-// (core/plan/resource_walk.h) can say what must be on the card at each step.  Generic: no model, backend or kernel
+// (core/plan/formula/footprint.h) can say what must be on the card at each step.  Generic: no model, backend or kernel
 // is named here; the sizes are the model's, as functions of the plan's variables (ManifestRequest).
 //
 // Objects and owners.  Every byte the model needs belongs to exactly one object, and every object to exactly one
@@ -299,11 +299,11 @@ struct SessionKvGeometry {
   // index is a cache, never a physical layer or a visit.
   std::vector<KvHome> cache_home;
   // The slots mode the successful FLYX_PAGED_KV_OFF dry quote settled (see PagedKvMode); unknown keeps the legacy
-  // behaviour (visit objects published).  Part of the geometry's identity (core/plan/kv_geometry_key.h).
+  // behaviour (visit objects published).  Part of the geometry's identity (core/plan/planner/binding.h).
   PagedKvMode paged_kv_mode = PagedKvMode::unknown;
   bool paged_kv_off() const { return paged_kv_mode == PagedKvMode::off; }
 
-  // ---- A price, not layout: never part of the geometry's identity (core/plan/kv_geometry_key.h compares and interns
+  // ---- A price, not layout: never part of the geometry's identity (core/plan/planner/binding.h compares and interns
   // the fields above only, so a new quote rebinds nothing; planner caches key the price apart, kv_price_hash) ----
   // What the session's hosted caches (KvHome::hosted_qsa: device cells, every position in host memory, no manifest
   // object) fetch from host memory, all of them together, for one row past the native indexers' dense prefix

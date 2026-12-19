@@ -48,7 +48,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
-#include "core/plan/residency_solver.h"
+#include "core/plan/planner/placement.h"
 #include "core/session/session.h"
 #include "core/render/chat.h"
 #include "core/render/chat_json.h"
@@ -1043,7 +1043,7 @@ int cmd_solve_plan(const Args& a) {
   exec::PrefillPreview preview;
   preview.max_sub_rows = a.solve_max_sub_rows;
   if (a.solve_pass_rows > 0 || a.solve_sub_rows > 0 || !a.solve_order.empty()) {
-    plan::HandPlanShape sh;
+    plan::Shape sh;
     sh.rows = a.solve_rows;
     const int pr = a.solve_pass_rows > 0 ? a.solve_pass_rows : a.solve_rows;
     sh.pass_rows = (pr < a.solve_rows) ? pr : 0;
@@ -1055,7 +1055,7 @@ int cmd_solve_plan(const Args& a) {
       // --solve-order alone: the automatic search's widths in that order, not one step of every row (past the
       // backend's widest pass on a long prompt, which left the solver nothing to evaluate).
       const int narrowest = preview.max_sub_rows > 0 ? std::min(512, preview.max_sub_rows) : 512;
-      for (const plan::HandPlanShape& c : plan::default_candidate_shapes(sh.rows, narrowest, preview.max_sub_rows)) {
+      for (const plan::Shape& c : plan::default_candidate_shapes(sh.rows, narrowest, preview.max_sub_rows)) {
         const int pass = c.pass_rows > 0 ? c.pass_rows : c.rows;
         if (c.order == sh.order && (!is_lbl || pass <= c.sub_rows * 8)) preview.candidates.push_back(c);
       }
