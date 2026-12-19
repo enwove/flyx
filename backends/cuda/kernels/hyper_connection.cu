@@ -1740,6 +1740,41 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
   // sm_90+ pairs adjacent 16-column CTAs in a 2-CTA cluster for bit-exact 32-element Q8 groups (pre-sm_90 keeps the
   // 32-column path).  For rows >= 5, the 32-column NW = 32 RB = 8 path avoids doubling per-CTA act Q8 quantization and
   // cluster sync overhead while already filling SMs at R = 9..16 via grid.y = 2 with L2-resident up_q8 weights.
+  auto run = [&](auto rb_tag, auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag, size_t rsm) {
+    constexpr int RB = decltype(rb_tag)::value;
+    constexpr bool SINGLE_C = decltype(sc_tag)::value;
+    constexpr int NW = decltype(nw_tag)::value;
+    constexpr int COLS = decltype(cols_tag)::value;
+    constexpr bool CLUSTER_Q8 = decltype(cluster_tag)::value;
+    const dim3 grid(ceil_div(hidden, COLS), ceil_div(rows, RB));
+    const size_t smem = size_t(RB) * rsm;
+    if constexpr (CLUSTER_Q8) {
+      cudaLaunchConfig_t cfg{};
+      cfg.gridDim = grid;
+      cfg.blockDim = dim3(NW * 32);
+      cfg.dynamicSmemBytes = smem;
+      cfg.stream = L.st;
+      cudaLaunchAttribute at[2]{};
+      unsigned n = 0;
+      at[n].id = cudaLaunchAttributeClusterDimension;
+      at[n].val.clusterDim.x = 2;
+      at[n].val.clusterDim.y = 1;
+      at[n].val.clusterDim.z = 1;
+      ++n;
+      if (opts(L).pdl && sm90_or_newer()) {
+        at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        at[n++].val.programmaticStreamSerializationAllowed = 1;
+      }
+      cfg.attrs = at;
+      cfg.numAttrs = n;
+      const auto err = cudaLaunchKernelEx(&cfg, k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8>, act, up_q8.data,
+                                          up_q8.scales, hc_norm, x, rows, streams, hidden, rank, o, moe_o);
+      if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
+    } else {
+      launch_dependent_smem(k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8>, grid, dim3(NW * 32), smem, L, act,
+                            up_q8.data, up_q8.scales, hc_norm, x, rows, streams, hidden, rank, o, moe_o);
+    }
+  };
   auto dispatch = [&](auto sc_tag, auto nw_tag, auto cols_tag, auto cluster_tag) {
     constexpr bool SINGLE_C = decltype(sc_tag)::value;
     constexpr int NW = decltype(nw_tag)::value;
@@ -1748,64 +1783,33 @@ void hc_up_mix_q8(const float* act, const BlockMat& up_q8, const float* hc_norm,
     const size_t rsm = SINGLE_C ? (size_t(rank) + (size_t(rank / 32) + 4u * size_t(COLS + 1)) * sizeof(float))
                                 : (size_t(rank) + (size_t(rank / 32) + size_t(COLS)) * sizeof(float));
     constexpr size_t kMaxStaticSmem = CLUSTER_Q8 ? (48u * 1024u - 256u) : (48u * 1024u);
-    auto run = [&](auto rb_tag) {
-      constexpr int RB = decltype(rb_tag)::value;
-      const dim3 grid(ceil_div(hidden, COLS), ceil_div(rows, RB));
-      const size_t smem = size_t(RB) * rsm;
-      if constexpr (CLUSTER_Q8) {
-        cudaLaunchConfig_t cfg{};
-        cfg.gridDim = grid;
-        cfg.blockDim = dim3(NW * 32);
-        cfg.dynamicSmemBytes = smem;
-        cfg.stream = L.st;
-        cudaLaunchAttribute at[2]{};
-        unsigned n = 0;
-        at[n].id = cudaLaunchAttributeClusterDimension;
-        at[n].val.clusterDim.x = 2;
-        at[n].val.clusterDim.y = 1;
-        at[n].val.clusterDim.z = 1;
-        ++n;
-        if (opts(L).pdl && sm90_or_newer()) {
-          at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-          at[n++].val.programmaticStreamSerializationAllowed = 1;
-        }
-        cfg.attrs = at;
-        cfg.numAttrs = n;
-        const auto err = cudaLaunchKernelEx(&cfg, k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8>, act, up_q8.data,
-                                            up_q8.scales, hc_norm, x, rows, streams, hidden, rank, o, moe_o);
-        if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
-      } else {
-        launch_dependent_smem(k_hc_up_mix_q8<RB, SINGLE_C, NW, COLS, CLUSTER_Q8>, grid, dim3(NW * 32), smem, L, act,
-                              up_q8.data, up_q8.scales, hc_norm, x, rows, streams, hidden, rank, o, moe_o);
-      }
-    };
     if (rows == 1) {
-      run(std::integral_constant<int, 1>{});
+      run(std::integral_constant<int, 1>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
       return;
     }
     if constexpr (COLS == 16 || NW == 32) {
       if constexpr (SINGLE_C) {
         if (rows == 2 && 2u * rsm <= kMaxStaticSmem) {
-          run(std::integral_constant<int, 2>{});
+          run(std::integral_constant<int, 2>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
           return;
         }
       }
       if (rows <= 4 && 4u * rsm <= kMaxStaticSmem) {
-        run(std::integral_constant<int, 4>{});
+        run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
         return;
       }
       if constexpr (COLS == 32) {
         if (8u * rsm <= kMaxStaticSmem) {
-          run(std::integral_constant<int, 8>{});
+          run(std::integral_constant<int, 8>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
           return;
         }
         if (4u * rsm <= kMaxStaticSmem) {
-          run(std::integral_constant<int, 4>{});
+          run(std::integral_constant<int, 4>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
           return;
         }
       }
     }
-    run(std::integral_constant<int, 1>{});
+    run(std::integral_constant<int, 1>{}, sc_tag, nw_tag, cols_tag, cluster_tag, rsm);
   };
   const bool need_q8 = (o.q8 != nullptr) || (moe_o.q8 != nullptr);
   const bool use_c16 = rows <= 4 && (!need_q8 || sm90_or_newer());
