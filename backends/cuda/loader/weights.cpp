@@ -1706,11 +1706,11 @@ VisionVec WeightLoader::vision_put(const std::vector<float>& values) {
   return VisionVec{p, values.size(), false, false, 0};
 }
 
-VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_out) {
+VisionLin WeightLoader::vision_lin_stack(const std::vector<int>& ws, int* rows_out, bool exact) {
   if (ws.empty()) return {};
   const bool disk = m_->opt.vision == FLYX_VISION_DEV_DISK;
   const bool host = m_->opt.vision == FLYX_VISION_DEV_HOST;
-  const int vq = m_->opt.vision_quant;
+  const int vq = exact ? FLYX_VISION_QUANT_EXACT : m_->opt.vision_quant;
   const size_t K = size_t(t(ws[0])->shape[1]);
   size_t total_rows = 0;
   for (int w : ws) {

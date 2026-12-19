@@ -686,7 +686,9 @@ typedef struct {
   int32_t fc1_out;           /* intermediate dim of 2-layer projector (e.g. 4608), or 0 for 1-layer (fc2 only) */
   int32_t out_hidden;        /* LLM hidden width (e.g. 5120) */
   int32_t act;               /* flyx_vact_kind between fc1 and fc2 */
-  int32_t pad0;
+  int32_t exact_weights;     /* 1: fc1, fc2 and fc3 held as vision_quant=exact holds them (a float matrix as bf16)
+                              * whatever vision_quant says, for matrices the file keeps finer than 8 bits (Mistral 3's
+                              * float32 patch merger); 0: as vision_quant says */
   flyx_vnorm norm;           /* post_ln (w = -1: none) */
   int32_t fc1, fc1_b;        /* [fc1_out, merged_dim] & [fc1_out] (-1 if fc1_out == 0) */
   int32_t fc2, fc2_b;        /* [out_hidden, fc1_out or merged_dim] & [out_hidden] (-1 = none); with a third

@@ -257,8 +257,9 @@ class WeightLoader {
   // Vision encoder loaders: honor BackendOptions::vision (GPU vs pinned host RAM) and vision_quant (exact/q8/nvfp4).
   VisionVec vision_vec(int w) { return vision_put(host_f32(w)); }
   VisionVec vision_put(const std::vector<float>& values);
-  VisionLin vision_lin(int w) { return vision_lin_stack({w}); }
-  VisionLin vision_lin_stack(const std::vector<int>& ws, int* rows_out = nullptr);
+  // exact: held as vision_quant=exact holds it, whatever the option (flyx_vision_merge_block::exact_weights).
+  VisionLin vision_lin(int w, bool exact = false) { return vision_lin_stack({w}, nullptr, exact); }
+  VisionLin vision_lin_stack(const std::vector<int>& ws, int* rows_out = nullptr, bool exact = false);
 
  private:
   // How expert_mat copies a 3D expert weight, or weights stacked expert by expert, at a split, and so the file ranges

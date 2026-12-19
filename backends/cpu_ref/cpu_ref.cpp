@@ -2421,12 +2421,17 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
   m->blocks.assign(desc->blocks, desc->blocks + desc->n_blocks);
   m->states.assign(desc->states, desc->states + desc->n_states);
   try {
-    // Identify vision linear weight indices when on-the-fly vision quantization is requested.
+    // The vision linears (vision_lins), and those quantized at load as vision_quant asks (vision_lin_w): all of them
+    // under q8 and nvfp4 but a merge block's that holds its own exact (exact_weights).  The others are held as the
+    // CUDA backend's exact path holds them: a float matrix as bf16.
     const int32_t vq = opts ? opts->vision_quant : FLYX_VISION_QUANT_Q8;
-    std::unordered_set<int> vision_lin_w;
-    if (vq == FLYX_VISION_QUANT_Q8 || vq == FLYX_VISION_QUANT_NVFP4) {
-      auto mark = [&](int idx) {
-        if (idx >= 0) vision_lin_w.insert(idx);
+    const bool vision_quantized = vq == FLYX_VISION_QUANT_Q8 || vq == FLYX_VISION_QUANT_NVFP4;
+    std::unordered_set<int> vision_lins, vision_lin_w;
+    {
+      auto mark = [&](int idx, bool exact = false) {
+        if (idx < 0) return;
+        vision_lins.insert(idx);
+        if (vision_quantized && !exact) vision_lin_w.insert(idx);
       };
       for (const flyx_block& b : m->blocks) {
         if (b.kind == FLYX_BLOCK_VIT_ATTN) {
@@ -2440,9 +2445,10 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           mark(b.vit_mlp.gate);
           mark(b.vit_mlp.fc2);
         } else if (b.kind == FLYX_BLOCK_VISION_MERGE) {
-          mark(b.vision_merge.fc1);
-          mark(b.vision_merge.fc2);
-          if (b.vision_merge.fc2_out > 0) mark(b.vision_merge.fc3);
+          const bool exact = b.vision_merge.exact_weights != 0;
+          mark(b.vision_merge.fc1, exact);
+          mark(b.vision_merge.fc2, exact);
+          if (b.vision_merge.fc2_out > 0) mark(b.vision_merge.fc3, exact);
         }
       }
     }
@@ -2621,6 +2627,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
           }
           q_fp4 = true;
         }
+      } else if (floats && w.t->ndim == 2 && vision_lins.count(i) && dt != FLYX_DT_BF16) {
+        for (double& x : *data) x = flyx::ops::round_bf16(x);  // held exact: bf16 (loader/weights.cpp put_bf16)
       }
       auto v = std::make_unique<flyx_tensor_view>(*w.t);
       v->dtype = FLYX_DT_F64;

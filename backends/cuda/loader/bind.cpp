@@ -1451,16 +1451,17 @@ VisionMergeBlock vision_merge(WeightLoader& L, const flyx_vision_merge_block& b)
   mg.act = b.act;
   mg.post_norm = b.post_norm != 0;
   mg.norm = bind_vnorm(L, b.norm);
-  if (b.fc1 >= 0) mg.w_fc1 = L.vision_lin(b.fc1);
+  const bool exact = b.exact_weights != 0;
+  if (b.fc1 >= 0) mg.w_fc1 = L.vision_lin(b.fc1, exact);
   if (b.fc1_b >= 0) mg.fc1_b = L.vision_vec(b.fc1_b);
-  if (b.fc2 >= 0) mg.w_fc2 = L.vision_lin(b.fc2);
+  if (b.fc2 >= 0) mg.w_fc2 = L.vision_lin(b.fc2, exact);
   if (b.fc2_b >= 0) mg.fc2_b = L.vision_vec(b.fc2_b);
   expect(b.fc2_out >= 0, "vision_merge: a negative fc2_out");
   if (b.fc2_out > 0) {
     expect(b.fc1 >= 0 && b.fc2 >= 0 && b.fc3 >= 0, "vision_merge: a third linear without its first two");
     mg.fc2_out = b.fc2_out;
     mg.act2 = b.act2;
-    mg.w_fc3 = L.vision_lin(b.fc3);
+    mg.w_fc3 = L.vision_lin(b.fc3, exact);
     expect(mg.w_fc2.N == mg.fc2_out && mg.w_fc3.K == mg.fc2_out && mg.w_fc3.N == mg.out_hidden,
            "vision_merge: fc2 / fc3 shapes differ from fc2_out and out_hidden");
     if (b.fc3_b >= 0) mg.fc3_b = L.vision_vec(b.fc3_b);
@@ -3526,14 +3527,15 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d) {
 
 int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,
                           uint64_t* resident_bytes, std::vector<char>* vision_weights) {
-  enum class Linear { none, native_packed, convert };
+  enum class Linear { none, native_packed, convert, convert_exact };
   std::vector<char> is_vis(size_t(desc.n_weights), 0);
   std::vector<Linear> linear(size_t(desc.n_weights), Linear::none);
   uint64_t padded_bias = 0;
   auto mv = [&](int w) {
     if (w >= 0 && w < desc.n_weights) is_vis[size_t(w)] = 1;
   };
-  auto ml = [&](std::initializer_list<int> ws) {
+  // exact: held as vision_quant=exact holds it whatever the option (flyx_vision_merge_block::exact_weights)
+  auto ml = [&](std::initializer_list<int> ws, bool exact = false) {
     // vision_lin_stack keeps file blocks only when every member of the stack is packable.
     const bool packed = opt.packed_blocks && std::all_of(ws.begin(), ws.end(), [&](int w) {
       const auto* t = w >= 0 && w < desc.n_weights ? desc.weights[w].t : nullptr;
@@ -3542,7 +3544,7 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
     for (int w : ws) {
       if (w < 0 || w >= desc.n_weights) continue;
       mv(w);
-      linear[size_t(w)] = packed ? Linear::native_packed : Linear::convert;
+      linear[size_t(w)] = packed ? Linear::native_packed : exact ? Linear::convert_exact : Linear::convert;
     }
   };
   auto mn = [&](const flyx_vnorm& n) { mv(n.w), mv(n.b); };
@@ -3572,9 +3574,11 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
       mv(b.vit_mlp.fc1_b), mv(b.vit_mlp.gate_b), mv(b.vit_mlp.fc2_b), mv(b.vit_mlp.layer_scale);
     } else if (b.kind == FLYX_BLOCK_VISION_MERGE) {
       mn(b.vision_merge.norm);
-      ml({b.vision_merge.fc1}), ml({b.vision_merge.fc2});
+      const bool exact = b.vision_merge.exact_weights != 0;
+      ml({b.vision_merge.fc1}, exact), ml({b.vision_merge.fc2}, exact);
       mv(b.vision_merge.fc1_b), mv(b.vision_merge.fc2_b);
-      if (b.vision_merge.fc2_out > 0) ml({b.vision_merge.fc3}), mv(b.vision_merge.fc3_b), mn(b.vision_merge.out_norm);
+      if (b.vision_merge.fc2_out > 0)
+        ml({b.vision_merge.fc3}, exact), mv(b.vision_merge.fc3_b), mn(b.vision_merge.out_norm);
     }
   }
   uint64_t llm = 0, vis = padded_bias;
@@ -3593,6 +3597,8 @@ int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt
         nb = rows * (cols / lo.values) * (lo.stride + lo.scales * sizeof(uint16_t));
       } else if (t->dtype == FLYX_DT_NVFP4 || t->dtype == FLYX_DT_GGML_NVFP4) {
         nb = rows * (cols / 2 + cols / 16 + sizeof(float));
+      } else if (linear[size_t(i)] == Linear::convert_exact) {
+        nb = rows * cols * sizeof(uint16_t);
       } else if (opt.vision_quant == FLYX_VISION_QUANT_Q8) {
         nb = VisionQuantLayout::q8(rows, cols).bytes();
       } else if (opt.vision_quant == FLYX_VISION_QUANT_NVFP4) {
