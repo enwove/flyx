@@ -49,6 +49,26 @@ struct PhysicalLayerSpec {
   std::vector<uint16_t> expert_prior;  // optional trained routing prior counts [n_experts]
 };
 
+enum class LayerWeightKind : uint8_t {
+  attn_dense = 0,
+  moe_dense = 1,
+  expert = 2,
+};
+
+struct LayerTensorInfo {
+  int layer = -1;
+  const char* suffix = nullptr;
+  LayerWeightKind kind = LayerWeightKind::attn_dense;
+  bool is_primary_expert_weight = false;
+};
+
+// Parse a GGUF "blk.<layer>.<suffix>" name (layer in [0, n_phys)) and classify it as attention dense, MoE dense, or
+// routed expert weight.  Returns false for names outside "blk.<0..n_phys-1>.".
+bool classify_layer_tensor(const char* name, int n_phys, LayerTensorInfo* out);
+
+// Account one classified layer tensor's bytes (and primary expert dtype) onto its PhysicalLayerSpec.
+void account_layer_tensor(const LayerTensorInfo& info, int32_t dtype, uint64_t bytes, PhysicalLayerSpec* layer);
+
 struct InklingTreeSpec {
   int hidden = 0;
   int vocab_padded = 0;    // rows of token_embd.weight / output.weight
@@ -65,10 +85,6 @@ struct InklingTreeSpec {
   int head_lora_rank = 0;
   std::vector<TapShape> taps;
   DrafterShape drafter;
-  int extra_k_max = 0;
-  int extra_cx = 0;
-  int extra_ckv = 0;
-  bool extra_q8_gemm = false;
 };
 
 // Read an Inkling-2-Mini tree spec directly from a GGUF ModelFile (metadata + tensor byte sizes).
@@ -77,8 +93,10 @@ bool read_inkling_tree_spec(const ModelFile& file, InklingTreeSpec* out, std::st
 // Convert an existing Layout (models/inkling2/manifest.h) into an InklingTreeSpec for regression tests.
 InklingTreeSpec spec_from_layout(const Layout& layout);
 
-// Build the nested ModuleNode tree for Inkling-2-Mini.
-interfaces::ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec);
+// Build the nested ModuleNode tree for Inkling-2-Mini.  When `desc` is given, drafter workspace widening and the
+// optional ModuleKind::drafter node are built through models/drafters/drafter_tree.h; without `desc`, synthetic
+// Layout tests fall back to `spec.drafter`.
+interfaces::ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec, const flyx_model_desc* desc = nullptr);
 
 // Traverse a model tree for `request` and emit a ResourceManifest.
 interfaces::GeneratedManifest generate_manifest(const interfaces::ModuleNode& tree,

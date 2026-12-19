@@ -18,11 +18,9 @@
 #include <vector>
 
 #include "core/interfaces/adapter_sizing.h"
-#include "core/interfaces/op_sizing.h"
 #include "models/common/decoder_tree.h"
 #include "models/common/expert_prior.h"
 #include "models/common/model_tree_builder.h"
-#include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/formats/inkling2.h"
@@ -595,11 +593,6 @@ uint64_t packed_dense_weight_bytes(const flyx_model_desc& d, int wi, const char*
   return b;
 }
 
-bool is_moe_dense_suffix(const char* suffix) {
-  return std::strncmp(suffix, "ffn_", 4) == 0 || std::strncmp(suffix, "exp_probs_", 10) == 0 ||
-         std::strncmp(suffix, "loop_ffn_", 9) == 0;
-}
-
 // Fill per-physical-layer weight byte counts and dtypes from target "blk.<n>." weights only (excluding companion
 // drafter/vision blocks whose tensors also use "blk.<n>." names, e.g. DSpark blk.0..2).
 void populate_layer_weights(const flyx_model_desc& d, const std::vector<uint8_t>& is_target_layer_w,
@@ -611,24 +604,11 @@ void populate_layer_weights(const flyx_model_desc& d, const std::vector<uint8_t>
     if (!weight.t || !weight.t->name) continue;
     if (common::is_q8_block_dtype(weight.t->dtype)) model_has_q8 = true;
     if (size_t(w) >= is_target_layer_w.size() || !is_target_layer_w[size_t(w)]) continue;
-    if (std::strncmp(weight.t->name, "blk.", 4) != 0) continue;
-    char* dot = nullptr;
-    const long p = std::strtol(weight.t->name + 4, &dot, 10);
-    if (!dot || *dot != '.' || p < 0 || p >= n_phys) continue;
-    PhysicalLayerSpec& ls = (*layers)[size_t(p)];
-    const char* suffix = dot + 1;
-    const uint64_t bytes = common::tensor_bytes(d, w);
-    if (std::strstr(suffix, "_exps") != nullptr) {
-      ls.expert_bytes += bytes;
-      if (std::strstr(suffix, "gate_up_exps.weight") != nullptr ||
-          std::strstr(suffix, "gate_exps.weight") != nullptr) {
-        ls.expert_dtype = static_cast<flyx_dtype>(weight.t->dtype);
-      }
-    } else if (is_moe_dense_suffix(suffix)) {
-      ls.moe_dense_bytes += packed_dense_weight_bytes(d, w, suffix);
-    } else {
-      ls.attn_dense_bytes += packed_dense_weight_bytes(d, w, suffix);
-    }
+    LayerTensorInfo info;
+    if (!classify_layer_tensor(weight.t->name, n_phys, &info)) continue;
+    const uint64_t bytes = info.kind == LayerWeightKind::expert ? common::tensor_bytes(d, w)
+                                                                : packed_dense_weight_bytes(d, w, info.suffix);
+    account_layer_tensor(info, weight.t->dtype, bytes, &(*layers)[size_t(info.layer)]);
   }
   if (model_has_q8) {
     for (auto& ls : *layers) ls.has_q8_dense = true;
@@ -731,104 +711,7 @@ void Inkling2::ensure_model_tree() const {
       for (const auto& t : spec.taps) seen_tap |= t.after_visits == tap.after_visits && t.normed == tap.normed;
       if (!seen_tap) spec.taps.push_back(tap);
     }
-    auto is_q8_weight = [&](int w) -> bool {
-      return w >= 0 && w < d.n_weights && d.weights[w].t && common::is_q8_block_dtype(d.weights[w].t->dtype);
-    };
-    auto merge_drafter_dims = [&](int hidden, int n_heads, int n_kv, int head_dim, int inter, int block_w, int n_taps) {
-      DrafterShape& dr = spec.drafter;
-      dr.present = true;
-      dr.hidden = std::max(dr.hidden, hidden);
-      dr.n_heads = std::max(dr.n_heads, n_heads);
-      dr.n_kv = std::max(dr.n_kv, n_kv);
-      dr.head_dim = std::max(dr.head_dim, head_dim);
-      dr.inter = std::max(dr.inter, inter);
-      dr.block = std::max(dr.block, block_w);
-      dr.n_taps = std::max(dr.n_taps, n_taps);
-    };
-    for (int b = 0; b < d.n_blocks; ++b) {
-      const flyx_block& blk = d.blocks[b];
-      if (blk.kind == FLYX_BLOCK_DSPARK) {
-        const auto& ds = blk.dspark;
-        if (is_q8_weight(ds.markov_w2) || is_q8_weight(ds.joint_proj)) spec.extra_q8_gemm = true;
-        for (int i = 0; i < ds.layers; ++i) {
-          const auto& l = d.blocks[ds.first_layer + i].dspark_layer;
-          for (int w : {l.q, l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down})
-            if (is_q8_weight(w)) spec.extra_q8_gemm = true;
-        }
-        merge_drafter_dims(ds.hidden, ds.n_heads, ds.n_kv, ds.head_dim, ds.inter, ds.block, ds.n_taps);
-        DrafterShape& dr = spec.drafter;
-        dr.markov_rank = std::max(dr.markov_rank, ds.markov_rank);
-        dr.vocab_out = std::max(dr.vocab_out, ds.vocab_out);
-        dr.layers += ds.layers;
-        for (int i = 0; i < ds.layers; ++i) dr.window.push_back(d.blocks[ds.first_layer + i].dspark_layer.window);
-      } else if (blk.kind == FLYX_BLOCK_DFLASH2) {
-        const auto& df = blk.dflash2;
-        spec.extra_k_max = std::max({spec.extra_k_max, df.hidden, df.inter, df.n_heads * df.head_dim,
-                                     df.n_taps * d.hidden});
-        spec.extra_cx = std::max(spec.extra_cx, df.hidden);
-        spec.extra_ckv = std::max(spec.extra_ckv, df.layers * 2 * df.n_kv * df.head_dim);
-        if (df.q8_weights || is_q8_weight(df.fc) || is_q8_weight(df.sel_hid)) spec.extra_q8_gemm = true;
-        for (int i = 0; i < df.layers; ++i) {
-          const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
-          for (int w : {l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj})
-            if (is_q8_weight(w)) spec.extra_q8_gemm = true;
-        }
-        merge_drafter_dims(df.hidden, df.n_heads, df.n_kv, df.head_dim, df.inter, df.block, df.n_taps);
-        DrafterShape& dr = spec.drafter;
-        dr.stage_taps = std::max(dr.stage_taps, df.n_taps);
-        dr.ckv_layers = std::max(dr.ckv_layers, df.layers);
-        dr.layers += df.layers;
-        for (int i = 0; i < df.layers; ++i) dr.window.push_back(df.window);
-      } else if (blk.kind == FLYX_BLOCK_DSPINE) {
-        const auto& sp = blk.dspine;
-        spec.extra_k_max = std::max({spec.extra_k_max, sp.hidden, sp.inter, sp.n_heads * sp.head_dim,
-                                     sp.n_taps * d.hidden, sp.code, sp.rank});
-        spec.extra_cx = std::max(spec.extra_cx, sp.hidden);
-        spec.extra_ckv = std::max(spec.extra_ckv, sp.layers * 2 * sp.n_kv * sp.head_dim);
-        if (is_q8_weight(sp.fc)) spec.extra_q8_gemm = true;
-        for (int i = 0; i < sp.layers; ++i) {
-          const auto& l = d.blocks[sp.first_layer + i].dspine_layer;
-          for (int w : {l.q, l.k, l.v, l.o, l.gate, l.up, l.down})
-            if (is_q8_weight(w)) spec.extra_q8_gemm = true;
-        }
-        merge_drafter_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.block, sp.n_taps);
-        DrafterShape& dr = spec.drafter;
-        dr.stage_taps = std::max(dr.stage_taps, sp.n_taps);
-        dr.ckv_layers = std::max(dr.ckv_layers, sp.layers);
-        dr.layers += sp.layers;
-        for (int i = 0; i < sp.layers; ++i) dr.window.push_back(sp.window);
-      } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
-        const auto& e = blk.eagle4;
-        spec.extra_k_max = std::max({spec.extra_k_max, 2 * e.hidden, e.n_heads * e.head_dim, e.inter,
-                                     e.n_taps * e.target_hidden, e.cand_rank});
-        merge_drafter_dims(e.hidden, e.n_heads, e.n_kv, e.head_dim, e.inter, 1, e.n_taps);
-        spec.drafter.stage_taps = std::max(spec.drafter.stage_taps, e.n_taps);
-      } else if (blk.kind == FLYX_BLOCK_MTP && drafters::mtp_weight_parts_refusal(d, b).empty()) {
-        const auto& a = d.blocks[blk.mtp.attn].attn;
-        const auto& f = d.blocks[blk.mtp.mlp];
-        const int fi = f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter;
-        merge_drafter_dims(a.hidden, a.n_heads, a.n_kv, a.head_dim, fi, 1, 0);
-      } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
-        const auto& g = blk.kv_shared_mtp;
-        int nh = 0, nkv = 0, hd = 0, fi = 0;
-        for (int i = 0; i < g.layers; ++i) {
-          const auto& a = d.blocks[g.first_layer + 2 * i].attn;
-          nh = std::max(nh, a.n_heads);
-          nkv = std::max(nkv, a.n_kv);
-          hd = std::max(hd, a.head_dim);
-          fi = std::max(fi, d.blocks[g.first_layer + 2 * i + 1].mlp.inter);
-        }
-        merge_drafter_dims(g.hidden, nh, nkv, hd, fi, 1, 0);
-      }
-    }
-    // All drafters' weights, one object per drafter_weights part in the binding's order.
-    if (spec.drafter.present) {
-      for (const drafters::DrafterWeightPart& p :
-           drafters::drafter_weight_parts(d, [&d](int w) { return common::packed_weight_bytes(d, w); }))
-        spec.drafter.parts.push_back(
-            {p.name, p.bytes, p.read_by_context, p.context_reads_target_head, p.draft_embed_read, p.context_embed_read});
-    }
-    cached_tree_ = build_inkling_model_tree(spec);
+    cached_tree_ = build_inkling_model_tree(spec, &d);
   });
 }
 

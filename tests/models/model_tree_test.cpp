@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <initializer_list>
 #include <map>
 #include <numeric>
 #include <set>
@@ -1237,6 +1240,201 @@ void test_generic_hc_ple_workspace() {
   }
 }
 
+void test_inkling2_layer_tensor_classification() {
+  using inkling2::LayerTensorInfo;
+  using inkling2::LayerWeightKind;
+  using inkling2::PhysicalLayerSpec;
+
+  LayerTensorInfo info;
+  // Rejected names: non-blk prefix, out-of-range layer, malformed layer index, companion prefix, null.
+  for (const char* bad : {static_cast<const char*>(nullptr), "", "token_embd.weight", "output.weight",
+                          "companion/0/blk.0.attn_q.weight", "blk.-1.attn_q.weight", "blk.6.attn_q.weight",
+                          "blk..attn_q.weight", "blk.x.attn_q.weight", "blk.0"}) {
+    check(!inkling2::classify_layer_tensor(bad, 6, &info),
+          std::string("classify_layer_tensor rejects: ") + (bad ? bad : "<null>"));
+  }
+
+  // Attention dense suffixes (including cross-pass loop attention controllers and res queries).
+  for (const char* name : {"blk.0.attn_q.weight", "blk.2.attn_res_query.weight", "blk.2.loop_q_ctrl_down.weight",
+                           "blk.2.loop_msg_query.weight", "blk.5.attn_sink_proj.weight"}) {
+    check(inkling2::classify_layer_tensor(name, 6, &info) && info.kind == LayerWeightKind::attn_dense &&
+              !info.is_primary_expert_weight,
+          std::string("attention dense classification: ") + name);
+  }
+  // MoE dense suffixes (ffn_*, exp_probs_*, loop_ffn_*).
+  for (const char* name : {"blk.1.ffn_norm.weight", "blk.1.ffn_gate_inp.weight", "blk.1.exp_probs_b.bias",
+                           "blk.3.loop_ffn_ctrl_down.weight", "blk.4.ffn_post_conv.weight"}) {
+    check(inkling2::classify_layer_tensor(name, 6, &info) && info.kind == LayerWeightKind::moe_dense &&
+              !info.is_primary_expert_weight,
+          std::string("MoE dense classification: ") + name);
+  }
+  // Routed expert tensors: only gate_up_exps.weight / gate_exps.weight update expert_dtype.
+  PhysicalLayerSpec ls;
+  ls.expert_dtype = FLYX_DT_GGML_Q8_0;
+  auto apply = [&](const char* name, int32_t dt, uint64_t bytes) {
+    check(inkling2::classify_layer_tensor(name, 6, &info), std::string("valid layer tensor: ") + name);
+    inkling2::account_layer_tensor(info, dt, bytes, &ls);
+  };
+  apply("blk.2.attn_q.weight", FLYX_DT_BF16, 100);
+  apply("blk.2.loop_q_ctrl_gain.weight", FLYX_DT_BF16, 50);
+  apply("blk.2.ffn_gate_inp.weight", FLYX_DT_F32, 200);
+  apply("blk.2.exp_probs_b.bias", FLYX_DT_F32, 25);
+  apply("blk.2.loop_ffn_ctrl_down.weight", FLYX_DT_BF16, 75);
+  apply("blk.2.ffn_gate_up_exps.weight", FLYX_DT_GGML_NVFP4, 4000);
+  apply("blk.2.ffn_gate_up_exps.scale", FLYX_DT_F32, 64);
+  apply("blk.2.ffn_down_exps.weight", FLYX_DT_GGML_Q8_0, 2000);
+  check(info.layer == 2 && std::strcmp(info.suffix, "ffn_down_exps.weight") == 0,
+        "parsed layer index and suffix match");
+  check(ls.attn_dense_bytes == 150 && ls.moe_dense_bytes == 300 && ls.expert_bytes == 6064,
+        "account_layer_tensor sums attention dense, MoE dense, and expert bytes into separate buckets");
+  check(ls.expert_dtype == FLYX_DT_GGML_NVFP4,
+        "primary expert weight sets expert_dtype without down_exps.weight or .scale overwriting it");
+}
+
+void test_inkling2_drafter_tree_delegation() {
+  struct MiniDesc {
+    int hidden = 64, vocab = 100;
+    std::deque<flyx_tensor_view> tensors;
+    std::vector<flyx_weight> weights;
+    std::vector<flyx_block> blocks;
+    int w(std::initializer_list<int64_t> shape, flyx_dtype dt = FLYX_DT_BF16) {
+      flyx_tensor_view t{};
+      t.dtype = dt;
+      uint64_t n = 1;
+      for (int64_t s : shape) n *= uint64_t(t.shape[t.ndim++] = s);
+      t.nbytes = 2 * n;
+      tensors.push_back(t);
+      weights.push_back({&tensors.back(), nullptr, nullptr, FLYX_ACT_FORMAT, 0});
+      return int(weights.size()) - 1;
+    }
+    flyx_norm norm(int n) { return {w({n}), 0, 0.0, 1e-6}; }
+    int add(const flyx_block& b) {
+      blocks.push_back(b);
+      return int(blocks.size()) - 1;
+    }
+    flyx_model_desc view() const {
+      flyx_model_desc d{};
+      d.hidden = hidden;
+      d.vocab = vocab;
+      d.n_weights = int(weights.size());
+      d.n_blocks = int(blocks.size());
+      d.weights = weights.data();
+      d.blocks = blocks.data();
+      return d;
+    }
+  };
+
+  auto base_spec = inkling2::spec_from_layout(small_layout(false));
+  for (auto& ls : base_spec.layers) {
+    ls.has_q8_dense = false;
+    ls.expert_dtype = FLYX_DT_BF16;
+  }
+  base_spec.taps = {{3, false}, {9, true}};
+
+  // 1) Plain description (no drafter blocks): no drafter node, zero extra workspace dims.
+  MiniDesc plain_d;
+  {
+    flyx_block eb{};
+    eb.kind = FLYX_BLOCK_EMBED;
+    eb.embed.hidden = 64, eb.embed.vocab = 100, eb.embed.table = plain_d.w({100, 64});
+    plain_d.add(eb);
+    flyx_block hb{};
+    hb.kind = FLYX_BLOCK_HEAD;
+    hb.head.hidden = 64, hb.head.vocab = 100, hb.head.vocab_out = 100;
+    hb.head.norm = plain_d.norm(64), hb.head.w = plain_d.w({100, 64});
+    plain_d.add(hb);
+  }
+  const flyx_model_desc plain_view = plain_d.view();
+  const ModuleNode plain_tree = inkling2::build_inkling_model_tree(base_spec, &plain_view);
+  check(find_kind_node(plain_tree, ModuleKind::drafter) == nullptr && plain_tree.dims.qsa_index_dim == 0 &&
+            plain_tree.dims.gdn_nk == 0 && plain_tree.dims.gdn_nv == 0 && !plain_tree.dims.hc,
+        "Inkling-2 tree with plain desc has no drafter node and zero drafter workspace widening");
+
+  // 2) DSpark description: paged_drafter_node + widen_workspace populate dims, parts, KV states, taps, and root dims.
+  MiniDesc dspark_d = plain_d;
+  {
+    const flyx_norm no_norm{-1, 0, 0.0, 0.0};
+    flyx_block db{};
+    db.kind = FLYX_BLOCK_DSPARK;
+    auto& x = db.dspark;
+    x.hidden = 64, x.n_heads = 4, x.n_kv = 2, x.head_dim = 16, x.inter = 64;
+    x.block = 8, x.n_taps = 2, x.markov_rank = 32, x.vocab_out = 100;
+    x.embed = 0, x.head = 1;
+    x.tok_norm = dspark_d.norm(64), x.norm = dspark_d.norm(64), x.markov_ctx_norm = dspark_d.norm(64);
+    x.mask_embd = dspark_d.w({7, 64}), x.markov_ctx_mix = dspark_d.w({2});
+    x.markov_w1 = dspark_d.w({100, 32}), x.markov_w2 = dspark_d.w({100, 32}), x.markov_w2_b = -1;
+    x.joint_proj = dspark_d.w({96, 192}), x.joint_proj_b = dspark_d.w({96});
+    x.first_layer = int(dspark_d.blocks.size()) + 1, x.layers = 2, x.ring = -1;
+    dspark_d.add(db);
+    for (int i = 0; i < 2; ++i) {
+      flyx_block lb{};
+      lb.kind = FLYX_BLOCK_DSPARK_LAYER;
+      auto& y = lb.dspark_layer;
+      y.window = i == 0 ? 0 : 16, y.kv = -1;
+      y.norm = dspark_d.norm(64), y.post_norm = dspark_d.norm(64);
+      y.q_norm = no_norm, y.k_norm = no_norm, y.k_ctx_norm = dspark_d.norm(16), y.ctx_norm = dspark_d.norm(64);
+      y.q = dspark_d.w({64, 64}), y.k = dspark_d.w({32, 64}), y.v = dspark_d.w({32, 64}), y.o = dspark_d.w({64, 64});
+      y.k_ctx = dspark_d.w({32, 64}), y.v_ctx = dspark_d.w({32, 64}), y.ctx_mix = dspark_d.w({2});
+      y.gate = dspark_d.w({64, 64}), y.up = dspark_d.w({64, 64}), y.down = dspark_d.w({64, 64});
+      dspark_d.add(lb);
+    }
+  }
+  const flyx_model_desc dspark_view = dspark_d.view();
+  const ModuleNode dspark_tree = inkling2::build_inkling_model_tree(base_spec, &dspark_view);
+  const ModuleNode* ds_dr = find_kind_node(dspark_tree, ModuleKind::drafter);
+  const ModuleNode* plain_head = find_kind_node(plain_tree, ModuleKind::head);
+  const ModuleNode* ds_head = find_kind_node(dspark_tree, ModuleKind::head);
+  check(ds_dr != nullptr && plain_head != nullptr && ds_head != nullptr && plain_head->id == ds_head->id,
+        "Inkling-2 tree via paged_drafter_node keeps head id invariant with and without a drafter");
+  check(ds_dr && ds_dr->dims.hidden == 64 && ds_dr->dims.n_experts == 2 && ds_dr->dims.top_k == 8 &&
+            ds_dr->dims.shared_inter == 100 && ds_dr->dims.loop_rank == 32 && ds_dr->dims.sliding_window == 0 &&
+            ds_dr->weights.size() == 3 && ds_dr->states.size() == 2 && ds_dr->inputs.size() == 2 &&
+            ds_dr->outputs.size() == 1,
+        "Inkling-2 DSpark drafter node carries exact dims, 1+2 weight parts, 2 KV states, 2 taps, and draft_tokens");
+  check(dspark_tree.dims.qsa_index_dim == 192 && dspark_tree.dims.gdn_nk == 64 && dspark_tree.dims.gdn_nv == 64,
+        "Inkling-2 DSpark root dims widen via drafters::widen_workspace");
+
+  // 3) Sliding-window Q8 DFlash2 description: sets sliding_window, shared_inter, q8_parts, and stacked ckv.
+  MiniDesc df_d = plain_d;
+  {
+    const flyx_norm no_norm{-1, 0, 0.0, 0.0};
+    flyx_block fb{};
+    fb.kind = FLYX_BLOCK_DFLASH2;
+    auto& x = fb.dflash2;
+    x.hidden = 64, x.n_heads = 4, x.n_kv = 2, x.head_dim = 16, x.inter = 64;
+    x.block = 8, x.n_taps = 4, x.sel_rank = 16, x.draft_from = 1, x.window = 16, x.q8_weights = 1;
+    x.embed = 0, x.head = 1;
+    x.hidden_norm = df_d.norm(64), x.norm = df_d.norm(64), x.fc = df_d.w({64, 256});
+    x.sel_pred = x.sel_succ = x.sel_hid = -1;
+    x.first_layer = int(df_d.blocks.size()) + 1, x.layers = 2;
+    df_d.add(fb);
+    for (int i = 0; i < 2; ++i) {
+      flyx_block lb{};
+      lb.kind = FLYX_BLOCK_DFLASH2_LAYER;
+      auto& y = lb.dflash2_layer;
+      y.norm = df_d.norm(64), y.post_norm = df_d.norm(64), y.q_norm = no_norm, y.k_norm = no_norm;
+      y.q = df_d.w({64, 64}), y.k = df_d.w({32, 64}), y.v = df_d.w({32, 64}), y.o = df_d.w({64, 64});
+      y.gate = df_d.w({64, 64}), y.up = df_d.w({64, 64}), y.down = df_d.w({64, 64});
+      y.attn_conv_proj = y.attn_conv_base = y.mlp_conv_proj = y.mlp_conv_base = -1;
+      df_d.add(lb);
+    }
+  }
+  const flyx_model_desc df_view = df_d.view();
+  const ModuleNode df_tree = inkling2::build_inkling_model_tree(base_spec, &df_view);
+  const ModuleNode* df_dr = find_kind_node(df_tree, ModuleKind::drafter);
+  check(df_dr != nullptr && df_dr->dims.sliding_window == 16 && df_dr->dims.shared_inter == 100 &&
+            df_dr->dims.lora_rank == 4 && df_dr->weights.size() == 3 && df_dr->states.size() == 2,
+        "Inkling-2 sliding-window DFlash2 drafter node sets sliding_window, shared_inter, and stage_taps");
+  check(df_tree.dims.hc && df_tree.dims.qsa_index_dim == 256 && df_tree.dims.gdn_nk == 64 &&
+            df_tree.dims.gdn_nv == 128,
+        "Inkling-2 DFlash2 widens q8_parts, k_max (n_taps*H), cx, and stacked ckv via widen_workspace");
+  ManifestRequest dec;
+  dec.phase = ManifestPhase::decode, dec.round_rows = 8, dec.context = 256, dec.speculation = true;
+  const GeneratedManifest gm = inkling2::generate_manifest(df_tree, dec);
+  check(gm.manifest.refusal.empty() && plan::walk(gm.manifest, plan::floor_plan(gm.manifest)).valid,
+        "Inkling-2 DFlash2 manifest via paged_drafter_node walks validly");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1252,5 +1450,7 @@ int main(int argc, char** argv) {
   test_window_drafter_tail_taps();
   test_generic_moe_workspace();
   test_generic_hc_ple_workspace();
+  test_inkling2_layer_tensor_classification();
+  test_inkling2_drafter_tree_delegation();
   return flyx::test::finish("model_tree_test");
 }
