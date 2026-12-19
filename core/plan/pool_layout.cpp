@@ -1008,6 +1008,56 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   return out;
 }
 
+bool prefill_arena_keeps_slots(const PoolLayout& decode_layout, const std::vector<uint8_t>& kept, uint64_t arena_bytes,
+                               uint64_t ceiling_bytes, uint64_t alignment) {
+  const auto keeps = [&](const PoolSlotLayout& s) {
+    return s.object_id >= 0 && size_t(s.object_id) < kept.size() && kept[size_t(s.object_id)] != 0;
+  };
+  const uint64_t floor = align_up(arena_bytes, alignment);
+  const auto past_ceiling = [&](const PoolSlotLayout& s) {
+    return ceiling_bytes && s.offset + s.bytes > ceiling_bytes;
+  };
+  uint64_t kept_bytes = 0, reached_bytes = 0, freed_bytes = 0;
+  for (const PoolSlotLayout& s : decode_layout.slots) {
+    if (s.bytes == 0) continue;
+    if (keeps(s)) kept_bytes += align_up(s.bytes, alignment);
+    if (keeps(s) && (s.offset < floor || past_ceiling(s)))
+      reached_bytes += align_up(s.bytes, alignment);
+    else if (!keeps(s) && s.offset >= floor)
+      freed_bytes += align_up(s.bytes, alignment);
+  }
+  // PlanAllocator's soft ceiling: the decode layout's end, raised by what the slots given up above the arena do not
+  // cover, and never below the compact layout's end (the arena, then every kept slot).
+  uint64_t top = std::max(decode_layout.end_bytes, align_up(floor + kept_bytes, alignment));
+  if (reached_bytes > freed_bytes) top = std::max(top, decode_layout.end_bytes + (reached_bytes - freed_bytes));
+  if (ceiling_bytes) top = std::min(top, ceiling_bytes);
+
+  std::vector<std::pair<uint64_t, uint64_t>> gaps;  // [lo, hi): what the kept slots past the arena leave free
+  std::vector<uint64_t> reached;                    // the kept slots to place again, in slot order
+  uint64_t cursor = floor;
+  for (const PoolSlotLayout& s : decode_layout.slots) {
+    if (!keeps(s) || s.bytes == 0) continue;
+    if (s.offset < floor || past_ceiling(s)) {
+      reached.push_back(s.bytes);
+      continue;
+    }
+    if (s.offset > cursor) gaps.push_back({cursor, s.offset});
+    cursor = std::max(cursor, align_up(s.offset + s.bytes, alignment));
+  }
+  if (top > cursor) gaps.push_back({cursor, top});
+  for (const uint64_t bytes : reached) {
+    bool placed = false;
+    for (auto& [lo, hi] : gaps) {
+      if (hi - lo < bytes) continue;
+      lo = std::min(hi, align_up(lo + bytes, alignment));
+      placed = true;
+      break;
+    }
+    if (!placed) return false;
+  }
+  return true;
+}
+
 void tag_dual_copy(PoolLayout& layout, uint64_t boundary) {
   layout.dual_copy_boundary = boundary;
   layout.dual_copy_bytes = 0;

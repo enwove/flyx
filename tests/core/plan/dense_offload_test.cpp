@@ -12,7 +12,8 @@
 //   - the output head, read in place at the measured dense rate, outvalues on the device the layers whose MLPs the CPU
 //     runs (an 8 GB card's plain decode keeps it resident);
 //   - a prompt shorter than the first wide shape prefills on the decode layout, streaming in a pass wider than a round
-//     the dense layers the decode reads in place, and reading them in place in a pass of a round's rows;
+//     the dense layers the decode reads in place, and reading them in place in a pass of a round's rows; either gives
+//     up the layers its arena needs to leave the decode's slots in place;
 //   - UnifiedPlanner::solve_decode_layout on a 30B dense model (64 layers, 18 GB Q4_K-sized and 12 GB IQ3_XXS-sized):
 //     8 GB VRAM + 16 GB RAM (7 GB pinned) fits only by streaming pageable dense layers; 8 GB + 32 GB (13 GB pinned)
 //     streams over a fast H2D link and keeps reading in place where the link gives the copy no edge; a 16 GB card
@@ -32,7 +33,9 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/dense_offload.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/manifest_objects.h"
 #include "core/plan/pageable_stage.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/unified_planner.h"
@@ -791,7 +794,8 @@ void test_head_resident_beside_cpu_layers() {
 
 // A prompt shorter than the first wide shape prefills on the decode layout.  A pass wider than a round streams the
 // dense layers the decode reads in place (whose MLPs the CPU runs there): the GEMM would read them from host memory.  A
-// pass of a round's rows reads them in place, as the decode's GEMV does.
+// pass of a round's rows reads them in place, as the decode's GEMV does.  Either pass gives up, beside those, the dense
+// layers its arena needs to leave the decode's slots in place: the head at the bottom of the pool moves into theirs.
 void test_short_prompt_streams_cpu_layers() {
   DenseModel muse = shape30b(260 * kMiB);
   const uint64_t mlp_bytes = muse.layer_bytes * muse.mlp_num / muse.mlp_den;
@@ -815,6 +819,12 @@ void test_short_prompt_streams_cpu_layers() {
   };
   const int home_in_place = dense_keeps(home, Keep::host_read);
   check(home_in_place > 0, "the decode reads dense layers in place (the CPU runs their MLPs)");
+  PoolLayoutRequest lreq;
+  for (const auto& o : home.manifest->objects)
+    if (home.walk_plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_object_kind(o.kind))
+      lreq.objects.push_back(o.id);
+  const PoolLayout home_pool = build_pool_layout(*home.manifest, lreq);
+  check(home_pool.valid && !home_pool.slots.empty(), "the decode layout has a pool: " + home_pool.error);
   for (const int rows : {176, FLYX_MAX_ROWS}) {
     PlanRequest pf = rig.req;
     pf.work.rows = rows;
@@ -832,8 +842,16 @@ void test_short_prompt_streams_cpu_layers() {
       check(dense_keeps(p, Keep::host_read) == 0 && dense_keeps(p, Keep::streamed) >= home_in_place,
             what + ": the wide pass streams every dense layer the decode reads in place");
     else
-      check(dense_keeps(p, Keep::host_read) == home_in_place && dense_keeps(p, Keep::streamed) == 0,
+      check(dense_keeps(p, Keep::host_read) >= home_in_place && dense_keeps(p, Keep::streamed) == 0,
             what + ": a round's rows read them in place");
+    std::vector<uint8_t> kept(home.manifest->objects.size(), 0);
+    for (const auto& o : p.manifest->objects) {
+      if (p.walk_plan.keep[size_t(o.id)] != Keep::resident) continue;
+      for (const auto& h : home.manifest->objects)
+        if (object_key_of(h) == object_key_of(o)) kept[size_t(h.id)] = 1;
+    }
+    check(prefill_arena_keeps_slots(home_pool, kept, p.walk_result.stream_arena_bytes, home_pool.end_bytes),
+          what + ": its arena leaves the decode's other slots in place");
   }
 }
 

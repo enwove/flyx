@@ -3,6 +3,7 @@
 #include "core/plan/decode_round_cost.h"
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/manifest_objects.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/prefill_equations.h"
 #include "core/plan/prefill_pricing.h"
 #include "core/plan/steady_knapsack_dp.h"
@@ -3283,9 +3284,11 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
                             : std::min(sb.device_bytes, req.state.decode_budgets->device_bytes);
     }
 
+    const auto device_need = [](const WalkResult& r) {
+      return r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
+    };
     auto fits_device = [&](const WalkResult& r) {
-      const uint64_t dn = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
-      return r.valid && (sb.device_bytes == 0 || dn <= sb.device_bytes);
+      return r.valid && (sb.device_bytes == 0 || device_need(r) <= sb.device_bytes);
     };
     auto fits_stay = [&](const WalkResult& r) {
       return fits_device(r) && (sb.pinned_bytes == 0 || r.host_peak_bytes <= sb.pinned_bytes);
@@ -3295,9 +3298,57 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
     WalkResult swr = walk(sm, swp, swopt);
     bool stay_fits = fits_stay(swr);
 
+    // The decode pool (pool_layout.h) holds the drafter and the head lowest, then the layers from the highest down, the
+    // order the trim below takes dense layers in; the prefill's arena takes the pool from offset 0.  The prefill layout
+    // moves the resident slots the arena reaches, and where they find no room that leaves the other slots in place, it
+    // repacks the pool: the prefill and the decode after it copy every resident weight again.
+    PoolLayout home_pool;
+    std::vector<size_t> home_to_stay;  // decode object id -> this pass's object id (SIZE_MAX: none)
+    if (home_m && home_wp.keep.size() == home_m->objects.size()) {
+      PoolLayoutRequest lreq;
+      for (const ResourceObject& ho : home_m->objects) {
+        if (home_wp.keep[size_t(ho.id)] != Keep::resident || ho.bytes == 0 || !is_weight_kind(ho.kind)) continue;
+        if (req.state.session_resident_keys.count(object_key_of(ho)) != 0) continue;
+        lreq.objects.push_back(ho.id);
+      }
+      home_pool = build_pool_layout(*home_m, lreq);
+      std::unordered_map<uint64_t, size_t> stay_by_key;
+      for (const ResourceObject& o : sm.objects)
+        if (is_weight_kind(o.kind)) stay_by_key.emplace(object_key_of(o), size_t(o.id));
+      home_to_stay.assign(home_m->objects.size(), SIZE_MAX);
+      for (const PoolSlotLayout& s : home_pool.slots)
+        if (const auto it = stay_by_key.find(object_key_of(home_m->objects[size_t(s.object_id)]));
+            it != stay_by_key.end())
+          home_to_stay[size_t(s.object_id)] = it->second;
+    }
+    // The pass's pool may end as high as its arena and packed weights, the walk's charge, plus what the device budget
+    // leaves past the walk's need, each on the VMM page.
+    const auto pool_ceiling = [&]() -> uint64_t {
+      if (!sb.device_bytes) return 0;
+      const uint64_t need = device_need(swr);
+      const uint64_t left = need < sb.device_bytes ? sb.device_bytes - need : 0;
+      const uint64_t g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
+      uint64_t pool = swr.stream_arena_bytes;
+      for (const ResourceObject& o : sm.objects)
+        if (swp.keep[size_t(o.id)] == Keep::resident && o.bytes && is_weight_kind(o.kind) && uint32_t(o.kind) < 32 &&
+            (swopt.stream_arena_kind_mask & (1u << uint32_t(o.kind))))
+          pool += (o.bytes + 255u) & ~uint64_t(255);
+      return (pool + g - 1) / g * g + left / g * g;
+    };
+    const auto arena_moves_home = [&] {
+      if (!home_pool.valid || home_pool.slots.empty() || !swr.valid || swr.stream_arena_bytes == 0) return false;
+      std::vector<uint8_t> kept(home_to_stay.size(), 0);
+      for (const PoolSlotLayout& s : home_pool.slots) {
+        const size_t sid = home_to_stay[size_t(s.object_id)];
+        kept[size_t(s.object_id)] = sid != SIZE_MAX && swp.keep[sid] == Keep::resident;
+      }
+      return !prefill_arena_keeps_slots(home_pool, kept, swr.stream_arena_bytes, pool_ceiling());
+    };
+
     // decode layout typically packs resident weights right up to decode_budgets.device_bytes; trim only the minimum
-    // lowest-priority resident weight objects needed to make room for prefill workspace + row activations.
-    if (!stay_fits && allow_trim && base_res_weight_bytes > 0) {
+    // lowest-priority resident weight objects needed to make room for prefill workspace + row activations, and the
+    // dense layers the arena needs to leave the decode's other slots in place.
+    if ((!stay_fits || arena_moves_home()) && allow_trim && base_res_weight_bytes > 0) {
       std::map<int, int> phys_visits;
       for (const auto& st : sm.steps) {
         for (const auto& u : st.uses) {
@@ -3357,11 +3408,6 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
       };
       std::make_heap(trim_ids.begin(), trim_ids.end(), trim_later);
 
-      // The mapped weights leave the shared pool without entering the arena. Let G be the VMM page,
-      // A the arena and R the 256-byte packed weights. The walk charges ceil((A+R)/G)*G. The bytes
-      // to free are (A+R) - floor((budget - other)/G)*G. Consume one prefix of the coldest weights.
-      if (!swr.valid || !sb.device_bytes || fits_device(swr)) return false;
-      const auto g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
       const auto aligned = [](uint64_t b) { return (b + 255u) & ~uint64_t(255); };
       auto packed = [&](size_t id) {
         const auto& o = sm.objects[id];
@@ -3380,29 +3426,53 @@ UnifiedPlan UnifiedPlanner::plan_request(const PlanRequest& req, const UnifiedPl
         const auto b = last ? sm.objects[last - 1].bytes : 0;
         return swr.stream_arena_bytes + used - (aligned(b) - b);
       };
-      while (!fits_device(swr)) {
-        const auto pool = pool_bytes();
-        const auto charge = (pool / g + (pool % g != 0)) * g;
-        if (charge > swr.held_peak_bytes || swr.held_peak_bytes - charge > sb.device_bytes) return false;
-        const auto limit = ((sb.device_bytes - (swr.held_peak_bytes - charge)) / g) * g;
-        if (pool <= limit) return false;
-        while (pool_bytes() > limit) {
-          if (trim_ids.empty()) return false;
-          std::pop_heap(trim_ids.begin(), trim_ids.end(), trim_later);
-          const size_t id = size_t(trim_ids.back());
-          trim_ids.pop_back();
-          const auto bytes = sm.objects[id].bytes;
-          if (packed(id)) used -= aligned(bytes);
-          const bool pageable = swp.host_pageable[id] != 0;
-          const bool streams = pageable || (dense_streams && sm.objects[id].kind == ObjectKind::dense_weights);
-          swp.keep[id] = streams ? Keep::streamed : Keep::host_read;
-          swp.ownership[id] = streams ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
-          if (pageable) swp.stage_ahead = 2;
+      // The heap's root leaves the device: it streams (pageable, or dense in a wide pass) or is read in place.
+      const auto trim_coldest = [&] {
+        std::pop_heap(trim_ids.begin(), trim_ids.end(), trim_later);
+        const size_t id = size_t(trim_ids.back());
+        trim_ids.pop_back();
+        if (packed(id)) used -= aligned(sm.objects[id].bytes);
+        const bool pageable = swp.host_pageable[id] != 0;
+        const bool streams = pageable || (dense_streams && sm.objects[id].kind == ObjectKind::dense_weights);
+        swp.keep[id] = streams ? Keep::streamed : Keep::host_read;
+        swp.ownership[id] = streams ? OwnershipPolicy::keep_host_for_streaming : OwnershipPolicy::single_copy;
+        if (pageable) swp.stage_ahead = 2;
+      };
+      if (!stay_fits) {
+        // The mapped weights leave the shared pool without entering the arena. Let G be the VMM page,
+        // A the arena and R the 256-byte packed weights. The walk charges ceil((A+R)/G)*G. The bytes
+        // to free are (A+R) - floor((budget - other)/G)*G. Consume one prefix of the coldest weights.
+        if (!swr.valid || !sb.device_bytes || fits_device(swr)) return false;
+        const auto g = swopt.held_granule_bytes ? swopt.held_granule_bytes : kLegacyVmmGranuleBytes;
+        while (!fits_device(swr)) {
+          const auto pool = pool_bytes();
+          const auto charge = (pool / g + (pool % g != 0)) * g;
+          if (charge > swr.held_peak_bytes || swr.held_peak_bytes - charge > sb.device_bytes) return false;
+          const auto limit = ((sb.device_bytes - (swr.held_peak_bytes - charge)) / g) * g;
+          if (pool <= limit) return false;
+          while (pool_bytes() > limit) {
+            if (trim_ids.empty()) return false;
+            trim_coldest();
+          }
+          // Streamed evictions (pageable, or dense in a wide pass) can grow the arena. Correct only that measured
+          // residual, never undo a trim.
+          swr = walk(sm, swp, swopt);
+          if (!swr.valid) return false;
         }
-        // Streamed evictions (pageable, or dense in a wide pass) can grow the arena. Correct only that measured
-        // residual, never undo a trim.
-        swr = walk(sm, swp, swopt);
-        if (!swr.valid) return false;
+      }
+      // Dense layers sit right above the drafter and the head in the decode pool, the highest lowest: trimmed in the
+      // heap's order, they free the bottom of the pool, which the arena and the slots it reaches then take.  A trim
+      // the pass no longer fits with (a layer read in place outgrowing the pinned budget) is taken back.
+      while (!trim_ids.empty() && sm.objects[size_t(trim_ids.front())].kind == ObjectKind::dense_weights &&
+             fits_stay(swr) && arena_moves_home()) {
+        const WalkPlan untrimmed = swp;
+        trim_coldest();
+        WalkResult trimmed = walk(sm, swp, swopt);
+        if (!fits_stay(trimmed)) {
+          swp = untrimmed;
+          break;
+        }
+        swr = std::move(trimmed);
       }
       stay_fits = fits_stay(swr);
     }
