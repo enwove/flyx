@@ -2,6 +2,7 @@
 // Minimal synthetic float32 model builder shared by cpu_ref backend tests.
 #pragma once
 
+#include <bit>
 #include <cstdint>
 #include <vector>
 
@@ -256,6 +257,205 @@ inline const std::vector<Abi140Case>& abi142_cases() {
        "mtp block 9: side_norm is not implemented by this backend"},
       {"float32 inputs (FLYX_ACT_F32)", [](M& m) { m.weights[0].activations = FLYX_ACT_F32; },
        "weight 0: FLYX_ACT_F32 is not implemented by this backend"},
+  };
+  return cases;
+}
+
+// A wide residual of ABI 142's HC READ and WRITE in the order NemoChonk's description has it: the embedding, EXPAND to
+// three streams, then for each of two plain SwiGLU MLP bodies its READ (normed: plain, then zero-centred), the body
+// and its WRITE (a float32 retention, then a bf16 one), and the head's READ (no norm) before the head.  The reference
+// opens it (open_test.cpp) and runs it (wide_residual_test.cpp).
+struct WideResidual : OneBlock {
+  enum { kEmbed, kExpand, kRead1, kBody1, kWrite1, kRead2, kBody2, kWrite2, kReadHead, kHead, kBlocks };
+  static constexpr int kVocab = 16, kStreams = 3;
+  std::vector<flyx_block> blocks = std::vector<flyx_block>(kBlocks);
+  std::vector<uint16_t> retain16;  // kWrite2's retention as bf16 (retention_bf16)
+
+  flyx_block hc(int phase) {
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_HC;
+    flyx_hc_block& h = b.hc;
+    h.phase = phase;
+    h.hidden = kHidden;
+    h.streams = kStreams;
+    h.norm = h.side_norm = flyx_norm{-1, 0, 0.0, 0.0};
+    h.weights = h.retain = h.side_weights = -1;
+    return b;
+  }
+  flyx_block read(bool normed) {
+    flyx_block b = hc(FLYX_HC_READ);
+    b.hc.weights = tensor(kStreams);
+    if (normed) b.hc.norm = norm();
+    return b;
+  }
+  flyx_block write() {
+    flyx_block b = hc(FLYX_HC_WRITE);
+    b.hc.weights = tensor(kStreams);
+    b.hc.retain = tensor(kStreams, kStreams);
+    return b;
+  }
+  flyx_block body() {  // its input is the READ's, its output what the WRITE adds: no norm, no residual add
+    flyx_block b{};
+    b.kind = FLYX_BLOCK_MLP;
+    flyx_mlp_block& f = b.mlp;
+    f.hidden = kHidden;
+    f.inter = kInter;
+    f.norm = flyx_norm{-1, 0, 0.0, 0.0};
+    f.gate = tensor(kInter, kHidden);
+    f.up = tensor(kInter, kHidden);
+    f.down = tensor(kHidden, kInter);
+    f.body_only = 1;
+    return b;
+  }
+
+  // Holds kWrite2's retention as bf16, each float32 value rounded to the nearest (ties to even); a test that sets the
+  // values calls it again.
+  void retention_bf16() {
+    const int w = blocks[kWrite2].hc.retain;
+    const std::vector<float>& f = data[size_t(w)];
+    retain16.resize(f.size());
+    for (size_t i = 0; i < f.size(); ++i) {
+      const uint32_t u = std::bit_cast<uint32_t>(f[i]);
+      retain16[i] = uint16_t((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    flyx_tensor_view& v = views[size_t(w)];
+    v.dtype = FLYX_DT_BF16;
+    v.data = retain16.data();
+    v.nbytes = retain16.size() * sizeof(uint16_t);
+  }
+
+  WideResidual() {
+    blocks[kEmbed].kind = FLYX_BLOCK_EMBED;
+    blocks[kEmbed].embed.hidden = kHidden;
+    blocks[kEmbed].embed.vocab = kVocab;
+    blocks[kEmbed].embed.table = tensor(kVocab, kHidden);
+    blocks[kExpand] = hc(FLYX_HC_EXPAND);
+    blocks[kRead1] = read(true);
+    blocks[kBody1] = body();
+    blocks[kWrite1] = write();
+    blocks[kRead2] = read(true);
+    blocks[kRead2].hc.norm.offset = 1.0;
+    blocks[kBody2] = body();
+    blocks[kWrite2] = write();
+    blocks[kReadHead] = read(false);
+    blocks[kHead].kind = FLYX_BLOCK_HEAD;
+    blocks[kHead].head.hidden = kHidden;
+    blocks[kHead].head.vocab = kVocab;
+    blocks[kHead].head.norm = norm();
+    blocks[kHead].head.w = tensor(kVocab, kHidden);
+    done();
+    desc.vocab = kVocab;
+    desc.n_blocks = kBlocks;
+    desc.blocks = blocks.data();
+    retention_bf16();
+  }
+};
+
+// One rule of HC READ and WRITE (backend_abi.h flyx_hc_block) broken alone on WideResidual, and the refusal a backend
+// that runs them gives it (core/interfaces/abi_checks.h's reason, as block_refusal gives it); "" where the rules leave
+// the change alone (a field its phase never reads) and the backend opens the model.
+struct HcRuleCase {
+  const char* what;
+  void (*set)(WideResidual&);
+  const char* refusal;
+};
+
+inline const std::vector<HcRuleCase>& hc_rule_cases() {
+  using M = WideResidual;
+  static const std::vector<HcRuleCase> cases = {
+      {"a READ in the EXPAND's place", [](M& m) { m.blocks[M::kExpand] = m.blocks[M::kRead1]; },
+       "hc block 1: the target's first HC block is not EXPAND"},
+      {"a READ of 4 streams after an EXPAND of 3", [](M& m) { m.blocks[M::kRead2].hc.streams = 4; },
+       "hc block 5: HC blocks of one target with different streams"},
+      {"a MIX among READs and WRITEs", [](M& m) { m.blocks[M::kRead2].hc.phase = FLYX_HC_MIX; },
+       "hc block 5: HC READ/WRITE beside MIX/SCATTER"},
+      {"a SCATTER among READs and WRITEs", [](M& m) { m.blocks[M::kWrite2].hc.phase = FLYX_HC_SCATTER; },
+       "hc block 7: HC READ/WRITE beside MIX/SCATTER"},
+      {"a READ without its weights", [](M& m) { m.blocks[M::kRead1].hc.weights = -1; },
+       "hc block 2: HC READ without its weights"},
+      {"a READ's weights past the description's", [](M& m) { m.blocks[M::kRead1].hc.weights = m.desc.n_weights; },
+       "hc block 2: HC READ without its weights"},
+      {"a READ's has_side 2", [](M& m) { m.blocks[M::kRead1].hc.has_side = 2; },
+       "hc block 2: HC READ's has_side not 0 or 1"},
+      {"a side read without its weights",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.has_side = 1;
+         h.side_norm = h.norm;
+       },
+       "hc block 2: HC READ's side read without its side_weights or side_norm"},
+      {"a side read without its norm",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.has_side = 1;
+         h.side_weights = h.weights;
+       },
+       "hc block 2: HC READ's side read without its side_weights or side_norm"},
+      {"a READ's weights [streams, streams]",
+       [](M& m) { m.blocks[M::kRead1].hc.weights = m.blocks[M::kWrite1].hc.retain; },
+       "hc block 2: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a READ's weights [hidden]", [](M& m) { m.blocks[M::kRead1].hc.weights = m.blocks[M::kRead1].hc.norm.w; },
+       "hc block 2: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a READ's weights in F16",
+       [](M& m) { m.views[size_t(m.blocks[M::kRead1].hc.weights)].dtype = FLYX_DT_F16; },
+       "hc block 2: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a side read's weights [hidden]",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.has_side = 1;
+         h.side_weights = h.norm.w;
+         h.side_norm = h.norm;
+       },
+       "hc block 2: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a WRITE without its weights", [](M& m) { m.blocks[M::kWrite1].hc.weights = -1; },
+       "hc block 4: HC WRITE without its weights or retain"},
+      {"a WRITE without its retention", [](M& m) { m.blocks[M::kWrite1].hc.retain = -1; },
+       "hc block 4: HC WRITE without its weights or retain"},
+      {"a WRITE's weights [streams, streams]",
+       [](M& m) { m.blocks[M::kWrite1].hc.weights = m.blocks[M::kWrite1].hc.retain; },
+       "hc block 4: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a WRITE's retention [streams]", [](M& m) { m.blocks[M::kWrite1].hc.retain = m.blocks[M::kWrite1].hc.weights; },
+       "hc block 4: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a WRITE's retention in F16",
+       [](M& m) { m.views[size_t(m.blocks[M::kWrite1].hc.retain)].dtype = FLYX_DT_F16; },
+       "hc block 4: HC READ/WRITE weights not [streams] F32, or a retention not [streams, streams] F32 or BF16"},
+      {"a WRITE right after a WRITE, not its body", [](M& m) { m.blocks[M::kRead2] = m.blocks[M::kWrite1]; },
+       "hc block 5: HC WRITE not right after its mixer or FFN"},
+      {"a side read that no MoE of its layer reads",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.has_side = 1;
+         h.side_weights = h.weights;
+         h.side_norm = h.norm;
+       },
+       "hc block 2: HC READ's side rows not read, within its weight layer, by exactly one MoE with routed_from_side "
+       "(no other side writer between them)"},
+      {"a READ's and a WRITE's fields on the EXPAND, which reads none",
+       [](M& m) {
+         flyx_hc_block& e = m.blocks[M::kExpand].hc;
+         const flyx_hc_block& r = m.blocks[M::kRead1].hc;
+         e.weights = e.side_weights = r.weights;
+         e.retain = m.blocks[M::kWrite1].hc.retain;
+         e.has_side = 1;
+         e.side_norm = r.norm;
+       },
+       ""},
+      {"side fields on a READ without has_side, which reads neither",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.side_weights = h.weights;
+         h.side_norm = h.norm;
+       },
+       ""},
+      {"a READ's rank, down, up and inject, which it never reads",
+       [](M& m) {
+         flyx_hc_block& h = m.blocks[M::kRead1].hc;
+         h.rank = 4;
+         h.down = h.up = h.inject = 0;
+       },
+       ""},
+      {"a WRITE's norm, which it never reads", [](M& m) { m.blocks[M::kWrite1].hc.norm = m.blocks[M::kRead1].hc.norm; },
+       ""},
   };
   return cases;
 }

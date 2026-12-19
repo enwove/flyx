@@ -6,18 +6,26 @@
 // scalar or a per-layer stage without the norm after down.  Each descriptor is made here: one block in float32, an
 // MLP of 64 over 96 or an attention of two query heads and one K/V head of 32 over 64 (its K/V cache a state of its
 // own), an adapter of rank 4 on each of its linears where asked.  And what it reports of a model of several blocks
-// once open (BesideExpertsModel); and backend ABI 142's modes and fields, each refused as not implemented, beside
-// blocks built zeroed of the kinds it extends, which open as before (one_block.h ExtendedKinds).
+// once open (BesideExpertsModel); and backend ABI 142's modes and fields, each one the reference does not run yet
+// refused as not implemented, beside blocks built zeroed of the kinds it extends, which open as before (one_block.h
+// ExtendedKinds); the ones it runs held to their rules instead: a wide residual of HC READ and WRITE opens, and each
+// rule broken alone is refused in core/interfaces/abi_checks.h's words (one_block.h WideResidual, hc_rule_cases).
 #include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/interfaces/abi_checks.h"
 #include "tests/backends/cpu_ref/one_block.h"
 #include "tests/common/check.h"
 
 namespace {
+
+namespace checks = flyx::interfaces::abi_checks;
+
+// What the reference runs of ABI 142's modes (backends/cpu_ref/cpu_ref.cpp kImplemented): its gate refuses the rest.
+constexpr checks::Implemented kReferenceRuns{.hc_read_write = true};
 
 using flyx::test::check;
 using flyx::test::cpu_ref::kHead;
@@ -250,7 +258,8 @@ int main() {
     }
   }
   // Backend ABI 142: blocks built zeroed of each kind it extends open as before; each of its modes and fields, set
-  // alone, is refused in core/interfaces/abi_checks.h's words, as the reference runs none of them yet.
+  // alone, is refused in core/interfaces/abi_checks.h's words where the reference does not run it yet, and held to
+  // its rules where it does (below), never refused as not implemented.
   {
     using flyx::test::cpu_ref::ExtendedKinds;
     const ExtendedKinds zeroed;
@@ -261,7 +270,11 @@ int main() {
       ExtendedKinds model;
       c.set(model);
       const std::string got = refusal(model);
-      check(got == c.refusal, std::string(c.what) + ": refused as not implemented (" + got + ")");
+      if (!checks::unimplemented(model.desc, kReferenceRuns).empty())
+        check(got == c.refusal, std::string(c.what) + ": refused as not implemented (" + got + ")");
+      else
+        check(got.find(checks::kNotImplemented) == std::string::npos,
+              std::string(c.what) + ": run, so not refused as not implemented (" + got + ")");
     }
     // An MTP layer over an MoE without hyper-connections (ABI 142 allows it, 2.8) names no new field: the reference
     // refuses it by its own rule, as before ABI 142, until the commit that runs it.
@@ -270,6 +283,22 @@ int main() {
     const std::string old = refusal(moe_mtp);
     check(old == "non-HC MTP block requires an MLP block (not body_only) and output norm",
           "an MTP layer over an MoE without hyper-connections: refused as before ABI 142 (" + old + ")");
+  }
+  // HC READ and WRITE (flyx_hc_block), which the reference runs: the wide residual opens, and each rule broken alone
+  // is refused in core/interfaces/abi_checks.h's words (one_block.h hc_rule_cases).
+  {
+    using flyx::test::cpu_ref::WideResidual;
+    const WideResidual wide;
+    const std::string why = refusal(wide);
+    check(why.empty(), "a wide residual of HC READ and WRITE (float32 and bf16 retentions): opens" +
+                           (why.empty() ? std::string() : " (refused: " + why + ")"));
+    for (const flyx::test::cpu_ref::HcRuleCase& c : flyx::test::cpu_ref::hc_rule_cases()) {
+      WideResidual model;
+      c.set(model);
+      const std::string got = refusal(model);
+      const std::string as_said = got.empty() ? std::string(": opens") : ": refused (" + got + ")";
+      check(got == c.refusal, std::string(c.what) + as_said);
+    }
   }
   return flyx::test::finish("cpu_ref_open_test");
 }

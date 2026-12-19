@@ -8,6 +8,7 @@
 #   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads vs the interleaved reference
 #   ops/draft/           a drafter's tree (best_first_tree): its trunk the walk's chain, at most 7 drafts, then branches
 #                        best first, greedy and sampled, over blocks narrower and wider than the tree
+#   ops/hc/              a wide residual's static read and write (HC READ and WRITE) vs rows computed by hand
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
 #   models/              a model's description from a GGUF file means the one from its .flyx file
 #   models/drafters/     the DFlash2 drafter the architectures share: its config, the dense targets that take one
@@ -25,7 +26,8 @@
 #                        the positions it still holds for rewinds, restores and snapshots); the rings checkpoints
 #                        copy (sliding-window layers', the MTP layer's: their slots, what they hold for rewinds)
 #   backends/cpu_ref/    the MLP and attention blocks the float64 backend refuses at open, as the CUDA backend does at
-#                        load; a session's allocation failed back to its caller
+#                        load; a session's allocation failed back to its caller; a wide residual's rules at open and
+#                        its READ and WRITE through prefill passes
 #   e2e/                 the whole engine vs the Python reference (golden; make_tiny.py builds the tiny
 #                        models and their golden outputs), and a real model vs transformers; Mistral 3's Pixtral
 #                        tower on the backends and vs transformers (pixtral_oracle.py writes its mmproj)
@@ -319,6 +321,9 @@ flyx_add_unit_test(kv_nvfp4_test ops/attention/kv_nvfp4_test.cpp)
 add_test(NAME kv_nvfp4 COMMAND kv_nvfp4_test)
 flyx_add_unit_test(draft_tree_test ops/draft/tree_test.cpp)
 add_test(NAME draft_tree COMMAND draft_tree_test)
+# A wide residual's static read and write (ops/hc/ref.h, ABI 142 HC READ and WRITE).
+flyx_add_unit_test(hc_ops_test ops/hc/hc_test.cpp)
+add_test(NAME hc_ops COMMAND hc_ops_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
@@ -332,6 +337,10 @@ add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
 flyx_add_unit_test(cpu_ref_seq_geometry_test backends/cpu_ref/seq_geometry_test.cpp)
 add_dependencies(cpu_ref_seq_geometry_test flyx-cpu_ref)
 add_test(NAME cpu_ref_seq_geometry COMMAND cpu_ref_seq_geometry_test)
+# ABI 142's HC READ and WRITE through the reference's prefill passes, against a forward computed in the test.
+flyx_add_unit_test(cpu_ref_wide_residual_test backends/cpu_ref/wide_residual_test.cpp)
+add_dependencies(cpu_ref_wide_residual_test flyx-cpu_ref)
+add_test(NAME cpu_ref_wide_residual COMMAND cpu_ref_wide_residual_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
 add_dependencies(qwen4exp_e2e_test flyx-cpu_ref)
 set(qwen4exp_assets ${CMAKE_BINARY_DIR}/qwen4exp)

@@ -44,7 +44,7 @@ thread_local std::string g_error;
 
 // What cpu_ref runs of ABI 142's modes and fields: each unit's ops commit sets its own, and checks its rules in
 // open_model with core/interfaces/abi_checks.h's strings.
-constexpr flyx::interfaces::abi_checks::Implemented kImplemented{};
+constexpr flyx::interfaces::abi_checks::Implemented kImplemented{.hc_read_write = true};
 
 int fail(const std::string& msg) {
   g_error = msg;
@@ -311,9 +311,8 @@ struct RefSeq {
   const int32_t* pos_3d = nullptr;
   Vec x, feats;
   Vec streams, inject;  // Hyper-connection residuals [rows, streams, hidden] and per-stream injection gains.
-  // ABI 142: the pass's side rows [rows, hidden], an HC READ's second read (has_side) or an MTP's side norm, which an
-  // MoE with routed_from_side reads later in the layer.  Pass scratch: never saved, never rolled back.  Empty until
-  // the commit that runs those modes writes it.
+  // ABI 142: the pass's side rows [rows, hidden], an HC READ's second read (has_side), which an MoE with
+  // routed_from_side reads later in the layer.  Pass scratch: never saved, never rolled back.
   Vec side;
   Vec pli;  // ABI 91: the pass's per-layer inputs (FLYX_BLOCK_PER_LAYER_INPUT), rows x layers x dim
   // Pass-local depth-residual and looped-pass scratch (ABI 45).
@@ -434,6 +433,14 @@ void hc_scatter_row(double* wide, const double* x, const double* inject, int C, 
     for (int i = 0; i < H; ++i) wide[size_t(c) * H + i] += inject[c] * x[i];
 }
 
+// A WRITE's retention: the diagonal of its [streams, streams] matrix, the only entries it reads (flyx_hc_block).
+Vec retain_diagonal(const RefModel* M, int retain, int streams) {
+  const Vec& matrix = M->vec(retain);
+  Vec diag(static_cast<size_t>(streams));
+  for (int c = 0; c < streams; ++c) diag[size_t(c)] = matrix[size_t(c) * size_t(streams) + size_t(c)];
+  return diag;
+}
+
 void hyper_connection(RefSeq* s, const flyx_hc_block& b) {
   const int rows = s->rows, H = b.hidden, C = b.streams, W = H * C;
   if (b.phase == FLYX_HC_EXPAND) {
@@ -441,6 +448,31 @@ void hyper_connection(RefSeq* s, const flyx_hc_block& b) {
     for (int r = 0; r < rows; ++r)
       for (int c = 0; c < C; ++c)
         std::copy_n(s->x.data() + size_t(r) * H, H, s->streams.data() + (size_t(r) * C + c) * H);
+    return;
+  }
+  if (b.phase == FLYX_HC_READ) {  // the body's input (or the head's) and, with has_side, the pass's side rows
+    const RefModel* M = s->m;
+    const double* weights = M->vec(b.weights).data();
+    const double* gamma = b.norm.w >= 0 ? M->vec(b.norm.w).data() : nullptr;
+    const double* side_weights = b.has_side ? M->vec(b.side_weights).data() : nullptr;
+    const double* side_gamma = b.has_side ? M->vec(b.side_norm.w).data() : nullptr;
+    s->x.resize(size_t(rows) * H);
+    if (b.has_side) s->side.resize(size_t(rows) * H);
+    for (int r = 0; r < rows; ++r) {
+      const double* X = s->streams.data() + size_t(r) * W;
+      flyx::ops::hc_read_row(X, weights, C, H, gamma, b.norm.offset, b.norm.eps, s->x.data() + size_t(r) * H);
+      if (b.has_side)
+        flyx::ops::hc_read_row(X, side_weights, C, H, side_gamma, b.side_norm.offset, b.side_norm.eps,
+                               s->side.data() + size_t(r) * H);
+    }
+    return;
+  }
+  if (b.phase == FLYX_HC_WRITE) {  // the body's output x into every stream
+    const Vec diag = retain_diagonal(s->m, b.retain, C);
+    const double* weights = s->m->vec(b.weights).data();
+    for (int r = 0; r < rows; ++r)
+      flyx::ops::hc_write_row(s->streams.data() + size_t(r) * W, diag.data(), weights, s->x.data() + size_t(r) * H, C,
+                              H);
     return;
   }
   if (b.phase == FLYX_HC_SCATTER) {
@@ -453,6 +485,110 @@ void hyper_connection(RefSeq* s, const flyx_hc_block& b) {
   for (int r = 0; r < rows; ++r) {
     hc_mix_row(s->m, b, s->streams.data() + size_t(r) * W, s->x.data() + size_t(r) * H,
                b.phase == FLYX_HC_MIX ? s->inject.data() + size_t(r) * C : nullptr, rows);
+  }
+}
+
+// ABI 142's rules for a target's HC READ and WRITE (backend_abi.h flyx_hc_block), each refused in
+// core/interfaces/abi_checks.h's words.  The target's blocks are those of no drafter (an MTP's layer and HC blocks, a
+// kv-shared MTP's layers) and not an MLP an MoE runs beside its experts; a target with neither READ nor WRITE is taken
+// as before.  A weight layer (the CUDA backend's weight_layers) runs from a body up to the next mixer, the FFN after
+// an FFN, or the head.
+void check_hc_read_write(const flyx_model_desc& d) {
+  namespace checks = flyx::interfaces::abi_checks;
+  const int n = d.blocks ? std::max(d.n_blocks, 0) : 0;
+  std::vector<char> outside(static_cast<size_t>(n), 0);
+  auto mark = [&](int j) {
+    if (j >= 0 && j < n) outside[size_t(j)] = 1;
+  };
+  for (int i = 0; i < n; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP) {
+      mark(b.mtp.attn);
+      mark(b.mtp.mlp);
+      if (b.mtp.has_hc) {
+        mark(b.mtp.hc_attn);
+        mark(b.mtp.hc_ffn);
+        mark(b.mtp.hc_head);
+      }
+    } else if (b.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+      const int layers = std::clamp(b.kv_shared_mtp.layers, 0, n);
+      for (int j = 0; j < 2 * layers; ++j) mark(b.kv_shared_mtp.first_layer + j);
+    } else if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) {
+      mark(b.moe.mlp);
+    }
+  }
+  auto target_hc = [&](int j) -> const flyx_hc_block* {
+    return j >= 0 && j < n && !outside[size_t(j)] && d.blocks[j].kind == FLYX_BLOCK_HC ? &d.blocks[j].hc : nullptr;
+  };
+  auto read_or_write = [](const flyx_hc_block* h) {
+    return h && (h->phase == FLYX_HC_READ || h->phase == FLYX_HC_WRITE);
+  };
+  bool any = false;
+  for (int i = 0; i < n; ++i) any = any || read_or_write(target_hc(i));
+  if (!any) return;
+  auto mixer = [&](int j) {
+    const int k = d.blocks[j].kind;
+    return k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_GDN || k == FLYX_BLOCK_REL_ATTN;
+  };
+  auto ffn = [&](int j) { return d.blocks[j].kind == FLYX_BLOCK_MLP || d.blocks[j].kind == FLYX_BLOCK_MOE; };
+  auto target_body = [&](int j) { return j >= 0 && j < n && !outside[size_t(j)] && (mixer(j) || ffn(j)); };
+  auto refuse = [](int i, const char* reason) {
+    throw std::runtime_error(checks::block_refusal(FLYX_BLOCK_HC, i, reason));
+  };
+  auto present = [&](int w) { return d.weights && w >= 0 && w < d.n_weights && d.weights[w].t; };
+  auto per_stream = [&](int w, int streams) {  // [streams] F32
+    const flyx_tensor_view& t = *d.weights[w].t;
+    return t.dtype == FLYX_DT_F32 && t.ndim == 1 && t.shape[0] == streams;
+  };
+  auto retention = [&](int w, int streams) {  // [streams, streams] F32 or BF16
+    const flyx_tensor_view& t = *d.weights[w].t;
+    return (t.dtype == FLYX_DT_F32 || t.dtype == FLYX_DT_BF16) && t.ndim == 2 && t.shape[0] == streams &&
+           t.shape[1] == streams;
+  };
+  int first = -1;
+  bool mixes = false, statics = false;  // a MIX or SCATTER seen; a READ or WRITE seen
+  for (int i = 0; i < n; ++i) {
+    const flyx_hc_block* h = target_hc(i);
+    if (!h) continue;
+    if (first < 0) {
+      if (h->phase != FLYX_HC_EXPAND) refuse(i, checks::kHcFirstExpand);
+      first = i;
+    }
+    const int S = h->streams;
+    if (S != d.blocks[first].hc.streams) refuse(i, checks::kHcStreams);
+    mixes = mixes || h->phase == FLYX_HC_MIX || h->phase == FLYX_HC_SCATTER;
+    statics = statics || read_or_write(h);
+    if (mixes && statics) refuse(i, checks::kHcFamilies);
+    if (h->phase == FLYX_HC_READ) {
+      if (!present(h->weights)) refuse(i, checks::kHcReadWeights);
+      if (h->has_side != 0 && h->has_side != 1) refuse(i, checks::kHcReadHasSide);
+      if (h->has_side && (!present(h->side_weights) || !present(h->side_norm.w))) refuse(i, checks::kHcReadSide);
+      if (S < 1 || !per_stream(h->weights, S) || (h->has_side && !per_stream(h->side_weights, S)))
+        refuse(i, checks::kHcStaticShapes);
+    } else if (h->phase == FLYX_HC_WRITE) {
+      if (!present(h->weights) || !present(h->retain)) refuse(i, checks::kHcWriteWeights);
+      if (S < 1 || !per_stream(h->weights, S) || !retention(h->retain, S)) refuse(i, checks::kHcStaticShapes);
+      if (!target_body(i - 1)) refuse(i, checks::kHcWriteAfterBody);
+    }
+  }
+  // A READ's side rows: read by exactly one MoE of its weight layer routed from them, with no other side writer first.
+  for (int i = 0; i < n; ++i) {
+    const flyx_hc_block* h = target_hc(i);
+    if (!h || h->phase != FLYX_HC_READ || !h->has_side) continue;
+    int readers = 0;
+    bool body = false, ffn_seen = false;
+    for (int j = i + 1; j < n; ++j) {
+      if (outside[size_t(j)]) continue;
+      if (d.blocks[j].kind == FLYX_BLOCK_HEAD) break;
+      const flyx_hc_block* next = target_hc(j);
+      if (next && next->phase == FLYX_HC_READ && next->has_side) break;  // another side writer
+      if (!target_body(j)) continue;
+      if ((mixer(j) && body) || (ffn(j) && ffn_seen)) break;  // the next weight layer
+      body = true;
+      ffn_seen = ffn_seen || ffn(j);
+      if (d.blocks[j].kind == FLYX_BLOCK_MOE && d.blocks[j].moe.routed_from_side) ++readers;
+    }
+    if (readers != 1) refuse(i, checks::kHcSideReader);
   }
 }
 
@@ -2433,6 +2569,7 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
     // ABI 142's modes and fields this backend does not run yet, before anything else reads the description.
     if (const std::string why = flyx::interfaces::abi_checks::unimplemented(*desc, kImplemented); !why.empty())
       throw std::runtime_error(why);
+    check_hc_read_write(*desc);  // and the rules of those it runs: HC READ and WRITE
     // The vision linears (vision_lins), and those quantized at load as vision_quant asks (vision_lin_w): all of them
     // under q8 and nvfp4 but a merge block's that holds its own exact (exact_weights).  The others are held as the
     // CUDA backend's exact path holds them: a float matrix as bf16.
