@@ -249,6 +249,7 @@ flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(unified_planner_test core/plan/unified_planner_test.cpp)
 flyx_add_unit_test(formula_test core/plan/formula_test.cpp)
 flyx_add_unit_test(tree_planner_test core/plan/tree_planner_test.cpp)
+flyx_add_unit_test(planner_oracle_test core/plan/planner_oracle_test.cpp)
 flyx_add_unit_test(live_bridge_test core/plan/live_bridge_test.cpp)
 flyx_add_unit_test(pool_layout_test core/plan/pool_layout_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
@@ -693,13 +694,16 @@ add_test(NAME resource_walk COMMAND resource_walk_test)
 # against a recorded digest over random manifests, UnifiedPlanner::plan at MoE scale (40 layers x 256 experts) timed (pure CPU).
 add_test(NAME unified_planner COMMAND unified_planner_test)
 # The planner's pure physics (core/plan/formula): topology, max-min bandwidth over links and buses, per-node space and the
-# short-prompt trim lower bound, a pass's timeline (prefetch depth, staging ring, PLE offers, tail restore; pure CPU).
+# short-prompt trim lower bound, and the canonical tree timeline evaluator (prefetch depth, staging ring, offers, tail restore; pure CPU).
 add_test(NAME formula COMMAND formula_test)
 # The tree formula and the unified planner (core/plan/formula/{space,compute,tree_formula}, core/plan/planner/): the four
-# space inequalities, the roofline and its calibrator, a ModelTree's index (loops counted once in space, R times in
+# space inequalities, the roofline, a ModelTree's index (loops counted once in space, R times in
 # time), one Planner::plan over every width (fast path, CPU/GPU crossover, tail return home), the 3-layer 32K worked
 # example, NVIDIA + AMD sharing host DDR, and Planner::plan timed at 40 layers x 256 experts (pure CPU).
 add_test(NAME tree_planner COMMAND tree_planner_test)
+# Exhaustive brute-force small-scale planner oracle (core/plan/planner against every legal placement through
+# formula::evaluate_tree across dense, MoE, tight VRAM/pinned/pageable, CPU+DDR contention, heterogeneous and infeasible cases; pure CPU).
+add_test(NAME planner_oracle COMMAND planner_oracle_test)
 # The live bridge (core/plan/planner/live_bridge): a manifest's movable weights indexed as a tree, the structural index
 # cache, packed_pool_end against build_pool_layout, and plan_live_step's residents (pure CPU).
 add_test(NAME live_bridge COMMAND live_bridge_test)
