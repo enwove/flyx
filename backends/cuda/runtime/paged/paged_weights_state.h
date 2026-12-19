@@ -147,6 +147,7 @@ struct TailPreloadItem {
   bool is_expert = false;
 };
 
+// Enqueue on `stream`: a lane's, inside TransferLanes::issue's work (they never call the lanes themselves).
 void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
                          HostTransferEngine& xfer, cudaStream_t stream);
 void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
@@ -249,7 +250,10 @@ struct PagedWeightsState {
   int device = 0;
   size_t host_granule = 0;
   size_t n_weight_layers = 0;
-  cudaStream_t copy_stream = nullptr;
+  // No copy stream of its own: every load, bind and table copy goes through the paged runtime's TransferLanes (set by
+  // materialize_from_disk and the test install; the runtime outlives this state).  ~PagedWeightsState drains them
+  // before the tables they write go.
+  TransferLanes* copy_lanes = nullptr;
   std::vector<DenseObject> dense_objs;
   std::vector<ExpertLayer> expert_layers;
   std::unordered_map<int, size_t> block_to_dense;     // block index -> dense_objs index
@@ -326,6 +330,13 @@ struct PagedWeightsState {
 
   ~PagedWeightsState() {
     if (tail_engine) tail_engine->background().cancel_and_sync();
+    if (copy_lanes) {
+      try {
+        copy_lanes->sync_all();
+      } catch (...) {
+        (void)cudaGetLastError();
+      }
+    }
     if (auto* pool = workers()) {
       pool->quiesce();
       pool->clear_planes();
@@ -339,10 +350,6 @@ struct PagedWeightsState {
     }
     pageable_decode_buf = nullptr;
     pageable_decode_buf_bytes = 0;
-    if (copy_stream) {
-      (void)cudaStreamSynchronize(copy_stream);
-      (void)cudaStreamDestroy(copy_stream);
-    }
     if (hist_stream) {
       (void)cudaStreamSynchronize(hist_stream);
       (void)cudaStreamDestroy(hist_stream);

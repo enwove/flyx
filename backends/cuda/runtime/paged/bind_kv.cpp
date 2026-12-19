@@ -406,9 +406,13 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
         host.push_back({s->sconv[i].win, s->sconv[i].replay});
         s->sconv_layers_wins[i] = s->sconv[i].win;
       }
-      CK(cudaMemcpyAsync(s->sconv_layers, host.data(), host.size() * sizeof(ShortConvLayer), cudaMemcpyHostToDevice,
-                         s->st));
-      CK(cudaStreamSynchronize(s->st));
+      (void)m->paged->lanes().h2d(
+          [&](cudaStream_t lane) {
+            CK(cudaMemcpyAsync(s->sconv_layers, host.data(), host.size() * sizeof(ShortConvLayer),
+                               cudaMemcpyHostToDevice, lane));
+          },
+          s->st);
+      CK(cudaStreamSynchronize(s->st));  // s->st follows the lane's copy: the table landed
     }
   }
   if (materialize_draft && any_draft_active) {
@@ -468,11 +472,12 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
 
 namespace {
 
-// Replay any committed host_valid bytes intersecting [lo, hi) onto mapped device pages on `stream`,
-// then subtract the copied intervals from host_valid so VRAM becomes authoritative for [lo, hi)
-// while leaving any still-unmapped tail ranges (such as FP8 scale planes or unmapped KV tails) intact.
-void replay_host_valid_span(ObjectTable& table, HostTransferEngine& xfer, int tid, size_t lo, size_t hi,
-                            cudaStream_t stream) {
+// Replay any committed host_valid bytes intersecting [lo, hi) onto mapped device pages, on the critical lane ordered
+// on `stream` (none: landed on return), then subtract the copied intervals from host_valid so VRAM becomes
+// authoritative for [lo, hi) while leaving any still-unmapped tail ranges (such as FP8 scale planes or unmapped KV
+// tails) intact.
+void replay_host_valid_span(ObjectTable& table, HostTransferEngine& xfer, TransferLanes& lanes, int tid, size_t lo,
+                            size_t hi, cudaStream_t stream) {
   if (tid < 0 || hi <= lo) return;
   const ObjectRecord& rec = table.get(tid);
   if (!rec.has_host_backing() || rec.host_valid.empty()) return;
@@ -484,9 +489,12 @@ void replay_host_valid_span(ObjectTable& table, HostTransferEngine& xfer, int ti
     const size_t rhi = std::min(e, hi);
     if (rhi <= rlo) continue;
     uint8_t* dst = table.current_device_ptr(tid, rlo, rhi - rlo);
-    (void)copy_h2d_host_aware(xfer, dst, host + rlo, rec.host_tier, rhi - rlo, stream);
+    (void)lanes.h2d(
+        [&](cudaStream_t lane) { (void)copy_h2d_host_aware(xfer, dst, host + rlo, rec.host_tier, rhi - rlo, lane); },
+        stream);
     replayed.emplace_back(rlo, rhi);
   }
+  if (!stream && !replayed.empty()) lanes.sync(FenceStream::kH2DCritical);
   for (const auto& [rlo, rhi] : replayed) table.clear_host_valid_range(tid, rlo, rhi - rlo);
 }
 
@@ -495,7 +503,7 @@ void replay_host_valid_span(ObjectTable& table, HostTransferEngine& xfer, int ti
 size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero) {
   size_t& held = direct_held_end_[tid];
   if (bytes <= held) {
-    replay_host_valid_span(table_, transfer_engine_, tid, 0, bytes, stream);
+    replay_host_valid_span(table_, transfer_engine_, lanes_, tid, 0, bytes, stream);
     return held;
   }
   const ObjectRecord& rec = table_.get(tid);
@@ -507,7 +515,7 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
     held = bytes;
     if (zero && was == 0 && stream)
       CK(cudaMemsetAsync(table_.current_device_base_ptr(tid), 0, bytes, stream));
-    replay_host_valid_span(table_, transfer_engine_, tid, 0, bytes, stream);
+    replay_host_valid_span(table_, transfer_engine_, lanes_, tid, 0, bytes, stream);
     return held;
   }
   if (bytes > rec.va_bytes)
@@ -519,7 +527,7 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
   held = bytes;
   if (zero && was == 0 && stream)
     CK(cudaMemsetAsync(rec.device_ptr(), 0, bytes, stream));
-  replay_host_valid_span(table_, transfer_engine_, tid, 0, bytes, stream);
+  replay_host_valid_span(table_, transfer_engine_, lanes_, tid, 0, bytes, stream);
   return held;
 }
 
@@ -535,14 +543,14 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
     size_t& held = direct_span_held_end_[{tid, offset}];
     if (held == 0) held = offset;
     if (want_end <= held) {
-      replay_host_valid_span(table_, transfer_engine_, tid, offset, want_end, stream);
+      replay_host_valid_span(table_, transfer_engine_, lanes_, tid, offset, want_end, stream);
       return held;
     }
     const size_t was = held;
     held = want_end;
     if (zero && was == offset && stream)
       CK(cudaMemsetAsync(table_.current_device_base_ptr(tid) + offset, 0, bytes, stream));
-    replay_host_valid_span(table_, transfer_engine_, tid, offset, want_end, stream);
+    replay_host_valid_span(table_, transfer_engine_, lanes_, tid, offset, want_end, stream);
     return held;
   }
   if (want_end > rec.va_bytes)
@@ -550,7 +558,7 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
   size_t& held = direct_span_held_end_[{tid, offset}];
   if (held == 0) held = offset;
   if (want_end <= held) {
-    replay_host_valid_span(table_, transfer_engine_, tid, offset, want_end, stream);
+    replay_host_valid_span(table_, transfer_engine_, lanes_, tid, offset, want_end, stream);
     return held;
   }
   const StepPiece piece{tid, 0, want_end - held, held};
@@ -560,7 +568,7 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
   held = want_end;
   if (zero && was == offset && stream)
     CK(cudaMemsetAsync(rec.device_ptr() + offset, 0, bytes, stream));
-  replay_host_valid_span(table_, transfer_engine_, tid, offset, want_end, stream);
+  replay_host_valid_span(table_, transfer_engine_, lanes_, tid, offset, want_end, stream);
   return held;
 }
 
@@ -840,7 +848,7 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
         changed = true;
       }
       if (table.device_range_resident_or_bound(tid, off, len)) {
-        replay_host_valid_span(table, rt.transfer_engine(), tid, off, off + len, stream);
+        replay_host_valid_span(table, rt.transfer_engine(), rt.lanes(), tid, off, off + len, stream);
       }
     }
   };
@@ -930,15 +938,21 @@ PagedHome paged_range_home(const flyx_bmodel* m, int tid, size_t offset, size_t 
 void paged_move(const flyx_bmodel* m, int tid, size_t offset, void* host, size_t bytes, bool save, cudaStream_t stream) {
   if (bytes == 0) return;
   ObjectTable& objs = m->paged->objects();
+  TransferLanes& lanes = m->paged->lanes();
   const ObjectRecord& rec = objs.get(tid);
   const bool dev_mapped = objs.device_range_resident_or_bound(tid, offset, bytes);
+  // The copies go on the runtime's lanes (into host memory: kD2H; into the device: kH2DCritical), ordered on
+  // `stream` as if issued there: after the state the stream computed, before what it computes from the restore.
+  auto copy = [&](FenceStream lane, void* dst, const void* src, cudaMemcpyKind kind) {
+    (void)lanes.issue(lane, [&](cudaStream_t on) { CK(cudaMemcpyAsync(dst, src, bytes, kind, on)); }, stream);
+  };
   if (save) {
     switch (paged_home(dev_mapped, rec.host_range_valid(offset, bytes))) {
       case PagedHome::device:
-        CK(cudaMemcpyAsync(host, objs.current_device_ptr(tid, offset, bytes), bytes, cudaMemcpyDeviceToHost, stream));
+        copy(FenceStream::kD2H, host, objs.current_device_ptr(tid, offset, bytes), cudaMemcpyDeviceToHost);
         return;
       case PagedHome::host:
-        CK(cudaMemcpyAsync(host, rec.host_ptr() + offset, bytes, cudaMemcpyHostToHost, stream));
+        copy(FenceStream::kD2H, host, rec.host_ptr() + offset, cudaMemcpyHostToHost);
         return;
       case PagedHome::none:
         throw std::logic_error("paged checkpoint save: '" + rec.name + "' range [" + std::to_string(offset) + ", " +
@@ -949,10 +963,10 @@ void paged_move(const flyx_bmodel* m, int tid, size_t offset, void* host, size_t
   }
   const PagedLoadTargets to = paged_load_targets(dev_mapped, rec.has_host_copy());
   if (to.device)
-    CK(cudaMemcpyAsync(objs.current_device_ptr(tid, offset, bytes), host, bytes, cudaMemcpyHostToDevice, stream));
+    copy(FenceStream::kH2DCritical, objs.current_device_ptr(tid, offset, bytes), host, cudaMemcpyHostToDevice);
   if (to.host) {
     objs.ensure_host_backing_range(tid, offset, bytes);
-    CK(cudaMemcpyAsync(rec.host_ptr() + offset, host, bytes, cudaMemcpyHostToHost, stream));
+    copy(FenceStream::kD2H, rec.host_ptr() + offset, host, cudaMemcpyHostToHost);
     objs.add_host_valid_range(tid, offset, bytes);
   }
 }
@@ -1017,11 +1031,17 @@ void paged_fold_host_window(const flyx_bmodel* m, int tid, size_t slot_floats, i
   const int fresh = std::min(rows, hist), kept = hist - fresh;
   uint8_t* out = rec.host_ptr() + size_t(out_slot) * slot_bytes;
   const uint8_t* in = rec.host_ptr() + size_t(in_slot) * slot_bytes;
-  if (kept > 0)
-    CK(cudaMemcpyAsync(out, in + size_t(fresh) * row, size_t(kept) * row, cudaMemcpyHostToHost, stream));
-  if (fresh > 0)
-    CK(cudaMemcpyAsync(out + size_t(kept) * row, replay + size_t(rows - fresh) * size_t(channels), size_t(fresh) * row,
-                       cudaMemcpyDeviceToHost, stream));
+  if (kept <= 0 && fresh <= 0) return;
+  // Both land in host memory: the D2H lane, ordered on `stream` as if issued there.
+  (void)m->paged->lanes().d2h(
+      [&](cudaStream_t lane) {
+        if (kept > 0)
+          CK(cudaMemcpyAsync(out, in + size_t(fresh) * row, size_t(kept) * row, cudaMemcpyHostToHost, lane));
+        if (fresh > 0)
+          CK(cudaMemcpyAsync(out + size_t(kept) * row, replay + size_t(rows - fresh) * size_t(channels),
+                             size_t(fresh) * row, cudaMemcpyDeviceToHost, lane));
+      },
+      stream);
 }
 
 bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream, int64_t active_end) {
@@ -1074,7 +1094,8 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
   return any;
 }
 
-void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
+void bind_paged_kv(const flyx_bmodel* m, bool* copies_pending) {
+  if (copies_pending) *copies_pending = false;
   if (!m || !m->paged) return;
   PagedRuntime& rt = *m->paged;
   // Nothing of this class pinned (load/prefill publishes): the executor's lists own the mapping then.
@@ -1085,12 +1106,8 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
   }
   if (!any) return;
 
-  cudaStream_t stream = rt.executor().copy_stream();
-  bool owns_stream = false;
-  if (!stream) {
-    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    owns_stream = true;
-  }
+  // The reloads go on the runtime's critical lane (TransferLanes::h2d), where the executor's pulls go too.
+  TransferLanes& lanes = rt.lanes();
   uint64_t copied = 0;
   bool any_async = false;
   const auto t0 = std::chrono::steady_clock::now();
@@ -1113,9 +1130,11 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
           const size_t lo = begin, hi = end < cap ? end : cap;
           if (hi <= lo) continue;
           uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
-          if (!copy_h2d_host_aware(rt.transfer_engine(), dst, host + lo, rec.host_tier, hi - lo, stream)
-                   .destination_ready)
-            any_async = true;
+          (void)lanes.h2d([&](cudaStream_t lane) {
+            if (!copy_h2d_host_aware(rt.transfer_engine(), dst, host + lo, rec.host_tier, hi - lo, lane)
+                     .destination_ready)
+              any_async = true;
+          });
           copied += hi - lo;
           reloaded_ranges.push_back({piece.object, {lo, hi - lo}});
         }
@@ -1139,32 +1158,37 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
             const size_t hi = std::min(r_hi, g * gran);
             if (hi <= lo) continue;
             uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
-            if (!copy_h2d_host_aware(rt.transfer_engine(), dst, host + lo, rec.host_tier, hi - lo, stream)
-                     .destination_ready)
-              any_async = true;
+            (void)lanes.h2d([&](cudaStream_t lane) {
+              if (!copy_h2d_host_aware(rt.transfer_engine(), dst, host + lo, rec.host_tier, hi - lo, lane)
+                       .destination_ready)
+                any_async = true;
+            });
             copied += hi - lo;
             reloaded_ranges.push_back({piece.object, {lo, hi - lo}});
           }
         }
       }
     }
-    // Once scheduled onto `stream` (drained before any future load_plan or kernel), VRAM holds the authoritative
+    // Once scheduled onto the lane (drained before any future load_plan or kernel), VRAM holds the authoritative
     // state for the copied spans; subtract only those spans from host_valid so later publishes never replay stale
     // bytes while preserving any still-unmapped tail spans for future growth.
     for (const auto& [tid, range] : reloaded_ranges) {
       rt.objects().clear_host_valid_range(tid, range.first, range.second);
     }
-    if (async_stream && !owns_stream) {
-      *async_stream = any_async ? stream : nullptr;
+    if (copies_pending) {
+      *copies_pending = any_async;
     } else if (any_async) {
-      CK(cudaStreamSynchronize(stream));
+      lanes.sync(FenceStream::kH2DCritical);
     }
   } catch (...) {
-    if (owns_stream) (void)cudaStreamDestroy(stream);
+    try {
+      lanes.sync(FenceStream::kH2DCritical);  // nothing queued outlives the failure's cleanup
+    } catch (...) {
+      (void)cudaGetLastError();
+    }
     throw;
   }
-  if (owns_stream) CK(cudaStreamDestroy(stream));
-  if (m->verbose && copied > 0 && !(async_stream && !owns_stream)) {
+  if (m->verbose && copied > 0 && !copies_pending) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "flyx-cuda: paged decode reload: %.1f MiB host-valid K/V and ShortConv copied in %.3f ms\n",
                  double(copied) / double(1 << 20), ms);

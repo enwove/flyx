@@ -56,7 +56,9 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   st.n_weight_layers = wlayers.size();
   CK(cudaGetDevice(&st.device));
   st.host_granule = vmm::granularity(/*host=*/true, st.device);
-  if (!st.copy_stream) CK(create_stream_flags(&st.copy_stream, cudaStreamNonBlocking));
+  // Every upload and tail save below goes through the runtime's lanes (kH2DCritical, kD2H): no copy stream of its own.
+  TransferLanes& lanes = rt.lanes();
+  st.copy_lanes = &lanes;
 
   // Collect manifest weight objects from ObjectTable.
   int embed_tid = -1, head_tid = -1;
@@ -523,8 +525,11 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       }
       if (dst && sink.cursor < pd.slab_bytes) {
         const size_t slack = pd.slab_bytes - sink.cursor;
-        if (pd.is_device) CK(cudaMemsetAsync(dst + sink.cursor, 0, slack, st.copy_stream));
-        else std::memset(dst + sink.cursor, 0, slack);
+        if (pd.is_device) {
+          (void)lanes.h2d([&](cudaStream_t s) { CK(cudaMemsetAsync(dst + sink.cursor, 0, slack, s)); });
+        } else {
+          std::memset(dst + sink.cursor, 0, slack);
+        }
       }
       obj.packed_bytes = sink.cursor;
       dense_bytes_total += sink.cursor;
@@ -535,7 +540,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         if (pd.dual_copy && !pd.is_pageable && dst) {
           uint8_t* const gpu_dst = tbl.current_device_base_ptr(pd.tid);
           if (gpu_dst && tbl.get(pd.tid).is_host_gpu_accessible()) {
-            CK(cudaMemcpyAsync(gpu_dst, dst, pd.slab_bytes, cudaMemcpyHostToDevice, st.copy_stream));
+            (void)lanes.h2d(
+                [&](cudaStream_t s) { CK(cudaMemcpyAsync(gpu_dst, dst, pd.slab_bytes, cudaMemcpyHostToDevice, s)); });
             device_packed_tids.push_back({pd.tid, pd.slab_bytes});
             rt.mark_dual_copy_host(pd.tid);
           }
@@ -618,14 +624,14 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     for (const DeferredGroupTarget& t : targets) {
       for (const ObjectRange& gap : object_gaps(deferred_group_planes(layer, t.count, t.offsets), t.slab_bytes)) {
         if (t.device) {
-          CK(cudaMemsetAsync(t.base + gap.offset, 0, gap.bytes, st.copy_stream));
+          (void)lanes.h2d([&](cudaStream_t s) { CK(cudaMemsetAsync(t.base + gap.offset, 0, gap.bytes, s)); });
           any_dev_gap = true;
         } else {
           std::memset(t.base + gap.offset, 0, gap.bytes);
         }
       }
     }
-    if (any_dev_gap) CK(cudaStreamSynchronize(st.copy_stream));
+    if (any_dev_gap) lanes.sync(FenceStream::kH2DCritical);  // the loader's own copies land over the zeroed gaps
     L.expert_into(layer.gate_up.weights, dest.gate_up, /*first_scales=*/layer.stacked, /*sync_device=*/false);
     if (dest.separate) L.expert_into(layer.up.weights, dest.up, /*first_scales=*/false, /*sync_device=*/false);
     L.expert_into(layer.down.weights, dest.down, /*first_scales=*/false, /*sync_device=*/false);
@@ -648,7 +654,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       size_t run_bytes = 0;
       auto flush_run = [&]() {
         if (run_bytes > 0) {
-          CK(cudaMemcpyAsync(run_dst, run_src, run_bytes, cudaMemcpyHostToDevice, st.copy_stream));
+          (void)lanes.h2d(
+              [&](cudaStream_t s) { CK(cudaMemcpyAsync(run_dst, run_src, run_bytes, cudaMemcpyHostToDevice, s)); });
           run_bytes = 0;
         }
       };
@@ -680,14 +687,18 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     uint32_t* shared_hist = nullptr;
     if (pe.el.n_experts > 0) {
       shared_hist = m->alloc<uint32_t>(2 * size_t(pe.el.n_experts));
-      CK(cudaMemsetAsync(shared_hist, 0, 2 * size_t(pe.el.n_experts) * sizeof(uint32_t), st.copy_stream));
+      (void)lanes.h2d([&](cudaStream_t s) {
+        CK(cudaMemsetAsync(shared_hist, 0, 2 * size_t(pe.el.n_experts) * sizeof(uint32_t), s));
+      });
     }
     pe.el.route_histogram = shared_hist;
     CK(cuda_alloc_device(reinterpret_cast<void**>(&pe.el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
     CK(cuda_alloc_device(reinterpret_cast<void**>(&pe.el.dev_hosts), size_t(n_groups) * sizeof(const uint8_t*)));
     CK(cuda_alloc_device(reinterpret_cast<void**>(&pe.el.dev_resident), size_t(pe.el.n_experts) * sizeof(uint8_t)));
     CK(cuda_alloc_device(reinterpret_cast<void**>(&pe.el.dev_cpu_ok), size_t(pe.el.n_experts) * sizeof(uint8_t)));
-    CK(cudaMemsetAsync(pe.el.dev_cpu_ok, 0, size_t(pe.el.n_experts) * sizeof(uint8_t), st.copy_stream));
+    (void)lanes.h2d([&](cudaStream_t s) {
+      CK(cudaMemsetAsync(pe.el.dev_cpu_ok, 0, size_t(pe.el.n_experts) * sizeof(uint8_t), s));
+    });
     CK(cuda_alloc_pinned(reinterpret_cast<void**>(&pe.el.host_bases_ring),
                      size_t(ExpertLayer::kDevBasesSlots) * size_t(n_groups) * sizeof(const uint8_t*),
                      cudaHostAllocDefault));
@@ -697,8 +708,10 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     }
     pe.el.last_hosts.assign(size_t(n_groups), nullptr);
     for (int gi = 0; gi < n_groups; ++gi) pe.el.last_hosts[size_t(gi)] = pe.el.groups[size_t(gi)].host_ptr;
-    CK(cudaMemcpyAsync(pe.el.dev_hosts, pe.el.last_hosts.data(), size_t(n_groups) * sizeof(const uint8_t*),
-                       cudaMemcpyHostToDevice, st.copy_stream));
+    (void)lanes.h2d([&](cudaStream_t s) {
+      CK(cudaMemcpyAsync(pe.el.dev_hosts, pe.el.last_hosts.data(), size_t(n_groups) * sizeof(const uint8_t*),
+                         cudaMemcpyHostToDevice, s));
+    });
 
     for (int bi : pe.el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(bi)]);
@@ -740,7 +753,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   if (access_pipe.worker.joinable()) access_pipe.worker.join();
   host_vmm.add(access_pipe.bg_vmm);
   const auto s0 = std::chrono::steady_clock::now();
-  CK(cudaStreamSynchronize(st.copy_stream));
+  lanes.sync(FenceStream::kH2DCritical);
   L.sync_staging();
   sync_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - s0).count();
   for (const auto& [tid, slab_bytes] : device_packed_tids) {
@@ -832,9 +845,11 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
             }
           }
           if (on_device && rec.has_host_backing() && rec.host_ptr() && target_obj->packed_bytes > orig_tail) {
-            CK(cudaMemcpyAsync(rec.host_ptr() + orig_tail, base + orig_tail, target_obj->packed_bytes - orig_tail,
-                               cudaMemcpyDeviceToHost, st.copy_stream));
-            CK(cudaStreamSynchronize(st.copy_stream));
+            (void)lanes.d2h([&](cudaStream_t s) {
+              CK(cudaMemcpyAsync(rec.host_ptr() + orig_tail, base + orig_tail, target_obj->packed_bytes - orig_tail,
+                                 cudaMemcpyDeviceToHost, s));
+            });
+            lanes.sync(FenceStream::kD2H);
           }
         }
       }

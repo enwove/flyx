@@ -5358,7 +5358,7 @@ void test_host_transfer_low_pin_fallback() {
       };
       std::vector<HostTransferEngine::PageableD2hJob> jobs;
       jobs.push_back(std::move(job));
-      eng.submit_pageable_d2h_batch(device, std::move(jobs));
+      eng.submit_pageable_d2h_batch(device, stream, std::move(jobs));
       eng.drain_d2h_ring();
       EXPECT(host_done.load() == 1);
       EXPECT(std::memcmp(evicted.data(), src.data(), evicted.size()) == 0);

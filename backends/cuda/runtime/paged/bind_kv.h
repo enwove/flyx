@@ -24,7 +24,8 @@ namespace flyx::cuda::paged {
 // pass.
 PagedHome paged_range_home(const flyx_bmodel* m, int tid, size_t offset, size_t bytes);
 
-// One copy between `host` (any host memory) and the object's range, on `stream`: a save reads its home (throws
+// One copy between `host` (any host memory) and the object's range, on the runtime's lanes ordered on `stream` as if
+// issued there (TransferLanes::issue): a save reads its home (throws
 // std::logic_error when none: the caller refuses first, paged_range_home), a restore writes paged_load_targets (host
 // backing ensured, the range added to host_valid).
 void paged_move(const flyx_bmodel* m, int tid, size_t offset, void* host, size_t bytes, bool save, cudaStream_t stream);
@@ -179,8 +180,9 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
 // Called after every load_plan (class_bindings.h). A decode plan (phase 1) pins the visit K/V planes
 // and ShortConv windows resident whole; this fills the pinned ranges from the host ranges the prefill
 // write-backs committed, so the rounds read the prompt's K/V. No-op when nothing of this class is
-// pinned (load and prefill publishes). When async_stream is non-null, enqueues on *async_stream without
-// synchronizing so the caller can overlap it with bind_paged_weights and synchronize afterward.
-void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream = nullptr);
+// pinned (load and prefill publishes). The copies go on the runtime's critical lane; with `copies_pending`, they are
+// left in flight (*copies_pending: any were) so the caller can overlap them with bind_paged_weights and synchronize
+// the lane afterward, else they landed on return.
+void bind_paged_kv(const flyx_bmodel* m, bool* copies_pending = nullptr);
 
 }  // namespace flyx::cuda::paged

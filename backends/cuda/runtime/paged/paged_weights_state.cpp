@@ -96,7 +96,9 @@ void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, si
                           cudaStream_t stream) {
   if (bytes == 0) return;
   if (host_gpu_accessible) {
-    rt.load_resident_contents(tid, host_src, bytes, stream);
+    // `stream` is a lane's (inside TransferLanes::issue's work): the copy goes on it as is.
+    uint8_t* const dst = rt.resident_load_target(tid, host_src, bytes);
+    CK(cudaMemcpyAsync(dst, host_src, bytes, cudaMemcpyHostToDevice, stream));
     return;
   }
   uint8_t* dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(tid));

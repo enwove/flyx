@@ -7,9 +7,9 @@
 //
 //   kDisk          file reads into pageable buffers               host
 //   kCpuStage      pageable -> pinned staging ring copies          host
-//   kH2DCritical   pulls a step's compute reads                    GPU (copy_stream)
-//   kH2DBackground the tail-of-pass decode restores               GPU (tail_stream; chunked, paced)
-//   kD2H           write-backs and evictions of clobbered slots    GPU (d2h_stream)
+//   kH2DCritical   pulls a step's compute reads                    GPU (the critical copy stream)
+//   kH2DBackground the tail-of-pass decode restores               GPU (the tail stream; chunked, paced)
+//   kD2H           write-backs and evictions of clobbered slots    GPU (the D2H stream)
 //   kCpuDrain      pinned bounce -> pageable host copies           host
 //
 // A lane runs its ops one at a time in its order, never reordered; a wait on (lane, seq) therefore covers every earlier

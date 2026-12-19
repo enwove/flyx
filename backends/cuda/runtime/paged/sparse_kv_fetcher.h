@@ -36,6 +36,10 @@ namespace flyx::cuda::paged {
 
 class PagedRuntime;
 class PoolVmmBuf;
+struct TransferLanes;
+
+// The paged runtime's transfer lanes (nullptr: no paged runtime), for a mover outside the paged layer.
+TransferLanes* paged_lanes(const flyx_bmodel* m) noexcept;
 
 // A Strata pageable layer's home (KvBuf::k_page ...: positions from its device part on, pageable_staged) and a QSA
 // layer's exact home (QsaCache::host_k ...: every position, its device row a position, pinned_zero_copy).
@@ -55,9 +59,12 @@ struct HomeReconcileCounts {
 HomeReconcileCounts home_reconcile_for_test();
 
 // Positions [lo, hi) (none before the home's origin) between a home and the device cells `cells` (KvRef::slot_of's
-// ring: KvBuf::ref()), run by run (for_each_cell_run): K, V, then the scales of an FP8 home, on stream `st`.  Strata's
-// prefill flush and rollback reload, a QSA prompt pass's copies and its resync all move through here.
-void move_home_rows(const SparseKvHome& home, const KvRef& cells, int lo, int hi, bool to_host, cudaStream_t st);
+// ring: KvBuf::ref()), run by run (for_each_cell_run): K, V, then the scales of an FP8 home, ordered on stream `st`.
+// Strata's prefill flush and rollback reload, a QSA prompt pass's copies and its resync, a checkpoint's QSA window all
+// move through here.  With `lanes` (paged_lanes: a paged runtime's) the rows go on its D2H lane (to the host) or its
+// critical lane (to the device), ordered on `st` as if issued there (TransferLanes::issue); without, on `st` itself.
+void move_home_rows(const SparseKvHome& home, const KvRef& cells, int lo, int hi, bool to_host, cudaStream_t st,
+                    TransferLanes* lanes = nullptr);
 // Tests: move_home_rows' calls with a span to move so far, by the home's tier (it is wired where it should be).
 uint64_t home_moves_for_test(interfaces::SparseKvTier tier);
 

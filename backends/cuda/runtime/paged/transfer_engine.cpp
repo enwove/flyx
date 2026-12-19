@@ -25,8 +25,20 @@ bool TransferEngine::compile_pass(const PassDescription& pass) {
 
 bool TransferEngine::load_program(FenceProgram program) { return reset_program(std::move(program)); }
 
+bool TransferEngine::program_in_flight() const {
+  auto bound = [](const InFlight& f) { return f.kind != InFlight::kCustom && f.kind != InFlight::kBatch; };
+  for (const InFlight& f : host_in_flight_)
+    if (bound(f)) return true;
+  for (const auto& q : gpu_in_flight_)
+    for (const InFlight& f : q)
+      if (bound(f)) return true;
+  return false;
+}
+
 bool TransferEngine::reset_program(FenceProgram program) {
-  if (anything_in_flight()) {
+  poll();
+  // Work outside the program (run_now, submit_d2h, bounces, online batches) names no op: it outlives the program.
+  if (program_in_flight()) {
     error_ = "transfer engine: the previous pass still has transfers in flight (finish_pass first)";
     return false;
   }
@@ -37,6 +49,11 @@ bool TransferEngine::reset_program(FenceProgram program) {
   }
   program_ = std::move(program);
   arbiter_.reset(&program_, config_);
+  // The critical custom copies still in flight keep the new program's background chunks back, as they did the old's.
+  int custom_critical = 0;
+  for (const InFlight& f : gpu_in_flight_[size_t(FenceStream::kH2DCritical)])
+    if (f.kind == InFlight::kCustom) ++custom_critical;
+  arbiter_.custom_critical(custom_critical);
   tokens_.assign(program_.ops.size(), FenceRef{});
   compute_waited_.assign(size_t(program_.num_steps), 0);
   error_.clear();
@@ -258,15 +275,25 @@ void TransferEngine::await_tokens(FenceStream waiter, const std::vector<FenceRef
   }
 }
 
-TransferToken TransferEngine::run_now(const std::vector<FenceRef>& after, const CustomCopy& copy) {
+FenceRef TransferEngine::issue_custom(FenceStream s, const std::vector<FenceRef>& after, const CustomCopy& copy) {
   const auto critical = hold_critical();
-  await_tokens(FenceStream::kH2DCritical, after);
-  const FenceRef t = next_token(FenceStream::kH2DCritical);
-  backend_.enqueue_custom(FenceStream::kH2DCritical, copy, t);
-  arbiter_.custom_critical(+1);
-  gpu_in_flight_[size_t(FenceStream::kH2DCritical)].push_back({t, ~uint32_t(0), InFlight::kCustom});
+  poll();  // retire what completed: copies issued one by one (a bind's uploads) keep few events live
+  await_tokens(s, after);
+  const FenceRef t{s, next_seq_[size_t(s)] + 1};
+  backend_.enqueue_custom(s, copy, t);
+  next_seq_[size_t(s)] = t.seq;
+  if (s == FenceStream::kH2DCritical) arbiter_.custom_critical(+1);
+  gpu_in_flight_[size_t(s)].push_back({t, ~uint32_t(0), InFlight::kCustom});
   ++stats_.custom_ops;
-  return {TransferLane::kH2DCritical, t.seq};
+  return t;
+}
+
+TransferToken TransferEngine::run_now(const std::vector<FenceRef>& after, const CustomCopy& copy) {
+  return {TransferLane::kH2DCritical, issue_custom(FenceStream::kH2DCritical, after, copy).seq};
+}
+
+TransferToken TransferEngine::submit_d2h(const std::vector<FenceRef>& after, const CustomCopy& copy) {
+  return {TransferLane::kD2H, issue_custom(FenceStream::kD2H, after, copy).seq};
 }
 
 TransferToken TransferEngine::submit_bounced_d2d(const std::vector<FenceRef>& after, const CustomCopy& d2h,
@@ -516,6 +543,11 @@ void BackgroundLane::cancel() noexcept {
   idle_cv_.wait(lock, [&] { return queue_.empty() && in_flight_ == 0; });
   done_.clear();
   error_ = nullptr;
+}
+
+void BackgroundLane::order_after(FenceStream waiter) {
+  if (!device_ || !running_) return;  // the lane never issued a copy
+  device_->bg_order_after(waiter);
 }
 
 void BackgroundLane::cancel_and_sync() noexcept {

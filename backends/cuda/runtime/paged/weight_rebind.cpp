@@ -142,8 +142,12 @@ void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st) {
     }
   }
   for (auto& el : wst.expert_layers) {
-    if (!el.baseline_bases.empty() && el.last_bases != el.baseline_bases) {
-      apply_expert_bases(m, el, el.baseline_bases, st ? st : wst.copy_stream);
+    if (el.baseline_bases.empty() || el.last_bases == el.baseline_bases) continue;
+    if (st) {
+      apply_expert_bases(m, el, el.baseline_bases, st);
+    } else {
+      // No caller stream: the table write goes on the runtime's critical lane.
+      (void)m->paged->lanes().h2d([&](cudaStream_t lane) { apply_expert_bases(m, el, el.baseline_bases, lane); });
     }
   }
 }
@@ -158,7 +162,8 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
   PagedWeightsState& st = *m->paged_weights;
   st.from_test = true;
   CK(cudaGetDevice(&st.device));
-  CK(create_stream_flags(&st.copy_stream, cudaStreamNonBlocking));
+  TransferLanes& lanes = m->paged->lanes();
+  st.copy_lanes = &lanes;
 
   for (const auto& d : dense_descs) {
     DenseObject obj;
@@ -236,8 +241,8 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
         moe.paged_groups[size_t(gi)].count = el.groups[size_t(gi)].count;
       }
     }
-    apply_expert_bases(m, el, el.baseline_bases, st.copy_stream);
-    CK(cudaStreamSynchronize(st.copy_stream));
+    (void)lanes.h2d([&](cudaStream_t lane) { apply_expert_bases(m, el, el.baseline_bases, lane); });
+    lanes.sync(FenceStream::kH2DCritical);
     st.phys_to_expert[el.physical_layer] = st.expert_layers.size();
     st.expert_layers.push_back(std::move(el));
   }

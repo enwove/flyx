@@ -29,6 +29,12 @@
 //     what the measured link moves in 2 ms with at most two in flight, no copy started while a critical copy is
 //     issued, a low-zone stop, cancel, a pageable restore yielding to staging, an error reported by drain, a pass
 //     finishing while restores still run;
+//   - copies outside the program (run_now on kH2DCritical, submit_d2h on kD2H: what TransferLanes issues for loads,
+//     binds, sparse K/V, checkpoints, resident uploads and evictions): issued under CriticalHold, so no restore copy
+//     starts meanwhile, after the tokens they name, no token taken by a copy that throws, carried across a program
+//     load (a program with its own copies in flight refuses the next), order_after_background after a drain; and
+//     1,500+ random interleavings beside random passes on the jittered device model: 0 deadlocks, 0 missing waits,
+//     0 waits on tokens never recorded, no background chunk beside a critical copy;
 //   - the checks are not vacuous: a wait dropped from a valid program is found by the oracle (unless other edges imply
 //     it) and, run on the device model, shows up as stale reads or overwrites.
 // No GPU.  An optional argument scales the number of random passes (default 1).
@@ -383,6 +389,7 @@ struct SimStats {
   long unrecorded_waits = 0;
   long lane_overlap = 0;    // two ops of one host lane at once, or more pool ops than slots
   long background_beside_critical = 0;  // a non-critical background chunk enqueued while a critical pull was in flight
+  long background_beside_custom = 0;    // ... while a critical copy outside the program (run_now) was on its stream
   long offer_copies = 0;    // copies enqueued for an external offer (must be 0)
   std::string first;
 };
@@ -448,6 +455,13 @@ class SimDevice final : public TransferBackend {
     if (op.stream == FenceStream::kH2DBackground && !op.critical && engine_ &&
         engine_->arbiter().in_flight(FenceStream::kH2DCritical) > 0)
       ++stats.background_beside_critical;
+    if (op.stream == FenceStream::kH2DBackground && !op.critical)
+      for (const Item& it : streams_[size_t(FenceStream::kH2DCritical)].q)
+        if (it.kind == Item::kCustom) {
+          ++stats.background_beside_custom;
+          note("a background chunk enqueued while a run_now copy was on the critical stream");
+          break;
+        }
     Stream& s = streams_[size_t(op.stream)];
     s.q.push_back({Item::kWork, {}, idx, lo, bytes, duration(1.0 + 0.5 * double(bytes))});
     s.q.push_back({Item::kRecord, token, 0, 0, 0, 0});
@@ -2189,6 +2203,14 @@ class SimBackground final : public BackgroundDevice {
   size_t bg_granule() override { return granule_; }
   bool bg_host_busy() override { return host_busy.load(); }
   void bg_sync() override {}
+  // order_after: how often, for which waiter, and how many copies the lane had made by then (all of them, if drained).
+  std::atomic<long> order_afters{0}, copies_at_order{-1};
+  std::atomic<int> order_waiter{-1};
+  void bg_order_after(FenceStream waiter) override {
+    order_afters.fetch_add(1);
+    order_waiter.store(int(waiter));
+    copies_at_order.store(copies.load());
+  }
 
  private:
   void do_copy(uint8_t* dst, const uint8_t* src, size_t n, bool chunked) {
@@ -2588,6 +2610,287 @@ void background_across_passes() {
   check(landed, "engine: the restores landed");
 }
 
+// ---- Copies outside the program ---------------------------------------------------------------------------------
+// run_now (kH2DCritical) and submit_d2h (kD2H): what TransferLanes issues for loads, binds, sparse K/V, checkpoints,
+// resident uploads and evictions (cuda_transfer_backend.h).  Each issues under CriticalHold, after its tokens, takes
+// the next token of its lane only once its copy is enqueued, and outlives a program load.
+
+FenceProgram one_pull_program() {
+  PassDescription d;
+  d.num_steps = 2;
+  d.pieces.push_back({1, 0, 4, PassPieceKind::kPull});
+  d.tails.push_back({0, 0, 20, 6, false});
+  return compile_or_die(d);
+}
+
+void run_program(TransferEngine& engine, SimDevice& sim, const FenceProgram& p) {
+  for (int s = 0; s < p.num_steps; ++s) {
+    engine.on_step_begin(s);
+    engine.wait_critical_for_compute(s);
+    sim.launch_compute(s);
+    engine.on_step_end(s);
+  }
+  engine.finish_pass();
+}
+
+void out_of_program_copies() {
+  Rng rng(0x0C0Fu);
+  constexpr size_t kGranule = 4096;
+  const double rate = double(kGranule) * 5.0 + 100.0;
+  const FenceProgram p = one_pull_program();
+  // Lanes, holds and order: an H2D, then a D2H after it.
+  {
+    SimDevice sim(p, rng, 1, 1);
+    SimBackground bg(kGranule, rate);
+    TransferEngine engine(sim, ArbiterConfig{}, &bg);
+    sim.attach(&engine);
+    const BackgroundLane& lane = engine.background();
+    bool held_up = false, held_down = false;
+    const TransferToken up = engine.run_now({}, [&](void*) { held_up = lane.critical_held(); });
+    const TransferToken down = engine.submit_d2h({fence_ref(up)}, [&](void*) { held_down = lane.critical_held(); });
+    check(up.valid() && up.lane == TransferLane::kH2DCritical && down.valid() && down.lane == TransferLane::kD2H,
+          "outside the program: run_now on kH2DCritical, submit_d2h on kD2H");
+    check(held_up && held_down && !lane.critical_held(), "outside the program: each copy issues under a critical hold");
+    engine.settle();
+    check(engine.done(up) && engine.done(down), "outside the program: settle completes both lanes");
+    check(sim.custom_spans.size() == 2 && sim.custom_spans[1].first >= sim.custom_spans[0].second,
+          "outside the program: a D2H after an H2D's token starts after it ended");
+    check(sim.stats.unrecorded_waits == 0 && engine.stats().custom_ops == 2, "outside the program: no stray waits");
+  }
+  // A copy that throws takes no token and leaves no hold: the next copy's token follows the last one.
+  for (const bool d2h : {false, true}) {
+    SimDevice sim(p, rng, 1, 1);
+    SimBackground bg(kGranule, rate);
+    TransferEngine engine(sim, ArbiterConfig{}, &bg);
+    sim.attach(&engine);
+    auto issue = [&](const std::vector<FenceRef>& after, const CustomCopy& copy) {
+      return d2h ? engine.submit_d2h(after, copy) : engine.run_now(after, copy);
+    };
+    const TransferToken a = issue({}, [](void*) {});
+    bool threw = false;
+    try {
+      (void)issue({fence_ref(a)}, [](void*) { throw std::runtime_error("sim: a copy failed"); });
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    const TransferToken b = issue({fence_ref(a)}, [](void*) {});
+    check(threw && b.seq == a.seq + 1 && !engine.background().critical_held(),
+          d2h ? "submit_d2h: a copy that throws takes no token and no hold"
+              : "run_now: a copy that throws takes no token and no hold");
+    engine.settle();
+    check(engine.done(b) && sim.stats.unrecorded_waits == 0 && engine.stats().custom_ops == 2,
+          "outside the program: after a failed copy the lane settles (no wait on a token never recorded)");
+  }
+  // A program loads while copies outside it are still in flight; one with its own copies in flight is refused.  The
+  // critical copies in flight keep the new program's background chunks back.
+  {
+    SimDevice sim(p, rng, 1, 1);
+    TransferEngine engine(sim, ArbiterConfig{});
+    sim.attach(&engine);
+    std::vector<TransferToken> before;
+    for (int i = 0; i < 4; ++i)
+      before.push_back(i % 2 ? engine.submit_d2h({}, [](void*) {}) : engine.run_now({}, [](void*) {}));
+    bool open = false;
+    for (const TransferToken& t : before) open = open || !engine.done(t);
+    check(open, "outside the program: the copies are still in flight");
+    check(engine.load_program(p), "a program loads while copies outside it are in flight");
+    engine.on_step_begin(0);
+    check(!engine.load_program(p), "a program with its own copies in flight refuses the next load");
+    engine.wait_critical_for_compute(0);
+    sim.launch_compute(0);
+    engine.on_step_end(0);
+    engine.on_step_begin(1);
+    engine.wait_critical_for_compute(1);
+    sim.launch_compute(1);
+    engine.on_step_end(1);
+    engine.finish_pass();
+    engine.settle();
+    sim.check_final();
+    bool all = true;
+    for (const TransferToken& t : before) all = all && engine.done(t);
+    check(all && sim.stats.stale_reads == 0 && sim.stats.final_mismatch == 0 && sim.stats.unrecorded_waits == 0,
+          "outside the program: the pass beside them runs intact");
+    check(sim.stats.background_beside_custom == 0,
+          "outside the program: no background chunk beside a critical copy carried across the load");
+    check(engine.load_program(p), "after finish_pass the next program loads");
+  }
+  // order_after_background: nothing to order before the lane ran; after a drain, ordered after all its copies.
+  {
+    SimDevice sim(p, rng, 1, 1);
+    SimBackground bg(kGranule, rate);
+    TransferEngine engine(sim, ArbiterConfig{}, &bg);
+    sim.attach(&engine);
+    BackgroundLane& lane = engine.background();
+    engine.order_after_background(FenceStream::kH2DCritical);
+    check(bg.order_afters.load() == 0, "order_after_background: a lane that never ran orders nothing");
+    lane.arm();
+    BgJobs jobs(rng, bg, 6, kGranule, 8);
+    lane.submit(jobs.jobs);
+    std::vector<RestoreDone> done;
+    check(!lane.drain(false, &done) && done.size() == jobs.jobs.size(), "order_after_background: the lane drained");
+    engine.order_after_background(FenceStream::kH2DCritical);
+    check(bg.order_afters.load() == 1 && bg.order_waiter.load() == int(FenceStream::kH2DCritical) &&
+              bg.copies_at_order.load() == bg.copies.load() && bg.copies.load() > 0,
+          "order_after_background: after a drain, the critical lane follows every copy the lane made");
+    TransferEngine bare(sim, ArbiterConfig{});
+    bare.order_after_background(FenceStream::kD2H);  // no background device: nothing to order
+    check(!bare.background().available(), "order_after_background: a no-op without a background device");
+  }
+  // Critical copies preempt restores: while a run_now or submit_d2h copy is issued the lane starts no copy (the one
+  // that had passed its check may finish), and the lane goes on afterwards.
+  for (const bool d2h : {false, true}) {
+    SimDevice sim(p, rng, 0, 1);
+    SimBackground bg(kGranule, rate);
+    TransferEngine engine(sim, ArbiterConfig{}, &bg);
+    sim.attach(&engine);
+    BackgroundLane& lane = engine.background();
+    bg.lane = &lane;
+    std::atomic<long> started{0};
+    bg.on_copy = [&](size_t) {
+      ++started;
+      std::this_thread::sleep_for(std::chrono::microseconds(300));
+    };
+    lane.arm();
+    BgJobs jobs(rng, bg, 12, kGranule, 30);
+    lane.submit(jobs.jobs);
+    while (started.load() < 3) std::this_thread::yield();
+    long during = -1;
+    const CustomCopy copy = [&](void*) {
+      const long at = started.load();
+      // The copy already running when the hold came finishes first (a 300 us sleep can take a timer tick or more on
+      // Windows); then the lane's next copy meets the hold.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+      while (bg.copies.load() < at && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+      std::this_thread::sleep_for(std::chrono::milliseconds(6));  // ~20 copies' time
+      during = started.load() - at;
+    };
+    const TransferToken t = d2h ? engine.submit_d2h({}, copy) : engine.run_now({}, copy);
+    check(during >= 0 && during <= 1, d2h ? "submit_d2h: no restore copy starts while it is issued"
+                                          : "run_now: no restore copy starts while it is issued");
+    std::vector<RestoreDone> done;
+    check(!lane.drain(false, &done) && done.size() == jobs.jobs.size(), "the restores complete after the hold");
+    bool landed = true;
+    for (size_t i = 0; i < jobs.jobs.size(); ++i) landed = landed && jobs.landed(i);
+    check(landed && lane.telemetry().critical_waits.load() >= 1, "the restores waited behind the critical copy");
+    engine.settle();
+    check(engine.done(t), "the critical copy completed");
+  }
+}
+
+// Random interleavings on the jittered device model (1x..10x op times, 10x stalls): copies outside the program on
+// both lanes, each after random earlier tokens of either lane, before, between the steps of and after random passes,
+// with syncs, waits, idle host time and failing copies among them.  Every copy starts after the copies it waits for
+// ended, the passes run intact, no background chunk goes beside a critical copy, nothing deadlocks and no wait is on
+// a token never recorded.
+void out_of_program_random(int scale) {
+  Rng rng(0xD15C0u);
+  const int cases = 1500 * scale;
+  long runs = 0, deadlocks = 0, missing = 0, stale = 0, final_bad = 0, unrecorded = 0, beside = 0, customs = 0,
+       failed = 0, unfinished = 0;
+  std::string first;
+  for (int c = 0; c < cases; ++c) {
+    GenPass g = random_pass(rng, false);
+    const FenceCompileResult compiled = compile_fence_program(g.d);
+    if (!compiled.ok || !verify_fence_program(compiled.program).ok) continue;
+    const FenceProgram& p = compiled.program;
+    ++runs;
+    const ArbiterConfig config{};
+    SimDevice sim(p, rng, 1, config.cpu_pool_slots);
+    TransferEngine engine(sim, config);
+    sim.attach(&engine);
+    struct Issued {
+      TransferToken token;
+      size_t span;
+      std::vector<size_t> after;  // indices into issued
+    };
+    std::vector<Issued> issued;
+    auto custom = [&] {
+      const bool d2h = chance(rng, 45);
+      std::vector<size_t> after;
+      std::vector<FenceRef> refs;
+      const int n_after = issued.empty() ? 0 : pick(rng, 0, 3);
+      for (int k = 0; k < n_after; ++k) {
+        const size_t i = size_t(rng() % issued.size());
+        after.push_back(i);
+        refs.push_back(fence_ref(issued[i].token));
+      }
+      const bool fail = chance(rng, 4);
+      const CustomCopy copy = [fail](void*) {
+        if (fail) throw std::runtime_error("sim: a copy failed");
+      };
+      try {
+        const TransferToken t = d2h ? engine.submit_d2h(refs, copy) : engine.run_now(refs, copy);
+        issued.push_back({t, sim.custom_spans.size() - 1, std::move(after)});
+      } catch (const std::runtime_error&) {
+        if (!fail) throw;
+        ++failed;
+      }
+    };
+    auto between = [&] {
+      const int n = pick(rng, 0, 3);
+      for (int k = 0; k < n; ++k) custom();
+      if (chance(rng, 20)) sim.idle(double(pick(rng, 1, 30)));
+      if (!issued.empty() && chance(rng, 10)) engine.wait(fence_ref(issued[rng() % issued.size()].token));
+      if (chance(rng, 5)) engine.sync(chance(rng, 50) ? FenceStream::kD2H : FenceStream::kH2DCritical);
+    };
+    bool dead = false;
+    try {
+      between();
+      if (!engine.load_program(p)) throw std::runtime_error(engine.error());
+      for (int s = 0; s < p.num_steps; ++s) {
+        for (size_t o = 0; o < g.offer_ready.size(); ++o) {
+          if (g.offer_ready[o] != s) continue;
+          sim.land_offer(int(o));
+          engine.register_external_offer(int(o));
+        }
+        engine.on_step_begin(s);
+        between();
+        engine.wait_critical_for_compute(s);
+        sim.launch_compute(s);
+        between();
+        engine.on_step_end(s);
+      }
+      engine.finish_pass();
+      between();
+      engine.settle();
+    } catch (const std::exception& e) {
+      dead = true;
+      ++deadlocks;
+      if (first.empty()) first = g.shape + ": " + e.what();
+    }
+    if (dead) continue;
+    sim.check_final();
+    for (const Issued& is : issued) {
+      customs++;
+      if (!engine.done(is.token)) ++unfinished;
+      const auto& span = sim.custom_spans[is.span];
+      for (size_t a : is.after)
+        if (span.first < sim.custom_spans[issued[a].span].second) {
+          ++missing;
+          if (first.empty()) first = g.shape + ": a copy started before a copy it waits for ended";
+        }
+    }
+    stale += sim.stats.stale_reads;
+    final_bad += sim.stats.final_mismatch;
+    unrecorded += sim.stats.unrecorded_waits;
+    beside += sim.stats.background_beside_custom;
+    if (first.empty() && !sim.stats.first.empty()) first = g.shape + ": " + sim.stats.first;
+  }
+  std::printf("outside the program: %ld passes, %ld copies (%ld failed), %ld deadlocks, %ld missing waits, %ld stale "
+              "reads, %ld final mismatches, %ld unrecorded waits, %ld background chunks beside a critical copy, %ld "
+              "unfinished%s%s\n",
+              runs, customs, failed, deadlocks, missing, stale, final_bad, unrecorded, beside, unfinished,
+              first.empty() ? "" : "; first: ", first.c_str());
+  check(runs >= cases / 2, "outside the program: most random passes compiled");
+  check(customs > 10 * runs && failed > 0, "outside the program: copies on both lanes, some failing");
+  check(deadlocks == 0, "outside the program: 0 deadlocks");
+  check(missing == 0, "outside the program: 0 missing waits (every copy after the copies it waits for)");
+  check(stale == 0 && final_bad == 0, "outside the program: the passes beside them run intact");
+  check(unrecorded == 0, "outside the program: 0 waits on tokens never recorded");
+  check(beside == 0, "outside the program: 0 background chunks beside a critical copy");
+  check(unfinished == 0, "outside the program: settle completes every copy");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2603,6 +2906,8 @@ int main(int argc, char** argv) {
     online_batches(scale);
     background_lane();
     background_across_passes();
+    out_of_program_copies();
+    out_of_program_random(scale);
   } catch (const std::exception& e) {
     std::printf("exception: %s\n", e.what());
     ++flyx::test::failures;

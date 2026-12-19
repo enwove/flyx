@@ -36,6 +36,8 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
   ObjectTable& tbl = rt.objects();
+  // Every copy below goes on the runtime's critical lane (TransferLanes::h2d): the weights have no copy stream.
+  TransferLanes& lanes = rt.lanes();
 
   // Check whether this model's manifest declares any weight objects.
   bool any_weight_obj = false;
@@ -66,9 +68,9 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   {
     std::vector<RestoreDone> completed;
     std::exception_ptr err = rt.transfers().background().drain(/*stop_low_zone=*/false, &completed);
-    // The copies below (st.copy_stream) and the decode work after them follow every copy the lane issued: the
+    // The copies below (the critical lane) and the decode work after them follow every copy the lane issued: the
     // restores drain returned and any it stopped part-way (their slots may be reused).
-    if (st.copy_stream) rt.lanes().backend.order_after_background(st.copy_stream);
+    lanes.order_after_background(FenceStream::kH2DCritical);
     st.tail_schedule.clear();
     st.tail_cursor = 0;
     st.tail_pinned_tids.clear();
@@ -210,8 +212,10 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       if (layer_demoted && el.dev_hosts) {
         std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
         for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
-        CK(cudaMemcpyAsync(el.dev_hosts, host_ptrs.data(), el.groups.size() * sizeof(const uint8_t*),
-                           cudaMemcpyHostToDevice, st.copy_stream));
+        (void)lanes.h2d([&](cudaStream_t s) {
+          CK(cudaMemcpyAsync(el.dev_hosts, host_ptrs.data(), el.groups.size() * sizeof(const uint8_t*),
+                             cudaMemcpyHostToDevice, s));
+        });
         el.last_hosts = std::move(host_ptrs);
         any_copy = true;
         any_ptr_changed = true;
@@ -333,8 +337,10 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
 
       std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
       for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
-      CK(cudaMemcpyAsync(el.dev_hosts, host_ptrs.data(), el.groups.size() * sizeof(const uint8_t*),
-                         cudaMemcpyHostToDevice, st.copy_stream));
+      (void)lanes.h2d([&](cudaStream_t s) {
+        CK(cudaMemcpyAsync(el.dev_hosts, host_ptrs.data(), el.groups.size() * sizeof(const uint8_t*),
+                           cudaMemcpyHostToDevice, s));
+      });
       el.last_hosts = std::move(host_ptrs);
       any_copy = true;
       any_ptr_changed = true;
@@ -370,16 +376,17 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         throw std::logic_error("paged bind_weights: resident object " + rec.name +
                                " has no host copy (cannot repopulate after eviction)");
       }
-      if (rec.is_pool_resident()) {
-        rt.wait_evict_fences_for_range(st.copy_stream, rec.resident_pool_offset, rec.resident_pool_offset + n);
-      }
-      if (rt.has_pending_eviction_for_object(tid)) {
-        rt.wait_evict_for_object(tid, st.copy_stream, /*host_cpu_read=*/!host_gpu_accessible);
-      }
-      if (host_gpu_accessible) {
-        copy_resident_object(rt, tid, host_ptr, n, true, st.copy_stream);
-      } else {
-        // Defer pageable WC CPU copies until after all pinned DMA copies are queued on st.copy_stream so the
+      // The lane's later copies into the object follow the evictions still reading its slot (a pinned host copy's
+      // D2H; a CPU read of the host copy waits here).
+      (void)lanes.h2d([&](cudaStream_t s) {
+        if (rec.is_pool_resident())
+          rt.wait_evict_fences_for_range(s, rec.resident_pool_offset, rec.resident_pool_offset + n);
+        if (rt.has_pending_eviction_for_object(tid))
+          rt.wait_evict_for_object(tid, s, /*host_cpu_read=*/!host_gpu_accessible);
+        if (host_gpu_accessible) copy_resident_object(rt, tid, host_ptr, n, true, s);
+      });
+      if (!host_gpu_accessible) {
+        // Defer pageable WC CPU copies until after all pinned DMA copies are queued on the critical lane so the
         // PCIe Gen5 DMA engine saturates immediately without stalling behind synchronous host memcpy.
         pending_pageable_copies.push_back({tid, host_ptr, n});
         resident_pageable_bytes += n;
@@ -391,7 +398,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       resident_copied_bytes += n;
     }
     // Single-copy ownership (M2/M3): once this resident object is populated on GPU, release its host backing
-    // right after st.copy_stream synchronizes — except low-prefix dual-copy pool weights kept for 0-D2H prefill.
+    // right after the critical lane synchronizes — except low-prefix dual-copy pool weights kept for 0-D2H prefill.
     if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() && !rec.external_host &&
         !rt.is_dual_copy_host(tid)) {
       release_host_after_copy.push_back(tid);
@@ -574,30 +581,38 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
     }
 
     if (cur_bases != el.last_bases) {
-      CK(cudaMemcpyAsync(el.dev_bases, cur_bases.data(), size_t(n_groups) * sizeof(const uint8_t*),
-                         cudaMemcpyHostToDevice, st.copy_stream));
+      (void)lanes.h2d([&](cudaStream_t s) {
+        CK(cudaMemcpyAsync(el.dev_bases, cur_bases.data(), size_t(n_groups) * sizeof(const uint8_t*),
+                           cudaMemcpyHostToDevice, s));
+      });
       el.last_bases = std::move(cur_bases);
       any_copy = true;
       any_ptr_changed = true;
     }
     if (el.dev_hosts && cur_hosts != el.last_hosts) {
-      CK(cudaMemcpyAsync(el.dev_hosts, cur_hosts.data(), size_t(n_groups) * sizeof(const uint8_t*),
-                         cudaMemcpyHostToDevice, st.copy_stream));
+      (void)lanes.h2d([&](cudaStream_t s) {
+        CK(cudaMemcpyAsync(el.dev_hosts, cur_hosts.data(), size_t(n_groups) * sizeof(const uint8_t*),
+                           cudaMemcpyHostToDevice, s));
+      });
       el.last_hosts = std::move(cur_hosts);
       any_copy = true;
       any_ptr_changed = true;
       any_host_changed = true;
     }
     if (cur_resident != el.last_resident) {
-      CK(cudaMemcpyAsync(el.dev_resident, cur_resident.data(), size_t(el.n_experts) * sizeof(uint8_t),
-                         cudaMemcpyHostToDevice, st.copy_stream));
+      (void)lanes.h2d([&](cudaStream_t s) {
+        CK(cudaMemcpyAsync(el.dev_resident, cur_resident.data(), size_t(el.n_experts) * sizeof(uint8_t),
+                           cudaMemcpyHostToDevice, s));
+      });
       el.last_resident = std::move(cur_resident);
       any_copy = true;
       any_ptr_changed = true;
     }
     if (el.dev_cpu_ok && cur_cpu_ok != el.last_cpu_ok) {
-      CK(cudaMemcpyAsync(el.dev_cpu_ok, cur_cpu_ok.data(), size_t(el.n_experts) * sizeof(uint8_t),
-                         cudaMemcpyHostToDevice, st.copy_stream));
+      (void)lanes.h2d([&](cudaStream_t s) {
+        CK(cudaMemcpyAsync(el.dev_cpu_ok, cur_cpu_ok.data(), size_t(el.n_experts) * sizeof(uint8_t),
+                           cudaMemcpyHostToDevice, s));
+      });
       el.last_cpu_ok = std::move(cur_cpu_ok);
       any_copy = true;
       any_ptr_changed = true;
@@ -640,12 +655,13 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
         const auto hit = host_by_tid.find(slot.tid);
         if (hit == host_by_tid.end() || !hit->second.ptr) continue;
-        rt.wait_evict_fences_for_range(st.copy_stream, slot.offset, slot.offset + slot.bytes);
-        if (rt.has_pending_eviction_for_object(slot.tid)) {
-          rt.wait_evict_for_object(slot.tid, st.copy_stream, /*host_cpu_read=*/!hit->second.gpu_accessible);
-        }
-        copy_resident_bytes(dev_ptr, hit->second.ptr, slot.bytes, hit->second.gpu_accessible, rt.transfer_engine(),
-                            st.copy_stream);
+        (void)lanes.h2d([&](cudaStream_t s) {
+          rt.wait_evict_fences_for_range(s, slot.offset, slot.offset + slot.bytes);
+          if (rt.has_pending_eviction_for_object(slot.tid))
+            rt.wait_evict_for_object(slot.tid, s, /*host_cpu_read=*/!hit->second.gpu_accessible);
+          copy_resident_bytes(dev_ptr, hit->second.ptr, slot.bytes, hit->second.gpu_accessible, rt.transfer_engine(),
+                              s);
+        });
         rt.mark_pool_contents_valid(slot.tid, slot.offset, slot.bytes);
         any_copy = true;
         high_zone_copied_bytes += slot.bytes;
@@ -654,10 +670,10 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   }
 
   for (const auto& pc : pending_pageable_copies) {
-    copy_resident_object(rt, pc.tid, pc.host_ptr, pc.bytes, false, st.copy_stream);
+    (void)lanes.h2d([&](cudaStream_t s) { copy_resident_object(rt, pc.tid, pc.host_ptr, pc.bytes, false, s); });
   }
   if (any_copy) {
-    CK(cudaStreamSynchronize(st.copy_stream));
+    lanes.sync(FenceStream::kH2DCritical);
     rt.transfer_engine().clear_wc_ring_pending();
   }
   // Run the one-time paged gather probe and pre-start the CPU hybrid worker pool during load (phase=0) using the
@@ -707,13 +723,15 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
       if (layer_touched && el.dev_hosts) {
         std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
         for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
-        CK(cudaMemcpyAsync(el.dev_hosts, host_ptrs.data(), el.groups.size() * sizeof(const uint8_t*),
-                           cudaMemcpyHostToDevice, st.copy_stream));
+        (void)lanes.h2d([&](cudaStream_t s) {
+          CK(cudaMemcpyAsync(el.dev_hosts, host_ptrs.data(), el.groups.size() * sizeof(const uint8_t*),
+                             cudaMemcpyHostToDevice, s));
+        });
         el.last_hosts = std::move(host_ptrs);
         any_dev_hosts_updated = true;
       }
     }
-    if (any_dev_hosts_updated) CK(cudaStreamSynchronize(st.copy_stream));
+    if (any_dev_hosts_updated) lanes.sync(FenceStream::kH2DCritical);
     any_host_changed = true;
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   }
@@ -1152,15 +1170,21 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
 
   std::vector<const uint8_t*> patched_bases = found->baseline_bases;
   size_t off = 0;
-  for (int gi : hit_groups) {
-    const auto& ge = found->groups[size_t(gi)];
-    const auto& rec = tbl.get(ge.tid);
-    off = pageable_stage_align(off);
-    uint8_t* dst = wst.pageable_decode_buf + off;
-    m->paged->transfer_engine().copy_pageable_h2d(dst, rec.host_ptr(), ge.slab_bytes, st, /*parallel=*/true);
-    patched_bases[size_t(gi)] = dst;
-    off = pageable_stage_next(off, ge.slab_bytes);
-  }
+  // The staged groups go on the critical lane, ordered on `st` as if issued there: after the router, before the
+  // table upload and the round's experts.
+  (void)m->paged->lanes().h2d(
+      [&](cudaStream_t lane) {
+        for (int gi : hit_groups) {
+          const auto& ge = found->groups[size_t(gi)];
+          const auto& rec = tbl.get(ge.tid);
+          off = pageable_stage_align(off);
+          uint8_t* dst = wst.pageable_decode_buf + off;
+          m->paged->transfer_engine().copy_pageable_h2d(dst, rec.host_ptr(), ge.slab_bytes, lane, /*parallel=*/true);
+          patched_bases[size_t(gi)] = dst;
+          off = pageable_stage_next(off, ge.slab_bytes);
+        }
+      },
+      st);
   // Upload patched dev_bases table on `st` (same kernel stream, strictly ordered after staged copies).
   write_paged_ptr_table(found->dev_bases, patched_bases.data(), int(patched_bases.size()), st);
   found->last_bases = std::move(patched_bases);

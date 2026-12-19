@@ -83,25 +83,32 @@ HomeReconcileCounts home_reconcile_for_test() {
   return {g_home_checked.load(std::memory_order_relaxed), g_home_mismatched.load(std::memory_order_relaxed)};
 }
 
-void move_home_rows(const SparseKvHome& home, const KvRef& cells, int lo, int hi, bool to_host, cudaStream_t st) {
+TransferLanes* paged_lanes(const flyx_bmodel* m) noexcept { return m && m->paged ? &m->paged->lanes() : nullptr; }
+
+void move_home_rows(const SparseKvHome& home, const KvRef& cells, int lo, int hi, bool to_host, cudaStream_t st,
+                    TransferLanes* lanes) {
   lo = home_move_lo(home, lo);
   if (lo >= hi || !home.k || !home.v) return;
   g_home_moves[size_t(home.tier) % 3].fetch_add(1, std::memory_order_relaxed);
   const cudaMemcpyKind kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-  auto move = [&](void* dev, void* host, size_t bytes) {
-    CK(cudaMemcpyAsync(to_host ? host : dev, to_host ? dev : host, bytes, kind, st));
-  };
   const bool scales = home.ks && home.vs && cells.ks && cells.vs;
   const size_t scale_row = size_t(home.nkv) * sizeof(float);
-  for_each_cell_run(cells, lo, hi, [&](int p, int cell, int n) {
-    const size_t dev_at = size_t(cell) * home.row, bytes = size_t(n) * home.row;
-    move(static_cast<uint8_t*>(cells.k) + dev_at, home.k + home.at(p), bytes);
-    move(static_cast<uint8_t*>(cells.v) + dev_at, home.v + home.at(p), bytes);
-    if (scales) {
-      move(cells.ks + size_t(cell) * size_t(home.nkv), home.ks + home.scale_at(p), size_t(n) * scale_row);
-      move(cells.vs + size_t(cell) * size_t(home.nkv), home.vs + home.scale_at(p), size_t(n) * scale_row);
-    }
-  });
+  auto moves = [&](cudaStream_t on) {
+    auto move = [&](void* dev, void* host, size_t bytes) {
+      CK(cudaMemcpyAsync(to_host ? host : dev, to_host ? dev : host, bytes, kind, on));
+    };
+    for_each_cell_run(cells, lo, hi, [&](int p, int cell, int n) {
+      const size_t dev_at = size_t(cell) * home.row, bytes = size_t(n) * home.row;
+      move(static_cast<uint8_t*>(cells.k) + dev_at, home.k + home.at(p), bytes);
+      move(static_cast<uint8_t*>(cells.v) + dev_at, home.v + home.at(p), bytes);
+      if (scales) {
+        move(cells.ks + size_t(cell) * size_t(home.nkv), home.ks + home.scale_at(p), size_t(n) * scale_row);
+        move(cells.vs + size_t(cell) * size_t(home.nkv), home.vs + home.scale_at(p), size_t(n) * scale_row);
+      }
+    });
+  };
+  if (lanes) (void)lanes->issue(to_host ? FenceStream::kD2H : FenceStream::kH2DCritical, moves, st);
+  else moves(st);
 }
 
 uint64_t home_moves_for_test(interfaces::SparseKvTier tier) {
@@ -549,8 +556,12 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
     s->page_drain_host[li] = dl;
   }
 
-  CK(cudaMemcpyAsync(s->page_drain_dev, s->page_drain_host.data(), n_layers * sizeof(PageDrainLayer),
-                     cudaMemcpyHostToDevice, s->st));
+  (void)m->paged->lanes().h2d(
+      [&](cudaStream_t lane) {
+        CK(cudaMemcpyAsync(s->page_drain_dev, s->page_drain_host.data(), n_layers * sizeof(PageDrainLayer),
+                           cudaMemcpyHostToDevice, lane));
+      },
+      s->st);
   if (!same_binding && s->position > 0) {
     s->reload_page_ring(s->position);
   }
@@ -612,6 +623,7 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
     float* dvs = fp8 ? reinterpret_cast<float*>(base + 2 * kv_sz + sc_sz) : nullptr;
 
     auto& xfer = m->paged->transfer_engine();
+    TransferLanes& lanes = m->paged->lanes();
     KvRef mat_ref = kb.ref();
     mat_ref.k = dk;
     mat_ref.v = dv;
@@ -631,21 +643,27 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
     for (int p0 = start_pos; p0 < end_pos; p0 += chunk_cap) {
       const int p1 = std::min(end_pos, p0 + chunk_cap);
       const size_t n = size_t(p1 - p0);
-      xfer.copy_pageable_h2d(dk, kb.k_page + size_t(p0) * row, n * row, s->st, /*parallel=*/true);
-      xfer.copy_pageable_h2d(dv, kb.v_page + size_t(p0) * row, n * row, s->st, /*parallel=*/true);
-      if (fp8) {
-        xfer.copy_pageable_h2d(reinterpret_cast<uint8_t*>(dks),
-                               reinterpret_cast<const uint8_t*>(kb.ks_page + size_t(p0) * size_t(kb.nkv)),
-                               n * sc_row, s->st, /*parallel=*/false);
-        xfer.copy_pageable_h2d(reinterpret_cast<uint8_t*>(dvs),
-                               reinterpret_cast<const uint8_t*>(kb.vs_page + size_t(p0) * size_t(kb.nkv)),
-                               n * sc_row, s->st, /*parallel=*/false);
-      }
+      // The chunk's copies on the critical lane, ordered on s->st as if issued there: after the previous chunk's
+      // kernel read the staging, before this chunk's kernel (TransferLanes::issue: device events, no host sync).
+      (void)lanes.h2d(
+          [&](cudaStream_t lane) {
+            xfer.copy_pageable_h2d(dk, kb.k_page + size_t(p0) * row, n * row, lane, /*parallel=*/true);
+            xfer.copy_pageable_h2d(dv, kb.v_page + size_t(p0) * row, n * row, lane, /*parallel=*/true);
+            if (fp8) {
+              xfer.copy_pageable_h2d(reinterpret_cast<uint8_t*>(dks),
+                                     reinterpret_cast<const uint8_t*>(kb.ks_page + size_t(p0) * size_t(kb.nkv)),
+                                     n * sc_row, lane, /*parallel=*/false);
+              xfer.copy_pageable_h2d(reinterpret_cast<uint8_t*>(dvs),
+                                     reinterpret_cast<const uint8_t*>(kb.vs_page + size_t(p0) * size_t(kb.nkv)),
+                                     n * sc_row, lane, /*parallel=*/false);
+            }
+          },
+          s->st);
       materialize_strata_from_kv(mat_ref, kb.nkv, kb.paged_kv_hd, p0, p1, s->st, /*src_base=*/p0);
     }
     // No synchronize here: the copies consume their pageable source before returning, and the next layer's copies
-    // into the same staging are ordered after this layer's kernels on s->st. The caller synchronizes once after its
-    // last layer (sync_paged_kv_pointers).
+    // into the same staging are ordered after this layer's kernels on s->st (the lane follows s->st). The caller
+    // synchronizes once after its last layer (sync_paged_kv_pointers).
   } catch (...) {
     (void)cudaStreamSynchronize(s->st);
     throw;

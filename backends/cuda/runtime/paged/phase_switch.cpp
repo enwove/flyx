@@ -42,7 +42,9 @@ struct SwapHostWork {
 
 void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_kv) {
   if (preserve_resident_kv && !rt.direct_holds_.empty()) {
-    cudaStream_t save_st = nullptr;
+    // The saves go on the runtime's D2H lane (TransferLanes::d2h), drained before the holds go.
+    TransferLanes& lanes = rt.lanes();
+    bool any_saved = false;
     try {
       for (const PagedObjectRange& held : paged_direct_ranges(rt.direct_held_end_, rt.direct_span_held_end_)) {
         const int tid = held.object;
@@ -57,18 +59,23 @@ void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_
           rt.reclaim_emergency_pinned_memory(len + (size_t(128) << 20));
           return true;
         });
-        if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
         const auto& saved_rec = rt.table_.get(tid);
-        copy_d2h_host_aware(rt.transfer_engine_, saved_rec.host_ptr() + lo, saved_rec.host_tier,
-                            rec.device_ptr() + lo, len, save_st);
+        (void)lanes.d2h([&](cudaStream_t lane) {
+          copy_d2h_host_aware(rt.transfer_engine_, saved_rec.host_ptr() + lo, saved_rec.host_tier,
+                              rec.device_ptr() + lo, len, lane);
+        });
+        any_saved = true;
         rt.table_.add_host_valid_range(tid, lo, len);
       }
-      if (save_st) {
-        CK(cudaStreamSynchronize(save_st));
-        CK(cudaStreamDestroy(save_st));
-      }
+      if (any_saved) lanes.sync(FenceStream::kD2H);
     } catch (...) {
-      if (save_st) (void)cudaStreamDestroy(save_st);
+      if (any_saved) {
+        try {
+          lanes.sync(FenceStream::kD2H);  // no save reads a hold released below
+        } catch (...) {
+          (void)cudaGetLastError();
+        }
+      }
       throw;
     }
   }
@@ -895,9 +902,11 @@ void PhaseSwitch::reserve_and_evict() {
           }
         }
         const auto& drec = rt_.table_.get(old.object);
-        const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr() + clamped_lo, drec.host_tier, dev_src, len,
-                                              rt_.d2h_stream_);
-        if (!copy.destination_ready) any_d2h_async = true;
+        (void)rt_.lanes().d2h([&](cudaStream_t lane) {
+          const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr() + clamped_lo, drec.host_tier,
+                                                dev_src, len, lane);
+          if (!copy.destination_ready) any_d2h_async = true;
+        });
         rt_.table_.add_host_valid_range(old.object, clamped_lo, len);
       };
       if (save_whole) {
@@ -919,16 +928,16 @@ void PhaseSwitch::reserve_and_evict() {
           target_tier = retier_or_spill(load_spill(), sp.object, target_tier, reclaim);
         target_tier = ensure_backing_or_spill(load_spill(), sp.object, sp.offset, sp.bytes, target_tier, reclaim);
         const auto& drec = rt_.table_.get(sp.object);
-        const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr() + sp.offset, drec.host_tier,
-                                                rt_.table_.current_device_ptr(sp.object, sp.offset, sp.bytes), sp.bytes,
-                                              rt_.d2h_stream_);
-        if (!copy.destination_ready) any_d2h_async = true;
+        (void)rt_.lanes().d2h([&](cudaStream_t lane) {
+          const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, drec.host_ptr() + sp.offset, drec.host_tier,
+                                                rt_.table_.current_device_ptr(sp.object, sp.offset, sp.bytes),
+                                                sp.bytes, lane);
+          if (!copy.destination_ready) any_d2h_async = true;
+        });
         rt_.table_.add_host_valid_range(sp.object, sp.offset, sp.bytes);
       }
     }
-    if (any_d2h_async && rt_.d2h_stream_) {
-      CK(cudaStreamSynchronize(rt_.d2h_stream_));
-    }
+    if (any_d2h_async) rt_.lanes().sync(FenceStream::kD2H);
     rt_.last_load_diag_.retire_count = retired_from_residency.size();
     rt_.last_load_diag_.retire_d2h_ms = vmm::elapsed_ms(t_ret0);
   }
@@ -992,12 +1001,14 @@ void PhaseSwitch::reserve_and_evict() {
                                 [&] { return reclaim_pinned_in_prefill(rp.bytes, rp.object); });
       }
       const auto& rrec = rt_.table_.get(rp.object);
-      const auto copy = copy_d2h_host_aware(rt_.transfer_engine_, rrec.host_ptr(), rrec.host_tier, dev_src, rp.bytes,
-                                            rt_.d2h_stream_);
-      if (!copy.destination_ready) any_reloc_d2h = true;
+      (void)rt_.lanes().d2h([&](cudaStream_t lane) {
+        const auto copy =
+            copy_d2h_host_aware(rt_.transfer_engine_, rrec.host_ptr(), rrec.host_tier, dev_src, rp.bytes, lane);
+        if (!copy.destination_ready) any_reloc_d2h = true;
+      });
       rt_.table_.add_host_valid_range(rp.object, 0, rp.bytes);
     }
-    if (any_reloc_d2h && rt_.d2h_stream_) CK(cudaStreamSynchronize(rt_.d2h_stream_));
+    if (any_reloc_d2h) rt_.lanes().sync(FenceStream::kD2H);
     rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_rel0);
   }
 
@@ -1572,11 +1583,14 @@ void PhaseSwitch::reserve_and_evict() {
         const auto& rrec = rt_.table_.get(rp.object);
         if (!rrec.has_host_backing()) continue;
         if (is_weight_object_class(rrec.kind) && rrec.release_host_on_move && !rrec.external_host) continue;
-        const auto copy = copy_h2d_host_aware(rt_.transfer_engine_, rt_.table_.current_device_ptr(rp.object, 0, rp.bytes),
-                                             rrec.host_ptr(), rrec.host_tier, rp.bytes, rt_.h2d_stream_);
-        if (!copy.destination_ready) any_restore_h2d = true;
+        (void)rt_.lanes().h2d([&](cudaStream_t lane) {
+          const auto copy =
+              copy_h2d_host_aware(rt_.transfer_engine_, rt_.table_.current_device_ptr(rp.object, 0, rp.bytes),
+                                  rrec.host_ptr(), rrec.host_tier, rp.bytes, lane);
+          if (!copy.destination_ready) any_restore_h2d = true;
+        });
       }
-      if (any_restore_h2d && rt_.h2d_stream_) CK(cudaStreamSynchronize(rt_.h2d_stream_));
+      if (any_restore_h2d) rt_.lanes().sync(FenceStream::kH2DCritical);
       for (const auto& rp : relocated_persistent) {
         const auto& rrec = rt_.table_.get(rp.object);
         if (is_kv_or_state_kind(rrec.kind)) rt_.table_.clear_host_valid(rp.object);
@@ -1862,14 +1876,13 @@ void PhaseSwitch::issue_post_commit_copies() {
         if (!already_valid) {
           if (!rt_.table_.device_range_resident_or_bound(tid, 0, len)) continue;
           uint8_t* dev_dst = rt_.table_.current_device_ptr(tid, 0, len);
-          if (rec.host_tier == HostTier::pageable) {
-            rt_.transfer_engine_.copy_pageable_h2d(dev_dst, rec.host_ptr(), len, rt_.h2d_stream_, /*parallel=*/true);
-            used_wc_ring = true;
-            any_h2d_async = true;
-          } else {
-            CK(cudaMemcpyAsync(dev_dst, rec.host_ptr(), len, cudaMemcpyHostToDevice, rt_.h2d_stream_));
-            any_h2d_async = true;
-          }
+          const bool pageable = rec.host_tier == HostTier::pageable;
+          (void)rt_.lanes().h2d([&](cudaStream_t lane) {
+            if (pageable) rt_.transfer_engine_.copy_pageable_h2d(dev_dst, rec.host_ptr(), len, lane, /*parallel=*/true);
+            else CK(cudaMemcpyAsync(dev_dst, rec.host_ptr(), len, cudaMemcpyHostToDevice, lane));
+          });
+          used_wc_ring = used_wc_ring || pageable;
+          any_h2d_async = true;
           if (rec.is_pool_resident()) {
             rt_.mark_pool_contents_valid(tid, rec.resident_pool_offset, len);
           } else {
@@ -1880,8 +1893,8 @@ void PhaseSwitch::issue_post_commit_copies() {
         }
         to_release_host.push_back(tid);
       }
-      if (any_h2d_async && rt_.h2d_stream_) {
-        CK(cudaStreamSynchronize(rt_.h2d_stream_));
+      if (any_h2d_async) {
+        rt_.lanes().sync(FenceStream::kH2DCritical);
         if (used_wc_ring) rt_.transfer_engine_.clear_wc_ring_pending();
       }
       rt_.last_load_diag_.stepc_h2d_ms = vmm::elapsed_ms(t_sc0);

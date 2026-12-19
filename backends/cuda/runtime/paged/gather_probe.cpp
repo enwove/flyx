@@ -472,11 +472,14 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
           tmp_bases[gi] = ge.host_ptr ? ge.host_ptr : el.last_bases[gi];
         }
       }
-      CK(cudaMemcpyAsync(el.dev_bases, tmp_bases.data(), tmp_bases.size() * sizeof(const uint8_t*),
-                         cudaMemcpyHostToDevice, st.copy_stream));
-      CK(cudaMemcpyAsync(el.dev_resident, tmp_res.data(), tmp_res.size() * sizeof(uint8_t), cudaMemcpyHostToDevice,
-                         st.copy_stream));
-      CK(cudaStreamSynchronize(st.copy_stream));
+      TransferLanes& lanes = m->paged->lanes();
+      (void)lanes.h2d([&](cudaStream_t s) {
+        CK(cudaMemcpyAsync(el.dev_bases, tmp_bases.data(), tmp_bases.size() * sizeof(const uint8_t*),
+                           cudaMemcpyHostToDevice, s));
+        CK(cudaMemcpyAsync(el.dev_resident, tmp_res.data(), tmp_res.size() * sizeof(uint8_t), cudaMemcpyHostToDevice,
+                           s));
+      });
+      lanes.sync(FenceStream::kH2DCritical);
       restore_probe_tables = true;
     }
     PagedGatherRates rates;
@@ -491,11 +494,19 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
       if (rates.multi_save > 0.0 || rates.multi_overhead > 0.0) st.multi_gather_probe_rows = rates.multi_rows;
     }
     if (restore_probe_tables) {
-      (void)cudaMemcpyAsync(el.dev_bases, el.last_bases.data(), el.last_bases.size() * sizeof(const uint8_t*),
-                            cudaMemcpyHostToDevice, st.copy_stream);
-      (void)cudaMemcpyAsync(el.dev_resident, el.last_resident.data(), el.last_resident.size() * sizeof(uint8_t),
-                            cudaMemcpyHostToDevice, st.copy_stream);
-      (void)cudaStreamSynchronize(st.copy_stream);
+      // Best effort, as before: a failed restore leaves the probe's tables, which the next bind rewrites.
+      try {
+        TransferLanes& lanes = m->paged->lanes();
+        (void)lanes.h2d([&](cudaStream_t s) {
+          (void)cudaMemcpyAsync(el.dev_bases, el.last_bases.data(), el.last_bases.size() * sizeof(const uint8_t*),
+                                cudaMemcpyHostToDevice, s);
+          (void)cudaMemcpyAsync(el.dev_resident, el.last_resident.data(),
+                                el.last_resident.size() * sizeof(uint8_t), cudaMemcpyHostToDevice, s);
+        });
+        lanes.sync(FenceStream::kH2DCritical);
+      } catch (...) {
+        (void)cudaGetLastError();
+      }
     }
   }
   if (high_zone_dev_ptrs && any_class_unprobed) st.paged_gather_measured = false;  // retry on first decode publish

@@ -11,9 +11,9 @@
 #pragma once
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/cuda_handles.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
-#include "backends/cuda/runtime/paged/staging_ring.h"
 
 #include <cuda_runtime.h>
 

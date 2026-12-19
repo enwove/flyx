@@ -11,7 +11,7 @@
 #include "backends/cuda/runtime/cuda_alloc.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
-#include "backends/cuda/runtime/paged/staging_ring.h"
+#include "backends/cuda/runtime/paged/cuda_handles.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 
 #include <cuda_runtime.h>

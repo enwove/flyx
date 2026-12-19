@@ -286,7 +286,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
       // The mover skips a missing plane, where a copy of it failed before.
       if (!ckp.k || !ckp.v || (ks.fp8 && (!ckp.ks || !ckp.vs || !cells.ks || !cells.vs)))
         throw std::logic_error("a QSA checkpoint without its planes");
-      paged::move_home_rows(ckp, cells, win_lo, pos, /*to_host=*/save, s->st);
+      paged::move_home_rows(ckp, cells, win_lo, pos, /*to_host=*/save, s->st, paged::paged_lanes(s->m));
     }
   };
   for_each_state_part(s->m, kCheckpointOrder, [&](StatePart part, size_t i) {

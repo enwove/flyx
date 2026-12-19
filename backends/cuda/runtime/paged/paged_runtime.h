@@ -79,7 +79,11 @@ class PagedRuntime {
   }
   size_t resident_bytes_for_object(int tid) const;  // pinned bytes for tid (0 when not resident)
   const uint8_t* resident_device_ptr(int tid) const;  // fixed VA or shared-pool ptr (nullptr when not resident)
+  // On the critical lane (TransferLanes::h2d), ordered on `stream` as if issued there; no stream: landed on return.
   void load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream);
+  // Where load_resident_contents copies `bytes` for `tid` (checked as it checks them; nullptr for no bytes), for a
+  // copy enqueued inside a lane's work.
+  uint8_t* resident_load_target(int tid, const uint8_t* host_src, size_t bytes) const;
   // Objects marked resident in the phase-2 load plan stay resident across every plan in the session (no host copy).
   bool is_session_resident_object(int tid) const;
   void pin_resident_object(int tid, size_t bytes);

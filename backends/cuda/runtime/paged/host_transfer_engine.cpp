@@ -880,9 +880,10 @@ void HostTransferEngine::d2h_ring_worker_loop() {
   }
 }
 
-void HostTransferEngine::submit_pageable_d2h_batch(int device, std::vector<PageableD2hJob> jobs,
+void HostTransferEngine::submit_pageable_d2h_batch(int device, cudaStream_t stream, std::vector<PageableD2hJob> jobs,
                                                    std::function<void(std::exception_ptr)> on_error) {
   if (jobs.empty()) return;
+  if (!stream) throw std::invalid_argument("HostTransferEngine::submit_pageable_d2h_batch: no stream for the ring");
   {
     std::lock_guard<std::mutex> lk(d2h_ring_mu_);
     if (!d2h_ring_running_ && d2h_ring_slots_ == 0) {
@@ -902,9 +903,9 @@ void HostTransferEngine::submit_pageable_d2h_batch(int device, std::vector<Pagea
         d2h_ring_slots_ = s + 1;
       }
     }
-    if (!d2h_ring_stream_) {
-      CK(cudaStreamCreateWithFlags(&d2h_ring_stream_, cudaStreamNonBlocking));
-    }
+    if (d2h_ring_running_ && d2h_ring_stream_ != stream)
+      throw std::logic_error("HostTransferEngine::submit_pageable_d2h_batch: the running ring is on another stream");
+    d2h_ring_stream_ = stream;
     d2h_ring_device_ = device;
     d2h_ring_on_error_ = std::move(on_error);
     if (!d2h_ring_running_) {
@@ -950,8 +951,7 @@ void HostTransferEngine::release_d2h_ring() noexcept {
   d2h_ring_err_ = nullptr;
   d2h_ring_on_error_ = nullptr;
   if (d2h_ring_stream_) {
-    (void)cudaStreamSynchronize(d2h_ring_stream_);
-    (void)cudaStreamDestroy(d2h_ring_stream_);
+    (void)cudaStreamSynchronize(d2h_ring_stream_);  // the caller's lane: drained, never destroyed here
     d2h_ring_stream_ = nullptr;
   }
   for (int s = 0; s < kD2hRingSlots; ++s) {

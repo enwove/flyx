@@ -36,10 +36,10 @@ void ensure_runtime(flyx_bmodel* m);
 // fills a decode plan's resident pins from the host write-backs, binds weight planes, and prepares row bindings.
 inline void bind_active_class_objects(flyx_bmodel* m, const flyx_cold_split* cold_splits = nullptr,
                                       uint32_t n_cold_splits = 0) {
-  cudaStream_t kv_stream = nullptr;
-  bind_paged_kv(m, &kv_stream);
+  bool kv_copies_pending = false;
+  bind_paged_kv(m, &kv_copies_pending);
   bind_paged_weights(m, cold_splits, n_cold_splits);
-  if (kv_stream) CK(cudaStreamSynchronize(kv_stream));
+  if (kv_copies_pending) m->paged->lanes().sync(FenceStream::kH2DCritical);
 }
 
 }  // namespace flyx::cuda::paged

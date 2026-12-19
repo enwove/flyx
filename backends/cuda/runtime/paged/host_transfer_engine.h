@@ -204,8 +204,10 @@ class HostTransferEngine {
   uint8_t* ensure_wb_bounce_slot(size_t slot, size_t need_bytes);
   void release_wb_bounce() noexcept;
 
-  // The worker uses as many cached slots as fit, or copies directly to pageable destinations with no slots.
-  void submit_pageable_d2h_batch(int device, std::vector<PageableD2hJob> jobs,
+  // The worker uses as many cached slots as fit, or copies directly to pageable destinations with no slots.  Its
+  // copies go on `stream` (not owned: a paged runtime's D2H lane, TransferLanes::stream(kD2H)), the same one for
+  // every batch until release_d2h_ring.
+  void submit_pageable_d2h_batch(int device, cudaStream_t stream, std::vector<PageableD2hJob> jobs,
                                  std::function<void(std::exception_ptr)> on_error = {});
   void drain_d2h_ring();
   size_t d2h_ring_bytes() const noexcept { return d2h_ring_alloc_bytes_; }
@@ -324,7 +326,7 @@ class HostTransferEngine {
   std::condition_variable d2h_ring_done_cv_;
   uint8_t* d2h_ring_buf_[kD2hRingSlots] = {nullptr, nullptr, nullptr, nullptr};
   cudaEvent_t d2h_ring_ev_[kD2hRingSlots] = {nullptr, nullptr, nullptr, nullptr};
-  cudaStream_t d2h_ring_stream_ = nullptr;
+  cudaStream_t d2h_ring_stream_ = nullptr;  // the caller's (submit_pageable_d2h_batch), not owned
   int d2h_ring_device_ = 0;
   StagingFallback d2h_fallback_ = StagingFallback::pin_limit;
   int d2h_ring_slots_ = 0;  // slots [0, d2h_ring_slots_) allocated; the worker runs with these

@@ -1694,7 +1694,8 @@ void flyx_seq::flush_page_layer(int idx, int start, int n) {
   // The pass's rows past the device part, from the tail ring (b.ref()'s cells) to their pageable home.
   const KvBuf& b = kv[size_t(idx)];
   flyx::cuda::paged::move_home_rows(flyx::cuda::paged::strata_page_home(b), b.ref(),
-                                    std::max(b.device_positions, start), start + n, /*to_host=*/true, st);
+                                    std::max(b.device_positions, start), start + n, /*to_host=*/true, st,
+                                    flyx::cuda::paged::paged_lanes(m));
 }
 
 void flyx_seq::drain_page_host(unsigned long long seq, int pos, int n_tokens) {
@@ -1727,7 +1728,8 @@ void flyx_seq::reload_page_ring(int pos) {
     const KvBuf& b = kv[size_t(idx)];
     const int tail = b.page_ring - b.page_ring_base;
     flyx::cuda::paged::move_home_rows(flyx::cuda::paged::strata_page_home(b), b.ref(),
-                                      std::max(b.device_positions, pos - tail), pos, /*to_host=*/false, st);
+                                      std::max(b.device_positions, pos - tail), pos, /*to_host=*/false, st,
+                                      flyx::cuda::paged::paged_lanes(m));
   }
 }
 
@@ -1898,15 +1900,21 @@ void flyx_seq::qsa_stage_end(cudaStream_t on) noexcept {
 void flyx_seq::qsa_resync(int committed, int pos, int reload) {
   qsa_join();
   qsa_round_dirty = false;
+  // The reloads are bulk copies outside a pass: on a paged runtime's critical lane, ordered on st (qsa_copy's mover).
+  flyx::cuda::paged::TransferLanes* const lanes = flyx::cuda::paged::paged_lanes(m);
   for (int idx : qsa_layers) {
     const KvBuf& b = kv[size_t(idx)];
     const QsaCache& c = b.qsa;
     const KvRef r = b.ref();
     qsa_sync(c, r, committed, pos, st);
     if (!c.packed_host()) {
-      qsa_copy(c, r, std::min(reload, c.sink), std::min(c.sink, pos), false, st);
+      auto reload_rows = [&](int lo, int hi) {
+        flyx::cuda::paged::move_home_rows(flyx::cuda::paged::qsa_exact_home(c), r, lo, hi, /*to_host=*/false, st,
+                                          lanes);
+      };
+      reload_rows(std::min(reload, c.sink), std::min(c.sink, pos));
       const int reload_w = std::max(c.ring_window(1), c.exact_window);
-      qsa_copy(c, r, std::max(c.sink, pos - reload_w), pos, false, st);  // the window the next pass reads
+      reload_rows(std::max(c.sink, pos - reload_w), pos);  // the window the next pass reads
     }
   }
 }

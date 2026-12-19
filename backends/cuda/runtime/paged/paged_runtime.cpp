@@ -814,13 +814,13 @@ uint8_t* PagedRuntime::decode_pool_ptr(int tid) const {
   return table_.stream_arena_ptr() + it->second.offset;
 }
 
-void PagedRuntime::load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream) {
+uint8_t* PagedRuntime::resident_load_target(int tid, const uint8_t* host_src, size_t bytes) const {
   const size_t held = resident_bytes_for_object(tid);
   if (held == 0) {
     throw std::logic_error("paged PagedRuntime::load_resident_contents: object " + std::to_string(tid) +
                            " is not pinned resident (load a plan marking it resident first)");
   }
-  if (bytes == 0) return;
+  if (bytes == 0) return nullptr;
   if (!host_src) {
     throw std::invalid_argument("paged PagedRuntime::load_resident_contents: null host source for object " +
                                 std::to_string(tid));
@@ -830,9 +830,16 @@ void PagedRuntime::load_resident_contents(int tid, const uint8_t* host_src, size
                             " B exceeds the pinned range (" + std::to_string(held) + " B) for object " +
                             std::to_string(tid));
   }
+  return const_cast<uint8_t*>(resident_device_ptr(tid));
+}
+
+void PagedRuntime::load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream) {
   // The caller (class wiring) owns filling resident contents; the runtime only maps/pins the VA range.
-  CK(cudaMemcpyAsync(const_cast<uint8_t*>(resident_device_ptr(tid)), host_src, bytes, cudaMemcpyHostToDevice,
-                     stream));
+  uint8_t* const dst = resident_load_target(tid, host_src, bytes);
+  if (!dst) return;
+  (void)lanes_.h2d([&](cudaStream_t lane) { CK(cudaMemcpyAsync(dst, host_src, bytes, cudaMemcpyHostToDevice, lane)); },
+                   stream);
+  if (!stream) lanes_.sync(FenceStream::kH2DCritical);  // no caller stream to order: landed on return
 }
 
 // The load template describes maximum VA sizes. Clone only mutable state, never weights or
@@ -1020,12 +1027,15 @@ void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
       runtime_populated_.erase(item.object_id);
     }
     if (seg->spec.dst_tier == EvictTier::pinned) {
-      for (const EvictClobber& item : seg->spec.items) {
-        const ObjectRecord& rec = table_.get(item.object_id);
-        CK(cudaMemcpyAsync(rec.host_ptr(), arena_base + item.slot_offset, item.slot_bytes, cudaMemcpyDeviceToHost,
-                           d2h_stream_));
-      }
-      CK(cudaEventRecord(seg->d2h_event, d2h_stream_));
+      // A pinned host copy's D2H on the runtime's D2H lane, in its order with the phase switch's batches there.
+      (void)lanes_.d2h([&](cudaStream_t lane) {
+        for (const EvictClobber& item : seg->spec.items) {
+          const ObjectRecord& rec = table_.get(item.object_id);
+          CK(cudaMemcpyAsync(rec.host_ptr(), arena_base + item.slot_offset, item.slot_bytes, cudaMemcpyDeviceToHost,
+                             lane));
+        }
+        CK(cudaEventRecord(seg->d2h_event, lane));
+      });
       seg->d2h_recorded = true;
     } else {
       for (size_t ii = 0; ii < seg->spec.items.size(); ++ii) {
@@ -1061,8 +1071,9 @@ void PagedRuntime::arm_async_evictions(std::vector<EvictSegment> segments) {
     active_evict_segs_.push_back(std::move(seg));
   }
   if (!ring_jobs.empty()) {
+    // The ring's copies go on the D2H lane too: in its order with the pinned evictions and the phase switch's batches.
     transfer_engine_.submit_pageable_d2h_batch(
-        dev_pool_.device(), std::move(ring_jobs), [this](std::exception_ptr ep) {
+        dev_pool_.device(), lanes_.stream(FenceStream::kD2H), std::move(ring_jobs), [this](std::exception_ptr ep) {
           {
             std::lock_guard<std::mutex> lk(evict_mu_);
             if (!evict_ring_err_) evict_ring_err_ = ep;

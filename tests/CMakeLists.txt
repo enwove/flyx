@@ -806,6 +806,9 @@ flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURC
 flyx_add_py_test(abi ${CMAKE_SOURCE_DIR}/tools/check_abi.py ARGS ${CMAKE_SOURCE_DIR})
 # No source under backends/cuda/ names a CUDA allocator but runtime/cuda_alloc.h and the pools (tools/check_allocs.py).
 flyx_add_py_test(allocs ${CMAKE_SOURCE_DIR}/tools/check_allocs.py ARGS ${CMAKE_SOURCE_DIR})
+# No source under backends/cuda/runtime/paged/ creates a CUDA stream but the transfer engine's backend and the allowed
+# telemetry and probe streams: every bulk copy there goes through the TransferEngine (tools/check_streams.py).
+flyx_add_py_test(streams ${CMAKE_SOURCE_DIR}/tools/check_streams.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.

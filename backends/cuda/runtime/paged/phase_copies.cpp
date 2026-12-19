@@ -53,10 +53,11 @@ void drain_tail_preload_locked(flyx_bmodel* m) {
 void drain_paged_weight_streams(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
   drain_tail_preload_locked(m);
-  if (m->paged) m->paged->lanes().backend.bg_sync();  // the restores drain returned are on the device
-  if (m->paged_weights->copy_stream) {
-    CK(cudaStreamSynchronize(m->paged_weights->copy_stream));
-    if (m->paged) m->paged->transfer_engine().clear_wc_ring_pending();
+  if (m->paged) {
+    m->paged->lanes().backend.bg_sync();  // the restores drain returned are on the device
+    // Every bulk copy the weights issued (load, bind, tables) went on the runtime's lanes: drained with them.
+    m->paged->lanes().sync_all();
+    m->paged->transfer_engine().clear_wc_ring_pending();
   }
   for (auto& el : m->paged_weights->expert_layers) {
     for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {
@@ -77,7 +78,11 @@ void cancel_tail_decode_preload(flyx_bmodel* m) noexcept {
       m->paged->lanes().backend.bg_sync();
     } catch (...) {
     }
-    if (st.copy_stream) (void)cudaStreamSynchronize(st.copy_stream);
+    try {
+      m->paged->lanes().sync_all();
+    } catch (...) {
+      (void)cudaGetLastError();
+    }
     m->paged->transfer_engine().clear_wc_ring_pending();
   }
   st.tail_step_needs_event.clear();

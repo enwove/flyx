@@ -188,6 +188,25 @@ void CudaTransferBackend::order_after_background(cudaStream_t waiter) {
   CK(cudaStreamWaitEvent(waiter, bg_after_, 0));
 }
 
+void CudaTransferBackend::bg_order_after(FenceStream waiter) { order_after_background(stream(waiter)); }
+
+void CudaTransferBackend::wait_token(cudaStream_t waiter, FenceRef token) {
+  if (!waiter || !token.valid() || host_token(token)) return;
+  const auto it = live_events_.find(key(token));
+  if (it == live_events_.end()) return;  // complete: the engine retired it
+  CK(cudaStreamWaitEvent(waiter, *it->second, 0));
+}
+
+void CudaTransferBackend::order_after_stream(FenceStream lane, cudaStream_t on) {
+  const cudaStream_t waiter = stream(lane);
+  if (!on || on == waiter) return;
+  // One event per lane: a wait takes the event's latest record when it is enqueued, so re-recording it later is safe.
+  CudaEvent& ev = order_[size_t(lane)];
+  if (!ev) ev.create(cudaEventDisableTiming);
+  CK(cudaEventRecord(ev, on));
+  CK(cudaStreamWaitEvent(waiter, ev, 0));
+}
+
 cudaEvent_t CudaTransferBackend::mark(PassMark kind, size_t step, cudaStream_t on) {
   auto& marks = marks_[size_t(kind)];
   if (marks.size() <= step) marks.resize(step + 1);
@@ -246,5 +265,40 @@ size_t CudaTransferBackend::bg_granule() { return bg_hooks_.granule ? bg_hooks_.
 bool CudaTransferBackend::bg_host_busy() { return bg_hooks_.host_busy && bg_hooks_.host_busy(); }
 
 void CudaTransferBackend::bg_sync() { CK(cudaStreamSynchronize(tail_)); }
+
+// ---- TransferLanes: bulk copies outside a pass's program ----
+
+FenceRef TransferLanes::issue(FenceStream lane, const LaneWork& work, cudaStream_t on) {
+  if (lane != FenceStream::kH2DCritical && lane != FenceStream::kD2H)
+    throw std::invalid_argument(std::string("TransferLanes: no bulk copies on ") + stream_name(lane));
+  if (on) {
+    // A graph being captured on `on` keeps its copies: they replay with it, where no lane's event could follow them.
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CK(cudaStreamIsCapturing(on, &capture));
+    if (capture != cudaStreamCaptureStatusNone) {
+      if (work) work(on);
+      return {};
+    }
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  if (on) backend.order_after_stream(lane, on);
+  const CustomCopy copy = [&work](void* st) {
+    if (work) work(static_cast<cudaStream_t>(st));
+  };
+  const TransferToken t = lane == FenceStream::kD2H ? engine.submit_d2h({}, copy) : engine.run_now({}, copy);
+  const FenceRef ref = fence_ref(t);
+  if (on) backend.wait_token(on, ref);
+  return ref;
+}
+
+void TransferLanes::sync(FenceStream lane) {
+  std::lock_guard<std::mutex> lock(mu_);
+  engine.sync(lane);
+}
+
+void TransferLanes::order_after_background(FenceStream lane) {
+  std::lock_guard<std::mutex> lock(mu_);
+  engine.order_after_background(lane);
+}
 
 }  // namespace flyx::cuda::paged

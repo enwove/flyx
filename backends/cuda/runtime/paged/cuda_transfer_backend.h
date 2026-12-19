@@ -8,12 +8,14 @@
 // It is also the background lane's device (BackgroundDevice): restores on the tail stream, timed in two chunk slots,
 // pageable ones through BackgroundHooks::copy_pageable.
 //
-// One per paged runtime (TransferLanes): StepExecutor issues its pulls and write-backs on the critical stream with its
-// own event ring (record_on / wait_on), the phase switch its in-place swaps as online batches on the critical and d2h
-// streams, the tail preload its restores on the background lane.
+// One per paged runtime (TransferLanes), the only owner of a copy stream in the paged runtime: StepExecutor issues its
+// pulls and write-backs on the critical stream with its own event ring (record_on / wait_on), the phase switch its
+// in-place swaps as online batches on the critical and d2h streams, the tail preload its restores on the background
+// lane, and every other bulk copy (a load's materialization, a bind's uploads and tables, sparse K/V, checkpoints,
+// resident uploads, pinned evictions, a phase switch's restores and relocations) goes through TransferLanes::issue.
 #pragma once
 
-#include "backends/cuda/runtime/paged/staging_ring.h"
+#include "backends/cuda/runtime/paged/cuda_handles.h"
 #include "backends/cuda/runtime/paged/transfer_engine.h"
 
 #include <condition_variable>
@@ -66,8 +68,14 @@ class CudaTransferBackend final : public TransferBackend, public BackgroundDevic
   // A caller's own fixed events (StepExecutor's ring): recorded on / waited for from a lane by name, no token.
   void record_on(FenceStream s, cudaEvent_t ev) const { CK(cudaEventRecord(ev, stream(s))); }
   void wait_on(FenceStream waiter, cudaEvent_t ev) const { CK(cudaStreamWaitEvent(stream(waiter), ev, 0)); }
-  // Later work on `waiter` follows everything the background lane issued so far (no host wait).
+  // Later work on `waiter` (a caller's stream: the decode dense ring's compute stream) follows everything the
+  // background lane issued so far (no host wait).  bg_order_after is the same for one of the backend's lanes.
   void order_after_background(cudaStream_t waiter);
+  // Later work on `waiter` (a caller's stream) follows GPU token `token` (nothing when the engine saw it complete:
+  // its event went back to the pool).
+  void wait_token(cudaStream_t waiter, FenceRef token);
+  // Later work on GPU lane `lane` follows everything enqueued on `on` (a caller's stream) so far.
+  void order_after_stream(FenceStream lane, cudaStream_t on);
   // Records pass mark (`kind`, `step`) on `on` (its event made once, reused by later passes); the event, for a
   // background restore to follow.
   cudaEvent_t mark(PassMark kind, size_t step, cudaStream_t on);
@@ -95,6 +103,7 @@ class CudaTransferBackend final : public TransferBackend, public BackgroundDevic
   size_t bg_granule() override;
   bool bg_host_busy() override;
   void bg_sync() override;
+  void bg_order_after(FenceStream waiter) override;
 
  private:
   struct HostJob {
@@ -117,6 +126,7 @@ class CudaTransferBackend final : public TransferBackend, public BackgroundDevic
   // The background lane's chunk slots: each one's start (timed) and end (blocking sync), on the tail stream.
   CudaEvent bg_start_[2], bg_end_[2];
   CudaEvent bg_after_;
+  CudaEvent order_[kFenceStreamCount];  // order_after_stream's, one per lane (re-recorded once its wait is enqueued)
   std::vector<CudaEvent> marks_[3];
   std::vector<std::unique_ptr<CudaEvent>> free_events_;
   std::unordered_map<uint64_t, std::unique_ptr<CudaEvent>> live_events_;
@@ -131,13 +141,43 @@ class CudaTransferBackend final : public TransferBackend, public BackgroundDevic
   std::thread disk_thread_, pool_thread_;
 };
 
+// What a bulk copy outside a pass's program enqueues on the lane's stream it is given.
+using LaneWork = std::function<void(cudaStream_t stream)>;
+
 // One paged runtime's transfer stack: the CUDA backend and the engine driving it (the engine first out: its background
 // lane's thread joins before the streams go).
+//
+// Bulk copies outside a pass's program (a load's materialization and tail saves, a bind's resident uploads and pointer
+// tables, sparse K/V, checkpoints, resident uploads, pinned evictions, a phase switch's restores and relocations)
+// go through issue(): `work` enqueues them on the lane's stream (kH2DCritical: anything landing in device memory, a
+// memset of it included; kD2H: anything landing in host memory), issued now through the engine (run_now / submit_d2h)
+// under the background lane's critical hold, behind a token the engine retires.  With `on` (a caller's stream, e.g. a
+// sequence's compute stream), the lane first follows what `on` enqueued so far and `on`'s later work follows the
+// copies: the order issuing them on `on` itself gave, on the copy engine's lane (a graph being captured on `on` keeps
+// them: `work` then enqueues on `on`, and the token is none).  issue, sync and
+// order_after_background serialize their callers (sequences call them under the shared residency lock); `work` must
+// not call them.  The engine's own API (online batches, passes) runs under the exclusive lock.
 struct TransferLanes {
   explicit TransferLanes(CudaTransferBackend::BackgroundHooks background = {})
       : backend(nullptr, {}, std::move(background)), engine(backend, {}, &backend) {}
   CudaTransferBackend backend;
   TransferEngine engine;
+
+  FenceRef issue(FenceStream lane, const LaneWork& work, cudaStream_t on = nullptr);
+  FenceRef h2d(const LaneWork& work, cudaStream_t on = nullptr) { return issue(FenceStream::kH2DCritical, work, on); }
+  FenceRef d2h(const LaneWork& work, cudaStream_t on = nullptr) { return issue(FenceStream::kD2H, work, on); }
+  // Blocks until everything issued on `lane` completed (its retired tokens' events back in the pool).
+  void sync(FenceStream lane);
+  void sync_all() {
+    sync(FenceStream::kH2DCritical);
+    sync(FenceStream::kD2H);
+  }
+  // Later work on `lane` follows every copy the background lane issued (after BackgroundLane::drain or cancel).
+  void order_after_background(FenceStream lane);
+  cudaStream_t stream(FenceStream lane) const { return backend.stream(lane); }
+
+ private:
+  std::mutex mu_;
 };
 
 }  // namespace flyx::cuda::paged
