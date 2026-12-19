@@ -2412,14 +2412,14 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 // (one block a pass at most) they read the group as two entries.  The rows' trailing partial groups (at most 10
 // consecutive positions over 8 rows) are one last tile, each key kept for exactly the rows whose tail holds it.
 //
-// Arithmetic.  E4M3 (kQsaUnionFp8Mma, code for sm_90 or later): 32-key tiles (8 groups).  The query is e4m3 with a
+// Arithmetic.  E4M3 (FP8_MMA, code for sm_90 or later): 32-key tiles (8 groups).  The query is e4m3 with a
 // scale a head (its largest |q| maps to 448), the scores mma.m16n8k32 e4m3 x e4m3 -> float32 straight from the
 // cache's bytes; P times the keys' V scales is e4m3 with a scale a tile and head (the tile's largest maps to 448),
 // O^T += V^T P^T on mma.m16n8k32 straight from the cache's bytes, a tile's sums folded into float32 O as
 // o * alpha + sums * scale.  Key 4 t + i of P's B fragment is key (2 t, 2 t + 8, 2 t + 1, 2 t + 9)[i] of the tile (+16
 // for the second half) so that movmatrix leaves P's bytes where m16n8k32 takes them, and V's A fragment reads the
 // same keys (two byte_perms of ldmatrix.trans words a fragment register pair); A rows g and g + 8 are columns 2 g and
-// 2 g + 1 of a 16-column tile, undone at the store.  Without E4M3 (kQsaUnionFp8Mma false): the same block and union on
+// 2 g + 1 of a 16-column tile, undone at the store.  Without E4M3 (FP8_MMA false, option qsa_union=f16): the same block and union on
 // mma.m16n8k16 with 16-key tiles, binary16 Q times 2^sh, K and V converted exactly from e4m3 in registers (K's 16
 // columns of a step in the order ldmatrix leaves them, Q's B fragment in the same order), P times the V scales in
 // binary16 with a power-of-two scale a tile and head.
@@ -2427,7 +2427,6 @@ __global__ void __launch_bounds__(HD / 2, 8) k_qsa_attend_prefill_tc_cols(
 // Not Contract K: a row's tiles, the order of its sums and its probabilities' scales follow the rows beside it (the
 // owner accepts this for prompt passes of kQsaUnionMinRows rows or more on KL; fewer rows, rounds and every other
 // shape keep k_qsa_attend_prefill_tc_cols).
-constexpr bool kQsaUnionFp8Mma = true;
 constexpr int kQsaUnionRows = 8;       // a block's rows, a warp each
 constexpr int kQsaUnionMinRows = 128;  // a pass's rows from which launch_prefill_tc takes the union kernel
 constexpr int kQsaUnionGroup = 4;      // positions a group
@@ -2461,12 +2460,15 @@ __device__ __forceinline__ void qsa_union_cp_async4(void* smem, const void* gmem
 }
 
 // FP8_MMA's code below sm_90 is never launched (qsa_union_e4m3_loaded: sm_89's e4m3 sums are not float32's): a trap
-// there.  The binary16 body (FP8_MMA false, kQsaUnionFp8Mma) is compiled for every code.
-template <int HD, bool FP8_MMA>
+// there.  The binary16 body (FP8_MMA false) is compiled for every code (option qsa_union=f16: qsa_union_form).
+// Q8: the output as the out projection's 8-bit inputs (q8: GGML block weights that take them), k_stage_q8's bits from
+// the float32 values the plain epilogue stores (a group of 32 columns of a head is columns 2 g, 2 g + 1 of two
+// 16-column tiles in the 8 lanes of one t, so its largest magnitude is theirs, shuffled), in place of `out`.
+template <int HD, bool FP8_MMA, bool Q8 = false>
 __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_union(
     SparseIndex ix, const int* __restrict__ selected, const float* __restrict__ q, KvRef kv,
     const int* __restrict__ group_to_slot, KvRef far, int nh, int nkv, const float* __restrict__ gate, int ld,
-    float* __restrict__ out, int first, int n, const DevParams* p) {
+    float* __restrict__ out, int first, int n, const DevParams* p, Out q8) {
   static_assert(HD == 256, "BlockUnion prefill: head dim 256");
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   if constexpr (FP8_MMA) {
@@ -2953,27 +2955,71 @@ __global__ void __launch_bounds__(kQsaUnionRows * 32, 2) k_qsa_attend_prefill_un
   const int er = first + qsa_union_ctaid_x() * kQsaUnionRows + warp;
   if (er - first >= n) return;
   const int eG = nh / nkv, ekvh = qsa_union_ctaid_y();
+  if constexpr (Q8) {
+    // Every lane of the warp shuffles (a head past G computes and stores nothing of its own).
+    const int K = nh * HD, units = K / 32;
 #pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    if (2 * t_lane + j >= eG) continue;
-    const int h = ekvh * eG + 2 * t_lane + j;
-    const float inv = l[j] > 0.f ? 1.f / l[j] : 0.f;
-    // Unsigned widening (every value here is >= 0): a signed one would reuse the prologue's sign words.
-    float* orow = out + (size_t(unsigned(er)) * unsigned(nh) + unsigned(h)) * HD;
-    const float* grow = gate ? gate + size_t(unsigned(er)) * unsigned(ld) + size_t(unsigned(h)) * HD : nullptr;
+    for (int j = 0; j < 2; ++j) {
+      const bool hok = 2 * t_lane + j < eG;
+      const int h = ekvh * eG + (hok ? 2 * t_lane + j : 0);
+      const float inv = l[j] > 0.f ? 1.f / l[j] : 0.f;
+      const float* grow = gate ? gate + size_t(unsigned(er)) * unsigned(ld) + size_t(unsigned(h)) * HD : nullptr;
+      int8_t* qrow = q8.q8 + size_t(unsigned(er)) * unsigned(K) + size_t(unsigned(h)) * HD;
 #pragma unroll
-    for (int mt = 0; mt < CH; ++mt)
+      for (int k = 0; k < CH / 2; ++k) {  // group k of the head: tiles 2 k and 2 k + 1
+        float val[2][2];
+        float mx = 0.f;
 #pragma unroll
-      for (int half = 0; half < 2; ++half) {
-        const int d = 16 * mt + 2 * g_lane + half;
-        float val = o[mt][2 * half + j] * inv;
-        if (grow) {
-          float rg;
-          asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rg) : "f"(1.f + qsa_union_exp2(-grow[d] * 1.4426950408889634f)));
-          val *= rg;
+        for (int u = 0; u < 2; ++u)
+#pragma unroll
+          for (int half = 0; half < 2; ++half) {
+            const int mt = 2 * k + u, d = 16 * mt + 2 * g_lane + half;
+            float v = o[mt][2 * half + j] * inv;
+            if (grow) {
+              float rg;
+              asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rg) : "f"(1.f + qsa_union_exp2(-grow[d] * 1.4426950408889634f)));
+              v *= rg;
+            }
+            val[u][half] = v;
+            mx = fmaxf(mx, fabsf(v));
+          }
+#pragma unroll
+        for (int x = 4; x < 32; x <<= 1) mx = fmaxf(mx, __shfl_xor_sync(kAll, mx, x));
+        if (hok) {
+          const float dg = mx / 127.f;
+#pragma unroll
+          for (int u = 0; u < 2; ++u) {
+            const int c = 16 * (2 * k + u) + 2 * g_lane;
+            const uint32_t b0 = uint8_t(int8_t(q8_of(val[u][0], dg))), b1 = uint8_t(int8_t(q8_of(val[u][1], dg)));
+            *reinterpret_cast<uint16_t*>(qrow + c) = uint16_t(b0 | (b1 << 8));
+          }
+          if (g_lane == 0) q8.q8_d[size_t(unsigned(er)) * unsigned(units) + unsigned(h) * (HD / 32) + k] = dg;
         }
-        orow[d] = val;
       }
+    }
+  } else {
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      if (2 * t_lane + j >= eG) continue;
+      const int h = ekvh * eG + 2 * t_lane + j;
+      const float inv = l[j] > 0.f ? 1.f / l[j] : 0.f;
+      // Unsigned widening (every value here is >= 0): a signed one would reuse the prologue's sign words.
+      float* orow = out + (size_t(unsigned(er)) * unsigned(nh) + unsigned(h)) * HD;
+      const float* grow = gate ? gate + size_t(unsigned(er)) * unsigned(ld) + size_t(unsigned(h)) * HD : nullptr;
+#pragma unroll
+      for (int mt = 0; mt < CH; ++mt)
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+          const int d = 16 * mt + 2 * g_lane + half;
+          float val = o[mt][2 * half + j] * inv;
+          if (grow) {
+            float rg;
+            asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(rg) : "f"(1.f + qsa_union_exp2(-grow[d] * 1.4426950408889634f)));
+            val *= rg;
+          }
+          orow[d] = val;
+        }
+    }
   }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
   }
@@ -3412,6 +3458,14 @@ void launch_decode_gqa_gh(SparseIndex ix, const int* selected, const float* q, K
   else run(std::integral_constant<int, 8>{});
 }
 
+// The rows [first, first + n) of x ([rows][K] float32) in 8 bits where o puts them, as k_stage_q8 stages a prefill
+// pass's rows (act_group 32, no act_fp4): a warp a group of 32 (put_q8).
+__global__ void __launch_bounds__(256) k_qsa_stage_q8_rows(const float* x, int K, Out o, int first) {
+  pdl_trigger();
+  const int r = first + int(blockIdx.x), warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  for (int g = warp; g < K / 32; g += 8) put_q8(o, r, g, x[size_t(r) * K + 32 * g + lane]);
+}
+
 // Whether the BlockUnion kernel's loaded code takes the e4m3 tensor cores (code for sm_90 or later: sm_89's e4m3 sums
 // are not float32's, KernelOptions::fp8_mma).  Queried once (single-GPU backend).
 bool qsa_union_e4m3_loaded() {
@@ -3426,10 +3480,33 @@ bool qsa_union_e4m3_loaded() {
   return loaded;
 }
 
+// The BlockUnion kernel's form for option qsa_union (kQsaUnion*): kQsaUnionOff, F16 or E4m3.  auto and e4m3: e4m3
+// where its code is loaded, else none (the per-row kernels: on an RTX 5070 Ti the binary16 form took as long as them
+// on a Qwen4-35B-A3B 8K prefill, 604 vs 602 ms, and longer on 32K, 2103 vs 1949; e4m3 567 and 1846).  f16: binary16
+// everywhere, for measurement on GPUs before sm_90.
+int qsa_union_form(int option) {
+  if (option == kQsaUnionOff || option == kQsaUnionF16) return option;
+  return qsa_union_e4m3_loaded() ? kQsaUnionE4m3 : kQsaUnionOff;
+}
+
+template <int HD, bool FP8_MMA>
+void launch_union(bool q8_out, dim3 grid, cudaStream_t st, SparseIndex ix, const int* selected, const float* q,
+                  KvRef kv, const int* group_to_slot, const KvRef& far, int nh, int nkv, const float* gate, int ld,
+                  float* out, int first, int n, const DevParams* p, const Out& q8) {
+  if (q8_out)
+    k_qsa_attend_prefill_union<HD, FP8_MMA, true><<<grid, kQsaUnionRows * 32, 0, st>>>(
+        ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n, p, q8);
+  else
+    k_qsa_attend_prefill_union<HD, FP8_MMA, false><<<grid, kQsaUnionRows * 32, 0, st>>>(
+        ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n, p, q8);
+}
+
+// q8.q8 non-null: the rows' output in 8 bits there (the out projection's inputs), from the union kernel's epilogue or,
+// for a pass the union kernel does not take, from `out` once written (k_qsa_stage_q8_rows); `out` is then scratch.
 template <int HD, bool FP8>
 void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRef kv, const int* group_to_slot,
                        const KvRef& far, int nh, int nkv, const float* gate, int ld, float* out, int first, int n,
-                       const DevParams* p, QsaExactWindow ew, cudaStream_t st) {
+                       const DevParams* p, QsaExactWindow ew, cudaStream_t st, int union_option, const Out& q8) {
   constexpr int KT = 16;
   constexpr int LD = HD + 8;
   constexpr size_t kTileBytes = size_t(KT) * LD * sizeof(kv16);
@@ -3439,14 +3516,20 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
   const int G = nh / nkv;
   const int HT = (G + 7) / 8;
   // Rows fastest (blockIdx.x), KV heads after (blockIdx.y): one KV head's cells at a time in L2.
+  const bool q8_out = q8.q8 != nullptr;
   if (HT == 1) {
     if constexpr (HD == 256 && FP8) {
-      // A prompt pass's rows 8 a block on the union of their keys (k_qsa_attend_prefill_union: not Contract K).
-      if (n >= kQsaUnionMinRows && ix.group == kQsaUnionGroup && !ew.host_store &&
-          (!kQsaUnionFp8Mma || qsa_union_e4m3_loaded())) {
-        k_qsa_attend_prefill_union<HD, kQsaUnionFp8Mma>
-            <<<dim3((n + kQsaUnionRows - 1) / kQsaUnionRows, nkv), kQsaUnionRows * 32, 0, st>>>(
-                ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n, p);
+      // A prompt pass's rows 8 a block on the union of their keys (k_qsa_attend_prefill_union: not Contract K), on
+      // the e4m3 tensor cores where the loaded code is sm_90's, or the binary16 ones by option (qsa_union_form).
+      const int form = qsa_union_form(union_option);
+      if (n >= kQsaUnionMinRows && ix.group == kQsaUnionGroup && !ew.host_store && form != kQsaUnionOff) {
+        const dim3 grid((n + kQsaUnionRows - 1) / kQsaUnionRows, nkv);
+        if (form == kQsaUnionE4m3)
+          launch_union<HD, true>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
+                                 first, n, p, q8);
+        else
+          launch_union<HD, false>(q8_out, grid, st, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
+                                  first, n, p, q8);
         return;
       }
     }
@@ -3465,15 +3548,17 @@ void launch_prefill_tc(SparseIndex ix, const int* selected, const float* q, KvRe
     k_qsa_attend_prefill_tc<HD, FP8, 1><<<dim3(n, nkv * HT), 32, kUnitBytes, st>>>(
         ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, p, ew);
   }
+  if (q8_out) k_qsa_stage_q8_rows<<<n, 256, 0, st>>>(out, nh * HD, q8, first);
 }
 
 template <bool FP8>
 void launch_prefill_tc_hd(int hd, SparseIndex ix, const int* selected, const float* q, KvRef kv,
                           const int* group_to_slot, const KvRef& far, int nh, int nkv, const float* gate, int ld,
-                          float* out, int first, int n, const DevParams* p, QsaExactWindow ew, cudaStream_t st) {
+                          float* out, int first, int n, const DevParams* p, QsaExactWindow ew, cudaStream_t st,
+                          int union_option, const Out& q8) {
   auto run = [&](auto hd_tag) {
     launch_prefill_tc<decltype(hd_tag)::value, FP8>(ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out,
-                                                     first, n, p, ew, st);
+                                                     first, n, p, ew, st, union_option, q8);
   };
   if (hd == 32) run(std::integral_constant<int, 32>{});
   else if (hd == 64) run(std::integral_constant<int, 64>{});
@@ -3662,13 +3747,23 @@ void qsa_selected_attention(SparseIndex ix, const int* selected, const float* q,
   const bool use_tc = prefill_tc && tree == nullptr && !(exact_win.host_store && !group_to_slot) &&
                       (hd == 32 || hd == 64 || hd == 128 || hd == 256);
   if (use_tc) {
-    if (stage_q8) throw std::invalid_argument("qsa_selected_attention: Q8 staging is decode split-K only");
+    // stage_q8: the rows' output also in 8 bits for the out projection (a prompt pass's, k_stage_q8's bits; `out`
+    // stays scratch where the union kernel writes the 8 bits directly).
+    Out q8{nullptr, nullptr, nullptr, nullptr};
+    if (stage_q8) {
+      if (!L || hd % 32 != 0 || first + n <= FLYX_MAX_ROWS || opts(*L).act_group > 32 || opts(*L).act_fp4 != 0)
+        throw std::invalid_argument(
+            "qsa_selected_attention: a prompt pass's Q8 output needs a Launch, hd % 32 == 0, more than "
+            "FLYX_MAX_ROWS rows and k_stage_q8's groups of 32");
+      q8 = split_out(*L, first + n, nh * hd, true);
+    }
+    const int union_option = L ? opts(*L).qsa_union : kQsaUnionAuto;
     if (fp8)
       launch_prefill_tc_hd<true>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n, p,
-                                 exact_win, st);
+                                 exact_win, st, union_option, q8);
     else
       launch_prefill_tc_hd<false>(hd, ix, selected, q, kv, group_to_slot, far, nh, nkv, gate, ld, out, first, n, p,
-                                  exact_win, st);
+                                  exact_win, st, union_option, q8);
     return;
   }
   // The decode / narrow kernel: its splits by the layer's keep alone, and FLYX_MAX_ROWS rows a launch where it splits

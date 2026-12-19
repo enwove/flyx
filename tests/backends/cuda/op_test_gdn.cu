@@ -607,6 +607,48 @@ void test_sparse_index_prefill_tc() {
     std::printf("  %-4s qsa prefill BlockUnion RMS rel err (%s) %.2e (tol 6e-02)\n", rms_ok ? "ok" : "FAIL",
                 gated ? "gated" : "no gate", rms_rel);
     if (!rms_ok) ++g_fail;
+    // Every form of the pass (option qsa_union): the BlockUnion kernel on e4m3 tensor cores (sm_90's code) and on
+    // binary16 ones (option f16, any GPU), and the per-row kernel (off) — each against float32 and float64, and
+    // in 8 bits for an out projection that takes them (stage_q8): the bits blocks_stage leaves from its float32 rows.
+    // Against the exact float32 path (want_u: float32 K/V of the same selection, checked against float64 above).
+    const std::string gtag = gated ? "gated" : "no gate";
+    for (const int form : {kQsaUnionE4m3, kQsaUnionF16, kQsaUnionOff}) {
+      if (form == kQsaUnionE4m3 && !sm90_or_newer()) continue;  // below sm_90 e4m3 is the per-row kernels (off)
+      KernelOptions ko = opts(TL);
+      ko.qsa_union = form;
+      Launch RL = TL;
+      RL.opt = &ko;
+      const std::string ftag = form == kQsaUnionE4m3 ? "e4m3" : form == kQsaUnionF16 ? "f16" : "off";
+      IndexCache c_form = make_index_cache(max_groups, 512, D, kIndexFp32);
+      upload_index_prefix(ixu, c_form, raw_keys, base);
+      float* out_x = dev<float>(size_t(RU) * nh * hd);
+      float* dp_x = up(packed);
+      indexed_attention(ixu, dp_x, c_form, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_x, RU,
+                        params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, RU,
+                        &RL);
+      const Vec got_x = down(out_x, size_t(RU) * nh * hd);
+      if (form == kQsaUnionE4m3) expect("qsa union=e4m3 is the default pass (" + gtag + ")", got_x, got_u, 0);
+      expect("qsa prefill union=" + ftag + " R=140 vs FP32 (" + gtag + ")", got_x, want_u,
+             form == kQsaUnionE4m3 ? 1e-1 : 3e-3);
+      // In 8 bits: the union kernel's epilogue (f16, e4m3) or the pass's float32 rows staged (off), against
+      // blocks_stage of this form's float32 rows.
+      blocks_stage(out_x, nh * hd, nh * hd, RU, TL, true);
+      const Q8Rows staged = q8_rows(RU, nh * hd);
+      CK(cudaMemset(TL.scratch->q8, 0x55, size_t(RU) * nh * hd));
+      CK(cudaMemset(TL.scratch->q8_scale, 0x55, size_t(RU) * nh * hd / 32 * 4));
+      IndexCache c_q8 = make_index_cache(max_groups, 512, D, kIndexFp32);
+      upload_index_prefix(ixu, c_q8, raw_keys, base);
+      float* out_q = dev<float>(size_t(RU) * nh * hd);
+      float* dp_q = up(packed);
+      indexed_attention(ixu, dp_q, c_q8, scores, max_groups, selected, dq, tkv.ref, nh, nkv, hd, dg, ld, out_q, RU,
+                        params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true, nullptr, nullptr, -1, RU,
+                        &RL, true);
+      const bool same8 = q8_rows(RU, nh * hd) == staged;
+      std::printf("  %-4s %-48s\n", same8 ? "ok" : "FAIL",
+                  ("qsa prefill union=" + ftag + " in 8 bits: blocks_stage's rows (" + gtag + ")").c_str());
+      g_fail += !same8;
+      for (void* p : {(void*)out_x, (void*)dp_x, (void*)out_q, (void*)dp_q}) cudaFree(p);
+    }
     for (void* p : {(void*)out_u, (void*)out_f, (void*)scores, (void*)selected, (void*)part, (void*)dp_u, (void*)dp_f,
                     (void*)dq, (void*)dg})
       if (p) cudaFree(p);

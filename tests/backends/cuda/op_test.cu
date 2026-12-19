@@ -343,9 +343,9 @@ int main(int argc, char** argv) {
      // rows of up to 5120 values), the 1..16-row GEMMs' planes first and plane_gap(K) apart as a session's round set
      // holds them (test_fused_producers takes the other layout too)
     // the block GEMMs' and the attention's tests stage prompt passes in 8 bits, LoopCtrl's runs a prompt pass's GEMM,
-    // gpt_oss's takes the whole of it for its passes
+    // gpt_oss's takes the whole of it for its passes, QSA's prompt pass stages its output in 8 bits
     const bool small = filtered_test && filtered_test != test_attention_family && filtered_test != test_blocks_family &&
-                       filtered_test != test_rel_attention &&
+                       filtered_test != test_rel_attention && filtered_test != test_qsa_all &&
                        filtered_test != test_inkling2_loop_ctrl && filtered_test != test_gpt_oss;
     const int rows = small ? 16 : 1024, width = small ? 5120 : 16384;
     const size_t bytes = scratch_bytes(rows, width, !small, false, true, true, 0);

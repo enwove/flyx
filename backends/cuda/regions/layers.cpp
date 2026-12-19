@@ -1705,7 +1705,18 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
       const int qsa_splits = rv.b.part ? qsa_decode_splits(ix.keep, ix.group, max_splits) : 1;
       qsa_stage_q8 = fused && ps.round && !prefill_tc && dense == 0 && !a.lora && a.w_out.q8_inputs() && hd % 32 == 0 &&
                      hd <= 256 && qsa_splits > 1 && can_stage_lin(a.w_out, nh * hd, R, L);
-      const Launch* qsa_L = ps.round ? &L : nullptr;
+      // A prompt pass's rows on the tensor cores in 8 bits for an out projection that takes them, as its GEMM would
+      // stage them (k_stage_q8's bits): the BlockUnion kernel writes them in its epilogue, never the float32 rows.
+      // Passes of kQsaPassQ8MaxRows rows or fewer: from 512 rows gemm_blocks may take a Q8_0 projection's float32
+      // rows on gemm_i8_row_tma with a scale a row (try_gemm_i8_row_tma_f32), other bits than k_stage_q8's.
+      constexpr int kQsaPassQ8MaxRows = 511;
+      if (fused && prefill_tc && dense == 0 && !a.lora && a.w_out.q8_inputs() && hd % 32 == 0 && R > FLYX_MAX_ROWS &&
+          R <= kQsaPassQ8MaxRows && L.scratch && opts(L).act_group <= 32 && opts(L).act_fp4 == 0 &&
+          size_t(R) * nh * hd <= L.scratch->abuf_cap)
+        qsa_stage_q8 = true;
+      // A round's launches are programmatic dependents; a prompt pass's tensor-core kernels take L for its options
+      // and its 8-bit rows only (launched in order on st).
+      const Launch* qsa_L = ps.round || prefill_tc ? &L : nullptr;
       const int cap_stride = s->cap / s->m->need.index_group + 1;
       const QsaPassTiling tiling = qsa_pass_tiling(cap_stride, s->index_tile, s->index_scores_bytes,
                                                    s->index_selected_cap, ix.group, s->position + R,

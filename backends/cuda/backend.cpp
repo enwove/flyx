@@ -586,6 +586,21 @@ const std::vector<OptionSpec>& option_specs() {
                     ? (o.kernels.attention == kAttnSplit ? "attention=split" : "attention=head")
                     : "";
        }},
+      {"qsa_union",
+       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
+         if (!check_choice(key, val, {"auto", "off", "f16", "e4m3"}, err)) return false;
+         o->kernels.qsa_union = val == "off"    ? kQsaUnionOff
+                                : val == "f16"  ? kQsaUnionF16
+                                : val == "e4m3" ? kQsaUnionE4m3
+                                                : kQsaUnionAuto;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         if (o.kernels.qsa_union == def.kernels.qsa_union) return "";
+         const int v = o.kernels.qsa_union;
+         return std::string("qsa_union=") +
+                (v == kQsaUnionOff ? "off" : v == kQsaUnionF16 ? "f16" : v == kQsaUnionE4m3 ? "e4m3" : "auto");
+       }},
       {"index_prec",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"fp32", "fp16", "fp8"}, err)) return false;
