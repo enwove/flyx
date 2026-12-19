@@ -3143,6 +3143,26 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     }
     batch_rounds(sdec.get(), {prompt, g["cases"][1]["prompt"].get<std::vector<int32_t>>()}, {0, 0},
                  "streamed decode: rounds of two sessions one after the other");
+    // The dense MLPs on the CPU (dense_cpu=1, where the CPU runs them) and each such layer's rest through the decode
+    // dense ring: the CPU Q4_K MLP gives the GPU's bits, so the tokens are plain decoding's.
+    EngineOptions cpu_options = plain->options();
+    cpu_options.backend_options += std::string(cpu_options.backend_options.empty() ? "" : ",") + "dense_cpu=1";
+    auto cdec = streamed_decode(model, cpu_options);
+    {
+      Session s(cdec.get());
+      init_checked(s);
+      check(gen(s, prompt, 12).tokens == expected,
+            "dense MLPs on the CPU, their layers' rests through the decode dense ring: greedy tokens");
+      SamplingParams samp;
+      samp.temperature = 0.8f;
+      samp.top_p = 0.95f;
+      samp.seed = 42;
+      Session sp_plain(plain.get()), sp_cpu(cdec.get());
+      init_checked(sp_plain);
+      init_checked(sp_cpu);
+      check(gen(sp_cpu, prompt, 12, nullptr, samp).tokens == gen(sp_plain, prompt, 12, nullptr, samp).tokens,
+            "dense MLPs on the CPU: seeded sampling matches non-streamed decode");
+    }
   }
   prefill_only_checks(plain.get(), g["cases"][0]["prompt"].get<std::vector<int32_t>>());
   repeated_prompt_replay(plain.get(), nullptr, g["cases"][0]["prompt"].get<std::vector<int32_t>>());

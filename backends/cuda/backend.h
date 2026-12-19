@@ -1109,8 +1109,9 @@ struct flyx_bmodel : ModelAllocations {
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
   bool paged_any_cpu_decode = false;       // true when active decode plan binds >= 1 CPU-computed cold expert layer
-  // True when the active decode plan streams dense weights through the decode dense ring: its rounds copy weights a
-  // layer ahead on the host's schedule, so they run eagerly (no captured graph) and one sequence at a time.
+  // True when the active decode plan copies dense weights through the decode dense ring (streamed layers, the rests of
+  // layers whose MLP the CPU runs): its rounds copy weights a layer ahead on the host's schedule, so they run eagerly
+  // (no captured graph) and one sequence at a time.
   bool paged_streamed_dense_decode = false;
   // True when the active decode plan executes >= 1 dense Q4_K MLP layer on CPU via cudaLaunchHostFunc (eager/serial).
   bool paged_any_cpu_dense_decode = false;

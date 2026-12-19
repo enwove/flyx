@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The decode dense ring (bind_weights.h decode_dense_*): a decode plan's streamed dense weights (Keep::streamed
-// dense_weights in phase 1) copied a layer ahead into one of two device slots, the layer's blocks bound to the slot
-// for its nodes.
+// dense_weights in phase 1), and the rests of the layers whose MLP the CPU computes, copied a layer ahead into one of
+// two device slots, the layer's blocks bound to the slot for its nodes.
 //
 // Every copy is the paged runtime's TransferEngine's: a restore job on its background lane (no report: the ring
 // publishes nothing), which issues a pinned source in paced chunks on the tail stream and stages a pageable one
@@ -13,11 +13,11 @@
 // The bytes are the object's host copy, read whole: the kernels see the same packed bytes a resident or host_read
 // binding gives them, so a streamed round computes what any other placement does (Gate 4).
 //
-// A plan that streams dense layers takes the layers whose MLP the CPU computes (dense_cpu_mlp_runtime.h) through the
-// same slots: the ring copies such a layer's rest, the bytes before and after its MLP's gate|up and down blocks
-// (DenseObject::cpu_lo, cpu_hi), one after the other, and binds those blocks to the host copy the CPU reads them from.
-// The GPU then reads the layer's attention from device memory rather than in place over the link.  Only a rest the
-// streamed layers' slots hold rides along, so the ring is the size the plan priced.
+// A layer whose MLP the CPU computes (dense_cpu_mlp_runtime.h) rides the same slots: the ring copies its rest, the
+// bytes before and after its MLP's gate|up and down blocks (DenseObject::cpu_lo, cpu_hi), one after the other, and
+// binds those blocks to the host copy the CPU reads them from.  The GPU then reads the layer's attention from device
+// memory rather than in place over the link.  The slots are the largest of what they carry (a streamed layer, else a
+// rest), as the plan prices them (core/plan/dense_offload.h).
 #include "backends/cuda/runtime/paged/paged_weights_state.h"
 
 #include "backends/cuda/kernels/block_layout.h"
@@ -174,21 +174,17 @@ void plan_decode_dense_ring(flyx_bmodel* m, PagedWeightsState& st) {
   r.member.clear();
   r.slot_bytes = 0;
   for (DenseObject& obj : st.dense_objs) obj.cpu_split = false;
-  if (m->paged && m->paged->has_decode_streamed_weights()) {
-    const auto streamed = [&](const DenseObject& obj) {
-      return obj.kind == ObjectClass::dense_weights && m->paged->is_decode_streamed_object(obj.tid);
-    };
-    for (const DenseObject& obj : st.dense_objs)
-      if (streamed(obj)) r.slot_bytes = std::max(r.slot_bytes, obj.packed_bytes);
+  if (m->paged && m->paged->plan_phase() == 1u) {
     for (size_t i = 0; i < st.dense_objs.size(); ++i) {
       DenseObject& obj = st.dense_objs[i];
-      if (!streamed(obj)) {
-        // A layer whose MLP the CPU computes, bound to its pinned host copy, whose rest the slots hold.
-        obj.cpu_split = r.slot_bytes > 0 && obj.currently_cpu_mlp && obj.cpu_hi > obj.cpu_lo && obj.baseline_base &&
-                        obj.baseline_base == m->paged->objects().get(obj.tid).host_ptr() &&
-                        obj.rest_bytes() <= r.slot_bytes;
+      if (obj.kind != ObjectClass::dense_weights) continue;
+      if (!m->paged->is_decode_streamed_object(obj.tid)) {
+        // A layer whose MLP the CPU computes, bound to its pinned host copy: its rest rides.
+        obj.cpu_split = obj.currently_cpu_mlp && obj.cpu_hi > obj.cpu_lo && obj.baseline_base &&
+                        obj.baseline_base == m->paged->objects().get(obj.tid).host_ptr();
         if (!obj.cpu_split) continue;
       }
+      r.slot_bytes = std::max(r.slot_bytes, obj.ring_bytes());
       r.objs.push_back(i);
       r.member.insert(i);
     }
