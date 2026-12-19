@@ -2,6 +2,7 @@
 // Store policy with small pieces, including failed writes and missing ancestors. The real backends' serialized
 // bytes and model outputs after a restore are checked in tests/e2e/golden_test.cpp.
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -342,6 +343,188 @@ int main() {
     check(f4 && f4->disk_id == 0 && f4->has_head,
           "tie-break: head-bearing RAM entry preserved after non-head put");
     --source.rows.front();
+  }
+  {
+    // Pinned bounce-buffer reuse across multiple multi-piece disk saves & loads, bounded peak live allocations,
+    // and zero leaks after clear(), set_budget(0), own_memory(), and store destruction.
+    static std::atomic<int> bounce_allocs{0}, bounce_frees{0}, bounce_peak{0};
+    bounce_allocs = 0;
+    bounce_frees = 0;
+    bounce_peak = 0;
+    flyx_backend_api pinned = api;
+    pinned.host_alloc = [](uint64_t n) -> void* {
+      const int a = ++bounce_allocs;
+      const int live = a - bounce_frees.load();
+      int prev = bounce_peak.load();
+      while (live > prev && !bounce_peak.compare_exchange_weak(prev, live)) {}
+      return new uint8_t[n];
+    };
+    pinned.host_free = [](void* p) {
+      ++bounce_frees;
+      delete[] static_cast<uint8_t*>(p);
+    };
+    std::string why;
+    {
+      flyx::SnapshotStore store(0, 4096);
+      if (!store.set_disk(flyx::os::from_path(dir), 512 * 1024, &why)) return 1;
+      for (int k = 0; k < 8; ++k) {
+        flyx_seq src{}, dst{};
+        src.rows.resize(6500);
+        for (int i = 0; i < 6500; ++i) src.rows[i] = k * 10000 + i;
+        src.pos = 6500;  // 7 pieces per snapshot
+        bool on_disk = false;
+        check(store.put(&pinned, &src, 0, src.rows, &why, {.on_disk = &on_disk}) && on_disk,
+              "bounce pool multi-piece save");
+        const auto* e = store.find(src.rows, src.rows.size(), 0);
+        check(e && store.load(&pinned, &dst, *e, 0, &why) == 6500 && dst.rows == src.rows,
+              "bounce pool multi-piece restore");
+      }
+      store.settle();
+      check(store.reserved() == 0, "bounce pool does not count against RAM snapshot reservation");
+      check(bounce_allocs.load() > 0 && bounce_allocs.load() <= int(flyx::SnapshotStore::kBounce + 1) &&
+                bounce_peak.load() <= int(flyx::SnapshotStore::kBounce + 1) && bounce_frees.load() == 0,
+            "pinned bounce buffers are reused across 8 multi-piece saves & loads without churn");
+
+      // clear() must release every pooled pinned buffer and disk file cleanly.
+      store.clear();
+      check(store.size() == 0 && store.disk_bytes() == 0 && store.reserved() == 0 &&
+                bounce_frees.load() == bounce_allocs.load(),
+            "clear() frees all pooled pinned bounce buffers with zero leak");
+
+      // set_budget(0) releases pooled bounce buffers after another save/load cycle.
+      {
+        flyx_seq src{}, dst{};
+        src.rows.assign(5000, 42);
+        src.pos = 5000;
+        check(store.put(&pinned, &src, 0, src.rows, &why), "post-clear multi-piece save");
+        const auto* e = store.find(src.rows, src.rows.size(), 0);
+        check(e && store.load(&pinned, &dst, *e, 0, &why) == 5000 && dst.rows == src.rows,
+              "post-clear multi-piece restore");
+        check(bounce_allocs.load() - bounce_frees.load() > 0, "bounce pool holds live buffers before set_budget(0)");
+        check(store.set_budget(0) && bounce_frees.load() == bounce_allocs.load(),
+              "set_budget(0) releases all pooled pinned bounce buffers");
+      }
+
+      // own_memory() releases backend-owned bounce buffers before backend unload.
+      {
+        flyx_seq src{}, dst{};
+        src.rows.assign(5000, 99);
+        src.pos = 5000;
+        check(store.put(&pinned, &src, 0, src.rows, &why), "pre-own_memory multi-piece save");
+        const auto* e = store.find(src.rows, src.rows.size(), 0);
+        check(e && store.load(&pinned, &dst, *e, 0, &why) == 5000 && dst.rows == src.rows,
+              "pre-own_memory multi-piece restore");
+        check(bounce_allocs.load() - bounce_frees.load() > 0, "bounce pool holds live buffers before own_memory()");
+        store.own_memory();
+        check(bounce_frees.load() == bounce_allocs.load(),
+              "own_memory() releases all backend-owned bounce buffers");
+      }
+
+      // Leave pooled buffers live until destructor teardown; check zero leaks once store leaves scope.
+      {
+        flyx_seq src{};
+        src.rows.assign(5000, 123);
+        src.pos = 5000;
+        check(store.put(&pinned, &src, 0, src.rows, &why), "pre-dtor multi-piece save");
+        store.settle();
+        check(bounce_allocs.load() - bounce_frees.load() > 0, "bounce pool holds live buffers before destructor");
+      }
+    }
+    check(bounce_frees.load() == bounce_allocs.load(), "destructor releases every pooled pinned bounce buffer");
+  }
+  {
+    // Parent-chain deletion, truncation, and same-size corruption in find(), continued_by(), and load(),
+    // plus O(1) by_id_ consistency across deep chains and eviction.
+    flyx::SnapshotStore store(0, 4096);
+    std::string why;
+    if (!store.set_disk(flyx::os::from_path(dir), 512 * 1024, &why)) return 1;
+    std::vector<int32_t> full(6000);
+    for (int i = 0; i < 6000; ++i) full[i] = i * 13 + 7;
+    auto alt_hist = std::make_shared<const flyx::SnapshotStore::History>(
+        std::vector<int32_t>(full.begin(), full.begin() + 500), "shared prefix");
+    auto main_hist = std::make_shared<const flyx::SnapshotStore::History>(full, "shared prefix extended turn");
+
+    // Independent shorter root with shorter history.
+    {
+      flyx_seq s{};
+      s.rows.assign(full.begin(), full.begin() + 500);
+      s.pos = 500;
+      uint64_t alt_tip = 0;
+      check(store.put(&api, &s, 0, s.rows, &why, {.history = alt_hist, .disk_tip = &alt_tip}), "alt root put");
+    }
+
+    // 4-level delta chain: 1000 -> 2000 -> 3000 -> 4000.
+    uint64_t tip = 0;
+    const flyx::SnapshotStore::Entry* levels[4] = {};
+    for (int lvl = 0; lvl < 4; ++lvl) {
+      const int pos = (lvl + 1) * 1000;
+      flyx_seq s{};
+      s.rows.assign(full.begin(), full.begin() + pos);
+      s.pos = pos;
+      check(store.put(&api, &s, 0, s.rows, &why, {.history = main_hist, .disk_tip = &tip}), "chain level put");
+      levels[lvl] = store.find(full, pos, pos - 1);
+      check(levels[lvl] != nullptr, "chain level found");
+    }
+    store.settle();
+    check(store.find(full, 4000, 0) == levels[3] && store.continued_by("shared prefix extended turn more") == main_hist.get(),
+          "healthy 4-level chain offers deepest leaf in find() and continued_by()");
+
+    // Truncate mid-chain parent (level 1, pos=2000): find() must skip levels 3, 2, 1 and fall back to root (level 0).
+    fs::resize_file(flyx::os::to_path(levels[1]->file), sizeof(Header));
+    check(store.find(full, 4000, 0) == levels[0],
+          "truncated mid-chain parent forces find() to skip damaged descendants and fall back to intact root");
+    check(store.continued_by("shared prefix extended turn more") == main_hist.get(),
+          "continued_by() falls back to intact root sharing the same history");
+    {
+      flyx_seq dst{};
+      size_t failed_end = 0;
+      check(store.load(&api, &dst, *levels[3], 0, &why, &failed_end) < 0 && failed_end == 2000,
+            "load() on descendant reports failed_end of the truncated parent");
+    }
+
+    // Delete root (level 0, pos=1000): entire chain unavailable, find() & continued_by() must fall back to alt (500).
+    fs::remove(flyx::os::to_path(levels[0]->file));
+    const auto* fallback = store.find(full, 4000, 0);
+    check(fallback && fallback->prefix.size() == 500,
+          "deleted chain root forces find() to fall back to independent intact branch");
+    check(store.continued_by("shared prefix extended turn more") == alt_hist.get(),
+          "deleted chain root forces continued_by() to fall back to independent intact history");
+
+    // Same-size corruption in a parent of a 2-level chain must be caught by piece checksum with exact failed_end.
+    std::vector<int32_t> branch2(3000);
+    for (int i = 0; i < 3000; ++i) branch2[i] = 90000 + i * 5;
+    uint64_t tip2 = 0;
+    const flyx::SnapshotStore::Entry* p_root = nullptr;
+    const flyx::SnapshotStore::Entry* p_child = nullptr;
+    {
+      flyx_seq s{};
+      s.rows.assign(branch2.begin(), branch2.begin() + 1500);
+      s.pos = 1500;
+      check(store.put(&api, &s, 0, s.rows, &why, {.disk_tip = &tip2}), "corrupt-parent root put");
+      p_root = store.find(branch2, 1500, 0);
+      s.rows = branch2;
+      s.pos = 3000;
+      check(store.put(&api, &s, 0, s.rows, &why, {.disk_tip = &tip2}), "corrupt-parent child put");
+      p_child = store.find(branch2, 3000, 0);
+    }
+    store.settle();
+    check(p_root && p_child, "corrupt-parent entries present");
+    if (p_root && p_child) {
+      {
+        std::fstream f(flyx::os::to_path(p_root->file), std::ios::in | std::ios::out | std::ios::binary);
+        f.seekg(128);
+        char b = 0;
+        f.read(&b, 1);
+        b ^= 0x3C;
+        f.seekp(128);
+        f.write(&b, 1);
+      }
+      flyx_seq dst{};
+      size_t failed_end = 0;
+      check(store.load(&api, &dst, *p_child, 0, &why, &failed_end) < 0 &&
+                why.find("integrity") != std::string::npos && failed_end == 1500,
+            "same-size parent corruption caught by checksum with parent's failed_end");
+    }
   }
   fs::remove(dir);
   return flyx::test::finish("snapshot_store_test");

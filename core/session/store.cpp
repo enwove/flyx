@@ -136,13 +136,16 @@ bool SnapshotStore::Entry::backend_owned() const {
 }
 
 SnapshotStore::~SnapshotStore() {
+  std::deque<WriteBatch> dropped;
   {
     std::lock_guard<std::mutex> lock(mu_);
     stop_ = true;
-    queue_.clear();  // not begun: their snapshots go with the store
+    dropped.swap(queue_);  // not begun: their snapshots go with the store
   }
   cv_.notify_all();
   if (writer_.joinable()) writer_.join();
+  dropped.clear();
+  clear_bounce_pool();
   if (!disk_dir_.empty()) {
     std::error_code ec;
     fs::remove_all(to_path(disk_dir_), ec);
@@ -179,11 +182,87 @@ int SnapshotStore::on_disk() const {
   return n;
 }
 
+HostBuffer SnapshotStore::acquire_bounce(const flyx_backend_api* api, uint64_t piece) {
+  const flyx_backend_api* want_api = (api && api->host_alloc) ? api : nullptr;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (size_t i = bounce_pool_.size(); i-- > 0;) {
+      if (bounce_pool_[i].capacity() == piece && bounce_pool_[i].api() == want_api) {
+        HostBuffer b = std::move(bounce_pool_[i]);
+        bounce_pool_.erase(bounce_pool_.begin() + static_cast<std::ptrdiff_t>(i));
+        return b;
+      }
+    }
+  }
+  return HostBuffer(api, piece);
+}
+
+void SnapshotStore::recycle_bounce_locked(std::vector<HostBuffer>& bufs, std::vector<HostBuffer>* excess) {
+  for (auto& b : bufs) {
+    if (!b.get()) continue;
+    if (!stop_ && b.capacity() == piece_) {
+      if (bounce_pool_.size() < kBounce + 1) {
+        bounce_pool_.push_back(std::move(b));
+        continue;
+      }
+      if (b.backend_owned()) {
+        auto plain = std::find_if(bounce_pool_.begin(), bounce_pool_.end(),
+                                  [](const HostBuffer& x) { return !x.backend_owned(); });
+        if (plain != bounce_pool_.end()) {
+          excess->push_back(std::move(*plain));
+          *plain = std::move(b);
+          continue;
+        }
+      }
+    }
+    excess->push_back(std::move(b));
+  }
+  bufs.clear();
+}
+
+void SnapshotStore::release_bounce(std::vector<HostBuffer>& bufs) {
+  if (bufs.empty()) return;
+  std::vector<HostBuffer> excess;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    recycle_bounce_locked(bufs, &excess);
+  }
+  // excess destructs outside mu_ so host_free never runs under the store lock.
+}
+
+void SnapshotStore::release_bounce(HostBuffer& buf) {
+  if (!buf.get()) return;
+  std::vector<HostBuffer> one;
+  one.push_back(std::move(buf));
+  release_bounce(one);
+}
+
+void SnapshotStore::clear_bounce_pool() {
+  std::vector<HostBuffer> discard;
+  {
+    std::lock_guard<std::mutex> lock(mu_);
+    discard.swap(bounce_pool_);
+  }
+  // discard destructs outside mu_.
+}
+
 void SnapshotStore::writer() {
+  os::RandomAccessFile active_file;
+  std::shared_ptr<Spill> active_spill;
+  auto close_active = [&] {
+    if (active_spill) {
+      active_file.close();
+      active_spill.reset();
+    }
+  };
   std::unique_lock<std::mutex> lock(mu_);
   for (;;) {
     cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-    if (stop_) return;
+    if (stop_) {
+      lock.unlock();
+      close_active();
+      return;
+    }
     WriteBatch batch = std::move(queue_.front());
     queue_.pop_front();
     lock.unlock();
@@ -191,34 +270,48 @@ void SnapshotStore::writer() {
     const size_t staged = batch.buffers.size();
     const std::string tmp_path = s->path + ".tmp";
     if (batch.cancel) {
+      if (active_spill == s) close_active();
       std::error_code ignored;
       fs::remove(to_path(tmp_path), ignored);
-      batch.buffers.clear();
+      std::vector<HostBuffer> excess;
       lock.lock();
       staged_ -= staged;
-      if (batch.last && s->state == 0) s->state = 2;
+      recycle_bounce_locked(batch.buffers, &excess);
+      if (batch.last && s->state.load(std::memory_order_relaxed) == 0)
+        s->state.store(2, std::memory_order_release);
       cv_.notify_all();
+      if (!excess.empty()) {
+        lock.unlock();
+        excess.clear();
+        lock.lock();
+      }
       continue;
     }
-    os::RandomAccessFile f;
+    if (active_spill && active_spill != s) close_active();
     std::string err;
     const size_t count = staged ? staged : s->at.size();
-    if (disk_failed_.load()) err = kDiskFailed;
-    if (err.empty()) {
+    if (disk_failed_.load(std::memory_order_acquire)) err = kDiskFailed;
+    bool ok = err.empty();
+    if (ok && active_spill != s) {
       std::error_code ec;
-      if (fs::exists(to_path(s->path), ec) || ec)
+      if (fs::exists(to_path(s->path), ec) || ec) {
         err = s->path + ": " + (ec ? ec.message() : "target already exists");
+        ok = false;
+      } else if (!active_file.open(tmp_path, s->bytes, &err)) {
+        ok = false;
+      } else {
+        active_spill = s;
+      }
     }
-    bool ok = err.empty() && f.open(tmp_path, s->bytes, &err);
     for (size_t i = 0; ok && i < count; ++i) {
       const size_t piece_idx = batch.first + i;
       const uint64_t off = uint64_t(piece_idx) * s->piece;
       const size_t len = size_t(std::min(s->piece, s->bytes - off));
       const void* data = staged ? batch.buffers[i].get() : s->at[i];
       if (piece_idx < s->piece_hashes.size()) s->piece_hashes[piece_idx] = piece_hash(data, len);
-      ok = f.write_at(off, data, len, &err);
+      ok = active_file.write_at(off, data, len, &err);
     }
-    f.close();
+    if (!ok || batch.last) close_active();
     if (ok && batch.last) {
       std::error_code ec;
       fs::rename(to_path(tmp_path), to_path(s->path), ec);
@@ -231,15 +324,21 @@ void SnapshotStore::writer() {
       std::error_code ignored;
       fs::remove(to_path(tmp_path), ignored);
     }
-    batch.buffers.clear();
+    std::vector<HostBuffer> excess;
     lock.lock();
     staged_ -= staged;
+    recycle_bounce_locked(batch.buffers, &excess);
     if (!ok) {
-      disk_failed_.store(true);
+      disk_failed_.store(true, std::memory_order_release);
       if (s->error.empty()) s->error = std::move(err);
     }
-    if (batch.last) s->state = ok ? 1 : 2;
+    if (batch.last) s->state.store(ok ? 1 : 2, std::memory_order_release);
     cv_.notify_all();
+    if (!excess.empty()) {
+      lock.unlock();
+      excess.clear();
+      lock.lock();
+    }
   }
 }
 
@@ -254,16 +353,25 @@ void SnapshotStore::enqueue(WriteBatch batch) {
 
 bool SnapshotStore::ready(const std::shared_ptr<Spill>& job) {
   if (!job) return true;
+  const int st = job->state.load(std::memory_order_acquire);
+  if (st != 0) return st == 1;
   std::unique_lock<std::mutex> lock(mu_);
-  cv_.wait(lock, [&] { return job->state != 0; });
-  return job->state == 1;
+  cv_.wait(lock, [&] { return job->state.load(std::memory_order_acquire) != 0; });
+  return job->state.load(std::memory_order_acquire) == 1;
+}
+
+bool SnapshotStore::finish_range_write(Entry* e) {
+  if (!e->range_write) return true;
+  if (!ready(e->range_write)) return false;
+  e->piece_hashes = std::move(e->range_write->piece_hashes);
+  e->range_write.reset();
+  return true;
 }
 
 SnapshotStore::Entry* SnapshotStore::by_id(uint64_t id) const {
-  if (id)
-    for (const auto& e : entries_)
-      if (e->disk_id == id) return e.get();
-  return nullptr;
+  if (!id) return nullptr;
+  const auto it = by_id_.find(id);
+  return it == by_id_.end() ? nullptr : it->second;
 }
 
 uint64_t SnapshotStore::ancestor(uint64_t tip, size_t retained) const {
@@ -273,18 +381,39 @@ uint64_t SnapshotStore::ancestor(uint64_t tip, size_t retained) const {
   return 0;
 }
 
-bool SnapshotStore::available(const Entry& entry) {
-  const Entry* e = &entry;
+bool SnapshotStore::available(Entry& entry, std::unordered_map<const Entry*, bool>* cache) {
+  std::vector<Entry*> visited;
+  Entry* e = &entry;
+  bool ok = true;
   for (;;) {
-    if (!ready(e->range_write)) return false;
+    if (cache) {
+      if (const auto it = cache->find(e); it != cache->end()) {
+        ok = it->second;
+        break;
+      }
+      visited.push_back(e);
+    }
+    if (!finish_range_write(e)) {
+      ok = false;
+      break;
+    }
     if (!e->file.empty()) {
       std::error_code ec;
-      if (fs::file_size(to_path(e->file), ec) != e->bytes || ec) return false;
+      if (fs::file_size(to_path(e->file), ec) != e->bytes || ec) {
+        ok = false;
+        break;
+      }
     }
-    if (!e->parent) return true;
+    if (!e->parent) break;
     e = by_id(e->parent);
-    if (!e) return false;
+    if (!e) {
+      ok = false;
+      break;
+    }
   }
+  if (cache)
+    for (Entry* v : visited) (*cache)[v] = ok;
+  return ok;
 }
 
 double SnapshotStore::entry_score(const Entry& e) const {
@@ -347,23 +476,25 @@ bool SnapshotStore::start_spill(Entry* e, const Entry* restore) {
 void SnapshotStore::reap() {
   for (auto& x : entries_) {
     Entry* e = x.get();
-    if (!e->spill) continue;
-    int state = 0;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      state = e->spill->state;
+    if (e->spill) {
+      const int state = e->spill->state.load(std::memory_order_acquire);
+      if (state != 0) {
+        if (state == 1) {  // on disk: its memory goes back to the spares
+          e->file = e->spill->path;
+          e->piece_hashes = std::move(e->spill->piece_hashes);
+          bytes_ -= e->bytes;
+          recycle_pieces(e->pieces);
+          e->at.clear();
+        } else {  // not written (the disk full?): it stays in memory, and the disk takes no more
+          remove_file(e->spill->path, e->bytes);
+        }
+        e->spill.reset();
+      }
     }
-    if (state == 0) continue;
-    if (state == 1) {  // on disk: its memory goes back to the spares
-      e->file = e->spill->path;
-      e->piece_hashes = std::move(e->spill->piece_hashes);
-      bytes_ -= e->bytes;
-      recycle_pieces(e->pieces);
-      e->at.clear();
-    } else {  // not written (the disk full?): it stays in memory, and the disk takes no more
-      remove_file(e->spill->path, e->bytes);
+    if (e->range_write && e->range_write->state.load(std::memory_order_acquire) == 1) {
+      e->piece_hashes = std::move(e->range_write->piece_hashes);
+      e->range_write.reset();
     }
-    e->spill.reset();
   }
 }
 
@@ -377,7 +508,11 @@ void SnapshotStore::wait_spill(Entry* e) {
 void SnapshotStore::settle() {
   for (auto& e : entries_) {
     wait_spill(e.get());
-    ready(e->range_write);
+    finish_range_write(e.get());
+  }
+  if (writer_.joinable()) {
+    std::unique_lock<std::mutex> lock(mu_);
+    cv_.wait(lock, [&] { return queue_.empty() && staged_ == 0; });
   }
   discard_failed_ranges();
 }
@@ -389,14 +524,10 @@ void SnapshotStore::remove_file(const std::string& path, uint64_t charged) {
 }
 
 void SnapshotStore::discard_failed_ranges() {
-  if (!disk_failed_.load()) return;
+  if (!disk_failed_.load(std::memory_order_acquire)) return;
   for (size_t i = entries_.size(); i-- > 0;) {
     const auto& job = entries_[i]->range_write;
-    if (!job) continue;
-    {
-      std::lock_guard<std::mutex> lock(mu_);
-      if (job->state != 2) continue;
-    }
+    if (!job || job->state.load(std::memory_order_acquire) != 2) continue;
     // A child can only attach after this job succeeds. A failed range is always a leaf.
     drop(i);
   }
@@ -448,6 +579,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
     if (parent->kind == CkptKind::kOther && opts.kind != CkptKind::kOther) parent->kind = opts.kind;
     parent->in_pass = parent->in_pass || opts.in_pass;
     parent->used = ++clock_;
+    ++mutation_epoch_;
     *disk_tip = parent->disk_id;
     if (on_disk) *on_disk = true;
     return true;
@@ -476,6 +608,7 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
         if (entries_[i]->kind == CkptKind::kOther && opts.kind != CkptKind::kOther) entries_[i]->kind = opts.kind;
         entries_[i]->in_pass = entries_[i]->in_pass || in_pass;
         entries_[i]->used = ++clock_;
+        ++mutation_epoch_;
         return true;
       }
       in_pass = in_pass || entries_[i]->in_pass;
@@ -524,35 +657,24 @@ bool SnapshotStore::put(const flyx_backend_api* api, flyx_seq* seq, int slot, co
   e->bytes = bytes;
   e->used = ++clock_;
   if (!staging_only) stats_.note_created(e->kind);
+  Entry* raw = e.get();
   entries_.push_back(std::move(e));
+  if (raw->disk_id) by_id_[raw->disk_id] = raw;
+  ++mutation_epoch_;
   if (on_disk) *on_disk = direct;
   spill_some(restore);
   return true;
 }
-
-// The pieces a snapshot goes through to or from its file: the first (the header, given with every call) and kBounce
-// for the others, of the backend's page-locked memory where it gives some; false when there is none to be had.
-namespace {
-bool bounce_pieces(const flyx_backend_api* api, uint64_t piece, size_t n, HostBuffer* head,
-                   std::vector<HostBuffer>* rest) {
-  *head = HostBuffer(api, piece);
-  for (size_t i = 0; head->get() && i < std::min(SnapshotStore::kBounce, n - 1); ++i) {
-    rest->emplace_back(api, piece);
-    if (!rest->back().get()) return false;
-  }
-  return head->get() != nullptr;
-}
-}  // namespace
 
 bool SnapshotStore::put_on_disk(const flyx_backend_api* api, flyx_seq* seq, int slot, int begin, uint64_t bytes,
                                 int expect, Entry* e, std::string* why) {
   const size_t n = pieces_for(bytes, piece_);
   {
     std::unique_lock<std::mutex> lock(mu_);
-    cv_.wait(lock, [&] { return disk_failed_.load() || staged_ <= kBounce; });
-    if (disk_failed_.load()) return *why = kDiskFailed, false;
+    cv_.wait(lock, [&] { return disk_failed_.load(std::memory_order_acquire) || staged_ <= kBounce; });
+    if (disk_failed_.load(std::memory_order_acquire)) return *why = kDiskFailed, false;
   }
-  HostBuffer head(api, std::min(piece_, bytes));
+  HostBuffer head = acquire_bounce(api, piece_);
   if (!head.get()) return *why = "no host memory for the snapshot header", false;
   auto job = std::make_shared<Spill>();
   job->path = next_snapshot_path();
@@ -569,13 +691,14 @@ bool SnapshotStore::put_on_disk(const flyx_backend_api* api, flyx_seq* seq, int 
     const size_t count = std::min(n - first, kBounce / 2);
     {
       std::unique_lock<std::mutex> lock(mu_);
-      cv_.wait(lock, [&] { return disk_failed_.load() || staged_ + count <= kBounce; });
+      cv_.wait(lock, [&] { return disk_failed_.load(std::memory_order_acquire) || staged_ + count <= kBounce; });
       if (!job->error.empty()) error = job->error;
-      else if (disk_failed_.load()) error = kDiskFailed;
+      else if (disk_failed_.load(std::memory_order_acquire)) error = kDiskFailed;
     }
     WriteBatch batch{job, {}, first, false};
+    batch.buffers.reserve(count);
     for (size_t i = first; error.empty() && i < first + count; ++i) {
-      batch.buffers.emplace_back(api, std::min(piece_, bytes - i * piece_));
+      batch.buffers.push_back(acquire_bounce(api, piece_));
       at[i] = batch.buffers.back().get();
       if (!at[i]) error = "no host memory for snapshot staging";
     }
@@ -584,7 +707,10 @@ bool SnapshotStore::put_on_disk(const flyx_backend_api* api, flyx_seq* seq, int 
       const int pos = api->snapshot_save(seq, slot, begin, &dst, bytes);
       if (pos != expect) error = pos < 0 ? api->last_error() : "the checkpoint is not where its tokens end";
     }
-    if (!error.empty()) break;
+    if (!error.empty()) {
+      release_bounce(batch.buffers);
+      break;
+    }
     if (count) enqueue(std::move(batch));
     std::fill(at.begin() + first, at.begin() + first + count, nullptr);
     first += count;
@@ -592,6 +718,7 @@ bool SnapshotStore::put_on_disk(const flyx_backend_api* api, flyx_seq* seq, int 
   }
   WriteBatch last{job, {}, 0, true, !error.empty()};
   if (error.empty()) last.buffers.push_back(std::move(head));
+  else release_bounce(head);
   enqueue(std::move(last));
   if (!error.empty()) {
     ready(job);
@@ -606,17 +733,40 @@ bool SnapshotStore::put_on_disk(const flyx_backend_api* api, flyx_seq* seq, int 
 int SnapshotStore::load_in_parts(const flyx_backend_api* api, flyx_seq* seq, const Entry& e, int32_t anchor,
                                  std::string* err) {
   const size_t n = pieces_for(e.bytes, e.piece);
+  if (n == 0) return *err = "empty snapshot", -1;
+  const size_t min_needed = n > 1 ? 2 : 1;
+  size_t want_bounce = 0;
   {
-    // An unrelated write may still hold the store's transfer budget. Reads use the same bounded allowance.
+    // Share the bounded (kBounce + 1) staging allowance with any unrelated in-flight disk writes
+    // without stalling for the entire write queue to drain.
     std::unique_lock<std::mutex> lock(mu_);
-    cv_.wait(lock, [&] { return staged_ == 0; });
+    cv_.wait(lock, [&] { return staged_ + min_needed <= kBounce + 1; });
+    const size_t avail = (kBounce + 1) - staged_ - 1;
+    want_bounce = n > 1 ? std::min({kBounce, n - 1, avail}) : 0;
   }
-  HostBuffer head;
+  HostBuffer head = acquire_bounce(api, e.piece);
   std::vector<HostBuffer> bounce;
-  if (!bounce_pieces(api, e.piece, n, &head, &bounce))
+  bounce.reserve(want_bounce);
+  auto release_all = [&] {
+    release_bounce(bounce);
+    release_bounce(head);
+  };
+  for (size_t i = 0; head.get() && i < want_bounce; ++i) {
+    bounce.push_back(acquire_bounce(api, e.piece));
+    if (!bounce.back().get()) {
+      release_all();
+      return *err = "no host memory to read a snapshot back from disk", -1;
+    }
+  }
+  if (!head.get()) {
+    release_all();
     return *err = "no host memory to read a snapshot back from disk", -1;
+  }
   os::RandomAccessFile f;
-  if (!f.open(e.file, e.bytes, err, os::RandomAccessFile::kReadExisting)) return -1;
+  if (!f.open(e.file, e.bytes, err, os::RandomAccessFile::kReadExisting)) {
+    release_all();
+    return -1;
+  }
   const std::vector<uint64_t>* hashes = e.range_write ? &e.range_write->piece_hashes : &e.piece_hashes;
   auto read = [&](size_t i, void* p) {
     const uint64_t off = uint64_t(i) * e.piece;
@@ -649,6 +799,7 @@ int SnapshotStore::load_in_parts(const flyx_backend_api* api, flyx_seq* seq, con
     c0 = c1;
   }
   f.close();
+  release_all();
   return ok ? pos : -1;
 }
 
@@ -674,6 +825,7 @@ bool SnapshotStore::take(const flyx_backend_api* api, size_t n, std::vector<Host
 
 void SnapshotStore::own_memory() {
   settle();  // a snapshot being written reads its pieces
+  clear_bounce_pool();
   for (HostBuffer& b : spare_)
     if (b.backend_owned()) {
       reserved_ -= b.capacity();
@@ -697,44 +849,147 @@ void SnapshotStore::own_memory() {
       e->at[i] = p.get();
     }
   }
-  entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [](const auto& e) { return e->bytes == 0; }),
+  const size_t before = entries_.size();
+  entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
+                                [this](const auto& e) {
+                                  if (e->bytes != 0) return false;
+                                  if (e->disk_id) by_id_.erase(e->disk_id);
+                                  return true;
+                                }),
                  entries_.end());
+  if (entries_.size() != before) ++mutation_epoch_;
+}
+
+void SnapshotStore::clear() {
+  settle();
+  while (!entries_.empty()) drop(entries_.size() - 1);
+  spare_.clear();
+  reserved_ = 0;
+  clear_bounce_pool();
 }
 
 const SnapshotStore::Entry* SnapshotStore::find(const std::vector<int32_t>& prompt, size_t limit, size_t floor,
                                                 const std::vector<interfaces::MediaSpan>* media, bool require_head) {
+  ++find_calls_;
   static const std::vector<interfaces::MediaSpan> kEmptyMedia;
   const auto& pm = media ? *media : kEmptyMedia;
-  const Entry* best = nullptr;
-  for (const auto& e : entries_) {
-    const size_t n = e->prefix.size();
-    if (e->staging_only || (require_head && !e->has_head) || n <= floor || n > limit || n > prompt.size() ||
-        !kept_state_serves(e->in_pass, n, prompt.size()))
-      continue;
-    if (best && (n < best->prefix.size() || (n == best->prefix.size() && best->has_head && !e->has_head))) continue;
-    if (vision::media_prefix_equal(e->prefix, e->media, prompt, pm) && available(*e)) best = e.get();
+  auto eligible = [&](const Entry& e) {
+    const size_t n = e.prefix.size();
+    return !e.staging_only && (!require_head || e.has_head) && n > floor && n <= limit && n <= prompt.size() &&
+           kept_state_serves(e.in_pass, n, prompt.size());
+  };
+  // Scan newest-to-oldest without disk I/O or lock waits so only the winning candidate checks availability.
+  size_t best_idx = entries_.size();
+  for (size_t i = entries_.size(); i-- > 0;) {
+    const Entry& e = *entries_[i];
+    if (!eligible(e)) continue;
+    if (best_idx != entries_.size()) {
+      const Entry& best = *entries_[best_idx];
+      const size_t n = e.prefix.size();
+      if (n < best.prefix.size() || (n == best.prefix.size() && (best.has_head || !e.has_head))) continue;
+    }
+    if (vision::media_prefix_equal(e.prefix, e.media, prompt, pm)) best_idx = i;
+  }
+  const Entry* result = nullptr;
+  if (best_idx != entries_.size()) {
+    if (available(*entries_[best_idx])) {
+      result = entries_[best_idx].get();
+    } else {
+      const size_t prev_n = entries_[best_idx]->prefix.size();
+      const bool prev_head = entries_[best_idx]->has_head;
+      std::vector<size_t> candidates;
+      for (size_t i = 0; i < entries_.size(); ++i) {
+        if (i == best_idx) continue;
+        const Entry& e = *entries_[i];
+        if (!eligible(e)) continue;
+        const size_t n = e.prefix.size();
+        if (n > prev_n) continue;
+        if (n == prev_n && (int(e.has_head) > int(prev_head) || (e.has_head == prev_head && i > best_idx))) continue;
+        candidates.push_back(i);
+      }
+      std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
+        const Entry& ea = *entries_[a];
+        const Entry& eb = *entries_[b];
+        if (ea.prefix.size() != eb.prefix.size()) return ea.prefix.size() > eb.prefix.size();
+        if (ea.has_head != eb.has_head) return ea.has_head > eb.has_head;
+        return a > b;
+      });
+      std::unordered_map<const Entry*, bool> avail_cache;
+      avail_cache.emplace(entries_[best_idx].get(), false);
+      for (size_t idx : candidates) {
+        Entry& e = *entries_[idx];
+        if (vision::media_prefix_equal(e.prefix, e.media, prompt, pm) && available(e, &avail_cache)) {
+          result = &e;
+          break;
+        }
+      }
+    }
   }
   discard_failed_ranges();
-  return best;
+  return result;
 }
 
 const SnapshotStore::History* SnapshotStore::continued_by(const std::string& text) {
-  const History* best = nullptr;
-  for (const auto& e : entries_) {
-    if (e->staging_only || !e->history || !e->history->media.empty()) continue;
-    const std::string& h = e->history->text;
-    if (h.empty() || h.size() > text.size() || (best && h.size() < best->text.size())) continue;
-    if (text.compare(0, h.size(), h) == 0 && available(*e)) best = e->history.get();
+  auto eligible = [&](const Entry& e) {
+    return !e.staging_only && e.history && e.history->media.empty() && !e.history->text.empty() &&
+           e.history->text.size() <= text.size();
+  };
+  size_t best_idx = entries_.size();
+  size_t best_len = 0;
+  for (size_t i = entries_.size(); i-- > 0;) {
+    const Entry& e = *entries_[i];
+    if (!eligible(e)) continue;
+    const std::string& h = e.history->text;
+    if (h.size() <= best_len) continue;
+    if (text.compare(0, h.size(), h) == 0) {
+      best_idx = i;
+      best_len = h.size();
+    }
+  }
+  const History* result = nullptr;
+  if (best_idx != entries_.size()) {
+    if (available(*entries_[best_idx])) {
+      result = entries_[best_idx]->history.get();
+    } else {
+      std::vector<size_t> candidates;
+      for (size_t i = 0; i < entries_.size(); ++i) {
+        if (i == best_idx) continue;
+        const Entry& e = *entries_[i];
+        if (!eligible(e)) continue;
+        const size_t len = e.history->text.size();
+        if (len > best_len || (len == best_len && i > best_idx)) continue;
+        candidates.push_back(i);
+      }
+      std::sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
+        const size_t la = entries_[a]->history->text.size();
+        const size_t lb = entries_[b]->history->text.size();
+        if (la != lb) return la > lb;
+        return a > b;
+      });
+      std::unordered_map<const Entry*, bool> avail_cache;
+      avail_cache.emplace(entries_[best_idx].get(), false);
+      for (size_t idx : candidates) {
+        Entry& e = *entries_[idx];
+        const std::string& h = e.history->text;
+        if (text.compare(0, h.size(), h) == 0 && available(e, &avail_cache)) {
+          result = e.history.get();
+          break;
+        }
+      }
+    }
   }
   discard_failed_ranges();
-  return best;
+  return result;
 }
 
 int SnapshotStore::load(const flyx_backend_api* api, flyx_seq* seq, const Entry& entry, int32_t anchor,
                         std::string* err, size_t* failed_end) {
   Entry* e = nullptr;
   for (auto& x : entries_)
-    if (x.get() == &entry) e = x.get();
+    if (x.get() == &entry) {
+      e = x.get();
+      break;
+    }
   if (!e) return *err = "the snapshot is no longer kept", -1;
   if (failed_end) *failed_end = e->prefix.size();
   reap();
@@ -751,7 +1006,7 @@ int SnapshotStore::load(const flyx_backend_api* api, flyx_seq* seq, const Entry&
       Entry& part = **it;
       const size_t end = part.prefix.size();
       if (failed_end) *failed_end = end;
-      if (!ready(part.range_write)) return *err = part.range_write->error, -1;
+      if (!finish_range_write(&part)) return *err = part.range_write->error, -1;
       pos = load_in_parts(api, seq, part, end < e->prefix.size() ? e->prefix[end] : anchor, err);
       if (pos < 0) return -1;
       if (size_t(pos) != end) return *err = "the restored range did not end at its checkpoint", -1;
@@ -844,6 +1099,13 @@ bool SnapshotStore::set_budget(uint64_t budget, const Entry* restore) {
     }
   }
   budget_ = budget;
+  if (budget == 0) {
+    if (writer_.joinable()) {
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_.wait(lock, [&] { return queue_.empty() && staged_ == 0; });
+    }
+    clear_bounce_pool();
+  }
   return true;
 }
 
@@ -858,7 +1120,9 @@ void SnapshotStore::drop(size_t i) {
     bytes_ -= e->bytes;
   }
   recycle_pieces(e->pieces);
+  if (e->disk_id) by_id_.erase(e->disk_id);
   entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+  ++mutation_epoch_;
 }
 
 }  // namespace flyx

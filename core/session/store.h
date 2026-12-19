@@ -28,6 +28,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -62,6 +63,7 @@ class HostBuffer {
   HostBuffer& operator=(const HostBuffer&) = delete;
   uint8_t* get() const { return p_; }
   uint64_t capacity() const { return cap_; }
+  const flyx_backend_api* api() const { return api_; }
   bool backend_owned() const { return api_ != nullptr; }
   void reset();
 
@@ -109,6 +111,7 @@ class SnapshotStore {
   static constexpr uint64_t kPieceBytes = uint64_t(32) << 20;
   // A snapshot larger than the budget goes to and from its file through this many pieces (128 MB), held only then.
   static constexpr size_t kBounce = 4;
+  static_assert(kBounce >= 2, "disk streaming requires at least two bounce pieces");
   // Host memory the store holds: its snapshots' pieces and the spare ones it keeps for the next (within budget()).
   uint64_t reserved() const { return reserved_; }
   // Space available for a new snapshot without displacing any existing checkpoint.
@@ -119,6 +122,8 @@ class SnapshotStore {
   // Before the backend that gave its memory goes (an unload): every snapshot moves to the store's own memory and the
   // spare pieces go back, so the snapshots outlive it.
   void own_memory();
+  // Waits for pending writes, drops every stored snapshot, and releases all spare and pooled bounce buffers.
+  void clear();
 
   // A conversation's history (its last prompt and the reply its client saw),
   // as the session that held it had it: a request that continues its text
@@ -197,6 +202,10 @@ class SnapshotStore {
            size_t* failed_end = nullptr);
   // Waits for the snapshots being written to disk (tests; the store does when it needs their memory).
   void settle();
+  // Monotonic counter bumped whenever entries are added, dropped, or updated in place (for caller lookup memoization).
+  uint64_t mutation_epoch() const { return mutation_epoch_; }
+  // Total SnapshotStore::find() invocations (diagnostics and tests).
+  uint64_t find_calls() const { return find_calls_; }
   CkptValueStats& value_stats() { return stats_; }
   const CkptValueStats& value_stats() const { return stats_; }
 
@@ -207,7 +216,7 @@ class SnapshotStore {
     uint64_t bytes = 0, piece = kPieceBytes;
     std::string path;
     std::string error;
-    int state = 0;  // 0 queued or writing, 1 written, 2 failed (under the store's mutex)
+    std::atomic<int> state{0};  // 0 queued or writing, 1 written, 2 failed (written under mu_ with release)
   };
 
  private:
@@ -223,7 +232,13 @@ class SnapshotStore {
   bool fits_in_memory(uint64_t bytes) const { return bytes <= budget_ - budget_ % piece_; }
   Entry* by_id(uint64_t id) const;
   bool ready(const std::shared_ptr<Spill>& job);
-  bool available(const Entry& entry);
+  bool finish_range_write(Entry* e);
+  bool available(Entry& entry, std::unordered_map<const Entry*, bool>* cache = nullptr);
+  HostBuffer acquire_bounce(const flyx_backend_api* api, uint64_t piece);
+  void recycle_bounce_locked(std::vector<HostBuffer>& bufs, std::vector<HostBuffer>* excess);
+  void release_bounce(std::vector<HostBuffer>& bufs);
+  void release_bounce(HostBuffer& buf);
+  void clear_bounce_pool();
   bool reclaim_pieces(const Entry* restore = nullptr);  // make an entry's host pieces available for reuse or release
   void drop(size_t i);  // entry i's pieces become spare ones, its file goes
   // Make room without evicting an incoming restore target or a delta's parent.
@@ -257,8 +272,10 @@ class SnapshotStore {
   };
   void enqueue(WriteBatch batch);
   uint64_t budget_ = 0, piece_ = kPieceBytes, bytes_ = 0, reserved_ = 0, clock_ = 0;
+  uint64_t mutation_epoch_ = 0, find_calls_ = 0;
   CkptValueStats stats_;
   std::vector<std::unique_ptr<Entry>> entries_;
+  std::unordered_map<uint64_t, Entry*> by_id_;
   // Pieces of snapshots that went, kept for the next ones: page-locked memory costs about as much to get as to fill
   // the first time (the kernel faults and pins every page), nothing the next.
   std::vector<HostBuffer> spare_;
@@ -267,6 +284,7 @@ class SnapshotStore {
   std::mutex mu_;
   std::condition_variable cv_;
   std::deque<WriteBatch> queue_;
+  std::vector<HostBuffer> bounce_pool_;  // bounded reusable staging/bounce buffers (<= kBounce + 1), under mu_
   size_t staged_ = 0;
   std::atomic<bool> disk_failed_{false};  // the writer stops further captures as soon as a write fails
   bool stop_ = false;

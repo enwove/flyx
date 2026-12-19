@@ -328,11 +328,58 @@ int main(int argc, char** argv) {
       check(store.find(request.prompt, 320, 0) && store.budget() == tiered.host_room() - small.size.host - larger.size.host,
             "the growing history is parked and protected under the reduced cache budget before allocation");
     };
+    const uint64_t grow_finds_before = store.find_calls();
     auto* next = pool.acquire(larger, request.prompt, {}, &choice, &err);
     observe_allocation = {};
+    const uint64_t max_finds_per_eval = tiered.api()->replay_head ? 2 : 1;
+    // 1 eval before park + 1 eval after store mutation + 1 call inside observe_allocation; release reuses cache.
+    const uint64_t grow_finds = store.find_calls() - grow_finds_before;
+    check(grow_finds <= 2 * max_finds_per_eval + 1,
+          "growing-history acquire invalidates on park mutation and reuses restore cache across release");
     check(next && pool.size() == 1 && generate(*next, request, {}, &result, &err) == 0 &&
               result.usage.reused_tokens == 320 && result.reuse.find("host memory") != std::string::npos,
           "a compatible snapshot carries the original prompt into the larger sequence");
+  }
+  {
+    // PrefixCache::acquire() eviction loop memoizes restore lookup across park/release/OOM retries
+    // without redundant SnapshotStore::find() scans while preserving exact eviction and restore protection.
+    options.max_ctx = 64;
+    host_per_position = 128;
+    options.kv_ram = 12288;
+    Engine tiered;
+    if (!tiered.load(argv[1], options, &err)) return 1;
+    AllocationMockScope allocation_mock;
+    SnapshotStore store(12288, 4096);
+    auto snapshot = *cpu;
+    snapshot.snapshot_bytes = [](flyx_seq*, int, int, uint64_t* n) { *n = 16; return 0; };
+    snapshot.snapshot_save = [](flyx_seq*, int, int, const flyx_host_pieces* dst, uint64_t) {
+      *static_cast<int*>(dst->pieces[0]) = 77;
+      return 2;
+    };
+    snapshot.snapshot_load = [](flyx_seq*, const flyx_host_pieces* src, uint64_t, int) {
+      return *static_cast<const int*>(src->pieces[0]) == 77 ? 2 : -1;
+    };
+    std::vector<int32_t> prompt{1, 2, 3};
+    if (!store.put(&snapshot, nullptr, 0, {1, 2}, &err) || !store.put(&snapshot, nullptr, 0, {4, 5}, &err)) return 1;
+    PrefixCache pool(&tiered, 4, &store);
+    const auto tiny = tiered.plan_for_capacity(8);  // 1024 host bytes
+    const auto med = tiered.plan_for_capacity(32);  // 4096 host bytes
+    PrefixCache::Choice c1, c2, c3, grow;
+    check(pool.acquire(tiny, {}, {}, &c1, &err) != nullptr && pool.acquire(tiny, {}, {}, &c2, &err) != nullptr &&
+              pool.acquire(tiny, {}, {}, &c3, &err) != nullptr,
+          "memoization test: seeded 3 tiny idle slots");
+    const uint64_t max_finds_per_eval = tiered.api()->replay_head ? 2 : 1;
+    const uint64_t before = store.find_calls();
+    failures_left = 2;  // forces 2 OOM retries + 2 idle victim evictions before succeeding on attempt 3
+    auto* got = pool.acquire(med, prompt, {}, &grow, &err);
+    failures_left = 0;
+    const uint64_t finds = store.find_calls() - before;
+    const auto* held = store.find(prompt, 2, 0);
+    check(got && got->capacity() == 32 && pool.size() == 2 && held &&
+              store.load(&snapshot, got->seq(), *held, 3, &err) == 2 && !store.find({4, 5}, 2, 0) &&
+              finds <= max_finds_per_eval,
+          "PrefixCache::acquire eviction & OOM retry loop memoizes restore lookup without redundant find() scans");
+    pool.clear();
   }
   {
     // Both sessions must use scoped page mappings. Under pressure protect active and

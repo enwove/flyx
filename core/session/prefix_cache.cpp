@@ -230,8 +230,8 @@ Session* PrefixCache::history(const interfaces::RenderedChat& prompt, Choice* ch
   return nullptr;
 }
 
-void PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, const SnapshotStore::Entry* restore) {
-  if (!store_) return;
+bool PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, const SnapshotStore::Entry* restore) {
+  if (!store_) return true;
   const uint64_t room = e_->host_room();
   const uint64_t available = room - std::min(room, e_->host_in_use());
   const uint64_t left_total = available - std::min(available, pending_host);
@@ -243,8 +243,16 @@ void PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, con
   const uint64_t left = std::min(left_total, left_pg);
   // On an automatic-budget reload, the old store pieces were already missing from the free-RAM reading.
   const uint64_t budget = std::min(cache_limit_, left + std::min(cache_credit_, UINT64_MAX - left));
+  // Disk-only store with zero RAM budget/reservation needs no budget change; keep its bounce pool warm.
+  if (budget == 0 && store_->budget() == 0 && store_->reserved() == 0) return true;
   // Try to keep or spill the incoming checkpoint. If it cannot coexist with the sequence, admit it cold.
-  if (!restore || !store_->set_budget(budget, restore)) store_->set_budget(budget);
+  if (!restore) {
+    store_->set_budget(budget);
+    return true;
+  }
+  if (store_->set_budget(budget, restore)) return true;
+  store_->set_budget(budget);
+  return false;
 }
 
 void PrefixCache::save_if_resident(Session& s, const SnapshotStore::Entry* restore) {
@@ -273,18 +281,35 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
     cache_room(0);
   }
   const auto& plan = max_ == 1 ? e_->full_session() : requested;
+  // Memoize the incoming prompt's best stored snapshot across park, release, and eviction retries;
+  // invalidate only when store_ mutates (a session parks into it or an unprotected shrink evicts restore).
+  bool restore_valid = false;
+  const SnapshotStore::Entry* restore_cached = nullptr;
+  auto invalidate_restore = [&] {
+    restore_valid = false;
+    restore_cached = nullptr;
+  };
   auto restore = [&]() -> const SnapshotStore::Entry* {
     if (!store_ || prompt.empty()) return nullptr;
-    if (e_->api()->replay_head)
-      if (const auto* end = store_->find(prompt, prompt.size(), prompt.size() - 1, &media, /*require_head=*/true))
-        return end;
-    return store_->find(prompt, prompt.size() - 1, 0, &media);
+    if (!restore_valid) {
+      restore_cached = nullptr;
+      if (e_->api()->replay_head)
+        restore_cached = store_->find(prompt, prompt.size(), prompt.size() - 1, &media, /*require_head=*/true);
+      if (!restore_cached) restore_cached = store_->find(prompt, prompt.size() - 1, 0, &media);
+      restore_valid = true;
+    }
+    return restore_cached;
   };
-  auto park = [&](auto victim) { save_if_resident(*victim->s, restore()); };
+  auto park = [&](auto victim) {
+    if (!store_ || !store_->keeps() || !victim->s->resident_tokens()) return;
+    const uint64_t epoch = store_->mutation_epoch();
+    save_if_resident(*victim->s, restore());
+    if (store_->mutation_epoch() != epoch) invalidate_restore();
+  };
   auto release = [&](auto victim) {
     if (victim->id == reserved_) reserved_ = 0;
     slots_.erase(victim);
-    cache_room(0, 0, restore());
+    if (!cache_room(0, 0, restore())) invalidate_restore();
   };
   const std::string& key = choice->key;
   auto give = [&](Slot& slot) {
@@ -344,7 +369,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       // Park the growing history before the new host lease shrinks the cache. Keep its sequence live
       // through init, so an allocation failure can still reclaim an unrelated resident first.
       if (preferred != slots_.end()) park(preferred);
-      cache_room(plan.size.host, plan.size.host_mapped, restore());
+      if (!cache_room(plan.size.host, plan.size.host_mapped, restore())) invalidate_restore();
       auto session = std::make_unique<Session>(e_);
       Session::InitFailure failure;
       if (session->init(plan, err, &failure, &refused)) {
@@ -358,7 +383,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
         choice->reason = "new session " + std::to_string(slots_.back().id);
         return give(slots_.back());
       }
-      cache_room(0, 0, restore());
+      if (!cache_room(0, 0, restore())) invalidate_restore();
       if (failure == Session::InitFailure::kError) return nullptr;
       backend_oom = failure == Session::InitFailure::kBackendOom || failure == Session::InitFailure::kHostOom;
       off_budget = failure == Session::InitFailure::kOffBudget;
