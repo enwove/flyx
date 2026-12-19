@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// BPE tokenizers: byte-level (Qwen3.5, Qwen3 with the Qwen2 split, MiniCPM5, Inkling-2, gpt-oss) and SentencePiece's
-// (Gemma 4).
+// BPE tokenizers: byte-level (Qwen3.5, Qwen3 with the Qwen2 split, MiniCPM5, Inkling-2, gpt-oss, Mistral's Tekken)
+// and SentencePiece's (Gemma 4).
 //
 // Pipeline (must match HuggingFace `tokenizers` for these models):
 //   added tokens split out first (leftmost-longest)  ->  optional NFC on the rest  ->
@@ -41,11 +41,14 @@ using interfaces::TextSpan;
 //              of numbers as one
 //   kInkling2  GPT-4o / o200k case-aware letter runs with optional contractions, numbers in groups of 1..3,
 //              punctuation with trailing newlines or slashes
+//   kTekken    Mistral's Tekken (Nemotron-H's): kInkling2's split without the contractions, one number at a time
+//   kTekkenNum3  Mistral's later Tekken (tekken-num3): kTekken's with a run of numbers cut into threes from its right
+//              end (1234567: 1, 234, 567)
 //   kGemma4    each space written U+2581 first (encode() does it; pretokenize() takes a text written so), then runs
 //              of newlines cut from the rest, nothing else split: Gemma 4's tokenizer splits nothing, but no token
 //              of its vocabulary mixes a newline with other text (load refuses a vocabulary with one), so no merge
 //              joins a piece to the next and the pieces merge as the whole text would
-enum class Pretokenizer { kQwen35, kQwen2, kMiniCPM5, kInkling2, kTekken, kGemma4 };
+enum class Pretokenizer { kQwen35, kQwen2, kMiniCPM5, kInkling2, kTekken, kTekkenNum3, kGemma4 };
 
 class Tokenizer {
  public:

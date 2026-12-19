@@ -22,6 +22,8 @@
 * a small tokenizer of Gemma 4's kind (SentencePiece's BPE) with tokenizers' ids (gemma4_tokenizer.py)
 * a tiny Muse Glimmer 1.5 in Q8_0 and its vision projector, with transformers' tokens and image features for them
   (tiny_muse_glimmer.py), and a random DFlash2 drafter for it (random_dflash2)
+* a small tokenizer of Mistral's Tekken kind (tiktoken's BPE, split as tekken-num3) with tiktoken's ids
+  (tekken_tokenizer.py)
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ from flyx_convert.fileformat import Reader, Writer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gemma4_tokenizer  # noqa: E402
+import tekken_tokenizer  # noqa: E402
 import tiny_gemma4  # noqa: E402
 import tiny_gpt_oss  # noqa: E402
 import tiny_muse_glimmer  # noqa: E402
@@ -793,6 +796,7 @@ def main(out):
     tiny_muse_glimmer.write(out)
     m = tiny_muse_glimmer
     random_dflash2(out / "tiny_muse_glimmer_draft.gguf", m.H, m.VOCAB, m.LAYERS, 20261218, window=m.WINDOW)
+    tekken_tokenizer.write(out)
     print("wrote GGUF model, tokenizer and independent quantization fixtures")
 
 

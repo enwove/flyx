@@ -550,6 +550,8 @@ add_test(NAME gguf_qwen2_none COMMAND tokenizer_test ${ASSETS}/qwen2_none.gguf $
 # from its tokenizer.json through python/convert (tokenizer_export) in a .flyx file.
 add_test(NAME gguf_gemma4_tok COMMAND tokenizer_test ${ASSETS}/gemma4_tok.gguf ${ASSETS}/gemma4_tok.json)
 add_test(NAME flyx_gemma4_tok COMMAND tokenizer_test ${ASSETS}/gemma4_tok.flyx ${ASSETS}/gemma4_tok.json)
+# Mistral's Tekken kind (tiktoken's BPE, tokenizer.ggml.pre tekken-num3, <s> before a raw prompt), against tiktoken.
+add_test(NAME gguf_tekken_tok COMMAND tokenizer_test ${ASSETS}/tekken_tok.gguf ${ASSETS}/tekken_tok.json)
 # The tiny models from their GGUF files: the golden outputs, drafting, sampling, reuse.
 add_test(NAME gguf_cpu_ref COMMAND gguf_e2e_test ${ASSETS} cpu_ref)
 # The tiny Nemotron-H (Mamba-2, attention and gateless experts) against transformers, lookup's rounds, sessions.
@@ -563,7 +565,7 @@ flyx_add_golden_test(golden_cpu_ref_qwen35_gguf_lora ARGS cpu_ref qwen35_lora ${
 flyx_add_golden_test(golden_cpu_ref_qwen3_gguf_lora ARGS cpu_ref qwen3_lora ${ASSETS}/tiny_qwen3_gguf.gguf
                      ${ASSETS}/peft_qwen3 FIXTURES gguf_assets)
 set_tests_properties(gguf_reader flyx_pack ggml_blocks gguf_models dflash2_models gguf_qwen2_nfc gguf_qwen2_none
-                     gguf_gemma4_tok flyx_gemma4_tok gguf_cpu_ref gguf_nemotron_h_cpu_ref
+                     gguf_gemma4_tok flyx_gemma4_tok gguf_tekken_tok gguf_cpu_ref gguf_nemotron_h_cpu_ref
                      PROPERTIES FIXTURES_REQUIRED gguf_assets)
 
 flyx_add_py_test(dspine_reference ${CMAKE_SOURCE_DIR}/tests/python/reference/dspine_test.py ARGS ${ASSETS} FIXTURES assets)

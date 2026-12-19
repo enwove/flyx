@@ -17,6 +17,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -419,7 +420,8 @@ void split_gguf(const std::string& dir) {
 }
 
 // A GGUF file of float tensors, as a projector's converter writes one: its metadata (strings, split.no and
-// split.count as u16, split.tensors.count as i32) and its tensors, row-major shapes given.
+// split.count as u16, split.tensors.count as i32; a tokenizer's u32 ids, bools and arrays) and its tensors, row-major
+// shapes given.
 class GgufBytes {
  public:
   void str(const std::string& key, const std::string& v) {
@@ -431,6 +433,10 @@ class GgufBytes {
     this->key(key, 2);
     raw(&v, 2);
   }
+  void u32(const std::string& key, uint32_t v) {
+    this->key(key, 4);
+    raw(&v, 4);
+  }
   void i32(const std::string& key, int32_t v) {
     this->key(key, 5);
     raw(&v, 4);
@@ -438,6 +444,28 @@ class GgufBytes {
   void f32(const std::string& key, float v) {
     this->key(key, 6);
     raw(&v, 4);
+  }
+  void boolean(const std::string& key, bool v) {
+    this->key(key, 7);
+    const uint8_t b = v ? 1 : 0;
+    raw(&b, 1);
+  }
+  void strs(const std::string& key, const std::vector<std::string>& v) {
+    this->key(key, 9);
+    const uint32_t string = 8;
+    raw(&string, 4);
+    u64(v.size());
+    for (const std::string& s : v) {
+      u64(s.size());
+      bytes(s);
+    }
+  }
+  void i32s(const std::string& key, const std::vector<int32_t>& v) {
+    this->key(key, 9);
+    const uint32_t int32 = 5;
+    raw(&int32, 4);
+    u64(v.size());
+    raw(v.data(), v.size() * 4);
   }
   void tensor(const std::string& name, const std::vector<uint64_t>& shape, const std::vector<float>& values) {
     tensors_.push_back({name, shape, values});
@@ -1029,6 +1057,138 @@ void nested_array_peek() {
         "gguf_peek_prefix rejects arrays nested deeper than 8");
 }
 
+// Mistral's Tekken split (tokenizer.ggml.pre tekken-num3): its defaults (no normalizer, a whole piece looked up before
+// the merges), and the <s> its raw prompt begins with (add_bos_token, on unless the file turns it off, written as the
+// tokenizer's prefix), where another gpt2 pre-tokenizer puts its bos token there only when its file asks.
+void tekken_pretokenizer() {
+  namespace fs = std::filesystem;
+  // GPT-2's byte alphabet (byte b is token b), Tekken's first control tokens, then a few whole pieces and no merges.
+  std::vector<std::string> tokens;
+  for (uint32_t b = 0, next = 256; b < 256; ++b) {
+    const bool direct = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+    const uint32_t cp = direct ? b : next++;
+    tokens.push_back(cp < 0x80 ? std::string(1, char(cp))
+                               : std::string{char(0xC0 | (cp >> 6)), char(0x80 | (cp & 0x3F))});
+  }
+  const int32_t unk = 256, bos = 257, eos = 258, inst = 259;
+  for (const char* control : {"<unk>", "<s>", "</s>", "[INST]"}) tokens.push_back(control);
+  const int32_t hello = 260, twelve = 261, three45 = 262, it = 263, apostrophe_s = 264;
+  for (const char* piece : {"hello", "12", "345", "it", "'s"}) tokens.push_back(piece);
+  std::vector<int32_t> types(tokens.size(), 1);
+  for (int32_t id : {unk, bos, eos, inst}) types[size_t(id)] = 3;
+
+  const fs::path tmp = fs::temp_directory_path() / ("flyx-tekken-pre-test-" + std::to_string(os::process_id()));
+  std::error_code ec;
+  fs::remove_all(tmp, ec);
+  fs::create_directories(tmp);
+  struct Keys {
+    std::string pre = "tekken-num3";
+    std::optional<bool> add_bos = true;
+    bool bos_id = true;
+    bool overrides = false;  // ignore_merges false, normalizer.nfc true
+  };
+  auto open = [&](const std::string& name, const Keys& keys, ModelFile* mf, std::string* err) {
+    GgufBytes file;
+    file.str("general.architecture", "nemochonk");
+    file.str("tokenizer.ggml.model", "gpt2");
+    file.str("tokenizer.ggml.pre", keys.pre);
+    file.strs("tokenizer.ggml.tokens", tokens);
+    file.i32s("tokenizer.ggml.token_type", types);
+    file.strs("tokenizer.ggml.merges", {});
+    if (keys.bos_id) file.u32("tokenizer.ggml.bos_token_id", uint32_t(bos));
+    file.u32("tokenizer.ggml.eos_token_id", uint32_t(eos));
+    file.u32("tokenizer.ggml.unknown_token_id", uint32_t(unk));
+    if (keys.add_bos) file.boolean("tokenizer.ggml.add_bos_token", *keys.add_bos);
+    file.boolean("tokenizer.ggml.add_eos_token", false);
+    if (keys.overrides) {
+      file.boolean("tokenizer.ggml.ignore_merges", false);
+      file.boolean("tokenizer.ggml.normalizer.nfc", true);
+    }
+    file.u32("general.quantization_version", 2);
+    file.tensor("token_embd.weight", {1}, {0.f});
+    file.write(tmp / name);
+    return mf->open((tmp / name).string(), err);
+  };
+
+  {
+    ModelFile mf;
+    Tokenizer tok;
+    std::string err;
+    const bool ok = open("tekken.gguf", {}, &mf, &err) && tok.load(mf, &err);
+    check(ok, "tokenizer.ggml.pre=tekken-num3 with add_bos_token loads: " + err);
+    if (ok) {
+      const auto& t = mf.header().at("tokenizer");
+      check(t.at("pretokenizer") == "tekken-num3" && t.at("normalizer") == "none" && t.at("ignore_merges") == true,
+            "tekken-num3 defaults to normalizer none and ignore_merges");
+      check(t.at("prefix_ids") == nlohmann::json::array({bos}) && tok.prefix() == std::vector<int32_t>{bos},
+            "tekken-num3 with add_bos_token: <s> is the raw prompt's prefix");
+      check(tok.encode("hello") == std::vector<int32_t>{hello} &&
+                tok.encode_prompt("hello") == std::vector<int32_t>{bos, hello},
+            "tekken-num3: the whole piece's token, and <s> before a raw prompt only");
+      check(tok.encode("12345") == std::vector<int32_t>{twelve, three45},
+            "tekken-num3: a run of numbers cut into threes from its right end");
+      check(tok.encode("it's") == std::vector<int32_t>{it, apostrophe_s}, "tekken-num3: no contraction joins its word");
+      check(tok.encode("e\xcc\x81") == std::vector<int32_t>{'e', 0xcc, 0x81},
+            "tekken-num3: normalizer none keeps decomposed UTF-8");
+      check(tok.encode("[INST]hello") == std::vector<int32_t>{inst, hello},
+            "tekken-num3: a control token is read where special tokens are");
+    }
+  }
+  {
+    ModelFile mf;
+    Tokenizer tok;
+    std::string err;
+    Keys keys;
+    keys.add_bos.reset();
+    const bool ok = open("tekken_default_bos.gguf", keys, &mf, &err) && tok.load(mf, &err);
+    check(ok && tok.prefix() == std::vector<int32_t>{bos},
+          "tekken-num3 without add_bos_token: <s> before a raw prompt, llama.cpp's default " + err);
+  }
+  {
+    ModelFile mf;
+    Tokenizer tok;
+    std::string err;
+    Keys keys;
+    keys.add_bos = false;
+    keys.overrides = true;
+    const bool ok = open("tekken_no_bos.gguf", keys, &mf, &err) && tok.load(mf, &err);
+    check(ok && !mf.header().at("tokenizer").contains("prefix_ids") && tok.prefix().empty(),
+          "tekken-num3 with add_bos_token false: no prefix " + err);
+    if (ok) {
+      const auto& t = mf.header().at("tokenizer");
+      check(t.at("normalizer") == "nfc" && t.at("ignore_merges") == false,
+            "tekken-num3 honors explicit ignore_merges and normalizer.nfc");
+    }
+  }
+  {
+    ModelFile mf;
+    std::string err;
+    Keys keys;
+    keys.bos_id = false;
+    check(!open("tekken_no_bos_id.gguf", keys, &mf, &err) && err.find("bos_token_id") != std::string::npos,
+          "tekken-num3 adding a BOS without a bos_token_id refused (" + err + ")");
+  }
+  for (const char* pre : {"gpt-4o", "qwen35"}) {
+    for (const bool asked : {true, false}) {
+      ModelFile mf;
+      std::string err;
+      Keys keys;
+      keys.pre = pre;
+      if (!asked) keys.add_bos.reset();
+      const bool ok = open(std::string(pre) + (asked ? "_bos.gguf" : "_no_bos.gguf"), keys, &mf, &err);
+      nlohmann::json prefix;  // null: none
+      if (ok && mf.header().at("tokenizer").contains("prefix_ids"))
+        prefix = mf.header().at("tokenizer").at("prefix_ids");
+      check(ok && prefix == (asked ? nlohmann::json::array({bos}) : nlohmann::json()),
+            std::string("gpt2 pre-tokenizer ") + pre +
+                (asked ? " with add_bos_token: the bos token before a raw prompt"
+                       : " without add_bos_token: no prefix (tekken-num3's default is its own)") +
+                " " + err);
+    }
+  }
+  fs::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1051,5 +1211,6 @@ int main(int argc, char** argv) {
   qwen4_pretokenizer();
   padded_four_dim_tensors();
   nested_array_peek();
+  tekken_pretokenizer();
   return flyx::test::finish("gguf_test");
 }
