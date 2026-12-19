@@ -19,7 +19,6 @@
 #include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
-#include "backends/cuda/runtime/vmm_demand.h"
 #include "core/interfaces/op_sizing.h"
 #include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"

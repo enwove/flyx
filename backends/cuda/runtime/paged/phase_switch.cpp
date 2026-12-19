@@ -457,7 +457,7 @@ void PhaseSwitch::reserve_and_evict() {
     }
   }
   auto is_streamed_pinned_retire = [&](int tid, const ObjectRecord& rec) -> bool {
-    return plan_.phase == 0u && pulled_ranges(tid) != nullptr && rec.planned_host_pageable == 0;
+    return plan_.phase == 0u && pulled_ranges(tid) != nullptr && rec.planned_host_tier == HostTier::pinned;
   };
 
   {
@@ -465,7 +465,7 @@ void PhaseSwitch::reserve_and_evict() {
       rt_.table_.free_transient_host_spans();
       bool any_pinned_kv = false;
       for (int tid : tp_.host_read_kv_tids) {
-        if (rt_.table_.get(tid).planned_host_pageable != 1) {
+        if (rt_.table_.get(tid).planned_host_tier != HostTier::pageable) {
           any_pinned_kv = true;
           break;
         }
@@ -485,13 +485,13 @@ void PhaseSwitch::reserve_and_evict() {
         if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::kv_draft) continue;
         if (tp_.host_read_tids.count(tid) != 0) continue;
         const bool incoming_pinned_wb =
-            (rec.kind == ObjectClass::kv_exact && rec.planned_host_pageable != 1 &&
+            (rec.kind == ObjectClass::kv_exact && rec.planned_host_tier != HostTier::pageable &&
              tp_.pers_wb_ranges.count(tid) != 0 &&
              (preserve_resident_kv_ || rec.host_mapped_bytes <= (size_t(64) << 20)));
         if (incoming_pinned_wb) continue;
         if (rec.kind == ObjectClass::kv_draft || !preserve_resident_kv_) {
           rt_.table_.release_host_backing(tid, &rt_.load_vmm_stats_);
-        } else if (rec.planned_host_pageable == 1) {
+        } else if (rec.planned_host_tier == HostTier::pageable) {
           rt_.table_.retier_host_backing(tid, HostTier::pageable, &rt_.load_vmm_stats_);
         }
       }
@@ -562,8 +562,8 @@ void PhaseSwitch::reserve_and_evict() {
         // During an exchange the promotions must free their pins before the
         // retiring weights can borrow them. Only independent pageable evictions
         // can run ahead without spending those pins or forcing a new spill.
-        if (has_pinned_promote && (rec.planned_host_pageable != 1 || must_be_pinned)) continue;
-        if (rec.planned_host_pageable == 1 && !must_be_pinned) {
+        if (has_pinned_promote && (rec.planned_host_tier != HostTier::pageable || must_be_pinned)) continue;
+        if (rec.planned_host_tier == HostTier::pageable && !must_be_pinned) {
           ec.dst_tier = EvictTier::pageable;
           forced_pageable.push_back(ec);
         } else if (must_be_pinned) {
@@ -1891,7 +1891,7 @@ void PhaseSwitch::issue_post_commit_copies() {
           if (cur_res_tids.contains(tid) || rt_.has_pending_eviction_for_object(tid)) continue;
           const auto& rec = rt_.table_.get(tid);
           if (!is_weight_object_class(rec.kind)) continue;
-          if (rec.host_tier == HostTier::pinned && rec.planned_host_pageable == 1) {
+          if (rec.host_tier == HostTier::pinned && rec.planned_host_tier == HostTier::pageable) {
             demote_ids.push_back(tid);
           }
         }
@@ -1916,7 +1916,7 @@ void PhaseSwitch::issue_post_commit_copies() {
             return;
           const auto& rec = rt_.table_.get(tid);
           if (!is_weight_object_class(rec.kind) || rec.host_tier != HostTier::pageable ||
-              (!mandatory && rec.planned_host_pageable != 0))
+              (!mandatory && rec.planned_host_tier != HostTier::pinned))
             return;
           const size_t next = raw + vmm::round_up(rec.logical_bytes, size_t(256));
           if (!mandatory && base + vmm::round_up(next - std::min(next, backed), gran) > cap) return;
@@ -2061,7 +2061,7 @@ void PhaseSwitch::issue_post_commit_copies() {
     } else if (rt_.executor_.stage_ring_bytes() > 0 &&
                ((plan_.phase == 1u &&
                  std::any_of(tp_.host_read_kv_tids.begin(), tp_.host_read_kv_tids.end(),
-                             [&](int tid) { return rt_.table_.get(tid).planned_host_pageable != 1; })) ||
+                             [&](int tid) { return rt_.table_.get(tid).planned_host_tier != HostTier::pageable; })) ||
                 (tight_pin_cap < std::numeric_limits<size_t>::max() &&
                  desired_pool + rt_.executor_.stage_ring_bytes() > tight_pin_cap))) {
       const auto t_sr0 = vmm::Clock::now();
@@ -2100,7 +2100,8 @@ void PhaseSwitch::issue_post_commit_copies() {
     for (int tid : tp_.host_read_kv_tids) {
       const auto& rec = rt_.table_.get(tid);
       if (rec.logical_bytes > 0) {
-        const HostTier dst_tier = (rec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
+        const HostTier dst_tier =
+            (rec.planned_host_tier == HostTier::pageable) ? HostTier::pageable : HostTier::pinned;
         const auto sit = tp_.active_spans_by_tid.find(tid);
         const bool has_sparse = (sit != tp_.active_spans_by_tid.end() && !sit->second.empty());
         auto setup_host_read_kv = [&] {
@@ -2178,7 +2179,7 @@ void PhaseSwitch::issue_post_commit_copies() {
       }
       for (const auto& [tid, ranges] : tp_.pers_wb_ranges) {
         const auto& prec = rt_.table_.get(tid);
-        HostTier wb_tier = (prec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
+        HostTier wb_tier = (prec.planned_host_tier == HostTier::pageable) ? HostTier::pageable : HostTier::pinned;
         if (prec.has_host_backing() && prec.host_tier != wb_tier) {
           if (wb_tier == HostTier::pageable) {
             rt_.table_.retier_host_backing(tid, HostTier::pageable, &rt_.load_vmm_stats_);

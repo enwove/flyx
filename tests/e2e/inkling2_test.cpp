@@ -5431,7 +5431,8 @@ int main(int argc, char** argv) {
                                               .drafter_files = {dflash2_bf16.string()},
                                               .decode_stream_all = true});
         auto cu_mix_stream_plain = load_engine(mixed_gguf.string(), "cuda",
-                                               {.prefill_chunk = 32, .decode_stream_all = true});
+                                               {.prefill_chunk = 32,
+                                                .decode_stream_all = true});
         auto cu_mix_stream_dspark = load_engine(mixed_gguf.string(), "cuda",
                                                 {.speculative = true,
                                                  .prefill_chunk = 32,

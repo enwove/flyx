@@ -93,7 +93,7 @@ __global__ void __launch_bounds__(128) k_strata_scan(const float* __restrict__ q
   // G = nh / nkv query heads a KV head at run time (the measurement scan: one kernel a head dim and copy), up to GM
   // (strata_supported's); every loop over them unrolled to GM with the heads past G skipped, so a head's arithmetic
   // and order are those of a kernel compiled for its G.
-  constexpr int GM = HD == 256 ? 8 : 4;
+  constexpr int GM = HD == 128 ? 16 : (HD == 256 ? 8 : 4);
   const int G = nh / nkv;
   constexpr int DPL = HD / 32, VB = 4;
   constexpr StrataLayout SL(HD, BITS);
@@ -1463,7 +1463,7 @@ __global__ void __launch_bounds__(kSelPartThreads, 2)
 #pragma unroll
   for (int j = 0; j < kSelPartPer; ++j) s[j] = -INFINITY;
 #pragma unroll
-  for (int g = 0; g < 8; ++g) {  // every load in flight at once (G is at most 8)
+  for (int g = 0; g < 16; ++g) {  // every load in flight at once (G is at most 16)
     if (g >= G) break;
     const __half* lg = lse + (size_t(r) * nh + kvh * G + g) * lse_stride + c0 + i0;
     const float c = s_c[g];
@@ -2383,6 +2383,7 @@ void launch_strata_delta(int hd, int g, const float* q, KvRef kv, const StrataSc
   FLYX_STRATA_DELTA(32, 1) FLYX_STRATA_DELTA(32, 2) FLYX_STRATA_DELTA(32, 3) FLYX_STRATA_DELTA(32, 4)
   FLYX_STRATA_DELTA(64, 1) FLYX_STRATA_DELTA(64, 2) FLYX_STRATA_DELTA(64, 3) FLYX_STRATA_DELTA(64, 4)
   FLYX_STRATA_DELTA(128, 1) FLYX_STRATA_DELTA(128, 2) FLYX_STRATA_DELTA(128, 3) FLYX_STRATA_DELTA(128, 4)
+  FLYX_STRATA_DELTA(128, 8) FLYX_STRATA_DELTA(128, 16)
   FLYX_STRATA_DELTA(256, 1) FLYX_STRATA_DELTA(256, 2) FLYX_STRATA_DELTA(256, 4) FLYX_STRATA_DELTA(256, 6)
   FLYX_STRATA_DELTA(256, 8)
 #undef FLYX_STRATA_DELTA
@@ -2417,7 +2418,7 @@ bool strata_supported(int nh, int nkv, int hd, int bits) {
   if (nkv <= 0 || nh % nkv != 0 || bits < 2 || bits > 4) return false;
   const int g = nh / nkv;
   if (hd == 256) return g == 1 || g == 2 || g == 4 || g == 6 || g == 8;
-  if (hd == 128) return g == 1 || g == 2 || g == 3 || g == 4;
+  if (hd == 128) return g == 1 || g == 2 || g == 3 || g == 4 || g == 8 || g == 16;
   if (hd == 64 || hd == 32) return g == 1 || g == 2 || g == 3 || g == 4;
   return false;
 }

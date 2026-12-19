@@ -124,12 +124,12 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
   auto check_tier_invariant = [&](const ObjectRecord& rec, bool resident, bool streamed, bool slab_pageable,
                                   const char* what) {
     if (st.from_test) return;
-    if (rec.host_pageable != slab_pageable) {
+    if (rec.is_host_pageable() != slab_pageable) {
       throw std::logic_error(std::string("paged bind_weights: ObjectRecord tier diverges from slab for ") + what + " " +
-                             rec.name + " (record=" + (rec.host_pageable ? "pageable" : "pinned") +
+                             rec.name + " (record=" + (rec.is_host_pageable() ? "pageable" : "pinned") +
                              ", host_slab=" + (slab_pageable ? "pageable" : "pinned") + ")");
     }
-    if (streamed && !resident && rec.planned_host_pageable == 1 && !slab_pageable) {
+    if (streamed && !resident && rec.planned_host_tier == HostTier::pageable && !slab_pageable) {
       throw std::logic_error(std::string("paged bind_weights: tier mismatch for streamed ") + what + " " + rec.name +
                              " (plan=pageable, host_slab=pinned)");
     }
@@ -197,7 +197,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         const auto& rec = tbl.get(ge.tid);
         const bool resident = is_object_resident(rt, ge.tid);
         const bool streamed = !resident && is_streamed(ge.tid);
-        if (!resident && !streamed && rec.planned_host_pageable == 1 && rec.host_tier == HostTier::pinned) {
+        if (!resident && !streamed && rec.planned_host_tier == HostTier::pageable && rec.host_tier == HostTier::pinned) {
           rt.wait_evict_for_object(ge.tid, nullptr, /*host_cpu_read=*/true);
           tbl.retier_host_backing(ge.tid, HostTier::pageable);
           const auto& updated = tbl.get(ge.tid);
@@ -266,7 +266,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_cold_split* cold_splits, uint
         const bool host_read = !resident && !streamed && rt.is_host_read_object(ge.tid);
         // Skip promoting expert_groups that the incoming plan explicitly placed in PageablePool (768K-1M decode);
         // they execute via bit-exact on-demand pageable gather (`stage_pageable_decode_experts`).
-        if (host_read && !rec.is_host_gpu_accessible() && rec.planned_host_pageable != 1) {
+        if (host_read && !rec.is_host_gpu_accessible() && rec.planned_host_tier != HostTier::pageable) {
           if (!rec.has_host_backing()) {
             throw std::logic_error("paged bind_weights: expert_group " + rec.name +
                                    " has no host copy and cannot re-tier to pinned host");

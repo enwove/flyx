@@ -114,6 +114,7 @@ RAW_PAGED_ALLOWED: dict[tuple[str, str], int] = {
     ("backends/cuda/runtime/paged/pass_hooks.cpp", "cudaMemsetAsync"): 2,
     ("backends/cuda/runtime/paged/pass_hooks.cpp", "cudaStreamSynchronize"): 2,
     ("backends/cuda/runtime/paged/phase_switch.cpp", "cudaMemcpyAsync"): 10,
+    ("backends/cuda/runtime/paged/pool_buf.h", "cudaMemsetAsync"): 1,
     ("backends/cuda/runtime/paged/sparse_kv_fetcher.cpp", "cudaFree"): 4,
     ("backends/cuda/runtime/paged/sparse_kv_fetcher.cpp", "cudaFreeHost"): 2,
     ("backends/cuda/runtime/paged/sparse_kv_fetcher.cpp", "cudaMemcpy"): 1,

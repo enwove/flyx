@@ -84,6 +84,27 @@ inline void rope(double* x, int pos, double theta, int rot_dim, const flyx_rope_
   }
 }
 
+// Interleaved RoPE (FLYX_ROPE_INTERLEAVED) on the first rot_dim dims of one head: adjacent dims 2i and 2i + 1 turn
+// as pair i, at theta^(-2i / rot_dim).  rope() of the same head with its dim 2i at i and 2i + 1 at i + rot_dim / 2
+// gives the same values in that order (rope_halves_source).
+inline void rope_interleaved(double* x, int pos, double theta, int rot_dim) {
+  for (int i = 0; i < rot_dim / 2; ++i) {
+    const double inv = rope_inv_freq(i, theta, rot_dim);
+    const double a = pos * inv, c = std::cos(a), s = std::sin(a);
+    const double x1 = x[2 * i], x2 = x[2 * i + 1];
+    x[2 * i] = x1 * c - x2 * s;
+    x[2 * i + 1] = x2 * c + x1 * s;
+  }
+}
+
+// Of a head whose first rot_dim dims are interleaved, the dim that rope()'s halves order holds at d: what a backend
+// that rotates halves reads such a head's dims by.
+inline int rope_halves_source(int d, int rot_dim) {
+  const int half = rot_dim / 2;
+  if (d >= rot_dim) return d;
+  return d < half ? 2 * d : 2 * (d - half) + 1;
+}
+
 // Which axis (0 = T, 1 = H, 2 = W) frequency pair `i` of [0, rot_dim/2) reads in 3D MRoPE.
 // When sec is all zeros, always returns 0 (identical to 1D RoPE).
 inline int mrope_axis(int i, const int sec[3], bool interleaved) {

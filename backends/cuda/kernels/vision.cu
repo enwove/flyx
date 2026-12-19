@@ -190,12 +190,27 @@ __global__ void k_vision_pos_embed_add(float* x, const float* pos, int pos_rows,
 
 __global__ void k_vision_pos_embed_bilinear_add(float* x, const float* pos, int pos_h, int pos_w, int H,
                                                 const int32_t* coords_h, const int32_t* coords_w,
-                                                const int32_t* row_gh, const int32_t* row_gw, int rows, bool half_pixel) {
+                                                const int32_t* row_gh, const int32_t* row_gw, int rows, bool half_pixel,
+                                                bool zero_pad) {
   pdl_trigger();
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= H) return;
   for (int r = blockIdx.y; r < rows; r += gridDim.y) {
     const int h = coords_h[r], w = coords_w[r], gh = row_gh[r], gw = row_gw[r];
+    if (zero_pad) {  // half-pixel centers, a tap outside the table weighing 0
+      const double yf = (h + 0.5) * pos_h / gh - 0.5, xf = (w + 0.5) * pos_w / gw - 0.5;
+      const int y0 = int(floor(yf)), x0 = int(floor(xf));
+      const float dy = float(yf - y0), dx = float(xf - x0);
+      float sum = 0.f;
+      for (int ty = 0; ty < 2; ++ty)
+        for (int tx = 0; tx < 2; ++tx) {
+          const int py = y0 + ty, px = x0 + tx;
+          if (py < 0 || py >= pos_h || px < 0 || px >= pos_w) continue;
+          sum += (ty ? dy : 1.f - dy) * (tx ? dx : 1.f - dx) * pos[(size_t(py) * pos_w + px) * H + c];
+        }
+      x[size_t(r) * H + c] += sum;
+      continue;
+    }
     const double sy = gh > 1 ? double(pos_h - 1) / double(gh - 1) : 0.0;
     const double sx = gw > 1 ? double(pos_w - 1) / double(gw - 1) : 0.0;
     const double yf = half_pixel ? fmin(double(pos_h - 1), fmax(0.0, (h + 0.5) * pos_h / gh - 0.5)) : h * sy;
@@ -360,6 +375,28 @@ __global__ void __launch_bounds__(256) k_vision_attention(const float* __restric
   }
 }
 
+// dst's row i is src's row order[i] (gather), or src's row i is dst's row order[i] (scatter): cols floats each.
+__global__ void k_vision_permute_rows(const float* src, int ld_src, const int32_t* order, int rows, int cols,
+                                      float* dst, int ld_dst, bool scatter) {
+  pdl_trigger();
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= cols) return;
+  for (int i = blockIdx.y; i < rows; i += gridDim.y) {
+    const size_t from = scatter ? size_t(i) : size_t(order[i]), to = scatter ? size_t(order[i]) : size_t(i);
+    dst[to * ld_dst + c] = src[from * ld_src + c];
+  }
+}
+
+// out[b, c * group + j] = x[b * group + j, c] (ops/vision/ref.h vision_interleave_blocks).
+__global__ void k_vision_interleave_blocks(const float* x, int n_blocks, int group, int hidden, float* out) {
+  pdl_trigger();
+  const int c = blockIdx.x * blockDim.x + threadIdx.x;
+  if (c >= hidden) return;
+  for (int b = blockIdx.y; b < n_blocks; b += gridDim.y)
+    for (int j = 0; j < group; ++j)
+      out[(size_t(b) * hidden + c) * group + j] = x[(size_t(b) * group + j) * hidden + c];
+}
+
 __global__ void k_vision_avg_pool_blocks(const float* x, int n_blocks, int group, int hidden, float* out) {
   pdl_trigger();
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -427,10 +464,23 @@ void vision_pos_embed_add(float* x, const float* pos, int pos_rows, int H, int r
 
 void vision_pos_embed_bilinear_add(float* x, const float* pos, int pos_h, int pos_w, int H, const int32_t* coords_h,
                                    const int32_t* coords_w, const int32_t* row_gh, const int32_t* row_gw, int rows,
-                                   cudaStream_t st, bool half_pixel) {
+                                   cudaStream_t st, bool half_pixel, bool zero_pad) {
   if (rows <= 0 || H <= 0) return;
   k_vision_pos_embed_bilinear_add<<<dim3(ceil_div(H, 256), std::min(rows, 65535)), 256, 0, st>>>(
-      x, pos, pos_h, pos_w, H, coords_h, coords_w, row_gh, row_gw, rows, half_pixel);
+      x, pos, pos_h, pos_w, H, coords_h, coords_w, row_gh, row_gw, rows, half_pixel, zero_pad);
+}
+
+void vision_permute_rows(const float* src, int ld_src, const int32_t* order, int rows, int cols, float* dst, int ld_dst,
+                         bool scatter, cudaStream_t st) {
+  if (rows <= 0 || cols <= 0) return;
+  k_vision_permute_rows<<<dim3(ceil_div(cols, 256), std::min(rows, 65535)), 256, 0, st>>>(src, ld_src, order, rows,
+                                                                                          cols, dst, ld_dst, scatter);
+}
+
+void vision_interleave_blocks(const float* x, int n_blocks, int group, int hidden, float* out, cudaStream_t st) {
+  if (n_blocks <= 0 || hidden <= 0) return;
+  k_vision_interleave_blocks<<<dim3(ceil_div(hidden, 256), std::min(n_blocks, 65535)), 256, 0, st>>>(x, n_blocks, group,
+                                                                                                      hidden, out);
 }
 
 void vision_rope_2d(float* qkv, int ld, int q_off, int k_off, int nh, int hd, double theta, const int32_t* coords_h,

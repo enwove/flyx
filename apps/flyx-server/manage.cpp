@@ -291,6 +291,7 @@ Listed dir_entry(const apps::LocalModel& m, const apps::PathAllowFn& allow = {},
         m.parts > 1 ? local_table_bytes(gguf_part_paths(m.path, m.parts), header.arch, allow) : TableBytes{};
     l.json["table_size"] = table.bytes ? ojson(table.bytes) : ojson(nullptr);
     l.json["fit"] = fit_json(m.size, table, room);
+    l.json["vision"] = apps::reads_vision(header.arch);  // a vision projector beside it is one a load takes
   }
   if (m.kind == "drafter" && !m.drafter_kind.empty()) l.json["drafter_kind"] = m.drafter_kind;
   if (m.kind == "drafter") l.json["drafter_mode"] = m.drafter_mode;  // what a load is told: its header's alone

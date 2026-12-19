@@ -20,6 +20,8 @@
 * a tiny Gemma 4 in Q8_0 and the same in float32, with experts too (in Q8_0, float32 and GGML's NVFP4), with
   transformers' tokens for them (tiny_gemma4.py)
 * a small tokenizer of Gemma 4's kind (SentencePiece's BPE) with tokenizers' ids (gemma4_tokenizer.py)
+* a tiny Muse Glimmer 1.5 in Q8_0 and its vision projector, with transformers' tokens and image features for them
+  (tiny_muse_glimmer.py), and a random DFlash2 drafter for it (random_dflash2)
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import gemma4_tokenizer  # noqa: E402
 import tiny_gemma4  # noqa: E402
 import tiny_gpt_oss  # noqa: E402
+import tiny_muse_glimmer  # noqa: E402
 
 QUANTS = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
           "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "IQ4_NL", "IQ4_XS", "NVFP4")
@@ -639,7 +642,12 @@ def random_dflash2_gguf(model: Path, target: Path, seed: int):
     reading its first layer's output and the one before its last's."""
     with Reader(str(model)) as r:
         c = r.header["config"]
-    H, V, target_layers = int(c["hidden"]), int(c["vocab"]), int(c["layers"])
+    random_dflash2(target, int(c["hidden"]), int(c["vocab"]), int(c["layers"]), seed)
+
+
+def random_dflash2(target: Path, H: int, V: int, target_layers: int, seed: int, *, window: int = 0):
+    """random_dflash2_gguf's drafter for a model of these sizes; window: every layer slides over that many
+    positions (attending both ways within its block, as Muse Glimmer's drafter does), 0: none."""
     assert target_layers >= 3, "the drafter taps two layers before the model's last"
     layers, nh, nkv, hd, inter = 2, 4, 2, 32, max(128, H * 2)
     ktaps, group, rank = 2, 16, 16
@@ -653,7 +661,8 @@ def random_dflash2_gguf(model: Path, target: Path, seed: int):
     w = gguf.GGUFWriter(str(target), "dflash")
     _dflash2_keys(w, {"layers": layers, "hidden": H, "inter": inter, "n_heads": nh, "n_kv": nkv, "head_dim": hd,
                       "rope_theta": 10000.0, "eps": 1e-6, "block": 8, "conv_taps": ktaps, "conv_group": group,
-                      "sel_rank": rank, "sel_topk": 16, "taps": taps, "mask_token": 3})
+                      "sel_rank": rank, "sel_topk": 16, "taps": taps, "mask_token": 3, "window": window},
+                  causal=False, pattern=[True] * layers if window else None)
     _bf16(w, "fc.weight", rng.normal(0, (len(taps) * H) ** -0.5, (H, len(taps) * H)))
     w.add_tensor("enc.output_norm.weight", norm(H))
     w.add_tensor("output_norm.weight", norm(H))
@@ -688,7 +697,8 @@ def dflash2_ggufs(out: Path):
     """DFlash2 drafters as llama.cpp's GGUF files (arch "dflash"), beside the tiny models:
     tiny_draft*.gguf: tiny.flyx's drafter in BF16, with a sliding window, in Q8_0, and with the types mixed as a
       Q4_K_M file mixes them (the stacked q|k|v and context k|v of more than one type);
-    tiny_qwen3_draft.gguf, tiny_llama_draft.gguf: random drafters for the tiny Qwen3 and the tiny Llama;
+    tiny_qwen3_draft.gguf, tiny_llama_draft.gguf: random drafters for the tiny Qwen3 and the tiny Llama (and
+      tiny_muse_glimmer_draft.gguf, written beside the tiny Muse Glimmer: main);
     tiny_draft_softcap.gguf, tiny_draft_last_layer.gguf: tiny.flyx's drafter with a soft cap on its selector's
       logits, and reading the model's final hidden state;
     tiny_draft_causal.gguf: tiny_draft_causal.flyx's (a window of 8, causal attention within its block);
@@ -769,12 +779,16 @@ def main(out):
     tiny_gemma4.write(out)
     tiny_gemma4.write(out, quant=False, stem="gemma4_f32")
     tiny_gemma4.write(out, quant=False, stem="gemma4_hd512_f32", hd512=True)
+    tiny_gemma4.write(out, stem="gemma4_hd512", hd512=True)  # with its assistant: the head width real ones draft at
     tiny_gemma4.write(out, stem="gemma4_moe", moe=True)
     tiny_gemma4.write(out, stem="gemma4_moe_hd512", moe=True, hd512=True)
     tiny_gemma4.write(out, quant=False, stem="gemma4_moe_f32", moe=True)
     tiny_gemma4.write(out, stem="gemma4_moe_nvfp4", moe=True, nvfp4=nvfp4_blocks)
     tiny_gemma4.write(out, stem="gemma4_e", e=True)
     gemma4_tokenizer.write(out)
+    tiny_muse_glimmer.write(out)
+    m = tiny_muse_glimmer
+    random_dflash2(out / "tiny_muse_glimmer_draft.gguf", m.H, m.VOCAB, m.LAYERS, 20261218, window=m.WINDOW)
     print("wrote GGUF model, tokenizer and independent quantization fixtures")
 
 

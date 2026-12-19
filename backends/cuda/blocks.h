@@ -218,6 +218,7 @@ struct PerLayerInputBlock {
 struct HeadBlock {
   int hidden = 0, vocab = 0;   // vocab is vocab_out (unpadded) when vocab_out > 0
   float softcap = 0.f;         // >0: z = softcap * tanh(z / softcap)
+  float logit_scale = 1.f;     // every logit times this before the softcap (flyx_head_block::logit_scale)
   Norm norm;
   bf16* w = nullptr;           // [vocab, hidden]; the embedding table when tied; null when packed
   BlockMat wb;                 // the head as packed GGML blocks (data null: bf16); no copies below then
@@ -306,6 +307,7 @@ struct DFlashBlock {
   int block = 0, mask_token = 0;
   int window = 0;                             // sliding window of every layer (0: none)
   bool causal = false;                        // its rows attend to the block's rows up to their own only (DSpine's)
+  bool embed_raw = false;                     // its rows the embed block's table rows without its norm (ABI 133)
   float softcap = 0.f;                        // selector logit softcap (0: none)
   int softcap_mode = FLYX_DFLASH2_SOFTCAP_BEFORE;  // flyx_dflash2_softcap_mode
   int n_taps = 0, target_hidden = 0;          // context features: n_taps target hidden rows
@@ -420,6 +422,7 @@ struct VitAttnBlock {
   VisionVec qkv_b;               // [3 * nh * hd] (optional)
   VisionVec o_b;                 // [hidden] (optional)
   VisionVec layer_scale;         // [hidden] (optional)
+  int window = 0;                // > 0: attention within window x window tiles of patches (flyx_vit_attn_block)
 };
 
 // ViT MLP (plain or gated, optional biases and LayerScale).
@@ -433,7 +436,8 @@ struct VitMlpBlock {
   VisionVec layer_scale;
 };
 
-// Spatial token merger + multimodal projector (spatial concat / avg pool / none + 1 or 2 linear layers).
+// Spatial token merger + multimodal projector (spatial concat or interleave / avg pool / none + 1, 2 or 3 linear
+// layers, an optional norm of the output).
 struct VisionMergeBlock {
   int in_hidden = 0, merge_hidden = 0, out_hidden = 0;
   int merge_mode = FLYX_VMERGE_NONE;
@@ -443,6 +447,11 @@ struct VisionMergeBlock {
   VNorm norm;
   VisionLin w_fc1, w_fc2;
   VisionVec fc1_b, fc2_b;
+  // fc2_out > 0, a third linear: out = out_norm(fc3(act2(fc2(...)))), fc2 fc2_out wide
+  int fc2_out = 0, act2 = FLYX_VACT_NONE;
+  VisionLin w_fc3;
+  VisionVec fc3_b;
+  VNorm out_norm;
 };
 
 // down [rank][2 hidden], gain and forget [hidden][rank]. Rounds read each linear's round weight.

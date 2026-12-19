@@ -219,7 +219,7 @@ void StepExecutor::build_stage_schedule(const StepLists& lists) {
       if (min_s < 0 && !rec.host_ptr())
         throw std::logic_error("paged StepExecutor::build_stage_schedule: no host copy to stage for " + rec.name);
       const size_t idx = raw_entries.size();
-      raw_entries.push_back({p, min_s, rec.host_pageable, false});
+      raw_entries.push_back({p, min_s, rec.is_host_pageable(), false});
       raw_by_key[{p.object, p.slice, p.offset, p.bytes}].push_back(idx);
       stage_schedule_objs_.insert(p.object);
     }
@@ -1084,8 +1084,8 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
         }
       }
       bool pageable_direct = false;
-      if (rec.host_pageable && !from_stage) {
-        if (rec.planned_host_pageable == 1) {
+      if (rec.is_host_pageable() && !from_stage) {
+        if (rec.planned_host_tier == HostTier::pageable) {
           throw std::logic_error("paged StepExecutor::issue_pull: pageable object '" + rec.name + "' slice " +
                                  std::to_string(p.slice) + " [" + std::to_string(p.offset) + ", " +
                                  std::to_string(p.offset + p.bytes) +
@@ -1683,7 +1683,7 @@ void StepExecutor::end_step(size_t step_index) {
           const auto& rec = table_.get(p.object);
           // Only spill transient write-backs (row_result / feature_tap) on live OS/WDDM pinned OOM;
           // persistent objects and explicit zero-cap pool tests must still surface OutOfHostMemory.
-          if (rec.persistent || rec.has_host_backing() || rec.host_pageable) throw;
+          if (rec.persistent || rec.has_host_backing() || rec.is_host_pageable()) throw;
           (void)cudaGetLastError();
           table_.ensure_host_backing_range(p.object, p.offset, p.bytes, HostTier::pageable, &stats_.host_vmm);
         }

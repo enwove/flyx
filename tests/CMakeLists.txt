@@ -4,6 +4,7 @@
 #   core/modelfile/      the GGUF reader (the container); make_gguf.py writes the GGUF fixtures with the gguf package;
 #                        the .flyx reader on files that are wrong (write_flyx.h writes them)
 #   ops/dtype/           GGML block weights as float64 vs the gguf package's decoder
+#   ops/rope/            FLYX_ROPE_INTERLEAVED in the halves order the CUDA backend uploads, vs the interleaved reference
 #                        and float weights to Q4_K and IQ4_XS blocks (draft-only experts) read back through it
 #   ops/                 the float64 references' sums side by side: each output the bits of its sum alone
 #   models/              a model's description from a GGUF file means the one from its .flyx file
@@ -219,6 +220,7 @@ flyx_add_unit_test(tags_test models/formats/tags_test.cpp)
 flyx_add_unit_test(qwen35_format_test models/formats/qwen35_test.cpp)
 flyx_add_unit_test(harmony_format_test models/formats/harmony_test.cpp)
 flyx_add_unit_test(gemma4_format_test models/formats/gemma4_test.cpp)
+flyx_add_unit_test(muse_glimmer_format_test models/formats/muse_glimmer_test.cpp)
 flyx_add_unit_test(grammar_test models/formats/grammar_test.cpp)
 flyx_add_unit_test(xgrammar_local_changes_test third_party/xgrammar/local_changes_test.cpp NO_PCH flyx_xgrammar)
 flyx_add_unit_test(telemetry_test core/exec/telemetry_test.cpp)
@@ -297,6 +299,8 @@ flyx_add_unit_test(qwen4exp_ops_test ops/ple/qwen4exp_test.cpp)
 add_test(NAME qwen4exp_ops COMMAND qwen4exp_ops_test)
 flyx_add_unit_test(ple_hash_test ops/ple/hash_test.cpp)
 add_test(NAME ple_hash COMMAND ple_hash_test)
+flyx_add_unit_test(rope_interleaved_test ops/rope/interleaved_test.cpp)
+add_test(NAME rope_interleaved COMMAND rope_interleaved_test)
 flyx_add_unit_test(direct_file_test core/os/direct_file_test.cpp)
 add_test(NAME direct_file COMMAND direct_file_test)
 flyx_add_unit_test(load_reads_test core/modelfile/load_reads_test.cpp)
@@ -635,6 +639,8 @@ add_test(NAME drafter_speeds COMMAND drafter_speeds_test)
 add_test(NAME hub_search COMMAND hub_search_test)
 add_test(NAME chat_replies COMMAND tags_test)
 add_test(NAME chat_harmony COMMAND harmony_format_test)
+# Muse Glimmer's replies read back: messages to self, commentary, user and tools; atem calls typed by their schemas.
+add_test(NAME chat_muse_glimmer COMMAND muse_glimmer_format_test)
 # Gemma 4's replies read back, and the chat of its own template: its thinking marks, its reply tokens and grammar.
 add_test(NAME chat_gemma4 COMMAND gemma4_format_test ${CMAKE_SOURCE_DIR}/tests/core/render/templates/gemma4.jinja)
 # Qwen3.5's own renderer against the Jinja engine on generated conversations, and its calls read back.

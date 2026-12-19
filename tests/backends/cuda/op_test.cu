@@ -179,6 +179,9 @@ void test_attention_family() {
   test_strata(128, 24, 8, 8, 2000, 2, true);   // Inkling-2's global layer, DSpark's widest round: the 2-bit CTA scan
   test_strata(256, 16, 4, 9, 700, 4, true);    // G = 4, 4 bits, rows past 8
   test_strata(128, 16, 4, 5, 500, 3, false);   // head dim 128
+  test_strata(128, 16, 2, 5, 500, 2, false);   // head dim 128, G = 8
+  test_strata(128, 32, 2, 16, 1000, 2, false); // Muse Glimmer 1.5's global layer (G = 16, DFlash2 16 rows)
+  test_strata(128, 32, 2, 5, 500, 3, true);    // Muse Glimmer 1.5's global layer, 3 bits, FP8 cache
   test_strata(64, 8, 2, 3, 300, 3, true);      // head dim 64 (the layout's shared words)
   test_strata(32, 4, 2, 5, 100, 3, false);     // the tiny model's
   // A round whose later rows fill one split more than its first (129 keys after 128, 257 after 256): their splits are
@@ -187,10 +190,12 @@ void test_attention_family() {
   test_strata(256, 24, 4, 7, 252, 3, true);    // 253..259 keys, 3 bits: the scan several warps run together
   test_strata(256, 16, 4, 15, 114, 4, false);  // 115..129 keys: every row but the last ends past the last one's 96
   test_strata(32, 4, 2, 5, 125, 2, true);      // the tiny model's, 126..130 keys
-  // The 2-bit scan of every row count, CTA-packed and a warp each: Inkling-2's global layer (G = 3), the 27B's (G = 6).
+  // The 2-bit scan of every row count, CTA-packed and a warp each: Inkling-2's global layer (G = 3), the 27B's (G = 6),
+  // and Muse Glimmer 1.5's (G = 16).
   if (g_long_cases) {
     test_strata_cta2_rows(128, 24, 8, 2001);
     test_strata_cta2_rows(256, 24, 4, 1999);
+    test_strata_cta2_rows(128, 32, 2, 2001);
   }
   test_pageable_kv_ops();
   test_ring_publish();
@@ -284,6 +289,8 @@ void run_shard_blocks() {
   test_vision_rope_2d();
   test_vision_attention();
   test_vision_avg_pool();
+  test_vision_windows();
+  test_vision_interleave();
   test_embed_scatter();
   test_mrope();
 }

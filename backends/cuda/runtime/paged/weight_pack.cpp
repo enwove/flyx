@@ -126,8 +126,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     pd.is_pool = first_pack;
     pd.dual_copy = first_pack && !rec.release_host_on_move;
     pd.is_device = rt.is_session_resident_object(tid) || (first_pack && rec.release_host_on_move);
-    pd.is_pageable = !pd.is_device && rec.host_pageable;
-    pd.is_pinned = !pd.is_device && !rec.host_pageable;
+    pd.is_pageable = !pd.is_device && rec.is_host_pageable();
+    pd.is_pinned = !pd.is_device && !rec.is_host_pageable();
     dense_list.push_back(std::move(pd));
   };
   if (embed_tid >= 0 && sk.embed_wl >= 0) {
@@ -326,7 +326,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         } else if (rt.is_session_resident_object(tid)) {
           entry.gpu_accessible = false;
           pe.no_host_gis.push_back(gi);
-        } else if (rec.host_pageable) {
+        } else if (rec.is_host_pageable()) {
           entry.gpu_accessible = false;
           pe.pageable_gis.push_back(gi);
         } else {
