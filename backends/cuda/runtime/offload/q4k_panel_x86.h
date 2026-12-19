@@ -594,41 +594,49 @@ FLYX_Q4K_INLINE void rows8_cuda_block(const uint8_t* bp, const Q8CudaT8* const (
     const uint8_t* w = bp + 16 + 32 * h;  // groups 2h and 2h + 1
     const int g = 2 * h;
     __m256i lo0 = _mm256_setzero_si256(), hi0 = lo0, lo1 = lo0, hi1 = lo0;
-    // Dword k, written out eight times with the sums in named variables (MSVC keeps an array of them in memory).
-    // One set: even and odd k in sums 0 and 1, two chains the core overlaps; two sets: set s in sums s.
+    if constexpr (S == 2) {
+      // Two sets: a loop over the dwords, each iteration a product for each of the four sums, so the four chains
+      // advance side by side (written out, the compiler lays the sums' chains one after another and the core holds
+      // one of them at a time in its queue).
+      for (int k = 0; k < 8; ++k) {
+        const __m256i wd = bcast_i32_256(w + 4 * k);
+        const __m256i wl = _mm256_and_si256(wd, mask_lo);
+        const __m256i wh = Dot::kWideProducts ? _mm256_and_si256(wd, mask_hi)
+                                              : _mm256_and_si256(_mm256_srli_epi16(wd, 4), mask_lo);
+        lo0 = Dot::step(lo0, wl, load256(t[0]->q[g][k]));
+        hi0 = Dot::step(hi0, wh, load256(t[0]->q[g + 1][k]));
+        lo1 = Dot::step(lo1, wl, load256(t[S - 1]->q[g][k]));
+        hi1 = Dot::step(hi1, wh, load256(t[S - 1]->q[g + 1][k]));
+      }
+      add_pair(0, g, lo0, hi0);
+      add_pair(S - 1, g, lo1, hi1);
+    } else {
+      // One set: dword k written out eight times, even and odd k in sums 0 and 1, two chains the core overlaps (the
+      // sums in named variables: MSVC keeps an array of them in memory).
 #define FLYX_ROWS8_DWORD(k)                                                                    \
   {                                                                                            \
     const __m256i wd = bcast_i32_256(w + 4 * (k));                                             \
     const __m256i wl = _mm256_and_si256(wd, mask_lo);                                          \
     const __m256i wh = Dot::kWideProducts ? _mm256_and_si256(wd, mask_hi)                      \
                                           : _mm256_and_si256(_mm256_srli_epi16(wd, 4), mask_lo); \
-    if constexpr (S == 1 && (k) % 2 == 0) {                                                    \
+    if constexpr ((k) % 2 == 0) {                                                              \
       lo0 = Dot::step(lo0, wl, load256(t[0]->q[g][k]));                                        \
       hi0 = Dot::step(hi0, wh, load256(t[0]->q[g + 1][k]));                                    \
-    } else if constexpr (S == 1) {                                                             \
+    } else {                                                                                   \
       lo1 = Dot::step(lo1, wl, load256(t[0]->q[g][k]));                                        \
       hi1 = Dot::step(hi1, wh, load256(t[0]->q[g + 1][k]));                                    \
-    } else {                                                                                   \
-      lo0 = Dot::step(lo0, wl, load256(t[0]->q[g][k]));                                        \
-      hi0 = Dot::step(hi0, wh, load256(t[0]->q[g + 1][k]));                                    \
-      lo1 = Dot::step(lo1, wl, load256(t[S - 1]->q[g][k]));                                    \
-      hi1 = Dot::step(hi1, wh, load256(t[S - 1]->q[g + 1][k]));                                \
     }                                                                                          \
   }
-    FLYX_ROWS8_DWORD(0)
-    FLYX_ROWS8_DWORD(1)
-    FLYX_ROWS8_DWORD(2)
-    FLYX_ROWS8_DWORD(3)
-    FLYX_ROWS8_DWORD(4)
-    FLYX_ROWS8_DWORD(5)
-    FLYX_ROWS8_DWORD(6)
-    FLYX_ROWS8_DWORD(7)
+      FLYX_ROWS8_DWORD(0)
+      FLYX_ROWS8_DWORD(1)
+      FLYX_ROWS8_DWORD(2)
+      FLYX_ROWS8_DWORD(3)
+      FLYX_ROWS8_DWORD(4)
+      FLYX_ROWS8_DWORD(5)
+      FLYX_ROWS8_DWORD(6)
+      FLYX_ROWS8_DWORD(7)
 #undef FLYX_ROWS8_DWORD
-    if constexpr (S == 1) {
       add_pair(0, g, Dot::combine(lo0, lo1), Dot::combine(hi0, hi1));
-    } else {
-      add_pair(0, g, lo0, hi0);
-      add_pair(S - 1, g, lo1, hi1);
     }
   }
 }
@@ -643,42 +651,58 @@ FLYX_Q4K_INLINE __m256 rows8_tree32(const float (*s)[8]) {
   return _mm256_add_ps(v[0], v[1]);
 }
 
-// One weight row against S sets of eight input rows (set s's blocks from T + s n_sb, M input rows of them real):
-// Y[m * ldy].
+// A tile of weight rows takes the input a chunk of blocks at a time: the chunk, read once from the second-level
+// cache, serves every row of the tile from the first.  A row's lanes still take its blocks in order.  Eight rows and
+// two blocks: with two sets, the chunk (10 KiB), the tile's lanes (16 KiB) and its weights (2.3 KiB) fit a 32 KiB
+// first-level data cache (an efficiency core's).
+inline constexpr int kRows8TileRows = 8, kRows8ChunkBlocks = 2;
+
+// Up to kRows8TileRows weight rows (W, row_bytes apart) against S sets of eight input rows (set s's blocks from
+// T + s n_sb, M input rows of them real): Y[m * ldy + r].
 template <class Dot, int S>
-FLYX_Q4K_INLINE void rows8_cuda_row(const uint8_t* row, const Q8CudaT8* T, int n_sb, float* Y, size_t ldy, int M) {
-  alignas(32) float st[S][32][8];
-  for (int s = 0; s < S; ++s)
-    for (int l = 0; l < 32; ++l) _mm256_store_ps(st[s][l], _mm256_setzero_ps());
-  for (int sb = 0; sb < n_sb; ++sb) {
-    const Q8CudaT8* t[S];
-    float* lane[S];
-    for (int s = 0; s < S; ++s) {
-      t[s] = T + size_t(s) * size_t(n_sb) + size_t(sb);
-      lane[s] = st[s][(sb & 3) * 8];  // block sb's groups: lanes 8 (sb % 4) + g
+FLYX_Q4K_INLINE void rows8_cuda_tile(const uint8_t* W, size_t row_bytes, int n_rows, const Q8CudaT8* T, int n_sb,
+                                     float* Y, size_t ldy, int M) {
+  alignas(32) float st[kRows8TileRows][S][32][8];
+  for (int r = 0; r < n_rows; ++r)
+    for (int s = 0; s < S; ++s)
+      for (int l = 0; l < 32; ++l) _mm256_store_ps(st[r][s][l], _mm256_setzero_ps());
+  for (int c = 0; c < n_sb; c += kRows8ChunkBlocks) {
+    const int c_end = std::min(c + kRows8ChunkBlocks, n_sb);
+    for (int r = 0; r < n_rows; ++r) {
+      const uint8_t* row = W + size_t(r) * row_bytes;
+      for (int sb = c; sb < c_end; ++sb) {
+        const Q8CudaT8* t[S];
+        float* lane[S];
+        for (int s = 0; s < S; ++s) {
+          t[s] = T + size_t(s) * size_t(n_sb) + size_t(sb);
+          lane[s] = st[r][s][(sb & 3) * 8];  // block sb's groups: lanes 8 (sb % 4) + g
+        }
+        rows8_cuda_block<Dot, S>(row + size_t(sb) * 144, t, lane);
+      }
     }
-    rows8_cuda_block<Dot, S>(row + size_t(sb) * 144, t, lane);
   }
-  for (int s = 0; s < S; ++s) {
-    alignas(32) float y[8];
-    _mm256_store_ps(y, rows8_tree32(st[s]));
-    for (int m = 0; m < 8 && 8 * s + m < M; ++m) Y[size_t(8 * s + m) * ldy] = y[m];
-  }
+  for (int r = 0; r < n_rows; ++r)
+    for (int s = 0; s < S; ++s) {
+      alignas(32) float y[8];
+      _mm256_store_ps(y, rows8_tree32(st[r][s]));
+      for (int m = 0; m < 8 && 8 * s + m < M; ++m) Y[size_t(8 * s + m) * ldy + size_t(r)] = y[m];
+    }
 }
 
 template <class Dot>
 FLYX_Q4K_NOINLINE void rows8_cuda_256(const uint8_t* __restrict W, size_t row_bytes, int n_rows,
                                       const Q8CudaT8* __restrict T, int M, int n_sb, float* __restrict Y, size_t ldy) {
-  // A weight row stays in the first-level cache for every set of input rows, two sets at a time.
-  for (int r = 0; r < n_rows; ++r) {
-    const uint8_t* row = W + size_t(r) * row_bytes;
+  // Two sets of input rows at a time share each weight dword's unpacking.
+  for (int r0 = 0; r0 < n_rows; r0 += kRows8TileRows) {
+    const int tile = std::min(kRows8TileRows, n_rows - r0);
+    const uint8_t* w = W + size_t(r0) * row_bytes;
     int s = 0;
     for (; 8 * s + 8 < M; s += 2)
-      rows8_cuda_row<Dot, 2>(row, T + size_t(s) * size_t(n_sb), n_sb, Y + size_t(8 * s) * ldy + size_t(r), ldy,
-                             M - 8 * s);
+      rows8_cuda_tile<Dot, 2>(w, row_bytes, tile, T + size_t(s) * size_t(n_sb), n_sb,
+                              Y + size_t(8 * s) * ldy + size_t(r0), ldy, M - 8 * s);
     if (8 * s < M)
-      rows8_cuda_row<Dot, 1>(row, T + size_t(s) * size_t(n_sb), n_sb, Y + size_t(8 * s) * ldy + size_t(r), ldy,
-                             M - 8 * s);
+      rows8_cuda_tile<Dot, 1>(w, row_bytes, tile, T + size_t(s) * size_t(n_sb), n_sb,
+                              Y + size_t(8 * s) * ldy + size_t(r0), ldy, M - 8 * s);
   }
 }
 
