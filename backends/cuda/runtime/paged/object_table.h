@@ -23,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -68,10 +69,9 @@ struct ObjectDesc {
   size_t bytes = 0;       // logical size for the current request
   int slices = 1;
   bool persistent = false;
-  bool host_pageable = false;        // actual backing tier: true = pageable host copy (staged before pull); false = pinned
-  bool release_host_on_move = false; // single_copy policy: release host backing after moving object into VRAM
-  int8_t planned_host_pageable = -1; // tier stated by latest plan: -1 = unspecified, 0 = pinned, 1 = pageable
-  int8_t compute_target = 0;         // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
+  bool release_host_on_move = false;            // single_copy policy: release host backing after moving object into VRAM
+  HostTier planned_host_tier = HostTier::none;  // tier stated by latest plan (or preferred default): none/pinned/pageable
+  int8_t compute_target = 0;                    // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
 };
 
 // How an object's device pages are mapped: either as one whole prefix (map_device, e.g. the step workspace) or as
@@ -100,11 +100,10 @@ struct ObjectRecord {
   uint64_t key = 0;
   int slices = 1;
   bool persistent = false;
-  bool host_pageable = false;        // actual host backing tier (or preferred default before allocation)
-  HostTier host_tier = HostTier::none;  // active host backing tier: none, pinned (host_pool_), or pageable (pageable_pool_)
-  bool release_host_on_move = false; // single_copy policy: release host backing once object is moved resident on GPU
-  int8_t planned_host_pageable = -1; // tier stated by latest plan: -1 = unspecified, 0 = pinned, 1 = pageable
-  int8_t compute_target = 0;         // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
+  HostTier host_tier = HostTier::none;          // active host backing tier: none, pinned (host_pool_), or pageable (pageable_pool_)
+  HostTier planned_host_tier = HostTier::none;  // tier stated by latest plan (or preferred default before allocation)
+  bool release_host_on_move = false;            // single_copy policy: release host backing once object is moved resident on GPU
+  int8_t compute_target = 0;                    // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
 
   size_t va_bytes = 0;
   size_t logical_bytes = 0;
@@ -163,8 +162,13 @@ struct ObjectRecord {
   bool has_host_backing() const {
     return host_span_ptr != nullptr || host_mapped_bytes > 0 || pageable_committed_bytes > 0;
   }
+  HostTier effective_host_tier() const noexcept {
+    if (host_tier != HostTier::none) return host_tier;
+    return planned_host_tier == HostTier::pageable ? HostTier::pageable : HostTier::pinned;
+  }
+  bool is_host_pageable() const noexcept { return effective_host_tier() == HostTier::pageable; }
   bool is_host_gpu_accessible() const {
-    return has_host_backing() && host_tier == HostTier::pinned && !host_pageable;
+    return has_host_backing() && host_tier == HostTier::pinned;
   }
   bool is_arena_bound() const { return !arena_bindings.empty(); }
   bool is_pool_resident() const { return resident_pool_offset != kNoPoolOffset && resident_pool_bytes > 0; }
@@ -190,18 +194,25 @@ class ObjectTable {
 
   // Update logical byte size (must fit within reserved va_bytes).
   void set_logical_bytes(int id, size_t bytes);
-  void set_host_pageable(int id, bool host_pageable);
   void set_release_host_on_move(int id, bool release_host_on_move);
-  void set_planned_host_pageable(int id, int8_t planned_host_pageable);
+  void set_planned_host_tier(int id, HostTier tier);
   void set_compute_target(int id, int8_t compute_target);
+  void set_key(int id, uint64_t key);
+
+  // O(1) lookup by stable key or (kind, owner_kind, owner_index, part) tuple (returns lowest matching tid, or -1).
+  int find_by_key(uint64_t key) const noexcept;
+  int find_by_owner(ObjectClass kind, int owner_kind, int owner_index, int part) const noexcept;
+  // O(1) check whether any active object with the given (kind, owner_kind) has a non-empty VA reservation.
+  bool has_backed_va_object(ObjectClass kind, int owner_kind) const noexcept;
+  // O(log N) reverse lookup from a device pointer (shared phase-pool slot or per-object fixed VA) to object id + offset.
+  int find_device_address(const void* ptr, size_t* out_offset = nullptr, bool* out_in_pool = nullptr) const noexcept;
 
   // Grow the reserved device VA span (re-reserves at a new base). Only valid with nothing mapped on the object
   // (between passes): load-time reservation publishes may arrive smallest-first, so the span grows to the grid max.
   void grow_device_va(int id, size_t new_va_bytes);
 
   // Ensure host backing covers [offset, offset + bytes) in the requested tier (host_pool_ for pinned or
-  // pageable_pool_ for pageable). The 4-arg overload selects rec.host_tier if already backed or rec.host_pageable
-  // otherwise.
+  // pageable_pool_ for pageable). The 4-arg overload selects rec.effective_host_tier().
   void ensure_host_backing_range(int id, size_t offset, size_t bytes, HostTier tier, VmmStats* stats = nullptr);
   void ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
   void ensure_host_backing(int id, size_t bytes, HostTier tier, VmmStats* stats = nullptr) {
@@ -445,9 +456,43 @@ class ObjectTable {
   size_t pool_arena_span_count_ = 0;
   size_t pool_resident_span_count_ = 0;
 
+  struct OwnerKey {
+    ObjectClass kind = ObjectClass::dense_weights;
+    int owner_kind = 0;
+    int owner_index = 0;
+    int part = 0;
+    bool operator==(const OwnerKey& o) const noexcept {
+      return kind == o.kind && owner_kind == o.owner_kind && owner_index == o.owner_index && part == o.part;
+    }
+  };
+  struct OwnerKeyHash {
+    size_t operator()(const OwnerKey& k) const noexcept {
+      uint64_t h = (uint64_t(uint8_t(k.kind)) << 56) ^ (uint64_t(uint32_t(k.owner_kind)) << 40) ^
+                   (uint64_t(uint32_t(k.owner_index)) << 16) ^ uint64_t(uint32_t(k.part));
+      h ^= h >> 33;
+      h *= 0xff51afd7ed558ccdULL;
+      h ^= h >> 33;
+      return size_t(h);
+    }
+  };
+  struct KindOwnerKey {
+    ObjectClass kind = ObjectClass::dense_weights;
+    int owner_kind = 0;
+    bool operator==(const KindOwnerKey& o) const noexcept { return kind == o.kind && owner_kind == o.owner_kind; }
+  };
+  struct KindOwnerKeyHash {
+    size_t operator()(const KindOwnerKey& k) const noexcept {
+      return size_t((uint64_t(uint8_t(k.kind)) << 32) ^ uint64_t(uint32_t(k.owner_kind)));
+    }
+  };
+
   HostSpanArena pinned_span_;
   HostSpanArena pageable_span_;
   std::vector<VaSlab> object_va_slabs_;
+  std::unordered_map<uint64_t, int> key_index_;
+  std::unordered_map<OwnerKey, int, OwnerKeyHash> owner_index_;
+  std::unordered_map<KindOwnerKey, size_t, KindOwnerKeyHash> backed_va_counts_;
+  std::map<uintptr_t, int> device_va_index_;
 };
 
 }  // namespace flyx::cuda::paged

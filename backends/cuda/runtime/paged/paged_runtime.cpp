@@ -188,7 +188,7 @@ bool PagedRuntime::reclaim_pinned_weights(size_t target, const TranslatedPlan* i
     for (const auto& sp : incoming->resident) priority[size_t(sp.object)] = 1;
   auto mark = [&](const auto& pulls, int step) {
     for (const auto& p : pulls) {
-      if (!p.bytes || p.object < 0 || table_.get(p.object).planned_host_pageable == 1) continue;
+      if (!p.bytes || p.object < 0 || table_.get(p.object).planned_host_tier == HostTier::pageable) continue;
       auto& rank = priority[size_t(p.object)];
       if (rank < 2) rank = 2 + int(lists.steps.size()) - step;
     }
@@ -379,10 +379,7 @@ void PagedRuntime::prewarm_pools(size_t dev_bytes, size_t host_bytes, size_t dev
   if (host_bytes > 0) host_pool_.prewarm(host_bytes, stats);
 }
 
-int PagedRuntime::find_object_by_key(uint64_t key) const {
-  const auto it = key_to_id_.find(key);
-  return it == key_to_id_.end() ? -1 : it->second;
-}
+int PagedRuntime::find_object_by_key(uint64_t key) const { return table_.find_by_key(key); }
 
 bool PagedRuntime::is_resident_object(int tid) const { return resident_bytes_for_object(tid) > 0; }
 
@@ -858,11 +855,11 @@ void PagedRuntime::attach_session(uint64_t id) {
       if (!is_kv_or_state_kind(base.kind) || session_of_.count(i)) continue;
       const auto key = interfaces::scoped_object_key(interfaces::ObjectKind(base.kind),
           {interfaces::OwnerKind(base.owner_kind), base.owner_index}, base.part, interfaces::ObjectScope::session, id);
-      if (key_to_id_.count(key)) throw std::logic_error("duplicate scoped session key");
+      if (table_.find_by_key(key) >= 0) throw std::logic_error("duplicate scoped session key");
       int tid;
       if (auto it = objects.find(i); it != objects.end()) {
         tid = it->second;
-        table_.get(tid).key = key;
+        table_.set_key(tid, key);
         table_.set_logical_bytes(tid, base.logical_bytes);
       } else {
         ObjectDesc d;
@@ -880,7 +877,6 @@ void PagedRuntime::attach_session(uint64_t id) {
         objects.emplace(i, tid);
       }
       session_of_[tid] = id;
-      key_to_id_.emplace(key, tid);
     }
   } catch (...) {
     detach_session(id);
@@ -918,14 +914,13 @@ void PagedRuntime::detach_session(uint64_t id) {
   forget(decode_resident_specs_);
   rebuild_resident_bytes_index();
   for (const auto& [base, tid] : it->second) {
-    auto& rec = table_.get(tid);
     table_.unmap_device(tid, &load_vmm_stats_);
     table_.release_host_backing(tid, &load_vmm_stats_);
     table_.clear_host_valid(tid);
     host_read_tids_.erase(tid);
     decode_resident_tids_.erase(tid);
     kv_draft_epoch_.erase(tid);
-    key_to_id_.erase(rec.key);
+    table_.set_key(tid, 0);
     session_of_[tid] = 0;
   }
   idle_sessions_.push_back(std::move(it->second));
@@ -1264,12 +1259,12 @@ void PagedRuntime::fill_live_host_tier(const flyx_res_object* objects, uint32_t 
   for (uint32_t i = 0; i < n_objects; ++i) {
     const flyx_res_object& fo = objects[i];
     const uint64_t key = fo.key ? fo.key : fallback_object_key(fo);
-    const auto it = key_to_id_.find(key);
-    if (it == key_to_id_.end()) {
+    const int tid = table_.find_by_key(key);
+    if (tid < 0) {
       out_tier[i] = 2u;
       continue;
     }
-    const ObjectRecord& rec = table_.get(it->second);
+    const ObjectRecord& rec = table_.get(tid);
     if (!rec.has_host_backing()) {
       out_tier[i] = 2u;
     } else {

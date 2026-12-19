@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The device room a decode round's pageable expert stage takes (bind_weights.cpp stage_pageable_decode_experts): the
 // routed expert groups of one MoE layer that the decode plan left in pageable host RAM (HostTier::pageable,
-// planned_host_pageable), each copied to the next 256-byte boundary of one model-wide buffer that every layer of the
+// planned_host_tier == HostTier::pageable), each copied to the next 256-byte boundary of one model-wide buffer that every layer of the
 // round reuses in turn (stream-ordered: a layer's copies follow the previous layer's kernels on the round's stream).
 // The formula is core/interfaces/pageable_stage.h's, the one the planner prices a decode plan's stage by
 // (core/plan/pageable_stage.h).  Plain C++: tested without a GPU (tests/backends/cuda/prefill_resources_test.cpp).

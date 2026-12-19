@@ -27,7 +27,7 @@
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/state_parts.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
-#include "backends/cuda/runtime/vmm_demand.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "ops/vision/ref.h"

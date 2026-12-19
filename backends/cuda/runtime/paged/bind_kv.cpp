@@ -28,13 +28,8 @@ constexpr int kOwnerVisit = FLYX_RES_OWNER_VISIT;
 // The table id of the (kind, owner, part) object, or -1 when the model published none for it.
 int find_plane(const flyx_bmodel* m, ObjectClass kind, int visit, int part, uint64_t session_id = 0) {
   if (!m || !m->paged) return -1;
-  const ObjectTable& table = m->paged->objects();
-  for (size_t i = 0; i < table.size(); ++i) {
-    const ObjectRecord& rec = table.get(int(i));
-    if (rec.kind == kind && rec.owner_kind == kOwnerVisit && rec.owner_index == visit && rec.part == part)
-      return m->paged->session_object(session_id, int(i));
-  }
-  return -1;
+  const int base_id = m->paged->objects().find_by_owner(kind, kOwnerVisit, visit, part);
+  return base_id < 0 ? -1 : m->paged->session_object(session_id, base_id);
 }
 
 std::runtime_error mismatch(const ObjectRecord& rec, const std::string& need) {
@@ -143,12 +138,7 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
 
 bool has_paged_kv_draft(const flyx_bmodel* m) {
   if (!m || !m->paged) return false;
-  const ObjectTable& table = m->paged->objects();
-  for (size_t i = 0; i < table.size(); ++i) {
-    const ObjectRecord& rec = table.get(int(i));
-    if (rec.kind == ObjectClass::kv_draft && rec.owner_kind == kOwnerVisit && rec.va_bytes > 0) return true;
-  }
-  return false;
+  return m->paged->objects().has_backed_va_object(ObjectClass::kv_draft, kOwnerVisit);
 }
 
 PagedKvDraft paged_kv_draft(const flyx_bmodel* m, int visit, int64_t cap, int nkv, int hd, int bits, bool own_layout, uint64_t session_id) {
@@ -598,28 +588,10 @@ void PagedRuntime::release_direct_kv_holds() {
 
 namespace {
 
-// The table id whose fixed VA range contains `ptr` (a scale plane sits inside its data plane's
+// The table id whose pool slot or fixed VA range contains `ptr` (a scale plane sits inside its data plane's
 // object), or -1 (an old-allocation pointer matches nothing). Also yields ptr's offset in the object.
 int find_containing(const ObjectTable& table, const void* ptr, size_t* offset) {
-  if (!ptr) return -1;
-  const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  const auto arena = reinterpret_cast<uintptr_t>(table.stream_arena_ptr());
-  for (size_t i = 0; i < table.size(); ++i) {
-    const ObjectRecord& rec = table.get(int(i));
-    if (rec.is_pool_resident() && arena) {
-      const uintptr_t pbase = arena + rec.resident_pool_offset;
-      if (addr >= pbase && addr < pbase + rec.resident_pool_bytes) {
-        *offset = size_t(addr - pbase);
-        return int(i);
-      }
-    }
-    const auto base = reinterpret_cast<uintptr_t>(rec.device_ptr());
-    if (base && addr >= base && addr < base + rec.va_bytes) {
-      *offset = size_t(addr - base);
-      return int(i);
-    }
-  }
-  return -1;
+  return table.find_device_address(ptr, offset);
 }
 
 }  // namespace
@@ -627,32 +599,25 @@ int find_containing(const ObjectTable& table, const void* ptr, size_t* offset) {
 bool paged_range_mapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes) {
   if (!m || !m->paged || !ptr || bytes == 0) return false;
   const ObjectTable& table = m->paged->objects();
-  const auto addr = reinterpret_cast<uintptr_t>(ptr);
-  const auto arena = reinterpret_cast<uintptr_t>(table.stream_arena_ptr());
-  for (size_t i = 0; i < table.size(); ++i) {
-    const ObjectRecord& rec = table.get(int(i));
-    if (rec.is_pool_resident() && arena) {
-      const uintptr_t pbase = arena + rec.resident_pool_offset;
-      if (addr >= pbase && addr < pbase + rec.resident_pool_bytes) {
-        const size_t off = size_t(addr - pbase);
-        return bytes <= rec.resident_pool_bytes - off;
-      }
-    }
-    const auto base = reinterpret_cast<uintptr_t>(rec.fixed_device_ptr());
-    if (base && addr >= base && addr < base + rec.va_bytes) {
-      const size_t off = size_t(addr - base);
-      return rec.device_range_mapped(off, bytes);
-    }
-  }
-  return false;
+  size_t off = 0;
+  bool in_pool = false;
+  const int id = table.find_device_address(ptr, &off, &in_pool);
+  if (id < 0) return false;
+  const ObjectRecord& rec = table.get(id);
+  if (in_pool) return bytes <= rec.resident_pool_bytes - off;
+  return rec.device_range_mapped(off, bytes);
 }
 
 bool paged_range_unmapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes) {
   if (!m || !m->paged || !ptr || bytes == 0) return false;
+  const ObjectTable& table = m->paged->objects();
   size_t off = 0;
-  const int id = find_containing(m->paged->objects(), ptr, &off);
-  // find_containing matched either the pool slot or the fixed VA; paged_range_mapped tells which pages back it.
-  return id >= 0 && !paged_range_mapped(m, ptr, bytes);
+  bool in_pool = false;
+  const int id = table.find_device_address(ptr, &off, &in_pool);
+  if (id < 0) return false;
+  const ObjectRecord& rec = table.get(id);
+  if (in_pool) return bytes > rec.resident_pool_bytes - off;
+  return !rec.device_range_mapped(off, bytes);
 }
 
 namespace {

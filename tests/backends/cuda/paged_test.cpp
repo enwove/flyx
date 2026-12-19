@@ -18,7 +18,7 @@
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/phase_switch.h"
-#include "backends/cuda/runtime/vmm_demand.h"
+#include "backends/cuda/runtime/paged/pool_buf.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
@@ -1802,7 +1802,7 @@ void test_pageable_stage_pull() {
     d.kind = ObjectClass::dense_weights;
     d.va_bytes = bytes;
     d.bytes = bytes;
-    d.host_pageable = true;
+    d.planned_host_tier = HostTier::pageable;
     const int id = table.add_object(d);
     table.ensure_host_backing(id, bytes, HostTier::pageable);
     auto* buf = reinterpret_cast<uint32_t*>(table.get(id).host_ptr());
@@ -1903,7 +1903,7 @@ void test_pageable_multi_piece_stage_ahead2_and_tier_validation() {
   for (int i = 0; i < int(m.objects.size()); ++i) {
     const int tid = rt.find_object_by_key(m.objects[size_t(i)].key);
     EXPECT(tid >= 0);
-    EXPECT(rt.objects().get(tid).host_pageable == true);
+    EXPECT(rt.objects().get(tid).is_host_pageable() == true);
     rt.objects().ensure_host_backing(tid, piece_bytes, HostTier::pageable);
     uint8_t* buf = rt.objects().get(tid).host_ptr();
     EXPECT(buf != nullptr);
@@ -2252,7 +2252,7 @@ void test_stream_arena_multipiece_pageable_stage_ring() {
     d.kind = ObjectClass::expert_group;
     d.va_bytes = piece_bytes;
     d.bytes = piece_bytes;
-    d.host_pageable = true;
+    d.planned_host_tier = HostTier::pageable;
     const int id = table.add_object(d);
     table.ensure_host_backing(id, piece_bytes, HostTier::pageable);
     auto* buf = reinterpret_cast<uint32_t*>(table.get(id).host_ptr());
@@ -4483,7 +4483,7 @@ void test_m1_pageable_pool_and_packed_tier_arenas() {
     for (int e = 0; e < 4; ++e) {
       table.retier_host_backing(exp_ids[size_t(e)], HostTier::pageable);
       const auto& rec = table.get(exp_ids[size_t(e)]);
-      EXPECT(rec.host_tier == HostTier::pageable && rec.host_pageable == true);
+      EXPECT(rec.host_tier == HostTier::pageable && rec.is_host_pageable());
       EXPECT(rec.host_range_valid(0, exp_bytes));
       EXPECT(rec.host_ptr()[0] == uint8_t(0xA0 + e) && rec.host_ptr()[exp_bytes - 1] == uint8_t(0xA0 + e));
     }
@@ -4530,7 +4530,7 @@ void test_m1_pageable_kv_writeback_stage_pull_and_reload() {
   d.bytes = kv_bytes;
   d.va_bytes = kv_bytes;
   d.persistent = true;
-  d.host_pageable = true;
+  d.planned_host_tier = HostTier::pageable;
   const int kv_id = table.add_object(d);
 
   table.ensure_stream_arena(kv_bytes);
@@ -5424,7 +5424,7 @@ void test_abort_pass_commits_bounced_write_back() {
   d.kind = ObjectClass::expert_group;
   d.va_bytes = g;
   d.bytes = g;
-  d.host_pageable = true;
+  d.planned_host_tier = HostTier::pageable;
   const int o = table.add_object(d);
   table.ensure_host_backing(o, g, HostTier::pageable);
   auto* host = reinterpret_cast<uint32_t*>(table.get(o).host_ptr());
@@ -8966,6 +8966,128 @@ void test_prefill_warm_trim_target_wddm_pressure() {
   EXPECT(prefill_warm_trim_target(created, lent, 100 * kMiB, lent, kGran, 0, 768 * kMiB) == 0);
 }
 
+// Phase R2: verify ObjectTable O(1) owner/key/backed-VA indexes, O(log N) find_device_address parity against
+// linear scan (pool-resident + fixed-VA + grow_device_va), zero-allocation resolve_arena_span (single, multi-span
+// out-of-order, gap, conflicting linear bases), collapsed HostTier state, and sparse release_host_granule_range
+// (pinned + pageable with working-set lock/unlock).
+void test_r2_object_table_indexes_arena_resolve_and_sparse_host_release() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  PageablePool pageable_pool(g);
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false, &pageable_pool);
+
+  EXPECT(!table.has_backed_va_object(ObjectClass::kv_draft, FLYX_RES_OWNER_VISIT));
+  EXPECT(table.find_by_key(0) == -1);
+  EXPECT(table.find_by_key(777) == -1);
+  EXPECT(table.find_by_owner(ObjectClass::kv_exact, FLYX_RES_OWNER_VISIT, 0, 0) == -1);
+
+  ObjectDesc dk;
+  dk.name = "kv_k_v0";
+  dk.kind = ObjectClass::kv_exact;
+  dk.owner_kind = FLYX_RES_OWNER_VISIT;
+  dk.owner_index = 0;
+  dk.part = 0;
+  dk.key = 90001;
+  dk.va_bytes = 6 * g;
+  dk.bytes = 6 * g;
+  dk.persistent = true;
+  dk.planned_host_tier = HostTier::pageable;
+  const int tid_k = table.add_object(dk);
+
+  // Session clone sharing (kind, owner_kind, owner_index, part) with a higher tid must NOT displace template tid.
+  ObjectDesc dk_clone = dk;
+  dk_clone.name = "kv_k_v0_s1";
+  dk_clone.key = 90002;
+  const int tid_k_clone = table.add_object(dk_clone);
+  EXPECT(table.find_by_owner(ObjectClass::kv_exact, FLYX_RES_OWNER_VISIT, 0, 0) == tid_k);
+  EXPECT(table.find_by_key(90001) == tid_k);
+  EXPECT(table.find_by_key(90002) == tid_k_clone);
+  table.set_key(tid_k_clone, 90003);
+  EXPECT(table.find_by_key(90002) == -1 && table.find_by_key(90003) == tid_k_clone);
+  table.set_key(tid_k_clone, 0);
+  EXPECT(table.find_by_key(90003) == -1);
+
+  // kv_draft backed VA tracking (starts 0 VA, becomes backed after grow_device_va).
+  ObjectDesc dd;
+  dd.name = "kv_draft_v0";
+  dd.kind = ObjectClass::kv_draft;
+  dd.owner_kind = FLYX_RES_OWNER_VISIT;
+  dd.owner_index = 0;
+  dd.part = 0;
+  dd.key = 90004;
+  dd.va_bytes = 0;
+  dd.bytes = 0;
+  const int tid_draft = table.add_object(dd);
+  EXPECT(!table.has_backed_va_object(ObjectClass::kv_draft, FLYX_RES_OWNER_VISIT));
+  table.grow_device_va(tid_draft, 2 * g);
+  EXPECT(table.has_backed_va_object(ObjectClass::kv_draft, FLYX_RES_OWNER_VISIT));
+
+  // Verify find_device_address matches linear scan for fixed VA, pool-resident, and unmapped/non-resident arena.
+  table.ensure_stream_arena(4 * g);
+  ObjectDesc dw;
+  dw.name = "pool_weight";
+  dw.kind = ObjectClass::dense_weights;
+  dw.owner_kind = FLYX_RES_OWNER_LAYER;
+  dw.owner_index = 0;
+  dw.part = 0;
+  dw.key = 90005;
+  dw.va_bytes = 3 * g;
+  dw.bytes = 3 * g;
+  const int tid_w = table.add_object(dw);
+  table.bind_resident_pool_range(tid_w, g, 2 * g);
+
+  size_t off = 0;
+  bool in_pool = false;
+  EXPECT(table.find_device_address(table.stream_arena_ptr() + g + 1234, &off, &in_pool) == tid_w);
+  EXPECT(in_pool && off == 1234);
+  EXPECT(table.find_device_address(table.get(tid_draft).fixed_device_ptr() + 512, &off, &in_pool) == tid_draft);
+  EXPECT(!in_pool && off == 512);
+  EXPECT(table.find_device_address(table.stream_arena_ptr() + 64, &off, &in_pool) == -1);
+  table.unbind_resident_pool_range(tid_w);
+
+  // Zero-allocation resolve_arena_span: out-of-order multi-binding linear chain, gap, conflicting linear bases.
+  table.bind_arena_range(tid_w, g, g, 2 * g);   // logical [g, 2g) -> arena [2g, 3g), linear_base = arena + g
+  table.bind_arena_range(tid_w, 0, g, g);       // logical [0, g)  -> arena [g, 2g),  linear_base = arena + g
+  EXPECT(table.device_range_resident_or_bound(tid_w, 0, 2 * g));
+  EXPECT(table.current_device_ptr(tid_w, 0, 2 * g) == table.stream_arena_ptr() + g);
+  EXPECT(table.current_device_ptr(tid_w, g / 2, g) == table.stream_arena_ptr() + g + g / 2);
+  EXPECT(!table.device_range_resident_or_bound(tid_w, 0, 3 * g));  // gap at [2g, 3g)
+  // Bind [2g, 3g) at a non-contiguous arena offset 0 (linear_base = arena - 2g != arena + g): must reject span!
+  table.bind_arena_range(tid_w, 2 * g, g, 0);
+  EXPECT(!table.device_range_resident_or_bound(tid_w, 0, 3 * g));
+  EXPECT(table.device_range_resident_or_bound(tid_w, 2 * g, g));
+  EXPECT(table.current_device_ptr(tid_w, 2 * g, g) == table.stream_arena_ptr());
+  table.clear_all_arena_bindings();
+
+  // Collapsed HostTier state + sparse release_host_granule_range (pageable + working set lock/unlock, then pinned).
+  const auto& rk = table.get(tid_k);
+  EXPECT(rk.host_tier == HostTier::none && rk.planned_host_tier == HostTier::pageable && rk.is_host_pageable());
+  table.ensure_host_backing_range(tid_k, 0, 4 * g);  // selects effective_host_tier() == pageable
+  EXPECT(rk.host_tier == HostTier::pageable && rk.pageable_committed_bytes == 4 * g && !rk.is_host_gpu_accessible());
+  std::memset(rk.host_ptr(), 0x33, g);
+  std::memset(rk.host_ptr() + 3 * g, 0x77, g);
+  table.add_host_valid_range(tid_k, 0, 4 * g);
+  (void)table.lock_pageable_working_set(4 * g);
+  table.release_host_granule_range(tid_k, g, 2 * g);  // decommit middle [g, 3g), unlocking WS, keeping [0, g) & [3g, 4g)
+  EXPECT(rk.pageable_committed_bytes == 2 * g && rk.host_tier == HostTier::pageable);
+  EXPECT(rk.host_range_backed(0, g) && !rk.host_range_backed(g, 2 * g) && rk.host_range_backed(3 * g, g));
+  EXPECT(rk.host_ptr()[0] == 0x33 && rk.host_ptr()[3 * g] == 0x77);
+  table.release_host_backing(tid_k);
+  EXPECT(rk.host_tier == HostTier::none && rk.pageable_committed_bytes == 0);
+
+  table.set_planned_host_tier(tid_k, HostTier::pinned);
+  EXPECT(!rk.is_host_pageable());
+  table.ensure_host_backing_range(tid_k, 0, 3 * g);
+  EXPECT(rk.host_tier == HostTier::pinned && rk.host_mapped_bytes == 3 * g && rk.is_host_gpu_accessible());
+  table.release_host_granule_range(tid_k, g, g);
+  EXPECT(rk.host_mapped_bytes == 2 * g && rk.host_range_backed(0, g) && !rk.host_range_backed(g, g) &&
+         rk.host_range_backed(2 * g, g));
+  table.release_host_backing(tid_k);
+  EXPECT(rk.host_tier == HostTier::none && rk.host_mapped_bytes == 0 && host_pool.lent_bytes() == 0);
+  table.release_all_device();
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -9078,6 +9200,8 @@ int main() {
   run("test_object_va_slab_suballoc_and_grow_coalescing", test_object_va_slab_suballoc_and_grow_coalescing);
   run("test_ple_prefetch_cross_pass_double_buffer", test_ple_prefetch_cross_pass_double_buffer);
   run("test_prefill_warm_trim_target_wddm_pressure", test_prefill_warm_trim_target_wddm_pressure);
+  run("test_r2_object_table_indexes_arena_resolve_and_sparse_host_release",
+      test_r2_object_table_indexes_arena_resolve_and_sparse_host_release);
   {
     // Every pass these tests started took its fences from its fence program (step_executor.h), none refused.
     const flyx::cuda::paged::FencePlanTotals plans = flyx::cuda::paged::fence_plan_process_totals();

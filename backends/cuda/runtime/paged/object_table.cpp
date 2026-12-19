@@ -88,6 +88,305 @@ void check_range(const ObjectRecord& rec, size_t offset, size_t bytes, const cha
   }
 }
 
+// Unified low-level physical-granule backing engine shared across contiguous HostSpanPool arenas,
+// sparse per-object fixed-VA KV/state/device ranges, and the streaming arena.
+struct VmmGranuleBacking {
+  PagePool* pool = nullptr;
+  uintptr_t va_base = 0;
+  std::vector<uint64_t>* handles = nullptr;
+  size_t* backed_bytes = nullptr;
+  bool cpu_access = false;
+  std::vector<uint32_t>* refs = nullptr;
+  std::vector<size_t>* pending_access = nullptr;
+
+  size_t granule() const noexcept { return pool->granule(); }
+};
+
+void vmm_map_slots(VmmGranuleBacking& b, const std::vector<size_t>& sorted_slots, VmmStats* stats, const char* what) {
+  if (sorted_slots.empty()) return;
+  const size_t gran = b.granule();
+  std::vector<uint64_t> fresh;
+  b.pool->acquire_granules(sorted_slots.size(), &fresh, stats);
+  const auto& api = vmm::driver();
+  const int dev = b.pool->device();
+  std::vector<size_t> mapped;
+  mapped.reserve(sorted_slots.size());
+  try {
+    size_t i = 0;
+    while (i < sorted_slots.size()) {
+      const size_t run_start = sorted_slots[i];
+      size_t run_g = 0;
+      while (i < sorted_slots.size() && sorted_slots[i] == run_start + run_g) {
+        const size_t g = sorted_slots[i];
+        const auto t0 = vmm::Clock::now();
+        vmm::check(api.map(b.va_base + g * gran, gran, 0, fresh[i], 0), what);
+        if (stats) {
+          stats->map_calls += 1;
+          stats->map_granules += 1;
+          stats->map_ms += vmm::elapsed_ms(t0);
+        }
+        (*b.handles)[g] = fresh[i];
+        *b.backed_bytes += gran;
+        if (b.pending_access) b.pending_access->push_back(g);
+        mapped.push_back(g);
+        ++run_g;
+        ++i;
+      }
+      if (!b.pending_access) {
+        const auto t0 = vmm::Clock::now();
+        vmm::access(b.va_base + run_start * gran, run_g * gran, dev, b.cpu_access);
+        if (stats) {
+          stats->access_calls += 1;
+          stats->access_granules += run_g;
+          stats->access_ms += vmm::elapsed_ms(t0);
+        }
+      }
+    }
+  } catch (...) {
+    for (size_t slot : mapped) {
+      (void)api.unmap(b.va_base + slot * gran, gran);
+      (*b.handles)[slot] = 0;
+      *b.backed_bytes = *b.backed_bytes >= gran ? (*b.backed_bytes - gran) : 0;
+      if (b.pending_access) {
+        auto& pend = *b.pending_access;
+        pend.erase(std::remove(pend.begin(), pend.end(), slot), pend.end());
+      }
+    }
+    b.pool->give_back(fresh);
+    throw;
+  }
+}
+
+bool vmm_unmap_run(VmmGranuleBacking& b, size_t run_start, size_t run_end, VmmStats* stats, bool strict,
+                   const char* what) {
+  if (!b.va_base || !b.handles || run_end <= run_start) return true;
+  const size_t gran = b.granule();
+  const size_t count = run_end - run_start;
+  const size_t run_bytes = count * gran;
+  std::vector<uint64_t> ret;
+  ret.reserve(count);
+  for (size_t g = run_start; g < run_end && g < b.handles->size(); ++g) {
+    if ((*b.handles)[g]) ret.push_back((*b.handles)[g]);
+  }
+  const auto t0 = vmm::Clock::now();
+  const CUresult rc = vmm::driver().unmap(b.va_base + run_start * gran, run_bytes);
+  if (rc != CUDA_SUCCESS) {
+    // Handles stay recorded and lent whenever cuMemUnmap fails so no still-mapped handle is returned to the pool.
+    if (strict) vmm::check(rc, what);
+    return false;
+  }
+  if (stats) {
+    stats->unmap_calls += 1;
+    stats->unmap_granules += count;
+    stats->unmap_ms += vmm::elapsed_ms(t0);
+  }
+  for (size_t g = run_start; g < run_end && g < b.handles->size(); ++g) {
+    (*b.handles)[g] = 0;
+    if (b.refs && g < b.refs->size()) (*b.refs)[g] = 0;
+  }
+  if (b.pending_access) {
+    auto& pend = *b.pending_access;
+    pend.erase(std::remove_if(pend.begin(), pend.end(), [&](size_t pg) { return pg >= run_start && pg < run_end; }),
+               pend.end());
+  }
+  *b.backed_bytes = *b.backed_bytes >= run_bytes ? (*b.backed_bytes - run_bytes) : 0;
+  if (!ret.empty()) {
+    if (strict) {
+      b.pool->give_back(ret);
+    } else {
+      try {
+        b.pool->give_back(ret);
+      } catch (...) {
+      }
+    }
+  }
+  return true;
+}
+
+size_t vmm_unmap_range(VmmGranuleBacking& b, size_t first_g, size_t end_g, VmmStats* stats, bool strict,
+                       const char* what, size_t max_bytes = std::numeric_limits<size_t>::max()) {
+  if (!b.va_base || !b.handles || max_bytes == 0) return 0;
+  const size_t gran = b.granule();
+  const size_t limit = std::min(end_g, b.handles->size());
+  size_t unmapped = 0;
+  size_t g = first_g;
+  while (g < limit && unmapped < max_bytes) {
+    if (!(*b.handles)[g]) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    const size_t rem_g = (max_bytes == std::numeric_limits<size_t>::max())
+                             ? (limit - g)
+                             : ((max_bytes - unmapped + gran - 1) / gran);
+    while (g < limit && (g - run_start) < rem_g && (*b.handles)[g]) ++g;
+    if (vmm_unmap_run(b, run_start, g, stats, strict, what)) {
+      unmapped += (g - run_start) * gran;
+    }
+  }
+  return unmapped;
+}
+
+void vmm_rollback_unaccessed_slots(VmmGranuleBacking& b, const size_t* slots, size_t count) noexcept {
+  if (!b.va_base || !b.handles || !slots || count == 0) return;
+  const size_t gran = b.granule();
+  const auto& api = vmm::driver();
+  std::vector<uint64_t> rollback;
+  rollback.reserve(count);
+  for (size_t k = 0; k < count; ++k) {
+    const size_t g = slots[k];
+    if (g < b.handles->size() && (*b.handles)[g] != 0) {
+      (void)api.unmap(b.va_base + g * gran, gran);
+      rollback.push_back((*b.handles)[g]);
+      (*b.handles)[g] = 0;
+      *b.backed_bytes = *b.backed_bytes >= gran ? (*b.backed_bytes - gran) : 0;
+    }
+  }
+  if (!rollback.empty()) {
+    try {
+      b.pool->give_back(rollback);
+    } catch (...) {
+    }
+  }
+}
+
+struct PageableGranuleBacking {
+  PageablePool* pool = nullptr;
+  uint8_t* va_base = nullptr;
+  std::vector<uint8_t>* committed = nullptr;
+  std::vector<uint8_t>* ws_locked = nullptr;
+  size_t* backed_bytes = nullptr;
+
+  size_t granule() const noexcept { return pool->granule(); }
+};
+
+void pageable_commit_slots(PageableGranuleBacking& b, const std::vector<size_t>& sorted_slots) {
+  if (sorted_slots.empty()) return;
+  const size_t gran = b.granule();
+  std::vector<std::pair<size_t, size_t>> committed_runs;
+  try {
+    size_t i = 0;
+    while (i < sorted_slots.size()) {
+      const size_t run_start = sorted_slots[i];
+      size_t run_g = 1;
+      while (i + run_g < sorted_slots.size() && sorted_slots[i + run_g] == run_start + run_g) ++run_g;
+      b.pool->commit_range(b.va_base, run_start * gran, run_g * gran);
+      for (size_t s = run_start; s < run_start + run_g; ++s) (*b.committed)[s] = 1;
+      *b.backed_bytes += run_g * gran;
+      committed_runs.push_back({run_start, run_g});
+      i += run_g;
+    }
+  } catch (...) {
+    for (const auto& [rs, rg] : committed_runs) {
+      b.pool->decommit_range(b.va_base, rs * gran, rg * gran);
+      for (size_t s = rs; s < rs + rg; ++s) (*b.committed)[s] = 0;
+      *b.backed_bytes = *b.backed_bytes >= rg * gran ? (*b.backed_bytes - rg * gran) : 0;
+    }
+    throw;
+  }
+}
+
+void pageable_unlock_ws_range(PageableGranuleBacking& b, size_t first_g, size_t end_g) noexcept {
+  if (!b.va_base || !b.ws_locked) return;
+  const size_t gran = b.granule();
+  const size_t limit = std::min(end_g, b.ws_locked->size());
+  size_t u = first_g;
+  while (u < limit) {
+    if (!(*b.ws_locked)[u]) {
+      ++u;
+      continue;
+    }
+    const size_t u0 = u;
+    while (u < limit && (*b.ws_locked)[u]) {
+      (*b.ws_locked)[u] = 0;
+      ++u;
+    }
+    unlock_working_set_range(b.va_base + u0 * gran, (u - u0) * gran);
+  }
+}
+
+size_t pageable_decommit_range(PageableGranuleBacking& b, size_t first_g, size_t end_g,
+                               size_t max_bytes = std::numeric_limits<size_t>::max()) noexcept {
+  if (!b.va_base || !b.committed || max_bytes == 0) return 0;
+  const size_t gran = b.granule();
+  const size_t limit = std::min(end_g, b.committed->size());
+  size_t decommitted = 0;
+  size_t g = first_g;
+  while (g < limit && decommitted < max_bytes) {
+    if (!(*b.committed)[g]) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    const size_t rem_g = (max_bytes == std::numeric_limits<size_t>::max())
+                             ? (limit - g)
+                             : ((max_bytes - decommitted + gran - 1) / gran);
+    while (g < limit && (g - run_start) < rem_g && (*b.committed)[g]) {
+      (*b.committed)[g] = 0;
+      ++g;
+    }
+    pageable_unlock_ws_range(b, run_start, g);
+    const size_t run_bytes = (g - run_start) * gran;
+    b.pool->decommit_range(b.va_base, run_start * gran, run_bytes);
+    *b.backed_bytes = *b.backed_bytes >= run_bytes ? (*b.backed_bytes - run_bytes) : 0;
+    decommitted += run_bytes;
+  }
+  return decommitted;
+}
+
+void pageable_lock_working_set(PageableGranuleBacking& b, size_t& locked, size_t lock_budget) {
+  if (!b.va_base || !b.committed || !b.ws_locked) return;
+  const size_t gran = b.granule();
+  size_t g = 0;
+  while (g < b.committed->size() && locked + gran <= lock_budget) {
+    if (!(*b.committed)[g] || (*b.ws_locked)[g]) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    while (g < b.committed->size() && (*b.committed)[g] && !(*b.ws_locked)[g] &&
+           locked + (g - run_start + 1) * gran <= lock_budget) {
+      ++g;
+    }
+    const size_t run_bytes = (g - run_start) * gran;
+    if (run_bytes > 0 && lock_working_set_range(b.va_base + run_start * gran, run_bytes)) {
+      for (size_t s = run_start; s < g; ++s) (*b.ws_locked)[s] = 1;
+      locked += run_bytes;
+    } else {
+      return;
+    }
+  }
+}
+
+template <class Vec, class Fn>
+void for_each_backed_run(uintptr_t va_base, size_t gran, const Vec& slots, Fn&& fn) {
+  if (!va_base || gran == 0) return;
+  size_t g = 0;
+  while (g < slots.size()) {
+    if (!slots[g]) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    while (g < slots.size() && slots[g]) ++g;
+    fn(reinterpret_cast<const uint8_t*>(va_base + run_start * gran), (g - run_start) * gran);
+  }
+}
+
+template <class Vec>
+size_t count_idle_span_bytes(const HostSpanPool* pool, size_t gran, size_t backed_bytes, const Vec& slots) noexcept {
+  if (!pool || backed_bytes == 0 || gran == 0) return 0;
+  size_t idle = 0;
+  for (const auto& [lo, len] : pool->free_spans()) {
+    const size_t g0 = (lo + gran - 1) / gran;
+    const size_t g1 = (lo + len) / gran;
+    for (size_t g = g0; g < g1 && g < slots.size(); ++g) {
+      if (slots[g] != 0) idle += gran;
+    }
+  }
+  return idle;
+}
+
 }  // namespace
 
 const char* object_class_scope(ObjectClass kind) {
@@ -170,23 +469,13 @@ ObjectTable::ObjectTable(PagePool& device_pool, PagePool& host_pool, bool regist
 
 ObjectTable::~ObjectTable() {
   const auto& api = vmm::driver();
-  const size_t gran = device_pool_.granule();
   if (stream_arena_audit_token_) audit::dynamic_drop(stream_arena_audit_token_.get());
   if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
-    const size_t mapped_g = stream_arena_mapped_bytes_ / gran;
-    api.unmap(stream_arena_va_, stream_arena_mapped_bytes_);
-    std::vector<uint64_t> ret;
-    ret.reserve(mapped_g);
-    for (size_t g = 0; g < mapped_g && g < stream_arena_granules_.size(); ++g) {
-      if (stream_arena_granules_[g]) ret.push_back(stream_arena_granules_[g]);
-    }
+    VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
+                         /*cpu_access=*/false, nullptr, nullptr};
+    (void)vmm_unmap_range(sb, 0, stream_arena_granules_.size(), nullptr, /*strict=*/false, "destroying streaming arena");
     stream_arena_granules_.clear();
-    stream_arena_mapped_bytes_ = 0;
     stream_arena_live_bytes_ = 0;
-    try {
-      device_pool_.give_back(ret);
-    } catch (...) {
-    }
   }
   if (stream_arena_va_ && stream_arena_va_bytes_ > 0) {
     api.free_va(stream_arena_va_, stream_arena_va_bytes_);
@@ -200,27 +489,9 @@ ObjectTable::~ObjectTable() {
     if (!rec.active) continue;
     // Unmap all mapped device granule runs and return each run's handles right after its unmap.
     if (rec.device_va && rec.mapped_bytes > 0) {
-      size_t g = 0;
-      while (g < rec.device_granules.size()) {
-        if (!rec.device_granules[g]) {
-          ++g;
-          continue;
-        }
-        const size_t run_start = g;
-        std::vector<uint64_t> run_ret;
-        while (g < rec.device_granules.size() && rec.device_granules[g]) {
-          run_ret.push_back(rec.device_granules[g]);
-          rec.device_granules[g] = 0;
-          rec.device_refs[g] = 0;
-          ++g;
-        }
-        api.unmap(rec.device_va + run_start * gran, (g - run_start) * gran);
-        try {
-          device_pool_.give_back(run_ret);
-        } catch (...) {
-        }
-      }
-      rec.mapped_bytes = 0;
+      VmmGranuleBacking db{&device_pool_, rec.device_va, &rec.device_granules, &rec.mapped_bytes,
+                           /*cpu_access=*/false, &rec.device_refs, nullptr};
+      (void)vmm_unmap_range(db, 0, rec.device_granules.size(), nullptr, /*strict=*/false, "destroying device pages");
     }
     if (rec.device_va && rec.va_bytes > 0) {
       free_object_va(rec.device_va, rec.va_bytes);
@@ -228,26 +499,9 @@ ObjectTable::~ObjectTable() {
     }
     // Unmap all mapped pinned host granule runs and return each run's handles right after its unmap.
     if (rec.host_va && rec.host_mapped_bytes > 0) {
-      size_t g = 0;
-      while (g < rec.host_granules.size()) {
-        if (!rec.host_granules[g]) {
-          ++g;
-          continue;
-        }
-        const size_t run_start = g;
-        std::vector<uint64_t> run_ret;
-        while (g < rec.host_granules.size() && rec.host_granules[g]) {
-          run_ret.push_back(rec.host_granules[g]);
-          rec.host_granules[g] = 0;
-          ++g;
-        }
-        api.unmap(rec.host_va + run_start * gran, (g - run_start) * gran);
-        try {
-          host_pool_.give_back(run_ret);
-        } catch (...) {
-        }
-      }
-      rec.host_mapped_bytes = 0;
+      VmmGranuleBacking hb{&host_pool_, rec.host_va, &rec.host_granules, &rec.host_mapped_bytes,
+                           /*cpu_access=*/true, nullptr, nullptr};
+      (void)vmm_unmap_range(hb, 0, rec.host_granules.size(), nullptr, /*strict=*/false, "destroying pinned host pages");
     }
     if (rec.host_va && rec.va_bytes > 0) {
       free_object_va(rec.host_va, rec.va_bytes);
@@ -376,10 +630,9 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.key = desc.key;
     rec.slices = std::max(desc.slices, 1);
     rec.persistent = desc.persistent;
-    rec.host_pageable = desc.host_pageable;
     rec.host_tier = HostTier::none;
+    rec.planned_host_tier = desc.planned_host_tier;
     rec.release_host_on_move = desc.release_host_on_move;
-    rec.planned_host_pageable = desc.planned_host_pageable;
     rec.compute_target = desc.compute_target;
     rec.va_bytes = va_bytes;
     rec.logical_bytes = desc.bytes;
@@ -402,8 +655,38 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.map_mode = DeviceMapMode::none;
     rec.host_valid.clear();
     rec.dirty_ranges.clear();
+    bool counted_va = false;
     register_audit_for(id);
+    try {
+      if (rec.key != 0) key_index_.emplace(rec.key, id);
+      if (rec.va_bytes > 0) {
+        if (rec.device_va) device_va_index_[rec.device_va] = id;
+        backed_va_counts_[KindOwnerKey{rec.kind, rec.owner_kind}] += 1;
+        counted_va = true;
+      }
+      const OwnerKey ok{rec.kind, rec.owner_kind, rec.owner_index, rec.part};
+      auto [oit, oins] = owner_index_.emplace(ok, id);
+      if (!oins && id < oit->second) oit->second = id;
+    } catch (...) {
+      if (counted_va) {
+        auto bit = backed_va_counts_.find(KindOwnerKey{rec.kind, rec.owner_kind});
+        if (bit != backed_va_counts_.end() && bit->second > 0) --bit->second;
+      }
+      if (reserved_va) {
+        const auto dit = device_va_index_.find(reserved_va);
+        if (dit != device_va_index_.end() && dit->second == id) device_va_index_.erase(dit);
+      }
+      if (rec.key != 0) {
+        const auto kit = key_index_.find(rec.key);
+        if (kit != key_index_.end() && kit->second == id) key_index_.erase(kit);
+      }
+      throw;
+    }
   } catch (...) {
+    if (size_t(id) < audit_tokens_.size() && audit_tokens_[size_t(id)]) {
+      audit::dynamic_drop(audit_tokens_[size_t(id)].get());
+      audit_tokens_[size_t(id)].reset();
+    }
     if (reserved_va && va_bytes > 0) free_object_va(reserved_va, va_bytes);
     rec = ObjectRecord{};
     throw;
@@ -421,6 +704,7 @@ void ObjectTable::grow_device_va(int id, size_t new_va_bytes) {
                            "' has mapped pages; growing its VA reservation is only valid between passes");
   }
   if (rec.device_va && rec.va_bytes > 0) {
+    device_va_index_.erase(rec.device_va);
     free_object_va(rec.device_va, rec.va_bytes);
     rec.device_va = 0;
   }
@@ -432,6 +716,10 @@ void ObjectTable::grow_device_va(int id, size_t new_va_bytes) {
     PageablePool::free_va(rec.pageable_va, rec.pageable_va_bytes);
     rec.pageable_va = nullptr;
     rec.pageable_va_bytes = 0;
+  }
+  if (rec.va_bytes > 0) {
+    auto it = backed_va_counts_.find(KindOwnerKey{rec.kind, rec.owner_kind});
+    if (it != backed_va_counts_.end() && it->second > 0) --it->second;
   }
   rec.va_bytes = 0;
   rec.device_granules.clear();
@@ -446,8 +734,15 @@ void ObjectTable::grow_device_va(int id, size_t new_va_bytes) {
     rec.host_granules.assign(rounded / gran, 0);
     rec.pageable_granules.assign(rounded / gran, 0);
     rec.pageable_ws_locked.assign(rounded / gran, 0);
+    if (rounded > 0) {
+      backed_va_counts_[KindOwnerKey{rec.kind, rec.owner_kind}] += 1;
+      if (new_device_va) device_va_index_[new_device_va] = id;
+    }
   } catch (...) {
-    if (new_device_va && rounded > 0) free_object_va(new_device_va, rounded);
+    if (new_device_va && rounded > 0) {
+      device_va_index_.erase(new_device_va);
+      free_object_va(new_device_va, rounded);
+    }
     throw;
   }
   rec.va_bytes = rounded;
@@ -462,17 +757,68 @@ void ObjectTable::set_logical_bytes(int id, size_t bytes) {
   rec.logical_bytes = bytes;
 }
 
-void ObjectTable::set_host_pageable(int id, bool host_pageable) { get(id).host_pageable = host_pageable; }
-
 void ObjectTable::set_release_host_on_move(int id, bool release_host_on_move) {
   get(id).release_host_on_move = release_host_on_move;
 }
 
-void ObjectTable::set_planned_host_pageable(int id, int8_t planned_host_pageable) {
-  get(id).planned_host_pageable = planned_host_pageable;
-}
+void ObjectTable::set_planned_host_tier(int id, HostTier tier) { get(id).planned_host_tier = tier; }
 
 void ObjectTable::set_compute_target(int id, int8_t compute_target) { get(id).compute_target = compute_target; }
+
+void ObjectTable::set_key(int id, uint64_t key) {
+  auto& rec = get(id);
+  if (rec.key == key) return;
+  if (rec.key != 0) {
+    const auto it = key_index_.find(rec.key);
+    if (it != key_index_.end() && it->second == id) key_index_.erase(it);
+  }
+  rec.key = key;
+  if (key != 0) key_index_[key] = id;
+}
+
+int ObjectTable::find_by_key(uint64_t key) const noexcept {
+  if (key == 0) return -1;
+  const auto it = key_index_.find(key);
+  return it == key_index_.end() ? -1 : it->second;
+}
+
+int ObjectTable::find_by_owner(ObjectClass kind, int owner_kind, int owner_index, int part) const noexcept {
+  const auto it = owner_index_.find(OwnerKey{kind, owner_kind, owner_index, part});
+  return it == owner_index_.end() ? -1 : it->second;
+}
+
+bool ObjectTable::has_backed_va_object(ObjectClass kind, int owner_kind) const noexcept {
+  const auto it = backed_va_counts_.find(KindOwnerKey{kind, owner_kind});
+  return it != backed_va_counts_.end() && it->second > 0;
+}
+
+int ObjectTable::find_device_address(const void* ptr, size_t* out_offset, bool* out_in_pool) const noexcept {
+  if (!ptr) return -1;
+  const auto addr = reinterpret_cast<uintptr_t>(ptr);
+  if (stream_arena_va_ && addr >= stream_arena_va_ && addr < stream_arena_va_ + stream_arena_va_bytes_) {
+    const size_t pool_off = size_t(addr - stream_arena_va_);
+    auto it = pool_spans_.upper_bound(pool_off);
+    if (it != pool_spans_.begin()) {
+      --it;
+      if (it->second.is_resident && pool_off < it->second.end) {
+        if (out_offset) *out_offset = pool_off - it->first;
+        if (out_in_pool) *out_in_pool = true;
+        return it->second.id;
+      }
+    }
+  }
+  auto it = device_va_index_.upper_bound(addr);
+  if (it != device_va_index_.begin()) {
+    --it;
+    const auto& rec = objects_[size_t(it->second)];
+    if (rec.active && addr >= it->first && addr < it->first + rec.va_bytes) {
+      if (out_offset) *out_offset = size_t(addr - it->first);
+      if (out_in_pool) *out_in_pool = false;
+      return it->second;
+    }
+  }
+  return -1;
+}
 
 bool ObjectTable::uses_host_span_pool(const ObjectRecord& rec) noexcept {
   return rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::kv_draft &&
@@ -544,69 +890,35 @@ void ObjectTable::ensure_span_arena_initialized(HostTier tier, size_t min_bytes)
       if (cap < std::numeric_limits<size_t>::max() && host_pool_.lent_bytes() + bytes > cap) {
         (void)reclaim_interior_free_granules(a, (host_pool_.lent_bytes() + bytes) - cap, a.active_stats);
       }
-      std::vector<uint64_t> fresh;
-      host_pool_.acquire_granules(1, &fresh, a.active_stats);
-      const uint64_t h = fresh[0];
-      try {
-        const auto t0 = vmm::Clock::now();
-        vmm::check(vmm::driver().map(a.va_base + offset, bytes, 0, h, 0), "mapping pinned host span pool");
-        if (a.active_stats) {
-          a.active_stats->map_calls += 1;
-          a.active_stats->map_granules += 1;
-          a.active_stats->map_ms += vmm::elapsed_ms(t0);
-        }
-      } catch (...) {
-        host_pool_.give_back(fresh);
-        throw;
-      }
-      a.pinned_handles[g] = h;
-      a.backed_bytes += bytes;
-      a.pending_access_granules.push_back(g);
+      VmmGranuleBacking vb{&host_pool_, a.va_base, &a.pinned_handles, &a.backed_bytes, /*cpu_access=*/true, nullptr,
+                           &a.pending_access_granules};
+      vmm_map_slots(vb, {g}, a.active_stats, "mapping pinned host span pool");
       return true;
     }
     const size_t pcap = pageable_pool_->cap_bytes();
     if (pcap < std::numeric_limits<size_t>::max() && pageable_pool_->created_bytes() + bytes > pcap) {
       (void)reclaim_interior_free_granules(a, (pageable_pool_->created_bytes() + bytes) - pcap, nullptr);
     }
-    pageable_pool_->commit_range(reinterpret_cast<uint8_t*>(a.va_base), offset, bytes);
-    a.pageable_committed[g] = 1;
-    a.backed_bytes += bytes;
+    PageableGranuleBacking pb{pageable_pool_, reinterpret_cast<uint8_t*>(a.va_base), &a.pageable_committed,
+                              &a.pageable_ws_locked, &a.backed_bytes};
+    pageable_commit_slots(pb, {g});
     return true;
   };
-  backing.unmap_chunk = [this, tier](size_t offset, size_t bytes) {
+  backing.unmap_chunk = [this, tier](size_t offset, size_t /*bytes*/) {
     HostSpanArena& a = span_arena_for(tier);
     const size_t g = offset / a.granule;
     if (tier == HostTier::pinned) {
       if (g >= a.pinned_handles.size() || !a.pinned_handles[g]) return;
-      const uint64_t h = a.pinned_handles[g];
-      const auto t0 = vmm::Clock::now();
-      // A failed unmap leaves the granule mapped: its handle stays recorded and counted (map_chunk reuses it), never
-      // given back while still mapped nor dropped from the pool's lent handles.
-      if (vmm::driver().unmap(a.va_base + offset, bytes) != CUDA_SUCCESS) return;
-      a.pinned_handles[g] = 0;
-      auto& pend = a.pending_access_granules;
-      pend.erase(std::remove(pend.begin(), pend.end(), g), pend.end());
-      if (a.active_stats) {
-        a.active_stats->unmap_calls += 1;
-        a.active_stats->unmap_granules += 1;
-        a.active_stats->unmap_ms += vmm::elapsed_ms(t0);
-      }
-      a.backed_bytes = a.backed_bytes >= bytes ? (a.backed_bytes - bytes) : 0;
-      std::vector<uint64_t> ret = {h};
-      try {
-        host_pool_.give_back(ret);
-      } catch (...) {
-      }
+      VmmGranuleBacking vb{&host_pool_, a.va_base, &a.pinned_handles, &a.backed_bytes, /*cpu_access=*/true, nullptr,
+                           &a.pending_access_granules};
+      // A failed unmap leaves the granule mapped: its handle stays recorded and counted (map_chunk reuses it).
+      (void)vmm_unmap_run(vb, g, g + 1, a.active_stats, /*strict=*/false, "unmapping pinned host span pool");
       return;
     }
     if (g >= a.pageable_committed.size() || !a.pageable_committed[g]) return;
-    if (g < a.pageable_ws_locked.size() && a.pageable_ws_locked[g]) {
-      unlock_working_set_range(reinterpret_cast<uint8_t*>(a.va_base + offset), bytes);
-      a.pageable_ws_locked[g] = 0;
-    }
-    a.pageable_committed[g] = 0;
-    pageable_pool_->decommit_range(reinterpret_cast<uint8_t*>(a.va_base), offset, bytes);
-    a.backed_bytes = a.backed_bytes >= bytes ? (a.backed_bytes - bytes) : 0;
+    PageableGranuleBacking pb{pageable_pool_, reinterpret_cast<uint8_t*>(a.va_base), &a.pageable_committed,
+                              &a.pageable_ws_locked, &a.backed_bytes};
+    (void)pageable_decommit_range(pb, g, g + 1);
   };
   arena.pool = std::make_unique<HostSpanPool>(std::move(backing));
 }
@@ -634,37 +946,9 @@ void ObjectTable::ensure_span_granules_backed(HostSpanArena& arena, const std::v
     if (cap < std::numeric_limits<size_t>::max() && host_pool_.lent_bytes() + need_bytes > cap) {
       (void)reclaim_interior_free_granules(arena, (host_pool_.lent_bytes() + need_bytes) - cap, stats);
     }
-    std::vector<uint64_t> fresh;
-    host_pool_.acquire_granules(missing.size(), &fresh, stats);
-    const auto& api = vmm::driver();
-    std::vector<size_t> mapped;
-    mapped.reserve(missing.size());
-    try {
-      for (size_t i = 0; i < missing.size(); ++i) {
-        const size_t g = missing[i];
-        const auto t0 = vmm::Clock::now();
-        vmm::check(api.map(arena.va_base + g * gran, gran, 0, fresh[i], 0), "remapping pinned host span granule");
-        if (stats) {
-          stats->map_calls += 1;
-          stats->map_granules += 1;
-          stats->map_ms += vmm::elapsed_ms(t0);
-        }
-        arena.pinned_handles[g] = fresh[i];
-        arena.backed_bytes += gran;
-        arena.pending_access_granules.push_back(g);
-        mapped.push_back(g);
-      }
-    } catch (...) {
-      for (size_t g : mapped) {
-        (void)api.unmap(arena.va_base + g * gran, gran);
-        arena.pinned_handles[g] = 0;
-        arena.backed_bytes = arena.backed_bytes >= gran ? (arena.backed_bytes - gran) : 0;
-        auto& pend = arena.pending_access_granules;
-        pend.erase(std::remove(pend.begin(), pend.end(), g), pend.end());
-      }
-      host_pool_.give_back(fresh);
-      throw;
-    }
+    VmmGranuleBacking vb{&host_pool_, arena.va_base, &arena.pinned_handles, &arena.backed_bytes, /*cpu_access=*/true,
+                         nullptr, &arena.pending_access_granules};
+    vmm_map_slots(vb, missing, stats, "remapping pinned host span granule");
     return;
   }
 
@@ -673,27 +957,9 @@ void ObjectTable::ensure_span_granules_backed(HostSpanArena& arena, const std::v
   if (pcap < std::numeric_limits<size_t>::max() && pageable_pool_->created_bytes() + pneed > pcap) {
     (void)reclaim_interior_free_granules(arena, (pageable_pool_->created_bytes() + pneed) - pcap, nullptr);
   }
-  std::vector<std::pair<size_t, size_t>> committed_runs;
-  try {
-    size_t i = 0;
-    while (i < missing.size()) {
-      const size_t run_start = missing[i];
-      size_t run_g = 1;
-      while (i + run_g < missing.size() && missing[i + run_g] == run_start + run_g) ++run_g;
-      pageable_pool_->commit_range(reinterpret_cast<uint8_t*>(arena.va_base), run_start * gran, run_g * gran);
-      for (size_t s = run_start; s < run_start + run_g; ++s) arena.pageable_committed[s] = 1;
-      arena.backed_bytes += run_g * gran;
-      committed_runs.push_back({run_start, run_g});
-      i += run_g;
-    }
-  } catch (...) {
-    for (const auto& [rs, rg] : committed_runs) {
-      pageable_pool_->decommit_range(reinterpret_cast<uint8_t*>(arena.va_base), rs * gran, rg * gran);
-      for (size_t s = rs; s < rs + rg; ++s) arena.pageable_committed[s] = 0;
-      arena.backed_bytes = arena.backed_bytes >= rg * gran ? (arena.backed_bytes - rg * gran) : 0;
-    }
-    throw;
-  }
+  PageableGranuleBacking pb{pageable_pool_, reinterpret_cast<uint8_t*>(arena.va_base), &arena.pageable_committed,
+                            &arena.pageable_ws_locked, &arena.backed_bytes};
+  pageable_commit_slots(pb, missing);
 }
 
 void ObjectTable::flush_pending_pinned_access(VmmStats* stats, std::vector<PinnedAccessRange>* out_deferred) {
@@ -725,25 +991,9 @@ void ObjectTable::flush_pending_pinned_access(VmmStats* stats, std::vector<Pinne
   } catch (...) {
     // Unmap and return every granule in pend[i..end) whose vmm::access() did not succeed so no granule in
     // pinned_handles[] is ever left mapped without host+device access permissions (PROT_NONE leak).
-    const auto& api = vmm::driver();
-    std::vector<uint64_t> rollback;
-    rollback.reserve(pend.size() - i);
-    for (size_t k = i; k < pend.size(); ++k) {
-      const size_t g = pend[k];
-      if (g < pinned_span_.pinned_handles.size() && pinned_span_.pinned_handles[g] != 0) {
-        (void)api.unmap(pinned_span_.va_base + g * gran, gran);
-        rollback.push_back(pinned_span_.pinned_handles[g]);
-        pinned_span_.pinned_handles[g] = 0;
-        pinned_span_.backed_bytes =
-            pinned_span_.backed_bytes >= gran ? (pinned_span_.backed_bytes - gran) : 0;
-      }
-    }
-    if (!rollback.empty()) {
-      try {
-        host_pool_.give_back(rollback);
-      } catch (...) {
-      }
-    }
+    VmmGranuleBacking vb{&host_pool_, pinned_span_.va_base, &pinned_span_.pinned_handles, &pinned_span_.backed_bytes,
+                         /*cpu_access=*/true, nullptr, nullptr};
+    vmm_rollback_unaccessed_slots(vb, pend.data() + i, pend.size() - i);
     pend.clear();
     throw;
   }
@@ -756,90 +1006,26 @@ size_t ObjectTable::reclaim_interior_free_granules(HostSpanArena& arena, size_t 
   size_t reclaimed = 0;
   const auto& free_map = arena.pool->free_spans();
   if (arena.tier == HostTier::pinned) {
-    const auto& api = vmm::driver();
+    VmmGranuleBacking vb{&host_pool_, arena.va_base, &arena.pinned_handles, &arena.backed_bytes, /*cpu_access=*/true,
+                         nullptr, &arena.pending_access_granules};
     for (const auto& [lo, len] : free_map) {
       if (reclaimed >= need_bytes) break;
       const size_t g_lo = (lo + gran - 1) / gran;
       const size_t g_hi = (lo + len) / gran;
-      size_t g = g_lo;
-      while (g < g_hi && g < arena.pinned_handles.size() && reclaimed < need_bytes) {
-        if (!arena.pinned_handles[g]) {
-          ++g;
-          continue;
-        }
-        const size_t run_start = g;
-        const size_t rem_g = (need_bytes == std::numeric_limits<size_t>::max())
-                                 ? (g_hi - g)
-                                 : ((need_bytes - reclaimed + gran - 1) / gran);
-        std::vector<uint64_t> ret;
-        while (g < g_hi && g < arena.pinned_handles.size() && ret.size() < rem_g && arena.pinned_handles[g]) {
-          ret.push_back(arena.pinned_handles[g]);
-          ++g;
-        }
-        const size_t run_g = g - run_start;
-        const size_t run_bytes = run_g * gran;
-        const auto t0 = vmm::Clock::now();
-        // Handles leave the arena only once their run is unmapped: a failed unmap keeps them mapped and recorded.
-        if (api.unmap(arena.va_base + run_start * gran, run_bytes) == CUDA_SUCCESS) {
-          for (size_t r = run_start; r < g; ++r) arena.pinned_handles[r] = 0;
-          auto& pend = arena.pending_access_granules;
-          pend.erase(std::remove_if(pend.begin(), pend.end(), [&](size_t pg) { return pg >= run_start && pg < g; }),
-                     pend.end());
-          if (stats) {
-            stats->unmap_calls += 1;
-            stats->unmap_granules += run_g;
-            stats->unmap_ms += vmm::elapsed_ms(t0);
-          }
-          arena.backed_bytes = arena.backed_bytes >= run_bytes ? (arena.backed_bytes - run_bytes) : 0;
-          reclaimed += run_bytes;
-          try {
-            host_pool_.give_back(ret);
-          } catch (...) {
-          }
-        }
-      }
+      const size_t rem = need_bytes == std::numeric_limits<size_t>::max() ? need_bytes : (need_bytes - reclaimed);
+      reclaimed += vmm_unmap_range(vb, g_lo, g_hi, stats, /*strict=*/false, "reclaiming pinned host span granule", rem);
     }
     return reclaimed;
   }
 
+  PageableGranuleBacking pb{pageable_pool_, reinterpret_cast<uint8_t*>(arena.va_base), &arena.pageable_committed,
+                            &arena.pageable_ws_locked, &arena.backed_bytes};
   for (const auto& [lo, len] : free_map) {
     if (reclaimed >= need_bytes) break;
     const size_t g_lo = (lo + gran - 1) / gran;
     const size_t g_hi = (lo + len) / gran;
-    size_t g = g_lo;
-    while (g < g_hi && g < arena.pageable_committed.size() && reclaimed < need_bytes) {
-      if (!arena.pageable_committed[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      const size_t rem_g = (need_bytes == std::numeric_limits<size_t>::max())
-                               ? (g_hi - g)
-                               : ((need_bytes - reclaimed + gran - 1) / gran);
-      size_t run_g = 0;
-      while (g < g_hi && g < arena.pageable_committed.size() && run_g < rem_g && arena.pageable_committed[g]) {
-        arena.pageable_committed[g] = 0;
-        ++g;
-        ++run_g;
-      }
-      size_t u = run_start;
-      while (u < g) {
-        if (!arena.pageable_ws_locked[u]) {
-          ++u;
-          continue;
-        }
-        const size_t u0 = u;
-        while (u < g && arena.pageable_ws_locked[u]) {
-          arena.pageable_ws_locked[u] = 0;
-          ++u;
-        }
-        unlock_working_set_range(reinterpret_cast<uint8_t*>(arena.va_base + u0 * gran), (u - u0) * gran);
-      }
-      const size_t run_bytes = run_g * gran;
-      pageable_pool_->decommit_range(reinterpret_cast<uint8_t*>(arena.va_base), run_start * gran, run_bytes);
-      arena.backed_bytes = arena.backed_bytes >= run_bytes ? (arena.backed_bytes - run_bytes) : 0;
-      reclaimed += run_bytes;
-    }
+    const size_t rem = need_bytes == std::numeric_limits<size_t>::max() ? need_bytes : (need_bytes - reclaimed);
+    reclaimed += pageable_decommit_range(pb, g_lo, g_hi, rem);
   }
   return reclaimed;
 }
@@ -985,13 +1171,12 @@ void ObjectTable::ensure_pageable_backing_range(ObjectRecord& rec, size_t offset
     rec.pageable_granules.resize(rec.va_bytes / gran, 0);
     rec.pageable_ws_locked.resize(rec.va_bytes / gran, 0);
   }
-  size_t need_g = 0;
+  std::vector<size_t> missing;
   for (size_t g = first_g; g < end_g; ++g) {
-    if (!rec.pageable_granules[g]) ++need_g;
+    if (!rec.pageable_granules[g]) missing.push_back(g);
   }
-  if (need_g == 0) {
+  if (missing.empty()) {
     rec.host_tier = HostTier::pageable;
-    rec.host_pageable = true;
     return;
   }
   if (!rec.pageable_va) {
@@ -1000,68 +1185,26 @@ void ObjectTable::ensure_pageable_backing_range(ObjectRecord& rec, size_t offset
   }
   const size_t cap = pageable_pool_->cap_bytes();
   const size_t created = pageable_pool_->created_bytes();
-  if (cap < std::numeric_limits<size_t>::max() && created + need_g * gran > cap) {
-    reclaim_host_span_pool(HostTier::pageable, (created + need_g * gran) - cap);
+  const size_t need_bytes = missing.size() * gran;
+  if (cap < std::numeric_limits<size_t>::max() && created + need_bytes > cap) {
+    reclaim_host_span_pool(HostTier::pageable, (created + need_bytes) - cap);
   }
-  std::vector<std::pair<size_t, size_t>> committed_runs;
-  try {
-    size_t g = first_g;
-    while (g < end_g) {
-      if (rec.pageable_granules[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      while (g < end_g && !rec.pageable_granules[g]) ++g;
-      const size_t run_g = g - run_start;
-      pageable_pool_->commit_range(rec.pageable_va, run_start * gran, run_g * gran);
-      for (size_t s = run_start; s < g; ++s) rec.pageable_granules[s] = 1;
-      committed_runs.push_back({run_start, run_g});
-      rec.pageable_committed_bytes += run_g * gran;
-    }
-  } catch (...) {
-    for (const auto& [rs, rg] : committed_runs) {
-      pageable_pool_->decommit_range(rec.pageable_va, rs * gran, rg * gran);
-      for (size_t s = rs; s < rs + rg; ++s) rec.pageable_granules[s] = 0;
-      rec.pageable_committed_bytes =
-          rec.pageable_committed_bytes >= rg * gran ? (rec.pageable_committed_bytes - rg * gran) : 0;
-    }
-    throw;
-  }
+  PageableGranuleBacking pb{pageable_pool_, rec.pageable_va, &rec.pageable_granules, &rec.pageable_ws_locked,
+                            &rec.pageable_committed_bytes};
+  pageable_commit_slots(pb, missing);
   rec.host_tier = HostTier::pageable;
-  rec.host_pageable = true;
 }
 
 void ObjectTable::release_pageable_backing(ObjectRecord& rec) noexcept {
   if (!rec.pageable_va || rec.pageable_committed_bytes == 0) return;
-  const size_t gran = pageable_pool_->granule();
-  size_t g = 0;
-  while (g < rec.pageable_granules.size()) {
-    if (!rec.pageable_granules[g]) {
-      ++g;
-      continue;
-    }
-    const size_t run_start = g;
-    while (g < rec.pageable_granules.size() && rec.pageable_granules[g]) {
-      if (g < rec.pageable_ws_locked.size() && rec.pageable_ws_locked[g]) {
-        unlock_working_set_range(rec.pageable_va + g * gran, gran);
-        rec.pageable_ws_locked[g] = 0;
-      }
-      rec.pageable_granules[g] = 0;
-      ++g;
-    }
-    const size_t run_g = g - run_start;
-    pageable_pool_->decommit_range(rec.pageable_va, run_start * gran, run_g * gran);
-    rec.pageable_committed_bytes =
-        rec.pageable_committed_bytes >= run_g * gran ? (rec.pageable_committed_bytes - run_g * gran) : 0;
-  }
+  PageableGranuleBacking pb{pageable_pool_, rec.pageable_va, &rec.pageable_granules, &rec.pageable_ws_locked,
+                            &rec.pageable_committed_bytes};
+  (void)pageable_decommit_range(pb, 0, rec.pageable_granules.size());
 }
 
 void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
   const auto& rec = get(id);
-  const HostTier tier =
-      rec.host_tier != HostTier::none ? rec.host_tier : (rec.host_pageable ? HostTier::pageable : HostTier::pinned);
-  ensure_host_backing_range(id, offset, bytes, tier, stats);
+  ensure_host_backing_range(id, offset, bytes, rec.effective_host_tier(), stats);
 }
 
 void ObjectTable::apply_pinned_arena_access(const PinnedAccessRange& range, VmmStats* stats) {
@@ -1072,24 +1215,12 @@ void ObjectTable::apply_pinned_arena_access(const PinnedAccessRange& range, VmmS
   try {
     vmm::access(pinned_span_.va_base + range.first_g * gran, run_g * gran, host_pool_.device(), /*cpu=*/true);
   } catch (...) {
-    const auto& api = vmm::driver();
-    std::vector<uint64_t> rollback;
-    rollback.reserve(run_g);
-    for (size_t g = range.first_g; g < range.end_g && g < pinned_span_.pinned_handles.size(); ++g) {
-      if (pinned_span_.pinned_handles[g] != 0) {
-        (void)api.unmap(pinned_span_.va_base + g * gran, gran);
-        rollback.push_back(pinned_span_.pinned_handles[g]);
-        pinned_span_.pinned_handles[g] = 0;
-        pinned_span_.backed_bytes =
-            pinned_span_.backed_bytes >= gran ? (pinned_span_.backed_bytes - gran) : 0;
-      }
-    }
-    if (!rollback.empty()) {
-      try {
-        host_pool_.give_back(rollback);
-      } catch (...) {
-      }
-    }
+    VmmGranuleBacking vb{&host_pool_, pinned_span_.va_base, &pinned_span_.pinned_handles, &pinned_span_.backed_bytes,
+                         /*cpu_access=*/true, nullptr, nullptr};
+    std::vector<size_t> slots;
+    slots.reserve(run_g);
+    for (size_t g = range.first_g; g < range.end_g; ++g) slots.push_back(g);
+    vmm_rollback_unaccessed_slots(vb, slots.data(), slots.size());
     throw;
   }
   if (stats) {
@@ -1134,7 +1265,6 @@ void ObjectTable::ensure_host_backing_batch(const std::vector<std::pair<int, siz
     rec.host_span_ptr = reinterpret_cast<uint8_t*>(arena.va_base + spans[i].offset);
     rec.host_span_base = reinterpret_cast<const uint8_t*>(arena.va_base);
     rec.host_tier = tier;
-    rec.host_pageable = (tier == HostTier::pageable);
   }
 }
 
@@ -1152,78 +1282,16 @@ void ObjectTable::map_host_granule_slots(ObjectRecord& rec, const std::vector<si
     const size_t want = hits_cap ? std::max(need_bytes, (lent + need_bytes) - cap) : (need_bytes - avail_idle);
     (void)reclaim_host_span_pool(HostTier::pinned, want, stats);
   }
-  std::vector<uint64_t> fresh;
-  host_pool_.acquire_granules(slots.size(), &fresh, stats);
-  const auto& api = vmm::driver();
-  const int dev = host_pool_.device();
-  std::vector<size_t> mapped;
-  mapped.reserve(slots.size());
-  try {
-    size_t i = 0;
-    while (i < slots.size()) {
-      const size_t run_start = slots[i];
-      size_t run_g = 0;
-      while (i < slots.size() && slots[i] == run_start + run_g) {
-        const size_t g = slots[i];
-        const auto t0 = vmm::Clock::now();
-        vmm::check(api.map(rec.host_va + g * gran, gran, 0, fresh[i], 0), "mapping pinned host backing");
-        if (stats) {
-          stats->map_calls += 1;
-          stats->map_granules += 1;
-          stats->map_ms += vmm::elapsed_ms(t0);
-        }
-        rec.host_granules[g] = fresh[i];
-        mapped.push_back(g);
-        ++run_g;
-        ++i;
-      }
-      const auto t0 = vmm::Clock::now();
-      vmm::access(rec.host_va + run_start * gran, run_g * gran, dev, /*cpu=*/true);
-      if (stats) {
-        stats->access_calls += 1;
-        stats->access_granules += run_g;
-        stats->access_ms += vmm::elapsed_ms(t0);
-      }
-    }
-  } catch (...) {
-    for (size_t slot : mapped) {
-      (void)api.unmap(rec.host_va + slot * gran, gran);
-      rec.host_granules[slot] = 0;
-    }
-    host_pool_.give_back(fresh);
-    throw;
-  }
-  rec.host_mapped_bytes += slots.size() * gran;
+  VmmGranuleBacking hb{&host_pool_, rec.host_va, &rec.host_granules, &rec.host_mapped_bytes, /*cpu_access=*/true,
+                       nullptr, nullptr};
+  vmm_map_slots(hb, slots, stats, "mapping pinned host backing");
 }
 
 void ObjectTable::unmap_all_host_granules(ObjectRecord& rec, VmmStats* stats) {
   if (!rec.host_va || rec.host_mapped_bytes == 0) return;
-  const auto& api = vmm::driver();
-  const size_t gran = host_pool_.granule();
-  size_t g = 0;
-  while (g < rec.host_granules.size()) {
-    if (!rec.host_granules[g]) {
-      ++g;
-      continue;
-    }
-    const size_t run_start = g;
-    std::vector<uint64_t> run_ret;
-    while (g < rec.host_granules.size() && rec.host_granules[g]) {
-      run_ret.push_back(rec.host_granules[g]);
-      rec.host_granules[g] = 0;
-      ++g;
-    }
-    const size_t run_granules = g - run_start;
-    const auto t0 = vmm::Clock::now();
-    vmm::check(api.unmap(rec.host_va + run_start * gran, run_granules * gran), "unmapping pinned host backing");
-    if (stats) {
-      stats->unmap_calls += 1;
-      stats->unmap_granules += run_granules;
-      stats->unmap_ms += vmm::elapsed_ms(t0);
-    }
-    rec.host_mapped_bytes -= run_granules * gran;
-    host_pool_.give_back(run_ret);
-  }
+  VmmGranuleBacking hb{&host_pool_, rec.host_va, &rec.host_granules, &rec.host_mapped_bytes, /*cpu_access=*/true,
+                       nullptr, nullptr};
+  (void)vmm_unmap_range(hb, 0, rec.host_granules.size(), stats, /*strict=*/true, "unmapping pinned host backing");
 }
 
 void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes, HostTier tier, VmmStats* stats) {
@@ -1269,7 +1337,6 @@ void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes,
     rec.host_span_ptr = reinterpret_cast<uint8_t*>(arena.va_base + span.offset);
     rec.host_span_base = reinterpret_cast<const uint8_t*>(arena.va_base);
     rec.host_tier = tier;
-    rec.host_pageable = (tier == HostTier::pageable);
     return;
   }
 
@@ -1287,7 +1354,6 @@ void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes,
   }
   map_host_granule_slots(rec, need_slots, stats);
   rec.host_tier = HostTier::pinned;
-  rec.host_pageable = false;
 }
 
 void ObjectTable::retier_host_backing(int id, HostTier dst_tier, VmmStats* stats,
@@ -1328,7 +1394,6 @@ void ObjectTable::retier_host_backing(int id, HostTier dst_tier, VmmStats* stats
     rec.host_span_ptr = new_ptr;
     rec.host_span_base = reinterpret_cast<const uint8_t*>(dst_arena.va_base);
     rec.host_tier = dst_tier;
-    rec.host_pageable = (dst_tier == HostTier::pageable);
     rec.host_valid = saved_valid;
     return;
   }
@@ -1357,7 +1422,6 @@ void ObjectTable::retier_host_backing(int id, HostTier dst_tier, VmmStats* stats
     }
     if (old_tier == HostTier::pageable) release_pageable_backing(rec);
     rec.host_tier = HostTier::pinned;
-    rec.host_pageable = false;
     rec.host_valid = saved_valid;
   } else {
     std::vector<std::pair<size_t, size_t>> ranges = saved_valid;
@@ -1369,7 +1433,6 @@ void ObjectTable::retier_host_backing(int id, HostTier dst_tier, VmmStats* stats
     } catch (...) {
       release_pageable_backing(rec);
       rec.host_tier = old_tier;
-      rec.host_pageable = (old_tier == HostTier::pageable);
       throw;
     }
     for (const auto& [lo, hi] : saved_valid) {
@@ -1377,7 +1440,6 @@ void ObjectTable::retier_host_backing(int id, HostTier dst_tier, VmmStats* stats
     }
     unmap_all_host_granules(rec, stats);
     rec.host_tier = HostTier::pageable;
-    rec.host_pageable = true;
     rec.host_valid = saved_valid;
   }
 }
@@ -1436,7 +1498,6 @@ void ObjectTable::retier_host_backing_batch(const std::vector<int>& ids, HostTie
       rec.host_span_ptr = reinterpret_cast<uint8_t*>(dst_arena.va_base + new_spans[i].offset);
       rec.host_span_base = reinterpret_cast<const uint8_t*>(dst_arena.va_base);
       rec.host_tier = dst_tier;
-      rec.host_pageable = (dst_tier == HostTier::pageable);
       rec.host_valid = item.saved_valid;
     }
     if (freed_pg > 0) (void)reclaim_host_span_pool(HostTier::pageable, freed_pg);
@@ -1509,56 +1570,17 @@ void ObjectTable::release_host_granule_range(int id, size_t offset, size_t bytes
   const size_t first_g = offset / gran;
   const size_t end_g = std::min((offset + bytes + gran - 1) / gran, rec.va_bytes / gran);
   if (rec.host_tier == HostTier::pageable && rec.pageable_va && rec.pageable_committed_bytes > 0) {
-    size_t g = first_g;
-    while (g < end_g && g < rec.pageable_granules.size()) {
-      if (!rec.pageable_granules[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      while (g < end_g && g < rec.pageable_granules.size() && rec.pageable_granules[g]) {
-        if (g < rec.pageable_ws_locked.size() && rec.pageable_ws_locked[g]) {
-          unlock_working_set_range(rec.pageable_va + g * gran, gran);
-          rec.pageable_ws_locked[g] = 0;
-        }
-        rec.pageable_granules[g] = 0;
-        ++g;
-      }
-      const size_t run_g = g - run_start;
-      pageable_pool_->decommit_range(rec.pageable_va, run_start * gran, run_g * gran);
-      rec.pageable_committed_bytes =
-          rec.pageable_committed_bytes >= run_g * gran ? (rec.pageable_committed_bytes - run_g * gran) : 0;
-    }
+    PageableGranuleBacking pb{pageable_pool_, rec.pageable_va, &rec.pageable_granules, &rec.pageable_ws_locked,
+                              &rec.pageable_committed_bytes};
+    (void)pageable_decommit_range(pb, first_g, end_g);
     subtract_interval(rec.host_valid, offset, offset + bytes);
     if (rec.pageable_committed_bytes == 0) rec.host_tier = HostTier::none;
     return;
   }
   if (rec.host_va && rec.host_mapped_bytes > 0) {
-    const auto& api = vmm::driver();
-    size_t g = first_g;
-    while (g < end_g && g < rec.host_granules.size()) {
-      if (!rec.host_granules[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      std::vector<uint64_t> ret;
-      while (g < end_g && g < rec.host_granules.size() && rec.host_granules[g]) {
-        ret.push_back(rec.host_granules[g]);
-        rec.host_granules[g] = 0;
-        ++g;
-      }
-      const size_t run_g = g - run_start;
-      const auto t0 = vmm::Clock::now();
-      vmm::check(api.unmap(rec.host_va + run_start * gran, run_g * gran), "unmapping pinned host granule range");
-      if (stats) {
-        stats->unmap_calls += 1;
-        stats->unmap_granules += run_g;
-        stats->unmap_ms += vmm::elapsed_ms(t0);
-      }
-      rec.host_mapped_bytes -= run_g * gran;
-      host_pool_.give_back(ret);
-    }
+    VmmGranuleBacking hb{&host_pool_, rec.host_va, &rec.host_granules, &rec.host_mapped_bytes, /*cpu_access=*/true,
+                         nullptr, nullptr};
+    (void)vmm_unmap_range(hb, first_g, end_g, stats, /*strict=*/true, "unmapping pinned host granule range");
     subtract_interval(rec.host_valid, offset, offset + bytes);
     if (rec.host_mapped_bytes == 0) rec.host_tier = HostTier::none;
   }
@@ -1583,37 +1605,17 @@ size_t ObjectTable::lock_pageable_working_set(size_t lock_budget, WorkingSetFloo
   if (!fl.ok) return 0;
 
   size_t locked = 0;
-  auto lock_runs = [&](uint8_t* base, const std::vector<uint8_t>& committed, std::vector<uint8_t>& ws_locked,
-                       size_t g_bytes) {
-    if (!base) return;
-    size_t g = 0;
-    while (g < committed.size() && locked + g_bytes <= lock_budget) {
-      if (!committed[g] || ws_locked[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      while (g < committed.size() && committed[g] && !ws_locked[g] &&
-             locked + (g - run_start + 1) * g_bytes <= lock_budget) {
-        ++g;
-      }
-      const size_t run_bytes = (g - run_start) * g_bytes;
-      if (run_bytes > 0 && lock_working_set_range(base + run_start * g_bytes, run_bytes)) {
-        for (size_t s = run_start; s < g; ++s) ws_locked[s] = 1;
-        locked += run_bytes;
-      } else {
-        return;
-      }
-    }
-  };
-
   for (auto& rec : objects_) {
     if (!rec.active || rec.pageable_committed_bytes == 0) continue;
-    lock_runs(rec.pageable_va, rec.pageable_granules, rec.pageable_ws_locked, gran);
+    PageableGranuleBacking pb{pageable_pool_, rec.pageable_va, &rec.pageable_granules, &rec.pageable_ws_locked,
+                              &rec.pageable_committed_bytes};
+    pageable_lock_working_set(pb, locked, lock_budget);
   }
   if (pageable_span_.va_base && pageable_span_.backed_bytes > 0) {
-    lock_runs(reinterpret_cast<uint8_t*>(pageable_span_.va_base), pageable_span_.pageable_committed,
-              pageable_span_.pageable_ws_locked, pageable_span_.granule);
+    PageableGranuleBacking pb{pageable_pool_, reinterpret_cast<uint8_t*>(pageable_span_.va_base),
+                              &pageable_span_.pageable_committed, &pageable_span_.pageable_ws_locked,
+                              &pageable_span_.backed_bytes};
+    pageable_lock_working_set(pb, locked, lock_budget);
   }
   return locked;
 }
@@ -1622,30 +1624,10 @@ void ObjectTable::for_each_readable_expert_host_run(
     const std::function<void(const uint8_t* base, size_t bytes)>& fn) const {
   if (!fn) return;
   if (pinned_span_.va_base && pinned_span_.backed_bytes > 0) {
-    const size_t gran = pinned_span_.granule;
-    size_t g = 0;
-    while (g < pinned_span_.pinned_handles.size()) {
-      if (!pinned_span_.pinned_handles[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      while (g < pinned_span_.pinned_handles.size() && pinned_span_.pinned_handles[g]) ++g;
-      fn(reinterpret_cast<const uint8_t*>(pinned_span_.va_base + run_start * gran), (g - run_start) * gran);
-    }
+    for_each_backed_run(pinned_span_.va_base, pinned_span_.granule, pinned_span_.pinned_handles, fn);
   }
   if (pageable_span_.va_base && pageable_span_.backed_bytes > 0) {
-    const size_t gran = pageable_span_.granule;
-    size_t g = 0;
-    while (g < pageable_span_.pageable_committed.size()) {
-      if (!pageable_span_.pageable_committed[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      while (g < pageable_span_.pageable_committed.size() && pageable_span_.pageable_committed[g]) ++g;
-      fn(reinterpret_cast<const uint8_t*>(pageable_span_.va_base + run_start * gran), (g - run_start) * gran);
-    }
+    for_each_backed_run(pageable_span_.va_base, pageable_span_.granule, pageable_span_.pageable_committed, fn);
   }
 }
 
@@ -1669,31 +1651,13 @@ size_t ObjectTable::pinned_span_free_bytes() const noexcept {
 }
 
 size_t ObjectTable::pinned_span_idle_bytes() const noexcept {
-  if (!pinned_span_.pool || pinned_span_.backed_bytes == 0) return 0;
-  const size_t gran = pinned_span_.granule;
-  size_t idle = 0;
-  for (const auto& [lo, len] : pinned_span_.pool->free_spans()) {
-    const size_t g0 = (lo + gran - 1) / gran;
-    const size_t g1 = (lo + len) / gran;
-    for (size_t g = g0; g < g1 && g < pinned_span_.pinned_handles.size(); ++g) {
-      if (pinned_span_.pinned_handles[g] != 0) idle += gran;
-    }
-  }
-  return idle;
+  return count_idle_span_bytes(pinned_span_.pool.get(), pinned_span_.granule, pinned_span_.backed_bytes,
+                               pinned_span_.pinned_handles);
 }
 
 size_t ObjectTable::pageable_span_idle_bytes() const noexcept {
-  if (!pageable_span_.pool || pageable_span_.backed_bytes == 0) return 0;
-  const size_t gran = pageable_span_.granule;
-  size_t idle = 0;
-  for (const auto& [lo, len] : pageable_span_.pool->free_spans()) {
-    const size_t g0 = (lo + gran - 1) / gran;
-    const size_t g1 = (lo + len) / gran;
-    for (size_t g = g0; g < g1 && g < pageable_span_.pageable_committed.size(); ++g) {
-      if (pageable_span_.pageable_committed[g] != 0) idle += gran;
-    }
-  }
-  return idle;
+  return count_idle_span_bytes(pageable_span_.pool.get(), pageable_span_.granule, pageable_span_.backed_bytes,
+                               pageable_span_.pageable_committed);
 }
 
 size_t ObjectTable::weight_pinned_host_bytes() const { return pinned_span_.persistent_live_bytes(); }
@@ -1712,97 +1676,31 @@ void ObjectTable::prewarm_transient_pinned_scratch(size_t target_bytes, VmmStats
 namespace {
 // The caller enforces the mapping mode. Only newly mapped pages participate in rollback.
 void acquire_device_granules(PagePool& pool, ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats) {
-  const size_t gran = pool.granule();
-  size_t need_granules = 0;
+  std::vector<size_t> missing;
   for (size_t g = first_g; g < end_g; ++g) {
-    if (!rec.device_granules[g]) ++need_granules;
+    if (!rec.device_granules[g]) missing.push_back(g);
   }
-
-  if (need_granules > 0) {
-    std::vector<uint64_t> fresh;
-    const auto& api = vmm::driver();
-    const int dev = pool.device();
-    std::vector<size_t> mapped_slots;
-    mapped_slots.reserve(need_granules);
-    pool.acquire_granules(need_granules, &fresh, stats);
-    try {
-      size_t f_idx = 0;
-      size_t g = first_g;
-      while (g < end_g) {
-        if (rec.device_granules[g]) {
-          ++g;
-          continue;
-        }
-        const size_t run_start = g;
-        while (g < end_g && !rec.device_granules[g]) {
-          const uint64_t h = fresh[f_idx++];
-          const auto t0 = vmm::Clock::now();
-          vmm::check(api.map(rec.device_va + g * gran, gran, 0, h, 0), "mapping device pages");
-          if (stats) {
-            stats->map_calls += 1;
-            stats->map_granules += 1;
-            stats->map_ms += vmm::elapsed_ms(t0);
-          }
-          rec.device_granules[g] = h;
-          mapped_slots.push_back(g);
-          ++g;
-        }
-        const size_t run_granules = g - run_start;
-        const auto t0 = vmm::Clock::now();
-        vmm::access(rec.device_va + run_start * gran, run_granules * gran, dev, /*cpu=*/false);
-        if (stats) {
-          stats->access_calls += 1;
-          stats->access_granules += run_granules;
-          stats->access_ms += vmm::elapsed_ms(t0);
-        }
-      }
-    } catch (...) {
-      for (size_t slot : mapped_slots) {
-        api.unmap(rec.device_va + slot * gran, gran);
-        rec.device_granules[slot] = 0;
-      }
-      pool.give_back(fresh);
-      throw;
-    }
-    rec.mapped_bytes += need_granules * gran;
+  if (!missing.empty()) {
+    VmmGranuleBacking db{&pool, rec.device_va, &rec.device_granules, &rec.mapped_bytes, /*cpu_access=*/false,
+                         &rec.device_refs, nullptr};
+    vmm_map_slots(db, missing, stats, "mapping device pages");
   }
-
   for (size_t g = first_g; g < end_g; ++g) {
     rec.device_refs[g] += 1;
   }
 }
 
 void unmap_device_run(PagePool& pool, ObjectRecord& rec, size_t first, size_t end, VmmStats* stats) {
-  const size_t gran = pool.granule(), count = end - first;
-  std::vector<uint64_t> handles(rec.device_granules.begin() + first, rec.device_granules.begin() + end);
-  const auto t0 = vmm::Clock::now();
-  vmm::check(vmm::driver().unmap(rec.device_va + first * gran, count * gran), "unmapping device pages");
-  if (stats) {
-    stats->unmap_calls += 1;
-    stats->unmap_granules += count;
-    stats->unmap_ms += vmm::elapsed_ms(t0);
-  }
-  for (size_t g = first; g < end; ++g) {
-    rec.device_granules[g] = 0;
-    rec.device_refs[g] = 0;
-  }
-  rec.mapped_bytes -= count * gran;
-  // Return this run now so a later failed unmap cannot strand its handles.
-  pool.give_back(handles);
+  VmmGranuleBacking db{&pool, rec.device_va, &rec.device_granules, &rec.mapped_bytes, /*cpu_access=*/false,
+                       &rec.device_refs, nullptr};
+  (void)vmm_unmap_run(db, first, end, stats, /*strict=*/true, "unmapping device pages");
 }
 }  // namespace
 
 void ObjectTable::force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats) {
-  size_t g = first_g;
-  while (g < end_g && g < rec.device_granules.size()) {
-    if (!rec.device_granules[g]) {
-      ++g;
-      continue;
-    }
-    const size_t run_start = g;
-    while (g < end_g && g < rec.device_granules.size() && rec.device_granules[g]) ++g;
-    unmap_device_run(device_pool_, rec, run_start, g, stats);
-  }
+  VmmGranuleBacking db{&device_pool_, rec.device_va, &rec.device_granules, &rec.mapped_bytes, /*cpu_access=*/false,
+                       &rec.device_refs, nullptr};
+  (void)vmm_unmap_range(db, first_g, end_g, stats, /*strict=*/true, "unmapping device pages");
 }
 
 void ObjectTable::acquire_device_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
@@ -2003,45 +1901,13 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
 
   const size_t cur_g = stream_arena_mapped_bytes_ / gran;
   const size_t target_g = target / gran;
-  const size_t need = target_g - cur_g;
-  const auto& api = vmm::driver();
-  const int dev = device_pool_.device();
-
   // Fast grow-in-place: map strictly [cur_g, target_g) with zero unmaps and a permanently fixed VA base.
-  std::vector<uint64_t> fresh;
-  device_pool_.acquire_granules(need, &fresh, stats);
-  std::vector<size_t> mapped_slots;
-  mapped_slots.reserve(need);
-  try {
-    size_t f_idx = 0;
-    for (size_t g = cur_g; g < target_g; ++g) {
-      const uint64_t h = fresh[f_idx++];
-      const auto t0 = vmm::Clock::now();
-      vmm::check(api.map(stream_arena_va_ + g * gran, gran, 0, h, 0), "mapping streaming arena");
-      if (stats) {
-        stats->map_calls += 1;
-        stats->map_granules += 1;
-        stats->map_ms += vmm::elapsed_ms(t0);
-      }
-      stream_arena_granules_[g] = h;
-      mapped_slots.push_back(g);
-    }
-    const auto t0 = vmm::Clock::now();
-    vmm::access(stream_arena_va_ + cur_g * gran, need * gran, dev, /*cpu=*/false);
-    if (stats) {
-      stats->access_calls += 1;
-      stats->access_granules += need;
-      stats->access_ms += vmm::elapsed_ms(t0);
-    }
-  } catch (...) {
-    for (size_t slot : mapped_slots) {
-      api.unmap(stream_arena_va_ + slot * gran, gran);
-      stream_arena_granules_[slot] = 0;
-    }
-    device_pool_.give_back(fresh);
-    throw;
-  }
-  stream_arena_mapped_bytes_ = target;
+  std::vector<size_t> slots;
+  slots.reserve(target_g - cur_g);
+  for (size_t g = cur_g; g < target_g; ++g) slots.push_back(g);
+  VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
+                       /*cpu_access=*/false, nullptr, nullptr};
+  vmm_map_slots(sb, slots, stats, "mapping streaming arena");
 }
 
 void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* stats) noexcept {
@@ -2050,31 +1916,9 @@ void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* st
   if (!stream_arena_va_ || keep >= stream_arena_mapped_bytes_) return;
   const size_t keep_g = keep / gran;
   const size_t cur_g = stream_arena_mapped_bytes_ / gran;
-  const size_t drop_g = cur_g - keep_g;
-  const auto& api = vmm::driver();
-  const auto t0 = vmm::Clock::now();
-  if (api.unmap(stream_arena_va_ + keep_g * gran, drop_g * gran) != 0) {
-    // Do not return handles to device_pool_ if cuMemUnmap failed while they are still mapped.
-    return;
-  }
-  if (stats) {
-    stats->unmap_calls += 1;
-    stats->unmap_granules += drop_g;
-    stats->unmap_ms += vmm::elapsed_ms(t0);
-  }
-  std::vector<uint64_t> ret;
-  ret.reserve(drop_g);
-  for (size_t g = keep_g; g < cur_g && g < stream_arena_granules_.size(); ++g) {
-    if (stream_arena_granules_[g]) {
-      ret.push_back(stream_arena_granules_[g]);
-      stream_arena_granules_[g] = 0;
-    }
-  }
-  stream_arena_mapped_bytes_ = keep;
-  try {
-    device_pool_.give_back(ret);
-  } catch (...) {
-  }
+  VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
+                       /*cpu_access=*/false, nullptr, nullptr};
+  (void)vmm_unmap_run(sb, keep_g, cur_g, stats, /*strict=*/false, "unmapping streaming arena tail");
 }
 
 void ObjectTable::bind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset) {
@@ -2276,9 +2120,10 @@ namespace {
 
 bool resolve_arena_span(const ObjectRecord& rec, uintptr_t arena_va, size_t offset, size_t bytes,
                         uintptr_t* out_addr) {
-  if (rec.arena_bindings.empty() || !arena_va) return false;
+  const auto& bindings = rec.arena_bindings;
+  if (bindings.empty() || !arena_va) return false;
   if (bytes == 0) {
-    for (const auto& b : rec.arena_bindings) {
+    for (const auto& b : bindings) {
       if (offset >= b.piece_offset && offset <= b.piece_offset + b.bytes) {
         *out_addr = arena_va + b.arena_offset + (offset - b.piece_offset);
         return true;
@@ -2286,28 +2131,32 @@ bool resolve_arena_span(const ObjectRecord& rec, uintptr_t arena_va, size_t offs
     }
     return false;
   }
-  // Check whether arena_bindings cover [offset, offset + bytes) contiguously with one consistent linear base.
   const size_t target_end = offset + bytes;
-  std::vector<ArenaBinding> sorted = rec.arena_bindings;
-  std::sort(sorted.begin(), sorted.end(), [](const ArenaBinding& a, const ArenaBinding& b) {
-    if (a.piece_offset != b.piece_offset) return a.piece_offset < b.piece_offset;
-    return a.bytes > b.bytes;
-  });
-  size_t covered = offset;
-  bool have_base = false;
-  uintptr_t linear_base = 0;
-  for (const auto& b : sorted) {
-    const size_t b_end = b.piece_offset + b.bytes;
-    if (b_end <= covered) continue;
-    if (b.piece_offset > covered) return false;
-    const uintptr_t b_base = arena_va + b.arena_offset - b.piece_offset;
-    if (!have_base) {
-      linear_base = b_base;
-      have_base = true;
-    } else if (b_base != linear_base) {
-      return false;
+  // Zero-allocation fast path: a single binding covers [offset, target_end).
+  for (const auto& b : bindings) {
+    if (b.piece_offset <= offset && b.piece_offset + b.bytes >= target_end) {
+      *out_addr = arena_va + b.arena_offset + (offset - b.piece_offset);
+      return true;
     }
-    covered = std::max(covered, b_end);
+  }
+  if (bindings.size() == 1) return false;
+  // Multi-binding contiguous cover with one consistent linear base (zero heap allocation).
+  for (const auto& seed : bindings) {
+    if (seed.piece_offset > offset || seed.piece_offset + seed.bytes <= offset) continue;
+    const uintptr_t linear_base = arena_va + seed.arena_offset - seed.piece_offset;
+    size_t covered = seed.piece_offset + seed.bytes;
+    while (covered < target_end) {
+      size_t best_end = covered;
+      for (const auto& b : bindings) {
+        const size_t b_end = b.piece_offset + b.bytes;
+        if (b.piece_offset <= covered && b_end > best_end &&
+            (arena_va + b.arena_offset - b.piece_offset) == linear_base) {
+          best_end = b_end;
+        }
+      }
+      if (best_end == covered) break;
+      covered = best_end;
+    }
     if (covered >= target_end) {
       *out_addr = linear_base + offset;
       return true;
@@ -2377,26 +2226,10 @@ void ObjectTable::release_all_device(VmmStats* stats) {
   clear_all_arena_bindings();
   clear_all_resident_pool_bindings();
   if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
-    const auto& api = vmm::driver();
-    const size_t gran = device_pool_.granule();
-    const size_t cur_g = stream_arena_mapped_bytes_ / gran;
-    const auto t0 = vmm::Clock::now();
-    vmm::check(api.unmap(stream_arena_va_, stream_arena_mapped_bytes_), "unmapping streaming arena");
-    if (stats) {
-      stats->unmap_calls += 1;
-      stats->unmap_granules += cur_g;
-      stats->unmap_ms += vmm::elapsed_ms(t0);
-    }
-    std::vector<uint64_t> ret;
-    ret.reserve(cur_g);
-    for (size_t g = 0; g < cur_g && g < stream_arena_granules_.size(); ++g) {
-      if (stream_arena_granules_[g]) {
-        ret.push_back(stream_arena_granules_[g]);
-        stream_arena_granules_[g] = 0;
-      }
-    }
-    stream_arena_mapped_bytes_ = 0;
-    device_pool_.give_back(ret);
+    const size_t cur_g = stream_arena_mapped_bytes_ / device_pool_.granule();
+    VmmGranuleBacking sb{&device_pool_, stream_arena_va_, &stream_arena_granules_, &stream_arena_mapped_bytes_,
+                         /*cpu_access=*/false, nullptr, nullptr};
+    (void)vmm_unmap_run(sb, 0, cur_g, stats, /*strict=*/true, "unmapping streaming arena");
   }
   for (size_t i = 0; i < objects_.size(); ++i) {
     if (objects_[i].active && objects_[i].mapped_bytes > 0) unmap_device(int(i), stats);
